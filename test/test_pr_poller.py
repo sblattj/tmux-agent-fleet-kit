@@ -2008,6 +2008,113 @@ else:
         self.assertIn("/activity-older", hits)
         self.assert_seen(2)
 
+    # issue #786: prSweep.reviewDrafts false keeps a reviewer loop asleep while its PR is a draft
+    def review_drafts(self, value):
+        cfg = self.get("watch.json")
+        if value is None:
+            cfg["prSweep"].pop("reviewDrafts", None)
+        else:
+            cfg["prSweep"]["reviewDrafts"] = value
+        self.put("watch.json", cfg)
+
+    def draft_pr(self, draft=True, head=SHA, state="OPEN"):
+        self.put("api-mode", {"1": state, "extra": {"1": {
+            "isDraft": draft, "headRefOid": head, "author": {"login": "dev-example"}}}})
+
+    def lane_pass(self):
+        snap = json.loads(self.loop("snapshot", "github", FIRST))
+        self.put("lane-pass", snap)
+        self.loop("update", FIRST, str(self.state / "lane-pass"))
+
+    def reasons(self):
+        return [m["text"].rsplit(": ", 1)[1] for m in self.inbox("test-poll-a")]
+
+    def test_draft_head_move_wakes_a_reviewer_when_review_drafts_is_unset_or_true(self):
+        for value in (None, True):
+            with self.subTest(reviewDrafts=value):
+                for name in ("pr-poller", "inbox"):
+                    shutil.rmtree(self.state / name, ignore_errors=True)
+                self.tracks((FIRST, {"host": "github", "as": "reviewer", "lane": "test-poll-a"}))
+                self.review_drafts(value)
+                self.draft_pr()
+                self.assertEqual(self.fleet("once")["sent"], 1)
+                self.lane_pass()
+                self.draft_pr(head="b" * 40)
+                self.assertEqual(self.fleet("once")["sent"], 1)
+                self.assertEqual(self.reasons(), ["needs-work", "needs-work"])
+
+    def test_review_drafts_false_records_a_draft_head_without_a_wake_and_wakes_once_on_ready(self):
+        for legacy in (False, True):
+            with self.subTest(legacy_lane=legacy):
+                for name in ("pr-poller", "inbox"):
+                    shutil.rmtree(self.state / name, ignore_errors=True)
+                self.tracks((FIRST, {"host": "github", "as": "reviewer", "lane": "test-poll-a"}))
+                self.review_drafts(False)
+                self.draft_pr()
+                self.assertEqual(self.fleet("once")["sent"], 0)
+                self.lane_pass()
+                if legacy:  # a lane whose last pass predates the poller's own fingerprint
+                    registry = self.get("pr-loops.json")
+                    for field in ("seenPollFingerprint", "seenPollObservation"):
+                        registry["loops"][FIRST].pop(field, None)
+                    self.put("pr-loops.json", registry)
+                for head in ("b" * 40, "c" * 40):
+                    self.draft_pr(head=head)
+                    self.assertEqual(self.fleet("once")["sent"], 0)
+                    self.assertEqual(self.get("pr-poller/checkpoints.json")["prs"][FIRST]["head"], head)
+                self.draft_pr(draft=False, head="c" * 40)
+                self.assertEqual(self.fleet("once")["sent"], 1)
+                self.assertEqual(self.fleet("once")["sent"], 0)
+                self.assertEqual(self.reasons(), ["needs-work"])
+
+    def test_review_drafts_false_still_wakes_on_merge_close_and_a_reply_on_our_thread(self):
+        self.tracks((FIRST, {"host": "github", "as": "reviewer", "lane": "test-poll-a"}))
+        self.review_drafts(False)
+        ours = {"id": "t1", "resolved": False, "comments": [
+            {"id": "1", "author": "fixture-author", "body": "why this?", "at": "2026-12-01T00:00:00Z"}]}
+        base = dict(draft=True, author="dev-example", reviewState="pending")
+        self.assertEqual(self.once(dict(snapshot(FIRST, **base), threads=[ours]))["sent"], 0)
+        reply = dict(ours, comments=ours["comments"] + [
+            {"id": "2", "author": "dev-example", "body": "see the ticket", "at": "2026-12-01T01:00:00Z"}])
+        moved = dict(base, headSha="b" * 40)
+        self.assertEqual(self.once(dict(snapshot(FIRST, **moved), threads=[reply]))["sent"], 1)
+        self.assertEqual(self.reasons(), ["first-comment"])
+        self.assertEqual(self.once(dict(snapshot(FIRST, **dict(moved, state="merged")), threads=[reply]))["sent"], 1)
+        self.assertEqual(self.reasons(), ["first-comment", "closed"])
+
+    def test_review_drafts_false_leaves_author_loops_alone(self):
+        def run(value):
+            for name in ("pr-poller", "inbox"):
+                shutil.rmtree(self.state / name, ignore_errors=True)
+            self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+            self.review_drafts(value)
+            sent = []
+            for head, build in (("a" * 40, "passing"), ("b" * 40, "failing"), ("c" * 40, "failing")):
+                sent.append(self.once(snapshot(FIRST, draft=True, headSha=head, build=build))["sent"])
+            return sent, self.reasons()
+        default = run(None)
+        self.assertEqual(default[1], ["checks-red", "checks-red"])
+        self.assertEqual(run(False), default)
+
+    def test_review_drafts_false_on_bitbucket(self):
+        url, routes, _hits = self.http()
+        key, path = "example/bb#7", "/repositories/example/bb/pullrequests/7"
+        self.add_host("bitbucket", api=url)
+        self.tracks((key, {"host": "bitbucket", "as": "reviewer", "lane": "test-poll-a"}))
+        self.review_drafts(False)
+        me = {"nickname": "fixture-author", "uuid": "fixture-author"}
+        pr = {"state": "OPEN", "draft": True, "source": {"commit": {"hash": SHA}},
+              "author": {"nickname": "reviewer"}, "participants": []}
+        routes.update({"/user": (200, me), path: (200, pr), path + "/activity": (200, {"values": []}),
+                       **{path + "/" + sub: (200, {"values": []}) for sub in ("comments", "tasks", "statuses")}})
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        pr["source"]["commit"]["hash"] = "b" * 40
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        pr["draft"] = False
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        self.assert_seen(1)
+
     def test_azure_build_unknown_preserves_checkpoint_and_new_vote_wakes(self):
         url, routes, _hits = self.http()
         key, base = "example/project/repo#6", "/project/_apis/git/repositories/repo/pullRequests/6"

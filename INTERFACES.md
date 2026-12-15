@@ -3183,6 +3183,7 @@ On 0.x WATCH's sweep, on 1.0 the schedule's `pr-new` job (`lib/fleet_schedule.py
   "suggestedRepos": ["<repo path>", ...],                     #354: written by discover, never read as a list
   "rankEveryHours": 24,                                       #369: WATCH re-ranks repos when the ranking is this old; 0 = off
   "watchBabysits": true,                                      default true: WATCH babysits cheap PRs, lanes only for heavy work (#355); a retired WATCH babysits nothing
+  "reviewDrafts": true,                                       default true; false: a reviewer loop on a draft PR sleeps through pushes and wakes on ready, merge, close or a reply on our thread (#786)
   "lanes": {"state": "on", "author": "shared", "reviewer": "dedicated", "rebuildAfter": 5},   #496: `fleet pr-lanes on`; no block = off
   "hosts": [{"kind": "github", "name": "gh", "me": "login"},  me optional (else `gh api user`)
             {"kind": "github", "name": "gh-2", "account": "<login>"},  a second gh account: its token
@@ -3352,6 +3353,13 @@ On 0.x WATCH's sweep, on 1.0 the schedule's `pr-new` job (`lib/fleet_schedule.py
 - DECIDE: `fleet decisions intake` forwards a PR-SWEEP line to ROUTE at once, once per file, with no call (`PR-SWEEP
   ... -> run \`fleet pr-loop sweep <file>\` decidedBy: decide:probe`, log row action `pr-sweep-forward`). ROUTE runs
   `fleet pr-loop sweep <file>`; each loop lane asks the human before any post.
+- Draft PRs (#786), `prSweep.reviewDrafts` (bool, default true; `fleet watch check` rejects any other type). False:
+  for a reviewer loop whose tracked snapshot has `pr.draft` true and is not merged or closed, the poller drops the
+  head-keyed `review` fact from its wake facts, so a new head is saved in `checkpoints.json` with no event, and marks
+  the record `draftHold`; on the first poll that is no longer a draft it raises the review wake once even when the
+  lane's legacy fingerprint matches. Thread, task and close facts are unchanged. Untracked sweep snapshots carry
+  `pr.draft: true` only for a draft (no key otherwise, so their fingerprints are unchanged), and `fleet pr-loop sweep`
+  prints `SKIP <key> draft lane=... as=reviewer ...` instead of waking a parked or idle reviewer lane on one.
 - WATCH babysits (#355), `prSweep.watchBabysits` (bool, default true; `fleet watch check` rejects any other type).
   On, the pass splits the fresh pending PRs with `split_pending`: a PR goes to a lane when it is heavy (author role
   with a `build-failing` or `needs-work` reason, `HEAVY_CODES`) or a worker lane holds its loop (`lane_holder`: a

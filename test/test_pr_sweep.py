@@ -664,6 +664,33 @@ class TestDiscoverCli(SweepCase):
         self.assertIn("TASK-CANDIDATE ticket:acme/widget#40", r.stdout)
         self.assertIn("OK 2 PRs, 2 pending, 1 tickets, 0 errors", r.stdout)
 
+    def test_discover_snapshots_name_a_draft_only_when_the_host_says_so(self):
+        """Issue #786: the sweep's own snapshots carry draft true on GitHub and Bitbucket, so `fleet pr-loop
+        sweep` can honor prSweep.reviewDrafts; a ready PR has no draft key, as before (the control)."""
+        cfg = os.path.join(self.state, "ps.json")
+        with open(cfg, "w") as f:
+            json.dump(self.sweep_cfg(), f)
+
+        def drafts():
+            out = os.path.join(self.state, "sweep.jsonl")
+            r = subprocess.run([FLEET, "pr-loop", "discover", "--config", cfg, "--out", out], env=self.env(),
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            with open(out) as f:
+                snaps = [json.loads(line) for line in f if line.strip()]
+            return {s["pr"]["key"]: s["pr"].get("draft") for s in snaps}
+
+        self.assertEqual(drafts(), {"acme/widget#12": None, "ws/app#7": None})
+        g = json.loads(json.dumps(GQL))
+        g["data"]["repository"]["pullRequest"]["isDraft"] = True
+        with open(os.path.join(self.state, "gql.json"), "w") as f:
+            json.dump(g, f)
+        BB["/2.0/repositories/ws/app/pullrequests/7"]["draft"] = True
+        try:
+            self.assertEqual(drafts(), {"acme/widget#12": True, "ws/app#7": True})
+        finally:
+            BB["/2.0/repositories/ws/app/pullrequests/7"].pop("draft")
+
     def test_snapshot_bitbucket_and_eval(self):
         cfg = os.path.join(self.state, "ps.json")
         with open(cfg, "w") as f:
