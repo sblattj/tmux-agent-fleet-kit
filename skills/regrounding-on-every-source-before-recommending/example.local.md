@@ -9,6 +9,7 @@ Extra guidance for this box can go here as plain text; it is read on top of the 
 {
  "builtins": {
   "git": {"repos": ["~/code/project-a"]},
+  "code-host": {"repos": ["owner-a/project-a"]},
   "chat": {"cmd": ["~/bin/chat-export", "--since", "2d", "--jsonl"], "maxAgeHours": 12, "timeout": 30},
   "outbox": true
  },

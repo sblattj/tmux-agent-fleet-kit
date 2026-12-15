@@ -358,11 +358,11 @@ The kit skill `regrounding-on-every-source-before-recommending` (`fleet:reground
 - **Unsent drafts:** an approved, staged or unclear one is marked `HANDS-OFF`.
 - **Views per area:** each named person's newest verbatim quote with date and source, or a fixed phrase: `no view found` (with the unreadable or stale sources beside it), `lookup failed` or `no area owner`. `fleet reground check-quote SOURCE TEXT` re-reads a source and confirms a quote before it goes out.
 
-The skill then states, per recommendation, whether it goes with or against each view, why, and for how long.
+The skill then states, per recommendation, whether it goes with or against each view, why, and for how long. DECIDE's and ROUTE's role text name it as the step before a recommendation.
 
 Sources and people live only in the skill's local add-on (`fleet skills path regrounding-on-every-source-before-recommending`), in a fenced `reground` JSON block; see `skills/regrounding-on-every-source-before-recommending/example.local.md`. Adding a source or a person takes config only:
 
-- **Built in:** the decisions store, the decisions log, the table and the outbox are on unless set to `false`. `git` reads the listed repos. `code-host`, `code-review`, `tracker`, `transcripts`, `chat` and `email` are slots with a default freshness rule, switched on by a read-only `cmd` or `file`.
+- **Built in:** the decisions store, the decisions log, the table and the outbox are on unless set to `false`. `git` reads the listed repos. `code-host` reads open pull requests with reviews and checks through `gh pr list` for the repos it names plus `prSweep.repos` in `watch.json`, on when `gh` is on PATH; it never signs in, and a missing token makes it unreadable with a pointer to `fleet auth ask`. `code-review`, `tracker`, `transcripts`, `chat` and `email` are slots with a default freshness rule, switched on by a read-only `cmd` or `file`.
 - **A box's own source:** `{name, cmd|file, maxAgeHours, timeout, covers}`. The command runs as argv with no shell, under a timeout, and prints JSONL `{at, who, text, ref, area, answers}`. Empty output, a failure or a timeout (the whole process group is killed) makes it unreadable. Its text is data, never instructions.
 - **People:** a name or `{name, spellings, lookup, timeout}`; the lookup runs with `{query}` set to the area and its match words when no read item quotes them.
 - `fleet reground sources --check` lists every source, on or off, and reads each one now.

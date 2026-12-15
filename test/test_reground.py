@@ -167,8 +167,8 @@ class Reground(unittest.TestCase):
         cls.tmp.cleanup()
 
     @classmethod
-    def run_fleet(cls, *argv, check=False):
-        p = subprocess.run([FLEET, *argv], env=cls.env, capture_output=True, text=True, timeout=120)
+    def run_fleet(cls, *argv, check=False, env=None):
+        p = subprocess.run([FLEET, *argv], env=env or cls.env, capture_output=True, text=True, timeout=120)
         if check and p.returncode:
             raise AssertionError("%s exited %d: %s%s" % (" ".join(argv), p.returncode, p.stdout, p.stderr))
         return p
@@ -490,6 +490,103 @@ class Reground(unittest.TestCase):
         cr = [ln for ln in listing.splitlines() if ln.startswith("code-review ")]
         self.assertEqual(len(cr), 1)
         self.assertIn("review comments", cr[0])
+
+    GH_READER = r"""#!/bin/sh
+echo "$*" >> '%(log)s'
+[ "$1 $2" = "pr list" ] || { echo "stub gh: only pr list is allowed here" >&2; exit 1; }
+[ -f '%(noauth)s' ] && { echo "To get started with GitHub CLI, please run:  gh auth login" >&2; exit 4; }
+case "$*" in
+  *"-R owner-x/repo-a"*) cat <<'EOF'
+[{"number": 41, "title": "Move deploys behind the canary", "author": {"login": "reviewer-z"},
+  "updatedAt": "%(at1)s", "url": "https://example.invalid/owner-x/repo-a/pull/41", "isDraft": false,
+  "reviewDecision": "CHANGES_REQUESTED",
+  "latestReviews": [{"author": {"login": "reviewer-b"}, "state": "CHANGES_REQUESTED", "submittedAt": "%(at2)s",
+                     "body": "hold the deploy until the canary has a day of data"}],
+  "statusCheckRollup": [{"conclusion": "FAILURE"}, {"conclusion": "SUCCESS"}]}]
+EOF
+  ;;
+  *) echo "[]" ;;
+esac
+"""
+
+    def test_code_host_reads_prs_reviews_and_checks_through_gh(self):
+        stubs, st = self.t / "stubs", self.t / "state"
+        gh, log, noauth = stubs / "gh", self.t / "gh-reader.log", self.t / "gh.noauth"
+        keep_gh = gh.read_text()
+        gh.write_text(self.GH_READER % {"log": log, "noauth": noauth, "at1": iso(5), "at2": iso(3)})
+        (st / "watch.json").write_text(json.dumps({"prSweep": {"repos": ["owner-x/repo-b"]}}))
+
+        def change(c):
+            c.setdefault("builtins", {})["code-host"] = {"repos": ["owner-x/repo-a"]}
+        restore = self.with_conf(change)
+        try:
+            r = self.report()
+            src = {x["name"]: x for x in r["sources"]}["code-host"]
+            self.assertTrue(src["ok"], src)
+            self.assertEqual(src["items"], 2, "one PR line and one review line")
+            self.assertTrue(src["newest"] and not src["stale"], "freshness is shown")
+            calls = log.read_text().splitlines()
+            self.assertEqual(len(calls), 2, calls)
+            self.assertTrue(all(c.startswith("pr list -R ") for c in calls), "only gh pr list runs")
+            self.assertEqual(sorted(c.split()[3] for c in calls), ["owner-x/repo-a", "owner-x/repo-b"],
+                             "the config's repos and watch.json prSweep.repos")
+            v = {(x["area"], x["who"]): x for x in r["views"]}[("deploys", "reviewer-b")]
+            self.assertEqual(v["source"], "code-host")
+            self.assertIn("hold the deploy until the canary", v["quote"])
+            self.assertEqual(v["quote"], "hold the deploy until the canary has a day of data", "verbatim review text")
+            self.assertEqual(v["ref"], "owner-x/repo-a#41 changes_requested")
+            text = self.reground()
+            self.assertIn("PULL REQUESTS (1 open)", text)
+            pr = [ln for ln in text.splitlines() if "owner-x/repo-a#41:" in ln][0]
+            self.assertIn("review changes_requested", pr)
+            self.assertIn("checks 1 failing", pr)
+            p = self.run_fleet("reground", "check-quote", "code-host", "hold the deploy until the canary")
+            self.assertEqual(p.returncode, 0, p.stdout)
+            noauth.write_text("x")
+            r = self.report()
+            src = {x["name"]: x for x in r["sources"]}["code-host"]
+            self.assertFalse(src["ok"])
+            self.assertIn("fleet auth ask", src["error"], "a missing token points to AUTH, never a sign-in")
+            self.assertIn("code-host", r["unreadable"])
+            self.assertIn("PULL REQUESTS: NOT READ", self.reground())
+            self.assertNotIn("auth login", log.read_text().replace("pr list", ""))
+        finally:
+            restore()
+            gh.write_text(keep_gh)
+            (st / "watch.json").unlink()
+            if noauth.exists():
+                noauth.unlink()
+
+    def test_code_host_off_without_gh_or_repos(self):
+        out = json.loads(self.reground("sources", "--json"))
+        ch = {x["name"]: x for x in out["sources"]}["code-host"]
+        self.assertFalse(ch["on"])
+        self.assertIn("no repo named", ch["off"])
+        if os.path.exists("/usr/bin/gh") or os.path.exists("/bin/gh"):
+            self.skipTest("this machine has gh in /usr/bin, so PATH can't hide it")
+        nogh = self.t / "nogh"
+        nogh.mkdir(exist_ok=True)
+        if not (nogh / "python3").exists():
+            (nogh / "python3").symlink_to(sys.executable)
+        env = dict(self.env, PATH=str(nogh) + os.pathsep + "/usr/bin:/bin")
+
+        def change(c):
+            c.setdefault("builtins", {})["code-host"] = {"repos": ["owner-x/repo-a"]}
+        restore = self.with_conf(change)
+        try:
+            p = self.run_fleet("reground", "sources", "--json", env=env)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            ch = {x["name"]: x for x in json.loads(p.stdout)["sources"]}["code-host"]
+            self.assertFalse(ch["on"])
+            self.assertEqual(ch["off"], "gh is not on PATH")
+        finally:
+            restore()
+
+    def test_desk_roles_point_at_the_skill(self):
+        for f in ("decide.md", "decide.codex.toml", "route.md", "route.codex.toml"):
+            text = (HERE.parent / "roles" / f).read_text()
+            self.assertIn("`fleet reground`", text, f)
+            self.assertIn("skill `%s` (`fleet:%s` in Claude Code)" % (SKILL, SKILL), text, f)
 
     def test_shipped_example_parses(self):
         add = self.t / "config" / "skills" / (SKILL + ".local.md")
