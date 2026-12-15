@@ -375,6 +375,17 @@ def http_json(url, timeout=3):
 OC_TITLE_ICONS = (("\u25b6", "active"), ("\u2713", "achieved"), ("\u23f8", "stopped"), ("\u26d4", "stopped"))
 
 
+def opencode_v2(e):
+    """lib/fleet_opencode for a lane on OpenCode v2 (issue #389), else None: v1's own routes below."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if e.get("opencodeApi") != "v2" or not lib:
+        return None
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    import fleet_opencode
+    return fleet_opencode
+
+
 def opencode_session(port, sid):
     """The session object: GET /session/<id> first (the /session list holds only the newest 100), then the list."""
     try:
@@ -397,7 +408,14 @@ def opencode_goal(e):
     port, sid = e.get("port"), e.get("session_id")
     if not port or not sid:
         return None
-    s = opencode_session(port, sid)
+    v2 = opencode_v2(e)
+    if v2:
+        try:
+            s = v2.get_session(e.get("name"), port, sid, 3)
+        except Exception:
+            s = None
+    else:
+        s = opencode_session(port, sid)
     if s is None:
         return None
     clock = s.get("time") if isinstance(s.get("time"), dict) else {}
@@ -719,16 +737,36 @@ def opencode_key(e):
 def read_opencode_turns(r):
     """Every OpenCode lane's turn, four at a time: one read takes over a second, so one after another would slow each tick.
     Not more: each read scans OpenCode's whole log, and one that takes too long reads as working."""
-    keys = list({opencode_key(e) for e in r.values() if isinstance(e, dict) and e.get("cli") == "opencode"} - {None})
+    keys = list({opencode_key(e) for e in r.values()
+                 if isinstance(e, dict) and e.get("cli") == "opencode" and e.get("opencodeApi") != "v2"} - {None})
     if keys:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(4) as pool:
             OPENCODE_TURNS.update(zip(keys, pool.map(opencode_turn, keys)))
 
 
+def opencode_activity_v2(v2, e):
+    """Issue #389: a v2 lane's server answers for its own session, behind its password: GET /api/session/active lists the
+    sessions with a turn running. Anything it can't read is an open turn, as on v1."""
+    name, port, sid = e.get("name"), e.get("port"), e.get("session_id")
+    try:
+        s = v2.get_session(name, port, sid, 3) or {}
+    except Exception:
+        s = {}
+    try:
+        running = sid in ((v2.api(name, port, "GET", "/session/active", timeout=3) or {}).get("data") or {})
+    except Exception:
+        running = True
+    t = s.get("time")
+    return to_epoch(t.get("updated") if isinstance(t, dict) else None), running
+
+
 def opencode_activity(e):
     if not e.get("port") or not e.get("session_id"):
         return 0, None
+    v2 = opencode_v2(e)
+    if v2:
+        return opencode_activity_v2(v2, e)
     key = opencode_key(e)
     if not key:
         return 0, True  # a damaged row: nothing can be read, and a guess of idle could park a working lane
@@ -1847,7 +1885,12 @@ def collect_codex(sid):
 def collect_opencode(e):
     data = None
     port, sid = e.get("port"), e.get("session_id")
-    if port:
+    v2 = opencode_v2(e)
+    if v2:
+        data = v2.messages(e)
+        if data is None:
+            return None
+    elif port:
         try:
             data = http_json("http://127.0.0.1:%s/session/%s/message" % (port, sid), 5)
         except Exception:
@@ -2044,6 +2087,9 @@ def cmd_handoff(args):
 
 
 def opencode_messages(e):
+    v2 = opencode_v2(e)
+    if v2:
+        return v2.messages(e)
     port, sid = e.get("port"), e.get("session_id")
     if port:
         try:
@@ -2566,8 +2612,13 @@ cmd_park() {
     fbefore=$(pyh compactfails "$name" base)  # issue #604: failures already on screen or in the transcript don't count
     # never splice /compact into text someone is typing (Q158): the mesh's guarded typer types only into an empty,
     # quiet prompt, under the per-pane wake lock, and sends Enter only once the box reads exactly /compact
-    res=$(python3 "$HERE/../lib/fleet_mesh.py" type "$pane" /compact "$cli" 2>&1) \
-      || die "can't type /compact into $name (${res:-no detail}); not parked, try again once its input box is clear (fleet park $name --no-compact parks without the compact)"
+    if [ "$cli" = opencode ] && [ "$(roster_get "$name" opencodeApi)" = v2 ]; then # issue #389: v2 has a route for it, so nothing is typed
+      res=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_opencode.py" compact "$name" "$(roster_get "$name" port)" "$(roster_get "$name" session_id)" 2>&1) \
+        || die "can't ask OpenCode to compact $name (${res:-no detail}); not parked (fleet park $name --no-compact parks without the compact)"
+    else
+      res=$(python3 "$HERE/../lib/fleet_mesh.py" type "$pane" /compact "$cli" 2>&1) \
+        || die "can't type /compact into $name (${res:-no detail}); not parked, try again once its input box is clear (fleet park $name --no-compact parks without the compact)"
+    fi
     flog "$name compact requested (finished compactions before: $before, failed before: ${fbefore%%$'\t'*})"
     # issue #604: each read checks the finished-compaction record first, then a failure the CLI itself reports (its
     # transcript, or a new line on its pane: Kiro writes nothing else), so a refused compact fails now, not after the bound

@@ -39,6 +39,7 @@ cat > "$T/cli" <<EOF
 #!/usr/bin/env python3
 import os, sys, time
 if sys.argv[1:2] in (["mcp"], ["--version"]): sys.exit(0)
+if sys.argv[1:] == ["--help"]: print("--port --agent --model"); sys.exit(0)  # OpenCode v1's flags: fleet reads them (#389)
 p = "$T/argv/" + os.environ.get("FLEET_NAME", "none")
 with open(p + ".new", "wb") as f: f.write(b"".join(os.fsencode(a) + b"\0" for a in sys.argv[1:]))
 os.rename(p + ".new", p)

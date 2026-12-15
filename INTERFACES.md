@@ -324,7 +324,7 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
 
   `fleet reopen` of a standing desk whose `fleet desks up` fails with no pane left retries once (on the handoff when the row has no session), then falls back to the newest `lastWorking` entry on another CLI (else the newest `deskMoves` or `cliMoves` entry): it puts those settings on the row and resumes that session. ROUTE and DECIDE each get one record-only line naming the CLI and session it came back on; when no such entry exists, one line says so and the row keeps its session. A desk whose desks up launched a pane that then failed its proof is not retried (it would find the desk already live).
   If Codex shows any other blocking modal (workspace or hook trust, model or config migration, archived session, working directory, question or approval), the launcher sends zero keys, closes the pane, and fails naming the prompt. If Codex shows a sign-in or account-mismatch prompt (or an ACP auth error), the launcher sends zero keys, closes the pane, and routes an ask to AUTH (`fleet auth ask`, unless the lane itself is `AUTH`).
-- opencode: pick a free port (python3 socket bind 0), unset inherited `OPENCODE_CONFIG`, `OPENCODE_PERMISSION`,
+- opencode v1: pick a free port (python3 socket bind 0), unset inherited `OPENCODE_CONFIG`, `OPENCODE_PERMISSION`,
   `OPENCODE_ALWAYS_NOTIFY_UPDATE`, `OPENCODE_ENABLE_QUESTION_TOOL`, `OPENCODE_EXPERIMENTAL`,
   `OPENCODE_EXPERIMENTAL_PLAN_MODE` and `OPENCODE_EXPERIMENTAL_WORKSPACES` (before `--env` overrides), export
   `OPENCODE_DISABLE_AUTOUPDATE=1` and (except on `--role probe`, which sets no `OPENCODE_CONFIG_CONTENT` so its installed
@@ -347,6 +347,15 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   newest session in the dir can be another lane's). Either way, a session id another live roster row already holds fails the launch,
   naming both lanes, and is not kept in the roster. Goal proof (goal mode): that session's
   `.metadata.goal.state == "active"` or its title starts with `▶`, wait <= 90 s.
+- opencode v2 (#389; `lib/fleet_opencode.py detect BIN` reads `--help` and prints `v1` or `v2`, else the launch fails): the lane script
+  runs `fleet_opencode.py run NAME --bin B --port P --dir D [--agent fleet-<role>] [--model M] (--prompt-file F | --sid ID)`. It starts
+  `opencode serve --stdio` on 127.0.0.1:P with a fresh password in `OPENCODE_PASSWORD` (`--stdio` drops it from the server's environment, so
+  shell tools don't inherit it, and ends the server when the runner's pipe closes), checks that the rules in `GET /api/agent` have the role agent
+  and each deny and turned-off tool of its `opencode.json` entry (else the lane does not start; no `--agent`: no check), creates or checks the session, and attaches the
+  TUI (`--server URL --session ID`). Lane files, `$FLEET_STATE/opencode/NAME/` (0700): `opencode/service.json` (url and password, 0600, removed
+  at lane end; the dir is the lane's `XDG_STATE_HOME`), `lane.json` (the session, or why there is none; what the proof reads), `serve.log`.
+  The kit never puts the password in argv, the roster, a log or the pane. The server stops with the TUI or its pane. Roster: `opencodeApi: "v2"` (null: v1).
+  Goal proof: same title and metadata rule. `--transport acp` is refused on v2.
 - kiro: `kiro-cli chat --agent-engine v3 --trust-all-tools --trust-workspace [--agent fleet-<role>] [--model <m>] "$(cat <txt>)"`
   (resume: `... --resume-id sess_<uuid>`, followed by the goal file prompt if a goal file exists). Goal mode: the first prompt's leading `/goal ` becomes
   `/goal --max $FLEET_KIRO_GOAL_MAX ` (default 20; the `/goal ` prefix check runs on the original text, the length check on the rewritten text). Session id: poll (<= 60 s)
@@ -883,6 +892,7 @@ Delivery (`deliver(frm, to, text)`): always append to inbox/<to>.jsonl, then wak
 - codex: `$FLEET_CODEX_BIN queue --thread <to> --message "[fleet] message from <frm>: run peer_inbox to read it"` (PROVEN wakes an idle TUI). The pointer, never the message text (#698, Q994): the text is read from the inbox. A lane with no fleet MCP gets ` (no peer_inbox tool? read <inbox file>)` added, as typed wakes do.
 - ACP transport (any cli): the host's `prompt` verb with the same pointer (#698, Q994), never the message text.
 - opencode: `POST http://127.0.0.1:<port>/session/<session_id>/prompt_async` JSON `{"agent":"<launch agent>","parts":[{"type":"text","text":"[fleet message from <frm>] <text>"},{"type":"text","text":"(fleet: run peer_inbox now for any other unread messages)"}]}` (PROVEN, 204). `agent` is the `--agent` that follows `--port N` on the CLI's own line of `$FLEET_STATE/launch/<name>.sh` (the last line naming a `--port`), and is left out when no valid one is found there (#554). A lane with no fleet MCP gets ` (no peer_inbox tool? read <inbox file>)` added to the second part, as typed wakes do. The first part counts as read (#476), so the hint asks only for the others. Without `agent` the turn runs as OpenCode's default `build` agent, without the role's prompt and deny rules, and OpenCode 1.19.0 answers 204 to an agent it lacks and drops the message, so the kit never guesses one from the role. A POST that lands mid-turn queues and keeps its agent (PROVEN on 1.19.0).
+  a row with `opencodeApi: "v2"`: `POST /api/session/<session_id>/prompt` with the lane's basic auth ; one `text`: the message, then the same inbox hint (PROVEN, 2.2.5)
 - claude, sent through an MCP tool (`peer_send`, `decision_open`, `decision_answer`) by a live fleet Claude lane's own
   MCP server (`CLAUDECODE=1`, `FLEET_NAME` = sender, roster cli claude) to a live (not parked, not done) Claude lane:
   NO typed wake. (`fleet send`, `fleet_mesh.py send` and the WATCH, probe and DECISIONS engines never take this
@@ -2022,7 +2032,7 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   (issue #88: `{"deny": [...]}` in Claude rule syntax, the role's Bash/Edit/Write/NotebookEdit fences, enforced by
   `lib/fleet_role_guard.py hook <role>`, which answers only `deny` or nothing), `roles/<role>.codex.toml` (Codex profile body:
   `developer_instructions` from the role file, `[mcp_servers.fleet] enabled_tools` list),
-  `roles/<role>.opencode.json` (an OpenCode v1 agent object: `prompt`, `tools`, `permission`),
+  `roles/<role>.opencode.json` (an OpenCode agent object in v1's form, which v2 also reads: `prompt`, `tools`, `permission`),
   `roles/<role>.kiro.json` (a Kiro V3 agent: `tools`, `includeMcpJson`, `permissions.rules` with capability `shell`, effect `deny`),
   `roles/<role>.agy.json` (only `permissions.deny`, merged into the lane's `--settings`) and `roles/<role>.agy.md`
   (agent frontmatter: `name`, `description`, `mainAgent: true`, `inheritMcp: true`, `tools`; the installer appends roles/<role>.md as the body).
@@ -2615,10 +2625,10 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   later `Goal cleared` / `Goal paused` marker appears -> stopped (those two strings are from the docs, UNVERIFIED in jsonl).
   A marker is a `system` row's content or a user row whose string content starts with `<local-command-stdout>`; the
   same text quoted in a tool result or chat is ignored (issue #125); codex = `thread_goals.status` (active -> active; complete -> achieved; else stopped);
-  opencode = `GET /session/<id>` (falling back to the `GET /session` list): the title's leading icon first, the same
+  opencode = `GET /session/<id>` (falling back to the `GET /session` list; v2: `GET /api/session/<id>`): the title's leading icon first, the same
   rule as the launch proof (`▶` -> active, `✓` -> achieved, `⏸` / `⛔` -> stopped), else `.metadata.goal.state`
   (active -> active; complete|completed|achieved -> achieved; other -> stopped); no icon and no metadata goal -> none.
-  The goal plugin's metadata write is dropped on real lanes (`metadata` null), so the title is the usual source (issue #125);
+  The goal plugin's metadata write is dropped on real lanes (`metadata` null), so the title is the usual source (issue #125); the plugin does not support v2 yet, so a met goal stays active there (#389);
   kiro = the `goal` workflow markers in messages.jsonl (`_kiro/workflow/run_start` -> active; `run_complete` with status
   `completed` -> achieved; any other status -> stopped; a goal stopped at max iterations: UNVERIFIED, never observed);
   agy = `transcript_full.jsonl` rows: a `USER_INPUT` with `/goal is a [Slash Command]` metadata -> active; a later
@@ -2723,9 +2733,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
     (`roster.json`, then `archive/roster-*.json`) by session id. Claude Code writes pr-link when a session links a PR, so
     a review session can link one it did not open: these rows say "linked".
 - `fleet park NAME [--no-compact] [--force]`: refuses a lane that owns a pr-loop whose PR waits on us unless `--force`
-  (`fleet pr-loop lane-state`). It first types `/compact` (guarded: only into an empty, quiet prompt, else it
+  (`fleet pr-loop lane-state`). It first types `/compact` (an OpenCode v2 lane: `POST /api/session/<id>/compact` instead; others guarded: only into an empty, quiet prompt, else it
   refuses with `FAIL can't type /compact into NAME (busy <why>)`) and waits <= FLEET_COMPACT_WAIT (600 s, read every FLEET_COMPACT_POLL, 1 s) for the CLI's
-  finished-compaction record (claude `compact_boundary`, codex `compacted`, opencode completed `summary` message, kiro `tombstone` line with `kind` `summarization` in messages.jsonl, agy a
+  finished-compaction record (claude `compact_boundary`, codex `compacted`, opencode completed `summary` message (v2: a `compaction` message with status `completed`), kiro `tombstone` line with `kind` `summarization` in messages.jsonl, agy a
   `SYSTEM` `CHECKPOINT` row starting `# Resuming from a compaction` in transcript_full.jsonl, PROVEN written by `/compact` on 1.5.13),
   refusing to park when it never appears or the transcript is unreadable; roster gets `compactedAt`. Then it stops the CLI cleanly (claude/codex: send `C-c` twice then wait <= 20 s for the pid to exit,
   then `kill`; opencode, kiro and agy: same; Kiro exits ~1 s, PROVEN; agy exits on the double `C-c`, PROVEN), `tmux kill-window`/`kill-pane`, sets status parked, parkedAt, resume command.
@@ -2747,7 +2757,7 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   script (`fleet launch --transport tmux --dry-run ... resume <id>`, the reopen's own flags, `## script PATH` then the body)
   without the liveness, spend and fresh-context checks; refused with `--fresh` or without a session id. A live `--transport acp`
   row whose handoff TUI holds the session (`acp/NAME.handoff.json` state `starting|tui`, pid alive) is refused: `handed off to its native TUI`.
-  (claude `--resume <id>` with the same name; codex `codex resume <id>`; opencode `-s <id>`; kiro `kiro-cli chat --agent-engine v3 --trust-all-tools --trust-workspace --resume-id <id>`; agy `agy --dangerously-skip-permissions --conversation <uuid>`, PROVEN it resumes the conversation) via `fleet launch ... resume`.
+  (claude `--resume <id>` with the same name; codex `codex resume <id>`; opencode `-s <id>` (v2: `fleet_opencode.py run --sid <id>`); kiro `kiro-cli chat --agent-engine v3 --trust-all-tools --trust-workspace --resume-id <id>`; agy `agy --dangerously-skip-permissions --conversation <uuid>`, PROVEN it resumes the conversation) via `fleet launch ... resume`.
   `--fresh` instead starts a new lane from `$FLEET_STATE/handoff/NAME.md`; if that file is missing, generate it first
   with `fleet handoff NAME` from the transcript (claude jsonl, codex rollout jsonl, opencode `GET /session/<id>/message`
   or `opencode export <id>` if the server is gone, kiro messages.jsonl, agy transcript_full.jsonl, else transcript.jsonl): last user goal, last 20 assistant texts, files touched.
@@ -2834,7 +2844,7 @@ optional for sessions outside the kit, but next to the plugin it loads the mesh 
 | kiro | guarded typed pointer line + Enter | PROVEN kiro-cli 3.5.0 |
 | agy | guarded typed pointer line (`send-keys -l`) + Enter | PROVEN agy 1.5.13 that typed text + Enter starts a turn; the full `peer_inbox` round trip through `fleet launch`: PROVEN by the kit's live proof run (agy 1.5.13) |
 | codex | `codex queue --thread` (body included) | PROVEN |
-| opencode | `POST /session/<id>/prompt_async` (body included) | PROVEN |
+| opencode | `POST /session/<id>/prompt_async`, v2 `POST /api/session/<id>/prompt` (body included) | PROVEN |
 
 The kit itself never writes to Claude's native socket (`messagingSocketPath` in `~/.claude/sessions/<pid>.json`, e.g.
 `/tmp/cc-socks/<pid>.sock`); a Claude sender's own `SendMessage` does (above). Measured on 2.1.330 with an honest plain frame `{"type":"user","message":{"role":"user","content":"..."}}`

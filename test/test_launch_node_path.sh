@@ -33,6 +33,7 @@ printf '#!/bin/sh\necho user-local\n' > "$UN/node"
 printf '#!/bin/sh\necho system\n' > "$T/sys/node"
 cat > "$T/cli" <<'S'
 #!/bin/sh
+[ "${1:-}" != --help ] || { echo "--port --agent --model"; exit 0; }  # OpenCode v1's flags (#389)
 { echo "node=$(command -v node)"; echo "first=${PATH%%:*}"; echo "secret=${LOGIN_ONLY:-unset}"; } > "$FLEET_STATE/$FLEET_NAME.tmp"
 mv "$FLEET_STATE/$FLEET_NAME.tmp" "$FLEET_STATE/$FLEET_NAME.seen"
 exec sleep 300

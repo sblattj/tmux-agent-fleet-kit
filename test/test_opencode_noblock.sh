@@ -243,6 +243,7 @@ PY
 
 cat > "$T/oc-stub-bin" <<EOF
 #!/usr/bin/env bash
+[ "\${1:-}" != --help ] || { echo "--port --agent --model"; exit 0; }  # OpenCode v1's flags (#389)
 exec python3 "$T/oc_dialog_stub.py" "$HERE" "\$@"
 EOF
 chmod +x "$T/oc-stub-bin"

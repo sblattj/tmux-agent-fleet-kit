@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # stub CLI: record argv and env for the fleet tests, then stay alive
+# issue #389: fleet reads --help to tell OpenCode v1 from v2. This is v1 (v2, which refuses these flags: opencode-v2)
+if [ "$*" = --help ]; then printf '  --port\n  -m, --model\n  -s, --session\n  --prompt\n  --agent\n'; exit 0; fi
 printf '%s\n' "$@" > "${FLEET_STATE:?}/stub-opencode.argv"
 # issue #321: the dump is mode 600 before it holds anything, even when an older dump left a 644 file
 ( umask 077; f=$FLEET_STATE/stub-opencode.env; : > "$f"; chmod 600 "$f"; env | sort > "$f" )

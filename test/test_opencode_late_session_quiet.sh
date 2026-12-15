@@ -4,7 +4,7 @@
 . "$(dirname "$0")/opencode_late_session_common.sh"
 
 # ---- (6) a server that never answers (opencode's TUI can stay up blank): the launch says that, not only "no session"
-printf '#!/usr/bin/env bash\n# %s\nexec sleep 300\n' "$T" > "$T/bin/opencode-silent"; chmod +x "$T/bin/opencode-silent"
+printf '#!/usr/bin/env bash\n# %s\n[ "${1:-}" != --help ] || { echo "--port --agent --model"; exit 0; }\nexec sleep 300\n' "$T" > "$T/bin/opencode-silent"; chmod +x "$T/bin/opencode-silent"
 printf 'nobody home\n' > "$T/MUTE.txt"
 out=$(FLEET_OPENCODE_BIN=$T/bin/opencode-silent "$FLEET" launch --cli opencode --dir "$W" MUTE prompt "$T/MUTE.txt" 2>&1); rc=$?
 t "a silent server: the launch fails and says it never answered" has "$rc $out" "opencode for MUTE never answered on port" || printf '    %s\n' "$out"
