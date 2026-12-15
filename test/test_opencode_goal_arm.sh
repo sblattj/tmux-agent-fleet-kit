@@ -18,6 +18,7 @@ export FLEET_CDP_URL=http://127.0.0.1:1
 export CDP_ARTIFACT_DIR=$T/cdp
 export FLEET_PROOF_TIMEOUT=8
 export FLEET_OC_ARM_AFTER=2
+export FLEET_OC_COMPACT_PLUGIN_DIR=$HERE/stubs/opencode-compact-plugin  # #704: no compact plugin refuses an opencode launch
 export FLEET_STOP_WAIT=1
 unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN OPENCODE_GOAL_STATE_PATH
 W=$T/work
@@ -89,6 +90,20 @@ stub '{"OC_STUB_V119": "1"}'
 out=$("$FLEET" launch --cli opencode --dir "$W" ARME prompt "$T/prompt.txt" 2>&1); rc=$?
 t "prompt launch exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
 eq "prompt launch sent no command" 0 "$(posts "$(port ARME)")"
+
+# ---- (4b) issue #801: OpenCode 1.19.0 knows /goal on the command route only from opencode.json's command map. The
+# entry install/opencode.sh writes (test_installs checks it byte for byte) lets the arm through; without it the route
+# answers 500 and the launch fails (live 1.19.0: the same 500, no model request)
+mkdir -p "$T/occfg"
+printf '%s\n' '{"command":{"goal":{"description":"Set a session-scoped goal and auto-continue until complete.","template":"$ARGUMENTS","agent":"build"}}}' > "$T/occfg/with.json"
+printf '%s\n' '{"plugin":[]}' > "$T/occfg/without.json"
+stub "$(jq -nc --arg c "$T/occfg/with.json" '{OC_STUB_V119: "1", OC_STUB_NEED_CMD: $c}')"
+out=$("$FLEET" launch --cli opencode --dir "$W" ARMF goal "$T/goal.txt" 2>&1); rc=$?
+t "with install's /goal command entry: the 1.19.0 goal launch exits 0 with goal=active" bash -c '[ "$2" = 0 ] && printf "%s" "$1" | grep -q "^OK ARMF .*goal=active"' _ "$out" "$rc" || printf '    %s\n' "$out"
+eq "with the entry: the arm was sent once" 1 "$(posts "$(port ARMF)")"
+stub "$(jq -nc --arg c "$T/occfg/without.json" '{OC_STUB_V119: "1", OC_STUB_NEED_CMD: $c}')"
+out=$("$FLEET" launch --cli opencode --dir "$W" ARMG goal "$T/goal.txt" 2>&1); rc=$?
+t "control: without the entry the route refuses /goal and the launch fails" bash -c '[ "$2" != 0 ] && printf "%s" "$1" | grep -q "opencode goal for ARMG not active"' _ "$out" "$rc"
 
 # ---- (5) the helper: state file rules and OPENCODE_GOAL_STATE_PATH
 H=$HERE/../lib/fleet_oc_goal_state.py

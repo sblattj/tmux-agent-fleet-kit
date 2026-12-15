@@ -34,6 +34,8 @@
 #   OC_STUB_SELFARM=1: the model armed the goal itself (the state file is written with the session).
 #   OC_STUB_NOARM=1: the command answers but arms nothing. OC_STUB_CMD_BLOCK=N: it answers after N seconds, like the
 #   real route, which answers only when the turn ends.
+#   OC_STUB_NEED_CMD=<path to opencode.json> (issue #801): like OpenCode 1.19.0, the command route knows a command only
+#   from the config's "command" map: one it lacks answers 500 and arms nothing (live 1.19.0: no turn, no model request).
 # OC_STUB_NOMINE=1: a fresh launch never makes its own session. Settings come from the env, overridden per launch by
 # $FLEET_STATE/oc-stub.json ({"OC_STUB_STATUS": "0", ...}) read at start.
 # argv is recorded to $FLEET_STATE/oc-argv/<port>. A tmux pane does not inherit the test's env, so the tests bake
@@ -125,6 +127,18 @@ class H(http.server.BaseHTTPRequestHandler):
         m = re.fullmatch(r"/session/([^/]+)/command", self.path)
         if not m:
             return self.reply(404, {})
+        if cfg.get("OC_STUB_NEED_CMD"):
+            try:
+                with open(cfg["OC_STUB_NEED_CMD"]) as fh:
+                    known = (json.load(fh).get("command") or {})
+            except (OSError, ValueError, AttributeError):
+                known = {}
+            try:
+                name = json.loads(body).get("command")
+            except (ValueError, AttributeError):
+                name = None
+            if name not in known:
+                return self.reply(500, {"name": "UnknownError", "data": {"message": "Command not found: %s" % name}})
         if cfg.get("OC_STUB_NOARM") != "1":
             arm(m.group(1))
         time.sleep(float(cfg.get("OC_STUB_CMD_BLOCK", "0")))
