@@ -3733,8 +3733,12 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   (order kept, repeats dropped), `--disallow LANE[,LANE]` removes them (each must be on it; an empty result is kept as
   `[]`, reach nothing, plus a `NOTE` line), `--allow-default` deletes the key (the live default list). The three are
   mutually exclusive (exit 2). Each name must pass `fleet_mesh._check_name`; `--allow` on a peer with no `allow` key is
-  refused. Refusals exit 1 with relay.json byte-identical. The write holds `relay/relay.json.lock`, writes
-  `relay.json.tmp` (fchmod 0600, fsync), checks it with `load_config`, then `os.replace`s it; a no-op writes nothing.
+  refused. Refusals exit 1 with relay.json byte-identical. A no-op writes nothing.
+  Every relay.json writer (`init`, `join`, `peer` with `--allow`/`--disallow`/`--allow-default`/`--files`/`--type`/
+  `--auto-forward`/`--renamed-to`, `type`, `rename`) holds `relay/lock/config` (`fleet_relay.config_lock()`) from its
+  read to its write and writes through `fleet_relay.replace_config`: `relay.json.tmp` (fchmod 0600, fsync), checked
+  with `load_config`, then `os.replace`; a check that fails removes the temp file and leaves relay.json as it was. Two
+  writers at once never lose a change (#519).
   `FLEET_ROLE` must be unset or `route` (else exit 1 `role R can't change a peer's allow list`); showing is open.
   `fleet relay restart [--dry-run] [--wait S]` (#519): ROUTE or the human only. Checks relay.json, the token file and
   the rename guard, then under `relay/agent/change.lock` refuses (exit 1, nothing stopped) when no agent is alive, the

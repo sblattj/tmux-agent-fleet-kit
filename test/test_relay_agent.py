@@ -1323,6 +1323,100 @@ def _pid_alive(pid):
     return True
 
 
+# Writer A runs `fleet relay ...` with os.replace wrapped: when it is about to replace relay.json (its read done, its
+# new doc in hand) it marks that and waits, up to a bound, for writer B to finish. Without one lock held from read to
+# write, B reads, writes and exits inside that window and A's stale doc then drops B's change. With the lock, B can't
+# read until A is done, so A's bound runs out (the proof that B was held), A writes, B reads A's change and adds its own.
+_RACER = r"""
+import os, runpy, sys, time
+mark, wait_for, bound = sys.argv[1], sys.argv[2], float(sys.argv[3])
+real = os.replace
+def paused(src, dst, *a, **k):
+    if os.path.basename(dst) == "relay.json" and not os.path.exists(mark):
+        open(mark, "w").close()
+        end = time.monotonic() + bound
+        while time.monotonic() < end and not os.path.exists(wait_for):
+            time.sleep(0.02)
+    return real(src, dst, *a, **k)
+os.replace = paused
+lib = os.environ["RACE_LIB"]
+sys.path.insert(0, lib)
+sys.argv = [os.path.join(lib, "fleet_relay_agent.py")] + sys.argv[5:]  # bin/fleet drops the word relay too
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+class TestRelayConfigWritersRace(RelayAgentBase):
+    """#519: every relay.json writer (peer --allow/--files/--type/--auto-forward/--renamed-to, type, join --peer) holds
+    one lock from its read to its write, so two writers at once never lose a change."""
+    AGENT_WAIT = 1
+    HOLD_S = 5  # how long A holds its write open; B finishing inside it means B was not held
+
+    def _cfg(self):
+        with open(os.path.join(self.a.state, "relay.json")) as fh:
+            return json.load(fh)
+
+    def _race(self, a_args, b_args):
+        d = tempfile.mkdtemp(dir=self.root)
+        mark, b_done = os.path.join(d, "a-writing"), os.path.join(d, "b-done")
+        pa = subprocess.Popen([sys.executable, "-c", _RACER, mark, b_done, str(self.HOLD_S)] + list(a_args),
+                              env=dict(self.a.env, RACE_LIB=LIB), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              stdin=subprocess.DEVNULL, universal_newlines=True)
+        try:
+            end = time.monotonic() + 60
+            while not os.path.exists(mark) and pa.poll() is None and time.monotonic() < end:
+                time.sleep(0.02)
+            if not os.path.exists(mark):
+                pa.kill()
+                out, err = pa.communicate(timeout=60)
+                self.fail("writer A never reached its relay.json write: %s\n%s%s" % (a_args, out, err))
+            pb = subprocess.Popen([FLEET] + list(b_args), env=self.a.env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, universal_newlines=True)
+            out_b, err_b = pb.communicate(timeout=120)
+            open(b_done, "w").close()
+            out_a, err_a = pa.communicate(timeout=120)
+        finally:
+            for p in (pa, locals().get("pb")):
+                if p is not None and p.poll() is None:
+                    p.kill()
+                    p.wait()
+        self.assertEqual(pa.returncode, 0, "A %s\n%s%s" % (a_args, out_a, err_a))
+        self.assertEqual(pb.returncode, 0, "B %s\n%s%s" % (b_args, out_b, err_b))
+        return self._cfg()
+
+    def test_two_writers_at_once_lose_neither_change(self):
+        self.relay.stop()  # none of these writers calls the relay
+        path = os.path.join(self.a.state, "relay.json")
+        with open(path, "rb") as fh:
+            original = fh.read()
+        join_b = ["relay", "join", "--name", "a", "--endpoint", self.relay.url, "--no-tools",
+                  "--peer", "b=%s:ROUTE,worker-2" % self.b.pub]
+        cases = [
+            ("allow vs files", ["relay", "peer", "b", "--allow", "worker-1"], ["relay", "peer", "b", "--files", "off"],
+             lambda c: (c["peers"]["b"].get("allow"), c["peers"]["b"].get("files")), (["ROUTE", "worker-1"], False)),
+            ("files vs type", ["relay", "peer", "b", "--files", "off"], ["relay", "type", "personal"],
+             lambda c: (c["peers"]["b"].get("files"), c["self"].get("type")), (False, "personal")),
+            ("type vs join", ["relay", "type", "personal"], join_b,
+             lambda c: (c["self"].get("type"), c["peers"]["b"].get("allow")), ("personal", ["ROUTE", "worker-2"])),
+            ("join vs peer type", join_b, ["relay", "peer", "b", "--type", "personal"],
+             lambda c: (c["peers"]["b"].get("allow"), c["peers"]["b"].get("type")), (["ROUTE", "worker-2"], "personal")),
+            ("disallow vs auto-forward off", ["relay", "peer", "b", "--disallow", "ROUTE"],
+             ["relay", "peer", "b", "--auto-forward", "off"],
+             lambda c: (c["peers"]["b"].get("allow"), c["peers"]["b"].get("auto_forward")), ([], False)),
+            ("rename vs type", ["relay", "peer", "b", "--renamed-to", "bb"], ["relay", "type", "personal"],
+             lambda c: ("bb" in c["peers"] and "b" not in c["peers"], c["self"].get("type")), (True, "personal")),
+        ]
+        for name, a_args, b_args, got, want in cases:
+            with self.subTest(name):
+                with open(path, "wb") as fh:
+                    fh.write(original)
+                os.chmod(path, 0o600)
+                after = self._race(a_args, b_args)
+                self.assertEqual(got(after), want, "%s: %s" % (name, json.dumps(after, sort_keys=True)))
+                self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+                self.assertFalse(os.path.exists(path + ".tmp"))
+
+
 class TestRelayRestart(RelayAgentBase):
     """#519: `fleet relay restart` stops the running agent, waits for it to exit, then starts it again with the same
     bound and parent; --dry-run says what it would do and changes nothing; a stopped agent is not started."""

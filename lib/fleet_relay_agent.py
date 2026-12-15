@@ -856,9 +856,10 @@ def cmd_init(argv):
     check_endpoint(a.endpoint)
     trust = _checked_trust(a.trust_ca_file)
     cfg_path = core.config_path()
-    if os.path.exists(cfg_path):
-        raise AgentError("%s already exists; edit it by hand (or move it away first)" % cfg_path)
-    pub, digest = _init_files(a.name, a.endpoint, trust)
+    with _config_lock():  # two inits at once: the second finds the first one's relay.json (#519)
+        if os.path.exists(cfg_path):
+            raise AgentError("%s already exists; edit it by hand (or move it away first)" % cfg_path)
+        pub, digest = _init_files(a.name, a.endpoint, trust)
     print("OK relay.json written: %s" % cfg_path)
     print("name=%s" % a.name)
     print("pub=%s" % pub)
@@ -889,7 +890,7 @@ def _init_files(name, endpoint, trust_ca_file=None):
            "relay": {"kind": "http", "endpoint": endpoint, "token_file": token_file}, "peers": {}}
     if trust_ca_file:
         cfg["relay"]["trust_ca_file"] = trust_ca_file
-    _write_atomic(cfg_path, json.dumps(cfg, indent=2) + "\n")
+    _replace_config(cfg_path, cfg)
     return pub, hashlib.sha256(token.encode()).hexdigest()
 
 
@@ -1126,65 +1127,68 @@ def cmd_join(argv):
         _join_logins(results)
 
     cfg_path = core.config_path()
-    if os.path.exists(cfg_path):
-        cfg = core.load_config()
-        if cfg["self"]["name"] != a.name or cfg["relay"]["endpoint"].rstrip("/") != endpoint:
-            raise AgentError("%s is set up for fleet %s on %s; refusing to change it (move it away to start over)"
-                             % (cfg_path, cfg["self"]["name"], safe_url(cfg["relay"]["endpoint"])))
-        pub = self_pub(cfg)
-        digest = hashlib.sha256(core.relay_token(cfg).encode()).hexdigest()
-        _step(results, "init", "ok", "reusing %s (fleet %s)" % (cfg_path, a.name))
-    else:
-        pub, digest = _init_files(a.name, endpoint, trust)
-        _step(results, "init", "done", "wrote %s, key and token (0600) under %s" % (cfg_path, core.relay_dir("secrets")))
+    with _config_lock():
+        if os.path.exists(cfg_path):
+            cfg = core.load_config()
+            if cfg["self"]["name"] != a.name or cfg["relay"]["endpoint"].rstrip("/") != endpoint:
+                raise AgentError("%s is set up for fleet %s on %s; refusing to change it (move it away to start over)"
+                                 % (cfg_path, cfg["self"]["name"], safe_url(cfg["relay"]["endpoint"])))
+            pub = self_pub(cfg)
+            digest = hashlib.sha256(core.relay_token(cfg).encode()).hexdigest()
+            _step(results, "init", "ok", "reusing %s (fleet %s)" % (cfg_path, a.name))
+        else:
+            pub, digest = _init_files(a.name, endpoint, trust)
+            _step(results, "init", "done", "wrote %s, key and token (0600) under %s" % (cfg_path, core.relay_dir("secrets")))
 
     if trust:
-        with open(cfg_path) as f:
-            doc = json.load(f)
-        if not isinstance(doc.get("relay"), dict):
-            doc["relay"] = {}
-        if doc["relay"].get("trust_ca_file") != trust:
-            doc["relay"]["trust_ca_file"] = trust
-            _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
-            _step(results, "trust", "done", "relay.trust_ca_file set (strict X.509 relaxed for that one CA only)")
+        with _config_lock():
+            with open(cfg_path) as f:
+                doc = json.load(f)
+            if not isinstance(doc.get("relay"), dict):
+                doc["relay"] = {}
+            if doc["relay"].get("trust_ca_file") != trust:
+                doc["relay"]["trust_ca_file"] = trust
+                _replace_config(cfg_path, doc)
+                _step(results, "trust", "done", "relay.trust_ca_file set (strict X.509 relaxed for that one CA only)")
     if peers:
         import fleet_accounts
         try:
             fleet_accounts.exclusions(core.load_config())
         except (OSError, ValueError, RecursionError) as error:
             raise AgentError("cannot read or save account claim exclusions; check private state") from error
-        with open(cfg_path) as f:
-            doc = json.load(f)
-        if not isinstance(doc.get("peers"), dict):
-            doc["peers"] = {}  # a list, null or other non-object counts as empty, as load_config reads it (#336)
-        joined = {}
-        for fleet, peer in peers.items():
-            prev = doc["peers"].get(fleet, {})
-            if not isinstance(prev, dict):
-                prev = {}
-            for kept in ("files", "type", "auto_forward"):  # set by `fleet relay peer`; a join rerun keeps them (#362, #577)
-                if kept in prev:
-                    peer[kept] = prev[kept]
-            if "allow" not in peer and "allow" in prev:  # FLEET=PUB with no lane list keeps the list (#519)
-                peer["allow"] = prev["allow"]
-            key = base64.b64decode(peer["pub"], validate=True)
-            policy = prev.get("account_claims")
-            if policy is True and base64.b64decode(prev["pub"], validate=True) != key:
-                policy = None
-            joined[fleet] = {"account_claims": policy, "pub": key}
-        try:
-            excluded_names, excluded_keys = fleet_accounts.exclusions({"peers": joined})
-        except (OSError, ValueError, RecursionError) as error:
-            raise AgentError("cannot save account claim exclusions; check private state") from error
-        for fleet, peer in peers.items():
-            record = joined[fleet]
-            if record["account_claims"] is True:
-                peer["account_claims"] = True
-            elif fleet in excluded_names or record["pub"].hex() in excluded_keys:
-                peer["account_claims"] = False
-                _step(results, "account-claims", "ok", "kept peer %s excluded from account claims" % fleet)
-            doc["peers"][fleet] = peer
-        _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
+        with _config_lock():  # read to write under the lock every relay.json writer takes (#519)
+            with open(cfg_path) as f:
+                doc = json.load(f)
+            if not isinstance(doc.get("peers"), dict):
+                doc["peers"] = {}  # a list, null or other non-object counts as empty, as load_config reads it (#336)
+            joined = {}
+            for fleet, peer in peers.items():
+                prev = doc["peers"].get(fleet, {})
+                if not isinstance(prev, dict):
+                    prev = {}
+                for kept in ("files", "type", "auto_forward"):  # set by `fleet relay peer`; a join rerun keeps them (#362, #577)
+                    if kept in prev:
+                        peer[kept] = prev[kept]
+                if "allow" not in peer and "allow" in prev:  # FLEET=PUB with no lane list keeps the list (#519)
+                    peer["allow"] = prev["allow"]
+                key = base64.b64decode(peer["pub"], validate=True)
+                policy = prev.get("account_claims")
+                if policy is True and base64.b64decode(prev["pub"], validate=True) != key:
+                    policy = None
+                joined[fleet] = {"account_claims": policy, "pub": key}
+            try:
+                excluded_names, excluded_keys = fleet_accounts.exclusions({"peers": joined})
+            except (OSError, ValueError, RecursionError) as error:
+                raise AgentError("cannot save account claim exclusions; check private state") from error
+            for fleet, peer in peers.items():
+                record = joined[fleet]
+                if record["account_claims"] is True:
+                    peer["account_claims"] = True
+                elif fleet in excluded_names or record["pub"].hex() in excluded_keys:
+                    peer["account_claims"] = False
+                    _step(results, "account-claims", "ok", "kept peer %s excluded from account claims" % fleet)
+                doc["peers"][fleet] = peer
+            _replace_config(cfg_path, doc)
         _step(results, "peers", "done", "set %s" % ", ".join(sorted(peers)))
     cfg = core.load_config()
     _step(results, "check", "ok", "relay.json OK: peers %s" % (", ".join(cfg["peers"]) or "none yet"))
@@ -1283,23 +1287,29 @@ def cmd_peer(argv):
             cfg_path = core.config_path()
             with open(cfg_path) as f:
                 doc = json.load(f)
-            peer = doc["peers"][a.fleet]
+            peer = (doc.get("peers") or {}).get(a.fleet)
+            if not isinstance(peer, dict):
+                raise AgentError("peer %s left relay.json while this edit waited; nothing was written" % a.fleet)
             changed = _edit_allow(peer, a.fleet, names if a.allow is not None else None,
                                   names if a.disallow is not None else None, a.allow_default)
             if changed:
                 _replace_config(cfg_path, doc)
         cfg = core.load_config()  # a running agent rereads relay.json on its next pump (#589); no restart
     if a.files is not None or a.type is not None or a.auto_forward is not None:
-        cfg_path = core.config_path()
-        with open(cfg_path) as f:
-            doc = json.load(f)
-        if a.files is not None:
-            doc["peers"][a.fleet]["files"] = a.files == "on"
-        if a.type is not None:
-            doc["peers"][a.fleet]["type"] = a.type
-        if a.auto_forward is not None:
-            doc["peers"][a.fleet]["auto_forward"] = a.auto_forward == "on"
-        _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
+        with _config_lock():  # read to write under the lock every relay.json writer takes (#519)
+            cfg_path = core.config_path()
+            with open(cfg_path) as f:
+                doc = json.load(f)
+            peer = (doc.get("peers") or {}).get(a.fleet)
+            if not isinstance(peer, dict):
+                raise AgentError("peer %s left relay.json while this edit waited; nothing was written" % a.fleet)
+            if a.files is not None:
+                peer["files"] = a.files == "on"
+            if a.type is not None:
+                peer["type"] = a.type
+            if a.auto_forward is not None:
+                peer["auto_forward"] = a.auto_forward == "on"
+            _replace_config(cfg_path, doc)
         cfg = core.load_config()  # a running agent rereads relay.json on its next pump (#589); no restart
     record_exclusions_for_inspection(cfg)
     p = cfg["peers"][a.fleet]
@@ -1356,37 +1366,20 @@ def _edit_allow(peer, fleet, add, drop, default):
     return True
 
 
-class _config_lock:
-    """relay/relay.json.lock: one read-modify-write of relay.json by this verb at a time, so two edits never lose one."""
-
-    def __enter__(self):
-        core = _core()
-        os.makedirs(core.relay_dir(), mode=0o700, exist_ok=True)
-        self.f = open(core.relay_dir("relay.json.lock"), "a")
-        fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
-        return self
-
-    def __exit__(self, *a):
-        self.f.close()
+def _config_lock():
+    """relay/lock/config: every relay.json writer (init, join, peer, type, rename) holds it from its read to its
+    write, so two edits never lose one (#519)."""
+    return _core().config_lock()
 
 
 def _replace_config(cfg_path, doc):
-    """Write relay.json atomically (mode 600), but only once the new text loads: a temp file is written, checked with
-    load_config and moved into place; a refusal removes it and leaves relay.json as it was."""
+    """fleet_relay.replace_config: temp file (mode 600), checked with load_config, then moved into place; a refusal
+    leaves relay.json as it was."""
     core = _core()
-    tmp = cfg_path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)  # a stale temp file keeps its own mode through O_CREAT
-    with os.fdopen(fd, "w") as f:
-        f.write(json.dumps(doc, indent=2) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
     try:
-        core.load_config(tmp)
-    except (core.RelayError, ValueError) as e:
-        os.unlink(tmp)
+        core.replace_config(doc, cfg_path)
+    except core.RelayError as e:
         raise AgentError("the edit would not load (%s); relay.json was left as it was" % e)
-    os.replace(tmp, cfg_path)
 
 
 def cmd_type(argv):
@@ -1398,11 +1391,12 @@ def cmd_type(argv):
     a = ap.parse_args(argv)
     cfg = core.load_config()  # refuses a broken relay.json before anything is written
     if a.type is not None:
-        cfg_path = core.config_path()
-        with open(cfg_path) as f:
-            doc = json.load(f)
-        doc["self"]["type"] = a.type
-        _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
+        with _config_lock():  # read to write under the lock every relay.json writer takes (#519)
+            cfg_path = core.config_path()
+            with open(cfg_path) as f:
+                doc = json.load(f)
+            doc["self"]["type"] = a.type
+            _replace_config(cfg_path, doc)
         cfg = core.load_config()  # a running agent takes self.type on its next pump, like a peer setting (#589)
     print("fleet %s: type=%s" % (cfg["self"]["name"], core.type_label(cfg["self"]["type"])))
     return 0
@@ -1570,7 +1564,7 @@ def cmd_rename(argv):
         core.write_rename_journal(j)
         print("OK relay renamed %s -> %s (alias %s kept until %s)" % (old, new, old, _iso(j["grace_until"])))
     if not steps.get("config"):
-        with core._Lock("config"):
+        with _config_lock():
             path = core.config_path()
             with open(path) as f:
                 doc = json.load(f)
@@ -1578,7 +1572,7 @@ def cmd_rename(argv):
             prev = [p for p in me_doc.get("previous_names") or [] if isinstance(p, dict) and p.get("name") not in (old, new)]
             prev.append({"name": old, "until": j.get("grace_until")})
             me_doc["name"], me_doc["previous_names"] = new, prev
-            core._write_private(path, json.dumps(doc, indent=2) + "\n")
+            _replace_config(path, doc)
             cfg = core.load_config()
         steps["config"] = _now_iso()
         core.write_rename_journal(j)

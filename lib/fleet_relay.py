@@ -1203,6 +1203,35 @@ def read_rename_journal():
     return doc
 
 
+def config_lock():
+    """The one lock every relay.json writer holds from its read to its write, so two edits never lose one (#519)."""
+    return _Lock("config")
+
+
+def replace_config(doc, path=None):
+    """Write relay.json atomically, mode 0600, and only once the new text loads: a temp file is written, checked with
+    load_config and moved into place; a refusal removes it and leaves relay.json as it was. The caller holds
+    config_lock() across its read and this write (#519)."""
+    path = path or config_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)  # a stale temp file from a crash keeps its own mode through O_CREAT
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(doc, indent=2) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        load_config(tmp)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+
+
 def write_rename_journal(doc):
     _write_private(rename_journal_path(), json.dumps(doc, indent=2, sort_keys=True) + "\n")
 
@@ -1391,7 +1420,7 @@ def rename_peer(old, new, *, until=None, via="hand"):
     """Re-key peer OLD as NEW in relay.json: the entry keeps every field it had (allow, files, account_claims, pub),
     OLD goes to renamed_peers (so OLD@... addresses and mail sealed as OLD still reach it), and the per-peer state
     moves. Returns a one-line detail; raises RelayError. Re-runnable: a done rename returns "already"."""
-    with _Lock("config"):
+    with config_lock():
         cfg = load_config()
         path = config_path()
         with open(path) as f:
@@ -1415,8 +1444,7 @@ def rename_peer(old, new, *, until=None, via="hand"):
         renamed.pop(new, None)  # a peer renaming back to a name it had
         renamed[old] = {"new": new, "at": int(time.time()), "until": until}
         doc["renamed_peers"] = renamed
-        _write_private(path, json.dumps(doc, indent=2) + "\n")
-        load_config()  # what was written still loads
+        replace_config(doc, path)  # checked before it replaces relay.json
     detail = "peer fleet %s is now %s (%s); allow, files and account_claims kept%s" % (
         old, new, via, "; moved %s" % ", ".join(moved) if moved else "")
     mesh.log("relay: %s" % detail)
