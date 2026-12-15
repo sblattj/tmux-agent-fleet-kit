@@ -2956,6 +2956,20 @@ cmd_reopen() {
       die "$name: ${srh:-fleet tmux-socket restart in progress}"
     fi
   fi
+  # issue #827: nor a desk while a fleet desks up holds the desks layout lock (#228). This reopen would hold the desk's
+  # lane lock while its own desks up waits on the layout lock, and the running desks up needs that lane lock to start
+  # the desk: it fails. The message waits in the inbox; that desks up, or the next wake, brings the desk back.
+  if [ "$formsg" = 1 ] && [ "$natv" = 0 ]; then
+    local dlh  # the holder's pid (lib/fleet_desks_lock.sh); a gone holder is stale and blocks nothing
+    case $name:$(roster_get "$name" role) in
+      ROUTE:route|DECIDE:decide|AUTH:auth|WATCH:watch|LEARN:learn|BROWSE:browse|LISTEN:listen|OUTBOX:outbox|INBOX:inbox)
+        dlh=$(readlink "$STATE/locks/desks-layout" 2>/dev/null || true)
+        if [ -n "$dlh" ] && kill -0 "$dlh" 2>/dev/null; then
+          flog "$name reopen for a message refused: fleet desks up in progress (pid $dlh)"
+          die "$name has a fleet desks up in progress (pid $dlh): not reopened for a message; the message waits in its inbox"
+        fi ;;
+    esac
+  fi
   [ "$natv" = 1 ] || lock_lane_command "$name" "$HERE/fleet-lifecycle" reopen "${original_argv[@]}"
   if desk_is_off "$name"; then
     jq -e --arg d "$name" '.[$d].retired == true' "$STATE/desks-off.json" >/dev/null 2>&1 \

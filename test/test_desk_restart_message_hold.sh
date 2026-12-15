@@ -5,6 +5,7 @@
 # reached the desk. Now the message waits in the inbox while the restart's runner lives, the restart brings the desk
 # back on its own, and its done line wakes it. A restart lock whose pid is dead or is not a restart runner is stale and
 # never holds a reopen back; a runner killed after its stop leaves a follower that reopens the desk for the message.
+# Issue #827: nor does a message reopen a desk while a fleet desks up holds the desks layout lock.
 # Private tmux server, temp FLEET_STATE and FLEET_CLAUDE_HOME, a stub claude. MESSAGE_HOLD_TEST_FLEET: run against an
 # older tree for a red run. Exit 1 on any FAIL.
 set -u
@@ -179,6 +180,31 @@ out=$(FLEET_RESTART_RUNNER=$FAKE python3 "$KIT/lib/fleet_mesh.py" send desk-rest
 t "(4) the runner's own line reopens DECIDE" has "$out" "reopened DECIDE" || printf '    %s\n' "$out"
 t "(4) DECIDE is live" until_ok 40 live DECIDE
 kill "$FAKE" 2>/dev/null; FAKE=; rm -rf "${LK:?}"
+
+# ---- (5) issue #827: a message never reopens a desk while a fleet desks up holds the desks layout lock (#228). That
+# reopen would hold the desk's lane lock while its own desks up waited on the layout lock, and the running desks up,
+# needing the lane lock to start the desk, failed with "DECIDE has a lifecycle command in progress". A holder whose
+# pid is gone is stale and blocks nothing.
+DL=$FLEET_STATE/locks/desks-layout
+t "setup (5): DECIDE is stopped" stop_decide
+mkdir -p "${DL%/*}"; sleep 300 </dev/null >/dev/null 2>&1 & FAKE=$!; rm -f "$DL"; ln -s "$FAKE" "$DL"
+n5=$(reopens)
+out=$(FLEET_ROLE=worker FLEET_NAME=w1 "$FLEET" reopen DECIDE --for-message 2>&1); rc=$?
+t "(5) a reopen --for-message of a desk is refused while a desks up holds the layout lock" test $rc -ne 0
+t "(5) its refusal names the desks up" has "$out" "fleet desks up in progress (pid $FAKE)" || printf '    %s\n' "$out"
+t "(5) the refusal is in the fleet log" grep -q "DECIDE reopen for a message refused: fleet desks up in progress" "$FL"
+out=$(send_route "message during a desks up 827"); rc=$?
+t "(5) the send exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+t "(5) the message is in DECIDE's inbox" grep -q "message during a desks up 827" "$IN"
+sleep 2
+t "(5) DECIDE stays down while the desks up holds the lock" notlive DECIDE
+eq "(5) no reopen ran" "$n5" "$(reopens)"
+kill "$FAKE" 2>/dev/null; wait "$FAKE" 2>/dev/null; FAKE=
+out=$(send_route "message after a desks up died 827"); rc=$?
+t "(5) a stale layout lock (holder gone) holds nothing: the send reopened DECIDE" has "$out" "reopened DECIDE" \
+  || printf '    %s\n' "$out"
+t "(5) DECIDE is live" until_ok 40 live DECIDE
+rm -f "$DL"
 
 echo
 [ "$FAILS" -eq 0 ] && echo "ALL PASS" || echo "$FAILS FAIL"
