@@ -4,6 +4,8 @@
 While PR lanes are on, it reads the open PRs of the human on the prSweep hosts (only repos in prSweep.repos) and sends
 DECIDE one `PR-SWEEP` line for those that newly wait on us. DECIDE's intake passes it to ROUTE, whose `fleet pr-loop
 sweep FILE` gives each PR its lane. This command starts no lane, posts nothing, reads no tickets and asks about no repo.
+Issue #817: a PR owned by the one live worker lane whose own goal names it is not reported; when the shared lane,
+WATCH or a gone lane holds its row, the row moves to that lane (`OWNED KEY lane=NAME`), as `dedicate --lane` moves it.
 
 Without a watch.json on a fleet that never used PR lanes (a 1.0 fleet that never listed repos; WATCH, which used to
 ask, is retired by #505) it only asks: it searches gh's own account for the human's open PRs (authored, review
@@ -136,6 +138,14 @@ def find_new():
     r = loops.discover(dict(cfg, tickets=[]), found, ask=False)
     lanes.roster()  # unreadable: stop here, or every PR would look like one without a lane
     rows = lanes.registry()["loops"]  # read after the hosts, which can take minutes
+    for ev in r.get("owned") or []:  # issue #817: a PR the shared lane holds goes to the live goal lane that names it
+        try:
+            moved = lanes.adopt_for_goal(ev["key"], ev["owner"])
+        except Exception as e:  # noqa: BLE001  one PR never stops the pass
+            print("FAIL %s: %s" % (ev["key"], " ".join(str(e).split())[:300]))
+            continue
+        if moved:
+            print("OWNED %s lane=%s" % (ev["key"], moved))
     marks, fresh, again, now = {}, [], [], time.time()
     for ev in r["pending"]:
         why = _taken(rows, ev["key"])

@@ -3384,7 +3384,7 @@ On 0.x WATCH's sweep, on 1.0 the schedule's `pr-new` job (`lib/fleet_schedule.py
 - `discover`: writes every snapshot to `$FLEET_STATE/pr-sweep/sweep-<utc>.jsonl` (newest 20 kept; `--out` to choose)
   and prints `PENDING <key> host=<h> as=<role> next="<action>" <url>` per PR waiting on us,
   `OWNED <key> host=<h> as=<role> lane=<lane> next="<action>" <url>` per PR that waits on us but a live lane opened
-  (#277; not counted as pending), `QUIET <key> host=<h>
+  (#277) or the one live goal lane whose goal names it works on (#817; not counted as pending), `QUIET <key> host=<h>
   as=<role> state=<state>` for the rest, one `TASK-CANDIDATE ticket:<ref> <ref> "<title>" <url>` per assigned ticket,
   `NOLIST <why>` when the list is missing or empty, `OFFLIST <n> PR(s) ...` and one `SUGGEST <repo>` per unlisted repo
   (#354), `REPOS <what the ask did>` when WATCH's suggestion step ran,
@@ -3436,7 +3436,7 @@ On 0.x WATCH's sweep, on 1.0 the schedule's `pr-new` job (`lib/fleet_schedule.py
   `babysit` prints `LANE <key> lane=pr-lanes ...` for a PR WATCH doesn't hold.
   Off (`false`): every pending PR goes to DECIDE, exactly as before (no PR-BABYSIT, no `babysit=`).
 - `fleet pr-loop babysit FILE` prints one line per snapshot: `QUIET <key> as=<role> state=<state>` (nothing for us),
-  `LANE <key> lane=<name> ...` (a worker lane holds it), `OWNED <key> lane=<name> ...` (a live lane opened it, #277),
+  `LANE <key> lane=<name> ...` (a worker lane holds it), `OWNED <key> lane=<name> ...` (a live lane opened it, #277, or its goal names it, #817),
   `HEAVY <key> as=author next=...` (lane work; left for DECIDE), `SKIP <key> idle as=<role> waiting=<ids> next=...`
   (unchanged since WATCH's last `update` and every recorded call still open), `SKIP <key> off-list repo=<repo>` (not
   on `prSweep.repos`, #354; never claimed), or `WORK <key> as=<role> next=...`
@@ -4412,7 +4412,8 @@ fleet schedule ensure            start unless it runs, was stopped or must wait 
   `watch.json` and PR lanes off (a fleet that never used them) it takes the human's open PRs from `gh` search (authored, review
   requested, reviewed), reads none, and opens one DECIDE call offering their repos (`fleet_pr_repos.reconcile`). Search or ask failed:
   exit 1. No `gh`, or `gh` not signed in (`gh auth token` says it found no token): `OK ... skipped`, exit 0; any other `gh` failure goes on to the search and exits 1. When PR lanes were used before (`pr-loops.json` `lanesUsed`)
-  the state is `broken` and it asks nothing.
+  the state is `broken` and it asks nothing. With PR lanes on, a PR the one live worker lane whose own goal names it owns
+  (#817) is not reported, and a row the shared lane, WATCH or a gone lane holds moves to that lane (`OWNED KEY lane=NAME`).
 - Time limits: `pr-lanes` 3600 s, `pr-poll` 1800 s, `pr-new` 1800 s, `decisions` 600 s, `learn` 300 s for each source plus 300 s.
 - `pr-lanes` with exit 75 is `held`, neither a success nor a failure. `learn` fails when its JSON names a source error.
 - After 3 failures in a row ROUTE gets one `SCHEDULE <command> has failed ...` line from `schedule`, and DECIDE too for `pr-lanes`,

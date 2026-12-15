@@ -333,6 +333,31 @@ class FindNew(FinderBase):
                 self.find()
                 self.assertEqual(len(self.lines()), n)
 
+    def test_a_shared_pr_goes_to_the_live_goal_lane_that_names_it(self):
+        """Issue #817 through the timer: the shared lane holds our PR, and a live worker lane whose own goal names it
+        works on it. find-new moves the row to that lane (no loop lane starts); the control, with no such lane, leaves it."""
+        row = {"key": BB, "as": "author", "lane": AUTHORED, "state": "waiting-on-us", "host": "bitbucket"}
+        self.put("rework.goal.json", {"goal": "Rework %s so it passes review" % BB, "phases": [], "gates": {},
+                                      "mustNot": [], "nextAction": "P1", "done": [], "openCalls": []})
+        lane = {"cli": "codex", "role": "worker", "status": "live", "dir": self.state,
+                "goalFile": self.path("rework.goal.json")}
+        for named, owner in ((False, AUTHORED), (True, "rework-seven")):
+            with self.subTest(named=named):
+                self.put("pr-loops.json", {"loops": {BB: dict(row)}})
+                self.put("pr-sweep/finder.json", {})
+                roster = {AUTHORED: {"cli": "codex", "role": "worker", "status": "live", "dir": self.state}}
+                if named:
+                    roster["rework-seven"] = lane
+                self.put("roster.json", roster)
+                out = self.find().stdout
+                rows = json.loads(S.read(self.path("pr-loops.json")))["loops"]
+                self.assertEqual(rows[BB]["lane"], owner, out)
+                self.assertNotIn("handoff", rows[BB])
+                self.assertEqual(("OWNED %s lane=rework-seven" % BB) in out, named, out)
+                self.assertNotIn(BB, " ".join(self.lines()), "the PR is never reported as one without a lane")
+        self.assertNotIn("OWNED", self.find().stdout, "a second pass moves nothing")
+        self.assertFalse(os.path.exists(self.path("stub.log")) and "launch" in S.read(self.path("stub.log")))
+
     def test_only_route_the_human_or_the_timer_runs_it(self):
         self.find(rc=1, FLEET_ROLE="worker", FLEET_NAME="w")
         self.assertEqual((self.calls(), self.lines()), ("", []))

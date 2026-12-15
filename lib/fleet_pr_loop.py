@@ -40,7 +40,7 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
   fleet pr-loop discover [--config F] [--out F] [--json] [--ticket-re RE]
         WATCH's sweep (issue #206): every open PR where the human is the author or a reviewer on each prSweep host
         (github, bitbucket, gitlab, ado), snapshotted into one JSONL file; one PENDING line per PR that waits on us (OWNED
-        instead when a live lane opened it, issue #277), one TASK-CANDIDATE line per assigned ticket. Read-only. ROUTE starts the loops: fleet pr-loop sweep <file>.
+        instead when a live lane opened it, issue #277, or the one live goal lane names it, issue #817), one TASK-CANDIDATE line per assigned ticket. Read-only. ROUTE starts the loops: fleet pr-loop sweep <file>.
   fleet pr-loop find-new
         the 1.x timer's job (part of issue #505): while PR lanes are on, one PR-SWEEP line to DECIDE for the PRs in
         prSweep.repos that newly wait on us and have no lane. Starts no lane, posts nothing. lib/fleet_pr_finder.py.
@@ -1074,7 +1074,7 @@ def babysit(snaps, regex=None, cfg=None):
     """WATCH's pass over snapshots: one (verb, key, detail) per PR. WORK claims the loop for WATCH (lane DESK) and
     names the next action; SKIP: WATCH saw this PR unchanged at its last update and every call it recorded is still
     open, or its repo is off prSweep.repos (#354; CFG, else the box's watch.json); HEAVY: code work, the sweep's
-    PR-SWEEP line takes it to a lane; LANE: a worker lane holds it; OWNED: a live lane opened it (#277); QUIET:
+    PR-SWEEP line takes it to a lane; LANE: a worker lane holds it; OWNED: a live lane opened it (#277) or its goal names it (#817); QUIET:
     nothing waits on us."""
     res = []
     cfg = cfg if cfg is not None else (_repos().sweep_block(state_dir()) or {})

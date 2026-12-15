@@ -1180,7 +1180,7 @@ def adopt_for_goal(key, lane):
     if not (holder in SHARED.values() or holder == loops().DESK or status is None
             or (row.get("goalLane") and status != "live")):
         return None
-    return move(k, lane, "sweep: the goal of %s names this PR" % lane, holder, code_facts(k, row, [entry.get("dir")]),
+    return move(k, lane, "sweep: the goal of %s names this PR" % lane, holder, code_facts(k, row, [(entry or {}).get("dir")]),
                 live=True)
 
 

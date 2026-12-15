@@ -138,6 +138,37 @@ class LiveOwner(Box, unittest.TestCase):
         self.assertGreaterEqual(died, 3)
 
     # ---- the sweep's goal-file rule
+    def test_a_lane_that_stops_before_the_flip_leaves_the_pr_where_it_was(self):
+        self.on()
+        self.start(ONE)
+        self.goal_lane()
+        for n in range(1, 10):  # die at each change in turn until the handoff is written and the flip is not
+            self.assertTrue(self.kill_at(n, "dedicate", ONE, "--lane", LANE), "change %d" % n)
+            if "handoff" in self.row():
+                break
+        self.assertEqual((self.row().get("handoff") or {}).get("step"), "begun")
+        self.assertEqual(self.owner(), AUTHORED)
+        self.edit_lane(LANE, status="parked")
+        out = self.lanes("sync", env=self.as_route(), rc=None).stdout
+        self.assertIn("REFUSED %s" % ONE, out)
+        self.assertEqual(self.check_one_owner(ONE, AUTHORED, LANE), AUTHORED)
+        self.assertNotIn("handoff", self.row())
+        self.assertEqual(self.launched(), [AUTHORED])
+        self.assertEqual(self.wakes(LANE), [])
+
+    def test_the_sweep_takes_a_pr_from_a_lane_that_is_gone(self):
+        self.on()
+        self.start(ONE)
+        roster = self.get("roster.json")
+        del roster[AUTHORED]
+        self.put("roster.json", roster)
+        self.goal_lane()
+        out = self.sweep()
+        self.assertIn("OWNED %s lane=%s" % (ONE, LANE), out)
+        self.assertNotIn("FAIL", out)
+        self.assertEqual(self.owner(ONE), LANE)
+        self.assertNotIn("handoff", self.row())
+
     def test_the_sweep_leaves_a_new_pr_to_the_goal_lane_that_names_it(self):
         self.on()
         self.goal_lane()
