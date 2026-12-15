@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Ctrl+Z is off in fleet panes on a fleet tmux server of its own, and prefix + Ctrl+Z still sends one (fixes #796). A Ctrl+Z suspended a peer fleet's DECIDE desk: lane and desk panes run `bash <lane>.sh` with no interactive shell, so the `fg` Claude Code suggests can't work and the desk looked frozen until a `kill -CONT` on its pid. `fleet desks up` (every run) and the end of every applied `fleet update` now bind C-z in the root table to `display-message 'Ctrl+Z is off (prefix + Ctrl+Z sends it)'` and prefix + C-z (stock `suspend-client`) to `send-keys C-z`, on a `FLEET_TMUX_SOCKET` server only; a shared default server gets nothing, since key tables are server-wide. A C-z binding you set stays yours (then the kit binds neither key): the kit records tmux's own `list-keys` line for what it bound and treats a binding as its own only while it still reads the same. New roles.toml key `tmux_ctrl_z` (`block`, the default, or `off`, which takes out only what the kit set and puts prefix + C-z back as it found it), new `lib/fleet_tmux_ctrl_z.py apply|status`. New `test/test_tmux_ctrl_z.py` (types through a real attached client: a plain Ctrl+Z never reaches the pane, prefix + Ctrl+Z reaches it as one `^Z`, and the control without the binding shows the `^Z`) and `test_every_update_blocks_ctrl_z` in `test/test_migration_v1.py`.
+
 ## v1.0.24 (2026-12-14)
 
 ### Fixed

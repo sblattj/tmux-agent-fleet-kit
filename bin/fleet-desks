@@ -123,6 +123,10 @@
 # twice types a backtick; C-b stays the prefix. On a shared server: the fleet session, its group and later grouped
 # sessions (a session-created hook, #684). A prefix2 or ` binding the human set stays. "off" takes out only what
 # the kit set (lib/fleet_tmux_prefix2.py).
+# roles.toml tmux_ctrl_z (default "block", issue #796): every run binds C-z in the root table to a display-message and
+# prefix C-z to send-keys C-z, on a fleet server of its own only (FLEET_TMUX_SOCKET; a shared server is left alone),
+# so a stray Ctrl+Z can't suspend an agent CLI in a pane with no job control. A C-z the human bound stays; "off" takes
+# out only what the kit set (lib/fleet_tmux_ctrl_z.py).
 # ---
 set -euo pipefail
 
@@ -918,6 +922,13 @@ prefix2_desks() { # issue #647: roles.toml tmux_prefix2 (default `): backtick as
     || echo "WARN tmux prefix2 not applied (python3 lib/fleet_tmux_prefix2.py apply)"
 }
 
+ctrlz_desks() { # issue #796: roles.toml tmux_ctrl_z (default block): Ctrl+Z off in fleet panes, prefix + Ctrl+Z sends it
+  local a=(apply)
+  [ "$dry" = 1 ] && a+=(--dry-run)
+  FLEET_TMUX_SOCKET=$SOCKET FLEET_TMUX_SESSION=$SESSION python3 "$BINDIR/../lib/fleet_tmux_ctrl_z.py" "${a[@]}" \
+    || echo "WARN tmux Ctrl+Z block not applied (python3 lib/fleet_tmux_ctrl_z.py apply)"
+}
+
 # Validate every selected launch before bringing up the first desk. Existing live or parked desks
 # do not get this invocation's flags.
 for d in ROUTE DECIDE AUTH WATCH LEARN INBOX LISTEN BROWSE OUTBOX; do
@@ -1026,6 +1037,7 @@ live_nudge
   | grep -E '^(WARN|schedule: started)' || true
 passthrough_desks
 prefix2_desks
+ctrlz_desks
 
 # fleet launch opened the session with a `home` window; drop it once the desk windows exist
 if [ "$created" = 1 ] && [ "$dry" = 0 ]; then tm kill-window -t "=$SESSION:home" 2>/dev/null || true; fi

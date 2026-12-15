@@ -913,6 +913,50 @@ def prefix2_on(ctx):
             "again")
 
 
+# Issue #796: roles.toml tmux_ctrl_z (lib/fleet_tmux_ctrl_z.py) on the live fleet tmux server at the end of every
+# applied update, as fleet desks up does on every run: Ctrl+Z off in fleet panes, prefix + Ctrl+Z sends it. Never
+# raises, never fails the update; no live server: no line.
+def ctrl_z_server(ctx):
+    cz = importlib.import_module("fleet_tmux_ctrl_z")
+
+    def run(argv):
+        try:
+            return ctx.run(argv, 10)
+        except FileNotFoundError as exc:
+            return 127, "", str(exc)
+    return cz, cz.Server(ctx.socket, ctx.session, run=run)
+
+
+def preview_ctrl_z(ctx):
+    """The dry run's line for the Ctrl+Z step at the end, when a fleet tmux server is live. Reads only."""
+    try:
+        cz, server = ctrl_z_server(ctx)
+        if not server.live():
+            return None
+        want = importlib.import_module("fleet_roles").resolve("tmux_ctrl_z", settings=ctx.roles())[0] or cz.BLOCK
+        return "migration: at the end: " + cz.apply(server, want, dry=True)[1]
+    except Interrupted:
+        raise
+    except Exception as exc:
+        return f"migration: at the end: the tmux Ctrl+Z step, which can't tell now what it will do " \
+               f"({str(exc) or type(exc).__name__})"
+
+
+def ctrl_z_on(ctx):
+    """Apply roles.toml tmux_ctrl_z to the live fleet tmux server. Says one line, or nothing without a server."""
+    try:
+        cz, server = ctrl_z_server(ctx)
+        want = importlib.import_module("fleet_roles").resolve("tmux_ctrl_z", settings=ctx.roles())[0] or cz.BLOCK
+        status, line = cz.apply(server, want)
+        if status != "nolive":
+            say("migration: " + line)
+    except Interrupted as exc:
+        say(f"migration: WARN tmux Ctrl+Z block not applied (stopped by signal {exc}); fleet desks up sets it again")
+    except Exception as exc:  # a convenience key never stops an update
+        say(f"migration: WARN tmux Ctrl+Z block not applied ({str(exc) or type(exc).__name__}); fleet desks up sets "
+            "it again")
+
+
 def layout_on(ctx, first):
     """Turn the adaptive desk layout on at the end of an applied update; FIRST says this run was the 1.0 move.
     Never raises, never fails the update."""
@@ -1195,6 +1239,7 @@ def operate(roots, args):
     if not pending:
         if version(args.install_root)[0] >= 1:
             prefix2_on(Ctx(roots, args.install_root, "apply", old))
+            ctrl_z_on(Ctx(roots, args.install_root, "apply", old))
             layout_on(Ctx(roots, args.install_root, "apply", old), False)
         return
     with migration_lock(roots):
@@ -1228,6 +1273,7 @@ def operate(roots, args):
         if callable(getattr(unit, "note", None)):
             say(f"migration: {unit.note()}")
     prefix2_on(ctx)
+    ctrl_z_on(ctx)
     layout_on(ctx, first)
 
 
@@ -1256,7 +1302,7 @@ def preview(journal, ctx, pending):
         for unit in [*units, *fresh]:
             say(f"migration: {unit.label}")
         first = is_first_move(journal)
-    for line in (preview_prefix2(ctx), preview_layout(ctx, first)):
+    for line in (preview_prefix2(ctx), preview_ctrl_z(ctx), preview_layout(ctx, first)):
         if line:
             say(line)
 
