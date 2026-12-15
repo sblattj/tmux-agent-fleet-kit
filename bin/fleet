@@ -15,8 +15,17 @@
 #                                                       items=N BUNDLED-NO-REASON (issue #152); a worker whose CLI is not
 #                                                       roles.toml [cli] worker adds cli-default=C source=S [reason="R"] (#754)
 #   fleet lane-view [--full|--json] [--width N]         live lane tasks, waits and desk failures
-#   fleet attach [NAME]                                 tmux attach to the fleet session; NAME (a desk or lane, e.g.
-#                                                       ROUTE in its hidden-route window, #644) selects its window first
+#   fleet attach [NAME] [--only-me|--detach-others]    tmux attach to the fleet session; NAME (a desk or lane, e.g.
+#                                                       ROUTE in its hidden-route window, #644) selects its window first;
+#                                                       --only-me (alias --detach-others) first detaches every other
+#                                                       client: inside a fleet pane it keeps yours, from a plain
+#                                                       terminal it detaches them all before it attaches (#791)
+#   fleet detach-others [--dry-run] [--json] [--keep TTY|none]   detach every tmux client from the fleet server but
+#                                                       yours (the one that typed last on this pane's session, or
+#                                                       --keep TTY); --dry-run lists tty, size, last activity, kind
+#                                                       (local/ssh/mosh), remote addr and marks the keeper; no keeper:
+#                                                       refused. Detach only, never kill; a row in detach-others.jsonl;
+#                                                       lanes may only --dry-run (lib/fleet_detach_others.py, #791)
 #   fleet decisions serve|tui|pick|ask|find|report|refresh|desk   DECISIONS UI (lib/fleet_decisions.py; `fleet decisions -h`)
 #   fleet table call|work|ls|resume|drop|reset          save and return calls or work (fleet table --help)
 #   fleet layout                                        print the tmux window/pane map
@@ -3181,8 +3190,22 @@ cost_ls_line() { # issue #147: the cost-mode footer of fleet ls (`cost mode: on 
   FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_night.py" ls-line 2>/dev/null || true  # issue #269: `night mode: on (...)`
 }
 
-cmd_attach() { # [NAME]: select NAME's window and pane first (#644: ROUTE hidden by the burn pane); inside tmux, switch to it
-  local pane= win
+cmd_attach() { # [NAME] [--only-me|--detach-others]: select NAME's window and pane first (#644: ROUTE hidden by the burn
+  # pane); inside tmux, switch to it. --only-me (#791): detach every other client first (lib/fleet_detach_others.py)
+  local pane= win name= only=0 a
+  for a in "$@"; do
+    case $a in
+      --only-me|--detach-others) only=1 ;;
+      -*) die "usage: fleet attach [NAME] [--only-me|--detach-others]" ;;
+      *) [ -z "$name" ] || die "usage: fleet attach [NAME] [--only-me|--detach-others]"; name=$a ;;
+    esac
+  done
+  set -- ${name:+"$name"}
+  if [ "$only" = 1 ]; then
+    if [ -n "${TMUX:-}" ]; then detach_others || die "attach --only-me: nothing attached or switched"
+    else detach_others --keep none || die "attach --only-me: nothing attached"; fi
+    [ -n "${1:-}" ] || [ -z "${TMUX:-}" ] || return 0  # inside tmux with no NAME: already attached, the others are gone
+  fi
   if [ -n "${1:-}" ]; then
     pane=$(roster_get "$1" pane 2>/dev/null || true)
     [ -n "$pane" ] && [ "$pane" != null ] || die "no pane for $1 in the roster"
@@ -3191,6 +3214,10 @@ cmd_attach() { # [NAME]: select NAME's window and pane first (#644: ROUTE hidden
     if [ -n "${TMUX:-}" ]; then tm switch-client -t "=$SESSION:$win"; return; fi
   fi
   if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" attach -t "=$SESSION"; else tmux attach -t "=$SESSION"; fi
+}
+
+detach_others() { # issue #791: lib/fleet_detach_others.py with the fleet's server and session
+  env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_detach_others.py" "$@"
 }
 
 cmd_layout() {
@@ -3445,6 +3472,7 @@ case $sub in
   ls) cmd_ls; migration_line ;;  # the lanes never wait for it
   lane-view) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_lane_view.py" "$@" ;;
   attach) cmd_attach "$@" ;;
+  detach-others) detach_others "$@"; exit ;;  # issue #791
   layout) cmd_layout ;;
   status-label) cmd_status_label "$@" ;;
   tmux-socket) cmd_tmux_socket "$@" ;;  # issue #680

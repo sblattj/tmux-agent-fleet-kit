@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet detach-others` (alias `fleet attach --only-me`, also `fleet attach --detach-others`) detaches every tmux client from the fleet server except yours (fixes #791). With `window-size latest`, a second device (a phone over mosh, a laptop over ssh) made every pane resize, and the only fix was a hand-run `tmux -L fleet detach-client` with the tty guessed from activity times. `--dry-run` lists each client's tty, size, last activity, attach kind (local, ssh or mosh, from `who` and the client's process ancestors) and remote address, and marks the keeper. The keeper is `--keep TTY`, or, run from a fleet pane, the client that typed last on that pane's session, only when the shell's tty is that pane's tty; with no keeper a real run refuses (exit 2) and detaches nothing; `--keep none` detaches every client, which `fleet attach --only-me` uses from a plain terminal right before it attaches. Detach only (`detach-client`, never `-P` or a kill); each real run appends a row to `$FLEET_STATE/detach-others.jsonl`; lanes may only `--dry-run`. New `lib/fleet_detach_others.py` and `test/test_detach_others.sh`, which attaches real clients from a second private tmux server and types the command through one of them.
+
 ### Fixed
 
 - `test/test_privacy.sh` no longer fails on a gitignored file (fixes #795). Both of its scans, the fixed strings and the local term list (#769), walked every file on disk but `.git`, `node_modules`, `dist` and `target`, so a local tool cache (a `.wrangler/` cache under `deploy/relay/cloudflare/`) that holds an account name made the test red on a file that is never committed. In a git checkout it now scans `git ls-files -co --exclude-standard` (tracked files plus untracked files git does not ignore); with no `.git` at the repo root (an exported tree) it keeps the old walk. New `test/test_privacy_ignored.sh` plants made-up terms in a copy of the tree: a gitignored file passes, an untracked and a tracked file fail with `file:line` and never the term, and the same tree with no `.git` fails on the ignored file again (the base script fails the ignored-file cases).

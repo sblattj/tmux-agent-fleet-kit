@@ -130,6 +130,7 @@ release-gate/logs/     per-run leg logs, `<sha>-<stamp>/<leg>.log`
 test-slots/slot-<K>.json  one held test slot (`fleet test-slot`, issue #675; see the bin/fleet-test-slot section)
 test-slots/lock-<name>.json  one held lock, `:` in the name written as `_`
 test-slots/.mutex      flock held while a slot or lock file is read, taken or freed
+detach-others.jsonl    one row per real `fleet detach-others` run (issue #791): at, by, server, keeper, keeperHow (keep, none, last-typed), detached[] and failed[] (tty, size, kind, addr, session, activity)
 status-label           the saved `status-left` format of the fleet session, verbatim, no added newline (`fleet status-label FORMAT`; `--reset` deletes it)
 inbox/<name>.cursor    integer: number of lines already returned by peer_inbox
 inbox-poll/seen-<source>.jsonl  ids `fleet inbox poll` printed, per source (issue #346; see `## fleet inbox`)

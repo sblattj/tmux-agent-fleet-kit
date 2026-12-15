@@ -1713,6 +1713,17 @@ Then `mosh fleet` from Blink attaches straight to the fleet session. Without a M
 
 With `window-size latest` (setup sets it), the window follows whichever device typed last, so the laptop can stay attached while you type on the phone. Tip: to keep a phone from resizing the window for everyone else, attach it with `tmux -L fleet attach -f ignore-size -t fleet` instead.
 
+To drop every other device at once (issue #791), from the one you are on:
+
+```bash
+fleet detach-others --dry-run   # each client: tty, size, last activity, kind (local, ssh, mosh), remote addr; KEEP marks yours
+fleet detach-others             # detach all but yours, one row in $FLEET_STATE/detach-others.jsonl
+fleet detach-others --keep ttys003   # name the keeper by hand; --keep none detaches every client
+fleet attach --only-me          # the same on attach (alias --detach-others); from a plain terminal it detaches all, then attaches
+```
+
+Yours is the client that typed last on the session of the pane you run it from, and only when your shell's tty is that pane's tty, so a `TMUX_PANE` carried in from another tmux server never picks one. With no keeper (run outside a fleet pane, or two clients typed in the same second) a real run detaches nothing and exits 2; pass `--keep`. It only runs `tmux detach-client`, never `-P` and never a kill, so the other device's shell stays and it can attach again. Lanes may only `--dry-run`.
+
 ## Remote attach (phone or tablet)
 
 `fleet remote` lets you follow a run, answer DECIDE or read a lane from a phone or tablet (Blink Shell, Termius) over ssh + mosh on a private overlay network: ZeroTier, Tailscale, or any VPN that gives this host a private address. It never opens anything to the public internet itself.
@@ -1904,6 +1915,7 @@ python3 -m unittest test/test_side_ach.py     # side runs: adopt-ach registers r
 bash test/test_probe_stall_park.sh            # a probe with no progress for 10 min is parked as stalled by fleet cleanup --apply
 bash test/test_forget.sh                      # fleet forget archives one row; a live lane is refused without --force
 bash test/test_status_label.sh               # fleet status-label: default, set, sizing, reset, env, server restart (private tmux server)
+bash test/test_detach_others.sh              # fleet detach-others / attach --only-me: real clients on a private server, keeper, --keep, refusals (#791)
 bash test/test_desks_default.sh               # desks by default: installer step, launch guard, tick desks down, desks up --handoff
 bash test/test_host_roles_isolation.sh        # #255: a test that drops FLEET_* sources test/no_host_roles.sh, so the box's own roles.toml never reaches it (lint + tick case)
 env -u FLEET_ROLE python3 -m unittest test/test_no_host_tick.py  # #383: a test that runs fleet tick never reads the host's browser or home (planted host, both helpers, the relay fixtures, lint)
