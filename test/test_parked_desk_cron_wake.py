@@ -3,7 +3,7 @@ it (the mesh send reopens a parked lane, as the expiry wake already does for AUT
 for park while its cron wake is due, so a wake and a park never land on the same tick, and tick's desks-down line
 names a desk parked by idle_park instead of calling it missing.
 
-Case from the report: cost mode on (idle_park inbox 15m), INBOX on the kit's cron:15m wake, parked by `fleet park`
+Case from the report: cost mode on (idle_park inbox 15m before #789 made it 10m), INBOX on the kit's cron:15m wake, parked by `fleet park`
 (which never stamped idleParked for inbox), so it got no wake for hours and tick said "INBOX missing".
 
 Own temp FLEET_STATE, roles.toml, HOME and config dir; the mesh send is a fake script and the lifecycle's embedded
@@ -255,7 +255,7 @@ class LifecycleSide(Base):
         self.assertEqual(json.loads(self.lifecycle({"AUTH": self.live_desk("auth")}, "facts")), {"AUTH": "park"})
 
     def test_equal_thresholds_a_polling_desk_is_never_marked(self):
-        """What the mark guard costs: with idle_park equal to the cron interval (cost mode's INBOX: 15m and 15m) a
+        """What the mark guard costs: with idle_park equal to the cron interval (cost mode's INBOX before #789: 15m and 15m; the preset is 10m now, test_cost_mode_inbox_idle_park.py) a
         desk that runs each wake is woken every interval and never marked, since its last wake is always at least as
         old as its idle time. Two hours of 5 min ticks, each wake taking a 2 min turn."""
         import fleet_tick_hooks
