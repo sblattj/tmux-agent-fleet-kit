@@ -1126,7 +1126,7 @@ class TestSweepSkipsIdleLoop(StateCase):
         self.review_drafts(False)
         r, sends = self.sweep(snap)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertRegex(r.stdout, r"(?m)^SKIP acme/widget#12 draft lane=prl-widget-12 as=reviewer ")
+        self.assertRegex(r.stdout, r"(?m)^SKIP acme/widget#12 waiting-on-them as=reviewer ")
         self.assertEqual(sends, [])
         snap["pr"]["draft"] = False  # control: the same PR once it is ready
         r, sends = self.sweep(snap)
@@ -1137,6 +1137,65 @@ class TestSweepSkipsIdleLoop(StateCase):
         r, sends = self.sweep(snap)
         self.assertRegex(r.stdout, r"(?m)^WAKE acme/widget#12 ")
         self.assertEqual(len(sends), 2, sends)
+
+    def test_two_pushes_to_a_draft_both_skip_with_review_drafts_false(self):
+        """Issue #786: every push to a draft evaluates to waiting-on-them (draft-hold), the first and the next."""
+        self.review_drafts(False)
+        r = self.fleet("update", self.KEY, os.path.join(self.state, "snap.json"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        snap = copy.deepcopy(self.snap)
+        for head in (OLD, "c" * 40):
+            snap["pr"].update(headSha=head, draft=True)
+            r, sends = self.sweep(snap)
+            self.assertRegex(r.stdout, r"(?m)^SKIP acme/widget#12 waiting-on-them ", head)
+            self.assertEqual(sends, [], head)
+        snap["threads"][0]["comments"].append({"author": "dev-example", "at": "2026-11-21T09:00:00Z", "body": "ping"})
+        r, sends = self.sweep(snap)  # control: a reply after the pushes still wakes
+        self.assertRegex(r.stdout, r"(?m)^WAKE acme/widget#12 ")
+        self.assertEqual(len(sends), 1, sends)
+
+    def lane_state_after_update(self, snap):
+        self.write("snap.json", snap)
+        r = self.fleet("update", self.KEY, os.path.join(self.state, "snap.json"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.fleet("lane-state", self.LANE)  # the fleet park guard's own command
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(self.state, "pr-loops.json")) as f:
+            state = json.load(f)["loops"][self.KEY]["state"]
+        return r.stdout.strip(), state
+
+    def test_draft_is_not_waiting_on_us_for_lane_state_park_and_tick_with_review_drafts_false(self):
+        """Issue #786: with reviewDrafts false, a reviewer loop on a draft with no stamp is waiting-on-them, so
+        lane-state (the park guard) and lane_waiting (tick's keep-pr-loop) agree the lane may park."""
+        snap = copy.deepcopy(self.snap)
+        snap["pr"]["draft"] = True
+        out, state = self.lane_state_after_update(snap)  # control: the setting unset waits on us as before
+        self.assertEqual((out, state), ("waiting-on-us " + self.KEY, "waiting-on-us"))
+        self.review_drafts(False)
+        out, state = self.lane_state_after_update(snap)
+        self.assertEqual((out, state), ("", "waiting-on-them"))
+        env = dict(os.environ, FLEET_STATE=self.state)
+        tick = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fleet_pr_loop "
+                               "as P; print(P.lane_waiting(sys.argv[2]))", os.path.join(ROOT, "lib"), self.LANE],
+                              capture_output=True, text=True, env=env)
+        self.assertEqual(tick.stdout.strip(), "None", tick.stderr)
+        snap["threads"][0]["comments"].append({"author": "dev-example", "at": "2026-11-21T09:00:00Z", "body": "ping"})
+        out, state = self.lane_state_after_update(snap)  # a reply on our thread still waits on us
+        self.assertEqual((out, state), ("waiting-on-us " + self.KEY, "waiting-on-us"))
+        snap["threads"][0]["comments"].pop()
+        snap["pr"]["draft"] = False  # ready: the review waits on us again
+        out, state = self.lane_state_after_update(snap)
+        self.assertEqual((out, state), ("waiting-on-us " + self.KEY, "waiting-on-us"))
+
+    def test_draft_reply_on_our_thread_still_wakes_with_review_drafts_false(self):
+        """Issue #786: reviewDrafts false only hides a push to a draft; a reply on one of our threads still wakes."""
+        snap = copy.deepcopy(self.snap)
+        snap["pr"].update(headSha=OLD, draft=True)
+        snap["threads"][0]["comments"].append({"author": "dev-example", "at": "2026-11-21T09:00:00Z", "body": "ping"})
+        self.review_drafts(False)
+        r, sends = self.sweep(snap)
+        self.assertRegex(r.stdout, r"(?m)^WAKE acme/widget#12 ")
+        self.assertEqual(len(sends), 1, sends)
 
     def test_new_comment_wakes(self):
         snap = copy.deepcopy(self.snap)
