@@ -4531,6 +4531,20 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
 - State: `$FLEET_STATE/limit-resume/state.json`; accounts are kept as short hashes.
 - Env, in seconds: `FLEET_LIMIT_GRACE` (after the reset, 90), `FLEET_LIMIT_GAP` (between wakes, 15), `FLEET_LIMIT_REPLY` (for an answer, 120), `FLEET_LIMIT_STUCK` (a pane that can't take a line, 120), `FLEET_LIMIT_RETRY` (1800).
 
+## fleet burn cache waste and --compare (lib/fleet_burn.py, issue #851)
+
+- `fleet burn --json`: each lane and desk row has `cacheWaste24` `{rewrites, tokens, byTtl: {"5m", "1h"}, compactions,
+  compactionTokens, cacheWrite, cacheWrite1h, turns}` over its calls of the last 24 hours, null for a row with no usage or
+  a CLI other than Claude; `totals.cacheWaste24` is the same over every Claude call. A rewrite: cache write over half of
+  in + cache write + cache read, after a gap past the stream's last time to live (`usage.cache_creation`
+  `ephemeral_1h_input_tokens` 1h, `ephemeral_5m_input_tokens` 5m, else 5m); right after a `compact_boundary` it is a
+  compaction instead. A stream is (transcript file, isSidechain); its first call is never judged.
+- `fleet burn --compare A B [--hours N] [--json]`: `{at, hours, since, lanes: [{name, cli, role, turns, helperTurns,
+  activeHours, spanHours, tokens, perTurn, perActiveHour, perSpanHour, cacheWrite1hShare, cacheWaste, firstAt, lastAt}]}`
+  in the order given; the four per-* and `tokens` are `{in, cacheWrite, cacheRead, out}`, null with no calls;
+  `perSpanHour` divides by at least 1 hour. Exit 2: fewer than two names, a name not in the roster, `--hours` not above 0,
+  an unknown flag. Tokens only.
+
 ## agy quota (lib/fleet_agy_quota.py, issue #662)
 
 - Reader: `agy usage --json` (agy 1.5.x): `command.data.groups[].buckets[]` with `window` (`weekly`, `5h`), `remaining_fraction` (0 to 1) and `reset_time` (ISO); either may be absent and stays None. Exit 2 is an API-key login with no account quota. Run with a `FLEET_AGY_USAGE_TIMEOUT` bound (10 s), only when the roster has an agy entry (burn, burn weekly) or agy is in use (doctor). `FLEET_AGY_BIN` names the agy; a `FLEET_AGY_HOME` away from `~/.gemini` without it runs none.

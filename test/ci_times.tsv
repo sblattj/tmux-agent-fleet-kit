@@ -71,6 +71,7 @@ test_browser_job.py	266.1
 test_browser_launch_flags.py	0.2
 test_bundle_launch.sh	21.1
 test_burn.py	10.4
+test_burn_cache_waste.py	2.5
 test_burn_extra.py	1.5
 test_burn_pane.py	8.5
 test_calendar_ingest.py	12.5
