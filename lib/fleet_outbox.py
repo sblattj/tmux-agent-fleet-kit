@@ -1348,7 +1348,7 @@ def cmd_stage(a):
             raise Fail("%s: --replace needs the adapter's replace command (adapter.replace in %s); nothing was run"
                        % (a.id, cfg["path"]))
     if argv:
-        argv = tabs.with_tab(argv, tab, ad["format"], "adapter." + name)
+        argv = surface.with_siblings_apart(tabs.with_tab(argv, tab, ad["format"], "adapter." + name))  # #848
         if from_file:
             with stage_file(m) as path:
                 out = run_adapter(name, argv, mid=a.id, stage_file=path)

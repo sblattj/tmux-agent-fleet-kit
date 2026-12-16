@@ -29,6 +29,7 @@ import shutil
 import sys
 
 APP_ONLY = (1, 73, 0)
+SIBLINGS_APART = (1, 74, 0)  # whosaid `drafts stage --siblings-apart` (sblattj/whosaid#303, kit #848)
 TARGETS = ("app", "agent-tab")
 WHY = {"box_not_empty": "that chat's compose box in the Teams app holds text",
        "no_app": "the Teams app is not up",
@@ -93,6 +94,19 @@ def plan(cfg, argv, explicit=None, in_app=False):
             raise Fail("--in-app: %s; nothing was run" % why)
         return "tab", why + "; the agent's tab is used (#711)"
     return "app", "the Teams app first; an agent's tab only when that chat's app compose box holds text or the app is down"
+
+
+def with_siblings_apart(argv):
+    """Issue #848: argv for whosaid's `drafts stage` (a draft in whosaid's store) with --siblings-apart, when the
+    installed whosaid has it. The outbox keeps drafts for one exact thread apart (#628) and approves and sends each on
+    its own; without the flag whosaid refuses while any other draft to that chat is open. A sibling staged in the
+    compose box still refuses in whosaid. Any other command (stage-file has no sibling check), or an older whosaid,
+    which would refuse the unknown flag: argv unchanged."""
+    import fleet_outbox_tab as tabs
+    if not argv or "--siblings-apart" in argv or not tabs.whosaid_drafts(argv, ("stage",)):
+        return argv
+    have, _why = whosaid_version(argv)
+    return argv + ["--siblings-apart"] if have is not None and have >= SIBLINGS_APART else argv
 
 
 def next_stage(cfg, m=None):
