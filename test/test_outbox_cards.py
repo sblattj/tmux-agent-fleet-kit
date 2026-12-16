@@ -3,7 +3,8 @@
 
 The cards come from the same path as `fleet outbox preview ID --card`: a showing gives the number, an unchanged draft
 keeps its number and version, and `send N` approves only the version that was printed. Only DECIDE and the human's own
-shell may run it; it never sends, approves, stages or changes a draft's state.
+shell may run it; it never sends, approves, stages or copies (the shared cite re-check may turn a draft whose
+cite moved stale, as any refresh pass does).
 
 Everything runs through bin/fleet with scratch state and the fake adapter of outbox_living_base.
 usage: test_outbox_cards.py [unittest args]
@@ -138,6 +139,13 @@ class Cards(LivingBase):
 
     def test_send_n_through_decides_input_route_approves_the_card_the_human_shell_showed(self):
         number, version = self.receipts(self.fleet("cards", desk="human"))["cards-a"]
+        # control: DECIDE holds no receipt for that card, so a bare send N is refused by the route
+        bare = self.argv(desk="decide")[:-1] + ["decisions", "queue", "input", "--", "send %d" % number]
+        p = subprocess.run(bare, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+                           timeout=90)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        # DECIDE's own cards run shows the same number and version for the unchanged draft
+        self.assertEqual(self.receipts(self.fleet("cards", desk="decide"))["cards-a"], (number, version))
         argv = self.argv(desk="decide")[:-1] + ["decisions", "queue", "input", "--send-card", str(number), "cards-a",
                                                  version, "--", "send %d" % number]
         p = subprocess.run(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
@@ -177,6 +185,11 @@ class CardsRecheck(rb.RecheckBeforeCard):
         self.assertNotIn("sendPreview", self.row("d1"), "a held card gives out no number")
         self.assertRegex(out, r"(?m)^Send card: \d+ ctl ")
         self.assertRegex(out, r"(?m)^Send cards: \d+ ctl [0-9a-f]+$")
+        # the shared re-check is not read-only for a moved cite: as on any refresh pass, d1 turns stale and its owner
+        # is asked to look again; the control draft keeps its state
+        self.assertEqual(self.row("d1")["state"], "stale")
+        self.assertEqual(len(self.inbox("lane-a", "refresh")), 1)
+        self.assertEqual(self.row("ctl")["state"], "verified")
 
 
 for name in [n for n in dir(rb.RecheckBeforeCard) if n.startswith("test_")]:

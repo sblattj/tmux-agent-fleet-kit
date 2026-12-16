@@ -70,7 +70,8 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     draft in one run, each numbered by its own showing exactly as preview --card does
                                     (cites read again first: a held draft prints HOLD lines and gets no number). Last
                                     line: Send cards: N ID VERSION; ... (the receipts for --send-card). Exit 3 when a
-                                    draft was held or skipped. Never sends, approves, stages or changes a draft's state
+                                    draft was held or skipped. Never sends, approves, stages or copies; the cite
+                                    re-check can turn a draft whose cite moved stale and ask its owner, as tick does
   fleet outbox ll [--all] [--json]  every unsent message: id, chat, state, age, flags, one line of text (local only).
                                     --json from a lane (#777): full ids, state, app, chat, topic, owner, created,
                                     updated, staged and sent times, messageId, age, flags, mine; line and text only on
@@ -2207,8 +2208,9 @@ def card_caller(verb):
 
 
 def cmd_cards(a):
-    """#835: every verified or staged draft's whole card, each numbered by its own showing, in one run. Read-only for
-    draft state: it never sends, approves, stages or copies; it records each shown version as preview --card does."""
+    """#835: every verified or staged draft's whole card, each numbered by its own showing, in one run. It never sends,
+    approves, stages or copies; it records each shown version as preview --card does, and that path's cite re-check
+    (#739) can turn a draft whose cite moved stale and ask its owner to look again, as any refresh pass does."""
     card_caller("cards")
     cfg = load_config()
     with Locked():
