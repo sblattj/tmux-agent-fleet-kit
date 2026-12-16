@@ -510,7 +510,10 @@ class RealTmux(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="reexec-tmux."))
         self.sock = "reexec-%d" % os.getpid()
-        self.env = decoy_env(self.tmp, {"TMUX_TMPDIR": str(self.tmp / "t"), "FLEET_TMUX_SOCKET": self.sock,
+        # under /tmp: a socket path over 104 bytes fails on macOS, and run_all's TMPDIR there is long
+        tdir = tempfile.mkdtemp(prefix="rxt.", dir="/tmp")
+        self.addCleanup(shutil.rmtree, tdir, True)
+        self.env = decoy_env(self.tmp, {"TMUX_TMPDIR": tdir, "FLEET_TMUX_SOCKET": self.sock,
                                         "FLEET_TMUX_SESSION": "fleet"})
         self.env.pop("TMUX", None)
         self.addCleanup(shutil.rmtree, self.tmp, True)
