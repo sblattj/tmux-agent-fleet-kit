@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.31 (2026-12-16)
+
 ### Changed
 
 - OUTBOX stages Teams drafts in the desktop app first (fixes #843). Before, once an agent had its own Teams browser tab open, every later stage of every chat went there (#711's "only agent tab" pick), and nothing tried the app again. Now a `drafts stage-file` stage with no `--tab` runs whosaid's `--app-only` stage, and it falls back to the agent tab only when that chat's app compose box holds text, the app is down, or the box is not the kit's own earlier stage. When it falls back it says why on stderr. `fleet outbox stage ID --in-app` refuses instead of falling back. The ledger records `stagedSurface` (app or tab), `stagedTab` (for the app, the app's own page id) and `stagedWhy`. `send N` reads that page back and presses only there, so a draft staged in the app is sent from the app, and the stage on send follows the same rule. `--replace` of an app stage clears the app box only when whosaid reads it back as that same earlier stage (`--replace-if-box`, with a copy the kit keeps under `outbox/stages/`); any other text is never cleared, and the stage falls back. A `stage-file` stage with no tab never carries a bare `--replace`. `teams.stageTarget` in outbox.json is `app` (the default) or `agent-tab`, which keeps the #711 rule. The #711 rule also stays with a whosaid older than 1.73.0 (sblattj/whosaid#302). `fleet outbox switches` and `fleet outbox show ID` name where the next stage goes and why. New `lib/fleet_outbox_surface.py`, new `test/test_outbox_stage_app_first.py` (16 cases with a stub whosaid for the app and the browser: red on main, green here).
