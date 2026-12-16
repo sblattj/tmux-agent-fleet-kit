@@ -130,8 +130,8 @@ def prev_file(mid):
 
 def keep(mid, stage_path):
     """Keep a copy of the stage file just staged in the app, its body beside it, for a later --replace-if-box."""
-    folder = os.path.join(_dir(), _ob().body_path(mid).rsplit(os.sep, 1)[-1][:-3])
-    tmp = folder + ".new"
+    folder = os.path.abspath(os.path.join(_dir(), _ob().body_path(mid).rsplit(os.sep, 1)[-1][:-3]))
+    tmp = folder + ".new"  # whosaid wants an absolute body_file
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
     with open(stage_path) as f:
