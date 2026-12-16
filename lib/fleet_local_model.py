@@ -16,6 +16,22 @@
         [compact] threshold. A missing goal plugin is refused (exit 3), as a missing compact plugin is.
   python3 fleet_local_model.py cap      the cap a local lane gets on this box (one integer)
   python3 fleet_local_model.py is-local SPEC     exit 0 when SPEC names a local model, else 1
+  python3 fleet_local_model.py key-source       the [local_models] api_key_from of a non-loopback endpoint, else nothing
+  python3 fleet_local_model.py key --from SRC   the per-device key on stdout (the lane wrapper captures it into
+        $FLEET_LOCAL_MODEL_KEY when it starts). SRC: ferry-client (api_key in $FERRY_CLIENT_JSON, else
+        ~/.config/ferry/client.json; a profile with only the shared master_key is refused) or keychain:SERVICE
+        (macOS `security find-generic-password -s SERVICE -w`, else `secret-tool lookup service SERVICE`). Exit 3 and
+        nothing on stdout when there is no key.
+
+Issue #765, a model served by another machine on the LAN: an endpoint whose URL host is not loopback needs the host on
+[local_models] lan (exact names, or private CIDRs an IP literal falls in; no DNS, no substring match). Any fleet may use
+it. A gateway with keys takes api_key_from: the lane config then holds only {env:FLEET_LOCAL_MODEL_KEY}, and the key is
+never in argv, the lane script, the dry run or a log; with no api_key_from (a keyless gateway) apiKey is the placeholder
+"local". The window and cap come from the host: GET <endpoint>/ferry/info ($FLEET_LOCAL_INFO_URL in tests), with the
+key as a bearer header when there is one,
+3 s timeout, {"models": {NAME: {"window": N, "cap": N}}}; else the configured window. A remote lane with neither is
+refused, and context_cap "auto" never sizes it from this box's RAM. The lan list is a guardrail on the client; who may
+reach the gateway is the serving host's call.
 
 Cap: [local_models] context_cap, kit default 75000 (fleet_roles.LOCAL_KIT_CAP), or "auto" = RAM in GiB x 1000
 tokens, floor 16000, ceiling 128000. With window set, the cap is at most 70% of it rounded down to 1000, so the
@@ -24,9 +40,13 @@ The API key is never written: api_key_env becomes OpenCode's `{env:NAME}` refere
 Env: FLEET_OC_GOAL_PLUGIN_DIR overrides the goal plugin dir (default
 ${XDG_DATA_HOME:-~/.local/share}/opencode-goal-pro-max-complete-plugin, where install/opencode.sh clones it).
 """
+import ipaddress
 import json
 import os
+import subprocess
 import sys
+import urllib.parse
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -41,6 +61,8 @@ AUTO_CEILING = 128000
 WINDOW_SHARE = 0.70
 KIT_MCP = ("fleet",)
 HELPER_AGENTS = ("compaction", "title", "summary")
+KEY_ENV = "FLEET_LOCAL_MODEL_KEY"
+INFO_TIMEOUT = 3
 
 
 class Refused(Exception):
@@ -76,6 +98,123 @@ def cap(t=None):
     return int(v)
 
 
+def endpoint_host(endpoint):
+    try:
+        return (urllib.parse.urlsplit(endpoint).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _ip(host):
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return None
+
+
+def is_remote(t):
+    """issue #765: True when the endpoint's URL host is not this box (loopback or localhost)."""
+    host = endpoint_host(t.get("endpoint") or "")
+    if host == "localhost":
+        return False
+    ip = _ip(host)
+    return not (ip is not None and ip.is_loopback)
+
+
+def on_lan(host, lan):
+    """Exact host name, or an IP literal inside one of the private CIDRs. Never a substring, prefix or DNS lookup."""
+    ip = _ip(host)
+    for entry in lan or []:
+        try:
+            net = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            if ip is None and host == entry.lower():
+                return True
+            continue
+        if ip is not None and net.is_private and ip in net:
+            return True
+    return False
+
+
+def check_remote(spec, t, path):
+    host = endpoint_host(t.get("endpoint") or "")
+    if not on_lan(host, t.get("lan")):
+        raise Refused("FAIL local model %s: endpoint host %r is not loopback and not on [local_models] lan in %s; add "
+                      "its exact name or a private CIDR it falls in (#765)" % (spec, host, path))
+    if t.get("api_key_from") and t.get("api_key_env"):
+        raise Refused("FAIL local model %s: set api_key_from or api_key_env in %s, not both (#765)" % (spec, path))
+
+
+class NoKey(Exception):
+    pass
+
+
+def read_key(src):
+    """The per-device key from SRC. Raises NoKey with a reason that never holds the key."""
+    if src == "ferry-client":
+        p = os.environ.get("FERRY_CLIENT_JSON") or os.path.join(os.path.expanduser("~"), ".config", "ferry", "client.json")
+        try:
+            with open(p) as f:
+                d = json.load(f)
+        except (OSError, ValueError) as e:
+            raise NoKey("no ferry client profile at %s (%s); join the host with its client-bootstrap first"
+                        % (p, type(e).__name__))
+        k = d.get("api_key") if isinstance(d, dict) else None
+        if not isinstance(k, str) or not k.strip():
+            raise NoKey("%s has no per-device api_key (a shared master_key is never used); re-run the host's "
+                        "client-bootstrap to enroll this machine for its own key" % p)
+        return k.strip()
+    if src.startswith("keychain:"):
+        svc = src[len("keychain:"):]
+        if sys.platform == "darwin":
+            argv = ["security", "find-generic-password", "-s", svc, "-w"]
+        else:
+            argv = ["secret-tool", "lookup", "service", svc]
+        try:
+            r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise NoKey("could not run %s (%s)" % (argv[0], type(e).__name__))
+        k = r.stdout.decode("utf-8", "replace").strip()
+        if r.returncode != 0 or not k:
+            raise NoKey("no keychain item for service %s (%s exit %d); ask AUTH to store the device key there"
+                        % (svc, argv[0], r.returncode))
+        return k
+    raise NoKey("unknown key source %r" % src)
+
+
+def host_info(t, name, key):
+    """{"window": N, "cap": N} the serving host reports for NAME, or {} when it can't be read."""
+    url = os.environ.get("FLEET_LOCAL_INFO_URL") or t["endpoint"].rstrip("/") + "/ferry/info"
+    headers = {"Accept": "application/json"}
+    if key:  # a keyless gateway (no api_key_from) gets no Authorization header
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=INFO_TIMEOUT) as r:
+            doc = json.loads(r.read(1 << 20).decode("utf-8"))
+        m = (doc.get("models") or {}).get(name) or {}
+    except Exception:  # noqa: BLE001 - any failure means "no host info": the configured window is the fallback
+        return {}
+    out = {}
+    for k in ("window", "cap"):
+        v = m.get(k) if isinstance(m, dict) else None
+        if type(v) is int and v >= (16000 if k == "window" else fleet_roles.COMPACT_MIN):
+            out[k] = v
+    return out
+
+
+def remote_cap(t, window, host_cap=None):
+    """A remote lane's cap: context_cap (an int; "auto" means the kit default, never this box's RAM), at most 70% of
+    the host window, at most the host's own cap."""
+    v = t.get("context_cap", fleet_roles.LOCAL_KIT_CAP)
+    if not isinstance(v, int) or isinstance(v, bool):
+        v = fleet_roles.LOCAL_KIT_CAP
+    v = min(v, int(window * WINDOW_SHARE) // 1000 * 1000)
+    if host_cap:
+        v = min(v, host_cap)
+    return int(v)
+
+
 def name_of(spec, cli="opencode", role="worker", t=None):
     t = table() if t is None else t
     if cli != "opencode":
@@ -92,6 +231,8 @@ def name_of(spec, cli="opencode", role="worker", t=None):
                       "lanes (#760)" % (spec, path))
     if not t.get("endpoint"):
         raise Refused("FAIL local model %s: [local_models] has no endpoint in %s (#760)" % (spec, path))
+    if is_remote(t):
+        check_remote(spec, t, path)
     name = spec[len("local:"):] if spec.startswith("local:") else t.get("default")
     if not name:
         raise Refused("FAIL local model %s: no name given and no [local_models] default in %s (#760)" % (spec, path))
@@ -148,6 +289,22 @@ def merge(occ, spec, t=None):
     mid = "%s/%s" % (PROVIDER, name)
     key = t.get("api_key_env")
     window = int(t.get("window") or 0)
+    lane_cap = cap(t)
+    if is_remote(t):  # issue #765: any key only in the lane's env; window and cap from the serving host
+        secret = None
+        if t.get("api_key_from"):
+            key = KEY_ENV
+            try:
+                secret = read_key(t["api_key_from"])
+            except NoKey as e:
+                raise Refused("FAIL local model %s: %s (#765)" % (spec, e))
+        info = host_info(t, name, secret)
+        window = info.get("window") or window
+        if not window:
+            raise Refused("FAIL local model %s: the host at %s gave no window for %s (GET .../ferry/info) and "
+                          "[local_models] has no window; set window to the server's context size (#765)"
+                          % (spec, endpoint_host(t["endpoint"]), name))
+        lane_cap = remote_cap(t, window, info.get("cap"))
     providers = occ.get("provider") if isinstance(occ.get("provider"), dict) else {}
     providers[PROVIDER] = {
         "npm": "@ai-sdk/openai-compatible",
@@ -183,7 +340,7 @@ def merge(occ, spec, t=None):
         occ["permission"] = perm
     gref, cref = "file://" + gdir, "file://" + cdir
     plugins = [p for p in (occ.get("plugin") or []) if (p[0] if isinstance(p, list) and p else p) not in (gref, cref)]
-    occ["plugin"] = plugins + [[gref, {"compactAtTokens": 0}], [cref, {"limit": cap(t)}]]
+    occ["plugin"] = plugins + [[gref, {"compactAtTokens": 0}], [cref, {"limit": lane_cap}]]
     return occ
 
 
@@ -198,6 +355,18 @@ def main(argv):
     try:
         if cmd == "is-local":
             return 0 if is_local(spec) else 1
+        if cmd == "key-source":
+            t = table()
+            if t.get("endpoint") and is_remote(t) and t.get("api_key_from"):
+                print(t["api_key_from"])
+            return 0
+        if cmd == "key":
+            try:
+                sys.stdout.write(read_key(opts.get("from", "")) + "\n")
+            except NoKey as e:
+                print("FAIL local model key: %s (#765)" % e, file=sys.stderr)
+                return 3
+            return 0
         if cmd == "cap":
             print(cap())
             return 0

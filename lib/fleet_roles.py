@@ -87,6 +87,9 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   window = 65536         # optional: the server's context window; the cap is at most 70% of it
   context_cap = 75000    # kit default 75000, or "auto" (RAM GiB x 1000, 16000..128000); api_key_env = "NAME" optional
   mcp = []               # your OpenCode MCP servers a local lane keeps on (kit default: only fleet); skills = false
+  # issue #765: an endpoint on another LAN machine (any fleet; the host is on lan)
+  lan = ["192.168.1.0/24", "gw.local"]   # hosts a non-loopback endpoint may name: private CIDRs or exact names
+  api_key_from = "ferry-client"          # optional, or "keychain:SERVICE": the device key, read at lane start
 
   [cli]
   desks = "claude"       # default CLI for the desks and, if worker is unset, lanes
@@ -136,7 +139,10 @@ CLIS = ("claude", "codex", "opencode", "kiro", "agy")
 COMPACT_TABLES = tuple("compact.%s" % c for c in CLIS)
 COMPACT_KEYS = ("threshold",)
 # issue #760: [local_models], OpenCode lanes on a model served on the box itself (off by default; lib/fleet_local_model.py)
-LOCAL_MODEL_KEYS = ("enabled", "endpoint", "default", "models", "window", "context_cap", "api_key_env", "mcp", "skills")
+LOCAL_MODEL_KEYS = ("enabled", "endpoint", "default", "models", "window", "context_cap", "api_key_env", "mcp", "skills",
+                    "lan", "api_key_from")
+_LAN_HOST = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$")
+_KEY_FROM = re.compile(r"^(ferry-client|keychain:[A-Za-z0-9._-]+)$")
 _LOCAL_NAME = re.compile(r"^[A-Za-z0-9._/-]+$")
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 KIT_COMPACT_THRESHOLD = 175000
@@ -552,6 +558,15 @@ def _validate_compact(doc, s):
                 cli, floor, "raise it" if name != "compact" else "raise it or add [compact.%s] threshold" % cli))
 
 
+def _lan_entry_ok(x):
+    """issue #765: a [local_models] lan entry is a private IP or CIDR, or an exact host name (never a public range)."""
+    import ipaddress
+    try:
+        return ipaddress.ip_network(x, strict=False).is_private
+    except ValueError:
+        return bool(_LAN_HOST.match(x)) and not re.match(r"^[0-9.]+$", x)
+
+
 def _validate_local_models(doc, s):
     """issue #760: [local_models] keys, each checked on its own so one bad key costs only itself."""
     if "local_models" not in doc:
@@ -581,6 +596,12 @@ def _validate_local_models(doc, s):
                              "(kit default []: only the fleet server)")
         if k == "skills" and not isinstance(v, bool):
             raise RolesError(n, key, "true or false (kit default false: no skills listing on a local lane)")
+        if k == "lan" and not (isinstance(v, list) and v and all(isinstance(x, str) and _lan_entry_ok(x) for x in v)):
+            raise RolesError(n, key, "a list of private CIDRs or exact host names a non-loopback endpoint may name, "
+                             "e.g. [\"192.168.1.0/24\", \"gw.local\"] (public ranges are refused, #765)")
+        if k == "api_key_from" and not (isinstance(v, str) and _KEY_FROM.match(v)):
+            raise RolesError(n, key, "\"ferry-client\" (the ferry client profile's per-device api_key) or "
+                             "\"keychain:SERVICE\" (#765); never the key itself")
     s["local_models"] = {k: v for k, (v, _) in t.items()}
 
 
