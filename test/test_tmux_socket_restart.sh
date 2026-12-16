@@ -83,10 +83,26 @@ import fcntl, os, pty, select, subprocess, sys, termios, time
 word, cmd = sys.argv[1], sys.argv[2:]
 # openpty, not pty.fork: this process keeps the slave end open too, so the last lines CMD writes stay readable after it
 # exits (macOS drops unread pty output once the last slave fd closes; Linux keeps it) (#748)
+# CMD runs under a leader that waits, after CMD exits, for the rest of its process group (the tee CMD starts in the
+# background for its log, still writing its last lines) to end, up to 10 s: on macOS the exit of the session leader
+# revokes the tty, and a write after that is lost (#834)
+LEAD = """
+import os, subprocess, sys, time
+rc = subprocess.call(sys.argv[1:])
+me, g, end = os.getpid(), os.getpgrp(), time.time() + 10
+def others():
+    p = subprocess.Popen(["ps", "-A", "-o", "pid=,pgid="], stdout=subprocess.PIPE, universal_newlines=True)
+    f = p.communicate()[0].split()
+    return [a for a, b in zip(f[::2], f[1::2]) if int(b) == g and int(a) not in (me, p.pid)]
+while time.time() < end and others():
+    time.sleep(0.1)
+sys.exit(rc)
+"""
 fd, slave = pty.openpty()
 def ctty():
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, start_new_session=True, preexec_fn=ctty)
+proc = subprocess.Popen([sys.executable, "-I", "-c", LEAD] + cmd, stdin=slave, stdout=slave, stderr=slave,
+                        start_new_session=True, preexec_fn=ctty)
 pid = proc.pid
 # a tmux server started under CMD (the restore) keeps the pty open, so EOF may never come: stop once CMD has exited
 out, typed, end, st = b"", False, time.time() + 120, None
