@@ -77,9 +77,11 @@ class Tmp(unittest.TestCase):
             # the pre-#275 card formats (source cards), first due (0 h) and pre-#303 row cards these tests were written for
             json.dump({"scheduler": "fixed", "cardFormats": ["recall", "source", "choice"], "firstDueHours": 0,
                        "cardLevel": "detail"}, f)
-        self._env = {k: os.environ.get(k) for k in ("FLEET_STATE", "FLEET_ROLE", "FLEET_LEARN_NOW", "LINEAR_KEY")}
+        self._env = {k: os.environ.get(k) for k in ("FLEET_STATE", "FLEET_ROLE", "FLEET_LEARN_NOW", "LINEAR_KEY",
+                                                     "FLEET_NAME", "FLEET_SIDE")}
         os.environ["FLEET_STATE"] = self.state
-        os.environ.pop("FLEET_ROLE", None)
+        for k in ("FLEET_ROLE", "FLEET_NAME", "FLEET_SIDE"):  # a lane's name or side run is not the human (#830)
+            os.environ.pop(k, None)
         os.environ["FLEET_LEARN_NOW"] = "2026-01-10T09:00:00Z"
         S.OVERRIDES.clear()
 
