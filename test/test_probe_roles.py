@@ -11,6 +11,11 @@ import subprocess
 import sys
 import unittest
 
+try:
+    import re._parser as sre_parse
+except ImportError:  # Python < 3.11
+    import sre_parse
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 R = os.path.join(ROOT, "roles")
 sys.path.insert(0, os.path.join(ROOT, "lib"))
@@ -72,7 +77,8 @@ def codex_toml(name):
 def local_term_list():
     """The optional local term list test_privacy.sh reads (#769): FLEET_PRIVACY_LIST, else SCRUB_BLOCKLIST, else
     ~/.config/scrub/blocklist.txt. Same rules: re:<regex>, a literal (word-bounded at word-char ends), allow:<regex>,
-    all case-insensitive. Returns ([(list line, regex)], [allow regex]); no list gives ([], [])."""
+    all case-insensitive. An entry that can match fewer than 3 chars is left out (test_privacy.sh fails on it as
+    SHORT, #829). Returns ([(list line, regex)], [allow regex]); no list gives ([], [])."""
     path = os.environ.get("FLEET_PRIVACY_LIST") or os.environ.get("SCRUB_BLOCKLIST") or ""
     if not path:
         path = os.path.join(os.path.expanduser("~"), ".config", "scrub", "blocklist.txt")
@@ -86,13 +92,38 @@ def local_term_list():
                 continue
             if line.startswith("allow:"):
                 allows.append(re.compile(line[6:].strip(), re.I))
-            elif line.startswith("re:"):
-                terms.append((n, re.compile(line[3:].strip(), re.I)))
+                continue
+            if line.startswith("re:"):
+                pat = line[3:].strip()
             else:
                 lb = r"\b" if (line[0].isalnum() or line[0] == "_") else ""
                 rb = r"\b" if (line[-1].isalnum() or line[-1] == "_") else ""
-                terms.append((n, re.compile(lb + re.escape(line) + rb, re.I)))
+                pat = lb + re.escape(line) + rb
+            rx = re.compile(pat, re.I)
+            if sre_parse.parse(pat).getwidth()[0] >= 3:
+                terms.append((n, rx))
     return terms, allows
+
+
+class TestLocalTermListMinWidth(unittest.TestCase):
+    def test_short_entries_are_left_out(self):
+        """#829: a 1-char literal, a 2-char literal and a regex whose shortest match is 2 chars are left out; 3+ stay.
+        The decoys are built at runtime; no real list is read."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "list.txt")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("# decoy\n\u0416\n" + "q" + "z\n" + "re:k8" + "v?\n" + "zorb" + "quent829\n" + "re:w8" + "?x7\n")
+            old = os.environ.get("FLEET_PRIVACY_LIST")
+            os.environ["FLEET_PRIVACY_LIST"] = path
+            try:
+                listed, _ = local_term_list()
+            finally:
+                if old is None:
+                    os.environ.pop("FLEET_PRIVACY_LIST", None)
+                else:
+                    os.environ["FLEET_PRIVACY_LIST"] = old
+        self.assertEqual([n for n, _ in listed], [5, 6])
 
 class TestProbeRoleFiles(unittest.TestCase):
     def test_every_cli_has_a_probe_file(self):

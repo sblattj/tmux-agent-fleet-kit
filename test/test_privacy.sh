@@ -8,6 +8,7 @@
 # Local term list file (#769): FLEET_PRIVACY_LIST, else SCRUB_BLOCKLIST, else ~/.config/scrub/blocklist.txt
 # when it exists. One entry per line: '# comment', 're:<regex>' (case-insensitive), a bare literal
 # (word-bounded at a word char), 'allow:<regex>' (a hit inside an allow match is not a hit).
+# An entry that can match fewer than 3 chars fails the test as 'SHORT list line N' and is never scanned with (#829).
 # A hit prints file:line and the list's line number, never the term, so a log never quotes the list.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -82,8 +83,13 @@ elif [ ! -r "$list" ]; then
 else
   lout=$(python3 -I - "$ROOT" "$list" "$flist" <<'LISTSCAN'
 import os, re, sys
+try:
+    import re._parser as sre_parse
+except ImportError:  # Python < 3.11
+    import sre_parse
+MIN_WIDTH = 3  # an entry that can match fewer chars is refused, as scrub-check does (#829)
 root, lpath, flist = sys.argv[1], sys.argv[2], sys.argv[3]
-terms, allows, bad = [], [], []
+terms, allows, bad, short = [], [], [], []
 for n, raw in enumerate(open(lpath, encoding="utf-8", errors="replace").read().splitlines(), 1):
     line = raw.strip()
     if not line or line.startswith("#"):
@@ -92,10 +98,16 @@ for n, raw in enumerate(open(lpath, encoding="utf-8", errors="replace").read().s
         if line.startswith("allow:"):
             allows.append(re.compile(line[6:].strip(), re.I)); continue
         if line.startswith("re:"):
-            terms.append((n, re.compile(line[3:].strip(), re.I))); continue
-        lb = r"\b" if (line[0].isalnum() or line[0] == "_") else ""
-        rb = r"\b" if (line[-1].isalnum() or line[-1] == "_") else ""
-        terms.append((n, re.compile(lb + re.escape(line) + rb, re.I)))
+            pat = line[3:].strip()
+        else:
+            lb = r"\b" if (line[0].isalnum() or line[0] == "_") else ""
+            rb = r"\b" if (line[-1].isalnum() or line[-1] == "_") else ""
+            pat = lb + re.escape(line) + rb
+        rx = re.compile(pat, re.I)
+        if sre_parse.parse(pat).getwidth()[0] < MIN_WIDTH:
+            short.append(n)  # never scanned with, and only its line number is printed
+        else:
+            terms.append((n, rx))
     except re.error:
         bad.append(n)
 hits = []
@@ -116,17 +128,20 @@ for entry in open(flist, "rb").read().split(b"\0"):
                 hits.append(f"./{rel}:{ln} (list line {n})")
 for n in bad:
     print(f"BAD list line {n}: not a valid regex")
+for n in short:
+    print(f"SHORT list line {n}: can match fewer than {MIN_WIDTH} chars")
 for h in hits:
     print(h)
-print(f"SUMMARY {len(terms)} {len(allows)} {len(hits)} {len(bad)}")
+print(f"SUMMARY {len(terms)} {len(allows)} {len(hits)} {len(bad)} {len(short)}")
 LISTSCAN
 )
   set -- $(printf '%s\n' "$lout" | sed -n 's/^SUMMARY //p')
-  nterms=${1:-0} nallow=${2:-0} nhits=${3:-x} nbad=${4:-0}
+  nterms=${1:-0} nallow=${2:-0} nhits=${3:-x} nbad=${4:-0} nshort=${5:-0}
   if [ "$nhits" = x ]; then
     printf 'FAIL privacy: local term list scan did not run\n'; fails=$((fails + 1))
-  elif [ "$nhits" -gt 0 ] || [ "$nbad" -gt 0 ]; then
-    printf 'FAIL privacy: local term list (%s terms, %s allow): %s hit(s), %s bad line(s)\n' "$nterms" "$nallow" "$nhits" "$nbad"
+  elif [ "$nhits" -gt 0 ] || [ "$nbad" -gt 0 ] || [ "$nshort" -gt 0 ]; then
+    printf 'FAIL privacy: local term list (%s terms, %s allow): %s hit(s), %s bad line(s), %s short line(s)\n' \
+      "$nterms" "$nallow" "$nhits" "$nbad" "$nshort"
     printf '%s\n' "$lout" | grep -v '^SUMMARY ' | sed 's/^/    /'
     fails=$((fails + 1))
   else
