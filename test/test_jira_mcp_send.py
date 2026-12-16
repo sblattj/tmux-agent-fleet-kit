@@ -49,6 +49,8 @@ sys.stdout.write(open(over).read() if os.path.exists(over) else open(os.path.joi
 class JiraMcp(living.LivingBase):
     def setUp(self):
         super().setUp()
+        for k in [k for k in self.env if "TOKEN" in k.upper()]:  # the caller's own tokens are not the kit's (#831)
+            del self.env[k]
         self.env.update(FLEET_NAME="OUTBOX")
         (self.root / "poster.py").write_text(POSTER)
         (self.root / "reader.py").write_text(READER)
