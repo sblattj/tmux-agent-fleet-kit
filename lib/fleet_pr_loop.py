@@ -17,6 +17,8 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
         Issue #817: else the one live worker lane whose own goal file names the PR owns it the same way.
         SKIP ... idle (issue #344): the PR is unchanged since the lane's last `update` (same fingerprint) and the lane
         is on GOAL WAIT with every waiting call still open, so it is not reopened; a change or an answer wakes it.
+        SKIP ... draft (issue #842): prSweep.reviewDrafts false and a reviewer PR the host reports as a draft
+        (draft-hold): no lane starts or wakes until it is marked ready for review.
   fleet pr-loop eval [FILE|-] [--as reviewer|author] [--ticket-re RE] [--json]
         the waiting-on-us predicate on one snapshot: state, reasons, next action. Exit 0 on valid input.
   fleet pr-loop ls [--json]          one line per loop: key as lane state "next action" updated
@@ -454,9 +456,10 @@ def _thread_status(th, ids, role="author", acked=None):
     return ("reply-to-us" if reply else "thread-theirs"), last, fix
 
 
-def evaluate(snap, as_=None, regex=None):
+def evaluate(snap, as_=None, regex=None, review_drafts=None):
     """Snapshot -> {key, as, state, reasons [{code, text}], next, actions [..], headSha, branch, url}.
-    Each action is one item: one DECIDE call when it ends in a post."""
+    Each action is one item: one DECIDE call when it ends in a post. REVIEW_DRAFTS: the prSweep.reviewDrafts value of
+    the config the caller runs with; None reads the box's watch.json (draft_hold)."""
     pr = snap.get("pr") or {}
     ids = _ids(snap)
     role = as_ or snap.get("registeredRole") or ownership(snap, regex)
@@ -530,14 +533,15 @@ def evaluate(snap, as_=None, regex=None):
     if role == "reviewer":
         last_rev = snap.get("lastReviewedSha")
         stamp = snap.get("myStamp")
-        if snap.get("voteHeadUnknown") and not (pr.get("draft") is True and drafts_quiet()):
+        held = draft_hold(pr, role, review_drafts)
+        if snap.get("voteHeadUnknown") and not held:
             why("vote-head-unknown", "the host did not identify the commit covered by our vote")
         # Issue #551: a stamp the human declined at this head (fleet pr-loop ack --stamp), or our COMMENT review at
         # this head, covers the head: no new-commits, no-stamp or stale-stamp until a new commit
         declined = snap.get("ackedStamp") if isinstance(snap.get("ackedStamp"), dict) else {}
         commented = snap.get("myCommentReview") if isinstance(snap.get("myCommentReview"), dict) else {}
         current = bool(stamp and head and stamp.get("sha") == head)
-        if pr.get("draft") is True and drafts_quiet():
+        if held:
             # issue #786: prSweep.reviewDrafts false: no review on a draft, so its head or our stamp never waits on
             # us (lane-state, the park guard and tick read this state); a thread or task still does
             why("draft-hold", "a draft: no review until it is ready (prSweep.reviewDrafts false)")
@@ -957,6 +961,15 @@ def drafts_quiet():
         return (_repos().sweep_block(state_dir()) or {}).get("reviewDrafts") is False
     except (OSError, ValueError, AttributeError):
         return False
+
+
+def draft_hold(pr, role, review_drafts=None):
+    """Issue #786, #842: the one draft-hold rule, for the eval, the sweep and the poller. A reviewer has no review to
+    do on a PR the host reports as a draft while prSweep.reviewDrafts is false. REVIEW_DRAFTS: the setting from the
+    caller's own config; None reads the box's watch.json (drafts_quiet)."""
+    if role != "reviewer" or (pr or {}).get("draft") is not True:
+        return False
+    return review_drafts is False if review_drafts is not None else drafts_quiet()
 
 
 def idle_wait(entry, fp):
@@ -1566,7 +1579,7 @@ def github_checks(roll):
     return [{k: v for k, v in by[n].items() if k != "_at"} for n in sorted(by)]
 
 GQL = """query($owner:String!,$name:String!,$n:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$n){
-url state merged title body headRefName headRefOid author{login}
+url state merged title body headRefName headRefOid isDraft author{login}
 reviewRequests(first:50){nodes{requestedReviewer{... on User{login} ... on Team{slug}}}}
 reviews(last:100){nodes{state body author{login} commit{oid} submittedAt comments(first:20){nodes{replyTo{id}}}}}
 reviewThreads(first:100){nodes{id isResolved comments(first:100){nodes{databaseId author{__typename login} createdAt body replyTo{databaseId}}}}}
@@ -2078,7 +2091,7 @@ def cmd_sweep(a):
         sys.exit(3)
     fails = 0
     for s in snaps:
-        ev = evaluate(with_acks(s), a.as_, a.ticket_re)
+        ev = evaluate(with_acks(s), a.as_, a.ticket_re, review_drafts=cfg.get("reviewDrafts"))
         key = ev["key"]
         reg = _read()["loops"]
         cur = reg.get(key)
@@ -2092,6 +2105,10 @@ def cmd_sweep(a):
             if ev["state"] != WAITING:
                 if cur:
                     edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
+                if any(r["code"] == "draft-hold" for r in ev["reasons"]):  # issue #842: wakes once it is ready
+                    print("SKIP %s draft as=%s state=%s next=%s" % (key, ev["as"], ev["state"], json.dumps(
+                        "nothing until the PR is marked ready for review (prSweep.reviewDrafts false)")))
+                    continue
                 print("SKIP %s %s as=%s next=%s" % (key, ev["state"], ev["as"], json.dumps(ev["next"])))
                 continue
             owner = owner_lane(ev)
@@ -2459,8 +2476,8 @@ def main(argv):
         prog="fleet pr-loop", description="PR loops (issue #115)",
         epilog="watch.json prSweep.reviewDrafts (default true): false keeps a reviewer loop on a draft PR asleep "
                "through pushes: its state is waiting-on-them (reason draft-hold), so poll records the head without a "
-               "wake and sweep, lane-state, park and tick all let it sleep; it wakes on ready, merge, close or a "
-               "reply on our thread (issue #786)")
+               "wake and sweep (SKIP <key> draft, issue #842), lane-state, park and tick all let it sleep; it wakes on "
+               "ready, merge, close or a reply on our thread (issue #786)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p, as_=True, tre=True):

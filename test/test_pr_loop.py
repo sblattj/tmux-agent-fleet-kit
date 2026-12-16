@@ -1126,7 +1126,7 @@ class TestSweepSkipsIdleLoop(StateCase):
         self.review_drafts(False)
         r, sends = self.sweep(snap)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertRegex(r.stdout, r"(?m)^SKIP acme/widget#12 waiting-on-them as=reviewer ")
+        self.assertRegex(r.stdout, r"(?m)^SKIP acme/widget#12 draft as=reviewer state=waiting-on-them ")
         self.assertEqual(sends, [])
         snap["pr"]["draft"] = False  # control: the same PR once it is ready
         r, sends = self.sweep(snap)
@@ -1147,7 +1147,7 @@ class TestSweepSkipsIdleLoop(StateCase):
         for head in (OLD, "c" * 40):
             snap["pr"].update(headSha=head, draft=True)
             r, sends = self.sweep(snap)
-            self.assertRegex(r.stdout, r"(?m)^SKIP acme/widget#12 waiting-on-them ", head)
+            self.assertRegex(r.stdout, r"(?m)^SKIP acme/widget#12 draft as=reviewer state=waiting-on-them ", head)
             self.assertEqual(sends, [], head)
         snap["threads"][0]["comments"].append({"author": "dev-example", "at": "2026-11-21T09:00:00Z", "body": "ping"})
         r, sends = self.sweep(snap)  # control: a reply after the pushes still wakes
@@ -1195,7 +1195,7 @@ class TestSweepSkipsIdleLoop(StateCase):
         self.review_drafts(False)
         r, _ = self.sweep(snap)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertRegex(r.stdout, r"(?m)^SKIP acme/widget#13 waiting-on-them as=reviewer ")
+        self.assertRegex(r.stdout, r"(?m)^SKIP acme/widget#13 draft as=reviewer state=waiting-on-them ")
         self.assertNotRegex(r.stdout, r"(?m)^START acme/widget#13 ")
         snap["pr"]["draft"] = False  # control: ready, the lane starts
         r, _ = self.sweep(snap)

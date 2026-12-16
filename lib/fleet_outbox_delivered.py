@@ -8,6 +8,11 @@ and waits up to --wait seconds. Its last stdout line is the verdict:
    "reason": null|"not_found"|"several"|"no_id"|"mid_mismatch"|"cannot_tell"|"usage", ...}
   exit 0 verified, 3 unconfirmed, 2 usage
 
+A verdict of no_id (a match that has no message id yet: a message just sent from a browser tab renders before Teams
+gives it one) is read again every 5 s, for up to the check's own wait, before it counts (issue #844); only a no_id still
+standing then records the send unverified and asks DECIDE. FLEET_OUTBOX_RECHECK_INTERVAL and FLEET_OUTBOX_RECHECK_WAIT
+(seconds) tune that.
+
 The draft stays sent either way: the press happened, and nothing is ever sent again by itself. What the check adds is
 the ledger's `delivery` record and one of two flags:
 
@@ -33,6 +38,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 import fleet_outbox_tab as tabs
 
@@ -47,6 +53,9 @@ SOURCES = ("app", "browser")
 LANDED, NOT_LANDED = "landed", "not landed"
 SENDER = "OUTBOX"
 PLACES = ("thread", "since", "body_file", "mid")
+TRANSIENT = ("no_id",)  # a read the next seconds can change: read again before warning (#844)
+RECHECK_INTERVAL = 5    # seconds between those reads (FLEET_OUTBOX_RECHECK_INTERVAL)
+RECHECK_WAIT = WAIT     # how long they go on (FLEET_OUTBOX_RECHECK_WAIT)
 
 
 def bind(names):
@@ -190,11 +199,32 @@ def record(mid, ok, fields, how):
     return rec
 
 
+def recheck(cfg, mid, rec, message, sleep=time.sleep, clock=time.monotonic):
+    """Issue #844: a message just sent from a browser tab renders before Teams gives it an id, so the first read can
+    say no_id although the message landed (an older whosaid also stops its own wait there). A no_id read is read
+    again every RECHECK_INTERVAL seconds for up to RECHECK_WAIT; only a verdict still standing then is the answer.
+    Every other verdict is the answer at once."""
+    ok, fields = run_check(cfg, mid, rec, message)
+    interval = max(0.05, _env_float("FLEET_OUTBOX_RECHECK_INTERVAL", RECHECK_INTERVAL))
+    end = clock() + max(0.0, _env_float("FLEET_OUTBOX_RECHECK_WAIT", RECHECK_WAIT))
+    while not ok and fields.get("reason") in TRANSIENT and clock() < end:
+        sleep(min(interval, max(0.0, end - clock())))
+        ok, fields = run_check(cfg, mid, rec, message)
+    return ok, fields
+
+
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name) or default)
+    except ValueError:
+        return default
+
+
 def after_send(cfg, mid, approval_row, message):
     """Run by cmd_send after a confirmed press. Returns (ok, record, note for DECIDE)."""
     with ob.Locked():
         rec = dict(ob.get(ob.load_ledger(), mid).get("delivery") or {})
-    ok, fields = run_check(cfg, mid, rec, message)
+    ok, fields = recheck(cfg, mid, rec, message)
     rec = record(mid, ok, fields, "send")
     if rec.get("verified"):
         return True, rec, "Delivery verified via %s (message %s, %s)" % (rec["source"], rec["message_id"],

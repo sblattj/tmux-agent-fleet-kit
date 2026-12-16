@@ -89,10 +89,22 @@ def needs(cfg):
     return prog, found
 
 
+_installed = {}
+
+
 def installed(prog, timeout=None):
-    """(path, version tuple | None, why). path None: not on PATH."""
+    """(path, version tuple | None, why). path None: not on PATH. Asked once per process and program (#843: switches
+    reads it for the version note and for where the next Teams stage goes)."""
     timeout = timeout or timeout_s()
     path = shutil.which(prog) if prog else None
+    key = path or prog
+    if key in _installed:
+        return _installed[key]
+    _installed[key] = res = _ask(path, prog, timeout)
+    return res
+
+
+def _ask(path, prog, timeout):
     if not path:
         return None, None, "%s is not on PATH" % (prog or "whosaid")
     try:

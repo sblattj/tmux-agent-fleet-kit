@@ -245,6 +245,7 @@ test_live_intake.py	93.2
 test_live_nudge.py	24.7
 test_local_model_opencode.sh	6.8
 test_local_model_remote.sh	4.9
+test_login_env_drift.sh	24.0
 test_loopback_httpd.py	2.1
 test_ls_one_pass.sh	2.1
 test_mcp_direct.sh	9.3
@@ -298,6 +299,8 @@ test_outbox_review_second.sh	119.3
 test_outbox_role_trust.sh	22.5
 test_outbox_send.sh	12.6
 test_outbox_mention_stage.sh	14.0
+test_outbox_stage_app_first.py	32.0
+test_outbox_stage_siblings_apart.py	3.0
 test_outbox_stage_tab.sh	20.0
 test_outbox_send_adapter_error_text.py	10.4
 test_outbox_thread_no_automerge.py	3.0

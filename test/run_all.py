@@ -211,6 +211,10 @@ def clean_env():
     # issue #505: on a 1.x kit `fleet tick` and `fleet desks up` start the timer jobs in a tmux session that outlives them.
     # test_schedule.py, which is about them, turns this off again.
     env["FLEET_SCHEDULE_SPAWN"] = "0"
+    # issue #845: a tmux lane launch asks the human's shell (`$SHELL -l -i`) for the FLEET_LOGIN_ENV allowlist, which
+    # would run the box's own interactive rc files in every test that launches a lane. off: the lane keeps its env.
+    # test_login_env_drift.sh, which is about it, sets its own allowlist and a decoy HOME and shell.
+    env["FLEET_LOGIN_ENV"] = "off"
     # issue #147: FLEET_COST_MODE (on|off) beats $FLEET_STATE/cost-mode.json; the FLEET_ filter above drops it, and
     # this pop keeps it dropped if that filter ever narrows. A test that wants the mode sets it or runs `cost-mode on`.
     env.pop("FLEET_COST_MODE", None)

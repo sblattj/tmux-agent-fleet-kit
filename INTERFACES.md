@@ -29,6 +29,8 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_STATUS_LABEL | empty | tmux format for the fleet session's `status-left`; overrides `$FLEET_STATE/status-label` (issue #44); empty means use the file, and with no file the kit sets no status option |
 | FLEET_CLIS | empty | the CLIs the kit is in use for on this box, spaces or commas (`claude codex`); env, else `rules.env`. When set, `fleet doctor install` checks only these (issue #284); empty: install markers, roster lanes and kit files decide |
 | FLEET_UPDATE_TIMEOUT | `20` | seconds per Git network call, Git archive extraction, API request or read-only `fleet update` migration hook (the tarball download gets six times this; applying a migration has no limit) |
+| FLEET_LOGIN_ENV | `CDP_BROWSER_APP` | variables a tmux lane takes from the human's shell (`$SHELL -l -i`) at each launch instead of the tmux server's stale value, spaces or commas; empty or `off` means none (#845) |
+| FLEET_LOGIN_ENV_TIMEOUT | `5` | seconds that shell may take in total. Anything but a number above 0 means the default (#845) |
 | FLEET_NODE_PROBE_TIMEOUT | `5` | seconds the node lookup may take in total, for `$SHELL` and the account's own shell together. Anything but a number above 0 means the default (#473) |
 | FLEET_OPENCODE_DATA | `${XDG_DATA_HOME:-~/.local/share}/opencode` | the OpenCode data dir `fleet burn` reads usage from (`opencode.db`, or `storage/message/`), read-only (issue #658) |
 | FLEET_INFO_PIECES_OFF | empty | comma list of info pane pieces to leave out; beats roles.toml `info_pieces_off` (#659); for tests |
@@ -1248,7 +1250,17 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   the tab an agent's, and the send read-back below must pass; then state staged, `stagedTab`, `stagedBy: hand`, else exit 1
   and nothing recorded; the read-back compares the draft's mentions too, #731). A `stage-file` stage into an agent tab is
   confirmed by the same read-back when sending is on and `send.command` is whosaid's (#731): a box that isn't this text with these mentions is
-  exit 1, state left alone, `drop ID [--reason R] [--with-merged]` (needed while texts wait to be combined; drops them all),
+  exit 1, state left alone. App first (#843): a `drafts stage-file` stage with no `--tab` runs `--app-only` (no `--tab`, no
+  bare `--replace`) when `teams.stageTarget` is `app` (the default; `agent-tab` keeps the #711 pick above) and
+  `whosaid --version` is 1.73.0 or later (older, or unreadable: the #711 pick). Staged JSON must say `surface: "app"` and a
+  `target`; the row gets `stagedSurface: app` and `stagedTab: <target>` (the app's page, read back and pressed with
+  `--tab`), and the kit keeps a copy of that stage file under `outbox/stages/`. A JSON `reason` of `box_not_empty`,
+  `no_app` or `box_not_ours` falls back to the #711 tab with a stderr line naming the reason, recorded as
+  `stagedSurface: tab` and `stagedWhy`; no agent tab to fall back to is exit 1, nothing staged. `--in-app` (not with
+  `--tab`): app only, any of those reasons is exit 1, nothing staged. `--replace` of a row with `stagedSurface: app`
+  passes `--replace-if-box <kept stage file>`, so whosaid clears the app box only when it reads back as that earlier
+  stage; `stagedSurface: tab` is replaced in its tab. A `stage-file` stage with no tab never carries `--replace`.
+  `teams.stageTarget` other than `app` or `agent-tab` is a config error, `drop ID [--reason R] [--with-merged]` (needed while texts wait to be combined; drops them all),
   `show ID [--json | --body --version V]` (`--body` prints the full text of that
   preview version).
 - `ll [--all] [--json]`: header `ID CHAT STATE AGE FLAGS TEXT`, unsent rows (`--all`: sent and dropped too), last line
@@ -1328,9 +1340,12 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   draft's `bodyHash`) is `FAIL send: ... was not staged in whosaid`, exit 1, nothing spent; whosaid refuses a compose box
   that already holds text, so clear it in Teams before sending again. Log event `whosaid-staged`. With an agent tab (#711:
   the row's `stagedTab`, else the one Teams tab with an origin record) that stage runs with `--replace --tab TARGET`, and is
-  skipped when the draft is already staged with this sha in that tab.
+  skipped when the draft is already staged with this sha in that tab. App first (#843): under the same rule as `stage`,
+  that stage runs `--app-only` first (with `--replace-if-box` for a row staged in the app), falls back to the agent tab on
+  the same reasons, and is skipped for a row already staged with this sha in the app.
   Tab and read-back (#711): a whosaid `drafts send` presses Send only in the draft's tab (the row's `stagedTab`, else the
-  pick `stage` makes), with `--tab TARGET` added; a `stagedTab` with no origin record, or several candidate tabs, is
+  pick `stage` makes), with `--tab TARGET` added (a row with `stagedSurface: app` is sent from its `stagedTab`, the app's
+  page, with no origin record needed, #843); a `stagedTab` with no origin record, or several candidate tabs, is
   `FAIL send: ...; the approval still counts`, exit 1, nothing run. Before the approval is spent the same command runs with
   `--dry-run` against a receipt bound to the approval; its last line must be JSON `ok: true`, `result: "dry-run"`, `hash`
   equal to the approved text's hash and `target` equal to the tab, else `FAIL ... read-back ...; nothing was sent and the
@@ -3490,10 +3505,14 @@ On 0.x WATCH's sweep, on 1.0 the schedule's `pr-new` job (`lib/fleet_schedule.py
   head-keyed `review` fact from its wake facts, so a new head is saved in `checkpoints.json` with no event, and marks
   the record `draftHold`; on the first poll that is no longer a draft it raises the review wake once even when the
   lane's legacy fingerprint matches. Thread, task and close facts are unchanged. Untracked sweep snapshots carry
-  `pr.draft: true` only for a draft (no key otherwise, so their fingerprints are unchanged). `evaluate` gives a
+  `pr.draft: true` only for a draft (no key otherwise, so their fingerprints are unchanged); on GitHub the untracked
+  query and the search node select `isDraft`, and the search cache fingerprint adds `draft` only for a draft, so the
+  flip to ready re-reads the PR (#842). One predicate, `draft_hold(pr, role, review_drafts)`, decides the hold for
+  `evaluate`, the sweep and the poller; the sweep and the poller pass the `reviewDrafts` of the config they run with
+  (`--config`), `None` reads the box's watch.json. `evaluate` gives a
   reviewer on such a draft the note reason `draft-hold` in place of `new-commits`, `no-stamp`, `stale-stamp` and
   `vote-head-unknown`, so with no thread or task waiting its state is `waiting-on-them`: `fleet pr-loop sweep` prints
-  `SKIP <key> waiting-on-them`, and `lane-state` (the `fleet park` guard) and `fleet tick`'s `keep-pr-loop` both see
+  `SKIP <key> draft as=reviewer state=waiting-on-them next=...` (#842), and `lane-state` (the `fleet park` guard) and `fleet tick`'s `keep-pr-loop` both see
   a lane that may park; a draft review request with no loop yet is skipped, not started. A reply on one of our threads or an open task still makes it `waiting-on-us`.
 - WATCH babysits (#355), `prSweep.watchBabysits` (bool, default true; `fleet watch check` rejects any other type).
   On, the pass splits the fresh pending PRs with `split_pending`: a PR goes to a lane when it is heavy (author role

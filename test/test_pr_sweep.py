@@ -142,13 +142,24 @@ ADO = {
 BB.update(ADO)
 
 
+# Issue #842: GitHub answers only the fields a query selects; the PR fake drops isDraft when the query does not ask.
+GQL_PR = r'''import json, os, sys
+d = json.load(open(os.path.join(os.environ["FLEET_STATE"], "gql.json")))
+query = next((x for x in sys.argv[1:] if x.startswith("query=")), "")
+if "isDraft" not in query:
+    ((d.get("data") or {}).get("repository") or {}).get("pullRequest", {}).pop("isDraft", None)
+print(json.dumps(d))
+'''
+
 # Issue #281: the sweep's one GraphQL search request per account, answered from the same search-*.json files the
 # REST searches read. A PR node's updatedAt is a hash of gql.json, so any change to the PR re-reads its snapshot.
 GQL_SEARCH = r'''import hashlib, json, os, re, sys
 S = os.environ["FLEET_STATE"]
 a = sys.argv[1:]
 stamp = hashlib.sha256(open(os.path.join(S, "gql.json"), "rb").read()).hexdigest()[:12]
-head = json.load(open(os.path.join(S, "gql.json")))["data"]["repository"]["pullRequest"].get("headRefOid")
+pr = json.load(open(os.path.join(S, "gql.json")))["data"]["repository"]["pullRequest"]
+head = pr.get("headRefOid")
+query = next((x for x in a if x.startswith("query=")), "")
 data = {}
 for i, x in enumerate(a):
     if x == "-f" and i + 1 < len(a) and re.match(r"q[a-z]=", a[i + 1]):
@@ -163,6 +174,8 @@ for i, x in enumerate(a):
                 n.update(title=it.get("title"), url=it.get("html_url"), updatedAt=it.get("updated_at"))
             else:
                 n.update(updatedAt=stamp, headRefOid=head)
+                if "isDraft" in query:  # issue #842: only a field the search selects is answered
+                    n["isDraft"] = bool(pr.get("isDraft"))
             nodes.append(n)
         data[k] = {"nodes": nodes}
 print(json.dumps({"data": data}))
@@ -259,7 +272,7 @@ class SweepCase(unittest.TestCase):
             '  "auth token --user work-example"|"auth token --user %s") echo tok-from-account ;;' % ME_GH,
             '  *"api user"*) echo %s ;;' % ME_GH,
             '  *"api graphql"*"search(query"*) python3 "$FLEET_STATE/gql-search.py" "$@" ;;',
-            '  *"api graphql"*) cat "$FLEET_STATE/gql.json" ;;',
+            '  *"api graphql"*) python3 "$FLEET_STATE/gql-pr.py" "$@" ;;',
             '  *"review-requested:@me"*) cat "$FLEET_STATE/search-review-requested.json" ;;',
             '  *"author:@me"*) cat "$FLEET_STATE/search-author.json" ;;',
             '  *"reviewed-by:@me"*) cat "$FLEET_STATE/search-reviewed-by.json" ;;',
@@ -268,6 +281,8 @@ class SweepCase(unittest.TestCase):
             "esac", ""]))
         with open(os.path.join(self.state, "gql-search.py"), "w") as f:
             f.write(GQL_SEARCH)
+        with open(os.path.join(self.state, "gql-pr.py"), "w") as f:
+            f.write(GQL_PR)
         _BB.seen = []
         _BB.posts = []
         _BB.status = None
@@ -1109,6 +1124,121 @@ class TestConfig(unittest.TestCase):
             self.assertFalse(any("abc123" in e for e in errs), errs)
         errs = C.pr_sweep_errors({"hosts": [dict(ado, repos=["a/b"])]})
         self.assertTrue(any(".repos must be a list of repo names" in e for e in errs), errs)
+
+
+OLD_GH = "0" * 40  # a commit before HEAD_GH
+
+
+class TestSweepDraftHold(SweepCase):
+    """Issue #842: with prSweep.reviewDrafts false, the sweep holds a GitHub draft the way the lane's own eval does:
+    discover does not list it as pending and `fleet pr-loop sweep` prints SKIP <key> draft, so no lane starts or
+    wakes until the PR is marked ready. Driven through the real discover and sweep, with a gh fake that answers
+    isDraft only when the query selects it."""
+    KEY, LANE = "acme/widget#12", "prl-widget-12"
+    FAKE = os.path.join(ROOT, "test", "fixtures", "pr-loop", "fakefleet")
+
+    def setUp(self):
+        super().setUp()
+        self.watch(False)
+
+    def watch(self, review_drafts):
+        ps = self.sweep_cfg()
+        if review_drafts is not None:
+            ps["reviewDrafts"] = review_drafts
+        self.write_watch(ps)
+
+    def set_pr(self, draft, reviewed=None):
+        g = json.loads(json.dumps(GQL))
+        pr = g["data"]["repository"]["pullRequest"]
+        pr["isDraft"] = draft
+        if reviewed:  # our approval on an older commit: the author pushed since
+            pr["reviews"] = {"nodes": [{"state": "APPROVED", "body": "", "author": {"login": ME_GH},
+                                        "commit": {"oid": reviewed}, "submittedAt": "2026-11-29T09:00:00Z",
+                                        "comments": {"nodes": []}}]}
+        with open(os.path.join(self.state, "gql.json"), "w") as f:
+            json.dump(g, f)
+
+    def discover(self):
+        out = os.path.join(self.state, "sweep.jsonl")
+        r = subprocess.run([FLEET, "pr-loop", "discover", "--config", os.path.join(self.state, "watch.json"),
+                            "--out", out], env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return r.stdout, out
+
+    def sweep(self, path):
+        log = os.path.join(self.state, "fake.log")
+        if os.path.exists(log):
+            os.remove(log)
+        r = subprocess.run([FLEET, "pr-loop", "sweep", path], env=self.env(FLEET_BIN=self.FAKE),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        calls = read(log).splitlines() if os.path.exists(log) else []
+        # only the GitHub draft's lane: the Bitbucket author PR in the same sweep starts its own
+        return r.stdout, [c for c in calls if c.startswith(("launch ", "send ", "reopen ")) and "widget" in c]
+
+    def park_loop(self):
+        lib = os.path.join(ROOT, "lib")
+        r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fleet_pr_loop as P; "
+                            "P.put_loop({'key': sys.argv[2], 'as': 'reviewer', 'lane': sys.argv[3], "
+                            "'state': 'waiting-on-them', 'next': 'x', 'actions': [], 'reasons': []})",
+                            lib, self.KEY, self.LANE], env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump({self.LANE: {"name": self.LANE, "cli": "claude", "role": "worker", "status": "parked"}}, f)
+
+    def test_draft_review_request_starts_no_lane_until_ready(self):
+        self.set_pr(True)
+        out, path = self.discover()
+        self.assertRegex(out, r"(?m)^QUIET acme/widget#12 host=github as=reviewer state=waiting-on-them$")
+        self.assertNotIn("PENDING acme/widget#12", out)
+        out, calls = self.sweep(path)
+        self.assertRegex(out, r"(?m)^SKIP acme/widget#12 draft as=reviewer ")
+        self.assertNotRegex(out, r"(?m)^START acme/widget#12 ")
+        self.assertEqual(calls, [])
+        self.set_pr(False)  # marked ready for review: the lane starts
+        out, path = self.discover()
+        self.assertIn("PENDING acme/widget#12 host=github as=reviewer", out)
+        out, calls = self.sweep(path)
+        self.assertRegex(out, r"(?m)^START acme/widget#12 ", out)
+        self.assertTrue(any(c.startswith("launch ") for c in calls), calls)
+
+    def test_parked_loop_on_a_draft_is_not_woken_with_or_without_new_commits(self):
+        self.park_loop()
+        for reviewed in (None, OLD_GH):  # never reviewed (no stamp); approved, then the author pushed
+            with self.subTest(reviewed=reviewed):
+                self.set_pr(True, reviewed)
+                out, calls = self.sweep(self.discover()[1])
+                self.assertRegex(out, r"(?m)^SKIP acme/widget#12 draft as=reviewer ")
+                self.assertNotRegex(out, r"(?m)^(WAKE|START) acme/widget#12 ")
+                self.assertEqual(calls, [])
+        self.set_pr(False, OLD_GH)  # marked ready: the parked lane wakes once
+        out, calls = self.sweep(self.discover()[1])
+        self.assertRegex(out, r"(?m)^WAKE acme/widget#12 ", out)
+        self.assertEqual(len([c for c in calls if c.startswith("send ")]), 1, calls)
+
+    def test_author_drafts_and_review_drafts_unset_are_unchanged(self):
+        BB["/2.0/repositories/ws/app/pullrequests/7"]["draft"] = True
+        try:
+            self.set_pr(True)
+            out, _ = self.discover()  # our own draft still waits on us as author
+            self.assertIn("PENDING ws/app#7 host=bitbucket as=author", out)
+            for value in (None, True):  # a fleet that reviews drafts: the draft is pending as before
+                with self.subTest(reviewDrafts=value):
+                    self.watch(value)
+                    out, _ = self.discover()
+                    self.assertIn("PENDING acme/widget#12 host=github as=reviewer", out)
+        finally:
+            BB["/2.0/repositories/ws/app/pullrequests/7"].pop("draft")
+
+    def test_search_node_and_cache_fingerprint_carry_the_draft_flag(self):
+        sys.path.insert(0, os.path.join(ROOT, "lib"))
+        import fleet_pr_hosts as H
+        self.assertIn("isDraft", H._PR_NODE)
+        node = {"updatedAt": "t", "headRefOid": HEAD_GH, "reviewThreads": {"nodes": []},
+                "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]}}
+        ready = H._pr_fingerprint(dict(node, isDraft=False), [ME_GH])
+        self.assertNotEqual(H._pr_fingerprint(dict(node, isDraft=True), [ME_GH]), ready)
+        self.assertEqual(ready, H._pr_fingerprint(node, [ME_GH]))  # a ready PR keeps its old fingerprint
 
 
 if __name__ == "__main__":

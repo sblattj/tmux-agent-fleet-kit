@@ -18,6 +18,9 @@ can be the human's, where they may be typing. So:
   text, links, mentions and chips, not a sha; the kit checks the hash and the tab it echoes). A read-back that fails
   refuses before the approval is spent.
 
+Issue #843: a stage-file stage now tries the Teams desktop app first (fleet_outbox_surface); this module's pick is
+the fallback, and the whole rule under teams.stageTarget agent-tab or a whosaid older than 1.73.0.
+
 Nothing here sends, types or opens anything: it reads origin records and the browser's tab list, and builds argv.
 """
 import json

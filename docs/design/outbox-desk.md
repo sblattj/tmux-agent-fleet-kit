@@ -223,6 +223,18 @@ only a matching post records it sent, and a miss never reopens it. The look pass
 and to `drafts posted` when `whosaid --version` says 1.70.0 or later (#736), so the Teams cache settles a mention post
 without the open chat; an older whosaid keeps posted's argv and the open chat settles it. OUTBOX still never records a send on its own word. With no Teams page in the browser (the Teams desktop app) none of this runs
 and the stager picks its window as before.
+App first (#843). That tab rule used to win every stage once an agent had a tab open, so one chat whose app box held
+text moved every later stage of every chat to the browser. Now a `stage-file` stage with no `--tab` goes to the Teams
+desktop app first (`whosaid drafts stage-file FILE --app-only`, whosaid 1.73.0 or later; `teams.stageTarget` in
+outbox.json is `app` by default, `agent-tab` keeps the tab rule). whosaid answers with a reason when it can't: that
+chat's app box holds text (`box_not_empty`), the app is down (`no_app`), or the box is not the kit's earlier stage
+(`box_not_ours`); the stage then falls back to the agent tab and says why, and `fleet outbox stage ID --in-app` refuses
+instead. The row records `stagedSurface` (app or tab), `stagedTab` (for the app, its own page id, which whosaid resolves
+to the app's port) and, after a fallback, `stagedWhy`; `send NUMBER` reads that page back and presses there, so a draft
+staged in the app is sent from the app. `--replace` of an app stage passes `--replace-if-box` with the kit's kept copy
+of that earlier stage, and whosaid compares and clears in one stager run: a box that is anything else is never cleared,
+and the stage falls back to the tab. A `stage-file` stage with no tab never carries a bare `--replace`. `fleet outbox
+switches` and `fleet outbox show ID` name where the next stage goes and why.
 When the browser lists Teams pages but none is an agent's (#752), a stage opens the kit's own agent tab on that Teams site through cdp-toolkit `new_page` and stages there, so an OUTBOX with no browser tool is not stuck; it is refused, naming why, when the tab can't be opened, and a send never opens one.
 
 ### Turning Teams sending on

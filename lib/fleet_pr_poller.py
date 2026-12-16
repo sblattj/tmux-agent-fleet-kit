@@ -364,7 +364,7 @@ class Poller:
             # The first poll must place an unversioned vote even though legacy lane commands haven't switched.
             with_acks = loops.with_acks(snapshot, registry["loops"])
             snap = lane_facts(with_acks, old or {"reviewPin": pin}, entry)
-            ev = loops.evaluate(snap, entry.get("as"))
+            ev = loops.evaluate(snap, entry.get("as"), review_drafts=self.review_drafts)
             head = ev["headSha"]
             owner = [entry.get("lane"), ev["as"]]
             prior = dict(old.get("actions", {}))
@@ -372,8 +372,7 @@ class Poller:
             current, thread_facts = ({}, {}) if terminal else action_inputs(snap, ev)
             # issue #786: with prSweep.reviewDrafts false, a reviewer has no review to do on a draft, so its new
             # head is saved without a wake; replies on our threads and a close still wake, and the flip to ready does
-            draft_hold = (not self.review_drafts and not terminal and ev["as"] == "reviewer"
-                          and snap["pr"].get("draft") is True)
+            draft_hold = not terminal and loops.draft_hold(snap["pr"], ev["as"], self.review_drafts)
             if draft_hold:
                 current.pop(digest("review"), None)
             ready_after_hold = bool(old.get("draftHold")) and not draft_hold and not terminal
