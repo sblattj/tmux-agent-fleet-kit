@@ -4,7 +4,8 @@
 # ignore (git ls-files -co --exclude-standard), so a gitignored local cache never fails it (#795).
 # With no .git at ROOT (an exported tree) it walks every file but .git, node_modules, dist and target.
 # FLEET_PRIVACY_TERMS: pipe-separated extra terms (person names, account handles, hostnames, private
-# tool names, machine-specific ports), default empty. Keep that list outside the repo.
+# tool names, machine-specific ports), default empty. Keep that list outside the repo. A term under 3 chars
+# fails as FLEET_PRIVACY_TERMS term #N and is never scanned (#829).
 # Local term list file (#769): FLEET_PRIVACY_LIST, else SCRUB_BLOCKLIST, else ~/.config/scrub/blocklist.txt
 # when it exists. One entry per line: '# comment', 're:<regex>' (case-insensitive), a bare literal
 # (word-bounded at a word char), 'allow:<regex>' (a hit inside an allow match is not a hit).
@@ -65,7 +66,13 @@ if [ -n "$terms" ]; then
   old=$IFS; IFS='|'; ti=0
   for t in $terms; do  # the label is the term's index: a log never quotes the private list (#769)
     ti=$((ti + 1))
-    [ -n "$t" ] && scan "FLEET_PRIVACY_TERMS term #$ti" "$t" q
+    [ -n "$t" ] || continue
+    tlen=$(printf '%s' "$t" | python3 -Ic 'import sys; print(len(sys.stdin.buffer.read().decode("utf-8", "replace")))')
+    if [ "$tlen" -lt 3 ]; then  # too short to mean anything: refused like a SHORT list line, never scanned (#829)
+      printf 'FAIL privacy: FLEET_PRIVACY_TERMS term #%s can match fewer than 3 chars\n' "$ti"; fails=$((fails + 1))
+      continue
+    fi
+    scan "FLEET_PRIVACY_TERMS term #$ti" "$t" q
   done
   IFS=$old
 else

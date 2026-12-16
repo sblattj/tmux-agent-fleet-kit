@@ -192,13 +192,14 @@ class TestProbeRoleFiles(unittest.TestCase):
         """FLEET_PRIVACY_TERMS and the local term list test_privacy.sh reads (#769); a failure names the file and the
         term's index or list line, never the term."""
         terms = [t for t in re.split(r"[|,]", os.environ.get("FLEET_PRIVACY_TERMS") or "") if t]  # test_privacy.sh: pipes
+        terms = [t if len(t) >= 3 else "" for t in terms]  # a term under 3 chars is refused by test_privacy.sh (#829)
         listed, allows = local_term_list()
         names = [f for f in os.listdir(R) if f.startswith("probe.")]
         for f in names:
             s = text(f)
             self.assertIsNone(re.search("/" + "Users/|/" + "home/[a-z]", s), f)  # no home paths
             for i, t in enumerate(terms, 1):
-                self.assertFalse(t.lower() in s.lower(), "%s: FLEET_PRIVACY_TERMS term #%d" % (f, i))
+                self.assertFalse(t and t.lower() in s.lower(), "%s: FLEET_PRIVACY_TERMS term #%d" % (f, i))
             for ln, line in enumerate(s.splitlines(), 1):
                 spans = [m.span() for a in allows for m in a.finditer(line)]
                 for n, rx in listed:
