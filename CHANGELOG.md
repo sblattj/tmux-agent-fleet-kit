@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet burn` shows cache-expiry waste per lane and desk (fixes #851): each Claude row notes the calls of the last 24 hours whose cache write was over half their context after a gap past the cache's time to live (read per call from the transcript's `cache_creation` split: 1h when it shows 1-hour writes, else 5m), with their tokens and share of the row's cache writes, and the compaction rewrites apart; a line under TOTAL sums it. `--json` adds `cacheWaste24` to each row and to `totals` (null for Codex, OpenCode and Kiro). New `fleet burn --compare A B [--hours N] [--json]` puts lanes side by side for an A/B, such as a 1-hour cache lane against a 5-minute control: turns, tokens per turn, per active hour and per hour of span, the share of cache writes at 1h, and the rewrites. Tokens only. New `test/test_burn_cache_waste.py` (14: red on v1.0.30, green after).
+
 ## v1.0.30 (2026-12-16)
 
 ### Added
