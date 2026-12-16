@@ -36,9 +36,12 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 KIT = Path(os.environ.get("INFO_PANE_TEST_KIT") or Path(__file__).resolve().parent.parent).resolve()
 sys.path.insert(0, str(KIT / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from own_tmux import kill_own_tmux  # noqa: E402
 try:
     import fleet_info_pane_reexec as reexec  # noqa: E402
 except ImportError:
@@ -511,7 +514,7 @@ class RealTmux(unittest.TestCase):
                                         "FLEET_TMUX_SESSION": "fleet"})
         self.env.pop("TMUX", None)
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.addCleanup(self.tmux, "kill-server")  # this test's own -L socket only
+        self.addCleanup(self.kill_tmux)  # this test's own -L socket only
         self.tmux("new-session", "-d", "-s", "fleet", "-x", "120", "-y", "40")
         other = self.tmp / "other-state"
         other.mkdir()
@@ -521,6 +524,12 @@ class RealTmux(unittest.TestCase):
                               command).strip()
         self.tmux("set-option", "-t", "fleet", "@fleet-desk-burn-pane", self.pane)
         self.command = command
+
+    def kill_tmux(self):
+        """kill_own_tmux on this test's own -L server, under this test's TMUX_TMPDIR (it reads os.environ)."""
+        with mock.patch.dict(os.environ, {"TMUX_TMPDIR": self.env["TMUX_TMPDIR"]}):
+            os.environ.pop("TMUX", None)
+            kill_own_tmux(self.sock)
 
     def tmux(self, *args):
         p = subprocess.run(["tmux", "-L", self.sock, *args], env=self.env, stdin=subprocess.DEVNULL,
