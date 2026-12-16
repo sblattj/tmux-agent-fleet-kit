@@ -15,6 +15,8 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
+sys.path.insert(0, os.path.join(ROOT, "test"))
+from no_host_tick import no_host_tick  # noqa: E402
 
 NOW = 1800000000
 
@@ -33,6 +35,11 @@ class Base(unittest.TestCase):
         os.makedirs(os.path.join(self.state, "logs"))
         self.roles = os.path.join(self.td, "roles.toml")
         self.sendlog = os.path.join(self.td, "send.log")
+        # issue #837: the INBOX clock check runs the real fleet_inbox.py poll with this env; keep it off the host's
+        # inbox.toml, config dir and home, and put the whole env back after each test
+        saved = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved)))
+        no_host_tick(os.environ, self.td)
         send = os.path.join(self.td, "send.sh")
         with open(send, "w") as f:
             f.write('#!/bin/sh\nprintf "%s|%s|%s\\n" "$1" "$2" "$3" >> ' + self.sendlog + "\n")
