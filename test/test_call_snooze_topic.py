@@ -7,7 +7,6 @@ Run: python3 -m unittest test/test_call_snooze_topic.py
 """
 import datetime
 import json
-import os
 from pathlib import Path
 import sys
 import unittest
@@ -152,7 +151,8 @@ class TestCallSnoozeTopic(Base):
 
     def test_lc_tui_snooze_key_runs_snooze_for_the_selected_call(self):
         model = {"groups": [{"n": 1, "id": "other", "title": "other", "calls": [
-            {"id": "Q10", "question": "Choose", "options": [], "rec": None}]}]}
+            {"id": "Q10", "question": "Choose", "options": [{"letter": "Z", "text": "zed"}], "rec": None,
+             "pickVersion": "v1"}]}]}
         st = lc_tui.new_state()
         st["sel"] = "c:Q10"
         ran = []
@@ -249,7 +249,7 @@ class TestCallSnoozeTopic(Base):
                 self.assertIn("Q30", text)
                 self.assertNotIn("Q10", text)
         grouped = json.loads(self.fleet("lc", "--json", "--by", "topic").stdout)
-        self.assertEqual({g["id"]: sorted(g["calls"]) for g in grouped["groups"]},
+        self.assertEqual({g["id"]: sorted(c["id"] for c in g["calls"]) for g in grouped["groups"]},
                          {"topic:billing": ["Q10", "Q20"], "topic:search": ["Q30"]})
         text = self.fleet("lc", "--by", "topic", "--width", "100").stdout
         self.assertIn("billing", text)

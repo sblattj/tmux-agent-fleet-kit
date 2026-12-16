@@ -15,7 +15,12 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
   fleet decisions overtaken <id> --reason "<why>"                 DECIDE: close a call events have overtaken (#384);
                                                                   not an answer: nothing logged or forwarded, no
                                                                   lane woken; works on a stale or moved call
-  fleet decisions snooze <id> [minutes]                           hide a call for N minutes (default 30)
+  fleet decisions snooze <id> [when]                              hide a call until a time you pick, default 1 day
+                                                                  (3h, 2d, 17:30, 9am, mon 9am, tomorrow, ISO with a
+                                                                  zone; a bare number is minutes), on the table (#859)
+  fleet decisions snooze --topic NAME [when]                      snooze every open call in a topic (#859)
+  fleet decisions topic <id> NAME|-                               set or change a call's topic; - goes back to the
+                                                                  inferred one (subject repo, lane repo, lane) (#859)
   fleet decisions state [--json]                                  open cards and the Called list
   fleet decisions queue [--width N] [--receipt]                    DECIDE pane: up to two stable call cards
   fleet decisions queue mode [quiet|classic|toggle]               set/flip the pane view (no argument shows it)
@@ -335,6 +340,10 @@ def open_cards(include_snoozed=False):
                > datetime.datetime.now(datetime.timezone.utc)}
     cards, n_snoozed = [], 0
     rows = _rev_rows()
+    try:
+        roster = mesh.load_roster()
+    except (OSError, ValueError, RecursionError):
+        roster = {}
     # The store owns equivalence. Distinct row IDs can bind different subjects
     # or actions, even when their questions have the same wording.
     for prim in opened:
@@ -353,6 +362,7 @@ def open_cards(include_snoozed=False):
         card["pickVersion"] = pick_version(card, rows.get(cid) or {})
         card.update(card_claims(prim["id"], card["options"]))
         card["unchecked"] = card_unchecked(prim["id"])  # issue #62
+        card["topic"], card["topicFrom"] = mesh.call_topic(rows.get(cid) or prim, roster)  # issue #859
         if prim["id"] in snoozed and not include_snoozed:
             n_snoozed += 1
             continue
@@ -439,6 +449,8 @@ def called_list():
 
 def snapshot():
     cards, n_snoozed = open_cards()
+    # Issue #859: a snooze is a tabled call now; count those beside any old UI-state snooze still running.
+    n_snoozed += sum(1 for row in mesh.decisions() if row.get("status") == mesh.TABLED)
     called = called_list()
     return {"open": cards, "called": called, "snoozed": n_snoozed, "openCount": len(cards),
             "calledCount": len(called), "desk": mesh.desk_name(), "orchestrator": mesh.orch_name(),
@@ -827,16 +839,79 @@ def _retry_legacy(cid, row):
     return {"ok": True, "id": cid, "delivery": delivery, "status": badge_of(delivery)}
 
 
-def snooze(cid, minutes=30):
-    with _lock():
+def snooze(cid, when=None, minutes=None):
+    """Issue #859: hide a call until a time the human picks (default one day) on the table mechanism, the same one
+    `later` and `fleet table call` use. `when` takes fleet_table.parse_when's forms; `minutes` (a bare number) is the
+    old page and CLI shape. A call already snoozed moves to the new time."""
+    import fleet_table
+
+    if minutes is not None:
+        requested = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=float(minutes))
+    else:
+        requested = fleet_table.parse_when(when)
+    cid = mesh.canonical_id(cid) if isinstance(cid, str) and cid else cid
+    row = mesh.get_decision(cid) if isinstance(cid, str) and cid else None
+    if not (row and row.get("status") == mesh.TABLED):
         card = find_open(cid)
         if "snooze" not in card["allow"]:
             raise ValueError("%s does not allow snooze" % cid)
-        s = ui_state()
-        until = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=float(minutes)))
-        s.setdefault("snoozed", {})[cid] = until.strftime("%Y-%m-%dT%H:%M:%SZ")
-        _save_ui_state(s)
-        return {"ok": True, "id": cid, "snoozedUntil": s["snoozed"][cid]}
+        cid = card["id"]
+    cid = fleet_table.snooze_call(cid, requested)
+    until = requested.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"ok": True, "id": cid, "snoozedUntil": until}
+
+
+def snooze_topic(topic, when=None):
+    """Issue #859: snooze every open call in a topic until one time. Calls that refuse deferral, conflict or fail are
+    skipped and named, never half-applied: each call is tabled on its own. Raises ValueError for a topic with none."""
+    import fleet_table
+
+    requested = fleet_table.parse_when(when)
+    want = mesh.clean_topic(topic)
+    cards = [c for c in open_cards(include_snoozed=True)[0] if (c.get("topic") or "").lower() == want.lower()]
+    if not cards:
+        raise ValueError("no open call has topic %s (fleet decisions lc --by topic lists them)" % want)
+    done, skipped = [], []
+    for card in sorted(cards, key=lambda c: _idnum(c["id"])):
+        if "snooze" not in card["allow"] or card.get("conflict"):
+            skipped.append({"id": card["id"], "why": "conflicting versions" if card.get("conflict")
+                            else "does not allow snooze"})
+            continue
+        try:
+            done.append(fleet_table.snooze_call(card["id"], requested))
+        except (ValueError, mesh.TabledDecision, mesh.Overtaken) as exc:
+            skipped.append({"id": card["id"], "why": str(exc)})
+    return {"ok": bool(done), "topic": want, "snoozed": done, "skipped": skipped,
+            "snoozedUntil": requested.strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+def snooze_text(res):
+    """One line for a snooze result, in local time."""
+    until = datetime.datetime.fromisoformat(res["snoozedUntil"].replace("Z", "+00:00")).astimezone()
+    stamp = until.strftime("%a %Y-%m-%d %H:%M %Z")
+    if "topic" not in res:
+        return "%s snoozed until %s." % (res["id"], stamp)
+    line = "topic %s: %s snoozed until %s." % (res["topic"], " ".join(res["snoozed"]) or "nothing", stamp)
+    for s in res["skipped"]:
+        line += "\n  skipped %s: %s" % (s["id"], s["why"])
+    return line
+
+
+def set_topic(cid, topic):
+    """Issue #859: DECIDE or the human sets or changes a call's topic ("-" clears it, back to the inferred one). Not
+    part of the call's pick version, so a displayed card still answers."""
+    card = find_open(cid)
+    value = None if topic == "-" else mesh.clean_topic(topic)
+
+    def save(row):
+        if row.get("status") not in ("open", mesh.TABLED):
+            raise mesh.closed_error(row)
+        if value is None:
+            row.pop("topic", None)
+        else:
+            row["topic"] = value
+    mesh.update_decision(card["id"], save)
+    return {"ok": True, "id": card["id"], "topic": value}
 
 
 def _goal_item(cid):
@@ -2491,7 +2566,8 @@ def make_handler(token, hub, allowed_hosts):
                 elif path == "/api/learn":
                     res = learn_this(body.get("id"))
                 elif path == "/api/snooze":
-                    res = snooze(body.get("id"), body.get("minutes") or 30)
+                    res = (snooze(body.get("id"), minutes=body["minutes"]) if body.get("minutes")
+                           else snooze(body.get("id"), body.get("when")))
                 elif path == "/api/refresh":
                     res = refresh_all(origin=origin_page())
                 elif path == "/api/refresh/choose":
@@ -2586,7 +2662,7 @@ def serve(port, bind, open_page):
 # ---------------------------------------------------------------- terminal fallback
 
 HELP = """keys: j/k or arrows move | a/b/c/d pick that option | o own answer | e edit the rec option
-      x refuse | s snooze 30m | r refresh all | v called list | t retry failed relays
+      x refuse | s [when] snooze (1d) | r refresh all | v called list | t retry failed relays
       l [id] learn this: copy an answered call (newest, or id) to LEARN in your own words | ? help | q quit"""
 
 
@@ -2709,8 +2785,7 @@ class Tui:
                 return [self.result_line(pick(c["id"], text=arg or None, refuse=True, via="ui", frontend="tui",
                                                    version=c["pickVersion"]))] + self.screen()
             if key == "s":
-                snooze(c["id"], 30)
-                return ["snoozed %s for 30m" % c["id"]] + self.screen()
+                return [snooze_text(snooze(c["id"], arg))] + self.screen()
         except PickChanged as e:
             return ["error: %s" % e] + self.screen()
         except (ValueError, PermissionError) as e:  # AlreadyAnswered and NotFound are ValueErrors too
@@ -2743,7 +2818,7 @@ def tui_gum_one():
     tui = Tui(sys.stdout)
     tui.shown = [c]
     labels = ["%s%s: %s" % (o["letter"], " (rec)" if o["rec"] else "", o["text"]) for o in c["options"]]
-    labels += ["own answer...", "snooze 30m", "skip"]
+    labels += ["own answer...", "snooze 1d", "skip"]
     header = "\n".join(tui.render_card(c, True))
     p = subprocess.run(["gum", "choose", "--header", header] + labels,
                        stdout=subprocess.PIPE, universal_newlines=True)
@@ -2757,7 +2832,7 @@ def tui_gum_one():
             return 0
         result = tui.do("o", q.stdout.strip())
     else:
-        if sel == "snooze 30m":
+        if sel == "snooze 1d":
             result = tui.do("s")
         else:
             try:
@@ -2870,7 +2945,7 @@ def state_text(snap):
 
 
 HELP_FLAGS = ("-h", "--help")
-COMMANDS = ("serve", "tui", "pick", "retry", "upkeep", "revise", "overtaken", "snooze", "state", "queue", "lessons",
+COMMANDS = ("serve", "tui", "pick", "retry", "upkeep", "revise", "overtaken", "snooze", "topic", "state", "queue", "lessons",
             "ll", "lc", "lr", "refresh-call", "ask", "find", "learn", "intake", "forward", "report", "desk",
             "desk-path", "doctor", "refresh")
 
@@ -3109,13 +3184,34 @@ def main(argv):
             for n in res["notes"]:
                 sys.stderr.write("WARN %s\n" % n)
             return 0
-        if cmd == "snooze":
+        if cmd == "snooze":  # issue #859: a time of the human's choosing, default one day, on the table
+            usage = "usage: snooze <id> [when|minutes] | snooze --topic NAME [when]"
+            if rest[:1] == ["--topic"]:
+                if len(rest) < 2:
+                    raise ValueError(usage)
+                human_only("snooze calls")
+                print(snooze_text(snooze_topic(rest[1], " ".join(rest[2:]) or None)))
+                return 0
             need_id(cmd, rest)
             refuse_flags(cmd, rest[1:])
-            if not rest or len(rest) > 2:
-                raise ValueError("usage: snooze <id> [minutes]")
+            if not rest:
+                raise ValueError(usage)
             human_only("snooze calls")
-            _print(snooze(rest[0], float(rest[1]) if len(rest) > 1 else 30))
+            when = " ".join(rest[1:])
+            if re.fullmatch(r"\d+(\.\d+)?", when):
+                res = snooze(rest[0], minutes=float(when))
+            else:
+                res = snooze(rest[0], when or None)
+            print(snooze_text(res))
+            return 0
+        if cmd == "topic":  # issue #859: DECIDE or the human sets, changes or clears (-) a call's topic
+            need_id(cmd, rest)
+            refuse_flags(cmd, rest[1:])
+            if len(rest) != 2:
+                raise ValueError("usage: topic <id> NAME|-")
+            human_only("set a call's topic")
+            res = set_topic(rest[0], rest[1])
+            print("%s topic: %s" % (res["id"], res["topic"] or "(inferred)"))
             return 0
         if cmd == "state":
             refuse_flags(cmd, rest, ("--json",))

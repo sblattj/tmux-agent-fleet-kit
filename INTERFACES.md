@@ -448,7 +448,13 @@ fleet decisions pick <id> [--version TOKEN] [--rev N] <letter|--text T|--edit T|
                                          exit 0 relayed, 3 already answered, 4 role refused or the call changed (AnswerVersionChanged,
                                          PickChanged: it prints the current version and text), 1 error (a call with a subject, an
                                          irreversible option or a revision and no --version is 1). TOKEN is `pickVersion` from ll --json.
-fleet decisions retry <id> | snooze <id> [minutes] | state [--json] | find "<text>" | report <id> ok|fail [note]
+fleet decisions retry <id> | snooze <id> [WHEN|minutes] | state [--json] | find "<text>" | report <id> ok|fail [note]
+fleet decisions snooze --topic NAME [WHEN]   (#859) tables every open call in the topic until WHEN (default 1d); skips
+                                         a call without `snooze` in allow and names it. Exit 1 when no open call has it
+fleet decisions topic <id> NAME|-        (#859) sets, changes or clears (`-`) a call's topic; human or DECIDE only
+                                         WHEN: 45m, 3h, 2d, 17:30, 9am, 5:30pm, mon 9am, tomorrow [TIME], ISO with zone.
+                                         A snooze tables the call (`fleet table`, reason `Snoozed in DECIDE`), never clamped
+                                         to its TTL; snoozing a snoozed call moves its time
 fleet decisions upkeep                   one pass without WATCH: stale and recheck notices to DECIDE, then answers still owed (#445).
                                          Prints the counts as one JSON line; exit 1 when a step failed (`upkeepErrors`)
 fleet decisions ask "<q>" [--options a,b] [--allow ...] [--wait] [--timeout 30m] [--new]   exit 0 picked, 1 refused/own/changes, 2 no answer
@@ -504,7 +510,7 @@ fleet decisions queue [--width N] [--receipt]   DECIDE pane view, up to two open
                                          drafts need the human.
                                          Shortened text is marked with …; ll shows the full calls. In classic mode, reports
                                          that classic mode is enabled.
-fleet decisions ll [--json] [--width N]   read-only, any role (#141): open calls (latest row per id, status open) oldest
+fleet decisions ll [--json] [--width N] [--topic NAME]   read-only, any role (#141): open calls (latest row per id, status open) oldest
                                          first, one block each, blank line between (#283). Header: id, age, STALE, "ttl Xh",
                                          "refreshed <ago> ago"|"not refreshed" (#140), "rec <letter>"|"no rec", "by <asker>",
                                          source tag; header parts wrap between parts, a name is never split. Then the full
@@ -517,7 +523,7 @@ fleet decisions ll [--json] [--width N]   read-only, any role (#141): open calls
                                          refreshedAt, refreshedAgo, ttl, stale, dueAt, subject}], "closedOnDesk":[ids]}.
                                          A row open in the store but closed in the desk goal file (a doctor "ghost") is
                                          left out and named in the footer. No tty: width from the tmux pane, else 100.
-fleet decisions lc [--json] [--width N]   read-only, any role (#612, grouped by #655): the ll calls (same set, same
+fleet decisions lc [--json] [--width N] [--topic NAME] [--by subject|topic]   read-only, any role (#612, grouped by #655): the ll calls (same set, same
                                          order, same footer for calls closed on the desk), one line each, grouped by subject. Group id per call:
                                          "pr:<ref>" for a pinned subject with a head, "ticket:<ref>" for an issue subject (#313, no head), else
                                          "lane:<first asker>", else "solo:<id>". Groups run in the order of their oldest call; a group of one call
@@ -538,7 +544,7 @@ fleet decisions lc [--json] [--width N]   read-only, any role (#612, grouped by 
                                          pickVersion, group, groupTitle, dueAt, dueSoon, dueIn, posts, unchecked (count), urgent, cheap}],
                                          "groups":[{id, title, askers, calls (the call objects), batch, batchExpands, staleCount, cheap (ids)}],
                                          "closedOnDesk":[ids]}; calls stays flat in ll order, groups nests the same objects.
-fleet decisions lr [--json] [--width N]   read-only, any role (#758): the ll calls (same set, same order, same footer for calls
+fleet decisions lr [--json] [--width N] [--topic NAME]   read-only, any role (#758): the ll calls (same set, same order, same footer for calls
                                          closed on the desk), flat, one line each: "<id>  <age> [STALE]  rec <x>: <text>
                                          [DECIDE <y>: <text>]", or "no rec" (options but no rec) or "no options". rec is the
                                          asker's rec (the card's rec, or the policy's askerRec when the PR action policy, #552,
@@ -693,7 +699,8 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
 - Log rows without an `id` (the LISTEN UI's `kind: "decided-on-call"` rows) belong to no call: the UI, `find` and refresh
   skip them.
 - `decisions-reports.jsonl`: `{id, at, from, ok, note}` from `decision_report`; the latest per id sets `acted`.
-- `decisions-ui-state.json`: `{snoozed: {id: untilISO}, closed: {id: verbatim}}`. `decisions-refresh.json`: `{at, request, rows:[{id, from,
+- `decisions-ui-state.json`: `{snoozed: {id: untilISO}, closed: {id: verbatim}}` (`snoozed` is read for old entries; a
+  snooze now tables the call, #859). `decisions-refresh.json`: `{at, request, rows:[{id, from,
   question, b:{kind, quote, text, at, source}, choice, state}], ungrounded, errors}`.
 - `decisions-queue.json`: `{slots: [id|null, id|null]}` records the quiet pane's two positions. Calls remain in
   `decisions.jsonl`; the renderer resolves each position against the current open rows.
@@ -701,7 +708,7 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
   copyOrchestrator: false, quietQueue: true, refreshSources: [{kind: jsonl|file|command|candidates, path|run, label}],
   intakeNotOurs: mark|fyi|drop (default mark, #821), intakeIdentities: [extra logins that are the human]}`.
 - HTTP: `GET /`, `/refresh`, `/api/state`, `/api/refresh`, `/events` (SSE, `event: state`) need `?t=` or `X-Fleet-Token`;
-  `POST /api/pick {id, option|text, kind?, refuse?}`, `/api/retry {id}`, `/api/snooze {id, minutes}`, `/api/refresh`,
+  `POST /api/pick {id, option|text, kind?, refuse?}`, `/api/retry {id}`, `/api/snooze {id, when?|minutes?}` (default 1d, #859), `/api/refresh`,
   `/api/refresh/choose {id, choice}`, `/api/refresh/confirm {id}` need the `X-Fleet-Token` header (a `?t=` query is not
   enough). Wrong or missing token, a Host other than `127.0.0.1:P` / `localhost:P` / `[::1]:P`, or a foreign `Origin` ->
   403. Already answered -> 409.
@@ -783,7 +790,10 @@ not reach it on its own. Each server writes `$FLEET_STATE/mesh/<pid>.json` (`pid
 MCP tools: `peer_list {}`, `peer_send {to, text, from?, passive?}`, `peer_inbox {name?, all?}`,
 `decision_open {question, options?: [str], from?}` (appends decisions.jsonl and delivers to $FLEET_DECIDE),
 `decision_list {status?}`, `decision_answer {id, answer}` (marks answered, delivers to every asking lane; see Messaging routing),
-`decision_report {id, ok, note?}`, `decision_find {text}` (see DECISIONS UI). `decision_open` also takes `allow?: [pick|edit|own|snooze|refuse]`.
+`decision_report {id, ok, note?}`, `decision_find {text}` (see DECISIONS UI). `decision_open` also takes `allow?: [pick|edit|own|snooze|refuse]` and `topic?: NAME` (#859: one word of letters,
+digits and `. _ / # -`, stored as the row's `topic`; when unset, readers infer it from the subject ref's repo, then the
+asker lane's roster dir repo, then the asker. `ll/lc/lr --json` give `topic` and `topicFrom`: asker|repo|lane. `topic`
+is left out of the pick version and the queue receipt, so a topic change never voids a pick).
 `outbox_verify {id}` (#778, `lib/fleet_outbox_delivered.py`) runs `fleet outbox check-delivery ID --json` and returns
 its JSON line `{id, verified, message_id, server_time, source, reason, checkedAt, thisCheck}`: the delivery read-back
 again for a Teams draft OUTBOX sent. It never sends; a verified record is never downgraded. A draft that wasn't sent

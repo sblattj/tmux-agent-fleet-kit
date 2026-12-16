@@ -476,7 +476,9 @@ def saved_slots(state):
 
 def receipt_for(slots, rows, cards, state, meta=None):
     meta = decisions.calls_meta() if meta is None else meta
-    display_rows = {cid: {key: value for key, value in rows[cid].items() if key not in ("askers", "pendingNotices")}
+    # Issue #859: a topic change only files the call; it must not void the human's next letter.
+    display_rows = {cid: {key: value for key, value in rows[cid].items()
+                          if key not in ("askers", "pendingNotices", "topic")}
                     for cid in slots if cid is not None}
     data = [state.get("epoch"), state.get("displayed"),
             [(display_rows.get(cid), meta.get(cid), cards.get(cid, {}).get("conflict")) for cid in slots]]
@@ -821,6 +823,42 @@ def later(cid, when, shown):
     return show(receipt=True)
 
 
+SNOOZE_USAGE = ("Use snooze N [when] (default 1 day; 3h, 2d, 17:30, 9am, mon 9am, tomorrow), "
+                "snooze topic NAME [when], or topic N NAME.")
+
+
+def snooze_or_topic(text, shown):
+    """Issue #859: `snooze [N] [when]` hides a call until a time (default one day) on the table, `snooze topic NAME
+    [when]` every open call in a topic, `topic N NAME|-` sets or clears a call's topic. Without N, the one call
+    on screen."""
+    words = text.split()
+    verb = words[0].lower()
+    if verb == "topic":
+        m = re.fullmatch(r"topic\s+Q?([1-9]\d*)\s+(\S+)", text, re.I)
+        if not m:
+            raise ValueError(SNOOZE_USAGE)
+        res = decisions.set_topic("Q" + m[1], m[2])
+        print("%s topic: %s" % (res["id"], res["topic"] or "(inferred)"))
+        return show(receipt=True)
+    if len(words) > 1 and words[1].lower() == "topic":
+        if len(words) < 3:
+            raise ValueError(SNOOZE_USAGE)
+        print(decisions.snooze_text(decisions.snooze_topic(words[2], " ".join(words[3:]) or None)))
+        return show(receipt=True)
+    m = re.fullmatch(r"snooze(?:\s+Q?([1-9]\d*)(?=\s|$))?(?:\s+(.+))?", text, re.I)
+    if not m:
+        raise ValueError(SNOOZE_USAGE)
+    cid = "Q" + m[1] if m[1] else None
+    if cid is None:
+        with queue_lock() as path:
+            current = require_view(mesh.decisions(), queue_state(path), shown)
+        if len(current) != 1:
+            raise ValueError("Which call should snooze? Use snooze N.")
+        cid = current[0][0]["id"]
+    print(decisions.snooze_text(decisions.snooze(cid, m[2])))
+    return show(receipt=True)
+
+
 def view_name(quiet):
     return "quiet" if quiet else "classic"
 
@@ -933,6 +971,13 @@ def route_input(words, context, shown, send_card=None, card=None):
     match = re.fullmatch(r"Q?([1-9]\d*)\??", text, re.I)
     if match:
         return background("Q" + match[1])
+    if re.match(r"(?:snooze|topic)(?:\s|$)", text, re.I):  # issue #859: claimed verbs, a bad form is refused
+        try:
+            return snooze_or_topic(text, shown)
+        except Changed as exc:
+            print(str(exc))
+            show(receipt=True)
+            return 4
     try:
         deferred = re.fullmatch(r"later(?:\s+Q?([1-9]\d*)(?=\s|$))?(?:\s+(?:until\s+)?(.+))?", text, re.I)
         if deferred:

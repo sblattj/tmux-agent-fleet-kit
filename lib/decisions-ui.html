@@ -222,8 +222,8 @@ function card(c) {
   }
   if (allow.has("refuse")) { const rb = el("button", { text: "Refuse", onclick: () => send({ refuse: true }, "refusing...") });
     buttons.push(rb); row.appendChild(rb); }
-  if (allow.has("snooze")) { const sb = el("button", { text: "Snooze 30m", onclick: async () => {
-      sb.disabled = true; try { await api("/api/snooze", { id: c.id, minutes: 30 }); } catch (e) { status.textContent = e.message; } } });
+  if (allow.has("snooze")) { const sb = el("button", { text: "Snooze 1d", title: "hide this call for a day (DECIDE: snooze N 3h, mon 9am)", onclick: async () => {
+      sb.disabled = true; try { await api("/api/snooze", { id: c.id, when: "1d" }); } catch (e) { status.textContent = e.message; } } });
     buttons.push(sb); row.appendChild(sb); }
   node.appendChild(row); node.appendChild(status);
   if (pending[c.id]) lock("relaying...");

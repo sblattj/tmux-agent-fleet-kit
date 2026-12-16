@@ -5680,6 +5680,8 @@ def _open_fields(args, rec):
         if urgent:
             rec["urgent"] = True
     rec["source"] = _clean_source(args.get("source")) or rec.get("from")
+    if args.get("topic") not in (None, ""):  # issue #859: the asker's parent topic; unset is inferred on read
+        rec["topic"] = clean_topic(args.get("topic"))
     send_approval = args.get("sendApproval")
     if send_approval is not None and not isinstance(send_approval, bool):
         raise ValueError("`sendApproval` must be true or false")
@@ -5697,6 +5699,72 @@ def _open_fields(args, rec):
         rec["pr"] = facts
         _pr_policy().apply(rec)  # prefill the rec from the policy file; never posts, never refuses the call
     return rec
+
+
+_TOPIC = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/#-]{0,79}")
+
+
+def clean_topic(v):
+    """Issue #859: a call's parent topic is one word a human can type after `snooze topic`: letters, digits and
+    . _ / # -, up to 80 characters (a repo, owner/repo, a ticket, a lane name)."""
+    if not isinstance(v, str) or not _TOPIC.fullmatch(v.strip()):
+        raise ValueError("`topic` must be one word of letters, digits and . _ / # - (up to 80), e.g. billing-export "
+                         "or owner/repo (got %r)" % (v,))
+    return v.strip()
+
+
+def _dir_repo(path):
+    """The repo a lane works in, from its roster dir without running git: the nearest .git above it; a worktree's
+    .git file points back to the main checkout, whose folder names the repo. None when there is none."""
+    try:
+        here = os.path.abspath(path)
+    except (TypeError, ValueError):
+        return None
+    for _ in range(40):
+        dot = os.path.join(here, ".git")
+        if os.path.isdir(dot):
+            return os.path.basename(here)
+        if os.path.isfile(dot):
+            try:
+                with open(dot) as f:
+                    line = f.read(4096).strip()
+            except OSError:
+                return os.path.basename(here)
+            m = re.match(r"gitdir:\s*(.+?)/\.git/worktrees/[^/]+$", line)
+            return os.path.basename(m[1]) if m else os.path.basename(here)
+        up = os.path.dirname(here)
+        if up == here:
+            return None
+        here = up
+    return None
+
+
+def call_topic(row, roster=None):
+    """Issue #859: (topic, from) of a call. The asker's or DECIDE's topic ("asker"); else inferred ("repo"): the
+    pinned subject's repo name, else the asking lane's repo (its roster dir); else the asker's name ("lane"). Read
+    time, so every way a call is opened, and calls from before the field, get one."""
+    row = row if isinstance(row, dict) else {}
+    topic = row.get("topic")
+    if isinstance(topic, str) and topic.strip():
+        return topic.strip(), "asker"
+    subject = row.get("subject") if isinstance(row.get("subject"), dict) else {}
+    ref = subject.get("ref")
+    if isinstance(ref, str) and "#" in ref:
+        name = ref.split("#", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+        if name and _TOPIC.fullmatch(name):
+            return name, "repo"
+    asker = row.get("from") if isinstance(row.get("from"), str) else ""
+    if roster is None:
+        try:
+            roster = load_roster()
+        except (OSError, ValueError, RecursionError):
+            roster = {}
+    entry = roster.get(asker) if isinstance(roster, dict) else None
+    lane_dir = entry.get("dir") if isinstance(entry, dict) else None
+    name = _dir_repo(lane_dir) if isinstance(lane_dir, str) and lane_dir else None
+    if name and _TOPIC.fullmatch(name):
+        return name, "repo"
+    return (asker or "unknown"), "lane"
 
 
 def _clean_source(v):
@@ -6174,7 +6242,8 @@ def _picked_option(row, answer):
 
 def decision_version(row):
     """Bind the proposition and pin, independent of recipient joins and pending notices."""
-    content = {key: value for key, value in row.items() if key not in ("askers", "pendingNotices")}
+    # Issue #859: the topic only files the call; changing it never bounces a displayed card.
+    content = {key: value for key, value in row.items() if key not in ("askers", "pendingNotices", "topic")}
     return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:32]
 
 
@@ -7685,6 +7754,9 @@ TOOLS = [
               "source": {"type": "string", "description": "optional: where this call came from, shown as a "
                          "'from <source>' tag on every view: probe, listen, watch, human or a lane name. Default: "
                          "the asker"},
+              "topic": {"type": "string", "description": "optional: the parent topic this call belongs to, one word "
+                        "(billing-export, owner/repo, a ticket). The human snoozes and lists calls by it. Left out: "
+                        "the subject's repo, else your lane's repo, else your lane name"},
               "sendApproval": {"type": "boolean", "description": "true for send approval (answered only by send NUMBER on the draft card); "
                              "false or left out for an ordinary call, an OUTBOX question about wording or a "
                              "recipient included"},

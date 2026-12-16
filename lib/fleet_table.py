@@ -204,6 +204,88 @@ def reschedule_call(cid, requested):
         mesh.update_decision(cid, save)
 
 
+SNOOZE_DEFAULT = dt.timedelta(days=1)
+SNOOZE_REASON = "Snoozed in DECIDE"
+_WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_CLOCK = re.compile(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", re.I)
+WHEN_HELP = ("a duration (30m, 3h, 2d), a time (17:30, 9am, 5:30pm), tomorrow or a weekday (mon, friday) with an "
+             "optional time, or a date and time with a timezone")
+
+
+def _clock_of(text):
+    """'9am', '5:30pm', '17:30' -> datetime.time, else None. A bare hour needs am or pm (a bare number is minutes)."""
+    m = _CLOCK.fullmatch(text.strip())
+    if not m or (m[2] is None and m[3] is None):
+        return None
+    hh, mm = int(m[1]), int(m[2] or 0)
+    if m[3]:
+        if not 1 <= hh <= 12:
+            return None
+        hh = hh % 12 + (12 if m[3].lower() == "pm" else 0)
+    try:
+        return dt.time(hh, mm)
+    except ValueError:
+        return None
+
+
+def parse_when(text, now=None, default=SNOOZE_DEFAULT):
+    """Issue #859: the human's return time for a snooze, as an aware UTC datetime. Empty -> now + default (one day).
+    Takes 30m/3h/2d, a clock time (17:30, 9am; the next one to come), tomorrow [time], a weekday [time] (the next
+    one after today, 9am without a time) or an ISO date and time with a zone. Raises ValueError for anything else."""
+    import fleet_stale as fstale
+
+    now = now or dt.datetime.now(dt.timezone.utc)
+    words = " ".join((text or "").split()).lower()
+    if words.startswith("until "):
+        words = words[6:]
+    if not words:
+        return now + default
+    span = fstale.parse_duration(words)
+    if span:
+        return now + span
+    local = now.astimezone()
+    day, _, rest = words.partition(" ")
+    clock = _clock_of(rest) if rest else dt.time(9)
+    days = None
+    if day == "tomorrow":
+        days = 1
+    elif day[:3] in _WEEKDAYS and any(full.startswith(day) for full in (
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")) and len(day) >= 3:
+        days = (_WEEKDAYS.index(day[:3]) - local.weekday() - 1) % 7 + 1
+    if days is not None:
+        if clock is None:
+            raise ValueError("Use a time such as 9am or 17:30 after %s." % day)
+        return dt.datetime.combine(local.date() + dt.timedelta(days=days), clock).astimezone().astimezone(dt.timezone.utc)
+    clock = _clock_of(words)
+    if clock:
+        at = dt.datetime.combine(local.date(), clock).astimezone()
+        if at <= now:
+            at = dt.datetime.combine(local.date() + dt.timedelta(days=1), clock).astimezone()
+        return at.astimezone(dt.timezone.utc)
+    try:
+        return _clock(text.strip()[6:] if text.strip().lower().startswith("until ") else text)
+    except ValueError:
+        raise ValueError("Use %s." % WHEN_HELP) from None
+
+
+def snooze_call(cid, requested, reason=SNOOZE_REASON):
+    """Issue #859: hide one call until `requested` on the table mechanism (no second store): table it, or move the
+    return time of a call already tabled by time. Never clamped to the call's TTL: the human chose the time, and a
+    call that comes back past it shows STALE so its asker re-checks. Returns the canonical id."""
+    if requested <= dt.datetime.now(dt.timezone.utc):
+        raise ValueError("Give a return time in the future.")
+    cid = mesh.canonical_id(cid)
+    row = mesh.get_decision(cid)
+    if row and row.get("status") == mesh.TABLED:
+        if (row.get("table") or {}).get("trigger", {}).get("kind") != "time":
+            raise ValueError("%s waits on an event; fleet table resume %s first" % (cid, cid))
+        reschedule_call(cid, requested)
+        return cid
+    args = argparse.Namespace(id=cid, until=requested.isoformat(), event=None, reason=reason, note="", next="",
+                              file=[])
+    return table_call(args)
+
+
 def _work_fence(owner):
     mesh.side_refuse("table work")
     name, role = os.environ.get("FLEET_NAME"), os.environ.get("FLEET_ROLE")

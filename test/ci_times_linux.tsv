@@ -82,6 +82,7 @@ test_call_probes.py	65.2
 test_call_probes_damage.py	128.0
 test_call_probes_repos.py	69.5
 test_call_probes_restart.py	255.0
+test_call_snooze_topic.py	9.0
 test_call_source.py	2.6
 test_fresh_handoff_account_change.sh	20.0
 test_lane_name_rule.py	1.0
