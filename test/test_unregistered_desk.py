@@ -16,6 +16,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -78,6 +79,9 @@ class UnregisteredDesk(LivingBase):
     def setUp(self):
         super().setUp()
         self.sock = self.env["FLEET_TMUX_SOCKET"]
+        # under /tmp: a socket path over 104 bytes fails on macOS, and the base's TMUX_TMPDIR sits in a long TMPDIR
+        self.env["TMUX_TMPDIR"] = tempfile.mkdtemp(prefix="urd.", dir="/tmp")
+        self.addCleanup(shutil.rmtree, self.env["TMUX_TMPDIR"], True)
         self.addCleanup(self.kill_tmux)
         (self.root / "bin").mkdir()
         os.symlink(stub_python(), self.root / "bin" / "claude")
