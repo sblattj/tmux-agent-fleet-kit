@@ -1254,6 +1254,8 @@ cmd_launch() {
   # issue #473: fleet desks up looks for node once for all its desks. Read after the line above (it runs this script
   # again) and dropped before any tmux server starts, so no lane inherits it.
   local node_found=${FLEET_NODE_FOUND:-}; unset FLEET_NODE_FOUND
+  # issue #845: the same for the shell's allowlisted variables (lib/fleet_login_env.py), so desks up asks the shell once.
+  local login_found=${FLEET_LOGIN_ENV_FOUND:-}; unset FLEET_LOGIN_ENV_FOUND
   local move_stage= move_resume=
   if [ "${FLEET_MOVE_STAGE:-}" -ef "$STATE/moves/$name/roster.json" ] && lane_lock_inherited "$name"; then
     move_stage=$FLEET_MOVE_STAGE move_resume=${FLEET_MOVE_RESUME:-}
@@ -2010,6 +2012,37 @@ agy_type &"
     userexp="
 export BROWSER=$q_bg
 export GH_BROWSER=$q_bg"
+  fi
+  # issue #845: a tmux pane starts with the fleet server's global env, frozen when the server started, so a variable the
+  # human has changed in their shell files since then never reached a lane. Ask the shell (lib/fleet_login_env.py: a
+  # bounded, clean-env `$SHELL -l -i` child) for the allowlist (FLEET_LOGIN_ENV, default CDP_BROWSER_APP) and
+  # export what it sets here, before the --env lines, so an --env still wins. When the server holds another value, say
+  # so with the fix for the panes the kit does not start. The kit never changes the server's env itself. A shell that
+  # does not answer leaves the lane on the server's value, with a warning.
+  if [ "$transport" = tmux ]; then
+    [ -n "$login_found" ] || login_found=$(python3 "$ROOT/lib/fleet_login_env.py" probe) || true
+    local lline lk lv lserver lmsg lset
+    case $login_found in
+      ok*)
+        while IFS= read -r lline; do
+          case $lline in *=*) ;; *) continue ;; esac
+          lk=${lline%%=*} lv=${lline#*=} lset=0
+          for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != "$lk" ] || lset=1; done
+          [ "$lset" = 0 ] || continue
+          userexp="$userexp
+export $lk=$(printf '%q' "$lv")"
+          lserver=$(launch_config_env "$lk")
+          if [ "$lserver" != "$lv" ]; then
+            lmsg="WARN $name: $lk is '$lserver' in the fleet tmux server but '$lv' in your shell; the lane gets the shell's value (to fix it for every pane: tmux ${SOCKET:+-L $SOCKET }set-environment -g $lk $(printf '%q' "$lv"))"
+            printf '%s\n' "$lmsg" >&2
+            [ "$dry" = 1 ] || flog "$lmsg"
+          fi
+        done <<< "$login_found" ;;
+      *)
+        lmsg="WARN $name: could not read ${FLEET_LOGIN_ENV:-CDP_BROWSER_APP} from your shell (${login_found#fail }); the lane keeps the fleet tmux server's values"
+        printf '%s\n' "$lmsg" >&2
+        [ "$dry" = 1 ] || flog "$lmsg" ;;
+    esac
   fi
   for i in ${CAK[@]+"${!CAK[@]}"}; do userexp="$userexp
 export ${CAK[$i]}=$(printf '%q' "${CAV[$i]}")"; done

@@ -504,9 +504,11 @@ resumable() { # desk -> its roster session id when it can be resumed (claude: th
   printf '%s' "$sid"
 }
 
-NODE_FOUND=
+NODE_FOUND= LOGIN_FOUND=
 find_node_once() { # issue #473: one look for every desk of this run; a login shell that hangs costs its bound once
   [ "$dry" = 1 ] || [ -n "$NODE_FOUND" ] || type -P node >/dev/null || NODE_FOUND=$(fleet_node_find "$BINDIR/../lib")
+  # issue #845: the shell's allowlisted variables, asked once for every desk too (the launcher exports them per lane)
+  [ "$dry" = 1 ] || [ -n "$LOGIN_FOUND" ] || LOGIN_FOUND=$(python3 "$BINDIR/../lib/fleet_login_env.py" probe) || true
 }
 launch_desk() { # desk [extra fleet launch args...]
   local d=$1 r b text hf sid dcli dmodel wk ws dm reuse= deff=; shift
@@ -536,7 +538,7 @@ launch_desk() { # desk [extra fleet launch args...]
       # --no-desks: the desks are what this run brings up, so a resumed desk must not ask for them first
       local rp=; [ "$d" != "$reopen" ] || rp=$rprompt  # issue #246: the re-arm prompt reaches the reopened desk only
       find_node_once
-      FLEET_NODE_FOUND=$NODE_FOUND run "$FLEET" launch --cli "$dcli" "${lopts[@]}" ${dmodel:+--model "$dmodel"} ${rp:+--resume-prompt "$rp"} --no-desks --role "$r" "$@" "$d" resume "$sid"
+      FLEET_NODE_FOUND=$NODE_FOUND FLEET_LOGIN_ENV_FOUND=$LOGIN_FOUND run "$FLEET" launch --cli "$dcli" "${lopts[@]}" ${dmodel:+--model "$dmodel"} ${rp:+--resume-prompt "$rp"} --no-desks --role "$r" "$@" "$d" resume "$sid"
       [ "$d" != WATCH ] || watch_launched=1
       case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN|INBOX) deskb_launched=1 ;; LISTEN|BROWSE|OUTBOX) deskc_launched=1 ;; esac
       [ "$dry" = 1 ] || tsoft "$d tag" set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r" || true
@@ -566,7 +568,7 @@ launch_desk() { # desk [extra fleet launch args...]
   fi
   if [ "$dry" = 1 ] && [ -z "$effort$reuse" ]; then deff=$(role_val "$r" effort); fi
   find_node_once
-  FLEET_NODE_FOUND=$NODE_FOUND run "$FLEET" launch --cli "$dcli" "${lopts[@]}" ${dm:+--model "$dm"} ${deff:+--effort "$deff"} ${reuse:+"$reuse"} --role "$r" "$@" "$d" desk "$text"
+  FLEET_NODE_FOUND=$NODE_FOUND FLEET_LOGIN_ENV_FOUND=$LOGIN_FOUND run "$FLEET" launch --cli "$dcli" "${lopts[@]}" ${dm:+--model "$dm"} ${deff:+--effort "$deff"} ${reuse:+"$reuse"} --role "$r" "$@" "$d" desk "$text"
   [ "$d" != WATCH ] || watch_launched=1
   case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN|INBOX) deskb_launched=1 ;; LISTEN|BROWSE|OUTBOX) deskc_launched=1 ;; esac
   [ "$dry" = 1 ] || tsoft "$d tag" set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r" || true

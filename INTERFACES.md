@@ -29,6 +29,8 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_STATUS_LABEL | empty | tmux format for the fleet session's `status-left`; overrides `$FLEET_STATE/status-label` (issue #44); empty means use the file, and with no file the kit sets no status option |
 | FLEET_CLIS | empty | the CLIs the kit is in use for on this box, spaces or commas (`claude codex`); env, else `rules.env`. When set, `fleet doctor install` checks only these (issue #284); empty: install markers, roster lanes and kit files decide |
 | FLEET_UPDATE_TIMEOUT | `20` | seconds per Git network call, Git archive extraction, API request or read-only `fleet update` migration hook (the tarball download gets six times this; applying a migration has no limit) |
+| FLEET_LOGIN_ENV | `CDP_BROWSER_APP` | variables a tmux lane takes from the human's shell (`$SHELL -l -i`) at each launch instead of the tmux server's stale value, spaces or commas; empty or `off` means none (#845) |
+| FLEET_LOGIN_ENV_TIMEOUT | `5` | seconds that shell may take in total. Anything but a number above 0 means the default (#845) |
 | FLEET_NODE_PROBE_TIMEOUT | `5` | seconds the node lookup may take in total, for `$SHELL` and the account's own shell together. Anything but a number above 0 means the default (#473) |
 | FLEET_OPENCODE_DATA | `${XDG_DATA_HOME:-~/.local/share}/opencode` | the OpenCode data dir `fleet burn` reads usage from (`opencode.db`, or `storage/message/`), read-only (issue #658) |
 | FLEET_INFO_PIECES_OFF | empty | comma list of info pane pieces to leave out; beats roles.toml `info_pieces_off` (#659); for tests |
