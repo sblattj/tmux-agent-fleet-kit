@@ -56,6 +56,13 @@ cat > "$T/bin/security" <<EOF
 echo "security: The specified item could not be found in the keychain." >&2; exit 44
 EOF
 chmod +x "$T/bin/security"
+# Linux reads the same item with `secret-tool lookup service SERVICE`
+cat > "$T/bin/secret-tool" <<EOF
+#!/usr/bin/env bash
+[ "\$1" = lookup ] && [ "\$2" = service ] && [ "\$3" = test-ferry-key ] && [ \$# = 3 ] && { echo $KC_KEY; exit 0; }
+exit 1
+EOF
+chmod +x "$T/bin/secret-tool"
 
 relay_type() { # personal | company | none: this fleet's relay.json self.type
   if [ "$1" = none ]; then rm -f "$FLEET_STATE/relay.json"; return; fi
@@ -65,8 +72,10 @@ relay_type() { # personal | company | none: this fleet's relay.json self.type
 
 # the host's info route: GET /v1/ferry/info answers the right bearer key or no key (a keyless gateway), 401 a wrong one
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+cp "$HERE/loopback_httpd.py" "$T/"
 cat > "$T/info_server.py" <<'EOF'
 import http.server, json, sys
+from loopback_httpd import Server  # copied next to this file: no reverse DNS lookup at bind (#367)
 port, key, log = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -80,7 +89,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
         self.wfile.write(body)
     def log_message(self, *a): pass
-http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+Server(("127.0.0.1", port), H).serve_forever()
 EOF
 python3 "$T/info_server.py" "$PORT" "$KEY" "$T/info.log" &
 SRV_PID=$!
