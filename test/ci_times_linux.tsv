@@ -537,3 +537,7 @@ test_tmux_keys.py	2.0
 test_pipefail_grep_q_lint.sh	0.8
 test_doctor_rules_env_mismatch.py	6.5
 test_installs_saved_names.sh	11.0
+test_inbox_fixed_clock_check.py	0.8
+test_inbox_fixed_clock_check_e2e.sh	11.5
+test_info_pane_reexec.py	21.0
+test_reground.py	5.0
