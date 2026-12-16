@@ -572,6 +572,7 @@ class Pty:
 
         def ctty():
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        self.spawned = time.monotonic()  # #847: the child's first --watch refresh is due no sooner than this + SECS
         self.p = subprocess.Popen(argv or [FLEET, "burn-pane"] + list(args), env=test.env(TERM="xterm", **env),
                                   stdin=slave, stdout=slave, stderr=slave, start_new_session=True, preexec_fn=ctty,
                                   close_fds=True)
@@ -586,12 +587,13 @@ class Pty:
                for body in text.split("\x1b[H")[1:] if "\x1b[J" in body]
         return [f for f in out if f]  # the first \x1b[H is the setup clear, not a frame
 
-    def until(self, ok, bound):
-        deadline = time.time() + bound
-        while time.time() < deadline:
+    def until(self, ok, bound=None, at=None):
+        """Read until ok(frames) holds; give up after bound seconds, or at the time.monotonic() deadline at."""
+        deadline = at if at is not None else time.monotonic() + bound
+        while time.monotonic() < deadline:
             if ok(self.frames()):
                 return True
-            r, _, _ = select.select([self.master], [], [], 0.5)
+            r, _, _ = select.select([self.master], [], [], max(0.0, min(0.5, deadline - time.monotonic())))
             if r:
                 try:
                     chunk = os.read(self.master, 65536)
@@ -608,9 +610,14 @@ class Pty:
         Linux the master reads EIO while the child is still exiting, before poll() can see it, so an exit check
         made at that moment would fail long before its bound (#682)."""
         try:
-            self.p.wait(timeout=max(0.0, deadline - time.time()))
+            self.p.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             pass
+
+    def seen(self):
+        """What a failed wait shows (#847): seconds since the spawn, each frame's width, the exit code, the tail."""
+        return {"secs": round(time.monotonic() - self.spawned, 2), "widths": [widest(f) for f in self.frames()],
+                "rc": self.p.poll(), "tail": self.buf[-600:]}
 
     def close(self):
         if self.p.poll() is None:
@@ -748,55 +755,60 @@ class Fit(Extra):
 
 
 class FitWatch(Base):
-    """On a real pty: the pane's own width with no --width, a resize followed at once, --width still wins."""
+    """On a real pty: the pane's own width with no --width, a resize followed at once, --width still wins.
+
+    #847: no wait here is a fixed guess at how fast a loaded box reads. The pane's first --watch refresh is due SECS
+    after its first read ends, so never before Pty.spawned + SECS: a frame at the new width seen before then can only
+    come from the resize. That deadline is the bound; FIRST, how long the first frame may take, is only liveness."""
+    SECS, FIRST = 120, 120
 
     def test_resize_is_followed_before_the_next_refresh(self):
-        # --watch 60: on main the next frame comes a minute later, so a frame at the new width within 15s is the fix
-        t = Pty(self, ("--watch", "60"), 100)
-        self.assertTrue(t.until(lambda fs: len(fs) >= 1, 60), t.buf[-2000:])
-        self.assertEqual(widest(t.frames()[0]), 100)  # the rule runs the pane's full width
+        # on main the next frame came a whole --watch later, so a frame at the new width before that is the fix
+        t = Pty(self, ("--watch", str(self.SECS)), 100)
+        self.assertTrue(t.until(lambda fs: len(fs) >= 1, self.FIRST), t.seen())
+        self.assertEqual(widest(t.frames()[0]), 100, t.seen())  # the rule runs the pane's full width
         winsize(t.master, 46)
-        ok = t.until(lambda fs: len(fs) >= 2 and widest(fs[-1]) == 46, 15)
-        self.assertTrue(ok, [widest(f) for f in t.frames()])
+        ok = t.until(lambda fs: len(fs) >= 2 and widest(fs[-1]) == 46, at=t.spawned + self.SECS)
+        self.assertTrue(ok, t.seen())
         self.assertEqual([ln for ln in t.frames()[-1] if cols(ln) > 46], [])
         self.assertTrue(t.frames()[-1][1].startswith("INFO"), t.frames()[-1][:2])  # #659: the info pane (#717: row 0
         # is the focusbar)
 
     def test_pane_under_40_columns_gets_its_own_width(self):
         t = Pty(self, ("--watch", "60"), 32)
-        self.assertTrue(t.until(lambda fs: len(fs) >= 1, 60), t.buf[-2000:])
-        self.assertEqual(widest(t.frames()[0]), 32)
+        self.assertTrue(t.until(lambda fs: len(fs) >= 1, self.FIRST), t.seen())
+        self.assertEqual(widest(t.frames()[0]), 32, t.seen())
 
     def test_width_overrides_the_pane(self):
-        t = Pty(self, ("--watch", "60", "--width", "50"), 100)
-        self.assertTrue(t.until(lambda fs: len(fs) >= 1, 60), t.buf[-2000:])
-        self.assertEqual(widest(t.frames()[0]), 50)
+        t = Pty(self, ("--watch", str(self.SECS), "--width", "50"), 100)
+        self.assertTrue(t.until(lambda fs: len(fs) >= 1, self.FIRST), t.seen())
+        self.assertEqual(widest(t.frames()[0]), 50, t.seen())
         winsize(t.master, 70)
-        self.assertTrue(t.until(lambda fs: len(fs) >= 2, 15), len(t.frames()))
-        self.assertEqual(widest(t.frames()[-1]), 50)
+        self.assertTrue(t.until(lambda fs: len(fs) >= 2, at=t.spawned + self.SECS), t.seen())
+        self.assertEqual(widest(t.frames()[-1]), 50, t.seen())
 
     def test_color_on_a_tty_not_with_no_color_or_a_pipe(self):
         t = Pty(self, ("--watch", "60"), 60)
-        self.assertTrue(t.until(lambda fs: len(fs) >= 1, 60), t.buf[-2000:])
+        self.assertTrue(t.until(lambda fs: len(fs) >= 1, self.FIRST), t.seen())
         self.assertIn(COLOR.encode(), t.buf)
-        self.assertEqual(widest(t.frames()[0]), 60)  # the escapes do not count as columns
+        self.assertEqual(widest(t.frames()[0]), 60, t.seen())  # the escapes do not count as columns
         n = Pty(self, ("--watch", "60"), 60, NO_COLOR="1")
-        self.assertTrue(n.until(lambda fs: len(fs) >= 1, 60), n.buf[-2000:])
+        self.assertTrue(n.until(lambda fs: len(fs) >= 1, self.FIRST), n.seen())
         self.assertNotIn(COLOR.encode(), n.buf)
         self.assertNotIn("\x1b[", self.run_pane("--width", "60"))  # a pipe: plain text
 
     def test_a_stale_columns_does_not_win_over_the_tty(self):
         # one frame, and --watch: $COLUMNS from the shell that started the pane says 200, the pane is 46
         t = Pty(self, (), 46, COLUMNS="200")
-        t.until(lambda fs: t.p.poll() is not None, 60)  # keep reading: a small pty buffer blocks the child
+        t.until(lambda fs: t.p.poll() is not None, self.FIRST)  # keep reading: a small pty buffer blocks the child
         t.until(lambda fs: False, 1)  # and what is left after it exits
         self.assertEqual(t.p.wait(timeout=30), 0)
         lines = [ln.rstrip("\r") for ln in SGR_RE.sub("", t.buf.decode("utf-8", "replace")).split("\n") if ln.strip()]
         self.assertTrue(lines and lines[0].startswith("FLEET BURN"), lines[:2])
         self.assertEqual(max(cols(ln) for ln in lines), 46)
         w = Pty(self, ("--watch", "60"), 46, COLUMNS="200")
-        self.assertTrue(w.until(lambda fs: len(fs) >= 1, 60), w.buf[-2000:])
-        self.assertEqual(widest(w.frames()[0]), 46)
+        self.assertTrue(w.until(lambda fs: len(fs) >= 1, self.FIRST), w.seen())
+        self.assertEqual(widest(w.frames()[0]), 46, w.seen())
 
 
 # ---------------------------------------------------------------- #652: keys, cursor, detail, legend, focus, title
