@@ -134,17 +134,26 @@ def pane_cli(pane_pid, table, cli=None):
     return None
 
 
+# why the last panes() or snapshot() read came back None, for the refusal line: {"tmux"|"ps": reason}
+UNREAD = {}
+
+
 def panes():
     """[(pane id, pane pid, @fleet-desk tag)] of the fleet's tmux server; [] with no server, None when tmux fails."""
     import fleet_pane_owner as po
+    UNREAD.pop("tmux", None)
     try:
         p = subprocess.run(po.tmux_argv("list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}\t#{@fleet-desk}"),
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as e:
+        UNREAD["tmux"] = "tmux list-panes: %s" % type(e).__name__
         return None
     err = p.stderr.decode("utf-8", "replace")
     if p.returncode != 0:
-        return [] if any(s in err for s in po.NO_SERVER) else None
+        if any(s in err for s in po.NO_SERVER):
+            return []
+        UNREAD["tmux"] = "tmux list-panes exit %d: %s" % (p.returncode, " ".join(err.split())[:200] or "no message")
+        return None
     out = []
     for ln in p.stdout.decode("utf-8", "replace").splitlines():
         f = ln.split("\t")
@@ -231,9 +240,11 @@ def desk_rows(roles=None):
 
 def snapshot():
     """(pane rows, proc table); either is None when it can't be read."""
+    UNREAD.pop("ps", None)
     try:
         table = proc_table()
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as e:
+        UNREAD["ps"] = "ps: %s" % (" ".join(str(e).split())[:200] or type(e).__name__)
         table = None
     return panes(), table
 
@@ -317,7 +328,8 @@ def adopt(name, pane=None, dry_run=False):
         raise Refused("%s is no standing desk (mode %s): adopt is for desks" % (name, entry.get("mode")))
     pane_rows, table = snapshot()
     if pane_rows is None or table is None:
-        raise Refused("tmux or ps can't answer, so the desk pane can't be told; nothing was adopted")
+        raise Refused("tmux or ps can't answer (%s), so the desk pane can't be told; nothing was adopted"
+                      % ("; ".join(UNREAD[k] for k in sorted(UNREAD)) or "no reason given"))
     c = check(name, entry, pane_rows, table)
     if c["state"] == REGISTERED and not pane:
         print("%s already registered: %s" % (name, c["detail"]))
