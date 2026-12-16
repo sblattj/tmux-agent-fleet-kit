@@ -860,6 +860,28 @@ fleet burn --compare widget-a widget-b --hours 72   # A/B: tokens per turn and p
 
 The burn pane's new data (#644) comes from `lib/fleet_burn_extra.py`: `collect(now, state_dir)` returns, per lane, a low and high band around the estimate with its basis in words, the wait age and the calls behind it, and the so far total, plus a `_fleet` row with the Claude weekly share left, its reset, out tokens per weekly percent (a floor: transcripts only, this machine only) and whether the live Claude lanes' rest fits before the reset. A value it can't know is null.
 
+### Cost doctor (`fleet cost doctor`)
+
+Where the fleet's tokens go to waste, and what to change (#853). Like `fleet burn` it reads the local Claude transcripts and fleet state only: no model call, no message text, tokens only, and it never changes roles.toml, the roster, lanes, settings or transcripts. Every finding names the seat, the evidence and a fix.
+
+```bash
+fleet cost doctor                    # last 24 hours, every desk and lane
+fleet cost doctor --since 7d         # a week (also 90m, 12h)
+fleet cost doctor --lane INBOX       # one seat (fleet-wide checks C7, C8, C10, C11 are skipped)
+fleet cost doctor --desks --json     # desks only, as JSON (--lanes: lanes only)
+```
+
+- **C1 cache TTL vs wake gap:** the expiry rewrites `fleet burn` counts (#851). Gaps under 1 hour on a 5m cache: set roles.toml `[cache] ROLE = "1h"` (#850). Gaps over an hour: no TTL keeps them, so park the seat while idle or wake it on events.
+- **C2 wake cadence:** a desk's `cron:` wake longer than its cache TTL, so every idle wake writes the whole context again.
+- **C3 idle wakes:** timer wakes whose turn did nothing (under 1500 out tokens), and whether the desk's input source is off.
+- **C4 context size:** p90 context per call over `cost_fresh_context_tokens`.
+- **C5 and C6 model choice:** a routing or messaging desk, or a seat's subagents, on the top model tier. Shown with their tokens, never changed: it trades quality for tokens.
+- **C7 background model:** a retired id in `ANTHROPIC_DEFAULT_HAIKU_MODEL` or `ANTHROPIC_SMALL_FAST_MODEL`, and models Claude Code counted that no transcript call names.
+- **C8 start-up weight, C9 hook output, C10 parallel bursts:** the median first-call context per session start and its biggest attachments, the text tool hooks add per call, and over 8 heavy workers started within 10 minutes.
+- **C11 unaccounted spend:** Claude Code's own cost-state token counters against the transcripts, over a 10% gap.
+
+It exits 0 when nothing is flagged, 1 with findings and 2 on a bad flag or unknown lane. A seat with no readable transcript (another CLI, a missing file) is listed as unknown.
+
 ### Local token reports
 
 ```bash

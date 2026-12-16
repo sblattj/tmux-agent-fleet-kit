@@ -547,3 +547,4 @@ test_info_pane_reexec.py	21.0
 test_reground.py	5.0
 test_outbox_cards.py	172.3
 test_roles_cache_ttl.py	12.2
+test_cost_doctor.py	3.0

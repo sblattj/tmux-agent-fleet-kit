@@ -2654,6 +2654,22 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `$FLEET_TMUX_SOCKET_PATH` only when `$TMUX` is a lane's decoy (`.../no-fleet-server`, #680), so a variable inherited
   from a lane never aims the pane at another server (#720); FLEET_TMUX_SOCKET is not used for it.
 
+### fleet cost doctor (lib/fleet_cost_doctor.py, issue #853)
+
+- `fleet cost doctor [--since 24h|7d|90m] [--lane NAME] [--desks|--lanes] [--all-rows] [--json]`, any role, read-only
+  (no model call; a test checks that no file in the home or state changes). Exit 0 clean, 1 with findings, 2 on a bad
+  flag or an unknown `--lane`. `--lane` skips the fleet-wide checks C7, C8, C10 and C11.
+- Reads: the roster, the Claude transcripts through `fleet_burn.Claude` (the `Reader` subclass also collects each
+  session's start-up attachments, hook attachments and largest `cost-state` token totals; costUSD is never read out),
+  roles.toml through `fleet_roles.resolve` (`cache`, `wake`, `cost_fresh_context_tokens`), `desks-off.json`, and the
+  Claude settings env. Env: FLEET_BURN_NOW, FLEET_CLAUDE_HOME, FLEET_ROLES_FILE.
+- `--json`: `{at, since, spanSecs, lane, scope, findings, seats, unknown}`. A finding is `{seat, role, check, tokens,
+  kind, text, fix, evidence}` (seat `fleet` for fleet-wide checks; `kind` names what `tokens` counts, such as
+  `cacheWrite` or `context`); rows sort by check, then by tokens, worst first. A seat row is `{seat, role, desk, calls,
+  helperCalls, tokens, cacheWaste, findings}`; `unknown` lists seats with no readable Claude transcript.
+- `lib/fleet_burn.py` gains, for it: `Event.model`, `Claude.wake_span` (how far back desk wakes are read, default a
+  day), `cache_waste(..., gaps=list)` (appends `(gapSecs, context, write)` per expiry rewrite) and `wake_list()`.
+
 ### fleet burn kiro record (lib/fleet_kiro_usage.py, issue #743)
 
 - `fleet burn kiro record [--if-older SECS] [--stdin] [--force] [--timeout S] [--json]`: runs
