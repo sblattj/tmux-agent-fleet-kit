@@ -6,6 +6,8 @@
       "command(git push)",
       "command(fleet outbox preview)",
       "command(tafk outbox preview)",
+      "command(fleet outbox cards)",
+      "command(tafk outbox cards)",
       "command(fleet outbox approve)",
       "command(tafk outbox approve)",
       "command(fleet outbox mark-sent)",

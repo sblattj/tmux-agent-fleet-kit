@@ -66,6 +66,11 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     an open sent N question. Only DECIDE and the human's own shell; logged (#619)
   fleet outbox status [--json]      each draft's number and state: waiting, approved, expired, sending, unclear, copy,
                                     sent. Read-only, for everyone, no recipients and no text
+  fleet outbox cards [--json]       DECIDE or the human's own shell (#835): the whole card of every verified or staged
+                                    draft in one run, each numbered by its own showing exactly as preview --card does
+                                    (cites read again first: a held draft prints HOLD lines and gets no number). Last
+                                    line: Send cards: N ID VERSION; ... (the receipts for --send-card). Exit 3 when a
+                                    draft was held or skipped. Never sends, approves, stages or changes a draft's state
   fleet outbox ll [--all] [--json]  every unsent message: id, chat, state, age, flags, one line of text (local only).
                                     --json from a lane (#777): full ids, state, app, chat, topic, owner, created,
                                     updated, staged and sent times, messageId, age, flags, mine; line and text only on
@@ -2120,22 +2125,36 @@ def cmd_preview(a):
         done = desk.unclear_card(a, cfg)
         if done is not None:
             return done
+    held, shown = preview_card(a.id, cfg, a.card)
+    if held:
+        # on stdout, the summary last: DECIDE shows the whole output and the info pane its last line
+        for why in held:
+            print("HOLD %s: %s" % (a.id, why))
+        print("HOLD %s: no send card until its owner has looked again at what it cites" % a.id)
+        return 3
+    result, m, way, reason = shown
+    print(desk.card(result, m, way, reason) if a.card else json.dumps(result))
+    return 0
+
+
+def preview_card(mid, cfg, card):
+    """One showing of a draft, the path preview and cards share (#835): with card, read its cites again first
+    (send.recheck_before_card), then give the shown version its number: the same number and version while the text,
+    the way out and the showing are unchanged and fresh, else a new version with a fresh number. Returns (held, None)
+    when the card must wait, else ([], (result, ledger row, way, reason))."""
+    if card:
         mode = cfg["send"]["recheck_before_card"]
-        held = recheck_before_card(a.id) if mode != "off" else []
+        held = recheck_before_card(mid) if mode != "off" else []
         if held and mode == "warn":
             for why in held:
-                print("WARN %s: %s" % (a.id, why), file=sys.stderr)
+                print("WARN %s: %s" % (mid, why), file=sys.stderr)
         elif held:
-            # on stdout, the summary last: DECIDE shows the whole output and the info pane its last line
-            for why in held:
-                print("HOLD %s: %s" % (a.id, why))
-            print("HOLD %s: no send card until its owner has looked again at what it cites" % a.id)
-            return 3
-    with checked_payload(a.id, cfg, "preview") as (ledger, m, (binding, (text, masked), _, fingerprint)):
-        approvals = read_send_approvals(a.id)
+            return held, None
+    with checked_payload(mid, cfg, "preview") as (ledger, m, (binding, (text, masked), _, fingerprint)):
+        approvals = read_send_approvals(mid)
         shown = m.get("sendPreview") or {}
         approved = next((r for r in reversed(approvals)
-                         if r.get("id") == a.id and r.get("version") == shown.get("version")), None)
+                         if r.get("id") == mid and r.get("version") == shown.get("version")), None)
         needs_turn = cfg["send"]["require_typed_turn"]
         way, reason = desk.way(cfg, binding["app"], m)
         new_version = (shown.get("fingerprint") != fingerprint or shown.get("way") != way
@@ -2147,18 +2166,18 @@ def cmd_preview(a):
             shown = {"number": number, "fingerprint": fingerprint, "version": uuid.uuid4().hex,
                      "at": iso(), "maskedCount": masked, "way": way, "what": desk.what(m)}
             m["sendPreview"] = shown
-        if a.card:
+        if card:
             shown.update(card=way, cardCopied=desk.copied(m))
-        if new_version or a.card:
+        if new_version or card:
             save_ledger(ledger)
     result = {
-        "id": a.id, "number": shown["number"], "version": shown["version"],
+        "id": mid, "number": shown["number"], "version": shown["version"],
         "app": binding["app"], "destination": binding["destination"], "threadId": binding["threadId"],
         "text": text, "maskedCount": masked,
         "attachments": [item["name"] for item in binding["attachments"]],
     }
     if masked:
-        result["fullTextCommand"], result["maskNotice"] = mask_notice(a.id, shown["version"], masked)
+        result["fullTextCommand"], result["maskNotice"] = mask_notice(mid, shown["version"], masked)
     if binding.get("chatId"):
         result["chatId"] = binding["chatId"]
     if "mentions" in binding:
@@ -2168,11 +2187,67 @@ def cmd_preview(a):
         result["copiedAt"] = m["copiedAt"]
     if m.get("sentOutside"):
         result["earlierTextSent"] = sorted(m["sentOutside"])
-    same = open_in_chat(ledger, binding["app"], binding["threadId"], binding["destination"], but=a.id)
+    same = open_in_chat(ledger, binding["app"], binding["threadId"], binding["destination"], but=mid)
     if same:
         result["sameChat"] = [o["id"] for o in same]
-    print(desk.card(result, m, way, reason) if a.card else json.dumps(result))
-    return 0
+    return [], (result, m, way, reason)
+
+
+def card_caller(verb):
+    """#835: the live DECIDE desk or the human's own shell, as for mark-unsent (fleet_decide_send.recorder)."""
+    role = caller_role()
+    try:
+        kind, why = resolve_caller()
+    except (OSError, subprocess.SubprocessError):
+        raise Fail("%s: could not resolve the caller" % verb)
+    if kind not in ("decide", "human") or (role and (role != "decide" or kind != "decide")):
+        raise Fail("%s: only the live DECIDE desk or the human's own shell shows numbered cards (%s)"
+                   % (verb, why if kind not in ("decide", "human") else "FLEET_ROLE is " + role))
+    return kind
+
+
+def cmd_cards(a):
+    """#835: every verified or staged draft's whole card, each numbered by its own showing, in one run. Read-only for
+    draft state: it never sends, approves, stages or copies; it records each shown version as preview --card does."""
+    card_caller("cards")
+    cfg = load_config()
+    with Locked():
+        d = load_ledger()
+    ids = sorted(mid for mid, m in d.items()
+                 if m.get("state") in READY and not m.get("merge") and not m.get("orphan"))
+    shown, skipped = [], []
+    for mid in ids:
+        try:
+            if snapshot_active(d[mid]):
+                raise Fail("it is being sent right now; wait for the result")
+            held, out = preview_card(mid, cfg, True)
+        except Fail as e:
+            skipped.append({"id": mid, "why": [str(e)]})
+            continue
+        if held:
+            skipped.append({"id": mid, "why": held, "hold": True})
+        else:
+            shown.append(out)
+    damaged = [{"id": mid, "why": ["the ledger row can't be read"]} for mid in sorted(d.damaged)]
+    skipped += damaged
+    if a.json:
+        print(json.dumps({"cards": [dict(r, card=desk.card(r, m, way, why)) for r, m, way, why in shown],
+                          "held": skipped}, indent=1))
+        return 3 if skipped else 0
+    if not shown and not skipped:
+        print("outbox: no verified or staged drafts")
+        return 0
+    for i, (r, m, way, why) in enumerate(shown, 1):
+        print("=== card %d of %d ===" % (i, len(shown)))
+        print(desk.card(r, m, way, why))
+        print()
+    for s in skipped:
+        for why in s["why"]:
+            print("%s %s: %s" % ("HOLD" if s.get("hold") else "SKIP", s["id"], why))
+    # the kit's own last line: the receipts DECIDE keeps for send N, which no draft's text can forge (#835)
+    print("Send cards: " + ("; ".join("%d %s %s" % (r["number"], r["id"], r["version"]) for r, _, _, _ in shown)
+                            or "none"))
+    return 3 if skipped else 0
 
 
 def approval_prefix_id(raw):
@@ -3067,6 +3142,8 @@ def main(argv=None):
     x.add_argument("--version", help="opaque preview version for --body")
     sp.add_parser("sync").add_argument("--json", action="store_true")
     sp.add_parser("status").add_argument("--json", action="store_true")
+    sp.add_parser("cards", help="DECIDE or the human's shell: every verified or staged draft's numbered card (#835)"
+                  ).add_argument("--json", action="store_true")
     x = sp.add_parser("preview")
     x.add_argument("id")
     x.add_argument("--card", action="store_true", help="print the draft as plain text for the human")
@@ -3098,7 +3175,7 @@ def main(argv=None):
         return 2
     fn = {"add": cmd_add, "verify": cmd_verify, "stage": cmd_stage, "mark-staged": cmd_mark_staged, "drop": cmd_drop, "mark-sent": cmd_mark_sent,
           "mark-unsent": cmd_mark_unsent,
-          "ll": cmd_ll, "show": cmd_show, "sync": cmd_sync, "preview": cmd_preview, "approve": cmd_approve, "send": cmd_send,
+          "ll": cmd_ll, "show": cmd_show, "cards": cmd_cards, "sync": cmd_sync, "preview": cmd_preview, "approve": cmd_approve, "send": cmd_send,
           "hand-sent": cmd_hand_sent, "repair-approvals": cmd_repair_approvals, "log": cmd_log, "config": cmd_config,
           "status": desk.cmd_status, **more}[a.verb]
     try:

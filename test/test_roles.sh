@@ -15,7 +15,7 @@ done
 
 # issues #163, #503: the outbox verbs a role may not run (tafk twins too). DECIDE previews, approves and records, OUTBOX
 # sends, every other role does none of the four.
-ob_denied() { case $1 in decide) echo send ;; outbox) echo preview approve mark-sent ;; *) echo preview approve mark-sent send ;; esac; }
+ob_denied() { case $1 in decide) echo send ;; outbox) echo preview cards approve mark-sent ;; *) echo preview cards approve mark-sent send ;; esac; }
 # issue #345: INBOX also fences the outbox stage verb and whosaid's draft send and stage verbs (it reads mail and chat)
 want_inbox='["Bash(fleet outbox stage:*)","Bash(tafk outbox stage:*)","Bash(whosaid drafts send:*)","Bash(whosaid drafts stage:*)"]'
 for r in $ROLES; do
@@ -127,7 +127,7 @@ else:
 print("deny" if got == "deny" else "allow")
 PY
 for r in $ob_roles; do
-  for v in preview approve mark-sent send; do
+  for v in preview cards approve mark-sent send; do
     case " $(ob_denied "$r") " in *" $v "*) want=deny ;; *) want=allow ;; esac
     for c in "fleet outbox $v m1" "tafk outbox $v m1" "/usr/local/bin/fleet outbox $v m1" "/usr/local/bin/tafk outbox $v m1"; do
       t "#503 hook $r [$c] -> $want" bash -c 'out=$(jq -cn --arg c "$3" "{tool_name:\"Bash\",tool_input:{command:\$c}}" | python3 "$1" hook "$2") || exit 1

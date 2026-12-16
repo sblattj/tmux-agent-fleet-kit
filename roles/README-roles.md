@@ -30,8 +30,8 @@ allowed. `install/opencode.sh` rewrites `prompt` `{file:...}` to the installed a
 Every role denies AskUserQuestion at launch (`--disallowed-tools`). Claude worker lanes also deny Workflow, ScheduleWakeup and ReportFindings, except tools named in the goal's `keepTools` or `--keep-tools`. Only route, or an unset `FLEET_ROLE`
 (the human's own shell), may launch, park, stop, reopen or restore lanes.
 The guard, kiro, opencode and agy files also fence the `fleet outbox` verbs that approve, send or record a message to
-a person, and their `tafk` twins (issues #163 and #503). DECIDE may `preview`, `approve` and `mark-sent` but not `send`.
-OUTBOX may only `send`. Every other role is denied all four. This is the second layer: `lib/fleet_outbox.py` checks the
+a person, and their `tafk` twins (issues #163 and #503). DECIDE may `preview`, `cards` (#835), `approve` and `mark-sent` but not `send`.
+OUTBOX may only `send`. Every other role is denied all five. This is the second layer: `lib/fleet_outbox.py` checks the
 live calling desk for each of them. Other `fleet outbox` verbs (`add`, `ll`, `show`, `status`) stay open, since lanes
 hand drafts over with `fleet outbox add` (issue #163). `ll --json` from a lane prints a redacted view: no other lane's
 text and no send or approval fields (issue #777). Codex profiles run the same guard as a hook (issue #672, below);

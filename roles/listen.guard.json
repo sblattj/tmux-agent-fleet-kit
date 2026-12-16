@@ -17,6 +17,8 @@
     "Bash(git push:*)",
     "Bash(fleet outbox preview:*)",
     "Bash(tafk outbox preview:*)",
+    "Bash(fleet outbox cards:*)",
+    "Bash(tafk outbox cards:*)",
     "Bash(fleet outbox approve:*)",
     "Bash(tafk outbox approve:*)",
     "Bash(fleet outbox mark-sent:*)",

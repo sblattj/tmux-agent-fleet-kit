@@ -429,7 +429,7 @@ class Living(LivingBase):
         self.assertEqual(sorted(table), verbs)
         usage = self.fleet("--help")
         commands = set(re.search(r"\{([a-z,-]+)\}", usage).group(1).split(","))
-        reads = {"ll", "show", "log", "config", "switches", "status"}
+        reads = {"ll", "show", "log", "config", "switches", "status", "cards"}  # cards: no state change (#835)
         # a new verb must be put in one of the lists. refresh (#557) stays out of the torn-ledger table: claims, override and
         # plan write only refresh.json, while check and event hand moved drafts to the dispatcher, which writes the ledger
         # under its own lock (test_outbox_dispatch covers that half). mark-staged (#711) is the stage verb: the same

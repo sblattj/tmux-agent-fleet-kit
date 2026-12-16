@@ -51,10 +51,10 @@ import threading
 import time
 
 APPROVE_ROLES = ("worker", "pr-loop", "route", "decide", "watch", "learn", "listen", "browse", "auth", "outbox", "inbox")
-OUTBOX_ALL = ("preview", "approve", "mark-sent", "send")
+OUTBOX_ALL = ("preview", "cards", "approve", "mark-sent", "send")
 # denied; any other role: all four. roles/<role>.{guard,kiro,opencode,agy}.json carry the same sets
 # (test/test_role_rule_sets_agree.py).
-OUTBOX_VERBS = {"decide": ("send",), "outbox": ("preview", "approve", "mark-sent"), "inbox": OUTBOX_ALL + ("stage",)}
+OUTBOX_VERBS = {"decide": ("send",), "outbox": ("preview", "cards", "approve", "mark-sent"), "inbox": OUTBOX_ALL + ("stage",)}
 # other commands a role may not run: INBOX never stages or sends a whosaid draft (issue #345)
 ROLE_DENY = {"inbox": (r"(?:^|[^\w.-])whosaid\W+drafts\W+(?:send|stage)(?![\w-])",)}
 ALLOW_IDS = ("allow_once", "allow-once", "accept", "allow")
