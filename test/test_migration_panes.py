@@ -159,6 +159,13 @@ class DeskStates(Case):
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(child.pid, 9)
                 child.wait()
+            # #841: bash's child forked for `sleep` reads as `bash SCRIPT` until its exec, and a SIGKILL returns before
+            # it is torn down, so on a loaded box the next look could still count it: wait until no process runs it
+            line, end_by = f"bash {path}", time.monotonic() + 20
+            while line in subprocess.run(["ps", "-axwwo", "command="], capture_output=True, text=True,
+                                         timeout=20).stdout:
+                self.assertLess(time.monotonic(), end_by, f"{path} still runs after its group was killed")
+                time.sleep(0.05)
         self.addCleanup(end)
         self.wait_for(path)
         return end
