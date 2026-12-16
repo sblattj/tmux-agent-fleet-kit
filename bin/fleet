@@ -192,9 +192,11 @@
 #                                                       one writer per session (lib/fleet_acp_handoff.py)
 #   fleet skills local <name>                           print the skill's local add-on, ${FLEET_CONFIG_DIR:-~/.config/fleet}/skills/<name>.local.md,
 #                                                       or nothing (issue #82); `local --hook` is the PostToolUse Skill hook; `path <name>`
-#   fleet reground [--json] | sources [--check]         read-only: every source the box set up (the skill's local add-on),
+#   fleet reground [--json] [--topic WORDS] | sources [--check] | check-quote SOURCE TEXT
+#                                                       read-only: every source the box set up (the skill's local add-on),
 #                                                       freshness, unreadable ones named, open calls answered elsewhere,
-#                                                       tabled items, unsent drafts, views per area (issue #818)
+#                                                       tabled items, unsent drafts, NEWEST per area, or with --topic the
+#                                                       owners' views on the question (issues #818, #838)
 #   fleet mcp ls|check|path|resolve [...]               direct MCP servers per role from mcp.json (lib/fleet_mcp_direct.py):
 #                                                       ls = each role's list; check [NAME..|--role R] [--call NAME:TOOL:JSON]
 #                                                       starts each over stdio (initialize, tools/list, the call): OK/FAIL lines

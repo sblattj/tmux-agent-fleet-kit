@@ -801,7 +801,7 @@ def build(topic=None):
             "outboxRead": kit["outbox_read"],
             "pullRequests": [i for i in items.get("code-host", []) if i.get("kind") == "pr"]
             if any(r["name"] == "code-host" and r["on"] and r["reader"] == "gh" for r in rows) else None,
-            "topic": topic, "topicWords": topic_words(topic) if topic else None,
+            "viewsKind": "topic" if topic else "newest", "topic": topic, "topicWords": topic_words(topic) if topic else None,
             "views": views(conf["areas"], items, gaps, topic)}
 
 

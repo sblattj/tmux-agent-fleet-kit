@@ -657,6 +657,8 @@ esac
         finally:
             restore()
         self.assertEqual(r["topic"], "canary step")
+        self.assertEqual(r["viewsKind"], "topic")
+        self.assertEqual(self.report()["viewsKind"], "newest", "--json without --topic says its rows are not views")
         v = {(x["area"], x["who"]): x for x in r["views"]}
         h = v[("rollouts", "reviewer-h")]
         self.assertEqual(h["quote"], "keep the canary step before every rollout to prod",
