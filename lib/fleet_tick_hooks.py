@@ -321,6 +321,36 @@ def _cron_wakes(lanes, settings, now, wake, emit, tell_route=False):
             _overdue(f, v, d, last, idle, now, emit, wake if tell_route else None)
 
 
+CACHE_WARN_EVERY = 86400  # issue #850: a desk's wake-vs-cache WARN repeats at most once a day
+
+
+def _cache_warns(lanes, settings, now, wake, emit):
+    """Issue #850: a WARN for each Claude desk a cron wake reaches whose wake is longer than its prompt cache
+    (roles.toml [cache], auto read from the env as Claude Code does): each wake of the idle desk writes its whole
+    context again. Once a day per desk, stamped in wake.json "_cache_warned" {NAME: iso}."""
+    off = _desks_off()
+    stamps = wake.get("_cache_warned") if isinstance(wake.get("_cache_warned"), dict) else {}
+    changed = False
+    for f in lanes:
+        if (f.get("cli") or "claude") != "claude":
+            continue
+        spec = _cron_spec(f, settings, off)
+        if not spec:
+            continue
+        last = _epoch(stamps.get(f["name"]))
+        if last is not None and 0 <= now - last < CACHE_WARN_EVERY:
+            continue
+        ttl, tsrc = fleet_roles.resolve("cache", f["role"], settings=settings)
+        line = fleet_roles.wake_cache_warning(f["role"], spec[0], spec[1], ttl, tsrc)
+        if line:
+            emit(line.replace("WARN wake.%s" % f["role"], "WARN cache %s: wake.%s" % (f["name"], f["role"]), 1))
+            stamps[f["name"]] = _iso(now)
+            changed = True
+    if changed:
+        wake["_cache_warned"] = stamps
+        _write_json(os.path.join(_state(), "wake.json"), wake)
+
+
 def _cron_send(f, v, src, d, now, wake, emit, tell_route, text, why=""):
     """Send desk F its cron wake and record it in wake.json. True when it went out."""
     name = f["name"]
@@ -669,6 +699,7 @@ def run(facts_fn, emit, tell_route=False, one=None):
             lanes = [f for f in facts_fn() if isinstance(f, dict)]
             wake = _read_json(os.path.join(_state(), "wake.json"), {})  # read under the lock
             if wants_wake:
+                _cache_warns(lanes, settings, now, wake, emit)
                 _cron_wakes(lanes, settings, now, wake, emit, tell_route)
                 _expiry_wake(lanes, settings, now, wake, emit)
             if conf:

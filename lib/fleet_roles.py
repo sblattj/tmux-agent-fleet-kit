@@ -12,6 +12,9 @@
                                         else [compact] threshold, capped at 200000 (#700), else 175000 (codex:
                                         the user's own codex limit ranks above [compact]:
                                         lib/fleet_compact_codex.py)
+  fleet roles get cache ROLE [--cli C] [--goal FILE]
+                                        the prompt-cache TTL a Claude lane of ROLE runs with (issue #850): the goal's
+                                        cacheTtl, else [cache] ROLE, else desks or worker, else auto (nothing exported)
   fleet roles claude-window             the CLAUDE_CODE_AUTO_COMPACT_WINDOW a Claude launch exports (issue #603): the
                                         Claude threshold plus Claude's 33000 autocompact buffer, so the lane compacts
                                         at the threshold (on a model whose window is smaller, at its window minus 33000)
@@ -23,6 +26,7 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
 
   desks = ["ROUTE", "DECIDE", "AUTH", "WATCH"]   # what `fleet desks up` starts (ROUTE and DECIDE required)
   cost_tag = "acme-ops"                          # FLEET_COST_TAG for desks; a worker's goal file costTag wins for it
+  # [cache] (issue #850): desks = "1h", worker = "5m", inbox = "1h"; 5m | 1h | auto, Claude lanes only
   # cost mode (issue #147, `fleet cost-mode on|off|status`): top-level keys, before any [table]
   cost_worker_top_model_min_complexity = 4       # 1..10: a worker goal this complex gets opus under the mode
   cost_fresh_context_tokens = 120000             # >= 1000: past this, a reopen starts fresh from a handoff
@@ -133,7 +137,7 @@ KIT_MODEL = {"claude": "opus"}
 # issue #345: the kit's own wake per role (unset for the rest: today's role-file duties). INBOX polls, so it needs a
 # timer; the cost-mode wake preset never names it, so the mode never turns its poll into event
 KIT_WAKE = {"inbox": "cron:15m"}
-TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli", "compact", "local_models")
+TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli", "compact", "local_models", "cache")
 CLIS = ("claude", "codex", "opencode", "kiro", "agy")
 # Q844: [compact] threshold and [compact.CLI] threshold, the token count kit-launched lanes and desks compact at
 COMPACT_TABLES = tuple("compact.%s" % c for c in CLIS)
@@ -168,6 +172,20 @@ CLI_COMPACT_MIN = {"claude": CLAUDE_WINDOW_MIN - CLAUDE_AUTOCOMPACT_BUFFER}
 CLI_DESK_ROLES = ("auth", "route", "decide", "outbox", "inbox")
 CLI_ROLES = ("desks", "worker") + CLI_DESK_ROLES
 EFFORT_CLIS = ("claude", "codex", "kiro", "agy")
+# issue #850: [cache], the prompt-cache TTL per role. Claude Code takes "5m" or "1h" for the main conversation in
+# CLAUDE_CODE_PROMPT_CACHE_TTL (v2.1.242+; the env beats the promptCacheTtl setting and ENABLE_PROMPT_CACHING_1H, and
+# FORCE_PROMPT_CACHING_5M beats them all). "auto" (the kit default) exports nothing, so Claude picks: 1h for the main
+# conversation on a subscription within its plan usage, 5m on an API key, Bedrock, Vertex or Foundry (or past the
+# plan's limit). desks and worker are the defaults, a desk's own key beats desks; a lane's --cache-ttl or its goal
+# file's cacheTtl beats the file. Only Claude has the knob; other CLIs get a note and nothing exported.
+CACHE_TTLS = ("5m", "1h", "auto")
+CACHE_KEYS = ("desks", "worker", "auth", "route", "decide", "outbox", "inbox")
+KIT_CACHE = "auto"
+CACHE_SECS = {"5m": 300, "1h": 3600}
+CACHE_CLIS = ("claude",)
+CLAUDE_CACHE_ENV = "CLAUDE_CODE_PROMPT_CACHE_TTL"
+# env that puts Claude Code on the 5-minute automatic TTL: an API key or a cloud provider (docs: prompt-caching)
+CACHE_5M_ENV = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
 _KIRO_AGY_EFFORT = ("low", "medium", "high", "xhigh", "max")
 # [model.CLI] and [effort.CLI]: role or default keys for one CLI. Claude's per-role models are [model]'s own role keys.
 CLI_TABLES = tuple("model.%s" % c for c in CLIS if c != "claude") + tuple("effort.%s" % c for c in EFFORT_CLIS)
@@ -722,6 +740,14 @@ def validate(doc):
             n = min([x[1] for x in t.values()] or [0])
             raise RolesError(n, "register_renew", "needs both every and run")
         s["register_renew"] = {k: v for k, (v, _) in t.items()}
+    if "cache" in doc:
+        t = doc["cache"]
+        for k, (v, n) in t.items():
+            if k not in CACHE_KEYS:
+                raise RolesError(n, "cache.%s" % k, "unknown key (keys: %s)" % ", ".join(CACHE_KEYS))
+            if v not in CACHE_TTLS:
+                raise RolesError(n, "cache.%s" % k, "\"5m\", \"1h\" or \"auto\" (Claude Code takes only 5m or 1h)")
+        s["cache"] = {k: v for k, (v, _) in t.items()}
     if "cli" in doc:
         t = doc["cli"]
         for k, (v, n) in t.items():
@@ -935,6 +961,69 @@ def preset(setting, role, cli="claude", settings=None, goal=None):
     return None, ""
 
 
+# ---- prompt-cache TTL (issue #850) ---------------------------------------------------------------------------------
+
+def goal_cache_ttl(goal):
+    """The goal JSON's cacheTtl ("5m", "1h" or "auto"), or None (no file, not JSON, missing or not one of those)."""
+    if not goal:
+        return None
+    try:
+        with open(goal) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return None
+    v = d.get("cacheTtl") if isinstance(d, dict) else None
+    return v if v in CACHE_TTLS else None
+
+
+def _truthy_env(env, k):
+    return (env.get(k) or "").strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def cache_secs(value, env=None):
+    """(seconds, why): how long a Claude lane on this [cache] value keeps its prompt cache. auto reads the env the way
+    Claude Code does: FORCE_PROMPT_CACHING_5M, then an API key or a cloud provider, is 5 minutes; else the subscription's
+    1 hour for the main conversation (past the plan's usage limit Claude drops to 5 minutes, which the kit can't see)."""
+    env = os.environ if env is None else env
+    if _truthy_env(env, "FORCE_PROMPT_CACHING_5M"):
+        return 300, "FORCE_PROMPT_CACHING_5M is set"
+    if value in CACHE_SECS:
+        return CACHE_SECS[value], ""
+    hit = [k for k in CACHE_5M_ENV if _truthy_env(env, k)]
+    if hit:
+        return 300, "auto: %s is set, so Claude uses 5m" % hit[0]
+    return 3600, "auto: no API key or cloud provider in the env, so a subscription's 1h"
+
+
+def wake_cache_warning(role, wake, wake_src, ttl, ttl_src, env=None):
+    """Issue #850: one WARN line when ROLE's cron wake is longer than its prompt cache, else "". Each wake of an idle desk
+    then finds its cache gone and writes its whole context again at the cache-write rate."""
+    if not (isinstance(wake, str) and wake.startswith("cron:")):
+        return ""
+    d = duration_secs(wake[5:])
+    secs, why = cache_secs(ttl, env)
+    if not d or d <= secs:
+        return ""
+    shown = ttl if ttl in CACHE_SECS else "auto=%s" % ("1h" if secs == 3600 else "5m")
+    return ("WARN wake.%s %s (%s) is longer than its prompt cache %s ([cache], %s%s): every wake of an idle %s writes "
+            "its whole context again at the cache-write rate; set [cache] %s = \"1h\" or a wake of %s or less"
+            % (role, wake, wake_src, shown, ttl_src, "; " + why if why else "", role.upper(), role,
+               "1h" if secs == 3600 else "5m"))
+
+
+def wake_cache_warnings(settings=None, mode=None, env=None, roles=None):
+    """The wake_cache_warning lines for every desk role (ROLES but worker, or ROLES given)."""
+    s = load()[0] if settings is None else settings
+    out = []
+    for r in roles if roles is not None else [x for x in ROLES if x != "worker"]:
+        w, wsrc = resolve("wake", r, settings=s, mode=mode)
+        t, tsrc = resolve("cache", r, settings=s)
+        line = wake_cache_warning(r, w, wsrc, t, tsrc, env)
+        if line:
+            out.append(line)
+    return out
+
+
 # ---- resolution ----------------------------------------------------------------------------------------------------
 
 def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, file_model=True):
@@ -951,6 +1040,19 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, f
         return v, src, ("[compact.%s]" % cli if src == "file" and "threshold" in (s.get("compact.%s" % cli) or {})
                         else "[compact]" if src == "file" else "")
     role = (role or "worker").lower()
+    if setting == "cache":  # issue #850: goal cacheTtl, then [cache] ROLE, then desks or worker, then auto
+        g = goal_cache_ttl(goal)
+        if g:
+            return g, "goal", "the goal file's cacheTtl"
+        t = s.get("cache") or {}
+        key = role if role in t else ("desks" if role.upper() in DESKS else "worker")
+        if key in t:
+            v, why = t[key], "[cache] %s" % key
+        else:
+            v, why = KIT_CACHE, ""
+        if cli is not None and cli not in CACHE_CLIS and v != "auto":
+            return v, "unsupported", "%s has no prompt-cache TTL setting; nothing is exported" % cli
+        return v, ("file" if key in t else "kit"), why
     if cli is None and setting in ("model", "effort"):
         cli = resolve("cli", role, settings=s)[0]
     if setting == "effort":
@@ -993,7 +1095,7 @@ def resolve(setting, role=None, cli=None, settings=None, goal=None, mode=None):
     if setting == "compact":
         return explain(setting, role, cli=cli, settings=s)[:2]
     role = (role or "worker").lower()
-    if setting in ("model", "effort", "wake", "idle_park") or setting in KIT_TOP:
+    if setting in ("model", "effort", "wake", "idle_park", "cache") or setting in KIT_TOP:
         return explain(setting, role, cli=cli, settings=s, goal=goal, mode=mode)[:2]
     if setting == "cost_tag":
         return (s["cost_tag"], "file") if s.get("cost_tag") else (None, "kit")
@@ -1027,9 +1129,11 @@ def show(settings=None, mode=None, cli=None):
     rows = []
     for r in MODEL_ROLES:
         row = {"role": r}
-        for k in ("cli", "model", "effort", "wake", "idle_park"):
+        for k in ("cli", "model", "effort", "wake", "idle_park", "cache"):
             v, src = resolve(k, r, cli=cli, settings=s, mode=mode)
             row[k] = {"value": v, "source": src}
+        secs, why = cache_secs(row["cache"]["value"])
+        row["cache"]["seconds"], row["cache"]["why"] = secs, why  # issue #850: what auto means on this box's env
         rows.append(row)
     gone = gone_roles()
     for row in rows:
@@ -1056,6 +1160,9 @@ def show(settings=None, mode=None, cli=None):
     for name in CLIS:
         v, src = compact_threshold(name, settings=s)
         out["compact"][name] = {"value": v, "source": src}
+    out["cacheWarnings"] = wake_cache_warnings(s, mode=mode, roles=[r["role"] for r in rows
+                                                                     if r["role"] not in ("worker", "probe")
+                                                                     and not r.get("retired")])
     out["costMode"] = {"on": mode["on"], "source": mode["source"], "since": mode["since"], "by": mode["by"],
                        "parts": list(mode_parts(mode))}
     return out
@@ -1118,7 +1225,15 @@ def check():
         return False, ["%s: can't read: %s" % (p, e)]
     if findings:  # issue #676: every bad key, each ignored on its own while the rest of the file applies
         return False, ["%s:%s: key %s: %s" % (p, e.line, e.key, e.why) for e in findings] + retired_warnings(p, doc)
-    return True, ["%s: valid" % p] + retired_warnings(p, doc)
+    return True, ["%s: valid" % p] + retired_warnings(p, doc) + _cache_warnings_safe()
+
+
+def _cache_warnings_safe():
+    """Issue #850: the wake-vs-cache WARN lines for `roles check`; a WARN never fails the check."""
+    try:
+        return wake_cache_warnings(mode=cost_mode())
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _fmt(v):
@@ -1162,8 +1277,8 @@ def main(argv):
             print(json.dumps(out, indent=1))
             return 0
         print("%s (%s)" % (out["path"], "read" if out["exists"] else "absent: kit defaults"))
-        keys = ("model", "cli", "effort", "idle_park", "wake")
-        fmt = "%-7s %-24s %-16s %-20s %-17s %s"
+        keys = ("model", "cli", "effort", "idle_park", "wake", "cache")
+        fmt = "%-7s %-24s %-16s %-20s %-17s %-20s %s"
         print(fmt % (("ROLE",) + tuple(k.upper() for k in keys)))
         for r in out["roles"]:
             if r.get("retired"):
@@ -1185,6 +1300,8 @@ def main(argv):
             print("%s: %s (%s)" % (k, _fmt(out[k]["value"]), out[k]["source"]))
             if k == "desks" and out["desksRetired"]:
                 print(retired_line(out["desksRetired"], out["desks"]["value"]))
+        for line in out["cacheWarnings"]:
+            print(line)
         print("compact threshold: %s" % ", ".join(
             "%s %s (%s)" % (c, r["value"], r["source"]) for c, r in out["compact"].items()))
         cm = out["costMode"]

@@ -218,6 +218,9 @@
 #                                 $FLEET_STATE/routing-log.jsonl with the goal's complexity and parent (issue #152)
 #   --cost-tag T                  FLEET_COST_TAG and OTEL fleet.cost_tag (else a goal-mode worker's goal costTag, else roles.toml cost_tag);
 #                                 only the lane's own: an inherited FLEET_COST_TAG or fleet.cost_tag is dropped, never doubled
+#   --cache-ttl 5m|1h|auto        Claude's prompt-cache TTL for the main conversation, CLAUDE_CODE_PROMPT_CACHE_TTL in the lane's
+#                                 settings env and launch env (else the goal file's cacheTtl, else roles.toml [cache]); auto
+#                                 exports nothing. Kept for a reopen. Other CLIs have no such knob: a note, nothing set (#850)
 #   --dir D                       working dir (default $FLEET_DIR, else $PWD)
 #   --split right|left|above|below --of NAME
 #                                 open as a pane on that side of NAME's pane instead of a new window
@@ -880,9 +883,9 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   local envj='{}' i
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
   jq -n --arg name "$name" --arg mode "$mode" --arg cli "$cli" --arg sid "$sid" --arg script "$sh" --arg at "$at" \
-    --argjson env "$envj" --arg ctag "$costtag" --argjson clirec "$clirec" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
+    --argjson env "$envj" --arg ctag "$costtag" --arg cttl "$([ "$cachettlsrc" != flag ] || printf %s "$cachettl")" --argjson clirec "$clirec" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
     '{name:$name,cli:$cli,mode:$mode,pane:null,transport:"acp",sessionId:$sid,script:$script,at:$at,env:$env,
-      mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}} + (if $ctag=="" then {} else {costTag:$ctag} end) + $clirec' > "$ldir/$name.launch.json"
+      mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}} + (if $ctag=="" then {} else {costTag:$ctag} end) + (if $cttl=="" then {} else {cacheTtl:$cttl} end) + $clirec' > "$ldir/$name.launch.json"
   # issue #293: an opencode goal lane's goal plugin puts ▶ on the session title, read over the same HTTP port as the
   # tmux proof and fleet-lifecycle's opencode_goal, so goal=active is observed, not assumed (#794: or its state file)
   local gstate=n/a
@@ -1054,7 +1057,7 @@ cmd_launch() {
   local original_argv=("$@")
   local cli= needs= model= effort= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
   local clisrcflag= clireason=
-  local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 rpin= transport= reuse_settings=0
+  local mcpadd= mcponly= mcpset=0 costtag= cachettl= cachettlsrc= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 rpin= transport= reuse_settings=0
   while [ $# -gt 0 ]; do
     case $1 in
       --cli) [ $# -ge 2 ] && [ -n "$2" ] || die "--cli needs a value"; cli=$2; shift 2 ;;
@@ -1072,6 +1075,7 @@ cmd_launch() {
       --keep-tools) [ $# -ge 2 ] || usage; keep=$2; shift 2 ;;
       --env) [ $# -ge 2 ] || usage; envs+=("$2"); shift 2 ;;
       --cost-tag) [ $# -ge 2 ] || usage; costtag=$2; shift 2 ;;
+      --cache-ttl) [ $# -ge 2 ] || usage; cachettl=$2; cachettlsrc=flag; shift 2 ;;  # issue #850
       --bundle-reason) [ $# -ge 2 ] || usage; bundlereason=$2; bundleset=1; shift 2 ;;
       --mcp) [ $# -ge 2 ] || usage; mcpadd=${mcpadd:+$mcpadd,}$2; mcpset=1; shift 2 ;;
       --mcp-only) [ $# -ge 2 ] || usage; mcponly=$2; mcpset=1; shift 2 ;;
@@ -1265,6 +1269,7 @@ cmd_launch() {
   [ -d "$dir" ] || die "directory does not exist: $dir"
   dir=$(cd "$dir" && pwd -P)
   case $costtag in *[[:space:],=]*) die "--cost-tag must not contain spaces, commas or =: $costtag" ;; esac
+  case $cachettl in ''|5m|1h|auto) ;; *) die "--cache-ttl must be 5m, 1h or auto (Claude Code takes only 5m or 1h): $cachettl" ;; esac
 
   local sid= text= resume=0
   case $mode in
@@ -1596,6 +1601,20 @@ cmd_launch() {
     costtag=$(jq -r '.costTag // ""' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
   fi
   case $costtag in *[[:space:],=]*) costtag= ;; esac
+  # issue #850: prompt-cache TTL. --cache-ttl, else (reopen) the launch record's flag value, else the goal file's
+  # cacheTtl, else roles.toml [cache] ROLE, desks or worker, else auto (nothing exported: Claude Code picks).
+  if [ -z "$cachettl" ] && [ "$resume" = 1 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
+    cachettl=$(jq -r '.cacheTtl // "" | select(.=="5m" or .=="1h" or .=="auto")' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
+    [ -z "$cachettl" ] || cachettlsrc=flag
+  fi
+  if [ -z "$cachettl" ]; then
+    local ctl; ctl=$(python3 "$ROOT/lib/fleet_roles.py" get cache "$role" ${gpath:+--goal "$gpath"} --source 2>/dev/null || true)
+    cachettl=${ctl%%$'\t'*}; cachettlsrc=${ctl#*$'\t'}
+    case $cachettl in 5m|1h|auto) ;; *) cachettl=auto; cachettlsrc=kit ;; esac
+  fi
+  if [ "$cli" != claude ] && [ "$cachettl" != auto ]; then
+    echo "fleet: note: --cli $cli has no prompt-cache TTL setting, so the $cachettl cache TTL ($cachettlsrc) is not applied (#850)" >&2
+  fi
   # issue #87: direct MCP servers from ${FLEET_CONFIG_DIR:-~/.config/fleet}/mcp.json, per role, no gateway. A resume with
   # no --mcp/--mcp-only/--no-mcp reapplies the launch record's choice; the role list itself is re-read from mcp.json.
   if [ "$resume" = 1 ] && [ "$mcpset" = 0 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
@@ -1686,6 +1705,9 @@ cmd_launch() {
       case $ctok in ''|*[!0-9]*) ctok=208000 ;; esac  # the kit default 175000 plus the 33000 buffer
       local lanewin=$ctok
       for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != CLAUDE_CODE_AUTO_COMPACT_WINDOW ] || lanewin=${ENVV[$i]}; done
+      # issue #850: the prompt-cache TTL goes in the settings env too (it beats the process env), and a --env value wins
+      local lanettl=$cachettl; [ "$lanettl" != auto ] || lanettl=
+      for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != CLAUDE_CODE_PROMPT_CACHE_TTL ] || lanettl=${ENVV[$i]}; done
       # issue #704: every Claude lane runs with its own --settings file, the role file plus the compaction keys. A
       # settings file's env block beats the process env, and --settings ranks above the user, project and local
       # settings files (only managed settings rank higher), so a ~/.claude/settings.json or .claude/settings*.json
@@ -1695,8 +1717,9 @@ cmd_launch() {
       if [ "$transport" != acp ] && [ "$(python3 "$ROOT/lib/fleet_roles.py" get limit_resume 2>/dev/null)" = on ]; then lrs=1; fi
       # issue #378 (lrs=1): the watcher wakes this lane after a usage limit, one lane at a time and told to check the real
       # state first. Claude Code's own continue (on when unset) does neither and would be a second wake, so it is off.
-      rsetjson=$(jq --arg w "$lanewin" --argjson lrs "$lrs" '. + {autoCompactEnabled: true,
-          env: ((.env // {}) + {CLAUDE_CODE_AUTO_COMPACT_WINDOW: $w, DISABLE_AUTO_COMPACT: "0", DISABLE_COMPACT: "0"})}
+      rsetjson=$(jq --arg w "$lanewin" --argjson lrs "$lrs" --arg ttl "$lanettl" '. + {autoCompactEnabled: true,
+          env: ((.env // {}) + {CLAUDE_CODE_AUTO_COMPACT_WINDOW: $w, DISABLE_AUTO_COMPACT: "0", DISABLE_COMPACT: "0"}
+            + (if $ttl == "" then {} else {CLAUDE_CODE_PROMPT_CACHE_TTL: $ttl} end))}
         + (if $lrs == 1 then {autoContinueAtUsageLimit: false} else {} end)' "$rdir/$role.claude.json") \
         || die "could not build the lane settings from $rdir/$role.claude.json"
       # Only Claude Code's managed settings rank above --settings; one that lifts the cap refuses the launch (#704).
@@ -1856,6 +1879,8 @@ cmd_launch() {
       # Q844: the window ctok (computed with the lane settings above) is exported too, before the --env lines, so
       # --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=... (capped at 233000, #700) wins here as it does in the settings file.
       exports="$exports CLAUDE_CODE_AUTO_COMPACT_WINDOW=$ctok"; cenv+=("CLAUDE_CODE_AUTO_COMPACT_WINDOW=$ctok")
+      # issue #850: the prompt-cache TTL, before the --env lines so --env CLAUDE_CODE_PROMPT_CACHE_TTL=... wins
+      if [ "$cachettl" != auto ]; then exports="$exports CLAUDE_CODE_PROMPT_CACHE_TTL=$cachettl"; cenv+=("CLAUDE_CODE_PROMPT_CACHE_TTL=$cachettl"); fi
       if [ "$resume" = 1 ]; then
         cmd="$q_bin --dangerously-skip-permissions -n $name --model $(printf '%q' "$model")$eflag --disallowed-tools=$deny$rflags --resume $sid"
         if [ -n "$rpin" ]; then
@@ -2281,9 +2306,9 @@ EOF
   local envj='{}'
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
   jq -n --arg name "$name" --arg mode "$mode" --arg cli "$cli" --arg sid "$sid" --arg script "$sh" --arg pane "$pane" --arg at "$at" \
-    --argjson env "$envj" --arg ctag "$costtag" --argjson clirec "$clirec" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
+    --argjson env "$envj" --arg ctag "$costtag" --arg cttl "$([ "$cachettlsrc" != flag ] || printf %s "$cachettl")" --argjson clirec "$clirec" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
     '{name:$name,cli:$cli,mode:$mode,pane:$pane,sessionId:$sid,script:$script,at:$at,env:$env,
-      mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}} + (if $ctag=="" then {} else {costTag:$ctag} end) + $clirec' > "$ldir/$name.launch.json"
+      mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}} + (if $ctag=="" then {} else {costTag:$ctag} end) + (if $cttl=="" then {} else {cacheTtl:$cttl} end) + $clirec' > "$ldir/$name.launch.json"
 
   if [ -n "$needs" ]; then
     roster_merge "$name" "$(jq -n --arg needs "$needs" '{needs:$needs}')"

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- roles.toml `[cache]` sets Claude's prompt-cache TTL per role (fixes #850): `desks`, `worker`, or one desk's own key (`auth`, `route`, `decide`, `outbox`, `inbox`), each `5m`, `1h` or `auto`. A goal file's `cacheTtl` beats the file for that lane, `fleet launch --cache-ttl 5m|1h|auto` beats both and is kept for a reopen, and `--env CLAUDE_CODE_PROMPT_CACHE_TTL=...` beats them all. Every Claude launch, desk start and reopen with a value other than `auto` puts it in `CLAUDE_CODE_PROMPT_CACHE_TTL` (Claude Code 2.1.242+) in both the lane's `--settings` env, which beats the shell's, and the launch env. `auto`, the kit default, exports nothing, so nothing changes on a box without the table. Other CLIs have no such knob: the launch prints a note and sets nothing. `fleet roles show` has a CACHE column (`--json`: `cache` with `seconds`), `fleet roles get cache ROLE` reads it, and `fleet roles show`, `fleet roles check` (still exit 0) and `fleet tick` (once a day per desk) warn when a Claude desk's `cron:D` wake is longer than its cache TTL: each wake of the idle desk then writes its whole context again. `auto` counts as 5m when `ANTHROPIC_API_KEY`, a `CLAUDE_CODE_USE_*` provider or `FORCE_PROMPT_CACHING_5M` is set, else as a subscription's 1h, so a wake longer than 1h warns there too. New `test/test_roles_cache_ttl.py` (22: 20 red on v1.0.30, the two quiet controls pass there too).
+
 ## v1.0.30 (2026-12-16)
 
 ### Added
