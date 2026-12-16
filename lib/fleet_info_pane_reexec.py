@@ -105,10 +105,11 @@ def take_carry():
 
 
 def carry_of(st):
-    """What of the key loop's state crosses an exec: the view, each view's selection and scroll, the lanes sort."""
+    """What of the key loop's state crosses an exec: the view, each view's selection and scroll, the lanes sort, and
+    (#856) the simple or dev mode and the tokens screen."""
     if not isinstance(st, dict):
         return None
-    out = {k: st[k] for k in ("view", "sel", "top") if k in st}
+    out = {k: st[k] for k in ("view", "sel", "top", "mode", "tokens") if k in st}
     try:
         json.dumps(out)
     except (TypeError, ValueError):
@@ -122,6 +123,10 @@ def apply_carry(st, carried):
         return st
     if isinstance(carried.get("view"), str) and carried["view"] in (st.get("sel") or {}):
         st["view"] = carried["view"]
+    if "mode" in st and carried.get("mode") in ("simple", "dev"):  # #856: an old pane carries none; keep the default
+        st["mode"] = carried["mode"]
+    if "tokens" in st and carried.get("tokens") in (None, "7d", "24h"):
+        st["tokens"] = carried.get("tokens")
     for k in ("sel", "top"):
         mine, theirs = st.get(k), carried.get(k)
         if isinstance(mine, dict) and isinstance(theirs, dict):

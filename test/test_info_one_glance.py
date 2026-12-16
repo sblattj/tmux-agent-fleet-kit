@@ -69,8 +69,10 @@ def model(pieces, now, working=4, done=2):
                                  "codex": {"leftPercent": 92, "resetsAt": iso(now + 5 * 86400), "stale": False,
                                  "lasts": True, "atReset": None, "why": None}},
                       "fitsBeforeReset": True, "outByHour": None},
-            "callsView": {"groups": [{"id": "decide", "calls": [{"id": "Q217", "age": "26h"}, {"id": "Q214", "age": "2h"},
-                                                {"id": "Q216", "age": "40m"}]}]},
+            "callsView": {"groups": [{"id": "decide", "n": 1, "title": "dark mode and export", "askers": ["DECIDE"],
+                                      "calls": [dict(id=q, age=a, question="call " + q, rec="a", options=[],
+                                                     unchecked=[], stale=False, urgent=False)
+                                                for q, a in (("Q217", "26h"), ("Q214", "2h"), ("Q216", "40m"))]}]},
             "outbox": [{"id": "d1", "state": "waiting"}, {"id": "d2", "state": "sent"}],
             "on": list(pieces.ALL)}
 
@@ -194,6 +196,9 @@ class OneGlance(unittest.TestCase):
         m = self.build()
         self.ui.apply("c", st, m)
         self.assertEqual((st["mode"], st["view"]), ("dev", "calls"))
+        text = self.draw(m, st, 100)
+        self.assertIn("D simple", text, "the calls view names D, since a letter there answers the call")
+        self.assertNotIn("d simple", text)
         self.ui.apply("d", st, m)
         self.assertEqual(st["mode"], "dev", "letters answer calls in the calls view")
         self.ui.apply("D", st, m)
@@ -223,6 +228,22 @@ class OneGlance(unittest.TestCase):
         self.assertIsNone(self.ui.apply("q", st, m))
         self.assertIn("quit? y/n", self.draw(m, st, 48))
         self.assertEqual(self.ui.apply("y", st, m), "exit")
+
+    def test_mode_and_tokens_cross_a_reexec(self):
+        import fleet_info_pane_reexec as rx
+        st = self.ui.new_state()
+        m = self.build()
+        self.ui.apply("d", st, m)
+        self.ui.apply("5", st, m)
+        carried = json.loads(json.dumps(rx.carry_of(st)))
+        fresh = rx.apply_carry(self.ui.new_state(), carried)
+        self.assertEqual((fresh["mode"], fresh["view"]), ("dev", "usage"), "a kit update keeps dev mode's view")
+        st = self.ui.new_state()
+        self.ui.apply("t", st, m)
+        fresh = rx.apply_carry(self.ui.new_state(), json.loads(json.dumps(rx.carry_of(st))))
+        self.assertEqual((fresh["mode"], fresh["tokens"]), ("simple", "7d"))
+        fresh = rx.apply_carry(self.ui.new_state(), {"view": "usage", "mode": "bogus"})
+        self.assertEqual(fresh["mode"], "simple", "an old or odd carry keeps the default")
 
     # ---- tokens by your yes
 
@@ -266,10 +287,16 @@ class OneGlance(unittest.TestCase):
     def test_signin_takes_over_through_the_view_api(self):
         sv = types.ModuleType("fleet_signin_view")
         calls = []
-        sv.takeover = lambda now=None: {"id": "A42", "site": "tracker.example.com", "for": "export-csv-q203",
-                                        "match": "47"}
-        sv.lines = lambda state, width, rows, color=False, frame=None, gfx="text": calls.append((width, rows)) or [
-            "LADDER from the view for %s" % state["for"]]
+        nows = []
+
+        def takeover(now=None):  # #858 takes an aware datetime; epoch seconds read as an endless age there
+            nows.append(now)
+            return {"id": "A42", "site": "tracker.example.com", "for": "export-csv-q203", "match": "47"}
+
+        def lines(state, width, rows, color=False, frame=None, gfx="text", picture=True, now=None, note=""):
+            calls.append((width, rows, frame, gfx, picture))
+            return ["LADDER from the view for %s" % state["for"]]
+        sv.takeover, sv.lines = takeover, lines
         sv.keys = lambda token, state: "keys %s" % token
         sys.modules["fleet_signin_view"] = sv
         st = self.ui.new_state()
@@ -279,7 +306,9 @@ class OneGlance(unittest.TestCase):
             self.assertIn("sign-in in progress", text)
             self.assertIn("LADDER from the view for export-csv-q203", text)
             self.assertNotIn("NEEDS YOU", text)
-        self.assertEqual(calls[0][0], 100)
+        self.assertEqual(calls[0], (100, 30, None, "text", False), "text only: the picture is signin-view's")
+        self.assertIsNotNone(nows[0].tzinfo, "now goes over as an aware datetime")
+        self.assertLess(abs(nows[0].timestamp() - self.now), 5)
         self.ui.apply("l", st, m)
         self.assertEqual(st["status"], "keys l")
         sv.takeover = lambda now=None: None

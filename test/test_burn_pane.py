@@ -1170,6 +1170,40 @@ class PtyKeys(Base):
         self.assertNotIn("j/k move", out)
 
 
+class PtySimpleMode(Base):
+    """#856: with piece oneglance on (the default), the real watch loop opens on the one-glance view; d, t and a
+    wheel event work through watch_keys, and no frame is taller than the pane. tmux is a stub: nothing here reaches
+    a real server."""
+
+    wait_for, press = PtyKeys.wait_for, PtyKeys.press
+
+    def test_opens_simple_and_keys_switch(self):
+        bin_dir = os.path.join(self.dir, "stub-bin")
+        os.makedirs(bin_dir)
+        stub(os.path.join(bin_dir, "tmux"), "exit 1\n")
+        rows = 30
+        t = Pty(self, ("--watch", "60"), 60, rows=rows, PATH=bin_dir + os.pathsep + os.environ["PATH"],
+                FLEET_INFO_PIECES_OFF="", FLEET_INFO_COST_CMD="", TMUX_TMPDIR=os.path.join(self.dir, "tmx"))
+        self.wait_for(t, lambda f: any(ln.startswith("NEEDS YOU") for ln in f), 60)
+        self.press(t, b"d")
+        self.wait_for(t, lambda f: any("[1 lanes]" in ln for ln in f))
+        self.press(t, b"d")
+        self.wait_for(t, lambda f: any(ln.startswith("NEEDS YOU") for ln in f))
+        self.press(t, b"t")
+        self.wait_for(t, lambda f: any(ln.startswith("TOKENS BY YOUR YES") for ln in f))
+        self.press(t, b"\x1b[<64;10;10M")  # a wheel event is eaten, not typed
+        self.press(t, b"t")
+        self.wait_for(t, lambda f: any("last 24h" in ln for ln in f))
+        self.press(t, b"t")
+        self.wait_for(t, lambda f: any(ln.startswith("NEEDS YOU") for ln in f))
+        self.assertEqual([len(f) for f in t.frames() if len(f) > rows], [], "no frame taller than the pane")
+        self.assertEqual([ln for f in t.frames() for ln in f if cols(ln) > 60], [], "no line wider than the pane")
+        self.assertIsNone(t.p.poll())
+        self.press(t, b"qy")
+        self.assertTrue(t.until(lambda fs: t.p.poll() is not None, 20))
+        self.assertEqual(t.p.wait(timeout=10), 0)
+
+
 class DeadAndTabled(Extra):
     """Q731: a lane with no live process (stopped, or parked) never pins and never sits in the ranking with a rest
     projection; it is counted with the parked lanes and its wait shows under that count. A tabled lane shows tabled

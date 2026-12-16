@@ -363,7 +363,7 @@ def screen(m, width, rows, st, views, header=None, on=None, g=None, color=False)
         hint = hint or "1-5 views  j/k select  enter %s  ? keys  q quit" % (
             "attach" if v.name in ("lanes", "desks") else "answer" if v.name == "calls" else "-")
         if st.get("mode") == "dev":  # issue #856: d goes back to the simple mode (D in the calls view)
-            hint += "  d simple"
+            hint += "  D simple" if v.name == "calls" else "  d simple"  # a d there answers the call
         foot.append(hint)  # issue #717: focus shows in the focusbar row, so only that row differs
     bar = [focus_bar(width, st, color)] if "focusbar" in on else []  # issue #717: the reserved top row
     list_rows, detail_rows = split(rows, len(bar) + len(head), len(foot))

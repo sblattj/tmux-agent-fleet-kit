@@ -2584,6 +2584,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   module, or when `takeover` raises, a stand-in reads `fleet_auth.read_slot()` and the auth log: none for a slot
   older than `slot_secs()` or one with an `ended` row; the match is the last `number-shown` row's. `UI.idle` reads
   it again each idle tick and redraws when it changes.
+- `fleet_info_pane_reexec.carry_of` also carries `mode` and `tokens`; `apply_carry` takes `mode` only as `simple` or
+  `dev` and `tokens` only as `7d`, `24h` or null, so an older pane's carry keeps the default.
 - Cost line: `$FLEET_INFO_COST_CMD` (empty: off) else `bin/fleet cost doctor --json --since 24h`, run detached at
   most every 900s (`COST_EVERY`) under a lock holding its pid and start time (a run older than 180s is dead), into
   `$FLEET_STATE/info-pane/cost-doctor.json` as `{ranAt, ok, why}`. Exit 0 or 1 (findings) is JSON, exit 2 is
