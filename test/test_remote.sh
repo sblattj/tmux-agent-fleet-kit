@@ -343,7 +343,7 @@ t "ssh PATH: prints the bare ssh 'tmux -V' check" has "$out" "ssh $(id -un)@192.
 t "attach line is the last line of setup" bash -c 'printf "%s\n" "$1" | tail -1 | grep -qF "mosh --server=$2 $3@192.0.2.10 -- "' _ "$out" "$T/path/mosh-server" "$(id -un)"
 # the kit uses a bare `tmux` when it lives in /usr/bin or /bin (on sshd's default PATH, as on Linux), else the full path
 case $(dirname "$(command -v tmux)") in /usr/bin|/bin) want_tmux=tmux ;; *) want_tmux=$(command -v tmux) ;; esac
-t "attach line uses the full tmux path (bare tmux when it is in /usr/bin or /bin)" bash -c 'printf "%s\n" "$1" | tail -1 | grep -qF -- "-- $2 -L "' _ "$out" "$want_tmux"
+t "attach line uses the full tmux path (bare tmux when it is in /usr/bin or /bin)" bash -c 'printf "%s\n" "$1" | tail -1 | grep -qF -- "-- env COLORTERM=truecolor $2 -L "' _ "$out" "$want_tmux"
 fresh
 printf 'export PATH="%s:%s:$PATH"\n' "$T/path" "$(dirname "$(command -v tmux)")" > "$HOME/.zshenv"
 if command -v zsh >/dev/null 2>&1; then
