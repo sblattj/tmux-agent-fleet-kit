@@ -54,6 +54,16 @@ while True:
 '''
 
 
+def stub_python():
+    """The python the `claude` stub links to. A macOS framework build's bin/python3 re-execs
+    Resources/Python.app/Contents/MacOS/Python, and ps then shows that name, not the link's (#824); linking the
+    Python.app binary itself runs the same interpreter under the link's name."""
+    app = os.path.join(sys.base_prefix, "Resources", "Python.app", "Contents", "MacOS", "Python")
+    if sys.platform == "darwin" and os.access(app, os.X_OK):
+        return app
+    return shutil.which("python3")
+
+
 def wait_for(path, secs=60):
     due = time.monotonic() + secs
     while not path.exists():
@@ -68,7 +78,7 @@ class UnregisteredDesk(LivingBase):
         self.sock = self.env["FLEET_TMUX_SOCKET"]
         self.addCleanup(self.tm, "kill-server")  # -L names this test's own server (tm)
         (self.root / "bin").mkdir()
-        os.symlink(shutil.which("python3"), self.root / "bin" / "claude")
+        os.symlink(stub_python(), self.root / "bin" / "claude")
         (self.root / "runner.py").write_text(RUNNER)
         self.reqs = {}
         dead = subprocess.Popen(["true"])
@@ -78,8 +88,9 @@ class UnregisteredDesk(LivingBase):
                      "ROUTE": {"name": "ROUTE", "role": "route", "mode": "desk", "cli": "claude", "status": "live",
                                "pane": None}})
         self.desk_pane = self.start_pane("desk", tag="decide")
-        # The stub must show as `claude` in ps, as a real desk does. Linux ps shows the symlink's name; where it shows
-        # the interpreter instead (macOS framework python re-execs), the case can't be built here.
+        # The stub must show as `claude` in ps, as a real desk does. Linux ps shows the symlink's name. A macOS
+        # framework python's bin/python3 re-execs Python.app, so stub_python() links that binary itself; where ps
+        # still shows another name, the case can't be built here.
         comm = subprocess.run(["ps", "-o", "comm=", "-p", (self.root / "pane-desk" / "pid").read_text()],
                               stdout=subprocess.PIPE, text=True).stdout.strip()
         if os.path.basename(comm) != "claude":
