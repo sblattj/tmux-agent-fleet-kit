@@ -1237,7 +1237,9 @@ names the host.
 - Draft PRs (issue #786): `prSweep.reviewDrafts` (default `true`) is for a fleet that never reviews drafts. Set it
   `false` and a reviewer loop whose PR the host reports as a draft (GitHub, Bitbucket, GitLab, Azure DevOps) is not
   woken by a push to it: the loop's state is `waiting-on-them` (reason `draft-hold`), so the PR poller records the
-  new head without a wake, `fleet pr-loop sweep` prints `SKIP <key> waiting-on-them`, and `fleet pr-loop lane-state`,
+  new head without a wake, `fleet pr-loop sweep` prints `SKIP <key> draft` (issue #842; before, the sweep's own
+  GitHub read never asked for the draft flag, so it started or woke a lane the lane's own eval then held), and
+  `fleet pr-loop lane-state`,
   `fleet park` and `fleet tick` all agree the lane may park; no loop lane starts for a draft that asks for our
   review. The lane still wakes when the PR is marked ready (once,
   at that head), merged or closed, or when someone replies on one of our threads. Author loops are unchanged.

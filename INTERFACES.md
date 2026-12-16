@@ -3464,10 +3464,14 @@ On 0.x WATCH's sweep, on 1.0 the schedule's `pr-new` job (`lib/fleet_schedule.py
   head-keyed `review` fact from its wake facts, so a new head is saved in `checkpoints.json` with no event, and marks
   the record `draftHold`; on the first poll that is no longer a draft it raises the review wake once even when the
   lane's legacy fingerprint matches. Thread, task and close facts are unchanged. Untracked sweep snapshots carry
-  `pr.draft: true` only for a draft (no key otherwise, so their fingerprints are unchanged). `evaluate` gives a
+  `pr.draft: true` only for a draft (no key otherwise, so their fingerprints are unchanged); on GitHub the untracked
+  query and the search node select `isDraft`, and the search cache fingerprint adds `draft` only for a draft, so the
+  flip to ready re-reads the PR (#842). One predicate, `draft_hold(pr, role, review_drafts)`, decides the hold for
+  `evaluate`, the sweep and the poller; the sweep and the poller pass the `reviewDrafts` of the config they run with
+  (`--config`), `None` reads the box's watch.json. `evaluate` gives a
   reviewer on such a draft the note reason `draft-hold` in place of `new-commits`, `no-stamp`, `stale-stamp` and
   `vote-head-unknown`, so with no thread or task waiting its state is `waiting-on-them`: `fleet pr-loop sweep` prints
-  `SKIP <key> waiting-on-them`, and `lane-state` (the `fleet park` guard) and `fleet tick`'s `keep-pr-loop` both see
+  `SKIP <key> draft as=reviewer state=waiting-on-them next=...` (#842), and `lane-state` (the `fleet park` guard) and `fleet tick`'s `keep-pr-loop` both see
   a lane that may park; a draft review request with no loop yet is skipped, not started. A reply on one of our threads or an open task still makes it `waiting-on-us`.
 - WATCH babysits (#355), `prSweep.watchBabysits` (bool, default true; `fleet watch check` rejects any other type).
   On, the pass splits the fresh pending PRs with `split_pending`: a PR goes to a lane when it is heavy (author role

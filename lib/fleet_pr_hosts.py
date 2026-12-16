@@ -389,7 +389,7 @@ def github_auth_for_repo(cfg, repo, env=None):
     return github_token(h, env), (h.get("me") or h.get("account") or None)
 
 
-_PR_NODE = ("... on PullRequest{number updatedAt headRefOid repository{nameWithOwner} "
+_PR_NODE = ("... on PullRequest{number updatedAt headRefOid isDraft repository{nameWithOwner} "
             "commits(last:1){nodes{commit{statusCheckRollup{state} checks:statusCheckRollup{contexts(first:100){nodes{"
             "... on CheckRun{name status conclusion} ... on StatusContext{context state}}}}}}} "
             "reviewThreads(first:100){nodes{isResolved}}}")
@@ -417,6 +417,8 @@ def _pr_fingerprint(n, ids):
     ctx = ((((commits[-1] or {}).get("commit") or {}).get("checks") or {}).get("contexts") or {}).get(
         "nodes") if commits else None
     parts = [str(n.get("updatedAt")), str(n.get("headRefOid")), str(roll), res, ",".join(sorted(ids))]
+    if n.get("isDraft"):  # issue #842: the flip to ready re-reads the PR; a ready PR keeps its old fingerprint
+        parts.append("draft")
     if ctx:
         parts.append(",".join(sorted("%s=%s/%s" % (c.get("name") or c.get("context"), c.get("status") or "",
                                                    c.get("conclusion") or c.get("state") or "")
@@ -1503,7 +1505,7 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
                     cache_out[key] = host.cache[key]
                 s = prl.with_acks(s)  # issue #265: a thread the loop acked stays quiet in the sweep too
                 out["snaps"].append(s)
-                ev = prl.evaluate(s, None, regex)
+                ev = prl.evaluate(s, None, regex, review_drafts=(cfg or {}).get("reviewDrafts"))
                 ev["host"] = host.kind
                 out["evals"].append(ev)
             if isinstance(host, GithubHost) and host.want_tickets and host.tickets is not None:
