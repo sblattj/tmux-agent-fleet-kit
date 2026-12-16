@@ -534,6 +534,7 @@ test_privacy_short.sh	6.0
 test_approval_dialog.py	40.0
 test_opencode_goal_arm.sh	41.1
 test_tmux_ctrl_z.py	27.0
+test_tmux_rgb.py	25.0
 test_cost_mode_inbox_idle_park.py	14.5
 test_detach_others.sh	22.1
 test_tmux_keys.py	2.0

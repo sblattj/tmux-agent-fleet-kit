@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- 24-bit color for phone and tablet viewers on mosh (fixes #855). mosh-server runs the attach command with `TERM=xterm-256color` and no `COLORTERM`, so tmux sent those viewers the nearest of 256 colors for every 24-bit one. The attach command `fleet remote` prints (the line, `attach-line --blink`'s MOSH Command and the QR) now runs tmux under `env COLORTERM=truecolor`, which tmux 3.6 and later read as the `RGB` feature for that client; mosh-server execs the command without a shell, hence `env`. Through a scratch tmux 3.6b and local mosh 1.4.0 the outer terminal got 0 24-bit escapes with the old line and 66 with the new one. A Blink host saved before keeps its old MOSH Command: paste the new row. New opt-in roles.toml key `tmux_rgb` (`off` by default, `on`): `fleet desks up` appends `xterm-256color:RGB` to the fleet server's `terminal-features` once, on a fleet tmux server of its own only, for tmux older than 3.6 and attaches that don't use the printed line; `off` takes out only the kit's entry (marked `@fleet-rgb`), and an entry you set stays yours. New `lib/fleet_tmux_rgb.py apply|status` and `test/test_tmux_rgb.py` (a real tmux client attached as a mosh viewer: no RGB and no 24-bit escapes without either switch, RGB with the opt-in, RGB and 24-bit escapes through the exact printed attach command).
+
 ## v1.0.30 (2026-12-16)
 
 ### Added
