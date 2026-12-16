@@ -617,6 +617,125 @@ esac
         self.assertEqual(sorted(c["id"] for c in r["openCalls"]), ["Q10", "Q7", "Q8", "Q9"])
         self.assertEqual(tree(*roots), before)
 
+    # #838 ----------------------------------------------------------------------------------------------------------
+    def topic_conf(self):
+        src = self.t / "src"
+        jsonl(src / "topic.jsonl", [
+            {"at": iso(1), "who": "reviewer-h", "text": "the rollout dashboard looked fine on tuesday", "ref": "t-1"},
+            {"at": iso(20), "who": "reviewer-h", "text": "keep the canary step before every rollout to prod",
+             "ref": "t-2"},
+            {"at": iso(2), "who": "reviewer-i", "text": "rollout notes moved to the wiki", "ref": "t-3"},
+        ])
+        look = src / "topic-lookup.sh"
+        look.write_text("#!/bin/sh\necho \"{\\\"at\\\": \\\"%s\\\", \\\"text\\\": \\\"searched for $1\\\"}\"\n" % iso(30))
+        look.chmod(0o755)
+
+        def change(c):
+            c["sources"].append({"name": "topic-notes", "file": str(src / "topic.jsonl")})
+            c["areas"].append({"area": "rollouts", "match": ["rollout"], "people": [
+                "reviewer-h", "reviewer-i", {"name": "reviewer-j", "lookup": [str(look), "{query}"]}]})
+        return self.with_conf(change)
+
+    def test_838_plain_report_says_newest_not_views(self):
+        restore = self.topic_conf()
+        try:
+            text = self.reground()
+        finally:
+            restore()
+        heads = [ln for ln in text.splitlines() if ln and not ln.startswith(" ")]
+        self.assertTrue(any(ln.startswith("NEWEST") for ln in heads), heads)
+        self.assertFalse(any(ln.startswith("VIEWS") for ln in heads), "the newest area item is not a view")
+        self.assertIn("not a view", [ln for ln in heads if ln.startswith("NEWEST")][0])
+
+    def test_838_topic_quotes_only_an_item_on_the_question(self):
+        restore = self.topic_conf()
+        try:
+            p = self.run_fleet("reground", "--topic", "canary step", "--json")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            r = json.loads(p.stdout)
+            text = self.reground("--topic", "canary step")
+        finally:
+            restore()
+        self.assertEqual(r["topic"], "canary step")
+        v = {(x["area"], x["who"]): x for x in r["views"]}
+        h = v[("rollouts", "reviewer-h")]
+        self.assertEqual(h["quote"], "keep the canary step before every rollout to prod",
+                         "the older item on the question, not the newest area item")
+        self.assertEqual(sorted(h["matched"]), ["canary", "step"])
+        self.assertEqual(v[("rollouts", "reviewer-i")]["status"], "no view found",
+                         "an owner whose items are off the question gets no view, never their newest item")
+        self.assertIsNone(v[("rollouts", "reviewer-i")]["quote"])
+        self.assertIn("searched for canary step", v[("rollouts", "reviewer-j")]["quote"] or "",
+                      "a lookup's {query} is the topic")
+        self.assertIn('VIEWS ON "canary step"', text)
+        self.assertNotIn("rollout notes moved", text)
+        self.assertNotIn("dashboard looked fine", text)
+
+    def test_838_skill_step_5_searches_by_topic(self):
+        skill = (Path(FLEET).resolve().parent.parent / "skills" / SKILL / "SKILL.md").read_text()
+        self.assertIn("--topic", skill)
+        self.assertIn("**NEWEST**", skill)
+        self.assertNotIn("**VIEWS**", skill)
+
+    # #839 ----------------------------------------------------------------------------------------------------------
+    def test_839_check_quote_takes_a_clipped_quote(self):
+        long_text = "keep the retry budget at three " + " ".join("word%d" % i for i in range(80))
+        jsonl(self.t / "src" / "long.jsonl", [{"at": iso(1), "who": "reviewer-k", "text": long_text, "ref": "l-1"}])
+
+        def change(c):
+            c["sources"].append({"name": "long-file", "file": str(self.t / "src" / "long.jsonl")})
+            c["areas"].append({"area": "retries", "match": ["retry"], "people": ["reviewer-k"]})
+        restore = self.with_conf(change)
+        try:
+            q = {(x["area"], x["who"]): x for x in self.report()["views"]}[("retries", "reviewer-k")]["quote"]
+            self.assertTrue(q.endswith("...") and len(long_text) > 300, "the report clipped it")
+            p = self.run_fleet("reground", "check-quote", "long-file", q)
+            self.assertEqual(p.returncode, 0, "a quote copied from the report must re-match: " + p.stdout)
+            self.assertIn("FOUND long-file", p.stdout)
+            p = self.run_fleet("reground", "check-quote", "long-file", long_text[:120] + "\u2026")
+            self.assertEqual(p.returncode, 0, "a U+2026 ellipsis is clipped too: " + p.stdout)
+            p = self.run_fleet("reground", "check-quote", "long-file", "keep the retry budget at nine...")
+            self.assertEqual(p.returncode, 1, "the kept part must still be in the source")
+            p = self.run_fleet("reground", "check-quote", "long-file", "...")
+            self.assertEqual(p.returncode, 1, "a bare ellipsis never matches")
+        finally:
+            restore()
+
+    # #840 ----------------------------------------------------------------------------------------------------------
+    def test_840_unknown_keys_warn_with_the_known_ones(self):
+        def change(c):
+            c["people"] = ["reviewer-a"]
+            c["sources"][0]["timeoutSeconds"] = 60
+            c["areas"][0]["owners"] = ["x"]
+            c["areas"][1]["people"] = [{"name": "reviewer-d", "timeouts": 5}]
+            c["builtins"] = {"chats": {"cmd": ["x"]}, "git": {"repo": ["/x"]}}
+        restore = self.with_conf(change)
+        try:
+            r = self.report()
+            text = self.reground()
+            listing = self.reground("sources")
+        finally:
+            restore()
+        probs = r["config"]["problems"]
+        for key, known in (("people", "areas"), ("timeoutSeconds", "timeout"), ("owners", "people"),
+                           ("timeouts", "spellings"), ("chats", "chat"), ("repo", "repos")):
+            hit = [x for x in probs if "'%s'" % key in x]
+            self.assertTrue(hit, "no warning for %s: %s" % (key, probs))
+            self.assertIn(known, hit[0], "the warning names the known keys")
+            self.assertIn("'%s'" % key, text)
+            self.assertIn("'%s'" % key, listing, "fleet reground sources shows the warnings too")
+
+    def test_840_block_with_only_unknown_keys_is_not_called_missing(self):
+        add = self.t / "config" / "skills" / (SKILL + ".local.md")
+        keep = add.read_text()
+        try:
+            add.write_text("```reground\n{\"people\": [\"reviewer-a\"]}\n```\n")
+            text = self.reground()
+        finally:
+            add.write_text(keep)
+        self.assertNotIn("no reground block", text)
+        self.assertIn("'people'", text)
+
 
 if __name__ == "__main__":
     unittest.main()
