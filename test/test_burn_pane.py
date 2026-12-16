@@ -156,7 +156,8 @@ class Base(unittest.TestCase):
                   "FLEET_ROLES_FILE": os.path.join(self.dir, "roles.toml"),
                   "FLEET_TMUX_SOCKET": "burn-pane-test-%d" % os.getpid(), "FLEET_BURN_NOW": iso(NOW), "TZ": "UTC",
                   "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8",
-                  "FLEET_INFO_ACH": ""})  # issue #659: the pieces never run a host ach
+                  "FLEET_INFO_ACH": "",  # issue #659: the pieces never run a host ach
+                  "FLEET_INFO_PIECES_OFF": "oneglance"})  # #856: these drive the five views, so dev mode
         e.update(kw)
         return e
 

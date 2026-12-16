@@ -85,7 +85,8 @@ class Live(unittest.TestCase):
         env.update(FLEET_STATE=T + "/state", FLEET_CONFIG_DIR=T + "/config", HOME=T + "/home",
                    FLEET_CLAUDE_HOME=T + "/claude", CODEX_HOME=T + "/codex", FLEET_TMUX_SOCKET=cls.sock,
                    FLEET_TMUX_SESSION=SESSION, FLEET_CDP_URL="http://127.0.0.1:1", FLEET_SIDE_WATCH_SPAWN="0",
-                   FLEET_INFO_ACH="", FLEET_BURN_NOW="2026-12-13T12:00:00Z", FLEET_ROLES_FILE=T + "/config/roles.toml")
+                   FLEET_INFO_ACH="", FLEET_BURN_NOW="2026-12-13T12:00:00Z", FLEET_ROLES_FILE=T + "/config/roles.toml",
+                   FLEET_INFO_PIECES_OFF="oneglance")
         for d in ("state", "config", "home", "claude/projects", "codex"):
             os.makedirs(os.path.join(T, d), exist_ok=True)
         with open(T + "/config/roles.toml", "w") as f:

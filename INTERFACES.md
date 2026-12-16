@@ -2565,6 +2565,30 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `$FLEET_INFO_PIECES_OFF` (comma list). `$FLEET_INFO_ACH` names the `ach` binary for `quota` (empty: off).
 - `deska_info_pane` and `deska_burn_pane` are one setting: either key sets both, `deska_info_pane` wins. deskA's default
   command is `fleet info-pane --watch 30` (`FLEET_BURN_PANE_COMMAND` still replaces it).
+- Simple mode (#856, `lib/fleet_info_glance.py`): `UI.new_state()` sets `st["mode"]` to `simple` when frame piece
+  `oneglance` is on (the default), else `dev`. In simple mode `UI.screen` draws `fleet_info_glance.screen` (focusbar
+  first, exactly `rows` lines, each at most `width` cells) and `UI.apply` sends keys to `fleet_info_glance.key`; in
+  dev mode `fleet_info_glance.dev_back` turns `d` (`D` only in the calls view, and never while a prompt or an
+  outbox `:` line is open) back to simple. `info()` calls `collect(m, now)`, which sets `m["glance"]` to
+  `{needs: {calls, drafts, signins, oldest}, done: [lanes], signin: dict|None, cost: cache|None,
+  yes: {"7d"|"24h": {rows: [{id, title, answer, at, so, rest, h24, lanes: [{name, so, rest, done}]}], source:
+  "launcher"|"guess", desks24, other24}}}`; a raise sets `{"error": ...}` and the pane keeps drawing.
+- Screens: `tokens` when `st["tokens"]` is `7d` or `24h` (key `t` cycles 7d, 24h, off; `esc` closes), `signin` when
+  `glance.signin` is set, else `glance`. Each list folds to whole groups and a `+N more` line so the totals show.
+- Tokens by yes: the link is `fleet_lane_decisions.lanes_by_decision()` (#854) when importable (`source:
+  "launcher"`), else a `-q(\d{2,})$` lane name suffix, else the first `Qn` in the lane's task or goal (`"guess"`, named
+  on screen). A yes's title is its question from `decisions.jsonl` (read again only when the file changes), else the
+  answer's words from `decisions-log.jsonl`. Out tokens only.
+- Sign-in takeover: `fleet_signin_view.takeover(now)` (#858, `now` an aware UTC datetime) and
+  `lines(state, width, rows, color, frame=None, gfx="text", picture=False)`; `l` goes to its `keys()`. Without the
+  module, or when `takeover` raises, a stand-in reads `fleet_auth.read_slot()` and the auth log: none for a slot
+  older than `slot_secs()` or one with an `ended` row; the match is the last `number-shown` row's. `UI.idle` reads
+  it again each idle tick and redraws when it changes.
+- Cost line: `$FLEET_INFO_COST_CMD` (empty: off) else `bin/fleet cost doctor --json --since 24h`, run detached at
+  most every 900s (`COST_EVERY`) under a lock holding its pid and start time (a run older than 180s is dead), into
+  `$FLEET_STATE/info-pane/cost-doctor.json` as `{ranAt, ok, why}`. Exit 0 or 1 (findings) is JSON, exit 2 is
+  `why: "absent"` and draws no line. The line: total tokens over every seat, the rebuild share (cache rewrite
+  tokens over cache write), the top three seats, folding to one and then none to fit, and the finding count.
 
 ### fleet burn-pane (lib/fleet_burn_pane.py, issue #644)
 

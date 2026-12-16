@@ -58,6 +58,7 @@ PIECES = {  # id -> (scope, label, one line on what it shows); order is the orde
 }
 # The frame's own pieces (structure A, Q975; every one kept in Q974), each a switch in info_pieces_off like the above.
 FRAME = {
+    "oneglance": ("simple", "open on the simple mode's one-glance view (d: dev mode, the five views); off: dev mode"),
     "focusbar": ("header", "the top row: a black on yellow FOCUSED bar while the pane has focus, blank otherwise"),
     "header1": ("header", "header line 1: fleet 1h and 24h out, WEEK left per account, clock"),
     "header2": ("header", "header line 2: badges for calls, outbox, waits, desks busy"),
