@@ -157,6 +157,10 @@
 #   fleet who-opened <pr-url | owner/repo#N> [--json] which lane session opened (or linked) that PR: lane, session id and
 #                                                       transcript path, from the private ledger $FLEET_STATE/pr-ledger.jsonl
 #                                                       (never pushed; lib/fleet_pr_ledger.py, issue #213)
+#   fleet lane-decisions lanes Qn [--json] | map [--json] | ls | backfill [--apply] [--json]
+#                                                       which lanes a decision-desk call authorized (roster decisionIds,
+#                                                       issue #854); backfill fills rows whose goal file names a Qn: a dry
+#                                                       run by default, --apply (ROUTE or the human) writes them
 #   fleet pr-grant grant|stop|status|log|run ...        revocable GitHub PR grants and action receipts
 #   fleet pr-lanes on|adopt|off|status|brief|check|dedicate|return|note|settle|posted|sync   one shared PR lane or a lane per PR, one owner each (#496)
 #   fleet pr-ledger backfill|record|ls|path ...         the PR ledger: backfill reads Claude Code's pr-link transcript records
@@ -216,6 +220,10 @@
 #                                 issue or PR URL) is refused without it, dry runs too, unless the goal JSON has bundleReason;
 #                                 relaunches are not checked. Items and reason go to the roster and
 #                                 $FLEET_STATE/routing-log.jsonl with the goal's complexity and parent (issue #152)
+#   --decision Qn[,Qn]            the decision-desk call(s) that authorized this lane (repeatable; "123" means Q123). Without it
+#                                 the ids come from the goal JSON's authorizedBy, a `TASK ... by human:Qn` line in the launch
+#                                 text, else the Qn refs in the goal statement and parent. They go to the roster (decisionIds,
+#                                 decisionSource) and routing-log.jsonl; fleet ls shows decisions=Qn (issue #854)
 #   --cost-tag T                  FLEET_COST_TAG and OTEL fleet.cost_tag (else a goal-mode worker's goal costTag, else roles.toml cost_tag);
 #                                 only the lane's own: an inherited FLEET_COST_TAG or fleet.cost_tag is dropped, never doubled
 #   --dir D                       working dir (default $FLEET_DIR, else $PWD)
@@ -426,6 +434,10 @@ long_text_try() { # file short-prompt command -> script lines that set $fleet_pr
 record_items() { # name items-json: issue #152, the items and bundle reason in the roster and the routing log, over stdin (#498)
   roster_update --arg n "$1" --slurpfile i /dev/stdin '.[$n] = ((.[$n] // {}) + ($i[0] | {items, bundleReason}))' <<< "$2"
   python3 "$ROOT/lib/fleet_items.py" log "$1" - <<< "$2" || echo "WARN could not append $1 to the routing log" >&2
+}
+
+record_decisions() { # name decisions-json: issue #854, the authorizing call ids in the roster and the routing log
+  python3 "$ROOT/lib/fleet_lane_decisions.py" record "$1" - <<< "$2" || echo "WARN could not record $1's decision ids" >&2
 }
 
 # poll "<shell command>" seconds [step] : run the command every step seconds (default 0.2) until it succeeds or
@@ -862,6 +874,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
     --arg kept "$kept" --arg blocked "$blocked" \
     '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:null,transport:"acp",session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,effort:(if $effort=="" then null else $effort end),effortSource:$esrc,idleParked:false,pid:$pid,wrapperPid:$wpid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)} + $clirec')"
   [ -z "$itemsjson" ] || record_items "$name" "$itemsjson"
+  [ -z "$decisionsjson" ] || record_decisions "$name" "$decisionsjson"
   # issue #801: before any proof below, which reads the v2 API by it (the tmux path merges it after its own start)
   [ "$cli" != opencode ] || roster_merge "$name" "$(jq -nc --arg g "${ocgen:-}" '{opencodeApi:(if $g=="v2" then $g else null end)}')"
   local kh kgoal=
@@ -1054,7 +1067,7 @@ cmd_launch() {
   local original_argv=("$@")
   local cli= needs= model= effort= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
   local clisrcflag= clireason=
-  local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 rpin= transport= reuse_settings=0
+  local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 decisionflag= decisionset=0 rpin= transport= reuse_settings=0
   while [ $# -gt 0 ]; do
     case $1 in
       --cli) [ $# -ge 2 ] && [ -n "$2" ] || die "--cli needs a value"; cli=$2; shift 2 ;;
@@ -1073,6 +1086,7 @@ cmd_launch() {
       --env) [ $# -ge 2 ] || usage; envs+=("$2"); shift 2 ;;
       --cost-tag) [ $# -ge 2 ] || usage; costtag=$2; shift 2 ;;
       --bundle-reason) [ $# -ge 2 ] || usage; bundlereason=$2; bundleset=1; shift 2 ;;
+      --decision) [ $# -ge 2 ] || usage; decisionflag=${decisionflag:+$decisionflag,}$2; decisionset=1; shift 2 ;;  # issue #854
       --mcp) [ $# -ge 2 ] || usage; mcpadd=${mcpadd:+$mcpadd,}$2; mcpset=1; shift 2 ;;
       --mcp-only) [ $# -ge 2 ] || usage; mcponly=$2; mcpset=1; shift 2 ;;
       --no-mcp) mcponly=none; mcpset=1; shift ;;
@@ -1374,6 +1388,24 @@ cmd_launch() {
     case ${itf[0]} in --text|--condition) rm -f "${itf[1]}" ;; esac
     items=$(sed -n 's/^FAIL //p' "$ierr" | head -1); rm -f "$ierr"
     [ "$irc" = 0 ] || die "${items:-bundle check failed (exit $irc)}"
+  fi
+  # issue #854: the decision-desk call ids that authorized this lane (--decision, the goal's authorizedBy, a TASK
+  # ... by human:Qn line, else the Qn refs in the goal statement and parent). A relaunch keeps the row's ids unless
+  # --decision names new ones.
+  local decisionsjson=
+  if [ "$decisionset" = 1 ] || { [ "$relaunch" = 0 ] && { [ "$mode" = goal ] || [ "$mode" = prompt ]; }; }; then
+    local dargs=() dtf= drc=0 derr
+    derr=$(mktemp "${TMPDIR:-/tmp}/fleet-decisions-err.XXXXXX")
+    if [ "$mode" = goal ] || [ "$mode" = prompt ]; then
+      dtf=$(mktemp "${TMPDIR:-/tmp}/fleet-decisions.XXXXXX"); printf '%s' "$text" > "$dtf"
+      if [ "$mode" = goal ]; then dargs=(--condition "$dtf"); else dargs=(--text "$dtf"); fi
+    fi
+    [ -z "$gpath" ] || dargs+=(--goal "$gpath")
+    decisionsjson=$(python3 "$ROOT/lib/fleet_lane_decisions.py" assess ${dargs[@]+"${dargs[@]}"} ${decisionflag:+--decision "$decisionflag"} 2>"$derr") || drc=$?
+    [ -z "$dtf" ] || rm -f "$dtf"
+    if [ "$drc" != 0 ]; then local dmsg; dmsg=$(sed -n 's/^FAIL //p' "$derr" | head -1); rm -f "$derr"; die "${dmsg:-decision id check failed (exit $drc)}"; fi
+    rm -f "$derr"
+    [ "$(jq -r '.decisionIds | length' <<< "$decisionsjson" 2>/dev/null)" != 0 ] || decisionsjson=
   fi
   # Keep recorded effort even when unset. Keep the model unless cost mode owns the Claude default.
   local mrow= msrc= mrc=0 modelsrc=kit effortsrc=kit saved=0 erow= saved_model= saved_model_source= saved_effort_source= cost_model=
@@ -2216,6 +2248,7 @@ EOF
   [ "$transport" != acp ] || tmcmd="(no pane) fleet_acp_host.py spawn $name $q_sh: bash runs it detached, the ACP host serves $STATE/acp/$name.sock"
   if [ "$dry" = 1 ]; then
     printf '## cli %s source=%s%s\n' "$cli" "$clirecsrc" "${clireason:+ reason=$clireason}"  # issue #754
+    [ -z "$decisionsjson" ] || jq -r '"## decisions \(.decisionIds | join(",")) source=\(.decisionSource)"' <<< "$decisionsjson"  # issue #854
     printf '## script %s\n%s\n' "$sh" "$body"
     [ "$transport" != acp ] || printf '## acp config %s\n%s\n' "$STATE/acp/$name.config.json" "$acpcfg"
     if [ -n "$text" ]; then printf '## prompt %s (%s chars)\n%s\n' "$txt" "${#text}" "$text"; fi
@@ -2306,6 +2339,7 @@ EOF
     --arg msrc "$modelsrc" --arg gfile "$gpath" --argjson since "$t0ms" \
     '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,sidSince:(if $cli=="opencode" and $sid=="" then $since else null end),pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,effort:(if $effort=="" then null else $effort end),effortSource:$esrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)} + $clirec')"
   [ -z "$itemsjson" ] || record_items "$name" "$itemsjson"
+  [ -z "$decisionsjson" ] || record_decisions "$name" "$decisionsjson"
   # issue #571: lifecycle, reopen and move find a tmux kiro lane's sessions through its overlay home
   [ "$cli" != kiro ] || [ -z "${KIRO_HOME:-}" ] || roster_merge "$name" "$(jq -nc --arg h "$KIRO_HOME" '{kiroHome:$h}')"
   # issue #389: which HTTP API the lane's server speaks (null: v1), for goal state, wakes, handoff and the compaction count
@@ -3216,6 +3250,8 @@ cmd_ls() {
   lanes=$(lanes_alive)  # one tmux call: the lanes whose recorded pane is still theirs
   # issue #152: items=N bundle="<reason>" (or BUNDLED-NO-REASON) for a lane whose goal names 2+ issue/PR refs
   itags=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_items.py" ls 2>/dev/null || true)
+  # issue #854: decisions=Q1,Q2, the decision-desk calls that authorized the lane
+  local dtags; dtags=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_lane_decisions.py" ls 2>/dev/null || true)
   # mesh=yes: the lane has the fleet MCP (peer_inbox); no: it reads $FLEET_STATE/inbox/<name>.jsonl by hand
   meshes=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_mesh.py" mesh 2>/dev/null || true)
   # side runs (issue #17): "<parent>\t  -> S1 ..." per running run, printed under the parent's line
@@ -3224,7 +3260,7 @@ cmd_ls() {
   for n in $(printf '%s\n' "$rows" | awk -F '\037' '$5 == "acp" {print $1}'); do
     if FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" alive "$n"; then acp_alive="$acp_alive$n"$'\n'; fi
   done
-  [ -z "$rows" ] || printf '%s\n' "$rows" | LS_LANES=$lanes LS_ACP=$acp_alive LS_MESH=$meshes LS_ITAGS=$itags LS_SIDES=$sides LS_WCLI=$wcli \
+  [ -z "$rows" ] || printf '%s\n' "$rows" | LS_LANES=$lanes LS_ACP=$acp_alive LS_MESH=$meshes LS_ITAGS=$itags LS_DTAGS=$dtags LS_SIDES=$sides LS_WCLI=$wcli \
     awk -F '\037' '
     BEGIN {
       n = split(ENVIRON["LS_LANES"], a, "\n"); for (i = 1; i <= n; i++) live[a[i]] = 1
@@ -3233,6 +3269,8 @@ cmd_ls() {
       for (i = 1; i <= n; i++) { split(a[i], w, " "); if (w[1] != "" && !(w[1] in mesh)) mesh[w[1]] = w[2] }
       n = split(ENVIRON["LS_ITAGS"], a, "\n")
       for (i = 1; i <= n; i++) { split(a[i], w, "\t"); if (w[1] != "" && !(w[1] in itag)) itag[w[1]] = w[2] }
+      n = split(ENVIRON["LS_DTAGS"], a, "\n")
+      for (i = 1; i <= n; i++) { split(a[i], w, "\t"); if (w[1] != "" && !(w[1] in dtag)) dtag[w[1]] = w[2] }
       n = split(ENVIRON["LS_SIDES"], a, "\n")  # every match, in order, under its parent
       for (i = 1; i <= n; i++) { split(a[i], w, "\t"); if (w[1] != "") side[w[1]] = side[w[1]] w[2] "\n" }
     }
@@ -3243,6 +3281,7 @@ cmd_ls() {
       if (pane == "") pane = "-"
       m = (name in mesh) ? mesh[name] : ""; if (m == "") m = "?"
       t = (name in itag) ? itag[name] : ""
+      if (name in dtag) t = (t != "" ? t " " : "") dtag[name]
       d = ""
       if (ENVIRON["LS_WCLI"] != "" && ($7 == "worker" || $7 == "") && $3 != "desk" && $2 != ENVIRON["LS_WCLI"]) {
         d = " cli-default=" ENVIRON["LS_WCLI"] " source=" ($8 != "" ? $8 : "unknown")
@@ -3618,6 +3657,9 @@ case $sub in
     if [ "${1:-}" = ingest ]; then shift; exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_calendar_ingest.py" "$@"; fi  # issue #651: CAL-EVENT relay files into a Google sub-calendar per fleet
     exec python3 "$ROOT/lib/fleet_calendar_write.py" "$@" ;;  # issue #650: calendar add|list, the write path (the read path is fleet inbox calendar)
   inbox) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_inbox.py" "$@" ;;  # INBOX sources (issue #346): poll|path, read-only toward mail and chat
+  lane-decisions) # issue #854: lanes|map|ls read-only, any role; backfill --apply writes the roster: ROUTE or the human
+    if [ "${1:-}" = backfill ]; then for a in "$@"; do [ "$a" != --apply ] || role_guard "lane-decisions backfill --apply"; done; fi
+    exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_lane_decisions.py" "$@" ;;
   who-opened) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" who-opened "$@" ;;  # issue #213: PR -> lane session, read-only
   pr-grant) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_grant.py" "$@" ;;
   saved-work) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_migration_save.py" "$@" ;;

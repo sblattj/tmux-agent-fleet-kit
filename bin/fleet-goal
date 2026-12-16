@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # fleet-goal: create, validate and turn a living goal file into a /goal condition.
 #   fleet-goal new <goal.json> --goal "<text>" [--report-to NAME] [--complexity N] [--parent REF] [--bundle-reason R]
+#                                    [--decision Qn[,Qn]]
 #   fleet-goal condition <goal.json> [--report-to NAME] [--turns N]
 #   fleet-goal check <goal.json>        first line "OK" or "FAIL <path>: <why>"; exit 0/1
 #   fleet-goal wait <goal.json>         "GOAL WAIT: <call ids>" (exit 0) when only open calls remain, else
@@ -27,6 +28,9 @@
 # Optional bundleReason: why one lane works several issue/PR refs (shared files or a fixed order); the launcher refuses
 # a worker goal naming 2+ refs without it or --bundle-reason (#152). `new` takes --complexity N, --parent REF and
 # --bundle-reason R so a lane without an editor (ROUTE) can set them.
+# Optional authorizedBy: the decision-desk call ids (["Q123"]) that authorized the lane; the launcher records them in
+# the roster (decisionIds) so the info pane can map a call to its lanes (#854). Not `decisions`: that list holds the
+# lane's own answered calls. `new` takes --decision Qn[,Qn] (repeatable; "123" means Q123).
 # Needs python3 (stdlib only). Portable to bash 3.2 and 5.
 set -eu
 
@@ -169,6 +173,10 @@ def _validate(path):
     for k in ('parent', 'bundleReason'):
         if k in d and (not isinstance(d[k], str) or not d[k].strip()):
             return '%s: must be a non-empty string' % k
+    ab = d.get('authorizedBy')
+    if 'authorizedBy' in d and (not isinstance(ab, list) or not ab
+                                or not all(isinstance(x, str) and re.match(r'^Q[0-9]+$', x) for x in ab)):
+        return 'authorizedBy: must be a non-empty list of decision call ids like "Q123"'
     gates = d.get('gates', {})
     if not isinstance(gates, (dict, list)):
         return 'gates: must be an object (or a list of {id})'
@@ -203,10 +211,35 @@ def gate_ids(d):
 def cmd_new(args):
     if not args:
         die('usage: fleet-goal new <goal.json> --goal "<text>" [--report-to NAME] [--complexity N] [--parent REF]'
-            ' [--bundle-reason R]')
+            ' [--bundle-reason R] [--decision Qn[,Qn]]')
     path, rest = args[0], args[1:]
+    decs, kept, i = [], [], 0
+    while i < len(rest):  # --decision repeats, so it is taken out before parse_flags
+        if rest[i] == '--decision':
+            if i + 1 >= len(rest):
+                die('--decision needs call ids like Q123')
+            decs.append(rest[i + 1])
+            i += 2
+        else:
+            kept.append(rest[i])
+            i += 1
+    rest = kept
     fl = parse_flags(rest, ('--goal', '--report-to', '--complexity', '--parent', '--bundle-reason'))
     extra = {}
+    if decs:
+        ids = []
+        for part in re.split(r'[,\s]+', ','.join(decs).strip()):
+            if not part:
+                continue
+            m = re.match(r'^Q?([0-9]+)$', part)
+            if not m:
+                die('--decision takes call ids like Q123 (comma list), not %r' % part)
+            q = 'Q%d' % int(m.group(1))
+            if q not in ids:
+                ids.append(q)
+        if not ids:
+            die('--decision needs call ids like Q123')
+        extra['authorizedBy'] = ids
     if '--complexity' in fl:
         if not re.match(r'^(10|[1-9])$', fl['--complexity']):
             die('--complexity must be a whole number from 1 to 10')
