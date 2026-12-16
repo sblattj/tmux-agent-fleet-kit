@@ -921,7 +921,7 @@ def cmd_switches(a):
                                                x["way"], x["reason"]))
     for x in out:
         if x.get("stage"):
-            print("%-9s stage %s: %s" % (x["app"], x["stage"]["surface"], x["stage"]["why"]))
+            print("stage     %s next in %s: %s" % (x["app"], x["stage"]["surface"], x["stage"]["why"]))
     if ver["status"] == "old":
         print("whosaid   not ready: %s: %s" % (ver["reason"], wv.fix(ver)))
     elif ver["status"] in ("unknown", "absent"):

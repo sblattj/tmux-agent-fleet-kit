@@ -298,6 +298,7 @@ test_outbox_review_second.sh	72.2
 test_outbox_role_trust.sh	30.5
 test_outbox_send.sh	18.0
 test_outbox_mention_stage.sh	14.0
+test_outbox_stage_app_first.py	32.0
 test_outbox_stage_tab.sh	20.0
 test_outbox_send_adapter_error_text.py	10.4
 test_outbox_thread_no_automerge.py	3.0
