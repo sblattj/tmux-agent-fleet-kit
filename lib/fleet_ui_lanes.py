@@ -297,6 +297,8 @@ def lanes(ctx):
             activity = "waiting" if name in waiting else "unknown"
         elif name in waiting:
             activity = "waiting"
+        elif not pane:  # issue #836: a desk adopted by pid has no pane to read
+            activity = "unknown"
         else:
             text = _tmux(ctx, "capture-pane", "-p", "-t", pane)
             activity = "unknown" if text is None else ("working" if busy(text) else "idle")

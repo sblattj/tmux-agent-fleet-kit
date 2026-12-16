@@ -1143,6 +1143,11 @@ def wake(frm, to, text, entry):
             return "opencode prompt_async", False, str(e)
     if cli in ("claude", "kiro", "agy"):  # kiro, agy: typed text + a separate Enter starts a turn on an idle lane (PROVEN)
         pane = entry.get("pane")
+        if not pane and paneless_live(entry):
+            # issue #836: a desk adopted by pid (a background job) has no pane to type into; the line waits in its
+            # inbox for its next peer_inbox, and a Claude lane's send rides SendMessage (native_route) instead
+            return "inbox only", True, "%s runs with no pane (pid %s, adopted by pid): nothing typed; it reads the line " \
+                "at its next peer_inbox, and a Claude sender's SendMessage wakes it" % (to, entry.get("pid"))
         if not pane:
             return "tmux send-keys", False, "roster entry lacks pane"
         doorbell = typed_doorbell(entry)  # issue #663: a no-type agy or kiro desk gets the guarded typed pointer
@@ -1682,7 +1687,10 @@ def stopped(entry, name=None):
     if entry.get("transport") == "acp":  # issue #291: no pane; stopped means the host's socket no longer answers
         return bool(entry.get("name")) and not acp_alive(entry["name"])
     if not entry.get("pane"):
-        return False
+        # issue #836: a desk adopted by pid (a background job) is stopped once its process is gone (or a new one took
+        # the pid); while ps can't tell, it is not reopened on a guess
+        po = pane_owner()
+        return po.paneless_adopted(entry) and po.paneless_state(entry) == po.GONE
     po = pane_owner()
     snap = po.snapshot()
     return bool(snap) and po.state(name or entry.get("name"), entry["pane"], snap) not in po.ALIVE
@@ -3070,6 +3078,8 @@ def live_despite_status(to, entry):
     if entry.get("transport") == "acp":
         return acp_alive(to)
     pane = entry.get("pane")
+    if not pane and pane_owner().paneless_adopted(entry):  # issue #836: its process is the lane, there is no pane
+        return pane_owner().paneless_state(entry) == pane_owner().PANELESS
     if not_own_pane(to, entry):
         return False
     pid = entry.get("pid")
@@ -4718,7 +4728,14 @@ def native_route(frm, to, entry, roster):
         return False
     if (roster.get(frm) or {}).get("cli") != "claude" or not entry or entry.get("cli") != "claude":
         return False
-    return entry.get("status") not in ("parked", "done") and bool(entry.get("pane"))
+    # issue #836: a desk adopted by pid has no pane, and its own process takes Claude Code's cross-session message
+    return entry.get("status") not in ("parked", "done") and (bool(entry.get("pane")) or paneless_live(entry))
+
+
+def paneless_live(entry):
+    """Issue #836: the row is a desk adopted by pid (no pane) whose process still runs (lib/fleet_pane_owner.py)."""
+    po = pane_owner()
+    return po.paneless_adopted(entry) and po.paneless_state(entry) == po.PANELESS
 
 
 # ---------------------------------------------------------------- mirror (native SendMessage -> mesh)

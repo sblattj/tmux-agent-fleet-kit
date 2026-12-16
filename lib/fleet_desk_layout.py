@@ -822,6 +822,11 @@ def place(target, window, index):
 def plan_restore(target):
     desks = live_desks()
     if not {"ROUTE", "DECIDE"} <= desks.keys():
+        decide = owner._roster().get("DECIDE")
+        if "DECIDE" not in desks and owner.paneless_state(decide) == owner.PANELESS:
+            # issue #836: a DECIDE adopted by pid (a background job) is up but has no pane for the layout to place
+            raise ValueError("DECIDE runs with no pane (pid %s, adopted by pid): the layout has no DECIDE pane to "
+                             "restore around; the layout is left as is" % decide.get("pid"))
         raise ValueError("cannot verify ROUTE and DECIDE panes; retry disable when both are readable")
     # Journal rollback only after checking conflicts, in the same guarded
     # command list as the pane moves. A rejected batch changes nothing.

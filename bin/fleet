@@ -1624,6 +1624,9 @@ cmd_launch() {
   if [ "$dry" = 0 ]; then
     local oldpane
     oldpane=$(roster_get "$name" pane)
+    if [ -z "$oldpane" ] && lane_paneless "$name"; then  # issue #836: a desk adopted by pid (a background job)
+      die "a lane named $name is already live (no pane: pid $(roster_get "$name" pid), adopted with fleet desks adopt --pid); end it where it was started, or pick another name"
+    fi
     if lane_alive "$name" "$oldpane"; then die "a lane named $name is already live (pane $oldpane); fleet stop $name first, or pick another name"; fi
     if FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" alive "$name"; then die "a lane named $name is already live (ACP host, $STATE/acp/$name.sock); fleet stop $name first, or pick another name"; fi
     if [ "$cli" = claude ] && [ "$noproof" = 0 ]; then
@@ -3295,6 +3298,9 @@ cmd_stop() {
   lock_lane_command "$name" "$SELF" stop "${original_argv[@]}"
   if [ "$(roster_get "$name" transport)" = acp ]; then acp_stop "$name" "$keep"; return; fi
   pane=$(roster_get "$name" pane)
+  if [ -z "$pane" ] && lane_paneless "$name"; then  # issue #836
+    die "$name runs with no pane (pid $(roster_get "$name" pid), adopted with fleet desks adopt --pid): the kit has no pane to close, so nothing was stopped; end it where it was started"
+  fi
   [ -n "$pane" ] || die "no lane named $name in the roster"
   pane_state=$(lane_pane_state "$name" "$pane")
   case $pane_state in  # issue #388: before any side effect

@@ -738,16 +738,24 @@ def _live_lanes(table):
                 # issue #824: `fleet desks adopt` registered this pid; it must still run in the pane adopted with it
                 desk_pids[pid] = e["pane"]
                 adopted.add(pid)
-            elif who[1] in ("decide", "outbox") and adoption.adoption_ok(e, pid, table) and e.get("pane") is None \
-                    and e["adopted"].get("paneless") is True and e["adopted"].get("pane") is None \
-                    and _no_tmux_above(pid, table):
+            elif who[1] in ("decide", "outbox") and e.get("pane") is None and adoption.adoption_ok(e, pid, table) \
+                    and _no_tmux_above(pid, table) and _paneless_live(e, table):
                 # #836: `fleet desks adopt --pid` registered a desk with no pane (a background job); it must still
-                # have no tmux above it, so a pane-bound session can never pass as pane-less
+                # have no tmux above it, so a pane-bound session can never pass as pane-less. The same rule
+                # (lib/fleet_pane_owner.py paneless_state) makes desks up, tick, cleanup and the mesh count it live
                 desk_pids[pid] = None
                 adopted.add(pid)
         if (not pid and isinstance(e.get("pane"), str) and PANE_ID.fullmatch(e["pane"])):
             by_pane.setdefault(e["pane"], []).append(who)
     return by_pid, by_pane, desk_pids
+
+
+def _paneless_live(entry, table):
+    import fleet_pane_owner
+    try:
+        return fleet_pane_owner.paneless_state(entry, table) == fleet_pane_owner.PANELESS
+    except Exception:
+        return False
 
 
 def _no_tmux_above(pid, table):

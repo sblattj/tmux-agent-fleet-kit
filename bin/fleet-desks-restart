@@ -713,6 +713,9 @@ case $myrole in
        || die "role $myrole ($me) can't restart $desk: a desk restarts only itself; ROUTE or the human restart any desk" ;;
 esac
 [ -s "$ROSTER" ] && [ -n "$(roster_get "$desk" name)$(roster_get "$desk" pane)" ] || die "no desk named $desk in the roster ($ROSTER)"
+# issue #836: a desk adopted by pid (a background job) has no pane to wait on or stop; starting another would run two
+[ -n "$(roster_get "$desk" pane)" ] || ! lane_paneless "$desk" \
+  || die "$desk runs with no pane (pid $(roster_get "$desk" pid), adopted with fleet desks adopt --pid): the kit can't stop it, so it is not restarted or moved; end it where it was started, then fleet desks up --only $desk"
 sid=$(roster_get "$desk" session_id); cli=$(roster_get "$desk" cli)
 
 recover_move() { # issue #660: finish or undo a move whose runner stopped half way (synchronous, in the caller's shell)

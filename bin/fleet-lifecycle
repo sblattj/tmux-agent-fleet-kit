@@ -654,7 +654,7 @@ def pane_activity():
 
 def pane_is_live(name, e, act, no_dead=False):
     po = pane_owner()
-    return po.state(name, e.get("pane") or "", act, STATE, no_dead) in po.ALIVE
+    return po.state(name, e.get("pane") or "", act, STATE, no_dead, entry=e) in po.ALIVE
 
 
 def pid_alive(pid):
@@ -1237,9 +1237,10 @@ def facts(name, e, act):
             action = "keep-shell"               # issue #390: a park would kill the background command
     elif status == "live" and alive and not turn and young == 0 and last and desk_idle_park_secs(role) \
             and NOW - last >= desk_idle_park_secs(role) \
-            and not desk_cron_wake_due(name, role, last):
+            and not desk_cron_wake_due(name, role, last) and not pane_owner().paneless_adopted(e):
         action = "park"                         # issue #143: a desk idle past its roles.toml idle_park, nothing unread;
-                                                # #782: not on the tick its cron wake is due (the park would cut that turn)
+                                                # #782: not on the tick its cron wake is due (the park would cut that turn);
+                                                # #836: never a desk adopted by pid, which has no pane to park
     elif status == "live" and role == "probe" and alive and last and NOW - last > probe_limits()[0]:
         action = "park-stalled"
     elif role in RETIRED_ROLES and not alive:  # the four desks replaced these; a live one is left alone, as
@@ -1375,6 +1376,8 @@ def desks_line(r):
                 # stamp. While idle_park is set for it, name what parked it (not a lost pane); its cron wake reopens
                 # it. Any other role's false stamp still wins (#147): a desk that went down without an idle park
                 why.append("%s parked by %s" % (d, idle_park_label(role)))
+            elif not pane and e and pane_is_live(d, e, act):
+                continue  # issue #836: a desk adopted by pid runs with no pane (a background job) and is up
             elif not pane or (e or {}).get("status") in ("parked", "done"):
                 why.append("%s missing" % d)
             elif not pane_is_live(d, e, act, no_dead=True):
@@ -2612,6 +2615,10 @@ cmd_park() {
     fi
   fi
   pane=$(roster_get "$name" pane); cli=$(roster_get "$name" cli); pid=$(roster_get "$name" pid)
+  # issue #836: a desk adopted by pid (a background job) has no pane to /compact or close; the kit never ends it
+  if [ -z "$pane" ] && lane_paneless "$name"; then
+    die "$name runs with no pane (pid $pid, adopted with fleet desks adopt --pid): the kit has no pane to close, so it is not parked; end it where it was started"
+  fi
   # issue #388: a recorded pane that is another lane's now reads as gone, so only the row is parked; when that can't be
   # told, refuse before the first side effect
   [ "$(lane_pane_state "$name" "$pane")" != unknown ] \

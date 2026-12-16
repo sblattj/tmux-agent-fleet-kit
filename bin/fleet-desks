@@ -25,6 +25,8 @@
 #                        again without a restart (#824): the one pane tagged @fleet-desk <role>, or whose CLI names the
 #                        desk's session id, or --pane. Refuses with two candidates or none, when the desk is registered
 #                        already, and from inside the session it would adopt. ROUTE or the human only (lib/fleet_desk_adopt.py)
+#                        --pid N adopts a background job with no pane (#836): the kit counts it live while that process
+#                        runs (pid, start time, no tmux above) and never starts a second copy, parks, stops or kills it
 #   fleet desks on DESK [--no-proof]   bring an off desk back on its own session; off-list [--json] lists them
 #   fleet desks restart DESK [--timeout SECS] [--poll SECS] [--no-proof] [--wait] [--dry-run]
 #                        restart one desk on its own session once it is idle, from a detached fleet-bg window; a desk
@@ -157,7 +159,14 @@ tm() { if [ -n "$SOCKET" ]; then tm_exec tmux -uL "$SOCKET" "$@"; else tm_exec t
 . "$BINDIR/../lib/fleet_cli_bin.sh"  # fleet_cli_bin: the codex binary the model check asks (issue #669)
 roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$ROSTER" 2>/dev/null || true; }
 . "$BINDIR/../lib/fleet_pane_owner.sh"  # issue #388: lane_alive, never a pane id alone
-live() { lane_alive "$1" --no-dead; } # name -> 0 when its roster pane is live and still its own
+live() { case $(lane_pane_state "$1" --no-dead) in own|unknown) return 0 ;; *) return 1 ;; esac; } # name -> 0 when its roster pane is live and still its own
+# issue #836: a desk adopted by pid (a background job) runs with no pane. It is up, so nothing launches a second one,
+# but it has no pane to split, swap or rename: every layout step keeps asking live(), launch decisions ask running()
+running() { live "$1" || lane_paneless "$1"; }
+already() { # desk -> the "already live" line, with its pane or, pane-less, its pid
+  if [ -n "$(roster_get "$1" pane)" ]; then echo "$1 already live (pane $(roster_get "$1" pane))"
+  else echo "$1 already live (no pane: pid $(roster_get "$1" pid), adopted with fleet desks adopt --pid)"; fi
+}
 # issue #228: another desk's pane can go away between a live check and the tmux call that uses it (a desk stopped or
 # restarted at that moment). A layout step on such a pane is skipped with a WARN, never the end of desks up (set -e).
 # what tmux-args... -> 0 when tmux did it; 1 (after the WARN) when it failed. Always call it as `tsoft ... || ...`.
@@ -274,11 +283,12 @@ if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN/
   file_gone_msg "$fdesks"
   ! inbox_takes_over "$fdesks" || fdesks="$fdesks INBOX"
   for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX INBOX; do
-    ! gone "$d" || live "$d" || continue
+    ! gone "$d" || running "$d" || continue
     p=$(roster_get "$d" pane)
     ipr=; case $d in AUTH|WATCH|LEARN|BROWSE|OUTBOX|INBOX) ipr=$(python3 "$ROLES_PY" get idle_park "$(printf %s "$d" | tr A-Z a-z)" --source 2>/dev/null || true) ;; esac
     ipv=${ipr%%$'\t'*}; ips=; case $ipr in *$'\t'*) ips=${ipr#*$'\t'} ;; esac
     if live "$d"; then st="live (pane $p)"
+    elif lane_paneless "$d"; then st="live (no pane: pid $(roster_get "$d" pid), adopted with fleet desks adopt --pid)"  # issue #836
     elif unsure "$d"; then st="not live, and it isn't known whether it is off"
     elif desk_off "$d"; then st=$(FLEET_STATE="$STATE" python3 "$DESKS_OFF_PY" describe "$d")  # issue #268
     elif parked_by_design "$d" "$ipv"; then st="parked ($(park_label "$d" "$ipv" "$ips")): a message reopens it"  # issue #143/#147
@@ -444,7 +454,7 @@ idle_parked() { # desk -> 0 when it was idle-parked on purpose (issue #143/#147,
   ! desk_off "$1" || return 0  # issue #268: off until fleet desks on
   parked_by_design "$1" "$(role_val "$(printf '%s' "$1" | tr A-Z a-z)" idle_park)"
 }
-shown() { ! unsure "$1" || live "$1"; } # desk -> 0 unless this run leaves it alone because of the damaged file
+shown() { ! unsure "$1" || running "$1"; } # desk -> 0 unless this run leaves it alone because of the damaged file
 up_ok() { wanted "$1" && ! idle_parked "$1"; } # desk -> 0 when this run may bring it up
 parked_msg() {
   ! gone "$1" || return 0
@@ -500,6 +510,7 @@ find_node_once() { # issue #473: one look for every desk of this run; a login sh
 }
 launch_desk() { # desk [extra fleet launch args...]
   local d=$1 r b text hf sid dcli dmodel wk ws dm reuse= deff=; shift
+  if [ "$dry" = 0 ] && lane_paneless "$d"; then already "$d"; return 0; fi  # issue #836: never a second copy of it
   local cli_key=planned_cli_$d
   dcli=${!cli_key:-$(desk_cli "$d")}
   # issue #663: say how a DECIDE on this CLI wakes when it has no background hook (agy, kiro), never leave it silent
@@ -580,7 +591,7 @@ pair() { # window left right [above-left]: one split window, left desk | right d
   [ -n "$(still_here "$l" "$r")" ] || return 0
   shown "$l" || shown "$r" || { left_down "$l"; left_down "$r"; return 0; }
   [ "$dry" = 0 ] || echo "window $w: $l (left) | $r (right)"
-  if live "$l"; then echo "$l already live (pane $(roster_get "$l" pane))"; lup=1
+  if running "$l"; then already "$l"; lup=1
   elif idle_parked "$l"; then parked_msg "$l"
   elif ! wanted "$l"; then left_down "$l"
   elif [ -n "${4:-}" ] && live "$4"; then  # the above-left desk is live: keep the column, open under it
@@ -603,7 +614,7 @@ pair() { # window left right [above-left]: one split window, left desk | right d
     changed=1 lup=1
   else launch_desk "$l"; changed=1 lup=1
   fi
-  if live "$r"; then echo "$r already live (pane $(roster_get "$r" pane))"
+  if running "$r"; then already "$r"
   elif idle_parked "$r"; then parked_msg "$r"
   elif ! wanted "$r"; then left_down "$r"
   elif [ "$lup" = 0 ]; then launch_desk "$r"; changed=1  # its left partner stays down (--only): its own window
@@ -625,7 +636,7 @@ pair() { # window left right [above-left]: one split window, left desk | right d
 below() { # window bottom top: the bottom desk split under the top one (40%)
   local w=$1 bt=$2 t=$3
   [ "$dry" = 0 ] || echo "window $w: $bt (below $t)"
-  if live "$bt"; then echo "$bt already live (pane $(roster_get "$bt" pane))"; return 0; fi
+  if running "$bt"; then already "$bt"; return 0; fi
   if idle_parked "$bt"; then parked_msg "$bt"; return 0; fi
   if ! wanted "$bt"; then left_down "$bt"; return 0; fi
   if [ "$dry" = 0 ] && ! live "$t"; then echo "no live $t: $bt not launched"; return 0; fi
@@ -633,7 +644,7 @@ below() { # window bottom top: the bottom desk split under the top one (40%)
 }
 
 inbox_desk() { # issue #345: INBOX (opt-in) joins deskB under LEARN; beside WATCH when LEARN is down; else its own window
-  if live INBOX; then echo "INBOX already live (pane $(roster_get INBOX pane))"; return 0; fi
+  if running INBOX; then already INBOX; return 0; fi
   if idle_parked INBOX; then parked_msg INBOX; return 0; fi
   if ! wanted INBOX; then [ -z "$only_set" ] || left_down INBOX; return 0; fi  # a default run says nothing about it
   if { [ "$dry" = 1 ] && up_ok LEARN; } || live LEARN; then
@@ -653,7 +664,7 @@ above() { # window top bottom: the top desk split above the bottom one (AUTH abo
   local w=$1 t=$2 b=$3
   shown "$t" || { left_down "$t"; return 0; }
   [ "$dry" = 0 ] || echo "window $w: $t (above $b)"
-  if live "$t"; then echo "$t already live (pane $(roster_get "$t" pane))"; return 0; fi
+  if running "$t"; then already "$t"; return 0; fi
   if idle_parked "$t"; then parked_msg "$t"; return 0; fi
   if ! wanted "$t"; then left_down "$t"; return 0; fi
   if [ "$dry" = 0 ] && ! live "$b"; then echo "no live $b: $t not launched"; return 0; fi
@@ -782,7 +793,7 @@ deskc() { # window deskC: LISTEN, then the moves from a fleet before deskC, then
     if new_set || ! shown LISTEN; then [ "${adaptive:-0}" = 1 ] || ! shown OUTBOX || echo "window deskC: OUTBOX"
     else echo "window deskC: LISTEN over BROWSE (left) | OUTBOX (right)"; fi
   fi
-  if live LISTEN; then echo "LISTEN already live (pane $(roster_get LISTEN pane))"
+  if running LISTEN; then already LISTEN
   elif idle_parked LISTEN; then parked_msg LISTEN
   elif ! wanted LISTEN; then left_down LISTEN
   elif live BROWSE && ! misplaced BROWSE; then launch_desk LISTEN --split above --of BROWSE --size 60; changed=1
@@ -794,7 +805,7 @@ deskc() { # window deskC: LISTEN, then the moves from a fleet before deskC, then
   fi
   move_to_deskc BROWSE
   [ "${adaptive:-0}" = 1 ] || move_to_deskc OUTBOX
-  if live BROWSE; then echo "BROWSE already live (pane $(roster_get BROWSE pane))"
+  if running BROWSE; then already BROWSE
   elif idle_parked BROWSE; then parked_msg BROWSE
   elif ! wanted BROWSE; then left_down BROWSE
   elif [ "$dry" = 1 ] || live LISTEN; then launch_desk BROWSE --split below --of LISTEN --size 40; changed=1
@@ -807,7 +818,7 @@ deskc() { # window deskC: LISTEN, then the moves from a fleet before deskC, then
   if [ "${adaptive:-0}" = 1 ]; then
     # OUTBOX is launched and placed separately in the adaptive layout.
     :
-  elif live OUTBOX; then echo "OUTBOX already live (pane $(roster_get OUTBOX pane))"
+  elif running OUTBOX; then already OUTBOX
   elif idle_parked OUTBOX; then parked_msg OUTBOX
   elif ! wanted OUTBOX; then left_down OUTBOX
   else
@@ -946,7 +957,7 @@ ctrlz_desks() { # issue #796: roles.toml tmux_ctrl_z (default block): Ctrl+Z off
 # Validate every selected launch before bringing up the first desk. Existing live or parked desks
 # do not get this invocation's flags.
 for d in ROUTE DECIDE AUTH WATCH LEARN INBOX LISTEN BROWSE OUTBOX; do
-  up_ok "$d" && ! live "$d" || continue
+  up_ok "$d" && ! running "$d" || continue
   dcli=$(desk_cli "$d")
   saved_cli=
   if { [ "$resume" = 1 ] && [ -n "$(resumable "$d")" ]; } ||
@@ -1016,7 +1027,7 @@ elif [ "${FLEET_DESK_LAYOUT:-$layout_active}" = 1 ]; then
 fi
 
 optional_desk() {
-  if live "$1"; then echo "$1 already live (pane $(roster_get "$1" pane))"
+  if running "$1"; then already "$1"
   elif idle_parked "$1"; then parked_msg "$1"
   elif wanted "$1"; then launch_desk "$1"
   else left_down "$1"
@@ -1083,7 +1094,7 @@ if [ "$adaptive" = 1 ] && [ "$layout_rollback_pending" = 0 ]; then
   else desk_layout enable
   fi
 fi
-pn() { if unsure "$1" && ! live "$1"; then printf 'left down'; elif idle_parked "$1"; then printf parked; else roster_get "$1" pane; fi; } # an idle-parked desk's pane id is stale
+pn() { if unsure "$1" && ! running "$1"; then printf 'left down'; elif idle_parked "$1"; then printf parked; elif lane_paneless "$1"; then printf 'pid %s, no pane' "$(roster_get "$1" pid)"; else roster_get "$1" pane; fi; } # an idle-parked desk's pane id is stale
 ob=; if live OUTBOX || idle_parked OUTBOX; then ob=" | OUTBOX=$(pn OUTBOX)"; fi  # shown once it runs (a desks line may leave it out)
 ib=; if live INBOX || idle_parked INBOX; then ib=" / INBOX=$(pn INBOX)"; fi  # issue #345: opt-in, shown once it runs
 if [ "$dry" = 0 ]; then
