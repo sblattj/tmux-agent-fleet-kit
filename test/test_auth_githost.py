@@ -287,6 +287,9 @@ class GitHostCase(unittest.TestCase):
             for fn in fs:
                 with open(os.path.join(dp, fn), errors="replace") as f:
                     blobs.append(f.read())
+        # the kit's and this run's own paths can hold hex (a commit sha in a gate run dir) that a random hex token
+        # shares 5 chars with by chance; a leak is a token's chars outside those paths (#832)
+        blobs = [b.replace(ROOT, "<kit>").replace(self.st, "<st>") for b in blobs]
         for t in toks:
             for b in blobs:
                 self.assertNotIn(t, b)
