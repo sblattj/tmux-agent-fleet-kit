@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from outbox_living_base import LivingBase  # noqa: E402
 
-MOVED = {"claim": "c1", "kind": "pr-head", "ref": "o/r#12", "was": "abc", "now": "def", "reason": "moved"}
+MOVED = {"claim": "c1", "kind": "pr-head", "ref": "o/r#12", "was": "oldtip", "now": "newtip", "reason": "moved"}
 
 
 class Dispatch(LivingBase):
@@ -139,7 +139,7 @@ class Dispatch(LivingBase):
         got = self.dispatch(self.row_for("d1"))
         self.assertEqual((got["d1"]["to"], got["d1"]["via"]), (["lane-a"], "owner"))
         [line] = self.inbox("lane-a", "refresh")
-        for words in ("d1", "o/r#12 abc -> def", "fleet outbox recheck d1", "fleet outbox drop-ask d1", "stale"):
+        for words in ("d1", "o/r#12 oldtip -> newtip", "fleet outbox recheck d1", "fleet outbox drop-ask d1", "stale"):
             self.assertIn(words, line)
         self.assertEqual(self.inbox("ignored-by-dispatch"), [])
         self.assertEqual(self.inbox("OUTBOX"), [])
@@ -197,7 +197,7 @@ class Dispatch(LivingBase):
         # Answered: the same move offered again changes nothing, so the new approval holds; a further move asks again.
         self.assertEqual(self.dispatch(self.row_for("d1"))["d1"]["skipped"], "already answered")
         self.assertEqual((len(self.inbox("lane-a", "refresh")), self.row("d1")["state"]), (2, "verified"))
-        self.dispatch(self.row_for("d1", dict(MOVED, now="fed")))
+        self.dispatch(self.row_for("d1", dict(MOVED, now="newertip")))
         self.assertEqual((len(self.inbox("lane-a", "refresh")), self.row("d1")["state"]), (3, "stale"))
 
     def test_a_line_that_never_arrived_goes_out_at_the_next_call_with_no_rows(self):
@@ -323,7 +323,10 @@ class Dispatch(LivingBase):
         log = (self.odir / "log.jsonl").read_text()
         self.assertIn('"event": "refresh"', log)
         self.assertNotIn("o/r#12", log)
-        self.assertNotIn("abc", log.replace(hashlib.sha256(self.body("d1")).hexdigest(), ""))
+        # #849: the head values hold letters past f, so no random hex id in the log (refresh ids are uuid4 hex) can
+        # contain them; "abc" matched one in about 1 run in 400
+        self.assertNotIn("oldtip", log.replace(hashlib.sha256(self.body("d1")).hexdigest(), ""))
+        self.assertNotIn("newtip", log)
 
 
 if __name__ == "__main__":
