@@ -29,7 +29,10 @@ run     takes a slot (unless --no-slot) and every --lock for this process, runs 
         passes on to CMD), and exits with CMD's code; when CMD died by a signal it dies by the same signal. Default --wait 7200: a
         run queues for its turn. Waiting prints one `test-slot: waiting for ...` line. --lock-any A,B,... takes the
         first free lock of a pool (the release gate's Linux machines: orbstack:tafk-gate-ubuntu2604,
-        orbstack:tafk-gate-ubuntu2604-2) and names the one it got in FLEET_TEST_LOCK_ANY.
+        orbstack:tafk-gate-ubuntu2604-2) and names the one it got in FLEET_TEST_LOCK_ANY. Run with FLEET_TEST_SLOT=K
+        already set by a slot this process holds (its pid is an ancestor, as for a run inside a run or a release
+        gate's legs, or its holder is this --holder) reuses slot K and leaves it held when CMD ends (issue #861), so a
+        wrapped gate holds one slot; a free, stale or foreign K is ignored and a slot is taken as usual.
 
 N is --slots, else FLEET_TEST_SLOTS, else sized to the box: min(cores / 4, available memory GB / 4), at least 1,
 computed when a slot is taken (held slots stay held when it shrinks). The holder defaults to FLEET_NAME, else
@@ -281,6 +284,41 @@ def check_lock_name(name):
         sys.exit(f"test-slot: bad lock name {name!r} (letters, digits, _ . : -; e.g. orbstack, browser, port:8080)")
 
 
+def ancestors(pid=None):
+    """-> the set of pids above pid (default: this process), from one ps listing; empty when ps fails."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    parent = {}
+    for line in out.split("\n"):
+        f = line.split()
+        if len(f) == 2 and f[0].isdigit() and f[1].isdigit():
+            parent[int(f[0])] = int(f[1])
+    seen, p = set(), parent.get(pid or os.getpid())
+    while p and p not in seen and p > 1:
+        seen.add(p)
+        p = parent.get(p)
+    return seen
+
+
+def inherited_slot(d, holder):
+    """issue #861: the slot named by an inherited FLEET_TEST_SLOT, when this process already holds it: the slot is live
+    and its pid is one of our ancestors (an outer `run`, or a release gate's own slot) or its holder is ours (a lane's
+    `take`). -> (k, rec), else (None, None): a stale, free or foreign slot number is not a slot we hold."""
+    k = os.environ.get("FLEET_TEST_SLOT", "").strip()
+    if not k.isdigit():
+        return None, None
+    with mutex(d):
+        rec = read(slot_path(d, int(k)))
+    if not rec or stale_reason(rec):
+        return None, None
+    pid = rec.get("pid")
+    if rec.get("holder") == holder or (isinstance(pid, int) and pid in ancestors()):
+        return int(k), rec
+    return None, None
+
+
 def take_slot(a, pid):
     d = state_dir()
     n = slot_count(a.slots)
@@ -379,7 +417,13 @@ def cmd_run(a):
     old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     env = dict(os.environ)
     try:
-        if not a.no_slot:
+        k, x = (None, None) if a.no_slot else inherited_slot(d, a.holder)
+        if k is not None:  # issue #861: run inside a slot we hold already: reuse it, and leave it for its owner to free
+            env.update(FLEET_TEST_SLOT=str(k), FLEET_TEST_SLOT_JOBS=str(x.get("jobs") or env.get("FLEET_TEST_SLOT_JOBS")
+                                                                         or jobs_for(slot_count(a.slots))))
+            print(f"test-slot: SLOT {k} holder={x.get('holder')} jobs={env['FLEET_TEST_SLOT_JOBS']} (inherited)",
+                  flush=True)
+        elif not a.no_slot:
             ok, n, k, x = take_slot(a, me)
             if not ok:
                 print(f"test-slot run: BUSY: all {n} slots held after {int(a.wait)}s", flush=True)

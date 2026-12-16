@@ -7,7 +7,8 @@ with no GATE-LEG line); a leg reporting another SHA; a PASS line with a non-zero
 a leg over --timeout (its child is killed too, and run_all gets time to stop its own test files); SIGTERM to the gate stops
 every leg and removes the worktree and lock; a dirty tree, an unknown --commit and a bad --legs are refused with
 no record; --legs mac alone is never an overall PASS, and a later --legs linux run for the same SHA completes it;
-status with no record exits 3; the real mac leg runs test/run_all.py -j min(cpu,16) for that commit; bin/fleet
+status with no record exits 3; a gate holds one test slot for both legs, the caller's when wrapped in
+`fleet test-slot run`, and with every slot held its linux leg waits for one (#861); the real mac leg runs test/run_all.py -j min(cpu,16) for that commit; bin/fleet
 dispatches `release-gate`; the README playbook makes the gate the blocking check before the tag push.
 Run: python3 -m unittest test/test_release_gate.py
 """
@@ -25,6 +26,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 GATE = os.path.join(ROOT, "bin", "fleet-release-gate")
+SLOT = os.path.join(ROOT, "bin", "fleet-test-slot")
 FLEET = os.path.join(ROOT, "bin", "fleet")
 
 STUB = """#!/usr/bin/env bash
@@ -35,6 +37,10 @@ mode_var=STUB_MODE_$leg
 mode=${!mode_var:-pass}
 { printf 'pwd=%%s\\n' "$(pwd -P)"; printf 'head=%%s\\n' "$(git rev-parse HEAD)"; printf 'repo=%%s\\n' "$TAFK_GATE_REPO"; } > "$STUB_OUT/$leg.info"
 : > "$STUB_OUT/$leg.started"
+if [ -n "${STUB_SLOT:-}" ]; then  # issue #861: what the slots look like while this leg runs
+  printf '%%s' "${FLEET_TEST_SLOT:-}" > "$STUB_OUT/$leg.slot"
+  python3 "$STUB_SLOT" status --json > "$STUB_OUT/$leg.slots"
+fi
 if [ -n "${STUB_RENDEZVOUS:-}" ]; then  # wait, bounded, until the other leg has started too
   other=mac; [ "$leg" = mac ] && other=linux
   i=0; while [ ! -e "$STUB_OUT/$other.started" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done
@@ -361,10 +367,76 @@ class ReleaseGate(unittest.TestCase):
         with open(fake) as f:
             got = json.load(f)
         self.assertEqual(got["argv"][:2], ["-j", str(max(1, min((os.cpu_count() or 1) // 2, 16)))])
-        log = slurp(os.path.join(self.state, "release-gate", "logs", os.listdir(os.path.join(self.state, "release-gate",
-                                                                                              "logs"))[0], "mac.log"))
-        self.assertRegex(log, rf"test-slot: SLOT 1/2 holder=release-gate:{self.sha[:12]}:mac jobs=\d+")
+        self.assertRegex(p.stdout, rf"test-slot: SLOT 1/2 holder=release-gate:{self.sha[:12]} jobs=\d+")
         self.assertEqual(os.listdir(os.path.join(self.state, "test-slots")), [".mutex"], "slot freed after the leg")
+
+    def slots_seen(self, leg):
+        with open(os.path.join(self.out, f"{leg}.slots")) as f:
+            return json.load(f)["held"]
+
+    def test_a_gate_holds_one_slot_for_both_legs(self):
+        """issue #861: one gate takes one test slot for its whole run: both legs (the linux leg too, whose VM load is
+        the box's load) run inside it, and it is free again after."""
+        p = self.gate("run", STUB_RENDEZVOUS="1", STUB_SLOT=SLOT, FLEET_TEST_SLOTS="3")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for leg in ("mac", "linux"):
+            self.assertEqual(slurp(os.path.join(self.out, f"{leg}.slot")), "1", f"{leg} leg runs in the gate's slot")
+            held = self.slots_seen(leg)
+            self.assertEqual(sorted(held), ["1"], f"{leg} leg: one slot held, not {held}")
+            self.assertEqual(held["1"]["holder"], f"release-gate:{self.sha[:12]}")
+        self.assertEqual(self.info("mac").get("met"), "1", "the legs still run in parallel")
+        self.assertEqual(os.listdir(os.path.join(self.state, "test-slots")), [".mutex"], "slot freed after the gate")
+
+    def test_a_gate_wrapped_in_a_slot_holds_only_that_one(self):
+        """issue #861: `fleet test-slot run -- fleet release-gate run` holds exactly one slot: the gate and its legs
+        reuse the slot the wrapper took."""
+        p = subprocess.run([sys.executable, SLOT, "run", "--holder", "lane-x", "--", sys.executable, GATE, "run"],
+                           cwd=self.repo, env=self.env(STUB_RENDEZVOUS="1", STUB_SLOT=SLOT, FLEET_TEST_SLOTS="3"),
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for leg in ("mac", "linux"):
+            held = self.slots_seen(leg)
+            self.assertEqual(sorted(held), ["1"], f"{leg} leg: one slot held, not {held}")
+            self.assertEqual(held["1"]["holder"], "lane-x")
+        self.assertEqual(os.listdir(os.path.join(self.state, "test-slots")), [".mutex"])
+
+    def test_a_gate_in_a_slot_its_lane_took_holds_only_that_one(self):
+        """issue #861: a lane that ran `fleet test-slot take` and exports FLEET_TEST_SLOT runs its gate in that slot."""
+        t = subprocess.run([sys.executable, SLOT, "take", "--holder", "lane-y"], env=self.env(FLEET_TEST_SLOTS="3"),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(t.returncode, 0, t.stdout + t.stderr)
+        p = self.gate("run", STUB_RENDEZVOUS="1", STUB_SLOT=SLOT, FLEET_TEST_SLOTS="3", FLEET_NAME="lane-y",
+                      FLEET_TEST_SLOT="1")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for leg in ("mac", "linux"):
+            held = self.slots_seen(leg)
+            self.assertEqual(sorted(held), ["1"], f"{leg} leg: one slot held, not {held}")
+            self.assertEqual(held["1"]["holder"], "lane-y")
+        self.assertEqual(sorted(os.listdir(os.path.join(self.state, "test-slots"))), [".mutex", "slot-1.json"],
+                         "the lane's slot stays held for the lane to free")
+
+    def test_with_every_slot_held_the_linux_leg_waits_for_one(self):
+        """issue #861: with every slot held, a gate's linux leg does not start its suite until a slot frees."""
+        t = subprocess.run([sys.executable, SLOT, "take", "--holder", "busy-lane"], env=self.env(FLEET_TEST_SLOTS="1"),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(t.returncode, 0, t.stdout + t.stderr)
+        logf = open(os.path.join(self.tmp, "gate.out"), "w")
+        g = subprocess.Popen([sys.executable, GATE, "run", "--legs", "linux"], cwd=self.repo,
+                             env=self.env(FLEET_TEST_SLOTS="1"), stdout=logf, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: g.poll() is None and g.kill())
+        end = time.monotonic() + 30
+        while "waiting for one of 1 test slots" not in slurp(logf.name) and g.poll() is None and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertIn("waiting for one of 1 test slots", slurp(logf.name))
+        self.assertIsNone(g.poll(), slurp(logf.name))
+        self.assertFalse(os.path.exists(os.path.join(self.out, "linux.started")),
+                         "the linux leg must not start while every slot is held")
+        d = subprocess.run([sys.executable, SLOT, "done", "--holder", "busy-lane"], env=self.env(),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(d.returncode, 0, d.stdout)
+        self.assertEqual(g.wait(60), 0, slurp(logf.name))
+        logf.close()
+        self.assertTrue(os.path.exists(os.path.join(self.out, "linux.started")))
 
     def two_gates(self, **extra):
         """Two gate runs at once, of two commits, on one FLEET_STATE (one box), each with its own leg logs; their
@@ -386,7 +458,7 @@ class ReleaseGate(unittest.TestCase):
         procs = []
         for i, (sha, out, logdir) in enumerate(gates):
             _, peer_out, peer_logdir = gates[1 - i]
-            env = self.env(STUB_OUT=out, STUB_MODE_linux="machine", STUB_MACHINE=machine, STUB_SHARED=shared,
+            env = self.env(FLEET_TEST_SLOTS="2", STUB_OUT=out, STUB_MODE_linux="machine", STUB_MACHINE=machine, STUB_SHARED=shared,
                            STUB_PEER_OUT=peer_out, STUB_PEER_LOG=os.path.join(peer_logdir, "linux.log"), **extra)
             procs.append(subprocess.Popen([sys.executable, GATE, "run", "--legs", "linux", "--commit", sha,
                                            "--logdir", logdir], cwd=self.repo, env=env, stdout=subprocess.PIPE,
