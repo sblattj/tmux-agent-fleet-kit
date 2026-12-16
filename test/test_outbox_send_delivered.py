@@ -71,10 +71,10 @@ class Delivered(LivingBase):
     def checks(self):
         return [json.loads(x) for x in self.lines("delivered-calls")]
 
-    def sent_draft(self, mid, rc=0):
+    def sent_draft(self, mid, rc=0, **env):
         self.ready(mid, text="The report for %s is done.\n" % mid)
         self.approve(mid)
-        return self.send(mid, rc=rc)
+        return self.send(mid, rc=rc, **env)
 
     def calls(self, mid):
         return [q for q in self.questions() if ("[outbox-delivery %s " % mid) in str(q.get("question"))]
@@ -135,6 +135,34 @@ class Delivered(LivingBase):
         self.tick()
         self.assertEqual(len(self.calls("d-miss")), 1)  # a tick never asks twice
         self.assertEqual(len(self.sent()), 1)
+
+    def test_a_no_id_read_back_is_checked_again_before_it_warns(self):
+        """Issue #844: a message just sent from a browser tab renders before Teams gives it an id, so the first read
+        says no_id. The kit reads again within the check's own wait and warns (and asks DECIDE) only if it still says
+        so; here the second read finds it."""
+        self.check_with(verdict(False, "no_id"), verdict(True, source="browser"))
+        out = self.sent_draft("d-noid", FLEET_OUTBOX_RECHECK_INTERVAL="0.1")
+        m = self.row("d-noid")
+        self.assertIs(m["delivery"]["verified"], True, out)
+        self.assertEqual(m["delivery"]["source"], "browser")
+        self.assertIn("verified via browser", out)
+        self.assertNotIn("WARN", out)
+        self.assertNotIn("no_id", out)
+        self.assertEqual(len(self.checks()), 2)
+        self.assertEqual(self.calls("d-noid"), [])
+        self.assertEqual(self.events("d-noid"), ["delivery-verified"])
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_a_no_id_that_stays_is_unverified_after_the_bounded_recheck(self):
+        self.check_with(verdict(False, "no_id"))
+        out = self.sent_draft("d-noid2", FLEET_OUTBOX_RECHECK_INTERVAL="0.1", FLEET_OUTBOX_RECHECK_WAIT="0.5")
+        m = self.row("d-noid2")
+        self.assertIs(m["delivery"]["verified"], False)
+        self.assertEqual(m["delivery"]["reason"], "no_id")
+        self.assertIn("unverified (no_id)", out)
+        self.assertGreaterEqual(len(self.checks()), 2)
+        self.assertEqual(len(self.calls("d-noid2")), 1)
+        self.assertEqual(self.events("d-noid2"), ["delivery-unverified"])
 
     def test_every_reason_and_a_check_that_cannot_run_is_unverified(self):
         cases = [
