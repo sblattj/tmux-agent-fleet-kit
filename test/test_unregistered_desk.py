@@ -18,9 +18,11 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from outbox_living_base import FLEET, HERE, LivingBase  # noqa: E402
+from own_tmux import kill_own_tmux  # noqa: E402
 
 MESH = str(HERE.parent / "lib" / "fleet_mesh.py")
 ADOPT = "fleet desks adopt DECIDE"
@@ -55,9 +57,9 @@ while True:
 
 
 def stub_python():
-    """The python the `claude` stub links to. A macOS framework build's bin/python3 re-execs
-    Resources/Python.app/Contents/MacOS/Python, and ps then shows that name, not the link's (#824); linking the
-    Python.app binary itself runs the same interpreter under the link's name."""
+    """The python the `claude` stub links to. A macOS framework build's bin/python3 re-execs the binary inside its
+    Python.app bundle, and ps then shows that name, not the link's (#824); linking that bundle binary itself runs
+    the same interpreter under the link's name."""
     app = os.path.join(sys.base_prefix, "Resources", "Python.app", "Contents", "MacOS", "Python")
     if sys.platform == "darwin" and os.access(app, os.X_OK):
         return app
@@ -76,7 +78,7 @@ class UnregisteredDesk(LivingBase):
     def setUp(self):
         super().setUp()
         self.sock = self.env["FLEET_TMUX_SOCKET"]
-        self.addCleanup(self.tm, "kill-server")  # -L names this test's own server (tm)
+        self.addCleanup(self.kill_tmux)
         (self.root / "bin").mkdir()
         os.symlink(stub_python(), self.root / "bin" / "claude")
         (self.root / "runner.py").write_text(RUNNER)
@@ -98,6 +100,12 @@ class UnregisteredDesk(LivingBase):
         self.ready("d1")
 
     # ---- helpers
+
+    def kill_tmux(self):
+        """kill_own_tmux on this test's own -L server, under this test's TMUX_TMPDIR (it reads os.environ)."""
+        with mock.patch.dict(os.environ, {"TMUX_TMPDIR": self.env["TMUX_TMPDIR"]}):
+            os.environ.pop("TMUX", None)
+            kill_own_tmux(self.sock)
 
     def tm(self, *args):
         return subprocess.run(["tmux", "-L", self.sock] + list(args), env=self.env, stdout=subprocess.PIPE,

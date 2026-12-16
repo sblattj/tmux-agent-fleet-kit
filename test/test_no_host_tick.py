@@ -170,6 +170,7 @@ EXEMPT = {
     "test_acp_opencode.sh": "ticks only in its opt-in live section, with --json --no-hooks (no browser, no ledger)",
     "test_call_probes.py": "runs `fleet probe call tick`, and call_probes_base.py calls the helper for every command",
     "test_outbox_living.py": LIVING,
+    "test_unregistered_desk.py": LIVING,
     "test_outbox_living_faults.py": LIVING,
     "test_outbox_living_unclear.py": LIVING,
 }
