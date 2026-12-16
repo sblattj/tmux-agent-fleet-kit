@@ -123,6 +123,15 @@ class StateCase(unittest.TestCase):
                          ("A2", "lane-x", "A1", "tracker token expired", "tracker", "47", "password"))
         self.assertEqual(s["tab"], "")
 
+    def test_now_accepts_epoch_seconds_and_naive_utc(self):
+        import datetime
+        self.running(match="47")
+        for now in (time.time(), int(time.time()), datetime.datetime.utcnow(),
+                    datetime.datetime.now(datetime.timezone.utc)):
+            s = self.V.takeover(now)
+            self.assertIsNotNone(s, repr(now))
+            self.assertEqual(s["match"], "47")
+
     def test_stale_slot_is_no_takeover(self):
         os.environ["FLEET_AUTH_SLOT_SECS"] = "1"
         self.running()

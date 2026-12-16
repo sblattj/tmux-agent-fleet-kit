@@ -69,7 +69,15 @@ def _auth():
 
 
 def _now(now=None):
-    return now or datetime.datetime.now(datetime.timezone.utc)
+    """now as an aware UTC datetime: None is the clock, epoch seconds (int or float) and a naive datetime (read as UTC)
+    are accepted too, so a caller's clock never turns every age into inf and the sign-in into None."""
+    if now is None:
+        return datetime.datetime.now(datetime.timezone.utc)
+    if isinstance(now, (int, float)) and not isinstance(now, bool):
+        return datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
+    if isinstance(now, datetime.datetime) and now.tzinfo is None:
+        return now.replace(tzinfo=datetime.timezone.utc)
+    return now
 
 
 def _age(at, now=None):
