@@ -1248,7 +1248,17 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   the tab an agent's, and the send read-back below must pass; then state staged, `stagedTab`, `stagedBy: hand`, else exit 1
   and nothing recorded; the read-back compares the draft's mentions too, #731). A `stage-file` stage into an agent tab is
   confirmed by the same read-back when sending is on and `send.command` is whosaid's (#731): a box that isn't this text with these mentions is
-  exit 1, state left alone, `drop ID [--reason R] [--with-merged]` (needed while texts wait to be combined; drops them all),
+  exit 1, state left alone. App first (#843): a `drafts stage-file` stage with no `--tab` runs `--app-only` (no `--tab`, no
+  bare `--replace`) when `teams.stageTarget` is `app` (the default; `agent-tab` keeps the #711 pick above) and
+  `whosaid --version` is 1.73.0 or later (older, or unreadable: the #711 pick). Staged JSON must say `surface: "app"` and a
+  `target`; the row gets `stagedSurface: app` and `stagedTab: <target>` (the app's page, read back and pressed with
+  `--tab`), and the kit keeps a copy of that stage file under `outbox/stages/`. A JSON `reason` of `box_not_empty`,
+  `no_app` or `box_not_ours` falls back to the #711 tab with a stderr line naming the reason, recorded as
+  `stagedSurface: tab` and `stagedWhy`; no agent tab to fall back to is exit 1, nothing staged. `--in-app` (not with
+  `--tab`): app only, any of those reasons is exit 1, nothing staged. `--replace` of a row with `stagedSurface: app`
+  passes `--replace-if-box <kept stage file>`, so whosaid clears the app box only when it reads back as that earlier
+  stage; `stagedSurface: tab` is replaced in its tab. A `stage-file` stage with no tab never carries `--replace`.
+  `teams.stageTarget` other than `app` or `agent-tab` is a config error, `drop ID [--reason R] [--with-merged]` (needed while texts wait to be combined; drops them all),
   `show ID [--json | --body --version V]` (`--body` prints the full text of that
   preview version).
 - `ll [--all] [--json]`: header `ID CHAT STATE AGE FLAGS TEXT`, unsent rows (`--all`: sent and dropped too), last line
@@ -1328,9 +1338,12 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   draft's `bodyHash`) is `FAIL send: ... was not staged in whosaid`, exit 1, nothing spent; whosaid refuses a compose box
   that already holds text, so clear it in Teams before sending again. Log event `whosaid-staged`. With an agent tab (#711:
   the row's `stagedTab`, else the one Teams tab with an origin record) that stage runs with `--replace --tab TARGET`, and is
-  skipped when the draft is already staged with this sha in that tab.
+  skipped when the draft is already staged with this sha in that tab. App first (#843): under the same rule as `stage`,
+  that stage runs `--app-only` first (with `--replace-if-box` for a row staged in the app), falls back to the agent tab on
+  the same reasons, and is skipped for a row already staged with this sha in the app.
   Tab and read-back (#711): a whosaid `drafts send` presses Send only in the draft's tab (the row's `stagedTab`, else the
-  pick `stage` makes), with `--tab TARGET` added; a `stagedTab` with no origin record, or several candidate tabs, is
+  pick `stage` makes), with `--tab TARGET` added (a row with `stagedSurface: app` is sent from its `stagedTab`, the app's
+  page, with no origin record needed, #843); a `stagedTab` with no origin record, or several candidate tabs, is
   `FAIL send: ...; the approval still counts`, exit 1, nothing run. Before the approval is spent the same command runs with
   `--dry-run` against a receipt bound to the approval; its last line must be JSON `ok: true`, `result: "dry-run"`, `hash`
   equal to the approved text's hash and `target` equal to the tab, else `FAIL ... read-back ...; nothing was sent and the

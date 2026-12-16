@@ -909,12 +909,19 @@ def cmd_switches(a):
         for x in out:
             if x["app"] == "teams":
                 x["whosaid"] = {k: ver[k] for k in ("status", "have", "need", "by", "path", "reason")}
+    import fleet_outbox_surface as surface
+    for x in out:
+        if x["app"] == "teams":  # issue #843: where the next Teams stage goes, and why
+            x["stage"] = surface.next_stage(cfg)
     if a.json:
         print(json.dumps(out, indent=1))
         return 0
     for x in out:
         print("%-9s switch %-4s way %-5s %s" % (x["app"], {True: "on", False: "off", None: "none"}[x["switch"]],
                                                x["way"], x["reason"]))
+    for x in out:
+        if x.get("stage"):
+            print("%-9s stage %s: %s" % (x["app"], x["stage"]["surface"], x["stage"]["why"]))
     if ver["status"] == "old":
         print("whosaid   not ready: %s: %s" % (ver["reason"], wv.fix(ver)))
     elif ver["status"] in ("unknown", "absent"):

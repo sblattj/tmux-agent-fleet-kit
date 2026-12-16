@@ -17,15 +17,21 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
         the people to @mention, by full name; they go to the stager and onto the card, and send N approves them (#731).
         An @Name in the text that no --mention covers gets a WARN line
   fleet outbox verify ID            drafted|stale -> verified (pins the hash)
-  fleet outbox stage ID [--replace] [--tab TARGET]
+  fleet outbox stage ID [--replace] [--tab TARGET | --in-app]
                                     runs the adapter's stage command when one is set (it fills a compose box; it never
                                     sends), then state staged with the staged hash. An already-staged draft is refused
                                     (exit 1, "already staged") unless --replace, which runs adapter.replace (whosaid:
-                                    its stage command plus --replace) to put it back in its chat. Issue #711: it stages
-                                    into one tab an agent opened (a cdp-toolkit origin record): --tab, else for
-                                    --replace the recorded one, else the only agent Teams tab in the browser; any other
-                                    mix of Teams tabs is refused with their ids. The tab is recorded as stagedTab. A
-                                    draft kept here takes --replace in every state once its tab is an agent's
+                                    its stage command plus --replace) to put it back in its chat. Issue #843: a draft
+                                    staged with whosaid's drafts stage-file goes to the Teams desktop app first
+                                    (teams.stageTarget app, the default; whosaid 1.73.0 or later); it falls back to an
+                                    agent's tab only when that chat's app compose box holds text or the app is down,
+                                    and says why. --in-app: the app only, no fallback. --replace of an app stage clears
+                                    the app box only when whosaid reads it back as this draft's earlier stage, else it
+                                    falls back. Issue #711, for the tab: one tab an agent opened (a cdp-toolkit origin
+                                    record): --tab, else for --replace the recorded one, else the only agent Teams tab
+                                    in the browser; any other mix of Teams tabs is refused with their ids. The page is
+                                    recorded as stagedTab and the surface as stagedSurface (app or tab). A draft kept
+                                    here takes --replace in every state once its tab is an agent's
   fleet outbox mark-staged ID --tab TARGET --sha SHA
                                     record a stage done by hand in an agent's tab: SHA must be the ledger's and whosaid
                                     must read that tab's compose box back as exactly that text (#711)
@@ -172,6 +178,7 @@ import fleet_outbox_dispatch as dispatch  # noqa: E402  who re-checks a draft wh
 import fleet_info_pane_send as ips  # noqa: E402  send N typed in the info pane's view 3 (issue #683)
 import fleet_outbox_tab as tabs  # noqa: E402  the agent's own tab: stage there, read back, send there (issue #711)
 import fleet_outbox_delivered as delivered  # noqa: E402  did the Teams message land: whosaid drafts delivered (#778)
+import fleet_outbox_surface as surface  # noqa: E402  the Teams app first, the agent's tab as the fallback (#843)
 import fleet_desk_adopt as adoption  # noqa: E402  a desk session the kit lost track of, and its repair (issue #824)
 
 desk.bind(globals())
@@ -328,6 +335,7 @@ def load_config():
             "list": ad.get("list"), "show": living.show_argv(ad), "stage": ad.get("stage"), "replace": replace_argv(ad), "reconcile": ad.get("reconcile"),
             "posted": ad.get("posted"), "arrived": ad.get("arrived"), "close": close,
             "delivered": delivered.read_setting(ad, p)},
+            "teams": {"stageTarget": surface.read_target(cfg, p)},
             "send": {"enabled": enabled, "snapshot": sd.get("snapshot") is True,
                      "command": cmd if enabled else None, "unconfirmed_exit": unc,
                      "require_typed_turn": sd.get("require_typed_turn") is True,
@@ -1297,7 +1305,10 @@ def cmd_stage(a):
     Issue #711: the stage goes to one tab, an agent's (--tab, else for a replace the recorded one, else the only agent
     Teams tab; fleet_outbox_tab), recorded as stagedTab. A draft kept in this ledger is staged from a stage file, where
     no double-send guard is lost, so there --replace reaches the stager in every state once the tab is an agent's: it
-    clears only that agent's own box, never one the human may be typing in."""
+    clears only that agent's own box, never one the human may be typing in.
+    Issue #843: a stage-file stage goes to the Teams app first (fleet_outbox_surface) and falls back to the agent's tab
+    only when that chat's app box holds text or the app is down, recorded as stagedSurface (and stagedWhy). A stage-file
+    stage with no tab never carries a bare --replace: with nothing to compare, an app box is never cleared."""
     cfg = load_config()
     ad = cfg["adapter"]
     with Locked():
@@ -1308,9 +1319,29 @@ def cmd_stage(a):
     name = "stage"
     from_file = bool(argv) and any("{stage_file}" in word for word in argv)
     whosaid = ad["format"] == "whosaid" or tabs.whosaid_drafts(argv)
-    tab = (tabs.choose(a.id, a.tab, m.get("stagedTab") if a.replace else None, auto=bool(argv) and whosaid, open_tab=True)
+    in_app = getattr(a, "in_app", False)
+    where, _why = surface.plan(cfg, argv, a.tab, in_app)
+    if where == "app" and a.replace and not in_app and m.get("stagedSurface") == "tab" and m.get("stagedTab"):
+        where = "tab"  # an earlier stage in the agent's tab is replaced where it is
+    fell = None
+    if where == "app":
+        tab, fell = surface.stage_in_app(a.id, m, argv, a.replace, in_app)
+        if tab:
+            if cfg["send"]["enabled"] and tabs.readback_argv(cfg["send"]["command"] or [], tab):
+                readback(a.id, cfg, tab)  # #731: the same read-back as in a tab, of the app's own page
+            return _transition(a, "stage", "staged", seen=_already_staged(a, ran=True), stagedSha=m.get("sha"),
+                               stagedAt=iso(), stagedTab=tab, stagedSurface="app", unset=("stagedBy", "stagedWhy"))
+    recorded = m.get("stagedTab") if a.replace and m.get("stagedSurface") != "app" else None
+    tab = (tabs.choose(a.id, a.tab, recorded, auto=bool(argv) and whosaid, open_tab=True)
            if argv or a.tab else None)
-    if a.replace and argv and (m["state"] == "staged" or (from_file and tab)):
+    if fell:
+        if not tab:
+            raise Fail("%s was not staged in the app: %s, and there is no agent Teams tab to fall back to; nothing "
+                       "was staged. Open the chat in your own tab (cdp-toolkit new_page) and pass --tab" % (a.id, fell))
+        print("%s: not staged in the app: %s; staging in the agent's tab %s instead" % (a.id, fell, tab),
+              file=sys.stderr)
+    bare = from_file and tabs.whosaid_drafts(argv, ("stage-file",)) and not tab  # #843: never a bare --replace there
+    if a.replace and argv and not bare and (m["state"] == "staged" or (from_file and tab)):
         argv, name = (ad["replace"] if not derived and ad["replace"] else tabs.with_replace(argv) if whosaid
                       else None), "replace"
         if not argv:
@@ -1336,8 +1367,12 @@ def cmd_stage(a):
             # picked from the @ list included, before the ledger says staged. Only with sending on: it is the check
             # send N makes, and with sending off nothing is pressed from this box
             readback(a.id, cfg, tab)
+    if tab:
+        surface.forget(a.id)  # the app no longer holds the stage a later --replace-if-box would compare with
     return _transition(a, "stage", "staged", seen=_already_staged(a, ran=bool(argv)), stagedSha=m.get("sha"),
-                       stagedAt=iso(), stagedTab=tab, unset=("stagedBy",) if tab else ("stagedTab", "stagedBy"))
+                       stagedAt=iso(), stagedTab=tab, stagedSurface="tab" if tab else None, stagedWhy=fell,
+                       unset=("stagedBy",) + (() if tab else ("stagedTab", "stagedSurface"))
+                       + (() if fell else ("stagedWhy",)))
 
 
 def cmd_mark_staged(a):
@@ -1357,7 +1392,9 @@ def cmd_mark_staged(a):
 
 
 def cmd_drop(a):
-    return _transition(a, "drop", "dropped", droppedReason=a.reason or "dropped", reason=a.reason or "dropped")
+    rc = _transition(a, "drop", "dropped", droppedReason=a.reason or "dropped", reason=a.reason or "dropped")
+    surface.forget(a.id)  # #843: the kept copy of its app stage
+    return rc
 
 
 # Issue #619: a person's word records a send only with proof. The human's own shell is the human; DECIDE relays a typed
@@ -1611,6 +1648,11 @@ def cmd_show(a):
     m = get(d, a.id)
     ap = [x for x in read_jsonl(APPROVALS) if isinstance(x, dict) and x.get("id") == a.id]
     out = dict(m, flags=flags(m, d), line=first_line(a.id, m), approvals=ap)
+    if m.get("app") == "teams" and m["state"] in OPEN:
+        try:  # issue #843: where the next stage of this draft goes, and why
+            out["nextStage"] = surface.next_stage(load_config(), m)
+        except Fail as e:
+            out["nextStage"] = {"surface": "unknown", "why": str(e)}
     if a.json:
         print(json.dumps(out, indent=1))
     else:
@@ -2757,15 +2799,33 @@ def stage_for_send(a, cfg):
         if shown["fingerprint"] != fingerprint:
             raise Fail("send: draft changed; show a fresh preview in DECIDE")
         live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"])
+    argv = living.stage_file_argv(cfg["adapter"])
+    # issue #843: a draft already staged in the app with this text is sent from there; else the app first, the agent's
+    # tab as the fallback, as fleet outbox stage does
+    fresh = m["state"] == "staged" and m.get("stagedSha") == m.get("sha")
+    if fresh and m.get("stagedSurface") == "app" and m.get("stagedTab"):
+        return True, tabs.valid(m["stagedTab"])
+    fell = None
     try:
-        tab = tabs.choose(a.id, None, m.get("stagedTab"), "stage into", open_tab=True)
+        where, _why = surface.plan(cfg, argv)
+        if where == "app" and not (fresh and m.get("stagedSurface") == "tab"):
+            tab, fell = surface.stage_in_app(a.id, m, argv, True, False)
+            if tab:
+                _record_stage(a.id, m, tab, "app", None)
+                return True, tab
+        tab = tabs.choose(a.id, None, m.get("stagedTab") if m.get("stagedSurface") != "app" else None, "stage into",
+                          open_tab=True)
+        if fell and not tab:
+            raise Fail("%s was not staged in the app: %s, and there is no agent Teams tab to fall back to" % (a.id, fell))
     except Fail as e:
         raise Fail("send: %s; nothing was staged or sent and the approval still counts" % e)
+    if fell:
+        print("%s: not staged in the app: %s; staging in the agent's tab %s instead" % (a.id, fell, tab),
+              file=sys.stderr)
     # issue #768: with no agent tab too, a draft already staged with this text (OUTBOX ran fleet outbox stage first) is
     # not staged again into its full compose box; the --snapshot send's compare gate checks the box before the press
     if m["state"] == "staged" and m.get("stagedSha") == m.get("sha") and m.get("stagedTab") == tab:
         return True, tab
-    argv = living.stage_file_argv(cfg["adapter"])
     if tab:
         argv = tabs.with_tab(tabs.with_replace(argv), tab, "whosaid", "the stage-file command")
     try:
@@ -2781,16 +2841,24 @@ def stage_for_send(a, cfg):
     if not (isinstance(result, dict) and result.get("staged") is True and result.get("bodyHash") == m.get("sha")):
         raise Fail("send: whosaid did not confirm it staged this exact text of %s; nothing was sent and the approval "
                    "still counts" % a.id)
+    _record_stage(a.id, m, tab, "tab" if tab else None, fell)
+    return True, tab
+
+
+def _record_stage(mid, m, tab, where, why):
+    """The page and surface a stage on send used (issues #711, #843), kept for the read-back and the press."""
+    if where != "app":
+        surface.forget(mid)
     with Locked():
         d = load_ledger()
-        cur = get(d, a.id)
-        if tab:
-            cur.update(stagedTab=tab)
-        else:
-            cur.pop("stagedTab", None)
+        cur = get(d, mid)
+        for k, v in (("stagedTab", tab), ("stagedSurface", where), ("stagedWhy", why)):
+            if v:
+                cur[k] = v
+            else:
+                cur.pop(k, None)
         save_ledger(d)
-    log("whosaid-staged", m, **({"stagedTab": tab} if tab else {}))
-    return True, tab
+    log("whosaid-staged", m, **({"stagedTab": tab} if tab else {}), **({"stagedSurface": where} if where else {}))
 
 
 def send_readback_approval(a, cfg):
@@ -2858,9 +2926,13 @@ def cmd_send(a):
     command = living.snapshot_command(settings["command"]) if staged_now else settings["command"]
     if not staged_now:  # issue #711: a draft staged earlier is sent from the tab it was staged in, an agent's
         with Locked():
-            recorded = get(load_ledger(), a.id).get("stagedTab")
+            row = get(load_ledger(), a.id)
+        recorded = row.get("stagedTab")
         try:
-            tab = tabs.choose(a.id, None, recorded, "press Send in", auto=tabs.is_whosaid_send(command))
+            if row.get("stagedSurface") == "app" and recorded:  # issue #843: staged in the app, sent from the app
+                tab = tabs.valid(recorded)
+            else:
+                tab = tabs.choose(a.id, None, recorded, "press Send in", auto=tabs.is_whosaid_send(command))
         except Fail as e:
             raise Fail("send: %s; nothing was sent and the approval still counts" % e)
     if tab:
@@ -3134,6 +3206,9 @@ def main(argv=None):
                    help="the draft is already staged: run the adapter's replace command to put it back in its chat; "
                         "a draft kept here is replaced in an agent's tab whatever its state (#711)")
     x.add_argument("--tab", help="the browser tab (target id) to stage into; it must be one an agent opened (#711)")
+    x.add_argument("--in-app", action="store_true",
+                   help="stage in the Teams desktop app only: refused, with nothing staged, when that chat's app "
+                        "compose box holds text or the app is down, never moved to an agent's tab (#843)")
     x = sp.add_parser("mark-staged", help="record a stage done by hand in an agent's tab, after a read-back (#711)")
     x.add_argument("id")
     x.add_argument("--tab", required=True)

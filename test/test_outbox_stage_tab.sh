@@ -5,6 +5,8 @@
 # when the tab or the box is wrong. A stub `whosaid` (the only one on PATH) keeps one compose box per tab and, like
 # whosaid's stager, uses the first Teams tab when it gets no --tab. A stub DevTools endpoint (FLEET_CDP_URL) lists the
 # tabs. OUTBOX_TEST_FLEET runs an older tree for the red run. Exit 1 on any FAIL.
+# Issue #843: the stub prints no version, so the kit keeps this #711 tab rule (app first needs whosaid 1.73.0 or later;
+# test_outbox_stage_app_first.py covers it).
 . "$(dirname "$0")/outbox_common.sh"
 
 SB=$T/stub FX=$T/fixture
