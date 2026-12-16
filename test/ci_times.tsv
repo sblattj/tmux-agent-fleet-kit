@@ -43,6 +43,7 @@ test_acp_stop_stuck.sh	62.6
 test_acp_stop_stuck_frozen.sh	86.2
 test_acp_stop_stuck_unconfirmed.sh	86.2
 test_acp_stop_stuck_waits.sh	73.5
+test_adopt_background_job.py	20.0
 test_agy_desk_doorbell.py	2.0
 test_agy_direct_mcp.sh	7.7
 test_agy_noblock.sh	19.8
@@ -308,6 +309,7 @@ test_pane_owner.py	0.2
 test_pane_ownership.sh	108.0
 test_pane_ownership_desks.sh	108.0
 test_pane_retry.sh	17.8
+test_paneless_desk_live.py	12.0
 test_park_process_tree.sh	110.3
 test_parked_desk_cron_wake.py	0.8
 test_parked_desk_cron_wake_e2e.sh	20.0

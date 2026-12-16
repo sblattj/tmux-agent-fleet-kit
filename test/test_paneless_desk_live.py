@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from outbox_living_base import FLEET, HERE  # noqa: E402
 import test_adopt_background_job as abj  # noqa: E402
 from test_adopt_background_job import MESH  # noqa: E402
+from no_host_tick import no_host_tick  # noqa: E402
 
 PO = str(HERE.parent / "lib" / "fleet_pane_owner.py")
 LIB = str(HERE.parent / "lib")
@@ -39,6 +40,7 @@ class PanelessDeskLive(abj.AdoptBackgroundJob):
 
     def setUp(self):
         super().setUp()
+        no_host_tick(self.env, str(self.root))  # the base did it too; these tests run fleet tick themselves (#383)
         rc, out = self.adopt("--pid", str(self.job))
         self.assertEqual(rc, 0, out)
         # ROUTE stays a plain parked desk so the desk checks have something else to report on
