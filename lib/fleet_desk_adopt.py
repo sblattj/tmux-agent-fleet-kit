@@ -25,7 +25,15 @@ time and pane still match; a restarted process is a new pid and needs a new adop
 candidates (pass --pane), with none, when the desk is registered already, and when the caller runs inside the session
 it would adopt: a desk never adopts itself, since the adopted session can approve sends.
 
-CLI: fleet_desk_adopt.py adopt DESK [--pane %N] [--dry-run] | warn | check DESK [--json]
+A desk run as a background job (`claude agents`, started by Claude Code's own daemon, no tmux pane) has no pane to
+find, so `fleet desks adopt DESK --pid N` names its CLI process instead (#836). It asks ps only, never tmux, and
+refuses a pid that is no fleet CLI, that runs under tmux (adopt its pane, so the pane stays bound), that is the parent
+of another CLI process (a daemon or wrapper hosting sessions, never one desk), that another live lane holds, whose
+command line resumes a session other than the row's, and any pid while the desk is registered already. The record is
+{pid, start, pane: null, paneless: true, at, by}; the outbox caller check trusts it only while that pid keeps its start
+time and still has no tmux above it.
+
+CLI: fleet_desk_adopt.py adopt DESK [--pane %N | --pid N] [--dry-run] | warn | check DESK [--json]
 Env: FLEET_STATE, FLEET_TMUX_SOCKET. Python 3.9+, stdlib only."""
 import calendar
 import json
@@ -116,6 +124,22 @@ def chain(pid, table):
 
 def under(pid, ancestor, table):
     return ancestor in chain(pid, table)
+
+
+def tmux_above(pid, table):
+    """The first tmux process above pid (as fleet_outbox._is_tmux reads a comm), or None."""
+    for p in chain(pid, table)[1:]:
+        if os.path.basename(table.get(p, (0, ""))[1] or "").startswith("tmux"):
+            return p
+    return None
+
+
+SESSION_FLAG = re.compile(r"(?:^|\s)(?:--resume|--session-id|-r)(?:=|\s+)([0-9A-Fa-f][0-9A-Fa-f-]{7,})")
+
+
+def argv_sessions(command):
+    """The session ids a CLI command line resumes or names (--resume, -r, --session-id)."""
+    return SESSION_FLAG.findall(command or "")
 
 
 def pane_cli(pane_pid, table, cli=None):
@@ -305,8 +329,9 @@ def _caller_gate(table, cand):
     up = chain(os.getpid(), table)
     for c in cand:
         if c["pid"] in up:
-            raise Refused("this command runs inside pane %s's own session (pid %d): a desk never adopts itself; ROUTE "
-                          "or the human runs it from another pane or shell" % (c["pane"], c["pid"]))
+            where = "pane %s's" % c["pane"] if c.get("pane") else "background session pid %d's" % c["pid"]
+            raise Refused("this command runs inside %s own session (pid %d): a desk never adopts itself; ROUTE "
+                          "or the human runs it from another pane or shell" % (where, c["pid"]))
     import fleet_outbox
     try:
         kind, why, lane = fleet_outbox.resolve_caller_lane()
@@ -320,14 +345,69 @@ def _caller_gate(table, cand):
     raise Refused("only ROUTE or the human adopts a desk (%s)" % why)
 
 
-def adopt(name, pane=None, dry_run=False):
-    import fleet_roster
-    roster = load_roster()
-    entry = roster.get(name)
+def desk_entry(name):
+    entry = load_roster().get(name)
     if not isinstance(entry, dict):
         raise Refused("%s has no roster row: start it with fleet desks up" % name)
     if entry.get("mode") != "desk":
         raise Refused("%s is no standing desk (mode %s): adopt is for desks" % (name, entry.get("mode")))
+    return entry
+
+
+def adopt_pid(name, pid, dry_run=False):
+    """`fleet desks adopt DESK --pid N`: a desk session with no tmux pane, such as a Claude Code background job (#836).
+    ps only; see the module doc for what it refuses."""
+    import fleet_roster
+    entry = desk_entry(name)
+    try:
+        table = proc_table()
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Refused("ps can't answer (%s), so pid %d can't be told; nothing was adopted"
+                      % (" ".join(str(e).split())[:200] or type(e).__name__, pid))
+    if pid <= 1 or pid not in table:
+        raise Refused("no process %d" % pid)
+    cli = table[pid][1]
+    if cli not in ((entry.get("cli"),) if entry.get("cli") else ()) + CLIS:
+        raise Refused("pid %d runs %s, no fleet CLI (%s)" % (pid, cli or "an unnamed command", ", ".join(CLIS)))
+    server = tmux_above(pid, table)
+    if server:
+        raise Refused("pid %d runs under tmux (pid %d): adopt it by its pane with --pane %%N, so the pane stays bound"
+                      % (pid, server))
+    kids = sorted(p for p, (_, comm) in table.items() if p != pid and comm in CLIS and under(p, pid, table))
+    if kids:
+        raise Refused("pid %d is the parent of CLI process %s: a daemon or wrapper that hosts sessions is never one "
+                      "desk; pass the session's own pid" % (pid, ", ".join(str(k) for k in kids[:5])))
+    if pid in _taken(name):
+        raise Refused("pid %d is another live lane's session" % pid)
+    c = check(name, entry, [], table)
+    if c["state"] == REGISTERED:
+        if entry.get("pid") == pid:
+            print("%s already registered: %s" % (name, c["detail"]))
+            return 0
+        raise Refused("%s is registered already (%s): adopt never replaces a live desk" % (name, c["detail"]))
+    sid = entry.get("session_id") or ""
+    named = argv_sessions(proc_command(pid))
+    if sid and named and sid not in named:
+        raise Refused("pid %d resumes session %s, not %s's session %s" % (pid, named[0], name, sid))
+    by = _caller_gate(table, [{"pane": None, "pid": pid}])
+    start = proc_start(pid)
+    if start is None:
+        raise Refused("pid %d's start time can't be read, so nothing was adopted" % pid)
+    line = "%s: background pid %d (%s), no pane" % (name, pid, cli)
+    if dry_run:
+        print("would adopt " + line)
+        return 0
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    fleet_roster.merge(name, {"pid": pid, "pane": None, "status": "live",
+                              "adopted": {"pid": pid, "start": start, "pane": None, "paneless": True, "at": now,
+                                          "by": by}})
+    print("adopted " + line + "; previews and peer_send from it now pass")
+    return 0
+
+
+def adopt(name, pane=None, dry_run=False):
+    import fleet_roster
+    entry = desk_entry(name)
     pane_rows, table = snapshot()
     if pane_rows is None or table is None:
         raise Refused("tmux or ps can't answer (%s), so the desk pane can't be told; nothing was adopted"
@@ -389,22 +469,27 @@ def main(argv):
         print(json.dumps(c) if "--json" in argv else "%s %s: %s" % (name, c["state"], c["detail"]))
         return 0
     if argv[:1] == ["adopt"] and len(argv) >= 2 and not argv[1].startswith("-"):
-        name, pane, dry, rest = argv[1].upper(), None, False, argv[2:]
+        name, pane, pid, dry, rest = argv[1].upper(), None, None, False, argv[2:]
         while rest:
             a = rest.pop(0)
             if a == "--pane" and rest and PANE_ID.match(rest[0]):
                 pane = rest.pop(0)
+            elif a == "--pid" and rest and rest[0].isdigit():
+                pid = int(rest.pop(0))
             elif a == "--dry-run":
                 dry = True
             else:
                 sys.stderr.write("fleet desks adopt: unknown argument %s\n" % a)
                 return 2
+        if pane and pid:
+            sys.stderr.write("fleet desks adopt: --pane and --pid name the session two ways; pass one\n")
+            return 2
         try:
-            return adopt(name, pane, dry)
+            return adopt_pid(name, pid, dry) if pid else adopt(name, pane, dry)
         except Refused as e:
             sys.stderr.write("fleet desks adopt %s: refused: %s\n" % (name, e))
             return 1
-    sys.stderr.write("usage: fleet desks adopt DESK [--pane %N] [--dry-run]\n")
+    sys.stderr.write("usage: fleet desks adopt DESK [--pane %N | --pid N] [--dry-run]\n")
     return 2
 
 

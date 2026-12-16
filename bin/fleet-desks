@@ -20,7 +20,7 @@
 #   fleet desks off DESK [--why TEXT] [--yes] [--no-compact]   turn one desk off until `fleet desks on DESK` (#268):
 #                        it is parked (without the /compact when the desk is busy, #279) and stays down through desks up
 #                        (--reopen too), restore, tick wakes and messages; launches go on without it (lib/fleet_desks_off.py)
-#   fleet desks adopt DESK [--pane %N] [--dry-run]   register the live session of a desk the kit lost track of (resumed
+#   fleet desks adopt DESK [--pane %N | --pid N] [--dry-run]   register the live session of a desk the kit lost track of (resumed
 #                        or started outside desks up, its lane env lost), so outbox previews and peer_send from it pass
 #                        again without a restart (#824): the one pane tagged @fleet-desk <role>, or whose CLI names the
 #                        desk's session id, or --pane. Refuses with two candidates or none, when the desk is registered

@@ -738,9 +738,24 @@ def _live_lanes(table):
                 # issue #824: `fleet desks adopt` registered this pid; it must still run in the pane adopted with it
                 desk_pids[pid] = e["pane"]
                 adopted.add(pid)
+            elif who[1] in ("decide", "outbox") and adoption.adoption_ok(e, pid, table) and e.get("pane") is None \
+                    and e["adopted"].get("paneless") is True and e["adopted"].get("pane") is None \
+                    and _no_tmux_above(pid, table):
+                # #836: `fleet desks adopt --pid` registered a desk with no pane (a background job); it must still
+                # have no tmux above it, so a pane-bound session can never pass as pane-less
+                desk_pids[pid] = None
+                adopted.add(pid)
         if (not pid and isinstance(e.get("pane"), str) and PANE_ID.fullmatch(e["pane"])):
             by_pane.setdefault(e["pane"], []).append(who)
     return by_pid, by_pane, desk_pids
+
+
+def _no_tmux_above(pid, table):
+    """#836: no tmux process above pid; False when its ancestry can't be traced."""
+    try:
+        return _tmux_server(_chain(pid, table), table) is None
+    except OSError:
+        return False
 
 
 ADOPTED = [set()]  # the desk pids the last _live_lanes() took on an adoption record (issue #824), not a launch
