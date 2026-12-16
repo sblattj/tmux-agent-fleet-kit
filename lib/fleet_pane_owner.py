@@ -76,7 +76,9 @@ def list_argv():
 def _tmux(*args):
     """(rc, stdout, stderr) of one tmux call on the fleet's socket; None when tmux can't be run."""
     try:
-        p = subprocess.run(tmux_argv(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        # stdin off the caller's tty: tmux checks TERM on a tty stdin and fails under TERM=unknown (#833)
+        p = subprocess.run(tmux_argv(*args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=15)
     except (OSError, subprocess.SubprocessError):
         return None
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")

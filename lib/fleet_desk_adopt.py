@@ -143,8 +143,10 @@ def panes():
     import fleet_pane_owner as po
     UNREAD.pop("tmux", None)
     try:
+        # stdin off the caller's tty: a tmux client with a tty on stdin checks TERM and fails ("missing or unsuitable
+        # terminal: unknown") under TERM=unknown, as a CI runner's shell has (#833)
         p = subprocess.run(po.tmux_argv("list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}\t#{@fleet-desk}"),
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
     except (OSError, subprocess.SubprocessError) as e:
         UNREAD["tmux"] = "tmux list-panes: %s" % type(e).__name__
         return None
@@ -368,7 +370,7 @@ def adopt(name, pane=None, dry_run=False):
     import fleet_pane_owner as po
     try:  # the tag the next look finds it by; a refusal leaves the adoption in place
         subprocess.run(po.tmux_argv("set-option", "-p", "-t", cand["pane"], "@fleet-desk", _role(name, entry)),
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
     except (OSError, subprocess.SubprocessError):
         pass
     print("adopted " + line + "; previews and peer_send from it now pass")

@@ -719,7 +719,8 @@ def _move_cursor(name, upto):
 def _run(argv):
     """Run argv (no shell) with a 15 s timeout. Returns (ok, detail)."""
     try:
-        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+        # stdin off the caller's tty: a tmux client checks TERM on a tty stdin and fails under TERM=unknown (#833)
+        p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
                            universal_newlines=True)
     except subprocess.TimeoutExpired:
         return False, "timeout after 15s"
