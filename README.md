@@ -1861,6 +1861,14 @@ Opt out with `FLEET_DESK_PASSTHROUGH=0` (any value other than `1` does the same)
 
 On mosh, `fleet show` in auto mode picks block art even with passthrough on, and that's expected: mosh only carries text, so Kitty graphics never reach the screen. A client attached over mosh (Blink, for example) shows the symbols version; a local Ghostty or Kitty client shows the real image. If any attached client is on mosh, auto mode picks symbols for everyone on that pane. `FLEET_GFX=kitty` forces the image path, but a mosh client still shows nothing there.
 
+### Watching a sign-in: `fleet signin-view`
+
+`fleet signin-view` shows the sign-in AUTH is running, the way the human needs it while a phone push is on its way (#858). Text comes first: a header with the sign-in id and site, who asked and why, AUTH's step ladder (asked by, heads-up to DECIDE, your signed-in browser or a fresh sign-in, number to match, back to the lane; each step only from a fact in the auth log, so it never shows a step that did not happen), the number to match in big digits (spaced digits when the pane is too narrow for the banner), and the day's sign-in and anomaly count. Under it is the tab AUTH drives, live at 1 fps (`--fps`, at most 2): a real image on Mac Ghostty or kitty, colored block art on a phone, over mosh or in another terminal, picked by the same rule as `fleet show` (`fleet show --probe` prints that choice without drawing anything). With no sign-in running it says so and waits; `--until-idle` exits when it ends, `--once` draws one screen, `--json` prints the state. Keys: `p` turns the picture off and on, `l` puts the sign-in's last auth log rows in the caption, `q` quits. On Ghostty or kitty the picture is one image that covers exactly its rows (inside tmux as Kitty unicode placeholders), and each new frame deletes the one before by its id, so other panes' images stay.
+
+The picture only ever shows a tab AUTH linked on purpose: `fleet auth tab TARGET_ID` (AUTH only, during a started sign-in; it writes a `tab` row to the auth log and the id to `slot.json`), or a cdp-toolkit lease labelled `auth-<sign-in id>`. It never guesses from the front tab or a URL. Frames come from that page's own CDP websocket (`Page.startScreencast`, every frame acked, at most `--fps` kept; `Page.captureScreenshot` when the tab paints nothing for 3 s), stay in memory and go to chafa on stdin, so no frame touches disk. The view never sends input to the tab or brings it to the front. The browser is the one `fleet browse` uses, or `FLEET_SIGNIN_CDP=http://127.0.0.1:PORT`.
+
+The info pane takes it over through `lib/fleet_signin_view.py`: `takeover()` returns the running sign-in as a dict (or `None` when the slot is free, stale or ended), `lines(state, width, rows, color=False, frame=None, gfx="text")` renders it to at most `rows` lines no wider than `width`, `keys(token, state)` handles the view's keys, and `Watcher().follow(state)` / `.frame()` / `.stop()` streams the linked tab. When `takeover()` turns `None` again the pane hands back.
+
 ## Tests
 
 Run the whole suite with the parallel runner (about a minute on an 18-core Mac, against about 19 minutes one file at a time):
@@ -2022,6 +2030,7 @@ bash test/test_opencode_noblock.sh            # OpenCode start and resume never 
 bash test/test_opencode_v2.sh                 # OpenCode v2 lanes on a stub that refuses the flags v2 refuses: launch, role check, goal, wake, park, reopen (#389)
 FLEET_OPENCODE_LIVE=1 test/test_opencode_live.sh           # the same on your real OpenCode v2 and its configured model, in a throwaway fleet (model calls)
 bash test/test_show.sh                        # fleet show: every mode, mosh viewer, shim drops chafa's set-option, FLEET_DESK_PASSTHROUGH default on, =0 opt-out, never off
+python3 test/test_signin_view.py              # fleet signin-view and fleet auth tab: takeover states, tab link, screen fits width and rows, CDP screencast acked and capped against a headless test browser (skipped when none)
 python3 -m unittest test/test_release_gate.py  # fleet release-gate: legs in parallel, pass, fail, crash, sha mismatch, missing linux leg, timeout, refusals, one leg is not a release pass, the real mac leg, the playbook
 FLEET_PROBE_LIVE=1 test/test_probe_live.sh --cli claude   # launches 2 real lanes: the probe can't shell or write, a worker can
 FLEET_PROBE_ACH=1 test/test_probe_ach.sh                  # the same bar through ach on claude, opencode and kiro (model calls)

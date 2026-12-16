@@ -35,6 +35,10 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
                                                         `resolved`, tells the asking lane; DECIDE gets nothing. On an
                                                         ask a sign-in already closed, the --note is logged as a `note`
                                                         row instead (never dropped)
+  fleet auth tab TARGET_ID [--signin A<n>]              AUTH only: link the sign-in in progress (or --signin) to the
+                                                        browser tab AUTH drives for it, by CDP target id. Logs a `tab`
+                                                        row and puts `tab` on slot.json, so `fleet signin-view` and
+                                                        the info pane show that tab and no other (#858)
   fleet auth note A<n> --note N [--quote Q]             anyone: add a correction or a later finding to any row id (an
                                                         ask, a sign-in, a push). Logs a `note` row with that id; the
                                                         rows it annotates are never rewritten. No verdict changes
@@ -106,11 +110,11 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
 Files, all under $FLEET_STATE/auth/:
   auth-log.jsonl   append-only, one row per event: {id, at, event, by, for, what, flow?, why?, match?, result?, note?,
                    ask?, quote?, near?, signins?, when?, lane?, url?, site?, identity?, identityMatch?, expected?}. event is requested | resolved | started | number-shown | ended |
-                   confirmed | push-unexpected | wrong-account | note | breach | human-started | blocked-open | expected | slot-broken | freeze | thaw | token-check | token-renew | token-keys |
+                   confirmed | push-unexpected | wrong-account | note | tab (target: the CDP target id AUTH drives, #858) | breach | human-started | blocked-open | expected | slot-broken | freeze | thaw | token-check | token-renew | token-keys |
                    token-restore | token-rotate | claude-login | mcp-login | idp-front (those carry host, owner, step, result, expires; token-keys carries key ids and titles; idp-front carries
                    idp (origin only), result, secs, restored, step and sign_in (claude-login); never a token or key). `when` is the
                    moment a breach or expected prompt happened, which trace matches as well as `at`. Rows are never rewritten or deleted.
-  slot.json        the sign-in in progress ({id, at, by, for, what, flow}); absent when the slot is free
+  slot.json        the sign-in in progress ({id, at, by, for, what, flow, tab?}); absent when the slot is free
   freeze.json      present while sign-ins are frozen ({at, by, reason})
   helpers.json     optional, written by the human, never by the kit: [{name, ref, use}] pointing at their own local
                    scripts and skills ($FLEET_AUTH_HELPERS overrides the path). The kit ships no helper content.
@@ -632,6 +636,38 @@ def end(rid, result, note="", site="", verified=None, cdp_base=""):
         except (OSError, ValueError):
             res = None
     return row, res
+
+
+TARGET_ID_CHARS = set("0123456789ABCDEFabcdef")
+
+
+def tab(target, rid=""):
+    """AUTH (#858): link a running sign-in to the browser tab AUTH drives for it, by CDP target id. A `tab` row (the
+    sign-in's id, target) and `tab` on slot.json when it is the slot's sign-in. The sign-in view
+    (lib/fleet_signin_view.py) watches that tab and no other: no link, no picture. An id only, never a URL or a title."""
+    _guard_signin("link a sign-in to its tab")
+    target = (target or "").strip()
+    if not (16 <= len(target) <= 64 and set(target) <= TARGET_ID_CHARS):
+        raise Refused("a tab is its CDP target id (16 to 64 hex characters, as /json/list shows it): %r" % target)
+    with _Locked():
+        rows = read_log()
+        slot = read_slot()
+        if not rid:
+            if not slot:
+                raise Refused("no sign-in in progress: name one with --signin A<n>")
+            rid = slot.get("id")
+        st = [r for r in rows if r.get("id") == rid and r.get("event") == "started"]
+        if not st:
+            raise Refused("no started sign-in %s in the auth log" % rid)
+        if any(r.get("id") == rid and r.get("event") == "ended" for r in rows):
+            raise Refused("sign-in %s already ended" % rid)
+        st = st[-1]
+        row = {"id": rid, "at": now_iso(), "event": "tab", "by": me(), "for": st.get("for"), "what": st.get("what"),
+               "target": target}
+        _append(row)
+        if slot and slot.get("id") == rid:
+            _write_json(slot_path(), dict(slot, tab=target))
+    return row
 
 
 def resolve(rid, note):
@@ -1221,7 +1257,7 @@ def fmt(r):
     bits = ["%s %s %-19s by=%s for=%s" % (r.get("at"), r.get("id"), r.get("event"), r.get("by"), r.get("for")),
             "what=%s" % json.dumps(r.get("what"))]
     for k in ("on", "closedBy", "when", "server", "host", "owner", "step", "result", "site", "identity", "identityMatch",
-              "expected", "login", "expires", "sign_in", "flow", "match", "ask", "url",
+              "expected", "login", "expires", "sign_in", "flow", "match", "ask", "url", "target",
               "why", "note", "quote"):
         if r.get(k):
             bits.append("%s=%s" % (k, json.dumps(r[k]) if k in ("why", "note", "quote") else r[k]))
@@ -1259,6 +1295,9 @@ def main(argv=None):
                                               "identities.json site named in --what)")
     e.add_argument("--cdp-base", default="", help="the browser a web sign-in ran in, for its whoami (a --flow "
                                                   "password sign-in's own profile, #714)")
+    tb = sp.add_parser("tab", help="AUTH only: link the running sign-in to the tab AUTH drives (CDP target id, #858)")
+    tb.add_argument("target")
+    tb.add_argument("--signin", default="", help="the sign-in, A<n> (default: the one in the slot)")
     rs = sp.add_parser("resolve", help="AUTH only: close an open ask fixed with no sign-in, tell the asking lane")
     rs.add_argument("id")
     rs.add_argument("--note", required=True, help="how it was fixed")
@@ -1414,6 +1453,9 @@ def main(argv=None):
                 print("OK %s %s: %s" % (row["id"], row["result"], row["what"]))
             if res:
                 print("told %s: %s" % (row["for"], res))
+        elif args.cmd == "tab":
+            row = tab(args.target, args.signin)
+            print("OK %s tab %s: fleet signin-view shows this tab while the sign-in runs" % (row["id"], row["target"]))
         elif args.cmd == "resolve":
             row, res = resolve(args.id, args.note)
             if row["event"] == "already-closed":

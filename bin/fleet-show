@@ -2,6 +2,7 @@
 # fleet-show: put an image (PNG, SVG, ...) in this pane the best way every viewer can see it (issue #41). Dispatched as `fleet show`.
 #
 #   fleet show IMAGE [--text SUMMARY]
+#   fleet show --probe        print only the mode it would pick (kitty, symbols or text) and why, draw nothing (#858)
 #
 # Draws IMAGE with chafa, then always prints one text line: SUMMARY, else the sidecar IMAGE-without-extension.txt
 # (or IMAGE.txt), else "image: <file name>". On stderr it prints `fleet-show: mode=<m> (<why>)` before drawing, so a
@@ -33,19 +34,22 @@ SHIMDIR=$ROOT/lib/fleet-show-shim
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 2; }
 
-img= text= have_text=0
+img= text= have_text=0 probe=0
 while [ $# -gt 0 ]; do
   case $1 in
     --text) [ $# -ge 2 ] || usage; text=$2; have_text=1; shift 2 ;;
+    --probe) probe=1; shift ;;
     -h|--help) usage ;;
     -*) die "unknown argument $1" ;;
     *) [ -z "$img" ] || die "one IMAGE only (got $img and $1)"; img=$1; shift ;;
   esac
 done
+if [ "$probe" = 0 ]; then
 [ -n "$img" ] || usage
 [ -f "$img" ] || die "no such image: $img"
+fi
 
-if [ "$have_text" = 0 ]; then
+if [ "$have_text" = 0 ] && [ "$probe" = 0 ]; then
   for f in "${img%.*}.txt" "$img.txt"; do
     if [ -f "$f" ] && [ "$f" != "$img" ]; then text=$(head -n 1 "$f"); have_text=1; break; fi
   done
@@ -128,6 +132,8 @@ esac
 if [ "$mode" != text ] && ! command -v "$CHAFA" >/dev/null 2>&1; then
   why="chafa not installed (wanted $mode: $why)"; mode=text
 fi
+
+if [ "$probe" = 1 ]; then printf '%s %s\n' "$mode" "$why"; exit 0; fi
 
 cols= rows=
 if [ -n "${FLEET_SHOW_SIZE:-}" ]; then cols=${FLEET_SHOW_SIZE%x*}; rows=${FLEET_SHOW_SIZE#*x}
