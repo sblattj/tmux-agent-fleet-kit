@@ -506,10 +506,13 @@ fleet decisions queue release [on|off|status] [--for DURATION] [--repo REPO]... 
                                          take (a call due within 30 minutes keeps its slot; only a release call fills it), and prints
                                          `Release push: release calls first. N others wait.` first. Answer checks and receipts are
                                          unchanged. An invalid setting warns `Invalid releaseQueue setting. Release push is off.`
-fleet decisions queue input [--shown RECEIPT] [--send-card N ID VERSION] [--context calls|quiz] [--card RECEIPT] "<words>"
+fleet decisions queue input [--shown RECEIPT] [--send-card N ID VERSION]... [--context calls|quiz] [--card RECEIPT] "<words>"
                                          DECIDE's typed line. Human or DECIDE only (exit 4 otherwise). Prints one JSON line, exit 0:
                                          {"route":"quiz"} when --context quiz; {"route":"send",number,id,version} for `send N` with
-                                         a matching --send-card (else exit 1); {"route":"sent",number,id,version,run,note} for
+                                         a matching --send-card (else exit 1); {"route":"sends",words,sends:[{number,id,version}],run} for
+                                         one line of only `send N send M`, each with its own --send-card (a repeated N counts once; a
+                                         missing or second card for one N, or any other text, refuses the line, exit 1; `run` is the
+                                         one `fleet outbox` argv that approves all of them or none, #896); {"route":"sent",number,id,version,run,note} for
                                          `sent [N]`, `confirm sent N` or `not sent [N]` (`run` is a `fleet outbox` argv or null, nothing recorded here;
                                          exit 1 when no copied, unclear, approved or waiting draft is shown as N (for `not sent N`: also none sent on a word), and without
                                          N when several drafts or a call are showing, the queue file can't be read, or the draft was
@@ -1356,6 +1359,13 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   With `send.require_typed_turn: true`, `--turn` must name an unused row of `outbox/decide-turns.jsonl` (`{id, at, text, human:
   true}`) with exactly these words. The info pane writes those rows for its own approvals; DECIDE doesn't yet, so with only
   DECIDE leave the key false, or every DECIDE approval is refused.
+- `approve --words 'send N send M' --send-card N ID VERSION --send-card M ID VERSION [--decision DID]` (#896): the live
+  DECIDE desk only, never with ID, `--version` or `--from-info-pane`. The words are exactly `send NUMBER` per card, in
+  order, each number and draft once. Every check of a single approve runs for every draft under one lock, then all rows
+  (each with its own `words: send N`, `replies` and the whole line as `typedLine`) land in one atomic replace of
+  `approvals.jsonl`, or none do. A refusal names the number (`send N (ID): why. Nothing on the line was approved`) and keeps
+  its exit code, 4 or 1. A draft already approved at this version is kept, not doubled. `--turn` and
+  `send.require_typed_turn` refuse a line of more than one.
 - `--from-info-pane` (preview, approve, mark-sent, mark-unsent; #683, lib/fleet_info_pane_send.py): the caller must be the
   kit's info pane (`fleet_burn_pane.py` in the pane a desk window names in `@fleet-desk-burn-pane`, its stdin that pane's tty,
   no lane or `FLEET_ROLE` in its ancestry). Every verb but preview also needs `--turn` naming an `outbox/decide-turns.jsonl`

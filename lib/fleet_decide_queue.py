@@ -944,7 +944,52 @@ def call_showing(shown):
     return bool(unreadable) or any(slots)
 
 
-def route_input(words, context, shown, send_card=None, card=None):
+SEND = r"send\s+([1-9][0-9]*)"
+
+
+def several_sends(text):
+    """The numbers of one line made only of `send N send M`, each once, in order. None for anything else."""
+    if len(text.splitlines()) != 1 or not re.fullmatch(r"%s(?:\s+%s)+" % (SEND, SEND), text, re.I):
+        return None
+    return list(dict.fromkeys(re.findall(SEND, text, re.I)))
+
+
+def shown_card(number, cards):
+    """(id, version) of the one displayed card with this number, or a refusal that names the number."""
+    mine = {tuple(card[1:]) for card in cards if card[0] == number}
+    if not mine:
+        old = fleet_outbox_numbers.wrong("send " + number, mesh.state_dir())
+        raise ValueError("Send %s needs its displayed draft preview.%s" % (number, " (%s)" % old if old else ""))
+    if len(mine) > 1:
+        raise ValueError("Send %s was given with two different cards." % number)
+    draft_id, version = mine.pop()
+    if not draft_id or not version:
+        raise ValueError("Send %s: the displayed draft preview needs an ID and version." % number)
+    return draft_id, version
+
+
+def sends_route(words, numbers, cards):
+    """Issue #896: each number with the card shown for it. One that has none refuses the whole line."""
+    sends, seen = [], {}
+    for number in numbers:
+        try:
+            draft_id, version = shown_card(number, cards)
+        except ValueError as exc:
+            raise ValueError("%s Nothing on the line was approved." % exc)
+        if draft_id in seen:
+            raise ValueError("Send %s and send %s name the same draft %s, so one of those cards is old. Nothing on the line "
+                             "was approved." % (seen[draft_id], number, draft_id))
+        seen[draft_id] = number
+        sends.append({"number": int(number), "id": draft_id, "version": version})
+    plain = " ".join("send " + number for number in numbers)
+    run = ["fleet", "outbox", "approve", "--words", plain]
+    for send in sends:
+        run += ["--send-card", str(send["number"]), send["id"], send["version"]]
+    print(json.dumps({"route": "sends", "text": words, "words": plain, "sends": sends, "run": run}))
+    return 0
+
+
+def route_input(words, context, shown, send_cards=None, card=None):
     decisions.human_only("handle DECIDE input")
     handled = fleet_decide_lessons.handle(words, card)
     if handled is not None:
@@ -954,15 +999,14 @@ def route_input(words, context, shown, send_card=None, card=None):
         print(json.dumps({"route": "quiz", "text": words}))
         return 0
     if re.match(r"send(?:\s|$)", text, re.I):
-        send = re.fullmatch(r"send\s+([1-9]\d*)", text, re.I)
+        several = several_sends(text) or []
+        if len(several) > 1:
+            return sends_route(words, several, send_cards or [])
+        send = re.fullmatch(r"send\s+([1-9]\d*)", "send " + several[0] if several else text, re.I)
         if not send:
-            raise ValueError("Use send NUMBER for a displayed draft.")
-        if not send_card or send_card[0] != send[1]:
-            old = fleet_outbox_numbers.wrong(text, mesh.state_dir())
-            raise ValueError("Send %s needs its displayed draft preview.%s" % (send[1], " (%s)" % old if old else ""))
-        _, draft_id, version = send_card
-        if not draft_id or not version:
-            raise ValueError("The displayed draft preview needs an ID and version.")
+            raise ValueError("Use send NUMBER for a displayed draft. For several, the line holds only send NUMBER send "
+                             "NUMBER. Nothing was approved.")
+        draft_id, version = shown_card(send[1], send_cards or [])
         print(json.dumps({"route": "send", "text": words, "words": "send " + send[1], "number": int(send[1]),
                           "id": draft_id, "version": version}))
         return 0
@@ -1003,7 +1047,8 @@ def main(args):
     if args[:1] == ["input"]:
         parser = argparse.ArgumentParser(prog="fleet decisions queue input")
         parser.add_argument("--shown")
-        parser.add_argument("--send-card", nargs=3, metavar=("NUMBER", "ID", "VERSION"))
+        parser.add_argument("--send-card", nargs=3, action="append", metavar=("NUMBER", "ID", "VERSION"),
+                            help="a draft card on screen; once per number for `send N send M`")
         parser.add_argument("--context", choices=("calls", "quiz"), default="calls")
         parser.add_argument("--card", metavar="RECEIPT")
         parser.add_argument("words")

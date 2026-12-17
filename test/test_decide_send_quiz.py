@@ -62,6 +62,21 @@ class SendDuringQuiz(desk.Base):
         self.approve(route["version"], route["words"])
         self.assertEqual(len(self.approvals()), 1)
 
+    def test_a_line_of_sends_approves_nothing_at_a_quiz(self):
+        """Issue #896: the quiz says what to type after it, also for a form that no line of sends may have."""
+        before, n = self.practice(), self.number
+        for words in ("send %d send 9", "send %d, send 9", "send %d and send #09"):
+            for screen in (self.screen, ""):
+                with self.subTest(words=words, receipt=bool(screen)):
+                    out = self.typed(words % n, screen, self.shown, rc=4)
+                    self.assertNotIn('"route"', out)
+                    self.assertIn("then send %d send 9." % n if screen else "Nothing was recorded.", out)
+                    self.assertEqual((self.approvals(), self.sent(), self.practice()), ([], [], before))
+        self.typed("skip", self.typed("learn"))
+        for words in ("send %d, send %d" % (n, n), "send %d and send %d" % (n, n)):
+            self.assertIn("Nothing was approved", self.typed(words, shown=self.shown, rc=1))
+        self.assertEqual(self.approvals(), [])
+
     def test_sent_number_is_neither_a_quiz_answer_nor_a_record(self):
         before = self.practice()
         self.sending(False)  # now the draft is one to copy, so sent NUMBER has a route

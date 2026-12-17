@@ -564,6 +564,9 @@ def call_words(words):
     sent = re.fullmatch(r"(?:(not)[\s-]+)?(sent|send(?=.*\d))(?:[\s#]*0*([1-9]\d*))?", text, re.I)
     if sent:  # the send path takes only the plain form, so "sent #02" becomes "sent 2"
         return " ".join(filter(None, sent.groups()))
+    one_send = r"(not[\s-]+)?(sent|send)[\s#]*0*([1-9]\d*)"
+    if re.fullmatch(r"%s(?:[\s,;.&!]*(?:and\s+)?%s)+" % (one_send, one_send), text, re.I):  # a line of them, issue #896
+        return " ".join(("not " if no else "") + verb + " " + number for no, verb, number in re.findall(one_send, text, re.I))
     if re.fullmatch(r"later(\s+Q?[1-9]\d*)?(\s+(until\s+)?(tomorrow|\d\S*))?", text, re.I):
         return text
     opened = {row["id"]: row for row in mesh.decisions() if row.get("status") == "open"}

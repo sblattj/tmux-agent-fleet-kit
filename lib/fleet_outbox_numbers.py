@@ -2,8 +2,8 @@
 number somebody remembered can be an old one. The kit builds the line that says a draft is ready (`fleet outbox tell`),
 and a message or call from OUTBOX that names a number which isn't current is refused with the current one.
 
-It reads ledger.json and approvals.jsonl only and takes no lock: every write replaces the first whole, and only adds lines
-to the second."""
+It reads ledger.json and approvals.jsonl only and takes no lock: every write replaces the first whole, and adds lines to
+the second or replaces it whole."""
 import calendar
 import hashlib
 import json
