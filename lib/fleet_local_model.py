@@ -367,8 +367,8 @@ def looks_up(path):
     except (ValueError, RecursionError):
         text = text.replace("\\/", "/")
         strings = [text] + re.findall(r'"([^"\n]*)"', text)
-    paths = [p for s in strings for p in re.findall(r"\{file:([^}]*)\}", s)]
-    paths += [s for s in strings if not re.search(r"\s", s)]  # a path, not a sentence that says ../
+    # a sentence that starts with ../ counts too: refused with a plain message beats a path that silently breaks
+    paths = [p for s in strings for p in re.findall(r"\{file:([^}]*)\}", s)] + strings
     return any(os.path.normpath(p.strip()).split("/")[0] == ".." for p in paths)
 
 
