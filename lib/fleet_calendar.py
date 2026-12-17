@@ -167,7 +167,8 @@ def whosaid_bin():
 
 
 def _attendee_names(ev):
-    """Display names only (never an email) for the opt-in forward; the sender's scrubber cuts them to first names."""
+    """Display names only (never an email) for the opt-in forward; the sender's scrubber cuts them to initials
+    (#868)."""
     out = []
     for a in ev.get("attendees") or []:
         name = a.get("name") if isinstance(a, dict) else a

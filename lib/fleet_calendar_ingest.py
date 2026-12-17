@@ -18,7 +18,8 @@ the relay recorded (its `from`), never the record's own `fleet` field: a record 
                                      https://www.googleapis.com/auth/calendar.app.created (make secondary calendars
                                      and write events on them; calendar.events alone cannot create a calendar)
   store    $FLEET_STATE/calendar/fleet-events/<fleet>.jsonl, mode 600: the latest applied CAL-EVENT per uid, one
-           record per line as it came (a cancel is kept as its op=cancel record). The conflicts part reads this dir.
+           record per line as it came with names cut (#868; a cancel is kept as its op=cancel record). The
+           conflicts part reads this dir.
   state    $FLEET_STATE/calendar/forward/state.json: per fleet the sub-calendar id. ingest.jsonl next to it logs one
            row per record: the transfer, the line number, the uid (when it is one), the result and, for a refusal,
            the reason. Never a title, time or attendee.
@@ -26,7 +27,11 @@ the relay recorded (its `from`), never the record's own `fleet` field: a record 
 Per record, in file order:
   - validate: exactly the schema's keys (a key outside it is refused), v 1, fleet = the relay's fleet, uid 64 hex,
     op upsert|cancel, start/end ISO 8601 with an offset and end after start, allDay bool, busy busy|free|tentative,
-    title 1..200 printable chars, attendees a list of first names (one word each), updated ISO with an offset.
+    title 1..200 printable chars, attendees a list of initials (J.D.; a one-word first name from a sender before
+    #868 is still taken), updated ISO with an offset.
+  - no names (#868): an attendee that is not initials becomes its initial (Jane gives J.), and that name is cut out of
+    the title; with this fleet's own [calendar_forward] attendees = "none" the attendees are dropped. The store and
+    the event get the result, never the name.
     A cancel needs only v, fleet, uid, op and updated.
   - one way only, failing closed: unless [calendar_forward] primary is set and equals this fleet's relay.json
     self.name, every line is refused. The primary fleet's own name is refused too: its own times stay
@@ -36,7 +41,8 @@ Per record, in file order:
   - the fleet's sub-calendar ("Fleet FLEET") is created when the state has none (calendars.insert).
   - upsert: insert with the uid as the Google event id (a uid is lowercase hex, valid base32hex), or update it when
     it is known; a 409 on insert (the id exists, e.g. a cancelled event) becomes an update. Every event is private
-    (visibility private), has no reminders and no Google attendees (first names go in the description), and is
+    (visibility private), has no reminders and no Google attendees (the initials go in the description as
+    "With: J.D., O.H.", or there is none), and is
     written with sendUpdates=none. busy maps to transparency opaque, free to transparent, tentative to status
     tentative. allDay writes date bodies (end date exclusive, as Google wants).
   - cancel: delete the event; a 404 or 410 counts as done.
@@ -67,7 +73,9 @@ KEYS = ("v", "fleet", "uid", "op", "start", "end", "allDay", "busy", "title", "a
 CANCEL_KEYS = ("v", "fleet", "uid", "op", "updated")
 BUSY = {"busy": ("opaque", "confirmed"), "free": ("transparent", "confirmed"), "tentative": ("opaque", "tentative")}
 UID = re.compile(r"[0-9a-f]{64}")
+# what a record may carry: initials (J.D.), or a one-word first name from a sender before #868 (no_names cuts it)
 FIRST_NAME = re.compile(r"[^\W\d_][\w'.-]{0,39}")
+INITIALS = re.compile(r"(?:[^\W\d_]\.){1,2}")
 MAX_LINE = 8192
 MAX_TITLE = 120
 MAX_ATTENDEES = 20
@@ -118,7 +126,8 @@ def load_forward():
     if t["ingest_fleets"] and not t["ingest_token"]:
         raise W.Usage("[calendar_forward] ingest_token must be a credential reference (env:, keychain: or cmd:), "
                       "not a literal")
-    return {"token": t["ingest_token"], "fleets": list(t["ingest_fleets"]), "primary": t["primary"]}
+    return {"token": t["ingest_token"], "fleets": list(t["ingest_fleets"]), "primary": t["primary"],
+            "attendees": t["attendees"]}
 
 
 def drop_root(arg):
@@ -273,8 +282,35 @@ def _date(v, key):
         raise Refused("%s of an all-day event must be a date" % key)
 
 
-def validate(rec, fleet):
-    """The checked record. Raises Refused with a reason that names no value of the record."""
+def initials_of(n):
+    """J.D. stays J.D.; a first name from a sender before #868 becomes its initial (Jane gives J.)."""
+    if INITIALS.fullmatch(n) and n == n.upper():
+        return n
+    parts = [w for w in re.split(r"[\s.]+", n) if w]
+    return "".join(w[0].upper() + "." for w in parts[:1] + parts[1:][-1:])
+
+
+def no_names(title, attendees, mode="initials"):
+    """(title, attendees) with no name in either (#868): attendees as initials ([] when this fleet's own
+    [calendar_forward] attendees = "none"), and a name an older sender left in the title cut out of it."""
+    names = [n for n in attendees if not (INITIALS.fullmatch(n) and n == n.upper())]
+    for n in names:
+        for w in re.split(r"[\s.]+", n):
+            if len(w) > 1:
+                title = re.sub(r"(?i)(?<!\w)%s(?!\w)" % re.escape(w), " ", title)
+    if names:
+        title = " ".join(title.split()).strip(" -:|,/;") or "busy"
+    out = []
+    for n in attendees if mode == "initials" else []:
+        i = initials_of(n)
+        if i not in out:
+            out.append(i)
+    return title, out
+
+
+def validate(rec, fleet, attendees="initials"):
+    """The checked record, with no name in it (no_names). Raises Refused with a reason that names no value of the
+    record."""
     if not isinstance(rec, dict):
         raise Refused("not a JSON object")
     extra = sorted(set(rec) - set(KEYS))
@@ -313,8 +349,9 @@ def validate(rec, fleet):
     a = rec["attendees"]
     if not isinstance(a, list) or len(a) > MAX_ATTENDEES or len(set(a)) != len(a) or \
             not all(isinstance(n, str) and FIRST_NAME.fullmatch(n) for n in a):
-        raise Refused("attendees must be at most %d distinct first names" % MAX_ATTENDEES)
-    out.update(start=start, end=end, allDay=rec["allDay"], busy=rec["busy"], title=t.strip(), attendees=a)
+        raise Refused("attendees must be at most %d distinct initials" % MAX_ATTENDEES)
+    title, a = no_names(t.strip(), a, attendees)
+    out.update(start=start, end=end, allDay=rec["allDay"], busy=rec["busy"], title=title, attendees=a)
     return out
 
 
@@ -461,7 +498,7 @@ def ingest(fleet, xfer, path, dry_run=False, api=None):
                 raise Refused("not JSON")
             if isinstance(rec, dict) and isinstance(rec.get("uid"), str) and UID.fullmatch(rec["uid"]):
                 uid = rec["uid"]
-            chk = validate(rec, fleet)
+            chk = validate(rec, fleet, fw["attendees"])
         except Refused as e:
             note(n, uid, "refused", str(e))
             code = 1
@@ -486,7 +523,8 @@ def ingest(fleet, xfer, path, dry_run=False, api=None):
                 save_state(st)
                 note(n, uid, "created-calendar")
             res = g.upsert(fs["calendar_id"], uid, event_body(chk), live)
-        store[uid] = rec
+        # what is stored is what was written: no name an older sender sent is kept (#868)
+        store[uid] = dict(rec, title=chk["title"], attendees=chk["attendees"]) if chk["op"] == "upsert" else rec
         save_store(fleet, store)
         note(n, uid, res)
     return results, code

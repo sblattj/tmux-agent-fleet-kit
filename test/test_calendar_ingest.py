@@ -114,7 +114,7 @@ class Stub:
 def up(uid, updated, **kw):
     r = {"v": 1, "fleet": "alpha", "uid": uid, "op": "upsert", "start": "2030-01-10T15:00:00Z",
          "end": "2030-01-10T16:00:00Z", "allDay": False, "busy": "busy", "title": SECRET_TITLE,
-         "attendees": ["Jane", "Omar"], "updated": updated}
+         "attendees": ["J.D.", "O.H."], "updated": updated}
     r.update(kw)
     return r
 
@@ -223,7 +223,7 @@ class ApplyTest(Base):
         self.assertEqual(ev["reminders"], {"useDefault": False})
         self.assertEqual(ev["transparency"], "opaque")
         self.assertEqual(ev["summary"], SECRET_TITLE)
-        self.assertIn("Jane, Omar", ev["description"])
+        self.assertEqual(ev["description"], "With: J.D., O.H.")
         self.assertEqual(w[1]["query"].get("sendUpdates"), ["none"])
         self.assertEqual(w[1]["auth"], "Bearer tok-test-123")
         st = os.stat(os.path.join(self.state, "calendar", "fleet-events", "alpha.jsonl"))
@@ -266,6 +266,29 @@ class ApplyTest(Base):
         code, doc, err = self.ingest(os.path.join(self.drop, "alpha", x, "cal-events.jsonl"))
         self.assertEqual(code, 0, err)
         self.assertEqual((doc["from"], doc["xfer"]), ("alpha", x))
+
+
+class NoNamesTest(Base):
+    """#868: no name reaches the calendar or the store, even from a sender before #868 that sent first names."""
+    def test_old_sender_first_names_become_initials(self):
+        code, doc, err = self.ingest(self.transfer([up(UID_A, "2030-01-10T12:00:00Z", title="Sync Jane / Omar",
+                                                       attendees=["Jane", "Omar"])]))
+        self.assertEqual(code, 0, err)
+        ev = self.stub.writes()[-1]["body"]
+        self.assertEqual((ev["summary"], ev["description"]), ("Sync", "With: J., O."))
+        stored = json.dumps(self.store())
+        for name in ("Jane", "Omar"):
+            self.assertNotIn(name, stored)
+            self.assertNotIn(name, json.dumps(self.stub.writes()))
+        self.assertEqual((self.store()[UID_A]["title"], self.store()[UID_A]["attendees"]), ("Sync", ["J.", "O."]))
+
+    def test_primary_attendees_none_writes_no_with_line(self):
+        self.config('[calendar_forward]\nenabled = true\nprimary = "home"\ningest_fleets = ["alpha"]\n'
+                    'ingest_token = "env:CALINGEST_TOKEN"\nattendees = "none"\n')
+        code, doc, err = self.ingest(self.transfer([up(UID_A, "2030-01-10T12:00:00Z")]))
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("description", self.stub.writes()[-1]["body"])
+        self.assertEqual(self.store()[UID_A]["attendees"], [])
 
 
 class ReplayTest(Base):
