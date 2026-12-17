@@ -583,19 +583,35 @@ def _open_files(root):
                 yield line[1:]
 
 
+def _subagent_roots(path):
+    """Issue #871: the threads a subagent rollout hangs off (its root, its parent), from its session_meta line.
+    Empty for a root thread or a rollout with no readable meta."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            payload = json.loads(f.readline()).get("payload") or {}
+        if payload.get("thread_source") != "subagent" and not payload.get("parent_thread_id"):
+            return set()
+        return {payload.get("session_id"), payload.get("parent_thread_id")} - {None, payload.get("id")}
+    except (OSError, ValueError, AttributeError):
+        return set()
+
+
 def pane_session(name, pane):
-    """Use the writable rollout in this pane's tree. Readers and other panes cannot establish its session ID."""
+    """Use the writable rollout in this pane's tree. Readers and other panes cannot establish its session ID.
+    A subagent thread's rollout, written by the same Codex process, belongs to its root when that root is open
+    here too (issue #871); two unrelated roots still prove nothing."""
     root = mesh._tmux_out("display-message", "-p", "-t", pane, "#{pane_pid}")
     if not root or not root.strip().isdigit():
         return None
     home = codex_home(name) / "sessions"
-    found = set()
+    found = {}
     for raw in _open_files(int(root)):
         path = Path(raw)
         match = ROLLOUT_ID.fullmatch(path.name)
         if path.is_absolute() and match and home in path.parents:
-            found.add(match[1])
-    return next(iter(found)) if len(found) == 1 else None
+            found.setdefault(match[1], path)
+    owners = {sid for sid, path in found.items() if not _subagent_roots(path) & found.keys()}
+    return next(iter(owners)) if len(owners) == 1 else None
 
 
 def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None, moving=False):

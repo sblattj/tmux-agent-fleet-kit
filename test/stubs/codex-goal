@@ -90,6 +90,24 @@ except OSError:
 # $FLEET_STATE/stub-codex.footer-gap draws that blank row without dropping Enters (test_codex_resume_no_rename.sh)
 startup_mode = startup_drop > 0 or (state / "stub-codex.footer-gap").exists()
 switched = False
+# Issue #871: with $FLEET_STATE/<name>.spawn present, a ...SUBAGENT lane spawns a subagent thread and a ...ROGUE lane
+# opens an unrelated root thread. Codex keeps each extra rollout open for writing in this same process, with
+# session_meta as codex 0.177 writes it (a subagent names its root in session_id and parent_thread_id).
+extra = None
+spawns = name.endswith(("SUBAGENT", "ROGUE"))
+
+
+def spawn():
+    global extra
+    other = str(uuid.uuid4())
+    meta = {"cwd": os.getcwd(), "id": other, "session_id": other, "thread_source": "user", "source": "cli"}
+    if name.endswith("SUBAGENT"):
+        meta.update(session_id=sid, parent_thread_id=sid, thread_source="subagent",
+                    source={"subagent": {"thread_spawn": {"parent_thread_id": sid, "depth": 1}}})
+    extra = path.with_name(f"rollout-stub-{other}.jsonl").open("a")
+    extra.write(json.dumps({"type": "session_meta", "payload": meta}) + "\n")
+    extra.flush()
+    (state / f"{name}.extra").write_text(other)
 # Issue #701: $FLEET_STATE/stub-codex.person-draft holds text a person types into this process's box, landing
 # stub-codex.person-draft-delay seconds (default 1) after start: a draft the kit must never touch. Read once per start.
 try:
@@ -148,6 +166,11 @@ while True:
             (state / f"{name}.person-typed").write_text(person_text)
             person_text = ""
             draw()
+            continue
+    if spawns and extra is None:
+        if (state / f"{name}.spawn").exists():
+            spawn()
+        if not select.select([sys.stdin.fileno()], [], [], 0.1)[0]:
             continue
     raw = os.read(sys.stdin.fileno(), 4096)
     if not raw:
