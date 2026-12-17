@@ -546,6 +546,24 @@ class TestLocalParts(unittest.TestCase):
         os.symlink(moved, theirs)
         with self.assertRaisesRegex(self.relay.RelayConfigError, "key_file"):
             self.relay.load_config()
+        os.unlink(theirs)
+        os.rename(moved, theirs)
+        kept = os.path.join(self.state, "kept")  # the further relay's token is itself a link to a file elsewhere
+        os.rename(os.path.join(theirs, "token"), kept)
+        os.symlink(kept, os.path.join(theirs, "token"))
+        for path in (os.path.join(theirs, "token"), link):
+            with open(self.first, "w") as f:
+                json.dump(dict(good, relay=dict(good["relay"], token_file=path)), f)
+            with self.subTest(path), self.assertRaisesRegex(self.relay.RelayConfigError, "token_file"):
+                self.relay.load_config()
+        own = good["relay"]["token_file"]  # its own token, however it is written, is fine
+        for path in (own, os.path.join(theirs, "..", "..", os.path.relpath(own, self.state))):
+            with open(self.first, "w") as f:
+                json.dump(dict(good, relay=dict(good["relay"], token_file=path)), f)
+            with self.subTest(path):
+                self.relay.load_config()
+        with open(self.first, "w") as f:
+            json.dump(dict(good, relay=dict(good["relay"], token_file=link)), f)
         os.unlink(self.second)  # one relay: read as it always was
         self.relay.load_config()
 

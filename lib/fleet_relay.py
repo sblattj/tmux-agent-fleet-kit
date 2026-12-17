@@ -518,20 +518,40 @@ def _folder(path):
 
 
 def _under(path, folders):
-    """True when the file is in one of `folders` ({(device, inode)}), however the path is spelled: case, links, mounts."""
+    """True when `path`, or any link it goes through, is in one of `folders` ({(device, inode)}). Followed link by link,
+    since a link in such a folder may lead out of it, and compared by identity, since one folder has many spellings."""
+    def inside(at):
+        while True:
+            st = os.stat(at)
+            if (st.st_dev, st.st_ino) in folders:
+                return True
+            if at == os.path.dirname(at):
+                return False
+            at = os.path.dirname(at)
+
+    at, links = os.sep, 0  # at: the part walked so far, with no link left in it
+    todo = os.path.join(os.getcwd(), os.path.expanduser(path)).split(os.sep)[::-1]
     try:
-        at = os.path.realpath(os.path.expanduser(path))
+        while todo:
+            part = todo.pop()
+            if part == "..":
+                at = os.path.dirname(at)
+            elif part not in ("", "."):
+                step = os.path.join(at, part)
+                if not os.path.islink(step):
+                    at = step
+                    continue
+                links += 1
+                if inside(at):
+                    return True
+                if links > 64:
+                    return False  # a loop: it can't be read either
+                target = os.readlink(step)
+                at = os.sep if os.path.isabs(target) else at
+                todo += target.split(os.sep)[::-1]
+        return inside(os.path.dirname(at))
     except (OSError, ValueError):
         return False  # no such path: refused where it is used
-    while at != os.path.dirname(at):
-        at = os.path.dirname(at)
-        try:
-            st = os.stat(at)
-        except OSError:
-            continue
-        if (st.st_dev, st.st_ino) in folders:
-            return True
-    return False
 
 
 def _check_own_secrets(me, relay):
