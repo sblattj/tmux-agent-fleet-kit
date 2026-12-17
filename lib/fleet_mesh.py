@@ -3656,11 +3656,12 @@ def _goal_mark(to, entry):
 def write_owed(to, entry, marker, message=False):
     """Issue #902: note that this wait's re-arm is owed. Tied to the marker by its `at`. A second message on the same
     wait keeps what the first one saw (opened, seen, state, mark). seen: the inbox lines before the message that owes
-    it (message=True: deliver() has appended it), so that one can still carry over once. True once it is on disk."""
+    it (message=True: deliver() has appended it), so that one can still carry over once; not for a lane with no
+    peer_inbox, whose cursor never moves (it reads its inbox file by hand). True once it is on disk."""
     state, mark = _goal_mark(to, entry)
     t = time.time()
     rec = {"lane": to, "at": marker.get("at"), "since": t, "opened": t, "sid": entry.get("session_id"),
-           "state": state, "mark": mark, "seen": max(0, len(_read_lines(_inbox_path(to))) - (1 if message else 0))}
+           "state": state, "mark": mark, "seen": max(0, len(_read_lines(_inbox_path(to))) - (1 if message and has_mesh(to, entry) else 0))}
     old = read_owed(to)
     if old and old.get("at") == rec["at"] and old.get("sid") == rec["sid"]:
         rec.update((k, old[k]) for k in ("opened", "seen", "state", "mark") if old.get(k) is not None)

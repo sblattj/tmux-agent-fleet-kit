@@ -28,6 +28,11 @@ class OwedBase(tgr.RearmBase):
     set_parked = tgr.ParkRace.set_parked
     park_signal = tgr.ParkRace.park_signal
 
+    def setUp(self):
+        super().setUp()
+        self.roster["lane"]["mesh"] = True  # it has peer_inbox, so its read cursor says what it read
+        self.save_roster()
+
     def save_roster(self):
         with open(os.path.join(self.state, "roster.json"), "w") as f:
             json.dump(self.roster, f)
@@ -243,6 +248,14 @@ class NotOwedAnyMore(OwedBase):
         self.wait_again("Q8")  # the DECIDE answer that opened the record is still unread
         self.assertEqual(len(mesh.rearm_tick_lines()), 1)
         self.wait_again("Q9")
+        self.check_dropped("the lane went to GOAL WAIT again")
+
+    def test_a_lane_with_no_mesh_never_carries_the_first_over(self):  # it reads its inbox file by hand
+        mesh.drop_owed("lane")
+        self.roster["lane"]["mesh"] = False
+        self.save_roster()
+        self.message("Q7: b")
+        self.wait_again("Q8")
         self.check_dropped("the lane went to GOAL WAIT again")
 
     def test_an_old_unread_line_from_before_the_record_does_not_carry_over(self):
