@@ -41,6 +41,11 @@ class OwedBase(tgr.RearmBase):
     def message(self, text="Q7: a", frm="DECIDE"):
         mesh.deliver(frm, "lane", text)
 
+    def read_all(self):
+        """The lane ran peer_inbox: every line so far is read."""
+        with open(mesh._inbox_path("lane")) as f, open(mesh._cursor_path("lane"), "w") as g:
+            g.write(str(len(f.readlines())))
+
     def wait_again(self, call):
         """The lane opens another call and goes to GOAL WAIT on it, a second later or more."""
         with open(self.goal) as f:
@@ -225,11 +230,26 @@ class NotOwedAnyMore(OwedBase):
         self.check_dropped("its wait is over")
 
     def test_goal_wait_again_on_purpose(self):
-        self.wait_again("Q8")  # the old message is still unread, and it came from DECIDE
+        self.read_all()  # it read the answer, then opened another call and waits on that
+        self.wait_again("Q8")
         self.check_dropped("the lane went to GOAL WAIT again")
 
     def test_goal_wait_again_on_the_same_call(self):
+        self.read_all()
         self.wait_again("Q7")
+        self.check_dropped("the lane went to GOAL WAIT again")
+
+    def test_the_go_it_never_read_carries_over_once(self):  # the review's case h: base re-armed it too
+        self.wait_again("Q8")  # the DECIDE answer that opened the record is still unread
+        self.assertEqual(len(mesh.rearm_tick_lines()), 1)
+        self.wait_again("Q9")
+        self.check_dropped("the lane went to GOAL WAIT again")
+
+    def test_an_old_unread_line_from_before_the_record_does_not_carry_over(self):
+        mesh.drop_owed("lane")  # the DECIDE answer stays unread; a later peer line names Q7 and opens the record
+        self.message("more on Q7", frm="PEER")
+        self.assertTrue(self.owed())
+        self.wait_again("Q8")  # the peer line does not unblock Q8, and the DECIDE one came before the record
         self.check_dropped("the lane went to GOAL WAIT again")
 
     def test_a_wait_whose_answer_was_already_there_stays_owed(self):
@@ -245,6 +265,7 @@ class NotOwedAnyMore(OwedBase):
         self.assertEqual(len(self.typed_goals()), 1)
 
     def test_that_go_carries_over_once(self):
+        self.read_all()
         self.message("go ahead, land it", frm="ROUTE")
         self.wait_again("Q8")
         self.assertEqual(len(mesh.rearm_tick_lines()), 1)
@@ -253,12 +274,12 @@ class NotOwedAnyMore(OwedBase):
 
     def test_a_go_the_lane_has_read_does_not_carry_over(self):
         self.message("go ahead, land it", frm="ROUTE")
-        with open(mesh._inbox_path("lane")) as f, open(mesh._cursor_path("lane"), "w") as g:
-            g.write(str(len(f.readlines())))
+        self.read_all()
         self.wait_again("Q8")
         self.check_dropped("the lane went to GOAL WAIT again")
 
     def test_a_peer_naming_a_route_hold_does_not_carry_over(self):
+        self.read_all()
         self.message("I also wait on R1", frm="PEER")
         self.wait_again("Q8")
         path = mesh.goal_wait_path("lane")
@@ -291,7 +312,30 @@ class NotOwedAnyMore(OwedBase):
         self.session_status("idle")
         self.assertEqual(len(mesh.rearm_tick_lines()), 1)
 
+    def runner_sees_a_new_wait(self):
+        self.session_status("busy")
+        os.environ["FLEET_GOAL_REARM_WAIT"] = "60"
+        real = mesh.claude_session_status
+        done = []
+
+        def status(sid):
+            if not done:
+                done.append(1)
+                self.wait_again("Q8")
+                self.session_status("idle")
+            return real(sid)
+        with mock.patch.object(mesh, "claude_session_status", status):
+            return mesh.goal_rearm("lane")
+
+    def test_a_waiting_rearm_with_an_unread_go_leaves_it_to_the_tick(self):
+        self.assertEqual(self.runner_sees_a_new_wait(), "skipped: its wait changed")
+        self.assertEqual(tgr.keys(self.tmux), [])
+        self.assertEqual(len(mesh.rearm_tick_lines()), 1)
+        self.assertEqual(mesh.goal_rearm("lane", owed=True), "re-armed: Goal set in lane")
+        self.assertEqual(len(self.typed_goals()), 1)
+
     def test_a_waiting_rearm_stops_when_the_lane_waits_again(self):
+        self.read_all()
         self.session_status("busy")
         os.environ["FLEET_GOAL_REARM_WAIT"] = "60"
         real = mesh.claude_session_status

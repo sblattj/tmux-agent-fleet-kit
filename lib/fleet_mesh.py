@@ -3653,13 +3653,14 @@ def _goal_mark(to, entry):
         return None, None
 
 
-def write_owed(to, entry, marker):
+def write_owed(to, entry, marker, message=False):
     """Issue #902: note that this wait's re-arm is owed. Tied to the marker by its `at`. A second message on the same
-    wait keeps what the first one saw (opened, seen, state, mark). True once it is on disk."""
+    wait keeps what the first one saw (opened, seen, state, mark). seen: the inbox lines before the message that owes
+    it (message=True: deliver() has appended it), so that one can still carry over once. True once it is on disk."""
     state, mark = _goal_mark(to, entry)
     t = time.time()
     rec = {"lane": to, "at": marker.get("at"), "since": t, "opened": t, "sid": entry.get("session_id"),
-           "state": state, "mark": mark, "seen": len(_read_lines(_inbox_path(to)))}
+           "state": state, "mark": mark, "seen": max(0, len(_read_lines(_inbox_path(to))) - (1 if message else 0))}
     old = read_owed(to)
     if old and old.get("at") == rec["at"] and old.get("sid") == rec["sid"]:
         rec.update((k, old[k]) for k in ("opened", "seen", "state", "mark") if old.get(k) is not None)
@@ -3719,8 +3720,9 @@ def owed_now(to, entry):
     if not marker:
         why = "its wait is over"
     elif marker.get("at") != rec.get("at"):
-        # a later wait is on purpose: only a message that came after the one this record is for, is still unread and
-        # unblocks the new wait too carries over (one after the wait leaves its own record, see maybe_rearm)
+        # a later wait is on purpose once the lane has read what came: a message still unread (a native copy counts
+        # as read), from this record's on, that unblocks the new wait too carries over once (fleet_limit_resume's
+        # rule); one after the wait leaves its own record, see maybe_rearm
         if any(rearm_reason(r.get("from"), r.get("text"), marker) for r in unread_asks(to, rec.get("seen") or 0)):
             write_owed(to, entry, marker)
             return marker, None
@@ -3865,7 +3867,7 @@ def maybe_rearm(frm, to, text, entry, record_only=False):
             % (to, frm, ",".join(marker.get("calls") or [])))
         return None
     # issue #902: before the spawn, so a re-arm that dies or gives up is not lost
-    return _spawn_rearm(to, why, *(["--recorded"] if write_owed(to, entry, marker) else []))
+    return _spawn_rearm(to, why, *(["--recorded"] if write_owed(to, entry, marker, message=True) else []))
 
 
 def _spawn_rearm(to, why, *extra):
