@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.34 (unreleased)
+
+### Fixed
+
+- A parked lane that a message reopens gets its goal back even when it then works for longer than 30 minutes (fixes #902). The re-arm waited that long for an idle prompt, gave up with `GOAL-REARM FAILED`, and nothing set the goal again.
+  - The re-arm now stays owed, and `fleet tick` or the schedule's `tick-hooks` job (every 2 minutes) types the `/goal` once the lane is at an empty prompt. Claude, Codex and Kiro tmux lanes.
+  - A lane that only worked that long is no failure any more, so ROUTE gets no alert for it. One stuck on a dialog, a sign-in or typed text still alerts.
+  - A park, a retire, a new goal or a new GOAL WAIT ends what was owed, and one message types at most one `/goal`. `fleet goal-rearm NAME` on a busy lane still ends with FAIL, and says the re-arm is still owed.
+
 ## Unreleased
 
 ### Upgrade step

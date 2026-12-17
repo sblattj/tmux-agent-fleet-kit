@@ -3558,7 +3558,11 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
 # in short chunks (a ~1700-char paste, or one `send-keys -l`, lands as pasted text, never as /goal: PROVEN 2.1.334),
 # then polls the transcript for `Goal set:` (either form: a /goal queued behind a running turn is set a moment later
 # and recorded as a queued_command attachment, issue #322). A box holding text is never typed into: the re-arm is
-# skipped, the marker kept for the next message. A failure goes to ROUTE once; nothing retries in a loop.
+# skipped, the marker kept for the next message. A failure goes to ROUTE once; nothing retries a typed /goal.
+# Issue #902: the detached process was the only thing that knew a re-arm was owed, so a lane busy for longer than its
+# wait lost it. The message that starts one now leaves goal-wait/.<lane>.owed first, and fleet tick (rearm_tick_lines,
+# also from the schedule's --hooks-only) starts it again once the lane is at an empty prompt. The record is removed
+# just before the first key, so one message types at most one /goal; owed_now() lists what else ends it.
 # Codex tmux lanes use their own guarded composer and database proof (#424).
 # Issue #349: `fleet park` types /compact and then stops the lane; a /goal typed into that window lost its head and ran
 # as a plain prompt. A lane being parked (its parking signal names a live pid) is not idle, and one parked after the
@@ -3584,6 +3588,7 @@ REARM_HEAD_CONFIRM = 2.0  # seconds a box must keep reading as not our /goal's s
 REARM_COND_TIMEOUT = 30   # seconds `fleet-goal condition` may take on an idle box; scaled by load per core (#876)
 REARM_COND_TIMEOUT_MAX = 240
 LANDING_DUMP_MAX = 16000   # bytes of the screen a failed landing leaves in goal-wait/<lane>.landing-screen.txt (#372)
+REARM_OWED_WARN = 7200    # seconds a re-arm may stay owed before fleet tick says so (#902)
 PARK_SIGNAL_MAX = 900     # seconds a parking signal holds at most (fleet park: COMPACT_WAIT 600 + PARK_WAIT 20 + slack)
 
 
@@ -3598,6 +3603,136 @@ def read_goal_wait(name):
         return d if isinstance(d, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def _write_json_atomic(path, d):
+    """A reader never sees half a file (a re-arm re-reads the marker and its owed record each round)."""
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(d, f)
+    os.replace(tmp, path)
+
+
+def owed_path(name):  # not *.json: lib/fleet_burn_pane.py takes every goal-wait/*.json as a marker
+    return os.path.join(state_dir(), "goal-wait", ".%s.owed" % _check_name(name))
+
+
+def read_owed(name):
+    try:
+        with open(owed_path(name)) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def drop_owed(name):
+    try:
+        os.remove(owed_path(name))
+    except OSError:
+        pass
+
+
+def _goal_mark(to, entry):
+    """(state, mark) of the goal in the lane's session; the mark changes when a new goal is set there: Claude's number
+    of Goal set rows, Codex's goal id, Kiro's number of goal runs. (None, None) when it can't be read."""
+    try:
+        if entry.get("cli") == "codex":
+            from fleet_codex_goal import goal_row
+            row = goal_row(to, entry.get("session_id"))
+            return (row[0], row[2]) if row else (None, None)
+        if entry.get("cli") == "kiro":
+            return "active" if kiro_goal_running(entry) else "ended", kiro_goal_runs(entry)[0]
+        state, _, n_set = transcript_goal(entry.get("session_id"))
+        return state, n_set
+    except Exception as e:  # a record with no mark is still a record; delivery must not fail on it
+        log("goal-rearm %s: could not read its goal: %s" % (to, e))
+        return None, None
+
+
+def write_owed(to, entry, marker):
+    """Issue #902: note that this wait's re-arm is owed. Tied to the marker by its `at`."""
+    state, mark = _goal_mark(to, entry)
+    try:
+        _write_json_atomic(owed_path(to), {"lane": to, "at": marker.get("at"), "since": time.time(),
+                                           "calls": marker.get("calls") or [], "sid": entry.get("session_id"), "state": state, "mark": mark})
+    except OSError as e:
+        log("goal-rearm %s: could not write the owed record: %s" % (to, e))
+
+
+def owed_now(to, entry):
+    """Issue #902: (marker, None) while a re-arm is still owed to the lane, else (None, why), with the record dropped.
+    It ends when its wait does (marker gone, or the lane went to GOAL WAIT again), when the lane was parked or retired after the message, and when a new goal was set meanwhile."""
+    rec = read_owed(to)
+    if not rec:
+        return None, "nothing is owed"
+    marker, why = read_goal_wait(to), None
+    if not marker:
+        why = "its wait is over"
+    elif marker.get("at") != rec.get("at"):
+        # a later wait is on purpose: only an answer to a call that is new in it, here before the wait was written and
+        # still unread, carries over (any message after the wait leaves its own record, see maybe_rearm)
+        new = dict(marker, calls=[q for q in marker.get("calls") or [] if q not in (rec.get("calls") or [])])
+        if any(_names_call(r.get("from"), r.get("text"), new) for r in unread_asks(to)):
+            write_owed(to, entry, marker)
+            return marker, None
+        why = "the lane went to GOAL WAIT again"
+    elif entry.get("status") in ("done", "archived", "retired"):
+        why = "the lane is %s" % entry["status"]
+    elif entry.get("status") == "parked" and (_iso_epoch(entry.get("parkedAt")) or 0) > (rec.get("since") or 0):
+        why = "the lane was parked"
+    else:
+        state, mark = _goal_mark(to, entry)
+        if rec.get("sid") and entry.get("session_id") != rec["sid"]:
+            # a copied session keeps the old goal's rows (same mark, not active); anything else in a new one is new
+            new = bool(mark) and (mark != rec.get("mark") or state == "active" != rec.get("state"))
+        elif entry.get("cli") == "codex":
+            new = bool(mark and rec.get("mark") and mark != rec["mark"])
+        else:
+            new = isinstance(mark, int) and isinstance(rec.get("mark"), int) and mark > rec["mark"]
+        if new:
+            why = "a new goal was set"
+        elif marker.get("manual") and rec.get("state") == "active" and state not in (None, "active"):
+            why = "the goal that was active then has ended"  # by hand over an active goal: never bring a met one back
+    if why:
+        if read_owed(to) == rec:  # not one that a message left meanwhile
+            drop_owed(to)
+        log("goal-rearm %s: no re-arm is owed any more: %s" % (to, why))
+        return None, why
+    return marker, None
+
+
+def _rearm_wait_now(to, entry, marker):
+    """(marker, None) when a running re-arm may go on, with the marker it is for now, else (marker, why it ends)."""
+    if read_owed(to):
+        cur, why = owed_now(to, entry)
+        return cur or marker, why
+    cur = read_goal_wait(to)
+    if not cur:
+        return marker, "its wait is over"
+    return marker, None if cur.get("at") == marker.get("at") else "the lane went to GOAL WAIT again"
+
+
+def _spend_owed(to, entry, marker):
+    """The last look before the first key, under the pane lock: None, with the record removed, or why not to type."""
+    cur, why = _rearm_wait_now(to, entry, marker)
+    if not why and cur.get("at") != marker.get("at"):
+        why = "its wait changed"
+    if not why:
+        drop_owed(to)
+    return why
+
+
+def _no_longer_owed(to, why):
+    log("goal-rearm %s: not re-arming: %s" % (to, why))
+    return "skipped: %s" % why
+
+
+def _still_busy(to, wait):
+    """The lane only worked longer than the wait: no failure, its record brings the re-arm back."""
+    log("goal-rearm %s: still busy after %ds; the re-arm stays owed, fleet tick starts it at the lane's next idle prompt"
+        % (to, int(wait)))
+    return "deferred: still busy after %ds; re-armed at its next idle prompt" % int(wait)
 
 
 def rearm_reason(frm, text, marker):
@@ -3625,6 +3760,13 @@ def rearm_reason(frm, text, marker):
     m = re.match(r"\[answer ([^\]\s]+)\]", text or "")
     if m:  # a decision answer relayed to its asker (decision_answer, the desk UI), whoever sent it
         return "answer %s" % m.group(1)
+    return _names_call(frm, text, marker)
+
+
+def _names_call(frm, text, marker):
+    """"names Q7" when a message of this fleet names a call the wait is on, else None."""
+    if "@" in (frm or ""):
+        return None
     hit = [q for q in (marker.get("calls") or []) if isinstance(q, str) and q
            and re.search(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(q), text or "")]
     return "names %s" % ",".join(hit) if hit else None
@@ -3666,6 +3808,11 @@ def maybe_rearm(frm, to, text, entry, record_only=False):
         log("goal-rearm %s: message from %s cannot unblock the wait (%s); not re-arming"
             % (to, frm, ",".join(marker.get("calls") or [])))
         return None
+    write_owed(to, entry, marker)  # issue #902: before the spawn, so a re-arm that dies or gives up is not lost
+    return _spawn_rearm(to, why)
+
+
+def _spawn_rearm(to, why, *extra):
     if os.environ.get("FLEET_GOAL_REARM_SPAWN", "1") == "0":
         log("goal-rearm %s: would start (%s); FLEET_GOAL_REARM_SPAWN=0" % (to, why))
         return "would re-arm (%s)" % why
@@ -3673,13 +3820,64 @@ def maybe_rearm(frm, to, text, entry, record_only=False):
         d = os.path.join(state_dir(), "log")
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "goal-rearm.log"), "a") as errf:
-            subprocess.Popen([sys.executable, os.path.abspath(__file__), "goal-rearm", to], stdin=subprocess.DEVNULL,
-                             stdout=errf, stderr=errf, start_new_session=True, close_fds=True)
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "goal-rearm", to] + list(extra),
+                             stdin=subprocess.DEVNULL, stdout=errf, stderr=errf, start_new_session=True, close_fds=True)
     except OSError as e:
         log("goal-rearm %s: spawn failed: %s" % (to, e))
         return None
     log("goal-rearm %s: started (%s)" % (to, why))
     return "re-arm started (%s)" % why
+
+
+def _at_empty_prompt(to, entry):
+    """Issue #902: True when an owed /goal could be typed into the lane now. A look only: the re-arm checks it all
+    again under the pane lock."""
+    pane = entry.get("pane")
+    if (not pane or entry.get("status", "live") != "live" or entry.get("transport") == "acp" or lane_parking(to)
+            or not_own_pane(to, entry)):
+        return False
+    if entry.get("cli") == "codex":
+        from fleet_codex_goal import _screen
+        return _screen(pane)[0] == "empty" and not human_active(pane)
+    if entry.get("cli") == "kiro":
+        got = _read_screen(pane)
+        if not got or got[0] is None or kiro_turn_running(got[0], got[2]):
+            return False
+        if goal_paused_menu(got[0], got[2]):  # the re-arm closes it
+            return True
+    elif not claude_at_prompt(entry.get("session_id")) or compaction_busy(entry.get("session_id")):
+        return False
+    return not pane_busy(pane, route=False)[0]
+
+
+def rearm_tick_lines(now_s=None):
+    """Issue #902 (fleet tick, fleet tick --hooks-only): start the owed re-arm of each lane that is at an empty prompt
+    now, and one WARN line per lane owed one for longer than FLEET_GOAL_REARM_OWED_WARN s (7200)."""
+    now_s = time.time() if now_s is None else now_s
+    try:
+        names = sorted(m.group(1) for m in (re.match(r"^\.(.+)\.owed$", f) for f in
+                                            os.listdir(os.path.join(state_dir(), "goal-wait"))) if m)
+    except OSError:
+        return []
+    roster, out = load_roster(), []
+    for to in names:
+        entry = roster.get(to)
+        if not isinstance(entry, dict):
+            continue
+        try:
+            if not owed_now(to, entry)[0]:
+                continue
+            age = int(now_s - ((read_owed(to) or {}).get("since") or now_s))
+            if _at_empty_prompt(to, entry):
+                got = _spawn_rearm(to, "owed for %dm" % (age // 60), "--owed")
+                if got:
+                    out.append("REARM %s: %s" % (to, got))
+            elif entry.get("status", "live") == "live" and age > _env_float("FLEET_GOAL_REARM_OWED_WARN", REARM_OWED_WARN):
+                out.append("WARN goal re-arm of %s owed for %dm: it has not been at an empty prompt when a tick looked"
+                           % (to, age // 60))
+        except Exception as e:  # one lane must not hold up the others
+            log("goal-rearm %s: tick: %s" % (to, e))
+    return out
 
 
 def _claude_home():
@@ -4106,6 +4304,14 @@ def _rearm_alert(to, why, alert=True, tail=None):
         log("goal-rearm %s: alert to %s failed: %s" % (to, orch_name(), e))
 
 
+def _owed_tail(to):
+    """The alert's last sentence for a re-arm that typed nothing and is still owed (issue #902), or None."""
+    if not read_owed(to):
+        return None
+    return ("The lane's goal is not active. fleet tick re-arms it once it is at an empty prompt; if it stays like this, "
+            "look at its pane.")
+
+
 def _landing_dump(to, pane, screen, cy, got, want):
     """Issue #372: write the screen a failed landing read (plain text, the cursor row marked `>`, the pane's size) to
     goal-wait/<lane>.landing-screen.txt, at most LANDING_DUMP_MAX bytes, replacing the last one. The path, or None
@@ -4284,11 +4490,13 @@ def swapped_session(entry):
     return now
 
 
-def goal_rearm(to, force=False, wait=None, alert=True, queued_wait=None):
+def goal_rearm(to, force=False, wait=None, alert=True, queued_wait=None, owed=False):
     """Detached: wait for the lane to be idle with an empty box, type its /goal back, confirm Goal set. One per lane.
     wait: seconds to wait for idle (default FLEET_GOAL_REARM_WAIT); alert=False: no GOAL-REARM FAILED to ROUTE.
     queued_wait: seconds a /goal queued behind a running turn may take to be set (default FLEET_GOAL_REARM_QUEUED);
-    0 ends a still-queued /goal as a SKIP at the confirm deadline (the by-hand verb's 2-minute bound)."""
+    0 ends a still-queued /goal as a SKIP at the confirm deadline (the by-hand verb's 2-minute bound).
+    owed=True (fleet tick, issue #902): only while the owed record stands, with a short wait; a lane that turns busy
+    again stays owed."""
     _check_name(to)
     os.makedirs(os.path.join(state_dir(), "goal-wait"), exist_ok=True)
     lf = open(os.path.join(state_dir(), "goal-wait", ".%s.lock" % to), "w")
@@ -4297,13 +4505,19 @@ def goal_rearm(to, force=False, wait=None, alert=True, queued_wait=None):
             fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return "skipped: another re-arm for %s is running" % to
-        return _goal_rearm_locked(to, force, wait, alert, queued_wait)
+        if owed:
+            marker, why = owed_now(to, load_roster().get(to) or {})
+            if not marker:
+                return "skipped: %s" % why
+            force = bool(marker.get("manual"))
+            wait = _env_float("FLEET_GOAL_REARM_NOW_WAIT", REARM_NOW_WAIT) if wait is None else wait
+        return _goal_rearm_locked(to, force, wait, alert, queued_wait, owed)
     finally:
         lf.close()
 
 
-def _goal_rearm_codex(to, marker, wait, alert):
-    from fleet_codex_goal import goal_row, set_goal
+def _goal_rearm_codex(to, marker, wait, alert, owed=False):
+    from fleet_codex_goal import goal_row, set_goal, turn_running
 
     # A message to a parked lane may start this runner before delivery has reopened its Codex pane.
     start = time.time()
@@ -4314,6 +4528,9 @@ def _goal_rearm_codex(to, marker, wait, alert):
         if foreign:
             return "skipped: %s; marker dropped" % foreign
         entry = roster.get(to) or {}
+        marker, why = _rearm_wait_now(to, entry, marker)
+        if why:
+            return _no_longer_owed(to, why)
         pane, sid = entry.get("pane"), entry.get("session_id")
         if (pane and sid and entry.get("status", "live") == "live"
                 and not lane_parking(to) and not not_own_pane(to, entry)):
@@ -4323,21 +4540,42 @@ def _goal_rearm_codex(to, marker, wait, alert):
             return "failed: Codex pane or session unavailable"
         time.sleep(_env_float("FLEET_GOAL_REARM_POLL", 1.0))
 
+    over, typed = [], []  # issue #902: why the re-arm is not owed any more; whether a key went
+
     def permitted():
         roster = load_roster()
         current = roster.get(to) or {}
-        return (current.get("pane") == pane and current.get("session_id") == sid
+        if not typed and not over:
+            cur, why = _rearm_wait_now(to, current, marker)
+            if why or cur.get("at") != marker.get("at"):
+                over.append(why or "its wait changed")
+        return (not over and current.get("pane") == pane and current.get("session_id") == sid
                 and current.get("status", "live") == "live" and not lane_parking(to)
                 and not _not_goal_owner(to, marker.get("goal"), roster) and not not_own_pane(to, current))
+
+    def typing():
+        if not typed:
+            why = _spend_owed(to, load_roster().get(to) or {}, marker)
+            if why:
+                over.append(why)
+                raise RuntimeError(why)
+            typed.append(True)
 
     try:
         previous = goal_row(to, sid)
         cond = rearm_condition(marker, "/goal " + previous[1] if previous else None)
         set_goal(to, pane, cond, max(0, deadline - time.monotonic()),
-                 _env_float("FLEET_GOAL_REARM_CONFIRM", 30), permitted, expected_sid=sid)
+                 _env_float("FLEET_GOAL_REARM_CONFIRM", 30), permitted, expected_sid=sid,
+                 before_typing=typing)
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
         if lane_parking(to) or _parked_since(load_roster().get(to), start):
             return "skipped: %s is parking or parked; marker kept" % to
+        if over:
+            return _no_longer_owed(to, over[0])
+        if not typed and read_owed(to) and (owed or turn_running(pane)) and "input box" in str(e):  # issue #902
+            return _still_busy(to, wait)
+        if "input box" not in str(e):
+            drop_owed(to)  # ROUTE hears it now: no tick may say it again
         if str(e).startswith("Codex requires sign-in: "):  # issue #691: set_goal typed nothing; AUTH gets the screen
             aid = signin_route(to, "codex", "codex: " + str(e)[len("Codex requires sign-in: "):], pane)
             e = "%s; routed to AUTH%s" % (e, " (%s)" % aid if aid else "")
@@ -4399,7 +4637,7 @@ def kiro_goal_runs(entry):
     return n, prompt
 
 
-def _goal_rearm_kiro(to, marker, wait, alert, queued_wait=None):
+def _goal_rearm_kiro(to, marker, wait, alert, queued_wait=None, owed=False):
     """Issue #785: a Kiro lane's goal loop ended on GOAL WAIT (the step's send_message error signal, a paused loop, or a
     park). Once the answer is in, wait for its pane to be idle with an empty prompt (closing a paused goal menu with one
     Esc), type its /goal back (fleet-goal condition, the actor text, --max last) and confirm a new goal run_start row.
@@ -4423,6 +4661,9 @@ def _goal_rearm_kiro(to, marker, wait, alert, queued_wait=None):
         if lane_parking(to) or _parked_since(entry, start):
             log("goal-rearm %s: the lane is being parked; marker kept for the next message" % to)
             return "skipped: %s is being parked; marker kept" % to
+        marker, over = _rearm_wait_now(to, entry, marker)
+        if over:
+            return _no_longer_owed(to, over)
         if kiro_goal_running(entry):  # the loop still runs: its step may be ending on the wait right now
             running_since = running_since or time.time()
             if time.time() - running_since > _env_float("FLEET_GOAL_REARM_JUDGE_SETTLE", 60.0):
@@ -4442,14 +4683,18 @@ def _goal_rearm_kiro(to, marker, wait, alert, queued_wait=None):
                 if not busy:
                     break
         if time.time() > deadline:
+            got = _read_screen(pane) if pane and entry.get("status", "live") == "live" else None
+            if read_owed(to) and (owed or got and got[0] is not None and kiro_turn_running(got[0], got[2])):
+                return _still_busy(to, wait)
             _rearm_alert(to, "the Kiro lane was not idle with an empty prompt within %ds%s"
-                         % (int(wait), " (%s)" % why if why else ""), alert)
+                         % (int(wait), " (%s)" % why if why else ""), alert, tail=_owed_tail(to))
             return "failed: not idle before the deadline"
         time.sleep(poll)
     n_runs, old = kiro_goal_runs(entry)
     try:
         cond = kiro_goal_line(rearm_condition(marker, old))
     except Exception as e:
+        drop_owed(to)
         _rearm_alert(to, str(e), alert)
         return "failed: %s" % e
     want = _squash(cond)
@@ -4462,6 +4707,9 @@ def _goal_rearm_kiro(to, marker, wait, alert, queued_wait=None):
         if busy:
             log("goal-rearm %s: pane turned busy (%s); marker kept" % (to, why))
             return "skipped: pane busy (%s); marker kept" % why
+        why = _spend_owed(to, load_roster().get(to) or {}, marker)
+        if why:
+            return _no_longer_owed(to, why)
         ok, detail, parked_mid, sent_text = _type_goal(pane, cond, to)
         land_by = time.time() + _env_float("FLEET_GOAL_REARM_LAND", 5.0)
         landed, box = False, None
@@ -4529,16 +4777,16 @@ def _goal_rearm_kiro(to, marker, wait, alert, queued_wait=None):
     return "failed: no Kiro goal run"
 
 
-def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
+def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None, owed=False):
     marker = read_goal_wait(to)
     if not marker:
         return "skipped: no goal-wait marker for %s" % to
     if wait is None:
         wait = _env_float("FLEET_GOAL_REARM_WAIT", 1800)
     if (load_roster().get(to) or {}).get("cli") == "codex":
-        return _goal_rearm_codex(to, marker, wait, alert)
+        return _goal_rearm_codex(to, marker, wait, alert, owed)
     if (load_roster().get(to) or {}).get("cli") == "kiro":  # issue #785
-        return _goal_rearm_kiro(to, marker, wait, alert, queued_wait)  # issue #788: queued_wait too
+        return _goal_rearm_kiro(to, marker, wait, alert, queued_wait, owed)  # issue #788: queued_wait too
     start = time.time()
     deadline = start + wait
     idle_since = None  # issue #550: when the lane went idle with its GOAL WAIT turn still unjudged
@@ -4550,6 +4798,13 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
         foreign = _drop_foreign_marker(to, marker, roster)  # issue #386: each round, the goal may move while we wait
         if foreign:
             return "skipped: %s; marker dropped" % foreign
+        if not lane_parking(to) and not _parked_since(entry, start):  # a park has its own ends below
+            at = marker.get("at")
+            marker, over = _rearm_wait_now(to, entry, marker)
+            if over:
+                return _no_longer_owed(to, over)
+            if marker.get("at") != at:  # a by-hand re-arm (or an unread message) took over while this one waited
+                force = bool(marker.get("manual"))
         sid, pane = entry.get("session_id"), entry.get("pane")
         if pane and not_own_pane(to, entry):  # issue #388: never read or type into a pane that is not this lane's
             pane = None
@@ -4609,9 +4864,15 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
             if parking:  # the park still runs: it stops the lane, the next message reopens and re-arms it
                 log("goal-rearm %s: the lane is being parked; marker kept for the next message" % to)
                 return "skipped: %s is being parked; marker kept" % to
+            if read_owed(to) and (owed or pane and entry.get("status", "live") == "live"
+                                  and claude_session_status(sid) == "busy"):  # issue #902: it only worked that long
+                if alert or owed:
+                    return _still_busy(to, wait)
+                return "failed: not idle before the deadline"
             _rearm_alert(to, "the lane was not idle with an empty prompt within %ds%s%s"
                          % (int(wait), " (%s)" % busy_c if busy_c else "",
-                            "; %s" % why if why and why.startswith("sign-in screen") else ""), alert)
+                            "; %s" % why if why and why.startswith("sign-in screen") else ""), alert,
+                         tail=_owed_tail(to))
             return "failed: not idle before the deadline"
         time.sleep(poll)
     try:
@@ -4619,6 +4880,7 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
         if _stopped_mid_turn(sid):  # issue #378: this /goal is what wakes a session that a usage limit stopped
             cond = with_check_first(cond)
     except Exception as e:
+        drop_owed(to)  # ROUTE hears it now: no tick may say it again
         _rearm_alert(to, str(e), alert)
         return "failed: %s" % e
     with _PaneLock(pane) as got:
@@ -4633,6 +4895,9 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
         if busy:
             log("goal-rearm %s: pane turned busy (%s); marker kept" % (to, why))
             return "skipped: pane busy (%s); marker kept" % why
+        why = _spend_owed(to, load_roster().get(to) or {}, marker)
+        if why:
+            return _no_longer_owed(to, why)
         ok, detail, parked_mid, sent_text = _type_goal(pane, cond, to)  # issue #550: stops when a park starts mid-type
         want, sent = _squash(cond), _squash(sent_text)
         if parked_mid:  # the park clears the box and stops the lane: clear what is left of ours, then skip
@@ -4773,9 +5038,10 @@ def goal_rearm_now(to, turns=None, out=None):
     except (OSError, ValueError):
         rep = ""
     os.makedirs(os.path.join(state_dir(), "goal-wait"), exist_ok=True)
-    with open(goal_wait_path(to), "w") as f:
-        json.dump({"lane": to, "goal": os.path.abspath(g), "calls": [], "at": now(), "reportTo": rep, "manual": True,
-                   "turns": int(turns) if turns else None}, f)
+    marker = {"lane": to, "goal": os.path.abspath(g), "calls": [], "at": now(), "reportTo": rep, "manual": True,
+              "turns": int(turns) if turns else None}
+    _write_json_atomic(goal_wait_path(to), marker)
+    write_owed(to, e, marker)  # issue #902: after it, so a re-arm that is already waiting can't drop it as an older wait's
     wait = _env_float("FLEET_GOAL_REARM_NOW_WAIT", REARM_NOW_WAIT)
     if out is not None:
         sid = e.get("session_id")
@@ -4793,6 +5059,8 @@ def goal_rearm_now(to, turns=None, out=None):
     res = goal_rearm(to, force=True, wait=wait, alert=False, queued_wait=0)
     if res.startswith("re-armed"):
         return 0, "OK goal-rearm %s: %s" % (to, res)
+    if read_owed(to):  # issue #902: nothing was typed
+        res += "; still owed: fleet tick re-arms it at its next empty prompt"
     return 1, "%s goal-rearm %s: %s" % ("SKIP" if res.startswith("skipped") else "FAIL", to, res)
 
 
@@ -8564,7 +8832,11 @@ def main(argv):
             code, text = goal_rearm_now(argv[2], argv[5] if len(argv) == 6 else None, out=sys.stdout)
             print(text, flush=True)
             return code
-        print(goal_rearm(argv[2]))
+        print(goal_rearm(argv[2], owed=len(argv) == 4 and argv[3] == "--owed"))
+        return 0
+    if cmd == "rearm-tick":  # issue #902 (fleet tick): start each owed re-arm whose lane is at an empty prompt now
+        for ln in rearm_tick_lines():
+            print(ln)
         return 0
     if cmd == "wake-later" and len(argv) == 3:  # detached deferred waker (spawn_waker)
         _WAKE_EXISTING_DIRS_ONLY = True
