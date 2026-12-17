@@ -10,7 +10,9 @@
 # session and whose parent is gone is out of reach there, which is why the cgroup comes first.
 #
 #   open RUN               make the leg's cgroup; the last line is CGROUP, or SESSION for the fallback
-#   enter RUN CMD [ARG..]  run CMD in it; fails once the leg was stopped, since stop removed it
+#   enter RUN CMD [ARG..]  run CMD in it, as a session of its own (CMD must not start another: orb kills the first
+#                          process of a step when its client dies, and the fallback finds the rest by this session);
+#                          fails once the leg was stopped, since stop removed it
 #   stop RUN [DIR]         TERM what is in it, KILL the rest, wait until it is empty, remove it and DIR.
 #                          The last line is STOPPED, or "LIVE <n>" and exit 1 when something is still running
 #   live BASE              names of the runs still going: something runs in RUN and its run dir BASE/<run> exists
@@ -70,7 +72,7 @@ case $cmd in
       exec setsid -w bash -c 'echo $$ >> "$0/sids" || exit 125; exec "$@"' "$SS$arg" "$@"
     fi
     echo $$ > "$CG$arg/cgroup.procs" || exit 125
-    exec "$@" ;;
+    exec setsid -w "$@" ;;
   stop)
     if stop "$arg"; then
       [ -z "${1:-}" ] || rm -rf "${1:?}"

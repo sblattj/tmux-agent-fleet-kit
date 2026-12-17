@@ -25,8 +25,9 @@
 #    time (default 4), verdict from `check_parts.py --expect Linux=N`, CI's "suite complete" check. CI=true, so the
 #    same tests skip as on a runner. $TAFK_GATE_TESTS (space-separated test file names) runs just those instead.
 #    Everything the leg starts in the machine runs in one cgroup of its own (test/release_gate_linux_guest.sh), or as
-#    sessions it can end where the machine has no writable cgroup v2, which the leg says. Every exit of the leg, a TERM, INT, HUP or the gate's time bound included, ends what is in that cgroup, and nothing
-#    else in the machine, and removes the run dir, since killing the orb client does not stop what it started. The
+#    sessions it can end where the machine has no writable cgroup v2, which the leg says. Every exit of the
+#    leg, a TERM, INT, HUP or the gate's time bound included, ends what is in that cgroup, and nothing else in the
+#    machine, and removes the run dir, since killing the orb client does not stop what it started. The
 #    cleanup's own orb client runs in its own session: orb dies on a signal even when started with it ignored, and the
 #    leg's group can get the signal more than once (#874). A cleanup that fails says "STILL BUSY: machine ...", which
 #    the gate copies into its record, and the next leg in that machine FAILs on the live run.
@@ -214,7 +215,7 @@ if [ -n "$TESTS" ]; then say "running the subset: $TESTS"; else say "running $PA
 # shellcheck disable=SC2086  # TESTS is a space-separated list of test file names
 waited guest enter "$RUN" setpriv --reuid "$GUSER" --regid "$GGROUP" --init-groups \
   env -i HOME="$GHOME" USER="$GUSER" LOGNAME="$GUSER" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=dumb \
-  bash -c 'cd "$HOME" && setsid -w bash "$HOME/$1/inner.sh" "$@"; rc=$?; sleep 1; exit $rc' _ "$RUNREL" "$SHA" "$PARTS" "$JOBS" "$CONC" "$TIMEOUT" $TESTS < /dev/null > "$TMP/inner.out" 2>&1
+  bash -c 'cd "$HOME" && bash "$HOME/$1/inner.sh" "$@"; rc=$?; sleep 1; exit $rc' _ "$RUNREL" "$SHA" "$PARTS" "$JOBS" "$CONC" "$TIMEOUT" $TESTS < /dev/null > "$TMP/inner.out" 2>&1
 inner_rc=$?
 cat "$TMP/inner.out" >> "$LOG"
 outsha=$(grep '^OUT_SHA ' "$TMP/inner.out" | tail -n 1 | cut -d' ' -f2)

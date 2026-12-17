@@ -75,7 +75,7 @@ check "pass: last line PASS with the full sha" pass_line
 check "pass: machine created isolated, network too, as ubuntu 26.04, user tafk" 'has "orb create --isolated --isolate-network -u tafk ubuntu:26.04 tafk-gate-ubuntu2604"'
 check "pass: provisioned as root with the CI node and bun, and Playwright's chromium" 'grep -q "^provision m=tafk-gate-ubuntu2604 cg=run-[^ ]* bash -s -- 24.22.3 1.4.5 1.65.2" <<< "$CALLS"'
 check "pass: the bundle holds the commit and the tag" 'has "refs/heads/gate,refs/tags/v0.0.1"'
-check "pass: inner run under env -i in its own session, with 26 parts at -j 4, two at a time" 'has "inner m=tafk-gate-ubuntu2604 cgroup=True envi=True setsid=True args=$SHA 26 4 2 6600"'
+check "pass: inner run under env -i, in the session enter makes and no second one, with 26 parts at -j 4, two at a time" 'has "inner m=tafk-gate-ubuntu2604 cgroup=True envi=True setsid=False args=$SHA 26 4 2 6600"'
 check "pass: logs fetched into LOGDIR/out" '[ "$(cat "$LOGDIR/out/rc")" = 0 ] && [ -s "$LOGDIR/leg.log" ]'
 check "pass: leg.log ends with the same GATE-LEG line" '[ -n "$LAST" ] && [ "$(tail -n 1 "$LOGDIR/leg.log")" = "$LAST" ]'
 check "pass: the log says the leg is not the amd64 confirmation" 'grep -q "GitHub Actions on the tag stays the amd64 confirmation" "$LOGDIR/leg.log"'
@@ -251,12 +251,14 @@ if [ "$(uname -s)" = Linux ]; then
   mkdir -p "$TAFK_GUEST_RUN" "$T/gbase/run-g1"
   up() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
   check "guest, no cgroup: open says SESSION" '[ "$(bash "$G" open run-g1)" = SESSION ]'
-  # one child in the run's session, one that left it and ignores TERM, and a bystander the leg did not start
+  # in the run's session: its leader, a child, and a child of that which left the session and ignores TERM. The leader
+  # dies first, as it does when the orb client is killed. And a bystander the leg did not start.
   setsid -f bash -c 'echo $$ > "$0"; exec sleep 300' "$T/g.other"
-  bash "$G" enter run-g1 bash -c 'sleep 300 & echo $! > "$0.in"
-    setsid bash -c '"'"'trap "" TERM; echo $$ > "$0"; while :; do sleep 1; done'"'"' "$0.out" & wait' "$T/g" &
+  bash "$G" enter run-g1 bash -c 'echo $$ > "$0.lead"
+    bash -c '"'"'echo $$ > "$0.in"; setsid bash -c "trap : TERM; echo \$\$ > $0.out; while :; do sleep 1; done" & wait'"'"' "$0" & wait' "$T/g" &
   for _ in $(seq 1 100); do [ -s "$T/g.in" ] && [ -s "$T/g.out" ] && [ -s "$T/g.other" ] && break; sleep 0.1; done
   check "guest, no cgroup: both children run, and live names the run" 'up "$T/g.in" && up "$T/g.out" && [ "$(bash "$G" live "$T/gbase")" = run-g1 ]'
+  kill -KILL "$(cat "$T/g.lead")"
   check "guest, no cgroup: stop ends both and says STOPPED" '[ "$(bash "$G" stop run-g1 "$T/gbase/run-g1")" = STOPPED ] && ! up "$T/g.in" && ! up "$T/g.out"'
   check "guest: what the leg did not start still runs" 'up "$T/g.other"'
   check "guest: the run dir is gone, and nothing can enter a stopped run" '[ ! -e "$T/gbase/run-g1" ] && ! bash "$G" enter run-g1 true 2>/dev/null'
