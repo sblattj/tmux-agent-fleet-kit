@@ -547,3 +547,5 @@ test_inbox_fixed_clock_check.py	0.8
 test_inbox_fixed_clock_check_e2e.sh	11.5
 test_info_pane_reexec.py	21.0
 test_reground.py	5.0
+test_lane_decisions.py	0.5
+test_lane_decisions_launch.sh	66.5
