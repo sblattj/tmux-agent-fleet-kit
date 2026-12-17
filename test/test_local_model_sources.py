@@ -407,7 +407,8 @@ class LaneEnv(Case):
         g = self.dir + "/xdg/opencode/"
         for text in ('{"username": "{file:../x}"}', '{"username": "{file:./a/../../x}"}', '{"plugin": ["../x.js"]}',
                      '{"plugins": ["./a/../../x"]}', '{"plugins": ["..\\/x"]}', '{"plugins": ["\\u002e\\u002e/x"]}',
-                     '{"plugins": [{"path": "a/../../x"}]}', '{"instructions": ["\\u002e./x"]} // c'):
+                     '{"plugins": [{"path": "a/../../x"}]}', '{"instructions": ["\\u002e./x"]} // c',
+                     '{"permission": {"{file:../k}": "allow"}}'):
             with self.subTest(text=text):
                 self.write("xdg/opencode/opencode.json", text)
                 self.assertEqual(self.exports()["OPENCODE_CONFIG"], g + "opencode.json")
@@ -417,7 +418,7 @@ class LaneEnv(Case):
                 self.merged(gen="v1")
                 self.assertEqual(self.run_env().returncode, 3)
                 os.remove(g + "opencode.jsonc")
-        self.write("xdg/opencode/opencode.json", '{"username": "{file:~/../x} {file:/a/../x} {file:x}", "plugins": ["./a/../x", "./y"]}')
+        self.write("xdg/opencode/opencode.json", '{"username": "{file:~/../x} {file:/a/../x} {file:x}", "plugins": ["./a/../x", "./y"], "description": "../ means the parent"}')
         self.assertNotIn("OPENCODE_CONFIG", self.exports())
 
     def test_the_provider_name(self):

@@ -362,19 +362,25 @@ def looks_up(path):
             text = f.read()
     except OSError:
         return False  # check_sources names a file that can't be read
-    try:  # every string as OpenCode reads it, so \/ and \u002e count; else the text as it is
+    try:  # every key and string as OpenCode reads it, so \/ and \u002e count; else the text as it is
         strings = list(_strings(fleet_opencode_sources.loads(text)))
     except (ValueError, RecursionError):
-        strings = [text.replace("\\/", "/")]
-    paths = [p for s in strings for p in re.findall(r"\{file:([^}]*)\}", s)] + strings
+        text = text.replace("\\/", "/")
+        strings = [text] + re.findall(r'"([^"\n]*)"', text)
+    paths = [p for s in strings for p in re.findall(r"\{file:([^}]*)\}", s)]
+    paths += [s for s in strings if not re.search(r"\s", s)]  # a path, not a sentence that says ../
     return any(os.path.normpath(p.strip()).split("/")[0] == ".." for p in paths)
 
 
 def _strings(v):
     if isinstance(v, str):
         yield v
-    elif isinstance(v, (dict, list)):
-        for x in (v.values() if isinstance(v, dict) else v):
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            yield k
+            yield from _strings(x)
+    elif isinstance(v, list):
+        for x in v:
             yield from _strings(x)
 
 
