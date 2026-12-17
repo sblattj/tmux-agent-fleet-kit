@@ -98,6 +98,7 @@ test_claude_md.sh	4.4
 test_claude_mesh_once.sh	38.4
 test_codex_desk_start.sh	90.0
 test_codex_goal.sh	35.8
+test_codex_goal_subagent_rollout.sh	16.0
 test_codex_model_preflight.sh	11.3
 test_codex_noblock.sh	18.1
 test_codex_resume_no_rename.sh	10.7
