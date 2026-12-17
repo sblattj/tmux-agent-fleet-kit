@@ -240,6 +240,16 @@ argv) or `auth/claude-login.json` `{"driver": [...]}` replaces it. It waits for 
 rows: `claude-login` (step whoami/verify/login, result ok/mismatch/account-changed/failed). The wrong-account abort is
 tested only against fixture pages (`test/fixtures/claude/`), never a live wrong-account login.
 
+**A Claude CLI on another machine** (a VM, a container; #897). Aim the same login at it with two settings, and name the
+account, since a fresh machine's config has none:
+
+    FLEET_AUTH_CLAUDE='["orb","-m","VM","-u","USER","env","BROWSER=true","/home/USER/.local/bin/claude"]' \
+    FLEET_AUTH_CLAUDE_JSON=<that machine's .claude.json, at a path this machine can read> \
+    fleet auth claude-login --expect-account EMAIL --expect-org UUID
+
+`FLEET_AUTH_CLAUDE` is a path or a JSON argv list. The argv must give the CLI a terminal (ssh needs `-tt`) and carry
+`BROWSER=true` itself, since the environment set here does not cross. The account and organization checks are the same.
+
 ### A sign-in page that draws only once visible (#576)
 Some identity-provider login pages build their form only once their tab is visible (`document.visibilityState`).
 Read in a background tab, such a page is empty, so a step would give up on it. The claude-login step reads its consent

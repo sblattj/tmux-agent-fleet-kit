@@ -25,7 +25,15 @@ the wrong account.
 
 Config (optional) $FLEET_STATE/auth/claude-login.json: {"driver": [argv]}; FLEET_AUTH_CLAUDE_DRIVER (a JSON argv) wins.
 The default driver is bin/fleet-auth-claude-cdp (the CDP browser at CDP_BASE). Paths: FLEET_AUTH_CLAUDE (the claude
-binary), FLEET_AUTH_CLAUDE_JSON (the config, else $CLAUDE_CONFIG_DIR/.claude.json, else ~/.claude.json).
+binary, or a JSON argv list), FLEET_AUTH_CLAUDE_JSON (the config, else $CLAUDE_CONFIG_DIR/.claude.json, else
+~/.claude.json).
+
+A Claude CLI on another machine (a VM, a container): set both, and name the account, since its config has none yet.
+  FLEET_AUTH_CLAUDE='["orb","-m","VM","-u","USER","env","BROWSER=true","/home/USER/.local/bin/claude"]' \\
+  FLEET_AUTH_CLAUDE_JSON=<that machine's .claude.json, at a path this machine can read> \\
+  fleet auth claude-login --expect-account EMAIL --expect-org UUID
+The argv must give the CLI a terminal (ssh needs -tt). Put BROWSER=true in it as above: the environment set here does
+not cross to the other machine. Steps 1 to 5 are the same, the account checks included.
 
 Browser step contract: run with no shell, stdin closed, env FLEET_AUTH_CLAUDE_URL (the authorize URL),
 FLEET_AUTH_STEP_DIR (a 0700 dir it may keep its tab id in) and, for authorize, FLEET_AUTH_CODE_FILE. The last stdout
@@ -67,8 +75,18 @@ def bind(mod):
     A = mod
 
 
-def claude_bin():
-    return os.environ.get("FLEET_AUTH_CLAUDE") or "claude"
+def claude_argv():
+    """The claude to sign in: FLEET_AUTH_CLAUDE, a path or a JSON argv list (a CLI on another machine), else `claude`."""
+    raw = os.environ.get("FLEET_AUTH_CLAUDE") or "claude"
+    if not raw.lstrip().startswith("["):
+        return [raw]
+    try:
+        argv = json.loads(raw)
+    except ValueError:
+        argv = None
+    if not (isinstance(argv, list) and argv and all(isinstance(x, str) and x for x in argv)):
+        raise A.Refused("FLEET_AUTH_CLAUDE must be the claude binary or a JSON argv list of strings")
+    return argv
 
 
 def config_path():
@@ -190,7 +208,7 @@ class _Login:
     """`claude auth login --claudeai` on a pty the kit owns. Its output is read, never echoed."""
 
     def __init__(self, argv=None, env_extra=None):
-        argv = argv or [claude_bin(), "auth", "login", "--claudeai"]
+        argv = argv or claude_argv() + ["auth", "login", "--claudeai"]
         env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
         env["BROWSER"] = "/usr/bin/true" if os.path.exists("/usr/bin/true") else "true"
         env["COLUMNS"], env["LINES"] = "4000", "50"  # one long line: the URL never wraps
@@ -319,6 +337,7 @@ def login(ask_id="", expect_account="", expect_org=""):
     A._guard_signin("run a claude subscription login")
     email, org = expected(expect_account, expect_org)
     argv = driver()
+    claude_argv()  # a malformed one is refused before anything starts
     want = mask(email)
     row, _, _ = A.begin("claude subscription login as %s" % want, ask_id=ask_id, flow="session")
     sdir = tempfile.mkdtemp(prefix="fleet-claude-login.")

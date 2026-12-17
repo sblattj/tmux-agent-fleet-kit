@@ -132,6 +132,25 @@ class ClaudeLoginCase(unittest.TestCase):
         self.assertEqual(self.rows("claude-login")[-1]["result"], "ok")
         self.assert_clean()
 
+    def test_claude_on_another_machine_is_an_argv_list_and_its_own_config(self):
+        os.unlink(self.cfg)  # a fresh machine: no config, so no account to expect but the one named
+        with open(self.cfg, "w") as f:
+            f.write("{}")
+        far = json.dumps(["env", "FAR=1", os.path.join(FIX, "fake_claude")])
+        rc, out = self.run_fa("claude-login", FLEET_AUTH_CLAUDE=far)
+        self.assertEqual((rc, self.claude_runs()), (1, []), out)  # no account named: refused before anything starts
+        rc, out = self.run_fa("claude-login", "--expect-account", EMAIL, "--expect-org", ORG, FLEET_AUTH_CLAUDE=far,
+                              FAKE_CLAUDE_NEW_EMAIL=EMAIL, FAKE_CLAUDE_NEW_ORG=ORG)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.claude_runs()[0]["argv"], ["auth", "login", "--claudeai"])
+        self.assert_clean()
+
+    def test_a_malformed_claude_argv_is_refused_before_anything_starts(self):
+        for bad in ("[", "[]", '["claude", 1]', '[""]'):
+            rc, out = self.run_fa("claude-login", FLEET_AUTH_CLAUDE=bad)
+            self.assertEqual((rc, self.claude_runs(), self.rows("started")), (1, [], []), out)
+            self.assertIn("FLEET_AUTH_CLAUDE must be", out)
+
     def test_browser_signed_in_as_another_account_aborts_before_authorize(self):
         rc, out = self.run_fa("claude-login", FAKE_PAGE_FILE=os.path.join(FIX, "consent-other.html"))
         self.assertEqual(rc, 3, out)

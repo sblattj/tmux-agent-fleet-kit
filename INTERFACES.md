@@ -4893,7 +4893,9 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
   landed on another account or org. Prints `OK|FAIL claude login: <reason>`; `--json` adds `rc`. Step: default
   `bin/fleet-auth-claude-cdp` (`CDP_BASE`), or `FLEET_AUTH_CLAUDE_DRIVER` (JSON argv) / `auth/claude-login.json`
   `{"driver"}`; actions `whoami`, `authorize`, `close` (every exit after `whoami`). Paths: `FLEET_AUTH_CLAUDE` (the
-  binary), `FLEET_AUTH_CLAUDE_JSON` (the config). Row: `claude-login`. A consent or sign-in page that stays empty
+  binary, or a JSON argv list for a CLI on another machine), `FLEET_AUTH_CLAUDE_JSON` (the config). Row:
+  `claude-login`. An `authorize` that can't click says why (#897): the button state (none, disabled, more than one),
+  page visible or not, and the visible button labels with emails, links and codes masked. A consent or sign-in page that stays empty
   while hidden is brought to the front once, for at most `FLEET_AUTH_FRONT_SECS` (default and ceiling 5), under the
   `fleet browse fg` lock, then the human's front tab gets it back (`lib/fleet_cdp_front.py`, #576); row `idp-front`
   {idp (origin only), result rendered|still-empty|busy|failed, secs, restored, step, sign_in}.
