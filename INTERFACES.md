@@ -77,7 +77,10 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_NATIVE | `1` | `0` turns the Claude to Claude native route off (every Claude target gets the guarded typed wake) |
 | FLEET_WAKE_SPAWN | `1` | `0` never starts a detached waker (unit tests); a busy pane then just keeps its unread message |
 | FLEET_AGY_HOME | `~/.gemini` | where agy keeps `config/` and `antigravity-cli/` (agents, rules, mcp_config.json, brain/<conversation>/ transcripts); passed to agy lanes when set; read by install/agy.sh and bin/fleet-lifecycle. agy itself always uses `$HOME/.gemini` (PROVEN 1.5.13), so this must point there |
-| FLEET_GFX | `auto` | `fleet show` mode: `auto`, `kitty`, `symbols` or `text` (see Graphics in panes in the README) |
+| FLEET_GFX | `auto` | `fleet show` mode: `auto`, `kitty`, `iterm` (explicit only), `symbols` or `text` (see Graphics in panes in the README) |
+| FLEET_RSVG_BIN | `rsvg-convert` | SVG to PNG converter for `fleet show DRAWING.excalidraw`; missing means chafa gets the SVG |
+| FLEET_SHOW_PNG_WIDTH | `2400` | width in pixels of the PNG an Excalidraw drawing is exported to |
+| FLEET_SHOW_POLL | `1` | seconds between client-list reads in `fleet show --hold` |
 | FLEET_CHAFA_BIN | `chafa` | chafa binary `fleet show` runs (tests point it at a stub); missing means text only |
 | FLEET_SHOW_COLORS | `full` | chafa color mode for `fleet show` block art |
 | FLEET_RELEASE_GATE_MAC_LEG | unset | path that replaces the mac leg of `fleet release-gate` (tests); called with `<sha> <logdir>` |
@@ -270,6 +273,18 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   tmux for the rest. Test hooks: FLEET_SHOW_CLIENTS, FLEET_SHOW_PS, FLEET_SHOW_PASSTHROUGH, FLEET_SHOW_SIZE,
   FLEET_SHOW_SHIM_LOG. Exit 0 once a mode ran (chafa failing adds a last `mode=text (chafa failed ...)` line); 2 on
   usage, a missing image or a bad FLEET_GFX.
+  #857: FLEET_GFX=iterm (explicit only) prints the text line, then writes `ESC ] 1337;File=name=B64;size=N;inline=1;
+  width=COLS;height=ROWS;preserveAspectRatio=1:B64 BEL` itself (no chafa), inside `ESC P tmux; ... ESC \` with doubled ESCs
+  when in tmux. In tmux the base64 plus 512 bytes must fit `input-buffer-size` (FLEET_SHOW_ITERM_LIMIT overrides): a
+  drawing is re-exported 1600, 1200, then 800 px wide; else (or for an SVG) it falls back to symbols, else text, and the
+  mode line says why after `(wanted iterm: ...)`. `--hold` redraws (clear, decide,
+  draw) when `list-clients` shows a client pid not seen before or the pane size changes (WINCH too), polling every
+  FLEET_SHOW_POLL seconds; no set-hook (#683); INT/TERM/HUP end it with exit 0. `--full` runs `resize-pane -Z` only when
+  `#{window_zoomed_flag}` is 0, and a `--hold` undoes its own zoom on exit. A `.excalidraw` file is exported by
+  `lib/fleet_excalidraw_svg.py SCENE OUT.svg [--section S]` (stdout `section\tNAME`; `--sections` prints
+  `N\tNAME\tWxH`; errors `FAIL ...`, exit 2) into a mktemp dir removed on exit, then `$FLEET_RSVG_BIN -w
+  $FLEET_SHOW_PNG_WIDTH` makes the PNG (else chafa reads the SVG). Test hooks: FLEET_SHOW_CLIENTS_FILE (re-read each
+  poll), FLEET_SHOW_HOLD_SECS (ends a hold).
 - `<name>` is `[A-Za-z0-9._-]`, 1 to 200 characters, not only dots (`lib/fleet_names.py lane NAME`, #737; else `name must match [A-Za-z0-9._-], 1 to 200 characters, not only dots: NAME`). 200 is the one real limit: a lane's files are single path components (NAME_MAX 255) holding the name plus a suffix. The same rule checks a call's `source`, `fleet probe --reply-to`, the UI API's `/lanes/NAME` routes and tell body, and a codex OUTBOX's sandbox workspace. Refuse if roster has a live pane for it.
 - goal mode condition lint (same as today's launcher): starts with `/goal `, <= 4000 chars, names a `*.json` goal file,
   contains `file wins`, contains `stop after`. desk mode refuses text starting with `/goal`.

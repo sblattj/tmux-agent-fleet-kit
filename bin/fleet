@@ -52,9 +52,12 @@
 #                                 Prints a start line, waits up to 90s for idle, ends with OK/SKIP/FAIL; exit 0 only on OK (#322).
 #   fleet listen [--source NAME [ARG]] [--speakers "A,B"] [--page] [--pane-right-of NAME | --here]
 #                                                       WATCH UI pane: follow a call, route asks/actions (lib/fleet_listen.py)
-#   fleet show IMAGE [--text SUMMARY]                  draw an image in this pane: real image (Kitty placeholders) when every
+#   fleet show IMAGE|DRAWING.excalidraw [--text SUMMARY] [--hold] [--full] [--section NAME|N] [--sections]
+#                                                       draw an image in this pane: real image (Kitty placeholders) when every
 #                                                       viewer can see it, block art otherwise (mosh), always a text line;
-#                                                       FLEET_GFX=auto|kitty|symbols|text; never sets a tmux option (bin/fleet-show)
+#                                                       --hold redraws for a late client or a resize; .excalidraw is exported
+#                                                       (--section zooms one frame or zone); --full zooms the pane;
+#                                                       FLEET_GFX=auto|kitty|iterm|symbols|text; never sets a tmux option (bin/fleet-show)
 #   fleet auto on|off|status [watch|learn|listen|all|kiro-usage] [--for D]   WATCH/LEARN/LISTEN automated ticks, the kiro-usage job (lib/fleet_auto.py, #142, #743)
 #   fleet roles show|get|check|path                     the box's per-role settings, roles.toml (lib/fleet_roles.py, #143)
 #   fleet cost-mode on|off|status [--json]              cost saving preset over roles.toml + WATCH/LEARN auto (lib/fleet_cost_mode.py, #147)

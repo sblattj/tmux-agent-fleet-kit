@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet show` draws again for a viewer that attaches late, has an iTerm2 image mode for Blink over ssh, and shows Excalidraw drawings with zoom (fixes #857).
+  - `--hold` keeps it in the pane and redraws, deciding the mode afresh, when a client attaches that was not attached before or the pane resizes. Before, the image went out once, so a Ghostty attaching after the draw got 0 upload bytes and saw an empty box. It reads `tmux list-clients` every `FLEET_SHOW_POLL` seconds and sets no tmux hook (every `set-hook` marks the info pane's tamper option, #683).
+  - `FLEET_GFX=iterm` draws an iTerm2 inline image (`ESC ] 1337 ; File=`), through tmux passthrough when in tmux. Explicit only, never picked by auto. `fleet show` writes the sequence itself: chafa's iTerm output ignores `--passthrough tmux` (tmux dropped it, so a client got 0 image bytes) and is an uncompressed TIFF (7 MB for a 40 KB PNG). The encoded image must fit tmux's `input-buffer-size`; a drawing is exported narrower until it does, else it falls back to block art and says why. Proven: the sequence reaches a tmux client intact, and those client bytes draw the image in hterm (Blink's terminal engine) in a headless browser. Not proven without a device: Blink itself.
+  - `fleet show DRAWING.excalidraw` exports the scene with a new offline renderer, `lib/fleet_excalidraw_svg.py` (no new dependency), then to PNG with `rsvg-convert` (`FLEET_RSVG_BIN`, `FLEET_SHOW_PNG_WIDTH`), then draws it. `--section NAME|N` draws one frame or scene-kit zone at full pane size, `--sections` lists them, and `--full` zooms the pane to the whole window (undone when a `--hold` ends).
+  - New `test/test_show_hold_iterm_excalidraw.sh` (red against v1.0.31's `fleet show`, green after), with real-chafa byte checks of a late client's kitty upload, and byte checks of the OSC 1337 relay to a watching and a late client.
+
+### Fixed
+
+- `fleet show` no longer prints `printf: write error: Broken pipe` when the ps table is big and the caller ignores SIGPIPE (agent CLIs do): the mosh lookup read ps through a pipe that awk closed early; it reads a here-string now (refs #857).
+
 ## v1.0.31 (2026-12-16)
 
 ### Changed
