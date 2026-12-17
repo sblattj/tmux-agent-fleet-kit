@@ -3,7 +3,7 @@ mode on d.
 
   one-glance   (the default) NEEDS YOU counts (open calls, outbox drafts to send, open sign-in asks, the oldest
                call), working / waiting / parked counts, WORKING rows (doing text, 1h out), WAITING ON YOU rows (the
-               call id, question, age), THIS WEEK (left per account with its reset, whether every goal's rest fits
+               lanes in a goal wait on a call that is open on the desk and their own (#887): id, question, age), THIS WEEK (left per account with its reset, whether every goal's rest fits
                before the reset), DONE TODAY (lanes parked today with every phase done), the fleet's last hour and
                last day out, and one cost line from `fleet cost doctor --json` when that verb is on the kit
   tokens       (t) tokens by your yes: each answered call (Qn), the lanes it started, out so far + the rest to
@@ -123,6 +123,33 @@ def calls_of(m):
     if not cv:
         return None
     return [c for g in cv.get("groups") or [] for c in g.get("calls") or []]
+
+
+def human_rows(m):
+    """The WAITING ON YOU rows: each lane in a goal wait with a call that is open on the desk and its own (#887), with
+    only those calls. Live lanes first, then the parked ones, the young parked waits last. The count, the rows and
+    the keys all read this one list."""
+    out = []
+    for p in (m.get("pinned") or []) + ((m.get("parked") or {}).get("waits") or []):
+        calls = [c for c in p.get("calls") or [] if c.get("human")]
+        if calls:
+            out.append(dict(p, calls=calls))
+    return out
+
+
+def call_notes(m):
+    """What the rows leave out: open calls with no row (a lane still at work, or a desk's own), and a call store that
+    can't be read, so no real call is hidden without a word."""
+    cs = m.get("callStore") or {}
+    if cs.get("why"):
+        return ["? can't read the call store (%s): what waits on you is unknown" % cs["why"]]
+    shown = {c["id"] for p in human_rows(m) for c in p["calls"]}
+    more = sum(1 for i in cs.get("open") or [] if i not in shown)
+    out = ["+%d more open call%s (c: the calls)" % (more, "" if more == 1 else "s")] if more else []
+    if cs.get("damaged"):
+        out.append("? %d unreadable row%s in the call store: a call may be missing" % (
+            cs["damaged"], "" if cs["damaged"] == 1 else "s"))
+    return out
 
 
 def drafts_of(m):
@@ -614,7 +641,7 @@ def _section_len(m, key):
         return len((m.get("glance") or {}).get("done") or [])
     if key == "work":
         return sum(1 for r in m.get("lanes") or [] if r.get("state") == "work")
-    return sum(1 for p in m.get("pinned") or [] if p.get("calls"))
+    return len(human_rows(m))
 
 
 def _capped(rows, cap, sel_of):
@@ -628,12 +655,13 @@ def _glance(m, width, st, gl, caps):
     narrow = width < NARROW
     g = m.get("glance") or {}
     nd = g.get("needs") or {}
-    pinned = [p for p in m.get("pinned") or [] if p.get("calls")]
+    pinned, notes = human_rows(m), call_notes(m)
+    unknown = bool((m.get("callStore") or {}).get("why"))
     working = [r for r in m.get("lanes") or [] if r.get("state") == "work"]
     parked_n = (m.get("parked") or {}).get("count")
     n = lambda v: "?" if v is None else str(v)  # noqa: E731
     wants = (nd.get("calls") or 0) + (nd.get("drafts") or 0) + (nd.get("signins") or 0)
-    mood = "needs you" if wants else "all moving" if working else "quiet"
+    mood = "needs you" if wants else "calls unknown" if unknown else "all moving" if working else "quiet"
     out = [head("FLEET  " + mood, width, m, narrow), Line("")]
     if narrow:
         need = "NEEDS YOU %s calls  %s send" % (n(nd.get("calls")), n(nd.get("drafts")))
@@ -645,8 +673,8 @@ def _glance(m, width, st, gl, caps):
         if nd.get("oldest"):
             need += "    oldest %s (%s)" % (age(nd["oldest"][0]), nd["oldest"][1])
     out += [Line(cut(need, width), "title"), Line("")]
-    counts = ("* %d work  * %d wait  o %s parked" if narrow else "* %d working  * %d waiting on you  o %s parked") % (
-        len(working), len(pinned), n(parked_n))
+    counts = ("* %d work  * %s wait  o %s parked" if narrow else "* %d working  * %s waiting on you  o %s parked") % (
+        len(working), "?" if unknown else len(pinned), n(parked_n))
     out += [Line(cut(counts, width)), Line("")]
     sel = (st or {}).get("gsel")
     name_w = min(28, max([len(r["name"]) for r in working + pinned] + [8]))
@@ -662,17 +690,20 @@ def _glance(m, width, st, gl, caps):
         if more:
             out.append(Line("  +%d more working (d, view 1)" % more, "dim"))
         out.append(Line(""))
-    if pinned:
+    if pinned or notes:
         out.append(Line("WAITING ON YOU", "dim"))
         rows_, more = _capped(pinned, caps["wait"], None)
         for p in rows_:
             c = p["calls"][0]
-            left = "%s %s  %s" % (">" if sel == "lane:" + p["name"] else "*", p["name"].ljust(name_w), c.get("id") or "?")
+            left = "%s %s  %s" % (">" if sel == "lane:" + p["name"] else "*", p["name"].ljust(name_w), c["id"])
+            if len(p["calls"]) > 1:
+                left += " +%d" % (len(p["calls"]) - 1)
             if not narrow:
                 left += "  " + (c.get("question") or "").replace("\n", " ")
             out.append(Line(lr(left, age(p.get("ageSecs")), width), "wait", "lane:" + p["name"]))
         if more:
             out.append(Line("  +%d more waiting (c: the calls)" % more, "dim"))
+        out += [Line(cut("  " + t, width), "dim") for t in notes]
         out.append(Line(""))
     wk = week_lines(m, width, narrow, gl)
     if wk:
@@ -702,7 +733,7 @@ def _glance(m, width, st, gl, caps):
 def glance_items(m):
     g = m.get("glance") or {}
     its = ["lane:" + r["name"] for r in m.get("lanes") or [] if r.get("state") == "work"]
-    its += ["lane:" + p["name"] for p in m.get("pinned") or [] if p.get("calls")]
+    its += ["lane:" + p["name"] for p in human_rows(m)]
     its += ["lane:" + d["name"] for d in g.get("done") or []]
     return its
 
@@ -717,6 +748,11 @@ def tokens_lines(m, width, st, gl, room=None):
         if room is None or len(out) <= room or keep <= 1:
             return out
         keep -= 1
+
+
+def yes_lanes(r):
+    """One yes's lanes: the live ones first (#886), then by work left and tokens."""
+    return sorted(r["lanes"], key=lambda x: (not x["live"], x["done"], -x["so"], x["name"]))
 
 
 def _tokens(m, width, st, gl, keep):
@@ -758,7 +794,7 @@ def _tokens(m, width, st, gl, keep):
         left = "%s%-6s %s" % (mark, r["id"], title_)
         left = cut(left, max(10, width - cells - 22)).ljust(max(10, width - cells - 22))
         out.append(Line(lr(left + b, "%s  %4s" % (nums, when), width), "title", "yes:" + r["id"]))
-        shown = sorted(r["lanes"], key=lambda x: (x["done"], -x["so"]))
+        shown = yes_lanes(r)
         more = len(shown) - LANES_PER_YES
         shown = shown[:LANES_PER_YES] if more > 0 else shown
         for ln in shown:
@@ -768,7 +804,7 @@ def _tokens(m, width, st, gl, keep):
                             "yes:" + r["id"]))
         if more > 0:
             out.append(Line(cut("          +%d more lane%s, %s out" % (more, "" if more == 1 else "s", k(sum(
-                x["so"] for x in sorted(r["lanes"], key=lambda x: (x["done"], -x["so"]))[LANES_PER_YES:]))), width),
+                x["so"] for x in yes_lanes(r)[LANES_PER_YES:]))), width),
                 "dim", "yes:" + r["id"]))
     if len(rows) > keep:
         left = rows[keep:]

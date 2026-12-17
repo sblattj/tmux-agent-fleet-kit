@@ -2670,7 +2670,10 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   lanes: {NAME: {workspace, model, subagents, queue, confirm, context, tokens, sandbox, tasks, artifacts, vim}}}` over
   the roster without done, archived and desk rows; a lane piece switched off is left out. Tokens only.
 - Switches: `info_pieces_off` (roles.toml top level, a list of ids from `fleet_info_pieces.ALL`), overridden by
-  `$FLEET_INFO_PIECES_OFF` (comma list). `$FLEET_INFO_ACH` names the `ach` binary for `quota` (empty: off).
+  `$FLEET_INFO_PIECES_OFF` (comma list). `info_lane_order` (top level, #898): `waiting-first` (default) or
+  `working-first`, read at each build into `m["laneOrder"]` (`fleet_info_pieces.lane_order`); `working-first` makes
+  `LanesView.list_lines` draw the ranked rows, then WAITING ON SOMEONE, then the parked rows, and the cursor follows.
+  A bad value is a bad key and the default applies. View 1 only: not in `--json`. `$FLEET_INFO_ACH` names the `ach` binary for `quota` (empty: off).
 - `deska_info_pane` and `deska_burn_pane` are one setting: either key sets both, `deska_info_pane` wins. deskA's default
   command is `fleet info-pane --watch 30` (`FLEET_BURN_PANE_COMMAND` still replaces it).
 - Simple mode (#856, `lib/fleet_info_glance.py`): `UI.new_state()` sets `st["mode"]` to `simple` when frame piece
@@ -2709,14 +2712,16 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   nextAction, the GOAL WAIT reason: file-only, no tmux); the goal file's phases and done (counted as
   `fleet_burn.estimate()` does) and open `openCalls`; DECIDE's open calls through `fleet_mesh.decisions(repair=False)`.
 - Pinned: every LIVE roster lane (not done or archived, not a desk, in the ranking: burn's state is not parked or
-  stopped) with a `goal-wait/<name>.json` marker that `goal_details` finds valid and no tabled item; its calls are the open `openCalls` whose id leads a part of the reason. Order: calls on
-  DECIDE or AUTH, then ROUTE, then the rest (a PR wait); longest `wait_age_s` first, then name. Every one is listed
-  (#652), under `WAITING ON SOMEONE (N)`. Names over the column are cut in the middle (head, `…`, tail).
+  stopped) with a `goal-wait/<name>.json` marker that `goal_details` finds valid and no tabled item; its calls are the open `openCalls` whose id leads a part of the reason,
+  each checked against the store (below). Order: calls on DECIDE or AUTH, then ROUTE, then the rest (a PR wait); longest `wait_age_s` first, then name. Every one is listed
+  (#652), under `WAITING ON SOMEONE (N)`, N the live ones. Names over the column are cut in the middle (head, `…`, tail).
 - Dead and tabled (Q731): a lane with no live process (burn's state `parked` or `stopped`) is not ranked and has no
   projection (`rest` null, `kinds.rest` null, `basisLabel` its state); it counts in `parked`. Its valid goal wait goes
   to `parked.waits` (state `stop` or `park`), drawn as one row under the count, until it is 2h old (#713): then it
-  goes to `pinned` instead, with `parked: true`, `state` and `ageSecs` (burn's extra, else the goal-wait marker's `at`,
-  else its oldest open call's `at`), drawn with the state before its reason. `parked.shown` counts both kinds and
+  goes to `pinned` instead, after every live row (#886), with `parked: true`, `state` and `ageSecs` (burn's extra, else
+  the goal-wait marker's `at`, else its oldest open call's `at`). The text draws those rows first under the parked count
+  (state, reason, holder, age), then `parked.waits`, never above an active lane; `rows` folds them before the ranked
+  lanes. The cursor visits rows in the drawn order. `parked.shown` counts both kinds and
   `parked.count` = `shown` + `hidden`. The count line: `N parked lanes (n stopped), W still waiting (shown), H hidden`
   (#710), on two lines (`N parked (n stopped), W shown, H hidden` when narrow) when it does not fit. Tabled items: `table/T*.json` with
   `state` `tabled` and the decisions with status `tabled` (read with `repair=False`), by `owner`; text
@@ -2725,6 +2730,15 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `parked.waits` with `tabled: true`. A tabled lane is never pinned.
 - Lane state: burn's state (`work`, `dlg` at a dialog, `idle`, `?`), `WAIT` when lane-view's wait reason is set, or
   `tabl` when the lane has a tabled item. A call's holder is its `on`, else its id letter: Q DECIDE, A AUTH, R ROUTE.
+- Whose call it is (#887): `decisions.jsonl` is read once per build, without repair. A goal call with a `Q<n>` id held by
+  DECIDE gets `human: true` only when the store has that id (or alias) open and the lane among its askers
+  (`decision_askers`, or `current_askers` after a PR handover); it then carries the store's id and question. Any other
+  `Q<n>` gets a `note`, drawn after the id, and no desk as holder (`on` is `?`, unless the goal file names one): the
+  store's status (`answered`, `overtaken`...), `not its call`, `not on the desk`, or `unchecked` with `on` `DECIDE?` when
+  the store can't be read. `callStore` is `{open: [ids]|null, why: null|text, damaged: n}`; `why` is set when the read
+  raised, or when there is no file and a goal call names a `Q<n>`. The one-glance view's WAITING ON YOU rows, count and
+  keys are the lanes of `pinned`, then `parked.waits`, with a `human` call; below them a line counts the open calls with
+  no row, and one says the store can't be read (the count is then `?`) or has unreadable rows.
 - Ranking: `h1.out` descending, unknown last, then name. Bar: 20 cells of 8k out (SCALE 160000); used = `total.out`,
   rest = `estimate.tokens.out`, band = `projected_high` past the rest. ASCII terminals get `# = - .`.
 - `fleet_burn_extra` (guarded import): `collect(now, state_dir[, report]) -> {lane: {projected_rest, projected_low,
@@ -2737,10 +2751,10 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `; band: ...`) is cut at `;` and shortened like burn's own basis; the bracket is capped at half the width. Fleet so
   far: `_fleet.so_far_total` (lower bound when `so_far_lanes_unknown` is non-zero), else the sum of the shown lanes'
   `so_far_total` (lower bound when one is unknown), else null.
-- `--json`: `{at, scale, cells, extra: {available, why}, pinned: [{name, parked, reason, ageSecs, calls: [{id, question, on}]}],
+- `--json`: `{at, scale, cells, extra: {available, why}, pinned: [{name, parked, reason, ageSecs, calls: [{id, question, on, human, note}]}],
   lanes: [{name, cli, state, burnState, h1Out, h24Out, h24CacheRead, soFarOut, rest: {out, low, high}, closing, basis,
   basisLabel, phases: null|{done, total}, doing, wait (bool), tabled: null|text, readable, credits: null|{h1, h24, total}, backend, task, kinds: {h1, h24, soFar, rest, low,
-  high}, basisSentence, band, calls: [{id, question, on}], outByHour}],
+  high}, basisSentence, band, calls: [{id, question, on, human, note}], outByHour}], callStore: {open, why, damaged},
   parked: {count, stopped, h24Out, h24CacheRead, lanes: [lane rows], waits: [{name, state, reason, tabled, parked, ageSecs,
   calls, doing, phases}]}, desks: [{name, state, h1Out, h24Out, doing, retired, kinds: {h1, h24},
   outByHour}], fleet: {h1, h24, soFarOut, soFarLowerBound,

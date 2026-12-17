@@ -63,10 +63,10 @@ FRAME = {
     "header1": ("header", "header line 1: fleet 1h and 24h out, WEEK left per account, clock"),
     "header2": ("header", "header line 2: badges for calls, outbox, waits, desks busy"),
     "viewbar": ("header", "the view bar: 1 lanes 2 calls 3 outbox 4 desks 5 usage"),
-    "pinned": ("lanes", "pinned waits at the top of the lanes view"),
+    "pinned": ("lanes", "live lanes that wait on someone, at the top of the lanes view"),
     "lanerow": ("lanes", "lane row: name, state, 1h out, burn bar, used+rest"),
     "doing": ("lanes", "doing text on the lane row (wide panes)"),
-    "parked": ("lanes", "parked lanes folded to one line"),
+    "parked": ("lanes", "parked lanes below the active ones: one count line, then those that still wait"),
     "goal": ("lane detail", "goal, phase n of m, next action"),
     "waits": ("lane detail", "open calls and the wait"),
     "burn": ("lane detail", "burn so far, rest, basis, 24h, cache reads"),
@@ -112,6 +112,15 @@ def enabled(settings=None):
     """Every switched-on piece id, status line pieces first, then the frame's."""
     off = off_pieces(settings)
     return [p for p in ALL if p not in off]
+
+
+def lane_order(settings=None):
+    """Issue #898: which lanes lead view 1, roles.toml info_lane_order: waiting-first (the default) or working-first."""
+    try:
+        import fleet_roles
+        return fleet_roles.resolve("info_lane_order", settings=settings)[0]
+    except Exception:  # an unreadable roles.toml keeps the default; fleet roles check names the line
+        return "waiting-first"
 
 
 def frame_on(piece, on=None):

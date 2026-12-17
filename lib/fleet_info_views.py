@@ -116,6 +116,7 @@ def view_bar(width, view, views):
 
 def new_state(views):
     return {"view": views[0].name, "sel": {v.name: None for v in views}, "top": {v.name: 0 for v in views},
+            "auto": {v.name: None for v in views},
             "quit": False, "run": None, "status": "", "legend": False, "ltop": 0, "prompt": None, "focus": None,
             "focusEvents": False, "page": 10, "calls": None}
 
@@ -198,6 +199,8 @@ def plain_key(token, st, m, v, run=None):
         at = {"down": i + 1, "up": max(0, i - 1) if i >= 0 else 0, "pgdn": i + page, "pgup": i - page, "home": 0,
               "end": len(its) - 1}[act]
         st["sel"][v.name] = its[max(0, min(len(its) - 1, at))]
+        # issue #886: a row picked by hand is kept in sight; home is the list's top again, whatever lane is there
+        st.setdefault("auto", {})[v.name] = its[0] if act == "home" else None
     elif act == "enter" and sel in its:
         st["run"] = v.enter(m, sel)
         if st["run"] and run:
@@ -369,10 +372,12 @@ def screen(m, width, rows, st, views, header=None, on=None, g=None, color=False)
     bar = [focus_bar(width, st, color)] if "focusbar" in on else []  # issue #717: the reserved top row
     list_rows, detail_rows = split(rows, len(bar) + len(head), len(foot))
     sel = v.selected(st) if hasattr(v, "selected") else st["sel"].get(v.name)
-    if not getattr(v, "own_keys", False) and sel is None:
-        its = v.items(m)
-        if its and hasattr(v, "auto_select"):
-            sel = st["sel"][v.name] = its[0]
+    auto = not getattr(v, "own_keys", False) and hasattr(v, "auto_select")
+    if auto:
+        import fleet_burn_pane as bp
+        own = st.setdefault("auto", {})  # view -> the row the frame selected by itself (issue #886)
+        st["sel"][v.name], own[v.name] = bp.keep_selected(sel, own.get(v.name), v.items(m))
+        sel = st["sel"][v.name]
     legend = st.get("legend") or (getattr(v, "own_keys", False) and v.legend_on(st))
     if legend:
         body = v.legend(width) if hasattr(v, "legend") else legend_lines(width, g)
@@ -387,13 +392,19 @@ def screen(m, width, rows, st, views, header=None, on=None, g=None, color=False)
     body = v.list_lines(m, width, sel)
     # keep the selected line in sight: scroll so the line naming sel stays inside the list part
     top = st["top"].get(v.name, 0)
-    at = [i for i, ln in enumerate(body) if sel and getattr(ln, "item", None) == sel]
-    if at:
-        if at[0] < top:
-            top = at[0]
-        if at[-1] >= top + list_rows:
-            top = at[-1] - list_rows + 1
-    top = max(0, min(top, max(0, len(body) - list_rows)))
+    if auto:
+        top, st["sel"][v.name], own[v.name] = bp.scroll_to(body, list_rows, top, sel, own[v.name])
+        if st["sel"][v.name] != sel:  # nobody picked it and it left the top: the first row is selected now
+            sel = st["sel"][v.name]
+            body = v.list_lines(m, width, sel)
+    else:
+        at = [i for i, ln in enumerate(body) if sel and getattr(ln, "item", None) == sel]
+        if at:
+            if at[0] < top:
+                top = at[0]
+            if at[-1] >= top + list_rows:
+                top = at[-1] - list_rows + 1
+        top = max(0, min(top, max(0, len(body) - list_rows)))
     st["top"][v.name] = top
     shown = body[top:top + list_rows]
     shown += [""] * (list_rows - len(shown))
@@ -875,7 +886,7 @@ def _last(text):
 # burn pane line kind -> the info pane piece it draws (lib/fleet_burn_pane.py _render)
 LANE_KIND = {"wait-head": "pinned", "wait-row": "pinned", "wait-more": "pinned", "head": "lanerow",
              "rule": "lanerow", "lane": "lanerow", "more": "lanerow", "detail": "doing", "park": "parked",
-             "park-wait": "parked"}
+             "park-wait": "parked", "park-old": "parked"}
 USAGE_KIND = {"double": "usagefleet", "fleet": "usagefleet", "dim": "usagefleet", "rest": "usagefleet",
               "fits": "usagefleet", "week": "usageweek", "reset": "usageweek"}
 
@@ -938,7 +949,8 @@ class LanesView(BurnView):
     """Pieces pinned, lanerow, doing, parked (the list) and goal, waits, burn plus the session pieces (the selected
     lane's detail). Issue #689: a lane that waits on someone shows once, under WAITING ON SOMEONE (its burn figures
     are in its detail), not again in the ranked rows; s switches the ranked rows' order (SORTS), and the view bar
-    names it. The sort lives on the view, so a rebuilt model keeps it."""
+    names it. The sort lives on the view, so a rebuilt model keeps it. Issue #898: roles.toml info_lane_order
+    (m["laneOrder"]) working-first puts WAITING ON SOMEONE below the ranked rows, still above the parked ones."""
     name = "lanes"
     keyhint = "1-5 views  j/k select  enter attach  s sort  ? keys  q quit"
 
@@ -958,7 +970,7 @@ class LanesView(BurnView):
     def shown(self, m):
         """m with view 1's ranked rows: no lane that is pinned, in the current sort. The model itself is untouched
         (the fleet sums, --json and the selected row's detail still read every lane)."""
-        pinned = {p["name"] for p in m.get("pinned") or ()}
+        pinned = {p["name"] for p in m.get("pinned") or () if not p.get("parked")}
         return dict(m, lanes=sorted_lanes([r for r in m["lanes"] if r["name"] not in pinned], self.sort))
 
     def list_lines(self, m, width, sel):
@@ -966,6 +978,9 @@ class LanesView(BurnView):
             return [Row("  lanes: ? (not read yet)")]
         on = m.get("on", pieces.ALL)
         lanes, _, _ = sections(self.shown(m), width, self.g)
+        if m.get("laneOrder") == "working-first":
+            part = {"wait-head": 1, "wait-row": 1, "wait-more": 1, "park": 2, "park-old": 2, "park-wait": 2}
+            lanes = sorted(lanes, key=lambda ln: part.get(getattr(ln, "kind", ""), 0))  # stable: each part keeps its order
         out = [ln for ln in lanes if LANE_KIND.get(getattr(ln, "kind", ""), "lanerow") in on]
         return out or [Row("  no lanes (or lane rows switched off: info_pieces_off)")]
 
@@ -1359,6 +1374,7 @@ class UI:
             out = gl.key(token, st, m, self)
             if st.get("mode") == "dev":
                 st["legend"] = False
+                st["sel"]["lanes"] = st["auto"]["lanes"] = None  # issue #886: the lane list opens at its top
             return out
         if st.get("mode") == "dev" and gl.dev_back(token, st, self.views):
             st["mode"], st["legend"], st["status"] = "simple", False, ""
@@ -1417,6 +1433,7 @@ def info(m, now):
     calls, the fleet-wide status line pieces, the desks' inbox and park facts. A piece switched off is not read."""
     on = pieces.enabled()
     m["on"] = on
+    m["laneOrder"] = pieces.lane_order()
     m["outbox"] = outbox_rows(now) if {"outboxrows", "outboxdetail"} & set(on) else []
     m["callsView"], m["callsError"] = calls_model() if {"callrows", "calldetail", "header2"} & set(on) else (
         None, "switched off")
