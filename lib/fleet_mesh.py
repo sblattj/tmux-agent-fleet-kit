@@ -3580,6 +3580,9 @@ REARM_SPAN = 80           # rows a typed /goal may wrap over (4000 chars on a 50
 REARM_NOW_WAIT = 90       # seconds `fleet goal-rearm` by hand waits for idle: ends inside a 2-minute command timeout
 REARM_SETTLE = 5          # seconds after a compaction ends before typing (issue #349: the TUI resets the box after it)
 REARM_QUEUED = 600        # seconds a /goal queued behind a running turn may take to be set (issue #349)
+REARM_HEAD_CONFIRM = 2.0  # seconds a box must keep reading as not our /goal's start before that counts (#876)
+REARM_COND_TIMEOUT = 30   # seconds `fleet-goal condition` may take on an idle box; scaled by load per core (#876)
+REARM_COND_TIMEOUT_MAX = 240
 LANDING_DUMP_MAX = 16000   # bytes of the screen a failed landing leaves in goal-wait/<lane>.landing-screen.txt (#372)
 PARK_SIGNAL_MAX = 900     # seconds a parking signal holds at most (fleet park: COMPACT_WAIT 600 + PARK_WAIT 20 + slack)
 
@@ -3808,6 +3811,39 @@ def _stopped_mid_turn(sid):
     return any(fleet_stopped.stop(sid, e) for e in fleet_stopped.SETTINGS)
 
 
+def _load_per_core():
+    """Issue #876: the one-minute load average per core, or 0 when the OS can't say."""
+    try:
+        return os.getloadavg()[0] / max(1, os.cpu_count() or 1)
+    except (OSError, AttributeError):
+        return 0.0
+
+
+def _load_text():
+    try:
+        return "%.0f on %d cores" % (os.getloadavg()[0], os.cpu_count() or 1)
+    except (OSError, AttributeError):
+        return "unknown"
+
+
+def condition_timeout():
+    """Issue #876: seconds `fleet-goal condition` may take. 30 on a box at or under one runnable task per core; at load
+    37 to 140 on 18 cores it ran past 30 s, so the bound grows with the load per core, up to REARM_COND_TIMEOUT_MAX.
+    FLEET_GOAL_CONDITION_TIMEOUT pins it."""
+    pinned = _env_float("FLEET_GOAL_CONDITION_TIMEOUT", 0)
+    if pinned > 0:
+        return pinned
+    return min(REARM_COND_TIMEOUT_MAX, int(REARM_COND_TIMEOUT * max(1.0, _load_per_core())))
+
+
+def head_confirm_window():
+    """Issue #876: seconds a head-lost read must hold before it counts, scaled like condition_timeout (up to 5x)."""
+    pinned = _env_float("FLEET_GOAL_REARM_HEAD_CONFIRM", 0)
+    if pinned > 0:
+        return pinned
+    return REARM_HEAD_CONFIRM * min(5.0, max(1.0, _load_per_core()))
+
+
 def rearm_condition(marker, old_cond):
     """The /goal line to type: fleet-goal condition on the marker's goal file, keeping the old turn bound."""
     fg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "fleet-goal")
@@ -3818,7 +3854,11 @@ def rearm_condition(marker, old_cond):
     turns = marker.get("turns") or (m and m.group(1))
     if turns:
         argv += ["--turns", str(int(turns))]
-    p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=condition_timeout())
+    except subprocess.TimeoutExpired:  # issue #876: one slow start under load is not a failure; the second one is
+        log("goal-rearm: fleet-goal condition timed out once (load %s); retrying" % _load_text())
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=condition_timeout())
     out = p.stdout.strip()
     if p.returncode != 0 or not out.startswith("/goal "):
         raise RuntimeError("fleet-goal condition failed: %s" % (out or p.stderr.strip())[-300:])
@@ -3989,15 +4029,38 @@ def _starts_goal(b, want):
     return want.startswith("/goal") and cmd[1].startswith(b)
 
 
+_JUDGED = {}  # issue #876: pane -> (screen, cy, chars) of the last read that judged the head lost, for the dump
+
+
+def _head_bad(box, screen, cy, want):
+    """Issue #550: True when the box's first row is on screen and its text is not a start of `want` (the TUI may still
+    be drawing the tail, so a shorter read is fine)."""
+    b = _squash(box or "")
+    return bool(b) and _head_seen(screen, cy) and not _starts_goal(b, want)
+
+
 def _head_lost(pane, want):
     """Issue #550: why the box no longer starts with our /goal, or None. Only a box whose first row is on screen is
-    judged: it must hold a start of `want` (the TUI may still be drawing the tail, so a shorter read is fine). A
-    C-c that cleared the box mid-type leaves the later chunks alone in it, which is not a start of `want`."""
+    judged. A C-c that cleared the box mid-type leaves the later chunks alone in it, which is not a start of `want`.
+    Issue #876: one read is not enough. Under load a capture taken while Claude Code redraws the growing box reads a
+    row twice (2525 chars judged, 2433 in the box a moment later, no key sent between), so a bad read counts only
+    when every read for head_confirm_window() seconds is bad too; one good read carries the typing on."""
     box, screen, cy = _box(pane, want, REARM_SPAN)
-    b = _squash(box or "")
-    if not b or not _head_seen(screen, cy):
+    if not _head_bad(box, screen, cy, want):
         return None
-    return None if _starts_goal(b, want) else "the box lost the head of the /goal (it reads %d chars that are not its start)" % len(b)
+    first = len(_squash(box))
+    by = time.time() + head_confirm_window()
+    while time.time() < by:
+        time.sleep(0.1)
+        box2, screen2, cy2 = _box(pane, want, REARM_SPAN)
+        if not _head_bad(box2, screen2, cy2, want):
+            log("goal-rearm: one read of %s's box was not the /goal's start (%d chars); the next read is (load %s)"
+                % (pane, first, _load_text()))
+            return None
+        box, screen, cy = box2, screen2, cy2
+    _JUDGED[pane] = (screen, cy, len(_squash(box)))
+    return "the box lost the head of the /goal (it reads %d chars that are not its start, for %.1fs)" % (
+        len(_squash(box)), head_confirm_window())
 
 
 def _type_goal(pane, text, to):
@@ -4006,6 +4069,7 @@ def _type_goal(pane, text, to):
     is the text sent so far, which is what a clear compares the box against (a stop after a few chunks leaves far less
     than the whole /goal)."""
     want = _squash(text)
+    _JUDGED.pop(pane, None)
     for i in range(0, len(text), REARM_CHUNK):
         if i and lane_parking(to):
             return False, "the lane's park started while the /goal was typed", True, text[:i]
@@ -4582,13 +4646,22 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
         # A failed chunk (issue #314) leaves what went before it, which the TUI may still be drawing: wait for two
         # equal non-empty reads before deciding what is left, so a late draw is cleared, not left in the box.
         land_by = time.time() + _env_float("FLEET_GOAL_REARM_LAND", 5.0)
-        prev = None
+        prev, bad_since = None, None
         while True:
             box, screen, cy = _box(pane, want, REARM_SPAN)
             landed = bool(ok and box and _ours(box, want) and _squash(box).endswith(want[-REARM_CHUNK:])
                           and (_squash(box) in (want, want[len("/goal"):]) or not _head_seen(screen, cy)))  # #550
-            if ok and not landed and box and _head_seen(screen, cy) and not _starts_goal(_squash(box), want):
-                ok, detail = False, "the box lost the head of the /goal"
+            if ok and not landed and _head_bad(box, screen, cy, want):
+                # issue #876: a bad read counts only once it has held for the confirm window (a torn frame passes)
+                bad_since = bad_since or time.time()
+                land_by = max(land_by, bad_since + head_confirm_window() + 0.2)
+                if time.time() - bad_since >= head_confirm_window():
+                    ok, detail = False, "the box lost the head of the /goal (for %.1fs)" % head_confirm_window()
+                    _JUDGED[pane] = (screen, cy, len(_squash(box)))
+            elif bad_since:
+                log("goal-rearm %s: a landing read was not the /goal's start; the next read is (load %s)"
+                    % (to, _load_text()))
+                bad_since = None
             if landed or time.time() > land_by:
                 break
             if not ok:
@@ -4615,7 +4688,10 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
             if lane_parking(to):  # issue #550: a park C-c after the last chunk cut the box; that is the park, not a FAIL
                 log("goal-rearm %s: the lane's park started as its /goal landed%s; marker kept" % (to, tail))
                 return "skipped: %s is being parked (its park started as the /goal landed); marker kept" % to
-            dump = _landing_dump(to, pane, screen, cy, len(_squash(box or "")), len(want))
+            judged = _JUDGED.pop(pane, None)  # issue #876: the frame the verdict came from, not a later read
+            if judged:
+                screen, cy = judged[0], judged[1]
+            dump = _landing_dump(to, pane, screen, cy, judged[2] if judged else len(_squash(box or "")), len(want))
             if dump:
                 tail += "; the screen it read is in %s" % dump
             _rearm_alert(to, "the typed /goal did not land whole in the input box (%s; read %d of %d chars%s)" % (

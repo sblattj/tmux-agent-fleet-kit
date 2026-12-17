@@ -48,6 +48,8 @@ spec.loader.exec_module(mesh)
 # Issue #550: $0.atchunk N runs the sh script $0.atchunk.sh before the Nth typed chunk lands (a park's C-c mid-typing);
 # Enter on typed text that does not start with `/goal ` writes it as a plain user prompt, as Claude Code would.
 # $0.color draws the typed `/goal` word in colour and the rest plain, as Claude Code does (captured 2026-12-09).
+# Issue #876: $0.torn N makes the Nth capture with text in the box a torn frame: its last row drawn twice, the way a
+# capture taken while Claude Code redraws a growing box under load reads; $0.torn.n K makes K torn captures in a row.
 FAKE_TMUX = r"""#!/bin/sh@SPLIT_JOINED@for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
 printf -- '--END--\n' >> "$0.argv"
 drawn() {  # the input text the TUI shows now: the typed text, minus its tail while a lag is pending
@@ -72,7 +74,11 @@ case "$3" in
   capture-pane)
     if [ -f "$0.screen" ]; then cat "$0.screen"
     elif [ -f "$0.hide" ] && [ -s "$0.typed" ]; then printf '\noutput row one\noutput row two\n'
-    else box; if [ -s "$0.typed" ] && [ -s "$0.lag" ]; then tail -c +2 "$0.lag" > "$0.lag.t"; mv "$0.lag.t" "$0.lag"; fi
+    elif [ -f "$0.torn" ] && [ -s "$0.typed" ] && [ "$(cat "$0.torn")" -le 1 ]; then  # issue #876: one torn frame
+      n=$(cat "$0.torn.n" 2>/dev/null || echo 1); [ "$n" -le 1 ] && rm -f "$0.torn" "$0.torn.n" || echo $(( n - 1 )) > "$0.torn.n"
+      box | sed '$p'
+    else [ -f "$0.torn" ] && [ -s "$0.typed" ] && echo $(( $(cat "$0.torn") - 1 )) > "$0.torn"
+      box; if [ -s "$0.typed" ] && [ -s "$0.lag" ]; then tail -c +2 "$0.lag" > "$0.lag.t"; mv "$0.lag.t" "$0.lag"; fi
     fi ;;
   display-message)
     if [ "$4" = "-p" ]; then
@@ -154,6 +160,7 @@ class RearmBase(unittest.TestCase):
                     "FLEET_GOAL_REARM_SPAWN": "0", "FLEET_GOAL_REARM_GAP": "0", "FLEET_GOAL_REARM_POLL": "0.05",
                     "FLEET_GOAL_REARM_WAIT": "1", "FLEET_GOAL_REARM_CONFIRM": "2", "FLEET_GOAL_REARM_LAND": "1", "CLAUDECODE": "",
                     "FLEET_GOAL_REARM_JUDGE_SETTLE": "60",
+                    "FLEET_GOAL_REARM_HEAD_CONFIRM": "0.3", "FLEET_GOAL_CONDITION_TIMEOUT": "",
                     # the fake tmux has no set-buffer/paste-buffer arm, so a pasted wake (lane or ROUTE alert) never
                     # draws and type_wake always ends "in flight": waiting the default 2 s for that echo proves nothing
                     "FLEET_WAKE_ECHO_WAIT": "0.2",
@@ -546,6 +553,79 @@ class GoalRearm(RearmBase):
 
     def alerts(self):
         return [m["text"] for m in mesh.read_inbox("ROUTE", all_msgs=True) if "GOAL-REARM FAILED lane" in m.get("text", "")]
+
+    def torn_at(self, capture, frames=1):
+        with open(self.tmux + ".torn", "w") as f:
+            f.write(str(capture))
+        with open(self.tmux + ".torn.n", "w") as f:
+            f.write(str(frames))
+
+    def test_one_torn_frame_mid_type_does_not_fail_the_rearm(self):
+        """issue #876: at load 37-140 five re-arms failed with `the box lost the head of the /goal (it reads 2525 chars
+        that are not its start)` while the screen the dump kept read a box that was a whole start of the /goal (2433
+        chars). One capture taken while the TUI redrew the growing box read a row twice. One such frame is not a lost
+        head: the re-arm reads again and carries on."""
+        marker = self.wait()
+        self.goal_ended()
+        self.torn_at(8)
+        self.assertEqual(self.rearm_with(self.long_condition()), "re-armed: Goal set in lane")
+        self.assertEqual(self.alerts(), [])
+        self.assertEqual(len([c for c in keys(self.tmux) if c[-1] == "Enter"]), 1)
+        self.assertFalse(os.path.exists(marker))
+
+    def test_one_torn_frame_at_landing_does_not_fail_the_rearm(self):
+        """issue #876: the same torn frame on the landing read after the last chunk."""
+        self.wait()
+        self.goal_ended()
+        cond = self.long_condition()
+        self.torn_at(-(-len(cond) // mesh.REARM_CHUNK) + 1)
+        self.assertEqual(self.rearm_with(cond), "re-armed: Goal set in lane")
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_torn_frame_that_never_settles_still_fails_unsubmitted(self):
+        """issue #876 control: a box that reads not-a-start on every read through the confirm window is a lost head
+        (#550), never submitted."""
+        self.wait()
+        self.goal_ended()
+        os.environ["FLEET_GOAL_REARM_HEAD_CONFIRM"] = "0.3"
+        self.torn_at(8, frames=100000)
+        self.assertEqual(self.rearm_with(self.long_condition()), "failed: typed text did not land")
+        self.assertEqual([c for c in keys(self.tmux) if c[-1] == "Enter"], [])
+        a = self.alerts()
+        self.assertEqual(len(a), 1)
+        self.assertIn("lost the head", a[0])
+
+    def test_a_condition_that_times_out_once_is_retried(self):
+        """issue #876: at load 100+ `fleet-goal condition` ran past its fixed 30 s timeout and the re-arm failed with
+        no retry. One timeout is retried, and the timeout grows with the load per core."""
+        timeouts = []
+        real = mesh.subprocess.run
+
+        def run(argv, **kw):
+            if argv[1:2] == ["condition"]:
+                timeouts.append(kw.get("timeout"))
+                if len(timeouts) == 1:
+                    raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+            return real(argv, **kw)
+        mesh.subprocess.run = run
+        saved = mesh.os.getloadavg
+        mesh.os.getloadavg = lambda: (140.0, 120.0, 80.0)
+        try:
+            cond = mesh.rearm_condition({"goal": self.goal, "reportTo": "ROUTE"}, None)
+        finally:
+            mesh.subprocess.run = real
+            mesh.os.getloadavg = saved
+        self.assertTrue(cond.startswith("/goal "), cond)
+        self.assertEqual(len(timeouts), 2)
+        self.assertGreater(timeouts[0], 30)
+
+    def test_the_condition_timeout_stays_30s_on_an_idle_box(self):
+        saved = mesh.os.getloadavg
+        mesh.os.getloadavg = lambda: (0.5, 0.5, 0.5)
+        try:
+            self.assertEqual(mesh.condition_timeout(), 30)
+        finally:
+            mesh.os.getloadavg = saved
 
     def test_a_semicolon_closing_a_chunk_lands_and_rearms(self):
         """issue #310: tmux ate the `;` that closed a typed chunk, the read was 1940 of 1946 chars, the re-arm said
