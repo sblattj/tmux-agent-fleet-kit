@@ -2436,7 +2436,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `[model.agy]` is an error, and so is an agy model id ending in one effort where the role's effort is another. Also
   `[wake]` (role or `default` = `event` | `cron:<D>` | `expiry`, expiry for auth only), `[idle_park]` (auth watch
   learn browse outbox inbox or `default` = `<D>` | `off`; route, decide and worker are refused), `[register_renew]` (`every` D and
-  `run` CMD required, `timeout` D optional). D is `<N>m|h|d`, N >= 1. Anything else is an error.
+  `run` CMD required, `timeout` D optional), `[cache]` (issue #850: `desks`, `worker`, auth route decide outbox inbox =
+  `5m` | `1h` | `auto`). D is `<N>m|h|d`, N >= 1. Anything else is an error.
 - Resolution: CLI flag > file > cost-mode preset (issue #147, see Cost mode) > kit. Within the file, a CLI's model or
   effort is `[SETTING.CLI]` role, its `default`, then `[SETTING]` CLI (Claude models: `[model]` role, `default`, `claude`). Kit: model `opus` for claude and nothing for other CLIs, desks all six,
   idle_park `off`, wake unset but `inbox` = `cron:15m` (issue #345, source `kit`, kept under the cost-mode preset), cost_tag / register_renew unset. A file that fails the check is ignored whole: one stderr
@@ -2446,6 +2447,27 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   prints `PATH: valid`, `PATH: absent (the kit defaults apply)` or `PATH:LINE: key K: why`, exit 1 on the last.
 - Python: `fleet_roles.resolve(setting, role=None, cli="claude") -> (value, "file"|"kit")`,
   `idle_park_secs(role) -> int|None`, `duration_secs("30m") -> 1800`, `load()`, `show()`, `check()`, `PARKABLE`.
+- Prompt-cache TTL (issue #850): `fleet roles get cache ROLE [--cli C] [--goal FILE] --source` resolves the goal
+  JSON's `cacheTtl` (source `goal`), then `[cache] ROLE`, then `desks` (a desk role) or `worker`, then `auto` (`kit`);
+  a non-Claude CLI with a non-auto value reads source `unsupported`. Q849: with `CLAUDE_CODE_USE_BEDROCK` set (the
+  caller's env; the launcher adds a `--env CLAUDE_CODE_USE_BEDROCK=`, `FORCE_PROMPT_CACHING_5M=` or
+  `ENABLE_PROMPT_CACHING_1H=` line) an `auto` from any source on a Claude lane resolves to `1h` for a desk role and
+  `5m` for a worker, source `auto`, and `--source` (or `--why`) adds the reason as a third column; the launcher
+  exports only a `1h` pick (5m is Claude's own Bedrock default, so a worker exports nothing) (`FORCE_PROMPT_CACHING_5M` picks `5m`; a worker with
+  `ENABLE_PROMPT_CACHING_1H` stays `auto`). `--ttl 5m|1h|auto` starts from that value (source `flag`) instead of the
+  goal and file: the launcher's `--cache-ttl auto` and a reopen's recorded `auto` go through it. launch.json `cacheTtl`
+  keeps the flag value (`auto`), never the pick. `fleet launch --cache-ttl 5m|1h|auto` beats it and
+  is stored as launch.json `cacheTtl` (only a flag value), which a reopen reads before the goal and the file. A Claude
+  launch with a value other than `auto` adds `CLAUDE_CODE_PROMPT_CACHE_TTL` to the lane settings `env` and to the shell
+  export / ACP env before the `--env` lines; an `--env CLAUDE_CODE_PROMPT_CACHE_TTL` wins in both. Other CLIs: one
+  stderr `fleet: note:` line. `fleet roles show --json` adds `cache: {value, source, seconds, why}` per role and
+  `cacheWarnings` (list); text `show` prints one `cache auto: V for ROLE, ... (why)` line per pick; text `show` and `check` print `WARN wake.ROLE cron:D (...) is longer than its prompt cache
+  ...` lines (check stays exit 0). Tick hooks print `WARN cache NAME: wake.ROLE ...` for a live or idle-parked Claude
+  desk, once per 24h per desk (wake.json `_cache_warned` {NAME: iso}). Python: `cache_secs(value, env, role=None) -> (secs, why)`
+  (auto: 300 with FORCE_PROMPT_CACHING_5M, the `auto_pick` value on Bedrock, 3600 with ENABLE_PROMPT_CACHING_1H, 300
+  with ANTHROPIC_API_KEY or CLAUDE_CODE_USE_VERTEX/FOUNDRY, else 3600), `auto_pick(role, env) -> (value|None, why)`,
+  `cache_auto(v, src, why, role, cli, env)`,
+  `wake_cache_warning(...)`, `wake_cache_warnings(settings, mode, env, roles)`, `goal_cache_ttl(path)`.
 - Readers: `fleet launch` (model, cost_tag), `fleet desks up` (model per desk, desks, wake text in a fresh desk's
   brief), `fleet tick` (idle_park in the action column; wake and register_renew in lib/fleet_tick_hooks.py after the
   table, skipped with `--no-hooks`), `fleet park` (a desk with idle_park set may be parked), `fleet doctor`.
