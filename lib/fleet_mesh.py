@@ -5953,6 +5953,17 @@ class NotALane(ValueError):
     """An MCP sender tool called from a session that is not a fleet lane (issue #260)."""
 
 
+def _outside_tmux():
+    """Issue #895: plain `fleet desks adopt` looks for a pane, so a session outside tmux is named by its pid."""
+    try:
+        import fleet_desk_adopt as adoption
+        pane_rows, table = adoption.snapshot()
+        mine = adoption.own_cli(table, pane_rows)
+        return " --pid %d" % mine[1] if mine and not mine[0] else ""
+    except Exception:  # the refusal stands without the hint
+        return ""
+
+
 def _sender(args):
     """The sender of a peer_send / decision_* call: `from` arg, else $FLEET_NAME.
 
@@ -5970,8 +5981,8 @@ def _sender(args):
         raise NotALane("refused: this session is not a fleet lane (its fleet server has no lane name), so it can't "
                        "send messages or open or answer calls; nothing was written. Do not retry under a made-up name. "
                        "If this session is a standing desk the kit lost track of (resumed or started outside fleet "
-                       "desks up), ROUTE or the human (in their own shell) runs `fleet desks adopt <DESK>` to "
-                       "register it")
+                       "desks up), ROUTE or the human (in their own shell) runs `fleet desks adopt <DESK>%s` to "
+                       "register it" % _outside_tmux())
     roster = load_roster()
     if roster and s not in roster and live_name(s, roster) not in roster:
         raise NotALane("refused: %r is not a lane on the fleet roster, so nothing was written. Do not retry under a "

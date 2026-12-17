@@ -477,10 +477,10 @@ def waits_on(entries, warnings):
     except Exception:  # never break the list on the desk check
         state, detail = "unknown", ""
     if state == "unregistered":
-        why += "; the %s, so its preview is refused: %s" % (detail, adoption.repair_line(name))
-        warnings.append("%s: drafts can't get a card number until it is adopted; %s" % (detail, adoption.repair_line(name)))
+        why += "; the %s, so its preview is refused: %s" % (detail, adoption.way_in(name))
+        warnings.append("%s: drafts can't get a card number until it is adopted; %s" % (detail, adoption.way_in(name)))
     elif state == "down":
-        why += "; no live %s session runs (%s)" % (name, detail)
+        why += "; no live %s session runs (%s). %s" % (name, detail, adoption.way_in(name))
     for e in unnumbered:
         e["waitsOn"] = why
 

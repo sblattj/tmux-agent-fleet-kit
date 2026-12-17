@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""`fleet desks adopt` and a DECIDE desk that died (issue #895).
+
+The report: a DECIDE desk resumed by hand has a roster row with mode `resume`, its pane and process end, and a new session
+waits. The card command from the new session is refused and names `fleet desks adopt DECIDE`, and adopt refuses the row
+("no standing desk (mode resume)"), or finds no pane to take. Going the other way, `adopt --pane %N` replaced a desk that
+was registered and alive.
+
+Covered: what counts as dead (Proof), one desk at a time (LivePane, Races), what a takeover voids (Approvals), who may
+run it (Callers), and that the command the refusal names works in each state (DeadDesk, NamedCommand).
+
+Stub CLIs as in test_adopt_background_job.py; NamedCommand runs its own tmux server. Every state dir is a scratch one.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lane_env import without_lane  # noqa: E402
+from outbox_living_base import FLEET, HERE  # noqa: E402
+from own_tmux import kill_own_tmux  # noqa: E402
+from test_unregistered_desk import stub_python, wait_for  # noqa: E402
+import test_adopt_background_job as jobs  # noqa: E402
+
+sys.path.insert(0, str(HERE.parent / "lib"))
+import fleet_desk_adopt as adoption  # noqa: E402
+import fleet_outbox  # noqa: E402
+import fleet_pane_owner as po  # noqa: E402
+from test_outbox_refused_retry_once import REFUSED  # noqa: E402
+
+SID = jobs.SID
+NAMED = re.compile(r"`(fleet [^`]+)`")
+
+
+def named(text):
+    """The first command a refusal names, as fleet's arguments."""
+    return NAMED.search(text).group(1).split()[1:]
+
+
+class Jobs(jobs.AdoptBackgroundJob):
+    """Jobs outside tmux, and a DECIDE row whose process and pane are gone."""
+    test_background_job_is_adopted_by_pid_and_then_previews = None
+    test_a_paneless_record_needs_the_marker = None
+
+    def setUp(self):
+        super().setUp()
+        self.dead_row = self.row()
+
+    def events(self, event=None):
+        path = self.state / adoption.LOG
+        rows = [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+        return [r for r in rows if event in (None, r["event"])]
+
+    def end(self, pid):
+        """End a job and wait until it is gone, or a zombie (its stub daemon never reaps it)."""
+        self.kill(pid)
+        due = time.monotonic() + 20
+        while pid in adoption.proc_table() and not po._zombie(pid):
+            self.assertLess(time.monotonic(), due, "the job did not end")
+            time.sleep(.05)
+
+    def adopt_ok(self, pid):
+        rc, out = self.adopt("--pid", str(pid))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.row()["pid"], pid)
+        return out
+
+    def card_from(self, job, mid="d1"):
+        rc, out = self.in_job([FLEET, "outbox", "preview", mid], job=job)
+        self.assertEqual(rc, 0, out)
+        return json.loads(out)
+
+    def approve_from(self, job, card, mid="d1", **env):
+        return self.in_job([FLEET, "outbox", "approve", mid, "--version", card["version"], "--words",
+                            "send %d" % card["number"]], job=job, **env)
+
+
+class DeadDesk(Jobs):
+    def test_the_named_command_takes_over_a_dead_row_of_a_resumed_desk(self):
+        for mode in ("desk", "resume"):
+            with self.subTest(mode=mode):
+                self.roster({"DECIDE": dict(self.dead_row, mode=mode)})
+                rc, out = self.preview()
+                print("verdict %s: preview from the new session: rc=%d %r" % (mode, rc, out))
+                self.assertEqual(rc, 1)
+                self.assertIn("requires the live DECIDE desk", out)
+                rc, out = self.as_who("human", *named(out))
+                print("verdict %s: the command it names: rc=%d %r" % (mode, rc, out))
+                self.assertEqual(rc, 0, out)
+                row = self.row()
+                self.assertEqual((row["pid"], row["mode"], row["status"]), (self.job, "desk", "live"))
+                self.assertIn("ROUTE", json.loads((self.state / "roster.json").read_text()))  # the other rows stay
+                rc, out = self.preview()
+                self.assertEqual(rc, 0, out)
+        took = self.events("adopted")
+        self.assertEqual(len(took), 2, took)
+        self.assertEqual((took[1]["old"]["pid"], took[1]["old"]["mode"], took[1]["new"]["pid"], took[1]["caller"]["by"]),
+                         (self.dead_row["pid"], "resume", self.job, "human"))
+        self.assertIn("no process %d" % self.dead_row["pid"], took[1]["proof"]["process"])
+        self.assertIn("no pane %999", took[1]["proof"]["pane"])
+
+    def test_the_refusal_names_the_live_desk_when_another_session_is_it(self):
+        self.adopt_ok(self.job)
+        _, other = self.start_job("other")
+        rc, out = self.in_job([FLEET, "outbox", "preview", "d1"], job=other)
+        print("verdict preview beside a live desk: rc=%d %r" % (rc, out))
+        self.assertEqual(rc, 1)
+        self.assertIn("The live DECIDE desk is pid %d" % self.job, out)
+        self.assertNotIn("desks adopt", out)
+        self.assertEqual(named(out), ["desks", "status"])
+        rc, out = self.as_who("human", *named(out))
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"DECIDE.*pid %d" % self.job)
+
+    def test_a_session_that_lives_outside_tmux_keeps_its_row(self):
+        """The row's process and pane are gone, but a CLI outside tmux runs the desk's session: it is alive."""
+        _, back = self.start_job("back", extra=["--resume", SID])
+        rc, out = self.adopt("--pid", str(self.job))
+        print("verdict adopt while the old session runs elsewhere: rc=%d %r" % (rc, out))
+        self.assertEqual(rc, 1)
+        self.assertRegex(out, r"its session %s runs in pid .*\b%d\b" % (SID, back))
+        self.assertEqual(self.row(), self.dead_row)
+        rc, out = self.preview()
+        print("verdict preview meanwhile: rc=%d %r" % (rc, out))
+        self.assertEqual(named(out), ["desks", "adopt", "DECIDE", "--pid", str(back)])
+        self.adopt_ok(back)  # control: that session itself can have its row back
+
+
+class Races(Jobs):
+    def test_the_old_desk_coming_back_is_no_second_desk(self):
+        self.adopt_ok(self.job)
+        rc, out = self.preview()  # control: a registered desk previews
+        self.assertEqual(rc, 0, out)
+        _, old = self.start_job("old", extra=["--resume", SID])
+        for env in ({}, {"FLEET_ROLE": "decide", "FLEET_NAME": "DECIDE"}):
+            rc, out = self.in_job([FLEET, "outbox", "preview", "d1"], job=old, **env)
+            print("verdict preview from the old desk, back with %s: rc=%d %r" % (env, rc, out))
+            self.assertEqual(rc, 1)
+        rc, out = self.adopt("--pid", str(old))
+        print("verdict adopt of the old desk: rc=%d %r" % (rc, out))
+        self.assertEqual(rc, 1)
+        self.assertIn("registered already", out)
+        rc, out = self.as_who("human", "launch", "--cli", "claude", "--role", "decide", "--no-desks", "--no-proof",
+                              "DECIDE", "resume", SID, FLEET_CLAUDE_BIN=self.cli)
+        print("verdict launch of the old desk: rc=%d %r" % (rc, out))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("already live", out)
+        self.assertEqual(self.row()["pid"], self.job)
+
+    def test_two_takeovers_at_once_leave_one_desk(self):
+        _, other = self.start_job("other")
+        runs = {pid: subprocess.Popen([sys.executable, str(HERE / "fleet_as.py"), "human", "--", FLEET, "desks", "adopt",
+                                       "DECIDE", "--pid", str(pid)], env=self.env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True) for pid in (self.job, other)}
+        ends = {pid: (p.communicate(timeout=120)[0], p.returncode) for pid, p in runs.items()}
+        print("verdict two at once: %r" % ends)
+        won = [pid for pid, (_, rc) in ends.items() if rc == 0]
+        self.assertEqual(len(won), 1, ends)
+        self.assertEqual(self.row()["pid"], won[0])
+        lost = ({self.job, other} - set(won)).pop()
+        self.assertIn("registered already", ends[lost][0])
+        previews = {pid: self.in_job([FLEET, "outbox", "preview", "d1"], job=pid)[0] for pid in ends}
+        self.assertEqual(previews, {won[0]: 0, lost: 1})
+
+
+class Approvals(Jobs):
+    def new_desk(self, old):
+        """End the old desk and let another job take over through the command the refusal names."""
+        self.end(old)
+        _, new = self.start_job("new")
+        rc, out = self.in_job([FLEET, "outbox", "preview", "d1"], job=new)
+        self.assertEqual(rc, 1, out)
+        rc, out = self.as_who("human", *named(out))
+        print("verdict takeover: rc=%d %r" % (rc, out))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.row()["pid"], new)
+        return new, out
+
+    def test_a_send_typed_before_the_takeover_sends_nothing_and_a_new_one_sends_once(self):
+        self.ready("d2", text="Second.\n", thread="t-2", chat="Sam")
+        self.adopt_ok(self.job)
+        card, shown = self.card_from(self.job), self.card_from(self.job, "d2")
+        rc, out = self.approve_from(self.job, card)
+        self.assertEqual(rc, 0, out)
+        new, out = self.new_desk(self.job)
+        self.assertIn("2 send card(s) from before are void", out)
+
+        out = self.send("d1", rc=None)
+        print("verdict send of an approval from before: %r" % out)
+        self.assertEqual(self.sent(), [])
+        for mid, c in (("d1", card), ("d2", shown)):
+            rc, out = self.approve_from(new, c, mid)
+            print("verdict old send %d for %s typed to the new desk: rc=%d %r" % (c["number"], mid, rc, out))
+            self.assertNotEqual(rc, 0)
+        self.send("d2", rc=None)
+        self.assertEqual(self.sent(), [])
+
+        fresh = self.card_from(new)
+        self.assertGreater(fresh["number"], max(card["number"], shown["number"]))
+        self.assertNotEqual(fresh["version"], card["version"])
+        rc, out = self.approve_from(new, dict(fresh, number=card["number"]))  # the old number on the new card
+        self.assertNotEqual(rc, 0, out)
+        rc, out = self.approve_from(new, fresh)
+        self.assertEqual(rc, 0, out)
+        self.send("d1")
+        self.assertEqual([x["id"] for x in self.sent()], ["d1"])
+
+    def test_an_approve_the_old_desk_started_cannot_land_after_the_takeover(self):
+        self.adopt_ok(self.job)
+        card = self.card_from(self.job)
+        (self.root / "pause").touch()
+        out, rc = self.root / "late-out", self.root / "late-rc"
+        script = "%s outbox approve d1 --version %s --words 'send %d' > %s 2>&1; echo $? > %s.tmp; mv %s.tmp %s" % (
+            FLEET, card["version"], card["number"], out, rc, rc, rc)
+        d, n = getattr(self, "dir_%d" % self.job)
+        (d / ("req-%d.json" % n[0])).write_text(json.dumps({"argv": ["sh", "-c", script], "input": None, "env": dict(
+            without_lane(self.env), PYTHONPATH=str(self.root / "site"), PAUSE="approve")}))
+        wait_for(self.root / "paused")  # past the caller check, before the ledger lock
+        self.new_desk(self.job)
+        (self.root / "pause").unlink()
+        wait_for(rc)
+        print("verdict the late approve: rc=%s %r" % (rc.read_text().strip(), out.read_text()))
+        self.assertNotEqual(rc.read_text().strip(), "0")
+        path = self.odir / "approvals.jsonl"
+        self.assertEqual(path.read_text() if path.exists() else "", "")
+        self.send("d1", rc=None)
+        self.assertEqual(self.sent(), [])
+
+    def test_a_proven_non_delivery_hands_no_approval_past_a_takeover(self):
+        self.configure(send={"not_delivered_exit": [1]})
+        self.adopt_ok(self.job)
+        rc, out = self.approve_from(self.job, self.card_from(self.job))
+        self.assertEqual(rc, 0, out)
+        self.answer_with(REFUSED, 1)
+        (self.root / "hold").touch()
+        p = self.start("send", "d1", desk="outbox", signal="sending")
+        self.end(self.job)
+        _, new = self.start_job("new")
+        take = subprocess.Popen([sys.executable, str(HERE / "fleet_as.py"), "human", "--", FLEET, "desks", "adopt",
+                                 "DECIDE", "--pid", str(new)], env=self.env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        out, _ = take.communicate(timeout=120)
+        self.assertEqual(take.returncode, 0, out)
+        (self.root / "hold").unlink()
+        out = p.communicate(timeout=60)[0]
+        print("verdict the refused send: %r" % out)
+        self.assertIn("not sent, nothing typed", out)  # without a takeover the approval is kept for one retry
+        self.assertEqual(len(self.sent()), 1)  # the attempt that was under way
+        self.answer_with('{"sent":true,"mid":"m"}')
+        print("verdict a retry without a new card: %r" % self.send("d1", rc=None))
+        self.assertEqual(len(self.sent()), 1)
+        rc, out = self.approve_from(new, self.card_from(new))
+        self.assertEqual(rc, 0, out)
+        self.send("d1")
+        self.assertEqual(len(self.sent()), 2)
+
+    def test_no_takeover_when_the_cards_cannot_be_voided(self):
+        self.adopt_ok(self.job)
+        card = self.card_from(self.job)
+        rc, out = self.approve_from(self.job, card)
+        self.assertEqual(rc, 0, out)
+        self.end(self.job)
+        _, new = self.start_job("new")
+        before = self.row()
+        for part in ("ledger.json", "approvals.jsonl"):
+            rc, out = self.adopt("--pid", str(new), PYTHONPATH=str(self.root / "site"), FULL=part)
+            print("verdict adopt with a full disk at %s: rc=%d %r" % (part, rc, out))
+            self.assertEqual(rc, 1)
+            self.assertIn("could not be voided", out)
+            self.assertEqual(self.row(), before)
+        self.send("d1", rc=None)
+        self.assertEqual(self.sent(), [])
+        self.adopt_ok(new)  # control
+
+
+class Callers(Jobs):
+    def test_only_route_or_the_human_takes_over_and_each_refusal_is_logged(self):
+        script = self.root / "helper.sh"
+        script.write_text('#!/bin/sh\nexec env -u FLEET_ROLE -u FLEET_NAME "$@"\n')
+        script.chmod(0o755)
+        args = ["desks", "adopt", "DECIDE", "--pid", str(self.job)]
+        tries = [
+            ("a worker's role", lambda: self.as_who("human", *args, FLEET_ROLE="worker")),
+            ("a desk's role", lambda: self.as_who("human", *args, FLEET_ROLE="outbox")),
+            ("a worker lane", lambda: self.as_who("lane:worker:W-DEAD", *args)),
+            ("a worker lane that says it is ROUTE",
+             lambda: self.as_who("lane:worker:W-DEAD", *args, FLEET_ROLE="route", FLEET_NAME="ROUTE")),
+            ("the OUTBOX desk", lambda: self.as_who("lane:outbox:OUTBOX", *args)),
+            ("a process launched as a worker", lambda: self.as_who("env:worker", *args)),
+            ("a worker lane's helper script", lambda: (lambda p: (p.returncode, p.stdout))(subprocess.run(
+                [sys.executable, str(HERE / "fleet_as.py"), "lane:worker:W-DEAD", "--", str(script), FLEET] + args,
+                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120))),
+            ("the session itself", lambda: self.in_job([FLEET] + args)),
+        ]
+        for i, (label, run) in enumerate(tries, 1):
+            with self.subTest(label):
+                rc, out = run()
+                print("verdict adopt by %s: rc=%d %r" % (label, rc, out))
+                self.assertEqual(rc, 1, out)
+                self.assertEqual(self.row(), self.dead_row)
+                log = self.events("refused")
+                self.assertEqual(len(log), i, log[-1:])
+                self.assertIn(log[-1]["reason"], out)
+                self.assertEqual((log[-1]["new"]["pid"], log[-1]["old"]["pid"]), (self.job, self.dead_row["pid"]))
+                self.assertTrue(log[-1]["caller"]["by"])
+        self.assertEqual(self.events("adopted"), [])
+        rc, out = self.as_who("lane:route:ROUTE-2", *args)  # control
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.events("adopted")[-1]["caller"]["by"], "ROUTE-2")
+
+    def test_a_lane_never_becomes_decide(self):
+        with mock.patch.object(jobs, "without_lane", lambda env: dict(without_lane(env), FLEET_ROLE="worker")):
+            _, lane = self.start_job("w")
+        rc, out = self.adopt("--pid", str(lane))
+        print("verdict adopt of a process launched as a worker: rc=%d %r" % (rc, out))
+        self.assertEqual(rc, 1)
+        self.assertIn("a lane's session never becomes the DECIDE desk", out)
+        self.roster({"W-ROW": {"name": "W-ROW", "role": "worker", "mode": "goal", "cli": "claude", "status": "live",
+                               "pid": 4194000, "pane": "%998"}})
+        rc, out = self.as_who("human", "desks", "adopt", "W-ROW", "--pid", str(self.job))
+        print("verdict adopt of a worker's row: rc=%d %r" % (rc, out))
+        self.assertEqual(rc, 1)
+        self.assertIn("no standing desk", out)
+        self.assertEqual(self.row(), self.dead_row)
+
+
+TABLE = {1: (0, "launchd"), 50: (1, "tmux"), 100: (50, "claude"), 200: (50, "claude"), 300: (50, "claude"),
+         400: (1, "claude"), 60: (1, "tmux"), 500: (60, "bash"), 501: (500, "claude")}
+PANES = [("%1", 100, "decide"), ("%2", 200, ""), ("%3", 300, "")]
+ROW = {"name": "DECIDE", "role": "decide", "mode": "resume", "cli": "claude", "status": "live", "pid": 4194000,
+       "pane": "%9", "session_id": SID, "at": "2026-01-01T00:01:00Z"}
+
+
+class Forged(unittest.TestCase):
+    """In-process, with a forged process table and pane list."""
+
+    def setUp(self):
+        self.state = tempfile.mkdtemp(prefix="adopt-dead.")
+        self.addCleanup(shutil.rmtree, self.state, True)
+        self.commands = {p: c for p, (_, c) in TABLE.items()}
+        for m in (mock.patch.dict(os.environ, {"FLEET_STATE": self.state, "FLEET_ROLE": "",
+                                               "FLEET_CLAUDE_HOME": self.state}),
+                  mock.patch.object(adoption, "proc_commands", lambda: dict(self.commands)),
+                  mock.patch.object(adoption, "proc_start", return_value=1767225600),
+                  mock.patch.object(adoption, "proc_command", return_value="claude"),
+                  mock.patch.object(adoption, "_caller_gate", return_value="human"),
+                  mock.patch.object(adoption, "_who", return_value={"by": "human"}),
+                  mock.patch.object(adoption, "_void", return_value=0),
+                  mock.patch.object(fleet_outbox, "_env_roles", lambda pids: {}),
+                  mock.patch.object(po, "_zombie", return_value=False),
+                  mock.patch.object(subprocess, "run")):
+            m.start()
+            self.addCleanup(m.stop)
+
+    def rows(self, rows=None):
+        path = os.path.join(self.state, "roster.json")
+        if rows is not None:
+            with open(path, "w") as f:
+                json.dump(rows, f)
+        with open(path) as f:
+            return json.load(f)
+
+    def run_adopt(self, *args, table=None, panes=PANES, **kw):
+        with mock.patch.object(adoption, "proc_table", return_value=dict(TABLE if table is None else table)), \
+                mock.patch.object(adoption, "panes", return_value=panes):
+            return adoption.adopt("DECIDE", *args, **kw)
+
+    def refused(self, label, want, *args, rows=None, **kw):
+        before = self.rows(rows or {"DECIDE": ROW})
+        with self.assertRaises(adoption.Refused, msg=label) as cm:
+            self.run_adopt(*args, **kw)
+        print("verdict %s: %s" % (label, cm.exception))
+        self.assertIn(want, str(cm.exception), label)
+        self.assertEqual(self.rows(), before, label)
+
+
+class LivePane(Forged):
+    def test_a_registered_desk_is_not_replaced_by_another_pane(self):
+        rows = {"DECIDE": dict(ROW, pid=100, pane="%1"),
+                "W-1": {"name": "W-1", "role": "worker", "cli": "claude", "status": "live", "pid": 300, "pane": "%3"}}
+        self.refused("--pane %2 on a live desk", "registered already", "%2", rows=rows)
+        self.refused("--pane %3 (a lane's) on a live desk", "another live lane's session", "%3", rows=rows)
+        self.refused("--pid on a live desk", "registered already", pid=400, rows=rows)
+
+
+class Proof(Forged):
+    def test_a_dead_row_is_taken(self):
+        for label, row, kw in (
+                ("process and pane gone", ROW, {}),
+                ("no tmux server at all", ROW, {"panes": [], "pid": 400}),
+                ("parked row", dict(ROW, status="parked"), {}),
+                ("a new CLI in the desk's own pane", dict(ROW, pane="%2"), {}),
+                ("the row's shell still runs it", dict(ROW, pane="%2", pid=200, at="2020-01-01T00:00:00Z"), {})):
+            with self.subTest(label):
+                self.rows({"DECIDE": row, "W-9": {"name": "W-9"}})
+                self.run_adopt(*([] if "pid" in kw else ["%2"]), **kw)
+                got = self.rows()
+                self.assertEqual((got["DECIDE"]["pid"], got["DECIDE"]["mode"], got["DECIDE"]["status"]),
+                                 (kw.get("pid", 200), "desk", "live"))
+                self.assertIn("W-9", got)
+
+    def test_a_zombie_is_dead(self):
+        table = dict(TABLE)
+        table[700] = (1, "claude")
+        with mock.patch.object(po, "_zombie", return_value=True):
+            self.rows({"DECIDE": dict(ROW, pid=700)})
+            self.run_adopt("%2", table=table)
+        self.assertEqual(self.rows()["DECIDE"]["pid"], 200)
+
+    def test_what_cannot_be_told_counts_as_alive(self):
+        table = dict(TABLE)
+        table[700] = (1, "zsh")
+        self.refused("a process that took over the pid", "pid 700, which its row records, runs now", "%2", table=table,
+                     rows={"DECIDE": dict(ROW, pid=700)})
+        self.refused("a pid ps does not list", "ps does not list it", "%2",
+                     rows={"DECIDE": dict(ROW, pid=os.getpid())})
+        self.refused("a row with no pid", "records no process id", "%2", rows={"DECIDE": dict(ROW, pid=None)})
+        self.refused("a pane that runs something else", "its pane %3 is open", "%2",
+                     rows={"DECIDE": dict(ROW, pane="%3")})
+        self.refused("tmux can't answer", "can't answer", "%2", panes=None)
+        with mock.patch.object(adoption, "proc_commands", side_effect=OSError("ps exited 1")):
+            self.refused("ps can't answer", "can't answer", "%2")
+        self.commands[500] = "bash %s/launch/DECIDE.sh" % self.state
+        self.refused("its pane on another tmux server", "pid 500 runs its launch script", "%2")
+        self.commands[500] = "bash"
+        self.commands[400] = "claude --resume " + SID
+        self.refused("its session outside tmux", "runs in pid 400", "%2")
+        self.commands[400] = "claude"
+        with mock.patch.object(adoption, "name_holders", return_value=[400]):
+            self.refused("a session under its name", "pid 400 runs under the name DECIDE", "%2")
+        self.run_adopt("%2")  # control: none of it
+        self.assertEqual(self.rows()["DECIDE"]["pid"], 200)
+
+    def test_name_holders_finds_a_process_by_its_exact_argument(self):
+        import fleet_name_holder as nh
+        args = {400: (["claude", "-n", "DECIDE"], []), 501: (["claude", "-n", "DECIDE"], ["FLEET_STATE=/elsewhere"]),
+                300: (["claude", "talk about claude -n DECIDE"], [])}
+        with mock.patch.object(nh, "procargs", args.get):
+            self.assertEqual(adoption.name_holders("DECIDE", TABLE), [400])
+            self.assertEqual(adoption.name_holders("DECIDE", TABLE, but=400), [])
+
+    def test_a_second_desk_of_the_role_and_a_lane_are_refused(self):
+        self.refused("another live DECIDE row", "D-2 is a live DECIDE desk too", "%2", rows={
+            "DECIDE": ROW, "D-2": {"name": "D-2", "role": "decide", "status": "live", "pid": 400}})
+        self.refused("a lane's pane", "another live lane's session", "%3", rows={
+            "DECIDE": ROW, "W-1": {"name": "W-1", "role": "worker", "status": "live", "pid": None, "pane": "%3"}})
+        self.commands[50] = "bash %s/launch/W-2.sh" % self.state
+        self.refused("a session under a lane's launch script", "the launch script of W-2", "%2")
+
+    def test_the_row_is_written_only_if_it_is_still_the_one_that_was_proven_dead(self):
+        def relaunched(name, entry):
+            self.rows({"DECIDE": dict(ROW, pid=300, pane="%3")})
+            return 0
+        self.rows({"DECIDE": ROW})
+        with mock.patch.object(adoption, "_void", side_effect=relaunched), \
+                self.assertRaises(adoption.Refused) as cm:
+            self.run_adopt("%2")
+        print("verdict a row that changed meanwhile: %s" % cm.exception)
+        self.assertIn("changed meanwhile", str(cm.exception))
+        self.assertEqual(self.rows()["DECIDE"]["pid"], 300)
+
+    def test_no_takeover_without_its_log_line(self):
+        with mock.patch.object(adoption, "log_event", side_effect=OSError("full")):
+            self.refused("a log that can't be written", "could not be logged", "%2")
+
+
+class NamedCommand(Jobs):
+    """The states adopt can't repair: the refusal names `fleet desks up --only DECIDE` or `fleet desks restart DECIDE`,
+    and that command brings a desk up. A tmux server of its own and a stub claude that idles."""
+
+    def setUp(self):
+        super().setUp()
+        self.sock = self.env["FLEET_TMUX_SOCKET"]
+        self.addCleanup(self.kill_tmux)
+        home = self.root / "claude-home"
+        (home / "projects").mkdir(parents=True)
+        stub = self.root / "stub"
+        stub.mkdir()
+        (stub / "claude").write_text("#!/bin/sh\nprintf '> '\nexec sleep 600\n")
+        (stub / "claude").chmod(0o755)
+        work = self.root / "work"
+        work.mkdir()
+        self.env.update(FLEET_TMUX_SESSION="add", FLEET_CLAUDE_HOME=str(home), FLEET_CLAUDE_BIN=str(stub / "claude"),
+                        FLEET_SIDE_WATCH_SPAWN="0", FLEET_CDP_URL="http://127.0.0.1:1", FLEET_STOP_WAIT="1",
+                        CDP_ARTIFACT_DIR=str(self.root / "cdp"))
+        self.more = ["--no-proof", "--dir", str(work)]  # the stub proves nothing; the command is otherwise as named
+
+    def kill_tmux(self):
+        with mock.patch.dict(os.environ, {"TMUX_TMPDIR": self.env["TMUX_TMPDIR"]}):
+            os.environ.pop("TMUX", None)
+            kill_own_tmux(self.sock)
+
+    def refusal(self):
+        """What a caller that is no desk and no CLI session reads."""
+        rc, out = self.as_who("human", "outbox", "preview", "d1")
+        self.assertEqual(rc, 1, out)
+        print("verdict refusal: %r" % out)
+        return out
+
+    def works(self, out, want):
+        self.assertEqual(named(out), want)
+        rc, said = self.as_who("human", *want, *(self.more if want[1] == "up" else []))
+        print("verdict %s: rc=%d %r" % (" ".join(want), rc, said[-600:]))
+        self.assertEqual(rc, 0, said)
+        row = self.row()
+        self.assertEqual(row["status"], "live")
+        alive = subprocess.run(["tmux", "-L", self.sock, "list-panes", "-a", "-F", "#{pane_id} #{pane_dead}"],
+                               env=self.env, stdout=subprocess.PIPE, text=True).stdout.splitlines()
+        self.assertIn(row["pane"] + " 0", alive)
+
+    def test_no_row(self):
+        path = self.state / "roster.json"
+        d = json.loads(path.read_text())
+        d.pop("DECIDE")
+        path.write_text(json.dumps(d))
+        self.works(self.refusal(), ["desks", "up", "--only", "DECIDE"])
+
+    def test_a_dead_row_and_no_session_that_could_take_it(self):
+        self.works(self.refusal(), ["desks", "up", "--only", "DECIDE"])
+
+    def test_a_pid_something_else_runs_under(self):
+        sleeper = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        self.roster({"DECIDE": dict(self.dead_row, pid=sleeper.pid)})
+        self.works(self.refusal(), ["desks", "up", "--only", "DECIDE"])
+
+    def test_the_desks_session_ended_and_its_pane_is_open(self):
+        rc, out = self.as_who("human", "desks", "up", "--only", "DECIDE", *self.more)
+        self.assertEqual(rc, 0, out)
+        row = self.row()
+        tmux = ["tmux", "-L", self.sock]
+        # its pane stays with its launch script as the start command, and runs nothing
+        subprocess.run(tmux + ["set-option", "-p", "-t", row["pane"], "remain-on-exit", "on"], env=self.env, check=True)
+        os.kill(row["pid"], 9)
+        due = time.monotonic() + 30
+        while row["pid"] in adoption.proc_table() and not po._zombie(row["pid"]):
+            self.assertLess(time.monotonic(), due)
+            time.sleep(.05)
+        out = self.refusal()
+        self.works(out, named(out))
+        self.assertNotEqual(self.row()["pid"], row["pid"])
+
+
+if __name__ == "__main__":
+    unittest.main()

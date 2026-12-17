@@ -42,7 +42,8 @@ DAEMON = r'''
 import os, subprocess, sys, time
 d, cli, runner, job = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 os.makedirs(job, exist_ok=True)
-subprocess.Popen([cli, runner, job] + sys.argv[5:])
+with open(os.path.join(d, "extra")) as f:  # not in this daemon's own argv: a session id there would be held by it too
+    subprocess.Popen([cli, runner, job] + f.read().split())
 with open(os.path.join(d, "pid.tmp"), "w") as f:
     f.write(str(os.getpid()))
 os.replace(os.path.join(d, "pid.tmp"), os.path.join(d, "pid"))
@@ -96,9 +97,10 @@ class AdoptBackgroundJob(LivingBase):
         """(daemon pid, job pid): a detached stub daemon and the stub CLI job it started."""
         d = self.root / ("daemon-" + label)
         d.mkdir()
+        (d / "extra").write_text(" ".join(extra))
         job = self.root / ("job-" + label)
         subprocess.run([sys.executable, "-c", DETACH, self.cli, str(self.root / "daemon.py"), str(d), self.cli,
-                        str(self.root / "runner.py"), str(job)] + list(extra),
+                        str(self.root / "runner.py"), str(job)],
                        env=without_lane(self.env), check=True, timeout=30)
         wait_for(d / "pid")
         wait_for(job / "pid")

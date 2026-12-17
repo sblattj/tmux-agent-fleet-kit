@@ -892,10 +892,12 @@ def require_sender(verb):
 
 
 def desk_repair(role):
-    """Issue #824: the refusal names the way out for a desk session the kit lost track of."""
-    name = (os.environ.get("FLEET_DECIDE") or "DECIDE") if role == "decide" else role.upper()
-    return ("If this session is the %s desk (resumed or started outside fleet desks up), %s; `fleet desks adopt %s "
-            "--dry-run` shows the pane it would take" % (name, adoption.repair_line(name), name))
+    """Issues #824, #895: the refusal names a command that works in the state the desk is in now."""
+    name = adoption.decide_name() if role == "decide" else role.upper()
+    try:
+        return adoption.way_in(name)
+    except Exception as e:  # a broken look must not hide the refusal itself
+        return "`fleet desks status` shows the desks (%s)" % type(e).__name__
 
 
 # ---- adapter ------------------------------------------------------------------------------------------------
@@ -2566,6 +2568,58 @@ def cmd_repair_approvals(a):
             raise Fail("cannot replace the damaged approval history %s" % APPROVALS)
     print("OK removed %d damaged approval record(s); reconcile affected drafts before sending again" % len(damaged))
     return 0
+
+
+def void_for_takeover(name):
+    """Issue #895: another session takes the DECIDE desk over, so nothing shown or typed before counts after it. Every
+    open draft loses its card and gets a new revision (it keeps its text and its check, and the next card has a new
+    version and number), and every approval nobody used is voided. Each row is marked, so an attempt that was under way
+    can't hand its approval on (living.not_sent). Damaged lines stay as they are and go on blocking. Returns the number
+    of cards voided."""
+    if not os.path.isdir(ODIR):
+        return 0
+    with Locked(30):
+        d = load_ledger()
+        rows, _damaged = approval_history()
+        save_preview_sequence(d, rows, allocate=False)  # no number that was shown comes back
+        gone = []
+        for m in d.values():
+            if m.get("state") in OPEN and m.get("sendPreview"):
+                gone.append(m)
+                m.pop("sendPreview")
+                living.new_revision(m)
+        used = {r["approval"] for r in rows if r["used"]}
+        at, out = iso(), []
+        try:
+            with open(APPROVALS, "rb") as f:
+                lines = f.readlines()
+        except FileNotFoundError:
+            lines = []
+        for raw in lines:
+            try:
+                row = json.loads(raw)
+                if not raw.endswith(b"\n") or not isinstance(row.get("id"), str) or not isinstance(row.get("approval"), str):
+                    raise ValueError("damaged")
+            except (ValueError, AttributeError, RecursionError):
+                out.append(raw)
+                continue
+            row.setdefault("takenOver", at)
+            if row["approval"] not in used:
+                row["voided"] = True
+            out.append(approval_record(row))
+        save_ledger(d)
+        if lines:
+            with tempfile.NamedTemporaryFile(dir=ODIR, prefix=".approval-takeover-", delete=False) as tmp:
+                try:
+                    tmp.writelines(out)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                    os.replace(tmp.name, APPROVALS)
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)
+        for m in gone:
+            log("card-voided", m, reason="%s was taken over by another session" % name)
+    return len(gone)
 
 
 def verify_typed_turn(turn_id, words, shown, approvals, required, frontend=None):
