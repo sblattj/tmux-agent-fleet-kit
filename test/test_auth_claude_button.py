@@ -293,6 +293,7 @@ class FedPages(ButtonPages):
         super().setUp()
         self.accounts, self.picked, self.fed, self.popup = [], [], [], "false"
         self.asked, self.slow, self.stays, self.idp_error = threading.Event(), 0, True, False
+        self.signed_out = False  # at the identity provider
         case = self
 
         class Idp(http.server.BaseHTTPRequestHandler):
@@ -300,8 +301,8 @@ class FedPages(ButtonPages):
                 pass
 
             def answer(self, body, ctype="application/json"):
-                self.send_response(200)
-                for k, v in (("Content-Type", ctype), ("Set-Login", "logged-in"),
+                self.send_response(401 if case.signed_out and self.path == "/accounts" else 200)
+                for k, v in (("Content-Type", ctype), ("Set-Login", "logged-%s" % ("out" if case.signed_out else "in")),
                              ("Access-Control-Allow-Origin", self.headers.get("Origin") or "*"),
                              ("Access-Control-Allow-Credentials", "true")):
                     self.send_header(k, v)
@@ -437,23 +438,42 @@ class FreshSignInTest(FedPages, unittest.TestCase):
         self.assertIn("REAUTH NEEDED", out)
         self.fed_seen("refused")
 
-    def test_a_picker_left_open_is_cleared_before_the_wait_by_hand(self):
-        self.offer("alice@example.com")
+    def browser_lives(self):
+        time.sleep(1)  # a crash takes a moment to show
+        self.assertTrue(self.browser.pages())
+
+    def test_google_signed_out_asks_for_a_hand_and_the_browser_lives(self):
+        self.signed_out = True
+        _, out = self.refused("reauth", "--reauth-wait", "2")
+        self.assertIn("REAUTH NEEDED", out)
+        self.assertIn("1 new browser window(s)", out)
+        self.browser_lives()
+
+    def test_what_is_pending_in_the_page_is_cleared_before_a_new_press(self):
         step = load_step()
         step.CDP, step.WAIT = self.browser.base, 5
-        tab = step.new_tab(self.page_base + "/login?reauth=1&returnTo=/")
-        self.addCleanup(self.browser.close_tab, tab)
         with mock.patch.dict(os.environ, FLEET_AUTH_CLAUDE_HOSTS="127.0.0.1,localhost"):
-            ws = step.connect(tab)
-            ws.call("Page.bringToFront")
-            ws.call("FedCm.enable", {"disableRejectionDelay": True})
-            self.assertTrue(step.press_google(ws, tab))
-            self.assertEqual(step.wait_picker(ws, tab)["dialogType"], "AccountChooser")
-        ws.s.close()
-        time.sleep(1)
-        self.assertEqual(self.fed, [])  # control: closing the socket does not close the picker
-        step.clear_picker(tab)
-        self.fed_seen("refused")
+            for self.signed_out in (False, True):  # the picker, then Google's own window
+                self.offer("alice@example.com")
+                tab = step.new_tab(self.page_base + "/login?reauth=1&returnTo=/")
+                self.addCleanup(self.browser.close_tab, tab)
+                ws = step.connect(tab)
+                ws.call("Page.bringToFront")
+                ws.call("FedCm.enable", {"disableRejectionDelay": True})
+                self.assertTrue(step.press_google(ws, tab))
+                ws.pump(2)
+                self.assertEqual([m["method"] for m in ws.fedcm], [] if self.signed_out else ["FedCm.dialogShown"])
+                ws.s.close()
+                self.signed_out = False
+                self.addCleanup(self.browser.close_tab, self.open_idp())
+                ws = step.connect(tab)
+                self.assertTrue(step.start_over(ws))
+                ws.call("FedCm.enable", {"disableRejectionDelay": True})
+                self.browser_lives()
+                self.assertTrue(step.press_google(ws, tab))
+                self.assertEqual(step.wait_picker(ws, tab)["dialogType"], "AccountChooser")
+                step.dismiss(ws)
+                ws.s.close()
 
 
 class ReturningAccountTest(FedPages, unittest.TestCase):
@@ -469,6 +489,26 @@ class ReturningAccountTest(FedPages, unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.fed_seen("auto=false")
             self.assertEqual(self.picked, ["alice@example.com"])
+
+
+class KilledStepTest(unittest.TestCase):
+    def test_a_killed_signin_is_cleared_before_anyone_is_told_to_sign_in(self):
+        kit, did = load_step().fleet_auth_claude, []
+        slow = [sys.executable, "-c", "import time; time.sleep(30)"]
+        killed = kit._step(slow, "signin", {}, secs=0.2)
+        self.assertTrue(killed["timed_out"])
+        for answer, want in ((killed, ["signin", "reset", "told", "reauth"]),
+                             ({"ok": False, "reason": "no picker"}, ["signin", "told", "reauth"])):
+            del did[:]
+
+            def step(argv, action, env, secs=0, stop=None):
+                did.append(action)
+                return dict(answer) if action == "signin" else {"ok": True}
+            desk = mock.Mock(slot_secs=lambda: 1800, _age=lambda at: 0)
+            with mock.patch.multiple(kit, _step=step, A=desk, _log=mock.Mock()), \
+                    mock.patch("builtins.print", lambda *a, **k: did.append("told")):
+                kit._fresh_sign_in([], {"tab": "A" * 32}, {}, 60, "alice@example.com", "A1", lambda: "")
+            self.assertEqual(did, want)
 
 
 class RaceTest(unittest.TestCase):
@@ -499,15 +539,19 @@ class RaceTest(unittest.TestCase):
                     self.fedcm.append(dialog_after)
 
             def js(self, expr, wait=False):
+                if expr == "performance.timeOrigin":
+                    return len([c for c in calls if c[0] == "Page.reload"]) + 1
                 calls.append(("no-silent" if expr == step.NO_SILENT else "js", None))
                 return True
         ws = Ws()
 
         def read_page(_, google=False):
+            calls.append(("read", None))
             if any(c[0] == "FedCm.selectAccount" for c in calls):
                 return dict(self.LOGIN, at="https://claude.ai/oauth/authorize")
             return page_after if page_after and ws.fedcm else self.LOGIN
-        step.connect, step.read_page, step.targets, step.move = lambda t: ws, read_page, dict, lambda *a: None
+        step.connect, step.read_page, step.move = lambda t: ws, read_page, lambda *a: None
+        step.targets = lambda: calls.append(("targets", None)) or {}
         step.seen, said = lambda w: "", []
 
         def out(d):
@@ -525,7 +569,9 @@ class RaceTest(unittest.TestCase):
         said, calls = self.run_signin()
         self.assertEqual(said, {"ok": True, "picked": True})
         names = [c[0] for c in calls]
+        self.assertLess(names.index("Page.reload"), names.index("FedCm.enable"))
         self.assertLess(names.index("FedCm.enable"), names.index("mousePressed"))
+        self.assertEqual(names[names.index("mousePressed") - 1], "read")  # nothing between the last look and the press
         self.assertLess(names.index("no-silent"), names.index("mousePressed"))
         self.assertNotIn("FedCm.dismissDialog", names)
         self.assertEqual(names[-1], "FedCm.disable")

@@ -261,14 +261,20 @@ stopped taking presses. The likely cause is the browser's own account picker (Fe
 nobody saw the picker itself. The step drives it with the browser's FedCm commands:
 - they list the whole address of every account before one is picked. It picks only when all entries are Google's and the
   whole expected email is there exactly once. None, two, or only a similar one: the picker is dismissed, nothing is
-  picked, and the login ends with the reason (addresses only as counts). An account that is
-  not in the browser's Google list therefore needs to be added there first;
+  picked, and the login ends with the reason (addresses only as counts). An account that is not in the browser's
+  Google list therefore needs to be added there first;
 - before the press it calls `navigator.credentials.preventSilentAccess()`. Without it Vivaldi signed a returning account
   in with no picker at all, so there was nothing to check. It is a standard call that lasts until the next sign-in;
 - nothing on the page is replaced. The other way, making `navigator.credentials.get` fail so that Claude opens a Google
   window, worked by hand, but it stays on the page until a reload and moves the pick to Google's own page;
-- no button, no picker, an error from Google, or an approval page that does not come back and stay for 2 s: `REAUTH NEEDED` with the reason, and AUTH signs in
-  by hand as before;
+- no button, no picker, a page or picker that changed before the pick, an error from Google, or an approval page that
+  does not come back and stay for 2 s: `REAUTH NEEDED` with the reason, and AUTH signs in by hand as before. A picker
+  still open is dismissed first;
+- the sign-in page is reloaded before the step turns the FedCm commands on. With Google signed out, the press opens
+  Google's own sign-in window, and turning the commands on again while that is pending crashed the whole browser in
+  both test browsers. So only a fresh page gets them, and `reauth` never uses them;
+- the login tab and every window it opened are closed at the end. A Google window the browser opened on its own is
+  only counted in the reason and left open, since it can't be told from someone's own tab;
 - the account check then starts over, whoever did the sign-in. A whole address on the approval page must be the whole
   expected one; a masked one is still compared by its first 3 characters and the domain.
 

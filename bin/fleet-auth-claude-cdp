@@ -7,6 +7,7 @@ and the kit's lib/fleet_cdp_front.py).
                                    the approval page has shown one account for SETTLED seconds
   fleet-auth-claude-cdp signin     in that tab, on Claude's own sign-in page: press "Continue with Google" and pick
                                    $FLEET_AUTH_CLAUDE_EMAIL in the browser's own account picker (#901); see signin()
+  fleet-auth-claude-cdp reset      in that tab, after a signin that was killed at its time limit: reload the sign-in page
   fleet-auth-claude-cdp reauth     in that tab: wait up to $FLEET_AUTH_REAUTH_WAIT s while someone signs in to Claude
                                    again there, then the same as whoami. Reads the page only, never clicks
   fleet-auth-claude-cdp authorize  in that tab: focus emulation, a mouse move, then a trusted click on Authorize;
@@ -328,24 +329,31 @@ def reauth():
     """Someone signs in to Claude again in the tab; this only reads it until the approval page is back and settled."""
     with open(tab_file()) as f:
         tid = f.read().strip()
-    clear_picker(tid)
     read_account(tid, float(os.environ.get("FLEET_AUTH_REAUTH_WAIT") or 0), signing_in=True)
 
 
-def clear_picker(tid):
-    """Dismiss an account picker that a signin step killed at its time limit left open: it would hold the page back
-    from whoever signs in by hand. The browser names an open one again when FedCm is enabled."""
-    try:
-        ws = connect(tid)
-        try:
-            ws.call("FedCm.enable", {"disableRejectionDelay": True})
-            ws.pump(0.5)
-            dismiss(ws)
-            ws.call("FedCm.disable")
-        finally:
-            ws.s.close()
-    except OSError:
-        pass
+def start_over(ws):
+    """Reload Claude's sign-in page, so no sign-in is still pending in it: False when the new page did not come, True
+    otherwise, also when the tab is on another page and nothing was done. The only safe way to clear one:
+    FedCm.enable while the browser has Google's own sign-in window open for the page crashes the whole browser (seen
+    in two)."""
+    if not is_reauth(read_page(ws)):
+        return True
+    was = ws.js("performance.timeOrigin")
+    ws.call("Page.reload")
+    end = time.time() + 10
+    while time.time() < end:
+        time.sleep(0.1)
+        if (ws.js("performance.timeOrigin") or was) != was:
+            return True
+    return False
+
+
+def reset():
+    """After a signin step killed at its time limit: clear what it left pending, before someone signs in by hand."""
+    with open(tab_file()) as f:
+        tid = f.read().strip()
+    out({"ok": start_over(connect(tid))})
 
 
 def dismiss(ws, but=None):
@@ -418,6 +426,8 @@ def signin():
         ws.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
     except OSError:
         pass
+    if not start_over(ws):
+        out({"ok": False, "reason": "Claude's sign-in page did not reload; %s" % seen(ws)})
     ws.call("FedCm.enable", {"disableRejectionDelay": True})  # before the press: a picker is never missed
     picked = None
     try:
@@ -455,6 +465,7 @@ def signin():
             except OSError:
                 time.sleep(0.25)
                 ws = connect(tid)  # the page navigated and dropped the socket
+        start_over(ws)  # an error dialog may have come while the socket was down
         out({"ok": False, "reason": "picked the account, but Claude's approval page was not back within %ds; %s"
              % (WAIT, seen(ws))})
     finally:
@@ -462,7 +473,11 @@ def signin():
             dismiss(ws, but=picked)
             ws.call("FedCm.disable")
         except OSError:
-            pass  # the socket's end turns the commands off too; reauth() dismisses a dialog that is still open
+            if ws.fedcm or picked is not None:  # the socket's end turned the commands off, but closed no dialog
+                try:
+                    start_over(connect(tid))
+                except OSError:
+                    pass
 
 
 def press_google(ws, tid):
@@ -483,10 +498,10 @@ def press_google(ws, tid):
             time.sleep(0.15)
             move(ws, p)
             time.sleep(0.1)
-            now = read_page(ws, google=True)
+            ws.before = set(targets())
+            now = read_page(ws, google=True)  # nothing slow from here to the press
             why = google_blocks(now)
             if not why and abs(now["x"] - p["x"]) < 2 and abs(now["y"] - p["y"]) < 2:
-                ws.before = set(targets())
                 stop_if_orphaned(tid)
                 for typ in ("mousePressed", "mouseReleased"):
                     ws.post("Input.dispatchMouseEvent", {"type": typ, "x": now["x"], "y": now["y"],
@@ -744,9 +759,9 @@ def close():
 
 if __name__ == "__main__":
     action = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("FLEET_AUTH_STEP_ACTION", "")
-    run = {"whoami": whoami, "signin": signin, "reauth": reauth, "authorize": authorize, "close": close}.get(action)
+    run = {"whoami": whoami, "signin": signin, "reset": reset, "reauth": reauth, "authorize": authorize, "close": close}.get(action)
     if not run:
-        out({"ok": False, "reason": "action must be whoami, signin, reauth, authorize or close"})
+        out({"ok": False, "reason": "action must be whoami, signin, reset, reauth, authorize or close"})
     try:
         run()
     except (OSError, ValueError) as ex:

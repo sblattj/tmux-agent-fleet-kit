@@ -4892,7 +4892,7 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
   and org. Exit 0 ok, 1 refused or a step failed, 3 another account in the browser (nothing authorized), 4 the login
   landed on another account or org. Prints `OK|FAIL claude login: <reason>`; `--json` adds `rc`. Step: default
   `bin/fleet-auth-claude-cdp` (`CDP_BASE`), or `FLEET_AUTH_CLAUDE_DRIVER` (JSON argv) / `auth/claude-login.json`
-  `{"driver"}`; actions `whoami`, `signin`, `reauth`, `authorize`, `close` (every exit after `whoami`). Paths: `FLEET_AUTH_CLAUDE` (the
+  `{"driver"}`; actions `whoami`, `signin`, `reset`, `reauth`, `authorize`, `close` (every exit after `whoami`). Paths: `FLEET_AUTH_CLAUDE` (the
   binary, or a JSON argv list for a CLI on another machine), `FLEET_AUTH_CLAUDE_JSON` (the config). Row:
   `claude-login`. An `authorize` that can't click says why (#897): the button state (none, disabled, more than one),
   page visible or not, and the visible button labels, quoted only when made of plain sign-in words (else `[other label]`). `whoami` counts the account only
@@ -4903,7 +4903,7 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
   answers `{"ok": false, "reauth": true, "tab"}`; the kit first runs `signin` (#901, the whole expected email in
   `FLEET_AUTH_CLAUDE_EMAIL`, never in argv, output or a log): it presses "Continue with Google" and picks in the
   browser's own account picker (CDP `FedCm`), only a Google entry and only when the whole email is there exactly once;
-  row {step signin, result signed-in}. It takes up to 120 s on top of `--reauth-wait`. `{"ok": false, "stop": true}` ends the login (exit 1, nothing picked); any other
+  row {step signin, result signed-in}. It takes up to 120 s on top of `--reauth-wait`; one killed at that limit is followed by `reset`, which reloads the sign-in page. `{"ok": false, "stop": true}` ends the login (exit 1, nothing picked); any other
   failure falls back to a hand: the kit prints `REAUTH NEEDED: ... in tab <id>` on stderr, logs
   `claude-login` {step reauth, result reauth-needed}, and runs `reauth` (reads only, `FLEET_AUTH_REAUTH_WAIT`) for
   `--reauth-wait` seconds (default 480, 0 to 600, cut to what the slot has left, 0 = fail at once), once per login. A freeze, `end`, a slot
