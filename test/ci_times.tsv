@@ -187,6 +187,7 @@ test_goal.sh	17.5
 test_goal_file_launch.sh	75.8
 test_goal_judge_live.sh	0.0
 test_goal_rearm.py	99.1
+test_goal_rearm_owed.py	77.1
 test_guard_heredoc.py	6.3
 test_hookspath_docs.py	0.5
 test_host_roles_isolation.sh	3.2

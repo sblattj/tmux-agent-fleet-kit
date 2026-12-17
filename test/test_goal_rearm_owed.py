@@ -237,6 +237,45 @@ class NotOwedAnyMore(OwedBase):
         self.wait_again("Q8")
         self.assertEqual(len(mesh.rearm_tick_lines()), 1)
 
+    def test_a_go_that_came_before_the_new_wait_and_is_unread_stays_owed(self):
+        self.message("go ahead, land it", frm="ROUTE")
+        self.wait_again("Q8")
+        self.assertEqual(len(mesh.rearm_tick_lines()), 1)
+        self.assertEqual(mesh.goal_rearm("lane", owed=True), "re-armed: Goal set in lane")
+        self.assertEqual(len(self.typed_goals()), 1)
+
+    def test_that_go_carries_over_once(self):
+        self.message("go ahead, land it", frm="ROUTE")
+        self.wait_again("Q8")
+        self.assertEqual(len(mesh.rearm_tick_lines()), 1)
+        self.wait_again("Q9")
+        self.check_dropped("the lane went to GOAL WAIT again")
+
+    def test_a_go_the_lane_has_read_does_not_carry_over(self):
+        self.message("go ahead, land it", frm="ROUTE")
+        with open(mesh._inbox_path("lane")) as f, open(mesh._cursor_path("lane"), "w") as g:
+            g.write(str(len(f.readlines())))
+        self.wait_again("Q8")
+        self.check_dropped("the lane went to GOAL WAIT again")
+
+    def test_a_peer_naming_a_route_hold_does_not_carry_over(self):
+        self.message("I also wait on R1", frm="PEER")
+        self.wait_again("Q8")
+        path = mesh.goal_wait_path("lane")
+        with open(path) as f:
+            d = json.load(f)
+        d.update(calls=["R1"], holds={"R1": "ROUTE"})
+        with open(path, "w") as f:
+            json.dump(d, f)
+        self.check_dropped("the lane went to GOAL WAIT again")
+
+    def test_a_record_that_cannot_be_read_is_said(self):
+        open(mesh.owed_path("lane"), "w").close()
+        lines = mesh.rearm_tick_lines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("WARN goal re-arm of lane: its owed record can't be read"), lines)
+        self.assertEqual(tgr.keys(self.tmux), [])
+
     def test_a_message_after_the_new_wait_owes_a_new_one(self):
         self.wait_again("Q8")
         self.message("Q8: b")
@@ -269,6 +308,80 @@ class NotOwedAnyMore(OwedBase):
         self.assertEqual(tgr.keys(self.tmux), [])
 
 
+class WaitNotJudgedYet(OwedBase):
+    """The wait was written and the message came inside one long turn, so the judge had not seen the wait yet."""
+
+    def setUp(self):
+        super().setUp()
+        self.row(-60, {"type": "user", "message": {"role": "user", "content": "<local-command-stdout>Goal set: x"}})
+        self.marker = self.wait()
+        self.session_status("busy")
+        self.message()
+        self.assertTrue(mesh.goal_rearm("lane").endswith("wait is not judged yet; marker kept"))
+        self.assertTrue(self.owed())
+
+    def row(self, secs, r):
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + secs))
+        self.transcript_rows(dict(r, timestamp=at))
+
+    def verdict(self, secs, met):
+        self.row(secs, {"type": "attachment", "attachment": {"type": "goal_status", "met": met,
+                                                             "condition": "/goal x Or stop after 7 turns."}})
+
+    def test_a_refused_wait_whose_goal_is_met_later_is_not_brought_back(self):
+        self.verdict(5, False)
+        self.verdict(9, True)  # no tick looked in between
+        self.session_status("idle")
+        self.assertEqual(mesh.rearm_tick_lines(), [])
+        self.assertFalse(self.owed() or os.path.exists(self.marker))
+        self.assertEqual(tgr.keys(self.tmux), [])
+
+    def test_a_refused_wait_ends_it_while_the_goal_is_active(self):
+        self.verdict(5, False)
+        self.assertEqual(mesh.rearm_tick_lines(), [])
+        self.assertFalse(self.owed())
+
+    def test_an_accepted_wait_is_rearmed(self):
+        self.verdict(5, True)
+        self.session_status("idle")
+        self.assertEqual(len(mesh.rearm_tick_lines()), 1)
+        self.assertEqual(mesh.goal_rearm("lane", owed=True), "re-armed: Goal set in lane")
+
+
+class OneGoalPerMessage(OwedBase):
+    def test_a_slow_runner_does_not_type_after_the_ticks(self):
+        self.wait()
+        self.goal_ended()
+        self.message()
+        open(self.tmux + ".noset", "w").close()
+        self.assertTrue(mesh.goal_rearm("lane", owed=True).startswith("failed"))
+        self.assertEqual(mesh.goal_rearm("lane", recorded=True), "skipped: nothing is owed any more")
+        self.assertEqual(len(self.typed_goals()), 1)
+        self.assertEqual(len(self.alerts()), 1)
+
+    def test_a_waiting_by_hand_rearm_stops_when_a_tick_ended_it(self):
+        self.roster["lane"]["goalFile"] = self.goal
+        self.save_roster()
+        self.wait()
+        self.goal_ended()
+        self.session_status("busy")
+        real, looks = mesh.claude_session_status, []
+
+        def status(sid):
+            looks.append(1)
+            if len(looks) == 2:
+                self.goal_ended()  # a new goal was set; a tick sees it before this re-arm looks again
+                mesh.drop_owed("lane")
+                self.session_status("idle")
+            return real(sid)
+        os.environ["FLEET_GOAL_REARM_NOW_WAIT"] = "20"
+        self.addCleanup(os.environ.pop, "FLEET_GOAL_REARM_NOW_WAIT", None)
+        with mock.patch.object(mesh, "claude_session_status", status):
+            code, out = mesh.goal_rearm_now("lane")
+        self.assertEqual((code, out), (1, "SKIP goal-rearm lane: skipped: nothing is owed any more"))
+        self.assertEqual(tgr.keys(self.tmux), [])
+
+
 class ParkAndRetireRemoveIt(OwedBase):
     def test_both_scripts_remove_the_record(self):
         with open(os.path.join(tgr.ROOT, "bin", "fleet-lifecycle")) as f:
@@ -296,7 +409,8 @@ class ByHand(OwedBase):
         self.session_status("busy")
         p = self.verb()
         self.assertEqual(p.returncode, 1, p.stdout)
-        self.assertIn("still owed", p.stdout.strip().splitlines()[-1])
+        self.assertIn("still owed", p.stdout.strip().splitlines()[-2])
+        self.assertEqual(p.stdout.strip().splitlines()[-1], "FAIL goal-rearm lane: failed: not idle before the deadline")
         self.session_status("idle")
         self.assertEqual(mesh.goal_rearm("lane", owed=True), "re-armed: Goal set in lane")
 
@@ -367,6 +481,19 @@ class Codex(OwedBase):
         self.patch(self.cg, "_screen", lambda pane: ("empty", ["› "], 2, 0))
         self.assertEqual(mesh.rearm_tick_lines(), [])
         self.assertFalse(self.owed("cx"))
+
+    def test_a_blocked_goal_that_was_resumed_ends_it(self):
+        for state in ("active", "complete"):
+            with self.subTest(state):
+                mesh.drop_owed("cx")
+                self.wait("cx")
+                self.patch(self.cg, "goal_row", lambda *a: ("blocked", "x", "g1"))
+                mesh.maybe_rearm("DECIDE", "cx", "Q7: a", self.roster["cx"])
+                self.patch(self.cg, "_screen", lambda pane: ("empty", ["› "], 2, 0))
+                self.assertEqual(len(mesh.rearm_tick_lines()), 1, "control: blocked is still owed")
+                self.patch(self.cg, "goal_row", lambda *a, _s=state: (_s, "x", "g1"))
+                self.assertEqual(mesh.rearm_tick_lines(), [])
+                self.assertFalse(self.owed("cx"))
 
     def test_submit_types_nothing_when_the_last_look_says_no(self):
         sent = []

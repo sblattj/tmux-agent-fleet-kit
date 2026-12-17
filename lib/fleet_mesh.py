@@ -2871,11 +2871,12 @@ def codex_desk_retry(to, sleep=time.sleep):
         lk.close()
 
 
-def unread_asks(to):
-    """Unread inbox records of `to` that are asks: not read (cursor), not delivered natively, not self-sent."""
+def unread_asks(to, after=0):
+    """Unread inbox records of `to` that are asks: not read (cursor), not delivered natively, not self-sent. after: only
+    those past that many lines."""
     opencode_confirm(to)
     done, out = _native_confirmed(to), []
-    for ln in _read_lines(_inbox_path(to))[read_cursor(to):]:
+    for ln in _read_lines(_inbox_path(to))[max(read_cursor(to), after):]:
         try:
             rec = json.loads(ln)
         except ValueError:
@@ -3610,6 +3611,8 @@ def _write_json_atomic(path, d):
     tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w") as f:
         json.dump(d, f)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
@@ -3651,29 +3654,74 @@ def _goal_mark(to, entry):
 
 
 def write_owed(to, entry, marker):
-    """Issue #902: note that this wait's re-arm is owed. Tied to the marker by its `at`."""
+    """Issue #902: note that this wait's re-arm is owed. Tied to the marker by its `at`. A second message on the same
+    wait keeps what the first one saw (opened, seen, state, mark). True once it is on disk."""
     state, mark = _goal_mark(to, entry)
+    t = time.time()
+    rec = {"lane": to, "at": marker.get("at"), "since": t, "opened": t, "sid": entry.get("session_id"),
+           "state": state, "mark": mark, "seen": len(_read_lines(_inbox_path(to)))}
+    old = read_owed(to)
+    if old and old.get("at") == rec["at"] and old.get("sid") == rec["sid"]:
+        rec.update((k, old[k]) for k in ("opened", "seen", "state", "mark") if old.get(k) is not None)
     try:
-        _write_json_atomic(owed_path(to), {"lane": to, "at": marker.get("at"), "since": time.time(),
-                                           "calls": marker.get("calls") or [], "sid": entry.get("session_id"), "state": state, "mark": mark})
+        _write_json_atomic(owed_path(to), rec)
+        return True
     except OSError as e:
         log("goal-rearm %s: could not write the owed record: %s" % (to, e))
+        return False
+
+
+def _went_on(to, entry, marker, rec):
+    """True when the goal of this wait is live again, or was since the message: Claude's judge refused the wait (it
+    reads active with its wait judged, or got a met:false after the message), or a blocked Codex goal or a paused Kiro
+    run was resumed. Its later end is then the goal's own, and nothing is owed."""
+    state, was = _goal_mark(to, entry)[0], rec.get("state")
+    if entry.get("cli") in ("codex", "kiro"):
+        return (was not in (None, "active") and state == "active"
+                or entry.get("cli") == "codex" and was == "blocked" and state == "complete")
+    if marker.get("manual"):
+        return False
+    sid = entry.get("session_id")
+    if state == "active" and not wait_unjudged(sid, marker):
+        return True
+    return state == "ended" and _refused_since(sid, rec.get("opened") or rec.get("since") or 0)
+
+
+def _refused_since(sid, t):
+    """True when Claude's /goal judge wrote a met:false verdict (not a compaction's sentinel) after epoch `t`."""
+    f = _claude_transcript(sid)
+    if not f:
+        return False
+    with open(f, errors="replace") as fh:
+        for line in fh:
+            if '"goal_status"' not in line:
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            att = r.get("attachment") if isinstance(r, dict) else None
+            if (isinstance(att, dict) and att.get("type") == "goal_status" and att.get("met") is False
+                    and not att.get("failed") and not att.get("sentinel")
+                    and (_iso_epoch(r.get("timestamp")) or 0) > t):
+                return True
+    return False
 
 
 def owed_now(to, entry):
     """Issue #902: (marker, None) while a re-arm is still owed to the lane, else (None, why), with the record dropped.
-    It ends when its wait does (marker gone, or the lane went to GOAL WAIT again), when the lane was parked or retired after the message, and when a new goal was set meanwhile."""
+    It ends when its wait does (marker gone, or the lane went to GOAL WAIT again), when the lane was parked or retired
+    after the message, and when the goal went on or a new one was set meanwhile (the marker is stale then and goes)."""
     rec = read_owed(to)
     if not rec:
         return None, "nothing is owed"
-    marker, why = read_goal_wait(to), None
+    marker, why, stale = read_goal_wait(to), None, False
     if not marker:
         why = "its wait is over"
     elif marker.get("at") != rec.get("at"):
-        # a later wait is on purpose: only an answer to a call that is new in it, here before the wait was written and
-        # still unread, carries over (any message after the wait leaves its own record, see maybe_rearm)
-        new = dict(marker, calls=[q for q in marker.get("calls") or [] if q not in (rec.get("calls") or [])])
-        if any(_names_call(r.get("from"), r.get("text"), new) for r in unread_asks(to)):
+        # a later wait is on purpose: only a message that came after the one this record is for, is still unread and
+        # unblocks the new wait too carries over (one after the wait leaves its own record, see maybe_rearm)
+        if any(rearm_reason(r.get("from"), r.get("text"), marker) for r in unread_asks(to, rec.get("seen") or 0)):
             write_owed(to, entry, marker)
             return marker, None
         why = "the lane went to GOAL WAIT again"
@@ -3692,24 +3740,39 @@ def owed_now(to, entry):
             new = isinstance(mark, int) and isinstance(rec.get("mark"), int) and mark > rec["mark"]
         if new:
             why = "a new goal was set"
+        elif _went_on(to, entry, marker, rec):
+            why = "goal already active; marker dropped"
         elif marker.get("manual") and rec.get("state") == "active" and state not in (None, "active"):
             why = "the goal that was active then has ended"  # by hand over an active goal: never bring a met one back
+        stale = bool(why)
     if why:
         if read_owed(to) == rec:  # not one that a message left meanwhile
             drop_owed(to)
+            if stale and read_goal_wait(to) == marker:
+                try:
+                    os.remove(goal_wait_path(to))
+                except OSError:
+                    pass
         log("goal-rearm %s: no re-arm is owed any more: %s" % (to, why))
         return None, why
     return marker, None
 
 
+_NEEDS_RECORD = set()  # lanes whose running re-arm (one per lane, under its flock) has had an owed record
+
+
 def _rearm_wait_now(to, entry, marker):
-    """(marker, None) when a running re-arm may go on, with the marker it is for now, else (marker, why it ends)."""
+    """(marker, None) when a running re-arm may go on, with the marker it is for now, else (marker, why it ends). A
+    re-arm that had a record ends when it is gone: another one typed the /goal, or a tick saw that nothing is owed."""
     if read_owed(to):
+        _NEEDS_RECORD.add(to)
         cur, why = owed_now(to, entry)
         return cur or marker, why
     cur = read_goal_wait(to)
     if not cur:
         return marker, "its wait is over"
+    if to in _NEEDS_RECORD:
+        return marker, "nothing is owed any more"
     return marker, None if cur.get("at") == marker.get("at") else "the lane went to GOAL WAIT again"
 
 
@@ -3760,13 +3823,6 @@ def rearm_reason(frm, text, marker):
     m = re.match(r"\[answer ([^\]\s]+)\]", text or "")
     if m:  # a decision answer relayed to its asker (decision_answer, the desk UI), whoever sent it
         return "answer %s" % m.group(1)
-    return _names_call(frm, text, marker)
-
-
-def _names_call(frm, text, marker):
-    """"names Q7" when a message of this fleet names a call the wait is on, else None."""
-    if "@" in (frm or ""):
-        return None
     hit = [q for q in (marker.get("calls") or []) if isinstance(q, str) and q
            and re.search(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(q), text or "")]
     return "names %s" % ",".join(hit) if hit else None
@@ -3808,8 +3864,8 @@ def maybe_rearm(frm, to, text, entry, record_only=False):
         log("goal-rearm %s: message from %s cannot unblock the wait (%s); not re-arming"
             % (to, frm, ",".join(marker.get("calls") or [])))
         return None
-    write_owed(to, entry, marker)  # issue #902: before the spawn, so a re-arm that dies or gives up is not lost
-    return _spawn_rearm(to, why)
+    # issue #902: before the spawn, so a re-arm that dies or gives up is not lost
+    return _spawn_rearm(to, why, *(["--recorded"] if write_owed(to, entry, marker) else []))
 
 
 def _spawn_rearm(to, why, *extra):
@@ -3865,6 +3921,9 @@ def rearm_tick_lines(now_s=None):
         if not isinstance(entry, dict):
             continue
         try:
+            if not read_owed(to) and os.path.exists(owed_path(to)) and read_goal_wait(to):
+                out.append("WARN goal re-arm of %s: its owed record can't be read; if its goal is not active, run: "
+                           "fleet goal-rearm %s" % (to, to))
             if not owed_now(to, entry)[0]:
                 continue
             age = int(now_s - ((read_owed(to) or {}).get("since") or now_s))
@@ -4490,13 +4549,13 @@ def swapped_session(entry):
     return now
 
 
-def goal_rearm(to, force=False, wait=None, alert=True, queued_wait=None, owed=False):
+def goal_rearm(to, force=False, wait=None, alert=True, queued_wait=None, owed=False, recorded=False):
     """Detached: wait for the lane to be idle with an empty box, type its /goal back, confirm Goal set. One per lane.
     wait: seconds to wait for idle (default FLEET_GOAL_REARM_WAIT); alert=False: no GOAL-REARM FAILED to ROUTE.
     queued_wait: seconds a /goal queued behind a running turn may take to be set (default FLEET_GOAL_REARM_QUEUED);
     0 ends a still-queued /goal as a SKIP at the confirm deadline (the by-hand verb's 2-minute bound).
     owed=True (fleet tick, issue #902): only while the owed record stands, with a short wait; a lane that turns busy
-    again stays owed."""
+    again stays owed. recorded=True (maybe_rearm): a message left a record; with none now, its /goal was typed already."""
     _check_name(to)
     os.makedirs(os.path.join(state_dir(), "goal-wait"), exist_ok=True)
     lf = open(os.path.join(state_dir(), "goal-wait", ".%s.lock" % to), "w")
@@ -4505,6 +4564,9 @@ def goal_rearm(to, force=False, wait=None, alert=True, queued_wait=None, owed=Fa
             fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return "skipped: another re-arm for %s is running" % to
+        _NEEDS_RECORD.discard(to)
+        if recorded and not read_owed(to):
+            return _no_longer_owed(to, "nothing is owed any more")
         if owed:
             marker, why = owed_now(to, load_roster().get(to) or {})
             if not marker:
@@ -4536,7 +4598,8 @@ def _goal_rearm_codex(to, marker, wait, alert, owed=False):
                 and not lane_parking(to) and not not_own_pane(to, entry)):
             break
         if time.monotonic() >= deadline:
-            _rearm_alert(to, "the Codex lane did not have a live pane and session before the deadline", alert)
+            _rearm_alert(to, "the Codex lane did not have a live pane and session before the deadline", alert,
+                         tail=_owed_tail(to))
             return "failed: Codex pane or session unavailable"
         time.sleep(_env_float("FLEET_GOAL_REARM_POLL", 1.0))
 
@@ -4579,7 +4642,7 @@ def _goal_rearm_codex(to, marker, wait, alert, owed=False):
         if str(e).startswith("Codex requires sign-in: "):  # issue #691: set_goal typed nothing; AUTH gets the screen
             aid = signin_route(to, "codex", "codex: " + str(e)[len("Codex requires sign-in: "):], pane)
             e = "%s; routed to AUTH%s" % (e, " (%s)" % aid if aid else "")
-        _rearm_alert(to, str(e), alert)
+        _rearm_alert(to, str(e), alert, tail=_owed_tail(to))
         return "failed: %s" % e
     try:
         current = read_goal_wait(to)
@@ -5059,8 +5122,9 @@ def goal_rearm_now(to, turns=None, out=None):
     res = goal_rearm(to, force=True, wait=wait, alert=False, queued_wait=0)
     if res.startswith("re-armed"):
         return 0, "OK goal-rearm %s: %s" % (to, res)
-    if read_owed(to):  # issue #902: nothing was typed
-        res += "; still owed: fleet tick re-arms it at its next empty prompt"
+    if out is not None and read_owed(to):  # issue #902: nothing was typed; the result stays the last line, as it was
+        out.write("goal-rearm %s: still owed: fleet tick re-arms it at its next empty prompt\n" % to)
+        out.flush()
     return 1, "%s goal-rearm %s: %s" % ("SKIP" if res.startswith("skipped") else "FAIL", to, res)
 
 
@@ -8832,7 +8896,8 @@ def main(argv):
             code, text = goal_rearm_now(argv[2], argv[5] if len(argv) == 6 else None, out=sys.stdout)
             print(text, flush=True)
             return code
-        print(goal_rearm(argv[2], owed=len(argv) == 4 and argv[3] == "--owed"))
+        how = argv[3] if len(argv) == 4 else None
+        print(goal_rearm(argv[2], owed=how == "--owed", recorded=how == "--recorded"))
         return 0
     if cmd == "rearm-tick":  # issue #902 (fleet tick): start each owed re-arm whose lane is at an empty prompt now
         for ln in rearm_tick_lines():
