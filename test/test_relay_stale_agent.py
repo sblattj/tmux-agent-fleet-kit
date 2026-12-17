@@ -58,6 +58,15 @@ def pump_once(*a, **k):
     return _real_pump_once(*a, **k)
 """
 
+# appended to the copied fleet_relay_file.py: a sender started with TEST_HOLD_SENDER stops after the first report
+HOLD_SENDER = """
+_real_sendable = _sendable
+
+
+def _sendable(meta):
+    return None if meta["got"] and os.environ.get("TEST_HOLD_SENDER") else _real_sendable(meta)
+"""
+
 
 class StaleBase(ra.RelayAgentBase):
     AGENT_WAIT = 1  # the agents a test starts long-poll 1 s (latency only); a tick's restart keeps its own 25
@@ -197,6 +206,9 @@ class TestTick(StaleBase):
     def test_a_file_transfer_in_progress_finishes(self):
         self.a.wait = self.b.wait = 2  # the restarts must land before the transfer ends: keep the 2 s poll it had
         self.a.env["FLEET_RELAY_FILE_WINDOW"] = "64"
+        # the old sender holds mid-file until its restart: on a busy box the file went over before that
+        self.update("fleet_relay_file.py", HOLD_SENDER)
+        self.a.env["TEST_HOLD_SENDER"] = "1"
         self.started(self.a, self.b)
         src = os.path.join(self.root, "big.bin")
         data = b"".join(hashlib.sha256(b"%d" % i).digest() for i in range(16 * 1024 * 1024 // 32))
@@ -208,8 +220,9 @@ class TestTick(StaleBase):
         self.assertTrue(ra.wait_for(lambda: (ra._lines(meta) or [{}])[0].get("got", 0) > 0, 60), self.a.log())
         self.update()
         self.assertRegex(self.tick(self.b), RESTARTED)
-        self.assertRegex(self.tick(self.a), RESTARTED)
         self.assertEqual(ra._lines(meta)[0]["state"], "sending", "the transfer was over before the restarts")
+        del self.a.env["TEST_HOLD_SENDER"]
+        self.assertRegex(self.tick(self.a), RESTARTED)
         self.assertTrue(ra.wait_for(lambda: ra._lines(meta)[0]["state"] in ("delivered", "failed"), 150),
                         "%s\n%s" % (self.a.log(), self.b.log()))
         m = ra._lines(meta)[0]
