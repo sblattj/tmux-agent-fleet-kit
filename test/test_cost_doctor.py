@@ -151,6 +151,26 @@ class C2(Doctor):
         self.assertEqual([f["check"] for f in json.loads(p.stdout)["findings"]], ["C2"])
         self.assertNotIn("test-not-a-key", p.stdout)
 
+    def fix(self, toml):
+        self.roles(toml)
+        f = self.flags(self.doctor(), "C2", "INBOX")
+        self.assertEqual(len(f), 1)
+        return f[0]["fix"]
+
+    def test_the_fix_never_offers_a_1h_cache_to_a_desk_already_on_one(self):
+        for cache in ('[cache]\ninbox = "1h"\n', ""):  # set in the file, and auto on a subscription
+            fix = self.fix('[wake]\ninbox = "cron:90m"\n' + cache)
+            self.assertNotIn("[cache]", fix)
+            self.assertIn('[wake] inbox = "cron:60m" or less', fix)
+
+    def test_the_fix_for_a_wake_over_1h_on_a_5m_cache_needs_both(self):
+        fix = self.fix('[wake]\ninbox = "cron:90m"\n[cache]\ninbox = "5m"\n')
+        self.assertIn('[cache] inbox = "1h" and [wake] inbox = "cron:60m" or less', fix)
+
+    def test_the_fix_for_a_wake_under_1h_on_a_5m_cache_is_either(self):
+        fix = self.fix('[wake]\ninbox = "cron:15m"\n[cache]\ninbox = "5m"\n')
+        self.assertIn('[cache] inbox = "1h" or [wake] inbox = "cron:5m" or less', fix)
+
 
 class C3(Doctor):
     def desk(self, out):

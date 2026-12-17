@@ -231,8 +231,11 @@ def c2(seat, role, settings, w, timer_wakes):
     text = "wake %s (%s) on a %s cache (%s%s): about %.1f cold rewrites an hour while idle%s; %d timer wakes in the window" % (
         wake, wsrc, "1h" if secs == HOUR else "5m", ttl, ", " + why if why else "", HOUR / d,
         ", the worst band (TTL to 3x TTL)" if worst else "", timer_wakes)
-    fix = "roles.toml [cache] %s = \"1h\" or [wake] %s = \"cron:%s\" or less" % (role, role,
-                                                                              "60m" if secs == HOUR else "5m")
+    wake_fix = "[wake] %s = \"cron:%s\" or less" % (role, "60m" if secs == HOUR or d > HOUR else "5m")
+    if secs == HOUR:  # already on the longest cache: only the wake can change
+        fix = "roles.toml " + wake_fix
+    else:  # a wake over 1h outlives a 1h cache too, so it needs both
+        fix = "roles.toml [cache] %s = \"1h\" %s %s" % (role, "and" if d > HOUR else "or", wake_fix)
     return finding(seat, role, "C2", (w or {}).get("tokens", 0), "cacheWrite", text, fix,
                    {"wake": wake, "wakeSource": wsrc, "wakeSecs": d, "cache": ttl, "cacheSource": tsrc,
                     "cacheSecs": secs, "timerWakes": timer_wakes})
