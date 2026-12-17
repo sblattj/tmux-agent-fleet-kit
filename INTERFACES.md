@@ -4016,10 +4016,13 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   or more, or a further relay.json that can't be read, is refused with the addresses to use; nothing is written.
 - Stored and shown: a peer is `FLEET` on the first relay and `FLEET:LABEL` on a further one (inbox `from`, RELAY-ACK lines,
   account routing, live-intake `destination` and `origin`, calendar stores, `[calendar_forward]` `primary` and
-  `ingest_fleets`). An inbox `from` is `LANE@FLEET:default` when the name is a peer on a second relay too. The label is
-  never sealed, sent or acked.
+  `ingest_fleets`). With more than one relay an inbox `from` and a RELAY-ACK line always name it: `LANE@FLEET:default` for
+  the first. A bare name in `[calendar_forward]` that a further relay knows too is refused while `enabled = true`; a
+  further relay.json that can't be read is left out of that check. The label is never sealed, sent or acked.
 - `relay.json` of a further relay is refused when it shares the token, key (the same file or a copy of it), endpoint or
-  files dir of another.
+  files dir of another: two further ones that clash are both refused, the first relay never is. A bad further relay.json
+  stops that relay only.
+- A rename notice refused because `relay.json` can't be used is acked with a fixed text; the reason is only in this box's log.
 - A token report (`fleet burn hourly|top|weekly`) stays on this box and carries the first relay's fleet name.
 - One agent process per relay, each with its own `agent/` files. Without `--relay`, `start`, `stop`, `restart` and `tick`
   run once per relay, side by side (exit 1 if one failed); `status`, `ls`, `check` and `type` print each relay in turn;

@@ -282,6 +282,8 @@ def forward_config(path, require_primary=True):
             try:
                 refs = [fleet_relay.config_ref(f) for f in names]
             except ValueError as e:  # one name on two relays is two fleets (#888)
+                if not t.get("enabled"):
+                    continue  # off is silent
                 raise ConfigError("%s: [calendar_forward] %s: %s" % (path, k, e)) from e
             if refs:
                 out[k] = refs[0] if k == "primary" else refs

@@ -515,24 +515,27 @@ class TestLocalParts(unittest.TestCase):
         with self.relay.on_relay(LABEL), self.assertRaisesRegex(self.relay.RelayError, "folder"):
             self.relay.load_config()
 
-    def test_of_two_further_relays_that_clash_only_the_later_one_stops(self):
-        self.write("zeta", "other", {}, endpoint="http://127.0.0.1:10")  # the endpoint of LABEL
-        for label in ("", LABEL):
-            with self.relay.on_relay(label):
-                self.relay.load_config()
-        with self.relay.on_relay("zeta"), self.assertRaisesRegex(self.relay.RelayError, "endpoint"):
+    def test_two_further_relays_that_share_a_token_both_stop_and_the_first_does_not(self):
+        token = os.path.join(self.state, "relays", LABEL, "token")  # LABEL's, named by one before and one after it
+        for other in ("alfa", "zeta"):
+            self.write(other, "other", {}, endpoint="http://127.0.0.1:11", token_file=token)
+            for label in (other, LABEL):
+                with self.relay.on_relay(label), self.assertRaisesRegex(self.relay.RelayError, "token"):
+                    self.relay.load_config()
             self.relay.load_config()
+            shutil.rmtree(os.path.join(self.state, "relays", other))
 
     def test_a_broken_further_relay_holds_up_nothing_on_the_first(self):
         import fleet_relay_agent as agent
         with open(self.second) as f:
             good = json.load(f)
         for where, key, bad in (("peers", "twin", dict(good["peers"]["twin"], allow=["bad lane"])),
-                                ("self", "previous_names", 5), ("relay", "endpoint", ["x"]), ("peers", "twin", 7)):
+                                ("self", "previous_names", 5), ("relay", "endpoint", ["x"]), ("peers", "twin", 7),
+                                ("self", "deep", 0)):
             doc = json.loads(json.dumps(good))
             doc[where][key] = bad
             with open(self.second, "w") as f:
-                json.dump(doc, f)
+                f.write(json.dumps(doc) if key != "deep" else "[" * 200000)
             with self.subTest("%s.%s" % (where, key)):
                 self.assertEqual(self.relay.sender_ref("alpha"), "alpha:default")
                 self.assertEqual(self.relay.typed_ref("alpha:default"), "alpha")
@@ -566,18 +569,21 @@ class TestLocalParts(unittest.TestCase):
         self.write(LABEL, "annex", {"twin": self.twins[1], "bravo": self.relay.keygen()[1]})
         path = os.path.join(self.state, "inbox.toml")
 
-        def read(primary, fleets):
+        def read(primary, fleets, on=True):
             with open(path, "w") as f:
-                f.write("[calendar_forward]\nprimary = %s\ningest_fleets = %s\n" % (json.dumps(primary), json.dumps(fleets)))
+                f.write("[calendar_forward]\nenabled = %s\nprimary = %s\ningest_fleets = %s\n" % (
+                    json.dumps(on), json.dumps(primary), json.dumps(fleets)))
             t = fleet_inbox.forward_config(path)
             return t["primary"], t["ingest_fleets"]
         self.assertEqual(read("hub", ["twin:default", "alpha", "twin:" + LABEL]), ("hub", ["twin", "alpha", "twin:" + LABEL]))
         self.assertEqual(read("twin:default", []), ("twin", []))
         self.assertEqual(read("elsewhere", []), ("elsewhere", []))  # no relay has it: as before
         for primary, fleets, want in (("hub", ["twin"], "write twin:default or twin:" + LABEL), ("twin", [], "twin:default"),
-                                      ("annex", [], "write annex:" + LABEL), ("hub", ["bravo"], "write bravo:" + LABEL)):
+                                      ("annex", [], "write annex:default or annex:" + LABEL),
+                                      ("hub", ["bravo"], "write bravo:default or bravo:" + LABEL)):
             with self.assertRaisesRegex(fleet_inbox.ConfigError, want):
                 read(primary, fleets)
+        self.assertEqual(read("twin", ["twin"], on=False), ("twin", ["twin"]))  # off is silent
         shutil.rmtree(os.path.join(self.state, "relays"))
         self.assertEqual(read("twin", ["alpha"]), ("twin", ["alpha"]))  # one relay: a bare name is all there is
 

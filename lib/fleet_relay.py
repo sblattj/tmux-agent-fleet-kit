@@ -390,7 +390,7 @@ def load_config(path=None):
         raise
     except ValueError as e:
         raise RelayConfigError(str(e)) from e
-    except (TypeError, AttributeError, KeyError) as e:
+    except (TypeError, AttributeError, KeyError, RecursionError) as e:
         raise RelayConfigError("relay config %s has a value of the wrong type (%s)" % (path or config_path(), e)) from e
 
 
@@ -517,12 +517,12 @@ def _folder(path):
 def _check_apart(me, relay, files_dir):
     """Refuse a further relay that shares something with another one (#888): the token (it would be sent to both), the
     key (both could tell it is one fleet), the endpoint (two agents on one mailbox), or the folder its files land in
-    (the same fleet name on both would share it). Of two that clash only the later one in relays() stops, so a mistake
-    in one never stops both."""
+    (the same fleet name on both would share it). The first relay never stops for a further one's mistake. Two further
+    ones that clash both stop: which of them is wrong can't be told, and a token must never reach the other's relay."""
     here, mine = relay_label(), _folder(drop_root(files_dir))
     for label in relays():
         if label == here:
-            break
+            continue
         with on_relay(label):
             try:
                 with open(config_path()) as f:
@@ -705,9 +705,10 @@ def config_ref(value):
             known[at] = "self"
         elif resolve_peer(cfg, fleet) in cfg["peers"]:
             known[at] = "peer"
-    if any(known) and set(known.values()) != {"self"} or any(known) and "" not in known:
+    if any(known) and ("" not in known or set(known.values()) != {"self"}):
         raise ValueError("%s is a name on relay %s; write %s" % (
-            fleet, " and ".join(shown(x) for x in known), " or ".join("%s:%s" % (fleet, shown(x)) for x in known)))
+            fleet, " and ".join(shown(x) for x in known),
+            " or ".join("%s:%s" % (fleet, shown(x)) for x in dict.fromkeys(["", *known]))))
     return fleet
 
 
