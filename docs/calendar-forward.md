@@ -2,7 +2,7 @@
 
 A work fleet can send its calendar, scrubbed, to INBOX on one primary fleet (the personal one). INBOX there puts the events in the personal calendar and tells DECIDE about clashes. It is one-way: nothing flows back to a work fleet but the relay's own delivery acks. The record shape is in INTERFACES.md, "CAL-EVENT".
 
-What leaves a work fleet, per event: start, end, all-day, busy/free/tentative, a cleaned title, and attendees' first names. The title loses emails, phone numbers, links, dial-in and meeting-id text, the attendees' last names and any word on the fleet's blocklist. If anything that looks like an address or a long number is still left, the title becomes `busy`. The body, location, links and organizer are never read. The event id is replaced by a salted hash that the primary fleet can't trace back.
+What leaves a work fleet, per event: start, end, all-day, busy/free/tentative, a cleaned title, and the attendees' initials (`Doe, Jane` goes as `J.D.`), or no attendees at all with `attendees = "none"`. No name ever leaves: there is no setting that sends first or full names (#868). The title loses emails, phone numbers, links, dial-in and meeting-id text, every part of every attendee's name (first names too) and any word on the fleet's blocklist. A name in a title that belongs to nobody on the invite can't be spotted, so put such names on the blocklist. If anything that looks like an address or a long number is still left, the title becomes `busy`. The body, location, links and organizer are never read. On the primary fleet the event shows `With: J.D., O.H.` in its description, or nothing. The event id is replaced by a salted hash that the primary fleet can't trace back.
 
 It is off on every fleet until that fleet's own human turns it on.
 
@@ -25,6 +25,7 @@ The ask starts on the primary fleet and the yes is given on the work fleet. A me
 [calendar_forward]
 enabled = true
 primary = "PRIMARY"             # the primary fleet's relay name
+attendees = "initials"          # optional: "initials" (J.D., the default) or "none"
 blocklist = ["Project Falcon"]  # optional: words cut out of every title (client or project names)
 ```
 

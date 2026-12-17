@@ -174,8 +174,8 @@ class TriggerTest(Base):
         p = self.poll()
         self.assertEqual([x for x in p.stdout.splitlines() if "calendar-forward" in x],
                          ["INBOX-ERR calendar-forward [calendar_forward]: unknown key(s) bogus (known: enabled, "
-                          "primary, blocklist, days, full_every_hours, ingest_fleets, ingest_token, conflicts, "
-                          "conflict_free, conflict_tentative)"])
+                          "primary, attendees, blocklist, days, full_every_hours, ingest_fleets, ingest_token, "
+                          "conflicts, conflict_free, conflict_tentative)"])
         self.assertEqual(self.stub.requests, [])
 
 

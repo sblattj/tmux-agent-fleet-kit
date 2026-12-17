@@ -74,7 +74,8 @@ GONE = ev("gone", "2030-01-15T10:00:00Z", "2030-01-15T11:00:00Z", "Planning", ca
 ALL = (TEAMS, ZOOM, FALCON, DAY, FREE, GONE)
 # never in a sent title or name; the first five never anywhere on the primary fleet (uids and xfer ids are hex, so
 # the number-like words are checked against the text fields only)
-PRIVATE = ("SENTINEL", "example.com", "Doe", "Haddad", "Raman", "@", "Stone", "White", "carol", "Falcon",
+PRIVATE = ("SENTINEL", "example.com", "Doe", "Haddad", "Raman", "@", "Stone", "White", "carol", "Falcon", "Jane",
+           "Omar", "Priya", "Bob",
            "teams.microsoft", "zoom.us", "123", "x9Yz", "abc123", "555", "Passcode", "4477", "pwd", "dial")
 
 
@@ -195,8 +196,10 @@ class ConfigTest(Base):
             r = self.check("", subset)
             got = json.loads(r.stdout)
             self.assertEqual((got["enabled"], got["primary"], got["days"], got["full_every_hours"],
-                              got["ingest_fleets"], got["conflicts"], got["conflict_tentative"]),
-                             (False, None, 14, 24, [], False, True))
+                              got["ingest_fleets"], got["conflicts"], got["conflict_tentative"], got["attendees"]),
+                             (False, None, 14, 24, [], False, True, "initials"))
+            self.assertEqual(json.loads(self.check('[calendar_forward]\nattendees = "none"\n', subset).stdout)
+                             ["attendees"], "none", subset)
             r = self.check('[calendar_forward]\nenabled = true\nprimary = "bravo"\nblocklist = ["Acme", ]\n'
                            'days = 30\nfull_every_hours = 6\ningest_fleets = ["alpha"]\ningest_token = "env:CAL_TOKEN"\n'
                            'conflicts = true\nconflict_free = false\nconflict_tentative = false\n', subset)
@@ -211,7 +214,10 @@ class ConfigTest(Base):
                            ('[calendar_forward]\nprimary = "Bravo Fleet"\n', "primary must be a fleet name"),
                            ('[calendar_forward]\ndays = 0\n', "days must be a whole number"),
                            ('[calendar_forward]\nenabled = "yes"\n', "enabled must be true or false"),
-                           ('[calendar_forward]\nblocklist = "Acme"\n', "blocklist must be a list")):
+                           ('[calendar_forward]\nblocklist = "Acme"\n', "blocklist must be a list"),
+                           ('[calendar_forward]\nattendees = "names"\n', 'attendees must be "initials" or "none"'),
+                           ('[calendar_forward]\nattendees = "first"\n', 'attendees must be "initials" or "none"'),
+                           ('[calendar_forward]\nattendees = true\n', 'attendees must be "initials" or "none"')):
             r = self.check(extra)
             self.assertIn(why, r.stdout, extra)
         self.toml('[calendar_forward]\nenabled = true\n')
@@ -223,13 +229,24 @@ class ScrubTest(Base):
         return json.loads(self.py("import fleet_calendar_forward as F\nprint(json.dumps(%s))" % code))
 
     def test_names(self):
-        got = self.scrub("[F.first_name(n) for n in ['Doe, Jane', 'Dr. Omar Haddad', 'carol@example.com', "
-                         "'Priya Raman (Guest)', 'Mx. Lee', '  ', '12345', \"O'Neil Smith\", 'Anne-Marie Lopez']]")
-        self.assertEqual(got, ["Jane", "Omar", None, "Priya", "Lee", None, None, "O'Neil", "Anne-Marie"])
+        got = self.scrub("[F.initials(n) for n in ['Doe, Jane', 'Dr. Omar Haddad', 'carol@example.com', "
+                         "'Priya Raman (Guest)', 'Mx. Lee', '  ', '12345', \"O'Neil Smith\", 'Anne-Marie Lopez', "
+                         "'Mary Ann Kowalski', 'zoe quinn', '\u00c9lodie Faure']]")
+        self.assertEqual(got, ["J.D.", "O.H.", None, "P.R.", "L.", None, None, "O.S.", "A.L.", "M.K.", "Z.Q.",
+                               "\u00c9.F."])
+        got = self.scrub("[F.initials('Acme Room', ['acme']), F.scrub_attendees(['Doe, Jane', 'Jim Dale', 'x@y.io']), "
+                         "F.scrub_attendees(['Doe, Jane'], mode='none'), [F.is_initials(n) for n in "
+                         "['J.D.', 'L.', 'Jane', 'j.d.', 'J.D.K.', 'JD', '']]]")
+        self.assertEqual(got, [None, ["J.D."], [], [True, True, False, False, False, False, False]])
+        got = self.scrub("[F.scrub_title(t, n, []) for t, n in [('Plan Jane Q.Public', ['Jane Q.Public']), "
+                         "('Doe2 sync', ['Jane Doe2']), ('Abcdefghijklmnopqrstuvwxyzabcdefg demo', "
+                         "['Jo Abcdefghijklmnopqrstuvwxyzabcdefg'])]] + [F.initials('\u00dfara Doe')]")
+        self.assertEqual(got, ["Plan Q.", "sync", "demo", None])
 
     def test_titles(self):
         got = self.scrub("[F.scrub_title(t, n, b) for t, n, b in ["
                          "('1:1 Jane Doe', ['Jane Doe'], []),"
+                         "('Sync Jane / Omar', ['Doe, Jane', 'Dr. Omar Haddad'], []),"
                          "('Standup https://example.com/x?y=1', [], []),"
                          "('Call 555-010-4477 now', [], []),"
                          "('Join www.example.com/j/1 Meeting ID: 9988 7766', [], []),"
@@ -237,7 +254,7 @@ class ScrubTest(Base):
                          "('mail me at a@b.example.com', [], []),"
                          "('', [], []), (None, [], []), ('Q3 review (draft)', [], []),"
                          "('Pin the release, tel 5550100', [], []), ('Room 4 pwd=abc', [], [])]]")
-        self.assertEqual(got, ["1:1 Jane", "Standup", "Call now", "Join", "kickoff", "mail me at", "busy", "busy",
+        self.assertEqual(got, ["1:1", "Sync", "Standup", "Call now", "Join", "kickoff", "mail me at", "busy", "busy",
                                "Q3 review (draft)", "Pin the release", "Room 4"])
 
     def test_fail_closed(self):
@@ -284,15 +301,15 @@ class RoundTripTest(Base):
             for rec in recs:
                 self.assertIsNone(F.check_record(rec), rec)
         ups = {r["title"]: r for r in recs if r["op"] == "upsert"}
-        self.assertEqual(sorted(ups), sorted(["Sync with Jane re: launch", "Vendor call", "review, ask", "Offsite",
+        self.assertEqual(sorted(ups), sorted(["Sync with re: launch", "Vendor call", "review, ask", "Offsite",
                                               "Focus time"]))
-        self.assertEqual(ups["Sync with Jane re: launch"]["attendees"], ["Jane", "Omar"])
-        self.assertEqual(ups["Vendor call"]["attendees"], ["Priya"])
+        self.assertEqual(ups["Sync with re: launch"]["attendees"], ["J.D.", "O.H."])
+        self.assertEqual(ups["Vendor call"]["attendees"], ["P.R."])
         self.assertEqual(ups["Vendor call"]["busy"], "tentative")
         self.assertEqual(ups["Focus time"]["busy"], "free")
         self.assertEqual((ups["Offsite"]["allDay"], ups["Offsite"]["start"], ups["Offsite"]["end"],
                           ups["Offsite"]["busy"]), (True, "2030-01-13", "2030-01-14", "busy"))
-        self.assertEqual(ups["Sync with Jane re: launch"]["start"], "2030-01-10T15:00:00Z")
+        self.assertEqual(ups["Sync with re: launch"]["start"], "2030-01-10T15:00:00Z")
         self.assertTrue(all(r["fleet"] == "alpha" and re.fullmatch(r"[0-9a-f]{64}", r["uid"]) for r in recs))
         fields = json.dumps([(x.get("title"), x.get("attendees")) for x in recs])
         blob = json.dumps(recs) + "\n".join(texts) + r.stdout + r.stderr
@@ -355,7 +372,7 @@ class DeltaTest(Base):
         self.calendar(moved, DAY, FREE, GONE)
         self.forward()
         _, recs, _ = self.sent()
-        self.assertEqual([(r["op"], r["uid"]) for r in recs], [("cancel", before["Sync with Jane re: launch"])])
+        self.assertEqual([(r["op"], r["uid"]) for r in recs], [("cancel", before["Sync with re: launch"])])
         # days pass, FREE is over and drops out of the cache: forgotten, no cancel (this run is also the daily full
         # resend, so the two live events go again)
         self.now = calendar.timegm((2030, 1, 14, 12, 0, 0))
@@ -490,18 +507,22 @@ class GateTest(Base):
 
     GOOD = {"v": 1, "fleet": "alpha", "uid": "a" * 64, "op": "upsert", "start": "2030-01-10T15:00:00Z",
             "end": "2030-01-10T16:00:00Z", "allDay": False, "busy": "busy", "title": "Design review",
-            "attendees": ["Jane"], "updated": "2030-01-10T12:00:00Z"}
+            "attendees": ["J.D."], "updated": "2030-01-10T12:00:00Z"}
 
     def test_events_file_gate(self):
         good = json.dumps(self.GOOD) + "\n"
         self.assertEqual(self.collect(good), "sent")
         for bad, why in ((dict(self.GOOD, title="call jane@example.com"), "title is not scrubbed"),
                          (dict(self.GOOD, title="Falcon sync"), "title is not scrubbed"),
-                         (dict(self.GOOD, attendees=["Jane Doe"]), "attendees must be first names"),
+                         (dict(self.GOOD, attendees=["Jane Doe"]), "attendees must be initials"),
+                         (dict(self.GOOD, attendees=["Jane"]), "attendees must be initials"),
                          (dict(self.GOOD, body="x"), "keys must be exactly"),
                          (dict(self.GOOD, start="2030-01-10 15:00"), "start or end malformed")):
             self.assertIn(why, self.collect(json.dumps(bad) + "\n"), bad)
         self.assertIn("is not JSON", self.collect("not json\n"))
+        self.toml('[calendar_forward]\nenabled = true\nprimary = "bravo"\nattendees = "none"\n')
+        self.assertIn('attendees must be [] while attendees = "none"', self.collect(good))
+        self.assertEqual(self.collect(json.dumps(dict(self.GOOD, attendees=[])) + "\n"), "sent")
         self.toml('[calendar_forward]\nenabled = false\nprimary = "bravo"\n')
         self.assertIn("calendar forward is off", self.collect(good))
         self.assertEqual(self.collect(good, name="other.jsonl"), "sent")  # only that file name is the forward's
@@ -517,6 +538,43 @@ class GateTest(Base):
             import fleet_calendar as C
             self.assertIsNone(C.refuses_text("CAL-EVENT %s cal-events.jsonl from alpha: 6 records (5 upsert, 1 cancel)"
                                              % ("0" * 32)))
+
+
+class InitialsTest(Base):
+    """#868: a forwarded record carries no attendee first or full name, in attendees or in the title."""
+    NAMES = ("Jane", "Omar", "Priya", "Bob", "Doe", "Haddad", "Raman", "Stone", "carol")
+
+    def names_in(self, recs):
+        fields = json.dumps([(x.get("title"), x.get("attendees")) for x in recs])
+        return [n for n in self.NAMES if re.search(r"(?<![A-Za-z])%s(?![A-Za-z])" % n, fields)]
+
+    def test_initials_by_default(self):
+        self.forward()
+        _, recs, _ = self.sent()
+        self.assertEqual(self.names_in(recs), [], recs)
+        ups = {r["title"]: r for r in recs if r["op"] == "upsert"}
+        self.assertEqual(ups["Sync with re: launch"]["attendees"], ["J.D.", "O.H."])
+        self.assertEqual(ups["Vendor call"]["attendees"], ["P.R."])
+        self.assertEqual(ups["review, ask"]["attendees"], ["B.S."])
+
+    def test_changed_scrub_resends_live_events(self):
+        """A change in what the scrub sends changes a record's content, so the next run sends every live event whose
+        attendees changed again: how events a sender before #868 sent with first names get their initials."""
+        self.forward()
+        self.sent()
+        self.assertIn("0 record(s)", self.forward().stdout)
+        self.toml('[calendar_forward]\nenabled = true\nprimary = "bravo"\nattendees = "none"\n'
+                  'blocklist = ["Project Falcon", "Falcon"]\n')
+        self.assertIn("3 record(s) (3 upsert, 0 cancel)", self.forward().stdout)  # the three with attendees
+
+    def test_none_sends_no_attendees(self):
+        self.toml('[calendar_forward]\nenabled = true\nprimary = "bravo"\nattendees = "none"\n'
+                  'blocklist = ["Project Falcon", "Falcon"]\n')
+        self.forward()
+        _, recs, _ = self.sent()
+        self.assertEqual(self.names_in(recs), [], recs)
+        self.assertEqual([r["attendees"] for r in recs if r["op"] == "upsert"], [[]] * 5)
+        self.assertNotIn(".", "".join(r["title"] for r in recs if r["op"] == "upsert"))
 
 
 class ScheduleTest(Base):

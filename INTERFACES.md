@@ -1656,8 +1656,9 @@ A work fleet that opts in sends its calendar, scrubbed, to INBOX on one primary 
 back but the relay's own acks. Ingest (primary INBOX) and the conflict check build on this section and point here.
 
 - **Opt-in.** `[calendar_forward]` in inbox.toml, every key optional, the whole table off by default:
-  `enabled` (bool, false), `primary` (the primary fleet's relay name; required when `enabled = true`), `blocklist`
-  (list of words cut from titles, []), `days` (1..120, 14), `full_every_hours` (1..720, 24); ingest's `ingest_fleets`
+  `enabled` (bool, false), `primary` (the primary fleet's relay name; required when `enabled = true`), `attendees`
+  (`"initials"` or `"none"`, `"initials"`; #868: no value sends names, and the primary's own `"none"` drops the
+  initials it receives too), `blocklist` (list of words cut from titles, []), `days` (1..120, 14), `full_every_hours` (1..720, 24); ingest's `ingest_fleets`
   (list of fleet names, []) and `ingest_token` (a credential reference, never the credential); the conflict check's
   `conflicts` (false), `conflict_free` (false), `conflict_tentative` (true). Any other key or a bad value:
   `INBOX-ERR`, exit 2, in every part: one validator checks the whole table for all three. Python:
@@ -1670,15 +1671,20 @@ back but the relay's own acks. Ingest (primary INBOX) and the conflict check bui
   (the version cut off), so it is stable across edits and unlinkable to the source id. `start`/`end`:
   `YYYY-MM-DDTHH:MM:SSZ` (UTC); with `allDay` true, `YYYY-MM-DD` dates as the calendar names them, `end` exclusive.
   `busy`: `busy|free|tentative` (away counts as busy). `title`: scrubbed, 1..120 characters, `busy` when the scrub
-  can't clear it. `attendees`: first names, unique, at most 20. `updated`: when the sender built the record; the
+  can't clear it. `attendees`: initials (`J.D.`: the first letter of the first and last name, upper case, each
+  followed by `.`), unique, at most 20; `[]` under `attendees = "none"`. Never a name (#868). `updated`: when the sender built the record; the
   receiver keeps the latest `updated` per (fleet, uid). `fleet` must equal the relay sender's fleet; the receiver takes
   the fleet from the envelope and drops a line whose `fleet` differs, an unknown key or a `v` other than 1.
 - **Scrub (sender side).** Title: emails, URLs (any scheme, `www.`, bare `host.tld/path`), dial-in and meeting-id text
   (`meeting id`, `conference id`, `passcode`, `pwd`, `pin`, `tel`, `dial-in` and the token after), phone numbers (a
-  run of 7+ digits and separators), any 6+ digit run, the attendees' other name parts, and the blocklist words; then
+  run of 7+ digits and separators), any 6+ digit run, every name part of every attendee (first name included,
+  #868), and the blocklist words; then
   checked again (`@`, `://`, an email, a URL, 6+ digits or a blocklist word left: the title is `busy`). Attendees:
-  display names only (`Last, First` gives First; `Dr.` and bracketed tags dropped; an email is dropped). Never read:
-  body, location, links, organizer. The relay check (`refuses_events_file`) applies the same rules to every line.
+  display names to initials (`Doe, Jane` gives `J.D.`, `Dr. Omar Haddad` `O.H.`, one word one letter; honorifics and
+  bracketed tags dropped; an email used as a name is dropped, never turned into initials), or `[]` with
+  `attendees = "none"`. A name in a title that is no attendee's can't be told from other words: the blocklist covers
+  those. Never read: body, location, links, organizer. The relay check (`refuses_events_file`) applies the same rules
+  to every line: an attendee that is not initials, or any attendee under `"none"`, refuses the whole file.
 - **What is sent.** A record whose content (all keys but `updated`) changed since the last send; a cancel the source
   reports (once); a cancel for an event gone from a source that ran fine and whose covered window reaches the event's
   start (up to `to` + 1 day). A failed source or one with no covered window cancels nothing; an event that is over is
@@ -4076,11 +4082,14 @@ sender part owns that section); this section only says what the home fleet does 
 - Google (`FLEET_CALENDAR_GOOGLE_API`, the #650 endpoint variable): the fleet's sub-calendar `Fleet FLEET` is created
   (calendars.insert) when the state has none. An upsert inserts with the uid as the event id (64 lowercase hex is valid
   base32hex) or updates it when it is live; a 409 on insert becomes an update. Every event is `visibility: private`,
-  no reminders, no Google attendees (first names go in the description as `With: ...`), written with
+  no reminders, no Google attendees (the initials go in the description as `With: J.D., O.H.`; no attendees, or the
+  primary's own `attendees = "none"`, no description), written with
   `sendUpdates=none`; busy maps to `transparency: opaque`, free to `transparent`, tentative to `status: tentative`;
   all-day records write `date` bodies (end exclusive). A cancel deletes the event; 404 or 410 counts as done.
-- Store: `$FLEET_STATE/calendar/fleet-events/<fleet>.jsonl`, mode 0600, the latest applied record per uid as it came
-  (cancels as `op: cancel`); the conflict check reads that dir. State: `$FLEET_STATE/calendar/forward/state.json`
+- No names (#868): a one-word first name from a sender before #868 is still taken, turned into its initial (`Jane`
+  gives `J.`) and cut out of the title (an empty title becomes `busy`) before anything is written or stored.
+- Store: `$FLEET_STATE/calendar/fleet-events/<fleet>.jsonl`, mode 0600, the latest applied record per uid as it came,
+  with the names cut as above (cancels as `op: cancel`); the conflict check reads that dir. State: `$FLEET_STATE/calendar/forward/state.json`
   (the sub-calendar id per fleet) and `ingest.jsonl` (per line: transfer, line number, uid, result, refusal reason;
   never a title, time or attendee), both 0600.
 - `--dry-run` validates and prints `would-create-calendar`, `would-create`, `would-update`, `would-delete` or

@@ -7,21 +7,24 @@
   fleet inbox calendar forward status     on or off, the primary fleet, and counts from the last run
 
 Opt-in, off by default: `[calendar_forward]` in inbox.toml with `enabled = true` and `primary = "<primary fleet>"`
-(the personal fleet, a relay peer). Optional `blocklist = ["word", ...]` (removed from titles), `days` (1..120, default 14) and `full_every_hours`
-(1..720, default 24: every live event is sent again that often, so a lost transfer heals). Off, no relay.json, or this
-fleet being the primary fleet: one `skipped` line, exit 0, nothing read.
+(the personal fleet, a relay peer). Optional `attendees = "initials" | "none"` (default initials; #868),
+`blocklist = ["word", ...]` (removed from titles), `days` (1..120, default 14) and `full_every_hours` (1..720, default
+24: every live event is sent again that often, so a lost transfer heals). Off, no relay.json, or this fleet being the
+primary fleet: one `skipped` line, exit 0, nothing read.
 
 The read path is the INBOX calendar sources (inbox.toml kind = "calendar", accepted, switch on), run as
 `fleet inbox calendar busy` runs them, with FLEET_CALENDAR_FORWARD=1 in their env so the whosaid adapter adds `title`
-and attendee display names. Each event becomes one CAL-EVENT v1 record (INTERFACES.md "CAL-EVENT"):
+and attendee display names (they never leave: the scrubber turns them into initials). Each event becomes one CAL-EVENT
+v1 record (INTERFACES.md "CAL-EVENT"):
 
   {"v":1,"fleet","uid","op":"upsert","start","end","allDay","busy","title","attendees","updated"}
   {"v":1,"fleet","uid","op":"cancel","updated"}
 
 uid = sha256 hex of a random per-fleet salt ($FLEET_STATE/calendar/forward-salt, 0600), the source name and the
 event's own id with its version cut off (fleet_calendar.event_key), so an edit keeps its uid. The scrubber keeps start,
-end, all-day and busy; it cuts emails, phone numbers, URLs, dial-in and meeting-id text, the attendees' other names and
-the blocklist out of the title, and reduces attendees to first names. It reads no body, location, link or organizer.
+end, all-day and busy; it cuts emails, phone numbers, URLs, dial-in and meeting-id text, every part of every
+attendee's name (first name included) and the blocklist out of the title, and reduces attendees to initials (J.D.),
+or to [] with `attendees = "none"` (#868; no setting sends names). It reads no body, location, link or organizer.
 After the cut the title is checked again and becomes `busy` if anything is left that looks like an address or a number.
 
 Sent: a record whose content changed since the last send, a cancel the source reports, and a cancel for an event that
@@ -83,6 +86,8 @@ MEETING = re.compile(r"(?i)\b(?:meeting\s*id|conference\s*id|webinar\s*id|room\s
                      r"|\b(?:password|pwd|pin|tel)\s+%s" % (_CODE, _CODE))
 PHONE = re.compile(r"\+?\(?\d[\d\s().-]{5,}\d")
 LONG_DIGITS = re.compile(r"\d{6,}")
+INITIALS = re.compile(r"^(?:[^\W\d_]\.){1,2}$")
+ATTENDEE_MODES = ("initials", "none")
 HONORIFIC = re.compile(r"(?i)^(?:dr|mr|mrs|ms|mx|miss|prof|sir|rev)\.?$")
 _LEFTOVER = (EMAIL, URL, LONG_DIGITS, re.compile(r"@|://"))
 
@@ -91,35 +96,55 @@ def _word(w):
     return re.compile(r"(?i)(?<!\w)%s(?!\w)" % re.escape(w))
 
 
-def first_name(raw, blocklist=()):
-    """The first name of a display name, or None: no email, "Last, First" gives First, honorifics and bracketed
-    tags dropped, letters plus ' and - only."""
+def name_parts(raw):
+    """The words of a display name in First ... Last order ("Last, First" turned round), honorifics and bracketed
+    tags dropped, letters plus ' and - only; [] for an email or nothing usable."""
     if not isinstance(raw, str) or "@" in raw:
-        return None
+        return []
     s = re.sub(r"[(\[{<].*?[)\]}>]", " ", raw)
     if "," in s:
-        s = s.split(",", 1)[1]
-    words = [w for w in s.split() if not HONORIFIC.match(w)]
-    if not words:
-        return None
-    w = re.sub(r"[^\w'-]|[\d_]", "", words[0]).strip("'-")
-    if not w or len(w) > NAME_MAX or not re.match(r"^[^\W\d_]", w):
-        return None
-    if any(_word(b).fullmatch(w) for b in blocklist):
-        return None
-    return w
+        last, first = s.split(",", 1)
+        s = first + " " + last
+    out = []
+    for w in s.split():
+        if HONORIFIC.match(w):
+            continue
+        w = re.sub(r"[^\w'-]|[\d_]", "", w).strip("'-")
+        if w and len(w) <= NAME_MAX and re.match(r"^[^\W\d_]", w):
+            out.append(w)
+    return out
 
 
-def other_names(raw):
-    """The parts of a display name other than its first name (the ones a title must not keep)."""
+def initials(raw, blocklist=()):
+    """The initials of a display name, or None (#868): first and last name only, "Doe, Jane" gives J.D., one word
+    gives one letter. An email as a name gives None: no initials are made from an address."""
+    parts = name_parts(raw)
+    if not parts or any(_word(b).fullmatch(w) for b in blocklist for w in parts):
+        return None
+    pick = parts[:1] + parts[1:][-1:]
+    out = "".join(w[0].upper() + "." for w in pick)
+    return out if is_initials(out) else None  # a letter that upper-cases to two (ß) would fail the relay's gate
+
+
+def is_initials(n):
+    return isinstance(n, str) and bool(INITIALS.fullmatch(n)) and n == n.upper()
+
+
+def title_names(raw):
+    """Every word of a display name a title must not keep: all of its name parts, first name included (#868), or the
+    pieces of an email used as a name."""
     if not isinstance(raw, str):
         return []
-    s = re.sub(r"[(\[{<].*?[)\]}>]", " ", raw.split("@", 1)[0] if "@" in raw else raw)
-    parts = [w for w in re.split(r"[\s,.]+", s) if w and not HONORIFIC.match(w)]
-    if "," in raw:  # "Last, First": the first name is after the comma
-        keep = first_name(raw)
-        return [w for w in parts if w != keep and len(w) > 1]
-    return [w for w in parts[1:] if len(w) > 1] if "@" not in raw else [w for w in re.split(r"[._+-]", s) if len(w) > 1]
+    if "@" in raw:
+        return [w for w in re.split(r"[._+-]", raw.split("@", 1)[0]) if len(w) > 1]
+    s = re.sub(r"[(\[{<].*?[)\]}>]", " ", raw)
+    # the raw words too, as cut before #868 (Doe2, Q.Public, a word over NAME_MAX): the cut never narrows
+    raw_words = [w for w in re.split(r"[\s,.]+", s) if w and not HONORIFIC.match(w)]
+    out = []
+    for w in name_parts(raw) + raw_words:
+        if len(w) > 1 and w not in out:
+            out.append(w)
+    return out
 
 
 def leftover(title, blocklist=()):
@@ -133,7 +158,7 @@ def scrub_title(title, attendees_raw=(), blocklist=()):
     for p in (EMAIL, URL, MEETING, PHONE, LONG_DIGITS):
         t = p.sub(" ", t)
     for raw in attendees_raw:
-        for w in other_names(raw):
+        for w in title_names(raw):
             t = _word(w).sub(" ", t)
     for b in blocklist:
         t = _word(b).sub(" ", t)
@@ -146,11 +171,14 @@ def scrub_title(title, attendees_raw=(), blocklist=()):
     return t
 
 
-def scrub_attendees(raw, blocklist=()):
+def scrub_attendees(raw, blocklist=(), mode="initials"):
+    """Attendees as initials (J.D.), or [] when [calendar_forward] attendees = "none" (#868). Never a name."""
+    if mode != "initials":
+        return []
     out = []
     for a in raw or []:
         name = a.get("name") if isinstance(a, dict) else a
-        n = first_name(name, blocklist)
+        n = initials(name, blocklist)
         if n and n not in out:
             out.append(n)
     return out[:ATTENDEES_MAX]
@@ -195,7 +223,7 @@ def uid_of(salt, source, item_id):
                           ).hexdigest()
 
 
-def record(item, *, fleet, uid, updated, blocklist=()):
+def record(item, *, fleet, uid, updated, blocklist=(), attendees="initials"):
     """A CAL-EVENT v1 record for one source item, or None when it has no usable start."""
     c = C.clean(item)
     if c["status"] == "cancelled":
@@ -213,7 +241,7 @@ def record(item, *, fleet, uid, updated, blocklist=()):
     return {"v": VERSION, "fleet": fleet, "uid": uid, "op": "upsert", "start": start, "end": end,
             "allDay": c["allDay"], "busy": busy_of(c),
             "title": scrub_title(item.get("title", item.get("subject")), names, blocklist),
-            "attendees": scrub_attendees(item.get("attendees"), blocklist), "updated": updated}
+            "attendees": scrub_attendees(item.get("attendees"), blocklist, attendees), "updated": updated}
 
 
 def content_hash(rec):
@@ -221,7 +249,7 @@ def content_hash(rec):
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
-def check_record(o, blocklist=()):
+def check_record(o, blocklist=(), attendees="initials"):
     """Why a line is not a scrubbed CAL-EVENT v1 record, or None."""
     if not isinstance(o, dict):
         return "not an object"
@@ -248,9 +276,10 @@ def check_record(o, blocklist=()):
     if not isinstance(t, str) or not t or len(t) > TITLE_MAX or leftover(t, blocklist):
         return "title is not scrubbed"
     a = o["attendees"]
-    if not isinstance(a, list) or len(a) > ATTENDEES_MAX or len(set(a)) != len(a) or \
-            any(first_name(n, blocklist) != n for n in a):
-        return "attendees must be first names"
+    if attendees != "initials" and a != []:
+        return "attendees must be [] while attendees = \"none\""
+    if not isinstance(a, list) or len(a) > ATTENDEES_MAX or len(set(a)) != len(a) or not all(map(is_initials, a)):
+        return "attendees must be initials (J.D.), never names (#868)"
     return None
 
 
@@ -275,7 +304,7 @@ def refuses_events_file(path):
             o = json.loads(line)
         except ValueError:
             return "cal-events.jsonl line %d is not JSON" % n
-        why = check_record(o, cfg["blocklist"])
+        why = check_record(o, cfg["blocklist"], cfg["attendees"])
         if why:
             return "cal-events.jsonl line %d: %s (#651)" % (n, why)
     return None
@@ -421,7 +450,7 @@ def read_sources(icfg, switches):
     return out
 
 
-def plan(st, sources, *, fleet, salt_v, blocklist, full, updated, at):
+def plan(st, sources, *, fleet, salt_v, blocklist, full, updated, at, attendees="initials"):
     """(records to send, state changes). Pure: reads st, returns what to write after a send. An event gone from its
     source: already ended, forgotten; else, when the source ran fine with a covered window that reaches its start, a
     cancel; else kept, unknown (the source failed or the event lies past the window)."""
@@ -433,7 +462,7 @@ def plan(st, sources, *, fleet, salt_v, blocklist, full, updated, at):
         for item in s["items"]:
             uid = uid_of(salt_v, n, item["id"])
             seen.add(uid)
-            rec = record(item, fleet=fleet, uid=uid, updated=updated, blocklist=blocklist)
+            rec = record(item, fleet=fleet, uid=uid, updated=updated, blocklist=blocklist, attendees=attendees)
             if rec is None:
                 continue
             prev = st["events"].get(uid) if isinstance(st["events"].get(uid), dict) else None
@@ -515,7 +544,7 @@ def run(dry_run=False):
             return 1
         failed = sum(1 for s in sources.values() if not s["ok"])
         send, changes = plan(st, sources, fleet=me, salt_v=salt(), blocklist=cfg["blocklist"], full=full,
-                             updated=C.iso(at), at=at)
+                             updated=C.iso(at), at=at, attendees=cfg["attendees"])
         ups = sum(1 for r in send if r["op"] == "upsert")
         counts = "%d record(s) (%d upsert, %d cancel), %d source(s), %d failed" % (
             len(send), ups, len(send) - ups, len(sources), failed)

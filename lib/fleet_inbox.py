@@ -224,10 +224,12 @@ def load_config(path):
     return out, switches
 
 
-# [calendar_forward] (issue #651): one shared opt-in table, off by default. The sender owns enabled, primary, blocklist,
-# days and full_every_hours; ingest reads primary, ingest_fleets (the fleets it takes records from) and ingest_token (a
-# credential reference, never the credential); the conflict check reads conflicts, conflict_free and conflict_tentative.
-FORWARD_DEFAULTS = {"enabled": False, "primary": None, "blocklist": [], "days": 14, "full_every_hours": 24,
+# [calendar_forward] (issue #651): one shared opt-in table, off by default. The sender owns enabled, primary, attendees
+# (#868), blocklist, days and full_every_hours; ingest reads primary, ingest_fleets (the fleets it takes records from),
+# ingest_token (a credential reference, never the credential) and attendees; the conflict check reads conflicts,
+# conflict_free and conflict_tentative.
+FORWARD_DEFAULTS = {"enabled": False, "primary": None, "attendees": "initials", "blocklist": [], "days": 14,
+                    "full_every_hours": 24,
                     "ingest_fleets": [], "ingest_token": None,
                     "conflicts": False, "conflict_free": False, "conflict_tentative": True}
 _FLEET = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
@@ -249,6 +251,10 @@ def forward_config(path, require_primary=True):
             raise ConfigError("%s: [calendar_forward] %s must be true or false" % (path, k))
     if "primary" in t and not (isinstance(t["primary"], str) and _FLEET.match(t["primary"])):
         raise ConfigError("%s: [calendar_forward] primary must be a fleet name (lowercase letters, digits, -)" % path)
+    if "attendees" in t and t["attendees"] not in ("initials", "none"):
+        # no value sends names (#868): only initials (J.D.) or nothing ever leaves a fleet
+        raise ConfigError("%s: [calendar_forward] attendees must be \"initials\" or \"none\" (names never leave)"
+                          % path)
     bl = t.get("blocklist", [])
     if not (isinstance(bl, list) and all(isinstance(w, str) and w.strip() for w in bl)):
         raise ConfigError("%s: [calendar_forward] blocklist must be a list of non-empty strings" % path)
