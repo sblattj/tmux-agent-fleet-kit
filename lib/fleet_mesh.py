@@ -1189,9 +1189,8 @@ def wake(frm, to, text, entry):
             notice(to, entry, frm, unread_count(to), why)
             return "tmux send-keys", True, "deferred (%s); not typed, tmux notice left" % why
         needed = _rewake_lines if doorbell else _wake_needed
-        ok, detail = type_wake(pane, wake_note(frm, to, entry), cli, still=lambda: needed(to)[0] > 0, lane=to)
-        if ok:
-            mark_woken(to)
+        ok, detail = type_wake(pane, wake_note(frm, to, entry), cli, still=lambda: needed(to)[0] > 0, lane=to,
+                               landed=lambda: mark_woken(to))
         if ok is None:  # the pane is busy: never type into it now; a detached waker retries, then leaves a notice
             note_deferred(to, detail)
             if spawn_waker(to):
@@ -2058,17 +2057,22 @@ INFLIGHT_MAX = 30  # seconds an unseen paste blocks another paste when its lane 
 SUBMIT_WAIT = 3.0  # seconds after Enter for the box to empty before our text is cleared (issue #150)
 
 
-def type_wake(pane, note, cli=None, still=None, lane=None):
+def type_wake(pane, note, cli=None, still=None, lane=None, landed=None):
     """Type `note` + Enter only into an empty, quiet prompt. Returns (True|False, detail), or (None, why) if busy.
     cli: the lane's CLI when known; "claude" (or an unknown CLI on a `❯` prompt row) gets a bracketed paste.
     still: for a wake pointer, a callable that says whether the lane still has unread lines; it is asked under the
     pane lock before the paste and again before Enter, and False means no pointer (detail starts "skipped").
     lane: the lane whose pointer this is; a paste that never shows holds the pane until that lane reads its inbox
-    (issue #618), so a busy box gets one pointer, not one per retry."""
+    (issue #618), so a busy box gets one pointer, not one per retry.
+    landed: called on success while the pane lock is still held (the caller's mark_woken). Issue #852: marked after
+    the lock dropped, a second sender got the lock, read the lines as still unwoken, pasted its pointer, then saw them
+    woken before Enter and had to clear its own pointer from the box again."""
     with _PaneLock(pane) as got:
         if not got:
             return None, "another wake is typing into %s" % pane
         res = _type_wake_locked(pane, note, cli, still, lane)
+        if res[0] is True and landed is not None:
+            landed()
     if res[0] is True and (cli or "claude") == "claude" and os.environ.get("FLEET_RESUME_DIALOG_AFTER") != "0":
         try:  # issue #784: the message can bring up Claude's resume-size dialog in an old idle session
             import fleet_resume_dialog
@@ -2694,9 +2698,8 @@ def wake_later(to):
                 ok, why = False, not_own_pane(to, entry)  # issue #388
                 if not why:
                     ok, why = type_wake(entry["pane"], wake_note(frm or "?", to, entry), entry.get("cli"),
-                                        still=lambda: needed(to)[0] > 0, lane=to)
+                                        still=lambda: needed(to)[0] > 0, lane=to, landed=lambda: mark_woken(to))
                 if ok:
-                    mark_woken(to)
                     if why.startswith("skipped"):
                         log("wake-later %s: %s" % (to, why))
                         return "nothing to wake"

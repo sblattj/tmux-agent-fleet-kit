@@ -72,14 +72,18 @@ class Base(unittest.TestCase):
         self.busy = False
         self.own = None
 
-        def fake_type_wake(pane, note, cli=None, still=None, lane=None):
+        def fake_type_wake(pane, note, cli=None, still=None, lane=None, landed=None):
             if still is not None:
                 self.stills.append(still())
                 if not self.stills[-1]:
+                    if landed is not None:
+                        landed()
                     return True, "skipped (nothing unread)"
             if self.busy:
                 return None, "input busy"
             self.typed.append((pane, note, cli))
+            if landed is not None:  # issue #852: the real one calls it under the pane lock on success
+                landed()
             return True, "typed"
 
         self.patch("type_wake", fake_type_wake)
