@@ -5959,7 +5959,8 @@ def _outside_tmux():
         import fleet_desk_adopt as adoption
         pane_rows, table = adoption.snapshot()
         mine = adoption.own_cli(table, pane_rows)
-        return " --pid %d" % mine[1] if mine and not mine[0] else ""
+        return " --pid %d" % mine[1] if mine and not mine[0] \
+            and not adoption.tmux_above(mine[1], table) else ""
     except Exception:  # the refusal stands without the hint
         return ""
 

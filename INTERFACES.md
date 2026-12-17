@@ -2280,14 +2280,17 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   prints `WARN <DESK> desk runs in pane %N (pid P, cli), which the roster does not register: ...` per such desk (stderr under
   `--json`); `fleet doctor install` lists it as kind `desk-pane`, verdict `blocks`. `lib/fleet_desk_adopt.py warn|check DESK [--json]`.
   Taking over a dead desk (#895): a row whose pid is recorded is replaced only when that desk is proven dead. Process: the pid
-  is in no process list, or is a zombie, and no other CLI process holds the row's session id or runs under the desk's name.
+  is in no process list, or is a zombie, and no other process resumes the row's session id,
+  is recorded with it by Claude Code, runs under the desk's name or was launched with its `FLEET_NAME` or role.
   Pane: not on the fleet's tmux server, or its process ended, or the adopted session runs in it; and no process runs the desk's
   launch script. Anything else is refused: `<DESK> is not proven dead: <why>. Nothing was adopted`. That covers a pid or pane id
-  something else holds, a row with no pid, a session alive outside tmux, and tmux or ps not answering. A live registered desk is
+  something else holds, a row with no pid, a session alive outside tmux, a session record that can't be read, and tmux or ps not
+  answering. A second live row of the role (one with no pid counts by its pane) and a session another roster row names are refused. A live registered desk is
   refused with `registered already`, also for `--pane`. One lock (`.desk-adopt.lock`) runs takeovers one at a time, and the row is
   written only if it is still the one the proof read. A DECIDE takeover first voids every send card and unused approval in the
-  outbox (draft numbers are never reused); if that fails, nothing is adopted. `$FLEET_STATE/desk-adoptions.jsonl` (mode 600) gets
-  one line per takeover and per refusal: `at, event: adopted|refused, desk, caller {by, why, env, pid}, old {pid, pane,
+  outbox (draft numbers are never reused); if that fails, nothing is adopted. When the
+  roster write itself fails, the cards are void all the same and a `not-adopted` line follows the `adopted` one. `$FLEET_STATE/desk-adoptions.jsonl` (mode 600) gets
+  one line per takeover and per refusal: `at, event: adopted|not-adopted|refused, desk, caller {by, why, env, pid}, old {pid, pane,
   session_id, mode, ...}, new {pane, pid, ...}`, plus `proof {process, pane, session}` or `reason`.
 - Idempotent: a desk whose roster pane is live is left alone (`<NAME> already live (pane %N)`); when all seven are live
   nothing changes (no launch, rename or tag). A dead right desk is relaunched split right of the live left one; a dead
