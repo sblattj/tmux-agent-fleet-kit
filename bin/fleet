@@ -291,7 +291,13 @@ set -euo pipefail
 SKIPVAR=CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS
 KIRO_GOAL_ACTOR="While this goal workflow runs you are this lane's only actor: start every iteration with peer_inbox and act on what it holds. When all that is left is an answer from someone else (DECIDE, AUTH or ROUTE), run fleet-goal wait on your goal file, then end the iteration at once with send_message to the parent, severity error, text starting GOAL WAIT, so the loop starts no new round; never spend iterations waiting, and never call goal(complete) for a wait."
 COST_TAG_SED='s/(^|,)fleet\.cost_tag=[^,]*//g; s/^,//'  # issue #143: drop fleet.cost_tag=... from an OTEL list
-STRIP="CLAUDE_CODE_CHILD_SESSION CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_AGENT CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_JOB_DIR CLAUDE_PID CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_EXECPATH DISABLE_AUTO_COMPACT DISABLE_COMPACT CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT"
+STRIP="CLAUDE_CODE_CHILD_SESSION CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_AGENT CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_JOB_DIR CLAUDE_PID CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_EXECPATH DISABLE_AUTO_COMPACT DISABLE_COMPACT CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT CLAUDE_CODE_OAUTH_TOKEN"
+# issue #875: a static credential pins a lane to one account and overrides the keychain account Claude Code would use
+# (the one an account switch moves). CLAUDE_CODE_OAUTH_TOKEN is in STRIP for every lane; the two API-key twins are
+# dropped from claude lanes only (CLAUDE_CRED_STRIP), since another CLI may read ANTHROPIC_API_KEY as its own key.
+# --env still wins over both. SERVER_CRED_STRIP is also cleared from the fleet tmux server's env at each launch.
+CLAUDE_CRED_STRIP="ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN"
+SERVER_CRED_STRIP="CLAUDE_CODE_OAUTH_TOKEN"
 # issue #370: CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT (read from the process env only) removes the two-minute
 # auto-block of the dangerous-rm / parse approval dialog, so an unattended lane would wait on it forever. Lanes
 # drop it even when the human exports it for their own sessions: the dialog then blocks itself and the lane goes on.
@@ -678,11 +684,13 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
   esac
   if [ "$resume" = 0 ]; then prompt=$text; else prompt=$resume_text; fi
   extra="$extra FLEET_TRANSPORT=acp"
+  # issue #875: an ACP host takes the launching shell's env, so its config's unset drops the static credentials too
+  local credj; credj=$(printf '%s\n' $SERVER_CRED_STRIP $([ "$cli" != claude ] || printf '%s ' $CLAUDE_CRED_STRIP) | jq -R . | jq -sc .)
   # issue #498: the prompt goes in as JSON on stdin. Not jq -Rs: it breaks a multi-byte character at a buffer's edge
   acpcfg=$(printf '%s' "$prompt" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8", "replace")))' \
     | jq --argjson argv "$argv" --arg cwd "$dir" --argjson mcp "$mcp" --argjson cfg "$acfg" --arg mode "$amode" \
     --arg sid "$([ "$resume" = 1 ] && printf '%s' "$sid")" --arg cli "$cli" --arg name "$name" \
-    --arg role "$role" --argjson meta "$meta" --argjson req "$req" '. as $prompt | {name:$name, cli:$cli, role:$role, meta:$meta, argv:$argv, cwd:$cwd, mcpServers:$mcp, config:$cfg, requireConfig:$req, mode:(if $mode=="" then null else $mode end),
+    --arg role "$role" --argjson meta "$meta" --argjson req "$req" --argjson unset "$credj" '. as $prompt | {name:$name, cli:$cli, role:$role, meta:$meta, argv:$argv, cwd:$cwd, mcpServers:$mcp, config:$cfg, requireConfig:$req, unset:$unset, mode:(if $mode=="" then null else $mode end),
       sessionId:(if $sid=="" then null else $sid end), loadMethod:"session/load", prompt:(if $prompt=="" then null else $prompt end)}')
   [ "$cli" != kiro ] || acp_kiro_config
   if [ "$cli" = codex ]; then acp_codex_config; fi
@@ -918,6 +926,21 @@ proof_acp() { # name: issue #299, the ACP twin of env_check and the claude/kiro 
   out=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_check.py" check "$name" 2>&1) \
     || die "ACP danger proof failed for $name:${out#FAIL "$name":} (see $STATE/acp/$name.status.json, $name.perm.jsonl and $name.host.log); stop the lane and fix"
   flog "$name acp danger proof ok: ${out#OK "$name" }"
+}
+
+server_cred_clear() { # issue #875: drop SERVER_CRED_STRIP from the fleet tmux server's global and session env, so
+  # panes the kit does not start (a split the human opens, a hand-run tmux) stop inheriting a pinned account too. Runs
+  # on a real tmux launch only, after the server is up; never prints a value. A var the server does not hold is a no-op.
+  local k
+  for k in $SERVER_CRED_STRIP; do
+    if tm show-environment -g "$k" 2>/dev/null | grep -q "^$k="; then
+      tm set-environment -gu "$k" 2>/dev/null && flog "fleet tmux server: removed $k from the global env (issue #875)"
+    fi
+    if tm show-environment -t "=$SESSION" "$k" 2>/dev/null | grep -q "^$k="; then
+      tm set-environment -t "=$SESSION" -u "$k" 2>/dev/null && flog "fleet tmux server: removed $k from session $SESSION's env (issue #875)"
+    fi
+  done
+  return 0
 }
 
 launch_config_env() { # key: resolve the environment of the selected transport and wrapper
@@ -1619,6 +1642,7 @@ cmd_launch() {
   fi
   # Each lane gets its own goal file path, so strip an inherited value before applying the lane environment.
   local strip="$STRIP FLEET_GOAL_FILE FLEET_LIFECYCLE_LOCK FLEET_MOVE_STAGE FLEET_MOVE_RESUME"
+  [ "$cli" != claude ] || strip="$strip $CLAUDE_CRED_STRIP"  # issue #875
   for k in ${FLEET_STRIP_EXTRA:-}; do
     valid_env_name "$k" || die "FLEET_STRIP_EXTRA: not an env var name: $k"
     strip="$strip $k"
@@ -2017,7 +2041,8 @@ export GH_BROWSER=$q_bg"
   # human has changed in their shell files since then never reached a lane. Ask the shell (lib/fleet_login_env.py: a
   # bounded, clean-env `$SHELL -l -i` child) for the allowlist (FLEET_LOGIN_ENV, default CDP_BROWSER_APP) and
   # export what it sets here, before the --env lines, so an --env still wins. When the server holds another value, say
-  # so with the fix for the panes the kit does not start. The kit never changes the server's env itself. A shell that
+  # so with the fix for the panes the kit does not start. The kit never changes the server's env for these (it only
+  # clears a static credential, server_cred_clear, issue #875). A shell that
   # does not answer leaves the lane on the server's value, with a warning.
   if [ "$transport" = tmux ]; then
     [ -n "$login_found" ] || login_found=$(python3 "$ROOT/lib/fleet_login_env.py" probe) || true
@@ -2256,6 +2281,7 @@ EOF
     tm_new_pane new-session -d -s "$SESSION" -n home -c "$dir" \
       || die "could not create tmux session $SESSION: ${TMERR:-no error text}"
   fi
+  server_cred_clear
   status_label_apply || true  # saved or env label (issue #44); no label means no tmux option call
   passthrough_apply  # allow-passthrough on, server-wide, unless FLEET_DESK_PASSTHROUGH is set to anything but 1
   local pane t0ms=0 goal_offset=0 logat

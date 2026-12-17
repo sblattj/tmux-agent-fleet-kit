@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A lane no longer inherits a static Claude credential from the fleet tmux server or the launching shell (fixes #875). Before, `CLAUDE_CODE_OAUTH_TOKEN` exported by the shell that started the server sat in the server's global env and reached every lane, desk and reopen, pinning them all to that token's account over the keychain account Claude Code would use (the one an account switch moves). The window script's `unset` line now drops `CLAUDE_CODE_OAUTH_TOKEN` for every lane and `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` for claude lanes (another CLI may read the API key as its own); ACP lanes drop them through the host config's `unset`. Each real tmux launch also clears `CLAUDE_CODE_OAUTH_TOKEN` from the server's global and fleet-session env (never on `--dry-run`, logged by name only), so panes the kit does not start stop inheriting it. `--env` still wins. `fleet doctor install` has a new `cred-env` item: blocks when the server env holds the token or a live lane's process env holds one of them, naming the variable and never its value; a lane whose env the OS will not show is a hint. New `test/test_launch_cred_strip.sh` (red on v1.0.31: the lane got the token).
+
 ## v1.0.31 (2026-12-16)
 
 ### Changed
