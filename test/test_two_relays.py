@@ -10,9 +10,11 @@ A, holds a name, token, endpoint or label of relay B, and the other way round.
 
 Run: env -u FLEET_ROLE python3 -m unittest test/test_two_relays.py
 """
+import contextlib
 import hashlib
 import http.client
 import http.server
+import io
 import json
 import os
 import re
@@ -202,7 +204,7 @@ class TwoRelays(BoundedCase):
 class TestIsolation(TwoRelays):
     def test_messages_and_acks_stay_on_their_own_relay(self):
         texts = {f: self.say(self.hub, "ROUTE", to) for f, to in (
-            (self.alpha, "ROUTE@alpha"), (self.bravo, "ROUTE@bravo"), (self.twin_a, "ROUTE@twin:default"),
+            (self.alpha, "ROUTE@alpha:default"), (self.bravo, "ROUTE@bravo"), (self.twin_a, "ROUTE@twin:default"),
             (self.twin_b, "ROUTE@twin:" + LABEL))}
         for f, text in texts.items():
             self.assertTrue(wait_for(lambda: self.got(f, "ROUTE", text)), "%s never got its message" % f.name)
@@ -213,12 +215,12 @@ class TestIsolation(TwoRelays):
                     self.assertEqual(self.got(g, "ROUTE", text), [], "another fleet got it")
         self.assertTrue(wait_for(lambda: len(self.hub.acks("ROUTE")) == 4), self.hub.acks("ROUTE"))
         acks = " ".join(m["text"] for m in self.hub.acks("ROUTE"))
-        for name in ("alpha", "bravo:" + LABEL, "twin:default", "twin:" + LABEL):
+        for name in ("alpha:default", "bravo:" + LABEL, "twin:default", "twin:" + LABEL):
             self.assertIn("ROUTE@%s: " % name, acks)
         # and back: the hub sees which twin it was, and can answer that address as it stands
         back = {f: self.say(f, "ROUTE", "ROUTE@hub") for f in (self.alpha, self.twin_a)}
         back[self.bravo] = self.say(self.bravo, "ROUTE", "ROUTE@annex")
-        for f, frm in ((self.bravo, "ROUTE@bravo:" + LABEL), (self.alpha, "ROUTE@alpha"),
+        for f, frm in ((self.bravo, "ROUTE@bravo:" + LABEL), (self.alpha, "ROUTE@alpha:default"),
                        (self.twin_a, "ROUTE@twin:default")):
             self.assertTrue(wait_for(lambda: self.got(self.hub, "ROUTE", back[f])))
             self.assertEqual(self.got(self.hub, "ROUTE", back[f])[0]["from"], frm)
@@ -494,6 +496,90 @@ class TestLocalParts(unittest.TestCase):
             with self.relay.on_relay(LABEL), self.assertRaises(self.relay.RelayError):
                 self.relay.load_config()
             self.relay.load_config()  # the first one is untouched by the second one's mistake
+
+    def test_the_same_endpoint_or_folder_written_another_way_is_still_shared(self):
+        same = self.relay.same_endpoint
+        for a, b in (("https://r.example", "https://R.example:443/"), ("http://127.0.0.1", "HTTP://127.0.0.1:80"),
+                     ("https://r.example/x", "https://r.example:443/x/")):
+            self.assertTrue(same(a, b), (a, b))
+        for a, b in (("https://r.example", "https://r.example:8443"), ("https://r.example/x", "https://r.example/y"),
+                     ("https://r.example", None), (None, None), ("https://r.example:bad", "https://r.example:bad")):
+            self.assertFalse(same(a, b), (a, b))
+        for label, name, folder in (("", "hub", "Drop"), (LABEL, "annex", "drop")):
+            path = self.write(label, name, {})
+            with open(path) as f:
+                doc = json.load(f)
+            doc["self"]["files_dir"] = os.path.join(self.state, folder)
+            with open(path, "w") as f:
+                json.dump(doc, f)
+        with self.relay.on_relay(LABEL), self.assertRaisesRegex(self.relay.RelayError, "folder"):
+            self.relay.load_config()
+
+    def test_of_two_further_relays_that_clash_only_the_later_one_stops(self):
+        self.write("zeta", "other", {}, endpoint="http://127.0.0.1:10")  # the endpoint of LABEL
+        for label in ("", LABEL):
+            with self.relay.on_relay(label):
+                self.relay.load_config()
+        with self.relay.on_relay("zeta"), self.assertRaisesRegex(self.relay.RelayError, "endpoint"):
+            self.relay.load_config()
+
+    def test_a_broken_further_relay_holds_up_nothing_on_the_first(self):
+        import fleet_relay_agent as agent
+        with open(self.second) as f:
+            good = json.load(f)
+        for where, key, bad in (("peers", "twin", dict(good["peers"]["twin"], allow=["bad lane"])),
+                                ("self", "previous_names", 5), ("relay", "endpoint", ["x"]), ("peers", "twin", 7)):
+            doc = json.loads(json.dumps(good))
+            doc[where][key] = bad
+            with open(self.second, "w") as f:
+                json.dump(doc, f)
+            with self.subTest("%s.%s" % (where, key)):
+                self.assertEqual(self.relay.sender_ref("alpha"), "alpha:default")
+                self.assertEqual(self.relay.typed_ref("alpha:default"), "alpha")
+                self.relay.all_peers()
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    for verb in ("status", "check", "type"):
+                        agent.main([verb])
+                self.assertIn("fleet hub ", out.getvalue())  # the first relay's status, whatever the other one's says
+
+    def test_a_refused_rename_tells_the_peer_nothing_about_this_box(self):
+        with open(self.second) as f:
+            doc = json.load(f)
+        doc["relay"]["endpoint"] = "http://127.0.0.1:9"  # clashes with the first relay after this agent started
+        with self.relay.on_relay(LABEL):
+            cfg = self.relay.load_config()
+            with open(self.second, "w") as f:
+                json.dump(doc, f)
+            with self.assertRaises(self.relay.RelayError) as why:
+                self.relay.load_config()
+            self.assertIn("default", str(why.exception))  # what must not be sent
+            acks = []
+            with mock.patch.object(self.relay, "_ack", lambda cfg, to, wid, status, detail: acks.append((status, detail))):
+                got = self.relay._on_rename_notice(cfg, "twin", "twin", "w1", {"old": "twin", "new": "twain"}, None)
+        self.assertEqual((got["status"], acks[0][0], len(acks)), ("refused", "refused", 1))
+        self.assertIn("send the notice again later", acks[0][1])
+        self.assertNotRegex(acks[0][1], r"default|hub|%s|127\.0\.0\.1|/" % re.escape(LABEL))
+
+    def test_a_fleet_in_the_calendar_settings_is_never_guessed(self):
+        import fleet_inbox
+        self.write(LABEL, "annex", {"twin": self.twins[1], "bravo": self.relay.keygen()[1]})
+        path = os.path.join(self.state, "inbox.toml")
+
+        def read(primary, fleets):
+            with open(path, "w") as f:
+                f.write("[calendar_forward]\nprimary = %s\ningest_fleets = %s\n" % (json.dumps(primary), json.dumps(fleets)))
+            t = fleet_inbox.forward_config(path)
+            return t["primary"], t["ingest_fleets"]
+        self.assertEqual(read("hub", ["twin:default", "alpha", "twin:" + LABEL]), ("hub", ["twin", "alpha", "twin:" + LABEL]))
+        self.assertEqual(read("twin:default", []), ("twin", []))
+        self.assertEqual(read("elsewhere", []), ("elsewhere", []))  # no relay has it: as before
+        for primary, fleets, want in (("hub", ["twin"], "write twin:default or twin:" + LABEL), ("twin", [], "twin:default"),
+                                      ("annex", [], "write annex:" + LABEL), ("hub", ["bravo"], "write bravo:" + LABEL)):
+            with self.assertRaisesRegex(fleet_inbox.ConfigError, want):
+                read(primary, fleets)
+        shutil.rmtree(os.path.join(self.state, "relays"))
+        self.assertEqual(read("twin", ["alpha"]), ("twin", ["alpha"]))  # one relay: a bare name is all there is
 
     def test_routed_items_leave_only_through_their_own_relays_agent(self):
         import fleet_account_routing as routing

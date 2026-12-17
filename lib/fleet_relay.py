@@ -37,6 +37,7 @@ import secrets
 import stat
 import sys
 import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -73,6 +74,10 @@ RECV_POSITION = re.compile(rb"[0-9]{20}")
 
 class RelayError(ValueError):
     """relay.json, a key file or a token file is missing or wrong."""
+
+
+class RelayConfigError(RelayError):
+    """relay.json can't be used. The text can name local paths and another relay, so it never goes to a peer."""
 
 
 class RelayReceiveError(Exception):
@@ -377,8 +382,19 @@ def _check_type(value, where):
 
 
 def load_config(path=None):
-    """Parse and check relay.json. Returns a dict; raises RelayError. Reads no key or token (relay_key, relay_token)."""
-    path = path or config_path()
+    """Parse and check relay.json. Returns a dict; raises RelayConfigError, whatever is wrong with the file. Reads no key
+    or token (relay_key, relay_token)."""
+    try:
+        return _load_config(path or config_path())
+    except RelayConfigError:
+        raise
+    except ValueError as e:
+        raise RelayConfigError(str(e)) from e
+    except (TypeError, AttributeError, KeyError) as e:
+        raise RelayConfigError("relay config %s has a value of the wrong type (%s)" % (path or config_path(), e)) from e
+
+
+def _load_config(path):
     try:
         with open(path) as f:
             doc = json.load(f)
@@ -482,14 +498,31 @@ def _same_secret(a, b):
         return False  # the one that can't be read is refused where it is used
 
 
+def same_endpoint(a, b):
+    """The same relay URL, whatever its case, a slash at the end or the scheme's own port."""
+    def key(url):
+        u = urllib.parse.urlsplit(url.strip().lower())
+        return u.scheme, (u.hostname or "").rstrip("."), u.port or {"http": 80, "https": 443}.get(u.scheme), u.path.rstrip("/")
+    try:
+        return key(a) == key(b)
+    except (AttributeError, TypeError, ValueError):  # not a URL: refused where it is used
+        return False
+
+
+def _folder(path):
+    """A folder as compared with another one: lower case too, since most Macs take Drop and drop for one folder."""
+    return os.path.realpath(path).lower()
+
+
 def _check_apart(me, relay, files_dir):
     """Refuse a further relay that shares something with another one (#888): the token (it would be sent to both), the
     key (both could tell it is one fleet), the endpoint (two agents on one mailbox), or the folder its files land in
-    (the same fleet name on both would share it). Only the further relay stops; the others keep working."""
-    here, mine = relay_label(), os.path.realpath(drop_root(files_dir))
+    (the same fleet name on both would share it). Of two that clash only the later one in relays() stops, so a mistake
+    in one never stops both."""
+    here, mine = relay_label(), _folder(drop_root(files_dir))
     for label in relays():
         if label == here:
-            continue
+            break
         with on_relay(label):
             try:
                 with open(config_path()) as f:
@@ -500,15 +533,13 @@ def _check_apart(me, relay, files_dir):
             their_me = doc.get("self") if isinstance(doc.get("self"), dict) else {}
             their_relay = doc.get("relay") if isinstance(doc.get("relay"), dict) else {}
             theirs = their_me.get("files_dir")
-            other = os.path.realpath(drop_root(theirs if isinstance(theirs, str) else None))
+            other = _folder(drop_root(theirs if isinstance(theirs, str) else None))
         if _same_secret(relay.get("token_file"), their_relay.get("token_file")):
             raise RelayError("relay.json relay.token_file is also relay %s's; each relay needs its own token"
                              % shown(label))
         if _same_secret(me.get("key_file"), their_me.get("key_file")):
             raise RelayError("relay.json self.key_file is also relay %s's; each relay needs its own key" % shown(label))
-        ends = [e.rstrip("/").lower() if isinstance(e, str) else None
-                for e in (relay.get("endpoint"), their_relay.get("endpoint"))]
-        if ends[0] and ends[0] == ends[1]:
+        if same_endpoint(relay.get("endpoint"), their_relay.get("endpoint")):
             raise RelayError("relay.json relay.endpoint is also relay %s's: that is one relay, not two" % shown(label))
         if os.path.commonpath([mine, other]) in (mine, other):
             raise RelayError("relay.json self.files_dir %s is also where relay %s puts its files; give each relay its "
@@ -651,14 +682,32 @@ def all_peers():
 
 
 def sender_ref(fleet):
-    """How a message from peer `fleet` on the current relay names its sender here: plain on the first relay, unless
-    another relay has the same name, so a reply to exactly that address always reaches the fleet that wrote."""
-    if relay_label():
-        return ref(fleet)
-    if len(relays()) > 1:
-        hits, broken = peers_called(fleet)
-        if broken or hits != [""]:
-            return "%s:%s" % (fleet, DEFAULT_RELAY)
+    """How a message from peer `fleet` on the current relay names its sender here. With more than one relay it always
+    names the relay, so a reply to exactly that address reaches the fleet that wrote, whatever peers come and go."""
+    return exact(ref(fleet)) if len(relays()) > 1 else ref(fleet)
+
+
+def config_ref(value):
+    """The stored ref of a fleet named in a config file: FLEET:RELAY, or a bare FLEET, which is the first relay's.
+    ValueError for a bare name that a further relay knows too (a peer there, or this fleet's own name there): which one
+    was meant is never guessed (#888)."""
+    fleet, label = split_ref(value)
+    if ":" in value:
+        return ref(fleet, label)
+    known = {}
+    for at in relays() if len(relays()) > 1 else []:
+        with on_relay(at):
+            try:
+                cfg = load_config()
+            except RelayError:
+                continue  # it stops its own relay only; a bare name is still the first relay's
+        if fleet == cfg["self"]["name"]:
+            known[at] = "self"
+        elif resolve_peer(cfg, fleet) in cfg["peers"]:
+            known[at] = "peer"
+    if any(known) and set(known.values()) != {"self"} or any(known) and "" not in known:
+        raise ValueError("%s is a name on relay %s; write %s" % (
+            fleet, " and ".join(shown(x) for x in known), " or ".join("%s:%s" % (fleet, shown(x)) for x in known)))
     return fleet
 
 
@@ -1605,9 +1654,12 @@ def _on_rename_notice(cfg, owner, sealed_as, wid, inner, key):
         return _refuse_rename(cfg, owner, wid, "the rename notice names another public key")
     try:
         detail = rename_peer(old, new, until=until, via="rename notice %s" % wid)
+        cfg2 = dict(load_config(), **{k: v for k, v in cfg.items() if k.startswith("_")})
+    except RelayConfigError as e:  # its text can name local paths and another relay: for this box only (#888)
+        log("relay: relay.json can't be used for rename notice %s: %s" % (wid, e))
+        return _refuse_rename(cfg, owner, wid, "its relay settings can't be read right now; send the notice again later")
     except RelayError as e:
         return _refuse_rename(cfg, owner, wid, str(e))
-    cfg2 = dict(load_config(), **{k: v for k, v in cfg.items() if k.startswith("_")})
     with _Lock("peer-%s" % new):
         _ack(cfg2, new, wid, "delivered", detail)
     replayed = _replay_held_rename(cfg2, new, key)

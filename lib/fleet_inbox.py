@@ -276,6 +276,15 @@ def forward_config(path, require_primary=True):
         if k in t and (isinstance(t[k], bool) or not isinstance(t[k], int) or not lo <= t[k] <= hi):
             raise ConfigError("%s: [calendar_forward] %s must be a whole number from %d to %d" % (path, k, lo, hi))
     out.update(t)
+    if t.get("primary") or fl:
+        import fleet_relay  # here, not at the top: only a table that names a fleet needs it
+        for k, names in (("primary", [t["primary"]] if t.get("primary") else []), ("ingest_fleets", fl)):
+            try:
+                refs = [fleet_relay.config_ref(f) for f in names]
+            except ValueError as e:  # one name on two relays is two fleets (#888)
+                raise ConfigError("%s: [calendar_forward] %s: %s" % (path, k, e)) from e
+            if refs:
+                out[k] = refs[0] if k == "primary" else refs
     out["blocklist"] = [w.strip() for w in bl]
     if require_primary and out["enabled"] and not out["primary"]:
         raise ConfigError("%s: [calendar_forward] enabled = true needs primary = \"<primary fleet>\"" % path)

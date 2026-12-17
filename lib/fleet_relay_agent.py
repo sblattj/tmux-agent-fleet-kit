@@ -923,10 +923,10 @@ def _other_configs():
 def _refuse_same_relay(endpoint):
     """Two labels for one relay would be two agents reading one mailbox, so the endpoint must be new."""
     core = _core()
-    want = check_endpoint(endpoint).lower()
+    want = check_endpoint(endpoint)
     for label, doc in _other_configs():
         theirs = (doc.get("relay") or {}).get("endpoint") if isinstance(doc.get("relay"), dict) else None
-        if isinstance(theirs, str) and theirs.rstrip("/").lower() == want.rstrip("/"):
+        if core.same_endpoint(theirs, want):
             raise AgentError("this fleet is already on that relay (its label here is %s); nothing was written"
                              % core.shown(label))
 
@@ -1959,7 +1959,7 @@ def _look(verb, argv, labels):
                 _on(label, _core().main, [verb] + argv)
             else:
                 _on(label, COMMANDS[verb], argv)
-        except AgentError as e:
+        except Exception as e:  # whatever is wrong with one relay, the others are still shown
             sys.stderr.write("FAIL relay %s: %s\n" % (_core().shown(label), e))
             code = 1
     return code
