@@ -51,6 +51,7 @@ import math
 import re
 import os
 import platform
+import runpy
 import shutil
 import signal
 import subprocess
@@ -474,6 +475,37 @@ def run_one(unit, outdir, timeout, base_env):
     return label, status, rc, secs, log, tests
 
 
+def load_cap(jobs, cores, load):
+    return max(1, min(jobs, cores - math.ceil(load)))
+
+
+def admit_parallel(jobs):
+    """#867: share the gate's pool across worktrees, including named and --set runs."""
+    slot = os.path.join(ROOT, "bin", "fleet-test-slot")
+    if not os.path.isfile(slot):  # standalone runner copies in fixtures
+        return jobs
+    api = runpy.run_path(slot)
+    _, record = api["inherited_slot"](api["state_dir"](), api["default_holder"]())
+    wrapper = os.environ.pop("FLEET_RUN_ALL_WRAPPER", "")
+    if record is None:
+        if wrapper == str(os.getppid()):
+            sys.exit("run_all: could not verify the slot just acquired")
+        # Keep the slot owner outside the runner so even the signal path's
+        # os._exit releases admission. Recheck load only after the wait.
+        os.environ["FLEET_RUN_ALL_WRAPPER"] = str(os.getpid())
+        os.execv(sys.executable, [sys.executable, slot, "run", "--note", "parallel run_all", "--",
+                                  sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+    jobs = min(jobs, record["jobs"])
+    share = os.environ.get("FLEET_TEST_SLOT_JOBS", "")
+    if share.isdigit() and int(share) > 0:
+        jobs = min(jobs, int(share))
+    try:
+        load = os.getloadavg()[0]
+    except (AttributeError, OSError):
+        return jobs
+    return load_cap(jobs, os.cpu_count() or 1, load)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Run the kit's test files in parallel.")
     ap.add_argument("-j", type=int, default=min(os.cpu_count() or 4, 16))
@@ -504,6 +536,10 @@ def main():
     if a.list:
         print("\n".join(names))
         return 0
+    # Partition with the requested width so load changes cannot move files
+    # between parts or change the membership reported by --list.
+    if __name__ == "__main__" and jobs > 1:
+        jobs = admit_parallel(jobs)
     outdir = a.o or tempfile.mkdtemp(prefix="tafk-tests.")
     os.makedirs(outdir, exist_ok=True)
     commit = commit_id()

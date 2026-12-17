@@ -321,11 +321,13 @@ def inherited_slot(d, holder):
     return None, None
 
 
-def take_slot(a, pid):
+def take_slot(a, pid, cancelled=None):
     d = state_dir()
     n = slot_count(a.slots)
 
     def attempt():
+        if cancelled:
+            return True, (None, None)
         k, x = try_take(d, n, a.holder, pid, a.ttl, a.note)
         return k is not None, (k, x)
 
@@ -426,7 +428,9 @@ def cmd_run(a):
             print(f"test-slot: SLOT {k} holder={x.get('holder')} jobs={env['FLEET_TEST_SLOT_JOBS']} (inherited)",
                   flush=True)
         elif not a.no_slot:
-            ok, n, k, x = take_slot(a, me)
+            ok, n, k, x = take_slot(a, me, seen)
+            if k is None and seen:
+                return 128 + seen[0]
             if not ok:
                 print(f"test-slot run: BUSY: all {n} slots held after {int(a.wait)}s", flush=True)
                 return 3
