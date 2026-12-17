@@ -220,8 +220,8 @@
 #                                 only the lane's own: an inherited FLEET_COST_TAG or fleet.cost_tag is dropped, never doubled
 #   --cache-ttl 5m|1h|auto        Claude's prompt-cache TTL for the main conversation, CLAUDE_CODE_PROMPT_CACHE_TTL in the lane's
 #                                 settings env and launch env (else the goal file's cacheTtl, else roles.toml [cache]); auto
-#                                 exports nothing, but with CLAUDE_CODE_USE_BEDROCK set picks 1h for a desk, 5m for a
-#                                 worker (Q849). Kept for a reopen. Other CLIs have no such knob: a note, nothing set (#850)
+#                                 exports nothing, but with CLAUDE_CODE_USE_BEDROCK set exports 1h for a desk (a worker
+#                                 stays on Claude's 5m, Q849). Kept for a reopen. Other CLIs have no such knob: a note, nothing set (#850)
 #   --dir D                       working dir (default $FLEET_DIR, else $PWD)
 #   --split right|left|above|below --of NAME
 #                                 open as a pane on that side of NAME's pane instead of a new window
@@ -1609,21 +1609,25 @@ cmd_launch() {
     [ -z "$cachettl" ] || cachettlsrc=flag
   fi
   # Q849: with CLAUDE_CODE_USE_BEDROCK set (the launcher's env or a --env line), auto picks 1h for a desk and 5m for a
-  # worker (lib/fleet_roles.py auto_pick); cacheeff is what the lane exports, cachettl stays what launch.json records,
-  # so a reopen after Bedrock is gone picks again instead of pinning the old pick.
+  # worker (lib/fleet_roles.py auto_pick). Only a 1h pick is exported: 5m is Claude's own Bedrock default, so a worker
+  # exports nothing and a user's promptCacheTtl still applies. cacheeff is what the lane exports, cachettl stays what
+  # launch.json records, so a reopen after Bedrock is gone picks again instead of pinning the old pick.
   local ctl cenvs=() ce
   for ce in ${envs[@]+"${envs[@]}"}; do
     case $ce in CLAUDE_CODE_USE_BEDROCK=*|FORCE_PROMPT_CACHING_5M=*|ENABLE_PROMPT_CACHING_1H=*) cenvs+=("$ce") ;; esac
   done
   if [ -z "$cachettl" ]; then
-    ctl=$(env ${cenvs[@]+"${cenvs[@]}"} python3 "$ROOT/lib/fleet_roles.py" get cache "$role" --cli "$cli" ${gpath:+--goal "$gpath"} --source 2>/dev/null || true)
-    cachettl=${ctl%%$'\t'*}; cachettlsrc=${ctl#*$'\t'}
+    ctl=$(env ${cenvs[@]+"${cenvs[@]}"} python3 "$ROOT/lib/fleet_roles.py" get cache "$role" ${gpath:+--goal "$gpath"} --source 2>/dev/null || true)
+    cachettl=${ctl%%$'\t'*}; ctl=${ctl#*$'\t'}; cachettlsrc=${ctl%%$'\t'*}
     case $cachettl in 5m|1h|auto) ;; *) cachettl=auto; cachettlsrc=kit ;; esac
+    # auto's pick is for Claude only: another CLI keeps auto (nothing set, no note)
+    if [ "$cachettlsrc" = auto ] && [ "$cli" != claude ]; then cachettl=auto; cachettlsrc=kit; fi
   fi
   local cacheeff=$cachettl
+  if [ "$cachettlsrc" = auto ] && [ "$cachettl" = 5m ]; then cacheeff=auto; fi
   if [ "$cachettl" = auto ] && [ "$cli" = claude ]; then  # a --cache-ttl auto, or a reopen's recorded auto
     ctl=$(env ${cenvs[@]+"${cenvs[@]}"} python3 "$ROOT/lib/fleet_roles.py" get cache "$role" --cli claude --ttl auto --source 2>/dev/null || true)
-    case ${ctl%%$'\t'*} in 5m|1h) cacheeff=${ctl%%$'\t'*} ;; esac
+    case ${ctl%%$'\t'*} in 1h) cacheeff=1h ;; esac
   fi
   if [ "$cli" != claude ] && [ "$cachettl" != auto ]; then
     echo "fleet: note: --cli $cli has no prompt-cache TTL setting, so the $cachettl cache TTL ($cachettlsrc) is not applied (#850)" >&2

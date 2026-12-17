@@ -2422,7 +2422,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   a non-Claude CLI with a non-auto value reads source `unsupported`. Q849: with `CLAUDE_CODE_USE_BEDROCK` set (the
   caller's env; the launcher adds a `--env CLAUDE_CODE_USE_BEDROCK=`, `FORCE_PROMPT_CACHING_5M=` or
   `ENABLE_PROMPT_CACHING_1H=` line) an `auto` from any source on a Claude lane resolves to `1h` for a desk role and
-  `5m` for a worker, source `auto`, and `--why` prints the reason (`FORCE_PROMPT_CACHING_5M` picks `5m`; a worker with
+  `5m` for a worker, source `auto`, and `--source` (or `--why`) adds the reason as a third column; the launcher
+  exports only a `1h` pick (5m is Claude's own Bedrock default, so a worker exports nothing) (`FORCE_PROMPT_CACHING_5M` picks `5m`; a worker with
   `ENABLE_PROMPT_CACHING_1H` stays `auto`). `--ttl 5m|1h|auto` starts from that value (source `flag`) instead of the
   goal and file: the launcher's `--cache-ttl auto` and a reopen's recorded `auto` go through it. launch.json `cacheTtl`
   keeps the flag value (`auto`), never the pick. `fleet launch --cache-ttl 5m|1h|auto` beats it and

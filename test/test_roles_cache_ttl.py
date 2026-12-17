@@ -285,7 +285,7 @@ class TestLaunch(Base):
         self.write_roles('[cache]\nworker = "1h"\n')
         rc, out, _ = self.dry("CTX", "prompt", "hi", cli="codex")
         self.assertEqual(rc, 0, out)
-        self.assertIn("no prompt-cache TTL setting", out)
+        self.assertIn("no prompt-cache TTL setting, so the 1h cache TTL (file)", out)
         self.assertIsNone(self.exported(out))
         self.assertNotIn(VAR + "=", out)
 
@@ -312,6 +312,10 @@ class TestBedrockAuto(Base):
     BR = {"CLAUDE_CODE_USE_BEDROCK": "1"}
 
     def get(self, role, *more, **extra):
+        """(value, source): the first two columns; get3 keeps the reason column."""
+        return self.get3(role, *more, **extra)[:2]
+
+    def get3(self, role, *more, **extra):
         r = self.roles("get", "cache", role, "--source", *more, **extra)
         self.assertEqual(r.returncode, 0, r.stderr)
         return tuple(r.stdout.rstrip("\n").split("\t"))
@@ -320,12 +324,13 @@ class TestBedrockAuto(Base):
         for desk in ("auth", "route", "decide", "outbox", "inbox"):
             self.assertEqual(self.get(desk, **self.BR), ("1h", "auto"), desk)
         self.assertEqual(self.get("worker", **self.BR), ("5m", "auto"))
-        v, src, why = self.get("auth", "--why", **self.BR)
+        v, src, why = self.get3("auth", **self.BR)  # --source alone says why for an auto pick
         self.assertIn("CLAUDE_CODE_USE_BEDROCK", why)
         self.assertIn("desk", why)
-        v, src, why = self.get("worker", "--why", **self.BR)
+        v, src, why = self.get3("worker", "--why", **self.BR)
         self.assertIn("CLAUDE_CODE_USE_BEDROCK", why)
         self.assertIn("worker", why)
+        self.assertEqual(self.get3("auth"), ("auto", "kit"))  # no pick: two columns, as before
 
     def test_controls(self):
         self.assertEqual(self.get("auth"), ("auto", "kit"))  # no Bedrock: unchanged, nothing exported
@@ -349,13 +354,30 @@ class TestBedrockAuto(Base):
         self.assertTrue([l for l in out.splitlines() if l.startswith("cache auto:") and "1h" in l
                          and "CLAUDE_CODE_USE_BEDROCK" in l], out)
 
-    def test_desk_launch_exports_1h_worker_5m(self):
+    def test_desk_launch_exports_1h_worker_nothing(self):
         rc, out, senv = self.dry("--role", "auth", "CTBAUTH", "prompt", "hi", **self.BR)
         self.assertEqual(rc, 0, out)
         self.assertEqual((self.exported(out), senv.get(VAR)), ("1h", "1h"))
-        rc, out, senv = self.dry("CTBW", "prompt", "hi", **self.BR)
+        rc, out, senv = self.dry("--role", "decide", "CTBDEC", "desk", "hi", **self.BR)  # the fleet desks up path
         self.assertEqual(rc, 0, out)
-        self.assertEqual((self.exported(out), senv.get(VAR)), ("5m", "5m"))
+        self.assertEqual((self.exported(out), senv.get(VAR)), ("1h", "1h"))
+        rc, out, senv = self.dry("CTBW", "prompt", "hi", **self.BR)  # 5m is Claude's own Bedrock default
+        self.assertEqual(rc, 0, out)
+        self.assertIsNone(self.exported(out))
+        self.assertNotIn(VAR, senv)
+
+    def test_reopen_recorded_auto_picks_again(self):
+        ld = os.path.join(self.state, "launch")
+        os.makedirs(ld, exist_ok=True)
+        with open(os.path.join(ld, "CTBR.launch.json"), "w") as f:
+            json.dump({"name": "CTBR", "cli": "claude", "mode": "prompt", "role": "auth", "dir": self.td,
+                       "env": {}, "cacheTtl": "auto"}, f)
+        rc, out, senv = self.dry("--role", "auth", "CTBR", "resume", "11111111-2222-3333-4444-555555555555", **self.BR)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(senv.get(VAR), "1h")
+        rc, out, senv = self.dry("--role", "auth", "CTBR", "resume", "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(VAR, senv)  # Bedrock gone: the record kept auto, not the old pick
 
     def test_bedrock_from_the_env_flag_and_auto_flag(self):
         rc, out, senv = self.dry("--role", "auth", "--env", "CLAUDE_CODE_USE_BEDROCK=1", "CTBAUTH", "prompt", "hi")
@@ -372,9 +394,11 @@ class TestBedrockAuto(Base):
         self.write_roles('[cache]\nauth = "5m"\n')
         rc, out, senv = self.dry("--role", "auth", "CTBAUTH", "prompt", "hi", **self.BR)
         self.assertEqual(senv.get(VAR), "5m")
+        os.remove(self.rfile)  # back to auto: the file's own 5m would rightly print the codex note
         rc, out, _ = self.dry("--role", "auth", "CTBX", "prompt", "hi", cli="codex", **self.BR)
         self.assertEqual(rc, 0, out)
         self.assertNotIn(VAR + "=", out)  # auto's pick is Claude-only: no note, nothing exported
+        self.assertNotIn("no prompt-cache TTL setting", out)
 
     def test_cache_secs_by_role(self):
         import fleet_roles

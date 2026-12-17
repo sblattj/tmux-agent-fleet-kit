@@ -179,7 +179,8 @@ EFFORT_CLIS = ("claude", "codex", "kiro", "agy")
 # FORCE_PROMPT_CACHING_5M beats them all). "auto" (the kit default) exports nothing, so Claude picks: 1h for the main
 # conversation on a subscription within its plan usage, 5m on an API key, Bedrock, Vertex or Foundry (or past the
 # plan's limit). Q849: with CLAUDE_CODE_USE_BEDROCK set, auto picks for Claude instead (auto_pick): 1h for a standing
-# desk, which wakes every 5-60 min, so the 1h write cost pays back on the next wake, and 5m for a worker, exported.
+# desk, which wakes every 5-60 min, so the 1h write cost pays back on the next wake, exported, and 5m for a worker,
+# which is Claude's own Bedrock default, so the launcher exports nothing for it (a user's promptCacheTtl still applies).
 # desks and worker are the defaults, a desk's own key beats desks; a lane's --cache-ttl or its goal
 # file's cacheTtl beats the file. Only Claude has the knob; other CLIs get a note and nothing exported.
 CACHE_TTLS = ("5m", "1h", "auto")
@@ -1400,7 +1401,8 @@ def main(argv):
             return 2
         val = "" if v is None else (" ".join(v) if isinstance(v, list) else
                                     json.dumps(v, sort_keys=True) if isinstance(v, dict) else str(v))
-        cols = [val] + ([src] if source else []) + ([reason] if why else [])
+        # Q849: an auto pick says why under --source alone too (the launcher reads only the first two columns)
+        cols = [val] + ([src] if source else []) + ([reason] if why or (source and src == "auto") else [])
         print("\t".join(cols))
         return 0
     sys.stderr.write("fleet roles: unknown verb %s (path|show|get|check)\n" % verb)
