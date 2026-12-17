@@ -87,8 +87,9 @@ trap 'trap "" TERM INT HUP; exit 1' TERM INT HUP  # a kill (the gate runner's ti
 fail() { say "FAIL: $*"; exit 1; }
 GUEST=$(cat "$HERE/release_gate_linux_guest.sh") || GUEST=
 guest() { orb -m "$MACHINE" -u root bash -c "$GUEST" guest "$@"; }  # COMMAND ARGS, as root inside the machine
-# waited CMD...: run a long guest step so that a signal to the leg alone is acted on at once, not when the step ends
-waited() { "$@" <&0 & wait "$!"; }
+# waited OUT CMD...: run a long guest step, output appended to OUT, so that a signal to the leg alone is acted on at
+# once, not when the step ends. Never redirect a call of it: the exit trap would print its lines there too.
+waited() { local out=$1; shift; "$@" <&0 >> "$out" 2>&1 & wait "$!"; }
 # stop_run: end everything the leg started in the machine and remove its run dir (TAFK_GATE_KEEP_RUN=1 keeps the dir).
 # The client gets its own session (macOS has no setsid command), so no signal to the leg's group reaches it, not even
 # the gate's KILL: past 20 s (the gate allows 30) the leg stops waiting, and the client goes on.
@@ -170,7 +171,7 @@ esac
 
 # 2. provision as root inside the machine (never sudo on the Mac)
 say "provisioning (node $NODE_VERSION, bun $BUN_VERSION, playwright chromium $PLAYWRIGHT_VERSION)"
-waited guest enter "$RUN" bash -s -- "$NODE_VERSION" "$BUN_VERSION" "$PLAYWRIGHT_VERSION" < "$HERE/release_gate_linux_provision.sh" >> "$LOG" 2>&1 \
+waited "$LOG" guest enter "$RUN" bash -s -- "$NODE_VERSION" "$BUN_VERSION" "$PLAYWRIGHT_VERSION" < "$HERE/release_gate_linux_provision.sh" \
   || fail "provisioning failed (see $LOG)"
 
 # one run per machine: a live run has processes in its cgroup and its run dir, and holds ~/tafk-gate/lock (the inner run takes
@@ -213,9 +214,9 @@ say "uploaded $(wc -c < "$TMP/up.tar" | tr -d ' ') bytes into ~/$RUNREL"
 # 4. the suite, under env -i so no Mac variable (BROWSER, TERM_PROGRAM, ...) leaks in
 if [ -n "$TESTS" ]; then say "running the subset: $TESTS"; else say "running $PARTS part(s) at -j $JOBS, $CONC at a time"; fi
 # shellcheck disable=SC2086  # TESTS is a space-separated list of test file names
-waited guest enter "$RUN" setpriv --reuid "$GUSER" --regid "$GGROUP" --init-groups \
+waited "$TMP/inner.out" guest enter "$RUN" setpriv --reuid "$GUSER" --regid "$GGROUP" --init-groups \
   env -i HOME="$GHOME" USER="$GUSER" LOGNAME="$GUSER" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=dumb \
-  bash -c 'cd "$HOME" && bash "$HOME/$1/inner.sh" "$@"; rc=$?; sleep 1; exit $rc' _ "$RUNREL" "$SHA" "$PARTS" "$JOBS" "$CONC" "$TIMEOUT" $TESTS < /dev/null > "$TMP/inner.out" 2>&1
+  bash -c 'cd "$HOME" && bash "$HOME/$1/inner.sh" "$@"; rc=$?; sleep 1; exit $rc' _ "$RUNREL" "$SHA" "$PARTS" "$JOBS" "$CONC" "$TIMEOUT" $TESTS < /dev/null
 inner_rc=$?
 cat "$TMP/inner.out" >> "$LOG"
 outsha=$(grep '^OUT_SHA ' "$TMP/inner.out" | tail -n 1 | cut -d' ' -f2)

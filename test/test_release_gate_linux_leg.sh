@@ -243,6 +243,18 @@ run_leg FAKE_STOP_RC=1 -- "$SHA" "$T/logs-stuck"
 check "stuck cleanup: FAIL even with a green suite, names the busy machine" \
   '[ "$RC" -eq 1 ] && fail_line "$SHA" && grep -q "^leg: STILL BUSY: machine tafk-gate-ubuntu2604 may still run run-" <<< "$OUT"'
 
+# 17b. #874: the same for a run stopped by a signal: the line must reach the leg's own output, which the gate reads
+FAKE_ORB_DIR="$T/box-stuck-term"; export FAKE_ORB_DIR; mkdir -p "$FAKE_ORB_DIR/home"
+set -m
+PATH="$T/fakebin:$CLEAN" TAFK_GATE_REPO="$REPO" FAKE_INNER_SLEEP=30 FAKE_STOP_RC=1 bash "$LEG" "$SHA" "$T/logs-stuck-term" > "$T/stuck.out" 2>&1 &
+pid=$!
+set +m
+for _ in $(seq 1 600); do grep -q '^inner ' "$FAKE_ORB_DIR/calls.log" 2>/dev/null && break; sleep 0.1; done
+kill -TERM -- "-$pid"; wait "$pid"; RC=$?
+OUT=$(cat "$T/stuck.out"); LAST=$(grep -v '^$' "$T/stuck.out" | tail -n 1); CALLS=$(cat "$FAKE_ORB_DIR/calls.log")
+check "stuck cleanup after a TERM: FAIL line last, names the busy machine" \
+  '[ "$RC" -eq 1 ] && fail_line "$SHA" && grep -q "^leg: STILL BUSY: machine tafk-gate-ubuntu2604" <<< "$OUT"'
+
 # 18. #874: the guest helper itself, in the session fallback, which needs no root (Linux only: it runs in the machine,
 # and macOS has no setsid command). The cgroup way needs root: the opt-in real run below covers it.
 if [ "$(uname -s)" = Linux ]; then
@@ -256,6 +268,7 @@ if [ "$(uname -s)" = Linux ]; then
   setsid -f bash -c 'echo $$ > "$0"; exec sleep 300' "$T/g.other"
   bash "$G" enter run-g1 bash -c 'echo $$ > "$0.lead"
     bash -c '"'"'echo $$ > "$0.in"; setsid bash -c "trap : TERM; echo \$\$ > $0.out; while :; do sleep 1; done" & wait'"'"' "$0" & wait' "$T/g" &
+  disown
   for _ in $(seq 1 100); do [ -s "$T/g.in" ] && [ -s "$T/g.out" ] && [ -s "$T/g.other" ] && break; sleep 0.1; done
   check "guest, no cgroup: both children run, and live names the run" 'up "$T/g.in" && up "$T/g.out" && [ "$(bash "$G" live "$T/gbase")" = run-g1 ]'
   kill -KILL "$(cat "$T/g.lead")"
