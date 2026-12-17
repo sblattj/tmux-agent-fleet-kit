@@ -178,8 +178,71 @@ def call_on(call):
     return CALL_DESK.get(str(call.get("id") or "")[:1], "?")
 
 
-def lane_row(r, entry, root, extra, tabled=None):
-    """One lane's row. tabled: its tabled item's text, if any (a tabled lane shows tabl, never WAIT). A lane with no
+class CallStore:
+    """decisions.jsonl read once per build, read-only: which desk calls are open, and whose they are (#887). A goal
+    file's openCalls only say what the lane wrote there, so a wait is the human's only when the store agrees."""
+
+    def __init__(self, root):
+        self.rows, self.damaged, self.why, self.asked = [], 0, None, False
+        path = root / "decisions.jsonl"
+        self.missing = not os.path.lexists(path)
+        try:
+            self.rows, bad = mesh._with_decisions(lambda rows, damaged: (rows, damaged), write=False,
+                                                  with_damage=True, path=path, repair=False)
+            self.damaged = len(bad)
+        except Exception as e:
+            self.why = type(e).__name__
+        self.by_id = {}
+        for row in self.rows:
+            for cid in row.get("aliases") or []:
+                self.by_id[cid] = row
+        self.by_id.update((row["id"], row) for row in self.rows)  # an id wins over another call's alias
+
+    def open_ids(self):
+        """The open calls' ids, None when the store can't say."""
+        if self.why or (self.missing and self.asked):
+            return None
+        return [lane_view.clean(r["id"]) for r in self.rows if str(r.get("status") or "open").lower() in lane_view.OPEN]
+
+    def state(self):
+        """What the views say about the store: open ids, why they are unknown, rows that could not be read."""
+        return {"open": self.open_ids(), "damaged": self.damaged,
+                "why": self.why or ("no decisions.jsonl" if self.missing and self.asked else None)}
+
+    def call(self, name, c):
+        """One open call of lane name's goal file as {id, question, on, human, note}. human: it is open in the store
+        and the lane asked or joined it. note: why an id that looks like a desk call is not one to answer."""
+        out = {"id": lane_view.clean(c.get("id")), "question": lane_view.clean(c.get("question")), "on": call_on(c),
+               "human": False, "note": None}
+        if not re.fullmatch(r"Q[0-9]+", out["id"]):
+            return out
+        self.asked = True
+        row = self.by_id.get(out["id"])
+        if self.why or self.missing:
+            out["note"] = "unchecked"
+        elif row is None:
+            out["note"] = "not on the desk"
+        elif name not in mesh.decision_askers(row) and name not in mesh.current_askers(row):
+            out["note"] = "not its call"
+        elif str(row.get("status") or "open").lower() not in lane_view.OPEN:
+            out["note"] = lane_view.clean(row.get("status"))
+        if out["on"] != "DECIDE":  # the lane says who it waits on, and it is not the human
+            return out
+        if out["note"] is None:
+            out.update(human=True, id=lane_view.clean(row["id"]),
+                       question=lane_view.clean(row.get("question")) or out["question"])
+        else:
+            out["on"] = "DECIDE?" if out["note"] == "unchecked" else "?"
+        return out
+
+
+def call_text(c):
+    """"Q12 which color?", and "Q12 (answered) which color?" for an id that is no open desk call of the lane."""
+    return " ".join(x for x in (c["id"], "(%s)" % c["note"] if c.get("note") else "", c["question"]) if x)
+
+
+def lane_row(r, entry, root, extra, tabled=None, store=None):
+    """One lane's row. store: the build's CallStore. tabled: its tabled item's text, if any (a tabled lane shows tabl, never WAIT). A lane with no
     live process (stopped or parked) has no projection: its rest is null (Q731)."""
     name, cli = r["name"], r.get("cli") or "claude"
     try:
@@ -190,6 +253,7 @@ def lane_row(r, entry, root, extra, tabled=None):
         phases, calls = goal_facts(entry.get("goalFile"))
     except lane_view.RECORD_ERRORS:
         phases, calls = None, []
+    store = store or CallStore(root)
     x = extra.get(name) if isinstance(extra.get(name), dict) else {}
     est = r.get("estimate") or {}
     rest, basis = _out(est.get("tokens")), est.get("basis")
@@ -238,8 +302,7 @@ def lane_row(r, entry, root, extra, tabled=None):
                                 "rest": rest_kinds, "low": kinds(x.get("projected_low")),
                                 "high": kinds(x.get("projected_high"))},
         "basisSentence": sentence, "band": band,
-        "calls": [{"id": lane_view.clean(c.get("id")), "question": lane_view.clean(c.get("question")),
-                   "on": call_on(c)} for c in calls],
+        "calls": [store.call(name, c) for c in calls],
         "outByHour": series(r.get("outByHour"), LANE_HOURS),
     }
 
@@ -259,7 +322,7 @@ def when_text(at):
     return time.strftime(fmt, time.localtime(t))
 
 
-def tabled_items(root):
+def tabled_items(root, store=None):
     """owner -> what it waits for, for each tabled item (fleet table work, and calls tabled on DECIDE): "tabled until
     18:00" for a time, "tabled until call-answered Q12" for an event. Read-only: the table files and the decisions as
     they are (no repair), so a frame never writes state."""
@@ -273,12 +336,8 @@ def tabled_items(root):
             item = burn._json(str(root / "table" / f))
             if isinstance(item, dict) and item.get("state") == "tabled":
                 found.append(item)
-    try:
-        rows = mesh.decisions(repair=False)
-    except Exception:
-        rows = []
-    for row in rows:
-        if isinstance(row, dict) and row.get("status") == "tabled" and isinstance(row.get("table"), dict):
+    for row in (store or CallStore(root)).rows:
+        if row.get("status") == "tabled" and isinstance(row.get("table"), dict):
             found.append(row["table"])
     out = {}
     for item in found:
@@ -324,13 +383,15 @@ def parked_wait_age(root, name, extra, calls, now=None):
     return max(0, round(now - min(ats))) if ats else None
 
 
-def pinned_rows(root, roster, extra, live, tabled=None, dead=None):
+def pinned_rows(root, roster, extra, live, tabled=None, dead=None, store=None):
     """(pinned, waits). pinned: every LIVE lane whose goal waits on someone (a valid goal-wait marker, as lane-view
     reads it), then every parked or stopped lane whose wait is PIN_PARKED_AFTER old, marked parked, so a hold nobody
     answered (#713) is not left calm: the pane draws those first under the parked count, with their age, never above
     an active lane (#886). waits: a parked or stopped lane's younger wait, and every tabled lane that is not live
-    (Q731); they show below those. A tabled lane never pins: it shows as tabled with its until time. dead: name -> burn state of the lanes in fleet burn's report that are not live (a parked lane with
-    no use in 24h is not in it: park)."""
+    (Q731); they show below those. A tabled lane never pins: it shows as tabled with its until time. dead: name ->
+    burn state of the lanes in fleet burn's report that are not live (a parked lane with no use in 24h is not in it:
+    park). store: the build's CallStore, which says which of a row's calls wait on the human (#887)."""
+    store = store or CallStore(root)
     out, waits, tabled, dead = [], [], tabled or {}, dead or {}
     try:
         names = sorted(f[:-5] for f in os.listdir(root / "goal-wait") if f.endswith(".json"))
@@ -359,9 +420,9 @@ def pinned_rows(root, roster, extra, live, tabled=None, dead=None):
         # lane-view writes the reason as "ID question, ID question" for the marker's calls
         calls = [c for c in calls if c.get("id") and re.search(r"(?:^|, )%s(?: |,|$)" % re.escape(str(c["id"])), wait)]
         aged = wait_age(extra.get(name)) if state == "live" else parked_wait_age(root, name, extra, calls)
-        row = {"name": name, "parked": state != "live", "reason": wait, "ageSecs": aged,
-               "calls": [{"id": lane_view.clean(c.get("id")), "question": lane_view.clean(c.get("question")),
-                          "on": call_on(c)} for c in calls]}
+        calls = [store.call(name, c) for c in calls]
+        row = {"name": name, "parked": state != "live", "reason": ", ".join(map(call_text, calls)) or wait,
+               "ageSecs": aged, "calls": calls}
         if state == "live":
             out.append(row)
         elif aged is not None and aged >= PIN_PARKED_AFTER:
@@ -369,27 +430,19 @@ def pinned_rows(root, roster, extra, live, tabled=None, dead=None):
         else:
             waits.append(dict(row, state=state, tabled=False, **known))
     # live lanes first (#886), then the human's calls (DECIDE, AUTH), ROUTE's, the rest; the longest wait first
-    rank = {"DECIDE": 0, "AUTH": 0, "ROUTE": 1}
+    rank = {"DECIDE": 0, "DECIDE?": 0, "AUTH": 0, "ROUTE": 1}
     out.sort(key=lambda p: (p["parked"], min([rank.get(c["on"], 2) for c in p["calls"]] or [3]),
                             -(p["ageSecs"] if p["ageSecs"] is not None else -1), p["name"]))
     return out, waits
 
 
-def decide_open():
-    try:
-        rows = mesh.decisions(repair=False)
-    except Exception:
-        return None
-    return sum(1 for d in rows if isinstance(d, dict) and str(d.get("status", "open")).lower() in lane_view.OPEN)
-
-
-def desk_row(r):
+def desk_row(r, store):
     name = r["name"]
     doing = lane_view.DESK_TASKS.get(name, r.get("role") or "")
     if name == "DECIDE":
-        n = decide_open()
-        if n is not None:
-            doing = "%d call%s open" % (n, "" if n == 1 else "s")
+        ids = store.open_ids()
+        if ids is not None:
+            doing = "%d call%s open" % (len(ids), "" if len(ids) == 1 else "s")
     if r.get("retired"):
         doing = "retired desk"  # issue #658: its work moved in 1.0; shown only while it still used tokens
     return {"name": name, "state": STATE.get(r.get("state"), "?"), "h1Out": _out(r.get("h1")),
@@ -438,12 +491,13 @@ def build(now):
     d = burn.report(now, hours=FLEET_HOURS)
     extra, extra_why = load_extra(now, str(root), d)
     roster = {n: e for n, e in mesh.load_roster().items() if isinstance(e, dict)}
-    tabled = tabled_items(root)
-    row = lambda r: lane_row(r, roster.get(r["name"], {}), root, extra, tabled.get(r["name"]))  # noqa: E731
+    store = CallStore(root)
+    tabled = tabled_items(root, store)
+    row = lambda r: lane_row(r, roster.get(r["name"], {}), root, extra, tabled.get(r["name"]), store)  # noqa: E731
     rows = [row(r) for r in d["lanes"] if r["state"] not in DEAD]
     parked = [r for r in d["lanes"] if r["state"] in DEAD]
     pinned, waits = pinned_rows(root, roster, extra, {x["name"] for x in rows}, tabled,
-                                {r["name"]: r["state"] for r in parked})
+                                {r["name"]: r["state"] for r in parked}, store)
     waiting = {w["name"] for w in waits} | {x["name"] for x in pinned if x["parked"]}  # #713: pinned ones too
     rows.sort(key=lambda x: (x["h1Out"] is None, -(x["h1Out"] or 0), x["name"]))
     fx = extra.get("_fleet") if isinstance(extra.get("_fleet"), dict) else {}
@@ -475,7 +529,8 @@ def build(now):
                    "h24Out": sum(_out(r["h24"]) or 0 for r in parked),
                    "h24CacheRead": sum((r["h24"] or {}).get("cacheRead", 0) for r in parked),
                    "lanes": [row(r) for r in parked], "waits": waits},
-        "desks": [desk_row(r) for r in d["desks"]],
+        "desks": [desk_row(r, store) for r in d["desks"]],
+        "callStore": store.state(),
         "fleet": {
             "h1": t["h1"], "h24": t["h24"],
             "soFarOut": fleet_so_far, "soFarLowerBound": so_far_low if fleet_so_far is not None else False,
@@ -1129,7 +1184,7 @@ def detail_lines(m, sel, width, g):
         part[0] = "waits"
         if calls:
             for i, c in enumerate(calls):
-                for ln in wrap("  waits" if i == 0 else "", "%s %s (%s)" % (c["id"], c["question"], c["on"]),
+                for ln in wrap("  waits" if i == 0 else "", "%s (%s)" % (call_text(c), c["on"]),
                                width, g):
                     line(ln, spans=[(8, 8 + len(c["id"]), "wait")] if ln.strip().startswith(c["id"]) else ())
         else:

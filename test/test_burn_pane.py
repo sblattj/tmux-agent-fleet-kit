@@ -81,6 +81,12 @@ class Base(unittest.TestCase):
              "openCalls": list(calls)}
         return self.put(os.path.join(self.goals, name + ".json"), json.dumps(g))
 
+    def desk(self, *calls):
+        """Rows of decisions.jsonl: (id, asker, question[, status])."""
+        self.put(os.path.join(self.state, "decisions.jsonl"), "".join(json.dumps(
+            {"id": c[0], "from": c[1], "question": c[2], "status": c[3] if len(c) > 3 else "open",
+             "at": iso(NOW - 7200), "options": [], "laneCall": True}) + "\n" for c in calls))
+
     def wait_marker(self, name, path, ids):
         self.put(os.path.join(self.state, "goal-wait", name + ".json"),
                  json.dumps({"lane": name, "goal": path, "goalMtime": os.path.getmtime(path), "calls": ids}))
@@ -137,6 +143,7 @@ class Base(unittest.TestCase):
                              {"id": "Q21", "question": "answered already", "status": "answered"}])
         self.lane("parked-waiter", "s8", status="parked", goalFile=g)
         self.wait_marker("parked-waiter", g, ["Q20"])
+        self.desk(("Q12", "pr-review-118", "approve or needs work?"), ("Q20", "parked-waiter", "ship it now?"))
         # a parked lane with use in the last 24 hours
         self.lane("old-done", "s7", status="parked", goalState="achieved")
         self.usage("s7", (20000, 9000, 40000))
@@ -241,7 +248,7 @@ class Text(Base):
     def test_parked_desks_and_fleet(self):
         self.assertIn("2 parked lanes, 1 still waiting (shown), 1 hidden\n  24h 9k out  40k c.read\n", self.out)  # #710
         self.assertRegex(self.line("ROUTE "), r"ROUTE\s+idle\s+12k\s+12k Route work")
-        self.assertIn("0 calls open", self.line("DECIDE "))
+        self.assertIn("2 calls open", self.line("DECIDE "))
         # out 1h: 24k + 2k + 400 + 6k + 12k (ROUTE) + 10k (DECIDE) = 54.4k; 24h adds 37k+31k+87.6k+12k+9k
         # so far is new data (fleet_burn_extra): ? without the module, a figure with it; the in-process tests pin it
         self.assertRegex(self.out, r"FLEET  1h 54k out  24h 231k out  so far (\?|\S+ \(lower bound\))\n")
@@ -277,10 +284,11 @@ class Json(Base):
         self.assertEqual(r["cache-bench"]["h1Out"], 0)
         self.assertEqual([p["name"] for p in d["pinned"]], ["pr-review-118", "release-prep"])
         self.assertEqual([p["parked"] for p in d["pinned"]], [False, False])
-        self.assertEqual(d["pinned"][0]["calls"], [{"id": "Q12", "question": "approve or needs work?", "on": "DECIDE"}])
+        self.assertEqual(d["pinned"][0]["calls"], [{"id": "Q12", "question": "approve or needs work?", "on": "DECIDE",
+                                                    "human": True, "note": None}])
         w = d["parked"]["waits"]
         self.assertEqual([(x["name"], x["state"], x["tabled"]) for x in w], [("parked-waiter", "park", False)])
-        self.assertEqual(w[0]["calls"], [{"id": "Q20", "question": "ship it now?", "on": "DECIDE"}])
+        self.assertEqual(w[0]["calls"], [{"id": "Q20", "question": "ship it now?", "on": "DECIDE", "human": True, "note": None}])
         self.assertEqual((d["parked"]["count"], d["parked"]["stopped"]), (2, 0))
         self.assertEqual((d["parked"].get("shown"), d["parked"].get("hidden")), (1, 1))  # #710
         self.assertEqual(d["scale"], 160000)

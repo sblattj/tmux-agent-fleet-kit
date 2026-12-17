@@ -41,6 +41,7 @@ class LaneOrder(tb.Base):
         self.waiter("zz-pr-80h", "b2", "Q3", "approve the PR?", 80 * 3600, "parked")
         self.waiter("zz-hold-12h", "b3", "R2", "TEST SLOT GO", 12 * 3600, "parked")
         self.waiter("aa-young-1h", "b4", "R3", "PUBLISH GO", 3600, "parked")
+        self.desk(("Q7", "demo-asks", "which color?"), ("Q3", "zz-pr-80h", "approve the PR?"))
         self.lane("ROUTE", "d1", role="route")
         self.usage("d1", (1000, 12000, 30000))
 
@@ -250,7 +251,7 @@ class LaneOrder(tb.Base):
         lines = self.frame(rows=50)
         got = self.names(lines)
         self.assertEqual(got[:3], ["demo-busy", "demo-calm", "demo-asks"])  # WORKING, then WAITING ON YOU
-        self.assertEqual(set(got[3:]), {"zz-pr-80h", "zz-hold-331h", "zz-hold-12h"})
+        self.assertEqual(got[3:], ["zz-pr-80h"])  # the holds wait on ROUTE, not on the human (#887)
         import fleet_info_glance as gl
         self.assertEqual([i.split(":", 1)[1] for i in gl.glance_items(self.m)], got)
 

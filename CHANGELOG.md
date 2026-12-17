@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- The info pane's WAITING ON YOU shows only what waits on you (fixes #887). It listed every lane in GOAL WAIT with an open call in its goal file, so an answered call, a hold on ROUTE, a wait on a peer or a lane's own `Q1` all looked like yours.
+  - A lane shows there only for a call that is open in `decisions.jsonl` and that the lane asked or joined, in the desk's words, parked lanes included from the first minute. The count and the keys use the same rows. Open calls with no row are counted on a line below.
+  - Waits on anyone else are not in simple mode any more: holds on ROUTE, waits on a peer, and sign-in asks (the NEEDS YOU line counts sign-ins). Dev mode lists them all.
+  - If the call store can't be read the view says so and the count is `?`, never an empty list.
+  - Dev mode, the lane detail and `fleet burn-pane` keep those waits and say what they are: `Q5 (answered)`, `Q1 (not its call)`, `Q9 (not on the desk)`. `--json` adds `human` and `note` to each call, and `callStore`.
 - The info pane lists active lanes first and parked ones below them (fixes #886). Since #713 a parked lane whose goal had waited 2 hours was drawn under WAITING ON SOMEONE, the longest wait first, so in dev mode (`d`) old parked lanes filled the top of view 1 and pushed the working ones down.
   - Those rows now lead the parked section instead, still with their state, holder and age. The one-glance view's WAITING ON YOU, a yes's lanes in the tokens view and `fleet burn-pane` follow the same order, and a short burn pane frame folds parked rows before active lanes. `--json` keeps `pinned`, live rows first.
   - The list opens at its top: an untouched selection no longer drags the view down when its lane moves, `g` shows the heading again, and a picked lane stays selected when it starts to wait, across redraws, resizes and kit updates.
