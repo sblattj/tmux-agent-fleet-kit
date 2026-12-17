@@ -169,7 +169,7 @@ def display_rows(warnings, rows=None):
         latest[row["id"]] = row, "%s (%s)" % (row["id"], label)
     for row, label in latest.values():
         warning = "Ignored malformed fields in decision row " + label
-        clean_fields(row, warning, warnings, texts=("status", "from", "question", "source", "overtakenReason"),
+        clean_fields(row, warning, warnings, texts=("status", "from", "question", "source", "overtakenReason", "topic"),
                      lists=("aliases",))
         if row.get("status") != "open":
             continue
@@ -244,9 +244,10 @@ def _options(row):
     return question, opts
 
 
-def call_entry(row, now=None):
+def call_entry(row, now=None, roster=None):
     """One call as a dict: the --json shape, and what the table draws."""
     question, opts = _options(row)
+    topic, topic_from = mesh.call_topic(row, roster)  # issue #859
     info = stale.age_info(dict(row, status=row.get("status") or "open"), now)
     table = row.get("table") or {}
     rec = next((o["letter"] for o in opts if o["rec"]), None)
@@ -258,6 +259,7 @@ def call_entry(row, now=None):
             "refreshedAt": info["refreshedAt"], "refreshedAgo": info["refreshedAgo"], "ttl": info["ttl"],
             "stale": info["stale"], "dueAt": info["dueAt"], "subject": mesh.subject_text(row.get("subject")) or None,
             "policy": row.get("policy") or None,  # issue #552: the PR action policy row that prefilled the rec
+            "topic": topic, "topicFrom": topic_from,
             **({"returnedFromTable": table} if table.get("state") == "returned" else {})}
 
 
@@ -304,7 +306,46 @@ def calls(warnings=None):
     warnings = warnings if warnings is not None else set()
     rows = display_rows(warnings)
     hide = set(closed_on_desk(rows, warnings))
-    return [call_entry(r) for r in open_rows(rows) if r.get("id") not in hide], sorted(hide)
+    roster = _roster()
+    return [call_entry(r, roster=roster) for r in open_rows(rows) if r.get("id") not in hide], sorted(hide)
+
+
+def _roster():
+    """The roster once per listing, for call_topic's lane-repo inference (issue #859). {} when unreadable."""
+    try:
+        roster = mesh.load_roster()
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return roster if isinstance(roster, dict) else {}
+
+
+def same_topic(entries, topic):
+    """Issue #859: the entries whose topic is `topic` (case-insensitive), in their order."""
+    want = mesh.clean_topic(topic).lower()
+    return [e for e in entries if str(e.get("topic") or "").lower() == want]
+
+
+def list_args(cmd, args, by=False):
+    """The flags ll, lc and lr share: --json, --width N, --topic NAME (issue #859), and for lc --by subject|topic.
+    -> (as_json, width, topic, by)."""
+    as_json, width, topic, group_by, i = False, None, None, "subject", 0
+    usage = "%s [--json] [--width N] [--topic NAME]%s" % (cmd, " [--by subject|topic]" if by else "")
+    while i < len(args):
+        if args[i] == "--json":
+            as_json = True
+            i += 1
+        elif args[i] == "--width" and i + 1 < len(args):
+            width = int(args[i + 1])
+            i += 2
+        elif args[i] == "--topic" and i + 1 < len(args):
+            topic = mesh.clean_topic(args[i + 1])
+            i += 2
+        elif by and args[i] == "--by" and i + 1 < len(args) and args[i + 1] in ("subject", "topic"):
+            group_by = args[i + 1]
+            i += 2
+        else:
+            raise ValueError("%s: unknown or empty flag %s; usage: %s" % (cmd, args[i], usage))
+    return as_json, width, topic, group_by
 
 
 def _wrap(text, width, indent="", sub=None):
@@ -338,6 +379,8 @@ def _header(e, width):
     parts.append("by " + str(e["asker"] or "?"))
     if e.get("sourceTag"):
         parts.append(e["sourceTag"])
+    if e.get("topic") and e.get("topicFrom") != "lane":  # a topic taken from the asker only repeats `by`
+        parts.append("topic " + str(e["topic"]))
     return _parts_wrap(parts, width)
 
 
@@ -425,6 +468,12 @@ def lc_posts(row):
     return any(stale.option_irreversible(o, row) for o in options)
 
 
+def lc_topic_key(e):
+    """Issue #859: the group of a call when lc groups by topic: `topic:NAME` (lower case), titled `topic NAME`."""
+    topic = str(e.get("topic") or "unknown")
+    return "topic:" + topic.lower(), "topic " + topic
+
+
 def lc_entry(e, row=None, now=None):
     """One `lc` call (issues #612, #655): id, age, STALE, the question, the rec with its text, plus what the grouped
     view needs: options, pickVersion, asker(s), group, groupTitle, dueAt, dueSoon, posts, unchecked, urgent, cheap."""
@@ -446,23 +495,27 @@ def lc_entry(e, row=None, now=None):
             "dueSoon": bool(not e["stale"] and left is not None and 0 < left <= LC_DUE_SOON),
             "dueIn": stale.short_dur(left) if left is not None and left > 0 else None,
             "posts": posts, "unchecked": unchecked, "urgent": urgent,
+            "topic": e.get("topic"), "topicFrom": e.get("topicFrom"),
             "cheap": bool(e["rec"] and not e["stale"] and not posts and not unchecked and not urgent)}
 
 
-def lc_groups(rows):
+def lc_groups(rows, by="subject"):
     """Issue #655: the lc calls grouped by subject, groups ordered by their oldest call, calls in `ll` order inside.
     A group of one call folds into a last `other` group (its calls keep their own `group` key). Each group:
     {n, id, title, askers, calls, staleCount, cheap, batch, batchExpands}. `batch` answers every cheap call at once:
     `gNa` when all of them share the rec letter a, else `gNr` (each its own rec); null with fewer than two cheap
     calls. `batchExpands` is the same answer as ordinary picks (`1490a 1493b`), what the desk feeds the pick path."""
+    if by == "topic":  # issue #859: one group per topic, a lone call keeps its own (no `other` fold)
+        rows = [dict(r, group=lc_topic_key(r)[0], groupTitle=lc_topic_key(r)[1]) for r in rows]
+    fold = by != "topic"
     by, order = {}, []
     for r in rows:
         if r["group"] not in by:
             by[r["group"]] = []
             order.append(r["group"])
         by[r["group"]].append(r)
-    groups = [(key, by[key][0]["groupTitle"], by[key]) for key in order if len(by[key]) > 1]
-    others = [r for key in order if len(by[key]) == 1 for r in by[key]]
+    groups = [(key, by[key][0]["groupTitle"], by[key]) for key in order if len(by[key]) > 1 or not fold]
+    others = [r for key in order if len(by[key]) == 1 for r in by[key]] if fold else []
     if others:
         groups.append(("other", "other", others))
     out = []
@@ -521,7 +574,7 @@ def _lc_header(g, width):
     return lines + _wrap(by, width, indent="    ")
 
 
-def render_lc(entries, width, hidden=()):
+def render_lc(entries, width, hidden=(), by="subject"):
     """`fleet decisions lc` (issues #612, #655): the `ll` calls one line each, grouped by subject, each group under a
     header with its askers and followed by its batch line."""
     from fleet_decide_queue import columns, plain
@@ -532,7 +585,7 @@ def render_lc(entries, width, hidden=()):
         return "\n".join(_wrap("No open calls." + (" " + tail if tail else ""), width))
     id_w = max(columns(plain(r["id"])) for r in rows)
     age_w = max(columns(r["age"] or "?") for r in rows)
-    groups = lc_groups(rows)
+    groups = lc_groups(rows, by)
     out = []
     for g in groups:
         out += _lc_header(g, width)
@@ -559,16 +612,18 @@ def lc_calls(warnings=None):
     rows = display_rows(warnings)
     hide = set(closed_on_desk(rows, warnings))
     now = stale.utcnow()
-    return [lc_entry(call_entry(r, now), r, now) for r in open_rows(rows) if r.get("id") not in hide], sorted(hide)
+    roster = _roster()
+    return [lc_entry(call_entry(r, now, roster), r, now) for r in open_rows(rows) if r.get("id") not in hide], \
+        sorted(hide)
 
 
-def lc_json(entries=None, hidden=None, warnings=None):
+def lc_json(entries=None, hidden=None, warnings=None, by="subject"):
     """The `lc --json` object (issue #655): {calls, groups, closedOnDesk[, warnings]}, from lc_calls() and
     lc_groups(). `lc --tui` reads it in process each refresh, so the pane and the JSON never drift."""
     warnings = warnings if warnings is not None else set()
     if entries is None:
         entries, hidden = lc_calls(warnings)
-    groups = lc_groups(entries)
+    groups = lc_groups(entries, by)
     result = {"calls": entries, "groups": [{k: g[k] for k in ("id", "title", "askers", "calls", "batch",
                                                               "batchExpands", "staleCount", "cheap")}
                                            for g in groups], "closedOnDesk": hidden or []}
@@ -582,23 +637,16 @@ def main_lc(args):
     if "--tui" in args:  # issue #655: the interactive grouped pane (lib/fleet_lc_tui.py)
         import fleet_lc_tui
         return fleet_lc_tui.main([a for a in args if a != "--tui"])
-    as_json, width, i = False, None, 0
-    while i < len(args):
-        if args[i] == "--json":
-            as_json = True
-            i += 1
-        elif args[i] == "--width" and i + 1 < len(args):
-            width = int(args[i + 1])
-            i += 2
-        else:
-            raise ValueError("lc: unknown or empty flag %s; usage: lc [--json] [--width N] | lc --tui [--width N] [--interval SECS]" % args[i])
+    as_json, width, topic, by = list_args("lc", args, by=True)
     warnings = set()
     entries, hidden = lc_calls(warnings)
+    if topic:
+        entries = same_topic(entries, topic)
     if as_json:
-        print(json.dumps(lc_json(entries, hidden, warnings), indent=1))
+        print(json.dumps(lc_json(entries, hidden, warnings, by), indent=1))
     else:
         width = width or term_width()
-        print(render_lc(entries, width, hidden))
+        print(render_lc(entries, width, hidden, by))
         for warning in sorted(warnings):
             print("\n".join(_wrap(warning, width)))
     return 0
@@ -622,7 +670,8 @@ def lr_entry(e, row=None):
     return {"id": e["id"], "age": e["age"], "stale": e["stale"], "question": e["question"],
             "options": len(e["options"]), "rec": asker, "recText": text(asker) if asker else None,
             "deskRec": desk, "deskRecText": text(desk) if desk else None, "cardRec": card,
-            "policyRow": pol.get("row") if desk else None, "pickVersion": e.get("pickVersion")}
+            "policyRow": pol.get("row") if desk else None, "pickVersion": e.get("pickVersion"),
+            "topic": e.get("topic"), "topicFrom": e.get("topicFrom")}
 
 
 def lr_calls(warnings=None):
@@ -631,7 +680,8 @@ def lr_calls(warnings=None):
     rows = display_rows(warnings)
     hide = set(closed_on_desk(rows, warnings))
     now = stale.utcnow()
-    return [lr_entry(call_entry(r, now), r) for r in open_rows(rows) if r.get("id") not in hide], sorted(hide)
+    roster = _roster()
+    return [lr_entry(call_entry(r, now, roster), r) for r in open_rows(rows) if r.get("id") not in hide], sorted(hide)
 
 
 def _lr_line(r, id_w, age_w, width):
@@ -687,19 +737,12 @@ def render_lr(entries, width, hidden=()):
 
 
 def main_lr(args):
-    """lr [--json] [--width N] (issue #758)"""
-    as_json, width, i = False, None, 0
-    while i < len(args):
-        if args[i] == "--json":
-            as_json = True
-            i += 1
-        elif args[i] == "--width" and i + 1 < len(args):
-            width = int(args[i + 1])
-            i += 2
-        else:
-            raise ValueError("lr: unknown or empty flag %s; usage: lr [--json] [--width N]" % args[i])
+    """lr [--json] [--width N] [--topic NAME] (issues #758, #859)"""
+    as_json, width, topic, _ = list_args("lr", args)
     warnings = set()
     entries, hidden = lr_calls(warnings)
+    if topic:
+        entries = same_topic(entries, topic)
     if as_json:
         result = {"calls": entries, "closedOnDesk": hidden}
         if warnings:
@@ -733,25 +776,18 @@ def term_width():
 
 
 def main(args):
-    """ll [--json] [--width N]"""
+    """ll [--json] [--width N] [--topic NAME] (issue #859)"""
     if len(args) == 3 and args[0] == "--desk-closed":
         reason = desk_closed_reason(*args[1:])
         if reason:
             print(reason)
             return 0
         return 1
-    as_json, width, i = False, None, 0
-    while i < len(args):
-        if args[i] == "--json":
-            as_json = True
-            i += 1
-        elif args[i] == "--width" and i + 1 < len(args):
-            width = int(args[i + 1])
-            i += 2
-        else:
-            raise ValueError("ll: unknown or empty flag %s; usage: ll [--json] [--width N]" % args[i])
+    as_json, width, topic, _ = list_args("ll", args)
     warnings = set()
     entries, hidden = calls(warnings)
+    if topic:
+        entries = same_topic(entries, topic)
     if as_json:
         result = {"calls": entries, "closedOnDesk": hidden}
         if warnings:

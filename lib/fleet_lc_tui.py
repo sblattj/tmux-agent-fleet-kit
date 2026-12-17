@@ -55,15 +55,16 @@ KEYS = [("down", "j  Down", "cursor down a row (in the legend: a line)"),
         ("bottom", "G  End", "the last row"),
         ("dpgdn", "J", "scroll a long detail down"),
         ("dpgup", "K", "scroll a long detail up"),
-        ("answer", "a-z", "answer the selected call with that option (not j k g G q J K: type : first)"),
+        ("answer", "a-z", "answer the selected call with that option (not j k g G q J K Z: type : first)"),
         ("rec", "Space", "answer the selected call with its rec"),
-        ("colon", ":", "then a letter: answer with any option, j k g G q J K included"),
+        ("snooze", "Z", "snooze the selected call for a day (fleet decisions snooze; type : Z for an option Z)"),
+        ("colon", ":", "then a letter: answer with any option, j k g G q J K Z included"),
         ("legend", "?", "this legend; ? or Esc closes it"),
         ("quit", "q  Ctrl-C", "asks quit? y/n; only y ends the pane")]
-MOVE_LETTERS = set("jkgGqJK")
+MOVE_LETTERS = set("jkgGqJKZ")
 TOKENS = {"j": "down", "down": "down", "k": "up", "up": "up", "pgdn": "pgdn", "pgup": "pgup", "g": "top",
           "home": "top", "G": "bottom", "end": "bottom", "?": "legend", "q": "quit", "ctrl-c": "quit", "esc": "close",
-          "backspace": "close", ":": "colon", "J": "dpgdn", "K": "dpgup", " ": "rec",
+          "backspace": "close", ":": "colon", "J": "dpgdn", "K": "dpgup", " ": "rec", "Z": "snooze",
           "enter": "enter", "focus-in": "focus-in", "focus-out": "focus-out"}
 CSI = {"A": "up", "B": "down", "5~": "pgup", "6~": "pgdn", "H": "home", "1~": "home", "7~": "home", "F": "end",
        "4~": "end", "8~": "end", "I": "focus-in", "O": "focus-out"}
@@ -670,6 +671,15 @@ def apply(token, st, m, run=run_fleet):
             st["msg"] = ("type %s in DECIDE: %s" % (g["batch"], b)) if b else "g%d has no batch line" % g["n"]
         elif kind == "c":
             st["msg"] = "a letter answers: fleet " + " ".join(answer_args(x, rec_of(x) or "<letter>"))
+    elif act == "snooze" and m:  # issue #859: one day, through the same CLI verb DECIDE's snooze runs
+        kind, c, _ = find(m, st["sel"]) if st["sel"] else (None, None, None)
+        if kind == "c":
+            rc, out, err = run(["decisions", "snooze", str(c["id"])])
+            st["msg"] = (out.strip().splitlines() or ["%s snoozed" % c["id"]])[-1] if rc == 0 else \
+                "%s not snoozed: %s" % (c["id"], (err.strip().splitlines() or ["exit %d" % rc])[-1])
+            st["reload"] = True
+        else:
+            st["msg"] = "select a call: Z snoozes it for a day"
     elif act == "colon":
         st["prompt"] = "colon"
     elif len(token) == 1 and token.isalpha() and token not in MOVE_LETTERS and m:

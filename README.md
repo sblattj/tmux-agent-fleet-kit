@@ -1561,7 +1561,26 @@ fleet table drop Q12
 
 - `--until` takes a date and time with a timezone. `--event` also accepts `call-answered:Q12`, `goal-done:example-lane`, and `issue-closed:owner/repo#42`. Quote issue refs in the shell. The goal event reads the lane's roster goal file for completed phases and gates and no open calls. The issue event reads GitHub via the existing `gh` account selection.
 - `account-reset:NAME` uses a named reset time recorded by AUTH or the human. It works with any provider that reports a reset time. Record a fresh time for a later reset cycle. A missing, stale, or unreadable reset, goal, call or issue shows `unknown` and stays tabled.
-- A tabled call leaves the open list. DECIDE or the human can table, resume or drop it. On return it opens under its original ID with its options and saved note. Dropping it closes it without an answer. The existing short `fleet decisions snooze` still uses its own timer.
+- A tabled call leaves the open list. DECIDE or the human can table, resume or drop it. On return it opens under its original ID with its options and saved note. Dropping it closes it without an answer.
+
+### Snooze a call, and call topics
+
+Snooze hides a call until a time you pick (default one day) and brings it back on time, through the same table as `fleet table call` (#859). A snooze is not clamped to the call's TTL, so a call snoozed past it comes back STALE.
+
+```sh
+snooze 1189            # in DECIDE's queue input: one day
+snooze 1189 3h         # 45m, 3h, 2d, 17:30, 9am, mon 9am, tomorrow, or an ISO time
+snooze 1189 mon 9am
+snooze topic billing 2d   # every open call in the topic; a call that does not allow snooze is skipped and named
+topic 1189 billing        # set or change a call's topic (- clears it)
+fleet decisions snooze Q1189 [WHEN|MINUTES]    # the same from the human's shell; a bare number is minutes
+fleet decisions snooze --topic billing [WHEN]
+fleet decisions topic Q1189 billing
+fleet decisions lc --topic billing             # ll, lc and lr filter by topic
+fleet decisions lc --by topic                  # lc groups by topic instead of by subject
+```
+
+A snooze of a snoozed call moves its time. The page's button is `Snooze 1d`, the lc pane's key is `Z`. A call's topic is one word (letters, digits, `. _ / # -`): the asker sets it with `decision_open {topic}`, DECIDE or the human sets or changes it, and when it is unset the lists infer it from the subject's repo, then the asker lane's repo, then the asker's name. A topic change never voids a pick the human is typing.
 - Lanes can table, resume and drop their own work. The human and ROUTE can also use `--owner LANE` to assign work to a recipient. The fleet stores the reason, note, next step and file paths in its local state.
 - The background watcher checks tabled items while the fleet is running. It checks overdue entries on restart and writes one inbox message per return. A parked, stopped, held or absent work owner gets the message in `peer_inbox` when it next opens. ROUTE also gets one notice that the work is due and can decide how to route it. Returning an item leaves lane lifecycle and approval decisions with their owners.
 

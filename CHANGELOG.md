@@ -38,6 +38,10 @@
 
 - `fleet show` no longer prints `printf: write error: Broken pipe` when the ps table is big and the caller ignores SIGPIPE (agent CLIs do): the mosh lookup read ps through a pipe that awk closed early; it reads a here-string now (refs #857).
 
+### Added
+
+- Snooze a call until a time the human picks, default one day, and call topics (fixes #859). DECIDE's queue input takes `snooze N`, `snooze N 3h`, `snooze N mon 9am` (also `2d`, `17:30`, `9am`, `tomorrow`, an ISO time), `snooze topic NAME [WHEN]` and `topic N NAME`; the shell has `fleet decisions snooze <id> [WHEN|minutes]`, `snooze --topic NAME [WHEN]` and `topic <id> NAME|-`; the page button is `Snooze 1d` and the lc pane (and the info pane's calls view) has `Z`. A snooze now tables the call through `fleet table call` (reason `Snoozed in DECIDE`) and it returns on time like any table return, never clamped to the TTL; a second snooze moves the time. The old 30-minute UI timer is no longer written. `decision_open` takes `topic`; unset, the topic is inferred from the subject repo, the asker lane's repo, then the asker. `ll`, `lc` and `lr` take `--topic NAME` and give `topic`/`topicFrom` in `--json`; `lc --by topic` groups by topic. A topic change is left out of the pick version and the queue receipt. New `test/test_call_snooze_topic.py`.
+
 ## v1.0.31 (2026-12-16)
 
 ### Added

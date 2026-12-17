@@ -82,8 +82,12 @@ class TableTest(unittest.TestCase):
             "from": "example-lane", "question": "Which example?", "options": options,
         })).strip()
         self.assertIn(cid, self.fleet("decisions", "ll"))
-        self.fleet("decisions", "snooze", cid, "30")
+        self.fleet("decisions", "snooze", cid, "30")  # issue #859: a snooze tables the call until its time
         self.assertEqual(json.loads(self.fleet("decisions", "state", "--json"))["snoozed"], 1)
+        self.assertEqual(self.items()[0]["reason"], "Snoozed in DECIDE")
+        self.fleet("table", "resume", cid)
+        resumed = self.inbox("DECIDE")  # the resume is a return: one notice, before the table below
+        self.assertEqual([m["text"].splitlines()[-1] for m in resumed], ["Reason: Snoozed in DECIDE"])
         until = stamp(15)
         self.fleet("table", "call", cid, "--until", until, "--reason", "Waiting on a quota",
                    "--note", "Keep the two options", "--next", "Review both options")
@@ -94,9 +98,9 @@ class TableTest(unittest.TestCase):
         kill_own_tmux(self.socket)
         self.poll(lambda: stamp() >= until, limit=18)
         self.assertEqual(self.items()[0]["status"], "ready")
-        self.assertFalse(self.inbox("DECIDE"))
+        self.assertEqual(self.inbox("DECIDE"), resumed)
         self.fleet("account-dialog", "ensure")
-        notice = self.poll(lambda: self.inbox("DECIDE"))
+        notice = self.poll(lambda: self.inbox("DECIDE")[len(resumed):])
         self.assertEqual(len(notice), 1)
         self.assertIn("Keep the two options", notice[0]["text"])
         self.assertIn("Keep the two options", self.fleet("decisions", "ll", "--width", "120"))
@@ -104,12 +108,12 @@ class TableTest(unittest.TestCase):
         self.assertEqual((row["status"], row["options"], row["answer"]), ("open", options, None))
         self.assertEqual(self.items(), [])
         self.fleet("account-dialog", "run", "--once")
-        self.assertEqual(self.inbox("DECIDE"), notice)
+        self.assertEqual(self.inbox("DECIDE"), resumed + notice)
         self.assertFalse((self.state / "decisions-log.jsonl").exists())
         self.assertEqual(json.loads(self.fleet("decisions", "state", "--json"))["openCount"], 1)
         self.fleet("decisions", "snooze", cid, "30")
         self.assertEqual(json.loads(self.fleet("decisions", "state", "--json"))["snoozed"], 1)
-        self.assertEqual(self.items(), [])
+        self.assertEqual([i["reason"] for i in self.items()], ["Snoozed in DECIDE"])
 
     def test_work_waits_for_known_reset_and_returns_to_parked_owner(self):
         queue = self.stub_codex()
