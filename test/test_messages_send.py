@@ -223,6 +223,7 @@ class Scratch(unittest.TestCase):
     def configure(self, send=None, **top):
         run = [sys.executable, str(self.root / "adapter.py")]
         cfg = {"switches": {"teams": True, "messages": True}, "copy": {"command": run + ["copy", "{body_file}"]},
+               "replies": {a: {"command": [sys.executable, str(HERE / "outbox_reader.py"), "{thread}"]} for a in ("teams",)},
                "send": {"enabled": True, "apps": [], "builtin": ["messages"], **(send or {})}, **top}
         self.config.write_text(json.dumps(cfg))
 
@@ -240,6 +241,43 @@ class Scratch(unittest.TestCase):
         self.ready(mid, **kw)
         self.approve(mid)
         return self.send(mid, rc=rc)
+
+    def arrives(self, n, text="private reply", chat=PERSON, from_me=0):
+        with sqlite3.connect(str(self.db)) as db:
+            where = db.execute("SELECT ROWID FROM chat WHERE guid = ?", (chat,)).fetchone()[0]
+            row = db.execute("INSERT INTO message (guid, text, is_from_me, is_sent, error, date) VALUES (?,?,?,1,0,?)", (
+                "REPLY-%d" % n, text, from_me, int((time.time() - 978307200) * 10 ** 9))).lastrowid
+            db.execute("INSERT INTO chat_message_join VALUES (?, ?)", (where, row))
+        db.close()
+
+    def test_a_reply_after_the_card_stops_the_press(self):
+        """#890: the kit's own Messages sender, with the Mac's database as the reader."""
+        for n, own in enumerate((0, 1)):  # his own message, typed on the phone, counts too
+            with self.subTest(own=own):
+                self.arrives(10 * n)
+                self.ready("r%d" % n)
+                self.approve("r%d" % n)
+                self.arrives(10 * n + 1, from_me=own)
+                out = self.send("r%d" % n, rc=1)
+                self.assertIn("1 new message", out)
+                self.assertNotIn("private", out)
+                self.send("r%d" % n, rc=1)
+                self.assertEqual(self.state_of("r%d" % n), "verified")
+        self.assertEqual(self.presses(), [])
+        with sqlite3.connect(str(self.db)) as db:  # the same number answers by SMS: another chat in the database
+            sms = "SMS;-;" + PERSON.split(";")[2]
+            db.execute("INSERT INTO chat (guid, style, chat_identifier) VALUES (?,45,?)", (sms, PERSON.split(";")[2]))
+        db.close()
+        self.ready("sms")
+        self.approve("sms")
+        self.arrives(40, chat=sms)
+        self.assertIn("1 new message", self.send("sms", rc=1))
+        self.assertEqual(self.presses(), [])
+        self.ready("other", thread=GROUP)  # control: a reply in another chat stops nothing
+        self.approve("other")
+        self.arrives(50)
+        self.send("other")
+        self.assertEqual(len(self.presses()), 1)
 
     def presses(self):
         return [json.loads(x) for x in self.lines("presses")]
@@ -475,6 +513,7 @@ class Messages(Scratch):
         cfg = json.loads(self.config.read_text())
         del cfg["send"]["builtin"]
         cfg["send"]["apps"] = ["teams", "messages"]
+        cfg["replies"]["messages"] = cfg["replies"]["teams"]  # its own command sends, so its own command reads too
         self.config.write_text(json.dumps(cfg))
         for mid, thread in (("m1", "1234"), ("m2", HANDLE)):  # ids of that command; what they stand for isn't known here
             self.ready(mid, thread=thread)

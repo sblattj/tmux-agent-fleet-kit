@@ -48,6 +48,8 @@ with (fx / "whosaid-calls").open("a") as f:
     f.write(json.dumps(args) + "\n")
 new = tuple(int(x) for x in ((fx / "version").read_text().strip() if (fx / "version").exists() else "1.73.0").split("."))
 new = new >= (1, 73, 0)
+if args[:1] == ["teams"]:
+    os.execv(sys.executable, [sys.executable, %(teams)r] + args)
 if args[:1] != ["drafts"]:
     sys.exit(2)
 verb, rest = args[1], args[2:]
@@ -115,6 +117,10 @@ if verb == "stage-file":
             out({"id": s["id"], "staged": False, "exit": 1, "reason": "box_not_empty",
                  "error": "compose box already holds %%d chars; rerun with --replace" %% len(have)}, 1)
     put(target, h)
+    if os.environ.get("OUTBOX_CHAT_AFTER_STAGE"):  # a reply comes in while the text is being staged
+        import time
+        Path(os.environ["OUTBOX_CHAT_AFTER_STAGE"]).write_text(json.dumps([{"message_id": "3",
+            "epoch_ms": int(time.time() * 1000), "self": False, "author_mri": "8:stub", "text": "wait"}]))
     with (fx / "staged").open("a") as f:
         f.write("%%s %%s %%s\n" %% (s["id"], target, h))
     res = {"id": s["id"], "to": "Test Person", "thread_id": "t", "bodyHash": h, "staged": True, "exit": 0}
@@ -164,7 +170,7 @@ class AppFirst(LivingBase):
         (fx / "origins").mkdir()
         stub = fx / "stub"
         stub.mkdir()
-        (stub / "whosaid").write_text("#!%s\n%s" % (sys.executable, WHOSAID % {"app": APP}))
+        (stub / "whosaid").write_text("#!%s\n%s" % (sys.executable, WHOSAID % {"app": APP, "teams": str(HERE / "outbox_whosaid_teams.py")}))
         (stub / "whosaid").chmod(0o755)
         (stub / "cdp").write_text("#!/bin/sh\necho 'browser did not answer' >&2\nexit 1\n")  # never opens a tab
         (stub / "cdp").chmod(0o755)
@@ -389,6 +395,21 @@ class AppFirst(LivingBase):
         call = self.calls("stage-file")[0]
         self.assertNotIn("--tab", call)
         self.assertIn("--app-only", call)
+
+    def test_a_reply_stops_a_stage_on_send_and_the_text_it_staged_is_named(self):
+        """#890: staging takes seconds, so the last read comes after it; the stop says the text may be in the box."""
+        self.setcfg(ledger=False)
+        self.draft("af-20", "Twentieth text.")
+        self.approve("af-20")
+        chat = self.root / "chat.json"
+        self.env["OUTBOX_CHAT"] = str(chat)
+        self.env["OUTBOX_CHAT_AFTER_STAGE"] = str(chat)
+        out = self.send("af-20", rc=1)
+        self.assertEqual((len(self.calls("stage-file")), self.presses()), (1, []))
+        self.assertIn("1 new message", out)
+        self.assertIn("may still be in the chat's compose box", "\n".join(map(str, self.inbox("DECIDE"))))
+        self.send("af-20", rc=1)
+        self.assertEqual(self.presses(), [])
 
     def test_stage_on_send_falls_back_to_the_agent_tab_when_the_app_box_is_full(self):
         self.setcfg(ledger=False)

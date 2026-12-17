@@ -71,6 +71,12 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     undo a send recorded on a person's word (DECIDE's sent N or the human's shell): the
                                     draft goes back to its earlier state, so its card and send N work again; or withdraw
                                     an open sent N question. Only DECIDE and the human's own shell; logged (#619)
+  fleet outbox tell ID [--note TEXT]
+                                    OUTBOX or the human: the kit writes DECIDE the line that a draft is ready, with the
+                                    number it has at that moment (#891)
+  fleet outbox read-check --app APP --thread ID
+                                    reads one chat the way send does right before it sends (#890) and says whether that
+                                    works. Sends, stages and records nothing
   fleet outbox status [--json]      each draft's number and state: waiting, approved, expired, sending, unclear, copy,
                                     sent. Read-only, for everyone, no recipients and no text
   fleet outbox cards [--json]       DECIDE or the human's own shell (#835): the whole card of every verified or staged
@@ -151,6 +157,7 @@ FLEET_OUTBOX_TIMEOUT (adapter, 120 s).
 """
 import argparse
 import calendar
+import contextlib
 from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
@@ -179,6 +186,8 @@ import fleet_outbox_dispatch as dispatch  # noqa: E402  who re-checks a draft wh
 import fleet_info_pane_send as ips  # noqa: E402  send N typed in the info pane's view 3 (issue #683)
 import fleet_outbox_tab as tabs  # noqa: E402  the agent's own tab: stage there, read back, send there (issue #711)
 import fleet_outbox_delivered as delivered  # noqa: E402  did the Teams message land: whosaid drafts delivered (#778)
+import fleet_outbox_numbers as numbers  # noqa: E402  the current draft number in what OUTBOX writes (issue #891)
+import fleet_outbox_replies as replies  # noqa: E402  a reply since the card stops the send (issue #890)
 import fleet_outbox_surface as surface  # noqa: E402  the Teams app first, the agent's tab as the fallback (#843)
 import fleet_desk_adopt as adoption  # noqa: E402  a desk session the kit lost track of, and its repair (issue #824)
 
@@ -341,7 +350,7 @@ def load_config():
                      "command": cmd if enabled else None, "unconfirmed_exit": unc,
                      "require_typed_turn": sd.get("require_typed_turn") is True,
                      "recheck_before_card": recheck_mode(sd, p)},
-            **living.read_config(cfg, p)}
+            **living.read_config(cfg, p), **replies.read_config(cfg, p)}
 
 
 RECHECK_MODES = ("block", "warn", "off")
@@ -2215,6 +2224,49 @@ def cmd_preview(a):
     return 0
 
 
+def chat_key(binding):
+    return [binding.get("app"), binding.get("threadId"), binding.get("chatId")]
+
+
+def read_chat(mid, cfg):
+    """Issue #890: the draft's chat as it is now, for the card. None when nothing is sent from here, else {"of", and
+    "now" (what was read), "why" (it can't be read), or "unchecked" with "why" (the kit has no way to read it)}. It runs
+    outside the lock, so the caller compares "of" with the draft it then locks."""
+    with Locked():
+        m = get(load_ledger(), mid)
+    if m["state"] not in READY or m.get("merge"):
+        return None
+    binding = send_payload(m, cfg, "preview")[0]
+    own = living.for_app(cfg, binding["app"])
+    if desk.way(cfg, binding["app"], m)[0] != "send":
+        return None
+    found = {"of": chat_key(binding)}
+    how, why = replies.source(own, binding["app"])
+    if how is None:
+        return {**found, "unchecked": True, "why": why}
+    try:
+        return {**found, "now": replies.read(own, binding["app"], binding, mid)}
+    except replies.Unread as e:
+        ask_auth_once(e)
+        return {**found, "why": str(e)}
+
+
+def ask_auth_once(error):
+    """A card can't be approved while the Jira token doesn't work, so no send ever asks AUTH for it: the card does, at
+    most once an hour however often it is shown."""
+    if not error.auth:
+        return
+    stamp = os.path.join(os.path.dirname(LEDGER), "read-auth-asked")
+    try:
+        if 0 <= now() - os.stat(stamp).st_mtime < 3600:
+            return
+    except OSError:
+        pass
+    with contextlib.redirect_stdout(sys.stderr), contextlib.suppress(OSError):
+        Path(stamp).touch()
+        living.ask_auth([living.jira.BUILTIN], json.dumps({"reason": error.auth}))
+
+
 def preview_card(mid, cfg, card):
     """One showing of a draft, the path preview and cards share (#835): with card, read its cites again first
     (send.recheck_before_card), then give the shown version its number: the same number and version while the text,
@@ -2228,9 +2280,12 @@ def preview_card(mid, cfg, card):
                 print("WARN %s: %s" % (mid, why), file=sys.stderr)
         elif held:
             return held, None
+    chat = read_chat(mid, cfg)
     with checked_payload(mid, cfg, "preview") as (ledger, m, (binding, (text, masked), _, fingerprint)):
         approvals = read_send_approvals(mid)
         shown = m.get("sendPreview") or {}
+        base = shown.get("replies")
+        seen = chat.get("now") if chat and chat["of"] == chat_key(binding) else None
         approved = next((r for r in reversed(approvals)
                          if r.get("id") == mid and r.get("version") == shown.get("version")), None)
         needs_turn = cfg["send"]["require_typed_turn"]
@@ -2238,15 +2293,22 @@ def preview_card(mid, cfg, card):
         new_version = (shown.get("fingerprint") != fingerprint or shown.get("way") != way
                        or not fresh((approved or shown).get("at"))
                        or shown.get("maskedCount") != masked
+                       # issue #890: a chat that moved since this number was shown needs another number
+                       or (seen is not None and (not replies.usable(base) or replies.changes(base, seen) is not None))
                        or (approved is not None and needs_turn and not approved.get("turn")))
         number = save_preview_sequence(ledger, approvals, allocate=new_version)
         if new_version:
             shown = {"number": number, "fingerprint": fingerprint, "version": uuid.uuid4().hex,
                      "at": iso(), "maskedCount": masked, "way": way, "what": desk.what(m)}
+            if seen is not None:
+                shown["replies"] = seen
             m["sendPreview"] = shown
         if card:
             shown.update(card=way, cardCopied=desk.copied(m))
-        if new_version or card:
+        stamp = numbers.stamp(m)
+        moved = shown.get("stamp") != stamp
+        shown["stamp"] = stamp
+        if new_version or card or moved:
             save_ledger(ledger)
     result = {
         "id": mid, "number": shown["number"], "version": shown["version"],
@@ -2261,6 +2323,10 @@ def preview_card(mid, cfg, card):
     if "mentions" in binding:
         result["mentions"] = binding["mentions"]
     result["delivery"] = {"way": way, "reason": reason}
+    if way == "send":
+        result["chatRead"] = {**(chat or {"why": "the draft changed while its chat was read"}), "base": shown.get("replies")}
+        for key in ("now", "of"):
+            result["chatRead"].pop(key, None)
     if m.get("copiedAt"):
         result["copiedAt"] = m["copiedAt"]
     if m.get("sentOutside"):
@@ -2490,7 +2556,7 @@ def cmd_approve(a):
                    and r["approval"] not in handed]
         if ("maskedCount" not in shown or shown["version"] != a.version
                 or not fresh((earlier[-1] if earlier else shown).get("at"))):
-            raise Changed("approve: show the current preview in DECIDE first")
+            raise Changed("approve: %s; show the current preview in DECIDE first" % numbers.say(a.id, m, numbers.approvals(os.path.dirname(ODIR))))
         if type(shown.get("number")) is not int:
             raise Fail("approve: the card number of %s is damaged, so nothing was approved" % a.id)
         desk.require_way(cfg, binding["app"], m, shown, "approve")
@@ -2498,10 +2564,14 @@ def cmd_approve(a):
             raise Changed("approve: draft changed; show a fresh preview in DECIDE")
         words = "send %d" % shown["number"]
         if a.words != words:
-            raise Fail("approve: expected %s from the human in DECIDE" % words)
+            raise Fail("approve: expected %s from the human in DECIDE; %s" % (words, numbers.say(a.id, m, numbers.approvals(os.path.dirname(ODIR)))))
         needs_turn = cfg["send"]["require_typed_turn"]
         if any(r["used"] or r.get("voided") or (needs_turn and not r.get("turn")) for r in earlier):
             raise Fail("approve: this version already has an approval that can't be used again")
+        base, checked = shown.get("replies"), replies.source(living.for_app(cfg, binding["app"]), binding["app"])[0]
+        if checked is not None and not replies.usable(base):  # issue #890: nothing to compare the chat with before the send
+            raise Fail("approve: the chat wasn't read when card %d was shown, so a reply can't be ruled out; show a new "
+                       "card in DECIDE (it says why the chat can't be read)" % shown["number"])
         if earlier:
             row = earlier[-1]
         else:
@@ -2511,6 +2581,8 @@ def cmd_approve(a):
             row = {"approval": aid, **binding, "number": shown["number"], "version": a.version,
                    "fingerprint": fingerprint, "words": words, "by": "human", "decision_id": decision,
                    "at": iso(), "used": False, "maskedCount": shown["maskedCount"]}
+            if checked is not None:
+                row["replies"] = base
             if a.turn:
                 row["turn"] = a.turn
             if pane:
@@ -2617,7 +2689,8 @@ def prepare_snapshot(stack, ap, text, files):
             path.write_bytes(data)
             attachments.append({**ap["attachments"][index], "path": str(path)})
         receipt = snapshot / "approval.json"
-        receipt.write_text(json.dumps({**ap, "body_file": str(body), "attachments": attachments}))
+        kept = {k: v for k, v in ap.items() if k != "replies"}  # the read behind the card (#890) is no sender's business
+        receipt.write_text(json.dumps({**kept, "body_file": str(body), "attachments": attachments}))
     except (OSError, UnicodeError):
         shutil.rmtree(snapshot, ignore_errors=True)
         raise Fail("send: could not prepare the private approval snapshot")
@@ -2873,15 +2946,60 @@ def _record_stage(mid, m, tab, where, why):
     log("whosaid-staged", m, **({"stagedTab": tab} if tab else {}), **({"stagedSurface": where} if where else {}))
 
 
+def asked_by_hand(mid, m):
+    return ("send: the human was asked whether they sent %s by hand (sent %s); it waits for confirm sent or not sent in "
+            "DECIDE" % (mid, m["sentAsk"].get("number")))
+
+
 def send_readback_approval(a, cfg):
     """The live approval send N will spend, read under the lock with the checks cmd_send makes again before spending."""
-    with checked_payload(a.id, cfg, "send") as (_, m, (_binding, _text, _files, fingerprint)):
+    with checked_payload(a.id, cfg, "send") as (_, m, (binding, _text, _files, fingerprint)):
         shown = m.get("sendPreview")
         if not shown:
             raise Fail("send: show the current preview in DECIDE first")
+        desk.require_way(cfg, binding["app"], m, shown, "send")
+        if sent_ask(m, ageless=True):
+            raise Fail(asked_by_hand(a.id, m))
         if shown["fingerprint"] != fingerprint:
             raise Fail("send: draft changed; show a fresh preview in DECIDE")
         return live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"])
+
+
+def check_replies(a, cfg, staged=False):
+    """Issue #890: the last step before the approval is spent, in the kit and not in the desk's hands. Read the chat
+    again and compare it with the one behind the card the human approved. Anything that changed, or a chat that can't be
+    read, uses up the approval and sends nothing. staged: this run put the text in the compose box. Returns (approval id,
+    when the read ended); raises after a stop."""
+    ap = send_readback_approval(a, cfg)
+    if replies.source(cfg, ap["app"])[0] is None:
+        return ap["approval"], time.time()
+    how, missing = replies.source(cfg, ap["app"])
+    if how == "missing":
+        stop = {"unread": missing}
+    elif not replies.usable(ap.get("replies")):
+        stop = {"unread": "its card was shown without a read of the chat"}
+    else:
+        try:
+            seen = replies.read(cfg, ap["app"], ap, a.id, ap["replies"]["since"])
+            stop = ({"unread": "what was read is older than what the card saw"} if replies.went_back(ap["replies"], seen)
+                    else replies.changes(ap["replies"], seen))
+        except replies.Unread as e:
+            ask_auth_once(e)
+            stop = {"unread": str(e)}
+    if stop is None:
+        return ap["approval"], time.time()
+    with checked_payload(a.id, cfg, "send") as (d, m, (_binding, _text, _files, fingerprint)):
+        # Another send may have spent it meanwhile: then its own message is what looks new here, and this raises.
+        shown = m.get("sendPreview") or {}
+        now_ = live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"]) if shown else {}
+        if now_.get("approval") != ap["approval"]:
+            raise Fail("send: the approval of %s changed meanwhile; nothing was sent by this run" % a.id)
+        if staged or m["state"] == "staged":
+            stop["staged"] = True
+        living.stop_for_reply(d, m, ap, stop)
+    why = replies.told(stop)
+    desk.tell_decide(ap, "not sent", living.stop_line(stop))
+    raise Fail("STOPPED %s: not sent, %s. The approval is used up: it needs a new card and a new send" % (a.id, why))
 
 
 def readback(mid, cfg, tab, ap=None, sent=False, command=None):
@@ -2954,6 +3072,7 @@ def cmd_send(a):
             raise Fail("send: %s; the approval still counts" % e)
         readback(a.id, cfg, tab, send_readback_approval(a, cfg), sent=True, command=command)
         command = pressing
+    checked, read_at = check_replies(a, cfg, bool(staged_now))
     with ExitStack() as snapshot:
         with checked_payload(a.id, cfg, "send") as (d, m, (binding, text, files, fingerprint)):
             # Read again under the lock: a switch turned off since the approval stops a send that hasn't started.
@@ -2964,13 +3083,16 @@ def cmd_send(a):
                 raise Fail("send: show the current preview in DECIDE first")
             desk.require_way(current, binding["app"], m, shown, "send")  # first, so the refusal names the setting
             if sent_ask(m, ageless=True):  # issue #619: the human may have sent it by hand; one answer in DECIDE settles which
-                raise Fail("send: the human was asked whether they sent %s by hand (sent %s); it waits for confirm sent "
-                           "or not sent in DECIDE" % (a.id, m["sentAsk"].get("number")))
+                raise Fail(asked_by_hand(a.id, m))
             if living.for_app(current, binding["app"]) != cfg:
                 raise Fail("send: %s changed just now; run it again" % cfg["path"])
             if shown["fingerprint"] != fingerprint:
                 raise Fail("send: draft changed; show a fresh preview in DECIDE")
             ap = live_approval(a.id, shown, fingerprint, settings["require_typed_turn"])
+            # issue #890; wall time, since the monotonic clock stands still while a Mac sleeps
+            if ap["approval"] != checked or not 0 <= time.time() - read_at <= replies.STALE_CHECK:
+                raise Fail("send: the chat was read too long ago or for another approval; nothing was sent and the "
+                           "approval still counts, so run it again")
             receipt, lease_fd = prepare_snapshot(snapshot, ap, text, files)
             # issue #778: the sent text for the read-back, written before the approval is spent
             check = delivered.plan(cfg, binding["app"], a.id, text, binding.get("mentions"), now())
@@ -3112,6 +3234,53 @@ def cmd_send(a):
     if twice:
         print("WARN %s %s" % (a.id, double))
     return 0
+
+
+def cmd_tell(a):
+    """Issue #891: tell DECIDE a draft is ready. The kit writes the line, with the number the ledger has right now."""
+    if caller_role() not in (None, "", "outbox", "human"):
+        raise Fail("tell: only OUTBOX tells DECIDE about a draft")
+    note = " ".join((a.note or "").split())
+    with Locked():
+        m = get(load_ledger(), a.id)
+        if m["state"] not in READY:
+            raise Fail("tell: %s is %s, and only a verified or staged draft is ready" % (a.id, m["state"]))
+        old = numbers.wrong(a.id + " " + note, os.path.dirname(ODIR))
+        if old:
+            raise Fail("tell: %s; leave the number out of --note" % old)
+        text = numbers.line(a.id, m, note, numbers.approvals(os.path.dirname(ODIR)))
+    key = hashlib.sha256(("%s %s" % (a.id, text)).encode()).hexdigest()[:16]
+    print("%s\nDECIDE: %s" % (text, desk.tell("OUTBOX", None, text, "outbox-ready-%s-%s" % (a.id, key))))
+    return 0
+
+
+def cmd_read_check(a):
+    """Issue #890: prove that a chat can be read the way the reply check reads it. It only reads: no draft, no approval,
+    nothing staged, sent or recorded, and it prints counts and times, never a name or a text."""
+    cfg = load_config()
+    own = living.for_app(cfg, a.app)
+    note = ""
+    if a.app == "teams" and replies.source(own, a.app)[0] == "missing" and replies.suggested(cfg):
+        form = {**replies.suggested(cfg), "max_age": replies.MAX_AGE["whosaid"]}
+        own = {**own, "replies": {**own["replies"], a.app: form}}
+        note = "\nThis tried the suggested setting, which outbox.json doesn't have yet: " + replies.fix(cfg, a.app)
+    how, why = replies.source(own, a.app)
+    try:
+        if how is None:
+            raise replies.Unread(why)
+        chat = messages_chat(a.thread) if how == "messages" else a.thread
+        got = replies.read(own, a.app, {"threadId": a.thread, "chatId": chat}, "read-check")
+    except replies.Unread as e:
+        print("FAIL the %s chat can't be read: %s%s" % (a.app, e, note))
+        return 1
+    print("OK the %s chat can be read: %s%s, complete up to %s. Nothing was sent, staged or recorded.%s" % (
+        a.app, replies.some(len(got["ids"]), "message"),
+        ", the newest at " + iso(got["ids"][0][2]) if got["ids"] else "", got["asOf"], note))
+    return 0
+
+
+def messages_chat(thread):
+    return living.messages.chat_of(thread)
 
 
 def cmd_hand_sent(a):
@@ -3269,6 +3438,12 @@ def main(argv=None):
     x.add_argument("--from-info-pane", action="store_true",
                    help="run by the info pane for send N the human typed there; needs its --turn (#683)")
     sp.add_parser("send").add_argument("id")
+    x = sp.add_parser("read-check", help="prove that a chat can be read for the reply check; it only reads (#890)")
+    x.add_argument("--app", choices=replies.APPS, default="teams")
+    x.add_argument("--thread", required=True, help="the exact thread or chat id in the app")
+    x = sp.add_parser("tell", help="tell DECIDE a draft is ready; the kit writes the line with its current number (#891)")
+    x.add_argument("id")
+    x.add_argument("--note", help="one more sentence for DECIDE, without a draft number")
     sp.add_parser("hand-sent", help="OUTBOX only: record that it pressed Send by hand for the approved card (#731); "
                   "the draft goes to delivery-unclear and the chat is checked, never sent on OUTBOX's word").add_argument("id")
     sp.add_parser("repair-approvals")
@@ -3288,7 +3463,7 @@ def main(argv=None):
     fn = {"add": cmd_add, "verify": cmd_verify, "stage": cmd_stage, "mark-staged": cmd_mark_staged, "drop": cmd_drop, "mark-sent": cmd_mark_sent,
           "mark-unsent": cmd_mark_unsent,
           "ll": cmd_ll, "show": cmd_show, "cards": cmd_cards, "sync": cmd_sync, "preview": cmd_preview, "approve": cmd_approve, "send": cmd_send,
-          "hand-sent": cmd_hand_sent, "repair-approvals": cmd_repair_approvals, "log": cmd_log, "config": cmd_config,
+          "hand-sent": cmd_hand_sent, "tell": cmd_tell, "read-check": cmd_read_check, "repair-approvals": cmd_repair_approvals, "log": cmd_log, "config": cmd_config,
           "status": desk.cmd_status, **more}[a.verb]
     try:
         living.check_words(a)
@@ -3305,6 +3480,7 @@ def main(argv=None):
 living.bind(globals())
 ips.bind(globals())
 delivered.bind(globals())
+replies.bind(globals())
 refresh.bind(globals())
 dispatch.bind(globals())
 

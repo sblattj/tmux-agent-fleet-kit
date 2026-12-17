@@ -16,6 +16,7 @@ from itertools import combinations
 
 import fleet_calls_table as table
 import fleet_decide_send
+import fleet_outbox_numbers
 import fleet_decide_lessons
 import fleet_decide_hold as hold
 import fleet_decisions as decisions
@@ -957,7 +958,8 @@ def route_input(words, context, shown, send_card=None, card=None):
         if not send:
             raise ValueError("Use send NUMBER for a displayed draft.")
         if not send_card or send_card[0] != send[1]:
-            raise ValueError("Send %s needs its displayed draft preview." % send[1])
+            old = fleet_outbox_numbers.wrong(text, mesh.state_dir())
+            raise ValueError("Send %s needs its displayed draft preview.%s" % (send[1], " (%s)" % old if old else ""))
         _, draft_id, version = send_card
         if not draft_id or not version:
             raise ValueError("The displayed draft preview needs an ID and version.")

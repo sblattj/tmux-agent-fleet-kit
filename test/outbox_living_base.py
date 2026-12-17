@@ -44,6 +44,17 @@ if verb == "list":
     if (root / "list-fails").exists():
         sys.exit(7)
     print((root / "list.json").read_text())
+if verb == "read":  # the chat as the reply check sees it: chat.json holds its messages, read-says replaces the answer
+    while (root / "read-hold").exists():
+        (root / "reading").touch()
+        time.sleep(.02)
+    if (root / "read-fails").exists():
+        sys.exit(9)
+    answer = {"chat": sys.argv[2], "as_of": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "messages": json.loads((root / "chat.json").read_text())}
+    if (root / "read-says").exists():
+        answer.update(json.loads((root / "read-says").read_text()))
+    print(json.dumps(answer))
 if verb == "copy":
     (root / "clipboard").write_text(Path(sys.argv[2]).read_text())
 '''
@@ -109,6 +120,7 @@ class LivingBase(unittest.TestCase):
                         FLEET_TMUX_SOCKET="outbox-living-%d" % os.getpid(), PYTHONDONTWRITEBYTECODE="1")
         self.answer_with('{"sent":true,"mid":"first-mid"}')
         (self.root / "list.json").write_text("[]")
+        (self.root / "chat.json").write_text("[]")
         self.configure()
 
     # ---- helpers
@@ -118,10 +130,18 @@ class LivingBase(unittest.TestCase):
         cfg = {"switches": {"teams": True, "messages": True},
                "adapter": adapter if isinstance(adapter, dict) else {"list": run + ["list"]} if adapter else {},
                "copy": {"command": run + ["copy", "{body_file}"]},
+               "replies": {app: {"command": run + ["read", "{thread}", "{since}"]} for app in ("teams", "messages")},
                "send": {"enabled": True, "snapshot": True, "command": run + ["send", "{id}", "{approval_file}"],
                         "unconfirmed_exit": [3], **(send or {})}}
         cfg.update(top)
         self.config.write_text(json.dumps(cfg))
+
+    def says(self, mid, text="a reply", own=False, ago=0, **more):
+        """Someone writes in the fake chat (or, with the same mid, edits what they wrote)."""
+        path = self.root / "chat.json"
+        rows = [x for x in json.loads(path.read_text()) if x["id"] != mid]
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ago))
+        path.write_text(json.dumps(rows + [dict({"id": mid, "at": at, "own": own, "text": text}, **more)]))
 
     def answer_with(self, receipt, rc=0):
         (self.root / "receipt").write_text(receipt)

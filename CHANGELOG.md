@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Upgrade step
+
+- **Sending Teams from the outbox needs one new line in `outbox.json`** (#890). Until it is there, every Teams card says the chat wasn't read and no Teams draft can be approved or sent. Sending off? Then nothing changes and you can skip it. Add this at the top level of `~/.config/fleet/outbox.json` (or the file `$FLEET_OUTBOX_CONFIG` names), next to `"send"` and `"switches"`, with a comma after it unless it is last:
+  ```json
+  "replies": {"teams": {"command": ["whosaid", "teams", "live", "--chat", "{thread}", "--since", "{since}", "--limit", "200", "--json"], "format": "whosaid", "status": ["whosaid", "teams", "status", "--json"]}}
+  ```
+  Use the same whosaid path as your `send.command`; `fleet doctor` prints the line with it filled in. Then check it, without sending or staging anything: `fleet outbox read-check --app teams --thread THREAD-ID`. A Teams approval given before the upgrade has no read of the chat behind it, so it needs a new card and a new `send N`. A sender of your own for Teams or Messages needs its own reader: docs/design/outbox-desk.md, "The reply check".
+
 ### Added
 
 - roles.toml `info_lane_order` picks which lanes lead the info pane's view 1 (fixes #898): `waiting-first`, the default and the order as it was, or `working-first`, which lists the working lanes above WAITING ON SOMEONE. Parked lanes stay below both. A bad value is named by `fleet roles check` and the default applies.
@@ -20,6 +28,8 @@
 - `fleet test-slot` gives slots in the order callers asked (fixes #885). Before, every waiter polled on its own and a free slot went to whoever asked first after it freed, so a late waiter, or a `take` that never waited, could pass an early one until its `--wait` ran out. Now a waiter (`take --wait`, `run`, a parallel `run_all.py`, a release gate) holds a numbered ticket in `$FLEET_STATE/test-slots/`, and a new caller goes behind the ones there. A waiter that gave up, was cancelled or died leaves the queue, one that has not polled for 60 s is passed over and keeps its place, and one limited by `--slots` holds back only a slot it can use. `fleet test-slot status` shows the queue in order (`waiting` in `--json`). Locks still poll. Callers from an older kit on the same box do not see the queue.
 - `fleet desks restart` no longer gives up on an idle desk when the box is slow (fixes #889). One idle read could outlast the time left of `--timeout`; the runner then stopped with `still busy after Ns ()` and no reason, though the desk was idle on that read. It now gives up only on a read that says busy.
 - `test/test_desks_restart.sh` and the desks-restart case in `test/test_browse_tabs.py` hold on a loaded box (fixes #889). The first waits for the runner to end instead of 15 s for its log line, and turns off the 10-minute unread alarm that typed into ROUTE's pane late in a slow run; `desks up` and `desks restart` in the second get their own hang guard in place of the 55 s cap for one command.
+- An approved message no longer goes out over a reply that arrived after the card the human approved (fixes #890). The card reads the chat and says so; `fleet outbox send` reads it again as its last step before it spends the approval. A new message (the human's own typed elsewhere too), an edit, an unsend, or a chat that can't be read stops it: nothing is sent, the approval is used up, DECIDE is told how many came and when, and only a new card and a new `send N` go on. Nothing retries it, also after a crash between the check and the send or with two sends at once. Teams and custom senders read through `replies.APP`, Messages through the Mac's own database (SMS and iMessage with one address count as one chat), Jira through its API; Jira over MCP or a command isn't read unless `replies.jira` is set, and its card says so; email and Slack are still copied and sent by the human. `fleet doctor` names a missing line. New `fleet outbox read-check` and `test/test_outbox_new_reply_stops_send.py`.
+- OUTBOX can't quote an old draft number any more (fixes #891). A number moves when the draft changes, and ends when its card is 2 hours old or its approval is used. New `fleet outbox tell ID` has the kit write OUTBOX's line to DECIDE with the number of that moment; a `peer_send`, `fleet send`, `decision_open`, `decision_revise` or `decision_refresh` from OUTBOX that names a number which isn't current, or another draft's, is refused, and every refusal of an old `send N` now names the current number. An old number still approves nothing, as before. New `test/test_outbox_current_draft_number.py`.
 
 ## v1.0.32 (2026-12-17)
 

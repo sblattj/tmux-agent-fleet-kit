@@ -1083,6 +1083,45 @@ def finish_not_sent(d, rows):
                    kept=kept and kept["approval"])
 
 
+def stop_for_reply(d, m, ap, stop):
+    """Issue #890: the chat changed after the card, so this approval is used up and nothing went out. Its one journal
+    row says both, before the ledger: a crash in between is finished by finish_not_sent, the same way on every load."""
+    at = ob.iso()
+    ob.record_approval({**ap, "used": True, "outcome": NOT_SENT, "outcomeBy": ob.replies.STOPPED, "outcomeAt": at,
+                        "stop": stop})
+    reopen(m, ap["approval"], ob.replies.STOPPED, at,
+           hashlib.sha256(("not-sent " + ap["approval"]).encode()).hexdigest()[:32])
+    ob.save_ledger(d)
+    ob.log("not-sent", m, attempt=ap["approval"], settledBy=ob.replies.STOPPED, **{
+        k: v for k, v in stop.items() if k in ("new", "edited", "gone", "older", "newest", "seen", "unread")})
+
+
+def stop_line(stop):
+    return ("%s. That approval is used up: read the chat, then show a new card and take a new send%s" % (
+        ob.replies.told(stop),
+        ". Its text may still be in the chat's compose box" if isinstance(stop, dict) and stop.get("staged") else ""))
+
+
+def stop_notices():
+    """Issue #890: a run that died between its stop and its line to DECIDE. The same line, once: its inbox id is the
+    attempt's, so one that arrived is not written again."""
+    if ob.replies.STOPPED.encode() not in (Path(ob.APPROVALS).read_bytes() if os.path.exists(ob.APPROVALS) else b""):
+        return
+    rows, _damaged = ob.approval_history()
+    for row in rows:
+        at = ob.parse_iso(row.get("outcomeAt")) if row.get("outcomeBy") == ob.replies.STOPPED else None
+        if at is not None and 0 <= time.time() - at <= ob.AUTHORITY_TTL:
+            ob.desk.tell_decide(row, "not sent", stop_line(row.get("stop")), again=False)
+
+
+def stopped(m, rows):
+    """The journal row of the stop this draft still waits behind: no card was shown since. None otherwise."""
+    last = (m.get("notSent") or [{}])[-1]
+    if m.get("sendPreview") or last.get("by") != ob.replies.STOPPED:
+        return None
+    return next((r for r in reversed(rows) if r["approval"] == last.get("attempt") and r.get("outcome")), None)
+
+
 def not_sent(d, m, by, keep=None, reason=None):
     """Nothing went out. The approval stays spent; the draft needs a new preview and a new send. The journal is written
     first: a crash before the ledger leaves the draft unclear, and the same answer finishes it.
@@ -2041,6 +2080,7 @@ def cmd_tick(a):
                     lambda: unclear_jobs(st, d, t),
                     lambda: remind(st, read_ledger(), t),
                     lambda: refresh_job(),
+                    lambda: stop_notices(),
                     lambda: delivered_job()):
             try:
                 job()

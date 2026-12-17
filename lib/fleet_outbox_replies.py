@@ -1,0 +1,349 @@
+"""The reply check (#890): what was in the chat when the human saw the card, and whether anything changed since.
+
+A card records the newest messages of its chat (the baseline), `approve` copies that into the approval, and the send
+reads the chat again right before it spends the approval. Anything new, edited or removed stops the send, and so does a
+chat that can't be read. The human's own messages typed elsewhere count too: they can change what a draft should say.
+
+Where a chat can be read:
+  teams     replies.teams in outbox.json names a command; with none, a Teams send is refused
+  messages  the same, or with the kit's own sender the Mac's Messages database (chat.db)
+  jira      the same, or with jira.sender rest the issue's comments; mcp and a box command have no read of their own,
+            so the card says that nothing checked
+
+What such a command prints ({thread} and {since} are filled in): one JSON object
+  {"chat": "<the thread id>", "as_of": "<UTC time up to which it is complete>", "messages": [{"id", "at", "own", ...}]}
+with the chat's newest messages since {since}, at least the newest 50 when there are more. Every other field of a message
+counts as its content: when one changes, the message was edited. "format": "whosaid" reads `whosaid teams live --json`
+and takes as_of from `status`, `whosaid teams status --json`.
+
+Times carry their zone (Z or an offset); one without is refused. Only ids, times and hashes are kept. No text reaches the ledger, the approvals, a log or a message to DECIDE."""
+import calendar
+import hashlib
+import json
+import re
+import time
+
+import fleet_jira_send as jira
+import fleet_messages_send as messages
+import fleet_outbox_living as living
+
+ob = None  # the outbox core, set by bind()
+APPS = ("teams", "messages", "jira")
+KEEP = 50                  # the newest messages a baseline holds
+SPAN = 30 * 24 * 3600      # how far back a read goes
+MAX_AGE = {"fleet": 120, "whosaid": 600}  # seconds as_of may be old; a Teams cache isn't rewritten every minute
+READ_TIMEOUT = 30
+STALE_CHECK = 10           # seconds between the end of the check and the spend
+STOPPED = "new-reply"      # outcomeBy of an approval this check used up
+WHEN = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(?:Z|([+-])(\d\d):?(\d\d))")
+
+
+class Unread(Exception):
+    """The chat can't be read, or what came back doesn't prove that it was. auth: the Jira code AUTH has to hear about."""
+    auth = None
+
+
+def bind(names):
+    global ob
+    ob = living.Core(names)
+
+
+def read_config(cfg, path):
+    """replies: {app: {"command": [argv], "format", "status", "max_age"}}. Kept out of cfg["send"], which every
+    approval is bound to."""
+    def argv(value):
+        return isinstance(value, list) and value and all(isinstance(x, str) and x for x in value)
+
+    block, out = cfg.get("replies", {}), {}
+    if not isinstance(block, dict) or set(block) - set(APPS):
+        raise ob.Fail("outbox config %s: replies must be an object with only %s" % (path, ", ".join(APPS)))
+    for app, spec in block.items():
+        where = "outbox config %s: replies.%s" % (path, app)
+        if not isinstance(spec, dict) or set(spec) - {"command", "format", "status", "max_age"}:
+            raise ob.Fail("%s must be an object with command, and format, status or max_age" % where)
+        form = spec.get("format", "fleet")
+        if form not in MAX_AGE:
+            raise ob.Fail("%s.format must be fleet or whosaid" % where)
+        if not argv(spec.get("command")) or not any("{thread}" in x for x in spec["command"]):
+            raise ob.Fail("%s.command must be an argv list with {thread}" % where)
+        if (form == "whosaid") != bool(argv(spec.get("status"))):
+            raise ob.Fail("%s.status must be an argv list with format whosaid, and is only for that format" % where)
+        age = spec.get("max_age", MAX_AGE[form])
+        if type(age) is not int or not 0 < age <= 3600:
+            raise ob.Fail("%s.max_age must be 1 to 3600 seconds" % where)
+        out[app] = {"command": spec["command"], "format": form, "status": spec.get("status"), "max_age": age}
+    return {"replies": out}
+
+
+def suggested(cfg):
+    """The replies.teams block for a box whose outbox.json runs whosaid, with the same whosaid; None for another sender."""
+    argv = [x for key in ("send", "adapter") for x in _words(cfg.get(key))]
+    prog = next((x for x in argv if x.rsplit("/", 1)[-1] == "whosaid"), None)
+    return prog and {
+        "command": [prog, "teams", "live", "--chat", "{thread}", "--since", "{since}", "--limit", "200", "--json"],
+        "format": "whosaid", "status": [prog, "teams", "status", "--json"]}
+
+
+def _words(value):
+    if isinstance(value, str):
+        return [value]
+    inner = value.values() if isinstance(value, dict) else value if isinstance(value, list) else []
+    return [x for part in inner for x in _words(part)]
+
+
+def fix(cfg, app):
+    """What to add to outbox.json so that this app's chats can be read, on one line."""
+    block = suggested(cfg) if app == "teams" else None
+    if block:
+        return 'add this line at the top level of %s: "replies": %s' % (cfg["path"], json.dumps({app: block}))
+    return ("add replies.%s to %s: a command that prints the chat as JSON (docs/design/outbox-desk.md, "
+            "\"The reply check\")" % (app, cfg["path"]))
+
+
+def unset(cfg):
+    """[(app, "send" or "copy", fix)] for every app of this box that has a sender and no way to read its chats."""
+    out = []
+    for app in APPS:
+        if source(cfg, app)[0] == "missing" and (app in cfg["sendApps"] or app in cfg["sendBuiltin"]):
+            out.append((app, ob.desk.way(cfg, app, None)[0], fix(cfg, app)))
+    return out
+
+
+def source(cfg, app):
+    """(how this app's chat is read, why not): command, messages or jira; None when the kit has no way to read it at all
+    and says so on the card; "missing" when it could and isn't set up, which stops the send."""
+    if app in cfg["replies"]:
+        return "command", ""
+    if app in cfg["sendBuiltin"]:
+        if app == "messages":
+            return "messages", ""
+        if app == "jira":
+            sender = jira.sender_of(cfg["jira"])
+            return ("jira", "") if sender == "rest" else (
+                None, "jira.sender %s gives the kit no way to read the issue's comments" % sender)
+    return "missing", "outbox.json has no replies.%s command that reads the chat; %s" % (app, fix(cfg, app))
+
+
+# ---- one read ------------------------------------------------------------------------------------------------
+
+def digest(*parts):
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def run(argv, mid, fields=None):
+    try:
+        out = ob.run_adapter("read", argv, mid=mid, timeout=min(READ_TIMEOUT, ob.adapter_timeout()), fields=fields)
+        return json.loads(out, object_pairs_hook=ob.unique_receipt)
+    except ob.Fail as e:
+        raise Unread("the read failed%s" % (" with exit %d" % e.rc if getattr(e, "rc", None) else ""))
+    except (ValueError, RecursionError):
+        raise Unread("the read printed no single JSON object")
+
+
+def when(at):
+    """Epoch seconds of an ISO time that names its zone, else None: a local time would be hours off without a word."""
+    got = WHEN.fullmatch(at) if isinstance(at, str) else None
+    if not got:
+        return None
+    off = (int(got[3]) * 60 + int(got[4])) * 60 if got[2] else 0
+    return calendar.timegm(time.strptime(got[1], "%Y-%m-%dT%H:%M:%S")) - (-off if got[2] == "-" else off)
+
+
+def from_command(spec, thread, since, mid):
+    """(complete up to, messages, how many there are)"""
+    fields = {"thread": thread, "since": ob.iso(since)}
+    # before the messages: a cache rewritten between the two reads must not vouch for the older list
+    status = run(spec["status"], mid) if spec["format"] == "whosaid" else None
+    got = run(spec["command"], mid, fields)
+    rows = got.get("messages") if isinstance(got, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
+        raise Unread("the read named no list of messages")
+    if spec["format"] == "fleet":
+        if got.get("chat") != thread:
+            raise Unread("the read was of another chat")
+        return got.get("as_of"), [
+            (x.get("id"), x.get("at"), x.get("own"), digest(x.get("id"), x)) for x in rows], len(rows)
+    # whosaid teams live exits 0 with nothing to show for a chat it doesn't hold, so an empty list proves nothing
+    if not rows:
+        raise Unread("the read found no message of this chat in the last %d days" % (SPAN // 86400))
+    if any(x.get("chat_id") != thread for x in rows):
+        raise Unread("the read was of another chat")
+    total = got.get("total")
+    if type(total) is not int or len(rows) < min(total, KEEP):
+        raise Unread("the read was cut short: its --limit must be at least %d" % KEEP)
+    try:
+        parsed = [(x.get("message_id"), ob.iso(x["epoch_ms"] / 1000), x.get("self"),
+                   digest(x.get("message_id"), x.get("author_mri") or x.get("author"), x.get("text"), x.get("edited"),
+                          x.get("edited_ms"), len(x.get("attachments") or []))) for x in rows]
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        raise Unread("the read named a message without a time")
+    return status.get("written_at") if isinstance(status, dict) else None, parsed, total
+
+
+def from_messages(chat, since):
+    """The Mac's own Messages database. Tapbacks, edits and unsends are rows or columns there, so they count. One address
+    has a chat per service (iMessage, SMS, RCS), and an answer can come in on any of them."""
+    have = {r[1] for r in messages.query("PRAGMA table_info(message)") or []}
+    extra = [c for c in ("date_edited", "date_retracted", "is_empty") if c in have]
+    if not messages.query("SELECT 1 FROM chat WHERE guid = ?", (chat,)):
+        raise Unread("the Messages database can't be read or doesn't hold this chat")
+    as_of = ob.iso()
+    rows = messages.query(
+        "SELECT DISTINCT m.guid, m.date, m.is_from_me%s FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID "
+        "JOIN chat c ON c.ROWID = j.chat_id WHERE (c.guid = ? OR (c.chat_identifier != '' AND c.chat_identifier = "
+        "(SELECT chat_identifier FROM chat WHERE guid = ?))) AND m.date >= ?"
+        % "".join(", m." + c for c in extra), (chat, chat, int((since - messages.EPOCH_2001) * 10 ** 9)))
+    if rows is None:
+        raise Unread("the Messages database can't be read")
+    return as_of, [(r[0], ob.iso(r[1] / 10 ** 9 + messages.EPOCH_2001), bool(r[2]), digest(r[0], *r[2:]))
+                      for r in rows], len(rows)
+
+
+def from_jira(cfg, key):
+    block = cfg["jira"]
+    as_of = ob.iso()
+    try:
+        rows, total = jira.comments(jira.api_of(block["api"]), key, jira.header(block["auth"], jira.token_of(block["auth"])),
+                                    KEEP)
+    except jira.NotSent as e:
+        code = e.args[0]
+        fail = Unread("the issue's comments can't be read: %s" % jira.REASONS[code].split(";")[0].split(", so ")[0])
+        fail.auth = code if code in jira.AUTH_ASK else None
+        raise fail
+    newest = [x.get("created") for x in rows if isinstance(x.get("created"), str)]
+    if len(rows) < total and (len(rows) < KEEP or newest != sorted(newest, reverse=True)):
+        raise Unread("Jira named only some of the issue's comments")
+    out = []
+    for x in rows:
+        author = x.get("author") if isinstance(x.get("author"), dict) else {}
+        out.append((x.get("id"), x.get("created"), False, digest(
+            x.get("id"), author.get("accountId") or author.get("name"), x.get("updated"), x.get("body"))))
+    return as_of, out, total
+
+
+def read(cfg, app, binding, mid, since=None):
+    """The chat as it is now: {"source", "chat", "since", "asOf", "at", "ids": [[id, hash, time, own]], "all"}, newest
+    first. "all" is how many messages there are and one hash over every one that was read, for those past KEEP."""
+    try:
+        return _read(cfg, app, binding, mid, since)
+    except (ArithmeticError, AttributeError, LookupError, OSError, RecursionError, TypeError, ValueError):
+        raise Unread("the read gave something that isn't a list of messages")
+
+
+def _read(cfg, app, binding, mid, since):
+    how, why = source(cfg, app)
+    since = int(ob.now() - SPAN) if since is None else since
+    if how in (None, "missing"):
+        raise Unread(why)
+    thread = binding.get("threadId")
+    chat = binding.get("chatId") if how == "messages" else thread
+    if not chat:
+        raise Unread("the draft names no thread id")
+    if how == "command":
+        spec = cfg["replies"][app]
+        as_of, rows, total = from_command(spec, thread, since, mid)
+        age = spec["max_age"]
+    else:
+        as_of, rows, total = from_messages(chat, since) if how == "messages" else from_jira(cfg, thread)
+        age = MAX_AGE["fleet"]
+    seen = when(as_of)
+    if seen is None or seen > ob.now() + 60:
+        raise Unread("the read doesn't say up to when it is complete")
+    if ob.now() - seen > age:
+        raise Unread("what was read is %d minutes old" % max(1, (ob.now() - seen) // 60))
+    ids = []
+    for key, at, own, mark in rows:
+        t = when(at)
+        if not (isinstance(key, str) and 0 < len(key) <= 200) or t is None or type(own) is not bool:
+            raise Unread("the read named a message without an id, a time with its zone, or an owner")
+        ids.append([key, mark, t, own])
+    if len({x[0] for x in ids}) != len(ids):
+        raise Unread("the read named one message twice")
+    ids.sort(key=lambda x: (-x[2], x[0]))
+    return {"source": how, "chat": chat, "since": since, "asOf": ob.iso(seen), "at": ob.iso(), "ids": ids[:KEEP],
+            "all": [total, digest(sorted(x[:2] for x in ids))]}
+
+
+# ---- two reads -----------------------------------------------------------------------------------------------
+
+def usable(base):
+    return (isinstance(base, dict) and type(base.get("since")) is int and isinstance(base.get("ids"), list)
+            and when(base.get("asOf")) is not None
+            and isinstance(base.get("all"), list) and len(base["all"]) == 2 and type(base["all"][0]) is int
+            and all(isinstance(x, list) and len(x) == 4 and type(x[2]) is int for x in base["ids"]))
+
+
+def changes(base, now_):
+    """None when nothing changed, else the counts and the time of the newest change. Never an id or a text."""
+    if base.get("chat") != now_["chat"] or base.get("source") != now_["source"]:
+        return {"new": 0, "own": 0, "edited": 0, "gone": 0, "newest": None, "moved": True}
+    old, cur = {x[0]: x for x in base["ids"]}, {x[0]: x for x in now_["ids"]}
+    oldest = min((x[2] for x in base["ids"]), default=0) if len(old) >= KEEP else 0
+    floor = min((x[2] for x in now_["ids"]), default=0) if len(cur) >= KEEP else 0
+    new = [x for k, x in cur.items() if k not in old and x[2] >= oldest]
+    edited = [x for k, x in cur.items() if k in old and old[k][1:] != x[1:]]
+    # one that newer messages pushed out of a full read isn't gone; those newer ones count already
+    gone = [x for k, x in old.items() if k not in cur and (x[2] > floor or not new)]
+    if not (new or edited or gone):
+        if base["all"] == now_["all"]:
+            return None
+        # past the newest KEEP: one that came in late with an old date, or an old one edited or removed
+        return {"new": 0, "own": 0, "edited": 0, "gone": 0, "newest": None, "seen": now_["at"],
+                "older": max(0, now_["all"][0] - base["all"][0])}
+    times = [x[2] for x in new]
+    return {"new": len(new), "own": sum(x[3] for x in new), "edited": len(edited), "gone": len(gone),
+            "newest": ob.iso(max(times)) if times else None, "seen": now_["at"]}
+
+
+def went_back(base, now_):
+    """The read before the send is of an earlier moment than the card's own: it proves nothing about the time since."""
+    return when(now_["asOf"]) < when(base["asOf"])
+
+
+def clock(at):
+    t = ob.parse_iso(at)
+    return time.strftime("%H:%M", time.localtime(t)) if t is not None else "?"
+
+
+def some(n, what):
+    return "%d %s%s" % (n, what, "" if n == 1 else "s")
+
+
+def told(stop):
+    """What DECIDE, the sender and status say about one stop."""
+    if not isinstance(stop, dict):
+        return "the chat changed since the card"
+    if stop.get("unread"):
+        return "the chat couldn't be read again (%s), so a reply can't be ruled out" % stop["unread"]
+    if stop.get("moved"):
+        return "the chat is read in another way than when the card was shown"
+    parts = []
+    if stop.get("new"):
+        parts.append("%s in the chat since the card%s, the newest at %s" % (
+            some(stop["new"], "new message"), " (%d by the human)" % stop["own"] if stop.get("own") else "",
+            clock(stop.get("newest"))))
+    if stop.get("edited"):
+        parts.append("%s edited since the card" % some(stop["edited"], "message"))
+    if stop.get("gone"):
+        parts.append("%s removed since the card" % some(stop["gone"], "message"))
+    if "older" in stop:
+        parts.append("%s with an old date turned up since the card" % some(stop["older"], "message") if stop["older"]
+                     else "an older message changed since the card")
+    if parts and not stop.get("new") and stop.get("seen"):
+        parts.append("seen at %s" % clock(stop["seen"]))
+    return ", ".join(parts) or "the chat changed since the card"
+
+
+def card_line(result):
+    """The card's line about the chat, for a draft that would be sent from here."""
+    if result.get("base"):
+        base = result["base"]
+        newest = base["ids"][0] if base["ids"] else None
+        return "Chat read at %s: %s. A new message before the send stops it.%s" % (
+            clock(base["at"]), "newest message %s%s" % (
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(newest[2])),
+                " (the human's own)" if newest[3] else "") if newest else "no messages",
+            " It can't be read right now: %s." % result["why"] if result.get("why") else "")
+    if result.get("unchecked"):
+        return "Chat not read: %s. Nothing checks for a new reply before this goes out." % result["why"]
+    return "Chat NOT READ: %s. It can't be approved until the chat can be read." % result["why"]

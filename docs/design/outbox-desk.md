@@ -133,6 +133,68 @@ or `result` with `sent`, `delivered`, `success` or `succeeded`, and `ok`, `sent`
 `true`. All supplied fields must agree. A bare ID or ID-only object, unknown fields, duplicate keys, extra
 output and error-shaped IDs leave delivery unclear.
 
+### The reply check (#890)
+
+An approved draft must not go out over a reply the human hadn't seen. The kit checks this itself, so no desk can skip it:
+
+1. `preview ID --card` reads the chat and puts what it saw on the card: `Chat read at 10:41: newest message 2026-01-05 10:38`.
+   The draft keeps only message ids, hashes, times and whose they are, never text or names. A card whose chat couldn't be
+   read says `Chat NOT READ: why` and can't be approved.
+2. `send ID` reads the chat again as its last step before it spends the approval, and compares. Any change stops it: nothing
+   is sent, the approval is used up, the command prints `STOPPED`, and DECIDE gets one line with how many messages came and
+   when. The draft needs a new card and a new `send N`. Nothing retries it.
+
+**What counts as a change.** On the safe side: a new message from anyone, an edit, a message that is gone (unsent or
+deleted), and the human's own message typed elsewhere, since it may have answered already. Messages adds tapbacks. A chat
+that can't be read, is cut short, is too old, is older than the card's own read or is another chat counts too. The newest 50
+messages of the last 30 days are compared one by one. Behind those, the number of messages and one hash over the list are
+compared, so a message that came in late with an old date stops the send too.
+
+**Which sends are checked.**
+
+| App | How the kit sends | Read again before the send |
+|---|---|---|
+| Teams, or Messages through your own `send.command` | the adapter | yes, with `replies.APP`; without that setting nothing can be approved or sent |
+| Messages, built in | the Messages app | yes, from the Mac's own Messages database, every service (iMessage, SMS, RCS) of that address or group |
+| Jira, `jira.sender` `rest` | one POST | yes, the issue's comments through the same API |
+| Jira, `jira.sender` `mcp` or a command | OUTBOX's MCP tool, or your command | only with `replies.jira`; else no, and the card says `Chat not read` and that nothing checks for a new reply |
+| Email, Slack, anything else | the human copies and sends | no: the kit sends nothing, and the human sees the chat when they paste |
+
+**The setting.** `replies.APP` in `outbox.json` has `command`, an argv list with `{thread}` and optionally `{since}` (UTC
+ISO time). For Teams through whosaid, add this line at the top level:
+
+```json
+"replies": {"teams": {"command": ["whosaid", "teams", "live", "--chat", "{thread}", "--since", "{since}", "--limit", "200", "--json"], "format": "whosaid", "status": ["whosaid", "teams", "status", "--json"]}}
+```
+
+`format` is `fleet` (the default) or `whosaid`. With `fleet` the command prints one JSON object: `{"chat": THREAD, "as_of":
+UTC-TIME, "messages": [{"id", "at", "own", ...}]}`, with every message since `{since}`, or at least the newest 50. `as_of` is
+the time up to which the list is complete. Every time names its zone (`Z` or `+02:00`): one without counts as not read. Every other field of a message only goes into its hash, so add the text and the
+edit time. `whosaid` also needs `status`, whose `written_at` says how fresh whosaid's copy of Teams is; it is asked before the
+messages, so a newer copy never vouches for an older list. `max_age` (seconds,
+default 120, for whosaid 600, at most 3600) is how old a read may be. `fleet doctor` names the line when it is missing.
+`fleet outbox read-check --app teams --thread ID` proves one chat can be read: it sends, stages and records nothing and
+prints counts and times only.
+
+**What is still open.** A reply that lands between the end of the second read and the press isn't seen. The approval is spent
+at most 10 seconds after the read (a slower run refuses), then the adapter needs its own time to press. whosaid reads its
+copy of Teams, so a reply can also be up to `max_age` old and not there yet. whosaid leaves out reactions and replies that
+are only a card or a file. With Jira over MCP, OUTBOX posts some time after the check. The same person writing from another
+address is another chat, and isn't seen. A human who pressed Send in the app has sent it: the check can't take that back.
+
+**Crashes and two sends at once.** The stop is one journal row written before the ledger, so a run that dies in between
+still ends with the approval used up, and `fleet outbox tick` sends DECIDE a line that was lost. Two sends of one draft can
+both read the chat; the spend under the lock lets one through.
+
+### Draft numbers in OUTBOX's messages (#891)
+
+A number belongs to one card. It stops being current when the draft's text, chat, attachments, mentions or way out change,
+when the card is 2 hours old, and when its approval is used, voided or stopped. `fleet outbox tell ID` writes DECIDE the
+ready line with the number of that moment, or says there is no current card. `peer_send`, `fleet send` and every text field of
+`decision_open`, `decision_revise` and `decision_refresh` from OUTBOX are refused when they name a number that isn't current,
+or the current number of another draft than the one they name; the refusal gives the right one. An old `send N` approves
+nothing, and its refusal names the current number. A side run's message to its own OUTBOX isn't checked.
+
 ### The send receipt (`{approval_file}`)
 
 `fleet outbox send` writes the receipt at send time, not at approve, into a private `outbox/send-XXXXXXXX/`
@@ -501,6 +563,7 @@ never message text; the adapter's error output is not logged either, because it 
              "posted": [argv, "{thread}", "{since}", "{body_file}"], "arrived": [argv, "{thread}", "{since}", "{body_file}"]},
  "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"],
           "apps": ["teams"], "not_delivered_exit": []},
+ "replies": {"teams": {"command": [argv, "{thread}", "{since}"], "format": "fleet" | "whosaid", "status": [argv], "max_age": 120}},
  "switches": {"teams": false, "messages": false, "jira": false}, "copy": {"command": [argv, "{body_file}"]},
  "jira": {"api": "https://jira.example.com", "auth": {"type": "basic", "user": "me@example.com", "token": "keychain:NAME"}}}
 ```

@@ -5699,7 +5699,18 @@ def t_peer_send(args):
         if to != parent:
             raise ValueError("side run %s can send only to its parent lane %s, not %s" % (sid, parent, to))
         return deliver("%s/%s" % (parent, sid), to, text, record_only=passive)
-    return deliver(_sender(args), to, text, record_only=passive)
+    sender = _sender(args)
+    outbox_numbers(sender, text)
+    return deliver(sender, to, text, record_only=passive)
+
+
+def outbox_numbers(sender, *texts):
+    """Issue #891: a draft number OUTBOX writes by hand must be the draft's current one."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fleet_outbox_numbers as numbers
+    numbers.check(sender, load_roster(), state_dir(), *texts)
 
 
 def t_peer_inbox(args):
@@ -6475,6 +6486,7 @@ def t_decision_refresh(args):
     ttl = _clean_ttl(args.get("ttl"), row)
     ra = _clean_recheck(args.get("recheckAfter"), row)
     note = " ".join(str(args.get("note") or "").split())[:300]
+    outbox_numbers(by, note)
 
     def fn(r):
         if r.get("status") != "open":
@@ -6531,6 +6543,7 @@ def t_decision_open(args):
     q = args.get("question")
     check_question(q)
     asker = _sender(args)
+    outbox_numbers(asker, q, json.dumps([args.get("options"), args.get("claims")], ensure_ascii=False))
     allow = args.get("allow")
     if allow is not None:
         if not isinstance(allow, list) or not set(allow) <= set(ALLOW_TYPES):
@@ -7648,6 +7661,8 @@ def t_decision_revise(args):
     askers = current_askers(row) if row is not None else []
     if row is not None and by not in askers and by != desk_name():
         raise revise_refusal(row, askers)
+    outbox_numbers(by, str(args.get("question") or ""), why,
+                   json.dumps([args.get("options"), args.get("claims")], ensure_ascii=False))
     res = fleet_decisions.revise(did, question=args.get("question"), options=args.get("options"),
                                  claims=args.get("claims"), why=why, source=args.get("source"), by=by,
                                  pr=args.get("pr"))

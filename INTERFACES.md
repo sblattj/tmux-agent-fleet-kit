@@ -1263,6 +1263,12 @@ State: `$FLEET_STATE/outbox/` (dir 700): `ledger.json` id -> {id, chat, topic, s
 `bodies/<id>.md` (600), `living.json` (reminders and questions), `parts/<sha256>.md` (merged texts). States: drafted,
 verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX_CONFIG`, else
 `${FLEET_CONFIG_DIR:-~/.config/fleet}/outbox.json` (`docs/outbox.example.json` for whosaid drafts, `docs/outbox.whosaid-ledger.example.json` for drafts added here; both ship with sending off); no file = no adapter and send off.
+- `fleet outbox tell ID [--note TEXT]` (#891, OUTBOX or the human): writes DECIDE the `[outbox ready]` line for a verified or
+  staged draft, with the number its card has now, or that it has no current card. `peer_send`, `fleet send`, `decision_open`,
+  `decision_revise` and `decision_refresh` from OUTBOX are refused when their text names a draft number that isn't current or is
+  another draft's, with the current one in the refusal.
+- `fleet outbox read-check --app APP --thread ID` (#890): reads one chat the way the reply check does, and prints OK or FAIL
+  with counts and times. No draft, no approval, nothing staged, sent or recorded.
 - `fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
   [--app APP] [--thread ID] [--attachment FILE ... | --clear-attachments] [--mention NAME ... | --clear-mentions]`:
   `OK ID drafted (chat C ...)`. `--mention NAME` (#731, repeat in order; one line, no leading `@`, no repeats) is a person to
@@ -1392,6 +1398,11 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   `--dry-run` against a receipt bound to the approval; its last line must be JSON `ok: true`, `result: "dry-run"`, `hash`
   equal to the approved text's hash and `target` equal to the tab, else `FAIL ... read-back ...; nothing was sent and the
   approval still counts`, exit 1 (log event `readback`). With no Teams tab in the browser (the Teams app) neither runs.
+  Reply check (#890): last, the chat is read again (`replies.APP`, the Messages database, or Jira's comments) and compared
+  with the read behind the approved card. Anything new, edited or gone, or a chat that can't be read, spends the approval as
+  `not-sent` by `new-reply`, sends nothing, tells DECIDE and exits 1 with `STOPPED`; only a new card and a new send N go on.
+  Email and Slack are copied by the human, so nothing is read for them; Jira over MCP or a command is read only with
+  `replies.jira`, and its card says when it isn't. docs/design/outbox-desk.md, "The reply check".
   Spends the approval and sets `delivery-unclear` first, then runs the command. `{approval_file}` is the receipt,
   written now (not at approve) and deleted when the command returns; keys and the refusal list for a custom command:
   docs/design/outbox-desk.md, "The send receipt". The native whosaid receipt (`mid: null`, or a string message id from 1.66.0) counts under either format. Exit 0 with a valid receipt makes it `sent`.

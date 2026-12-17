@@ -40,7 +40,8 @@ class Sends(C.Box):
         config = self.box.root / "outbox.json"
         config.write_text(json.dumps({"send": {
             "enabled": True, "snapshot": True, "unconfirmed_exit": [3],
-            "command": [str(self.adapter), "{id}", "{approval_file}"]}, "switches": {"teams": True}}))
+            "command": [str(self.adapter), "{id}", "{approval_file}"]}, "switches": {"teams": True},
+            "replies": {"teams": {"command": [sys.executable, str(Path(__file__).resolve().parent / "outbox_reader.py"), "{thread}"]}}}))
         self.box.env["FLEET_OUTBOX_CONFIG"] = str(config)
 
     def desk(self, role, *argv, code=0):
@@ -54,7 +55,7 @@ class Sends(C.Box):
     def draft(self, text, mid="note"):
         body = self.box.root / "body.txt"
         body.write_text(text)
-        self.fleet("outbox", "add", mid, "--app", "teams", "--chat", mid, "--text-file", str(body), name="", role="")
+        self.fleet("outbox", "add", mid, "--app", "teams", "--chat", mid, "--thread", "t-" + mid, "--text-file", str(body), name="", role="")
         self.fleet("outbox", "verify", mid, name="", role="")
 
     def preview(self, mid="note"):

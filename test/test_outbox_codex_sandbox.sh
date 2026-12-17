@@ -85,14 +85,14 @@ urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:$PORT/send", dat
 print('{"sent": true, "messageId": "mid-1"}')
 EOS
 chmod +x "$T/bin/stub-send"
-printf '{"switches": {"teams": true}, "send": {"enabled": true, "snapshot": true, "command": ["%s", "{id}", "{approval_file}"]}}\n' \
-  "$T/bin/stub-send" > "$FLEET_CONFIG_DIR/outbox.json"
+printf '{"switches": {"teams": true}, "replies": {"teams": {"command": ["python3", "%s", "{thread}"]}}, "send": {"enabled": true, "snapshot": true, "command": ["%s", "{id}", "{approval_file}"]}}\n' \
+  "$HERE/outbox_reader.py" "$T/bin/stub-send" > "$FLEET_CONFIG_DIR/outbox.json"
 curl -s -m3 -o /dev/null -X POST -d x "http://127.0.0.1:$PORT/control"
 eq "control: curl outside the sandbox reaches the stub chat" 1 "$(chat control)"
 
 for m in m1 m2; do
   printf 'note %s for the chat\n' "$m" > "$T/$m.txt"
-  "$FLEET" outbox add "$m" --app teams --chat "chat-$m" --text-file "$T/$m.txt" >/dev/null 2>&1
+  "$FLEET" outbox add "$m" --app teams --chat "chat-$m" --thread "t-$m" --text-file "$T/$m.txt" >/dev/null 2>&1
   "$FLEET" outbox verify "$m" >/dev/null 2>&1
 done
 card=$(as lane:decide:DECIDE "$FLEET" outbox preview m1)

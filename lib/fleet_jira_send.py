@@ -55,6 +55,7 @@ REASONS = {
     "no-auth": "outbox.json has no usable jira.auth (type basic or bearer, token keychain: or cmd:)",
     "no-token": "the Jira token didn't resolve; AUTH was asked for it",
     "no-answer": "the Jira server couldn't be reached, so nothing was sent",
+    "read-failed": "the Jira server answered the read with an error, so nothing was sent",
     "http-400": "Jira refused the comment as malformed (400)",
     "http-401": "Jira refused the token (401); AUTH was asked for it",
     "http-403": "Jira says this account may not comment on that issue (403)",
@@ -458,6 +459,37 @@ def post(api, key, body, authorization):
         except Exception:  # anything after the first byte: only the human can say what came of it
             return UNCLEAR
         raise NotSent(code)  # a complete 4xx answer: Jira refused it, nothing was posted
+    finally:
+        conn.close()
+
+
+def comments(api, key, authorization, most):
+    """The issue's newest comments and how many it has (#890, the reply check). One GET; NotSent when it can't be read."""
+    u = urllib.parse.urlsplit(api)
+    kind_ = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+    conn = kind_(u.hostname, u.port, timeout=CONNECT_TIMEOUT)
+    try:
+        try:
+            conn.connect()
+            conn.sock.settimeout(answer_timeout())
+            conn.request("GET", "/rest/api/2/issue/%s/comment?orderBy=-created&maxResults=%d" % (key, most), headers={
+                "Authorization": authorization, "Accept": "application/json", "User-Agent": USER_AGENT})
+            r = conn.getresponse()
+            raw = r.read((8 << 20) + 1)
+        except (OSError, http.client.HTTPException):
+            raise NotSent("no-answer")
+        if r.status != 200:
+            code = "http-%d" % r.status
+            raise NotSent(code if code in REASONS else "http-4xx" if 400 <= r.status < 500 else "read-failed")
+        try:
+            got = json.loads(raw.decode("utf-8"))
+            rows, total = got["comments"], got["total"]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            raise NotSent("no-answer")
+        if len(raw) > 8 << 20 or type(total) is not int or not (
+                isinstance(rows, list) and all(isinstance(x, dict) for x in rows)):
+            raise NotSent("no-answer")
+        return rows, total
     finally:
         conn.close()
 

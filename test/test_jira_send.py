@@ -34,6 +34,17 @@ class Stub(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def do_GET(self):
+        """The issue's comments, newest first: the reply check's read (#890). Kept apart from the posts."""
+        srv = self.server
+        srv.reads.append({"path": self.path, "auth": self.headers.get("Authorization")})
+        rows = srv.comments
+        out = json.dumps({"total": len(rows), "comments": rows} if srv.read_status == 200 else {}).encode()
+        self.send_response(srv.read_status)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
     def do_POST(self):
         srv = self.server
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
@@ -68,6 +79,7 @@ class JiraSend(living.LivingBase):
         self.srv = ThreadingServer(("127.0.0.1", 0), Stub)
         self.srv.daemon_threads = True
         self.srv.requests, self.srv.mode = [], {}
+        self.srv.reads, self.srv.comments, self.srv.read_status = [], [], 200
         self.srv.arrived, self.srv.release = threading.Event(), threading.Event()
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.server_close)
@@ -260,16 +272,21 @@ class JiraSend(living.LivingBase):
         self.assertEqual(len(self.requests()), 2)
 
     def test_a_missing_token_sends_nothing_and_asks_auth(self):
+        self.ready()
+        self.approve("j1")
         self.secret.unlink()
-        out = self.go(rc=1)
+        out = self.send("j1", rc=1)  # the reply check needs the token too, and finds out first (#890)
         self.assertIn("the Jira token didn't resolve", out)
         self.assertEqual(self.requests(), [])
         self.assertEqual(self.state_of(), "verified")
         self.assertEqual(len(self.auth_asks()), 1)
 
     def test_a_server_that_isnt_there_sends_nothing(self):
+        self.ready()
+        self.approve("j1")
+        self.srv.shutdown()
         self.srv.server_close()
-        out = self.go(rc=1)
+        out = self.send("j1", rc=1)
         self.assertIn("couldn't be reached", out)
         self.assertEqual(self.state_of(), "verified")
 
@@ -327,6 +344,47 @@ class JiraSend(living.LivingBase):
         for md, want in cases:
             with self.subTest(md=md):
                 self.assertEqual(j.to_jira(md), want)
+
+
+class JiraReplies(JiraSend):
+    """#890: the issue's comments are read for the card and right before the post."""
+
+    def comment(self, n, body="private words Zq81", **kw):
+        at = time.strftime("%Y-%m-%dT%H:%M:%S.000+0000", time.gmtime())
+        return {"id": str(n), "author": {"accountId": "a-1"}, "body": body, "created": at, "updated": at, **kw}
+
+    def test_a_new_or_edited_comment_stops_the_post(self):
+        for n, change in enumerate((lambda c: c.insert(0, self.comment(99)), lambda c: c[0].update(body="other"),
+                                    lambda c: c.pop())):
+            with self.subTest(n):
+                self.srv.comments = [self.comment(1)]
+                mid, key = "r%d" % n, "ABC-%d" % (20 + n)
+                self.ready(mid, key=key)
+                self.approve(mid)
+                change(self.srv.comments)
+                out = self.send(mid, rc=1)
+                self.assertIn("STOPPED", out)
+                self.assertNotIn("private", out)
+                self.send(mid, rc=1)
+        self.assertEqual(self.requests(), [])
+        self.assertTrue(self.srv.reads[0]["path"].startswith("/rest/api/2/issue/ABC-20/comment?"))
+        self.assertEqual(self.srv.reads[0]["auth"], "Basic " + BASIC)
+
+    def test_comments_that_cant_be_read_stop_the_post(self):
+        self.ready()
+        self.approve("j1")
+        self.srv.read_status = 500
+        out = self.send("j1", rc=1)
+        self.assertIn("couldn't be read", out)
+        self.assertIn("answered the read with an error", out)
+        self.assertEqual(self.requests(), [])
+        self.assertIn("NOT READ", self.card("j1")[0])
+
+
+# the parent's cases ran once already
+for _name in [n for n in dir(JiraSend) if n.startswith("test_")]:
+    if _name not in vars(JiraReplies):
+        setattr(JiraReplies, _name, None)
 
 
 if __name__ == "__main__":

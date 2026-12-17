@@ -74,7 +74,9 @@ def scenario(root, fleet, fleet_as, adapter, when):
     state = root / f"state-{when}"
     state.mkdir()
     config = root / f"outbox-{when}.json"
-    config.write_text(json.dumps({"switches": {"teams": True}, "send": {
+    config.write_text(json.dumps({"switches": {"teams": True},
+        "replies": {"teams": {"command": [sys.executable, str(Path(__file__).resolve().parent / "outbox_reader.py"), "{thread}"]}},
+        "send": {
         "enabled": True, "snapshot": True, "command": [str(adapter), "{id}", "{approval_file}"],
     }}))
     env = dict(os.environ, FLEET_STATE=str(state), FLEET_OUTBOX_CONFIG=str(config))
@@ -92,7 +94,7 @@ def scenario(root, fleet, fleet_as, adapter, when):
 
     message = root / "body.txt"
     message.write_text("Crash test message.\n")
-    command([*cli, "add", mid, "--app", "teams", "--chat", mid, "--text-file", str(message)])
+    command([*cli, "add", mid, "--app", "teams", "--chat", mid, "--thread", "t-" + mid, "--text-file", str(message)])
     command([*cli, "verify", mid])
     card = json.loads(command([*decide, "preview", mid]))
     command([*decide, "approve", mid, "--version", card["version"], "--words", f"send {card['number']}"])

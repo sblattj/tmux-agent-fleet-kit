@@ -15,7 +15,9 @@ One line per kit file the installers place, with a verdict:
             version outbox.json needs (issue #599: 1.64.0 for send --approval-file, 1.65.0 for drafts stage-file or
             send --snapshot, 1.66.0 for adapter.posted)
   edited    a copy that matches neither this kit nor any release
-  missing   not installed
+  missing   not installed, or (outbox-replies, issue #890) an app whose drafts go out from here has no replies.APP
+            setting in outbox.json, so the kit can't look for a new reply and sends nothing: the fix is the exact line;
+            with sending switched off it is only optional
   foreign   a symlink, file or MCP entry that points at something else, or a desk.sh that is not the kit's
   ok        present and current (the CLAUDE.md import, the desk goal file, the Claude Code plugin, a live desk's
             role text)
@@ -66,8 +68,10 @@ with that cli, or the kit's own files in its config. Any other CLI with a config
 Env: FLEET_PREFIX (~/.local)  FLEET_CONFIG_DIR / XDG_CONFIG_HOME  FLEET_STATE  FLEET_DESK_GOAL  FLEET_AGY_HOME (~/.gemini)
      FLEET_CLIS  FLEET_OUTBOX_CONFIG  FLEET_WHOSAID_VERSION_TIMEOUT (5 seconds)
 """
+import contextlib
 import fcntl
 import glob
+import io
 import json
 import os
 import re
@@ -1631,6 +1635,30 @@ def check_whosaid():
                  wv.fix(c) if verdict == "stale" else None, c["reason"])]
 
 
+def check_outbox_replies():
+    """Issue #890: a send stops when its chat can't be read again, so a box that sends needs replies.APP in outbox.json.
+    Missing is a finding only where that app is sent from here; with sending off it is a note."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import fleet_outbox
+    try:
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            cfg = fleet_outbox.load_config()
+            rows = fleet_outbox.replies.unset(cfg) if os.path.exists(cfg["path"]) else []
+    except (Exception, SystemExit):
+        return []  # an outbox.json that can't be read is the whosaid item's finding
+    out = []
+    for app, way, fix in rows:
+        name = "outbox.json reads %s chats before a send" % app
+        if way == "send":
+            out.append(item("outbox-replies", name, cfg["path"], "missing", fix,
+                            "no replies.%s: every %s send stops until it is there" % (app, app)))
+        else:
+            out.append(item("outbox-replies", name, cfg["path"], "optional", None,
+                            "%s sending is off on this box, so nothing needs it; before turning it on, %s" % (app, fix)))
+    return out
+
+
 def doctor():
     """Issue #284: the Claude and agy items only for a CLI the kit is in use for; any other CLI whose config dir is
     here gets one `optional` cli item instead (never a finding)."""
@@ -1652,7 +1680,7 @@ def doctor():
         items += check_agy_settings() + check_agy_auth_totp() + check_agy_quota() + check_agy_mesh()
     if cli_in_use("codex")[0]:
         items += check_codex_limit()
-    return items + check_tmux_guard_login() + check_tmux_socket() + check_info_pane() + check_desk_goal() + check_roles() + check_codex_model() + check_desk_roles() + check_desk_registration() + check_desk_doorbell() + check_whosaid()
+    return items + check_tmux_guard_login() + check_tmux_socket() + check_info_pane() + check_desk_goal() + check_roles() + check_codex_model() + check_desk_roles() + check_desk_registration() + check_desk_doorbell() + check_whosaid() + check_outbox_replies()
 
 
 def roles_main(rest):

@@ -22,6 +22,7 @@ cat > "$SB/whosaid" <<EOS
 #!/usr/bin/env bash
 # stub whosaid: a store of \$D/<id>.json, a compose box per thread under \$FX/box, one press marker per send
 D="$T/drafts"; FX="$FX"
+[ "\${1:-}" = teams ] && exec python3 "$HERE/outbox_whosaid_teams.py" "\$@"
 [ "\${1:-}" = drafts ] || exit 2
 echo "\$*" >> "\$FX/calls"
 sha() { shasum -a 256 "\$1" | cut -d' ' -f1; }

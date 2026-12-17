@@ -436,10 +436,11 @@ class Living(LivingBase):
         # check(m, "stage") gate, so the stage row covers which states allow it. jira-body and jira-posted (#724) act
         # only on an unclear draft whose Jira MCP post ticket matches the attempt, and check that themselves
         # (test_jira_mcp_send covers them). check-delivery and delivery-answer (#778) act only on a draft OUTBOX sent with a
-        # delivery check, and check that themselves (test_outbox_send_delivered covers them)
+        # delivery check, and check that themselves (test_outbox_send_delivered covers them). tell (#891) and read-check
+        # (#890) change no state (test_outbox_current_draft_number and test_outbox_new_reply_stops_send cover them)
         self.assertEqual(commands - set(table),
                          reads | {"sync", "tick", "refresh", "refresh-dispatch", "mark-staged", "jira-body", "jira-posted",
-                                  "check-delivery", "delivery-answer"})
+                                  "check-delivery", "delivery-answer", "tell", "read-check"})
         self.assertEqual({n.rstrip("+").split("-")[0] for n in names}, set(states) | {"unclear"})
         self.assertEqual(len(names), len(set(names)))  # the generated method of each state is in the class
         self.assertEqual(sorted(x for x in dir(self) if x.startswith("test_each_verb_against_state_")),

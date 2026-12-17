@@ -52,7 +52,7 @@ SANDBOX += ["features.%s=false" % f for f in FEATURES_OFF]
 # The `fleet outbox` verbs OUTBOX may run through the MCP tool. Never preview, cards, approve, mark-sent, mark-unsent, answer
 # or copy (DECIDE's, or the human's); fleet_outbox.py checks the live calling desk for each of them anyway.
 OUTBOX_VERBS = ("add", "verify", "stage", "drop", "drop-ask", "merge", "recheck", "ll", "show", "sync", "status",
-                "switches", "log", "send", "repair-approvals", "config", "check-delivery")
+                "switches", "log", "send", "repair-approvals", "config", "check-delivery", "tell", "read-check")
 
 
 def mcp_servers(codex_home):

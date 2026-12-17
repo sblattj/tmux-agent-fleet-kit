@@ -335,6 +335,7 @@ class FleetTests(unittest.TestCase):
         adapter = [sys.executable, str(self.adapter)]
         self.config.write_text(json.dumps({
             "switches": {"teams": True},
+            "replies": {"teams": {"command": [sys.executable, str(Path(__file__).resolve().parent / "outbox_reader.py"), "{thread}"]}},
             "adapter": {"format": adapter_format, "list": adapter + ["list", "{id}"],
                         "show": adapter + ["show", "{id}"]},
             "send": {"enabled": True, "snapshot": True,
@@ -352,9 +353,11 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(result.returncode, rc, result.stdout)
         return result.stdout
 
-    def draft(self, draft, chat=None, *args, text="Preview a fixture.\n"):
+    def draft(self, draft, chat=None, *args, text="Preview a fixture.\n", thread=True):
         body = self.root / "body"
         body.write_text(text)
+        if thread and "--thread" not in args:  # a card whose chat can't be read takes no approval (#890)
+            args = (*args, "--thread", "t-" + (chat or draft))
         self.run_fleet("add", draft, "--chat", chat or draft, "--app", "teams", "--text-file", str(body), *args)
         self.run_fleet("verify", draft)
 
@@ -465,7 +468,8 @@ class FleetTests(unittest.TestCase):
                     output, _ = process.communicate(timeout=10)
                     (self.root / "slow-show").unlink()
                 self.assertEqual(process.returncode, 4 if verb == "approve" else 1, output)
-                self.assertIn("draft changed while reading", output)
+                # a card reads the draft once more, for its chat (#890), before the read that is checked again
+                self.assertRegex(output, "draft changed while reading" if verb != "preview" else "draft changed")
                 self.assertFalse((self.root / "dispatches").exists())
 
     def test_nonregular_attachment_does_not_wait_on_fifo(self):
@@ -1269,7 +1273,7 @@ class FleetTests(unittest.TestCase):
 
     def test_local_preview_under_whosaid_requires_thread(self):
         self.mode("whosaid")
-        self.draft("local")
+        self.draft("local", thread=False)
         before = self.ledger.read_bytes()
         reason = self.run_fleet("preview", "local", desk="decide", rc=1)
         self.assertIn("thread", reason)
