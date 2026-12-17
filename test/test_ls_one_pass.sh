@@ -26,6 +26,7 @@ stub() { # helper-file stub-output-file
 }
 stub fleet_pane_owner.py lanes
 stub fleet_items.py itags
+stub fleet_lane_decisions.py dtags  # issue #854: it imports fleet_items, so the stub above would print twice
 stub fleet_mesh.py mesh
 stub fleet_side.py sides
 stub fleet_cost_mode.py cost
@@ -50,7 +51,7 @@ gen() { # count
 import json, os, random, sys
 n, roster, stub = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 random.seed(517)
-r, lanes, acp, mesh, itags, sides = {}, [], [], [], [], []
+r, lanes, acp, mesh, itags, dtags, sides = {}, [], [], [], [], [], []
 names = ['lane-%04d' % i for i in range(n)]
 random.shuffle(names)
 for i, name in enumerate(names):
@@ -68,6 +69,7 @@ for i, name in enumerate(names):
     elif i % 4 == 1: mesh.append('%s no' % name)
     if i % 37 == 0: mesh.append('%s no' % name)
     if i % 50 == 0: itags.append('%s\titems=2 bundle="share one file"' % name)
+    if i % 45 == 0: dtags.append('%s\tdecisions=Q%d,Q%d' % (name, 1000 + i, 2000 + i))  # issue #854; i=0, 450 also carry items
     if i % 7 == 0: row['role'] = 'worker'; row['cliSource'] = 'fallback'; row['fallbackReason'] = 'a reason'
     elif i % 7 == 1: row['role'] = 'decide'
     elif i % 7 == 2: row['cliSource'] = 'roles.toml'
@@ -75,7 +77,7 @@ for i, name in enumerate(names):
     r[name] = row
 json.dump(r, open(roster, 'w'), indent=2)
 w = lambda f, lines: open(os.path.join(stub, f), 'w').write(''.join(l + '\n' for l in lines))
-w('lanes', lanes); w('acp_alive', acp); w('mesh', mesh); w('itags', itags); w('sides', sides)
+w('lanes', lanes); w('acp_alive', acp); w('mesh', mesh); w('itags', itags); w('dtags', dtags); w('sides', sides)
 w('sides-gone', ['  -> S9999 gone parent-x']); w('cost', ['cost mode: on (test)']); w('night', ['night mode: off (test)'])
 EOF
 }
@@ -88,13 +90,16 @@ roster, stub = sys.argv[1], sys.argv[2]
 read = lambda f: open(os.path.join(stub, f)).read().split('\n') if os.path.exists(os.path.join(stub, f)) else []
 r = json.load(open(roster))
 lanes = set(read('lanes')); acp = set(x for x in read('acp_alive') if x)
-mesh, itag, side = {}, {}, {}
+mesh, itag, dtag, side = {}, {}, {}, {}
 for l in read('mesh'):
     w = l.split()
     if w and w[0] not in mesh: mesh[w[0]] = w[1] if len(w) > 1 else ''
 for l in read('itags'):
     w = l.split('\t')
     if w[0] and w[0] not in itag: itag[w[0]] = w[1] if len(w) > 1 else ''
+for l in read('dtags'):
+    w = l.split('\t')
+    if w[0] and w[0] not in dtag: dtag[w[0]] = w[1] if len(w) > 1 else ''
 for l in read('sides'):
     w = l.split('\t')
     if w[0]: side.setdefault(w[0], []).append(w[1] if len(w) > 1 else '')
@@ -107,6 +112,7 @@ for name in sorted(r):
     if f(row.get('transport')) == 'acp': pane = 'acp'; alive = 'alive' if name in acp else 'dead'
     else: alive = 'alive' if name in lanes else 'dead'
     t = itag.get(name, '')
+    if dtag.get(name): t = (t + ' ' if t else '') + dtag[name]
     d = ''  # issue #754: a worker off the configured default (no roles.toml here: claude) is marked
     if f(row.get('role')) in ('worker', '') and f(row.get('mode')) != 'desk' and f(row.get('cli')) != 'claude':
         d = ' cli-default=claude source=' + (f(row.get('cliSource')) or 'unknown')

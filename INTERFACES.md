@@ -4850,3 +4850,26 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
 - `fleet tick` prints `bundled: <name> goal names N items (...) with no bundle reason; ...` for a live worker lane whose
   current goal file names 2+ refs with no reason (a goal edited after launch, or a lane started before #152).
 - A forwarded `TASK`'s second line starts `Items: N (refs): expect N lanes or more, ...`.
+
+## The decision that authorized a lane (issue #854)
+
+- `lib/fleet_lane_decisions.py`. A call id is a capital `Q` and digits (`Q123`, normalized: `Q007` is `Q7`); a lowercase
+  `q` (a lane name such as `kit-x-q123`) is not one. Sources, first hit wins: `flag` (`fleet launch --decision Qn[,Qn]`,
+  repeatable, `123` means `Q123`), `goal-field` (the goal JSON's `authorizedBy`, set by `fleet-goal new --decision`),
+  `task-line` (a `TASK ... by human:Qn` line in the launch text), `goal-text` (the `Qn` refs in the goal statement and
+  its `parent`). The goal's `decisions` list is never a source: it holds the lane's own answered calls. A prompt launch
+  counts only the flag and TASK lines.
+- Every new goal or prompt launch is checked, and any launch with `--decision`; a resume or handoff relaunch without the
+  flag keeps the row's ids. A malformed `--decision` fails `FAIL --decision takes call ids like Q123 ...` before
+  anything is written, dry runs too; a dry run prints `## decisions Q1,Q2 source=S`.
+- With ids, the roster row gets `decisionIds` (list) and `decisionSource`, and `$FLEET_STATE/routing-log.jsonl` gets
+  `{at, name, kind: "decisions", decisionIds, decisionSource}`. No ids: nothing is written.
+- `fleet ls` appends `decisions=Q1,Q2` to a lane with ids.
+- Goal JSON: optional `authorizedBy`, a non-empty list of `Q<digits>` strings (`fleet-goal check` validates it).
+- Python API (stdlib, no lock): `lanes_by_decision(roster=None)` -> `{qid: [lane names]}` over every roster row (live,
+  parked and done); `decisions_of(lane, roster=None)` -> the lane's ids (`[]` when none); `lanes_for(qid, roster=None)`
+  -> `[{name, status, role, decisionSource}]`; `index` is `lanes_by_decision`.
+- CLI, read-only, any role: `fleet lane-decisions lanes Qn [--json]` (`<name>\t<status>\t<role>` per lane),
+  `map [--json]` (`<qid>\t<lane>,<lane>`), `ls`. `fleet lane-decisions backfill` lists the rows with no `decisionIds`
+  whose goal file names a Qn (`would set NAME Q1 (goal-field|goal-text)`); `--apply` (ROUTE or the human only) writes
+  them with `decisionSource: "backfill"` and a routing-log row, never touching a row that already has ids.
