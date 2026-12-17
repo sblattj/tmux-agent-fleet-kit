@@ -379,7 +379,7 @@ def _header(e, width):
     parts.append("by " + str(e["asker"] or "?"))
     if e.get("sourceTag"):
         parts.append(e["sourceTag"])
-    if e.get("topic"):
+    if e.get("topic") and e.get("topicFrom") != "lane":  # a topic taken from the asker only repeats `by`
         parts.append("topic " + str(e["topic"]))
     return _parts_wrap(parts, width)
 

@@ -192,6 +192,9 @@ class TestCallSnoozeTopic(Base):
         self.assertEqual((calls["Q10"]["topic"], calls["Q10"]["topicFrom"]), ("widget", "repo"))
         self.assertEqual((calls["Q20"]["topic"], calls["Q20"]["topicFrom"]), ("gadget", "repo"))
         self.assertEqual((calls["Q30"]["topic"], calls["Q30"]["topicFrom"]), ("lane-b", "lane"))
+        text = self.fleet("ll", "--width", "120").stdout
+        self.assertIn("topic widget", text)
+        self.assertNotIn("topic lane-b", text)  # taken from the asker: `by lane-b` already says it
 
     def test_decide_sets_and_changes_a_topic_without_bouncing_a_pick(self):
         shown = self.two_calls()

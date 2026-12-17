@@ -792,7 +792,7 @@ MCP tools: `peer_list {}`, `peer_send {to, text, from?, passive?}`, `peer_inbox 
 `decision_list {status?}`, `decision_answer {id, answer}` (marks answered, delivers to every asking lane; see Messaging routing),
 `decision_report {id, ok, note?}`, `decision_find {text}` (see DECISIONS UI). `decision_open` also takes `allow?: [pick|edit|own|snooze|refuse]` and `topic?: NAME` (#859: one word of letters,
 digits and `. _ / # -`, stored as the row's `topic`; when unset, readers infer it from the subject ref's repo, then the
-asker lane's roster dir repo, then the asker. `ll/lc/lr --json` give `topic` and `topicFrom`: asker|repo|lane. `topic`
+asker lane's roster dir repo, then the asker. `ll/lc/lr --json` give `topic` and `topicFrom`: asker|repo|lane. The `ll` text shows `topic NAME`, except for `lane` (it would repeat `by`). `topic`
 is left out of the pick version and the queue receipt, so a topic change never voids a pick).
 `outbox_verify {id}` (#778, `lib/fleet_outbox_delivered.py`) runs `fleet outbox check-delivery ID --json` and returns
 its JSON line `{id, verified, message_id, server_time, source, reason, checkedAt, thisCheck}`: the delivery read-back
