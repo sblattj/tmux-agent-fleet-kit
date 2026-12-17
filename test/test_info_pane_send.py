@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -74,7 +75,8 @@ class InfoPaneSend(unittest.TestCase):
         pane_cmd = "exec %s info-pane --watch 1" % FLEET
         cls.tmux("-f", "/dev/null", "new-session", "-d", "-s", SESSION, "-x", "130", "-y", "45",
                  "-e", "FLEET_ROLE=", pane_cmd)
-        cls.addClassCleanup(kill_own_tmux, cls.sock)
+        cls.addClassCleanup(cls.check_server_gone)
+        cls.addClassCleanup(cls.stop_server)
         # #717: the attached terminal is 24 rows; keep the 130x45 window, so a whole card fits under the focusbar row
         cls.tmux("set-option", "-w", "-t", SESSION, "window-size", "manual")
         cls.pane = cls.tmux("display", "-p", "-t", SESSION, "#{pane_id}").strip()
@@ -84,6 +86,18 @@ class InfoPaneSend(unittest.TestCase):
         assert wait(lambda: "INFO" in cls.screen()), cls.screen()
         cls.type(cls.human, "3")
         assert wait(lambda: "[3 outbox]" in cls.screen()), cls.screen()
+
+    @classmethod
+    def stop_server(cls):
+        # kill_own_tmux inherits the test runner's environment, unlike cls.tmux.
+        with mock.patch.dict(os.environ, {"TMUX_TMPDIR": cls.env["TMUX_TMPDIR"]}):
+            kill_own_tmux(cls.sock)
+
+    @classmethod
+    def check_server_gone(cls):
+        # Check on the original socket before removing its directory (#866).
+        if cls.tmux("list-sessions", "-F", "#{pid}", check=False).strip():
+            raise AssertionError("private info pane server survived teardown")
 
     # ---- helpers
     @classmethod
