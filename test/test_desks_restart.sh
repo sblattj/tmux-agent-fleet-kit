@@ -18,6 +18,10 @@ export CDP_ARTIFACT_DIR=$T/cdp
 export FLEET_STOP_WAIT=0  # every stop here ends the stub CLI as a leftover pid after the grace: skip the idle grace (#290)
 export FLEET_BG_SESSION=drbg
 export FLEET_DESKS_RESTART_POLL=0.3  # issue #611: shorter waits per restart
+# #889: DECIDE never reads its inbox here, so 10 minutes after its first ask the unread alarm sends ROUTE a line. On a
+# loaded box that is section (7): the alarm's process is older than the FLEET_NO_TYPE_ROLES export there, so it types its
+# pointer into ROUTE's pane and the restart reads "no empty prompt" until its --timeout. Off for this file.
+export FLEET_DECIDE_UNREAD_MIN=1440
 unset FLEET_ROLE FLEET_NAME TMUX TMUX_PANE FLEET_BIN FLEET_NO_DESKS
 W=$T/work
 mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$FLEET_CLAUDE_HOME/sessions" "$W" "$T/bin" "$T/cmd"
@@ -36,6 +40,19 @@ t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; e
 eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2', got '$3')"; FAILS=$((FAILS+1)); fi; }
 has() { printf '%s' "$1" | grep -qF -- "$2"; }
 until_ok() { local n=$1; shift; while [ "$n" -gt 0 ]; do "$@" >/dev/null 2>&1 && return 0; sleep 0.25; n=$((n-1)); done; return 1; }
+# runner_ended DESK: wait until the queued runner is over, pass or fail. It drops its lock on exit, after its last log and
+# inbox line; a killed one leaves the lock, so a dead pid counts too. #889: everything from the idle wait to the last
+# inbox line is dozens of short python and bash starts (6 s on an idle box, over 30 s on a loaded one), so no number of
+# seconds says it is late; its own end does. 300 s is only for a runner that hangs (this file gets 900 s in run_all.py).
+runner_ended() {
+  local lock=$FLEET_STATE/locks/desk-restart-$1 log=$FLEET_STATE/log/desk-restart-$1.log end=$((SECONDS + 300)) p
+  while [ -e "$lock" ]; do
+    p=$(sed -n 's/.* runner pid \([0-9][0-9]*\)$/\1/p' "$log" 2>/dev/null | tail -1)
+    [ -z "$p" ] || kill -0 "$p" 2>/dev/null || return 0
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 0.25
+  done
+}
 # put_cmd LANE: stdin becomes $T/cmd/LANE whole. The stub polls that path every 0.2 s and runs what it finds, so a
 # `cat > "$T/cmd/LANE"` straight there can be taken while still empty: the command never runs (Q822, CI run
 # 48461244672: "the command returns at once" red while the restart worked). Write beside it, then mv in one step.
@@ -149,8 +166,9 @@ sleep 1.5
 t "while the turn runs, DECIDE is not stopped" test "$(pane DECIDE)" = "$oldp"
 t "a second restart while one is pending is refused" bash -c '! FLEET_ROLE=decide FLEET_NAME=DECIDE "$1" desks restart DECIDE --no-proof 2>&1 | grep -q queued' _ "$FLEET"
 status DECIDE idle
-t "after the turn ends, DECIDE's old pane is gone" until_ok 60 gone "$oldp"
-t "the log ends OK restarted" until_ok 60 grep -q "OK restarted DECIDE" "$LOG"
+t "after the turn ends, the runner finishes" runner_ended DECIDE
+t "DECIDE's old pane is gone" gone "$oldp"
+t "the log ends OK restarted" grep -q "OK restarted DECIDE" "$LOG" || sed 's/^/    /' "$LOG"
 t "DECIDE is live on a new pane" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pane DECIDE)" "$oldp"
 t "DECIDE's new pane is live" live DECIDE
 eq "DECIDE resumed its own session (roster)" "$dsid" "$(sid DECIDE)"
@@ -373,6 +391,25 @@ status DECIDE idle
 out=$(MT614=before FLEET_ROLE=route FLEET_NAME=ROUTE bash "$FK2/bin/fleet-desks-restart" DECIDE --no-proof --poll 0.2 --wait 2>&1); rc=$?
 t "#614 control: a script older than the stamp in the same second still FAILs ROLE-CURRENT" has "$out" "ROLE-CURRENT FAIL launch script"
 t "#614 control: that run exits 1" test $rc -eq 1
+
+# ---- (4c) #889: on a loaded box one idle read can outlast --timeout. The desk was idle on that read, so the runner must
+# take its second read and restart it, not say "still busy after Ns ()" with no reason. A python3 shim holds each
+# restart-idle read for 2 s, past --timeout 1; the control, a busy desk under the same shim, still gives up and says why.
+mkdir -p "$T/slow"
+printf '#!/usr/bin/env bash\ncase " $* " in *" restart-idle "*) echo read >> %q; sleep 2 ;; esac\nexec %q "$@"\n' "$T/slow.reads" "$(command -v python3)" > "$T/slow/python3"
+chmod +x "$T/slow/python3"
+p4c=$(pane DECIDE)
+status DECIDE busy
+out=$(PATH="$T/slow:$PATH" FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.2 --timeout 1 --wait 2>&1); rc=$?
+t "slow reads control: a busy desk past --timeout still exits 1" test $rc -eq 1
+t "slow reads control: it says why" has "$out" "still busy after 1s (claude session status busy): nothing stopped" || printf '    %s\n' "$out"
+eq "slow reads control: DECIDE kept its pane" "$p4c" "$(pane DECIDE)"
+status DECIDE idle
+t "setup (4c): DECIDE's pane shows its prompt" until_ok 20 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "^>"' _ "$FLEET_TMUX_SOCKET" "$p4c"
+out=$(PATH="$T/slow:$PATH" FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.2 --timeout 1 --wait 2>&1); rc=$?
+t "slow reads proof: the shim held the idle reads" grep -q read "$T/slow.reads"
+t "slow reads: an idle desk whose first read outlasts --timeout is restarted" test $rc -eq 0 || printf '    %s\n' "$out"
+t "slow reads: DECIDE is on a new pane" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pane DECIDE)" "$p4c"
 
 # ---- (5) issue #180: another process holds the desk's name. The relaunch would FAIL "already live" and leave the desk
 # down, so the runner checks first and stops nothing; a holder that appears after the stop gets one retry, and a

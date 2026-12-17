@@ -19,8 +19,8 @@
 #      attached client a moment ago, no copy mode (issue #171: a restart would drop the human's half-typed text; it is
 #      never submitted or quoted, only the reason is logged), and an empty prompt on screen: a dialog, a menu, a
 #      question picker or any unrecognized screen is busy (issue #179, fail closed), on two reads in a row --poll SECS apart (default 3). A
-#      desk that runs this on itself finishes its turn first. Past --timeout SECS (default 900) it stops waiting, stops
-#      nothing, and reports FAIL with the reason (e.g. "typed text in the input").
+#      desk that runs this on itself finishes its turn first. A read that says busy past --timeout SECS (default 900)
+#      ends the wait: it stops nothing and reports FAIL with the reason (e.g. "typed text in the input").
 #   1b. (issue #180) checks that no other live process of this fleet holds DESK's name outside DESK's pane (a claude
 #      with `-n DESK`, or a sessions/<pid>.json named DESK; lib/fleet_name_holder.py). If one does, the relaunch would
 #      FAIL "already live" and leave DESK down, so it stops nothing and reports FAIL with that pid and its argv.
@@ -497,7 +497,9 @@ runner() {
           if why=$(idle_now "$pane" "$sid"); then break; fi
           ok=0; desks_lock_drop $$  # busy again while it waited for the lock: back to waiting for idle
         fi
-        if [ "$(date +%s)" -ge "$dl" ]; then
+        # #889: give up only on a read that says busy. On a loaded box one read can outlast the time left, and a desk
+        # idle on it gets its second read (idle: go on; busy: this check ends the wait with the reason)
+        if [ "$ok" = 0 ] && [ "$(date +%s)" -ge "$dl" ]; then
           log "FAIL $desk still busy after ${timeout}s ($why): nothing stopped"
           tell "$WHAT of $desk FAILED: still busy after ${timeout}s ($why); nothing was stopped. Log: $LOG"
           return 1

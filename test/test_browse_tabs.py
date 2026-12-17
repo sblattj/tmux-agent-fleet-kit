@@ -28,6 +28,9 @@ ADDRESS = "https://example.test/document?token=PRIVATE-FIXTURE"
 NOW = 1800000000
 # for a command that should end by itself: one took 18 s of a 20 s cap on a CI runner. Under 60, the fixtures' hang.
 CHILD_TIMEOUT = 55
+# for a whole `desks up` or `desks restart`: hundreds of short bash and python starts, no one long wait. A restart that
+# takes 5 s on an idle box was still working at 55 s with 8 busy loops on its 2 CPUs (#889). Only a hang gets here.
+DESKS_TIMEOUT = 300
 
 TOOLKIT = r"""
 import json, os, signal, sys, time
@@ -324,11 +327,11 @@ os.read(r, 1)
             (self.art / f"origin-chrome-{target}.json").write_text(json.dumps(dict(
                 backend="chrome", targetId=target, openedBy="cli", kept=kept, createdAt=1000, label=label)))
 
-    def fleet(self, *args, lane=OWNER, now=NOW, ok=True, **settings):
+    def fleet(self, *args, lane=OWNER, now=NOW, ok=True, timeout=CHILD_TIMEOUT, **settings):
         env = dict(self.env, FLEET_NAME=lane, FLEET_NOW=str(now), FLEET_BROWSE_IDLE_SECS="60")
         env.update(settings)
         result = self.run_child([str(ROOT / "bin" / "fleet"), *args], env=env, text=True,
-                                capture_output=True, timeout=CHILD_TIMEOUT)
+                                capture_output=True, timeout=timeout)
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         else:
@@ -1672,7 +1675,7 @@ esac
         self.fleet("stop", "BROWSE", **opts)
         self.fleet("tick", now=NOW + 60)
         self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", lane=OTHER, ok=False))
-        self.fleet("desks", "up", "--only", "BROWSE", "--resume", "--no-proof", **opts)
+        self.fleet("desks", "up", "--only", "BROWSE", "--resume", "--no-proof", timeout=DESKS_TIMEOUT, **opts)
         self.assert_can_use_and_release(key, "BROWSE")
 
     def test_desks_restart_resumes_existing_tab(self):
@@ -1685,7 +1688,8 @@ esac
   *capture-pane*) printf '❯ \\n' ;;
   *cursor_x*) printf '2\\t0\\t0\\n' ;;
 """, 1).replace("%%88", "%%89"))
-        self.fleet("desks", "restart", "BROWSE", "--no-proof", "--wait", "--poll", "0.1", "--timeout", "30", **opts)
+        self.fleet("desks", "restart", "BROWSE", "--no-proof", "--wait", "--poll", "0.1", "--timeout", "30",
+                   timeout=DESKS_TIMEOUT, **opts)
         self.assert_can_use_and_release(key, "BROWSE")
 
     def test_failed_launch_then_park_does_not_transfer_id_to_unrelated_launch(self):
