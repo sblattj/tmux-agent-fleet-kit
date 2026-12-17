@@ -29,6 +29,16 @@ class Watches(unittest.TestCase):
         with mock.patch.object(ad, "WATCHES", ad.WATCHES + [other]):
             self.assertEqual(ad.watches_on(), [other])
 
+    def test_skip_inactive_lanes_before_reading_the_roster_again(self):
+        rows = {"old": {"status": "parked"}, "ended": {"status": "done"},
+                "AUTH": {"status": "live"}, "legacy": {}}
+        seen = []
+        with mock.patch.object(ad.mesh, "load_roster", return_value=rows) as read:
+            self.assertEqual(ad.scan([("dialog", None, ad._watch_lane)]), [])
+            self.assertEqual(read.call_count, 3)  # snapshot plus a fresh check for each live lane
+            ad.scan([("record", None, lambda name: seen.append(name) or "none")])
+        self.assertEqual(seen, ["AUTH", "legacy"])
+
     def test_desks_first_then_first_row_that_acts_wins(self):
         seen = []
 
