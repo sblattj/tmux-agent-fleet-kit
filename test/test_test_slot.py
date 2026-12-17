@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -37,7 +38,7 @@ class TestSlot(unittest.TestCase):
         self.dir = os.path.join(self.state, "test-slots")
 
     def env(self, **extra):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") and k != "GITHUB_ACTIONS"}
         env.update(FLEET_STATE=self.state)
         env.update(extra)
         return env
@@ -117,8 +118,27 @@ done
     def test_load_cap(self):
         cap = runpy.run_path(os.path.join(HERE, "run_all.py"))["load_cap"]
         self.assertEqual(cap(16, 18, 12.5), 5)
-        self.assertEqual(cap(16, 18, 80), 1)
+        self.assertEqual(cap(16, 18, 80), 4, "one busy moment never makes the whole run serial")
+        self.assertEqual(cap(4, 3, 2.4), 4)
+        self.assertEqual(cap(2, 18, 80), 2, "the floor never exceeds what was asked for or the slot's share")
+        self.assertEqual(cap(1, 18, 0), 1)
         self.assertEqual(cap(4, 18, 0), 4)
+
+    def test_github_runner_keeps_its_workflows_width(self):
+        # a fresh 3-core macOS runner, still busy from its tool install: the workflow's -j 4 stands and no slot is taken
+        admit = runpy.run_path(os.path.join(HERE, "run_all.py"))["admit_parallel"]
+        inherited = {"FLEET_TEST_SLOT": "1", "FLEET_TEST_SLOT_JOBS": "8"}
+        with mock.patch.object(os, "getloadavg", return_value=(9.0, 9.0, 9.0)), \
+                mock.patch.object(os, "cpu_count", return_value=3), \
+                mock.patch.object(os, "execv", side_effect=AssertionError("went for a slot of its own")):
+            with mock.patch.dict(os.environ, self.env(GITHUB_ACTIONS="true"), clear=True):
+                self.assertEqual(admit(4), 4)
+                self.assertFalse(os.path.exists(self.dir), "no slot dir touched")
+            # control: the same load off GitHub, inside a slot this process holds, is trimmed to the slot's share or the floor of 4
+            take = self.slot("take", "--slots", "1", "--holder", "lane-a", "--pid", str(os.getpid()))
+            self.assertEqual(take.returncode, 0, take.stderr)
+            with mock.patch.dict(os.environ, self.env(FLEET_NAME="lane-a", **inherited), clear=True):
+                self.assertEqual(admit(16), min(8, self.status()["held"]["1"]["jobs"], 4))
 
     def test_take_hands_out_n_slots_then_busy_lists_holders(self):
         a = self.slot("take", "--slots", "2", "--holder", "lane-a")

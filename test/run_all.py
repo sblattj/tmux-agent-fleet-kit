@@ -475,12 +475,20 @@ def run_one(unit, outdir, timeout, base_env):
     return label, status, rc, secs, log, tests
 
 
+LOAD_FLOOR = 4  # the width CI and the gate's parts are timed at
+
+
 def load_cap(jobs, cores, load):
-    return max(1, min(jobs, cores - math.ceil(load)))
+    """Trim jobs to the cores the load leaves free, but never below LOAD_FLOOR: load is one reading for the whole run,
+    and a busy moment at the start (an install, the gate's other leg) must not make hours of it serial."""
+    return min(jobs, max(LOAD_FLOOR, cores - math.ceil(load)))
 
 
 def admit_parallel(jobs):
-    """#867: share the gate's pool across worktrees, including named and --set runs."""
+    """#867: share the gate's pool across worktrees, including named and --set runs. A GitHub runner has no other run
+    to share with, and its workflow chose -j, so it keeps that."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return jobs
     slot = os.path.join(ROOT, "bin", "fleet-test-slot")
     if not os.path.isfile(slot):  # standalone runner copies in fixtures
         return jobs

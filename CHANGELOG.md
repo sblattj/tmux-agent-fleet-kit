@@ -29,7 +29,7 @@
 
 ### Fixed
 
-- Release gate legs share the slot's workers, and a plain parallel `python3 test/run_all.py` queues for a test slot too (fixes #867). Four slots each running a full suite put an 18-core Mac at load 40 to 57 and tests timed out. A Mac now defaults to one slot per 12 cores, the gate's two legs split that slot's jobs, and the runner caps its workers by the slot's share and the box's one-minute load. Explicit `TAFK_GATE_JOBS` and `TAFK_GATE_CONCURRENCY` still win.
+- Release gate legs share the slot's workers, and a plain parallel `python3 test/run_all.py` queues for a test slot too (fixes #867). Four slots each running a full suite put an 18-core Mac at load 40 to 57 and tests timed out. A Mac now defaults to one slot per 12 cores, the gate's two legs split that slot's jobs, and the runner caps its workers by the slot's share and the box's one-minute load, never below 4 for load alone; on a GitHub runner the workflow's `-j` stands (fixes #878). Explicit `TAFK_GATE_JOBS` and `TAFK_GATE_CONCURRENCY` still win.
 - The account-dialog watcher skips parked lanes before it looks anything up (fixes #865), so one pass no longer parses the roster once per parked lane.
 - `test/test_info_pane_send.py` ends the info pane it started on its private tmux socket and checks that it is gone (fixes #866). Before, the orphan server kept polling quota after the test.
 - Two senders waking the same lane at once no longer leave a pointer in its input box (fixes #852). The lines are marked woken while the pane lock is still held, so the second sender never pastes a pointer it then has to clear.
