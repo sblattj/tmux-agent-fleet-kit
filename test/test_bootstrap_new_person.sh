@@ -56,7 +56,7 @@ case \$1 in desks|doctor) echo "fleet \$*" >> "\$STUBLOG"; [ "\$1" = doctor ] &&
 exec bash "$ROOT/bin/fleet" "\$@"
 EOS
 # stub tools module: logs its args
-printf '#!/bin/sh\necho "tools $*" >> "$STUBLOG"\necho "    ok: fake-tool 1.0"\nexit "${TOOLS_RC:-0}"\n' > "$STUBS/tools.sh"
+printf '#!/bin/sh\necho "tools $*" >> "$STUBLOG"\necho "toolstty ${FLEET_TOOLS_TTY:-unset}" >> "$STUBLOG"\necho "    ok: fake-tool 1.0"\nexit "${TOOLS_RC:-0}"\n' > "$STUBS/tools.sh"
 chmod +x "$STUBS"/*
 clear_brew() { find "${BREW:?}/bin" -mindepth 1 -delete; }
 SYS=$T/sys; mkdir -p "$SYS" "$T/sshbase"
@@ -153,6 +153,7 @@ t "tty: asks for the GitHub user" has "$out" "GitHub user"
 t "tty: name saved" grep -qx "FLEET_HUMAN='Sam Sample'" "$(RULES)"
 t "tty: github user saved" test "$(jq -r '.prSweep.hosts[0].me' "$(SRC)")" = sam-sample
 t "tty: tools module gets no --yes" grep -Eqx 'tools ?' "$LOG"
+t "tty: tools module reads the same tty (FLEET_TOOLS_TTY)" grep -Fqx "toolstty $TTYFILE" "$LOG"
 : > "$TTYFILE"; out=$(BS)
 t "tty: a saved name is not asked again" bash -c '! printf "%s" "$1" | grep -q "Your name"' _ "$out"
 TTYFILE=; newhome bad

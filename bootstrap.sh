@@ -306,7 +306,7 @@ fleet_bootstrap() {
   else
     local ta=(); [ "$dry" = 0 ] || ta+=(--dry-run); [ -n "$tty" ] || ta+=(--yes); [ -z "$browser" ] || ta+=(--browser "$browser")
     echo "    running: $tmod${ta[*]:+ ${ta[*]}}"
-    if FLEET_BOOTSTRAP_TTY=${tty:-/dev/null} bash "$tmod" ${ta[@]+"${ta[@]}"}; then fb_ok "tools done"
+    if FLEET_BOOTSTRAP_TTY=${tty:-/dev/null} FLEET_TOOLS_TTY=${tty:-/dev/null} bash "$tmod" ${ta[@]+"${ta[@]}"}; then fb_ok "tools done"
     else fb_warn "the tools module failed (above); rerun: fleet bootstrap"; bad=1; fi
   fi
 
