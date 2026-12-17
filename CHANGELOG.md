@@ -25,7 +25,7 @@
 
 ### Changed
 
-- The standing desks start about 16% smaller (refs #527), with no rule dropped. The five role files, `rules/AGENTS.fleet.md` and the fleet mesh tool descriptions are reworded shorter; DECIDE's rare cases moved into the `running-the-decisions-desk` skill, behind pointers in `roles/decide.md`. Each file kept a rule-by-rule checklist, and independent reviewers found no rule lost. Live start tokens (opus) before and after: ROUTE 14982 to 13038, DECIDE 15065 to 11673, AUTH 12807 to 10589, INBOX 11040 to 9481, OUTBOX 11361 to 9891. Codex, OpenCode and Kiro desks also load 730 fewer characters of mesh tool schemas. On the A/B scenarios the new text never scores below the old.
+- The standing desks start about 16% smaller (refs #527), with every rule kept. The five role files, `rules/AGENTS.fleet.md` and the fleet mesh tool descriptions are reworded shorter; DECIDE's rare cases moved into the `running-the-decisions-desk` skill, behind pointers in `roles/decide.md`. Each file kept a rule-by-rule checklist. A second rule-by-rule check against v1.0.31 put back the Codex OUTBOX sandbox rule and 11 wordings the trim had weakened, each held by a test. Live start tokens (opus) before and after: ROUTE 14982 to 13038, DECIDE 15065 to 11673, AUTH 12807 to 10589, INBOX 11040 to 9481, OUTBOX 11361 to 9891. Codex, OpenCode and Kiro desks also load 730 fewer characters of mesh tool schemas. On the A/B scenarios the new text never scores below the old.
 
 ### Fixed
 

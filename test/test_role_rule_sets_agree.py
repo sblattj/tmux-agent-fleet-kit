@@ -55,6 +55,35 @@ def verdicts(role, command):
     return found
 
 
+# Wordings #527's trim cut or garbled, restored for v1.0.32: the shortest piece of each rule that carries its meaning.
+KEPT = {
+    "roles/auth": ["GitHub keeps a push open only about a minute"],
+    "roles/decide": [
+        "`unverified (REASON)` delivery is still sent and is never tried again",
+        "undoes a send recorded on the human's word",
+        "`fleet outbox cards` for every ready draft at once",
+        "`FYI ...` lines from WATCH, LISTEN or INBOX",
+        "`fleet probe due --start` runs the hourly ones",
+        "`ACCOUNT-ROUTE arrived <fleet>` closes it"],
+    "roles/inbox": ["never run either yourself; the notices need nothing beyond the poll"],
+    "roles/outbox": ["delivery-unclear draft on your own"],
+    "rules/AGENTS.fleet.md": [
+        "`$TMUX` wins over `TMUX_TMPDIR`",
+        "`rm -rf` (or any recursive `rm`) a path built from a bare variable"],
+}
+
+
+class RuleTextKept(unittest.TestCase):
+    def test_trimmed_texts_keep_each_rules_meaning(self):
+        """Refs #527: in the .md every CLI but codex gets, and in the codex profile."""
+        gone = []
+        for name, phrases in KEPT.items():
+            for path in ([name] if name.endswith(".md") else [name + ".md", name + ".codex.toml"]):
+                text = (ROOT / path).read_text()
+                gone += [(path, p) for p in phrases if p not in text]
+        self.assertEqual(gone, [])
+
+
 class RuleSetsAgree(unittest.TestCase):
     maxDiff = None
 
