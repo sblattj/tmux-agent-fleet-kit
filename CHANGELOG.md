@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- The goal re-arm no longer fails on one torn frame under load (fixes #876). At load 37 to 140 on 18 cores, five re-arms in ten minutes failed with `the box lost the head of the /goal (it reads 2525 chars that are not its start)`, although the screen each one left was a box holding a whole start of the `/goal` (2433 chars, no key sent between the two reads). A capture taken while Claude Code redrew the growing box had read a row twice, and both the check after each typed chunk and the landing check failed on that one read. Now a read that is not the `/goal`'s start counts only when every read for `FLEET_GOAL_REARM_HEAD_CONFIRM` s (2, up to 5 times that as the load per core grows) is not its start either; one good read carries the typing on, and the fleet log notes the torn read. A box whose head really was cut (#550) still fails with no Enter. A failed landing's `landing-screen.txt` now holds the frame the verdict came from, not a later read. `fleet-goal condition` had a fixed 30 s timeout that ran out at that load: it now scales with the load per core (30 s at one task per core or less, up to 240 s, `FLEET_GOAL_CONDITION_TIMEOUT` pins it) and one timeout is retried. New tests in `test/test_goal_rearm.py`: one torn frame mid-type and one at landing re-arm (both failed before with the production alert), a frame that never settles still fails unsubmitted, a condition that times out once is retried with a bound above 30 s at load 140, and an idle box keeps 30 s.
+
 ## v1.0.31 (2026-12-16)
 
 ### Changed
