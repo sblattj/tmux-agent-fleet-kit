@@ -85,8 +85,8 @@ urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:$PORT/send", dat
 print('{"sent": true, "messageId": "mid-1"}')
 EOS
 chmod +x "$T/bin/stub-send"
-printf '{"switches": {"teams": true}, "send": {"enabled": true, "snapshot": true, "command": ["%s", "{id}", "{approval_file}"]}}\n' \
-  "$T/bin/stub-send" > "$FLEET_CONFIG_DIR/outbox.json"
+printf '{"switches": {"teams": true}, "replies": {"teams": {"command": ["python3", "%s", "{thread}"]}}, "send": {"enabled": true, "snapshot": true, "command": ["%s", "{id}", "{approval_file}"]}}\n' \
+  "$HERE/outbox_reader.py" "$T/bin/stub-send" > "$FLEET_CONFIG_DIR/outbox.json"
 curl -s -m3 -o /dev/null -X POST -d x "http://127.0.0.1:$PORT/control"
 eq "control: curl outside the sandbox reaches the stub chat" 1 "$(chat control)"
 

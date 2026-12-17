@@ -4,7 +4,7 @@ import os
 import sys
 from pathlib import Path
 
-from fleet_mesh import deliver
+from fleet_mesh import deliver, outbox_numbers
 
 USAGE = "usage: fleet send <to> <text> | fleet send <to> --file PATH | fleet send <to> -"
 
@@ -31,6 +31,11 @@ def main(args):
         return 1
 
     sender = os.environ.get("FLEET_NAME") or os.environ.get("FLEET_ROUTE") or "ROUTE"
+    try:
+        outbox_numbers(sender, text)
+    except ValueError as e:
+        print("fleet send: %s" % e, file=sys.stderr)
+        return 1
     print(deliver(sender, to, text))
     return 0
 

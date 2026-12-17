@@ -112,7 +112,9 @@ class InfoPaneSend(unittest.TestCase):
     @classmethod
     def config(cls, enabled):
         with open(cls.T + "/config/outbox.json", "w") as f:
-            json.dump({"switches": {"teams": True}, "send": {
+            json.dump({"switches": {"teams": True},
+                       "replies": {"teams": {"command": [sys.executable, os.path.join(HERE, "outbox_reader.py"), "{thread}"]}},
+                       "send": {
                 "apps": ["teams"], "enabled": enabled, "snapshot": True,
                 "command": [cls.T + "/bin/fake-send", "{id}", "{approval_file}"], "unconfirmed_exit": [3]}}, f)
 
@@ -209,7 +211,7 @@ class InfoPaneSend(unittest.TestCase):
         type(self)._drafts = getattr(self, "_drafts", []) + [mid]
         with open(os.path.join(self.T, mid + ".txt"), "w") as f:
             f.write(text or "the notes for %s are up\n" % mid)
-        for args in (("add", mid, "--app", "teams", "--chat", "room-" + mid, "--text-file",
+        for args in (("add", mid, "--app", "teams", "--chat", "room-" + mid, "--thread", "t-" + mid, "--text-file",
                       os.path.join(self.T, mid + ".txt")), ("verify", mid)):
             rc, out = self.fleet("outbox", *args)
             self.assertEqual(rc, 0, out)
@@ -362,7 +364,7 @@ class InfoPaneSend(unittest.TestCase):
         n, v = self.draft("stale")
         with open(os.path.join(self.T, "stale.txt"), "w") as f:
             f.write("a different text now\n")
-        for args in (("add", "stale", "--app", "teams", "--chat", "room-stale", "--text-file",
+        for args in (("add", "stale", "--app", "teams", "--chat", "room-stale", "--thread", "t-stale", "--text-file",
                       os.path.join(self.T, "stale.txt")), ("verify", "stale")):
             rc, out = self.fleet("outbox", *args)
             self.assertEqual(rc, 0, out)

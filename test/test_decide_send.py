@@ -124,7 +124,9 @@ class Base(unittest.TestCase):
         (self.bin / "mode").write_text(name)
 
     def sending(self, on, **more):
-        (self.config / "outbox.json").write_text(json.dumps({"switches": {"teams": True}, "send": {
+        (self.config / "outbox.json").write_text(json.dumps({"switches": {"teams": True},
+            "replies": {"teams": {"command": [sys.executable, str(Path(__file__).resolve().parent / "outbox_reader.py"), "{thread}"]}},
+            "send": {
             "enabled": on, "snapshot": True, "command": [str(self.bin / "fake-send"), "{id}", "{approval_file}"], **more}}))
 
     def argv(self, who, argv, **env):
@@ -155,7 +157,7 @@ class Base(unittest.TestCase):
     def draft(self, mid="d1", text="Lunch at noon?\n", chat=None, verify=True):
         body = self.tmp / "body.txt"
         body.write_text(text, encoding="utf-8")
-        self.run_("worker", "outbox", "add", mid, "--app", "teams", "--chat", chat or "chat-" + mid, "--text-file", str(body))
+        self.run_("worker", "outbox", "add", mid, "--app", "teams", "--chat", chat or "chat-" + mid, "--thread", "t-" + mid, "--text-file", str(body))
         if verify:
             self.desk("outbox", "outbox", "verify", mid)
 
@@ -235,7 +237,7 @@ class SendNumber(Base):
     def test_one_send_number_is_one_send(self):
         self.draft(text="Lunch at noon?\n\n**Bring** a chair.\n")
         number, version, card = self.card()
-        for line in ("Draft %d: send" % number, "App: teams", "To: chat-d1", "Thread: none", "Attachments: none",
+        for line in ("Draft %d: send" % number, "App: teams", "To: chat-d1", "Thread: t-d1", "Attachments: none",
                      "Masked pieces: 0", "Lunch at noon?", "**Bring** a chair.", "To send exactly this, type send %d." % number):
             self.assertIn(line, card.split("\n"))
         self.assertEqual(self.state_of(), "waiting")

@@ -133,6 +133,56 @@ or `result` with `sent`, `delivered`, `success` or `succeeded`, and `ok`, `sent`
 `true`. All supplied fields must agree. A bare ID or ID-only object, unknown fields, duplicate keys, extra
 output and error-shaped IDs leave delivery unclear.
 
+### The reply check (#890)
+
+An approved draft must not go out over a reply the human hadn't seen. The kit checks this itself, so no desk can skip it:
+
+1. `preview ID --card` reads the chat and puts what it saw on the card: `Chat read at 10:41: newest message 2026-01-05 10:38`.
+   The draft keeps only message ids, hashes, times and whose they are, never text or names. A card whose chat couldn't be
+   read says `Chat NOT READ: why` and can't be approved.
+2. `send ID` reads the chat again as its last step before it spends the approval, and compares. Any change stops it: nothing
+   is sent, the approval is used up, the command prints `STOPPED`, and DECIDE gets one line with how many messages came and
+   when. The draft needs a new card and a new `send N`. Nothing retries it.
+
+**What counts as a change.** On the safe side: a new message from anyone, an edit, a message that is gone (unsent or
+deleted), and the human's own message typed elsewhere, since it may have answered already. Messages adds tapbacks. A chat
+that can't be read, is cut short, is too old or is another chat counts too. The last 30 days and newest 50 messages are
+compared.
+
+**Which sends are checked.**
+
+| App | How the kit sends | Read again before the send |
+|---|---|---|
+| Teams, or Messages through your own `send.command` | the adapter | yes, with `replies.APP`; without that setting nothing can be approved or sent |
+| Messages, built in | the Messages app | yes, from the Mac's own Messages database |
+| Jira, `jira.sender` `rest` | one POST | yes, the issue's comments through the same API |
+| Jira, `jira.sender` `mcp` or a command | OUTBOX's MCP tool, or your command | only with `replies.jira`; else no, and the card says `Chat not read` and that nothing checks for a new reply |
+| Email, Slack, anything else | the human copies and sends | no: the kit sends nothing, and the human sees the chat when they paste |
+
+**The setting.** `replies.APP` in `outbox.json` has `command`, an argv list with `{thread}` and optionally `{since}` (UTC
+ISO time). For Teams through whosaid, add this line at the top level:
+
+```json
+"replies": {"teams": {"command": ["whosaid", "teams", "live", "--chat", "{thread}", "--since", "{since}", "--limit", "200", "--json"], "format": "whosaid", "status": ["whosaid", "teams", "status", "--json"]}}
+```
+
+`format` is `fleet` (the default) or `whosaid`. With `fleet` the command prints one JSON object: `{"chat": THREAD, "as_of":
+UTC-TIME, "messages": [{"id", "at", "own", ...}]}`, with every message since `{since}`, or at least the newest 50. `as_of` is
+the time up to which the list is complete; every other field of a message only goes into its hash, so add the text and the
+edit time. `whosaid` also needs `status`, whose `written_at` says how fresh whosaid's copy of Teams is. `max_age` (seconds,
+default 120, for whosaid 600, at most 3600) is how old a read may be. `fleet doctor` names the line when it is missing.
+`fleet outbox read-check --app teams --thread ID` proves one chat can be read: it sends, stages and records nothing and
+prints counts and times only.
+
+**What is still open.** A reply that lands between the end of the second read and the press isn't seen. The approval is spent
+at most 10 seconds after the read (a slower run refuses), then the adapter needs its own time to press. whosaid reads its
+copy of Teams, so a reply can also be up to `max_age` old and not there yet. whosaid leaves out reactions and replies that
+are only a card or a file. With Jira over MCP, OUTBOX posts some time after the check.
+
+**Crashes and two sends at once.** The stop is one journal row written before the ledger, so a run that dies in between
+still ends with the approval used up, and `fleet outbox tick` sends DECIDE a line that was lost. Two sends of one draft can
+both read the chat; the spend under the lock lets one through.
+
 ### The send receipt (`{approval_file}`)
 
 `fleet outbox send` writes the receipt at send time, not at approve, into a private `outbox/send-XXXXXXXX/`
@@ -501,6 +551,7 @@ never message text; the adapter's error output is not logged either, because it 
              "posted": [argv, "{thread}", "{since}", "{body_file}"], "arrived": [argv, "{thread}", "{since}", "{body_file}"]},
  "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"],
           "apps": ["teams"], "not_delivered_exit": []},
+ "replies": {"teams": {"command": [argv, "{thread}", "{since}"], "format": "fleet" | "whosaid", "status": [argv], "max_age": 120}},
  "switches": {"teams": false, "messages": false, "jira": false}, "copy": {"command": [argv, "{body_file}"]},
  "jira": {"api": "https://jira.example.com", "auth": {"type": "basic", "user": "me@example.com", "token": "keychain:NAME"}}}
 ```

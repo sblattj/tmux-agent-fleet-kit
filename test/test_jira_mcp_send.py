@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -47,6 +48,8 @@ sys.stdout.write(open(over).read() if os.path.exists(over) else open(os.path.joi
 
 
 class JiraMcp(living.LivingBase):
+    reads = False  # replies.jira: without it the kit can't read the issue's comments for these two senders (#890)
+
     def setUp(self):
         super().setUp()
         for k in [k for k in self.env if "TOKEN" in k.upper()]:  # the caller's own tokens are not the kit's (#831)
@@ -61,6 +64,8 @@ class JiraMcp(living.LivingBase):
                "copy": {"command": [sys.executable, str(self.root / "adapter.py"), "copy", "{body_file}"]},
                "send": {"enabled": True, "apps": [], "builtin": ["jira"]},
                "jira": {"api": API, "sender": sender, **block}}
+        if self.reads:
+            cfg["replies"] = {"jira": {"command": [sys.executable, str(HERE / "outbox_reader.py"), "{thread}"]}}
         if sender == "rest":
             cfg["jira"]["auth"] = {"type": "bearer", "token": "cmd:/bin/false"}
         self.config.write_text(json.dumps(cfg))
@@ -207,6 +212,7 @@ class JiraMcp(living.LivingBase):
         self.assertNotEqual(self.row("j1")["state"], "sent")
         self.assertEqual(self.tickets(), [])
         self.assertFalse((self.root / "post-argv").exists())
+        self.reads = True  # the kit's own sender reads the comments from Jira, and there is none here
         self.jira("rest")
         self.ready("j2", key="ABC-13")
         self.approve("j2")
@@ -226,6 +232,30 @@ class JiraMcp(living.LivingBase):
         (self.odir / "approvals.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
         self.send("j2", rc=None)
         self.assertEqual(self.tickets(), [attempt])
+
+    # ---- a new comment after the card (#890)
+
+    def test_without_a_reader_the_card_says_nothing_checks(self):
+        self.ready()
+        card = self.card("j1")[0]
+        self.assertIn("Chat not read: jira.sender mcp gives the kit no way to read the issue's comments", card)
+        self.assertIn("Nothing checks for a new reply", card)
+
+    def test_with_a_reader_a_new_comment_stops_the_hand_over(self):
+        self.reads = True
+        chat = self.root / "comments.json"
+        self.env["OUTBOX_CHAT"] = str(chat)
+        for mid, key, sender in (("j1", KEY, self.jira), ("j2", "ABC-13", lambda _: self.command())):
+            with self.subTest(mid):
+                chat.write_text("[]")
+                sender("mcp")
+                self.ready(mid, key=key)
+                self.approve(mid)
+                chat.write_text(json.dumps([{"id": "c1", "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "own": False, "text": "wait"}]))
+                self.assertIn("1 new message", self.send(mid, rc=1))
+                self.send(mid, rc=1)
+        self.assertEqual(self.tickets(), [])
+        self.assertFalse((self.root / "post-argv").exists())
 
     # ---- read-back, failures, the tick
 

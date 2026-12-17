@@ -462,6 +462,37 @@ def post(api, key, body, authorization):
         conn.close()
 
 
+def comments(api, key, authorization, most):
+    """The issue's newest comments and how many it has (#890, the reply check). One GET; NotSent when it can't be read."""
+    u = urllib.parse.urlsplit(api)
+    kind_ = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+    conn = kind_(u.hostname, u.port, timeout=CONNECT_TIMEOUT)
+    try:
+        try:
+            conn.connect()
+            conn.sock.settimeout(answer_timeout())
+            conn.request("GET", "/rest/api/2/issue/%s/comment?orderBy=-created&maxResults=%d" % (key, most), headers={
+                "Authorization": authorization, "Accept": "application/json", "User-Agent": USER_AGENT})
+            r = conn.getresponse()
+            raw = r.read((8 << 20) + 1)
+        except (OSError, http.client.HTTPException):
+            raise NotSent("no-answer")
+        if r.status != 200:
+            code = "http-%d" % r.status
+            raise NotSent(code if code in REASONS else "http-4xx")
+        try:
+            got = json.loads(raw.decode("utf-8"))
+            rows, total = got["comments"], got["total"]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            raise NotSent("no-answer")
+        if len(raw) > 8 << 20 or type(total) is not int or not (
+                isinstance(rows, list) and all(isinstance(x, dict) for x in rows)):
+            raise NotSent("no-answer")
+        return rows, total
+    finally:
+        conn.close()
+
+
 def main(argv):
     try:
         if len(argv) != 1:

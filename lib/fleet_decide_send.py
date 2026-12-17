@@ -88,7 +88,7 @@ def require_shown(mid, version):
         raise ob.Changed("approve: no card was shown for this draft; show its card in DECIDE (fleet outbox preview %s "
                          "--card), then answer that card" % mid)
     if m["sendPreview"]["version"] != version or not version:
-        raise ob.Changed("approve: that card was replaced; show the current card in DECIDE")
+        raise ob.Changed("approve: that card was replaced; %s. Show the current card in DECIDE" % ob.numbers.say(mid, m))
     if m["state"] in ob.OPEN and m["state"] not in READY:
         raise ob.Changed("approve: the draft changed after it was shown and is %s; verify it, then show a new card in "
                          "DECIDE" % m["state"])
@@ -137,6 +137,8 @@ def card(result, m, how, why, unclear=None):
     kind = chat_kind and chat_kind(result.get("chatId"))
     if kind:
         field("Goes to", kind)
+    if how == "send" and result.get("chatRead") and not unclear:
+        lines.append(ob.replies.card_line(result["chatRead"]))
     if result.get("mentions"):
         field("Mentions", ", ".join(result["mentions"]))
     field("Attachments", ", ".join(result["attachments"]) or "none")
@@ -165,6 +167,9 @@ def card(result, m, how, why, unclear=None):
     if unclear:
         lines.append("It may or may not have arrived, and it won't be tried again by itself. Check the chat, then type "
                      "sent %d or not sent %d." % (number, number))
+    elif how == "send" and (result.get("chatRead") or {}).get("why") and not (
+            result["chatRead"].get("base") or result["chatRead"].get("unchecked")):
+        lines.append("It can't be sent yet; show this card again once the chat can be read.")
     elif how == "send":
         lines.append("To send exactly this, type send %d." % number)
         if copied(m):
@@ -269,12 +274,12 @@ def as_shown(version):
 
 # ---- inbox lines --------------------------------------------------------------------------------------------
 
-def tell(sender, to, text, key):
+def tell(sender, to, text, key, again=True):
     """One inbox line and a wake. It can fail without changing what was recorded."""
     try:
         import fleet_mesh as mesh
         return mesh.deliver(sender or mesh.desk_name(), to or mesh.desk_name(), text,
-                            message_id=key, wake_duplicate=True)
+                            message_id=key, wake_duplicate=again)
     except (Exception, SystemExit) as error:
         return "not told: %s" % (plain(error)[0] or type(error).__name__)
 
@@ -290,10 +295,10 @@ def tell_outbox(row):
     print("OUTBOX: %s. The approval is good until %s; fleet outbox status shows it." % (told, clock(row["at"])))
 
 
-def tell_decide(row, state, more=""):
+def tell_decide(row, state, more="", again=True):
     told = tell("OUTBOX", None, "[outbox result %s] Draft %d (%s): %s%s"
                 % (row["approval"], row["number"], row["id"], state, more and ". " + more),
-                "outbox-result-%s-%s" % (row["approval"], state))
+                "outbox-result-%s-%s" % (row["approval"], state), again)
     if told.startswith("not told"):
         print("WARN DECIDE was %s" % told, file=sys.stderr)
 
@@ -418,6 +423,9 @@ def describe(mid, m, approvals, blocked, cfg):
         return {**entry, "state": "expired"}
     if not shown and any(not r.get("version") and not r["used"] for r in rows):
         return {**entry, "state": OLD}
+    stopped = (later_piece("stopped") or (lambda *_: None))(m, rows)
+    if stopped:
+        entry["stopped"] = ob.replies.told(stopped.get("stop"))
     return {**entry, "state": "waiting"}
 
 
@@ -440,6 +448,8 @@ def status():
     entries = []
     for mid in sorted(drafts):
         try:
+            # a run that died after the journal said not sent: say what the next load makes of it (#890)
+            ob.living.finish_not_sent({mid: drafts[mid]}, [r for r in approvals if r["id"] == mid])
             entry = describe(mid, drafts[mid], approvals, blocked, cfg)
         except Exception:  # whatever is wrong with this draft, the others still get their line
             entry = {"id": mid, "number": None, "state": "unreadable"}
@@ -484,6 +494,8 @@ def cmd_status(a):
         state = entry["state"] + (", until " + entry["until"] if entry.get("until") else "")
         if entry.get("notSent"):
             state += "; not sent, nothing typed" + (": one retry left" if entry["state"] == "approved" else "")
+        if entry.get("stopped"):
+            state += "; not sent, %s; it needs a new card and a new send" % entry["stopped"]
         if entry.get("waitsOn"):
             state += ": " + entry["waitsOn"]
         number = entry["number"] if type(entry["number"]) is int else "-"

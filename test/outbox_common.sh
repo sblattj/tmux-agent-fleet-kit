@@ -78,4 +78,4 @@ echo '{"sent": true, "mid": "mid-42"}'
 [ ! -f "$T/send-unconfirmed" ] || exit 3
 EOS
 chmod +x "$T/bin/fake-send"
-config() { printf '{"switches":{"teams":true,"messages":true},"send":{"apps":["teams","messages"],"enabled":%s,"snapshot":%s,"command":["%s","{id}","{approval_file}"],"unconfirmed_exit":[3]}}\n' "$1" "$2" "$T/bin/fake-send" > "$CFG"; }
+config() { printf '{"switches":{"teams":true,"messages":true},"replies":{"teams":{"command":["python3","%s","{thread}"]},"messages":{"command":["python3","%s","{thread}"]}},"send":{"apps":["teams","messages"],"enabled":%s,"snapshot":%s,"command":["%s","{id}","{approval_file}"],"unconfirmed_exit":[3]}}\n' "$HERE/outbox_reader.py" "$HERE/outbox_reader.py" "$1" "$2" "$T/bin/fake-send" > "$CFG"; }

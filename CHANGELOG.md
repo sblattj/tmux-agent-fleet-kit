@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Upgrade step
+
+- **Sending Teams from the outbox needs one new line in `outbox.json`** (#890). Until it is there, every Teams card says the chat wasn't read and no Teams draft can be approved or sent. Sending off? Then nothing changes and you can skip it. Add this at the top level of `~/.config/fleet/outbox.json` (or the file `$FLEET_OUTBOX_CONFIG` names), next to `"send"` and `"switches"`, with a comma after it unless it is last:
+
+  ```json
+  "replies": {"teams": {"command": ["whosaid", "teams", "live", "--chat", "{thread}", "--since", "{since}", "--limit", "200", "--json"], "format": "whosaid", "status": ["whosaid", "teams", "status", "--json"]}}
+  ```
+
+  Use the same whosaid path as your `send.command`; `fleet doctor` prints the line with it filled in. Then check it, without sending or staging anything: `fleet outbox read-check --app teams --thread THREAD-ID`. A Teams approval given before the upgrade has no read of the chat behind it, so it needs a new card and a new `send N`. A sender of your own for Teams or Messages needs its own reader: docs/design/outbox-desk.md, "The reply check".
+
+### Fixed
+
+- An approved message no longer goes out over a reply that arrived after the card the human approved (fixes #890). The card reads the chat and says so; `fleet outbox send` reads it again as its last step before it spends the approval. A new message (the human's own typed elsewhere too), an edit, an unsend, or a chat that can't be read stops it: nothing is sent, the approval is used up, DECIDE is told how many came and when, and only a new card and a new `send N` go on. Nothing retries it, also after a crash between the check and the send or with two sends at once. Teams and custom senders read through `replies.APP`, Messages through the Mac's own database, Jira through its API; Jira over MCP or a command isn't read unless `replies.jira` is set, and its card says so; email and Slack are still copied and sent by the human. `fleet doctor` names a missing line. New `fleet outbox read-check` and `test/test_outbox_new_reply_stops_send.py`.
+- OUTBOX can't quote an old draft number any more (fixes #891). A number moves when the draft's text changes. New `fleet outbox tell ID` has the kit write OUTBOX's line to DECIDE with the number of that moment; a `peer_send`, `decision_open` or `fleet send` from OUTBOX that names a number which isn't current is refused, and every refusal of an old `send N` now names the current number. An old number still approves nothing, as before. New `test/test_outbox_current_draft_number.py`.
+
 ## v1.0.32 (2026-12-17)
 
 ### Added

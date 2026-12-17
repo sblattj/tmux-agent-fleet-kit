@@ -5699,7 +5699,18 @@ def t_peer_send(args):
         if to != parent:
             raise ValueError("side run %s can send only to its parent lane %s, not %s" % (sid, parent, to))
         return deliver("%s/%s" % (parent, sid), to, text, record_only=passive)
-    return deliver(_sender(args), to, text, record_only=passive)
+    sender = _sender(args)
+    outbox_numbers(sender, text)
+    return deliver(sender, to, text, record_only=passive)
+
+
+def outbox_numbers(sender, *texts):
+    """Issue #891: a draft number OUTBOX writes by hand must be the draft's current one."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fleet_outbox_numbers as numbers
+    numbers.check(sender, load_roster(), state_dir(), *texts)
 
 
 def t_peer_inbox(args):
@@ -6531,6 +6542,7 @@ def t_decision_open(args):
     q = args.get("question")
     check_question(q)
     asker = _sender(args)
+    outbox_numbers(asker, q, json.dumps(args.get("options") or [], ensure_ascii=False))
     allow = args.get("allow")
     if allow is not None:
         if not isinstance(allow, list) or not set(allow) <= set(ALLOW_TYPES):

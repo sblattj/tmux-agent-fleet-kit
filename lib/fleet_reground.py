@@ -524,7 +524,8 @@ def outbox_drafts():
         approvals, _ = ob.approval_history()
     except Exception as e:
         raise Unreadable("cannot read the outbox approvals: %s" % clip(e, 120))
-    live = {r["id"] for r in approvals if r.get("used") is False and not r.get("voided")}
+    spent = {r.get("approval") for r in approvals if r.get("used") is True}
+    live = {r["id"] for r in approvals if r.get("used") is False and not r.get("voided") and r.get("approval") not in spent}
     out = []
     for m in ob.rows(d, False):
         state = m.get("state")

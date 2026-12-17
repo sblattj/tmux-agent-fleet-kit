@@ -335,6 +335,7 @@ class FleetTests(unittest.TestCase):
         adapter = [sys.executable, str(self.adapter)]
         self.config.write_text(json.dumps({
             "switches": {"teams": True},
+            "replies": {"teams": {"command": [sys.executable, str(Path(__file__).resolve().parent / "outbox_reader.py"), "{thread}"]}},
             "adapter": {"format": adapter_format, "list": adapter + ["list", "{id}"],
                         "show": adapter + ["show", "{id}"]},
             "send": {"enabled": True, "snapshot": True,
