@@ -214,6 +214,7 @@ LEGEND = [("1-5, tab", "switch view: lanes, calls, outbox, desks, usage"), ("j k
           ("s", "lanes view: sort by last activity (newest first) or by most out tokens so far"),
           ("enter", "lanes and desks: fleet attach; calls: what a letter would run"),
           ("a-z", "calls view: answer the selected call (y/n first for one that posts)"),
+          ("Z", "calls view: snooze the selected call for a day (fleet decisions snooze)"),
           ("enter, :", "outbox view: show the draft's card; then :send N, :sent N, :confirm sent N, :not sent N"),
           ("r", "swap ROUTE in here; tmux prefix R swaps the info pane back"),
           ("?", "this legend (j/k scroll it, Esc closes it)"), ("q", "quit (asks y/n)")]
@@ -1050,7 +1051,7 @@ class CallsView(PlainView):
     (y/n first for a call that posts outside the fleet), : any letter, space takes the rec."""
     name = "calls"
     own_keys = True
-    keyhint = "1-5 views  j/k select  a-z answer  ? keys  q quit"
+    keyhint = "1-5 views  j/k select  a-z answer  Z snooze 1d  ? keys  q quit"
 
     def sub(self, st):
         import fleet_lc_tui as lt

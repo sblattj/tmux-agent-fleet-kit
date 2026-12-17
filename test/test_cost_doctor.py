@@ -140,16 +140,32 @@ class C2(Doctor):
         self.roles('[wake]\ninbox = "cron:15m"\n[cache]\ninbox = "1h"\n')
         self.assertEqual(self.flags(self.doctor(), "C2"), [])
 
-    def test_auto_on_an_api_key_counts_as_5m(self):
-        self.roles('[wake]\ninbox = "cron:15m"\n')
+    def auto(self, wake, **env):
+        """(the doctor's stdout, its C2 findings) for INBOX on this cron wake with no [cache] set, under ENV."""
+        self.roles('[wake]\ninbox = "cron:%s"\n' % wake)
         with open(os.path.join(self.state, "roster.json"), "w") as f:
             json.dump(self.roster, f)
-        e = self.env()
-        e["ANTHROPIC_API_KEY"] = "test-not-a-key"
-        p = subprocess.run([FLEET, "cost", "doctor", "--json"], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           universal_newlines=True, timeout=60)
-        self.assertEqual([f["check"] for f in json.loads(p.stdout)["findings"]], ["C2"])
-        self.assertNotIn("test-not-a-key", p.stdout)
+        p = subprocess.run([FLEET, "cost", "doctor", "--json"], env=dict(self.env(), **env), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertIn(p.returncode, (0, 1), p.stderr)  # 1: it has findings
+        return p.stdout, [f for f in json.loads(p.stdout)["findings"] if f["check"] == "C2"]
+
+    def test_auto_on_an_api_key_counts_as_5m(self):
+        out, found = self.auto("15m", ANTHROPIC_API_KEY="test-not-a-key")
+        self.assertEqual(len(found), 1)
+        self.assertNotIn("test-not-a-key", out)
+
+    def test_auto_on_bedrock_is_the_kits_own_1h_pick_for_a_desk(self):
+        self.assertEqual(self.auto("15m", CLAUDE_CODE_USE_BEDROCK="1")[1], [])  # 5m if read as Claude's own default
+        found = self.auto("90m", CLAUDE_CODE_USE_BEDROCK="1")[1]
+        self.assertEqual(len(found), 1)
+        ev = found[0]["evidence"]
+        self.assertEqual((ev["cache"], ev["cacheSource"], ev["cacheSecs"]), ("1h", "auto", 3600))
+        self.assertNotIn("[cache]", found[0]["fix"])  # already on the longest cache
+
+    def test_auto_on_bedrock_with_5m_forced_counts_as_5m(self):
+        found = self.auto("15m", CLAUDE_CODE_USE_BEDROCK="1", FORCE_PROMPT_CACHING_5M="1")[1]
+        self.assertEqual([f["evidence"]["cacheSecs"] for f in found], [300])
 
     def fix(self, toml):
         self.roles(toml)
