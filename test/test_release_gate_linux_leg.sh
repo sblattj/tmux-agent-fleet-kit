@@ -304,14 +304,14 @@ time.sleep(600)
 EOF2
   git -C "$T/linger" add test/test_linger.py
   git -C "$T/linger" -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@example.invalid commit -q -m linger
-  in_vm 'setsid -f sleep 98749 > /dev/null 2>&1'
+  in_vm 'setsid -f sh -c "echo \$\$ > /tmp/tafk-bystander.pid; exec sleep 98749" > /dev/null 2>&1'
   set -m
   TAFK_GATE_MACHINE="$RM" TAFK_GATE_REPO="$T/linger" TAFK_GATE_TESTS=test_linger.py bash "$LEG" "$(git -C "$T/linger" rev-parse HEAD)" "$T/logs-real-term" > "$T/real-term.out" 2>&1 &
   pid=$!
   set +m
-  up=; for _ in $(seq 1 300); do in_vm 'pgrep -x sleep -a' 2>/dev/null | grep -q 98743 && { up=1; break; }; kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  up=; for _ in $(seq 1 300); do in_vm 'ps -C sleep -o args=' 2>/dev/null | grep -q 98743 && { up=1; break; }; kill -0 "$pid" 2>/dev/null || break; sleep 1; done
   kill -TERM -- "-$pid"; sleep 0.1; kill -TERM -- "-$pid" 2>/dev/null; wait "$pid"
-  OUT=$(in_vm 'pgrep -x sleep -a; ls -d /sys/fs/cgroup/tafk-gate-* "$HOME"/tafk-gate/run-* 2>/dev/null; pkill -x -f "sleep 98749"')
+  OUT=$(in_vm 'ps -C sleep -o args=; ls -d /sys/fs/cgroup/tafk-gate-* "$HOME"/tafk-gate/run-* 2>/dev/null; kill "$(cat /tmp/tafk-bystander.pid)"; rm -f /tmp/tafk-bystander.pid')
   check "real TERM: only the process the leg did not start is left" '[ -n "$up" ] && [ "$(grep -c "sleep 98749" <<< "$OUT")" = 1 ] && ! grep -qE "9874[123]|tafk-gate" <<< "$OUT"'
 else
   echo "SKIP real run in the OrbStack machine: set TAFK_GATE_REAL=1"
