@@ -1724,29 +1724,54 @@ A run paused with SIGSTOP stays `running`, and its bound still counts; its exit 
 
 ## New computer
 
-One command sets up everything that needs no root, then writes the root steps to a script for you to run yourself:
+One command takes a fresh Mac, for you or for someone new to the fleet, to a working fleet: tools, Claude Code, the kit and its plugin, your own name and GitHub user, an empty fleet state, and a doctor check at the end. It runs everything that needs no root and writes the root steps to a script for you to run yourself:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/bootstrap.sh | bash
 curl -fsSL https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/bootstrap.sh | bash -s -- --dry-run   # print every step, change nothing
 ```
 
-Bootstrap requires a working Python 3.9 or newer as `python3` on PATH before it installs anything. Piped from curl, it clones the kit to `~/.local/share/tmux-agent-fleet-kit` (`FLEET_KIT_DIR` overrides it; an existing clone is reused, never pulled), then runs that clone's `bootstrap.sh`. Bootstrap starts at the end of the script, so a cut-off download runs nothing. From a checkout, `fleet bootstrap` runs the same steps with the same flags: `--dry-run`, `--verify`, `--no-desks`, `--cli C`, `--pubkey KEY|FILE`. It is idempotent and prints every step.
+### Setting up a new person
+
+On a brand-new Mac:
+
+1. Install Homebrew first. It asks for the person's password itself, and it brings the Command Line Tools (`git`, `python3`); bootstrap never runs sudo, so when `brew` is missing it prints this line and stops:
+   ```bash
+   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+   ```
+   Then follow Homebrew's "Next steps" (the `brew shellenv` line) and open a new terminal.
+2. Run the curl line above. It asks two questions on the terminal, once: the person's name (what the fleet rules call them, "the human" if they skip it) and their GitHub user (for the PR sweep). To answer up front, or with no terminal:
+   ```bash
+   curl -fsSL .../bootstrap.sh | bash -s -- --human "Alex Lee" --github-user alexlee --yes
+   ```
+3. Sign in to Claude Code once (`claude`), then rerun the same line: a rerun changes nothing that is already set up, and finishes what a first run could not.
+
+What it writes is the person's own: `~/.config/fleet/rules.env` with their name and `~/.local/state/fleet/sources.json` with their GitHub user. It never copies anything from another machine: the name is never taken from an inherited `FLEET_HUMAN`, no `roles.toml` is written (the kit defaults apply), and the PR sweep babysits no repo until they accept one (`fleet pr-loop repos suggest`). An existing `sources.json` or saved name is kept, never overwritten. Opt-ins: `--codex` (Codex CLI), `--orbstack` (OrbStack, for containers; never Docker), `--browser NAME` (the CDP browser the tools module sets up), `--no-tools`.
+
+Bootstrap requires a working Python 3.9 or newer as `python3` on PATH before it installs anything (on macOS it checks for Homebrew first, which brings it). Piped from curl, it clones the kit's newest `vX.Y.Z` release tag (not `main`; `FLEET_KIT_REF` picks another) to `~/.local/share/tmux-agent-fleet-kit` (`FLEET_KIT_DIR` overrides it; an existing clone is reused, never pulled: `fleet update` moves it), then runs that clone's `bootstrap.sh`. Bootstrap starts at the end of the script, so a cut-off download runs nothing. From a checkout, `fleet bootstrap` runs the same steps with the same flags: `--dry-run`, `--verify`, `--yes`, `--human NAME`, `--github-user USER`, `--codex`, `--orbstack`, `--no-tools`, `--browser NAME`, `--no-desks`, `--cli C`, `--pubkey KEY|FILE`. It is idempotent and prints every step. The questions are read from `/dev/tty`, so they work under `curl | bash`; `--yes` or no terminal never asks.
 
 **The no-sudo half**, in order:
-1. `brew install` whichever of `tmux`, `mosh` and `jq` are missing. No Docker: if you want containers, use OrbStack.
-2. Each agent CLI it finds (`claude`, `codex`, `opencode`, `kiro-cli`, `agy`) gets its `install/<cli>.sh --no-desks`. A CLI with no installer (gemini) is listed and skipped.
-3. Puts Homebrew's bin dir on the non-interactive ssh PATH (what a phone's `ssh host cmd` and mosh's server start get). It appends one marked block to `~/.zshenv`:
+1. You: the name and GitHub user, from the flags, else what was saved, else asked once.
+2. `brew install` whichever of `tmux`, `mosh`, `jq`, `git`, `uv`, `bun`, `node` and `gh` are missing (a `node` older than 22 gets a warning). No Docker: if you want containers, use OrbStack (`--orbstack`).
+3. Claude Code from its Homebrew cask (`brew install --cask claude-code`) when `claude` is missing; `--codex` and `--orbstack` add those casks.
+4. Each agent CLI it finds (`claude`, `codex`, `opencode`, `kiro-cli`, `agy`) gets its `install/<cli>.sh --no-desks --human NAME`; for Claude Code that is the `fleet` plugin, the rules and the `fleet` links in `~/.local/bin`. A CLI with no installer (gemini) is listed and skipped.
+5. The fleet state: `~/.local/state/fleet` (empty), and `sources.json` with one GitHub `prSweep` host for the user and no repos, when the file does not exist yet.
+6. PATH: `~/.local/bin` on PATH, and Homebrew's bin dir on the non-interactive ssh PATH (what a phone's `ssh host cmd` and mosh's server start get). Each is one marked block in `~/.zshenv`:
    ```bash
+   # >>> fleet bootstrap: ~/.local/bin on PATH (tmux-agent-fleet-kit) >>>
+   export PATH="$HOME/.local/bin:$PATH"
+   # <<< fleet bootstrap <<<
    # >>> fleet bootstrap: brew bin on the non-interactive ssh PATH (tmux-agent-fleet-kit) >>>
    export PATH="/opt/homebrew/bin:$PATH"
    # <<< fleet bootstrap <<<
    ```
-   A second run finds the block and adds nothing. If `~/.zshenv` is a symlink, or looks managed by a dotfiles tool (chezmoi, yadm, stow, home-manager, nix-darwin, "managed by", "do not edit"), it prints the line for you to add and leaves the file alone. With a non-zsh login shell it prints the line too.
-4. With `--pubkey`, appends the phone's key to `~/.ssh/authorized_keys` (`fleet remote add-key`).
-5. Brings the desks up once, the same way every installer ends: `fleet desks up --cli <first CLI found>` (`--no-desks` or `FLEET_NO_DESKS=1` skips it).
+   A second run finds the blocks and adds nothing. If `~/.zshenv` is a symlink, or looks managed by a dotfiles tool (chezmoi, yadm, stow, home-manager, nix-darwin, "managed by", "do not edit"), it prints the line for you to add and leaves the file alone. With a non-zsh login shell it prints the line too.
+7. Tools: `install/tools.sh`, the public companion tools from their public releases (`FLEET_BOOTSTRAP_TOOLS` names another module, `--no-tools` skips it). Without the module it warns and goes on.
+8. With `--pubkey`, appends the phone's key to `~/.ssh/authorized_keys` (`fleet remote add-key`).
+9. Brings the desks up once, the same way every installer ends: `fleet desks up --cli <first CLI found>` (`--no-desks` or `FLEET_NO_DESKS=1` skips it).
+10. `fleet doctor install`, read-only, last (in a dry run too). Bootstrap exits 1 when the doctor, the tools module or an installer reports a problem; each finding names its fix.
 
-**The sudo half** never runs here. Bootstrap writes `~/.local/state/fleet/bootstrap-root.sh` (`fleet remote root-script FILE`) and prints the line to run it:
+**The sudo half** never runs here, and a new person who only works at the Mac needs none of it: it is for phone access. Bootstrap writes `~/.local/state/fleet/bootstrap-root.sh` (`fleet remote root-script FILE`) and prints the line to run it:
 
 ```bash
 ! sudo bash ~/.local/state/fleet/bootstrap-root.sh
@@ -1963,6 +1988,7 @@ python3 -m unittest test/test_wake_splice.py   # typed wakes: input-box guard, a
 python3 -m unittest test/test_wake_pointer_pileup.py   # a box that takes pastes but reads empty gets one wake pointer, not one per retry (#618)
 bash test/test_remote.sh     # fleet remote: sandboxed sshd/firewall stubs, tripwire sudo, private tmux socket; never touches this host
 bash test/test_bootstrap.sh  # fleet bootstrap / curl|bash: throwaway HOME, stub brew and CLIs, tripwire sudo, root script run in a sandbox
+bash test/test_bootstrap_new_person.sh  # a new person: deps, Claude Code cask, own name and GitHub user, no host data, rerun identical, release-tag clone
 python3 -m unittest test/test_mesh_stale.py   # stale mesh servers: re-exec in place keeps the stdio session, refuse typed wakes, tick lists them
 python3 -m unittest test/test_decisions.py   # DECISIONS UI: cards, pick relay, badges, refresh A/B, server auth, tmux fallback, removed state
 python3 -m unittest test/test_decisions_store.py   # one store, one id (#58): desk take/add, aliases, answer closes both, fleet decisions doctor

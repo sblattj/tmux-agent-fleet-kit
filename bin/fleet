@@ -164,7 +164,8 @@
 #                                                       with no hook (codex, opencode, kiro, agy); claude lanes record on
 #                                                       `gh pr create` through the role PostToolUse Bash hook
 #   fleet remote setup|status|qr|off ...                attach from a phone over ssh+mosh on ZeroTier/Tailscale (bin/fleet-remote)
-#   fleet bootstrap [--dry-run] [--verify] [--no-desks] [--cli C] [--pubkey KEY|FILE]
+#   fleet bootstrap [--dry-run] [--verify] [--yes] [--human NAME] [--github-user U] [--codex] [--orbstack] [--no-tools]
+#                   [--browser NAME] [--no-desks] [--cli C] [--pubkey KEY|FILE]   new computer or new person (issues #40, #872)
 #                                                       new computer: brew tools, CLI installers, ssh PATH, desks; writes the root steps
 #                                                       to a script for the human (never sudo); --verify checks them (bootstrap.sh)
 #   fleet update [--check] [--dry-run] [--to TAG]       move this kit to the latest release tag, or to TAG: a git checkout fast-forwards
@@ -3609,7 +3610,7 @@ case $sub in
     [ -f "$BINDIR/fleet-$sub" ] || die "fleet-$sub missing"
     exec bash "$BINDIR/fleet-$sub" "$@" ;;
   remote) exec bash "$BINDIR/fleet-remote" "$@" ;;  # phone/tablet attach over ssh+mosh on a private overlay
-  bootstrap) role_guard bootstrap; exec bash "$ROOT/bootstrap.sh" "$@" ;;  # new computer: packages, CLIs, ssh PATH, desks, root script (issue #40)
+  bootstrap) role_guard bootstrap; exec bash "$ROOT/bootstrap.sh" "$@" ;;  # new computer: you, packages, Claude Code, CLIs, state, PATH, tools, desks, root script, doctor (issues #40, #872)
   side) exec python3 "$ROOT/lib/fleet_side.py" "$@" ;;  # side runs: start|end|ls|show (+ later subcommands)
   browse) exec python3 "$ROOT/lib/fleet_browse.py" "$@" ;;
   browser-job) exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" python3 "$ROOT/lib/fleet_browser_job.py" "$@" ;;  # issue #483

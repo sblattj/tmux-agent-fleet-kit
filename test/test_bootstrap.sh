@@ -53,11 +53,12 @@ case \$1 in
              printf '#!/bin/sh\necho "%s 9.9"\n' "\$b" > "$BREW/bin/\$b"; chmod +x "$BREW/bin/\$b"; done ;;
 esac
 EOS
+printf '#!/bin/sh\necho "tools $*" >> "$STUBLOG"\n' > "$STUBS/tools.sh"  # issue #872: the tools module, stubbed
 for c in claude codex gemini; do printf '#!/bin/sh\necho "%s $*" >> "$STUBLOG"\nexit 0\n' "$c" > "$STUBS/$c"; done
 # stub fleet: `desks up` is logged (never the live fleet); everything else goes to the real kit
 cat > "$STUBS/fleet" <<EOS
 #!/bin/sh
-if [ "\$1" = desks ]; then echo "fleet \$*" >> "\$STUBLOG"; exit 0; fi
+case \$1 in desks|doctor) echo "fleet \$*" >> "\$STUBLOG"; exit 0 ;; esac  # issue #872: doctor is the last step
 exec bash "$ROOT/bin/fleet" "\$@"
 EOS
 chmod +x "$STUBS"/*
@@ -127,7 +128,8 @@ newhome() { H=$T/home.$1; rm -rf "${H:?}"; mkdir -p "$H"; }
 B() {
   ( export HOME=$H PATH=$BASEPATH SHELL=/bin/zsh FLEET_BIN=$STUBS/fleet FLEET_REMOTE_SANDBOX=$SB FLEET_REMOTE_OS=Darwin \
       FLEET_REMOTE_SSH_SHELL=/bin/zsh FLEET_REMOTE_SSH_BASEPATH=$T/sshbase FLEET_BOOTSTRAP_OS=Darwin FLEET_TMUX_SOCKET=bootstest-$$ FLEET_TMUX_SESSION=bsess \
-      FLEET_CLAUDE_BIN=claude FLEET_CODEX_BIN=codex LANG=en_US.UTF-8
+      FLEET_CLAUDE_BIN=claude FLEET_CODEX_BIN=codex LANG=en_US.UTF-8 \
+      FLEET_BOOTSTRAP_TTY=/dev/null FLEET_BOOTSTRAP_TOOLS=$STUBS/tools.sh FLEET_BOOTSTRAP_APPS=$T/apps
     "$@" )
 }
 BS() { B /bin/bash "$ROOT/bootstrap.sh" "$@" 2>&1; }
@@ -136,7 +138,7 @@ BS() { B /bin/bash "$ROOT/bootstrap.sh" "$@" 2>&1; }
 mk_sandbox; newhome first; : > "$LOG"
 out=$(BS); rc=$?
 t "first run exits 0" test "$rc" = 0
-t "brew installs only the missing tools (tmux mosh; jq is present)" grep -qx 'brew install tmux mosh' "$LOG"
+t "brew installs only the missing tools (jq and git are present)" grep -qx 'brew install tmux mosh uv bun node gh' "$LOG"
 t "brew is never asked for jq" bash -c '! grep -q "brew install.*jq" "$1"' _ "$LOG"
 t "detects claude and runs install/claude.sh" has "$out" "install/claude.sh"
 t "detects codex and runs install/codex.sh" has "$out" "install/codex.sh"
@@ -150,8 +152,9 @@ t "the zshenv block is marker-guarded" grep -qF '# >>> fleet bootstrap' "$H/.zsh
 t "root script written under FLEET_STATE" test -f "$H/.local/state/fleet/bootstrap-root.sh"
 t "prints a ! line for the human to run the root script" has "$out" "! sudo bash $H/.local/state/fleet/bootstrap-root.sh"
 t "points at fleet bootstrap --verify for afterwards" has "$out" "fleet bootstrap --verify"
+t "doctor runs last (issue #872)" test "$(grep '^fleet ' "$LOG" | tail -1)" = "fleet doctor install"
 t "no sudo was called" test ! -s "$TRIP"
-t "every step is printed" bash -c 'for s in "packages" "agent CLIs" "ssh PATH" "desks" "root steps"; do printf "%s" "$1" | grep -qF "$s" || exit 1; done' _ "$out"
+t "every step is printed" bash -c 'for s in "you" "packages" "Claude Code" "agent CLIs" "fleet state" "ssh PATH" "tools" "desks" "root steps" "doctor"; do printf "%s" "$1" | grep -qF "$s" || exit 1; done' _ "$out"
 
 # =========================================================== (2) idempotent second run
 cp "$H/.zshenv" "$T/zshenv.1"; cp "$H/.claude/CLAUDE.md" "$T/claude.1"; : > "$LOG"
