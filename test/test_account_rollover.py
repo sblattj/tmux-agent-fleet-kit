@@ -35,6 +35,11 @@ FAKE = textwrap.dedent(r'''
     a = sys.argv[1:]
     if a[:2] == ["usage", "--json"]:
         print(json.dumps(u)); sys.exit(0)
+    if a[:3] == ["watch", "status", "--json"]:
+        j = os.path.join(d, "watch.json")
+        if not os.path.exists(j):
+            print("unknown option --json", file=sys.stderr); sys.exit(1)
+        print(open(j).read()); sys.exit(0)
     if a[:2] == ["watch", "status"]:
         print("watch: " + ("on" if os.path.exists(os.path.join(d, "watch-on")) else "off")); sys.exit(0)
     if a[:1] == ["refresh"]:
@@ -282,6 +287,20 @@ class Drain(Steps):
             self.run_step([fact("w1")])
         self.assertIn(("swap", ro.CLOSED_PORT), seen)
 
+    def test_a_swap_by_someone_else_to_the_target_skips_the_swap_and_moves(self):
+        self.run_step([fact("w1", turn=True)])
+        self.usage([account("alpha", 98, False), account("beta", 1, True)])
+        st = self.run_step([fact("w1", turn=True)], t=NOW + 30)
+        self.assertEqual((st["phase"], self.swaps()), ("moving", []))
+
+    def test_a_swap_by_someone_else_to_a_third_account_stops_the_rollover(self):
+        self.usage([account("alpha", 98, True), account("beta", 10, False), account("gamma", 50, False)])
+        self.run_step([fact("w1", turn=True)])
+        self.usage([account("alpha", 98, False), account("beta", 10, False), account("gamma", 50, True)])
+        st = self.run_step([fact("w1")], t=NOW + 30)
+        self.assertEqual((st["phase"], self.swaps()), ("idle", []))
+        self.assertIn("the login moved to gamma", self.told[-1][1])
+
     def test_a_failed_swap_tells_route(self):
         open(os.path.join(self.mac, "swap-fails"), "w").close()
         st = self.run_step([fact("w1")])
@@ -382,6 +401,15 @@ class Cli(Box):
         open(os.path.join(self.mac, "watch-on"), "w").close()
         p = self.fleet("plan")
         self.assertIn("WARN macsub's own watcher is on", p.stdout)
+
+
+    def test_a_macsub_that_leaves_via_the_fleet_gets_no_warning(self):
+        with open(os.path.join(self.mac, "watch.json"), "w") as f:
+            json.dump({"on": True, "leaveVia": "fleet", "leaveAt": 98}, f)
+        self.assertNotIn("WARN macsub", self.fleet("plan").stdout)
+        with open(os.path.join(self.mac, "watch.json"), "w") as f:
+            json.dump({"on": True, "leaveVia": "self", "leaveAt": 98}, f)
+        self.assertIn("WARN macsub's own watcher is on", self.fleet("plan").stdout)
 
     def test_run_is_for_route_and_the_human(self):
         p = self.fleet("run", role="worker")

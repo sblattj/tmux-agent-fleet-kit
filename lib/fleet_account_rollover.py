@@ -251,6 +251,17 @@ def reading(t=None, usage_file=None, fresh=False):
 
 
 def macsub_watch_on():
+    """True when macsub's own watcher can swap the login by itself. A macsub that reports `leaveVia: fleet`
+    (`macsub watch status --json`, macsub 0.8.0+) defers moves off a working account to the fleet, so it does not
+    count; an older macsub answers the JSON form with an error, and the text form decides."""
+    rc, out = _macsub(["watch", "status", "--json"], timeout=10)
+    if rc == 0:
+        try:
+            d = json.loads(out)
+        except ValueError:
+            d = None
+        if isinstance(d, dict):
+            return bool(d.get("on")) and d.get("leaveVia") != "fleet"
     rc, out = _macsub(["watch", "status"], timeout=10)
     return rc == 0 and any(ln.strip() == "watch: on" for ln in out.splitlines())
 
@@ -466,8 +477,18 @@ def step(facts, emit, tell, t=None, handle=None):
         phase = "drain"
     if phase == "drain":
         busy = [f["name"] for f in claude_lanes(facts) if f.get("turnOpen")]
-        r, _ = reading(t)
+        r, _ = reading(t, fresh=True)  # not the cache: a swap by someone else during the drain must show
         used = ((r or {}).get("accounts", {}).get((r or {}).get("active")) or {}).get("used") or 0
+        moved = (r or {}).get("active")
+        if moved and moved != st.get("source"):
+            if moved == st.get("target"):  # someone else (macsub's watcher, a person) swapped to it: just move
+                _swap(st, facts, "login already on %s" % moved, busy, emit, tell, t, already=True)
+            else:
+                st.update(phase="idle")
+                _once(st, "elsewhere", "the login moved to %s during the drain (not by the fleet); no swap, nothing "
+                      "moved" % moved, tell, emit)
+                save_state(st)
+            return
         late = t - float(st.get("drainAt") or t) >= drain_secs()
         if busy and not late and used < HARD:
             emit("ROLLOVER drain: waiting on %d open turn(s): %s" % (len(busy), " ".join(sorted(busy))))
@@ -479,9 +500,9 @@ def step(facts, emit, tell, t=None, handle=None):
         _move(st, facts, emit, tell, t, handle)
 
 
-def _swap(st, facts, why, busy, emit, tell, t):
+def _swap(st, facts, why, busy, emit, tell, t, already=False):
     target = st["target"]
-    rc, _ = _macsub(["refresh", target])
+    rc, _ = (0, "") if already else _macsub(["refresh", target])
     if rc != 0:
         what = "Claude account %s (fleet account rollover target): macsub refresh failed (rc=%d); its login needs " \
                "renewing before the fleet can move to it" % (target, rc)
@@ -491,8 +512,8 @@ def _swap(st, facts, why, busy, emit, tell, t):
               emit)
         save_state(st)
         return
-    rc, _ = _macsub(["swap", target], timeout=SWAP_TIMEOUT, env={"CDP_BASE": CLOSED_PORT})
-    r, _ = reading(t, fresh=True)
+    rc, _ = (0, "") if already else _macsub(["swap", target], timeout=SWAP_TIMEOUT, env={"CDP_BASE": CLOSED_PORT})
+    r, _ = reading(t, fresh=not already)
     if rc not in (0, 2) or not r or r.get("active") != target:
         st.update(phase="idle")
         _once(st, "swap", "macsub swap %s failed (rc=%d, active now %s); nothing moved" % (
