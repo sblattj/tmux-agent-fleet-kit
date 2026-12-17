@@ -47,7 +47,7 @@ def lock_dir():
 def _ps(pid, fields):
     try:
         return subprocess.run(["ps", "-ww", "-o", fields, "-p", str(int(pid))], stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, universal_newlines=True, timeout=15, check=False).stdout.strip()
+                              stderr=subprocess.DEVNULL, universal_newlines=True, errors="replace", timeout=15, check=False).stdout.strip()
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return ""
 

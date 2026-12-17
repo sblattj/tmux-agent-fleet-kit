@@ -72,7 +72,7 @@ def is_run_record(d):
 def _ps():
     """{pid: (ppid, args)} from one ps call."""
     try:
-        out = subprocess.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True,
+        out = subprocess.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True, errors="replace",
                              timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return {}

@@ -153,7 +153,7 @@ def move_plan(name, args):
     pid = row.get("pid")
     sid = row.get("session_id")
     if pid:
-        cmd = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True, check=False).stdout
+        cmd = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True, errors="replace", check=False).stdout
         if str(sid or name) in cmd or str(state() / "launch" / (name + ".sh")) in cmd:
             raise Refused(f"{name} still has a process (PID {pid}); end its session before moving")
     history = row.get("cliMoves") or []
