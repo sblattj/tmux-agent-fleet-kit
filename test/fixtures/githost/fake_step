@@ -11,6 +11,8 @@ import sys
 import uuid
 
 D = os.environ["FAKE_GH_DIR"]
+# a token in capital consonants: the test looks for any 5 chars of it, and a hex token met random hex ids by chance
+NO_HEX = str.maketrans("0123456789abcdef", "GHJKLMNPQRSTVWXZ")
 kind, action, host, owner = sys.argv[1:5]
 mode = os.environ.get("FAKE_STEP_MODE", "ok")
 with open(os.path.join(D, "steps.log"), "a") as f:
@@ -25,7 +27,7 @@ if mode == "bad":
     print("something went sideways")
     sys.exit(0)
 grant = os.environ.get("FAKE_MINT_GRANT")  # a gh OAuth mint: a gho_ token in that (shared) grant
-tok = ("gho_" if grant else os.environ.get("FAKE_LEAK_PREFIX", "ghp_")) + uuid.uuid4().hex + "ZZ"
+tok = ("gho_" if grant else os.environ.get("FAKE_LEAK_PREFIX", "ghp_")) + uuid.uuid4().hex.translate(NO_HEX) + "ZZ"
 exp = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=float(os.environ.get("FAKE_MINT_DAYS", "30"))))
 exp_h = exp.strftime("%Y-%m-%d %H:%M:%S UTC")
 if mode != "noverify":
