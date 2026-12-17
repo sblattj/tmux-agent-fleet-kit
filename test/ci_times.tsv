@@ -8,6 +8,7 @@ test_account_dialog_copy.sh	149.5
 test_account_dialog_fresh_handoff.py	1.5
 test_account_dialog_stopped.sh	103.6
 test_account_dialog_watch.py	0.3
+test_account_rollover.py	7.0
 test_account_routing.py	106.5
 test_account_routing_faults.py	414.5
 test_account_routing_items.py	191.1

@@ -44,6 +44,9 @@ so there an overdue WARN also goes to ROUTE as a message, once per streak.
                  $FLEET_STATE/logs/register-renew.log). A failure or a timeout is recorded (rc 124 on timeout) and
                  reported, and never fails the tick.
 
+  account_rollover  (issue #862) off, dry-run or on: one step of lib/fleet_account_rollover.py per run (read the
+                 active Claude account's share, drain, swap by name through macsub, move the lanes in order).
+
   browser jobs   not a roles.toml setting (issue #483): with a job store in $FLEET_STATE/browser-jobs, an open or
                  unreported job gets its supervisor back (lib/fleet_browser_job.py recover). Prints nothing.
 
@@ -689,7 +692,8 @@ def run(facts_fn, emit, tell_route=False, one=None):
         wants_wake = any(isinstance(v, str) and (v.startswith("cron:") or v == "expiry") and _wake_counts(r, src, settings)
                          for r, v, src in wakes)
         conf = settings.get("register_renew")
-        if not wants_wake and not conf:
+        rollover = settings.get("account_rollover", "off") != "off" or _rollover_active()  # issue #862
+        if not wants_wake and not conf and not rollover:
             return
         lock = _lock()
         if lock is None:
@@ -704,12 +708,33 @@ def run(facts_fn, emit, tell_route=False, one=None):
                 _expiry_wake(lanes, settings, now, wake, emit)
             if conf:
                 _register_renew(lanes, conf, now, emit)
+            if rollover:
+                _account_rollover(lanes, emit)
             if wants_wake:
                 _clock_checks(lanes, settings, now, wake, emit, tell_route, one)  # last: its poll delays no other hook
         finally:
             lock.close()  # closing the fd drops the flock
     except Exception as e:  # noqa: BLE001
         emit("WARN tick hooks: %s: %s" % (type(e).__name__, e))
+
+
+def _rollover_active():
+    """Issue #862: a rollover that is draining or moving takes its next step (or lifts its holds) after the setting
+    went off."""
+    try:
+        with open(os.path.join(_state(), "account-rollover", "state.json")) as f:
+            return json.load(f).get("phase") in ("drain", "moving")
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _account_rollover(lanes, emit):
+    """Issue #862: one step of the account rollover (lib/fleet_account_rollover.py) under the hooks lock."""
+    try:
+        import fleet_account_rollover
+        fleet_account_rollover.step(lanes, emit, lambda to, text: _send(fleet_account_rollover.FROM, to, text))
+    except Exception as e:  # noqa: BLE001
+        emit("WARN account rollover: %s: %s" % (type(e).__name__, e))
 
 
 def _owed(emit):

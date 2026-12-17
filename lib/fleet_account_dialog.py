@@ -820,12 +820,22 @@ def pending(name):
 
 # ---------------------------------------------------------------- the watcher
 
+def _rollover_holds(name):
+    try:
+        import fleet_account_rollover
+        return fleet_account_rollover.holds(name)
+    except Exception:  # noqa: BLE001  fails open: the watcher answers as before
+        return False
+
+
 def _watch_lane(name):
     """The account dialog's step for one lane: "none" when there is nothing to do, else what happened."""
     got = entry_of(name)
     if not got:
         return "none"
     _, sid, pane = got
+    if _rollover_holds(name):
+        return "none"  # issue #862: the account rollover takes this lane in its own order
     row = _row(name, sid, pane)
     if row.get("woke") and stopped.since(sid, row["woke"], stopped.LOGIN) == "ok" and not _shows(pane):
         _save_try(name, None)  # it went on: the next refused turn is a new case

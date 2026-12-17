@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""Issue #862: account_rollover. When the Claude account the fleet runs on reaches account_rollover_at (default 98) percent
+of its limit, the fleet moves to the next vaulted account with headroom: drain, swap by name through macsub, then
+every lane and desk in order (idle workers, busy workers at their next idle point, desks, ROUTE, DECIDE last).
+
+No tmux, no network, no real macsub and no real home: macsub is a fake script (FLEET_MACSUB) that reads and writes a
+usage file in its own temp dir and logs every call, lane facts are made up, and account-dialog's handle() is mocked."""
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from contextlib import redirect_stdout
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+
+NOW = 1_800_000_000
+DAY = 86400
+
+FAKE = textwrap.dedent(r'''
+    #!/usr/bin/env python3
+    import json, os, sys
+    d = os.environ["FAKE_MACSUB_DIR"]
+    with open(os.path.join(d, "calls.log"), "a") as f:
+        f.write(" ".join(sys.argv[1:]) + "\n")
+    with open(os.path.join(d, "usage.json")) as f:
+        u = json.load(f)
+    a = sys.argv[1:]
+    if a[:2] == ["usage", "--json"]:
+        print(json.dumps(u)); sys.exit(0)
+    if a[:3] == ["watch", "status", "--json"]:
+        j = os.path.join(d, "watch.json")
+        if not os.path.exists(j):
+            print("unknown option --json", file=sys.stderr); sys.exit(1)
+        print(open(j).read()); sys.exit(0)
+    if a[:2] == ["watch", "status"]:
+        print("watch: " + ("on" if os.path.exists(os.path.join(d, "watch-on")) else "off")); sys.exit(0)
+    if a[:1] == ["refresh"]:
+        sys.exit(1 if os.path.exists(os.path.join(d, "refresh-fails")) else 0)
+    if a[:1] == ["swap"]:
+        if os.path.exists(os.path.join(d, "swap-fails")):
+            sys.exit(1)
+        for x in u["accounts"]:
+            x["active"] = x["name"] == a[1]
+        with open(os.path.join(d, "usage.json"), "w") as f:
+            json.dump(u, f)
+        sys.exit(0)
+    sys.exit(2)
+''').lstrip()
+
+
+def account(name, weekly, active, fetched=NOW - 60, resets=NOW + 3 * DAY, session=None):
+    u = {"fetchedAt": fetched * 1000, "weekly": {"pct": weekly, "resetsAt": resets * 1000}}
+    if session is not None:
+        u["session"] = {"pct": session, "resetsAt": (NOW + 3600) * 1000}
+    return {"name": name, "email": "%s@example.com" % name, "usage": u, "active": active}
+
+
+def fact(name, role="worker", turn=False, cli="claude", status="live", alive=True):
+    return {"name": name, "role": role, "cli": cli, "status": status, "paneAlive": alive, "turnOpen": turn,
+            "session_id": "00000000-0000-4000-8000-%012d" % abs(hash(name) % 10**12)}
+
+
+class Box(unittest.TestCase):
+    """A temp FLEET_STATE, roles.toml and fake macsub per test."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="rollover-test.")
+        self.state = os.path.join(self.tmp, "state")
+        os.makedirs(self.state)
+        self.mac = os.path.join(self.tmp, "macsub")
+        os.makedirs(self.mac)
+        exe = os.path.join(self.tmp, "fake-macsub")
+        with open(exe, "w") as f:
+            f.write(FAKE)
+        os.chmod(exe, os.stat(exe).st_mode | stat.S_IXUSR)
+        self.roles = os.path.join(self.tmp, "roles.toml")
+        self.env = mock.patch.dict(os.environ, {
+            "FLEET_STATE": self.state, "FLEET_ROLES_FILE": self.roles, "FLEET_MACSUB": exe,
+            "FAKE_MACSUB_DIR": self.mac, "MACSUB_HOME": self.mac, "FLEET_NOW": str(NOW),
+            "FLEET_TICK_HOOKS_SEND": os.path.join(self.tmp, "send"), "FLEET_ROLLOVER_FLEET": os.path.join(self.tmp, "fleet"),
+            "HOME": self.tmp, "FLEET_CONFIG_DIR": os.path.join(self.tmp, "config")})
+        self.env.start()
+        for name in ("send", "fleet"):  # every message and fleet call is a line in a log, never a real send
+            p = os.path.join(self.tmp, name)
+            with open(p, "w") as f:
+                f.write('#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\n' % os.path.join(self.tmp, name + ".log"))
+            os.chmod(p, 0o755)
+        self.usage([account("alpha", 98, True), account("beta", 10, False)])
+        self.setting('account_rollover = "on"\naccount_dialog = "copy"\n')
+
+    def tearDown(self):
+        self.env.stop()
+        subprocess.run(["rm", "-rf", "--", self.tmp])
+
+    def usage(self, accounts, best=None):
+        with open(os.path.join(self.mac, "usage.json"), "w") as f:
+            json.dump({"best": best or accounts[0]["name"], "accounts": accounts}, f)
+
+    def setting(self, text):
+        with open(self.roles, "w") as f:
+            f.write(text)
+
+    def calls(self):
+        try:
+            with open(os.path.join(self.mac, "calls.log")) as f:
+                return f.read().splitlines()
+        except OSError:
+            return []
+
+    def log(self, name):
+        try:
+            with open(os.path.join(self.tmp, name + ".log")) as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def hooks(self, facts):
+        import fleet_tick_hooks
+        out = []
+        fleet_tick_hooks.run(lambda: facts, out.append, tell_route=True)
+        return out
+
+
+class TodayAt98(Box):
+    """The red case: the active account at 98%, another at 10%, every lane idle. The tick hooks must start the
+    rollover and swap to the account with headroom; before #862 nothing reads the share and nothing swaps."""
+
+    def test_tick_hooks_swap_to_the_account_with_headroom(self):
+        facts = [fact("ROUTE", "route"), fact("DECIDE", "decide"), fact("w1")]
+        with mock.patch("fleet_account_dialog.handle", return_value="none"):
+            self.hooks(facts)
+        self.assertIn("swap beta", self.calls(), "the fleet should move to beta at 98%%; macsub calls: %s" % self.calls())
+
+
+import fleet_account_rollover as ro  # noqa: E402
+import fleet_roles  # noqa: E402
+
+
+class Steps(Box):
+    """step() driven directly: a list for emitted lines, a list for messages, a recording handle()."""
+
+    def setUp(self):
+        super().setUp()
+        self.out, self.told, self.handled = [], [], []
+
+    def run_step(self, facts, t=NOW, handle=None):
+        def h(name, mode):
+            self.handled.append((name, mode))
+            return handle(name) if handle else "none"
+        ro.step(facts, self.out.append, lambda to, text: self.told.append((to, text)), t=t, handle=h)
+        return ro.load_state()
+
+    def swaps(self):
+        return [c for c in self.calls() if c.startswith("swap")]
+
+
+class Trigger(Steps):
+    def test_under_the_threshold_nothing_happens(self):
+        self.usage([account("alpha", 97, True), account("beta", 10, False)])
+        self.assertEqual(self.run_step([fact("w1")]).get("phase", "idle"), "idle")
+        self.assertEqual((self.swaps(), self.told), ([], []))
+
+    def test_the_threshold_comes_from_roles_toml(self):
+        self.setting('account_rollover = "on"\naccount_rollover_at = 90\naccount_dialog = "copy"\n')
+        self.usage([account("alpha", 91, True), account("beta", 10, False)])
+        self.run_step([fact("w1")])
+        self.assertEqual(self.swaps(), ["swap beta"])
+
+    def test_the_session_share_counts_too(self):
+        self.usage([account("alpha", 40, True, session=99), account("beta", 10, False)])
+        self.run_step([fact("w1")])
+        self.assertEqual(self.swaps(), ["swap beta"])
+
+    def test_a_stale_reading_does_nothing(self):
+        self.usage([account("alpha", 99, True, fetched=NOW - 3600), account("beta", 10, False)])
+        self.run_step([fact("w1")])
+        self.assertEqual(self.swaps(), [])
+
+    def test_a_reading_from_before_the_last_swap_and_the_dwell_do_nothing(self):
+        ro.save_state({"phase": "done", "lastSwapAt": NOW - 30})
+        self.run_step([fact("w1")])  # fetched NOW-60: before the swap
+        self.usage([account("alpha", 99, True, fetched=NOW - 5), account("beta", 10, False)])
+        ro.save_state({"phase": "done", "lastSwapAt": NOW - 30})
+        self.run_step([fact("w1")], t=NOW)  # newer reading, inside the dwell
+        self.assertEqual(self.swaps(), [])
+        self.run_step([fact("w1")], t=NOW + 4000)  # past the dwell; the cache is old, so read again
+        self.assertEqual(self.swaps(), [])  # that reading is stale by now (fetched NOW-5, read at NOW+4000)
+
+    def test_no_account_with_headroom_tells_route_once_and_swaps_nothing(self):
+        self.usage([account("alpha", 99, True), account("beta", 98, False), account("gamma", 95, False)])
+        self.run_step([fact("w1")])
+        self.run_step([fact("w1")])
+        self.assertEqual(self.swaps(), [])
+        self.assertEqual(len(self.told), 1, self.told)
+        self.assertIn("no other account has headroom", self.told[0][1])
+
+    def test_macsubs_best_being_the_active_account_does_not_hold_the_kit(self):
+        self.usage([account("alpha", 98, True), account("beta", 10, False)], best="alpha")
+        self.run_step([fact("w1")])
+        self.assertEqual(self.swaps(), ["swap beta"])
+        self.assertNotIn("swap --best", " ".join(self.calls()))
+
+    def test_off_reads_nothing(self):
+        self.setting('account_rollover = "off"\naccount_dialog = "copy"\n')
+        self.run_step([fact("w1")])
+        self.assertEqual(self.calls(), [])
+
+
+class Pick(unittest.TestCase):
+    def test_soonest_reset_with_headroom_wins_then_most_left(self):
+        r = ro.normalize({"accounts": [account("alpha", 98, True), account("beta", 10, False, resets=NOW + 6 * DAY),
+                                       account("gamma", 60, False, resets=NOW + DAY),
+                                       account("delta", 95, False, resets=NOW + 3600)]}, NOW)
+        self.assertEqual(ro.pick(r, 98)[0], "gamma")  # delta has under 10% of its week left
+        self.assertNotIn("email", json.dumps(r))
+        self.assertNotIn("example.com", json.dumps(r))
+
+    def test_a_week_past_its_reset_counts_as_new(self):
+        r = ro.normalize({"accounts": [account("alpha", 98, True), account("beta", 99, False, resets=NOW - 10)]}, NOW)
+        self.assertEqual(ro.pick(r, 98)[0], "beta")
+
+
+class Preconditions(Steps):
+    def test_account_dialog_off_stops_it_with_one_message(self):
+        self.setting('account_rollover = "on"\n')
+        self.run_step([fact("w1")])
+        self.run_step([fact("w1")])
+        self.assertEqual(self.swaps(), [])
+        self.assertEqual(len(self.told), 1)
+        self.assertIn("account_dialog", self.told[0][1])
+
+    def test_dry_run_logs_the_plan_once_and_swaps_nothing(self):
+        self.setting('account_rollover = "dry-run"\naccount_dialog = "copy"\n')
+        self.run_step([fact("w1"), fact("ROUTE", "route")])
+        self.run_step([fact("w1"), fact("ROUTE", "route")])
+        self.assertEqual(self.swaps(), [])
+        self.assertEqual(len(self.told), 1)
+        self.assertIn("would swap to beta", self.told[0][1])
+        with open(os.path.join(self.state, "account-rollover", "lanes.jsonl")) as f:
+            rows = [json.loads(x) for x in f]
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["dryRun"])
+
+
+class Drain(Steps):
+    def test_an_open_turn_holds_the_swap(self):
+        st = self.run_step([fact("w1", turn=True), fact("w2")])
+        self.assertEqual((st["phase"], self.swaps()), ("drain", []))
+        self.assertTrue(any("waiting on 1 open turn" in x for x in self.out), self.out)
+        self.run_step([fact("w1"), fact("w2")], t=NOW + 120)
+        self.assertEqual(self.swaps(), ["swap beta"])
+
+    def test_the_drain_bound_swaps_anyway_and_names_the_cut_turn(self):
+        self.run_step([fact("w1", turn=True)])
+        st = self.run_step([fact("w1", turn=True)], t=NOW + 601)
+        self.assertEqual(self.swaps(), ["swap beta"])
+        self.assertEqual(st["cutTurns"], ["w1"])
+
+    def test_the_hard_cap_cuts_the_drain_short(self):
+        self.usage([account("alpha", 99.6, True), account("beta", 10, False)])
+        self.run_step([fact("w1", turn=True)])
+        self.assertEqual(self.swaps(), ["swap beta"])
+
+    def test_a_token_that_wont_refresh_goes_to_auth_and_swaps_nothing(self):
+        open(os.path.join(self.mac, "refresh-fails"), "w").close()
+        st = self.run_step([fact("w1")])
+        self.assertEqual((self.swaps(), st["phase"]), ([], "idle"))
+        self.assertIn("auth ask --what", self.log("fleet"))
+        self.assertIn("refresh beta", self.calls())
+
+    def test_the_swap_never_reaches_a_browser(self):
+        seen = []
+        real = ro._macsub
+
+        def spy(args, timeout=ro.TIMEOUT, env=None):
+            seen.append((args[0], (env or {}).get("CDP_BASE")))
+            return real(args, timeout, env)
+        with mock.patch.object(ro, "_macsub", spy):
+            self.run_step([fact("w1")])
+        self.assertIn(("swap", ro.CLOSED_PORT), seen)
+
+    def test_a_swap_by_someone_else_to_the_target_skips_the_swap_and_moves(self):
+        self.run_step([fact("w1", turn=True)])
+        self.usage([account("alpha", 98, False), account("beta", 1, True)])
+        st = self.run_step([fact("w1", turn=True)], t=NOW + 30)
+        self.assertEqual((st["phase"], self.swaps()), ("moving", []))
+
+    def test_a_swap_by_someone_else_to_a_third_account_stops_the_rollover(self):
+        self.usage([account("alpha", 98, True), account("beta", 10, False), account("gamma", 50, False)])
+        self.run_step([fact("w1", turn=True)])
+        self.usage([account("alpha", 98, False), account("beta", 10, False), account("gamma", 50, True)])
+        st = self.run_step([fact("w1")], t=NOW + 30)
+        self.assertEqual((st["phase"], self.swaps()), ("idle", []))
+        self.assertIn("the login moved to gamma", self.told[-1][1])
+
+    def test_a_failed_swap_tells_route(self):
+        open(os.path.join(self.mac, "swap-fails"), "w").close()
+        st = self.run_step([fact("w1")])
+        self.assertEqual(st["phase"], "idle")
+        self.assertIn("macsub swap beta failed", self.told[0][1])
+
+
+class Move(Steps):
+    FACTS = [fact("DECIDE", "decide"), fact("ROUTE", "route"), fact("AUTH", "auth"), fact("w2", turn=True),
+             fact("w1"), fact("x9", cli="codex")]
+
+    def test_the_order_is_idle_workers_busy_workers_desks_route_decide(self):
+        self.assertEqual(ro.order(self.FACTS), [("w1", "idle workers"), ("w2", "busy workers"), ("AUTH", "desks"),
+                                                ("ROUTE", "ROUTE"), ("DECIDE", "DECIDE")])
+
+    def test_moving_waits_for_the_busy_worker_before_the_desks(self):
+        facts = [dict(f) for f in self.FACTS]
+        ro.save_state({"phase": "drain", "target": "beta", "source": "alpha", "drainAt": NOW - 700, "episode": "e"})
+        st = self.run_step(facts)  # past the drain bound: swap
+        self.assertEqual(st["phase"], "moving")
+        self.assertTrue(ro.holds("AUTH") and ro.holds("DECIDE"))
+        st = self.run_step(facts, t=NOW + 10, handle=lambda n: "copied (a -> b)")
+        self.assertEqual([n for n, _ in self.handled], ["w1"])  # w2 is still in its turn, so no desk yet
+        self.assertFalse(ro.holds("w1"))
+        self.assertTrue(ro.holds("AUTH"))
+        for f in facts:
+            f["turnOpen"] = False
+        st = self.run_step(facts, t=NOW + 20, handle=lambda n: "copied (a -> b)")
+        self.assertEqual([n for n, _ in self.handled], ["w1", "w2", "AUTH", "ROUTE", "DECIDE"])
+        self.assertEqual({m for _, m in self.handled}, {"copy"})
+        self.assertEqual(st["phase"], "done")
+        self.assertFalse(ro.holds("DECIDE"))
+        self.assertIn("rolled over alpha -> beta", self.told[-1][1])
+        with open(os.path.join(self.state, "account-rollover", "lanes.jsonl")) as f:
+            lanes = [json.loads(x).get("lane") for x in f]
+        self.assertEqual([x for x in lanes if x], ["w1", "w2", "AUTH", "ROUTE", "DECIDE"])
+
+    def test_a_lane_with_no_dialog_is_released_to_move_on_its_next_turn(self):
+        ro.save_state({"phase": "moving", "target": "beta", "source": "alpha", "swappedAt": NOW, "order": [["w1", "idle workers"]],
+                       "done": {}})
+        st = self.run_step([fact("w1")], t=NOW + 5)
+        self.assertEqual(st["done"]["w1"], "released: moves on its next turn")
+
+    def test_the_move_bound_lifts_every_hold(self):
+        ro.save_state({"phase": "moving", "target": "beta", "source": "alpha", "swappedAt": NOW,
+                       "order": [["w2", "busy workers"], ["DECIDE", "DECIDE"]], "done": {}})
+        self.assertTrue(ro.holds("DECIDE", t=NOW + 10))
+        self.assertFalse(ro.holds("DECIDE", t=NOW + 1801))
+        st = self.run_step([fact("w2", turn=True), fact("DECIDE", "decide")], t=NOW + 1801)
+        self.assertEqual(st["phase"], "done")
+        self.assertEqual(self.handled, [])
+        self.assertIn("move bound", self.told[-1][1])
+
+    def test_turning_it_off_lifts_the_holds(self):
+        ro.save_state({"phase": "moving", "swappedAt": NOW, "order": [["DECIDE", "DECIDE"]], "done": {}})
+        self.setting('account_rollover = "off"\naccount_dialog = "copy"\n')
+        self.hooks([fact("DECIDE", "decide")])
+        self.assertFalse(ro.holds("DECIDE"))
+
+    def test_the_account_dialog_watcher_skips_a_held_lane(self):
+        import fleet_account_dialog as ad
+        ro.save_state({"phase": "moving", "swappedAt": NOW, "order": [["DECIDE", "DECIDE"]], "done": {}})
+        with mock.patch.object(ad, "entry_of", return_value=({}, "sid", "%1")), \
+                mock.patch.object(ad, "handle", side_effect=AssertionError("pressed a held lane")):
+            self.assertEqual(ad._watch_lane("DECIDE"), "none")
+
+
+class Cli(Box):
+    def fleet(self, *args, role=None):
+        env = dict(os.environ, FLEET_ROLLOVER_FACTS=os.path.join(self.tmp, "facts.json"))
+        env.pop("FLEET_ROLE", None)
+        if role:
+            env["FLEET_ROLE"] = role
+        with open(env["FLEET_ROLLOVER_FACTS"], "w") as f:
+            json.dump([fact("DECIDE", "decide"), fact("w1"), fact("ROUTE", "route")], f)
+        return subprocess.run([os.path.join(ROOT, "bin", "fleet"), "account-rollover"] + list(args), env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+
+    def test_plan_shows_the_target_and_the_order_and_swaps_nothing(self):
+        p = self.fleet("plan", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        d = json.loads(p.stdout)
+        self.assertEqual((d["trigger"], d["target"], [x["name"] for x in d["lanes"]]),
+                         (True, "beta", ["w1", "ROUTE", "DECIDE"]))
+        self.assertEqual([c for c in self.calls() if not c.startswith(("usage", "watch"))], [])
+        self.assertNotIn("example.com", p.stdout)
+
+    def test_plan_at_a_lower_threshold_and_from_a_file(self):
+        self.usage([account("alpha", 50, True), account("beta", 10, False)])
+        self.assertFalse(json.loads(self.fleet("plan", "--json").stdout)["trigger"])
+        self.assertTrue(json.loads(self.fleet("plan", "--json", "--at", "50").stdout)["trigger"])
+        f = os.path.join(self.tmp, "u.json")
+        with open(f, "w") as fh:
+            json.dump({"accounts": [account("alpha", 99, True), account("beta", 1, False)]}, fh)
+        self.assertTrue(json.loads(self.fleet("plan", "--json", "--usage-file", f).stdout)["trigger"])
+
+    def test_plan_warns_when_macsubs_own_watcher_is_on(self):
+        open(os.path.join(self.mac, "watch-on"), "w").close()
+        p = self.fleet("plan")
+        self.assertIn("WARN macsub's own watcher is on", p.stdout)
+
+
+    def test_a_macsub_that_leaves_via_the_fleet_gets_no_warning(self):
+        with open(os.path.join(self.mac, "watch.json"), "w") as f:
+            json.dump({"enabled": True, "loaded": True, "leaveVia": "fleet", "leaveAt": 98}, f)
+        self.assertNotIn("WARN macsub", self.fleet("plan").stdout)
+        with open(os.path.join(self.mac, "watch.json"), "w") as f:
+            json.dump({"enabled": True, "loaded": True, "leaveVia": "self", "leaveAt": 98}, f)
+        self.assertIn("WARN macsub's own watcher is on", self.fleet("plan").stdout)
+
+    def test_run_is_for_route_and_the_human(self):
+        p = self.fleet("run", role="worker")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.swaps(), [])
+
+    def swaps(self):
+        return [c for c in self.calls() if c.startswith("swap")]
+
+
+class Roles(Box):
+    def test_the_keys_and_their_checks(self):
+        self.setting('account_rollover = "dry-run"\naccount_rollover_at = 95\n')
+        s = fleet_roles.load(warn=False)[0]
+        self.assertEqual((s["account_rollover"], s["account_rollover_at"]), ("dry-run", 95))
+        for bad in ('account_rollover = "yes"\n', 'account_rollover_at = 40\n', 'account_rollover_at = "98"\n'):
+            self.setting(bad)
+            p = subprocess.run([os.path.join(ROOT, "bin", "fleet"), "roles", "check"], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, universal_newlines=True, timeout=60)
+            self.assertNotEqual(p.returncode, 0, bad)
+            self.assertIn("account_rollover", p.stdout)
+        self.setting("")
+        self.assertEqual(ro.settings(), ("off", 98))
+
+
+if __name__ == "__main__":
+    unittest.main()

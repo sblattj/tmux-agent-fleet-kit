@@ -746,6 +746,28 @@ What was tried on real Claude Code (2.1.337, macOS, fake logins and a fake API, 
 
 `fleet account-dialog status` shows the setting, the watcher and the failed tries. `fleet account-dialog check NAME` (or `--all`) is a dry run: what the dialog offers (`dialog stopped: ...` is a refused turn that still needs a message), whether the accounts are allowed and whether a goal would be set again. The fresh start skips the reopen spend guard, since the lane was already running. `fleet account-dialog answer NAME --mode copy|continue|fresh` does one lane once, also with the setting off (you, ROUTE or AUTH); `fleet account-dialog answer --all [--mode copy|continue|fresh]` runs over every live Claude lane, desks first (`env -u FLEET_ROLE -u FLEET_NAME fleet account-dialog answer --all --mode copy` from an account-swap tool such as `macsub`).
 
+### Claude account rollover
+
+The Claude login is one per machine, so when the account the fleet runs on nears its limit every lane and desk is about to stop at once (#862). With two lines at the top of roles.toml the kit moves the whole fleet to the next account first, in order:
+
+```toml
+account_rollover = "on"     # off (default) | dry-run | on
+account_rollover_at = 98    # percent of the active account's weekly or 5-hour limit (50 to 100)
+```
+
+- Reading: `macsub usage --json` (at most every 5 minutes; `FLEET_MACSUB` names another binary). The active account's share is the larger of its weekly and its 5-hour session percent. A reading older than 15 minutes (`FLEET_ROLLOVER_STALE`), one from before the last rollover, or one inside 30 minutes of it (`FLEET_ROLLOVER_DWELL`) does nothing. E-mail addresses are never kept or printed.
+- Target: another vaulted account under the threshold with at least 10% of its week left; of those the one whose week resets soonest, then the one with the most left. The kit names it; it never runs `macsub swap --best`, whose rule keeps an account near its reset. No account with headroom: ROUTE hears once, nothing is swapped.
+- Needs: macsub, and `account_dialog` not off ([above](#claude-account-dialog)), since every session meets Claude's account dialog after the swap. Without it ROUTE hears once and nothing starts.
+- Drain: the swap waits for a moment when no live Claude lane or desk has an open turn, so no turn is cut. It waits at most 10 minutes (`FLEET_ROLLOVER_DRAIN`) and not past 99.5%; then it swaps anyway, and the account dialog's "nothing was sent" path takes any lane caught in a turn (named in the log). The drain reads the usage afresh each step: if the login has moved to the target by other means meanwhile, the kit skips its own swap and moves the lanes; if it moved to a third account, the rollover stops and ROUTE hears why.
+- Swap: `macsub refresh TARGET` first; a token that will not refresh goes to AUTH (`fleet auth ask`) and nothing is swapped. Then `macsub swap TARGET`, with a timeout and the browser port pointed at nothing, so macsub's auto-login can never drive your browser. A new reading must show the target active.
+- Move, in order: idle workers, busy workers each at its next idle point, the other desks, ROUTE, then DECIDE last. A group starts once the one before it is through. Until the rollover reaches a lane, the account-dialog watcher leaves that lane's dialog alone; then the rollover answers it with your `account_dialog` mode (Copy between two personal gmail accounts forks the session into a new id the roster follows; Continue keeps the id; Fresh restarts a goal lane with its /goal again). A lane with no dialog yet is released and moves on its next turn. After 30 minutes (`FLEET_ROLLOVER_MOVE`) every hold is lifted. One summary goes to ROUTE.
+- `dry-run`: on a trigger, ROUTE gets the plan once (target and lane order) and nothing is swapped or pressed.
+- Runs on `fleet tick` and the schedule's tick-hooks job, one step per run, under the hooks lock. State and the per-lane log (`lanes.jsonl`, one row per lane: group and result) are in `$FLEET_STATE/account-rollover/`.
+- `fleet account-rollover plan [--at N] [--usage-file F] [--json]` is the dry run by hand: the reading, the target, the checks and the numbered lane order; it swaps, presses and messages nothing (it only refreshes the usage cache). `--at` shows the plan below the real threshold. `fleet account-rollover status` shows the phase and the holds; `fleet account-rollover run --once` does one step (you or ROUTE).
+- macsub's own watcher (`macsub watch status`) can swap the login at its own point, often before 98%, with no drain or order. The plan prints a `WARN` while it is on, unless macsub says it leaves working accounts to the fleet (`macsub watch status --json` with `leaveVia` `fleet`); with macsub 0.8.0+, `macsub watch start --leave-via fleet` hands the timing to the fleet (macsub still swaps an account already at the wall); with an older macsub, `macsub watch stop` does. Turn `account_rollover` on first: with it off, nothing leaves the account before the wall.
+
+Not proven live yet: a real swap under running lanes. The tests use a fake macsub and stand-in lanes.
+
 ### Claude resume-size dialog
 
 Claude Code can stop a resumed session, or an old idle one a message was typed into, at a dialog that reads "This session is ... old and ...k tokens. Resuming the full session uses a lot of your usage limits. Resuming from a summary uses less." with the options "Resume from summary (instant, recommended)", "Resume full session as-is" and "Don't ask again" (#784). A lane or desk left there takes no input, and before this fix `fleet desks restart` still said done with `ROLE-CURRENT ok`. No Claude setting or environment variable is known to turn it off, so the kit answers it. It always picks **Resume full session as-is**: a lane's work lives in its full context, and the summary would drop it. It never picks the summary and never "Don't ask again", since that would change your Claude settings.
@@ -777,7 +799,7 @@ limit_resume = "on"   # off (default) | on
 ```
 
 - Which lanes: live Claude tmux lanes whose transcript ends at Claude's own usage-limit error. It does not matter which limit it names. Lanes that stopped for another reason, parked lanes and ACP lanes are left alone.
-- When: 90 seconds after the limit's reset time, or once another account is signed in that the kit has not seen blocked. The kit never swaps the login and never probes the API. macsub is not needed.
+- When: 90 seconds after the limit's reset time, or once another account is signed in that the kit has not seen blocked. This never swaps the login and never probes the API, and macsub is not needed; to move the fleet to another account before the limit, see [account rollover](#claude-account-rollover).
 - The dialog gets one key, Esc, and only when it says "Esc to cancel". No option is ever picked, so nothing is bought, upgraded or changed. A dialog without that row is left open and ROUTE is told.
 - The wake is one line: go on, but first check the real state (git remote, sent log, the site, the goal file), never repeat a push, send, payment, submit or release that went out, and ask DECIDE when it can't tell. A paused goal goes on with it. Where a waiting message re-arms an ended goal, the `/goal` carries the same text and is the only wake. DECIDE never gets typed text: it gets an inbox line and a hook starts its turn.
 - One lane at a time, at least 15 seconds apart. The next one is woken only after the last one answered or used up its tries, so a new account that is blocked too costs one try, not one per lane.
