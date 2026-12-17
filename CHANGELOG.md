@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- Privacy: an OpenCode lane on a local model keeps every agent on that model, whichever config file names the agent (fixes #894). Only the global `opencode.json` was read, so an agent pinned to a cloud model in `opencode.jsonc`, a project config, a `.opencode` dir, `OPENCODE_CONFIG_DIR` or an agent `.md` file kept that model and sent its work there, and the MCP servers in those files stayed on. **If you ran local lanes with agents pinned in one of those places, assume the work of those agents reached the pinned provider.** New `lib/fleet_opencode_sources.py` reads all of them as OpenCode does, comments and trailing commas included; every agent moves onto the local model, every other provider is off for the lane (`enabled_providers`), and so is sharing. A config file that can't be read or parsed, config a lane can't override, and `OPENCODE_CONFIG_CONTENT` from `--env` or the prelaunch hook now refuse the launch. Not covered: an organisation's remote config, and a plugin of the user's that changes the config itself.
+- A local lane no longer compacts before it has read its goal (fixes #892). A `compaction.reserved` in the user's config sized for a cloud window was kept on the lane: on OpenCode 2, 50000 at a 65536 window left 15536 tokens, less than the first request. The kit now sets the lane's reserve (15% of the window), reply limit (1/8, at most 32000, where OpenCode asked for 32000 at any window) and the recent text kept, all as shares of the window. A window the first request does not fit in is refused at launch, with the sizes and the window to use. With no window set, the sizes are as before.
+- A local lane turns the user's MCP servers off with a whole entry (fixes #893). OpenCode 2 drops an entry that holds only `enabled: false`, so a server in the user's config stayed on. The entry is a stand-in (`type` local, `command` `["true"]`, `enabled` false): no command, URL, env value or header of the user's is copied into the lane's config.
+- New `test/test_local_model_sources.py` (19 tests, 16 red on v1.0.32) and `test/test_local_model_opencode_real.py`, which runs the installed OpenCode against a stub model, a stub cloud provider and stub MCP servers and reads which of them got a request (skipped with no OpenCode).
+
 ## v1.0.32 (2026-12-17)
 
 ### Added

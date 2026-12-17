@@ -4,16 +4,22 @@
         SPEC is `local` (the table's default) or `local:NAME`. Prints the OpenCode model id the lane runs with
         (`fleet-local/NAME`). Refused (one `FAIL ...` line on stdout, exit 3) when the box has [local_models] off or
         missing, the CLI is not opencode, the role is probe, no name and no default is set, or NAME is not in models.
-  python3 fleet_local_model.py merge SPEC
+  python3 fleet_local_model.py merge SPEC [--gen v1|v2] [--dir D] [--text-bytes N] [--env KEY=VALUE]...
         OPENCODE_CONFIG_CONTENT JSON on stdin -> the same on stdout with: a `fleet-local` provider
         (@ai-sdk/openai-compatible, baseURL = endpoint, the model with limit.context = window, or 0 when unset so
         OpenCode leaves compaction to the compact plugin), `model` and `small_model` on it, the compaction, title and
-        summary agents and every agent the user's global opencode.json pins to a model moved onto it (nothing leaves
-        the box), every MCP server but the kit's fleet one (and [local_models] mcp) turned off and the skills
-        listing denied (permission.skill, unless [local_models] skills = true) so the opening request fits a local
-        window, the goal plugin entry with its own compaction off (compactAtTokens 0) and the compact plugin entry
-        at the cap. lib/fleet_opencode_compact.py merge runs after this and keeps the lower of this cap and the
-        [compact] threshold. A missing goal plugin is refused (exit 3), as a missing compact plugin is.
+        summary agents and every agent the user's config declares moved onto it, every other provider off
+        (enabled_providers) and sharing off, so no agent leaves that model (#894), every MCP server but the kit's fleet
+        one (and [local_models] mcp) turned off with a whole stand-in entry (#893) and the skills listing denied
+        (permission.skill, unless [local_models] skills = true) so the opening request fits a local window, the goal
+        plugin entry with its own compaction off (compactAtTokens 0) and the compact plugin entry at the cap.
+        With a window: the output limit, OpenCode's compaction reserve and the recent text it keeps are shares of the
+        window (sizes()), whatever the user's config says (#892).
+        The user's config is every file lib/fleet_opencode_sources.py lists, read for a lane in --dir with the env
+        given by --env (default: this process's); --gen is the OpenCode generation, --text-bytes the size of the lane's
+        first text. Refused (exit 3): a config file that can't be parsed, managed config that sets a model, a provider
+        rule the lane can't override, a window the first request does not fit in, a missing plugin.
+        lib/fleet_opencode_compact.py merge runs after this and keeps the lower of this cap and the [compact] threshold.
   python3 fleet_local_model.py cap      the cap a local lane gets on this box (one integer)
   python3 fleet_local_model.py is-local SPEC     exit 0 when SPEC names a local model, else 1
   python3 fleet_local_model.py key-source       the [local_models] api_key_from of a non-loopback endpoint, else nothing
@@ -52,6 +58,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fleet_roles  # noqa: E402
 import fleet_opencode_compact  # noqa: E402
+import fleet_opencode_sources  # noqa: E402
 
 PROVIDER = "fleet-local"
 GOAL_PLUGIN = "opencode-goal-pro-max-complete-plugin"
@@ -63,6 +70,10 @@ KIT_MCP = ("fleet",)
 HELPER_AGENTS = ("compaction", "title", "summary")
 KEY_ENV = "FLEET_LOCAL_MODEL_KEY"
 INFO_TIMEOUT = 3
+# The first request of a lane with a one-line prompt and both plugins, in tokens at 4 bytes each, rounded up: 51,166
+# bytes on OpenCode 1.19.0 and 22,831 on 2.2.5 (issue #892).
+FIRST_REQUEST = {"v1": 13000, "v2": 6000}
+BYTES_PER_TOKEN = 4
 
 
 class Refused(Exception):
@@ -253,29 +264,121 @@ def goal_plugin_dir():
     return d, os.path.isfile(os.path.join(d, "package.json"))
 
 
-def user_agents():
-    """Agent names the user's global opencode.json pins to a model (read only)."""
-    try:
-        with open(fleet_opencode_compact.user_config_path()) as f:
-            agents = json.load(f).get("agent") or {}
-    except (OSError, ValueError, AttributeError):
-        return []
-    if not isinstance(agents, dict):
-        return []
-    return sorted(k for k, v in agents.items() if isinstance(v, dict) and v.get("model"))
+def user_agents(src, gen=""):
+    """{"agent": {name: disabled}, "mode": {...}} of every agent the user's config declares, under the key it was found
+    in: v1 merges `mode` over `agent`, so an override has to sit where the user's entry does. Pinned or not: an agent
+    with no model of its own loses nothing by naming the lane's."""
+    out = {"agent": {}, "mode": {}}
+    for _, doc in src.docs:
+        for key, kind in (("agents", "agent"), ("agent", "agent"), ("mode", "mode")):
+            for name, v in fleet_opencode_sources.obj(doc.get(key)).items():
+                off = [v[k] is True for k in ("disable", "disabled") if k in v] if isinstance(v, dict) else []
+                out[kind][name] = off[-1] if off else out[kind].get(name, False)
+    for kind, name, path in src.agents:
+        head = fleet_opencode_sources.front(path)
+        names = [name]
+        if head.get("name"):  # v1 lets the front matter name the agent; v2 always uses the path
+            names = {"v1": [head["name"]], "v2": [name]}.get(gen, [name, head["name"]])
+        for n in names:
+            off = head.get("disable", head.get("disabled"))
+            out[kind][n] = off == "true" if off else out[kind].get(n, False)
+    return out
 
 
-def user_mcp():
-    """MCP server names the user's global opencode.json declares (read only)."""
-    try:
-        with open(fleet_opencode_compact.user_config_path()) as f:
-            mcp = json.load(f).get("mcp") or {}
-    except (OSError, ValueError, AttributeError):
-        return []
-    return sorted(mcp) if isinstance(mcp, dict) else []
+def check_sources(spec, src, gen, mid, keep):
+    """Refuse what the lane's config can't put right."""
+    def no(path, why):
+        raise Refused("FAIL local model %s: %s %s (#894)" % (spec, path, why))
+
+    obj = fleet_opencode_sources.obj
+    for path, doc in src.docs + src.managed:
+        if any(PROVIDER in obj(doc.get(k)) for k in ("provider", "providers")):
+            no(path, "declares a provider named %s, the kit's own name for the local model; rename it" % PROVIDER)
+        names = [n for k in ("agent", "agents", "mode", "mcp") for n in obj(doc.get(k))]
+        if any("{env:" in n or "{file:" in n for n in names + list(fleet_opencode_sources.servers(doc))):
+            no(path, "names an agent or MCP server through {env:...} or {file:...}, so the kit can't tell which")
+    # v2 turns provider lists into policies where the earliest file wins, so the user's beats the lane's
+    if gen != "v1":
+        own = None
+        for path, doc in src.docs:
+            allow, deny = doc.get("enabled_providers"), doc.get("disabled_providers")
+            if (isinstance(allow, list) and PROVIDER not in allow) or (isinstance(deny, list) and PROVIDER in deny):
+                no(path, "keeps the %s provider out (enabled_providers or disabled_providers), and OpenCode 2 lets that "
+                         "win over the lane's config; add %s to enabled_providers" % (PROVIDER, PROVIDER))
+            if isinstance(allow, list) or doc.get("policies") or obj(doc.get("experimental")).get("policies"):
+                own = own or path
+        pinned = [p for p, d in src.docs for k in ("command", "commands")
+                  if any(isinstance(c, dict) and c.get("model") for c in obj(d.get(k)).values())]
+        pinned += [p for _, p in src.commands if fleet_opencode_sources.front(p).get("model")]
+        if own and pinned:
+            no(pinned[0], "pins a command to its own model, and the provider rules in %s win over the lane's on "
+                          "OpenCode 2, so that command could leave the local model; drop one of the two" % own)
+    # managed config loads after the lane's own (v1), or its policies outrank it (v2)
+    for path, doc in src.managed:
+        why = None
+        if any(doc.get(k) not in (None, mid) for k in ("model", "small_model")):
+            why = "a model"
+        elif any(isinstance(v, dict) and v.get("model") not in (None, mid)
+                 for k in ("agent", "agents", "mode", "command", "commands") for v in obj(doc.get(k)).values()):
+            why = "the model of an agent or command"
+        elif any(k in doc for k in ("enabled_providers", "disabled_providers", "policies")) \
+                or obj(doc.get("experimental")).get("policies"):
+            why = "which providers may run"
+        elif any(n not in keep and obj(v).get("enabled") is not False and obj(v).get("disabled") is not True
+                 for n, v in fleet_opencode_sources.servers(doc).items()):
+            why = "an MCP server that is on"
+        if why:
+            no(path, "is managed config that sets %s, and a lane's config can't override it" % why)
+    if src.managed_markdown:
+        no(src.managed_markdown[0], "is a managed agent or command with its own model; a lane's config can't override it")
 
 
-def merge(occ, spec, t=None):
+def sizes(window):
+    """What a lane tells OpenCode about a window of WINDOW tokens: the reply limit, the room kept free before OpenCode
+    itself compacts, and how much recent text survives a compaction. All shares of the window, so OpenCode's own
+    compaction point (v1: window - output, v2: window - reserved) stays above the compact plugin's cap (70%)."""
+    output = min(window // 8, 32000)  # 32,000 is the most OpenCode asks for
+    return {"output": output, "reserved": max(window * 15 // 100, output), "keep": min(window // 8, 8000)}
+
+
+def instruction_files(src, gen):
+    """The AGENTS.md (v1: or CLAUDE.md) files OpenCode puts in the first request."""
+    def first(paths):
+        return [p for p in paths if os.path.isfile(p)][:1]
+
+    out = first([os.path.join(g, "AGENTS.md") for g in src.globals]
+                + ([] if gen == "v2" else [os.path.join(src.home, ".claude", "CLAUDE.md")]))
+    ups, d = [], src.cwd
+    while True:
+        ups.append(d)
+        if d == src.home or os.path.exists(os.path.join(d, ".git")) or os.path.dirname(d) == d:
+            break
+        d = os.path.dirname(d)
+    names = ("AGENTS.md",) if gen == "v2" else ("AGENTS.md", "CLAUDE.md")
+    for n in names:  # v1 takes the first name found anywhere on the way up
+        got = [p for p in (os.path.join(d, n) for d in ups) if os.path.isfile(p)]
+        if got:
+            return out + got
+    return out
+
+
+def check_first_request(spec, window, limit, src, gen, text_bytes):
+    """Refuse a window the first request does not fit in: the lane would compact before it had read its goal."""
+    files = sum(os.path.getsize(p) for p in instruction_files(src, gen))
+    kit = FIRST_REQUEST.get(gen, max(FIRST_REQUEST.values()))
+    need = kit + (files + text_bytes) // BYTES_PER_TOKEN
+    if need < limit:
+        return
+    raise Refused(
+        "FAIL local model %s: a window of %d is too small: the first request is about %d tokens (OpenCode and the kit "
+        "%d, the lane's text %d, AGENTS.md files %d) and this lane compacts at %d, so it would compact before it read "
+        "its goal. Serve the model with a window of %d or more and set [local_models] window (and context_cap, if "
+        "lower), or shorten the text (#892)"
+        % (spec, window, need, kit, text_bytes // BYTES_PER_TOKEN, files // BYTES_PER_TOKEN, limit,
+           (int(need / WINDOW_SHARE) // 1000 + 2) * 1000))
+
+
+def merge(occ, spec, t=None, gen="", cwd=None, env=None, text_bytes=0):
     t = table() if t is None else t
     name = name_of(spec, t=t)
     gdir, ok = goal_plugin_dir()
@@ -287,6 +390,14 @@ def merge(occ, spec, t=None):
         raise Refused("FAIL local model %s: the OpenCode compact plugin is not installed at %s; run "
                       "install/opencode.sh (#760, #704)" % (spec, cdir))
     mid = "%s/%s" % (PROVIDER, name)
+    keep = set(KIT_MCP) | set(t.get("mcp") or [])
+    try:
+        src = fleet_opencode_sources.Sources(cwd, env)
+        check_sources(spec, src, gen, mid, keep)
+        pins = user_agents(src, gen)
+    except fleet_opencode_sources.SourceError as e:
+        raise Refused("FAIL local model %s: %s, so the kit can't tell which agents and MCP servers to keep on the box; "
+                      "fix or remove that file (#894)" % (spec, e))
     key = t.get("api_key_env")
     window = int(t.get("window") or 0)
     lane_cap = cap(t)
@@ -305,32 +416,44 @@ def merge(occ, spec, t=None):
                           "[local_models] has no window; set window to the server's context size (#765)"
                           % (spec, endpoint_host(t["endpoint"]), name))
         lane_cap = remote_cap(t, window, info.get("cap"))
+    size = {"output": 0}
+    if window:  # issue #892: the user's own reserve and OpenCode's 32,000 output fallback are sized for cloud windows
+        size = sizes(window)
+        compacts_at = min(lane_cap, fleet_opencode_compact.threshold(), window - size["reserved"])
+        check_first_request(spec, window, compacts_at, src, gen, text_bytes)
+        occ["compaction"] = dict(fleet_opencode_sources.obj(occ.get("compaction")), reserved=size["reserved"],
+                                 preserve_recent_tokens=size["keep"])
     providers = occ.get("provider") if isinstance(occ.get("provider"), dict) else {}
     providers[PROVIDER] = {
         "npm": "@ai-sdk/openai-compatible",
         "name": "Fleet local model (#760)",
         "options": {"baseURL": t["endpoint"], "apiKey": "{env:%s}" % key if key else "local"},
-        "models": {name: {"name": name, "limit": {"context": window, "output": 0}}},
+        "models": {name: {"name": name, "limit": {"context": window, "output": size["output"]}}},
     }
     occ["provider"] = providers
     occ["model"] = mid
     occ["small_model"] = mid
-    agents = occ.get("agent") if isinstance(occ.get("agent"), dict) else {}
-    for a in sorted(set(HELPER_AGENTS) | set(user_agents())):
-        cur = agents.get(a) if isinstance(agents.get(a), dict) else {}
-        cur["model"] = mid
-        agents[a] = cur
-    occ["agent"] = agents
+    # issue #894: whatever still names another model (a command, a plugin, a config fetched at start) finds no provider
+    occ["enabled_providers"] = [PROVIDER]
+    occ["disabled_providers"] = []
+    occ["share"] = "disabled"  # a shared session is uploaded
+    for kind in ("agent", "mode"):
+        cur = occ.get(kind) if isinstance(occ.get(kind), dict) else {}
+        found = pins[kind]
+        for a in sorted(set(cur) | set(found) | (set(HELPER_AGENTS) if kind == "agent" else set())):
+            cur[a] = dict(fleet_opencode_sources.obj(cur.get(a)), model=mid)
+            if found.get(a):  # v2 would bring an agent the user turned off back to life
+                cur[a]["disable"] = True
+        if cur:
+            occ[kind] = cur
     # The opening request has to fit the local window: every tool schema and the skills listing ride in it. Only
     # the kit's own MCP server (plus [local_models] mcp) stays on; the skills listing is off unless skills = true.
-    keep = set(KIT_MCP) | set(t.get("mcp") or [])
+    # Issue #893: a whole entry, since OpenCode 2 drops one with only `enabled`. It stands in for the user's, so none
+    # of their command, url, env values or headers is copied; nothing ever runs `true`.
     mcp = occ.get("mcp") if isinstance(occ.get("mcp"), dict) else {}
-    for m in sorted(set(user_mcp()) | set(mcp)):
-        if m in keep:
-            continue
-        cur = mcp.get(m) if isinstance(mcp.get(m), dict) else {}
-        cur["enabled"] = False
-        mcp[m] = cur
+    for m in sorted(set(mcp).union(*(fleet_opencode_sources.servers(doc) for _, doc in src.docs))):
+        if m not in keep:
+            mcp[m] = {"type": "local", "command": ["true"], "enabled": False}
     if mcp:
         occ["mcp"] = mcp
     if not t.get("skills"):
@@ -347,9 +470,13 @@ def merge(occ, spec, t=None):
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ""
     args = argv[2:]
-    opts = {}
+    opts, lane_env = {}, None
     while len(args) >= 2 and args[-2].startswith("--"):
-        opts[args[-2][2:]] = args[-1]
+        if args[-2] == "--env":
+            k, _, v = args[-1].partition("=")
+            lane_env = dict(lane_env or {}, **{k: v})
+        else:
+            opts[args[-2][2:]] = args[-1]
         args = args[:-2]
     spec = args[0] if args else ""
     try:
@@ -381,7 +508,10 @@ def main(argv):
             if not isinstance(occ, dict):
                 print("FAIL local model %s: OPENCODE_CONFIG_CONTENT is not a JSON object (#760)" % spec)
                 return 2
-            print(json.dumps(merge(occ, spec), separators=(",", ":")))
+            if lane_env is not None and os.environ.get("FLEET_OC_CONFIG_DIR"):
+                lane_env.setdefault("FLEET_OC_CONFIG_DIR", os.environ["FLEET_OC_CONFIG_DIR"])
+            print(json.dumps(merge(occ, spec, gen=opts.get("gen", ""), cwd=opts.get("dir"), env=lane_env,
+                                   text_bytes=int(opts.get("text-bytes") or 0)), separators=(",", ":")))
             return 0
     except Refused as e:
         print(str(e))

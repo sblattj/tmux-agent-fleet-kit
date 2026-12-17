@@ -644,7 +644,16 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
     '({autoupdate: false, permission: $perm, mcp: $mcp} * .) | .autoupdate = false | .permission = ((.permission // {}) * $perm)' <<< "$occ") \
     || die "--cli opencode: could not build OPENCODE_CONFIG_CONTENT"
   if [ -n "${localm:-}" ]; then # issue #760: the local provider, the goal plugin and the local cap (compact merge keeps the lower)
-    occ=$(python3 "$ROOT/lib/fleet_local_model.py" merge "$localm" <<< "$occ") || die "${occ#FAIL }"
+    # issue #894: it reads every OpenCode config file this lane will load, so it gets the lane's dir and real env
+    local lmk lmv lmargs=() lmtext=$text
+    [ "$resume" = 0 ] || lmtext=$resume_text
+    for lmk in HOME XDG_CONFIG_HOME OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_DISABLE_PROJECT_CONFIG OPENCODE_TEST_HOME OPENCODE_TEST_MANAGED_CONFIG_DIR; do
+      lmv=$(launch_config_env "$lmk")
+      [ -z "$lmv" ] || lmargs+=(--env "$lmk=$lmv")
+    done
+    occ=$(python3 "$ROOT/lib/fleet_local_model.py" merge "$localm" --dir "$dir" --gen "${ocgen:-unknown}" \
+      --text-bytes $(( $(printf '%s' "$lmtext" | wc -c) + $(cat "$ROOT/roles/$role.opencode.json" 2>/dev/null | wc -c) )) \
+      ${lmargs[@]+"${lmargs[@]}"} <<< "$occ") || die "${occ#FAIL }"
   fi
   occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< "$occ") || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"
   exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
@@ -1612,6 +1621,9 @@ cmd_launch() {
   local cci ccrc
   for cci in ${ENVK[@]+"${!ENVK[@]}"}; do
     case ${ENVK[$cci]} in CLAUDE_CODE_AUTO_COMPACT_WINDOW|AGY_CLI_AUTO_COMPACT_OVERRIDE|DISABLE_AUTO_COMPACT|DISABLE_COMPACT|OPENCODE_PURE|OPENCODE_CONFIG_CONTENT)
+      # issue #894: on a local lane this value would replace the config that keeps every agent on the local model
+      [ -z "$localm" ] || [ "${ENVK[$cci]}" != OPENCODE_CONFIG_CONTENT ] \
+        || die "OPENCODE_CONFIG_CONTENT: launch refused, it would replace the config that keeps a local lane on its model; take it out of --env, the saved launch env or FLEET_PRELAUNCH_HOOK, and put those settings in your own OpenCode config (#894)"
       ccrc=0
       ENVV[$cci]=$(python3 "$ROOT/lib/fleet_compact_cap.py" env "${ENVK[$cci]}" "${ENVV[$cci]}" --cli "$cli") || ccrc=$?
       [ "$ccrc" != 3 ] || die "${ENVK[$cci]}: launch refused, it would lift this lane's 200000-token compaction cap (the line above says why, #704)"
