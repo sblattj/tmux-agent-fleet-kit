@@ -557,3 +557,4 @@ test_reopen_cred_strip.sh	75.0
 test_outbox_trailing_newline.py	6.0
 test_roles_cache_ttl.py	12.2
 test_cost_doctor.py	3.0
+test_signin_view.py	10.0

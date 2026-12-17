@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""fleet-signin-view: watch AUTH's sign-in in this pane (issue #858). Dispatched as `fleet signin-view`.
+
+  fleet signin-view [--once] [--json] [--fps N] [--gfx auto|kitty|symbols|text] [--size COLSxROWS] [--no-picture]
+                    [--until-idle]
+
+While AUTH holds a sign-in it draws who asked, the step ladder from the auth log, the number to match in big digits
+and a live picture of the tab AUTH linked with `fleet auth tab TARGET_ID` (1 fps by default, 2 at most; no link, no
+picture). The picture follows `fleet show`'s rule: kitty graphics on Ghostty, block art for mosh and phones, text when
+chafa is missing. With no sign-in running it shows one waiting line and today's auth log count.
+  --once        draw one screen and exit (with --gfx and a sign-in, waits up to 5 s for a first frame)
+  --json        print the takeover state (or null) and exit
+  --until-idle  exit 0 when the sign-in ends (or at once when none runs)
+Keys (when stdin is a terminal): p turns the picture off and on, l shows the sign-in's last auth log row in the
+caption, q quits.
+Read-only: it reads slot.json and the auth log, and the one linked tab over that page's own websocket (screencast,
+each frame acked); no input, no tab fronted or opened, no frame written to disk. Env: FLEET_SIGNIN_CDP (the browser;
+default the kit's, fleet_browse.cdp_url), FLEET_CHAFA_BIN.
+"""
+import argparse
+import json
+import os
+import shutil
+import select
+import signal
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import fleet_signin_view as V  # noqa: E402
+
+
+def size(arg):
+    if arg:
+        c, _, r = arg.partition("x")
+        return int(c), int(r)
+    s = shutil.get_terminal_size((100, 34))
+    return s.columns, s.lines
+
+
+def idle_lines(width, rows):
+    A = V._auth()
+    n, bad, clean = V.today_summary(A.read_log())
+    out = [V.cut("SIGN-IN  none running", width), "",
+           V.cut("AUTH holds no sign-in; this pane draws one when AUTH begins.", width), "",
+           V.cut("AUTH log today: %d sign-in%s, %d anomal%s%s" % (n, "" if n == 1 else "s", bad,
+                                                               "y" if bad == 1 else "ies",
+                                                               (", last clean %s" % clean) if clean else ""), width)]
+    return out[:rows]
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="fleet signin-view", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--fps", type=float, default=V.FPS_DEFAULT)
+    ap.add_argument("--gfx", default=os.environ.get("FLEET_GFX") or "auto",
+                    choices=("auto", "kitty", "symbols", "text"))
+    ap.add_argument("--size", default="", help="COLSxROWS instead of the terminal's size")
+    ap.add_argument("--no-picture", action="store_true")
+    ap.add_argument("--until-idle", action="store_true")
+    a = ap.parse_args(argv)
+    if a.json:
+        print(json.dumps(V.takeover(), indent=2))
+        return 0
+    gfx = V.gfx_mode()[0] if a.gfx == "auto" else a.gfx
+    picture = not a.no_picture and gfx != "text"
+    w = V.Watcher(fps=a.fps)
+    stop = {"now": False}
+    signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
+    tty = sys.stdout.isatty() and not a.once
+    kb = None
+    if tty and sys.stdin.isatty():
+        import termios
+        import tty as ttymod
+        kb = (sys.stdin.fileno(), termios.tcgetattr(sys.stdin.fileno()))
+        ttymod.setcbreak(kb[0])
+    last, said = None, ""
+    try:
+        while not stop["now"]:
+            st = V.takeover()
+            if st is None and a.until_idle:
+                return 0
+            cols, rows = size(a.size)
+            frame = None
+            if st and picture and V.PICTURE["on"]:
+                w.follow(st)
+                frame = w.frame()
+                if a.once and w.stream:
+                    end = time.monotonic() + 5
+                    while frame is None and not w.stream.error and time.monotonic() < end:
+                        time.sleep(0.1)
+                        frame = w.frame()
+            else:
+                w.stop()
+            screen = (V.lines(st, cols, rows, color=tty or gfx != "text", frame=frame, gfx=gfx,
+                              picture=picture and V.PICTURE["on"], note=said or w.note)
+                      if st else idle_lines(cols, rows))
+            if screen != last:
+                if not any("\x1b_G" in x for x in screen):
+                    sys.stdout.write(V.clear_picture())
+                if tty:  # clear each line before writing it, so a picture drawn from its last line stays whole
+                    sys.stdout.write("\x1b[H" + "\n".join("\x1b[2K" + x for x in screen) + "\x1b[J")
+                else:
+                    sys.stdout.write("\n".join(screen) + "\n")
+                sys.stdout.flush()
+                last = screen
+            if a.once:
+                return 0
+            wait = 1.0 / max(0.2, min(V.FPS_MAX, a.fps))
+            if kb and select.select([sys.stdin], [], [], wait)[0]:
+                key = os.read(kb[0], 1).decode("utf-8", "replace")
+                if key == "q":
+                    return 0
+                said = (V.keys(key, st) or said) if st else ""
+                said = "" if key == "p" else said  # p's effect shows itself
+            elif not kb:
+                time.sleep(wait)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        w.stop()
+        if kb:
+            import termios
+            termios.tcsetattr(kb[0], termios.TCSADRAIN, kb[1])
+        sys.stdout.write(V.clear_picture())
+        sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
