@@ -199,6 +199,8 @@ for sig in TERM INT HUP; do
   for _ in $(seq 1 300); do grep -q "^stopping " "$FAKE_ORB_DIR/calls.log" 2>/dev/null && break; sleep 0.1; done
   kill "-$sig" -- "-$pid" 2>/dev/null; wait "$pid"; RC=$?
   LAST=$(grep -v '^$' "$T/again-$sig.out" | tail -n 1); CALLS=$(cat "$FAKE_ORB_DIR/calls.log")
+  check "$sig twice, slow machine: the first cleanup client outlives the second signal, no retry" \
+    '[ "$(grep -c "^stopping " <<< "$CALLS")" = 1 ]'
   check "$sig twice, slow machine: FAIL, and the run is stopped and removed before the leg ends" \
     '[ "$RC" -ne 0 ] && fail_line "$SHA" && has "stop m=tafk-gate-ubuntu2604" && [ -z "$(ls "$FAKE_ORB_DIR/home/tafk-gate" 2>/dev/null)" ]'
 done
