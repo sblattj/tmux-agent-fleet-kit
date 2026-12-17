@@ -161,7 +161,8 @@ def read_fleet_events(path=None):
                 bad += 1
                 continue
             order += 1
-            key = (rec["fleet"], rec["uid"])
+            name = os.path.basename(f)[:-len(".jsonl")]  # FLEET:RELAY for a fleet on a further relay (#888)
+            key = (name if name.startswith(rec["fleet"] + ":") else rec["fleet"], rec["uid"])
             upd = rec.get("updated") if isinstance(rec.get("updated"), str) else ""
             prev = latest.get(key)
             if prev is None or (upd, order) >= (prev[0], prev[1]):

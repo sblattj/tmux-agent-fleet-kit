@@ -343,28 +343,67 @@ resume_dialog_left() { # new pane -> 0 and prints why when the resumed desk is s
   FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_resume_dialog.py" shows "$1" >/dev/null 2>&1 || return 1
   echo "${out#resume-dialog }"
 }
-relay_side_of() { # -> "ID BOUNDSEC" when this fleet's relay agent runs as a live side run of DESK (issue #361): the
-  # stop ends every side run of DESK, the relay agent with them. Nothing otherwise.
-  local f=$STATE/relay/agent/side.json id row pid
-  [ -f "$STATE/relay.json" ] && [ -f "$f" ] && [ -f "$STATE/sides.jsonl" ] || return 0
+# Every relay this fleet is on has its own agent (issue #888). The first relay's is under $STATE/relay, a further one's
+# under $STATE/relays/LABEL/relay. $relay holds one entry per agent, split by ";": "ID BOUNDSEC" for the first relay (the
+# form older move records hold), "ID BOUNDSEC LABEL" for a further one ("-": no bound).
+relay_one_of() { # home label -> that relay's entry when its agent runs as a live side run of DESK
+  local f=$1/relay/agent/side.json id row pid bound
+  [ -f "$1/relay.json" ] && [ -f "$f" ] && [ -f "$STATE/sides.jsonl" ] || return 0
   id=$(jq -r '.id // empty' "$f" 2>/dev/null || true); [ -n "$id" ] || return 0
   row=$(jq -r --arg i "$id" --arg d "$desk" 'select(.id == $i and .parent == $d and .status == "running") | "\(.pid // "") \(.boundSec // "" | if type == "number" then floor else . end)"' "$STATE/sides.jsonl" 2>/dev/null | tail -1 || true)
-  pid=${row%% *}
+  pid=${row%% *}; bound=${row#* }
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 0
-  printf '%s %s' "$id" "${row#* }"
+  if [ -n "$2" ]; then printf '%s %s %s' "$id" "${bound:--}" "$2"; else printf '%s %s' "$id" "$bound"; fi
 }
-relay_again() { # "ID BOUNDSEC" -> starts the relay agent again under DESK; prints the outcome note ("; ..."), never fails
-  local old=${1%% *} bound=${1#* } out new
-  out=$(env -u FLEET_ROLE -u FLEET_NAME "$FLEET" relay start --parent "$desk" ${bound:+--bound "$bound"} 2>&1 || true)
+relay_side_of() { # -> the entries of this fleet's relay agents that run as live side runs of DESK (issue #361): the
+  # stop ends every side run of DESK, the relay agents with them. Nothing otherwise.
+  local out one h
+  out=$(relay_one_of "$STATE" "")
+  for h in "$STATE"/relays/*/; do
+    [ -f "${h}relay.json" ] || continue
+    h=${h%/}; one=$(relay_one_of "$h" "${h##*/}"); [ -z "$one" ] || out="$out${out:+;}$one"
+  done
+  printf '%s' "$out"
+}
+relay_label_of() { # entry -> its relay's label ("" for the first). Callers split on ";", and read would use their IFS
+  local a b c
+  IFS=' ' read -r a b c <<< "$1" || true
+  printf '%s' "$c"
+}
+relay_ids() { # entries -> "ID" or "ID, ID"
+  local e out= IFS=';'
+  for e in $1; do out="$out${out:+, }${e%% *}"; done
+  printf '%s' "$out"
+}
+relay_missing() { # entries now -> the entries whose relay has no agent among NOW
+  local e n out= found IFS=';'
+  for e in $1; do
+    found=
+    for n in $2; do [ "$(relay_label_of "$e")" != "$(relay_label_of "$n")" ] || found=1; done
+    [ -n "$found" ] || out="$out${out:+;}$e"
+  done
+  printf '%s' "$out"
+}
+relay_again() { # entries -> starts those relay agents again under DESK; prints the outcome notes ("; ..."), never fails
+  local e IFS=';'
+  for e in $1; do IFS=$' \t\n'; relay_one_again "$e"; done
+}
+relay_one_again() { # one entry -> its agent started again, whatever became of the others
+  local old=${1%% *} bound=${1#* } label out new which= pick=
+  label=$(relay_label_of "$1")
+  if [ -n "$label" ]; then bound=${bound%% *}; [ "$bound" != - ] || bound=; which=" of relay $label"; pick=" --relay $label"
+  elif compgen -G "$STATE/relays/*/relay.json" >/dev/null; then pick=" --relay default"; fi
+  # shellcheck disable=SC2086  # $pick is nothing, or --relay and a label of [a-z0-9-]
+  out=$(env -u FLEET_ROLE -u FLEET_NAME "$FLEET" relay start --parent "$desk" ${bound:+--bound "$bound"} $pick 2>&1 || true)
   case $out in
-    *"already running"*) log "the relay agent is running again already (it was side $old)"; echo "; the relay agent (side $old) is running again" ;;
+    *"already running"*) log "the relay agent$which is running again already (it was side $old)"; echo "; the relay agent$which (side $old) is running again" ;;
     "OK relay agent "*)
       new=$(printf '%s' "$out" | head -1 | awk '{print $5}')
-      log "OK started the relay agent again: side $old -> ${new:-?} (it stopped with the old pane)"
-      echo "; the relay agent stopped with the old pane and was started again (side $old -> ${new:-?})" ;;
+      log "OK started the relay agent$which again: side $old -> ${new:-?} (it stopped with the old pane)"
+      echo "; the relay agent$which stopped with the old pane and was started again (side $old -> ${new:-?})" ;;
     *)
-      log "WARN the relay agent (side $old) stopped with the old pane and did not start again: $(printf '%s' "$out" | head -1 | cut -c1-200)"
-      echo "; WARN the relay agent (side $old) stopped with the old pane and did not start again ($(printf '%s' "$out" | head -1 | cut -c1-120)): run fleet relay start --parent $desk" ;;
+      log "WARN the relay agent$which (side $old) stopped with the old pane and did not start again: $(printf '%s' "$out" | head -1 | cut -c1-200)"
+      echo "; WARN the relay agent$which (side $old) stopped with the old pane and did not start again ($(printf '%s' "$out" | head -1 | cut -c1-120)): run fleet relay start --parent $desk$pick" ;;
   esac
 }
 open_tabs() { # pane -> prints why the stop would close browser tabs, or that it can't tell; nothing when it would not
@@ -414,7 +453,7 @@ move_prepare() { # step 1d: lane lock, fresh handoff, move record, before anythi
     # fleet launch takes --resume-prompt for claude only: a desk going back to codex or agy gets it in its inbox once it is up
     if [ "$bcli" = claude ]; then rpf=$STATE/desks/$desk.back-prompt.txt; printf '%s\n' "$backnote" > "$rpf"; backnote=; fi
   fi
-  log "move record $MREC: $mfcli session $sid -> ${bcli:-$mcli}${bsid:+ session $bsid}${relay:+, relay side ${relay%% *}}"
+  log "move record $MREC: $mfcli session $sid -> ${bcli:-$mcli}${bsid:+ session $bsid}${relay:+, relay side $(relay_ids "$relay")}"
 }
 move_relay() { # DESK is on its final session: let the lane lock go, then start the relay agent again (sets relaynote)
   move_unlock
@@ -547,7 +586,7 @@ runner() {
         log "$desk is idle after $(( $(date +%s) - start ))s; stopping pane $pane"
       fi
       relay=$(relay_side_of)
-      [ -z "$relay" ] || log "the relay agent (side ${relay%% *}) is a side run of $desk: it stops with the pane and starts again once $desk is back"
+      [ -z "$relay" ] || log "the relay agent (side $(relay_ids "$relay")) is a side run of $desk: it stops with the pane and starts again once $desk is back"
       if why=$(idle_now "$pane" "$sid"); then break; fi  # issue #505: all of the above takes seconds
       log "$desk is busy again ($why); nothing stopped, waiting on"
       ok=0; desks_lock_drop $$
@@ -760,7 +799,8 @@ recover_move() { # issue #660: finish or undo a move whose runner stopped half w
     fi
   fi
   move_unlock
-  if [ -n "$relay" ] && [ -z "$(relay_side_of)" ]; then relaynote=$(relay_again "$relay"); fi
+  relay=$(relay_missing "$relay" "$(relay_side_of)")
+  if [ -n "$relay" ]; then relaynote=$(relay_again "$relay"); fi
   log "OK $desk: $msg$relaynote"
   tell "$WHAT of $desk recovered: $msg$relaynote. Log: $LOG"
 }
@@ -813,7 +853,7 @@ if [ "$dry" = 1 ] && [ "$move" = 1 ]; then
   fi
   echo "if $desk does not come up as moved: would stop the new pane and resume its old session $sid (${cli:-claude})"
   r=$(relay_side_of)
-  if [ -n "$r" ]; then echo "the relay agent (side ${r%% *}) is a side run of $desk: would start it again under $desk afterwards"
+  if [ -n "$r" ]; then echo "the relay agent (side $(relay_ids "$r")) is a side run of $desk: would start it again under $desk afterwards"
   else echo "the relay agent is not a running side run of $desk"; fi
   echo "would check ROLE-CURRENT (the $tcli role install) against $ROOT/roles/$role.md, log to $LOG, and message $desk and ROUTE"
   [ "$wait" = 1 ] && echo "in the foreground (--wait)" || echo "in tmux window $BG:$WIN, detached from this pane"

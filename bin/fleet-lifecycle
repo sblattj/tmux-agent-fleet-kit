@@ -1519,10 +1519,11 @@ def pr_ledger_tick(args):
 
 def relay_tick(args):
     """Issue #339: restart a dead relay agent (lib/fleet_relay_agent.py tick_lines), backed off, outside the roles.toml
-    gate (a relay fleet may have no roles.toml). Nothing without relay.json; a line only on news (stderr under --json);
-    --no-hooks skips it. Never fails tick."""
+    gate (a relay fleet may have no roles.toml). Every relay's agent (#888) is looked at. Nothing without a relay.json;
+    a line only on news (stderr under --json); --no-hooks skips it. Never fails tick."""
     lib = os.environ.get("FLEET_KIT_LIB")
-    if not lib or "--no-hooks" in args or not os.path.isfile(os.path.join(STATE, "relay.json")):
+    if not lib or "--no-hooks" in args or not (os.path.isfile(os.path.join(STATE, "relay.json"))
+                                               or glob.glob(os.path.join(glob.escape(STATE), "relays", "*", "relay.json"))):
         return
     try:
         out = subprocess.run([sys.executable, os.path.join(lib, "fleet_relay_agent.py"), "tick"], capture_output=True,

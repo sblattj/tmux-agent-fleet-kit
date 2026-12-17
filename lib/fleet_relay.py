@@ -14,10 +14,18 @@ This module is the part that does not depend on the relay backend:
   - pump_once(): one push + pull round over any client with send/recv/ack (INTERFACES.md, "Fleet-to-fleet relay").
     The relay agent (a side run) loops it; the tests drive it over an in-process fake relay.
 
+A fleet may join more than one relay (#888). The first keeps relay.json and relay/ exactly as above, and its label is
+`default`. Each further relay is a directory of its own, $FLEET_STATE/relays/LABEL/, with the same relay.json and
+relay/ inside: own endpoint, key, token, peers, outbox, sequence numbers, files and account claims. One relay is
+current at a time (on_relay, or use_relay for a whole process), and every path below follows it, so nothing read or
+written for one relay can come from the other. A label is local: it is never sealed, sent or acked.
+
 Keys and tokens are read from files by path only (regular file, owned by you, mode 0600); they never go on argv, in
 env, in logs or in an inbox. Crypto: fleet_seal (X25519 + HKDF-SHA256 + ChaCha20-Poly1305, pure stdlib).
 """
 import base64
+import contextlib
+import contextvars
 import errno
 import fcntl
 import hashlib
@@ -29,6 +37,7 @@ import secrets
 import stat
 import sys
 import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -67,6 +76,10 @@ class RelayError(ValueError):
     """relay.json, a key file or a token file is missing or wrong."""
 
 
+class RelayConfigError(RelayError):
+    """relay.json can't be used. The text can name local paths and another relay, so it never goes to a peer."""
+
+
 class RelayReceiveError(Exception):
     """Local receive state could not be recorded. The agent must back off before retrying."""
 
@@ -88,14 +101,122 @@ class RelayHTTPError(Exception):
         self.detail = detail
 
 
+# ---------------------------------------------------------------- which relay (#888)
+
+DEFAULT_RELAY = "default"     # what the first relay ($FLEET_STATE/relay.json) is called; inside the code it is ""
+_process_relay = ""           # a relay agent serves one relay; its threads see this, not a context variable
+_current_relay = contextvars.ContextVar("fleet_relay", default=None)
+
+
+def relay_label():
+    """The current relay: "" for the first one ($FLEET_STATE/relay.json), else a label under relays/."""
+    cur = _current_relay.get()
+    return _process_relay if cur is None else cur
+
+
+def check_label(value):
+    """A relay label as given by a human, as the code keeps it ("" for `default`). ValueError for a bad one."""
+    if not isinstance(value, str) or not FLEET_NAME.fullmatch(value):
+        raise ValueError("invalid relay label %r: use lowercase letters, digits and dashes (32 at most)" % (value,))
+    return "" if value == DEFAULT_RELAY else value
+
+
+def shown(label=None):
+    """The label a human types for a relay."""
+    return (relay_label() if label is None else label) or DEFAULT_RELAY
+
+
+@contextlib.contextmanager
+def on_relay(label):
+    """Make `label` the current relay inside the block."""
+    token = _current_relay.set(label)
+    try:
+        yield
+    finally:
+        _current_relay.reset(token)
+
+
+def use_relay(label):
+    """Make `label` this whole process's relay: the relay agent and the files, calls and threads it starts."""
+    global _process_relay
+    _process_relay = label
+
+
+def relays_root():
+    return os.path.join(mesh.state_dir(), "relays")
+
+
+def home():
+    """Where the current relay keeps relay.json and relay/: $FLEET_STATE, or $FLEET_STATE/relays/LABEL."""
+    label = relay_label()
+    return os.path.join(relays_root(), label) if label else mesh.state_dir()
+
+
+def relays():
+    """The relays this fleet has joined, the first one ("") before the labelled ones."""
+    out = []
+    with on_relay(""):
+        if os.path.lexists(config_path()):
+            out.append("")
+    try:
+        names = sorted(os.listdir(relays_root()))
+    except OSError:
+        names = []
+    return out + [n for n in names if FLEET_NAME.fullmatch(n) and n != DEFAULT_RELAY
+                  and os.path.lexists(os.path.join(relays_root(), n, "relay.json"))]
+
+
+def ref(fleet, label=None):
+    """How this box stores a peer: FLEET on the first relay, FLEET:LABEL on a further one. Local only, never sent."""
+    label = relay_label() if label is None else label
+    return "%s:%s" % (fleet, label) if label else fleet
+
+
+def split_ref(value):
+    """(fleet, label) of a stored ref; ValueError for a bad one. `FLEET:default` is the first relay too."""
+    fleet, sep, label = value.partition(":") if isinstance(value, str) else ("", "", "")
+    if not FLEET_NAME.fullmatch(fleet):
+        raise ValueError("invalid fleet %r" % (value,))
+    return fleet, check_label(label) if sep else ""
+
+
+def is_ref(value):
+    try:
+        return ref(*split_ref(value)) == value
+    except ValueError:
+        return False
+
+
+def exact(stored):
+    """The typed form of a stored ref that always names its relay: FLEET:default, FLEET:LABEL."""
+    fleet, label = split_ref(stored)
+    return "%s:%s" % (fleet, shown(label))
+
+
+def on_ref(stored):
+    """on_relay for the relay of a stored ref."""
+    return on_relay(split_ref(stored)[1])
+
+
+def log(text):
+    """mesh.log, with the relay named when it isn't the first one."""
+    label = relay_label()
+    if label and text.startswith("relay"):
+        head, sep, rest = text.partition(":")
+        text = "%s %s%s%s" % (head, label, sep, rest)
+    mesh.log(text)
+
+
 # ---------------------------------------------------------------- paths
 
 def config_path():
-    return os.environ.get("FLEET_RELAY_CONFIG") or os.path.join(mesh.state_dir(), "relay.json")
+    """The current relay's relay.json. $FLEET_RELAY_CONFIG moves the first relay's only."""
+    moved = os.environ.get("FLEET_RELAY_CONFIG") if not relay_label() else None
+    return moved or os.path.join(home(), "relay.json")
 
 
 def relay_dir(*parts):
-    return os.path.join(mesh.state_dir(), "relay", *parts)
+    return os.path.join(home(), "relay", *parts)
 
 
 def outbox_path():
@@ -261,8 +382,19 @@ def _check_type(value, where):
 
 
 def load_config(path=None):
-    """Parse and check relay.json. Returns a dict; raises RelayError. Reads no key or token (relay_key, relay_token)."""
-    path = path or config_path()
+    """Parse and check relay.json. Returns a dict; raises RelayConfigError, whatever is wrong with the file. Reads no key
+    or token (relay_key, relay_token)."""
+    try:
+        return _load_config(path or config_path())
+    except RelayConfigError:
+        raise
+    except ValueError as e:
+        raise RelayConfigError(str(e)) from e
+    except (TypeError, AttributeError, KeyError, RecursionError) as e:
+        raise RelayConfigError("relay config %s has a value of the wrong type (%s)" % (path or config_path(), e)) from e
+
+
+def _load_config(path):
     try:
         with open(path) as f:
             doc = json.load(f)
@@ -315,6 +447,11 @@ def load_config(path=None):
     files_dir = me.get("files_dir")
     if files_dir is not None and (not isinstance(files_dir, str) or not files_dir):
         raise RelayError("relay.json self.files_dir must be a directory path")
+    if path == config_path():
+        if relay_label():
+            _check_apart(me, relay, files_dir)
+        elif len(relays()) > 1:
+            _check_own_secrets(me, relay)
     account_claims = me.get("account_claims", False)
     if not isinstance(account_claims, bool):
         raise RelayError("relay.json self.account_claims must be true or false")
@@ -340,6 +477,135 @@ def load_config(path=None):
             "relay": {"kind": relay["kind"], "endpoint": relay.get("endpoint"), "token_file": relay.get("token_file"),
                       "trust_ca_file": trust},
             "peers": peers, "renamed_peers": renamed}
+
+
+def drop_root(files_dir):
+    """Where the current relay's peers' files land: self.files_dir, else (first relay only) $FLEET_RELAY_DROP, else
+    relay/files."""
+    moved = os.environ.get("FLEET_RELAY_DROP") if not relay_label() else None
+    return os.path.expanduser(files_dir or moved or relay_dir("files"))
+
+
+def _same_secret(a, b):
+    """The same file, or two files that hold the same value (a copied token is still one token)."""
+    if not (isinstance(a, str) and isinstance(b, str) and a and b):
+        return False
+    try:
+        a, b = (os.path.realpath(os.path.expanduser(p)) for p in (a, b))
+        if a == b:
+            return True
+        with open(a, "rb") as one, open(b, "rb") as two:
+            value = one.read(4096).strip()
+            return bool(value) and value == two.read(4096).strip()
+    except (OSError, ValueError):
+        return False  # the one that can't be read is refused where it is used
+
+
+def same_endpoint(a, b):
+    """The same relay URL, whatever its case, a slash at the end or the scheme's own port."""
+    def key(url):
+        u = urllib.parse.urlsplit(url.strip().lower())
+        return u.scheme, (u.hostname or "").rstrip("."), u.port or {"http": 80, "https": 443}.get(u.scheme), u.path.rstrip("/")
+    try:
+        return key(a) == key(b)
+    except (AttributeError, TypeError, ValueError):  # not a URL: refused where it is used
+        return False
+
+
+def _folder(path):
+    """A folder as compared with another one: lower case too, since most Macs take Drop and drop for one folder."""
+    return os.path.realpath(path).lower()
+
+
+def _under(path, folders):
+    """True when `path`, or any link it goes through, is in one of `folders` ({(device, inode)}). Followed link by link,
+    since a link in such a folder may lead out of it, and compared by identity, since one folder has many spellings."""
+    def inside(at):
+        while True:
+            st = os.stat(at)
+            if (st.st_dev, st.st_ino) in folders:
+                return True
+            if at == os.path.dirname(at):
+                return False
+            at = os.path.dirname(at)
+
+    at, links = os.sep, 0  # at: the part walked so far, with no link left in it
+    path = os.path.expanduser(path)
+    try:
+        if not os.path.isabs(path):  # only then: the working folder may be gone
+            path = os.path.join(os.getcwd(), path)
+        todo = path.split(os.sep)[::-1]
+        while todo:
+            part = todo.pop()
+            if part == "..":
+                at = os.path.dirname(at)
+            elif part not in ("", "."):
+                step = os.path.join(at, part)
+                if not os.path.islink(step):
+                    at = step
+                    continue
+                links += 1
+                if inside(at):
+                    return True
+                if links > 64:
+                    return False  # a loop: it can't be read either
+                target = os.readlink(step)
+                at = os.sep if os.path.isabs(target) else at
+                todo += target.split(os.sep)[::-1]
+        return inside(os.path.dirname(at))
+    except (OSError, ValueError):
+        return False  # no such path: refused where it is used
+
+
+def _check_own_secrets(me, relay):
+    """Refuse the first relay when its token or key is a file of a further one (#888): that token would go to the wrong
+    relay. Anything else the two share stops the further one only (_check_apart)."""
+    folders = {}
+    for label in filter(None, relays()):
+        try:
+            st = os.stat(os.path.join(relays_root(), label))
+        except OSError:
+            continue
+        folders[(st.st_dev, st.st_ino)] = label
+    for where, name, path in (("relay", "token_file", relay.get("token_file")), ("self", "key_file", me["key_file"])):
+        if isinstance(path, str) and path and _under(path, folders):
+            raise RelayError("relay.json %s.%s of the first relay is a file of a further relay (under %s); each relay "
+                             "needs its own" % (where, name, relays_root()))
+
+
+def _check_apart(me, relay, files_dir):
+    """Refuse a further relay that shares something with another one (#888): the token (it would be sent to both), the
+    key (both could tell it is one fleet), the endpoint (two agents on one mailbox), or the folder its files land in
+    (the same fleet name on both would share it). The first relay never stops for this (see _check_own_secrets). Two further
+    ones that clash both stop: which of them is wrong can't be told, and a token must never reach the other's relay."""
+    here, mine = relay_label(), _folder(drop_root(files_dir))
+    for label in relays():
+        if label == here:
+            continue
+        with on_relay(label):
+            try:
+                with open(config_path()) as f:
+                    doc = json.load(f)
+            except (OSError, ValueError, RecursionError):
+                doc = {}
+            doc = doc if isinstance(doc, dict) else {}
+            their_me = doc.get("self") if isinstance(doc.get("self"), dict) else {}
+            their_relay = doc.get("relay") if isinstance(doc.get("relay"), dict) else {}
+            theirs = their_me.get("files_dir")
+            try:
+                other = _folder(drop_root(theirs if isinstance(theirs, str) else None))
+            except ValueError:  # no folder at all (a NUL in it): that relay can't put a file there
+                other = None
+        if _same_secret(relay.get("token_file"), their_relay.get("token_file")):
+            raise RelayError("relay.json relay.token_file is also relay %s's; each relay needs its own token"
+                             % shown(label))
+        if _same_secret(me.get("key_file"), their_me.get("key_file")):
+            raise RelayError("relay.json self.key_file is also relay %s's; each relay needs its own key" % shown(label))
+        if same_endpoint(relay.get("endpoint"), their_relay.get("endpoint")):
+            raise RelayError("relay.json relay.endpoint is also relay %s's: that is one relay, not two" % shown(label))
+        if other and os.path.commonpath([mine, other]) in (mine, other):
+            raise RelayError("relay.json self.files_dir %s is also where relay %s puts its files; give each relay its "
+                             "own directory" % (mine, shown(label)))
 
 
 def _opt_int(v):
@@ -405,6 +671,109 @@ def split_address(to):
     return lane, fleet
 
 
+def parse_address(to):
+    """(lane, fleet, label) for NAME@FLEET or NAME@FLEET:LABEL; label is None when the address names no relay."""
+    head, sep, label = to.rpartition(":") if isinstance(to, str) and ":" in to.rpartition("@")[2] else (to, "", "")
+    lane, fleet = split_address(head)
+    return lane, fleet, check_label(label) if sep else None
+
+
+def peers_called(fleet):
+    """([labels of the relays where `fleet` is a peer now or by an old name], [labels whose relay.json is bad])."""
+    hits, broken = [], []
+    for label in relays():
+        with on_relay(label):
+            try:
+                cfg = load_config()
+            except RelayError:
+                broken.append(label)
+                continue
+            if resolve_peer(cfg, fleet) in cfg["peers"]:
+                hits.append(label)
+    return hits, broken
+
+
+def pick_relay(fleet, label=None, lane=None):
+    """The relay that reaches peer `fleet`. With one relay it is that one, whatever its peers. With several the name
+    must fit exactly one: the same name on two relays is two fleets, so this refuses and says how to name one."""
+    have = relays()
+    at = "%s@" % lane if lane else ""
+    if label is not None:
+        if label and label not in have:
+            raise ValueError("refused: this fleet has not joined a relay called %s (relays: %s); nothing was written"
+                             % (shown(label), ", ".join(shown(x) for x in have) or "none"))
+        return label
+    if len(have) < 2:
+        return have[0] if have else ""
+    hits, broken = peers_called(fleet)
+    if len(hits) == 1 and not broken:
+        return hits[0]
+    if broken:
+        raise ValueError("refused: relay %s can't be read, so fleet %s may be on it too; name the relay (%s); nothing "
+                         "was written" % (", ".join(shown(x) for x in broken), fleet,
+                                          " or ".join("%s%s:%s" % (at, fleet, shown(x)) for x in hits or have)))
+    if hits:
+        raise ValueError("refused: %d relays have a peer called %s, and they are different fleets; name one: %s; "
+                         "nothing was written" % (len(hits), fleet,
+                                                  " or ".join("%s%s:%s" % (at, fleet, shown(x)) for x in hits)))
+    raise ValueError("refused: unknown fleet %r (peers: %s); nothing was written, and a NAME@FLEET address never falls "
+                     "back to a local lane" % (fleet, ", ".join(all_peers()) or "none"))
+
+
+def typed_ref(value):
+    """The stored ref of a fleet a person typed: FLEET, FLEET:default or FLEET:RELAY. Like an address, a bare name that
+    is a peer on two relays is refused, never guessed; one that is a peer nowhere now reads as the first relay's."""
+    fleet, label = split_ref(value)
+    if ":" in value:
+        return ref(fleet, label)
+    hits = peers_called(fleet)[0] if len(relays()) > 1 else []
+    return ref(fleet, pick_relay(fleet) if hits else "")
+
+
+def all_peers():
+    """Every peer on every readable relay, as typed: FLEET, or FLEET:RELAY when more than one relay is joined."""
+    have, out = relays(), []
+    for label in have:
+        with on_relay(label):
+            try:
+                names = sorted(load_config()["peers"])
+            except RelayError:
+                continue
+        out += ["%s:%s" % (n, shown(label)) if len(have) > 1 else n for n in names]
+    return out
+
+
+def sender_ref(fleet):
+    """How a message from peer `fleet` on the current relay names its sender here. With more than one relay it always
+    names the relay, so a reply to exactly that address reaches the fleet that wrote, whatever peers come and go."""
+    return exact(ref(fleet)) if len(relays()) > 1 else ref(fleet)
+
+
+def config_ref(value):
+    """The stored ref of a fleet named in a config file: FLEET:RELAY, or a bare FLEET, which is the first relay's.
+    ValueError for a bare name that a further relay knows too (a peer there, or this fleet's own name there): which one
+    was meant is never guessed (#888)."""
+    fleet, label = split_ref(value)
+    if ":" in value:
+        return ref(fleet, label)
+    known = {}
+    for at in relays() if len(relays()) > 1 else []:
+        with on_relay(at):
+            try:
+                cfg = load_config()
+            except RelayError:
+                continue  # it stops its own relay only; a bare name is still the first relay's
+        if fleet == cfg["self"]["name"]:
+            known[at] = "self"
+        elif resolve_peer(cfg, fleet) in cfg["peers"]:
+            known[at] = "peer"
+    if any(known) and ("" not in known or set(known.values()) != {"self"}):
+        raise ValueError("%s is a name on relay %s; write %s" % (
+            fleet, " and ".join(shown(x) for x in known),
+            " or ".join("%s:%s" % (fleet, shown(x)) for x in dict.fromkeys(["", *known]))))
+    return fleet
+
+
 def _append_item(item):
     mesh._append_line(outbox_path(), json.dumps(item, sort_keys=True))
 
@@ -463,7 +832,7 @@ def _next_seq(fleet):
 def send(frm, to, text, *, stable_id=None):
     """deliver() for NAME@FLEET: refuse what can't go (no config, unknown fleet, a sender that isn't a local lane),
     else append the message to the outbox and say so. A stable ID returns the original result on repeat."""
-    lane, fleet = split_address(to)
+    lane, fleet, label = parse_address(to)
     if not isinstance(frm, str) or "@" in frm or "/" in frm:
         raise ValueError("refused: only a local lane can send to another fleet (sender %r); nothing was written"
                          % (frm,))
@@ -472,12 +841,18 @@ def send(frm, to, text, *, stable_id=None):
     why = fleet_calendar.refuses_text(text)
     if why:
         raise ValueError("refused: %s; nothing was written" % why)
+    with on_relay(pick_relay(fleet, label, lane)):
+        return _send_here(frm, lane, fleet, text, stable_id)
+
+
+def _send_here(frm, lane, fleet, text, stable_id):
+    """send() on the current relay."""
     try:
         cfg = load_config()
     except RelayError as e:
         raise ValueError("refused: %s@%s can't be reached: %s; nothing was written" % (lane, fleet, e))
     if resolve_peer(cfg, fleet) != fleet:  # the peer renamed itself (#722): its old name still reaches it
-        mesh.log("relay: %s@%s goes to %s@%s (fleet %s renamed itself)" % (lane, fleet, lane, resolve_peer(cfg, fleet),
+        log("relay: %s@%s goes to %s@%s (fleet %s renamed itself)" % (lane, fleet, lane, resolve_peer(cfg, fleet),
                                                                            fleet))
         fleet = resolve_peer(cfg, fleet)
     if fleet not in cfg["peers"]:
@@ -504,17 +879,18 @@ def send(frm, to, text, *, stable_id=None):
         if stable_id is not None:
             with open(outbox_path(), "rb") as f:
                 os.fsync(f.fileno())
-    mesh.log("relay: queued %s -> %s@%s id %s seq %d" % (frm, lane, fleet, item["id"], seq))
-    return "relayed %s@%s (id %s, seq %d), ack pending" % (lane, fleet, item["id"], seq)
+    log("relay: queued %s -> %s@%s id %s seq %d" % (frm, lane, fleet, item["id"], seq))
+    return "relayed %s@%s (id %s, seq %d), ack pending" % (lane, ref(fleet), item["id"], seq)
 
 
 def send_to_peer(frm, target, text):
     """`fleet relay send TARGET TEXT`: TARGET is PEER (no lane named: that fleet's ROUTE, the default door) or
-    NAME@PEER. The sender fills in ROUTE, so a receiver from before #340 still takes it."""
+    NAME@PEER, either with :RELAY at the end to name the relay (#888). The sender fills in ROUTE, so a receiver from
+    before #340 still takes it."""
     if not isinstance(target, str) or not target:
         raise ValueError("refused: a target is required (PEER or NAME@PEER); nothing was written")
     if "@" not in target:
-        if not FLEET_NAME.match(target):
+        if not FLEET_NAME.match(target.partition(":")[0]):
             raise ValueError("invalid fleet name %r: use PEER or NAME@PEER" % (target,))
         target = "%s@%s" % (DOOR, target)
     return send(frm, target, text)
@@ -550,7 +926,7 @@ def preserve_damage(path, raw, location=""):
                 os.stat(archive)
             except FileNotFoundError:
                 _files()._write_bytes(archive, raw)
-                mesh.log("relay: preserved damaged relay state %s%s as damaged/%s" % (relative, location, digest))
+                log("relay: preserved damaged relay state %s%s as damaged/%s" % (relative, location, digest))
     except OSError as exc:
         raise LocalStateError("could not preserve damaged relay state %s" % relative) from exc
 
@@ -679,14 +1055,16 @@ def _process(cfg, fleet, msg_id, inner, refusal=None):
             status, detail = "refused", auto_forward_refusal(cfg, fleet)
         else:
             to = mesh.orch_name() if lane == DOOR else lane
-            detail = mesh.deliver("%s@%s" % (from_lane, fleet), to, inbound_tag(cfg, fleet) + text,
-                                  message_id="relay-%s-%s" % (fleet, msg_id), sent_at=peer_sent_at(inner))
+            sender = "%s@%s" % (from_lane, sender_ref(fleet))
+            detail = mesh.deliver(sender, to, inbound_tag(cfg, fleet) + text,
+                                  message_id="relay-%s-%s" % (ref(fleet), msg_id), sent_at=peer_sent_at(inner))
+            detail = detail.replace(sender, "%s@%s" % (from_lane, fleet))  # the ack must not name a relay (#888)
             status = "queued" if detail.startswith("queued") else "delivered"
     except OSError as exc:
         raise DeliveryStorageError() from exc
     except Exception as exc:
         raise DeliveryStorageError() from LocalStateError("local mailbox state (%s)" % type(exc).__name__)
-    mesh.log("relay: %s %s from %s@%s to %s: %s" % (status, msg_id, from_lane, fleet, lane, detail))
+    log("relay: %s %s from %s@%s to %s: %s" % (status, msg_id, from_lane, fleet, lane, detail))
     record = {"id": msg_id, "seq": inner["seq"], "status": status, "detail": detail[:DETAIL_CAP], "at": mesh.now()}
     mesh._append_line(seen_path, json.dumps(record))
     _ack(cfg, fleet, msg_id, status, detail, from_lane)
@@ -744,7 +1122,7 @@ def _retry_items(fleet):
                 os.replace(path, path + ".damaged")
             except OSError:
                 pass
-            mesh.log("relay: skipped damaged retry %s from %s (%s)" % (name[:-5], fleet, type(exc).__name__))
+            log("relay: skipped damaged retry %s from %s (%s)" % (name[:-5], fleet, type(exc).__name__))
             continue
         result.append((path, record))
     return result, unreadable
@@ -772,7 +1150,7 @@ def _defer(fleet, msg_id, items, *, inner=None, wire=None, error=None, receipt=F
         storage_backoff(rec, now)
     _files()._write_json(path, rec)
     if error is not None:
-        mesh.log("relay: held %s from %s for storage retry (%s)" % (msg_id, fleet, type(error).__name__))
+        log("relay: held %s from %s for storage retry (%s)" % (msg_id, fleet, type(error).__name__))
     return True
 
 
@@ -812,7 +1190,7 @@ def _flush_retries(cfg, key):
                 expired = not rec.get("receipt") and now - rec["first"] >= RETRY_EXPIRE_S
                 if fleet not in cfg["peers"]:
                     if expired:
-                        mesh.log("relay: dropped held %s from %s: storage retry expired after peer removal"
+                        log("relay: dropped held %s from %s: storage retry expired after peer removal"
                                  % (msg_id, fleet))
                         os.unlink(path)
                     continue
@@ -889,7 +1267,7 @@ def _drain(cfg, fleet):
             if time.time() - since < _gap_bound():
                 return
             low = min(held)
-            mesh.log("relay: gap from %s seq %d-%d held past %ds; delivering from seq %d" % (
+            log("relay: gap from %s seq %d-%d held past %ds; delivering from seq %d" % (
                 fleet, nxt, low - 1, int(_gap_bound()), low))
             mesh._atomic_write(relay_dir("next", fleet), "%d\n" % low)
             nxt = low
@@ -933,7 +1311,7 @@ def _on_ack(cfg, fleet, inner):
     """An ack from `fleet`: a RELAY-ACK line into the inbox of the lane that sent the message, once per status."""
     of, status = inner.get("of"), inner.get("status")
     if status not in STATUSES or not isinstance(of, str):
-        mesh.log("relay: dropped a malformed ack from %s" % fleet)
+        log("relay: dropped a malformed ack from %s" % fleet)
         return "dropped", "malformed ack"
     sent = None
     for _, it in read_items():
@@ -946,7 +1324,7 @@ def _on_ack(cfg, fleet, inner):
     if not sent:
         if status == "refused" and _files().on_refused_wire(fleet, of, inner.get("detail"), cfg):
             return "acked", "refused file transfer"
-        mesh.log("relay: dropped an ack from %s for %s: not a message this fleet sent there" % (fleet, of))
+        log("relay: dropped an ack from %s for %s: not a message this fleet sent there" % (fleet, of))
         return "dropped", "ack for an unknown message"
     key = "%s %s" % (of, status)
     acked = relay_dir("acked.jsonl")
@@ -955,7 +1333,7 @@ def _on_ack(cfg, fleet, inner):
             if row["key"] == key:
                 return "dup", "ack already recorded"
         detail = inner.get("detail") if isinstance(inner.get("detail"), str) else ""
-        text = "RELAY-ACK %s %s %s@%s: %s" % (of, status, sent["to_lane"], fleet, detail[:DETAIL_CAP])
+        text = "RELAY-ACK %s %s %s@%s: %s" % (of, status, sent["to_lane"], sender_ref(fleet), detail[:DETAIL_CAP])
         ident = "relay-ack-%s-%s" % (of, status)
         frm_lane, text = fleet_desks_retired.readdress(sent["from_lane"], text, ident)
         rec = {"id": ident, "at": mesh.now(), "from": "RELAY", "to": frm_lane, "text": text}
@@ -963,12 +1341,12 @@ def _on_ack(cfg, fleet, inner):
         if not any(row.get("id") == rec["id"] for row in state_rows(path)):
             mesh._append_line(path, json.dumps(rec))  # an ack never wakes or reopens
         mesh._append_line(acked, json.dumps({"key": key, "at": mesh.now()}))
-    mesh.log("relay: ack %s %s from %s for %s" % (status, of, fleet, frm_lane))
+    log("relay: ack %s %s from %s for %s" % (status, of, fleet, frm_lane))
     return "acked", status
 
 
 def _refuse_control(cfg, fleet, wid, inner, detail, storage=False):
-    mesh.log("relay: refused %s from %s: %s" % (wid, fleet, detail))
+    log("relay: refused %s from %s: %s" % (wid, fleet, detail))
     if inner["kind"] in ("file-manifest", "file-chunk"):
         if storage and _files().refuse_storage(cfg, fleet, inner.get("xfer"), detail):
             return "refused", detail
@@ -1011,7 +1389,7 @@ def _was_delivered(fleet, wid):
             _control_seen_path(fleet), lambda row: isinstance(row.get("id"), str)
             and fleet_seal.MESSAGE_ID.fullmatch(row["id"])))
     except LocalStateError as exc:
-        mesh.log("relay: could not check the control record of %s from %s (%s)" % (
+        log("relay: could not check the control record of %s from %s (%s)" % (
             wid, fleet, type(exc.__cause__).__name__))
         return False
 
@@ -1022,7 +1400,7 @@ def _record_control_delivery(fleet, wid):
     try:
         mesh._append_line(_control_seen_path(fleet), json.dumps({"id": wid}))
     except OSError as exc:
-        mesh.log("relay: skipped the control record of %s from %s (%s)" % (wid, fleet, type(exc).__name__))
+        log("relay: skipped the control record of %s from %s (%s)" % (wid, fleet, type(exc).__name__))
 
 
 def _handle_control(cfg, fleet, wid, inner, key):
@@ -1057,7 +1435,7 @@ def _retry_control(cfg, fleet, rec, key, expired):
         # A previously authenticated envelope can be retried after an agent outage.
         inner = fleet_seal.open_item(key, cfg["self"]["name"], _roster(cfg), wire, now=wire["ts"])
     except ValueError:
-        mesh.log("relay: dropped held %s from %s: peer authentication changed" % (wid, fleet))
+        log("relay: dropped held %s from %s: peer authentication changed" % (wid, fleet))
         return True
     try:
         _handle_control(cfg, fleet, wid, inner, key)
@@ -1094,7 +1472,7 @@ def receive(cfg, wire, key=None):
             got = _from_renamed(cfg, wire, key, me)
             if got is not None:
                 return got
-        mesh.log("relay: dropped envelope %s: %s" % (wid, e))
+        log("relay: dropped envelope %s: %s" % (wid, e))
         return {"id": wid, "status": "dropped", "detail": str(e)}
     sealed_as, fleet = fleet, resolve_peer(cfg, fleet)
     try:
@@ -1107,7 +1485,7 @@ def receive(cfg, wire, key=None):
                 if _was_delivered(fleet, wid):
                     return {"id": wid, "status": "dropped", "detail": "expired envelope already delivered"}
         detail = "refused by fleet %s: the message failed authentication (%s)" % (me, e)
-        mesh.log("relay: refused envelope %s from %s: %s" % (wid, fleet, e))
+        log("relay: refused envelope %s from %s: %s" % (wid, fleet, e))
         with _Lock("peer-%s" % fleet):
             _ack(cfg, fleet, wid, "refused", detail)
         return {"id": wid, "status": "refused", "detail": detail}
@@ -1147,7 +1525,7 @@ def receive(cfg, wire, key=None):
                 except OSError as exc:
                     # Delivery and its receipt are already durable. Let the rest of
                     # the batch progress even if the secondary sequence file is blocked.
-                    mesh.log("relay: sequence for %s could not advance (%s)" % (fleet, type(exc).__name__))
+                    log("relay: sequence for %s could not advance (%s)" % (fleet, type(exc).__name__))
             _drain(cfg, fleet)
             return {"id": wid, "status": "dup", "detail": "already %s" % seen["status"]}
         nxt = _read_int(relay_dir("next", fleet), 1)
@@ -1260,7 +1638,7 @@ def rename_receipt(item, fleet, status, detail):
     with _Lock("rename"):
         doc = read_rename_journal()
         if doc is None or doc["notices"].get(item.get("to")) != item.get("id"):
-            mesh.log("relay: ack %s from %s for an old rename notice" % (status, fleet))
+            log("relay: ack %s from %s for an old rename notice" % (status, fleet))
             return "dup", "old rename notice"
         prev = doc["acked"].get(item["to"]) or {}
         if prev.get("status") == status:
@@ -1268,7 +1646,7 @@ def rename_receipt(item, fleet, status, detail):
         doc["acked"][item["to"]] = {"status": status, "at": mesh.now(), "as": fleet,
                                     "detail": (detail if isinstance(detail, str) else "")[:DETAIL_CAP]}
         write_rename_journal(doc)
-    mesh.log("relay: peer %s %s the rename %s -> %s" % (fleet, status, doc["old"], doc["new"]))
+    log("relay: peer %s %s the rename %s -> %s" % (fleet, status, doc["old"], doc["new"]))
     return "acked", "rename notice %s" % status
 
 
@@ -1278,7 +1656,7 @@ def queue_rename_notice(cfg, peer, old, new, grace_until, pub):
             "pub": pub, "grace_until": grace_until, "ts": int(time.time())}
     with _Lock("outbox"):
         _append_item(item)
-    mesh.log("relay: queued rename notice %s -> %s for %s id %s" % (old, new, peer, item["id"]))
+    log("relay: queued rename notice %s -> %s for %s id %s" % (old, new, peer, item["id"]))
     return item["id"]
 
 
@@ -1310,12 +1688,12 @@ def _from_renamed(cfg, wire, key, me):
         except FileNotFoundError:
             n = 0
         if n >= HELD_RENAME_MAX:
-            mesh.log("relay: dropped %s from %s (signed by peer %s): too many waiting for its rename notice" % (
+            log("relay: dropped %s from %s (signed by peer %s): too many waiting for its rename notice" % (
                 wid, sender, name))
             return {"id": wid, "status": "dropped", "detail": "too many held for a rename notice"}
         mesh._atomic_write(_held_rename_dir(sender, wid + ".json"), json.dumps({"wire": wire, "peer": name,
                                                                                  "at": mesh.now()}))
-        mesh.log("relay: held %s from %s, signed by peer %s: waiting for its rename notice" % (wid, sender, name))
+        log("relay: held %s from %s, signed by peer %s: waiting for its rename notice" % (wid, sender, name))
         return {"id": wid, "status": "held", "detail": "signed by peer %s under the unknown name %s; waiting for "
                 "its rename notice" % (name, sender)}
     return None
@@ -1339,9 +1717,13 @@ def _on_rename_notice(cfg, owner, sealed_as, wid, inner, key):
         return _refuse_rename(cfg, owner, wid, "the rename notice names another public key")
     try:
         detail = rename_peer(old, new, until=until, via="rename notice %s" % wid)
+        cfg2 = dict(load_config(), **{k: v for k, v in cfg.items() if k.startswith("_")})
+    except RelayConfigError as e:  # its text can name local paths and another relay: for this box only (#888)
+        log("relay: relay.json can't be used for rename notice %s: %s" % (wid, e))
+        return _refuse_rename(cfg, owner, wid, "its relay settings can't be used right now, so nothing was "
+                              "renamed; once they are fixed, run fleet relay peer %s --renamed-to %s there" % (old, new))
     except RelayError as e:
         return _refuse_rename(cfg, owner, wid, str(e))
-    cfg2 = dict(load_config(), **{k: v for k, v in cfg.items() if k.startswith("_")})
     with _Lock("peer-%s" % new):
         _ack(cfg2, new, wid, "delivered", detail)
     replayed = _replay_held_rename(cfg2, new, key)
@@ -1350,7 +1732,7 @@ def _on_rename_notice(cfg, owner, sealed_as, wid, inner, key):
 
 def _refuse_rename(cfg, owner, wid, detail):
     detail = "refused by fleet %s: %s" % (cfg["self"]["name"], detail)
-    mesh.log("relay: %s (notice %s from peer %s)" % (detail, wid, owner))
+    log("relay: %s (notice %s from peer %s)" % (detail, wid, owner))
     with _Lock("peer-%s" % owner):
         _ack(cfg, owner, wid, "refused", detail)
     return {"id": wid, "status": "refused", "detail": detail}
@@ -1369,7 +1751,7 @@ def _replay_held_rename(cfg, new, key):
             with open(path) as f:
                 recs.append((path, json.load(f)["wire"]))
         except (OSError, ValueError, KeyError, TypeError):
-            mesh.log("relay: dropped unreadable held-rename %s" % n)
+            log("relay: dropped unreadable held-rename %s" % n)
             os.unlink(path)
     for path, wire in sorted(recs, key=lambda pw: (pw[1].get("ts") or 0) if isinstance(pw[1], dict) else 0):
         got = receive(cfg, wire, key)
@@ -1404,7 +1786,7 @@ def _move_peer_state(cfg, old, new):
                 f.write(data if data.endswith(b"\n") or not data else data + b"\n")
             os.unlink(src)
         else:
-            mesh.log("relay: rename %s -> %s left %s in place: %s already exists" % (old, new, src, dst))
+            log("relay: rename %s -> %s left %s in place: %s already exists" % (old, new, src, dst))
             continue
         moved.append(tpl.format(new))
     drop = _files().drop_dir(cfg)
@@ -1447,16 +1829,16 @@ def rename_peer(old, new, *, until=None, via="hand"):
         replace_config(doc, path)  # checked before it replaces relay.json
     detail = "peer fleet %s is now %s (%s); allow, files and account_claims kept%s" % (
         old, new, via, "; moved %s" % ", ".join(moved) if moved else "")
-    mesh.log("relay: %s" % detail)
+    log("relay: %s" % detail)
     try:  # one line for this fleet's door; an inbox line never wakes or reopens
         to = mesh.orch_name()
-        rec = {"id": "relay-rename-%s-%s" % (old, new), "at": mesh.now(), "from": "RELAY", "to": to,
-               "text": "RELAY-RENAME %s" % detail}
+        rec = {"id": "relay-rename-%s-%s" % (ref(old), ref(new)), "at": mesh.now(), "from": "RELAY", "to": to,
+               "text": "RELAY-RENAME %s%s" % ("relay %s: " % relay_label() if relay_label() else "", detail)}
         path = mesh._inbox_path(to)
         if not any(row.get("id") == rec["id"] for row in state_rows(path)):
             mesh._append_line(path, json.dumps(rec))
     except Exception as e:  # noqa: BLE001 - the rename is done; the note is a courtesy
-        mesh.log("relay: rename note for the door not written (%s)" % type(e).__name__)
+        log("relay: rename note for the door not written (%s)" % type(e).__name__)
     return detail
 
 
@@ -1465,14 +1847,14 @@ def rename_peer(old, new, *, until=None, via="hand"):
 def _refuse_unsent(cfg, item, detail):
     """An outbox message the relay will never take: tell the sender with a local RELAY-ACK refused line."""
     if item.get("kind") != "msg":
-        mesh.log("relay: dropped ack %s for %s: %s" % (item.get("id"), item.get("to"), detail))
+        log("relay: dropped ack %s for %s: %s" % (item.get("id"), item.get("to"), detail))
         return
     fake = {"kind": "ack", "of": item["id"], "status": "refused", "detail": detail}
     try:
         _on_ack(cfg, item["to"], fake)
     except fleet_desks_retired.Unreadable as e:  # the sender may be a retired desk: one such line never stops the round
         mesh._atomic_write(relay_dir("unsent", item["id"] + ".json"), json.dumps({"to": item["to"], "ack": fake}))
-        mesh.log("relay: the refusal of %s waits: %s" % (item["id"], e))
+        log("relay: the refusal of %s waits: %s" % (item["id"], e))
 
 
 def _flush_unsent(cfg):
@@ -1491,7 +1873,7 @@ def _flush_unsent(cfg):
             _on_ack(cfg, rec["to"], rec["ack"])
             os.unlink(path)
         except Exception as e:  # noqa: BLE001
-            mesh.log("relay: refusal %s not written yet (%s: %s)" % (name, type(e).__name__, e))
+            log("relay: refusal %s not written yet (%s: %s)" % (name, type(e).__name__, e))
 
 
 def pump_once(cfg, client, wait=0, *, sender_retries=None, reload=None):
@@ -1538,7 +1920,7 @@ def pump_once(cfg, client, wait=0, *, sender_retries=None, reload=None):
     try:
         got = client.recv(after, wait)
     except RelayHTTPError as e:  # nothing pulled, nothing written; the agent logs it and tries the next round
-        mesh.log("relay: recv refused by the relay: HTTP %s" % e.status)
+        log("relay: recv refused by the relay: HTTP %s" % e.status)
         stats["recv_error"] = e.status
         return stats
     if reload is not None:
@@ -1598,7 +1980,7 @@ def _send_main(argv):
     $FLEET_NAME, else this fleet's ROUTE desk; acks land in that lane's inbox."""
     import argparse
     ap = argparse.ArgumentParser(prog="fleet relay send")
-    ap.add_argument("target", help="PEER (its ROUTE desk) or NAME@PEER")
+    ap.add_argument("target", help="PEER (its ROUTE desk) or NAME@PEER, with :RELAY added to name the relay")
     ap.add_argument("text", help="the message, or - to read it from stdin")
     ap.add_argument("--from", dest="frm", help="sending lane (default $FLEET_NAME, else ROUTE)")
     a = ap.parse_args(argv)

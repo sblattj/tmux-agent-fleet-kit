@@ -826,7 +826,7 @@ def main(argv):
     intake.add_argument("--relay-only", action="store_true")
     ingest = sp.add_parser("ingest", help="import one whosaid snapshot, optionally forwarding to a peer fleet")
     ingest.add_argument("whosaid_path", type=Path)
-    ingest.add_argument("--to", metavar="FLEET")
+    ingest.add_argument("--to", metavar="FLEET[:RELAY]")
     follow = sp.add_parser("follow", help="stream versioned transcript JSONL through the call end")
     follow.add_argument("call_id")
     follow.add_argument("--after", type=int, default=-1, metavar="SEQ")
@@ -849,7 +849,10 @@ def main(argv):
             if not inbox_enabled():
                 print("live-intake: INBOX live source is paused", file=sys.stderr)
                 return 1
-            print(live_intake().ingest(a.whosaid_path, a.to))
+            to = a.to
+            if to is not None and routing.relay.FLEET_NAME.fullmatch(to.partition(":")[0]):
+                to = routing.relay.typed_ref(to)  # a peer on two relays is refused, never guessed (#888)
+            print(live_intake().ingest(a.whosaid_path, to))
             return 0
         if a.cmd == "follow":
             live_intake().follow(a.call_id, a.after, a.once, a.poll, inbox_enabled, a.max_secs)

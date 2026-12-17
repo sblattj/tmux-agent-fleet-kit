@@ -235,7 +235,7 @@ FORWARD_DEFAULTS = {"enabled": False, "primary": None, "attendees": "initials", 
                     "full_every_hours": 24,
                     "ingest_fleets": [], "ingest_token": None,
                     "conflicts": False, "conflict_free": False, "conflict_tentative": True}
-_FLEET = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+_FLEET = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}(:[a-z0-9][a-z0-9-]{0,31})?$")  # FLEET:RELAY: on a further relay (#888)
 
 
 def forward_config(path, require_primary=True):
@@ -253,7 +253,8 @@ def forward_config(path, require_primary=True):
         if k in t and not isinstance(t[k], bool):
             raise ConfigError("%s: [calendar_forward] %s must be true or false" % (path, k))
     if "primary" in t and not (isinstance(t["primary"], str) and _FLEET.match(t["primary"])):
-        raise ConfigError("%s: [calendar_forward] primary must be a fleet name (lowercase letters, digits, -)" % path)
+        raise ConfigError("%s: [calendar_forward] primary must be a fleet name (lowercase letters, digits, -), "
+                          "or FLEET:RELAY for a peer on a further relay" % path)
     if "attendees" in t and t["attendees"] not in ("initials", "none"):
         # no value sends names (#868): only initials (J.D.) or nothing ever leaves a fleet
         raise ConfigError("%s: [calendar_forward] attendees must be \"initials\" or \"none\" (names never leave)"
@@ -263,7 +264,8 @@ def forward_config(path, require_primary=True):
         raise ConfigError("%s: [calendar_forward] blocklist must be a list of non-empty strings" % path)
     fl = t.get("ingest_fleets", [])
     if not (isinstance(fl, list) and all(isinstance(f, str) and _FLEET.match(f) for f in fl)):
-        raise ConfigError("%s: [calendar_forward] ingest_fleets must be a list of fleet names" % path)
+        raise ConfigError("%s: [calendar_forward] ingest_fleets must be a list of fleet names "
+                          "(FLEET, or FLEET:RELAY)" % path)
     if "ingest_token" in t:
         import fleet_watch_contract  # here, not at the top: only a table with a token needs it
         if not fleet_watch_contract.is_credential_ref(t["ingest_token"]):
@@ -274,6 +276,17 @@ def forward_config(path, require_primary=True):
         if k in t and (isinstance(t[k], bool) or not isinstance(t[k], int) or not lo <= t[k] <= hi):
             raise ConfigError("%s: [calendar_forward] %s must be a whole number from %d to %d" % (path, k, lo, hi))
     out.update(t)
+    if t.get("primary") or fl:
+        import fleet_relay  # here, not at the top: only a table that names a fleet needs it
+        for k, names in (("primary", [t["primary"]] if t.get("primary") else []), ("ingest_fleets", fl)):
+            try:
+                refs = [fleet_relay.config_ref(f) for f in names]
+            except ValueError as e:  # one name on two relays is two fleets (#888)
+                if not t.get("enabled"):
+                    continue  # off is silent
+                raise ConfigError("%s: [calendar_forward] %s: %s" % (path, k, e)) from e
+            if refs:
+                out[k] = refs[0] if k == "primary" else refs
     out["blocklist"] = [w.strip() for w in bl]
     if require_primary and out["enabled"] and not out["primary"]:
         raise ConfigError("%s: [calendar_forward] enabled = true needs primary = \"<primary fleet>\"" % path)

@@ -31,6 +31,7 @@ test_relay_stale_agent.py
 test_relay_trust_ca.py
 test_serve_shutdown.py
 test_side_run.py
+test_two_relays.py
 test_ui.py
 test_ui_auto.py
 test_watch.py

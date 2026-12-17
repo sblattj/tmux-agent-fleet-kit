@@ -145,7 +145,7 @@ def incoming_dir(fleet, *parts):
 
 def drop_dir(cfg=None):
     d = (cfg or {}).get("self", {}).get("files_dir") if cfg else None
-    return d or os.environ.get("FLEET_RELAY_DROP") or _core().relay_dir("files")
+    return _core().drop_root(d) if not d else d
 
 
 def _read_json(path, default=None, *, required_object=False, valid=None, rebuild=False):
@@ -293,14 +293,23 @@ def collect(paths):
 
 
 def send_file(frm, to, paths, *, xfer=None):
-    """Queue one transfer of `paths` from local lane `frm` to LANE@FLEET, or to a bare FLEET's door (ROUTE, #340).
-    Returns the transfer meta dict."""
+    """Queue one transfer of `paths` from local lane `frm` to LANE@FLEET, or to a bare FLEET's door (ROUTE, #340),
+    either with :RELAY at the end to name the relay (#888). Returns the transfer meta dict; `ref` in it is the peer
+    with its relay, for a caller that follows the transfer later (on_ref)."""
     core = _core()
     if isinstance(to, str) and "@" not in to:
-        if not core.FLEET_NAME.match(to):
+        if not core.FLEET_NAME.match(to.partition(":")[0]):
             raise ValueError("invalid fleet name %r: use FLEET or LANE@FLEET" % (to,))
         to = "%s@%s" % (core.DOOR, to)
-    lane, fleet = core.split_address(to)
+    lane, fleet, label = core.parse_address(to)
+    with core.on_relay(core.pick_relay(fleet, label, lane)):
+        meta = _send_file_here(frm, lane, fleet, paths, xfer)
+        return dict(meta, ref=core.ref(meta["to"]))
+
+
+def _send_file_here(frm, lane, fleet, paths, xfer):
+    """send_file on the current relay."""
+    core = _core()
     mesh._check_name(frm)
     cfg = core.load_config()
     fleet = core.resolve_peer(cfg, fleet)  # a peer's old name reaches it after its rename (#722)
@@ -348,7 +357,7 @@ def send_file(frm, to, paths, *, xfer=None):
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
-    mesh.log("relay: queued file transfer %s %s -> %s@%s: %d files, %d bytes, %d chunks" % (
+    _core().log("relay: queued file transfer %s %s -> %s@%s: %d files, %d bytes, %d chunks" % (
         xfer, frm, lane, fleet, len(entries), size, manifest["chunks"]))
     return meta
 
@@ -375,7 +384,7 @@ def _storage_wait(retries, xfer):
 
 def _retry_storage(retries, xfer, exc):
     if xfer not in retries:
-        mesh.log("relay: file transfer %s will retry local storage (%s)" % (xfer, type(exc).__name__))
+        _core().log("relay: file transfer %s will retry local storage (%s)" % (xfer, type(exc).__name__))
     retries[xfer] = time.monotonic() + max(1, retry_s())
 
 
@@ -427,7 +436,8 @@ def _chunk_inner(meta, i, f):
 
 def _write_sender_receipt(meta):
     status = meta["state"]
-    text = "RELAY-FILE-ACK %s %s %s@%s: %s" % (meta["xfer"], status, meta["to_lane"], meta["to"], meta["detail"])
+    text = "RELAY-FILE-ACK %s %s %s@%s: %s" % (meta["xfer"], status, meta["to_lane"],
+                                               _core().sender_ref(meta["to"]), meta["detail"])
     ident = "relay-file-ack-%s-%s" % (meta["xfer"], status)
     to, text = fleet_desks_retired.readdress(meta["from_lane"], text, ident)
     rec = {"id": ident, "at": mesh.now(), "from": "RELAY", "to": to, "text": text}
@@ -455,9 +465,9 @@ def _finish_sender(meta, status, detail):
             _write_sender_receipt(meta)
         except OSError:
             # The durable result remains available to the sender timer.
-            mesh.log("relay: file transfer %s receipt is pending mailbox storage" % meta["xfer"])
+            _core().log("relay: file transfer %s receipt is pending mailbox storage" % meta["xfer"])
     detail = "".join(c if c.isprintable() else " " for c in str(meta["detail"])[:300])  # it can be the peer's text
-    mesh.log("relay: file transfer %s %s: %s" % (meta["xfer"], status, detail))
+    _core().log("relay: file transfer %s %s: %s" % (meta["xfer"], status, detail))
     return True
 
 
@@ -593,7 +603,7 @@ def _tick_sender_transfer(meta, now):
     meta["manifest_sent"] = False
     meta["state"] = "sending"
     _write_json(sending_dir(x, "meta.json"), meta)
-    mesh.log("relay: file transfer %s quiet for %ds: manifest again (round %d)" % (
+    _core().log("relay: file transfer %s quiet for %ds: manifest again (round %d)" % (
         x, int(retry_s()), meta["rounds"]))
     return True
 
@@ -631,7 +641,7 @@ def on_nack(cfg, fleet, inner):
         meta["state"] = "sending"
         meta["last"] = time.time()
         _write_json(sending_dir(x, "meta.json"), meta)
-    mesh.log("relay: file transfer %s: %s asks for %d chunks again (round %d)" % (x, fleet, len(missing),
+    _core().log("relay: file transfer %s: %s asks for %d chunks again (round %d)" % (x, fleet, len(missing),
                                                                                  meta["rounds"]))
     return "resend", "%d chunks" % len(missing)
 
@@ -683,7 +693,7 @@ def send_routed_items():
         if os.path.isdir(os.path.join(mesh.state_dir(), "account-routing", "out")):
             _routing().send_waiting()
     except Exception as exc:
-        mesh.log("relay: routed mail and chat will be tried again (%s)" % type(exc).__name__)
+        _core().log("relay: routed mail and chat will be tried again (%s)" % type(exc).__name__)
 
 
 def stop_transfer(xfer, detail):
@@ -778,7 +788,7 @@ def _refuse(cfg, fleet, x, detail):
     shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
     shutil.rmtree(os.path.join(drop_dir(cfg), ".staging", fleet, x), ignore_errors=True)
     _ack_file(cfg, fleet, x, "refused", detail, once=True)
-    mesh.log("relay: refused file transfer %s from %s: %s" % (x, fleet, detail))
+    _core().log("relay: refused file transfer %s from %s: %s" % (x, fleet, detail))
     return "refused", detail
 
 
@@ -874,7 +884,7 @@ def advertise_live_intake(cfg):
                                     "permitted": permitted, "generation": previous["generation"],
                                     "revision": previous["revision"]})
         except Exception as exc:
-            mesh.log("relay: could not advertise live intake to %s (%s)" % (fleet, type(exc).__name__))
+            _core().log("relay: could not advertise live intake to %s (%s)" % (fleet, type(exc).__name__))
 
 
 def _live_enabled(cfg, refresh=False):
@@ -968,7 +978,7 @@ def _try_complete(cfg, fleet, x):
         if not rec:
             raise
         if not rec.get("failures"):
-            mesh.log("relay: held file transfer %s from %s for storage retry (%s)" % (x, fleet, type(exc).__name__))
+            _core().log("relay: held file transfer %s from %s for storage retry (%s)" % (x, fleet, type(exc).__name__))
         # Completion may already have queued a receipt before the mailbox failed.
         rec = _incoming_meta(fleet, x) or rec
         core.storage_backoff(rec, time.time())
@@ -1053,10 +1063,11 @@ def _complete(cfg, fleet, x):
         shutil.rmtree(stage, ignore_errors=True)
         return _refuse(cfg, fleet, x, bad)
     if inbox:
+        stored = _core().ref(fleet)  # local only: the refusal below goes to the peer, so it names the plain fleet
         try:
-            _routing().store(fleet, x, os.path.join(stage, INBOX_ITEM))
+            _routing().store(stored, x, os.path.join(stage, INBOX_ITEM))
         except ValueError as exc:
-            return _refuse(cfg, fleet, x, str(exc))
+            return _refuse(cfg, fleet, x, str(exc).replace(stored, fleet))
         finally:
             shutil.rmtree(stage, ignore_errors=True)
         _record_done(fleet, x, "delivered", "stored for INBOX")
@@ -1098,11 +1109,10 @@ def _finish_incoming(cfg, fleet, x, status, detail, rec):
         _ack_file(cfg, fleet, x, status, detail, once=True)
     if status == "delivered" and rec and rec["to_lane"] not in PRIVATE_LANES:
         final = os.path.join(drop_dir(cfg), fleet, x)
-        note = _core().inbound_tag(cfg, fleet) + "RELAY-FILE %s from %s@%s: %s in %s" % (x, rec["from_lane"], fleet,
-                                                                                         detail, final)
-        res = mesh.deliver("%s@%s" % (rec["from_lane"], fleet), rec["to_lane"], note,
-                           message_id="relay-file-%s-%s" % (fleet, x))
-        mesh.log("relay: dropped file transfer %s from %s@%s in %s (%s)" % (x, rec["from_lane"], fleet, final, res))
+        sender = "%s@%s" % (rec["from_lane"], _core().sender_ref(fleet))
+        note = _core().inbound_tag(cfg, fleet) + "RELAY-FILE %s from %s: %s in %s" % (x, sender, detail, final)
+        res = mesh.deliver(sender, rec["to_lane"], note, message_id="relay-file-%s-%s" % (_core().ref(fleet), x))
+        _core().log("relay: dropped file transfer %s from %s@%s in %s (%s)" % (x, rec["from_lane"], fleet, final, res))
     shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
     return status, detail
 
@@ -1343,7 +1353,7 @@ def _tick_partial(cfg, fleet, x, now):
     rec["nacked"] = now
     _write_json(path, rec)
     _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": missing, "got": got})
-    mesh.log("relay: file transfer %s from %s: quiet, asked for chunks not yet here (%d held of %d)" % (
+    _core().log("relay: file transfer %s from %s: quiet, asked for chunks not yet here (%d held of %d)" % (
         x, fleet, got, n))
 
 
@@ -1361,17 +1371,17 @@ def _receiver_tick(cfg):
                     except FileNotFoundError:
                         pass
             except OSError as exc:
-                mesh.log("relay: could not expire live drops from %s (%s)" % (fleet, type(exc).__name__))
+                _core().log("relay: could not expire live drops from %s (%s)" % (fleet, type(exc).__name__))
             try:
                 partials = _partials(fleet)
             except OSError as exc:
-                mesh.log("relay: could not scan partial transfers from %s (%s)" % (fleet, type(exc).__name__))
+                _core().log("relay: could not scan partial transfers from %s (%s)" % (fleet, type(exc).__name__))
                 continue
             for x in partials:
                 try:
                     _tick_partial(cfg, fleet, x, now)
                 except OSError as exc:
-                    mesh.log("relay: could not maintain file transfer %s from %s (%s)" % (x, fleet, type(exc).__name__))
+                    _core().log("relay: could not maintain file transfer %s from %s (%s)" % (x, fleet, type(exc).__name__))
 
 
 def tick(cfg, retries):
@@ -1382,9 +1392,9 @@ def tick(cfg, retries):
 
 # ---------------------------------------------------------------- CLI: fleet relay send-file
 
-USAGE = ("usage: fleet relay send-file [LANE@]FLEET PATH... [--from LANE] [--wait SECONDS]\n"
+USAGE = ("usage: fleet relay send-file [LANE@]FLEET[:RELAY] PATH... [--from LANE] [--wait SECONDS]\n"
          "  sends the files (a directory keeps its name as the prefix) as one transfer to LANE, or with no LANE to the\n"
-         "  fleet's ROUTE; exit 0 queued or delivered,\n"
+         "  fleet's ROUTE; :RELAY is needed only when two relays have a FLEET; exit 0 queued or delivered,\n"
          "  1 refused or failed, 3 still in flight when --wait ran out\n")
 
 
@@ -1415,10 +1425,16 @@ def cli(argv):
         sys.stderr.write("FAIL send-file: %s\n" % e)
         return 1
     m = meta["manifest"]
-    print("QUEUED %s to %s@%s: %d files, %d bytes, %d chunks" % (meta["xfer"], meta["to_lane"], meta["to"],
+    print("QUEUED %s to %s@%s: %d files, %d bytes, %d chunks" % (meta["xfer"], meta["to_lane"], meta["ref"],
                                                                  len(m["files"]), m["size"], m["chunks"]))
     if wait is None:
         return 0
+    with _core().on_ref(meta["ref"]):
+        return _follow(meta, wait)
+
+
+def _follow(meta, wait):
+    """Print how the transfer ends, or that it is still in flight after `wait` seconds."""
     deadline = time.monotonic() + wait
     while True:
         st = transfer_state(meta["xfer"]) or {}

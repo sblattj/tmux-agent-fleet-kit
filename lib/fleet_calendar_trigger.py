@@ -104,8 +104,9 @@ def ingest_all(cfg, mark, as_json, out, err):
     import fleet_calendar_ingest as G
     import fleet_inbox as I
     W = G.W
-    me = G.self_fleet()
-    if not (cfg["enabled"] and cfg["primary"] and cfg["ingest_fleets"] and me == cfg["primary"]) or not mark:
+    import fleet_relay
+    me = set(G.own_refs())
+    if not (cfg["enabled"] and cfg["primary"] and cfg["ingest_fleets"] and cfg["primary"] in me) or not mark:
         return
     with locked():
         try:
@@ -113,9 +114,14 @@ def ingest_all(cfg, mark, as_json, out, err):
         except (OSError, ValueError) as e:
             I.report_error(SOURCE, "trigger state unreadable (%s); nothing ingested" % type(e).__name__, as_json, out)
             return
-        for fleet, xfer, d in pending(G.drop_root(None), set(cfg["ingest_fleets"]) - {me}, st["done"]):
+        due = []
+        for label, drop in G.relay_drops():  # each relay's drop dir with the fleets taken from that relay (#888)
+            fleets = {fleet_relay.split_ref(f)[0] for f in set(cfg["ingest_fleets"]) - me
+                      if fleet_relay.split_ref(f)[1] == label}
+            due += [(fleet_relay.ref(f, label), x, d) for f, x, d in pending(drop, fleets, st["done"])]
+        for fleet, xfer, d in due:
             try:
-                f, x, path = G.find_transfer(d, G.drop_root(None))
+                f, x, path = G.locate(d)
                 results, code = G.ingest(f, x, path)
             except W.AuthNeeded as e:
                 I.report_error(SOURCE, "ingest %s/%s: %s; the token needs the scope %s; hand it to AUTH (fleet auth "
