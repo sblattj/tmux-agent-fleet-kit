@@ -418,6 +418,9 @@ class FreshSignInTest(FedPages, unittest.TestCase):
             ws.pump(2)
             ws.js("history.pushState({}, '', '/login/verify')")  # the same page under another address
             ws.s.close()
+            ws = step.connect(tab)
+            self.addCleanup(ws.s.close)  # the step leaves its socket to the end of its process
+            step.connect = lambda t: ws
             self.assertRaises(SystemExit, step.signin)
         self.assertIn("not Claude's sign-in page", said[0]["reason"])
         self.browser_lives()
