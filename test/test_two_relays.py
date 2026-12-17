@@ -525,6 +525,21 @@ class TestLocalParts(unittest.TestCase):
             self.relay.load_config()
             shutil.rmtree(os.path.join(self.state, "relays", other))
 
+    def test_the_first_relay_never_takes_a_further_ones_token_or_key(self):
+        theirs = os.path.join(self.state, "relays", LABEL)
+        link = os.path.join(self.state, "link")
+        os.symlink(os.path.join(theirs, "token"), link)
+        with open(self.first) as f:
+            good = json.load(f)
+        for part, key, path in (("relay", "token_file", os.path.join(theirs, "token")), ("relay", "token_file", link),
+                                ("self", "key_file", os.path.join(theirs, "key"))):
+            with open(self.first, "w") as f:
+                json.dump(dict(good, **{part: dict(good[part], **{key: path})}), f)
+            with self.subTest(path), self.assertRaisesRegex(self.relay.RelayConfigError, key):
+                self.relay.load_config()
+        os.unlink(self.second)  # one relay: read as it always was
+        self.relay.load_config()
+
     def test_a_broken_further_relay_does_not_stop_another_further_one(self):
         for other in ("alfa", "zeta"):
             path = self.write(other, "other", {}, endpoint="http://127.0.0.1:11")

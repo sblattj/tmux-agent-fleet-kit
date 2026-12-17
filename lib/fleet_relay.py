@@ -447,8 +447,11 @@ def _load_config(path):
     files_dir = me.get("files_dir")
     if files_dir is not None and (not isinstance(files_dir, str) or not files_dir):
         raise RelayError("relay.json self.files_dir must be a directory path")
-    if relay_label() and path == config_path():
-        _check_apart(me, relay, files_dir)
+    if path == config_path():
+        if relay_label():
+            _check_apart(me, relay, files_dir)
+        elif len(relays()) > 1:
+            _check_own_secrets(me, relay)
     account_claims = me.get("account_claims", False)
     if not isinstance(account_claims, bool):
         raise RelayError("relay.json self.account_claims must be true or false")
@@ -514,10 +517,20 @@ def _folder(path):
     return os.path.realpath(path).lower()
 
 
+def _check_own_secrets(me, relay):
+    """Refuse the first relay when its token or key is a file of a further one (#888): that token would go to the wrong
+    relay. Anything else the two share stops the further one only (_check_apart)."""
+    root = os.path.realpath(relays_root())
+    for where, name, path in (("relay", "token_file", relay.get("token_file")), ("self", "key_file", me["key_file"])):
+        if isinstance(path, str) and path and os.path.realpath(os.path.expanduser(path)).startswith(root + os.sep):
+            raise RelayError("relay.json %s.%s of the first relay is a file of a further relay (in %s); each relay needs "
+                             "its own" % (where, name, root))
+
+
 def _check_apart(me, relay, files_dir):
     """Refuse a further relay that shares something with another one (#888): the token (it would be sent to both), the
     key (both could tell it is one fleet), the endpoint (two agents on one mailbox), or the folder its files land in
-    (the same fleet name on both would share it). The first relay never stops for a further one's mistake. Two further
+    (the same fleet name on both would share it). The first relay never stops for this (see _check_own_secrets). Two further
     ones that clash both stop: which of them is wrong can't be told, and a token must never reach the other's relay."""
     here, mine = relay_label(), _folder(drop_root(files_dir))
     for label in relays():
