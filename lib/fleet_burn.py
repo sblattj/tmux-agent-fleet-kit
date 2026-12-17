@@ -2,6 +2,7 @@
 what is left. Read-only, no model call, tokens only (never money), and no message text is printed.
 
   fleet burn [--all] [--json]    --all also lists every parked lane with use in the last 24 hours (default: the top 5)
+  fleet burn --compare A B [--hours N] [--json]   A/B of two or more lanes: tokens per turn and per hour (issue #851)
 
 Four kinds, never summed into one: in (fresh input), cacheWrite, cacheRead, out. cacheRead is by far the largest.
 
@@ -49,6 +50,16 @@ Account: Codex writes its weekly share into the rollouts. Claude Code gives it o
 Account: agy gives its quota to `agy usage --json` (issue #662): one weekly row per agy model group (agy-gemini, ...),
   with its 5-hour share, read at most every 5 minutes and only with an agy lane or desk in the roster; a share or reset
   agy leaves out stays unknown.
+
+Cache waste (issue #851), Claude rows only: cacheWaste24 counts the calls of the last 24 hours whose cache write is over
+  half their context (in + cache write + cache read) after a gap past the cache's time to live: the time to live of the
+  stream's last write (usage.cache_creation ephemeral_1h_input_tokens means 1h, ephemeral_5m_input_tokens 5m), else the
+  call's own, else Claude Code's default 5m. A big write right after a compact_boundary is a compaction rewrite, counted
+  apart. A stream is one transcript file and chain; its first call is never judged (a session resumed or forked into a
+  new file starts a new stream), so the count is a floor. Codex, OpenCode and Kiro have no time to live split: null.
+--compare: every call of each lane's sessions and helpers (Claude and Codex; OpenCode and Kiro are not read), or only
+  the last --hours; turns are model calls; per active hour divides by the clock hours with any call, per span hour by
+  the hours from the first call to the last (at least 1); cacheWrite1hShare is the share of cache writes at 1h.
 
 Clock: $FLEET_BURN_NOW (ISO) overrides now, for tests.
 """
@@ -118,11 +129,14 @@ def _pid_alive(pid):
 
 
 class Event:
-    """One API call: when, the four kinds, its session, and whether a helper made it."""
-    __slots__ = ("ts", "v", "sid", "helper")
+    """One API call: when, the four kinds, its session, and whether a helper made it. A Claude call also keeps its cache
+    writes split by time to live (w5 = 5-minute, w1h = 1-hour; issue #851) and the stream it belongs to (its transcript
+    file and chain), so a long gap between two calls of one stream can be judged."""
+    __slots__ = ("ts", "v", "sid", "helper", "w5", "w1h", "stream")
 
-    def __init__(self, ts, v, sid, helper):
+    def __init__(self, ts, v, sid, helper, w5=0, w1h=0, stream=None):
         self.ts, self.v, self.sid, self.helper = ts, v, sid, helper
+        self.w5, self.w1h, self.stream = w5, w1h, stream
 
 
 # ---------------------------------------------------------------- Claude transcripts
@@ -131,6 +145,7 @@ class Claude:
     def __init__(self, now):
         self.now = now
         self.msgs, self.names, self.wakes, self.read = {}, {}, {}, set()
+        self.compacts = {}  # stream -> [ts of each compact_boundary] (issue #851)
         self.files = []  # (path, sid, helper, mtime, born)
         root = os.path.join(_claude_home(), "projects")
         for p in glob.glob(os.path.join(glob.escape(root), "**", "*.jsonl"), recursive=True):
@@ -158,7 +173,12 @@ class Claude:
         with open(path, "rb") as f:
             for ln in f:
                 if b'"usage"' in ln and b'"assistant"' in ln:
-                    self._usage(ln, sid, helper)
+                    self._usage(ln, sid, helper, path)
+                elif b'"compact_boundary"' in ln:
+                    r = self._rec(ln)
+                    ts = to_epoch(r.get("timestamp"))
+                    if r.get("subtype") == "compact_boundary" and ts:
+                        self.compacts.setdefault((path, bool(r.get("isSidechain"))), []).append(ts)
                 elif helper:
                     continue
                 elif b'"agent-name"' in ln or b'"custom-title"' in ln:
@@ -177,13 +197,16 @@ class Claude:
             return {}
         return r if isinstance(r, dict) else {}
 
-    def _usage(self, ln, sid, helper):
+    def _usage(self, ln, sid, helper, path=None):
         r = self._rec(ln)
         m = r.get("message")
         if r.get("type") != "assistant" or not isinstance(m, dict) or not isinstance(m.get("usage"), dict):
             return
         ts, key = to_epoch(r.get("timestamp")), m.get("id") or r.get("uuid")
         v = [_num(m["usage"].get(k)) for k in CLAUDE_KEYS]
+        cc = m["usage"].get("cache_creation")
+        cc = cc if isinstance(cc, dict) else {}
+        w5, w1h = _num(cc.get("ephemeral_5m_input_tokens")), _num(cc.get("ephemeral_1h_input_tokens"))
         its = m["usage"].get("iterations")
         for it in its if isinstance(its, list) else ():  # the top level sums only the `message` ones, not an advisor call
             if isinstance(it, dict) and it.get("type") not in (None, "message"):
@@ -192,10 +215,11 @@ class Claude:
             return
         e = self.msgs.get(key)
         if e is None:
-            self.msgs[key] = Event(ts, v, sid, helper)
+            self.msgs[key] = Event(ts, v, sid, helper, w5, w1h, (path, bool(r.get("isSidechain"))))
         else:
             e.v = [max(a, b) for a, b in zip(e.v, v)]
             e.ts = min(e.ts, ts)
+            e.w5, e.w1h = max(e.w5, w5), max(e.w1h, w1h)
 
     def _wake(self, ln, sid):
         """Remember what started a turn: (ts, kind, sender of a [fleet] pointer). The text itself is dropped here."""
@@ -609,6 +633,68 @@ def add(evs, since=None, only_helpers=False):
     return dict(zip(KINDS, t))
 
 
+TTL_5M = 300  # Claude Code's default prompt cache time to live; 1h when the transcript shows 1-hour writes (issue #851)
+
+
+def ttl_label(secs):
+    return "1h" if secs == HOUR else "5m"
+
+
+def cache_waste(evs, compacts, since=None):
+    """Cache-expiry waste (issue #851): Claude calls whose cache write is more than half their context (in + cache write +
+    cache read) after a gap longer than the cache's time to live, so the whole prefix was written again. The time to live
+    is the one the stream's last write used (ephemeral_1h_input_tokens means 1h, ephemeral_5m 5m), else this call's own,
+    else 5m. A big write right after a compact_boundary is a compaction rewrite, counted apart and never as expiry. The
+    first call of a stream (a transcript file and chain) has nothing to compare with and is never judged. Calls of other
+    CLIs carry no stream and are skipped. SINCE limits the judged calls, not the history they are compared with."""
+    out = {"rewrites": 0, "tokens": 0, "byTtl": {"5m": 0, "1h": 0}, "compactions": 0, "compactionTokens": 0,
+           "cacheWrite": 0, "cacheWrite1h": 0, "turns": 0}
+    streams = {}
+    for e in evs:
+        if e.stream:
+            streams.setdefault(e.stream, []).append(e)
+    for st, es in streams.items():
+        es.sort(key=lambda x: x.ts)
+        bounds = compacts.get(st, ())
+        ttl, prev = None, None
+        for e in es:
+            own = HOUR if e.w1h and e.w1h >= e.w5 else TTL_5M if e.w5 else None
+            judged = since is None or e.ts > since
+            if judged:
+                out["turns"] += 1
+                out["cacheWrite"] += e.v[1]
+                out["cacheWrite1h"] += min(e.w1h, e.v[1]) if e.w1h else 0
+            cw = e.v[1]
+            if prev is not None and judged and cw and cw * 2 > sum(e.v[:3]):
+                if any(prev.ts < b <= e.ts for b in bounds):
+                    out["compactions"] += 1
+                    out["compactionTokens"] += cw
+                else:
+                    live = ttl or own or TTL_5M
+                    if e.ts - prev.ts > live:
+                        out["rewrites"] += 1
+                        out["tokens"] += cw
+                        out["byTtl"][ttl_label(live)] += 1
+            ttl, prev = own or ttl, e
+    return out
+
+
+def waste_text(w):
+    """One line for a cache waste dict; None when there is nothing to say."""
+    if not w or not (w["rewrites"] or w["compactions"]):
+        return None
+    parts = []
+    if w["rewrites"]:
+        ttls = ", ".join("%d on %s" % (w["byTtl"][t], t) for t in ("5m", "1h") if w["byTtl"][t])
+        share = " (%d%% of c.write)" % round(100.0 * w["tokens"] / w["cacheWrite"]) if w["cacheWrite"] else ""
+        parts.append("%d expiry rewrite%s (%s), %s c.write%s" % (w["rewrites"], "" if w["rewrites"] == 1 else "s", ttls,
+                                                                human(w["tokens"]), share))
+    if w["compactions"]:
+        parts.append("%d compaction rewrite%s, %s c.write" % (w["compactions"], "" if w["compactions"] == 1 else "s",
+                                                             human(w["compactionTokens"])))
+    return "; ".join(parts)
+
+
 def side_figures(rows, now, span, readable):
     """Side runs with no readable session: in/out from the row (no cache split). None when there are none."""
     out = {"runs": 0, "in": 0, "out": 0, "unknown": 0}
@@ -782,6 +868,7 @@ def report(now, hours=0):
             r["retired"] = True
         if hours:
             r["outByHour"] = out_by_hour(evs, now, hours) if evs else None
+        r["cacheWaste24"] = cache_waste(evs, cl.compacts, now - DAY) if cli == "claude" and evs else None
         if not evs:
             r["why"] = ("no usage in its session yet, or no session file" if r["reader"]
                         else "fleet can't read %s usage: kiro writes credits only, no token counts" % cli
@@ -803,7 +890,8 @@ def report(now, hours=0):
         return (r["state"] == "parked", r["state"] != "working", -sum(h.get(k, 0) for k in KINDS if k != "cacheRead"),
                 -sum(d.get(k, 0) for k in KINDS if k != "cacheRead"), r["name"])
     recent = [e for e in other if e.ts > now - DAY]
-    totals = {"h1": add(every, now - HOUR), "h24": add(every, now - DAY)}
+    totals = {"h1": add(every, now - HOUR), "h24": add(every, now - DAY),
+              "cacheWaste24": cache_waste(every, cl.compacts, now - DAY)}
     if hours:
         totals["outByHour"] = out_by_hour(every, now, hours)
     shown_claude = [r["name"] for r in lanes + desks if r["cli"] == "claude"]
@@ -819,6 +907,83 @@ def report(now, hours=0):
             "totals": totals,
             "account": dict({"claude": claude_account(now, backends), "codex": codex_account(cx_limits, now)},
                             **agy_quota.accounts(now, pace))}
+
+
+# ---------------------------------------------------------------- A/B compare (issue #851)
+
+def compare(now, names, hours=None):
+    """fleet burn --compare A B: per lane, every call of its sessions (helpers too; with HOURS only the last that many
+    hours), tokens per turn (one turn = one model call), per active hour (a clock hour with any call) and per hour of
+    its span, the share of cache writes at the 1-hour time to live, and its cache waste. For an A/B such as a 1h cache
+    lane against a 5m control. None for a name that is not in the roster."""
+    roster, sides, owner, side_sids, cx_sids = usage_scope()
+    want = [n for n in names if n in roster]
+    if len(want) != len(names):
+        return None
+    since = now - hours * HOUR if hours else None
+    cl = Claude(now)
+    for p, sid, helper, mt, _ in cl.files:
+        if not helper and sid not in owner:
+            n = cl.head_name(p)
+            if n in want:
+                cl.names[sid] = n
+
+    def lane_of(sid):
+        n = owner.get(sid) or cl.names.get(sid)
+        return n if n in want else None
+    cl.scan(lambda p, sid, helper, mt: lane_of(sid) is not None and (since is None or mt > since))
+    cx_events, _, _ = codex_read({s for s in cx_sids if lane_of(s)}, now, usage=True)
+    by = {n: [] for n in want}
+    for e in list(cl.msgs.values()) + cx_events:
+        n = lane_of(e.sid)
+        if n:
+            by[n].append(e)
+    rows = []
+    for n in want:
+        allev = by[n]
+        evs = [e for e in allev if since is None or e.ts > since]
+        t = add(evs)
+        turns = len(evs)
+        active = len({int(e.ts // HOUR) for e in evs})
+        span = (max(e.ts for e in evs) - min(e.ts for e in evs)) / HOUR if evs else 0
+        cli = roster[n].get("cli") or "claude"
+        w = cache_waste(allev, cl.compacts, since) if cli == "claude" and evs else None
+
+        def per(d):
+            return {k: round(t[k] / d) for k in KINDS} if d else None
+        rows.append({"name": n, "cli": cli, "role": roster[n].get("role"), "turns": turns,
+                     "helperTurns": sum(1 for e in evs if e.helper), "activeHours": active,
+                     "spanHours": round(span, 2), "tokens": t if evs else None, "perTurn": per(turns),
+                     "perActiveHour": per(active), "perSpanHour": per(span if span >= 1 else (1 if evs else 0)),
+                     "cacheWrite1hShare": (round(w["cacheWrite1h"] / w["cacheWrite"], 3) if w and w["cacheWrite"]
+                                           else None),
+                     "cacheWaste": w,
+                     "firstAt": iso(min(e.ts for e in evs)) if evs else None,
+                     "lastAt": iso(max(e.ts for e in evs)) if evs else None})
+    return {"at": iso(now), "hours": hours, "since": iso(since) if since else None, "lanes": rows}
+
+
+def show_compare(d):
+    rows = d["lanes"]
+    w = max(12, max(len(r["name"]) for r in rows))
+    print("A/B: tokens per turn (one model call) and per hour, %s. Tokens only." % (
+        "last %g hours" % d["hours"] if d["hours"] else "every session so far"))
+    print("%-26s" % "" + "".join(" %*s" % (w, r["name"]) for r in rows))
+
+    def line(label, f):
+        print("%-26s" % label + "".join(" %*s" % (w, f(r)) for r in rows))
+    line("turns (helpers)", lambda r: "%d (%d)" % (r["turns"], r["helperTurns"]))
+    line("active hours / span", lambda r: "%d / %.1fh" % (r["activeHours"], r["spanHours"]))
+    line("c.write at 1h TTL", lambda r: "?" if r["cacheWrite1hShare"] is None else "%d%%" % round(
+        100 * r["cacheWrite1hShare"]))
+    for key, label in (("perTurn", "per turn"), ("perActiveHour", "per active hour"), ("perSpanHour", "per span hour")):
+        for kd, short in zip(KINDS, ("in", "c.write", "c.read", "out")):
+            line("%s %s" % (short, label), lambda r, key=key, kd=kd: human(r[key][kd]) if r[key] else "unknown")
+    line("total tokens", lambda r: human(sum(r["tokens"].values())) if r["tokens"] else "unknown")
+    line("expiry rewrites", lambda r: "?" if not r["cacheWaste"] else "%d, %s" % (
+        r["cacheWaste"]["rewrites"], human(r["cacheWaste"]["tokens"])))
+    line("compaction rewrites", lambda r: "?" if not r["cacheWaste"] else "%d, %s" % (
+        r["cacheWaste"]["compactions"], human(r["cacheWaste"]["compactionTokens"])))
 
 
 # ---------------------------------------------------------------- text
@@ -848,6 +1013,9 @@ def notes(r):
         out.append("retired desk")
     if r.get("backend") == "proxied":
         out.append("proxied backend")
+    w = waste_text(r.get("cacheWaste24"))
+    if w:
+        out.append("cache waste 24h: " + w)
     s, h = r["sides24"], r["helpers24"]
     if h and any(h.values()):
         out.append("helpers 24h: %s out" % human(h["out"]))
@@ -900,6 +1068,10 @@ def show(d, every):
            {"name": "other", "state": "", "h1": o["h1"], "h24": o["h24"],
             "n": "%d sessions that belong to no lane" % o["sessions"]}], "h24", "TOTAL", ("", lambda r: r["n"]))
     print("Claude rows are a floor: Claude Code writes no usage for some background calls (roughly 10 to 30% is missing).")
+    w = d["totals"].get("cacheWaste24")
+    if w and w["turns"]:
+        print("Cache waste, last 24 hours (a write of over half the context after a gap past the cache's 5m or 1h time to "
+              "live): %s" % (waste_text(w) or "none"))
     print()
     for n, a in sorted(d["account"].items()):
         if a is None:
@@ -925,6 +1097,48 @@ def show(d, every):
             a["atReset"], a["basis"]) + five)
 
 
+USAGE = ("usage: fleet burn [--all] [--json]   (read-only: tokens per lane and desk, no model call)\n"
+         "       fleet burn --compare LANE_A LANE_B [--hours N] [--json]   (A/B: tokens per turn and per hour, #851)\n"
+         "       fleet burn hourly|top|weekly --help\n"
+         "       fleet burn kiro record --help   (save Kiro's plan reading for the info pane, #743)")
+
+
+def main_compare(argv, now):
+    rest, names, hours, js = list(argv), [], None, False
+    rest.remove("--compare")
+    while rest:
+        a = rest.pop(0)
+        if a == "--json":
+            js = True
+        elif a == "--hours" and rest:
+            try:
+                hours = float(rest.pop(0))
+            except ValueError:
+                hours = -1
+            if not (hours > 0 and math.isfinite(hours)):
+                print("fleet burn --compare: --hours takes a number above 0", file=sys.stderr)
+                return 2
+        elif a.startswith("-"):
+            print(USAGE, file=sys.stderr)
+            return 2
+        else:
+            names.append(a)
+    if len(names) < 2:
+        print("fleet burn --compare: name two lanes (or more)\n" + USAGE, file=sys.stderr)
+        return 2
+    d = compare(now, names, hours)
+    if d is None:
+        roster = mesh.load_roster()
+        print("fleet burn --compare: not in the roster: %s" % ", ".join(n for n in names if n not in roster),
+              file=sys.stderr)
+        return 2
+    if js:
+        print(json.dumps(d, indent=1))
+    else:
+        show_compare(d)
+    return 0
+
+
 def main(argv):
     if argv[:2] == ["kiro", "record"]:  # issue #743: Kiro's plan reading for view 5 (kiro-cli /usage, no model call)
         import fleet_kiro_usage
@@ -934,14 +1148,14 @@ def main(argv):
         import fleet_token_reports
 
         return fleet_token_reports.main(argv, to_epoch(os.environ.get("FLEET_BURN_NOW")) or time.time())
+    now = to_epoch(os.environ.get("FLEET_BURN_NOW")) or time.time()
+    if "--compare" in argv:
+        return main_compare(argv, now)
     if any(a not in ("--json", "--all") for a in argv):
         ok = argv in (["-h"], ["--help"], ["help"])
-        print("usage: fleet burn [--all] [--json]   (read-only: tokens per lane and desk, no model call)\n"
-              "       fleet burn hourly|top|weekly --help\n"
-              "       fleet burn kiro record --help   (save Kiro's plan reading for the info pane, #743)",
-              file=sys.stdout if ok else sys.stderr)
+        print(USAGE, file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 2
-    d = report(to_epoch(os.environ.get("FLEET_BURN_NOW")) or time.time())
+    d = report(now)
     if "--json" in argv:
         print(json.dumps(d, indent=1))
     else:
