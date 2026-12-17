@@ -46,7 +46,7 @@ PAGES.update({
 # The real flow's shape (look-only trace for #897): the approval page shows the account for a moment, then its own script
 # goes to /login with a reauth key; that page has the three Continue buttons, and a finished sign-in goes to returnTo.
 LOGIN = "location.href='/login?from=x&amp;reauth=1&amp;returnTo=' + encodeURIComponent(location.pathname + location.search)".replace("&amp;", "&")
-REAUTH = HEAD.replace("ali***", "WHO***") + OK
+REAUTH = HEAD.replace("ali***", "WHO***")  # no Authorize button until the fresh sign-in: the trace never saw one
 SIGN_IN = ("<html><body><h1>Sign in</h1><button>Continue with Google</button><button>Continue with Apple</button>"
            "<button>Continue with email</button><script>setInterval(async () => { if (await (await fetch('/signed')).text()"
            " === 'yes') location.href = new URLSearchParams(location.search).get('returnTo') }, 200)</script></body></html>")
@@ -93,6 +93,8 @@ class ButtonPages(TIF.FrontBrowser):
                     body = SIGN_IN
                 elif name in ("reauth", "late-reauth", "other-login", "no-reauth-key"):
                     body = REAUTH.replace("WHO", case.who if case.signed_in() else "ali")
+                    if name == "late-reauth" or case.signed_in():
+                        body += OK
                     if not case.signed_in():
                         go = LOGIN if name in ("reauth", "late-reauth") else \
                             LOGIN.replace("/login", "/login/other") if name == "other-login" else LOGIN.replace("&reauth=1", "")
