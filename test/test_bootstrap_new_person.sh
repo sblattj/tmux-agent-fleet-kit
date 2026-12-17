@@ -102,6 +102,7 @@ t "sources.json: one github host for the person, me=alex-example" test "$(jq -c 
 t "sources.json: no repos babysat yet" test "$(jq -c '.prSweep.repos' "$(SRC)")" = '[]'
 t "~/.local/bin goes on PATH through a marker block in ~/.zshenv" grep -qF 'export PATH="$HOME/.local/bin:$PATH"' "$H/.zshenv"
 t "the tools module ran non-interactively" grep -qx 'tools --yes' "$LOG"
+t "default: no --whosaid-full, whosaid stays the PyPI MCP package" bash -c '! grep -q -- "--whosaid-full" "$1"' _ "$LOG"
 t "fleet doctor install ran" grep -qx 'fleet doctor install' "$LOG"
 t "fleet doctor install is the last fleet call" test "$(grep '^fleet ' "$LOG" | tail -1)" = 'fleet doctor install'
 t "no roles.toml is written" test ! -e "$H/.config/fleet/roles.toml"
@@ -194,6 +195,9 @@ t "doctor findings: exit non-zero" test "$rc" != 0
 newhome notools; : > "$LOG"
 out=$(BS --yes --no-tools); rc=$?
 t "--no-tools: module not run" bash -c '! grep -q "^tools" "$1"' _ "$LOG"
+newhome wsfull; : > "$LOG"
+out=$(BS --yes --whosaid-full --browser Vivaldi); rc=$?
+t "--whosaid-full: handed to the tools module" grep -qx 'tools --yes --browser Vivaldi --whosaid-full' "$LOG"
 out=$(B env FLEET_BOOTSTRAP_TOOLS="$T/none.sh" /bin/bash "$ROOT/bootstrap.sh" --no-desks --yes 2>&1); rc=$?
 t "missing tools module: a warn, not a failure" bash -c '[ "$1" = 0 ] && printf "%s" "$2" | grep -q "warn: no install/tools.sh"' _ "$rc" "$out"
 

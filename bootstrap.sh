@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/bootstrap.sh | bash
 #   curl -fsSL .../bootstrap.sh | bash -s -- --dry-run
 #   fleet bootstrap [--dry-run] [--verify] [--yes] [--human NAME] [--github-user USER] [--codex] [--orbstack]
-#                   [--no-tools] [--browser NAME] [--no-desks] [--cli C] [--pubkey KEY|FILE]
+#                   [--no-tools] [--browser NAME] [--whosaid-full] [--no-desks] [--cli C] [--pubkey KEY|FILE]
 #
 # No-sudo half (runs now, idempotent, prints every step):
 #   1. you         your name (for the fleet rules) and your GitHub user, asked once on the terminal; a saved answer is
@@ -33,6 +33,8 @@
 # --github-user U  your GitHub login, written to sources.json when that file does not exist yet
 # --codex        also install Codex (brew cask); --orbstack also install OrbStack (brew cask)
 # --no-tools     skip step 7; --browser NAME is handed to the tools module (the CDP browser it sets up)
+# --whosaid-full  handed to the tools module: whosaid's full install (live calls, transcription; several GB),
+#                not just its MCP package from PyPI (the default). Also FLEET_WHOSAID_FULL=1
 # --no-desks     skip step 9 (also FLEET_NO_DESKS=1)
 # --cli C        the CLI the desks run on (default: the first one found, in the order above)
 # --pubkey K     an ssh public key (or a file holding one) to authorize for the phone
@@ -133,7 +135,7 @@ fleet_python_check() (
 fleet_bootstrap() {
   set -u
   local dry=0 verify=0 nodesks=${FLEET_NO_DESKS:-0} cli= pubkey= os=${FLEET_BOOTSTRAP_OS:-$(uname -s)}
-  local yes=0 human= ghuser= codex=0 orbstack=0 notools=0 browser=${FLEET_BOOTSTRAP_BROWSER:-}
+  local yes=0 human= ghuser= codex=0 orbstack=0 notools=0 wsfull=0 browser=${FLEET_BOOTSTRAP_BROWSER:-}
   local args=("$@")
   while [ $# -gt 0 ]; do
     case $1 in
@@ -144,6 +146,7 @@ fleet_bootstrap() {
       --codex) codex=1; shift ;;
       --orbstack) orbstack=1; shift ;;
       --no-tools) notools=1; shift ;;
+      --whosaid-full) wsfull=1; shift ;;
       --human) [ $# -ge 2 ] && [ -n "$2" ] || { echo "ERROR: --human needs a name" >&2; return 2; }; human=$2; shift 2 ;;
       --github-user) [ $# -ge 2 ] || { echo "ERROR: --github-user needs a login" >&2; return 2; }; ghuser=$2; shift 2 ;;
       --browser) [ $# -ge 2 ] || { echo "ERROR: --browser needs a name" >&2; return 2; }; browser=$2; shift 2 ;;
@@ -304,7 +307,7 @@ fleet_bootstrap() {
   if [ "$notools" = 1 ]; then fb_ok "skipped (--no-tools)"
   elif [ ! -f "$tmod" ]; then fb_warn "no install/tools.sh in this kit ($tmod); the companion tools are not installed"
   else
-    local ta=(); [ "$dry" = 0 ] || ta+=(--dry-run); [ -n "$tty" ] || ta+=(--yes); [ -z "$browser" ] || ta+=(--browser "$browser")
+    local ta=(); [ "$dry" = 0 ] || ta+=(--dry-run); [ -n "$tty" ] || ta+=(--yes); [ -z "$browser" ] || ta+=(--browser "$browser"); [ "$wsfull" = 0 ] || ta+=(--whosaid-full)
     echo "    running: $tmod${ta[*]:+ ${ta[*]}}"
     if FLEET_BOOTSTRAP_TTY=${tty:-/dev/null} FLEET_TOOLS_TTY=${tty:-/dev/null} bash "$tmod" ${ta[@]+"${ta[@]}"}; then fb_ok "tools done"
     else fb_warn "the tools module failed (above); rerun: fleet bootstrap"; bad=1; fi
@@ -359,7 +362,7 @@ fb_ok() { printf '    ok: %s\n' "$*"; }
 fb_warn() { printf '    warn: %s\n' "$*"; }
 fb_plan() { printf '    [dry-run] %s\n' "$*"; }
 fb_fail() { printf 'FAIL %s\n' "$*" >&2; }
-fb_usage() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null | grep . || echo "usage: bootstrap.sh [--dry-run] [--verify] [--yes] [--human NAME] [--github-user USER] [--codex] [--orbstack] [--no-tools] [--no-desks] [--cli C] [--pubkey KEY|FILE]"; }
+fb_usage() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null | grep . || echo "usage: bootstrap.sh [--dry-run] [--verify] [--yes] [--human NAME] [--github-user USER] [--codex] [--orbstack] [--no-tools] [--whosaid-full] [--no-desks] [--cli C] [--pubkey KEY|FILE]"; }
 fb_tilde() { case $1 in "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;; *) printf '%s' "$1" ;; esac; }
 fb_valid_gh() { printf '%s' "$1" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9]|-[A-Za-z0-9]){0,38}$' && [ ${#1} -le 39 ]; }
 
