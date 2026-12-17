@@ -63,10 +63,10 @@ exec bash "$ROOT/bin/fleet" "\$@"
 EOS
 chmod +x "$STUBS"/*
 clear_brew() { find "${BREW:?}/bin" -mindepth 1 -delete; } # the stub brew's installs, so tmux/mosh are missing again
-# SYS: the system dirs minus tmux/mosh (a Linux /usr/bin may hold them, which would hide "missing" from the kit)
+# SYS: the system dirs minus what the stub brew installs (a Linux /usr/bin may hold some, gh on a CI runner, which would hide "missing" from the kit)
 SYS=$T/sys; mkdir -p "$SYS" "$T/sshbase"
 for d in /usr/bin /bin /usr/sbin /sbin; do for f in "$d"/*; do
-  case ${f##*/} in tmux|mosh|mosh-server|mosh-client) continue ;; esac
+  case ${f##*/} in tmux|mosh|mosh-server|mosh-client|uv|bun|node|gh) continue ;; esac
   [ -e "$f" ] && [ ! -e "$SYS/${f##*/}" ] && ln -s "$f" "$SYS/${f##*/}"
 done; done
 BASEPATH=$STUBS:$BREW/bin:$TOOLS:$SYS
