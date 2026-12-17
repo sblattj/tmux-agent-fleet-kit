@@ -26,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 OWNER, OTHER = "tabtest-owner", "tabtest-other"
 ADDRESS = "https://example.test/document?token=PRIVATE-FIXTURE"
 NOW = 1800000000
+# for a command that should end by itself: one took 18 s of a 20 s cap on a CI runner. Under 60, the fixtures' hang.
+CHILD_TIMEOUT = 55
 
 TOOLKIT = r"""
 import json, os, signal, sys, time
@@ -326,7 +328,7 @@ os.read(r, 1)
         env = dict(self.env, FLEET_NAME=lane, FLEET_NOW=str(now), FLEET_BROWSE_IDLE_SECS="60")
         env.update(settings)
         result = self.run_child([str(ROOT / "bin" / "fleet"), *args], env=env, text=True,
-                                capture_output=True, timeout=20)
+                                capture_output=True, timeout=CHILD_TIMEOUT)
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         else:
@@ -541,7 +543,7 @@ os.read(r, 1)
         with self.ledger_path().with_suffix(".json.operations.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             result = self.run_child([sys.executable, "-c", run, str(ROOT / "lib"), "A"], text=True, capture_output=True,
-                                    env=dict(self.env, FLEET_NAME=OWNER), timeout=20)
+                                    env=dict(self.env, FLEET_NAME=OWNER), timeout=CHILD_TIMEOUT)
         self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
         self.assertIn("not released: browse state is busy", result.stdout)
         self.assertTrue((self.art / "lease-chrome-A.json").exists())
@@ -909,7 +911,7 @@ if os.environ.get("TAB_TEST_FAIL_AFTER_PUBLISH"):
 
     def stub_reopen(self, path, stub, **options):
         env = dict(self.env, FLEET_BIN=str(stub), FLEET_REOPEN_NO_SPEND_GUARD="1", **options)
-        return self.run_child(self.continuation_cmd(path), env=env, capture_output=True, text=True, timeout=15)
+        return self.run_child(self.continuation_cmd(path), env=env, capture_output=True, text=True, timeout=CHILD_TIMEOUT)
 
     def interrupted_handover(self, path="fresh", *, killed=False):
         lane = "BROWSE" if path == "desk" else OWNER
@@ -1226,7 +1228,7 @@ esac
         cmd = self.continuation_cmd("move")
         cmd[-1] = "claude"
         result = self.run_child(cmd, env=dict(self.env, FLEET_BIN=str(stub), CODEX_HOME=str(codex), FLEET_ROLE=""),
-                                text=True, capture_output=True, timeout=15)
+                                text=True, capture_output=True, timeout=CHILD_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assert_can_use_and_release(key)
 
@@ -1297,7 +1299,7 @@ esac
             if condition == "failed":
                 env["TAB_TEST_LAUNCH_FAIL"] = "1"
             result = self.run_child(self.continuation_cmd(path), env=env, text=True,
-                                    capture_output=True, timeout=15)
+                                    capture_output=True, timeout=CHILD_TIMEOUT)
         diagnostics = result.stdout + result.stderr
         row = json.loads(self.roster.read_text())[lane]
         if condition == "failed":
@@ -1591,7 +1593,7 @@ esac
                 self.assertIn("lifecycle command in progress", self.fleet("stop", self.JOBS, lane="", ok=False))
             finally:
                 go.touch()
-            output, _ = process.communicate(timeout=15)
+            output, _ = process.communicate(timeout=CHILD_TIMEOUT)
         self.assertEqual(process.returncode, 0, output)
         self.assertEqual(self.targets(), {"A"})
 
@@ -1683,7 +1685,7 @@ esac
   *capture-pane*) printf '❯ \\n' ;;
   *cursor_x*) printf '2\\t0\\t0\\n' ;;
 """, 1).replace("%%88", "%%89"))
-        self.fleet("desks", "restart", "BROWSE", "--no-proof", "--wait", "--poll", "0.1", "--timeout", "10", **opts)
+        self.fleet("desks", "restart", "BROWSE", "--no-proof", "--wait", "--poll", "0.1", "--timeout", "30", **opts)
         self.assert_can_use_and_release(key, "BROWSE")
 
     def test_failed_launch_then_park_does_not_transfer_id_to_unrelated_launch(self):
@@ -1795,7 +1797,7 @@ esac
         if raw:
             return self.run_child([str(ROOT / "bin" / "fleet"), "park", OWNER, "--no-compact"],
                                   env=dict(self.env, FLEET_NAME=OWNER, FLEET_NOW=str(NOW), **opts),
-                                  capture_output=True, text=True, timeout=20)
+                                  capture_output=True, text=True, timeout=CHILD_TIMEOUT)
         return self.fleet("park", OWNER, "--no-compact", **opts)
 
     def learn_sync(self, opts):
@@ -2035,7 +2037,7 @@ esac
         result = self.run_child([sys.executable, "-c",
                                  "import fleet_learn as f; f.rebuild(source_events={'events': []})"],
                                 env=dict(self.env, PYTHONPATH=str(ROOT / "lib"), **opts),
-                                capture_output=True, text=True, timeout=20)
+                                capture_output=True, text=True, timeout=CHILD_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         rows = self.learned_goals(opts)
         self.assertEqual([(row["lid"], row["quote"]) for row in rows], [(original["lid"], item)])
@@ -2106,7 +2108,7 @@ esac
             db.execute("insert into thread_goals values('old-session', 'complete', ?)", (NOW,))
             db.commit()
         result = self.run_child([str(ROOT / "bin" / "fleet"), "park", OWNER, "--no-compact"],
-                                env=settings, capture_output=True, text=True, timeout=20)
+                                env=settings, capture_output=True, text=True, timeout=CHILD_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("goal=achieved", result.stdout)
         self.assertIn(f"WARN could not save the completed goal of {OWNER}", result.stderr)
@@ -2309,7 +2311,7 @@ esac
                                       created="2026-01-02T00:00:00Z" if mode == "fresh" else "2026-01-03T00:00:00Z")
                 result = self.run_child([str(ROOT / "bin" / "fleet"), "park", OWNER, "--no-compact"],
                                         env=dict(self.env, FLEET_NAME=OWNER, FLEET_NOW=str(NOW), **opts),
-                                        capture_output=True, text=True, timeout=20)
+                                        capture_output=True, text=True, timeout=CHILD_TIMEOUT)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("goal=achieved", result.stdout)
                 self.assertEqual(result.stderr.count("completion newer than launch could not be verified"),
@@ -2339,7 +2341,7 @@ esac
         self.edit_roster_lane(OWNER, pane="%88", status="live", goalLaunchAt=time.time())
         result = self.run_child([str(ROOT / "bin" / "fleet"), "park", OWNER, "--no-compact"],
                                 env=dict(self.env, FLEET_NAME=OWNER, FLEET_NOW=str(NOW), **opts),
-                                capture_output=True, text=True, timeout=20)
+                                capture_output=True, text=True, timeout=CHILD_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("goal=achieved", result.stdout)
         self.assertIn("completion newer than launch could not be verified", result.stderr)
@@ -2442,7 +2444,7 @@ esac
                     writing.rename(snapshot)
                 finally:
                     fcntl.flock(lock, fcntl.LOCK_UN)
-                out, err = process.communicate(timeout=15)
+                out, err = process.communicate(timeout=CHILD_TIMEOUT)
                 self.assertEqual(process.returncode, 0, err.decode())
                 self.assertEqual(len(json.loads(out)["added"]), 1)
 
@@ -2458,7 +2460,7 @@ esac
             db.commit()
         result = self.run_child([str(ROOT / "bin" / "fleet"), "park", OWNER, "--no-compact"],
                                 env=dict(self.env, FLEET_NAME=OWNER, FLEET_NOW=str(NOW), **opts),
-                                capture_output=True, text=True, timeout=20)
+                                capture_output=True, text=True, timeout=CHILD_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("goal=achieved", result.stdout)
         self.assertNotIn("WARN", result.stderr)
@@ -2512,7 +2514,7 @@ esac
         launcher.with_name("fleet-goal").write_text("#!/bin/sh\nprintf '%s\\n' "
                                                    + shlex.quote(f"/goal Complete {goal}, file wins, or stop after 5 turns.") + "\n")
         cmd = self.continuation_cmd("move")[:-2] + ["--back"]
-        result = self.run_child(cmd, env=dict(self.env, **opts), capture_output=True, text=True, timeout=20)
+        result = self.run_child(cmd, env=dict(self.env, **opts), capture_output=True, text=True, timeout=CHILD_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(self.roster.read_text())[OWNER]["session_id"], saved)
         self.fleet("tick")
