@@ -15,10 +15,14 @@ core/src/config/discovery.ts):
               those directories
   managed     the system dir and macOS managed preferences. v1 applies them after the lane's own config, so the caller
               has to refuse what it cannot override.
-$OPENCODE_DISABLE_PROJECT_CONFIG=1 (or true) skips the project files and the .opencode dirs, as it does in OpenCode.
+On v2 $OPENCODE_CONFIG_DIR stands in for the global dir (util/src/global.ts); on v1 it is one more dir. With gen given,
+only that version's places are read. $OPENCODE_DISABLE_PROJECT_CONFIG=1 (or true) skips the project files and the
+.opencode dirs, as it does in OpenCode; on v2 $OPENCODE_CONFIG_PROJECT_DISABLE is read first. An OPENCODE_CONFIG_DIR the
+kit made itself for a local lane (it holds MARKER) is nobody's config and is skipped.
 
 Not read, and why: an organisation's remote config (a signed-in account, or a well-known URL) is fetched by OpenCode at
-start and is in no local file; a plugin can change the config in code.
+start and is in no local file; a plugin can change the config in code. A file written after the launch is not seen either:
+on v2 the lane's own rules hold for it (fleet_local_model.py start_env), and v1 does not load it.
 
 JSONC is allowed in every file (comments, trailing commas), as in OpenCode. A file that exists and can't be read or
 parsed raises SourceError naming the file, never its text: OpenCode logs such a file and goes on without it, or stops,
@@ -31,9 +35,11 @@ import subprocess
 import sys
 
 STRING = r'"(?:\\.|[^"\\])*"'
-COMMENTS = re.compile(STRING + r'|//[^\r\n]*|/\*[\s\S]*?\*/')
+VARIABLE = r'\{(?:env|file):[^{}\r\n]+\}'
+COMMENTS = re.compile(STRING + "|" + VARIABLE + r'|//[^\r\n]*|/\*[\s\S]*?\*/')
 COMMAS = re.compile(STRING + r'|,\s*(?=[}\]])')
 NAMES = ("opencode.json", "opencode.jsonc")
+MARKER = ".fleet-local-lane"
 PLIST = "ai.opencode.managed.plist"
 
 
@@ -46,9 +52,21 @@ def obj(v):
 
 
 def loads(text):
+    """JSON with comments and trailing commas. A {env:NAME} or {file:PATH} outside a string, which OpenCode replaces
+    before it parses, reads as that text: the caller sees a variable, not its value."""
     def keep(m):
-        return m.group(0) if m.group(0).startswith('"') else " "
+        t = m.group(0)
+        return t if t.startswith('"') else json.dumps(t) if t.startswith("{") else " "
     return json.loads(COMMAS.sub(keep, COMMENTS.sub(keep, text)))
+
+
+def is_variable(v):
+    return isinstance(v, str) and re.fullmatch(VARIABLE, v) is not None
+
+
+def on(v):
+    """OpenCode's reading of a flag in the environment."""
+    return v in ("1", "true")
 
 
 def _text(path):
@@ -96,22 +114,28 @@ def _unique(paths):
 
 
 def _markdown(d, tops, deep):
-    """(name, path) of each .md file under D/<top>; the name is the path below <top> without .md."""
+    """(name, path) of each .md file under D/<top>; the name is the path below <top> without .md. A dir linked twice is
+    read under both names, as OpenCode does; only a link back to a dir it is inside of stops the walk."""
+    def walk(cur, rel, above):
+        real = os.path.realpath(cur)
+        if real in above:
+            return
+        try:
+            names = sorted(os.listdir(cur))
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except OSError as e:
+            raise SourceError("cannot read the OpenCode config dir %s (%s)" % (cur, type(e).__name__)) from None
+        for n in names:
+            p = os.path.join(cur, n)
+            if os.path.isdir(p):
+                if deep:
+                    yield from walk(p, rel + n + "/", above | {real})
+            elif n.endswith(".md"):
+                yield rel + n[:-3], p
+
     for top in tops:
-        root, seen = os.path.join(d, top), set()
-        for cur, dirs, files in os.walk(root, followlinks=True):
-            real = os.path.realpath(cur)
-            if real in seen:  # a symlink loop
-                dirs[:] = []
-                continue
-            seen.add(real)
-            if not deep:
-                dirs[:] = []
-            dirs.sort()
-            for f in sorted(files):
-                if f.endswith(".md"):
-                    p = os.path.join(cur, f)
-                    yield os.path.relpath(p, root)[:-3].replace(os.sep, "/"), p
+        yield from walk(os.path.join(d, top), "", frozenset())
 
 
 def front(path):
@@ -128,7 +152,7 @@ def front(path):
 
 
 def _managed(env):
-    test = env.get("OPENCODE_TEST_MANAGED_CONFIG_DIR")  # OpenCode v1's own override
+    test = env.get("OPENCODE_TEST_MANAGED_CONFIG_DIR")  # v1's own override; the kit's tests use it for v2 too
     d = test or ("/Library/Application Support/opencode" if sys.platform == "darwin" else "/etc/opencode")
     docs = [(p, read(p)) for p in (os.path.join(d, n) for n in NAMES)]
     if sys.platform == "darwin" and not test:
@@ -152,26 +176,34 @@ def _managed(env):
 class Sources:
     """docs: (path, config) in load order. agents: (kind, name, path) and commands: (name, path) of markdown files."""
 
-    def __init__(self, cwd=None, env=None):
+    def __init__(self, cwd=None, env=None, gen=""):
         env = os.environ if env is None else env
         cwd = os.path.abspath(cwd or os.getcwd())
         home = env.get("HOME") or os.path.expanduser("~")
         homes = _unique([h for h in (home, env.get("OPENCODE_TEST_HOME")) if h])
         self.cwd, self.home = cwd, home
-        self.globals = _unique([p for p in (
-            os.path.join(cwd, env.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "opencode"),
-            env.get("FLEET_OC_CONFIG_DIR")) if p])
-        ups = [] if env.get("OPENCODE_DISABLE_PROJECT_CONFIG") in ("1", "true") else \
-            _unique(_ups(os.path.realpath(cwd)) + _ups(cwd))
+        extra = os.path.join(cwd, env["OPENCODE_CONFIG_DIR"]) if env.get("OPENCODE_CONFIG_DIR") else None
+        if extra and os.path.exists(os.path.join(extra, MARKER)):
+            extra = None
+        if gen == "v2" and extra:
+            self.globals, extra = [extra], None
+        else:
+            self.globals = _unique([p for p in (
+                os.path.join(cwd, env.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "opencode"),
+                env.get("FLEET_OC_CONFIG_DIR")) if p])
+        off = env.get("OPENCODE_DISABLE_PROJECT_CONFIG")
+        if gen == "v2":
+            off = env.get("OPENCODE_CONFIG_PROJECT_DISABLE", off)
+        ups = [] if on(off) else _unique(_ups(os.path.realpath(cwd)) + _ups(cwd))
         self.project = bool(ups)
-        extra = env.get("OPENCODE_CONFIG_DIR")
-        dirs = [os.path.join(d, ".opencode") for d in ups + homes] + ([os.path.join(cwd, extra)] if extra else [])
-        files = [os.path.join(g, n) for g in self.globals for n in ("config.json",) + NAMES]
-        if env.get("OPENCODE_CONFIG"):
-            files.append(os.path.join(cwd, env["OPENCODE_CONFIG"]))
+        dirs = [os.path.join(d, ".opencode") for d in ups + homes] + ([extra] if extra else [])
+        names = NAMES if gen == "v2" else ("config.json",) + NAMES
+        files = [os.path.join(g, n) for g in self.globals for n in names]
+        self.explicit = os.path.join(cwd, env["OPENCODE_CONFIG"]) if env.get("OPENCODE_CONFIG") else None
+        files += [self.explicit] if self.explicit else []
         files += [os.path.join(d, n) for d in ups + dirs for n in NAMES]
-        for g in self.globals:
-            if os.path.exists(os.path.join(g, "config")):
+        for g in self.globals if gen != "v2" else ():
+            if os.path.isfile(os.path.join(g, "config")):
                 raise SourceError("%s is OpenCode's old TOML config; start opencode once to convert it, or remove it"
                                   % os.path.join(g, "config"))
         self.docs = [(p, doc) for p, doc in ((p, read(p)) for p in _unique(files)) if doc]

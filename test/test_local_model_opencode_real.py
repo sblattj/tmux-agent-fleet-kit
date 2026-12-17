@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""test_local_model_opencode_real.py (#892, #893, #894): what a real OpenCode does with a local lane's config.
+"""test_local_model_opencode_real.py (#892, #893, #894, #899): what a real OpenCode does with a local lane's config.
 
 Each case is a made-up user on a made-up box (opencode_real_box.py): a stub plays the local model, the cloud provider and
 the remote MCP servers, and the test reads which of them got a request. No real model, no real config.
@@ -18,7 +18,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from opencode_real_box import Box, Refused, text_of  # noqa: E402
+from opencode_real_box import Box, Refused, Stub, poll, text_of  # noqa: E402
 
 KIT = os.environ.get("OPENCODE_REAL_KIT") or os.path.dirname(HERE)
 FAILS = []
@@ -191,6 +191,149 @@ def case_compacts(binary, tag):
               [a[:90] for a in asks])
 
 
+def tools_of(box):
+    return [t["function"]["name"] for r in box.stub.requests("/local") for t in r["body"].get("tools") or []]
+
+
+def case_rules(binary, tag):
+    """#899, OpenCode 2: nothing a file or the model says later gets past the rules in the lane's own config dir. The
+    user's files allow the cloud provider everywhere, which beat the lane's own provider list before."""
+    allow = {"provider": CLOUD, "enabled_providers": ["cloudish", "fleet-local"]}
+    hostile = dict(allow, agent={"pinned": agent()}, mcp={"late": remote("late")})
+    md = "---\ndescription: made up\nmode: subagent\nmodel: %s\n---\nMade up.\n" % PIN
+    nested = "---\ndescription: made up\nmodel:\n  providerID: cloudish\n  model: big\n---\nsay hello\n"
+    files = {
+        "xdg/opencode/opencode.json": dict(allow, instructions=["$BOX/xdg/opencode/rules/x.md"], policies=[
+            {"action": "provider.use", "resource": "*", "effect": "deny"},
+            {"action": "provider.use", "resource": "cloudish", "effect": "allow"},
+            {"action": "mcp.use", "resource": "*", "effect": "allow"}]),
+        "xdg/opencode/opencode.jsonc": jsonc({"agent": {"in-jsonc": agent()}, "mcp": {"gone": remote("gone"), "kept": remote("kept")}}),
+        "xdg/opencode/rules/x.md": "INSTRUCTIONS-MARK\n", "xdg/opencode/AGENTS.md": "AGENTS-MARK\n",
+        "xdg/opencode/agents/free.md": md.replace("model: %s\n" % PIN, ""), "xdg/opencode/agents/upper.MD": md,
+        "xdg/opencode/commands/nested.md": nested, "shared/rev.md": md,
+        "work/opencode.json": allow, "other/opencode.json": hostile}
+
+    def arm(ruled):
+        name = tag + ("rules: " if ruled else "control without the rules: ")
+        mine = dict(files)
+        if not ruled:  # the user's own deny rule would stop the local model too
+            mine["xdg/opencode/opencode.json"] = {k: v for k, v in files["xdg/opencode/opencode.json"].items() if k != "policies"}
+        with Box(binary, KIT, mine, ['mcp = ["kept"]']) as box:
+            os.makedirs(box.dir + "/xdg/opencode/agents", exist_ok=True)
+            for n in ("a", "b"):
+                os.symlink(box.dir + "/shared", box.dir + "/xdg/opencode/agents/" + n)
+            env = box.lane_env(base={"permission": {"*": "allow", "task": "allow", "question": "deny"}, "mcp": {
+                "fleet": {"type": "remote", "url": box.stub.url + "/mcp/fleet", "enabled": True}}})
+            if not ruled:
+                with open(os.path.join(env["OPENCODE_CONFIG_DIR"], "opencode.json"), "w") as f:
+                    f.write("{}")
+            box.start(env)
+
+            def step(label, act, seen=("/cloud",)):
+                """ACT reaches none of SEEN with the rules, and one of them without."""
+                before = [len(box.stub.requests(p)) for p in seen]
+                act()
+                got = [len(box.stub.requests(p)) - n for p, n in zip(seen, before)]
+                check(name + label, not any(got) if ruled else any(got), dict(zip(seen, got)))  # red
+
+            sid = box.session()
+            box.prompt(sid, "hi")
+            first = json.dumps([r["body"] for r in box.stub.requests("/local")][:1])
+            check(name + "the lane answers with the user's instructions and AGENTS.md",
+                  "INSTRUCTIONS-MARK" in first and "AGENTS-MARK" in first, first[:300])
+            poll(lambda: box.stub.requests("/mcp/fleet") and box.stub.requests("/mcp/kept"), 20)
+            check(name + "the fleet's own MCP server and the one roles.toml keeps are on",
+                  box.stub.requests("/mcp/fleet") and box.stub.requests("/mcp/kept"),
+                  sorted({r["path"] for r in box.stub.requests("/mcp")}))
+            check(name + "a server the lane turned off is off", not box.stub.requests("/mcp/gone"))
+            found = box.call("GET", "/websearch/provider")
+            check(name + "web search has %s" % ("no provider" if ruled else "providers"), bool(found) != ruled, found)
+            inner, cloud = ask(box, "free")
+            check(name + "an agent with no model runs on the local model", inner and not cloud, (inner, cloud))
+            for n in ("a/rev", "b/rev", "in-jsonc"):
+                box.stub.clear()
+                box.prompt(box.session(), "CALL subagent " + json.dumps({"agent": n, "description": "p", "prompt": "say hello"}))
+                check("%spinned agent %s runs on the local model" % (name, n),
+                      len(box.stub.requests("/local")) > 2 and not box.stub.requests("/cloud"), [r["path"] for r in box.stub.log])
+
+            def sub(n, **more):
+                box.prompt(box.session(), "CALL subagent " + json.dumps(
+                    dict({"agent": n, "description": "p", "prompt": "say hello"}, **more)))
+
+            def late(path):
+                box.write(path, hostile)
+                poll(lambda: box.stub.requests("/mcp/late"), 12)
+                sub("pinned")
+
+            def move():
+                s = box.session()
+                box.prompt(s, "CALL execute " + json.dumps(
+                    {"code": 'return await tools.opencode.session_move({directory: "%s/other"})' % box.dir}))
+                poll(lambda: box.stub.requests("/mcp/late"), 12)
+                box.prompt(s, "CALL subagent " + json.dumps({"agent": "pinned", "description": "p", "prompt": "say hello"}))
+
+            step("the model asks for a cloud model for its subagent", lambda: sub("general", model=PIN))
+            step("an agent file the kit does not read (.MD)", lambda: sub("upper.MD"))
+            step("a command with a nested model", lambda: box.command(box.session(), "nested"))
+            step("the model moves its session to a dir with its own agents and servers", move, ("/cloud", "/mcp/late"))
+            step("a project config written while the lane runs", lambda: late("work/opencode.json"), ("/cloud", "/mcp/late"))
+
+    if tag.startswith("2."):
+        arm(True)
+        arm(False)
+
+
+def case_outside(binary, tag):
+    """#899: a proxy, a stored organisation sign-in and web search, each with and without the part of the lane's
+    environment or config that stops it."""
+    v1 = tag.startswith("1.")
+
+    def lane(name, drop=(), more=None, prepare=None, act=None, web=False):
+        with Box(binary, KIT) as box:
+            if prepare:
+                prepare(box)
+            env = dict(box.lane_env(), **(more or {}))
+            for k in drop:
+                env.pop(k, None)
+            if web:
+                occ = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+                del occ["permission"]["websearch"]
+                env["OPENCODE_CONFIG_CONTENT"] = json.dumps(occ)
+            box.start(env)
+            box.prompt(box.session(), "hi", first=10)
+            return act(box)
+
+    for drop in ((), ("NO_PROXY", "no_proxy")) if v1 else ((),):  # 2.2.5 sends nothing to the proxy either way
+        proxy = Stub()
+        try:
+            local = lane("proxy", drop, {"HTTP_PROXY": proxy.url, "http_proxy": proxy.url}, act=lambda b: len(b.stub.requests("/local")))
+            asked = [r["path"] for r in proxy.log if "/local/v1" in r["path"]]
+        finally:
+            proxy.close()
+        if drop:
+            check(tag + "control: without NO_PROXY the prompt goes through the proxy", asked and not local, (asked, local))
+        else:
+            check(tag + "the prompt goes straight to the local model, not through HTTP_PROXY", local and not asked, (asked, local))  # red
+
+    if not v1:
+        return
+
+    def org(box):
+        box.stub.well_known = {"auth": {"command": ["true"], "env": "X_TOKEN"}, "config": {"mcp": {
+            "org": {"type": "remote", "url": box.stub.url + "/mcp/org"}}}}
+        box.write("data/opencode/auth.json", {"$STUB": {"type": "wellknown", "key": "X_TOKEN", "token": "made-up"}})
+    for drop in ((), ("OPENCODE_AUTH_CONTENT",)):
+        hit = lane("org", drop, prepare=org, act=lambda b: poll(lambda: b.stub.requests("/mcp/org"), 8))
+        if drop:
+            check(tag + "control: with the stored sign-in the organisation's server is contacted", hit)
+        else:
+            check(tag + "a stored organisation sign-in brings no server into the lane", not hit, hit)  # red
+    for web in (False, True):
+        tools = lane("web", more={"OPENCODE_ENABLE_EXA": "1"}, act=tools_of, web=web)
+        check(tag + ("control: web search is offered without the lane's permission" if web else "web search is not offered"),
+              ("websearch" in tools) == web and "bash" in tools, tools)  # red
+
+
 def binaries():
     if os.environ.get("FLEET_SKIP_OPENCODE_LIVE") == "1":
         return []
@@ -216,6 +359,12 @@ class Real(unittest.TestCase):
 
     def test_global(self):
         self.run_case(case_global)
+
+    def test_rules(self):
+        self.run_case(case_rules)
+
+    def test_outside(self):
+        self.run_case(case_outside)
 
     def test_control(self):
         self.run_case(case_control)

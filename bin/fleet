@@ -647,7 +647,7 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
     # issue #894: it reads every OpenCode config file this lane will load, so it gets the lane's dir and real env
     local lmk lmv lmargs=() lmtext=$text
     [ "$resume" = 0 ] || lmtext=$resume_text
-    for lmk in HOME XDG_CONFIG_HOME OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_DISABLE_PROJECT_CONFIG OPENCODE_TEST_HOME OPENCODE_TEST_MANAGED_CONFIG_DIR; do
+    for lmk in HOME XDG_CONFIG_HOME OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_DISABLE_PROJECT_CONFIG OPENCODE_CONFIG_PROJECT_DISABLE OPENCODE_TEST_HOME OPENCODE_TEST_MANAGED_CONFIG_DIR; do
       lmv=$(launch_config_env "$lmk")
       [ -z "$lmv" ] || lmargs+=(--env "$lmk=$lmv")
     done
@@ -659,7 +659,13 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
   exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
   if [ -n "${localm:-}" ]; then # issue #765: a LAN endpoint's per-device key is read when the lane starts, straight
     # into the lane's env (the config holds {env:FLEET_LOCAL_MODEL_KEY}), so no argv, script file or dry run holds it
-    local ksrc q_lm
+    local ksrc q_lm lmfixed
+    # issue #899: what the config can't do (the rules a v2 lane loads first, stored sign-ins, the proxy). The lane's
+    # script runs it after every other export, so it sees the lane's real env and no --env undoes it.
+    lmfixed=$(python3 "$ROOT/lib/fleet_local_model.py" lane-args) || die "--model $localm: could not read [local_models]"
+    localenv="
+fleet_local_env=\$(python3 $(printf '%q' "$ROOT/lib/fleet_local_model.py") lane-env --lane $name --gen ${ocgen:-unknown} --dir $(printf '%q' "$dir") $lmfixed) || { printf '%s\n' \"\$fleet_local_env\" >&2; exit 3; }
+eval \"\$fleet_local_env\"; unset fleet_local_env"
     ksrc=$(python3 "$ROOT/lib/fleet_local_model.py" key-source) || ksrc=
     if [ -n "$ksrc" ]; then
       q_lm=$(printf '%q' "$ROOT/lib/fleet_local_model.py")
@@ -1554,7 +1560,7 @@ cmd_launch() {
   # itself. The roster keeps the spec, so a reopen resolves it again; OpenCode gets ocmodel (fleet-local/NAME), and
   # opencode_lane_config adds the provider, both plugins and the cap (lib/fleet_local_model.py). Refused when the box
   # has [local_models] off, on any other CLI, on a probe lane or for a name outside its models list.
-  local ocmodel=$model localm=
+  local ocmodel=$model localm= localenv=
   case $model in
     local|local:*)
       localm=$model
@@ -2315,7 +2321,7 @@ cd $q_dir || exit 1
 unset $strip
 export FLEET_NAME=$name FLEET_ROLE=$role FLEET_STATE=$q_state FLEET_TMUX_SESSION=$q_session$extra
 $prpath
-$exports$userexp
+$exports$userexp$localenv
 mkdir -p $q_logdir
 fl() { printf '%s %s\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$*" >> $q_log; }
 fl "$name started cli=$cli mode=$mode role=$role session=${sid:-unknown}"

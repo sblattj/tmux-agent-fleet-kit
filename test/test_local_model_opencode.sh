@@ -32,7 +32,8 @@ export FLEET_LOCAL_RAM_GIB=64
 export HOME=$T/home
 export OPENCODE_TEST_MANAGED_CONFIG_DIR=$T/managed
 unset FLEET_ROLE FLEET_ROLES_FILE FLEET_OC_COMPACT_PLUGIN_DIR FLEET_OC_GOAL_PLUGIN_DIR FLEET_OC_CONFIG_DIR \
-  OPENCODE_CONFIG_CONTENT OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_DISABLE_PROJECT_CONFIG OPENCODE_TEST_HOME
+  OPENCODE_CONFIG_CONTENT OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_DISABLE_PROJECT_CONFIG \
+  OPENCODE_CONFIG_PROJECT_DISABLE OPENCODE_TEST_HOME NO_PROXY no_proxy
 PLUG=$XDG_DATA_HOME/opencode-compact-at-token-limit
 GOALP=$XDG_DATA_HOME/opencode-goal-pro-max-complete-plugin
 mkdir -p "$HOME" "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$T/work" "$XDG_CONFIG_HOME/opencode" "$PLUG" "$GOALP"
@@ -182,6 +183,36 @@ out=$(launch --model remote/big L19 prompt "$T/prompt.txt"); rc=$?
 rm -f "$XDG_CONFIG_HOME/opencode/opencode.jsonc" "$T/work/.opencode/agents/in-project.md"
 out=$(launch --env 'OPENCODE_CONFIG_CONTENT={"model":"remote/big"}' --model local L20 prompt "$T/prompt.txt"); rc=$?
 refused "--env OPENCODE_CONFIG_CONTENT on a local lane is refused" "$out" "$rc" 'OPENCODE_CONFIG_CONTENT: launch refused.*local lane'
+
+# ---- what the lane's script sets when it starts (#899)
+roles "${ON[@]}" 'mcp = ["box-tools"]'
+out=$(launch --env NO_PROXY=made-up.example --env "OPENCODE_AUTH_CONTENT={\"a\":1}" --model local L21 prompt "$T/prompt.txt")
+[ ! -e "$FLEET_STATE/opencode-config" ] && pass "a dry run makes no config dir" || fail "a dry run makes no config dir"
+last=$(printf '%s\n' "$out" | grep -n '^export [A-Z_]*=\|^fleet_local_env=' | tail -1)
+case $last in *fleet_local_env=*) pass "the script's local step runs after every other export" ;;
+  *) fail "the script's local step runs after every other export (last: $last)" ;; esac
+# run just the exports of the dry-run script, as the lane would
+step() { printf '%s\n' "$1" | grep '^export [A-Z_]*=\|^fleet_local_env=\|^eval "\$fleet_local_env"'; }
+got=$(FLEET_STATE=$T/lanestate bash -c "$(step "$out"); printf '%s|%s' \"\$NO_PROXY\" \"\${OPENCODE_AUTH_CONTENT-}\""); rc=$?
+[ "$rc" = 0 ] && [ "$got" = 'made-up.example,127.0.0.1,localhost,::1|{}' ] \
+  && pass "  ...adds the model's host to NO_PROXY and wins over --env (stub OpenCode is 1.x)" \
+  || fail "  ...adds the model's host to NO_PROXY and wins over --env (stub OpenCode is 1.x) (rc $rc, got $got)"
+case $out in *"lane-env --lane L21 --gen v1 --dir $T/work --endpoint http://127.0.0.1:18090/v1 --mcp box-tools)"*)
+  pass "  ...with the endpoint and kept servers of the launch" ;; *) fail "  ...with the endpoint and kept servers of the launch: $(printf '%s\n' "$out" | grep lane-env)" ;; esac
+two=$(step "$out" | sed 's/--gen v1/--gen v2/')
+got=$(bash -c "$two; printf '%s|%s' \"\$OPENCODE_CONFIG_DIR\" \"\$OPENCODE_CONFIG\""); rc=$?
+[ "$rc" = 0 ] && [ "$got" = "$FLEET_STATE/opencode-config/L21|$XDG_CONFIG_HOME/opencode/opencode.json" ] \
+  && jq -e '[.policies[] | select(.action == "mcp.use" and .effect == "allow") | .resource] == ["box-tools", "fleet"]' \
+       "$FLEET_STATE/opencode-config/L21/opencode.json" >/dev/null \
+  && pass "on OpenCode 2 the lane gets its own config dir, with its rules and the user's file after them" \
+  || fail "on OpenCode 2 the lane gets its own config dir, with its rules and the user's file after them (rc $rc, got $got)"
+printf '{"agent": {' > "$T/bad.json"
+got=$(OPENCODE_CONFIG=$T/bad.json bash -c "$two; echo went on" 2>&1); rc=$?
+[ "$rc" = 3 ] && ! printf '%s\n' "$got" | grep -q 'went on' && printf '%s\n' "$got" | grep -q 'FAIL local lane L21.*bad\.json' \
+  && pass "a step that fails stops the lane before OpenCode starts" || fail "a step that fails stops the lane before OpenCode starts (rc $rc): $got"
+out=$(launch --model remote/big L22 prompt "$T/prompt.txt")
+printf '%s\n' "$out" | grep -q fleet_local_env && fail "control: a lane that is not local has no such step" \
+  || pass "control: a lane that is not local has no such step"
 
 # ---- the goal plugin is required
 roles "${ON[@]}"

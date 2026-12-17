@@ -9,6 +9,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -32,11 +33,14 @@ def text_of(content):
 
 
 class Stub:
-    """ask:NAME in the newest user message of a /local request makes the model call the subagent tool with that agent."""
+    """ask:NAME in the newest user message of a /local request makes the model call the subagent tool with that agent;
+    `CALL TOOL {json}` makes it call that tool. well_known is the config an organisation would serve here. As an
+    HTTP_PROXY it records the full URLs asked of it."""
 
     def __init__(self):
         self.log, self.lock = [], threading.Lock()
         self.prompt_tokens = 100
+        self.well_known = None
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -47,6 +51,8 @@ class Stub:
 
             def do_GET(self):
                 self.note({})
+                if stub.well_known and self.path.endswith("/.well-known/opencode"):
+                    return self.reply(200, json.dumps(stub.well_known).encode(), "application/json")
                 self.reply(404, b"{}", "application/json")
 
             def note(self, body):
@@ -83,10 +89,14 @@ class Stub:
         tool = next((t for t in SUBAGENT_TOOLS if t in tools), None)
         last = msgs[-1] if msgs else {}
         asked = re.search(r"ask:([\w-]+)", text_of(last.get("content"))) if last.get("role") == "user" else None
-        if asked and tool and path.startswith("/local"):
-            props = ((tools[tool].get("parameters") or {}).get("properties") or {})
-            args = {"description": "probe", "prompt": "say hello"}
-            args["subagent_type" if "subagent_type" in props else "agent"] = asked.group(1)
+        call = re.search(r"CALL (\w+) (\{.*\})", text_of(last.get("content"))) if last.get("role") == "user" else None
+        if path.startswith("/local") and (asked and tool or call and call.group(1) in tools):
+            if call:
+                tool, args = call.group(1), json.loads(call.group(2))
+            else:
+                props = ((tools[tool].get("parameters") or {}).get("properties") or {})
+                args = {"description": "probe", "prompt": "say hello"}
+                args["subagent_type" if "subagent_type" in props else "agent"] = asked.group(1)
             delta = {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_%d" % time.time_ns(), "type": "function",
                                                          "function": {"name": tool, "arguments": json.dumps(args)}}]}
             finish = "tool_calls"
@@ -184,7 +194,22 @@ class Box:
             if p.returncode:
                 raise Refused(p.stdout + p.stderr)
             occ = p.stdout
-        return dict(more, OPENCODE_CONFIG_CONTENT=occ)
+        out = dict(more, OPENCODE_CONFIG_CONTENT=occ)
+        with open(os.path.join(self.kit, "lib/fleet_local_model.py")) as f:
+            if "lane-env" in f.read():  # not in v1.0.32 (#899)
+                out.update(self.lane_fixed(dict(env, OPENCODE_CONFIG_CONTENT=occ), args[4]))
+        return out
+
+    def lane_fixed(self, env, gen):
+        """What the lane's script exports last: `lane-env`, with the arguments bin/fleet gives it."""
+        def run(*argv):
+            p = subprocess.run([sys.executable, os.path.join(self.kit, "lib/fleet_local_model.py"), *argv], stdout=subprocess.PIPE,
+                               env=dict(env, FLEET_STATE=self.dir + "/fleet-state"), text=True, timeout=60)
+            if p.returncode:
+                raise Refused(p.stdout)
+            return shlex.split(p.stdout)
+        got = run("lane-env", "--lane", "real", "--gen", gen, "--dir", self.dir + "/work", *run("lane-args"))
+        return dict(w.split("=", 1) for w in got if w != "export")
 
     def seed_npm(self):
         """OpenCode 1.x installs @opencode-ai/plugin from npm into each config dir at boot; with these files it does not
@@ -212,14 +237,14 @@ class Box:
             self.proc = subprocess.Popen([self.bin, "serve", "--port", str(self.port), "--hostname", "127.0.0.1"],
                                          cwd=self.dir + "/work", env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
                                          start_new_session=True)
-        if not poll(self.up, 60):
+        if not poll(self.up, 180):  # a busy Mac has needed more than 60 s; each probe has its own short timeout
             with open(self.dir + "/serve.log") as f:
                 raise RuntimeError("opencode did not answer: " + f.read()[-2000:])
         return self
 
     def up(self):
         try:
-            return isinstance(self.call("GET", "/agent"), list)
+            return isinstance(self.call("GET", "/agent", timeout=20), list)
         except (OSError, ValueError):
             return False
 
@@ -256,7 +281,7 @@ class Box:
             pass
         return self.settle(5)
 
-    def prompt(self, sid, text, agent=None):
+    def prompt(self, sid, text, agent=None, first=30):
         """Send a prompt and wait until the session is idle and the stub has been quiet for a second."""
         if self.v2:
             self.call("POST", "/session/%s/prompt" % sid, {"text": text})
@@ -265,7 +290,7 @@ class Box:
             if agent:
                 body["agent"] = agent
             self.call("POST", "/session/%s/prompt_async" % sid, body)
-        return self.settle()
+        return self.settle(first)
 
     def settle(self, first=30):
         poll(lambda: self.stub.requests("/local") or self.stub.requests("/cloud"), first)
