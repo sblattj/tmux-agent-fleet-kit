@@ -134,6 +134,9 @@
 # prefix C-z to send-keys C-z, on a fleet server of its own only (FLEET_TMUX_SOCKET; a shared server is left alone),
 # so a stray Ctrl+Z can't suspend an agent CLI in a pane with no job control. A C-z the human bound stays; "off" takes
 # out only what the kit set (lib/fleet_tmux_ctrl_z.py).
+# roles.toml tmux_rgb (default "off", issue #855): with "on", every run appends xterm-256color:RGB to the fleet
+# server's terminal-features once, on a fleet server of its own only, so mosh and Blink viewers get 24-bit color.
+# "off" takes out only the kit's entry; with the key unset the run makes no terminal-features call (lib/fleet_tmux_rgb.py).
 # ---
 set -euo pipefail
 
@@ -956,6 +959,13 @@ ctrlz_desks() { # issue #796: roles.toml tmux_ctrl_z (default block): Ctrl+Z off
     || echo "WARN tmux Ctrl+Z block not applied (python3 lib/fleet_tmux_ctrl_z.py apply)"
 }
 
+rgb_desks() { # issue #855: roles.toml tmux_rgb (default off): terminal-features xterm-256color:RGB, opt-in
+  local a=(apply)
+  [ "$dry" = 1 ] && a+=(--dry-run)
+  FLEET_TMUX_SOCKET=$SOCKET FLEET_TMUX_SESSION=$SESSION python3 "$BINDIR/../lib/fleet_tmux_rgb.py" "${a[@]}" \
+    || echo "WARN tmux RGB not applied (python3 lib/fleet_tmux_rgb.py apply)"
+}
+
 # Validate every selected launch before bringing up the first desk. Existing live or parked desks
 # do not get this invocation's flags.
 for d in ROUTE DECIDE AUTH WATCH LEARN INBOX LISTEN BROWSE OUTBOX; do
@@ -1065,6 +1075,7 @@ live_nudge
 passthrough_desks
 prefix2_desks
 ctrlz_desks
+rgb_desks
 
 # fleet launch opened the session with a `home` window; drop it once the desk windows exist
 if [ "$created" = 1 ] && [ "$dry" = 0 ]; then tm kill-window -t "=$SESSION:home" 2>/dev/null || true; fi

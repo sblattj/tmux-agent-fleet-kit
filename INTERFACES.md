@@ -1975,14 +1975,14 @@ Exit 1 on a refusal; `list`, `done` and `receipt` also when there is no saved fi
 ```
 fleet remote setup [--pubkey KEY|FILE] [--ip ADDR] [--dry-run]   idempotent; exit 0, or 1 with `ERROR: ...` on stderr
 fleet remote status [--ip ADDR]                                 read-only; never prompts (sudo -n for sshd -T)
-fleet remote qr [--read-only] [--ip ADDR]                        line 1: `mosh [--server=P] USER@IP -- TMUX [-L SOCK] attach -t SESSION [-r]`
+fleet remote qr [--read-only] [--ip ADDR]                        line 1: `mosh [--server=P] USER@IP -- env COLORTERM=truecolor TMUX [-L SOCK] attach -t SESSION [-r]` (#855)
 fleet remote off [--dry-run] [--keep-sshd]
 fleet remote root-script FILE|-                                  write the root steps as a script (mode 700); `-` = stdout; never runs sudo
 fleet remote verify                                              unprivileged; one `ok:`/`FAIL`/`skipped:` line per check; exit 1 on any FAIL
 fleet remote ssh-path [--check|--brew-bin]                       --check: `ok: T on the non-interactive ssh PATH: P` or `missing: T ...`, exit 1 if any missing
 fleet remote add-key KEY|FILE [--dry-run]                        append once to ~/.ssh/authorized_keys (dir 700, file 600)
 fleet remote attach-line [--read-only] [--ip ADDR]               exactly one line, the attach command
-fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exactly four rows, `SSH HostName: IP`, `SSH User: USER`, `MOSH Server: P` (`mosh-server` when the line has no --server), `MOSH Command: TMUX [-L SOCK] attach -t SESSION [-r]`; each the matching part of the plain line (one attach_parts() builds both)
+fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exactly four rows, `SSH HostName: IP`, `SSH User: USER`, `MOSH Server: P` (`mosh-server` when the line has no --server), `MOSH Command: env COLORTERM=truecolor TMUX [-L SOCK] attach -t SESSION [-r]` (#855); each the matching part of the plain line (one attach_parts() builds both)
 ```
 - Drop-in: `/etc/ssh/sshd_config.d/010-fleet-remote-keyonly.conf` (PubkeyAuthentication yes, PasswordAuthentication no,
   KbdInteractiveAuthentication no, PermitRootLogin no). Written before sshd is switched on, validated with `sshd -t` and
@@ -2274,6 +2274,15 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   applied update (with nothing pending too) runs `fleet_update_migration.prefix2_on` before the layout step: `apply` with
   roles.toml `tmux_prefix2`, one `migration:` line, none without a live server, a WARN line and never a failure on an
   error. The dry run prints `migration: at the end: ` and the `apply --dry-run` line.
+- tmux RGB (#855, lib/fleet_tmux_rgb.py `apply [--dry-run] [--want on|off]`, `status`): roles.toml top level `tmux_rgb` =
+  `off` (kit default) | `on`. `fleet desks up` runs `apply` after the Ctrl+Z step on every run. Only with
+  `FLEET_TMUX_SOCKET`; without it (shared default server) nothing is set and `apply --want on` says so. On:
+  `set-option -sa terminal-features xterm-256color:RGB` and `set-option -g @fleet-rgb xterm-256color:RGB`, only when no
+  `terminal-features[N]` entry equals `xterm-256color:RGB` (so a second run adds nothing); an equal entry with no
+  `@fleet-rgb` is the human's (printed `(yours)`, nothing added). Off: with `@fleet-rgb` set, `set-option -su
+  terminal-features[N]` for the highest equal entry, then `set-option -gu @fleet-rgb`; without it, no tmux write. Off with
+  nothing of the kit's prints nothing, so a default `fleet desks up` output and `terminal-features` are unchanged.
+  `fleet remote`'s attach command carries `env COLORTERM=truecolor` (tmux 3.6+ reads it as RGB for that client).
 - tmux Ctrl+Z block (#796, lib/fleet_tmux_ctrl_z.py `apply [--dry-run] [--want block|off]`, `status`): roles.toml top level
   `tmux_ctrl_z` = `block` (kit default) | `off`. `fleet desks up` runs `apply` after the prefix2 step on every run, and the
   end of every applied `fleet update` runs `fleet_update_migration.ctrl_z_on` after `prefix2_on` (dry run: one

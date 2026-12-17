@@ -193,6 +193,7 @@ t "remote.json records sshd was off before setup" grep -q '"sshd_was_on_before_s
 t "overlay IP detected from the ZeroTier interface" has "$out" "overlay address: 192.0.2.10 (zerotier)"
 t "attach line uses --server for an off-PATH mosh-server" has "$out" "mosh --server=$T/path/mosh-server $(id -un)@192.0.2.10 -- "
 t "attach line targets the private socket and session" has "$out" "-L $FLEET_TMUX_SOCKET attach -t $FLEET_TMUX_SESSION"
+t "attach line runs tmux under env COLORTERM=truecolor (#855)" has "$out" " -- env COLORTERM=truecolor "
 t "setup repeats the raw-TCP warning" has "$out" "never expose the tmux socket over raw TCP"
 
 # ---- (3) running it twice is safe
@@ -218,6 +219,7 @@ t "status: sleep" has "$out" "sleep: off"
 # ---- (5) qr
 out=$(R qr)
 t "qr prints the attach command" has "$out" "mosh --server=$T/path/mosh-server $(id -un)@192.0.2.10 -- "
+t "qr attach command sets COLORTERM=truecolor (#855)" bash -c 'printf "%s\n" "$1" | head -1 | grep -q -- "-- env COLORTERM=truecolor "' _ "$out"
 t "qr without qrencode says how to get a QR code" has "$out" "install qrencode"
 t "qr names Blink and Termius" bash -c 'printf "%s" "$1" | grep -q Blink && printf "%s" "$1" | grep -q Termius' _ "$out"
 out=$(R qr --read-only)
@@ -247,6 +249,7 @@ check_blink "blink, own socket"
 t "blink, own socket: SSH HostName is the overlay address" test "$(blink_field "$BLINK_OUT" 'SSH HostName')" = 192.0.2.10
 t "blink, own socket: MOSH Server is the off-PATH mosh-server" test "$(blink_field "$BLINK_OUT" 'MOSH Server')" = "$T/path/mosh-server"
 t "blink, own socket: MOSH Command names the socket and session" has "$(blink_field "$BLINK_OUT" 'MOSH Command')" "-L $FLEET_TMUX_SOCKET attach -t $FLEET_TMUX_SESSION"
+t "blink, own socket: MOSH Command starts with env COLORTERM=truecolor (#855)" bash -c 'case $1 in "env COLORTERM=truecolor "*) exit 0 ;; *) exit 1 ;; esac' _ "$(blink_field "$BLINK_OUT" 'MOSH Command')"
 t "blink, own socket: MOSH Command ends at the session (no -r)" bash -c 'case $1 in *" attach -t $2") exit 0 ;; *) exit 1 ;; esac' _ "$(blink_field "$BLINK_OUT" 'MOSH Command')" "$FLEET_TMUX_SESSION"
 check_blink "blink --read-only" --read-only
 t "blink --read-only: MOSH Command ends with -r" bash -c 'case $1 in *" attach -t $2 -r") exit 0 ;; *) exit 1 ;; esac' _ "$(blink_field "$BLINK_OUT" 'MOSH Command')" "$FLEET_TMUX_SESSION"
@@ -256,6 +259,7 @@ out=$(FLEET_TMUX_SOCKET=default R attach-line)
 blink=$(FLEET_TMUX_SOCKET=default R attach-line --blink)
 t "blink, default socket: MOSH Command = the plain line's command" test "$(blink_field "$blink" 'MOSH Command')" = "$(plain_cmd "$out")"
 t "blink, default socket: no -L in MOSH Command" hasnt "$(blink_field "$blink" 'MOSH Command')" " -L "
+t "blink, default socket: MOSH Command sets COLORTERM=truecolor (#855)" has "$(blink_field "$blink" 'MOSH Command')" "env COLORTERM=truecolor "
 t "blink, default socket: MOSH Command attaches the session" has "$(blink_field "$blink" 'MOSH Command')" "attach -t $FLEET_TMUX_SESSION"
 t "attach-line unknown arg still refused" bash -c '! "$1" remote attach-line --bogus >/dev/null 2>&1' _ "$FLEET"
 printf '#!/bin/sh\necho "QR[$*]"\n' > "$T/path/qrencode"; chmod +x "$T/path/qrencode"
@@ -339,7 +343,7 @@ t "ssh PATH: prints the bare ssh 'tmux -V' check" has "$out" "ssh $(id -un)@192.
 t "attach line is the last line of setup" bash -c 'printf "%s\n" "$1" | tail -1 | grep -qF "mosh --server=$2 $3@192.0.2.10 -- "' _ "$out" "$T/path/mosh-server" "$(id -un)"
 # the kit uses a bare `tmux` when it lives in /usr/bin or /bin (on sshd's default PATH, as on Linux), else the full path
 case $(dirname "$(command -v tmux)") in /usr/bin|/bin) want_tmux=tmux ;; *) want_tmux=$(command -v tmux) ;; esac
-t "attach line uses the full tmux path (bare tmux when it is in /usr/bin or /bin)" bash -c 'printf "%s\n" "$1" | tail -1 | grep -qF -- "-- $2 -L "' _ "$out" "$want_tmux"
+t "attach line uses the full tmux path (bare tmux when it is in /usr/bin or /bin)" bash -c 'printf "%s\n" "$1" | tail -1 | grep -qF -- "-- env COLORTERM=truecolor $2 -L "' _ "$out" "$want_tmux"
 fresh
 printf 'export PATH="%s:%s:$PATH"\n' "$T/path" "$(dirname "$(command -v tmux)")" > "$HOME/.zshenv"
 if command -v zsh >/dev/null 2>&1; then

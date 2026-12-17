@@ -187,7 +187,9 @@ attach_parts() { # attach_parts <readonly 0|1>: sets ATTACH_USER, ATTACH_SERVER 
   [ "$MOSH_ON_DEFAULT_PATH" = 1 ] || ATTACH_SERVER=$MOSH_LINK
   case $(dirname "$tmuxbin") in /usr/bin|/bin) tmx=tmux ;; *) tmx=$tmuxbin ;; esac
   [ -z "$SOCKET" ] || tmx="$tmx -L $SOCKET"
-  ATTACH_CMD="$tmx attach -t $SESSION"
+  # issue #855: mosh-server gives the command TERM=xterm-256color and no COLORTERM, so tmux sent the viewer 256 colors.
+  # tmux 3.6+ reads COLORTERM=truecolor from the client's env as RGB; mosh-server execs without a shell, hence env.
+  ATTACH_CMD="env COLORTERM=truecolor $tmx attach -t $SESSION"
   [ "$ro" = 1 ] && ATTACH_CMD="$ATTACH_CMD -r"
   return 0
 }
