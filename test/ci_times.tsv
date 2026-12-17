@@ -566,3 +566,6 @@ test_signin_view.py	10.0
 test_lane_decisions.py	0.5
 test_lane_decisions_launch.sh	66.5
 test_info_one_glance.py	0.3
+test_bootstrap_tools.py	16.0
+test_start_cost.py	3.0
+test_outbox_cards.py	172.3
