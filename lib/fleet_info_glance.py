@@ -719,6 +719,11 @@ def tokens_lines(m, width, st, gl, room=None):
         keep -= 1
 
 
+def yes_lanes(r):
+    """One yes's lanes: the live ones first (#886), then by work left and tokens."""
+    return sorted(r["lanes"], key=lambda x: (not x["live"], x["done"], -x["so"], x["name"]))
+
+
 def _tokens(m, width, st, gl, keep):
     narrow = width < NARROW
     window = (st or {}).get("tokens") or "7d"
@@ -758,7 +763,7 @@ def _tokens(m, width, st, gl, keep):
         left = "%s%-6s %s" % (mark, r["id"], title_)
         left = cut(left, max(10, width - cells - 22)).ljust(max(10, width - cells - 22))
         out.append(Line(lr(left + b, "%s  %4s" % (nums, when), width), "title", "yes:" + r["id"]))
-        shown = sorted(r["lanes"], key=lambda x: (x["done"], -x["so"]))
+        shown = yes_lanes(r)
         more = len(shown) - LANES_PER_YES
         shown = shown[:LANES_PER_YES] if more > 0 else shown
         for ln in shown:
@@ -768,7 +773,7 @@ def _tokens(m, width, st, gl, keep):
                             "yes:" + r["id"]))
         if more > 0:
             out.append(Line(cut("          +%d more lane%s, %s out" % (more, "" if more == 1 else "s", k(sum(
-                x["so"] for x in sorted(r["lanes"], key=lambda x: (x["done"], -x["so"]))[LANES_PER_YES:]))), width),
+                x["so"] for x in yes_lanes(r)[LANES_PER_YES:]))), width),
                 "dim", "yes:" + r["id"]))
     if len(rows) > keep:
         left = rows[keep:]

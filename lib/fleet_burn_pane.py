@@ -9,15 +9,15 @@ does not have yet (projection band, wait age, fleet so far, Claude weekly share,
 module, or for any value it can't give, the pane prints ? (null in --json). ? is never zero.
 
 Layout, top to bottom:
-  WAITING ON SOMEONE   live lanes whose goal waits on a call (Q on DECIDE, A on AUTH, R on ROUTE), pinned
+  WAITING ON SOMEONE   live lanes whose goal waits on a call (Q on DECIDE, A on AUTH, R on ROUTE), on top
   lanes                live lanes ranked by out tokens in the last hour; per lane two lines:
                          name, state, 1h out, a bar (used so far, projected rest, error band) on a fixed scale
                          (full bar = 160k out), used+rest; then what it is doing and the projection basis
   parked lanes         one count line (parked and stopped lanes: no live process, no projection): all of them, how
                          many still wait (shown) and the rest (hidden, issue #710), then one row per parked or stopped
-                         lane whose goal still waits or that has a tabled item (Q731); a parked wait 2h old pins
-                         above instead, marked park (issue #713); a retired lane (fleet retire, roster status done)
-                         never has a row
+                         lane whose goal still waits or that has a tabled item (Q731); the waits 2h old come first,
+                         with their holder and age (issue #713), and no parked row is ever above an active lane
+                         (issue #886); a retired lane (fleet retire, roster status done) never has a row
   desks                1h and 24h out and what each does (no bar: a desk has no goal)
   FLEET                1h and 24h out and cache reads, so far, the rest of all goals, the weekly share per account
 
@@ -307,7 +307,7 @@ def parked_count_lines(p, width, g):
     return [long_ if width_of(long_) <= width else short, "  " + tail]
 
 
-PIN_PARKED_AFTER = 2 * 3600  # issue #713: a parked lane's wait this old pins again, so a dropped hold is seen
+PIN_PARKED_AFTER = 2 * 3600  # issue #713: a parked lane's wait this old leads the parked rows, with its age
 
 
 def parked_wait_age(root, name, extra, calls, now=None):
@@ -326,11 +326,10 @@ def parked_wait_age(root, name, extra, calls, now=None):
 
 def pinned_rows(root, roster, extra, live, tabled=None, dead=None):
     """(pinned, waits). pinned: every LIVE lane whose goal waits on someone (a valid goal-wait marker, as lane-view
-    reads it). waits: a parked or stopped lane's wait, and every tabled lane that is not live (Q731): an old goal file
-    of a lane with no live process still says it waits on ROUTE, and it must not pin; it shows under the parked
-    count with its wait, until that wait is PIN_PARKED_AFTER old: then it pins again, marked parked, so a hold
-    nobody answered (#713) is not left calm under the count. A tabled lane never pins: it shows as tabled with its
-    until time. dead: name -> burn state of the lanes in fleet burn's report that are not live (a parked lane with
+    reads it), then every parked or stopped lane whose wait is PIN_PARKED_AFTER old, marked parked, so a hold nobody
+    answered (#713) is not left calm: the pane draws those first under the parked count, with their age, never above
+    an active lane (#886). waits: a parked or stopped lane's younger wait, and every tabled lane that is not live
+    (Q731); they show below those. A tabled lane never pins: it shows as tabled with its until time. dead: name -> burn state of the lanes in fleet burn's report that are not live (a parked lane with
     no use in 24h is not in it: park)."""
     out, waits, tabled, dead = [], [], tabled or {}, dead or {}
     try:
@@ -369,9 +368,9 @@ def pinned_rows(root, roster, extra, live, tabled=None, dead=None):
             out.append(dict(row, state=state, **known))
         else:
             waits.append(dict(row, state=state, tabled=False, **known))
-    # the human's calls first (DECIDE, AUTH), then ROUTE's, then the rest; the longest wait first
+    # live lanes first (#886), then the human's calls (DECIDE, AUTH), ROUTE's, the rest; the longest wait first
     rank = {"DECIDE": 0, "AUTH": 0, "ROUTE": 1}
-    out.sort(key=lambda p: (min([rank.get(c["on"], 2) for c in p["calls"]] or [3]),
+    out.sort(key=lambda p: (p["parked"], min([rank.get(c["on"], 2) for c in p["calls"]] or [3]),
                             -(p["ageSecs"] if p["ageSecs"] is not None else -1), p["name"]))
     return out, waits
 
@@ -468,8 +467,8 @@ def build(now):
         "lanes": rows,
         # every lane with no live process: parked, and stopped (a dead lane, Q731), with the waits of those
         "parked": {"count": len({r["name"] for r in parked} | waiting),
-                   # issue #710: of that count, the lanes that still wait (rows below the count line, or pinned
-                   # above once their wait is 2h old, #713), and the rest
+                   # issue #710: of that count, the lanes that still wait (a row each below the count line: the
+                   # ones in pinned, 2h old, first), and the rest
                    "shown": len(waiting),
                    "hidden": len({r["name"] for r in parked} - waiting),
                    "stopped": sum(1 for r in parked if r["state"] == "stopped"),
@@ -666,8 +665,10 @@ def paint(line, g, bg=None):
         span(len(text) - tail, len(text), "new" if data.get("aged") else "dim")
     elif kind in ("head", "rule", "double", "detail", "park", "more", "dim"):
         span(0, len(text), "dim")
-    elif kind == "park-wait":
+    elif kind in ("park-wait", "park-old"):
         span(0, len(text), "dim")
+        if kind == "park-old":
+            span(len(text) - data["tail"], len(text), "new")  # issue #713: the age of a hold nobody answered
         span(data["name_w"] + 1, data["name_w"] + 5, "faint")
     elif kind == "lane":
         n, show_h1, bar_w = data["name_w"], data["show_h1"], data["bar_w"]
@@ -757,21 +758,23 @@ def _render(m, width, g, rows=None):
 
     def h1(text):
         return " %5s" % text if show_h1 else ""
+
+    def wait_line(kind, p):
+        on = ",".join(sorted({c["on"] for c in p["calls"]})) or ""
+        tail = " %s %s" % (on, age(p["ageSecs"])) if on else " " + age(p["ageSecs"])
+        what = p["reason"] or ", ".join(c["id"] for c in p["calls"])
+        if p.get("parked"):  # issue #713: marked with its state
+            what = "%-4s %s" % (p.get("state") or "park", what)
+        row = pad("%s %s" % (name_cell(p["name"], name_w, g), what), width - width_of(tail), g) + tail
+        tail_n = len(" " + age(p["ageSecs"]))  # the age at the end of the row
+        return tag(kind, fit(row, width, g), {"name_w": name_w, "tail": tail_n, "aged": p["ageSecs"] is not None},
+                   item="pin:" + p["name"])
+    waiting, old = split_pinned(m)
     pinned = []
-    if m["pinned"]:
-        head_text = "WAITING ON SOMEONE (%d) " % len(m["pinned"])
+    if waiting:
+        head_text = "WAITING ON SOMEONE (%d) " % len(waiting)
         pinned.append(tag("wait-head", fit(head_text, width, g).ljust(width, g["rule"])))
-        for p in m["pinned"]:  # every one (#652): a lane that waits on you never folds out of sight
-            on = ",".join(sorted({c["on"] for c in p["calls"]})) or ""
-            tail = " %s %s" % (on, age(p["ageSecs"])) if on else " " + age(p["ageSecs"])
-            what = p["reason"] or ", ".join(c["id"] for c in p["calls"])
-            if p.get("parked"):  # issue #713: a parked lane's old wait pins, marked with its state
-                what = "%s %s" % (p.get("state") or "park", what)
-            row = pad("%s %s" % (name_cell(p["name"], name_w, g), what), width - width_of(tail), g) + tail
-            tail_n = len(" " + age(p["ageSecs"]))  # the age at the end of the row
-            pinned.append(tag("wait-row", fit(row, width, g),
-                              {"name_w": name_w, "tail": tail_n, "aged": p["ageSecs"] is not None},
-                              item="pin:" + p["name"]))
+        pinned += [wait_line("wait-row", p) for p in waiting]  # every one (#652): a live wait never folds
     lanes = [tag("head", fit("%s %-4s%s %s %s" % (pad("lane", name_w, g), "st", h1("1h"), pad("used+rest", bar_w, g),
                                                   "sofar+rest"), width, g)),
              tag("rule", rule)]
@@ -793,7 +796,8 @@ def _render(m, width, g, rows=None):
         two = pad("  " + (r["doing"] or ""), width - width_of(basis), g) + basis
         blocks.append([one, tag("detail", fit(two, width, g), item="lane:" + r["name"])])
     p = m["parked"]
-    park = [tag("park", fit(ln, width, g)) for ln in parked_count_lines(p, width, g)] if p["count"] else []
+    count = [tag("park", fit(ln, width, g)) for ln in parked_count_lines(p, width, g)] if p["count"] else []
+    park = [wait_line("park-old", w) for w in old]  # issue #886: below every active lane, the oldest waits first
     for w in p.get("waits") or ():  # a dead lane's wait shows here, calm, never pinned (Q731)
         on = ",".join(sorted({c["on"] for c in w["calls"]}))
         what = w["reason"] or ", ".join(c["id"] for c in w["calls"])
@@ -852,16 +856,21 @@ def _render(m, width, g, rows=None):
     if not m["extra"]["available"]:
         foot.append(tag("dim", fit("? = unknown; new data: %s" % m["extra"]["why"], width, g)))
 
-    def frame(n):
+    def frame(n, w):
         lines = head + pinned + lanes + [ln for b in blocks[:n] for ln in b]
         if n < len(blocks):
             lines.append(tag("more", fit("+%d more lanes" % (len(blocks) - n), width, g)))
-        return lines + park + desks + foot
-    n = len(blocks)
+        lines += count + park[:w]
+        if w < len(park):
+            lines.append(tag("more", fit("+%d more parked, still waiting" % (len(park) - w), width, g)))
+        return lines + desks + foot
+    n, w = len(blocks), len(park)
     if rows:
-        while n > 0 and len(frame(n)) > rows:
+        while w > 0 and len(frame(n, w)) > rows:  # issue #886: parked rows fold first, then active lanes
+            w -= 1
+        while n > 0 and len(frame(n, w)) > rows:
             n -= 1
-    out = frame(n)
+    out = frame(n, w)
     return out[:rows] if rows else out
 
 
@@ -941,14 +950,56 @@ def parse_keys(buf):
     return out, b""
 
 
+def split_pinned(m):
+    """(live, parked) of the model's pinned rows: the live ones draw on top, the parked ones under the parked count."""
+    pinned = m.get("pinned") or []
+    return [p for p in pinned if not p.get("parked")], [p for p in pinned if p.get("parked")]
+
+
 def items(m):
-    """The rows the cursor visits, top to bottom: waiting lanes, ranked lanes, desks."""
-    return (["pin:" + p["name"] for p in m["pinned"]] + ["lane:" + r["name"] for r in m["lanes"]]
-            + ["lane:" + w["name"] for w in m["parked"].get("waits") or ()] + ["desk:" + d["name"] for d in m["desks"]])
+    """The rows the cursor visits, top to bottom as _render draws them: waiting lanes, ranked lanes, parked lanes
+    (the old waits first), desks."""
+    waiting, old = split_pinned(m)
+    return (["pin:" + p["name"] for p in waiting] + ["lane:" + r["name"] for r in m["lanes"]]
+            + ["pin:" + p["name"] for p in old] + ["lane:" + w["name"] for w in m["parked"].get("waits") or ()]
+            + ["desk:" + d["name"] for d in m["desks"]])
+
+
+def keep_selected(sel, auto, its):
+    """(sel, auto) for a list that now has the rows ITS. auto is the row the frame selected by itself: while it is the
+    selection, nobody picked one. A picked lane is followed when its row changes kind (it starts to wait: lane:NAME is
+    pin:NAME now); a row that is gone gives way to the first."""
+    if sel in its or not its:
+        return sel, auto
+    name = sel.split(":", 1)[1] if sel and sel.startswith(("pin:", "lane:")) else None
+    again = next((i for i in its if name and i in ("pin:" + name, "lane:" + name)), None)
+    if again:
+        return again, again if sel == auto else auto
+    return its[0], its[0]
+
+
+def scroll_to(lines, room, top, sel, auto):
+    """(top, sel, auto) for a list of LINES drawn in ROOM rows. A picked row is kept in sight; a row nobody picked never
+    scrolls the list: it stays while the list's top shows it, else the first row is selected (issue #886: the first
+    lane parks, its row moves down, and the view must not go down with it). With the first row selected the list is
+    at its very top, so the heading above that row shows too."""
+    its = [getattr(ln, "item", None) for ln in lines]
+    first = next((i for i in its if i), None)
+    at = [i for i, it in enumerate(its) if sel and it == sel]
+    if sel and sel == auto:
+        if not at or at[-1] >= room:
+            sel = auto = first
+        top = 0
+    elif at:
+        if at[-1] >= top + room:
+            top = at[-1] - room + 1
+        if at[0] < top:
+            top = 0 if sel == first and at[-1] < room else at[0]
+    return max(0, min(top, max(0, len(lines) - room))), sel, auto
 
 
 def new_state():
-    return {"sel": None, "top": 0, "legend": False, "ltop": 0, "prompt": None, "msg": None, "focus": None,
+    return {"sel": None, "auto": None, "top": 0, "legend": False, "ltop": 0, "prompt": None, "msg": None, "focus": None,
             "focusEvents": False, "page": 10}
 
 
@@ -1000,6 +1051,7 @@ def apply(token, st, m):
         at = {"down": at + 1, "up": at - 1, "pgdn": at + page, "pgup": at - page, "top": 0,
               "bottom": len(rows) - 1}[act]
         st["sel"] = rows[max(0, min(len(rows) - 1, at))]
+        st["auto"] = rows[0] if act == "top" else None  # issue #886: g is the list's top again, the rest a pick
     elif act == "jump" and st["sel"]:
         st["msg"] = run_fleet(["attach", st["sel"].split(":", 1)[1]])
     elif act == "route":
@@ -1160,14 +1212,14 @@ def legend_lines(width, g):
     item("tabl   tabled (fleet table): back at its until time", ("tabl", "dim"))
     item("idle   idle   stop  stopped   park  parked", ("idle", "idle"), ("park", "faint"))
     item("?      unknown")
-    head("WAITING ON SOMEONE  every live lane whose goal waits, and a parked one 2h on")
+    head("WAITING ON SOMEONE  every live lane whose goal waits")
     item("Q<n>   a call on DECIDE: yours to answer", ("Q<n>", "wait"))
     item("A<n>   an ask on AUTH: a sign-in", ("A<n>", "wait"))
     item("R<n>   a hold on ROUTE", ("R<n>", "wait"))
     item("then who holds it and how long it has waited (m minutes, h hours)")
     head("PARKED")
     item("N parked lanes (n stopped)  lanes with no live process, no rest projection")
-    item("W still waiting (shown)  below it, each one whose goal still waits or is tabled; pinned above once 2h old")
+    item("W still waiting (shown)  below it, each one whose goal still waits or is tabled; waits 2h old first, with age")
     item("H hidden  the rest: no wait left, or retired (fleet retire)")
     head("BASIS")
     item("phases n/m   n of m phases done, the rest at the same cost each")
@@ -1215,8 +1267,7 @@ def screen(m, width, rows, g, st, color=False):
         return render(m, width, g, rows=max(1, rows), color=color) if m else []
     full = _render(m, width, g)
     rows_ = items(m)
-    if st["sel"] not in rows_:
-        st["sel"] = rows_[0] if rows_ else None
+    st["sel"], st["auto"] = keep_selected(st["sel"], st.get("auto"), rows_) if rows_ else (None, None)
     body = rows - 3
     top = [full[0], keys_line(width, g, st)]
     if st["legend"]:
@@ -1230,17 +1281,15 @@ def screen(m, width, rows, g, st, color=False):
         lines = top + view + [footer(width, g, st)]
     else:
         lst = full[1:]
-        det = detail_lines(m, st["sel"], width, g) if body >= 8 else []
-        d = min(len(det), max(0, (body - 1) // 2)) if det else 0
-        n = body - d - (1 if d else 0)
+        for _ in range(2):  # the detail's height sets the list's, and the list may move an unpicked selection
+            det = detail_lines(m, st["sel"], width, g) if body >= 8 else []
+            d = min(len(det), max(0, (body - 1) // 2)) if det else 0
+            n = body - d - (1 if d else 0)
+            was = st["sel"]
+            st["top"], st["sel"], st["auto"] = scroll_to(lst, n, st["top"], was, st["auto"])
+            if st["sel"] == was:
+                break
         st["page"] = max(1, n)
-        at = [i for i, ln in enumerate(lst) if getattr(ln, "item", None) == st["sel"]]
-        if at:
-            if at[0] < st["top"]:
-                st["top"] = at[0]
-            if at[-1] >= st["top"] + n:
-                st["top"] = at[-1] - n + 1
-        st["top"] = max(0, min(st["top"], len(lst) - n))
         view = lst[st["top"]:st["top"] + n]
         pos = " %d-%d/%d " % (st["top"] + 1, st["top"] + len(view), len(lst)) if len(lst) > n else " "
         name = " %s " % st["sel"].split(":", 1)[1] if st["sel"] else " "

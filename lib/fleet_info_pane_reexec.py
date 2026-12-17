@@ -109,7 +109,7 @@ def carry_of(st):
     (#856) the simple or dev mode and the tokens screen."""
     if not isinstance(st, dict):
         return None
-    out = {k: st[k] for k in ("view", "sel", "top", "mode", "tokens") if k in st}
+    out = {k: st[k] for k in ("view", "sel", "auto", "top", "mode", "tokens") if k in st}
     try:
         json.dumps(out)
     except (TypeError, ValueError):
@@ -127,7 +127,10 @@ def apply_carry(st, carried):
         st["mode"] = carried["mode"]
     if "tokens" in st and carried.get("tokens") in (None, "7d", "24h"):
         st["tokens"] = carried.get("tokens")
-    for k in ("sel", "top"):
+    if "auto" not in carried and isinstance(carried.get("sel"), dict):
+        # issue #886: an older pane didn't say who picked the row, so the list opens at its top
+        carried = dict(carried, auto=carried["sel"])
+    for k in ("sel", "auto", "top"):
         mine, theirs = st.get(k), carried.get(k)
         if isinstance(mine, dict) and isinstance(theirs, dict):
             for name, value in theirs.items():

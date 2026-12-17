@@ -78,7 +78,7 @@ addlane hr claude worker "$(uid 3)" %903 "$(jq -n --arg g "$gr" '{status:"done",
 addlane hl claude worker "$(uid 4)" "$lvpane" "$(jq -n --arg g "$gl" '{status:"live",goalFile:$g}')"
 marker ho "$go" 10800; marker hy "$gy" 1800
 
-# ---- view 1: a parked wait 2h old pins, a younger one stays under the count line
+# ---- view 1: a parked wait 2h old leads the parked rows with its age, a younger one follows (#713, #886)
 bp=$("$ROOT/bin/fleet" burn-pane --json 2>/dev/null)
 eq "view 1 pins ho (parked, its wait 3h old)" "ho" "$(jq -r '[.pinned[].name] | join(",")' <<< "$bp")"
 eq "the pinned row says parked" "true" "$(jq -r '.pinned[0].parked' <<< "$bp")"
@@ -87,7 +87,8 @@ eq "hy (30m) stays under the count line, alone" "hy" "$(jq -r '[.parked.waits[].
 eq "shown counts the pinned parked lane too" "2" "$(jq -r '.parked.shown' <<< "$bp")"
 eq "count = shown + hidden" "$(jq -r '.parked.count' <<< "$bp")" "$(jq -r '.parked.shown + .parked.hidden' <<< "$bp")"
 txt=$("$ROOT/bin/fleet" burn-pane --width 100 2>/dev/null)
-t "the text pins ho under WAITING ON SOMEONE, marked park" bash -c 'printf "%s\n" "$1" | grep -A1 "WAITING ON SOMEONE" | grep -q "ho .*park .*ROUTE 3h"' _ "$txt"
+t "the text has ho first under the parked count, marked park, with its age" bash -c 'printf "%s\n" "$1" | grep -A1 "still waiting (shown)" | grep -q "ho .*park .*ROUTE 3h"' _ "$txt"
+t "no parked lane is under WAITING ON SOMEONE" bash -c '! printf "%s\n" "$1" | grep -q "WAITING ON SOMEONE"' _ "$txt"
 
 # ---- readonly tick sends nothing
 FLEET_TICK_READONLY=1 "$LC" tick >/dev/null 2>&1

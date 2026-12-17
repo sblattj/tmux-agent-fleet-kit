@@ -2711,12 +2711,14 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
 - Pinned: every LIVE roster lane (not done or archived, not a desk, in the ranking: burn's state is not parked or
   stopped) with a `goal-wait/<name>.json` marker that `goal_details` finds valid and no tabled item; its calls are the open `openCalls` whose id leads a part of the reason. Order: calls on
   DECIDE or AUTH, then ROUTE, then the rest (a PR wait); longest `wait_age_s` first, then name. Every one is listed
-  (#652), under `WAITING ON SOMEONE (N)`. Names over the column are cut in the middle (head, `…`, tail).
+  (#652), under `WAITING ON SOMEONE (N)`, N the live ones. Names over the column are cut in the middle (head, `…`, tail).
 - Dead and tabled (Q731): a lane with no live process (burn's state `parked` or `stopped`) is not ranked and has no
   projection (`rest` null, `kinds.rest` null, `basisLabel` its state); it counts in `parked`. Its valid goal wait goes
   to `parked.waits` (state `stop` or `park`), drawn as one row under the count, until it is 2h old (#713): then it
-  goes to `pinned` instead, with `parked: true`, `state` and `ageSecs` (burn's extra, else the goal-wait marker's `at`,
-  else its oldest open call's `at`), drawn with the state before its reason. `parked.shown` counts both kinds and
+  goes to `pinned` instead, after every live row (#886), with `parked: true`, `state` and `ageSecs` (burn's extra, else
+  the goal-wait marker's `at`, else its oldest open call's `at`). The text draws those rows first under the parked count
+  (state, reason, holder, age), then `parked.waits`, never above an active lane; `rows` folds them before the ranked
+  lanes. The cursor visits rows in the drawn order. `parked.shown` counts both kinds and
   `parked.count` = `shown` + `hidden`. The count line: `N parked lanes (n stopped), W still waiting (shown), H hidden`
   (#710), on two lines (`N parked (n stopped), W shown, H hidden` when narrow) when it does not fit. Tabled items: `table/T*.json` with
   `state` `tabled` and the decisions with status `tabled` (read with `repair=False`), by `owner`; text
