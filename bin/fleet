@@ -652,7 +652,7 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
       [ -z "$lmv" ] || lmargs+=(--env "$lmk=$lmv")
     done
     occ=$(python3 "$ROOT/lib/fleet_local_model.py" merge "$localm" --dir "$dir" --gen "${ocgen:-unknown}" \
-      --text-bytes $(( $(printf '%s' "$lmtext" | wc -c) + $(cat "$ROOT/roles/$role.opencode.json" 2>/dev/null | wc -c) )) \
+      --text-bytes $(( $(printf '%s' "$lmtext" | wc -c) + $(cat "$ROOT/roles/$role.md" 2>/dev/null | wc -c) )) \
       ${lmargs[@]+"${lmargs[@]}"} <<< "$occ") || die "${occ#FAIL }"
   fi
   occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< "$occ") || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"

@@ -163,6 +163,7 @@ class Sources:
             env.get("FLEET_OC_CONFIG_DIR")) if p])
         ups = [] if env.get("OPENCODE_DISABLE_PROJECT_CONFIG") in ("1", "true") else \
             _unique(_ups(os.path.realpath(cwd)) + _ups(cwd))
+        self.project = bool(ups)
         extra = env.get("OPENCODE_CONFIG_DIR")
         dirs = [os.path.join(d, ".opencode") for d in ups + homes] + ([os.path.join(cwd, extra)] if extra else [])
         files = [os.path.join(g, n) for g in self.globals for n in ("config.json",) + NAMES]

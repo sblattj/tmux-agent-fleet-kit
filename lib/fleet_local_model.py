@@ -47,6 +47,7 @@ Env: FLEET_OC_GOAL_PLUGIN_DIR overrides the goal plugin dir (default
 ${XDG_DATA_HOME:-~/.local/share}/opencode-goal-pro-max-complete-plugin, where install/opencode.sh clones it).
 """
 import ipaddress
+import glob
 import json
 import os
 import subprocess
@@ -73,7 +74,7 @@ INFO_TIMEOUT = 3
 # The first request of a lane with a one-line prompt and both plugins, in tokens at 4 bytes each, rounded up: 51,166
 # bytes on OpenCode 1.19.0 and 22,831 on 2.2.5 (issue #892).
 FIRST_REQUEST = {"v1": 13000, "v2": 6000}
-BYTES_PER_TOKEN = 4
+BYTES_PER_TOKEN = 3.5  # the lane's own text and instruction files: prose measures 3.5, tool schemas nearer 4
 
 
 class Refused(Exception):
@@ -342,7 +343,8 @@ def sizes(window):
 
 
 def instruction_files(src, gen):
-    """The AGENTS.md (v1: or CLAUDE.md) files OpenCode puts in the first request."""
+    """The files OpenCode puts in the first request: AGENTS.md (v1: or CLAUDE.md) and what the config lists under
+    `instructions`, where install/opencode.sh puts the fleet rules. A URL in that list is not counted."""
     def first(paths):
         return [p for p in paths if os.path.isfile(p)][:1]
 
@@ -358,23 +360,33 @@ def instruction_files(src, gen):
     for n in names:  # v1 takes the first name found anywhere on the way up
         got = [p for p in (os.path.join(d, n) for d in ups) if os.path.isfile(p)]
         if got:
-            return out + got
-    return out
+            out += got
+            break
+    bases = ups if src.project else src.globals
+    for _, doc in src.docs + src.managed:
+        listed = doc.get("instructions")
+        for s in listed if isinstance(listed, list) else ():
+            if not isinstance(s, str) or s.startswith(("http://", "https://")):
+                continue
+            s = os.path.join(src.home, s[2:]) if s.startswith("~/") else s
+            for p in [s] if os.path.isabs(s) else [os.path.join(b, s) for b in bases]:
+                out += [p] if os.path.isfile(p) else [f for f in glob.glob(p, recursive=True) if os.path.isfile(f)]
+    return list({os.path.realpath(p): p for p in out}.values())
 
 
 def check_first_request(spec, window, limit, src, gen, text_bytes):
     """Refuse a window the first request does not fit in: the lane would compact before it had read its goal."""
     files = sum(os.path.getsize(p) for p in instruction_files(src, gen))
     kit = FIRST_REQUEST.get(gen, max(FIRST_REQUEST.values()))
-    need = kit + (files + text_bytes) // BYTES_PER_TOKEN
+    need = kit + int((files + text_bytes) / BYTES_PER_TOKEN)
     if need < limit:
         return
     raise Refused(
         "FAIL local model %s: a window of %d is too small: the first request is about %d tokens (OpenCode and the kit "
-        "%d, the lane's text %d, AGENTS.md files %d) and this lane compacts at %d, so it would compact before it read "
+        "%d, the lane's text %d, AGENTS.md and instructions files %d) and this lane compacts at %d, so it would compact before it read "
         "its goal. Serve the model with a window of %d or more and set [local_models] window (and context_cap, if "
         "lower), or shorten the text (#892)"
-        % (spec, window, need, kit, text_bytes // BYTES_PER_TOKEN, files // BYTES_PER_TOKEN, limit,
+        % (spec, window, need, kit, int(text_bytes / BYTES_PER_TOKEN), int(files / BYTES_PER_TOKEN), limit,
            (int(need / WINDOW_SHARE) // 1000 + 2) * 1000))
 
 

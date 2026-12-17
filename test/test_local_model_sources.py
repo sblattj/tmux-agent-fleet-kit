@@ -121,9 +121,26 @@ class Sizes(Case):
     def test_agents_md_and_the_lanes_text_count(self):
         self.roles("window = 24000")
         self.merged()
-        self.refused("lane's text 10000", text=40000)
-        self.write("work/AGENTS.md", "x" * 40000)
-        self.refused("AGENTS.md files 10000")
+        self.refused("lane's text 10000", text=35000)
+        self.write("work/AGENTS.md", "x" * 35000)
+        self.refused("AGENTS.md and instructions files 10000")
+
+    def test_files_listed_under_instructions_count(self):
+        """install/opencode.sh lists the fleet rules there, so every installed box has one."""
+        self.roles("window = 24000")
+        self.write("home/rules.md", "x" * 17500)
+        self.write("work/docs/a.md", "x" * 7000)
+        for entry, tokens in (("~/rules.md", 5000), (os.path.join(self.dir, "home/rules.md"), 5000),
+                              (os.path.join(self.dir, "home/*.md"), 5000), ("docs/*.md", 2000)):
+            with self.subTest(entry=entry):
+                self.write("xdg/opencode/opencode.jsonc", {"instructions": [entry, entry, "https://made.up.example/x"]})
+                if tokens == 5000:
+                    self.refused("instructions files 5000")  # listed twice, counted once
+                else:
+                    self.merged()
+                    self.refused("instructions files 2000", text=8000)
+        self.write("xdg/opencode/opencode.jsonc", {"instructions": ["~/missing.md", 7]})
+        self.merged()
 
     def test_a_low_compact_threshold_counts(self):
         self.roles("window = 65536", "[compact.opencode]", "threshold = 12000")
