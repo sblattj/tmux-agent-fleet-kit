@@ -14,6 +14,11 @@
 
 ### Fixed
 
+- Several sends typed on one line in DECIDE work (fixes #896). `send 25 send 26` was refused; now a line made only of
+  `send NUMBER`s, each with its own card on screen, records one approval per number, all or nothing: one number without
+  a card, or with an old one, refuses the whole line and is named. `send 25 26`, `send all` and any other text still
+  approve nothing, each send still does its own reply check, and two drafts for the same chat are pointed out. The info
+  pane's send is unchanged.
 - An approved message no longer goes out over a reply that arrived after the card the human approved (fixes #890). The card reads the chat and says so; `fleet outbox send` reads it again as its last step before it spends the approval. A new message (the human's own typed elsewhere too), an edit, an unsend, or a chat that can't be read stops it: nothing is sent, the approval is used up, DECIDE is told how many came and when, and only a new card and a new `send N` go on. Nothing retries it, also after a crash between the check and the send or with two sends at once. Teams and custom senders read through `replies.APP`, Messages through the Mac's own database (SMS and iMessage with one address count as one chat), Jira through its API; Jira over MCP or a command isn't read unless `replies.jira` is set, and its card says so; email and Slack are still copied and sent by the human. `fleet doctor` names a missing line. New `fleet outbox read-check` and `test/test_outbox_new_reply_stops_send.py`.
 - OUTBOX can't quote an old draft number any more (fixes #891). A number moves when the draft changes, and ends when its card is 2 hours old or its approval is used. New `fleet outbox tell ID` has the kit write OUTBOX's line to DECIDE with the number of that moment; a `peer_send`, `fleet send`, `decision_open`, `decision_revise` or `decision_refresh` from OUTBOX that names a number which isn't current, or another draft's, is refused, and every refusal of an old `send N` now names the current number. An old number still approves nothing, as before. New `test/test_outbox_current_draft_number.py`.
 

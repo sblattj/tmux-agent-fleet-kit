@@ -100,6 +100,9 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
   fleet outbox approve ID --version V --words "<the human's words>" [--decision DID] [--turn TURN_ID] [--from-info-pane]
                                     DECIDE relays the human's exact "send NUMBER" for the displayed version, and
                                     OUTBOX is woken. Exit 4: the draft changed, nothing was recorded, show a new card
+  fleet outbox approve --words "send N send M" --send-card N ID VERSION --send-card M ID VERSION [--decision DID]
+                                    the same for a typed line of only send NUMBERs (#896): one approval per number, each
+                                    for its own card. One that fails refuses the whole line and names the number
   fleet outbox send ID              OUTBOX spends the current approval and runs the enabled snapshot adapter. A draft
                                     staged in a tab (#711) is sent only there, after whosaid read that compose box back
                                     (drafts send --dry-run --tab) as the approved text; else nothing is spent. A
@@ -2134,25 +2137,43 @@ PAYLOAD_FIELDS = ("state", "source", "whosaidCollision", "orphan", "app", "chat"
 
 @contextmanager
 def checked_payload(mid, cfg, verb):
-    with Locked():
-        ledger = load_ledger()
-        before = get(ledger, mid)
-        if verb != "show" and before.get("merge"):
-            check(before, verb)
-        read_send_approvals(mid)
-        if verb in ("send", "hand-sent") and before["state"] == UNCLEAR:
-            raise Fail("%s: a previous attempt is spent; reconcile delivery before any further send" % verb)
-    payload = send_payload(before, cfg, verb)
-    if verb == "preview":
-        binding, text, files, fingerprint = payload
-        payload = binding, mask_preview(text), files, fingerprint
-    with Locked():
-        ledger = load_ledger()
-        current = get(ledger, mid)
-        if any(before.get(field) != current.get(field) for field in PAYLOAD_FIELDS):
-            raise (Changed if verb == "approve" else Fail)(
-                "%s: draft changed while reading it; show a fresh preview in DECIDE" % verb)
+    with checked_payloads([mid], cfg, verb) as (ledger, [(current, payload)]):
         yield ledger, current, payload
+
+
+@contextmanager
+def checked_payloads(mids, cfg, verb, blame=lambda mid: contextlib.nullcontext()):
+    """(ledger, [(draft, payload)]), every draft checked again and held under one lock. blame(id) wraps the checks of one
+    draft, so a refusal can say which it is about (issue #896)."""
+    befores, payloads, currents = [], [], []
+    with Locked():
+        ledger = load_ledger()
+        for mid in mids:
+            with blame(mid):
+                before = get(ledger, mid)
+                if verb != "show" and before.get("merge"):
+                    check(before, verb)
+                read_send_approvals(mid)
+                if verb in ("send", "hand-sent") and before["state"] == UNCLEAR:
+                    raise Fail("%s: a previous attempt is spent; reconcile delivery before any further send" % verb)
+            befores.append(before)
+    for mid, before in zip(mids, befores):
+        with blame(mid):
+            payload = send_payload(before, cfg, verb)
+        if verb == "preview":
+            binding, text, files, fingerprint = payload
+            payload = binding, mask_preview(text), files, fingerprint
+        payloads.append(payload)
+    with Locked():
+        ledger = load_ledger()
+        for mid, before in zip(mids, befores):
+            with blame(mid):
+                current = get(ledger, mid)
+                if any(before.get(field) != current.get(field) for field in PAYLOAD_FIELDS):
+                    raise (Changed if verb == "approve" else Fail)(
+                        "%s: draft changed while reading it; show a fresh preview in DECIDE" % verb)
+            currents.append(current)
+        yield ledger, list(zip(currents, payloads))
 
 
 def fresh(at):
@@ -2477,6 +2498,33 @@ def record_approval(row):
         raise Fail("could not durably write %s; reconcile delivery before sending" % APPROVALS)
 
 
+def record_approvals(rows):
+    """Issue #896: the approvals of one typed line, all or none, also after a crash: the old lines are copied as they are
+    and the file is replaced whole. The caller holds the lock, like every writer of this file."""
+    if len(rows) < 2:
+        for row in rows:
+            record_approval(row)
+        return
+    try:
+        try:
+            with open(APPROVALS, "rb") as f:
+                old = f.read()
+        except FileNotFoundError:
+            old = b""
+        if old and not old.endswith(b"\n"):
+            old += b"!\n"  # as in record_approval
+        with tempfile.NamedTemporaryFile(dir=ODIR, prefix=".approval-line-", delete=False) as tmp:
+            try:
+                tmp.write(old + b"".join(map(approval_record, rows)))
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                os.replace(tmp.name, APPROVALS)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+    except OSError:
+        raise Fail("could not durably write %s; reconcile delivery before sending" % APPROVALS)
+
+
 def cmd_repair_approvals(a):
     with Locked():
         rows, damaged = approval_history()
@@ -2542,57 +2590,125 @@ def verify_typed_turn(turn_id, words, shown, approvals, required, frontend=None)
 
 
 def cmd_approve(a):
+    if a.send_card:
+        return approve_line(a, a.send_card)
+    if not a.id:
+        raise Fail("approve: name the draft, or give one --send-card NUMBER ID VERSION for each send NUMBER typed")
     pane = pane_check(a, "approve", a.words) if getattr(a, "from_info_pane", False) else None
     if not pane:
         require_sender("approve")
     cfg = load_config()
     desk.require_shown(a.id, a.version)
     with checked_payload(a.id, cfg, "approve") as (_, m, (binding, _, _, fingerprint)):
-        shown = m.get("sendPreview") or {}
-        approvals = read_send_approvals(a.id)
-        # an approval a proven non-delivery handed on to its successor (living.not_sent) is that successor now
-        handed = set(living.successors(approvals))
-        earlier = [r for r in approvals if r.get("id") == a.id and r.get("version") == a.version
-                   and r["approval"] not in handed]
-        if ("maskedCount" not in shown or shown["version"] != a.version
-                or not fresh((earlier[-1] if earlier else shown).get("at"))):
-            raise Changed("approve: %s; show the current preview in DECIDE first" % numbers.say(a.id, m, numbers.approvals(os.path.dirname(ODIR))))
-        if type(shown.get("number")) is not int:
-            raise Fail("approve: the card number of %s is damaged, so nothing was approved" % a.id)
-        desk.require_way(cfg, binding["app"], m, shown, "approve")
-        if shown["fingerprint"] != fingerprint:
-            raise Changed("approve: draft changed; show a fresh preview in DECIDE")
-        words = "send %d" % shown["number"]
-        if a.words != words:
-            raise Fail("approve: expected %s from the human in DECIDE; %s" % (words, numbers.say(a.id, m, numbers.approvals(os.path.dirname(ODIR)))))
-        needs_turn = cfg["send"]["require_typed_turn"]
-        if any(r["used"] or r.get("voided") or (needs_turn and not r.get("turn")) for r in earlier):
-            raise Fail("approve: this version already has an approval that can't be used again")
-        base, checked = shown.get("replies"), replies.source(living.for_app(cfg, binding["app"]), binding["app"])[0]
-        if checked is not None and not replies.usable(base):  # issue #890: nothing to compare the chat with before the send
-            raise Fail("approve: the chat wasn't read when card %d was shown, so a reply can't be ruled out; show a new "
-                       "card in DECIDE (it says why the chat can't be read)" % shown["number"])
-        if earlier:
-            row = earlier[-1]
-        else:
-            verify_typed_turn(a.turn, words, shown, approvals, needs_turn or bool(pane), ips.FRONTEND if pane else None)
-            aid = "ap-" + uuid.uuid4().hex
-            decision = (a.decision or "").strip() or aid
-            row = {"approval": aid, **binding, "number": shown["number"], "version": a.version,
-                   "fingerprint": fingerprint, "words": words, "by": "human", "decision_id": decision,
-                   "at": iso(), "used": False, "maskedCount": shown["maskedCount"]}
-            if checked is not None:
-                row["replies"] = base
-            if a.turn:
-                row["turn"] = a.turn
-            if pane:
-                row["frontend"] = ips.FRONTEND
+        row, new = approval_row(a, m, binding, fingerprint, cfg, pane)
+        if new:
             record_approval(row)
-            log("approve", m, approval=aid, words=words, approvedBy=row["by"])
-    withdraw_ask(a.id, "send %d" % shown["number"])
-    print("OK %s %s for %s: %s" % ("already approved," if earlier else "approval", row["approval"], a.id, words))
-    desk.tell_outbox(row)
+            log("approve", m, approval=row["approval"], words=row["words"], approvedBy=row["by"])
+    approval_done(row, new)
     return 0
+
+
+def approve_line(a, cards):
+    """Issue #896: one typed line of only `send N send M`, with the card shown for each N. Every draft passes the checks
+    of a single approve, all under one lock, then every approval is recorded at once or none is."""
+    if a.id or a.version or a.from_info_pane:
+        raise Fail("approve: --send-card names the drafts and versions; leave out ID, --version and --from-info-pane")
+    require_sender("approve")
+    if any(not re.fullmatch(r"[1-9][0-9]*", number) for number, _, _ in cards):
+        raise Fail("approve: --send-card takes NUMBER ID VERSION of a displayed card; nothing was approved")
+    if len({number for number, _, _ in cards}) < len(cards) or len({mid for _, mid, _ in cards}) < len(cards):
+        raise Fail("approve: each number and each draft counts once; nothing was approved")
+    line = " ".join("send " + number for number, _, _ in cards)
+    if a.words != line:
+        raise Fail("approve: the cards given need the words '%s'; nothing was approved" % line)
+    cfg = load_config()
+    if len(cards) > 1 and (a.turn or cfg["send"]["require_typed_turn"]):
+        raise Fail("approve: a recorded typed turn counts for one send, so type each send NUMBER by itself; nothing was "
+                   "approved")
+    typed = {mid: number for number, mid, _ in cards}
+
+    @contextmanager
+    def blame(mid):
+        try:
+            yield
+        except Fail as e:
+            raise type(e)("send %s (%s): %s. Nothing on the line was approved" % (typed[mid], mid, e))
+
+    for _, mid, version in cards:
+        with blame(mid):
+            desk.require_shown(mid, version)
+    done = []
+    with checked_payloads([mid for _, mid, _ in cards], cfg, "approve", blame) as (_, drafts):
+        for (number, mid, version), (m, (binding, _, _, fingerprint)) in zip(cards, drafts):
+            one = argparse.Namespace(id=mid, version=version, words="send " + number, decision=a.decision, turn=a.turn)
+            with blame(mid):
+                row, new = approval_row(one, m, binding, fingerprint, cfg, None)
+            if new and len(cards) > 1:
+                row["typedLine"] = line
+            done.append((m, row, new))
+        record_approvals([row for _, row, new in done if new])
+        for m, row, new in done:
+            if new:
+                log("approve", m, approval=row["approval"], words=row["words"], approvedBy=row["by"],
+                    typedLine=row.get("typedLine"))
+    chats = {}
+    for _, row, new in done:
+        approval_done(row, new)
+        first = chats.setdefault((row["app"], row.get("threadId") or row["chat"]), row)
+        if first is not row and "replies" in row:  # issue #890: the first one to land is a new message in that chat
+            print("NOTE send %d goes to the same chat as send %d: once one of them is sent, the chat has a new message, "
+                  "so the other stops and needs a new card" % (row["number"], first["number"]))
+    return 0
+
+
+def approval_row(a, m, binding, fingerprint, cfg, pane):
+    """(the approval of the card shown for this draft, whether it is new), after every check. The caller holds the lock
+    and records it."""
+    shown = m.get("sendPreview") or {}
+    approvals = read_send_approvals(a.id)
+    # an approval a proven non-delivery handed on to its successor (living.not_sent) is that successor now
+    handed = set(living.successors(approvals))
+    earlier = [r for r in approvals if r.get("id") == a.id and r.get("version") == a.version
+               and r["approval"] not in handed]
+    if ("maskedCount" not in shown or shown["version"] != a.version
+            or not fresh((earlier[-1] if earlier else shown).get("at"))):
+        raise Changed("approve: %s; show the current preview in DECIDE first" % numbers.say(a.id, m, numbers.approvals(os.path.dirname(ODIR))))
+    if type(shown.get("number")) is not int:
+        raise Fail("approve: the card number of %s is damaged, so nothing was approved" % a.id)
+    desk.require_way(cfg, binding["app"], m, shown, "approve")
+    if shown["fingerprint"] != fingerprint:
+        raise Changed("approve: draft changed; show a fresh preview in DECIDE")
+    words = "send %d" % shown["number"]
+    if a.words != words:
+        raise Fail("approve: expected %s from the human in DECIDE; %s" % (words, numbers.say(a.id, m, numbers.approvals(os.path.dirname(ODIR)))))
+    needs_turn = cfg["send"]["require_typed_turn"]
+    if any(r["used"] or r.get("voided") or (needs_turn and not r.get("turn")) for r in earlier):
+        raise Fail("approve: this version already has an approval that can't be used again")
+    base, checked = shown.get("replies"), replies.source(living.for_app(cfg, binding["app"]), binding["app"])[0]
+    if checked is not None and not replies.usable(base):  # issue #890: nothing to compare the chat with before the send
+        raise Fail("approve: the chat wasn't read when card %d was shown, so a reply can't be ruled out; show a new "
+                   "card in DECIDE (it says why the chat can't be read)" % shown["number"])
+    if earlier:
+        return earlier[-1], False
+    verify_typed_turn(a.turn, words, shown, approvals, needs_turn or bool(pane), ips.FRONTEND if pane else None)
+    aid = "ap-" + uuid.uuid4().hex
+    decision = (a.decision or "").strip() or aid
+    row = {"approval": aid, **binding, "number": shown["number"], "version": a.version,
+           "fingerprint": fingerprint, "words": words, "by": "human", "decision_id": decision,
+           "at": iso(), "used": False, "maskedCount": shown["maskedCount"]}
+    if checked is not None:
+        row["replies"] = base
+    if a.turn:
+        row["turn"] = a.turn
+    if pane:
+        row["frontend"] = ips.FRONTEND
+    return row, True
+
+
+def approval_done(row, new):
+    withdraw_ask(row["id"], "send %d" % row["number"])
+    print("OK %s %s for %s: %s" % ("approval" if new else "already approved,", row["approval"], row["id"], row["words"]))
+    desk.tell_outbox(row)
 
 
 def withdraw_ask(mid, words):
@@ -2689,7 +2805,8 @@ def prepare_snapshot(stack, ap, text, files):
             path.write_bytes(data)
             attachments.append({**ap["attachments"][index], "path": str(path)})
         receipt = snapshot / "approval.json"
-        kept = {k: v for k, v in ap.items() if k != "replies"}  # the read behind the card (#890) is no sender's business
+        # the read behind the card (#890) and the rest of a typed line (#896) are no sender's business
+        kept = {k: v for k, v in ap.items() if k not in ("replies", "typedLine")}
         receipt.write_text(json.dumps({**kept, "body_file": str(body), "attachments": attachments}))
     except (OSError, UnicodeError):
         shutil.rmtree(snapshot, ignore_errors=True)
@@ -3430,9 +3547,11 @@ def main(argv=None):
     x.add_argument("--card", action="store_true", help="print the draft as plain text for the human")
     x.add_argument("--from-info-pane", action="store_true", help="run by the info pane's view 3 (#683)")
     x = sp.add_parser("approve")
-    x.add_argument("id")
+    x.add_argument("id", nargs="?")
     x.add_argument("--words", required=True)
     x.add_argument("--version")
+    x.add_argument("--send-card", nargs=3, action="append", metavar=("NUMBER", "ID", "VERSION"),
+                   help="in place of ID and --version: one for each send NUMBER of a line of only those, all or nothing (#896)")
     x.add_argument("--decision", help="optional local decision reference")
     x.add_argument("--turn", help="reference to a recorded human DECIDE turn")
     x.add_argument("--from-info-pane", action="store_true",

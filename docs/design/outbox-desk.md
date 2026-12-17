@@ -65,6 +65,12 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    `fleet outbox approve ID --version VERSION --words 'send NUMBER'`. Exit 4 means the draft, or whether it is sent or
    copied, changed since the card: nothing is recorded and a new card is needed. Approving the same version again
    before it is sent records nothing new and wakes OUTBOX again. A draft that is copied by hand can't be approved.
+   One line of only `send 3 send 4` (#896) names each draft too: the same command takes `--send-card NUMBER ID VERSION`
+   once per number in place of ID and `--version`, checks every draft under one lock, and records one approval per draft
+   or none at all. Each approval keeps its own words (`send 3`), card and reply check, and the line it came from as
+   `typedLine`. `send 3 4`, `send all` and any other word on the line approve nothing. Two drafts for the same chat get
+   a `NOTE`: the first one to land is a new message there, so the reply check stops the other until it has a new card.
+   With `send.require_typed_turn` a turn counts for one send, so each `send NUMBER` is typed by itself.
    `--turn TURN_ID` is optional unless `send.require_typed_turn` is true. The turn reference points to a
    record in `$FLEET_STATE/outbox/decide-turns.jsonl` containing `id`, `at` (UTC ISO 8601), exact `text` and
    `human: true`. It must be from the displayed preview onward and is single-use. When `send.require_typed_turn` is true, approvals require a valid journal and matching record. Nothing in the kit writes that journal, so leave the setting false unless a program of your own records each turn the human types in DECIDE and DECIDE passes its `id` with `--turn`.
