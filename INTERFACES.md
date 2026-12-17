@@ -2670,7 +2670,10 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   lanes: {NAME: {workspace, model, subagents, queue, confirm, context, tokens, sandbox, tasks, artifacts, vim}}}` over
   the roster without done, archived and desk rows; a lane piece switched off is left out. Tokens only.
 - Switches: `info_pieces_off` (roles.toml top level, a list of ids from `fleet_info_pieces.ALL`), overridden by
-  `$FLEET_INFO_PIECES_OFF` (comma list). `$FLEET_INFO_ACH` names the `ach` binary for `quota` (empty: off).
+  `$FLEET_INFO_PIECES_OFF` (comma list). `info_lane_order` (top level, #898): `waiting-first` (default) or
+  `working-first`, read at each build into `m["laneOrder"]` (`fleet_info_pieces.lane_order`); `working-first` makes
+  `LanesView.list_lines` draw the ranked rows, then WAITING ON SOMEONE, then the parked rows, and the cursor follows.
+  A bad value is a bad key and the default applies. View 1 only: not in `--json`. `$FLEET_INFO_ACH` names the `ach` binary for `quota` (empty: off).
 - `deska_info_pane` and `deska_burn_pane` are one setting: either key sets both, `deska_info_pane` wins. deskA's default
   command is `fleet info-pane --watch 30` (`FLEET_BURN_PANE_COMMAND` still replaces it).
 - Simple mode (#856, `lib/fleet_info_glance.py`): `UI.new_state()` sets `st["mode"]` to `simple` when frame piece

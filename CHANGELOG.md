@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- roles.toml `info_lane_order` picks which lanes lead the info pane's view 1 (fixes #898): `waiting-first`, the default and the order as it was, or `working-first`, which lists the working lanes above WAITING ON SOMEONE. Parked lanes stay below both. A bad value is named by `fleet roles check` and the default applies.
+
 ### Fixed
 
 - The info pane's WAITING ON YOU shows only what waits on you (fixes #887). It listed every lane in GOAL WAIT with an open call in its goal file, so an answered call, a hold on ROUTE, a wait on a peer or a lane's own `Q1` all looked like yours.

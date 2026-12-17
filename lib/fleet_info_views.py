@@ -949,7 +949,8 @@ class LanesView(BurnView):
     """Pieces pinned, lanerow, doing, parked (the list) and goal, waits, burn plus the session pieces (the selected
     lane's detail). Issue #689: a lane that waits on someone shows once, under WAITING ON SOMEONE (its burn figures
     are in its detail), not again in the ranked rows; s switches the ranked rows' order (SORTS), and the view bar
-    names it. The sort lives on the view, so a rebuilt model keeps it."""
+    names it. The sort lives on the view, so a rebuilt model keeps it. Issue #898: roles.toml info_lane_order
+    (m["laneOrder"]) working-first puts WAITING ON SOMEONE below the ranked rows, still above the parked ones."""
     name = "lanes"
     keyhint = "1-5 views  j/k select  enter attach  s sort  ? keys  q quit"
 
@@ -977,6 +978,9 @@ class LanesView(BurnView):
             return [Row("  lanes: ? (not read yet)")]
         on = m.get("on", pieces.ALL)
         lanes, _, _ = sections(self.shown(m), width, self.g)
+        if m.get("laneOrder") == "working-first":
+            part = {"wait-head": 1, "wait-row": 1, "wait-more": 1, "park": 2, "park-old": 2, "park-wait": 2}
+            lanes = sorted(lanes, key=lambda ln: part.get(getattr(ln, "kind", ""), 0))  # stable: each part keeps its order
         out = [ln for ln in lanes if LANE_KIND.get(getattr(ln, "kind", ""), "lanerow") in on]
         return out or [Row("  no lanes (or lane rows switched off: info_pieces_off)")]
 
@@ -1429,6 +1433,7 @@ def info(m, now):
     calls, the fleet-wide status line pieces, the desks' inbox and park facts. A piece switched off is not read."""
     on = pieces.enabled()
     m["on"] = on
+    m["laneOrder"] = pieces.lane_order()
     m["outbox"] = outbox_rows(now) if {"outboxrows", "outboxdetail"} & set(on) else []
     m["callsView"], m["callsError"] = calls_model() if {"callrows", "calldetail", "header2"} & set(on) else (
         None, "switched off")

@@ -153,6 +153,114 @@ class LaneOrder(tb.Base):
         self.m["on"] = [p for p in self.m["on"] if p != "pinned"]
         self.assertEqual(set(self.names(self.frame())), set(ACTIVE[1:]) | set(PARKED))
 
+    # ---- roles.toml info_lane_order (issue #898)
+
+    def order(self, line):
+        """Write LINE as the fixture's roles.toml (None: no file) and read the model again, as the next tick does."""
+        path = os.path.join(self.dir, "roles.toml")
+        self.assertEqual(os.environ["FLEET_ROLES_FILE"], path)  # never this machine's own file
+        if line is None:
+            if os.path.exists(path):
+                os.remove(path)
+        else:
+            self.put(path, line + "\n")
+        import fleet_roles
+        fleet_roles._WARNED[:] = [1]  # the reader's one WARN is not what these look at
+        self.addCleanup(fleet_roles._WARNED.clear)
+        self.rebuild()
+        self.st = self.ui.new_state()
+        self.dev()
+
+    def marks(self, lines):
+        """The first line of the waiting heading, the ranked rows' heading and the parked count."""
+        return [next(i for i, ln in enumerate(lines) if ln.startswith(t))
+                for t in ("WAITING ON SOMEONE (1)", "lane  ", "4 parked")]
+
+    def test_waiting_first_is_the_default_and_a_value(self):
+        self.order(None)
+        absent = {w: self.frame(width=w) for w in (100, 48)}
+        self.order('info_lane_order = "waiting-first"')
+        for width in (100, 48):
+            lines = self.frame(width=width)
+            self.assertEqual(lines, absent[width], "width %d" % width)
+            self.assertEqual(self.names(lines)[:4], ["demo-asks", "demo-busy", "demo-calm", "demo-idle"])
+            waiting, ranked, parked = self.marks(lines)
+            self.assertTrue(waiting < ranked < parked, lines)
+
+    def test_working_first_lists_the_ranked_lanes_above_the_waiting_ones(self):
+        self.order(None)
+        default = {w: self.frame(width=w) for w in (100, 48)}
+        self.order('info_lane_order = "working-first"')
+        for width in (100, 48):
+            lines = self.frame(width=width)
+            self.assertEqual(self.names(lines), ["demo-busy", "demo-calm", "demo-idle", "demo-asks", "zz-pr-80h",
+                                                 "zz-hold-331h", "zz-hold-12h", "aa-young-1h"], "width %d" % width)
+            waiting, ranked, parked = self.marks(lines)
+            self.assertTrue(ranked < waiting < parked, lines)
+            lists = [sorted(ln.replace("\x1b[7m", "").replace("\x1b[0m", "").rstrip()
+                            for ln in self.V.LanesView(self.bp.ASCII).list_lines(m, width, None))
+                     for m in (self.m, dict(self.m, laneOrder="waiting-first"))]
+            self.assertEqual(lists[0], lists[1])  # the same rows, only moved
+            self.assertEqual(len(lines), len(default[width]))
+
+    def test_working_first_opens_on_the_top_lane_and_enter_follows_the_rows(self):
+        self.order('info_lane_order = "working-first"')
+        lines = self.frame(rows=18)
+        self.assertEqual((self.selected(lines), self.st["top"]["lanes"]), ("demo-busy", 0))
+        self.assertTrue(any(ln.startswith("lane  ") for ln in lines))  # the heading too
+        seen = []
+        for _ in range(8):
+            seen.append(self.selected(self.frame(rows=18)))
+            self.ui.apply("enter", self.st, self.m)
+            self.assertEqual(self.ran[-1], ["attach", seen[-1]])
+            self.ui.apply("j", self.st, self.m)
+        self.assertEqual(seen, self.names(self.frame(rows=80)))
+
+    def test_working_first_keeps_parked_below_in_both_sorts(self):
+        self.order('info_lane_order = "working-first"')
+        self.ui.apply("s", self.st, self.m)
+        got = self.names(self.frame())
+        self.assertEqual((set(got[:3]), got[3], set(got[4:])), (set(ACTIVE[1:]), "demo-asks", set(PARKED)))
+
+    def test_a_bad_info_lane_order_is_a_bad_key_and_the_default_applies(self):
+        import contextlib
+        import io
+        import fleet_roles
+        self.order(None)
+        absent = {w: self.frame(width=w) for w in (100, 48)}
+        for bad in ('"busy-first"', "true", '["working-first"]', '""'):
+            self.order("info_lane_order = %s" % bad)
+            for width in (100, 48):
+                self.assertEqual(self.frame(width=width), absent[width], (bad, width))
+            fleet_roles._WARNED.clear()
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                named = fleet_roles.load()[2]
+            self.assertIn("info_lane_order", named or "", bad)
+            self.assertRegex(err.getvalue(), r"WARN 1 bad key ignored.*info_lane_order.*waiting-first or working-first")
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                self.assertNotEqual(fleet_roles.main(["check"]), 0, bad)
+            self.assertIn("info_lane_order", said.getvalue())
+
+    def json_text(self):
+        """What --json prints of the pane's data, with the parked ages (real clock) held still."""
+        m = self.bp.build(NOW)
+        for p in m["pinned"] + m["parked"]["waits"]:
+            p["ageSecs"] = None if p["ageSecs"] is None else p["ageSecs"] // 600
+        return json.dumps(m)
+
+    def test_info_lane_order_moves_only_view_1(self):
+        def others():
+            st = self.ui.new_state()
+            return (self.ui.screen(self.m, 100, 60, self.bp.ASCII, st), self.bp.render(self.m, 100, self.bp.ASCII),
+                    self.bp.items(self.m), self.json_text())
+        self.order(None)
+        before = others()
+        self.order('info_lane_order = "working-first"')
+        self.assertEqual(others(), before)
+        self.assertEqual(self.m["laneOrder"], "working-first")  # the pane's own model has it, --json does not
+        self.assertNotIn("laneOrder", json.loads(before[3]))
+
     # ---- the selection and the scroll
 
     def test_an_untouched_selection_stays_on_the_top_row(self):

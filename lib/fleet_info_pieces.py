@@ -114,6 +114,15 @@ def enabled(settings=None):
     return [p for p in ALL if p not in off]
 
 
+def lane_order(settings=None):
+    """Issue #898: which lanes lead view 1, roles.toml info_lane_order: waiting-first (the default) or working-first."""
+    try:
+        import fleet_roles
+        return fleet_roles.resolve("info_lane_order", settings=settings)[0]
+    except Exception:  # an unreadable roles.toml keeps the default; fleet roles check names the line
+        return "waiting-first"
+
+
 def frame_on(piece, on=None):
     return piece in (enabled() if on is None else on)
 
