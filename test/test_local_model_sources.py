@@ -95,7 +95,7 @@ class Sizes(Case):
                 with self.subTest(window=window, gen=gen):
                     self.roles("window = %d" % window)
                     occ = self.merged({"compaction": {"auto": True, "reserved": 50000}}, gen=gen)
-                    limit = occ["provider"]["fleet-local"]["models"]["local-a"]["limit"]
+                    limit = occ["providers" if gen == "v2" else "provider"]["fleet-local"]["models"]["local-a"]["limit"]
                     self.assertEqual(limit, {"context": window, "output": output})
                     self.assertEqual(occ["compaction"]["reserved"], reserved)
                     self.assertIs(occ["compaction"]["auto"], True)
@@ -405,7 +405,8 @@ class LaneEnv(Case):
 
     def test_a_path_that_a_link_would_break(self):
         g = self.dir + "/xdg/opencode/"
-        for text in ('{"username": "{file:../x}"}', '{"username": "{file:./a/../../x}"}', '{"plugin": ["../x.js"]}'):
+        for text in ('{"username": "{file:../x}"}', '{"username": "{file:./a/../../x}"}', '{"plugin": ["../x.js"]}',
+                     '{"plugins": ["./a/../../x"]}', '{"plugins": ["..\\/x"]}'):
             with self.subTest(text=text):
                 self.write("xdg/opencode/opencode.json", text)
                 self.assertEqual(self.exports()["OPENCODE_CONFIG"], g + "opencode.json")
@@ -415,7 +416,7 @@ class LaneEnv(Case):
                 self.merged(gen="v1")
                 self.assertEqual(self.run_env().returncode, 3)
                 os.remove(g + "opencode.jsonc")
-        self.write("xdg/opencode/opencode.json", '{"username": "{file:~/../x} {file:/a/../x} {file:x}"}')
+        self.write("xdg/opencode/opencode.json", '{"username": "{file:~/../x} {file:/a/../x} {file:x}", "plugins": ["./a/../x", "./y"]}')
         self.assertNotIn("OPENCODE_CONFIG", self.exports())
 
     def test_the_provider_name(self):
@@ -435,20 +436,31 @@ class LaneEnv(Case):
         self.assertRegex(one, "^fleet-local-[0-9a-f]{16}/local-a$")
         self.assertNotEqual(one, dry)
         self.assertEqual([name("v2", "--dry", "1")[1], name("unknown")[1]], [one, one])
-        self.assertEqual(os.listdir(self.dir + "/state"), ["local-provider-name"])
-        self.write("state/local-provider-name", "cloudish\n")
-        rc, out = name()
-        self.assertEqual(rc, 3)
-        self.assertIn("does not hold a provider name", out)
+        self.assertEqual(os.listdir(self.dir + "/state"), ["local-provider.json"])
+        path = self.dir + "/state/local-provider.json"
+        with open(path) as f:  # never the bare name: {file:...} would put it in a config
+            self.assertEqual(json.loads(f.read()), {"provider": one.partition("/")[0]})
+        for bad in (b"", b"cloudish", b'{"provider": "cloudish"}', b'["x"]', b"\xff\xfe\x00"):
+            with self.subTest(bad=bad):
+                with open(path, "wb") as f:
+                    f.write(bad)
+                rc, out = name()
+                self.assertEqual(rc, 3)
+                self.assertIn("does not hold a provider name", out)
 
     def test_the_lane_uses_the_name_everywhere(self):
         p = "fleet-local-0123456789abcdef"
         self.write("xdg/opencode/opencode.json", {"agent": {"a": {"model": PIN}}})
         occ = self.merged(gen="v2", provider=p)
         self.assertEqual((occ["enabled_providers"], occ["model"], occ["agent"]["a"]["model"]), ([p], p + "/local-a", p + "/local-a"))
-        own = occ["provider"][p]
+        self.assertNotIn("provider", occ)
+        own = occ["providers"][p]  # the model repeats what any file may set on it, and drops the variants of other files
+        model = own["models"]["local-a"]
+        self.assertEqual((model["package"], model["settings"]["baseURL"]), (own["package"], own["settings"]["baseURL"]))
+        self.assertEqual((model["modelID"], model["capabilities"]), ("local-a", {"reasoning": {"supported": False}}))
+        own = self.merged(gen="v1")["provider"]["fleet-local"]
         self.assertEqual(own["models"]["local-a"]["provider"], {"npm": own["npm"], "api": own["options"]["baseURL"]})
-        self.assertNotIn("provider", self.merged(gen="v1")["provider"]["fleet-local"]["models"]["local-a"])
+        self.assertEqual(own["models"]["local-a"]["id"], "local-a")
         self.exports(provider=p)
         with open(self.lane("opencode.json")) as f:
             self.assertEqual([r["resource"] for r in json.load(f)["policies"] if r["resource"].startswith("fleet-")], [p, p])

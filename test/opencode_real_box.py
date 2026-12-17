@@ -140,7 +140,7 @@ class Refused(Exception):
 
 class Box:
     """One isolated user of one OpenCode binary. files: {path under the box: text or object}; $STUB in a text becomes the
-    stub's URL and $BOX the box's dir."""
+    stub's URL, $BOX the box's dir and $LANE the lane's provider (known once lane_env ran)."""
 
     def __init__(self, binary, kit, files=None, roles=()):
         self.bin, self.kit = binary, kit
@@ -177,7 +177,7 @@ class Box:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         text = what if isinstance(what, str) else json.dumps(what)
         with open(path, "w") as f:
-            f.write(text.replace("$STUB", self.stub.url).replace("$BOX", self.dir))
+            f.write(text.replace("$STUB", self.stub.url).replace("$BOX", self.dir).replace("$LANE", self.provider))
 
     def lane_env(self, spec="local", base=None, provider=None, **more):
         """The OPENCODE_* variables of a local lane: bin/fleet's base config put through the kit's two merges. Raises

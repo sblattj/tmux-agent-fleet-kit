@@ -72,7 +72,7 @@ import fleet_opencode_sources  # noqa: E402
 
 PROVIDER = "fleet-local"
 PACKAGE = "@ai-sdk/openai-compatible"
-NAME_FILE = "local-provider-name"
+NAME_FILE = "local-provider.json"
 GOAL_PLUGIN = "opencode-goal-pro-max-complete-plugin"
 AUTO_PER_GIB = 1000
 AUTO_FLOOR = 16000
@@ -304,16 +304,20 @@ def state_dir(env):
 def provider_name(gen, dry=False, env=None):
     """The provider a local lane runs on. v2's rules allow a provider by name and can't see its address, and any config
     file may give a provider of that name, or one of its models, an address of its own. So there the name is random:
-    made once per box, kept in $FLEET_STATE so a reopened session still finds it. v1 has no such hole (the lane's
-    address beats the file's) and keeps the plain name. A dry run saves nothing."""
+    made once per box, kept in $FLEET_STATE so a reopened session still finds it. The file holds JSON, never the bare
+    name: a config can put a whole file in place of a name ({file:...}), and this one then isn't it. v1 has no such hole
+    (the lane's address beats the file's) and keeps the plain name. A dry run saves nothing."""
     if gen == "v1":
         return PROVIDER
     path = os.path.join(state_dir(os.environ if env is None else env), NAME_FILE)
 
     def saved():
-        with open(path) as f:
-            name = f.read().strip()
-        if not re.fullmatch(PROVIDER + "-[0-9a-f]{16}", name):
+        with open(path, errors="replace") as f:
+            try:
+                name = fleet_opencode_sources.obj(json.load(f)).get("provider")
+            except ValueError:
+                name = None
+        if not re.fullmatch(PROVIDER + "-[0-9a-f]{16}", str(name)):
             raise Refused("FAIL local model: %s does not hold a provider name; delete it and launch again (#899)" % path)
         return name
 
@@ -326,7 +330,7 @@ def provider_name(gen, dry=False, env=None):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".%s." % NAME_FILE)
         with os.fdopen(fd, "w") as f:
-            f.write(name + "\n")
+            json.dump({"provider": name}, f)
         try:
             os.link(tmp, path)  # never replaces the name a launch at the same moment made
         except FileExistsError:
@@ -352,12 +356,14 @@ def config_files(src):
 
 
 def looks_up(path):
-    """OpenCode reads {file:../x} and "../plugin.js" from the dir it finds the config in, which a link changes."""
+    """OpenCode reads {file:../x} and "./sub/../../plugin" from the dir it finds the config in, which a link changes."""
     try:
         with open(path, errors="replace") as f:
-            return bool(re.search(r'\{file:(?![/~])[^}]*\.\.|"(?:\./)*\.\./', f.read()))
+            text = f.read().replace("\\/", "/")  # JSON may write a slash as \/
     except OSError:
         return False  # check_sources names a file that can't be read
+    paths = re.findall(r'\{file:([^}]*)\}', text) + re.findall(r'"(\.[^"\n]*)"', text)
+    return any(os.path.normpath(p.strip()).split("/")[0] == ".." for p in paths)
 
 
 def no_room(src):
@@ -596,17 +602,21 @@ def merge(occ, spec, t=None, gen="", cwd=None, env=None, text_bytes=0, provider=
         check_first_request(spec, window, compacts_at, src, gen, text_bytes)
         occ["compaction"] = dict(fleet_opencode_sources.obj(occ.get("compaction")), reserved=size["reserved"],
                                  preserve_recent_tokens=size["keep"])
-    providers = occ.get("provider") if isinstance(occ.get("provider"), dict) else {}
+    # issue #899: this entry loads last. The model names its id, package and address itself, since any file may give it
+    # others and they beat the provider's. v2 also has variants, each with an address of its own: setting `reasoning`
+    # drops those of other files, and only v2's own format has that field.
     model = {"name": name, "limit": {"context": window, "output": size["output"]}}
-    if gen != "v1":  # v2 takes a model's own address over its provider's; this entry loads last
+    options = {"baseURL": t["endpoint"], "apiKey": "{env:%s}" % key if key else "local"}
+    own = {"name": "Fleet local model (#760)", "models": {name: model}}
+    if gen == "v2":
+        model.update(modelID=name, package="aisdk:" + PACKAGE, settings={"baseURL": t["endpoint"]},
+                     capabilities={"reasoning": {"supported": False}})
+        own.update(package="aisdk:" + PACKAGE, settings=options)
+    else:
         model.update(id=name, provider={"npm": PACKAGE, "api": t["endpoint"]})
-    providers[provider] = {
-        "npm": PACKAGE,
-        "name": "Fleet local model (#760)",
-        "options": {"baseURL": t["endpoint"], "apiKey": "{env:%s}" % key if key else "local"},
-        "models": {name: model},
-    }
-    occ["provider"] = providers
+        own.update(npm=PACKAGE, options=options)
+    kind = "providers" if gen == "v2" else "provider"
+    occ[kind] = dict(fleet_opencode_sources.obj(occ.get(kind)), **{provider: own})
     occ["model"] = mid
     occ["small_model"] = mid
     # issue #894: whatever still names another model (a command, a plugin, a config fetched at start) finds no provider

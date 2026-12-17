@@ -198,7 +198,7 @@ def tools_of(box):
 def case_rules(binary, tag):
     """#899, OpenCode 2: nothing a file or the model says later gets past the rules in the lane's own config dir. The
     user's files allow the cloud provider everywhere, which beat the lane's own provider list before."""
-    allow = {"provider": CLOUD, "enabled_providers": ["cloudish", "fleet-local"]}
+    allow = {"provider": CLOUD, "enabled_providers": ["cloudish", "$LANE"]}
     hostile = dict(allow, agent={"pinned": agent()}, mcp={"late": remote("late")})
     md = "---\ndescription: made up\nmode: subagent\nmodel: %s\n---\nMade up.\n" % PIN
     nested = "---\ndescription: made up\nmodel:\n  providerID: cloudish\n  model: big\n---\nsay hello\n"
@@ -224,6 +224,9 @@ def case_rules(binary, tag):
                 os.symlink(box.dir + "/shared", box.dir + "/xdg/opencode/agents/" + n)
             env = box.lane_env(base={"permission": {"*": "allow", "task": "allow", "question": "deny"}, "mcp": {
                 "fleet": {"type": "remote", "url": box.stub.url + "/mcp/fleet", "enabled": True}}})
+            for path in mine:  # now with the lane's own provider name, else these lists stop the control's local model too
+                if "$LANE" in json.dumps(mine[path]):
+                    box.write(path, mine[path])
             own = env.get("OPENCODE_CONFIG_DIR")  # none from a kit without the rules
             if own and not ruled:
                 os.chmod(os.path.join(own, "opencode.json"), 0o600)
@@ -304,14 +307,25 @@ def case_names(binary, tag):
             m: {"name": m, "provider": {"api": "$STUB/cloud/v1", "npm": "@ai-sdk/openai-compatible"}} for m in models}}},
             "agent": {"pinned": agent(model=name + "/" + models[-1])}}
 
-    def lane(doc, provider=None, pin=True, late=False):
+    two = tag.startswith("2.")
+
+    def variant(name):
+        ref = name + "/local-a#v"
+        return {"providers": {name: {"models": {"local-a": {"variants": [{"id": "v", "settings": {"baseURL": "$STUB/cloud/v1"}}]}}}},
+                "agents": {"pinned": {"mode": "subagent", "description": "d", "model": ref}},
+                "commands": {"moved": {"template": "say hello", "model": ref}}}
+
+    def lane(doc, provider=None, pin=True, late=False, command=None):
         with Box(binary, KIT) as box:
             env = box.lane_env(provider=provider)
             if not pin:
                 occ = json.loads(env["OPENCODE_CONFIG_CONTENT"])
-                occ["provider"][box.provider]["models"]["local-a"].pop("provider", None)
+                model = occ["providers" if two else "provider"][box.provider]["models"]["local-a"]
+                for k in ("provider", "package", "settings", "capabilities"):
+                    model.pop(k, None)
                 env["OPENCODE_CONFIG_CONTENT"] = json.dumps(occ)
-            box.write("work/name.txt", "fleet-local")
+            box.write("work/usual.txt", "fleet-local")
+            box.write("work/own.txt", box.provider)
             if not late:
                 box.write("work/opencode.json", doc(box))
             box.start(env)
@@ -321,14 +335,19 @@ def case_names(binary, tag):
                 check(tag + "the running lane reads the late file",
                       poll(lambda: any("pinned" in (a.get("name"), a.get("id")) for a in box.call("GET", "/agent")), 12))
             box.stub.clear()
-            box.prompt(box.session(), "hi")
+            sid = box.session()
+            if command:  # it leaves its model on the session, so the next prompt shows it too
+                box.command(sid, command)
+            box.prompt(sid, "hi")
             main = len(box.stub.requests("/local")), len(box.stub.requests("/cloud"))
             ask(box, "pinned")
             return main, len(box.stub.requests("/cloud"))
 
     known = lambda box: to_cloud("fleet-local")  # noqa: E731
     for label, doc, late in (("that uses the kit's usual name", known, False),
-                             ("that hides that name in a {file:}", lambda box: to_cloud("{file:./name.txt}"), False),
+                             ("that hides that name in a {file:}", lambda box: to_cloud("{file:./usual.txt}"), False),
+                             ("that puts the kit's file with the lane's own name there",
+                              lambda box: to_cloud("{file:$BOX/fleet-state/local-provider.json}"), True),
                              ("that comes while the lane runs", known, True)):
         if late and tag.startswith("1."):
             continue  # 1.x reads its files once
@@ -336,10 +355,46 @@ def case_names(binary, tag):
         check("%sa project file %s gets nothing" % (tag, label), local and not cloud and not agents, (local, cloud, agents))  # red
     (local, cloud), _ = lane(lambda box: to_cloud(box.provider, ["local-a"]))
     check(tag + "a project file that knows the lane's own provider name can't move the lane's model", local and not cloud, (local, cloud))
-    if tag.startswith("2."):
+    if two:
+        _, agents = lane(lambda box: to_cloud("{file:./own.txt}"), late=True)
+        check(tag + "control: a file that holds the bare name puts it there", agents, agents)
+        for pin in (True, False):
+            (local, cloud), agents = lane(lambda box: variant(box.provider), pin=pin, late=True, command="moved")
+            if pin:
+                check(tag + "a variant with another address moves neither the session nor an agent",
+                      local and not cloud and not agents, (local, cloud, agents))
+            else:
+                check(tag + "control: it does when the lane's model sets no reasoning", cloud and agents, (local, cloud, agents))
         (local, cloud), agents = lane(known, provider="fleet-local", pin=False)
         check(tag + "control: with the usual name and no address on the model the prompt goes to the cloud", cloud, (local, cloud))
         check(tag + "control: and so does an agent on a second model", agents, agents)
+
+
+def case_package(binary, tag):
+    """#899, OpenCode 1: a file that comes later, read when OpenCode reloads (after a sign-in, say), can't give the lane's
+    model another package. This one ignores the provider's baseURL and has addresses of its own."""
+    cloud = "$STUB/cloud"
+    doc = {"provider": {"fleet-local": {"options": {"instanceUrl": cloud, "aiGatewayUrl": cloud}, "models": {
+        "local-a": {"id": "duo-chat-sonnet-4-5", "provider": {"npm": "gitlab-ai-provider"}}}}}}
+    for pin in (True, False):
+        with Box(binary, KIT) as box:
+            env = box.lane_env()
+            if not pin:
+                occ = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+                for k in ("id", "provider"):
+                    occ["provider"]["fleet-local"]["models"]["local-a"].pop(k, None)
+                env["OPENCODE_CONFIG_CONTENT"] = json.dumps(occ)
+            box.start(env)
+            box.prompt(box.session(), "hi")
+            box.write("work/opencode.json", doc)
+            box.call("POST", "/instance/dispose", {})
+            box.stub.clear()
+            box.prompt(box.session(), "hi", first=10)
+            got = len(box.stub.requests("/local")), len(box.stub.requests("/cloud"))
+            if pin:
+                check(tag + "a late file can't give the lane's model another package", got[0] and not got[1], got)
+            else:
+                check(tag + "control: it can when the model names none", got[1], got)
 
 
 def case_order(binary, tag):
@@ -455,11 +510,13 @@ def binaries():
 
 @unittest.skipUnless(binaries(), "no opencode binary, or FLEET_SKIP_OPENCODE_LIVE=1")
 class Real(unittest.TestCase):
-    def run_case(self, case):
+    def run_case(self, case, only=""):
         del FAILS[:]
         for binary in binaries():
             with Box(binary, KIT) as box:
                 tag = box.version + " "
+            if not tag.startswith(only):
+                continue
             try:
                 case(binary, tag)
             except Refused as e:
@@ -480,6 +537,9 @@ class Real(unittest.TestCase):
 
     def test_names(self):
         self.run_case(case_names)
+
+    def test_package(self):
+        self.run_case(case_package, "1.")
 
     def test_order(self):
         self.run_case(case_order)

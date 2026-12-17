@@ -221,18 +221,18 @@ mkdir -p "$T/oc2"; chmod +x "$T/opencode2"
 launch2() { FLEET_OPENCODE_BIN=$T/opencode2 launch --model local "$1" prompt "$T/prompt.txt"; }
 out=$(launch2 L23)
 name=$(printf '%s\n' "$out" | grep -o 'fleet-local-[0-9a-f]*' | sort -u)
-[[ $name =~ ^fleet-local-[0-9a-f]{16}$ ]] && [ ! -e "$FLEET_STATE/local-provider-name" ] \
+[[ $name =~ ^fleet-local-[0-9a-f]{16}$ ]] && [ ! -e "$FLEET_STATE/local-provider.json" ] \
   && pass "a dry run on OpenCode 2 uses one random provider name and saves none" \
   || fail "a dry run on OpenCode 2 uses one random provider name and saves none (got $name)"
-printf 'fleet-local-0123456789abcdef\n' > "$FLEET_STATE/local-provider-name"
+printf '{"provider": "fleet-local-0123456789abcdef"}' > "$FLEET_STATE/local-provider.json"
 out=$(launch2 L24); occ=$(occ_of "$out"); p=fleet-local-0123456789abcdef
 check "the saved name is the lane's provider, model and only provider" \
-  ".model == \"$p/local-a\" and .enabled_providers == [\"$p\"] and (.provider | keys) == [\"$p\"]" "$occ"
+  ".model == \"$p/local-a\" and .enabled_providers == [\"$p\"] and (.providers | keys) == [\"$p\"] and .provider == null" "$occ"
 check "  ...and its model carries the endpoint itself" \
-  ".provider[\"$p\"].models[\"local-a\"].provider.api == \"http://127.0.0.1:18090/v1\"" "$occ"
+  ".providers[\"$p\"].models[\"local-a\"].settings.baseURL == \"http://127.0.0.1:18090/v1\"" "$occ"
 printf '%s\n' "$out" | grep -q -- "--model $p/local-a" && printf '%s\n' "$out" | grep -q -- "lane-env --lane L24 --gen v2 --provider $p " \
   && pass "  ...on the command line and in the lane's rules too" || fail "  ...on the command line and in the lane's rules too: $(printf '%s\n' "$out" | grep "$p" | cut -c1-200)"
-rm -f "$FLEET_STATE/local-provider-name"
+rm -f "$FLEET_STATE/local-provider.json"
 
 # ---- the goal plugin is required
 roles "${ON[@]}"
