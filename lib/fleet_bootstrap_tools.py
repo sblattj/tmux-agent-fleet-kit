@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """install/tools.sh: the tools half of the new-person bootstrap (issue #872). Python stdlib only.
 
-    install/tools.sh [--dry-run] [--yes] [--browser NAME] [--only T,T] [--skip T,T] [--no-mcp]
+    install/tools.sh [--dry-run] [--yes] [--browser NAME] [--only T,T] [--skip T,T] [--no-mcp] [--whosaid-full]
 
 Installs the public tools the kit calls, each at the version pinned in deps/tools/<tool>.json, and only after the
 registry shows that exact version was built from the pinned public repository:
@@ -15,6 +15,12 @@ registry shows that exact version was built from the pinned public repository:
   pypi (whosaid): every file of the version has a PyPI provenance attestation from GitHub in the pinned repo, and its
        sha256 equals the pin's. Installed with `uv tool install`, dependencies held to min_age_days
        (--exclude-newer), the pinned package alone let through up to its own upload time.
+  --whosaid-full (or FLEET_WHOSAID_FULL=1): whosaid's full install (live call listening, transcription), which the
+       PyPI package does not run. It has no signed artifact, so it trusts a pinned commit instead: the public tag the pin
+       names must resolve to the pin's commit SHA, both on the remote and in the clone, before its ./bootstrap.sh --yes
+       runs (UV_EXCLUDE_NEWER holds what it resolves to min_age_days; it downloads models and ffmpeg, several GB). The
+       checkout stays at $FLEET_TOOLS_HOME/whosaid-full/<tag> and ~/.local/bin/whosaid points into it; whosaid-mcp stays
+       the PyPI one.
 Then each tool is checked by running it (--version, or an MCP initialize for the password injector), cdp-toolkit's
 pinned copy is verified (install/claude.sh installs it), the CDP browser launch helper (bin/fleet-cdp-browser) is
 linked and the browser the person picks is exported as CDP_BROWSER_APP in their shell rc (a marker block; a
@@ -28,7 +34,8 @@ Exit 0 all ok or skipped, 1 a tool failed, 2 bad usage.
 Env: FLEET_NPM_REGISTRY, FLEET_PYPI_URL (registries; tests use file://), FLEET_TOOLS_DEPS (pin dir),
 FLEET_TOOLS_HOME (default ~/.local/lib/fleet-tools), FLEET_TOOLS_BIN (default ~/.local/bin), FLEET_BOOTSTRAP_BROWSER,
 FLEET_BROWSER_APP_DIRS (default /Applications:~/Applications), FLEET_TOOLS_RC (the rc file), FLEET_TOOLS_TTY (the
-prompt device, default /dev/tty), FLEET_NOW (ISO UTC clock; tests)."""
+prompt device, default /dev/tty), FLEET_GIT_BASE (default https://github.com; tests use file://), FLEET_WHOSAID_FULL,
+FLEET_NOW (ISO UTC clock; tests)."""
 import base64
 import datetime
 import json
@@ -54,6 +61,10 @@ DEPS = os.environ.get("FLEET_TOOLS_DEPS") or os.path.join(ROOT, "deps", "tools")
 TOOLS_HOME = os.environ.get("FLEET_TOOLS_HOME") or os.path.join(HOME, ".local", "lib", "fleet-tools")
 TOOLS_BIN = os.environ.get("FLEET_TOOLS_BIN") or os.path.join(HOME, ".local", "bin")
 TTY = os.environ.get("FLEET_TOOLS_TTY", "/dev/tty")
+GIT_BASE = os.environ.get("FLEET_GIT_BASE", "https://github.com").rstrip("/")
+# The browsers whose saved passwords agentic-password-injector reads (its defaultStoreOrder); any other choice leaves
+# it the macOS Keychain only.
+INJECTOR_STORES = ("Helium", "Vivaldi", "Arc")
 WRAPPER_MARK = "# fleet-tools wrapper"
 RC_BEGIN = "# >>> fleet cdp browser (tmux-agent-fleet-kit) >>>"
 RC_END = "# <<< fleet cdp browser <<<"
@@ -116,6 +127,10 @@ def owner_ok(pin):
     owner = pin["repository"].split("/")[0]
     if owner not in ALLOWED_OWNERS:
         raise Refused("pin repository %s: %s is not an allowed owner" % (pin["repository"], owner))
+
+
+def repo_url(repo):
+    return "%s/%s.git" % (GIT_BASE, repo)
 
 
 # ------------------------------------------------------------------ npm
@@ -335,7 +350,7 @@ def pypi_install(pin, dry):
         got = version_of(pin)
         if got == ver:
             return "kept"
-        if not uv_owned(exe):
+        if not uv_owned(exe) and not is_ours(exe):
             out("warn: %s: %s is another install (%s), left alone" % (tool, exe, got or "no version"))
             return "foreign"
     last = pypi_verify(pin)
@@ -364,6 +379,94 @@ def uv_owned(exe):
     except (OSError, subprocess.TimeoutExpired):
         return False
     return bool(d) and os.path.realpath(exe).startswith(os.path.realpath(d) + os.sep)
+
+
+# ------------------------------------------------------------------ whosaid full install (git, pinned commit)
+GIT_ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="true")
+
+
+def git(*args, cwd=None, timeout=300):
+    p = subprocess.run(["git"] + list(args), capture_output=True, text=True, timeout=timeout, cwd=cwd, env=GIT_ENV,
+                       stdin=subprocess.DEVNULL)
+    if p.returncode != 0:
+        raise Refused("git %s failed: %s" % (args[0], (p.stderr.strip().splitlines() or ["?"])[-1]))
+    return p.stdout.strip()
+
+
+def full_remote_commit(full):
+    """The commit the pinned tag names on the remote (an annotated tag is peeled); Refused unless it is the pin's."""
+    tag = full["tag"]
+    lines = git("ls-remote", "--tags", repo_url(full["repository"]), "refs/tags/%s" % tag, "refs/tags/%s^{}" % tag).splitlines()
+    refs = dict((l.split("\t")[1], l.split("\t")[0]) for l in lines if "\t" in l)
+    got = refs.get("refs/tags/%s^{}" % tag) or refs.get("refs/tags/%s" % tag)
+    if not got:
+        raise Refused("%s has no tag %s" % (full["repository"], tag))
+    if got != full["commit"]:
+        raise Refused("tag %s of %s resolves to %s, the pin says %s" % (tag, full["repository"], got, full["commit"]))
+    return got
+
+
+def full_link(pin, dest):
+    """~/.local/bin/whosaid -> the checkout's whosaid, replacing only a link we or uv made."""
+    dst, src = os.path.join(TOOLS_BIN, pin["bins"][0]), os.path.join(dest, pin["bins"][0])
+    if os.path.islink(dst) and os.path.realpath(dst) == os.path.realpath(src):
+        return
+    if os.path.lexists(dst) and not (os.path.islink(dst) and (is_ours(dst) or uv_owned(dst))):
+        raise Refused("%s is another install, left alone" % dst)
+    if os.path.lexists(dst):
+        os.unlink(dst)
+    os.symlink(src, dst)
+
+
+def full_install(pin, dry):
+    full = pin.get("full")
+    if not full:
+        raise Refused("deps/tools/%s.json has no full pin (repository, tag, commit)" % pin["tool"])
+    owner_ok(full)
+    tag, commit = full["tag"], full["commit"]
+    base = os.path.join(TOOLS_HOME, "whosaid-full")
+    dest = os.path.join(base, tag)
+    mark = os.path.join(dest, ".verified")
+    if os.path.exists(mark) and os.path.isdir(os.path.join(dest, ".git")) and git("rev-parse", "HEAD", cwd=dest) == commit:
+        if not dry:
+            full_link(pin, dest)
+        return "kept"
+    if not shutil.which("git"):
+        raise Refused("git is not on PATH (the bootstrap installs it)")
+    full_remote_commit(full)
+    if dry:
+        out("[dry-run] would clone %s %s (commit %s, checked) into %s and run ./bootstrap.sh --yes"
+            % (full["repository"], tag, commit[:12], dest))
+        return "dry"
+    os.makedirs(base, exist_ok=True)
+    if not (os.path.isdir(os.path.join(dest, ".git")) and git("rev-parse", "HEAD", cwd=dest) == commit):
+        stage = os.path.realpath(tempfile.mkdtemp(prefix=".stage-", dir=base))
+        try:
+            git("-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1", "--branch", tag,
+                repo_url(full["repository"]), stage, timeout=900)
+            head = git("rev-parse", "HEAD", cwd=stage)
+            if head != commit:  # the tag moved between ls-remote and clone
+                raise Refused("the clone of %s is at %s, the pin says %s" % (tag, head, commit))
+            if os.path.exists(dest):
+                shutil.rmtree(dest)
+            os.rename(stage, dest)
+        finally:
+            if os.path.isdir(stage):
+                shutil.rmtree(stage)
+            if not os.listdir(base):
+                os.rmdir(base)
+    # It runs from its final place: whosaid install links ~/.local/bin/whosaid to it and refuses a temp checkout.
+    env = dict(os.environ, UV_EXCLUDE_NEWER=cutoff_iso(pin), WHOSAID_INSTALL_DIR=TOOLS_BIN)
+    out("whosaid-full: running ./bootstrap.sh --yes in %s (models and ffmpeg, several GB on first run)" % dest)
+    try:
+        p = subprocess.run(["./bootstrap.sh", "--yes"], cwd=dest, env=env, stdin=subprocess.DEVNULL, timeout=3600)
+    except subprocess.TimeoutExpired:
+        raise Refused("./bootstrap.sh --yes ran past 3600s")
+    if p.returncode != 0:
+        raise Refused("./bootstrap.sh --yes exited %d (its output is above); rerun to retry" % p.returncode)
+    full_link(pin, dest)
+    open(mark, "w").write(json.dumps({"commit": commit, "verifiedAt": now().isoformat()}) + "\n")
+    return "installed"
 
 
 # ------------------------------------------------------------------ health
@@ -515,6 +618,7 @@ def browser(choice, yes, dry):
     rc = rc_path()
     have = current_choice(rc)
     found = installed_browsers()
+    app = have
     if not choice and have:
         out("ok: CDP_BROWSER_APP=%s (in %s)" % (have, rc))
     elif not choice:
@@ -534,6 +638,19 @@ def browser(choice, yes, dry):
         else:
             write_rc(rc, app)
     helper_link(dry)
+    return app
+
+
+def injector_note(app):
+    """Where the password injector will find logins. Nothing of anyone else's is put in: the person adds their own."""
+    if not app:
+        return
+    if app in INJECTOR_STORES:
+        out("ok: agentic-password-injector reads the logins saved in %s and the macOS Keychain; nothing is preloaded: "
+            "add your own logins and TOTP seeds with its save_credential and save_totp tools" % app)
+    else:
+        out("warn: agentic-password-injector cannot read %s's saved passwords (it reads %s and the macOS Keychain); "
+            "save your logins to the Keychain with its save_credential tool" % (app, ", ".join(INJECTOR_STORES)))
 
 
 def write_rc(rc, app):
@@ -573,7 +690,8 @@ def helper_link(dry):
 
 
 # ------------------------------------------------------------------ main
-USAGE = "usage: install/tools.sh [--dry-run] [--yes] [--browser %s] [--only T,T] [--skip T,T] [--no-mcp]" % "|".join(BROWSERS)
+USAGE = ("usage: install/tools.sh [--dry-run] [--yes] [--browser %s] [--only T,T] [--skip T,T] [--no-mcp] [--whosaid-full]"
+         % "|".join(BROWSERS))
 
 
 def load_pins():
@@ -592,6 +710,7 @@ def usage(msg):
 
 def main(argv):
     dry = yes = no_mcp = False
+    whosaid_full = os.environ.get("FLEET_WHOSAID_FULL") == "1"
     choice = os.environ.get("FLEET_BOOTSTRAP_BROWSER") or None
     only = skip = None
     i = 0
@@ -606,6 +725,8 @@ def main(argv):
             yes = True
         elif a == "--no-mcp":
             no_mcp = True
+        elif a == "--whosaid-full":
+            whosaid_full = True
         elif a in ("--browser", "--only", "--skip"):
             if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
                 return usage("%s needs a value" % a)
@@ -628,6 +749,8 @@ def main(argv):
     for x in (only or []) + (skip or []):
         if x not in names:
             return usage("no tool named %s (tools: %s)" % (x, ", ".join(names)))
+    if whosaid_full and ((only and "whosaid" not in only) or (skip and "whosaid" in skip)):
+        return usage("--whosaid-full needs whosaid (it is left out by --only or --skip)")
     if not sys.stdin.isatty() and not os.path.exists(TTY):
         yes = True
     print("tools%s:" % (" (dry run)" if dry else ""), flush=True)
@@ -649,6 +772,8 @@ def main(argv):
             if state == "dry":
                 if not no_mcp:
                     register_mcp(pin, dry)
+                if whosaid_full and tool == "whosaid" and not run_full(pin, dry):
+                    failed += 1
                 continue
             if state == "foreign":
                 continue
@@ -661,9 +786,26 @@ def main(argv):
         except Refused as ex:
             fail("%s: %s" % (tool, ex))
             failed += 1
+            continue
+        if whosaid_full and tool == "whosaid" and not run_full(pin, dry):
+            failed += 1
     cdp_toolkit()
-    browser(choice, yes, dry)
+    app = browser(choice, yes, dry)
+    if not (only and "agentic-password-injector" not in only) and not (skip and "agentic-password-injector" in skip):
+        injector_note(app)
     return 1 if failed else 0
+
+
+def run_full(pin, dry):
+    """--whosaid-full after the PyPI step; False on a refusal (printed)."""
+    try:
+        if full_install(pin, dry) != "dry":
+            health(pin)
+            out("ok: whosaid-full %s (commit %s)" % (pin["full"]["tag"], pin["full"]["commit"][:12]))
+        return True
+    except Refused as ex:
+        fail("whosaid-full: %s" % ex)
+        return False
 
 
 def missing(cmds):

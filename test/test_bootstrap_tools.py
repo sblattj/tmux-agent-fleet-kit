@@ -144,6 +144,38 @@ class Box:
             self.write_json(os.path.join(self.npm, dep), {"name": dep, "time": {dv: OLD}, "versions": {dv: {
                 "name": dep, "version": dv, "repository": {"url": "git+https://github.com/someone/%s.git" % dep}}}})
         self.pypi_package()
+        self.whosaid_remote()
+
+    def git(self, *a, cwd=None):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c",
+                               "init.defaultBranch=main"] + list(a), cwd=cwd, capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    def whosaid_remote(self):
+        """sblattj/whosaid as a bare repo under FLEET_GIT_BASE: annotated tag v1.75.3 on a commit whose bootstrap.sh
+        logs its args and the age gate it got, then links $WHOSAID_INSTALL_DIR/whosaid to the checkout (like
+        `whosaid install`)."""
+        work = os.path.join(self.t, "whosaid-work")
+        os.makedirs(work)
+        open(os.path.join(work, "bootstrap.sh"), "w").write(
+            '#!/bin/sh\nd=$(cd "$(dirname "$0")" && pwd)\n'
+            'echo "whosaid-bootstrap $* UV_EXCLUDE_NEWER=$UV_EXCLUDE_NEWER" >> "$STUBLOG"\n'
+            '[ -n "$STUB_BOOTSTRAP_FAIL" ] && exit 3\n'
+            'ln -sfn "$d/whosaid" "$WHOSAID_INSTALL_DIR/whosaid"\n')
+        open(os.path.join(work, "whosaid"), "w").write("#!/bin/sh\necho whosaid 1.75.3 full\n")
+        for f in ("bootstrap.sh", "whosaid"):
+            os.chmod(os.path.join(work, f), 0o755)
+        self.git("init", "-q", work)
+        self.git("add", "bootstrap.sh", "whosaid", cwd=work)
+        self.git("commit", "-q", "-m", "release", cwd=work)
+        self.git("tag", "-a", "v1.75.3", "-m", "v1.75.3", cwd=work)
+        self.commit = self.git("rev-parse", "HEAD", cwd=work)
+        self.gitbase = os.path.join(self.t, "git")
+        bare = os.path.join(self.gitbase, OWNER, "whosaid.git")
+        os.makedirs(os.path.dirname(bare))
+        self.git("clone", "-q", "--bare", work, bare)
+        self.edit(os.path.join(self.deps, "whosaid.json"), lambda d: d.__setitem__("full", {
+            "repository": "%s/whosaid" % OWNER, "tag": "v1.75.3", "commit": self.commit}))
 
     def write_json(self, path, obj):
         with open(path, "w") as f:
@@ -205,7 +237,8 @@ class Box:
              "FLEET_NPM_REGISTRY": "file://" + self.npm, "FLEET_PYPI_URL": "file://" + self.pypi,
              "FLEET_TOOLS_DEPS": self.deps, "FLEET_TOOLS_HOME": self.tools, "FLEET_TOOLS_BIN": self.bin,
              "FLEET_BROWSER_APP_DIRS": self.apps, "FLEET_NOW": NOW, "FLEET_TOOLS_TTY": os.path.join(self.t, "no-tty"),
-             "FLEET_CDP_HOME": os.path.join(self.t, "cdphome"), "TMPDIR": self.t}
+             "FLEET_CDP_HOME": os.path.join(self.t, "cdphome"), "TMPDIR": self.t,
+             "FLEET_GIT_BASE": "file://" + self.gitbase}
         e.update(env or {})
         p = subprocess.run(["bash", SCRIPT] + list(args), env=e, capture_output=True, text=True, timeout=120)
         return p.returncode, p.stdout, p.stderr
@@ -399,7 +432,8 @@ class Tools(unittest.TestCase):
         self.assertIn("warn: macsub", out)
 
     def test_usage_errors_exit_2(self):
-        for args in (["--bogus"], ["--browser", "netscape"], ["--browser"], ["--only", "nosuchtool"]):
+        for args in (["--bogus"], ["--browser", "netscape"], ["--browser"], ["--only", "nosuchtool"],
+                     ["--whosaid-full", "--skip", "whosaid"]):
             rc, out, err = self.b.run(*args)
             self.assertEqual(rc, 2, (args, out, err))
 
@@ -420,6 +454,96 @@ class Tools(unittest.TestCase):
         self.assertIn("uv", err)
         self.assertIn("ok: macsub", out)
 
+    def test_whosaid_full_not_run_without_the_flag(self):
+        rc, out, err = self.b.run("--yes", "--no-mcp")
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("whosaid-full", out + err)
+        self.assertNotIn("whosaid-bootstrap", self.b.calls())
+
+    def test_whosaid_full_installs_the_pinned_commit_then_keeps_it(self):
+        b = self.b
+        rc, out, err = b.run("--yes", "--no-mcp", "--whosaid-full")
+        self.assertEqual(rc, 0, out + err)
+        dest = os.path.join(b.tools, "whosaid-full", "v1.75.3")
+        self.assertIn("ok: whosaid-full v1.75.3 (commit %s)" % b.commit[:12], out)
+        self.assertEqual(os.path.realpath(os.path.join(b.bin, "whosaid")), os.path.realpath(os.path.join(dest, "whosaid")))
+        self.assertTrue(os.path.lexists(os.path.join(b.bin, "whosaid-mcp")))  # the PyPI MCP server stays
+        self.assertEqual(b.git("rev-parse", "HEAD", cwd=dest), b.commit)
+        c = b.calls()
+        self.assertIn("whosaid-bootstrap --yes UV_EXCLUDE_NEWER=2026-12-13T00:00:00Z", c)
+        # rerun: the verified checkout is kept, bootstrap.sh does not run again, the link still points at it
+        open(b.log, "w").close()
+        rc, out, err = b.run("--yes", "--no-mcp", "--whosaid-full")
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("whosaid-bootstrap", b.calls())
+        self.assertNotIn("uv tool install", b.calls())
+        self.assertIn("ok: whosaid-full v1.75.3", out)
+        self.assertEqual(os.path.realpath(os.path.join(b.bin, "whosaid")), os.path.realpath(os.path.join(dest, "whosaid")))
+
+    def test_whosaid_full_from_env(self):
+        rc, out, err = self.b.run("--yes", "--no-mcp", env={"FLEET_WHOSAID_FULL": "1"})
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("ok: whosaid-full v1.75.3", out)
+
+    def full_refused(self, reason, mutate, args=("--yes", "--no-mcp", "--whosaid-full")):
+        b = self.b
+        mutate()
+        rc, out, err = b.run(*args)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("FAIL tools: whosaid-full: ", err)
+        self.assertIn(reason, err)
+        self.assertNotIn("whosaid-bootstrap", b.calls())
+        self.assertFalse(os.path.exists(os.path.join(b.tools, "whosaid-full", "v1.75.3")))
+        self.assertIn("ok: whosaid 1.75.3", out)  # the PyPI install still stands
+        return out, err
+
+    def test_whosaid_full_refuses_a_tag_on_another_commit(self):
+        p = os.path.join(self.b.deps, "whosaid.json")
+        self.full_refused("resolves to", lambda: self.b.edit(p, lambda d: d["full"].__setitem__("commit", "0" * 40)))
+
+    def test_whosaid_full_refuses_a_missing_tag(self):
+        p = os.path.join(self.b.deps, "whosaid.json")
+        self.full_refused("no tag", lambda: self.b.edit(p, lambda d: d["full"].__setitem__("tag", "v9.9.9")))
+
+    def test_whosaid_full_refuses_an_owner_outside_the_allowlist(self):
+        p = os.path.join(self.b.deps, "whosaid.json")
+        self.full_refused("not an allowed owner", lambda: self.b.edit(p, lambda d: d["full"].__setitem__(
+            "repository", "someone-else/whosaid")))
+
+    def test_whosaid_full_refuses_a_pin_with_no_full_block(self):
+        p = os.path.join(self.b.deps, "whosaid.json")
+        self.full_refused("no full pin", lambda: self.b.edit(p, lambda d: d.pop("full")))
+
+    def test_whosaid_full_bootstrap_failure_fails_and_reruns(self):
+        b = self.b
+        rc, out, err = b.run("--yes", "--no-mcp", "--whosaid-full", env={"STUB_BOOTSTRAP_FAIL": "1"})
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("FAIL tools: whosaid-full: ", err)
+        self.assertIn("bootstrap.sh", err)
+        open(b.log, "w").close()
+        rc, out, err = b.run("--yes", "--no-mcp", "--whosaid-full")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("whosaid-bootstrap --yes", b.calls())  # no .verified marker, so it runs again
+
+    def test_whosaid_full_dry_run_checks_and_writes_nothing(self):
+        b = self.b
+        rc, out, err = b.run("--dry-run", "--whosaid-full")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("[dry-run] would clone %s/whosaid v1.75.3 (commit %s, checked)" % (OWNER, b.commit[:12]), out)
+        self.assertFalse(os.path.exists(b.tools))
+        self.assertNotIn("whosaid-bootstrap", b.calls())
+
+    def test_password_injector_logins_note_follows_the_browser(self):
+        b = self.b
+        rc, out, err = b.run("--yes", "--no-mcp", "--browser", "vivaldi")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("agentic-password-injector reads the logins saved in Vivaldi and the macOS Keychain", out)
+        self.assertIn("nothing is preloaded", out)
+        os.makedirs(os.path.join(b.apps, "Brave Browser.app"))
+        rc, out, err = b.run("--yes", "--no-mcp", "--browser", "brave")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("warn: agentic-password-injector cannot read Brave Browser's saved passwords", out)
+
     def test_shipped_pins_are_well_formed(self):
         d = os.path.join(ROOT, "deps", "tools")
         names = sorted(f[:-5] for f in os.listdir(d) if f.endswith(".json"))
@@ -433,6 +557,10 @@ class Tools(unittest.TestCase):
                 self.assertTrue(pin["integrity"].startswith("sha512-"))
             else:
                 self.assertTrue(pin["files"])
+        full = json.load(open(os.path.join(d, "whosaid.json")))["full"]
+        self.assertEqual(full["repository"], OWNER + "/whosaid")
+        self.assertEqual(full["tag"], "v" + json.load(open(os.path.join(d, "whosaid.json")))["version"])
+        self.assertRegex(full["commit"], r"^[0-9a-f]{40}$")
 
 
 class Helper(unittest.TestCase):

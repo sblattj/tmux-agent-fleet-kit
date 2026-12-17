@@ -23,5 +23,10 @@
     "name": "whosaid",
     "command": "whosaid-mcp"
   },
-  "min_age_days": 7
+  "min_age_days": 7,
+  "full": {
+    "repository": "sblattj/whosaid",
+    "tag": "v1.75.3",
+    "commit": "42ed6db425838c2cb1440db41280c3bbf501a2cc"
+  }
 }
