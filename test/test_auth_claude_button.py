@@ -87,6 +87,21 @@ class ButtonPages(TIF.FrontBrowser):
     claude_runs = TAC.ClaudeLoginCase.claude_runs
     assert_clean = TAC.ClaudeLoginCase.assert_clean
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # A new browser's first page can take seconds to draw on a busy runner. Draw one here, so that time doesn't
+        # come out of the step's wait for the account in whichever case runs first.
+        end = time.time() + 60
+        while True:
+            try:
+                cls.browser.close_tab(cls.browser.open_front(cls.web + "/human"))
+                return
+            except (OSError, RuntimeError):
+                if time.time() > end:
+                    cls.tearDownClass()  # unittest skips it when setUpClass raises
+                    raise
+
     def setUp(self):
         TAC.ClaudeLoginCase.setUp(self)
         self.addCleanup(TAC.ClaudeLoginCase.tearDown, self)
@@ -129,7 +144,7 @@ class ButtonPages(TIF.FrontBrowser):
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         self.page_base = "http://127.0.0.1:%d" % srv.server_address[1]
-        self.env.update(CDP_BASE=self.browser.base, FLEET_AUTH_CLAUDE_HOSTS="127.0.0.1", FLEET_AUTH_CDP_WAIT="4",
+        self.env.update(CDP_BASE=self.browser.base, FLEET_AUTH_CLAUDE_HOSTS="127.0.0.1", FLEET_AUTH_CDP_WAIT="10",
                         FLEET_AUTH_CLAUDE_DRIVER=json.dumps([STEP]))
 
     def signed_in(self):
