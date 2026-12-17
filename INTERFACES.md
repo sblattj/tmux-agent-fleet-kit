@@ -4898,7 +4898,7 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
   page visible or not, and the visible button labels, quoted only when made of plain sign-in words (else `[other label]`). `whoami` counts the account only
   once it has stayed on the approval page for 2 s, and `authorize` (given the accepted account in
   `FLEET_AUTH_CLAUDE_ACCOUNT`, first 3 characters @ domain) reads the page again right before the click: allowed host,
-  `/oauth/authorize` path, the same request (`client_id`, `state`), same account, one single visible and enabled approve button, else no click. When Claude sends
+  `/oauth/authorize` path, the same request (`client_id`, `state`, `code_challenge`), same account, one single visible and enabled approve button, else no click. When Claude sends
   the tab to its own sign-in page (exactly `https://claude.ai/login` with `reauth` and `returnTo` keys) either action
   answers `{"ok": false, "reauth": true, "tab"}`; the kit prints `REAUTH NEEDED: ... in tab <id>` on stderr, logs
   `claude-login` {step reauth, result reauth-needed}, and runs `reauth` (reads only, `FLEET_AUTH_REAUTH_WAIT`) for

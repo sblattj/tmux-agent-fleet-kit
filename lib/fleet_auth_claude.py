@@ -21,11 +21,13 @@ the wrong account.
            0600 file named by FLEET_AUTH_CODE_FILE. The kit reads it, types it plus CR into the CLI's pty, and wipes
            and removes the file. The code never reaches stdout, argv or the auth log.
            Right before the click the step reads the page again: it must still be the approval page of an allowed host,
-           for this same request (client_id, state), show the same account, and have one single approve button.
+           for this same request (client_id, state, code_challenge), show the same account, and have one single approve
+           button.
         3b. Claude can answer the URL with its own sign-in page (claude.ai/login with a reauth key) although the
            browser is signed in. The login then prints REAUTH NEEDED with the tab id and waits --reauth-wait seconds
-           (default 480, at most 600, less when the slot has less left, 0 = fail at once) while AUTH signs in again in that tab, then goes back to step
-           3's account check. Run it in the background, so the line can be read while it waits.
+           (default 480, at most 600, less when the slot has less left, 0 = fail at once) while AUTH signs in again in
+           that tab, then goes back to step 3's account check. Run it in the background, so the
+           line can be read while it waits.
         5. After the CLI exits, the Claude config is read again: its email and organization must be the expected ones,
            or the login is reported failed (exit 4) for the human to put right. The kit does not try to repair it.
         Exits: 0 signed in as the expected account; 1 refused or a step failed; 3 the browser is signed in as another
@@ -37,11 +39,12 @@ binary, or a JSON argv list), FLEET_AUTH_CLAUDE_JSON (the config, else $CLAUDE_C
 ~/.claude.json).
 
 A Claude CLI on another machine (a VM, a container): set both, and name the account, since its config has none yet.
-  FLEET_AUTH_CLAUDE='["orb","-m","VM","-u","USER","env","-u","ANTHROPIC_API_KEY","BROWSER=true","/home/USER/.local/bin/claude"]' \\
+  FLEET_AUTH_CLAUDE='["orb","-m","VM","-u","USER","env","-u","ANTHROPIC_API_KEY","BROWSER=true",
+                      "/home/USER/.local/bin/claude"]' \\
   FLEET_AUTH_CLAUDE_JSON=<that machine's .claude.json, at a path this machine can read> \\
   fleet auth claude-login --expect-account EMAIL --expect-org UUID
-The argv must give the CLI a terminal (ssh needs -tt). Unset the API key and set BROWSER in it as above: the environment set
-here does not cross to the other machine. Steps 1 to 5 are the same, the account checks included.
+The argv must give the CLI a terminal (ssh needs -tt). Unset the API key and set BROWSER in it as above: the
+environment set here does not cross to the other machine. Steps 1 to 5 are the same, the account checks included.
 
 Browser step contract: run with no shell, stdin closed, env FLEET_AUTH_CLAUDE_URL (the authorize URL),
 FLEET_AUTH_STEP_DIR (a 0700 dir it may keep its tab id in) and, for authorize, FLEET_AUTH_CODE_FILE. The last stdout
@@ -88,7 +91,8 @@ def bind(mod):
 
 
 def claude_argv():
-    """The claude to sign in: FLEET_AUTH_CLAUDE, a path or a JSON argv list (a CLI on another machine), else `claude`."""
+    """The claude to sign in: FLEET_AUTH_CLAUDE, a path or a JSON argv list (a CLI on another machine), else
+    `claude`."""
     raw = os.environ.get("FLEET_AUTH_CLAUDE") or "claude"
     if not raw.lstrip().startswith("["):
         return [raw]
@@ -401,9 +405,12 @@ def _fresh_sign_in(argv, w, env, wait, want, sign_in, stop):
     result, read like whoami's, so the caller checks the account again from scratch."""
     if not wait:
         return {"ok": False, "reason": w.get("reason")}
+    why = stop()
+    if why:
+        return {"ok": False, "reason": why, "stopped": True}
     left = A.slot_secs() - A._age((A.read_slot() or {}).get("at")) - STEP_SECS - LOGIN_SECS  # authorize, then the CLI
-    wait = int(min(wait, left))
-    if wait < 1:
+    wait = int(min(wait, left)) if left >= 1 else 0  # a slot gone this instant has minus infinity left
+    if not wait:
         return {"ok": False, "reason": "%s; the sign-in slot has no time left to wait for it" % w.get("reason")}
     tab = w.get("tab") if re.fullmatch(r"[0-9A-Fa-f]{16,64}", str(w.get("tab") or "")) else "?"
     _log("claude-login", step="reauth", result="reauth-needed", sign_in=sign_in,
@@ -520,7 +527,8 @@ def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
         _log("claude-login", step="verify", result="ok", note=note, sign_in=row["id"])
         return 0, {"result": "ok", "account": want}
     except _Stopped as ex:
-        note = "stopped by %s%s" % (ex, "; the code was already typed, check claude auth status" if typed else "; the code was not used")
+        note = "stopped by %s; %s" % (ex, "the code was already typed, check claude auth status" if typed
+                                      else "the code was not used")
         return 1, {"result": "failed", "reason": note}
     finally:
         for sig in caught:
@@ -537,7 +545,8 @@ def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
         if rc not in (0, 3, 4):
             _log("claude-login", step="login", result="failed", note=note, sign_in=row["id"])
         try:
-            A.end(row["id"], "ok" if rc == 0 else "failed", note=note,  # verify above already checked the account (#714)
+            # verify above already checked the account (#714)
+            A.end(row["id"], "ok" if rc == 0 else "failed", note=note,
                   verified={"identity": email, "identityMatch": "match", "site": "claude"} if rc == 0 else None)
         except A.Refused:  # someone ended it already: the result above still stands
             pass

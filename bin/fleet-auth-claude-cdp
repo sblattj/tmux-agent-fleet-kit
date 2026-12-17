@@ -15,7 +15,8 @@ and the kit's lib/fleet_cdp_front.py).
 The tab id is kept in $FLEET_AUTH_STEP_DIR/tab between the calls. The kit compares the account before it ever calls
 authorize; this script never decides that itself. authorize gets the account the kit accepted in
 $FLEET_AUTH_CLAUDE_ACCOUNT (first 3 characters @ domain) and reads the page again right before the click: it clicks
-only on the approval page of an allowed host for this very request (client_id, state), with that account and one single visible, enabled approve button (#897).
+only on the approval page of an allowed host for this very request (client_id, state, code_challenge), with that account
+and one single visible, enabled approve button (#897).
 
 Claude can show the approval page for under a second and then send the tab to its own sign-in page, claude.ai/login
 with a `reauth` key (seen in a look-only trace, #897; that it means "sign in again first" is what the trace suggests,
@@ -213,7 +214,8 @@ PAGE = r"""(want => {
   const b = [...document.querySelectorAll('button, [role=button], input[type=submit]')]
     .filter(e => /^\s*(authorize|allow|approve)\s*$/i.test(e.innerText || e.value || '') && vis(e))
     .filter((e, i, all) => !all.some(o => o !== e && e.contains(o)));
-  const p = {at: location.origin + location.pathname, same: Object.entries(want).every(([k, v]) => q.get(k) === v), reauth: q.has('reauth'), returnTo: q.has('returnTo'),
+  const p = {at: location.origin + location.pathname, reauth: q.has('reauth'), returnTo: q.has('returnTo'),
+    odd: Object.keys(want).filter(k => q.get(k) !== want[k]).map(k => k + (q.has(k) ? ' differs' : ' missing')),
     text: document.body ? document.body.innerText : '', n: b.length};
   if (b.length !== 1) return p;
   b[0].scrollIntoView({block: 'center', behavior: 'instant'});
@@ -224,15 +226,19 @@ PAGE = r"""(want => {
 })(%s)"""
 SETTLED = 2.0  # the account line must hold this long: Claude's page was seen to show it for 0.3 s and then leave
 REAUTH_HOST = "claude.ai"
-NO_PAGE = {"at": "", "text": "", "n": 0, "same": False}
-OTHER = "an approval page for another request"
+NO_PAGE = {"at": "", "text": "", "n": 0, "odd": []}
 
 
 def read_page(ws):
     q = urllib.parse.parse_qs(urllib.parse.urlsplit(os.environ.get("FLEET_AUTH_CLAUDE_URL") or "").query)
     want = {k: q[k][0] for k in ("client_id", "state", "code_challenge") if q.get(k)}
-    p = ws.js(PAGE.replace("(%s)", "(" + json.dumps(want) + ")"))  # compared in the page, so no value comes back
+    p = ws.js(PAGE.replace("(%s)", "(" + json.dumps(want) + ")"))  # compared there: no value comes back
     return p if isinstance(p, dict) else dict(NO_PAGE)
+
+
+def other_request(p):
+    """The approval page of some other login, by key name only ("state differs"); "" for this login's own."""
+    return "an approval page for another request (%s)" % ", ".join(p["odd"]) if p["odd"] else ""
 
 
 def is_consent(p):
@@ -282,7 +288,7 @@ def reauth():
 def read_account(tid, secs, signing_in=False):
     ws = connect(tid)
     front = fleet_cdp_front.Fronter(CDP, records=FRONTED)
-    end, why, last, since, asked = time.time() + secs, "", None, 0, 0
+    end, why, last, since, asked, odd = time.time() + secs, "", None, 0, 0, 0
     while time.time() < end:
         stop_if_orphaned(tid)
         try:
@@ -296,9 +302,14 @@ def read_account(tid, secs, signing_in=False):
             time.sleep(0.5)
             ws = connect(tid)  # the page navigated (a sign-in redirect) and dropped the socket
             continue
-        if is_consent(p) and not p["same"]:
-            why = OTHER
-        m = LOGGED.search(p["text"]) if is_consent(p) and p["same"] else None
+        if is_consent(p) and p["odd"]:  # waiting longer can't make it this login's page
+            odd = odd or time.time()
+            if time.time() - odd >= SETTLED:
+                out({"ok": False, "reason": "%s; %s" % (other_request(p), seen(ws))})
+            time.sleep(0.25)
+            continue
+        odd = 0
+        m = LOGGED.search(p["text"]) if is_consent(p) else None
         if m:
             line = " ".join(m.group(0).split())[:200]
             now = (p["at"], fleet_auth_claude.parse_logged_in(line))  # the account only: other text there may change
@@ -346,9 +357,9 @@ SEEN = r"""(() => {
       aria: e.getAttribute('aria-disabled') === 'true', link: !e.matches(ctl)}))};
 })()"""
 MAX_LABELS = 10
-UI_WORDS = set("""authorize authorise allow approve accept agree confirm decline deny reject cancel close back next retry
-    try again continue connect disconnect submit yes no not now log sign in out up login logout with use another different
-    switch to and the this app google apple microsoft email sso passkey claude code account access""".split())
+UI_WORDS = set("""authorize authorise allow approve accept agree confirm decline deny reject cancel close back next
+    retry try again continue connect disconnect submit yes no not now log sign in out up login logout with use another
+    different switch to and the this app google apple microsoft email sso passkey claude code account access""".split())
 
 
 def safe_label(raw):
@@ -392,8 +403,8 @@ def blocks(p, want):
     why = []
     if not is_consent(p):
         why.append("not the approval page" if fleet_auth_claude.url_ok(p["at"]) else "not on an allowed host")
-    elif not p["same"]:
-        why.append(OTHER)
+    elif p["odd"]:
+        why.append(other_request(p))
     if not same_account(p["text"], want):
         why.append("the account on the page is no longer the one checked")
     if p["n"] != 1:

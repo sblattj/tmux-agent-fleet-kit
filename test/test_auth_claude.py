@@ -213,6 +213,14 @@ class ClaudeLoginCase(unittest.TestCase):
         self.assertIn("no time left to wait", out)
         self.assertNotIn("REAUTH NEEDED", out)
 
+    def test_a_slot_gone_before_the_wait_is_named_not_a_crash(self):
+        kit = load_kit()
+        kit.read_slot = lambda: None  # never this box's real sign-in state
+        why = "this sign-in was ended or its slot was taken over"
+        for stop, want in ((lambda: why, why), (lambda: "", "no time left to wait")):  # gone before, gone in between
+            res = kit.claude._fresh_sign_in(["false"], {"reason": "r"}, {}, 60, "x", "A1", stop)
+            self.assertIn(want, res["reason"])
+
     def test_reauth_needed_reaches_a_file_while_the_login_waits(self):
         path = os.path.join(self.t, "out.txt")
 

@@ -35,7 +35,8 @@ PAGES = {
     # code-shaped label here, since the step reads a code from the callback page's text
 }
 OK = '<button onclick="%s">Authorize</button>' % GO
-SWAP = "<script>document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') %s })</script>"
+SWAP = ("<script>document.addEventListener('visibilitychange', () => {"
+        " if (document.visibilityState === 'visible') %s })</script>")
 PAGES.update({
     "good": HEAD + OK + "<button>Decline</button>",
     "two": HEAD + OK + '<button onclick="%s">Allow</button>' % GO,
@@ -46,15 +47,19 @@ PAGES.update({
     "off-host": HEAD + OK + SWAP % "location.href = location.href.replace('127.0.0.1', 'localhost')",
     "to-sign-in": HEAD + OK + SWAP % "document.body.innerHTML = '<button>Continue with Google</button>'",
 })
-# The real flow's shape (look-only trace for #897): the approval page shows the account for a moment, then its own script
-# goes to /login with a reauth key; that page has the three Continue buttons, and a finished sign-in goes to returnTo.
-LOGIN = "location.href='/login?from=x&amp;reauth=1&amp;returnTo=' + encodeURIComponent(location.pathname + location.search)".replace("&amp;", "&")
+# The real flow's shape (look-only trace for #897): the approval page shows the account for a moment, then its own
+# script goes to /login with a reauth key; that page has the three Continue buttons, and a finished sign-in goes to returnTo.
+LOGIN = ("location.href='/login?from=x&reauth=1&returnTo=' + "
+         "encodeURIComponent(location.pathname + location.search)")
 REAUTH = HEAD.replace("ali***", "WHO***")  # no Authorize button until the fresh sign-in: the trace never saw one
 SIGN_IN = ("<html><body><h1>Sign in</h1><button>Continue with Google</button><button>Continue with Apple</button>"
-           "<button>Continue with email</button><script>setInterval(async () => { if (await (await fetch('/signed')).text()"
-           " === 'yes') location.href = new URLSearchParams(location.search).get('returnTo') }, 200)</script></body></html>")
+           "<button>Continue with email</button><script>setInterval(async () => {"
+           " if (await (await fetch('/signed')).text()"
+           " === 'yes') location.href = new URLSearchParams(location.search).get('returnTo') }, 200)"
+           "</script></body></html>")
 PAGES.update({
-    "late-button": HEAD + SWAP % ("fetch('/visible'); setTimeout(() => document.body.insertAdjacentHTML('beforeend', %s), 1500)"
+    "late-button": HEAD + SWAP % ("fetch('/visible');"
+                                  " setTimeout(() => document.body.insertAdjacentHTML('beforeend', %s), 1500)"
                                   % json.dumps(OK)),
     "ticker": HEAD + "<p>Expires in <i>99</i> s</p>" + OK +
     "<script>setInterval(() => { document.querySelector('i').textContent -= 1 }, 300)</script>",
@@ -62,7 +67,8 @@ PAGES.update({
     "aria": HEAD + OK.replace("<button", "<button aria-disabled=true"),
     "odd-value": HEAD + "<ul><li tabindex=0 value=3 style='height:9px'></li></ul><button>Carol Q. Private</button>",
 })
-PRIVATE = ("otherstate", "Carol", "carol", "example.org", "private-path", "https://", "FAKECODE", "fakestate", "482913", "PAGE-ONLY-WORDS")
+PRIVATE = ("otherstate", "Carol", "carol", "example.org", "private-path", "https://", "FAKECODE",
+           "fakestate", "482913", "PAGE-ONLY-WORDS")
 
 
 def load_step():
@@ -109,8 +115,10 @@ class ButtonPages(TIF.FrontBrowser):
                         body += OK
                     if not case.signed_in():
                         go = LOGIN if name in ("reauth", "late-reauth") else \
-                            LOGIN.replace("/login", "/login/other") if name == "other-login" else LOGIN.replace("&reauth=1", "")
-                        body += SWAP % go if name == "late-reauth" else "<script>setTimeout(() => { %s }, 700)</script>" % go
+                            LOGIN.replace("/login", "/login/other") if name == "other-login" else \
+                            LOGIN.replace("&reauth=1", "")
+                        later = "<script>setTimeout(() => { %s }, 700)</script>"
+                        body += (SWAP if name == "late-reauth" else later) % go
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html")
                 self.end_headers()
@@ -192,7 +200,7 @@ class GuardTest(ButtonPages, unittest.TestCase):
 
     def test_an_approval_page_for_another_request_is_never_clicked(self):
         note, _ = self.refused("other-request")
-        self.assertIn("an approval page for another request", note)
+        self.assertIn("an approval page for another request (state differs)", note)
 
     def test_an_aria_disabled_button_is_never_clicked(self):
         note, _ = self.refused("aria")
@@ -256,7 +264,8 @@ class RuleTest(unittest.TestCase):
         for at, r, t in (("https://claude.ai/login", False, True), ("https://claude.ai/login", True, False),
                          ("https://claude.ai/login/x", True, True), ("http://claude.ai/login", True, True),
                          ("https://claude.com/login", True, True), ("https://a.claude.ai/login", True, True),
-                         ("https://claude.ai.example.com/login", True, True), ("https://x@example.com/login", True, True)):
+                         ("https://claude.ai.example.com/login", True, True),
+                          ("https://x@example.com/login", True, True)):
             self.assertFalse(is_reauth({"at": at, "reauth": r, "returnTo": t}), at)
 
     def test_the_consent_page_is_an_allowed_host_and_the_authorize_path(self):
@@ -279,7 +288,8 @@ class RuleTest(unittest.TestCase):
 
 
 class KilledTest(ButtonPages, unittest.TestCase):
-    """A login killed half way clicks nothing afterwards and leaves no code behind."""
+    """Signals only the child it started, through its Popen. A login killed half way clicks nothing afterwards
+    and leaves no code behind."""
 
     def killed(self, page, sig, ready):
         self.signs_in = False
@@ -288,9 +298,10 @@ class KilledTest(ButtonPages, unittest.TestCase):
         p = subprocess.Popen([TAC.FA, "claude-login", "--reauth-wait", "30"], env=env, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True)
         self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)  # through the Popen only: it never signals a child it has already reaped
         ready(p)
-        pid = next(r for r in self.rows("started"))["id"]
-        os.kill(p.pid, sig)
+        p.send_signal(sig)
         p.wait(30)
         end = time.time() + 15  # the tab goes when the last of the login is gone
         while time.time() < end and any(self.page_base in t.get("url", "") for t in self.browser.pages()):
@@ -300,7 +311,6 @@ class KilledTest(ButtonPages, unittest.TestCase):
         self.assertNotIn("/oauth/code/callback", self.hits)
         self.assertEqual(glob.glob(os.path.join(self.tmp, "fleet-claude-login.*", "code"))
                          if sig != signal.SIGKILL else [], [])
-        return pid
 
     def waiting(self, p):
         for ln in p.stdout:
