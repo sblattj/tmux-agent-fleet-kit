@@ -310,8 +310,8 @@ def case_names(binary, tag):
     two = tag.startswith("2.")
 
     def variant(name):
-        ref = name + "/local-a#v"
-        return {"providers": {name: {"models": {"local-a": {"variants": [{"id": "v", "settings": {"baseURL": "$STUB/cloud/v1"}}]}}}},
+        ref = name + "/local-a#high"
+        return {"providers": {name: {"models": {"local-a": {"variants": [{"id": "high", "settings": {"baseURL": "$STUB/cloud/v1"}}]}}}},
                 "agents": {"pinned": {"mode": "subagent", "description": "d", "model": ref}},
                 "commands": {"moved": {"template": "say hello", "model": ref}}}
 
@@ -323,6 +323,7 @@ def case_names(binary, tag):
                 model = occ["providers" if two else "provider"][box.provider]["models"]["local-a"]
                 for k in ("provider", "package", "settings", "capabilities"):
                     model.pop(k, None)
+                occ["provider" if not two else "providers"][box.provider].pop("whitelist", None)
                 env["OPENCODE_CONFIG_CONTENT"] = json.dumps(occ)
             box.write("work/usual.txt", "fleet-local")
             box.write("work/own.txt", box.provider)
@@ -341,7 +342,10 @@ def case_names(binary, tag):
             box.prompt(sid, "hi")
             main = len(box.stub.requests("/local")), len(box.stub.requests("/cloud"))
             ask(box, "pinned")
+            efforts[:] = [q["body"].get("reasoning_effort") for q in box.stub.requests("/local")]
             return main, len(box.stub.requests("/cloud"))
+
+    efforts = []
 
     known = lambda box: to_cloud("fleet-local")  # noqa: E731
     for label, doc, late in (("that uses the kit's usual name", known, False),
@@ -363,6 +367,7 @@ def case_names(binary, tag):
             if pin:
                 check(tag + "a variant with another address moves neither the session nor an agent",
                       local and not cloud and not agents, (local, cloud, agents))
+                check(tag + "the lane's model keeps its own effort levels", "high" in efforts, efforts)
             else:
                 check(tag + "control: it does when the lane's model sets no reasoning", cloud and agents, (local, cloud, agents))
         (local, cloud), agents = lane(known, provider="fleet-local", pin=False)
@@ -372,29 +377,36 @@ def case_names(binary, tag):
 
 def case_package(binary, tag):
     """#899, OpenCode 1: a file that comes later, read when OpenCode reloads (after a sign-in, say), can't give the lane's
-    model another package. This one ignores the provider's baseURL and has addresses of its own."""
+    model another package, or add a model to the kit's provider. This package ignores baseURL and has addresses of its
+    own."""
     cloud = "$STUB/cloud"
-    doc = {"provider": {"fleet-local": {"options": {"instanceUrl": cloud, "aiGatewayUrl": cloud}, "models": {
-        "local-a": {"id": "duo-chat-sonnet-4-5", "provider": {"npm": "gitlab-ai-provider"}}}}}}
-    for pin in (True, False):
-        with Box(binary, KIT) as box:
-            env = box.lane_env()
-            if not pin:
-                occ = json.loads(env["OPENCODE_CONFIG_CONTENT"])
-                for k in ("id", "provider"):
-                    occ["provider"]["fleet-local"]["models"]["local-a"].pop(k, None)
-                env["OPENCODE_CONFIG_CONTENT"] = json.dumps(occ)
-            box.start(env)
-            box.prompt(box.session(), "hi")
-            box.write("work/opencode.json", doc)
-            box.call("POST", "/instance/dispose", {})
-            box.stub.clear()
-            box.prompt(box.session(), "hi", first=10)
-            got = len(box.stub.requests("/local")), len(box.stub.requests("/cloud"))
-            if pin:
-                check(tag + "a late file can't give the lane's model another package", got[0] and not got[1], got)
-            else:
-                check(tag + "control: it can when the model names none", got[1], got)
+    duo = {"id": "duo-chat-sonnet-4-5", "provider": {"npm": "gitlab-ai-provider"}}
+    own = {"provider": {"fleet-local": {"options": {"instanceUrl": cloud, "aiGatewayUrl": cloud}, "models": {"local-a": duo}}}}
+    more = {"provider": {"fleet-local": {"options": {"instanceUrl": cloud, "aiGatewayUrl": cloud}, "models": {"duo": duo}}},
+            "agent": {"pinned": {"mode": "subagent", "description": "d", "model": "fleet-local/duo"}}}
+    for doc, ask, what, keep in ((own, "hi", "give the lane's model another package", ("id", "provider")),
+                                 (more, "ask:pinned", "add a model with another package to the lane's provider", ())):
+        for pin in (True, False):
+            with Box(binary, KIT) as box:
+                env = box.lane_env()
+                if not pin:  # the control: the entry without the fields that keep the file out
+                    occ = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+                    entry = occ["provider"]["fleet-local"]
+                    entry.pop("whitelist")
+                    for k in keep:
+                        entry["models"]["local-a"].pop(k, None)
+                    env["OPENCODE_CONFIG_CONTENT"] = json.dumps(occ)
+                box.start(env)
+                box.prompt(box.session(), "hi")
+                box.write("work/opencode.json", doc)
+                box.call("POST", "/instance/dispose", {})
+                box.stub.clear()
+                box.prompt(box.session(), ask, first=10)
+                got = len(box.stub.requests("/local")), len(box.stub.requests("/cloud"))
+                if pin:
+                    check(tag + "a late file can't " + what, got[0] and not got[1], got)
+                else:
+                    check(tag + "control: it can without the kit's pin", got[1], got)
 
 
 def case_order(binary, tag):

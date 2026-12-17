@@ -315,7 +315,7 @@ def provider_name(gen, dry=False, env=None):
         with open(path, errors="replace") as f:
             try:
                 name = fleet_opencode_sources.obj(json.load(f)).get("provider")
-            except ValueError:
+            except (ValueError, RecursionError):
                 name = None
         if not re.fullmatch(PROVIDER + "-[0-9a-f]{16}", str(name)):
             raise Refused("FAIL local model: %s does not hold a provider name; delete it and launch again (#899)" % path)
@@ -359,11 +359,23 @@ def looks_up(path):
     """OpenCode reads {file:../x} and "./sub/../../plugin" from the dir it finds the config in, which a link changes."""
     try:
         with open(path, errors="replace") as f:
-            text = f.read().replace("\\/", "/")  # JSON may write a slash as \/
+            text = f.read()
     except OSError:
         return False  # check_sources names a file that can't be read
-    paths = re.findall(r'\{file:([^}]*)\}', text) + re.findall(r'"(\.[^"\n]*)"', text)
+    try:  # every string as OpenCode reads it, so \/ and \u002e count; else the text as it is
+        strings = list(_strings(fleet_opencode_sources.loads(text)))
+    except (ValueError, RecursionError):
+        strings = [text.replace("\\/", "/")]
+    paths = [p for s in strings for p in re.findall(r"\{file:([^}]*)\}", s)] + strings
     return any(os.path.normpath(p.strip()).split("/")[0] == ".." for p in paths)
+
+
+def _strings(v):
+    if isinstance(v, str):
+        yield v
+    elif isinstance(v, (dict, list)):
+        for x in (v.values() if isinstance(v, dict) else v):
+            yield from _strings(x)
 
 
 def no_room(src):
@@ -604,17 +616,18 @@ def merge(occ, spec, t=None, gen="", cwd=None, env=None, text_bytes=0, provider=
                                  preserve_recent_tokens=size["keep"])
     # issue #899: this entry loads last. The model names its id, package and address itself, since any file may give it
     # others and they beat the provider's. v2 also has variants, each with an address of its own: setting `reasoning`
-    # drops those of other files, and only v2's own format has that field.
+    # builds them again from its own effort levels, without those of other files; only v2's own format has that field.
+    # v1 has no random name, so a file can add a model to the kit's provider: the whitelist keeps only the lane's.
     model = {"name": name, "limit": {"context": window, "output": size["output"]}}
     options = {"baseURL": t["endpoint"], "apiKey": "{env:%s}" % key if key else "local"}
     own = {"name": "Fleet local model (#760)", "models": {name: model}}
     if gen == "v2":
         model.update(modelID=name, package="aisdk:" + PACKAGE, settings={"baseURL": t["endpoint"]},
-                     capabilities={"reasoning": {"supported": False}})
+                     capabilities={"reasoning": {"supported": True, "effort": ["low", "medium", "high"]}})
         own.update(package="aisdk:" + PACKAGE, settings=options)
     else:
         model.update(id=name, provider={"npm": PACKAGE, "api": t["endpoint"]})
-        own.update(npm=PACKAGE, options=options)
+        own.update(npm=PACKAGE, options=options, whitelist=[name])
     kind = "providers" if gen == "v2" else "provider"
     occ[kind] = dict(fleet_opencode_sources.obj(occ.get(kind)), **{provider: own})
     occ["model"] = mid

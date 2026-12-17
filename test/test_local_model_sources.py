@@ -406,7 +406,8 @@ class LaneEnv(Case):
     def test_a_path_that_a_link_would_break(self):
         g = self.dir + "/xdg/opencode/"
         for text in ('{"username": "{file:../x}"}', '{"username": "{file:./a/../../x}"}', '{"plugin": ["../x.js"]}',
-                     '{"plugins": ["./a/../../x"]}', '{"plugins": ["..\\/x"]}'):
+                     '{"plugins": ["./a/../../x"]}', '{"plugins": ["..\\/x"]}', '{"plugins": ["\\u002e\\u002e/x"]}',
+                     '{"plugins": [{"path": "a/../../x"}]}', '{"instructions": ["\\u002e./x"]} // c'):
             with self.subTest(text=text):
                 self.write("xdg/opencode/opencode.json", text)
                 self.assertEqual(self.exports()["OPENCODE_CONFIG"], g + "opencode.json")
@@ -440,7 +441,7 @@ class LaneEnv(Case):
         path = self.dir + "/state/local-provider.json"
         with open(path) as f:  # never the bare name: {file:...} would put it in a config
             self.assertEqual(json.loads(f.read()), {"provider": one.partition("/")[0]})
-        for bad in (b"", b"cloudish", b'{"provider": "cloudish"}', b'["x"]', b"\xff\xfe\x00"):
+        for bad in (b"", b"cloudish", b'{"provider": "cloudish"}', b'["x"]', b"\xff\xfe\x00", b"[" * 200000):
             with self.subTest(bad=bad):
                 with open(path, "wb") as f:
                     f.write(bad)
@@ -457,10 +458,10 @@ class LaneEnv(Case):
         own = occ["providers"][p]  # the model repeats what any file may set on it, and drops the variants of other files
         model = own["models"]["local-a"]
         self.assertEqual((model["package"], model["settings"]["baseURL"]), (own["package"], own["settings"]["baseURL"]))
-        self.assertEqual((model["modelID"], model["capabilities"]), ("local-a", {"reasoning": {"supported": False}}))
+        self.assertEqual((model["modelID"], model["capabilities"]), ("local-a", {"reasoning": {"supported": True, "effort": ["low", "medium", "high"]}}))
         own = self.merged(gen="v1")["provider"]["fleet-local"]
         self.assertEqual(own["models"]["local-a"]["provider"], {"npm": own["npm"], "api": own["options"]["baseURL"]})
-        self.assertEqual(own["models"]["local-a"]["id"], "local-a")
+        self.assertEqual((own["models"]["local-a"]["id"], own["whitelist"]), ("local-a", ["local-a"]))
         self.exports(provider=p)
         with open(self.lane("opencode.json")) as f:
             self.assertEqual([r["resource"] for r in json.load(f)["policies"] if r["resource"].startswith("fleet-")], [p, p])
