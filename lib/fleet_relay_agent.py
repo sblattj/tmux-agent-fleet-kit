@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """fleet relay: the relay agent that carries NAME@FLEET messages between fleets over an outbound-only relay (#93).
 
+  every command below takes --relay LABEL          (a second, third ... relay: own endpoint, key, token, peers, agent;
+                                                     `default` is the first one; without it, start, stop, restart, tick,
+                                                     ls, status, check and type cover every relay; #888)
   fleet relay join --name FLEET --endpoint URL [--peer FLEET=PUB[:LANES]]... [--admin-token-file F] [--cloudflare]
                    [--no-tools] [--start]           (one command: tools, init, peers, admit or request, check, start)
   fleet relay init --name FLEET --endpoint URL      (once per fleet: key, token, relay.json; prints pub and token_sha256)
@@ -29,7 +32,7 @@ detached loop that calls fleet_relay.pump_once(cfg, client) until stopped.
 
 `start` checks relay.json and the token file, then launches `_run` detached under the side-run supervisor (`fleet side
 run --host relay --model <self fleet>`), so it outlives the pane that started it and shows in `fleet side ls`. One agent
-per fleet ($FLEET_STATE/relay/agent/lock). Each pump pushes the outbox from its saved byte offset (saved after each
+per relay ($FLEET_STATE/relay/agent/lock, or relays/LABEL/relay/agent/lock for a further relay). Each pump pushes the outbox from its saved byte offset (saved after each
 accepted send), long-polls GET /v1/recv (up to --wait seconds), hands each message to receive() and saves the recv
 cursor only after receive() returned, so a stop or crash at any point resumes without loss; a resend is a relay `dup`
 and a redelivery is dropped by relay/seen.
@@ -107,7 +110,7 @@ VERSION = _version()  # read once: a process that outlives a kit update keeps na
 
 
 def agent_dir():
-    return os.path.join(mesh.state_dir(), "relay", "agent")
+    return _core().relay_dir("agent")
 
 
 def _now_iso():
@@ -655,8 +658,11 @@ def _start(wait, bound, parent):
     except OSError:
         pass
     cmd = [sys.executable, os.path.abspath(__file__), "_run", "--wait", str(wait)]
+    if _core().relay_label():
+        cmd += ["--relay", _core().relay_label()]
+    name = _core().ref(cfg["self"]["name"])
     side_cmd = [sys.executable, os.path.join(HERE, "fleet_side.py"), "run", "--host", "relay",
-                "--model", cfg["self"]["name"], "--bound", str(bound), "--log", os.path.join(d, "log")]
+                "--model", name, "--bound", str(bound), "--log", os.path.join(d, "log")]
     if parent:
         side_cmd += ["--parent", parent]
     code = kit_fingerprint()  # before the launch: never newer than what the agent loads
@@ -669,7 +675,7 @@ def _start(wait, bound, parent):
     row = _side().get(sid) or {}
     _write_atomic(os.path.join(d, "side.json"), json.dumps({"id": sid, "nonce": row.get("nonce"),
                                                                 "code": code, "wait": wait}) + "\n")
-    print("OK relay agent %s %s pid=%s via %s" % (cfg["self"]["name"], sid, kv.get("pid", "?"),
+    print("OK relay agent %s %s pid=%s via %s" % (name, sid, kv.get("pid", "?"),
                                                   safe_url(cfg["relay"]["endpoint"])))
     print("log=%s" % os.path.join(d, "log"))
     return sid, kv.get("pid", "?")
@@ -682,7 +688,8 @@ def cmd_ls(argv):
     if r is None and not os.path.exists(os.path.join(d, "side.json")):
         print("no relay agent")
         return
-    print("%-8s %-5s %s" % ((r or {}).get("id") or "-", "alive" if _alive(r) else "dead", _status_of(d)))
+    print("%-8s %-5s %s%s" % ((r or {}).get("id") or "-", "alive" if _alive(r) else "dead", _status_of(d),
+                              "  relay=%s" % _core().shown() if _many() else ""))
 
 
 def cmd_status(argv):
@@ -858,7 +865,7 @@ def cmd_init(argv):
     cfg_path = core.config_path()
     with _config_lock():  # two inits at once: the second finds the first one's relay.json (#519)
         if os.path.exists(cfg_path):
-            raise AgentError("%s already exists; edit it by hand (or move it away first)" % cfg_path)
+            raise AgentError("%s already exists; edit it by hand (or move it away first)%s" % (cfg_path, _another()))
         pub, digest = _init_files(a.name, a.endpoint, trust)
     print("OK relay.json written: %s" % cfg_path)
     print("name=%s" % a.name)
@@ -875,6 +882,7 @@ def _init_files(name, endpoint, trust_ca_file=None):
     import secrets as _secrets
     core = _core()
     cfg_path = core.config_path()
+    _refuse_same_relay(endpoint)
     sd = core.relay_dir("secrets")
     os.makedirs(sd, mode=0o700, exist_ok=True)
     os.chmod(sd, 0o700)
@@ -890,8 +898,51 @@ def _init_files(name, endpoint, trust_ca_file=None):
            "relay": {"kind": "http", "endpoint": endpoint, "token_file": token_file}, "peers": {}}
     if trust_ca_file:
         cfg["relay"]["trust_ca_file"] = trust_ca_file
+    kind = _type_elsewhere()
+    if kind:  # a personal fleet must not be open to automatic forwarding on a new relay because nobody set its type
+        cfg["self"]["type"] = kind
     _replace_config(cfg_path, cfg)
+    if kind:
+        print("NOTE this fleet is %s on its other relay, so it is on this one too; fleet relay type changes it" % kind)
     return pub, hashlib.sha256(token.encode()).hexdigest()
+
+
+def _other_configs():
+    """(label, raw relay.json) of every relay but the current one; an unreadable one is skipped."""
+    core = _core()
+    here, out = core.relay_label(), []
+    for label in core.relays():
+        if label != here:
+            with core.on_relay(label):
+                doc = _read_json(core.config_path())
+            if isinstance(doc, dict):
+                out.append((label, doc))
+    return out
+
+
+def _refuse_same_relay(endpoint):
+    """Two labels for one relay would be two agents reading one mailbox, so the endpoint must be new."""
+    core = _core()
+    want = check_endpoint(endpoint).lower()
+    for label, doc in _other_configs():
+        theirs = (doc.get("relay") or {}).get("endpoint") if isinstance(doc.get("relay"), dict) else None
+        if isinstance(theirs, str) and theirs.rstrip("/").lower() == want.rstrip("/"):
+            raise AgentError("this fleet is already on that relay (its label here is %s); nothing was written"
+                             % core.shown(label))
+
+
+def _type_elsewhere():
+    """For a further relay: personal when any other relay here says so, else the type another one has, else None."""
+    if not _core().relay_label():
+        return None
+    kinds = [doc["self"].get("type") for _, doc in _other_configs() if isinstance(doc.get("self"), dict)]
+    return next((k for k in _core().FLEET_TYPES if k == "personal" and k in kinds),
+                next((k for k in kinds if k in _core().FLEET_TYPES), None))
+
+
+def _another():
+    """The end of a refusal to join again: how to join a second relay."""
+    return "" if _core().relay_label() else "; to join another relay as well, add --relay LABEL"
 
 
 def cmd_admit(argv):
@@ -1131,8 +1182,8 @@ def cmd_join(argv):
         if os.path.exists(cfg_path):
             cfg = core.load_config()
             if cfg["self"]["name"] != a.name or cfg["relay"]["endpoint"].rstrip("/") != endpoint:
-                raise AgentError("%s is set up for fleet %s on %s; refusing to change it (move it away to start over)"
-                                 % (cfg_path, cfg["self"]["name"], safe_url(cfg["relay"]["endpoint"])))
+                raise AgentError("%s is set up for fleet %s on %s; refusing to change it (move it away to start over)%s"
+                                 % (cfg_path, cfg["self"]["name"], safe_url(cfg["relay"]["endpoint"]), _another()))
             pub = self_pub(cfg)
             digest = hashlib.sha256(core.relay_token(cfg).encode()).hexdigest()
             _step(results, "init", "ok", "reusing %s (fleet %s)" % (cfg_path, a.name))
@@ -1737,8 +1788,7 @@ def tick_lines(now=None):
     1m, 2m, 4m ... up to 1h; after 6 failed in a row it gives up with a WARN until `fleet relay start`.
     Alive with old code (#381): one restart per kit update (_stop_old), counted as the first attempt of that back-off.
     Writes nothing without relay.json."""
-    st = os.environ.get("FLEET_STATE") or os.path.expanduser("~/.local/state/fleet")
-    if not os.path.isfile(os.path.join(st, "relay.json")):
+    if not os.path.isfile(os.path.join(_core().home(), "relay.json")):
         return []
     d = agent_dir()
     if not os.path.isfile(os.path.join(d, "side.json")) or os.path.exists(os.path.join(d, HOLD)):
@@ -1796,19 +1846,190 @@ def cmd_tick(argv):
         print(ln)
 
 
+# ---------------------------------------------------------------- which relay a command is for (#888)
+
+ASIDE = ("start", "stop", "restart", "tick")       # without --relay: every relay, each in its own process
+LOOK = ("status", "ls", "check")                   # without --relay: every relay, one after the other
+ONE = ("rename", "pub", "admit", "revoke")         # with several relays these must name one
+EACH_WAIT_S = 120
+TICK_WAIT_S = 45  # under the 60 s `fleet tick` gives this command
+
+
+def _labels():
+    """The relays this box has: the joined ones, and any whose agent ran before its relay.json was moved away."""
+    core = _core()
+    have = core.relays()
+    try:
+        found = sorted(os.listdir(core.relays_root()))
+    except OSError:
+        found = []
+    for label in [""] + [n for n in found if core.FLEET_NAME.fullmatch(n) and n != core.DEFAULT_RELAY]:
+        with core.on_relay(label):
+            if label not in have and os.path.exists(os.path.join(agent_dir(), "side.json")):
+                have.append(label)
+    return sorted(have)
+
+
+def _many():
+    """True when anything but the plain single relay is here: output then names the relay."""
+    return _labels() not in ([], [""])
+
+
+_HINT = re.compile(r"\bfleet relay (join|start|stop|status|restart|peer|rename|type|tick)(?![\w-])(?! --relay)")
+
+
+def hint(text):
+    """With more than the first relay here, name the current relay in a line for the human: `fleet relay start` gets
+    its --relay, `relay agent` its label. `fleet relay admit` lines go to the relay's admin and stay as they are."""
+    if not _many():
+        return text
+    label = _core().shown()
+    text = _HINT.sub(lambda m: "%s --relay %s" % (m.group(0), label), text)
+    return re.sub(r"(?<!OK )\brelay agent\b(?! \()", "relay agent (%s)" % label, text)
+
+
+class _Hints:
+    """stdout, with hint() applied to what is written."""
+
+    def __init__(self, out):
+        self.out = out
+
+    def write(self, text):
+        return self.out.write(hint(text))
+
+    def __getattr__(self, name):
+        return getattr(self.out, name)
+
+
+def _on(label, fn, argv):
+    """Run one command on one relay; its errors name that relay."""
+    core = _core()
+    with core.on_relay(label):
+        try:
+            return fn(argv) or 0
+        except (AgentError, core.RelayError, ValueError) as e:
+            raise AgentError(hint(str(e)))
+
+
+def _take_relay(argv):
+    """(argv without --relay LABEL, LABEL or None)."""
+    out, label, it = [], None, iter(argv)
+    for a in it:
+        if a == "--relay":
+            label = next(it, "")
+        elif a.startswith("--relay="):
+            label = a[len("--relay="):]
+        else:
+            out.append(a)
+    return out, label
+
+
+def _aside(verb, argv, labels):
+    """The same command for each relay at once, each in a process of its own, so a relay that is down, stuck or badly
+    configured never holds up another. Prints each one's lines; 1 when one failed."""
+    core = _core()
+    runs = [(label, subprocess.Popen([sys.executable, os.path.abspath(__file__), verb, "--relay", core.shown(label)] + argv,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            for label in labels]
+    wait = TICK_WAIT_S if verb == "tick" else EACH_WAIT_S
+    failed, idle, end = 0, 0, time.monotonic() + wait
+    for label, p in runs:
+        try:
+            out, err = p.communicate(timeout=max(1, end - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            out, err = "", "FAIL relay %s: no answer within %ds\n" % (core.shown(label), wait)
+        if p.returncode and ("already running" in err or "is not running" in err):
+            idle += 1  # nothing to do for this one; a failure only when that is so for all
+            out, err = out + err.replace("FAIL ", "NOTE ", 1), ""
+        elif p.returncode:
+            failed += 1
+        sys.stdout.write(out)
+        sys.stdout.flush()
+        sys.stderr.write(err)
+    return 1 if failed or idle == len(runs) else 0
+
+
+def _look(verb, argv, labels):
+    code = 0
+    for label in labels:
+        try:
+            if verb == "check":
+                _on(label, _core().main, [verb] + argv)
+            else:
+                _on(label, COMMANDS[verb], argv)
+        except AgentError as e:
+            sys.stderr.write("FAIL relay %s: %s\n" % (_core().shown(label), e))
+            code = 1
+    return code
+
+
+def _peer_relay(argv):
+    """(label, argv) for `fleet relay peer FLEET[:LABEL] ...` without --relay: the one relay that has the peer."""
+    ap = argparse.ArgumentParser(prog="fleet relay peer", add_help=False)
+    ap.add_argument("fleet", nargs="?")
+    for o in ("--files", "--renamed-to", "--type", "--auto-forward", "--allow", "--disallow"):
+        ap.add_argument(o)
+    ap.add_argument("--allow-default", action="store_true")
+    target = ap.parse_known_args(argv)[0].fleet
+    if not target:
+        return None, argv
+    core = _core()
+    fleet, sep, label = target.partition(":")
+    if sep:
+        argv = [fleet if x == target else x for x in argv]
+    return core.pick_relay(fleet, core.check_label(label) if sep else None), argv
+
+
+def _dispatch(verb, argv, named):
+    """Run `verb` on the relay(s) it is for. `named` is the --relay value, or None."""
+    core = _core()
+    labels = _labels()
+    fn = COMMANDS.get(verb) or (lambda a: core.main([verb] + a))
+    if named is not None:
+        label = core.check_label(named)
+        if label and label not in labels and verb not in ("init", "join"):
+            raise AgentError("no relay %s here (relays: %s); join it with fleet relay join --relay %s"
+                             % (label, ", ".join(core.shown(x) for x in labels) or "none", label))
+        return _on(label, fn, argv)
+    if verb in ("init", "join"):
+        return _on("", fn, argv)
+    if len(labels) < 2:
+        if verb == "peer":
+            label, argv = _peer_relay(argv)
+            return _on(labels[0] if label is None and labels else label or "", fn, argv)
+        return _on(labels[0] if labels else "", fn, argv)
+    if verb == "peer":
+        label, argv = _peer_relay(argv)
+        return _on(label or "", fn, argv)
+    if verb in ASIDE:
+        return _aside(verb, argv, labels)
+    if verb in LOOK or (verb == "type" and not argv):
+        return _look(verb, argv, labels)
+    raise AgentError("this fleet is on %d relays (%s); say which one: fleet relay %s --relay LABEL ..."
+                     % (len(labels), ", ".join(core.shown(x) for x in labels), verb))
+
+
 COMMANDS = {"init": cmd_init, "join": cmd_join, "start": cmd_start, "ls": cmd_ls, "stop": cmd_stop, "status": cmd_status,
             "admit": cmd_admit, "revoke": cmd_revoke, "peer": cmd_peer, "restart": cmd_restart, "tick": cmd_tick, "rename": cmd_rename, "type": cmd_type}
-USAGE = ("usage: fleet relay join --name N --endpoint URL [--peer F=PUB[:LANES]] [--admin-token-file F] [--cloudflare] "
+USAGE = ("usage: fleet relay COMMAND [--relay LABEL] ...   (LABEL: a further relay; `default` is the first one)\n"
+         "  join --name N --endpoint URL [--peer F=PUB[:LANES]] [--admin-token-file F] [--cloudflare] "
          "[--no-tools] [--start] [--trust-ca-file PEM] | init --name N --endpoint URL [--trust-ca-file PEM] | start [--wait S] [--bound 12h] | restart [--dry-run] [--wait S] | ls | status | stop | tick | "
          "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] [--trust-ca-file PEM] | "
          "revoke NAME --admin-token-file F [--trust-ca-file PEM] | peer FLEET [--files on|off] [--renamed-to NEW] [--type personal|company] [--auto-forward on|off] [--allow LANE,LANE | --disallow LANE,LANE | --allow-default] | "
-         "type [personal|company] | rename OLD NEW [--apply] [--grace S] | send PEER|NAME@PEER TEXT|- [--from NAME] |\n"
-         "  send-file [LANE@]FLEET PATH... [--from LANE] [--wait S] | pub | check | account-owner < ACCOUNT\n")
+         "type [personal|company] | rename OLD NEW [--apply] [--grace S] | send PEER[:LABEL]|NAME@PEER[:LABEL] TEXT|- [--from NAME] |\n"
+         "  send-file [LANE@]FLEET[:LABEL] PATH... [--from LANE] [--wait S] | pub | check | account-owner < ACCOUNT\n")
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    named = None
+    if argv[:1] and argv[0] not in ("send", "send-file", "account-owner"):
+        argv, named = _take_relay(argv)
     if argv[:1] == ["_run"]:
+        if named is not None:
+            _core().use_relay(_core().check_label(named))
         return run_main(argv[1:])
     if argv[:1] == ["account-owner"]:
         from fleet_accounts import cli
@@ -1817,23 +2038,27 @@ def main(argv=None):
         _core()
         import fleet_relay_file
         return fleet_relay_file.cli(argv[1:])
-    if not argv or argv[0] not in COMMANDS:
-        core_main = getattr(_core(), "main", None) if argv else None
-        if core_main is not None:  # fleet_relay's own subcommands (keys, config), if it has any
+    core = _core()
+    if not argv or argv[0] not in COMMANDS and argv[0] not in ("pub", "check"):
+        if argv:  # fleet_relay's own `send`, or its usage line
             try:
-                return core_main(argv)
-            except (_core().RelayError, ValueError) as e:
+                return core.main(argv)
+            except (core.RelayError, ValueError) as e:
                 sys.stderr.write("FAIL %s\n" % e)
                 return 1
         sys.stderr.write(USAGE)
         return 2
-    core = _core()
+    plain, sys.stdout = sys.stdout, _Hints(sys.stdout)
     try:
-        COMMANDS[argv[0]](argv[1:])
+        return _dispatch(argv[0], argv[1:], named)
     except (AgentError, core.RelayError) as e:
         sys.stderr.write("FAIL %s\n" % e)
         return 1
-    return 0
+    except ValueError as e:
+        sys.stderr.write("FAIL %s\n" % e)
+        return 1
+    finally:
+        sys.stdout = plain
 
 
 if __name__ == "__main__":

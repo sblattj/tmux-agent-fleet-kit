@@ -71,9 +71,11 @@ def off_entries(ctx):
 
 
 def side_run(desk, state):
-    """A running side run of DESK, which a stop would end. Not the relay agent: `fleet desks restart` starts it again."""
-    relay = core.read_object(state / "relay/agent/side.json")[0].get("id") if desk not in RETIRED else None
-    return any(run.get("status") in fleet_side_lifecycle.LIVE and fleet_side.whose(run) is not False and run.get("id") != relay
+    """A running side run of DESK, which a stop would end. Not a relay agent: `fleet desks restart` starts them again."""
+    files = [state / "relay/agent/side.json", *state.glob("relays/*/relay/agent/side.json")]
+    relay = {core.read_object(path)[0].get("id") for path in files} if desk not in RETIRED else ()
+    return any(run.get("status") in fleet_side_lifecycle.LIVE and fleet_side.whose(run) is not False
+               and (run.get("id") is None or run["id"] not in relay)
                for run in fleet_side.rows(desk))
 
 

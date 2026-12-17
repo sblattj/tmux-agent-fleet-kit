@@ -121,10 +121,14 @@ def active():
     lookup then reports it instead of quietly treating every account as local."""
     if not enabled():
         return False
-    try:
-        return bool(relay.load_config()["peers"])
-    except (OSError, ValueError, RecursionError):
-        return os.path.lexists(relay.config_path())
+    for label in relay.relays():
+        with relay.on_relay(label):
+            try:
+                if relay.load_config()["peers"]:
+                    return True
+            except (OSError, ValueError, RecursionError):
+                return True
+    return False
 
 
 _lock_failed = [None]  # when this process last gave up on the lock
@@ -246,7 +250,7 @@ def _valid_row(name, key, row):
                         and (row["account"] is None or isinstance(row["account"], str))
                         and isinstance(row["asks"], list) and row["asks"] and all(map(_valid_ask, row["asks"])))
         if name == "owners.json":
-            return bool(relay.FLEET_NAME.match(key) and type(row.get("attempts", 0)) is int
+            return bool(relay.is_ref(key) and type(row.get("attempts", 0)) is int
                         and _number(row.get("attempts", 0), 8) and _number(row.get("next", 0))
                         and _number(row.get("progress", 0)) and (row.get("told") is None or _number(row["told"]))
                         and isinstance(row.get("reason"), (str, type(None))))
@@ -293,7 +297,7 @@ def _paths(*where):
 
 
 def _peers():
-    return [name for name in _names("in") if relay.FLEET_NAME.match(name)]
+    return [name for name in _names("in") if relay.is_ref(name)]
 
 
 def _incoming(failed=None):
@@ -385,7 +389,8 @@ def _question_key(source, account, result):
 
 
 def settle(source, account, item, started=None):
-    """Who gets a new item: ("here", None), ("away", FLEET) or ("hold", None). The caller saves the result before
+    """Who gets a new item: ("here", None), ("away", FLEET) or ("hold", None). FLEET is a stored ref, FLEET:LABEL for a
+    peer on a further relay (#888). The caller saves the result before
     anything acts on the item and never asks again for it. `item` names the item in the hold record only."""
     try:
         result = accounts.lookup(account)
@@ -865,7 +870,7 @@ ALONE = (NO_REASON, dict(REASONS)[NOT_OURS])
 
 def _valid_out(doc):
     _valid_item(doc)
-    if not (relay.FLEET_NAME.match(doc["to"]) and _number(doc["at"]) and isinstance(doc["xfers"], list)
+    if not (relay.is_ref(doc["to"]) and _number(doc["at"]) and isinstance(doc["xfers"], list)
             and _number(doc.get("next", 0)) and type(doc.get("tries", 0)) is int and _number(doc.get("tries", 0), 8)
             and doc.get("reason") in (None, *ALONE)
             and all(isinstance(x, str) and files.XFER.fullmatch(x) for x in doc["xfers"])):
@@ -892,7 +897,8 @@ def reason_text(detail):
 
 
 def send_waiting():
-    """One pass over out/: close what has a receipt, plan a retry for what failed, start what is due."""
+    """One pass over out/ for the current relay's peers: close what has a receipt, plan a retry for what failed, start
+    what is due."""
     on, now = enabled(), time.time()
     with locked():
         owners = _load("owners.json")
@@ -904,6 +910,8 @@ def send_waiting():
             if doc is None:
                 return
             fleet = doc["to"]
+            if relay.split_ref(fleet)[1] != relay.relay_label():
+                return  # another relay's item: that relay's agent sends it, and only there (#888)
             if _there(root() / "kept" / path.name):  # keep-here stopped before it removed this copy
                 path.unlink()
                 return
@@ -961,7 +969,8 @@ def _send(doc):
     with tempfile.TemporaryDirectory(dir=str(root())) as stage:
         path = Path(stage) / files.INBOX_ITEM
         write_private(path, json.dumps({k: doc[k] for k in ("kind", "account", "item")}))
-        files.send_file(SENDER, "%s@%s" % (files.INBOX_INTAKE, doc["to"]), [str(path)], xfer=doc["xfers"][-1])
+        files.send_file(SENDER, "%s@%s" % (files.INBOX_INTAKE, relay.exact(doc["to"])), [str(path)],
+                        xfer=doc["xfers"][-1])
 
 
 # --- mail and chat: the owning fleet -----------------------------------------------------------------------------
@@ -1171,7 +1180,7 @@ def keep_here(fleet):
         counts["maybe"] += bool(doc.get("maybe"))
 
     try:
-        with locked():
+        with relay.on_ref(fleet), locked():  # its transfers are on that peer's relay
             held += _each("item(s)", [row for row in _out() if row[1]["to"] == fleet], keep)
             held += _unreadable(_paths("out"))
             with contextlib.suppress(OSError):  # only tidies up: what was taken back is already safe
@@ -1297,7 +1306,16 @@ USAGE = """fleet inbox routing status [--json]
     Whether account routing is on and what it really routes, the accounts DECIDE was asked about, and what waits for
     which fleet. No bodies. Text messages are never routed: they stay on the fleet that reads them.
 fleet inbox routing keep-here FLEET
-    Stop waiting for that fleet and give what waits to this fleet's INBOX. For the human's shell and DECIDE."""
+    Stop waiting for that fleet and give what waits to this fleet's INBOX. For the human's shell and DECIDE.
+    A fleet on a further relay is FLEET:LABEL, as status shows it."""
+
+
+
+def _is_fleet(value):
+    try:
+        return bool(relay.split_ref(value))
+    except ValueError:
+        return False
 
 
 def main(argv):
@@ -1338,13 +1356,17 @@ def main(argv):
         if doc["received"] or doc["kept"]:
             print("for the next `fleet inbox poll` here: received=%d kept-here=%d" % (doc["received"], doc["kept"]))
         return 0
-    if len(argv) == 2 and argv[0] == "keep-here" and relay.FLEET_NAME.match(argv[1]):
+    if len(argv) == 2 and argv[0] == "keep-here" and _is_fleet(argv[1]):
         role = os.environ.get("FLEET_ROLE") or ""
         if role not in ("", "decide"):
             print("fleet inbox routing: role %s can't do this; only the human's shell and DECIDE can" % role,
                   file=sys.stderr)
             return 3
-        fleet = argv[1]
+        try:
+            fleet = relay.typed_ref(argv[1])
+        except ValueError as error:  # a peer on two relays: the human names the one
+            print("fleet inbox routing: %s" % error, file=sys.stderr)
+            return 1
         calls, items, maybe, held = keep_here(fleet)
         if held:
             print("%d stored item(s) or call(s) can't be read or moved right now. Run this again later." % held)

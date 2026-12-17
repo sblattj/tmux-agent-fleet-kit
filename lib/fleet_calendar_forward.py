@@ -509,6 +509,18 @@ def run(dry_run=False):
         return 2
     if not cfg["enabled"]:
         return skipped("off ([calendar_forward] enabled = true in inbox.toml turns it on)")
+    # A bare primary is a peer on the first relay; FLEET:LABEL is one on a further relay (#888). Never guessed.
+    primary, label = R.split_ref(cfg["primary"])
+    if label and label not in R.relays():
+        print("calendar forward: primary %s: this fleet is on no relay %s" % (cfg["primary"], label), file=sys.stderr)
+        return 1
+    with R.on_relay(label):
+        return _run(cfg, primary, dry_run)
+
+
+def _run(cfg, primary, dry_run):
+    import fleet_inbox as I
+    import fleet_relay as R
     if not os.path.exists(R.config_path()):
         return skipped("no relay.json")
     try:
@@ -516,7 +528,7 @@ def run(dry_run=False):
     except R.RelayError as e:
         print("calendar forward: relay.json: %s" % C.short_error(e), file=sys.stderr)
         return 1
-    me, primary = rcfg["self"]["name"], cfg["primary"]
+    me = rcfg["self"]["name"]
     if primary == me:
         return skipped("this fleet is the primary fleet")
     if primary not in rcfg["peers"]:
@@ -568,7 +580,7 @@ def run(dry_run=False):
                 import fleet_relay_file as RF
                 lane = LANE
                 try:
-                    meta = RF.send_file(lane, "INBOX@%s" % primary, [fp])
+                    meta = RF.send_file(lane, "INBOX@%s" % R.exact(R.ref(primary)), [fp])
                 except ValueError as e:
                     print("calendar forward: not sent: %s" % C.short_error(e), file=sys.stderr)
                     return 1
@@ -578,7 +590,7 @@ def run(dry_run=False):
             notice = "CAL-EVENT %s %s from %s: %d records (%d upsert, %d cancel)" % (
                 xfer, FILE_NAME, me, len(send), ups, len(send) - ups)
             try:
-                R.send(lane, "INBOX@%s" % primary, notice)
+                R.send(lane, "INBOX@%s" % R.exact(R.ref(primary)), notice)
             except ValueError as e:
                 print("calendar forward: file queued, notice not sent: %s" % C.short_error(e), file=sys.stderr)
         for uid, ch in changes.items():
@@ -593,7 +605,7 @@ def run(dry_run=False):
         st["last"] = {"at": C.iso(at), "sent": len(send), "upsert": ups, "cancel": len(send) - ups,
                       "sources": len(sources), "failed": failed, "xfer": xfer}
         save_state(st)
-    print("calendar forward: %s%s" % (counts, " to INBOX@%s (xfer %s)" % (primary, xfer) if xfer else "; nothing changed"))
+    print("calendar forward: %s%s" % (counts, " to INBOX@%s (xfer %s)" % (R.ref(primary), xfer) if xfer else "; nothing changed"))
     return 1 if failed and failed == len(sources) else 0
 
 

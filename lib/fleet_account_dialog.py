@@ -544,11 +544,19 @@ def goal_condition(name, entry, sid):
     return line + more if len(line) + len(more) <= 4000 else line
 
 
-def _relay_parent(name):
-    """True when the relay agent runs as a side run of this lane: it ends with the lane's pane (issue #361)."""
+def _relay_homes():
+    """[(its `fleet relay` option, its folder)] of every relay this fleet is on (issue #888)."""
+    d = mesh.state_dir()
+    more = sorted(glob.glob(os.path.join(glob.escape(d), "relays", "*", "relay.json")))
+    return [(["--relay", "default"] if more else [], d)] + [
+        (["--relay", os.path.basename(os.path.dirname(p))], os.path.dirname(p)) for p in more]
+
+
+def _relay_parent(name, home):
+    """True when that relay's agent runs as a side run of this lane: it ends with the lane's pane (issue #361)."""
     d = mesh.state_dir()
     try:
-        with open(os.path.join(d, "relay", "agent", "side.json")) as f:
+        with open(os.path.join(home, "relay", "agent", "side.json")) as f:
             side = json.load(f).get("id")
         row = {}
         with open(os.path.join(d, "sides.jsonl")) as f:
@@ -582,7 +590,7 @@ def fresh(name, entry, sid, pane):
             args.append("--with-goal")
     except Exception as e:
         return "failed: %s, so nothing was pressed" % e
-    relay = _relay_parent(name)
+    relays = [pick for pick, home in _relay_homes() if _relay_parent(name, home)]
     res = press(pane, sid, "exit")
     if res != "exited":
         return res
@@ -592,8 +600,8 @@ def fresh(name, entry, sid, pane):
         if ok or not left or (new and new != pane and _pane_there(new)):
             break
         time.sleep(3)
-    if relay:
-        rok, rout = _fleet_run("relay", "start", "--parent", name, timeout=60)
+    for pick in relays:
+        rok, rout = _fleet_run("relay", "start", "--parent", name, *pick, timeout=60)
         mesh.log("account-dialog %s: relay agent start: %s" % (name, "ok" if rok else rout))
     if not ok:
         return "stopped: Exit was picked and the handoff is %s, but the fresh start failed (%s)" % (hp, out)

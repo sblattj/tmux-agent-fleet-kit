@@ -27,11 +27,14 @@ def is_lane_name(s):
 
 
 def is_source(s):
-    """True for a call's `source`: a lane name (probe, listen, watch and human are lane-shaped too), or NAME@FLEET."""
+    """True for a call's `source`: a lane name (probe, listen, watch and human are lane-shaped too), NAME@FLEET, or
+    NAME@FLEET:RELAY for a fleet on a further relay (#888)."""
     if not isinstance(s, str):
         return False
     name, at, fleet = s.partition("@")
-    return is_lane_name(name) and (not at or FLEET_NAME.fullmatch(fleet) is not None)
+    fleet, colon, relay = fleet.partition(":")
+    return is_lane_name(name) and (not at or FLEET_NAME.fullmatch(fleet) is not None) \
+        and (not colon or FLEET_NAME.fullmatch(relay) is not None)
 
 
 def main(argv):

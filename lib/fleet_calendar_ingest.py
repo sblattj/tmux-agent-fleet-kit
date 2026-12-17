@@ -131,11 +131,11 @@ def load_forward():
 
 
 def drop_root(arg):
+    import fleet_relay
     if arg:
         return arg
-    if os.environ.get("FLEET_RELAY_DROP"):
+    if os.environ.get("FLEET_RELAY_DROP") and not fleet_relay.relay_label():
         return os.environ["FLEET_RELAY_DROP"]
-    import fleet_relay
     try:
         cfg = fleet_relay.load_config()
     except Exception:
@@ -144,8 +144,50 @@ def drop_root(arg):
     return d or fleet_relay.relay_dir("files")
 
 
+def relay_drops(arg=None):
+    """[(relay label, drop dir)], the first relay ("") always there; --drop DIR names one dir of one relay (#888)."""
+    import fleet_relay
+    rows = []
+    for label in dict.fromkeys(["", *fleet_relay.relays()]):
+        with fleet_relay.on_relay(label):
+            rows.append((label, drop_root(None)))
+    if arg:
+        return [next((r for r in rows if os.path.realpath(r[1]) == os.path.realpath(arg)), ("", arg))]
+    return rows
+
+
+def locate(ref, arg=None):
+    """find_transfer over every relay's drop dir. The fleet comes back as a stored ref: FLEET, or FLEET:LABEL for a
+    peer on a further relay. An id found on two relays is refused, like one from two fleets."""
+    import fleet_relay
+    hits, error = [], None
+    for label, drop in relay_drops(arg):
+        try:
+            fleet, xfer, path = find_transfer(ref, drop)
+            hits.append((fleet_relay.ref(fleet, label), xfer, path))
+        except W.Usage as e:
+            error = error or e
+    if not hits:
+        raise error
+    if len(hits) > 1:
+        raise W.Usage("%s names transfers from more than one relay; give its dir (<drop>/<fleet>/<xfer>)" % ref)
+    return hits[0]
+
+
+def own_refs():
+    """This fleet's own name on each relay it is on, as stored refs."""
+    import fleet_relay
+    out = []
+    for label in fleet_relay.relays():
+        with fleet_relay.on_relay(label):
+            me = self_fleet()
+        if me:
+            out.append(fleet_relay.ref(me, label))
+    return out
+
+
 def self_fleet():
-    """This fleet's relay name (relay.json self.name), or None with no relay config."""
+    """This fleet's name on the current relay (relay.json self.name), or None with no relay config."""
     import fleet_relay
     try:
         cfg = fleet_relay.load_config()
@@ -467,21 +509,23 @@ def ingest(fleet, xfer, path, dry_run=False, api=None):
         for n, raw in enumerate(f, 1):
             if raw.strip():
                 lines.append((n, raw))
-    me = self_fleet()
+    import fleet_relay
+    me = own_refs()
     # one way only, and fail closed: with no primary named, or no relay name for this fleet, nothing is written
-    not_primary = fw is not None and (not fw["primary"] or not me or fw["primary"] != me)
-    if fw is None or not_primary or fleet not in fw["fleets"] or fleet == me:
+    not_primary = fw is not None and (not fw["primary"] or fw["primary"] not in me)
+    if fw is None or not_primary or fleet not in fw["fleets"] or fleet in me:
         why = ("calendar forwarding is off" if fw is None else
                "[calendar_forward] primary is not set" if not fw["primary"] else
                "this fleet has no relay name (relay.json self.name)" if not me else
                "this fleet is not the primary fleet" if not_primary else
-               "the primary fleet's own events are not ingested" if fleet == me else
+               "the primary fleet's own events are not ingested" if fleet in me else
                "fleet %s is not opted in" % fleet)
         for n, _ in lines:
             note(n, None, "refused", why)
         return results, 1
-    import fleet_mesh
-    fleet_mesh._check_name(fleet)  # the store file is named for it
+    if not fleet_relay.is_ref(fleet):  # the store file is named for it
+        raise ValueError("invalid fleet name: %r" % (fleet,))
+    sender = fleet_relay.split_ref(fleet)[0]  # the name its records carry
     st = load_state()
     fs = st["fleets"].setdefault(fleet, {"calendar_id": None})
     store = load_store(fleet)
@@ -498,7 +542,7 @@ def ingest(fleet, xfer, path, dry_run=False, api=None):
                 raise Refused("not JSON")
             if isinstance(rec, dict) and isinstance(rec.get("uid"), str) and UID.fullmatch(rec["uid"]):
                 uid = rec["uid"]
-            chk = validate(rec, fleet, fw["attendees"])
+            chk = validate(rec, sender, fw["attendees"])
         except Refused as e:
             note(n, uid, "refused", str(e))
             code = 1
@@ -559,7 +603,7 @@ def parse(argv):
 def cmd_ingest(argv):
     try:
         a = parse(argv)
-        fleet, xfer, path = find_transfer(a["ref"], drop_root(a["drop"]))
+        fleet, xfer, path = locate(a["ref"], a["drop"])
         results, code = ingest(fleet, xfer, path, a["dry_run"])
     except W.Usage as e:
         sys.stderr.write("fleet calendar ingest: %s\n" % e)

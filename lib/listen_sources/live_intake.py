@@ -408,10 +408,14 @@ class Intake:
 
     def _local(self, path, destination=None, retain_route=False):
         if destination is not None:
-            if not relay.FLEET_NAME.fullmatch(destination):
+            if not relay.is_ref(destination):  # FLEET, or FLEET:LABEL for a peer on a further relay (#888)
                 raise ValueError("invalid destination fleet")
-            if destination not in relay.load_config()["peers"]:
+            fleet, label = relay.split_ref(destination)
+            if label and label not in relay.relays():
                 raise ValueError("unknown destination fleet")
+            with relay.on_relay(label):
+                if fleet not in relay.load_config()["peers"]:
+                    raise ValueError("unknown destination fleet")
         st = path.stat()
         now = time.time()
         raw_mtime = st.st_mtime
@@ -488,8 +492,12 @@ class Intake:
             return call_id
 
     def _forward(self, call_id, meta, rows, now):
+        with relay.on_ref(meta["destination"]):  # its transfers and the peer's answers are on that peer's relay
+            self._forward_here(call_id, meta, rows, now)
+
+    def _forward_here(self, call_id, meta, rows, now):
         destination = meta["destination"]
-        capability = relay_file.peer_live_capability(destination)
+        capability = relay_file.peer_live_capability(relay.split_ref(destination)[0])
         if meta.get("forward_failed") or "refused_capability" in meta:
             if not (capability and capability["permitted"] and capability != meta.get("refused_capability")):
                 return
@@ -532,7 +540,7 @@ class Intake:
             with tempfile.TemporaryDirectory(dir=self.root) as stage:
                 path = Path(stage) / RELAY_FILE
                 self._write(path, encode(rows[:meta["transfer_seq"] + 1]))
-                relay_file.send_file(SENDER, RELAY_TARGET + "@" + destination, [str(path)], xfer=xfer)
+                relay_file.send_file(SENDER, RELAY_TARGET + "@" + relay.exact(destination), [str(path)], xfer=xfer)
         except (ValueError, OSError) as exc:
             meta["forward_detail"] = str(exc)
             self._forward_later(call_id, meta, now)
@@ -562,7 +570,8 @@ class Intake:
                 try:
                     meta = self._meta(call_id)
                     if meta.get("transfer"):
-                        relay_file.stop_transfer(meta["transfer"], "kept on this fleet")
+                        with relay.on_ref(fleet):
+                            relay_file.stop_transfer(meta["transfer"], "kept on this fleet")
                     self._clear_transfer(meta)
                     for field in ("queue_after", "retry_count", "forward_failed", "refused_capability", "owed_since",
                                   "forward_detail"):
@@ -580,8 +589,11 @@ class Intake:
         if not meta["destination"]:
             return False
         delivered = meta.get("delivered_seq", -1)
-        if meta.get("transfer") and (relay_file.transfer_state(meta["transfer"]) or {}).get("state") == "delivered":
-            delivered = max(delivered, meta["transfer_seq"])  # a paused source has not recorded it yet
+        if meta.get("transfer"):
+            with relay.on_ref(meta["destination"]):
+                state = (relay_file.transfer_state(meta["transfer"]) or {}).get("state")
+            if state == "delivered":
+                delivered = max(delivered, meta["transfer_seq"])  # a paused source has not recorded it yet
         return rows[-1]["seq"] > delivered
 
     @staticmethod
@@ -803,7 +815,7 @@ class Intake:
         rows = decode_bytes(data)
         call_id = validate(rows)
         previous = len(self._rows(call_id))
-        self._store(rows, "relay:" + fleet)
+        self._store(rows, "relay:" + relay.ref(fleet))
         if len(rows) > previous:
             meta = self._meta(call_id)
             meta["relay_received"] = time.time()
@@ -883,6 +895,14 @@ class Intake:
             self._write(retries_path, json.dumps(retries) + "\n")
 
     def _scan_relay(self, errors):
+        for label in relay.relays():
+            with relay.on_relay(label):
+                try:
+                    self._scan_one_relay(errors)
+                except Exception as exc:  # one relay's bad config leaves the others alone
+                    errors.append("relay%s scan: %s" % (label and " " + label, type(exc).__name__))
+
+    def _scan_one_relay(self, errors):
         if not os.path.isfile(relay.config_path()):
             return
         cfg = relay.load_config()

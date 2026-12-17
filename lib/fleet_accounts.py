@@ -167,6 +167,9 @@ def record_exclusions_for_inspection(cfg):
 
 def _participants(cfg):
     names, keys = exclusions(cfg)
+    if relay.relay_label():  # a further relay shares claims only with a peer turned on by name there (#888):
+        return [name for name, peer in cfg["peers"].items()  # accounts.json was filled in for the first relay's peers
+                if peer.get("account_claims") is True]
     return [name for name, peer in cfg["peers"].items()
             if peer.get("account_claims") is True or (peer.get("account_claims") is not False
                 and name not in names and peer["pub"].hex() not in keys)]
@@ -282,12 +285,12 @@ def _fresh(issued_ns, now_ns):
 
 
 def _problem(fleet, section, detail=None):
-    key = (mesh.state_dir(), fleet, section)
+    key = (mesh.state_dir(), relay.relay_label(), fleet, section)
     if detail is None:
         _PEER_PROBLEMS.discard(key)
     elif key not in _PEER_PROBLEMS:
         _PEER_PROBLEMS.add(key)
-        mesh.log("relay: account claims for %s: %s" % (fleet, detail))
+        relay.log("relay: account claims for %s: %s" % (fleet, detail))
 
 
 def _outgoing(path, fleet):
@@ -476,7 +479,7 @@ class Publisher:
 
     def _settings_error(self, detail):
         if self.settings_problem != detail:
-            mesh.log("relay: " + detail)
+            relay.log("relay: " + detail)
             self.settings_problem = detail
 
     def _flush_receipt(self, cfg, client, fleet, key):
@@ -541,47 +544,70 @@ class Publisher:
         return True
 
 
+def _owners_here(candidate):
+    """(peers on the current relay that claim the account, peers there with no fresh claims), as refs."""
+    cfg = relay.load_config()
+    peers = _participants(cfg) if _enabled(cfg) else []
+    owners, missing = [], []
+    if peers:
+        key = relay.relay_key(cfg)
+        now = time.time_ns()
+        for fleet in peers:
+            try:
+                pair_key = _pair_key(cfg, fleet, key)
+                snapshot = _read_snapshot(_peer_path(fleet, pair_key))
+            except (OSError, ValueError, RecursionError):
+                snapshot = None
+            if snapshot is None or not _fresh(snapshot["issued_ns"], now):
+                missing.append(relay.ref(fleet))
+            elif _fingerprint(pair_key, candidate) in snapshot["claims"]:
+                owners.append(relay.ref(fleet))
+    return owners, missing
+
+
 def lookup(account):
-    """Require a complete view for remote ownership. A local match stays local unless contested."""
+    """Require a complete view for remote ownership. A local match stays local unless contested. Every relay this
+    fleet is on counts (#888): the owner comes back as a stored ref (FLEET, or FLEET:LABEL on a further relay), two
+    owners on different relays are a conflict, and the view must be complete on the owner's own relay, so one relay
+    being down does not stop routing on the other."""
     candidate = _normalize(account)
     if candidate is None:
         return {"status": "unreadable", "owner": None}
 
     try:
         local = _read_local() or ()
-        if not os.path.lexists(relay.config_path()):
-            return {"status": "local" if candidate in local else "unknown", "owner": None}
-        cfg = relay.load_config()
-        this_fleet = cfg["self"]["name"]
-        owners = [this_fleet] if candidate in local else []
-        peers = _participants(cfg) if _enabled(cfg) else []
-        missing = []
-        if peers:
-            key = relay.relay_key(cfg)
-            now = time.time_ns()
-            for fleet in peers:
+        mine = candidate in local
+        have = relay.relays()
+        if not have:
+            return {"status": "local" if mine else "unknown", "owner": None}
+        this_fleet, owners, missing, broken, gaps = None, [], [], False, {}
+        for label in have:
+            with relay.on_relay(label):
                 try:
-                    pair_key = _pair_key(cfg, fleet, key)
-                    snapshot = _read_snapshot(_peer_path(fleet, pair_key))
+                    found, gaps[label] = _owners_here(candidate)
+                    this_fleet = this_fleet or relay.load_config()["self"]["name"]
                 except (OSError, ValueError, RecursionError):
-                    snapshot = None
-                if snapshot is None or not _fresh(snapshot["issued_ns"], now):
-                    missing.append(fleet)
-                elif _fingerprint(pair_key, candidate) in snapshot["claims"]:
-                    owners.append(fleet)
+                    if len(have) == 1:
+                        raise
+                    broken = True
+                    continue
+            owners += found
+            missing += gaps[label]
     except SettingsError as error:
         return {"status": "unreadable", "owner": None, "reason": str(error)}
     except (OSError, ValueError, RecursionError):
         return {"status": "unreadable", "owner": None}
 
-    if len(owners) > 1:
+    if len(owners) + mine > 1:
         return {"status": "conflict", "owner": None}
-    if owners == [this_fleet]:
+    if mine:
         return {"status": "local", "owner": this_fleet}
+    if owners and not gaps[relay.split_ref(owners[0])[1]]:
+        return {"status": "owner", "owner": owners[0]}
     if missing:
         return {"status": "incomplete", "owner": None, "missing": sorted(missing)}
-    if owners:
-        return {"status": "owner", "owner": owners[0]}
+    if broken:
+        return {"status": "unreadable", "owner": None}
     return {"status": "unknown", "owner": None}
 
 
@@ -589,27 +615,37 @@ def summary():
     """What the owner map looks like from here, for `fleet inbox routing status` (issue #495). Counts and fleet names
     only: never an account, a fingerprint or a key. "listed" is None without accounts.json; "problem" names what can't
     be read. Each peer's "claims" is fresh, stale (older than the lease), missing (none received), excluded
-    (account_claims false or a remembered exclusion) or off (this fleet shares no claims)."""
+    (account_claims false or a remembered exclusion) or off (this fleet shares no claims). Peers of a further relay
+    are listed as FLEET:LABEL (#888)."""
     doc = {"listed": None, "problem": None, "relay": False, "claims": False, "peers": {}}
     try:
         local = _read_local()
         doc["listed"] = None if local is None else len(local)
     except SettingsError as error:
         doc["problem"] = str(error)
-    if not os.path.lexists(relay.config_path()):
-        return doc
+    for label in relay.relays():
+        with relay.on_relay(label):
+            _summary_here(doc)
+    return doc
+
+
+def _summary_here(doc):
+    """Add the current relay's part to summary()."""
     try:
         cfg = relay.load_config()
         doc["relay"] = True
-        doc["claims"] = bool(_enabled(cfg))
-        taking = set(_participants(cfg)) if doc["claims"] else set()
+        enabled = bool(_enabled(cfg))
+        doc["claims"] = doc["claims"] or enabled
+        taking = set(_participants(cfg)) if enabled else set()
         key = relay.relay_key(cfg) if taking else None
     except (SettingsError, *_STATE_ERRORS) as error:
-        doc["problem"] = doc["problem"] or ("relay.json or the claim state can't be read (%s)" % type(error).__name__)
-        return doc
+        where = " on relay %s" % relay.relay_label() if relay.relay_label() else ""
+        doc["problem"] = doc["problem"] or ("relay.json or the claim state%s can't be read (%s)"
+                                            % (where, type(error).__name__))
+        return
     now = time.time_ns()
     for fleet, peer in sorted(cfg["peers"].items()):
-        row = {"claims": "off" if not doc["claims"] else "excluded", "accounts": None,
+        row = {"claims": "off" if not enabled else "excluded", "accounts": None,
                "liveIntake": "LIVE-INTAKE" in peer["allow"], "inboxIntake": "INBOX-INTAKE" in peer["allow"],
                "files": bool(peer["files"])}
         if fleet in taking:
@@ -622,8 +658,7 @@ def summary():
             else:
                 row["claims"] = "fresh" if _fresh(snapshot["issued_ns"], now) else "stale"
                 row["accounts"] = len(snapshot["claims"])
-        doc["peers"][fleet] = row
-    return doc
+        doc["peers"][relay.ref(fleet)] = row
 
 
 def cli(argv):

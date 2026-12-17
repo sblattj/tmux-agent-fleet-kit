@@ -235,7 +235,7 @@ FORWARD_DEFAULTS = {"enabled": False, "primary": None, "attendees": "initials", 
                     "full_every_hours": 24,
                     "ingest_fleets": [], "ingest_token": None,
                     "conflicts": False, "conflict_free": False, "conflict_tentative": True}
-_FLEET = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+_FLEET = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}(:[a-z0-9][a-z0-9-]{0,31})?$")  # FLEET:RELAY: on a further relay (#888)
 
 
 def forward_config(path, require_primary=True):
