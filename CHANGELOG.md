@@ -35,6 +35,10 @@
 - Several sends typed on one line in DECIDE work (fixes #896). `send 25 send 26` was refused; now a line made only of `send NUMBER`s, each with its own card on screen, records one approval per number, all or nothing: one number without a card, or with an old one, refuses the whole line and is named. `send 25 26`, `send all` and any other text still approve nothing, each send still does its own reply check, and two drafts for the same chat are pointed out. The info pane's send is unchanged.
 - `fleet auth claude-login` handles Claude asking for a fresh sign-in, and says what it saw when it can't click (fixes #897). With the browser signed in, Claude showed the approval page for a moment and then sent the tab to `claude.ai/login` with a `reauth` key; the step had already read the account, waited 45 s and said only "no enabled Authorize button". Now the account counts after 2 s on the approval page, and that sign-in page prints `REAUTH NEEDED` with the tab id and waits `--reauth-wait SECS` (default 480, at most 600, 0 = fail at once) while AUTH signs in there. The account is then checked from scratch, and the click happens only on an allowed host's approval page for the same request, with the same account and one single visible, enabled approve button, all read again right before the press. Before, the step clicked the first match without looking at the host or the account again. A failure names the button state and the visible labels, quoted only when made of plain sign-in words. A freeze, `fleet auth end`, a stale slot, SIGTERM or SIGHUP now stops a running login before its code is used; before, a killed login could leave a step behind that still clicked Authorize. A custom browser step gets the accepted account in `FLEET_AUTH_CLAUDE_ACCOUNT`, and may answer `"reauth": true`.
 
+### Known issues
+
+- Local OpenCode lanes can still send some text outside the local model. Until the next release, which brings the fix, don't use them for private work (refs #892, #893, #894, #899).
+
 ## v1.0.32 (2026-12-17)
 
 ### Added
