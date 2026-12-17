@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- The account-dialog watcher no longer moves a lane's roster row to a headless `claude -p` the lane started, and no longer asks AUTH about a dialog that is not on screen (fixes #877). With `account_dialog = "copy"`, the no-dialog branch that adopts a Copy pressed by hand took the newest `sessions/<pid>.json` anywhere in the pane's process tree. A lane running `claude -p --no-session-persistence` from its Bash tool (an eval, say) has children that register a session with no transcript, so the roster moved to one of them. Every account read after that failed ("the session's transcript does not say which account started it"), and AUTH got an ask about once a minute: the refusal was handed over, the next round cleared the try because no dialog was up, and the round after asked again. Now `_pane_claude_session` skips any Claude with a Claude above it in the pane's tree and any `sdk-*` entrypoint. The no-dialog adopt waits until the session has a transcript, a roster id with no transcript moves back to the pane's own session (a lane already moved heals on the next round), and a refused adopt with no dialog is logged once and asks no one. New `test/test_account_dialog_child_adopt.py` (7 cases, pure Python with a real process tree: 6 red before, green after; the 7th is a guard that lane output quoting the dialog's title is not the dialog).
+
 ## v1.0.31 (2026-12-16)
 
 ### Changed

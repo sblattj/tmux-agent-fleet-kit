@@ -343,7 +343,9 @@ def _answer(pane, want, gate):
 
 def _pane_claude_session(entry, pane):
     """(claude_pid, session_id) of the live Claude process running inside `pane` (including under a --no-proof wrapper
-    shell), or (None, None)."""
+    shell), or (None, None). Only the pane's own Claude counts: a Claude with another Claude above it in the pane's tree
+    is one the lane started (a headless `claude -p` from its Bash tool registers sessions/<pid>.json too, with a newer
+    updatedAt, no transcript and an sdk-* entrypoint), and so is any sdk-* entrypoint (issue #877)."""
     roots = set()
     pout = mesh._tmux_out("display-message", "-p", "-t", pane, "#{pane_pid}") if pane else None
     if pout and pout.strip().isdigit():
@@ -362,12 +364,14 @@ def _pane_claude_session(entry, pane):
         out = ps.stdout if ps.returncode == 0 else ""
     except (subprocess.TimeoutExpired, OSError):
         out = ""
+    parent = {}
     if out:
         children = {}
         for ln in out.splitlines():
             parts = ln.split()
             if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
                 children.setdefault(int(parts[1]), []).append(int(parts[0]))
+                parent[int(parts[0])] = int(parts[1])
         q = list(tree)
         while q:
             cur = q.pop()
@@ -375,8 +379,8 @@ def _pane_claude_session(entry, pane):
                 if ch not in tree:
                     tree.add(ch)
                     q.append(ch)
-    best = (-1, None, None)
     sdir = os.path.join(mesh._claude_home(), "sessions")
+    found = {}
     for p in sorted(tree):
         try:
             os.kill(p, 0)
@@ -395,7 +399,20 @@ def _pane_claude_session(entry, pane):
         if not isinstance(now, str) or not now:
             continue
         ts = sess.get("updatedAt") or sess.get("sessionSince") or 0
-        key = ts if isinstance(ts, (int, float)) else 0
+        found[p] = (ts if isinstance(ts, (int, float)) else 0, now, str(sess.get("entrypoint") or ""))
+
+    def under_claude(p):
+        seen, cur = set(), parent.get(p)
+        while cur is not None and cur in tree and cur not in seen:
+            if cur in found:
+                return True
+            seen.add(cur)
+            cur = parent.get(cur)
+        return False
+    best = (-1, None, None)
+    for p, (key, now, entry) in sorted(found.items()):
+        if entry.startswith("sdk") or under_claude(p):
+            continue
         if key >= best[0]:
             best = (key, p, now)
     return best[1], best[2]
@@ -712,6 +729,20 @@ def _nudge(name, entry, sid, pane, stop):
         time.sleep(0.3)
 
 
+def _no_adopt(name, sid, pane, now_sid, why):
+    """The pane runs another session than the roster's, with no dialog on screen and no stopped turn, and the kit may
+    not adopt it. That is no AUTH ask: there is no dialog for AUTH to answer, and the lane goes on working (fleet tick's
+    session-changed line shows the mismatch). Logged once per case, then "none" (issue #877: it used to ask AUTH, clear
+    the try because no dialog was up, and ask again every other round)."""
+    row = _row(name, sid, pane)
+    seen = [now_sid, why]
+    if row.get("noAdopt") != seen:
+        row["noAdopt"] = seen
+        _save_try(name, row)
+        mesh.log("account-dialog %s: not adopting session %s, no dialog on screen and no ask: %s" % (name, now_sid, why))
+    return "none"
+
+
 def handle(name, how, only_continue=False, explicit=False):
     """Get lane `name` past the dialog by mode `how` (as pick() reads it for the session's two accounts; explicit: a
     --mode the caller typed); a lane whose turn was refused gets its one message first. The result string; "none" when
@@ -729,10 +760,15 @@ def handle(name, how, only_continue=False, explicit=False):
             if "copy" in (asked, how) and _pane_there(pane):  # adopting a fork that exists presses no Copy
                 cpid, now_sid = _pane_claude_session(e, pane)
                 if now_sid and now_sid != e["session_id"]:
-                    why = refusal(e["session_id"]) or (refusal(now_sid) if mesh._claude_transcript(now_sid) else None)
+                    if not mesh._claude_transcript(now_sid):
+                        return "none"  # nothing to adopt yet (or a headless child): the next round looks again (#877)
+                    # a roster id with no transcript is no session to keep (a wrong adopt, #877): it moves back to the
+                    # pane's own one, which is checked as always
+                    had = mesh._claude_transcript(e["session_id"])
+                    why = (refusal(e["session_id"]) if had else None) or refusal(now_sid)
                     if why:
-                        already = "refused: " + why
-                    elif _adopt_copied_session(name, pane, e["session_id"], e["session_id"], now_sid, cpid):
+                        return _no_adopt(name, sid, pane, now_sid, why)
+                    if _adopt_copied_session(name, pane, e["session_id"], e["session_id"], now_sid, cpid):
                         already = "copied (%s -> %s)" % (e["session_id"], now_sid)
             if not already:
                 return "none"
