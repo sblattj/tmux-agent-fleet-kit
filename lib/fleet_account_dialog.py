@@ -822,7 +822,10 @@ def watches_on():
 
 
 def scan(on):
-    names = mesh.load_roster()
+    # Skip inactive rows before each handler reparses the roster (#865).
+    # Handlers still check the current entry before acting on a live lane.
+    names = {n for n, e in mesh.load_roster().items()
+             if isinstance(e, dict) and e.get("status", "live") == "live"}
     order = [d for d in DESK_ORDER if d in names] + sorted(n for n in names if n not in DESK_ORDER)
     out = []
     for n in order:
