@@ -218,12 +218,14 @@ class TestIsolation(TwoRelays):
         # and back: the hub sees which twin it was, and can answer that address as it stands
         back = {f: self.say(f, "ROUTE", "ROUTE@hub") for f in (self.alpha, self.twin_a)}
         back[self.bravo] = self.say(self.bravo, "ROUTE", "ROUTE@annex")
-        for f, frm in ((self.alpha, "ROUTE@alpha"), (self.twin_a, "ROUTE@twin:default"),
-                       (self.bravo, "ROUTE@bravo:" + LABEL)):
+        for f, frm in ((self.bravo, "ROUTE@bravo:" + LABEL), (self.alpha, "ROUTE@alpha"),
+                       (self.twin_a, "ROUTE@twin:default")):
             self.assertTrue(wait_for(lambda: self.got(self.hub, "ROUTE", back[f])))
             self.assertEqual(self.got(self.hub, "ROUTE", back[f])[0]["from"], frm)
             answer = self.say(self.hub, "ROUTE", frm)
             self.assertTrue(wait_for(lambda: self.got(f, "ROUTE", answer)))
+        for g in self.everyone:
+            self.assertEqual([t for t in back.values() if self.got(g, "ROUTE", t)], [], "passed on to " + g.name)
         self.apart()
 
     def test_a_name_on_both_relays_is_refused_until_the_relay_is_named(self):

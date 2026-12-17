@@ -4020,7 +4020,7 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   never sealed, sent or acked.
 - `relay.json` of a further relay is refused when it shares the token, key (the same file or a copy of it), endpoint or
   files dir of another.
-- A token report (`fleet burn report`) stays on this box and carries the first relay's fleet name.
+- A token report (`fleet burn hourly|top|weekly`) stays on this box and carries the first relay's fleet name.
 - One agent process per relay, each with its own `agent/` files. Without `--relay`, `start`, `stop`, `restart` and `tick`
   run once per relay, side by side (exit 1 if one failed); `status`, `ls`, `check` and `type` print each relay in turn;
   `rename`, `pub`, `admit` and `revoke` exit non-zero until one is named. With one relay the output is as before.
