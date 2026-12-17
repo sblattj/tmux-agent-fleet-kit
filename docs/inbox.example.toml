@@ -71,6 +71,8 @@ cmd = ["my-chat-cache-export"]   # read a local cache sync; never drive the chat
 # sender can't forge one by typing a path), and an exporter that sees FLEET_INBOX_ITEM_ID set prints that one item, seen
 # or not (`fleet inbox attachments texts ID`). The kit checks each file (under roots, regular, <= max_bytes, type from
 # its first bytes) and hands INBOX a path to open only for an image or a PDF; HEIC is converted locally with macOS sips.
+# With no file to give, an item may say why: "attachmentsWhy" (or "why" on an entry with no path) is one of unsent,
+# not-downloaded, no-file, read-error (#884).
 # INBOX adds a one-line description to its FYI with numbers masked; the file never leaves this machine.
 # [attachments]
 # open = true

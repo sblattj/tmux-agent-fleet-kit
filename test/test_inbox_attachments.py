@@ -15,6 +15,7 @@ exporter that prints local JSONL. No message app is touched; the fixtures are ma
                  and card-like numbers in a name are masked
   PrivacyTest    a mail source never passes attachments on; no path reaches the backlog
   ByIdTest       `fleet inbox attachments texts ID` finds an item already seen, through FLEET_INBOX_ITEM_ID
+  ReasonTest     (#884) no empty list without a reason: one test per way an attachment can't be opened
   HeicTest       (macOS with sips) a HEIC photo is converted to a 0600 PNG in the private state dir
 Run: python3 -m unittest test/test_inbox_attachments.py
 """
@@ -264,6 +265,141 @@ class ByIdTest(Base):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("open = true", r.stderr)
         self.assertNotIn(self.att, r.stdout)
+
+
+class ReasonTest(Base):
+    """Issue #884: every path that gives INBOX nothing to open says why, in the list or as a top-level reason."""
+
+    def setUp(self):
+        Base.setUp(self)
+        os.makedirs(os.path.join(self.state, "inbox-poll"), mode=0o700)
+        self.on()
+
+    def test_lookup_before_the_first_poll(self):
+        os.rmdir(os.path.join(self.state, "inbox-poll"))
+        self.msgs([self.att_of(self.png, "image/png")])
+        self.assertEqual(self.lookup()["attachments"][0]["open"], self.png)
+
+    def lookup(self, item_id="m1", rc=0):
+        r = self.fleet("attachments", "texts", item_id, "--json")
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+        return json.loads(r.stdout)
+
+    def empty(self, words, rc=0, item_id="m1"):
+        rec = self.lookup(item_id, rc)
+        self.assertEqual(rec["attachments"], [])
+        self.assertRegex(rec["reason"], words)
+        self.assertEqual((rec["source"], rec["id"]), ("texts", item_id))
+        return rec
+
+    def note(self, att, words):
+        self.msgs([att])
+        rec = self.lookup()
+        self.assertNotIn("reason", rec)
+        self.assertEqual(len(rec["attachments"]), 1)
+        self.assertNotIn("open", rec["attachments"][0])
+        self.assertRegex(rec["attachments"][0]["note"], words)
+
+    def raw(self, **kw):
+        self.msgs([], body="[attachment]", **kw)
+        with open(self.src("msgs.jsonl")) as f:
+            item = json.loads(f.read())
+        if "attachments" not in kw:
+            del item["attachments"]
+        self.jsonl("msgs.jsonl", [dict(item, **kw)])
+
+    def test_unsent_by_the_sender(self):
+        self.raw(attachmentsWhy="unsent")
+        self.empty("unsent")
+        r = self.fleet("attachments", "texts", "m1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"^ATTACH texts m1 \[attachment none reason=.*unsent.*\]\n$")
+
+    def test_flagged_but_no_file_listed(self):
+        self.raw(attachmentsWhy="no-file")
+        self.empty("has no file for it")
+        r = self.fleet("attachments", "texts", "m1")  # a long reason is not cut in the text line
+        self.assertIn('has no file for it"]', r.stdout)
+
+    def test_exporter_could_not_read_its_list(self):
+        self.raw(attachmentsWhy="read-error")
+        self.empty("could not read")
+
+    def test_no_attachment_on_the_message(self):
+        self.raw()
+        self.empty("lists no attachment")
+        self.msgs([])
+        self.empty("lists no attachment")
+        r = self.fleet("attachments", "texts", "m1")
+        self.assertIn("lists no attachment", r.stdout)
+
+    def test_list_is_malformed(self):
+        for bad in ("a.png", {"path": self.png}, 3):
+            with self.subTest(bad=type(bad).__name__):
+                self.jsonl("msgs.jsonl", [{"id": "m1", "time": "2026-01-06T00:00:00Z", "from": "Pat Example",
+                                           "chat": "Pat Example", "body": "x", "thread": "t-a", "attachments": bad}])
+                self.empty("not a list")
+
+    def test_unknown_code_is_never_passed_on_as_text(self):
+        self.raw(attachmentsWhy=INJECTED)
+        self.assertNotIn("wire the money", json.dumps(self.empty("does not know")))
+        self.raw(attachmentsWhy=["unsent"])
+        self.empty("does not know")
+
+    def test_message_not_found(self):
+        self.msgs([self.att_of(self.png, "image/png")])
+        self.empty("no such message", rc=1, item_id="nope")
+
+    def test_exporter_error(self):
+        with open(self.src("reader"), "w") as f:
+            f.write("#!/bin/sh\necho SECRET-DETAIL >&2\nexit 5\n")
+        self.empty("source failed", rc=2)
+        r = self.fleet("attachments", "texts", "m1", "--json")  # the source's own words stay on stderr
+        self.assertNotIn("SECRET-DETAIL", r.stdout)
+        self.assertIn("SECRET-DETAIL", r.stderr)
+
+    def test_not_downloaded(self):
+        self.note({"name": "IMG_9.png", "mime": "image/png", "why": "not-downloaded"}, "not downloaded")
+
+    def test_entry_with_no_path(self):
+        self.note({"name": "IMG_9.png", "mime": "image/png"}, "no path")
+
+    def test_file_missing(self):
+        self.note({"path": os.path.join(self.att, "gone.png"), "mime": "image/png"}, "not on this machine")
+
+    def test_file_unreadable(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads every file")
+        os.chmod(self.png, 0)
+        self.note({"path": self.png, "mime": "image/png"}, "cannot be read")
+
+    def test_unsupported_type(self):
+        for name, data, mime in (("a.caf", b"caff" + b"\0" * 40, "audio/x-caf"), ("b.zip", b"PK\3\4" + b"\0" * 40, None)):
+            with self.subTest(name=name):
+                self.note(dict(self.att_of(self.put(name, data), mime)), "only images and PDFs")
+
+    def test_too_large(self):
+        self.on("max_bytes = 20\n")
+        self.note(self.att_of(self.png, "image/png"), "bigger than max_bytes")
+
+    def test_poll_says_why_too(self):
+        self.raw(attachmentsWhy="unsent")
+        rec = self.poll_json()[0]
+        self.assertNotIn("attachments", rec)
+        self.assertIn("unsent", rec["attachmentsReason"])
+
+    def test_poll_text_line_says_why(self):
+        self.raw(attachmentsWhy="unsent")
+        r = self.fleet("poll", "--source", "texts")
+        self.assertEqual(len(r.stdout.splitlines()), 1, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"\[attachment none reason=.*unsent")
+
+    def test_poll_adds_nothing_to_a_plain_text_or_while_off(self):
+        self.raw()
+        self.assertNotIn("attachmentsReason", self.poll_json()[0])
+        self.config()
+        self.raw(attachmentsWhy="unsent", id="m2")
+        self.assertNotIn("attachmentsReason", self.poll_json()[0])
 
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("sips"), "HEIC conversion needs macOS sips")

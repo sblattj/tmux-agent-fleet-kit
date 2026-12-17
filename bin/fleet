@@ -136,7 +136,8 @@
 #                                                       sends (lib/fleet_inbox.py, issue #346)
 #   fleet inbox attachments SOURCE ID [--json]
 #                                                       one texts item's checked attachments (images and PDFs INBOX
-#                                                       may open), off unless [attachments] open = true (issue #864)
+#                                                       may open), or the reason there is none; off unless
+#                                                       [attachments] open = true (issues #864, #884)
 #   fleet inbox wait --from A,B (--until ISO | --for SECS) [--lane NAME] [--since ISO] [--json]
 #                                                       block until each named peer has a new line in the lane's mesh
 #                                                       inbox or the deadline passes; read-only, exit 0 all replied,

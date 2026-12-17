@@ -16,6 +16,7 @@
 - The info pane lists active lanes first and parked ones below them (fixes #886). Since #713 a parked lane whose goal had waited 2 hours was drawn under WAITING ON SOMEONE, the longest wait first, so in dev mode (`d`) old parked lanes filled the top of view 1 and pushed the working ones down.
   - Those rows now lead the parked section instead, still with their state, holder and age. The one-glance view's WAITING ON YOU, a yes's lanes in the tokens view and `fleet burn-pane` follow the same order, and a short burn pane frame folds parked rows before active lanes. `--json` keeps `pinned`, live rows first.
   - The list opens at its top: an untouched selection no longer drags the view down when its lane moves, `g` shows the heading again, and a picked lane stays selected when it starts to wait, across redraws, resizes and kit updates.
+- `fleet inbox attachments` and `fleet inbox poll` say why there is no attachment to open (fixes #884). A message its sender had unsent keeps its has-attachments flag but loses the file, and the lookup gave `"attachments": []`, exit 0 and no reason. Now an empty list always has a `reason`, every entry has `open` or `note` (audio, video and other types had neither in `--json`), and a missing file no longer reads like a permission problem. A texts exporter can give a fixed code (`attachmentsWhy` on the item, `why` on an entry): `unsent`, `not-downloaded`, `no-file` or `read-error`. A lookup before the first poll no longer fails on a missing state dir.
 
 ## v1.0.32 (2026-12-17)
 
