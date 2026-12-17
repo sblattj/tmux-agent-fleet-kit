@@ -6,7 +6,8 @@
 
 - `fleet desks adopt` can take over a DECIDE desk that died (fixes #895). A desk resumed by hand has roster mode `resume`, and adopt refused it as "no standing desk", although the outbox error had just named that command. Adopt now takes the desk's own row in any mode, and only when the old desk is proven dead, process and pane. A reused pid or pane id, the old session alive outside tmux, or tmux or ps not answering counts as alive and is refused with the reason. `adopt --pane %N` used to replace a desk that was registered and alive; that is refused now too.
 - Approvals don't cross a takeover: every send card shown and every `send N` typed before it is void (also on a draft marked sent, if the mark is undone), and draft numbers are never reused. Two takeovers at once leave one desk, and an old desk that comes back can't preview or approve. Each takeover and refusal is logged in `$FLEET_STATE/desk-adoptions.jsonl`.
-- The outbox refusal "requires the live DECIDE desk" names a command that works in the state it finds: `fleet desks adopt` with the pane or pid that can be adopted, `fleet desks up --only DECIDE` when there is no row or no such session, or where the live desk runs.
+- The outbox refusal "requires the live DECIDE desk" names a command that works in the state it finds: `fleet desks adopt` with the pane or pid that can be adopted, `fleet desks up --only DECIDE` when there is no row or no such session, or where the live desk runs. Leftover processes that hold the desk's name are listed, to end first.
+- A session record that a crash left behind no longer blocks starting a lane or desk of that name when its pid was used again (refs #895).
 
 ## v1.0.35 (2026-12-18)
 

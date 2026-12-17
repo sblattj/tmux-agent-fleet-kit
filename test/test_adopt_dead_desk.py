@@ -35,6 +35,7 @@ import fleet_desk_adopt as adoption  # noqa: E402
 import fleet_name_holder as nh  # noqa: E402
 import fleet_outbox  # noqa: E402
 import fleet_pane_owner as po  # noqa: E402
+import test_jira_mcp_send as jira_mcp  # noqa: E402
 from test_outbox_refused_retry_once import REFUSED  # noqa: E402
 
 SID = jobs.SID
@@ -423,6 +424,32 @@ class Approvals(Jobs):
         self.adopt_ok(new)  # control
 
 
+class JiraText(Jobs, jira_mcp.JiraMcp):
+    """Approved text that waits for the MCP post when the desk is taken over."""
+    for _name in [n for n in dir(jira_mcp.JiraMcp) if n.startswith("test_")]:
+        locals()[_name] = None
+    del _name
+
+    def test_text_approved_before_a_takeover_is_not_handed_out_after_it(self):
+        self.adopt_ok(self.job)
+        attempts = []
+        for mid in ("j1", "j2"):
+            self.ready(mid, key="ABC-" + mid[1:])
+            rc, out = self.approve_from(self.job, self.card_from(self.job, mid), mid)
+            self.assertEqual(rc, 0, out)
+            attempts.append(re.search(r"attempt=(\S+)", self.send(mid)).group(1))
+        self.assertEqual(self.body("j1", attempts[0]).strip(), jira_mcp.TEXT.strip())  # control: handed out while its desk lives
+        self.end(self.job)
+        _, new = self.start_job("new")
+        self.adopt_ok(new)
+        out = self.body("j2", attempts[1], rc=None)
+        print("verdict the approved text after a takeover: %r" % out)
+        self.assertIn("was taken over after attempt", out)
+        self.assertNotIn(jira_mcp.TEXT.strip(), out)
+        self.assertEqual(self.draft("j2")["state"], "delivery-unclear")
+        self.posted("j1", attempts[0], said=jira_mcp.TEXT)  # what was posted before is still recorded
+
+
 class Callers(Jobs):
     def test_only_route_or_the_human_takes_over_and_each_refusal_is_logged(self):
         script = self.root / "helper.sh"
@@ -624,6 +651,56 @@ class Proof(Forged):
         self.run_adopt(pid=400)  # control
         self.assertEqual(self.rows()["DECIDE"]["pid"], 400)
 
+    def test_a_lanes_session_is_refused_whatever_cli_runs_it(self):
+        for cli, command, sid in (("codex", "codex resume %s", WORKER_SID), ("opencode", "opencode -s %s", "ses_abc123DEF"),
+                                  ("opencode", "opencode --session %s", "ses_abc123DEF"),
+                                  ("kiro-cli", "kiro-cli chat --resume-id %s", "sess_" + WORKER_SID)):
+            table = dict(TABLE)
+            table[400] = (1, cli)
+            self.commands[400] = command % sid
+            lane = {"name": "W-1", "role": "worker", "status": "parked", "session_id": sid, "cli": cli}
+            self.refused(self.commands[400], "it runs the session or the name of W-1", pid=400, table=table,
+                         rows={"DECIDE": ROW, "W-1": lane})
+        self.commands[400] = "claude"
+        self.args[400] = (["claude"], ["FLEET_NAME=W-1"])
+        rows = {"DECIDE": ROW, "W-1": {"name": "W-1", "role": "worker", "status": "parked"}}
+        self.refused("launched with the lane's name", "the name of W-1", pid=400, rows=rows)
+        self.args.clear()
+        self.commands[400] = "claude --resume " + SID
+        rows["OLD"] = {"name": "OLD", "role": "decide", "status": "retired", "session_id": SID}
+        self.rows(rows)
+        self.run_adopt(pid=400)  # control: the desk's own session, which its retired row of the same role has too
+        self.assertEqual(self.rows()["DECIDE"]["pid"], 400)
+
+    def test_a_session_record_counts_unless_it_is_older_than_its_process(self):
+        os.mkdir(os.path.join(self.state, "sessions"))
+        born = adoption.proc_start(300)
+        for text, want in (("", "the session record of pid 300 can't be read"), ('{"pid": 3', "of pid 300 can't be read"),
+                           (json.dumps({"pid": 300, "sessionId": SID}), "its session %s runs in pid 300" % SID),
+                           (json.dumps({"pid": 300, "sessionId": "x", "name": "DECIDE"}), "pid 300 runs under the name")):
+            path = os.path.join(self.state, "sessions", "300.json")
+            with open(path, "w") as f:
+                f.write(text)
+            os.utime(path, (born - 5, born - 5))
+            self.refused("a record as old as its process: %r" % text, want, "%2")
+            os.utime(path, (born - 86400, born - 86400))
+            self.rows({"DECIDE": ROW})
+            self.run_adopt("%2")  # a crash left it and the number was used again
+            self.assertEqual(self.rows()["DECIDE"]["pid"], 200)
+        os.rename(path, os.path.join(self.state, "sessions", "200.json"))
+        with open(os.path.join(self.state, "sessions", "200.json"), "w") as f:
+            f.write("{")
+        self.refused("the adopted session's own record", "can't be read, so it may be another lane's", "%2")
+
+    def test_a_desk_launched_with_an_empty_state_dir_is_this_fleets(self):
+        for state in ("FLEET_STATE=", "FLEET_STATE=" + self.state):
+            self.args[300] = (["claude"], ["FLEET_ROLE=decide", state])
+            self.refused(state, "pid 300 runs under the name DECIDE or was launched as it", "%2")
+        self.args[300] = (["claude"], ["FLEET_ROLE=decide", "FLEET_STATE=/elsewhere"])
+        self.rows({"DECIDE": ROW})
+        self.run_adopt("%2")  # control: another fleet's
+        self.assertEqual(self.rows()["DECIDE"]["pid"], 200)
+
     def test_a_row_or_a_list_that_is_damaged_is_refused(self):
         for key, value in (("session_id", 12345678), ("session_id", ["x"]), ("pane", 9)):
             self.refused("%s is %r" % (key, value), "is no text", "%2", rows={"DECIDE": dict(ROW, **{key: value})})
@@ -661,6 +738,23 @@ class Proof(Forged):
         print("verdict a row that changed meanwhile: %s" % cm.exception)
         self.assertIn("changed meanwhile", str(cm.exception))
         self.assertEqual(self.rows()["DECIDE"]["pid"], 300)
+
+    def test_a_desk_or_lane_that_registers_while_adopt_waits_for_the_roster_stops_it(self):
+        for label, row, want in (
+                ("a second DECIDE", {"role": "decide", "pid": 300, "pane": "%3"}, "X-2 (pid 300) is a live DECIDE desk too"),
+                ("a lane for the same session", {"role": "worker", "pid": 200, "pane": "%2"}, "another live lane's session")):
+            def late():
+                self.rows({"DECIDE": ROW, "X-2": dict(row, name="X-2", status="live")})
+                return {"by": "human"}
+            self.rows({"DECIDE": ROW})
+            with self.subTest(label), mock.patch.object(adoption, "_who", side_effect=late), \
+                    mock.patch.object(adoption, "_void") as void:
+                with self.assertRaises(adoption.Refused) as cm:
+                    self.run_adopt("%2")
+                print("verdict %s registers meanwhile: %s" % (label, cm.exception))
+                self.assertIn(want, str(cm.exception))
+                void.assert_not_called()
+                self.assertEqual(self.rows()["DECIDE"], ROW)
 
     def test_no_takeover_without_its_log_line(self):
         with mock.patch.object(adoption, "log_event", side_effect=OSError("full")):
@@ -730,6 +824,39 @@ class NamedCommand(Jobs):
         self.addCleanup(sleeper.kill)
         self.roster({"DECIDE": dict(self.dead_row, pid=sleeper.pid)})
         self.works(self.refusal(), ["desks", "up", "--only", "DECIDE"])
+
+    def test_two_leftovers_hold_the_desks_name(self):
+        """Neither can be adopted because of the other, and fleet launch refuses the name: the refusal says to end them."""
+        left = [self.start_job("left-%d" % i, extra=["-n", "DECIDE"])[1] for i in (1, 2)]
+        out = self.refusal()
+        for pid in left:
+            self.assertRegex(out, r"pid [\d, ]*\b%d\b[\d, ]* runs under that name .* end it first" % pid)
+        rc, said = self.as_who("human", *named(out), *self.more[1:])  # with the launch proof, which checks the name
+        print("verdict the command before they end: rc=%d %r" % (rc, said[-300:]))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("a claude named DECIDE is already live", said)
+        for pid in left:
+            self.end(pid)
+        self.works(out, ["desks", "up", "--only", "DECIDE"])
+
+    def test_an_old_session_record_of_a_number_used_again(self):
+        sessions = Path(self.env["FLEET_CLAUDE_HOME"]) / "sessions"
+        sessions.mkdir()
+        record = sessions / ("%d.json" % self.job)
+        record.write_text(json.dumps({"pid": self.job, "sessionId": SID, "name": "DECIDE"}))
+        rc, said = self.as_who("human", "desks", "up", "--only", "DECIDE", *self.more[1:])
+        self.assertIn("a claude named DECIDE is already live (pid %d" % self.job, said)  # control: a record of now
+        os.utime(record, (time.time() - 86400,) * 2)
+        self.works(self.refusal(), ["desks", "up", "--only", "DECIDE"])
+        self.assertEqual(nh.session_pids(self.env["FLEET_CLAUDE_HOME"], "DECIDE"), [])
+        # the launch proof's own name check, which --no-proof skips
+        fn = subprocess.run(["sed", "-n", "/^session_name_pid()/,/^}/p", FLEET], stdout=subprocess.PIPE, text=True).stdout
+        for age, want in ((86400, ""), (0, str(self.job))):
+            os.utime(record, (time.time() - age,) * 2)
+            got = subprocess.run(["bash", "-c", 'claude_home() { echo "$FLEET_CLAUDE_HOME"; }\n%s\nsession_name_pid DECIDE' % fn],
+                                 env=dict(self.env, ROOT=str(HERE.parent), STATE=str(self.state)),
+                                 stdout=subprocess.PIPE, text=True).stdout
+            self.assertEqual(got, want)
 
     def test_the_desks_session_ended_and_its_pane_is_open(self):
         rc, out = self.as_who("human", "desks", "up", "--only", "DECIDE", *self.more)

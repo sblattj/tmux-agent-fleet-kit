@@ -41,11 +41,13 @@ is the desk's own row. A row is replaced only when plan() proves the old desk de
   pane     the row's pane is not on the fleet's tmux server (or its process ended, or the session being adopted runs in
            it), and no process runs the desk's launch script, which also finds a pane on another tmux server
 Whatever can't be told counts as alive: ps or tmux that don't answer, a pid or pane id something else holds now, a row
-with no pid, a session record that can't be read. A second live row of the desk's role is a refusal too, and so is a
-session that another roster row (live or parked) names: a lane resumed by hand is still that lane. One lock lets one takeover run at a time, and the row is written only if it is still the row the proof
-read. Under the roster lock, taking DECIDE over first voids every send card and unused approval
-(fleet_outbox.void_for_takeover); a desk replaced while its preview runs shows no card. Each takeover
-and each refusal is a line in $FLEET_STATE/desk-adoptions.jsonl.
+with no pid, a session record that can't be read (one older than its process is a crash's leftover and counts for
+nothing). A second live row of the desk's role is a refusal too, and so is a session that another roster row (live or
+parked) names, or one launched with that row's FLEET_NAME: a lane resumed by hand is still that lane. One lock lets one
+takeover run at a time. Under the roster lock the proof is made again, and the row is written only if it is still the
+row the first proof read. There, taking DECIDE over first voids every send card and unused approval
+(fleet_outbox.void_for_takeover); a desk replaced while its preview runs shows no card, and approved Jira text not yet
+handed out stays back. Each takeover and each refusal is a line in $FLEET_STATE/desk-adoptions.jsonl.
 
 What this can't check, as in the outbox caller check: it is an accident guard, not a sandbox. A process of the same user
 that detaches from its lane with a clean environment reads as the human, and one that edits roster.json or the outbox
@@ -73,6 +75,7 @@ PS = "/bin/ps" if os.path.exists("/bin/ps") else "/usr/bin/ps"
 PANE_ID = re.compile(r"^%\d+$")
 GONE = ("parked", "stopped", "gone", "dead", "retired", "closed")
 CLIS = ("claude", "codex", "opencode", "kiro-cli", "agy")
+RECORD_SLACK = 60  # seconds a session record may look older than its process: ps start times can drift
 GATE_ROLES = ("decide", "outbox")  # the desks the outbox caller check trusts by pid
 REGISTRATION_WINDOW = 300  # fleet_outbox._pid_matches_registration: ACP registers its host after ready (180s timeout)
 LOG = "desk-adoptions.jsonl"
@@ -474,20 +477,29 @@ def _claude_homes(table):
 
 def _sessions(table):
     """([(pid, session id, name, file mtime)], [pid]): Claude Code's own records of its running sessions, and the
-    processes whose record can't be read."""
+    processes whose record can't be read. A crash leaves a record behind, so one older than its process (the number was
+    used again) counts for nothing."""
     out, unread = [], []
+
+    def stale(pid, path):
+        start = proc_start(pid) if pid in table else None
+        return start is not None and os.stat(path).st_mtime < start - RECORD_SLACK
     for path in (p for h in _claude_homes(table) for p in glob.glob(os.path.join(glob.escape(h), "sessions", "*.json"))):
         try:
             with open(path) as f:
                 d = json.load(f)
-            if isinstance(d, dict) and _pid(d.get("pid")) and isinstance(d.get("sessionId"), str):
+            if isinstance(d, dict) and _pid(d.get("pid")) and isinstance(d.get("sessionId"), str) \
+                    and not stale(d["pid"], path):
                 out.append((d["pid"], d["sessionId"], _text(d.get("name")), os.stat(path).st_mtime))
         except FileNotFoundError:
             continue
         except (OSError, ValueError, RecursionError):
             stem = os.path.basename(path)[:-5]
-            if stem.isdigit() and int(stem) in table:
-                unread.append(int(stem))
+            try:
+                if stem.isdigit() and int(stem) in table and not stale(int(stem), path):
+                    unread.append(int(stem))
+            except FileNotFoundError:
+                continue
     return out, sorted(unread)
 
 
@@ -500,13 +512,17 @@ def session_of(pid, start, command, sessions):
     return named[-1] if named else None
 
 
+def _word(sid):
+    return re.compile(r"(?:^|[\s=])%s(?:\s|$)" % re.escape(sid))
+
+
 def session_holders(sid, table, commands, sessions, but=None):
     """Processes that hold session sid, other than process `but` and its children: one Claude Code records with it, a fleet
     CLI whose command line has it, or any program that resumes it (ps can name a CLI `node` or by its version). A
     process that started after the table was read counts too."""
     if not sid:
         return []
-    word = re.compile(r"(?:^|[\s=])%s(?:\s|$)" % re.escape(sid))
+    word = _word(sid)
     resumes = re.compile(r"(?:^|\s)(?:--resume|--session-id|--session|-r|resume)(?:=|\s+)%s(?:\s|$)" % re.escape(sid))
     # the shells above the session being adopted and above this command may quote the id
     quoting = set(chain(but, table) if but else ()) | set(chain(os.getpid(), table))
@@ -518,12 +534,11 @@ def session_holders(sid, table, commands, sessions, but=None):
     return sorted(p for p in pids if not (but and under(p, but, table)))
 
 
-def name_holders(name, table, but=None, role=None):
+def name_holders(name, table, but=None, role=None, sessions=((), ())):
     """Processes of this fleet that run as the desk, other than process `but`, its children and the shells above it: a
     claude under its name (`-n DECIDE`, or Claude Code's own session list), or a CLI launched with its FLEET_NAME or its
     role. One whose fleet can't be told counts."""
     import fleet_name_holder as nh
-    home = os.environ.get("FLEET_CLAUDE_HOME") or os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
     args, parents = {}, {p: v[0] for p, v in table.items()}
 
     def args_of(p):
@@ -540,7 +555,7 @@ def name_holders(name, table, but=None, role=None):
 
     found = {p for p in table if nh.holds_name((args_of(p) or ([],))[0], name)
              or table[p][1] in CLIS and launched_as(p)}
-    found |= {p for p in nh.session_pids(home, name) if p in table}
+    found |= {p for p, _, n, _ in sessions[0] if n == name and p in table}
     mine = {p for p in chain(but, table) if p == but or table.get(p, (0, ""))[1] not in CLIS} if but else set()
     return sorted(p for p in found if p not in mine and not (but and under(p, but, table))
                   and not nh.other_fleet(p, nh.canon(state_dir()), parents, args_of))
@@ -565,17 +580,22 @@ def other_desk(name, entry, pane_rows, table, commands, certain=False):
     return None
 
 
-def lane_of_session(name, cand, command, sessions):
-    """Another roster row, live or not, whose session or name this process runs: a lane resumed by hand is that lane."""
+def lane_of_session(name, role, cand, command, sessions):
+    """Another roster row, live or not, whose session or name this process runs: a lane resumed by hand is that lane. Its
+    id counts anywhere in the command line, since each CLI resumes in its own words. A row of the desk's own role that is
+    gone is no lane: the desk's earlier row can have its session."""
     import fleet_name_holder as nh
     records = [(s, n) for p, s, n, _ in sessions[0] if p == cand]
-    ids = set(argv_sessions(command)) | {s for s, _ in records}
-    argv = (nh.procargs(cand) or ([],))[0]
+    argv, env = nh.procargs(cand) or ((), ())
+    launched = [kv.partition("=")[2] for kv in env if kv.startswith("FLEET_NAME=")]
     for other, e in sorted(load_roster().items()):
-        if other != name and isinstance(e, dict) and (
-                e.get("session_id") in ids if isinstance(e.get("session_id"), str) else False):
+        if other == name or not isinstance(e, dict) or (
+                e.get("status") in GONE and str(e.get("role") or "").lower() == role):
+            continue
+        sid = _text(e.get("session_id"))
+        if sid and (any(s == sid for s, _ in records) or _word(sid).search(command)):
             return other
-        if other != name and isinstance(e, dict) and (nh.holds_name(argv, other) or any(n == other for _, n in records)):
+        if other in launched or nh.holds_name(argv, other) or any(n == other for _, n in records):
             return other
     return None
 
@@ -627,9 +647,10 @@ def prove_dead(name, entry, cand, pane_rows, table, commands, sessions):
     blind = [p for p in sessions[1] if sid and not under(p, cand, table)]
     if blind:
         alive("the session record of pid %d can't be read, so it may run session %s; look again" % (blind[0], sid))
-    named = name_holders(name, table, but=cand, role=_role(name, entry))
+    named = name_holders(name, table, but=cand, role=_role(name, entry), sessions=sessions)
     if named:
-        alive("pid %s runs under the name %s or was launched as it" % (", ".join(str(p) for p in named[:5]), name))
+        alive("pid %s runs under the name %s or was launched as it; if that is a leftover and not the desk, end it and "
+              "look again" % (", ".join(str(p) for p in named[:5]), name))
     return {"process": process, "pane": pane_says, "session": "no other process holds session %s" % sid if sid
             else "the row records no session"}
 
@@ -688,7 +709,9 @@ def plan(name, entry, pane_rows, table, commands, pane=None, pid=None):
         raise Refused("%s (%s) is a live %s desk too, or can't be told from one: there is never more than one"
                       % (other + (role.upper(),)))
     command, sessions = commands.get(cand["pid"], ""), _sessions(table)
-    lane = lane_of_session(name, cand["pid"], command, sessions)
+    if cand["pid"] in sessions[1]:
+        raise Refused("the session record of %s can't be read, so it may be another lane's session; look again" % where)
+    lane = lane_of_session(name, role, cand["pid"], command, sessions)
     if lane:
         raise Refused("%s is another lane's session: it runs the session or the name of %s" % (where, lane))
     sid, named = entry.get("session_id") or "", argv_sessions(command)
@@ -764,12 +787,13 @@ def way_in(name):
             entry["pane"], entry["pid"]) if entry.get("pane") else "pid %d, with no pane" % entry["pid"], show)
     sessions = _sessions(table)
     mine, cands = own_cli(table, pane_rows), [x["pane"] for x in c["candidates"]]
+    holders = name_holders(name, table, role=_role(name, entry), sessions=sessions)
     if mine and mine[0] in cands:
         cands = [mine[0]]
     # the desk's own panes, else the caller's session, else whatever still runs the desk's session or name
     for look in (lambda: cands, lambda: [mine[0] or mine[1]] if mine else [],
                  lambda: [p for p in session_holders(entry.get("session_id"), table, commands, sessions)
-                          if table.get(p, (0, ""))[1] in CLIS] or name_holders(name, table)):
+                          if table.get(p, (0, ""))[1] in CLIS] or holders):
         cands, why, hows = look(), why, []
         for x in cands:
             how = {"pane": x} if isinstance(x, str) else {"pid": x}
@@ -795,6 +819,9 @@ def way_in(name):
     if state == po.OWN:
         return "The pane of %s is open but its session is not the registered one%s: %s`fleet desks restart %s`" % (
             name, why, who, name)
+    if holders:  # fleet launch refuses a name that a running claude has
+        start = "pid %s runs under that name or was launched as it, so end it first if it is a leftover and not the desk; " \
+                "then %s" % (", ".join(str(p) for p in holders[:5]), start)
     return "The roster registers no running %s desk%s: %s" % (name, why, start)
 
 
@@ -902,13 +929,17 @@ def adopt(name, pane=None, dry_run=False, pid=None):
         who, new = _who(), {"pid": cand["pid"], "pane": cand["pane"], "start": cand["start"], "session_id": session}
 
         def take(roster):
-            """Under the roster lock: nothing is voided or logged for a row that can't be locked or has changed."""
+            """Under the roster lock: nothing is voided or logged for a row that can't be locked or has changed. The proof
+            is made again here, since another desk or lane may have registered while this waited for the lock."""
             row = roster.get(name)
             if not isinstance(row, dict) or _old(row) != _old(entry) or row.get("role") != entry.get("role"):
                 raise Refused("the %s row changed meanwhile; nothing was adopted, so look again" % name)
+            again = plan(name, row, *_look(), pane=cand["pane"], pid=None if cand["pane"] else cand["pid"])
+            if any(again[k] != cand[k] for k in ("pid", "start", "session")):
+                raise Refused("the session to adopt changed meanwhile; nothing was adopted, so look again")
             voided.append(_void(name, entry))
             try:  # before the row: no takeover without its line
-                log_event("adopted", name, caller=dict(who, by=by), old=_old(entry), proof=cand["proof"],
+                log_event("adopted", name, caller=dict(who, by=by), old=_old(entry), proof=again["proof"],
                           voidedCards=voided[0], new=new)
             except OSError as e:
                 raise Refused("the takeover could not be logged (%s), so nothing was adopted%s" % (

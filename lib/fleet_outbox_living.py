@@ -2227,7 +2227,10 @@ def cmd_jira_body(a):
     ob.require_sender(a.verb)
     with ob.Locked():
         m = ob.get(ob.load_ledger(), a.id)
-        folder, ticket, _, body = ticket_of(m, a.attempt)
+        folder, ticket, approval, body = ticket_of(m, a.attempt)
+        if approval.get("takenOver"):  # #895: an approval from before a takeover posts nothing after it
+            raise ob.Fail("%s: the DECIDE desk was taken over after attempt %s was approved; post nothing, DECIDE asks "
+                          "whether it arrived" % (a.id, a.attempt))
         if not mcp_pending(m):
             raise ob.Fail("%s: the Jira MCP post for attempt %s waited too long and is an unclear delivery now; post "
                           "nothing, DECIDE asks whether it arrived" % (a.id, a.attempt))

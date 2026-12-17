@@ -124,7 +124,7 @@ def other_fleet(pid, state, ppids, args_of):
     pa = args_of(pid)
     if pa:
         for kv in pa[1]:
-            if kv.startswith("FLEET_STATE="):
+            if kv.startswith("FLEET_STATE=") and kv != "FLEET_STATE=":  # an empty one is no state dir, as in bin/fleet
                 return canon(kv[len("FLEET_STATE="):]) != state
     p, hops = ppids.get(pid), 0
     while p and p > 1 and hops < 32:
@@ -161,8 +161,11 @@ def describe(argv):
 
 
 def session_pids(home, name):
+    """Processes that Claude Code's session records in home call NAME. A record older than its process is a crash's
+    leftover whose number was used again, so it names nobody."""
     import glob
     import json
+    import fleet_desk_adopt as adoption
     out = []
     for f in glob.glob(os.path.join(home, "sessions", "*.json")):
         try:
@@ -172,7 +175,12 @@ def session_pids(home, name):
             continue
         p = d.get("pid") if isinstance(d, dict) else None
         if isinstance(d, dict) and d.get("name") == name and isinstance(p, int) and p > 0:
-            out.append(p)
+            start = adoption.proc_start(p)
+            try:
+                if start is None or os.stat(f).st_mtime >= start - adoption.RECORD_SLACK:
+                    out.append(p)
+            except OSError:
+                continue
     return out
 
 

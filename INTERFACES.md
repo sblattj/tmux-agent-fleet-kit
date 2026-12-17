@@ -1483,7 +1483,7 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   posts nothing, writes one post ticket `outbox/jira-mcp/<approval>/` (`body`, the exact approved Markdown, and `ticket.json`
   with id, approval, issue, bodyHash; mkdir, so once per approval) and exits 5. `send` then leaves the draft
   `delivery-unclear` with `mcpPost {attempt, issue, at}`, prints `POST-MCP ID issue=KEY attempt=A` and exits 0. The OUTBOX
-  desk runs `jira-body ID --attempt A` (OUTBOX only; prints the approved text once, after checking the ticket's body against
+  desk runs `jira-body ID --attempt A` (OUTBOX only; refused when DECIDE was taken over after the approval, #895; prints the approved text once, after checking the ticket's body against
   its own hash and the approval row's `bodyHash`; refused a second time, for another attempt, or after the grace), posts it with
   the Atlassian MCP add-comment tool with no comment id, reads it back and runs
   `jira-posted ID --attempt A --comment-id CID --readback-file F|-` (OUTBOX only, once per attempt, only after `jira-body`).
@@ -2285,9 +2285,13 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   Pane: not on the fleet's tmux server, or its process ended, or the adopted session runs in it; and no process runs the desk's
   launch script. Anything else is refused: `<DESK> is not proven dead: <why>. Nothing was adopted`. That covers a pid or pane id
   something else holds, a row with no pid, a session alive outside tmux, a session record that can't be read, and tmux or ps not
-  answering. A second live row of the role (one with no pid counts by its pane) and a session another roster row names are refused. A live registered desk is
-  refused with `registered already`, also for `--pane`. One lock (`.desk-adopt.lock`) runs takeovers one at a time, and the row is
-  written only if it is still the one the proof read. A DECIDE takeover first voids every send card and unused approval in the
+  answering. A session record more than 60 s older than its process is a crash's leftover (the pid was used again) and counts for
+  nothing, here and in the launcher's check that a name is free. A second live row of the role (one with no pid counts by its
+  pane) is refused, and so is a session that another roster row names, whatever CLI runs it: its session id anywhere in the command
+  line or in Claude Code's record, its name, or its `FLEET_NAME` in the process environment (a gone row of the desk's own role
+  aside). A live registered desk is refused with `registered already`, also for `--pane`. One lock (`.desk-adopt.lock`) runs
+  takeovers one at a time; under the roster lock the proof is made again, and the row is written only if it is still the one the
+  first proof read. A DECIDE takeover first voids every send card and unused approval in the
   outbox (draft numbers are never reused); if that fails, nothing is adopted. When the
   roster write itself fails, the cards are void all the same and a `not-adopted` line follows the `adopted` one. `$FLEET_STATE/desk-adoptions.jsonl` (mode 600) gets
   one line per takeover and per refusal: `at, event: adopted|not-adopted|refused, desk, caller {by, why, env, pid}, old {pid, pane,
