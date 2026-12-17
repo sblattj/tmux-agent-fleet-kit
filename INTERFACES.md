@@ -1559,7 +1559,7 @@ each of the two); optional `kind`
 `[switches]` booleans `live` (default false), `mail`, `chat`, `calendar` (default true); `[calendar_forward]` (issue
 #651, see "CAL-EVENT"). Other keys, a bad value or an unknown
 top-level key: `INBOX-ERR <path>: <reason>` on stderr, exit 2. tomllib on 3.11+,
-else a subset parser (`[switches]`, `[calendar_forward]`, `[sources.NAME]`, strings, booleans, numbers, one-line lists; `FLEET_INBOX_TOML_SUBSET=1` forces it).
+else a subset parser (`[switches]`, `[calendar_forward]`, `[attachments]`, `[sources.NAME]`, strings, booleans, numbers, one-line lists; `FLEET_INBOX_TOML_SUBSET=1` forces it).
 A source command prints JSONL to stdout: `id` (required; kept as a string), `time`, `from`, `subject` or `chat`, `body`,
 `thread`, `link`. A line that is not a JSON object with an id is a bad line.
 State: `$FLEET_STATE/inbox-poll/` (dir 700; not `inbox/`, the mesh mailboxes): `seen-<source>.jsonl` (600) one `{"id", "at"}` per seen message, ids only;
@@ -1597,6 +1597,21 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
   reading (uptime or boot id checked); a jump resets it. `.outage` marker: a queue outage is reported once. A drop of an
   approval purges the source's previews; marking runs retry that and delete leftover `.tmp.<pid>` files.
 - `fleet inbox source-enabled live|mail|chat|calendar`: exit 0 on, 1 paused, 2 usage or config error. Prints nothing on 0 and 1.
+- Text message attachments (issue #864, `lib/fleet_inbox_attachments.py`): off unless `inbox.toml` has
+  `[attachments] open = true` (keys: `open` false, `roots` ["~/Library/Messages/Attachments"], `max_bytes` 26214400,
+  `timeout` 30; an unknown key or a bad value is a config error, exit 2). Only a texts source (`is_texts`) passes them on, and
+  only on a raised item: the item's `attachments` list `[{path, name, mime, size}]` becomes `--json` `"attachments":
+  [{name, type, size, kind: image|pdf|other, open: <real path> | note: <why not>}]` and in text one
+  `[attachment <kind> <type> <size> name=<name> open=<path>|note=<why>]` per entry at the end of the INBOX line. `open` only
+  when the real path is under a root, a regular file, at most `max_bytes`, and its first bytes say PNG, JPEG, GIF, WebP or
+  PDF (the exporter's mime never decides; an image mime that its bytes contradict is refused). HEIC/HEIF: converted by
+  macOS `sips` (bounded by `timeout`) to `inbox-poll/attachments/<hash>.png` (dir 700, file 600, pruned after 7 days);
+  without sips a note. Names are folded to one line, cut at 80, 9+ digit runs masked `[number ending NNNN]`; at most 10
+  entries per item. Paths never go to `deferred-*.json`, `seen-*.jsonl`, a relay or a log. The kit never reads a file's content.
+- `fleet inbox attachments SOURCE ID [--json]`: runs the texts source's cmd (with its accepted-list env) plus
+  `FLEET_INBOX_ITEM_ID=ID`, takes the item with that id that the accepted list lets through, and prints its checked list:
+  text `ATTACH <source> <id> [attachment ...]` per entry, `--json` `{source, id, time, from, attachments}`. Exit 0 found,
+  1 no such item, 2 switch off, not a texts source, nothing accepted, a failed cmd or usage.
 - Calendar sources (issue #596, `lib/fleet_calendar.py`): poll drops a line with a `coverage` object, keeps only `id`,
   `time`, `start`, `end`, `allDay`, `status` (confirmed|tentative|cancelled; `cancelled: true` or `method: CANCEL` =
   cancelled), `showAs` (busy|free|tentative|away) and writes `subject` from the times. A start with no zone is read in
