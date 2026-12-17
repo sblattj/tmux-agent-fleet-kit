@@ -3107,7 +3107,7 @@ def pane_runs_lane(pane, to):
         return False
     try:
         cmd = subprocess.run(["ps", "-o", "command=", "-p", out], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             timeout=15, universal_newlines=True).stdout.strip()
+                             timeout=15, universal_newlines=True, errors="replace").stdout.strip()
         kids = subprocess.run(["pgrep", "-P", out], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               timeout=15, universal_newlines=True).stdout.split()
     except (subprocess.TimeoutExpired, OSError):
@@ -3228,7 +3228,7 @@ def restart_pending(to):
         return 0
     pid = int(raw)
     cmd = subprocess.run(["ps", "-ww", "-o", "stat=,command=", "-p", str(pid)], stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, universal_newlines=True, check=False).stdout.strip()
+                         stderr=subprocess.DEVNULL, universal_newlines=True, errors="replace", check=False).stdout.strip()
     if not cmd or cmd.startswith("Z") or "fleet-desks-restart" not in cmd:
         return 0
     return pid
@@ -7994,7 +7994,7 @@ class _Lines:
 def _ps_rows():
     """(pid, ppid, start epoch, command) for every process, via ps."""
     try:
-        out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,lstart=,command="], capture_output=True, text=True,
+        out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,lstart=,command="], capture_output=True, text=True, errors="replace",
                              timeout=10, env=dict(os.environ, LC_ALL="C")).stdout
     except (OSError, subprocess.SubprocessError):
         return []
@@ -8022,7 +8022,7 @@ def _env_lane(pid):
     except OSError:
         pass
     try:
-        out = subprocess.run(["ps", "-p", str(pid), "-wwE", "-o", "command="], capture_output=True, text=True,
+        out = subprocess.run(["ps", "-p", str(pid), "-wwE", "-o", "command="], capture_output=True, text=True, errors="replace",
                              timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return ""

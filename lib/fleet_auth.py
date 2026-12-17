@@ -881,7 +881,7 @@ SHELLS = ("sh", "bash", "zsh", "dash", "fish")
 
 def _ps(pid):
     """(ppid, tty, stat, command name) of a process."""
-    out = subprocess.run(["ps", "-o", "ppid=,tty=,stat=,comm=", "-p", str(pid)], capture_output=True, text=True,
+    out = subprocess.run(["ps", "-o", "ppid=,tty=,stat=,comm=", "-p", str(pid)], capture_output=True, text=True, errors="replace",
                          timeout=10).stdout.split(None, 3)
     return int(out[0]), out[1], out[2], os.path.basename(out[3].strip()).lstrip("-")
 

@@ -1780,7 +1780,8 @@ def cmd_scan(args):
     procs = []
     me = set([os.getpid(), os.getppid()])
     try:
-        ps = subprocess.run(["ps", "-axo", "pid=,args="], stdout=subprocess.PIPE, universal_newlines=True).stdout
+        ps = subprocess.run(["ps", "-axo", "pid=,args="], stdout=subprocess.PIPE, universal_newlines=True,
+                            errors="replace").stdout  # issue #860: another process's argv need not be UTF-8
     except OSError:
         ps = ""
     # The move transaction owns cleanup of its provisional pane while the roster still points at the source.

@@ -134,7 +134,7 @@ def _supervised(row, t):
         return False
     try:
         args = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(sup)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              text=True, timeout=10).stdout.split()
+                              text=True, errors="replace", timeout=10).stdout.split()
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
     return args[-1:] == ["_supervise"] and "fleet_side_run.py" in " ".join(args)

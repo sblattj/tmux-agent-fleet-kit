@@ -85,7 +85,7 @@ def classify(ancestors, who_host):
 
 def process_table():
     """{pid: (ppid, command basename)} from ps; {} when ps fails."""
-    r = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True, text=True)
+    r = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True, text=True, errors="replace")
     table = {}
     for line in r.stdout.splitlines():
         parts = line.split(None, 2)
