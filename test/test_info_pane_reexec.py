@@ -80,7 +80,8 @@ def decoy_env(tmp, extra=None):
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp / "home"), "TERM": "xterm-256color",
            "LANG": "C.UTF-8", "FLEET_STATE": str(tmp / "state"), "FLEET_CONFIG_DIR": str(tmp / "config"),
            "XDG_STATE_HOME": str(tmp / "xdg-state"), "XDG_CONFIG_HOME": str(tmp / "xdg-config"), "NO_COLOR": "1",
-           "FLEET_TMUX_SOCKET": "reexec-test-none", "TMPDIR": str(tmp / "t")}
+           "FLEET_TMUX_SOCKET": "reexec-test-none", "TMPDIR": str(tmp / "t"),
+           "FLEET_INFO_PIECES_OFF": "oneglance"}  # #856: these drive the five views, so dev mode
     for d in ("home", "state", "config", "xdg-state", "xdg-config", "t"):
         (tmp / d).mkdir(parents=True, exist_ok=True)
     env.update(extra or {})

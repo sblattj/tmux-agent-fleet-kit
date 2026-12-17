@@ -561,3 +561,4 @@ test_cost_doctor.py	3.0
 test_signin_view.py	10.0
 test_lane_decisions.py	3.4
 test_lane_decisions_launch.sh	66.5
+test_info_one_glance.py	0.3

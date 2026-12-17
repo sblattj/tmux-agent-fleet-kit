@@ -121,12 +121,14 @@ class Readers(Base):
 class Switches(Base):
     def test_every_piece_on_by_default(self):
         # Q974: the human kept every piece, the 23 structure A pieces and the status line ones, plus the motion switch
-        # (Q989); issue #686 adds usagesubs (view 5's subscription rows), #717 focusbar, each its own switch
+        # (Q989); issue #686 adds usagesubs (view 5's subscription rows), #717 focusbar, #856 oneglance,
+        # each its own switch
         self.assertEqual(self.p.enabled(), self.p.ALL)
-        self.assertEqual(len(self.p.FRAME) + 2, 26)  # the mock's pieces 1 and 2 are workspace and model
+        self.assertEqual(len(self.p.FRAME) + 2, 27)  # the mock's pieces 1 and 2 are workspace and model
         self.assertIn("focusbar", self.p.FRAME)
         self.assertIn("motion", self.p.FRAME)
         self.assertIn("usagesubs", self.p.FRAME)
+        self.assertIn("oneglance", self.p.FRAME)
 
     def test_one_setting_drops_a_piece(self):
         for piece in self.p.PIECES:

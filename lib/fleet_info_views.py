@@ -362,6 +362,8 @@ def screen(m, width, rows, st, views, header=None, on=None, g=None, color=False)
         hint = v.keyhint_of(st) if hasattr(v, "keyhint_of") else getattr(v, "keyhint", None)
         hint = hint or "1-5 views  j/k select  enter %s  ? keys  q quit" % (
             "attach" if v.name in ("lanes", "desks") else "answer" if v.name == "calls" else "-")
+        if st.get("mode") == "dev":  # issue #856: d goes back to the simple mode (D in the calls view)
+            hint += "  D simple" if v.name == "calls" else "  d simple"  # a d there answers the call
         foot.append(hint)  # issue #717: focus shows in the focusbar row, so only that row differs
     bar = [focus_bar(width, st, color)] if "focusbar" in on else []  # issue #717: the reserved top row
     list_rows, detail_rows = split(rows, len(bar) + len(head), len(foot))
@@ -1258,6 +1260,7 @@ class UI:
         """A finished read becomes the model, on the key loop, with the state screen() reads."""
         m, self.roster, self.now = got
         self.on, self.cache = m.get("on"), {}
+        self.m = m
         return m
 
     def session_texts(self, m, name):
@@ -1278,7 +1281,11 @@ class UI:
         return self.cache[name]
 
     def new_state(self):
-        return new_state(self.views)
+        """Issue #856: the pane opens on the simple mode's one-glance view unless the oneglance piece is off."""
+        st = new_state(self.views)
+        st["mode"] = "simple" if "oneglance" in (self.on if self.on is not None else pieces.enabled()) else "dev"
+        st["tokens"] = None
+        return st
 
     def start(self):
         """Issue #683: put the kit's key-injection hooks on this pane's tmux server (lib/fleet_info_pane_send.py)."""
@@ -1326,6 +1333,15 @@ class UI:
         v = view_of(self.views, st["view"])
         if hasattr(v, "idle"):
             v.idle(st, input_waiting)
+        moved = False
+        if st.get("mode") == "simple" and isinstance(getattr(self, "m", None), dict) and "glance" in self.m:
+            try:  # issue #856: a sign-in starting or ending takes the pane over within a second, not a build
+                import fleet_info_glance as gl
+                s = gl.signin_state(time.time())
+                if s != self.m["glance"].get("signin"):
+                    self.m["glance"]["signin"], moved = s, True
+            except Exception:
+                pass
         try:
             new = self.poll_alerts(st)
         except Exception:
@@ -1334,9 +1350,18 @@ class UI:
         if effect and not fx.active(effect, now):
             st.pop("fx", None)
             return True
-        return new or fx.moving(effect, now, self.motion(st))
+        return new or moved or fx.moving(effect, now, self.motion(st))
 
     def apply(self, token, st, m):
+        import fleet_info_glance as gl
+        if st.get("mode") == "simple":  # issue #856
+            out = gl.key(token, st, m, self)
+            if st.get("mode") == "dev":
+                st["legend"] = False
+            return out
+        if st.get("mode") == "dev" and gl.dev_back(token, st, self.views):
+            st["mode"], st["legend"], st["status"] = "simple", False, ""
+            return None
         out = apply(token, st, m, self.views, run=self.run)
         if st.pop("reload", False) and m is not None:
             m["callsView"], m["callsError"] = calls_model()
@@ -1354,7 +1379,13 @@ class UI:
         return [focus_bar(width, st, color)] if "focusbar" in on else []
 
     def screen(self, m, width, rows, g, st, color=False):
-        lines = screen(m, width, rows, st, self.views, on=m.get("on"), g=g or self.g, color=color)
+        if st.get("mode") == "simple":  # issue #856: the one-glance view, tokens by your yes, the sign-in watch
+            import fleet_info_glance as gl
+            on = m.get("on") or pieces.enabled()
+            top = [focus_bar(width, st, color)] if "focusbar" in on else []
+            lines = gl.screen(m, width, rows, st, g or self.g, color, top)
+        else:
+            lines = screen(m, width, rows, st, self.views, on=m.get("on"), g=g or self.g, color=color)
         effect = st.get("fx")
         if not effect:
             return lines
@@ -1399,4 +1430,10 @@ def info(m, now):
     m["usage"] = usage_model(now, weekly, on, ach_rows)
     m["subs"] = usage_subs(now, m) if "usagesubs" in on else None
     m["deskFacts"] = desk_facts(m.get("desks")) if "deskdetail" in on else {}
+    if "oneglance" in on:  # issue #856: the simple mode's own data (needs-you, done today, yes links, cost, sign-in)
+        import fleet_info_glance as gl
+        try:
+            gl.collect(m, now)
+        except Exception as e:
+            m["glance"] = {"error": type(e).__name__}
     return m

@@ -61,7 +61,8 @@ class InfoPaneSend(unittest.TestCase):
         env.update(FLEET_STATE=T + "/state", FLEET_CONFIG_DIR=T + "/config", HOME=T + "/home",
                    FLEET_CLAUDE_HOME=T + "/claude", CODEX_HOME=T + "/codex", TMUX_TMPDIR=T + "/tmx",
                    FLEET_TMUX_SOCKET=cls.sock, FLEET_TMUX_SESSION=SESSION, FLEET_CDP_URL="http://127.0.0.1:1",
-                   FLEET_SIDE_WATCH_SPAWN="0", FLEET_INFO_PANE_ACTIVE_SECS="5")
+                   FLEET_SIDE_WATCH_SPAWN="0", FLEET_INFO_PANE_ACTIVE_SECS="5",
+                   FLEET_INFO_PIECES_OFF="oneglance")  # #856: these drive the five views, so dev mode
         for d in ("state", "config", "home", "claude/projects", "codex", "tmx", "bin"):
             os.makedirs(os.path.join(T, d), exist_ok=True)
         cls.env = env
