@@ -54,7 +54,9 @@ your own profile must find lib/pr-shim/tmux; a profile that puts another tmux fi
 #680: ok on the fleet's own tmux -L socket, where a full-path, env -i and /bin/sh -l tmux with a lane's env each
 miss the fleet session; hint on an old default-socket fleet; blocks when both servers hold the session), and the
 running info pane (info-pane, issue #813: $FLEET_STATE/info-pane.json, which the pane writes; stale when its pid is
-live and it runs an older version than VERSION, ok when it runs this one, no item without a live pane). Issue #669: on a box that runs codex lanes,
+live and it runs an older version than VERSION, ok when it runs this one, no item without a live pane)), and static
+credentials (cred-env, issue #875: CLAUDE_CODE_OAUTH_TOKEN in the fleet tmux server's env, or a static credential in
+a live lane's process env, blocks, named but never printed). Issue #669: on a box that runs codex lanes,
 one codex item per model a codex lane would get, from that codex binary's own catalog (`codex debug models`, no turn,
 lib/fleet_codex_model.py): ok when it lists the model, stale when it does not (an older codex-cli refuses a newer
 model at the first turn), hint when it could not tell (FLEET_CODEX_MODEL_CHECK=0 skips it). Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
@@ -1212,6 +1214,117 @@ def check_roles():
                                                                "those lines", "it is" if len(bad) == 1 else "they are"))]
 
 
+SERVER_CRED_VARS = ("CLAUDE_CODE_OAUTH_TOKEN",)  # bin/fleet SERVER_CRED_STRIP: every lane drops it
+CLAUDE_CRED_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")  # bin/fleet CLAUDE_CRED_STRIP: claude lanes drop these
+
+
+def _process_rows():
+    """{pid: (ppid, command line)} of every process, {} when ps does not answer."""
+    try:
+        ps = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True,
+                            errors="replace", timeout=5, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    rows = [r for r in (line.split(None, 2) for line in ps.splitlines()) if len(r) == 3]
+    return {int(r[0]): (int(r[1]), r[2].strip()) for r in rows if r[0].isdigit() and r[1].isdigit()}
+
+
+def check_cred_env():
+    """Issue #875: CLAUDE_CODE_OAUTH_TOKEN in the fleet tmux server's env (global or the fleet session's) reaches every
+    pane the kit does not start, and a static credential in a live lane's process env (that token, or ANTHROPIC_API_KEY
+    / ANTHROPIC_AUTH_TOKEN in a claude lane) pins the lane to one account over the keychain account Claude Code would
+    use. blocks for each, naming the variable only, never its value. A lane whose env the OS will not show (macOS ps -E
+    prints none for /bin/bash and some other system binaries) is a hint, never ok."""
+    socket = os.environ.get("FLEET_TMUX_SOCKET")
+    if socket is None:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import fleet_tmux_socket
+        socket, _err = fleet_tmux_socket.pick()  # a split socket is check_tmux_socket's finding
+    session = os.environ.get("FLEET_TMUX_SESSION") or "fleet"
+    tmux = ["tmux", *(["-L", socket] if socket and socket != "default" else [])]
+    env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+    out = []
+    held = []
+    try:
+        for scope, args in (("global", ["-g"]), ("session " + session, ["-t", "=" + session])):
+            for k in SERVER_CRED_VARS:  # the API-key twins may be another CLI's own key: lanes drop them
+                r = subprocess.run(tmux + ["show-environment", *args, k], capture_output=True, text=True, timeout=5,
+                                   env=env, stdin=subprocess.DEVNULL)
+                if r.returncode == 0 and r.stdout.startswith(k + "="):
+                    held.append((scope, k))
+        reachable = True
+    except (OSError, subprocess.SubprocessError):
+        reachable = False
+    name = "the fleet tmux server env holds no static credential"
+    where = "tmux " + (("-L " + socket) if socket else "default socket")
+    if not reachable:
+        out.append(item("cred-env", name, where, "ok", detail="tmux not reachable: nothing to check"))
+    elif not held:
+        out.append(item("cred-env", name, where, "ok"))
+    for scope, k in held:
+        flag = "-gu" if scope == "global" else "-t =%s -u" % session
+        out.append(item("cred-env", "%s is set in the fleet tmux server's %s env" % (k, scope), where, "blocks",
+                        "tmux %s set-environment %s %s (then unset it in the shell file that exports it)"
+                        % (" ".join(tmux[1:]), flag, k),
+                        "every pane the server starts inherits it, so the account it names wins over the keychain "
+                        "account; a fleet launch clears %s and lanes unset it, a hand-opened pane keeps it"
+                        % "/".join(SERVER_CRED_VARS)))
+    try:
+        with open(os.path.join(state_dir(), "roster.json")) as f:
+            roster = json.load(f)
+    except (OSError, ValueError):
+        roster = {}
+    lanes = []
+    for lane, row in (roster.items() if isinstance(roster, dict) else []):
+        pid = row.get("pid") if isinstance(row, dict) else None
+        if not isinstance(pid, int) or pid <= 1:
+            continue
+        try:
+            os.kill(pid, 0)
+        except PermissionError:
+            pass
+        except OSError:
+            continue  # not live
+        lanes.append((lane, pid, row.get("cli") or "claude"))
+    if not lanes:
+        return out
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import fleet_outbox  # its _launch_envs: /proc/<pid>/environ on Linux, else ps -E
+    procs = _process_rows()
+    for lane, pid, cli in lanes:
+        # a pane lane's pid is the bash running its window script. The OS shows the env a process started with, so that
+        # bash still shows what its own unset line dropped: the CLI it runs is the one to read
+        pids = [pid]
+        if ("/launch/%s.sh" % lane) in procs.get(pid, (0, ""))[1]:
+            pids = [p for p, (ppid, _cmd) in procs.items() if ppid == pid]
+        try:
+            envs = fleet_outbox._launch_envs(pids)
+        except OSError:
+            continue  # it ended while we looked
+        parts = []
+        for p, env in envs.items():  # ps -E prints the command first, and a prompt there may name a variable
+            cmd = procs.get(p, (0, ""))[1]
+            parts.append(env[len(cmd):] if cmd and env.startswith(cmd) else env)
+        text = "\n".join(parts)
+        if not re.search(r"(^|\s)PATH=", text):
+            out.append(item("cred-env", "lane %s env" % lane, "pid %d" % pid, "hint",
+                            detail="this OS shows no env for that process, so a static credential there can't be ruled out"))
+            continue
+        bad = [k for k in SERVER_CRED_VARS + (CLAUDE_CRED_VARS if cli == "claude" else ())
+               if re.search(r"(^|\s)%s=" % re.escape(k), text)]
+        if not bad:
+            out.append(item("cred-env", "lane %s env" % lane, "pid %d" % pid, "ok"))
+            continue
+        for k in bad:
+            out.append(item("cred-env", "lane %s runs with %s set" % (lane, k), "pid %d" % pid, "blocks",
+                            "fleet park %s, then fleet reopen %s (this kit's launch drops it; an --env that sets it "
+                            "puts it back)" % (lane, lane),
+                            "the lane uses the account that credential names, not the keychain account"))
+    return out
+
+
 def check_desk_layout():
     """Issue #674: roles.toml deska_burn_pane = "on" needs the adaptive desk layout, which lives in tmux session options
     that die with the server. A fleet session without @fleet-desk-layout is a finding; no tmux server, no fleet session
@@ -1532,6 +1645,7 @@ def doctor():
         items.append(unused_item("agy", agy_config(), why))
     items += check_skills() + check_rules(claude) + check_bins()
     items += check_desk_layout()  # issue #674
+    items += check_cred_env()  # issue #875
     if claude:
         items += check_mcp() + check_mesh_twice() + check_rm_waiver() + check_rm_timeout()
     if agy:
