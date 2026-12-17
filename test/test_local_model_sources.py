@@ -357,8 +357,7 @@ class LaneEnv(Case):
         self.assertEqual(list(doc), ["policies"])
         self.assertEqual([(p["action"], p["resource"], p["effect"]) for p in doc["policies"]], [
             ("provider.use", "*", "deny"), ("provider.use", "fleet-local", "allow"),
-            ("mcp.use", "*", "deny"), ("mcp.use", "fleet", "allow"), ("mcp.use", "kept", "allow"),
-            ("integration.use", "*", "deny"), ("integration.use", "fleet-local", "allow")])
+            ("mcp.use", "*", "deny"), ("mcp.use", "fleet", "allow"), ("mcp.use", "kept", "allow")])
 
     def test_the_users_files_keep_their_order_and_are_links(self):
         g = self.dir + "/xdg/opencode/"
@@ -466,7 +465,7 @@ class LaneEnv(Case):
         self.assertEqual((own["models"]["local-a"]["id"], own["whitelist"]), ("local-a", ["local-a"]))
         self.exports(provider=p)
         with open(self.lane("opencode.json")) as f:
-            self.assertEqual([r["resource"] for r in json.load(f)["policies"] if r["resource"].startswith("fleet-")], [p, p])
+            self.assertEqual([r["resource"] for r in json.load(f)["policies"] if r["resource"].startswith("fleet-")], [p])
         self.write("xdg/opencode/opencode.json", {"provider": {p: {}}})
         self.refused("declares a provider named", gen="v2", provider=p)
 
@@ -514,12 +513,13 @@ class LaneEnv(Case):
                 if full:
                     os.remove(full)
 
-    def test_web_search_is_denied(self):
+    def test_web_search_stays_as_the_user_has_it(self):
+        # Q1252: a local lane keeps web search; the kit adds no rule for it
         for gen in ("v1", "v2"):
-            for perm in ({"*": "allow"}, "allow"):
+            for perm, web in (({"*": "allow"}, None), ("allow", None), ({"websearch": "deny"}, "deny")):
                 occ = self.merged({"permission": perm}, gen=gen)
-                self.assertEqual([occ["permission"][k] for k in ("*", "websearch", "codesearch")],
-                                 ["allow", "deny", "deny"])
+                self.assertEqual(occ["permission"].get("websearch"), web)
+                self.assertNotIn("codesearch", occ["permission"])
 
 
 if __name__ == "__main__":

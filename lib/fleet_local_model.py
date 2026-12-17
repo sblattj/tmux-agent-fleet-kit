@@ -19,7 +19,7 @@
         given by --env (default: this process's); --gen is the OpenCode generation, --text-bytes the size of the lane's
         first text. Refused (exit 3): a config file that can't be parsed, managed config that sets a model, a provider
         rule the lane can't override, a window the first request does not fit in, a missing plugin.
-        Web search is denied (its queries go to a remote server).
+        Web search stays as the user's config has it (Q1252: its queries go to a remote search service).
         lib/fleet_opencode_compact.py merge runs after this and keeps the lower of this cap and the [compact] threshold.
   python3 fleet_local_model.py lane-env --lane NAME --gen v1|v2 --provider P --dir D --endpoint URL [--mcp A,B]
         Issue #899, run by the lane's own script once its environment is complete: `export` lines for what the lane's
@@ -398,9 +398,10 @@ def no_room(src):
 def rules(mcp, provider=PROVIDER):
     """Issue #899: what a v2 lane may use. v2 lets the earliest loaded rule win and loads OPENCODE_CONFIG_CONTENT last,
     so these go in the first file it loads; they then hold for a command, a subagent's own model, a file written later
-    and a session moved to another directory. No integration: web search providers are integrations too."""
+    and a session moved to another directory. No integration.use rule: in 2.2.5 it gates only providers, which
+    provider.use already covers, and web search providers, which a local lane keeps (Q1252)."""
     out = []
-    for action, allowed in (("provider.use", [provider]), ("mcp.use", sorted(mcp)), ("integration.use", [provider])):
+    for action, allowed in (("provider.use", [provider]), ("mcp.use", sorted(mcp))):
         out += [{"action": action, "resource": r, "effect": e}
                 for r, e in [("*", "deny")] + [(a, "allow") for a in allowed]]
     return out
@@ -663,7 +664,6 @@ def merge(occ, spec, t=None, gen="", cwd=None, env=None, text_bytes=0, provider=
         occ["mcp"] = mcp
     perm = occ.get("permission")
     perm = perm if isinstance(perm, dict) else ({"*": perm} if isinstance(perm, str) else {})
-    perm.update({"websearch": "deny", "codesearch": "deny"})  # issue #899: their queries go to a remote server
     if not t.get("skills"):
         perm["skill"] = "deny"
     occ["permission"] = perm

@@ -254,7 +254,7 @@ def case_rules(binary, tag):
                   sorted({r["path"] for r in box.stub.requests("/mcp")}))
             check(name + "a server the lane turned off is off", not box.stub.requests("/mcp/gone"))
             found = box.call("GET", "/websearch/provider")
-            check(name + "web search has %s" % ("no provider" if ruled else "providers"), bool(found) != ruled, found)
+            check(name + "web search keeps its providers (Q1252)", bool(found), found)  # red before Q1252
             inner, cloud = ask(box, "free")
             check(name + "an agent with no model runs on the local model", inner and not cloud, (inner, cloud))
             for n in ("a/rev", "b/rev", "in-jsonc"):
@@ -430,20 +430,20 @@ def case_order(binary, tag):
 
 
 def case_outside(binary, tag):
-    """#899: a proxy, a stored organisation sign-in and web search, each with and without the part of the lane's
-    environment or config that stops it."""
+    """#899: a proxy and a stored organisation sign-in, each with and without the part of the lane's environment or
+    config that stops it; web search, which the lane keeps (Q1252), with a deny as the control."""
     v1 = tag.startswith("1.")
 
-    def lane(name, drop=(), more=None, prepare=None, act=None, web=False):
+    def lane(name, drop=(), more=None, prepare=None, act=None, deny_web=False):
         with Box(binary, KIT) as box:
             if prepare:
                 prepare(box)
             env = dict(box.lane_env(), **(more or {}))
             for k in drop:
                 env.pop(k, None)
-            if web:
+            if deny_web:
                 occ = json.loads(env["OPENCODE_CONFIG_CONTENT"])
-                occ["permission"].pop("websearch", None)
+                occ["permission"]["websearch"] = "deny"
                 env["OPENCODE_CONFIG_CONTENT"] = json.dumps(occ)
             box.start(env)
             box.prompt(box.session(), "hi", first=10)
@@ -507,10 +507,10 @@ def case_outside(binary, tag):
     check(tag + "a sign-in made inside a local lane keeps the user's other sign-ins", got == ["first", "second"], got)
     got = lane("auth", more={"OPENCODE_AUTH_CONTENT": "{}"}, prepare=keep, act=sign_in)
     check(tag + "control: with the sign-ins hidden it loses them", got == ["second"], got)
-    for web in (False, True):
-        tools = lane("web", more={"OPENCODE_ENABLE_EXA": "1"}, act=tools_of, web=web)
-        check(tag + ("control: web search is offered without the lane's permission" if web else "web search is not offered"),
-              ("websearch" in tools) == web and "bash" in tools, tools)  # red
+    for deny in (False, True):  # Q1252: a local lane keeps web search
+        tools = lane("web", more={"OPENCODE_ENABLE_EXA": "1"}, act=tools_of, deny_web=deny)
+        check(tag + ("control: a websearch deny takes it away" if deny else "web search is offered"),
+              ("websearch" in tools) != deny and "bash" in tools, tools)  # red before Q1252
 
 
 def binaries():
