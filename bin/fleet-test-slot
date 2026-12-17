@@ -17,13 +17,16 @@ and a few things that exist once per box. Slots meter the first, locks the secon
 take    claims a free slot 1..N and prints `SLOT K/N holder=H jobs=J`. J is this slot's share of the cores
         (cores / N, at most 16): pass it to run_all as -j, so N runs at once do not oversubscribe the box. A holder
         that already holds a slot gets that slot back (take is idempotent per holder; run, per holder and pid). With every slot held it waits
-        up to --wait seconds (default 0), then prints `BUSY: all N slots held` and the holders, exit 3.
+        up to --wait seconds (default 0), then prints `BUSY: all N slots held` and the holders, exit 3. Waiters are
+        served first come, first served (issue #885): a new caller goes behind them, so with --wait 0 it is BUSY too
+        when every free slot is an earlier waiter's.
 done    frees the holder's slot (or slot K). Exit 1 when it held none.
 lock    takes the exclusive lock NAME (one holder at a time): `orbstack:MACHINE` for one OrbStack machine,
         `browser` for a test that drives a real browser, `port:NNNN` for a fixed port. Prints `LOCK NAME holder=H`,
         or waits like take and ends with `BUSY: lock NAME held by ...`, exit 3.
 unlock  frees the lock. Exit 1 when the holder did not hold it.
-status  prints every slot and lock with its holder, pid, age and whether it is stale; exit 0.
+status  prints every slot, the queue of waiters in order, and every lock, with holder, pid, age and whether it is stale;
+        exit 0.
 run     takes a slot (unless --no-slot) and every --lock for this process, runs CMD with FLEET_TEST_SLOT=K and
         FLEET_TEST_SLOT_JOBS=J in its environment, frees them all when CMD ends (also on TERM, INT or HUP, which it
         passes on to CMD), and exits with CMD's code; when CMD died by a signal it dies by the same signal. Default --wait 7200: a
@@ -41,7 +44,14 @@ none: a lane that takes a slot in one command and runs tests in later ones has n
 than its --ttl (default 7200 s). Every claim happens under one flock on $FLEET_STATE/test-slots/.mutex, so two takers
 never get the same slot.
 
-State: $FLEET_STATE/test-slots/slot-K.json and lock-NAME.json, each {holder, pid, started, ttl, jobs, note}.
+The queue (issue #885) is one ticket file per waiting process, numbered under that flock and touched on every poll. A
+waiter leaves it when it gets a slot, gives up or is cancelled; the ticket of one that was killed is dropped by the next
+caller (its pid is gone). One that is alive but has not polled for 60 s (a stopped process) is passed over and keeps its
+place. A waiter holds back only a slot it can use: one limited to slot 1 by --slots does not keep others off slot 2.
+Locks have no queue: their waiters poll.
+
+State: $FLEET_STATE/test-slots/slot-K.json and lock-NAME.json, each {holder, pid, started, ttl, jobs, note}, and
+wait-SEQ.json, {holder, pid (the waiting process), started, slots, note}.
 """
 import argparse
 import contextlib
@@ -57,6 +67,8 @@ import time
 
 DEFAULT_TTL = 7200
 MAX_JOBS = 16
+STALL_SECS = 60  # a waiter polls every 0.5 s; one silent this long is passed over, and keeps its place
+FORGET_SECS = 86400  # a ticket nobody touched for a day: its pid now belongs to another process
 LOCK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 
 
@@ -204,19 +216,94 @@ def record(holder, pid, ttl, note, jobs=None):
     return rec
 
 
-def try_take(d, n, holder, pid, ttl, note):
-    """-> (k, rec) for the slot taken (or already held by holder), or (None, holders) when all n are held."""
+class Ticket:
+    """issue #885: this process's place in the slot queue. try_take writes it on the first failed try; use it as a
+    context manager, so a waiter that gives up or is cancelled leaves the queue."""
+
+    def __init__(self, d):
+        self.d, self.seq = d, None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        with mutex(self.d):
+            self.drop()
+
+    def path(self):
+        return os.path.join(self.d, f"wait-{self.seq}.json")
+
+    def drop(self):
+        """Caller holds the mutex."""
+        if self.seq is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.path())
+            self.seq = None
+
+    def keep(self, queue, n, holder, note):
+        """Join the end of the queue, or say this waiter still polls. Caller holds the mutex."""
+        if self.seq is not None:
+            try:
+                os.utime(self.path())
+                return
+            except FileNotFoundError:
+                pass
+        self.seq = max([q for q, _ in queue], default=0) + 1
+        write(self.path(), {"holder": holder, "pid": os.getpid(), "started": now(), "slots": n, "note": note or ""})
+
+
+def waiters(d, prune=False):
+    """-> [(seq, rec)] of the live waiters in the order they asked, rec["stale"] set (else "") on one that stopped
+    polling. prune deletes the tickets of dead ones. Caller holds the mutex."""
+    out = []
+    for name in os.listdir(d):
+        m = re.fullmatch(r"wait-(\d+)\.json", name)
+        if not m:
+            continue
+        path = os.path.join(d, name)
+        rec = read(path)
+        if rec is None:
+            continue
+        quiet = now() - os.stat(path).st_mtime
+        if "holder" not in rec or not pid_alive(rec.get("pid")) or quiet > FORGET_SECS:
+            if prune:
+                os.unlink(path)
+            continue
+        out.append((int(m.group(1)), dict(rec, stale=f"not polling for {int(quiet)}s" if quiet > STALL_SECS else "")))
+    return sorted(out, key=lambda w: w[0])
+
+
+def open_slot(held, n, ahead):
+    """-> the lowest slot of 1..n that is free once each waiter ahead has the lowest free one it can use, or None."""
+    sizes = [int(w.get("slots") or 1) for w in ahead if not w["stale"]]
+    free = [k for k in range(1, max([n] + sizes) + 1) if k not in held or stale_reason(held[k])]
+    for size in sizes:
+        if free and free[0] <= size:
+            free.pop(0)
+    return free[0] if free and free[0] <= n else None
+
+
+def try_take(d, n, holder, pid, ttl, note, ticket=None):
+    """-> (k, rec) for the slot taken (or already held by holder), or (None, holders) when all n are held or go to the
+    waiters ahead: every live one, or with a ticket (this process waits) those before it."""
     with mutex(d):
         held = held_slots(d)
         for k, rec in sorted(held.items()):
             if rec.get("holder") == holder and (pid is None or rec.get("pid") == pid) and not stale_reason(rec):
+                if ticket:
+                    ticket.drop()
                 return k, rec
-        for k in range(1, n + 1):
-            rec = held.get(k)
-            if rec is None or stale_reason(rec):
-                new = record(holder, pid, ttl, note, jobs_for(n))
-                write(slot_path(d, k), new)
-                return k, new
+        queue = waiters(d, prune=True)
+        mine = ticket.seq if ticket else None
+        k = open_slot(held, n, [w for seq, w in queue if mine is None or seq < mine])
+        if k is not None:
+            new = record(holder, pid, ttl, note, jobs_for(n))
+            write(slot_path(d, k), new)
+            if ticket:
+                ticket.drop()
+            return k, new
+        if ticket:
+            ticket.keep(queue, n, holder, note)
         return None, {k: r for k, r in held.items() if k <= n}
 
 
@@ -263,7 +350,7 @@ def describe(rec):
         s += f" pid={pid}"
     if rec.get("note"):
         s += f" note={rec['note']!r}"
-    why = stale_reason(rec)
+    why = rec["stale"] if "stale" in rec else stale_reason(rec)  # a waiter carries its own
     return s + (f" STALE ({why})" if why else "")
 
 
@@ -325,22 +412,34 @@ def take_slot(a, pid, cancelled=None):
     d = state_dir()
     n = slot_count(a.slots)
 
-    def attempt():
-        if cancelled:
-            return True, (None, None)
-        k, x = try_take(d, n, a.holder, pid, a.ttl, a.note)
-        return k is not None, (k, x)
+    with Ticket(d) as ticket:
+        def attempt():
+            if cancelled:
+                return True, (None, None)
+            k, x = try_take(d, n, a.holder, pid, a.ttl, a.note, ticket if a.wait > 0 else None)
+            return k is not None, (k, x)
 
-    ok, (k, x) = wait_loop(attempt, a.wait, f"one of {n} test slots")
+        ok, (k, x) = wait_loop(attempt, a.wait, f"one of {n} test slots")
     return ok, n, k, x
+
+
+def busy(n, held):
+    """What a caller that got no slot is told: held is try_take's {k: rec}."""
+    if sum(1 for r in held.values() if not stale_reason(r)) < n:
+        return f"every free slot of {n} goes to a waiter ahead"
+    return f"all {n} slots held"
 
 
 def cmd_take(a):
     ok, n, k, x = take_slot(a, a.pid)
     if not ok:
-        print(f"BUSY: all {n} slots held")
+        print(f"BUSY: {busy(n, x)}")
         for kk, rec in sorted(x.items()):
             print(f"  slot {kk}: {describe(rec)}")
+        with mutex(state_dir()):
+            queue = waiters(state_dir())
+        for i, (_, rec) in enumerate(queue, 1):
+            print(f"  waiting {i}: {describe(rec)}")
         return 3
     print(f"SLOT {k}/{n} holder={x['holder']} jobs={x.get('jobs', jobs_for(n))}")
     return 0
@@ -384,6 +483,7 @@ def cmd_status(a):
     n = slot_count(a.slots)
     with mutex(d):
         held = held_slots(d)
+        queue = [w for _, w in waiters(d)]
         locks = {}
         for f in sorted(os.listdir(d)):
             if f.startswith("lock-") and f.endswith(".json"):
@@ -392,14 +492,18 @@ def cmd_status(a):
     if a.json:
         out = {"slots": n, "cores": cores(), "jobs": jobs_for(n),
                "held": {str(k): dict(r, stale=stale_reason(r) or None) for k, r in sorted(held.items())},
+               "waiting": [dict(w, stale=w["stale"] or None) for w in queue],
                "locks": {k: dict(r, stale=stale_reason(r) or None) for k, r in locks.items()}}
         print(json.dumps(out, indent=2, sort_keys=True))
         return 0
-    busy = sum(1 for k, r in held.items() if k <= n and not stale_reason(r))
-    print(f"test slots: {busy}/{n} held, {jobs_for(n)} jobs each ({cores()} cores)")
+    taken = sum(1 for k, r in held.items() if k <= n and not stale_reason(r))
+    print(f"test slots: {taken}/{n} held, {jobs_for(n)} jobs each ({cores()} cores)")
     for k in range(1, max([n] + list(held)) + 1):
         rec = held.get(k)
         print(f"  slot {k}: {describe(rec) if rec is not None else 'free'}" + ("" if k <= n else " (over N)"))
+    print(f"waiting: {len(queue)}, first come, first served" if queue else "waiting: none")
+    for i, w in enumerate(queue, 1):
+        print(f"  {i}. {describe(w)}")
     print(f"locks: {len(locks) or 'none'}")
     for name, rec in locks.items():
         print(f"  {name}: {describe(rec)}")
@@ -432,7 +536,7 @@ def cmd_run(a):
             if k is None and seen:
                 return 128 + seen[0]
             if not ok:
-                print(f"test-slot run: BUSY: all {n} slots held after {int(a.wait)}s", flush=True)
+                print(f"test-slot run: BUSY: {busy(n, x)} after {int(a.wait)}s", flush=True)
                 return 3
             got_slot = k
             env.update(FLEET_TEST_SLOT=str(k), FLEET_TEST_SLOT_JOBS=str(x.get("jobs", jobs_for(n))))

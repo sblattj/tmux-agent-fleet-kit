@@ -190,15 +190,17 @@ def take_gate_slot(sha, timeout, stop):
     if k is None:
         n = lib.slot_count()
         end, said = time.monotonic() + timeout, False
-        while not stop:
-            # ttl covers the slot wait and the legs' own --timeout; the gate's pid frees it sooner if the gate dies
-            k, rec = lib.try_take(d, n, holder, os.getpid(), 2 * timeout + 600, "fleet release-gate run")
-            if k is not None or time.monotonic() >= end:
-                break
-            if not said:
-                print(f"test-slot: waiting for one of {n} test slots (up to {int(timeout)}s)", flush=True)
-                said = True
-            time.sleep(0.5)
+        with lib.Ticket(d) as ticket:  # issue #885: its place among the box's waiters, first come, first served
+            while not stop:
+                # ttl covers the slot wait and the legs' own --timeout; the gate's pid frees it sooner if the gate dies
+                k, rec = lib.try_take(d, n, holder, os.getpid(), 2 * timeout + 600, "fleet release-gate run",
+                                      ticket if timeout > 0 else None)
+                if k is not None or time.monotonic() >= end:
+                    break
+                if not said:
+                    print(f"test-slot: waiting for one of {n} test slots (up to {int(timeout)}s)", flush=True)
+                    said = True
+                time.sleep(0.5)
         if k is None:
             return lib, None, False
         took = True

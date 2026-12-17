@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet test-slot` gives slots in the order callers asked (fixes #885). Before, every waiter polled on its own and a free slot went to whoever asked first after it freed, so a late waiter, or a `take` that never waited, could pass an early one until its `--wait` ran out. Now a waiter (`take --wait`, `run`, a parallel `run_all.py`, a release gate) holds a numbered ticket in `$FLEET_STATE/test-slots/`, and a new caller goes behind the ones there. A waiter that gave up, was cancelled or died leaves the queue, one that has not polled for 60 s is passed over and keeps its place, and one limited by `--slots` holds back only a slot it can use. `fleet test-slot status` shows the queue in order (`waiting` in `--json`). Locks still poll. Callers from an older kit on the same box do not see the queue.
+
 ## v1.0.32 (2026-12-17)
 
 ### Added

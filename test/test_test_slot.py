@@ -3,11 +3,13 @@ test resources, who holds what, stale holders taken over, and `run` freeing ever
 
 Every case uses its own mktemp FLEET_STATE and drops the calling fleet's FLEET_* vars; nothing here starts tmux.
 """
+import fcntl
 import json
 import os
 from pathlib import Path
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -182,6 +184,156 @@ done
         self.assertIn("SLOT 1/1 holder=second", out)
         self.assertIn("waiting for one of 1 test slots", err)
         self.assertEqual(self.slot("done", "--holder", "nobody").returncode, 1)
+
+    def waiter(self, name, *args, slots="1", cmd="take"):
+        """A process queued for a slot: returned once it has said it waits, so waiters start in a known order."""
+        out, err = (os.path.join(self.tmp, f"{name}.{x}") for x in ("out", "err"))
+        with open(out, "w") as o, open(err, "w") as e:
+            p = subprocess.Popen([sys.executable, SLOT, cmd, "--slots", slots, "--holder", name, "--wait", "120", *args],
+                                 env=self.env(), stdout=o, stderr=e)
+
+        def stop():
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+        self.addCleanup(stop)
+        self.assertTrue(wait_for(lambda: p.poll() is not None or "waiting for one of" in Path(err).read_text()))
+        self.assertIsNone(p.poll(), Path(out).read_text() + Path(err).read_text())
+        return p
+
+    def suspend(self, p):
+        """Stop a waiter between two polls: one stopped while it holds the mutex would hang every later call."""
+        def stopped_outside_the_mutex():
+            p.send_signal(signal.SIGSTOP)
+            self.assertTrue(wait_for(lambda: subprocess.run(["ps", "-o", "stat=", "-p", str(p.pid)], text=True,
+                                                            capture_output=True).stdout.strip().startswith("T")))
+            fd = os.open(os.path.join(self.dir, ".mutex"), os.O_RDWR)
+            try:
+                for _ in range(20):  # another waiter holds it for a moment only; a stopped one, for good
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        return True
+                    except BlockingIOError:
+                        time.sleep(0.05)
+            finally:
+                os.close(fd)
+            p.send_signal(signal.SIGCONT)
+            return False
+        self.assertTrue(wait_for(stopped_outside_the_mutex))
+
+    def holder(self, k="1"):
+        return self.status()["held"].get(k, {}).get("holder")
+
+    def queue(self):
+        return [w["holder"] for w in self.status()["waiting"]]
+
+    def test_waiters_get_the_slot_in_the_order_they_asked(self):
+        """issue #885: the slot frees while every waiter is between two polls (stopped here, so it is certain), and a
+        new caller asks first: it is not its turn. Then the waiters are served first come, first served."""
+        self.slot("take", "--slots", "1", "--holder", "first")
+        names = ["w1", "w2", "w3", "w4"]
+        procs = [self.waiter(n) for n in names]
+        for p in procs:
+            self.suspend(p)
+        self.slot("done", "--holder", "first")
+        late = self.slot("take", "--slots", "1", "--holder", "late")
+        self.assertEqual(late.returncode, 3, "a new caller passed four waiters: " + late.stdout)
+        for p in reversed(procs):  # the last waiter polls first
+            p.send_signal(signal.SIGCONT)
+        order = []
+        for _ in names:
+            self.assertTrue(wait_for(lambda: self.holder() is not None), order)
+            order.append(self.holder())
+            self.slot("done", "--slot", "1")
+        self.assertEqual(order, names)
+        self.assertEqual([p.wait(timeout=20) for p in procs], [0] * 4)
+        self.assertEqual(os.listdir(self.dir), [".mutex"], "nothing left behind")
+
+    def test_a_later_waiter_never_passes_an_earlier_one(self):
+        """issue #885: the slot frees while both waiters are between two polls, and only the second one polls."""
+        self.slot("take", "--slots", "1", "--holder", "first")
+        procs = [self.waiter(n) for n in ("w1", "w2")]
+        for p in procs:
+            self.suspend(p)
+        self.slot("done", "--holder", "first")
+        resumed = time.time()
+        procs[1].send_signal(signal.SIGCONT)
+
+        def polled():  # w2 took the slot, or refreshed its place in the queue twice since it resumed
+            if self.holder():
+                return True
+            for n in os.listdir(self.dir):
+                if n.startswith("wait-") and json.loads(Path(self.dir, n).read_text())["holder"] == "w2":
+                    return os.stat(os.path.join(self.dir, n)).st_mtime > resumed + 0.6
+        self.assertTrue(wait_for(polled))
+        self.assertIsNone(self.holder(), "w2 was served before w1")
+        procs[0].send_signal(signal.SIGCONT)
+        self.assertTrue(wait_for(lambda: self.holder() is not None))
+        self.assertEqual(self.holder(), "w1")
+
+    def test_status_shows_the_queue_in_order(self):
+        self.assertEqual(self.queue(), [])
+        self.assertIn("waiting: none", self.slot("status", "--slots", "1").stdout)
+        self.slot("take", "--slots", "1", "--holder", "first")
+        a = self.waiter("w1", "--note", "suite a")
+        self.waiter("w2")
+        self.assertEqual(self.queue(), ["w1", "w2"])
+        self.assertEqual(self.status()["waiting"][0]["pid"], a.pid)
+        text = self.slot("status", "--slots", "1").stdout
+        self.assertRegex(text, r"waiting: 2, first come, first served\n  1\. holder=w1 .*note='suite a'\n  2\. holder=w2 ")
+        busy = self.slot("take", "--slots", "1", "--holder", "late")
+        self.assertRegex(busy.stdout, r"BUSY: all 1 slots held\n  slot 1: holder=first .*\n  waiting 1: holder=w1 ")
+        self.assertEqual(self.queue(), ["w1", "w2"], "a take that does not wait joins no queue")
+
+    def test_a_dead_cancelled_or_timed_out_waiter_does_not_block_the_queue(self):
+        self.slot("take", "--slots", "1", "--holder", "first")
+        dead = self.waiter("dead")
+        cancelled = self.waiter("cancelled", "--", "true", cmd="run")
+        self.assertEqual(self.slot("take", "--slots", "1", "--holder", "gives-up", "--wait", "1").returncode, 3)
+        self.waiter("alive")
+        self.assertEqual(self.queue(), ["dead", "cancelled", "alive"], "one that timed out left the queue")
+        cancelled.terminate()
+        self.assertEqual(cancelled.wait(timeout=20), 128 + signal.SIGTERM)
+        self.assertEqual(self.queue(), ["dead", "alive"], "a cancelled run left the queue")
+        dead.kill()
+        dead.wait()
+        self.slot("done", "--holder", "first")
+        self.assertTrue(wait_for(lambda: self.holder() == "alive"), self.status())
+        self.assertEqual(self.queue(), [])
+
+    def test_a_waiter_that_stopped_polling_is_passed_but_keeps_its_place(self):
+        self.slot("take", "--slots", "1", "--holder", "first")
+        stuck = self.waiter("stuck")
+        self.waiter("next")
+        self.suspend(stuck)
+        for n in os.listdir(self.dir):
+            if n.startswith("wait-") and json.loads(Path(self.dir, n).read_text())["holder"] == "stuck":
+                os.utime(os.path.join(self.dir, n), (time.time() - 300,) * 2)  # its last poll was 5 minutes ago
+        self.assertIn("not polling", self.slot("status", "--slots", "1").stdout)
+        self.slot("done", "--holder", "first")
+        self.assertTrue(wait_for(lambda: self.holder() == "next"), self.status())
+        self.waiter("later")
+        stuck.send_signal(signal.SIGCONT)
+        self.assertTrue(wait_for(lambda: not any(w["stale"] for w in self.status()["waiting"])))
+        self.assertEqual(self.queue(), ["stuck", "later"])
+        self.slot("done", "--holder", "next")
+        self.assertTrue(wait_for(lambda: self.holder() == "stuck"), self.status())
+
+    def test_a_waiter_holds_back_only_the_slots_it_can_use(self):
+        """A waiter limited to slot 1 does not keep a later caller off slot 2, and one free slot per waiter is kept."""
+        self.slot("take", "--slots", "1", "--holder", "first")
+        w = self.waiter("only-1")
+        p = self.slot("take", "--slots", "2", "--holder", "two")
+        self.assertIn("SLOT 2/2 holder=two", p.stdout)
+        self.suspend(w)
+        self.slot("done", "--holder", "first")
+        p = self.slot("take", "--slots", "2", "--holder", "three")
+        self.assertEqual(p.returncode, 3, p.stdout)
+        self.assertIn("BUSY: every free slot of 2 goes to a waiter ahead", p.stdout)
+        self.assertIn("SLOT 2/2 holder=two", self.slot("take", "--slots", "2", "--holder", "two").stdout,
+                      "a holder gets its own slot back, queue or not")
+        w.send_signal(signal.SIGCONT)
+        self.assertTrue(wait_for(lambda: self.holder() == "only-1"), self.status())
 
     def test_a_slot_whose_pid_is_gone_is_taken_over(self):
         dead = subprocess.Popen(["true"])
