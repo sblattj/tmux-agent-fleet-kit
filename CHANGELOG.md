@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet desks restart` no longer gives up on an idle desk when the box is slow (fixes #889). One idle read could outlast the time left of `--timeout`; the runner then stopped with `still busy after Ns ()` and no reason, though the desk was idle on that read. It now gives up only on a read that says busy.
+- `test/test_desks_restart.sh` and the desks-restart case in `test/test_browse_tabs.py` hold on a loaded box (fixes #889). The first waits for the runner to end instead of 15 s for its log line, and turns off the 10-minute unread alarm that typed into ROUTE's pane late in a slow run; `desks up` and `desks restart` in the second get their own hang guard in place of the 55 s cap for one command.
+
 ## v1.0.32 (2026-12-17)
 
 ### Added
