@@ -12,10 +12,12 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 import urllib.parse
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -271,7 +273,11 @@ FED_SIGN_IN = """<html><body><h1>Sign in</h1><button data-testid="login-with-goo
 const native = () => Object.getOwnPropertyDescriptor(navigator.credentials, 'get') === undefined
   && /native code/.test(String(navigator.credentials.get));
 function go() {
-  if (%s) { window.open('/popup', 'p', 'width=300,height=300'); return }
+  if (%s) {  // a Google window instead; the page moves on once someone has signed in
+    window.open('/popup', 'p', 'width=300,height=300');
+    setInterval(async () => { if (await (await fetch('/signed')).text() === 'yes')
+      location.href = new URLSearchParams(location.search).get('returnTo') }, 200);
+    return }
   navigator.credentials.get({mediation: 'optional', identity: {mode: 'active', providers:
     [{configURL: '%s/fedcm.json', clientId: 'c', nonce: '1', params: {}}]}}).then(async c => {
       await fetch('/fed?signed auto=' + c.isAutoSelected + ' native=' + native());
@@ -286,7 +292,7 @@ class FedPages(ButtonPages):
     def setUp(self):
         super().setUp()
         self.accounts, self.picked, self.fed, self.popup = [], [], [], "false"
-        self.asked, self.slow = threading.Event(), 0
+        self.asked, self.slow, self.stays, self.idp_error = threading.Event(), 0, True, False
         case = self
 
         class Idp(http.server.BaseHTTPRequestHandler):
@@ -306,7 +312,7 @@ class FedPages(ButtonPages):
                 q = urllib.parse.parse_qs(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode())
                 case.picked.append(q["account_id"][0])
                 case.who = q["account_id"][0][:3]
-                self.answer('{"token": "t"}')
+                self.answer('{"error": {"code": "access_denied"}}' if case.idp_error else '{"token": "t"}')
 
             def do_GET(self):
                 if self.path == "/accounts":
@@ -347,7 +353,9 @@ class FedPages(ButtonPages):
         self.fail("the identity provider's page did not load")
 
     def signed_in(self):
-        return bool(self.picked)
+        if self.popup == "true" and self.signs_in:  # by hand, after the step gave up
+            return ButtonPages.signed_in(self)
+        return bool(self.picked) and self.stays
 
     def sign_in_page(self, path):
         if path == "/popup":
@@ -395,13 +403,57 @@ class FreshSignInTest(FedPages, unittest.TestCase):
             self.fed_seen("refused")  # the picker is closed, and the page was told
 
     def test_no_picker_goes_back_to_signing_in_by_hand(self):
-        self.popup = "true"
+        self.popup, self.signs_in = "true", False
         self.offer("alice@example.com")
         note, out = self.refused("reauth", "--reauth-wait", "2")
         self.assertIn("REAUTH NEEDED", out)
-        self.assertIn("no account picker within 4s of Continue with Google; it opened 1 window(s)", out)
+        self.assertIn("no account picker within 4s of Continue with Google; 1 new browser window(s)", out)
         self.assertIn("not finished within 2s", note)
         self.assertEqual([t["url"] for t in self.browser.pages() if self.page_base in t.get("url", "")], [])
+
+
+    def test_a_window_the_press_opened_goes_after_a_login_that_worked_too(self):
+        self.popup = "true"
+        rc, out = self.login("reauth", "--reauth-wait", "20")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("REAUTH NEEDED", out)
+        self.assertEqual([t["url"] for t in self.browser.pages() if self.page_base in t.get("url", "")], [])
+
+    def test_an_approval_page_that_leaves_again_asks_for_a_hand(self):
+        self.stays = False
+        self.offer("alice@example.com")
+        _, out = self.refused("reauth", "--reauth-wait", "2")
+        self.assertEqual(self.picked, ["alice@example.com"])
+        self.assertIn("REAUTH NEEDED", out)
+        self.assertIn("picked the account, but Claude asked for a sign-in again", out)
+        self.assertNotIn("signed-in", [r.get("result") for r in self.rows("claude-login")])
+
+    def test_an_error_from_the_provider_is_closed_and_asks_for_a_hand(self):
+        self.idp_error = True
+        self.stays = False
+        self.offer("alice@example.com")
+        _, out = self.refused("reauth", "--reauth-wait", "2")
+        self.assertIn("picked the account, then the browser showed Error", out)
+        self.assertIn("REAUTH NEEDED", out)
+        self.fed_seen("refused")
+
+    def test_a_picker_left_open_is_cleared_before_the_wait_by_hand(self):
+        self.offer("alice@example.com")
+        step = load_step()
+        step.CDP, step.WAIT = self.browser.base, 5
+        tab = step.new_tab(self.page_base + "/login?reauth=1&returnTo=/")
+        self.addCleanup(self.browser.close_tab, tab)
+        with mock.patch.dict(os.environ, FLEET_AUTH_CLAUDE_HOSTS="127.0.0.1,localhost"):
+            ws = step.connect(tab)
+            ws.call("Page.bringToFront")
+            ws.call("FedCm.enable", {"disableRejectionDelay": True})
+            self.assertTrue(step.press_google(ws, tab))
+            self.assertEqual(step.wait_picker(ws, tab)["dialogType"], "AccountChooser")
+        ws.s.close()
+        time.sleep(1)
+        self.assertEqual(self.fed, [])  # control: closing the socket does not close the picker
+        step.clear_picker(tab)
+        self.fed_seen("refused")
 
 
 class ReturningAccountTest(FedPages, unittest.TestCase):
@@ -417,6 +469,77 @@ class ReturningAccountTest(FedPages, unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.fed_seen("auto=false")
             self.assertEqual(self.picked, ["alice@example.com"])
+
+
+class RaceTest(unittest.TestCase):
+    """signin() against a scripted browser: what it does between reading the picker and picking."""
+    LOGIN = {"at": "https://claude.ai/login", "reauth": True, "returnTo": True, "odd": [], "text": "", "n": 1,
+             "x": 5, "y": 5, "disabled": False, "covered": False}
+
+    def run_signin(self, page_after=None, dialog_after=None):
+        step, calls = load_step(), []
+        step.WAIT, step.SETTLED = 3, 0
+        shown = {"method": "FedCm.dialogShown", "params": {"dialogId": "d1", "dialogType": "AccountChooser", "accounts": [
+            {"email": "alice@example.com", "idpConfigUrl": PickTest.G}]}}
+
+        class Ws:
+            s = mock.Mock()
+            fedcm = []
+            before = set()
+
+            def call(self, method, params=None):
+                calls.append((method, (params or {}).get("dialogId")))
+
+            def post(self, method, params):
+                calls.append((params["type"], None))
+                self.fedcm.append(shown)
+
+            def pump(self, secs):
+                if secs == 0 and dialog_after:
+                    self.fedcm.append(dialog_after)
+
+            def js(self, expr, wait=False):
+                calls.append(("no-silent" if expr == step.NO_SILENT else "js", None))
+                return True
+        ws = Ws()
+
+        def read_page(_, google=False):
+            if any(c[0] == "FedCm.selectAccount" for c in calls):
+                return dict(self.LOGIN, at="https://claude.ai/oauth/authorize")
+            return page_after if page_after and ws.fedcm else self.LOGIN
+        step.connect, step.read_page, step.targets, step.move = lambda t: ws, read_page, dict, lambda *a: None
+        step.seen, said = lambda w: "", []
+
+        def out(d):
+            said.append(d)
+            raise SystemExit
+        step.out = out
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(
+                os.environ, FLEET_AUTH_STEP_DIR=d, FLEET_AUTH_CLAUDE_EMAIL="alice@example.com"):
+            with open(os.path.join(d, "tab"), "w") as f:
+                f.write("T")
+            self.assertRaises(SystemExit, step.signin)
+        return said[0], calls
+
+    def test_control_picks_after_ruling_out_a_silent_sign_in(self):
+        said, calls = self.run_signin()
+        self.assertEqual(said, {"ok": True, "picked": True})
+        names = [c[0] for c in calls]
+        self.assertLess(names.index("FedCm.enable"), names.index("mousePressed"))
+        self.assertLess(names.index("no-silent"), names.index("mousePressed"))
+        self.assertNotIn("FedCm.dismissDialog", names)
+        self.assertEqual(names[-1], "FedCm.disable")
+
+    def test_a_page_or_picker_that_changed_is_dismissed_and_never_picked(self):
+        other = {"method": "FedCm.dialogShown", "params": {"dialogId": "d2", "dialogType": "AccountChooser",
+                                                           "accounts": []}}
+        for kw, want, gone in (({"page_after": dict(self.LOGIN, at="https://claude.ai/new")}, "page changed", "d1"),
+                               ({"dialog_after": other}, "picker changed", "d2")):
+            said, calls = self.run_signin(**kw)
+            self.assertFalse(said["ok"])
+            self.assertIn(want, said["reason"])
+            self.assertNotIn("FedCm.selectAccount", [c[0] for c in calls])
+            self.assertIn(("FedCm.dismissDialog", gone), calls)
 
 
 class PickTest(unittest.TestCase):
@@ -446,6 +569,7 @@ class PickTest(unittest.TestCase):
         same = load_step().same_account
         for text, ok in (("Signed in as alice@example.com", True), ("Signed in as ali***@example.com", True),
                          ("Signed in as ALICE@example.com.", True), ("Signed in as ali...@example.com", True),
+                         ("Signed in as d'alice@example.com", False), ("Signed in as 'alice@example.com'", True),
                          ("Signed in as alicia@example.com", False),
                          ("Signed in as alice@example.com Signed in as alicia@example.com", False)):
             self.assertEqual(same(text, "ali@example.com", "alice@example.com"), ok, text)

@@ -204,7 +204,7 @@ class ClaudeLoginCase(unittest.TestCase):
         rc, out = self.run_fa("claude-login", FAKE_REAUTH_SECS="0", FAKE_SIGNIN="stop")
         self.assertEqual(rc, 1, out)
         self.assertNotIn("REAUTH NEEDED", out)
-        self.assertIn("fake signin says stop; nothing authorized", out)
+        self.assertIn("fake signin says stop for ali***@example.com; nothing authorized", out)
         self.assertEqual(self.driver_calls(), ["whoami", "signin", "close"])
         self.assert_clean()
 

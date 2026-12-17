@@ -30,7 +30,7 @@ the wrong account.
            login ends with nothing picked. When it can't do it at all (no button, no picker), the login prints REAUTH
            NEEDED with the tab id and waits --reauth-wait seconds (default 480, at most 600, less when the slot has less
            left) while AUTH signs in again in that tab. Either way it goes back to step 3's account check. Run it in the
-           background, so the line can be read while it waits. --reauth-wait 0 does neither and fails at once.
+           background, so the line can be read while it waits. The step's own try (up to 2 minutes) comes on top. --reauth-wait 0 does neither and fails at once.
         5. After the CLI exits, the Claude config is read again: its email and organization must be the expected ones,
            or the login is reported failed (exit 4) for the human to put right. The kit does not try to repair it.
         Exits: 0 signed in as the expected account; 1 refused or a step failed; 3 the browser is signed in as another
@@ -53,7 +53,7 @@ Browser step contract: run with no shell, stdin closed, env FLEET_AUTH_CLAUDE_UR
 FLEET_AUTH_STEP_DIR (a 0700 dir it may keep its tab id in) and, for authorize, FLEET_AUTH_CODE_FILE. The last stdout
 line is JSON: whoami -> {"loggedInAs": "<the page's text>"}; authorize -> {"ok": true|false, "reason"?}. Either may say
 {"ok": false, "reauth": true, "tab": "<target id>"}; the kit then calls signin (env FLEET_AUTH_CLAUDE_EMAIL, the whole
-expected email, never to be printed) -> {"ok": true|false, "stop"?: true, "reason"?}, where stop ends the login and any
+expected email, never to be printed) -> {"ok": true|false, "picked"?: true, "stop"?: true, "reason"?}, where stop ends the login and any
 other failure, an unknown action included, means by hand; then reauth (env FLEET_AUTH_REAUTH_WAIT), which
 answers like whoami. authorize also gets FLEET_AUTH_CLAUDE_EMAIL and FLEET_AUTH_CLAUDE_ACCOUNT, the account the kit
 accepted (first 3 characters @ domain), and must not click when the page shows another. Output shaped like a secret fails the step unread. Once whoami has run, every exit calls close (best effort, output ignored), so an
@@ -81,6 +81,7 @@ A = None  # lib/fleet_auth.py, set by bind()
 URL_SECS = 60
 LOGIN_SECS = 120
 STEP_SECS = 120
+CHECK_SECS = 20  # to read the account after the step's own fresh sign-in, before asking for a hand after all
 REAUTH_WAIT, REAUTH_WAIT_MAX = 480, 600  # s; cut to what the sign-in slot has left (_fresh_sign_in)
 HOSTS_DEFAULT = ("claude.ai", "claude.com", ".claude.com", ".anthropic.com")
 STRIP_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
@@ -172,7 +173,7 @@ def _address(text):
     if not e:
         return None
     before = m.group(1)[:e.start()]  # a masked or accented first part, or other words, is not this account
-    if before[-1:] and before[-1] not in " <([\"'" or re.search(r"\w\w[.?!] ", before):
+    if re.search(r"[^\s<(\[\"']$|\w'$", before) or re.search(r"\w\w[.?!] ", before):
         return None
     return e
 
@@ -439,15 +440,22 @@ def _fresh_sign_in(argv, w, env, wait, email, sign_in, stop):
     if not secs:
         return none_left
     s = _step(argv, "signin", dict(env, FLEET_AUTH_CLAUDE_EMAIL=email), secs=secs, stop=stop)
+    if s.get("reason"):  # a custom step's own words
+        s["reason"] = re.sub(re.escape(email), mask(email), str(s["reason"]), flags=re.I)
     if s.get("stopped") or s.get("stop") is True:
         return s
+    if s.get("ok"):
+        _log("claude-login", step="signin", result="signed-in", sign_in=sign_in,
+             note="did Claude's fresh sign-in as %s through the browser's account picker" % mask(email)
+             if s.get("picked") else "the fresh sign-in was done in the tab before the step pressed anything")
+        secs = left(min(wait, CHECK_SECS))
+        s = _step(argv, "reauth", dict(env, FLEET_AUTH_REAUTH_WAIT=str(secs)), secs=secs + 20, stop=stop) if secs \
+            else none_left
+        if s.get("ok") or s.get("stopped"):
+            return s
     wait = left(wait)
     if not wait:
         return none_left
-    if s.get("ok"):
-        _log("claude-login", step="signin", result="signed-in", sign_in=sign_in,
-             note="did Claude's fresh sign-in as %s through the browser's account picker" % mask(email))
-        return _step(argv, "reauth", dict(env, FLEET_AUTH_REAUTH_WAIT=str(wait)), secs=wait + 20, stop=stop)
     want, hand = mask(email), str(s.get("reason") or "failed")
     tab = w.get("tab") if re.fullmatch(r"[0-9A-Fa-f]{16,64}", str(w.get("tab") or "")) else "?"
     _log("claude-login", step="reauth", result="reauth-needed", sign_in=sign_in,

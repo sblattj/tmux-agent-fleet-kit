@@ -4903,7 +4903,7 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
   answers `{"ok": false, "reauth": true, "tab"}`; the kit first runs `signin` (#901, the whole expected email in
   `FLEET_AUTH_CLAUDE_EMAIL`, never in argv, output or a log): it presses "Continue with Google" and picks in the
   browser's own account picker (CDP `FedCm`), only a Google entry and only when the whole email is there exactly once;
-  row {step signin, result signed-in}. `{"ok": false, "stop": true}` ends the login (exit 1, nothing picked); any other
+  row {step signin, result signed-in}. It takes up to 120 s on top of `--reauth-wait`. `{"ok": false, "stop": true}` ends the login (exit 1, nothing picked); any other
   failure falls back to a hand: the kit prints `REAUTH NEEDED: ... in tab <id>` on stderr, logs
   `claude-login` {step reauth, result reauth-needed}, and runs `reauth` (reads only, `FLEET_AUTH_REAUTH_WAIT`) for
   `--reauth-wait` seconds (default 480, 0 to 600, cut to what the slot has left, 0 = fail at once), once per login. A freeze, `end`, a slot

@@ -26,7 +26,8 @@ if action == "whoami" and os.environ.get("FAKE_REAUTH_SECS"):
     sys.exit(1)
 if action == "signin":
     how = os.environ.get("FAKE_SIGNIN", "")
-    print(json.dumps({"ok": how == "ok", "stop": how == "stop", "reason": "fake signin says %s" % (how or "no")}))
+    print(json.dumps({"ok": how == "ok", "stop": how == "stop", "picked": True,
+                      "reason": "fake signin says %s for %s" % (how or "no", os.environ["FLEET_AUTH_CLAUDE_EMAIL"])}))
     sys.exit(0 if how == "ok" else 1)
 if action == "reauth":
     time.sleep(float(os.environ["FAKE_REAUTH_SECS"]))

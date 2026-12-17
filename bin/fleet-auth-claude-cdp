@@ -52,11 +52,31 @@ PARENT = os.getppid()
 def stop_if_orphaned(tid):
     """The kit that started this step is gone (killed outright): close the tab and go, never click or write a code."""
     if os.getppid() != PARENT:
-        try:
-            http("/json/close/" + tid)
-        except Exception:
-            pass
+        close_ours(tid)
         os._exit(1)
+
+
+def targets():
+    """{target id: the id of the page that opened it, or None} of every page in the browser."""
+    b = WS(http("/json/version")["webSocketDebuggerUrl"])
+    try:
+        return {t["targetId"]: t.get("openerId") for t in b.call("Target.getTargets")["targetInfos"]
+                if t.get("type") == "page"}
+    finally:
+        b.s.close()
+
+
+def close_ours(tid):
+    """Close the login tab and the windows it opened. Read first: a closed tab no longer names its windows."""
+    try:
+        theirs = [t for t, opener in targets().items() if opener == tid]
+    except Exception:
+        theirs = []
+    for t in (tid, *theirs):
+        try:
+            http("/json/close/" + t)
+        except Exception:  # its answer is plain text, or the tab is already gone
+            pass
 
 
 FRONTED = []  # every fleet_cdp_front record of this run; the kit logs each as an idp-front row
@@ -94,6 +114,7 @@ class WS:
         if b" 101 " not in head.split(b"\r\n", 1)[0]:
             raise OSError("websocket refused: %s" % head.split(b"\r\n", 1)[0].decode(errors="replace"))
         self.n = 0
+        self.before = set()  # the browser's pages right before the press on Continue with Google
         self.fedcm = []  # the browser's account picker events, in order (FedCm.enable must be on)
 
     def _recv(self, n):
@@ -307,7 +328,38 @@ def reauth():
     """Someone signs in to Claude again in the tab; this only reads it until the approval page is back and settled."""
     with open(tab_file()) as f:
         tid = f.read().strip()
+    clear_picker(tid)
     read_account(tid, float(os.environ.get("FLEET_AUTH_REAUTH_WAIT") or 0), signing_in=True)
+
+
+def clear_picker(tid):
+    """Dismiss an account picker that a signin step killed at its time limit left open: it would hold the page back
+    from whoever signs in by hand. The browser names an open one again when FedCm is enabled."""
+    try:
+        ws = connect(tid)
+        try:
+            ws.call("FedCm.enable", {"disableRejectionDelay": True})
+            ws.pump(0.5)
+            dismiss(ws)
+            ws.call("FedCm.disable")
+        finally:
+            ws.s.close()
+    except OSError:
+        pass
+
+
+def dismiss(ws, but=None):
+    """Close the browser's dialog if one is open, unless it is the one named `but`."""
+    last = ws.fedcm[-1] if ws.fedcm else {}
+    tid = (last.get("params") or {}).get("dialogId")
+    if last.get("method") == "FedCm.dialogShown" and tid != but:
+        ws.call("FedCm.dismissDialog", {"dialogId": tid, "triggerCooldown": False})
+
+
+def held(p, since):
+    """When this login's approval page came up, or 0 while it is not there. It counts as back only after SETTLED s:
+    Claude can show it for a moment and then ask for a sign-in again."""
+    return (since or time.time()) if is_consent(p) and not p["odd"] else 0
 
 
 GOOGLE_IDP = "https://accounts.google.com"
@@ -351,7 +403,7 @@ def signin():
     is no part of the page and takes all presses and keys while open. The browser's FedCm commands list the whole
     address of every account before one is picked; nothing on the page is replaced.
 
-    {"ok": true}: picked, and Claude's approval page is back. {"ok": false, "stop": true}: the picker did not hold
+    {"ok": true, "picked"}: Claude's approval page is back; picked says whether this step did it. {"ok": false, "stop": true}: the picker did not hold
     exactly that account once, so nothing was picked and the login must end. Any other {"ok": false}: it could not be
     done here and can be done by hand in the same tab."""
     email = os.environ.get("FLEET_AUTH_CLAUDE_EMAIL") or ""
@@ -367,52 +419,61 @@ def signin():
     except OSError:
         pass
     ws.call("FedCm.enable", {"disableRejectionDelay": True})  # before the press: a picker is never missed
-    picked = False
+    picked = None
     try:
         if not press_google(ws, tid):
-            out({"ok": True})  # signed in already, by someone in the tab
+            out({"ok": True, "picked": False})  # signed in already, by someone in the tab
         dialog = wait_picker(ws, tid)
         n, why = pick(dialog, email)
         if why:
             kind = dialog.get("dialogType")
             out({"ok": False, "stop": kind not in ("ConfirmIdpLogin", "Error"), "reason": why + "; nothing picked"})
         if not is_reauth(read_page(ws, google=True)):
-            out({"ok": False, "stop": True, "reason": "the page changed under the account picker; nothing picked"})
+            out({"ok": False, "reason": "the page changed under the account picker; nothing picked"})
         ws.pump(0)
         if ws.fedcm[-1].get("params") is not dialog:
-            out({"ok": False, "stop": True, "reason": "the account picker changed; nothing picked"})
+            out({"ok": False, "reason": "the account picker changed; nothing picked"})
         stop_if_orphaned(tid)
-        picked = True  # from here a dismissal could cut a sign-in short
         ws.call("FedCm.selectAccount", {"dialogId": dialog["dialogId"], "accountIndex": n})
-        end = time.time() + WAIT
+        picked = dialog["dialogId"]  # dismissing this one now could cut the sign-in short
+        end, since = time.time() + WAIT, 0
         while time.time() < end:
             stop_if_orphaned(tid)
-            time.sleep(0.25)
             try:
-                if is_consent(read_page(ws)):
-                    out({"ok": True})
+                ws.pump(0.25)
+                new = ws.fedcm[-1] if ws.fedcm else {}
+                if new.get("method") == "FedCm.dialogShown" and new["params"]["dialogId"] != picked:
+                    out({"ok": False, "reason": "picked the account, then %s" % pick(new["params"], email)[1]
+                         if new["params"].get("dialogType") != "AccountChooser" else
+                         "picked the account, then the browser asked for one again"})
+                p = read_page(ws)
+                if since and is_reauth(p):
+                    out({"ok": False, "reason": "picked the account, but Claude asked for a sign-in again"})
+                since = held(p, since)
+                if since and time.time() - since >= SETTLED:
+                    out({"ok": True, "picked": True})
             except OSError:
+                time.sleep(0.25)
                 ws = connect(tid)  # the page navigated and dropped the socket
         out({"ok": False, "reason": "picked the account, but Claude's approval page was not back within %ds; %s"
              % (WAIT, seen(ws))})
     finally:
         try:
-            shown = [m for m in ws.fedcm if m["method"] == "FedCm.dialogShown"]
-            if shown and not picked and ws.fedcm[-1]["method"] != "FedCm.dialogClosed":
-                ws.call("FedCm.dismissDialog", {"dialogId": shown[-1]["params"]["dialogId"], "triggerCooldown": False})
+            dismiss(ws, but=picked)
             ws.call("FedCm.disable")
         except OSError:
-            pass  # the socket's end turns it off too
+            pass  # the socket's end turns the commands off too; reauth() dismisses a dialog that is still open
 
 
 def press_google(ws, tid):
     """One trusted press on Claude's one Continue with Google button, read again right before it. False when the
     approval page is already back; ends the step, with nothing pressed, when the button can't be pressed."""
-    end, why = time.time() + min(WAIT, BUTTON_SECS), ""
-    while time.time() < end:
+    end, why, since = time.time() + min(WAIT, BUTTON_SECS), "", 0
+    while time.time() < end or since:
         stop_if_orphaned(tid)
         p = read_page(ws, google=True)
-        if is_consent(p):
+        since = held(p, since)
+        if since and time.time() - since >= SETTLED:
             return False
         why = google_blocks(p)
         if not why:
@@ -425,6 +486,7 @@ def press_google(ws, tid):
             now = read_page(ws, google=True)
             why = google_blocks(now)
             if not why and abs(now["x"] - p["x"]) < 2 and abs(now["y"] - p["y"]) < 2:
+                ws.before = set(targets())
                 stop_if_orphaned(tid)
                 for typ in ("mousePressed", "mouseReleased"):
                     ws.post("Input.dispatchMouseEvent", {"type": typ, "x": now["x"], "y": now["y"],
@@ -443,8 +505,9 @@ def wait_picker(ws, tid):
         if ws.fedcm and ws.fedcm[-1]["method"] == "FedCm.dialogShown":
             return ws.fedcm[-1]["params"]
     if not ws.fedcm:
-        out({"ok": False, "reason": "no account picker within %ds of Continue with Google; it opened %d window(s); %s"
-             % (min(WAIT, PICKER_SECS), len(opened_by(tid)), seen(ws))})
+        out({"ok": False, "reason": "no account picker within %ds of Continue with Google; %d new browser "
+             "window(s) or tab(s) since, maybe a Google sign-in window; %s"
+             % (min(WAIT, PICKER_SECS), len(set(targets()) - ws.before), seen(ws))})
     out({"ok": False, "reason": "the browser's account picker closed before it could be read"})
 
 
@@ -665,20 +728,8 @@ def authorize():
     with open(code_file, "w") as f:  # the kit created it 0600
         f.write(code)
     code = None
-    try:
-        http("/json/close/" + tid)
-    except Exception:
-        pass
+    close_ours(tid)
     out({"ok": True})
-
-
-def opened_by(tid):
-    """The windows that tab opened (a Google sign-in window)."""
-    b = WS(http("/json/version")["webSocketDebuggerUrl"])
-    try:
-        return {t["targetId"] for t in b.call("Target.getTargets")["targetInfos"] if t.get("openerId") == tid}
-    finally:
-        b.s.close()
 
 
 def close():
@@ -687,15 +738,7 @@ def close():
             tid = f.read().strip()
     except (OSError, KeyError):
         return
-    try:
-        theirs = opened_by(tid)
-    except Exception:
-        theirs = set()
-    for t in (tid, *theirs):
-        try:
-            http("/json/close/" + t)
-        except Exception:  # its answer is plain text, or the tab is already gone
-            pass
+    close_ours(tid)
     out({"ok": True})
 
 
