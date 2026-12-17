@@ -1,0 +1,20 @@
+{
+  "tool": "ach",
+  "channel": "npm",
+  "package": "agentic-coding-harness",
+  "version": "0.48.0",
+  "published": "2026-12-14T03:15:30.226Z",
+  "integrity": "sha512-iz/DQEznULHquEmtzuDBmkwiYcMZ86fk+pVAtcGxO4uxRnTQsDNI3GQNJ0Lnh+bToCWABmPd28M5DpxTOyBF/Q==",
+  "repository": "sblattj/agentic-coding-harness",
+  "bins": [
+    "ach"
+  ],
+  "wrappers": {},
+  "health": {
+    "version": [
+      "ach",
+      "--version"
+    ]
+  },
+  "min_age_days": 7
+}

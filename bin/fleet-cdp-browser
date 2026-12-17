@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# fleet-cdp-browser: start the browser you picked at bootstrap (CDP_BROWSER_APP) with its CDP debug port open, so
+# cdp-toolkit and the password injector can drive it (issue #872). macOS. Nothing about any one browser is assumed:
+# the app comes from --app or CDP_BROWSER_APP (an app name like "Vivaldi", or a path to a .app).
+#   fleet-cdp-browser [--app NAME] [--port N] [--check] [--wait SECS]
+# --check     print the app and port it would use, start nothing (exit 1 when no app is set or found)
+# --port      default: the port in CDP_BASE, else 9222
+# --wait      seconds to wait for the port after the launch (default 30)
+# Already answering on the port: nothing to do, exit 0. The app running WITHOUT the port: it is not restarted (that
+# would close your tabs); quit it and run this again. Google Chrome ignores the debug port on its default profile,
+# so it gets its own profile dir under ~/.local/share/fleet-cdp-browser/chrome.
+# Env: FLEET_BROWSER_APP_DIRS (default /Applications:~/Applications).
+set -euo pipefail
+app=${CDP_BROWSER_APP:-} port= check= wait=30
+while [ $# -gt 0 ]; do
+  case $1 in
+    --app) app=${2:?--app needs a value}; shift 2 ;;
+    --port) port=${2:?--port needs a value}; shift 2 ;;
+    --wait) wait=${2:?--wait needs a value}; shift 2 ;;
+    --check) check=1; shift ;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "fleet-cdp-browser: unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+if [ -z "$port" ]; then
+  case ${CDP_BASE:-} in *:[0-9]*) port=${CDP_BASE##*:}; port=${port%%/*} ;; *) port=9222 ;; esac
+fi
+case $port in ''|*[!0-9]*) echo "fleet-cdp-browser: bad port '$port'" >&2; exit 2 ;; esac
+[ -n "$app" ] || { echo "FAIL fleet-cdp-browser: no browser chosen: set CDP_BROWSER_APP (rerun install/tools.sh --browser NAME) or pass --app"; exit 1; }
+
+bundle=
+case $app in
+  /*.app|/*.app/) bundle=${app%/} ;;
+  *) IFS=: read -r -a dirs <<< "${FLEET_BROWSER_APP_DIRS:-/Applications:$HOME/Applications}"
+     for d in "${dirs[@]}"; do [ -d "$d/${app%.app}.app" ] && { bundle="$d/${app%.app}.app"; break; }; done ;;
+esac
+[ -n "$bundle" ] && [ -d "$bundle" ] || { echo "FAIL fleet-cdp-browser: $app.app not found (looked in ${FLEET_BROWSER_APP_DIRS:-/Applications:$HOME/Applications})"; exit 1; }
+extra=()
+case $(basename "$bundle") in
+  "Google Chrome.app") extra=("--user-data-dir=$HOME/.local/share/fleet-cdp-browser/chrome") ;;
+esac
+
+if [ -n "$check" ]; then
+  echo "app: $bundle"
+  echo "port: $port"
+  [ ${#extra[@]} -eq 0 ] || echo "args: ${extra[*]}"
+  exit 0
+fi
+
+up() { curl -fsS -m 2 "http://127.0.0.1:$port/json/version" >/dev/null 2>&1; }
+if up; then echo "ok: a browser already answers on debug port $port"; exit 0; fi
+[ "$(uname -s)" = Darwin ] || { echo "FAIL fleet-cdp-browser: macOS only; start your browser with --remote-debugging-port=$port"; exit 1; }
+if pgrep -f "$bundle/Contents/MacOS/" >/dev/null 2>&1; then
+  echo "FAIL fleet-cdp-browser: $(basename "$bundle" .app) is running without debug port $port; quit it, then run fleet-cdp-browser again"
+  exit 1
+fi
+open -g -a "$bundle" --args --remote-debugging-port="$port" ${extra[@]+"${extra[@]}"}
+end=$((SECONDS + wait))
+while [ "$SECONDS" -lt "$end" ]; do
+  if up; then echo "ok: $(basename "$bundle" .app) answers on debug port $port"; exit 0; fi
+  sleep 0.5
+done
+echo "FAIL fleet-cdp-browser: $(basename "$bundle" .app) started but port $port did not answer in ${wait}s"
+exit 1

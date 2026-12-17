@@ -1,0 +1,20 @@
+{
+  "tool": "macsub",
+  "channel": "npm",
+  "package": "multi-auto-claude-sub",
+  "version": "0.8.0",
+  "published": "2026-12-17T00:13:50.231Z",
+  "integrity": "sha512-9HVyKMt4nFFzx5fJXPkpxrEnFJ4g/XLNmdViz+U7izLBPpPqmisxrh2vqv6Rmxn/+wRWqP7gUJYIC40BVPV50g==",
+  "repository": "sblattj/multi-auto-claude-sub",
+  "bins": [
+    "macsub"
+  ],
+  "wrappers": {},
+  "health": {
+    "version": [
+      "macsub",
+      "--version"
+    ]
+  },
+  "min_age_days": 7
+}
