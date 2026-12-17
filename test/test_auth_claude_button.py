@@ -273,6 +273,7 @@ FED_SIGN_IN = """<html><body><h1>Sign in</h1><button data-testid="login-with-goo
 const native = () => Object.getOwnPropertyDescriptor(navigator.credentials, 'get') === undefined
   && /native code/.test(String(navigator.credentials.get));
 function go() {
+  if (performance.now() < performance.timing.domInteractive - performance.timeOrigin + %d) return;  // not ready yet
   if (%s) {  // a Google window instead; the page moves on once someone has signed in
     window.open('/popup', 'p', 'width=300,height=300');
     setInterval(async () => { if (await (await fetch('/signed')).text() === 'yes')
@@ -293,7 +294,7 @@ class FedPages(ButtonPages):
         super().setUp()
         self.accounts, self.picked, self.fed, self.popup = [], [], [], "false"
         self.asked, self.slow, self.stays, self.idp_error = threading.Event(), 0, True, False
-        self.signed_out = False  # at the identity provider
+        self.signed_out, self.late = False, 0  # at the identity provider; ms the button is drawn but dead
         case = self
 
         class Idp(http.server.BaseHTTPRequestHandler):
@@ -361,7 +362,7 @@ class FedPages(ButtonPages):
     def sign_in_page(self, path):
         if path == "/popup":
             return "<html><body>a window</body></html>"
-        return FED_SIGN_IN % (self.popup, self.idp)
+        return FED_SIGN_IN % (self.late, self.popup, self.idp)
 
     def offer(self, *emails, known=()):
         self.accounts = [dict({"id": e, "email": e, "name": "N", "given_name": "N"},
@@ -387,6 +388,39 @@ class FreshSignInTest(FedPages, unittest.TestCase):
         self.fed_seen("signed")
         self.assertIn("signed-in", [r.get("result") for r in self.rows("claude-login")])
         self.assertEqual(self.hits.count("/oauth/code/callback"), 1)
+
+    def test_a_button_drawn_before_its_script_is_ready_is_pressed_later(self):
+        self.late = 1000
+        self.offer("alice@example.com")
+        rc, out = self.login("reauth", "--reauth-wait", "20")
+        self.assertEqual((rc, self.picked), (0, ["alice@example.com"]), out)
+
+    def test_a_tab_on_another_page_gets_no_commands_and_the_browser_lives(self):
+        self.signed_out = True
+        step, said = load_step(), []
+        step.CDP, step.WAIT = self.browser.base, 5
+
+        def out(d):
+            said.append(d)
+            raise SystemExit
+        step.out = out
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(
+                os.environ, FLEET_AUTH_CLAUDE_HOSTS="127.0.0.1,localhost", FLEET_AUTH_STEP_DIR=d,
+                FLEET_AUTH_CLAUDE_EMAIL="alice@example.com"):
+            tab = step.new_tab(self.page_base + "/login?reauth=1&returnTo=/")
+            self.addCleanup(self.browser.close_tab, tab)
+            with open(os.path.join(d, "tab"), "w") as f:
+                f.write(tab)
+            ws = step.connect(tab)
+            ws.call("Page.bringToFront")
+            ws.call("FedCm.enable", {"disableRejectionDelay": True})
+            self.assertTrue(step.press_google(ws, tab))  # Google's own window is open now
+            ws.pump(2)
+            ws.js("history.pushState({}, '', '/login/verify')")  # the same page under another address
+            ws.s.close()
+            self.assertRaises(SystemExit, step.signin)
+        self.assertIn("not Claude's sign-in page", said[0]["reason"])
+        self.browser_lives()
 
     def test_no_exact_match_or_two_picks_nothing_and_ends_the_login(self):
         for emails, want in ((("bob@example.com",), "0 of the 1"),

@@ -272,7 +272,8 @@ nobody saw the picker itself. The step drives it with the browser's FedCm comman
   still open is dismissed first;
 - the sign-in page is reloaded before the step turns the FedCm commands on. With Google signed out, the press opens
   Google's own sign-in window, and turning the commands on again while that is pending crashed the whole browser in
-  both test browsers. So only a fresh page gets them, and `reauth` never uses them;
+  both test browsers. So only a page the step has just loaded itself gets them, and `reauth` never uses them. The one
+  press waits until 2 s after the page has loaded, since its button can be drawn before its script is ready;
 - the login tab and every window it opened are closed at the end. A Google window the browser opened on its own is
   only counted in the reason and left open, since it can't be told from someone's own tab;
 - the account check then starts over, whoever did the sign-in. A whole address on the approval page must be the whole

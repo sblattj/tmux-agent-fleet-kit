@@ -333,12 +333,11 @@ def reauth():
 
 
 def start_over(ws):
-    """Reload Claude's sign-in page, so no sign-in is still pending in it: False when the new page did not come, True
-    otherwise, also when the tab is on another page and nothing was done. The only safe way to clear one:
-    FedCm.enable while the browser has Google's own sign-in window open for the page crashes the whole browser (seen
-    in two)."""
+    """Reload Claude's sign-in page, so no sign-in is still pending in it. True only when the new page is there; a tab
+    on any other page is left alone. The only safe way to clear one: FedCm.enable while the browser has Google's own
+    sign-in window open for the page crashes the whole browser (seen in two)."""
     if not is_reauth(read_page(ws)):
-        return True
+        return False
     was = ws.js("performance.timeOrigin")
     ws.call("Page.reload")
     end = time.time() + 10
@@ -396,6 +395,12 @@ def pick(dialog, email):
     return hit[0], ""
 
 
+# A button can be drawn before the page's own script is ready for a press, and there is only one press: 2 s after the
+# page has loaded, or 10 s after it started when something in it never finishes loading.
+READY = """(n => n && n.loadEventEnd > 0 ? performance.now() - n.loadEventEnd > 2000 : performance.now() > 10000)(
+  performance.getEntriesByType('navigation')[0])"""
+
+
 def google_blocks(p):
     """Everything that forbids pressing Continue with Google, in words; empty only when it is allowed."""
     if not is_reauth(p):
@@ -411,9 +416,9 @@ def signin():
     is no part of the page and takes all presses and keys while open. The browser's FedCm commands list the whole
     address of every account before one is picked; nothing on the page is replaced.
 
-    {"ok": true, "picked"}: Claude's approval page is back; picked says whether this step did it. {"ok": false, "stop": true}: the picker did not hold
-    exactly that account once, so nothing was picked and the login must end. Any other {"ok": false}: it could not be
-    done here and can be done by hand in the same tab."""
+    {"ok": true, "picked"}: Claude's approval page is back; picked says whether this step did it.
+    {"ok": false, "stop": true}: the picker did not hold exactly that account once, so nothing was picked and the login
+    must end. Any other {"ok": false}: it could not be done here and can be done by hand in the same tab."""
     email = os.environ.get("FLEET_AUTH_CLAUDE_EMAIL") or ""
     if not re.fullmatch(r"[^@\s]+@[^@\s]+", email):
         out({"ok": False, "reason": "no FLEET_AUTH_CLAUDE_EMAIL"})
@@ -426,7 +431,16 @@ def signin():
         ws.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
     except OSError:
         pass
-    if not start_over(ws):
+    end, since = time.time() + min(WAIT, BUTTON_SECS), 0
+    while not is_reauth(p := read_page(ws)):
+        stop_if_orphaned(tid)
+        since = held(p, since)
+        if since and time.time() - since >= SETTLED:
+            out({"ok": True, "picked": False})  # signed in already, by someone in the tab
+        if not since and time.time() >= end:
+            out({"ok": False, "reason": "not Claude's sign-in page; %s" % seen(ws)})
+        time.sleep(0.25)
+    if not start_over(ws):  # only a page this step loaded itself gets the FedCm commands
         out({"ok": False, "reason": "Claude's sign-in page did not reload; %s" % seen(ws)})
     ws.call("FedCm.enable", {"disableRejectionDelay": True})  # before the press: a picker is never missed
     picked = None
@@ -490,7 +504,7 @@ def press_google(ws, tid):
         since = held(p, since)
         if since and time.time() - since >= SETTLED:
             return False
-        why = google_blocks(p)
+        why = google_blocks(p) or ("" if ws.js(READY) is True else "the page was still loading")
         if not why:
             if ws.js(NO_SILENT, wait=True) is not True:
                 out({"ok": False, "reason": "the browser would not rule out a sign-in without its account picker"})
