@@ -200,7 +200,34 @@ class WakeSpliceTest(unittest.TestCase):
         notes = {unsent(mesh.wake_note(f, "cl", {"cli": "claude"})) for f in ("alpha", "beta")}
         self.assertTrue(got)
         self.assertTrue(set(self.submitted()) <= notes, "a merged or partial pointer was submitted")
+        # issue #852: the first sender marks the lines woken under the pane lock, so the second never pastes a pointer
+        # it then has to clear again (this fixture has no readline: the clear keys land as `^A^K` and jam the box)
+        self.assertFalse([o for o in outs if "cleared an unsent pointer" in o], "a sender pasted, then cleared it")
         self.assertEqual(self.cursor_line(), "❯", "the box was left jammed with an unsent pointer")
+
+    def test_landed_runs_under_the_pane_lock(self):
+        # issue #852: the caller's mark_woken runs before the pane lock drops, so no second sender sees stale state
+        held = []
+
+        def landed():
+            probe = mesh._PaneLock(self.pane, wait=0)
+            held.append(not probe.__enter__())
+            probe.__exit__()
+
+        ok, why = mesh.type_wake(self.pane, self.note(), "claude", landed=landed)
+        self.assertTrue(_wait(lambda: self.submitted(), timeout=3), "control: the pointer never landed")
+        print("RESULT landed: ok=%r why=%r held=%r" % (ok, why, held))
+        self.assertIs(ok, True)
+        self.assertEqual(held, [True], "landed ran without the pane lock held (or not at all)")
+        # control: after type_wake returns the lock is free again, so the probe itself can take it
+        probe = mesh._PaneLock(self.pane, wait=0)
+        self.assertTrue(probe.__enter__())
+        probe.__exit__()
+        # control: a busy box gets no landed call
+        self.tm("send-keys", "-t", self.pane, "-l", "good morni")
+        self.assertTrue(_wait(lambda: self.cursor_line() == "❯ good morni"), "control: human text never showed")
+        self.assertIsNone(mesh.type_wake(self.pane, self.note(), "claude", landed=lambda: held.append("busy"))[0])
+        self.assertEqual(held, [True])
 
     def test_a_pointer_left_unsent_gets_its_enter(self):
         self.tm("send-keys", "-t", self.pane, "-l", self.note())  # an earlier wake whose Enter never went
