@@ -4895,14 +4895,15 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
   `{"driver"}`; actions `whoami`, `reauth`, `authorize`, `close` (every exit after `whoami`). Paths: `FLEET_AUTH_CLAUDE` (the
   binary, or a JSON argv list for a CLI on another machine), `FLEET_AUTH_CLAUDE_JSON` (the config). Row:
   `claude-login`. An `authorize` that can't click says why (#897): the button state (none, disabled, more than one),
-  page visible or not, and the visible button labels with emails, links and codes masked. `whoami` counts the account only
+  page visible or not, and the visible button labels, quoted only when made of plain sign-in words (else `[other label]`). `whoami` counts the account only
   once it has stayed on the approval page for 2 s, and `authorize` (given the accepted account in
   `FLEET_AUTH_CLAUDE_ACCOUNT`, first 3 characters @ domain) reads the page again right before the click: allowed host,
-  `/oauth/authorize` path, same account, one single visible and enabled approve button, else no click. When Claude sends
+  `/oauth/authorize` path, the same request (`client_id`, `state`), same account, one single visible and enabled approve button, else no click. When Claude sends
   the tab to its own sign-in page (exactly `https://claude.ai/login` with `reauth` and `returnTo` keys) either action
   answers `{"ok": false, "reauth": true, "tab"}`; the kit prints `REAUTH NEEDED: ... in tab <id>` on stderr, logs
   `claude-login` {step reauth, result reauth-needed}, and runs `reauth` (reads only, `FLEET_AUTH_REAUTH_WAIT`) for
-  `--reauth-wait` seconds (default 480, 0 to 600, 0 = fail at once), once per login. Then the account is checked from
+  `--reauth-wait` seconds (default 480, 0 to 600, cut to what the slot has left, 0 = fail at once), once per login. A freeze, `end`, a slot
+  past `FLEET_AUTH_SLOT_SECS`, the CLI exiting, SIGTERM or SIGHUP stops the login before the code is typed. Then the account is checked from
   scratch; a wait that runs out is exit 1 with nothing authorized. A consent or sign-in page that stays empty
   while hidden is brought to the front once, for at most `FLEET_AUTH_FRONT_SECS` (default and ceiling 5), under the
   `fleet browse fg` lock, then the human's front tab gets it back (`lib/fleet_cdp_front.py`, #576); row `idp-front`

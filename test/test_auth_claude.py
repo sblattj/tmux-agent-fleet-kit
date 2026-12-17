@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 
@@ -167,6 +168,74 @@ class ClaudeLoginCase(unittest.TestCase):
         rc, out = self.run_fa("claude-login", FAKE_PAGE="Logged in as ali***@example.org")
         self.assertEqual(rc, 3, out)
         self.assertEqual(self.driver_calls(), ["whoami", "close"])
+
+    # ------------------------------------------------------------ waiting for a fresh sign-in (#897)
+
+    def during_the_wait(self, act, secs="20", **env):
+        """Run a login whose fresh sign-in takes `secs`; `act` runs once the kit has started waiting for it."""
+        def later():
+            end = time.time() + 20
+            while "reauth" not in self.driver_calls() and time.time() < end:
+                time.sleep(0.05)
+            act()
+        th = threading.Thread(target=later)
+        th.start()
+        t = time.time()
+        rc, out = self.run_fa("claude-login", "--reauth-wait", "60", FAKE_REAUTH_SECS=secs, **env)
+        th.join()
+        self.assertEqual(rc, 1, out)
+        self.assertLess(time.time() - t, 15, out)  # stopped, not waited out
+        self.assertEqual(self.driver_calls(), ["whoami", "reauth", "close"])
+        self.assert_clean()
+        return out
+
+    def side(self, *args, **kw):
+        rc, out = self.run_fa(*args, **kw)
+        self.assertEqual(rc, 0, out)
+
+    def test_a_freeze_stops_the_wait(self):
+        out = self.during_the_wait(lambda: self.side("freeze", "--reason", "stop", role="decide", name="DECIDE"))
+        self.assertIn("sign-ins were frozen; nothing authorized", out)
+
+    def test_ending_the_sign_in_stops_the_wait(self):
+        out = self.during_the_wait(lambda: self.side("end", self.rows("started")[0]["id"], "--result", "failed"))
+        self.assertIn("this sign-in was ended or its slot was taken over; nothing authorized", out)
+
+    def test_the_cli_exiting_stops_the_wait(self):
+        self.assertIn("claude auth login ended early", self.during_the_wait(lambda: None, FAKE_CLAUDE_EXIT_AFTER="3"))
+
+    def test_the_wait_is_cut_to_what_the_slot_has_left(self):
+        rc, out = self.run_fa("claude-login", "--reauth-wait", "60", FAKE_REAUTH_SECS="0", FLEET_AUTH_SLOT_SECS="260")
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"waiting up to 1\d s|waiting up to 1\ds|waiting up to 20s")
+        rc, out = self.run_fa("claude-login", "--reauth-wait", "60", FAKE_REAUTH_SECS="0", FLEET_AUTH_SLOT_SECS="200")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("no time left to wait", out)
+        self.assertNotIn("REAUTH NEEDED", out)
+
+    def test_reauth_needed_reaches_a_file_while_the_login_waits(self):
+        path = os.path.join(self.t, "out.txt")
+
+        def read():
+            with open(path) as g:
+                return g.read()
+        with open(path, "w") as f:
+            p = subprocess.Popen([FA, "claude-login"], env=dict(self.env, FLEET_ROLE="auth", FLEET_NAME="AUTH",
+                                                                FAKE_REAUTH_SECS="8"), stdout=f, stderr=f)
+            end = time.time() + 7
+            while "REAUTH NEEDED" not in read() and time.time() < end:
+                time.sleep(0.1)
+            self.assertIsNone(p.poll())
+            self.assertIn("in tab " + "A" * 32, read())
+            self.assertEqual(p.wait(30), 0)
+
+    def test_an_account_line_with_anything_before_the_address_is_unreadable(self):
+        parse = load_kit().claude.parse_logged_in
+        for t in ("x\u25cf\u25cfali***@example.com", "b\u2026ali@example.com", "\u00e9ali@example.com",
+                  "Carol Smith. Not you? Ask ali***@example.com"):
+            self.assertIsNone(parse("Logged in as " + t), t)
+        for t in ("ali***@example.com", ": ali***@example.com", "A. Person (ali***@example.com)"):
+            self.assertEqual(parse("Logged in as" + (t if t[0] == ":" else " " + t)), ("ali", "example.com"), t)
 
     def test_signed_out_page_is_a_mismatch(self):
         rc, out = self.run_fa("claude-login", FAKE_PAGE_FILE=os.path.join(FIX, "signin.html"))

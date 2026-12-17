@@ -248,19 +248,21 @@ document it. The old step read the account in that short moment and then looked 
 - that exact page (host, path, and both the `reauth` and `returnTo` keys) is named: `REAUTH NEEDED`, the account to use
   and the tab id on stderr, and a `reauth-needed` row. Any other page stops the login with its state named;
 - AUTH signs in again in that tab, inside the same sign-in slot, while the login waits (`--reauth-wait`, default 480 s,
-  at most 600, 0 = fail at once; one fresh sign-in per login). Run the command in the background to see the line;
-- the account check then starts over. The step that clicks reads host, path, account and button in one go, twice, the
+  at most 600, less when the slot has less left, 0 = fail at once; one fresh sign-in per login). Run the command in the background to see the line;
+- a freeze, `fleet auth end`, a slot past `FLEET_AUTH_SLOT_SECS`, the CLI exiting, SIGTERM or SIGHUP stops the login
+  at any point before the code is typed, the wait included; a step whose kit was killed closes its tab, never clicks;
+- the account check then starts over. The step that clicks reads host, path, request, account and button in one go, twice, the
   second time with the mouse already there, and presses only when nothing changed.
 
 **A Claude CLI on another machine** (a VM, a container; #897). Aim the same login at it with two settings, and name the
 account, since a fresh machine's config has none:
 
-    FLEET_AUTH_CLAUDE='["orb","-m","VM","-u","USER","env","BROWSER=true","/home/USER/.local/bin/claude"]' \
+    FLEET_AUTH_CLAUDE='["orb","-m","VM","-u","USER","env","-u","ANTHROPIC_API_KEY","BROWSER=true","/home/USER/.local/bin/claude"]' \
     FLEET_AUTH_CLAUDE_JSON=<that machine's .claude.json, at a path this machine can read> \
     fleet auth claude-login --expect-account EMAIL --expect-org UUID
 
-`FLEET_AUTH_CLAUDE` is a path or a JSON argv list. The argv must give the CLI a terminal (ssh needs `-tt`) and carry
-`BROWSER=true` itself, since the environment set here does not cross. The account and organization checks are the same.
+`FLEET_AUTH_CLAUDE` is a path or a JSON argv list. The argv must give the CLI a terminal (ssh needs `-tt`) and, as
+above, unset the API key and set `BROWSER=true` itself, since the environment set here does not cross. The account and organization checks are the same.
 
 ### A sign-in page that draws only once visible (#576)
 Some identity-provider login pages build their form only once their tab is visible (`document.visibilityState`).

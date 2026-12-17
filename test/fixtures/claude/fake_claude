@@ -4,10 +4,12 @@
                is a tty (the pid lets the test check that its own login child is gone, never a machine-wide name match)
 Prints the authorize URL ($FAKE_CLAUDE_URL, default a claude.ai one) and the paste prompt, reads one line. When it
 equals $FAKE_CLAUDE_CODE it rewrites $FLEET_AUTH_CLAUDE_JSON's oauthAccount (to $FAKE_CLAUDE_NEW_EMAIL /
-$FAKE_CLAUDE_NEW_ORG when set, else unchanged) and exits 0; any other line exits 1."""
+$FAKE_CLAUDE_NEW_ORG when set, else unchanged) and exits 0; any other line exits 1.
+$FAKE_CLAUDE_EXIT_AFTER: exit 1 after that many seconds, reading nothing."""
 import json
 import os
 import sys
+import time
 
 D = os.environ["FAKE_CLAUDE_DIR"]
 with open(os.path.join(D, "claude.log"), "a") as f:
@@ -18,6 +20,9 @@ url = os.environ.get("FAKE_CLAUDE_URL") or \
 sys.stdout.write("Opening browser to sign in\r\nBrowser didn't open? Use the url below to sign in:\r\n\r\n%s\r\n\r\n"
                  "Paste code here if prompted > " % url)
 sys.stdout.flush()
+if os.environ.get("FAKE_CLAUDE_EXIT_AFTER"):
+    time.sleep(float(os.environ["FAKE_CLAUDE_EXIT_AFTER"]))
+    sys.exit(1)
 line = sys.stdin.readline().strip()
 if line != os.environ.get("FAKE_CLAUDE_CODE"):
     sys.stdout.write("\r\nOAuth error: invalid code\r\n")

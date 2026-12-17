@@ -3,11 +3,14 @@
 Every page case runs the real default step (bin/fleet-auth-claude-cdp) through the kit, in test_auth_idp_front's
 throwaway headless browser, against pages served from 127.0.0.1: no real sign-in, and never the human's browser.
 Skipped when no Chromium-family browser is found (FLEET_TEST_BROWSER names one); the label cases need none."""
+import glob
 import http.server
 import importlib.machinery
 import importlib.util
 import json
 import os
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -50,7 +53,16 @@ REAUTH = HEAD.replace("ali***", "WHO***")  # no Authorize button until the fresh
 SIGN_IN = ("<html><body><h1>Sign in</h1><button>Continue with Google</button><button>Continue with Apple</button>"
            "<button>Continue with email</button><script>setInterval(async () => { if (await (await fetch('/signed')).text()"
            " === 'yes') location.href = new URLSearchParams(location.search).get('returnTo') }, 200)</script></body></html>")
-PRIVATE = ("carol", "example.org", "private-path", "https://", "FAKECODE", "fakestate", "482913", "PAGE-ONLY-WORDS")
+PAGES.update({
+    "late-button": HEAD + SWAP % ("fetch('/visible'); setTimeout(() => document.body.insertAdjacentHTML('beforeend', %s), 1500)"
+                                  % json.dumps(OK)),
+    "ticker": HEAD + "<p>Expires in <i>99</i> s</p>" + OK +
+    "<script>setInterval(() => { document.querySelector('i').textContent -= 1 }, 300)</script>",
+    "other-request": HEAD + OK + SWAP % "location.href = location.href.replace('fakestate123', 'otherstate99')",
+    "aria": HEAD + OK.replace("<button", "<button aria-disabled=true"),
+    "odd-value": HEAD + "<ul><li tabindex=0 value=3 style='height:9px'></li></ul><button>Carol Q. Private</button>",
+})
+PRIVATE = ("otherstate", "Carol", "carol", "example.org", "private-path", "https://", "FAKECODE", "fakestate", "482913", "PAGE-ONLY-WORDS")
 
 
 def load_step():
@@ -159,7 +171,7 @@ class GuardTest(ButtonPages, unittest.TestCase):
     single approve button. Anything else is never clicked."""
 
     def test_control_the_one_button_is_clicked(self):
-        for page in ("good", "hidden-twin"):
+        for page in ("good", "hidden-twin", "ticker"):
             rc, out = self.login(page)
             self.assertEqual(rc, 0, (page, out))
             self.assertEqual([h for h in self.hits if h.startswith("/oauth/code")], ["/oauth/code/callback"], page)
@@ -177,6 +189,18 @@ class GuardTest(ButtonPages, unittest.TestCase):
     def test_a_page_that_left_the_allowed_hosts_is_never_clicked(self):
         note, _ = self.refused("off-host")
         self.assertIn("not on an allowed host", note)
+
+    def test_an_approval_page_for_another_request_is_never_clicked(self):
+        note, _ = self.refused("other-request")
+        self.assertIn("an approval page for another request", note)
+
+    def test_an_aria_disabled_button_is_never_clicked(self):
+        note, _ = self.refused("aria")
+        self.assertIn("button found but disabled", note)
+
+    def test_a_private_label_and_a_control_with_a_number_value(self):
+        note, _ = self.refused("odd-value")
+        self.assertIn("'[other label]'", note)
 
     def test_a_sign_in_page_in_its_place_is_named(self):
         note, _ = self.refused("to-sign-in")
@@ -254,17 +278,66 @@ class RuleTest(unittest.TestCase):
         self.assertFalse(same("Signed in as ali***@example.com", ""))
 
 
+class KilledTest(ButtonPages, unittest.TestCase):
+    """A login killed half way clicks nothing afterwards and leaves no code behind."""
+
+    def killed(self, page, sig, ready):
+        self.signs_in = False
+        env = dict(self.env, FLEET_ROLE="auth", FLEET_NAME="AUTH",
+                   FAKE_CLAUDE_URL="%s/oauth/authorize?p=%s&state=fakestate123" % (self.page_base, page))
+        p = subprocess.Popen([TAC.FA, "claude-login", "--reauth-wait", "30"], env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(p.stdout.close)
+        ready(p)
+        pid = next(r for r in self.rows("started"))["id"]
+        os.kill(p.pid, sig)
+        p.wait(30)
+        end = time.time() + 15  # the tab goes when the last of the login is gone
+        while time.time() < end and any(self.page_base in t.get("url", "") for t in self.browser.pages()):
+            time.sleep(0.1)
+        self.assertEqual([t["url"] for t in self.browser.pages() if self.page_base in t.get("url", "")], [])
+        time.sleep(2.5)  # "late-button" has drawn its button by now; nothing may be left to click it
+        self.assertNotIn("/oauth/code/callback", self.hits)
+        self.assertEqual(glob.glob(os.path.join(self.tmp, "fleet-claude-login.*", "code"))
+                         if sig != signal.SIGKILL else [], [])
+        return pid
+
+    def waiting(self, p):
+        for ln in p.stdout:
+            if "REAUTH NEEDED" in ln:
+                return
+        self.fail("no REAUTH NEEDED")
+
+    def in_authorize(self, p):
+        end = time.time() + 30
+        while "/visible" not in self.hits and time.time() < end:
+            time.sleep(0.05)
+        self.assertIn("/visible", self.hits)
+
+    def test_sigterm_cleans_up_and_ends_the_sign_in(self):
+        for page, ready in (("reauth", self.waiting), ("late-button", self.in_authorize)):
+            del self.hits[:]
+            self.killed(page, signal.SIGTERM, ready)
+            self.assertIn("stopped by SIGTERM", self.rows("ended")[-1]["note"])
+            self.assertFalse(os.path.exists(os.path.join(self.t, "state", "auth", "slot.json")))
+            self.assert_clean()
+
+    def test_sigkill_leaves_no_step_that_clicks(self):
+        self.killed("late-button", signal.SIGKILL, self.in_authorize)
+        for d in glob.glob(os.path.join(self.tmp, "fleet-claude-login.*")):
+            self.assertEqual(os.path.getsize(os.path.join(d, "code")), 0)
+
+
 class LabelTest(unittest.TestCase):
-    def test_labels_lose_anything_private(self):
+    def test_only_plain_sign_in_words_are_quoted(self):
         label = load_step().safe_label
-        self.assertEqual(label("  Authorize \n Claude Code "), "Authorize Claude Code")
-        for raw in ("Use a.b@example.org", "ali***@example.com", "a•••@example.com", "https://x.example/p?code=1",
-                    "example.com/path", "claude.ai", "FAKECODE0123456789abcdefXYZ#fakestate123", "Code 482913",
-                    "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "Continue " + "w" * 300):
-            got = label(raw)
-            self.assertRegex(got, r"\[[\w ]+\]", raw)
-            for piece in ("example", "FAKE", "fakestate", "4829", "aaaa", "claude", "www", "ali", "a.b"):
-                self.assertNotIn(piece, got, raw)
+        for raw, want in (("  Authorize \n Claude Code ", "Authorize Claude Code"), ("", "[no label]"),
+                          ("Continue with Google", "Continue with Google"), ("Decline", "Decline")):
+            self.assertEqual(label(raw), want)
+        for raw in ("Use a.b@example.org", "ali***@example.com", "https://x.example/p?code=1", "claude.ai",
+                    "FAKECODE0123456789abcdefXYZ#fakestate123", "Code 482913", "WDJB-MJHT", "482 913", "A1B2C3",
+                    "Carol Q. Private", "Continue my private chat", "Continue as Carol", "allow " * 9):
+            self.assertEqual(label(raw), "[other label]", raw)
 
 
 if __name__ == "__main__":
