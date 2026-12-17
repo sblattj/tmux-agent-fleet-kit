@@ -2505,22 +2505,29 @@ def record_approvals(rows):
         for row in rows:
             record_approval(row)
         return
+    path = os.path.realpath(APPROVALS)  # a link stays a link, as when one row is added
     try:
         try:
-            with open(APPROVALS, "rb") as f:
+            with open(path, "r+b") as f:  # writable, or one row couldn't be added either
                 old = f.read()
         except FileNotFoundError:
             old = b""
         if old and not old.endswith(b"\n"):
             old += b"!\n"  # as in record_approval
-        with tempfile.NamedTemporaryFile(dir=ODIR, prefix=".approval-line-", delete=False) as tmp:
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), prefix=".approval-line-", delete=False) as tmp:
             try:
                 tmp.write(old + b"".join(map(approval_record, rows)))
                 tmp.flush()
                 os.fsync(tmp.fileno())
-                os.replace(tmp.name, APPROVALS)
+                os.replace(tmp.name, path)
             finally:
                 Path(tmp.name).unlink(missing_ok=True)
+        # without this a power loss can bring the old file back, and with it an approval that was used since
+        directory = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     except OSError:
         raise Fail("could not durably write %s; reconcile delivery before sending" % APPROVALS)
 
@@ -2603,7 +2610,7 @@ def cmd_approve(a):
         row, new = approval_row(a, m, binding, fingerprint, cfg, pane)
         if new:
             record_approval(row)
-            log("approve", m, approval=row["approval"], words=row["words"], approvedBy=row["by"])
+            log_approval(m, row)
     approval_done(row, new)
     return 0
 
@@ -2649,12 +2656,11 @@ def approve_line(a, cards):
         record_approvals([row for _, row, new in done if new])
         for m, row, new in done:
             if new:
-                log("approve", m, approval=row["approval"], words=row["words"], approvedBy=row["by"],
-                    typedLine=row.get("typedLine"))
+                log_approval(m, row)
     chats = {}
     for _, row, new in done:
         approval_done(row, new)
-        first = chats.setdefault((row["app"], row.get("threadId") or row["chat"]), row)
+        first = chats.setdefault((row["app"], row.get("threadId") or row["destination"]), row)
         if first is not row and "replies" in row:  # issue #890: the first one to land is a new message in that chat
             print("NOTE send %d goes to the same chat as send %d: once one of them is sent, the chat has a new message, "
                   "so the other stops and needs a new card" % (row["number"], first["number"]))
@@ -2703,6 +2709,14 @@ def approval_row(a, m, binding, fingerprint, cfg, pane):
     if pane:
         row["frontend"] = ips.FRONTEND
     return row, True
+
+
+def log_approval(m, row):
+    """The approval is recorded by now, so a log that can't be written must not read as a refusal."""
+    try:
+        log("approve", m, approval=row["approval"], words=row["words"], approvedBy=row["by"], typedLine=row.get("typedLine"))
+    except OSError as e:
+        print("WARN %s was approved, but %s couldn't be written: %s" % (row["id"], LOG, e.strerror), file=sys.stderr)
 
 
 def approval_done(row, new):

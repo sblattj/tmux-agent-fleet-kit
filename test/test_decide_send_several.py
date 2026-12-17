@@ -2,8 +2,10 @@
 
 Through the real fleet command with a fake adapter and scratch state (Base of test_decide_send.py)."""
 import json
+import os
 import shlex
 import shutil
+import stat
 import time
 import unittest
 from unittest import mock
@@ -309,6 +311,44 @@ class Several(base.Base):
         path.write_bytes(b'{"broken')  # whose row it is can't be told: nothing is approved
         self.approve_line("send %d send %d" % (self.n2, self.n3), self.shown("d2", "d3"), rc=1)
         self.assertEqual(path.read_bytes(), b'{"broken')
+
+    def test_a_linked_approvals_file_stays_linked(self):
+        path, real = self.state / "outbox/approvals.jsonl", self.tmp / "real.jsonl"
+        path.symlink_to(real)
+        self.type_send(self.n3, self.cards["d3"][1], "d3")
+        self.approve_two()
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(len(real.read_text().splitlines()), 3)
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes a read-only file")
+    def test_a_read_only_approvals_file_is_not_replaced(self):
+        path = self.state / "outbox/approvals.jsonl"
+        self.type_send(self.n3, self.cards["d3"][1], "d3")
+        path.chmod(0o400)
+        before = path.read_bytes()
+        self.assertIn("could not durably write", self.approve_two(rc=1))
+        self.assertEqual((path.read_bytes(), path.stat().st_mode & 0o777), (before, 0o400))
+
+    def test_the_replaced_file_is_synced_with_its_directory(self):
+        """Else a power loss could bring back the old file, and with it an approval that was used since."""
+        path, steps = self.tmp / "approvals.jsonl", []
+        sync, replace = os.fsync, os.replace
+        with mock.patch.object(base.outbox, "APPROVALS", str(path)), \
+                mock.patch.object(os, "fsync", lambda fd: (steps.append(
+                    "directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"), sync(fd))[1]), \
+                mock.patch.object(os, "replace", lambda *a: (steps.append("replace"), replace(*a))[1]):
+            base.outbox.record_approvals([{"id": "d1"}, {"id": "d2"}])
+        self.assertEqual(steps, ["file", "replace", "directory"])
+        self.assertEqual(len(path.read_text().splitlines()), 2)
+
+    def test_a_log_that_cannot_be_written_is_no_refusal(self):
+        log = self.state / "outbox/log.jsonl"
+        log.unlink()
+        log.mkdir()
+        out = self.approve_two()
+        self.assertIn("d1 was approved, but", out)
+        self.assertEqual([r["id"] for r in self.approvals()], ["d1", "d2"])
+        self.assertEqual(len(self.inbox("OUTBOX")), 2)
 
 
 class AtAQuiz(unittest.TestCase):
