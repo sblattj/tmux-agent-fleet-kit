@@ -1946,6 +1946,27 @@ ROUTE runs headless (`claude -p` on the subscription) with its real role text (`
 
 The report gives one verdict per run (`PASS`, `FAIL`, or `INVALID` for a timeout or a run that never read its inbox), the lanes started against the lanes expected (a lane counts its goal's `parent` or `--parent` as its item), wrong bundles, missed splits and bundles without a reason, then one line per scenario. Every run's transcript, shim log and scratch state stay under `--out` (default `/tmp/route-eval-<time>`). Exit: 0 all pass, 1 any fail, 2 invalid only. Knobs: `--model`, `--timeout` (seconds per run, default 900), `--max-turns`, `--jobs`, and the `EVAL_ROUTE_*` env twins. `python3 -m unittest test/test_eval_route_score.py` checks the scorer and the shims without a model, and it is part of `run_all.py`.
 
+### Desk start cost and the desk rules A/B (live, opt-in)
+
+Every standing desk loads its role file and the fleet rules at start, so their size is paid on every desk start and restart. `fleet start-cost` shows it per desk and per source (issue #527):
+
+```bash
+fleet start-cost                       # static: chars / 2.6 per source (role, rules, mesh tools/list, skills), every desk
+fleet start-cost live decide --runs 2  # live: claude -p arms bare, +role, +rules, +mesh, +skills; real token deltas
+fleet start-cost --kit /tmp/old-kit    # another tree, to compare before and after
+```
+
+`live` runs each arm in a scratch dir with a clean env, `--strict-mcp-config` and a stub or kit plugin, and refuses an arm whose init event shows MCP servers or fleet skills it should not have. The mesh column is small on Claude Code (tool search defers the schemas) and the full `tools/list` on Codex, OpenCode and Kiro. `test/test_start_cost.py` checks it with a stub `claude`, no model.
+
+`test/eval_desk_rules.py` checks that a trimmed role text still makes each desk follow its rules. Each scenario in `test/fixtures/desk_rules_eval/*.json` gives a desk a situation and lists what its reply must and must not do; the desk answers with no tools (`claude -p`, the old or new `roles/<desk>.md` plus fleet rules) and a blind judge grades it. A control arm runs the new text with the scenario's rule lines removed and should fail, so a scenario the desk passes without the rule shows up as `WEAK`.
+
+```bash
+python3 test/eval_desk_rules.py --old /tmp/old-kit                 # every scenario, old vs this tree, 3 runs each
+python3 test/eval_desk_rules.py --old /tmp/old-kit --desk outbox --scenario outbox-send-typed-in-pane
+```
+
+Exit: 0 all pass, 1 any fail, 2 invalid only.
+
 One file at a time:
 
 ```bash

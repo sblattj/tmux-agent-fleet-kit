@@ -5822,10 +5822,10 @@ CLAIM_TEXT_MAX, CLAIM_SOURCE_MAX, CLAIM_REF_MAX, CLAIM_REFS_MAX, CLAIMS_MAX = 50
 
 
 CLAIMS_SCHEMA = {
-    "type": "array", "description": "What the call rests on: each claim with its source (a command, file:line, URL or "
-    "quote id; leave it empty and the card shows the claim as unsourced), the option letters it backs (none = the whole "
-    "call) and refs (exact ids later checks match: owner/repo#12, PROJ-1, a URL). Add one whenever an option says "
-    "\"no X\", \"only\", \"one step\", \"already\" or names a count.",
+    "type": "array", "description": "What the call rests on: claims with source (command, file:line, URL or quote "
+    "id; empty = unsourced), option letters backed (none = whole call), refs (exact ids later checks match: "
+    "owner/repo#12, PROJ-1, URL). Add one when an option says \"no X\", \"only\", \"one step\", \"already\" or "
+    "names a count.",
     "items": {"type": "object", "properties": {"text": {"type": "string"}, "source": {"type": "string"},
                                                "options": {"type": "array", "items": {"type": "string"}},
                                                "refs": {"type": "array", "items": {"type": "string"}}},
@@ -7625,13 +7625,13 @@ _PR_ACTIONS = list(_pr_policy().ACTIONS)
 OPTIONS_SCHEMA = {"type": "array", "items": {"anyOf": [_S, {
     "type": "object", "properties": {"letter": _S, "text": _S, "rec": {"type": "boolean"}, "downside": _S,
                                      "action": {"type": "string", "enum": _PR_ACTIONS, "description":
-                                                "optional, PR calls: the PR action this pick posts; the PR action "
-                                                "policy (issue #552) prefills the rec on the option it names"}},
+                                                "PR calls: the PR action this pick posts; the PR action policy "
+                                                "prefills the rec on the option naming it"}},
     "required": ["text"]}]}}
-PR_FACTS_SCHEMA = {"type": "object", "description": "optional, PR review/merge/thread calls (issue #552): the PR facts "
-                   "you know, matched against the human's PR action policy (fleet pr-policy) to prefill the rec on "
-                   "the option whose action the first matching row names. Only a suggestion: nothing posts until "
-                   "the human picks. Leave out a fact you don't know.",
+PR_FACTS_SCHEMA = {"type": "object", "description": "PR review/merge/thread calls: known PR facts, matched against "
+                   "the human's PR action policy (fleet pr-policy) to prefill the rec on the option whose action the "
+                   "first matching row names. Suggestion only: nothing posts until the human picks. Omit unknown "
+                   "facts.",
                    "properties": {
                        "ask": {"type": "string", "enum": ["review", "merge", "threads"]},
                        "role": {"type": "string", "enum": ["author", "reviewer"]},
@@ -7643,83 +7643,81 @@ PR_FACTS_SCHEMA = {"type": "object", "description": "optional, PR review/merge/t
                        "openThreads": {"type": "integer", "minimum": 0},
                        "botThreads": {"type": "integer", "minimum": 0},
                        "findings": {"type": "string", "enum": ["none", "low", "medium", "high"],
-                                    "description": "the highest finding severity"},
+                                    "description": "highest severity"},
                        "severe": {"type": "boolean", "description": "a verified finding loses data, gives wrong "
                                   "results or side effects, or opens a security or cross-tenant hole"},
-                       "processOnly": {"type": "boolean", "description": "the only concern is process, e.g. a "
-                                       "missing design sign-off"}}}
+                       "processOnly": {"type": "boolean", "description": "only concern is process, e.g. missing "
+                                       "design sign-off"}}}
 TOOLS = [
-    ("peer_list", "List roster lanes with unread inbox counts.", _schema({}), t_peer_list),
-    ("peer_send", "Send a message to another lane (inbox plus wake).",
+    ("peer_list", "List lanes with unread counts.", _schema({}), t_peer_list),
+    ("peer_send", "Message a lane (inbox plus wake).",
      _schema({"to": _S, "text": _S, "from": _S,
-              "passive": {"type": "boolean", "description": "optional: true for an FYI the lane need not act on: "
-                          "one inbox row, no wake; it is read at the lane's next peer_inbox (issue #698)"}},
+              "passive": {"type": "boolean", "description": "FYI needing no action: one inbox row, no wake, read "
+                          "at the lane's next peer_inbox"}},
              ["to", "text"]), t_peer_send),
-    ("peer_inbox", "Read unread messages (advances cursor); all=true returns everything.",
+    ("peer_inbox", "Read unread (advances cursor); all=true reads all.",
      _schema({"name": _S, "all": {"type": "boolean"}}), t_peer_inbox),
-    ("decision_open", "Open a decision and deliver it to the decisions desk.",
+    ("decision_open", "Open a decision for the decisions desk.",
      _schema({"question": _S, "options": OPTIONS_SCHEMA, "from": _S,
               "pr": PR_FACTS_SCHEMA,
               "allow": {"type": "array", "items": {"type": "string", "enum": list(ALLOW_TYPES)}},
-              "recheckAfter": {"type": "string", "description": "optional: re-check this call after an ISO 8601 "
-                               "time or a duration (30m, 4h, 2d); past it the card says recheck and you are pinged"},
-              "ttl": {"type": "string", "description": "optional: this call's TTL (30m, 4h, 2d). Default: 2h when "
-                      "a pick posts or changes something outside the fleet (review verdict, reply, merge, send), "
-                      "else 24h. Past it the call shows STALE and you are pinged to decision_refresh it"},
-              "external": {"type": "boolean", "description": "optional: true when a pick acts outside the fleet "
-                           "(short TTL); default: inferred from the subject and the option wording"},
-              "urgent": {"type": "boolean", "description": "optional: true only for a breakage (something is "
-                         "broken now and can't wait): the call shows at once even while the human's calendar says "
-                         "busy. Other calls wait for the busy block's end, except AUTH asks and outside-the-fleet "
-                         "calls due before it ends"},
-              "subject": {"type": "object", "description": "the PR or issue the call is about, pinned now: "
-                          "ref owner/repo#12 plus headSha, state, reviewDecision (read when left out; an "
-                          "issue has state only). host: github, bitbucket, gitlab, ado or a prSweep host name, when "
-                          "watch.json does not list the repo. An "
+              "recheckAfter": {"type": "string", "description": "re-check after an ISO 8601 time or duration "
+                               "(30m, 4h, 2d); past it the card says recheck and you are pinged"},
+              "ttl": {"type": "string", "description": "30m, 4h, 2d. Default 2h when a pick posts or changes "
+                      "something outside the fleet (review verdict, reply, merge, send), else 24h. Past it the "
+                      "call shows STALE and you are pinged to decision_refresh it"},
+              "external": {"type": "boolean", "description": "true when a pick acts outside the fleet (short "
+                           "TTL); default inferred from subject and option wording"},
+              "urgent": {"type": "boolean", "description": "true only for a breakage (broken now, can't wait): "
+                         "shows at once even while the calendar says busy. Other calls wait for the busy block's "
+                         "end, except AUTH asks and outside-the-fleet calls due before it ends"},
+              "subject": {"type": "object", "description": "PR or issue the call is about, pinned now: ref owner/repo#12, headSha, "
+                          "state, reviewDecision (read if left out; an issue has state only). host: github, "
+                          "bitbucket, gitlab, ado or a prSweep host name, when watch.json lacks the repo. An "
                           "irreversible pick is refused if it moved (subject moved: head abc -> def)",
                           "properties": {"ref": _S, "host": _S, "headSha": _S, "state": _S, "reviewDecision": _S,
                                          "updatedAt": _S}, "required": ["ref"]},
-              "watch": {"type": "object", "description": "WATCH source of the call: sourceKind, source, ref, url "
-                        "(http/https only), eid. Other keys are dropped.",
+              "watch": {"type": "object", "description": "WATCH source: sourceKind, source, ref, url (http/https "
+                        "only), eid. Other keys are dropped.",
                         "properties": {k: _S for k in WATCH_KEYS}},
-              "source": {"type": "string", "description": "optional: where this call came from, shown as a "
-                         "'from <source>' tag on every view: probe, listen, watch, human or a lane name. Default: "
-                         "the asker"},
-              "sendApproval": {"type": "boolean", "description": "true for send approval (answered only by send NUMBER on the draft card); "
-                             "false or left out for an ordinary call, an OUTBOX question about wording or a "
-                             "recipient included"},
-              "outboxDraftId": {"type": "string", "description": "OUTBOX draft this send call refers to"},
+              "source": {"type": "string", "description": "origin shown as 'from <source>': probe, listen, "
+                         "watch, human or a lane name. Default: the asker"},
+              "sendApproval": {"type": "boolean", "description": "true for send approval (answered only by send "
+                             "NUMBER on the draft card); else false, OUTBOX wording or recipient questions "
+                             "included"},
+              "outboxDraftId": {"type": "string", "description": "OUTBOX draft of this send call"},
               "claims": CLAIMS_SCHEMA,
-              "verified": {"type": "array", "description": "Your own refute pass over this call's claims, run before "
-                           "opening (issue #62): claim is a claim id (c1) or its text, how the command or quote that "
-                           "checked it. Any refuted claim makes decision_open refuse the call.",
+              "verified": {"type": "array", "description": "Your refute pass over the claims, before opening: "
+                           "claim is an id (c1) or its text, how the command or quote that checked it. Any refuted "
+                           "claim makes decision_open refuse the call.",
                            "items": {"type": "object", "properties": {
                                "claim": _S, "how": _S, "result": {"type": "string", "enum": list(VERIFIED_RESULTS)}},
                                "required": ["claim", "result"]}}}, ["question"]),
      t_decision_open),
-    ("decision_refresh", "You re-checked your open call and it still holds: restarts its TTL, re-pins its subject "
-     "(given, else read now) and tells the desk. Use decision_revise instead if anything changed.",
+    ("decision_refresh", "Your open call still holds after a re-check: restarts its TTL, re-pins its subject "
+     "(given, else read now), tells the desk. If anything changed use decision_revise.",
      _schema({"id": _S, "note": _S, "ttl": _S, "recheckAfter": _S,
               "subject": {"type": "object", "properties": {"ref": _S, "host": _S, "headSha": _S, "state": _S,
                                                            "reviewDecision": _S, "updatedAt": _S}},
               "from": _S}, ["id"]), t_decision_refresh),
-    ("decision_list", "List decisions, optionally filtered by status (open|answered|overtaken); each shows its age.",
+    ("decision_list", "List decisions, filter by status (open|answered|overtaken); shows age.",
      _schema({"status": {"type": "string", "enum": ["open", "answered", "overtaken"]}}), t_decision_list),
-    ("decision_answer", "Record the human's answer as DECIDE or from the human's shell. Delivers to the askers.",
+    ("decision_answer", "Record the human's answer as DECIDE or from the human's shell; delivers to askers.",
      _schema({"id": _S, "answer": _S,
-              "rev": {"type": "integer", "description": "the displayed revision for a revised call"},
-              "version": {"type": "string", "description": "the displayed pickVersion, required for a pinned call"}}, ["id", "answer"]),
+              "rev": {"type": "integer", "description": "displayed revision of a revised call"},
+              "version": {"type": "string", "description": "displayed pickVersion, required for a pinned call"}},
+             ["id", "answer"]),
      t_decision_answer),
-    ("decision_revise", "Revise your open call: new question wording and/or options, with a reason. Keeps the old "
-     "text as a revision; a different topic is refused (open a new call).",
+    ("decision_revise", "Revise your open call: new question and/or options, with a reason; old text kept as a "
+     "revision; a different topic is refused (open a new call).",
      _schema({"id": _S, "question": _S, "options": OPTIONS_SCHEMA, "pr": PR_FACTS_SCHEMA, "why": _S,
-              "source": {"type": "string", "description": "what changed the facts: a command, file:line, URL or "
+              "source": {"type": "string", "description": "what changed the facts: command, file:line, URL or "
                          "quote id"}, "from": _S}, ["id", "why"]), t_decision_revise),
-    ("decision_report", "Report whether you acted on an answer (ok=true acted on, false act failed).",
+    ("decision_report", "Report whether you acted on an answer (ok=true acted, false act failed).",
      _schema({"id": _S, "ok": {"type": "boolean"}, "note": _S, "from": _S}, ["id", "ok"]), t_decision_report),
-    ("decision_find", "Search past answered decisions before opening a call; an exact repeat returns its quote.",
+    ("decision_find", "Search past answers before opening a call; an exact repeat returns its quote.",
      _schema({"text": _S}, ["text"]), t_decision_find),
-    ("side_start", "Register a side run (a process you started outside the fleet panes) as your child; returns its id.",
+    ("side_start", "Register a side run (process you started outside the fleet panes) as your child; returns its id.",
      _schema({"host": _S, "pid": {"type": "integer"}, "model": _S, "log": _S, "result": _S,
               "bound": {"type": "string", "description": "90s, 30m, 2h or seconds; default 30m, max 12h"},
               "parent": {"type": "string", "description": "lane that owns the run; default $FLEET_NAME"},
@@ -7727,12 +7725,12 @@ TOOLS = [
     ("side_end", "Mark a side run ended (status done|failed, optional exit code). Idempotent.",
      _schema({"id": _S, "status": {"type": "string", "enum": ["done", "failed"]}, "exit": {"type": "integer"}},
              ["id"]), t_side_end),
-    ("side_list", "List side runs, one line each: id, status, host, model, elapsed/bound, tokens. all=true adds "
-     "ended runs.", _schema({"parent": {"type": "string", "description": "default $FLEET_NAME; * for every lane"},
-                             "all": {"type": "boolean"}}), t_side_list),
-    ("outbox_verify", "Ask the chat app again whether a Teams message OUTBOX sent really landed (fleet outbox "
-     "check-delivery ID --json): verified with message id, server time and source, or unverified with a reason. Never "
-     "sends; a verified record is never downgraded.", _schema({"id": _S}, ["id"]), t_outbox_verify),
+    ("side_list", "List side runs: id, status, host, model, elapsed/bound, tokens. all=true adds ended runs.",
+     _schema({"parent": {"type": "string", "description": "default $FLEET_NAME; * for every lane"},
+              "all": {"type": "boolean"}}), t_side_list),
+    ("outbox_verify", "Re-ask the chat app if a Teams message OUTBOX sent landed (fleet outbox check-delivery ID "
+     "--json): verified with message id, server time and source, or unverified with a reason. Never sends; a "
+     "verified record is never downgraded.", _schema({"id": _S}, ["id"]), t_outbox_verify),
     ("outbox", "OUTBOX only: run fleet outbox VERB ARGS... (add, verify, stage, drop, drop-ask, merge, recheck, ll, "
      "show, sync, status, switches, log, send, repair-approvals, config) outside your sandbox; stdin feeds --text-file -.",
      _schema({"args": {"type": "array", "items": _S}, "stdin": _S}, ["args"]), t_outbox),
