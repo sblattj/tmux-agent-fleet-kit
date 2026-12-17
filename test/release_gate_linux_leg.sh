@@ -24,8 +24,12 @@
 #    `run_all.py -j $TAFK_GATE_JOBS --part I/N` by the committed Linux ci_times split, $TAFK_GATE_CONCURRENCY at a
 #    time (default 4), verdict from `check_parts.py --expect Linux=N`, CI's "suite complete" check. CI=true, so the
 #    same tests skip as on a runner. $TAFK_GATE_TESTS (space-separated test file names) runs just those instead.
-#    The run is its own session inside the machine (setsid); every exit of the leg, a TERM included, ends that session
-#    and removes the run dir, since killing the orb client does not stop what it started.
+#    Everything the leg starts in the machine runs in one cgroup of its own (test/release_gate_linux_guest.sh), or as
+#    sessions it can end where the machine has no writable cgroup v2, which the leg says. Every exit of the leg, a TERM, INT, HUP or the gate's time bound included, ends what is in that cgroup, and nothing
+#    else in the machine, and removes the run dir, since killing the orb client does not stop what it started. The
+#    cleanup's own orb client runs in its own session: orb dies on a signal even when started with it ignored, and the
+#    leg's group can get the signal more than once (#874). A cleanup that fails says "STILL BUSY: machine ...", which
+#    the gate copies into its record, and the next leg in that machine FAILs on the live run.
 # 5. Copies out/ back into LOGDIR as a tarball checked against its sha256 (orb's stdout can drop its tail when the
 #    command exits at once, so the fetch waits a second and retries on a mismatch), and writes LOGDIR/leg.log.
 #
@@ -35,7 +39,7 @@
 #
 # Knobs: TAFK_GATE_MACHINE, TAFK_GATE_DISTRO (ubuntu:26.04), TAFK_GATE_ARCH, TAFK_GATE_PARTS (26), TAFK_GATE_JOBS (4),
 # TAFK_GATE_CONCURRENCY (2, reduced for small shared slots by the gate, #867), TAFK_GATE_TIMEOUT (seconds for the suite, 6600), TAFK_GATE_TESTS, TAFK_GATE_REPO (the
-# repo holding SHA, default this checkout), TAFK_GATE_KEEP_RUN=1 keeps the run dir inside the machine,
+# repo holding SHA, default this checkout), TAFK_GATE_KEEP_RUN=1 keeps the run dir inside the machine (its processes still end),
 # TAFK_GATE_REAP=1 stops a live run in the machine instead of failing.
 set -uo pipefail
 
@@ -63,13 +67,13 @@ T0=$(date +%s)
 VERDICT=FAIL
 TMP=
 RUNREL=
-STOPPED=
+RUN=      # the run's name, and its cgroup's in the machine; set once the leg starts things there
 
 say() { echo "leg: $*"; if [ -n "${LOG:-}" ]; then echo "leg: $*" >> "$LOG"; fi; }
 end() {  # the contract's last line, on every path
   rc=$?
   trap '' TERM INT HUP
-  [ -n "$RUNREL" ] && [ -z "$STOPPED" ] && stop_run
+  [ -n "$RUN" ] && stop_run
   if [ -n "$TMP" ] && [ -d "$TMP" ]; then rm -rf "${TMP:?}"; fi
   [ "$VERDICT" = PASS ] && [ "$rc" -eq 0 ] || { VERDICT=FAIL; rc=1; }
   line="GATE-LEG linux $VERDICT ${SHA:-none} $(( $(date +%s) - T0 ))s"
@@ -78,18 +82,32 @@ end() {  # the contract's last line, on every path
   exit "$rc"
 }
 trap end EXIT
-trap 'exit 1' TERM INT HUP  # a kill (the gate runner's timeout) still prints the FAIL line
+trap 'trap "" TERM INT HUP; exit 1' TERM INT HUP  # a kill (the gate runner's timeout) still prints the FAIL line
 fail() { say "FAIL: $*"; exit 1; }
-# stop_run: end the run's session inside the machine (the inner run and every test it started; killing the orb
-# client does not reach them) and remove its run dir, unless TAFK_GATE_KEEP_RUN=1. A KILL and the removal follow
-# 3 s later inside the machine, so the gate runner's TERM-then-KILL never waits on them.
+GUEST=$(cat "$HERE/release_gate_linux_guest.sh") || GUEST=
+guest() { orb -m "$MACHINE" -u root bash -c "$GUEST" guest "$@"; }  # COMMAND ARGS, as root inside the machine
+# waited CMD...: run a long guest step so that a signal to the leg alone is acted on at once, not when the step ends
+waited() { "$@" <&0 & wait "$!"; }
+# stop_run: end everything the leg started in the machine and remove its run dir (TAFK_GATE_KEEP_RUN=1 keeps the dir).
+# The client gets its own session (macOS has no setsid command), so no signal to the leg's group reaches it, not even
+# the gate's KILL: past 20 s (the gate allows 30) the leg stops waiting, and the client goes on.
 stop_run() {
-  STOPPED=1
-  [ "${TAFK_GATE_KEEP_RUN:-}" = 1 ] && { say "kept ~/$RUNREL in the machine"; return 0; }
-  orb -m "$MACHINE" bash -c 'd="${HOME:?}/${1:?}"; s=$(cat "$d/sid" 2>/dev/null)
-    if [ -n "$s" ]; then pkill -TERM -s "$s" 2>/dev/null; fi
-    setsid sh -c '"'"'sleep 3; [ -n "$1" ] && pkill -KILL -s "$1" 2>/dev/null; rm -rf "${0:?}"'"'"' "$d" "$s" </dev/null >/dev/null 2>&1 &' \
-    _ "$RUNREL" < /dev/null >> "$LOG" 2>&1 || say "could not stop or remove ~/$RUNREL in the machine"
+  local run=$RUN dir="$GHOME/$RUNREL" out="$LOGDIR/stop.out" pid try until=$((SECONDS + 20))
+  if [ -z "$RUNREL" ]; then dir=; elif [ "${TAFK_GATE_KEEP_RUN:-}" = 1 ]; then say "keeping ~/$RUNREL in the machine"; dir=; fi
+  for try in 1 2 3; do
+    python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+      orb -m "$MACHINE" -u root bash -c "$GUEST" guest stop "$run" "$dir" < /dev/null > "$out" 2>&1 &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$until" ]; do sleep 0.1; done
+    if kill -0 "$pid" 2>/dev/null; then break; fi
+    wait "$pid"
+    cat "$out" >> "$LOG"
+    if grep -qx STOPPED "$out"; then rm -f "$out"; RUN=; return 0; fi
+    sleep 0.5
+  done
+  say "STILL BUSY: machine $MACHINE may still run $run (its cleanup did not finish, try $try)"
+  RUN=
+  return 1
 }
 sha256() { if command -v shasum >/dev/null; then shasum -a 256 "$1"; else sha256sum "$1"; fi | cut -d' ' -f1; }
 
@@ -136,28 +154,42 @@ if [ "$state" != absent ] && [ "$state" != running ]; then
   orbctl start "$MACHINE" >> "$LOG" 2>&1 || fail "orbctl start $MACHINE failed"
 fi
 
+# from here on, every exit ends what the leg started in the machine
+[ -n "$GUEST" ] || fail "cannot read $HERE/release_gate_linux_guest.sh"
+who=$(orb -m "$MACHINE" bash -c 'echo "$(id -un):$(id -g):$HOME"; sleep 0.5' _ who < /dev/null 2>>"$LOG")
+GUSER=${who%%:*}; GHOME=${who##*:}; GGROUP=${who%:*}; GGROUP=${GGROUP#*:}
+case $who in ?*:?*:/?*) ;; *) fail "cannot read the user of machine $MACHINE (got '$who')" ;; esac
+RUN="run-$(printf '%s' "$SHA" | cut -c1-12)-$T0"
+how=$(guest open "$RUN" < /dev/null 2>>"$LOG")
+case $how in
+  CGROUP) ;;
+  SESSION) say "WARNING: machine $MACHINE has no writable cgroup v2; a stop falls back to ending the run's sessions, and a test process that left them may outlive it" ;;
+  *) fail "cannot set up the run in machine $MACHINE (got '$how')" ;;
+esac
+
 # 2. provision as root inside the machine (never sudo on the Mac)
 say "provisioning (node $NODE_VERSION, bun $BUN_VERSION, playwright chromium $PLAYWRIGHT_VERSION)"
-orb -m "$MACHINE" -u root bash -s -- "$NODE_VERSION" "$BUN_VERSION" "$PLAYWRIGHT_VERSION" < "$HERE/release_gate_linux_provision.sh" >> "$LOG" 2>&1 \
+waited guest enter "$RUN" bash -s -- "$NODE_VERSION" "$BUN_VERSION" "$PLAYWRIGHT_VERSION" < "$HERE/release_gate_linux_provision.sh" >> "$LOG" 2>&1 \
   || fail "provisioning failed (see $LOG)"
 
-# one run per machine: a live run holds ~/tafk-gate/lock (the inner run takes it with flock, and every test it starts
-# inherits it). Free: earlier run dirs are leftovers and go. Held: FAIL, or with TAFK_GATE_REAP=1 stop those runs first.
+# one run per machine: a live run has processes in its cgroup and its run dir, and holds ~/tafk-gate/lock (the inner run takes
+# it with flock). Free: earlier run dirs are leftovers and go. Live: FAIL, or with TAFK_GATE_REAP=1 stop those runs first.
 lock_step() {
+  local live
+  live=$(guest live "$GHOME/tafk-gate" < /dev/null 2>>"$LOG") || { echo "BUSY: unknown"; return; }
+  if [ -n "$live" ]; then echo "BUSY: $(printf '%s' "$live" | tr '\n' ' ')"; return; fi
   orb -m "$MACHINE" bash -c 'mkdir -p "$HOME/tafk-gate"; exec 9> "$HOME/tafk-gate/lock"
     if flock -n 9; then
       for d in "$HOME"/tafk-gate/run-*; do [ -d "$d" ] && rm -rf "${d:?}" && echo "removed leftover ${d##*/}"; done; echo FREE
-    elif [ "$1" = reap ]; then
-      for f in "$HOME"/tafk-gate/run-*/sid; do [ -s "$f" ] && pkill -KILL -s "$(cat "$f")" && echo "stopped ${f%/sid}"; done; echo REAPED
     else
       echo "BUSY: $(cd "$HOME/tafk-gate" && ls -d run-* 2>/dev/null | tr "\n" " ")"
-    fi; sleep 1' _ "$1" < /dev/null 2>>"$LOG"
+    fi; sleep 1' _ check < /dev/null 2>>"$LOG"
 }
-lk=$(lock_step check); printf '%s\n' "$lk" >> "$LOG"
+lk=$(lock_step); printf '%s\n' "$lk" >> "$LOG"
 if [ "${lk##*$'\n'}" != FREE ] && [ "${TAFK_GATE_REAP:-}" = 1 ]; then
   say "another run holds the machine; TAFK_GATE_REAP=1, stopping it"
-  lock_step reap >> "$LOG"; sleep 1
-  lk=$(lock_step check); printf '%s\n' "$lk" >> "$LOG"
+  guest reap "$GHOME/tafk-gate" < /dev/null >> "$LOG" 2>&1; sleep 1
+  lk=$(lock_step); printf '%s\n' "$lk" >> "$LOG"
 fi
 [ "${lk##*$'\n'}" = FREE ] || fail "another run is live in $MACHINE (${lk##*BUSY: }); wait for it, or rerun with TAFK_GATE_REAP=1 to stop it"
 
@@ -170,19 +202,19 @@ echo "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/object
   | git -C "$TMP/borrow.git" update-ref --stdin || fail "cannot set refs in the throwaway repo"
 git -C "$TMP/borrow.git" bundle create "$TMP/up/kit.bundle" --all >> "$LOG" 2>&1 || fail "git bundle failed"
 cp "$HERE/release_gate_linux_leg_inner.sh" "$TMP/up/inner.sh"
-run_rel="tafk-gate/run-$(printf '%s' "$SHA" | cut -c1-12)-$T0"
+RUNREL="tafk-gate/$RUN"
 tar -C "$TMP/up" -cf "$TMP/up.tar" kit.bundle inner.sh || fail "tar failed"
 want=$(sha256 "$TMP/up.tar")
-got=$(orb -m "$MACHINE" bash -c 'mkdir -p "$HOME/$1" && cd "$HOME/$1" && cat > up.tar && sha256sum up.tar | cut -d" " -f1 && tar -xf up.tar && rm -f up.tar; rc=$?; sleep 1; exit $rc' _ "$run_rel" < "$TMP/up.tar" 2>>"$LOG")
-RUNREL=$run_rel  # from here on, every exit stops and removes the run
+got=$(orb -m "$MACHINE" bash -c 'mkdir -p "$HOME/$1" && cd "$HOME/$1" && cat > up.tar && sha256sum up.tar | cut -d" " -f1 && tar -xf up.tar && rm -f up.tar; rc=$?; sleep 1; exit $rc' _ "$RUNREL" < "$TMP/up.tar" 2>>"$LOG")
 [ -n "$want" ] && [ "$got" = "$want" ] || fail "upload of the bundle did not arrive intact (want $want, got '$got')"
 say "uploaded $(wc -c < "$TMP/up.tar" | tr -d ' ') bytes into ~/$RUNREL"
 
 # 4. the suite, under env -i so no Mac variable (BROWSER, TERM_PROGRAM, ...) leaks in
 if [ -n "$TESTS" ]; then say "running the subset: $TESTS"; else say "running $PARTS part(s) at -j $JOBS, $CONC at a time"; fi
 # shellcheck disable=SC2086  # TESTS is a space-separated list of test file names
-orb -m "$MACHINE" bash -c 'env -i HOME="$HOME" USER="$(id -un)" LOGNAME="$(id -un)" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=dumb \
-    setsid -w bash "$HOME/$1/inner.sh" "$@"; rc=$?; sleep 1; exit $rc' _ "$RUNREL" "$SHA" "$PARTS" "$JOBS" "$CONC" "$TIMEOUT" $TESTS < /dev/null > "$TMP/inner.out" 2>&1
+waited guest enter "$RUN" setpriv --reuid "$GUSER" --regid "$GGROUP" --init-groups \
+  env -i HOME="$GHOME" USER="$GUSER" LOGNAME="$GUSER" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=dumb \
+  bash -c 'cd "$HOME" && setsid -w bash "$HOME/$1/inner.sh" "$@"; rc=$?; sleep 1; exit $rc' _ "$RUNREL" "$SHA" "$PARTS" "$JOBS" "$CONC" "$TIMEOUT" $TESTS < /dev/null > "$TMP/inner.out" 2>&1
 inner_rc=$?
 cat "$TMP/inner.out" >> "$LOG"
 outsha=$(grep '^OUT_SHA ' "$TMP/inner.out" | tail -n 1 | cut -d' ' -f2)
@@ -199,7 +231,7 @@ done
 [ -n "$ok" ] || fail "could not fetch the run's logs intact"
 tar -C "$LOGDIR" -xzf "$TMP/out.tgz" || fail "cannot unpack the run's logs"
 say "logs in $LOGDIR/out"
-stop_run
+stop_run || fail "the run's processes are still going in the machine"
 
 rc=$(cat "$LOGDIR/out/rc" 2>/dev/null)
 [ "$rc" = 0 ] || fail "the suite failed (verdict exit ${rc:-missing}); see $LOGDIR/out"

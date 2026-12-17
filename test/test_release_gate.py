@@ -55,6 +55,7 @@ case $mode in
   crash) kill -9 $$ ;;
   noline) exit 0 ;;
   othersha) echo "GATE-LEG $leg PASS 0000000000000000000000000000000000000000 1s" ;;
+  busy) echo "leg: STILL BUSY: machine m1 may still run run-x"; echo "GATE-LEG $leg FAIL $sha 1s"; exit 1 ;;
   passrc) echo "GATE-LEG $leg PASS $sha 1s"; exit 3 ;;
   hang) sleep 300 & echo $! > "$STUB_OUT/$leg.child"; wait ;;
   machine) exec python3 "$STUB_MACHINE" "$sha" ;;
@@ -264,6 +265,14 @@ class ReleaseGate(unittest.TestCase):
 
     def test_pass_line_nonzero_exit(self):
         self.assert_leg_fails("passrc", "exit 3")
+
+    def test_a_machine_left_busy_is_named(self):
+        """issue #874: a linux leg whose cleanup did not finish: the gate and its record name the machine"""
+        p = self.gate("run", "--legs", "linux", STUB_MODE_linux="busy")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("release-gate: exit 1; STILL BUSY: machine m1 may still run run-x\n", p.stdout)
+        self.assertEqual(self.record()["legs"]["linux"]["reason"], "exit 1; STILL BUSY: machine m1 may still run run-x")
+        self.assertIn("STILL BUSY: machine m1", self.gate("status", self.sha).stdout)
 
     def test_missing_linux_script(self):
         p = self.gate("run", FLEET_RELEASE_GATE_LINUX_LEG=os.path.join(self.tmp, "nope.sh"))
