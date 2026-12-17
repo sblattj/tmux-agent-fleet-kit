@@ -516,6 +516,7 @@ test_info_usage_subs.py	0.4
 test_pr_shim_zcompdump.sh	5.0
 test_wake_signin_guard.py	20.5
 test_decide_self_wake.py	3.0
+test_decide_send_several.py	57.5
 test_route_followup_calls.py	0.5
 test_compact_codex_precedence.sh	2.7
 test_hold_recheck.sh	27.0
@@ -557,6 +558,8 @@ test_inbox_fixed_clock_check_e2e.sh	11.5
 test_info_pane_reexec.py	21.0
 test_reground.py	5.0
 test_outbox_cards.py	172.3
+test_outbox_current_draft_number.py	13.4
+test_outbox_new_reply_stops_send.py	29.9
 test_account_dialog_child_adopt.py	0.4
 test_launch_cred_strip.sh	18.0
 test_reopen_cred_strip.sh	60.0

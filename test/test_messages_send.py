@@ -250,6 +250,28 @@ class Scratch(unittest.TestCase):
             db.execute("INSERT INTO chat_message_join VALUES (?, ?)", (where, row))
         db.close()
 
+    def presses(self):
+        return [json.loads(x) for x in self.lines("presses")]
+
+    def state_of(self, mid="m1"):
+        return self.row(mid)["state"]
+
+    def assert_not_sent(self, out, code, mid="m1"):
+        self.assertIn(sender.REASONS[code], out)
+        self.assertNotIn("private", out)
+        self.assertEqual((self.presses(), self.state_of(mid)), ([], "verified"))
+        # the approval still counts (nothing went out), so a retry runs again; here it is refused again, or by exit 4
+        # when the way changed meanwhile, and nothing is pressed
+        retry = subprocess.run(self.argv("send", mid, desk="outbox"), env=self.env, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, encoding="utf-8", timeout=90)
+        self.assertIn(retry.returncode, (1, 4), retry.stdout)
+        self.assertEqual(self.presses(), [])
+
+
+@unittest.skipUnless(sys.platform == "darwin", "the sender only runs on a Mac; OtherSystem covers the refusal")
+class Messages(Scratch):
+    # ---- sent once
+
     def test_a_reply_after_the_card_stops_the_press(self):
         """#890: the kit's own Messages sender, with the Mac's database as the reader."""
         for n, own in enumerate((0, 1)):  # his own message, typed on the phone, counts too
@@ -278,28 +300,6 @@ class Scratch(unittest.TestCase):
         self.arrives(50)
         self.send("other")
         self.assertEqual(len(self.presses()), 1)
-
-    def presses(self):
-        return [json.loads(x) for x in self.lines("presses")]
-
-    def state_of(self, mid="m1"):
-        return self.row(mid)["state"]
-
-    def assert_not_sent(self, out, code, mid="m1"):
-        self.assertIn(sender.REASONS[code], out)
-        self.assertNotIn("private", out)
-        self.assertEqual((self.presses(), self.state_of(mid)), ([], "verified"))
-        # the approval still counts (nothing went out), so a retry runs again; here it is refused again, or by exit 4
-        # when the way changed meanwhile, and nothing is pressed
-        retry = subprocess.run(self.argv("send", mid, desk="outbox"), env=self.env, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, encoding="utf-8", timeout=90)
-        self.assertIn(retry.returncode, (1, 4), retry.stdout)
-        self.assertEqual(self.presses(), [])
-
-
-@unittest.skipUnless(sys.platform == "darwin", "the sender only runs on a Mac; OtherSystem covers the refusal")
-class Messages(Scratch):
-    # ---- sent once
 
     def test_an_approved_draft_goes_out_once(self):
         out = self.go()
