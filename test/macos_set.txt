@@ -24,6 +24,7 @@ test_learn_zoom.py
 test_messages_send.py
 test_migration_engine.py
 test_outbox_living_unclear.py
+test_outbox_trailing_newline.py
 test_relay_agent.py
 test_relay_file.py
 test_relay_stale_agent.py

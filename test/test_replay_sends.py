@@ -97,7 +97,7 @@ class ReplaySends(Sends):
         card = self.preview()
         self.approve(self.typed(self.words(card), card))
         self.send_once()
-        self.assertEqual(self.sent(), [["note", "First text.\n"]])
+        self.assertEqual(self.sent(), [["note", "First text."]])
         self.assertEqual((self.row(cid)["status"], self.answers("lane-a")), ("open", []))
 
     def test_a_draft_that_changed_after_its_card_is_not_sent_until_it_is_shown_again(self):
@@ -113,7 +113,7 @@ class ReplaySends(Sends):
         self.assertEqual(self.sent(), [])
         self.approve(self.typed(self.words(again), again))
         self.send_once()
-        self.assertEqual(self.sent(), [["note", "Second text.\n"]])
+        self.assertEqual(self.sent(), [["note", "Second text."]])
 
     def test_a_draft_that_changed_after_the_yes_is_not_sent(self):
         self.draft("First text.\n")
@@ -132,7 +132,7 @@ class ReplaySends(Sends):
         self.approve(self.typed(self.words(two), two))
         self.desk("outbox", "send", "one", code=1)
         self.send_once("two")
-        self.assertEqual(self.sent(), [["two", "For the second.\n"]])
+        self.assertEqual(self.sent(), [["two", "For the second."]])
 
     def test_an_unclear_delivery_is_never_sent_again_by_the_same_words(self):
         for mid, record in (("arrived", "sent"), ("lost", "drop")):

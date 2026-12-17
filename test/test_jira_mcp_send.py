@@ -133,7 +133,7 @@ class JiraMcp(living.LivingBase):
         attempt = self.handed()
         self.assertEqual(self.tickets(), [attempt])
         self.assertEqual(self.row("j1")["mcpPost"]["issue"], KEY)
-        self.assertEqual(self.body("j1", attempt), TEXT)  # the exact approved Markdown
+        self.assertEqual(self.body("j1", attempt), TEXT.rstrip())  # the exact approved Markdown
         out = self.posted("j1", attempt, said="The fix is in [PR 7|https://example.com/pr/7].")
         self.assertIn("OK sent j1 (message jira-comment:10077), read back and matched", out)
         row = self.row("j1")
@@ -281,7 +281,7 @@ class JiraMcp(living.LivingBase):
         self.assertEqual(len(argv), 1)
         self.assertEqual(argv[0][1], KEY)
         self.assertEqual(self.lines("read-argv"), [json.dumps([KEY, "20088"])])
-        self.assertEqual((self.root / "posted").read_text(), TEXT)
+        self.assertEqual((self.root / "posted").read_text(), TEXT.rstrip())
         row = self.row("j1")
         self.assertEqual((row["state"], row["messageId"], row.get("flag")), ("sent", "jira-comment:20088", None))
         self.send("j1", rc=1)

@@ -298,11 +298,16 @@ def proof_wait():
 
 
 def press(folder, chat, text, lease):
-    """Presses once. From then on only proof counts: whatever osascript says, the message may be out."""
+    """Presses once. From then on only proof counts: whatever osascript says, the message may be out.
+
+    Messages gets the text without trailing whitespace: a body stored with a final newline would post a blank line (#870).
+    The approved body file stays as it is, so its hash still matches the approval."""
+    text = text.rstrip()
+    message = write(folder, "message", text)
     mark, since = look([chat])[1], time.time()
     try:
         with contextlib.suppress(subprocess.TimeoutExpired):
-            osascript(PRESS_SCRIPT, [os.path.join(folder, "body"), os.path.join(folder, "chat")], PRESS_TIMEOUT, lease)
+            osascript(PRESS_SCRIPT, [message, os.path.join(folder, "chat")], PRESS_TIMEOUT, lease)
         due = time.monotonic() + proof_wait()
         while True:
             guid = proof(mark, since, chat, text)

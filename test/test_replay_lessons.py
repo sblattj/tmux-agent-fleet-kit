@@ -142,7 +142,7 @@ class ReplaySendsAtAQuiz(S.Sends):
         self.type("skip", quiz)
         self.approve(self.typed(self.words(card), card))
         self.send_once()
-        self.assertEqual(self.sent(), [["note", "First text.\n"]])
+        self.assertEqual(self.sent(), [["note", "First text."]])
 
 
 if __name__ == "__main__":

@@ -521,7 +521,7 @@ def cmd_merge(a):
         return 0
     if not a.token:
         raise ob.Fail("merge --text-file needs the --token that fleet outbox merge %s shows" % a.id)
-    text = ob.read_text(a.text_file)
+    text = ob.message_text(ob.read_text(a.text_file))  # no trailing blank line (#870)
     if not text.strip():
         raise ob.Fail("the combined text is empty")
     with ob.Locked():

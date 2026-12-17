@@ -45,11 +45,14 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
 
 1. Drafts for automatic delivery need an explicit app, destination and full body. Use
    `fleet outbox add ID --app APP --chat DESTINATION --text-file FILE` and repeat `--attachment FILE` for
-   attachments. Attachments must be regular files. Use `--clear-attachments` to remove the attachment list. On a merged draft, a clear through its own id
+   attachments. `add` and `merge` strip trailing whitespace and newlines from the text, inner newlines kept, so a file
+   written with `printf "%s\n"` never sends a final blank line (#870). Attachments must be regular files. Use `--clear-attachments` to remove the attachment list. On a merged draft, a clear through its own id
    removes the files of every text joined to it; a clear through a joined id removes only that text's files.
 2. DECIDE runs `fleet outbox preview ID --card` for a verified or staged draft and shows the printed plain-text card. It
    has the number, whether the draft will be sent or copied by hand, the body, app, destination, thread if available, attachment names and any mentions. Each mask covers one
    whitespace-free credential value and gives its kind and length, such as `[masked password, 11 characters]`.
+   A stored text that still ends in whitespace (a draft added before #870) gets a `WARNING: the text ends in N
+   whitespace characters (\n...)` line, since the body shown hides it; the Messages sender trims it before the press.
    `maskedCount` gives the number of values replaced. When it is positive, DECIDE also shows `maskNotice`,
    which includes the exact local command `fleet outbox show ID --body --version VERSION`. The command prints
    the full body for that version. After a send attempt, including while delivery is unclear, it verifies the

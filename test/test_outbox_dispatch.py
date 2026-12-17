@@ -60,7 +60,7 @@ class Dispatch(LivingBase):
         self.assertEqual(self.sent(), [])
         self.approve("d1")
         self.send("d1")
-        self.assertEqual([x["text"] for x in self.sent()], ["The report is done.\n"])
+        self.assertEqual([x["text"] for x in self.sent()], ["The report is done."])
 
     def test_control_an_approved_draft_nobody_dispatched_sends(self):
         self.lane("lane-a")
@@ -256,7 +256,7 @@ class Dispatch(LivingBase):
         self.assertIn("draft changed", self.send("d1", rc=1))
         self.approve("d1")
         self.send("d1")
-        self.assertEqual([x["text"] for x in self.sent()], ["The report is done, and merged.\n"])
+        self.assertEqual([x["text"] for x in self.sent()], ["The report is done, and merged."])
 
     def test_drop_ask_opens_one_decide_call_that_is_not_a_send_and_drops_nothing(self):
         self.lane("lane-a")

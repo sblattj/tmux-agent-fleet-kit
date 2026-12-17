@@ -70,7 +70,7 @@ class ThreadNoAutomerge(LivingBase):
         for mid in ("d1", "d2", "d3"):
             self.approve(mid)
             self.assertIn("OK sent %s" % mid, self.send(mid))
-        self.assertEqual(self.sent(), [{"id": m, "text": "text of %s\n" % m} for m in ("d1", "d2", "d3")])
+        self.assertEqual(self.sent(), [{"id": m, "text": "text of %s" % m} for m in ("d1", "d2", "d3")])
 
     def test_a_join_after_a_kept_approval_still_needs_a_new_card(self):
         # the approval rule: a send goes out only on a card for exactly that version, so a join voids what was kept
@@ -90,7 +90,7 @@ class ThreadNoAutomerge(LivingBase):
         # control: a new card for the combined version does send it
         self.approve("d1")
         self.assertIn("OK sent d1", self.send("d1"))
-        self.assertEqual(self.sent()[-1]["text"], "The report is done, and more.\n")
+        self.assertEqual(self.sent()[-1]["text"], "The report is done, and more.")
 
 
 if __name__ == "__main__":

@@ -284,14 +284,14 @@ t "(4) the chat look passed the mention to arrived" grep -q "\"arrived\".*\"--me
 refused "(4) a second hand-sent finds no live send N" as_outbox "$FLEET" outbox hand-sent m4
 eq "(4) nothing pressed by the kit" 0 "$(presses m4)"
 # the post shows up: the next chat look settles it sent
-jq -cn --arg n "$NAME" '{mid:"1765400000731", text:"can you check the release notes?\n", mentions:[$n]}' > "$FX/chat"
+jq -cn --arg n "$NAME" '{mid:"1765400000731", text:"can you check the release notes?", mentions:[$n]}' > "$FX/chat"
 ob sync >/dev/null
 eq "(4) sync settles m4 as sent from the post" sent "$(jq -r '.m4.state' "$L")"
 eq "(4) the post is its proof" '"1765400000731"' "$(ledger m4 messageId)"
 # and at once, when the post is already there
 draft m50 "@$NAME the deploy is green." --mention "$NAME"
 preview m50; t "(5) approve m50" approve m50
-jq -cn --arg n "$NAME" '{mid:"1765400000732", text:"the deploy is green.\n", mentions:[$n]}' > "$FX/chat"
+jq -cn --arg n "$NAME" '{mid:"1765400000732", text:"the deploy is green.", mentions:[$n]}' > "$FX/chat"
 out=$(as_outbox "$FLEET" outbox hand-sent m50 2>&1); rc=$?
 eq "(5) hand-sent exits 0" 0 "$rc"
 eq "(5) the chat look settles m50 sent at once" sent "$(jq -r '.m50.state' "$L")"
@@ -311,7 +311,7 @@ t "(7) no --version file: the posted look carried no --mention" hasnot "$(grep '
 echo 1.70.0 > "$FX/version"; touch "$FX/arrived-blind"; : > "$FX/calls"
 draft m8 "@$NAME the tag is pushed." --mention "$NAME"
 preview m8; t "(8) approve m8" approve m8
-jq -cn --arg n "$NAME" '{mid:"1765400000736", text:"the tag is pushed.\n", mentions:[$n]}' > "$FX/chat"
+jq -cn --arg n "$NAME" '{mid:"1765400000736", text:"the tag is pushed.", mentions:[$n]}' > "$FX/chat"
 out=$(as_outbox "$FLEET" outbox hand-sent m8 2>&1); rc=$?
 eq "(8) hand-sent exits 0" 0 "$rc"
 t "(8) the posted look passed the mention" grep -q "\"posted\".*\"--mention\", \"$NAME\"" "$FX/calls"
@@ -323,7 +323,7 @@ eq "(8) whosaid --version was read once" 1 "$(grep -c '"--version"' "$FX/calls" 
 echo 1.69.0 > "$FX/version"; rm -f "$FX/arrived-blind"; : > "$FX/calls"
 draft m9 "@$NAME the notes are out." --mention "$NAME"
 preview m9; t "(9) approve m9" approve m9
-jq -cn --arg n "$NAME" '{mid:"1765400000737", text:"the notes are out.\n", mentions:[$n]}' > "$FX/chat"
+jq -cn --arg n "$NAME" '{mid:"1765400000737", text:"the notes are out.", mentions:[$n]}' > "$FX/chat"
 out=$(as_outbox "$FLEET" outbox hand-sent m9 2>&1); rc=$?
 eq "(9) hand-sent exits 0" 0 "$rc"
 t "(9) posted ran" grep -q '"posted"' "$FX/calls"

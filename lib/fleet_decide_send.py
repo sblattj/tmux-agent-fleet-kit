@@ -156,6 +156,10 @@ def card(result, m, how, why, unclear=None):
         count = len(text.splitlines())
         if odd:
             lines.append("WARNING: %d hidden character%s in the text shown as \\ codes" % (odd, "" if odd == 1 else "s"))
+        tail = result["text"][len(result["text"].rstrip()):]
+        if tail:  # the text below hides it, and a message must never end in a blank line (#870)
+            lines.append("WARNING: the text ends in %d whitespace character%s (%s) that the text below doesn't show"
+                         % (len(tail), "" if len(tail) == 1 else "s", "".join("\\x20" if c == " " else escaped(c) for c in tail)))
         lines += ["--- text, %d line%s ---" % (count, "" if count == 1 else "s"), text.rstrip("\n"),
                   "--- end of text ---"]
     if unclear:
