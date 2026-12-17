@@ -132,16 +132,19 @@ class Event:
     """One API call: when, the four kinds, its session, and whether a helper made it. A Claude call also keeps its cache
     writes split by time to live (w5 = 5-minute, w1h = 1-hour; issue #851) and the stream it belongs to (its transcript
     file and chain), so a long gap between two calls of one stream can be judged."""
-    __slots__ = ("ts", "v", "sid", "helper", "w5", "w1h", "stream")
+    __slots__ = ("ts", "v", "sid", "helper", "w5", "w1h", "stream", "model")
 
-    def __init__(self, ts, v, sid, helper, w5=0, w1h=0, stream=None):
+    def __init__(self, ts, v, sid, helper, w5=0, w1h=0, stream=None, model=None):
         self.ts, self.v, self.sid, self.helper = ts, v, sid, helper
         self.w5, self.w1h, self.stream = w5, w1h, stream
+        self.model = model  # the call's model id (fleet cost doctor C5/C6, issue #853); None when not read
 
 
 # ---------------------------------------------------------------- Claude transcripts
 
 class Claude:
+    wake_span = DAY  # how far back _wake keeps turn starts; fleet cost doctor (issue #853) widens it to its --since
+
     def __init__(self, now):
         self.now = now
         self.msgs, self.names, self.wakes, self.read = {}, {}, {}, set()
@@ -215,7 +218,9 @@ class Claude:
             return
         e = self.msgs.get(key)
         if e is None:
-            self.msgs[key] = Event(ts, v, sid, helper, w5, w1h, (path, bool(r.get("isSidechain"))))
+            mdl = m.get("model")
+            self.msgs[key] = Event(ts, v, sid, helper, w5, w1h, (path, bool(r.get("isSidechain"))),
+                                   mdl if isinstance(mdl, str) else None)
         else:
             e.v = [max(a, b) for a, b in zip(e.v, v)]
             e.ts = min(e.ts, ts)
@@ -225,7 +230,7 @@ class Claude:
         """Remember what started a turn: (ts, kind, sender of a [fleet] pointer). The text itself is dropped here."""
         r = self._rec(ln)
         ts = to_epoch(r.get("timestamp"))
-        if r.get("type") != "user" or r.get("isSidechain") or ts <= self.now - DAY or not r.get("uuid"):
+        if r.get("type") != "user" or r.get("isSidechain") or ts <= self.now - self.wake_span or not r.get("uuid"):
             return
         o = r.get("origin")
         kind = o.get("kind") if isinstance(o, dict) else None
@@ -640,7 +645,7 @@ def ttl_label(secs):
     return "1h" if secs == HOUR else "5m"
 
 
-def cache_waste(evs, compacts, since=None):
+def cache_waste(evs, compacts, since=None, gaps=None):
     """Cache-expiry waste (issue #851): Claude calls whose cache write is more than half their context (in + cache write +
     cache read) after a gap longer than the cache's time to live, so the whole prefix was written again. The time to live
     is the one the stream's last write used (ephemeral_1h_input_tokens means 1h, ephemeral_5m 5m), else this call's own,
@@ -675,6 +680,8 @@ def cache_waste(evs, compacts, since=None):
                         out["rewrites"] += 1
                         out["tokens"] += cw
                         out["byTtl"][ttl_label(live)] += 1
+                        if gaps is not None:  # fleet cost doctor C1 (issue #853): each rewrite's gap, TTL and tokens
+                            gaps.append((e.ts - prev.ts, live, cw))
             ttl, prev = own or ttl, e
     return out
 
@@ -765,10 +772,12 @@ def estimate(row, evs, entry, finished):
     return {"tokens": None, "basis": "no phase done yet and too few finished lanes to compare with"}
 
 
-def desk_wakes(name, sids, wakes):
+def wake_list(name, sids, wakes):
+    """[(ts, kind)] oldest first: the turn starts of NAME's sessions, a [fleet] pointer that matches a tick WAKE line in
+    its inbox counted as timer (fleet cost doctor C3, issue #853, reads the list; desk_wakes counts it)."""
     inbox = [(to_epoch(r.get("at")), r.get("from")) for r in mesh._parse_lines(mesh._inbox_path(name))
              if isinstance(r, dict) and str(r.get("text") or "").startswith("WAKE (")]
-    out, seen = dict.fromkeys(WAKES, 0), {}
+    seen, out = {}, []
     for s in sids:
         seen.update(wakes.get(s, {}))
     for ts, w, frm in sorted(seen.values(), key=lambda x: x[0]):
@@ -777,6 +786,13 @@ def desk_wakes(name, sids, wakes):
             if hit:
                 inbox.remove(hit)
                 w = "timer"
+        out.append((ts, w))
+    return out
+
+
+def desk_wakes(name, sids, wakes):
+    out = dict.fromkeys(WAKES, 0)
+    for _, w in wake_list(name, sids, wakes):
         out[w] += 1
     return out
 

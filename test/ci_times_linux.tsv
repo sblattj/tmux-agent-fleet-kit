@@ -557,3 +557,4 @@ test_launch_cred_strip.sh	18.0
 test_reopen_cred_strip.sh	60.0
 test_outbox_trailing_newline.py	4.0
 test_roles_cache_ttl.py	12.2
+test_cost_doctor.py	3.0

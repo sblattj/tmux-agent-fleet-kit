@@ -64,6 +64,11 @@
 #   fleet burn --compare A B [--hours N] [--json]      A/B of lanes: tokens per turn and per hour, 1h cache share, cache
 #                                                       waste (expiry and compaction rewrites) (#851)
 #   fleet burn hourly|top|weekly --help                local hourly use, biggest users, or weekly share history (#420)
+#   fleet cost doctor [--since 24h|7d] [--lane NAME] [--desks|--lanes] [--all-rows] [--json]
+#                                                       cost checks C1-C11 per desk and lane from local transcripts: cache
+#                                                       TTL vs wake gap, idle wakes, context, model per role, bursts, unaccounted
+#                                                       tokens; a fix per finding, tokens only, exit 1 with findings; read-only
+#                                                       (lib/fleet_cost_doctor.py, #853)
 #   fleet info-pane [--watch SECS] [--json] [--width N] the info pane (fleet burn-pane is its old name): one full-height pane
 #                                                       with views (1 lanes, 2 calls, 3 outbox, 4 desks, 5 usage), a fleet header,
 #                                                       per-lane detail and the status line pieces; read-only (lib/fleet_burn_pane.py,
@@ -3671,6 +3676,7 @@ case $sub in
   night) case ${1:-} in status|ls-line|''|-h|--help|help) ;; *) role_guard "night ${1:-}" ;; esac  # issue #269
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_night.py" "$@" ;;
   cost-mode) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_cost_mode.py" "$@" ;;  # issue #147: cost saving preset on|off|status
+  cost) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_cost_doctor.py" "$@" ;;  # issue #853: fleet cost doctor, read-only
   burn) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_burn.py" "$@" ;;  # issue #415: token use per lane and desk, read-only
   info-pane|burn-pane) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_burn_pane.py" "$@" ;;  # issue #644, #659: the info pane (burn-pane is its old name), read-only, any role
   overnight) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_overnight.py" "$@" ;;  # issue #642: what works before morning, read-only, any role
