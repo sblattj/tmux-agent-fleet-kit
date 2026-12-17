@@ -74,7 +74,7 @@ check "pass: last line PASS with the full sha" pass_line
 check "pass: machine created isolated, network too, as ubuntu 26.04, user tafk" 'has "orb create --isolated --isolate-network -u tafk ubuntu:26.04 tafk-gate-ubuntu2604"'
 check "pass: provisioned as root with the CI node and bun, and Playwright's chromium" 'has "provision m=tafk-gate-ubuntu2604 bash -s -- 24.22.3 1.4.5 1.65.2"'
 check "pass: the bundle holds the commit and the tag" 'has "refs/heads/gate,refs/tags/v0.0.1"'
-check "pass: inner run under env -i in its own session, with 26 parts at -j 4, four at a time" 'has "inner m=tafk-gate-ubuntu2604 envi=True setsid=True args=$SHA 26 4 4 6600"'
+check "pass: inner run under env -i in its own session, with 26 parts at -j 4, two at a time" 'has "inner m=tafk-gate-ubuntu2604 envi=True setsid=True args=$SHA 26 4 2 6600"'
 check "pass: logs fetched into LOGDIR/out" '[ "$(cat "$LOGDIR/out/rc")" = 0 ] && [ -s "$LOGDIR/leg.log" ]'
 check "pass: leg.log ends with the same GATE-LEG line" '[ -n "$LAST" ] && [ "$(tail -n 1 "$LOGDIR/leg.log")" = "$LAST" ]'
 check "pass: the log says the leg is not the amd64 confirmation" 'grep -q "GitHub Actions on the tag stays the amd64 confirmation" "$LOGDIR/leg.log"'
@@ -146,10 +146,10 @@ check "no OUT_SHA: exit 1 and FAIL" '[ "$RC" -eq 1 ] && fail_line "$SHA"'
 
 # 10. knobs reach the inner run: a subset, parts, jobs, concurrency, machine name, arch
 run_leg TAFK_GATE_TESTS="test_a.py test_b.sh" TAFK_GATE_JOBS=2 -- "$SHA" "$T/logs-subset"
-check "subset: names passed to the inner run" '[ "$RC" -eq 0 ] && has "args=$SHA 26 2 4 6600 test_a.py test_b.sh"'
-run_leg TAFK_GATE_PARTS=8 TAFK_GATE_CONCURRENCY=2 TAFK_GATE_ARCH=amd64 -- "$SHA" "$T/logs-knobs"
-check "knobs: amd64 machine under its own name, 8 parts, 2 at a time" \
-  'has "orb create --isolated --isolate-network -u tafk -a amd64 ubuntu:26.04 tafk-gate-ubuntu2604-amd64" && has "args=$SHA 8 4 2 6600"'
+check "subset: names passed to the inner run" '[ "$RC" -eq 0 ] && has "args=$SHA 26 2 2 6600 test_a.py test_b.sh"'
+run_leg TAFK_GATE_PARTS=8 TAFK_GATE_CONCURRENCY=3 TAFK_GATE_ARCH=amd64 -- "$SHA" "$T/logs-knobs"
+check "knobs: amd64 machine under its own name, 8 parts, 3 at a time" \
+  'has "orb create --isolated --isolate-network -u tafk -a amd64 ubuntu:26.04 tafk-gate-ubuntu2604-amd64" && has "args=$SHA 8 4 3 6600"'
 
 # 11. a TERM (the gate runner's timeout) still ends with the FAIL line
 FAKE_ORB_DIR="$T/box-term"; export FAKE_ORB_DIR; mkdir -p "$FAKE_ORB_DIR/home"

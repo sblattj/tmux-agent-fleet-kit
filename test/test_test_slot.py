@@ -5,6 +5,8 @@ Every case uses its own mktemp FLEET_STATE and drops the calling fleet's FLEET_*
 """
 import json
 import os
+from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -48,6 +50,75 @@ class TestSlot(unittest.TestCase):
         p = self.slot("status", "--json")
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout)
+
+    def test_direct_parallel_runners_share_admission(self):
+        # #867: a full run and a named run race for one slot. Hold the first
+        # file until the second runner explicitly reports waiting or enters.
+        root = Path(self.tmp)
+        tests = root / "test"
+        tests.mkdir()
+        (root / "bin").mkdir()
+        shutil.copy(SLOT, root / "bin")
+        runner = tests / "run_all.py"
+        shutil.copy(Path(HERE) / runner.name, runner)
+        (tests / "test_probe.sh").write_text("""
+set -eu
+touch "$PROBE/entered-$WHO"
+until [ -e "$PROBE/release" ]; do
+    [ "$SECONDS" -lt 45 ] || exit 1
+    sleep 0.05
+done
+""")
+
+        def start(who, *args):
+            env = self.env(FLEET_TEST_SLOTS="1", HOME=self.tmp, XDG_CACHE_HOME=self.tmp,
+                           PROBE=self.tmp, WHO=who)
+            log = root / who
+            with log.open("w") as f:
+                proc = subprocess.Popen([sys.executable, str(runner), "-j", "2", "-o", str(root / (who + "-out")),
+                                         *args], env=env, stdout=f, stderr=f)
+            self.addCleanup(proc.wait, timeout=60)
+            return proc, log
+
+        first, one = start("one")
+        try:
+            self.assertTrue(wait_for(lambda: (root / "entered-one").exists()), one.read_text())
+            listing, listed = start("listing", "--list")
+            self.assertEqual(listing.wait(timeout=20), 0, listed.read_text())
+            self.assertEqual(listed.read_text().strip(), "test_probe.sh")
+            cancelled, log = start("cancelled")
+            self.assertTrue(wait_for(lambda: "waiting for" in log.read_text()), log.read_text())
+            cancelled.terminate()
+            self.assertEqual(cancelled.wait(timeout=10), 143, log.read_text())
+            self.assertFalse((root / "entered-cancelled").exists())
+            second, two = start("two", "test_probe.sh")
+            self.assertTrue(wait_for(lambda: "waiting for" in two.read_text() or (root / "entered-two").exists()
+                                     or second.poll() is not None), two.read_text())
+            self.assertFalse((root / "entered-two").exists(), two.read_text())
+            self.assertIn("waiting for", two.read_text())
+            self.assertEqual(len(self.status()["held"]), 1)
+        finally:
+            (root / "release").touch()
+        self.assertEqual(first.wait(timeout=60), 0, one.read_text())
+        self.assertEqual(second.wait(timeout=60), 0, two.read_text())
+        self.assertTrue((root / "entered-two").exists())
+        self.assertEqual(self.status()["held"], {})
+
+        # The outer slot must be reused even when the gate assigns a smaller share.
+        nested = self.slot("run", "--", "env", "FLEET_TEST_SLOT_JOBS=1", sys.executable,
+                           str(runner), "-j", "2", "-o", str(root / "nested-out"),
+                           FLEET_TEST_SLOTS="1", HOME=self.tmp, XDG_CACHE_HOME=self.tmp,
+                           PROBE=self.tmp, WHO="nested")
+        self.assertEqual(nested.returncode, 0, nested.stderr)
+        self.assertIn("-j 1,", nested.stdout)
+        self.assertTrue((root / "entered-nested").exists())
+        self.assertEqual(self.status()["held"], {})
+
+    def test_load_cap(self):
+        cap = runpy.run_path(os.path.join(HERE, "run_all.py"))["load_cap"]
+        self.assertEqual(cap(16, 18, 12.5), 5)
+        self.assertEqual(cap(16, 18, 80), 1)
+        self.assertEqual(cap(4, 18, 0), 4)
 
     def test_take_hands_out_n_slots_then_busy_lists_holders(self):
         a = self.slot("take", "--slots", "2", "--holder", "lane-a")
@@ -173,6 +244,48 @@ class TestSlot(unittest.TestCase):
         self.assertIn("waiting for lock orbstack", out)
         self.assertIn("ran-second", out)
         self.assertEqual(first.wait(30), 0)
+
+    def test_run_under_an_inherited_slot_reuses_it(self):
+        """issue #861: a run inside another run (FLEET_TEST_SLOT set by an ancestor that holds it) takes no second
+        slot, keeps the slot's jobs share, and leaves the slot held when it ends; the outer run frees it."""
+        probe = os.path.join(self.tmp, "inner.json")
+        inner = (f"{sys.executable} {SLOT} run --slots 3 --holder inner -- "
+                 f"sh -c '{sys.executable} {SLOT} status --json > {probe}; echo inner=$FLEET_TEST_SLOT/$FLEET_TEST_SLOT_JOBS'; "
+                 f"{sys.executable} {SLOT} status --json > {probe}.after")
+        p = self.slot("run", "--slots", "3", "--holder", "outer", "--", "sh", "-c",
+                      'echo outer=$FLEET_TEST_SLOT/$FLEET_TEST_SLOT_JOBS; ' + inner)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        outer = [l for l in p.stdout.splitlines() if l.startswith("outer=")][0][len("outer="):]
+        self.assertIn(f"inner={outer}", p.stdout, "the inner command sees the outer slot and its jobs share")
+        self.assertIn("(inherited)", p.stdout)
+        with open(probe) as f:
+            held = json.load(f)["held"]
+        self.assertEqual(sorted(held), ["1"], f"one slot held while the inner run runs: {held}")
+        self.assertEqual(held["1"]["holder"], "outer")
+        with open(probe + ".after") as f:
+            self.assertEqual(sorted(json.load(f)["held"]), ["1"], "the inner run leaves the outer slot held")
+        self.assertEqual(self.status()["held"], {}, "the outer run frees it")
+
+    def test_run_reuses_an_inherited_slot_its_own_holder_took(self):
+        """issue #861: a lane that took a slot with `take` (no pid) and exports FLEET_TEST_SLOT gets it back from run."""
+        t = self.slot("take", "--slots", "2", "--holder", "lane-a")
+        self.assertEqual(t.returncode, 0, t.stdout)
+        p = self.slot("run", "--slots", "2", "--holder", "lane-a", "--", "sh", "-c",
+                      f"{sys.executable} {SLOT} status --json", FLEET_TEST_SLOT="1")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(sorted(json.loads(p.stdout[p.stdout.index("{"):])["held"]), ["1"])
+        self.assertEqual(sorted(self.status()["held"]), ["1"], "run does not free a slot it did not take")
+
+    def test_run_ignores_an_inherited_slot_it_does_not_share(self):
+        """issue #861: FLEET_TEST_SLOT naming a slot another lane holds (not an ancestor, not this holder), or a free
+        one, is not a slot this run holds: it takes its own."""
+        self.slot("take", "--slots", "3", "--holder", "other")
+        for k in ("1", "3"):
+            p = self.slot("run", "--slots", "3", "--holder", "me", "--", "sh", "-c", 'echo slot=$FLEET_TEST_SLOT',
+                          FLEET_TEST_SLOT=k)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("slot=2", p.stdout, f"FLEET_TEST_SLOT={k}")
+            self.assertNotIn("(inherited)", p.stdout)
 
     def test_run_gives_up_after_wait(self):
         self.slot("lock", "browser", "--holder", "other")

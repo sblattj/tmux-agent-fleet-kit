@@ -34,7 +34,7 @@
 # slower) under another name.
 #
 # Knobs: TAFK_GATE_MACHINE, TAFK_GATE_DISTRO (ubuntu:26.04), TAFK_GATE_ARCH, TAFK_GATE_PARTS (26), TAFK_GATE_JOBS (4),
-# TAFK_GATE_CONCURRENCY (4: 4 x -j 4 fits the machine's 17 CPUs; 5 overloads it, #675), TAFK_GATE_TIMEOUT (seconds for the suite, 6600), TAFK_GATE_TESTS, TAFK_GATE_REPO (the
+# TAFK_GATE_CONCURRENCY (2, reduced for small shared slots by the gate, #867), TAFK_GATE_TIMEOUT (seconds for the suite, 6600), TAFK_GATE_TESTS, TAFK_GATE_REPO (the
 # repo holding SHA, default this checkout), TAFK_GATE_KEEP_RUN=1 keeps the run dir inside the machine,
 # TAFK_GATE_REAP=1 stops a live run in the machine instead of failing.
 set -uo pipefail
@@ -52,7 +52,7 @@ MACHINE=${TAFK_GATE_MACHINE:-${POOLED:-tafk-gate-ubuntu2604${ARCH:+-$ARCH}}}
 DISTRO=${TAFK_GATE_DISTRO:-ubuntu:26.04}
 PARTS=${TAFK_GATE_PARTS:-26}
 JOBS=${TAFK_GATE_JOBS:-4}
-CONC=${TAFK_GATE_CONCURRENCY:-4}
+CONC=${TAFK_GATE_CONCURRENCY:-2}
 TIMEOUT=${TAFK_GATE_TIMEOUT:-6600}  # under the gate runner's 7200 s for the whole leg, leaving time to provision and fetch
 TESTS=${TAFK_GATE_TESTS:-}
 REPO=${TAFK_GATE_REPO:-$(cd "$HERE/.." && pwd)}

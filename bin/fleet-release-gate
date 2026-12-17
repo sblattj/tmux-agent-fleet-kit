@@ -7,14 +7,18 @@
 run   gates one exact commit (default HEAD) of the kit checkout DIR (default: the git checkout of the current
       directory). It refuses (exit 2) a tree with uncommitted changes to tracked files, a SHA that does not resolve
       to a commit, and a gate worktree whose HEAD is not that commit. It checks the commit out in a clean detached
-      worktree under a new temp dir and runs the legs there in parallel, each in its own process group:
-        mac    python3 test/run_all.py on this Mac, in a test slot (`fleet test-slot run`, issue #675) with the
-               slot's -j share (FLEET_TEST_SLOT_JOBS; min(cpu,16) without one)
+      worktree under a new temp dir and runs the legs there in parallel, each in its own process group, both inside
+      one test slot for the whole gate (`fleet test-slot`, issues #675 and #861): the slot of a caller that holds
+      one already (`fleet test-slot run -- fleet release-gate run`, or a lane's `fleet test-slot take` with
+      FLEET_TEST_SLOT exported), else one it takes (holder release-gate:<sha12>),
+      waiting for it within --timeout; with none free by then it starts no leg, writes no record and exits 3:
+        mac    python3 test/run_all.py on this Mac with its portion of the slot's -j share (FLEET_TEST_SLOT_JOBS; min(cpu,16)
+               without one)
         linux  test/release_gate_linux_leg.sh <sha> <logdir> from this kit (the Linux suite in an OrbStack machine),
                in the first free machine of a pool (TAFK_GATE_MACHINES, default 2: tafk-gate-ubuntu2604, then -2, ...;
                TAFK_GATE_MACHINE pins one), holding its `orbstack:<machine>` test-slot lock: two gates run side by
                side, and one with every machine busy queues instead of FAILing on the machine's run lock
-      A leg waits for its slot or lock within its --timeout; `fleet test-slot status` shows who holds them.
+      A leg waits for its machine lock within its --timeout; `fleet test-slot status` shows who holds them.
       Each leg is called as `<leg command> <sha> <logdir>` with that worktree as its directory and TAFK_GATE_REPO set
       to the release checkout (where the linux leg reads the commit's objects), and writes
       <logdir>/<leg>.log. A leg is PASS only when it exits 0 and its last line is `GATE-LEG <leg> PASS <sha> ...`
@@ -146,16 +150,63 @@ def gate_machines(env=None):
 
 
 def slot_wrap(leg, sha, timeout):
-    """issue #675: the fleet test-slot run prefix a leg runs under. The mac leg takes a test slot (its run_all gets
-    the slot's -j share). The linux leg takes no slot (its suite runs in a machine, not on this Mac's cores) but the
-    lock of the first free machine in the pool (orbstack:<machine>, named to the leg in FLEET_TEST_LOCK_ANY), so two
-    gates use two machines, and a gate with every machine busy waits its turn rather than FAILing on a machine's run
-    lock. Both wait up to the leg's own --timeout, which the wait counts against."""
+    """issue #675: the fleet test-slot run prefix a leg runs under. Both legs run in the gate's one test slot (issue
+    #861: the gate takes it, or inherits its caller's, and each leg's run reuses it, so a gate holds one slot however
+    it is started; the mac leg's run_all gets its portion of the slot's -j share, and the linux leg's machine load, which shares the
+    box's CPU, counts against the slots too; a leg's run takes no slot of its own and passes on the gate's
+    FLEET_TEST_SLOT and FLEET_TEST_SLOT_JOBS). The linux leg also takes the lock of the first free machine in the pool
+    (orbstack:<machine>, named to the leg in FLEET_TEST_LOCK_ANY), so two gates use two machines, and a gate with
+    every machine busy waits its turn rather than FAILing on a machine's run lock. Both wait up to the leg's own
+    --timeout, which the wait counts against."""
     pre = [sys.executable, SLOT, "run", "--holder", f"release-gate:{sha[:12]}:{leg}", "--wait", str(int(timeout)),
-           "--note", f"fleet release-gate {leg} leg"]
+           "--note", f"fleet release-gate {leg} leg", "--no-slot"]  # the gate's slot, exported by take_gate_slot
     if leg == "linux":
-        pre += ["--no-slot", "--lock-any", ",".join("orbstack:" + m for m in gate_machines())]
+        pre += ["--lock-any", ",".join("orbstack:" + m for m in gate_machines())]
     return pre + ["--"]
+
+
+def slot_lib():
+    """bin/fleet-test-slot as a module (its file has no .py suffix)."""
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("fleet_test_slot", SLOT)
+    spec = importlib.util.spec_from_loader("fleet_test_slot", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def take_gate_slot(sha, timeout, stop):
+    """issue #861: the one test slot a gate run holds for both legs: the caller's when it runs inside one it holds
+    (`fleet test-slot run -- fleet release-gate run`, or a `fleet test-slot take` by this lane, FLEET_NAME), else one taken here for this process (holder
+    release-gate:<sha12>), waiting up to timeout. Sets FLEET_TEST_SLOT and FLEET_TEST_SLOT_JOBS for the legs.
+    -> (lib, k, took): k None when no slot came (timeout or a signal)."""
+    lib = slot_lib()
+    d, holder = lib.state_dir(), f"release-gate:{sha[:12]}"
+    k, rec = lib.inherited_slot(d, lib.default_holder())  # an ancestor's slot, or one the lane took (FLEET_NAME)
+    took = False
+    if k is None:
+        n = lib.slot_count()
+        end, said = time.monotonic() + timeout, False
+        while not stop:
+            # ttl covers the slot wait and the legs' own --timeout; the gate's pid frees it sooner if the gate dies
+            k, rec = lib.try_take(d, n, holder, os.getpid(), 2 * timeout + 600, "fleet release-gate run")
+            if k is not None or time.monotonic() >= end:
+                break
+            if not said:
+                print(f"test-slot: waiting for one of {n} test slots (up to {int(timeout)}s)", flush=True)
+                said = True
+            time.sleep(0.5)
+        if k is None:
+            return lib, None, False
+        took = True
+        print(f"test-slot: SLOT {k}/{n} holder={holder} jobs={rec.get('jobs')}", flush=True)
+    else:
+        print(f"test-slot: SLOT {k} holder={rec.get('holder')} jobs={rec.get('jobs')} (inherited)", flush=True)
+    os.environ["FLEET_TEST_SLOT"] = str(k)
+    if rec.get("jobs"):
+        os.environ["FLEET_TEST_SLOT_JOBS"] = str(rec["jobs"])
+    return lib, k, took
 
 
 def last_line(path):
@@ -192,6 +243,24 @@ def judge(leg, sha, rc, line, timed_out, stopped):
     return "PASS", ""
 
 
+def leg_env(leg, count):
+    """Divide the inherited slot between concurrent legs on the same host (#867)."""
+    env = os.environ.copy()
+    share = env.get("FLEET_TEST_SLOT_JOBS", "")
+    budget = int(share) if share.isdigit() and int(share) else min(os.cpu_count() or 1, 16)
+    if leg == "mac":
+        env["FLEET_TEST_SLOT_JOBS"] = str((budget + count - 1) // count)
+    else:
+        # Each leg needs at least one worker. Explicit tuning wins.
+        workers = max(1, min(8, budget // count))
+        jobs = env.get("TAFK_GATE_JOBS") or str(min(4, workers))
+        env["TAFK_GATE_JOBS"] = jobs
+        if not env.get("TAFK_GATE_CONCURRENCY"):
+            per_part = int(jobs) if jobs.isdigit() and int(jobs) else 4
+            env["TAFK_GATE_CONCURRENCY"] = str(max(1, min(2, workers // per_part)))
+    return env
+
+
 class Leg:
     def __init__(self, leg, sha, logdir, cwd, timeout, repo):
         self.leg, self.sha, self.logdir, self.cwd, self.timeout, self.repo = leg, sha, logdir, cwd, timeout, repo
@@ -204,14 +273,14 @@ class Leg:
         self.ended = self.t1 = None
         self.error = ""
 
-    def start(self):
+    def start(self, count):
         self.started, self.t0 = now_iso(), time.monotonic()
         cmd = leg_command(self.leg)
         self.logf = open(self.log, "wb")
         try:
             self.proc = subprocess.Popen(slot_wrap(self.leg, self.sha, self.timeout) + cmd + [self.sha, self.logdir], cwd=self.cwd, stdout=self.logf,
                                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
-                                         env=dict(os.environ, TAFK_GATE_REPO=self.repo))
+                                         env=dict(leg_env(self.leg, count), TAFK_GATE_REPO=self.repo))
         except OSError as e:
             self.error = f"could not start {cmd[-1]}: {e}"
             self.logf.write((self.error + "\n").encode())
@@ -312,7 +381,14 @@ def cmd_run(a):
             r.term()
 
     old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    slot, took = None, False
     try:
+        lib, slot, took = take_gate_slot(sha, a.timeout, stop)
+        if slot is None:
+            if stop:
+                return 128 + stop[0]
+            print(f"release-gate: BUSY: no free test slot after {int(a.timeout)}s; no leg started", flush=True)
+            return 3
         git(repo, "worktree", "add", "--detach", wt, sha)
         head = git(wt, "rev-parse", "HEAD")
         if head != sha:
@@ -322,7 +398,7 @@ def cmd_run(a):
             if stop:
                 r.stopped = True
             else:
-                r.start()
+                r.start(len(runs))
         done = {}
         lock_print = threading.Lock()
 
@@ -354,6 +430,8 @@ def cmd_run(a):
             git(repo, "worktree", "remove", "--force", wt, check=False)
         git(repo, "worktree", "prune", check=False)
         shutil.rmtree(tmp, ignore_errors=True)
+        if took:
+            lib.free_slot(lib.state_dir(), holder=f"release-gate:{sha[:12]}", pid=os.getpid())
         try:
             os.unlink(lockp)
         except OSError:

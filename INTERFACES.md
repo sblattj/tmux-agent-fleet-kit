@@ -82,8 +82,8 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_SHOW_COLORS | `full` | chafa color mode for `fleet show` block art |
 | FLEET_RELEASE_GATE_MAC_LEG | unset | path that replaces the mac leg of `fleet release-gate` (tests); called with `<sha> <logdir>` |
 | FLEET_RELEASE_GATE_LINUX_LEG | unset | the same for the linux leg (default `test/release_gate_linux_leg.sh` of the kit) |
-| FLEET_TEST_SLOTS | what the box fits | number of test slots `fleet test-slot` hands out: min(cores / 4, free GB / 4), at least 1 (issue #675) |
-| FLEET_TEST_SLOT, FLEET_TEST_SLOT_JOBS | set by `fleet test-slot run` | the slot number and its `-j` share (cores / N, at most 16) for the command it runs; the release gate's mac leg uses `FLEET_TEST_SLOT_JOBS` as its `-j` |
+| FLEET_TEST_SLOTS | what the box fits | number of test slots `fleet test-slot` hands out: min(cores / 12 on macOS or cores / 4 elsewhere, free GB / 4), at least 1 (issue #675) |
+| FLEET_TEST_SLOT, FLEET_TEST_SLOT_JOBS | set by `fleet test-slot run` | the slot number and its `-j` share (cores / N, at most 16) for the command it runs; the gate splits jobs between concurrent legs (at least one each, Linux capped at eight by default). Parallel run_all.py commands acquire or reuse a slot and also cap workers by one-minute load (#867) |
 | FLEET_TEST_LOCK_ANY | set by `fleet test-slot run --lock-any` | the one lock it took from the list; the Linux gate leg reads `orbstack:<machine>` from it as its machine |
 | TAFK_GATE_MACHINES | `2` | number of OrbStack gate machines `fleet release-gate` picks from: `tafk-gate-ubuntu2604[-ARCH]`, then `-2`, `-3`; `TAFK_GATE_MACHINE` pins one and turns the pool off |
 | FLEET_DESK_PASSTHROUGH | `1` | unset or `1`: `fleet launch` and `fleet desks up` run `set-option -g allow-passthrough on` on the fleet server (every pane, live desks too); never `off`, never `-u`, never `all`. Anything else (`0` to opt out): no passthrough call, the v0.8.0 behavior |
