@@ -40,6 +40,8 @@
 #                                                       (or kept as status=orphan with --keep-sides)
 #   fleet send <to> <text>|--file PATH|-                 message a lane (reopens it if parked); - reads stdin
 #   fleet account-dialog status|check [NAME|--all]|answer (NAME|--all) [--mode copy|continue|fresh]|ensure|run
+#   fleet account-rollover status|plan [--at N] [--usage-file F] [--json]|run [--once]   move the fleet to the next Claude
+#                                                       account at account_rollover_at percent, in order (issue #862)
 #                                                       get Claude lanes past 'This session belongs to another account',
 #                                                       between the owner's own macsub accounts only (issue #374);
 #                                                       roles.toml account_dialog = off (default) | fresh | copy | continue
@@ -3588,6 +3590,9 @@ case $sub in
   account-dialog) # issue #374: status|answer|ensure|run. Keys into a lane's pane: the human, ROUTE or AUTH
     case ${1:-}:${FLEET_ROLE:-} in answer:|answer:route|answer:auth|run:|run:route|run:auth) ;; answer:*|run:*) die "role $FLEET_ROLE can't account-dialog $1" ;; esac
     acctdlg "$@" ;;
+  account-rollover) # issue #862: status|plan|run. run swaps the machine's Claude login: the human or ROUTE only
+    case ${1:-}:${FLEET_ROLE:-} in run:|run:route) ;; run:*) die "role $FLEET_ROLE can't account-rollover run" ;; esac
+    exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_account_rollover.py" "$@" ;;
   resume-dialog) # issue #784: status|shows|answer. answer picks Resume full session as-is in a lane's pane: the human,
     # ROUTE or AUTH only, like account-dialog
     case ${1:-}:${FLEET_ROLE:-} in answer:|answer:route|answer:auth) ;; answer:*) die "role $FLEET_ROLE can't resume-dialog answer" ;; esac

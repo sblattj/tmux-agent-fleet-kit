@@ -31,6 +31,8 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
 
   account_dialog = "continue"                    # issue #374: off (kit default) | fresh | copy | continue: fleet account-dialog
   limit_resume = "on"                            # issue #378: off (kit default) | on: lanes stopped on the usage limit go on
+  account_rollover = "on"                        # issue #862: off (kit default) | dry-run | on: next account before the limit
+  account_rollover_at = 98                       # issue #862: the active account's percent that starts it (kit default 98)
   resume_dialog = "off"                          # issue #784: full (kit default) | off: Claude's resume-size dialog gets
                                                  # Resume full session as-is (never the summary, never Don't ask again)
   deska_info_pane = "on"                         # issue #644, #659: off (kit default) | on: the info pane sits in ROUTE's
@@ -174,7 +176,8 @@ CLI_TABLES = tuple("model.%s" % c for c in CLIS if c != "claude") + tuple("effor
 _EFFORT = re.compile(r"^[a-z][a-z0-9_-]*$")
 KIT_CLI = "claude"
 TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_context_tokens", "cost_cap",
-       "cost_source", "night_desks", "night_lane_idle", "account_dialog", "limit_resume", "resume_dialog",
+       "cost_source", "night_desks", "night_lane_idle", "account_dialog", "limit_resume", "resume_dialog", "account_rollover",
+       "account_rollover_at",
        "deska_burn_pane", "deska_info_pane", "info_pieces_off", "tmux_prefix2", "tmux_ctrl_z", "info_pane_tint")
 # issue #269: fleet night. These desks are never night desks (ROUTE runs the tick, DECIDE takes answers, AUTH sign-ins)
 NIGHT_NEVER = ("ROUTE", "DECIDE", "AUTH")
@@ -197,7 +200,8 @@ COST_DEFAULT_PARTS = ("wake", "idle_park", "auto")
 COST_PART_ALIASES = {"idle-park": "idle_park", "loops": "auto"}
 KIT_TOP = {"cost_worker_top_model_min_complexity": 4, "cost_fresh_context_tokens": 120000, "cost_cap": None,
            "cost_source": None, "night_desks": KIT_NIGHT_DESKS, "night_lane_idle": "15m",
-           "account_dialog": "off", "limit_resume": "off", "resume_dialog": "full", "deska_burn_pane": "off",
+           "account_dialog": "off", "limit_resume": "off", "resume_dialog": "full", "account_rollover": "off",
+           "account_rollover_at": 98, "deska_burn_pane": "off",
            "deska_info_pane": "off", "info_pieces_off": [], "tmux_prefix2": "`", "tmux_ctrl_z": "block",
            "info_pane_tint": "#18202e"}
 # issue #726: info_pane_tint, the colours tmux takes for the info pane's focus background (lowercased; none is off)
@@ -455,6 +459,18 @@ def _validate_night_keys(top, s):
         v, n = top[k]
         if v not in ("off", "on"):
             raise RolesError(n, k, "off or on (lanes that stopped on Claude's usage limit go on by themselves)")
+        s[k] = v
+    k = "account_rollover"  # issue #862
+    if k in top:
+        v, n = top[k]
+        if v not in ("off", "dry-run", "on"):
+            raise RolesError(n, k, "off, dry-run or on (move the fleet to the next Claude account before the limit)")
+        s[k] = v
+    k = "account_rollover_at"
+    if k in top:
+        v, n = top[k]
+        if isinstance(v, bool) or not isinstance(v, int) or not 50 <= v <= 100:
+            raise RolesError(n, k, "a whole percent from 50 to 100 (the active account's share that starts a rollover)")
         s[k] = v
     k = "resume_dialog"
     if k in top:
