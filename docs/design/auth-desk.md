@@ -217,7 +217,7 @@ Revoking a GitHub CLI OAuth grant also deletes the SSH, GPG and deploy keys crea
   repo of the owner (a tap). Secret names and key ids only; secret values are never read. `--no-keys` skips it.
 
 ## Claude subscription login (#77)
-`fleet auth claude-login [--expect-account EMAIL [--expect-org UUID]] [--ask A<n>] [--json]` (AUTH or the human)
+`fleet auth claude-login [--expect-account EMAIL [--expect-org UUID]] [--reauth-wait SECS] [--ask A<n>] [--json]` (AUTH or the human)
 signs the Claude CLI back in to the subscription with no human step, and never as the wrong account:
 1. The expected account is fixed before anything starts: `--expect-account` (the caller picks it, for example the
    account a subscription switcher made active), else the Claude config's current `oauthAccount.emailAddress`. Its
@@ -237,8 +237,32 @@ signs the Claude CLI back in to the subscription with no human step, and never a
 The default step is `bin/fleet-auth-claude-cdp` (the CDP browser at `CDP_BASE`); `FLEET_AUTH_CLAUDE_DRIVER` (a JSON
 argv) or `auth/claude-login.json` `{"driver": [...]}` replaces it. It waits for a new tab's first
 `Target.targetInfoChanged` before attaching, because Vivaldi wedges a tab attached in its first milliseconds. Log
-rows: `claude-login` (step whoami/verify/login, result ok/mismatch/account-changed/failed). The wrong-account abort is
+rows: `claude-login` (step whoami/reauth/verify/login, result ok/mismatch/reauth-needed/account-changed/failed). The wrong-account abort is
 tested only against fixture pages (`test/fixtures/claude/`), never a live wrong-account login.
+
+**When Claude asks for a fresh sign-in** (#897). A signed-in browser is not always enough. A look-only trace showed the
+approval page naming the account for about 0.3 s, then its own script sending the tab to `claude.ai/login` with a
+`reauth` key. That Claude wants a fresh sign-in before it approves a CLI is what the trace suggests; Claude does not
+document it. The old step read the account in that short moment and then looked for Authorize on the sign-in page. Now:
+- the account counts only after 2 s on the approval page;
+- that exact page (host, path, and both the `reauth` and `returnTo` keys) is named: `REAUTH NEEDED`, the account to use
+  and the tab id on stderr, and a `reauth-needed` row. Any other page stops the login with its state named;
+- AUTH signs in again in that tab, inside the same sign-in slot, while the login waits (`--reauth-wait`, default 480 s,
+  at most 600, less when the slot has less left, 0 = fail at once; one fresh sign-in per login). Run the command in the background to see the line;
+- a freeze, `fleet auth end`, a slot past `FLEET_AUTH_SLOT_SECS`, the CLI exiting, SIGTERM or SIGHUP stops the login
+  at any point before the code is typed, the wait included; a step whose kit was killed closes its tab, never clicks;
+- the account check then starts over. The step that clicks reads host, path, request, account and button in one go, twice, the
+  second time with the mouse already there, and presses only when nothing changed.
+
+**A Claude CLI on another machine** (a VM, a container; #897). Aim the same login at it with two settings, and name the
+account, since a fresh machine's config has none:
+
+    FLEET_AUTH_CLAUDE='["orb","-m","VM","-u","USER","env","-u","ANTHROPIC_API_KEY","BROWSER=true","/home/USER/.local/bin/claude"]' \
+    FLEET_AUTH_CLAUDE_JSON=<that machine's .claude.json, at a path this machine can read> \
+    fleet auth claude-login --expect-account EMAIL --expect-org UUID
+
+`FLEET_AUTH_CLAUDE` is a path or a JSON argv list. The argv must give the CLI a terminal (ssh needs `-tt`) and, as
+above, unset the API key and set `BROWSER=true` itself, since the environment set here does not cross. The account and organization checks are the same.
 
 ### A sign-in page that draws only once visible (#576)
 Some identity-provider login pages build their form only once their tab is visible (`document.visibilityState`).

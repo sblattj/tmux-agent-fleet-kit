@@ -4951,7 +4951,7 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
   - `--events`: `auth.sso-expiring` / `auth.sso-expired`, `ref` `aws-sso:NAME`, `eid` `REF:ISO:TYPE`, so a watcher takes
     each once; the expiry wake counts them as `N AWS SSO session(s)` and wakes AUTH only when something is due that
     its last wake did not name. `doctor --json` adds `awsSso`. Sessions never change an exit code.
-- `claude-login [--expect-account EMAIL [--expect-org UUID]] [--ask A<n>] [--json]` (auth or unset; #77,
+- `claude-login [--expect-account EMAIL [--expect-org UUID]] [--reauth-wait SECS] [--ask A<n>] [--json]` (auth or unset; #77,
   `lib/fleet_auth_claude.py`): runs `claude auth login --claudeai` on a pty (API keys unset, `BROWSER` a no-op), checks
   the authorize URL host against the allowlist (`FLEET_AUTH_CLAUDE_HOSTS`), runs the browser step `whoami` and compares
   its "Logged in as" (masked: first 3 characters and the domain) with the expected account (default the config's
@@ -4960,8 +4960,19 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
   and org. Exit 0 ok, 1 refused or a step failed, 3 another account in the browser (nothing authorized), 4 the login
   landed on another account or org. Prints `OK|FAIL claude login: <reason>`; `--json` adds `rc`. Step: default
   `bin/fleet-auth-claude-cdp` (`CDP_BASE`), or `FLEET_AUTH_CLAUDE_DRIVER` (JSON argv) / `auth/claude-login.json`
-  `{"driver"}`; actions `whoami`, `authorize`, `close` (every exit after `whoami`). Paths: `FLEET_AUTH_CLAUDE` (the
-  binary), `FLEET_AUTH_CLAUDE_JSON` (the config). Row: `claude-login`. A consent or sign-in page that stays empty
+  `{"driver"}`; actions `whoami`, `reauth`, `authorize`, `close` (every exit after `whoami`). Paths: `FLEET_AUTH_CLAUDE` (the
+  binary, or a JSON argv list for a CLI on another machine), `FLEET_AUTH_CLAUDE_JSON` (the config). Row:
+  `claude-login`. An `authorize` that can't click says why (#897): the button state (none, disabled, more than one),
+  page visible or not, and the visible button labels, quoted only when made of plain sign-in words (else `[other label]`). `whoami` counts the account only
+  once it has stayed on the approval page for 2 s, and `authorize` (given the accepted account in
+  `FLEET_AUTH_CLAUDE_ACCOUNT`, first 3 characters @ domain) reads the page again right before the click: allowed host,
+  `/oauth/authorize` path, the same request (`client_id`, `state`, `code_challenge`), same account, one single visible and enabled approve button, else no click. When Claude sends
+  the tab to its own sign-in page (exactly `https://claude.ai/login` with `reauth` and `returnTo` keys) either action
+  answers `{"ok": false, "reauth": true, "tab"}`; the kit prints `REAUTH NEEDED: ... in tab <id>` on stderr, logs
+  `claude-login` {step reauth, result reauth-needed}, and runs `reauth` (reads only, `FLEET_AUTH_REAUTH_WAIT`) for
+  `--reauth-wait` seconds (default 480, 0 to 600, cut to what the slot has left, 0 = fail at once), once per login. A freeze, `end`, a slot
+  past `FLEET_AUTH_SLOT_SECS`, the CLI exiting, SIGTERM or SIGHUP stops the login before the code is typed. Then the account is checked from
+  scratch; a wait that runs out is exit 1 with nothing authorized. A consent or sign-in page that stays empty
   while hidden is brought to the front once, for at most `FLEET_AUTH_FRONT_SECS` (default and ceiling 5), under the
   `fleet browse fg` lock, then the human's front tab gets it back (`lib/fleet_cdp_front.py`, #576); row `idp-front`
   {idp (origin only), result rendered|still-empty|busy|failed, secs, restored, step, sign_in}.

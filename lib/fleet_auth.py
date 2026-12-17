@@ -95,7 +95,7 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
                                                         expiry, and every repo whose *DEPLOY_KEY* Actions secret has no
                                                         matching deploy key; exit 1 on a dead, missing or wrong-account
                                                         token or a secret with no deploy key
-  fleet auth claude-login [--expect-account EMAIL [--expect-org UUID]] [--ask A<n>] [--json]
+  fleet auth claude-login [--expect-account EMAIL [--expect-org UUID]] [--reauth-wait SECS] [--ask A<n>] [--json]
                                                         AUTH only: sign the Claude CLI in again with no human step, only as
                                                         the expected account (default: the one ~/.claude.json has now) and
                                                         its organization (lib/fleet_auth_claude.py)
@@ -1383,6 +1383,8 @@ def main(argv=None):
                     help="the email the browser must be signed in as (default: the account the Claude config has now)")
     cl.add_argument("--expect-org", default="",
                     help="its organization uuid; needed when --expect-account is not the account the config has now")
+    cl.add_argument("--reauth-wait", type=int, default=claude.REAUTH_WAIT, metavar="SECS",
+                    help="how long to wait for a fresh sign-in in the same tab when Claude asks for one (0 = fail at once)")
     cl.add_argument("--ask", dest="ask_id", default="", help="the ask this login serves, A<n>")
     cl.add_argument("--json", action="store_true")
     ml = sp.add_parser("mcp-login", help="AUTH only: renew an HTTP MCP server's OAuth grant, no human step")
@@ -1652,7 +1654,8 @@ def main(argv=None):
             ky.print_help()
             return 2
         elif args.cmd == "claude-login":
-            rc, r = claude.login(ask_id=args.ask_id, expect_account=args.expect_account, expect_org=args.expect_org)
+            rc, r = claude.login(ask_id=args.ask_id, expect_account=args.expect_account, expect_org=args.expect_org,
+                                 reauth_wait=args.reauth_wait)
             if args.json:
                 print(json.dumps(dict(r, rc=rc), sort_keys=True))
             else:

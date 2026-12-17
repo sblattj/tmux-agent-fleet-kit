@@ -519,7 +519,8 @@ class FreshBrowserTest(unittest.TestCase):
         code = os.path.join(d, "code")
         open(code, "w").close()
         env = dict(os.environ, CDP_BASE=browser.base, FLEET_AUTH_CDP_WAIT="20", FLEET_AUTH_STEP_DIR=d,
-                   FLEET_AUTH_CODE_FILE=code,
+                   FLEET_AUTH_CODE_FILE=code, FLEET_AUTH_CLAUDE_HOSTS="127.0.0.1",
+                   FLEET_AUTH_CLAUDE_ACCOUNT="ali@example.com",
                    FLEET_AUTH_CLAUDE_URL=web + "/oauth/authorize?plain=1&code=true&state=fakestate123")
         step = os.path.join(ROOT, "bin", "fleet-auth-claude-cdp")
         for action in ("whoami", "authorize"):

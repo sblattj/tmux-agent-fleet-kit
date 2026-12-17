@@ -1,8 +1,10 @@
 """fleet auth claude-login (#77): sign the Claude CLI back in to the Claude subscription with no human step, and never as
 the wrong account.
 
-  fleet auth claude-login [--expect-account EMAIL [--expect-org UUID]] [--ask A<n>] [--json]
-        AUTH or the human only, and only inside the begin/end sign-in slot (a freeze stops it like any sign-in).
+  fleet auth claude-login [--expect-account EMAIL [--expect-org UUID]] [--reauth-wait SECS] [--ask A<n>]
+                          [--json]
+        AUTH or the human only, and only inside the begin/end sign-in slot. A freeze, an end of this sign-in or a
+        slot past FLEET_AUTH_SLOT_SECS stops it at any step before the code is typed, and so does SIGTERM or SIGHUP.
         1. The expected account is fixed BEFORE anything starts. It is --expect-account (the caller picks it, for
            example the account a subscription switcher made active), else the Claude config's current
            oauthAccount.emailAddress. The expected organization is --expect-org, else the config's current
@@ -18,6 +20,14 @@ the wrong account.
         4. Browser step `authorize`: clicks Authorize with a trusted click and writes the callback code into the
            0600 file named by FLEET_AUTH_CODE_FILE. The kit reads it, types it plus CR into the CLI's pty, and wipes
            and removes the file. The code never reaches stdout, argv or the auth log.
+           Right before the click the step reads the page again: it must still be the approval page of an allowed host,
+           for this same request (client_id, state, code_challenge), show the same account, and have one single approve
+           button.
+        3b. Claude can answer the URL with its own sign-in page (claude.ai/login with a reauth key) although the
+           browser is signed in. The login then prints REAUTH NEEDED with the tab id and waits --reauth-wait seconds
+           (default 480, at most 600, less when the slot has less left, 0 = fail at once) while AUTH signs in again in
+           that tab, then goes back to step 3's account check. Run it in the background, so the
+           line can be read while it waits.
         5. After the CLI exits, the Claude config is read again: its email and organization must be the expected ones,
            or the login is reported failed (exit 4) for the human to put right. The kit does not try to repair it.
         Exits: 0 signed in as the expected account; 1 refused or a step failed; 3 the browser is signed in as another
@@ -25,11 +35,23 @@ the wrong account.
 
 Config (optional) $FLEET_STATE/auth/claude-login.json: {"driver": [argv]}; FLEET_AUTH_CLAUDE_DRIVER (a JSON argv) wins.
 The default driver is bin/fleet-auth-claude-cdp (the CDP browser at CDP_BASE). Paths: FLEET_AUTH_CLAUDE (the claude
-binary), FLEET_AUTH_CLAUDE_JSON (the config, else $CLAUDE_CONFIG_DIR/.claude.json, else ~/.claude.json).
+binary, or a JSON argv list), FLEET_AUTH_CLAUDE_JSON (the config, else $CLAUDE_CONFIG_DIR/.claude.json, else
+~/.claude.json).
+
+A Claude CLI on another machine (a VM, a container): set both, and name the account, since its config has none yet.
+  FLEET_AUTH_CLAUDE='["orb","-m","VM","-u","USER","env","-u","ANTHROPIC_API_KEY","BROWSER=true",
+                      "/home/USER/.local/bin/claude"]' \\
+  FLEET_AUTH_CLAUDE_JSON=<that machine's .claude.json, at a path this machine can read> \\
+  fleet auth claude-login --expect-account EMAIL --expect-org UUID
+The argv must give the CLI a terminal (ssh needs -tt). Unset the API key and set BROWSER in it as above: the
+environment set here does not cross to the other machine. Steps 1 to 5 are the same, the account checks included.
 
 Browser step contract: run with no shell, stdin closed, env FLEET_AUTH_CLAUDE_URL (the authorize URL),
 FLEET_AUTH_STEP_DIR (a 0700 dir it may keep its tab id in) and, for authorize, FLEET_AUTH_CODE_FILE. The last stdout
-line is JSON: whoami -> {"loggedInAs": "<the page's text>"}; authorize -> {"ok": true|false, "reason"?}. Output shaped
+line is JSON: whoami -> {"loggedInAs": "<the page's text>"}; authorize -> {"ok": true|false, "reason"?}. Either may say
+{"ok": false, "reauth": true, "tab": "<target id>"}; the kit then calls reauth (env FLEET_AUTH_REAUTH_WAIT), which
+answers like whoami. authorize also gets FLEET_AUTH_CLAUDE_ACCOUNT, the account the kit accepted (first 3 characters @
+domain), and must not click when the page shows another. Output shaped
 like a secret fails the step unread. Once whoami has run, every exit calls close (best effort, output ignored), so an
 aborted login never leaves the consent page open.
 """
@@ -55,6 +77,7 @@ A = None  # lib/fleet_auth.py, set by bind()
 URL_SECS = 60
 LOGIN_SECS = 120
 STEP_SECS = 120
+REAUTH_WAIT, REAUTH_WAIT_MAX = 480, 600  # s; cut to what the sign-in slot has left (_fresh_sign_in)
 HOSTS_DEFAULT = ("claude.ai", "claude.com", ".claude.com", ".anthropic.com")
 STRIP_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)")
@@ -67,8 +90,19 @@ def bind(mod):
     A = mod
 
 
-def claude_bin():
-    return os.environ.get("FLEET_AUTH_CLAUDE") or "claude"
+def claude_argv():
+    """The claude to sign in: FLEET_AUTH_CLAUDE, a path or a JSON argv list (a CLI on another machine), else
+    `claude`."""
+    raw = os.environ.get("FLEET_AUTH_CLAUDE") or "claude"
+    if not raw.lstrip().startswith("["):
+        return [raw]
+    try:
+        argv = json.loads(raw)
+    except ValueError:
+        argv = None
+    if not (isinstance(argv, list) and argv and all(isinstance(x, str) and x for x in argv)):
+        raise A.Refused("FLEET_AUTH_CLAUDE must be the claude binary or a JSON argv list of strings")
+    return argv
 
 
 def config_path():
@@ -123,6 +157,9 @@ def parse_logged_in(text):
     if not e:
         return None
     head = e.group(1)[:3]
+    before = m.group(1)[:e.start()]  # a masked or accented first part, or other words, is not this account
+    if before[-1:] and before[-1] not in " <([\"'" or re.search(r"\w\w[.?!] ", before):
+        return None
     if len(head) < 3 or re.search(r"[*•·]", head):
         return None
     return head.lower(), e.group(2).lower().rstrip(".")
@@ -161,28 +198,77 @@ def _log(event, **kw):
     return row
 
 
-def _step(argv, action, env_extra):
+class _Stopped(BaseException):
+    """SIGTERM or SIGHUP: raised so the finally of login() cleans up and the running step is killed."""
+
+
+def _catch_signals():
+    def stop(num, frame):
+        raise _Stopped(signal.Signals(num).name)
+    old = {}
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            if signal.getsignal(sig) != signal.SIG_IGN:  # nohup stays nohup
+                old[sig] = signal.signal(sig, stop)
+        except ValueError:  # not the main thread
+            pass
+    return old
+
+
+def _held(sign_in, cli):
+    """Why this login must not go on ("" when it may): the slot is the human's and DECIDE's way to stop a sign-in."""
+    if A.read_freeze():
+        return "sign-ins were frozen"
+    slot = A.read_slot() or {}
+    if slot.get("id") != sign_in:
+        return "this sign-in was ended or its slot was taken over"
+    if A._age(slot.get("at")) > A.slot_secs():
+        return "this sign-in held its slot longer than %ds" % A.slot_secs()
+    return "claude auth login ended early" if cli.done() else ""
+
+
+def _step(argv, action, env_extra, secs=STEP_SECS, stop=None):
+    """Run one browser step. stop(): asked before it starts and every second; a reason it returns kills the step."""
     env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
     env.update(env_extra, FLEET_AUTH_STEP_ACTION=action)
+    _step.lines = []
+    end, why = time.time() + secs, stop() if stop else ""
+    if why:
+        return {"ok": False, "reason": why, "stopped": True}
     try:
-        p = subprocess.run(argv + [action], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           env=env, timeout=STEP_SECS, universal_newlines=True)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "reason": "%s timed out after %ds" % (action, STEP_SECS)}
+        p = subprocess.Popen(argv + [action], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             env=env, universal_newlines=True)
     except OSError as ex:
         return {"ok": False, "reason": "%s could not run (%s)" % (action, ex.strerror or type(ex).__name__)}
-    lines = [ln for ln in ((p.stdout or "") + "\n" + (p.stderr or "")).splitlines() if ln.strip()]
+    try:
+        while True:
+            try:
+                stdout, stderr = p.communicate(timeout=max(0.01, min(1.0, end - time.time())))
+                break
+            except subprocess.TimeoutExpired:
+                why = stop() if stop else ""
+                if why:
+                    return {"ok": False, "reason": why, "stopped": True}
+                if time.time() >= end:
+                    return {"ok": False, "reason": "%s timed out after %ds" % (action, secs)}
+    finally:  # a stop, a timeout or a signal: the step never outlives this call
+        if p.returncode is None:
+            p.kill()
+            p.wait()
+        for f in (p.stdout, p.stderr):
+            f.close()
+    lines = [ln for ln in ((stdout or "") + "\n" + (stderr or "")).splitlines() if ln.strip()]
     _step.lines = lines  # kept in memory only, so the caller can check the code never showed up in them
     if any(A.is_secret(ln) for ln in lines):
         return {"ok": False, "reason": "%s output looked like a secret; discarded unread" % action}
-    out = [ln for ln in (p.stdout or "").splitlines() if ln.strip()]
+    out = [ln for ln in (stdout or "").splitlines() if ln.strip()]
     try:
         res = json.loads(out[-1]) if out else None
     except ValueError:
         res = None
     if not isinstance(res, dict):
         return {"ok": False, "reason": "%s exit %d with no JSON result line" % (action, p.returncode)}
-    res["ok"] = bool(res.get("ok", action == "whoami")) and p.returncode == 0
+    res["ok"] = bool(res.get("ok", action in ("whoami", "reauth"))) and p.returncode == 0
     return res
 
 
@@ -190,7 +276,7 @@ class _Login:
     """`claude auth login --claudeai` on a pty the kit owns. Its output is read, never echoed."""
 
     def __init__(self, argv=None, env_extra=None):
-        argv = argv or [claude_bin(), "auth", "login", "--claudeai"]
+        argv = argv or claude_argv() + ["auth", "login", "--claudeai"]
         env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
         env["BROWSER"] = "/usr/bin/true" if os.path.exists("/usr/bin/true") else "true"
         env["COLUMNS"], env["LINES"] = "4000", "50"  # one long line: the URL never wraps
@@ -314,11 +400,35 @@ def expected(expect_account="", expect_org=""):
     return email, org
 
 
-def login(ask_id="", expect_account="", expect_org=""):
+def _fresh_sign_in(argv, w, env, wait, want, sign_in, stop):
+    """Claude sent the tab to its own sign-in page: say so, then wait while AUTH signs in there. Returns the step's
+    result, read like whoami's, so the caller checks the account again from scratch."""
+    if not wait:
+        return {"ok": False, "reason": w.get("reason")}
+    why = stop()
+    if why:
+        return {"ok": False, "reason": why, "stopped": True}
+    left = A.slot_secs() - A._age((A.read_slot() or {}).get("at")) - STEP_SECS - LOGIN_SECS  # authorize, then the CLI
+    wait = int(min(wait, left)) if left >= 1 else 0  # a slot gone this instant has minus infinity left
+    if not wait:
+        return {"ok": False, "reason": "%s; the sign-in slot has no time left to wait for it" % w.get("reason")}
+    tab = w.get("tab") if re.fullmatch(r"[0-9A-Fa-f]{16,64}", str(w.get("tab") or "")) else "?"
+    _log("claude-login", step="reauth", result="reauth-needed", sign_in=sign_in,
+         note="Claude asks for a fresh sign-in before its approval page; waiting up to %ds in the same tab" % wait)
+    print("REAUTH NEEDED: Claude asks for a fresh sign-in before its approval page. Sign in as %s in tab %s, the one "
+          "this login opened, inside this sign-in (%s); waiting up to %ds. Leave Authorize alone: this login checks the "
+          "account again and clicks it." % (want, tab, sign_in, wait), file=sys.stderr, flush=True)
+    return _step(argv, "reauth", dict(env, FLEET_AUTH_REAUTH_WAIT=str(wait)), secs=wait + 20, stop=stop)
+
+
+def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
     """Returns (rc, summary dict). Every exit path removes the code file and the step dir and ends the CLI."""
+    if not 0 <= reauth_wait <= REAUTH_WAIT_MAX:
+        raise A.Refused("--reauth-wait is 0 to %d seconds" % REAUTH_WAIT_MAX)
     A._guard_signin("run a claude subscription login")
     email, org = expected(expect_account, expect_org)
     argv = driver()
+    claude_argv()  # a malformed one is refused before anything starts
     want = mask(email)
     row, _, _ = A.begin("claude subscription login as %s" % want, ask_id=ask_id, flow="session")
     sdir = tempfile.mkdtemp(prefix="fleet-claude-login.")
@@ -327,8 +437,13 @@ def login(ask_id="", expect_account="", expect_org=""):
     cli = None
     opened = False
     result, note, rc = "failed", "", 1
+    typed = False
+    caught = _catch_signals()
     try:
         cli = _Login()
+
+        def stop():
+            return _held(row["id"], cli)
         url = cli.url(URL_SECS)
         if not url:
             note = "claude auth login printed no authorize URL within %ds" % URL_SECS
@@ -338,19 +453,36 @@ def login(ask_id="", expect_account="", expect_org=""):
             return 1, {"result": "failed", "reason": note}
         env = {"FLEET_AUTH_CLAUDE_URL": url, "FLEET_AUTH_STEP_DIR": sdir}
         opened = True
-        w = _step(argv, "whoami", env)
+        w = _step(argv, "whoami", env, stop=stop)
         for f in fleet_cdp_front.clean_records(w):  # a login page fronted because it drew nothing while hidden
             _log("idp-front", step="whoami", sign_in=row["id"], **f)
-        page = parse_logged_in(w.get("loggedInAs")) if w.get("ok") else None
-        if not matches(page, email):
-            seen = ("%s***@%s" % page) if page else (w.get("reason") or "no readable 'Logged in as'")
-            note = "browser is signed in as %s, expected %s; nothing authorized" % (seen, want)
-            _log("claude-login", step="whoami", result="mismatch", note=note, sign_in=row["id"])
-            rc = 3
-            return 3, {"result": "mismatch", "reason": note}
         fd = os.open(code_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)
-        a = _step(argv, "authorize", dict(env, FLEET_AUTH_CODE_FILE=code_file))
+        fresh = False  # one fresh sign-in per login
+        while True:
+            if not w.get("ok") and w.get("reauth") is True:
+                w = {"ok": False, "reason": "Claude asked for a second fresh sign-in"} if fresh else \
+                    _fresh_sign_in(argv, w, env, reauth_wait, want, row["id"], stop)
+                fresh = True
+                if not w.get("ok") and not w.get("stopped"):
+                    note = "reauth: %s; nothing authorized" % (w.get("reason") or "failed")
+                    return 1, {"result": "failed", "reason": note}
+            if w.get("stopped"):
+                note = "%s; nothing authorized" % w.get("reason")
+                return 1, {"result": "failed", "reason": note}
+            page = parse_logged_in(w.get("loggedInAs")) if w.get("ok") else None
+            if not matches(page, email):
+                note = "browser is signed in as %s***@%s, expected %s; nothing authorized" % (page + (want,)) if page \
+                    else "no account confirmed, expected %s; nothing authorized: %s" % (
+                        want, w.get("reason") or "no readable 'Logged in as'")
+                _log("claude-login", step="whoami", result="mismatch", note=note, sign_in=row["id"])
+                rc = 3
+                return 3, {"result": "mismatch", "reason": note}
+            a = _step(argv, "authorize", dict(env, FLEET_AUTH_CODE_FILE=code_file,
+                                              FLEET_AUTH_CLAUDE_ACCOUNT="%s@%s" % page), stop=stop)
+            if a.get("ok") or a.get("reauth") is not True:
+                break
+            w = a
         if not a.get("ok"):
             note = "authorize: %s" % (a.get("reason") or "failed")
             return 1, {"result": "failed", "reason": note}
@@ -365,8 +497,17 @@ def login(ask_id="", expect_account="", expect_org=""):
             note = "authorize output looked like a secret (it held the code); discarded unread"
             return 1, {"result": "failed", "reason": note}
         cli.read(1)
-        cli.send(code + "\r")
+        why = stop()
+        try:
+            if not why:
+                typed = True
+                cli.send(code + "\r")
+        except OSError:
+            why = "claude auth login ended early"
         code = None
+        if why:
+            note = "%s; the code was not used" % why
+            return 1, {"result": "failed", "reason": note}
         ex = cli.wait(LOGIN_SECS)
         if ex is None:
             note = "claude auth login did not finish within %ds after the code" % LOGIN_SECS
@@ -385,7 +526,13 @@ def login(ask_id="", expect_account="", expect_org=""):
         note = "signed in as %s, organization as expected" % want
         _log("claude-login", step="verify", result="ok", note=note, sign_in=row["id"])
         return 0, {"result": "ok", "account": want}
+    except _Stopped as ex:
+        note = "stopped by %s; %s" % (ex, "the code was already typed, check claude auth status" if typed
+                                      else "the code was not used")
+        return 1, {"result": "failed", "reason": note}
     finally:
+        for sig in caught:
+            signal.signal(sig, signal.SIG_IGN)  # nothing cuts the cleanup short
         if opened:
             try:
                 _step(argv, "close", {"FLEET_AUTH_STEP_DIR": sdir})
@@ -397,5 +544,11 @@ def login(ask_id="", expect_account="", expect_org=""):
         shutil.rmtree(sdir, ignore_errors=True)
         if rc not in (0, 3, 4):
             _log("claude-login", step="login", result="failed", note=note, sign_in=row["id"])
-        A.end(row["id"], "ok" if rc == 0 else "failed", note=note,  # verify above already checked the account (#714)
-              verified={"identity": email, "identityMatch": "match", "site": "claude"} if rc == 0 else None)
+        try:
+            # verify above already checked the account (#714)
+            A.end(row["id"], "ok" if rc == 0 else "failed", note=note,
+                  verified={"identity": email, "identityMatch": "match", "site": "claude"} if rc == 0 else None)
+        except A.Refused:  # someone ended it already: the result above still stands
+            pass
+        for sig, was in caught.items():
+            signal.signal(sig, was)
