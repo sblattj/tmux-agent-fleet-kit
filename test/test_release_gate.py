@@ -467,6 +467,19 @@ class ReleaseGate(unittest.TestCase):
         self.assertIsNone(g.poll(), slurp(logf.name))
         self.assertFalse(os.path.exists(os.path.join(self.out, "linux.started")),
                          "the linux leg must not start while every slot is held")
+        latef = os.path.join(self.tmp, "late.err")
+        with open(latef, "w") as ef:  # issue #885: it asks after the gate
+            late = subprocess.Popen([sys.executable, SLOT, "take", "--holder", "late-lane", "--wait", "120"],
+                                    env=self.env(FLEET_TEST_SLOTS="1"), stdout=subprocess.DEVNULL, stderr=ef)
+        self.addCleanup(lambda: (late.poll() is None and late.kill(), late.wait()))
+        end = time.monotonic() + 30
+        while "waiting for one of 1 test slots" not in slurp(latef) and late.poll() is None and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertIn("waiting for one of 1 test slots", slurp(latef))
+        st = subprocess.run([sys.executable, SLOT, "status", "--json"], env=self.env(FLEET_TEST_SLOTS="1"),
+                            capture_output=True, text=True, timeout=60)
+        self.assertEqual([w["holder"] for w in json.loads(st.stdout)["waiting"]],
+                         [f"release-gate:{self.sha[:12]}", "late-lane"], "the gate queues with everyone else")
         d = subprocess.run([sys.executable, SLOT, "done", "--holder", "busy-lane"], env=self.env(),
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(d.returncode, 0, d.stdout)
