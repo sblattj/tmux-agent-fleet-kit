@@ -512,7 +512,7 @@ class TestLocalParts(unittest.TestCase):
             doc["self"]["files_dir"] = os.path.join(self.state, folder)
             with open(path, "w") as f:
                 json.dump(doc, f)
-        with self.relay.on_relay(LABEL), self.assertRaisesRegex(self.relay.RelayError, "folder"):
+        with self.relay.on_relay(LABEL), self.assertRaisesRegex(self.relay.RelayError, "files_dir .* is also where"):
             self.relay.load_config()
 
     def test_two_further_relays_that_share_a_token_both_stop_and_the_first_does_not(self):
