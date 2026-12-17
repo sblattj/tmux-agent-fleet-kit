@@ -281,6 +281,7 @@ class NoNamesTest(Base):
             self.assertNotIn(name, stored)
             self.assertNotIn(name, json.dumps(self.stub.writes()))
         self.assertEqual((self.store()[UID_A]["title"], self.store()[UID_A]["attendees"]), ("Sync", ["J.", "O."]))
+        self.assert_no_secret_in_state()
 
     def test_primary_attendees_none_writes_no_with_line(self):
         self.config('[calendar_forward]\nenabled = true\nprimary = "home"\ningest_fleets = ["alpha"]\n'

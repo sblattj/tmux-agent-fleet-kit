@@ -122,7 +122,8 @@ def initials(raw, blocklist=()):
     if not parts or any(_word(b).fullmatch(w) for b in blocklist for w in parts):
         return None
     pick = parts[:1] + parts[1:][-1:]
-    return "".join(w[0].upper() + "." for w in pick)
+    out = "".join(w[0].upper() + "." for w in pick)
+    return out if is_initials(out) else None  # a letter that upper-cases to two (ß) would fail the relay's gate
 
 
 def is_initials(n):
@@ -136,7 +137,14 @@ def title_names(raw):
         return []
     if "@" in raw:
         return [w for w in re.split(r"[._+-]", raw.split("@", 1)[0]) if len(w) > 1]
-    return [w for w in name_parts(raw) if len(w) > 1]
+    s = re.sub(r"[(\[{<].*?[)\]}>]", " ", raw)
+    # the raw words too, as cut before #868 (Doe2, Q.Public, a word over NAME_MAX): the cut never narrows
+    raw_words = [w for w in re.split(r"[\s,.]+", s) if w and not HONORIFIC.match(w)]
+    out = []
+    for w in name_parts(raw) + raw_words:
+        if len(w) > 1 and w not in out:
+            out.append(w)
+    return out
 
 
 def leftover(title, blocklist=()):

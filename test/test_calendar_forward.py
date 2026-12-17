@@ -238,6 +238,10 @@ class ScrubTest(Base):
                          "F.scrub_attendees(['Doe, Jane'], mode='none'), [F.is_initials(n) for n in "
                          "['J.D.', 'L.', 'Jane', 'j.d.', 'J.D.K.', 'JD', '']]]")
         self.assertEqual(got, [None, ["J.D."], [], [True, True, False, False, False, False, False]])
+        got = self.scrub("[F.scrub_title(t, n, []) for t, n in [('Plan Jane Q.Public', ['Jane Q.Public']), "
+                         "('Doe2 sync', ['Jane Doe2']), ('Abcdefghijklmnopqrstuvwxyzabcdefg demo', "
+                         "['Jo Abcdefghijklmnopqrstuvwxyzabcdefg'])]] + [F.initials('\u00dfara Doe')]")
+        self.assertEqual(got, ["Plan Q.", "sync", "demo", None])
 
     def test_titles(self):
         got = self.scrub("[F.scrub_title(t, n, b) for t, n, b in ["
