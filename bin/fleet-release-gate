@@ -25,6 +25,8 @@ run   gates one exact commit (default HEAD) of the kit checkout DIR (default: th
       with the same full SHA. A non-zero exit, a death by signal, a missing script, a missing or FAIL last line,
       another SHA, or a leg over --timeout (default 7200 s) is FAIL. A leg that times out, or every leg when the gate gets
       TERM, INT or HUP, gets TERM to its process group; a group still running 30 s later gets KILL.
+      A linux leg that could not stop its run inside the machine says "STILL BUSY: machine ..."; the gate prints that
+      and keeps it in the leg's reason (#874).
       Prints one line per leg as it ends:   GATE-LEG <leg> PASS|FAIL <sha> <secs>s <log>
       then the record's overall line:       GATE PASS|FAIL <sha> <record path>
       Records $FLEET_STATE/release-gate/<sha>.json (written atomically):
@@ -220,6 +222,16 @@ def last_line(path):
     return lines[-1].strip() if lines else ""
 
 
+def still_busy(path):
+    """issue #874: what the linux leg says when its cleanup in the OrbStack machine did not finish, else ""."""
+    try:
+        with open(path, errors="replace") as f:
+            hits = [l.strip() for l in f if l.startswith("leg: STILL BUSY: ")]
+    except OSError:
+        return ""
+    return hits[-1][len("leg: "):] if hits else ""
+
+
 def judge(leg, sha, rc, line, timed_out, stopped):
     if stopped:
         return "FAIL", "stopped by a signal"
@@ -329,6 +341,9 @@ class Leg:
         verdict, reason = judge(self.leg, self.sha, self.rc, last_line(self.log), self.timed_out, self.stopped)
         if self.error:
             verdict, reason = "FAIL", self.error
+        busy = still_busy(self.log)
+        if busy:
+            verdict, reason = "FAIL", f"{reason}; {busy}" if reason else busy
         return {"verdict": verdict, "secs": int(round(self.t1 - self.t0)), "log": self.log,
                 "started": self.started, "ended": self.ended, "rc": self.rc, "reason": reason}
 
@@ -407,6 +422,8 @@ def cmd_run(a):
             res = r.result()
             done[r.leg] = res
             with lock_print:
+                if "STILL BUSY: " in res["reason"]:
+                    print("release-gate: " + res["reason"], flush=True)
                 print(f"GATE-LEG {r.leg} {res['verdict']} {sha} {res['secs']}s {res['log']}", flush=True)
 
         threads = [threading.Thread(target=finish, args=(r,)) for r in runs]

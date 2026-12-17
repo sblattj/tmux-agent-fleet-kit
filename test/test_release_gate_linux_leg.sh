@@ -2,7 +2,8 @@
 # test/release_gate_linux_leg.sh (refs #646): argument and exit handling against a fake orb/orbctl
 # (test/stubs/orb-gate-fake.py), so it runs anywhere, OrbStack or not. Every case checks the contract: exit 0 only
 # with the last line "GATE-LEG linux PASS <sha> <secs>s", else exit 1 with "GATE-LEG linux FAIL ...".
-# TAFK_GATE_REAL=1 adds one real run of two small test files in the OrbStack machine (a Mac with OrbStack only).
+# TAFK_GATE_REAL=1 adds one real run of two small test files in the OrbStack machine (a Mac with OrbStack only), and a
+# real run stopped by a TERM; TAFK_GATE_REAL_MACHINE names the machine (default the leg's own default).
 set -uo pipefail
 # the caller's gate knobs never reach a leg run here (a gate started with TAFK_GATE_MACHINE pinned runs this file in its Mac leg, #828);
 # TAFK_GATE_REAL stays, it turns on the real run at the end
@@ -72,13 +73,16 @@ LOGDIR="$T/logs-first"
 check "pass: exit 0" '[ "$RC" -eq 0 ]'
 check "pass: last line PASS with the full sha" pass_line
 check "pass: machine created isolated, network too, as ubuntu 26.04, user tafk" 'has "orb create --isolated --isolate-network -u tafk ubuntu:26.04 tafk-gate-ubuntu2604"'
-check "pass: provisioned as root with the CI node and bun, and Playwright's chromium" 'has "provision m=tafk-gate-ubuntu2604 bash -s -- 24.22.3 1.4.5 1.65.2"'
+check "pass: provisioned as root with the CI node and bun, and Playwright's chromium" 'grep -q "^provision m=tafk-gate-ubuntu2604 cg=run-[^ ]* bash -s -- 24.22.3 1.4.5 1.65.2" <<< "$CALLS"'
 check "pass: the bundle holds the commit and the tag" 'has "refs/heads/gate,refs/tags/v0.0.1"'
-check "pass: inner run under env -i in its own session, with 26 parts at -j 4, two at a time" 'has "inner m=tafk-gate-ubuntu2604 envi=True setsid=True args=$SHA 26 4 2 6600"'
+check "pass: inner run under env -i, in the session enter makes and no second one, with 26 parts at -j 4, two at a time" 'has "inner m=tafk-gate-ubuntu2604 cgroup=True envi=True setsid=False args=$SHA 26 4 2 6600"'
 check "pass: logs fetched into LOGDIR/out" '[ "$(cat "$LOGDIR/out/rc")" = 0 ] && [ -s "$LOGDIR/leg.log" ]'
 check "pass: leg.log ends with the same GATE-LEG line" '[ -n "$LAST" ] && [ "$(tail -n 1 "$LOGDIR/leg.log")" = "$LAST" ]'
 check "pass: the log says the leg is not the amd64 confirmation" 'grep -q "GitHub Actions on the tag stays the amd64 confirmation" "$LOGDIR/leg.log"'
 check "pass: run dir removed inside the machine" 'has "stop m=tafk-gate-ubuntu2604" && [ -z "$(ls "$FAKE_ORB_DIR/home/tafk-gate" 2>/dev/null)" ]'
+check "pass: provisioning, the suite and the stop all name the one cgroup the leg opened" \
+  'cg=$(sed -n "s/^open m=tafk-gate-ubuntu2604 cg=//p" <<< "$CALLS"); [ -n "$cg" ] && has "provision m=tafk-gate-ubuntu2604 cg=$cg " && has "enter m=tafk-gate-ubuntu2604 cg=$cg setpriv --reuid tafk" && has "stop m=tafk-gate-ubuntu2604 cg=$cg dir=$FAKE_ORB_DIR/home/tafk-gate/$cg"'
+check "pass: nothing said about a fallback or a busy machine" '! grep -qE "WARNING|STILL BUSY" "$LOGDIR/leg.log"'
 check "pass: the source repo got no new ref" '[ "$(git -C "$REPO" for-each-ref | wc -l | tr -d " ")" = 2 ]'
 
 # 1b. issue #675: fleet release-gate's machine pool lock (FLEET_TEST_LOCK_ANY) names the machine; TAFK_GATE_MACHINE wins
@@ -180,13 +184,34 @@ LAST=$(grep -v '^$' "$T/term2.out" | tail -n 1); CALLS=$(cat "$FAKE_ORB_DIR/call
 check "TERM mid-suite: FAIL, the run's session stopped and its dir removed" \
   '[ "$RC" -ne 0 ] && fail_line "$SHA" && has "stop m=tafk-gate-ubuntu2604" && [ -z "$(ls "$FAKE_ORB_DIR/home/tafk-gate" 2>/dev/null)" ]'
 
+# 12b. issue #874: the signal comes again while the cleanup is still talking to a slow machine (a TERM to the group a gate
+# runs in reaches the gate twice, so the leg's group gets two). orb dies on it even under `trap ''`, so the cleanup
+# must run outside the leg's process group. Once per signal the gate passes on.
+for sig in TERM INT HUP; do
+  FAKE_ORB_DIR="$T/box-again-$sig"; export FAKE_ORB_DIR; mkdir -p "$FAKE_ORB_DIR/home"
+  set -m
+  PATH="$T/fakebin:$CLEAN" TAFK_GATE_REPO="$REPO" FAKE_INNER_SLEEP=30 FAKE_STOP_SLEEP=2 \
+    bash "$LEG" "$SHA" "$T/logs-again-$sig" > "$T/again-$sig.out" 2>&1 &
+  pid=$!
+  set +m
+  for _ in $(seq 1 300); do grep -q "^inner " "$FAKE_ORB_DIR/calls.log" 2>/dev/null && break; sleep 0.1; done
+  kill "-$sig" -- "-$pid"
+  for _ in $(seq 1 300); do grep -q "^stopping " "$FAKE_ORB_DIR/calls.log" 2>/dev/null && break; sleep 0.1; done
+  kill "-$sig" -- "-$pid" 2>/dev/null; wait "$pid"; RC=$?
+  LAST=$(grep -v '^$' "$T/again-$sig.out" | tail -n 1); CALLS=$(cat "$FAKE_ORB_DIR/calls.log")
+  check "$sig twice, slow machine: the first cleanup client outlives the second signal, no retry" \
+    '[ "$(grep -c "^stopping " <<< "$CALLS")" = 1 ]'
+  check "$sig twice, slow machine: FAIL, and the run is stopped and removed before the leg ends" \
+    '[ "$RC" -ne 0 ] && fail_line "$SHA" && has "stop m=tafk-gate-ubuntu2604" && [ -z "$(ls "$FAKE_ORB_DIR/home/tafk-gate" 2>/dev/null)" ]'
+done
+
 # 13. a failure after the upload stops and removes the run as well
 run_leg FAKE_NO_OUTSHA=1 -- "$SHA" "$T/logs-nosha2"
 check "failed run: stopped and removed inside the machine" \
   'has "stop m=tafk-gate-ubuntu2604" && [ -z "$(ls "$FAKE_ORB_DIR/home/tafk-gate" 2>/dev/null)" ]'
 run_leg FAKE_NO_OUTSHA=1 TAFK_GATE_KEEP_RUN=1 -- "$SHA" "$T/logs-keep"
-check "TAFK_GATE_KEEP_RUN=1: the failed run dir stays" \
-  '[ "$RC" -eq 1 ] && ! has "stop m=" && [ -n "$(ls "$FAKE_ORB_DIR/home/tafk-gate" 2>/dev/null)" ]'
+check "TAFK_GATE_KEEP_RUN=1: the failed run dir stays, its processes still end" \
+  '[ "$RC" -eq 1 ] && grep -q "^stop m=.* dir=$" <<< "$CALLS" && [ -n "$(ls "$FAKE_ORB_DIR/home/tafk-gate" 2>/dev/null)" ]'
 SAME_BOX=1 run_leg -- "$SHA" "$T/logs-after-keep"
 check "next leg: removes the leftover run dir and passes" '[ "$RC" -eq 0 ] && has "leftover removed run-" && pass_line'
 
@@ -201,15 +226,93 @@ check "open network: FAIL, says orb delete, no create, no provision" \
 run_leg FAKE_BUSY=1 -- "$SHA" "$T/logs-busy"
 check "busy machine: FAIL before the upload" '[ "$RC" -eq 1 ] && fail_line "$SHA" && grep -q "another run is live" "$T/logs-busy/leg.log" && ! has "upload "'
 SAME_BOX=1 run_leg FAKE_BUSY=1 TAFK_GATE_REAP=1 -- "$SHA" "$T/logs-reap"
-check "busy machine, TAFK_GATE_REAP=1: stops it, then PASS" '[ "$RC" -eq 0 ] && pass_line && has "lock m=tafk-gate-ubuntu2604 reap -> REAPED"'
+check "busy machine, TAFK_GATE_REAP=1: stops it, then PASS" '[ "$RC" -eq 0 ] && pass_line && has "reap m=tafk-gate-ubuntu2604 base=$FAKE_ORB_DIR/home/tafk-gate"'
+
+# 15b. #874: a run whose processes closed the lock's fd (Python children do) is still live, by its cgroup
+run_leg FAKE_LIVE=1 -- "$SHA" "$T/logs-live"
+check "live cgroup, free flock: FAIL before the upload, its run dir left alone" \
+  '[ "$RC" -eq 1 ] && fail_line "$SHA" && grep -q "another run is live.*run-y" "$T/logs-live/leg.log" && ! has "upload " && ! has "lock m="'
+SAME_BOX=1 run_leg FAKE_LIVE=1 TAFK_GATE_REAP=1 -- "$SHA" "$T/logs-live-reap"
+check "live cgroup, TAFK_GATE_REAP=1: stops it, then PASS" '[ "$RC" -eq 0 ] && pass_line && has "reap m="'
+
+# 16. #874: no writable cgroup v2 in the machine: the leg says so, runs anyway, and still stops the run
+run_leg FAKE_NO_CGROUP=1 -- "$SHA" "$T/logs-nocg"
+check "no cgroup: says it falls back to the session kill, PASS, still stopped" \
+  '[ "$RC" -eq 0 ] && pass_line && grep -q "WARNING: machine tafk-gate-ubuntu2604 has no writable cgroup v2" "$T/logs-nocg/leg.log" && has "stop m="'
+
+# 17. #874: a cleanup that cannot finish FAILs the leg and names the machine as still busy
+run_leg FAKE_STOP_RC=1 -- "$SHA" "$T/logs-stuck"
+check "stuck cleanup: FAIL even with a green suite, names the busy machine" \
+  '[ "$RC" -eq 1 ] && fail_line "$SHA" && grep -q "^leg: STILL BUSY: machine tafk-gate-ubuntu2604 may still run run-" <<< "$OUT"'
+
+# 17b. #874: the same for a run stopped by a signal: the line must reach the leg's own output, which the gate reads
+FAKE_ORB_DIR="$T/box-stuck-term"; export FAKE_ORB_DIR; mkdir -p "$FAKE_ORB_DIR/home"
+set -m
+PATH="$T/fakebin:$CLEAN" TAFK_GATE_REPO="$REPO" FAKE_INNER_SLEEP=30 FAKE_STOP_RC=1 bash "$LEG" "$SHA" "$T/logs-stuck-term" > "$T/stuck.out" 2>&1 &
+pid=$!
+set +m
+for _ in $(seq 1 600); do grep -q '^inner ' "$FAKE_ORB_DIR/calls.log" 2>/dev/null && break; sleep 0.1; done
+kill -TERM -- "-$pid"; wait "$pid"; RC=$?
+OUT=$(cat "$T/stuck.out"); LAST=$(grep -v '^$' "$T/stuck.out" | tail -n 1); CALLS=$(cat "$FAKE_ORB_DIR/calls.log")
+check "stuck cleanup after a TERM: FAIL line last, names the busy machine" \
+  '[ "$RC" -eq 1 ] && fail_line "$SHA" && grep -q "^leg: STILL BUSY: machine tafk-gate-ubuntu2604" <<< "$OUT"'
+
+# 18. #874: the guest helper itself, in the session fallback, which needs no root (Linux only: it runs in the machine,
+# and macOS has no setsid command). The cgroup way needs root: the opt-in real run below covers it.
+if [ "$(uname -s)" = Linux ]; then
+  G="$HERE/release_gate_linux_guest.sh"
+  export TAFK_GUEST_CG="$T/no-cgroup" TAFK_GUEST_RUN="$T/guest-run"
+  mkdir -p "$TAFK_GUEST_RUN" "$T/gbase/run-g1"
+  up() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+  check "guest, no cgroup: open says SESSION" '[ "$(bash "$G" open run-g1)" = SESSION ]'
+  # in the run's session: its leader, a child, and a child of that which left the session and ignores TERM. The leader
+  # dies first, as it does when the orb client is killed. And a bystander the leg did not start.
+  setsid -f bash -c 'echo $$ > "$0"; exec sleep 300' "$T/g.other"
+  bash "$G" enter run-g1 bash -c 'echo $$ > "$0.lead"
+    bash -c '"'"'echo $$ > "$0.in"; setsid bash -c "trap : TERM; echo \$\$ > $0.out; while :; do sleep 1; done" & wait'"'"' "$0" & wait' "$T/g" &
+  disown
+  for _ in $(seq 1 100); do [ -s "$T/g.in" ] && [ -s "$T/g.out" ] && [ -s "$T/g.other" ] && break; sleep 0.1; done
+  check "guest, no cgroup: both children run, and live names the run" 'up "$T/g.in" && up "$T/g.out" && [ "$(bash "$G" live "$T/gbase")" = run-g1 ]'
+  kill -KILL "$(cat "$T/g.lead")"
+  check "guest, no cgroup: stop ends both and says STOPPED" '[ "$(bash "$G" stop run-g1 "$T/gbase/run-g1")" = STOPPED ] && ! up "$T/g.in" && ! up "$T/g.out"'
+  check "guest: what the leg did not start still runs" 'up "$T/g.other"'
+  check "guest: the run dir is gone, and nothing can enter a stopped run" '[ ! -e "$T/gbase/run-g1" ] && ! bash "$G" enter run-g1 true 2>/dev/null'
+  kill "$(cat "$T/g.other")"
+  unset TAFK_GUEST_CG TAFK_GUEST_RUN
+else
+  echo "SKIP the guest helper's own processes: Linux only"
+fi
 
 # opt-in: one real run in the OrbStack machine, two small files
 if [ "${TAFK_GATE_REAL:-}" = 1 ]; then
   real=$(git -C "$HERE/.." rev-parse HEAD)
-  OUT=$(TAFK_GATE_TESTS="test_ci_parts.py test_auth_idp_front.py" TAFK_GATE_JOBS=2 bash "$LEG" "$real" "$T/logs-real" 2>&1); RC=$?
+  OUT=$(TAFK_GATE_TESTS="test_ci_parts.py test_auth_idp_front.py" TAFK_GATE_JOBS=2 TAFK_GATE_MACHINE="${TAFK_GATE_REAL_MACHINE:-}" bash "$LEG" "$real" "$T/logs-real" 2>&1); RC=$?
   LAST=$(printf '%s\n' "$OUT" | tail -n 1)
   check "real: PASS in the machine" '[ "$RC" -eq 0 ] && [[ "$LAST" =~ ^GATE-LEG\ linux\ PASS\ $real\ [0-9]+s$ ]]'
   check "real: CI tool versions" 'grep -q "^Python 3.14.4" "$T/logs-real/out/tools.txt" && grep -q "^tmux 3.6" "$T/logs-real/out/tools.txt" && grep -q "^v24.22.3" "$T/logs-real/out/tools.txt" && grep -q "^gh version" "$T/logs-real/out/tools.txt" && grep -qE "Chromium|Chrome for Testing" "$T/logs-real/out/tools.txt"'
+  # #874: a TERM, then another during the cleanup: nothing of the run is left in the machine, a process with its own
+  # session and a cleared environment included, and a process the leg did not start still runs
+  RM=${TAFK_GATE_REAL_MACHINE:-tafk-gate-ubuntu2604}
+  in_vm() { orb -m "$RM" bash -c "$1; sleep 0.5" < /dev/null; }
+  git clone -q --shared "$HERE/.." "$T/linger"
+  cat > "$T/linger/test/test_linger.py" <<'EOF2'
+import subprocess, time
+subprocess.Popen(["sleep", "98741"])
+subprocess.Popen(["env", "-i", "/usr/bin/sleep", "98742"], start_new_session=True, cwd="/")
+subprocess.run(["setsid", "-f", "sh", "-c", "trap '' TERM; while :; do sleep 98743; done"])
+time.sleep(600)
+EOF2
+  git -C "$T/linger" add test/test_linger.py
+  git -C "$T/linger" -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@example.invalid commit -q -m linger
+  in_vm 'setsid -f sh -c "echo \$\$ > /tmp/tafk-bystander.pid; exec sleep 98749" > /dev/null 2>&1'
+  set -m
+  TAFK_GATE_MACHINE="$RM" TAFK_GATE_REPO="$T/linger" TAFK_GATE_TESTS=test_linger.py bash "$LEG" "$(git -C "$T/linger" rev-parse HEAD)" "$T/logs-real-term" > "$T/real-term.out" 2>&1 &
+  pid=$!
+  set +m
+  up=; for _ in $(seq 1 300); do in_vm 'ps -C sleep -o args=' 2>/dev/null | grep -q 98743 && { up=1; break; }; kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  kill -TERM -- "-$pid"; sleep 0.1; kill -TERM -- "-$pid" 2>/dev/null; wait "$pid"
+  OUT=$(in_vm 'ps -C sleep -o args=; ls -d /sys/fs/cgroup/tafk-gate-* "$HOME"/tafk-gate/run-* 2>/dev/null; kill "$(cat /tmp/tafk-bystander.pid)"; rm -f /tmp/tafk-bystander.pid')
+  check "real TERM: only the process the leg did not start is left" '[ -n "$up" ] && [ "$(grep -c "sleep 98749" <<< "$OUT")" = 1 ] && ! grep -qE "9874[123]|tafk-gate" <<< "$OUT"'
 else
   echo "SKIP real run in the OrbStack machine: set TAFK_GATE_REAL=1"
 fi

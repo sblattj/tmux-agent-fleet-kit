@@ -116,17 +116,9 @@ ALLOW = [
     {"file": "test_show.sh", "rule": "tmux-default", "needle": "tmux set-option allow-passthrough on",
      "reason": "text, not a call: a line of the fake chafa the test writes (run only under the test's pane shim, "
                "which drops it) and the log lines and dry-run output it greps for"},
-    {"file": "release_gate_linux_leg.sh", "rule": "pkill", "needle": 'then pkill -TERM -s "$s" 2>/dev/null; fi',
-     "reason": "#646 Linux leg stop_run: the text is the script orb -m runs inside the isolated OrbStack machine "
-               "(--isolated --isolate-network, no route to the Mac), by the session id the run's own setsid wrote"},
-    {"file": "release_gate_linux_leg.sh", "rule": "pkill", "needle": 'pkill -KILL -s "$1" 2>/dev/null; rm -rf',
-     "reason": "#646 Linux leg stop_run's delayed KILL: the same in-machine script and the same run session id"},
-    {"file": "release_gate_linux_leg.sh", "rule": "pkill", "needle": 'pkill -KILL -s "$(cat "$f")"',
-     "reason": "#646 Linux leg reap (TAFK_GATE_REAP=1): inside the isolated machine, the session ids of the gate's "
-               "own run dirs under its ~/tafk-gate"},
-    {"file": "stubs/orb-gate-fake.py", "rule": "pkill", "needle": "- the stop (`pkill -TERM -s`): removes home/RUNREL.",
-     "reason": "text, not a call: the fake orb's docstring naming the stop step it matches in the leg's script; the "
-               "fake removes a dir and runs no pkill"},
+    {"file": "release_gate_linux_guest.sh", "rule": "pkill", "needle": 'pkill -KILL -s "$(cat "$f")"',
+     "reason": "#646 #874 Linux leg reap (TAFK_GATE_REAP=1): orb runs this script inside the isolated OrbStack machine "
+               "(--isolated --isolate-network, no route to the Mac), by the session ids of the gate's own run dirs"},
 ]
 
 

@@ -23,6 +23,7 @@ esac
 
 if [ ! -e "$MARK" ]; then
   export DEBIAN_FRONTEND=noninteractive
+  dpkg --configure -a  # a leg stopped in the middle of an install leaves packages half set up (#874)
   apt-get -o Acquire::Retries=3 update -q
   apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends curl ca-certificates gpg python3
   # git: the runner image takes it from the git-core PPA (CI printed a newer git than the Ubuntu archive has). Add it

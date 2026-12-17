@@ -18,7 +18,8 @@ OUT="$RUN/out"
 mkdir -p "$OUT"
 cd "$RUN" || exit 1
 export CI=true
-# the leg starts this under setsid, so the whole run is one session the leg can stop; the lock says a run is live
+# the leg runs this in a cgroup it can end (test/release_gate_linux_guest.sh, #874); the sid lets an older kit's
+# TAFK_GATE_REAP=1 stop it, and the lock says a run is live
 ps -o sid= -p "$$" | tr -d " " > "$RUN/sid"
 exec 9> "$HOME/tafk-gate/lock"
 flock -n 9 || { echo "inner: another run holds $HOME/tafk-gate/lock"; echo 1 > "$OUT/rc"; exit 1; }
