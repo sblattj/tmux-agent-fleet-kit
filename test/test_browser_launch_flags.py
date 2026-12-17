@@ -18,6 +18,9 @@ SKIP_EXT = {".md", ".txt", ".json", ".jsonl", ".html", ".css", ".svg", ".png"}
 LAUNCH_ARG = re.compile(r"[\"'`](?:--user-data-dir|--remote-debugging-port)")
 MOCK = "--use-mock-keychain"
 WINDOW = 8
+# A launch of the person's own lasting browser profile, not a throwaway one: with the mock keychain the browser could
+# not read the passwords and cookies it saved under its real keychain key. {file: text the launch line must hold}
+OWN_PROFILE = {"bin/fleet-cdp-browser": "$HOME/.local/share/fleet-cdp-browser/chrome"}
 
 
 def launch_sites_missing_mock(root=ROOT):
@@ -36,6 +39,9 @@ def launch_sites_missing_mock(root=ROOT):
                 continue
             for i, line in enumerate(lines):
                 if LAUNCH_ARG.search(line):
+                    own = OWN_PROFILE.get(os.path.relpath(path, root))
+                    if own and own in line:
+                        continue
                     window = "\n".join(lines[max(0, i - WINDOW):i + WINDOW + 1])
                     if MOCK not in window:
                         out.append("%s:%d" % (os.path.relpath(path, root), i + 1))
@@ -58,6 +64,15 @@ class BrowserLaunchFlagsTest(unittest.TestCase):
         with open(os.path.join(d, "notes.md"), "w") as f:
             f.write('run it with "--user-data-dir=/tmp/x"\n')
         self.assertEqual(launch_sites_missing_mock(d), ["launch.py:1"])
+
+    def test_the_own_profile_exception_covers_only_that_launch(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(d, "bin"))
+        with open(os.path.join(d, "bin", "fleet-cdp-browser"), "w") as f:
+            f.write('extra=("--user-data-dir=$HOME/.local/share/fleet-cdp-browser/chrome")\n'
+                    'extra=("--user-data-dir=$tmp/profile")\n')
+        self.assertEqual(launch_sites_missing_mock(d), ["bin/fleet-cdp-browser:2"])
 
 
 if __name__ == "__main__":
