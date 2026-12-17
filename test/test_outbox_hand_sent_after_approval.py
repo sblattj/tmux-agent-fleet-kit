@@ -131,7 +131,7 @@ class HandSentAfterApproval(LivingBase):
         calls = self.calls()
         self.assertEqual({c["argv"][1] for c in calls}, {"19:hand4@thread.v2"})  # the draft never approved: not looked at
         self.assertEqual(calls[-1]["argv"][3], since)
-        self.assertEqual(calls[-1]["body"], "Report is done.\n")
+        self.assertEqual(calls[-1]["body"], "Report is done.")
         self.assertNotIn("Report is done", (self.odir / "log.jsonl").read_text())
         self.no_second_send("hand-4")
 

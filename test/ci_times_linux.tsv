@@ -553,3 +553,4 @@ test_outbox_cards.py	172.3
 test_account_dialog_child_adopt.py	0.4
 test_launch_cred_strip.sh	18.0
 test_reopen_cred_strip.sh	60.0
+test_outbox_trailing_newline.py	4.0

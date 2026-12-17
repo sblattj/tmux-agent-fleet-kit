@@ -88,7 +88,7 @@ class DetectSentViaArrived(LivingBase):
         self.assertEqual(self.questions(), [])
         call = self.calls("arrived")[-1]
         self.assertEqual(call["argv"][1], "19:u1@thread.v2")
-        self.assertEqual(call["body"], "Report is done.\n")
+        self.assertEqual(call["body"], "Report is done.")
         self.assertNotIn("Report is done", (self.odir / "log.jsonl").read_text())
         self.assertIn(this, json.dumps([r for r in map(json.loads, (self.odir / "log.jsonl").read_text().splitlines())
                                         if r.get("event") == "sent"]))
@@ -263,7 +263,7 @@ class DetectSentViaArrived(LivingBase):
         self.tick(int(time.time()) + 600)
         row = self.row("c1")
         self.assertEqual((row["state"], row["sentBy"], row["messageId"]), ("sent", "sync", "1765400000201"))
-        self.assertEqual(self.calls("arrived")[-1]["body"], "Can you look at it?\n")
+        self.assertEqual(self.calls("arrived")[-1]["body"], "Can you look at it?")
         self.assertEqual((self.sent(), self.questions()), ([], []))
 
     def test_a_draft_that_was_never_copied_or_sent_is_not_looked_at(self):

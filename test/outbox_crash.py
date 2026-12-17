@@ -107,7 +107,7 @@ def scenario(root, fleet, fleet_as, adapter, when):
             ps = subprocess.check_output(["/bin/ps", "-o", "command=", "-p", str(pid)], text=True)
             assert "fleet_outbox.py send " + mid in ps, (pid, ps)
             body = list((state / "outbox").glob("send-*/body"))
-            assert len(body) == 1 and body[0].read_bytes() == message.read_bytes()
+            assert len(body) == 1 and body[0].read_bytes() == message.read_bytes().rstrip()
             # ll has its own timeout and succeeds while the adapter boundary is blocked.
             row, = json.loads(command([*cli, "ll", "--json"]))
             assert row["id"] == mid and row["state"] == "delivery-unclear"

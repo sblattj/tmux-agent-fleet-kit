@@ -15,7 +15,7 @@ out=$(ob add m1 --chat alex --topic rollout --text-file "$T/m1.txt" --from LANE1
 eq "add m1 exits 0" 0 "$rc"
 t "add m1 says drafted" has "$out" "OK m1 drafted (chat alex"
 eq "m1 state is drafted" drafted "$(state m1)"
-eq "m1 ledger sha is the sha256 of its text" "$(shasum -a 256 "$T/m1.txt" | cut -d' ' -f1)" "$(jq -r .m1.sha "$L")"
+eq "m1 ledger sha is the sha256 of its text" "$(printf '%s' "$(cat "$T/m1.txt")" | shasum -a 256 | cut -d' ' -f1)" "$(jq -r .m1.sha "$L")"
 eq "m1 body file is mode 600" 600 "$(stat -c %a "$FLEET_STATE"/outbox/bodies/m1.md 2>/dev/null || stat -f %Lp "$FLEET_STATE"/outbox/bodies/m1.md)"
 eq "outbox state dir is mode 700" 700 "$(stat -c %a "$FLEET_STATE/outbox" 2>/dev/null || stat -f %Lp "$FLEET_STATE/outbox")"
 
@@ -70,7 +70,7 @@ first_number=$number
 old_version=$version
 t "DECIDE card masks only eight credential values and preserves every other field" jq -e \
   '.app=="teams" and .destination=="5551234" and .attachments==["note.txt"] and .maskedCount==8
-   and .text=="First line.\nPassword: [masked password, 15 characters] please store it\nYour security code is [masked code, 6 characters]\nWifi password [masked password, 8 characters] use this tonight\npasscode: [masked passcode, 4 characters]\nYour code [masked code, 4 characters]\ntoken: [masked token, 16 characters]\napi key: [masked api key, 17 characters]\nPassword:\n\n    [masked password, 8 characters]\nThe code is garbage and so is your team.\nBudget is 1500000 dollars. Call 5551234.\nLast line.\n"' <<<"$card"
+   and .text=="First line.\nPassword: [masked password, 15 characters] please store it\nYour security code is [masked code, 6 characters]\nWifi password [masked password, 8 characters] use this tonight\npasscode: [masked passcode, 4 characters]\nYour code [masked code, 4 characters]\ntoken: [masked token, 16 characters]\napi key: [masked api key, 17 characters]\nPassword:\n\n    [masked password, 8 characters]\nThe code is garbage and so is your team.\nBudget is 1500000 dollars. Call 5551234.\nLast line."' <<<"$card"
 preview m1
 eq "an unchanged card keeps its send number" "$first_number" "$number"
 eq "an unchanged card keeps its version" "$old_version" "$version"
@@ -114,7 +114,7 @@ eq "the adapter message ID was stored" mid-42 "$(jq -r .m1.messageId "$L")"
 t "the receipt carried the approved version, app, destination and attachment hash" jq -se --arg v "$version" \
   --arg h "$(shasum -a 256 "$T/note.txt" | cut -d' ' -f1)" \
   '.[0] | .version==$v and .app=="messages" and .destination=="chat-b" and .attachments==[{name:"note.txt",hash:$h}]' "$T/sent.log"
-t "the adapter received exactly the approved unmasked text" cmp "$T/m1c.txt" "$T/snapshot-body"
+t "the adapter received exactly the approved unmasked text" cmp <(printf '%s' "$(cat "$T/m1c.txt")") "$T/snapshot-body"
 t "the adapter received exactly the approved attachment bytes" cmp "$T/note.txt" "$T/snapshot-attachment"
 refused "a restarted OUTBOX call cannot replay the send" send m1
 eq "the adapter still ran once after restart" 1 "$(invocations)"

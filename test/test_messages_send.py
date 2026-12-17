@@ -307,7 +307,7 @@ class Messages(Scratch):
             self.mode(blob=blob)
             mid = "m%d" % blob
             out = self.go(mid, text=TRICKY)
-            self.assertEqual(self.presses()[-1], [TRICKY, PERSON])
+            self.assertEqual(self.presses()[-1], [TRICKY.rstrip(), PERSON])  # never a final blank line (#870)
             self.assertEqual(self.state_of(mid), "sent")
             self.assertNotIn("555555", out)
         log = self.fleet("log", "--json")
@@ -780,6 +780,7 @@ class Messages(Scratch):
             self.assertEqual(run(True, fds=mine)[0], 4)  # the same snapshot never presses twice
             (snap / "started").unlink()
             (snap / "chat").unlink()
+            (snap / "message").unlink()  # the trimmed text the sender pressed (#870)
             (self.root / "hold").touch()
             (self.root / "pressed").unlink()
             with ThreadPoolExecutor() as pool:

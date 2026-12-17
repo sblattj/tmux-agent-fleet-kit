@@ -8,7 +8,8 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
   fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
                                     [--app APP] [--thread ID] [--attachment FILE ... | --clear-attachments]
                                     [--mention NAME ... | --clear-mentions]
-        record a draft (state drafted). With text, the body is kept locally (mode 600) and only its sha256 goes in
+        record a draft (state drafted). Trailing whitespace and newlines are stripped from the text, inner ones kept
+        (#870); --sha may name the file as written or the stripped text. The body is kept locally (mode 600) and only its sha256 goes in
         the ledger and log. Guard: a chat that already holds another open draft (drafted, verified or staged) is
         refused with an ASK line, exit 3, instead of overwriting it: --join OLD drops OLD into ID, --separate keeps
         both. Drafts with the same --app and the same exact --thread stay separate (NOTE line); --join OLD merges ID
@@ -547,6 +548,12 @@ def read_text(path):
         raise Fail("cannot read %s: %s" % (path, e.strerror))
 
 
+def message_text(text):
+    """The text a message sends: no trailing whitespace or newlines, inner ones kept. A file written with printf "%s\\n"
+    ends in a newline, and a message must never end in a blank line (#870)."""
+    return text.rstrip()
+
+
 def set_state(m, st):
     m["state"] = st
     m["updatedAt"] = iso()
@@ -1037,11 +1044,16 @@ def whosaid_listed_ids():
 
 def cmd_add(a):
     check_id(a.id)
-    text = None
+    text = raw_sha = None
     if a.text_file:
         text = read_text(a.text_file)
+        raw_sha = hashlib.sha256(text.encode()).hexdigest()
+        text = message_text(text)
+        if not text:  # only whitespace: never store an empty body that verifies OK (#870)
+            raise Fail("the text is empty (only whitespace in %s); write the message first" % a.text_file)
     sha = hashlib.sha256(text.encode()).hexdigest() if text is not None else (a.sha or None)
-    if a.sha and text is not None and a.sha != sha:
+    # a --sha of the file as written (with its final newline) still names this text (#870)
+    if a.sha and text is not None and a.sha not in (sha, raw_sha):
         raise Fail("--sha does not match the text's sha256")
     metadata = {}
     if a.app is not None:

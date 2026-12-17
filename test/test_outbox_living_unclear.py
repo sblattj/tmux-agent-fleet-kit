@@ -388,7 +388,7 @@ class Living(LivingBase):
         self.tick()
         self.assertEqual([self.row(x)["state"] for x in ("d1", "d2", "pending")], ["sent", "verified", "drafted"])
         # what waited beside the text that went out is still there
-        self.assertEqual([p["text"] for p in self.parts("pending")["parts"]], ["The report is done.\n", "another text"])
+        self.assertEqual([p["text"] for p in self.parts("pending")["parts"]], ["The report is done.", "another text"])
         self.assertIn("already went out", self.fleet("merge", "pending"))
         self.assertEqual(self.sent(), [])
 
@@ -491,7 +491,7 @@ class Living(LivingBase):
         self.fleet("verify", "d1")
         self.approve("d1")
         out = self.fleet("copy", "d1")
-        self.assertEqual((self.root / "clipboard").read_text(), "Hi **there**\n")
+        self.assertEqual((self.root / "clipboard").read_text(), "Hi **there**")
         self.assertIn("attach by hand: plan.txt", out)
         self.assertIn("draft changed", self.send("d1", rc=1))  # the human may have pasted it already
         self.assertEqual(self.sent(), [])
@@ -634,7 +634,7 @@ class Living(LivingBase):
         for want in ('<a href="https://example.invalid/a?b=1&amp;c=2">#4</a>', "<b>now</b>", "<code>a&lt;b</code>",
                      "<ul><li>one</li><li>two</li></ul>"):
             self.assertIn(want, page)
-        self.assertEqual((self.root / "plain").read_text(), text)
+        self.assertEqual((self.root / "plain").read_text(), text.rstrip())
 
 
 if __name__ == "__main__":

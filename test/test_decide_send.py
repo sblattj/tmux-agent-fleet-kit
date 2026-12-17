@@ -246,7 +246,7 @@ class SendNumber(Base):
         self.assertEqual(self.sent(), [])  # approving sends nothing
         self.send()
         self.assertEqual([(s["to"], s["version"], s["body"]) for s in self.sent()],
-                         [("chat-d1", version, "Lunch at noon?\n\n**Bring** a chair.\n")])
+                         [("chat-d1", version, "Lunch at noon?\n\n**Bring** a chair.")])
         self.assertEqual(self.state_of(), "sent")
         self.send(rc=1)
         self.approve(version, "send %d" % number, rc=None)
@@ -287,7 +287,7 @@ class SendNumber(Base):
         self.assertEqual(self.approvals(), [])
         self.type_send(new, new_version)
         self.send()
-        self.assertEqual([s["body"] for s in self.sent()], ["Lunch at one?\n"])
+        self.assertEqual([s["body"] for s in self.sent()], ["Lunch at one?"])
 
     def test_edited_between_the_card_and_send(self):
         self.draft()

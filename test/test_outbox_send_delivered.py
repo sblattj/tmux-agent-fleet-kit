@@ -110,7 +110,7 @@ class Delivered(LivingBase):
         self.assertEqual(argv[argv.index("--thread") + 1], "t-1")
         self.assertEqual(argv[argv.index("--since") + 1], m["delivery"]["since"])
         self.assertEqual(argv[argv.index("--mid") + 1], MID)
-        self.assertEqual(call["body"], "The report for d-ok is done.\n")
+        self.assertEqual(call["body"], "The report for d-ok is done.")
         self.assertEqual(self.calls("d-ok"), [])
         self.assertEqual(self.events("d-ok"), ["delivery-verified"])
         self.assertIn("sent-verified", json.loads(self.fleet("ll", "--all", "--json"))[0]["flags"])

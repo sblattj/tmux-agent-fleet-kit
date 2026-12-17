@@ -594,7 +594,7 @@ class FleetTests(unittest.TestCase):
                 thread = "19:%032x@thread.v2" % (index + 0xabc)
                 self.draft(draft, "Fixture Chat " + draft, "--thread", thread)
                 card = self.approve(draft, "--decision", "fixture-decision")
-                digest = hashlib.sha256(b"Preview a fixture.\n").hexdigest()
+                digest = hashlib.sha256(b"Preview a fixture.").hexdigest()
                 receipt = {
                     "id": draft, "chat": "Fixture Chat " + draft, "thread_id": thread, "hash": digest,
                     "target": "fake-target", "title": "Chat | Fixture Chat | Microsoft Teams",
@@ -623,7 +623,7 @@ class FleetTests(unittest.TestCase):
                 thread = "19:%032x@thread.v2" % (index + 0x5954)
                 self.draft(draft, "Fixture Chat " + draft, "--thread", thread)
                 card = self.approve(draft, "--decision", "fixture-decision")
-                digest = hashlib.sha256(b"Preview a fixture.\n").hexdigest()
+                digest = hashlib.sha256(b"Preview a fixture.").hexdigest()
                 (self.root / "receipt-output").write_text(json.dumps({
                     "id": draft, "chat": "Fixture Chat " + draft, "thread_id": thread, "hash": digest,
                     "target": "fake-target", "title": "Chat | Fixture Chat | Microsoft Teams",
@@ -727,7 +727,7 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(set((self.root / "modes").read_text().split()), {"posted"})
         call = json.loads((self.root / "posted-calls").read_text().splitlines()[-1])
         self.assertEqual(call[:6], ["posted-unclear", "--thread", thread, "--since", approved, "--body-file"])
-        self.assertEqual(Path(call[6]).read_text(), "Preview a fixture.\n")
+        self.assertEqual(Path(call[6]).read_text(), "Preview a fixture.")
         calls = len((self.root / "posted-calls").read_text().splitlines())
         self.run_fleet("sync")  # a sent draft isn't looked at again
         self.assertEqual(len((self.root / "posted-calls").read_text().splitlines()), calls)
@@ -774,7 +774,7 @@ class FleetTests(unittest.TestCase):
                 thread = "19:%032x@thread.v2" % (index + 0x5970)
                 self.draft(draft, "Fixture Chat " + draft, "--thread", thread)
                 card = self.approve(draft, "--decision", "fixture-decision")
-                digest = hashlib.sha256(b"Preview a fixture.\n").hexdigest()
+                digest = hashlib.sha256(b"Preview a fixture.").hexdigest()
                 receipt = {
                     "id": draft, "chat": "Fixture Chat " + draft, "thread_id": thread, "hash": digest,
                     "target": "fake-target", "title": "Chat | Fixture Chat | Microsoft Teams",
@@ -815,7 +815,7 @@ class FleetTests(unittest.TestCase):
 
         self.run_fleet("stage", "staged-ledger")
         staged = json.loads((self.root / "stage-copy.json").read_text())
-        digest = hashlib.sha256(b"Preview a fixture.\n").hexdigest()
+        digest = hashlib.sha256(b"Preview a fixture.").hexdigest()
         self.assertEqual(staged, {
             "id": "staged-ledger", "app": "teams", "destination": "Fixture Chat", "threadId": thread,
             "body_file": staged["body_file"], "bodyHash": digest, "attachments": [os.path.abspath(page)], "mentions": []})
@@ -1123,10 +1123,10 @@ class FleetTests(unittest.TestCase):
                 card = self.approve(draft)
                 self.run_fleet("send", draft, desk="outbox")
                 self.assertEqual(card["maskedCount"], 0, card["text"])
-                self.assertEqual(card["text"], body)
+                self.assertEqual(card["text"], text)
                 self.assertNotIn("maskNotice", card)
                 self.assertNotIn("fullTextCommand", card)
-                self.assertEqual((self.root / "last-body").read_bytes(), body.encode("utf-8"))
+                self.assertEqual((self.root / "last-body").read_bytes(), text.encode("utf-8"))
                 self.assertEqual(self.row(draft)["state"], "sent")
 
     def test_masked_card_names_the_exact_full_body_command_and_records_the_count(self):

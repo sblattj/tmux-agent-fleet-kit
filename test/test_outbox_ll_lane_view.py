@@ -105,7 +105,7 @@ class LaneView(unittest.TestCase):
         mine, other = rows[LONG_ID], rows[self.ids["other"]]
         self.assertTrue(mine["mine"])
         self.assertEqual(mine["line"], "mine first line of text")
-        self.assertEqual(mine["text"], "mine first line of text\nsecond line of mine\n")
+        self.assertEqual(mine["text"], "mine first line of text\nsecond line of mine")
         self.assertFalse(other["mine"])
         self.assertEqual((other["line"], other["text"]), ("", None))
         self.assertNotIn("other first line", json.dumps(rows))

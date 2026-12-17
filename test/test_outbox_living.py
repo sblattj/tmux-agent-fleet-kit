@@ -39,7 +39,7 @@ class Living(LivingBase):
         self.assertEqual((self.row("d1")["state"], self.row("d2")["state"]), ("drafted", "dropped"))
         shown = self.parts("d1")
         self.assertEqual([(p["id"], p["from"], p["text"]) for p in shown["parts"]],
-                         [("d1", "lane-a", one), ("d2", "lane-b", two)])
+                         [("d1", "lane-a", one.rstrip()), ("d2", "lane-b", two.rstrip())])
         plain = self.fleet("merge", "d1")
         self.assertTrue(one in plain and two in plain)
         self.assertIn("merge-pending", self.fleet("ll"))
@@ -52,12 +52,12 @@ class Living(LivingBase):
         self.assertEqual((m["state"], m["attachments"], "merge" in m), ("drafted", [str(a), str(b)], False))
         self.fleet("verify", "d1")
         card, _ = self.approve("d1")
-        self.assertEqual((card["id"], card["text"]), ("d1", "Both points.\n"))
+        self.assertEqual((card["id"], card["text"]), ("d1", "Both points."))
         self.send("d1")
-        self.assertEqual(self.sent(), [{"id": "d1", "text": "Both points.\n"}])
+        self.assertEqual(self.sent(), [{"id": "d1", "text": "Both points."}])
         # the single texts are still on disk
         kept = [p.read_text() for p in (self.odir / "parts").iterdir()]
-        self.assertTrue(one in kept and two in kept)
+        self.assertTrue(one.rstrip() in kept and two.rstrip() in kept)
 
     def test_other_places_stay_apart(self):
         self.add("d1", "one")
@@ -91,7 +91,7 @@ class Living(LivingBase):
         (self.root / "hold").unlink()
         out, _ = p.communicate(timeout=30)
         self.assertEqual(p.returncode, 0, out)
-        self.assertEqual(self.sent(), [{"id": "d1", "text": "The report is done.\n"}])
+        self.assertEqual(self.sent(), [{"id": "d1", "text": "The report is done."}])
         self.assertEqual((self.row("d1")["state"], self.row("d2")["state"]), ("sent", "drafted"))
         # control: d2 is waiting, so it does take one in
         self.assertIn("MERGE d3 into d2", self.add("d3", "later", "--join", "d2"))

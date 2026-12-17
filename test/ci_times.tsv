@@ -552,3 +552,4 @@ test_reground.py	5.0
 test_account_dialog_child_adopt.py	0.4
 test_launch_cred_strip.sh	10.5
 test_reopen_cred_strip.sh	75.0
+test_outbox_trailing_newline.py	6.0
