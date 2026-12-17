@@ -59,6 +59,21 @@ class Add(LivingBase):
         self.add("tn-4", FILE_TEXT, "--sha", sha(KEPT))
         self.assertIn("--sha does not match", self.add("tn-5", FILE_TEXT, "--sha", sha("other"), rc=1))
 
+    def test_a_text_of_only_whitespace_is_refused_and_nothing_is_stored(self):
+        path = self.root / "blank.txt"
+        for i, blank in enumerate([" \n\t\n\n", "\n", ""]):
+            path.write_bytes(blank.encode("utf-8"))
+            out = self.fleet("add", "tn-b%d" % i, "--chat", "Pat", "--app", "teams", "--thread", "t-1",
+                             "--text-file", str(path), rc=1)
+            self.assertIn("the text is empty", out, repr(blank))
+            self.assertIn("the text is empty", self.add("tn-s%d" % i, blank, rc=1), repr(blank))
+        ledger = self.odir / "ledger.json"
+        self.assertEqual([k for k in (json.loads(ledger.read_text()) if ledger.exists() else {}) if k.startswith("tn-")], [])
+        self.assertEqual(sorted(p.name for p in (self.odir / "bodies").glob("tn-*")) if (self.odir / "bodies").exists() else [], [])
+        # control: one visible character is a message
+        self.add("tn-ok", " x\n")
+        self.assertEqual((self.odir / "bodies" / "tn-ok.md").read_text(encoding="utf-8"), " x")
+
 
 class Card(LivingBase):
     def test_the_card_names_a_stored_trailing_newline(self):

@@ -1049,6 +1049,8 @@ def cmd_add(a):
         text = read_text(a.text_file)
         raw_sha = hashlib.sha256(text.encode()).hexdigest()
         text = message_text(text)
+        if not text:  # only whitespace: never store an empty body that verifies OK (#870)
+            raise Fail("the text is empty (only whitespace in %s); write the message first" % a.text_file)
     sha = hashlib.sha256(text.encode()).hexdigest() if text is not None else (a.sha or None)
     # a --sha of the file as written (with its final newline) still names this text (#870)
     if a.sha and text is not None and a.sha not in (sha, raw_sha):
