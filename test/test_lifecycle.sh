@@ -470,7 +470,10 @@ t "cleanup (7) control: a parked desk is never listed" hasnt "$dry" "STALE desko
 t "cleanup (7) control: a live lane is not listed" hasnt "$dry" "STALE live2"
 t "cleanup (7) dry run leaves the roster byte-identical" cmp -s "$T/roster.stale.before" "$FLEET_STATE/roster.json"
 t "cleanup (7) dry run created no archive" test ! -d "$FLEET_STATE/archive"
-"$LC" cleanup --apply >/dev/null 2>&1
+out7=$("$LC" cleanup --apply 2>&1); rc7=$?
+# issue #860: keep the apply's output and rc, so a failure names its cause instead of only its missing effects
+eq "cleanup (7) --apply exits 0" 0 "$rc7" || true
+if [ "$rc7" != 0 ] || jq -e '.stale1' "$FLEET_STATE/roster.json" >/dev/null 2>&1; then printf '%s\n' "$out7" | sed 's/^/  cleanup (7) --apply said: /'; fi
 eq "cleanup (7) --apply forgot the stale row" null "$(jq -r '.stale1 // "null"' "$FLEET_STATE/roster.json")"
 eq "cleanup (7) --apply kept every other row" "deskold fresh1 live2 running1" "$(jq -r 'keys|join(" ")' "$FLEET_STATE/roster.json")"
 t "cleanup (7) --apply left an archived roster copy that still holds the row" bash -c 'jq -e ".stale1" "$(ls "$1"/archive/roster-*.json | head -1)" >/dev/null' _ "$FLEET_STATE"
