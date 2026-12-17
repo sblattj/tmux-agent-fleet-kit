@@ -530,8 +530,11 @@ def _under(path, folders):
             at = os.path.dirname(at)
 
     at, links = os.sep, 0  # at: the part walked so far, with no link left in it
-    todo = os.path.join(os.getcwd(), os.path.expanduser(path)).split(os.sep)[::-1]
+    path = os.path.expanduser(path)
     try:
+        if not os.path.isabs(path):  # only then: the working folder may be gone
+            path = os.path.join(os.getcwd(), path)
+        todo = path.split(os.sep)[::-1]
         while todo:
             part = todo.pop()
             if part == "..":

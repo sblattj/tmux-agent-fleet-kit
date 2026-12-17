@@ -567,6 +567,21 @@ class TestLocalParts(unittest.TestCase):
         os.unlink(self.second)  # one relay: read as it always was
         self.relay.load_config()
 
+    def test_the_first_relays_check_works_from_a_deleted_folder(self):
+        gone = os.path.join(self.state, "gone")
+        os.mkdir(gone)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(gone)
+        os.rmdir(gone)
+        self.relay.load_config()
+        with open(self.first) as f:
+            cfg = json.load(f)
+        cfg["relay"]["token_file"] = os.path.join(self.state, "relays", LABEL, "token")
+        with open(self.first, "w") as f:
+            json.dump(cfg, f)
+        with self.assertRaisesRegex(self.relay.RelayConfigError, "token_file"):
+            self.relay.load_config()
+
     def test_a_broken_further_relay_does_not_stop_another_further_one(self):
         for other in ("alfa", "zeta"):
             path = self.write(other, "other", {}, endpoint="http://127.0.0.1:11")
