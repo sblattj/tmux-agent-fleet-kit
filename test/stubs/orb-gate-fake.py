@@ -14,7 +14,8 @@ VM. It acts out each command release_gate_linux_leg.sh sends, matched by its tex
   (FAKE_SUITE_RC, default 0), packs out.tgz and prints OUT_SHA; FAKE_NO_OUTSHA=1 leaves that line out;
   FAKE_INNER_SLEEP=N sleeps N seconds first.
 - the fetch (`cat ... out.tgz`): prints out.tgz; the first FAKE_TRUNCATE_FETCHES fetches lose their second half.
-- the stop (`pkill -TERM -s`): removes home/RUNREL.
+- the stop (`pkill -TERM -s`): removes home/RUNREL, FAKE_STOP_SLEEP seconds late (a loaded machine).
+Like the real client it dies on TERM, INT and HUP even when its parent ignores them.
 Every call is appended to calls.log as one line.
 """
 import hashlib
@@ -22,9 +23,11 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
+import time
 
 D = os.environ["FAKE_ORB_DIR"]
 HOME = os.path.join(D, "home")
@@ -142,7 +145,6 @@ def run(args):
         sha, tests = rest[1], rest[6:]
         log(f"inner m={machine} envi={'env -i' in script} setsid={'setsid -w' in script} args=" + " ".join(rest[1:]))
         if os.environ.get("FAKE_INNER_SLEEP"):
-            import time
             time.sleep(float(os.environ["FAKE_INNER_SLEEP"]))
         heads = subprocess.run(["git", "bundle", "list-heads", os.path.join(run_dir, "kit.bundle")],
                                capture_output=True, text=True).stdout
@@ -166,6 +168,8 @@ def run(args):
             blob = blob[: len(blob) // 2]
         sys.stdout.buffer.write(blob)
     elif "pkill -TERM -s" in script:
+        log(f"stopping m={machine} runrel={runrel}")
+        time.sleep(float(os.environ.get("FAKE_STOP_SLEEP", 0)))
         log(f"stop m={machine} runrel={runrel}")
         shutil.rmtree(run_dir, ignore_errors=True)
     else:
@@ -173,6 +177,8 @@ def run(args):
 
 
 if __name__ == "__main__":
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):  # a Python child would keep its parent's SIG_IGN
+        signal.signal(sig, signal.SIG_DFL)
     if os.path.basename(sys.argv[0]) == "orbctl":
         orbctl(sys.argv[1:])
     else:

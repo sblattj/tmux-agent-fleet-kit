@@ -180,6 +180,25 @@ LAST=$(grep -v '^$' "$T/term2.out" | tail -n 1); CALLS=$(cat "$FAKE_ORB_DIR/call
 check "TERM mid-suite: FAIL, the run's session stopped and its dir removed" \
   '[ "$RC" -ne 0 ] && fail_line "$SHA" && has "stop m=tafk-gate-ubuntu2604" && [ -z "$(ls "$FAKE_ORB_DIR/home/tafk-gate" 2>/dev/null)" ]'
 
+# 12b. issue #874: the signal comes again while the cleanup is still talking to a slow machine (a TERM to the group a gate
+# runs in reaches the gate twice, so the leg's group gets two). orb dies on it even under `trap ''`, so the cleanup
+# must run outside the leg's process group. Once per signal the gate passes on.
+for sig in TERM INT HUP; do
+  FAKE_ORB_DIR="$T/box-again-$sig"; export FAKE_ORB_DIR; mkdir -p "$FAKE_ORB_DIR/home"
+  set -m
+  PATH="$T/fakebin:$CLEAN" TAFK_GATE_REPO="$REPO" FAKE_INNER_SLEEP=30 FAKE_STOP_SLEEP=2 \
+    bash "$LEG" "$SHA" "$T/logs-again-$sig" > "$T/again-$sig.out" 2>&1 &
+  pid=$!
+  set +m
+  for _ in $(seq 1 300); do grep -q "^inner " "$FAKE_ORB_DIR/calls.log" 2>/dev/null && break; sleep 0.1; done
+  kill "-$sig" -- "-$pid"
+  for _ in $(seq 1 300); do grep -q "^stopping " "$FAKE_ORB_DIR/calls.log" 2>/dev/null && break; sleep 0.1; done
+  kill "-$sig" -- "-$pid" 2>/dev/null; wait "$pid"; RC=$?
+  LAST=$(grep -v '^$' "$T/again-$sig.out" | tail -n 1); CALLS=$(cat "$FAKE_ORB_DIR/calls.log")
+  check "$sig twice, slow machine: FAIL, and the run is stopped and removed before the leg ends" \
+    '[ "$RC" -ne 0 ] && fail_line "$SHA" && has "stop m=tafk-gate-ubuntu2604" && [ -z "$(ls "$FAKE_ORB_DIR/home/tafk-gate" 2>/dev/null)" ]'
+done
+
 # 13. a failure after the upload stops and removes the run as well
 run_leg FAKE_NO_OUTSHA=1 -- "$SHA" "$T/logs-nosha2"
 check "failed run: stopped and removed inside the machine" \
