@@ -115,10 +115,14 @@ t "the launch cleared it from the session env" bash -c '! tmux -L "$1" show-envi
 # ---- (6) --env still wins
 launch --env "CLAUDE_CODE_OAUTH_TOKEN=$FAKE2" CRSTRIP3 prompt "$T/prompt.txt"
 t "--env CLAUDE_CODE_OAUTH_TOKEN=... reaches the lane" grep -qx "CLAUDE_CODE_OAUTH_TOKEN=$FAKE2" "$SENV"
+if [ -d /proc/self ]; then  # /proc shows any process's env; macOS ps -E shows none for a stub that /bin/bash runs
+  t "doctor: names live lane CRSTRIP3, whose --env set the token" \
+    bash -c 'printf "%s\n" "$1" | grep "^blocks " | grep CRSTRIP3 | grep -q CLAUDE_CODE_OAUTH_TOKEN' _ "$(doc)"
+fi
 
 # ---- (7) doctor and a live lane: a process whose env carries the token is named; one without is ok
 # python, not bash: macOS ps -E shows no env for /bin/bash, and the check reads a live process's env (ps -E or /proc)
-env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN python3 -c 'import time; time.sleep(600)' & pclean=$!
+env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN python3 -c 'import time; time.sleep(600)' 'a prompt that says CLAUDE_CODE_OAUTH_TOKEN=x' & pclean=$!
 CLAUDE_CODE_OAUTH_TOKEN=$FAKE python3 -c 'import time; time.sleep(600)' & pdirty=$!
 PYPIDS="$pclean $pdirty"
 python3 - "$FLEET_STATE/roster.json" "$pclean" "$pdirty" <<'PY'

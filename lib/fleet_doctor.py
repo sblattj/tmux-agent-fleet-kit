@@ -1218,6 +1218,17 @@ SERVER_CRED_VARS = ("CLAUDE_CODE_OAUTH_TOKEN",)  # bin/fleet SERVER_CRED_STRIP: 
 CLAUDE_CRED_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")  # bin/fleet CLAUDE_CRED_STRIP: claude lanes drop these
 
 
+def _process_rows():
+    """{pid: (ppid, command line)} of every process, {} when ps does not answer."""
+    try:
+        ps = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True,
+                            errors="replace", timeout=5, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    rows = [r for r in (line.split(None, 2) for line in ps.splitlines()) if len(r) == 3]
+    return {int(r[0]): (int(r[1]), r[2].strip()) for r in rows if r[0].isdigit() and r[1].isdigit()}
+
+
 def check_cred_env():
     """Issue #875: CLAUDE_CODE_OAUTH_TOKEN in the fleet tmux server's env (global or the fleet session's) reaches every
     pane the kit does not start, and a static credential in a live lane's process env (that token, or ANTHROPIC_API_KEY
@@ -1281,12 +1292,23 @@ def check_cred_env():
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
     import fleet_outbox  # its _launch_envs: /proc/<pid>/environ on Linux, else ps -E
+    procs = _process_rows()
     for lane, pid, cli in lanes:
+        # a pane lane's pid is the bash running its window script. The OS shows the env a process started with, so that
+        # bash still shows what its own unset line dropped: the CLI it runs is the one to read
+        pids = [pid]
+        if ("/launch/%s.sh" % lane) in procs.get(pid, (0, ""))[1]:
+            pids = [p for p, (ppid, _cmd) in procs.items() if ppid == pid]
         try:
-            text = fleet_outbox._launch_envs([pid]).get(pid)
+            envs = fleet_outbox._launch_envs(pids)
         except OSError:
             continue  # it ended while we looked
-        if text is None or not re.search(r"(^|\s)PATH=", text):
+        parts = []
+        for p, env in envs.items():  # ps -E prints the command first, and a prompt there may name a variable
+            cmd = procs.get(p, (0, ""))[1]
+            parts.append(env[len(cmd):] if cmd and env.startswith(cmd) else env)
+        text = "\n".join(parts)
+        if not re.search(r"(^|\s)PATH=", text):
             out.append(item("cred-env", "lane %s env" % lane, "pid %d" % pid, "hint",
                             detail="this OS shows no env for that process, so a static credential there can't be ruled out"))
             continue
