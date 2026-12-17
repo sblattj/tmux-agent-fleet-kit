@@ -514,7 +514,7 @@ t "port: down exits 1" bash -c '! FLEET_CDP_URL=http://127.0.0.1:1 "$1" browse p
 
 # ---- desk -> BROWSE handoff: a coordination desk sends BROWSE a browser task with peer_send, BROWSE answers
 for d in route decide watch learn; do
-  t "$d.md hands browser tasks to BROWSE with peer_send" grep -q "hand it to BROWSE with \`peer_send\`" "$ROOT/roles/$d.md"
+  t "$d.md hands browser tasks to BROWSE with peer_send" grep -qiE "browser task.*BROWSE (with|via) \`peer_send\`" "$ROOT/roles/$d.md"
 done
 t "browse.md: do a desk's task and send the result back to that desk" grep -q "send the result back to the desk that asked" "$ROOT/roles/browse.md"
 t "browse.md: lanes drive cdp-toolkit themselves, never through BROWSE" grep -q "Lanes drive cdp-toolkit themselves" "$ROOT/roles/browse.md"
