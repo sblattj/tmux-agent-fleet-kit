@@ -10,7 +10,8 @@ Opt-in, off by default: `[calendar_forward]` in inbox.toml with `enabled = true`
 (the personal fleet, a relay peer). Optional `attendees = "initials" | "none"` (default initials; #868),
 `blocklist = ["word", ...]` (removed from titles), `days` (1..120, default 14) and `full_every_hours` (1..720, default
 24: every live event is sent again that often, so a lost transfer heals). Off, no relay.json, or this fleet being the
-primary fleet: one `skipped` line, exit 0, nothing read.
+primary fleet: one `skipped` line, exit 0, nothing read. With several relays (#888) a bare name is a peer on the first
+one and FLEET:RELAY a peer on a further one.
 
 The read path is the INBOX calendar sources (inbox.toml kind = "calendar", accepted, switch on), run as
 `fleet inbox calendar busy` runs them, with FLEET_CALENDAR_FORWARD=1 in their env so the whosaid adapter adds `title`

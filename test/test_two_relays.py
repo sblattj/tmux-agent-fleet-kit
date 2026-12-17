@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_relay_agent as base  # noqa: E402
 from bounded_case import BoundedCase  # noqa: E402
 from loopback_httpd import ThreadingServer  # noqa: E402
+from no_host_tick import no_host_tick  # noqa: E402
 
 ROOT, LIB, wait_for = base.ROOT, base.LIB, base.wait_for
 LABEL = "workside"
@@ -164,7 +165,7 @@ class TwoRelays(BoundedCase):
         if side is self.A:
             words, tokens = [r"\bhub\b", r"\balpha\b"], (self.hub, self.alpha, self.twin_a)
         else:
-            words, tokens = [r"\bannex\b", r"\bbravo\b", re.escape(LABEL)], (self.bravo, self.twin_b)
+            words, tokens = [r"\bannex\b", r"\bbravo\b"], (self.bravo, self.twin_b)
         words += [re.escape(f.token) for f in tokens] + [re.escape(f.pub) for f in tokens]
         words += [r"127\.0\.0\.1:%d\b" % p for p in (side.proxy.port, side.port)]
         if side is self.B:
@@ -174,7 +175,8 @@ class TwoRelays(BoundedCase):
     def apart(self):
         for side, other, fleets in ((self.A, self.B, (self.alpha, self.twin_a)),
                                     (self.B, self.A, (self.bravo, self.twin_b))):
-            foreign, own = self.words(other), self.words(side)
+            own = self.words(side)  # the label is this box's own word: no relay and no peer sees one, `default` included
+            foreign = re.compile(self.words(other).pattern + (r"|\b%s\b|:default\b" % re.escape(LABEL)).encode())
             wire = b"\n".join(side.proxy.seen)
             self.assertRegex(wire, own)  # the check can see names: this side's own are there
             self.assertIsNone(foreign.search(wire), "on the wire: %r" % foreign.search(wire))
@@ -390,14 +392,15 @@ class TestEachOnItsOwn(TwoRelays):
         self.apart()
 
     def test_tick_starts_a_dead_agent_on_either_relay(self):
-        for home in (self.home_b, self.hub.state):
+        no_host_tick(self.hub.env, self.root)
+        for home, tick in ((self.home_b, ("tick",)), (self.hub.state, ("relay", "tick"))):  # all of `fleet tick`, its part
             old, keep = self.side(home), {self.side(h) for h in (self.home_b, self.hub.state)} - {self.side(home)}
             os.killpg(os.getpgid(self.rows()[old]["pid"]), 9)
             self.assertTrue(wait_for(lambda: subprocess.run(["kill", "-0", str(self.rows()[old]["pid"])],
                                                             stderr=subprocess.DEVNULL).returncode))
 
             def ticked():
-                self.hub.fleet("relay", "tick", check=False)
+                self.hub.fleet(*tick, check=False)
                 return self.side(home) != old
             self.assertTrue(wait_for(ticked, 60, 0.5), "tick never started it again")
             self.assertEqual(self.rows()[next(iter(keep))]["status"], "running")
@@ -480,7 +483,11 @@ class TestLocalParts(unittest.TestCase):
     def test_a_second_relay_may_not_share_a_token_key_or_endpoint(self):
         with self.relay.on_relay(LABEL):
             self.relay.load_config()
-        for field in ({"token_file": os.path.join(self.state, "token")}, {"endpoint": "http://127.0.0.1:9"}):
+        copy = os.path.join(self.state, "token-copy")
+        with open(os.path.join(self.state, "token")) as f:
+            base._secret(copy, f.read().strip())
+        for field in ({"token_file": os.path.join(self.state, "token")}, {"token_file": copy},
+                      {"endpoint": "http://127.0.0.1:9"}):
             self.write(LABEL, "annex", {"twin": self.twins[1]}, **field)
             with self.relay.on_relay(LABEL), self.assertRaises(self.relay.RelayError):
                 self.relay.load_config()
@@ -603,6 +610,16 @@ class TestLocalParts(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             return p.stdout
 
+        import fleet_account_dialog as dialog
+        import fleet_migration_desks as desks
+        import fleet_side
+        with mock.patch.object(fleet_side, "whose", lambda run: None):
+            self.assertTrue(desks.side_run("ROUTE", Path(self.state)))  # S3 is a side run of its own
+            with open(os.path.join(self.state, "sides.jsonl"), "a") as f:
+                f.write(json.dumps({"id": "S3", "status": "ended"}) + "\n")
+            self.assertFalse(desks.side_run("ROUTE", Path(self.state)))  # both relays' agents don't count
+        self.assertEqual([pick for pick, home in dialog._relay_homes() if dialog._relay_parent("ROUTE", home)],
+                         [["--relay", "default"], ["--relay", LABEL]])
         both = "S1 3600;S2 3600 " + LABEL
         self.assertEqual(sh("relay_side_of"), both)
         self.assertEqual(sh("relay_ids '%s'" % both), "S1, S2")

@@ -24,7 +24,7 @@ The ask starts on the primary fleet and the yes is given on the work fleet. A me
 ```toml
 [calendar_forward]
 enabled = true
-primary = "PRIMARY"             # the primary fleet's relay name
+primary = "PRIMARY"             # the primary fleet's relay name; PRIMARY:LABEL when it is on a further relay
 attendees = "initials"          # optional: "initials" (J.D., the default) or "none"
 blocklist = ["Project Falcon"]  # optional: words cut out of every title (client or project names)
 ```

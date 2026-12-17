@@ -1684,6 +1684,24 @@ It prints one `STEP` line per step and is safe to run again with the same flags:
 
 The output ends with `OK joined alpha on <url>`, or `JOIN INCOMPLETE: N to do (...)` naming what is left. It also prints `pub=`: give it to the fleets you talk to, so they can add you with `--peer alpha=<pub>`. The agent is a side run, so it stops at its 12 h bound; messages wait at the relay (7 days by default) until the next `fleet tick` restarts it (#339), or `fleet relay start` or another `join --start` brings it back.
 
+## Fleet to fleet: more than one relay (`--relay`)
+
+A fleet can be on several relays at once, for example one with the company's fleets and one with your own (#888). The first relay is `$FLEET_STATE/relay.json`, as always, and is called `default`. Each further one gets a label you choose:
+
+```bash
+fleet relay join --relay home --name annex --endpoint https://relay2.example.net --peer bravo=<bravo's pub> --start
+```
+
+It gets everything of its own under `$FLEET_STATE/relays/home/`: `relay.json` (name, endpoint, peers, allow lists, types), key, token, queue, received files and relay agent. The fleet may use another name there, as above. The first `relay.json` is not touched.
+
+- **Addresses:** `ROUTE@bravo` goes to the one relay where `bravo` is a peer. The same name on two relays means two different fleets, so `ROUTE@bravo` is then refused and the message shows how to name one: `ROUTE@bravo:home`, or `ROUTE@bravo:default` for the first relay. This works wherever a `LANE@FLEET` or a peer is typed (`peer_send`, `fleet relay send`, `send-file`, `peer`). A message from a fleet on a further relay shows as `ROUTE@bravo:home`, so you can answer the address you see.
+- **Nothing crosses:** a relay, and the fleets on it, never get a peer name, message, file, account claim, token or endpoint of another relay. The label is only for this box and is never sent. Fleets on one relay can't reach fleets on the other through yours, and nothing is forwarded between them.
+- **Commands:** `fleet relay start`, `stop`, `restart`, `tick`, `status`, `ls`, `check` and `type` (to show it) cover every relay; `--relay LABEL` picks one, and `--relay default` the first. `init`, `join` and, with one relay, every other command mean the first relay unless you name another. `rename`, `pub`, `admit` and `revoke` must name the relay when there are several. `fleet tick`, the `tick-hooks` job and a desk restart cover every relay's agent.
+- **Apart when one fails:** each relay has its own agent process. A relay that is down, or an agent you stop, leaves the others working.
+- **Refused:** a further relay that shares a token, key, endpoint or files folder with another relay.
+- **Account claims** (below) go to a peer on a further relay only when its entry there says `"account_claims": true`. In settings that name a fleet (`[calendar_forward]` `primary` and `ingest_fleets`), write `bravo:home` for a peer on a further relay; a bare name is a peer on the first one. `$FLEET_RELAY_CONFIG` and `$FLEET_RELAY_DROP` apply to the first relay only.
+- **Leaving one:** `fleet relay stop --relay home`, then move `$FLEET_STATE/relays/home/` away. Do the stop before going back to a kit older than this one too: an older kit knows only the first relay.
+
 ## Fleet to fleet: sending files (`fleet relay send-file`)
 
 A relay message holds at most 64 KiB. For anything bigger (a call transcript dir, a log bundle), send a file transfer:
@@ -2096,6 +2114,7 @@ One file at a time:
 ```bash
 python3 -m unittest test/test_listen.py # LISTEN UI: parsing, routing, secrets, classifier contract, sources, page
 python3 -m unittest test/test_feed.py   # fleet feed: whosaid and ?from=N servers, resume, filler, batching, status notes, token never leaks
+python3 -m unittest test/test_two_relays.py  # one fleet on two real relays (#888): nothing crosses, the same peer name on both, one relay down, stop, restart, tick; one relay as before
 python3 -m unittest test/test_relay_door.py  # default door ROUTE for a bare peer, NAME@FLEET to a roster lane, live default allowlist, explicit allow narrows
 python3 -m unittest test/test_relay.py  # NAME@FLEET over an in-process fake relay: delivery, reopen, exactly once, order, refusals, no secret leaks, no socket
 python3 -m unittest test/test_relay_file.py  # send-file over the fake relay with its 64 KiB cap: 1 MiB, lost chunk / manifest, resend bound, refusals, never partial

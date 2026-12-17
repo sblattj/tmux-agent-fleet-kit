@@ -467,9 +467,19 @@ def drop_root(files_dir):
     return os.path.expanduser(files_dir or moved or relay_dir("files"))
 
 
-def _same_file(a, b):
-    return (isinstance(a, str) and isinstance(b, str) and bool(a) and bool(b)
-            and os.path.realpath(os.path.expanduser(a)) == os.path.realpath(os.path.expanduser(b)))
+def _same_secret(a, b):
+    """The same file, or two files that hold the same value (a copied token is still one token)."""
+    if not (isinstance(a, str) and isinstance(b, str) and a and b):
+        return False
+    a, b = (os.path.realpath(os.path.expanduser(p)) for p in (a, b))
+    if a == b:
+        return True
+    try:
+        with open(a, "rb") as one, open(b, "rb") as two:
+            value = one.read(4096).strip()
+            return bool(value) and value == two.read(4096).strip()
+    except OSError:
+        return False  # the one that can't be read is refused where it is used
 
 
 def _check_apart(me, relay, files_dir):
@@ -491,10 +501,10 @@ def _check_apart(me, relay, files_dir):
             their_relay = doc.get("relay") if isinstance(doc.get("relay"), dict) else {}
             theirs = their_me.get("files_dir")
             other = os.path.realpath(drop_root(theirs if isinstance(theirs, str) else None))
-        if _same_file(relay.get("token_file"), their_relay.get("token_file")):
+        if _same_secret(relay.get("token_file"), their_relay.get("token_file")):
             raise RelayError("relay.json relay.token_file is also relay %s's; each relay needs its own token"
                              % shown(label))
-        if _same_file(me.get("key_file"), their_me.get("key_file")):
+        if _same_secret(me.get("key_file"), their_me.get("key_file")):
             raise RelayError("relay.json self.key_file is also relay %s's; each relay needs its own key" % shown(label))
         ends = [e.rstrip("/").lower() if isinstance(e, str) else None
                 for e in (relay.get("endpoint"), their_relay.get("endpoint"))]

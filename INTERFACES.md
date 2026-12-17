@@ -164,6 +164,8 @@ accounts.json          {"accounts": [...]} this fleet's own accounts (0600, issu
 account-routing.json   {"enabled": true} turns account routing on; absent, damaged or any other value is off (issue #495)
 account-routing/       private routing state ("Account routing"): questions.json holds.json told.json owners.json out/ in/<fleet>/
                        kept/ damaged/; made when routing is on or something waits, never by a fleet that never used it
+relays/<label>/        a further relay (#888): its own relay.json and relay/ (everything listed here under relay/), see "More than
+                       one relay"; absent on a fleet with one relay
 relay/account-claims/  claim exchange state (exclusions.json, settings-seen, <peer>/<key-binding>/), see "Account claims"
 relay/incoming/<fleet>/done.jsonl  {"xfer","status","detail","at"} per finished incoming transfer (dedup and re-ack of late chunks)
 decisions.jsonl        {"id":"Q<n>","at","from","question","options":[...],"status":"open|answered","answer","answeredAt"}
@@ -1696,7 +1698,7 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
   and `status` prints `to none (WHY)`. INBOX is told of a call only by intake's `LIVE-CALL` notices.
 - `fleet watch live-nudge intake [--once] [--poll S (5)] [--relay-only]`: scans fresh whosaid files of the live glob and relay
   drops. Errors print `live-intake: <why>` on stderr; `--once` exits 1 when there were any.
-  `ingest WHOSAID_PATH [--to FLEET]`: stores one transcript, prints its call id; `--to` forwards it over the relay (peer
+  `ingest WHOSAID_PATH [--to FLEET[:RELAY]]`: stores one transcript, prints its call id; `--to` forwards it over the relay (peer
   `allow` names `LIVE-INTAKE`). Paused: `live-intake: INBOX live source is paused` on stderr, exit 1.
   `follow CALL_ID [--after SEQ (-1)] [--once] [--poll S (1)]`: prints rows `{"version":1,"call_id","seq","event","time"}`
   (`start`; `line` with `speaker`, `text`; `revision` and `withdraw` with `revises`; `end`, `reason: "lost"` when
@@ -4004,6 +4006,26 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   `FLEET_RELAY_FILE_EXPIRE_S` (21600) are dropped and refused, and finished sender spools are removed after it. The
   sender's inbox gets `RELAY-FILE-ACK <xfer> delivered|failed <lane>@<fleet>: <detail>` (record only). A plain
   `refused` ack for a manifest's wire id (a peer on an older kit) fails the transfer.
+
+### More than one relay (#888)
+
+- The first relay is `relay.json` plus `relay/`, label `default`. A further one is `relays/<label>/relay.json` plus
+  `relays/<label>/relay/`, label `[a-z0-9][a-z0-9-]{0,31}`, made by `fleet relay join|init --relay LABEL`. Joining one never
+  writes the first `relay.json`. `$FLEET_RELAY_CONFIG` and `$FLEET_RELAY_DROP` apply to the first relay only.
+- Address: `LANE@FLEET[:LABEL]`. Without a label the fleet must be a peer on exactly one relay: none is `unknown fleet`, two
+  or more, or a further relay.json that can't be read, is refused with the addresses to use; nothing is written.
+- Stored and shown: a peer is `FLEET` on the first relay and `FLEET:LABEL` on a further one (inbox `from`, RELAY-ACK lines,
+  account routing, live-intake `destination` and `origin`, calendar stores, `[calendar_forward]` `primary` and
+  `ingest_fleets`). An inbox `from` is `LANE@FLEET:default` when the name is a peer on a second relay too. The label is
+  never sealed, sent or acked.
+- `relay.json` of a further relay is refused when it shares the token, key (the same file or a copy of it), endpoint or
+  files dir of another.
+- A token report (`fleet burn report`) stays on this box and carries the first relay's fleet name.
+- One agent process per relay, each with its own `agent/` files. Without `--relay`, `start`, `stop`, `restart` and `tick`
+  run once per relay, side by side (exit 1 if one failed); `status`, `ls`, `check` and `type` print each relay in turn;
+  `rename`, `pub`, `admit` and `revoke` exit non-zero until one is named. With one relay the output is as before.
+- Account claims on a further relay are exchanged only with a peer whose `account_claims` is `true` there. `account-owner`
+  and routing look at every relay; an owner on a further one is `FLEET:LABEL`, owners on two relays are a `conflict`.
 
 ## fleet relay (lib/fleet_relay_agent.py, lib/fleet_relay_server.py, deploy/relay/cloudflare, issue #93)
 

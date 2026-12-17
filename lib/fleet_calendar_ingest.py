@@ -12,7 +12,9 @@ the relay recorded (its `from`), never the record's own `fleet` field: a record 
   opt-in   inbox.toml ($FLEET_INBOX_CONFIG, else <config dir>/inbox.toml), the shared table [calendar_forward]:
              enabled = false         the whole forward; off by default (the sender and conflicts parts add keys too)
              primary = "FLEET"       the designated primary fleet (the sender's key); a fleet that is not it refuses
-             ingest_fleets = [...]   the fleets whose records this fleet writes; a fleet not named is refused
+             ingest_fleets = [...]   the fleets whose records this fleet writes; a fleet not named is refused. In
+                                     both, a bare name is a fleet on the first relay, FLEET:RELAY one on a further
+                                     relay (#888)
              ingest_token = "REF"    a credential reference (env:, keychain: or cmd:), never a literal; it must give
                                      a Google OAuth access token with the one scope
                                      https://www.googleapis.com/auth/calendar.app.created (make secondary calendars
