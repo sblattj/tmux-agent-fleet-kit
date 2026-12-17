@@ -42,6 +42,15 @@
 
 - Snooze a call until a time the human picks, default one day, and call topics (fixes #859). DECIDE's queue input takes `snooze N`, `snooze N 3h`, `snooze N mon 9am` (also `2d`, `17:30`, `9am`, `tomorrow`, an ISO time), `snooze topic NAME [WHEN]` and `topic N NAME`; the shell has `fleet decisions snooze <id> [WHEN|minutes]`, `snooze --topic NAME [WHEN]` and `topic <id> NAME|-`; the page button is `Snooze 1d` and the lc pane (and the info pane's calls view) has `Z`. A snooze now tables the call through `fleet table call` (reason `Snoozed in DECIDE`) and it returns on time like any table return, never clamped to the TTL; a second snooze moves the time. The old 30-minute UI timer is no longer written. `decision_open` takes `topic`; unset, the topic is inferred from the subject repo, the asker lane's repo, then the asker. `ll`, `lc` and `lr` take `--topic NAME` and give `topic`/`topicFrom` in `--json`; `lc --by topic` groups by topic. A topic change is left out of the pick version and the queue receipt. New `test/test_call_snooze_topic.py`.
 
+### Added
+
+- `fleet start-cost [static|live] [ROLE...] [--kit DIR] [--runs N] [--json]` prints what each standing desk pays in tokens at session start, per part: role file, `AGENTS.fleet.md`, fleet mesh tool schemas and skills listing (refs #527). `static` estimates from the files; `live` runs headless `claude -p` arms (bare, then each part added) with a clean env and `--strict-mcp-config`, and checks each arm's init event so a stray MCP server or plugin fails the run. It reads only and never touches a live desk.
+- `test/eval_desk_rules.py` A/Bs the desk rules (refs #527): each scenario in `test/fixtures/desk_rules_eval/desks.json` runs on the old text, the new text and a control (the new text with that scenario's rule lines removed, which should fail), and a blind judge grades each reply against its must and mustNot lists. Opt-in and live (model calls); exit 0 all pass, 1 any fail, 2 invalid only.
+
+### Changed
+
+- The standing desks start about 16% smaller (refs #527), with no rule dropped. The five role files, `rules/AGENTS.fleet.md` and the fleet mesh tool descriptions are reworded shorter; DECIDE's rare cases moved into the `running-the-decisions-desk` skill, behind pointers in `roles/decide.md`. Each file kept a rule-by-rule checklist, and independent reviewers found no rule lost. Live start tokens (opus) before and after: ROUTE 14982 to 13038, DECIDE 15065 to 11673, AUTH 12807 to 10589, INBOX 11040 to 9481, OUTBOX 11361 to 9891. Codex, OpenCode and Kiro desks also load 730 fewer characters of mesh tool schemas. On the A/B scenarios the new text never scores below the old.
+
 ## v1.0.31 (2026-12-16)
 
 ### Added
