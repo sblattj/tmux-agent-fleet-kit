@@ -33,6 +33,9 @@ PAGE = ("data:text/html,<body style='margin:0'><div id=b style='width:100vw;heig
         "let i=0;setInterval(()=>{i++;document.getElementById('b').style.background='hsl('+(i*37%360)+',80%,50%)'},50)"
         "</script></body>")
 
+SANDBOX_DIED = re.compile(r"No usable sandbox|setuid sandbox|Failed to move to new namespace|zygote_host_impl_linux"
+                          r"|ZygoteHostImpl::Init")  # as in test_auth_idp_front.py
+
 
 def iso(secs_ago=0):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - secs_ago))
@@ -306,25 +309,43 @@ class StreamCase(unittest.TestCase):
     """One headless test browser for the class: its own profile in a temp dir, a free debug port."""
 
     @classmethod
-    def setUpClass(cls):
+    def _start(cls, extra):
+        """Start the browser; "" once its debug port answers, else its stderr."""
         cls.dir = tempfile.mkdtemp(prefix="signin-view-browser.")
-        cls.proc = subprocess.Popen(
-            [find_browser(), "--headless=new", "--user-data-dir=" + cls.dir, "--remote-debugging-port=0",
-             "--no-first-run", "--no-default-browser-check", "--disable-sync", "--use-mock-keychain",
-             "--password-store=basic", "about:blank"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        log = os.path.join(cls.dir, "stderr.log")
+        with open(log, "wb") as err:
+            cls.proc = subprocess.Popen(
+                [find_browser(), "--headless=new", "--user-data-dir=" + cls.dir, "--remote-debugging-port=0",
+                 "--no-first-run", "--no-default-browser-check", "--disable-sync", "--use-mock-keychain",
+                 "--password-store=basic"] + extra + ["about:blank"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)
+        cls.base, end = "", time.time() + 30
+        while time.time() < end and not cls.base and cls.proc.poll() is None:
+            try:
+                with open(os.path.join(cls.dir, "DevToolsActivePort")) as f:
+                    base = "http://127.0.0.1:%s" % f.read().split()[0]
+                urllib.request.urlopen(base + "/json/version", timeout=2).read()
+                cls.base = base
+            except (OSError, IndexError, ValueError):
+                time.sleep(0.2)
+        if cls.base:
+            return ""
+        with open(log, errors="replace") as f:
+            return "exit %s, stderr: %s" % (cls.proc.poll(), f.read() or "(empty)")
+
+    @classmethod
+    def setUpClass(cls):
         try:  # any failure here (a missing module on main, too) still stops the browser: no tearDownClass then
-            cls.base, end = "", time.time() + 30
-            while time.time() < end and not cls.base and cls.proc.poll() is None:
-                try:
-                    with open(os.path.join(cls.dir, "DevToolsActivePort")) as f:
-                        base = "http://127.0.0.1:%s" % f.read().split()[0]
-                    urllib.request.urlopen(base + "/json/version", timeout=2).read()
-                    cls.base = base
-                except (OSError, IndexError, ValueError):
-                    time.sleep(0.2)
-            if not cls.base:
-                raise RuntimeError("the test browser opened no debug port")
+            err = cls._start([])
+            if err and sys.platform.startswith("linux") and SANDBOX_DIED.search(err):
+                # Ubuntu 24.04 and later block the sandbox of a Chromium snapshot build through AppArmor (#576; GitHub's
+                # runners ship one). This throwaway instance only loads the data: page above: relaunch it once without.
+                print("signin-view: the test browser cannot start its sandbox here; relaunched once with --no-sandbox",
+                      file=sys.stderr)
+                cls.tearDownClass()
+                err = cls._start(["--no-sandbox"])
+            if err:
+                raise RuntimeError("the test browser opened no debug port: " + err[:3000])
             req = urllib.request.Request(cls.base + "/json/new?" + urllib.parse.quote(PAGE, safe=""), method="PUT")
             cls.tid = json.loads(urllib.request.urlopen(req, timeout=10).read())["id"]
             import fleet_signin_view as V
