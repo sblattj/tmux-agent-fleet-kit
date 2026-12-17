@@ -409,6 +409,7 @@ test_schedule.py	112.1
 test_serve_shutdown.py	27.9
 test_session_owner.py	0.2
 test_show.sh	73.4
+test_show_hold_iterm_excalidraw.sh	75.0
 test_side.py	9.6
 test_side_ach.py	13.8
 test_side_guard.py	0.9

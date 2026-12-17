@@ -393,6 +393,8 @@ def gfx_mode():
         p = subprocess.run(["bash", os.path.join(ROOT, "bin", "fleet-show"), "--probe"], stdout=subprocess.PIPE,
                            stderr=subprocess.DEVNULL, timeout=10)
         mode, _, why = p.stdout.decode().strip().partition(" ")
+        if mode == "iterm":  # #857: an inline image tmux doesn't keep, so this redrawing view draws blocks instead
+            mode = "symbols" if shutil.which(os.environ.get("FLEET_CHAFA_BIN") or "chafa") else "text"
         if mode in ("kitty", "symbols", "text"):
             return mode, why
     except (OSError, subprocess.TimeoutExpired):

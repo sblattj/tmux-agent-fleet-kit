@@ -52,9 +52,12 @@
 #                                 Prints a start line, waits up to 90s for idle, ends with OK/SKIP/FAIL; exit 0 only on OK (#322).
 #   fleet listen [--source NAME [ARG]] [--speakers "A,B"] [--page] [--pane-right-of NAME | --here]
 #                                                       WATCH UI pane: follow a call, route asks/actions (lib/fleet_listen.py)
-#   fleet show IMAGE [--text SUMMARY]                  draw an image in this pane: real image (Kitty placeholders) when every
+#   fleet show IMAGE|DRAWING.excalidraw [--text SUMMARY] [--hold] [--full] [--section NAME|N] [--sections]
+#                                                       draw an image in this pane: real image (Kitty placeholders) when every
 #                                                       viewer can see it, block art otherwise (mosh), always a text line;
-#                                                       FLEET_GFX=auto|kitty|symbols|text; never sets a tmux option (bin/fleet-show)
+#                                                       --hold redraws for a late client or a resize; .excalidraw is exported
+#                                                       (--section zooms one frame or zone); --full zooms the pane;
+#                                                       FLEET_GFX=auto|kitty|iterm|symbols|text; never sets a tmux option (bin/fleet-show)
 #   fleet signin-view [--once] [--json] [--fps N] [--gfx G] [--until-idle]
 #                                                       watch AUTH's sign-in in this pane: step ladder, number to match big,
 #                                                       1-2 fps picture of the tab AUTH linked (fleet auth tab); read-only (#858)

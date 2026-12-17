@@ -291,6 +291,14 @@ class ProbeCase(unittest.TestCase):
         self.assertEqual(self.probe(TERM="xterm-256color"), "symbols" if shutil.which("chafa") else "text")
         self.assertEqual(self.probe(FLEET_GFX="text"), "text")
         self.assertEqual(self.probe(TERM="xterm-ghostty", FLEET_CHAFA_BIN="no-such-chafa-858"), "text")
+        self.assertEqual(self.probe(FLEET_GFX="iterm"), "iterm")
+
+    def test_the_view_draws_blocks_where_fleet_show_would_use_iterm(self):
+        code = "import sys; sys.path.insert(0, %r); import fleet_signin_view as v; print(v.gfx_mode()[0])" % os.path.join(ROOT, "lib")
+        for chafa, want in (("sh", "symbols"), ("no-such-chafa-857", "text")):
+            p = subprocess.run([sys.executable, "-c", code], env=clean_env(FLEET_GFX="iterm", FLEET_CHAFA_BIN=chafa),
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.stdout.strip(), want, p.stderr)
 
 
 @unittest.skipUnless(find_browser(), "no test browser (FLEET_TEST_BROWSER, Helium, Chromium or a headless shell)")
