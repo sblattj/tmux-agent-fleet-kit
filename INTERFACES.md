@@ -2419,15 +2419,23 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `idle_park_secs(role) -> int|None`, `duration_secs("30m") -> 1800`, `load()`, `show()`, `check()`, `PARKABLE`.
 - Prompt-cache TTL (issue #850): `fleet roles get cache ROLE [--cli C] [--goal FILE] --source` resolves the goal
   JSON's `cacheTtl` (source `goal`), then `[cache] ROLE`, then `desks` (a desk role) or `worker`, then `auto` (`kit`);
-  a non-Claude CLI with a non-auto value reads source `unsupported`. `fleet launch --cache-ttl 5m|1h|auto` beats it and
+  a non-Claude CLI with a non-auto value reads source `unsupported`. Q849: with `CLAUDE_CODE_USE_BEDROCK` set (the
+  caller's env; the launcher adds a `--env CLAUDE_CODE_USE_BEDROCK=`, `FORCE_PROMPT_CACHING_5M=` or
+  `ENABLE_PROMPT_CACHING_1H=` line) an `auto` from any source on a Claude lane resolves to `1h` for a desk role and
+  `5m` for a worker, source `auto`, and `--why` prints the reason (`FORCE_PROMPT_CACHING_5M` picks `5m`; a worker with
+  `ENABLE_PROMPT_CACHING_1H` stays `auto`). `--ttl 5m|1h|auto` starts from that value (source `flag`) instead of the
+  goal and file: the launcher's `--cache-ttl auto` and a reopen's recorded `auto` go through it. launch.json `cacheTtl`
+  keeps the flag value (`auto`), never the pick. `fleet launch --cache-ttl 5m|1h|auto` beats it and
   is stored as launch.json `cacheTtl` (only a flag value), which a reopen reads before the goal and the file. A Claude
   launch with a value other than `auto` adds `CLAUDE_CODE_PROMPT_CACHE_TTL` to the lane settings `env` and to the shell
   export / ACP env before the `--env` lines; an `--env CLAUDE_CODE_PROMPT_CACHE_TTL` wins in both. Other CLIs: one
   stderr `fleet: note:` line. `fleet roles show --json` adds `cache: {value, source, seconds, why}` per role and
-  `cacheWarnings` (list); text `show` and `check` print `WARN wake.ROLE cron:D (...) is longer than its prompt cache
+  `cacheWarnings` (list); text `show` prints one `cache auto: V for ROLE, ... (why)` line per pick; text `show` and `check` print `WARN wake.ROLE cron:D (...) is longer than its prompt cache
   ...` lines (check stays exit 0). Tick hooks print `WARN cache NAME: wake.ROLE ...` for a live or idle-parked Claude
-  desk, once per 24h per desk (wake.json `_cache_warned` {NAME: iso}). Python: `cache_secs(value, env) -> (secs, why)`
-  (auto: 300 with FORCE_PROMPT_CACHING_5M, ANTHROPIC_API_KEY or CLAUDE_CODE_USE_BEDROCK/VERTEX/FOUNDRY, else 3600),
+  desk, once per 24h per desk (wake.json `_cache_warned` {NAME: iso}). Python: `cache_secs(value, env, role=None) -> (secs, why)`
+  (auto: 300 with FORCE_PROMPT_CACHING_5M, the `auto_pick` value on Bedrock, 3600 with ENABLE_PROMPT_CACHING_1H, 300
+  with ANTHROPIC_API_KEY or CLAUDE_CODE_USE_VERTEX/FOUNDRY, else 3600), `auto_pick(role, env) -> (value|None, why)`,
+  `cache_auto(v, src, why, role, cli, env)`,
   `wake_cache_warning(...)`, `wake_cache_warnings(settings, mode, env, roles)`, `goal_cache_ttl(path)`.
 - Readers: `fleet launch` (model, cost_tag), `fleet desks up` (model per desk, desks, wake text in a fresh desk's
   brief), `fleet tick` (idle_park in the action column; wake and register_renew in lib/fleet_tick_hooks.py after the

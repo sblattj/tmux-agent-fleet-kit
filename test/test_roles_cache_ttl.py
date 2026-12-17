@@ -23,7 +23,7 @@ ROLES = os.path.join(ROOT, "lib", "fleet_roles.py")
 VAR = "CLAUDE_CODE_PROMPT_CACHE_TTL"
 NOW = 1800000000
 CLEAN = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
-         "FORCE_PROMPT_CACHING_5M", VAR)
+         "FORCE_PROMPT_CACHING_5M", "ENABLE_PROMPT_CACHING_1H", VAR)
 
 
 class Base(unittest.TestCase):
@@ -55,10 +55,10 @@ class Base(unittest.TestCase):
         return subprocess.run([sys.executable, ROLES] + list(args), env=self.env(**extra), capture_output=True,
                               text=True, timeout=60)
 
-    def dry(self, *args, cli="claude"):
+    def dry(self, *args, cli="claude", **extra):
         """A dry-run launch: (exit code, stdout+stderr, the lane settings JSON's env or None)."""
         r = subprocess.run([FLEET, "launch", "--dry-run", "--cli", cli, "--dir", self.td] + list(args),
-                           env=self.env(), capture_output=True, text=True, timeout=120)
+                           env=self.env(**extra), capture_output=True, text=True, timeout=120)
         out = r.stdout + r.stderr
         senv = None
         if "## settings " in out:
@@ -151,10 +151,12 @@ class TestWarning(Base):
     def test_auto_follows_the_env(self):
         self.write_roles('[wake]\nauth = "cron:15m"\n')
         self.assertEqual(self.warns(), ([], []))  # subscription: 1h main-conversation cache
-        show, _ = self.warns(CLAUDE_CODE_USE_BEDROCK="1")
+        show, _ = self.warns(CLAUDE_CODE_USE_VERTEX="1")
         auth = [l for l in show if l.startswith("WARN wake.auth ")]
         self.assertEqual(len(auth), 1, show)  # (the kit's INBOX cron:15m warns too there)
         self.assertIn("auto=5m", auth[0])
+        # issue #850 (Q849): on Bedrock auto picks 1h for a desk, so a 15m wake fits and nothing warns
+        self.assertEqual(self.warns(CLAUDE_CODE_USE_BEDROCK="1"), ([], []))
         show, _ = self.warns(ANTHROPIC_API_KEY="k")
         self.assertEqual(len([l for l in show if l.startswith("WARN wake.auth ")]), 1)
 
@@ -302,6 +304,83 @@ class TestLaunch(Base):
         rc, out, senv = self.dry("CTR", "resume", "11111111-2222-3333-4444-555555555555")
         self.assertEqual(rc, 0, out)
         self.assertEqual(senv.get(VAR), "5m")
+
+
+class TestBedrockAuto(Base):
+    """Issue #850 (Q849): with CLAUDE_CODE_USE_BEDROCK set, auto picks 1h for a standing desk (it wakes every 5-60 min,
+    so 1h pays back its higher write cost) and stays 5m for a worker, and says which value it picked and why."""
+    BR = {"CLAUDE_CODE_USE_BEDROCK": "1"}
+
+    def get(self, role, *more, **extra):
+        r = self.roles("get", "cache", role, "--source", *more, **extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return tuple(r.stdout.rstrip("\n").split("\t"))
+
+    def test_get_names_the_pick(self):
+        for desk in ("auth", "route", "decide", "outbox", "inbox"):
+            self.assertEqual(self.get(desk, **self.BR), ("1h", "auto"), desk)
+        self.assertEqual(self.get("worker", **self.BR), ("5m", "auto"))
+        v, src, why = self.get("auth", "--why", **self.BR)
+        self.assertIn("CLAUDE_CODE_USE_BEDROCK", why)
+        self.assertIn("desk", why)
+        v, src, why = self.get("worker", "--why", **self.BR)
+        self.assertIn("CLAUDE_CODE_USE_BEDROCK", why)
+        self.assertIn("worker", why)
+
+    def test_controls(self):
+        self.assertEqual(self.get("auth"), ("auto", "kit"))  # no Bedrock: unchanged, nothing exported
+        self.assertEqual(self.get("auth", CLAUDE_CODE_USE_VERTEX="1"), ("auto", "kit"))
+        self.assertEqual(self.get("auth", CLAUDE_CODE_USE_BEDROCK="0"), ("auto", "kit"))
+        self.write_roles('[cache]\nauth = "5m"\n')
+        self.assertEqual(self.get("auth", **self.BR), ("5m", "file"))  # an explicit value is never auto's pick
+        v, src = self.get("route", FORCE_PROMPT_CACHING_5M="1", **self.BR)
+        self.assertEqual((v, src), ("5m", "auto"))  # Claude's FORCE_PROMPT_CACHING_5M beats every TTL
+
+    def test_show_says_the_pick_and_why(self):
+        j = json.loads(self.roles("show", "--json", **self.BR).stdout)
+        rows = {x["role"]: x["cache"] for x in j["roles"]}
+        self.assertEqual((rows["auth"]["value"], rows["auth"]["source"], rows["auth"]["seconds"]), ("1h", "auto", 3600))
+        self.assertEqual((rows["worker"]["value"], rows["worker"]["source"], rows["worker"]["seconds"]),
+                         ("5m", "auto", 300))
+        self.assertIn("CLAUDE_CODE_USE_BEDROCK", rows["auth"]["why"])
+        out = self.roles("show", **self.BR).stdout
+        auth = [l for l in out.splitlines() if l.startswith("auth ")][0]
+        self.assertIn("1h (auto)", auth)
+        self.assertTrue([l for l in out.splitlines() if l.startswith("cache auto:") and "1h" in l
+                         and "CLAUDE_CODE_USE_BEDROCK" in l], out)
+
+    def test_desk_launch_exports_1h_worker_5m(self):
+        rc, out, senv = self.dry("--role", "auth", "CTBAUTH", "prompt", "hi", **self.BR)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((self.exported(out), senv.get(VAR)), ("1h", "1h"))
+        rc, out, senv = self.dry("CTBW", "prompt", "hi", **self.BR)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((self.exported(out), senv.get(VAR)), ("5m", "5m"))
+
+    def test_bedrock_from_the_env_flag_and_auto_flag(self):
+        rc, out, senv = self.dry("--role", "auth", "--env", "CLAUDE_CODE_USE_BEDROCK=1", "CTBAUTH", "prompt", "hi")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(senv.get(VAR), "1h")
+        rc, out, senv = self.dry("--role", "auth", "--cache-ttl", "auto", "CTBAUTH", "prompt", "hi", **self.BR)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(senv.get(VAR), "1h")
+
+    def test_launch_controls(self):
+        rc, out, senv = self.dry("--role", "auth", "CTBAUTH", "prompt", "hi")  # no Bedrock: nothing exported
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(VAR, senv)
+        self.write_roles('[cache]\nauth = "5m"\n')
+        rc, out, senv = self.dry("--role", "auth", "CTBAUTH", "prompt", "hi", **self.BR)
+        self.assertEqual(senv.get(VAR), "5m")
+        rc, out, _ = self.dry("--role", "auth", "CTBX", "prompt", "hi", cli="codex", **self.BR)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(VAR + "=", out)  # auto's pick is Claude-only: no note, nothing exported
+
+    def test_cache_secs_by_role(self):
+        import fleet_roles
+        self.assertEqual(fleet_roles.cache_secs("auto", self.BR, role="auth")[0], 3600)
+        self.assertEqual(fleet_roles.cache_secs("auto", self.BR, role="worker")[0], 300)
+        self.assertEqual(fleet_roles.cache_secs("auto", dict(self.BR, ANTHROPIC_API_KEY="k"), role="auth")[0], 3600)
 
 
 if __name__ == "__main__":

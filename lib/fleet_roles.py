@@ -14,7 +14,9 @@
                                         lib/fleet_compact_codex.py)
   fleet roles get cache ROLE [--cli C] [--goal FILE]
                                         the prompt-cache TTL a Claude lane of ROLE runs with (issue #850): the goal's
-                                        cacheTtl, else [cache] ROLE, else desks or worker, else auto (nothing exported)
+                                        cacheTtl, else [cache] ROLE, else desks or worker, else auto (nothing exported;
+                                        with CLAUDE_CODE_USE_BEDROCK set auto picks 1h for a desk, 5m for a worker,
+                                        source "auto", --why says why; --ttl V starts from a --cache-ttl value)
   fleet roles claude-window             the CLAUDE_CODE_AUTO_COMPACT_WINDOW a Claude launch exports (issue #603): the
                                         Claude threshold plus Claude's 33000 autocompact buffer, so the lane compacts
                                         at the threshold (on a model whose window is smaller, at its window minus 33000)
@@ -176,7 +178,9 @@ EFFORT_CLIS = ("claude", "codex", "kiro", "agy")
 # CLAUDE_CODE_PROMPT_CACHE_TTL (v2.1.242+; the env beats the promptCacheTtl setting and ENABLE_PROMPT_CACHING_1H, and
 # FORCE_PROMPT_CACHING_5M beats them all). "auto" (the kit default) exports nothing, so Claude picks: 1h for the main
 # conversation on a subscription within its plan usage, 5m on an API key, Bedrock, Vertex or Foundry (or past the
-# plan's limit). desks and worker are the defaults, a desk's own key beats desks; a lane's --cache-ttl or its goal
+# plan's limit). Q849: with CLAUDE_CODE_USE_BEDROCK set, auto picks for Claude instead (auto_pick): 1h for a standing
+# desk, which wakes every 5-60 min, so the 1h write cost pays back on the next wake, and 5m for a worker, exported.
+# desks and worker are the defaults, a desk's own key beats desks; a lane's --cache-ttl or its goal
 # file's cacheTtl beats the file. Only Claude has the knob; other CLIs get a note and nothing exported.
 CACHE_TTLS = ("5m", "1h", "auto")
 CACHE_KEYS = ("desks", "worker", "auth", "route", "decide", "outbox", "inbox")
@@ -980,19 +984,55 @@ def _truthy_env(env, k):
     return (env.get(k) or "").strip().lower() not in ("", "0", "false", "no", "off")
 
 
-def cache_secs(value, env=None):
+def auto_pick(role, env=None):
+    """Q849 (issue #850): (value, why) auto picks for a Claude lane of ROLE, or (None, "") to export nothing and let
+    Claude Code pick. Only with CLAUDE_CODE_USE_BEDROCK set: a standing desk (ROUTE, DECIDE, AUTH, OUTBOX, INBOX) gets
+    1h, since it wakes every 5-60 min and a 5m cache would be gone by each wake, so 1h's higher write cost pays back;
+    a worker gets 5m (its turns run minutes apart), unless ENABLE_PROMPT_CACHING_1H asks Claude for 1h. Claude's
+    FORCE_PROMPT_CACHING_5M beats every TTL, so it picks 5m."""
+    env = os.environ if env is None else env
+    if not _truthy_env(env, "CLAUDE_CODE_USE_BEDROCK"):
+        return None, ""
+    if _truthy_env(env, "FORCE_PROMPT_CACHING_5M"):
+        return "5m", "auto: FORCE_PROMPT_CACHING_5M is set, which beats every TTL"
+    if (role or "worker").upper() in DESKS:
+        return "1h", ("auto: CLAUDE_CODE_USE_BEDROCK is set and a standing desk wakes every 5-60 min, so a 1h cache "
+                      "outlives each wake and pays back its higher write cost")
+    if _truthy_env(env, "ENABLE_PROMPT_CACHING_1H"):
+        return None, ""
+    return "5m", ("auto: CLAUDE_CODE_USE_BEDROCK is set and a worker's turns run minutes apart, so it keeps Claude's "
+                  "5m cache")
+
+
+def cache_secs(value, env=None, role=None):
     """(seconds, why): how long a Claude lane on this [cache] value keeps its prompt cache. auto reads the env the way
     Claude Code does: FORCE_PROMPT_CACHING_5M, then an API key or a cloud provider, is 5 minutes; else the subscription's
-    1 hour for the main conversation (past the plan's usage limit Claude drops to 5 minutes, which the kit can't see)."""
+    1 hour for the main conversation (past the plan's usage limit Claude drops to 5 minutes, which the kit can't see).
+    With CLAUDE_CODE_USE_BEDROCK set, auto is the kit's own pick for ROLE (auto_pick, Q849)."""
     env = os.environ if env is None else env
     if _truthy_env(env, "FORCE_PROMPT_CACHING_5M"):
         return 300, "FORCE_PROMPT_CACHING_5M is set"
     if value in CACHE_SECS:
         return CACHE_SECS[value], ""
+    v, why = auto_pick(role, env)
+    if v:
+        return CACHE_SECS[v], why
+    if _truthy_env(env, "ENABLE_PROMPT_CACHING_1H"):
+        return 3600, "auto: ENABLE_PROMPT_CACHING_1H is set, so Claude uses 1h"
     hit = [k for k in CACHE_5M_ENV if _truthy_env(env, k)]
     if hit:
         return 300, "auto: %s is set, so Claude uses 5m" % hit[0]
     return 3600, "auto: no API key or cloud provider in the env, so a subscription's 1h"
+
+
+def cache_auto(v, src, why, role, cli=None, env=None):
+    """(value, source, why) for a cache value V from SRC: an auto that auto_pick fills for a Claude lane of ROLE comes
+    back as the picked 5m or 1h with source "auto" and the reason; anything else as given."""
+    if v == "auto" and cli in (None,) + CACHE_CLIS:
+        p, pwhy = auto_pick(role, env)
+        if p:
+            return p, "auto", pwhy
+    return v, src, why
 
 
 def wake_cache_warning(role, wake, wake_src, ttl, ttl_src, env=None):
@@ -1001,7 +1041,7 @@ def wake_cache_warning(role, wake, wake_src, ttl, ttl_src, env=None):
     if not (isinstance(wake, str) and wake.startswith("cron:")):
         return ""
     d = duration_secs(wake[5:])
-    secs, why = cache_secs(ttl, env)
+    secs, why = cache_secs(ttl, env, role)
     if not d or d <= secs:
         return ""
     shown = ttl if ttl in CACHE_SECS else "auto=%s" % ("1h" if secs == 3600 else "5m")
@@ -1043,7 +1083,7 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, f
     if setting == "cache":  # issue #850: goal cacheTtl, then [cache] ROLE, then desks or worker, then auto
         g = goal_cache_ttl(goal)
         if g:
-            return g, "goal", "the goal file's cacheTtl"
+            return cache_auto(g, "goal", "the goal file's cacheTtl", role, cli)
         t = s.get("cache") or {}
         key = role if role in t else ("desks" if role.upper() in DESKS else "worker")
         if key in t:
@@ -1052,7 +1092,7 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, f
             v, why = KIT_CACHE, ""
         if cli is not None and cli not in CACHE_CLIS and v != "auto":
             return v, "unsupported", "%s has no prompt-cache TTL setting; nothing is exported" % cli
-        return v, ("file" if key in t else "kit"), why
+        return cache_auto(v, ("file" if key in t else "kit"), why, role, cli)
     if cli is None and setting in ("model", "effort"):
         cli = resolve("cli", role, settings=s)[0]
     if setting == "effort":
@@ -1132,7 +1172,9 @@ def show(settings=None, mode=None, cli=None):
         for k in ("cli", "model", "effort", "wake", "idle_park", "cache"):
             v, src = resolve(k, r, cli=cli, settings=s, mode=mode)
             row[k] = {"value": v, "source": src}
-        secs, why = cache_secs(row["cache"]["value"])
+        secs, why = cache_secs(row["cache"]["value"], role=r)
+        if row["cache"]["source"] == "auto":  # Q849: auto's own pick, with its reason
+            why = explain("cache", r, cli=cli, settings=s)[2]
         row["cache"]["seconds"], row["cache"]["why"] = secs, why  # issue #850: what auto means on this box's env
         rows.append(row)
     gone = gone_roles()
@@ -1300,6 +1342,14 @@ def main(argv):
             print("%s: %s (%s)" % (k, _fmt(out[k]["value"]), out[k]["source"]))
             if k == "desks" and out["desksRetired"]:
                 print(retired_line(out["desksRetired"], out["desks"]["value"]))
+        picks = {}  # Q849: which value auto picked for which roles, and why
+        for r in out["roles"]:
+            c = r["cache"]
+            if c["source"] == "auto" and not r.get("retired"):
+                picks.setdefault((c["value"], c["why"]), []).append(r["role"])
+        for (v, why), rs in picks.items():
+            print("cache auto: %s for %s (%s)" % (v, ", ".join(rs), why[len("auto: "):] if why.startswith("auto: ")
+                                                    else why))
         for line in out["cacheWarnings"]:
             print(line)
         print("compact threshold: %s" % ", ".join(
@@ -1310,7 +1360,7 @@ def main(argv):
             {"env": "FLEET_COST_MODE", "state": "cost-mode.json", "default": "never switched"}[cm["source"]]))
         return 0
     if verb == "get":
-        cli, source, why, goal, file_model = None, False, False, None, True
+        cli, source, why, goal, file_model, ttl = None, False, False, None, True, None
         pos = []
         i = 0
         while i < len(rest):
@@ -1321,6 +1371,8 @@ def main(argv):
                     return 2
             elif rest[i] == "--goal" and i + 1 < len(rest):
                 goal, i = rest[i + 1], i + 2
+            elif rest[i] == "--ttl" and i + 1 < len(rest) and rest[i + 1] in CACHE_TTLS:  # Q849: a --cache-ttl value
+                ttl, i = rest[i + 1], i + 2
             elif rest[i] == "--skip-file-model":  # a resumed cost-mode-managed Claude lane
                 file_model, i = False, i + 1
             elif rest[i] == "--source":
@@ -1337,7 +1389,12 @@ def main(argv):
             sys.stderr.write("usage: fleet roles get SETTING [ROLE] [--cli C] [--goal FILE] [--source] [--why]\n")
             return 2
         try:
-            v, src, reason = explain(pos[0], pos[1] if len(pos) > 1 else None, cli=cli, goal=goal, file_model=file_model)
+            if ttl and pos[0] == "cache":  # Q849: the launcher's --cache-ttl (or a reopen's recorded) value, auto filled
+                v, src, reason = cache_auto(ttl, "flag", "--cache-ttl", (pos[1] if len(pos) > 1 else "worker").lower(),
+                                            cli)
+            else:
+                v, src, reason = explain(pos[0], pos[1] if len(pos) > 1 else None, cli=cli, goal=goal,
+                                         file_model=file_model)
         except ValueError as e:
             sys.stderr.write("fleet roles: %s\n" % e)
             return 2
