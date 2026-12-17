@@ -147,6 +147,7 @@ class Box:
         self.dir = os.path.realpath(tempfile.mkdtemp(prefix="ocreal."))
         self.stub = Stub()
         self.proc = self.password = None
+        self.provider = "fleet-local"
         for d in ("home", "xdg/opencode", "data", "state", "cache", "work", "managed", "fleet-cfg"):
             os.makedirs(os.path.join(self.dir, d), exist_ok=True)
         self.version = subprocess.run([binary, "--version"], env=self.env(), stdout=subprocess.PIPE,
@@ -178,14 +179,21 @@ class Box:
         with open(path, "w") as f:
             f.write(text.replace("$STUB", self.stub.url).replace("$BOX", self.dir))
 
-    def lane_env(self, spec="local", base=None, **more):
+    def lane_env(self, spec="local", base=None, provider=None, **more):
         """The OPENCODE_* variables of a local lane: bin/fleet's base config put through the kit's two merges. Raises
-        Refused with the kit's output. `more` is extra lane env (an OPENCODE_CONFIG_DIR, say)."""
+        Refused with the kit's output. `provider` replaces the name the kit picks; `more` is extra lane env (an
+        OPENCODE_CONFIG_DIR, say)."""
         perm = {"*": "allow", "task": "allow", "question": "deny"}
         occ = json.dumps(base or {"autoupdate": False, "permission": perm})
         lane = self.env(**more)
         env = dict(lane, FLEET_CONFIG_DIR=self.dir + "/fleet-cfg", FLEET_LOCAL_RAM_GIB="64", PATH=os.environ["PATH"])
         args = [spec, "--dir", self.dir + "/work", "--gen", "v2" if self.v2 else "v1", "--text-bytes", "13"]
+        p = subprocess.run([sys.executable, os.path.join(self.kit, "lib/fleet_local_model.py"), "model", spec, "--gen", args[4]],
+                           env=dict(env, FLEET_STATE=self.dir + "/fleet-state"), stdout=subprocess.PIPE, text=True, timeout=60)
+        if p.returncode:
+            raise Refused(p.stdout)
+        self.provider = provider or p.stdout.partition("/")[0]
+        args += ["--provider", self.provider]
         for k in sorted(lane):
             args += ["--env", "%s=%s" % (k, lane[k])]
         for lib, argv in (("fleet_local_model.py", args), ("fleet_opencode_compact.py", [])):
@@ -208,7 +216,8 @@ class Box:
             if p.returncode:
                 raise Refused(p.stdout)
             return shlex.split(p.stdout)
-        got = run("lane-env", "--lane", "real", "--gen", gen, "--dir", self.dir + "/work", *run("lane-args"))
+        got = run("lane-env", "--lane", "real", "--gen", gen, "--provider", self.provider, "--dir",
+                  self.dir + "/work", *run("lane-args"))
         return dict(w.split("=", 1) for w in got if w != "export")
 
     def seed_npm(self):
@@ -267,7 +276,7 @@ class Box:
     def session(self, agent=None):
         if not self.v2:
             return self.call("POST", "/session", {})["id"]
-        body = {"location": {"directory": self.dir + "/work"}, "model": {"providerID": "fleet-local", "id": "local-a"}}
+        body = {"location": {"directory": self.dir + "/work"}, "model": {"providerID": self.provider, "id": "local-a"}}
         if agent:
             body["agent"] = agent
         return self.call("POST", "/session", body)["id"]
@@ -286,7 +295,7 @@ class Box:
         if self.v2:
             self.call("POST", "/session/%s/prompt" % sid, {"text": text})
         else:
-            body = {"parts": [{"type": "text", "text": text}], "model": {"providerID": "fleet-local", "modelID": "local-a"}}
+            body = {"parts": [{"type": "text", "text": text}], "model": {"providerID": self.provider, "modelID": "local-a"}}
             if agent:
                 body["agent"] = agent
             self.call("POST", "/session/%s/prompt_async" % sid, body)

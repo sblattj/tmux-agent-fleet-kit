@@ -186,7 +186,7 @@ refused "--env OPENCODE_CONFIG_CONTENT on a local lane is refused" "$out" "$rc" 
 
 # ---- what the lane's script sets when it starts (#899)
 roles "${ON[@]}" 'mcp = ["box-tools"]'
-out=$(launch --env NO_PROXY=made-up.example --env "OPENCODE_AUTH_CONTENT={\"a\":1}" --model local L21 prompt "$T/prompt.txt")
+out=$(launch --env NO_PROXY=made-up.example --env 'OPENCODE_AUTH_CONTENT={"a":{"type":"wellknown"}}' --model local L21 prompt "$T/prompt.txt")
 [ ! -e "$FLEET_STATE/opencode-config" ] && pass "a dry run makes no config dir" || fail "a dry run makes no config dir"
 last=$(printf '%s\n' "$out" | grep -n '^export [A-Z_]*=\|^fleet_local_env=' | tail -1)
 case $last in *fleet_local_env=*) pass "the script's local step runs after every other export" ;;
@@ -197,11 +197,12 @@ got=$(FLEET_STATE=$T/lanestate bash -c "$(step "$out"); printf '%s|%s' \"\$NO_PR
 [ "$rc" = 0 ] && [ "$got" = 'made-up.example,127.0.0.1,localhost,::1|{}' ] \
   && pass "  ...adds the model's host to NO_PROXY and wins over --env (stub OpenCode is 1.x)" \
   || fail "  ...adds the model's host to NO_PROXY and wins over --env (stub OpenCode is 1.x) (rc $rc, got $got)"
-case $out in *"lane-env --lane L21 --gen v1 --dir $T/work --endpoint http://127.0.0.1:18090/v1 --mcp box-tools)"*)
+case $out in *"lane-env --lane L21 --gen v1 --provider fleet-local --dir $T/work --endpoint http://127.0.0.1:18090/v1 --mcp box-tools)"*)
   pass "  ...with the endpoint and kept servers of the launch" ;; *) fail "  ...with the endpoint and kept servers of the launch: $(printf '%s\n' "$out" | grep lane-env)" ;; esac
 two=$(step "$out" | sed 's/--gen v1/--gen v2/')
-got=$(bash -c "$two; printf '%s|%s' \"\$OPENCODE_CONFIG_DIR\" \"\$OPENCODE_CONFIG\""); rc=$?
-[ "$rc" = 0 ] && [ "$got" = "$FLEET_STATE/opencode-config/L21|$XDG_CONFIG_HOME/opencode/opencode.json" ] \
+got=$(bash -c "$two; printf '%s|%s' \"\$OPENCODE_CONFIG_DIR\" \"\${OPENCODE_CONFIG-}\""); rc=$?
+[ "$rc" = 0 ] && [ "$got" = "$FLEET_STATE/opencode-config/L21|" ] \
+  && [ "$(readlink "$FLEET_STATE/opencode-config/L21/opencode.jsonc")" = "$XDG_CONFIG_HOME/opencode/opencode.json" ] \
   && jq -e '[.policies[] | select(.action == "mcp.use" and .effect == "allow") | .resource] == ["box-tools", "fleet"]' \
        "$FLEET_STATE/opencode-config/L21/opencode.json" >/dev/null \
   && pass "on OpenCode 2 the lane gets its own config dir, with its rules and the user's file after them" \
@@ -213,6 +214,25 @@ got=$(OPENCODE_CONFIG=$T/bad.json bash -c "$two; echo went on" 2>&1); rc=$?
 out=$(launch --model remote/big L22 prompt "$T/prompt.txt")
 printf '%s\n' "$out" | grep -q fleet_local_env && fail "control: a lane that is not local has no such step" \
   || pass "control: a lane that is not local has no such step"
+
+# ---- on OpenCode 2 the provider has a name of this box's own (#899)
+printf '#!/usr/bin/env bash\nexport OC2_DIR=%q\nexec python3 %q "$@"\n' "$T/oc2" "$HERE/stubs/opencode-v2" > "$T/opencode2"
+mkdir -p "$T/oc2"; chmod +x "$T/opencode2"
+launch2() { FLEET_OPENCODE_BIN=$T/opencode2 launch --model local "$1" prompt "$T/prompt.txt"; }
+out=$(launch2 L23)
+name=$(printf '%s\n' "$out" | grep -o 'fleet-local-[0-9a-f]*' | sort -u)
+[[ $name =~ ^fleet-local-[0-9a-f]{16}$ ]] && [ ! -e "$FLEET_STATE/local-provider-name" ] \
+  && pass "a dry run on OpenCode 2 uses one random provider name and saves none" \
+  || fail "a dry run on OpenCode 2 uses one random provider name and saves none (got $name)"
+printf 'fleet-local-0123456789abcdef\n' > "$FLEET_STATE/local-provider-name"
+out=$(launch2 L24); occ=$(occ_of "$out"); p=fleet-local-0123456789abcdef
+check "the saved name is the lane's provider, model and only provider" \
+  ".model == \"$p/local-a\" and .enabled_providers == [\"$p\"] and (.provider | keys) == [\"$p\"]" "$occ"
+check "  ...and its model carries the endpoint itself" \
+  ".provider[\"$p\"].models[\"local-a\"].provider.api == \"http://127.0.0.1:18090/v1\"" "$occ"
+printf '%s\n' "$out" | grep -q -- "--model $p/local-a" && printf '%s\n' "$out" | grep -q -- "lane-env --lane L24 --gen v2 --provider $p " \
+  && pass "  ...on the command line and in the lane's rules too" || fail "  ...on the command line and in the lane's rules too: $(printf '%s\n' "$out" | grep "$p" | cut -c1-200)"
+rm -f "$FLEET_STATE/local-provider-name"
 
 # ---- the goal plugin is required
 roles "${ON[@]}"

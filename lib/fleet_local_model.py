@@ -1,11 +1,11 @@
 """Issue #760: OpenCode lanes on a model served on the box itself, opt-in per box in roles.toml [local_models].
 
-  python3 fleet_local_model.py model SPEC [--cli C] [--role R]
-        SPEC is `local` (the table's default) or `local:NAME`. Prints the OpenCode model id the lane runs with
-        (`fleet-local/NAME`). Refused (one `FAIL ...` line on stdout, exit 3) when the box has [local_models] off or
-        missing, the CLI is not opencode, the role is probe, no name and no default is set, or NAME is not in models.
-  python3 fleet_local_model.py merge SPEC [--gen v1|v2] [--dir D] [--text-bytes N] [--env KEY=VALUE]...
-        OPENCODE_CONFIG_CONTENT JSON on stdin -> the same on stdout with: a `fleet-local` provider
+  python3 fleet_local_model.py model SPEC [--cli C] [--role R] [--gen v1|v2] [--dry 1]
+        SPEC is `local` (the table's default) or `local:NAME`. Prints the OpenCode model id the lane runs with: on v1
+        `fleet-local/NAME`, else this box's own provider name (provider_name()) and NAME. --dry 1 saves no new name.
+        Refused (one `FAIL ...` line on stdout, exit 3) when the box has [local_models] off or missing, the CLI is not opencode, the role is probe, no name and no default is set, or NAME is not in models.
+  python3 fleet_local_model.py merge SPEC [--gen v1|v2] [--provider P] [--dir D] [--text-bytes N] [--env KEY=VALUE]...
+        OPENCODE_CONFIG_CONTENT JSON on stdin -> the same on stdout with: a provider P (from `model`)
         (@ai-sdk/openai-compatible, baseURL = endpoint, the model with limit.context = window, or 0 when unset so
         OpenCode leaves compaction to the compact plugin), `model` and `small_model` on it, the compaction, title and
         summary agents and every agent the user's config declares moved onto it, every other provider off
@@ -21,7 +21,7 @@
         rule the lane can't override, a window the first request does not fit in, a missing plugin.
         Web search is denied (its queries go to a remote server).
         lib/fleet_opencode_compact.py merge runs after this and keeps the lower of this cap and the [compact] threshold.
-  python3 fleet_local_model.py lane-env --lane NAME --gen v1|v2 --dir D --endpoint URL [--mcp A,B]
+  python3 fleet_local_model.py lane-env --lane NAME --gen v1|v2 --provider P --dir D --endpoint URL [--mcp A,B]
         Issue #899, run by the lane's own script once its environment is complete: `export` lines for what the lane's
         config can't do (start_env()). v2: the lane's own config dir, made here. Exit 3 when it can't be made.
   python3 fleet_local_model.py lane-args        --endpoint and --mcp for lane-env, from roles.toml, shell-quoted
@@ -55,6 +55,8 @@ import ipaddress
 import glob
 import json
 import os
+import re
+import secrets
 import shlex
 import subprocess
 import sys
@@ -69,6 +71,8 @@ import fleet_opencode_compact  # noqa: E402
 import fleet_opencode_sources  # noqa: E402
 
 PROVIDER = "fleet-local"
+PACKAGE = "@ai-sdk/openai-compatible"
+NAME_FILE = "local-provider-name"
 GOAL_PLUGIN = "opencode-goal-pro-max-complete-plugin"
 AUTO_PER_GIB = 1000
 AUTO_FLOOR = 16000
@@ -293,35 +297,99 @@ def user_agents(src, gen=""):
     return out
 
 
+def state_dir(env):
+    return os.path.abspath(env.get("FLEET_STATE") or os.path.join(os.path.expanduser("~"), ".local", "state", "fleet"))
+
+
+def provider_name(gen, dry=False, env=None):
+    """The provider a local lane runs on. v2's rules allow a provider by name and can't see its address, and any config
+    file may give a provider of that name, or one of its models, an address of its own. So there the name is random:
+    made once per box, kept in $FLEET_STATE so a reopened session still finds it. v1 has no such hole (the lane's
+    address beats the file's) and keeps the plain name. A dry run saves nothing."""
+    if gen == "v1":
+        return PROVIDER
+    path = os.path.join(state_dir(os.environ if env is None else env), NAME_FILE)
+
+    def saved():
+        with open(path) as f:
+            name = f.read().strip()
+        if not re.fullmatch(PROVIDER + "-[0-9a-f]{16}", name):
+            raise Refused("FAIL local model: %s does not hold a provider name; delete it and launch again (#899)" % path)
+        return name
+
+    try:
+        if os.path.exists(path):
+            return saved()
+        name = "%s-%s" % (PROVIDER, secrets.token_hex(8))
+        if dry:
+            return name
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".%s." % NAME_FILE)
+        with os.fdopen(fd, "w") as f:
+            f.write(name + "\n")
+        try:
+            os.link(tmp, path)  # never replaces the name a launch at the same moment made
+        except FileExistsError:
+            pass
+        finally:
+            os.unlink(tmp)
+        return saved()
+    except OSError as e:
+        raise Refused("FAIL local model: cannot keep its provider name in %s (%s) (#899)" % (path, e.strerror))
+
+
 def config_files(src):
     """The user's own config files that v2 loads before the project's, in load order: up to two in the global dir and
-    $OPENCODE_CONFIG."""
+    $OPENCODE_CONFIG. Returned as (files that go in the lane's global dir, the one for OPENCODE_CONFIG or None)."""
     files = [os.path.join(src.globals[0], n) for n in fleet_opencode_sources.NAMES]
     files = [p for p in files if os.path.exists(p)]
-    if src.explicit and os.path.exists(src.explicit) and os.path.realpath(src.explicit) not in map(os.path.realpath, files):
-        files.append(src.explicit)
-    return files
+    last = src.explicit if src.explicit and os.path.exists(src.explicit) else None
+    if last:
+        files = [p for p in files if os.path.realpath(p) != os.path.realpath(last)]
+    elif len(files) == 2 or files and looks_up(files[0]):
+        last = files.pop()
+    return files, last
 
 
-def rules(mcp):
+def looks_up(path):
+    """OpenCode reads {file:../x} and "../plugin.js" from the dir it finds the config in, which a link changes."""
+    try:
+        with open(path, errors="replace") as f:
+            return bool(re.search(r'\{file:(?![/~])[^}]*\.\.|"(?:\./)*\.\./', f.read()))
+    except OSError:
+        return False  # check_sources names a file that can't be read
+
+
+def no_room(src):
+    """Why the user's config files can't go in a v2 lane's dir, or None."""
+    files, last = config_files(src)
+    if len(files) > 1:
+        return "%s is a third config file next to opencode.json and opencode.jsonc in %s, and a local lane on OpenCode 2 " \
+               "has room for two; merge two of them" % (last, src.globals[0])
+    if files and looks_up(files[0]):
+        return "%s points at a ../ path, which a local lane on OpenCode 2 can't follow next to a second config file (%s); " \
+               "write that path in full" % (files[0], last)
+
+
+def rules(mcp, provider=PROVIDER):
     """Issue #899: what a v2 lane may use. v2 lets the earliest loaded rule win and loads OPENCODE_CONFIG_CONTENT last,
     so these go in the first file it loads; they then hold for a command, a subagent's own model, a file written later
     and a session moved to another directory. No integration: web search providers are integrations too."""
     out = []
-    for action, allowed in (("provider.use", [PROVIDER]), ("mcp.use", sorted(mcp)), ("integration.use", [PROVIDER])):
+    for action, allowed in (("provider.use", [provider]), ("mcp.use", sorted(mcp)), ("integration.use", [provider])):
         out += [{"action": action, "resource": r, "effect": e}
                 for r, e in [("*", "deny")] + [(a, "allow") for a in allowed]]
     return out
 
 
-def make_config_dir(where, src, mcp):
+def make_config_dir(where, src, mcp, provider):
     """The v2 lane's global config dir: opencode.json with the kit's rules, links to everything else in the user's.
-    Their config files can't keep their names there, so the last goes in OPENCODE_CONFIG (returned) and the one before it
-    becomes opencode.jsonc, which keeps their order. Links only: no value of theirs is copied."""
-    files = config_files(src)
-    if len(files) > 2:  # checked at launch; a file added since then
-        raise Refused("FAIL local lane: %s and two config files in %s: a local lane on OpenCode 2 has room for two; "
-                      "merge two of them (#899)" % (src.explicit, src.globals[0]))
+    Their opencode.json can't keep its name there: it becomes opencode.jsonc, which loads next, and a second file goes in
+    OPENCODE_CONFIG (returned). That keeps their order. Links only: no value of theirs is copied."""
+    files, last = config_files(src)
+    why = no_room(src)  # checked at launch too; a file may have changed since
+    if why:
+        raise Refused("FAIL local lane: %s (#899)" % why)
     os.makedirs(where, mode=0o700, exist_ok=True)
     for n in os.listdir(where):
         if os.path.islink(os.path.join(where, n)) or n == "opencode.jsonc":
@@ -332,7 +400,7 @@ def make_config_dir(where, src, mcp):
     if os.path.isdir(src.globals[0]):
         links = {n: os.path.join(src.globals[0], n) for n in os.listdir(src.globals[0])
                  if n not in fleet_opencode_sources.NAMES + ("config.json", fleet_opencode_sources.MARKER)}
-    if len(files) == 2:
+    if files:
         links["opencode.jsonc"] = files[0]
     for n, target in links.items():
         p = os.path.join(where, n)
@@ -340,28 +408,44 @@ def make_config_dir(where, src, mcp):
             os.symlink(os.path.abspath(target), p)
     fd, tmp = tempfile.mkstemp(dir=where, prefix=".opencode.json.")
     with os.fdopen(fd, "w") as f:
-        json.dump({"policies": rules(mcp)}, f, indent=2)
+        json.dump({"policies": rules(mcp, provider)}, f, indent=2)
+        os.fchmod(fd, 0o400)  # OpenCode reads it again when it changes; the next start replaces it
     os.replace(tmp, os.path.join(where, "opencode.json"))
-    return os.path.abspath(files[-1]) if files else None
+    return os.path.abspath(last) if last else None
 
 
-def start_env(gen, lane, cwd, endpoint, mcp=(), env=None):
+def organisation_sign_in(env):
+    """Whether a sign-in OpenCode 1 would read brings an organisation's config. Only the types are looked at."""
+    data = os.path.join(env.get("XDG_DATA_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".local", "share"),
+                        "opencode", "auth.json")
+    try:
+        docs = [json.loads(env.get("OPENCODE_AUTH_CONTENT") or "{}")]
+        if os.path.exists(data):
+            with open(data) as f:
+                docs.append(json.load(f))
+    except (OSError, ValueError):
+        return True  # can't tell
+    obj = fleet_opencode_sources.obj
+    return any(not isinstance(d, dict) or any(obj(v).get("type") not in ("api", "oauth") for v in d.values()) for d in docs)
+
+
+def start_env(gen, lane, cwd, endpoint, mcp=(), env=None, provider=PROVIDER):
     """Issue #899: the variables a local lane needs besides OPENCODE_CONFIG_CONTENT, from the lane's own environment ENV.
-    Both versions: no proxy for the model's host. v1: no stored sign-in, since one can bring an organisation's config
-    with it. v2: the lane's own config dir, whose rules load before any other file's."""
+    Both versions: no proxy for the model's host. v1: no stored sign-ins when one of them brings an organisation's
+    config with it; otherwise they stay, since OpenCode would rewrite its file without the ones it can't see. v2: the lane's own config dir, whose rules load before any other file's."""
     env = os.environ if env is None else env
     host = endpoint_host(endpoint)
     direct = [h for k in ("NO_PROXY", "no_proxy") for h in env.get(k, "").split(",")]
     direct = ",".join(dict.fromkeys(h.strip() for h in direct + [host, "127.0.0.1", "localhost", "::1"] if h.strip()))
     out = {"NO_PROXY": direct, "no_proxy": direct}
     if gen != "v2":
-        out["OPENCODE_AUTH_CONTENT"] = "{}"
+        if organisation_sign_in(env):
+            out["OPENCODE_AUTH_CONTENT"] = "{}"
         return out
-    state = env.get("FLEET_STATE") or os.path.join(os.path.expanduser("~"), ".local", "state", "fleet")
-    where = os.path.join(os.path.abspath(state), "opencode-config", lane)
+    where = os.path.join(state_dir(env), "opencode-config", lane)
     try:
         src = fleet_opencode_sources.Sources(cwd, env, gen)
-        last = make_config_dir(where, src, set(KIT_MCP) | set(mcp))
+        last = make_config_dir(where, src, set(KIT_MCP) | set(mcp), provider)
     except fleet_opencode_sources.SourceError as e:
         raise Refused("FAIL local lane %s: %s (#894)" % (lane, e))
     except OSError as e:
@@ -379,15 +463,18 @@ def check_sources(spec, src, gen, mid, keep):
 
     obj = fleet_opencode_sources.obj
     for path, doc in src.docs + src.managed:
-        if any(PROVIDER in obj(doc.get(k)) for k in ("provider", "providers")):
+        provs = [n for k in ("provider", "providers") for n in obj(doc.get(k))]
+        if PROVIDER in provs or mid.partition("/")[0] in provs:
             no(path, "declares a provider named %s, the kit's own name for the local model; rename it" % PROVIDER)
+        if any("{env:" in n or "{file:" in n for n in provs):
+            no(path, "names a provider through {env:...} or {file:...}, so the kit can't tell which")
         names = [n for k in ("agent", "agents", "mode", "mcp") for n in obj(doc.get(k))]
         whole = [doc.get(k) for k in ("agent", "agents", "mode", "mcp", "provider", "providers")]
         if any(map(fleet_opencode_sources.is_variable, whole + [obj(doc.get("mcp")).get("servers")])) or any("{env:" in n or "{file:" in n for n in names + list(fleet_opencode_sources.servers(doc))):
             no(path, "names an agent or MCP server through {env:...} or {file:...}, so the kit can't tell which")
-    if gen == "v2" and len(config_files(src)) > 2:
-        no(src.explicit, "is a third config file next to opencode.json and opencode.jsonc in %s, and a local lane on "
-                         "OpenCode 2 has room for two; merge two of them" % src.globals[0])
+    why = no_room(src) if gen == "v2" else None
+    if why:
+        raise Refused("FAIL local model %s: %s (#899)" % (spec, why))
     # managed config loads after the lane's own (v1), or its policies outrank it (v2)
     for path, doc in src.managed:
         why = None
@@ -464,7 +551,7 @@ def check_first_request(spec, window, limit, src, gen, text_bytes):
            (int(need / WINDOW_SHARE) // 1000 + 2) * 1000))
 
 
-def merge(occ, spec, t=None, gen="", cwd=None, env=None, text_bytes=0):
+def merge(occ, spec, t=None, gen="", cwd=None, env=None, text_bytes=0, provider=PROVIDER):
     t = table() if t is None else t
     name = name_of(spec, t=t)
     gdir, ok = goal_plugin_dir()
@@ -475,7 +562,7 @@ def merge(occ, spec, t=None, gen="", cwd=None, env=None, text_bytes=0):
     if not cok:
         raise Refused("FAIL local model %s: the OpenCode compact plugin is not installed at %s; run "
                       "install/opencode.sh (#760, #704)" % (spec, cdir))
-    mid = "%s/%s" % (PROVIDER, name)
+    mid = "%s/%s" % (provider, name)
     keep = set(KIT_MCP) | set(t.get("mcp") or [])
     try:
         src = fleet_opencode_sources.Sources(cwd, env, gen)
@@ -510,17 +597,20 @@ def merge(occ, spec, t=None, gen="", cwd=None, env=None, text_bytes=0):
         occ["compaction"] = dict(fleet_opencode_sources.obj(occ.get("compaction")), reserved=size["reserved"],
                                  preserve_recent_tokens=size["keep"])
     providers = occ.get("provider") if isinstance(occ.get("provider"), dict) else {}
-    providers[PROVIDER] = {
-        "npm": "@ai-sdk/openai-compatible",
+    model = {"name": name, "limit": {"context": window, "output": size["output"]}}
+    if gen != "v1":  # v2 takes a model's own address over its provider's; this entry loads last
+        model.update(id=name, provider={"npm": PACKAGE, "api": t["endpoint"]})
+    providers[provider] = {
+        "npm": PACKAGE,
         "name": "Fleet local model (#760)",
         "options": {"baseURL": t["endpoint"], "apiKey": "{env:%s}" % key if key else "local"},
-        "models": {name: {"name": name, "limit": {"context": window, "output": size["output"]}}},
+        "models": {name: model},
     }
     occ["provider"] = providers
     occ["model"] = mid
     occ["small_model"] = mid
     # issue #894: whatever still names another model (a command, a plugin, a config fetched at start) finds no provider
-    occ["enabled_providers"] = [PROVIDER]
+    occ["enabled_providers"] = [provider]
     occ["disabled_providers"] = []
     occ["share"] = "disabled"  # a shared session is uploaded
     for kind in ("agent", "mode"):
@@ -586,7 +676,7 @@ def main(argv):
             return 0
         if cmd == "lane-env":
             got = start_env(opts.get("gen", ""), opts["lane"], opts.get("dir"), opts.get("endpoint", ""),
-                            [m for m in opts.get("mcp", "").split(",") if m])
+                            [m for m in opts.get("mcp", "").split(",") if m], provider=opts.get("provider") or PROVIDER)
             for k in sorted(got):
                 print("export %s=%s" % (k, shlex.quote(got[k])))
             return 0
@@ -595,7 +685,8 @@ def main(argv):
             print(" ".join(map(shlex.quote, ["--endpoint", t.get("endpoint") or "", "--mcp", ",".join(t.get("mcp") or [])])))
             return 0
         if cmd == "model":
-            print("%s/%s" % (PROVIDER, name_of(spec, cli=opts.get("cli", "opencode"), role=opts.get("role", "worker"))))
+            name = name_of(spec, cli=opts.get("cli", "opencode"), role=opts.get("role", "worker"))
+            print("%s/%s" % (provider_name(opts.get("gen", ""), dry=opts.get("dry") == "1"), name))
             return 0
         if cmd == "merge":
             try:
@@ -608,7 +699,8 @@ def main(argv):
             if lane_env is not None and os.environ.get("FLEET_OC_CONFIG_DIR"):
                 lane_env.setdefault("FLEET_OC_CONFIG_DIR", os.environ["FLEET_OC_CONFIG_DIR"])
             print(json.dumps(merge(occ, spec, gen=opts.get("gen", ""), cwd=opts.get("dir"), env=lane_env,
-                                   text_bytes=int(opts.get("text-bytes") or 0)), separators=(",", ":")))
+                                   text_bytes=int(opts.get("text-bytes") or 0),
+                                   provider=opts.get("provider") or PROVIDER), separators=(",", ":")))
             return 0
     except Refused as e:
         print(str(e))

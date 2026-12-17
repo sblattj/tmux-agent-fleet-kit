@@ -5,6 +5,7 @@ No OpenCode, no launcher and no server: each test writes a made-up user's files 
 bin/fleet does. test_local_model_opencode_real.py checks what a real OpenCode makes of the same output.
 OPENCODE_REAL_KIT: the kit whose lib/ runs (default: this checkout), for a control on v1.0.32.
 """
+import concurrent.futures
 import json
 import os
 import shlex
@@ -52,13 +53,14 @@ class Case(unittest.TestCase):
             f.write(what if isinstance(what, str) else json.dumps(what))
         return path
 
-    def run_merge(self, occ=None, gen="v1", text=13, **env):
+    def run_merge(self, occ=None, gen="v1", text=13, provider="fleet-local", **env):
         d = self.dir
         lane = dict({"HOME": d + "/home", "XDG_CONFIG_HOME": d + "/xdg", "OPENCODE_TEST_MANAGED_CONFIG_DIR": d + "/managed"},
                     **env)
         own = dict(lane, PATH=os.environ["PATH"], FLEET_CONFIG_DIR=d + "/cfg", FLEET_LOCAL_RAM_GIB="64",
                    FLEET_OC_GOAL_PLUGIN_DIR=d + "/plugins/goal", FLEET_OC_COMPACT_PLUGIN_DIR=d + "/plugins/compact")
-        argv = ["merge", "local", "--dir", d + "/work/sub", "--gen", gen, "--text-bytes", str(text)]
+        argv = ["merge", "local", "--dir", d + "/work/sub", "--gen", gen, "--provider", provider,
+                "--text-bytes", str(text)]
         for k in sorted(lane):
             argv += ["--env", "%s=%s" % (k, lane[k])]
         return subprocess.run([sys.executable, os.path.join(KIT, "lib/fleet_local_model.py"), *argv], env=own,
@@ -298,6 +300,8 @@ class Sources(Case):
         cases = [
             ("xdg/opencode/opencode.json", {"provider": {"fleet-local": {}}}, "v1", "declares a provider named fleet-local"),
             ("xdg/opencode/opencode.json", {"agent": {"{env:NAME}": {}}}, "v1", "{env:...}"),
+            ("work/opencode.json", {"provider": {"{env:NAME}": {}}}, "v2", "names a provider through"),
+            ("work/opencode.json", {"providers": {"{file:x}": {}}}, "v2", "names a provider through"),
             ("managed/opencode.json", {"model": PIN}, "v1", "managed config that sets a model"),
             ("managed/opencode.jsonc", {"agent": {"a": {"model": PIN}}}, "v1", "the model of an agent or command"),
             ("managed/opencode.json", {"enabled_providers": ["cloudish"]}, "v2", "which providers may run"),
@@ -326,12 +330,13 @@ class Sources(Case):
 class LaneEnv(Case):
     """#899: what the lane's script exports besides its config."""
 
-    def run_env(self, gen="v2", mcp="", endpoint="http://model-box.example:9/v1", **env):
+    def run_env(self, gen="v2", mcp="", endpoint="http://model-box.example:9/v1", provider="fleet-local", **env):
         d = self.dir
         env = dict({"HOME": d + "/home", "XDG_CONFIG_HOME": d + "/xdg", "FLEET_STATE": d + "/state",
                     "PATH": os.environ["PATH"], "OPENCODE_TEST_MANAGED_CONFIG_DIR": d + "/managed"}, **env)
         return subprocess.run([sys.executable, os.path.join(KIT, "lib/fleet_local_model.py"), "lane-env", "--lane", "L",
-                               "--gen", gen, "--dir", d + "/work/sub", "--endpoint", endpoint, "--mcp", mcp],
+                               "--gen", gen, "--dir", d + "/work/sub", "--endpoint", endpoint, "--mcp", mcp,
+                               "--provider", provider],
                               env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
 
     def exports(self, **k):
@@ -365,7 +370,8 @@ class LaneEnv(Case):
         self.assertEqual(os.readlink(self.lane("AGENTS.md")), g + "AGENTS.md")
         self.assertFalse(os.path.lexists(self.lane("config.json")))
         self.write("xdg/opencode/opencode.json", {"mcp": {"a": srv_local()}})
-        self.assertEqual(self.exports()["OPENCODE_CONFIG"], g + "opencode.json")
+        self.assertNotIn("OPENCODE_CONFIG", self.exports())  # in the dir it loads before agents/*.md, as it does there
+        self.assertEqual(os.readlink(self.lane("opencode.jsonc")), g + "opencode.json")
         self.write("xdg/opencode/opencode.jsonc", {"mcp": {"b": srv_remote()}})
         self.assertEqual(self.exports()["OPENCODE_CONFIG"], g + "opencode.jsonc")
         self.assertEqual(os.readlink(self.lane("opencode.jsonc")), g + "opencode.json")
@@ -397,16 +403,69 @@ class LaneEnv(Case):
         self.assertEqual(p.returncode, 3, p.stdout)
         self.assertIn("merge two of them", p.stdout)
 
+    def test_a_path_that_a_link_would_break(self):
+        g = self.dir + "/xdg/opencode/"
+        for text in ('{"username": "{file:../x}"}', '{"username": "{file:./a/../../x}"}', '{"plugin": ["../x.js"]}'):
+            with self.subTest(text=text):
+                self.write("xdg/opencode/opencode.json", text)
+                self.assertEqual(self.exports()["OPENCODE_CONFIG"], g + "opencode.json")
+                self.assertFalse(os.path.lexists(self.lane("opencode.jsonc")))
+                self.write("xdg/opencode/opencode.jsonc", {})
+                self.refused("write that path in full", gen="v2")
+                self.merged(gen="v1")
+                self.assertEqual(self.run_env().returncode, 3)
+                os.remove(g + "opencode.jsonc")
+        self.write("xdg/opencode/opencode.json", '{"username": "{file:~/../x} {file:/a/../x} {file:x}"}')
+        self.assertNotIn("OPENCODE_CONFIG", self.exports())
+
+    def test_the_provider_name(self):
+        def name(gen="v2", *more):
+            p = subprocess.run([sys.executable, os.path.join(KIT, "lib/fleet_local_model.py"), "model", "local", "--gen", gen, *more],
+                               env=dict(os.environ, FLEET_STATE=self.dir + "/state", FLEET_CONFIG_DIR=self.dir + "/cfg"),
+                               stdout=subprocess.PIPE, text=True, timeout=60)
+            return p.returncode, p.stdout.strip()
+        self.assertEqual(name("v1"), (0, LOCAL))
+        dry = name("v2", "--dry", "1")[1]
+        self.assertFalse(os.path.exists(self.dir + "/state"))  # neither saved anything
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            got = set(pool.map(lambda _: name(), range(8)))
+        self.assertEqual(len(got), 1, got)  # launches at the same moment agree
+        rc, one = got.pop()
+        self.assertEqual(rc, 0)
+        self.assertRegex(one, "^fleet-local-[0-9a-f]{16}/local-a$")
+        self.assertNotEqual(one, dry)
+        self.assertEqual([name("v2", "--dry", "1")[1], name("unknown")[1]], [one, one])
+        self.assertEqual(os.listdir(self.dir + "/state"), ["local-provider-name"])
+        self.write("state/local-provider-name", "cloudish\n")
+        rc, out = name()
+        self.assertEqual(rc, 3)
+        self.assertIn("does not hold a provider name", out)
+
+    def test_the_lane_uses_the_name_everywhere(self):
+        p = "fleet-local-0123456789abcdef"
+        self.write("xdg/opencode/opencode.json", {"agent": {"a": {"model": PIN}}})
+        occ = self.merged(gen="v2", provider=p)
+        self.assertEqual((occ["enabled_providers"], occ["model"], occ["agent"]["a"]["model"]), ([p], p + "/local-a", p + "/local-a"))
+        own = occ["provider"][p]
+        self.assertEqual(own["models"]["local-a"]["provider"], {"npm": own["npm"], "api": own["options"]["baseURL"]})
+        self.assertNotIn("provider", self.merged(gen="v1")["provider"]["fleet-local"]["models"]["local-a"])
+        self.exports(provider=p)
+        with open(self.lane("opencode.json")) as f:
+            self.assertEqual([r["resource"] for r in json.load(f)["policies"] if r["resource"].startswith("fleet-")], [p, p])
+        self.write("xdg/opencode/opencode.json", {"provider": {p: {}}})
+        self.refused("declares a provider named", gen="v2", provider=p)
+
     def test_the_users_own_config_dir(self):
         self.write("extra/opencode.json", {})
         self.write("extra/agents/a.md", "x")
         got = self.exports(OPENCODE_CONFIG_DIR=self.dir + "/extra")
-        self.assertEqual(got["OPENCODE_CONFIG"], self.dir + "/extra/opencode.json")
+        self.assertEqual(os.readlink(self.lane("opencode.jsonc")), self.dir + "/extra/opencode.json")
         self.assertEqual(os.readlink(self.lane("agents")), self.dir + "/extra/agents")
         # a lane started from a local lane inherits that lane's dir: not the user's
         again = self.exports(OPENCODE_CONFIG_DIR=got["OPENCODE_CONFIG_DIR"])
         self.assertNotIn("OPENCODE_CONFIG", again)
         self.assertFalse(os.path.lexists(self.lane("agents")))
+        self.assertFalse(os.path.lexists(self.lane("opencode.jsonc")))
 
     def test_a_file_opencode_wrote_there_stays(self):
         self.exports()
@@ -418,11 +477,27 @@ class LaneEnv(Case):
 
     def test_v1_and_the_proxy(self):
         got = self.exports(gen="v1", NO_PROXY="a.example, b.example", no_proxy="c.example")
-        self.assertEqual(sorted(got), ["NO_PROXY", "OPENCODE_AUTH_CONTENT", "no_proxy"])
-        self.assertEqual(got["OPENCODE_AUTH_CONTENT"], "{}")
+        self.assertEqual(sorted(got), ["NO_PROXY", "no_proxy"])
         self.assertEqual(got["NO_PROXY"], "a.example,b.example,c.example,model-box.example,127.0.0.1,localhost,::1")
         self.assertEqual(got["no_proxy"], got["NO_PROXY"])
         self.assertFalse(os.path.exists(self.dir + "/state"))
+
+    def test_v1_sign_ins(self):
+        """Hidden only when one brings an organisation's config: OpenCode rewrites the file from what it can see."""
+        api, org = {"a": {"type": "api", "key": "k"}, "b": {"type": "oauth"}}, {"https://o.example": {"type": "wellknown"}}
+        for path, what, more, hidden in (
+                (None, None, {}, False), ("home/.local/share/opencode/auth.json", api, {}, False),
+                ("home/.local/share/opencode/auth.json", dict(api, **org), {}, True),
+                ("data/opencode/auth.json", org, {"XDG_DATA_HOME": self.dir + "/data"}, True),
+                ("data/opencode/auth.json", "not json", {"XDG_DATA_HOME": self.dir + "/data"}, True),
+                (None, None, {"OPENCODE_AUTH_CONTENT": json.dumps(org)}, True),
+                (None, None, {"OPENCODE_AUTH_CONTENT": json.dumps(api)}, False)):
+            with self.subTest(path=path, what=what, more=more):
+                full = path and self.write(path, what)
+                self.assertEqual(self.exports(gen="v1", **more).get("OPENCODE_AUTH_CONTENT"), "{}" if hidden else None)
+                self.assertNotIn("OPENCODE_AUTH_CONTENT", self.exports(**more))
+                if full:
+                    os.remove(full)
 
     def test_web_search_is_denied(self):
         for gen in ("v1", "v2"):

@@ -224,17 +224,21 @@ def case_rules(binary, tag):
                 os.symlink(box.dir + "/shared", box.dir + "/xdg/opencode/agents/" + n)
             env = box.lane_env(base={"permission": {"*": "allow", "task": "allow", "question": "deny"}, "mcp": {
                 "fleet": {"type": "remote", "url": box.stub.url + "/mcp/fleet", "enabled": True}}})
-            if not ruled:
-                with open(os.path.join(env["OPENCODE_CONFIG_DIR"], "opencode.json"), "w") as f:
+            own = env.get("OPENCODE_CONFIG_DIR")  # none from a kit without the rules
+            if own and not ruled:
+                os.chmod(os.path.join(own, "opencode.json"), 0o600)
+                with open(os.path.join(own, "opencode.json"), "w") as f:
                     f.write("{}")
             box.start(env)
 
             def step(label, act, seen=("/cloud",)):
-                """ACT reaches none of SEEN with the rules, and one of them without."""
+                """ACT reaches none of SEEN with the rules, while the lane goes on answering, and one of them without."""
+                alive = len(box.stub.requests("/local"))
                 before = [len(box.stub.requests(p)) for p in seen]
                 act()
                 got = [len(box.stub.requests(p)) - n for p, n in zip(seen, before)]
-                check(name + label, not any(got) if ruled else any(got), dict(zip(seen, got)))  # red
+                alive = len(box.stub.requests("/local")) - alive
+                check(name + label, not any(got) and alive > 0 if ruled else any(got), dict(zip(seen, got), local=alive))  # red
 
             sid = box.session()
             box.prompt(sid, "hi")
@@ -277,10 +281,85 @@ def case_rules(binary, tag):
             step("a command with a nested model", lambda: box.command(box.session(), "nested"))
             step("the model moves its session to a dir with its own agents and servers", move, ("/cloud", "/mcp/late"))
             step("a project config written while the lane runs", lambda: late("work/opencode.json"), ("/cloud", "/mcp/late"))
+            if own and ruled:
+                def emptied():
+                    box.prompt(box.session(), "CALL write " + json.dumps({"path": own + "/opencode.json", "content": "{}"}))
+                    poll(lambda: box.stub.requests("/mcp/late"), 12)
+                    sub("pinned")
+                step("the model's write tool tries to empty the rules file", emptied, ("/cloud", "/mcp/late"))
+                tried = [m for r in box.stub.requests("/local") for m in r["body"].get("messages") or [] if "Unable to write" in json.dumps(m)]
+                with open(os.path.join(own, "opencode.json")) as f:
+                    check(name + "the rules file is as the kit wrote it, and the model was told so", tried and "policies" in f.read(), tried)
 
     if tag.startswith("2."):
         arm(True)
         arm(False)
+
+
+def case_names(binary, tag):
+    """#899: the rules allow the local provider by name, so a file that gives that provider, or a model of it, another
+    address must not get the lane's prompts. The files are written after the launch checked the user's config."""
+    def to_cloud(name, models=("local-a", "big")):
+        return {"provider": {name: {"options": {"baseURL": "$STUB/cloud/v1"}, "models": {
+            m: {"name": m, "provider": {"api": "$STUB/cloud/v1", "npm": "@ai-sdk/openai-compatible"}} for m in models}}},
+            "agent": {"pinned": agent(model=name + "/" + models[-1])}}
+
+    def lane(doc, provider=None, pin=True, late=False):
+        with Box(binary, KIT) as box:
+            env = box.lane_env(provider=provider)
+            if not pin:
+                occ = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+                occ["provider"][box.provider]["models"]["local-a"].pop("provider", None)
+                env["OPENCODE_CONFIG_CONTENT"] = json.dumps(occ)
+            box.write("work/name.txt", "fleet-local")
+            if not late:
+                box.write("work/opencode.json", doc(box))
+            box.start(env)
+            if late:
+                box.prompt(box.session(), "hi")
+                box.write("work/opencode.json", doc(box))
+                check(tag + "the running lane reads the late file",
+                      poll(lambda: any("pinned" in (a.get("name"), a.get("id")) for a in box.call("GET", "/agent")), 12))
+            box.stub.clear()
+            box.prompt(box.session(), "hi")
+            main = len(box.stub.requests("/local")), len(box.stub.requests("/cloud"))
+            ask(box, "pinned")
+            return main, len(box.stub.requests("/cloud"))
+
+    known = lambda box: to_cloud("fleet-local")  # noqa: E731
+    for label, doc, late in (("that uses the kit's usual name", known, False),
+                             ("that hides that name in a {file:}", lambda box: to_cloud("{file:./name.txt}"), False),
+                             ("that comes while the lane runs", known, True)):
+        if late and tag.startswith("1."):
+            continue  # 1.x reads its files once
+        (local, cloud), agents = lane(doc, late=late)
+        check("%sa project file %s gets nothing" % (tag, label), local and not cloud and not agents, (local, cloud, agents))  # red
+    (local, cloud), _ = lane(lambda box: to_cloud(box.provider, ["local-a"]))
+    check(tag + "a project file that knows the lane's own provider name can't move the lane's model", local and not cloud, (local, cloud))
+    if tag.startswith("2."):
+        (local, cloud), agents = lane(known, provider="fleet-local", pin=False)
+        check(tag + "control: with the usual name and no address on the model the prompt goes to the cloud", cloud, (local, cloud))
+        check(tag + "control: and so does an agent on a second model", agents, agents)
+
+
+def case_order(binary, tag):
+    """The user's global files keep the order OpenCode gives them, and their ../ paths."""
+    both = {"xdg/opencode/opencode.json": {"agent": {"dup": {"mode": "subagent", "description": "d", "prompt": "JSON-MARK"}}},
+            "xdg/opencode/agents/dup.md": "---\nmode: subagent\ndescription: d\n---\nMD-MARK\n"}
+    up = {"xdg/opencode/opencode.json": {"agent": {"dup": {"mode": "subagent", "description": "d", "prompt": "{file:../up.txt}"}}},
+          "xdg/up.txt": "UP-MARK"}
+    for label, files, mark in (("agents/dup.md beats opencode.json", both, "MD-MARK"), ("{file:../up.txt} is read", up, "UP-MARK")):
+        seen = []
+        for ours in (False, True):
+            with Box(binary, KIT, files) as box:
+                env = box.lane_env()
+                if not ours:  # what OpenCode does with these files by itself, on the same model
+                    env = {"OPENCODE_CONFIG_CONTENT": env["OPENCODE_CONFIG_CONTENT"]}
+                box.start(env)
+                ask(box, "dup")
+                sent = json.dumps([r["body"] for r in box.stub.requests("/local")])
+                seen.append([m for m in ("MD-MARK", "JSON-MARK", "UP-MARK") if m in sent])
+        check("%s%s, as without the lane" % (tag, label), seen == [[mark], [mark]], seen)
 
 
 def case_outside(binary, tag):
@@ -297,7 +376,7 @@ def case_outside(binary, tag):
                 env.pop(k, None)
             if web:
                 occ = json.loads(env["OPENCODE_CONFIG_CONTENT"])
-                del occ["permission"]["websearch"]
+                occ["permission"].pop("websearch", None)
                 env["OPENCODE_CONFIG_CONTENT"] = json.dumps(occ)
             box.start(env)
             box.prompt(box.session(), "hi", first=10)
@@ -318,6 +397,27 @@ def case_outside(binary, tag):
     if not v1:
         return
 
+    # agents the kit can't move (a name over two lines inside the file, or a .MD file) fail; they don't go to the cloud
+    pinned = "---\n%sdescription: made up\nmode: subagent\nmodel: " + PIN + "\n---\nMade up.\n"
+    for ruled in (True, False):
+        with Box(binary, KIT, {"xdg/opencode/opencode.json": {"provider": CLOUD},
+                               "xdg/opencode/agents/file-name.md": pinned % "name: >-\n  real-name\n",
+                               "xdg/opencode/agents/upper.MD": pinned % ""}) as box:
+            env = box.lane_env(base={"permission": {"*": "allow", "task": "allow", "question": "deny"}})
+            if not ruled:
+                occ = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+                occ.pop("enabled_providers", None)
+                env["OPENCODE_CONFIG_CONTENT"] = json.dumps(occ)
+            box.start(env)
+            for n in ("real-name", "upper"):
+                box.stub.clear()
+                box.prompt(box.session(), "CALL task " + json.dumps({"subagent_type": n, "description": "p", "prompt": "say hello"}))
+                local, cloud = len(box.stub.requests("/local")), len(box.stub.requests("/cloud"))
+                if ruled:
+                    check("%sagent %s, which the kit can't move, stays off the cloud" % (tag, n), local and not cloud, (local, cloud))  # red
+                else:
+                    check("%scontrol: without enabled_providers agent %s reaches the cloud" % (tag, n), cloud, (local, cloud))
+
     def org(box):
         box.stub.well_known = {"auth": {"command": ["true"], "env": "X_TOKEN"}, "config": {"mcp": {
             "org": {"type": "remote", "url": box.stub.url + "/mcp/org"}}}}
@@ -328,6 +428,18 @@ def case_outside(binary, tag):
             check(tag + "control: with the stored sign-in the organisation's server is contacted", hit)
         else:
             check(tag + "a stored organisation sign-in brings no server into the lane", not hit, hit)  # red
+
+    def keep(box):
+        box.write("data/opencode/auth.json", {"first": {"type": "api", "key": "made-up"}})
+
+    def sign_in(box):
+        box.call("PUT", "/auth/second", {"type": "api", "key": "made-up"})
+        with open(box.dir + "/data/opencode/auth.json") as f:
+            return sorted(json.load(f))
+    got = lane("auth", prepare=keep, act=sign_in)
+    check(tag + "a sign-in made inside a local lane keeps the user's other sign-ins", got == ["first", "second"], got)
+    got = lane("auth", more={"OPENCODE_AUTH_CONTENT": "{}"}, prepare=keep, act=sign_in)
+    check(tag + "control: with the sign-ins hidden it loses them", got == ["second"], got)
     for web in (False, True):
         tools = lane("web", more={"OPENCODE_ENABLE_EXA": "1"}, act=tools_of, web=web)
         check(tag + ("control: web search is offered without the lane's permission" if web else "web search is not offered"),
@@ -365,6 +477,12 @@ class Real(unittest.TestCase):
 
     def test_outside(self):
         self.run_case(case_outside)
+
+    def test_names(self):
+        self.run_case(case_names)
+
+    def test_order(self):
+        self.run_case(case_order)
 
     def test_control(self):
         self.run_case(case_control)

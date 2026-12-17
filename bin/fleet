@@ -651,7 +651,7 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
       lmv=$(launch_config_env "$lmk")
       [ -z "$lmv" ] || lmargs+=(--env "$lmk=$lmv")
     done
-    occ=$(python3 "$ROOT/lib/fleet_local_model.py" merge "$localm" --dir "$dir" --gen "${ocgen:-unknown}" \
+    occ=$(python3 "$ROOT/lib/fleet_local_model.py" merge "$localm" --dir "$dir" --gen "${ocgen:-unknown}" --provider "${ocmodel%%/*}" \
       --text-bytes $(( $(printf '%s' "$lmtext" | wc -c) + $(cat "$ROOT/roles/$role.md" 2>/dev/null | wc -c) )) \
       ${lmargs[@]+"${lmargs[@]}"} <<< "$occ") || die "${occ#FAIL }"
   fi
@@ -664,7 +664,7 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
     # script runs it after every other export, so it sees the lane's real env and no --env undoes it.
     lmfixed=$(python3 "$ROOT/lib/fleet_local_model.py" lane-args) || die "--model $localm: could not read [local_models]"
     localenv="
-fleet_local_env=\$(python3 $(printf '%q' "$ROOT/lib/fleet_local_model.py") lane-env --lane $name --gen ${ocgen:-unknown} --dir $(printf '%q' "$dir") $lmfixed) || { printf '%s\n' \"\$fleet_local_env\" >&2; exit 3; }
+fleet_local_env=\$(python3 $(printf '%q' "$ROOT/lib/fleet_local_model.py") lane-env --lane $name --gen ${ocgen:-unknown} --provider ${ocmodel%%/*} --dir $(printf '%q' "$dir") $lmfixed) || { printf '%s\n' \"\$fleet_local_env\" >&2; exit 3; }
 eval \"\$fleet_local_env\"; unset fleet_local_env"
     ksrc=$(python3 "$ROOT/lib/fleet_local_model.py" key-source) || ksrc=
     if [ -n "$ksrc" ]; then
@@ -1557,14 +1557,15 @@ cmd_launch() {
   fi
 
   # issue #760: `local` or `local:NAME` (flag, roles.toml or a reopen's saved model) is a model served on the box
-  # itself. The roster keeps the spec, so a reopen resolves it again; OpenCode gets ocmodel (fleet-local/NAME), and
+  # itself. The roster keeps the spec, so a reopen resolves it again; OpenCode gets ocmodel (PROVIDER/NAME; the
+  # provider is settled below, once the OpenCode version is known), and
   # opencode_lane_config adds the provider, both plugins and the cap (lib/fleet_local_model.py). Refused when the box
   # has [local_models] off, on any other CLI, on a probe lane or for a name outside its models list.
   local ocmodel=$model localm= localenv=
   case $model in
     local|local:*)
       localm=$model
-      ocmodel=$(python3 "$ROOT/lib/fleet_local_model.py" model "$model" --cli "$cli" --role "${role:-worker}") \
+      ocmodel=$(python3 "$ROOT/lib/fleet_local_model.py" model "$model" --cli "$cli" --role "${role:-worker}" --gen v1) \
         || die "${ocmodel#FAIL }"
       ;;
   esac
@@ -1784,6 +1785,10 @@ cmd_launch() {
     need python3; port=$(free_port)
     if [ "$transport" != acp ] || [ -z "${FLEET_ACP_AGENT_CMD:-}" ]; then # issue #389: v1 and v2 start differently
       ocgen=$(python3 "$ROOT/lib/fleet_opencode.py" detect "$bin" 2>&1) || die "opencode: $ocgen"
+    fi
+    if [ -n "$localm" ]; then # issue #899: on v2 a provider name of this box's own, kept in the state dir
+      ocmodel=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_local_model.py" model "$localm" --role "${role:-worker}" \
+        --gen "${ocgen:-unknown}" --dry "$dry") || die "${ocmodel#FAIL }"
     fi
   fi
 
