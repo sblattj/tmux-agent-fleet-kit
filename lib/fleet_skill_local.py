@@ -7,6 +7,8 @@ the skill's own text, and where the two conflict the add-on wins. Nothing in the
 
   fleet skills local <name>     print the add-on (with a one-line header), or nothing; exit 0 either way
   fleet skills path <name>      print the add-on path for <name> (whether or not it exists)
+  fleet skills show <name>      print the kit's own SKILL.md for <name>, for a CLI the kit installs no skills into
+                                (codex, kiro, opencode); exit 1 when the kit has no such skill
   fleet skills local --hook     Claude Code PostToolUse hook (matcher "Skill"): read the hook JSON on stdin, and when
                                 the loaded skill has an add-on, print it as hookSpecificOutput.additionalContext.
                                 Prints nothing otherwise, and always exits 0 so a broken add-on never blocks a session.
@@ -73,6 +75,20 @@ def find(skill):
     return None
 
 
+def show(skill):
+    """Refs #527: role texts point at kit skills, and codex, kiro and opencode have no copy of them to load."""
+    root = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "skills")
+    for n in candidates(skill):
+        p = os.path.join(root, n, "SKILL.md")
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8") as f:
+                sys.stdout.write(f.read())
+            return 0
+    sys.stderr.write("fleet skills show: the kit has no skill %s; it has: %s\n" % (skill, ", ".join(
+        sorted(d for d in os.listdir(root) if os.path.isfile(os.path.join(root, d, "SKILL.md"))))))
+    return 1
+
+
 def render(skill, hit):
     n, p, text = hit
     head = ("Local add-on for the %s skill, from %s. Follow it as part of that skill; where it conflicts "
@@ -101,7 +117,7 @@ def hook():
 
 
 def usage():
-    sys.stderr.write("usage: fleet skills local <name> | fleet skills local --hook | fleet skills path <name>\n")
+    sys.stderr.write("usage: fleet skills local <name> | fleet skills local --hook | fleet skills path|show <name>\n")
     return 2
 
 
@@ -115,6 +131,8 @@ def main(argv):
             return hook()
         except Exception:
             return 0
+    if verb == "show" and len(rest) == 1 and not rest[0].startswith("-"):
+        return show(rest[0])
     if verb in ("local", "path") and len(rest) == 1 and not rest[0].startswith("-"):
         if verb == "path":
             c = candidates(rest[0])

@@ -68,6 +68,15 @@ has "FLEET_CONFIG_DIR: local reads it there" "$(FLEET_CONFIG_DIR=$tmp/cfg "$F" s
 eq "FLEET_CONFIG_DIR: path" "$(FLEET_CONFIG_DIR=$tmp/cfg "$F" skills path "$S")" "$tmp/cfg/skills/$S.local.md"
 eq "usage: exit 2" "$("$F" skills bogus >/dev/null 2>&1; echo $?)" 2
 
+# ---- refs #527: codex, kiro and opencode have no kit skills installed, so the DECIDE texts name a command that prints one
+eq "show: the kit's own SKILL.md" "$("$F" skills show "$S" | shasum)" "$(shasum < "$SRC/skills/$S/SKILL.md")"
+eq "show: the fleet:<name> form too" "$("$F" skills show "fleet:$S" | shasum)" "$(shasum < "$SRC/skills/$S/SKILL.md")"
+eq "show: an unknown skill exits 1" "$("$F" skills show no-such-skill >/dev/null 2>&1; echo $?)" 1
+eq "show: a name with a path is refused" "$("$F" skills show ../roles >/dev/null 2>&1; echo $?)" 1
+for f in roles/decide.md roles/decide.codex.toml bin/fleet-desks; do
+  if grep -qF "fleet skills show $S" "$SRC/$f"; then pass "$f names fleet skills show"; else fail "$f names fleet skills show"; fi
+done
+
 # ---- every kit SKILL.md points at its add-on; every lane role (not the probe) wires the hook
 for f in "$SRC"/skills/*/SKILL.md; do
   n=$(basename "$(dirname "$f")")

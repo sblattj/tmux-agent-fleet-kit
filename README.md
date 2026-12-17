@@ -364,7 +364,7 @@ Try anything first with `fleet launch --dry-run ...` (prints the window script, 
 
 ## Local add-ons for skills
 
-To tune a skill on one host without forking it, write `${FLEET_CONFIG_DIR:-~/.config/fleet}/skills/<name>.local.md` (for example `~/.config/fleet/skills/running-the-decisions-desk.local.md`). It is read on top of the skill, and where the two conflict the add-on wins. `fleet skills local <name>` prints it (or nothing, when there is none) and `fleet skills path <name>` prints where it goes.
+To tune a skill on one host without forking it, write `${FLEET_CONFIG_DIR:-~/.config/fleet}/skills/<name>.local.md` (for example `~/.config/fleet/skills/running-the-decisions-desk.local.md`). It is read on top of the skill, and where the two conflict the add-on wins. `fleet skills local <name>` prints it (or nothing, when there is none) and `fleet skills path <name>` prints where it goes. `fleet skills show <name>` prints the kit's own `SKILL.md`, for codex, Kiro and OpenCode, which get no copy of the skills.
 
 - Every kit `SKILL.md` has a line that tells the agent to run `fleet skills local <name>`, so this works for copied, linked and plugin skills (`fleet:<name>`), in any CLI.
 - Claude Code sessions outside the fleet get it from the plugin's own `PostToolUse` hook (it does nothing inside a lane). Fleet Claude lanes get it from a `PostToolUse` hook on the `Skill` tool in each role's settings (`fleet skills local --hook`). The hook sees every skill load, so a skill from another package gets its add-on too: a plugin skill `pkg:name` reads `pkg:name.local.md`, else `name.local.md`.
