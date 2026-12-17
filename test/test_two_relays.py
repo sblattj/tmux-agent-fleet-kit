@@ -525,6 +525,21 @@ class TestLocalParts(unittest.TestCase):
             self.relay.load_config()
             shutil.rmtree(os.path.join(self.state, "relays", other))
 
+    def test_a_broken_further_relay_does_not_stop_another_further_one(self):
+        for other in ("alfa", "zeta"):
+            path = self.write(other, "other", {}, endpoint="http://127.0.0.1:11")
+            with open(path) as f:
+                good = json.load(f)
+            bad = ["[" * 200000, "{", "7"] + [json.dumps(dict(good, **{part: dict(good[part], **{key: "/x\0y"})}))
+                                              for part, key in (("self", "files_dir"), ("self", "key_file"),
+                                                                ("relay", "token_file"), ("relay", "endpoint"))]
+            for text in bad:
+                with open(path, "w") as f:
+                    f.write(text)
+                with self.subTest(other + " " + text[:200]), self.relay.on_relay(LABEL):
+                    self.relay.load_config()
+            shutil.rmtree(os.path.join(self.state, "relays", other))
+
     def test_a_broken_further_relay_holds_up_nothing_on_the_first(self):
         import fleet_relay_agent as agent
         with open(self.second) as f:

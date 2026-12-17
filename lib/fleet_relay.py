@@ -487,14 +487,14 @@ def _same_secret(a, b):
     """The same file, or two files that hold the same value (a copied token is still one token)."""
     if not (isinstance(a, str) and isinstance(b, str) and a and b):
         return False
-    a, b = (os.path.realpath(os.path.expanduser(p)) for p in (a, b))
-    if a == b:
-        return True
     try:
+        a, b = (os.path.realpath(os.path.expanduser(p)) for p in (a, b))
+        if a == b:
+            return True
         with open(a, "rb") as one, open(b, "rb") as two:
             value = one.read(4096).strip()
             return bool(value) and value == two.read(4096).strip()
-    except OSError:
+    except (OSError, ValueError):
         return False  # the one that can't be read is refused where it is used
 
 
@@ -527,13 +527,16 @@ def _check_apart(me, relay, files_dir):
             try:
                 with open(config_path()) as f:
                     doc = json.load(f)
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 doc = {}
             doc = doc if isinstance(doc, dict) else {}
             their_me = doc.get("self") if isinstance(doc.get("self"), dict) else {}
             their_relay = doc.get("relay") if isinstance(doc.get("relay"), dict) else {}
             theirs = their_me.get("files_dir")
-            other = _folder(drop_root(theirs if isinstance(theirs, str) else None))
+            try:
+                other = _folder(drop_root(theirs if isinstance(theirs, str) else None))
+            except ValueError:  # no folder at all (a NUL in it): that relay can't put a file there
+                other = None
         if _same_secret(relay.get("token_file"), their_relay.get("token_file")):
             raise RelayError("relay.json relay.token_file is also relay %s's; each relay needs its own token"
                              % shown(label))
@@ -541,7 +544,7 @@ def _check_apart(me, relay, files_dir):
             raise RelayError("relay.json self.key_file is also relay %s's; each relay needs its own key" % shown(label))
         if same_endpoint(relay.get("endpoint"), their_relay.get("endpoint")):
             raise RelayError("relay.json relay.endpoint is also relay %s's: that is one relay, not two" % shown(label))
-        if os.path.commonpath([mine, other]) in (mine, other):
+        if other and os.path.commonpath([mine, other]) in (mine, other):
             raise RelayError("relay.json self.files_dir %s is also where relay %s puts its files; give each relay its "
                              "own directory" % (mine, shown(label)))
 
