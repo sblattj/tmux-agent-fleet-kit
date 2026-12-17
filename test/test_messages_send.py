@@ -264,6 +264,15 @@ class Scratch(unittest.TestCase):
                 self.send("r%d" % n, rc=1)
                 self.assertEqual(self.state_of("r%d" % n), "verified")
         self.assertEqual(self.presses(), [])
+        with sqlite3.connect(str(self.db)) as db:  # the same number answers by SMS: another chat in the database
+            sms = "SMS;-;" + PERSON.split(";")[2]
+            db.execute("INSERT INTO chat (guid, style, chat_identifier) VALUES (?,45,?)", (sms, PERSON.split(";")[2]))
+        db.close()
+        self.ready("sms")
+        self.approve("sms")
+        self.arrives(40, chat=sms)
+        self.assertIn("1 new message", self.send("sms", rc=1))
+        self.assertEqual(self.presses(), [])
         self.ready("other", thread=GROUP)  # control: a reply in another chat stops nothing
         self.approve("other")
         self.arrives(50)

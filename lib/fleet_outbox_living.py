@@ -1093,7 +1093,7 @@ def stop_for_reply(d, m, ap, stop):
            hashlib.sha256(("not-sent " + ap["approval"]).encode()).hexdigest()[:32])
     ob.save_ledger(d)
     ob.log("not-sent", m, attempt=ap["approval"], settledBy=ob.replies.STOPPED, **{
-        k: v for k, v in stop.items() if k in ("new", "edited", "gone", "newest", "unread")})
+        k: v for k, v in stop.items() if k in ("new", "edited", "gone", "older", "newest", "seen", "unread")})
 
 
 def stop_line(stop):

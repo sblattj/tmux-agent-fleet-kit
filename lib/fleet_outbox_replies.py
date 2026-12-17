@@ -16,13 +16,16 @@ with the chat's newest messages since {since}, at least the newest 50 when there
 counts as its content: when one changes, the message was edited. "format": "whosaid" reads `whosaid teams live --json`
 and takes as_of from `status`, `whosaid teams status --json`.
 
-Only ids, times and hashes are kept. No text reaches the ledger, the approvals, a log or a message to DECIDE."""
+Times carry their zone (Z or an offset); one without is refused. Only ids, times and hashes are kept. No text reaches the ledger, the approvals, a log or a message to DECIDE."""
+import calendar
 import hashlib
 import json
+import re
 import time
 
 import fleet_jira_send as jira
 import fleet_messages_send as messages
+import fleet_outbox_living as living
 
 ob = None  # the outbox core, set by bind()
 APPS = ("teams", "messages", "jira")
@@ -32,6 +35,7 @@ MAX_AGE = {"fleet": 120, "whosaid": 600}  # seconds as_of may be old; a Teams ca
 READ_TIMEOUT = 30
 STALE_CHECK = 10           # seconds between the end of the check and the spend
 STOPPED = "new-reply"      # outcomeBy of an approval this check used up
+WHEN = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(?:Z|([+-])(\d\d):?(\d\d))")
 
 
 class Unread(Exception):
@@ -39,9 +43,9 @@ class Unread(Exception):
     auth = None
 
 
-def bind(core):
+def bind(names):
     global ob
-    ob = core
+    ob = living.Core(names)
 
 
 def read_config(cfg, path):
@@ -136,8 +140,20 @@ def run(argv, mid, fields=None):
         raise Unread("the read printed no single JSON object")
 
 
+def when(at):
+    """Epoch seconds of an ISO time that names its zone, else None: a local time would be hours off without a word."""
+    got = WHEN.fullmatch(at) if isinstance(at, str) else None
+    if not got:
+        return None
+    off = (int(got[3]) * 60 + int(got[4])) * 60 if got[2] else 0
+    return calendar.timegm(time.strptime(got[1], "%Y-%m-%dT%H:%M:%S")) - (-off if got[2] == "-" else off)
+
+
 def from_command(spec, thread, since, mid):
+    """(complete up to, messages, how many there are)"""
     fields = {"thread": thread, "since": ob.iso(since)}
+    # before the messages: a cache rewritten between the two reads must not vouch for the older list
+    status = run(spec["status"], mid) if spec["format"] == "whosaid" else None
     got = run(spec["command"], mid, fields)
     rows = got.get("messages") if isinstance(got, dict) else None
     if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
@@ -146,7 +162,7 @@ def from_command(spec, thread, since, mid):
         if got.get("chat") != thread:
             raise Unread("the read was of another chat")
         return got.get("as_of"), [
-            (x.get("id"), x.get("at"), x.get("own"), digest(x.get("id"), x)) for x in rows]
+            (x.get("id"), x.get("at"), x.get("own"), digest(x.get("id"), x)) for x in rows], len(rows)
     # whosaid teams live exits 0 with nothing to show for a chat it doesn't hold, so an empty list proves nothing
     if not rows:
         raise Unread("the read found no message of this chat in the last %d days" % (SPAN // 86400))
@@ -155,34 +171,37 @@ def from_command(spec, thread, since, mid):
     total = got.get("total")
     if type(total) is not int or len(rows) < min(total, KEEP):
         raise Unread("the read was cut short: its --limit must be at least %d" % KEEP)
-    status = run(spec["status"], mid)
     try:
         parsed = [(x.get("message_id"), ob.iso(x["epoch_ms"] / 1000), x.get("self"),
                    digest(x.get("message_id"), x.get("author_mri") or x.get("author"), x.get("text"), x.get("edited"),
                           x.get("edited_ms"), len(x.get("attachments") or []))) for x in rows]
-    except (KeyError, TypeError, ValueError, OverflowError):
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
         raise Unread("the read named a message without a time")
-    return status.get("written_at") if isinstance(status, dict) else None, parsed
+    return status.get("written_at") if isinstance(status, dict) else None, parsed, total
 
 
 def from_messages(chat, since):
-    """The Mac's own Messages database. Tapbacks, edits and unsends are rows or columns there, so they count."""
+    """The Mac's own Messages database. Tapbacks, edits and unsends are rows or columns there, so they count. One address
+    has a chat per service (iMessage, SMS, RCS), and an answer can come in on any of them."""
     have = {r[1] for r in messages.query("PRAGMA table_info(message)") or []}
     extra = [c for c in ("date_edited", "date_retracted", "is_empty") if c in have]
     if not messages.query("SELECT 1 FROM chat WHERE guid = ?", (chat,)):
         raise Unread("the Messages database can't be read or doesn't hold this chat")
+    as_of = ob.iso()
     rows = messages.query(
         "SELECT DISTINCT m.guid, m.date, m.is_from_me%s FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID "
-        "JOIN chat c ON c.ROWID = j.chat_id WHERE c.guid = ? AND m.date >= ? ORDER BY m.date DESC, m.ROWID DESC LIMIT %d"
-        % ("".join(", m." + c for c in extra), KEEP), (chat, int((since - messages.EPOCH_2001) * 10 ** 9)))
+        "JOIN chat c ON c.ROWID = j.chat_id WHERE (c.guid = ? OR (c.chat_identifier != '' AND c.chat_identifier = "
+        "(SELECT chat_identifier FROM chat WHERE guid = ?))) AND m.date >= ?"
+        % "".join(", m." + c for c in extra), (chat, chat, int((since - messages.EPOCH_2001) * 10 ** 9)))
     if rows is None:
         raise Unread("the Messages database can't be read")
-    return ob.iso(), [(r[0], ob.iso(r[1] / 10 ** 9 + messages.EPOCH_2001), bool(r[2]), digest(r[0], *r[2:]))
-                      for r in rows]
+    return as_of, [(r[0], ob.iso(r[1] / 10 ** 9 + messages.EPOCH_2001), bool(r[2]), digest(r[0], *r[2:]))
+                      for r in rows], len(rows)
 
 
 def from_jira(cfg, key):
     block = cfg["jira"]
+    as_of = ob.iso()
     try:
         rows, total = jira.comments(jira.api_of(block["api"]), key, jira.header(block["auth"], jira.token_of(block["auth"])),
                                     KEEP)
@@ -199,11 +218,19 @@ def from_jira(cfg, key):
         author = x.get("author") if isinstance(x.get("author"), dict) else {}
         out.append((x.get("id"), x.get("created"), False, digest(
             x.get("id"), author.get("accountId") or author.get("name"), x.get("updated"), x.get("body"))))
-    return ob.iso(), out
+    return as_of, out, total
 
 
 def read(cfg, app, binding, mid, since=None):
-    """The chat as it is now: {"source", "chat", "since", "asOf", "at", "ids": [[id, hash, time, own]]}, newest first."""
+    """The chat as it is now: {"source", "chat", "since", "asOf", "at", "ids": [[id, hash, time, own]], "all"}, newest
+    first. "all" is how many messages there are and one hash over every one that was read, for those past KEEP."""
+    try:
+        return _read(cfg, app, binding, mid, since)
+    except (ArithmeticError, AttributeError, LookupError, OSError, RecursionError, TypeError, ValueError):
+        raise Unread("the read gave something that isn't a list of messages")
+
+
+def _read(cfg, app, binding, mid, since):
     how, why = source(cfg, app)
     since = int(ob.now() - SPAN) if since is None else since
     if how in (None, "missing"):
@@ -214,32 +241,35 @@ def read(cfg, app, binding, mid, since=None):
         raise Unread("the draft names no thread id")
     if how == "command":
         spec = cfg["replies"][app]
-        as_of, rows = from_command(spec, thread, since, mid)
+        as_of, rows, total = from_command(spec, thread, since, mid)
         age = spec["max_age"]
     else:
-        as_of, rows = from_messages(chat, since) if how == "messages" else from_jira(cfg, thread)
+        as_of, rows, total = from_messages(chat, since) if how == "messages" else from_jira(cfg, thread)
         age = MAX_AGE["fleet"]
-    seen = ob.parse_iso(as_of)
+    seen = when(as_of)
     if seen is None or seen > ob.now() + 60:
         raise Unread("the read doesn't say up to when it is complete")
     if ob.now() - seen > age:
         raise Unread("what was read is %d minutes old" % max(1, (ob.now() - seen) // 60))
     ids = []
     for key, at, own, mark in rows:
-        when = ob.parse_iso(at)
-        if not (isinstance(key, str) and 0 < len(key) <= 200) or when is None or type(own) is not bool:
-            raise Unread("the read named a message without an id, a time or an owner")
-        ids.append([key, mark, when, own])
+        t = when(at)
+        if not (isinstance(key, str) and 0 < len(key) <= 200) or t is None or type(own) is not bool:
+            raise Unread("the read named a message without an id, a time with its zone, or an owner")
+        ids.append([key, mark, t, own])
     if len({x[0] for x in ids}) != len(ids):
         raise Unread("the read named one message twice")
     ids.sort(key=lambda x: (-x[2], x[0]))
-    return {"source": how, "chat": chat, "since": since, "asOf": ob.iso(seen), "at": ob.iso(), "ids": ids[:KEEP]}
+    return {"source": how, "chat": chat, "since": since, "asOf": ob.iso(seen), "at": ob.iso(), "ids": ids[:KEEP],
+            "all": [total, digest(sorted(x[:2] for x in ids))]}
 
 
 # ---- two reads -----------------------------------------------------------------------------------------------
 
 def usable(base):
     return (isinstance(base, dict) and type(base.get("since")) is int and isinstance(base.get("ids"), list)
+            and when(base.get("asOf")) is not None
+            and isinstance(base.get("all"), list) and len(base["all"]) == 2 and type(base["all"][0]) is int
             and all(isinstance(x, list) and len(x) == 4 and type(x[2]) is int for x in base["ids"]))
 
 
@@ -255,10 +285,19 @@ def changes(base, now_):
     # one that newer messages pushed out of a full read isn't gone; those newer ones count already
     gone = [x for k, x in old.items() if k not in cur and (x[2] > floor or not new)]
     if not (new or edited or gone):
-        return None
+        if base["all"] == now_["all"]:
+            return None
+        # past the newest KEEP: one that came in late with an old date, or an old one edited or removed
+        return {"new": 0, "own": 0, "edited": 0, "gone": 0, "newest": None, "seen": now_["at"],
+                "older": max(0, now_["all"][0] - base["all"][0])}
     times = [x[2] for x in new]
     return {"new": len(new), "own": sum(x[3] for x in new), "edited": len(edited), "gone": len(gone),
-            "newest": ob.iso(max(times)) if times else None}
+            "newest": ob.iso(max(times)) if times else None, "seen": now_["at"]}
+
+
+def went_back(base, now_):
+    """The read before the send is of an earlier moment than the card's own: it proves nothing about the time since."""
+    return when(now_["asOf"]) < when(base["asOf"])
 
 
 def clock(at):
@@ -287,6 +326,11 @@ def told(stop):
         parts.append("%s edited since the card" % some(stop["edited"], "message"))
     if stop.get("gone"):
         parts.append("%s removed since the card" % some(stop["gone"], "message"))
+    if "older" in stop:
+        parts.append("%s with an old date turned up since the card" % some(stop["older"], "message") if stop["older"]
+                     else "an older message changed since the card")
+    if parts and not stop.get("new") and stop.get("seen"):
+        parts.append("seen at %s" % clock(stop["seen"]))
     return ", ".join(parts) or "the chat changed since the card"
 
 

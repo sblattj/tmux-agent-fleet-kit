@@ -48,7 +48,7 @@ printf '{"switches": {"teams": true}, "replies": {"teams": {"command": ["python3
   > "$FLEET_CONFIG_DIR/outbox.json"
 for m in m1 m2 m30 m4 m50 m6 m7 m8 m9 m10 m11; do
   printf 'note %s for the chat\n' "$m" > "$T/$m.txt"
-  "$FLEET" outbox add "$m" --app teams --chat "chat-$m" --text-file "$T/$m.txt" >/dev/null 2>&1
+  "$FLEET" outbox add "$m" --app teams --chat "chat-$m" --thread "t-$m" --text-file "$T/$m.txt" >/dev/null 2>&1
   "$FLEET" outbox verify "$m" >/dev/null 2>&1
 done
 napprovals() { cat "$FLEET_STATE"/outbox/approvals.jsonl 2>/dev/null | wc -l | tr -d ' '; }

@@ -88,7 +88,7 @@ def require_shown(mid, version):
         raise ob.Changed("approve: no card was shown for this draft; show its card in DECIDE (fleet outbox preview %s "
                          "--card), then answer that card" % mid)
     if m["sendPreview"]["version"] != version or not version:
-        raise ob.Changed("approve: that card was replaced; %s. Show the current card in DECIDE" % ob.numbers.say(mid, m))
+        raise ob.Changed("approve: that card was replaced; %s. Show the current card in DECIDE" % ob.numbers.say(mid, m, ob.numbers.approvals(os.path.dirname(ob.ODIR))))
     if m["state"] in ob.OPEN and m["state"] not in READY:
         raise ob.Changed("approve: the draft changed after it was shown and is %s; verify it, then show a new card in "
                          "DECIDE" % m["state"])

@@ -1263,8 +1263,9 @@ State: `$FLEET_STATE/outbox/` (dir 700): `ledger.json` id -> {id, chat, topic, s
 verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX_CONFIG`, else
 `${FLEET_CONFIG_DIR:-~/.config/fleet}/outbox.json` (`docs/outbox.example.json` for whosaid drafts, `docs/outbox.whosaid-ledger.example.json` for drafts added here; both ship with sending off); no file = no adapter and send off.
 - `fleet outbox tell ID [--note TEXT]` (#891, OUTBOX or the human): writes DECIDE the `[outbox ready]` line for a verified or
-  staged draft, with the number its card has now. `peer_send`, `decision_open` and `fleet send` from OUTBOX are refused when
-  their text names a draft number that isn't current, with the current one in the refusal.
+  staged draft, with the number its card has now, or that it has no current card. `peer_send`, `fleet send`, `decision_open`,
+  `decision_revise` and `decision_refresh` from OUTBOX are refused when their text names a draft number that isn't current or is
+  another draft's, with the current one in the refusal.
 - `fleet outbox read-check --app APP --thread ID` (#890): reads one chat the way the reply check does, and prints OK or FAIL
   with counts and times. No draft, no approval, nothing staged, sent or recorded.
 - `fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]

@@ -374,7 +374,9 @@ class JiraReplies(JiraSend):
         self.ready()
         self.approve("j1")
         self.srv.read_status = 500
-        self.assertIn("couldn't be read", self.send("j1", rc=1))
+        out = self.send("j1", rc=1)
+        self.assertIn("couldn't be read", out)
+        self.assertIn("answered the read with an error", out)
         self.assertEqual(self.requests(), [])
         self.assertIn("NOT READ", self.card("j1")[0])
 

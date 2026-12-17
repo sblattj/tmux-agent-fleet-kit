@@ -114,7 +114,7 @@ class Living(LivingBase):
         this = self.unclear("d1")
         for _ in range(3):
             self.tick()
-        self.assertEqual(self.lines("calls"), ["send", "list"])
+        self.assertEqual(self.lines("calls"), ["read", "read", "send", "list"])  # the card's read, the send's own (#890)
         asked = self.questions()
         self.assertEqual([q["status"] for q in asked], ["open"])
         self.assertIn("d1 " + this, asked[0]["question"])

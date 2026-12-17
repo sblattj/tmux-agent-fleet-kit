@@ -8,7 +8,7 @@ config true true
 printf '{}\n' > "$T/sent.log"
 LOGF=$FLEET_STATE/outbox/log.jsonl
 printf 'third message\n' > "$T/m4.txt"
-ob add m4 --app teams --chat sam --text-file "$T/m4.txt" >/dev/null; ob verify m4 >/dev/null
+ob add m4 --app teams --chat sam --thread t-m4 --text-file "$T/m4.txt" >/dev/null; ob verify m4 >/dev/null
 preview m4; t "DECIDE approves a separate draft" approve m4
 : > "$T/send-fails"
 refused "a failing adapter exits 1" send m4
@@ -22,7 +22,7 @@ eq "the failed attempt invoked the adapter exactly once" 2 "$(invocations)"
 t "the log has a send-failed row" jq -se 'map(select(.event=="send-failed" and .id=="m4")) | length == 1' "$LOGF"
 ob drop m4 >/dev/null
 printf 'fifth message\n' > "$T/m10.txt"
-ob add m10 --app teams --chat bo --text-file "$T/m10.txt" >/dev/null; ob verify m10 >/dev/null
+ob add m10 --app teams --chat bo --thread t-m10 --text-file "$T/m10.txt" >/dev/null; ob verify m10 >/dev/null
 preview m10; t "DECIDE approves the unconfirmed-exit fixture" approve m10
 : > "$T/send-unconfirmed"
 out=$(send m10 2>&1); rc=$?
@@ -37,7 +37,7 @@ refused "an unconfirmed send is never replayed" send m10
 
 # Expired and dropped approvals, and malformed adapter output.
 add_fixture() {
-  ob add "$1" --app teams --chat "chat-$1" --text-file "$T/m4.txt" >/dev/null &&
+  ob add "$1" --app teams --chat "chat-$1" --thread "t-$1" --text-file "$T/m4.txt" >/dev/null &&
     ob verify "$1" >/dev/null
 }
 add_fixture expiry

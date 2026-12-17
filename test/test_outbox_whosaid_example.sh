@@ -15,6 +15,7 @@ cat > "$SB/whosaid" <<EOS
 #!/usr/bin/env bash
 # stub whosaid: list and show read \$D/<id>.json; send behaves like whosaid 1.64.0 for the receipt checks
 D="$T/drafts"; P="$T/press"; FX="$T/fixture"
+[ "\${1:-}" = teams ] && exec python3 "$HERE/outbox_whosaid_teams.py" "\$@"
 [ "\${1:-}" = drafts ] || exit 2
 case "\${2:-}" in
   list) jq -s 'map(del(.text))' "\$D"/*.json; exit 0 ;;

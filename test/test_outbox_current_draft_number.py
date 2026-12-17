@@ -5,16 +5,18 @@ number, and the kit builds OUTBOX's line to DECIDE, so it can't quote an old one
 Everything runs through bin/fleet with scratch state and a fake chat adapter.
 usage: test_outbox_current_draft_number.py [unittest args]
 """
+import json
 import re
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
-from outbox_living_base import FLEET, HERE, LivingBase  # noqa: E402
-from fleet_outbox_numbers import NAMED  # noqa: E402
+from outbox_living_base import FLEET, HERE, HOUR, LivingBase  # noqa: E402
+from fleet_outbox_numbers import find  # noqa: E402
 
 
 class CurrentNumber(LivingBase):
@@ -98,7 +100,7 @@ class CurrentNumber(LivingBase):
         self.add("d", "The newest text.\n")
         self.fleet("verify", "d")
         out = self.fleet("tell", "d", desk="outbox")  # the text moved and no card shows it: no number to quote
-        self.assertIn("It has no card yet", out)
+        self.assertIn("It has no current card", out)
         _, number = self.card("d")
         out = self.fleet("tell", "d", "--note", "It answers the question from Monday.", desk="outbox")
         line = "[outbox ready] d is verified. Its card is number %d: the human types send %d" % (number, number)
@@ -108,13 +110,74 @@ class CurrentNumber(LivingBase):
         out = self.fleet("tell", "d", "--note", "Was send %d." % (number - 1), desk="outbox", rc=1)
         self.assertIn("leave the number out", out)
 
+    def test_a_refresh_a_revision_and_a_claim_are_checked(self):
+        first, number = self.moved()
+        want = "the current number of d is %d" % number
+        old = "The human can type send %d for d." % first["number"]
+        self.outbox_says("Does d go out today?", "t_decision_open({'question': sys.argv[1], 'kind': 'decision'})")
+        did = self.questions()[0]["id"]
+        for call in ("t_decision_refresh({'id': '%s', 'note': sys.argv[1]})" % did,
+                     "t_decision_revise({'id': '%s', 'question': 'Does d go?', 'why': sys.argv[1]})" % did,
+                     "t_decision_revise({'id': '%s', 'question': sys.argv[1], 'why': 'newer'})" % did,
+                     "t_decision_open({'question': 'Is d fine?', 'kind': 'decision', 'options': ["
+                     "{'letter': 'a', 'text': 'x\\n' + sys.argv[1], 'rec': True}]})"):
+            with self.subTest(call):
+                self.assertIn(want, self.outbox_says(old, call))
+        self.assertIn(want, self.fleet("drop-ask", "d", "--from", "OUTBOX", "--reason", old, desk="outbox", rc=None))
+        self.assertNotIn(old, (self.state / "decisions.jsonl").read_text() + "\n".join(self.inbox("DECIDE")))
+
+    def test_a_number_ends_when_its_card_does(self):
+        """The same conditions as approve has: a card too old, copied since, or with another mention, attachment or a
+        used approval takes no send N, so nothing may quote its number."""
+        self.lane("DECIDE", role="decide")
+        page = self.root / "page.txt"
+        page.write_text("one")
+        hours = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3 * HOUR))
+
+        def old_card(mid):
+            self.edit(mid, sendPreview=dict(self.row(mid)["sendPreview"], at=hours))
+
+        def used(mid):  # a stop that crashed before the ledger was written
+            path = self.odir / "approvals.jsonl"
+            self.approve(mid)
+            row = json.loads(path.read_text().splitlines()[-1])
+            with path.open("a") as f:
+                f.write(json.dumps(dict(row, used=True)) + "\n")
+
+        for n, (name, act) in enumerate((
+                ("too old", old_card), ("a mention", lambda mid: self.edit(mid, mentions=[{"name": "Pat", "id": "u-1"}])),
+                ("an attachment", lambda mid: page.write_text("other bytes")),
+                ("copied", lambda mid: self.fleet("copy", mid, desk="human")), ("used", used))):
+            with self.subTest(name):
+                mid = "n%d" % n
+                self.ready(mid, thread=mid, chat=mid) if name != "an attachment" else (
+                    self.add(mid, "See the page.\n", "--attach", str(page), thread=mid, chat=mid), self.fleet("verify", mid))
+                _, number = self.card(mid)
+                text = "%s is ready: send %d" % (mid, number)
+                self.assertNotIn("not sent:", self.outbox_says(text))  # control
+                act(mid)
+                self.assertIn("%s has no current number" % mid, self.outbox_says(text))
+
+    def test_two_numbers_the_wrong_way_round(self):
+        _, d = self.moved()
+        self.ready("e", thread="t-2")
+        _, e = self.card("e")
+        self.assertIn("is not current", self.outbox_says("d is send %d and e is send %d" % (e, d)))
+        self.assertNotIn("not sent:", self.outbox_says("d is send %d and e is send %d" % (d, e)))
+        self.assertNotIn("not sent:", self.outbox_says("drafts d and e wait: send %d and send %d" % (d, e)))
+
     def test_what_counts_as_a_draft_number(self):
         for text, want in (("send 12", ["12"]), ("drafts 3, 4 and 5 wait", ["3", "4", "5"]), ("card number #7", ["7"]),
                            ("its number is 9", ["9"]), ("draft no. 8.", ["8"]),
                            ("sent 3 messages", []), ("sent 10:42", []), ("sent 2026-12-17", []), ("PR 7", []),
-                           ("2 drafts wait", [])):
+                           ("2 drafts wait", []),
+                           ("send `1`", ["1"]), ("send **1**", ["1"]), ("send: 1", ["1"]), ("type \"send 1\"", ["1"]),
+                           ("type 1", ["1"]), ("approve 1", ["1"]), ("draft-1", ["1"]), ("#1 is ready", ["1"]),
+                           ("send [1](x)", ["1"]), ("x\\nsend 1", ["1"]), ("drafts 3-5", ["3"]), ("send 1 unless", ["1"]),
+                           ("I sent 3 replies to Pat", []), ("sent 20 emails today", []), ("number 1 priority", []),
+                           ("PR #7 is ready", []), ("The drafts:\n1. d waits", []), ("draft-12 waits", [])):
             with self.subTest(text):
-                self.assertEqual([n for found in NAMED.findall(text) for n in re.findall("[0-9]+", found)], want)
+                self.assertEqual([str(n) for n in find(text, ["draft-12"])], want)
 
 
 if __name__ == "__main__":

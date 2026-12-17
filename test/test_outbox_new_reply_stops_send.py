@@ -99,6 +99,34 @@ class NewReply(LivingBase):
                 self.assertEqual(self.sent(), [])
                 self.assertEqual(self.approvals(mid)[-1]["outcomeBy"], "new-reply")
 
+    def test_a_message_with_an_old_date_stops_it(self):
+        """One that synced late, with more messages in the chat than a card keeps ids of."""
+        z = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ago))  # noqa: E731
+        many = [{"id": "o-%d" % i, "at": z(HOUR - i), "own": False, "text": "t"} for i in range(60)]
+        late = {"id": "late", "at": z(2 * HOUR), "own": False, "text": "wait"}
+        for n, (rows, said) in enumerate((
+                (many + [late], "1 message with an old date turned up since the card, seen at "),
+                ([dict(many[0], text="no")] + many[1:], "an older message changed since the card, seen at "))):
+            with self.subTest(said):
+                mid = "d%d" % n
+                self.put(*many)
+                self.ready(mid, thread=mid, chat=mid)
+                self.approve(mid)
+                self.put(*rows)
+                self.assertIn(said, self.send(mid, rc=1))
+                self.assertEqual(self.sent(), [])
+        self.put(*many)  # control: 60 messages that stay the same
+        self.ready("d9", thread="d9", chat="d9")
+        self.approve("d9")
+        self.send("d9")
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_an_edit_is_told_with_the_time_it_was_seen(self):
+        self.approved()
+        self.says("m-1", "no, hold it", ago=60)
+        self.assertRegex(self.send("d", rc=1), r"1 message edited since the card, seen at \d\d:\d\d")
+        self.assertRegex(self.results()[0], r"seen at \d\d:\d\d")
+
     def test_a_new_card_and_a_new_send_go_out(self):
         first = self.approved()
         self.says("m-2", "wait")
@@ -128,6 +156,11 @@ class NewReply(LivingBase):
         for n, (name, says) in enumerate((
                 ("the read fails", None), ("an old read", {"as_of": old}), ("no time", {"as_of": None}),
                 ("another chat", {"chat": "t-other"}), ("no list", {"messages": None}),
+                ("a time without its zone", {"as_of": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())}),
+                ("an old read in another zone", {"as_of": time.strftime("%Y-%m-%dT%H:%M:%S+05:00", time.gmtime())}),
+                ("older than the card's read", {"as_of": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 100))}),
+                ("no such month", {"messages": [{"id": "x", "at": "2026-13-01T00:00:00Z", "own": False}]}),
+                ("a number for a time", {"as_of": 12345}), ("a list for an id", {"messages": [{"id": [], "at": old, "own": False}]}),
                 ("a message without an owner", {"messages": [{"id": "x", "at": old}]}))):
             with self.subTest(name):
                 mid = "d%d" % n
@@ -308,6 +341,33 @@ class NewReply(LivingBase):
         say(msg)
         stamp(HOUR)
         self.assertIn("60 minutes old", self.fleet("read-check", "--thread", "t-1", rc=1))
+        stamp(5)
+        say(dict(msg, epoch_ms=1e20))
+        self.assertIn("without a time", self.fleet("read-check", "--thread", "t-1", rc=1))
+
+    def test_whosaid_total_and_order(self):
+        """More messages than the read shows stop the send, and the cache's age is asked before the messages are read."""
+        fake = self.script("whosaid", 'echo "$2" >> "$FIXTURE/asked"\ncat "$FIXTURE/$2.json"\n')
+        now = time.time()
+        rows = [{"chat_id": "t-1", "message_id": str(i), "epoch_ms": int(now - 60 - i) * 1000, "self": False,
+                 "author": "Pat", "text": "hi", "edited": False} for i in range(60)]
+        say = lambda total: (self.root / "live.json").write_text(json.dumps({"messages": rows, "total": total}))  # noqa: E731
+        (self.root / "status.json").write_text(json.dumps(
+            {"written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}))
+        cfg = json.loads(self.config.read_text())
+        cfg["replies"] = {"teams": {"command": [fake, "teams", "live", "{thread}"], "format": "whosaid",
+                                    "status": [fake, "teams", "status"]}}
+        self.config.write_text(json.dumps(cfg))
+        say(60)
+        self.ready("d")
+        self.approve("d")
+        say(61)
+        self.assertIn("1 message with an old date turned up", self.send("d", rc=1))
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.lines("asked")[:2], ["status", "live"])
+        self.approve("d")  # control: the same total goes out
+        self.send("d")
+        self.assertEqual(len(self.sent()), 1)
 
     # ---- fleet doctor
 

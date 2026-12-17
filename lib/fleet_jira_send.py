@@ -55,6 +55,7 @@ REASONS = {
     "no-auth": "outbox.json has no usable jira.auth (type basic or bearer, token keychain: or cmd:)",
     "no-token": "the Jira token didn't resolve; AUTH was asked for it",
     "no-answer": "the Jira server couldn't be reached, so nothing was sent",
+    "read-failed": "the Jira server answered the read with an error, so nothing was sent",
     "http-400": "Jira refused the comment as malformed (400)",
     "http-401": "Jira refused the token (401); AUTH was asked for it",
     "http-403": "Jira says this account may not comment on that issue (403)",
@@ -479,7 +480,7 @@ def comments(api, key, authorization, most):
             raise NotSent("no-answer")
         if r.status != 200:
             code = "http-%d" % r.status
-            raise NotSent(code if code in REASONS else "http-4xx")
+            raise NotSent(code if code in REASONS else "http-4xx" if 400 <= r.status < 500 else "read-failed")
         try:
             got = json.loads(raw.decode("utf-8"))
             rows, total = got["comments"], got["total"]

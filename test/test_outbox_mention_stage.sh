@@ -17,7 +17,7 @@
 
 SB=$T/stub FX=$T/fixture
 mkdir -p "$SB" "$T/drafts" "$FX/box" "$FX/press" "$FX/cdp/json" "$CDP_ARTIFACT_DIR" "$T/home"
-export HOME=$T/home WHOSAID_DRAFTS_DIR=$T/drafts FX
+export HOME=$T/home WHOSAID_DRAFTS_DIR=$T/drafts FX TEAMS_STUB=$HERE/outbox_whosaid_teams.py
 THREAD='19:7c1d2e3f405162738495a6b7c8d9e0f1@thread.v2'
 TAB_A=A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7
 TAB_B=B8B8B8B8B8B8B8B8B8B8B8B8B8B8B8B8
@@ -39,6 +39,8 @@ if args == ["--version"]:  # $FX/version holds the version to report (#736); no 
     v = (fx / "version").read_text().strip()
     print("whosaid %s (git v%s)" % (v, v))
     sys.exit(0)
+if args[:1] == ["teams"]:
+    os.execv(sys.executable, [sys.executable, os.environ["TEAMS_STUB"]] + args)
 if args[:1] != ["drafts"]:
     sys.exit(2)
 with (fx / "calls").open("a") as f:

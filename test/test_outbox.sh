@@ -62,7 +62,7 @@ refused "legacy adapter configuration cannot dispatch" send m1
 config true true
 printf 'First line.\nPassword: example-secret9 please store it\nYour security code is 813297\nWifi password hunter2, use this tonight\npasscode: 4821\nYour code 4821\ntoken: ghp_abcd1234EFGH\napi key: sk-example9876543\nPassword:\n\n    hello123\nThe code is garbage and so is your team.\nBudget is 1500000 dollars. Call 5551234.\nLast line.\n' > "$T/m1c.txt"
 printf old > "$T/note.txt"
-ob add m1 --app teams --chat 5551234 --text-file "$T/m1c.txt" --attachment "$T/note.txt" >/dev/null
+ob add m1 --app teams --chat 5551234 --thread t-m1 --text-file "$T/m1c.txt" --attachment "$T/note.txt" >/dev/null
 ob verify m1 >/dev/null
 changed "DECIDE cannot approve before preview" as_decide approve m1 --version unseen --words 'send 1'
 preview m1

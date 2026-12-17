@@ -92,7 +92,7 @@ eq "control: curl outside the sandbox reaches the stub chat" 1 "$(chat control)"
 
 for m in m1 m2; do
   printf 'note %s for the chat\n' "$m" > "$T/$m.txt"
-  "$FLEET" outbox add "$m" --app teams --chat "chat-$m" --text-file "$T/$m.txt" >/dev/null 2>&1
+  "$FLEET" outbox add "$m" --app teams --chat "chat-$m" --thread "t-$m" --text-file "$T/$m.txt" >/dev/null 2>&1
   "$FLEET" outbox verify "$m" >/dev/null 2>&1
 done
 card=$(as lane:decide:DECIDE "$FLEET" outbox preview m1)

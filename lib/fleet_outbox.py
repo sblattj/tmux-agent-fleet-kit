@@ -2305,7 +2305,10 @@ def preview_card(mid, cfg, card):
             m["sendPreview"] = shown
         if card:
             shown.update(card=way, cardCopied=desk.copied(m))
-        if new_version or card:
+        stamp = numbers.stamp(m)
+        moved = shown.get("stamp") != stamp
+        shown["stamp"] = stamp
+        if new_version or card or moved:
             save_ledger(ledger)
     result = {
         "id": mid, "number": shown["number"], "version": shown["version"],
@@ -2553,7 +2556,7 @@ def cmd_approve(a):
                    and r["approval"] not in handed]
         if ("maskedCount" not in shown or shown["version"] != a.version
                 or not fresh((earlier[-1] if earlier else shown).get("at"))):
-            raise Changed("approve: %s; show the current preview in DECIDE first" % numbers.say(a.id, m))
+            raise Changed("approve: %s; show the current preview in DECIDE first" % numbers.say(a.id, m, numbers.approvals(os.path.dirname(ODIR))))
         if type(shown.get("number")) is not int:
             raise Fail("approve: the card number of %s is damaged, so nothing was approved" % a.id)
         desk.require_way(cfg, binding["app"], m, shown, "approve")
@@ -2561,7 +2564,7 @@ def cmd_approve(a):
             raise Changed("approve: draft changed; show a fresh preview in DECIDE")
         words = "send %d" % shown["number"]
         if a.words != words:
-            raise Fail("approve: expected %s from the human in DECIDE; %s" % (words, numbers.say(a.id, m)))
+            raise Fail("approve: expected %s from the human in DECIDE; %s" % (words, numbers.say(a.id, m, numbers.approvals(os.path.dirname(ODIR)))))
         needs_turn = cfg["send"]["require_typed_turn"]
         if any(r["used"] or r.get("voided") or (needs_turn and not r.get("turn")) for r in earlier):
             raise Fail("approve: this version already has an approval that can't be used again")
@@ -2686,7 +2689,8 @@ def prepare_snapshot(stack, ap, text, files):
             path.write_bytes(data)
             attachments.append({**ap["attachments"][index], "path": str(path)})
         receipt = snapshot / "approval.json"
-        receipt.write_text(json.dumps({**ap, "body_file": str(body), "attachments": attachments}))
+        kept = {k: v for k, v in ap.items() if k != "replies"}  # the read behind the card (#890) is no sender's business
+        receipt.write_text(json.dumps({**kept, "body_file": str(body), "attachments": attachments}))
     except (OSError, UnicodeError):
         shutil.rmtree(snapshot, ignore_errors=True)
         raise Fail("send: could not prepare the private approval snapshot")
@@ -2961,10 +2965,11 @@ def send_readback_approval(a, cfg):
         return live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"])
 
 
-def check_replies(a, cfg):
+def check_replies(a, cfg, staged=False):
     """Issue #890: the last step before the approval is spent, in the kit and not in the desk's hands. Read the chat
     again and compare it with the one behind the card the human approved. Anything that changed, or a chat that can't be
-    read, uses up the approval and sends nothing. Returns (approval id, when the read ended); raises after a stop."""
+    read, uses up the approval and sends nothing. staged: this run put the text in the compose box. Returns (approval id,
+    when the read ended); raises after a stop."""
     ap = send_readback_approval(a, cfg)
     if replies.source(cfg, ap["app"])[0] is None:
         return ap["approval"], time.time()
@@ -2975,7 +2980,9 @@ def check_replies(a, cfg):
         stop = {"unread": "its card was shown without a read of the chat"}
     else:
         try:
-            stop = replies.changes(ap["replies"], replies.read(cfg, ap["app"], ap, a.id, ap["replies"]["since"]))
+            seen = replies.read(cfg, ap["app"], ap, a.id, ap["replies"]["since"])
+            stop = ({"unread": "what was read is older than what the card saw"} if replies.went_back(ap["replies"], seen)
+                    else replies.changes(ap["replies"], seen))
         except replies.Unread as e:
             ask_auth_once(e)
             stop = {"unread": str(e)}
@@ -2987,7 +2994,7 @@ def check_replies(a, cfg):
         now_ = live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"]) if shown else {}
         if now_.get("approval") != ap["approval"]:
             raise Fail("send: the approval of %s changed meanwhile; nothing was sent by this run" % a.id)
-        if m["state"] == "staged":
+        if staged or m["state"] == "staged":
             stop["staged"] = True
         living.stop_for_reply(d, m, ap, stop)
     why = replies.told(stop)
@@ -3065,7 +3072,7 @@ def cmd_send(a):
             raise Fail("send: %s; the approval still counts" % e)
         readback(a.id, cfg, tab, send_readback_approval(a, cfg), sent=True, command=command)
         command = pressing
-    checked, read_at = check_replies(a, cfg)
+    checked, read_at = check_replies(a, cfg, bool(staged_now))
     with ExitStack() as snapshot:
         with checked_payload(a.id, cfg, "send") as (d, m, (binding, text, files, fingerprint)):
             # Read again under the lock: a switch turned off since the approval stops a send that hasn't started.
@@ -3241,7 +3248,7 @@ def cmd_tell(a):
         old = numbers.wrong(a.id + " " + note, os.path.dirname(ODIR))
         if old:
             raise Fail("tell: %s; leave the number out of --note" % old)
-        text = numbers.line(a.id, m, note)
+        text = numbers.line(a.id, m, note, numbers.approvals(os.path.dirname(ODIR)))
     key = hashlib.sha256(("%s %s" % (a.id, text)).encode()).hexdigest()[:16]
     print("%s\nDECIDE: %s" % (text, desk.tell("OUTBOX", None, text, "outbox-ready-%s-%s" % (a.id, key))))
     return 0
@@ -3473,7 +3480,7 @@ def main(argv=None):
 living.bind(globals())
 ips.bind(globals())
 delivered.bind(globals())
-replies.bind(sys.modules[__name__])
+replies.bind(globals())
 refresh.bind(globals())
 dispatch.bind(globals())
 
