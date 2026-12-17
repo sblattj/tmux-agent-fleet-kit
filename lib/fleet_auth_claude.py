@@ -16,7 +16,8 @@ the wrong account.
            The URL is handed to the browser step in its env, never in argv, and is never logged.
         3. Browser step `whoami`: opens the URL in the signed-in browser and reports the page's "Logged in as" text.
            The kit parses it (parse_logged_in) and compares it, masked (first 3 characters and the domain), with the
-           expected email. On a mismatch or anything unreadable it aborts before Authorize is ever clicked.
+           expected email; a whole address on the page must be the whole expected one. On a mismatch or
+           anything unreadable it aborts before Authorize is ever clicked.
         4. Browser step `authorize`: clicks Authorize with a trusted click and writes the callback code into the
            0600 file named by FLEET_AUTH_CODE_FILE. The kit reads it, types it plus CR into the CLI's pty, and wipes
            and removes the file. The code never reaches stdout, argv or the auth log.
@@ -24,10 +25,12 @@ the wrong account.
            for this same request (client_id, state, code_challenge), show the same account, and have one single approve
            button.
         3b. Claude can answer the URL with its own sign-in page (claude.ai/login with a reauth key) although the
-           browser is signed in. The login then prints REAUTH NEEDED with the tab id and waits --reauth-wait seconds
-           (default 480, at most 600, less when the slot has less left, 0 = fail at once) while AUTH signs in again in
-           that tab, then goes back to step 3's account check. Run it in the background, so the
-           line can be read while it waits.
+           browser is signed in. Browser step `signin` then signs in there by itself through the browser's account
+           picker (#901): it picks an account only when the whole expected email is in the picker exactly once, else the
+           login ends with nothing picked. When it can't do it at all (no button, no picker), the login prints REAUTH
+           NEEDED with the tab id and waits --reauth-wait seconds (default 480, at most 600, less when the slot has less
+           left) while AUTH signs in again in that tab. Either way it goes back to step 3's account check. Run it in the
+           background, so the line can be read while it waits. --reauth-wait 0 does neither and fails at once.
         5. After the CLI exits, the Claude config is read again: its email and organization must be the expected ones,
            or the login is reported failed (exit 4) for the human to put right. The kit does not try to repair it.
         Exits: 0 signed in as the expected account; 1 refused or a step failed; 3 the browser is signed in as another
@@ -49,10 +52,11 @@ environment set here does not cross to the other machine. Steps 1 to 5 are the s
 Browser step contract: run with no shell, stdin closed, env FLEET_AUTH_CLAUDE_URL (the authorize URL),
 FLEET_AUTH_STEP_DIR (a 0700 dir it may keep its tab id in) and, for authorize, FLEET_AUTH_CODE_FILE. The last stdout
 line is JSON: whoami -> {"loggedInAs": "<the page's text>"}; authorize -> {"ok": true|false, "reason"?}. Either may say
-{"ok": false, "reauth": true, "tab": "<target id>"}; the kit then calls reauth (env FLEET_AUTH_REAUTH_WAIT), which
-answers like whoami. authorize also gets FLEET_AUTH_CLAUDE_ACCOUNT, the account the kit accepted (first 3 characters @
-domain), and must not click when the page shows another. Output shaped
-like a secret fails the step unread. Once whoami has run, every exit calls close (best effort, output ignored), so an
+{"ok": false, "reauth": true, "tab": "<target id>"}; the kit then calls signin (env FLEET_AUTH_CLAUDE_EMAIL, the whole
+expected email, never to be printed) -> {"ok": true|false, "stop"?: true, "reason"?}, where stop ends the login and any
+other failure, an unknown action included, means by hand; then reauth (env FLEET_AUTH_REAUTH_WAIT), which
+answers like whoami. authorize also gets FLEET_AUTH_CLAUDE_EMAIL and FLEET_AUTH_CLAUDE_ACCOUNT, the account the kit
+accepted (first 3 characters @ domain), and must not click when the page shows another. Output shaped like a secret fails the step unread. Once whoami has run, every exit calls close (best effort, output ignored), so an
 aborted login never leaves the consent page open.
 """
 import json
@@ -149,6 +153,17 @@ def parse_logged_in(text):
     """The account a consent page says it is signed in as: (first 3 characters, domain), lower case, or None.
     Reads the email after "Logged in as" (or "Signed in as"), full or masked (abc***@x.com, a•••@x.com). The first 3
     characters must be real characters: a mask that hides any of them reads as None, so it never matches."""
+    e = _address(text)
+    if not e:
+        return None
+    head = e.group(1)[:3]
+    if len(head) < 3 or re.search(r"[*•·]", head):
+        return None
+    return head.lower(), e.group(2).lower().rstrip(".")
+
+
+def _address(text):
+    """The match of the address (local part, domain) right after "Logged in as", or None."""
     t = " ".join(str(text or "").split())
     m = re.search(r"(?:logged|signed) in as\s*:?\s*(.{0,120})", t, re.I)
     if not m:
@@ -156,13 +171,19 @@ def parse_logged_in(text):
     e = _EMAIL.search(m.group(1))
     if not e:
         return None
-    head = e.group(1)[:3]
     before = m.group(1)[:e.start()]  # a masked or accented first part, or other words, is not this account
     if before[-1:] and before[-1] not in " <([\"'" or re.search(r"\w\w[.?!] ", before):
         return None
-    if len(head) < 3 or re.search(r"[*•·]", head):
-        return None
-    return head.lower(), e.group(2).lower().rstrip(".")
+    return e
+
+
+def other_full_address(text, email):
+    """True when the page shows a whole address, with nothing masked, and it is not `email`: the first 3 characters
+    and the domain can be the same for two accounts."""
+    e = _address(text)
+    if not e or re.search(r"[*•·…]|\.\.", e.group(1)):
+        return False
+    return ("%s@%s" % e.groups()).lower().rstrip(".") != email.lower()
 
 
 def matches(page, email):
@@ -400,24 +421,42 @@ def expected(expect_account="", expect_org=""):
     return email, org
 
 
-def _fresh_sign_in(argv, w, env, wait, want, sign_in, stop):
-    """Claude sent the tab to its own sign-in page: say so, then wait while AUTH signs in there. Returns the step's
-    result, read like whoami's, so the caller checks the account again from scratch."""
+def _fresh_sign_in(argv, w, env, wait, email, sign_in, stop):
+    """Claude sent the tab to its own sign-in page: the step signs in there as `email` (#901). When it can't, say so
+    and wait while AUTH does. Returns the step's result, read like whoami's, so the caller checks the account again
+    from scratch."""
     if not wait:
         return {"ok": False, "reason": w.get("reason")}
     why = stop()
     if why:
         return {"ok": False, "reason": why, "stopped": True}
-    left = A.slot_secs() - A._age((A.read_slot() or {}).get("at")) - STEP_SECS - LOGIN_SECS  # authorize, then the CLI
-    wait = int(min(wait, left)) if left >= 1 else 0  # a slot gone this instant has minus infinity left
+
+    def left(most):  # what the slot has left, less authorize and the CLI; a slot gone this instant has minus infinity
+        n = A.slot_secs() - A._age((A.read_slot() or {}).get("at")) - STEP_SECS - LOGIN_SECS
+        return int(min(most, n)) if n >= 1 else 0
+    none_left = {"ok": False, "reason": "%s; the sign-in slot has no time left to wait for it" % w.get("reason")}
+    secs = left(STEP_SECS)
+    if not secs:
+        return none_left
+    s = _step(argv, "signin", dict(env, FLEET_AUTH_CLAUDE_EMAIL=email), secs=secs, stop=stop)
+    if s.get("stopped") or s.get("stop") is True:
+        return s
+    wait = left(wait)
     if not wait:
-        return {"ok": False, "reason": "%s; the sign-in slot has no time left to wait for it" % w.get("reason")}
+        return none_left
+    if s.get("ok"):
+        _log("claude-login", step="signin", result="signed-in", sign_in=sign_in,
+             note="did Claude's fresh sign-in as %s through the browser's account picker" % mask(email))
+        return _step(argv, "reauth", dict(env, FLEET_AUTH_REAUTH_WAIT=str(wait)), secs=wait + 20, stop=stop)
+    want, hand = mask(email), str(s.get("reason") or "failed")
     tab = w.get("tab") if re.fullmatch(r"[0-9A-Fa-f]{16,64}", str(w.get("tab") or "")) else "?"
     _log("claude-login", step="reauth", result="reauth-needed", sign_in=sign_in,
-         note="Claude asks for a fresh sign-in before its approval page; waiting up to %ds in the same tab" % wait)
+         note="Claude asks for a fresh sign-in before its approval page; waiting up to %ds in the same tab. Not done by "
+              "itself: %s" % (wait, hand))
     print("REAUTH NEEDED: Claude asks for a fresh sign-in before its approval page. Sign in as %s in tab %s, the one "
           "this login opened, inside this sign-in (%s); waiting up to %ds. Leave Authorize alone: this login checks the "
-          "account again and clicks it." % (want, tab, sign_in, wait), file=sys.stderr, flush=True)
+          "account again and clicks it. It could not sign in by itself: %s."
+          % (want, tab, sign_in, wait, hand), file=sys.stderr, flush=True)
     return _step(argv, "reauth", dict(env, FLEET_AUTH_REAUTH_WAIT=str(wait)), secs=wait + 20, stop=stop)
 
 
@@ -462,7 +501,7 @@ def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
         while True:
             if not w.get("ok") and w.get("reauth") is True:
                 w = {"ok": False, "reason": "Claude asked for a second fresh sign-in"} if fresh else \
-                    _fresh_sign_in(argv, w, env, reauth_wait, want, row["id"], stop)
+                    _fresh_sign_in(argv, w, env, reauth_wait, email, row["id"], stop)
                 fresh = True
                 if not w.get("ok") and not w.get("stopped"):
                     note = "reauth: %s; nothing authorized" % (w.get("reason") or "failed")
@@ -471,15 +510,18 @@ def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
                 note = "%s; nothing authorized" % w.get("reason")
                 return 1, {"result": "failed", "reason": note}
             page = parse_logged_in(w.get("loggedInAs")) if w.get("ok") else None
-            if not matches(page, email):
-                note = "browser is signed in as %s***@%s, expected %s; nothing authorized" % (page + (want,)) if page \
+            longer = matches(page, email) and other_full_address(w.get("loggedInAs"), email)
+            if longer or not matches(page, email):
+                note = "browser is signed in as another account that starts like %s; nothing authorized" % want \
+                    if longer else "browser is signed in as %s***@%s, expected %s; nothing authorized" % (page + (want,)) if page \
                     else "no account confirmed, expected %s; nothing authorized: %s" % (
                         want, w.get("reason") or "no readable 'Logged in as'")
                 _log("claude-login", step="whoami", result="mismatch", note=note, sign_in=row["id"])
                 rc = 3
                 return 3, {"result": "mismatch", "reason": note}
             a = _step(argv, "authorize", dict(env, FLEET_AUTH_CODE_FILE=code_file,
-                                              FLEET_AUTH_CLAUDE_ACCOUNT="%s@%s" % page), stop=stop)
+                                              FLEET_AUTH_CLAUDE_ACCOUNT="%s@%s" % page,
+                                              FLEET_AUTH_CLAUDE_EMAIL=email), stop=stop)
             if a.get("ok") or a.get("reauth") is not True:
                 break
             w = a

@@ -242,17 +242,37 @@ tested only against fixture pages (`test/fixtures/claude/`), never a live wrong-
 
 **When Claude asks for a fresh sign-in** (#897). A signed-in browser is not always enough. A look-only trace showed the
 approval page naming the account for about 0.3 s, then its own script sending the tab to `claude.ai/login` with a
-`reauth` key. That Claude wants a fresh sign-in before it approves a CLI is what the trace suggests; Claude does not
-document it. The old step read the account in that short moment and then looked for Authorize on the sign-in page. Now:
+`reauth` key. Claude wants a fresh sign-in before it approves the CLI: in a real login with this fix, AUTH
+signed in there and the login then approved itself. Claude does not document it, so when it asks is not known. The old
+step read the account in that short moment and then looked for Authorize on the sign-in page. Now:
 - the account counts only after 2 s on the approval page;
 - that exact page (host, path, and both the `reauth` and `returnTo` keys) is named: `REAUTH NEEDED`, the account to use
   and the tab id on stderr, and a `reauth-needed` row. Any other page stops the login with its state named;
-- AUTH signs in again in that tab, inside the same sign-in slot, while the login waits (`--reauth-wait`, default 480 s,
+- the step does that sign-in itself when it can (next paragraph); when it can't,
+  AUTH signs in again in that tab, inside the same sign-in slot, while the login waits (`--reauth-wait`, default 480 s,
   at most 600, less when the slot has less left, 0 = fail at once; one fresh sign-in per login). Run the command in the background to see the line;
 - a freeze, `fleet auth end`, a slot past `FLEET_AUTH_SLOT_SECS`, the CLI exiting, SIGTERM or SIGHUP stops the login
   at any point before the code is typed, the wait included; a step whose kit was killed closes its tab, never clicks;
 - the account check then starts over. The step that clicks reads host, path, request, account and button in one go, twice, the
   second time with the mouse already there, and presses only when nothing changed.
+
+**The fresh sign-in without a hand** (#901). In that real login "Continue with Google" opened no window and the page
+stopped taking presses. The likely cause is the browser's own account picker (FedCM), which is no part of the page;
+nobody saw the picker itself. The step drives it with the browser's FedCm commands:
+- they list the whole address of every account before one is picked. It picks only when all entries are Google's and the
+  whole expected email is there exactly once. None, two, or only a similar one: the picker is dismissed, nothing is
+  picked, and the login ends with the reason (addresses only as counts);
+- before the press it calls `navigator.credentials.preventSilentAccess()`. Without it Vivaldi signed a returning account
+  in with no picker at all, so there was nothing to check. It is a standard call that lasts until the next sign-in;
+- nothing on the page is replaced. The other way, making `navigator.credentials.get` fail so that Claude opens a Google
+  window, worked by hand, but it stays on the page until a reload and moves the pick to Google's own page;
+- no button, no picker, or an approval page that does not come back: `REAUTH NEEDED` with the reason, and AUTH signs in
+  by hand as before;
+- the account check then starts over, whoever did the sign-in. A whole address on the approval page must be the whole
+  expected one; a masked one is still compared by its first 3 characters and the domain.
+
+Tested on a fake sign-in page and a fake identity provider in throwaway browsers. The organization is still checked
+only after the login: where the approval page shows it is not known yet.
 
 **A Claude CLI on another machine** (a VM, a container; #897). Aim the same login at it with two settings, and name the
 account, since a fresh machine's config has none:

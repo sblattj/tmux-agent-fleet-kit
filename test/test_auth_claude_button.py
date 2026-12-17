@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import unittest
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -108,7 +109,11 @@ class ButtonPages(TIF.FrontBrowser):
                     body = "yes" if case.signed_in() else "no"
                 elif path.startswith("/login"):
                     case.login_seen = case.login_seen or time.time()
-                    body = SIGN_IN
+                    body = case.sign_in_page(path)
+                elif path == "/popup":
+                    body = case.sign_in_page(path)
+                elif path == "/fed":
+                    case.fed.append(urllib.parse.unquote(self.path))
                 elif name in ("reauth", "late-reauth", "other-login", "no-reauth-key"):
                     body = REAUTH.replace("WHO", case.who if case.signed_in() else "ali")
                     if name == "late-reauth" or case.signed_in():
@@ -132,9 +137,13 @@ class ButtonPages(TIF.FrontBrowser):
         self.env.update(CDP_BASE=self.browser.base, FLEET_AUTH_CLAUDE_HOSTS="127.0.0.1", FLEET_AUTH_CDP_WAIT="4",
                         FLEET_AUTH_CLAUDE_DRIVER=json.dumps([STEP]))
 
+    def sign_in_page(self, path):
+        return SIGN_IN
+
     def signed_in(self):
-        """The stand-in for AUTH: the fresh sign-in is finished 1.5 s after the sign-in page was first asked for."""
-        return bool(self.signs_in and self.login_seen and time.time() > self.login_seen + 1.5)
+        """The stand-in for AUTH: the fresh sign-in is finished 7 s after the sign-in page was first asked for (the step has
+        given up on its own sign-in by then: this page has no button it knows)."""
+        return bool(self.signs_in and self.login_seen and time.time() > self.login_seen + 7)
 
     def login(self, page, *args, **env):
         rc, out = self.run_fa("claude-login", *args, FAKE_CLAUDE_URL="%s/oauth/authorize?p=%s&state=fakestate123"
@@ -255,6 +264,193 @@ class ReauthTest(ButtonPages, unittest.TestCase):
             self.assertIn("nothing authorized", out)
 
 
+# Claude's sign-in page as the real one behaves (#901): the button asks the browser for an identity, the browser shows
+# its own account picker, and a finished sign-in goes to returnTo. `native` says whether the page's own function is intact.
+FED_SIGN_IN = """<html><body><h1>Sign in</h1><button data-testid="login-with-google" onclick="go()">Continue with Google
+</button><script>
+const native = () => Object.getOwnPropertyDescriptor(navigator.credentials, 'get') === undefined
+  && /native code/.test(String(navigator.credentials.get));
+function go() {
+  if (%s) { window.open('/popup', 'p', 'width=300,height=300'); return }
+  navigator.credentials.get({mediation: 'optional', identity: {mode: 'active', providers:
+    [{configURL: '%s/fedcm.json', clientId: 'c', nonce: '1', params: {}}]}}).then(async c => {
+      await fetch('/fed?signed auto=' + c.isAutoSelected + ' native=' + native());
+      location.href = new URLSearchParams(location.search).get('returnTo') },
+    e => fetch('/fed?refused native=' + native())) }
+</script></body></html>"""
+
+
+class FedPages(ButtonPages):
+    """ButtonPages plus a fake identity provider on localhost, with the browser's real account picker between them."""
+
+    def setUp(self):
+        super().setUp()
+        self.accounts, self.picked, self.fed, self.popup = [], [], [], "false"
+        self.asked, self.slow = threading.Event(), 0
+        case = self
+
+        class Idp(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def answer(self, body, ctype="application/json"):
+                self.send_response(200)
+                for k, v in (("Content-Type", ctype), ("Set-Login", "logged-in"),
+                             ("Access-Control-Allow-Origin", self.headers.get("Origin") or "*"),
+                             ("Access-Control-Allow-Credentials", "true")):
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def do_POST(self):
+                q = urllib.parse.parse_qs(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode())
+                case.picked.append(q["account_id"][0])
+                case.who = q["account_id"][0][:3]
+                self.answer('{"token": "t"}')
+
+            def do_GET(self):
+                if self.path == "/accounts":
+                    case.asked.set()
+                    time.sleep(case.slow)
+                self.answer(json.dumps({
+                    "/.well-known/web-identity": {"provider_urls": [case.idp + "/fedcm.json"]},
+                    "/fedcm.json": {"accounts_endpoint": "/accounts", "client_metadata_endpoint": "/meta",
+                                    "id_assertion_endpoint": "/assert", "login_url": "/login"},
+                    "/accounts": {"accounts": case.accounts}}.get(self.path.split("?")[0], {})),
+                    "text/html" if self.path == "/login" else "application/json")
+
+        srv = loopback_httpd.ThreadingServer(("127.0.0.1", 0), Idp)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.idp = "http://localhost:%d" % srv.server_address[1]
+        self.env["FLEET_AUTH_CLAUDE_HOSTS"] = "127.0.0.1,localhost"
+        self.addCleanup(self.browser.close_tab, self.open_idp())
+
+    def open_idp(self):
+        """Sign in at the identity provider: the browser asks it for accounts only after its Set-Login header."""
+        step = load_step()
+        step.CDP = self.browser.base
+        tab = step.new_tab(self.idp + "/login")
+        end = time.time() + 10
+        while time.time() < end:
+            try:
+                ws = step.connect(tab)
+                try:
+                    if ws.js("typeof IdentityCredential") == "undefined":
+                        self.skipTest("this browser has no FedCM")
+                    return tab
+                finally:
+                    ws.s.close()
+            except OSError:
+                time.sleep(0.1)
+        self.fail("the identity provider's page did not load")
+
+    def signed_in(self):
+        return bool(self.picked)
+
+    def sign_in_page(self, path):
+        if path == "/popup":
+            return "<html><body>a window</body></html>"
+        return FED_SIGN_IN % (self.popup, self.idp)
+
+    def offer(self, *emails, known=()):
+        self.accounts = [dict({"id": e, "email": e, "name": "N", "given_name": "N"},
+                              **({"approved_clients": ["c"]} if e in known else {})) for e in emails]
+
+    def fed_seen(self, word):
+        end = time.time() + 5
+        while time.time() < end and not any(word in f for f in self.fed):
+            time.sleep(0.05)
+        self.assertTrue(any(word in f for f in self.fed), self.fed)
+        self.assertTrue(all("native=true" in f for f in self.fed), self.fed)
+
+
+class FreshSignInTest(FedPages, unittest.TestCase):
+    """#901: the step does the fresh sign-in itself, and picks only the one entry with the whole expected address."""
+
+    def test_the_one_exact_account_is_picked_and_the_login_goes_on(self):
+        self.offer("alicia@example.com", "Alice@Example.com", "bob@example.com")
+        rc, out = self.login("reauth", "--reauth-wait", "20")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("REAUTH NEEDED", out)
+        self.assertEqual(self.picked, ["Alice@Example.com"])
+        self.fed_seen("signed")
+        self.assertIn("signed-in", [r.get("result") for r in self.rows("claude-login")])
+        self.assertEqual(self.hits.count("/oauth/code/callback"), 1)
+
+    def test_no_exact_match_or_two_picks_nothing_and_ends_the_login(self):
+        for emails, want in ((("bob@example.com",), "0 of the 1"),
+                             (("alicia@example.com", "alice@example.co", "xalice@example.com"), "0 of the 3"),
+                             (("alice@example.com", "ALICE@example.com"), "2 of the 2")):
+            del self.fed[:]
+            self.offer(*emails)
+            note, out = self.refused("reauth", "--reauth-wait", "20")
+            self.assertIn(want, note)
+            self.assertIn("match ali***@example.com; nothing picked; nothing authorized", note)
+            self.assertNotIn("REAUTH NEEDED", out)
+            for e in emails:
+                self.assertNotIn(e, out + json.dumps(self.log()))
+            self.assertEqual(self.picked, [])
+            self.fed_seen("refused")  # the picker is closed, and the page was told
+
+    def test_no_picker_goes_back_to_signing_in_by_hand(self):
+        self.popup = "true"
+        self.offer("alice@example.com")
+        note, out = self.refused("reauth", "--reauth-wait", "2")
+        self.assertIn("REAUTH NEEDED", out)
+        self.assertIn("no account picker within 4s of Continue with Google; it opened 1 window(s)", out)
+        self.assertIn("not finished within 2s", note)
+        self.assertEqual([t["url"] for t in self.browser.pages() if self.page_base in t.get("url", "")], [])
+
+
+class ReturningAccountTest(FedPages, unittest.TestCase):
+    """Its own browser profile. Vivaldi signs a returning account in with no picker at all, unless the step rules that
+    out."""
+
+    def test_a_returning_account_still_gets_the_picker(self):
+        self.offer("alice@example.com", known=("alice@example.com",))
+        for _ in range(2):
+            del self.picked[:], self.fed[:]
+            self.login_seen = 0
+            rc, out = self.login("reauth", "--reauth-wait", "20")
+            self.assertEqual(rc, 0, out)
+            self.fed_seen("auto=false")
+            self.assertEqual(self.picked, ["alice@example.com"])
+
+
+class PickTest(unittest.TestCase):
+    """Which entry of the browser's picker may be picked, with no browser."""
+    G = "https://accounts.google.com/gsi/fedcm.json"
+
+    def test_only_one_google_entry_with_the_whole_address(self):
+        pick = load_step().pick
+
+        def ask(*emails, kind="AccountChooser", idp=self.G):
+            return pick({"dialogType": kind, "accounts": [{"email": e, "idpConfigUrl": idp} for e in emails]},
+                        "alice@example.com")
+        self.assertEqual(ask("bob@example.com", "ALICE@example.com"), (1, ""))
+        for got in (ask(), ask("ali***@example.com"), ask("alice@example.com", "alice@example.com"),
+                    ask("alice@example.com", kind="AutoReauthn"), ask("alice@example.com", kind="ConfirmIdpLogin"),
+                    ask("alice@example.com", kind="secret words"), ask("alice@example.com", idp=""),
+                    ask("alice@example.com", idp="https://accounts.google.com.example.com/x"),
+                    ask("alice@example.com", idp="https://x@accounts.google.com/x"),
+                    ask("alice@example.com", idp="http://accounts.google.com/x"),
+                    ask("alice@example.com", idp="https://claude.ai/x")):
+            self.assertIsNone(got[0])
+            self.assertTrue(got[1])
+            self.assertNotIn("alice@", got[1])
+            self.assertNotIn("secret", got[1])
+
+    def test_a_whole_address_on_the_page_must_be_the_whole_expected_one(self):
+        same = load_step().same_account
+        for text, ok in (("Signed in as alice@example.com", True), ("Signed in as ali***@example.com", True),
+                         ("Signed in as ALICE@example.com.", True), ("Signed in as ali...@example.com", True),
+                         ("Signed in as alicia@example.com", False),
+                         ("Signed in as alice@example.com Signed in as alicia@example.com", False)):
+            self.assertEqual(same(text, "ali@example.com", "alice@example.com"), ok, text)
+
+
 class RuleTest(unittest.TestCase):
     """The page rules on the real hosts, with no browser."""
 
@@ -287,7 +483,7 @@ class RuleTest(unittest.TestCase):
         self.assertFalse(same("Signed in as ali***@example.com", ""))
 
 
-class KilledTest(ButtonPages, unittest.TestCase):
+class KillCase:
     """Signals only the child it started, through its Popen. A login killed half way clicks nothing afterwards
     and leaves no code behind."""
 
@@ -324,6 +520,8 @@ class KilledTest(ButtonPages, unittest.TestCase):
             time.sleep(0.05)
         self.assertIn("/visible", self.hits)
 
+
+class KilledTest(KillCase, ButtonPages, unittest.TestCase):
     def test_sigterm_cleans_up_and_ends_the_sign_in(self):
         for page, ready in (("reauth", self.waiting), ("late-button", self.in_authorize)):
             del self.hits[:]
@@ -336,6 +534,17 @@ class KilledTest(ButtonPages, unittest.TestCase):
         self.killed("late-button", signal.SIGKILL, self.in_authorize)
         for d in glob.glob(os.path.join(self.tmp, "fleet-claude-login.*")):
             self.assertEqual(os.path.getsize(os.path.join(d, "code")), 0)
+
+
+class KilledWhileSigningInTest(KillCase, FedPages, unittest.TestCase):
+    def test_a_login_killed_before_the_picker_opens_picks_nothing(self):
+        self.offer("alice@example.com")
+        self.slow = 2
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            self.asked.clear()
+            self.killed("reauth", sig, lambda p: self.assertTrue(self.asked.wait(30)))
+            time.sleep(1)  # past the picker's opening and any pick
+            self.assertEqual(self.picked, [], sig)
 
 
 class LabelTest(unittest.TestCase):
