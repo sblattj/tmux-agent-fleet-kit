@@ -684,13 +684,11 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
   esac
   if [ "$resume" = 0 ]; then prompt=$text; else prompt=$resume_text; fi
   extra="$extra FLEET_TRANSPORT=acp"
-  # issue #875: an ACP host takes the launching shell's env, so its config's unset drops the static credentials too
-  local credj; credj=$(printf '%s\n' $SERVER_CRED_STRIP $([ "$cli" != claude ] || printf '%s ' $CLAUDE_CRED_STRIP) | jq -R . | jq -sc .)
   # issue #498: the prompt goes in as JSON on stdin. Not jq -Rs: it breaks a multi-byte character at a buffer's edge
   acpcfg=$(printf '%s' "$prompt" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8", "replace")))' \
     | jq --argjson argv "$argv" --arg cwd "$dir" --argjson mcp "$mcp" --argjson cfg "$acfg" --arg mode "$amode" \
     --arg sid "$([ "$resume" = 1 ] && printf '%s' "$sid")" --arg cli "$cli" --arg name "$name" \
-    --arg role "$role" --argjson meta "$meta" --argjson req "$req" --argjson unset "$credj" '. as $prompt | {name:$name, cli:$cli, role:$role, meta:$meta, argv:$argv, cwd:$cwd, mcpServers:$mcp, config:$cfg, requireConfig:$req, unset:$unset, mode:(if $mode=="" then null else $mode end),
+    --arg role "$role" --argjson meta "$meta" --argjson req "$req" '. as $prompt | {name:$name, cli:$cli, role:$role, meta:$meta, argv:$argv, cwd:$cwd, mcpServers:$mcp, config:$cfg, requireConfig:$req, mode:(if $mode=="" then null else $mode end),
       sessionId:(if $sid=="" then null else $sid end), loadMethod:"session/load", prompt:(if $prompt=="" then null else $prompt end)}')
   [ "$cli" != kiro ] || acp_kiro_config
   if [ "$cli" = codex ]; then acp_codex_config; fi
@@ -1527,8 +1525,9 @@ cmd_launch() {
 
   # issue #4: per-lane env. Stored in launch/<name>.launch.json; a resume with no --env reapplies the stored set
   # (fleet reopen passes it as --env). FLEET_PRELAUNCH_HOOK prints more KEY=VALUE lines; --env wins on a clash.
+  # A desk that starts over in a new session (--reuse-settings) reapplies it too (issue #875).
   local ENVK=() ENVV=() e k
-  if { [ "$resume" = 1 ] || [ -n "$move_stage" ]; } && [ "${#envs[@]}" = 0 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
+  if { [ "$resume" = 1 ] || [ "$reuse_settings" = 1 ] || [ -n "$move_stage" ]; } && [ "${#envs[@]}" = 0 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
     while IFS= read -r -d '' e; do envs+=("$e"); done < <(jq -j '(.env // {}) | del(.FLEET_GOAL_FILE) | to_entries[] | "\(.key)=\(.value)\u0000"' "$STATE/launch/$name.launch.json" 2>/dev/null)
   fi
   if [ -n "${FLEET_PRELAUNCH_HOOK:-}" ]; then

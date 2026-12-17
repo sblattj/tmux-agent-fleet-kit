@@ -58,17 +58,22 @@ t "dry-run claude: the unset line drops ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOK
   bash -c 'printf "%s\n" "$1" | grep -qw ANTHROPIC_API_KEY && printf "%s\n" "$1" | grep -qw ANTHROPIC_AUTH_TOKEN' _ "$uline"
 t "control: the unset line keeps HELPER_MARK_CRED" bash -c '! printf "%s\n" "$1" | grep -qw HELPER_MARK_CRED' _ "$uline"
 t "dry-run output never prints the token value" bash -c '! printf "%s\n" "$1" | grep -qF "$2"' _ "$out" "$FAKE"
-# ACP: the host takes the launching shell's env, so its config's unset list names them (claude: all three; codex: the token)
-acpunset() { # cli -> the ACP config's unset list, one name per line
-  "$FLEET" launch --dry-run --cli "$1" --dir "$T" --transport acp CRSTRIPA prompt "$T/prompt.txt" 2>&1 \
-    | sed -n '/^## acp config/,/^## /p' | sed '1d;/^## /d' | jq -r '.unset[]?' 2>/dev/null
-}
+# ACP: the host starts through the same window script, whose unset line runs before the --env exports. The host config's
+# own unset list runs after them, so it must not name a credential: it would drop an explicit --env value
+acpdry() { "$FLEET" launch --dry-run --cli "$1" --dir "$T" --transport acp CRSTRIPA prompt "$T/prompt.txt" 2>&1; }
+acpunset() { acpdry "$1" | grep '^unset ' | tr ' ' '\n'; }  # cli -> the names on its script's unset line, one per line
+acpcfgunset() { acpdry "$1" | sed -n '/^## acp config/,/^## /p' | sed '1d;/^## /d' | jq -r 'if type == "object" then "config", (.unset[]?) else empty end' 2>/dev/null; }
 au=$(acpunset claude)
 t "ACP claude: unset names CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN" \
   bash -c 'for k in CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN; do printf "%s\n" "$1" | grep -qx "$k" || exit 1; done' _ "$au"
 au=$(acpunset codex)
 t "ACP codex: unset names CLAUDE_CODE_OAUTH_TOKEN" bash -c 'printf "%s\n" "$1" | grep -qx CLAUDE_CODE_OAUTH_TOKEN' _ "$au"
 t "control: ACP codex keeps ANTHROPIC_API_KEY (another CLI may read it as its own key)" bash -c '! printf "%s\n" "$1" | grep -qx ANTHROPIC_API_KEY' _ "$au"
+
+for c in claude codex; do
+  t "ACP $c: the host config's unset list names no credential" \
+    bash -c 'printf "%s\n" "$1" | grep -qx config && ! printf "%s\n" "$1" | grep -qE "CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_"' _ "$(acpcfgunset "$c")"
+done
 
 # ---- (2) a server started from a shell that exports the token; --dry-run leaves its env alone
 tmx new-session -d -s "$FLEET_TMUX_SESSION" -n home "sleep 600"
