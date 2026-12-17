@@ -569,3 +569,5 @@ test_info_one_glance.py	0.3
 test_bootstrap_tools.py	16.0
 test_start_cost.py	3.0
 test_outbox_cards.py	172.3
+test_info_lane_order.py	0.3
+test_info_waiting_on_you.py	0.2
