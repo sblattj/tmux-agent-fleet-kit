@@ -261,7 +261,7 @@ def macsub_watch_on():
         except ValueError:
             d = None
         if isinstance(d, dict):
-            return bool(d.get("on")) and d.get("leaveVia") != "fleet"
+            return bool(d.get("enabled", d.get("on"))) and d.get("leaveVia") != "fleet"
     rc, out = _macsub(["watch", "status"], timeout=10)
     return rc == 0 and any(ln.strip() == "watch: on" for ln in out.splitlines())
 

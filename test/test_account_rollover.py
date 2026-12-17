@@ -405,10 +405,10 @@ class Cli(Box):
 
     def test_a_macsub_that_leaves_via_the_fleet_gets_no_warning(self):
         with open(os.path.join(self.mac, "watch.json"), "w") as f:
-            json.dump({"on": True, "leaveVia": "fleet", "leaveAt": 98}, f)
+            json.dump({"enabled": True, "loaded": True, "leaveVia": "fleet", "leaveAt": 98}, f)
         self.assertNotIn("WARN macsub", self.fleet("plan").stdout)
         with open(os.path.join(self.mac, "watch.json"), "w") as f:
-            json.dump({"on": True, "leaveVia": "self", "leaveAt": 98}, f)
+            json.dump({"enabled": True, "loaded": True, "leaveVia": "self", "leaveAt": 98}, f)
         self.assertIn("WARN macsub's own watcher is on", self.fleet("plan").stdout)
 
     def test_run_is_for_route_and_the_human(self):
