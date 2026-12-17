@@ -77,12 +77,15 @@ class Base(unittest.TestCase):
         self.clients = []
 
     def tearDown(self):
-        for pid in self.clients:
+        for pid, fd in self.clients:
+            os.close(fd)  # first: on macOS a client with output nobody read never finishes exiting while the pty is open
             try:
                 os.kill(pid, signal.SIGHUP)
-                os.waitpid(pid, 0)
-            except (ProcessLookupError, ChildProcessError):
+            except ProcessLookupError:
                 pass
+            if not wait_for(lambda: os.waitpid(pid, os.WNOHANG)[0]):
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
         try:
             with mock.patch.dict(os.environ, {"TMUX_TMPDIR": self.tmuxdir}):
                 os.environ.pop("TMUX", None)
@@ -144,7 +147,7 @@ class Base(unittest.TestCase):
         import struct
         import termios
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 80, 0, 0))
-        self.clients.append(pid)
+        self.clients.append((pid, fd))
         return pid, fd
 
     def read_client(self, fd, until, secs=8.0):
