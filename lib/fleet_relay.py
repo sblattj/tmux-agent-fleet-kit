@@ -1657,7 +1657,8 @@ def _on_rename_notice(cfg, owner, sealed_as, wid, inner, key):
         cfg2 = dict(load_config(), **{k: v for k, v in cfg.items() if k.startswith("_")})
     except RelayConfigError as e:  # its text can name local paths and another relay: for this box only (#888)
         log("relay: relay.json can't be used for rename notice %s: %s" % (wid, e))
-        return _refuse_rename(cfg, owner, wid, "its relay settings can't be read right now; send the notice again later")
+        return _refuse_rename(cfg, owner, wid, "its relay settings can't be used right now, so nothing was "
+                              "renamed; once they are fixed, run fleet relay peer %s --renamed-to %s there" % (old, new))
     except RelayError as e:
         return _refuse_rename(cfg, owner, wid, str(e))
     with _Lock("peer-%s" % new):

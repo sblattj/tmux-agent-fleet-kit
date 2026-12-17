@@ -558,7 +558,7 @@ class TestLocalParts(unittest.TestCase):
             with mock.patch.object(self.relay, "_ack", lambda cfg, to, wid, status, detail: acks.append((status, detail))):
                 got = self.relay._on_rename_notice(cfg, "twin", "twin", "w1", {"old": "twin", "new": "twain"}, None)
         self.assertEqual((got["status"], acks[0][0], len(acks)), ("refused", "refused", 1))
-        self.assertIn("send the notice again later", acks[0][1])
+        self.assertIn("peer twin --renamed-to twain", acks[0][1])
         self.assertNotRegex(acks[0][1], r"default|hub|%s|127\.0\.0\.1|/" % re.escape(LABEL))
 
     def test_a_fleet_in_the_calendar_settings_is_never_guessed(self):
