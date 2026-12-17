@@ -452,8 +452,9 @@ def item_record(source, o):
     return d
 
 
-def emit(source, item, category, as_json, out, preview=False, attachments=None):
-    """attachments: the checked list (#864), only for a texts source with [attachments] open = true; never stored."""
+def emit(source, item, category, as_json, out, preview=False, attachments=None, attachments_reason=None):
+    """attachments: the checked list (#864), only for a texts source with [attachments] open = true; never stored.
+    attachments_reason: why there is no list on an item that should have one (#884)."""
     cut = preview and item.get("truncated") is True
     if as_json:
         record = dict(item_record(source, item), category=category)
@@ -461,12 +462,17 @@ def emit(source, item, category, as_json, out, preview=False, attachments=None):
             record["truncated"] = True
         if attachments:
             record["attachments"] = attachments
+        elif attachments_reason:
+            record["attachmentsReason"] = attachments_reason
         line = json.dumps(record)
     else:
         line = text_line(source, item)
         if attachments:
             import fleet_inbox_attachments as A
             line += A.text_suffix(attachments, lambda v: token(v, 4096))
+        elif attachments_reason:
+            import fleet_inbox_attachments as A
+            line += A.reason_suffix(attachments_reason, token)
         if category in _SUPPRESSED:
             line += " [%s]" % category
         if cut:
@@ -1024,11 +1030,12 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                     category, priority = (_calendar().category(o) if calendar
                                           else category_of(cfg[n]["kind"], o))
                     if category in _ACTIONABLE:
-                        checked = None
+                        checked = why = None
                         if attach["open"] and is_texts(n, current[n]) and not current[n].get("relay"):
                             import fleet_inbox_attachments as A
                             checked = A.check(o.get("attachments"), attach, d)
-                        emit(n, o, category, as_json, out, attachments=checked)
+                            why = A.missing_reason(o)
+                        emit(n, o, category, as_json, out, attachments=checked, attachments_reason=why)
                     elif mark and queue_available:
                         added[o["id"]] = backlog_item(n, o, category, priority, now)
                     else:

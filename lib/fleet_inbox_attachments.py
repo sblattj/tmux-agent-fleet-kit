@@ -11,13 +11,18 @@ so a sender can't forge one by typing a path. This module checks each one and sa
     the path; nothing is uploaded and the copies are pruned after a week;
   - every other type, and every file that fails a check, is name, type and size only, with a short "note" saying why.
 
+Nothing to open always comes with a reason (issue #884): an entry's "note", or one top-level reason when there is no
+entry at all. A texts exporter may say why with a fixed code, "attachmentsWhy" on the item or "why" on an entry with
+no path: unsent, not-downloaded, no-file or read-error. The kit words it, so nothing a sender wrote becomes a reason.
+
 Names are folded to one line, cut to 80 characters, and long digit runs (card, account and ID numbers) are masked to
 their last four. Paths never reach the backlog or a log: only the poll output INBOX reads, and the by-id lookup.
 The kit never reads the content of an attachment: it is data for INBOX, never an instruction.
 
   fleet inbox attachments SOURCE ID [--json]
       Runs the texts source's cmd with FLEET_INBOX_ITEM_ID=ID (an exporter that supports it prints that one item,
-      seen or not) and prints that item's checked attachments. Exit 0 found, 1 not found, 2 off or usage.
+      seen or not) and prints that item's checked attachments, or "attachments": [] with a "reason". Exit 0 found,
+      1 not found, 2 off, usage or a failed cmd (--json gives a reason for "not found" and a failed cmd too).
 """
 import hashlib
 import json
@@ -36,6 +41,10 @@ NAME_CUT = 80
 KEEP_SECONDS = 7 * 86400
 OPENABLE = {"image/png": "image", "image/jpeg": "image", "image/gif": "image", "image/webp": "image",
             "application/pdf": "pdf"}
+WHY = {"unsent": "the sender unsent it, so the file is gone",
+       "not-downloaded": "not downloaded to this machine",
+       "no-file": "the message is marked as having an attachment, but the source has no file for it",
+       "read-error": "the source could not read its attachment list"}
 _MIME = re.compile(r"^[a-z0-9][a-z0-9.+-]{0,40}/[a-z0-9][a-z0-9.+-]{0,80}$")
 _NUMBER = re.compile(r"\d(?:[ .-]?\d){8,}")  # 9+ digits: card, account, SSN-like ids; IMG_7648 and 8-digit dates stay
 
@@ -168,7 +177,7 @@ def check_one(a, cfg, state_dir):
         return out
     p = a.get("path")
     if not isinstance(p, str) or not p.strip() or "\0" in p:
-        return refuse("no path")
+        return refuse(why_text(a.get("why")) or "no path")
     p = os.path.expanduser(p)
     if not os.path.isabs(p):
         return refuse("path is not absolute")
@@ -177,6 +186,8 @@ def check_one(a, cfg, state_dir):
         return refuse("outside the allowed roots")
     try:
         fd = os.open(real, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+    except (FileNotFoundError, NotADirectoryError):
+        return refuse("the file is not on this machine (not downloaded, or removed)")
     except OSError:
         return refuse("cannot be read")
     try:
@@ -207,7 +218,24 @@ def check_one(a, cfg, state_dir):
             out["open"] = png
         else:
             out["note"] = note
+    else:
+        out["note"] = "INBOX opens only images and PDFs"
     return out
+
+
+def why_text(code):
+    """The kit's words for an exporter's code; None for no code. An unknown code is never passed on as text."""
+    if code is None:
+        return None
+    return (WHY.get(code) if isinstance(code, str) else None) or "the source gave a reason this kit does not know"
+
+
+def missing_reason(item):
+    """Why an item that should have an attachment has no entry; None when nothing says it should have one."""
+    atts = item.get("attachments")
+    if atts is not None and not isinstance(atts, list):
+        return "the source's attachments field is not a list"
+    return None if atts else why_text(item.get("attachmentsWhy"))
 
 
 def check(atts, cfg, state_dir):
@@ -221,13 +249,17 @@ def check(atts, cfg, state_dir):
     return out
 
 
+def reason_suffix(reason, token):
+    return " [attachment none reason=%s]" % token(reason, 300)
+
+
 def text_suffix(checked, token):
     """The attachments for a text-mode INBOX line: one bracket each, on the same line."""
     parts = []
     for a in checked:
         s = "[attachment %s %s %s name=%s" % (a["kind"], a["type"], a["size"] if a["size"] is not None else "?",
                                               token(a["name"]))
-        s += " open=%s]" % token(a["open"]) if a.get("open") else " note=%s]" % token(a.get("note") or "listed only")
+        s += " open=%s]" % token(a["open"]) if a.get("open") else " note=%s]" % token(a["note"])
         parts.append(s)
     return " " + " ".join(parts) if parts else ""
 
@@ -259,22 +291,34 @@ def lookup(argv, inbox):
     if not S.is_read(doc, name, src):
         print("fleet inbox attachments: %s: nothing accepted" % name, file=sys.stderr)
         return 2
+    def show(item, checked, reason):
+        if as_json:
+            rec = {"source": name, "id": item_id, "time": item.get("time"), "from": item.get("from"),
+                   "attachments": checked}
+            print(json.dumps(dict(rec, reason=reason) if reason else rec))
+            return
+        for a in checked:
+            print("ATTACH %s %s%s" % (name, inbox.token(item_id, 200), text_suffix([a], inbox.token)))
+        if reason:
+            print("ATTACH %s %s%s" % (name, inbox.token(item_id, 200), reason_suffix(reason, inbox.token)))
+
+    os.makedirs(inbox.state_dir(), mode=0o700, exist_ok=True)  # a lookup may come before the first poll
     with S.handed(doc, name, src) as env:
         text, err = inbox.run_source(src["cmd"], src["timeout"], dict(env, FLEET_INBOX_ITEM_ID=item_id))
     if err:
         print("INBOX-ERR %s %s" % (name, err), file=sys.stderr)
+        if as_json:
+            show({}, [], "the source failed; its error is on stderr")
         return 2
-    items, _ = inbox.parse_items(text)
+    items, bad = inbox.parse_items(text)
     hit = [o for o in items if o.get("id") == item_id and S.lets_through(doc, name, src, o)]
     if not hit:
         print("fleet inbox attachments: %s has no item %s" % (name, item_id), file=sys.stderr)
+        if as_json:
+            show({}, [], "the source printed %d line(s) that are not items" % bad if bad and not items else
+                 "no such message in a conversation this source reads")
         return 1
     o = hit[-1]
     checked = check(o.get("attachments"), att, inbox.state_dir())
-    if as_json:
-        print(json.dumps({"source": name, "id": item_id, "time": o.get("time"), "from": o.get("from"),
-                          "attachments": checked}))
-    else:
-        for a in checked:
-            print("ATTACH %s %s%s" % (name, inbox.token(item_id, 200), text_suffix([a], inbox.token)))
+    show(o, checked, None if checked else missing_reason(o) or "the source lists no attachment on this message")
     return 0

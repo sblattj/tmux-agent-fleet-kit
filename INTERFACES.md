@@ -1607,10 +1607,14 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
   PDF (the exporter's mime never decides; an image mime that its bytes contradict is refused). HEIC/HEIF: converted by
   macOS `sips` (bounded by `timeout`) to `inbox-poll/attachments/<hash>.png` (dir 700, file 600, pruned after 7 days);
   without sips a note. Names are folded to one line, cut at 80, 9+ digit runs masked `[number ending NNNN]`; at most 10
-  entries per item. Paths never go to `deferred-*.json`, `seen-*.jsonl`, a relay or a log. The kit never reads a file's content.
+  entries per item. Every entry has `open` or `note`. No entry (issue #884): `attachmentsReason` on the `--json` record, or
+  `[attachment none reason=<why>]` in text, when `attachments` is not a list or the exporter gives the item
+  `attachmentsWhy`; an entry with no path may have `why`. Both are codes the kit words (`unsent`, `not-downloaded`,
+  `no-file`, `read-error`; any other gives a fixed line, never the code). Paths never go to `deferred-*.json`, `seen-*.jsonl`, a relay or a log. The kit never reads a file's content.
 - `fleet inbox attachments SOURCE ID [--json]`: runs the texts source's cmd (with its accepted-list env) plus
   `FLEET_INBOX_ITEM_ID=ID`, takes the item with that id that the accepted list lets through, and prints its checked list:
-  text `ATTACH <source> <id> [attachment ...]` per entry, `--json` `{source, id, time, from, attachments}`. Exit 0 found,
+  text `ATTACH <source> <id> [attachment ...]` per entry, `--json` `{source, id, time, from, attachments}`. An empty list always has a `reason` (#884), in text
+  `ATTACH <source> <id> [attachment none reason=<why>]`; `--json` has one for exit 1 and a failed cmd too. Exit 0 found,
   1 no such item, 2 switch off, not a texts source, nothing accepted, a failed cmd or usage.
 - Calendar sources (issue #596, `lib/fleet_calendar.py`): poll drops a line with a `coverage` object, keeps only `id`,
   `time`, `start`, `end`, `allDay`, `status` (confirmed|tentative|cancelled; `cancelled: true` or `method: CANCEL` =

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet inbox attachments` and `fleet inbox poll` say why there is no attachment to open (fixes #884). A message its sender had unsent keeps its has-attachments flag but loses the file, and the lookup gave `"attachments": []`, exit 0 and no reason. Now an empty list always has a `reason`, every entry has `open` or `note` (audio, video and other types had neither in `--json`), and a missing file no longer reads like a permission problem. A texts exporter can give a fixed code (`attachmentsWhy` on the item, `why` on an entry): `unsent`, `not-downloaded`, `no-file` or `read-error`. A lookup before the first poll no longer fails on a missing state dir.
+
 ## v1.0.32 (2026-12-17)
 
 ### Added
