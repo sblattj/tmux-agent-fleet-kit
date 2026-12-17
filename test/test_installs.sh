@@ -863,6 +863,21 @@ check "layer: rendered AGENTS.fleet.md and rules.env removed" bash -c 'test ! -e
 inst "$h" claude.sh --prefix "$h/.local" >/dev/null 2>&1
 eq "layer: reinstall after uninstall adds the import once" "$(count '@~/.config/fleet/AGENTS.fleet.md' "$md")" 1
 
+# =========================================================== fleet skills show with no Claude install (refs #527)
+# DECIDE's role text sends a codex, kiro or opencode desk to this command, and those installs get no copy of the skills:
+# the installed fleet, run from / with a plain env, prints the kit's SKILL.md; again with the home and cwd read-only,
+# as in a sandboxed shell
+for cli in codex kiro opencode; do
+  h=$(newhome "show-$cli"); : > "$STUB_STATE/codex_mcp"
+  inst "$h" "$cli.sh" --prefix "$h/.local" >/dev/null 2>&1; eq "skills show, $cli only: install exits 0" "$?" 0
+  eq "skills show, $cli only: no kit skill in that home" "$(find "$h" -name SKILL.md 2>/dev/null | wc -l | tr -d ' ')" 0
+  show() { (cd / && env -i HOME="$h" PATH="$h/.local/bin:$PATH" fleet skills show running-the-decisions-desk 2>/dev/null); }
+  check "skills show, $cli only: prints the kit's SKILL.md" cmp -s <(show) "$ROOT/skills/running-the-decisions-desk/SKILL.md"
+  chmod -R a-w "$h"
+  check "skills show, $cli only: prints it with the home read-only" cmp -s <(show) "$ROOT/skills/running-the-decisions-desk/SKILL.md"
+  chmod -R u+w "$h"
+done
+
 echo "---"
 if [ $fails -gt 0 ]; then echo "FAIL test_installs.sh: $fails failing assertion(s)"; exit 1; fi
 echo "PASS test_installs.sh: all assertions"
