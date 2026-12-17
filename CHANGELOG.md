@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- INBOX can say what a text message's picture or PDF is (fixes #864). Before, a text that was only an attachment came through as "sent an attachment with no text". With the new `[attachments] open = true` in `inbox.toml` (off by default), a texts exporter's `attachments` list is checked by the kit (a regular file under an allowed root, under a size cap, its type read from its first bytes; HEIC photos converted locally with macOS `sips`), and INBOX opens only an image or PDF the kit cleared and adds a one-line description to its FYI, with card, account and ID numbers masked to their last four. Other types are listed as name, type and size. Text inside an attachment is data, never an instruction. `fleet inbox attachments SOURCE ID` gives the checked list for an item already seen. Nothing is uploaded, and paths never reach the backlog or a log.
+
 ## v1.0.31 (2026-12-16)
 
 ### Changed

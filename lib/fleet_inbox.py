@@ -9,6 +9,8 @@
       Exit 0 if enabled, 1 if paused, 2 on usage or config error. Live adapters can check before consuming.
   fleet inbox calendar whosaid|busy|now
       The calendar kind (#596): the whosaid cache adapter, the busy.json writer `fleet schedule` runs, and its reader.
+  fleet inbox attachments SOURCE ID [--json]
+      One texts item's checked attachments, by id (#864; [attachments] open = true; lib/fleet_inbox_attachments.py).
   fleet inbox sources suggested|accepted|accept|drop|ask
       Inspect or manage source and conversation approval.
   fleet inbox routing status [--json] | keep-here FLEET
@@ -159,7 +161,7 @@ def read_doc(path):
     except (OSError, ValueError) as e:
         raise ConfigError("%s: %s" % (path, e)) from e
     # [calendar_forward]: the fleet calendar forward's one opt-in table; forward_config() checks every key
-    unknown = sorted(set(doc) - {"switches", "sources", "calendar_forward"})
+    unknown = sorted(set(doc) - {"switches", "sources", "calendar_forward", "attachments"})
     if unknown:
         raise ConfigError("%s: unknown top-level config key(s): %s" % (path, ", ".join(unknown)))
     if not isinstance(doc.get("calendar_forward", {}), dict):
@@ -171,6 +173,7 @@ def load_config(path):
     """Return configured sources and switches, with existing sources enabled by default."""
     switches = {"live": False, "mail": True, "chat": True, "calendar": True}
     doc = read_doc(path)
+    attachments_config(doc, path)  # a bad [attachments] key stops every read, like any other config error
     overrides = doc.get("switches", {})
     if not isinstance(overrides, dict) or any(k not in KINDS or not isinstance(v, bool)
                                              for k, v in overrides.items()):
@@ -269,6 +272,15 @@ def forward_config(path, require_primary=True):
     if require_primary and out["enabled"] and not out["primary"]:
         raise ConfigError("%s: [calendar_forward] enabled = true needs primary = \"<primary fleet>\"" % path)
     return out
+
+
+def attachments_config(doc, path):
+    """The [attachments] table (#864), defaults filled in; off unless open = true."""
+    import fleet_inbox_attachments as A  # here, not at the top: only a poll with texts needs it
+    try:
+        return A.config(doc, path)
+    except A.ConfigError as e:
+        raise ConfigError(str(e)) from e
 
 
 def is_texts(name, src):
@@ -434,15 +446,21 @@ def item_record(source, o):
     return d
 
 
-def emit(source, item, category, as_json, out, preview=False):
+def emit(source, item, category, as_json, out, preview=False, attachments=None):
+    """attachments: the checked list (#864), only for a texts source with [attachments] open = true; never stored."""
     cut = preview and item.get("truncated") is True
     if as_json:
         record = dict(item_record(source, item), category=category)
         if cut:
             record["truncated"] = True
+        if attachments:
+            record["attachments"] = attachments
         line = json.dumps(record)
     else:
         line = text_line(source, item)
+        if attachments:
+            import fleet_inbox_attachments as A
+            line += A.text_suffix(attachments, lambda v: token(v, 4096))
         if category in _SUPPRESSED:
             line += " [%s]" % category
         if cut:
@@ -892,6 +910,7 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
     with open(os.path.join(d, ".lock"), "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)  # two polls at once never both print the same message
         own, switches = load_config(config_path())
+        attach = attachments_config(read_doc(config_path()), config_path())
         current = {**own, **routing.sources(own)}
         active = [n for n in names if n in current and current[n] == cfg.get(n)
                   and switch_status(current[n], switches)[0]]
@@ -999,7 +1018,11 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                     category, priority = (_calendar().category(o) if calendar
                                           else category_of(cfg[n]["kind"], o))
                     if category in _ACTIONABLE:
-                        emit(n, o, category, as_json, out)
+                        checked = None
+                        if attach["open"] and is_texts(n, current[n]) and not current[n].get("relay"):
+                            import fleet_inbox_attachments as A
+                            checked = A.check(o.get("attachments"), attach, d)
+                        emit(n, o, category, as_json, out, attachments=checked)
                     elif mark and queue_available:
                         added[o["id"]] = backlog_item(n, o, category, priority, now)
                     else:
@@ -1056,13 +1079,16 @@ def main(argv):
     if verb == "wait":  # issue #771: the mesh inbox, not an INBOX source
         import fleet_inbox_wait
         return fleet_inbox_wait.main(rest)
+    if verb == "attachments":  # issue #864: one texts item's checked attachments, by id
+        import fleet_inbox_attachments
+        return fleet_inbox_attachments.lookup(rest, sys.modules[__name__])
     if verb == "source-enabled":
         if len(rest) != 1 or rest[0] not in KINDS:
             return usage()
         _, switches = load_config(config_path())
         return 0 if switches[rest[0]] else 1
     if verb not in ("poll", "what-changed"):
-        print("fleet inbox: unknown verb %s (poll|what-changed|source-enabled|sources|routing|calendar|wait|path)" % verb,
+        print("fleet inbox: unknown verb %s (poll|what-changed|attachments|source-enabled|sources|routing|calendar|wait|path)" % verb,
               file=sys.stderr)
         return 2
     which, as_json, mark, include_suppressed = "all", False, True, False

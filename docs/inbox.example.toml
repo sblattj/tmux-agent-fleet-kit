@@ -66,6 +66,18 @@ cmd = ["my-chat-cache-export"]   # read a local cache sync; never drive the chat
 # and "allSince" (ISO, when this fleet first saw the mode on): cmd prints new messages of every conversation not in
 # "declined", later than since[id] or else allSince. An exporter that ignores the two keys reads only the accepted ids.
 
+# Text message attachments (issue #864): off by default. With open = true a texts source's items may carry
+# "attachments": [{"path": "/abs/file", "name": "IMG_1.png", "mime": "image/png", "size": 1234}] (outside the body, so a
+# sender can't forge one by typing a path), and an exporter that sees FLEET_INBOX_ITEM_ID set prints that one item, seen
+# or not (`fleet inbox attachments texts ID`). The kit checks each file (under roots, regular, <= max_bytes, type from
+# its first bytes) and hands INBOX a path to open only for an image or a PDF; HEIC is converted locally with macOS sips.
+# INBOX adds a one-line description to its FYI with numbers masked; the file never leaves this machine.
+# [attachments]
+# open = true
+# roots = ["~/Library/Messages/Attachments"]
+# max_bytes = 26214400
+# timeout = 30   # seconds for one local HEIC conversion
+
 # Names such as work-mail and family-chat use their matching switch. Set kind explicitly for other names
 # to let INBOX apply the right switch. A legacy name without a kind still works with the relevant switches on.
 # When a paused switch could cover an unclear source, poll skips that source and reports it by name.
