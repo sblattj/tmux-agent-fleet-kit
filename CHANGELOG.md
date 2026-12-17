@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet auth claude-login` handles Claude asking for a fresh sign-in, and says what it saw when it can't click (fixes #897). With the browser signed in, Claude showed the approval page for a moment and then sent the tab to `claude.ai/login` with a `reauth` key; the step had already read the account, waited 45 s and said only "no enabled Authorize button". Now the account counts after 2 s on the approval page, and that sign-in page prints `REAUTH NEEDED` with the tab id and waits `--reauth-wait SECS` (default 480, at most 600, 0 = fail at once) while AUTH signs in there. The account is then checked from scratch, and the click happens only on an allowed host's approval page with the same account and one single visible, enabled approve button, all read again right before the press. Before, the step clicked the first match without looking at the host or the account again. A failure names the button state and the visible labels, with emails, links and codes masked. A custom browser step gets the accepted account in `FLEET_AUTH_CLAUDE_ACCOUNT`, and may answer `"reauth": true`.
+
+### Added
+
+- `fleet auth claude-login` can sign in a Claude CLI on another machine (refs #897): `FLEET_AUTH_CLAUDE` takes a JSON argv list as well as a path. The account and organization checks are the same.
+
 ## v1.0.32 (2026-12-17)
 
 ### Added

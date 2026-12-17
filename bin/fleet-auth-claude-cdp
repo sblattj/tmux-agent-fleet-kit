@@ -3,14 +3,23 @@
 ($CDP_BASE, default http://127.0.0.1:9222). Python stdlib only (a minimal WebSocket client below,
 and the kit's lib/fleet_cdp_front.py).
 
-  fleet-auth-claude-cdp whoami     open $FLEET_AUTH_CLAUDE_URL in a new tab, print {"loggedInAs": "<page text>"}
+  fleet-auth-claude-cdp whoami     open $FLEET_AUTH_CLAUDE_URL in a new tab, print {"loggedInAs": "<page text>"} once
+                                   the approval page has shown one account for SETTLED seconds
+  fleet-auth-claude-cdp reauth     in that tab: wait up to $FLEET_AUTH_REAUTH_WAIT s while someone signs in to Claude
+                                   again there, then the same as whoami. Reads the page only, never clicks
   fleet-auth-claude-cdp authorize  in that tab: focus emulation, a mouse move, then a trusted click on Authorize;
                                    wait for the callback page and write its code into $FLEET_AUTH_CODE_FILE (never
                                    stdout); close the tab; print {"ok": true}
   fleet-auth-claude-cdp close      close that tab if it is still open (the kit calls this on every exit)
 
-The tab id is kept in $FLEET_AUTH_STEP_DIR/tab between the two calls. The kit compares the account before it ever
-calls authorize; this script never decides that itself.
+The tab id is kept in $FLEET_AUTH_STEP_DIR/tab between the calls. The kit compares the account before it ever calls
+authorize; this script never decides that itself. authorize gets the account the kit accepted in
+$FLEET_AUTH_CLAUDE_ACCOUNT (first 3 characters @ domain) and reads the page again right before the click: it clicks
+only on the approval page of an allowed host, with that account and one single visible, enabled approve button (#897).
+
+Claude can show the approval page for under a second and then send the tab to its own sign-in page, claude.ai/login
+with a `reauth` key (seen in a look-only trace, #897; that it means "sign in again first" is what the trace suggests,
+not something Claude documents). whoami and authorize then print {"ok": false, "reauth": true, "tab": "<target id>"}.
 
 A consent or identity-provider page that draws nothing (or leaves its sign-in container empty) while its tab is
 hidden is brought to the front for at most
@@ -185,6 +194,58 @@ LOGGED = re.compile(r"(?:logged|signed) in as\s*:?\s*.{0,160}", re.I | re.S)
 CODE_TEXT = re.compile(r"[A-Za-z0-9_-]{20,}#[A-Za-z0-9_-]{8,}")
 
 
+# The page in one evaluation, so host, account and button always belong to the same document. `at` has no query.
+PAGE = r"""(() => {
+  const q = new URLSearchParams(location.search);
+  const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 &&
+    getComputedStyle(e).visibility !== 'hidden'; };
+  const b = [...document.querySelectorAll('button, [role=button], input[type=submit]')]
+    .filter(e => /^\s*(authorize|allow|approve)\s*$/i.test(e.innerText || e.value || '') && vis(e))
+    .filter((e, i, all) => !all.some(o => o !== e && e.contains(o)));
+  const p = {at: location.origin + location.pathname, reauth: q.has('reauth'), returnTo: q.has('returnTo'),
+    text: document.body ? document.body.innerText : '', n: b.length};
+  if (b.length !== 1) return p;
+  b[0].scrollIntoView({block: 'center', behavior: 'instant'});
+  const r = b[0].getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+  const top = document.elementFromPoint(x, y);
+  return {...p, x, y, disabled: b[0].matches(':disabled'), covered: !(top && b[0].contains(top))};
+})()"""
+SETTLED = 2.0  # the account line must hold this long: Claude's page was seen to show it for 0.3 s and then leave
+REAUTH_HOST = "claude.ai"
+
+
+def read_page(ws):
+    p = ws.js(PAGE)
+    return p if isinstance(p, dict) else {"at": "", "text": "", "n": 0}
+
+
+def is_consent(p):
+    """The approval page: an allowed host (https, or a fixture's http on this machine) and the authorize path."""
+    at = p.get("at") or ""
+    return fleet_auth_claude.url_ok(at) and urllib.parse.urlsplit(at).path.endswith("/oauth/authorize")
+
+
+def is_reauth(p):
+    """Claude's own sign-in page, asked for on the way to the approval page: exactly that host and path, both keys."""
+    at = p.get("at") or ""
+    u = urllib.parse.urlsplit(at)
+    return bool(fleet_auth_claude.url_ok(at) and u.path == "/login" and p.get("reauth") and p.get("returnTo")
+                and (u.netloc == REAUTH_HOST or u.scheme == "http"))  # url_ok takes http only for a local fixture
+
+
+def same_account(text, want):
+    """True when the page names an account and every account line on it is `want` (first 3 characters @ domain)."""
+    text = " ".join(str(text or "").split())
+    found = [fleet_auth_claude.parse_logged_in(text[m.start():])
+             for m in re.finditer(r"(?:logged|signed) in as", text, re.I)]
+    return bool(want and found) and all(f and "%s@%s" % f == want.lower() for f in found)
+
+
+def reauth_out(tid):
+    out({"ok": False, "reauth": True, "tab": tid,
+         "reason": "Claude asks for a fresh sign-in before its approval page (claude.ai/login with a reauth key)"})
+
+
 def whoami():
     url = os.environ.get("FLEET_AUTH_CLAUDE_URL") or ""
     if not url:
@@ -192,14 +253,25 @@ def whoami():
     tid = new_tab(url)
     with open(tab_file(), "w") as f:
         f.write(tid)
+    read_account(tid, WAIT)
+
+
+def reauth():
+    """Someone signs in to Claude again in the tab; this only reads it until the approval page is back and settled."""
+    with open(tab_file()) as f:
+        tid = f.read().strip()
+    read_account(tid, float(os.environ.get("FLEET_AUTH_REAUTH_WAIT") or 0), signing_in=True)
+
+
+def read_account(tid, secs, signing_in=False):
     ws = connect(tid)
     front = fleet_cdp_front.Fronter(CDP, records=FRONTED)
-    end, why = time.time() + WAIT, ""
+    end, why, last, since, asked = time.time() + secs, "", None, 0, 0
     while time.time() < end:
         try:
-            text = ws.js(TEXT) or ""
+            p = read_page(ws)
         except OSError as ex:
-            why = "%s: %s" % (type(ex).__name__, ex)
+            why, last = "%s: %s" % (type(ex).__name__, ex), None
             try:
                 ws.s.close()
             except OSError:
@@ -207,24 +279,27 @@ def whoami():
             time.sleep(0.5)
             ws = connect(tid)  # the page navigated (a sign-in redirect) and dropped the socket
             continue
-        m = LOGGED.search(text)
+        m = LOGGED.search(p["text"]) if is_consent(p) else None
         if m:
-            out({"loggedInAs": " ".join(m.group(0).split())[:200]})
-        if front.check(tid, ws.js):  # a sign-in page that draws (or fills its container) only once visible (#576)
+            now = (p["at"], " ".join(m.group(0).split())[:200])
+            if now != last:
+                last, since = now, time.time()
+            elif time.time() - since >= SETTLED:
+                out({"loggedInAs": now[1]})
+            time.sleep(0.25)
             continue
+        last = None
+        asked = asked + 1 if is_reauth(p) else 0
+        if not signing_in:
+            if asked >= 2:  # twice in a row: not a page it only passes through
+                reauth_out(tid)
+            if front.check(tid, ws.js):  # a sign-in page that draws (or fills its container) only once visible (#576)
+                continue
         time.sleep(0.5)
-    out({"loggedInAs": "", "reason": "no 'Logged in as' on the consent page within %ds (signed out?)%s"
-         % (WAIT, "; last error " + why if why else "")})
-
-
-BUTTON = r"""(() => {
-  const b = [...document.querySelectorAll('button, [role=button], input[type=submit]')]
-    .find(x => /^\s*(authorize|allow|approve)\s*$/i.test(x.innerText || x.value || ''));
-  if (!b) return null;
-  b.scrollIntoView({block: 'center'});
-  const r = b.getBoundingClientRect();
-  return {x: r.left + r.width / 2, y: r.top + r.height / 2, disabled: !!b.disabled};
-})()"""
+    if signing_in:
+        out({"ok": False, "reason": "the fresh sign-in was not finished within %ds; %s" % (secs, seen(ws))})
+    out({"loggedInAs": "", "reason": "no 'Logged in as' that stayed on the consent page within %ds (signed out?); %s%s"
+         % (secs, seen(ws), "; last error " + why if why else "")})
 
 
 # What the page shows, for a failure's reason only: never used to pick what to click.
@@ -242,7 +317,7 @@ SEEN = r"""(() => {
   const label = e => (e.innerText || e.value || e.getAttribute('aria-label') || '').slice(0, 400);
   const ctl = 'button, [role=button], input[type=submit], input[type=button]';
   const word = /\b(authori[sz]e|allow|approve|accept|continue|connect)\b/i;  // a link drawn as the approve button
-  return {vis: document.visibilityState, focus: document.hasFocus(), host: location.hostname,
+  return {vis: document.visibilityState, focus: document.hasFocus(), origin: location.origin,
     frames: all.filter(e => e.tagName === 'IFRAME' && vis(e)).length, shadow: roots.length,
     unchecked: all.filter(e => e.matches('input[type=checkbox]:not(:checked)') && vis(e)).length,
     controls: all.filter(e => vis(e) && (e.matches(ctl) || (e.matches('a, [tabindex]') && word.test(label(e)) &&
@@ -263,12 +338,6 @@ def safe_label(raw):
     return re.sub(r"[^\s\[\]]*(?:\d{4,}|[\w#~+/=-]{16,})[^\s\[\]]*", "[code]", t) or "[no label]"
 
 
-def host_ok(host):
-    allow = [h.strip().lower() for h in (os.environ.get("FLEET_AUTH_CLAUDE_HOSTS") or "").split(",") if h.strip()] \
-        or list(fleet_auth_claude.HOSTS_DEFAULT)
-    return any(host == h or (h.startswith(".") and host.endswith(h)) for h in allow)
-
-
 def seen(ws):
     """One line on what the page shows, with no URL, code, email or page text but sanitized button labels."""
     try:
@@ -278,8 +347,8 @@ def seen(ws):
     if not isinstance(s, dict):
         return "the page could not be read"
     bits = ["page %s%s" % ("visible" if s["vis"] == "visible" else "hidden", "" if s["focus"] else ", not focused")]
-    if not host_ok(str(s["host"]).lower()):
-        bits.append("not on an allowed host")
+    if not fleet_auth_claude.url_ok(str(s["origin"])):  # another site's labels (an account picker) stay out of the log
+        return "; ".join(bits + ["not on an allowed host", "%d button(s), labels not read" % len(s["controls"])])
     for n, what in ((s["frames"], "iframe(s)"), (s["shadow"], "shadow root(s)"), (s["unchecked"], "unchecked box(es)")):
         if n:
             bits.append("%d %s" % (n, what))
@@ -292,26 +361,47 @@ def seen(ws):
     return "; ".join(bits)
 
 
-def no_button(ws, b):
-    """Why there was nothing to click, after the wait. Never clicks: a mouse move is the most it does."""
-    if not b:
-        return "no matching button"
-    try:
-        ws.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": b["x"] - 20, "y": b["y"] - 8})
-        ws.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": b["x"], "y": b["y"]})
-        time.sleep(1)
-        now = ws.js(BUTTON)
-    except OSError:
-        return "button found but disabled"
-    return "button found but disabled, %s" % ("gone after a mouse move" if not now else
-                                              "still disabled after a mouse move" if now["disabled"] else
-                                              "enabled only by a mouse move")
+def move(ws, p, dx=0, dy=0):
+    ws.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": p["x"] + dx, "y": p["y"] + dy})
+
+
+def blocks(p, want):
+    """Everything that forbids the click on this page, in words; empty only when the click is allowed."""
+    why = []
+    if not is_consent(p):
+        why.append("not the approval page" if fleet_auth_claude.url_ok(p["at"]) else "not on an allowed host")
+    if not same_account(p["text"], want):
+        why.append("the account on the page is no longer the one checked")
+    if p["n"] != 1:
+        why.append("%d matching buttons" % p["n"] if p["n"] else "no matching button")
+    elif p["disabled"]:
+        why.append("button found but disabled")
+    elif p["covered"]:
+        why.append("button found but covered")
+    return why
+
+
+def why_not(ws, p, want):
+    """Why nothing was clicked, after the wait. Never clicks: a mouse move is the most it does."""
+    why = blocks(p, want)
+    if p["n"] == 1 and p["disabled"]:
+        try:
+            move(ws, p, -20, -8)
+            move(ws, p)
+            time.sleep(1)
+            now = read_page(ws)
+            why.append("gone after a mouse move" if now["n"] != 1 else "still disabled after a mouse move"
+                       if now["disabled"] else "enabled only by a mouse move")
+        except OSError:
+            pass
+    return ", ".join(why) or "the page changed under the mouse"
 
 
 def authorize():
     code_file = os.environ.get("FLEET_AUTH_CODE_FILE") or ""
-    if not code_file:
-        out({"ok": False, "reason": "no FLEET_AUTH_CODE_FILE"})
+    want = os.environ.get("FLEET_AUTH_CLAUDE_ACCOUNT") or ""
+    if not code_file or not want:
+        out({"ok": False, "reason": "no FLEET_AUTH_CODE_FILE or FLEET_AUTH_CLAUDE_ACCOUNT"})
     with open(tab_file()) as f:
         tid = f.read().strip()
     ws = connect(tid)
@@ -320,28 +410,44 @@ def authorize():
         ws.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
     except OSError:
         pass
-    end = time.time() + WAIT
-    b = None
-    while time.time() < end:
-        b = ws.js(BUTTON)
-        if b and not b["disabled"]:
-            break
+    end, asked, clicked = time.time() + WAIT, 0, False
+    p = {"at": "", "text": "", "n": 0}
+    while time.time() < end and not clicked:
+        try:
+            p = read_page(ws)
+            asked = asked + 1 if is_reauth(p) else 0
+            if asked >= 2:
+                reauth_out(tid)
+            if not blocks(p, want):
+                move(ws, p, -20, -8)
+                time.sleep(0.15)
+                move(ws, p)
+                time.sleep(0.1)
+                now = read_page(ws)  # the mouse is there: read it all once more, and press at once
+                if not blocks(now, want) and abs(now["x"] - p["x"]) < 2 and abs(now["y"] - p["y"]) < 2:
+                    clicked = True
+                    for typ in ("mousePressed", "mouseReleased"):
+                        ws.call("Input.dispatchMouseEvent", {"type": typ, "x": now["x"], "y": now["y"],
+                                                             "button": "left", "clickCount": 1})
+                    break
+        except OSError:
+            if clicked:
+                break  # pressed, and the page went away under the release: the wait below reads where it went
+            time.sleep(0.5)
+            ws = connect(tid)
+            continue
         time.sleep(0.5)
-    if not b or b["disabled"]:
-        state = no_button(ws, b)
-        out({"ok": False, "reason": "no enabled Authorize button within %ds: %s; %s" % (WAIT, state, seen(ws))})
-    x, y = b["x"], b["y"]
-    ws.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x - 20, "y": y - 8})
-    time.sleep(0.15)
-    ws.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
-    time.sleep(0.1)
-    for typ in ("mousePressed", "mouseReleased"):
-        ws.call("Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, "button": "left", "clickCount": 1})
+    if not clicked:
+        out({"ok": False, "reason": "no Authorize button it may click within %ds: %s; %s"
+             % (WAIT, why_not(ws, p, want), seen(ws))})
     code = ""
-    end = time.time() + WAIT
+    end, asked = time.time() + WAIT, 0
     while time.time() < end and not code:
         time.sleep(0.5)
         try:
+            asked = asked + 1 if is_reauth(read_page(ws)) else 0
+            if asked >= 2:  # sent to sign in again instead of getting a code: nothing was authorized
+                reauth_out(tid)
             href = ws.js("location.href") or ""
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
             if q.get("code") and "/callback" in href:
@@ -375,8 +481,8 @@ def close():
 if __name__ == "__main__":
     action = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("FLEET_AUTH_STEP_ACTION", "")
     try:
-        {"whoami": whoami, "authorize": authorize, "close": close}[action]()
+        {"whoami": whoami, "reauth": reauth, "authorize": authorize, "close": close}[action]()
     except KeyError:
-        out({"ok": False, "reason": "action must be whoami, authorize or close"})
+        out({"ok": False, "reason": "action must be whoami, reauth, authorize or close"})
     except (OSError, ValueError) as ex:
         out({"ok": False, "reason": "%s: %s" % (type(ex).__name__, ex)})
