@@ -113,7 +113,7 @@ def guest(machine, cmd, arg, rest):
             print("LIVE 3")
             sys.exit(1)
         if d:
-            shutil.rmtree(d)
+            shutil.rmtree(d, ignore_errors=True)
         log(f"stop m={machine} cg={arg} dir={d}")
         print("STOPPED")
     elif cmd == "live":
@@ -155,7 +155,7 @@ def run(args):
     if args[:2] != ["bash", "-c"] or len(args) < 5:
         sys.exit("fake orb: unexpected " + " ".join(args))
     script, rest = args[2], args[4:]
-    if args[3] == "who":
+    if rest == ["who"]:
         os.makedirs(HOME, exist_ok=True)
         print(f"tafk:501:{HOME}")
         return
