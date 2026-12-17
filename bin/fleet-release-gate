@@ -12,7 +12,7 @@ run   gates one exact commit (default HEAD) of the kit checkout DIR (default: th
       one already (`fleet test-slot run -- fleet release-gate run`, or a lane's `fleet test-slot take` with
       FLEET_TEST_SLOT exported), else one it takes (holder release-gate:<sha12>),
       waiting for it within --timeout; with none free by then it starts no leg, writes no record and exits 3:
-        mac    python3 test/run_all.py on this Mac with the slot's -j share (FLEET_TEST_SLOT_JOBS; min(cpu,16)
+        mac    python3 test/run_all.py on this Mac with its portion of the slot's -j share (FLEET_TEST_SLOT_JOBS; min(cpu,16)
                without one)
         linux  test/release_gate_linux_leg.sh <sha> <logdir> from this kit (the Linux suite in an OrbStack machine),
                in the first free machine of a pool (TAFK_GATE_MACHINES, default 2: tafk-gate-ubuntu2604, then -2, ...;
@@ -152,7 +152,7 @@ def gate_machines(env=None):
 def slot_wrap(leg, sha, timeout):
     """issue #675: the fleet test-slot run prefix a leg runs under. Both legs run in the gate's one test slot (issue
     #861: the gate takes it, or inherits its caller's, and each leg's run reuses it, so a gate holds one slot however
-    it is started; the mac leg's run_all gets the slot's -j share, and the linux leg's machine load, which shares the
+    it is started; the mac leg's run_all gets its portion of the slot's -j share, and the linux leg's machine load, which shares the
     box's CPU, counts against the slots too; a leg's run takes no slot of its own and passes on the gate's
     FLEET_TEST_SLOT and FLEET_TEST_SLOT_JOBS). The linux leg also takes the lock of the first free machine in the pool
     (orbstack:<machine>, named to the leg in FLEET_TEST_LOCK_ANY), so two gates use two machines, and a gate with
@@ -243,6 +243,24 @@ def judge(leg, sha, rc, line, timed_out, stopped):
     return "PASS", ""
 
 
+def leg_env(leg, count):
+    """Divide the inherited slot between concurrent legs on the same host (#867)."""
+    env = os.environ.copy()
+    share = env.get("FLEET_TEST_SLOT_JOBS", "")
+    budget = int(share) if share.isdigit() and int(share) else min(os.cpu_count() or 1, 16)
+    if leg == "mac":
+        env["FLEET_TEST_SLOT_JOBS"] = str((budget + count - 1) // count)
+    else:
+        # Each leg needs at least one worker. Explicit tuning wins.
+        workers = max(1, min(8, budget // count))
+        jobs = env.get("TAFK_GATE_JOBS") or str(min(4, workers))
+        env["TAFK_GATE_JOBS"] = jobs
+        if not env.get("TAFK_GATE_CONCURRENCY"):
+            per_part = int(jobs) if jobs.isdigit() and int(jobs) else 4
+            env["TAFK_GATE_CONCURRENCY"] = str(max(1, min(2, workers // per_part)))
+    return env
+
+
 class Leg:
     def __init__(self, leg, sha, logdir, cwd, timeout, repo):
         self.leg, self.sha, self.logdir, self.cwd, self.timeout, self.repo = leg, sha, logdir, cwd, timeout, repo
@@ -255,14 +273,14 @@ class Leg:
         self.ended = self.t1 = None
         self.error = ""
 
-    def start(self):
+    def start(self, count):
         self.started, self.t0 = now_iso(), time.monotonic()
         cmd = leg_command(self.leg)
         self.logf = open(self.log, "wb")
         try:
             self.proc = subprocess.Popen(slot_wrap(self.leg, self.sha, self.timeout) + cmd + [self.sha, self.logdir], cwd=self.cwd, stdout=self.logf,
                                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
-                                         env=dict(os.environ, TAFK_GATE_REPO=self.repo))
+                                         env=dict(leg_env(self.leg, count), TAFK_GATE_REPO=self.repo))
         except OSError as e:
             self.error = f"could not start {cmd[-1]}: {e}"
             self.logf.write((self.error + "\n").encode())
@@ -380,7 +398,7 @@ def cmd_run(a):
             if stop:
                 r.stopped = True
             else:
-                r.start()
+                r.start(len(runs))
         done = {}
         lock_print = threading.Lock()
 

@@ -34,7 +34,7 @@ run     takes a slot (unless --no-slot) and every --lock for this process, runs 
         gate's legs, or its holder is this --holder) reuses slot K and leaves it held when CMD ends (issue #861), so a
         wrapped gate holds one slot; a free, stale or foreign K is ignored and a slot is taken as usual.
 
-N is --slots, else FLEET_TEST_SLOTS, else sized to the box: min(cores / 4, available memory GB / 4), at least 1,
+N is --slots, else FLEET_TEST_SLOTS, else sized to the box: min(cores / 12 on macOS or cores / 4 elsewhere, available memory GB / 4), at least 1,
 computed when a slot is taken (held slots stay held when it shrinks). The holder defaults to FLEET_NAME, else
 `pid<parent pid>`. A slot or lock is stale, and taken over, when its pid is gone (take and lock record --pid, default
 none: a lane that takes a slot in one command and runs tests in later ones has no pid to watch) or when it is older
@@ -100,7 +100,9 @@ def slot_count(arg=None):
     env = os.environ.get("FLEET_TEST_SLOTS", "").strip()
     if env.isdigit() and int(env) > 0:
         return int(env)
-    n = cores() // 4
+    # On macOS a slot can host two concurrent suites sharing the CPU
+    # (#867). Allow for eight Linux workers and four Mac workers.
+    n = cores() // (12 if sys.platform == "darwin" else 4)
     mem = avail_mem_gb()
     if mem is not None:
         n = min(n, int(mem // 4))

@@ -15,6 +15,7 @@ Run: python3 -m unittest test/test_release_gate.py
 import json
 import os
 import re
+import runpy
 import shutil
 import signal
 import subprocess
@@ -22,6 +23,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -129,6 +131,31 @@ def slurp_msg(path):
         return slurp(path)
     except OSError as e:
         return f"\n[{path}: {e.strerror}]"
+
+
+class GateBudget(unittest.TestCase):
+    def test_shared_host_slots(self):
+        slot = runpy.run_path(GATE)["slot_lib"]()
+        with mock.patch.dict(os.environ, FLEET_TEST_SLOTS=""), mock.patch.object(slot, "cores", return_value=18), \
+                mock.patch.object(slot, "avail_mem_gb", return_value=64), mock.patch.object(sys, "platform", "darwin"):
+            n = slot.slot_count()
+            self.assertEqual((n, slot.jobs_for(n)), (1, 16))
+            self.assertEqual(slot.slot_count(3), 3)
+            with mock.patch.object(sys, "platform", "linux"):
+                self.assertEqual(slot.slot_count(), 4)
+
+    def test_worker_split(self):
+        gate = runpy.run_path(GATE)
+        with mock.patch.dict(os.environ, FLEET_TEST_SLOT_JOBS="16", TAFK_GATE_JOBS="", TAFK_GATE_CONCURRENCY=""):
+            for share, mac, jobs, parts in [(16, 8, 4, 2), (8, 4, 4, 1), (5, 3, 2, 1), (1, 1, 1, 1)]:
+                os.environ["FLEET_TEST_SLOT_JOBS"] = str(share)
+                env = gate["leg_env"]("linux", 2)
+                self.assertEqual((env["TAFK_GATE_JOBS"], env["TAFK_GATE_CONCURRENCY"]), (str(jobs), str(parts)))
+                self.assertEqual(gate["leg_env"]("mac", 2)["FLEET_TEST_SLOT_JOBS"], str(mac))
+                self.assertEqual(gate["leg_env"]("mac", 1)["FLEET_TEST_SLOT_JOBS"], str(share))
+            os.environ.update(TAFK_GATE_JOBS="3", TAFK_GATE_CONCURRENCY="5")
+            env = gate["leg_env"]("linux", 2)
+            self.assertEqual((env["TAFK_GATE_JOBS"], env["TAFK_GATE_CONCURRENCY"]), ("3", "5"))
 
 
 class ReleaseGate(unittest.TestCase):
