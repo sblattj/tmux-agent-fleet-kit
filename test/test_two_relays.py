@@ -531,12 +531,21 @@ class TestLocalParts(unittest.TestCase):
         os.symlink(os.path.join(theirs, "token"), link)
         with open(self.first) as f:
             good = json.load(f)
-        for part, key, path in (("relay", "token_file", os.path.join(theirs, "token")), ("relay", "token_file", link),
-                                ("self", "key_file", os.path.join(theirs, "key"))):
+        self.assertTrue(good["relay"]["token_file"])
+        ways = [link, os.path.join(theirs, ".", "..", LABEL, "token")] + [p for p in (
+            os.path.join(self.state, "RELAYS", LABEL, "token"), os.path.join(theirs, "TOKEN"),
+            "/System/Volumes/Data" + os.path.realpath(os.path.join(theirs, "token"))) if os.path.exists(p)]
+        for part, key, path in [("relay", "token_file", p) for p in ways] + [
+                ("relay", "token_file", os.path.join(theirs, "token")), ("self", "key_file", os.path.join(theirs, "key"))]:
             with open(self.first, "w") as f:
                 json.dump(dict(good, **{part: dict(good[part], **{key: path})}), f)
             with self.subTest(path), self.assertRaisesRegex(self.relay.RelayConfigError, key):
                 self.relay.load_config()
+        moved = os.path.join(self.state, "elsewhere")  # the further relay's folder is itself a link
+        os.rename(theirs, moved)
+        os.symlink(moved, theirs)
+        with self.assertRaisesRegex(self.relay.RelayConfigError, "key_file"):
+            self.relay.load_config()
         os.unlink(self.second)  # one relay: read as it always was
         self.relay.load_config()
 

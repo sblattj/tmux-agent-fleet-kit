@@ -517,14 +517,37 @@ def _folder(path):
     return os.path.realpath(path).lower()
 
 
+def _under(path, folders):
+    """True when the file is in one of `folders` ({(device, inode)}), however the path is spelled: case, links, mounts."""
+    try:
+        at = os.path.realpath(os.path.expanduser(path))
+    except (OSError, ValueError):
+        return False  # no such path: refused where it is used
+    while at != os.path.dirname(at):
+        at = os.path.dirname(at)
+        try:
+            st = os.stat(at)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) in folders:
+            return True
+    return False
+
+
 def _check_own_secrets(me, relay):
     """Refuse the first relay when its token or key is a file of a further one (#888): that token would go to the wrong
     relay. Anything else the two share stops the further one only (_check_apart)."""
-    root = os.path.realpath(relays_root())
+    folders = {}
+    for label in filter(None, relays()):
+        try:
+            st = os.stat(os.path.join(relays_root(), label))
+        except OSError:
+            continue
+        folders[(st.st_dev, st.st_ino)] = label
     for where, name, path in (("relay", "token_file", relay.get("token_file")), ("self", "key_file", me["key_file"])):
-        if isinstance(path, str) and path and os.path.realpath(os.path.expanduser(path)).startswith(root + os.sep):
-            raise RelayError("relay.json %s.%s of the first relay is a file of a further relay (in %s); each relay needs "
-                             "its own" % (where, name, root))
+        if isinstance(path, str) and path and _under(path, folders):
+            raise RelayError("relay.json %s.%s of the first relay is a file of a further relay (under %s); each relay "
+                             "needs its own" % (where, name, relays_root()))
 
 
 def _check_apart(me, relay, files_dir):

@@ -4021,7 +4021,7 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   further relay.json that can't be read is left out of that check. The label is never sealed, sent or acked.
 - `relay.json` of a further relay is refused when it shares the token, key (the same file or a copy of it), endpoint or
   files dir of another: two further ones that clash are both refused. The first `relay.json` is
-  refused only when its token or key file is under `relays/` while a further relay is joined. A bad further relay.json
+  refused only when its token or key file is in the `relays/<label>/` of a joined relay. A bad further relay.json
   stops that relay only.
 - A rename notice refused because `relay.json` can't be used is acked with a fixed text; the reason is only in this box's log.
 - A token report (`fleet burn hourly|top|weekly`) stays on this box and carries the first relay's fleet name.
