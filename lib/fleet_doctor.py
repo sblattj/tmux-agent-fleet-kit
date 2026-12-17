@@ -16,7 +16,8 @@ One line per kit file the installers place, with a verdict:
             send --snapshot, 1.66.0 for adapter.posted)
   edited    a copy that matches neither this kit nor any release
   missing   not installed, or (outbox-replies, issue #890) an app whose drafts go out from here has no replies.APP
-            setting in outbox.json, so the kit can't look for a new reply and sends nothing: the fix is the exact line;
+            setting in outbox.json, so the kit can't look for a new reply and sends nothing: the fix is the exact line,
+            the detail the read-check command that proves it;
             with sending switched off it is only optional
   foreign   a symlink, file or MCP entry that points at something else, or a desk.sh that is not the kit's
   ok        present and current (the CLAUDE.md import, the desk goal file, the Claude Code plugin, a live desk's
@@ -1652,7 +1653,8 @@ def check_outbox_replies():
         name = "outbox.json reads %s chats before a send" % app
         if way == "send":
             out.append(item("outbox-replies", name, cfg["path"], "missing", fix,
-                            "no replies.%s: every %s send stops until it is there" % (app, app)))
+                            "no replies.%s: every %s send stops until it is there; then check it, it sends nothing: "
+                            "fleet outbox read-check --app %s --thread THREAD-ID" % (app, app, app)))
         else:
             out.append(item("outbox-replies", name, cfg["path"], "optional", None,
                             "%s sending is off on this box, so nothing needs it; before turning it on, %s" % (app, fix)))

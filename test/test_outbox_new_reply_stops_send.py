@@ -387,6 +387,9 @@ class NewReply(LivingBase):
         self.assertEqual((found["verdict"], found["finding"]), ("missing", True))
         line = found["fix"][found["fix"].index('"replies": '):]
         self.assertEqual(json.loads("{%s}" % line)["replies"]["teams"]["command"][:3], ["whosaid", "teams", "live"])
+        self.assertIn("fleet outbox read-check --app teams --thread THREAD-ID", found["detail"])
+        for name in ("CHANGELOG.md", "docs/outbox.example.json", "docs/outbox.whosaid-ledger.example.json"):
+            self.assertIn(line, (HERE.parent / name).read_text(encoding="utf-8"), name)  # one line, the same everywhere
         self.config.write_text(json.dumps(dict(cfg, **json.loads("{%s}" % line))))
         self.assertEqual([x for x in self.doctor() if "teams" in x["name"]], [])  # the line it prints is the fix
 
