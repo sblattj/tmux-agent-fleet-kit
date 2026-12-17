@@ -296,6 +296,7 @@ if sys.argv[1].endswith("/outbox.codex.toml"):
     # last, after the role text: fleet doctor's desk-role check wants the install to start with outbox.md
     body, _, last = text.rstrip("\n").rpartition("\n")
     assert last.startswith("- On codex your shell runs in a sandbox (issue #671)"), "no #671 sandbox line at the end"
+    assert "the fleet MCP `outbox` tool instead" in last, "the #671 sandbox line lost its instruction"
     assert "issue #671): it can't write" not in body, "a second #671 sandbox line"
     text = body
 assert text.rstrip("\n") == md.rstrip("\n"), "text differs from md"
