@@ -617,8 +617,8 @@ class TestLocalParts(unittest.TestCase):
         import fleet_side
         with mock.patch.object(fleet_side, "whose", lambda run: None):
             self.assertTrue(desks.side_run("ROUTE", Path(self.state)))  # S3 is a side run of its own
-            with open(os.path.join(self.state, "sides.jsonl"), "a") as f:
-                f.write(json.dumps({"id": "S3", "status": "ended"}) + "\n")
+            sides = Path(self.state, "sides.jsonl")
+            sides.write_text("".join(sides.read_text().splitlines(True)[:2]))
             self.assertFalse(desks.side_run("ROUTE", Path(self.state)))  # both relays' agents don't count
         self.assertEqual([pick for pick, home in dialog._relay_homes() if dialog._relay_parent("ROUTE", home)],
                          [["--relay", "default"], ["--relay", LABEL]])
