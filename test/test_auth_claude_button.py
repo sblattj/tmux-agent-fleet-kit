@@ -27,7 +27,8 @@ TRAPS = ("<button>carol.private@example.org</button><button>https://example.com/
 PAGES = {
     "nomatch": HEAD + '<button onclick="%s">Connect account</button><button>Decline</button>' % GO + TRAPS,
     "disabled": HEAD + '<button disabled onclick="%s">Authorize</button><button>Decline</button>' % GO + TRAPS,
-    "dead": HEAD + "<button>Authorize</button><button>Decline</button>" + TRAPS,  # the click does nothing
+    "dead": HEAD + "<button>Authorize</button><button>Decline</button>",  # the click does nothing; no
+    # code-shaped label here, since the step reads a code from the callback page's text
 }
 PRIVATE = ("carol", "example.org", "private-path", "https://", "FAKECODE", "fakestate", "482913", "PAGE-ONLY-WORDS")
 
@@ -120,7 +121,7 @@ class LabelTest(unittest.TestCase):
                     "example.com/path", "claude.ai", "FAKECODE0123456789abcdefXYZ#fakestate123", "Code 482913",
                     "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "Continue " + "w" * 300):
             got = label(raw)
-            self.assertRegex(got, r"\[\w+\]", raw)
+            self.assertRegex(got, r"\[[\w ]+\]", raw)
             for piece in ("example", "FAKE", "fakestate", "4829", "aaaa", "claude", "www", "ali", "a.b"):
                 self.assertNotIn(piece, got, raw)
 

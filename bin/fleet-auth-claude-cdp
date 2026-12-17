@@ -28,6 +28,7 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import fleet_auth_claude  # noqa: E402  the allowlist of hosts
 import fleet_cdp_front  # noqa: E402  a login page that draws nothing while hidden is fronted briefly
 
 CDP = (os.environ.get("CDP_BASE") or "http://127.0.0.1:9222").rstrip("/")
@@ -226,6 +227,87 @@ BUTTON = r"""(() => {
 })()"""
 
 
+# What the page shows, for a failure's reason only: never used to pick what to click.
+SEEN = r"""(() => {
+  const all = [], roots = [];
+  const walk = root => {
+    for (const e of root.querySelectorAll('*')) {
+      all.push(e);
+      if (e.shadowRoot) { roots.push(e.shadowRoot); walk(e.shadowRoot); }
+    }
+  };
+  walk(document);
+  const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 &&
+    getComputedStyle(e).visibility !== 'hidden'; };
+  const label = e => (e.innerText || e.value || e.getAttribute('aria-label') || '').slice(0, 400);
+  const ctl = 'button, [role=button], input[type=submit], input[type=button]';
+  const word = /\b(authori[sz]e|allow|approve|accept|continue|connect)\b/i;  // a link drawn as the approve button
+  return {vis: document.visibilityState, focus: document.hasFocus(), host: location.hostname,
+    frames: all.filter(e => e.tagName === 'IFRAME' && vis(e)).length, shadow: roots.length,
+    unchecked: all.filter(e => e.matches('input[type=checkbox]:not(:checked)') && vis(e)).length,
+    controls: all.filter(e => vis(e) && (e.matches(ctl) || (e.matches('a, [tabindex]') && word.test(label(e)) &&
+      label(e).length < 60))).map(e => ({label: label(e), disabled: e.matches(':disabled'),
+      aria: e.getAttribute('aria-disabled') === 'true', link: !e.matches(ctl)}))};
+})()"""
+MAX_LABELS = 10
+
+
+def safe_label(raw):
+    """A button label fit for a log: emails (masked ones too), links, hosts, and anything code-like become a
+    placeholder, and a long text is never quoted."""
+    t = " ".join(str(raw or "").split())
+    if len(t) > 80:
+        return "[long text]"
+    t = re.sub(r"\S*@\S*", "[email]", t)
+    t = re.sub(r"\S*(?:://|\w\.\w)\S*", "[link]", t)
+    return re.sub(r"[^\s\[\]]*(?:\d{4,}|[\w#~+/=-]{16,})[^\s\[\]]*", "[code]", t) or "[no label]"
+
+
+def host_ok(host):
+    allow = [h.strip().lower() for h in (os.environ.get("FLEET_AUTH_CLAUDE_HOSTS") or "").split(",") if h.strip()] \
+        or list(fleet_auth_claude.HOSTS_DEFAULT)
+    return any(host == h or (h.startswith(".") and host.endswith(h)) for h in allow)
+
+
+def seen(ws):
+    """One line on what the page shows, with no URL, code, email or page text but sanitized button labels."""
+    try:
+        s = ws.js(SEEN)
+    except OSError:
+        s = None
+    if not isinstance(s, dict):
+        return "the page could not be read"
+    bits = ["page %s%s" % ("visible" if s["vis"] == "visible" else "hidden", "" if s["focus"] else ", not focused")]
+    if not host_ok(str(s["host"]).lower()):
+        bits.append("not on an allowed host")
+    for n, what in ((s["frames"], "iframe(s)"), (s["shadow"], "shadow root(s)"), (s["unchecked"], "unchecked box(es)")):
+        if n:
+            bits.append("%d %s" % (n, what))
+    labels = []
+    for c in s["controls"]:
+        flags = [f for f, on in (("link", c["link"]), ("disabled", c["disabled"]), ("aria-disabled", c["aria"])) if on]
+        labels.append("'%s'%s" % (safe_label(c["label"]), " (%s)" % ", ".join(flags) if flags else ""))
+    more = len(labels) - MAX_LABELS
+    bits.append("buttons: %s%s" % (", ".join(labels[:MAX_LABELS]) or "none", ", +%d more" % more if more > 0 else ""))
+    return "; ".join(bits)
+
+
+def no_button(ws, b):
+    """Why there was nothing to click, after the wait. Never clicks: a mouse move is the most it does."""
+    if not b:
+        return "no matching button"
+    try:
+        ws.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": b["x"] - 20, "y": b["y"] - 8})
+        ws.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": b["x"], "y": b["y"]})
+        time.sleep(1)
+        now = ws.js(BUTTON)
+    except OSError:
+        return "button found but disabled"
+    return "button found but disabled, %s" % ("gone after a mouse move" if not now else
+                                              "still disabled after a mouse move" if now["disabled"] else
+                                              "enabled only by a mouse move")
+
+
 def authorize():
     code_file = os.environ.get("FLEET_AUTH_CODE_FILE") or ""
     if not code_file:
@@ -246,7 +328,8 @@ def authorize():
             break
         time.sleep(0.5)
     if not b or b["disabled"]:
-        out({"ok": False, "reason": "no enabled Authorize button within %ds" % WAIT})
+        state = no_button(ws, b)
+        out({"ok": False, "reason": "no enabled Authorize button within %ds: %s; %s" % (WAIT, state, seen(ws))})
     x, y = b["x"], b["y"]
     ws.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x - 20, "y": y - 8})
     time.sleep(0.15)
@@ -269,7 +352,7 @@ def authorize():
         except OSError:
             ws = connect(tid)  # the page navigated and dropped the socket
     if not code:
-        out({"ok": False, "reason": "no callback code within %ds of Authorize" % WAIT})
+        out({"ok": False, "reason": "no callback code within %ds of Authorize; %s" % (WAIT, seen(ws))})
     with open(code_file, "w") as f:  # the kit created it 0600
         f.write(code)
     code = None
