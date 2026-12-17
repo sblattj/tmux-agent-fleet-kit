@@ -21,6 +21,7 @@ EXEMPT = {
     "test/test_trailer_hooks.sh",   # points a scratch repo at this checkout's githooks/
     "test/test_hookspath_docs.py",  # this file: its fixtures hold the bad forms on purpose
     "bin/fleet-update",              # disables hooks only in its disposable preview repository
+    "test/test_release_gate_linux_leg.sh",  # -c core.hooksPath=/dev/null: one commit in its own scratch repo
     "lib/fleet_probe.py",           # -c core.hooksPath=<devnull>: turns hooks off for a read-only probe
 }
 SKIP_DIRS = {".git", "node_modules", "dist", "target", "__pycache__"}
