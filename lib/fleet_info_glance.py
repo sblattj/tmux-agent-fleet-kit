@@ -622,12 +622,12 @@ def glance_lines(m, width, st, gl, room=None):
     """The one-glance view's lines (header first, keys line not included), at most room lines when room is given:
     DONE TODAY folds first, then WORKING, then WAITING, each to a "+N more" line, so the week gauge, the out totals
     and the cost line always show. Items: lane:<name>."""
-    caps = {"done": None, "work": None, "wait": None}
+    caps = {"done": None, "files": None, "work": None, "wait": None}
     while True:
         out = _glance(m, width, st, gl, caps)
         if room is None or len(out) <= room:
             return out
-        for key in ("done", "work", "wait"):
+        for key in ("done", "files", "work", "wait"):
             n = _section_len(m, key) if caps[key] is None else caps[key]
             if n > 1:
                 caps[key] = n - 1
@@ -639,6 +639,9 @@ def glance_lines(m, width, st, gl, room=None):
 def _section_len(m, key):
     if key == "done":
         return len((m.get("glance") or {}).get("done") or [])
+    if key == "files":
+        import fleet_relay_progress as rp
+        return min(rp.MAX_ROWS, len(m.get("relayFiles") or []))
     if key == "work":
         return sum(1 for r in m.get("lanes") or [] if r.get("state") == "work")
     return len(human_rows(m))
@@ -705,6 +708,9 @@ def _glance(m, width, st, gl, caps):
             out.append(Line("  +%d more waiting (c: the calls)" % more, "dim"))
         out += [Line(cut("  " + t, width), "dim") for t in notes]
         out.append(Line(""))
+    files = _relay(m, width, narrow, caps.get("files"))
+    if files:
+        out += files + [Line("")]
     wk = week_lines(m, width, narrow, gl)
     if wk:
         out += wk + [Line("")]
@@ -728,6 +734,17 @@ def _glance(m, width, st, gl, caps):
     if cl:
         out.append(Line(cut(cl, width), "dim"))
     return out
+
+
+def _relay(m, width, narrow, cap):
+    """Q1272: the RELAY FILES section (lib/fleet_info_views.py relay_lines), at most cap transfer rows."""
+    import fleet_info_views as views
+    got = views.relay_lines(m, width, narrow)
+    if cap is not None and len(got) > cap + 1:
+        got = got[:cap + 1] + [("  +%d more transfers (d, view 1)" % (len(m.get("relayFiles") or []) - cap), "more")]
+    style = {"head": "dim", "receiving": "work", "sending": "work", "sent": "work", "checking": "work",
+             "stalled": "wait", "failed": "bad", "done": "good", "more": "dim"}
+    return [Line(cut(t, width), style.get(st)) for t, st in got]
 
 
 def glance_items(m):

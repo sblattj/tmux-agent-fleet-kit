@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- The info pane shows relay file transfers, in and out, in both modes (refs #918, Q1272). A `RELAY FILES` block lists each `fleet relay send-file` transfer with its file name, size, chunks got of total and percent, rate, ETA, peer and state: receiving, sending, stalled, `done, sha256 verified` or `failed: REASON`. The incoming rate comes from the chunks of the last minute, the outgoing one is the average since the start (`avg`); a stalled or unknown one shows `?`, never a guess. Finished rows stay 30 minutes, every joined relay counts, private lanes are left out, and nothing shows when nothing moves. New `lib/fleet_relay_progress.py` only reads the relay's files (no lock, no write, no network). Piece `relayfiles` in `info_pieces_off` turns it off. New `test/test_info_relay_files.py` (7 tests on synthetic relay state, both modes, the tree unchanged after the read), red on v1.0.34.
+
 ## v1.0.34 (2026-12-17)
 
 ### Upgrade step
