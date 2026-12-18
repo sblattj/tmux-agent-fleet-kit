@@ -13,6 +13,14 @@ pid is killed the same way, by socket, once per new pid, inside the same wait. T
 the old pid did not exit, or a new server answers on the socket.
 
     self.addCleanup(kill_own_tmux, self.sock)
+
+#913: guard_own_tmux and reap_dead_owners (below) cover what a cleanup cannot: a test killed by TERM, HUP or INT,
+or one that exits past its cleanups, stops its own server and removes its own dirs; one killed by KILL is reaped by
+the next run. Only reap_dead_owners kills by pid, and only a dead owner's server, whose socket may be gone.
+
+    reap_dead_owners("/tmp/ips.*", "ipsend")        # first, before the test makes its own
+    T = tempfile.mkdtemp(prefix="ips.", dir="/tmp")
+    guard_own_tmux(sock, T + "/tmx", [T])           # before it starts the server
 """
 import atexit
 import glob as _glob
@@ -22,6 +30,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import threading
 import time
 
 
@@ -96,6 +105,7 @@ OWNER_FILE = ".own-tmux-owner"  # in a test's own dir: the pid of the test proce
 GUARD_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 _GUARDED = []  # [sock, tmux_tmpdir, [dirs]] of every server a running test owns, in the order it guarded them
 _PREV = {}  # signal -> the handler that was there before ours
+_ATEXIT = []  # [True] once _cleanup_guarded is registered with atexit
 
 
 def mark_owner(d, pid=None):
@@ -199,9 +209,13 @@ def _on_signal(sig, frame):
 
 
 def _install():
-    if _PREV:
+    """atexit once; the signal handlers from the main thread only, so a guard made in a worker thread first leaves
+    them for the next call from the main thread (eval_route_lanes guards in its pool threads)."""
+    if not _ATEXIT:
+        atexit.register(_cleanup_guarded)
+        _ATEXIT.append(True)
+    if _PREV or threading.current_thread() is not threading.main_thread():
         return
-    atexit.register(_cleanup_guarded)
     for s in GUARD_SIGNALS:
         try:
             cur = signal.getsignal(s)
@@ -209,7 +223,7 @@ def _install():
                 continue
             signal.signal(s, _on_signal)
             _PREV[s] = cur
-        except (ValueError, OSError):  # not the main thread: atexit still covers a plain exit
+        except (ValueError, OSError):
             pass
 
 
@@ -275,10 +289,11 @@ def reap_dead_owners(dir_glob=None, sock_prefix=None):
     """Remove what earlier runs of a test left behind when they were killed: -> the list of what it removed.
 
     DIR_GLOB (e.g. "/tmp/ips.*"): each matching dir whose owner mark (or, for a dir made before marks, a socket
-    named SOCK_PREFIX-<pid> under it) names a pid that is gone: every tmux socket under it is killed by socket, then
-    the dir is removed. SOCK_PREFIX (e.g. "ipsend"): a tmux server whose argv or title names a socket
-    SOCK_PREFIX-<pid>, for a pid that is gone, is stopped with TERM (KILL after 2 s): its socket dir may already be
-    gone, so no `tmux -L` can reach it. A live owner's dir and server, and this process's own, are never touched."""
+    named SOCK_PREFIX-<pid>[-<suffix>] under it) names a pid that is gone: every tmux socket under it is killed by
+    socket, every process that still names the dir is stopped, then the dir is removed. SOCK_PREFIX (e.g. "ipsend"):
+    a tmux server whose argv or title names a socket SOCK_PREFIX-<pid>[-<suffix>], for a pid that is gone, is
+    stopped with TERM (KILL after 2 s): its socket dir may be gone already, so no `tmux -L` can reach it. A live
+    owner's dir and server, and this process's own, are never touched."""
     done = []
     pre = re.escape(sock_prefix) if sock_prefix else None
     for d in sorted(_glob.glob(dir_glob)) if dir_glob else []:
@@ -295,8 +310,8 @@ def reap_dead_owners(dir_glob=None, sock_prefix=None):
                     pass
         owner = _owner(d)
         if owner is None and pre:
-            pids = [int(m.group(1)) for m in (re.fullmatch(r"%s-(\d+)" % pre, os.path.basename(s)) for s in socks)
-                    if m]
+            names = (re.fullmatch(r"%s-(\d+)(?:-[\w.]+)?" % pre, os.path.basename(s)) for s in socks)
+            pids = [int(m.group(1)) for m in names if m]
             owner = pids[0] if pids else None
         if not _dead(owner):
             continue
@@ -308,7 +323,7 @@ def reap_dead_owners(dir_glob=None, sock_prefix=None):
         _remove_dir(d)  # its servers by pid too (a socket can be gone), and every process that names the dir
         done.append(d)
     if pre:
-        pat = re.compile(r"(?:-L\s*|/)%s-(\d+)(?![\w-])" % pre)
+        pat = re.compile(r"(?:-L\s*|/)%s-(\d+)(?:-[\w.]+)?(?![\w.-])" % pre)
         hits = []
         for pid, cmd in _tmux_servers():
             m = pat.search(cmd)

@@ -17,7 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from no_host_tick import no_host_tick  # noqa: E402
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 NOW = 1800000000  # FLEET_NOW for every test
 
@@ -397,6 +397,7 @@ class TestTickEndToEnd(unittest.TestCase):
     """bin/fleet tick on a temp state and a private tmux server."""
 
     def setUp(self):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "tick-hooks-e2e-*"), "tickhooks")  # #913
         self.td = tempfile.mkdtemp(prefix="tick-hooks-e2e-")
         self.addCleanup(shutil.rmtree, self.td, True)
         self.state = os.path.join(self.td, "state")
@@ -415,6 +416,7 @@ class TestTickEndToEnd(unittest.TestCase):
         os.makedirs(os.path.dirname(script))
         with open(script, "w") as f:
             f.write("exec sleep 300\n")
+        guard_own_tmux(self.sock, None, [self.td])  # #913
         subprocess.check_call(["tmux", "-L", self.sock, "new-session", "-d", "-s", "fleet", "bash '%s'" % script])
         self.addCleanup(kill_own_tmux, self.sock)  # #305: a surviving server raises, so the test errors instead of leaking
         pane = subprocess.check_output(["tmux", "-L", self.sock, "list-panes", "-a", "-F", "#{pane_id}"]).decode().split()[0]

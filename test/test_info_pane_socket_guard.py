@@ -27,7 +27,7 @@ LIB = os.path.join(ROOT, "lib")
 sys.path.insert(0, HERE)
 sys.path.insert(0, LIB)
 from lane_env import without_lane  # noqa: E402
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 FLEET = os.path.join(ROOT, "bin", "fleet")
 
@@ -75,6 +75,8 @@ class Live(unittest.TestCase):
     def setUp(self):
         if not shutil.which("tmux"):
             raise unittest.SkipTest("no tmux")
+        reap_dead_owners("/tmp/ipg.*", "ipghome")  # #913: what an earlier run killed with KILL left behind
+        reap_dead_owners(None, "ipgdecoy")  # #913: the decoy's server too
         self.T = T = os.path.realpath(tempfile.mkdtemp(prefix="ipg.", dir="/tmp"))  # short: socket paths max ~104
         self.addCleanup(shutil.rmtree, T, True)
         os.makedirs(T + "/tmx", mode=0o700)
@@ -83,6 +85,8 @@ class Live(unittest.TestCase):
         self.addCleanup(lambda: os.environ.pop("TMUX_TMPDIR") if keep_tmpdir is None
                         else os.environ.update(TMUX_TMPDIR=keep_tmpdir))
         self.home, self.decoy = "ipghome-%d" % os.getpid(), "ipgdecoy-%d" % os.getpid()
+        guard_own_tmux(self.home, T + "/tmx", [T])  # #913: TERM, HUP, INT or an exit past the cleanups stops both
+        guard_own_tmux(self.decoy, T + "/tmx")  # #913: TERM, HUP, INT or an exit past the cleanups stops both
         env = without_lane(os.environ, "FLEET_OUTBOX_CONFIG", "FLEET_ROLES_FILE", "CODEX_THREAD_ID",
                            "CODEX_SESSION_ID", "FLEET_BIN", "NO_COLOR", "FLEET_INFO_PIECES_OFF")
         env.update(FLEET_STATE=T + "/state", FLEET_CONFIG_DIR=T + "/config", HOME=T + "/home",

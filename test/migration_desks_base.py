@@ -20,7 +20,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))
 from no_host_tick import no_host_tick  # noqa: E402
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 OLD = ("WATCH", "LEARN", "LISTEN", "BROWSE")
 
@@ -121,6 +121,7 @@ class Case(unittest.TestCase):
     claude = CLAUDE
 
     def setUp(self):
+        reap_dead_owners("/tmp/fleet-mdesks-*", None)  # #913: what an earlier run killed with KILL left behind
         self.tmp = Path(tempfile.mkdtemp(prefix="fleet-mdesks-", dir="/tmp")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.addCleanup(end_all, self.tmp)
@@ -148,6 +149,7 @@ class Case(unittest.TestCase):
                         # issue #611: shorter idle-read gaps; IDLE_WAIT stays the busy limit
                         FLEET_DESKS_RESTART_POLL="0.3",
                         FLEET_LIVE_GLOB=str(self.tmp / "live/*.jsonl"))
+        guard_own_tmux(self.sock, None, [str(self.tmp)])  # #913: TERM, HUP, INT or an exit past the cleanups stops both
         self.addCleanup(kill_own_tmux, self.sock)
         self.addCleanup(self.fleet, "schedule", "stop")
         if self.desks:
@@ -193,6 +195,7 @@ class Case(unittest.TestCase):
 
     def other(self):
         other = "mdesks-" + uuid.uuid4().hex[:8]
+        guard_own_tmux(other, None, ())  # #913: a second server; tmp is guarded in setUp
         self.addCleanup(kill_own_tmux, other)
         return other
 

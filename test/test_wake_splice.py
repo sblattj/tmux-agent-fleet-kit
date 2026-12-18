@@ -17,7 +17,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
@@ -71,6 +71,7 @@ def unsent(text):
 class WakeSpliceTest(unittest.TestCase):
     def setUp(self):
         _N[0] += 1
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "wakesplice-*"), "fleetwake")  # #913
         self.sock = "fleetwake-%d-%d" % (os.getpid(), _N[0])
         self.tmp = tempfile.mkdtemp(prefix="wakesplice-")
         self.state = os.path.join(self.tmp, "state")
@@ -89,6 +90,7 @@ class WakeSpliceTest(unittest.TestCase):
         self._saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
         # #305: a refused or failed kill fails the test; registered before the server starts so setUp failures reap too
+        guard_own_tmux(self.sock, None, [self.tmp])  # #913: TERM, HUP, INT or exit stops the server, removes the dir
         self.addCleanup(kill_own_tmux, self.sock)
         self.prompt_cmd = "env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 bash --norc --noprofile %s %s" % (script, self.log)
         subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "w", "-x", "120",
@@ -560,6 +562,7 @@ class VimNormalWakeTest(unittest.TestCase):
 
     def start(self, mode="normal", eat=0, vim_config=False, paste_delay=0, spawn="0", role=None):
         _N[0] += 1
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "wakevim-*"), "fleetvim")  # #913
         self.sock = "fleetvim-%d-%d" % (os.getpid(), _N[0])
         self.tmp = tempfile.mkdtemp(prefix="wakevim-")
         self.state = os.path.join(self.tmp, "state")
@@ -578,6 +581,7 @@ class VimNormalWakeTest(unittest.TestCase):
         os.environ.update(self.env)
         # one cleanup per server: a failed subTest skips the loop's tearDown and start() replaces self.sock
         # #305: kill_own_tmux fails the test when the server survives the kill
+        guard_own_tmux(self.sock, None, [self.tmp])  # #913: TERM, HUP, INT or exit stops the server, removes the dir
         self.addCleanup(kill_own_tmux, self.sock)
         subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "w", "-x", "120",
                         "-y", "30", _lane_cmd(self.state, "env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 FIXTURE_EAT=%d "

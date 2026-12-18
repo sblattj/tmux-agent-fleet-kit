@@ -33,7 +33,7 @@ import fleet_update_migration as core  # noqa: E402
 LAYOUT_ON, LAYOUT_OFF = core.layout_on, core.layout_off  # Case stubs them; LayoutGuard runs the real ones
 sys.path.insert(0, str(ROOT / "test"))
 import migration_fixture_units as fixture_units  # noqa: E402
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 WAY_BACK = core.way_back  # Case replaces it
 VALIDATE = core.validate_environment  # Case replaces it
 
@@ -48,6 +48,11 @@ def snapshot(root):
 
 class Case(unittest.TestCase):
     modules = (fixture_units.NAME,)
+
+    @classmethod
+    def setUpClass(cls):
+        reap_dead_owners("/tmp/fe-*", "fleet-engine")  # #913: what a KILLed run left behind
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "fleet-engine-*"))  # #913
 
     def setUp(self):
         self.fresh()
@@ -125,6 +130,7 @@ class LayoutGuard(Case):
         other = self.state.parent / "other" / "launch"
         other.mkdir(parents=True)
         (other / "ROUTE.sh").write_text("exec sleep 600\n")
+        guard_own_tmux("default", self.tmux_dir, [self.tmux_dir, str(self.state.parent)])  # #913: TERM, HUP, INT, exit
         self.addCleanup(kill_own_tmux, "default")
         subprocess.run(["tmux", "-f", "/dev/null", "new-session", "-d", "-s", "fleet", f"bash {other / 'ROUTE.sh'}"],
                        check=True, timeout=10)
@@ -163,6 +169,7 @@ class LayoutGuard(Case):
         launch.mkdir(exist_ok=True)
         (launch / "ROUTE.sh").write_text("exec sleep 600\n")
         (self.state / "migration-1.0").mkdir(exist_ok=True)
+        guard_own_tmux("default", self.tmux_dir, [self.tmux_dir, str(self.state.parent)])  # #913: TERM, HUP, INT, exit
         self.addCleanup(kill_own_tmux, "default")
         subprocess.run(["tmux", "-f", "/dev/null", "new-session", "-d", "-s", "fleet", f"bash {launch / 'ROUTE.sh'}"],
                        check=True, timeout=10)
@@ -769,6 +776,7 @@ class WayBack(Case):
         self.bin.mkdir()
         self.socket = f"fleet-engine-{os.getpid()}"
         os.environ.update(FLEET_TMUX_SOCKET=self.socket, PATH=f"{self.bin}:{os.environ['PATH']}")
+        guard_own_tmux(self.socket, self.tmux_dir, [self.tmux_dir, str(self.state.parent)])  # #913
         self.addCleanup(kill_own_tmux, self.socket)
         self.rows = {name: self.desk(name) for name in ("ROUTE", "AUTH")}
         self.rows["DECIDE"] = {"pane": "%77"}  # stopped

@@ -17,7 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
 sys.path[:0] = [LIB, os.path.join(ROOT, "test")]
 import fleet_watcher_check as wc  # noqa: E402
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 BOUND = 60  # seconds a poll may take; it returns as soon as the thing is there
 FAKE_TMUX = """#!/bin/sh
@@ -38,6 +38,7 @@ def until(fn, bound=BOUND):
 
 class Case(unittest.TestCase):
     def setUp(self):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "watcher-check-*"), "watcher-check")  # #913: killed runs
         self.d = tempfile.mkdtemp(prefix="watcher-check-")
         self.addCleanup(shutil.rmtree, self.d, True)
         self.state, self.bin = os.path.join(self.d, "state"), os.path.join(self.d, "bin")
@@ -193,6 +194,7 @@ class RealTmux(Case):
     def setUp(self):
         Case.setUp(self)
         os.remove(self.tmux)
+        guard_own_tmux(self.env["FLEET_TMUX_SOCKET"], None, [self.d])  # #913: TERM, HUP, INT or exit stops the server
         self.addCleanup(kill_own_tmux, self.env["FLEET_TMUX_SOCKET"])
 
     def t(self, *a):

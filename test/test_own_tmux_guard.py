@@ -185,7 +185,7 @@ class ReapDeadOwners(unittest.TestCase):
         prefix = "ogu%d" % os.getpid()
         d = tempfile.mkdtemp(prefix=prefix + ".", dir="/tmp")
         self.addCleanup(shutil.rmtree, d, True)
-        sock = "%s-%d" % (prefix, dead_pid())
+        sock = "%s-%d-x1" % (prefix, dead_pid())  # <prefix>-<pid>-<suffix>, as tests with several servers name them
         start_server(sock, d + "/tmx")  # a dir made before owner marks: only its socket's name says who owned it
         keep = tempfile.mkdtemp(prefix=prefix + ".", dir="/tmp")  # no mark, no socket: nothing says it is ours
         self.addCleanup(shutil.rmtree, keep, True)

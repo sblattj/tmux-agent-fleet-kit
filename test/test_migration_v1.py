@@ -24,7 +24,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))  # test/run_all.py runs this file without its directory on the path
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 from migration_desks_base import end_all  # noqa: E402
 sys.path.insert(0, str(ROOT / "lib"))
 import migration_fixture_units  # noqa: E402
@@ -72,6 +72,7 @@ def snapshot(root):
 
 class Migration(unittest.TestCase):
     def setUp(self):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "fleet-v1-*"))  # #913
         scratch = tempfile.TemporaryDirectory(prefix="fleet-v1-")
         self.addCleanup(scratch.cleanup)
         self.tmp = Path(scratch.name).resolve()
@@ -103,6 +104,7 @@ class Migration(unittest.TestCase):
             "FLEET_BURN_PANE_COMMAND": "sleep 600",
         }
         self.work = self.state / "migration-1.0"
+        guard_own_tmux(self.socket, self.env["TMUX_TMPDIR"], [str(self.tmp)])  # #913
 
     def command(self, *args, code=0):
         result = subprocess.run(list(map(str, args)), env=self.env, cwd=self.tmp, stdin=subprocess.DEVNULL,

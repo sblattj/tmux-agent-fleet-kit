@@ -16,7 +16,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from no_host_tick import no_host_tick  # noqa: E402
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 LIB = os.path.join(HERE, "..", "lib")
 
@@ -45,6 +45,7 @@ def alive(pid):
 
 class Schedule(unittest.TestCase):
     def setUp(self):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "fleet-sched-*"), "fleet-sched")  # #913: a killed run's
         self.tmp = tempfile.mkdtemp(prefix="fleet-sched-")
         self.state, self.stub = os.path.join(self.tmp, "state"), os.path.join(self.tmp, "stub")
         self.kit = os.path.join(self.tmp, "kit")
@@ -57,6 +58,7 @@ class Schedule(unittest.TestCase):
             f.write(STUB)
         os.chmod(fleet, 0o755)
         self.sock = "fleet-sched-%d-%d" % (os.getpid(), time.monotonic_ns() % 10 ** 6)
+        guard_own_tmux(self.sock, None, [self.tmp])  # #913: TERM, HUP, INT or an exit past the cleanups stops both
         self.env = no_host_tick({"PATH": os.environ["PATH"], "TMPDIR": self.tmp}, self.tmp)
         del self.env["FLEET_SCHEDULE_SPAWN"]  # this file is about the schedule
         self.env.update({"FLEET_STATE": self.state, "FLEET_TMUX_SOCKET": self.sock, "FLEET_TMUX_SESSION": "t",

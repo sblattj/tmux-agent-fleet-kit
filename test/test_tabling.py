@@ -13,7 +13,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from no_host_tick import no_host_tick
-from own_tmux import kill_own_tmux
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,11 +24,13 @@ def stamp(seconds=0):
 
 class TableTest(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "tbl-test.*"))  # #913: what an earlier killed run left
+        temp = tempfile.TemporaryDirectory(prefix="tbl-test.")
         self.addCleanup(temp.cleanup)
         self.state = Path(temp.name)
         self.socket = "table-test-" + uuid.uuid4().hex
         self.addCleanup(kill_own_tmux, self.socket)
+        guard_own_tmux(self.socket, None, [temp.name])  # #913: TERM, HUP, INT or an exit past the cleanups stops both
         self.env = no_host_tick(dict(os.environ), temp.name)
         for key in ("FLEET_NAME", "FLEET_ROLE", "FLEET_SIDE_ID", "FLEET_DESK_GOAL", "FLEET_DECIDE",
                     "FLEET_ROUTE", "TMUX", "TMUX_PANE"):

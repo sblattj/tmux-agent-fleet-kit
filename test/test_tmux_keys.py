@@ -23,7 +23,7 @@ SHIM = os.path.join(HERE, "stubs", "tmux-listkeys-37c")
 REAL_TMUX = shutil.which("tmux") or "tmux"
 sys.path.insert(0, HERE)
 sys.path.insert(0, LIB)
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 from fleet_tmux_keys import table_key  # noqa: E402
 
 LISTING = """bind-key    -T copy-mode    R                 send-keys -X rectangle-toggle
@@ -62,6 +62,8 @@ class Tmux37c(unittest.TestCase):
     shim = True
 
     def setUp(self):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "tafk-keys-*"), "tafk-keys")  # #913
+        reap_dead_owners("/tmp/keys-*", "tafk-keys")  # #913
         self.tmp = tempfile.mkdtemp(prefix="tafk-keys-")
         self.tmuxdir = tempfile.mkdtemp(prefix="keys-", dir="/tmp")  # a short socket path of its own
         self.sock = "tafk-keys-%d-%s" % (os.getpid(), type(self).__name__.lower())
@@ -77,6 +79,7 @@ class Tmux37c(unittest.TestCase):
             os.symlink(SHIM, os.path.join(bindir, "tmux"))
             env.update(PATH=bindir + os.pathsep + env.get("PATH", ""), CZ_REAL_TMUX=REAL_TMUX)
         self.env = env
+        guard_own_tmux(self.sock, self.tmuxdir, [self.tmp, self.tmuxdir])  # #913: TERM, HUP, INT or exit stops it
         self.tm("-f", "/dev/null", "new-session", "-d", "-s", "keysfleet", "-x", "80", "-y", "20", "cat")
         self.addCleanup(self.cleanup)
 

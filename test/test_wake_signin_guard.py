@@ -22,7 +22,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 from loopback_httpd import Server  # noqa: E402  no reverse DNS lookup at bind (#367)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -131,6 +131,7 @@ class WakeSigninGuardTest(unittest.TestCase):
 
     def setUp(self):
         _N[0] += 1
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "wakesignin-*"), "fleetsignin")  # #913
         self.sock = "fleetsignin-%d-%d" % (os.getpid(), _N[0])
         self.tmp = tempfile.mkdtemp(prefix="wakesignin-")
         self.state = os.path.join(self.tmp, "state")
@@ -148,6 +149,7 @@ class WakeSigninGuardTest(unittest.TestCase):
                     "FLEET_NATIVE_GRACE": "0", "CLAUDECODE": "", "FLEET_WAKE_SPAWN": "0"}
         self._saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
+        guard_own_tmux(self.sock, None, [self.tmp])  # #913: TERM, HUP, INT or exit stops the server, removes the dir
         self.addCleanup(kill_own_tmux, self.sock)
         subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "w", "-x", "120",
                         "-y", "30", "sleep 600"], check=True)

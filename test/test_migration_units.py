@@ -18,10 +18,14 @@ sys.path.insert(0, str(ROOT / "lib"))
 sys.path.insert(0, str(ROOT / "test"))
 sys.dont_write_bytecode = True
 import fleet_update_migration as core  # noqa: E402
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 
 class Contract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        reap_dead_owners("/tmp/fleet-units-*")  # #913: what a KILLed run left behind
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(prefix="fleet-units-", dir="/tmp")
         self.addCleanup(scratch.cleanup)
@@ -212,6 +216,7 @@ class Contract(unittest.TestCase):
         socket = "units-" + uuid.uuid4().hex[:10]
         ctx = self.ctx(FLEET_TMUX_SOCKET=socket, LC_ALL="C")
         self.assertIsNone(ctx.tmux("list-sessions", "-F", "#{session_name}"))
+        guard_own_tmux(socket, str(self.tmp), [str(self.tmp)])  # #913: TERM, HUP, INT or an exit past the cleanups
         self.addCleanup(kill_own_tmux, socket)
         ctx.tmux("-f", "/dev/null", "new-session", "-d", "-s", "fixture", "sleep 60")
         ctx.tmux("set-option", "-t", "=fixture:", "@text", "café")

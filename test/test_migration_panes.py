@@ -25,12 +25,16 @@ sys.path.insert(0, str(ROOT / "test"))
 sys.dont_write_bytecode = True
 import fleet_migration_panes as panes  # noqa: E402
 import fleet_update_migration as core  # noqa: E402
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 OLD = ("WATCH", "LEARN", "LISTEN", "BROWSE")  # the desks the 0.x move looked at
 
 
 class Case(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        reap_dead_owners("/tmp/fleet-panes-*")  # #913: what a KILLed run left behind
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(prefix="fleet-panes-", dir="/tmp")
         self.addCleanup(scratch.cleanup)
@@ -105,6 +109,7 @@ class DeskStates(Case):
 
     def server(self, name, *lanes, state=None):
         """A real tmux server with one pane for each lane, started as the launcher does. Returns their roster rows."""
+        guard_own_tmux(name, str(self.tmp), [str(self.tmp)])  # #913: TERM, HUP, INT or an exit past the cleanups
         self.addCleanup(kill_own_tmux, name)
         rows = {}
         for n, lane in enumerate(lanes):

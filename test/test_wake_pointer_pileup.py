@@ -19,7 +19,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
@@ -47,6 +47,7 @@ def _wait(pred, timeout=8.0, step=0.1):
 class WakePointerPileupTest(unittest.TestCase):
     def setUp(self):
         _N[0] += 1
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "wakepile-*"), "fleetpile")  # #913
         self.sock = "fleetpile-%d-%d" % (os.getpid(), _N[0])
         self.tmp = tempfile.mkdtemp(prefix="wakepile-")
         self.state = os.path.join(self.tmp, "state")
@@ -63,6 +64,7 @@ class WakePointerPileupTest(unittest.TestCase):
                     "FLEET_NATIVE_GRACE": "120", "CLAUDECODE": "", "FLEET_WAKE_SPAWN": "1"}
         self._saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
+        guard_own_tmux(self.sock, None, [self.tmp])  # #913: TERM, HUP, INT or exit stops the server, removes the dir
         self.addCleanup(kill_own_tmux, self.sock)  # registered before the server starts, so setUp failures reap too
         subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "w", "-x", "160",
                         "-y", "30", self.lane_cmd()], check=True)

@@ -13,7 +13,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "test"))
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 spec = importlib.util.spec_from_file_location("fleet_mesh", os.path.join(ROOT, "lib", "fleet_mesh.py"))
 mesh = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mesh)
@@ -32,8 +32,10 @@ class TmuxLiteralUnit(unittest.TestCase):
 @unittest.skipUnless(TMUX, "no tmux on PATH")
 class TmuxLiteralLive(unittest.TestCase):
     def setUp(self):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "tmuxlit-*"), "fleet-tmuxlit")  # #913
         self.tmp = tempfile.mkdtemp(prefix="tmuxlit-")
         self.sock = "fleet-tmuxlit-%d" % os.getpid()
+        guard_own_tmux(self.sock, None, [self.tmp])  # #913: TERM, HUP, INT or exit stops it
         self.env = dict(os.environ)
         self.env.pop("TMUX", None)
         self._saved = {k: os.environ.get(k) for k in ("TMUX", "FLEET_TMUX_SOCKET", "FLEET_GOAL_REARM_GAP")}

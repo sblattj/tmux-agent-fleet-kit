@@ -16,7 +16,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "test"))
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 LOCALES = {"LC_ALL=C": {"LC_ALL": "C"}, "LC_ALL=POSIX": {"LC_ALL": "POSIX"}, "LANG=C": {"LANG": "C"}, "unset": {},
            "UTF-8": {"LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8"}}
@@ -50,9 +50,11 @@ def wait(pred, timeout=15):
 @unittest.skipUnless(shutil.which("tmux"), "no tmux on PATH")
 class TmuxLocale(unittest.TestCase):
     def setUp(self):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "tmuxloc-*"), "fleet-tmuxloc")  # #913
         self.tmp = tempfile.mkdtemp(prefix="tmuxloc-")
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.sock = "fleet-tmuxloc-%d" % os.getpid()
+        guard_own_tmux(self.sock, None, [self.tmp])  # #913: TERM, HUP, INT or exit stops it
         self.base = {k: v for k, v in os.environ.items()
                      if k not in ("TMUX", "TMUX_PANE", "LANG", "LANGUAGE", "PYTHONUTF8", "PYTHONIOENCODING")
                      and not k.startswith(("LC_", "FLEET_"))}

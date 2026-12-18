@@ -25,7 +25,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from no_host_tick import no_host_tick  # noqa: E402
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.environ.get("LISTEN_FU_TEST_ROOT") or os.path.dirname(HERE)
@@ -50,6 +50,10 @@ def read_jsonl(path):
 
 
 class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "listenfu-*"), "listenfu")  # #913: what a KILLed run left
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="listenfu-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -60,6 +64,7 @@ class Base(unittest.TestCase):
             json.dump({"WATCH": {"name": "WATCH", "role": "watch"}}, f)
         os.makedirs(self.cfgdir)
         self.sock = "listenfu-%d-%s" % (os.getpid(), self._testMethodName[-12:])
+        guard_own_tmux(self.sock, None, [self.tmp])  # #913: TERM, HUP, INT or an exit past the cleanups stops both
         self.addCleanup(kill_own_tmux, self.sock)  # #305: a refused kill fails the test, never leaks silently
         self.env = no_host_tick(clean_env(), self.tmp)  # #383
         self.env.update({"FLEET_STATE": self.state, "FLEET_CONFIG_DIR": self.cfgdir,

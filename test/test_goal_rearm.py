@@ -1727,7 +1727,9 @@ class RealShortPane(unittest.TestCase):
 
     def setUp(self):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        from own_tmux import kill_own_tmux
+        from own_tmux import kill_own_tmux, guard_own_tmux, reap_dead_owners
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "rearm364-*"), "rearm364")  # #913
+        reap_dead_owners("/tmp/r364-*")  # #913
         self.tmp = tempfile.mkdtemp(prefix="rearm364-")
         self.sock = "rearm364-%d" % os.getpid()
         self.tui = os.path.join(self.tmp, "tui.py")
@@ -1735,6 +1737,7 @@ class RealShortPane(unittest.TestCase):
             f.write(UNCAPPED_TUI)
         # the socket path must fit a unix socket name: run_all's nested TMPDIR is too long for it
         self.tmuxdir = tempfile.mkdtemp(prefix="r364-", dir="/tmp")
+        guard_own_tmux(self.sock, self.tmuxdir, [self.tmp, self.tmuxdir])  # #913
         env = {"TMUX_TMPDIR": self.tmuxdir, "FLEET_TMUX_SOCKET": self.sock, "FLEET_GOAL_REARM_GAP": "0",
                "FLEET_STATE": os.path.join(self.tmp, "state"), "TMUX": None}
         self._saved = {k: os.environ.get(k) for k in env}

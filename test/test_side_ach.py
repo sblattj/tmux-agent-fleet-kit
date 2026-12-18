@@ -23,11 +23,13 @@ HAS_WATCHER = os.path.exists(os.path.join(ROOT, "lib", "fleet_side_watch.py"))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from no_host_tick import no_host_tick  # noqa: E402
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 
 class AdoptAchTest(unittest.TestCase):
     def setUp(self):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "fleet-side-ach-*"), "fleet-side-ach")  # #913
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "ach-state-*"))  # #913
         self.state = tempfile.mkdtemp(prefix="fleet-side-ach-")
         self.ach = tempfile.mkdtemp(prefix="ach-state-")
         os.makedirs(os.path.join(self.ach, "runs"))
@@ -43,6 +45,7 @@ class AdoptAchTest(unittest.TestCase):
         self.env.update(FLEET_STATE=self.state, AGENTIC_CODING_HARNESS_STATE_DIR=self.ach,
                         FLEET_TMUX_SOCKET="fleet-side-ach-%d" % os.getpid(), FLEET_SIDE_POLL="0.2",
                         FLEET_WAKE_SPAWN="0", FLEET_SIDE_WATCH_SPAWN="0")  # test_3 turns the watcher on
+        guard_own_tmux(self.env["FLEET_TMUX_SOCKET"], None, [self.state, self.ach])  # #913
         # #305: registered first so it runs LAST; a refused kill fails the test, never leaks silently
         self.addCleanup(kill_own_tmux, self.env["FLEET_TMUX_SOCKET"])
 

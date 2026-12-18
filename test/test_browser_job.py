@@ -17,7 +17,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "lib")]
 from no_host_tick import no_host_tick
-from own_tmux import kill_own_tmux
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners
 import fleet_browser_job as bj
 
 FLEET = str(HERE.parent / "bin/fleet")
@@ -52,6 +52,7 @@ sleep 300
 
 class BrowserJobTests(unittest.TestCase):
     def setUp(self):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "bj*"))  # #913: what an earlier killed run left
         tmp = tempfile.TemporaryDirectory(prefix="bj")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -60,6 +61,7 @@ class BrowserJobTests(unittest.TestCase):
             d.mkdir()
         stub = self.script("stub-claude", STUB)
         self.sock = "bj-" + self.root.name
+        guard_own_tmux(self.sock, "/tmp", [str(self.root)])  # #913: a TERM, HUP, INT or exit stops both
         self.env = no_host_tick({"PATH": os.environ["PATH"]}, str(self.root))
         self.env.update({
             "FLEET_STATE": str(self.state), "FLEET_CONFIG_DIR": str(self.conf), "FLEET_NO_DESKS": "1",
