@@ -46,8 +46,8 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
                                                  # deska_burn_pane is its old name and still works (this one wins)
   info_pieces_off = ["sandbox"]                  # issue #659: info pane pieces to leave out (fleet roles check
                                                  # lists them); default: none, every piece shows
-  info_lane_order = "working-first"              # issue #898: waiting-first (kit default) | working-first: which lanes
-                                                 # lead the info pane's view 1, WAITING ON SOMEONE or the ranked ones
+  info_lane_order = "waiting-first"              # issue #898, #932: working-first (kit default) | waiting-first: which
+                                                 # lanes lead the info pane's view 1, the ranked ones or WAITING ON SOMEONE
   tmux_prefix2 = "off"                           # issue #647: ` (kit default) | off: the fleet server's second tmux
                                                  # prefix, backtick (twice types a literal backtick); C-b stays the prefix
   tmux_ctrl_z = "off"                            # issue #796: block (kit default) | off: Ctrl+Z is off in fleet panes
@@ -240,7 +240,7 @@ KIT_TOP = {"cost_worker_top_model_min_complexity": 4, "cost_fresh_context_tokens
            "account_dialog": "off", "limit_resume": "off", "resume_dialog": "full", "account_rollover": "off",
            "account_rollover_at": 98, "deska_burn_pane": "off",
            "deska_info_pane": "off", "info_pieces_off": [], "tmux_prefix2": "`", "tmux_ctrl_z": "block",
-           "tmux_rgb": "off", "info_pane_tint": "#18202e", "info_lane_order": "waiting-first"}
+           "tmux_rgb": "off", "info_pane_tint": "#18202e", "info_lane_order": "working-first"}
 # issue #726: info_pane_tint, the colours tmux takes for the info pane's focus background (lowercased; none is off)
 TINT_NAMES = tuple(b + c for b in ("", "bright") for c in ("black", "red", "green", "yellow", "blue", "magenta", "cyan",
                                                             "white"))

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- The info pane's view 1 in dev mode lists WAITING ON SOMEONE below the active lanes by default (fixes #932): the ranked lanes first, then the lanes that wait on someone, then the parked ones. roles.toml `info_lane_order` (#898) now defaults to `working-first`, so every fleet with no `info_lane_order` line gets the new order when it updates, with no restart of the info pane. `info_lane_order = "waiting-first"` keeps the old order. The one-glance view already showed WORKING above WAITING ON YOU and doesn't change, and neither do `fleet burn-pane` or `--json`. New default-order cases in `test/test_info_lane_order.py`, red on v1.0.36.
+
 ## v1.0.36 (2026-12-19)
 
 ### Added

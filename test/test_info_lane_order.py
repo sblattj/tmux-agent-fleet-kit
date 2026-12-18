@@ -65,6 +65,9 @@ class LaneOrder(tb.Base):
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         self.addCleanup(restore)
         os.environ.update(env)
+        # the #886 selection cases below need the waiting row on top, so they run under info_lane_order waiting-first;
+        # the default order (working-first since #932) has its own cases, each starting from order(None)
+        self.put(os.path.join(self.dir, "roles.toml"), 'info_lane_order = "waiting-first"\n')
         had = sys.modules.get("fleet_burn_extra", "missing")
         sys.modules["fleet_burn_extra"] = None  # no extra data: ages come from the markers
         self.addCleanup(lambda: sys.modules.pop("fleet_burn_extra", None) if had == "missing"
@@ -176,13 +179,25 @@ class LaneOrder(tb.Base):
         return [next(i for i, ln in enumerate(lines) if ln.startswith(t))
                 for t in ("WAITING ON SOMEONE (1)", "lane  ", "4 parked")]
 
-    def test_waiting_first_is_the_default_and_a_value(self):
+    def test_the_default_lists_waiting_on_someone_below_the_active_lanes(self):
+        """Issue #932 (Q1299): with no info_lane_order set, view 1 runs ranked lanes, then WAITING ON SOMEONE, then the
+        parked ones, read the way the pane does (roles.toml, lane_order, the model, LanesView.list_lines)."""
+        self.order(None)
+        for width in (100, 48):
+            lines = self.frame(width=width)
+            waiting, ranked, parked = self.marks(lines)
+            self.assertTrue(ranked < waiting < parked, (width, lines))
+            self.assertEqual(self.names(lines), ["demo-busy", "demo-calm", "demo-idle", "demo-asks", "zz-pr-80h",
+                                                 "zz-hold-331h", "zz-hold-12h", "aa-young-1h"], "width %d" % width)
+        self.assertEqual(self.m["laneOrder"], "working-first")
+
+    def test_waiting_first_keeps_waiting_on_someone_on_top(self):
         self.order(None)
         absent = {w: self.frame(width=w) for w in (100, 48)}
         self.order('info_lane_order = "waiting-first"')
         for width in (100, 48):
             lines = self.frame(width=width)
-            self.assertEqual(lines, absent[width], "width %d" % width)
+            self.assertNotEqual(lines, absent[width], "width %d" % width)  # #932: no longer the default
             self.assertEqual(self.names(lines)[:4], ["demo-asks", "demo-busy", "demo-calm", "demo-idle"])
             waiting, ranked, parked = self.marks(lines)
             self.assertTrue(waiting < ranked < parked, lines)
@@ -193,6 +208,7 @@ class LaneOrder(tb.Base):
         self.order('info_lane_order = "working-first"')
         for width in (100, 48):
             lines = self.frame(width=width)
+            self.assertEqual(lines, default[width], "width %d" % width)  # #932: the default
             self.assertEqual(self.names(lines), ["demo-busy", "demo-calm", "demo-idle", "demo-asks", "zz-pr-80h",
                                                  "zz-hold-331h", "zz-hold-12h", "aa-young-1h"], "width %d" % width)
             waiting, ranked, parked = self.marks(lines)
@@ -204,7 +220,13 @@ class LaneOrder(tb.Base):
             self.assertEqual(len(lines), len(default[width]))
 
     def test_working_first_opens_on_the_top_lane_and_enter_follows_the_rows(self):
-        self.order('info_lane_order = "working-first"')
+        for line in (None, 'info_lane_order = "working-first"'):  # #932: the default and the value
+            with self.subTest(line=line):
+                self.order(line)
+                self.ran[:] = []
+                self.opens_on_top_and_enter_follows()
+
+    def opens_on_top_and_enter_follows(self):
         lines = self.frame(rows=18)
         self.assertEqual((self.selected(lines), self.st["top"]["lanes"]), ("demo-busy", 0))
         self.assertTrue(any(ln.startswith("lane  ") for ln in lines))  # the heading too
