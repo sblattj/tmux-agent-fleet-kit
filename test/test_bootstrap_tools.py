@@ -80,6 +80,14 @@ tools = os.environ["STUB_UV_TOOLS"]
 if a[:2] == ["tool", "dir"]:
     print(tools); sys.exit(0)
 if a[:2] == ["tool", "install"]:
+    open(os.environ["STUBLOG"] + ".uvenv", "a").write("UV_CONCURRENT_INSTALLS=%s\n" % os.environ.get("UV_CONCURRENT_INSTALLS", ""))
+    # STUB_UV_FAIL names a file of failure lines (a literal backslash-n is a newline): each install pops one and fails with it (WSL 1 ENOMEM, #872)
+    ff = os.environ.get("STUB_UV_FAIL")
+    if ff and os.path.exists(ff):
+        lines = open(ff).read().splitlines()
+        if lines:
+            open(ff, "w").write("".join(l + "\n" for l in lines[1:]))
+            sys.stderr.write(lines[0].replace("\\n", "\n") + "\n"); sys.exit(2)
     spec = [x for x in a[2:] if "==" in x][0]
     name, ver = spec.split("==")
     bindir = os.path.join(tools, name, "bin")
@@ -697,6 +705,45 @@ class Linux(unittest.TestCase):
         self.assertNotIn("whosaid==1.75.3", self.b.calls())
         rc, out, err = self.run_linux("--yes", "--no-mcp")
         self.assertIn("ok: whosaid 1.75.7", out)
+        self.assertEqual(self.b.calls().count("uv tool install"), 1)
+
+    def uv_fail(self, *lines):
+        f = os.path.join(self.b.t, "uvfail")
+        open(f, "w").write("".join(l + "\n" for l in lines))
+        return f
+
+    ENOMEM = "error: Failed to install: mcp-2.3.0-py3-none-any.whl (mcp==2.3.0)\n  Caused by: Cannot allocate memory (os error 12)"
+
+    def test_uv_installs_one_package_at_a_time(self):
+        # WSL 1 runs out of memory when uv links several wheels at once (5 of 8 runs; 0 of 8 at one at a time)
+        self.b.pypi_package("1.75.7", "whosaid-linux", ["linux"])
+        rc, out, err = self.run_linux("--yes", "--no-mcp", "--only", "whosaid")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(open(self.b.log + ".uvenv").read(), "UV_CONCURRENT_INSTALLS=1\n")
+
+    def test_an_out_of_memory_uv_install_is_retried_once(self):
+        self.b.pypi_package("1.75.7", "whosaid-linux", ["linux"])
+        f = self.uv_fail(self.ENOMEM.replace("\n", "\\n"))
+        rc, out, err = self.run_linux("--yes", "--no-mcp", "--only", "whosaid", env={"STUB_UV_FAIL": f})
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("ok: whosaid 1.75.7", out)
+        self.assertIn("retrying once", out + err)
+        self.assertEqual(self.b.calls().count("uv tool install"), 2)
+
+    def test_a_second_out_of_memory_fails_without_a_third_try(self):
+        self.b.pypi_package("1.75.7", "whosaid-linux", ["linux"])
+        f = self.uv_fail("Cannot allocate memory (os error 12)", "Cannot allocate memory (os error 12)", "unused")
+        rc, out, err = self.run_linux("--yes", "--no-mcp", "--only", "whosaid", env={"STUB_UV_FAIL": f})
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("FAIL tools: whosaid: uv tool install failed: Cannot allocate memory (os error 12)", out + err)
+        self.assertEqual(self.b.calls().count("uv tool install"), 2)
+
+    def test_another_uv_failure_is_not_retried(self):
+        self.b.pypi_package("1.75.7", "whosaid-linux", ["linux"])
+        f = self.uv_fail("error: no solution found", "unused")
+        rc, out, err = self.run_linux("--yes", "--no-mcp", "--only", "whosaid", env={"STUB_UV_FAIL": f})
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("uv tool install failed: error: no solution found", out + err)
         self.assertEqual(self.b.calls().count("uv tool install"), 1)
 
     def test_the_mac_keeps_its_own_whosaid_pin(self):
