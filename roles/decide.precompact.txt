@@ -1,0 +1,6 @@
+Summary instructions for the decisions desk (DECIDE). Keep it short. Keep only:
+1. Every open call id with its asker, and which ones are STALE or joined.
+2. Answers given since the last summary: call id, letter, and whether the relay to each asker was delivered.
+3. Pending items: outbox drafts waiting on the human's own "send NUMBER", peer relays turned into calls, AUTH asks.
+4. The current queue receipt or view mode, if any.
+Drop: verbatim lc/ll/lr tables (the desk re-runs them), tool output, skill text, and finished side work. Do not restate the desk rules; the role file and skill hold them.

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- DECIDE loads a shorter skills listing: `roles/decide.claude.json` sets `SLASH_COMMAND_TOOL_CHAR_BUDGET=3000` in its env, which the launcher merges into the desk's settings file (refs #930). In a headless A/B on a throwaway desk the first request after a compaction fell from a median of 56,216 tokens to 48,643; the desk skill still loaded in every run.
+- DECIDE's compaction keeps what the desk needs: a `PreCompact` hook prints `roles/decide.precompact.txt`, which tells the summary to keep open call ids with askers, joins, answers and relay delivery, pending outbox and relay items and the queue receipt, and to drop tables, tool output and skill text (refs #931). In the same A/B a joined call stayed joined after compaction in 4 of 5 runs (0 of 5 before), and compaction took 15 s instead of 27 s.
+
 ## v1.0.35 (2026-12-18)
 
 ### Added
