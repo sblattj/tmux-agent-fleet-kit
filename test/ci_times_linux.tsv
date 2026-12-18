@@ -252,7 +252,9 @@ test_live_home.sh	4.5
 test_live_intake.py	93.2
 test_live_nudge.py	24.7
 test_local_model_opencode.sh	6.8
+test_local_model_opencode_real.py	0.1
 test_local_model_remote.sh	4.9
+test_local_model_sources.py	4.7
 test_login_env_drift.sh	24.0
 test_loopback_httpd.py	2.1
 test_ls_one_pass.sh	2.1
