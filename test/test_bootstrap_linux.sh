@@ -39,9 +39,13 @@ printf '#!/bin/sh\necho v24.0.0\n' > "$WIN/node"
 # stub fleet: desks and doctor are logged; everything else goes to the real kit
 cat > "$STUBS/fleet" <<EOS
 #!/bin/sh
-# UI_CLIENT=1: a kit whose fleet ui build has --client (#922), the build is logged instead of run
-if [ "\$1 \$2" = "ui build" ] && [ "\${UI_CLIENT:-0}" = 1 ]; then
-  case \$3 in --help) echo "usage: fleet ui build [--client]"; exit 0 ;; *) echo "fleet \$*" >> "\$STUBLOG"; exit 0 ;; esac
+# UI_CLIENT=1: a kit whose fleet ui build has --client (#922), the build is logged instead of run; unset or 0: an
+# older kit, whose fleet ui build has no --client (this checkout's own bin/fleet has it, so it is never asked)
+if [ "\$1 \$2" = "ui build" ]; then
+  if [ "\${UI_CLIENT:-0}" = 1 ]; then
+    case \$3 in --help) echo "usage: fleet ui build [--client]"; exit 0 ;; *) echo "fleet \$*" >> "\$STUBLOG"; exit 0 ;; esac
+  fi
+  echo "usage: fleet ui {serve,url,build}" >&2; exit 2
 fi
 case \$1 in desks|doctor) echo "fleet \$*" >> "\$STUBLOG"; [ "\$1" = doctor ] && exit "\${DOCTOR_RC:-0}"; exit 0 ;; esac
 exec bash "$ROOT/bin/fleet" "\$@"
