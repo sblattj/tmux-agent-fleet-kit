@@ -646,13 +646,28 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
     '({autoupdate: false, permission: $perm, mcp: $mcp} * .) | .autoupdate = false | .permission = ((.permission // {}) * $perm)' <<< "$occ") \
     || die "--cli opencode: could not build OPENCODE_CONFIG_CONTENT"
   if [ -n "${localm:-}" ]; then # issue #760: the local provider, the goal plugin and the local cap (compact merge keeps the lower)
-    occ=$(python3 "$ROOT/lib/fleet_local_model.py" merge "$localm" <<< "$occ") || die "${occ#FAIL }"
+    # issue #894: it reads every OpenCode config file this lane will load, so it gets the lane's dir and real env
+    local lmk lmv lmargs=() lmtext=$text
+    [ "$resume" = 0 ] || lmtext=$resume_text
+    for lmk in HOME XDG_CONFIG_HOME OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_DISABLE_PROJECT_CONFIG OPENCODE_CONFIG_PROJECT_DISABLE OPENCODE_TEST_HOME OPENCODE_TEST_MANAGED_CONFIG_DIR; do
+      lmv=$(launch_config_env "$lmk")
+      [ -z "$lmv" ] || lmargs+=(--env "$lmk=$lmv")
+    done
+    occ=$(python3 "$ROOT/lib/fleet_local_model.py" merge "$localm" --dir "$dir" --gen "${ocgen:-unknown}" --provider "${ocmodel%%/*}" \
+      --text-bytes $(( $(printf '%s' "$lmtext" | wc -c) + $(cat "$ROOT/roles/$role.md" 2>/dev/null | wc -c) )) \
+      ${lmargs[@]+"${lmargs[@]}"} <<< "$occ") || die "${occ#FAIL }"
   fi
   occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< "$occ") || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"
   exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
   if [ -n "${localm:-}" ]; then # issue #765: a LAN endpoint's per-device key is read when the lane starts, straight
     # into the lane's env (the config holds {env:FLEET_LOCAL_MODEL_KEY}), so no argv, script file or dry run holds it
-    local ksrc q_lm
+    local ksrc q_lm lmfixed
+    # issue #899: what the config can't do (the rules a v2 lane loads first, stored sign-ins, the proxy). The lane's
+    # script runs it after every other export, so it sees the lane's real env and no --env undoes it.
+    lmfixed=$(python3 "$ROOT/lib/fleet_local_model.py" lane-args) || die "--model $localm: could not read [local_models]"
+    localenv="
+fleet_local_env=\$(python3 $(printf '%q' "$ROOT/lib/fleet_local_model.py") lane-env --lane $name --gen ${ocgen:-unknown} --provider ${ocmodel%%/*} --dir $(printf '%q' "$dir") $lmfixed) || { printf '%s\n' \"\$fleet_local_env\" >&2; exit 3; }
+eval \"\$fleet_local_env\"; unset fleet_local_env"
     ksrc=$(python3 "$ROOT/lib/fleet_local_model.py" key-source) || ksrc=
     if [ -n "$ksrc" ]; then
       q_lm=$(printf '%q' "$ROOT/lib/fleet_local_model.py")
@@ -1544,14 +1559,15 @@ cmd_launch() {
   fi
 
   # issue #760: `local` or `local:NAME` (flag, roles.toml or a reopen's saved model) is a model served on the box
-  # itself. The roster keeps the spec, so a reopen resolves it again; OpenCode gets ocmodel (fleet-local/NAME), and
+  # itself. The roster keeps the spec, so a reopen resolves it again; OpenCode gets ocmodel (PROVIDER/NAME; the
+  # provider is settled below, once the OpenCode version is known), and
   # opencode_lane_config adds the provider, both plugins and the cap (lib/fleet_local_model.py). Refused when the box
   # has [local_models] off, on any other CLI, on a probe lane or for a name outside its models list.
-  local ocmodel=$model localm=
+  local ocmodel=$model localm= localenv=
   case $model in
     local|local:*)
       localm=$model
-      ocmodel=$(python3 "$ROOT/lib/fleet_local_model.py" model "$model" --cli "$cli" --role "${role:-worker}") \
+      ocmodel=$(python3 "$ROOT/lib/fleet_local_model.py" model "$model" --cli "$cli" --role "${role:-worker}" --gen v1) \
         || die "${ocmodel#FAIL }"
       ;;
   esac
@@ -1614,6 +1630,9 @@ cmd_launch() {
   local cci ccrc
   for cci in ${ENVK[@]+"${!ENVK[@]}"}; do
     case ${ENVK[$cci]} in CLAUDE_CODE_AUTO_COMPACT_WINDOW|AGY_CLI_AUTO_COMPACT_OVERRIDE|DISABLE_AUTO_COMPACT|DISABLE_COMPACT|OPENCODE_PURE|OPENCODE_CONFIG_CONTENT)
+      # issue #894: on a local lane this value would replace the config that keeps every agent on the local model
+      [ -z "$localm" ] || [ "${ENVK[$cci]}" != OPENCODE_CONFIG_CONTENT ] \
+        || die "OPENCODE_CONFIG_CONTENT: launch refused, it would replace the config that keeps a local lane on its model; take it out of --env, the saved launch env or FLEET_PRELAUNCH_HOOK, and put those settings in your own OpenCode config (#894)"
       ccrc=0
       ENVV[$cci]=$(python3 "$ROOT/lib/fleet_compact_cap.py" env "${ENVK[$cci]}" "${ENVV[$cci]}" --cli "$cli") || ccrc=$?
       [ "$ccrc" != 3 ] || die "${ENVK[$cci]}: launch refused, it would lift this lane's 200000-token compaction cap (the line above says why, #704)"
@@ -1768,6 +1787,10 @@ cmd_launch() {
     need python3; port=$(free_port)
     if [ "$transport" != acp ] || [ -z "${FLEET_ACP_AGENT_CMD:-}" ]; then # issue #389: v1 and v2 start differently
       ocgen=$(python3 "$ROOT/lib/fleet_opencode.py" detect "$bin" 2>&1) || die "opencode: $ocgen"
+    fi
+    if [ -n "$localm" ]; then # issue #899: on v2 a provider name of this box's own, kept in the state dir
+      ocmodel=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_local_model.py" model "$localm" --role "${role:-worker}" \
+        --gen "${ocgen:-unknown}" --dry "$dry") || die "${ocmodel#FAIL }"
     fi
   fi
 
@@ -2305,7 +2328,7 @@ cd $q_dir || exit 1
 unset $strip
 export FLEET_NAME=$name FLEET_ROLE=$role FLEET_STATE=$q_state FLEET_TMUX_SESSION=$q_session$extra
 $prpath
-$exports$userexp
+$exports$userexp$localenv
 mkdir -p $q_logdir
 fl() { printf '%s %s\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$*" >> $q_log; }
 fl "$name started cli=$cli mode=$mode role=$role session=${sid:-unknown}"

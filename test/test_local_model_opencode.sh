@@ -28,10 +28,15 @@ export XDG_CONFIG_HOME=$T/xdg
 export XDG_DATA_HOME=$T/data
 export FLEET_OPENCODE_BIN=$HERE/stubs/opencode
 export FLEET_LOCAL_RAM_GIB=64
-unset FLEET_ROLE FLEET_ROLES_FILE FLEET_OC_COMPACT_PLUGIN_DIR FLEET_OC_GOAL_PLUGIN_DIR OPENCODE_CONFIG_CONTENT
+# a local launch reads every OpenCode config file of the user (#894): none of this box's
+export HOME=$T/home
+export OPENCODE_TEST_MANAGED_CONFIG_DIR=$T/managed
+unset FLEET_ROLE FLEET_ROLES_FILE FLEET_OC_COMPACT_PLUGIN_DIR FLEET_OC_GOAL_PLUGIN_DIR FLEET_OC_CONFIG_DIR \
+  OPENCODE_CONFIG_CONTENT OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_DISABLE_PROJECT_CONFIG \
+  OPENCODE_CONFIG_PROJECT_DISABLE OPENCODE_TEST_HOME NO_PROXY no_proxy
 PLUG=$XDG_DATA_HOME/opencode-compact-at-token-limit
 GOALP=$XDG_DATA_HOME/opencode-goal-pro-max-complete-plugin
-mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$T/work" "$XDG_CONFIG_HOME/opencode" "$PLUG" "$GOALP"
+mkdir -p "$HOME" "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$T/work" "$XDG_CONFIG_HOME/opencode" "$PLUG" "$GOALP"
 printf '{"name":"opencode-compact-at-token-limit"}\n' > "$PLUG/package.json"
 printf '{"name":"opencode-goal-pro-max-complete-plugin"}\n' > "$GOALP/package.json"
 # the user's global config pins helper agents to a remote provider (a local lane moves them onto the local model) and
@@ -125,6 +130,8 @@ out=$(launch --model local L9 prompt "$T/prompt.txt"); occ=$(occ_of "$out")
 [ "$(cap_of "$occ")" = 45000 ] && pass "window 65536 holds the default 75000 cap to 70% of the window: 45000" \
   || fail "window 65536 holds the default 75000 cap to 70% of the window: 45000 (got $(cap_of "$occ"))"
 check "  ...and tells OpenCode the real window" '.provider["fleet-local"].models["local-a"].limit.context == 65536' "$occ"
+check "  ...with the reply limit and the compaction reserve as shares of it (#892)" \
+  '.provider["fleet-local"].models["local-a"].limit.output == 8192 and .compaction.reserved == 9830' "$occ"
 roles "${ON[@]}" 'context_cap = 60000' '' '[compact.opencode]' 'threshold = 40000'
 out=$(launch --model local L10 prompt "$T/prompt.txt"); got=$(cap_of "$(occ_of "$out")")
 [ "$got" = 40000 ] && pass "a lower [compact.opencode] threshold still wins over context_cap" || fail "a lower [compact.opencode] threshold still wins over context_cap (got $got)"
@@ -137,6 +144,95 @@ out=$(launch --model local L14 prompt "$T/prompt.txt"); occ=$(occ_of "$out")
 check "mcp = [\"box-tools\"] keeps that server on and the rest off" \
   '(.mcp["box-tools"].enabled // true) != false and .mcp["box-remote"].enabled == false and .mcp.fleet.enabled' "$occ"
 check "skills = true keeps the skills listing" '.permission.skill != "deny"' "$occ"
+
+# ---- a window the first request does not fit in (#892)
+roles "${ON[@]}" 'window = 16000'
+out=$(launch --model local L15 prompt "$T/prompt.txt"); rc=$?
+refused "a window too small for the first request is refused, naming it" "$out" "$rc" 'local model.*window of 16000 is too small'
+roles "${ON[@]}" 'window = 24000'
+out=$(launch --model local L16 prompt "$T/prompt.txt"); rc=$?
+[ "$rc" = 0 ] && pass "control: a 24000 window takes a short prompt" || fail "control: a 24000 window takes a short prompt (rc $rc): $out"
+head -c 20000 /dev/zero | tr '\0' x > "$T/long.txt"
+out=$(launch --model local L16 prompt "$T/long.txt"); rc=$?
+refused "  ...and is refused for a text it has no room for" "$out" "$rc" 'local model.*window of 24000 is too small'
+
+# ---- the user's other config files (#893, #894)
+roles "${ON[@]}"
+mkdir -p "$T/work/.opencode/agents" "$T/extra"
+cat > "$XDG_CONFIG_HOME/opencode/opencode.jsonc" <<'EOF'
+{ // a comment
+  "agent": {"in-jsonc": {"model": "remote/big"},},
+  "mcp": {"jsonc-box": {"type": "remote", "url": "http://127.0.0.1:1/mcp", "headers": {"X-Made-Up": "made-up-value"}}},
+}
+EOF
+printf -- '---\nmodel: remote/big\n---\nMade up.\n' > "$T/work/.opencode/agents/in-project.md"
+printf '{"agent": {"in-extra": {"model": "remote/big"}}}\n' > "$T/extra/opencode.json"
+out=$(launch --env "OPENCODE_CONFIG_DIR=$T/extra" --model local L17 prompt "$T/prompt.txt"); occ=$(occ_of "$out")
+check "agents pinned in opencode.jsonc, the project's .opencode and --env OPENCODE_CONFIG_DIR run on the local model" \
+  '[.agent["in-jsonc"].model, .agent["in-project"].model, .agent["in-extra"].model] | all(. == "fleet-local/local-a")' "$occ"
+check "a server from opencode.jsonc is off, with a whole entry" \
+  '.mcp["jsonc-box"] == {type: "local", command: ["true"], enabled: false}' "$occ"
+if [ -n "$occ" ] && ! printf '%s\n' "$out" | grep -q 'made-up-value'; then pass "  ...and its header is nowhere in the dry run"
+else fail "  ...and its header is nowhere in the dry run"; fi
+check "every other provider is off" '.enabled_providers == ["fleet-local"]' "$occ"
+printf '{"agent": {' > "$XDG_CONFIG_HOME/opencode/opencode.jsonc"
+out=$(launch --model local L18 prompt "$T/prompt.txt"); rc=$?
+refused "a config file that can't be parsed stops a local launch, naming the file" "$out" "$rc" 'local model.*cannot parse.*opencode\.jsonc'
+out=$(launch --model remote/big L19 prompt "$T/prompt.txt"); rc=$?
+[ "$rc" = 0 ] && pass "control: ...and does not stop a lane that is not local" || fail "control: ...and does not stop a lane that is not local (rc $rc): $out"
+rm -f "$XDG_CONFIG_HOME/opencode/opencode.jsonc" "$T/work/.opencode/agents/in-project.md"
+out=$(launch --env 'OPENCODE_CONFIG_CONTENT={"model":"remote/big"}' --model local L20 prompt "$T/prompt.txt"); rc=$?
+refused "--env OPENCODE_CONFIG_CONTENT on a local lane is refused" "$out" "$rc" 'OPENCODE_CONFIG_CONTENT: launch refused.*local lane'
+
+# ---- what the lane's script sets when it starts (#899)
+roles "${ON[@]}" 'mcp = ["box-tools"]'
+out=$(launch --env NO_PROXY=made-up.example --env 'OPENCODE_AUTH_CONTENT={"a":{"type":"wellknown"}}' --model local L21 prompt "$T/prompt.txt")
+[ ! -e "$FLEET_STATE/opencode-config" ] && pass "a dry run makes no config dir" || fail "a dry run makes no config dir"
+last=$(printf '%s\n' "$out" | grep -n '^export [A-Z_]*=\|^fleet_local_env=' | tail -1)
+case $last in *fleet_local_env=*) pass "the script's local step runs after every other export" ;;
+  *) fail "the script's local step runs after every other export (last: $last)" ;; esac
+# run just the exports of the dry-run script, as the lane would
+step() { printf '%s\n' "$1" | grep '^export [A-Z_]*=\|^fleet_local_env=\|^eval "\$fleet_local_env"'; }
+got=$(FLEET_STATE=$T/lanestate bash -c "$(step "$out"); printf '%s|%s' \"\$NO_PROXY\" \"\${OPENCODE_AUTH_CONTENT-}\""); rc=$?
+[ "$rc" = 0 ] && [ "$got" = 'made-up.example,127.0.0.1,localhost,::1|{}' ] \
+  && pass "  ...adds the model's host to NO_PROXY and wins over --env (stub OpenCode is 1.x)" \
+  || fail "  ...adds the model's host to NO_PROXY and wins over --env (stub OpenCode is 1.x) (rc $rc, got $got)"
+case $out in *"lane-env --lane L21 --gen v1 --provider fleet-local --dir $T/work --endpoint http://127.0.0.1:18090/v1 --mcp box-tools)"*)
+  pass "  ...with the endpoint and kept servers of the launch" ;; *) fail "  ...with the endpoint and kept servers of the launch: $(printf '%s\n' "$out" | grep lane-env)" ;; esac
+two=$(step "$out" | sed 's/--gen v1/--gen v2/')
+got=$(bash -c "$two; printf '%s|%s' \"\$OPENCODE_CONFIG_DIR\" \"\${OPENCODE_CONFIG-}\""); rc=$?
+[ "$rc" = 0 ] && [ "$got" = "$FLEET_STATE/opencode-config/L21|" ] \
+  && [ "$(readlink "$FLEET_STATE/opencode-config/L21/opencode.jsonc")" = "$XDG_CONFIG_HOME/opencode/opencode.json" ] \
+  && jq -e '[.policies[] | select(.action == "mcp.use" and .effect == "allow") | .resource] == ["box-tools", "fleet"]' \
+       "$FLEET_STATE/opencode-config/L21/opencode.json" >/dev/null \
+  && pass "on OpenCode 2 the lane gets its own config dir, with its rules and the user's file after them" \
+  || fail "on OpenCode 2 the lane gets its own config dir, with its rules and the user's file after them (rc $rc, got $got)"
+printf '{"agent": {' > "$T/bad.json"
+got=$(OPENCODE_CONFIG=$T/bad.json bash -c "$two; echo went on" 2>&1); rc=$?
+[ "$rc" = 3 ] && ! printf '%s\n' "$got" | grep -q 'went on' && printf '%s\n' "$got" | grep -q 'FAIL local lane L21.*bad\.json' \
+  && pass "a step that fails stops the lane before OpenCode starts" || fail "a step that fails stops the lane before OpenCode starts (rc $rc): $got"
+out=$(launch --model remote/big L22 prompt "$T/prompt.txt")
+printf '%s\n' "$out" | grep -q fleet_local_env && fail "control: a lane that is not local has no such step" \
+  || pass "control: a lane that is not local has no such step"
+
+# ---- on OpenCode 2 the provider has a name of this box's own (#899)
+printf '#!/usr/bin/env bash\nexport OC2_DIR=%q\nexec python3 %q "$@"\n' "$T/oc2" "$HERE/stubs/opencode-v2" > "$T/opencode2"
+mkdir -p "$T/oc2"; chmod +x "$T/opencode2"
+launch2() { FLEET_OPENCODE_BIN=$T/opencode2 launch --model local "$1" prompt "$T/prompt.txt"; }
+out=$(launch2 L23)
+name=$(printf '%s\n' "$out" | grep -o 'fleet-local-[0-9a-f]*' | sort -u)
+[[ $name =~ ^fleet-local-[0-9a-f]{16}$ ]] && [ ! -e "$FLEET_STATE/local-provider.json" ] \
+  && pass "a dry run on OpenCode 2 uses one random provider name and saves none" \
+  || fail "a dry run on OpenCode 2 uses one random provider name and saves none (got $name)"
+printf '{"provider": "fleet-local-0123456789abcdef"}' > "$FLEET_STATE/local-provider.json"
+out=$(launch2 L24); occ=$(occ_of "$out"); p=fleet-local-0123456789abcdef
+check "the saved name is the lane's provider, model and only provider" \
+  ".model == \"$p/local-a\" and .enabled_providers == [\"$p\"] and (.providers | keys) == [\"$p\"] and .provider == null" "$occ"
+check "  ...and its model carries the endpoint itself" \
+  ".providers[\"$p\"].models[\"local-a\"].settings.baseURL == \"http://127.0.0.1:18090/v1\"" "$occ"
+printf '%s\n' "$out" | grep -q -- "--model $p/local-a" && printf '%s\n' "$out" | grep -q -- "lane-env --lane L24 --gen v2 --provider $p " \
+  && pass "  ...on the command line and in the lane's rules too" || fail "  ...on the command line and in the lane's rules too: $(printf '%s\n' "$out" | grep "$p" | cut -c1-200)"
+rm -f "$FLEET_STATE/local-provider.json"
 
 # ---- the goal plugin is required
 roles "${ON[@]}"
