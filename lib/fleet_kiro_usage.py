@@ -24,12 +24,18 @@ three in a row.
 A missing kiro-cli or a kiro-cli that is not logged in is a state, not a failure: the file records `no kiro` or
 `no login`, the run exits 0 (the schedule pages nobody) and the row says so. A login is AUTH's to fix.
 
+Issue #911: a check that fails (a timeout, a nonzero exit that is not a login message, output with no Credits line)
+still exits 1, and it also records state `failed` with a fixed word in `why` (timeout, exit, no credits line) and, for
+an exit, the number in `exitCode`, so view 5 names the failure instead of a bare `no reading`. With `fleet auto off
+kiro-usage` and a Kiro user the run records state `off`. Both keep the last good reading.
+
 The child runs from $FLEET_STATE/kiro-usage-run, a dir with no AGENTS.md or .kiro, without KIRO_API_KEY (as every
 kiro-cli child the kit starts). kiro-cli keeps a session pair (<id>.json naming the cwd, <id>.jsonl) for each one-shot
 chat; the recorder removes only the pairs that appeared during its own run, name its run dir and have no turns.
 
 The file is numbers and fixed words only: {at, used, plan, percent, resetsAt} from the last good reading, plus
-{checkedAt, state} from the last check (state ok, no login or no kiro). No plan name, account, org or error text.
+{checkedAt, state} from the last check (state ok, no login, no kiro, failed or off), plus {why, exitCode} for a failed
+one. No plan name, account, org or error text.
 Python 3.9+ stdlib only.
 """
 import argparse
@@ -49,7 +55,8 @@ TIMEOUT = 60
 AUTO = "kiro-usage"  # the `fleet auto` switch
 ARGV = ("chat", "--v2", "--no-interactive", "/usage")
 READING_KEYS = ("at", "used", "plan", "percent", "resetsAt")
-STATES = ("ok", "no login", "no kiro")
+STATES = ("ok", "no login", "no kiro", "failed", "off")
+FAILED_WHY = ("timeout", "exit", "no credits line")  # issue #911: fixed words only, never kiro-cli's text
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 CREDITS = re.compile(r"Credits\s*\(\s*([\d,]+(?:\.\d+)?)\s+of\s+([\d,]+(?:\.\d+)?)\s+covered in plan\s*\)"
                      r"(?:\s*,\s*([\d.]+)\s*%)?", re.I)
@@ -140,11 +147,11 @@ def save(d):
     os.replace(tmp, p)
 
 
-def _record_state(state, now):
-    """Keep the last good reading's numbers and stamp this check's state."""
+def _record_state(state, now, **extra):
+    """Keep the last good reading's numbers and stamp this check's state (EXTRA: a failed check's why and exitCode)."""
     before = reading(load_raw()) or {}
     d = {k: before[k] for k in READING_KEYS if k in before}
-    d.update(checkedAt=_iso(now), state=state)
+    d.update(checkedAt=_iso(now), state=state, **extra)
     save(d)
 
 
@@ -187,8 +194,9 @@ def prune_sessions(before, cwd):
 
 
 def run_usage(timeout=TIMEOUT):
-    """(text, state, why): `/usage` on kiro-cli's V2 engine, never the default (V3 sends it to the model). state is
-    "no kiro" or "no login" for those two cases, why is set on any other failure."""
+    """(text, state, why, failed): `/usage` on kiro-cli's V2 engine, never the default (V3 sends it to the model).
+    state is "no kiro" or "no login" for those two cases; on any other failure why is the message and failed the
+    fixed words the file keeps ({"why": "timeout"} or {"why": "exit", "exitCode": N})."""
     exe = os.environ.get("FLEET_KIRO_BIN") or "kiro-cli"
     env = dict(os.environ, NO_COLOR="1", TERM="dumb")
     env.pop("KIRO_API_KEY", None)  # as bin/fleet and fleet_kiro_compact do for every kiro-cli child
@@ -199,19 +207,19 @@ def run_usage(timeout=TIMEOUT):
         p = subprocess.run([exe] + list(ARGV), stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            timeout=timeout, env=env, cwd=cwd)
     except FileNotFoundError:
-        return None, "no kiro", None
+        return None, "no kiro", None, None
     except PermissionError:
-        return None, "no kiro", None
+        return None, "no kiro", None, None
     except subprocess.TimeoutExpired:
         prune_sessions(before, cwd)
-        return None, None, "/usage took over %ds" % timeout
+        return None, None, "/usage took over %ds" % timeout, {"why": "timeout"}
     prune_sessions(before, cwd)
     out = (p.stdout or "") + (p.stderr or "")
     if p.returncode != 0:
         if NO_LOGIN.search(ANSI.sub("", out)):
-            return None, "no login", None
-        return None, None, "/usage exited %d" % p.returncode
-    return out, None, None
+            return None, "no login", None, None
+        return None, None, "/usage exited %d" % p.returncode, {"why": "exit", "exitCode": p.returncode}
+    return out, None, None, None
 
 
 def used_by_kiro():
@@ -226,30 +234,36 @@ def used_by_kiro():
 
 
 def record(now, if_older=None, stdin=False, timeout=TIMEOUT, force=False):
-    """(code, message). Saves the reading on success, a state for no kiro or no login; otherwise the file stays."""
+    """(code, message). Saves the reading on success; a state for no kiro, no login, off or a failed check (#911)."""
     if not stdin:
+        if not used_by_kiro():
+            return 0, "skipped: no Kiro lane or role"
         if not force:
             import fleet_auto
             if not fleet_auto.is_on(AUTO):
+                _record_state("off", now)  # issue #911: view 5 says the job is off, not a bare no reading
                 return 0, fleet_auto.why_skipped(AUTO, "kiro usage record")
-        if not used_by_kiro():
-            return 0, "skipped: no Kiro lane or role"
         got = load_raw() or {}
-        last = max(_epoch(got.get("checkedAt")) or 0, _epoch(got.get("at")) or 0)
+        checked = _epoch(got.get("checkedAt")) if got.get("state") != "off" else None  # an off stamp is no check
+        last = max(checked or 0, _epoch(got.get("at")) or 0)
         if if_older is not None and last and 0 <= now - last < if_older:
             return 0, "skipped: last check is %ds old" % (now - last)
     if stdin:
-        text, state, why = sys.stdin.read(), None, None
+        text, state, why, failed = sys.stdin.read(), None, None, None
     else:
-        text, state, why = run_usage(timeout)
+        text, state, why, failed = run_usage(timeout)
     if state:
         _record_state(state, now)
         return 0, "%s: recorded for the info pane%s" % (
             state, ", AUTH fixes a login (fleet auth ask)" if state == "no login" else "")
     if why:
+        if failed:
+            _record_state("failed", now, **failed)
         return 1, "no reading: " + why
     r = parse(text, now)
     if r is None:
+        if not stdin:
+            _record_state("failed", now, why="no credits line")
         return 1, "no reading: /usage printed no 'Credits (USED of PLAN covered in plan)' line"
     r.update(checkedAt=_iso(now), state="ok")
     save(r)

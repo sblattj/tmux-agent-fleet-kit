@@ -358,6 +358,79 @@ class OneGlance(unittest.TestCase):
         st = self.ui.new_state()
         self.assertIn("NEEDS YOU", self.draw(self.build(), st, 100))
 
+    # ---- THIS WEEK: a credit plan (Kiro) beside the weekly accounts (issue #911)
+
+    def week_block(self, text):
+        lines = text.split("\n")
+        start = next(i for i, ln in enumerate(lines) if "THIS WEEK" in ln or ln.startswith("WEEK "))
+        block = []
+        for ln in lines[start:]:
+            if not ln.strip():
+                break
+            block.append(ln)
+        return block
+
+    def kiro_model(self, reading=True, extra=()):
+        """The model with view 5's subscription rows, the kiro one from the kit's own kiro_row on a saved reading
+        (4321.5 of 5000 used, 14% left, the reset 13 days out)."""
+        import fleet_usage_subs as subs
+        if reading:
+            with open(os.path.join(self.state, "kiro-usage.json"), "w") as f:
+                json.dump({"at": iso(self.now - 420), "checkedAt": iso(self.now - 420), "percent": 86.4,
+                           "plan": 5000.0, "resetsAt": iso(self.now + 13 * 86400), "state": "ok",
+                           "used": 4321.5}, f)
+        m = self.build()
+        m["subs"] = [{"id": "sub:claude", "name": "claude", "limit": "7d plan", "left": None, "reset": None,
+                      "users": ["c1"], "reader": True, "stale": False, "why": None, "used": None, "age": None},
+                     subs.kiro_row(self.now, ["k1"], None)] + list(extra)
+        return m
+
+    def test_kiro_credits_show_in_this_week(self):
+        st = self.ui.new_state()
+        m = self.kiro_model()
+        for width in (100, 48):
+            block = self.week_block(self.draw(m, st, width))
+            kiro = [ln for ln in block if "kiro" in ln]
+            self.assertEqual(len(kiro), 1, "one kiro line in THIS WEEK at %d columns: %r" % (width, block))
+            self.assertIn("14%", kiro[0], "what is left of the plan")
+            self.assertEqual(sum("claude" in ln for ln in block), 1, "claude is not drawn twice: %r" % block)
+            self.assertTrue(any("codex" in ln for ln in block))
+        wide = [ln for ln in self.week_block(self.draw(m, st, 100)) if "kiro" in ln][0]
+        self.assertIn("14% left", wide)
+        self.assertIn("resets " + time.strftime("%b %d", time.localtime(self.now + 13 * 86400)), wide,
+                      "a monthly plan names its reset day")
+        self.assertIn("all goals fit before the reset: yes", "\n".join(self.week_block(self.draw(m, st, 100))))
+
+    def test_kiro_without_a_reading_is_still_named(self):
+        st = self.ui.new_state()
+        block = self.week_block(self.draw(self.kiro_model(reading=False), st, 100))
+        kiro = [ln for ln in block if "kiro" in ln]
+        self.assertEqual(len(kiro), 1, "a kiro lane with no reading still shows: %r" % block)
+        self.assertIn("no reading", kiro[0])
+
+    def test_only_the_credit_plan_joins_the_weekly_accounts(self):
+        st = self.ui.new_state()
+
+        def row(rid, name, left):
+            return {"id": rid, "name": name, "limit": "?", "left": left, "reset": None, "users": ["x1"],
+                    "reader": left != "no reader", "stale": False, "why": None, "used": None, "age": None}
+        extra = [row("sub:opencode:openrouter", "opencode openrouter", "no reader"),
+                 row("sub:claude:proxied", "claude proxied", "-"), row("sub:claude:acct2", "account 2", "40%"),
+                 row("sub:agy:agy", "agy", "no reader")]
+        block = self.week_block(self.draw(self.kiro_model(extra=extra), st, 100))
+        for name in ("openrouter", "claude proxied", "account 2", "agy"):
+            self.assertFalse(any(name in ln for ln in block), "%s stays in view 5: %r" % (name, block))
+        self.assertEqual([ln.split()[0 if i else 2] for i, ln in enumerate(block[:-1])], ["claude", "codex", "kiro"])
+
+    def test_kiro_alone_draws_this_week_without_a_fit_line(self):
+        st = self.ui.new_state()
+        m = self.kiro_model()
+        m["fleet"]["weekly"] = {}
+        m["fleet"]["fitsBeforeReset"] = None
+        block = self.week_block(self.draw(m, st, 100))
+        self.assertTrue(any("kiro" in ln and "14% left" in ln for ln in block), block)
+        self.assertFalse(any("all goals fit" in ln for ln in block), "the fit line is about the weekly reset")
+
     # ---- the cost line
 
     def write_cost(self, d):

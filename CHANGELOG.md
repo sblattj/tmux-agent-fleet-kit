@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- The info pane's simple home view shows Kiro's credit plan in THIS WEEK instead of only the weekly accounts (fixes #911). A fleet with a Kiro lane and a good reading saw the kiro row in view 5 and nothing in the view the pane opens on: `week_lines` in `lib/fleet_info_glance.py` read only the 7-day accounts. It now adds view 5's kiro row under them (`kiro ... 14% left, resets Jan 01`, `(old)` past an hour, or `no reading`, `check failed`, `job off` with no reading); every other subscription row (a Claude account, a proxied backend, opencode, agy) stays in view 5, and the fit line stays the weekly reset's. A failed Kiro check is no longer a bare `no reading`: `fleet burn kiro record` still exits 1 on a time-out, another nonzero exit or output with no Credits line, and now also records `state: failed` with a fixed `why` (`timeout`, `exit` plus `exitCode`, `no credits line`) in `kiro-usage.json`; `fleet auto off kiro-usage` with a Kiro user records `state: off`. Both keep the last reading, and view 5's row and detail name them (`check failed`, `job off`). With no file, the detail says whether the schedule's job has run. Each subscription row is built on its own, so one that raises is one `? (ErrorName)` row and the rest still draw. New tests in `test/test_info_one_glance.py` and `test/test_kiro_usage.py`.
+
 ## v1.0.34 (2026-12-17)
 
 ### Upgrade step

@@ -83,6 +83,21 @@ class EveryCli(View5, tbp.Proxied):
         self.assertEqual(self.sub(lines, "claude proxied"), "  %-20s no plan limit (proxied)" % "claude proxied")
         self.assertIn("[cli] worker", self.detail("sub:codex"))  # roles.toml alone puts codex on the list
 
+    def test_one_failing_reader_blanks_only_its_own_row(self):  # issue #911: it was one sub:error row for all
+        import fleet_usage_subs as subs
+        real = subs.kiro_row
+
+        def boom(*a, **k):
+            raise KeyError("plan")
+        subs.kiro_row = boom
+        self.addCleanup(setattr, subs, "kiro_row", real)
+        lines, _ = self.view5()
+        self.assertEqual([r["name"] for r in self.m["subs"]],
+                         ["claude proxied", "codex", "kiro", "opencode openrouter", "agy"], lines)
+        kiro = next(r for r in self.m["subs"] if r["name"] == "kiro")
+        self.assertEqual((kiro["id"], kiro["why"]), ("sub:kiro:error", "? (KeyError)"))
+        self.assertEqual(self.sub(lines, "claude proxied"), "  %-20s no plan limit (proxied)" % "claude proxied")
+
     def test_no_reader_rows(self):
         lines, _ = self.view5()
         self.assertEqual(self.sub(lines, "opencode openrouter").rstrip(), "  %-20s no reader" % "opencode openrouter")

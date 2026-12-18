@@ -204,6 +204,43 @@ class Record(unittest.TestCase):
             self.assertEqual(self.saved()["used"], 7000.5)
         self.assertEqual(len(self.calls()), 3)  # one run each: no fallback to another engine
 
+    def test_a_failed_check_is_recorded_with_a_fixed_reason_and_the_old_reading(self):  # issue #911
+        self.stub(USAGE % "2031-02-01")
+        self.run_cli()
+        first = self.saved()
+        cases = (("Sure! Here is your usage.", 0, "no credits line", ()),
+                 ("service error at made-up-host", 3, "exit", ("exitCode", 3)))
+        for i, (out, code, why, extra) in enumerate(cases, 1):
+            self.stub(out, code)
+            p = self.run_cli(now=NOW + 900 * i)
+            self.assertEqual(p.returncode, 1, p.stdout)  # still a failure: the schedule tells ROUTE after three
+            got = self.saved()
+            self.assertEqual((got["state"], got["why"], got["used"], got["at"]), ("failed", why, 7000.5, first["at"]))
+            self.assertEqual(ku()._epoch(got["checkedAt"]), NOW + 900 * i)
+            if extra:
+                self.assertEqual(got[extra[0]], extra[1])
+            for word in ("Sure", "service error", "made-up-host"):
+                self.assertNotIn(word, json.dumps(got))  # fixed words only, never kiro-cli's text
+
+    def test_a_check_that_times_out_is_recorded(self):  # issue #911
+        self.stub(USAGE % "2031-02-01")
+        with open(self.bin) as f:
+            body = f.read().replace("cat <<'EOF'", "sleep 5\ncat <<'EOF'")
+        with open(self.bin, "w") as f:
+            f.write(body)
+        p = self.run_cli("--timeout", "1")
+        self.assertEqual(p.returncode, 1, p.stdout)
+        got = self.saved()
+        self.assertEqual((got["state"], got["why"]), ("failed", "timeout"))
+        self.assertNotIn("used", got)
+
+    def test_auto_off_is_recorded_so_view5_can_say_so(self):  # issue #911
+        self.run_cli("off", "kiro-usage", cmd=("auto",))
+        self.stub(USAGE % "2031-02-01")
+        self.assertEqual(self.run_cli().returncode, 0)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.saved()["state"], "off")
+
     def test_no_login_is_a_recorded_state_not_a_failure(self):
         self.stub(USAGE % "2031-02-01")
         self.run_cli()
@@ -347,6 +384,41 @@ class KiroRow(tis.EveryCli):
         self.save({"state": "no login", "checkedAt": tbp.iso(NOW - 60)})
         lines, _ = self.view5(width=160)
         self.assertIn("no login  used 1.5 credits 24h, 5.5 so far  left no login", self.sub(lines, "kiro"))
+
+    def test_a_failed_check_is_named_in_the_row_and_detail(self):  # issue #911: was a bare "no reading"
+        self.save({"state": "failed", "why": "exit", "exitCode": 3, "checkedAt": tbp.iso(NOW - 60)})
+        lines, _ = self.view5(width=160)
+        self.assertIn("check failed  used 1.5 credits 24h, 5.5 so far  left check failed", self.sub(lines, "kiro"))
+        d = self.detail("sub:kiro")
+        self.assertIn("last check: failed, kiro-cli /usage exited 3", d)
+        self.assertIn("fleet burn kiro record --force", d)
+        for why, text in (("timeout", "took longer than its time limit"),
+                          ("no credits line", "printed no 'Credits (USED of PLAN covered in plan)' line")):
+            self.save({"state": "failed", "why": why, "checkedAt": tbp.iso(NOW - 60)})
+            self.view5(width=160)
+            self.assertIn(text, self.detail("sub:kiro"))
+
+    def test_a_failed_check_keeps_the_last_reading_and_says_so(self):  # issue #911
+        self.reading(NOW + 10 * DAY, state="failed")
+        lines, _ = self.view5(width=160)
+        self.assertIn("left 2999.5 (30%)", self.sub(lines, "kiro"))
+        self.assertIn("last check: failed", self.detail("sub:kiro"))
+
+    def test_auto_off_is_named_in_the_row(self):  # issue #911
+        self.save({"state": "off", "checkedAt": tbp.iso(NOW - 60)})
+        lines, _ = self.view5(width=160)
+        self.assertIn("job off", self.sub(lines, "kiro"))
+        self.assertIn("fleet auto on kiro-usage", self.detail("sub:kiro"))
+
+    def test_no_file_names_the_job_that_never_ran(self):  # issue #911
+        self.view5(width=160)
+        self.assertIn("the schedule's kiro-usage job has not run on this box (fleet schedule status)",
+                      self.detail("sub:kiro"))
+        os.makedirs(os.path.join(self.state, "schedule"), exist_ok=True)
+        with open(os.path.join(self.state, "schedule", "kiro-usage.json"), "w") as f:
+            json.dump({"result": "ok", "endedAt": NOW - 60, "fails": 0}, f)
+        self.view5(width=160)
+        self.assertIn("nothing saved yet", self.detail("sub:kiro"))
 
     # the inherited EveryCli tests already run in test_info_usage_subs.py
     test_one_row_per_cli_the_box_depends_on = test_no_reader_rows = None

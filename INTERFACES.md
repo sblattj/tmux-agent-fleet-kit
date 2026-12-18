@@ -204,9 +204,11 @@ schedule/              `fleet schedule`: run.lock, hold (after `stop`), and per 
 night.json             {"on", "since", "by", "desks", "lanes", "autoPrior", "offAt", "offBy", "left"} of `fleet night` (issue #269)
 auto.json              {"watch"|"learn"|"listen"|"kiro-usage": {"on": false, "since", "until": ISO|null, "by", "why"}} (issue #142): no file or no
                        entry = automation on; a past "until" reads as on (`fleet auto`, lib/fleet_auto.py)
-kiro-usage.json        {"at", "used", "plan", "percent", "resetsAt", "checkedAt", "state"} (issue #743, lib/fleet_kiro_usage.py):
-                       Kiro's plan reading from `fleet burn kiro record`, numbers and fixed words only; `state` is
-                       `ok`, `no login` or `no kiro`, the reading keys stay from the last good one
+kiro-usage.json        {"at", "used", "plan", "percent", "resetsAt", "checkedAt", "state", "why", "exitCode"} (issue #743,
+                       lib/fleet_kiro_usage.py): Kiro's plan reading from `fleet burn kiro record`, numbers and fixed
+                       words only; `state` is `ok`, `no login`, `no kiro`, `failed` or `off` (#911), the reading keys
+                       stay from the last good one; a `failed` check adds `why` (`timeout`, `exit`, `no credits line`)
+                       and, for an exit, `exitCode`
 kiro-usage-run/        the empty cwd `fleet burn kiro record` runs kiro-cli from (issue #743)
 watch/suggested.json   {"at", "windowDays", "cap", "default", "accounts": {LOGIN: {"private", "restricted", "repos": [{"repo",
                        "score", "commits", "prs", "reviews"}]}}} (0600, issues #149/#166, lib/fleet_watch_active.py): the
@@ -2850,11 +2852,13 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   removed, cwd `$FLEET_STATE/kiro-usage-run`, time limit `--timeout` (60 s). Never retried, never another engine.
 - Parse: ANSI stripped, `Credits (USED of PLAN covered in plan)[, P%]` (commas allowed; P from USED/PLAN when absent)
   and `resets on YYYY-MM-DD` (UTC midnight). Saves `kiro-usage.json` (State layout) atomically.
-- Exit 0: saved; `skipped: ...` (`fleet auto off kiro-usage` without `--force`, no Kiro lane on the roster live or
-  parked and no Kiro role in roles.toml, or `--if-older` and the later of `at`/`checkedAt` younger than SECS); kiro-cli
-  missing (`state: no kiro`); a nonzero exit whose output says `not logged in` or `kiro-cli login` (`state: no login`,
-  the message points at AUTH). Those two keep the last reading's numbers. Exit 1, file unchanged: a time-out, another
-  nonzero exit, or output with no Credits line, stderr `no reading: <why>`. So the schedule's three-failures ping only
+- Exit 0: saved; `skipped: ...` (no Kiro lane on the roster live or parked and no Kiro role in roles.toml;
+  `fleet auto off kiro-usage` without `--force`, which with a Kiro user records `state: off` (#911); or `--if-older`
+  and the later of `at`/`checkedAt` younger than SECS, an `off` stamp not counting as a check); kiro-cli missing
+  (`state: no kiro`); a nonzero exit whose output says `not logged in` or `kiro-cli login` (`state: no login`, the
+  message points at AUTH). Exit 1: a time-out, another nonzero exit, or output with no Credits line, stderr
+  `no reading: <why>`; the file records `state: failed` with `why` (and `exitCode`) (#911; a `--stdin` parse that
+  fails leaves it alone). Every state keeps the last reading's numbers. So the schedule's three-failures ping only
   fires for a real fault, never for a login.
 - Sessions: kiro-cli leaves `<id>.json` and `<id>.jsonl` under `${KIRO_HOME:-~/.kiro}/sessions/cli` for each one-shot
   chat. The recorder removes only pairs new since its start whose `.json` names its run dir as `cwd` and whose
@@ -2864,8 +2868,18 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
 - View 5's kiro row (`fleet_usage_subs.kiro_row`): with a reading, limit `PLAN credits/month`, used
   `USED (P%), lanes H24 24h, TOTAL so far` (lanes from `fleet_burn.kiro_credits`), left `PLAN-USED (100-P%)`, reset
   from `resetsAt`, age from `at`; a `resetsAt` at or before now is stale (used only, never left). No reading: the #686
-  row (`no reader`, lanes' credits), or the state word (`no login`, `no kiro`) in limit, left and reset. The detail
-  adds `last check: <state>, <why>` for those states. The pane never runs kiro-cli.
+  row's `no reading` (lanes' credits), or the state word (`no login`, `no kiro`, `check failed`, `job off`; #911) in
+  limit, left and reset. The detail adds `last check: <state>, <why>` for those states (a failed one names the
+  timeout, the exit code or the missing Credits line), and with no file says whether the schedule's job has run. A
+  `failed` or `off` check over a good reading keeps the reading and says so in the detail. The pane never runs
+  kiro-cli.
+- `fleet_usage_subs.rows` builds each subscription row on its own (#911): one that raises is a `sub:CLI:error` row
+  (`? (ErrorName)`), and the others still draw.
+- The simple home view (`lib/fleet_info_glance.py` `week_lines`, #911) draws THIS WEEK from the weekly accounts and,
+  under them, view 5's credit-plan row (`PLAN_IDS`: the kiro row, or its `sub:kiro:error` row) as
+  `kiro BAR N% left, resets MON DD` (`(old)` past an hour), or its state word with no reading. Every other row (a
+  Claude account, a proxied backend, opencode, agy) stays in view 5 only, and the `all goals fit` line stays the
+  weekly reset's. With piece `usagesubs` off the list is not read, so the home view has no kiro line either.
 
 ### fleet lane-view (lib/fleet_lane_view.py, issue #430)
 

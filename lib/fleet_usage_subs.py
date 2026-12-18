@@ -18,10 +18,14 @@ stale: it shows what was used and how old the reading is, never a share left.
   kiro      kiro-usage.json, which `fleet burn kiro record`  that reading (account-wide), plus the lanes' credits
             saves from kiro-cli /usage (the schedule's      (fleet_burn.kiro_credits, view 1's reader), every Kiro
             kiro-usage job, #743), else no reading or the  roster lane, live or parked
-            last check's state (no login, no kiro; #813);
+            last check's state (no login, no kiro; #813;
+            check failed with its reason, job off; #911);
             a reading over an hour old is marked old
   opencode  no reader                                      no reader
   agy       no reader (issue #662)                         no reader
+
+Issue #911: each CLI's row is read on its own, so a reader that raises gives that one row "? (ErrorName)" and
+the other rows still show.
 
 weekly() is the one weekly reader: the quota line, the WEEK row, header line 1 and these rows all read its result.
 Tokens and credits only, never money. Read-only: no sign-in, no network, no credential file.
@@ -192,59 +196,102 @@ def _week_row(rid, name, w, users, now, source=None):
 
 def rows(now, m, roster, settings=None, vault=None):
     """One row per subscription or account. M is the pane's model after info() merged the weekly readings."""
-    import fleet_burn as burn
-    import fleet_info_pieces as pieces
     weeklies = (m.get("fleet") or {}).get("weekly") or {}
     out = []
     for dep in depends(roster, settings):
-        cli, users = dep["cli"], dep["users"]
-        if cli == "claude":
-            try:  # a lane's launch env, else the Claude settings env, else this process's env (a role user: no lane)
-                backend = burn.claude_backend([u for u in users if not u.startswith("[cli] ")])
-                wide = burn.proxied_url(burn._settings_url())
-                wide = burn.proxied_url(os.environ.get("ANTHROPIC_BASE_URL")) if wide is None else wide
-                fleet_wide = "proxied" if wide else "direct"
-            except Exception:
-                backend, fleet_wide = {}, None
-            proxied = [u for u in users if backend.get(u, fleet_wide) == "proxied"]
-            direct = [u for u in users if u not in proxied]
-            acc = pieces.accounts(now) if vault is None else vault
-            if direct:
-                active = (acc or {}).get("active")
-                names = [active] + [o["name"] for o in (acc or {}).get("others") or ()]
-                title = "claude " + label(active, 1) if active else "claude"
-                w = weeklies.get("claude") or {}
-                if w.get("kind") == "proxied":
-                    w = {}
-                out.append(_week_row("sub:claude", title, w, direct, now))
-                for i, o in enumerate((acc or {}).get("others") or (), 2):
-                    sw = {"usedPercent": o.get("used"), "resetsAt": o.get("resetsAt"), "ageSecs": o.get("ageSecs"),
-                          "stale": bool(o.get("resetPassed")), "why": None if _num(o.get("used")) is not None
-                          else NO_READING}
-                    out.append(_week_row("sub:claude:%d" % i, "claude " + label(names[i - 1], i), sw,
-                                         ["standby (account vault)"], now, "account vault usage.json"))
-            if proxied:
-                out.append(_week_row("sub:claude:proxied", "claude proxied", {"kind": "proxied"}, proxied, now,
-                                     "lane launch env ANTHROPIC_BASE_URL"))
-        elif cli == "codex":
-            out.append(_week_row("sub:codex", "codex", weeklies.get("codex") or {"why": NO_READING}, users, now))
-        elif cli == "kiro":
-            credits = []
-            for u in users:
-                e = (roster or {}).get(u)
-                if isinstance(e, dict):
-                    credits += burn.kiro_credits(e) or []
-            out.append(kiro_row(now, users, credits))
-        else:
-            name = cli if not dep["provider"] or dep["provider"] == cli else "%s %s" % (cli, dep["provider"])
-            out.append({"id": "sub:%s:%s" % (cli, dep["provider"] or ""), "name": name, "limit": NO_READER,
-                        "used": None, "left": NO_READER, "reset": NO_READER, "age": None, "users": users,
-                        "source": None, "stale": False, "reader": False, "why": NO_READER})
+        try:
+            out += _dep_rows(now, dep, roster, weeklies, vault)
+        except Exception as e:  # issue #911: one failing reader blanks its own row, never every row
+            out.append({"id": "sub:%s:error" % dep["cli"], "name": dep["cli"], "limit": "?", "used": None,
+                        "left": "?", "reset": "?", "age": None, "users": dep["users"], "source": None,
+                        "stale": False, "reader": False, "why": "? (%s)" % type(e).__name__})
+    return out
+
+
+def _dep_rows(now, dep, roster, weeklies, vault):
+    """The rows of one dependency from depends()."""
+    import fleet_burn as burn
+    import fleet_info_pieces as pieces
+    out = []
+    cli, users = dep["cli"], dep["users"]
+    if cli == "claude":
+        try:  # a lane's launch env, else the Claude settings env, else this process's env (a role user: no lane)
+            backend = burn.claude_backend([u for u in users if not u.startswith("[cli] ")])
+            wide = burn.proxied_url(burn._settings_url())
+            wide = burn.proxied_url(os.environ.get("ANTHROPIC_BASE_URL")) if wide is None else wide
+            fleet_wide = "proxied" if wide else "direct"
+        except Exception:
+            backend, fleet_wide = {}, None
+        proxied = [u for u in users if backend.get(u, fleet_wide) == "proxied"]
+        direct = [u for u in users if u not in proxied]
+        acc = pieces.accounts(now) if vault is None else vault
+        if direct:
+            active = (acc or {}).get("active")
+            names = [active] + [o["name"] for o in (acc or {}).get("others") or ()]
+            title = "claude " + label(active, 1) if active else "claude"
+            w = weeklies.get("claude") or {}
+            if w.get("kind") == "proxied":
+                w = {}
+            out.append(_week_row("sub:claude", title, w, direct, now))
+            for i, o in enumerate((acc or {}).get("others") or (), 2):
+                sw = {"usedPercent": o.get("used"), "resetsAt": o.get("resetsAt"), "ageSecs": o.get("ageSecs"),
+                      "stale": bool(o.get("resetPassed")), "why": None if _num(o.get("used")) is not None
+                      else NO_READING}
+                out.append(_week_row("sub:claude:%d" % i, "claude " + label(names[i - 1], i), sw,
+                                     ["standby (account vault)"], now, "account vault usage.json"))
+        if proxied:
+            out.append(_week_row("sub:claude:proxied", "claude proxied", {"kind": "proxied"}, proxied, now,
+                                 "lane launch env ANTHROPIC_BASE_URL"))
+    elif cli == "codex":
+        out.append(_week_row("sub:codex", "codex", weeklies.get("codex") or {"why": NO_READING}, users, now))
+    elif cli == "kiro":
+        credits = []
+        for u in users:
+            e = (roster or {}).get(u)
+            if isinstance(e, dict):
+                credits += burn.kiro_credits(e) or []
+        out.append(kiro_row(now, users, credits))
+    else:
+        name = cli if not dep["provider"] or dep["provider"] == cli else "%s %s" % (cli, dep["provider"])
+        out.append({"id": "sub:%s:%s" % (cli, dep["provider"] or ""), "name": name, "limit": NO_READER,
+                    "used": None, "left": NO_READER, "reset": NO_READER, "age": None, "users": users,
+                    "source": None, "stale": False, "reader": False, "why": NO_READER})
     return out
 
 
 KIRO_STATES = {"no login": "kiro-cli is not logged in (AUTH fixes a login: fleet auth ask)",
-               "no kiro": "kiro-cli is not on the schedule's PATH"}
+               "no kiro": "kiro-cli is not on the schedule's PATH",
+               "failed": "kiro-cli /usage %s; `fleet burn kiro record --force` runs it now and prints why",
+               "off": "the schedule's kiro-usage job is off (fleet auto on kiro-usage)"}
+KIRO_WORDS = {"no login": "no login", "no kiro": "no kiro", "failed": "check failed", "off": "job off"}  # #911
+KIRO_FAILED = {"timeout": "took longer than its time limit",
+               "no credits line": "printed no 'Credits (USED of PLAN covered in plan)' line"}
+
+
+def kiro_state_text(got):
+    """What the last check's state means, for the row's detail (issue #911: a failed check names its reason)."""
+    state = got.get("state")
+    if state != "failed":
+        return KIRO_STATES[state]
+    why, code = got.get("why"), got.get("exitCode")
+    if why == "exit":
+        what = "exited %d" % code if isinstance(code, int) and not isinstance(code, bool) else "exited non-zero"
+    else:
+        what = KIRO_FAILED.get(why, "failed")
+    return KIRO_STATES["failed"] % what
+
+
+def kiro_never_saved():
+    """The note for a box with no kiro-usage.json (issue #911): has the schedule's job ever run here? Read only."""
+    import fleet_mesh as mesh
+    try:
+        with open(os.path.join(mesh.state_dir(), "schedule", "kiro-usage.json")) as f:
+            ran = isinstance(__import__("json").load(f), dict)
+    except (OSError, ValueError):
+        ran = False
+    if not ran:
+        return "nothing saved yet: the schedule's kiro-usage job has not run on this box (fleet schedule status)"
+    return "nothing saved yet: the kiro-usage job ran but saved no check (fleet burn kiro record --force runs it now)"
 
 
 def kiro_row(now, users, credits):
@@ -267,12 +314,14 @@ def kiro_row(now, users, credits):
     state = got.get("state") if got.get("state") in KIRO_STATES else None
     r = ku.reading(got)
     if state:
-        row["note"] = "last check: %s, %s" % (state, KIRO_STATES[state])
+        row["note"] = "last check: %s, %s" % (state, kiro_state_text(got))
+    elif not got:
+        row["note"] = kiro_never_saved()
     if r is None:
-        word = state or NO_READING
+        word = KIRO_WORDS[state] if state else NO_READING
         row.update(limit=word, left=word, reset=word)
         if not credits:
-            row["why"] = state or NO_READING
+            row["why"] = word
         return row
     at, resets = _secs(r.get("at")), _secs(r.get("resetsAt"))
     pct = _num(r.get("percent"))
@@ -333,7 +382,7 @@ def cells(r):
 
 def line(r):
     c = cells(r)
-    if c["limit"] == c["used"] == c["left"] and c["limit"] in (NO_READER, NO_READING, *KIRO_STATES):
+    if c["limit"] == c["used"] == c["left"] and c["limit"] in (NO_READER, NO_READING, *KIRO_WORDS.values()):
         return "  %-20s %s" % (r["name"][:20], c["limit"])  # nothing read: one word (#813: kiro no reading, no login)
     if r.get("stale"):
         return "  %-20s %s  stale: %s used, read %s, before the reset" % (r["name"][:20], c["limit"], c["used"],

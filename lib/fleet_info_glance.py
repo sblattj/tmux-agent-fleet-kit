@@ -3,8 +3,10 @@ mode on d.
 
   one-glance   (the default) NEEDS YOU counts (open calls, outbox drafts to send, open sign-in asks, the oldest
                call), working / waiting / parked counts, WORKING rows (doing text, 1h out), WAITING ON YOU rows (the
-               lanes in a goal wait on a call that is open on the desk and their own (#887): id, question, age), THIS WEEK (left per account with its reset, whether every goal's rest fits
-               before the reset), DONE TODAY (lanes parked today with every phase done), the fleet's last hour and
+               lanes in a goal wait on a call that is open on the desk and their own (#887): id, question, age),
+               THIS WEEK (left per account with its reset, Kiro's credit plan under them with its reset
+               day (#911), whether every goal's rest fits before the weekly reset), DONE TODAY (lanes parked today
+               with every phase done), the fleet's last hour and
                last day out, and one cost line from `fleet cost doctor --json` when that verb is on the kit
   tokens       (t) tokens by your yes: each answered call (Qn), the lanes it started, out so far + the rest to
                finish as a bar, what ran without a yes, the total, and the last 24h per call. t again: 24h only,
@@ -582,16 +584,64 @@ def head(title, width, m, narrow):
     return Line(lr(title, right, width), "head")
 
 
+PLAN_IDS = ("sub:kiro",)  # issue #911: view 5's credit-plan rows; the weekly accounts already have their own lines
+
+
+def plan_rows(m, weekly):
+    """Issue #911: view 5's credit-plan rows (m["subs"], lib/fleet_usage_subs.py kiro_row; PLAN_IDS, and a row of
+    theirs that failed to build): Kiro's monthly credits. Every other row (a Claude account, a proxied backend, codex,
+    a no-reader CLI) stays in view 5 only: the weekly accounts above already draw what has a weekly reading."""
+    out = []
+    for r in m.get("subs") or []:
+        if not isinstance(r, dict) or not r.get("name") or r["name"] in weekly:
+            continue
+        rid = str(r.get("id") or "")
+        if any(rid == p or rid.startswith(p + ":") for p in PLAN_IDS):
+            out.append(r)
+    return out
+
+
+def plan_line(r, m, narrow):
+    """(left fraction or None, tail) for a plan row: what is left of the plan and the day it resets, else the row's
+    own word (no reading, check failed, job off) or stale reading."""
+    acct = r.get("account") if isinstance(r.get("account"), dict) else None
+    if r.get("stale"):
+        return None, "stale reading"
+    pct = acct.get("percent") if acct else None
+    if not isinstance(pct, (int, float)) or isinstance(pct, bool):
+        word = r.get("left") if isinstance(r.get("left"), str) else "?"
+        return None, word
+    left = max(0.0, 100.0 - pct)
+    if narrow:
+        return left, "%d%%" % round(left)
+    at = epoch(m.get("at")) or time.time()
+    reset = r.get("reset")
+    when = (", resets " + clock(at + reset, "%b %d")) if isinstance(reset, (int, float)) and not isinstance(
+        reset, bool) else ""
+    return left, "%d%% left%s%s" % (round(left), when, " (old)" if r.get("old") else "")
+
+
 def week_lines(m, width, narrow, gl):
     f = m.get("fleet") or {}
     weekly = f.get("weekly") or {}
     out = []
-    if not weekly:
+    try:
+        plans = plan_rows(m, weekly)
+    except Exception:  # view 5 shows the rows; the home view must not fail on them
+        plans = []
+    if not weekly and not plans:
         return out
-    name_w = max(len(n) for n in weekly)
+    name_w = max(len(n) for n in list(weekly) + [r["name"] for r in plans])
     cells = 10 if narrow else max(10, min(30, width - 50))
     label = "WEEK " if narrow else "THIS WEEK  "
     first_reset = None
+    for i, r in enumerate(plans):
+        left, tail = plan_line(r, m, narrow)
+        pre = (label if not weekly and i == 0 else " " * len(label)) + r["name"].ljust(name_w) + " "
+        b = bar(left / 100.0, 0, cells, gl) if left is not None else gl["empty"] * cells
+        plans[i] = Line(cut(pre + b + " " + tail, width), None)
+    if not weekly:
+        return plans
     for i, (n, w) in enumerate(weekly.items()):
         w = w or {}
         left = w.get("leftPercent")
@@ -606,6 +656,7 @@ def week_lines(m, width, narrow, gl):
             tail = "%d%%" % round(left) if narrow else "%d%% left%s" % (round(left), (", resets " + reset) if reset else "")
         b = bar((left or 0) / 100.0, 0, cells, gl) if left is not None and not w.get("stale") else gl["empty"] * cells
         out.append(Line(cut(pre + b + " " + tail, width), None))
+    out += plans  # issue #911: a credit plan under the weekly accounts; the fit line below is the weekly reset's
     fits = f.get("fitsBeforeReset")
     word = "yes" if fits is True else "no" if fits is False else "?"
     rest = f.get("restOut")
@@ -879,7 +930,8 @@ LEGEND = ["SIMPLE MODE KEYS",
           "  NEEDS YOU     open calls, outbox drafts to send, open sign-in asks, the oldest call",
           "  WORKING       lanes at work: what each is doing, out tokens in the last hour",
           "  WAITING       lanes held by a call: the call, its question, how long",
-          "  THIS WEEK     left per account and its reset; whether every goal's rest fits before it",
+          "  THIS WEEK     left per account and its reset, a credit plan (kiro) under them; whether every goal's",
+          "                rest fits before the weekly reset",
           "  DONE TODAY    lanes parked today with every phase done",
           "  cost          fleet cost doctor --json, last 24h, refreshed in the background every 15 min",
           "  sign-in       while AUTH holds the sign-in slot this screen gives way to the sign-in watch",
