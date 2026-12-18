@@ -1920,8 +1920,11 @@ def pump_once(cfg, client, wait=0, *, sender_retries=None, reload=None):
     try:
         got = client.recv(after, wait)
     except RelayHTTPError as e:  # nothing pulled, nothing written; the agent logs it and tries the next round
-        log("relay: recv refused by the relay: HTTP %s" % e.status)
+        why = getattr(e, "detail", "") or ""
+        log("relay: recv refused by the relay: HTTP %s%s" % (e.status, ": " + why if why else ""))
         stats["recv_error"] = e.status
+        if why:
+            stats["recv_error_detail"] = why
         return stats
     if reload is not None:
         fresh = reload()

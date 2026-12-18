@@ -246,6 +246,27 @@ def _cert_verify_failed(e):
     return isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError)
 
 
+REASON_READ_MAX = 4096
+REASON_MAX = 200
+
+
+def relay_error_reason(raw):
+    """The relay's own `error` text from a non-200 JSON body (`{"ok":false,"error":"..."}`), as one printable line of
+    at most REASON_MAX characters, or "" (no body, not JSON, no string `error`, an edge's HTML page). #919: a quota
+    503 says why, so the log and status can too."""
+    if not raw:
+        return ""
+    try:
+        obj = json.loads(raw[:REASON_READ_MAX].decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return ""
+    err = obj.get("error") if isinstance(obj, dict) else None
+    if not isinstance(err, str):
+        return ""
+    line = re.sub(r"\s+", " ", "".join(c if c.isprintable() else " " for c in err)).strip()
+    return line[:REASON_MAX]
+
+
 class HttpRelayClient:
     """send/recv/ack/roster for relay wire protocol v1. A non-200 raises fleet_relay.RelayHTTPError(status); a
     network failure raises Unreachable. The token lives in this object only."""
@@ -266,9 +287,15 @@ class HttpRelayClient:
     def __repr__(self):
         return "HttpRelayClient(%s)" % safe_url(self.base)
 
-    def _err(self, status):
+    def _err(self, status, raw=b""):
         cls = self._http_error or _core().RelayHTTPError
-        return cls(status)
+        detail = relay_error_reason(raw)
+        if not detail:
+            return cls(status)
+        try:
+            return cls(status, detail)
+        except TypeError:  # an error class that takes the status only
+            return cls(status)
 
     def _call(self, method, path, body=None, timeout=None, token=None):
         data = None
@@ -292,7 +319,13 @@ class HttpRelayClient:
                 self._pref = self._openers.index(opener)
                 break
         except urllib.error.HTTPError as e:
-            raise self._err(e.code) from None
+            try:
+                body = e.read(REASON_READ_MAX)
+            except Exception:  # a body cut short or unreadable: the status alone still says what failed
+                body = b""
+            finally:
+                e.close()
+            raise self._err(e.code, body) from None
         except (socket.timeout, TimeoutError):
             raise Unreachable("timed out") from None
         except urllib.error.URLError as e:
@@ -302,7 +335,7 @@ class HttpRelayClient:
         except (OSError, ValueError, http.client.HTTPException) as e:
             raise Unreachable("read failed (%s)" % type(e).__name__) from None
         if status != 200:
-            raise self._err(status)
+            raise self._err(status, raw)
         try:
             out = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
@@ -435,7 +468,7 @@ class Agent:
                                    reload=self.reload_config)
         rerr = (stats or {}).get("recv_error")
         if rerr is not None:  # pump_once swallows a recv refusal (nothing was written); the agent still acts on it
-            raise core.RelayHTTPError(rerr)
+            raise core.RelayHTTPError(rerr, (stats or {}).get("recv_error_detail") or "")
         self.accounts.publish(self.cfg, self.client)
         return stats
 
@@ -470,7 +503,8 @@ class Agent:
                     self.set_status("auth refused")
                     raise Stop(3)
                 self.fails += 1
-                self.set_status("stalled (%d: relay HTTP %s)" % (self.fails, code))
+                why = getattr(e, "detail", "") or ""
+                self.set_status("stalled (%d: relay HTTP %s%s)" % (self.fails, code, ": " + why if why else ""))
                 self.sleep(backoff)
                 backoff = min(BACKOFF_MAX, backoff * 2)
                 continue
