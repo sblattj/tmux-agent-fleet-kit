@@ -383,13 +383,21 @@ def pypi_install(pin, dry):
     days = int(pin.get("min_age_days", 7))
     cutoff = (now() - datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     own = (last + datetime.timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    env = dict(os.environ, UV_TOOL_BIN_DIR=TOOLS_BIN)
-    p = subprocess.run(["uv", "tool", "install", "--force", "--exclude-newer", cutoff,
-                        "--exclude-newer-package", "%s=%s" % (pin["package"], own), "%s==%s" % (pin["package"], ver)],
-                       capture_output=True, text=True, timeout=900, env=env)
-    if p.returncode != 0:
-        raise Refused("uv tool install failed: %s" % (p.stderr.strip().splitlines() or ["?"])[-1])
-    return "installed"
+    # One wheel at a time: on WSL 1, uv's parallel cache-to-venv copies run out of memory ("Cannot allocate memory
+    # (os error 12)", 5 of 8 runs; 0 of 8 at one at a time). It costs a few seconds for one tool. An ENOMEM that
+    # still happens is retried once; any other failure is not.
+    env = dict(os.environ, UV_TOOL_BIN_DIR=TOOLS_BIN, UV_CONCURRENT_INSTALLS="1")
+    argv = ["uv", "tool", "install", "--force", "--exclude-newer", cutoff,
+            "--exclude-newer-package", "%s=%s" % (pin["package"], own), "%s==%s" % (pin["package"], ver)]
+    for attempt in (1, 2):
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=900, env=env)
+        if p.returncode == 0:
+            return "installed"
+        if attempt == 1 and "os error 12" in p.stderr:
+            out("warn: %s: uv tool install ran out of memory (os error 12); retrying once" % tool)
+            continue
+        break
+    raise Refused("uv tool install failed: %s" % (p.stderr.strip().splitlines() or ["?"])[-1])
 
 
 def uv_owned(exe):
