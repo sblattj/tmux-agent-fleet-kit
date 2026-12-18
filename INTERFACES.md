@@ -291,7 +291,17 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   `lib/fleet_excalidraw_svg.py SCENE OUT.svg [--section S]` (stdout `section\tNAME`; `--sections` prints
   `N\tNAME\tWxH`; errors `FAIL ...`, exit 2) into a mktemp dir removed on exit, then `$FLEET_RSVG_BIN -w
   $FLEET_SHOW_PNG_WIDTH` makes the PNG (else chafa reads the SVG). Test hooks: FLEET_SHOW_CLIENTS_FILE (re-read each
-  poll), FLEET_SHOW_HOLD_SECS (ends a hold).
+  poll), FLEET_SHOW_HOLD_SECS (ends a hold). #912: a `.html`/`.htm`/`.xhtml` file or an `http(s)://` URL (no file check) is
+  captured by `lib/fleet_show_html.py SOURCE OUTDIR [--section N]` into OUTDIR/page.png (stdout `page\tWxH\tSECTIONS`,
+  `browser\tPATH (HOW)`, `section\tN`, `note\t...`; `SOURCE --sections` prints `N\tpage N\tWxH`; errors `FAIL fleet show:
+  ...`, exit 2) with a headless test browser: `--headless=new --use-mock-keychain --password-store=basic
+  --user-data-dir=<mkdtemp under OUTDIR> --remote-debugging-port=0` (port read from DevToolsActivePort; 9222 and CDP_BASE's
+  port refused), Emulation.setDeviceMetricsOverride FLEET_SHOW_HTML_WIDTH (1200) x FLEET_SHOW_HTML_SECTION (900),
+  Page.navigate, Page.loadEventFired, Page.getLayoutMetrics cssContentSize, one Page.captureScreenshot
+  {captureBeyondViewport, clip} of the page (capped at 16384 px) or slice N; then killpg TERM, KILL after 5 s, and the
+  profile removed, also on FLEET_SHOW_HTML_TIMEOUT (30) and TERM/INT/HUP. Browser: FLEET_SHOW_BROWSER, chromium on PATH,
+  Chromium.app / Google Chrome for Testing.app in FLEET_BROWSER_APP_DIRS, the Playwright cache, CDP_BROWSER_APP's binary;
+  Google Chrome (the app or its binary) is refused. Default text `page: NAME|URL` plus ` (section N of M)`.
 - `<name>` is `[A-Za-z0-9._-]`, 1 to 200 characters, not only dots (`lib/fleet_names.py lane NAME`, #737; else `name must match [A-Za-z0-9._-], 1 to 200 characters, not only dots: NAME`). 200 is the one real limit: a lane's files are single path components (NAME_MAX 255) holding the name plus a suffix. The same rule checks a call's `source`, `fleet probe --reply-to`, the UI API's `/lanes/NAME` routes and tell body, and a codex OUTBOX's sandbox workspace. Refuse if roster has a live pane for it.
 - goal mode condition lint (same as today's launcher): starts with `/goal `, <= 4000 chars, names a `*.json` goal file,
   contains `file wins`, contains `stop after`. desk mode refuses text starting with `/goal`.

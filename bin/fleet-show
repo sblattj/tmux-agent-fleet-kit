@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# fleet-show: put an image (PNG, SVG, ...) or an Excalidraw drawing in this pane the best way every viewer can see it
-# (issues #41, #857). Dispatched as `fleet show`.
+# fleet-show: put an image (PNG, SVG, ...), an Excalidraw drawing or a whole HTML page in this pane the best way every
+# viewer can see it (issues #41, #857, #912). Dispatched as `fleet show`.
 #
 #   fleet show IMAGE [--text SUMMARY] [--hold] [--full]
 #   fleet show DRAWING.excalidraw [--section NAME|N] [--text SUMMARY] [--hold] [--full]
 #   fleet show DRAWING.excalidraw --sections
+#   fleet show PAGE.html|https://URL [--section N] [--text SUMMARY] [--hold] [--full]
+#   fleet show PAGE.html|https://URL --sections
 #   fleet show --probe        print only the mode it would pick (kitty, iterm, symbols or text) and why, draw nothing (#858)
 #
 # Draws IMAGE with chafa, then always prints one text line: SUMMARY, else the sidecar IMAGE-without-extension.txt
@@ -40,6 +42,14 @@
 #   dependency: clean strokes, not the hand-drawn look) to SVG, then to PNG by rsvg-convert, then drawn as an image.
 #   --section NAME|N draws only one frame or scene-kit zone, at full pane size; --sections lists them (N, name, size)
 #   and exits. No rsvg-convert -> the SVG goes to chafa as is (chafa reads SVG when built with librsvg).
+# PAGE.html (.htm, .xhtml) or an http(s) URL is drawn whole (#912): lib/fleet_show_html.py starts a throwaway headless
+#   test browser (--headless=new --use-mock-keychain --password-store=basic, its own mktemp profile, a port it picks,
+#   never 9222 or the everyday profile), lays the page out FLEET_SHOW_HTML_WIDTH css px wide (default 1200), takes one
+#   CDP Page.captureScreenshot with captureBeyondViewport, stops the browser and removes the profile, then draws the
+#   PNG like any image. A long page pages like a drawing: --sections lists slices of FLEET_SHOW_HTML_SECTION css px
+#   (default 900), --section N draws one at full pane size. The browser: FLEET_SHOW_BROWSER (a binary or .app), else
+#   chromium on PATH, Chromium.app or Google Chrome for Testing.app, the Playwright cache, then CDP_BROWSER_APP's
+#   binary; never Google Chrome. FLEET_SHOW_HTML_TIMEOUT (default 30 s) bounds the whole capture.
 # It only reads tmux options. Every chafa call runs with PATH fronted by lib/fleet-show-shim (a `tmux` that drops
 # set, set-option, setw and set-window-option), because chafa turns allow-passthrough on by itself when it finds it off.
 # The image is sized from the real pane (stty size </dev/tty, else tmux #{pane_width}/#{pane_height}).
@@ -76,19 +86,40 @@ while [ $# -gt 0 ]; do
 done
 if [ "$probe" = 0 ]; then
 [ -n "$img" ] || usage
-[ -f "$img" ] || die "no such image: $img"
 fi
+excal=0 html=0 url=0
+case $img in
+  *.excalidraw|*.excalidraw.json) excal=1 ;;
+  [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*) html=1 url=1 ;;
+  *.html|*.htm|*.xhtml|*.HTML|*.HTM) html=1 ;;
+esac
+if [ "$probe" = 0 ] && [ "$url" = 0 ]; then [ -f "$img" ] || die "no such image: $img"; fi
 
-excal=0
-case $img in *.excalidraw|*.excalidraw.json) excal=1 ;; esac
-if [ "$excal" = 0 ] && { [ -n "$section" ] || [ "$list_sections" = 1 ]; }; then
+if [ "$excal" = 0 ] && [ "$html" = 0 ] && { [ -n "$section" ] || [ "$list_sections" = 1 ]; }; then
   die "--section and --sections take an .excalidraw drawing (got $img)"
 fi
 EXPORT="python3 $ROOT/lib/fleet_excalidraw_svg.py"
-if [ "$list_sections" = 1 ]; then $EXPORT "$img" --sections; exit $?; fi
+HTMLCAP="python3 $ROOT/lib/fleet_show_html.py"
+# #912: the capture runs as a child we wait on, so a TERM, Ctrl-C or HUP to fleet show reaches it at once (bash defers
+# its own traps while a foreground child runs) and the helper stops its browser before WORK goes
+htmlcap() {
+  local rc=0
+  $HTMLCAP "$@" &
+  cap_pid=$!
+  trap 'kill -TERM "$cap_pid" 2>/dev/null; wait "$cap_pid" 2>/dev/null; exit 143' TERM
+  trap 'kill -TERM "$cap_pid" 2>/dev/null; wait "$cap_pid" 2>/dev/null; exit 130' INT
+  trap 'kill -TERM "$cap_pid" 2>/dev/null; wait "$cap_pid" 2>/dev/null; exit 129' HUP
+  wait "$cap_pid" || rc=$?
+  trap - TERM INT HUP
+  return "$rc"
+}
+if [ "$list_sections" = 1 ]; then
+  if [ "$html" = 1 ]; then htmlcap "$img" --sections; else $EXPORT "$img" --sections; fi
+  exit $?
+fi
 
 secname=
-if [ "$have_text" = 0 ] && [ "$probe" = 0 ]; then
+if [ "$have_text" = 0 ] && [ "$probe" = 0 ] && [ "$url" = 0 ]; then
   for f in "${img%.*}.txt" "$img.txt"; do
     if [ -f "$f" ] && [ "$f" != "$img" ]; then text=$(head -n 1 "$f"); have_text=1; break; fi
   done
@@ -113,8 +144,29 @@ if [ "$excal" = 1 ]; then
   fi
   printf 'fleet-show: excalidraw %s%s\n' "$export_note" "${secname:+, section: $secname}" >&2
 fi
+pagesecs=
+if [ "$html" = 1 ]; then
+  # #912: the helper starts and stops its own browser (and removes its profile, under WORK) before we draw
+  WORK=$(mktemp -d "${TMPDIR:-/tmp}/fleet-show.XXXXXX") || die "no temp dir for the page capture"
+  htmlcap "$img" "$WORK" ${section:+--section "$section"} > "$WORK/capture.out" || exit 2
+  out=$(cat "$WORK/capture.out")
+  [ -s "$WORK/page.png" ] || die "the page capture wrote no PNG"
+  src=$WORK/page.png
+  pagesize=$(printf '%s\n' "$out" | awk -F'\t' '$1=="page"{print $2}')
+  pagesecs=$(printf '%s\n' "$out" | awk -F'\t' '$1=="page"{print $3}')
+  secname=$(printf '%s\n' "$out" | awk -F'\t' '$1=="section"{print $2}')
+  browser=$(printf '%s\n' "$out" | awk -F'\t' '$1=="browser"{print $2}')
+  pnote=$(printf '%s\n' "$out" | awk -F'\t' '$1=="note"{print $2}')
+  if [ "$pagesecs" = 1 ]; then s1="1 section"; else s1="$pagesecs sections"; fi
+  hint=
+  if [ -z "$secname" ] && [ "${pagesecs:-1}" -gt 1 ]; then hint=" (--section N draws one at full pane size, --sections lists them)"; fi
+  printf 'fleet-show: html page %s css px, %s%s%s%s\n' "$pagesize" "$s1" "${secname:+, section: $secname}" "${pnote:+, $pnote}" "$hint" >&2
+  printf 'fleet-show: html browser: %s, stopped\n' "$browser" >&2
+fi
 if [ "$have_text" = 0 ]; then
   if [ "$excal" = 1 ]; then text="excalidraw: $(basename "$img")${secname:+ (section: $secname)}"
+  elif [ "$url" = 1 ]; then text="page: $img${secname:+ (section $secname of $pagesecs)}"
+  elif [ "$html" = 1 ]; then text="page: $(basename "$img")${secname:+ (section $secname of $pagesecs)}"
   else text="image: $(basename "$img")"
   fi
 fi
