@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet watchers status` and `fleet watchers restart [--dry-run] [account-dialog|desk-layout]` restart the kit's two background watchers (fixes #923), the way `fleet info-pane --restart` respawns the info panes. Both watchers start through tmux (the account-dialog window in `<session>-bg`, and `run-shell -b` for the desk-layout one), so each keeps the env the tmux server had when it started: one started before #875 cleared `CLAUDE_CODE_OAUTH_TOKEN` from the server env still carries it, and there was no way to replace it short of a hand kill. New `lib/fleet_watchers.py`:
+  - `status` prints each watcher's lock holder and whether its env is clean or carries a static credential (the name only, never a value).
+  - `restart` respawns the account-dialog pane (`respawn-pane -k`, only a pane in `<session>-bg` named `account-dialog` that runs `fleet_account_dialog.py` and is the lock holder's ancestor; else the holder and its own loop shell get SIGTERM and `ensure` starts it again), and sends SIGTERM to the desk-layout watcher's pid alone, waits for its lock with a bound (`FLEET_WATCHER_RESTART_WAIT`, 20 s) and starts a new one. Each line names the old and new lock holder and its env. A watcher whose setting is off is left to end by itself. It never touches the tmux server, a desk or a lane; `--dry-run` changes nothing. Any role may run it. Exit 1 when a watcher that should run is not running clean.
+
+### Fixed
+
+- Neither watcher inherits `CLAUDE_CODE_OAUTH_TOKEN` from the tmux server env any more (refs #923, #875). `fleet account-dialog ensure`, the desk-layout watcher's start and the account-dialog watcher's re-exec after `fleet update` drop it (new `lib/fleet_cred_env.py`, the same list as bin/fleet `SERVER_CRED_STRIP`). The desk-layout watcher also writes its pid to `$FLEET_STATE/desk-layout.watch.pid`. New `test/test_watchers_restart.py` (a private tmux server holding a fake token): old-style watchers with the token, status, a dry run that leaves both pids alone, and a restart whose new pids hold the locks with clean envs while the server env still holds the token. Red on v1.0.35.
+
 ## v1.0.35 (2026-12-18)
 
 ### Added

@@ -74,6 +74,7 @@ import fleet_codex_limit as codex_limit  # noqa: E402
 import fleet_limit_resume as limit  # noqa: E402
 import fleet_resume_dialog as resume_dialog  # noqa: E402
 import fleet_table  # noqa: E402
+import fleet_cred_env as cred_env  # noqa: E402
 
 FROM = "account-dialog"
 POLL = 10
@@ -965,7 +966,9 @@ def run(once=False, poll=None):
         now = _stamp()
         if now and now != born:  # fleet update changed the kit: run the new code
             lk.close()
-            os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), "run", "--poll", str(poll)])
+            # issue #923: and drop a static credential an older kit's start left in the env
+            os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), "run", "--poll", str(poll)],
+                      cred_env.clean(os.environ))
 
 
 def running():
@@ -977,17 +980,43 @@ def running():
     return False
 
 
+def bg_session():
+    return (os.environ.get("FLEET_TMUX_SESSION") or "fleet") + "-bg"
+
+
+def watcher_command():
+    """The watcher window's command: a loop that starts `run` again until it ends with 0 (the setting is off). Issue
+    #923: the tmux server's env reaches the loop, so `env -u` drops a static credential (fleet_cred_env) there too."""
+    env = ["FLEET_STATE=%s" % shlex.quote(mesh.state_dir())]
+    env += ["%s=%s" % (k, shlex.quote(os.environ[k])) for k in PASS_ENV if os.environ.get(k)]
+    one = "env -u FLEET_ROLE -u FLEET_NAME %s %s %s %s run" % (
+        " ".join(cred_env.unset_args()), " ".join(env), shlex.quote(sys.executable),
+        shlex.quote(os.path.abspath(__file__)))
+    return "sh -c %s" % shlex.quote("until %s; do sleep 2; done" % one)
+
+
+def holder():
+    """The pid that holds run.lock now (from run.pid), or None."""
+    if not running():
+        return None
+    try:
+        with open(os.path.join(_dir(), "run.pid")) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+    except PermissionError:
+        return pid
+    except (OSError, ValueError):
+        return None
+    return pid
+
+
 def ensure():
     if not watches_on() and not fleet_table.pending():
         return "account-dialog: off"
     if running():
         return "account-dialog: already running"
-    bg = (os.environ.get("FLEET_TMUX_SESSION") or "fleet") + "-bg"
-    env = ["FLEET_STATE=%s" % shlex.quote(mesh.state_dir())]
-    env += ["%s=%s" % (k, shlex.quote(os.environ[k])) for k in PASS_ENV if os.environ.get(k)]
-    one = "env -u FLEET_ROLE -u FLEET_NAME %s %s %s run" % (
-        " ".join(env), shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__)))
-    cmd = "sh -c %s" % shlex.quote("until %s; do sleep 2; done" % one)  # it ends with 0 when off; else start it again
+    bg = bg_session()
+    cmd = watcher_command()
     if mesh._run(mesh._tmux_argv("has-session", "-t", "=" + bg))[0]:
         argv = ("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=%s:" % bg, "-n", FROM, cmd)
     else:

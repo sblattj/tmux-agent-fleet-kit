@@ -764,6 +764,8 @@ What was tried on real Claude Code (2.1.337, macOS, fake logins and a fake API, 
 
 `fleet account-dialog status` shows the setting, the watcher and the failed tries. `fleet account-dialog check NAME` (or `--all`) is a dry run: what the dialog offers (`dialog stopped: ...` is a refused turn that still needs a message), whether the accounts are allowed and whether a goal would be set again. The fresh start skips the reopen spend guard, since the lane was already running. `fleet account-dialog answer NAME --mode copy|continue|fresh` does one lane once, also with the setting off (you, ROUTE or AUTH); `fleet account-dialog answer --all [--mode copy|continue|fresh]` runs over every live Claude lane, desks first (`env -u FLEET_ROLE -u FLEET_NAME fleet account-dialog answer --all --mode copy` from an account-swap tool such as `macsub`).
 
+`fleet watchers status` shows the account-dialog and desk-layout watchers: each one's pid and whether its env is clean or carries a static credential such as `CLAUDE_CODE_OAUTH_TOKEN` (the name only). A watcher keeps the env the tmux server had when it started, so after clearing a credential from the server env, `fleet watchers restart` replaces both with fresh ones (`--dry-run` first to see the plan; `account-dialog` or `desk-layout` for one). Like `fleet info-pane --restart` it respawns only the watcher's own pane or pid, never the tmux server, a desk or a lane (#923).
+
 ### Claude account rollover
 
 The Claude login is one per machine, so when the account the fleet runs on nears its limit every lane and desk is about to stop at once (#862). With two lines at the top of roles.toml the kit moves the whole fleet to the next account first, in order:
