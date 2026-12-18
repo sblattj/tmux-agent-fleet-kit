@@ -424,7 +424,8 @@ class LaneEnv(Case):
     def test_the_provider_name(self):
         def name(gen="v2", *more):
             p = subprocess.run([sys.executable, os.path.join(KIT, "lib/fleet_local_model.py"), "model", "local", "--gen", gen, *more],
-                               env=dict(os.environ, FLEET_STATE=self.dir + "/state", FLEET_CONFIG_DIR=self.dir + "/cfg"),
+                               env=dict({k: v for k, v in os.environ.items() if not k.startswith("FLEET_")},  # not run_all's roles file
+                                        FLEET_STATE=self.dir + "/state", FLEET_CONFIG_DIR=self.dir + "/cfg"),
                                stdout=subprocess.PIPE, text=True, timeout=60)
             return p.returncode, p.stdout.strip()
         self.assertEqual(name("v1"), (0, LOCAL))
