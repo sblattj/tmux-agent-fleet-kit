@@ -118,8 +118,15 @@ t "url: text line names the URL" has "$out" "page: https://example.invalid/repor
 
 # ======================================================== 4. which browser
 reset_logs
-PY=$(dirname "$(command -v python3)")
-NOPATH="$T/bin:/usr/bin:/bin:$PY"
+# The system tools without any real browser (a CI runner has chromium in /usr/bin), so only the fakes are found
+SYS=$T/sys; mkdir -p "$SYS"
+for f in /usr/bin/* /bin/*; do
+  n=${f##*/}
+  case $n in chromium*|google-chrome*|chrome|microsoft-edge*|brave*|vivaldi*) continue ;; esac
+  [ -e "$SYS/$n" ] || ln -s "$f" "$SYS/$n"
+done
+ln -sf "$(command -v python3)" "$SYS/python3"
+NOPATH="$T/bin:$SYS"
 FLEET_SHOW_BROWSER= PATH=$NOPATH "$FLEET" show "$PAGE" >/dev/null 2>"$T/err"; rc=$?
 t "none: exit 2" [ "$rc" = 2 ]
 t "none: the error names FLEET_SHOW_BROWSER" grep -q "set FLEET_SHOW_BROWSER" "$T/err"

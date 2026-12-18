@@ -18,7 +18,9 @@ import struct
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+
+from loopback_httpd import ThreadingServer  # this file's dir is on sys.path; no reverse DNS lookup at bind (#367)
 
 LOG = os.environ.get("FAKE_BROWSER_LOG", "/tmp")
 # a valid 1x1 PNG; chafa in the test is a stub, so the bytes only have to look like a PNG
@@ -160,7 +162,7 @@ class H_(BaseHTTPRequestHandler):
         self.send_error(404)
 
 
-srv = ThreadingHTTPServer(("127.0.0.1", port), H_)
+srv = ThreadingServer(("127.0.0.1", port), H_)
 real = srv.server_address[1]
 if profile:
     with open(os.path.join(profile, "DevToolsActivePort"), "w") as f:

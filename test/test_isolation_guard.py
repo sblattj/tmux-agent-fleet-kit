@@ -104,6 +104,9 @@ ALLOW = [
     {"file": "no_host_tick.py", "rule": "port-9222", "needle": PORT + "), cdp-toolkit's lease files",
      "reason": "docstring prose naming the port the shield moves a tick away from; the code sets FLEET_CDP_URL to "
                "a dead port 1"},
+    {"file": "test_show_html.sh", "rule": "port-9222", "needle": "! grep -q " + PORT + ' "$1"/argv.*',
+     "reason": "asserts the fake browser's recorded argv never names the port; a grep over files in the test's own "
+               "mktemp dir that opens no connection"},
     {"file": "test_bootstrap_tools.py", "rule": "port-9222", "needle": 'assertIn("' + PORT + '", p.stdout)',
      "reason": "the port number in what fleet-cdp-browser --check prints; --check exits before any connection or "
                "launch, and the app is an empty dir the test made"},

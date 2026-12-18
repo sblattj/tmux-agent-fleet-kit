@@ -21,6 +21,8 @@ WINDOW = 8
 # A launch of the person's own lasting browser profile, not a throwaway one: with the mock keychain the browser could
 # not read the passwords and cookies it saved under its real keychain key. {file: text the launch line must hold}
 OWN_PROFILE = {"bin/fleet-cdp-browser": "$HOME/.local/share/fleet-cdp-browser/chrome"}
+# A fake browser reads the flags its launcher passed it; it launches nothing. {file: text the reading line must hold}
+ARGV_READERS = {"test/fake_cdp_browser.py": "arg(\"--"}
 
 
 def launch_sites_missing_mock(root=ROOT):
@@ -41,6 +43,9 @@ def launch_sites_missing_mock(root=ROOT):
                 if LAUNCH_ARG.search(line):
                     own = OWN_PROFILE.get(os.path.relpath(path, root))
                     if own and own in line:
+                        continue
+                    reads = ARGV_READERS.get(os.path.relpath(path, root))
+                    if reads and reads in line:
                         continue
                     window = "\n".join(lines[max(0, i - WINDOW):i + WINDOW + 1])
                     if MOCK not in window:
