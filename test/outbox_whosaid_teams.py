@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The `teams` half of a stub whosaid (#890): `status --json` says the cache was written now, `live --chat T ... --json`
+"""The `teams` half of a stub whosaid (#890): `cache-status --json` says the cache was written now (`teams status`
+exits 2, as on whosaid 1.75.5, #904), `live --chat T ... --json`
 shows one old message of that chat, then the ones in $OUTBOX_CHAT (a JSON list) when that file is there."""
 import json
 import os
@@ -7,7 +8,7 @@ import sys
 import time
 
 args = sys.argv[1:]
-if args[:2] == ["teams", "status"]:
+if args[:2] == ["teams", "cache-status"]:
     print(json.dumps({"written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}))
 elif args[:2] == ["teams", "live"]:
     chat, path = args[args.index("--chat") + 1], os.environ.get("OUTBOX_CHAT")

@@ -10,7 +10,7 @@
     "arrived": ["whosaid", "drafts", "arrived", "--thread", "{thread}", "--since", "{since}", "--body-file", "{body_file}", "--json"],
     "delivered": ["whosaid", "drafts", "delivered", "--thread", "{thread}", "--since", "{since}", "--body-file", "{body_file}", "--wait", "60"]
   },
-  "replies": {"teams": {"command": ["whosaid", "teams", "live", "--chat", "{thread}", "--since", "{since}", "--limit", "200", "--json"], "format": "whosaid", "status": ["whosaid", "teams", "status", "--json"]}},
+  "replies": {"teams": {"command": ["whosaid", "teams", "live", "--chat", "{thread}", "--since", "{since}", "--limit", "200", "--json"], "format": "whosaid", "status": ["whosaid", "teams", "cache-status", "--json"]}},
   "send": {
     "enabled": false,
     "snapshot": true,

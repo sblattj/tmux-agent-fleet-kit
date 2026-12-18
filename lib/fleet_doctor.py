@@ -1638,7 +1638,8 @@ def check_whosaid():
 
 def check_outbox_replies():
     """Issue #890: a send stops when its chat can't be read again, so a box that sends needs replies.APP in outbox.json.
-    Missing is a finding only where that app is sent from here; with sending off it is a note."""
+    Missing is a finding only where that app is sent from here; with sending off it is a note. Issue #904: each
+    configured replies.APP status command is run once, and one that fails is a finding."""
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
     import fleet_outbox
@@ -1646,6 +1647,7 @@ def check_outbox_replies():
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             cfg = fleet_outbox.load_config()
             rows = fleet_outbox.replies.unset(cfg) if os.path.exists(cfg["path"]) else []
+            broken = fleet_outbox.replies.probe(cfg) if os.path.exists(cfg["path"]) else []
     except (Exception, SystemExit):
         return []  # an outbox.json that can't be read is the whosaid item's finding
     out = []
@@ -1658,6 +1660,17 @@ def check_outbox_replies():
         else:
             out.append(item("outbox-replies", name, cfg["path"], "optional", None,
                             "%s sending is off on this box, so nothing needs it; before turning it on, %s" % (app, fix)))
+    for app, why in broken:  # issue #904: v1.0.33 suggested `whosaid teams status`, which exits 2
+        spec = cfg["replies"][app]
+        fix = None
+        if spec["format"] == "whosaid" and app == "teams":
+            good = fleet_outbox.replies.whosaid_status(spec["status"])
+            if spec["status"] != good:
+                fix = 'set replies.teams.status in %s to this: "status": %s' % (cfg["path"], json.dumps(good))
+        out.append(item("outbox-replies", "outbox.json replies.%s.status command runs" % app, cfg["path"], "invalid", fix,
+                        "replies.%s.status (%s) was run once and %s; every %s send stops while it fails; then check it, "
+                        "it sends nothing: fleet outbox read-check --app %s --thread THREAD-ID"
+                        % (app, " ".join(spec["status"]), why, app, app)))
     return out
 
 

@@ -5,6 +5,8 @@ Everything runs through bin/fleet with scratch state, a fake chat adapter and a 
 usage: test_outbox_new_reply_stops_send.py [unittest args]
 """
 import json
+import os
+import re
 import subprocess
 import sys
 import time
@@ -16,7 +18,20 @@ sys.path.insert(0, str(HERE))
 from outbox_living_base import HOUR, LivingBase  # noqa: E402
 
 
+# whosaid 1.75.5 as the reply check runs it: `teams cache-status` says how fresh the cache is, `teams status` is no
+# command (argparse's "invalid choice", exit 2), `teams live` prints the chat.
+WHOSAID = ('echo "$2" >> "$FIXTURE/asked"\n'
+           'case "$2" in live) cat "$FIXTURE/live.json";; cache-status) cat "$FIXTURE/status.json";;\n'
+           '*) echo "teams_chat.py: error: argument cmd: invalid choice: \'$2\'" >&2; exit 2;; esac\n')
+TEAMS_HELP = HERE / "fixtures" / "whosaid" / "teams-help-1.75.5.txt"  # the `whosaid teams ...` lines of its --help
+
+
 class NewReply(LivingBase):
+    def stamp(self, ago):
+        """whosaid's Teams cache was written `ago` seconds ago."""
+        (self.root / "status.json").write_text(json.dumps(
+            {"written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ago))}))
+
     def approvals(self, mid):
         path = self.odir / "approvals.jsonl"
         return [r for r in (json.loads(x) for x in path.read_text().splitlines() if x.startswith("{")) if r["id"] == mid]
@@ -315,7 +330,7 @@ class NewReply(LivingBase):
 
     def test_whosaid_format(self):
         """whosaid answers an unknown chat with an empty list and exit 0, so that is no proof of an empty chat."""
-        fake = self.script("whosaid", 'case "$2" in live) cat "$FIXTURE/live.json";; status) cat "$FIXTURE/status.json";; esac\n')
+        fake = self.script("whosaid", WHOSAID)
         now = time.time()
         msg = {"chat_id": "t-1", "message_id": "1", "epoch_ms": int(now - 60) * 1000, "self": False, "author": "Pat",
                "text": "hi", "edited": False}
@@ -352,11 +367,11 @@ class NewReply(LivingBase):
         rows = [{"chat_id": "t-1", "message_id": str(i), "epoch_ms": int(now - 60 - i) * 1000, "self": False,
                  "author": "Pat", "text": "hi", "edited": False} for i in range(60)]
         say = lambda total: (self.root / "live.json").write_text(json.dumps({"messages": rows, "total": total}))  # noqa: E731
-        (self.root / "status.json").write_text(json.dumps(
+        (self.root / "cache-status.json").write_text(json.dumps(
             {"written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}))
         cfg = json.loads(self.config.read_text())
         cfg["replies"] = {"teams": {"command": [fake, "teams", "live", "{thread}"], "format": "whosaid",
-                                    "status": [fake, "teams", "status"]}}
+                                    "status": [fake, "teams", "cache-status"]}}
         self.config.write_text(json.dumps(cfg))
         say(60)
         self.ready("d")
@@ -364,18 +379,73 @@ class NewReply(LivingBase):
         say(61)
         self.assertIn("1 message with an old date turned up", self.send("d", rc=1))
         self.assertEqual(self.sent(), [])
-        self.assertEqual(self.lines("asked")[:2], ["status", "live"])
+        self.assertEqual(self.lines("asked")[:2], ["cache-status", "live"])
         self.approve("d")  # control: the same total goes out
         self.send("d")
         self.assertEqual(len(self.sent()), 1)
 
     # ---- fleet doctor
 
-    def doctor(self):
-        code = ("import json, sys; sys.path.insert(0, %r); import fleet_doctor as d; print(json.dumps(d.check_outbox_replies()))"
-                % str(HERE.parent / "lib"))
-        return json.loads(subprocess.run([sys.executable, "-c", code], env=self.env, check=True, timeout=60,
+    def doctor(self, platform="darwin", **env):
+        """check_outbox_replies() as fleet doctor runs it on `platform`: the Mac by default, whose line the docs carry.
+        WHOSAID_TEAMS_CACHE comes only from `env`, never from the box running the test."""
+        code = ("import json, sys; sys.path.insert(0, %r); import fleet_outbox_replies as r; r.PLATFORM = %r; "
+                "import fleet_doctor as d; print(json.dumps(d.check_outbox_replies()))" % (str(HERE.parent / "lib"), platform))
+        run = {k: v for k, v in self.env.items() if k != "WHOSAID_TEAMS_CACHE"}
+        return json.loads(subprocess.run([sys.executable, "-c", code], env=dict(run, **env), check=True, timeout=60,
                                          stdout=subprocess.PIPE, encoding="utf-8").stdout)
+
+    def suggested_line(self, platform, **env):
+        """The replies.teams block doctor prints for a whosaid sender with no replies.teams yet."""
+        cfg = json.loads(self.config.read_text())
+        cfg["replies"].pop("teams", None)
+        cfg["send"]["command"] = ["whosaid", "drafts", "send", "{id}", "--approval-file", "{approval_file}"]
+        self.config.write_text(json.dumps(cfg))
+        (found,) = [x for x in self.doctor(platform, **env) if "teams" in x["name"]]
+        return json.loads("{%s}" % found["fix"][found["fix"].index('"replies": '):])["replies"]["teams"]
+
+    def test_doctor_line_on_linux_pins_the_web_teams_cache(self):
+        """Off a Mac whosaid's default cache is the Teams desktop app's, which isn't there; Teams web keeps the same store
+        in a Chrome profile's IndexedDB. The outbox runs the argv with no shell, so the line pins it through `env`."""
+        home = self.root / "home"
+        chrome = home / ".config" / "google-chrome" / "Default" / "IndexedDB"
+        chromium = home / ".config" / "chromium" / "Default" / "IndexedDB"
+        pin = lambda d: ["env", "WHOSAID_TEAMS_CACHE=%s" % d, "whosaid", "teams"]  # noqa: E731
+        block = self.suggested_line("linux", HOME=str(home))  # no profile yet: stock Chrome, for the human to correct
+        self.assertEqual(block["command"][:5], pin(chrome) + ["live"])
+        self.assertEqual(block["status"], pin(chrome) + ["cache-status", "--json"])
+        chrome.mkdir(parents=True)
+        (chromium / "https_teams.microsoft.com_0.indexeddb.leveldb").mkdir(parents=True)
+        block = self.suggested_line("linux", HOME=str(home))  # the profile holding a Teams store beats one without
+        self.assertEqual((block["command"][:4], block["status"][:4]), (pin(chromium), pin(chromium)))
+        block = self.suggested_line("linux", HOME=str(home), WHOSAID_TEAMS_CACHE="/srv/teams/IndexedDB")
+        self.assertEqual((block["command"][:4], block["status"][:4]), (pin("/srv/teams/IndexedDB"),) * 2)  # set: it wins
+        block = self.suggested_line("darwin", HOME=str(home))  # control: on a Mac whosaid's own default is right
+        self.assertEqual(block["command"][:3], ["whosaid", "teams", "live"])
+        self.assertEqual(block["status"], ["whosaid", "teams", "cache-status", "--json"])
+
+    def test_doctor_fix_keeps_the_env_prefix(self):
+        """A Linux line with the old status verb: doctor's fix keeps its `env WHOSAID_TEAMS_CACHE=...` in front, and the
+        probe reaches whosaid with that cache set (#904 on Linux)."""
+        fake = self.script("whosaid", 'echo "$WHOSAID_TEAMS_CACHE" >> "$FIXTURE/cache"\n' + WHOSAID)
+        self.stamp(5)
+        cfg = json.loads(self.config.read_text())
+        cfg["send"]["command"] = [fake, "drafts", "send", "{id}", "--approval-file", "{approval_file}"]
+        pre = ["env", "WHOSAID_TEAMS_CACHE=/srv/teams/IndexedDB"]
+        live = pre + [fake, "teams", "live", "--chat", "{thread}", "--since", "{since}", "--limit", "200", "--json"]
+        put = lambda status: self.config.write_text(json.dumps(dict(cfg, replies=dict(  # noqa: E731
+            cfg["replies"], teams={"command": live, "format": "whosaid", "status": pre + [fake, "teams"] + status}))))
+        put(["status", "--json"])
+        (found,) = self.doctor("linux")
+        self.assertIn('"status": %s' % json.dumps(pre + [fake, "teams", "cache-status", "--json"]), found["fix"])
+        put(["cache-status", "--json"])  # control: the line it names is clean
+        self.assertEqual(self.doctor("linux"), [])
+        self.assertEqual(self.lines("cache"), ["/srv/teams/IndexedDB"] * 2)
+        (self.root / "live.json").write_text(json.dumps({"total": 1, "messages": [{  # the chat read runs through env too
+            "chat_id": "t-1", "message_id": "1", "epoch_ms": int(time.time() - 60) * 1000, "self": False, "text": "hi"}]}))
+        self.assertIn("OK the teams chat can be read: 1 message", self.fleet("read-check", "--thread", "t-1"))
+        self.assertEqual(self.lines("asked")[-2:], ["cache-status", "live"])
+        self.assertEqual(self.lines("cache"), ["/srv/teams/IndexedDB"] * 4)
 
     def test_doctor_names_the_line_to_add(self):
         self.assertEqual(self.doctor(), [])  # control: both readers are there
@@ -391,6 +461,9 @@ class NewReply(LivingBase):
         for name in ("CHANGELOG.md", "docs/outbox.example.json", "docs/outbox.whosaid-ledger.example.json"):
             self.assertIn(line, (HERE.parent / name).read_text(encoding="utf-8"), name)  # one line, the same everywhere
         self.config.write_text(json.dumps(dict(cfg, **json.loads("{%s}" % line))))
+        self.script("whosaid", WHOSAID)  # doctor runs the line's status command once (#904)
+        self.stamp(5)
+        self.env["PATH"] = "%s%s%s" % (self.root, os.pathsep, self.env.get("PATH", ""))
         self.assertEqual([x for x in self.doctor() if "teams" in x["name"]], [])  # the line it prints is the fix
 
     def test_doctor_only_notes_it_where_sending_is_off(self):
@@ -403,6 +476,62 @@ class NewReply(LivingBase):
             self.assertEqual({(x["verdict"], x["finding"], x["fix"]) for x in rows}, {("optional", False, None)}, rows)
         self.config.unlink()
         self.assertEqual(self.doctor(), [])
+
+
+    def test_doctor_asks_nothing_without_a_teams_sender(self):
+        """send.apps [] (only the kit's own Messages sender) sends no Teams, so doctor asks for no replies.teams (#904)."""
+        cfg = json.loads(self.config.read_text())
+        cfg["replies"] = {}
+        cfg["send"] = dict(cfg["send"], command=["whosaid", "drafts", "send", "{id}", "--approval-file", "{approval_file}"],
+                           builtin=["messages"])
+        self.config.write_text(json.dumps(dict(cfg, send=dict(cfg["send"], apps=[]))))
+        self.assertEqual(self.doctor(), [])
+        self.config.write_text(json.dumps(dict(cfg, send=dict(cfg["send"], apps=["teams"]))))  # control: a Teams sender
+        self.assertEqual([(x["name"], x["verdict"]) for x in self.doctor()],
+                         [("outbox.json reads teams chats before a send", "missing")])
+
+    def test_doctor_runs_the_status_command_once(self):
+        """A replies status command that fails (the v1.0.33 line on whosaid 1.75.5 exits 2) is a doctor finding that
+        names the exit and the line to use; doctor runs it once and never reads a chat (#904)."""
+        fake = self.script("whosaid", WHOSAID)
+        self.stamp(5)
+        cfg = json.loads(self.config.read_text())
+        cfg["send"]["command"] = [fake, "drafts", "send", "{id}", "--approval-file", "{approval_file}"]
+        live = [fake, "teams", "live", "--chat", "{thread}", "--since", "{since}", "--limit", "200", "--json"]
+        put = lambda status: self.config.write_text(json.dumps(dict(cfg, replies=dict(  # noqa: E731
+            cfg["replies"], teams={"command": live, "format": "whosaid", "status": [fake, "teams"] + status}))))
+        put(["status", "--json"])
+        (found,) = self.doctor()
+        self.assertEqual((found["kind"], found["verdict"], found["finding"]), ("outbox-replies", "invalid", True), found)
+        self.assertIn("replies.teams.status", found["name"])
+        self.assertIn("exit 2", found["detail"])
+        self.assertIn('"status": ["%s", "teams", "cache-status", "--json"]' % fake, found["fix"])
+        self.assertEqual(self.lines("asked"), ["status"])
+        put(["cache-status", "--json"])  # control: the line it names
+        self.assertEqual(self.doctor(), [])
+        self.assertEqual(self.lines("asked"), ["status", "cache-status"])
+        (self.root / "status.json").write_text("{}")
+        (found,) = self.doctor()
+        self.assertIn("written_at", found["detail"])
+
+    # ---- the suggested line against the real whosaid
+
+    def test_suggested_line_runs_on_whosaid_1_75_5(self):
+        """Both commands of the suggested replies.teams line are whosaid 1.75.5 commands, with flags they take (#904).
+        The fixture is the top-level --help: `whosaid teams cache-status --help` prints `usage: whosaid teams status`, so
+        a subcommand's own usage line would bless the wrong name."""
+        usage = {line.split()[2]: line for line in TEAMS_HELP.read_text(encoding="utf-8").splitlines() if line.strip()}
+        self.assertIn("live", usage)
+        self.assertNotIn("status", usage)  # control: the name v1.0.33 used is not there
+        sys.path.insert(0, str(HERE.parent / "lib"))
+        import fleet_outbox_replies as replies
+        block = replies.suggested({"send": {"command": ["/opt/w/whosaid", "drafts", "send", "{id}"]}})
+        for key in ("command", "status"):
+            argv = block[key][2:] if block[key][0] == "env" else block[key]  # off a Mac the line pins the cache first
+            self.assertEqual(argv[:2], ["/opt/w/whosaid", "teams"], key)
+            self.assertIn(argv[2], usage, "replies.teams.%s: whosaid 1.75.5 has no `teams %s`" % (key, argv[2]))
+            for flag in (x for x in argv[3:] if x.startswith("--")):
+                self.assertRegex(usage[argv[2]], r"\[%s[\] ]" % re.escape(flag), "%s %s" % (key, flag))
 
 
 if __name__ == "__main__":

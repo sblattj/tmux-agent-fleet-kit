@@ -14,13 +14,18 @@ What such a command prints ({thread} and {since} are filled in): one JSON object
   {"chat": "<the thread id>", "as_of": "<UTC time up to which it is complete>", "messages": [{"id", "at", "own", ...}]}
 with the chat's newest messages since {since}, at least the newest 50 when there are more. Every other field of a message
 counts as its content: when one changes, the message was edited. "format": "whosaid" reads `whosaid teams live --json`
-and takes as_of from `status`, `whosaid teams status --json`.
+and takes as_of from `status`, `whosaid teams cache-status --json` (its written_at; whosaid has no `teams status`, #904).
+`fleet doctor` runs each configured status command once (probe) and names one that fails. Off macOS whosaid's default
+cache (the Teams desktop app's) isn't there, so the suggested line starts both argv lists with
+`env WHOSAID_TEAMS_CACHE=<Chrome profile>/Default/IndexedDB`, the profile whose IndexedDB holds Teams web's store (#905).
 
 Times carry their zone (Z or an offset); one without is refused. Only ids, times and hashes are kept. No text reaches the ledger, the approvals, a log or a message to DECIDE."""
 import calendar
 import hashlib
 import json
+import os
 import re
+import sys
 import time
 
 import fleet_jira_send as jira
@@ -75,13 +80,43 @@ def read_config(cfg, path):
     return {"replies": out}
 
 
+PLATFORM = sys.platform  # a module name so a test can ask for another box's line
+# Off a Mac, Teams web keeps the store whosaid reads in a Chrome profile's IndexedDB; the first profile holding it wins.
+WEB_PROFILES = ("~/.config/google-chrome/Default/IndexedDB", "~/.config/chromium/Default/IndexedDB")
+TEAMS_STORES = ("https_teams.cloud.microsoft_0.indexeddb.leveldb", "https_teams.microsoft.com_0.indexeddb.leveldb")
+
+
+def teams_cache():
+    """The WHOSAID_TEAMS_CACHE a suggested line pins: the one set here, else none on macOS (whosaid's default, the
+    desktop app's cache, is right there), else the Chrome profile holding a Teams store, else stock Chrome's to correct."""
+    if os.environ.get("WHOSAID_TEAMS_CACHE"):
+        return os.environ["WHOSAID_TEAMS_CACHE"]
+    if PLATFORM == "darwin":
+        return None
+    found = [os.path.expanduser(d) for d in WEB_PROFILES]
+    return next((d for d in found for s in TEAMS_STORES if os.path.isdir(os.path.join(d, s))), found[0])
+
+
 def suggested(cfg):
-    """The replies.teams block for a box whose outbox.json runs whosaid, with the same whosaid; None for another sender."""
+    """The replies.teams block for a box whose outbox.json runs whosaid, with the same whosaid; None for another sender.
+    The outbox runs an argv with no shell, so a cache off whosaid's default goes in front through `env`."""
     argv = [x for key in ("send", "adapter") for x in _words(cfg.get(key))]
     prog = next((x for x in argv if x.rsplit("/", 1)[-1] == "whosaid"), None)
-    return prog and {
-        "command": [prog, "teams", "live", "--chat", "{thread}", "--since", "{since}", "--limit", "200", "--json"],
-        "format": "whosaid", "status": [prog, "teams", "status", "--json"]}
+    if not prog:
+        return None
+    cache = teams_cache()
+    pre = ["env", "WHOSAID_TEAMS_CACHE=" + cache] if cache else []
+    return {"command": pre + [prog, "teams", "live", "--chat", "{thread}", "--since", "{since}", "--limit", "200", "--json"],
+            "format": "whosaid", "status": whosaid_status(pre + [prog])}
+
+
+def whosaid_status(argv):
+    """How fresh whosaid's copy of Teams is: `teams cache-status` (v1.0.33 suggested `teams status`, no whosaid command).
+    `argv` runs whosaid, with anything in front of it (`env WHOSAID_TEAMS_CACHE=...`) kept."""
+    at = 0
+    if argv and argv[0] == "env":  # env, then its NAME=value words, then the program
+        at = next((i for i, x in enumerate(argv[1:], 1) if "=" not in x), len(argv) - 1)
+    return list(argv[:at + 1]) + ["teams", "cache-status", "--json"]
 
 
 def _words(value):
@@ -122,6 +157,23 @@ def source(cfg, app):
             return ("jira", "") if sender == "rest" else (
                 None, "jira.sender %s gives the kit no way to read the issue's comments" % sender)
     return "missing", "outbox.json has no replies.%s command that reads the chat; %s" % (app, fix(cfg, app))
+
+
+def probe(cfg):
+    """[(app, what went wrong)] for every replies.APP status command that fails when run once: an exit, no JSON, or no
+    written_at that names its zone. Only the status command runs, so no chat is read (#904)."""
+    out = []
+    for app, spec in sorted(cfg["replies"].items()):
+        if not spec.get("status"):
+            continue
+        try:
+            got = run(spec["status"], None)
+        except Unread as e:
+            out.append((app, str(e).replace("the read ", "it ", 1)))
+            continue
+        if not (isinstance(got, dict) and when(got.get("written_at"))):
+            out.append((app, "it printed no written_at time with its zone"))
+    return out
 
 
 # ---- one read ------------------------------------------------------------------------------------------------
