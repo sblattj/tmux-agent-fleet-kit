@@ -31,7 +31,7 @@ LIB = os.path.join(ROOT, "lib")
 FLEET = os.path.join(ROOT, "bin", "fleet")
 HELPER = os.path.join(LIB, "fleet_tmux_rgb.py")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 REAL_TMUX = shutil.which("tmux") or "tmux"
 ENTRY = "xterm-256color:RGB"
@@ -61,6 +61,9 @@ def wait_for(cond, secs=10.0):
 
 class Base(unittest.TestCase):
     def setUp(self):
+        # #913: what an earlier run killed with KILL left behind (its scratch dir and its /tmp TMUX_TMPDIR)
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "tafk-rgb-*"), "tafk-rgb")
+        reap_dead_owners("/tmp/rgb-*", "tafk-rgb")  # #913
         self.tmp = tempfile.mkdtemp(prefix="tafk-rgb-")
         self.sock = "tafk-rgb-%d" % os.getpid()
         self.config = os.path.join(self.tmp, "config")
@@ -73,6 +76,8 @@ class Base(unittest.TestCase):
                    FLEET_STATE=os.path.join(self.tmp, "state"),
                    FLEET_TMUX_SESSION="rgbfleet", PYTHONDONTWRITEBYTECODE="1")
         self.env = env
+        guard_own_tmux(self.sock, self.tmuxdir, [self.tmp, self.tmuxdir])  # #913: TERM, HUP, INT or exit
+        guard_own_tmux("default", self.tmuxdir)  # #913: the shared-server case
         self.servers = []
         self.clients = []
 

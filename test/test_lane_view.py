@@ -13,9 +13,9 @@ import unittest
 from uuid import uuid4
 
 if __package__:
-    from .own_tmux import kill_own_tmux
+    from .own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners
 else:
-    from own_tmux import kill_own_tmux
+    from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners
 
 
 FLEET = Path(__file__).resolve().parents[1] / "bin/fleet"
@@ -23,11 +23,13 @@ FLEET = Path(__file__).resolve().parents[1] / "bin/fleet"
 
 class LaneViewTest(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "laneview.*"))  # #913
+        temp = tempfile.TemporaryDirectory(prefix="laneview.")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.socket = "lane-view-" + uuid4().hex
         self.env = dict(os.environ, FLEET_STATE=str(self.root), FLEET_TMUX_SOCKET=self.socket)
+        guard_own_tmux(self.socket, None, [str(self.root)])  # #913
         for key in ("TMUX", "TMUX_PANE", "FLEET_LIFECYCLE_LOCK", "COLUMNS"):
             self.env.pop(key, None)
         self.addCleanup(kill_own_tmux, self.socket)

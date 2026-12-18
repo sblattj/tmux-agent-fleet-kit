@@ -16,7 +16,7 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from loopback_httpd import ThreadingServer
-from own_tmux import kill_own_tmux
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners
 
 FLEET = HERE.parent / "bin/fleet"
 CLIS = ("claude", "codex", "kiro", "opencode", "agy")
@@ -94,6 +94,7 @@ def gateway(tool_names, *, sse=False, fault=None):
 
 class LaunchBrowserTests(unittest.TestCase):
     def setUp(self):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "fb*"))  # #913
         tmp = tempfile.TemporaryDirectory(prefix="fb")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -122,6 +123,7 @@ class LaunchBrowserTests(unittest.TestCase):
             "FLEET_OC_COMPACT_PLUGIN_DIR": str(HERE / "stubs" / "opencode-compact-plugin"),
         }
         self.tmux = ["tmux", "-L", self.env["FLEET_TMUX_SOCKET"]]
+        guard_own_tmux(self.env["FLEET_TMUX_SOCKET"], self.env["TMUX_TMPDIR"], [str(self.root)])  # #913
         for cli in CLIS:
             self.env[f"FLEET_{cli.upper()}_BIN"] = str(HERE / "stubs" / cli)
 

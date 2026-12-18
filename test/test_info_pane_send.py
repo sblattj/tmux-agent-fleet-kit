@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from lane_env import without_lane  # noqa: E402
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 FLEET = os.environ.get("INFO_PANE_SEND_TEST_FLEET") or os.path.join(ROOT, "bin", "fleet")
 SESSION = "ipsend"
@@ -54,8 +54,10 @@ class InfoPaneSend(unittest.TestCase):
         if not shutil.which("tmux"):
             raise unittest.SkipTest("no tmux")
         # under /tmp: a socket path over 104 bytes fails on macOS, and run_all's TMPDIR there is long
+        reap_dead_owners("/tmp/ips.*", "ipsend")  # #913: what an earlier run killed with KILL left behind
         cls.T = T = os.path.realpath(tempfile.mkdtemp(prefix="ips.", dir="/tmp"))
         cls.sock = "ipsend-%d" % os.getpid()
+        guard_own_tmux(cls.sock, T + "/tmx", [T])  # #913: TERM, HUP, INT or an exit past the cleanups stops both
         env = without_lane(os.environ, "FLEET_OUTBOX_CONFIG", "FLEET_ROLES_FILE", "CODEX_THREAD_ID",  # #720: one list
                            "CODEX_SESSION_ID", "FLEET_BIN", "NO_COLOR")
         env.update(FLEET_STATE=T + "/state", FLEET_CONFIG_DIR=T + "/config", HOME=T + "/home",

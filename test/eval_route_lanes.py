@@ -55,7 +55,7 @@ import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 FIXTURES = os.path.join(HERE, "fixtures", "route_eval")
 
 # ---------------------------------------------------------------- scenario loading
@@ -530,6 +530,7 @@ def run_once(sc, root, model, timeout_s, max_turns, out_dir, rep, keep_sessions)
     tmp = tempfile.mkdtemp(prefix="route-eval-%s." % stamp, dir=os.environ.get("EVAL_ROUTE_TMP") or "/tmp")
     tmp = os.path.realpath(tmp)
     sock = "route-eval-%s-%d" % (stamp, os.getpid())
+    guard_own_tmux(sock, None, [tmp])  # #913: TERM, HUP, INT or an exit past the finally stops the server, removes tmp
     res = {"scenario": sc["id"], "repeat": rep, "tmp": tmp, "model": model}
     t0 = time.time()
     try:
@@ -683,6 +684,9 @@ def main(argv=None):
                           stderr=subprocess.DEVNULL, universal_newlines=True).stdout.strip() or "?"
     print("route eval: root=%s (%s) model=%s repeat=%d timeout=%ds out=%s" % (root, head, a.model, a.repeat, a.timeout, out))
     sys.stdout.flush()
+    # #913: left by a KILLed run; the glob skips the out dir (route-eval-<date>)
+    reap_dead_owners(os.path.join(os.environ.get("EVAL_ROUTE_TMP") or "/tmp", "route-eval-*-r*.*"), None)
+    guard_own_tmux(None)  # #913: install the TERM/HUP/INT handlers here, in the main thread; run_once guards in threads
     jobs = [(sc, r) for sc in scs for r in range(1, a.repeat + 1)]
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:

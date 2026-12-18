@@ -36,6 +36,8 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
+# #913: a TERM, HUP or INT ends the run through cleanup, with the signal's exit status
+trap 'exit 143' TERM; trap 'exit 129' HUP; trap 'exit 130' INT
 
 FAILS=0
 t() { local label=$1; shift

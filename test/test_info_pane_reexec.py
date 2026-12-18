@@ -41,7 +41,7 @@ from unittest import mock
 KIT = Path(os.environ.get("INFO_PANE_TEST_KIT") or Path(__file__).resolve().parent.parent).resolve()
 sys.path.insert(0, str(KIT / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 try:
     import fleet_info_pane_reexec as reexec  # noqa: E402
 except ImportError:
@@ -509,10 +509,13 @@ class RealTmux(unittest.TestCase):
     burn_command() as one argument, tagged @fleet-desk-burn-pane) is respawned, then left to restart itself."""
 
     def setUp(self):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "reexec-tmux.*"), "reexec")  # #913: after a KILL
+        reap_dead_owners("/tmp/rxt.*")  # #913: the socket dir of a run killed with KILL
         self.tmp = Path(tempfile.mkdtemp(prefix="reexec-tmux."))
         self.sock = "reexec-%d" % os.getpid()
         # under /tmp: a socket path over 104 bytes fails on macOS, and run_all's TMPDIR there is long
         tdir = tempfile.mkdtemp(prefix="rxt.", dir="/tmp")
+        guard_own_tmux(self.sock, tdir, [tdir, str(self.tmp)])  # #913: TERM, HUP, INT or an exit stops both
         self.addCleanup(shutil.rmtree, tdir, True)
         self.env = decoy_env(self.tmp, {"TMUX_TMPDIR": tdir, "FLEET_TMUX_SOCKET": self.sock,
                                         "FLEET_TMUX_SESSION": "fleet"})

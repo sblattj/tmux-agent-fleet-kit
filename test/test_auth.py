@@ -19,7 +19,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FA = os.path.join(ROOT, "bin", "fleet-auth")
@@ -698,10 +698,12 @@ class TestHumanStarted(AuthCase):
     SECS = 4
 
     def setUp(self):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "authtest.*"), "bg287")  # #913
         super().setUp()
         # a short name: under run_all TMUX_TMPDIR is a private /tmp dir (#673), and a socket path past 103 bytes
         # fails on macOS, as the full test id did
         self.sock = "bg287-%d-%08x" % (os.getpid(), zlib.crc32(self.id().encode()))
+        guard_own_tmux(self.sock, None, [self.st])  # #913
         self.done = os.path.join(self.st, "done")
         self.client = None
         self.addCleanup(self.shutdown)

@@ -23,7 +23,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from outbox_living_base import FLEET, HERE, LivingBase  # noqa: E402
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 MESH = str(HERE.parent / "lib" / "fleet_mesh.py")
 ADOPT = "fleet desks adopt DECIDE"
@@ -77,11 +77,13 @@ def wait_for(path, secs=60):
 
 class UnregisteredDesk(LivingBase):
     def setUp(self):
+        reap_dead_owners("/tmp/urd.*")  # #913
         super().setUp()
         self.sock = self.env["FLEET_TMUX_SOCKET"]
         # under /tmp: a socket path over 104 bytes fails on macOS, and the base's TMUX_TMPDIR sits in a long TMPDIR
         self.env["TMUX_TMPDIR"] = tempfile.mkdtemp(prefix="urd.", dir="/tmp")
         self.addCleanup(shutil.rmtree, self.env["TMUX_TMPDIR"], True)
+        guard_own_tmux(self.sock, self.env["TMUX_TMPDIR"], [self.env["TMUX_TMPDIR"]])  # #913
         self.addCleanup(self.kill_tmux)
         (self.root / "bin").mkdir()
         os.symlink(stub_python(), self.root / "bin" / "claude")

@@ -28,7 +28,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from no_host_tick import no_host_tick  # noqa: E402
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 
 MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
 GUARD = os.path.join(ROOT, "lib", "fleet_role_guard.py")
@@ -129,9 +129,11 @@ finally:
 
 class Live(unittest.TestCase):
     def setUp(self):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "apd.*"), "apd")  # #913
         self.t = tempfile.mkdtemp(prefix="apd.")
         self.addCleanup(shutil.rmtree, self.t, True)
         self.sock = "apd-%d" % os.getpid()
+        guard_own_tmux(self.sock, None, [self.t])  # #913
         self.addCleanup(kill_own_tmux, self.sock)
         self.state = os.path.join(self.t, "state")
         os.makedirs(self.state)

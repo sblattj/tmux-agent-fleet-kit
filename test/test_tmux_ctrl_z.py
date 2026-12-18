@@ -23,7 +23,7 @@ LIB = os.path.join(ROOT, "lib")
 FLEET = os.path.join(ROOT, "bin", "fleet")
 HELPER = os.path.join(LIB, "fleet_tmux_ctrl_z.py")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from own_tmux import kill_own_tmux  # noqa: E402
+from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib"))
 from fleet_tmux_keys import table_key  # noqa: E402
 
@@ -54,6 +54,8 @@ def wait_for(cond, secs=10.0):
 
 class Base(unittest.TestCase):
     def setUp(self):
+        reap_dead_owners(os.path.join(tempfile.gettempdir(), "tafk-cz-*"), "tafk-cz")  # #913
+        reap_dead_owners("/tmp/cz-*", "tafk-cz")  # #913
         self.tmp = tempfile.mkdtemp(prefix="tafk-cz-")
         self.sock = "tafk-cz-%d" % os.getpid()
         self.config = os.path.join(self.tmp, "config")
@@ -68,6 +70,7 @@ class Base(unittest.TestCase):
                    FLEET_TMUX_SESSION="czfleet", PYTHONDONTWRITEBYTECODE="1")
         self.env = env
         self.servers = []
+        guard_own_tmux(self.sock, self.tmuxdir, [self.tmp, self.tmuxdir])  # #913: TERM, HUP, INT or exit stops it
 
     def tearDown(self):
         # kill_own_tmux (#305) kills by -L name under os.environ's TMUX_TMPDIR, so point it at this test's own dir;
@@ -92,6 +95,8 @@ class Base(unittest.TestCase):
 
     def start(self, sock="", session="czfleet", cmd="cat"):
         sock = self.sock if sock == "" else sock
+        if sock != self.sock:  # the outer pane's server or the default one: self.sock is guarded in setUp
+            guard_own_tmux(sock or "default", self.tmuxdir)  # #913
         self.tm("new-session", "-d", "-s", session, "-x", "80", "-y", "20", cmd, sock=sock)
         if sock not in self.servers:
             self.servers.append(sock)
