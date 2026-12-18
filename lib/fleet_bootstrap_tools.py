@@ -84,7 +84,7 @@ BROWSERS = {
 }
 # On Linux (WSL 2) the browser runs on the Windows side and cdp-toolkit's WSL launcher starts it by its lowercase
 # choice name (`cdp browser-launch --browser <choice>`), so CDP_BROWSER_APP holds the choice, not an app name.
-WSL_BROWSERS = ("edge", "chrome", "vivaldi", "helium", "arc")
+WSL_BROWSERS = ("edge", "chrome", "vivaldi", "brave", "helium", "arc")
 TIMEOUT = 20
 
 
@@ -657,7 +657,7 @@ def current_choice(rc):
     return m.group(1) if m else None
 
 
-def ask_browser(found):
+def ask_browser(found, label=None):
     try:
         fd, rd = open(TTY, "a"), open(TTY, "r")
     except OSError:
@@ -665,7 +665,7 @@ def ask_browser(found):
     with fd, rd:
         fd.write("    CDP browser for the kit's browser work (the browser the fleet drives over its debug port):\n")
         for i, c in enumerate(found, 1):
-            fd.write("      %d) %s (%s)\n" % (i, c, BROWSERS[c]))
+            fd.write("      %d) %s (%s)\n" % (i, c, label or BROWSERS[c]))
         fd.write("    pick a number, or Enter to skip: ")
         fd.flush()
         ans = rd.readline().strip()
@@ -674,14 +674,44 @@ def ask_browser(found):
     return None
 
 
-def browser_linux(choice, dry):
+def wsl_browsers_found():
+    """The Windows browsers cdp-toolkit (3.17.0+) finds from inside WSL, in WSL_BROWSERS order (edge first); [] off
+    WSL, when cdp-toolkit is not installed yet, or on any error. FLEET_CDP_BROWSER_LIST names another command (tests)."""
+    argv = [os.environ["FLEET_CDP_BROWSER_LIST"]] if os.environ.get("FLEET_CDP_BROWSER_LIST") else None
+    try:
+        if not argv:
+            helper = os.path.join(ROOT, "bin", "fleet-cdp-toolkit")
+            if subprocess.run([helper, "path"], capture_output=True, text=True, timeout=TIMEOUT).returncode != 0:
+                return []
+            argv = [helper, "cli"]
+        doc = json.loads(subprocess.run(argv + ["browser-list", "--json"], capture_output=True, text=True,
+                                        timeout=TIMEOUT).stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return []
+    if not isinstance(doc, dict) or not doc.get("wsl"):
+        return []
+    have = {b.get("choice") for b in doc.get("browsers") or [] if isinstance(b, dict) and b.get("found")}
+    return [c for c in WSL_BROWSERS if c in have]
+
+
+def browser_linux(choice, yes, dry):
     """WSL 2: the browser is a Windows app that cdp-toolkit's WSL mode starts and reaches (it finds the Windows host
     itself, so no CDP_BASE is pinned here). Only CDP_BROWSER_APP=<choice> goes in the rc; no /Applications picker
-    and no fleet-cdp-browser link (it starts macOS apps)."""
+    and no fleet-cdp-browser link (it starts macOS apps). With no choice yet, `cdp browser-list --json` says which
+    Windows browsers are there: a terminal gets a picker, --yes takes edge when it is found."""
     rc = rc_path()
     have = current_choice(rc)
     if os.environ.get("CDP_BASE"):
         out("ok: CDP browser at CDP_BASE=%s" % os.environ["CDP_BASE"])
+    found = []
+    if not choice and not have:
+        found = wsl_browsers_found()
+        if found:
+            out("Windows browsers found: %s" % ", ".join(found))
+            if not yes:
+                choice = ask_browser(found, "Windows")
+            elif "edge" in found:
+                choice = "edge"
     if choice:
         if have == choice:
             out("ok: CDP_BROWSER_APP=%s (in %s)" % (choice, rc))
@@ -694,13 +724,13 @@ def browser_linux(choice, dry):
         out("ok: CDP_BROWSER_APP=%s (in %s)" % (have, rc))
     else:
         out("warn: CDP browser not chosen; rerun with --browser <%s> (edge is on every Windows PC) to set "
-            "CDP_BROWSER_APP, the Windows browser cdp-toolkit starts" % "|".join(WSL_BROWSERS))
+            "CDP_BROWSER_APP, the Windows browser cdp-toolkit starts" % "|".join(found or WSL_BROWSERS))
     return have
 
 
 def browser(choice, yes, dry):
     if OS != "darwin":
-        return browser_linux(choice, dry)
+        return browser_linux(choice, yes, dry)
     rc = rc_path()
     have = current_choice(rc)
     found = installed_browsers()

@@ -722,8 +722,57 @@ class Linux(unittest.TestCase):
         self.assertEqual(rc, 0, out + err)
         self.assertIn("warn: CDP browser not chosen; rerun with --browser <edge|", out)
         self.assertFalse(os.path.exists(self.b.rc))
-        rc, out, err = self.run_linux("--yes", "--browser", "brave")
+        rc, out, err = self.run_linux("--yes", "--browser", "safari")
         self.assertEqual(rc, 2, out + err)
+        rc, out, err = self.run_linux("--yes", "--no-mcp", "--browser", "brave")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn('export CDP_BROWSER_APP="brave"', open(self.b.rc).read())
+
+    def browser_list(self, found, wsl=True):
+        """A stub for `cdp browser-list --json` (cdp-toolkit 3.17.0): FLEET_CDP_BROWSER_LIST names it."""
+        path = os.path.join(self.b.t, "browser-list")
+        doc = {"wsl": wsl, "networking": "mirrored" if wsl else None,
+               "browsers": [{"choice": c, "found": c in found, "binary": "/mnt/c/x/%s.exe" % c if c in found else None}
+                            for c in ("arc", "brave", "chrome", "edge", "firefox", "vivaldi", "helium")]}
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\necho \"browser-list $*\" >> %s/browser-list.log\ncat <<'J'\n%s\nJ\n"
+                    % (self.b.t, json.dumps(doc)))
+        os.chmod(path, 0o755)
+        return {"FLEET_CDP_BROWSER_LIST": path}
+
+    def test_yes_picks_edge_when_cdp_finds_it(self):
+        rc, out, err = self.run_linux("--yes", "--no-mcp", env=self.browser_list(["chrome", "edge"]))
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("Windows browsers found: edge, chrome", out)
+        self.assertIn('export CDP_BROWSER_APP="edge"', open(self.b.rc).read())
+        self.assertIn("browser-list --json", open(os.path.join(self.b.t, "browser-list.log")).read())
+
+    def test_yes_without_edge_picks_nothing_and_lists_what_it_found(self):
+        rc, out, err = self.run_linux("--yes", "--no-mcp", env=self.browser_list(["vivaldi"]))
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("Windows browsers found: vivaldi", out)
+        self.assertIn("warn: CDP browser not chosen; rerun with --browser <vivaldi>", out)
+        self.assertFalse(os.path.exists(self.b.rc))
+
+    def test_list_outside_wsl_or_firefox_only_is_ignored(self):
+        rc, out, err = self.run_linux("--yes", "--no-mcp", env=self.browser_list(["edge"], wsl=False))
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("Windows browsers found", out)
+        self.assertFalse(os.path.exists(self.b.rc))
+        rc, out, err = self.run_linux("--yes", "--no-mcp", env=self.browser_list(["firefox"]))
+        self.assertNotIn("firefox", out.split("Windows browsers found:")[-1].splitlines()[0] if "found:" in out else "")
+        self.assertFalse(os.path.exists(self.b.rc))
+
+    def test_an_explicit_choice_skips_the_list_and_dry_run_writes_nothing(self):
+        env = self.browser_list(["edge"])
+        rc, out, err = self.run_linux("--yes", "--no-mcp", "--browser", "chrome", env=env)
+        self.assertEqual(rc, 0, out + err)
+        self.assertFalse(os.path.exists(os.path.join(self.b.t, "browser-list.log")))
+        os.remove(self.b.rc)
+        rc, out, err = self.run_linux("--yes", "--no-mcp", "--dry-run", env=env)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("[dry-run] would set CDP_BROWSER_APP=edge", out)
+        self.assertFalse(os.path.exists(self.b.rc))
 
     def test_injector_note_names_no_keychain(self):
         rc, out, err = self.run_linux("--yes", "--no-mcp", env={"CDP_BASE": "http://127.0.0.1:9222"})
