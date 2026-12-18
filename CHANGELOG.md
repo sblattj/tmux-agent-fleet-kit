@@ -14,6 +14,8 @@
 
 - The tools step installs the agent-chandlery skills at v0.1.0, pinned by tag and commit in deps/tools/agent-chandlery.json (refs #872).
 
+- On Linux and WSL, bootstrap.sh builds the Fleet UI page after the tools step (`fleet ui build --client`, refs #922), so the hub serves `/app/`; it skips the step while `fleet ui build` has no `--client`.
+
 ### Fixed
 
 - A bootstrap rerun no longer rewrites `~/.local/state/fleet/bootstrap-root.sh` when only its `written ... on <date>` line would change (refs #916). The stamp goes to the minute, so a rerun that crossed a minute boundary changed the state dir, and the "rerun changes nothing" checks in `test/test_bootstrap_new_person.sh` and the new Linux test failed now and then. The new script is written to a temp file and kept only when anything other than that line differs. A test backdates the stamp and fails without the fix.

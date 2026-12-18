@@ -39,6 +39,10 @@ printf '#!/bin/sh\necho v24.0.0\n' > "$WIN/node"
 # stub fleet: desks and doctor are logged; everything else goes to the real kit
 cat > "$STUBS/fleet" <<EOS
 #!/bin/sh
+# UI_CLIENT=1: a kit whose fleet ui build has --client (#922), the build is logged instead of run
+if [ "\$1 \$2" = "ui build" ] && [ "\${UI_CLIENT:-0}" = 1 ]; then
+  case \$3 in --help) echo "usage: fleet ui build [--client]"; exit 0 ;; *) echo "fleet \$*" >> "\$STUBLOG"; exit 0 ;; esac
+fi
 case \$1 in desks|doctor) echo "fleet \$*" >> "\$STUBLOG"; [ "\$1" = doctor ] && exit "\${DOCTOR_RC:-0}"; exit 0 ;; esac
 exec bash "$ROOT/bin/fleet" "\$@"
 EOS
@@ -222,6 +226,18 @@ for kind in dotdot abs; do
   t "wsl1, $kind member: uv not linked" test ! -e "$(LB)/uv"
   t "wsl1, $kind member: nothing written outside the toolchain dir" bash -c '[ ! -e "$1/escaped-abs" ] && [ ! -e "$2/escaped-dotdot" ] && [ ! -e "$3/escaped-dotdot" ]' _ "$E" "$(TC)" "$H/.local/lib"
 done
+
+# ============================================== (7d) the page-only UI build (#922), only when fleet ui build has --client
+newhome uiold; : > "$LOG"
+out=$(BS --yes); rc=$?
+t "ui: a kit without --client: exits 0" test "$rc" = 0
+t "ui: a kit without --client: the build is skipped and says why" has "$out" "fleet ui build has no --client"
+newhome uinew; : > "$LOG"
+out=$(B env UI_CLIENT=1 /bin/bash "$ROOT/bootstrap.sh" --no-desks --yes 2>&1); rc=$?
+t "ui: a kit with --client: exits 0" test "$rc" = 0
+t "ui: a kit with --client: runs fleet ui build --client" grep -qx 'fleet ui build --client' "$LOG"
+: > "$LOG"; out=$(B env UI_CLIENT=1 /bin/bash "$ROOT/bootstrap.sh" --no-desks --yes --dry-run 2>&1)
+t "ui dry run: prints the build, runs nothing" bash -c 'printf "%s" "$1" | grep -q "would run: .*ui build --client" && ! grep -q "ui build" "$2"' _ "$out" "$LOG"
 
 # ============================================== (8) install/linux-root.sh
 rs=$(bash "$ROOT/install/linux-root.sh" --dry-run 2>&1); rc=$?
