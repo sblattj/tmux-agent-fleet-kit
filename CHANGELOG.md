@@ -10,7 +10,7 @@
 
 ### Fixed
 
-- Neither watcher inherits `CLAUDE_CODE_OAUTH_TOKEN` from the tmux server env any more (refs #923, #875). `fleet account-dialog ensure`, the desk-layout watcher's start and the account-dialog watcher's re-exec after `fleet update` drop it (new `lib/fleet_cred_env.py`, the same list as bin/fleet `SERVER_CRED_STRIP`). The desk-layout watcher also writes its pid to `$FLEET_STATE/desk-layout.watch.pid`. New `test/test_watchers_restart.py` (a private tmux server holding a fake token): old-style watchers with the token, status, a dry run that leaves both pids alone, and a restart whose new pids hold the locks with clean envs while the server env still holds the token. Red on v1.0.35.
+- Neither watcher inherits `CLAUDE_CODE_OAUTH_TOKEN` from the tmux server env any more (refs #923, #875). `fleet account-dialog ensure`, the desk-layout watcher's start and the account-dialog watcher's re-exec after `fleet update` drop it (new `lib/fleet_cred_env.py`, the same list as bin/fleet `SERVER_CRED_STRIP`). The desk-layout watcher also writes its pid to `$FLEET_STATE/desk-layout.watch.pid`. New `test/test_watchers_restart.py` (a private tmux server holding a fake token): old-style watchers with the token, status, a dry run that leaves both pids alone, a restart whose new pids hold the locks with clean envs while the server env still holds the token (the account-dialog pane respawned in place), and an account-dialog watcher outside its window signalled and started again clean. Red on v1.0.35. The restart's waits read pid files and liveness, never the watchers' locks, so a poll cannot make a starting watcher give up.
 
 ## v1.0.35 (2026-12-18)
 

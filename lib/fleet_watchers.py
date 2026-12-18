@@ -110,6 +110,18 @@ def clean(pid):
 
 # account-dialog
 
+def ad_pid_file():
+    """The live pid in run.pid that runs fleet_account_dialog.py run, or None. Reads no lock: a poll that takes
+    run.lock for an instant could make a starting watcher give up ("another watcher already runs")."""
+    try:
+        with open(os.path.join(ad._dir(), "run.pid")) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    w = ps_rows().get(pid, (0, ""))[1].split()
+    return pid if any(x.endswith("fleet_account_dialog.py") for x in w) and "run" in w else None
+
+
 def ad_wanted():
     return bool(ad.watches_on() or fleet_table.pending())
 
@@ -173,13 +185,13 @@ def restart_ad(dry, say):
         for p in (ad_loop_parent(old), old):  # the loop first, so it does not start the old env again
             if p:
                 os.kill(p, signal.SIGTERM)
-        if not until(lambda: not ad.running(), wait_s()):
+        if not until(lambda: not alive(old), wait_s()):
             say("FAIL account-dialog: pid %d still holds the lock after %ds" % (old, wait_s()))
             return False
         say(ad.ensure())
     else:
         say(ad.ensure())
-    new = until(lambda: (lambda p: p if p and p != old else None)(ad.holder()), wait_s())
+    new = until(lambda: (lambda p: p if p and p != old else None)(ad_pid_file()), wait_s())
     if not new:
         say("FAIL account-dialog: no watcher holds the lock %ds after the restart" % wait_s())
         return False
@@ -203,9 +215,10 @@ def dl_target():
         return None
 
 
-def dl_holder(target, server):
-    """The desk-layout watcher of TARGET on this server: the pid file's when it runs that, else found by argv."""
-    if not dl.watcher_running():
+def dl_holder(target, server, lock=True):
+    """The desk-layout watcher of TARGET on this server: the pid file's when it runs that, else found by argv. LOCK
+    False skips the lock check (a poll must not take the lock a starting watcher tries once)."""
+    if lock and not dl.watcher_running():
         return None
     rows = ps_rows()
 
@@ -244,11 +257,11 @@ def restart_dl(dry, say):
         return True
     if old:
         os.kill(old, signal.SIGTERM)
-        if not until(lambda: not alive(old) and not dl.watcher_running(), wait_s()):
+        if not until(lambda: not alive(old), wait_s()):
             say("FAIL desk-layout: pid %d still holds the lock after %ds" % (old, wait_s()))
             return False
     dl.ensure_watcher(target)
-    new = until(lambda: (lambda p: p if p and p != old else None)(dl_holder(target, server)), wait_s())
+    new = until(lambda: (lambda p: p if p and p != old else None)(dl_holder(target, server, lock=False)), wait_s())
     if not new:
         say("FAIL desk-layout: no watcher holds the lock %ds after the restart" % wait_s())
         return False

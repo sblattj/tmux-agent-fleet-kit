@@ -120,13 +120,16 @@ class WatchersRestart(unittest.TestCase):
                     watcher_pids("fleet_desk_layout.py", "watch", state=self.state)):
             os.kill(pid, 15)
 
+    def ad_cmd(self):
+        return ("env -u FLEET_ROLE -u FLEET_NAME FLEET_STATE=%s FLEET_TMUX_SOCKET=%s FLEET_TMUX_SESSION=fwr "
+                "FLEET_ROLES_FILE=%s FLEET_ACCOUNT_DIALOG_POLL=0.5 MACSUB_HOME=%s %s %s run" % (
+                    self.state, self.sock, self.env["FLEET_ROLES_FILE"], self.env["MACSUB_HOME"], sys.executable,
+                    os.path.join(LIB, "fleet_account_dialog.py")))
+
     def old_style_watchers(self):
         """Both watchers as a pre-#923 kit started them: the token from the server env stays in theirs."""
         py = sys.executable
-        ad = "until env -u FLEET_ROLE -u FLEET_NAME FLEET_STATE=%s FLEET_TMUX_SOCKET=%s FLEET_TMUX_SESSION=fwr " \
-             "FLEET_ROLES_FILE=%s FLEET_ACCOUNT_DIALOG_POLL=0.5 MACSUB_HOME=%s %s %s run; do sleep 2; done" % (
-                 self.state, self.sock, self.env["FLEET_ROLES_FILE"], self.env["MACSUB_HOME"], py,
-                 os.path.join(LIB, "fleet_account_dialog.py"))
+        ad = "until %s; do sleep 2; done" % self.ad_cmd()
         self.tm("new-session", "-d", "-s", "fwr-bg", "-n", "account-dialog", "sh -c '%s'" % ad)
         dl = shlex.join(["env", "FLEET_STATE=" + self.state, "FLEET_TMUX_SOCKET=" + self.sock,
                          "FLEET_TMUX_SESSION=fwr", py, os.path.join(LIB, "fleet_desk_layout.py"), "watch",
@@ -152,8 +155,9 @@ class WatchersRestart(unittest.TestCase):
         self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
         self.assertIn("would restart account-dialog pid %d" % old_ad, dry.stdout)
         self.assertIn("would restart desk-layout pid %d" % old_dl, dry.stdout)
-        time.sleep(1)
-        self.assertTrue(alive(old_ad) and alive(old_dl), "dry run left both watchers running")
+        again = self.fleet("status")
+        self.assertIn("account-dialog running pid %d" % old_ad, again.stdout, "the dry run left it running")
+        self.assertIn("desk-layout running pid %d" % old_dl, again.stdout, "the dry run left it running")
 
         pane = self.tm("list-panes", "-t", "=fwr-bg:account-dialog", "-F", "#{pane_id}")
         self.assertIn("respawn pane %s in fwr-bg" % pane, dry.stdout)
@@ -181,6 +185,29 @@ class WatchersRestart(unittest.TestCase):
         st = self.fleet("status")
         self.assertNotIn("env carries", st.stdout)
         self.assertEqual(st.stdout.count("env clean"), 2, st.stdout)
+
+    def test_account_dialog_outside_its_window_is_signalled_then_started(self):
+        """A watcher with no account-dialog pane (here under run-shell): its pid alone gets SIGTERM, then ensure starts
+        a clean one in the <session>-bg window."""
+        self.tm("run-shell", "-b", self.ad_cmd() + " >/dev/null 2>&1")
+        old = until(lambda: [p for p in watcher_pids("fleet_account_dialog.py", "run", state=self.state)
+                             if TOKEN in (env_names(p) or ())])
+        self.assertTrue(old, "control: the watcher runs with the token in its env")
+        old = old[0]
+        dry = self.fleet("restart", "--dry-run", "account-dialog")
+        self.assertIn("would restart account-dialog pid %d: signal it, then start it" % old, dry.stdout)
+        run = self.fleet("restart", "account-dialog")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("account-dialog restarted: pid %d -> pid " % old, run.stdout)
+        self.assertNotIn("respawned", run.stdout)
+        self.assertNotIn("desk-layout", run.stdout, "only the watcher named")
+        self.assertTrue(until(lambda: not alive(old), 10), "the old pid is gone")
+        new = until(lambda: [p for p in watcher_pids("fleet_account_dialog.py", "run", state=self.state) if p != old])
+        self.assertEqual(len(new), 1, new)
+        names = env_names(new[0])
+        self.assertIn("FLEET_STATE", names, "control: ps shows its env")
+        self.assertNotIn(TOKEN, names, "ensure started it without the token")
+        self.assertEqual(self.tm("list-windows", "-t", "=fwr-bg", "-F", "#{window_name}"), "account-dialog")
 
     def test_unknown_watcher_is_refused(self):
         r = self.fleet("restart", "nope")
