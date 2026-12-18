@@ -1,14 +1,5 @@
 # Changelog
 
-## v1.0.34 (unreleased)
-
-### Fixed
-
-- A parked lane that a message reopens gets its goal back even when it then works for longer than 30 minutes (fixes #902). The re-arm waited that long for an idle prompt, gave up with `GOAL-REARM FAILED`, and nothing set the goal again.
-  - The re-arm now stays owed, and `fleet tick` or the schedule's `tick-hooks` job (every 2 minutes) types the `/goal` once the lane is at an empty prompt. Claude, Codex and Kiro tmux lanes.
-  - A lane that only worked that long is no failure any more, so ROUTE gets no alert for it. One stuck on a dialog or a sign-in, and a `/goal` that did not land, still alert.
-  - A park, a retire, a new goal or a new GOAL WAIT ends what was owed, and one message types at most one `/goal`. `fleet goal-rearm NAME` on a busy lane still ends with FAIL; the line above it says the re-arm is still owed.
-
 ## Unreleased
 
 ### Upgrade step
@@ -29,6 +20,10 @@
 - A local lane turns the user's MCP servers off with a whole entry (fixes #893). OpenCode 2 drops an entry that holds only `enabled: false`, so a server in the user's config stayed on. The entry is a stand-in (`type` local, `command` `["true"]`, `enabled` false): no command, URL, env value or header of the user's is copied into the lane's config.
 - New `test/test_local_model_sources.py` (34 tests) and `test/test_local_model_opencode_real.py`, which runs the installed OpenCode against a stub model, a stub cloud provider and stub MCP servers and reads which of them got a request (skipped with no OpenCode).
 - `fleet auth claude-login` does Claude's fresh sign-in itself (fixes #901). It reloads Claude's sign-in page, presses "Continue with Google" and picks in the browser's own account picker over the CDP `FedCm` commands, which list every account's whole address first. It picks only when the whole expected email is there exactly once; otherwise it dismisses the picker and the login ends with the reason. `navigator.credentials.preventSilentAccess()` runs before the press, because Vivaldi can otherwise sign a returning account in with no picker to check, and nothing on the page is replaced. When it can't do the sign-in (no button, no picker, an error from Google, an approval page that does not stay), it prints `REAUTH NEEDED` with the reason and waits for AUTH, as before. A whole address on the approval page must now be the whole expected one, not just start the same.
+- A parked lane that a message reopens gets its goal back even when it then works for longer than 30 minutes (fixes #902). The re-arm waited that long for an idle prompt, gave up with `GOAL-REARM FAILED`, and nothing set the goal again.
+  - The re-arm now stays owed, and `fleet tick` or the schedule's `tick-hooks` job (every 2 minutes) types the `/goal` once the lane is at an empty prompt. Claude, Codex and Kiro tmux lanes.
+  - A lane that only worked that long is no failure any more, so ROUTE gets no alert for it. One stuck on a dialog or a sign-in, and a `/goal` that did not land, still alert.
+  - A park, a retire, a new goal or a new GOAL WAIT ends what was owed, and one message types at most one `/goal`. `fleet goal-rearm NAME` on a busy lane still ends with FAIL; the line above it says the re-arm is still owed.
 
 ## v1.0.33 (2026-12-17)
 
