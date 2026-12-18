@@ -118,7 +118,9 @@ t "(4) kiro without the allow-all preset: FAIL preset=allow-all" bash -c '[ "$2"
 
 # ---- (5) a dead host fails; --no-proof skips the check
 python3 "$HOST" ctl kr stop >/dev/null 2>&1
-out=$(chk kr); rc=$?
+# the host answers the stop verb before it shuts down, so a check right after can still reach it (#910)
+end=$((SECONDS + 30))
+while out=$(chk kr); rc=$?; [ "$out" != "FAIL kr: host-dead" ] && [ $SECONDS -lt $end ]; do sleep 0.2; done
 t "(5) a stopped host: FAIL host-dead" bash -c '[ "$2" = 1 ] && printf "%s" "$1" | grep -q "^FAIL kr: host-dead$"' _ "$out" "$rc" || printf '%s\n' "$out" >&2
 out=$(STUB_ACP_REJECT_MODE=bypassPermissions "$FLEET" launch --no-proof --cli claude --role worker --dir "$T" --transport acp np prompt "reply hi" 2>&1); rc=$?
 t "(5) --no-proof: the launch skips the ACP check" bash -c '[ "$2" = 0 ] && ! grep -q "np acp danger proof" "$3"' _ "$out" "$rc" "$FLEET_STATE/log/fleet.log"
