@@ -32,6 +32,7 @@
 - Tests: `test_desks_restart_account_dialog.sh` reads only its own empty roles.toml, so a run inside a lane whose box config turns `account_dialog` on no longer turns the FAILED cases into NOT DONE (fixes #926).
 - Tests: `test_two_relays.py` no longer counts a transfer still in `.staging/` as a landed file (fixes #927).
 - Tests: this release's new code passes the v1.0.35 test lints (a bootstrap test's expected port text and launcher flags are allowed with reasons, `test_auth_identity.py` binds through `test/loopback_httpd.py`, CI part times cover the new files), and `test_watchers_restart.py` gives each test its own tmux server and stops its watchers before that server goes (fixes #928).
+- Tests: the adopt tests no longer trip each other when they run at once: each test process gets its own fake session ids, `test_adopt_dead_desk.py` (which leaves an unreadable session record on purpose) runs alone as a quiet file, and the stub runner's requests are written whole before it can read them (fixes #929).
 
 ## v1.0.35 (2026-12-18)
 

@@ -102,8 +102,9 @@ class Jobs(jobs.AdoptBackgroundJob):
         out, rc = self.root / (label + "-out"), self.root / (label + "-rc")
         script = "%s > %s 2>&1; echo $? > %s.tmp; mv %s.tmp %s" % (argv, out, rc, rc, rc)
         d, n = getattr(self, "dir_%d" % self.job)
-        (d / ("req-%d.json" % n[0])).write_text(json.dumps({"argv": ["sh", "-c", script], "input": None, "env": dict(
+        (d / "req.tmp").write_text(json.dumps({"argv": ["sh", "-c", script], "input": None, "env": dict(
             without_lane(self.env), PYTHONPATH=str(self.root / "site"), PAUSE=verb)}))
+        os.replace(d / "req.tmp", d / ("req-%d.json" % n[0]))  # #929: the runner never reads a half-written request
         wait_for(self.root / "paused")
         return out, rc
 

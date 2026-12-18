@@ -1,3 +1,4 @@
 # run_all runs these first, one run at a time (see run_all.py, quiet files):
-# each holds a timing assertion a busy neighbour can push over.
+# each holds a timing assertion a busy neighbour can push over, or leaves state on the box its neighbours would read.
 test_side_run.py  # test_1_done_with_tokens_and_log: `fleet side run` returns in under 1 s (issue #15)
+test_adopt_dead_desk.py  # #929: it writes an unreadable session record on purpose, which any adopt running beside it reads as a live session

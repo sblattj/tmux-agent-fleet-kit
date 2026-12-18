@@ -34,8 +34,10 @@ import fleet_desk_adopt as adoption  # noqa: E402
 
 MESH = str(HERE.parent / "lib" / "fleet_mesh.py")
 ADOPT_LIB = str(HERE.parent / "lib" / "fleet_desk_adopt.py")
-SID = "6a1d2e3f-aaaa-bbbb-cccc-0123456789ab"
-OTHER_SID = "7b2e3f40-aaaa-bbbb-cccc-0123456789ab"
+# #929: adopt scans the whole process table for a job resuming a session, so each test process gets its own ids:
+# shards of one file, and the files that import these, run at once and must never see each other's jobs.
+SID = "6a1d2e3f-aaaa-bbbb-cccc-%012x" % os.getpid()
+OTHER_SID = "7b2e3f40-aaaa-bbbb-cccc-%012x" % os.getpid()
 
 # The stub daemon: starts one job (the stub CLI running RUNNER in its own dir) as its child, records both pids, waits.
 DAEMON = r'''
@@ -131,7 +133,8 @@ class AdoptBackgroundJob(LivingBase):
         d, n = getattr(self, "dir_%d" % (job or self.job))
         i = n[0]
         e = {k: v for k, v in dict(without_lane(self.env), **env).items() if v is not None}
-        (d / ("req-%d.json" % i)).write_text(json.dumps({"argv": argv, "env": e, "input": inp}))
+        (d / "req.tmp").write_text(json.dumps({"argv": argv, "env": e, "input": inp}))
+        os.replace(d / "req.tmp", d / ("req-%d.json" % i))  # #929: the runner never reads a half-written request
         n[0] += 1
         wait_for(d / ("rc-%d" % i), 160)
         return int((d / ("rc-%d" % i)).read_text()), (d / ("out-%d" % i)).read_text()

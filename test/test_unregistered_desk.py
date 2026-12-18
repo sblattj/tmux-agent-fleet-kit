@@ -141,7 +141,8 @@ class UnregisteredDesk(LivingBase):
         """Run argv as a child of the pane's stub CLI; (rc, output)."""
         d, n = self.reqs[pane]
         e = {k: v for k, v in dict(self.env, **env).items() if v is not None}
-        (d / ("req-%d.json" % n)).write_text(json.dumps({"argv": argv, "env": e, "input": inp}))
+        (d / "req.tmp").write_text(json.dumps({"argv": argv, "env": e, "input": inp}))
+        os.replace(d / "req.tmp", d / ("req-%d.json" % n))  # #929: the runner never reads a half-written request
         self.reqs[pane] = (d, n + 1)
         wait_for(d / ("rc-%d" % n), 160)
         return int((d / ("rc-%d" % n)).read_text()), (d / ("out-%d" % n)).read_text()
