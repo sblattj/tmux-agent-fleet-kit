@@ -4083,6 +4083,15 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   `FLEET_RELAY_FILE_EXPIRE_S` (21600) are dropped and refused, and finished sender spools are removed after it. The
   sender's inbox gets `RELAY-FILE-ACK <xfer> delivered|failed <lane>@<fleet>: <detail>` (record only). A plain
   `refused` ack for a manifest's wire id (a peer on an older kit) fails the transfer.
+- **Transfer progress for the info pane** (`lib/fleet_relay_progress.py`, issue #918): `transfers(now, state)` reads,
+  for `relay/` and each `relays/<label>/relay/`, `incoming/<fleet>/<xfer>/meta.json` (`xfer`, `from_lane`, `to_lane`,
+  `manifest`, `got`, `progress`) plus the mtimes of `c/<i>`, `incoming/<fleet>/done.jsonl` rows newer than 30 minutes
+  (a `delivered` one is joined to the drop's `index.jsonl` by `xfer`; `refused` shows as failed) and
+  `sending/<xfer>/meta.json` (`to`, `to_lane`, `manifest`, `state`, `got`, `created`, `last`, `finished`, `detail`).
+  It returns rows `{dir, xfer, peer, lane, fromLane, name, files, size, got, chunks, pct, rate, rateBasis, eta, state,
+  sha, detail, at}`, `state` one of `receiving`, `checking`, `sending`, `sent`, `stalled`, `done`, `failed`; `rate`
+  and `eta` are `null` when unknown. It opens files for reading only, takes no lock, skips a file it can't parse,
+  never raises and never touches the network. Private lanes (`LIVE-INTAKE`, `INBOX-INTAKE`, `INBOX-INTAKE:1`) are left out.
 
 ### More than one relay (#888)
 

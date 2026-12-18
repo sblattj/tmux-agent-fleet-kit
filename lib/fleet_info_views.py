@@ -982,6 +982,14 @@ class LanesView(BurnView):
             part = {"wait-head": 1, "wait-row": 1, "wait-more": 1, "park": 2, "park-old": 2, "park-wait": 2}
             lanes = sorted(lanes, key=lambda ln: part.get(getattr(ln, "kind", ""), 0))  # stable: each part keeps its order
         out = [ln for ln in lanes if LANE_KIND.get(getattr(ln, "kind", ""), "lanerow") in on]
+        files = relay_lines(m, width)
+        if files:  # Q1272: above the parked lines; no item, so the selection never lands on it
+            import fleet_burn_pane as bp
+            kind = {"head": "head", "more": "dim", "done": "dim", "failed": "park-wait", "stalled": "park-wait"}
+            block = [bp.tag(kind.get(st, "plain"), fit(t, width)) for t, st in files] + [bp.tag("plain", "")]
+            at = next((i for i, ln in enumerate(out) if getattr(ln, "kind", "") in ("park", "park-wait", "park-old")),
+                      len(out))
+            out = out[:at] + block + out[at:]
         return out or [Row("  no lanes (or lane rows switched off: info_pieces_off)")]
 
     def detail_lines(self, m, sel, width):
@@ -1428,6 +1436,27 @@ def usage_subs(now, m, roster=None):
                  "users": [], "source": None, "stale": False, "reader": False, "why": "? (%s)" % type(e).__name__}]
 
 
+def relay_files(now):
+    """Q1272: the relay's file transfers (lib/fleet_relay_progress.py); [] when they can't be read."""
+    try:
+        import fleet_relay_progress as rp
+        return rp.transfers(now)
+    except Exception:
+        return []
+
+
+def relay_lines(m, width, narrow=False):
+    """The RELAY FILES section as (text, state) pairs: a head line, one per transfer, a "+N more" line; nothing when
+    there is no transfer (or the relayfiles piece is off)."""
+    rows = m.get("relayFiles") or []
+    if not rows or "relayfiles" not in m.get("on", pieces.ALL):
+        return []
+    import fleet_relay_progress as rp
+    live = sum(1 for r in rows if r["state"] not in ("done", "failed"))
+    return [("RELAY FILES (%d moving)" % live if live else "RELAY FILES", "head")] + [
+        ("  " + t, s) for t, s in rp.lines(rows, narrow)]
+
+
 def info(m, now):
     """Add the info pane's own data to the burn pane's model, in place: the switches, open outbox drafts, the open
     calls, the fleet-wide status line pieces, the desks' inbox and park facts. A piece switched off is not read."""
@@ -1448,6 +1477,7 @@ def info(m, now):
     m["usage"] = usage_model(now, weekly, on, ach_rows)
     m["subs"] = usage_subs(now, m) if "usagesubs" in on else None
     m["deskFacts"] = desk_facts(m.get("desks")) if "deskdetail" in on else {}
+    m["relayFiles"] = relay_files(now) if "relayfiles" in on else []
     if "oneglance" in on:  # issue #856: the simple mode's own data (needs-you, done today, yes links, cost, sign-in)
         import fleet_info_glance as gl
         try:
