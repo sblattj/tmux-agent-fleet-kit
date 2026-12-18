@@ -21,7 +21,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+
+from loopback_httpd import ThreadingServer  # no reverse DNS lookup at bind (#367)
 
 SUBAGENT_TOOLS = ("task", "subagent")
 
@@ -77,7 +79,7 @@ class Stub:
                     return self.reply(404, b"{}", "application/json")
                 self.reply(200, stub.answer(self.path, body), "text/event-stream")
 
-        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.http = ThreadingServer(("127.0.0.1", 0), Handler)
         self.http.daemon_threads = True
         self.port = self.http.server_address[1]
         self.url = "http://127.0.0.1:%d" % self.port
