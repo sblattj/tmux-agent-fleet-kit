@@ -645,7 +645,10 @@ with tarfile.open(f) as t:
             sys.stderr.write("unsafe member %r in %s; nothing unpacked\n" % (n, f))
             sys.exit(3)
     kw = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
-    t.extractall(d, members=ms, **kw)'
+    t.extractall(d, members=ms, **kw)
+    for m in ms:
+        if m.isdir():
+            os.chmod(os.path.join(d, m.name), (m.mode & 0o755) | 0o700)'
 
 fb_untar() { # archive dir url: prints the extractor that worked (tar, else python3 tarfile); exit 1 when neither did
   local f=$1 d=$2 url=$3 flag=z err

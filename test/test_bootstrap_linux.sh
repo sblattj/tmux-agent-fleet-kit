@@ -62,6 +62,7 @@ ln -s node "$A/src/node-v24.22.3-linux-x64/bin/npx"
 mk_bin "$A/src/bun-linux-x64/bun" 1.4.5
 mk_bin "$A/src/uv-x86_64-unknown-linux-gnu/uv" "uv 0.9.0"
 mk_bin "$A/src/uv-x86_64-unknown-linux-gnu/uvx" "uvx 0.9.0"
+find "$A/src" -type d -exec chmod 755 {} +
 (cd "$A/src" && tar -cJf "$A/node.tar.xz" node-v24.22.3-linux-x64 && tar -czf "$A/uv.tar.gz" uv-x86_64-unknown-linux-gnu \
   && zip -qr "$A/bun.zip" bun-linux-x64)
 pins() { # [bad-tool]: a pins file; the named tool gets a wrong sha256
@@ -190,10 +191,12 @@ t "wsl: an explicit --browser wins" grep -qx 'tools --yes --browser chrome' "$LO
 BT=$T/brokentar; mkdir -p "$BT"
 printf '#!/bin/sh\necho "tar: x: Cannot open: Function not implemented" >&2\nexit 2\n' > "$BT/tar"; chmod +x "$BT/tar"
 newhome wsl1; : > "$LOG"
-out=$(BPATH=$BT:$BASEPATH BS --yes); rc=$?
+out=$(umask 002; BPATH=$BT:$BASEPATH BS --yes); rc=$?
 [ -z "${DEBUG:-}" ] || printf '%s\n' "$out" > "$T/wsl1.out"
 t "wsl1, tar broken: exits 0" test "$rc" = 0
 t "wsl1: node 24.22.3 unpacked by python3 tarfile" test "$("$(LB)/node" --version 2>/dev/null)" = v24.22.3
+mode() { python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$1"; }
+t "wsl1: dirs keep the archive mode, as tar gives (755 under umask 002)" test "$(mode "$(TC)/node-24.22.3/bin")" = 0o755
 t "wsl1: npx symlink kept" test -L "$(TC)/node-24.22.3/bin/npx"
 t "wsl1: uv and uvx unpacked and executable" test -x "$(LB)/uv" -a -x "$(LB)/uvx"
 t "wsl1: says which extractor ran" has "$out" "unpacked with python3 tarfile (tar failed: "
