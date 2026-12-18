@@ -16,6 +16,8 @@
 
 - A bootstrap rerun no longer rewrites `~/.local/state/fleet/bootstrap-root.sh` when only its `written ... on <date>` line would change (refs #916). The stamp goes to the minute, so a rerun that crossed a minute boundary changed the state dir, and the "rerun changes nothing" checks in `test/test_bootstrap_new_person.sh` and the new Linux test failed now and then. The new script is written to a temp file and kept only when anything other than that line differs. A test backdates the stamp and fails without the fix.
 
+- On WSL 1, where GNU tar cannot create any file ("Cannot open: Function not implemented"), the bootstrap unpacks node and uv with python3 tarfile instead (refs #916). The archive keeps its sha256 check, any absolute or `..` member or a link out of the dir refuses the whole archive, and the step names the extractor that ran.
+
 ## v1.0.34 (2026-12-17)
 
 ### Upgrade step

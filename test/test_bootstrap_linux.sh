@@ -185,6 +185,41 @@ t "wsl: no CDP_BASE is written anywhere" bash -c '! grep -rq CDP_BASE "$1"' _ "$
 : > "$LOG"; out=$(B env CDP_BROWSER_APP=edge /bin/bash "$ROOT/bootstrap.sh" --no-desks --yes --browser chrome 2>&1)
 t "wsl: an explicit --browser wins" grep -qx 'tools --yes --browser chrome' "$LOG"
 
+# ============================================== (7c) WSL 1: GNU tar cannot extract, python3 tarfile does (same sha256, safe paths)
+# WSL 1 (kernel 4.4.0-*) GNU tar 1.35 fails every member with "Cannot open: Function not implemented"
+BT=$T/brokentar; mkdir -p "$BT"
+printf '#!/bin/sh\necho "tar: x: Cannot open: Function not implemented" >&2\nexit 2\n' > "$BT/tar"; chmod +x "$BT/tar"
+newhome wsl1; : > "$LOG"
+out=$(BPATH=$BT:$BASEPATH BS --yes); rc=$?
+[ -z "${DEBUG:-}" ] || printf '%s\n' "$out" > "$T/wsl1.out"
+t "wsl1, tar broken: exits 0" test "$rc" = 0
+t "wsl1: node 24.22.3 unpacked by python3 tarfile" test "$("$(LB)/node" --version 2>/dev/null)" = v24.22.3
+t "wsl1: npx symlink kept" test -L "$(TC)/node-24.22.3/bin/npx"
+t "wsl1: uv and uvx unpacked and executable" test -x "$(LB)/uv" -a -x "$(LB)/uvx"
+t "wsl1: says which extractor ran" has "$out" "unpacked with python3 tarfile (tar failed: "
+out=$(BPATH=$BT:$BASEPATH BS --yes); rc=$?
+t "wsl1: rerun exits 0" test "$rc" = 0
+t "wsl1: rerun downloads nothing" bash -c '! printf "%s" "$1" | grep -q downloading' _ "$out"
+# an archive with an absolute or .. member is refused by the fallback, and nothing lands outside
+E=$T/evil; mkdir -p "$E"
+python3 -I - "$E" "$A/src" <<'PY'
+import io, sys, tarfile
+e, src = sys.argv[1], sys.argv[2]
+for name, bad in (("dotdot", "uv-x86_64-unknown-linux-gnu/../../../../escaped-dotdot"), ("abs", e + "/escaped-abs")):
+    with tarfile.open(f"{e}/{name}.tar.gz", "w:gz") as t:
+        t.add(src + "/uv-x86_64-unknown-linux-gnu", arcname="uv-x86_64-unknown-linux-gnu")
+        i = tarfile.TarInfo(bad); d = b"x"; i.size = len(d); t.addfile(i, io.BytesIO(d))
+PY
+for kind in dotdot abs; do
+  jq --arg u "file://$E/$kind.tar.gz" --arg s "$(sha "$E/$kind.tar.gz")" '.uv.assets.x64.url=$u | .uv.assets.x64.sha256=$s' "$T/pins.json" > "$T/pins-$kind.json"
+  newhome "evil$kind"; : > "$LOG"
+  out=$(BPATH=$BT:$BASEPATH PINS=$T/pins-$kind.json BS --yes); rc=$?
+  t "wsl1, $kind member: exits non-zero" test "$rc" != 0
+  t "wsl1, $kind member: says unsafe member" has "$out" "unsafe member"
+  t "wsl1, $kind member: uv not linked" test ! -e "$(LB)/uv"
+  t "wsl1, $kind member: nothing written outside the toolchain dir" bash -c '[ ! -e "$1/escaped-abs" ] && [ ! -e "$2/escaped-dotdot" ] && [ ! -e "$3/escaped-dotdot" ]' _ "$E" "$(TC)" "$H/.local/lib"
+done
+
 # ============================================== (8) install/linux-root.sh
 rs=$(bash "$ROOT/install/linux-root.sh" --dry-run 2>&1); rc=$?
 t "linux-root.sh --dry-run exits 0" test "$rc" = 0

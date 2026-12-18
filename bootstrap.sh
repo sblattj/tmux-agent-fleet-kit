@@ -602,15 +602,15 @@ fb_linux_tool() { # pins tool arch dry: one pinned archive, sha256-checked, unpa
     local got; got=$(fb_sha256 "$f")
     if [ "$got" != "$sum" ]; then fb_fail "$tool: sha256 mismatch for $url (want $sum, got $got); nothing installed"; rm -rf "${tmp:?}"; return 1; fi
     mkdir -p "$tmp/x"
+    local how=unzip
     case $url in
       *.zip) unzip -q "$f" -d "$tmp/x" ;;
-      *.tar.xz) tar -xJf "$f" -C "$tmp/x" ;;
-      *) tar -xzf "$f" -C "$tmp/x" ;;
-    esac || { fb_fail "$tool: could not unpack $url"; rm -rf "${tmp:?}"; return 1; }
+      *) how=$(fb_untar "$f" "$tmp/x" "$url") ;;
+    esac || { fb_fail "$tool: could not unpack $url${how:+ ($how)}"; rm -rf "${tmp:?}"; return 1; }
     [ -d "$tmp/x/$dir" ] || { fb_fail "$tool: $url has no $dir/"; rm -rf "${tmp:?}"; return 1; }
     mv "$tmp/x/$dir" "$dest" || { rm -rf "${tmp:?}"; return 1; }
     rm -rf "${tmp:?}"
-    fb_ok "$tool $ver: sha256 matches, unpacked to $(fb_tilde "$dest")"
+    fb_ok "$tool $ver: sha256 matches, unpacked with $how to $(fb_tilde "$dest")"
   elif [ "$dry" = 1 ]; then fb_ok "$tool $ver: $(fb_tilde "$dest")"; return 0
   fi
   mkdir -p "$lb"
@@ -621,6 +621,41 @@ fb_linux_tool() { # pins tool arch dry: one pinned archive, sha256-checked, unpa
     [ "$(readlink "$lb/$b" 2>/dev/null)" = "$target" ] || ln -sfn "$target" "$lb/$b"
   done
   fb_ok "$tool $ver: ~/.local/bin/${bins[*]}"
+}
+
+# python3 tarfile, for when GNU tar cannot extract (WSL 1: "Cannot open: Function not implemented"). Every member is
+# checked first: no absolute or .. names, no link pointing out of the dir, only files, dirs and links; else exit 3.
+FB_PY_UNTAR='import os, sys, tarfile
+f, d = sys.argv[1], sys.argv[2]
+root = os.path.realpath(d)
+def inside(p):
+    p = os.path.realpath(p)
+    return p == root or p.startswith(root + os.sep)
+with tarfile.open(f) as t:
+    ms = t.getmembers()
+    for m in ms:
+        n = m.name
+        bad = n.startswith("/") or ".." in n.split("/") or not inside(os.path.join(d, n))
+        bad = bad or not (m.isfile() or m.isdir() or m.issym() or m.islnk())
+        if m.issym():
+            bad = bad or m.linkname.startswith("/") or not inside(os.path.join(d, os.path.dirname(n), m.linkname))
+        if m.islnk():
+            bad = bad or m.linkname.startswith("/") or not inside(os.path.join(d, m.linkname))
+        if bad:
+            sys.stderr.write("unsafe member %r in %s; nothing unpacked\n" % (n, f))
+            sys.exit(3)
+    kw = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+    t.extractall(d, members=ms, **kw)'
+
+fb_untar() { # archive dir url: prints the extractor that worked (tar, else python3 tarfile); exit 1 when neither did
+  local f=$1 d=$2 url=$3 flag=z err
+  case $url in *.tar.xz) flag=J ;; esac
+  if err=$(tar -x${flag}f "$f" -C "$d" 2>&1); then echo tar; return 0; fi
+  err=$(printf '%s\n' "$err" | head -1)
+  rm -rf "${d:?}"; mkdir -p "$d" || return 1
+  if ! fb_which python3 >/dev/null; then echo "tar failed: $err; no python3 to fall back on"; return 1; fi
+  python3 -I -c "$FB_PY_UNTAR" "$f" "$d" >&2 || { echo "tar failed: $err; python3 tarfile refused or failed"; return 1; }
+  echo "python3 tarfile (tar failed: $err)"
 }
 
 fb_linux_claude() { # dry: Claude Code from its own installer (into ~/.local/bin), unless a Linux claude is on PATH
