@@ -49,6 +49,11 @@ def named(text):
     return words[words.index("fleet") + 1:]
 
 
+def named_all(text):
+    """Every command a refusal names, in order, each as fleet's arguments."""
+    return [w[w.index("fleet") + 1:] for w in (m.split() for m in NAMED.findall(text))]
+
+
 class Jobs(jobs.AdoptBackgroundJob):
     """Jobs outside tmux, and a DECIDE row whose process and pane are gone."""
     test_background_job_is_adopted_by_pid_and_then_previews = None
@@ -762,8 +767,9 @@ class Proof(Forged):
 
 
 class NamedCommand(Jobs):
-    """The states adopt can't repair: the refusal names `fleet desks up --only DECIDE` or `fleet desks restart DECIDE`,
-    and that command brings a desk up. A tmux server of its own and a stub claude that idles."""
+    """The states adopt can't repair: the refusal names `fleet desks up --only DECIDE`, or for a pane that is still open
+    with no desk session in it the lane-stop command and then that one, and those commands, run in order, bring a desk up.
+    A tmux server of its own and a stub claude that idles."""
 
     def setUp(self):
         super().setUp()
@@ -797,11 +803,12 @@ class NamedCommand(Jobs):
         print("verdict refusal: %r" % out)
         return out
 
-    def works(self, out, want):
-        self.assertEqual(named(out), want)
-        rc, said = self.as_who("human", *want, *(self.more if want[1] == "up" else []))
-        print("verdict %s: rc=%d %r" % (" ".join(want), rc, said[-600:]))
-        self.assertEqual(rc, 0, said)
+    def works(self, out, *wants):
+        self.assertEqual(named_all(out) if len(wants) > 1 else [named(out)], list(wants))
+        for want in wants:
+            rc, said = self.as_who("human", *want, *(self.more if want[1:2] == ["up"] else []))
+            print("verdict %s: rc=%d %r" % (" ".join(want), rc, said[-600:]))
+            self.assertEqual(rc, 0, said)
         row = self.row()
         self.assertEqual(row["status"], "live")
         alive = subprocess.run(["tmux", "-L", self.sock, "list-panes", "-a", "-F", "#{pane_id} #{pane_dead}"],
@@ -871,7 +878,9 @@ class NamedCommand(Jobs):
             self.assertLess(time.monotonic(), due)
             time.sleep(.05)
         out = self.refusal()
-        self.works(out, named(out))
+        self.assertIn("(%s) is open" % row["pane"], out)
+        self.assertNotIn("restart", out)  # a restart resumes the ended session, which may have no transcript left
+        self.works(out, ["stop", "DECIDE"], ["desks", "up", "--only", "DECIDE"])
         self.assertNotEqual(self.row()["pid"], row["pid"])
 
 

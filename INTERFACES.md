@@ -2296,6 +2296,11 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   roster write itself fails, the cards are void all the same and a `not-adopted` line follows the `adopted` one. `$FLEET_STATE/desk-adoptions.jsonl` (mode 600) gets
   one line per takeover and per refusal: `at, event: adopted|not-adopted|refused, desk, caller {by, why, env, pid}, old {pid, pane,
   session_id, mode, ...}, new {pane, pid, ...}`, plus `proof {process, pane, session}` or `reason`.
+  The outbox refusal (`lib/fleet_desk_adopt.py way_in`) names, by state: the `fleet desks adopt` line for a session that can be
+  adopted; `fleet desks up --only DECIDE` for no row or a dead row nobody can take; `fleet stop DECIDE` to close it, then
+  `fleet desks up --only DECIDE`, for a pane still the desk's (`own`) whose registered session no longer runs in it;
+  where the live desk runs, with `fleet desks status`, when a live desk is found; `fleet desks status` when the pane can't be
+  told; and the pids to end first when leftovers hold the desk's name.
 - Idempotent: a desk whose roster pane is live is left alone (`<NAME> already live (pane %N)`); when all seven are live
   nothing changes (no launch, rename or tag). A dead right desk is relaunched split right of the live left one; a dead
   left desk is split beside the live right one and swapped to the left. The window is renamed `deskA`/`deskB`/`deskC` only

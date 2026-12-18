@@ -817,8 +817,10 @@ def way_in(name):
         return "It can't be told whether pane %s is still %s's%s; `fleet desks status` shows what is known" % (
             entry["pane"], name, why)
     if state == po.OWN:
-        return "The pane of %s is open but its session is not the registered one%s: %s`fleet desks restart %s`" % (
-            name, why, who, name)
+        # its session ended (its transcript may be gone too, so a restart can't resume it); close the pane, then start
+        return "The pane of %s (%s) is open and the registered session does not run in it%s: %s`fleet stop %s` to " \
+               "close it%s" % (name, entry["pane"], why, who, name, ", then " + start[len(who):]
+                               if start.startswith(who) else "; " + start)
     if holders:  # fleet launch refuses a name that a running claude has
         start = "pid %s runs under that name or was launched as it, so end it first if it is a leftover and not the desk; " \
                 "then %s" % (", ".join(str(p) for p in holders[:5]), start)
