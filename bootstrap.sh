@@ -332,6 +332,8 @@ fleet_bootstrap() {
   if [ "$notools" = 1 ]; then fb_ok "skipped (--no-tools)"
   elif [ ! -f "$tmod" ]; then fb_warn "no install/tools.sh in this kit ($tmod); the companion tools are not installed"
   else
+    # WSL: the Windows starter exports the browser it set up as CDP_BROWSER_APP; the tools module gets the same choice
+    [ -n "$browser" ] || [ "$os" != Linux ] || browser=${CDP_BROWSER_APP:-}
     local ta=(); [ "$dry" = 0 ] || ta+=(--dry-run); [ -n "$tty" ] || ta+=(--yes); [ -z "$browser" ] || ta+=(--browser "$browser"); [ "$wsfull" = 0 ] || ta+=(--whosaid-full)
     echo "    running: $tmod${ta[*]:+ ${ta[*]}}"
     if FLEET_BOOTSTRAP_TTY=${tty:-/dev/null} FLEET_TOOLS_TTY=${tty:-/dev/null} bash "$tmod" ${ta[@]+"${ta[@]}"}; then fb_ok "tools done"

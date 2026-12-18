@@ -4708,8 +4708,11 @@ fleet bootstrap ...                                                             
   installed, for every check in steps 2 to 4.
 - Step 6 on Linux: the `~/.local/bin` block goes in `~/.profile` for bash (`~/.bash_profile` or `~/.bash_login` when one exists,
   since bash reads only the first), `~/.zshenv` for zsh, with the same markers and the same managed or symlink rule.
-- The bootstrap writes no `CDP_BASE`: cdp-toolkit finds the Windows browser from WSL itself. The browser choice is the tools
-  module's `CDP_BROWSER_APP` block; the starter writes only `CDP_PORT`.
+- The bootstrap writes no `CDP_BASE`: cdp-toolkit finds the Windows browser from WSL itself. The Windows starter writes
+  `export CDP_PORT=<port> CDP_BROWSER_APP=<edge|chrome|brave|vivaldi>` (plus `<CHOICE>_BIN='/mnt/c/...exe'`) in its own block
+  (`# >>> fleet cdp browser (tmux-agent-fleet-kit windows) >>>` ... `# <<< fleet cdp browser (windows) <<<`, in `~/.bashrc`, and
+  `~/.zshenv` for zsh) and runs bootstrap with `FLEET_BOOTSTRAP_WSL=1 CDP_PORT CDP_BROWSER_APP` in its env. On Linux with no
+  `--browser`, bootstrap hands `CDP_BROWSER_APP` to the tools module as `--browser`, so both blocks name the same browser.
 - Env: `FLEET_BOOTSTRAP_WSL`, `FLEET_BOOTSTRAP_ARCH` (`x64`/`arm64`, default from `uname -m`), `FLEET_LINUX_TOOLCHAIN` (the pins
   file), `FLEET_CLAUDE_INSTALL_URL`, `FLEET_BOOTSTRAP_WINPATH_RE`. Tests: `test/test_bootstrap_linux.sh`.
 

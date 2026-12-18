@@ -10,7 +10,7 @@
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 . "$(dirname "$0")/no_host_roles.sh"
-unset CODEX_HOME KIRO_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME
+unset CODEX_HOME KIRO_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME CDP_BROWSER_APP CDP_PORT CDP_BASE
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 REAL_HOME=$HOME
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleetbl.XXXXXX"); T=$(cd "$T" && pwd -P)
@@ -174,6 +174,16 @@ newhome managed; printf '# managed by chezmoi\n' > "$H/.profile"; m1=$(cksum < "
 out=$(BS --yes); rc=$?
 t "linux: a managed ~/.profile is not edited" test "$m1" = "$(cksum < "$H/.profile")"
 t "...and the line is printed instead" has "$out" 'export PATH="$HOME/.local/bin:$PATH"'
+
+# ============================================== (7b) WSL: the starter's CDP_BROWSER_APP reaches the tools module
+newhome wslbrowser; : > "$LOG"
+out=$(B env FLEET_BOOTSTRAP_WSL=1 CDP_PORT=9222 CDP_BROWSER_APP=edge /bin/bash "$ROOT/bootstrap.sh" --no-desks --yes 2>&1); rc=$?
+t "wsl: exits 0" test "$rc" = 0
+t "wsl: says Windows programs never count" has "$out" "WSL: Windows programs"
+t "wsl: CDP_BROWSER_APP is handed on as --browser" grep -qx 'tools --yes --browser edge' "$LOG"
+t "wsl: no CDP_BASE is written anywhere" bash -c '! grep -rq CDP_BASE "$1"' _ "$H"
+: > "$LOG"; out=$(B env CDP_BROWSER_APP=edge /bin/bash "$ROOT/bootstrap.sh" --no-desks --yes --browser chrome 2>&1)
+t "wsl: an explicit --browser wins" grep -qx 'tools --yes --browser chrome' "$LOG"
 
 # ============================================== (8) install/linux-root.sh
 rs=$(bash "$ROOT/install/linux-root.sh" --dry-run 2>&1); rc=$?
