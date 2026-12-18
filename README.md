@@ -1859,6 +1859,18 @@ On a brand-new Mac:
    ```
 3. Sign in to Claude Code once (`claude`), then rerun the same line: a rerun changes nothing that is already set up, and finishes what a first run could not.
 
+On Ubuntu, or Ubuntu in WSL 2 on a Windows PC (#916), the same bootstrap runs with no Homebrew:
+
+1. The root half first, once, as root. `install/linux-root.sh` installs the apt packages (`tmux mosh jq git curl unzip xz-utils python3 ca-certificates`, and `gh` from GitHub's own apt repo) and skips any that are already there:
+   ```bash
+   sudo bash ~/.local/share/tmux-agent-fleet-kit/install/linux-root.sh      # once the kit is cloned
+   wsl.exe -u root -- bash -c 'curl -fsSL https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/install/linux-root.sh | bash'   # from Windows PowerShell
+   ```
+   Bootstrap never runs it, and never calls sudo or apt. When a package is missing, it prints these two lines and exits 3 before it writes anything.
+2. Run the curl line as the person, not as root. node (22 or newer), bun and uv come from the vendors' own archives pinned in `deps/linux/toolchain.json`, for x64 and arm64. Each archive is checked against its sha256 before it is unpacked under `~/.local/lib/fleet-toolchain`, and the tools are linked into `~/.local/bin`. A node 22+, bun or uv already on PATH is kept. Claude Code comes from its own installer (`curl -fsSL https://claude.ai/install.sh | bash`, into `~/.local/bin`). `--codex` runs `npm install -g @openai/codex --prefix ~/.local`. OrbStack is macOS only, and no Docker is needed.
+3. `~/.local/bin` goes on PATH through the same marked block, in `~/.profile` for bash (in `~/.bash_profile` if you have one, since bash reads only the first it finds), or in `~/.zshenv` for zsh.
+4. In WSL, Windows programs on PATH (anything under `/mnt/c/...`, such as a Windows `claude` or `node`) never count as installed. The browser stays on Windows; cdp-toolkit finds it from WSL, and bootstrap writes no `CDP_BASE`. whosaid is skipped on Linux.
+
 What it writes is the person's own: `~/.config/fleet/rules.env` with their name and `~/.local/state/fleet/sources.json` with their GitHub user. It never copies anything from another machine: the name is never taken from an inherited `FLEET_HUMAN`, no `roles.toml` is written (the kit defaults apply), and the PR sweep babysits no repo until they accept one (`fleet pr-loop repos suggest`). An existing `sources.json` or saved name is kept, never overwritten. Opt-ins: `--codex` (Codex CLI), `--orbstack` (OrbStack, for containers; never Docker), `--browser NAME` (the CDP browser the tools module sets up), `--whosaid-full` (whosaid's full install for live calls and transcription, several GB; by default only its MCP package from PyPI), `--no-tools`.
 
 Bootstrap requires a working Python 3.9 or newer as `python3` on PATH before it installs anything (on macOS it checks for Homebrew first, which brings it). Piped from curl, it clones the kit's newest `vX.Y.Z` release tag (not `main`; `FLEET_KIT_REF` picks another) to `~/.local/share/tmux-agent-fleet-kit` (`FLEET_KIT_DIR` overrides it; an existing clone is reused, never pulled: `fleet update` moves it), then runs that clone's `bootstrap.sh`. Bootstrap starts at the end of the script, so a cut-off download runs nothing. From a checkout, `fleet bootstrap` runs the same steps with the same flags: `--dry-run`, `--verify`, `--yes`, `--human NAME`, `--github-user USER`, `--codex`, `--orbstack`, `--no-tools`, `--browser NAME`, `--whosaid-full`, `--no-desks`, `--cli C`, `--pubkey KEY|FILE`. It is idempotent and prints every step. The questions are read from `/dev/tty`, so they work under `curl | bash`; `--yes` or no terminal never asks.
