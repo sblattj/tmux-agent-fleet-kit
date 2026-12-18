@@ -1485,7 +1485,7 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   posts nothing, writes one post ticket `outbox/jira-mcp/<approval>/` (`body`, the exact approved Markdown, and `ticket.json`
   with id, approval, issue, bodyHash; mkdir, so once per approval) and exits 5. `send` then leaves the draft
   `delivery-unclear` with `mcpPost {attempt, issue, at}`, prints `POST-MCP ID issue=KEY attempt=A` and exits 0. The OUTBOX
-  desk runs `jira-body ID --attempt A` (OUTBOX only; prints the approved text once, after checking the ticket's body against
+  desk runs `jira-body ID --attempt A` (OUTBOX only; refused when DECIDE was taken over after the approval, #895; prints the approved text once, after checking the ticket's body against
   its own hash and the approval row's `bodyHash`; refused a second time, for another attempt, or after the grace), posts it with
   the Atlassian MCP add-comment tool with no comment id, reads it back and runs
   `jira-posted ID --attempt A --comment-id CID --readback-file F|-` (OUTBOX only, once per attempt, only after `jira-body`).
@@ -2269,8 +2269,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   both down: its own window, named deskB), deskB is tidied to `OK deskB layout: WATCH | LEARN over INBOX`, the
   `--dry-run` deskB lines append ` over INBOX`, and the last line carries ` / INBOX=%N` after LEARN while it runs.
   `fleet desks restart INBOX` works; `fleet tick` counts a missing INBOX as down only once it is opted in.
-- `fleet desks adopt DESK [--pane %N] [--dry-run]` (#824, `lib/fleet_desk_adopt.py`): DESK is DECIDE or OUTBOX (a roster row with
-  mode `desk`). ROUTE or the human only (the role guard refuses the rest; a caller whose own process chain holds a candidate
+- `fleet desks adopt DESK [--pane %N | --pid N] [--dry-run]` (#824, `lib/fleet_desk_adopt.py`): DESK is DECIDE or OUTBOX (a roster
+  row with mode `desk`, or the desk's own row in any mode, #895). ROUTE or the human only (the command checks it itself, so a
+  refusal is logged; a caller whose own process chain holds a candidate
   is refused: `a desk never adopts itself`). Candidates: panes tagged `@fleet-desk <role>`, or whose CLI command line holds the
   row's `session_id`, minus a pane the row already registers. The CLI process is the shallowest descendant of the pane process
   named claude, codex, opencode, kiro-cli or agy. None: refused, naming `--pane` and `fleet desks restart`; two or more: refused,
@@ -2280,6 +2281,28 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   while `adopted.pid` equals the row's pid, its start time is unchanged, and the row's pane is the adopted pane. `fleet tick`
   prints `WARN <DESK> desk runs in pane %N (pid P, cli), which the roster does not register: ...` per such desk (stderr under
   `--json`); `fleet doctor install` lists it as kind `desk-pane`, verdict `blocks`. `lib/fleet_desk_adopt.py warn|check DESK [--json]`.
+  Taking over a dead desk (#895): a row whose pid is recorded is replaced only when that desk is proven dead. Process: the pid
+  is in no process list, or is a zombie, and no other process resumes the row's session id,
+  is recorded with it by Claude Code, runs under the desk's name or was launched with its `FLEET_NAME` or role.
+  Pane: not on the fleet's tmux server, or its process ended, or the adopted session runs in it; and no process runs the desk's
+  launch script. Anything else is refused: `<DESK> is not proven dead: <why>. Nothing was adopted`. That covers a pid or pane id
+  something else holds, a row with no pid, a session alive outside tmux, a session record that can't be read, and tmux or ps not
+  answering. A session record more than 60 s older than its process is a crash's leftover (the pid was used again) and counts for
+  nothing, here and in the launcher's check that a name is free. A second live row of the role (one with no pid counts by its
+  pane) is refused, and so is a session that another roster row names, whatever CLI runs it: its session id anywhere in the command
+  line or in Claude Code's record, its name, or its `FLEET_NAME` in the process environment (a gone row of the desk's own role
+  aside). A live registered desk is refused with `registered already`, also for `--pane`. One lock (`.desk-adopt.lock`) runs
+  takeovers one at a time; under the roster lock the proof is made again, and the row is written only if it is still the one the
+  first proof read. A DECIDE takeover first voids every send card and unused approval in the
+  outbox (draft numbers are never reused); if that fails, nothing is adopted. When the
+  roster write itself fails, the cards are void all the same and a `not-adopted` line follows the `adopted` one. `$FLEET_STATE/desk-adoptions.jsonl` (mode 600) gets
+  one line per takeover and per refusal: `at, event: adopted|not-adopted|refused, desk, caller {by, why, env, pid}, old {pid, pane,
+  session_id, mode, ...}, new {pane, pid, ...}`, plus `proof {process, pane, session}` or `reason`.
+  The outbox refusal (`lib/fleet_desk_adopt.py way_in`) names, by state: the `fleet desks adopt` line for a session that can be
+  adopted; `fleet desks up --only DECIDE` for no row or a dead row nobody can take; `fleet stop DECIDE` to close it, then
+  `fleet desks up --only DECIDE`, for a pane still the desk's (`own`) whose registered session no longer runs in it;
+  where the live desk runs, with `fleet desks status`, when a live desk is found; `fleet desks status` when the pane can't be
+  told; and the pids to end first when leftovers hold the desk's name.
 - Idempotent: a desk whose roster pane is live is left alone (`<NAME> already live (pane %N)`); when all seven are live
   nothing changes (no launch, rename or tag). A dead right desk is relaunched split right of the live left one; a dead
   left desk is split beside the live right one and swapped to the left. The window is renamed `deskA`/`deskB`/`deskC` only

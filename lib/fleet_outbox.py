@@ -892,10 +892,12 @@ def require_sender(verb):
 
 
 def desk_repair(role):
-    """Issue #824: the refusal names the way out for a desk session the kit lost track of."""
-    name = (os.environ.get("FLEET_DECIDE") or "DECIDE") if role == "decide" else role.upper()
-    return ("If this session is the %s desk (resumed or started outside fleet desks up), %s; `fleet desks adopt %s "
-            "--dry-run` shows the pane it would take" % (name, adoption.repair_line(name), name))
+    """Issues #824, #895: the refusal names a command that works in the state the desk is in now."""
+    name = adoption.decide_name() if role == "decide" else role.upper()
+    try:
+        return adoption.way_in(name)
+    except Exception as e:  # a broken look must not hide the refusal itself
+        return "`fleet desks status` shows the desks (%s)" % type(e).__name__
 
 
 # ---- adapter ------------------------------------------------------------------------------------------------
@@ -2233,7 +2235,8 @@ def cmd_preview(a):
         done = desk.unclear_card(a, cfg)
         if done is not None:
             return done
-    held, shown = preview_card(a.id, cfg, a.card)
+    held, shown = preview_card(a.id, cfg, a.card, lambda: None if getattr(a, "from_info_pane", False)
+                               else require_sender("preview"))
     if held:
         # on stdout, the summary last: DECIDE shows the whole output and the info pane its last line
         for why in held:
@@ -2288,11 +2291,12 @@ def ask_auth_once(error):
         living.ask_auth([living.jira.BUILTIN], json.dumps({"reason": error.auth}))
 
 
-def preview_card(mid, cfg, card):
+def preview_card(mid, cfg, card, caller):
     """One showing of a draft, the path preview and cards share (#835): with card, read its cites again first
     (send.recheck_before_card), then give the shown version its number: the same number and version while the text,
     the way out and the showing are unchanged and fresh, else a new version with a fresh number. Returns (held, None)
-    when the card must wait, else ([], (result, ledger row, way, reason))."""
+    when the card must wait, else ([], (result, ledger row, way, reason)). caller() checks the caller once more under the
+    ledger lock (#895): a desk that was taken over since this command started gives out no number."""
     if card:
         mode = cfg["send"]["recheck_before_card"]
         held = recheck_before_card(mid) if mode != "off" else []
@@ -2303,6 +2307,7 @@ def preview_card(mid, cfg, card):
             return held, None
     chat = read_chat(mid, cfg)
     with checked_payload(mid, cfg, "preview") as (ledger, m, (binding, (text, masked), _, fingerprint)):
+        caller()
         approvals = read_send_approvals(mid)
         shown = m.get("sendPreview") or {}
         base = shown.get("replies")
@@ -2375,7 +2380,11 @@ def cmd_cards(a):
     """#835: every verified or staged draft's whole card, each numbered by its own showing, in one run. It never sends,
     approves, stages or copies; it records each shown version as preview --card does, and that path's cite re-check
     (#739) can turn a draft whose cite moved stale and ask its owner to look again, as any refresh pass does."""
-    card_caller("cards")
+    kind = card_caller("cards")
+
+    def still():  # #895: what outlives a desk that was taken over looks like a shell of the human's own
+        if card_caller("cards") != kind:
+            raise Fail("cards: this runs no longer in the live DECIDE desk, so it shows no card")
     cfg = load_config()
     with Locked():
         d = load_ledger()
@@ -2386,7 +2395,7 @@ def cmd_cards(a):
         try:
             if snapshot_active(d[mid]):
                 raise Fail("it is being sent right now; wait for the result")
-            held, out = preview_card(mid, cfg, True)
+            held, out = preview_card(mid, cfg, True, still)
         except Fail as e:
             skipped.append({"id": mid, "why": [str(e)]})
             continue
@@ -2566,6 +2575,60 @@ def cmd_repair_approvals(a):
             raise Fail("cannot replace the damaged approval history %s" % APPROVALS)
     print("OK removed %d damaged approval record(s); reconcile affected drafts before sending again" % len(damaged))
     return 0
+
+
+def void_for_takeover(name):
+    """Issue #895: another session takes the DECIDE desk over, so nothing shown or typed before counts after it. Every
+    open draft loses its card and gets a new revision (it keeps its text and its check, and the next card has a new
+    version and number), a closed one gets the new revision too, in case it is opened again (mark-unsent), and every approval nobody used is voided. Each row is marked, so an attempt that was under way
+    can't hand its approval on (living.not_sent). Damaged lines stay as they are and go on blocking. Returns the number
+    of cards voided."""
+    if not os.path.isdir(ODIR):
+        return 0
+    with Locked(30):
+        d = load_ledger()
+        rows, _damaged = approval_history()
+        save_preview_sequence(d, rows, allocate=False)  # no number that was shown comes back
+        gone = []
+        for m in d.values():
+            if not m.get("sendPreview") or m.get("state") == UNCLEAR:  # an unclear end drops its card: living.reopen
+                continue
+            living.new_revision(m)
+            if m.get("state") in OPEN:
+                gone.append(m)
+                m.pop("sendPreview")
+        used = {r["approval"] for r in rows if r["used"]}
+        at, out = iso(), []
+        try:
+            with open(APPROVALS, "rb") as f:
+                lines = f.readlines()
+        except FileNotFoundError:
+            lines = []
+        for raw in lines:
+            try:
+                row = json.loads(raw)
+                if not raw.endswith(b"\n") or not isinstance(row.get("id"), str) or not isinstance(row.get("approval"), str):
+                    raise ValueError("damaged")
+            except (ValueError, AttributeError, RecursionError):
+                out.append(raw)
+                continue
+            row.setdefault("takenOver", at)
+            if row["approval"] not in used:
+                row["voided"] = True
+            out.append(approval_record(row))
+        save_ledger(d)
+        if lines:
+            with tempfile.NamedTemporaryFile(dir=ODIR, prefix=".approval-takeover-", delete=False) as tmp:
+                try:
+                    tmp.writelines(out)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                    os.replace(tmp.name, APPROVALS)
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)
+        for m in gone:
+            log("card-voided", m, reason="%s was taken over by another session" % name)
+    return len(gone)
 
 
 def verify_typed_turn(turn_id, words, shown, approvals, required, frontend=None):

@@ -83,6 +83,8 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    thread, attachment names and bytes, and adapter configuration. The preview can be approved for two hours, and
    the approval can be dispatched for two hours from approval, using the system clock. Invalid adapter timeout settings
    are refused before the approval is spent. A drop voids the approval permanently.
+   So does a takeover of a dead DECIDE desk (`fleet desks adopt DECIDE`, #895): it voids every card and unused approval
+   before the new desk is registered, and a send already under way hands no approval on when it fails.
    A confirmed adapter receipt records delivery. For a draft copied by hand or with unclear
    delivery the human types `sent NUMBER` or `not sent NUMBER` in DECIDE. For a copied draft DECIDE records `sent` with
    `fleet outbox mark-sent ID --version VERSION`, and `not sent` leaves it open. For an unclear delivery it records
