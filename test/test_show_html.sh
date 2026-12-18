@@ -171,6 +171,21 @@ t "term: the helper exits non-zero on TERM" [ "$rc" != 0 ]
 t "term: browser and child gone after TERM" [ -z "$(alive_pids)" ]
 t "term: the profile is removed after TERM" [ -z "$(ls -A "$T/w1")" ]
 
+# TERM to `fleet show` itself (the real entry point), for a capture and for --sections (profile in TMPDIR)
+gone_within() { local n=0; while [ "$n" -lt 150 ]; do [ -z "$(alive_pids)" ] && tmp_empty && return 0; sleep 0.1; n=$((n+1)); done; return 1; }
+for mode in capture sections; do
+  reset_logs
+  if [ "$mode" = sections ]; then set -- --sections; else set --; fi
+  FAKE_HANG=1 FAKE_CHILD=1 FLEET_SHOW_HTML_TIMEOUT=60 FLEET_SHOW_BROWSER=$FAKE "$FLEET" show "$PAGE" "$@" >/dev/null 2>&1 &
+  sp=$!
+  n=0; while [ "$n" -lt 100 ] && ! grep -q Page.navigate "$LOG/cdp.jsonl" 2>/dev/null; do sleep 0.1; n=$((n+1)); done
+  t "term show $mode: fleet show reached Page.navigate" grep -q Page.navigate "$LOG/cdp.jsonl"
+  kill -TERM "$sp" 2>/dev/null; wait "$sp"; rc=$?
+  t "term show $mode: fleet show exits non-zero on TERM" [ "$rc" != 0 ]
+  t "term show $mode: browser, child, profile and work dir all gone within 15 s" gone_within
+done
+set --
+
 # ======================================================== 6. unchanged paths
 FLEET_SHOW_BROWSER=$FAKE "$FLEET" show "$T/bin/chafa" --section 1 >/dev/null 2>"$T/err"; rc=$?
 t "other: --section on a non-drawing, non-page file still refused" bash -c '[ "$1" = 2 ] && grep -q "take an .excalidraw drawing" "$2"' _ "$rc" "$T/err"

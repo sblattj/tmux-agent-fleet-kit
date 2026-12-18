@@ -100,8 +100,21 @@ if [ "$excal" = 0 ] && [ "$html" = 0 ] && { [ -n "$section" ] || [ "$list_sectio
 fi
 EXPORT="python3 $ROOT/lib/fleet_excalidraw_svg.py"
 HTMLCAP="python3 $ROOT/lib/fleet_show_html.py"
+# #912: the capture runs as a child we wait on, so a TERM, Ctrl-C or HUP to fleet show reaches it at once (bash defers
+# its own traps while a foreground child runs) and the helper stops its browser before WORK goes
+htmlcap() {
+  local rc=0
+  $HTMLCAP "$@" &
+  cap_pid=$!
+  trap 'kill -TERM "$cap_pid" 2>/dev/null; wait "$cap_pid" 2>/dev/null; exit 143' TERM
+  trap 'kill -TERM "$cap_pid" 2>/dev/null; wait "$cap_pid" 2>/dev/null; exit 130' INT
+  trap 'kill -TERM "$cap_pid" 2>/dev/null; wait "$cap_pid" 2>/dev/null; exit 129' HUP
+  wait "$cap_pid" || rc=$?
+  trap - TERM INT HUP
+  return "$rc"
+}
 if [ "$list_sections" = 1 ]; then
-  if [ "$html" = 1 ]; then $HTMLCAP "$img" --sections; else $EXPORT "$img" --sections; fi
+  if [ "$html" = 1 ]; then htmlcap "$img" --sections; else $EXPORT "$img" --sections; fi
   exit $?
 fi
 
@@ -135,7 +148,8 @@ pagesecs=
 if [ "$html" = 1 ]; then
   # #912: the helper starts and stops its own browser (and removes its profile, under WORK) before we draw
   WORK=$(mktemp -d "${TMPDIR:-/tmp}/fleet-show.XXXXXX") || die "no temp dir for the page capture"
-  out=$($HTMLCAP "$img" "$WORK" ${section:+--section "$section"}) || exit 2
+  htmlcap "$img" "$WORK" ${section:+--section "$section"} > "$WORK/capture.out" || exit 2
+  out=$(cat "$WORK/capture.out")
   [ -s "$WORK/page.png" ] || die "the page capture wrote no PNG"
   src=$WORK/page.png
   pagesize=$(printf '%s\n' "$out" | awk -F'\t' '$1=="page"{print $2}')
