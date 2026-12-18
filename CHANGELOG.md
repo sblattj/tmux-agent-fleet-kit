@@ -12,6 +12,8 @@
 
 - On Linux and WSL the tools step installs whosaid 1.75.7 (its own pin, deps/tools/whosaid-linux.json); the Mac keeps 1.75.3.
 
+- The tools step installs the agent-chandlery skills at v0.1.0, pinned by tag and commit in deps/tools/agent-chandlery.json (refs #872).
+
 ### Fixed
 
 - A bootstrap rerun no longer rewrites `~/.local/state/fleet/bootstrap-root.sh` when only its `written ... on <date>` line would change (refs #916). The stamp goes to the minute, so a rerun that crossed a minute boundary changed the state dir, and the "rerun changes nothing" checks in `test/test_bootstrap_new_person.sh` and the new Linux test failed now and then. The new script is written to a temp file and kept only when anything other than that line differs. A test backdates the stamp and fails without the fix.
