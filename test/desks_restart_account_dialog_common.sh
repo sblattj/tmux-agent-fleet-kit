@@ -18,9 +18,13 @@ export FLEET_STOP_WAIT=0  # every stop here ends the stub CLI as a leftover pid 
 export FLEET_BG_SESSION=dradbg
 export FLEET_DESK_PASSTHROUGH=0
 export FLEET_PROOF_TIMEOUT=20
-unset FLEET_ROLE FLEET_NAME TMUX TMUX_PANE FLEET_BIN FLEET_NO_DESKS FLEET_DESKS_LOCK_HOLDER FLEET_DESKS_LOCK_WAIT
+# issue #926: never the runner's own roles.toml (a lane's FLEET_CONFIG_DIR is the box's config, where account_dialog
+# may be on): an empty file here is the kit default, account_dialog off
+export FLEET_CONFIG_DIR=$T/config FLEET_ROLES_FILE=$T/roles.toml
+unset FLEET_ROLE FLEET_NAME TMUX TMUX_PANE FLEET_BIN FLEET_NO_DESKS FLEET_DESKS_LOCK_HOLDER FLEET_DESKS_LOCK_WAIT FLEET_ROLES_DIR
 W=$T/work
-mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$FLEET_CLAUDE_HOME/sessions" "$W" "$T/bin"
+mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$FLEET_CLAUDE_HOME/projects/slug" "$FLEET_CLAUDE_HOME/sessions" "$W" "$T/bin"
+: > "$FLEET_ROLES_FILE"
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?
