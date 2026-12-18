@@ -1961,36 +1961,6 @@ fleet attach --only-me          # the same on attach (alias --detach-others); fr
 
 Yours is the client that typed last on the session of the pane you run it from, and only when your shell's tty is that pane's tty, so a `TMUX_PANE` carried in from another tmux server never picks one. With no keeper (run outside a fleet pane, or two clients typed in the same second) a real run detaches nothing and exits 2; pass `--keep`. It only runs `tmux detach-client`, never `-P` and never a kill, so the other device's shell stays and it can attach again. Lanes may only `--dry-run`.
 
-### A new Windows PC
-
-The fleet runs in Linux, so on Windows one PowerShell script, `install/windows/bootstrap.ps1`, sets up WSL (Windows Subsystem for Linux) with Ubuntu and then runs the bootstrap above inside it. Open PowerShell (not as administrator) and run:
-
-```powershell
-irm https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/install/windows/bootstrap.ps1 | iex
-# print every step, change nothing:
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/install/windows/bootstrap.ps1))) -DryRun
-```
-
-It walks nine steps and says what each one did:
-
-1. **windows**: checks the build. WSL needs Windows 10 2004 (build 19041) or newer; mirrored networking needs Windows 11 22H2 (build 22621).
-2. **wsl**: installs WSL 2 (`wsl --install --no-distribution`, behind one admin prompt). When Windows wants a restart, it saves a copy of itself, registers it to run once at the next sign-in with the same options, asks you to restart, and exits 3.
-3. **distro**: installs Ubuntu (or reuses it), creates your Linux user (Linux asks for its password) and makes it the default user.
-4. **network**: adds `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig` (other settings kept), then `wsl --shutdown` so it takes effect. With it, Linux reaches the Windows browser's debug port on 127.0.0.1. No port proxy is added: it would open the port to the network.
-5. **browser**: picks an installed Chromium browser (Edge, Chrome, Brave or Vivaldi) and writes `%LOCALAPPDATA%\fleet-bootstrap\fleet-cdp-browser.cmd` plus a Start menu shortcut, "Fleet CDP browser". It starts the browser with `--remote-debugging-port` on loopback and its own profile, `%LOCALAPPDATA%\cdp-toolkit\<browser>-profile`, the one cdp-toolkit's `cdp browser-launch` uses, so sign in to your sites there once.
-6. **cdp env**: puts `export CDP_PORT=9222 CDP_BROWSER_APP=<browser>` (and `<BROWSER>_BIN`, the browser's path as Linux sees it) in a marked block in `~/.bashrc`, and `~/.zshenv` when your login shell is zsh. It never sets `CDP_BASE`: cdp-toolkit finds the Windows host itself.
-7. **kit**: runs the kit's `install/linux-root.sh` as root, then `bootstrap.sh --no-desks` as your user, from the latest release.
-8. **claude**: installs Git for Windows (winget) and Claude Code for PowerShell when they are missing.
-9. **check**: starts the browser and checks Linux reaches its debug port.
-
-Options: `-DryRun`, `-Yes` (no questions, `bootstrap.sh`'s included: it gets `--yes`), `-Distro`, `-LinuxUser`, `-Browser edge|chrome|brave|vivaldi`, `-Port` (default 9222), `-Wsl1` (for a PC or VM where WSL 2 cannot start; WSL 1 shares localhost with Windows), `-NoBrowser`, `-NoClaude`, `-NoKit`, and `-BootstrapArgs`, handed to `bootstrap.sh`:
-
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/install/windows/bootstrap.ps1))) -BootstrapArgs '--human','Alex Lee','--github-user','alexlee'
-```
-
-A rerun changes nothing that is already set up. Exit codes: 0 done, 1 a step failed, 2 bad usage, 3 restart Windows and it carries on. On Windows 10 with WSL 2 there is no mirrored networking; the script warns, and Linux reaching the browser is left to cdp-toolkit.
-
 ## Remote attach (phone or tablet)
 
 `fleet remote` lets you follow a run, answer DECIDE or read a lane from a phone or tablet (Blink Shell, Termius) over ssh + mosh on a private overlay network: ZeroTier, Tailscale, or any VPN that gives this host a private address. It never opens anything to the public internet itself.

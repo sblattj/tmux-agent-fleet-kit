@@ -1,5 +1,5 @@
 <#
-bootstrap.ps1: set up tmux-agent-fleet-kit on a Windows PC (issue Q1265 starter, see README "New Windows PC").
+bootstrap.ps1: set up tmux-agent-fleet-kit on a Windows PC (issue Q1265 starter, see docs/ui/windows.md).
 The fleet itself runs in Linux under WSL; this script gets Windows ready for it and then runs the kit's own
 bootstrap.sh inside WSL.
 

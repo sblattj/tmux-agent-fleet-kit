@@ -19,7 +19,8 @@ check() { if "$@"; then pass "$label"; else fail "$label"; fi; }
 if [ -f "$PS1F" ]; then pass "install/windows/bootstrap.ps1 exists"; else fail "install/windows/bootstrap.ps1 exists"; fi
 if [ -f "$PS1F" ] && ! LC_ALL=C grep -q '[^ -~	]' "$PS1F"; then pass "bootstrap.ps1 is plain ASCII"; else fail "bootstrap.ps1 is plain ASCII"; fi
 if [ -f "$PS1F" ] && ! grep -qE "/$(printf Users)/|/home/[a-z]|C:[\\\\]$(printf Users)[\\\\][A-Za-z]" "$PS1F"; then pass "bootstrap.ps1 names no home path"; else fail "bootstrap.ps1 names no home path"; fi
-if grep -q 'install/windows/bootstrap.ps1' "$ROOT/README.md"; then pass "README names the Windows starter"; else fail "README names the Windows starter"; fi
+# Q1297: the README section waits for the real PC check; docs/ui/windows.md names the starter meanwhile
+if grep -q 'install/windows/bootstrap.ps1' "$ROOT/docs/ui/windows.md"; then pass "docs/ui/windows.md names the Windows starter"; else fail "docs/ui/windows.md names the Windows starter"; fi
 
 PWSH=${FLEET_TEST_PWSH:-$(command -v pwsh 2>/dev/null || true)}
 if [ -z "$PWSH" ] || ! "$PWSH" -NoProfile -c 'exit 0' >/dev/null 2>&1; then
