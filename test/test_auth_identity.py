@@ -552,11 +552,13 @@ class TestWebTabs(IdentityCase):
         self.assertEqual(self.cdp.browser_calls, ["Target.getTargets"], "nothing but the listing on the browser")
 
     def test_a_dead_tab_listed_first_is_skipped_fast(self):
+        self.env["FLEET_AUTH_WHOAMI_SECS"] = "20"  # with no probe the stall would cost 10 s or more
         self.use([{"id": DEAD, "type": "page", "mode": "stall"}, {"id": VIS, "type": "page", "login": "example-user"}])
         rc, out, secs = self.end_ok()
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.ended()["identityMatch"], "match")
-        self.assertLess(secs, 4.5, "the dead tab cost the whole bound")
+        self.assertLess(secs, 8, "the dead tab was not skipped by the probe")
+        self.assertIn((DEAD, "1"), self.cdp.evals, "the dead tab was tried first, not sorted away")
         self.assertNotIn(DEAD, self.cdp.read_in(), "the profile read never ran in the dead tab")
 
     def test_a_tab_with_no_answer_falls_through_to_the_next(self):
