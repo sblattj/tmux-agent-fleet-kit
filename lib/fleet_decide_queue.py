@@ -196,7 +196,10 @@ def card_lines(card, row, width):
     if asker_text and columns(title) + columns(asker_text) + 2 <= width:
         title += "  " + asker_text
         asker_text = ""
-    groups = [[clip(title, width)], wrap(asker_text, width, "  ", "  "),
+    joined = row.get("joinedWith") or []
+    joined_text = ("Joined with %s: one answer answers %s, each asker under its own id"
+                   % (", ".join(plain(cid) for cid in joined), "both" if len(joined) == 1 else "all")) if joined else ""
+    groups = [[clip(title, width)], wrap(asker_text, width, "  ", "  "), wrap(joined_text, width, "  ", "  "),
               wrap("Version: " + mesh.decision_version(row), width, "  ", "  "),
               wrap(card["question"] or "(question unavailable)", width, "  ", "  ")]
     for option in card["options"]:

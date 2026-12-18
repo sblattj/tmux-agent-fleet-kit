@@ -192,6 +192,8 @@ function card(c) {
     el("span", { class: "id", text: c.id }), srcBadge(c.watch), el("span", { text: "from " + c.from }), fromBadge(c), el("span", { text: c.ago }),
     c.task ? el("span", { class: "badge b-task", text: "task: a yes forwards it to ROUTE" }) : null,
     c.alsoAskedBy.length ? el("span", { class: "also", text: "also asked by " + c.alsoAskedBy.join(", ") }) : null,
+    (c.joinedWith || []).length
+      ? el("span", { class: "also", text: "joined with " + c.joinedWith.join(", ") + ": one answer answers each" }) : null,
     c.dupIds.length ? el("span", { text: "(dups: " + c.dupIds.join(", ") + ")" }) : null));
   if (c.watch && c.watch.ref) node.appendChild(el("div", { class: "src" }, srcLink(c.watch)));
   node.appendChild(el("div", { class: "q", text: c.question }));

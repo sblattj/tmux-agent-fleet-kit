@@ -260,6 +260,7 @@ def call_entry(row, now=None, roster=None):
             "stale": info["stale"], "dueAt": info["dueAt"], "subject": mesh.subject_text(row.get("subject")) or None,
             "policy": row.get("policy") or None,  # issue #552: the PR action policy row that prefilled the rec
             "topic": topic, "topicFrom": topic_from,
+            "joinedWith": list(row.get("joinedWith") or []),  # issue #925: one answer answers every joined call
             **({"returnedFromTable": table} if table.get("state") == "returned" else {})}
 
 
@@ -381,7 +382,14 @@ def _header(e, width):
         parts.append(e["sourceTag"])
     if e.get("topic") and e.get("topicFrom") != "lane":  # a topic taken from the asker only repeats `by`
         parts.append("topic " + str(e["topic"]))
+    if e.get("joinedWith"):
+        parts.append(joined_mark(e))
     return _parts_wrap(parts, width)
+
+
+def joined_mark(e):
+    """`joined Q16` (issue #925): this call and the named ones take one answer, each asker under its own ID."""
+    return "joined " + " ".join(str(cid) for cid in e.get("joinedWith") or [])
 
 
 def _option_text(o):
@@ -495,7 +503,7 @@ def lc_entry(e, row=None, now=None):
             "dueSoon": bool(not e["stale"] and left is not None and 0 < left <= LC_DUE_SOON),
             "dueIn": stale.short_dur(left) if left is not None and left > 0 else None,
             "posts": posts, "unchecked": unchecked, "urgent": urgent,
-            "topic": e.get("topic"), "topicFrom": e.get("topicFrom"),
+            "topic": e.get("topic"), "topicFrom": e.get("topicFrom"), "joinedWith": e.get("joinedWith") or [],
             "cheap": bool(e["rec"] and not e["stale"] and not posts and not unchecked and not urgent)}
 
 
@@ -525,7 +533,10 @@ def lc_groups(rows, by="subject"):
             for a in c["askers"] or ([c["asker"]] if c["asker"] else []):
                 if a not in askers:
                     askers.append(a)
-        cheap = [c for c in calls if c["cheap"]]
+        cheap = []
+        for c in calls:  # issue #925: a joined call is answered with its partner, so a batch names only the first
+            if c["cheap"] and not set(c.get("joinedWith") or []) & {x["id"] for x in cheap}:
+                cheap.append(c)
         letters = {c["rec"] for c in cheap}
         batch = expands = None
         if len(cheap) >= 2:
@@ -549,6 +560,8 @@ def _lc_line(r, id_w, age_w, width):
     mark = "STALE" if r["stale"] else ("due " + r["dueIn"]) if r["dueSoon"] else ""
     head = "  " + plain(r["id"]).ljust(id_w) + "  " + (r["age"] or "?").rjust(age_w) + " " + mark.ljust(7) + "  "
     tail = [_lc_rec_mark(r)]
+    if r.get("joinedWith"):
+        tail.insert(0, joined_mark(r))
     for flag, on in (("posts", r["posts"]), ("URGENT", r["urgent"]),
                      ("%d unchecked" % r["unchecked"], r["unchecked"])):
         if on and columns(head) + LC_QUESTION_MIN + 2 + columns(" ".join([flag] + tail)) <= width:
@@ -671,7 +684,7 @@ def lr_entry(e, row=None):
             "options": len(e["options"]), "rec": asker, "recText": text(asker) if asker else None,
             "deskRec": desk, "deskRecText": text(desk) if desk else None, "cardRec": card,
             "policyRow": pol.get("row") if desk else None, "pickVersion": e.get("pickVersion"),
-            "topic": e.get("topic"), "topicFrom": e.get("topicFrom")}
+            "topic": e.get("topic"), "topicFrom": e.get("topicFrom"), "joinedWith": e.get("joinedWith") or []}
 
 
 def lr_calls(warnings=None):
@@ -696,6 +709,8 @@ def _lr_line(r, id_w, age_w, width):
         parts = [["rec %s: " % plain(r["rec"]), plain(r["recText"])] if r["rec"] else ["no rec", None]]
     if r["deskRec"]:
         parts.append(["DECIDE %s: " % plain(r["deskRec"]), plain(r["deskRecText"])])
+    if r.get("joinedWith"):
+        parts.append([plain(joined_mark(r)), None])
     room = width - columns(head) - sum(columns(p[0]) for p in parts) - 2 * (len(parts) - 1)
     texts = [p[1] for p in parts if p[1] is not None]
     if texts and room > 0:

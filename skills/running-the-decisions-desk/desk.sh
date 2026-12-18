@@ -19,7 +19,9 @@
 #   desk.sh overtaken <id> <reason>                    events overtook the call: close it without an answer (issue #384);
 #                                                      runs `fleet decisions overtaken`. No decision, no log line, no
 #                                                      lane woken; works on a stale call or one whose subject moved.
-#   desk.sh relayto <id> add|set <session...>          second asker (add), or asker stopped (set ROUTE)
+#   desk.sh join <id> <id>... | join --undo <id>      same call from two lanes: one answer to any answers all, each
+#                                                      asker under its own id; runs `fleet decisions join` (issue #925)
+#   desk.sh relayto <id> add|set <session...>          second asker of a goal-only call (add), or asker stopped (set ROUTE)
 # Ids: one id per call across decisions.jsonl and the goal file (issue #58); an old desk id (an alias) also works.
 # Env: FLEET_DESK_GOAL  the desk goal file (default: $FLEET_STATE/desk.goal.json)
 #      FLEET_MESH_PY    lib/fleet_mesh.py of the kit (default: next to this repo, else next to `fleet` on PATH)
@@ -223,14 +225,16 @@ case $cmd in
         mesh check-store "$id" || exit $?
         apply --arg id "$id" --argjson x "$fields" --arg chg "$id closed as overtaken, not answered" --arg why "$(jq -r '.overtakenReason' <<<"$fields")" \
           "(.[\$k][]|select(.id==\$id)) |= (. + (\$x|{status:\"overtaken\",overtakenReason,overtakenBy,overtakenAt})) $log" ;;
+  join) kit_fleet  # issue #925: the join lives in decisions.jsonl; the role check is in the CLI
+        FLEET_DESK_GOAL=$f FLEET_GOAL_BIN=$v "$fb" decisions join "$@" ;;
   relayto) id=$(need_gid "$1") mode=$2; shift 2; rt=$(to_json "$@")
         mesh check-store "$id" || exit $?
         if row=$(mesh get "$id" 2>/dev/null) && jq -e '.laneCall' <<<"$row" >/dev/null; then
-          echo "refused: $id uses the store's asker list. Ask ROUTE to route the existing call." >&2
+          echo "refused: $id uses the store's asker list. Same call from another lane: \`fleet decisions join $id <other id>\`; else ask ROUTE to route the existing call." >&2
           exit 4
         fi
         case $mode in add) expr='.relayTo=((.relayTo//[])+$rt|unique)';; set) expr='.relayTo=$rt';; *) echo "mode must be add|set"; exit 2;; esac
         apply --arg id "$id" --argjson rt "$rt" --arg chg "Relay targets for $id: $mode $*" --arg why "duplicate asker or stopped session" \
           "(.[\$k][]|select(.id==\$id)) |= ($expr) $log" ;;
-  *) sed -n '2,29p' "$0"; exit 2 ;;
+  *) sed -n '2,31p' "$0"; exit 2 ;;
 esac
