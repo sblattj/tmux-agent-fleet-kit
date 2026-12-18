@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed
+
+- A test stopped mid-run no longer leaves its tmux server and scratch dir running (fixes #913). `test/test_info_pane_send.py` run directly and stopped with TERM kept its private server, and its `fleet info-pane --watch 1` with it, because tmux servers leave the test's process group and unittest cleanups do not run on a signal.
+  - New `guard_own_tmux` and `reap_dead_owners` in `test/own_tmux.py`. The guard stops the test's own server and removes its dirs on TERM, HUP, INT or exit; the reaper, at the next run's start, removes what a KILLed run left, and never what a live run owns.
+  - Every python test that starts a real tmux server uses both (34 files).
+  - `test/desks_layout_common.sh` and `test/roles_common.sh` trap TERM, HUP and INT, so a stopped shell suite runs its cleanup and exits 143, 129 or 130. An INT to `test_desks_layout.sh` used to let it run on to the end and exit 0.
+  - New `test/test_own_tmux_guard.py`: TERM, HUP, INT and exit through the guard, the reaper with a live-owner control, and the real `test_info_pane_send.py` stopped with TERM and KILL mid-run.
+
 ## v1.0.34 (2026-12-17)
 
 ### Upgrade step
