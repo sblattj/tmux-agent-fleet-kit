@@ -20,6 +20,8 @@
   fleet roles claude-window             the CLAUDE_CODE_AUTO_COMPACT_WINDOW a Claude launch exports (issue #603): the
                                         Claude threshold plus Claude's 33000 autocompact buffer, so the lane compacts
                                         at the threshold (on a model whose window is smaller, at its window minus 33000)
+  fleet roles mcp-deny ROLE             the JSON list of MCP server names [mcp_deny] leaves out of ROLE's Claude lanes
+                                        (issue #920; [] when none); the launcher merges it as deniedMcpServers
   fleet roles check [--json]            validate the file: exit 0 valid or no file, 1 with one
                                         `roles.toml:LINE: key K: why` line per bad key (issue #676)
   (`fleet doctor roles` runs the same check next to the install findings.)
@@ -93,6 +95,9 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   [compact.codex]        # per-CLI override (claude, codex, opencode, kiro, agy); wins over [compact] for that CLI
   threshold = 150000
 
+  [mcp_deny]             # issue #920: MCP servers this box leaves out of a Claude role's lanes (merged into the lane's
+  decide = ["oss-search"]  # --settings as deniedMcpServers); a role key or default; the fleet server can't be listed
+
   [local_models]         # issue #760: OpenCode lanes on a model served on the box (off by default; --model local[:NAME])
   enabled = true         # kit default false
   endpoint = "http://127.0.0.1:8090/v1"   # an OpenAI-compatible base URL
@@ -151,10 +156,14 @@ KIT_MODEL = {"claude": "opus"}
 # issue #345: the kit's own wake per role (unset for the rest: today's role-file duties). INBOX polls, so it needs a
 # timer; the cost-mode wake preset never names it, so the mode never turns its poll into event
 KIT_WAKE = {"inbox": "cron:15m"}
-TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli", "compact", "local_models", "cache", "burn")
+TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli", "compact", "local_models", "cache", "burn",
+          "mcp_deny")
 # issue #915: [burn], fleet burn's opt-in dollar estimate (off by default: tokens only). lib/fleet_burn.py reads it
 BURN_KEYS = ("dollars", "price_multiplier", "daily_cap_usd")
 KIT_BURN = {"dollars": False, "price_multiplier": 1.0, "daily_cap_usd": 0}
+# issue #920: [mcp_deny] names MCP servers by their configured name; the kit's own server carries the mesh, never left out
+_MCP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]*$")
+MCP_KEEP = ("fleet", "plugin:fleet:fleet")
 CLIS = ("claude", "codex", "opencode", "kiro", "agy")
 # Q844: [compact] threshold and [compact.CLI] threshold, the token count kit-launched lanes and desks compact at
 COMPACT_TABLES = tuple("compact.%s" % c for c in CLIS)
@@ -828,6 +837,16 @@ def validate(doc):
             if v not in CACHE_TTLS:
                 raise RolesError(n, "cache.%s" % k, "\"5m\", \"1h\" or \"auto\" (Claude Code takes only 5m or 1h)")
         s["cache"] = {k: v for k, (v, _) in t.items()}
+    if "mcp_deny" in doc:
+        t = doc["mcp_deny"]
+        _role_keys(t, "mcp_deny", ROLES)
+        for k, (v, n) in t.items():
+            if not isinstance(v, list) or not all(isinstance(x, str) and _MCP_NAME.match(x) for x in v):
+                raise RolesError(n, "mcp_deny.%s" % k, "a list of MCP server names, e.g. [\"oss-search\"]")
+            for x in v:
+                if x in MCP_KEEP:
+                    raise RolesError(n, "mcp_deny.%s" % k, "%s is the fleet's own server (the mesh); it stays on" % x)
+        s["mcp_deny"] = {k: v for k, (v, _) in t.items()}
     if "cli" in doc:
         t = doc["cli"]
         for k, (v, n) in t.items():
@@ -924,6 +943,14 @@ def _per_role(s, setting, role):
             return None
         return t["default"]
     return None
+
+
+def mcp_deny(role, settings=None):
+    """Issue #920: the MCP server names [mcp_deny] leaves out of ROLE's Claude lanes (role key, else default), [] when
+    none. Deduped, file order kept."""
+    s = load(warn=False)[0] if settings is None else settings
+    v = _per_role(s, "mcp_deny", role) or []
+    return list(dict.fromkeys(v))
 
 
 def _cli_value(s, setting, role, cli):
@@ -1480,7 +1507,14 @@ def main(argv):
         cols = [val] + ([src] if source else []) + ([reason] if why or (source and src == "auto") else [])
         print("\t".join(cols))
         return 0
-    sys.stderr.write("fleet roles: unknown verb %s (path|show|get|check)\n" % verb)
+    if verb == "mcp-deny":  # issue #920: the JSON list the launcher merges into a Claude lane's deniedMcpServers
+        if len(rest) != 1:
+            sys.stderr.write("usage: fleet roles mcp-deny ROLE\n")
+            return 2
+        s, _, _ = load()
+        print(json.dumps(mcp_deny(rest[0].lower(), s)))
+        return 0
+    sys.stderr.write("fleet roles: unknown verb %s (path|show|get|check|mcp-deny)\n" % verb)
     return 2
 
 

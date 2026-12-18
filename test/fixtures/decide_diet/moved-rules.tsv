@@ -1,0 +1,47 @@
+from_file	to_file	kind	phrase	old_phrase
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- PR action policy (#552): a PR call can arrive with its rec already moved by a row of `pr	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- If the desk vanished from the roster: a fresh desk with `fleet desks up` (it relaunches	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- **A held task call comes back for a real pick.** A task call closed with a hold ("wait u	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- **Waking a lane that peer_send just reopened.** `decision_answer` / `peer_send` to a par	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- `ANSWERED-ELSEWHERE` frontends: the info pane's calls view, the lc TUI, the page or the	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- Lessons: `fleet decisions learn <id>` is also `l` in `fleet decisions tui` and "Learn th	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- Drafts: `fleet outbox mark-unsent ID --reason R` puts the draft back so `send 3` works a	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- A draft stopped by a new reply (#890): the line gives how many messages came and when, n	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- Info pane approval (#683): in the info pane's outbox view `enter` shows the same card an	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- Account routing: INBOX (email and chat) is opt-in. Where `fleet inbox routing status` sa	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- PR sweep: the full line is `PR-SWEEP <n> pending: <key>(as=..,host=..) ... file=<snapsho	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- Intake: a candidate whose owner keys or sidecar row name someone other than the human op	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- Refused picks: a pick on a call's irreversible option is refused when its pinned PR move	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- Probes: `fleet probe due --start` runs the hourly ones (it skips while LISTEN's auto swi	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- Call findings: `CALL-FINDING`, `CALL-PROBE-STOPPED`, `CALL-PROBE-NONE` and `CALL-FINDING	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- Calendar conflicts: `CAL-CONFLICT <key> [changed] <event A> x <event B> options=keep|mov	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- AUTH: AUTH posts one `AUTH heads-up: sign-in A<n> ...` line before each sign-in; show it	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- Restart: `fleet desks restart DECIDE` waits until DECIDE is idle, then resumes the same	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	moved	- Tabling: `fleet table call Qn --until ISO-TIME --reason TEXT --note TEXT` or `--event KI	
+skills/running-the-decisions-desk/SKILL.md	skills/running-the-decisions-desk/rare-cases.md	reworded	A browser task you handed off with `fleet browser-job request` sends its result back to DECIDE	BROWSE sends the result of a browser task back to DECIDE.
+roles/decide.md	skills/running-the-decisions-desk/rare-cases.md	moved	After a `limit-resume` inbox line (you stopped on Claude's usage limit), check the real state	
+roles/decide.md	skills/running-the-decisions-desk/rare-cases.md	moved	`fleet decisions queue mode quiet` or `mode classic` switches views; a bare `mode` only shows it.	
+roles/decide.codex.toml	skills/running-the-decisions-desk/rare-cases.md	moved	After a `limit-resume` inbox line (you stopped on Claude's usage limit), check the real state	
+roles/decide.codex.toml	skills/running-the-decisions-desk/rare-cases.md	moved	`fleet decisions queue mode quiet` or `mode classic` switches views; a bare `mode` only shows it.	
+roles/decide.md	roles/decide.md	reworded	to `fleet browser-job request --text "<the task>"` (or `--text-file F`; exit 3: browser jobs are off on this box) and keep working; the result comes back to you; never drive the browser yourself.	Hand a browser task (page, screenshot, form) to BROWSE with `peer_send` and keep working; never drive the browser yourself.
+roles/decide.codex.toml	roles/decide.codex.toml	reworded	to `fleet browser-job request --text "<the task>"` (or `--text-file F`; exit 3: browser jobs are off on this box) and keep working; the result comes back to you; never drive the browser yourself.	Hand a browser task (page, screenshot, form) to BROWSE with `peer_send` and keep working; never drive the browser yourself.
+rules/AGENTS.fleet.md	roles/route.md	moved	No park with an unread inbox message under 1 hour old, or a background command running in a Claude worker (`keep-shell`).	
+rules/AGENTS.fleet.md	roles/route.codex.toml	moved	No park with an unread inbox message under 1 hour old, or a background command running in a Claude worker (`keep-shell`).	
+rules/AGENTS.fleet.md	roles/route.md	moved	A goal-less worker is parked or kept only by	
+rules/AGENTS.fleet.md	roles/route.codex.toml	moved	A goal-less worker is parked or kept only by	
+rules/AGENTS.fleet.md	roles/route.md	moved	moves a parked tmux worker to another CLI with `fleet move NAME --cli CLI` (`--dry-run` plan, `--back` back to the previous session after parking, `--recover` after an interrupted move); goal file and inbox stay.	
+rules/AGENTS.fleet.md	roles/route.codex.toml	moved	moves a parked tmux worker to another CLI with `fleet move NAME --cli CLI` (`--dry-run` plan, `--back` back to the previous session after parking, `--recover` after an interrupted move); goal file and inbox stay.	
+rules/AGENTS.fleet.md	roles/route.md	moved	A parked lane keeps its roster entry and session.	
+rules/AGENTS.fleet.md	roles/route.codex.toml	moved	A parked lane keeps its roster entry and session.	
+rules/AGENTS.fleet.md	roles/route.md	moved	resumes the same session id; `--fresh` (from a handoff) only with a reason: context too big, transcript missing, or stale.	
+rules/AGENTS.fleet.md	roles/route.codex.toml	moved	resumes the same session id; `--fresh` (from a handoff) only with a reason: context too big, transcript missing, or stale.	
+rules/AGENTS.fleet.md	roles/route.md	moved	No handoff file: `fleet handoff NAME` makes one from the transcript.	
+rules/AGENTS.fleet.md	roles/route.codex.toml	moved	No handoff file: `fleet handoff NAME` makes one from the transcript.	
+rules/AGENTS.fleet.md	roles/route.md	moved	`fleet tick` shows who is due to park. `fleet cleanup` (dry run) finds quiet goal-less workers, orphan windows and processes, dead roster entries; `--apply` acts, archiving the roster first.	
+rules/AGENTS.fleet.md	roles/route.codex.toml	moved	`fleet tick` shows who is due to park. `fleet cleanup` (dry run) finds quiet goal-less workers, orphan windows and processes, dead roster entries; `--apply` acts, archiving the roster first.	
+rules/AGENTS.fleet.md	roles/route.md	moved	When a finished lane's report lists follow-ups that need	
+rules/AGENTS.fleet.md	roles/route.codex.toml	moved	When a finished lane's report lists follow-ups that need	
+rules/AGENTS.fleet.md	roles/route.md	moved	per follow-up (`decision_open`, with a recommended option) before parking the lane, and launches nothing for them until	
+rules/AGENTS.fleet.md	roles/route.codex.toml	moved	per follow-up (`decision_open`, with a recommended option) before parking the lane, and launches nothing for them until	
+rules/AGENTS.fleet.md	roles/route.md	moved	says yes; the lane's close step does not change.	
+rules/AGENTS.fleet.md	roles/route.codex.toml	moved	says yes; the lane's close step does not change.	

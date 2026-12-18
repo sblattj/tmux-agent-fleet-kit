@@ -495,6 +495,9 @@ min() { if [ "$1" -lt "$2" ]; then echo "$1"; else echo "$2"; fi; }
 # (context-diet 2026-11-20, trim 1). Kept tools come from --keep-tools and, in goal mode, the goal
 # JSON's keepTools array. Sets $blocked (comma list, may be empty) and $kept (comma list).
 WORKER_BLOCK="Workflow ScheduleWakeup ReportFindings"
+# issue #920: tools a Claude DECIDE never calls (its role and skill name none of them); their schemas cost tokens at
+# every DECIDE start and after each compaction
+DECIDE_BLOCK="Workflow ScheduleWakeup ListAgents"
 worker_block() { # mode condition-text keep-flag
   local mode=$1 text=$2 flag=$3 gfile= gkeep= t k all
   kept= blocked=
@@ -1842,6 +1845,14 @@ cmd_launch() {
             + (if $ttl == "" then {} else {CLAUDE_CODE_PROMPT_CACHE_TTL: $ttl} end))}
         + (if $lrs == 1 then {autoContinueAtUsageLimit: false} else {} end)' "$rdir/$role.claude.json") \
         || die "could not build the lane settings from $rdir/$role.claude.json"
+      # issue #920: the box's [mcp_deny] list for this role (roles.toml) leaves those MCP servers out of the lane
+      local mcpdeny
+      mcpdeny=$(python3 "$ROOT/lib/fleet_roles.py" mcp-deny "$role" 2>/dev/null) || mcpdeny='[]'
+      if [ "$mcpdeny" != '[]' ]; then
+        rsetjson=$(printf '%s' "$rsetjson" | jq --argjson m "$mcpdeny" \
+          '. + {deniedMcpServers: (((.deniedMcpServers // []) + ($m | map({serverName: .}))) | unique_by(.serverName))}') \
+          || die "could not add the [mcp_deny] list to the lane settings"
+      fi
       # Only Claude Code's managed settings rank above --settings; one that lifts the cap refuses the launch (#704).
       python3 "$ROOT/lib/fleet_compact_cap.py" claude-managed \
         || die "--cli claude: launch refused, managed settings would lift this lane's 200000-token compaction cap (the line above names the file, #704)"
@@ -1972,6 +1983,8 @@ cmd_launch() {
   if [ "$cli" = claude ] && [ "$role" = worker ]; then
     worker_block "$mode" "$text" "$keep"
     [ -z "$blocked" ] || deny="$deny,$blocked"
+  elif [ "$cli" = claude ] && [ "$role" = decide ]; then
+    deny="$deny,${DECIDE_BLOCK// /,}"
   fi
   local resume_arg=
   [ -z "$resume_text" ] || resume_arg=" $(printf '%q' "$resume_text")"
@@ -3754,7 +3767,7 @@ case $sub in
   show) exec bash "$BINDIR/fleet-show" "$@" ;;  # draw an image in this pane: kitty, block art or text (issue #41)
   desks) case ${1:-} in status|restart|move|off-list|layout|adopt) ;; *) role_guard "desks ${1:-}" ;; esac; exec bash "$BINDIR/fleet-desks" "$@" ;;  # restart and move guard themselves (issues #161, #660)
   auto) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_auto.py" "$@" ;;  # issue #142: WATCH/LEARN automation on|off|status [--for D]
-  roles) exec python3 "$ROOT/lib/fleet_roles.py" "$@" ;;  # issue #143: the box's per-role settings file (roles.toml): path|show|get|check|claude-window
+  roles) exec python3 "$ROOT/lib/fleet_roles.py" "$@" ;;  # issue #143: the box's per-role settings file (roles.toml): path|show|get|check|claude-window|mcp-deny
   night) case ${1:-} in status|ls-line|''|-h|--help|help) ;; *) role_guard "night ${1:-}" ;; esac  # issue #269
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_night.py" "$@" ;;
   cost-mode) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_cost_mode.py" "$@" ;;  # issue #147: cost saving preset on|off|status

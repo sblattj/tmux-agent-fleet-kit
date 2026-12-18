@@ -23,7 +23,13 @@ for r in $ROLES; do
   w=$(jq -cn --argjson w "$w" --arg v "$(ob_denied "$r")" '$w + [$v | split(" ")[] as $x | ("fleet","tafk") | "Bash(\(.) outbox \($x):*)"]')
   [ "$r" != inbox ] || w=$(jq -cn --argjson w "$w" --argjson o "$want_inbox" '$w + $o')  # issue #345
   t "$r.claude.json parses with only permissions.deny and hooks" jq -e '(keys == ["hooks","permissions"]) and (.permissions|keys == ["deny"])' "$ROOT/roles/$r.claude.json"
-  t "$r.claude.json settings deny is only AskUserQuestion (#88)" jq -e '.permissions.deny == ["AskUserQuestion"]' "$ROOT/roles/$r.claude.json"
+  if [ "$r" = decide ]; then  # issue #920: plus the helper agents DECIDE never needs; Explore and lean stay
+    t "decide.claude.json settings deny is AskUserQuestion plus five unused agents (#88, #920)" jq -e '.permissions.deny == ["AskUserQuestion","Agent(web-fetch)","Agent(claude-code-guide)","Agent(Plan)","Agent(claude)","Agent(statusline-setup)"]' "$ROOT/roles/$r.claude.json"
+    t "decide.claude.json keeps the claim-check helpers (no Agent(Explore), Agent(lean) or bare Agent deny, #920)" jq -e '.permissions.deny | (index("Agent(Explore)") == null and index("Agent(lean)") == null and index("Agent") == null)' "$ROOT/roles/$r.claude.json"
+    t "decide.claude.json keeps the rm waiver on (fleet_role_guard check, #920)" python3 "$ROOT/lib/fleet_role_guard.py" check "$ROOT/roles/$r.claude.json"
+  else
+    t "$r.claude.json settings deny is only AskUserQuestion (#88)" jq -e '.permissions.deny == ["AskUserQuestion"]' "$ROOT/roles/$r.claude.json"
+  fi
   t "$r.claude.json has no rule that turns off the dangerous-rm waiver (#88)" python3 "$G" check "$ROOT/roles/$r.claude.json"
   t "$r.claude.json runs the role guard (PreToolUse, Bash and edit tools, role $r, #88)" jq -e --arg r "$r" '(.hooks.PreToolUse|length == (if $r == "outbox" then 2 else 1 end)) and (.hooks.PreToolUse[0].matcher == "Bash|Edit|Write|NotebookEdit|MultiEdit") and (.hooks.PreToolUse[0].hooks[0].command|test("fleet_role_guard.py\" hook " + $r + "$"))' "$ROOT/roles/$r.claude.json"
   [ "$r" != outbox ] || t "outbox.claude.json runs the role guard on the Atlassian comment tool too, so an edit is denied (#724)" jq -e '(.hooks.PreToolUse[1].matcher == "mcp__.*__addOrEditJiraIssueComment") and (.hooks.PreToolUse[1].hooks[0].command|test("fleet_role_guard.py\" hook outbox$"))' "$ROOT/roles/outbox.claude.json"
@@ -403,8 +409,18 @@ t "default role is worker (FLEET_ROLE)" has "$out" "FLEET_ROLE=worker"
 out=$(dry --cli claude --dir "$T" N1 desk)
 t "desk mode defaults to role decide (settings)" bash -c 'printf "%s\n" "$1" | awk "/^## settings /{f=1; next} f && /^\\{/{p=1} p{print} p && /^\\}/{exit}" | jq -e --slurpfile r "$2" "del(.env, .autoCompactEnabled) == \$r[0]"' _ "$out" "$ROOT/roles/decide.claude.json"
 t "desk mode defaults to role decide (FLEET_ROLE)" has "$out" "FLEET_ROLE=decide"
+t "#920 DECIDE on claude disallows Workflow, ScheduleWakeup and ListAgents" has "$(dry --cli claude --dir "$T" N1 desk)" '--disallowed-tools=AskUserQuestion,EnterPlanMode,Workflow,ScheduleWakeup,ListAgents '
 out=$(dry --cli claude --role route --dir "$T" N1 desk)
 t "explicit --role overrides desk-mode default" has "$out" "FLEET_ROLE=route"
+t "#920 control: ROUTE keeps Workflow, ScheduleWakeup and ListAgents" has "$out" '--disallowed-tools=AskUserQuestion,EnterPlanMode '
+rf920=$(python3 "$ROOT/lib/fleet_roles.py" path)  # no_host_tick's FLEET_ROLES_FILE, which is never written
+printf '%s\n' '[mcp_deny]' 'decide = ["oss-search", "box-mail"]' > "$rf920"
+t "#920 [mcp_deny] decide lands in DECIDE's settings as deniedMcpServers" bash -c 'printf "%s\n" "$1" | awk "/^## settings /{f=1; next} f && /^\\{/{p=1} p{print} p && /^\\}/{exit}" | jq -e ".deniedMcpServers == [{\"serverName\":\"box-mail\"},{\"serverName\":\"oss-search\"}]"' _ "$(dry --cli claude --dir "$T" N1 desk)"
+t "#920 control: [mcp_deny] decide leaves ROUTE's settings alone" bash -c 'printf "%s\n" "$1" | awk "/^## settings /{f=1; next} f && /^\\{/{p=1} p{print} p && /^\\}/{exit}" | jq -e "has(\"deniedMcpServers\") | not"' _ "$(dry --cli claude --role route --dir "$T" N1 desk)"
+printf '%s\n' '[mcp_deny]' 'decide = ["plugin:fleet:fleet"]' > "$rf920"
+t "#920 [mcp_deny] refuses the fleet's own server (roles check exit 1)" bash -c '! python3 "$1/lib/fleet_roles.py" check' _ "$ROOT"
+t "#920 a refused [mcp_deny] entry is ignored: DECIDE keeps the fleet server" bash -c 'printf "%s\n" "$1" | awk "/^## settings /{f=1; next} f && /^\\{/{p=1} p{print} p && /^\\}/{exit}" | jq -e "has(\"deniedMcpServers\") | not"' _ "$(dry --cli claude --dir "$T" N1 desk)"
+rm -f "$rf920"
 out=$("$FLEET" launch --dry-run --role bogus --dir "$T" N1 prompt hi 2>&1); rc=$?
 t "unknown role rejected (exit 1, FAIL)" bash -c 'test "$1" = 1 && printf "%s" "$2" | grep -q "^FAIL unknown --role"' _ "$rc" "$out"
 t "dry-run touches no state" test ! -e "$FLEET_STATE/roster.json" -a ! -d "$FLEET_STATE/launch"

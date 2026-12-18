@@ -1,7 +1,12 @@
 {
   "permissions": {
     "deny": [
-      "AskUserQuestion"
+      "AskUserQuestion",
+      "Agent(web-fetch)",
+      "Agent(claude-code-guide)",
+      "Agent(Plan)",
+      "Agent(claude)",
+      "Agent(statusline-setup)"
     ]
   },
   "hooks": {

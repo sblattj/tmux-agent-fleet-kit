@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Changed
+
+- DECIDE loads fewer tokens at each start, and no rule is lost (refs #920). Every removed rule line is listed in `test/fixtures/decide_diet/moved-rules.tsv` with its new home, and `test/test_decide_diet_moved_rules.py` checks each one is there.
+  - A Claude DECIDE launches with `Workflow`, `ScheduleWakeup` and `ListAgents` disallowed (`DECIDE_BLOCK` in `bin/fleet`), tools the desk never calls.
+  - `roles/decide.claude.json` denies the helper agents the desk never uses (`web-fetch`, `claude-code-guide`, `Plan`, `claude`, `statusline-setup`), which trims the Agent tool's text. `Explore` and `lean` stay, so the claim-refuting helper still works.
+  - New `[mcp_deny]` table in `roles.toml`: MCP servers a role's lanes start without, per role or `default`, merged into the lane's `deniedMcpServers` at launch. `fleet roles mcp-deny ROLE` prints the list; `fleet roles check` refuses the fleet's own server.
+  - The desk skill keeps its core in `SKILL.md`; the rare cases moved to `rare-cases.md` beside it, and the core names each case that sends the desk there. `fleet skills show NAME FILE.md` prints a skill's other file for CLIs with no skill dir.
+  - ROUTE-only lifecycle detail (move, reopen, handoff, cleanup, follow-up calls) moved from `rules/AGENTS.fleet.md` into `roles/route.md` and `roles/route.codex.toml`, so other lanes load less.
+  - DECIDE hands a browser task to `fleet browser-job request` instead of the retired BROWSE desk.
+  - A message that already reached a lane as a native message shows in `peer_inbox` as a short stub, not a second full copy (`peer_inbox all=true` prints it in full).
+  - A relay delivery receipt (`RELAY-ACK` delivered) is still written to the inbox but no longer wakes the desk; a failed receipt still does.
+
 ## v1.0.36 (2026-12-19)
 
 ### Added

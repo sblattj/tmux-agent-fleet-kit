@@ -440,10 +440,10 @@ def _write_sender_receipt(meta):
                                                _core().sender_ref(meta["to"]), meta["detail"])
     ident = "relay-file-ack-%s-%s" % (meta["xfer"], status)
     to, text = fleet_desks_retired.readdress(meta["from_lane"], text, ident)
-    rec = {"id": ident, "at": mesh.now(), "from": "RELAY", "to": to, "text": text}
+    rec = _core().receipt_row(ident, to, text, status)
     path = mesh._inbox_path(to)
     if not any(row.get("id") == rec["id"] for row in _core().state_rows(path)):
-        mesh._append_line(path, json.dumps(rec))  # record only, like RELAY-ACK
+        mesh._append_line(path, json.dumps(rec))  # record only, like RELAY-ACK; a delivered one is quiet
     meta.pop("receipt_pending")
     _write_json(sending_dir(meta["xfer"], "meta.json"), meta)
 
