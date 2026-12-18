@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.34 (2026-12-17)
+
 ### Upgrade step
 
 - **If you added the v1.0.33 `replies.teams` line, change its `"status"`** (#904). The line v1.0.33 gave says `"status": ["whosaid", "teams", "status", "--json"]`, and whosaid has no `teams status` command (1.75.5 exits 2), so every Teams read-check and send stopped. Make it `"status": ["whosaid", "teams", "cache-status", "--json"]` (same whosaid path as before), or replace the whole line with this one:
