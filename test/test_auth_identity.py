@@ -17,6 +17,9 @@ import threading
 import time
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import loopback_httpd  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FA = os.path.join(ROOT, "bin", "fleet-auth")
 TOKEN = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"  # fake, shaped like a GitHub PAT
@@ -127,7 +130,7 @@ class TabsCDP:
     hidden cdp-toolkit tab is type "other", and may be only in Target.getTargets."""
 
     def __init__(self, targets):
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from http.server import BaseHTTPRequestHandler
         self.targets = targets
         self.evals = []  # (target id, expression)
         self.browser_calls = []
@@ -200,7 +203,7 @@ class TabsCDP:
                 except (OSError, ValueError):
                     pass
 
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.srv = loopback_httpd.ThreadingServer(("127.0.0.1", 0), H)
         self.srv.daemon_threads = True
         self.port = self.srv.server_address[1]
         self.base = "http://127.0.0.1:%d" % self.port

@@ -79,7 +79,8 @@ class WatchersRestart(unittest.TestCase):
     def setUp(self):
         reap_dead_owners("/tmp/fwr.*", "fwr")
         self.tmp = tempfile.mkdtemp(prefix="fwr.", dir="/tmp")
-        self.sock = "fwr%d" % os.getpid()
+        # issue #928: one server per test (a shared fwr<pid> socket let the next setUp meet the last one's session)
+        self.sock = "fwr%d-%s" % (os.getpid(), self._testMethodName[-24:])
         guard_own_tmux(self.sock, None, [self.tmp])
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.state = os.path.join(self.tmp, "state")
@@ -98,8 +99,9 @@ class WatchersRestart(unittest.TestCase):
         with open(conf, "w") as f:
             f.write("set -s exit-empty off\n")
         self.tm("-f", conf, "new-session", "-d", "-s", "fwr", "-n", "main", "sleep 600", extra={TOKEN: FAKE})
-        self.addCleanup(self.stop_watchers)
+        # cleanups run last-in first-out: the watchers stop first, then their tmux server goes
         self.addCleanup(kill_own_tmux, self.sock)
+        self.addCleanup(self.stop_watchers)
         self.tm("set-environment", "-g", TOKEN, FAKE)
         self.server = int(self.tm("display-message", "-p", "-t", "=fwr:", "#{pid}"))
         self.target = self.tm("display-message", "-p", "-t", "=fwr:", "#{session_id}")

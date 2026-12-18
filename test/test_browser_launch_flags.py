@@ -20,9 +20,14 @@ MOCK = "--use-mock-keychain"
 WINDOW = 8
 # A launch of the person's own lasting browser profile, not a throwaway one: with the mock keychain the browser could
 # not read the passwords and cookies it saved under its real keychain key. {file: text the launch line must hold}
-OWN_PROFILE = {"bin/fleet-cdp-browser": "$HOME/.local/share/fleet-cdp-browser/chrome"}
+OWN_PROFILE = {"bin/fleet-cdp-browser": "$HOME/.local/share/fleet-cdp-browser/chrome",
+               # issue #928: the Windows starter's launcher opens cdp-toolkit's own lasting profile (its sign-ins);
+               # the mock keychain is a macOS flag, and that profile must keep reading what it saved
+               "install/windows/bootstrap.ps1": '$flags = "--remote-debugging-port=$Port'}
 # A fake browser reads the flags its launcher passed it; it launches nothing. {file: text the reading line must hold}
-ARGV_READERS = {"test/fake_cdp_browser.py": "arg(\"--"}
+ARGV_READERS = {"test/fake_cdp_browser.py": "arg(\"--",
+                # issue #928: greps the flags the starter wrote into its .cmd launcher; it launches nothing
+                "test/test_bootstrap_windows.sh": 'check grep -qF -- "--'}
 
 
 def launch_sites_missing_mock(root=ROOT):

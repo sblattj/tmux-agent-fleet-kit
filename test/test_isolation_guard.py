@@ -125,6 +125,14 @@ ALLOW = [
     {"file": "release_gate_linux_guest.sh", "rule": "pkill", "needle": 'pkill -KILL -s "$(cat "$f")"',
      "reason": "#646 #874 Linux leg reap (TAFK_GATE_REAP=1): orb runs this script inside the isolated OrbStack machine "
                "(--isolated --isolate-network, no route to the Mac), by the session ids of the gate's own run dirs"},
+    {"file": "test_bootstrap_windows.sh", "rule": "port-9222", "needle": 'CDP_PORT=9222 CDP_BROWSER_APP=edge',
+     "reason": '#928: the Windows starter test runs bootstrap.ps1 under pwsh against a fake wsl and greps the files it writes; 9222 is text it expects in them, and no step connects to a port'},
+    {"file": "test_bootstrap_windows.sh", "rule": "port-9222", "needle": 'remote-debugging-port=9222 --remote-debugging-address=127.0.0.1',
+     "reason": '#928: the Windows starter test runs bootstrap.ps1 under pwsh against a fake wsl and greps the files it writes; 9222 is text it expects in them, and no step connects to a port'},
+    {"file": "test_bootstrap_windows.sh", "rule": "port-9222", "needle": 'Linux reaches the browser at http://127.0.0.1:9222',
+     "reason": '#928: the Windows starter test runs bootstrap.ps1 under pwsh against a fake wsl and greps the files it writes; 9222 is text it expects in them, and no step connects to a port'},
+    {"file": "test_bootstrap_windows.sh", "rule": "port-9222", "needle": "sed 's/9222/9333/g'",
+     "reason": '#928: the Windows starter test runs bootstrap.ps1 under pwsh against a fake wsl and greps the files it writes; 9222 is text it expects in them, and no step connects to a port'},
 ]
 
 

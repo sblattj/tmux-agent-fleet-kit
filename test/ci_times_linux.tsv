@@ -587,3 +587,5 @@ test_info_waiting_on_you.py	0.2
 test_two_relays.py	50.3
 test_own_tmux_guard.py	6.1
 test_bootstrap_windows.sh	30.0
+test_adopt_dead_desk.py	108.1
+test_info_relay_files.py	0.5
