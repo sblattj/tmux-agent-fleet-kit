@@ -48,6 +48,7 @@ case ${1:-} in
   --set-default-version) [ -f "$W/pending" ] && exit 255; echo "$2" > "$W/defver"; exit 0 ;;
   --shutdown|--terminate) exit 0 ;;
   --install)
+    echo "WSL-SAYS installing"  # real wsl.exe prints progress; it must reach the screen, not the exit code
     if [ "${2:-}" = --no-distribution ]; then touch "$W/installed"; [ -f "$W/reboot" ] && touch "$W/pending"; exit 0; fi
     if [ "${2:-}" = -d ]; then v=2; [ "${5:-}" = --version ] && v=$6; echo "$3 $v" >> "$W/distros"; exit 0; fi
     exit 1 ;;
@@ -57,7 +58,7 @@ case ${1:-} in
     case $1 in
       id) cat "$W/user.$d" 2>/dev/null || echo root; exit 0 ;;
       true) exit 0 ;;
-      passwd) echo "passwd $2" >> "$W/passwd.log"; exit 0 ;;
+      passwd) echo "passwd $2" >> "$W/passwd.log"; echo "PASSWD-SAYS updated"; exit 0 ;;
       curl) [ -f "$W/port_ok" ] && { echo '{"Browser": "Edg/1.0"}'; exit 0; }; exit 7 ;;
       bash)
         n=$(ls "$W/scripts" | wc -l | tr -d ' '); n=$((n + 1))
@@ -65,6 +66,7 @@ case ${1:-} in
         f=$W/scripts/$(printf '%02d' "$n").${u:-default}.sh
         printf '%s' "$b64" | base64 -d > "$f" 2>/dev/null || base64 -D <<< "$b64" > "$f"
         case $3 in *"bash -l"*) echo login > "$f.login" ;; esac
+        echo "LINUX-SAYS script $n"
         if grep -q 'bootstrap.sh' "$f" && [ -f "$W/kitrc" ]; then exit "$(cat "$W/kitrc")"; fi
         exit 0 ;;
     esac
@@ -121,7 +123,7 @@ label="dry run on a fresh PC exits 0"; check [ "$rc" = 0 ]
 for want in "would run (admin prompt): $FB/wsl --install --no-distribution" "RunOnce" \
             "would run: $FB/wsl --install -d Ubuntu --no-launch --version 2" "create the Linux user sam" \
             "networkingMode=mirrored" "fleet-cdp-browser.cmd" "export CDP_PORT=9222 CDP_BROWSER_APP=edge" \
-            "install/linux-root.sh" "bootstrap.sh --no-desks --dry-run" "claude.ai/install.ps1" \
+            "install/linux-root.sh" "bootstrap.sh --no-desks --yes --dry-run" "claude.ai/install.ps1" \
             "dry run: nothing changed"; do
   label="dry run plans: $want"; check has "$out" "$want"
 done
@@ -137,6 +139,7 @@ run -Yes -LinuxUser sam -Browser edge
 label="restart needed exits 3"; check [ "$rc" = 3 ]
 label="the admin prompt runs wsl --install --no-distribution"; check grep -qx "ELEVATE $FB/wsl --install --no-distribution" "$W/elevate.log"
 label="it asks for a restart"; check has "$out" "restart Windows now"
+label="what wsl --install prints reaches the screen"; check has "$out" "WSL-SAYS installing"
 RS=$WL/fleet-bootstrap/resume.ps1
 label="the RunOnce command runs resume.ps1"; check [ "$(cat "$W/runonce")" = "powershell.exe -NoProfile -ExecutionPolicy Bypass -NoExit -File \"$RS\"" ]
 label="the RunOnce command fits Windows' 260 characters with a long home"; check [ $(( $(wc -c < "$W/runonce") - ${#RS} + 120 )) -lt 260 ]  # 120: a long C:\Users\<name>\AppData\Local\fleet-bootstrap\resume.ps1
@@ -159,6 +162,9 @@ label="still no distro install"; check [ ! -e "$W/distros" ]
 rm -f "$W/reboot" "$W/pending"; touch "$W/installed"; : > "$W/wsl.log"
 runc "-Yes -LinuxUser sam -Browser edge -BootstrapArgs '--human','Sam Doe','--github-user','samdoe'"
 label="full run exits 0"; check [ "$rc" = 0 ]
+label="what Linux prints reaches the screen"; check has "$out" "LINUX-SAYS script"
+label="what passwd prints reaches the screen"; check has "$out" "PASSWD-SAYS updated"
+label="a Linux step that exits 0 is not reported as a failure"; check [ -z "$(printf '%s\n' "$out" | grep -E 'exited|FAIL')" ]
 label="WSL 2 is the default version"; check grep -qx 2 "$W/defver"
 label="Ubuntu installed as WSL 2 with --no-launch"; check grep -qx "wsl --install -d Ubuntu --no-launch --version 2" "$W/wsl.log"
 mk=$(script_with useradd)
@@ -177,6 +183,7 @@ label="CDP_PORT block is written as the Linux user"; check [ -n "$cdps" ] && cas
 root=$(script_with 'install/linux-root.sh')
 label="linux-root.sh runs as root, from the kit ref"; check [ -n "$root" ] && grep -qF "curl -fsSL -o \"\$f\" 'https://kit.invalid/raw/install/linux-root.sh'" "$root" && case $root in *.root.sh) true ;; *) false ;; esac
 kit=$(script_with 'bootstrap.sh')
+label="-Yes is handed on to bootstrap.sh as --yes (never ask)"; check grep -qF "'--yes'" "$kit"
 label="bootstrap.sh runs as the Linux user in a login shell"; check [ -n "$kit" ] && [ -f "$kit.login" ] && case $kit in *.sam.sh) true ;; *) false ;; esac
 label="bootstrap.sh gets --no-desks and the person's args, quoted"; check grep -qF "bash \"\$f\" '--no-desks' '--human' 'Sam Doe' '--github-user' 'samdoe'" "$kit"
 # J. the generated Linux scripts, run for real with a fake curl and wslpath
@@ -288,6 +295,13 @@ touch "$W/installed"; echo "Ubuntu 2" > "$W/distros"; echo sam > "$W/user.Ubuntu
 run -Yes -NoClaude -Browser edge
 label="bootstrap.sh exit 3 makes the run exit 1"; check [ "$rc" = 1 ]
 label="and says Linux packages are missing"; check has "$out" "says Linux packages are missing"
+
+# ---- L. without -Yes nothing adds --yes: bootstrap.sh may still ask on the terminal
+world noyes; touch "$W/installed"; echo "Ubuntu 2" > "$W/distros"; echo sam > "$W/user.Ubuntu"
+run -LinuxUser sam -Browser edge -NoClaude
+kit=$(grep -l -F -- 'bootstrap.sh' "$W"/scripts/*.sh 2>/dev/null | tail -1)
+label="a run without -Yes exits 0"; check [ "$rc" = 0 ]
+label="without -Yes no --yes goes to bootstrap.sh"; check [ -n "$kit" ] && ! grep -qF -- "--yes" "$kit"
 
 # ---- K. a restart in the middle keeps a list option a list: resume.ps1 itself is run after it
 world resume

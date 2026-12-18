@@ -29,7 +29,7 @@ Steps:
 
 Options:
   -DryRun          print every step, change nothing (only read-only checks run; bootstrap.sh runs with --dry-run)
-  -Yes             never ask: take the options and the defaults
+  -Yes             never ask: take the options and the defaults (bootstrap.sh gets --yes)
   -Distro NAME     the WSL distribution (default Ubuntu)
   -LinuxUser NAME  your Linux user name (default: asked, suggested from your Windows user name)
   -Browser NAME    edge, chrome, brave or vivaldi (default: asked among the installed ones, else edge)
@@ -107,6 +107,31 @@ function Plan([string]$t) { Write-Host "    [dry-run] would $t" }
 function Warn([string]$t) { Write-Host "    warn: $t" }
 function Fail([string]$t) { Write-Host "FAIL $t"; $script:Bad = 1 }
 
+function ConvertTo-ArgLine([string[]]$argv) {
+  # One command line from a list, quoted by the Windows rules every exe (and .NET on Linux and macOS) splits it by.
+  $parts = foreach ($a in $argv) {
+    $a = [string]$a
+    if ($a -ne '' -and $a -notmatch '[\s"]') { $a }
+    else { '"' + (($a -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }
+  }
+  return ($parts -join ' ')
+}
+
+function Invoke-Console([string]$exe, [string[]]$argv) {
+  # Runs a command on this console and returns only its exit code. A plain `& exe` inside a function hands the
+  # command's output to the caller as part of the function's result: on screen nothing, and the exit code becomes
+  # an array. Here the command writes straight to the window, so its progress and its questions reach the person.
+  $sp = @{ FilePath = $exe; NoNewWindow = $true; PassThru = $true }
+  $line = ConvertTo-ArgLine $argv
+  if ($line) { $sp.ArgumentList = $line }
+  try { $p = Start-Process @sp } catch { Write-Host "    could not run ${exe}: $($_.Exception.Message)"; return 127 }
+  $null = $p.Handle  # Windows PowerShell 5.1 forgets the exit code unless the handle is opened before the exit
+  $p.WaitForExit()
+  $c = $p.ExitCode
+  if ($null -eq $c) { $c = 0 }
+  return [int]$c
+}
+
 function Invoke-Wsl {
   # Runs wsl with the args; returns @{ Code; Out } with the output as one NUL-free string.
   param([string[]]$WslArgs)
@@ -144,9 +169,7 @@ function Get-WslBashArgs {
 function Invoke-WslBash {
   param([string]$User, [string]$Script, [switch]$Login)
   $a = Get-WslBashArgs -User $User -Script $Script -Login:$Login
-  & $script:Wsl @a
-  $c = $LASTEXITCODE
-  if ($null -eq $c) { $c = 0 }
+  $c = Invoke-Console $script:Wsl $a
   return [int]$c
 }
 
@@ -235,11 +258,11 @@ function Register-Resume([hashtable]$bound) {
 
 function Invoke-Elevated([string]$exe, [string[]]$exeArgs) {
   $seam = Get-Seam 'FLEET_WIN_ELEVATE' ''
-  if ($seam) { & $seam $exe @exeArgs; $c = $LASTEXITCODE; if ($null -eq $c) { $c = 0 }; return [int]$c }
+  if ($seam) { return (Invoke-Console $seam (@($exe) + $exeArgs)) }
   # Already elevated (an administrator shell, or an admin's ssh session, which has no desktop for a prompt): run it here.
   $admin = $false
   try { $admin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { }
-  if ($admin) { & $exe @exeArgs; $c = $LASTEXITCODE; if ($null -eq $c) { $c = 0 }; return [int]$c }
+  if ($admin) { return (Invoke-Console $exe $exeArgs) }
   try { $p = Start-Process -FilePath $exe -ArgumentList $exeArgs -Verb RunAs -Wait -PassThru }
   catch { Write-Host "    the admin prompt was refused or could not open: $($_.Exception.Message)"; return 1 }
   return [int]$p.ExitCode
@@ -417,8 +440,7 @@ fi
 "@
       if ((Invoke-WslBash -User 'root' -Script $mk) -ne 0) { Fail "could not create the Linux user $want"; return 1 }
       Write-Host "    Linux asks for a password for $want (it is the one sudo asks for later):"
-      & $script:Wsl -d $Distro -u root -e passwd $want
-      if ($LASTEXITCODE -ne 0) { Warn "no password set; set one later in Linux with: sudo passwd $want" }
+      if ((Invoke-Console $script:Wsl @('-d', $Distro, '-u', 'root', '-e', 'passwd', $want)) -ne 0) { Warn "no password set; set one later in Linux with: sudo passwd $want" }
       Invoke-Wsl @('--terminate', $Distro) | Out-Null
       Ok "Linux user: $want (default user of $Distro)"
     }
@@ -529,6 +551,8 @@ done
   else {
     Step "7/9 kit: bootstrap.sh inside $Distro"
     $ba = @('--no-desks') + $BootstrapArgs
+    # -Yes means never ask: bootstrap.sh's own questions (your name, your GitHub user) too
+    if ($Yes -and -not ($ba -contains '--yes' -or $ba -contains '-y')) { $ba += '--yes' }
     if ($script:Dry) { $ba += '--dry-run' }
     $q = ($ba | ForEach-Object { "'" + ($_ -replace "'", "'\''") + "'" }) -join ' '
     $ref = Get-Seam 'FLEET_KIT_REF' ''
@@ -575,8 +599,7 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
     else {
       $wg = Get-Seam 'FLEET_WIN_WINGET' 'winget'
       Write-Host "    running: $wg install --id Git.Git -e --source winget"
-      & $wg install --id Git.Git -e --source winget --accept-package-agreements --accept-source-agreements
-      if ($LASTEXITCODE -ne 0) { Warn "winget could not install Git for Windows; get it from https://git-scm.com/download/win" } else { Ok "Git for Windows installed" }
+      if ((Invoke-Console $wg @('install', '--id', 'Git.Git', '-e', '--source', 'winget', '--accept-package-agreements', '--accept-source-agreements')) -ne 0) { Warn "winget could not install Git for Windows; get it from https://git-scm.com/download/win" } else { Ok "Git for Windows installed" }
     }
     if (Get-Command $claudeCmd -ErrorAction SilentlyContinue) { Ok "claude: $((Get-Command $claudeCmd).Source)" }
     elseif ($script:Dry) { Plan "run: irm https://claude.ai/install.ps1 | iex (Anthropic's Claude Code installer)" }
@@ -584,8 +607,8 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
       $ci = Get-Seam 'FLEET_WIN_CLAUDE_INSTALL' ''
       Write-Host "    running: irm https://claude.ai/install.ps1 | iex"
       try {
-        if ($ci) { & $ci; if ($LASTEXITCODE -ne 0) { throw "exit $LASTEXITCODE" } }
-        else { Invoke-RestMethod -UseBasicParsing https://claude.ai/install.ps1 | Invoke-Expression }
+        if ($ci) { $e = Invoke-Console $ci @(); if ($e -ne 0) { throw "exit $e" } }
+        else { Invoke-RestMethod -UseBasicParsing https://claude.ai/install.ps1 | Invoke-Expression | Out-Host }
         Ok "Claude Code installed (open a new PowerShell window, then: claude)"
       } catch { Warn "the Claude Code installer failed ($($_.Exception.Message)); see https://docs.anthropic.com/en/docs/claude-code/setup" }
     }
@@ -598,7 +621,7 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
     if ($script:Dry -or -not $user -or -not (Test-Path -LiteralPath $launcher)) { Plan "start $launcher, then run in ${Distro}: curl -fsS $cdp/json/version" }
     else {
       $start = Get-Seam 'FLEET_WIN_START' ''
-      if ($start) { & $start $launcher } else { Start-Process -FilePath $launcher -WindowStyle Hidden }
+      if ($start) { $null = Invoke-Console $start @($launcher) } else { Start-Process -FilePath $launcher -WindowStyle Hidden }
       $okp = $false
       for ($i = 0; $i -lt 15 -and -not $okp; $i++) {
         $c = Invoke-Wsl @('-d', $Distro, '-u', $user, '-e', 'curl', '-fsS', '--max-time', '3', "$cdp/json/version")

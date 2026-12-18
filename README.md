@@ -1957,7 +1957,7 @@ It walks nine steps and says what each one did:
 8. **claude**: installs Git for Windows (winget) and Claude Code for PowerShell when they are missing.
 9. **check**: starts the browser and checks Linux reaches its debug port.
 
-Options: `-DryRun`, `-Yes` (no questions), `-Distro`, `-LinuxUser`, `-Browser edge|chrome|brave|vivaldi`, `-Port` (default 9222), `-Wsl1` (for a PC or VM where WSL 2 cannot start; WSL 1 shares localhost with Windows), `-NoBrowser`, `-NoClaude`, `-NoKit`, and `-BootstrapArgs`, handed to `bootstrap.sh`:
+Options: `-DryRun`, `-Yes` (no questions, `bootstrap.sh`'s included: it gets `--yes`), `-Distro`, `-LinuxUser`, `-Browser edge|chrome|brave|vivaldi`, `-Port` (default 9222), `-Wsl1` (for a PC or VM where WSL 2 cannot start; WSL 1 shares localhost with Windows), `-NoBrowser`, `-NoClaude`, `-NoKit`, and `-BootstrapArgs`, handed to `bootstrap.sh`:
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/install/windows/bootstrap.ps1))) -BootstrapArgs '--human','Alex Lee','--github-user','alexlee'
