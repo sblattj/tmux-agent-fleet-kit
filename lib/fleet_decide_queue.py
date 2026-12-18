@@ -660,13 +660,22 @@ def choices_for(shown, letter, target=None):
 def answer(letter, shown, target=None, targets=None):
     if quiet_setting(set()).get("quietQueue") is False:
         raise ValueError(CLASSIC)
-    prepared = []
+    prepared, direct = [], []
     if targets is None:
         selected = [(row, card, letter) for row, card in choices_for(shown, letter, target)]
     else:
         if len({cid for cid, _ in targets}) != len(targets):
             raise ValueError("Give one answer per call.")
-        selected = [(row, card, choice) for cid, choice in targets
+        # Issue #924: a numbered pick names its call, so one that is open but not on the two cards is answered the
+        # way `fleet decisions pick ID LETTER` answers it. Every target is checked before anything is recorded.
+        with queue_lock() as path:
+            state = queue_state(path)
+            on_screen = {cid for cid in saved_slots(state) if cid}
+            if shown and any(cid not in on_screen for cid, _ in targets):
+                # A view that changed since the human saw it (a redraw, a quiz) still refuses the whole line.
+                require_view(mesh.decisions(), state, shown)
+        direct = [off_screen_target(cid, choice) for cid, choice in targets if cid not in on_screen]
+        selected = [(row, card, choice) for cid, choice in targets if cid in on_screen
                     for row, card in choices_for(shown, choice, cid)]
     for row, displayed, letter in selected:
         cid = row["id"]
@@ -693,6 +702,35 @@ def answer(letter, shown, target=None, targets=None):
             fields["subjectCheck"] = note
         prepared.append((card, verbatim, fields, note))
 
+    if prepared:
+        commit_on_screen(prepared, shown)
+    for cid, choice in direct:
+        res = decisions.pick(cid, option=choice, via="quiet-queue", frontend="cli")
+        print("%s %s: %s" % (res["id"], res["status"], json.dumps(res["delivery"])))
+        for item in res.get("notes") or []:
+            print("WARN " + item)
+    return 0
+
+
+def off_screen_target(cid, letter):
+    """Issue #924: the gates `fleet decisions pick ID LETTER` runs before it writes, so a numbered pick for a call off
+    the cards is refused by id (no such call, already answered, closed, no such option, needs its version) before
+    any answer on the line is recorded."""
+    mesh.check_no_quiz()
+    card = decisions.find_open(cid)
+    if card.get("conflict"):
+        raise ValueError("%s is ambiguous (%s); answer it in the desk pane" % (card["id"], card["conflict"]))
+    verbatim, kind = decisions.resolve_answer(card, option=letter)
+    if "pick" not in card["allow"]:
+        raise ValueError("%s does not allow pick (allow: %s)" % (card["id"], ", ".join(card["allow"])))
+    row = mesh.decision_write_target(card["id"])
+    proposition = row or dict(decisions._goal_item(card["id"]) or {}, id=card["id"])
+    mesh.check_answer_version(proposition, irreversible=mesh.decision_irreversible(proposition, verbatim, kind))
+    mesh.check_send_answer(proposition, kind)
+    return card["id"], letter
+
+
+def commit_on_screen(prepared, shown):
     with decisions._lock():
         with queue_lock() as path:
             state = queue_state(path)
