@@ -26,6 +26,11 @@
 #   itself), and the remote-access root steps (key-only sshd drop-in, Remote Login, mosh-server firewall allow),
 #   written to $FLEET_STATE/bootstrap-root.sh by `fleet remote root-script`. Afterwards `fleet bootstrap --verify`.
 #
+# Ubuntu and WSL 2 (issue #916): the same steps, with no Homebrew. Root half first, once: sudo bash install/linux-root.sh
+#   (apt: tmux mosh jq git curl unzip xz-utils python3, gh from GitHub's apt repo); missing ones make step 2 exit 3 and print
+#   that line. Then node 22+, bun and uv come from deps/linux/toolchain.json (sha256 checked) under ~/.local, Claude Code from
+#   its own installer, ~/.local/bin on PATH through ~/.profile (bash). Windows programs under /mnt/ never count. No OrbStack.
+#
 # --dry-run      print every step, write nothing (no clone, no brew, no files, no root script; its body is printed)
 # --verify       unprivileged checks only (fleet remote verify): sshd listening, the drop-in, ssh localhost tmux -V
 # --yes, -y      never prompt: take the flags and the saved answers, leave the rest at the neutral defaults
@@ -183,7 +188,7 @@ fleet_bootstrap() {
     if [ -f "$kit/bootstrap.sh" ] && [ -f "$kit/bin/fleet-remote" ]; then
       fb_ok "using the existing clone $kit (update it with: fleet update)"
     else
-      command -v git >/dev/null 2>&1 || { fb_fail "git is required to fetch the kit (macOS: xcode-select --install)"; return 1; }
+      command -v git >/dev/null 2>&1 || { fb_fail "git is required to fetch the kit (macOS: xcode-select --install; Ubuntu: run install/linux-root.sh as root, see the README)"; return 1; }
       [ -n "$ref" ] || ref=$(fb_newest_tag "$repo")
       [ -n "$ref" ] || fb_warn "no vX.Y.Z release tag found in $repo; using its default branch"
       if [ "$dry" = 1 ]; then
@@ -245,29 +250,49 @@ fleet_bootstrap() {
   [ -z "$tty" ] || exec 3<&-
 
   # ---- 2. packages
+  local wsl=0
+  if [ "$os" = Linux ]; then
+    if [ "${FLEET_BOOTSTRAP_WSL:-}" = 1 ] || grep -qi microsoft /proc/version 2>/dev/null; then wsl=1; fi
+    fb_step "2/10 packages: tmux mosh jq git curl unzip xz python3 gh (root, apt), node bun uv (yours, pinned)"
+    [ "$wsl" = 0 ] || fb_ok "WSL: Windows programs on PATH (under /mnt/) never count as installed"
+    fb_linux_root "$kit" || return $?
+    fb_linux_toolchain "$kit" "$dry" || return 1
+  else
   fb_step "2/10 packages: tmux mosh jq git uv bun node gh"
   local missing=() t b
   for t in tmux mosh jq git uv bun node gh; do
     b=$t; [ "$t" != mosh ] || b=mosh-server
-    if command -v "$b" >/dev/null 2>&1; then fb_ok "$t: $(command -v "$b")"; else missing+=("$t"); fi
+    if fb_which "$b" >/dev/null; then fb_ok "$t: $(fb_which "$b")"; else missing+=("$t"); fi
   done
   if [ ${#missing[@]} = 0 ]; then
     fb_ok "nothing to install"
   elif command -v brew >/dev/null 2>&1; then
     fb_brew "${missing[@]}" || return 1
   else
-    fb_fail "missing ${missing[*]}; install them with your package manager (e.g. apt install ${missing[*]}), then rerun"
+    fb_fail "missing ${missing[*]}; install them with your package manager, then rerun"
     return 1
   fi
   local nv; nv=$(node --version 2>/dev/null | sed -n 's/^v\([0-9][0-9]*\).*/\1/p')
   if [ -n "$nv" ] && [ "$nv" -lt 22 ]; then fb_warn "node 22 or newer is needed by the tools (found $(node --version)); run: brew upgrade node"; fi
   echo "    (no Docker needed; if you ever want containers next to the fleet, use OrbStack: --orbstack)"
+  fi
 
   # ---- 3. Claude Code (and the opt-in casks)
   fb_step "3/10 Claude Code"
+  if [ "$os" = Linux ]; then
+    fb_linux_claude "$dry" || bad=1
+    if [ "$codex" = 1 ]; then
+      if fb_which "${FLEET_CODEX_BIN:-codex}" >/dev/null; then fb_ok "codex: $(fb_which "${FLEET_CODEX_BIN:-codex}")"
+      elif [ "$dry" = 1 ]; then fb_plan "would run: npm install -g @openai/codex --prefix ~/.local"
+      else echo "    running: npm install -g @openai/codex --prefix ~/.local"
+        npm install -g @openai/codex --prefix "$HOME/.local" || { fb_warn "npm install of codex failed"; bad=1; }; hash -r; fi
+    else fb_ok "Codex: not asked for (--codex adds it)"; fi
+    [ "$orbstack" = 0 ] || fb_ok "OrbStack is macOS only; skipped (no Docker needed)"
+  else
   fb_cask claude-code "${FLEET_CLAUDE_BIN:-claude}" "" || bad=1
   if [ "$codex" = 1 ]; then fb_cask codex "${FLEET_CODEX_BIN:-codex}" "" || bad=1; else fb_ok "Codex: not asked for (--codex adds it)"; fi
   if [ "$orbstack" = 1 ]; then fb_cask orbstack orb "${FLEET_BOOTSTRAP_APPS:-/Applications}/OrbStack.app" || bad=1; else fb_ok "OrbStack: not asked for (--orbstack adds it)"; fi
+  fi
 
   # ---- 4. agent CLIs (Claude Code: the fleet plugin)
   fb_step "4/10 agent CLIs"
@@ -276,12 +301,12 @@ fleet_bootstrap() {
               "opencode:${FLEET_OPENCODE_BIN:-opencode}:opencode.sh" "kiro:${FLEET_KIRO_BIN:-kiro-cli}:kiro.sh" \
               "agy:${FLEET_AGY_BIN:-agy}:agy.sh" "gemini:gemini:"; do
     name=${spec%%:*}; bin=${spec#*:}; inst=${bin#*:}; bin=${bin%%:*}
-    if ! command -v "$bin" >/dev/null 2>&1; then
+    if ! fb_which "$bin" >/dev/null; then
       [ "$dry" = 1 ] && [ "$name" = claude ] && fb_plan "would run: $kit/install/claude.sh --no-desks once Claude Code is installed"
       continue
     fi
     if [ -z "$inst" ] || [ ! -f "$kit/install/$inst" ]; then
-      fb_ok "$name: found ($(command -v "$bin")); this kit has no install/$name.sh, skipped"; continue
+      fb_ok "$name: found ($(fb_which "$bin")); this kit has no install/$name.sh, skipped"; continue
     fi
     found+=("$name")
     local ia=(--no-desks); [ "$dry" = 0 ] || ia+=(--dry-run); [ -z "$human" ] || ia+=(--human "$human")
@@ -298,19 +323,32 @@ fleet_bootstrap() {
 
   # ---- 6. PATH: ~/.local/bin, and the non-interactive ssh PATH (a phone's `ssh host cmd` and mosh's server start)
   fb_step "6/10 PATH: ~/.local/bin, and the ssh PATH for tmux and mosh-server (ssh host cmd)"
-  fb_zshenv_block "$FB_LB_BEGIN" 'export PATH="$HOME/.local/bin:$PATH"' "$dry" "~/.local/bin" || bad=1
+  fb_zshenv_block "$FB_LB_BEGIN" 'export PATH="$HOME/.local/bin:$PATH"' "$dry" "~/.local/bin" "$os" || bad=1
   fb_ssh_path "$fleet" "$dry" || bad=1
 
   # ---- 7. tools: the public companion tools (install/tools.sh)
-  fb_step "7/10 tools"
+  fb_step "7/10 tools (and on Linux the Fleet UI page)"
   local tmod=${FLEET_BOOTSTRAP_TOOLS:-$kit/install/tools.sh}
   if [ "$notools" = 1 ]; then fb_ok "skipped (--no-tools)"
   elif [ ! -f "$tmod" ]; then fb_warn "no install/tools.sh in this kit ($tmod); the companion tools are not installed"
   else
+    # WSL: the Windows starter exports the browser it set up as CDP_BROWSER_APP; the tools module gets the same choice
+    [ -n "$browser" ] || [ "$os" != Linux ] || browser=${CDP_BROWSER_APP:-}
     local ta=(); [ "$dry" = 0 ] || ta+=(--dry-run); [ -n "$tty" ] || ta+=(--yes); [ -z "$browser" ] || ta+=(--browser "$browser"); [ "$wsfull" = 0 ] || ta+=(--whosaid-full)
     echo "    running: $tmod${ta[*]:+ ${ta[*]}}"
     if FLEET_BOOTSTRAP_TTY=${tty:-/dev/null} FLEET_TOOLS_TTY=${tty:-/dev/null} bash "$tmod" ${ta[@]+"${ta[@]}"}; then fb_ok "tools done"
     else fb_warn "the tools module failed (above); rerun: fleet bootstrap"; bad=1; fi
+  fi
+  # Linux and WSL: the page-only Fleet UI build, so the hub serves /app/ (the Tauri app needs Rust and webkit there).
+  # Only where this kit's fleet ui build has --client (#922); an older kit skips it.
+  if [ "$os" = Linux ]; then
+    if ! "$fleet" ui build --help 2>/dev/null | grep -q -- --client; then fb_ok "UI page: skipped (this kit's fleet ui build has no --client yet)"
+    elif [ "$dry" = 1 ]; then fb_plan "would run: $fleet ui build --client (bun install + bun run build in ui/, for the hub's /app/)"
+    else
+      echo "    running: $fleet ui build --client"
+      if "$fleet" ui build --client; then fb_ok "UI page built (the hub serves it at /app/)"
+      else fb_warn "fleet ui build --client failed (above); rerun: fleet ui build --client"; bad=1; fi
+    fi
   fi
 
   # ---- 8. phone key
@@ -340,8 +378,11 @@ fleet_bootstrap() {
     "$fleet" remote root-script - | sed 's/^/        /'
   else
     mkdir -p "$state"
-    "$fleet" remote root-script "$root_script" || { fb_fail "could not write $root_script"; return 1; }
-    fb_ok "wrote $root_script"
+    # written to a temp file first: an unchanged script (but its "written ... on <date>" line) is kept, so a rerun changes nothing
+    "$fleet" remote root-script "$root_script.new.$$" || { rm -f "$root_script.new.$$"; fb_fail "could not write $root_script"; return 1; }
+    if [ -f "$root_script" ] && cmp -s <(grep -v '^# Root steps for' "$root_script") <(grep -v '^# Root steps for' "$root_script.new.$$"); then
+      rm -f "$root_script.new.$$"; fb_ok "$root_script is up to date"
+    else mv "$root_script.new.$$" "$root_script" && fb_ok "wrote $root_script" || { fb_fail "could not write $root_script"; return 1; }; fi
     echo "    only for phone access: run it yourself (it asks for your password), then check it without sudo:"
     echo "        ! sudo bash $root_script"
     echo "        fleet bootstrap --verify"
@@ -425,26 +466,39 @@ fb_cask() { # cask bin app: brew install --cask <cask> unless <bin> is on PATH (
   hash -r
 }
 
-fb_zshenv_block() { # begin line dry what: one marker-guarded block in ~/.zshenv, unless managed or not zsh
-  local begin=$1 line=$2 dry=$3 what=$4 sh f=$HOME/.zshenv
+fb_rc_file() { # os sh: the file this login shell reads on every login (zsh: ~/.zshenv; bash on Linux: ~/.profile)
+  case $2 in
+    zsh) printf '%s' "$HOME/.zshenv" ;;
+    bash) [ "$1" = Linux ] || return 1
+      # bash reads only the first of these; Ubuntu ships ~/.profile alone
+      if [ -e "$HOME/.bash_profile" ]; then printf '%s' "$HOME/.bash_profile"
+      elif [ -e "$HOME/.bash_login" ]; then printf '%s' "$HOME/.bash_login"
+      else printf '%s' "$HOME/.profile"; fi ;;
+    *) return 1 ;;
+  esac
+}
+
+fb_zshenv_block() { # begin line dry what [os]: one marker-guarded block in the login shell's rc file, unless managed
+  local begin=$1 line=$2 dry=$3 what=$4 os=${5:-Darwin} sh f n
   sh=$(basename "${FLEET_REMOTE_SSH_SHELL:-${SHELL:-/bin/zsh}}")
-  if [ "$sh" != zsh ]; then
-    fb_warn "login shell is $sh, not zsh: add this where $sh reads it (bootstrap only edits ~/.zshenv):"
+  if ! f=$(fb_rc_file "$os" "$sh"); then
+    fb_warn "login shell is $sh: add this where $sh reads it (bootstrap edits ~/.zshenv for zsh, and ~/.profile for bash on Linux):"
     printf '        %s\n' "$line"; return 0
   fi
-  if [ -f "$f" ] && grep -qF "$begin" "$f"; then fb_ok "~/.zshenv already puts $what on PATH"; return 0; fi
+  n=$(fb_tilde "$f")
+  if [ -f "$f" ] && grep -qF "$begin" "$f"; then fb_ok "$n already puts $what on PATH"; return 0; fi
   if [ -L "$f" ]; then
-    fb_warn "~/.zshenv is a symlink (dotfiles?), so it is left alone; add this line to its source yourself:"
+    fb_warn "$n is a symlink (dotfiles?), so it is left alone; add this line to its source yourself:"
     printf '        %s\n' "$line"; return 0
   fi
   if [ -f "$f" ] && grep -qiE "$FB_MANAGED_RE" "$f"; then
-    fb_warn "~/.zshenv looks managed ($(grep -oiE "$FB_MANAGED_RE" "$f" | head -1)), so it is left alone; add this line yourself:"
+    fb_warn "$n looks managed ($(grep -oiE "$FB_MANAGED_RE" "$f" | head -1)), so it is left alone; add this line yourself:"
     printf '        %s\n' "$line"; return 0
   fi
-  if [ "$dry" = 1 ]; then fb_plan "would append to ~/.zshenv: $line"; return 0; fi
+  if [ "$dry" = 1 ]; then fb_plan "would append to $n: $line"; return 0; fi
   { if [ -s "$f" ] && [ -n "$(tail -c1 "$f")" ]; then printf '\n'; fi
     printf '%s\n%s\n%s\n' "$begin" "$line" "$FB_END"; } >> "$f"
-  fb_ok "appended to ~/.zshenv: $line"
+  fb_ok "appended to $n: $line"
 }
 
 fb_ssh_path() { # fleet dry: tmux and mosh-server on the ssh PATH, via ~/.zshenv when needed
@@ -452,6 +506,10 @@ fb_ssh_path() { # fleet dry: tmux and mosh-server on the ssh PATH, via ~/.zshenv
   if "$fleet" remote ssh-path --check >/dev/null 2>&1; then
     fb_ok "tmux and mosh-server are already on the non-interactive ssh PATH"
     "$fleet" remote ssh-path --check | sed 's/^/        /'
+    return 0
+  fi
+  if [ "${os:-Darwin}" = Linux ]; then
+    fb_warn "tmux or mosh-server is not on the non-interactive ssh PATH; only phone access needs it (run install/linux-root.sh as root)"
     return 0
   fi
   bin=$("$fleet" remote ssh-path --brew-bin 2>/dev/null)
@@ -479,6 +537,150 @@ fb_ssh_path() { # fleet dry: tmux and mosh-server on the ssh PATH, via ~/.zshenv
   fb_ok "appended to ~/.zshenv: $line"
   "$fleet" remote ssh-path --check | sed 's/^/        /' || fb_warn "still not on the ssh PATH after the append; check ~/.zshenv"
   return 0
+}
+
+fb_which() { # bin: its path on PATH, skipping Windows programs WSL appends (/mnt/<drive>/...); exit 1 when none
+  local re=${FLEET_BOOTSTRAP_WINPATH_RE:-^/mnt/[a-zA-Z]/} d IFS=:
+  case $1 in */*) [ -x "$1" ] && printf '%s\n' "$1" && return 0; return 1 ;; esac
+  for d in $PATH; do
+    [ -n "$d" ] || continue
+    printf '%s' "$d/" | grep -Eq -- "$re" && continue
+    if [ -f "$d/$1" ] && [ -x "$d/$1" ]; then printf '%s\n' "$d/$1"; return 0; fi
+  done
+  return 1
+}
+
+fb_sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+
+fb_linux_root() { # kit: the apt half (install/linux-root.sh, run as root); exit 3 with its line when anything is missing
+  local missing=() t b
+  for t in tmux mosh jq git curl unzip xz python3 gh; do
+    b=$t; [ "$t" != mosh ] || b=mosh-server
+    if fb_which "$b" >/dev/null; then fb_ok "$t: $(fb_which "$b")"; else missing+=("$t"); fi
+  done
+  [ ${#missing[@]} -gt 0 ] || return 0
+  fb_fail "missing ${missing[*]}: these come from apt, which needs root, so the bootstrap never installs them itself."
+  echo "    Run the root half once as root, then rerun this bootstrap:"
+  echo "        sudo bash $1/install/linux-root.sh"
+  local ref; ref=$(git -C "$1" describe --tags --exact-match 2>/dev/null) || ref=main
+  echo "    or, from Windows PowerShell:"
+  echo "        wsl.exe -u root -- bash -c 'curl -fsSL https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/$ref/install/linux-root.sh | bash'"
+  return 3
+}
+
+fb_linux_arch() {
+  local m=${FLEET_BOOTSTRAP_ARCH:-$(uname -m)}
+  case $m in x86_64|amd64|x64) echo x64 ;; aarch64|arm64) echo arm64 ;; *) echo "$m" ;; esac
+}
+
+fb_linux_toolchain() { # kit dry: node 22+, bun and uv from deps/linux/toolchain.json into ~/.local/lib/fleet-toolchain
+  local kit=$1 dry=$2 pins=${FLEET_LINUX_TOOLCHAIN:-$1/deps/linux/toolchain.json} arch tool nv have rc=0
+  arch=$(fb_linux_arch)
+  [ -f "$pins" ] || { fb_fail "no toolchain pins at $pins"; return 1; }
+  for tool in node bun uv; do
+    have=
+    case $tool in
+      node) if fb_which node >/dev/null; then nv=$("$(fb_which node)" --version 2>/dev/null | sed -n 's/^v\([0-9][0-9]*\).*/\1/p')
+              [ -n "$nv" ] && [ "$nv" -ge 22 ] && have=$(fb_which node); fi ;;
+      *) have=$(fb_which "$tool") || have= ;;
+    esac
+    case $have in "$HOME/.local/bin/"*) have= ;; esac   # ours: re-checked against the pin below
+    if [ -n "$have" ]; then fb_ok "$tool: $have"; continue; fi
+    fb_linux_tool "$pins" "$tool" "$arch" "$dry" || rc=1
+  done
+  export PATH="$HOME/.local/bin:$PATH"; hash -r
+  return $rc
+}
+
+fb_linux_tool() { # pins tool arch dry: one pinned archive, sha256-checked, unpacked under the toolchain dir and linked
+  local pins=$1 tool=$2 arch=$3 dry=$4 ver url sum dir key=$3 tc=$HOME/.local/lib/fleet-toolchain lb=$HOME/.local/bin
+  if [ "$tool" = bun ] && [ "$arch" = x64 ] && [ -r /proc/cpuinfo ] && ! grep -qw avx2 /proc/cpuinfo \
+     && jq -e '.bun.assets["x64-baseline"]' "$pins" >/dev/null 2>&1; then key=x64-baseline; fi
+  ver=$(jq -r --arg t "$tool" '.[$t].version // empty' "$pins")
+  url=$(jq -r --arg t "$tool" --arg a "$key" '.[$t].assets[$a].url // empty' "$pins")
+  sum=$(jq -r --arg t "$tool" --arg a "$key" '.[$t].assets[$a].sha256 // empty' "$pins")
+  dir=$(jq -r --arg t "$tool" --arg a "$key" '.[$t].assets[$a].dir // empty' "$pins")
+  [ -n "$ver" ] && [ -n "$url" ] && [ -n "$sum" ] && [ -n "$dir" ] || { fb_fail "$tool: no pin for linux $arch in $pins"; return 1; }
+  local dest=$tc/$tool-$ver sub bins=() b
+  case $tool in node) sub=bin; bins=(node npm npx) ;; bun) sub=; bins=(bun) ;; uv) sub=; bins=(uv uvx) ;; esac
+  if [ ! -x "$dest/${sub:+$sub/}${bins[0]}" ]; then
+    if [ "$dry" = 1 ]; then fb_plan "would install $tool $ver from $url (sha256 $sum) into $(fb_tilde "$tc"), linked in ~/.local/bin"; return 0; fi
+    echo "    downloading $tool $ver: $url"
+    mkdir -p "$tc" || return 1
+    local tmp; tmp=$(mktemp -d "$tc/.dl.XXXXXX") || return 1
+    local f=$tmp/archive
+    if ! curl -fsSL --retry 2 -o "$f" "$url"; then fb_fail "$tool: download failed: $url"; rm -rf "${tmp:?}"; return 1; fi
+    local got; got=$(fb_sha256 "$f")
+    if [ "$got" != "$sum" ]; then fb_fail "$tool: sha256 mismatch for $url (want $sum, got $got); nothing installed"; rm -rf "${tmp:?}"; return 1; fi
+    mkdir -p "$tmp/x"
+    local how=unzip
+    case $url in
+      *.zip) unzip -q "$f" -d "$tmp/x" ;;
+      *) how=$(fb_untar "$f" "$tmp/x" "$url") ;;
+    esac || { fb_fail "$tool: could not unpack $url${how:+ ($how)}"; rm -rf "${tmp:?}"; return 1; }
+    [ -d "$tmp/x/$dir" ] || { fb_fail "$tool: $url has no $dir/"; rm -rf "${tmp:?}"; return 1; }
+    mv "$tmp/x/$dir" "$dest" || { rm -rf "${tmp:?}"; return 1; }
+    rm -rf "${tmp:?}"
+    fb_ok "$tool $ver: sha256 matches, unpacked with $how to $(fb_tilde "$dest")"
+  elif [ "$dry" = 1 ]; then fb_ok "$tool $ver: $(fb_tilde "$dest")"; return 0
+  fi
+  mkdir -p "$lb"
+  [ "$tool" != bun ] || bins+=(bunx)
+  for b in "${bins[@]}"; do
+    local target=$dest/${sub:+$sub/}$b
+    [ "$b" != bunx ] || target=$dest/bun
+    [ "$(readlink "$lb/$b" 2>/dev/null)" = "$target" ] || ln -sfn "$target" "$lb/$b"
+  done
+  fb_ok "$tool $ver: ~/.local/bin/${bins[*]}"
+}
+
+# python3 tarfile, for when GNU tar cannot extract (WSL 1: "Cannot open: Function not implemented"). Every member is
+# checked first: no absolute or .. names, no link pointing out of the dir, only files, dirs and links; else exit 3.
+FB_PY_UNTAR='import os, sys, tarfile
+f, d = sys.argv[1], sys.argv[2]
+root = os.path.realpath(d)
+def inside(p):
+    p = os.path.realpath(p)
+    return p == root or p.startswith(root + os.sep)
+with tarfile.open(f) as t:
+    ms = t.getmembers()
+    for m in ms:
+        n = m.name
+        bad = n.startswith("/") or ".." in n.split("/") or not inside(os.path.join(d, n))
+        bad = bad or not (m.isfile() or m.isdir() or m.issym() or m.islnk())
+        if m.issym():
+            bad = bad or m.linkname.startswith("/") or not inside(os.path.join(d, os.path.dirname(n), m.linkname))
+        if m.islnk():
+            bad = bad or m.linkname.startswith("/") or not inside(os.path.join(d, m.linkname))
+        if bad:
+            sys.stderr.write("unsafe member %r in %s; nothing unpacked\n" % (n, f))
+            sys.exit(3)
+    kw = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+    t.extractall(d, members=ms, **kw)
+    for m in ms:
+        if m.isdir():
+            os.chmod(os.path.join(d, m.name), (m.mode & 0o755) | 0o700)'
+
+fb_untar() { # archive dir url: prints the extractor that worked (tar, else python3 tarfile); exit 1 when neither did
+  local f=$1 d=$2 url=$3 flag=z err
+  case $url in *.tar.xz) flag=J ;; esac
+  if err=$(tar -x${flag}f "$f" -C "$d" 2>&1); then echo tar; return 0; fi
+  err=$(printf '%s\n' "$err" | head -1)
+  rm -rf "${d:?}"; mkdir -p "$d" || return 1
+  if ! fb_which python3 >/dev/null; then echo "tar failed: $err; no python3 to fall back on"; return 1; fi
+  python3 -I -c "$FB_PY_UNTAR" "$f" "$d" >&2 || { echo "tar failed: $err; python3 tarfile refused or failed"; return 1; }
+  echo "python3 tarfile (tar failed: $err)"
+}
+
+fb_linux_claude() { # dry: Claude Code from its own installer (into ~/.local/bin), unless a Linux claude is on PATH
+  local bin=${FLEET_CLAUDE_BIN:-claude} url=${FLEET_CLAUDE_INSTALL_URL:-https://claude.ai/install.sh}
+  if fb_which "$bin" >/dev/null; then fb_ok "claude: $(fb_which "$bin")"; return 0; fi
+  if [ "$dry" = 1 ]; then fb_plan "would run the Claude Code installer: curl -fsSL $url | bash (installs ~/.local/bin/claude)"; return 0; fi
+  echo "    running the Claude Code installer: curl -fsSL $url | bash"
+  local sc; sc=$(curl -fsSL "$url") || { fb_warn "could not download $url"; return 1; }
+  printf '%s\n' "$sc" | bash 2>&1 | sed 's/^/        /'
+  hash -r
+  if fb_which "$bin" >/dev/null; then fb_ok "claude: $(fb_which "$bin")"; else fb_warn "the Claude Code installer ran but claude is not on PATH"; return 1; fi
 }
 
 # Run as a file or on stdin, and only define helpers when sourced.

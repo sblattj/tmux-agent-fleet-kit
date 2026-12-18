@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Added
+
+- `bootstrap.sh` sets up a new person on Ubuntu, and on Ubuntu in WSL 2 on a Windows PC (refs #916). Before this, on Linux without Homebrew it stopped at step 2 with `missing ...; install them with your package manager`, and Claude Code, node 22, bun and uv had no source at all. Now the apt half is the new `install/linux-root.sh`, run once as root (`sudo bash ...`, or `wsl.exe -u root -- bash -c 'curl ... | bash'` from Windows). Bootstrap never runs it: when a package is missing it prints both lines and exits 3 before writing anything. node 24.22.3, bun 1.4.5 and uv 0.13.14 come from the vendors' archives, pinned with their sha256 per arch in `deps/linux/toolchain.json`. They are unpacked under `~/.local/lib/fleet-toolchain` only after the hash matches, and linked into `~/.local/bin`. Claude Code comes from its own installer. `~/.local/bin` goes on PATH in `~/.profile` for bash. In WSL, Windows programs under `/mnt/` never count as installed. `--orbstack` says OrbStack is macOS only, and `--codex` installs Codex with npm into `~/.local`. The tools module installs whosaid's Linux pin there and refuses `--whosaid-full` (its live-call install is macOS only). The entry point for a Windows starter is plain `bootstrap.sh` inside WSL (INTERFACES.md "bootstrap.sh on Ubuntu and WSL 2"). New `test/test_bootstrap_linux.sh` covers a fresh machine, a rerun, missing root packages, an old apt node, a sha256 mismatch, a dry run, a managed `~/.profile`, `linux-root.sh` and the pins file. Red on v1.0.34: 39 of its checks fail.
+
+- The cdp-toolkit pin goes from 3.16.0 to 3.17.0 (refs #872): cdp browser-list and browser-launch start and reach a Windows browser from WSL 2.
+
+- The tools step pins agentic-password-injector 0.19.0, whose encrypted file store holds logins on Linux and WSL.
+
+- On Linux and WSL the tools step installs whosaid 1.75.7 (its own pin, deps/tools/whosaid-linux.json); the Mac keeps 1.75.3.
+
+- The tools step installs the agent-chandlery skills at v0.1.0, pinned by tag and commit in deps/tools/agent-chandlery.json (refs #872).
+
+- tools: whosaid's uv install runs one wheel at a time and retries once on os error 12, fixing an out-of-memory failure on WSL 1 (refs #872).
+
+- On Linux and WSL, bootstrap.sh builds the Fleet UI page after the tools step (`fleet ui build --client`, refs #922), so the hub serves `/app/`; it skips the step while `fleet ui build` has no `--client`.
+
+### Fixed
+
+- A bootstrap rerun no longer rewrites `~/.local/state/fleet/bootstrap-root.sh` when only its `written ... on <date>` line would change (refs #916). The stamp goes to the minute, so a rerun that crossed a minute boundary changed the state dir, and the "rerun changes nothing" checks in `test/test_bootstrap_new_person.sh` and the new Linux test failed now and then. The new script is written to a temp file and kept only when anything other than that line differs. A test backdates the stamp and fails without the fix.
+
+- On WSL 1, where GNU tar cannot create any file ("Cannot open: Function not implemented"), the bootstrap unpacks node and uv with python3 tarfile instead (refs #916). The archive keeps its sha256 check, any absolute or `..` member or a link out of the dir refuses the whole archive, and the step names the extractor that ran.
+
 ## v1.0.35 (2026-12-18)
 
 ### Added

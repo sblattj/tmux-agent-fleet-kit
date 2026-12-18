@@ -65,6 +65,7 @@ test_auto_watch.py	1.4
 test_backup_once.sh	1.7
 test_bg_shell_park.sh	8.7
 test_bootstrap.sh	27.6
+test_bootstrap_linux.sh	20.0
 test_bootstrap_new_person.sh	30.0
 test_bounded_case.py	6.4
 test_browse.sh	31.9

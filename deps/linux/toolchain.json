@@ -1,0 +1,56 @@
+{
+  "_comment": "Linux toolchain for bootstrap.sh (#916): vendor archives, sha256 from each vendor checksum file. Bump by editing version, url and sha256 together.",
+  "node": {
+    "version": "24.22.3",
+    "released": "2026-11-10",
+    "assets": {
+      "x64": {
+        "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz",
+        "sha256": "4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb",
+        "dir": "node-v24.22.3-linux-x64"
+      },
+      "arm64": {
+        "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-arm64.tar.xz",
+        "sha256": "6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c",
+        "dir": "node-v24.22.3-linux-arm64"
+      }
+    }
+  },
+  "bun": {
+    "version": "1.4.5",
+    "released": "2026-11-19T08:47:28Z",
+    "assets": {
+      "x64": {
+        "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip",
+        "sha256": "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb",
+        "dir": "bun-linux-x64"
+      },
+      "x64-baseline": {
+        "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64-baseline.zip",
+        "sha256": "dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463",
+        "dir": "bun-linux-x64-baseline"
+      },
+      "arm64": {
+        "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-aarch64.zip",
+        "sha256": "18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84",
+        "dir": "bun-linux-aarch64"
+      }
+    }
+  },
+  "uv": {
+    "version": "0.13.14",
+    "released": "2026-12-10T15:16:26Z",
+    "assets": {
+      "x64": {
+        "url": "https://github.com/astral-sh/uv/releases/download/0.13.14/uv-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "7102a7a85acbd33cd847451ead0b1e955ce28029e17ddb6bcc2bbc35f8fa2595",
+        "dir": "uv-x86_64-unknown-linux-gnu"
+      },
+      "arm64": {
+        "url": "https://github.com/astral-sh/uv/releases/download/0.13.14/uv-aarch64-unknown-linux-gnu.tar.gz",
+        "sha256": "491d65a789c851fd4c05d7bcd053086bcfd0c949f4bacf80dff267da2d2b16bc",
+        "dir": "uv-aarch64-unknown-linux-gnu"
+      }
+    }
+  }
+}

@@ -21,6 +21,14 @@ registry shows that exact version was built from the pinned public repository:
        runs (UV_EXCLUDE_NEWER holds what it resolves to min_age_days; it downloads models and ffmpeg, several GB). The
        checkout stays at $FLEET_TOOLS_HOME/whosaid-full/<tag> and ~/.local/bin/whosaid points into it; whosaid-mcp stays
        the PyPI one.
+  git  (agent-chandlery): its pinned public tag must resolve to the pin's commit (the --whosaid-full check), then its
+       own install command runs from the checkout ($FLEET_TOOLS_HOME/<tool>/<tag>): the agent-chandlery skills
+       into ~/.claude/skills. No package manager runs.
+Platforms: FLEET_BOOTSTRAP_OS (as bootstrap.sh reads it) or this machine; the same entry point runs inside WSL 2
+(Ubuntu). A pin's `platforms` list skips it elsewhere, with a message only when no other pin of that tool fits
+(whosaid.json is macOS only, as 1.75.3 needs MLX; whosaid-linux.json pins the Linux release);
+--whosaid-full is usage error 2 on Linux; the Linux browser is a Windows app that cdp-toolkit's WSL mode starts, so
+only CDP_BROWSER_APP=<choice> (edge, chrome, vivaldi, helium, arc) is written there.
 Then each tool is checked by running it (--version, or an MCP initialize for the password injector), cdp-toolkit's
 pinned copy is verified (install/claude.sh installs it), the CDP browser launch helper (bin/fleet-cdp-browser) is
 linked and the browser the person picks is exported as CDP_BROWSER_APP in their shell rc (a marker block; a
@@ -35,6 +43,7 @@ Env: FLEET_NPM_REGISTRY, FLEET_PYPI_URL (registries; tests use file://), FLEET_T
 FLEET_TOOLS_HOME (default ~/.local/lib/fleet-tools), FLEET_TOOLS_BIN (default ~/.local/bin), FLEET_BOOTSTRAP_BROWSER,
 FLEET_BROWSER_APP_DIRS (default /Applications:~/Applications), FLEET_TOOLS_RC (the rc file), FLEET_TOOLS_TTY (the
 prompt device, default /dev/tty), FLEET_GIT_BASE (default https://github.com; tests use file://), FLEET_WHOSAID_FULL,
+FLEET_BOOTSTRAP_OS,
 FLEET_NOW (ISO UTC clock; tests)."""
 import base64
 import datetime
@@ -74,7 +83,19 @@ BROWSERS = {
     "helium": "Helium", "vivaldi": "Vivaldi", "chrome": "Google Chrome", "brave": "Brave Browser",
     "arc": "Arc", "chromium": "Chromium", "edge": "Microsoft Edge",
 }
+# On Linux (WSL 2) the browser runs on the Windows side and cdp-toolkit's WSL launcher starts it by its lowercase
+# choice name (`cdp browser-launch --browser <choice>`), so CDP_BROWSER_APP holds the choice, not an app name.
+WSL_BROWSERS = ("edge", "chrome", "vivaldi", "brave", "helium", "arc")
 TIMEOUT = 20
+
+
+def os_name():
+    """darwin or linux: FLEET_BOOTSTRAP_OS (uname -s style, as bootstrap.sh reads it) or this machine."""
+    raw = (os.environ.get("FLEET_BOOTSTRAP_OS") or os.uname().sysname).lower()
+    return "darwin" if raw.startswith("darwin") else "linux" if raw.startswith("linux") else raw
+
+
+OS = os_name()
 
 
 class Refused(Exception):
@@ -362,13 +383,21 @@ def pypi_install(pin, dry):
     days = int(pin.get("min_age_days", 7))
     cutoff = (now() - datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     own = (last + datetime.timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    env = dict(os.environ, UV_TOOL_BIN_DIR=TOOLS_BIN)
-    p = subprocess.run(["uv", "tool", "install", "--force", "--exclude-newer", cutoff,
-                        "--exclude-newer-package", "%s=%s" % (pin["package"], own), "%s==%s" % (pin["package"], ver)],
-                       capture_output=True, text=True, timeout=900, env=env)
-    if p.returncode != 0:
-        raise Refused("uv tool install failed: %s" % (p.stderr.strip().splitlines() or ["?"])[-1])
-    return "installed"
+    # One wheel at a time: on WSL 1, uv's parallel cache-to-venv copies run out of memory ("Cannot allocate memory
+    # (os error 12)", 5 of 8 runs; 0 of 8 at one at a time). It costs a few seconds for one tool. An ENOMEM that
+    # still happens is retried once; any other failure is not.
+    env = dict(os.environ, UV_TOOL_BIN_DIR=TOOLS_BIN, UV_CONCURRENT_INSTALLS="1")
+    argv = ["uv", "tool", "install", "--force", "--exclude-newer", cutoff,
+            "--exclude-newer-package", "%s=%s" % (pin["package"], own), "%s==%s" % (pin["package"], ver)]
+    for attempt in (1, 2):
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=900, env=env)
+        if p.returncode == 0:
+            return "installed"
+        if attempt == 1 and "os error 12" in p.stderr:
+            out("warn: %s: uv tool install ran out of memory (os error 12); retrying once" % tool)
+            continue
+        break
+    raise Refused("uv tool install failed: %s" % (p.stderr.strip().splitlines() or ["?"])[-1])
 
 
 def uv_owned(exe):
@@ -418,32 +447,30 @@ def full_link(pin, dest):
     os.symlink(src, dst)
 
 
-def full_install(pin, dry):
-    full = pin.get("full")
-    if not full:
-        raise Refused("deps/tools/%s.json has no full pin (repository, tag, commit)" % pin["tool"])
-    owner_ok(full)
-    tag, commit = full["tag"], full["commit"]
-    base = os.path.join(TOOLS_HOME, "whosaid-full")
-    dest = os.path.join(base, tag)
-    mark = os.path.join(dest, ".verified")
-    if os.path.exists(mark) and os.path.isdir(os.path.join(dest, ".git")) and git("rev-parse", "HEAD", cwd=dest) == commit:
-        if not dry:
-            full_link(pin, dest)
-        return "kept"
+def git_checkout(spec, base, dry, then):
+    """A verified shallow clone of spec's public tag at $FLEET_TOOLS_HOME/<base>/<tag>: the tag must name the pinned
+    commit on the remote and in the clone. Returns (state, dest): kept (a .verified checkout at the commit), dry, or
+    fresh (cloned or already at the commit, not verified yet; the caller writes .verified after its install step)."""
+    owner_ok(spec)
+    tag, commit = spec["tag"], spec["commit"]
+    root = os.path.join(TOOLS_HOME, base)
+    dest = os.path.join(root, tag)
+    at_pin = lambda: os.path.isdir(os.path.join(dest, ".git")) and git("rev-parse", "HEAD", cwd=dest) == commit
+    if os.path.exists(os.path.join(dest, ".verified")) and at_pin():
+        return "kept", dest
     if not shutil.which("git"):
         raise Refused("git is not on PATH (the bootstrap installs it)")
-    full_remote_commit(full)
+    full_remote_commit(spec)
     if dry:
-        out("[dry-run] would clone %s %s (commit %s, checked) into %s and run ./bootstrap.sh --yes"
-            % (full["repository"], tag, commit[:12], dest))
-        return "dry"
-    os.makedirs(base, exist_ok=True)
-    if not (os.path.isdir(os.path.join(dest, ".git")) and git("rev-parse", "HEAD", cwd=dest) == commit):
-        stage = os.path.realpath(tempfile.mkdtemp(prefix=".stage-", dir=base))
+        out("[dry-run] would clone %s %s (commit %s, checked) into %s and %s"
+            % (spec["repository"], tag, commit[:12], dest, then))
+        return "dry", dest
+    os.makedirs(root, exist_ok=True)
+    if not at_pin():
+        stage = os.path.realpath(tempfile.mkdtemp(prefix=".stage-", dir=root))
         try:
             git("-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1", "--branch", tag,
-                repo_url(full["repository"]), stage, timeout=900)
+                repo_url(spec["repository"]), stage, timeout=900)
             head = git("rev-parse", "HEAD", cwd=stage)
             if head != commit:  # the tag moved between ls-remote and clone
                 raise Refused("the clone of %s is at %s, the pin says %s" % (tag, head, commit))
@@ -453,8 +480,26 @@ def full_install(pin, dry):
         finally:
             if os.path.isdir(stage):
                 shutil.rmtree(stage)
-            if not os.listdir(base):
-                os.rmdir(base)
+            if not os.listdir(root):
+                os.rmdir(root)
+    return "fresh", dest
+
+
+def mark_verified(dest, commit):
+    open(os.path.join(dest, ".verified"), "w").write(json.dumps({"commit": commit, "verifiedAt": now().isoformat()}) + "\n")
+
+
+def full_install(pin, dry):
+    full = pin.get("full")
+    if not full:
+        raise Refused("deps/tools/%s.json has no full pin (repository, tag, commit)" % pin["tool"])
+    state, dest = git_checkout(full, "whosaid-full", dry, "run ./bootstrap.sh --yes")
+    if state == "kept":
+        if not dry:
+            full_link(pin, dest)
+        return "kept"
+    if state == "dry":
+        return "dry"
     # It runs from its final place: whosaid install links ~/.local/bin/whosaid to it and refuses a temp checkout.
     env = dict(os.environ, UV_EXCLUDE_NEWER=cutoff_iso(pin), WHOSAID_INSTALL_DIR=TOOLS_BIN)
     out("whosaid-full: running ./bootstrap.sh --yes in %s (models and ffmpeg, several GB on first run)" % dest)
@@ -465,7 +510,28 @@ def full_install(pin, dry):
     if p.returncode != 0:
         raise Refused("./bootstrap.sh --yes exited %d (its output is above); rerun to retry" % p.returncode)
     full_link(pin, dest)
-    open(mark, "w").write(json.dumps({"commit": commit, "verifiedAt": now().isoformat()}) + "\n")
+    mark_verified(dest, full["commit"])
+    return "installed"
+
+
+# ------------------------------------------------------------------ git channel (agent-chandlery skills)
+def git_install(pin, dry):
+    """A tool with no signed registry artifact: its pinned public tag and commit (git_checkout), then its own
+    install command run from the checkout (agent-chandlery: `node bin/chandlery.mjs install --client claude
+    --scope user`, the skills into ~/.claude/skills). No package manager runs, so nothing else is fetched."""
+    cmd = pin["install"]
+    state, dest = git_checkout(pin, pin["tool"], dry, "run " + " ".join(cmd))
+    if state != "fresh":
+        return state
+    try:
+        p = subprocess.run(cmd, cwd=dest, stdin=subprocess.DEVNULL, timeout=600)
+    except subprocess.TimeoutExpired:
+        raise Refused("%s ran past 600s" % " ".join(cmd))
+    except OSError as ex:
+        raise Refused("%s: %s" % (" ".join(cmd), ex))
+    if p.returncode != 0:
+        raise Refused("%s exited %d (its output is above); rerun to retry" % (" ".join(cmd), p.returncode))
+    mark_verified(dest, pin["commit"])
     return "installed"
 
 
@@ -474,9 +540,11 @@ def version_of(pin):
     cmd = list((pin.get("health") or {}).get("version") or [])
     if not cmd:
         return None
-    cmd[0] = os.path.join(TOOLS_BIN, cmd[0]) if os.path.exists(os.path.join(TOOLS_BIN, cmd[0])) else cmd[0]
+    cwd = os.path.join(TOOLS_HOME, pin["tool"], pin["tag"]) if pin.get("channel") == "git" else None
+    if cwd is None and os.path.exists(os.path.join(TOOLS_BIN, cmd[0])):
+        cmd[0] = os.path.join(TOOLS_BIN, cmd[0])
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL, cwd=cwd)
     except (OSError, subprocess.TimeoutExpired):
         return None
     m = re.search(r"\d+\.\d+\.\d+", p.stdout + p.stderr)
@@ -584,8 +652,9 @@ def installed_browsers():
 def rc_path():
     if os.environ.get("FLEET_TOOLS_RC"):
         return os.environ["FLEET_TOOLS_RC"]
-    sh = os.path.basename(os.environ.get("SHELL") or "zsh")
-    return os.path.join(HOME, {"zsh": ".zshrc", "bash": ".bash_profile"}.get(sh, ".profile"))
+    sh = os.path.basename(os.environ.get("SHELL") or ("zsh" if OS == "darwin" else "bash"))
+    bash = ".bash_profile" if OS == "darwin" else ".bashrc"
+    return os.path.join(HOME, {"zsh": ".zshrc", "bash": bash}.get(sh, ".profile"))
 
 
 def current_choice(rc):
@@ -597,7 +666,7 @@ def current_choice(rc):
     return m.group(1) if m else None
 
 
-def ask_browser(found):
+def ask_browser(found, label=None):
     try:
         fd, rd = open(TTY, "a"), open(TTY, "r")
     except OSError:
@@ -605,7 +674,7 @@ def ask_browser(found):
     with fd, rd:
         fd.write("    CDP browser for the kit's browser work (the browser the fleet drives over its debug port):\n")
         for i, c in enumerate(found, 1):
-            fd.write("      %d) %s (%s)\n" % (i, c, BROWSERS[c]))
+            fd.write("      %d) %s (%s)\n" % (i, c, label or BROWSERS[c]))
         fd.write("    pick a number, or Enter to skip: ")
         fd.flush()
         ans = rd.readline().strip()
@@ -614,7 +683,63 @@ def ask_browser(found):
     return None
 
 
+def wsl_browsers_found():
+    """The Windows browsers cdp-toolkit (3.17.0+) finds from inside WSL, in WSL_BROWSERS order (edge first); [] off
+    WSL, when cdp-toolkit is not installed yet, or on any error. FLEET_CDP_BROWSER_LIST names another command (tests)."""
+    argv = [os.environ["FLEET_CDP_BROWSER_LIST"]] if os.environ.get("FLEET_CDP_BROWSER_LIST") else None
+    try:
+        if not argv:
+            helper = os.path.join(ROOT, "bin", "fleet-cdp-toolkit")
+            if subprocess.run([helper, "path"], capture_output=True, text=True, timeout=TIMEOUT).returncode != 0:
+                return []
+            argv = [helper, "cli"]
+        doc = json.loads(subprocess.run(argv + ["browser-list", "--json"], capture_output=True, text=True,
+                                        timeout=TIMEOUT).stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return []
+    if not isinstance(doc, dict) or not doc.get("wsl"):
+        return []
+    have = {b.get("choice") for b in doc.get("browsers") or [] if isinstance(b, dict) and b.get("found")}
+    return [c for c in WSL_BROWSERS if c in have]
+
+
+def browser_linux(choice, yes, dry):
+    """WSL 2: the browser is a Windows app that cdp-toolkit's WSL mode starts and reaches (it finds the Windows host
+    itself, so no CDP_BASE is pinned here). Only CDP_BROWSER_APP=<choice> goes in the rc; no /Applications picker
+    and no fleet-cdp-browser link (it starts macOS apps). With no choice yet, `cdp browser-list --json` says which
+    Windows browsers are there: a terminal gets a picker, --yes takes edge when it is found."""
+    rc = rc_path()
+    have = current_choice(rc)
+    if os.environ.get("CDP_BASE"):
+        out("ok: CDP browser at CDP_BASE=%s" % os.environ["CDP_BASE"])
+    found = []
+    if not choice and not have:
+        found = wsl_browsers_found()
+        if found:
+            out("Windows browsers found: %s" % ", ".join(found))
+            if not yes:
+                choice = ask_browser(found, "Windows")
+            elif "edge" in found:
+                choice = "edge"
+    if choice:
+        if have == choice:
+            out("ok: CDP_BROWSER_APP=%s (in %s)" % (choice, rc))
+        elif dry:
+            out("[dry-run] would set CDP_BROWSER_APP=%s in %s" % (choice, rc))
+        else:
+            write_rc(rc, choice)
+        return choice
+    if have:
+        out("ok: CDP_BROWSER_APP=%s (in %s)" % (have, rc))
+    else:
+        out("warn: CDP browser not chosen; rerun with --browser <%s> (edge is on every Windows PC) to set "
+            "CDP_BROWSER_APP, the Windows browser cdp-toolkit starts" % "|".join(found or WSL_BROWSERS))
+    return have
+
+
 def browser(choice, yes, dry):
+    if OS != "darwin":
+        return browser_linux(choice, yes, dry)
     rc = rc_path()
     have = current_choice(rc)
     found = installed_browsers()
@@ -641,8 +766,31 @@ def browser(choice, yes, dry):
     return app
 
 
+APINJ_STORE = ".local/share/agentic-password-injector/secrets.json"
+
+
+def injector_note_linux():
+    """On Linux (WSL 2) the injector (0.19.0+) reads its own encrypted file store, or libsecret when forced or when an
+    unlocked keyring runs; browser saved passwords are macOS only. The person sets the store up with their own logins."""
+    forced = os.environ.get("APINJ_SECRET_STORE", "")
+    if forced and forced != "file":
+        out("ok: agentic-password-injector uses %s (APINJ_SECRET_STORE); nothing is preloaded" % forced)
+        return
+    if os.path.exists(os.path.join(os.path.expanduser("~"), APINJ_STORE)):
+        out("ok: agentic-password-injector reads its encrypted store at ~/%s (browser saved passwords are macOS "
+            "only); nothing is preloaded" % APINJ_STORE)
+        return
+    out("warn: agentic-password-injector: no secret store here yet (browser saved passwords are macOS only); nothing is "
+        "preloaded. Add your own: set APINJ_STORE_PASSPHRASE or write a chmod 600 "
+        "~/.config/agentic-password-injector/passphrase, run `apinj-secret-store init`, then "
+        "`apinj-secret-store add -s apinj:NAME -a USER -j ORIGIN` with the secret on stdin")
+
+
 def injector_note(app):
     """Where the password injector will find logins. Nothing of anyone else's is put in: the person adds their own."""
+    if OS != "darwin":
+        injector_note_linux()
+        return
     if not app:
         return
     if app in INJECTOR_STORES:
@@ -742,8 +890,11 @@ def main(argv):
         i += 1
     if choice is not None:
         choice = choice.lower()
-        if choice not in BROWSERS:
-            return usage("--browser must be one of %s (got %s)" % ("|".join(BROWSERS), choice))
+        valid = BROWSERS if OS == "darwin" else WSL_BROWSERS
+        if choice not in valid:
+            return usage("--browser must be one of %s (got %s)" % ("|".join(valid), choice))
+    if whosaid_full and OS != "darwin":
+        return usage("--whosaid-full is macOS only (whosaid's own bootstrap.sh needs an Apple Silicon Mac)")
     pins = load_pins()
     names = [p["tool"] for p in pins]
     for x in (only or []) + (skip or []):
@@ -755,12 +906,25 @@ def main(argv):
         yes = True
     print("tools%s:" % (" (dry run)" if dry else ""), flush=True)
     failed = 0
+    # A tool can have one pin per platform (whosaid.json for macOS, whosaid-linux.json for Linux): the skip line is
+    # only for a tool with no pin that fits this platform.
+    fits = {p["tool"] for p in pins if not p.get("platforms") or OS in p["platforms"]}
     for pin in pins:
         tool = pin["tool"]
         if (only and tool not in only) or (skip and tool in skip):
             continue
+        plats = pin.get("platforms")
+        if plats and OS not in plats:
+            if tool in fits:
+                continue
+            out("skip: %s is not available on %s yet (it is built for %s)" % (tool, "Linux" if OS == "linux" else OS,
+                                                                            ", ".join("macOS" if p == "darwin" else p for p in plats)))
+            continue
         try:
-            if pin["channel"] == "npm":
+            if pin["channel"] == "git":
+                need = pin.get("needs") or []
+                state = git_install(pin, dry) if not missing(need) else None
+            elif pin["channel"] == "npm":
                 need = ["bun"] if pin.get("wrappers") else []
                 state = npm_install(pin, dry) if not missing(need) else None
             elif pin["channel"] == "pypi":
@@ -780,7 +944,7 @@ def main(argv):
             if dry and state != "kept":
                 continue
             ver = health(pin)
-            out("ok: %s %s" % (tool, ver))
+            out("ok: %s %s%s" % (tool, ver, " (commit %s)" % pin["commit"][:12] if pin["channel"] == "git" else ""))
             if not no_mcp and not register_mcp(pin, dry):
                 failed += 1
         except Refused as ex:
