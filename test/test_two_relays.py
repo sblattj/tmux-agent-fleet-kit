@@ -286,8 +286,9 @@ class TestIsolation(TwoRelays):
         r = self.hub.fleet("relay", "send-file", "ROUTE@twin:" + LABEL, src)
         self.assertIn("twin:" + LABEL, r.stdout)
 
-        def has(fleet):
-            return [n for n, data in tree(os.path.join(fleet.state, "relay", "files")) if data == payload.encode()]
+        def has(fleet):  # issue #927: a transfer still in .staging/ has not landed yet
+            return [n for n, data in tree(os.path.join(fleet.state, "relay", "files"))
+                    if data == payload.encode() and not n.startswith(".staging/")]
         self.assertTrue(wait_for(lambda: has(self.twin_b)), self.hub.mesh_log())
         self.assertRegex(has(self.twin_b)[0], r"^annex/")
         self.assertEqual([has(f) for f in (self.alpha, self.twin_a, self.bravo)], [[], [], []])
