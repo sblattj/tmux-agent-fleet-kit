@@ -729,8 +729,23 @@ class Linux(unittest.TestCase):
         rc, out, err = self.run_linux("--yes", "--no-mcp", env={"CDP_BASE": "http://127.0.0.1:9222"})
         self.assertEqual(rc, 0, out + err)
         self.assertNotIn("Keychain", out)
-        self.assertIn("agentic-password-injector: its Linux secret store is not shipped yet", out)
+        self.assertIn("warn: agentic-password-injector: no secret store here yet", out)
+        self.assertIn("apinj-secret-store init", out)
         self.assertIn("nothing is preloaded", out)
+
+    def test_injector_note_sees_an_existing_store(self):
+        store = os.path.join(self.b.home, ".local", "share", "agentic-password-injector")
+        os.makedirs(store)
+        open(os.path.join(store, "secrets.json"), "w").close()
+        rc, out, err = self.run_linux("--yes", "--no-mcp", env={"CDP_BASE": "http://127.0.0.1:9222"})
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("ok: agentic-password-injector reads its encrypted store at ~/.local/share/agentic-password-injector/secrets.json", out)
+        self.assertNotIn("apinj-secret-store init", out)
+
+    def test_injector_note_honors_a_forced_libsecret_store(self):
+        rc, out, err = self.run_linux("--yes", "--no-mcp", env={"CDP_BASE": "http://127.0.0.1:9222", "APINJ_SECRET_STORE": "libsecret"})
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("ok: agentic-password-injector uses libsecret (APINJ_SECRET_STORE)", out)
 
     def test_dry_run_writes_nothing(self):
         rc, out, err = self.run_linux("--dry-run")

@@ -727,11 +727,30 @@ def browser(choice, yes, dry):
     return app
 
 
+APINJ_STORE = ".local/share/agentic-password-injector/secrets.json"
+
+
+def injector_note_linux():
+    """On Linux (WSL 2) the injector (0.19.0+) reads its own encrypted file store, or libsecret when forced or when an
+    unlocked keyring runs; browser saved passwords are macOS only. The person sets the store up with their own logins."""
+    forced = os.environ.get("APINJ_SECRET_STORE", "")
+    if forced and forced != "file":
+        out("ok: agentic-password-injector uses %s (APINJ_SECRET_STORE); nothing is preloaded" % forced)
+        return
+    if os.path.exists(os.path.join(os.path.expanduser("~"), APINJ_STORE)):
+        out("ok: agentic-password-injector reads its encrypted store at ~/%s (browser saved passwords are macOS "
+            "only); nothing is preloaded" % APINJ_STORE)
+        return
+    out("warn: agentic-password-injector: no secret store here yet (browser saved passwords are macOS only); nothing is "
+        "preloaded. Add your own: set APINJ_STORE_PASSPHRASE or write a chmod 600 "
+        "~/.config/agentic-password-injector/passphrase, run `apinj-secret-store init`, then "
+        "`apinj-secret-store add -s apinj:NAME -a USER -j ORIGIN` with the secret on stdin")
+
+
 def injector_note(app):
     """Where the password injector will find logins. Nothing of anyone else's is put in: the person adds their own."""
     if OS != "darwin":
-        out("warn: agentic-password-injector: its Linux secret store is not shipped yet (browser saved passwords are "
-            "macOS only), so it has no logins to fill here until that release is pinned; nothing is preloaded")
+        injector_note_linux()
         return
     if not app:
         return
