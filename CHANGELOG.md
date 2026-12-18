@@ -24,6 +24,8 @@
 
 - On WSL 1, where GNU tar cannot create any file ("Cannot open: Function not implemented"), the bootstrap unpacks node and uv with python3 tarfile instead (refs #916). The archive keeps its sha256 check, any absolute or `..` member or a link out of the dir refuses the whole archive, and the step names the extractor that ran.
 
+- **A new Windows PC in one PowerShell line** (fixes #917). `install/windows/bootstrap.ps1` installs WSL 2 with Ubuntu (or reuses it), resumes itself after the restart Windows asks for, creates the Linux user, and turns on mirrored networking in `.wslconfig`. It writes a launcher that starts Edge, Chrome, Brave or Vivaldi with a debug port and cdp-toolkit's profile, and exports `CDP_PORT` and `CDP_BROWSER_APP` in Linux (never `CDP_BASE`: cdp-toolkit finds the host). It then runs `install/linux-root.sh` as root and `bootstrap.sh --no-desks` as the user, installs Claude Code for PowerShell, and checks Linux reaches the browser. `-DryRun` changes nothing, a rerun is a no-op, and `-Wsl1` is for a PC or VM where WSL 2 cannot start. README "A new Windows PC"; `test/test_bootstrap_windows.sh` runs it under pwsh against a fake `wsl`.
+
 ## v1.0.35 (2026-12-18)
 
 ### Added
