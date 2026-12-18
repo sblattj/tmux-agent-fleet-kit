@@ -130,14 +130,60 @@ def _kill_by_socket(sock, tmux_tmpdir, wait):
         pass
 
 
+def _pids_naming(d):
+    """Pids of this user's processes (never this one) whose argv or environment names dir D (D or D/...).
+
+    A pane's CLI (`fleet info-pane`) and a test's helpers often name the dir only in their env (FLEET_STATE=D/state),
+    and one still running after the dir is removed writes it again (an outbox lock). Linux: /proc; macOS: ps -E."""
+    d = d.rstrip("/")
+    pat = re.compile(re.escape(d) + r"(?=$|[/\s\x00'\":])")
+    found = set()
+    if os.path.isdir("/proc/self"):
+        bpat = re.compile(pat.pattern.encode())
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            for part in ("cmdline", "environ"):
+                try:
+                    with open("/proc/%s/%s" % (pid, part), "rb") as f:
+                        if bpat.search(f.read()):
+                            found.add(int(pid))
+                            break
+                except OSError:
+                    continue
+    else:
+        try:
+            out = subprocess.run(["ps", "-U", str(os.getuid()), "-wwE", "-o", "pid=,command="], capture_output=True,
+                                 timeout=30).stdout.decode(errors="replace")
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        for line in out.splitlines():
+            pid, _, rest = line.strip().partition(" ")
+            if pid.isdigit() and pat.search(rest):
+                found.add(int(pid))
+    found.discard(os.getpid())
+    return sorted(found)
+
+
+def _remove_dir(d, wait=2.0):
+    """Stop what still names D, then remove D; again if a process that was ending wrote it back."""
+    for _ in range(3):
+        _term(_pids_naming(d), wait)
+        shutil.rmtree(d, ignore_errors=True)
+        if not os.path.exists(d) and not _pids_naming(d):
+            return
+        time.sleep(0.2)
+
+
 def _cleanup_guarded(wait=2.0):
-    """Stop every guarded server (by its socket, newest first) and remove its dirs. Idempotent."""
+    """Stop every guarded server (by its socket, newest first), what still names its dirs, and remove them."""
     while _GUARDED:
         sock, tmux_tmpdir, dirs = _GUARDED.pop()
         if sock:
             _kill_by_socket(sock, tmux_tmpdir, wait)
         for d in dirs:
-            shutil.rmtree(d, ignore_errors=True)
+            if os.path.exists(d):
+                _remove_dir(d, wait)
 
 
 def _on_signal(sig, frame):
@@ -259,8 +305,7 @@ def reap_dead_owners(dir_glob=None, sock_prefix=None):
                 subprocess.run(["tmux", "-S", s, "kill-server"], capture_output=True, timeout=10)
             except (OSError, subprocess.SubprocessError):
                 pass
-        _term([pid for pid, cmd in _tmux_servers() if d + "/" in cmd])
-        shutil.rmtree(d, ignore_errors=True)
+        _remove_dir(d)  # its servers by pid too (a socket can be gone), and every process that names the dir
         done.append(d)
     if pre:
         pat = re.compile(r"(?:-L\s*|/)%s-(\d+)(?![\w-])" % pre)
