@@ -27,6 +27,10 @@
 - `test/test_start_cost.py` no longer errors in `setUp` when another test writes a `.pyc` at the same time (fixes #903). It copied the kit's `lib/__pycache__` too, so a `.pyc` temp file listed by the copy and renamed before it was read raised `shutil.Error ... [Errno 2]`. The copy now skips `__pycache__` and `*.pyc`, which the report never reads. New case `CopyKit` freezes the race as a dangling entry in `__pycache__`: red before, green after.
 - `test/test_desks_restart.sh` gets a 1500 s per-file timeout instead of 900 s (fixes #909). On a loaded box (a VM suite at `-j 4`) it took 769 to 895 s, under 15 percent short of the cap, though it only waits out the slow box (145 s on CI). New committed `test/ci_caps.tsv` (`<file><TAB><secs>`) names files whose cap is longer than `run_all.py -t`; a listed file gets the larger of the two, every other file keeps `-t`, so CI, `fleet release-gate` and a plain run all use it. New `Caps` cases in `test/test_ci_parts.py` run `run_all.py` for real over stubs that outlast `-t`: the listed one passes, the unlisted one times out (red before), and a control with no list times both out.
 
+### Known issues
+
+- Local OpenCode lanes keep web search on (refs #899). A lane on a local model still sends the words of each web search to the search service. Don't put private words in a search from a local lane; this release changes nothing else about search.
+
 ## v1.0.33 (2026-12-17)
 
 ### Upgrade step
