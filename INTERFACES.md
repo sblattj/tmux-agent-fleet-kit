@@ -4684,6 +4684,33 @@ fleet bootstrap ...                                                             
   `! sudo bash <path>` and `fleet bootstrap --verify`. `--verify` execs `fleet remote verify`.
 - Env: `FLEET_BIN` (the fleet binary to call), `FLEET_NO_DESKS`, `FLEET_KIRO_BIN`, `FLEET_AGY_BIN`, `FLEET_BOOTSTRAP_OS`.
 
+### bootstrap.sh on Ubuntu and WSL 2 (issue #916)
+
+- Entry point: plain `bootstrap.sh` (same flags, no `--wsl`). `FLEET_BOOTSTRAP_OS=Linux` (else `uname -s`) takes the Linux
+  path; WSL is detected from `/proc/version` (`microsoft`), `FLEET_BOOTSTRAP_WSL=1` forces it. The Windows starter calls it
+  inside WSL as the person: `wsl.exe -d <distro> -- bash -lc 'curl -fsSL <raw>/<ref>/bootstrap.sh | bash -s -- --no-desks ...'`.
+  The clone stays in the Linux home (`FLEET_KIT_DIR` default).
+- Root half: `install/linux-root.sh`, run once as root (`sudo bash install/linux-root.sh`, or from Windows
+  `wsl.exe -u root -- bash -c 'curl -fsSL <raw>/<ref>/install/linux-root.sh | bash'`). apt only: `tmux mosh jq git curl unzip
+  xz-utils python3 ca-certificates`, and `gh` from GitHub's apt repo (`cli.github.com/packages`). Idempotent; `--dry-run` prints
+  the plan with no root; as a plain user it exits 1. The bootstrap never runs it and never calls sudo or apt.
+- Step 2 on Linux: when any of `tmux mosh-server jq git curl unzip xz python3 gh` is missing it prints the two root lines above
+  and exits **3**, before anything is written. Otherwise node (22 or newer), bun and uv come from `deps/linux/toolchain.json`
+  (vendor URL and sha256 per arch: `x64`, `arm64`, bun's `x64-baseline` on a CPU without avx2), unpacked into
+  `~/.local/lib/fleet-toolchain/<tool>-<version>` after the sha256 matches (a mismatch: `FAIL ... sha256 mismatch`, nothing kept,
+  exit 1) and linked into `~/.local/bin` (`node npm npx bun bunx uv uvx`). A node 22+, bun or uv already on PATH is kept.
+  `~/.local/bin` is put first on PATH for the rest of the run.
+- Step 3 on Linux: Claude Code from its own installer (`curl -fsSL https://claude.ai/install.sh | bash`, into `~/.local/bin`);
+  `--codex` runs `npm install -g @openai/codex --prefix ~/.local`; `--orbstack` prints `OrbStack is macOS only` (no Docker).
+- Windows programs WSL appends to PATH (a dir matching `FLEET_BOOTSTRAP_WINPATH_RE`, default `^/mnt/[a-zA-Z]/`) never count as
+  installed, for every check in steps 2 to 4.
+- Step 6 on Linux: the `~/.local/bin` block goes in `~/.profile` for bash (`~/.bash_profile` or `~/.bash_login` when one exists,
+  since bash reads only the first), `~/.zshenv` for zsh, with the same markers and the same managed or symlink rule.
+- The bootstrap writes no `CDP_BASE`: cdp-toolkit finds the Windows browser from WSL itself. The browser choice is the tools
+  module's `CDP_BROWSER_APP` block; the starter writes only `CDP_PORT`.
+- Env: `FLEET_BOOTSTRAP_WSL`, `FLEET_BOOTSTRAP_ARCH` (`x64`/`arm64`, default from `uname -m`), `FLEET_LINUX_TOOLCHAIN` (the pins
+  file), `FLEET_CLAUDE_INSTALL_URL`, `FLEET_BOOTSTRAP_WINPATH_RE`. Tests: `test/test_bootstrap_linux.sh`.
+
 ## fleet schedule (lib/fleet_schedule.py, part of issue #505)
 
 The timer jobs of a 1.x fleet; README "Timer jobs" has the table of jobs.
