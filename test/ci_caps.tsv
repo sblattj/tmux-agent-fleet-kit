@@ -1,0 +1,3 @@
+# Files whose per-file timeout is longer than run_all.py -t (#909): <file><TAB><secs>. A line never lowers -t.
+# test_desks_restart.sh takes 769-895 s on a loaded VM at -j 4 (145 s on CI), too close to the 900 s default.
+test_desks_restart.sh	1500

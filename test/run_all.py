@@ -4,7 +4,8 @@
     python3 test/run_all.py [-j N] [-t SECS] [-o DIR] [--serial] [--list] [--no-shard] [--part I/N] [--set FILE] [NAME ...]
 
 - -j N       files run at once (default: CPU count, at most 16).
-- -t SECS    per-file timeout (default 900). A file over it is stopped (TERM to its process group, then KILL) and
+- -t SECS    per-file timeout (default 900; a file named in test/ci_caps.tsv gets the larger of -t and its own seconds,
+             for a file that only waits out a slow box, #909). A file over it is stopped (TERM to its process group, then KILL) and
              counted as TIMEOUT. After every file, whatever is left of its group and every process whose argv or
              environment names its TMPDIR (scratch tmux servers and the CLIs in their panes) is stopped too.
 - -o DIR     where each file's output goes (DIR/<file>.log) plus results.tsv (file, status, rc, seconds). Default: a
@@ -70,6 +71,7 @@ CI_TEST_TIMES = os.path.join(HERE, "ci_test_times.tsv")  # committed seconds per
 CI_TEST_TIMES_LINUX = os.path.join(HERE, "ci_test_times_linux.tsv")  # the same on Linux, used there when present
 PART_DEFAULT_SECS = 30.0  # a file with no committed time
 CI_QUIET = os.path.join(HERE, "ci_quiet.txt")  # files that run first, before any other file starts
+CI_CAPS = os.path.join(HERE, "ci_caps.tsv")  # files whose per-file timeout is longer than -t (#909)
 
 
 def ci_times_path(system=None):
@@ -118,6 +120,25 @@ def pick(names, wanted):
 def load_quiet(path=CI_QUIET):
     """-> set of file names in the quiet list (none if the file is missing)."""
     return set(load_set(path)) if os.path.exists(path) else set()
+
+
+def load_caps(path=CI_CAPS):
+    """-> {file name: seconds} from test/ci_caps.tsv (`<file><TAB><secs>`, # comments); none if it is missing."""
+    caps = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                p = line.split("#", 1)[0].strip().split("\t")
+                if len(p) == 2 and p[0].strip():
+                    caps[p[0].strip()] = float(p[1])
+    except OSError:
+        pass
+    return caps
+
+
+def file_cap(name, default, caps):
+    """A file's timeout: the larger of -t and its own line in ci_caps.tsv, so a list never lowers -t (#909)."""
+    return max(default, caps.get(name, 0.0))
 
 
 def load_times(path=None):
@@ -540,6 +561,7 @@ def main():
     committed = load_times(ci_times_path())
     jobs = 1 if a.serial else max(1, a.j)
     quiet = load_quiet()
+    caps = load_caps()
     names = split_parts(found, parts, committed, quiet, jobs)[part - 1] if a.part else pick(found, a.names)
     if a.list:
         print("\n".join(names))
@@ -661,7 +683,7 @@ def main():
                     return
                 n = queue.pop(0)
                 started[0] += 1
-            r = run_one(n, outdir, a.t, env)
+            r = run_one(n, outdir, file_cap(n[0], a.t, caps), env)
             if r is None:
                 return
             with lock:

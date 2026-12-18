@@ -619,6 +619,48 @@ class Workflow(unittest.TestCase):
                 self.assertTrue(any(want in p for p in found), found)
 
 
+class Caps(unittest.TestCase):
+    """A file listed in test/ci_caps.tsv gets the larger of -t and its own seconds; every other file keeps -t (#909)."""
+
+    def run_tree(self, caps):
+        t = tempfile.mkdtemp(prefix="ci-caps.")
+        self.addCleanup(shutil.rmtree, t, ignore_errors=True)
+        d = os.path.join(t, "test")
+        os.makedirs(d)
+        shutil.copy(os.path.join(HERE, "run_all.py"), d)
+        open(os.path.join(d, "__init__.py"), "w").close()
+        for n in ("slow", "other"):
+            with open(os.path.join(d, f"test_{n}.sh"), "w") as f:
+                f.write("sleep 3\n")
+        if caps is not None:
+            with open(os.path.join(d, "ci_caps.tsv"), "w") as f:
+                f.write(caps)
+        env = dict(os.environ, XDG_CACHE_HOME=os.path.join(t, "cache"))
+        r = subprocess.run([sys.executable, os.path.join(d, "run_all.py"), "-j", "2", "-t", "1", "-o", os.path.join(t, "o")],
+                           env=env, capture_output=True, text=True, timeout=120)
+        with open(os.path.join(t, "o", "results.tsv")) as f:
+            return {p[0]: p[1] for p in (line.rstrip("\n").split("\t") for line in f) if len(p) > 1}, r
+
+    def test_a_listed_file_outlasts_the_default_and_others_do_not(self):
+        got, r = self.run_tree("# file<TAB>secs\ntest_slow.sh\t60\n")
+        self.assertEqual(got.get("test_slow.sh"), "PASS", r.stdout + r.stderr)
+        self.assertEqual(got.get("test_other.sh"), "TIMEOUT", r.stdout + r.stderr)
+
+    def test_control_no_list_both_time_out(self):
+        got, r = self.run_tree(None)
+        self.assertEqual((got.get("test_slow.sh"), got.get("test_other.sh")), ("TIMEOUT", "TIMEOUT"), r.stdout + r.stderr)
+
+    def test_a_listed_cap_never_lowers_t(self):
+        self.assertEqual(run_all.file_cap("test_x.sh", 900.0, {"test_x.sh": 60.0}), 900.0)
+        self.assertEqual(run_all.file_cap("test_x.sh", 900.0, {"test_x.sh": 1500.0}), 1500.0)
+        self.assertEqual(run_all.file_cap("test_y.sh", 900.0, {"test_x.sh": 1500.0}), 900.0)
+
+    def test_the_committed_list_holds_desks_restart_and_only_real_files(self):
+        caps = run_all.load_caps()
+        self.assertGreaterEqual(caps.get("test_desks_restart.sh", 0), 1500)
+        self.assertEqual(sorted(set(caps) - set(run_all.discover())), [])
+
+
 class Shapes(unittest.TestCase):
     """The matrix and the last job's expectation, evaluated for each event the way GitHub would (#702)."""
 
