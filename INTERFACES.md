@@ -2530,7 +2530,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `[wake]` (role or `default` = `event` | `cron:<D>` | `expiry`, expiry for auth only), `[idle_park]` (auth watch
   learn browse outbox inbox or `default` = `<D>` | `off`; route, decide and worker are refused), `[register_renew]` (`every` D and
   `run` CMD required, `timeout` D optional), `[cache]` (issue #850: `desks`, `worker`, auth route decide outbox inbox =
-  `5m` | `1h` | `auto`). D is `<N>m|h|d`, N >= 1. Anything else is an error.
+  `5m` | `1h` | `auto`), `[burn]` (issue #915: `dollars` bool, kit default false; `price_multiplier` number > 0, kit 1.0;
+  `daily_cap_usd` number >= 0, kit 0 = none; read by `fleet_roles.burn_settings()`). D is `<N>m|h|d`, N >= 1. Anything
+  else is an error.
 - Resolution: CLI flag > file > cost-mode preset (issue #147, see Cost mode) > kit. Within the file, a CLI's model or
   effort is `[SETTING.CLI]` role, its `default`, then `[SETTING]` CLI (Claude models: `[model]` role, `default`, `claude`). Kit: model `opus` for claude and nothing for other CLIs, desks all six,
   idle_park `off`, wake unset but `inbox` = `cron:15m` (issue #345, source `kit`, kept under the cost-mode preset), cost_tag / register_renew unset. A file that fails the check is ignored whole: one stderr
@@ -4773,6 +4775,27 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
   in the order given; the four per-* and `tokens` are `{in, cacheWrite, cacheRead, out}`, null with no calls;
   `perSpanHour` divides by at least 1 hour. Exit 2: fewer than two names, a name not in the roster, `--hours` not above 0,
   an unknown flag. Tokens only.
+
+## fleet burn dollar estimate (lib/fleet_burn.py, lib/fleet_burn_prices.py, issue #915)
+
+- Off by default. On only with roles.toml `[burn] dollars = true` (`fleet_roles.burn_settings()`, which reads the file
+  with `warn=False` and fills in `KIT_BURN`). Off, `fleet burn` text and `--json` are byte-for-byte what they were
+  before #915. Only `fleet burn` itself (`main()`) passes the settings: `report(now, hours=0, money=None)` adds money
+  only when `money["dollars"]` is true, so `fleet burn-pane`/`info-pane`, `hourly|top|weekly`, `--compare` and the
+  cost doctor never show money.
+- Prices: `fleet_burn_prices.PRICES` `{model: (in, cache write 5m, cache read, out)}` in dollars per million tokens,
+  `AS_OF` (date), `SOURCE` (where they come from), `ONE_HOUR_WRITE` (1h cache write = 2x input). `price(model)` strips a
+  date, `@tag` or `[...]` suffix and returns per-token prices or None; `cost(model, v, w1h)` prices one call
+  (`v` = `[in, cacheWrite, cacheRead, out]`, `w1h` the 1h share of cacheWrite) or returns None. No network, no file read.
+- `--json` with it on: each lane and desk row, `other` and `totals` have `estimateUsd24` `{usd, unpricedTokens,
+  unpricedModels}` over the last 24 hours, times `price_multiplier`. `usd` is null when tokens were used and none had a
+  price (never 0); `unpricedTokens` counts the tokens left out (Codex and OpenCode calls, unknown models). Top level
+  `dollars`: `{estimate: true, window: "last 24 hours", multiplier, pricesAsOf, source, usd, unpricedTokens,
+  dailyCapUsd (null for 0), overCap (null with no cap), capRatio, notCounted}`.
+- Text with it on: a `dollars, 24h (estimate)` column in LANES, DESKS and TOTAL (`unknown`, `$0`, `<$0.01`, `$X.XX`,
+  a `+` when some tokens had no price, then ` estimate`), and under TOTAL a summary line; with `daily_cap_usd` > 0 a
+  `Daily cap ...` line, or `WARN dollar estimate for the last 24 hours, ... passes the daily cap of $C (Nx cap)` once
+  the estimate passes it. stdout, exit 0. Every line with a dollar figure contains `estimate`.
 
 ## agy quota (lib/fleet_agy_quota.py, issue #662)
 

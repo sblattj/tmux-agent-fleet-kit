@@ -68,7 +68,8 @@
 #   fleet cost-mode on|off|status [--json]              cost saving preset over roles.toml + WATCH/LEARN auto (lib/fleet_cost_mode.py, #147)
 #                                                       on [PART...]: model wake idle_park auto | all; no PART keeps every model (#267)
 #   fleet burn [--all] [--json]                         tokens per lane and desk: last hour, 24 hours, so far, and an estimate of
-#                                                       what is left; read-only, no model call (lib/fleet_burn.py, #415)
+#                                                       what is left; read-only, no model call (lib/fleet_burn.py, #415);
+#                                                       roles.toml [burn] dollars = true adds a dollar estimate (off by default, #915)
 #   fleet burn --compare A B [--hours N] [--json]      A/B of lanes: tokens per turn and per hour, 1h cache share, cache
 #                                                       waste (expiry and compaction rewrites) (#851)
 #   fleet burn hourly|top|weekly --help                local hourly use, biggest users, or weekly share history (#420)
