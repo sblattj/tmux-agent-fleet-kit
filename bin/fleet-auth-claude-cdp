@@ -5,6 +5,9 @@ and the kit's lib/fleet_cdp_front.py).
 
   fleet-auth-claude-cdp whoami     open $FLEET_AUTH_CLAUDE_URL in a new tab, print {"loggedInAs": "<page text>"} once
                                    the approval page has shown one account for SETTLED seconds
+  fleet-auth-claude-cdp signin     in that tab, on Claude's own sign-in page: press "Continue with Google" and pick
+                                   $FLEET_AUTH_CLAUDE_EMAIL in the browser's own account picker (#901); see signin()
+  fleet-auth-claude-cdp reset      in that tab, after a signin that was killed at its time limit: reload the sign-in page
   fleet-auth-claude-cdp reauth     in that tab: wait up to $FLEET_AUTH_REAUTH_WAIT s while someone signs in to Claude
                                    again there, then the same as whoami. Reads the page only, never clicks
   fleet-auth-claude-cdp authorize  in that tab: focus emulation, a mouse move, then a trusted click on Authorize;
@@ -19,8 +22,8 @@ only on the approval page of an allowed host for this very request (client_id, s
 and one single visible, enabled approve button (#897).
 
 Claude can show the approval page for under a second and then send the tab to its own sign-in page, claude.ai/login
-with a `reauth` key (seen in a look-only trace, #897; that it means "sign in again first" is what the trace suggests,
-not something Claude documents). whoami and authorize then print {"ok": false, "reauth": true, "tab": "<target id>"}.
+with a `reauth` key. It wants a fresh sign-in first: in a real login (#897) the approval page came back after one and
+could be approved. Claude does not document this. whoami and authorize then print {"ok": false, "reauth": true, "tab": "<target id>"}.
 
 A consent or identity-provider page that draws nothing (or leaves its sign-in container empty) while its tab is
 hidden is brought to the front for at most
@@ -30,6 +33,7 @@ import base64
 import json
 import os
 import re
+import select
 import socket
 import struct
 import sys
@@ -49,11 +53,31 @@ PARENT = os.getppid()
 def stop_if_orphaned(tid):
     """The kit that started this step is gone (killed outright): close the tab and go, never click or write a code."""
     if os.getppid() != PARENT:
-        try:
-            http("/json/close/" + tid)
-        except Exception:
-            pass
+        close_ours(tid)
         os._exit(1)
+
+
+def targets():
+    """{target id: the id of the page that opened it, or None} of every page in the browser."""
+    b = WS(http("/json/version")["webSocketDebuggerUrl"])
+    try:
+        return {t["targetId"]: t.get("openerId") for t in b.call("Target.getTargets")["targetInfos"]
+                if t.get("type") == "page"}
+    finally:
+        b.s.close()
+
+
+def close_ours(tid):
+    """Close the login tab and the windows it opened. Read first: a closed tab no longer names its windows."""
+    try:
+        theirs = [t for t, opener in targets().items() if opener == tid]
+    except Exception:
+        theirs = []
+    for t in (tid, *theirs):
+        try:
+            http("/json/close/" + t)
+        except Exception:  # its answer is plain text, or the tab is already gone
+            pass
 
 
 FRONTED = []  # every fleet_cdp_front record of this run; the kit logs each as an idp-front row
@@ -91,6 +115,8 @@ class WS:
         if b" 101 " not in head.split(b"\r\n", 1)[0]:
             raise OSError("websocket refused: %s" % head.split(b"\r\n", 1)[0].decode(errors="replace"))
         self.n = 0
+        self.before = set()  # the browser's pages right before the press on Continue with Google
+        self.fedcm = []  # the browser's account picker events, in order (FedCm.enable must be on)
 
     def _recv(self, n):
         b = b""
@@ -141,14 +167,30 @@ class WS:
         self.n += 1
         self.send({"id": self.n, "method": method, "params": params or {}})
         while True:
-            m = self.recv()
+            m = self.keep(self.recv())
             if m.get("id") == self.n:
                 if "error" in m:
                     raise OSError("%s: %s" % (method, m["error"].get("message")))
                 return m.get("result") or {}
 
-    def js(self, expr):
-        r = self.call("Runtime.evaluate", {"expression": expr, "returnByValue": True})
+    def keep(self, m):
+        if str(m.get("method") or "").startswith("FedCm."):
+            self.fedcm.append(m)
+        return m
+
+    def post(self, method, params):
+        """Send without waiting for the answer: an open account picker can hold a press's answer back."""
+        self.n += 1
+        self.send({"id": self.n, "method": method, "params": params})
+
+    def pump(self, secs):
+        """Take in whatever arrives within `secs`."""
+        end = time.time() + secs
+        while select.select([self.s], [], [], max(0.0, end - time.time()))[0]:
+            self.keep(self.recv())
+
+    def js(self, expr, wait=False):
+        r = self.call("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": wait})
         return (r.get("result") or {}).get("value")
 
 
@@ -207,12 +249,13 @@ CODE_TEXT = re.compile(r"[A-Za-z0-9_-]{20,}#[A-Za-z0-9_-]{8,}")
 
 
 # The page in one evaluation, so host, account and button always belong to the same document. `at` has no query.
-PAGE = r"""(want => {
+PAGE = r"""((want, google) => {
   const q = new URLSearchParams(location.search);
   const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 &&
     getComputedStyle(e).visibility !== 'hidden'; };
-  const b = [...document.querySelectorAll('button, [role=button], input[type=submit]')]
-    .filter(e => /^\s*(authorize|allow|approve)\s*$/i.test(e.innerText || e.value || '') && vis(e))
+  const b = [...document.querySelectorAll(google ? '[data-testid="login-with-google"]'
+      : 'button, [role=button], input[type=submit]')]
+    .filter(e => (google || /^\s*(authorize|allow|approve)\s*$/i.test(e.innerText || e.value || '')) && vis(e))
     .filter((e, i, all) => !all.some(o => o !== e && e.contains(o)));
   const p = {at: location.origin + location.pathname, reauth: q.has('reauth'), returnTo: q.has('returnTo'),
     odd: Object.keys(want).filter(k => q.get(k) !== want[k]).map(k => k + (q.has(k) ? ' differs' : ' missing')),
@@ -229,10 +272,12 @@ REAUTH_HOST = "claude.ai"
 NO_PAGE = {"at": "", "text": "", "n": 0, "odd": []}
 
 
-def read_page(ws):
+def read_page(ws, google=False):
+    """The page with its one approve button, or with google=True its one "Continue with Google" button."""
     q = urllib.parse.parse_qs(urllib.parse.urlsplit(os.environ.get("FLEET_AUTH_CLAUDE_URL") or "").query)
     want = {k: q[k][0] for k in ("client_id", "state", "code_challenge") if q.get(k)}
-    p = ws.js(PAGE.replace("(%s)", "(" + json.dumps(want) + ")"))  # compared there: no value comes back
+    # compared there: no value comes back
+    p = ws.js(PAGE.replace("(%s)", "(%s, %s)" % (json.dumps(want), json.dumps(google))))
     return p if isinstance(p, dict) else dict(NO_PAGE)
 
 
@@ -255,12 +300,14 @@ def is_reauth(p):
                 and (u.netloc == REAUTH_HOST or u.scheme == "http"))  # url_ok takes http only for a local fixture
 
 
-def same_account(text, want):
-    """True when the page names an account and every account line on it is `want` (first 3 characters @ domain)."""
+def same_account(text, want, email=""):
+    """True when the page names an account and every account line on it is `want` (first 3 characters @ domain), and is
+    the whole of `email` where the page shows a whole address."""
     text = " ".join(str(text or "").split())
-    found = [fleet_auth_claude.parse_logged_in(text[m.start():])
-             for m in re.finditer(r"(?:logged|signed) in as", text, re.I)]
-    return bool(want and found) and all(f and "%s@%s" % f == want.lower() for f in found)
+    lines = [text[m.start():] for m in re.finditer(r"(?:logged|signed) in as", text, re.I)]
+    found = [fleet_auth_claude.parse_logged_in(ln) for ln in lines]
+    return bool(want and found) and all(f and "%s@%s" % f == want.lower() for f in found) and not (
+        email and any(fleet_auth_claude.other_full_address(ln, email) for ln in lines))
 
 
 def reauth_out(tid):
@@ -283,6 +330,214 @@ def reauth():
     with open(tab_file()) as f:
         tid = f.read().strip()
     read_account(tid, float(os.environ.get("FLEET_AUTH_REAUTH_WAIT") or 0), signing_in=True)
+
+
+def start_over(ws):
+    """Reload Claude's sign-in page, so no sign-in is still pending in it. True only when the new page is there; a tab
+    on any other page is left alone. The only safe way to clear one: FedCm.enable while the browser has Google's own
+    sign-in window open for the page crashes the whole browser (seen in two)."""
+    if not is_reauth(read_page(ws)):
+        return False
+    was = ws.js("performance.timeOrigin")
+    ws.call("Page.reload")
+    end = time.time() + 10
+    while time.time() < end:
+        time.sleep(0.1)
+        if (ws.js("performance.timeOrigin") or was) != was:
+            return True
+    return False
+
+
+def reset():
+    """After a signin step killed at its time limit: clear what it left pending, before someone signs in by hand."""
+    with open(tab_file()) as f:
+        tid = f.read().strip()
+    out({"ok": start_over(connect(tid))})
+
+
+def dismiss(ws, but=None):
+    """Close the browser's dialog if one is open, unless it is the one named `but`."""
+    last = ws.fedcm[-1] if ws.fedcm else {}
+    tid = (last.get("params") or {}).get("dialogId")
+    if last.get("method") == "FedCm.dialogShown" and tid != but:
+        ws.call("FedCm.dismissDialog", {"dialogId": tid, "triggerCooldown": False})
+
+
+def held(p, since):
+    """When this login's approval page came up, or 0 while it is not there. It counts as back only after SETTLED s:
+    Claude can show it for a moment and then ask for a sign-in again."""
+    return (since or time.time()) if is_consent(p) and not p["odd"] else 0
+
+
+GOOGLE_IDP = "https://accounts.google.com"
+BUTTON_SECS, PICKER_SECS = 15, 15
+# No pick without a picker: Vivaldi signs a returning account in with no picker shown at all, so nothing could be
+# checked first. This standard call rules that out for the site until its next sign-in. It changes nothing on the page.
+NO_SILENT = "navigator.credentials.preventSilentAccess().then(() => true, () => false)"
+
+
+def pick(dialog, email):
+    """(index, "") of the one account to pick in the browser's account picker, else (None, why). Only Google's
+    entries, and only an exact match of the whole address with one single entry."""
+    kind, accounts = dialog.get("dialogType"), dialog.get("accounts") or []
+    if kind != "AccountChooser":
+        known = kind in ("AutoReauthn", "ConfirmIdpLogin", "Error")
+        return None, "the browser showed %s instead of its account picker" % (kind if known else "another dialog")
+    for a in accounts:
+        u = urllib.parse.urlsplit(str(a.get("idpConfigUrl") or ""))
+        origin = "%s://%s" % (u.scheme, u.netloc)
+        if origin != GOOGLE_IDP and not (u.scheme == "http" and fleet_auth_claude.url_ok(origin)):  # a local fixture
+            return None, "the account picker holds an account that is not Google's"
+    hit = [i for i, a in enumerate(accounts) if str(a.get("email") or "").strip().lower() == email.lower()]
+    if len(hit) != 1:
+        return None, "%d of the %d account(s) in the browser's picker match %s" % (
+            len(hit), len(accounts), fleet_auth_claude.mask(email))
+    return hit[0], ""
+
+
+# A button can be drawn before the page's own script is ready for a press, and there is only one press: 2 s after the
+# page has loaded, or 10 s after it started when something in it never finishes loading.
+READY = """(n => n && n.loadEventEnd > 0 ? performance.now() - n.loadEventEnd > 2000 : performance.now() > 10000)(
+  performance.getEntriesByType('navigation')[0])"""
+
+
+def google_blocks(p):
+    """Everything that forbids pressing Continue with Google, in words; empty only when it is allowed."""
+    if not is_reauth(p):
+        return "not Claude's sign-in page"
+    if p["n"] != 1:
+        return "%d Continue with Google buttons" % p["n"]
+    return "its Continue with Google button is disabled" if p["disabled"] else \
+        "its Continue with Google button is covered" if p["covered"] else ""
+
+
+def signin():
+    """Finish Claude's fresh sign-in as $FLEET_AUTH_CLAUDE_EMAIL through the browser's own account picker (FedCM), which
+    is no part of the page and takes all presses and keys while open. The browser's FedCm commands list the whole
+    address of every account before one is picked; nothing on the page is replaced.
+
+    {"ok": true, "picked"}: Claude's approval page is back; picked says whether this step did it.
+    {"ok": false, "stop": true}: the picker did not hold exactly that account once, so nothing was picked and the login
+    must end. Any other {"ok": false}: it could not be done here and can be done by hand in the same tab."""
+    email = os.environ.get("FLEET_AUTH_CLAUDE_EMAIL") or ""
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+", email):
+        out({"ok": False, "reason": "no FLEET_AUTH_CLAUDE_EMAIL"})
+    with open(tab_file()) as f:
+        tid = f.read().strip()
+    ws = connect(tid)
+    ws.s.settimeout(10)
+    ws.call("Page.bringToFront")
+    try:
+        ws.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
+    except OSError:
+        pass
+    end, since = time.time() + min(WAIT, BUTTON_SECS), 0
+    while not is_reauth(p := read_page(ws)):
+        stop_if_orphaned(tid)
+        since = held(p, since)
+        if since and time.time() - since >= SETTLED:
+            out({"ok": True, "picked": False})  # signed in already, by someone in the tab
+        if not since and time.time() >= end:
+            out({"ok": False, "reason": "not Claude's sign-in page; %s" % seen(ws)})
+        time.sleep(0.25)
+    if not start_over(ws):  # only a page this step loaded itself gets the FedCm commands
+        out({"ok": False, "reason": "Claude's sign-in page did not reload; %s" % seen(ws)})
+    ws.call("FedCm.enable", {"disableRejectionDelay": True})  # before the press: a picker is never missed
+    picked = None
+    try:
+        if not press_google(ws, tid):
+            out({"ok": True, "picked": False})  # signed in already, by someone in the tab
+        dialog = wait_picker(ws, tid)
+        n, why = pick(dialog, email)
+        if why:
+            kind = dialog.get("dialogType")
+            out({"ok": False, "stop": kind not in ("ConfirmIdpLogin", "Error"), "reason": why + "; nothing picked"})
+        if not is_reauth(read_page(ws, google=True)):
+            out({"ok": False, "reason": "the page changed under the account picker; nothing picked"})
+        ws.pump(0)
+        if ws.fedcm[-1].get("params") is not dialog:
+            out({"ok": False, "reason": "the account picker changed; nothing picked"})
+        stop_if_orphaned(tid)
+        ws.call("FedCm.selectAccount", {"dialogId": dialog["dialogId"], "accountIndex": n})
+        picked = dialog["dialogId"]  # dismissing this one now could cut the sign-in short
+        end, since = time.time() + WAIT, 0
+        while time.time() < end:
+            stop_if_orphaned(tid)
+            try:
+                ws.pump(0.25)
+                new = ws.fedcm[-1] if ws.fedcm else {}
+                if new.get("method") == "FedCm.dialogShown" and new["params"]["dialogId"] != picked:
+                    out({"ok": False, "reason": "picked the account, then %s" % pick(new["params"], email)[1]
+                         if new["params"].get("dialogType") != "AccountChooser" else
+                         "picked the account, then the browser asked for one again"})
+                p = read_page(ws)
+                if since and is_reauth(p):
+                    out({"ok": False, "reason": "picked the account, but Claude asked for a sign-in again"})
+                since = held(p, since)
+                if since and time.time() - since >= SETTLED:
+                    out({"ok": True, "picked": True})
+            except OSError:
+                time.sleep(0.25)
+                ws = connect(tid)  # the page navigated and dropped the socket
+        start_over(ws)  # an error dialog may have come while the socket was down
+        out({"ok": False, "reason": "picked the account, but Claude's approval page was not back within %ds; %s"
+             % (WAIT, seen(ws))})
+    finally:
+        try:
+            dismiss(ws, but=picked)
+            ws.call("FedCm.disable")
+        except OSError:
+            if ws.fedcm or picked is not None:  # the socket's end turned the commands off, but closed no dialog
+                try:
+                    start_over(connect(tid))
+                except OSError:
+                    pass
+
+
+def press_google(ws, tid):
+    """One trusted press on Claude's one Continue with Google button, read again right before it. False when the
+    approval page is already back; ends the step, with nothing pressed, when the button can't be pressed."""
+    end, why, since = time.time() + min(WAIT, BUTTON_SECS), "", 0
+    while time.time() < end or since:
+        stop_if_orphaned(tid)
+        p = read_page(ws, google=True)
+        since = held(p, since)
+        if since and time.time() - since >= SETTLED:
+            return False
+        why = google_blocks(p) or ("" if ws.js(READY) is True else "the page was still loading")
+        if not why:
+            if ws.js(NO_SILENT, wait=True) is not True:
+                out({"ok": False, "reason": "the browser would not rule out a sign-in without its account picker"})
+            move(ws, p, -20, -8)
+            time.sleep(0.15)
+            move(ws, p)
+            time.sleep(0.1)
+            ws.before = set(targets())
+            now = read_page(ws, google=True)  # nothing slow from here to the press
+            why = google_blocks(now)
+            if not why and abs(now["x"] - p["x"]) < 2 and abs(now["y"] - p["y"]) < 2:
+                stop_if_orphaned(tid)
+                for typ in ("mousePressed", "mouseReleased"):
+                    ws.post("Input.dispatchMouseEvent", {"type": typ, "x": now["x"], "y": now["y"],
+                                                         "button": "left", "clickCount": 1})
+                return True
+        time.sleep(0.5)
+    out({"ok": False, "reason": "%s; %s" % (why or "its Continue with Google button kept moving", seen(ws))})
+
+
+def wait_picker(ws, tid):
+    """The dialog open after the press. Ends the step when none is: nothing opened one, or someone answered it."""
+    end = time.time() + min(WAIT, PICKER_SECS)
+    while time.time() < end:
+        stop_if_orphaned(tid)
+        ws.pump(0.5)  # long enough for a dialog that replaces another one right away
+        if ws.fedcm and ws.fedcm[-1]["method"] == "FedCm.dialogShown":
+            return ws.fedcm[-1]["params"]
+    if not ws.fedcm:
+        out({"ok": False, "reason": "no account picker within %ds of Continue with Google; %d new browser "
+             "window(s) or tab(s) since, maybe a Google sign-in window; %s"
+             % (min(WAIT, PICKER_SECS), len(set(targets()) - ws.before), seen(ws))})
+    out({"ok": False, "reason": "the browser's account picker closed before it could be read"})
 
 
 def read_account(tid, secs, signing_in=False):
@@ -400,12 +655,13 @@ def move(ws, p, dx=0, dy=0):
 
 def blocks(p, want):
     """Everything that forbids the click on this page, in words; empty only when the click is allowed."""
+    email = os.environ.get("FLEET_AUTH_CLAUDE_EMAIL") or ""
     why = []
     if not is_consent(p):
         why.append("not the approval page" if fleet_auth_claude.url_ok(p["at"]) else "not on an allowed host")
     elif p["odd"]:
         why.append(other_request(p))
-    if not same_account(p["text"], want):
+    if not same_account(p["text"], want, email):
         why.append("the account on the page is no longer the one checked")
     if p["n"] != 1:
         why.append("%d matching buttons" % p["n"] if p["n"] else "no matching button")
@@ -501,27 +757,25 @@ def authorize():
     with open(code_file, "w") as f:  # the kit created it 0600
         f.write(code)
     code = None
-    try:
-        http("/json/close/" + tid)
-    except Exception:
-        pass
+    close_ours(tid)
     out({"ok": True})
 
 
 def close():
     try:
         with open(tab_file()) as f:
-            http("/json/close/" + f.read().strip())
-    except Exception:
-        pass
+            tid = f.read().strip()
+    except (OSError, KeyError):
+        return
+    close_ours(tid)
     out({"ok": True})
 
 
 if __name__ == "__main__":
     action = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("FLEET_AUTH_STEP_ACTION", "")
-    run = {"whoami": whoami, "reauth": reauth, "authorize": authorize, "close": close}.get(action)
+    run = {"whoami": whoami, "signin": signin, "reset": reset, "reauth": reauth, "authorize": authorize, "close": close}.get(action)
     if not run:
-        out({"ok": False, "reason": "action must be whoami, reauth, authorize or close"})
+        out({"ok": False, "reason": "action must be whoami, signin, reset, reauth, authorize or close"})
     try:
         run()
     except (OSError, ValueError) as ex:

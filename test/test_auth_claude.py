@@ -185,13 +185,35 @@ class ClaudeLoginCase(unittest.TestCase):
         th.join()
         self.assertEqual(rc, 1, out)
         self.assertLess(time.time() - t, 15, out)  # stopped, not waited out
-        self.assertEqual(self.driver_calls(), ["whoami", "reauth", "close"])
+        self.assertEqual(self.driver_calls(), ["whoami", "signin", "reauth", "close"])
         self.assert_clean()
         return out
 
     def side(self, *args, **kw):
         rc, out = self.run_fa(*args, **kw)
         self.assertEqual(rc, 0, out)
+
+    def test_a_fresh_sign_in_done_by_the_step_needs_no_hand(self):
+        rc, out = self.run_fa("claude-login", FAKE_REAUTH_SECS="0", FAKE_SIGNIN="ok")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("REAUTH NEEDED", out)
+        self.assertEqual(self.driver_calls(), ["whoami", "signin", "reauth", "authorize", "close"])
+        self.assert_clean()
+
+    def test_a_picker_without_the_account_ends_the_login(self):
+        rc, out = self.run_fa("claude-login", FAKE_REAUTH_SECS="0", FAKE_SIGNIN="stop")
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("REAUTH NEEDED", out)
+        self.assertIn("fake signin says stop for ali***@example.com; nothing authorized", out)
+        self.assertEqual(self.driver_calls(), ["whoami", "signin", "close"])
+        self.assert_clean()
+
+    def test_a_whole_other_address_that_starts_the_same_is_a_mismatch(self):
+        rc, out = self.run_fa("claude-login", FAKE_PAGE="Logged in as alicia@example.com")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("another account that starts like ali***@example.com; nothing authorized", out)
+        self.assertNotIn("alicia", out)
+        self.assertEqual(self.driver_calls(), ["whoami", "close"])
 
     def test_a_freeze_stops_the_wait(self):
         out = self.during_the_wait(lambda: self.side("freeze", "--reason", "stop", role="decide", name="DECIDE"))
