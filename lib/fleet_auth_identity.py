@@ -30,7 +30,11 @@ The whoami per kind:
   git-host  `gh api user --hostname SITE --jq .login` (the active account gh signed in; $FLEET_AUTH_GH names gh)
   web       in the CDP browser ($FLEET_AUTH_CDP_BASE, else $CDP_BASE, else http://127.0.0.1:9222), in a tab already on
             the site: {url, field} reads a profile endpoint with the tab's own session (same-origin request, the
-            response's JSON field), {selector} reads the account menu's text. The kit opens and clicks nothing
+            response's JSON field), {selector} reads the account menu's text. The kit opens and clicks nothing.
+            The tabs (#921): page and hidden targets (a tab cdp-toolkit opened hidden is type "other", and may be
+            only in Target.getTargets), the tab `fleet auth tab` linked to the sign-in first, then hidden, then
+            visible ones; a tab that does not answer a trivial read within 1.5 s is skipped, one whose read gives
+            nothing gives way to the next, and the whole read keeps inside $FLEET_AUTH_WHOAMI_SECS
   cli       {cmd: argv, field?}: the CLI's own whoami; the first output line, or a JSON field when field is set
 Any kind takes {cmd, field?} instead, e.g. the human's own helper that reads an account menu. A cmd runs with no
 shell, for at most $FLEET_AUTH_WHOAMI_SECS seconds (default 20).
@@ -49,10 +53,14 @@ unverified unless `end --cdp-base URL` names the browser it ran in (a {cmd} whoa
 What is logged: the site's handle only, an email shortened to its first 3 characters and domain (abc***@example.com),
 one line, at most 100 characters. A whoami answer shaped like a token, key or password is never logged: it counts as
 no answer."""
+import base64
 import json
 import os
 import re
+import socket
+import struct
 import subprocess
+import time
 import urllib.parse
 import urllib.request
 
@@ -179,37 +187,201 @@ def _origin(u):
     return (s.scheme, s.hostname or "", s.port)
 
 
-def _web(site, w, base=""):
-    """Read the identity in a tab of the CDP browser already on the site. Nothing is opened, clicked or navigated."""
-    import fleet_browse  # page_eval: one Runtime.evaluate over the tab's websocket
-    want = _origin(w.get("url") or site)
+PROBE_SECS = 1.5  # a tab must answer a trivial evaluate this fast, or it is skipped (#921)
+LIST_SECS = 3.0  # each listing read: /json/list, /json/version, Target.getTargets
+TAB_TYPES = ("page", "other")  # "other": a tab cdp-toolkit opened hidden (CDP_HIDDEN_TABS)
+HEX = set("0123456789ABCDEFabcdef")
+
+
+class _Deadline(object):
+    def __init__(self, secs):
+        self.at = time.monotonic() + secs
+
+    def left(self, cap=None):
+        v = self.at - time.monotonic()
+        if cap is not None:
+            v = min(v, cap)
+        if v <= 0:
+            raise socket.timeout("timed out")
+        return v
+
+
+class _Ws(object):
+    """Just enough RFC 6455 for CDP: one connection, JSON calls by id, every wait bounded by a _Deadline."""
+
+    def __init__(self, ws_url, dl):
+        u = urllib.parse.urlsplit(ws_url)
+        self.s = socket.create_connection((u.hostname, u.port or 80), timeout=dl.left())
+        self.n = 0
+        try:
+            key = base64.b64encode(os.urandom(16)).decode()
+            self.s.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                            "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                            % (u.path + ("?" + u.query if u.query else ""), u.netloc, key)).encode())
+            head = b""
+            while b"\r\n\r\n" not in head:
+                self.s.settimeout(dl.left())
+                c = self.s.recv(1)
+                if not c:
+                    raise OSError("websocket closed during handshake")
+                head += c
+            if b" 101 " not in head.split(b"\r\n", 1)[0]:
+                raise OSError("websocket refused")
+        except BaseException:
+            self.s.close()
+            raise
+
+    def close(self):
+        self.s.close()
+
+    def _recv(self, n, dl):
+        b = b""
+        while len(b) < n:
+            self.s.settimeout(dl.left())
+            c = self.s.recv(n - len(b))
+            if not c:
+                raise OSError("websocket closed")
+            b += c
+        return b
+
+    def call(self, method, params, dl):
+        self.n += 1
+        mid = self.n
+        data = json.dumps({"id": mid, "method": method, "params": params}).encode()
+        n = len(data)
+        if n < 126:
+            hdr = bytes([0x81, 0x80 | n])
+        elif n < 65536:
+            hdr = bytes([0x81, 0x80 | 126]) + struct.pack(">H", n)
+        else:
+            hdr = bytes([0x81, 0x80 | 127]) + struct.pack(">Q", n)
+        mask = os.urandom(4)
+        self.s.settimeout(dl.left())
+        self.s.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+        msg = b""
+        while True:
+            b0, b1 = self._recv(2, dl)
+            ln = b1 & 0x7F
+            if ln == 126:
+                ln = struct.unpack(">H", self._recv(2, dl))[0]
+            elif ln == 127:
+                ln = struct.unpack(">Q", self._recv(8, dl))[0]
+            m = self._recv(4, dl) if b1 & 0x80 else None
+            payload = self._recv(ln, dl)
+            if m:
+                payload = bytes(b ^ m[i % 4] for i, b in enumerate(payload))
+            if b0 & 0x0F == 8:
+                raise OSError("websocket closed by the browser")
+            if b0 & 0x0F in (9, 10):
+                continue
+            msg += payload
+            if b0 & 0x80:
+                r = json.loads(msg.decode("utf-8", "replace"))
+                msg = b""
+                if r.get("id") == mid:
+                    if r.get("error"):
+                        raise OSError("CDP error on %s" % method)
+                    return r.get("result") or {}
+
+    def evaluate(self, expr, dl):
+        res = self.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, dl)
+        if res.get("exceptionDetails"):
+            raise OSError("the page threw")
+        return (res.get("result") or {}).get("value")
+
+
+def _site_tabs(base, want, dl):
+    """[(target id, type, ws url)] of the page and hidden ("other") targets on want's host and port: /json/list plus
+    one Target.getTargets over the browser websocket (no attach, nothing else called there), since a hidden tab may be
+    missing from /json/list. Raises Unknown when neither listing answers."""
+    found, errs = {}, []
+
+    def on_site(url):
+        o = _origin(url or "")
+        return o[1] and o[1:] == want[1:]
     try:
-        with urllib.request.urlopen(cdp_base(base) + "/json/list", timeout=3) as r:
-            tabs = json.loads(r.read().decode("utf-8", "replace"))
+        with urllib.request.urlopen(base + "/json/list", timeout=dl.left(LIST_SECS)) as r:
+            listing = json.loads(r.read().decode("utf-8", "replace"))
+        for t in listing if isinstance(listing, list) else []:
+            tid = t.get("id") if isinstance(t, dict) else ""
+            if tid and t.get("type") in TAB_TYPES and t.get("webSocketDebuggerUrl") and on_site(t.get("url")):
+                found.setdefault(tid, (tid, t["type"], t["webSocketDebuggerUrl"]))
     except (OSError, ValueError) as ex:
-        raise Unknown("no CDP browser at %s (%s)" % (cdp_base(base), type(ex).__name__))
-    tab = next((t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")
-                and _origin(t.get("url") or "")[1:] == want[1:] and _origin(t.get("url") or "")[1]), None)
-    if not tab:
+        errs.append(type(ex).__name__)
+    ws = None
+    try:
+        with urllib.request.urlopen(base + "/json/version", timeout=dl.left(LIST_SECS)) as r:
+            bws = (json.loads(r.read().decode("utf-8", "replace")) or {}).get("webSocketDebuggerUrl")
+        if not bws:
+            raise OSError("no browser websocket")
+        sub = _Deadline(dl.left(LIST_SECS))
+        ws = _Ws(bws, sub)
+        netloc = urllib.parse.urlsplit(base).netloc
+        for t in ws.call("Target.getTargets", {}, sub).get("targetInfos") or []:
+            tid = str(t.get("targetId") or "")
+            if tid and set(tid) <= HEX and t.get("type") in TAB_TYPES and on_site(t.get("url")):
+                found.setdefault(tid, (tid, t["type"], "ws://%s/devtools/page/%s" % (netloc, tid)))
+    except (OSError, ValueError, AttributeError) as ex:
+        errs.append(type(ex).__name__)
+    finally:
+        if ws:
+            ws.close()
+    if len(errs) == 2:
+        raise Unknown("no CDP browser at %s (%s)" % (base, errs[0]))
+    return list(found.values())
+
+
+def _web(site, w, base="", tab=""):
+    """Read the identity in a tab of the CDP browser already on the site. Nothing is opened, clicked or navigated.
+    The tabs (#921): page and hidden ("other") targets from /json/list and Target.getTargets; the tab `fleet auth tab`
+    linked to the sign-in first, then hidden tabs, then visible ones. A tab must answer a trivial evaluate within
+    PROBE_SECS or it is skipped, a tab whose read gives nothing gives way to the next, and the whole read keeps inside
+    whoami_secs(). The first tab that answers wins; none answering is Unknown, never a pass."""
+    want = _origin(w.get("url") or site)
+    b = cdp_base(base)
+    dl = _Deadline(whoami_secs())
+    tabs = _site_tabs(b, want, dl)
+    if not tabs:
         raise Unknown("no open tab on %s in the CDP browser" % want[1])
+    tabs.sort(key=lambda t: (0 if tab and t[0] == tab else 1, 0 if t[1] == "other" else 1))
     if w.get("url"):
         expr = ("(function(){try{var x=new XMLHttpRequest();x.open('GET',%s,false);x.withCredentials=true;x.send();"
                 "return x.status===200?x.responseText:null}catch(e){return null}})()" % json.dumps(w["url"]))
     else:
         expr = ("(function(){var e=document.querySelector(%s);return e?(e.textContent||'').trim():null})()"
                 % json.dumps(w["selector"]))
-    try:
-        v = fleet_browse.page_eval(tab["webSocketDebuggerUrl"], expr, timeout=min(whoami_secs(), 10))
-    except Exception as ex:  # a websocket that drops, a page that hangs: no answer, never a pass
-        raise Unknown("the tab did not answer (%s)" % type(ex).__name__)
-    if v is None:
-        raise Unknown("the %s gave nothing" % ("profile endpoint" if w.get("url") else "account menu"))
-    if w.get("url"):
+    last = "the tab did not answer"
+    for _tid, _typ, url in tabs:
+        ws = None
         try:
-            v = _field(json.loads(v), w.get("field") or "login")
-        except ValueError:
-            raise Unknown("the profile endpoint did not answer JSON")
-    return v
+            probe = _Deadline(dl.left(PROBE_SECS))
+            ws = _Ws(url, probe)
+            ws.evaluate("1", probe)  # any reply is alive; a frozen or dead tab is skipped here, not after the bound
+            v = ws.evaluate(expr, _Deadline(dl.left(10)))
+        except Exception as ex:  # a websocket that drops, a page that hangs: no answer, never a pass
+            last = "the tab did not answer (%s)" % type(ex).__name__
+            if dl.at <= time.monotonic():
+                break
+            continue
+        finally:
+            if ws:
+                ws.close()
+        if v is None:
+            last = "the %s gave nothing" % ("profile endpoint" if w.get("url") else "account menu")
+            continue
+        if w.get("url"):
+            try:
+                v = _field(json.loads(v), w.get("field") or "login")
+            except ValueError:
+                last = "the profile endpoint did not answer JSON"
+                continue
+            if v is None:
+                last = "the profile endpoint gave nothing"
+                continue
+        return v
+    if len(tabs) > 1:
+        last += " (tried %d tabs)" % len(tabs)
+    raise Unknown(last)
 
 
 def handle(v):
@@ -221,15 +393,16 @@ def handle(v):
     return v[:IDENTITY_MAX]
 
 
-def whoami(entry, base=""):
-    """The raw identity the site says is signed in, or raises Unknown."""
+def whoami(entry, base="", tab=""):
+    """The raw identity the site says is signed in, or raises Unknown. tab: the CDP target id `fleet auth tab` linked
+    to the sign-in, read first for a web site."""
     w = entry["whoami"]
     if w.get("cmd"):
         v = _run(w["cmd"], w.get("field") or "")
     elif entry["kind"] == "git-host":
         v = _gh(entry["site"])
     else:
-        v = _web(entry["site"], w, base)
+        v = _web(entry["site"], w, base, tab)
     v = " ".join(str(v if v is not None else "").split())
     if not v or v.lower() in ("null", "none", "undefined"):
         raise Unknown("whoami for %s gave an empty answer" % entry["site"])
@@ -238,7 +411,7 @@ def whoami(entry, base=""):
     return v
 
 
-def check(site="", what="", flow="", base=""):
+def check(site="", what="", flow="", base="", tab=""):
     """{site, identityMatch, identity?, expected?, reason?} for a sign-in about to end ok. Raises Unknown when the
     site is configured and its whoami gives no answer. flow is the started row's --flow and base the browser the
     sign-in ran in (end --cdp-base): a password sign-in's own profile is not the CDP browser, so a web read with no
@@ -255,7 +428,7 @@ def check(site="", what="", flow="", base=""):
         return {"site": e["site"], "identityMatch": "unverified",
                 "reason": "a password sign-in runs in its own browser profile, so a tab on %s in the CDP browser is "
                           "another session; end --cdp-base URL names the browser it ran in" % e["site"]}
-    got = whoami(e, base)
+    got = whoami(e, base, tab)
     ok = got.strip().lower() in [x.lower() for x in e["expect"]]
     out = {"site": e["site"], "identityMatch": "match" if ok else "mismatch", "identity": handle(got)}
     if not ok:

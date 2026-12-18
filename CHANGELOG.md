@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet auth end --result ok` finds the signed-in tab when cdp-toolkit opened it hidden, and skips a dead tab fast (fixes #921). The web whoami in `lib/fleet_auth_identity.py` kept only `type == "page"` targets from `/json/list` and read the first one: a hidden tab (`CDP_HIDDEN_TABS`, listed as type `other`, or only in `Target.getTargets`) gave "no open tab on SITE", and a frozen tab listed first cost the whole bound and then failed. It now lists page and `other` targets on the site from `/json/list` plus one `Target.getTargets` over the browser websocket (no attach), reads the tab `fleet auth tab` linked to the sign-in first, then hidden tabs, then visible ones, skips a tab that does not answer a trivial evaluate within 1.5 s or whose read gives nothing, and keeps the whole read inside `FLEET_AUTH_WHOAMI_SECS`. No tab or no answer is still refused, never a pass. New `TestWebTabs` in `test/test_auth_identity.py` with a several-tab stub browser; red on v1.0.35 (5 of its 7 checks).
+
 ## v1.0.35 (2026-12-18)
 
 ### Added
