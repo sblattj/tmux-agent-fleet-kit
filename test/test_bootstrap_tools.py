@@ -576,7 +576,7 @@ class Tools(unittest.TestCase):
     def test_shipped_pins_are_well_formed(self):
         d = os.path.join(ROOT, "deps", "tools")
         names = sorted(f[:-5] for f in os.listdir(d) if f.endswith(".json"))
-        self.assertEqual(names, ["ach", "agentic-password-injector", "macsub", "whosaid", "whosaid-linux"])
+        self.assertEqual(names, ["ach", "agent-chandlery", "agentic-password-injector", "macsub", "whosaid", "whosaid-linux"])
         for n in names:
             pin = json.load(open(os.path.join(d, n + ".json")))
             # a per-platform pin is <tool>-<platform>.json and names only that platform

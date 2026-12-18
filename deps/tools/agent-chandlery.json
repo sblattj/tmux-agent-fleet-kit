@@ -1,0 +1,27 @@
+{
+  "tool": "agent-chandlery",
+  "channel": "git",
+  "repository": "sblattj/agent-chandlery",
+  "version": "0.1.0",
+  "tag": "v0.1.0",
+  "commit": "0110e84cfbccb0bdca147ec137e559d6eeb38806",
+  "needs": [
+    "node"
+  ],
+  "install": [
+    "node",
+    "bin/chandlery.mjs",
+    "install",
+    "--client",
+    "claude",
+    "--scope",
+    "user"
+  ],
+  "health": {
+    "version": [
+      "node",
+      "bin/chandlery.mjs",
+      "--version"
+    ]
+  }
+}
