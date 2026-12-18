@@ -1,0 +1,30 @@
+{
+  "tool": "whosaid",
+  "channel": "pypi",
+  "package": "whosaid",
+  "version": "1.75.7",
+  "published": "2026-12-18T18:29:21.670742Z",
+  "repository": "sblattj/whosaid",
+  "platforms": [
+    "linux"
+  ],
+  "files": {
+    "whosaid-1.75.7-py3-none-any.whl": "667b7b5e8680b48d9fca8447ed74a5c4752bd47da8730b6bd0d50a31b441ac70",
+    "whosaid-1.75.7.tar.gz": "e2850951baf68de689bc40796f3b6095c2c5c9be3d0a7924eda0f2e4bf04ba4a"
+  },
+  "bins": [
+    "whosaid",
+    "whosaid-mcp"
+  ],
+  "health": {
+    "version": [
+      "whosaid",
+      "--version"
+    ]
+  },
+  "mcp": {
+    "name": "whosaid",
+    "command": "whosaid-mcp"
+  },
+  "min_age_days": 7
+}
