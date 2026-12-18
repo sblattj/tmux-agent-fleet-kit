@@ -370,6 +370,7 @@ test_refute.py	0.3
 test_rehearsal_checks.py	0.2
 test_relay.py	4.8
 test_relay_agent.py	78.1
+test_relay_cf_storage.py	3.0
 test_relay_door.py	1.0
 test_relay_file.py	73.8
 test_relay_live_desk.sh	7.8

@@ -4030,7 +4030,7 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   {"messages":[body + "cursor"],"cursor"}`, `ack(cursor) -> dict`, raising `RelayHTTPError(status)` on a non-200.
   On send, 400/401/403/404/413 refuse the item to its sender (`RELAY-ACK ... refused ... refused before sending`) and
   any other error stops the round with the offset kept; on recv, an HTTP error ends the round with
-  `stats["recv_error"]`. Returns `{"pushed","refused","received"}`.
+  `stats["recv_error"]` (and `stats["recv_error_detail"]`, the relay's reason, when it gave one, #919). Returns `{"pushed","refused","received"}`.
 - **Test fixture**: `test/relay_fake.py` (`FakeRelay`, `FakeClient`): the relay protocol in process, no socket, with
   duplicate / reorder / tamper hooks, and `rename()` (#722: aliases, `from_now`, `clock`, `no_rename`).
 - **Fleet rename, client side** (#722; `fleet relay rename OLD NEW [--apply] [--grace S]`, `fleet_relay_agent.cmd_rename`):
@@ -4182,7 +4182,9 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
 - HTTP client (`HttpRelayClient`): endpoint `https://host[:port][/path]`, plain `http` only for a loopback host; no
   userinfo, query or fragment. Redirects are not followed (they would carry the bearer elsewhere). `User-Agent:
   tafk-relay/<VERSION>` (the version the process loaded); client timeout = wait + 10 s. A connection error or timeout raises `Unreachable`; a non-200
-  raises `fleet_relay.RelayHTTPError(status)`. The token is only ever in the `Authorization` header: never in argv,
+  raises `fleet_relay.RelayHTTPError(status, detail)`, `detail` the body's string `error` as one printable line of at
+  most 200 chars, or "" (no JSON body, #919). A refused recv logs `relay: recv refused by the relay: HTTP <status>`
+  and the status reads `stalled (N: relay HTTP <status>)`, each followed by `: <detail>` when there is one. The token is only ever in the `Authorization` header: never in argv,
   env, the log, the status, `fleet side ls` or an inbox; logs show `scheme://host[:port]/path` only.
 - `send-file [LANE@]FLEET PATH... [--from LANE] [--wait S]`: queues one file transfer (contract above, "File
   transfers"); a bare FLEET means `ROUTE@FLEET` (`DOOR`, #340); `--from` defaults to `$FLEET_NAME`. Prints `QUEUED <xfer> to L@F: N files, B bytes, C chunks`; with
@@ -4196,7 +4198,9 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
 - **Wire protocol v1** (both relays; JSON; `Authorization: Bearer <token>` on every route but health):
   `GET /v1/health` -> `{"ok":true}`; `POST /v1/send <wire body>` -> `{"ok":true,"id"}` (+ `"dup":true` for an id seen
   within the TTL), 400 malformed, 401 bad token, 403 `from` is not the token's fleet, 404 unknown recipient, 413 body
-  over 64 KiB; `GET /v1/recv?after=C&wait=S` -> `{"messages":[body + "cursor"],"cursor"}`, the token's fleet's
+  over 64 KiB; any route: 503 `{"ok":false,"error":"relay storage quota exceeded: ...","quota":true}` with
+  `Retry-After` (seconds to 00:00 UTC) when the Cloudflare relay is over a daily rows quota, the same without the reset
+  hint or `Retry-After` when its storage is full (#919); `GET /v1/recv?after=C&wait=S` -> `{"messages":[body + "cursor"],"cursor"}`, the token's fleet's
   unacked messages past C, oldest first, at most 100, held open up to S (capped at 25) seconds when none;
   `POST /v1/ack {"cursor":C}` drops this fleet's messages up to C; `GET /v1/roster` (fleet token) ->
   `{"fleets":[{"name","pub","admitted_at"}],"aliases":[{"name","alias_of","until"}]}`; admin: `POST /v1/admin/fleets`

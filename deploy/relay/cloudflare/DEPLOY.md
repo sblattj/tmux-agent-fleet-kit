@@ -5,6 +5,17 @@ One Worker (`fleet-relay`) in front of exactly one SQLite-backed Durable Object 
 relay), so `fleet relay` works with either. SQLite-backed Durable Objects are on the Workers Free plan. The relay only
 stores sealed envelopes: it can't read or forge a message, it only sees which fleet sent to which.
 
+The Free plan caps the rows Durable Object storage reads and writes each day (December 2026: 5 million read, 100,000
+written; the counts reset at 00:00 UTC). The relay keeps each request to a bounded number of rows: expired rows are
+found through `accepted_at` indexes and pruned at most once a minute (#919). Cloudflare enforces a cap with some lag (one
+day in #919 read over 5 times the cap before requests failed), then fails storage calls until the reset. While it does,
+every route, health included, answers `503 {"ok":false,"error":"relay storage quota exceeded: ...","quota":true}` with
+`Retry-After` (seconds to 00:00 UTC), and each fleet's agent shows
+`stalled (N: relay HTTP 503: relay storage quota exceeded: ...)`. Full storage (5 GB in total on Free, not daily) is the
+same 503 without the reset hint or `Retry-After`. A relay deployed
+before #919 answers Cloudflare's bare 500 (`error code: 1101`) instead; `npx wrangler tail` shows the quota text. To
+see the day's counts: the dashboard's Durable Objects metrics for `fleet-relay`.
+
 Run everything below from this directory (`deploy/relay/cloudflare`). Wrangler is pinned in `package.json`; use the
 local copy (`npx wrangler` resolves `node_modules/.bin/wrangler`). Names like `fleet-relay.example.workers.dev`,
 `alpha` and `bravo` are placeholders.

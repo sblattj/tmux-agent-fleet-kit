@@ -14,6 +14,13 @@
 // recv adds from_now: NEW to a message whose `from` is a live alias, and the
 // roster lists {name, alias_of, until}. Expired aliases are dropped lazily. A
 // repeat of a finished rename answers the same while the alias lives.
+//
+// Storage cost (issue #919): Cloudflare bills, and on the free tier caps, the rows each statement reads. Expired rows
+// are found through accepted_at indexes and pruned at most once a minute, so a send reads a bounded number of rows
+// however many messages the TTL holds. When storage refuses a statement for a quota, every route (health too)
+// answers 503 {"ok":false,"error":"relay storage quota exceeded: ...","quota":true} with Retry-After, never an opaque
+// 500; the schema is created inside the request's error handling, not in the constructor, so this holds even when
+// the object's first statement is the one refused.
 
 const MAX_BODY = 65536;
 const MAX_WAIT = 25;
@@ -21,6 +28,7 @@ const MAX_BATCH = 100;
 const DEFAULT_TTL = 604800;
 const DEFAULT_RENAME_GRACE = 604800;
 const CURSOR_WIDTH = 20;
+const PRUNE_EVERY_MS = 60000;
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const ID_RE = /^[0-9a-f]{32}$/;
@@ -30,8 +38,15 @@ const WAIT_RE = /^[0-9]+$/;
 
 export default {
   async fetch(request, env) {
-    const id = env.RELAY.idFromName("relay");
-    return env.RELAY.get(id).fetch(request);
+    try {
+      const id = env.RELAY.idFromName("relay");
+      return await env.RELAY.get(id).fetch(request);
+    } catch (e) {
+      // The object could not answer at all (built per request while storage refuses its first statement).
+      if (isQuotaError(e)) return quotaFail(e);
+      console.log(`relay error: ${e && e.name}`);
+      return fail(500, "internal error");
+    }
   },
 };
 
@@ -53,6 +68,38 @@ function json(status, obj) {
 
 function fail(status, message) {
   return json(status, { ok: false, error: message });
+}
+
+// Cloudflare's storage limit errors: the free tier's daily rows read and rows written ("Exceeded allowed rows read in
+// Durable Objects free tier."), and full storage ("database or disk is full: SQLITE_FULL"). A fixed text with no
+// secret in it, so the client may see it.
+function isQuotaError(e) {
+  const m = e && typeof e.message === "string" ? e.message : "";
+  return /^Exceeded allowed [\w ]{1,40} in Durable Objects/.test(m) || /Durable Objects free tier/.test(m) ||
+    /SQLITE_FULL/.test(m);
+}
+
+// Seconds until the next 00:00 UTC, when Cloudflare resets the free tier's daily limits.
+function secondsToUtcMidnight(now = Date.now()) {
+  const d = new Date(now);
+  const next = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+  return Math.max(1, Math.ceil((next - now) / 1000));
+}
+
+// Only the daily rows limits reset at 00:00 UTC; full storage stays full until rows go, so it gets no Retry-After.
+function quotaFail(e) {
+  const why = String(e.message).replace(/[^\x20-\x7e]/g, "").slice(0, 160).replace(/[.\s]+$/, "");
+  const daily = /rows (read|written)/i.test(why);
+  const headers = { "content-type": "application/json" };
+  if (daily) headers["retry-after"] = String(secondsToUtcMidnight());
+  return new Response(
+    JSON.stringify({
+      ok: false,
+      error: `relay storage quota exceeded: ${why}${daily ? "; free-tier limits reset at 00:00 UTC" : ""}`,
+      quota: true,
+    }),
+    { status: 503, headers },
+  );
 }
 
 async function sha256hex(text) {
@@ -137,6 +184,13 @@ export class Relay {
     this.ttlMs = (Number.isFinite(ttl) && ttl > 0 ? ttl : DEFAULT_TTL) * 1000;
     const grace = parseInt(env.RELAY_RENAME_GRACE_SECONDS || "", 10);
     this.renameGrace = Number.isFinite(grace) && grace >= 0 ? grace : DEFAULT_RENAME_GRACE;
+    this.schemaReady = false;
+    this.lastPrune = 0;
+  }
+
+  // Runs on the first request, inside fetch's error handling (a refused statement here is a 503, not a crash).
+  ensureSchema() {
+    if (this.schemaReady) return;
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS fleets (
         name TEXT PRIMARY KEY,
@@ -153,10 +207,12 @@ export class Relay {
         accepted_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS messages_by_recipient ON messages (recipient, cursor);
+      CREATE INDEX IF NOT EXISTS messages_by_age ON messages (accepted_at);
       CREATE TABLE IF NOT EXISTS seen (
         id TEXT PRIMARY KEY,
         accepted_at INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS seen_by_age ON seen (accepted_at);
       CREATE TABLE IF NOT EXISTS meta (
         k TEXT PRIMARY KEY,
         v INTEGER NOT NULL
@@ -169,14 +225,17 @@ export class Relay {
       );
       CREATE INDEX IF NOT EXISTS aliases_by_target ON aliases (target);
     `);
+    this.schemaReady = true;
   }
 
   async fetch(request) {
     let res;
     try {
+      this.ensureSchema();
       res = await this.route(request);
     } catch (e) {
       if (e instanceof HttpError) res = fail(e.status, e.message);
+      else if (isQuotaError(e)) res = quotaFail(e);
       else {
         console.log(`relay error: ${e && e.name}`);
         res = fail(500, "internal error");
@@ -252,7 +311,11 @@ export class Relay {
 
   // ----- storage helpers -----
 
+  // Drops expired rows through the accepted_at indexes, at most once a minute. Between prunes, reads skip expired
+  // rows themselves (fetchMessages and the duplicate check compare accepted_at).
   prune(now) {
+    if (now - this.lastPrune < PRUNE_EVERY_MS) return;
+    this.lastPrune = now;
     const cutoff = now - this.ttlMs;
     this.sql.exec("DELETE FROM messages WHERE accepted_at <= ?", cutoff);
     this.sql.exec("DELETE FROM seen WHERE accepted_at <= ?", cutoff);
@@ -333,7 +396,9 @@ export class Relay {
 
     const now = Date.now();
     this.prune(now);
-    const seen = this.sql.exec("SELECT 1 FROM seen WHERE id = ?", b.id).toArray();
+    const seen = this.sql
+      .exec("SELECT 1 FROM seen WHERE id = ? AND accepted_at > ?", b.id, now - this.ttlMs)
+      .toArray();
     if (seen.length) return json(200, { ok: true, id: b.id, dup: true });
 
     const stored = {
@@ -347,7 +412,8 @@ export class Relay {
       ct: b.ct,
     };
     const cursor = this.nextCursor();
-    this.sql.exec("INSERT INTO seen (id, accepted_at) VALUES (?, ?)", b.id, now);
+    // OR REPLACE: an expired row for this id may still be there until the next prune.
+    this.sql.exec("INSERT OR REPLACE INTO seen (id, accepted_at) VALUES (?, ?)", b.id, now);
     this.sql.exec(
       "INSERT INTO messages (cursor, recipient, sender, id, body, accepted_at) VALUES (?, ?, ?, ?, ?, ?)",
       cursor,
