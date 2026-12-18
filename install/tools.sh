@@ -2,7 +2,7 @@
 # install/tools.sh: the tools half of the new-person bootstrap (issue #872). bootstrap.sh calls it after its brew step.
 #   bash install/tools.sh [--dry-run] [--yes] [--browser NAME] [--only T,T] [--skip T,T] [--no-mcp] [--whosaid-full]
 # Same entry point on macOS and inside WSL 2 (Ubuntu); FLEET_BOOTSTRAP_OS overrides the platform.
-# Installs agentic-password-injector, macsub, ach (npm), whosaid (PyPI, macOS only) and the agent-chandlery skills (git
+# Installs agentic-password-injector, macsub, ach (npm), whosaid (PyPI, one pin per platform) and the agent-chandlery skills (git
 # tag + commit pin) at the versions pinned in deps/tools/,
 # each only after its provenance checks out; verifies cdp-toolkit; links bin/fleet-cdp-browser and exports the
 # chosen browser as CDP_BROWSER_APP; registers the injector and whosaid MCP servers. Details:
