@@ -68,7 +68,7 @@ APP_ACTIONS = {
 # against this, so an app-only command can't slip in). None: the hub page is remote and gets no IPC.
 COMMANDS = {}
 # The `fleet ui` verbs main.rs runs (lib/fleet_ui.py) to find or start the hub.
-UI_VERBS = ("url", "serve")
+UI_VERBS = ("url", "serve", "build")  # the app runs `fleet ui build --client` when the page is not built (#922)
 VERBS = ("urls", "serve", "notify", "tunnel", "build", "open")
 SEEN_FILE = "app-notified.json"
 MAX_BURST = 4  # more new items than this in one poll become one summary notification

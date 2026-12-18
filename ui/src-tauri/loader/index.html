@@ -18,7 +18,11 @@
   <div id="err"></div>
 </div>
 <script>
-  // The shell calls this through window.eval when it can't find the kit or the hub never answers.
+  // The shell calls these through window.eval: a progress line, and the error when it can't find the kit, the hub
+  // never answers, or (Windows) WSL is not set up.
+  window.fleetUiStatus = function (text) {
+    document.getElementById("msg").textContent = text;
+  };
   window.fleetUiError = function (text, title) {
     document.getElementById("msg").textContent = title || "The fleet hub did not answer.";
     var e = document.getElementById("err");

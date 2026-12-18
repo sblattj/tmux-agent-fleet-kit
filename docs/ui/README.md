@@ -103,7 +103,8 @@ message to ROUTE.
 
 | You see | Do |
 |---|---|
-| `/app/` says the client is not built | `fleet ui build`, or `cd ui && bun install && bun run build` |
+| `/app/` says the client is not built | `fleet ui build --client` (the page only), or `fleet ui build` (the page and the app) |
+| Windows: "Set up WSL to run the fleet." or "The fleet kit is not set up in WSL." | Follow the steps it shows; how the app finds the fleet in WSL, and why Windows is still unproven: [windows.md](windows.md) |
 | `FAIL role <role> can't open the fleet UI` (exit 4) | You ran it inside a lane. Run it in your own shell. |
 | "Hub too old", or a control is missing | The hub is older than the app. Update the kit (`fleet update`) and restart `fleet ui`. |
 | The hub will not start | Read `$FLEET_STATE/ui-serve.log`. Another process may hold port 7343: pick one with `fleet ui serve --port N`. |

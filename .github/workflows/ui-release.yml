@@ -123,6 +123,13 @@ jobs:
           fi
           echo "TAURI_EXTRA=${extra[*]:-}" >> "$GITHUB_ENV"
 
+      # The app's Rust unit tests on the runner's own target (the Windows row compiles the WSL code, #922); the
+      # macos-x64 row cross-builds on an arm64 runner, so it skips them.
+      - name: Rust unit tests
+        if: matrix.label != 'macos-x64'
+        working-directory: ui/src-tauri
+        run: cargo test --locked
+
       - name: Build (unsigned)
         working-directory: ui
         run: |
