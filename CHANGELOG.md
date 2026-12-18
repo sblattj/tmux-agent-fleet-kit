@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.33 (2026-12-17)
+
 ### Upgrade step
 
 - **Sending Teams from the outbox needs one new line in `outbox.json`** (#890). Until it is there, every Teams card says the chat wasn't read and no Teams draft can be approved or sent. Sending off? Then nothing changes and you can skip it. Add this at the top level of `~/.config/fleet/outbox.json` (or the file `$FLEET_OUTBOX_CONFIG` names), next to `"send"` and `"switches"`, with a comma after it unless it is last:
