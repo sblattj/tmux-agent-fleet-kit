@@ -158,9 +158,11 @@ class ButtonPages(TIF.FrontBrowser):
         return SIGN_IN
 
     def signed_in(self):
-        """The stand-in for AUTH: the fresh sign-in is finished 7 s after the sign-in page was first asked for (the step has
-        given up on its own sign-in by then: this page has no button it knows)."""
-        return bool(self.signs_in and self.login_seen and time.time() > self.login_seen + 7)
+        """The stand-in for AUTH: the fresh sign-in is finished 3 s after the step's own wait for an account picker
+        (FLEET_AUTH_CDP_WAIT, at most 15 s) from when the sign-in page was first asked for, so the step has given up on
+        its own sign-in by then (#901). A fixed 7 s fell inside that wait once it went from 4 s to 10 s."""
+        wait = min(float(self.env["FLEET_AUTH_CDP_WAIT"]), 15)
+        return bool(self.signs_in and self.login_seen and time.time() > self.login_seen + wait + 3)
 
     def login(self, page, *args, **env):
         rc, out = self.run_fa("claude-login", *args, FAKE_CLAUDE_URL="%s/oauth/authorize?p=%s&state=fakestate123"
@@ -460,7 +462,8 @@ class FreshSignInTest(FedPages, unittest.TestCase):
         self.offer("alice@example.com")
         note, out = self.refused("reauth", "--reauth-wait", "2")
         self.assertIn("REAUTH NEEDED", out)
-        self.assertIn("no account picker within 4s of Continue with Google; 1 new browser window(s)", out)
+        self.assertIn("no account picker within %ss of Continue with Google; 1 new browser window(s)"
+                      % self.env["FLEET_AUTH_CDP_WAIT"], out)
         self.assertIn("not finished within 2s", note)
         self.assertEqual([t["url"] for t in self.browser.pages() if self.page_base in t.get("url", "")], [])
 
