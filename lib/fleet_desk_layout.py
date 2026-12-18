@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 
+import fleet_cred_env as cred_env
 import fleet_pane_owner as owner
 from fleet_tmux_keys import table_key
 
@@ -229,6 +230,19 @@ def install(target):
         pass
 
 
+WATCH_LOCK, WATCH_PID = "desk-layout.watch.lock", "desk-layout.watch.pid"
+
+
+def watcher_running(state=None):
+    """True while a watcher holds desk-layout.watch.lock."""
+    with open(os.path.join(state or owner.state_dir(), WATCH_LOCK), "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
 def ensure_watcher(target):
     state = owner.state_dir()
     with open(os.path.join(state, "desk-layout.watch.lock"), "a") as lock:
@@ -242,7 +256,8 @@ def ensure_watcher(target):
         "FLEET_TMUX_SESSION": os.environ.get("FLEET_TMUX_SESSION", "fleet"),
     }
     server_pid = fmt(target, "#{pid}")
-    command = shlex.join(["env", *(f"{k}={v}" for k, v in env.items()),
+    # issue #923: run-shell hands the watcher the tmux server's env; drop a static credential (fleet_cred_env)
+    command = shlex.join(["env", *cred_env.unset_args(), *(f"{k}={v}" for k, v in env.items()),
                           sys.executable, os.path.abspath(__file__), "watch", target, server_pid])
     tm("run-shell", "-b", (command + " >/dev/null 2>&1 || :").replace("#", "##"))
 
@@ -1004,6 +1019,11 @@ def watch(target, state, server_pid):
             fcntl.flock(watcher, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
+        try:  # issue #923: who holds the lock, for fleet watchers status|restart
+            with open(os.path.join(state, WATCH_PID), "w") as f:
+                f.write("%d\n" % os.getpid())
+        except OSError:
+            pass
         previous = None
         outage = False
         while True:

@@ -40,6 +40,7 @@
 #                                                       (or kept as status=orphan with --keep-sides)
 #   fleet send <to> <text>|--file PATH|-                 message a lane (reopens it if parked); - reads stdin
 #   fleet account-dialog status|check [NAME|--all]|answer (NAME|--all) [--mode copy|continue|fresh]|ensure|run
+#   fleet watchers status|restart [--dry-run] [account-dialog|desk-layout]   restart the two background watchers (#923)
 #   fleet account-rollover status|plan [--at N] [--usage-file F] [--json]|run [--once]   move the fleet to the next Claude
 #                                                       account at account_rollover_at percent, in order (issue #862)
 #                                                       get Claude lanes past 'This session belongs to another account',
@@ -3764,6 +3765,7 @@ case $sub in
   cost) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_cost_doctor.py" "$@" ;;  # issue #853: fleet cost doctor, read-only
   burn) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_burn.py" "$@" ;;  # issue #415: token use per lane and desk, read-only
   info-pane|burn-pane) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_burn_pane.py" "$@" ;;  # issue #644, #659: the info pane (burn-pane is its old name), read-only, any role
+  watchers) exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" python3 "$ROOT/lib/fleet_watchers.py" "$@" ;;  # issue #923: status|restart of the account-dialog and desk-layout watchers, any role, like info-pane --restart
   overnight) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_overnight.py" "$@" ;;  # issue #642: what works before morning, read-only, any role
   watch|learn|probe|auth) # desk engines (docs/design/four-desks.md sections 2.5, 3, 4; docs/design/auth-desk.md)
     [ -f "$BINDIR/fleet-$sub" ] || die "fleet-$sub missing"
