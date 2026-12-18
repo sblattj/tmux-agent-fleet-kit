@@ -1,0 +1,13 @@
+  whosaid teams ingest <export.json> --into DIR [--tz ZONE] [--self NAME] [--dry-run]
+  whosaid teams ingest-transcript <transcript.json> --into DIR [--start ISO]
+  whosaid teams live [--chat NAME] [--since 2h|3d|ISO] [--limit N] [--ws DIR] [--fetch-images [--port P]] [--json]
+  whosaid teams chats [--since 7d] [--ws DIR] [--json]
+  whosaid teams sync [DIR] [--since 14d] [--dry-run] [--json]
+  whosaid teams cache-status [--json]   Where the cache is and how fresh.
+  whosaid teams calendar [--from today|next-week|2d|ISO] [--next-week|--this-week] [--to ISO] [--days 7] [--q TEXT]
+  whosaid teams pair-api [--check] [--listen S]
+  whosaid teams compose-dom capture [--port N] [--target T] [--out F]
+  whosaid teams compose-dom diff WEB.json DESKTOP.json [--expect PAIR] [--json]
+  whosaid teams launch [--port N] [--check] [--force] [--wait S]
+  whosaid teams transcript-live [--jsonl] [--title T] [--interval S] [--once] [--max-seconds N] [--port N]
+  whosaid teams open-transcript [--title T] [--dry-run] [--port N]

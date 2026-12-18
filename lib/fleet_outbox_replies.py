@@ -14,7 +14,8 @@ What such a command prints ({thread} and {since} are filled in): one JSON object
   {"chat": "<the thread id>", "as_of": "<UTC time up to which it is complete>", "messages": [{"id", "at", "own", ...}]}
 with the chat's newest messages since {since}, at least the newest 50 when there are more. Every other field of a message
 counts as its content: when one changes, the message was edited. "format": "whosaid" reads `whosaid teams live --json`
-and takes as_of from `status`, `whosaid teams status --json`.
+and takes as_of from `status`, `whosaid teams cache-status --json` (its written_at; whosaid has no `teams status`, #904).
+`fleet doctor` runs each configured status command once (probe) and names one that fails.
 
 Times carry their zone (Z or an offset); one without is refused. Only ids, times and hashes are kept. No text reaches the ledger, the approvals, a log or a message to DECIDE."""
 import calendar
@@ -81,7 +82,12 @@ def suggested(cfg):
     prog = next((x for x in argv if x.rsplit("/", 1)[-1] == "whosaid"), None)
     return prog and {
         "command": [prog, "teams", "live", "--chat", "{thread}", "--since", "{since}", "--limit", "200", "--json"],
-        "format": "whosaid", "status": [prog, "teams", "status", "--json"]}
+        "format": "whosaid", "status": whosaid_status(prog)}
+
+
+def whosaid_status(prog):
+    """How fresh whosaid's copy of Teams is: `teams cache-status` (v1.0.33 suggested `teams status`, no whosaid command)."""
+    return [prog, "teams", "cache-status", "--json"]
 
 
 def _words(value):
@@ -122,6 +128,23 @@ def source(cfg, app):
             return ("jira", "") if sender == "rest" else (
                 None, "jira.sender %s gives the kit no way to read the issue's comments" % sender)
     return "missing", "outbox.json has no replies.%s command that reads the chat; %s" % (app, fix(cfg, app))
+
+
+def probe(cfg):
+    """[(app, what went wrong)] for every replies.APP status command that fails when run once: an exit, no JSON, or no
+    written_at that names its zone. Only the status command runs, so no chat is read (#904)."""
+    out = []
+    for app, spec in sorted(cfg["replies"].items()):
+        if not spec.get("status"):
+            continue
+        try:
+            got = run(spec["status"], None)
+        except Unread as e:
+            out.append((app, str(e).replace("the read ", "it ", 1)))
+            continue
+        if not (isinstance(got, dict) and when(got.get("written_at"))):
+            out.append((app, "it printed no written_at time with its zone"))
+    return out
 
 
 # ---- one read ------------------------------------------------------------------------------------------------

@@ -170,7 +170,7 @@ compared, so a message that came in late with an old date stops the send too.
 ISO time). For Teams through whosaid, add this line at the top level:
 
 ```json
-"replies": {"teams": {"command": ["whosaid", "teams", "live", "--chat", "{thread}", "--since", "{since}", "--limit", "200", "--json"], "format": "whosaid", "status": ["whosaid", "teams", "status", "--json"]}}
+"replies": {"teams": {"command": ["whosaid", "teams", "live", "--chat", "{thread}", "--since", "{since}", "--limit", "200", "--json"], "format": "whosaid", "status": ["whosaid", "teams", "cache-status", "--json"]}}
 ```
 
 `format` is `fleet` (the default) or `whosaid`. With `fleet` the command prints one JSON object: `{"chat": THREAD, "as_of":
@@ -178,7 +178,8 @@ UTC-TIME, "messages": [{"id", "at", "own", ...}]}`, with every message since `{s
 the time up to which the list is complete. Every time names its zone (`Z` or `+02:00`): one without counts as not read. Every other field of a message only goes into its hash, so add the text and the
 edit time. `whosaid` also needs `status`, whose `written_at` says how fresh whosaid's copy of Teams is; it is asked before the
 messages, so a newer copy never vouches for an older list. `max_age` (seconds,
-default 120, for whosaid 600, at most 3600) is how old a read may be. `fleet doctor` names the line when it is missing.
+default 120, for whosaid 600, at most 3600) is how old a read may be. `fleet doctor` names the line when it is missing,
+and runs each `status` command once and names one that fails (#904).
 `fleet outbox read-check --app teams --thread ID` proves one chat can be read: it sends, stages and records nothing and
 prints counts and times only.
 
