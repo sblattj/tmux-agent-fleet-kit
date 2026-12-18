@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.35 (2026-12-18)
+
 ### Added
 
 - `fleet show PAGE.html` and `fleet show https://URL` draw the whole page (refs #912). Before, a page had to be made into a PNG first, and a `qlmanage -t` thumbnail keeps only the top square. New `lib/fleet_show_html.py` starts a throwaway headless test browser (`--headless=new --use-mock-keychain --password-store=basic`, its own `mktemp` profile, a port it picks, never 9222 or your everyday profile), takes one full-page `Page.captureScreenshot` with `captureBeyondViewport` over a small stdlib CDP client (no new dependency), stops the browser's whole process group and removes the profile (also on a timeout, `FLEET_SHOW_HTML_TIMEOUT`, or TERM), then draws the PNG like any image. A long page pages like a drawing: `--sections` lists 900 css px slices, `--section N` draws one. The browser comes from `FLEET_SHOW_BROWSER`, else Chromium, Chrome for Testing (the Playwright cache too), else your `CDP_BROWSER_APP`'s binary; never Google Chrome, and none found names `FLEET_SHOW_BROWSER`. New `test/test_show_html.sh` with a fake CDP browser (`test/fake_cdp_browser.py`, no network, no tmux): the PNG and its capture flags, paging, a URL, browser discovery and the Google Chrome refusal, and no process or profile left after a run, a timeout or a TERM mid-capture. Red on v1.0.34 (37 of its checks).
