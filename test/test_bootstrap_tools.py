@@ -110,6 +110,16 @@ if sys.argv[-1].endswith("mcp.ts") and not os.environ.get("STUB_BUN_DEAD"):
     print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"serverInfo": {"name": "agentic-password-injector", "version": "0.18.3"}}}), flush=True)
 '''
 
+STUB_NODE = r'''#!/bin/sh
+# stub node: runs only the pinned chandlery CLI from its checkout
+echo "node $* cwd=$(pwd)" >> "$STUBLOG"
+[ "$1" = bin/chandlery.mjs ] && [ -f bin/chandlery.mjs ] || { echo "stub node: no bin/chandlery.mjs here" >&2; exit 9; }
+case $2 in
+  --version) echo 0.1.0 ;;
+  install) [ -n "$STUB_CHANDLERY_FAIL" ] && { echo "chandlery: boom" >&2; exit 1; }; echo "installed    claude skill-a" ;;
+esac
+'''
+
 
 class Box:
     """One throwaway world: fake registries, pins, stubs, HOME."""
@@ -134,7 +144,7 @@ class Box:
         open(self.log, "w").close()
         os.makedirs(os.path.join(self.apps, "Vivaldi.app"))
         os.makedirs(os.path.join(self.apps, "Helium.app"))
-        for n, body in (("npm", STUB_NPM), ("uv", STUB_UV), ("claude", STUB_CLAUDE), ("bun", STUB_BUN)):
+        for n, body in (("npm", STUB_NPM), ("uv", STUB_UV), ("claude", STUB_CLAUDE), ("bun", STUB_BUN), ("node", STUB_NODE)):
             p = os.path.join(self.stubs, n)
             open(p, "w").write(body.replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
             os.chmod(p, 0o755)
@@ -176,6 +186,24 @@ class Box:
         self.git("clone", "-q", "--bare", work, bare)
         self.edit(os.path.join(self.deps, "whosaid.json"), lambda d: d.__setitem__("full", {
             "repository": "%s/whosaid" % OWNER, "tag": "v1.75.3", "commit": self.commit}))
+
+    def chandlery_remote(self):
+        """sblattj/agent-chandlery as a bare repo with an annotated tag v0.1.0, and its git pin in deps (opt-in)."""
+        work = os.path.join(self.t, "chandlery-work")
+        os.makedirs(os.path.join(work, "bin"))
+        open(os.path.join(work, "bin", "chandlery.mjs"), "w").write("// stub\n")
+        self.git("init", "-q", work)
+        self.git("add", "bin/chandlery.mjs", cwd=work)
+        self.git("commit", "-q", "-m", "release", cwd=work)
+        self.git("tag", "-a", "v0.1.0", "-m", "v0.1.0", cwd=work)
+        self.ch_commit = self.git("rev-parse", "HEAD", cwd=work)
+        bare = os.path.join(self.gitbase, OWNER, "agent-chandlery.git")
+        self.git("clone", "-q", "--bare", work, bare)
+        self.write_json(os.path.join(self.deps, "agent-chandlery.json"), {
+            "tool": "agent-chandlery", "channel": "git", "repository": "%s/agent-chandlery" % OWNER,
+            "version": "0.1.0", "tag": "v0.1.0", "commit": self.ch_commit, "needs": ["node"],
+            "install": ["node", "bin/chandlery.mjs", "install", "--client", "claude", "--scope", "user"],
+            "health": {"version": ["node", "bin/chandlery.mjs", "--version"]}})
 
     def write_json(self, path, obj):
         with open(path, "w") as f:
@@ -238,7 +266,7 @@ class Box:
              "FLEET_TOOLS_DEPS": self.deps, "FLEET_TOOLS_HOME": self.tools, "FLEET_TOOLS_BIN": self.bin,
              "FLEET_BROWSER_APP_DIRS": self.apps, "FLEET_NOW": NOW, "FLEET_TOOLS_TTY": os.path.join(self.t, "no-tty"),
              "FLEET_CDP_HOME": os.path.join(self.t, "cdphome"), "TMPDIR": self.t,
-             "FLEET_GIT_BASE": "file://" + self.gitbase}
+             "FLEET_GIT_BASE": "file://" + self.gitbase, "FLEET_BOOTSTRAP_OS": "Darwin"}
         e.update(env or {})
         p = subprocess.run(["bash", SCRIPT] + list(args), env=e, capture_output=True, text=True, timeout=120)
         return p.returncode, p.stdout, p.stderr
@@ -552,15 +580,163 @@ class Tools(unittest.TestCase):
             pin = json.load(open(os.path.join(d, n + ".json")))
             self.assertEqual(pin["tool"], n)
             self.assertTrue(pin["repository"].startswith(OWNER + "/"))
-            self.assertIn(pin["channel"], ("npm", "pypi"))
+            self.assertIn(pin["channel"], ("npm", "pypi", "git"))
             if pin["channel"] == "npm":
                 self.assertTrue(pin["integrity"].startswith("sha512-"))
-            else:
+            elif pin["channel"] == "pypi":
                 self.assertTrue(pin["files"])
+            else:
+                self.assertEqual(pin["tag"], "v" + pin["version"])
+                self.assertRegex(pin["commit"], r"^[0-9a-f]{40}$")
+            for plat in pin.get("platforms", []):
+                self.assertIn(plat, ("darwin", "linux"))
+        # whosaid 1.75.3 needs MLX, which has no Linux wheels (Q1267): Mac only until a Linux release is pinned
+        self.assertEqual(json.load(open(os.path.join(d, "whosaid.json"))).get("platforms"), ["darwin"])
         full = json.load(open(os.path.join(d, "whosaid.json")))["full"]
         self.assertEqual(full["repository"], OWNER + "/whosaid")
         self.assertEqual(full["tag"], "v" + json.load(open(os.path.join(d, "whosaid.json")))["version"])
         self.assertRegex(full["commit"], r"^[0-9a-f]{40}$")
+
+
+
+class Chandlery(unittest.TestCase):
+    """The agent-chandlery skills step: a public tag that must name the pinned commit, then its own install CLI."""
+
+    def setUp(self):
+        self.b = Box()
+        self.b.chandlery_remote()
+        self.dest = os.path.join(self.b.tools, "agent-chandlery", "v0.1.0")
+
+    def tearDown(self):
+        self.b.close()
+
+    def test_installs_the_pinned_commit_then_keeps_it(self):
+        b = self.b
+        rc, out, err = b.run("--yes", "--no-mcp", "--only", "agent-chandlery")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("ok: agent-chandlery 0.1.0 (commit %s)" % b.ch_commit[:12], out)
+        self.assertEqual(b.git("rev-parse", "HEAD", cwd=self.dest), b.ch_commit)
+        self.assertTrue(os.path.exists(os.path.join(self.dest, ".verified")))
+        self.assertIn("node bin/chandlery.mjs install --client claude --scope user cwd=%s" % self.dest, b.calls())
+        open(b.log, "w").close()
+        rc, out, err = b.run("--yes", "--no-mcp", "--only", "agent-chandlery")
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn(" install ", b.calls())
+        self.assertIn("ok: agent-chandlery 0.1.0", out)
+
+    def refused(self, reason, mutate):
+        b = self.b
+        b.edit(os.path.join(b.deps, "agent-chandlery.json"), mutate)
+        rc, out, err = b.run("--yes", "--no-mcp")
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("FAIL tools: agent-chandlery: ", err)
+        self.assertIn(reason, err)
+        self.assertNotIn("chandlery.mjs install", b.calls())
+        self.assertFalse(os.path.exists(self.dest))
+        self.assertIn("ok: macsub 0.8.0", out)  # the other tools still install
+
+    def test_refuses_a_tag_on_another_commit(self):
+        self.refused("resolves to", lambda d: d.__setitem__("commit", "0" * 40))
+
+    def test_refuses_a_missing_tag(self):
+        self.refused("no tag", lambda d: d.update(tag="v9.9.9", version="9.9.9"))
+
+    def test_refuses_an_owner_outside_the_allowlist(self):
+        self.refused("not an allowed owner", lambda d: d.__setitem__("repository", "someone-else/agent-chandlery"))
+
+    def test_install_failure_fails_and_reruns(self):
+        b = self.b
+        rc, out, err = b.run("--yes", "--no-mcp", "--only", "agent-chandlery", env={"STUB_CHANDLERY_FAIL": "1"})
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("FAIL tools: agent-chandlery: ", err)
+        self.assertFalse(os.path.exists(os.path.join(self.dest, ".verified")))
+        open(b.log, "w").close()
+        rc, out, err = b.run("--yes", "--no-mcp", "--only", "agent-chandlery")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("chandlery.mjs install", b.calls())
+
+    def test_dry_run_checks_and_writes_nothing(self):
+        b = self.b
+        rc, out, err = b.run("--dry-run", "--only", "agent-chandlery")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("[dry-run] would clone %s/agent-chandlery v0.1.0 (commit %s, checked)" % (OWNER, b.ch_commit[:12]), out)
+        self.assertFalse(os.path.exists(b.tools))
+        self.assertNotIn("node ", b.calls())
+
+
+class Linux(unittest.TestCase):
+    """The Ubuntu (WSL 2) path (Q1265): same entry point, platform from FLEET_BOOTSTRAP_OS."""
+
+    def setUp(self):
+        self.b = Box()
+        self.b.edit(os.path.join(self.b.deps, "whosaid.json"), lambda d: d.__setitem__("platforms", ["darwin"]))
+
+    def tearDown(self):
+        self.b.close()
+
+    def run_linux(self, *args, env=None):
+        e = {"FLEET_BOOTSTRAP_OS": "Linux"}
+        e.update(env or {})
+        return self.b.run(*args, env=e)
+
+    def test_whosaid_is_skipped_and_the_rest_install(self):
+        rc, out, err = self.run_linux("--yes", "--no-mcp")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("skip: whosaid is not available on Linux yet", out)
+        self.assertNotIn("uv tool install", self.b.calls())
+        for t, v in (("macsub", "0.8.0"), ("ach", "0.48.0"), ("agentic-password-injector", "0.18.3")):
+            self.assertIn("ok: %s %s" % (t, v), out)
+
+    def test_mac_still_installs_whosaid(self):
+        rc, out, err = self.b.run("--yes", "--no-mcp")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("ok: whosaid 1.75.3", out)
+
+    def test_whosaid_full_is_refused_up_front(self):
+        rc, out, err = self.run_linux("--yes", "--whosaid-full")
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("--whosaid-full is macOS only", err)
+        self.assertEqual(self.b.calls(), "")
+        self.assertFalse(os.path.exists(self.b.tools))
+
+    def test_browser_is_windows_side_via_cdp_base(self):
+        b = self.b
+        rc, out, err = self.run_linux("--yes", "--no-mcp", env={"CDP_BASE": "http://127.0.0.1:9222"})
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("ok: CDP browser at CDP_BASE=http://127.0.0.1:9222", out)
+        self.assertFalse(os.path.exists(b.rc))
+        self.assertFalse(os.path.lexists(os.path.join(b.bin, "fleet-cdp-browser")))
+        self.assertNotIn("installed browsers", out)
+
+    def test_browser_choice_is_the_windows_browser_name(self):
+        b = self.b
+        rc, out, err = self.run_linux("--yes", "--no-mcp", "--browser", "Edge")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn('export CDP_BROWSER_APP="edge"', open(b.rc).read())
+        self.assertFalse(os.path.lexists(os.path.join(b.bin, "fleet-cdp-browser")))
+        rc, out, err = self.run_linux("--yes", "--no-mcp")
+        self.assertIn("ok: CDP_BROWSER_APP=edge", out)
+
+    def test_no_browser_warns_and_a_mac_only_choice_is_usage(self):
+        rc, out, err = self.run_linux("--yes", "--no-mcp")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("warn: CDP browser not chosen; rerun with --browser <edge|", out)
+        self.assertFalse(os.path.exists(self.b.rc))
+        rc, out, err = self.run_linux("--yes", "--browser", "brave")
+        self.assertEqual(rc, 2, out + err)
+
+    def test_injector_note_names_no_keychain(self):
+        rc, out, err = self.run_linux("--yes", "--no-mcp", env={"CDP_BASE": "http://127.0.0.1:9222"})
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("Keychain", out)
+        self.assertIn("agentic-password-injector: its Linux secret store is not shipped yet", out)
+        self.assertIn("nothing is preloaded", out)
+
+    def test_dry_run_writes_nothing(self):
+        rc, out, err = self.run_linux("--dry-run")
+        self.assertEqual(rc, 0, out + err)
+        self.assertFalse(os.path.exists(self.b.tools))
+        self.assertFalse(os.path.exists(self.b.rc))
 
 
 class Helper(unittest.TestCase):
