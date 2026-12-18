@@ -592,8 +592,10 @@ def end(rid, result, note="", site="", verified=None, cdp_base=""):
                        "identity": identity.handle(verified.get("identity")), "reason": verified.get("reason") or ""}
             else:
                 try:
+                    linked = next((r.get("target") or "" for r in reversed(rows)
+                                   if r.get("id") == rid and r.get("event") == "tab"), "")  # fleet auth tab (#921)
                     idc = identity.check(site or st.get("site") or "", st.get("what") or "", st.get("flow") or "",
-                                         cdp_base)
+                                         cdp_base, tab=linked)
                 except identity.Unknown as ex:
                     raise Refused("sign-in %s not ended: could not read whose account it landed on (%s). Nothing is "
                                   "logged and the slot is still yours: fix the read and run end again, or end it "

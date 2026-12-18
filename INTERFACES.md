@@ -4939,7 +4939,9 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
   generic example in the module docstring). Whoami per `kind`: `git-host` `gh api user --hostname S --jq .login`
   (`FLEET_AUTH_GH`); `web` a tab of the CDP browser (`FLEET_AUTH_CDP_BASE`, else `CDP_BASE`, else
   `http://127.0.0.1:9222`) already on the site, `{url, field}` a same-origin profile read or `{selector}` the account
-  menu's text (nothing opened or clicked); `cli` `{cmd: argv, field?}`; any kind takes `{cmd, field?}`, run with no
+  menu's text (nothing opened or clicked; #921: page and hidden `other` targets from `/json/list` plus one
+  `Target.getTargets`, the `fleet auth tab` tab first, then hidden, then visible, a tab not answering a trivial read
+  in 1.5 s skipped, all inside `FLEET_AUTH_WHOAMI_SECS`); `cli` `{cmd: argv, field?}`; any kind takes `{cmd, field?}`, run with no
   shell for at most `FLEET_AUTH_WHOAMI_SECS` (20). The `ended` row gets `site`, `identity` (the handle only, an email
   as `abc***@domain`, one line, at most 100 characters) and `identityMatch`:
   `match` (prints `OK A<n> ok: <what>, signed in as <handle> on <site> (the expected account)`);

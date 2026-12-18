@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -80,6 +81,9 @@ class StubCDP:
                           b"Connection: close\r\n\r\n" % len(body) + body)
                 return
             key = [ln.split(b":", 1)[1].strip() for ln in head.split(b"\r\n") if ln.lower().startswith(b"sec-websocket-key")]
+            if not key:  # /json/version: this stub has no browser websocket, so only /json/list lists its tab
+                c.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
             acc = base64.b64encode(hashlib.sha1(key[0] + WS_GUID.encode()).digest())
             c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                       b"Sec-WebSocket-Accept: " + acc + b"\r\n\r\n")
@@ -92,24 +96,153 @@ class StubCDP:
                         raise OSError("closed")
                     b += x
                 return b
-            b0, b1 = recv(2)
-            n = b1 & 0x7F
-            if n == 126:
-                n = int.from_bytes(recv(2), "big")
-            m = recv(4)
-            data = bytes(x ^ m[i % 4] for i, x in enumerate(recv(n)))
-            msg = json.loads(data.decode())
-            expr = msg["params"]["expression"]
-            self.exprs.append(expr)
-            v = (json.dumps(self.profile) if self.profile is not None else None) if "XMLHttpRequest" in expr \
-                else self.menu
-            out = json.dumps({"id": msg["id"], "result": {"result": {"type": "string", "value": v}}}).encode()
-            hdr = bytes([0x81]) + (bytes([len(out)]) if len(out) < 126 else bytes([126]) + len(out).to_bytes(2, "big"))
-            c.sendall(hdr + out)
+            while True:  # a real tab keeps its websocket open for more calls (#921 probes first, then reads)
+                b0, b1 = recv(2)
+                n = b1 & 0x7F
+                if n == 126:
+                    n = int.from_bytes(recv(2), "big")
+                m = recv(4)
+                data = bytes(x ^ m[i % 4] for i, x in enumerate(recv(n)))
+                if b0 & 0x0F == 8:
+                    return
+                msg = json.loads(data.decode())
+                expr = msg["params"]["expression"]
+                self.exprs.append(expr)
+                v = (json.dumps(self.profile) if self.profile is not None else None) if "XMLHttpRequest" in expr \
+                    else self.menu
+                out = json.dumps({"id": msg["id"], "result": {"result": {"type": "string", "value": v}}}).encode()
+                hdr = bytes([0x81]) + (bytes([len(out)]) if len(out) < 126 else bytes([126]) + len(out).to_bytes(2, "big"))
+                c.sendall(hdr + out)
         except OSError:
             pass
         finally:
             c.close()
+
+
+class TabsCDP:
+    """A stub CDP browser with several targets (#921): /json/list, /json/version, a browser websocket that answers
+    Target.getTargets, and one websocket per target at /devtools/page/<id>. targets: [{id, type, login, mode, in_list,
+    in_get}]. mode "answer" replies to every Runtime.evaluate (the profile read gets {"login": login}, null when login
+    is None; anything else gets "1"); mode "stall" completes the handshake and never replies (a frozen or dead tab). A
+    hidden cdp-toolkit tab is type "other", and may be only in Target.getTargets."""
+
+    def __init__(self, targets):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        self.targets = targets
+        self.evals = []  # (target id, expression)
+        self.browser_calls = []
+        fake = self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def _json(self, obj):
+                b = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                host = "127.0.0.1:%d" % fake.port
+                if self.path.startswith("/json/list") or self.path == "/json":
+                    self._json([{"id": t["id"], "type": t["type"], "url": fake.base + "/app",
+                                 "webSocketDebuggerUrl": "ws://%s/devtools/page/%s" % (host, t["id"])}
+                                for t in fake.targets if t.get("in_list", True)])
+                elif self.path.startswith("/json/version"):
+                    self._json({"Browser": "Stub/1", "webSocketDebuggerUrl": "ws://%s/devtools/browser/stub" % host})
+                elif self.headers.get("Upgrade", "").lower() == "websocket":
+                    self._ws()
+                else:
+                    self.send_error(404)
+
+            def _ws(self):
+                acc = base64.b64encode(hashlib.sha1((self.headers.get("Sec-WebSocket-Key", "") + WS_GUID).encode())
+                                       .digest()).decode()
+                self.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                  "Sec-WebSocket-Accept: %s\r\n\r\n" % acc).encode())
+                self.wfile.flush()
+                sock = self.connection
+                sock.settimeout(30)
+                self.close_connection = True
+                try:
+                    if self.path.startswith("/devtools/browser/"):
+                        while True:
+                            op, msg = _read_frame(sock)
+                            if op == 8:
+                                return
+                            fake.browser_calls.append(msg.get("method"))
+                            if msg.get("method") == "Target.getTargets":
+                                _send_frame(sock, {"id": msg["id"], "result": {"targetInfos": [
+                                    {"targetId": t["id"], "type": t["type"], "url": fake.base + "/app",
+                                     "attached": False} for t in fake.targets if t.get("in_get", True)]}})
+                            else:
+                                _send_frame(sock, {"id": msg["id"], "error": {"code": -32601, "message": "no"}})
+                    tid = self.path.rsplit("/", 1)[-1]
+                    t = next((x for x in fake.targets if x["id"] == tid), None)
+                    while t:
+                        op, msg = _read_frame(sock)
+                        if op == 8:
+                            return
+                        expr = (msg.get("params") or {}).get("expression") or ""
+                        fake.evals.append((tid, expr))
+                        if t.get("mode") == "stall":
+                            continue
+                        if "XMLHttpRequest" in expr:
+                            v = json.dumps({"login": t["login"]}) if t.get("login") is not None else None
+                        else:
+                            v = "1"
+                        _send_frame(sock, {"id": msg["id"], "result": {"result": {"type": "string", "value": v}}})
+                except (OSError, ValueError):
+                    pass
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.srv.daemon_threads = True
+        self.port = self.srv.server_address[1]
+        self.base = "http://127.0.0.1:%d" % self.port
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def read_in(self):
+        """The target ids the profile read ran in, in order."""
+        return [tid for tid, e in self.evals if "XMLHttpRequest" in e]
+
+
+def _read_frame(sock):
+    def recv(n):
+        b = b""
+        while len(b) < n:
+            x = sock.recv(n - len(b))
+            if not x:
+                raise OSError("closed")
+            b += x
+        return b
+    b0, b1 = recv(2)
+    n = b1 & 0x7F
+    if n == 126:
+        n = int.from_bytes(recv(2), "big")
+    elif n == 127:
+        n = int.from_bytes(recv(8), "big")
+    m = recv(4) if b1 & 0x80 else None
+    data = recv(n)
+    if m:
+        data = bytes(x ^ m[i % 4] for i, x in enumerate(data))
+    return b0 & 0x0F, (json.loads(data.decode()) if b0 & 0x0F == 1 else None)
+
+
+def _send_frame(sock, obj):
+    out = json.dumps(obj).encode()
+    n = len(out)
+    hdr = bytes([0x81]) + (bytes([n]) if n < 126 else bytes([126]) + n.to_bytes(2, "big") if n < 65536
+                           else bytes([127]) + n.to_bytes(8, "big"))
+    sock.sendall(hdr + out)
 
 
 class IdentityCase(unittest.TestCase):
@@ -380,6 +513,92 @@ class TestWeb(IdentityCase):
         self.assertEqual(rc, 4, out)
         self.assertEqual(self.ended("A2")["identityMatch"], "mismatch")
 
+
+HID = "A1B2C3D4E5F60718293A4B5C6D7E8F90"  # target ids are hex, as Target.getTargets gives them
+VIS = "0F1E2D3C4B5A69788796A5B4C3D2E1F0"
+DEAD = "DEADBEEFDEADBEEFDEADBEEFDEADBEEF"
+LNK = "1234567890ABCDEF1234567890ABCDEF"
+
+
+class TestWebTabs(IdentityCase):
+    """#921: the signed-in tab may be a hidden cdp-toolkit tab (type other, or only in Target.getTargets), and a dead
+    tab listed first must be skipped fast, all inside one deadline (FLEET_AUTH_WHOAMI_SECS, 5 s here)."""
+
+    def use(self, targets):
+        self.cdp = TabsCDP(targets)
+        self.env["FLEET_AUTH_CDP_BASE"] = self.cdp.base
+        self.site = "127.0.0.1:%d" % self.cdp.port
+        self.write_map([{"site": self.site, "kind": "web", "expect": "example-user",
+                         "whoami": {"url": self.cdp.base + "/api/me", "field": "login"}}])
+        self.begin("--site", self.site, "--flow", "session", what="tracker")
+
+    def end_ok(self, rid="A1"):
+        t0 = time.monotonic()
+        rc, out = self.run_fa("end", rid, "--result", "ok")
+        return rc, out, time.monotonic() - t0
+
+    def test_a_hidden_tab_listed_as_other_is_read(self):
+        self.use([{"id": HID, "type": "other", "login": "example-user"}])
+        rc, out, _ = self.end_ok()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.ended()["identityMatch"], "match")
+        self.assertEqual(self.cdp.read_in(), [HID])
+
+    def test_a_tab_only_in_target_get_targets_is_read(self):
+        self.use([{"id": HID, "type": "other", "login": "example-user", "in_list": False}])
+        rc, out, _ = self.end_ok()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.ended()["identityMatch"], "match")
+        self.assertEqual(self.cdp.browser_calls, ["Target.getTargets"], "nothing but the listing on the browser")
+
+    def test_a_dead_tab_listed_first_is_skipped_fast(self):
+        self.env["FLEET_AUTH_WHOAMI_SECS"] = "20"  # with no probe the stall would cost 10 s or more
+        self.use([{"id": DEAD, "type": "page", "mode": "stall"}, {"id": VIS, "type": "page", "login": "example-user"}])
+        rc, out, secs = self.end_ok()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.ended()["identityMatch"], "match")
+        self.assertLess(secs, 8, "the dead tab was not skipped by the probe")
+        self.assertIn((DEAD, "1"), self.cdp.evals, "the dead tab was tried first, not sorted away")
+        self.assertNotIn(DEAD, self.cdp.read_in(), "the profile read never ran in the dead tab")
+
+    def test_a_tab_with_no_answer_falls_through_to_the_next(self):
+        self.use([{"id": VIS, "type": "page", "login": None}, {"id": HID, "type": "page", "login": "other-user"}])
+        rc, out, _ = self.end_ok()
+        self.assertEqual(rc, 4, out)  # the second tab's answer counts, and it is the wrong account
+        self.assertEqual(self.ended()["identity"], "other-user")
+
+    def test_the_linked_tab_then_hidden_tabs_come_first(self):
+        self.use([{"id": VIS, "type": "page", "login": "other-user"}, {"id": HID, "type": "other", "login": "example-user"}])
+        rc, out, _ = self.end_ok()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.cdp.read_in(), [HID])
+        self.begin("--site", self.site, "--flow", "session", what="tracker")
+        self.cdp.targets.append({"id": LNK, "type": "page", "login": "example-user"})
+        rc, out = self.run_fa("tab", LNK)
+        self.assertEqual(rc, 0, out)
+        rc, out, _ = self.end_ok("A2")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.cdp.read_in()[-1], LNK)
+
+    def test_every_tab_dead_is_refused_inside_the_bound(self):
+        self.use([{"id": DEAD, "type": "page", "mode": "stall"}, {"id": HID, "type": "other", "mode": "stall"},
+                  {"id": VIS, "type": "page", "mode": "stall"}])
+        rc, out, secs = self.end_ok()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("did not answer", out)
+        self.assertIsNone(self.ended(), "nothing logged")
+        self.assertLess(secs, 8, "kept inside one deadline")
+
+    def test_a_tab_on_another_port_is_never_read(self):
+        self.cdp = TabsCDP([{"id": HID, "type": "other", "login": "example-user"}])
+        self.env["FLEET_AUTH_CDP_BASE"] = self.cdp.base
+        self.write_map([{"site": "127.0.0.1:9", "kind": "web", "expect": "example-user",
+                         "whoami": {"url": "http://127.0.0.1:9/api/me", "field": "login"}}])
+        self.begin("--site", "127.0.0.1:9", "--flow", "session", what="tracker")
+        rc, out, _ = self.end_ok()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("no open tab on 127.0.0.1", out)
+        self.assertEqual(self.cdp.evals, [], "nothing evaluated in another site's tab")
 
 class TestVerifiedByTheCaller(IdentityCase):
     def test_restore_and_claude_login_pass_what_they_checked(self):
