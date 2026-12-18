@@ -838,7 +838,7 @@ def dollars(evs, since, mult):
         c = prices.cost(e.model, e.v, e.w1h)
         if c is None:
             unpriced += sum(e.v)
-            if e.model:
+            if e.model and sum(e.v):  # a zero-token row (Claude's <synthetic>) costs nothing
                 models.add(e.model)
         else:
             usd, priced = usd + c * mult, True

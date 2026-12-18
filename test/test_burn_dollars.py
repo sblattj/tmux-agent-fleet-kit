@@ -194,6 +194,15 @@ class Dollars(Base):
         self.assertNotIn("dollars", d)
         self.assertNotIn("estimateUsd24", json.dumps(d))
 
+    def test_zero_token_rows_are_neither_priced_nor_listed(self):
+        import fleet_burn
+        from types import SimpleNamespace as E
+        evs = [E(ts=NOW - 60, model="<synthetic>", v=[0, 0, 0, 0], w1h=0),
+               E(ts=NOW - 60, model="opus", v=[10, 0, 0, 5], w1h=0)]  # a bare alias names no version: no price
+        d = fleet_burn.dollars(evs, NOW - 86400, 1.0)
+        self.assertEqual((d["usd"], d["unpricedTokens"], d["unpricedModels"]), (None, 15, ["opus"]))
+        self.assertEqual(fleet_burn.dollars(evs[:1], NOW - 86400, 1.0)["usd"], 0.0)  # nothing used: a real zero
+
     def test_price_table_is_offline_and_dated(self):
         import fleet_burn_prices as p
         self.assertRegex(p.AS_OF, r"^\d{4}-\d{2}-\d{2}$")
