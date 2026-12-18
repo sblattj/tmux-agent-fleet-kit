@@ -216,7 +216,12 @@ function Register-Resume([hashtable]$bound) {
 function Invoke-Elevated([string]$exe, [string[]]$exeArgs) {
   $seam = Get-Seam 'FLEET_WIN_ELEVATE' ''
   if ($seam) { & $seam $exe @exeArgs; $c = $LASTEXITCODE; if ($null -eq $c) { $c = 0 }; return [int]$c }
-  $p = Start-Process -FilePath $exe -ArgumentList $exeArgs -Verb RunAs -Wait -PassThru
+  # Already elevated (an administrator shell, or an admin's ssh session, which has no desktop for a prompt): run it here.
+  $admin = $false
+  try { $admin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { }
+  if ($admin) { & $exe @exeArgs; $c = $LASTEXITCODE; if ($null -eq $c) { $c = 0 }; return [int]$c }
+  try { $p = Start-Process -FilePath $exe -ArgumentList $exeArgs -Verb RunAs -Wait -PassThru }
+  catch { Write-Host "    the admin prompt was refused or could not open: $($_.Exception.Message)"; return 1 }
   return [int]$p.ExitCode
 }
 
