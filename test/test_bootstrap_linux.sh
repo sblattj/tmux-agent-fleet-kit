@@ -182,7 +182,7 @@ t "...and the line is printed instead" has "$out" 'export PATH="$HOME/.local/bin
 
 # ============================================== (7b) WSL: the starter's CDP_BROWSER_APP reaches the tools module
 newhome wslbrowser; : > "$LOG"
-out=$(B env FLEET_BOOTSTRAP_WSL=1 CDP_PORT=9222 CDP_BROWSER_APP=edge /bin/bash "$ROOT/bootstrap.sh" --no-desks --yes 2>&1); rc=$?
+out=$(B env FLEET_BOOTSTRAP_WSL=1 CDP_PORT=9399 CDP_BROWSER_APP=edge /bin/bash "$ROOT/bootstrap.sh" --no-desks --yes 2>&1); rc=$?
 t "wsl: exits 0" test "$rc" = 0
 t "wsl: says Windows programs never count" has "$out" "WSL: Windows programs"
 t "wsl: CDP_BROWSER_APP is handed on as --browser" grep -qx 'tools --yes --browser edge' "$LOG"

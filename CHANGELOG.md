@@ -14,6 +14,8 @@
 
 - The tools step installs the agent-chandlery skills at v0.1.0, pinned by tag and commit in deps/tools/agent-chandlery.json (refs #872).
 
+- tools: whosaid's uv install runs one wheel at a time and retries once on os error 12, fixing an out-of-memory failure on WSL 1 (refs #872).
+
 - On Linux and WSL, bootstrap.sh builds the Fleet UI page after the tools step (`fleet ui build --client`, refs #922), so the hub serves `/app/`; it skips the step while `fleet ui build` has no `--client`.
 
 ### Fixed

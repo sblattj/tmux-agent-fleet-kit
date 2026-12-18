@@ -783,9 +783,9 @@ class Linux(unittest.TestCase):
 
     def test_browser_is_windows_side_via_cdp_base(self):
         b = self.b
-        rc, out, err = self.run_linux("--yes", "--no-mcp", env={"CDP_BASE": "http://127.0.0.1:9222"})
+        rc, out, err = self.run_linux("--yes", "--no-mcp", env={"CDP_BASE": "http://127.0.0.1:9399"})
         self.assertEqual(rc, 0, out + err)
-        self.assertIn("ok: CDP browser at CDP_BASE=http://127.0.0.1:9222", out)
+        self.assertIn("ok: CDP browser at CDP_BASE=http://127.0.0.1:9399", out)
         self.assertFalse(os.path.exists(b.rc))
         self.assertFalse(os.path.lexists(os.path.join(b.bin, "fleet-cdp-browser")))
         self.assertNotIn("installed browsers", out)
@@ -857,7 +857,7 @@ class Linux(unittest.TestCase):
         self.assertFalse(os.path.exists(self.b.rc))
 
     def test_injector_note_names_no_keychain(self):
-        rc, out, err = self.run_linux("--yes", "--no-mcp", env={"CDP_BASE": "http://127.0.0.1:9222"})
+        rc, out, err = self.run_linux("--yes", "--no-mcp", env={"CDP_BASE": "http://127.0.0.1:9399"})
         self.assertEqual(rc, 0, out + err)
         self.assertNotIn("Keychain", out)
         self.assertIn("warn: agentic-password-injector: no secret store here yet", out)
@@ -868,13 +868,13 @@ class Linux(unittest.TestCase):
         store = os.path.join(self.b.home, ".local", "share", "agentic-password-injector")
         os.makedirs(store)
         open(os.path.join(store, "secrets.json"), "w").close()
-        rc, out, err = self.run_linux("--yes", "--no-mcp", env={"CDP_BASE": "http://127.0.0.1:9222"})
+        rc, out, err = self.run_linux("--yes", "--no-mcp", env={"CDP_BASE": "http://127.0.0.1:9399"})
         self.assertEqual(rc, 0, out + err)
         self.assertIn("ok: agentic-password-injector reads its encrypted store at ~/.local/share/agentic-password-injector/secrets.json", out)
         self.assertNotIn("apinj-secret-store init", out)
 
     def test_injector_note_honors_a_forced_libsecret_store(self):
-        rc, out, err = self.run_linux("--yes", "--no-mcp", env={"CDP_BASE": "http://127.0.0.1:9222", "APINJ_SECRET_STORE": "libsecret"})
+        rc, out, err = self.run_linux("--yes", "--no-mcp", env={"CDP_BASE": "http://127.0.0.1:9399", "APINJ_SECRET_STORE": "libsecret"})
         self.assertEqual(rc, 0, out + err)
         self.assertIn("ok: agentic-password-injector uses libsecret (APINJ_SECRET_STORE)", out)
 
