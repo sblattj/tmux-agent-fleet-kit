@@ -2034,6 +2034,8 @@ python3 test/run_all.py -j 4 -t 300 test_fleet test_roles   # fewer at once, a s
 python3 test/run_all.py --serial   # one file at a time
 ```
 
+A file named in `test/ci_caps.tsv` (`<file><TAB><secs>`) gets the larger of `-t` and its own seconds, for a file that only waits out a slow box (`test_desks_restart.sh`: 1500 s, #909); every other file keeps `-t`.
+
 A unittest class can subclass `BoundedCase` (`test/bounded_case.py`) for a per-test bound: a test over `FLEET_TEST_BOUND` seconds (default 240) errors by name, its cleanups still run and the file goes on, and each test prints a `TIME` line with its setUp, test and tearDown seconds, so a stuck or slow test is named in the file's log instead of the file eating the whole per-file timeout (#366).
 
 Each file runs in its own process group with a private `TMPDIR` and the caller's `FLEET_*` and `TMUX*` variables removed, so a run inside a lane never touches the live fleet. A file over the timeout is stopped (its whole process group, TERM then KILL) and counted as `TIMEOUT`. After every file, passing or not, whatever is left of its group and every process whose argv or environment names its `TMPDIR` (a scratch tmux server and the CLIs in its panes) is stopped too. Every file's output is kept in `<logs>/<file>.log` and the results in `<logs>/results.tsv`. The run ends with one line per failed or timed-out file and a `run_all: PASS|FAIL` summary, and exits 1 on any failure. The slowest files from the last run start first (`~/.cache/tafk-tests/timings.tsv`), and a python file whose last run took over 30 s is split into shards of whole test methods. The file passes only if every shard does.
