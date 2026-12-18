@@ -1,5 +1,7 @@
 """fleet burn (issue #415): token use per lane and desk, now and over the last 24 hours, with a labelled estimate of
-what is left. Read-only, no model call, tokens only (never money), and no message text is printed.
+what is left. Read-only, no model call, and no message text is printed. Tokens only, unless roles.toml [burn]
+dollars = true (issue #915, off by default): then a dollar estimate column per lane and desk for the last 24 hours
+and a daily total, priced offline from lib/fleet_burn_prices.py, every money figure marked estimate.
 
   fleet burn [--all] [--json]    --all also lists every parked lane with use in the last 24 hours (default: the top 5)
   fleet burn --compare A B [--hours N] [--json]   A/B of two or more lanes: tokens per turn and per hour (issue #851)
@@ -78,6 +80,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import fleet_agy_quota as agy_quota  # noqa: E402
+import fleet_burn_prices as prices  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_side_usage as side_usage  # noqa: E402
 from fleet_probe import to_epoch  # noqa: E402
@@ -820,9 +823,49 @@ def out_by_hour(evs, now, hours):
     return out
 
 
-def report(now, hours=0):
+MONEY_WINDOW = "last 24 hours"
+NOT_COUNTED = ("calls with no price (unknown models, Codex, OpenCode), side runs, Kiro credits, calls made outside "
+               "the CLI, other machines, and provider-specific pricing")
+
+
+def dollars(evs, since, mult):
+    """issue #915: the dollar estimate of the calls after SINCE, priced per call (lib/fleet_burn_prices.py) times
+    MULT. usd is None (unknown) when no call has a price but some used tokens, never 0; 0.0 is a real zero."""
+    usd, unpriced, models, priced = 0.0, 0, set(), False
+    for e in evs or ():
+        if e.ts <= since:
+            continue
+        c = prices.cost(e.model, e.v, e.w1h)
+        if c is None:
+            unpriced += sum(e.v)
+            if e.model and sum(e.v):  # a zero-token row (Claude's <synthetic>) costs nothing
+                models.add(e.model)
+        else:
+            usd, priced = usd + c * mult, True
+    return {"usd": usd if priced or not unpriced else None, "unpricedTokens": unpriced,
+            "unpricedModels": sorted(models)}
+
+
+def add_dollars(d, by, other, every, now, money):
+    """issue #915: money onto a finished report, only when [burn] dollars is on and only for `fleet burn` itself."""
+    mult, cap = float(money.get("price_multiplier") or 1.0), float(money.get("daily_cap_usd") or 0) or None
+    for r in d["lanes"] + d["desks"]:
+        r["estimateUsd24"] = dollars(by.get(r["name"]), now - DAY, mult) if by.get(r["name"]) else {
+            "usd": None, "unpricedTokens": 0, "unpricedModels": []}
+    d["other"]["estimateUsd24"] = dollars(other, now - DAY, mult)
+    t = d["totals"]["estimateUsd24"] = dollars(every, now - DAY, mult)
+    usd = t["usd"]
+    d["dollars"] = {"estimate": True, "window": MONEY_WINDOW, "multiplier": mult, "pricesAsOf": prices.AS_OF,
+                    "source": prices.SOURCE, "usd": usd, "unpricedTokens": t["unpricedTokens"],
+                    "dailyCapUsd": cap, "overCap": (usd > cap) if cap and usd is not None else (False if cap else None),
+                    "capRatio": usd / cap if cap and usd is not None else None, "notCounted": NOT_COUNTED}
+    return d
+
+
+def report(now, hours=0, money=None):
     """fleet burn's report. hours > 0 (#652, the burn pane) adds outByHour: out tokens per clock hour for that many
-    hours, oldest first, to each lane and desk with usage (None without) and to totals."""
+    hours, oldest first, to each lane and desk with usage (None without) and to totals. money (issue #915): the
+    [burn] settings when dollars is on; only main() passes it, so the info pane never gets money."""
     roster, sides, owner, side_sids, cx_sids = usage_scope()
     cl = Claude(now)
     cl.scan(lambda p, sid, helper, mt: mt > now - DAY)
@@ -918,11 +961,12 @@ def report(now, hours=0):
     if not shown_claude:  # no Claude row: the fleet-wide setting alone says which kind the account is
         backends = {None: "proxied"} if (proxied_url(_settings_url()) or proxied_url(os.environ.get(
             "ANTHROPIC_BASE_URL"))) else {}
-    return {"at": iso(now), "lanes": sorted(lanes, key=heat), "desks": sorted(desks, key=heat),
-            "other": {"sessions": len({e.sid for e in recent}), "h1": add(recent, now - HOUR), "h24": add(recent)},
-            "totals": totals,
-            "account": dict({"claude": claude_account(now, backends), "codex": codex_account(cx_limits, now)},
-                            **agy_quota.accounts(now, pace))}
+    d = {"at": iso(now), "lanes": sorted(lanes, key=heat), "desks": sorted(desks, key=heat),
+         "other": {"sessions": len({e.sid for e in recent}), "h1": add(recent, now - HOUR), "h24": add(recent)},
+         "totals": totals,
+         "account": dict({"claude": claude_account(now, backends), "codex": codex_account(cx_limits, now)},
+                         **agy_quota.accounts(now, pace))}
+    return add_dollars(d, by, recent, every, now, money) if money and money.get("dollars") else d
 
 
 # ---------------------------------------------------------------- A/B compare (issue #851)
@@ -1012,13 +1056,43 @@ def cells(d):
     return " ".join("%7s" % human(d[k]) for k in KINDS) if d else "%-31s" % "  unknown"
 
 
-def table(rows, second, title, last):
+def usd_text(e):
+    """issue #915: one money cell, always with the word estimate; unknown when no call had a price, never $0.00."""
+    if not e or e["usd"] is None:
+        return "unknown"
+    u = e["usd"]
+    t = "$0" if u == 0 else "<$0.01" if u < 0.005 else "$%.2f" % u
+    return t + ("+" if e["unpricedTokens"] else "") + " estimate"
+
+
+def table(rows, second, title, last, money=False):
     w = max([len(r["name"]) for r in rows] + [len(title)])
     head = " ".join("%7s" % h for h in ("in", "c.write", "c.read", "out"))
-    print("%-*s %-8s | %-31s | %-31s |" % (w, "", "", "last hour", {"total": "so far"}.get(second, "last 24 hours")))
-    print("%-*s %-8s | %s | %s | %s" % (w, title, "state", head, head, last[0]))
+    m1, m2 = (" %-16s |" % "dollars, 24h", " %-16s |" % "(estimate)") if money else ("", "")
+    print("%-*s %-8s | %-31s | %-31s |%s" % (w, "", "", "last hour", {"total": "so far"}.get(second, "last 24 hours"),
+                                             m1))
+    print("%-*s %-8s | %s | %s |%s %s" % (w, title, "state", head, head, m2, last[0]))
     for r in rows:
-        print("%-*s %-8s | %s | %s | %s" % (w, r["name"], r["state"], cells(r["h1"]), cells(r[second]), last[1](r)))
+        mc = " %-16s |" % usd_text(r.get("estimateUsd24")) if money else ""
+        print("%-*s %-8s | %s | %s |%s %s" % (w, r["name"], r["state"], cells(r["h1"]), cells(r[second]), mc,
+                                              last[1](r)))
+
+
+def money_lines(m):
+    """issue #915: the dollar summary under TOTAL. Every line that shows money says estimate."""
+    t = {"usd": m["usd"], "unpricedTokens": m["unpricedTokens"]}
+    out = ["Dollar estimate, %s: %s at list price x%g (prices as of %s), priced calls only%s. Not counted: %s; "
+           "so it is a floor, not a bill." % (m["window"], usd_text(t), m["multiplier"], m["pricesAsOf"],
+                                              "; %s tokens have no price" % human(m["unpricedTokens"])
+                                              if m["unpricedTokens"] else "", m["notCounted"])]
+    cap = m["dailyCapUsd"]
+    if cap and m["usd"] is not None and m["overCap"]:
+        out.append("WARN dollar estimate for the %s, %s, passes the daily cap of $%.2f (%.1fx cap)" % (
+            m["window"], usd_text(t), cap, m["capRatio"]))
+    elif cap:
+        out.append("Daily cap $%.2f: the %s are at %s (%s)" % (
+            cap, m["window"], usd_text(t), "%.2fx cap" % m["capRatio"] if m["capRatio"] is not None else "unknown"))
+    return out
 
 
 def notes(r):
@@ -1069,21 +1143,26 @@ def show(d, every):
         len(d["desks"])))
     print()
     cut = parked if every else parked[:5]
+    money = "dollars" in d
     if lanes or cut:
-        table(lanes + cut, "total", "LANES", ("still expected (estimate)", lane_last))
+        table(lanes + cut, "total", "LANES", ("still expected (estimate)", lane_last), money)
         if len(parked) > len(cut):
             print("+%d more parked lanes with use in the last 24 hours (--all)" % (len(parked) - len(cut)))
     else:
         print("No lanes with use to show.")
     if d["desks"]:
         print()
-        table(d["desks"], "h24", "DESKS", ("hours active, wakes in 24h", desk_last))
+        table(d["desks"], "h24", "DESKS", ("hours active, wakes in 24h", desk_last), money)
     print()
     o = d["other"]
-    table([{"name": "all", "state": "", "h1": d["totals"]["h1"], "h24": d["totals"]["h24"], "n": "lanes, desks, other"},
+    table([{"name": "all", "state": "", "h1": d["totals"]["h1"], "h24": d["totals"]["h24"], "n": "lanes, desks, other",
+            "estimateUsd24": d["totals"].get("estimateUsd24")},
            {"name": "other", "state": "", "h1": o["h1"], "h24": o["h24"],
-            "n": "%d sessions that belong to no lane" % o["sessions"]}], "h24", "TOTAL", ("", lambda r: r["n"]))
+            "n": "%d sessions that belong to no lane" % o["sessions"], "estimateUsd24": o.get("estimateUsd24")}],
+          "h24", "TOTAL", ("", lambda r: r["n"]), money)
     print("Claude rows are a floor: Claude Code writes no usage for some background calls (roughly 10 to 30% is missing).")
+    for ln in money_lines(d["dollars"]) if money else ():
+        print(ln)
     w = d["totals"].get("cacheWaste24")
     if w and w["turns"]:
         print("Cache waste, last 24 hours (a write of over half the context after a gap past the cache's 5m or 1h time to "
@@ -1116,7 +1195,8 @@ def show(d, every):
 USAGE = ("usage: fleet burn [--all] [--json]   (read-only: tokens per lane and desk, no model call)\n"
          "       fleet burn --compare LANE_A LANE_B [--hours N] [--json]   (A/B: tokens per turn and per hour, #851)\n"
          "       fleet burn hourly|top|weekly --help\n"
-         "       fleet burn kiro record --help   (save Kiro's plan reading for the info pane, #743)")
+         "       fleet burn kiro record --help   (save Kiro's plan reading for the info pane, #743)\n"
+         "       roles.toml [burn] dollars = true adds a dollar estimate (off by default, #915)")
 
 
 def main_compare(argv, now):
@@ -1171,7 +1251,10 @@ def main(argv):
         ok = argv in (["-h"], ["--help"], ["help"])
         print(USAGE, file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 2
-    d = report(now)
+    import fleet_roles
+
+    money = fleet_roles.burn_settings()  # issue #915: [burn] in roles.toml; off (the kit default) changes nothing
+    d = report(now, money=money if money.get("dollars") else None)
     if "--json" in argv:
         print(json.dumps(d, indent=1))
     else:

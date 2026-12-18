@@ -45,6 +45,9 @@
   - `test/desks_layout_common.sh` and `test/roles_common.sh` trap TERM, HUP and INT, so a stopped shell suite runs its cleanup and exits 143, 129 or 130. An INT to `test_desks_layout.sh` used to let it run on to the end and exit 0.
   - New `test/test_own_tmux_guard.py`: TERM, HUP, INT and exit through the guard, the reaper with a live-owner control, and the real `test_info_pane_send.py` stopped with TERM and KILL mid-run.
 
+- `fleet burn` can show a dollar estimate per lane and desk, plus a daily total (refs #915). **Off by default:** a box with no `[burn]` table, or `dollars = false`, prints exactly what it printed before, tokens only. With roles.toml `[burn] dollars = true`, the lane, desk and TOTAL tables get a `dollars, 24h (estimate)` column and a summary line under TOTAL. `price_multiplier` (> 0, default 1.0) scales the list prices. `daily_cap_usd` (>= 0, default 0 = none) prints a `WARN` line once the last 24 hours pass it, and never blocks a launch: cost mode's `cost_cap` is still the guard for that. Prices come from the new `lib/fleet_burn_prices.py`, a dated table of Anthropic list prices per Claude model (input, 5-minute and 1-hour cache writes, cache reads, output); nothing is fetched at run time. A call with no price (an unknown model, Codex, OpenCode) shows `unknown` or a `+` on the sum, never `$0`, and every line with money says `estimate`. `--json` gains `estimateUsd24` per row and a top-level `dollars`. `fleet roles check` checks the three keys. The info pane, `hourly|top|weekly` and the cost doctor stay tokens only. New `test/test_burn_dollars.py` (14 cases), red on v1.0.34. Thanks to a peer fleet for the idea.
+
+
 ## v1.0.34 (2026-12-17)
 
 ### Upgrade step

@@ -2,7 +2,7 @@
 
   fleet burn-pane [--watch SECS] [--json] [--width N]
 
-Read-only, no model call, tokens only. It reads, in this process: fleet burn's report (lib/fleet_burn.py), each lane's
+Read-only, no model call, tokens only (roles.toml [burn] money never reaches this pane, #915). It reads, in this process: fleet burn's report (lib/fleet_burn.py), each lane's
 goal details as fleet lane-view reads them (lib/fleet_lane_view.py goal_details: task, nextAction, the GOAL WAIT
 reason), the roster and goal files. Optional: lib/fleet_burn_extra.py collect(now, state_dir) for the fields the kit
 does not have yet (projection band, wait age, fleet so far, Claude weekly share, fits before the reset). Without that

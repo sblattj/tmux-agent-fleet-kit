@@ -104,6 +104,11 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   lan = ["192.168.1.0/24", "gw.local"]   # hosts a non-loopback endpoint may name: private CIDRs or exact names
   api_key_from = "ferry-client"          # optional, or "keychain:SERVICE": the device key, read at lane start
 
+  [burn]                 # issue #915: a dollar estimate in fleet burn (off by default; tokens only without it)
+  dollars = true         # kit default false
+  price_multiplier = 1.0 # > 0, times the list prices in lib/fleet_burn_prices.py
+  daily_cap_usd = 50     # >= 0, 0 = none: past it fleet burn prints a WARN line; it never blocks anything
+
   [cli]
   desks = "claude"       # default CLI for the desks and, if worker is unset, lanes
   worker = "codex"       # optional override; --cli wins; --needs monitor forces Claude
@@ -146,7 +151,10 @@ KIT_MODEL = {"claude": "opus"}
 # issue #345: the kit's own wake per role (unset for the rest: today's role-file duties). INBOX polls, so it needs a
 # timer; the cost-mode wake preset never names it, so the mode never turns its poll into event
 KIT_WAKE = {"inbox": "cron:15m"}
-TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli", "compact", "local_models", "cache")
+TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli", "compact", "local_models", "cache", "burn")
+# issue #915: [burn], fleet burn's opt-in dollar estimate (off by default: tokens only). lib/fleet_burn.py reads it
+BURN_KEYS = ("dollars", "price_multiplier", "daily_cap_usd")
+KIT_BURN = {"dollars": False, "price_multiplier": 1.0, "daily_cap_usd": 0}
 CLIS = ("claude", "codex", "opencode", "kiro", "agy")
 # Q844: [compact] threshold and [compact.CLI] threshold, the token count kit-launched lanes and desks compact at
 COMPACT_TABLES = tuple("compact.%s" % c for c in CLIS)
@@ -664,6 +672,36 @@ def _validate_local_models(doc, s):
     s["local_models"] = {k: v for k, (v, _) in t.items()}
 
 
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and v not in (float("inf"), float("-inf"))
+
+
+def _validate_burn(doc, s):
+    """issue #915: [burn] keys, each checked on its own so one bad key costs only itself (the kit default stays)."""
+    if "burn" not in doc:
+        return
+    for k, (v, n) in doc["burn"].items():
+        key = "burn.%s" % k
+        if k not in BURN_KEYS:
+            raise RolesError(n, key, "unknown key (%s)" % ", ".join(BURN_KEYS))
+        if k == "dollars" and not isinstance(v, bool):
+            raise RolesError(n, key, "true or false (kit default false: fleet burn shows tokens only)")
+        if k == "price_multiplier" and not (_is_num(v) and v > 0):
+            raise RolesError(n, key, "a number above 0, list price times this (kit default 1.0)")
+        if k == "daily_cap_usd" and not (_is_num(v) and v >= 0):
+            raise RolesError(n, key, "dollars, 0 or more; 0 is no cap line (kit default 0)")
+    s["burn"] = {k: v for k, (v, _) in doc["burn"].items()}
+
+
+def burn_settings(settings=None):
+    """issue #915: the resolved [burn] keys over KIT_BURN. Reads the file quietly: fleet burn's output with the setting
+    off stays what it was, with no new stderr line."""
+    s = load(warn=False)[0] if settings is None else settings
+    out = dict(KIT_BURN)
+    out.update(s.get("burn") or {})
+    return out
+
+
 def compact_file_threshold(cli=None, settings=None):
     """The raw roles.toml value for CLI ([compact.CLI], else [compact]), uncapped, or None."""
     s = load()[0] if settings is None else settings
@@ -745,6 +783,7 @@ def validate(doc):
     _check_agy_tiers(doc, s)
     _validate_compact(doc, s)
     _validate_local_models(doc, s)
+    _validate_burn(doc, s)
     if "wake" in doc:
         t = doc["wake"]
         _role_keys(t, "wake", ROLES)
