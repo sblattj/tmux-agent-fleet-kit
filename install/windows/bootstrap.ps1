@@ -81,6 +81,8 @@ function Get-Seam([string]$name, [string]$default) {
   if ([string]::IsNullOrEmpty($v)) { return $default } else { return $v }
 }
 
+# Windows PowerShell 5.1 on an older .NET may still offer only TLS 1.0/1.1, which GitHub refuses
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 $script:Wsl = Get-Seam 'FLEET_WIN_WSL' 'wsl.exe'
 $script:HomeDir = Get-Seam 'FLEET_WIN_HOME' $env:USERPROFILE
 $script:LocalDir = Get-Seam 'FLEET_WIN_LOCALAPPDATA' $env:LOCALAPPDATA
@@ -197,10 +199,13 @@ function Register-Resume([hashtable]$bound) {
     elseif ($v -is [array]) { $argv += "-$k"; $argv += (($v | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ',') }
     else { $argv += "-$k"; $argv += ("'" + ([string]$v -replace "'", "''") + "'") }
   }
-  # -Command, not -File: -File hands an array option (-BootstrapArgs) over as one string.
-  $cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -NoExit -Command `"& '" + ($copy -replace "'", "''") + "'"
-  if ($argv.Count) { $cmd += ' ' + ($argv -join ' ') }
-  $cmd += '"'
+  # The options go in a small resume.ps1 beside the copy: a RunOnce command line may hold only 260 characters,
+  # and a call (&) inside a script keeps an array option (-BootstrapArgs) a list, where -File would join it.
+  $line = "& '" + ($copy -replace "'", "''") + "'"
+  if ($argv.Count) { $line += ' ' + ($argv -join ' ') }
+  $resume = Join-Path $script:StateDir 'resume.ps1'
+  [IO.File]::WriteAllText($resume, "# written by bootstrap.ps1: reruns it after the restart with the same options`r`n$line`r`nexit `$LASTEXITCODE`r`n", (New-Object Text.ASCIIEncoding))
+  $cmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -NoExit -File "' + $resume + '"'
   $file = Get-Seam 'FLEET_WIN_RUNONCE' ''
   if ($file) { Set-Content -Path $file -Value $cmd; return }
   $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
@@ -506,22 +511,27 @@ done
     if ($ref) { $envs += " FLEET_KIT_REF='" + ($ref -replace "'", "'\''") + "'" }
     $root = @"
 command -v curl >/dev/null 2>&1 || { apt-get update -q && apt-get install -y -q curl ca-certificates; } || exit 1
-curl -fsSL '$script:Raw/install/linux-root.sh' | bash
+f=`$(mktemp) || exit 1
+# a file, not a pipe: a failed download must stop here, not feed bash nothing and look done
+curl -fsSL -o "`$f" '$script:Raw/install/linux-root.sh' || { echo "FAIL could not download $script:Raw/install/linux-root.sh"; rm -f "`$f"; exit 1; }
+bash "`$f"; r=`$?; rm -f "`$f"; exit `$r
 "@
     $kit = @"
 $envs
 command -v curl >/dev/null 2>&1 || { echo 'FAIL curl is missing in Linux (sudo apt-get install -y curl), then rerun'; exit 1; }
-curl -fsSL '$script:Raw/bootstrap.sh' | bash -s -- $q
+f=`$(mktemp) || exit 1
+curl -fsSL -o "`$f" '$script:Raw/bootstrap.sh' || { echo "FAIL could not download $script:Raw/bootstrap.sh"; rm -f "`$f"; exit 1; }
+bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
 "@
-    if ($script:Dry -or -not $user) { Plan "run in $Distro as root: curl -fsSL $script:Raw/install/linux-root.sh | bash (the apt packages)" }
+    if ($script:Dry -or -not $user) { Plan "run in $Distro as root: $script:Raw/install/linux-root.sh (the apt packages; downloaded, then run)" }
     else {
-      Write-Host "    running in $Distro as root: curl -fsSL $script:Raw/install/linux-root.sh | bash"
+      Write-Host "    running in $Distro as root: $script:Raw/install/linux-root.sh"
       $k0 = Invoke-WslBash -User 'root' -Script $root
       if ($k0 -ne 0) { Warn "install/linux-root.sh exited $k0 (above); bootstrap.sh says what is still missing" } else { Ok "Linux packages ready" }
     }
-    if (-not $user -or ($script:Dry -and -not $have)) { Plan "run in $Distro as $(if ($user) { $user } else { 'your Linux user' }): curl -fsSL $script:Raw/bootstrap.sh | bash -s -- $($ba -join ' ')" }
+    if (-not $user -or ($script:Dry -and -not $have)) { Plan "run in $Distro as $(if ($user) { $user } else { 'your Linux user' }): $script:Raw/bootstrap.sh $($ba -join ' ')" }
     else {
-      Write-Host "    running in $Distro as ${user}: curl -fsSL $script:Raw/bootstrap.sh | bash -s -- $($ba -join ' ')"
+      Write-Host "    running in $Distro as ${user}: $script:Raw/bootstrap.sh $($ba -join ' ')"
       $k = Invoke-WslBash -User $user -Script $kit -Login
       if ($k -eq 3) { Fail "bootstrap.sh in $Distro says Linux packages are missing (above); rerun this script (it runs install/linux-root.sh as root first)" }
       elseif ($k -ne 0) { Fail "bootstrap.sh in $Distro exited $k (above); fix what it says, then rerun this script" } else { Ok "bootstrap.sh finished" }

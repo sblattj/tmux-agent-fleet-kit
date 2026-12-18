@@ -99,7 +99,7 @@ world() {
 # run ARGS...: the starter in the current world; output in $out, exit code in $rc
 run() { pw -File "$PS1F" "$@"; }
 # runc 'ARGS': the same, as PowerShell reads a typed command line (a list stays a list, as -File cannot)
-runc() { pw -Command "& '$PS1F' $1"; }
+runc() { pw -Command "& '$PS1F' $1; exit \$LASTEXITCODE"; }
 pw() {
   out=$(cd "$T" && env W="$W" FLEET_WIN_WSL="$FB/wsl" FLEET_WIN_ELEVATE="$FB/elevate" FLEET_WIN_START="$FB/start" \
     FLEET_WIN_CLAUDE_INSTALL="$FB/claude-install" FLEET_WIN_WINGET="$FB/winget" FLEET_WIN_RUNONCE="$W/runonce" \
@@ -119,7 +119,7 @@ label="dry run on a fresh PC exits 0"; check [ "$rc" = 0 ]
 for want in "would run (admin prompt): $FB/wsl --install --no-distribution" "RunOnce" \
             "would run: $FB/wsl --install -d Ubuntu --no-launch --version 2" "create the Linux user sam" \
             "networkingMode=mirrored" "fleet-cdp-browser.cmd" "export CDP_PORT=9222 CDP_BROWSER_APP=edge" \
-            "install/linux-root.sh" "bootstrap.sh | bash -s -- --no-desks --dry-run" "claude.ai/install.ps1" \
+            "install/linux-root.sh" "bootstrap.sh --no-desks --dry-run" "claude.ai/install.ps1" \
             "dry run: nothing changed"; do
   label="dry run plans: $want"; check has "$out" "$want"
 done
@@ -135,8 +135,12 @@ run -Yes -LinuxUser sam -Browser edge
 label="restart needed exits 3"; check [ "$rc" = 3 ]
 label="the admin prompt runs wsl --install --no-distribution"; check grep -qx "ELEVATE $FB/wsl --install --no-distribution" "$W/elevate.log"
 label="it asks for a restart"; check has "$out" "restart Windows now"
-label="the resume command reruns a saved copy with the same options"; check grep -qF -- "-Command \"& '$WL/fleet-bootstrap/bootstrap.ps1' " "$W/runonce" && grep -qF -- "-Yes" "$W/runonce"
-label="the resume command keeps -LinuxUser and -Browser"; check grep -qF -- "-LinuxUser 'sam'" "$W/runonce" && grep -qF -- "-Browser 'edge'" "$W/runonce"
+RS=$WL/fleet-bootstrap/resume.ps1
+label="the RunOnce command runs resume.ps1"; check [ "$(cat "$W/runonce")" = "powershell.exe -NoProfile -ExecutionPolicy Bypass -NoExit -File \"$RS\"" ]
+label="the RunOnce command fits Windows' 260 characters with a long home"; check [ $(( $(wc -c < "$W/runonce") - ${#RS} + 120 )) -lt 260 ]  # 120: a long C:\Users\<name>\AppData\Local\fleet-bootstrap\resume.ps1
+label="resume.ps1 reruns the saved copy with the same options"; check grep -qF -- "& '$WL/fleet-bootstrap/bootstrap.ps1' " "$RS" && grep -qF -- "-Yes" "$RS"
+label="resume.ps1 hands on the exit code"; check [ "$(tr -d '\r' < "$RS" | tail -1)" = 'exit $LASTEXITCODE' ]
+label="resume.ps1 keeps -LinuxUser and -Browser"; check grep -qF -- "-LinuxUser 'sam'" "$RS" && grep -qF -- "-Browser 'edge'" "$RS"
 label="the saved copy is this script"; check cmp -s "$PS1F" "$WL/fleet-bootstrap/bootstrap.ps1"
 label="no distro install before the restart"; check [ ! -e "$W/distros" ]
 
@@ -160,10 +164,31 @@ label="Edge gets cdp-toolkit's profile dir (shared with cdp browser-launch)"; ch
 cdps=$(script_with 'fleet cdp browser')
 label="CDP_PORT block is written as the Linux user"; check [ -n "$cdps" ] && case $cdps in *.sam.sh) true ;; *) false ;; esac
 root=$(script_with 'install/linux-root.sh')
-label="linux-root.sh runs as root, from the kit ref"; check [ -n "$root" ] && grep -qF "curl -fsSL 'https://kit.invalid/raw/install/linux-root.sh' | bash" "$root" && case $root in *.root.sh) true ;; *) false ;; esac
+label="linux-root.sh runs as root, from the kit ref"; check [ -n "$root" ] && grep -qF "curl -fsSL -o \"\$f\" 'https://kit.invalid/raw/install/linux-root.sh'" "$root" && case $root in *.root.sh) true ;; *) false ;; esac
 kit=$(script_with 'bootstrap.sh')
 label="bootstrap.sh runs as the Linux user in a login shell"; check [ -n "$kit" ] && [ -f "$kit.login" ] && case $kit in *.sam.sh) true ;; *) false ;; esac
-label="bootstrap.sh gets --no-desks and the person's args, quoted"; check grep -qF "bash -s -- '--no-desks' '--human' 'Sam Doe' '--github-user' 'samdoe'" "$kit"
+label="bootstrap.sh gets --no-desks and the person's args, quoted"; check grep -qF "bash \"\$f\" '--no-desks' '--human' 'Sam Doe' '--github-user' 'samdoe'" "$kit"
+# J. the generated Linux scripts, run for real with a fake curl and wslpath
+LX=$T/linux; mkdir -p "$LX/bin" "$LX/home"
+cat > "$LX/bin/curl" <<'EOS'
+#!/usr/bin/env bash
+# fake curl: -o FILE URL; CURL_FAIL=1 fails like a 404; else writes a script that logs its args
+o=; while [ $# -gt 0 ]; do case $1 in -o) o=$2; shift 2 ;; -*) shift ;; *) u=$1; shift ;; esac; done
+[ -n "${CURL_FAIL:-}" ] && exit 22
+printf '#!/bin/sh\necho "ran %s $*" >> "$LXLOG"\n' "${u##*/}" > "$o"
+EOS
+cat > "$LX/bin/wslpath" <<'EOS'
+#!/usr/bin/env bash
+[ "$1" = -u ] && echo "/mnt/c/Program Files/Edge/msedge.exe"
+EOS
+chmod +x "$LX/bin/curl" "$LX/bin/wslpath"
+lx() { env -i PATH="$LX/bin:/usr/bin:/bin" HOME="$LX/home" LXLOG="$LX/log" CURL_FAIL="${CURL_FAIL:-}" bash "$1" > "$LX/out" 2>&1; }
+: > "$LX/log"; lx "$root"; label="root script runs the downloaded linux-root.sh"; check [ $? = 0 ] && grep -qx "ran linux-root.sh " "$LX/log"
+: > "$LX/log"; lx "$kit"; label="user script runs bootstrap.sh with its args"; check [ $? = 0 ] && grep -qxF "ran bootstrap.sh --no-desks --human Sam Doe --github-user samdoe" "$LX/log"
+: > "$LX/log"; CURL_FAIL=1 lx "$root"; rcf=$?; label="a failed download of linux-root.sh is a failure, not ok"; check [ "$rcf" != 0 ] && [ ! -s "$LX/log" ]
+CURL_FAIL=1 lx "$kit"; rcf=$?; label="a failed download of bootstrap.sh is a failure, not ok"; check [ "$rcf" != 0 ] && has "$(cat "$LX/out")" "could not download"
+lx "$cdps"; label="the cdp block names the browser exe as Linux sees it (EDGE_BIN)"; check grep -qxF "export EDGE_BIN='/mnt/c/Program Files/Edge/msedge.exe'" "$LX/home/.bashrc" && grep -qxF "export CDP_PORT=9222 CDP_BROWSER_APP=edge" "$LX/home/.bashrc"
+lx "$cdps"; label="the cdp block with EDGE_BIN lands once on a rerun"; check [ "$(grep -c '^export EDGE_BIN=' "$LX/home/.bashrc")" = 1 ]
 label="bootstrap.sh env names the port, the browser and WSL"; check grep -qF "export FLEET_BOOTSTRAP_WSL=1 CDP_PORT=9222 CDP_BROWSER_APP=edge" "$kit"
 label="no fixed CDP_BASE anywhere (cdp-toolkit finds the host)"; check [ -z "$(grep -l CDP_BASE "$W"/scripts/*.sh)" ]
 label="the root half runs before the user half"; check [ "$(basename "$root")" \< "$(basename "$kit")" ]
@@ -252,6 +277,17 @@ touch "$W/installed"; echo "Ubuntu 2" > "$W/distros"; echo sam > "$W/user.Ubuntu
 run -Yes -NoClaude -Browser edge
 label="bootstrap.sh exit 3 makes the run exit 1"; check [ "$rc" = 1 ]
 label="and says Linux packages are missing"; check has "$out" "says Linux packages are missing"
+
+# ---- K. a restart in the middle keeps a list option a list: resume.ps1 itself is run after it
+world resume
+touch "$W/reboot"
+runc "-Yes -LinuxUser sam -Browser edge -NoClaude -BootstrapArgs '--human','Sam Doe'"
+label="restart with -BootstrapArgs exits 3"; check [ "$rc" = 3 ]
+rm -f "$W/reboot"; touch "$W/installed"
+pw -File "$WL/fleet-bootstrap/resume.ps1"
+label="the resumed run finishes"; check [ "$rc" = 0 ]
+kit=$(script_with 'bootstrap.sh')
+label="the resumed run hands bootstrap.sh the list, not one joined string"; check grep -qF "'--no-desks' '--human' 'Sam Doe'" "$kit"
 
 if [ "$fails" = 0 ]; then echo "ALL PASS"; exit 0; fi
 echo "$fails FAILED"; exit 1
