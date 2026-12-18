@@ -258,6 +258,7 @@ class WakeSigninGuardTest(unittest.TestCase):
         with mock.patch("fleet_codex_goal.set_goal", side_effect=err), \
                 mock.patch("fleet_codex_goal.goal_row", return_value=None), \
                 mock.patch.object(mesh, "_not_goal_owner", return_value=None), \
+                mock.patch.object(mesh, "read_goal_wait", return_value={"goal": "/nonexistent.goal.json"}), \
                 mock.patch.object(mesh, "rearm_condition", return_value="/goal stub condition"):
             out = [mesh._goal_rearm_codex(self.LANE, {"goal": "/nonexistent.goal.json"}, 2, False) for _ in (1, 2)]
         asks = self.asks()

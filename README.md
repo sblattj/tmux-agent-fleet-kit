@@ -1458,6 +1458,8 @@ For Codex tmux lanes, `fleet launch --cli codex NAME goal CONDITION` and `fleet 
 
 `fleet goal-rearm NAME` and an answer that unblocks a `fleet-goal wait` can also re-arm Codex tmux lanes. Re-arm uses the existing session and verifies the regenerated objective in its database. When that objective already exists as a blocked goal, Fleet uses `/goal resume` to continue it. It leaves the wait marker in place on failure. The transcript-based re-arm checks below apply to Claude.
 
+A lane that works for longer than the re-arm waits (30 minutes) keeps its re-arm owed (#902): `fleet tick`, or the schedule's `tick-hooks` job every 2 minutes, types the `/goal` once the lane is at an empty prompt. A park, a retire, a new goal or a new GOAL WAIT ends it. ROUTE gets an alert only when the lane is stuck on something else, such as a dialog.
+
 ```
 fleet-goal new <goal.json> --goal "<text>" [--report-to NAME]
 fleet-goal check <goal.json>        first line OK or FAIL <path>: <why>; exit 0/1

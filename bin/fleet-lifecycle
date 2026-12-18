@@ -99,6 +99,9 @@
 # whose pane shows Claude's Yes/No approval dialog; ROUTE gets one APPROVAL-DIALOG line per episode, from fleet tick or
 # fleet tick --hooks-only (issue #370; FLEET_TICK_NO_APPROVAL=1 skips it). Tick never sends a key; `fleet
 # approval-decline NAME` sends Escape.
+# Then `REARM NAME: re-arm started (owed for Nm)` per lane whose goal re-arm is still owed and that is at an empty prompt
+# now, or `WARN goal re-arm of NAME owed for Nm` after 2 h (issue #902; also from fleet tick --hooks-only, stderr under
+# --json; FLEET_TICK_NO_REARM=1 skips it).
 # ACTION: park = worker AND (goal achieved OR goal stopped > 600 s) AND no unread inbox line under 3600 s old;
 # keep-pr-loop = a worker that would be park but owns a pr-loop whose PR waits on us (issue #115; never parked by
 # tick or cleanup, and fleet park refuses it without --force); keep-shell = a claude worker that would be park but has a
@@ -1612,8 +1615,28 @@ def live_call_tick(args):
         print("WARN live-call tick: %s" % e, file=sys.stderr)
 
 
+def rearm_tick(args):
+    """Issue #902: start the goal re-arm still owed to a lane that is at an empty prompt now (fleet_mesh.py rearm-tick).
+    A lane busy for longer than the re-arm's own wait gets its goal back here. Skipped with FLEET_TICK_READONLY=1 and
+    FLEET_TICK_NO_REARM=1; its lines go to stderr under --json."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or "1" in (os.environ.get("FLEET_TICK_READONLY"), os.environ.get("FLEET_TICK_NO_REARM")):
+        return
+    try:
+        if not any(f.endswith(".owed") for f in os.listdir(os.path.join(os.environ["FLEET_STATE"], "goal-wait"))):
+            return
+        out = subprocess.run([sys.executable, os.path.join(lib, "fleet_mesh.py"), "rearm-tick"], capture_output=True,
+                             text=True, timeout=60).stdout
+    except (OSError, KeyError, subprocess.SubprocessError):
+        return
+    for ln in out.splitlines():
+        if ln.startswith(("REARM ", "WARN goal re-arm ")):
+            print(ln, file=sys.stderr if "--json" in args else sys.stdout)
+
+
 def cmd_tick(args):
     cmd_tick_table(args)
+    rearm_tick(args)
     tick_hooks(args)
     pr_ledger_tick(args)
     relay_tick(args)
@@ -1630,6 +1653,7 @@ def cmd_tick_hooks(args):
     tick_hooks(args, tell_route=True)
     for ln in approval_lines():  # issue #370: the APPROVAL-DIALOG alert to ROUTE must not wait on a ROUTE tick
         print(ln)
+    rearm_tick(args)  # issue #902: ROUTE may not tick for a long time; this job runs every 2 minutes
     relay_tick(args)
     after_turn(args)
 
@@ -2788,6 +2812,7 @@ $(printf '%s\n' "$procs" | awk -F '\t' '{ print "  pid " $1 ": " substr($3, 1, 1
       "$(jq -r '.goalCompletedAt // 0' <<< "$facts")") \
       || { capture='{"goalSnapshot":false,"goalSnapshotRetry":null}'; echo "WARN could not save the completed goal of $name" >&2; }
   fi
+  rm -f "${STATE:?}/goal-wait/.${name:?}.owed"  # issue #902: a park ends an owed goal re-arm; a later message owes a new one
   roster_merge "$name" "$(jq -n --arg at "$(now)" --arg r "$res" --arg gs "$gs" --argjson last "${last:-0}" --argjson c "$cjson" --argjson idp "$idp" \
     --argjson night "$night" --argjson capture "$capture" \
     '{status:"parked",launchPending:false,parkedAt:$at,resume:$r,goalState:$gs,lastActive:$last} + $capture + (if $c then {compactedAt:$c} else {} end) + (if $idp then {idleParked:true} else {} end) + (if $night then {nightParked:true} else {} end)')"
@@ -3328,6 +3353,7 @@ cmd_retire() { # issue #710: close a parked or stopped worker's dead wait; it st
   fi
   mkdir -p "$d" || die "could not make $d"
   jq --arg n "$name" '.[$n]' "$ROSTER" > "$d/roster-entry-before.json" || die "could not archive $name's roster row"
+  rm -f "${STATE:?}/goal-wait/.${name:?}.owed"  # issue #902: nothing is owed to a retired lane
   [ ! -e "$marker" ] || mv "$marker" "$d/goal-wait.json" || die "could not archive $marker"
   [ ! -e "$landing" ] || mv "$landing" "$d/landing-screen.txt" || die "could not archive $landing"
   before=$status
@@ -3398,6 +3424,7 @@ cmd_cleanup() {
       watch|learn|auth|browse|outbox|inbox)
         case $(python3 "$HERE/../lib/fleet_roles.py" get idle_park "$drole" 2>/dev/null || true) in ''|off) idp=false ;; *) idp=true ;; esac ;;
     esac
+    rm -f "${STATE:?}/goal-wait/.${n:?}.owed"  # issue #902, as in cmd_park
     roster_merge "$n" "$(jq -n --arg at "$(now)" --arg r "$(resume_cmd "$n")" --arg idp "$idp" \
       '{status:"parked",launchPending:false,parkedAt:$at,resume:$r} + (if $idp == "" then {} else {idleParked:($idp == "true")} end)')"
     flog "$n marked parked by cleanup (pane gone)"

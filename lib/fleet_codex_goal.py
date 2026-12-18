@@ -374,9 +374,19 @@ def classify(screen, x, y):
     # The shortcuts hint can disappear at narrow widths. The dim placeholder
     # at the prompt cursor identifies the empty composer independently of the footer.
     if (x == 2 and lines[y] == PLACEHOLDER and not mesh._solid(cells[y][2:])
-            and not any("esc to interrupt" in line or "Pursuing goal" in line for line in lines[max(0, y - 2):])):
+            and not _running_rows(lines, y)):
         return "empty", lines, x, y
     return "other", lines, x, y
+
+
+def _running_rows(lines, y):
+    return any("esc to interrupt" in line or "Pursuing goal" in line for line in lines[max(0, y - 2):])
+
+
+def turn_running(pane):
+    """Issue #902: True when the rows by the composer show a running turn (the rows classify() calls not empty for)."""
+    state, lines, _, y = _screen(pane)
+    return state == "other" and _running_rows(lines, y)
 
 
 def _draft(pane):
@@ -461,7 +471,7 @@ def _wait_taken(pane, command, permitted, wait):
         time.sleep(0.15)
 
 
-def _submit(pane, command, wait, permitted):
+def _submit(pane, command, wait, permitted, before_typing=None):
     if any(ord(c) < 32 or ord(c) == 127 for c in command):
         raise RuntimeError("Codex slash commands require a single line without control characters")
 
@@ -483,6 +493,8 @@ def _submit(pane, command, wait, permitted):
     with mesh._PaneLock(pane) as locked:
         if not locked or not ready(skip=False):
             raise RuntimeError("the input box became busy before typing")
+        if before_typing:  # issue #902: the last look of a goal re-arm; it raises to type nothing
+            before_typing()
         prefix, rest = command.split(" ", 1)
         attempted = prefix
         entered = False
@@ -614,7 +626,8 @@ def pane_session(name, pane):
     return next(iter(owners)) if len(owners) == 1 else None
 
 
-def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None, moving=False):
+def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None, moving=False,
+             before_typing=None):
     # Codex accepts /goal as a slash command in the composer, but treats a startup /goal as ordinary text.
     command = " ".join(condition.strip().splitlines())
     if not command.startswith("/goal "):
@@ -650,16 +663,17 @@ def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None,
     def same_session():
         return permitted() and (not expected_sid or pane_session(name, pane) == expected_sid)
 
+    hook = {"before_typing": before_typing} if before_typing else {}
     try:
         try:
-            _submit(pane, command, wait, same_session)
+            _submit(pane, command, wait, same_session, **hook)
         except RuntimeError as err:
             # Issue #701: a resume whose thread already has its name types no /rename, so /goal can be the first
             # submit into Codex's startup composer and meet the dropped Enter #567 found. _submit cleared exactly our
             # own command (CLEARED_OWN), so Codex has not taken it: type it once more.
             if CLEARED_OWN not in str(err):
                 raise
-            _submit(pane, command, wait, same_session)
+            _submit(pane, command, wait, same_session, **hook)
     except RuntimeError as error:
         if expected_sid and permitted() and pane_session(name, pane) != expected_sid:
             raise RuntimeError("the Codex pane switched away from the roster session during re-arm") from error
