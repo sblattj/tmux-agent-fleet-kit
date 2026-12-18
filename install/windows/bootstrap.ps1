@@ -64,6 +64,7 @@ param(
 #   FLEET_WIN_BUILD         the Windows build number
 #   FLEET_WIN_ELEVATE       a command run as `<cmd> <exe> <args...>` instead of the Windows admin prompt
 #   FLEET_WIN_RUNONCE       a file the resume command is written to instead of HKCU RunOnce
+#   FLEET_WIN_RESTART_PENDING a file whose presence means "Windows has a restart pending" instead of the CBS key
 #   FLEET_WIN_HOME          instead of %USERPROFILE%; FLEET_WIN_LOCALAPPDATA instead of %LOCALAPPDATA%
 #   FLEET_WIN_BROWSER_ROOTS ';'-separated dirs searched for browsers instead of Program Files and %LOCALAPPDATA%
 #   FLEET_WIN_START         a command run as `<cmd> <launcher>` instead of starting the browser
@@ -182,6 +183,20 @@ function Get-WslState {
   return $s
 }
 
+function Test-RestartPending {
+  # Windows' servicing stack sets this key when an optional component (the WSL feature) waits for a restart.
+  $f = Get-Seam 'FLEET_WIN_RESTART_PENDING' ''
+  if ($f) { return (Test-Path -LiteralPath $f) }
+  return (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')
+}
+
+function Request-Restart([hashtable]$bound) {
+  Register-Resume $bound
+  Write-Host ""
+  Write-Host "==> restart Windows now. After you sign in again this script runs by itself and carries on."
+  return 3
+}
+
 function Register-Resume([hashtable]$bound) {
   # The command that reruns this script after the restart, with the same options.
   $copy = Join-Path $script:StateDir 'bootstrap.ps1'
@@ -203,8 +218,13 @@ function Register-Resume([hashtable]$bound) {
   # and a call (&) inside a script keeps an array option (-BootstrapArgs) a list, where -File would join it.
   $line = "& '" + ($copy -replace "'", "''") + "'"
   if ($argv.Count) { $line += ' ' + ($argv -join ' ') }
+  # The same kit scripts after the restart: the source this run resolved, not a release tagged in between.
+  $pin = ''
+  foreach ($kv in @(@('FLEET_KIT_RAW', (Get-Seam 'FLEET_KIT_RAW' '')), @('FLEET_KIT_REF', $script:KitRef))) {
+    if ($kv[1]) { $pin += '$env:' + $kv[0] + " = '" + ($kv[1] -replace "'", "''") + "'`r`n" }
+  }
   $resume = Join-Path $script:StateDir 'resume.ps1'
-  [IO.File]::WriteAllText($resume, "# written by bootstrap.ps1: reruns it after the restart with the same options`r`n$line`r`nexit `$LASTEXITCODE`r`n", (New-Object Text.ASCIIEncoding))
+  [IO.File]::WriteAllText($resume, "# written by bootstrap.ps1: reruns it after the restart with the same options`r`n$pin$line`r`nexit `$LASTEXITCODE`r`n", (New-Object Text.ASCIIEncoding))
   $cmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -NoExit -File "' + $resume + '"'
   $file = Get-Seam 'FLEET_WIN_RUNONCE' ''
   if ($file) { Set-Content -Path $file -Value $cmd; return }
@@ -326,6 +346,7 @@ function Invoke-FleetWindowsBootstrap([hashtable]$bound) {
   # ---- 2. wsl
   Step "2/9 wsl"
   $state = Get-WslState
+  $justInstalled = $false
   if ($state.Installed) { Ok "WSL is installed" }
   elseif ($script:Dry) {
     $x = if ($Wsl1) { ' --enable-wsl1' } else { '' }
@@ -335,20 +356,20 @@ function Invoke-FleetWindowsBootstrap([hashtable]$bound) {
     $wa = @('--install', '--no-distribution'); if ($Wsl1) { $wa += '--enable-wsl1' }
     Write-Host "    running (admin prompt): $script:Wsl $($wa -join ' ')"
     $rc = Invoke-Elevated $script:Wsl $wa
+    if ($rc -ne 0 -and $rc -ne 3010 -and $rc -ne 1641) { Fail "wsl --install failed (exit $rc); rerun this script, or run it in an admin PowerShell"; return 1 }
+    $justInstalled = $true
     $state = Get-WslState
-    if (-not $state.Installed) {
-      if ($rc -ne 0 -and $rc -ne 3010 -and $rc -ne 1641) { Fail "wsl --install failed (exit $rc); rerun this script, or run it in an admin PowerShell"; return 1 }
-      Register-Resume $bound
-      Write-Host ""
-      Write-Host "==> restart Windows now. After you sign in again this script runs by itself and carries on."
-      return 3
-    }
+    if (-not $state.Installed) { return (Request-Restart $bound) }
     Ok "WSL is installed"
   }
   if ($script:Dry) { Plan "run: $script:Wsl --set-default-version $ver" }
   elseif ($state.Installed) {
+    # Right after the install, wsl --status already answers, but nothing else works until Windows restarts:
+    # a failed --set-default-version then means "restart", not "broken".
     $d = Invoke-Wsl @('--set-default-version', "$ver")
-    if ($d.Code -eq 0) { Ok "new distributions use WSL $ver" } else { Warn "wsl --set-default-version $ver failed: $($d.Out)" }
+    if ($d.Code -eq 0) { Ok "new distributions use WSL $ver" }
+    elseif ($justInstalled -or (Test-RestartPending)) { return (Request-Restart $bound) }
+    else { Warn "wsl --set-default-version $ver failed: $($d.Out)" }
   }
 
   # ---- 3. distro

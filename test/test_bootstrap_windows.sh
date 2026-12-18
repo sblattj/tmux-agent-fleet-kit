@@ -37,16 +37,18 @@ if [ $? = 0 ]; then pass "PowerShell parses bootstrap.ps1"; else fail "PowerShel
 FB=$T/fakebin; mkdir -p "$FB"
 cat > "$FB/wsl" <<'EOS'
 #!/usr/bin/env bash
-# fake wsl.exe: state in $W (installed, reboot, distros "name ver", user.<distro>, kitrc, port_ok)
+# fake wsl.exe: state in $W (installed, reboot, pending, distros "name ver", user.<distro>, kitrc, port_ok)
+# Like a real PC (seen on Windows 11 26300): after `--install --no-distribution` that needs a restart,
+# --status already exits 0 while -l and --set-default-version exit -1 until the restart (pending).
 echo "wsl $*" >> "$W/wsl.log"
 case ${1:-} in
   --status) [ -f "$W/installed" ] && { echo "Default Version: 2"; exit 0; }; echo "WSL is not installed"; exit 1 ;;
-  -l) [ -f "$W/installed" ] || exit 1; printf '  NAME      STATE           VERSION\n'
+  -l) [ -f "$W/installed" ] || exit 1; [ -f "$W/pending" ] && exit 255; printf '  NAME      STATE           VERSION\n'
       [ -f "$W/distros" ] && while read -r n v; do printf '* %s    Stopped         %s\n' "$n" "$v"; done < "$W/distros"; exit 0 ;;
-  --set-default-version) echo "$2" > "$W/defver"; exit 0 ;;
+  --set-default-version) [ -f "$W/pending" ] && exit 255; echo "$2" > "$W/defver"; exit 0 ;;
   --shutdown|--terminate) exit 0 ;;
   --install)
-    if [ "${2:-}" = --no-distribution ]; then [ -f "$W/reboot" ] || touch "$W/installed"; exit 0; fi
+    if [ "${2:-}" = --no-distribution ]; then touch "$W/installed"; [ -f "$W/reboot" ] && touch "$W/pending"; exit 0; fi
     if [ "${2:-}" = -d ]; then v=2; [ "${5:-}" = --version ] && v=$6; echo "$3 $v" >> "$W/distros"; exit 0; fi
     exit 1 ;;
   -d)
@@ -102,7 +104,7 @@ run() { pw -File "$PS1F" "$@"; }
 runc() { pw -Command "& '$PS1F' $1; exit \$LASTEXITCODE"; }
 pw() {
   out=$(cd "$T" && env W="$W" FLEET_WIN_WSL="$FB/wsl" FLEET_WIN_ELEVATE="$FB/elevate" FLEET_WIN_START="$FB/start" \
-    FLEET_WIN_CLAUDE_INSTALL="$FB/claude-install" FLEET_WIN_WINGET="$FB/winget" FLEET_WIN_RUNONCE="$W/runonce" \
+    FLEET_WIN_CLAUDE_INSTALL="$FB/claude-install" FLEET_WIN_WINGET="$FB/winget" FLEET_WIN_RUNONCE="$W/runonce" FLEET_WIN_RESTART_PENDING="$W/pending" \
     FLEET_WIN_HOME="$WH" FLEET_WIN_LOCALAPPDATA="$WL" FLEET_WIN_BROWSER_ROOTS="$WB" FLEET_WIN_BUILD="${BUILD:-26100}" \
     FLEET_WIN_CLAUDE_CMD=fleet-test-no-claude FLEET_WIN_GIT_CMD=bash FLEET_KIT_RAW=https://kit.invalid/raw \
     FLEET_WIN_STARTER_URL=https://kit.invalid/raw/install/windows/bootstrap.ps1 \
@@ -140,12 +142,21 @@ label="the RunOnce command runs resume.ps1"; check [ "$(cat "$W/runonce")" = "po
 label="the RunOnce command fits Windows' 260 characters with a long home"; check [ $(( $(wc -c < "$W/runonce") - ${#RS} + 120 )) -lt 260 ]  # 120: a long C:\Users\<name>\AppData\Local\fleet-bootstrap\resume.ps1
 label="resume.ps1 reruns the saved copy with the same options"; check grep -qF -- "& '$WL/fleet-bootstrap/bootstrap.ps1' " "$RS" && grep -qF -- "-Yes" "$RS"
 label="resume.ps1 hands on the exit code"; check [ "$(tr -d '\r' < "$RS" | tail -1)" = 'exit $LASTEXITCODE' ]
+label="resume.ps1 keeps the kit scripts' source (FLEET_KIT_RAW) across the restart"; check grep -qxF "\$env:FLEET_KIT_RAW = 'https://kit.invalid/raw'" <(tr -d '\r' < "$RS")
 label="resume.ps1 keeps -LinuxUser and -Browser"; check grep -qF -- "-LinuxUser 'sam'" "$RS" && grep -qF -- "-Browser 'edge'" "$RS"
 label="the saved copy is this script"; check cmp -s "$PS1F" "$WL/fleet-bootstrap/bootstrap.ps1"
 label="no distro install before the restart"; check [ ! -e "$W/distros" ]
 
+# ---- B2. rerun before restarting: WSL looks installed, Windows still has the restart pending: exit 3 again
+rm -f "$W/runonce" "$W/elevate.log"
+run -Yes -LinuxUser sam -Browser edge
+label="a rerun before the restart exits 3"; check [ "$rc" = 3 ]
+label="and asks no admin prompt again"; check [ ! -e "$W/elevate.log" ]
+label="and registers the resume again"; check [ -s "$W/runonce" ]
+label="still no distro install"; check [ ! -e "$W/distros" ]
+
 # ---- C. after the restart: WSL is there, the rest runs
-rm -f "$W/reboot"; touch "$W/installed"; : > "$W/wsl.log"
+rm -f "$W/reboot" "$W/pending"; touch "$W/installed"; : > "$W/wsl.log"
 runc "-Yes -LinuxUser sam -Browser edge -BootstrapArgs '--human','Sam Doe','--github-user','samdoe'"
 label="full run exits 0"; check [ "$rc" = 0 ]
 label="WSL 2 is the default version"; check grep -qx 2 "$W/defver"
@@ -198,7 +209,7 @@ label="Claude Code installer runs when claude is missing"; check grep -qx CLAUDE
 label="git present: no winget"; check [ ! -e "$W/winget.log" ]
 label="the browser is started from the launcher"; check grep -qF "START $LCH" "$W/start.log"
 label="Linux reaches the browser"; check has "$out" "ok: Linux reaches the browser at http://127.0.0.1:9222"
-label="no admin prompt once WSL is there"; check [ "$(wc -l < "$W/elevate.log" | tr -d ' ')" = 1 ]
+label="no admin prompt once WSL is there"; check [ ! -s "$W/elevate.log" ]  # B2 cleared it after the one prompt in B
 
 # the CDP_BASE script itself, run twice in a throwaway Linux-like HOME: one block, idempotent
 LH=$T/linuxhome; mkdir -p "$LH"; echo 'export KEEP=1' > "$LH/.bashrc"
@@ -251,7 +262,7 @@ label="and no wsl --shutdown"; check [ -z "$(grep -F -- '--shutdown' "$W/wsl.log
 world one; touch "$W/reboot"
 run -Yes -Wsl1 -LinuxUser sam -Browser edge
 label="-Wsl1 asks for the WSL 1 feature"; check grep -qx "ELEVATE $FB/wsl --install --no-distribution --enable-wsl1" "$W/elevate.log"
-rm -f "$W/reboot"; touch "$W/installed"
+rm -f "$W/reboot" "$W/pending"; touch "$W/installed"
 run -Yes -Wsl1 -LinuxUser sam -Browser edge
 label="-Wsl1 run exits 0"; check [ "$rc" = 0 ]
 label="-Wsl1 sets default version 1"; check grep -qx 1 "$W/defver"
@@ -283,7 +294,7 @@ world resume
 touch "$W/reboot"
 runc "-Yes -LinuxUser sam -Browser edge -NoClaude -BootstrapArgs '--human','Sam Doe'"
 label="restart with -BootstrapArgs exits 3"; check [ "$rc" = 3 ]
-rm -f "$W/reboot"; touch "$W/installed"
+rm -f "$W/reboot" "$W/pending"; touch "$W/installed"
 pw -File "$WL/fleet-bootstrap/resume.ps1"
 label="the resumed run finishes"; check [ "$rc" = 0 ]
 kit=$(script_with 'bootstrap.sh')
