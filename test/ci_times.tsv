@@ -447,6 +447,7 @@ test_ui.py	29.6
 test_ui_app.py	4.0
 test_ui_authbanner.py	0.8
 test_ui_auto.py	3.2
+test_ui_build_client.py	1.5
 test_ui_calls.py	2.3
 test_ui_e2e.py	5.8
 test_ui_input.py	11.6

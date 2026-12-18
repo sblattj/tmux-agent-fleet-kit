@@ -18,6 +18,10 @@
 
 - On Linux and WSL, bootstrap.sh builds the Fleet UI page after the tools step (`fleet ui build --client`, refs #922), so the hub serves `/app/`; it skips the step while `fleet ui build` has no `--client`.
 
+- `fleet ui build --client` builds only the web page the hub serves at `/app/` (bun install + bun run build), with no Tauri app build, which inside Linux would need Rust and webkit (refs #922). `fleet ui build --help` prints its usage, and `fleet ui url --json` adds `"client"`: whether the page is built. The Fleet UI app runs `fleet ui build --client` once when the hub says `"client": false`, so a new Linux setup no longer gets "client is not built". New `test/test_ui_build_client.py`; red on the base: 6 of its 7 checks fail.
+
+- Fleet UI app (refs #922): on Windows it runs every kit command inside WSL (`wsl.exe [-d DISTRO] --exec bash -lc 'exec fleet "$@"' ...`), in `FLEET_WSL_DISTRO`, else `Ubuntu` when WSL lists it, else WSL's default distribution. Before it starts the hub it probes once, and with no WSL Linux or no kit in it shows the setup steps at once instead of waiting 60 s. The hub gets 60 s to answer (a cold WSL 2 distro), and the Desks menu and notify poll start once the hub answers. On any OS `FLEET_UI_HUB_URL` opens a hub somewhere else (a tunnel) as given. The `ui-release` workflow now runs the app's Rust unit tests on Windows, Linux and macOS arm64. This path is unproven: it ran against WSL 1 in a VM only, and Windows stays unsupported until a real Windows 11 PC with WSL 2 passes the check list in `docs/ui/windows.md`.
+
 ### Fixed
 
 - A bootstrap rerun no longer rewrites `~/.local/state/fleet/bootstrap-root.sh` when only its `written ... on <date>` line would change (refs #916). The stamp goes to the minute, so a rerun that crossed a minute boundary changed the state dir, and the "rerun changes nothing" checks in `test/test_bootstrap_new_person.sh` and the new Linux test failed now and then. The new script is written to a temp file and kept only when anything other than that line differs. A test backdates the stamp and fails without the fix.
