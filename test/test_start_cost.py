@@ -46,12 +46,42 @@ def run(*args, env=None):
     return subprocess.run([sys.executable, TOOL] + list(args), capture_output=True, text=True, env=e, timeout=120)
 
 
+KIT_DIRS = ("roles", "rules", "lib", "skills", ".claude-plugin", "hooks")
+
+
+def copy_kit(root, kit):
+    """The kit's own dirs into a scratch kit.
+
+    Never __pycache__ (#903): a test running at the same time writes a .pyc there through a temp file and renames it,
+    so a copy that lists the temp file and then opens it gets ENOENT. The report doesn't read .pyc files.
+    """
+    for sub in KIT_DIRS:
+        shutil.copytree(os.path.join(root, sub), os.path.join(kit, sub), ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+
+class CopyKit(unittest.TestCase):
+    def test_a_pyc_that_vanishes_mid_copy_does_not_break_setup(self):
+        # A dangling entry in __pycache__ is the race frozen: listed by the copy, gone when it is opened (#903).
+        tmp = tempfile.mkdtemp(prefix="start-cost-copy-")
+        try:
+            src = os.path.join(tmp, "src")
+            for sub in KIT_DIRS:
+                os.makedirs(os.path.join(src, sub))
+            with open(os.path.join(src, "lib", "fleet_x.py"), "w") as f:
+                f.write("X = 1\n")
+            os.makedirs(os.path.join(src, "lib", "__pycache__"))
+            os.symlink(os.path.join(tmp, "gone"), os.path.join(src, "lib", "__pycache__", "fleet_x.cpython-314.pyc.4242"))
+            copy_kit(src, os.path.join(tmp, "kit"))
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "kit", "lib", "fleet_x.py")))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class StartCost(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="start-cost-test-")
         self.kit = os.path.join(self.tmp, "kit")
-        for sub in ("roles", "rules", "lib", "skills", ".claude-plugin", "hooks"):
-            shutil.copytree(os.path.join(ROOT, sub), os.path.join(self.kit, sub))
+        copy_kit(ROOT, self.kit)
         self.stub = os.path.join(self.tmp, "claude")
         with open(self.stub, "w") as f:
             f.write(STUB)

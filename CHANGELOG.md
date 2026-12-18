@@ -24,6 +24,7 @@
   - The re-arm now stays owed, and `fleet tick` or the schedule's `tick-hooks` job (every 2 minutes) types the `/goal` once the lane is at an empty prompt. Claude, Codex and Kiro tmux lanes.
   - A lane that only worked that long is no failure any more, so ROUTE gets no alert for it. One stuck on a dialog or a sign-in, and a `/goal` that did not land, still alert.
   - A park, a retire, a new goal or a new GOAL WAIT ends what was owed, and one message types at most one `/goal`. `fleet goal-rearm NAME` on a busy lane still ends with FAIL; the line above it says the re-arm is still owed.
+- `test/test_start_cost.py` no longer errors in `setUp` when another test writes a `.pyc` at the same time (fixes #903). It copied the kit's `lib/__pycache__` too, so a `.pyc` temp file listed by the copy and renamed before it was read raised `shutil.Error ... [Errno 2]`. The copy now skips `__pycache__` and `*.pyc`, which the report never reads. New case `CopyKit` freezes the race as a dangling entry in `__pycache__`: red before, green after.
 
 ## v1.0.33 (2026-12-17)
 
