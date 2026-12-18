@@ -12,7 +12,7 @@ import subprocess
 import sys
 import unittest
 
-from test.test_decisions import Base, GOAL, ROOT, scrubbed_env
+from test.test_decisions import Base, GOAL, ROOT, mesh, scrubbed_env
 
 QUESTION = "Use UTC or local time in the log file names?"
 OPTIONS = ["UTC", "local time"]
@@ -194,6 +194,82 @@ class TestDecideJoins(Base):
         self.assertEqual(self.desk("pick", second, "a").returncode, 0)
         self.assertEqual(self.rows()[first]["status"], "open")
         self.assertEqual(self.answers_in("lane-a"), [])
+
+    def assert_split_left_open(self, first, second):
+        rows = self.rows()
+        self.assertFalse(rows[first].get("joinedWith"))
+        self.assertFalse(rows[second].get("joinedWith"))
+        self.assertEqual(rows[second]["status"], "open")
+        self.assertEqual(self.answers_in("lane-b"), [])
+
+    def test_overtaken_splits_the_join(self):
+        first, second = self.joined()
+        res = self.desk("overtaken", first, "--reason", "the log format landed another way")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assert_split_left_open(first, second)
+
+    def test_answered_elsewhere_splits_the_join(self):
+        first, second = self.joined()
+        self.assertEqual(self.desk("desk", "take", first).returncode, 0)
+        res = self.desk("desk", "elsewhere", first, "a: UTC (said in ROUTE)")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assert_split_left_open(first, second)
+
+    def test_tabled_splits_the_join(self):
+        first, second = self.joined()
+        mesh.update_decision(first, lambda row: row.update(status=mesh.TABLED))
+        self.assert_split_left_open(first, second)
+
+    # ---- the desk's own copy and later edits follow the join
+    def test_both_on_the_desk_close_together_and_doctor_stays_clean(self):
+        first, second = self.joined()
+        for cid in (first, second):
+            self.assertEqual(self.desk("desk", "take", cid).returncode, 0)
+        self.assertEqual(self.desk("desk", "answer", first, "a: UTC").returncode, 0)
+        self.assert_both_answered(first, second)
+        goal = json.loads(Path(self.goal).read_text())
+        items = {i["id"]: i for k in ("openCalls", "openForHuman") for i in goal.get(k, [])}
+        self.assertEqual((items[second]["status"], items[second]["answer"]), ("answered", "a: UTC"))
+        self.assertEqual(self.desk("desk", "open").stdout.strip(), "")
+        doctor = self.desk("doctor")
+        self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
+
+    def test_doctor_closes_a_missed_desk_copy_instead_of_reopening(self):
+        first, second = self.joined()
+        for cid in (first, second):
+            self.assertEqual(self.desk("desk", "take", cid).returncode, 0)
+        self.assertEqual(self.desk("desk", "answer", first, "a: UTC").returncode, 0)
+        goal = json.loads(Path(self.goal).read_text())  # the desk copy the mirror would have closed, still open
+        for key in ("openCalls", "openForHuman"):
+            for item in goal.get(key, []):
+                if item["id"] == second:
+                    item.update(status="open", answer=None, answeredAt=None)
+        Path(self.goal).write_text(json.dumps(goal, indent=2) + "\n")
+        res = self.desk("doctor", "--apply")
+        self.assertIn("closed on the desk with the answer of its join %s" % first, res.stdout + res.stderr)
+        self.assertEqual(self.rows()[second]["status"], "answered")
+        self.assertEqual(self.desk("doctor").returncode, 0)
+
+    def test_amend_reaches_the_joined_call(self):
+        first, second = self.joined()
+        self.assertEqual(self.desk("desk", "take", first).returncode, 0)
+        self.assertEqual(self.desk("desk", "answer", first, "a: UTC").returncode, 0)
+        res = self.desk("desk", "amend", first, "and rotate daily")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        amended = sorted(line["id"] for line in self.log_lines() if line.get("amend"))
+        self.assertEqual(amended, sorted([first, second]))
+        for line in self.log_lines():
+            if line.get("amend"):
+                self.assertEqual(line["verbatim"], "a: UTC | amended: and rotate daily")
+
+    def test_join_refuses_a_task_call(self):
+        import fleet_decisions  # the lib dir is on sys.path through test.test_decisions
+        first, second = self.two_calls()
+        fleet_decisions._update_meta(first, {"kind": "task-candidate"})
+        res = self.desk("join", first, second)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("forwards a task", res.stderr)
+        self.assertNotIn("joinedWith", self.rows()[second])
 
     def test_relayto_on_a_lane_call_points_at_join(self):
         first, _ = self.two_calls()

@@ -9,6 +9,7 @@ Python 3.9+ stdlib only. See INTERFACES.md for the contract.
 import argparse
 import base64
 from contextlib import ExitStack, contextmanager, nullcontext
+import copy
 import datetime
 import errno
 import fcntl
@@ -7385,8 +7386,9 @@ def _flush_amendment(line):
     update_decision(line["id"], mark_logged)
 
 
-def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=None):
-    """Commit the replacement and cancel the old receipt before returning to the desk."""
+def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=None, joined=True):
+    """Commit the replacement and cancel the old receipt before returning to the desk. Issue #925: the calls one
+    join answered with this answer get the same addendum, each for its own askers."""
     row = _amendment_target(did)
     cid = row["id"]
     with ExitStack() as locks:
@@ -7477,6 +7479,25 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
         except (OSError, subprocess.SubprocessError) as exc:
             raise Refused("%s amendment saved in the store, but finishing the log or desk copy failed: %s" %
                           (cid, exc)) from exc
+    if joined:
+        for partner in _joined_answer_partners(row):
+            try:
+                amend_decision(partner, addendum, desk_script=desk_script, legacy=legacy, joined=False)
+            except (OSError, ValueError) as exc:
+                print("WARN %s amended; its joined call %s was not: %s" % (cid, partner, exc), file=sys.stderr)
+
+
+def _joined_answer_partners(row):
+    """The answered calls of this call's join that took the same answer through it (issue #925)."""
+    rows = {r["id"]: r for r in decisions()}
+    source = row.get("joinedAnswerOf") or row["id"]
+    out = []
+    for cid in _uniq_keep([source] + list(row.get("joinedWith") or [])):
+        other = rows.get(cid)
+        if (cid != row["id"] and other and other.get("status") == "answered" and other.get("answer") == row.get("answer")
+                and (cid == source or other.get("joinedAnswerOf") == source)):
+            out.append(cid)
+    return out
 
 
 def _answer_log_line(row, delivery, results):
@@ -7894,30 +7915,55 @@ def _settle_joins(rows):
                        and not p.get("joinedAnswerOf") and isinstance(p.get("answer"), str)), None)
         if source is None:
             continue
-        kind = source.get("answerKind")
+        before = copy.deepcopy(row)
         try:
+            kind = source.get("answerKind")
             check_answer_facts(row, kind)
-        except Refused as exc:
+            fields = {"via": "join", "joinedAnswerOf": source["id"], "answeredRev": row.get("rev") or 1}
+            if kind:
+                fields["answerKind"] = kind
+            set_decision_answer(row, source["answer"], fields, recorded=True)
+            delivery = source.get("answerDelivery") or {}
+            queue_decision_delivery(row, delivery.get("from") or desk_name(), delivery.get("note") or "")
+        except Exception as exc:  # never fail the write that settled it: the call stays open, still joined
+            row.clear()
+            row.update(before)
             log("decision %s stays open though joined %s was answered: %s" % (row["id"], source["id"], exc))
             continue
-        fields = {"via": "join", "joinedAnswerOf": source["id"], "answeredRev": row.get("rev") or 1}
-        if kind:
-            fields["answerKind"] = kind
-        set_decision_answer(row, source["answer"], fields, recorded=True)
-        delivery = source.get("answerDelivery") or {}
-        queue_decision_delivery(row, delivery.get("from") or desk_name(), delivery.get("note") or "")
         settled.append(row["id"])
     return settled
 
 
 def _deliver_joined_answer(did):
-    """Deliver and log a join's answer. A caller already holding this call's delivery lock leaves it to upkeep."""
-    if did in _held_delivery_locks():
-        return
+    """Deliver and log a join's answer, then close the desk's copy. A caller already holding this call's delivery
+    lock leaves the delivery to upkeep; `fleet decisions doctor --apply` closes a desk copy this missed."""
+    if did not in _held_delivery_locks():
+        try:
+            retry_decision_delivery(did, record_log=True)
+        except Exception as exc:  # The queued delivery stays in the row; upkeep retries it.
+            log("decision %s joined answer delivery: %s" % (did, type(exc).__name__))
     try:
-        retry_decision_delivery(did, record_log=True)
-    except Exception as exc:  # The queued delivery stays in the row; upkeep retries it.
-        log("decision %s joined answer delivery: %s" % (did, type(exc).__name__))
+        _record_joined_answer_on_desk(did)
+    except Exception as exc:
+        log("decision %s joined answer desk copy: %s" % (did, type(exc).__name__))
+
+
+def _record_joined_answer_on_desk(did):
+    """The desk goal file holds the call open: record the join's answer there too (desk.sh _record-answer)."""
+    row = get_decision(did)
+    goal = os.environ.get("FLEET_DESK_GOAL") or os.path.join(state_dir(), "desk.goal.json")
+    if not row or row.get("status") != "answered" or not row.get("joinedAnswerOf") or not os.path.exists(goal):
+        return
+    if not any(item.get("id") in _decision_identities(row) and item.get("status") == "open"
+               for item in decision_desk_items(goal)):
+        return
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "skills", "running-the-decisions-desk", "desk.sh")
+    env = dict(os.environ, FLEET_DESK_GOAL=goal)
+    p = subprocess.run(["bash", script, "_record-answer", row["id"], row["answer"]] + current_askers(row), env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+    if p.returncode:
+        log("decision %s joined answer desk copy failed: %s" % (row["id"], (p.stdout + p.stderr).strip()[-300:]))
 
 
 def inbox_note(frm, to, text):

@@ -3191,6 +3191,11 @@ def main(argv):
                 return 0
             if len(rest) < 2 or any(a.startswith("-") for a in rest):
                 raise ValueError("two or more call ids are required: join <id> <id>...")
+            meta = calls_meta()
+            tasks = [cid for cid in rest if (meta.get(mesh.canonical_id(cid)) or meta.get(cid) or {}).get("kind")
+                     in TASK_KINDS]
+            if tasks:  # its yes forwards one TASK to ROUTE; a join would hide which call carried it
+                raise mesh.Refused("%s forwards a task on a yes: answer each one on its own" % " ".join(tasks))
             rows = mesh.join_decisions(rest, sender())
             print("joined %s: one answer to any of them answers each asker under its own id"
                   % " ".join(r["id"] for r in rows))

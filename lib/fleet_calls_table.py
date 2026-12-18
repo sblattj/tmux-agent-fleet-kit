@@ -388,7 +388,7 @@ def _header(e, width):
 
 
 def joined_mark(e):
-    """`joined Q16` (issue #925): this call and the named ones take one answer, each asker under its own ID."""
+    """`joined Q<m>` (issue #925): this call and the named ones take one answer, each asker under its own ID."""
     return "joined " + " ".join(str(cid) for cid in e.get("joinedWith") or [])
 
 
