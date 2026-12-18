@@ -5,6 +5,9 @@
   "version": "1.75.3",
   "published": "2026-12-17T02:48:30.820464Z",
   "repository": "sblattj/whosaid",
+  "platforms": [
+    "darwin"
+  ],
   "files": {
     "whosaid-1.75.3-py3-none-any.whl": "e824e60294fb3aa3a0a30f7cd1a1f2b31c7e7cb9913a0e60c8c1d99018a1b06e",
     "whosaid-1.75.3.tar.gz": "43d29977642dd05f908abb4ce4c2b9086c2e17b77545217bdf33a72933b61e51"
