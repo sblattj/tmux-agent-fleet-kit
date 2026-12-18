@@ -386,11 +386,66 @@ class NewReply(LivingBase):
 
     # ---- fleet doctor
 
-    def doctor(self):
-        code = ("import json, sys; sys.path.insert(0, %r); import fleet_doctor as d; print(json.dumps(d.check_outbox_replies()))"
-                % str(HERE.parent / "lib"))
-        return json.loads(subprocess.run([sys.executable, "-c", code], env=self.env, check=True, timeout=60,
+    def doctor(self, platform="darwin", **env):
+        """check_outbox_replies() as fleet doctor runs it on `platform`: the Mac by default, whose line the docs carry.
+        WHOSAID_TEAMS_CACHE comes only from `env`, never from the box running the test."""
+        code = ("import json, sys; sys.path.insert(0, %r); import fleet_outbox_replies as r; r.PLATFORM = %r; "
+                "import fleet_doctor as d; print(json.dumps(d.check_outbox_replies()))" % (str(HERE.parent / "lib"), platform))
+        run = {k: v for k, v in self.env.items() if k != "WHOSAID_TEAMS_CACHE"}
+        return json.loads(subprocess.run([sys.executable, "-c", code], env=dict(run, **env), check=True, timeout=60,
                                          stdout=subprocess.PIPE, encoding="utf-8").stdout)
+
+    def suggested_line(self, platform, **env):
+        """The replies.teams block doctor prints for a whosaid sender with no replies.teams yet."""
+        cfg = json.loads(self.config.read_text())
+        cfg["replies"].pop("teams", None)
+        cfg["send"]["command"] = ["whosaid", "drafts", "send", "{id}", "--approval-file", "{approval_file}"]
+        self.config.write_text(json.dumps(cfg))
+        (found,) = [x for x in self.doctor(platform, **env) if "teams" in x["name"]]
+        return json.loads("{%s}" % found["fix"][found["fix"].index('"replies": '):])["replies"]["teams"]
+
+    def test_doctor_line_on_linux_pins_the_web_teams_cache(self):
+        """Off a Mac whosaid's default cache is the Teams desktop app's, which isn't there; Teams web keeps the same store
+        in a Chrome profile's IndexedDB. The outbox runs the argv with no shell, so the line pins it through `env`."""
+        home = self.root / "home"
+        chrome = home / ".config" / "google-chrome" / "Default" / "IndexedDB"
+        chromium = home / ".config" / "chromium" / "Default" / "IndexedDB"
+        pin = lambda d: ["env", "WHOSAID_TEAMS_CACHE=%s" % d, "whosaid", "teams"]  # noqa: E731
+        block = self.suggested_line("linux", HOME=str(home))  # no profile yet: stock Chrome, for the human to correct
+        self.assertEqual(block["command"][:5], pin(chrome) + ["live"])
+        self.assertEqual(block["status"], pin(chrome) + ["cache-status", "--json"])
+        chrome.mkdir(parents=True)
+        (chromium / "https_teams.microsoft.com_0.indexeddb.leveldb").mkdir(parents=True)
+        block = self.suggested_line("linux", HOME=str(home))  # the profile holding a Teams store beats one without
+        self.assertEqual((block["command"][:4], block["status"][:4]), (pin(chromium), pin(chromium)))
+        block = self.suggested_line("linux", HOME=str(home), WHOSAID_TEAMS_CACHE="/srv/teams/IndexedDB")
+        self.assertEqual((block["command"][:4], block["status"][:4]), (pin("/srv/teams/IndexedDB"),) * 2)  # set: it wins
+        block = self.suggested_line("darwin", HOME=str(home))  # control: on a Mac whosaid's own default is right
+        self.assertEqual(block["command"][:3], ["whosaid", "teams", "live"])
+        self.assertEqual(block["status"], ["whosaid", "teams", "cache-status", "--json"])
+
+    def test_doctor_fix_keeps_the_env_prefix(self):
+        """A Linux line with the old status verb: doctor's fix keeps its `env WHOSAID_TEAMS_CACHE=...` in front, and the
+        probe reaches whosaid with that cache set (#904 on Linux)."""
+        fake = self.script("whosaid", 'echo "$WHOSAID_TEAMS_CACHE" >> "$FIXTURE/cache"\n' + WHOSAID)
+        self.stamp(5)
+        cfg = json.loads(self.config.read_text())
+        cfg["send"]["command"] = [fake, "drafts", "send", "{id}", "--approval-file", "{approval_file}"]
+        pre = ["env", "WHOSAID_TEAMS_CACHE=/srv/teams/IndexedDB"]
+        live = pre + [fake, "teams", "live", "--chat", "{thread}", "--since", "{since}", "--limit", "200", "--json"]
+        put = lambda status: self.config.write_text(json.dumps(dict(cfg, replies=dict(  # noqa: E731
+            cfg["replies"], teams={"command": live, "format": "whosaid", "status": pre + [fake, "teams"] + status}))))
+        put(["status", "--json"])
+        (found,) = self.doctor("linux")
+        self.assertIn('"status": %s' % json.dumps(pre + [fake, "teams", "cache-status", "--json"]), found["fix"])
+        put(["cache-status", "--json"])  # control: the line it names is clean
+        self.assertEqual(self.doctor("linux"), [])
+        self.assertEqual(self.lines("cache"), ["/srv/teams/IndexedDB"] * 2)
+        (self.root / "live.json").write_text(json.dumps({"total": 1, "messages": [{  # the chat read runs through env too
+            "chat_id": "t-1", "message_id": "1", "epoch_ms": int(time.time() - 60) * 1000, "self": False, "text": "hi"}]}))
+        self.assertIn("OK the teams chat can be read: 1 message", self.fleet("read-check", "--thread", "t-1"))
+        self.assertEqual(self.lines("asked")[-2:], ["cache-status", "live"])
+        self.assertEqual(self.lines("cache"), ["/srv/teams/IndexedDB"] * 4)
 
     def test_doctor_names_the_line_to_add(self):
         self.assertEqual(self.doctor(), [])  # control: both readers are there
@@ -472,7 +527,7 @@ class NewReply(LivingBase):
         import fleet_outbox_replies as replies
         block = replies.suggested({"send": {"command": ["/opt/w/whosaid", "drafts", "send", "{id}"]}})
         for key in ("command", "status"):
-            argv = block[key]
+            argv = block[key][2:] if block[key][0] == "env" else block[key]  # off a Mac the line pins the cache first
             self.assertEqual(argv[:2], ["/opt/w/whosaid", "teams"], key)
             self.assertIn(argv[2], usage, "replies.teams.%s: whosaid 1.75.5 has no `teams %s`" % (key, argv[2]))
             for flag in (x for x in argv[3:] if x.startswith("--")):

@@ -1664,7 +1664,7 @@ def check_outbox_replies():
         spec = cfg["replies"][app]
         fix = None
         if spec["format"] == "whosaid" and app == "teams":
-            good = fleet_outbox.replies.whosaid_status(spec["status"][0])
+            good = fleet_outbox.replies.whosaid_status(spec["status"])
             if spec["status"] != good:
                 fix = 'set replies.teams.status in %s to this: "status": %s' % (cfg["path"], json.dumps(good))
         out.append(item("outbox-replies", "outbox.json replies.%s.status command runs" % app, cfg["path"], "invalid", fix,
