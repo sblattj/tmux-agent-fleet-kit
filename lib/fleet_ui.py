@@ -2,10 +2,13 @@
 """fleet ui serve: one loopback page for every desk, on one port with one token (Q700).
 
   fleet ui serve [--port P] [--bind 127.0.0.1|::1] [--open] [--tab decide|learn|watch|route]
-  fleet ui url [--json] [--tab T]     the hub URL (token included) when the hub answers, else exit 3
+  fleet ui url [--json] [--tab T]     the hub URL (token included) when the hub answers, else exit 3; --json
+                                      adds "client": whether ui/dist holds the built page
   fleet ui [open] [--browser]         the fleet UI (#124): start the hub when it is not answering, then open the built
                                       app (fleet ui build), else <hub>/app/ in the browser
   fleet ui build                      bun install + bun run build in ui/, then the Tauri app (target dir outside the repo)
+  fleet ui build --client             the web page only (bun install + bun run build): what the hub serves at /app/,
+                                      for Linux and WSL, where the Tauri app is not built (#922)
 
 Tabs, each a mount of the desk page's own handler (the hub forks none of their code or HTML):
   /decide/   the DECISIONS page (fleet_decisions.make_handler, with its Hub thread for live updates and notify)
@@ -283,8 +286,8 @@ def make_handler(token, allowed_hosts, mounts):
                 with open(os.path.join(UI_DIST, "index.html"), encoding="utf-8") as f:
                     page = f.read()
             except OSError:
-                return self._send(503, "<p>The fleet UI client is not built: run <code>fleet ui build</code>.</p>",
-                                  "text/html")
+                return self._send(503, "<p>The fleet UI client is not built: run "
+                                  "<code>fleet ui build --client</code>.</p>", "text/html")
             meta = '<meta name="fleet-token" content="%s">' % html.escape(token, quote=True)
             page = page.replace("<head>", "<head>" + meta, 1) if "<head>" in page else meta + page
             data = page.encode("utf-8")
@@ -543,8 +546,19 @@ def open_ui(browser=False):
     return 0
 
 
-def build_ui():
-    """bun install + bun run build in ui/, then the Tauri app. Unsigned, local."""
+BUILD_USAGE = """usage: fleet ui build [--client]
+  (no flag)  bun install + bun run build in ui/, then the Tauri app (unsigned, local)
+  --client   the web page only (bun install + bun run build), what the hub serves at /app/; for Linux and WSL
+"""
+
+
+def client_built():
+    """The hub has a page to serve at /app/ (ui/dist/index.html, or $FLEET_UI_DIST's)."""
+    return os.path.isfile(os.path.join(UI_DIST, "index.html"))
+
+
+def build_ui(client_only=False):
+    """bun install + bun run build in ui/, then the Tauri app unless client_only. Unsigned, local."""
     human_only("build the fleet UI")
     import shutil
     bun = shutil.which("bun")
@@ -552,21 +566,34 @@ def build_ui():
         raise ValueError("bun is not on PATH (https://bun.sh)")
     env = dict(os.environ)
     env.setdefault("CARGO_TARGET_DIR", os.path.join(os.path.expanduser("~"), ".cache", "fleet-ui", "target"))
-    for argv in ([bun, "install", "--frozen-lockfile"], [bun, "run", "build"], [bun, "run", "tauri", "build"]):
+    steps = [[bun, "install", "--frozen-lockfile"], [bun, "run", "build"]]
+    if not client_only:
+        steps.append([bun, "run", "tauri", "build"])
+    what = "fleet ui build --client" if client_only else "fleet ui build"
+    for argv in steps:
         rc = subprocess.call(argv, cwd=UI_DIR, env=env)
         if rc:
-            sys.stderr.write("FAIL fleet ui build: %s exited %d\n" % (" ".join(argv[1:]), rc))
+            sys.stderr.write("FAIL %s: %s exited %d\n" % (what, " ".join(argv[1:]), rc))
             return rc
-    print("OK fleet ui build: %s" % (app_path() or "built"))
+    if client_only:
+        print("OK %s: %s" % (what, os.path.join(UI_DIST, "index.html")))
+    else:
+        print("OK %s: %s" % (what, app_path() or "built"))
     return 0
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] in ("open", "--browser") or (argv[0] == "build" and len(argv) == 1):
+    if argv[:1] == ["build"] and len(argv) == 2 and argv[1] in ("-h", "--help"):
+        sys.stdout.write(BUILD_USAGE)
+        return 0
+    if argv[:1] == ["build"] and argv[1:] not in ([], ["--client"]):
+        sys.stderr.write(BUILD_USAGE)
+        return 2
+    if not argv or argv[0] in ("open", "--browser", "build"):
         try:
             if argv[:1] == ["build"]:
-                return build_ui()
+                return build_ui(client_only=argv[1:] == ["--client"])
             return open_ui(browser="--browser" in argv)
         except PermissionError as e:
             sys.stderr.write("FAIL %s\n" % e)
@@ -603,7 +630,7 @@ def main(argv=None):
             sys.stderr.write("fleet ui: the hub is not running (fleet ui serve)\n")
             return 3
         if a.json:
-            print(json.dumps({"url": url, "tabs": {t: tab_url(url, t) for t in TABS}}))
+            print(json.dumps({"url": url, "tabs": {t: tab_url(url, t) for t in TABS}, "client": client_built()}))
         else:
             print(tab_url(url, a.tab) if a.tab else url)
         return 0

@@ -16,6 +16,20 @@
 //   - the Desks menu: the legacy desk pages `fleet app urls --json` lists (Decisions, Learn, Lesson, Watch, Route) on
 //     Cmd/Ctrl+Alt+<key> (Cmd+Shift+3/4/5 are the macOS screenshot keys).
 // No tauri command (IPC handler): the hub page is remote and gets no IPC, and the loader page needs none.
+//
+// Windows (#922): the kit and its hub live in Linux under WSL, so every kit command runs through
+// `wsl.exe [-d DISTRO] --exec bash -lc 'exec fleet "$@"' fleet <verb> ...` (a login shell: bootstrap.sh puts
+// ~/.local/bin on the login PATH). The distro is $FLEET_WSL_DISTRO, else Ubuntu (what install/windows/bootstrap.ps1
+// installs) when `wsl.exe -l -q` lists it, else WSL's default one. Before it starts the hub the app probes once
+// (`wsl.exe -l -q`, then `command -v fleet` in that distro) and, with no Linux or no kit there, shows how to set
+// WSL up at once instead of waiting. A cold WSL 2 distro boots first, so the hub gets 60 s instead of 10. The hub
+// is started through a wsl.exe child that the app never kills: it stays up when the window closes (seen on WSL 1;
+// whether WSL 2 stops an idle distro under it is unchecked). Windows support is unproven until a real Windows 11 PC
+// with WSL 2 runs it (docs/ui/windows.md).
+//
+// Any OS: $FLEET_UI_HUB_URL (a hub URL with its ?t= token, e.g. a tunnel to a fleet on another machine) is used
+// as given, and the app starts no hub. When `fleet ui url --json` says the page is not built (`client: false`), the
+// app runs `fleet ui build --client` once before it opens the hub.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::Deserialize;
@@ -27,14 +41,230 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Manager, Url};
 use tauri_plugin_notification::NotificationExt;
 
+#[cfg_attr(windows, allow(dead_code))] // Windows runs the kit through wsl.exe
 const PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT_LOCAL: Duration = Duration::from_secs(10);
+// A cold WSL 2 distro has to boot before the hub can start.
+const WAIT_WSL: Duration = Duration::from_secs(60);
+// `fleet ui build --client` (bun install + vite build) on a first run.
+const BUILD_WAIT: Duration = Duration::from_secs(600);
 const STEP: Duration = Duration::from_millis(250);
 const POLL: Duration = Duration::from_secs(20);
 
 #[derive(Deserialize, Debug)]
 struct HubUrl {
     url: String,
+    /// `fleet ui url --json` says whether ui/dist holds the page; an older kit says nothing: assume it is built.
+    #[serde(default = "built")]
+    client: bool,
+}
+
+fn built() -> bool {
+    true
+}
+
+/// How the app reaches the hub.
+#[derive(Debug, PartialEq, Clone)]
+enum Start {
+    /// $FLEET_UI_HUB_URL: a hub somewhere else (a tunnel), used as given; the app starts nothing.
+    Address(String),
+    /// Windows: the kit and the hub are inside WSL.
+    Wsl,
+    /// macOS and Linux: the kit on this machine.
+    Local,
+}
+
+/// A given address wins on every OS; else Windows goes through WSL.
+fn start_plan(windows: bool, address: Option<&str>) -> Start {
+    match address.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(a) => Start::Address(a.to_string()),
+        None if windows => Start::Wsl,
+        None => Start::Local,
+    }
+}
+
+fn plan() -> &'static Start {
+    static PLAN: OnceLock<Start> = OnceLock::new();
+    PLAN.get_or_init(|| start_plan(cfg!(windows), std::env::var("FLEET_UI_HUB_URL").ok().as_deref()))
+}
+
+/// How long the app waits for a hub it started.
+fn hub_wait(windows: bool) -> Duration {
+    if windows {
+        WAIT_WSL
+    } else {
+        WAIT_LOCAL
+    }
+}
+
+/// The distro install/windows/bootstrap.ps1 installs by default (its -Distro).
+const STARTER_DISTRO: &str = "Ubuntu";
+const STARTER_CMD: &str =
+    "irm https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/install/windows/bootstrap.ps1 | iex";
+const LINUX_BOOTSTRAP_CMD: &str =
+    "curl -fsSL https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/bootstrap.sh | bash";
+
+/// `wsl.exe -l -q`: one distro name per line. Windows prints UTF-16LE (sometimes with a BOM), or UTF-8 when
+/// WSL_UTF8=1 is set; both are read.
+fn parse_wsl_list(raw: &[u8]) -> Vec<String> {
+    let utf16 = raw.len() >= 2 && raw.len().is_multiple_of(2) && (raw.starts_with(&[0xFF, 0xFE]) || raw[1] == 0);
+    let text = if utf16 {
+        let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    };
+    text.lines()
+        .map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}' || c == '\0'))
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// $FLEET_WSL_DISTRO as given; else Ubuntu (the starter's) when WSL lists it (any case, its listed name); else None,
+/// WSL's own default distro.
+fn pick_distro(env: Option<&str>, listed: &[String]) -> Option<String> {
+    if let Some(d) = env.map(str::trim).filter(|d| !d.is_empty()) {
+        return Some(d.to_string());
+    }
+    listed.iter().find(|d| d.eq_ignore_ascii_case(STARTER_DISTRO)).cloned()
+}
+
+/// What the WSL probe found.
+#[derive(Debug, PartialEq, Clone)]
+enum WslState {
+    /// wsl.exe did not run, failed (WSL not installed), or lists no distro.
+    NoLinux,
+    /// The distro answers but its login shell has no `fleet`. None: WSL's default distro.
+    NoFleet(Option<String>),
+    Ready,
+}
+
+/// listed: `wsl.exe -l -q` parsed, None when it could not run or failed. fleet_found: `command -v fleet` in the
+/// distro's login shell exited 0.
+#[allow(clippy::ptr_arg)]
+fn wsl_state(listed: Option<&Vec<String>>, distro: Option<&str>, fleet_found: bool) -> WslState {
+    match listed {
+        None => WslState::NoLinux,
+        Some(l) if l.is_empty() => WslState::NoLinux,
+        _ if !fleet_found => WslState::NoFleet(distro.map(String::from)),
+        _ => WslState::Ready,
+    }
+}
+
+/// The window's title and text for a WSL that is not ready, None when it is.
+fn wsl_setup_text(state: &WslState) -> Option<(&'static str, String)> {
+    match state {
+        WslState::Ready => None,
+        WslState::NoLinux => Some((
+            "Set up WSL to run the fleet.",
+            format!(
+                "Fleet UI on Windows runs the fleet in Linux under WSL, and no WSL Linux is set up here.\n\n\
+                 Open PowerShell (not as administrator) and run:\n\n    {}\n\n\
+                 It installs WSL and Ubuntu (Windows may ask for a restart; the script goes on after you sign in \
+                 again), then the fleet kit inside Ubuntu. Then open Fleet UI again.\n\n\
+                 By hand instead: wsl --install -d Ubuntu, restart, open Ubuntu and run:\n\n    {}",
+                STARTER_CMD, LINUX_BOOTSTRAP_CMD
+            ),
+        )),
+        WslState::NoFleet(d) => {
+            let which = match d {
+                Some(d) => format!("the WSL distribution {}", d),
+                None => "WSL's default distribution".to_string(),
+            };
+            Some((
+                "The fleet kit is not set up in WSL.",
+                format!(
+                    "Fleet UI looked for the fleet kit in {} and found no `fleet` on its login PATH.\n\n\
+                     Set it up from PowerShell with:\n\n    {}\n\n\
+                     or inside Linux with:\n\n    {}\n\n\
+                     If the kit lives in another distribution, set FLEET_WSL_DISTRO to its name (a Windows user \
+                     environment variable), then open Fleet UI again.",
+                    which, STARTER_CMD, LINUX_BOOTSTRAP_CMD
+                ),
+            ))
+        }
+    }
+}
+
+/// Windows: the wsl.exe arguments for one kit verb. The arguments ride as "$@", so nothing in them is read as shell.
+fn wsl_args(distro: Option<&str>, verb: &str, args: &[&str]) -> Vec<String> {
+    let mut v = distro_args(distro);
+    v.extend(["--exec", "bash", "-lc", "exec fleet \"$@\"", "fleet", verb].map(String::from));
+    v.extend(args.iter().map(|a| a.to_string()));
+    v
+}
+
+/// Windows: is `fleet` on the distro's login PATH.
+fn wsl_probe_args(distro: Option<&str>) -> Vec<String> {
+    let mut v = distro_args(distro);
+    v.extend(["--exec", "bash", "-lc", "command -v fleet"].map(String::from));
+    v
+}
+
+fn distro_args(distro: Option<&str>) -> Vec<String> {
+    match distro.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => vec!["-d".to_string(), d.to_string()],
+        None => Vec::new(),
+    }
+}
+
+/// Run a command with stdout and stderr piped, killed after `limit`. None when it can't start or runs out of time.
+fn run_bounded(mut cmd: Command, limit: Duration) -> Option<std::process::Output> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    child.wait_with_output().ok()
+}
+
+/// Windows: the distro the probe picked, for every later kit command (a new probe on Cmd/Ctrl+0 updates it).
+#[cfg(windows)]
+fn wsl_distro() -> &'static std::sync::Mutex<Option<String>> {
+    static D: OnceLock<std::sync::Mutex<Option<String>>> = OnceLock::new();
+    D.get_or_init(|| std::sync::Mutex::new(std::env::var("FLEET_WSL_DISTRO").ok().filter(|d| !d.trim().is_empty())))
+}
+
+#[cfg(windows)]
+fn wsl_exe(args: &[String]) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut c = Command::new("wsl.exe");
+    c.args(args).creation_flags(CREATE_NO_WINDOW);
+    c
+}
+
+/// Windows: list the distros, pick one, ask its login shell for `fleet`. Bounded: 20 s for the list, 60 s for the
+/// distro's (maybe cold) first answer.
+#[cfg(windows)]
+fn wsl_ready() -> Result<(), (&'static str, String)> {
+    let listed = run_bounded(wsl_exe(&["-l".into(), "-q".into()]), Duration::from_secs(20))
+        .filter(|o| o.status.success())
+        .map(|o| parse_wsl_list(&o.stdout));
+    let distro = pick_distro(std::env::var("FLEET_WSL_DISTRO").ok().as_deref(), listed.as_deref().unwrap_or(&[]));
+    let found = listed.as_ref().is_some_and(|l| !l.is_empty())
+        && run_bounded(wsl_exe(&wsl_probe_args(distro.as_deref())), WAIT_WSL).is_some_and(|o| o.status.success());
+    if let Ok(mut d) = wsl_distro().lock() {
+        *d = distro.clone();
+    }
+    match wsl_setup_text(&wsl_state(listed.as_ref(), distro.as_deref(), found)) {
+        Some(t) => Err(t),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(windows))]
+fn wsl_ready() -> Result<(), (&'static str, String)> {
+    Ok(())
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -104,32 +334,18 @@ fn home() -> Option<PathBuf> {
 /// Bounded: a login shell that hangs is killed after 5 s.
 fn login_shell_fleet() -> Option<PathBuf> {
     let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
-    let mut child = Command::new(shell)
-        .args(["-lc", "command -v fleet"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < LOGIN_WAIT => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let out = child.wait_with_output().ok()?;
+    let mut cmd = Command::new(shell);
+    cmd.args(["-lc", "command -v fleet"]);
+    let out = run_bounded(cmd, LOGIN_WAIT)?;
     let line = String::from_utf8_lossy(&out.stdout).lines().last()?.trim().to_string();
     Some(PathBuf::from(line)).filter(|p| p.is_absolute())
 }
 
 /// The kit root, looked up once per run (step 3 starts a shell).
 fn kit_root() -> Result<&'static Path, String> {
+    if cfg!(windows) {
+        return Ok(Path::new("")); // the kit is in WSL: `fleet` finds its own root there
+    }
     static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
     ROOT.get_or_init(|| {
         resolve_kit_root(
@@ -150,7 +366,25 @@ fn script(name: &str) -> PathBuf {
     }
 }
 
+/// What starts the hub, for error text.
+fn serve_label() -> String {
+    if cfg!(windows) {
+        "fleet ui serve, inside WSL".to_string()
+    } else {
+        format!("python3 {} serve", script("fleet_ui.py").display())
+    }
+}
+
+/// Windows: the same kit command, inside WSL.
+#[cfg(windows)]
+fn kit_cmd(name: &str, args: &[&str]) -> Result<Command, String> {
+    let distro = wsl_distro().lock().ok().and_then(|d| d.clone());
+    let verb = if name == "fleet_app.py" { "app" } else { "ui" };
+    Ok(wsl_exe(&wsl_args(distro.as_deref(), verb, args)))
+}
+
 /// Keep the caller environment so the kit command applies the same guard as the CLI.
+#[cfg(not(windows))]
 fn kit_cmd(name: &str, args: &[&str]) -> Result<Command, String> {
     let root = kit_root()?;
     let path = match std::env::var("PATH") {
@@ -172,7 +406,7 @@ fn fleet_app(args: &[&str]) -> Result<String, String> {
     let out = kit_cmd("fleet_app.py", args)?
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("can't run {}: {}", script("fleet_app.py").display(), e))?;
+        .map_err(|e| format!("can't run fleet app: {}", e))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -180,14 +414,13 @@ fn fleet_app(args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// The hub URL (with ?t=TOKEN) when the hub answers, else None.
-fn hub_url() -> Option<String> {
+/// The hub URL (with ?t=TOKEN) and whether its page is built, when the hub answers, else None.
+fn hub_url() -> Option<HubUrl> {
     let out = fleet_ui(&["url", "--json"]).ok()?.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let parsed: HubUrl = serde_json::from_slice(&out.stdout).ok()?;
-    Some(parsed.url)
+    serde_json::from_slice(&out.stdout).ok()
 }
 
 /// http://127.0.0.1:P/?t=TOKEN -> http://127.0.0.1:P/app/?t=TOKEN
@@ -205,20 +438,24 @@ fn app_url(hub: &str) -> Result<Url, String> {
 }
 
 /// Find the hub, start it when it is not answering, and wait for it.
-fn find_or_start() -> Result<String, String> {
+fn find_or_start() -> Result<HubUrl, String> {
     if let Some(u) = hub_url() {
         return Ok(u);
     }
+    let wait = hub_wait(cfg!(windows));
+    // On Windows this child is wsl.exe; the app never kills it, so the hub (and its distro) stays up after the
+    // window closes.
     let mut child = fleet_ui(&["serve"])?
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("can't run python3 {} serve: {}", script("fleet_ui.py").display(), e))?;
+        .map_err(|e| format!("can't run {}: {}", serve_label(), e))?;
     let started = Instant::now();
-    while started.elapsed() < WAIT {
+    while started.elapsed() < wait {
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("`fleet ui serve` exited early ({}); run it in a terminal to see why", status));
+            let at = if cfg!(windows) { "in Ubuntu (WSL)" } else { "in a terminal" };
+            return Err(format!("`fleet ui serve` exited early ({}); run it {} to see why", status, at));
         }
         if let Some(u) = hub_url() {
             // The hub keeps running after the window closes; reap it if it ever exits.
@@ -229,11 +466,33 @@ fn find_or_start() -> Result<String, String> {
         }
         std::thread::sleep(STEP);
     }
+    Err(format!("no answer from the hub after {} s ({})", wait.as_secs(), serve_label()))
+}
+
+/// The hub has no page to serve yet (a new Linux or WSL setup): `fleet ui build --client`, once, bounded.
+fn build_client() -> Result<(), String> {
+    let out = run_bounded(fleet_ui(&["build", "--client"])?, BUILD_WAIT)
+        .ok_or_else(|| format!("`fleet ui build --client` did not finish within {} s", BUILD_WAIT.as_secs()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let tail: Vec<&str> = err.lines().rev().take(6).collect();
+    let at = if cfg!(windows) { "in Ubuntu (WSL)" } else { "in a terminal" };
     Err(format!(
-        "no answer from the hub after {} s (python3 {} serve)",
-        WAIT.as_secs(),
-        script("fleet_ui.py").display()
+        "`fleet ui build --client` failed ({}); run it {} to see why.\n{}",
+        out.status,
+        at,
+        tail.into_iter().rev().collect::<Vec<_>>().join("\n")
     ))
+}
+
+/// The loader page's one status line ("Starting the fleet hub..." until then).
+fn show_status(app: &AppHandle, text: &str) {
+    if let Some(w) = app.get_webview_window("main") {
+        let t = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
+        let _ = w.eval(format!("window.fleetUiStatus && window.fleetUiStatus({})", t));
+    }
 }
 
 fn show_error(app: &AppHandle, title: &str, text: &str) {
@@ -254,18 +513,60 @@ fn navigate(app: &AppHandle, url: Url) -> Result<(), String> {
 /// starting the hub can take seconds.
 fn open_hub(app: AppHandle) {
     std::thread::spawn(move || {
+        if let Start::Address(a) = plan() {
+            if let Err(e) = app_url(a).and_then(|url| navigate(&app, url)) {
+                show_error(&app, "FLEET_UI_HUB_URL is not a hub URL.", &e);
+            }
+            return;
+        }
         if let Err(e) = kit_root() {
             eprintln!("fleet ui: {}", e);
             let text = format!("{} (or write the kit path into ~/.config/fleet/kit-root)", NO_KIT);
             show_error(&app, "Can't find the fleet kit.", &text);
             return;
         }
-        let res = find_or_start().and_then(|hub| app_url(&hub)).and_then(|url| navigate(&app, url));
-        if let Err(e) = res {
-            eprintln!("fleet ui: {}", e);
-            show_error(&app, "The fleet hub did not answer.", &e);
+        if *plan() == Start::Wsl {
+            show_status(&app, "Looking for the fleet in WSL...");
+            if let Err((title, text)) = wsl_ready() {
+                eprintln!("fleet ui: {}", title);
+                show_error(&app, title, &text);
+                return;
+            }
+            show_status(&app, "Starting the fleet hub...");
+        }
+        let res = find_or_start().and_then(|hub| {
+            if !hub.client {
+                show_status(&app, "Building the fleet page (first run, can take a few minutes)...");
+                build_client()?;
+            }
+            app_url(&hub.url)
+        });
+        match res.and_then(|url| navigate(&app, url)) {
+            Ok(()) => after_hub(&app),
+            Err(e) => {
+                eprintln!("fleet ui: {}", e);
+                show_error(&app, "The fleet hub did not answer.", &e);
+            }
         }
     });
+}
+
+/// Windows: the Desks menu and the notify loop wait for the hub, so a missing or cold WSL never holds up the
+/// window (each is a wsl.exe call). Once per run.
+fn after_hub(app: &AppHandle) {
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !cfg!(windows) || ONCE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if let Some(desks) = app.menu().and_then(|m| m.get("desks")).and_then(|k| k.as_submenu().cloned()) {
+        for d in desk_list(false).unwrap_or_default() {
+            let accel = format!("CmdOrCtrl+Alt+{}", d.key);
+            if let Ok(item) = MenuItem::with_id(app, format!("desk:{}", d.name), &d.title, true, Some(accel.as_str())) {
+                let _ = desks.append(&item);
+            }
+        }
+    }
+    notify_loop(app.clone());
 }
 
 fn desk_list(start: bool) -> Result<Vec<Desk>, String> {
@@ -361,7 +662,9 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     view.append(&MenuItem::with_id(app, "reload", "Reload", true, Some("CmdOrCtrl+R"))?)?;
     // The Desks menu is the desk list fleet_app.py prints, so a new desk there shows up here with no Rust change.
     let desks = Submenu::with_id(app, "desks", "Desks", true)?;
-    for d in desk_list(false).unwrap_or_default() {
+    // Windows fills it in after_hub: listing desks is a wsl.exe call.
+    let listed = if cfg!(windows) { Vec::new() } else { desk_list(false).unwrap_or_default() };
+    for d in listed {
         let accel = format!("CmdOrCtrl+Alt+{}", d.key);
         desks.append(&MenuItem::with_id(app, format!("desk:{}", d.name), &d.title, true, Some(accel.as_str()))?)?;
     }
@@ -398,7 +701,9 @@ fn main() {
             app.set_menu(menu(&h)?)?;
             app.on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()));
             open_hub(h.clone());
-            notify_loop(h);
+            if !cfg!(windows) {
+                notify_loop(h); // Windows: after_hub starts it
+            }
             Ok(())
         })
         .run(tauri::generate_context!())
