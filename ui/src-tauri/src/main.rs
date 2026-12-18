@@ -407,7 +407,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{app_url, resolve_kit_root, tab_key_js, Desk, Note, NO_KIT};
+    use super::{
+        app_url, hub_wait, parse_wsl_list, pick_distro, resolve_kit_root, start_plan, tab_key_js, wsl_args,
+        wsl_probe_args, wsl_setup_text, wsl_state, Desk, HubUrl, Note, Start, WslState, NO_KIT, STARTER_DISTRO,
+    };
     use std::cell::Cell;
     use std::path::{Path, PathBuf};
 
@@ -528,6 +531,122 @@ mod tests {
             "document.dispatchEvent(new KeyboardEvent(\"keydown\", {key: \"9\", code: \"Digit9\", metaKey: false, \
              ctrlKey: true, shiftKey: false, altKey: false, bubbles: true, cancelable: true}))"
         );
+    }
+
+    // ---- Windows: the fleet lives in WSL (#922). Pure functions, so these run on any OS.
+
+    #[test]
+    fn windows_with_no_address_goes_through_wsl() {
+        assert_eq!(start_plan(true, None), Start::Wsl);
+        assert_eq!(start_plan(true, Some("  ")), Start::Wsl);
+        assert_eq!(start_plan(false, None), Start::Local);
+        assert_eq!(start_plan(false, Some("")), Start::Local);
+    }
+
+    #[test]
+    fn a_given_address_wins_on_every_os() {
+        let a = "http://127.0.0.1:7399/?t=abc";
+        assert_eq!(start_plan(true, Some(a)), Start::Address(a.to_string()));
+        assert_eq!(start_plan(false, Some(&format!(" {} ", a))), Start::Address(a.to_string()));
+    }
+
+    #[test]
+    fn windows_waits_longer_for_a_cold_distro() {
+        assert_eq!(hub_wait(true).as_secs(), 60);
+        assert_eq!(hub_wait(false).as_secs(), 10);
+    }
+
+    #[test]
+    fn wsl_args_shape() {
+        let tail = ["--exec", "bash", "-lc", "exec fleet \"$@\"", "fleet", "ui", "url", "--json"];
+        assert_eq!(wsl_args(None, "ui", &["url", "--json"]), tail);
+        assert_eq!(wsl_args(Some(" "), "ui", &["url", "--json"]), tail);
+        let named = wsl_args(Some("Ubuntu"), "ui", &["url", "--json"]);
+        assert_eq!(named[..2], ["-d", "Ubuntu"]);
+        assert_eq!(named[2..], tail);
+        // an argument with shell characters rides as "$@", never as shell text
+        let odd = wsl_args(None, "app", &["notify", "$(touch x); `y`"]);
+        assert_eq!(odd.last().unwrap(), "$(touch x); `y`");
+        assert_eq!(odd[3], "exec fleet \"$@\"");
+    }
+
+    #[test]
+    fn wsl_probe_asks_the_login_shell_for_fleet() {
+        assert_eq!(wsl_probe_args(None), ["--exec", "bash", "-lc", "command -v fleet"]);
+        assert_eq!(wsl_probe_args(Some("Ubuntu")), ["-d", "Ubuntu", "--exec", "bash", "-lc", "command -v fleet"]);
+    }
+
+    /// `wsl.exe -l -q` as Windows prints it: UTF-16LE with CRLF, sometimes a BOM; UTF-8 when WSL_UTF8=1.
+    fn utf16le(s: &str, bom: bool) -> Vec<u8> {
+        let mut v: Vec<u8> = if bom { vec![0xFF, 0xFE] } else { vec![] };
+        for u in s.encode_utf16() {
+            v.extend(u.to_le_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn parses_wsl_list_in_utf16_and_utf8() {
+        let want = vec!["Ubuntu".to_string(), "docker-desktop".to_string()];
+        let text = "Ubuntu\r\ndocker-desktop\r\n\r\n";
+        assert_eq!(parse_wsl_list(&utf16le(text, false)), want);
+        assert_eq!(parse_wsl_list(&utf16le(text, true)), want);
+        assert_eq!(parse_wsl_list(text.as_bytes()), want);
+        assert_eq!(parse_wsl_list(b""), Vec::<String>::new());
+        assert_eq!(parse_wsl_list(&utf16le("\r\n", false)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn distro_env_then_the_starters_ubuntu_then_wsl_default() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(STARTER_DISTRO, "Ubuntu");
+        assert_eq!(pick_distro(Some("Debian"), &l(&["Ubuntu", "Debian"])), Some("Debian".into()));
+        assert_eq!(pick_distro(Some(" Debian "), &l(&[])), Some("Debian".into()));
+        // WSL's default may be docker-desktop or another distro: the starter installs Ubuntu, so prefer it
+        assert_eq!(pick_distro(None, &l(&["docker-desktop", "Ubuntu"])), Some("Ubuntu".into()));
+        assert_eq!(pick_distro(Some(""), &l(&["docker-desktop", "ubuntu"])), Some("ubuntu".into()));
+        // no Ubuntu: WSL's own default distro (no -d)
+        assert_eq!(pick_distro(None, &l(&["Debian"])), None);
+        assert_eq!(pick_distro(None, &l(&["Ubuntu-24.04"])), None);
+    }
+
+    #[test]
+    fn wsl_state_from_the_probes() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(wsl_state(None, None, false), WslState::NoLinux);
+        assert_eq!(wsl_state(Some(&l(&[])), None, false), WslState::NoLinux);
+        assert_eq!(wsl_state(Some(&l(&["Ubuntu"])), Some("Ubuntu"), false), WslState::NoFleet(Some("Ubuntu".into())));
+        assert_eq!(wsl_state(Some(&l(&["Debian"])), None, false), WslState::NoFleet(None));
+        assert_eq!(wsl_state(Some(&l(&["Ubuntu"])), Some("Ubuntu"), true), WslState::Ready);
+    }
+
+    #[test]
+    fn no_fleet_says_how_to_set_up_wsl() {
+        assert!(wsl_setup_text(&WslState::Ready).is_none());
+        let (title, text) = wsl_setup_text(&WslState::NoLinux).unwrap();
+        assert!(title.contains("WSL"), "{}", title);
+        assert!(text.contains("install/windows/bootstrap.ps1"), "{}", text);
+        assert!(text.contains("PowerShell"), "{}", text);
+        assert!(text.contains("wsl --install -d Ubuntu"), "{}", text);
+        assert!(!text.contains("python3"), "no Mac wording on Windows: {}", text);
+        let (_, text) = wsl_setup_text(&WslState::NoFleet(Some("Ubuntu".into()))).unwrap();
+        assert!(text.contains("Ubuntu"), "{}", text);
+        assert!(text.contains("bootstrap.sh"), "{}", text);
+        assert!(text.contains("FLEET_WSL_DISTRO"), "{}", text);
+        let (_, text) = wsl_setup_text(&WslState::NoFleet(None)).unwrap();
+        assert!(text.contains("WSL's default distribution"), "{}", text);
+        for s in [WslState::NoLinux, WslState::NoFleet(None)] {
+            let (t, x) = wsl_setup_text(&s).unwrap();
+            assert!(!t.contains('\u{2014}') && !x.contains('\u{2014}'));
+        }
+    }
+
+    #[test]
+    fn hub_url_json_client_field_defaults_to_built() {
+        let h: HubUrl = serde_json::from_str(r#"{"url":"http://127.0.0.1:7343/?t=a","tabs":{}}"#).unwrap();
+        assert!(h.client, "an older kit without the field: assume the page is built");
+        let h: HubUrl = serde_json::from_str(r#"{"url":"http://127.0.0.1:7343/?t=a","client":false}"#).unwrap();
+        assert!(!h.client);
     }
 
     #[test]
