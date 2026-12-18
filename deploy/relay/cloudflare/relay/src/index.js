@@ -70,11 +70,13 @@ function fail(status, message) {
   return json(status, { ok: false, error: message });
 }
 
-// Cloudflare's storage limit errors ("Exceeded allowed rows read in Durable Objects free tier.", rows written,
-// stored bytes): a fixed text with no secret in it, so the client may see it.
+// Cloudflare's storage limit errors: the free tier's daily rows read and rows written ("Exceeded allowed rows read in
+// Durable Objects free tier."), and full storage ("database or disk is full: SQLITE_FULL"). A fixed text with no
+// secret in it, so the client may see it.
 function isQuotaError(e) {
   const m = e && typeof e.message === "string" ? e.message : "";
-  return /^Exceeded allowed [\w ]{1,40} in Durable Objects/.test(m) || /Durable Objects free tier/.test(m);
+  return /^Exceeded allowed [\w ]{1,40} in Durable Objects/.test(m) || /Durable Objects free tier/.test(m) ||
+    /SQLITE_FULL/.test(m);
 }
 
 // Seconds until the next 00:00 UTC, when Cloudflare resets the free tier's daily limits.
@@ -84,18 +86,19 @@ function secondsToUtcMidnight(now = Date.now()) {
   return Math.max(1, Math.ceil((next - now) / 1000));
 }
 
+// Only the daily rows limits reset at 00:00 UTC; full storage stays full until rows go, so it gets no Retry-After.
 function quotaFail(e) {
   const why = String(e.message).replace(/[^\x20-\x7e]/g, "").slice(0, 160).replace(/[.\s]+$/, "");
+  const daily = /rows (read|written)/i.test(why);
+  const headers = { "content-type": "application/json" };
+  if (daily) headers["retry-after"] = String(secondsToUtcMidnight());
   return new Response(
     JSON.stringify({
       ok: false,
-      error: `relay storage quota exceeded: ${why}; free-tier limits reset at 00:00 UTC`,
+      error: `relay storage quota exceeded: ${why}${daily ? "; free-tier limits reset at 00:00 UTC" : ""}`,
       quota: true,
     }),
-    {
-      status: 503,
-      headers: { "content-type": "application/json", "retry-after": String(secondsToUtcMidnight()) },
-    },
+    { status: 503, headers },
   );
 }
 

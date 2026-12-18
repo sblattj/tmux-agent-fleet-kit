@@ -18,9 +18,10 @@ class FakeSql {
     this.db = new Database(":memory:");
     this.scanned = 0;
     this.failAt = null; // a predicate on the statement text; a match throws the quota error
+    this.quotaText = QUOTA;
   }
   exec(query, ...params) {
-    if (this.failAt && this.failAt(query)) throw new Error(QUOTA);
+    if (this.failAt && this.failAt(query)) throw new Error(this.quotaText);
     const q = query.trim();
     if (/;\s*\S/.test(q)) {
       // a multi-statement script (the schema): no parameters, no rows
@@ -142,6 +143,10 @@ const cases = {
     await step("dup", () => w.call("POST", "/v1/send", tok.alpha, wire(hex32(N + 1), "alpha", "bravo")));
     await step("recv", () => w.call("GET", "/v1/recv?after=&wait=0", tok.bravo));
     await step("ack", () => w.call("POST", "/v1/ack", tok.bravo, { cursor: String(N + 2).padStart(20, "0") }));
+    // Control: a statement no index serves must count a whole table, or the counter checks nothing.
+    sql.scanned = 0;
+    sql.exec("SELECT COUNT(*) AS n FROM messages WHERE body LIKE ?", "%never%");
+    out.control = sql.scanned;
     return out;
   },
 
@@ -188,6 +193,17 @@ const cases = {
       }
     }
     return res;
+  },
+
+  // Storage full (no daily reset): still the clear 503, without the reset hint or Retry-After.
+  async quotaFull() {
+    const sql = new FakeSql();
+    const w = world(sql);
+    const tok = await admitted(sql, w, ["alpha", "bravo"]);
+    sql.quotaText = "database or disk is full: SQLITE_FULL";
+    sql.failAt = (q) => /INSERT/.test(q);
+    const r = await w.call("POST", "/v1/send", tok.alpha, wire(hex32(1), "alpha", "bravo"));
+    return { send: Object.assign(await outcome(r), { retryAfter: r.headers.get("retry-after") }) };
   },
 
   // Storage over quota inside a handler, after the object was built.

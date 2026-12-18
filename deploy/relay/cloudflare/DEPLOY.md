@@ -7,9 +7,12 @@ stores sealed envelopes: it can't read or forge a message, it only sees which fl
 
 The Free plan caps the rows Durable Object storage reads and writes each day (December 2026: 5 million read, 100,000
 written; the counts reset at 00:00 UTC). The relay keeps each request to a bounded number of rows: expired rows are
-found through `accepted_at` indexes and pruned at most once a minute (#919). Over a cap, every route, health included,
-answers `503 {"ok":false,"error":"relay storage quota exceeded: ...","quota":true}` with `Retry-After` until the
-reset, and each fleet's agent shows `stalled (N: relay HTTP 503: relay storage quota exceeded: ...)`. A relay deployed
+found through `accepted_at` indexes and pruned at most once a minute (#919). Cloudflare enforces a cap with some lag (one
+day in #919 read over 5 times the cap before requests failed), then fails storage calls until the reset. While it does,
+every route, health included, answers `503 {"ok":false,"error":"relay storage quota exceeded: ...","quota":true}` with
+`Retry-After` (seconds to 00:00 UTC), and each fleet's agent shows
+`stalled (N: relay HTTP 503: relay storage quota exceeded: ...)`. Full storage (5 GB in total on Free, not daily) is the
+same 503 without the reset hint or `Retry-After`. A relay deployed
 before #919 answers Cloudflare's bare 500 (`error code: 1101`) instead; `npx wrangler tail` shows the quota text. To
 see the day's counts: the dashboard's Durable Objects metrics for `fleet-relay`.
 

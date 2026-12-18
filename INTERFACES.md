@@ -4186,7 +4186,8 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   `GET /v1/health` -> `{"ok":true}`; `POST /v1/send <wire body>` -> `{"ok":true,"id"}` (+ `"dup":true` for an id seen
   within the TTL), 400 malformed, 401 bad token, 403 `from` is not the token's fleet, 404 unknown recipient, 413 body
   over 64 KiB; any route: 503 `{"ok":false,"error":"relay storage quota exceeded: ...","quota":true}` with
-  `Retry-After` when the Cloudflare relay's storage is over a daily quota (#919); `GET /v1/recv?after=C&wait=S` -> `{"messages":[body + "cursor"],"cursor"}`, the token's fleet's
+  `Retry-After` (seconds to 00:00 UTC) when the Cloudflare relay is over a daily rows quota, the same without the reset
+  hint or `Retry-After` when its storage is full (#919); `GET /v1/recv?after=C&wait=S` -> `{"messages":[body + "cursor"],"cursor"}`, the token's fleet's
   unacked messages past C, oldest first, at most 100, held open up to S (capped at 25) seconds when none;
   `POST /v1/ack {"cursor":C}` drops this fleet's messages up to C; `GET /v1/roster` (fleet token) ->
   `{"fleets":[{"name","pub","admitted_at"}],"aliases":[{"name","alias_of","until"}]}`; admin: `POST /v1/admin/fleets`

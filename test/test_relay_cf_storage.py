@@ -54,6 +54,7 @@ class WorkerStorage(BoundedCase):
     def test_send_recv_ack_never_scan_a_whole_table(self):
         # 3000 live rows in seen and in messages: a full scan of either counts 3000.
         out = harness("rows")
+        self.assertGreaterEqual(out["control"], out["tableRows"], "control: an unindexed query must count a table")
         for step in ("send", "send2", "dup", "recv", "ack"):
             self.assertEqual(out[step]["status"], 200, step)
             self.assertLess(out[step]["scanned"], 50, "%s scanned %d rows in full (tables hold %d)"
@@ -83,6 +84,13 @@ class WorkerStorage(BoundedCase):
 
     def test_quota_inside_a_handler_is_a_clear_503(self):
         self.assert_quota_answer(harness("quotaHandler")["recv"], "recv")
+
+    def test_full_storage_is_a_clear_503_without_a_reset_hint(self):
+        r = harness("quotaFull")["send"]
+        self.assertEqual(r["status"], 503)
+        self.assertIs(r["body"].get("quota"), True)
+        self.assertEqual(r["body"]["error"], "relay storage quota exceeded: database or disk is full: SQLITE_FULL")
+        self.assertIsNone(r["retryAfter"], "full storage does not reset at midnight")
 
     def test_other_errors_stay_an_opaque_500(self):
         r = harness("otherError")["recv"]
