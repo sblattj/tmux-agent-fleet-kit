@@ -25,7 +25,8 @@ registry shows that exact version was built from the pinned public repository:
        own install command runs from the checkout ($FLEET_TOOLS_HOME/<tool>/<tag>): the agent-chandlery skills
        into ~/.claude/skills. No package manager runs.
 Platforms: FLEET_BOOTSTRAP_OS (as bootstrap.sh reads it) or this machine; the same entry point runs inside WSL 2
-(Ubuntu). A pin's `platforms` list skips it elsewhere with a message (whosaid: macOS only, MLX has no Linux build);
+(Ubuntu). A pin's `platforms` list skips it elsewhere, with a message only when no other pin of that tool fits
+(whosaid.json is macOS only, as 1.75.3 needs MLX; whosaid-linux.json pins the Linux release);
 --whosaid-full is usage error 2 on Linux; the Linux browser is a Windows app that cdp-toolkit's WSL mode starts, so
 only CDP_BROWSER_APP=<choice> (edge, chrome, vivaldi, helium, arc) is written there.
 Then each tool is checked by running it (--version, or an MCP initialize for the password injector), cdp-toolkit's
@@ -897,12 +898,17 @@ def main(argv):
         yes = True
     print("tools%s:" % (" (dry run)" if dry else ""), flush=True)
     failed = 0
+    # A tool can have one pin per platform (whosaid.json for macOS, whosaid-linux.json for Linux): the skip line is
+    # only for a tool with no pin that fits this platform.
+    fits = {p["tool"] for p in pins if not p.get("platforms") or OS in p["platforms"]}
     for pin in pins:
         tool = pin["tool"]
         if (only and tool not in only) or (skip and tool in skip):
             continue
         plats = pin.get("platforms")
         if plats and OS not in plats:
+            if tool in fits:
+                continue
             out("skip: %s is not available on %s yet (it is built for %s)" % (tool, "Linux" if OS == "linux" else OS,
                                                                             ", ".join("macOS" if p == "darwin" else p for p in plats)))
             continue

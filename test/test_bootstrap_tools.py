@@ -232,10 +232,9 @@ class Box:
             pin["health"] = {"version": [bins[0], "--version"]}
         self.write_json(os.path.join(self.deps, tool + ".json"), pin)
 
-    def pypi_package(self):
-        ver = "1.75.3"
+    def pypi_package(self, ver="1.75.3", name="whosaid", platforms=None):
         urls, files = [], {}
-        for fn in WHOSAID_FILES:
+        for fn in ["whosaid-%s-py3-none-any.whl" % ver, "whosaid-%s.tar.gz" % ver]:
             sha = hashlib.sha256(fn.encode()).hexdigest()
             files[fn] = sha
             urls.append({"filename": fn, "digests": {"sha256": sha}, "upload_time_iso_8601": "2026-12-17T02:48:30Z"})
@@ -247,11 +246,13 @@ class Box:
         os.makedirs(d, exist_ok=True)
         self.write_json(os.path.join(d, "json"), {"info": {"version": ver, "project_urls": {
             "Repository": "https://github.com/%s/whosaid" % OWNER}}, "urls": urls})
-        self.write_json(os.path.join(self.deps, "whosaid.json"), {
-            "tool": "whosaid", "channel": "pypi", "package": "whosaid", "version": ver,
-            "repository": "%s/whosaid" % OWNER, "files": files, "bins": ["whosaid", "whosaid-mcp"],
-            "min_age_days": 7, "health": {"version": ["whosaid", "--version"]},
-            "mcp": {"name": "whosaid", "command": "whosaid-mcp"}})
+        pin = {"tool": "whosaid", "channel": "pypi", "package": "whosaid", "version": ver,
+               "repository": "%s/whosaid" % OWNER, "files": files, "bins": ["whosaid", "whosaid-mcp"],
+               "min_age_days": 7, "health": {"version": ["whosaid", "--version"]},
+               "mcp": {"name": "whosaid", "command": "whosaid-mcp"}}
+        if platforms:
+            pin["platforms"] = platforms
+        self.write_json(os.path.join(self.deps, name + ".json"), pin)
 
     def edit(self, path, fn):
         with open(path) as f:
@@ -575,10 +576,13 @@ class Tools(unittest.TestCase):
     def test_shipped_pins_are_well_formed(self):
         d = os.path.join(ROOT, "deps", "tools")
         names = sorted(f[:-5] for f in os.listdir(d) if f.endswith(".json"))
-        self.assertEqual(names, ["ach", "agentic-password-injector", "macsub", "whosaid"])
+        self.assertEqual(names, ["ach", "agentic-password-injector", "macsub", "whosaid", "whosaid-linux"])
         for n in names:
             pin = json.load(open(os.path.join(d, n + ".json")))
-            self.assertEqual(pin["tool"], n)
+            # a per-platform pin is <tool>-<platform>.json and names only that platform
+            self.assertIn(n, (pin["tool"],) + tuple("%s-%s" % (pin["tool"], p) for p in pin.get("platforms", [])))
+            if n != pin["tool"]:
+                self.assertEqual(pin["platforms"], [n[len(pin["tool"]) + 1:]])
             self.assertTrue(pin["repository"].startswith(OWNER + "/"))
             self.assertIn(pin["channel"], ("npm", "pypi", "git"))
             if pin["channel"] == "npm":
@@ -590,8 +594,12 @@ class Tools(unittest.TestCase):
                 self.assertRegex(pin["commit"], r"^[0-9a-f]{40}$")
             for plat in pin.get("platforms", []):
                 self.assertIn(plat, ("darwin", "linux"))
-        # whosaid 1.75.3 needs MLX, which has no Linux wheels (Q1267): Mac only until a Linux release is pinned
+        # whosaid 1.75.3 needs MLX, which has no Linux wheels (Q1267): the Mac keeps it; Linux has its own pin
+        # (1.75.7 marks MLX darwin-only) and no full pin (whosaid's own bootstrap.sh is macOS only)
         self.assertEqual(json.load(open(os.path.join(d, "whosaid.json"))).get("platforms"), ["darwin"])
+        lin = json.load(open(os.path.join(d, "whosaid-linux.json")))
+        self.assertEqual((lin["tool"], lin["package"], lin["platforms"]), ("whosaid", "whosaid", ["linux"]))
+        self.assertNotIn("full", lin)
         full = json.load(open(os.path.join(d, "whosaid.json")))["full"]
         self.assertEqual(full["repository"], OWNER + "/whosaid")
         self.assertEqual(full["tag"], "v" + json.load(open(os.path.join(d, "whosaid.json")))["version"])
@@ -678,6 +686,33 @@ class Linux(unittest.TestCase):
         e = {"FLEET_BOOTSTRAP_OS": "Linux"}
         e.update(env or {})
         return self.b.run(*args, env=e)
+
+    def test_a_linux_pin_installs_whosaid_there_and_not_on_the_mac(self):
+        self.b.pypi_package("1.75.7", "whosaid-linux", ["linux"])
+        rc, out, err = self.run_linux("--yes", "--no-mcp")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("ok: whosaid 1.75.7", out)
+        self.assertNotIn("skip: whosaid", out)
+        self.assertIn("whosaid==1.75.7", self.b.calls())
+        self.assertNotIn("whosaid==1.75.3", self.b.calls())
+        rc, out, err = self.run_linux("--yes", "--no-mcp")
+        self.assertIn("ok: whosaid 1.75.7", out)
+        self.assertEqual(self.b.calls().count("uv tool install"), 1)
+
+    def test_the_mac_keeps_its_own_whosaid_pin(self):
+        self.b.pypi_package("1.75.7", "whosaid-linux", ["linux"])
+        rc, out, err = self.b.run("--yes", "--no-mcp")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("ok: whosaid 1.75.3", out)
+        self.assertNotIn("skip:", out)
+        self.assertNotIn("whosaid==1.75.7", self.b.calls())
+
+    def test_only_whosaid_on_linux_takes_the_linux_pin(self):
+        self.b.pypi_package("1.75.7", "whosaid-linux", ["linux"])
+        rc, out, err = self.run_linux("--yes", "--no-mcp", "--only", "whosaid")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("ok: whosaid 1.75.7", out)
+        self.assertNotIn("macsub", out)
 
     def test_whosaid_is_skipped_and_the_rest_install(self):
         rc, out, err = self.run_linux("--yes", "--no-mcp")
