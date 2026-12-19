@@ -16,6 +16,9 @@ It also writes DIR/ci_test_times.tsv and DIR/ci_test_times_linux.tsv, one `<test
 "tests" maps (part.json, python 3.12+), merged the same way; a system whose records have no "tests" gets no such file.
 run_all.py deals the tests of a slow python file to shards by those times. CI keeps the directory as the artifact ci-times, so
 a refresh is: download it and commit the files into test/.
+A FLAKY file (failed, then passed on run_all --retry-failed's one retry, #941) counts as passed and is listed as a
+"check_parts: FLAKY" line, but a system with more than run_all.RETRY_MAX files that failed on their first run (FLAKY
+plus not passed) across its parts fails: each part caps its own retries, so this caps the whole suite's.
 Discovered files with no row in a system's committed times file are listed per system (a note, not a problem):
 --part counts each as run_all.PART_DEFAULT_SECS, so a slow new file can make one part run long until they are refreshed.
 """
@@ -97,9 +100,18 @@ def problems(records, expect, files, commit, result="success", sets=None):
                 out.append(f"{system}: {f} ran {ran[f]} times, not once")
         for r in mine:
             for x in r["results"]:
-                if x["status"] != "PASS":
+                if x["status"] not in ("PASS", "FLAKY"):
                     out.append(f"{system}: {x['file']} is {x['status']} (part {r['part']})")
+        first = sorted({x["file"] for r in mine for x in r["results"] if x["status"] != "PASS"})
+        if len(first) > run_all.RETRY_MAX:
+            out.append(f"{system}: {len(first)} files failed on their first run across the parts, more than "
+                       f"{run_all.RETRY_MAX}: a real break, not flakiness ({', '.join(first)})")
     return out
+
+
+def flaky(records):
+    """-> sorted (system, file, part) of every FLAKY result: failed, then passed on its one retry (#941)."""
+    return sorted((r["system"], x["file"], r["part"]) for r in records for x in r["results"] if x["status"] == "FLAKY")
 
 
 def expect_arg(text):
@@ -179,6 +191,8 @@ def main():
     bad += problems(records, expect, files, run_all.commit_id(), a.result, sets)
     for p in bad:
         print(f"check_parts: {p}")
+    for system, f, part in flaky(records):
+        print(f"check_parts: FLAKY {system}: {f} (part {part}) failed, then passed alone on its retry")
     for system, n in sorted(expect.items()):
         mine = sets.get(system, files)
         ran = [x for r in records if r["system"] == system for x in r["results"]]

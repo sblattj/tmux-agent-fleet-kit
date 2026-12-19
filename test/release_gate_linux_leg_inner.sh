@@ -8,7 +8,8 @@
 # the tools the way CI's "Check tools" step does, then runs the suite like the Linux CI job: PARTS parts of
 # `run_all.py -j JOBS --part I/PARTS` (the committed Linux ci_times split), CONCURRENCY parts at a time, and decides the
 # verdict with `check_parts.py --expect Linux=PARTS`, CI's "suite complete" check. With TEST names it runs only those
-# (`run_all.py -j JOBS TEST ...`, verdict = its exit code). TIMEOUT bounds the suite in seconds. It packs out/ into
+# (`run_all.py -j JOBS TEST ...`, verdict = its exit code). Every run_all runs with --retry-failed (#941): a file that
+# passes its one retry is FLAKY and listed in that run's flaky.txt, which the leg names on the Mac. TIMEOUT bounds the suite in seconds. It packs out/ into
 # out.tgz and prints "OUT_SHA <sha256> <bytes>" last; out/rc holds the verdict's exit code.
 set -uo pipefail
 RUNREL=${1:?run dir}; SHA=${2:?sha}; PARTS=${3:?parts}; JOBS=${4:?jobs}; CONC=${5:?concurrency}; TIMEOUT=${6:?timeout}
@@ -57,7 +58,7 @@ cd kit || finish 1
 start=$(date +%s)
 if [ "$#" -gt 0 ]; then
   echo "inner: subset of $# test file(s) at -j $JOBS: $*"
-  timeout --kill-after=30 "$TIMEOUT" python3 test/run_all.py -j "$JOBS" -o "$OUT/subset" "$@" > "$OUT/subset.console" 2>&1
+  timeout --kill-after=30 "$TIMEOUT" python3 test/run_all.py -j "$JOBS" --retry-failed -o "$OUT/subset" "$@" > "$OUT/subset.console" 2>&1
   rc=$?
   tail -n 5 "$OUT/subset.console"
 else
@@ -66,7 +67,7 @@ else
   run_part() {
     local i=$1 left=$((deadline - $(date +%s)))
     [ "$left" -gt 0 ] || { echo "part $i/$PARTS: no time left" > "$OUT/part-$i.console"; return 1; }
-    timeout --kill-after=30 "$left" python3 test/run_all.py -j "$JOBS" --part "$i/$PARTS" -o "$OUT/part-$i" > "$OUT/part-$i.console" 2>&1
+    timeout --kill-after=30 "$left" python3 test/run_all.py -j "$JOBS" --retry-failed --part "$i/$PARTS" -o "$OUT/part-$i" > "$OUT/part-$i.console" 2>&1
     echo "inner: part $i/$PARTS exit $? at $(( $(date +%s) - start ))s"
   }
   running=0

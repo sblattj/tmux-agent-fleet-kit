@@ -27,10 +27,16 @@ run   gates one exact commit (default HEAD) of the kit checkout DIR (default: th
       TERM, INT or HUP, gets TERM to its process group; a group still running 30 s later gets KILL.
       A linux leg that could not stop its run inside the machine says "STILL BUSY: machine ..."; the gate prints that
       and keeps it in the leg's reason (#874).
+      Both legs run their test files with run_all --retry-failed (issue #941): up to 5 failed files get one retry
+      each, alone; a file that passes it is FLAKY and the leg names it on a line `FLAKY <file>` (the linux leg:
+      `leg: FLAKY <file>`) before its last line. A file that fails twice, or more than 5 failures, still FAILs the leg.
       Prints one line per leg as it ends:   GATE-LEG <leg> PASS|FAIL <sha> <secs>s <log>
-      then the record's overall line:       GATE PASS|FAIL <sha> <record path>
+      after a line per leg with flaky files: GATE-FLAKY <leg> <sha> <file> ...
+      then the record's overall line:       GATE PASS|FAIL <sha> <record path> [(FLAKY: <leg> <file> ...; ...)]
       Records $FLEET_STATE/release-gate/<sha>.json (written atomically):
-        {sha, legs: {mac|linux: {verdict, secs, log, started, ended, rc, reason}}, overall, updated}
+        {sha, legs: {mac|linux: {verdict, secs, log, started, ended, rc, reason, flaky}}, overall, updated}
+      and appends one row per flaky file to $FLEET_STATE/release-gate/flaky.jsonl ({at, sha, leg, file}), so a file
+      that keeps coming back flaky shows up there.
       A run of some legs keeps the other legs' earlier results for the same SHA, so a failed leg can be run again
       alone. overall is PASS only when both mac and linux are PASS. Exit 0 when every leg it ran passed, else 1.
 status prints the record of SHA (a full SHA, or any name the repo resolves) and its legs; exit 0 only on overall
@@ -234,6 +240,35 @@ def still_busy(path):
     return hits[-1][len("leg: "):] if hits else ""
 
 
+FLAKY_LINE = re.compile(r"^(?:leg: )?FLAKY (test_[^\s/]+\.(?:sh|py))$")
+
+
+def flaky_files(path):
+    """issue #941: the files a leg named FLAKY (failed, then passed on run_all's one retry), sorted, no repeats."""
+    try:
+        with open(path, errors="replace") as f:
+            return sorted({m[1] for m in (FLAKY_LINE.match(l.rstrip("\n")) for l in f) if m})
+    except OSError:
+        return []
+
+
+def flaky_tail(legs):
+    """' (FLAKY: mac a.py; linux b.sh)' for the GATE line, or '' when no leg had a flaky file."""
+    parts = [f"{l} {' '.join(legs[l]['flaky'])}" for l in LEGS if (legs.get(l) or {}).get("flaky")]
+    return f" (FLAKY: {'; '.join(parts)})" if parts else ""
+
+
+def note_flaky(sha, leg, files):
+    """Append one history row per flaky file to $FLEET_STATE/release-gate/flaky.jsonl."""
+    if not files:
+        return
+    d = state_dir()
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "flaky.jsonl"), "a") as f:
+        for name in files:
+            f.write(json.dumps({"at": now_iso(), "sha": sha, "leg": leg, "file": name}, sort_keys=True) + "\n")
+
+
 def judge(leg, sha, rc, line, timed_out, stopped):
     if stopped:
         return "FAIL", "stopped by a signal"
@@ -347,7 +382,8 @@ class Leg:
         if busy:
             verdict, reason = "FAIL", f"{reason}; {busy}" if reason else busy
         return {"verdict": verdict, "secs": int(round(self.t1 - self.t0)), "log": self.log,
-                "started": self.started, "ended": self.ended, "rc": self.rc, "reason": reason}
+                "started": self.started, "ended": self.ended, "rc": self.rc, "reason": reason,
+                "flaky": flaky_files(self.log)}
 
 
 def lock(sha):
@@ -426,6 +462,9 @@ def cmd_run(a):
             with lock_print:
                 if "STILL BUSY: " in res["reason"]:
                     print("release-gate: " + res["reason"], flush=True)
+                if res["flaky"]:
+                    print(f"GATE-FLAKY {r.leg} {sha} {' '.join(res['flaky'])}", flush=True)
+                note_flaky(sha, r.leg, res["flaky"])
                 print(f"GATE-LEG {r.leg} {res['verdict']} {sha} {res['secs']}s {res['log']}", flush=True)
 
         threads = [threading.Thread(target=finish, args=(r,)) for r in runs]
@@ -440,7 +479,7 @@ def cmd_run(a):
         rec = write_record(sha, merged)
         missing = [l for l in LEGS if l not in merged]
         tail = f" (no result for {', '.join(missing)})" if missing else ""
-        print(f"GATE {rec['overall']} {sha} {record_path(sha)}{tail}", flush=True)
+        print(f"GATE {rec['overall']} {sha} {record_path(sha)}{tail}{flaky_tail(merged)}", flush=True)
         return 0 if all(done[l]["verdict"] == "PASS" for l in legs) else 1
     finally:
         for s, h in old.items():
@@ -473,10 +512,12 @@ def cmd_status(a):
             r = (rec.get("legs") or {}).get(l)
             if r:
                 why = f" ({r['reason']})" if r.get("reason") else ""
+                if r.get("flaky"):
+                    print(f"GATE-FLAKY {l} {name} {' '.join(r['flaky'])}")
                 print(f"GATE-LEG {l} {r['verdict']} {name} {r['secs']}s {r['log']}{why}")
             else:
                 print(f"GATE-LEG {l} MISSING {name}")
-        print(f"GATE {rec['overall']} {name} {record_path(name)}")
+        print(f"GATE {rec['overall']} {name} {record_path(name)}{flaky_tail(rec.get('legs') or {})}")
     return 0 if rec["overall"] == "PASS" else 1
 
 
@@ -493,7 +534,13 @@ def cmd_mac_leg(a):
         share = os.environ.get("FLEET_TEST_SLOT_JOBS", "")
         jobs = int(share) if share.isdigit() and int(share) > 0 else min(os.cpu_count() or 1, 16)
         out = os.path.join(a.logdir, "mac-run_all")
-        rc = subprocess.call([sys.executable, os.path.join("test", "run_all.py"), "-j", str(jobs), "-o", out])
+        rc = subprocess.call([sys.executable, os.path.join("test", "run_all.py"), "-j", str(jobs), "--retry-failed", "-o", out])
+        try:  # issue #941: the files run_all's retry passed, named for the gate
+            with open(os.path.join(out, "flaky.txt")) as f:
+                for name in f.read().split():
+                    print(f"FLAKY {name}", flush=True)
+        except OSError:
+            pass
     verdict = "PASS" if rc == 0 else "FAIL"
     print(f"GATE-LEG mac {verdict} {sha} {int(round(time.monotonic() - t0))}s", flush=True)
     return 0 if rc == 0 else 1

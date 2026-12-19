@@ -16,7 +16,7 @@ VM. It acts out each command release_gate_linux_leg.sh sends, matched by its tex
 - the upload (`cat > up.tar`): stores stdin under home/RUNREL, prints its sha256, unpacks it, logs the bundle's heads.
 - the inner run (inner.sh): logs its args and whether it is under env -i, checks the bundle holds SHA, writes out/rc
   (FAKE_SUITE_RC, default 0), packs out.tgz and prints OUT_SHA; FAKE_NO_OUTSHA=1 leaves that line out;
-  FAKE_INNER_SLEEP=N sleeps N seconds first.
+  FAKE_INNER_SLEEP=N sleeps N seconds first; FAKE_FLAKY="a b" writes out/part-3/flaky.txt with those names.
 - the fetch (`cat ... out.tgz`): prints out.tgz; the first FAKE_TRUNCATE_FETCHES fetches lose their second half.
 Like the real client it dies on TERM, INT and HUP even when its parent ignores them.
 Every call is appended to calls.log as one line.
@@ -200,6 +200,10 @@ def run(args):
             f.write("%d\n" % (rc("FAKE_SUITE_RC") if f"{sha} refs/heads/gate" in heads else 1))
         with open(os.path.join(out, "tests.txt"), "w") as f:
             f.write(" ".join(tests) + "\n")
+        if os.environ.get("FAKE_FLAKY"):  # issue #941: a part's run_all --retry-failed leaves its flaky files here
+            os.makedirs(os.path.join(out, "part-3"), exist_ok=True)
+            with open(os.path.join(out, "part-3", "flaky.txt"), "w") as f:
+                f.write("\n".join(os.environ["FAKE_FLAKY"].split()) + "\n")
         with tarfile.open(os.path.join(run_dir, "out.tgz"), "w:gz") as t:
             t.add(out, arcname="out")
         blob = open(os.path.join(run_dir, "out.tgz"), "rb").read()
