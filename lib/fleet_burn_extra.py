@@ -184,16 +184,10 @@ def waits(name, entry, state_dir, now):
 # ---------------------------------------------------------------- weekly share
 
 def claude_reading(state_dir, now):
-    """(at, used, resets) of the latest Claude weekly reading whose reset is still ahead, else None."""
-    samples = []
-    s = burn.claude_limit_sample()
-    if s:
-        samples.append(s)
-    for r in mesh._parse_lines(os.path.join(state_dir, "burn-weekly.jsonl")):
-        if isinstance(r, dict) and r.get("account") == "claude":
-            s = burn.limit_sample(r.get("at"), r.get("usedPercent"), r.get("resetsAt"))
-            if s:
-                samples.append(s)
+    """(at, used, resets) of the latest Claude weekly reading whose reset is still ahead, else None. The readings are
+    fleet burn's own (the active vaulted account's, stale lower readings dropped; issue #972)."""
+    with _state(state_dir):
+        samples = burn.claude_weekly_samples()
     live = [s for s in samples if s[2] > now and s[2] - burn.WEEK <= s[0] <= now]
     return max(live) if live else None
 

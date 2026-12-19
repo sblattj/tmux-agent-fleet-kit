@@ -2954,7 +2954,11 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   also true for `goal met`, and a closing row adds 0 to `restOut`; `restLowerBound` is true when any row has no rest.
   `weekly.claude.kind: proxied` draws `WEEK claude proxied: no plan limit` and, with no fits answer, `fits? no plan
   limit to fit (proxied)`. `stale` draws the share with `(stale: read AGE ago, before the reset)` and no reset line.
-  With no Claude reading `why` is `no reading in claude-limits.json or burn-weekly.jsonl`. A desk with `retired` reads
+  With no Claude reading `why` is `no reading in claude-limits.json or burn-weekly.jsonl`. Issue #972: a Claude
+  `burn-weekly.jsonl` row (and `claude-limits.json`) may carry `vaultAccount`, the vaulted account whose weekly reset
+  the reading matched; `account.claude` and `fleet burn weekly --json`'s `accounts.claude` carry `vaultAccount` when
+  they read only the active vaulted account's readings, and drop a reading lower than an earlier one of the same
+  account and reset. A desk with `retired` reads
   `retired desk`.
 - `--watch` with no keys (stdin or stdout not a tty): hides the cursor, then per frame writes `ESC[H`, each line
   followed by `ESC[K`, then `ESC[J` (no full clear); the frame is cut to the terminal's rows minus one, folding the
