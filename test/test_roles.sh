@@ -501,6 +501,10 @@ t "log has a role=worker started line" grep -q ' WRK started cli=claude mode=pro
 out=$("$FLEET" launch --no-proof --role listener --dir "$T" LST prompt "$T/prompt.txt" 2>&1); rc=$?
 t "--role listener launch refused (exit 1, renamed watch)" bash -c 'test "$1" = 1 && printf "%s" "$2" | grep -q "^FAIL role listener is renamed watch"' _ "$rc" "$out"
 t "--role listener launch: no roster entry" bash -c '! jq -e "has(\"LST\")" "$1" >/dev/null' _ "$FLEET_STATE/roster.json"
+for f in route.md route.codex.toml inbox.md inbox.codex.toml decide.md decide.codex.toml; do  # issue #967
+  t "#967 roles/$f hands no browser task to the retired BROWSE desk" bash -c '! grep -q "to BROWSE" "$1"' _ "$ROOT/roles/$f"
+done
+t "#967 roles/route.md points browser work at a browser worker lane or a browser job" grep -q "needs browser.*fleet browser-job request" "$ROOT/roles/route.md"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; exit 1; fi
