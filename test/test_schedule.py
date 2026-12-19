@@ -552,6 +552,20 @@ sys.exit(s.main(["job", "decisions"]))
     def test_stop_during_supervisor_startup_ends_wrapper(self):
         self.check_wrapper_stop(during_startup=True)
 
+    def test_a_late_sigterm_after_run_returned_does_not_end_the_process(self):
+        # #957: stop() writes hold, then sends SIGTERM to the run.lock holder; the loop can see hold first and return,
+        # and that SIGTERM must not raise Stopped in whatever runs after run()
+        code = ("import os, signal, sys\n"
+                "sys.path.insert(0, %r)\n"
+                "import fleet_schedule as schedule\n"
+                "rc = schedule.run()\n"
+                "os.kill(os.getpid(), signal.SIGTERM)\n"
+                "print('after run rc=%%s' %% rc)\n") % os.path.dirname(self.py)
+        Path(self.state, "schedule").mkdir(parents=True, exist_ok=True)
+        Path(self.state, "schedule", "hold").write_text("x\n")
+        p = subprocess.run([sys.executable, "-c", code], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual((p.returncode, p.stdout.splitlines()[-1:]), (0, ["after run rc=0"]), p.stderr)
+
     def test_stop_even_when_supervisor_exits_unsuccessfully_ends_wrapper(self):
         self.check_wrapper_stop(during_startup=False)
 

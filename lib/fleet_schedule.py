@@ -494,6 +494,9 @@ def run():
                 time.sleep(min(1.0, scaled(5)))
         except Stopped:
             return 0
+        finally:  # #957: stop()'s SIGTERM can land as the loop ends on hold; once run() is done there is nothing to stop
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
     print("schedule: the kit code changed, starting again with it")
     sys.stdout.flush()
     os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), "run"])

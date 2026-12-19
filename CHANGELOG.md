@@ -37,6 +37,7 @@
 - Tests: `test_info_one_glance.py` pins its clock to local noon, so its lanes parked minutes earlier still count as done today when the suite runs just after midnight (fixes #939).
 - Tests: `test_bootstrap_linux.sh` builds its fake bun archive with python3 `zipfile` when `zip` is missing, as on the release gate's Linux machine (fixes #940).
 - Tests: `test_opencode_idle.py`'s deadline case stubs the log stage, so a slow log read on Linux no longer uses up the 1 s deadline it times (fixes #951).
+- `fleet schedule run` ignores SIGTERM and SIGHUP once `run()` is done, so a SIGTERM from `fleet schedule stop` that lands as the loop ends on `hold` no longer raises `Stopped` after it returned (fixes #957).
 
 ## v1.0.35 (2026-12-18)
 
