@@ -12,7 +12,8 @@ Always on (stdlib only):
 Browser tier (local only, skipped unless FLEET_UI_E2E_BROWSER names a Chromium-family binary, so CI skips it):
   a headless test instance with its own --user-data-dir and a free debugging port, stopped on exit. It loads /app/,
   screenshots CMD, MTR, LRN and one lane tab, checks that DECIDE's chat keeps at least half its pane under several
-  open call cards (pixel heights printed), then answers a call, types into a lane and tells ROUTE through the page.
+  open call cards (pixel heights printed), then answers a call, types into a lane and tells ROUTE through the page. On
+  the first screen it clicks a recommendation whose call has changed: refused on screen, nothing typed.
   Never point it at the browser you browse with.
 
     FLEET_UI_E2E_BROWSER=/path/to/chromium FLEET_UI_E2E_SHOTS=/tmp/fleet-ui-shots \\
@@ -331,14 +332,26 @@ class Browser(object):
         time.sleep(0.2)
         with open(portfile) as f:
             self.port = int(f.readline().strip())
-        with urllib.request.urlopen("http://127.0.0.1:%d/json/list" % self.port, timeout=10) as r:
-            pages = [p for p in json.loads(r.read().decode()) if p.get("type") == "page"]
-        self.cdp = Cdp(pages[0]["webSocketDebuggerUrl"])
-        self.cdp.call("Page.enable")
+        self.cdp = self.attach()
         self.cdp.call("Runtime.enable")
         self.cdp.call("Log.enable")
         self.cdp.call("Emulation.setDeviceMetricsOverride",
                       {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+
+    def attach(self):
+        """A client on the start page, once it has loaded: until then its title is empty. A client that attaches to it
+        earlier, while a browser with its own window UI (Vivaldi) sets it up, never gets a reply, from later tabs
+        either."""
+        end = time.time() + 60
+        while time.time() < end:
+            with urllib.request.urlopen("http://127.0.0.1:%d/json/list" % self.port, timeout=10) as r:
+                pages = [p for p in json.loads(r.read().decode()) if p.get("type") == "page" and p.get("title")]
+            if pages:
+                cdp = Cdp(pages[0]["webSocketDebuggerUrl"])
+                cdp.call("Page.enable")
+                return cdp
+            time.sleep(0.1)
+        raise RuntimeError("the test browser's start page did not load within 60 s")
 
     def goto(self, url):
         page = json.dumps(url.split("?")[0])
@@ -363,8 +376,26 @@ class Browser(object):
         if not ok:
             raise AssertionError("no element: " + selector)
 
+    def mouse(self, selector):
+        """A real mouse click on the middle of the element, which must be what is on top there."""
+        at = self.cdp.eval("(() => { const e = document.querySelector(%s); if (!e) return null; "
+                           "e.scrollIntoView({block: 'nearest'}); const r = e.getBoundingClientRect(); "
+                           "const x = r.x + r.width / 2, y = r.y + r.height / 2; "
+                           "return e.contains(document.elementFromPoint(x, y)) ? [x, y] : null; })()" % json.dumps(selector))
+        if not at:
+            raise AssertionError("no element, or it is covered: " + selector)
+        for t in ("mouseMoved", "mousePressed", "mouseReleased"):
+            self.cdp.call("Input.dispatchMouseEvent", {"type": t, "x": at[0], "y": at[1], "clickCount": 1,
+                                                       "button": "none" if t == "mouseMoved" else "left"})
+
+    def posts(self, path):
+        """The bodies the page has sent to `path` (Network.enable first)."""
+        self.cdp.eval("0")  # reads the events that are waiting
+        reqs = [e["params"]["request"] for e in self.cdp.events if e.get("method") == "Network.requestWillBeSent"]
+        return [json.loads(q["postData"]) for q in reqs if q["method"] == "POST" and q["url"].endswith(path)]
+
     def type_into(self, selector, text, enter=False):
-        self.cdp.eval("document.querySelector(%s).focus()" % json.dumps(selector))
+        self.mouse(selector)  # focus() from a script is not enough in Vivaldi: the keys stay with its own window
         self.cdp.call("Input.insertText", {"text": text})
         if enter:
             for t in ("keyDown", "keyUp"):
@@ -380,7 +411,8 @@ class Browser(object):
                 out.append("exception: %s" % p.get("exceptionDetails", {}).get("text"))
             elif m == "Runtime.consoleAPICalled" and p.get("type") == "error":
                 out.append("console: %s" % [a.get("value") for a in p.get("args", [])])
-            elif m == "Log.entryAdded" and p.get("entry", {}).get("level") == "error":
+            elif m == "Log.entryAdded" and p.get("entry", {}).get("level") == "error" \
+                    and not (p["entry"].get("url") or "").endswith("/favicon.ico"):  # the browser's own request
                 out.append("log: %s" % p["entry"].get("text"))
         return out
 
@@ -407,6 +439,18 @@ MEASURE_DECIDE = """(() => {
     return {pane: h(pane), cards: h(above), body: h(body), cardsScroll: above.scrollHeight,
             cardsClient: above.clientHeight, cardCount: pane.querySelectorAll('.call-card').length};
 })()"""
+# Holds the page's reads of calls and chat, so it keeps showing a call that changed. Only reads: an answer still goes out.
+HOLD_READS = """(() => {
+    const real = window.fetch;
+    let go = Promise.resolve(), open = () => {};
+    const held = window.heldReads = {running: 0, hold() { go = new Promise((r) => { open = r; }); }, release() { open(); }};
+    window.fetch = async (url, init) => {
+        if ((init?.method ?? 'GET') !== 'GET' || !/\\/(calls|decide\\/chat)(\\?|$)/.test(String(url))) return real(url, init);
+        await go;
+        held.running++;
+        try { return await real(url, init); } finally { held.running--; }
+    };
+})()"""
 EXTRA_CALLS = 5  # open calls added to the temp decisions store, so the cards overflow their box
 
 
@@ -431,6 +475,16 @@ class TestBrowser(Base):
         self.browser = Browser(BROWSER)
         self.addCleanup(self.browser.stop)
 
+    def leave_home(self):
+        """From the first screen (#989), which has no tab bar, to CMD, the way a person goes: the Desks button."""
+        self.browser.cdp.wait("!!document.querySelector('.home .home-quiet')")
+        self.browser.click(".home .home-quiet")
+        self.browser.cdp.wait("document.querySelectorAll('[role=tab]').length >= 6")
+
+    def open_desks(self, h):
+        self.browser.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+        self.leave_home()
+
     def pick(self, tab):
         self.browser.click('[role=tab][data-tab="%s"]' % tab)
         self.browser.cdp.wait('document.querySelector(\'[role=tab][data-tab="%s"]\').getAttribute("aria-selected")'
@@ -442,11 +496,10 @@ class TestBrowser(Base):
         before = self.frozen()
         route_before = len(self.inbox("ROUTE"))
         with self.hub() as h:
-            b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
-            b.cdp.wait("document.querySelectorAll('[role=tab]').length >= 6")
+            self.open_desks(h)
             b.cdp.wait("document.querySelectorAll('.call-card').length === %d" % (2 + EXTRA_CALLS))
             tabs = b.cdp.eval("[...document.querySelectorAll('[role=tab]')].map(t => t.dataset.tab)")
-            self.assertEqual(tabs[:3], ["cmd", "mtr", "lrn"])
+            self.assertEqual(tabs[:4], ["home", "cmd", "mtr", "lrn"])
             self.assertIn("lane:demo-api", tabs)
             self.assertNotIn("lane:demo-parked", tabs)
 
@@ -497,14 +550,80 @@ class TestBrowser(Base):
         self.assertEqual(errs, [], "console errors or CSP violations in the page")
         self.assertEqual(self.frozen(), before)
 
+    def edit_call(self, cid, **change):
+        """Change an open call in the temp store, as its asker does with decision_revise."""
+        path = os.path.join(self.state, "decisions.jsonl")
+        with open(path, encoding="utf-8") as f:
+            rows = [json.loads(ln) for ln in f if ln.strip()]
+        for row in rows:
+            if row["id"] == cid:
+                row.update(change)
+        with open(path + ".new", "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(row) + "\n" for row in rows)
+        os.replace(path + ".new", path)
+
+    def version(self, h, cid):
+        return [c["version"] for c in h.get("/api/v1/calls")[1]["calls"] if c["id"] == cid][0]
+
+    def test_a_recommendation_click_sends_its_version_and_a_stale_one_is_refused_on_screen(self):
+        """The first screen (#989): a rec is clicked after its call changed but before the page heard of it."""
+        b = self.browser
+        # opened 25 minutes ago: a call past its TTL has no one-click rec
+        self.edit_call("Q901", at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 1500)))
+        # the call's card is in DECIDE's chat only once that chat has something in it
+        os.makedirs(os.path.join(self.projects, "-demo"), exist_ok=True)
+        sid = "00000003-0000-4000-8000-000000000003"
+        with open(os.path.join(self.projects, "-demo", sid + ".jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "user", "uuid": "u1", "timestamp": "2026-11-30T18:40:00Z", "sessionId": sid,
+                                "isSidechain": False, "message": {"role": "user", "content": "calls?"}}) + "\n")
+        left, chat = '[data-waiting="Q901"] .wait-rec-live', '[aria-label="Call Q901"] .dc-rec'
+        typed = lambda: [ln for ln in self.panes()["%3"]["lines"] if "901a" in ln]  # noqa: E731
+        with self.hub() as h:
+            b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+            b.cdp.call("Network.enable")
+            for sel in (left, chat):
+                b.cdp.wait("!!document.querySelector(%s)" % json.dumps(sel))
+            b.shot(os.path.join(self.shots, "fleet-ui-home.png"))
+            old = self.version(h, "Q901")
+            b.cdp.eval(HOLD_READS)
+            b.cdp.eval("window.heldReads.hold()")
+            b.cdp.wait("window.heldReads.running === 0")
+            self.edit_call("Q901", question="Ship the docs page and the old one? (a, rec) yes, both (b) wait")
+            new = self.version(h, "Q901")
+            self.assertNotEqual(new, old)
+
+            b.mouse(left)
+            b.cdp.wait("/Q901 changed or was answered.*Nothing was sent/.test("
+                       "document.querySelector('.home-left .left-note-error')?.textContent || '')")
+            b.mouse(chat)
+            b.cdp.wait("!!document.querySelector('[aria-label=\"Call Q901\"] .dc-warn[role=status]')")
+            b.shot(os.path.join(self.shots, "fleet-ui-home-stale-answer-refused.png"))
+            self.assertEqual(b.posts("/calls/Q901/answer"), [{"letter": "a", "version": old}] * 2)
+            self.assertEqual(typed(), [])
+
+            # the control: once the page has the changed call, the same click goes through with its new version
+            b.cdp.eval("window.heldReads.release()")
+            b.cdp.wait("/yes, both/.test(document.querySelector(%s)?.textContent || '')" % json.dumps(left))
+            b.cdp.eval("window.shownAt = performance.now()")
+            b.cdp.wait("performance.now() - window.shownAt > 700")  # a click right after the rows moved sends nothing
+            b.mouse(left)
+            self.wait_for(typed, "901a typed into DECIDE's pane")
+            b.cdp.wait("/sent 901a/.test(document.querySelector('[data-waiting=\"Q901\"]').textContent)")
+            self.assertEqual(b.posts("/calls/Q901/answer")[2:], [{"letter": "a", "version": new}])
+            self.assertEqual(len(typed()), 1)
+
     def test_sign_in_banner_covers_every_tab(self):
         b = self.browser
         self.env["FLEET_UI_BANNER_SEC"] = str(10 ** 9)  # the fixture's number-shown row is old; keep it showing
         with self.hub() as h:
             b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
-            for tab in ("cmd", "lane:demo-api"):
-                b.cdp.wait("document.querySelectorAll('[role=tab]').length >= 6")
-                self.pick(tab)
+            for tab in ("home", "cmd", "lane:demo-api"):
+                if tab == "home":  # the first screen has no tab bar
+                    b.cdp.wait("!!document.querySelector('.home')")
+                else:
+                    if tab == "cmd":
+                        self.leave_home()
+                    self.pick(tab)
                 b.cdp.wait("(document.querySelector('.auth-banner-match') || {}).textContent === '54'")
             path = b.shot(os.path.join(self.shots, "fleet-ui-auth-banner.png"))
             print("SHOT auth-banner %s" % path)
@@ -518,8 +637,7 @@ class TestBrowser(Base):
             if stubbed:
                 stub_in_hub(self, "fleet_ui_input", "type_input")
             with self.hub() as h:
-                b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
-                b.cdp.wait("document.querySelectorAll('[role=tab]').length >= 6")
+                self.open_desks(h)
                 self.pick("lane:demo-api")
                 time.sleep(1.0)  # the /health poll runs at start; give it a round
                 b.cdp.wait("!!document.querySelector('form.tell-route')")
