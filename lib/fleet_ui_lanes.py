@@ -17,11 +17,11 @@ import re
 import subprocess
 
 import fleet_pane_owner
+import fleet_pane_turn
 
 STUBS = ()
 
 DESKS = ("auth", "route", "decide", "watch", "browse", "learn", "listen", "outbox", "inbox")
-BUSY_LINES = ("esc to interrupt",)  # Claude Code and Codex both print it while a turn runs (lower-cased compare)
 TAIL_BYTES = 256 * 1024  # how much of a transcript's end is read for lastAt
 HEAD_BYTES = 64 * 1024  # how much of a transcript's start is read for its agent-name / custom-title
 _TS = re.compile(r'"timestamp"\s*:\s*"([^"]+)"')
@@ -178,11 +178,6 @@ def _tmux(ctx, *args):
     return p.stdout if p.returncode == 0 else None
 
 
-def busy(text):
-    low = (text or "").lower()
-    return any(b in low for b in BUSY_LINES)
-
-
 # ---------------------------------------------------------------- transcript lastAt
 
 _TAIL_CACHE = {}  # path -> ((mtime_ns, size), lastAt)
@@ -314,7 +309,7 @@ def lanes(ctx):
             activity = "unknown"
         else:
             text = _tmux(ctx, "capture-pane", "-p", "-t", pane)
-            activity = "unknown" if text is None else ("working" if busy(text) else "idle")
+            activity = "unknown" if text is None else ("working" if fleet_pane_turn.in_turn(text, cli) else "idle")
         out.append({
             "name": name,
             "role": e.get("role") or "worker",
