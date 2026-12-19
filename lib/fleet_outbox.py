@@ -112,7 +112,10 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
   fleet outbox hand-sent ID         OUTBOX only (#731): it pressed Send by hand for the card the human's live send N
                                     approved. Spends that approval, records delivery-unclear (never sent on OUTBOX's
                                     word) and reads the chat once: a post of the text settles it sent. No live send N
-                                    for the shown card: refused, nothing recorded
+                                    for the shown card: refused, nothing recorded.
+                                    --readback-file F|- (#949): the post as read back after the press; when it says
+                                    what the approved text says, it is recorded sent (proof readback), no sent N or
+                                    confirm sent N needed. A readback that differs or is empty: delivery-unclear
   fleet outbox check-delivery ID [--json]
                                     run the delivery check again for a Teams draft OUTBOX sent (#778): whosaid drafts
                                     delivered reads the chat back, read-only. A verified read upgrades sent-unverified
@@ -192,6 +195,7 @@ import fleet_outbox_delivered as delivered  # noqa: E402  did the Teams message 
 import fleet_outbox_numbers as numbers  # noqa: E402  the current draft number in what OUTBOX writes (issue #891)
 import fleet_outbox_replies as replies  # noqa: E402  a reply since the card stops the send (issue #890)
 import fleet_outbox_surface as surface  # noqa: E402  the Teams app first, the agent's tab as the fallback (#843)
+import fleet_outbox_lint as lint  # noqa: E402  a bare link in parentheses breaks in a chat app (issue #949)
 import fleet_desk_adopt as adoption  # noqa: E402  a desk session the kit lost track of, and its repair (issue #824)
 
 desk.bind(globals())
@@ -1164,6 +1168,8 @@ def cmd_add(a):
         living.kept_apart(d, m)
     print("OK %s %s (chat %s, sha %s)" % (a.id, m["state"], m["chat"], (m.get("sha") or "-")[:12]))
     warn_unlisted_mentions(m)
+    for why in lint_problems(m):
+        print("WARN %s: %s; verify refuses it until then" % (m["id"], why))
     return 0
 
 
@@ -1236,9 +1242,22 @@ def _transition(a, verb, to, seen=None, unset=(), **extra):
     return 0
 
 
+def lint_problems(m):
+    """Issue #949: what the draft's own text breaks in its app (fleet_outbox_lint), for a draft whose text is here."""
+    if not living.local(m) or not os.path.isfile(body_path(m["id"])):
+        return []
+    try:
+        return lint.problems(m.get("app"), Path(body_path(m["id"])).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return []
+
+
 def cmd_verify(a):
     with Locked():
         m = get(load_ledger(), a.id)
+    held = lint_problems(m)
+    if held:
+        raise Fail("verify: %s; nothing was verified. Add the text again with the fix" % "; ".join(held))
     return _transition(a, "verify", "verified", seen=dispatch.before_verify, verifiedSha=m.get("sha"))
 
 
@@ -2266,7 +2285,9 @@ def read_chat(mid, cfg):
     if how is None:
         return {**found, "unchecked": True, "why": why}
     try:
-        return {**found, "now": replies.read(own, binding["app"], binding, mid)}
+        now_ = replies.read(own, binding["app"], binding, mid)
+        by = now_.pop("newestBy", None)  # #949: shown on the card, never kept with the read
+        return {**found, "now": now_, **({"newestBy": by} if by else {})}
     except replies.Unread as e:
         ask_auth_once(e)
         return {**found, "why": str(e)}
@@ -3406,7 +3427,8 @@ def cmd_read_check(a):
         return 1
     print("OK the %s chat can be read: %s%s, complete up to %s. Nothing was sent, staged or recorded.%s" % (
         a.app, replies.some(len(got["ids"]), "message"),
-        ", the newest at " + iso(got["ids"][0][2]) if got["ids"] else "", got["asOf"], note))
+        ", the newest at %s, %s" % (iso(got["ids"][0][2]), replies.author(got.get("newestBy"), named=False))
+        if got["ids"] else "", got["asOf"], note))
     return 0
 
 
@@ -3421,15 +3443,25 @@ def cmd_hand_sent(a):
     from declaring a send delivered), so the card says unclear, not expired; then the chat is read once (adapter.posted
     or arrived), and a post of the text settles it sent. Else the tick looks again and DECIDE asks the human. That
     look only settles sent: a chat read seconds after the press may not show the post yet, so "not there" is left to
-    the tick's later looks, never a reopen that would invite a second send."""
+    the tick's later looks, never a reopen that would invite a second send.
+    Issue #949: --readback-file F (- for stdin) is the post as OUTBOX read it back from the chat after the press. When
+    it says what the approved text says (the words and links in order, as jira-posted compares), the send is recorded
+    sent on that readback, with no sent N or confirm sent N from the human. A readback that differs or is empty changes
+    nothing above: the draft goes to delivery-unclear and the chat look runs."""
     require_sender("hand-sent")
+    said = None
+    if a.readback_file:
+        try:
+            said = sys.stdin.read() if a.readback_file == "-" else Path(a.readback_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            said = ""
     cfg = load_config()
     if cfg["sendBuiltin"]:
         with Locked():
             cfg = living.for_app(cfg, get(load_ledger(), a.id).get("app"))
     after = ("nothing was recorded. A send no live send N covers is the human's to record: tell DECIDE, and the "
              "human types sent N for its card")
-    with checked_payload(a.id, cfg, "hand-sent") as (d, m, (binding, _text, _files, fingerprint)):
+    with checked_payload(a.id, cfg, "hand-sent") as (d, m, (binding, approved_text, _files, fingerprint)):
         shown = m.get("sendPreview")
         if not shown:
             raise Fail("hand-sent: %s has no card the human saw; %s" % (a.id, after))
@@ -3447,12 +3479,30 @@ def cmd_hand_sent(a):
             ap = live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"])
         except Fail as e:
             raise Fail("hand-sent: no live send N for the card shown (%s); %s" % (e, after))
+        matched, why = readback_matches(said, approved_text)
         record_approval({**ap, "used": True, "handSent": True})
-        set_state(m, UNCLEAR)
         m["approval"] = ap["approval"]
         m["handSentAt"] = iso()
+        if matched:
+            set_state(m, "sent")
+            m.update(sentAt=iso(), sentBy="outbox", sentProof="readback")
+            for key in ("flag", "droppedReason"):
+                m.pop(key, None)
+        else:
+            set_state(m, UNCLEAR)
         save_ledger(d)
         log("hand-sent", m, approval=ap["approval"], words=ap["words"])
+        if matched:
+            log("sent", m, approval=ap["approval"], words=ap["words"], reason="readback")
+    if matched:
+        living.close_in_whosaid(a.id, None)
+        desk.tell_decide(ap, "sent", "OUTBOX pressed Send by hand and read the post back; it matches the approved text")
+        print("OK sent %s on approval %s: the hand send's readback matches the approved text, so it is recorded sent "
+              "and never sent again" % (a.id, ap["approval"]))
+        return 0
+    if why:
+        print("WARN %s: %s, so the readback doesn't record it; it goes delivery-unclear and the chat look decides"
+              % (a.id, why))
     desk.tell_decide(ap, "unclear", "OUTBOX pressed Send by hand in its own tab; it is recorded only once the chat "
                      "shows the post, or the human says")
     try:
@@ -3469,6 +3519,18 @@ def cmd_hand_sent(a):
     print("OK %s delivery-unclear: the hand send on approval %s is recorded and the approval is spent. The chat "
           "doesn't show it yet; the tick looks again, and DECIDE asks the human" % (a.id, ap["approval"]))
     return 0
+
+
+def readback_matches(said, text):
+    """Issue #949: (True, None) when the hand send's readback says what the approved text says, else (False, why), why
+    None when no readback was given."""
+    if said is None:
+        return False, None
+    if not said.strip():
+        return False, "the post could not be read back (the readback is empty)"
+    if not living.jira.same_text(text, said):
+        return False, "the post read back differs from the approved text"
+    return True, None
 
 
 def cmd_log(a):
@@ -3577,8 +3639,11 @@ def main(argv=None):
     x = sp.add_parser("tell", help="tell DECIDE a draft is ready; the kit writes the line with its current number (#891)")
     x.add_argument("id")
     x.add_argument("--note", help="one more sentence for DECIDE, without a draft number")
-    sp.add_parser("hand-sent", help="OUTBOX only: record that it pressed Send by hand for the approved card (#731); "
-                  "the draft goes to delivery-unclear and the chat is checked, never sent on OUTBOX's word").add_argument("id")
+    x = sp.add_parser("hand-sent", help="OUTBOX only: record that it pressed Send by hand for the approved card (#731); "
+                      "the draft goes to delivery-unclear and the chat is checked, or sent when --readback-file matches "
+                      "the approved text (#949)")
+    x.add_argument("id")
+    x.add_argument("--readback-file", help="the post as read back from the chat after the press (- for stdin, #949)")
     sp.add_parser("repair-approvals")
     sp.add_parser("log").add_argument("--json", action="store_true")
     sp.add_parser("config")

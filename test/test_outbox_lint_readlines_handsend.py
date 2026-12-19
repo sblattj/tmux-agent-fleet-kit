@@ -99,8 +99,11 @@ class ReadLinesNameTheNewestAuthor(LivingBase):
 class HandSentReadbackRecordsSent(LivingBase):
     TEXT = "The report is done, see [the sheet](https://example.test/sheet).\n"
 
-    def hand_sent(self, mid, readback, rc=0, *extra):
-        return self.fleet("hand-sent", mid, "--readback-file", "-", *extra, desk="outbox", rc=rc, text=readback)
+    def hand_sent(self, mid, readback, rc=0):
+        # fleet_as.py runs the command with stdin closed, so the readback goes in a file
+        path = self.root / ("readback-%s.txt" % mid)
+        path.write_text(readback)
+        return self.fleet("hand-sent", mid, "--readback-file", str(path), desk="outbox", rc=rc)
 
     def test_a_matching_readback_records_the_hand_send_sent(self):
         self.ready("hs-1", self.TEXT)

@@ -214,7 +214,8 @@ def from_command(spec, thread, since, mid):
         if got.get("chat") != thread:
             raise Unread("the read was of another chat")
         return got.get("as_of"), [
-            (x.get("id"), x.get("at"), x.get("own"), digest(x.get("id"), x)) for x in rows], len(rows)
+            (x.get("id"), x.get("at"), x.get("own"), digest(x.get("id"), x), name_of(x.get("author"))) for x in rows], \
+            len(rows)
     # whosaid teams live exits 0 with nothing to show for a chat it doesn't hold, so an empty list proves nothing
     if not rows:
         raise Unread("the read found no message of this chat in the last %d days" % (SPAN // 86400))
@@ -226,7 +227,8 @@ def from_command(spec, thread, since, mid):
     try:
         parsed = [(x.get("message_id"), ob.iso(x["epoch_ms"] / 1000), x.get("self"),
                    digest(x.get("message_id"), x.get("author_mri") or x.get("author"), x.get("text"), x.get("edited"),
-                          x.get("edited_ms"), len(x.get("attachments") or []))) for x in rows]
+                          x.get("edited_ms"), len(x.get("attachments") or [])), name_of(x.get("author")))
+                  for x in rows]
     except (KeyError, TypeError, ValueError, OverflowError, OSError):
         raise Unread("the read named a message without a time")
     return status.get("written_at") if isinstance(status, dict) else None, parsed, total
@@ -269,7 +271,8 @@ def from_jira(cfg, key):
     for x in rows:
         author = x.get("author") if isinstance(x.get("author"), dict) else {}
         out.append((x.get("id"), x.get("created"), False, digest(
-            x.get("id"), author.get("accountId") or author.get("name"), x.get("updated"), x.get("body"))))
+            x.get("id"), author.get("accountId") or author.get("name"), x.get("updated"), x.get("body")),
+            name_of(author.get("displayName"))))
     return as_of, out, total
 
 
@@ -303,17 +306,40 @@ def _read(cfg, app, binding, mid, since):
         raise Unread("the read doesn't say up to when it is complete")
     if ob.now() - seen > age:
         raise Unread("what was read is %d minutes old" % max(1, (ob.now() - seen) // 60))
-    ids = []
-    for key, at, own, mark in rows:
+    ids, names = [], {}
+    for key, at, own, mark, *name in rows:
         t = when(at)
         if not (isinstance(key, str) and 0 < len(key) <= 200) or t is None or type(own) is not bool:
             raise Unread("the read named a message without an id, a time with its zone, or an owner")
         ids.append([key, mark, t, own])
+        names[key] = name[0] if name else None
     if len({x[0] for x in ids}) != len(ids):
         raise Unread("the read named one message twice")
     ids.sort(key=lambda x: (-x[2], x[0]))
+    # #949: who wrote the newest message, for the read line only; read_chat takes it off before the read is kept
+    by = {"id": ids[0][0], "own": None if how == "jira" else ids[0][3], "name": names.get(ids[0][0])} if ids else None
     return {"source": how, "chat": chat, "since": since, "asOf": ob.iso(seen), "at": ob.iso(), "ids": ids[:KEEP],
-            "all": [total, digest(sorted(x[:2] for x in ids))]}
+            "all": [total, digest(sorted(x[:2] for x in ids))], "newestBy": by}
+
+
+def name_of(value):
+    """An author's display name as a read gives it, on one line, else None."""
+    name = " ".join(value.split()) if isinstance(value, str) else ""
+    return name[:120] if name and name.isprintable() else None
+
+
+def author(by, named=True):
+    """#949: who wrote the newest message, for a read line. named=False never prints a name (read-check)."""
+    if not isinstance(by, dict):
+        return ""
+    if by.get("own"):
+        return "by the human (their own message, not the other person's)"
+    if by.get("own") is None:
+        return "by %s (this read can't tell whether it is the human's)" % by["name"] if named and by.get("name") \
+            else "author unknown (this read can't tell whether it is the human's)"
+    if named and by.get("name"):
+        return "by %s" % by["name"]
+    return "by someone else" if not named else "by someone else (no name in the read)"
 
 
 # ---- two reads -----------------------------------------------------------------------------------------------
@@ -391,10 +417,12 @@ def card_line(result):
     if result.get("base"):
         base = result["base"]
         newest = base["ids"][0] if base["ids"] else None
+        by = result.get("newestBy")
+        same = newest and isinstance(by, dict) and by.get("id") == newest[0]
         return "Chat read at %s: %s. A new message before the send stops it.%s" % (
             clock(base["at"]), "newest message %s%s" % (
                 time.strftime("%Y-%m-%d %H:%M", time.localtime(newest[2])),
-                " (the human's own)" if newest[3] else "") if newest else "no messages",
+                ", " + author(by) if same else " (the human's own)" if newest[3] else "") if newest else "no messages",
             " It can't be read right now: %s." % result["why"] if result.get("why") else "")
     if result.get("unchecked"):
         return "Chat not read: %s. Nothing checks for a new reply before this goes out." % result["why"]
