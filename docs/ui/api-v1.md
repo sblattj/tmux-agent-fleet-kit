@@ -197,6 +197,51 @@ letter types `<num><letter>` (`342a`). Text types `<id>: <text>` (`Q342: free fo
 answer the human types (Q339). `404 {"error":"no_call"}` when the id is not open. `400 {"error":"bad_letter"}` when the
 letter is not one of the call's options.
 
+## DECIDE chat
+
+### `GET /api/v1/decide/chat?after=<cursor>&before=<cursor>&limit=<n>`
+
+The `decide` desk's chat as cards, feature `decide-chat` (#988). The cards are those of `fleet decisions chat --json`,
+from the same code (`lib/fleet_decide_chat.py`). The whole example is `test/fixtures/ui/api/decide-chat.json`.
+
+```json
+{"decide": "DECIDE", "sessionId": "00000000-...", "source": "claude", "working": false,
+ "cursor": "<opaque>", "older": null, "reset": false, "rev": "fa6e", "asOf": "2026-12-01T16:20:00Z",
+ "cards": [
+  {"id": "u1", "type": "text", "at": "2026-11-30T19:00:00Z", "role": "user", "text": "what is open?"},
+  {"id": "a1/1", "type": "table", "at": "...", "columns": ["size", "run time"], "align": [null, "right"],
+   "rows": [["256 MB", "4m 10s"]]},
+  {"id": "a1/2", "type": "chart", "at": "...", "kind": "bar", "title": "tokens per lane", "unit": "tokens",
+   "bars": [{"label": "demo-api", "value": 41000}]},
+  {"id": "Q901", "type": "call", "call": "Q901", "at": "...", "status": "open", "live": true, "version": "6454...",
+   "answer": null, "answeredAt": null, "question": "Ship the docs page now?",
+   "options": [{"letter": "a", "text": "yes, today", "rec": true, "downside": null,
+                "pick": "fleet decisions pick Q901 a", "typed": "901a"}]}],
+ "patches": []}
+```
+
+- First load: no cursor. The response holds the newest `limit` cards' worth of chat (default 60, max 500), and only
+  that end of the file is read. A page holds whole messages, so it can be a little longer than `limit`.
+- Then poll once a second with `after=<cursor>` and `If-None-Match`. `cards` holds what was added. Merge by `id`: a
+  call opened in the last 30 seconds can come twice, so replace a card you already have and append the rest. Nothing
+  new is a `304`. Cursors are opaque: send back the last one received.
+- Older words: `before=<older>`. Put its `cards` in front and keep its `older` for the next page; null means the start
+  of this session. A `before` page has `cursor: null` and no patches, so keep the polling cursor.
+- `patches` holds call cards, whole, whose call changed since the cursor. Replace the card with the same `id`; ignore a
+  patch for a card not loaded.
+- `reset: true`: replace the whole list. It is set when the desk has a new session, the file was cut or replaced, or
+  the client was more than 16 MB behind. Chat from before a new session is not served. A compaction stays in the same
+  session: the cursor still holds, and the summary it writes is not a card.
+- A last line still being written waits for its newline, then arrives whole.
+- A call card has the fields of `GET /calls` (above), plus `call`, `status`, `live`, `version`, `answer` and
+  `answeredAt`, and without `allow`: take that from `GET /calls` by id. `live` is true while the call is open. `version` is the one `fleet decisions pick --version` checks,
+  null once the call is closed; send it with an answer so a changed call is refused.
+- `working` is true while the desk's pane shows its CLI in a turn, false when it does not, and null when there is no
+  pane to read. The pane is read at most about once a second, however many clients poll.
+- With no desk, no transcript, or a desk whose CLI is not Claude Code: `200`, `source: null` and no cards.
+- `rev` leaves `asOf` out. `asOf` is when the hub read all this.
+- Notices the fleet typed, tool calls and thinking are not cards. Words the human typed while the desk was mid-turn are.
+
 ## Sign-in banner (AUTH)
 
 ### `GET /api/v1/auth`
