@@ -140,9 +140,10 @@ class C2(Doctor):
         self.roles('[wake]\ninbox = "cron:15m"\n[cache]\ninbox = "1h"\n')
         self.assertEqual(self.flags(self.doctor(), "C2"), [])
 
-    def auto(self, wake, **env):
-        """(the doctor's stdout, its C2 findings) for INBOX on this cron wake with no [cache] set, under ENV."""
-        self.roles('[wake]\ninbox = "cron:%s"\n' % wake)
+    def auto(self, wake, cache='[cache]\ninbox = "auto"\n', **env):
+        """(the doctor's stdout, its C2 findings) for INBOX on this cron wake with [cache] inbox = "auto" (issue #920:
+        with no key INBOX gets the kit's explicit 1h; CACHE="" tests that), under ENV."""
+        self.roles('[wake]\ninbox = "cron:%s"\n' % wake + cache)
         with open(os.path.join(self.state, "roster.json"), "w") as f:
             json.dump(self.roster, f)
         p = subprocess.run([FLEET, "cost", "doctor", "--json"], env=dict(self.env(), **env), stdout=subprocess.PIPE,
@@ -154,6 +155,13 @@ class C2(Doctor):
         out, found = self.auto("15m", ANTHROPIC_API_KEY="test-not-a-key")
         self.assertEqual(len(found), 1)
         self.assertNotIn("test-not-a-key", out)
+
+    def test_no_cache_key_is_the_kits_explicit_1h_for_inbox(self):
+        """Issue #920: no [cache] key, an API key in the env: INBOX's kit default is an explicit 1h, so a 15m wake fits."""
+        out, found = self.auto("15m", cache="", ANTHROPIC_API_KEY="test-not-a-key")
+        self.assertEqual(found, [])
+        found = self.auto("90m", cache="", ANTHROPIC_API_KEY="test-not-a-key")[1]
+        self.assertEqual([(f["evidence"]["cache"], f["evidence"]["cacheSource"]) for f in found], [("1h", "kit")])
 
     def test_auto_on_bedrock_is_the_kits_own_1h_pick_for_a_desk(self):
         self.assertEqual(self.auto("15m", CLAUDE_CODE_USE_BEDROCK="1")[1], [])  # 5m if read as Claude's own default

@@ -1845,7 +1845,8 @@ cmd_launch() {
   fi
   case $costtag in *[[:space:],=]*) costtag= ;; esac
   # issue #850: prompt-cache TTL. --cache-ttl, else (reopen) the launch record's flag value, else the goal file's
-  # cacheTtl, else roles.toml [cache] ROLE, desks or worker, else auto (nothing exported: Claude Code picks).
+  # cacheTtl, else roles.toml [cache] ROLE, desks or worker, else the kit default: 1h for ROUTE, DECIDE and INBOX and
+  # for a worker whose goal waits (issue #920, lib/fleet_roles.py kit_cache), else auto (nothing exported).
   if [ -z "$cachettl" ] && [ "$resume" = 1 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
     cachettl=$(jq -r '.cacheTtl // "" | select(.=="5m" or .=="1h" or .=="auto")' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
     [ -z "$cachettl" ] || cachettlsrc=flag
@@ -1862,8 +1863,8 @@ cmd_launch() {
     ctl=$(env ${cenvs[@]+"${cenvs[@]}"} python3 "$ROOT/lib/fleet_roles.py" get cache "$role" ${gpath:+--goal "$gpath"} --source 2>/dev/null || true)
     cachettl=${ctl%%$'\t'*}; ctl=${ctl#*$'\t'}; cachettlsrc=${ctl%%$'\t'*}
     case $cachettl in 5m|1h|auto) ;; *) cachettl=auto; cachettlsrc=kit ;; esac
-    # auto's pick is for Claude only: another CLI keeps auto (nothing set, no note)
-    if [ "$cachettlsrc" = auto ] && [ "$cli" != claude ]; then cachettl=auto; cachettlsrc=kit; fi
+    # auto's pick and the kit's own 1h (issue #920) are for Claude only: another CLI keeps auto (nothing set, no note)
+    if [ "$cli" != claude ] && { [ "$cachettlsrc" = auto ] || [ "$cachettlsrc" = kit ]; }; then cachettl=auto; cachettlsrc=kit; fi
   fi
   local cacheeff=$cachettl
   if [ "$cachettlsrc" = auto ] && [ "$cachettl" = 5m ]; then cacheeff=auto; fi
