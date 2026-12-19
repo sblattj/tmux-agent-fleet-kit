@@ -1,7 +1,10 @@
 # `--needs desktop`: computer use inside a disposable macOS VM (issue #935)
 
-Status: spec only. Nothing here is built, installed or turned on. Whether to build it is a separate decisions-desk
-call, and the first build step is the spike in "Open questions" below.
+Status: not built, by decision (2026-12-19). The owner declined the VM lane: the work that needs a GUI needs a real
+Mac with real sign-ins (a sandboxed browser or desktop trips bot detection and can't log in), and the point is to work
+side by side with the agent and watch it, more at first while trust builds. Computer use, if it comes, runs on the
+owner's own Mac, watched, and gets its own issue and spec. This page stays as the record of what a VM lane would
+take and why it was set aside; the reopen gap under "What exists today" is still real on its own.
 
 S-T: "computer use" is the model looking at screenshots and sending clicks and keystrokes. "TCC" is macOS's privacy
 gatekeeper (System Settings > Privacy & Security), the list where an app must be allowed to see the screen (Screen
