@@ -66,6 +66,17 @@ class TestRouteFollowupCalls(unittest.TestCase):
         self.assertNotIn("follow-up", close[0].lower())
         self.assertNotIn("decision_open", close[0])
 
+    def test_lesson_note_goes_passive(self):
+        """#920 (Q1345): the 'For LEARN' line lands in DECIDE's inbox (LEARN is retired) and asks nothing of it, so
+        ROUTE sends it passive: one inbox row, no wake. Both role copies say how."""
+        instr = tomllib.loads(read("roles/route.codex.toml"))["developer_instructions"]
+        for rel, text in (("roles/route.md", read("roles/route.md")), ("roles/route.codex.toml", instr)):
+            hits = [ln for ln in text.splitlines() if "send LEARN one line" in ln]
+            self.assertEqual(len(hits), 1, rel)
+            self.assertIn("`passive: true`", hits[0], rel)
+            self.assertIn("no wake", hits[0], rel)
+
 
 if __name__ == "__main__":
     unittest.main()
+

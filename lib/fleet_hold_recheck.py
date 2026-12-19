@@ -146,7 +146,8 @@ def line(h, qs):
 
 
 def digest(hs):
-    """The one HOLDS-DUE line DECIDE gets per tick: a count and the lanes, nothing to act on (ROUTE answers holds)."""
+    """The one HOLDS-DUE line DECIDE gets per tick: a count and the lanes, nothing to act on (ROUTE answers holds).
+    Sent passive (record-only, #920): DECIDE reads it with whatever wakes it next."""
     head = "HOLDS-DUE %d hold%s on ROUTE 2h+ old, sent to ROUTE: " % (len(hs), "" if len(hs) == 1 else "s")
     parts = []
     for i, h in enumerate(hs):
@@ -206,7 +207,8 @@ def _send_locked(state, now):
                 mesh.log("tick: " + t)
             dg = digest([h for _, h, _ in due])
             try:
-                mesh.deliver("fleet", mesh.desk_name(), dg, reopen=False)
+                # #920 (Q1345): passive, an inbox row with no wake; DECIDE has nothing to act on (ROUTE has the holds)
+                mesh.deliver("fleet", mesh.desk_name(), dg, record_only=True)
                 sent.append(dg)
             except Exception as e:  # noqa: BLE001 the digest is only a heads-up; ROUTE has the holds
                 mesh.log("hold digest to %s not written: %s (%s)" % (mesh.desk_name(), dg, e))
