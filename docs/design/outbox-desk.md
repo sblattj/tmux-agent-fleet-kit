@@ -215,7 +215,8 @@ already have: the send stops, the approval still counts, and a fresh card reads 
 with a real thread id (never a `19:preview-` one) and the whole approval echo: a null `threadId` and exactly the
 approved members (the receipt always carries `mentions`, so whosaid echoes the binding). Anything else is
 delivery-unclear and never sent again. `replies.teams.find` is `["whosaid", "teams", "find", "--members-file",
-"{members_file}", "--json"]`, and `fleet doctor install` asks for whosaid 1.77.0 when it is set. Names with runs of
+"{members_file}", "--json"]`, and `fleet doctor install` asks for whosaid 1.77.0 when it is set. The example configs
+leave it out, so they keep working with whosaid 1.68.0; add it to send new-chat drafts. Names with runs of
 spaces are refused at `add`, since whosaid reads them as one space. Without whosaid's stager and `drafts send` the card
 says how to set them.
 

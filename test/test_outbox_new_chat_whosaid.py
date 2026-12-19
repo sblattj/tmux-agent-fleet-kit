@@ -11,7 +11,9 @@ The kit stages the draft with its members, sends it once on the human's own send
 names a real new thread and echoes exactly the approved members. Anything else is delivery-unclear, never a second send.
 
 A stub `whosaid` (the only one on PATH) models that contract; no real Teams is read, staged or sent to. A chat it makes
-goes into chats.json, which the fake lookup (replies.teams.find) prints.
+goes into chats.json, which the fake lookup (replies.teams.find) prints. WHOSAID_REAL_LIB=<a whosaid checkout> makes the
+stub also run whosaid's own read_stage_file on the kit's stage file and read_snapshot and snapshot_approval on its
+receipt, and refuse when they refuse or echo otherwise.
 usage: test_outbox_new_chat_whosaid.py [unittest args]
 """
 import json
@@ -65,8 +67,24 @@ if verb == "list":
     sys.exit(0)
 if verb == "show":
     sys.exit(1)
+REAL = os.environ.get("WHOSAID_REAL_LIB")  # a whosaid checkout: its own parsers check the kit's files
+if REAL:
+    sys.path.insert(0, REAL)
+    from lib import drafts as real_drafts, drafts_sender as real_sender
+def real_check(what):
+    with (fx / "real-checks").open("a") as f:
+        f.write(what + "\n")
 if verb == "stage-file":
+    if REAL:
+        try:
+            real_drafts.read_stage_file(rest[0])
+        except real_drafts.DraftsError as e:
+            out(2, staged=False, exit=2, error="real whosaid: %s" % e)
+        real_check("stage-file")
     rec = json.loads(Path(rest[0]).read_text())
+    with (fx / "stage-argv").open("a") as f:
+        f.write(json.dumps(rest[1:]) + "\n")
+    app = "--app-only" in rest  # #302: the desktop app's window, the default stage target
     members = rec.get("members") if rec.get("threadId") is None else None
     if members is not None and not (isinstance(members, list) and members):
         out(1, staged=False, exit=1, error="stage file members must be a non-empty list of single-line names")
@@ -81,7 +99,8 @@ if verb == "stage-file":
         f.write(json.dumps({"id": rec["id"], "threadId": rec.get("threadId"), "members": rec.get("members"),
                             "has_members_key": "members" in rec, "bodyHash": h}) + "\n")
     (fx / "box").write_text(h)
-    out(0, id=rec["id"], to=rec["destination"], thread_id=rec.get("threadId"), bodyHash=h, staged=True, exit=0)
+    out(0, id=rec["id"], to=rec["destination"], thread_id=rec.get("threadId"), bodyHash=h, staged=True, exit=0,
+        **({"surface": "app", "target": "A" * 32} if app else {}))
 if verb != "send":
     sys.exit(2)
 mid, rest = rest[0], rest[1:]
@@ -97,6 +116,10 @@ if not members and not (isinstance(rec.get("threadId"), str) and rec["threadId"]
     out(1, ok=False, sent=False, exit=1, error="the snapshot receipt has no threadId")
 if not ((fx / "box").exists() and (fx / "box").read_text() == h):
     out(1, ok=False, sent=False, exit=1, error="the compose box is not the staged draft")
+if "--dry-run" in rest:  # the read-back before an app send (#843): every check, no press
+    tab = rest[rest.index("--tab") + 1] if "--tab" in rest else "A" * 32
+    out(0, ok=True, result="dry-run", sent=False, id=mid, chat=rec["destination"], thread_id=rec.get("threadId"),
+        hash=h, target=tab)
 (fx / "box").write_text("")
 with (fx / "presses").open("a") as f:
     f.write(json.dumps({"id": mid, "threadId": rec.get("threadId"), "members": rec.get("members")}) + "\n")
@@ -107,6 +130,15 @@ if "mentions" in rec:  # drafts_sender.snapshot_approval: the chat binding is ec
                 mentions=rec["mentions"], attachments=[{"name": a["name"], "hash": a["hash"]} for a in rec["attachments"]])
     if members:
         appr["members"] = members
+if REAL:
+    try:
+        snap = real_sender.read_snapshot(mid, file)
+    except real_sender.SendRefused as e:
+        out(1, ok=False, sent=False, exit=1, error="real whosaid: %s" % e)
+    real = real_sender.snapshot_approval(snap)
+    if real != appr:
+        out(1, ok=False, sent=False, exit=1, error="real whosaid echoes %s, the stub %s" % (real, appr))
+    real_check("send")
 appr["session"] = None
 if (fx / "echo-short").exists():
     appr = {k: rec[k] for k in ("by", "words", "decision_id")}
@@ -150,18 +182,22 @@ class NewChatWhosaid(LivingBase):
         (stub / "whosaid").chmod(0o755)
         self.env["PATH"] = "%s:%s" % (stub, self.env["PATH"])
         (self.root / "chats.json").write_text("[]")
+        self.setcfg_teams({"stageTarget": "agent-tab"})
+
+    def setcfg_teams(self, teams):
+        """The whosaid config; teams {} is the default stage target, the desktop app first (#843)."""
         run = [sys.executable, str(self.root / "adapter.py")]
         self.configure(
             adapter={"format": "whosaid", "list": ["whosaid", "drafts", "list", "--all", "--json"],
                      "show": ["whosaid", "drafts", "show", "{id}", "--json"]},
-            teams={"stageTarget": "agent-tab"},
+            teams=teams,
             replies={"teams": {"command": run + ["read", "{thread}", "{since}"],
                                "find": ["whosaid", "teams", "find", "--members-file", "{members_file}", "--json"]}},
             send={"command": ["env", "WHOSAID_DRAFTS_SEND=1", "whosaid", "drafts", "send", "{id}", "--approval-file",
                               "{approval_file}"], "apps": ["teams"]})
 
-    def new(self, mid, *members, text="Kicking off the plan.\n", rc=0):
-        extra = [x for who in members for x in ("--member", who)]
+    def new(self, mid, *members, text="Kicking off the plan.\n", rc=0, attach=()):
+        extra = [x for who in members for x in ("--member", who)] + [x for p in attach for x in ("--attachment", p)]
         out = self.add(mid, text, *extra, thread=None, chat="Ann and Bo", rc=rc)
         if rc == 0:
             self.fleet("verify", mid)
@@ -195,6 +231,40 @@ class NewChatWhosaid(LivingBase):
         self.assertEqual((row["threadId"], row["createdChat"]), (made, made))
         self.send("d", rc=1)  # the approval is spent: one press
         self.assertEqual(len(self.rows("presses")), 1)
+        if os.environ.get("WHOSAID_REAL_LIB"):  # whosaid's own parsers took the stage file and the receipt
+            self.assertEqual((self.root / "real-checks").read_text().split(), ["stage-file", "send"])
+
+    def test_an_attachment_and_members_out_of_order_still_confirm(self):
+        page = self.root / "plan.html"
+        page.write_text("<p>plan</p>")
+        self.new("d", CY, ANN, attach=[str(page)])
+        self.approve("d")
+        self.send("d")
+        self.assertEqual([x["members"] for x in self.rows("presses")], [[CY, ANN]])
+        row = self.row("d")
+        self.assertEqual((row["state"], row["createdChat"]), ("sent", self.chats()[0]["thread"]))
+
+    def test_the_default_stage_target_stages_a_new_chat_in_the_app(self):
+        self.setcfg_teams({})
+        self.new("d", ANN, BO)
+        self.approve("d")
+        self.send("d")
+        self.assertIn("--app-only", self.rows("stage-argv")[0])
+        self.assertEqual([x["members"] for x in self.rows("presses")], [[ANN, BO]])
+        self.assertEqual(self.row("d")["createdChat"], self.chats()[0]["thread"])
+
+    def test_the_default_stage_target_stops_at_a_chat_they_already_have(self):
+        self.setcfg_teams({})
+        self.new("d", ANN, BO)
+        self.approve("d")
+        self.mode("find-misses")
+        (self.root / "chats.json").write_text(json.dumps([{"thread": OLD, "members": [ANN, BO]}]))
+        out = self.send("d", rc=1)
+        self.assertIn("--app-only", self.rows("stage-argv")[0])
+        self.assertEqual((self.rows("presses"), self.row("d")["state"]), ([], "verified"))
+        self.assertIn("members already have", out)
+        self.assertNotIn("Traceback", out)  # the app stager's Fail is the entry point's own Fail
+        self.assertEqual(len(self.rows("stage-argv")), 1)  # never retried in the agent's tab
 
     def test_the_next_draft_to_them_goes_to_the_chat_it_made(self):
         self.new("d", ANN, BO)

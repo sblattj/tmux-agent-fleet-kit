@@ -182,6 +182,10 @@ from pathlib import Path
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Run as a script, this is fleet_outbox to the modules that look it up (fleet_outbox_surface, fleet_outbox_tab): a second
+# copy would raise a Fail this entry point never catches (a traceback) and rebind them to its own globals (#948)
+if __name__ == "__main__":
+    sys.modules.setdefault("fleet_outbox", sys.modules[__name__])
 import fleet_decide_send as desk  # noqa: E402  the card, status and who records a send (issue #503)
 import fleet_outbox_living as living  # noqa: E402  merging, reminders, unclear deliveries, switches (issue #492)
 import fleet_outbox_refresh as refresh  # noqa: E402  claims, TTLs, the cheap ref check, events (issue #557)
