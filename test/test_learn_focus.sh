@@ -189,7 +189,7 @@ at "$S4" "$N3" bump L1 --priority 2 --until 2026-01-02T00:00:00Z >/dev/null
 eq "ACCEPT #106: a bumped manual row serves ahead of a newer manual request" "$(due_lids "$S4" "$N3")" "L1 L2"
 eq "  and after --until the manual stack is back in request order" "$(due_lids "$S4" 2026-01-02T00:00:00Z)" "L2 L1"
 # a sync after a bump keeps it (sync writes row versions from the latest row)
-at "$S4" "$N3" sync >/dev/null 2>&1
+at "$S4" "$N3" sync --force >/dev/null 2>&1
 eq "a sync after a bump keeps the priority order" "$(due_lids "$S4" "$N3")" "L1 L2"
 expect "  and the row still carries the bump" bash -c 'FLEET_STATE=$2 "$1" show L1 --json | jq -e ".priority==2 and .priorityUntil==\"2026-01-02T00:00:00Z\""' _ "$FL" "$S4"
 

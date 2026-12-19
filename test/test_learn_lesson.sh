@@ -38,7 +38,7 @@ EOF
 {"id":"Q1","at":"2026-01-08T08:00:00Z","from":"lane-a","question":"acme/widget#7: cap the upload retries?","options":["a","b"],"status":"answered","answer":"a"}
 {"id":"Q2","at":"2026-01-08T08:01:00Z","from":"lane-a","question":"acme/widget#7: how do retries log?","options":["a","b"],"status":"answered","answer":"b"}
 EOF
-  st "$s" sync >/dev/null 2>&1
+  st "$s" sync --force >/dev/null 2>&1
   st "$s" add --kind decision --origin fleet --source manual:docs --topic docs --quote "setup needs Python 3.8" --teach >/dev/null
 }
 

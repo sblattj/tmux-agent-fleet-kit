@@ -143,7 +143,7 @@ cat > "$S5/decisions-log.jsonl" <<'J'
 {"id":"Q5","at":"2026-05-01T00:00:00Z","asker":"widget-lane","verbatim":"cap PROJ-5 retries at 3, jittered backoff","relayedTo":["widget-lane"]}
 {"id":"Q6","at":"2026-05-01T00:00:01Z","asker":"widget-lane","verbatim":"PROJ-6 logs go to the shared bucket for a week","relayedTo":["widget-lane"]}
 J
-at "$S5" 2026-05-02T00:00:00Z sync >/dev/null 2>&1
+at "$S5" 2026-05-02T00:00:00Z sync --force >/dev/null 2>&1
 n_sync=$(FLEET_STATE=$S5 "$FL" list --json | jq length)
 [ "$n_sync" -ge 2 ] && pass "rebuild fixture: sync made rows from the decisions log" || fail "rebuild fixture: sync rows (got $n_sync)"
 lid_q6=$(FLEET_STATE=$S5 "$FL" list --json | jq -r '[.[]|select(.quote|test("PROJ-6"))][0].lid')
@@ -201,7 +201,7 @@ expect "  control: autoPrompt is off while the manual stack is empty" bash -c 'j
 FLEET_STATE=$S6 "$FL" add --kind doc --origin fleet --source manual:man --topic t --title "Which rule covers the dock?" --quote "the dock rule covers every berth" --manual >/dev/null
 FLEET_STATE=$S6 "$FL" add --kind decision --origin fleet --source manual:gen --topic t --quote "Berthing moves to the north quay" --teach >/dev/null
 expect "autoPrompt: a new untitled auto card takes the command's question" bash -c 'jq -se "map(select(.lid==\"L3\" and .format==\"recall\"))[0] | .prompt==\"Which rule now covers Berthing?\" and .genPrompt==\"Which rule now covers Berthing?\"" "$1"' _ "$S6/learn/cards.jsonl"
-FLEET_STATE=$S6 "$FL" sync >/dev/null 2>&1
+FLEET_STATE=$S6 "$FL" sync --force >/dev/null 2>&1
 expect "  the generated prompt survives a card refresh" bash -c 'jq -se "map(select(.lid==\"L3\" and .format==\"recall\"))[0].prompt==\"Which rule now covers Berthing?\"" "$1"' _ "$S6/learn/cards.jsonl"
 expect "  control: a manual row keeps its own title" bash -c 'jq -se "map(select(.lid==\"L2\" and .format==\"recall\"))[0].prompt==\"Which rule covers the dock?\"" "$1"' _ "$S6/learn/cards.jsonl"
 cfg "$tmp/bad.py" 5
