@@ -15,9 +15,10 @@ irm https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/install/
 What the person sees:
 
 1. A few sentences saying what will happen. The setup asks no questions.
-2. One Windows permission prompt, to install WSL: choose Yes. A PC that already has WSL shows none. Git for
-   Windows goes in this user's own folder, without a second prompt.
-3. Perhaps a request to restart Windows. After signing in again the setup opens and carries on by itself.
+2. Two Windows permission prompts, one to install WSL and one to install Git: choose Yes both times. A PC that already
+   has one of them shows no prompt for it. The `-Wsl1` option can ask once more, to turn WSL 1 on.
+3. Perhaps a request to restart Windows. After signing in again the setup opens and carries on by itself. If it has
+   not opened after a minute, paste the same line again: it picks up where it stopped.
 4. Ten numbered steps, then a list of checks, each `PASS`, `FAIL` or `SKIP`. A skipped check says why and is not a
    pass. Fleet UI and the browser may open and close by themselves; the setup then minimizes what it opened.
 5. `done`, and one step left for the person: open Ubuntu and type `fleet start`. The first time it opens Claude for

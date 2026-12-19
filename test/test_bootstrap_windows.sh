@@ -114,7 +114,7 @@ EOS
 cat > "$FB/winget" <<'EOS'
 #!/usr/bin/env bash
 echo "WINGET ${__COMPAT_LAYER:-none} $*" >> "$W/winget.log"
-while [ $# -gt 1 ]; do [ "$1" != --location ] || { mkdir -p "$2/cmd"; : > "$2/cmd/git.exe"; }; shift; done
+mkdir -p "$W/../local/Programs/Git/cmd"; : > "$W/../local/Programs/Git/cmd/git.exe"
 EOS
 # the open windows of browsers and the app, one process id per line; `min ID` is the minimize
 cat > "$FB/windows" <<'EOS'
@@ -206,10 +206,10 @@ run() { pw -File "$PS1F" "$@"; }
 runc() { pw -Command "& '$PS1F' $1; exit \$LASTEXITCODE"; }
 pw() {
   out=$(cd "$T" && env W="$W" FLEET_WIN_WSL="$FB/wsl" FLEET_WIN_ELEVATE="$FB/elevate" FLEET_WIN_START="$FB/start" \
-    FLEET_WIN_CLAUDE_INSTALL="$FB/claude-install" FLEET_WIN_WINGET="$FB/winget" FLEET_WIN_RUNONCE="$W/runonce" FLEET_WIN_USERPATH="$W/userpath" FLEET_WIN_RESTART_PENDING="$W/pending" \
+    FLEET_WIN_CLAUDE_INSTALL="$FB/claude-install" FLEET_WIN_WINGET="$FB/winget" FLEET_WIN_RUNONCE="${RUNONCE:-$W/runonce}" FLEET_WIN_RUNONCE_WAIT="${RUNONCEWAIT:-0.2}" FLEET_WIN_USERPATH="$W/userpath" FLEET_WIN_RESTART_PENDING="$W/pending" \
     FLEET_WIN_HOME="$WH" FLEET_WIN_LOCALAPPDATA="$WL" FLEET_WIN_BROWSER_ROOTS="$WB" FLEET_WIN_BUILD="${BUILD:-26100}" \
     FLEET_WIN_CLAUDE_CMD=fleet-test-no-claude FLEET_WIN_GIT_CMD="${GITCMD:-bash}" FLEET_KIT_RAW=https://kit.invalid/raw \
-    FLEET_WIN_STARTER_URL=https://kit.invalid/raw/install/windows/bootstrap.ps1 \
+    FLEET_WIN_STARTER_URL="${STARTER:-https://kit.invalid/raw/install/windows/bootstrap.ps1}" \
     FLEET_WIN_DESKTOP="$WD" FLEET_WIN_APP_API="$API/$WN" FLEET_WIN_APP_SETUP="$FB/setup-run" FLEET_WIN_APP_CTL="$FB/app" \
     FLEET_WIN_APP_VERSION="$W/appver" FLEET_WIN_CURL="$FB/wincurl" FLEET_WIN_LISTEN="$FB/listen" FLEET_WIN_WINDOWS="$FB/windows" FLEET_WIN_METRICS="$W/metrics" FLEET_WIN_CLOSE_WAIT=0 \
     FLEET_WIN_HUB_WAIT="${HUBWAIT:-10}" USERNAME="${WUSER:-Sam.Doe}" COMPUTERNAME=FRONTDESK-PC USERPROFILE="$WH" \
@@ -252,6 +252,33 @@ label="resume.ps1 keeps the kit scripts' source (FLEET_KIT_RAW) across the resta
 label="resume.ps1 keeps -LinuxUser and -Browser"; grep -qF -- "-LinuxUser 'sam'" "$RS" && grep -qF -- "-Browser 'edge'" "$RS"; check [ $? = 0 ]
 label="the saved copy is this script"; check cmp -s "$PS1F" "$WL/fleet-bootstrap/bootstrap.ps1"
 label="no distro install before the restart"; check [ ! -e "$W/distros" ]
+label="if no window opens after the restart, it says what to do"; check has "$out" "paste the same line again: it picks up where it stopped"
+
+# ---- B0. the entry that reopens the setup does not stay: written again, and never promised when it is not there
+(
+world eaten; touch "$W/reboot"
+( n=0; until [ -s "$W/runonce" ] || [ $n -ge 1200 ]; do sleep 0.05; n=$((n + 1)); done; rm -f "$W/runonce"; echo gone > "$W/eaten" ) & eater=$!
+RUNONCEWAIT=4 run -Yes; wait "$eater"
+label="the resume entry is removed once: it is written again"; [ "$rc" = 3 ] && [ -e "$W/eaten" ] && [ -s "$W/runonce" ] && has "$out" "carries on by itself"; check [ $? = 0 ]
+world neverkept; touch "$W/reboot"
+RUNONCE=/dev/null run -Yes
+last=$(printf '%s\n' "$out" | sed -n '/==> restart Windows now/,$p')
+label="the resume entry never stays: it does not promise to carry on by itself"; [ "$rc" = 3 ] && [ -n "$last" ] && no has "$last" "carries on by itself"; check [ $? = 0 ]
+label="and says to paste the same line again after signing in"; has "$last" "after you sign in again, open PowerShell and paste the same line again"; check [ $? = 0 ]
+# the line pasted again after the restart, with no entry to reopen it: both lines, as text, with no options kept for them
+for kind in plain wsl1; do
+  if [ $kind = plain ]; then line="Get-Content -Raw '$PS1F' | iex"; v=2; else line="& ([scriptblock]::Create((Get-Content -Raw '$PS1F'))) -Wsl1"; v=1; fi
+  world "again$kind"; release 0.2.0; touch "$W/reboot"; [ $kind = plain ] || touch "$W/installed" "$W/nowsl1"
+  cp "$PS1F" "$T/api/$WN/bootstrap.ps1"; STARTER="$API/$WN/bootstrap.ps1" pw -Command "$line; exit \$LASTEXITCODE"
+  label="$kind line pasted: stops for the restart, saves itself, names the fallback"; [ "$rc" = 3 ] && [ -s "$W/runonce" ] && cmp -s "$PS1F" "$WL/fleet-bootstrap/bootstrap.ps1" && has "$out" "paste the same line again: it picks up where it stopped"; check [ $? = 0 ]
+  rm -f "$W/runonce" "$W/reboot" "$W/pending"; : > "$W/elevate.log"
+  pw -Command "$line; exit \$LASTEXITCODE"
+  label="$kind line pasted again after the restart: picks up and finishes, WSL asked for no second time"; [ "$rc" = 0 ] && grep -qx "Ubuntu $v" "$W/distros" && [ ! -s "$W/elevate.log" ] && has "$out" "==> done."; check [ $? = 0 ]
+done
+world offline; touch "$W/reboot"; pw -Command "Get-Content -Raw '$PS1F' | iex; exit \$LASTEXITCODE"
+label="it cannot save itself for the restart: still asks for it, and says to paste the line again"; [ "$rc" = 3 ] && no has "$out" FAIL && no has "$(printf '%s\n' "$out" | sed -n '/==> restart Windows now/,$p')" "carries on by itself" && has "$out" "paste the same line again: it picks up"; check [ $? = 0 ]
+exit "$fails"
+); fails=$((fails + $?))
 
 # ---- B1. the restart is pending but WSL answers as if it were ready (Windows 11 26300): still exit 3, never a FAIL
 (
@@ -458,7 +485,7 @@ label="the resumed run hands bootstrap.sh the list, not one joined string"; chec
 world plain; release 0.2.0; touch "$W/installed"; : > "$WB/Google/Chrome/Application/chrome.exe"
 pw -Command "Get-Content -Raw '$PS1F' | iex; exit \$LASTEXITCODE"
 label="the pasted line exits 0"; check [ "$rc" = 0 ]
-for want in "asks for permission" "restart" "carries on by itself" "paste the same line again"; do
+for want in "asks for permission twice, once for WSL and once for Git" "restart" "carries on by itself" "paste the same line again"; do
   label="it says up front: $want"; check has "$(printf '%s\n' "$out" | sed -n '1,/==> /p')" "$want"
 done
 label="the Linux user comes from the Windows name"; check grep -q "default=samdoe" "$(script_with useradd)"
@@ -531,8 +558,7 @@ run -NoClaude
 label="a failed app install is exit 1 and a FAIL line"; [ "$rc" = 1 ] && has "$out" "FAIL The Fleet UI installer stopped (exit 2)"; check [ $? = 0 ]
 label="and the rest still runs to a report"; check grep -q 'PASS  The fleet and its tools are in Ubuntu' "$REP"
 ready nogit; GITCMD=fleet-test-no-git run
-label="git missing: installed unelevated, in this user's own folder, so no second permission prompt"; check grep -qF -- "WINGET RunAsInvoker install --id Git.Git -e --source winget --scope user --location $WL/Programs/Git " "$W/winget.log"
-label="git missing: only its installer runs unelevated"; check no grep -q 'COMPAT_LAYER' "$W/scripts"/*.sh
+label="git missing: it says Windows asks for permission, then installs Git"; has "$out" "Windows now asks for permission to install Git: choose Yes" && grep -qF -- "WINGET none install --id Git.Git -e --source winget --scope user --accept" "$W/winget.log"; check [ $? = 0 ]
 : > "$W/winget.log"; GITCMD=fleet-test-no-git run
 label="git there but not on this window's PATH: a rerun does not install it again"; [ ! -s "$W/winget.log" ] && has "$out" "ok: git: $WL"; check [ $? = 0 ]
 ready noapp; release 0.2.0
