@@ -325,6 +325,7 @@ def lanes(ctx):
             "pane": pane,
             "view": "chat" if cli == "claude" else "terminal",
             "sessionId": e.get("session_id") or None,
+            "laneId": e.get("laneId") or None,
             "dir": _home_free(e.get("dir")),
             "at": e.get("at"),
             "lastAt": last_at(transcript_file(ctx, e)),

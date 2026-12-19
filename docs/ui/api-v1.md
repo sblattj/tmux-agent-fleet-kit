@@ -46,8 +46,8 @@ is not 1, and hides any control whose feature is missing.
   "retired": [],
   "lanes": [
     {"name": "ROUTE", "role": "route", "cli": "claude", "status": "live", "activity": "idle", "unread": 0,
-     "pane": "%3", "view": "chat", "sessionId": "1111...", "dir": "~/code/kit", "at": "2026-11-30T20:00:00Z",
-     "lastAt": "2026-11-30T20:14:02Z"}
+     "pane": "%3", "view": "chat", "sessionId": "1111...", "laneId": "5b63...", "dir": "~/code/kit",
+     "at": "2026-11-30T20:00:00Z", "lastAt": "2026-11-30T20:14:02Z"}
   ]
 }
 ```
@@ -66,6 +66,8 @@ is not 1, and hides any control whose feature is missing.
 - `unread`: lines in `inbox/<name>.jsonl` past `inbox/<name>.cursor` (`fleet_mesh.read_cursor`).
 - `view`: `chat` for `cli: "claude"`, `terminal` for everything else (codex and opencode lanes start terminal-only,
   Q336).
+- `laneId` (#992) stays the same when a lane is parked and reopened, and differs for a new lane under an old name, or
+  `null`. The client keeps half-typed text by it; a hub before #992 does not send it, and then the name is used.
 - `dir` is shown with the home directory replaced by `~`.
 - `lastAt`: the newest timestamp in the lane's transcript, or `null`.
 
