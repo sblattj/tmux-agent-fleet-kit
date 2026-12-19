@@ -243,6 +243,8 @@ describe("shared", () => {
   });
   test("formats", () => {
     expect([0, 999, 1000, 15_100_000, 999_950, 123_456, 1_200_000_000].map(tokens)).toEqual(["0", "999", "1k", "15.1M", "1M", "123k", "1.2B"]);
+    // a tile has room for about five characters, so nothing gets longer than that
+    expect([999e12, 999.6e12, 1e15, Number.MAX_VALUE].map(tokens)).toEqual(["999T", "999T+", "999T+", "999T+"]);
     expect([null, undefined, -1, Number.NaN].map(tokens)).toEqual(["unknown", "unknown", "unknown", "unknown"]);
     expect([30, 720, 7200, 200_000].map(span)).toEqual(["1m", "12m", "2h", "2d"]);
     expect(oneLine("a\u202eb\n c\u0000")).toBe("ab c");
