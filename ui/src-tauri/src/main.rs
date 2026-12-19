@@ -10,6 +10,7 @@
 // (lib/fleet_app.py), so every app action has a pane command (Q698):
 //   - native notifications from `fleet app notify --json` every 20 s (deduped in the fleet state dir, so a restart
 //     or a second front end never fires the same call or lesson twice). FLEET_UI_NOTIFY=0 turns the loop off.
+//   - FLEET_UI_BACKGROUND=1 (macOS, with `open -g`) opens the app without taking the focus.
 //   - the View menu: Cmd/Ctrl+0 opens <hub>/app/ with a fresh token, Cmd/Ctrl+1..9 forward to the web client's own
 //     tab shortcuts (a native accelerator takes the keystroke before the page sees it, see tab_key_js), Cmd+R
 //     reloads.
@@ -790,6 +791,13 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     Menu::with_items(app, &[&app_menu, &edit, &view, &desks, &window])
 }
 
+/// FLEET_UI_BACKGROUND=1 with `open -g`: the app opens behind what you are doing (macOS). Without it the app comes to
+/// the front by itself, whatever `open -g` asked for.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn in_background(v: Option<&str>) -> bool {
+    v == Some("1")
+}
+
 fn on_menu(app: &AppHandle, id: &str) {
     if id == "home" {
         open_hub(app.clone());
@@ -807,7 +815,10 @@ fn on_menu(app: &AppHandle, id: &str) {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.activate_ignoring_other_apps(!in_background(std::env::var("FLEET_UI_BACKGROUND").ok().as_deref()));
+    builder
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let h = app.handle().clone();
@@ -828,13 +839,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        app_url, desk_accel, desk_target, hub_wait, parse_wsl_list, pick_distro, resolve_kit_root, same_page,
+        app_url, desk_accel, desk_target, hub_wait, in_background, parse_wsl_list, pick_distro, resolve_kit_root, same_page,
         shortcut_id, start_plan,
         tab_key_js, wsl_args,
         wsl_probe_args, wsl_setup_text, wsl_state, Desk, HubUrl, Note, Start, Url, WslState, NO_KIT, STARTER_DISTRO,
     };
     use std::cell::Cell;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn background_only_when_asked() {
+        assert!(in_background(Some("1")));
+        assert!(!in_background(None) && !in_background(Some("")) && !in_background(Some("0")));
+    }
 
     /// A fresh scratch dir per test (no tempfile crate).
     fn scratch(tag: &str) -> PathBuf {
