@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet desks restart` makes a resumed desk invoke its desk skill again when the skill file changed since the session last loaded it (fixes #970, refs #920). Claude Code keeps the text a skill had when the session invoked it, re-attaches that same copy after every compaction, and a resume loads nothing, so a desk ran on the skill text of its first start through every kit update. Before the stop the runner reads the desk's transcript for the last copy of its desk skill (DECIDE: `running-the-decisions-desk`) and compares it with the file now (new `lib/fleet_desk_skill.py`); when it differs, or the session never loaded the skill, the resume prompt tells the desk to invoke it again (after the #246 re-arm lines, when there are any). The log gets a `SKILL-CURRENT ok|stale|unchecked` line and the outcome line says when the prompt asked for the reload. A move, and a desk on another CLI, are unchanged.
+
 ## v1.0.37 (2026-12-19)
 
 ### Added
