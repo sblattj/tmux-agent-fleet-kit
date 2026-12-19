@@ -276,6 +276,9 @@ struct Desk {
     alive: bool,
     pane: String,
     key: String,
+    /// The app shows this desk on its own CMD tab, not on the page at `url` (#985). Older kits don't say.
+    #[serde(default)]
+    cmd: bool,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -577,14 +580,44 @@ fn desk_list(start: bool) -> Result<Vec<Desk>, String> {
     serde_json::from_str(&raw).map_err(|e| format!("bad fleet app output: {}", e))
 }
 
-/// Point the window at one legacy desk page (`fleet app serve --json` starts the hub when it is down).
+/// Where a Desks menu item goes: the app page (it opens on the CMD tab) for a `cmd` desk, else the desk's own page.
+fn desk_target(d: &Desk) -> Result<Url, String> {
+    match (d.alive, d.url.as_deref()) {
+        (true, Some(u)) if d.cmd => app_url(u),
+        (true, Some(u)) => Url::parse(u).map_err(|e| e.to_string()),
+        _ => Err(format!("{} is not running; in the pane: {}", d.title, d.pane)),
+    }
+}
+
+/// True when the window already shows `target`, whatever its #fragment.
+fn same_page(now: &Url, target: &Url) -> bool {
+    let (mut a, mut b) = (now.clone(), target.clone());
+    a.set_fragment(None);
+    b.set_fragment(None);
+    a == b
+}
+
+/// Show the app page's CMD tab. A page that is already open only switches tabs, so a half-typed answer stays.
+fn show_cmd(app: &AppHandle, target: Url) -> Result<(), String> {
+    let w = app.get_webview_window("main").ok_or("no main window")?;
+    if !w.url().map(|now| same_page(&now, &target)).unwrap_or(false) {
+        return navigate(app, target);
+    }
+    w.eval(tab_key_js(1, cfg!(target_os = "macos"))).map_err(|e| e.to_string())?;
+    w.show().ok();
+    Ok(())
+}
+
+/// Point the window at one desk (`fleet app serve --json` starts the hub when it is down).
 fn open_desk(app: AppHandle, name: String) {
     std::thread::spawn(move || {
         let res = desk_list(true).and_then(|list| {
             let d = list.into_iter().find(|d| d.name == name).ok_or(format!("no desk {}", name))?;
-            match (d.alive, d.url) {
-                (true, Some(u)) => navigate(&app, Url::parse(&u).map_err(|e| e.to_string())?),
-                _ => Err(format!("{} is not running; in the pane: {}", d.title, d.pane)),
+            let target = desk_target(&d)?;
+            if d.cmd {
+                show_cmd(&app, target)
+            } else {
+                navigate(&app, target)
             }
         });
         if let Err(e) = res {
@@ -795,9 +828,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        app_url, desk_accel, hub_wait, parse_wsl_list, pick_distro, resolve_kit_root, shortcut_id, start_plan,
+        app_url, desk_accel, desk_target, hub_wait, parse_wsl_list, pick_distro, resolve_kit_root, same_page,
+        shortcut_id, start_plan,
         tab_key_js, wsl_args,
-        wsl_probe_args, wsl_setup_text, wsl_state, Desk, HubUrl, Note, Start, WslState, NO_KIT, STARTER_DISTRO,
+        wsl_probe_args, wsl_setup_text, wsl_state, Desk, HubUrl, Note, Start, Url, WslState, NO_KIT, STARTER_DISTRO,
     };
     use std::cell::Cell;
     use std::path::{Path, PathBuf};
@@ -901,6 +935,43 @@ mod tests {
     #[test]
     fn app_url_needs_a_token() {
         assert!(app_url("http://127.0.0.1:7343/").is_err());
+    }
+
+    fn desk(extra: &str) -> Desk {
+        serde_json::from_str(&format!(
+            "{{\"name\": \"decisions\", \"title\": \"Decisions\", \"key\": \"1\", \"pane\": \"fleet decisions tui\", \
+             \"url\": \"http://127.0.0.1:7343/decide/?t=abc\"{}}}",
+            extra
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn decisions_opens_the_app_page() {
+        let d = desk(", \"alive\": true, \"cmd\": true");
+        assert_eq!(desk_target(&d).unwrap().as_str(), "http://127.0.0.1:7343/app/?t=abc");
+    }
+
+    #[test]
+    fn a_desk_without_the_flag_opens_its_own_page() {
+        let d = desk(", \"alive\": true");
+        assert_eq!(desk_target(&d).unwrap().as_str(), "http://127.0.0.1:7343/decide/?t=abc");
+    }
+
+    #[test]
+    fn a_desk_that_is_down_names_its_pane_command() {
+        let d = desk(", \"alive\": false, \"cmd\": true");
+        assert_eq!(desk_target(&d).unwrap_err(), "Decisions is not running; in the pane: fleet decisions tui");
+    }
+
+    #[test]
+    fn same_page_ignores_only_the_fragment() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let app = u("http://127.0.0.1:7343/app/?t=abc");
+        assert!(same_page(&u("http://127.0.0.1:7343/app/?t=abc#x"), &app));
+        assert!(!same_page(&u("http://127.0.0.1:7343/decide/?t=abc"), &app));
+        assert!(!same_page(&u("http://127.0.0.1:7343/app/?t=old"), &app)); // a restarted hub has a new token
+        assert!(!same_page(&u("tauri://localhost/"), &app));
     }
 
     #[test]

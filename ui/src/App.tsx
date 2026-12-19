@@ -3,8 +3,9 @@
 // /health handshake at the api-v1.md intervals, and the active tab. Owner: lead (fe-shell wires the tab bar lanes and the shortcuts).
 import { useEffect, useMemo, useState, type JSX } from "react";
 import { poll, type Api } from "./api/client";
-import type { AuthState, Call, DeskSlot, Health, LanesState, TabSpec } from "./api/types";
+import type { AuthState, CallsState, DeskSlot, Health, LanesState, TabSpec } from "./api/types";
 import { FeaturesContext, HEALTH_MS, HubTooOld, featureSet } from "./api/features";
+import { useCallNotifications } from "./calls/notify";
 import { AuthBanner } from "./shell/AuthBanner";
 import { TabBar } from "./shell/TabBar";
 import { Workspace } from "./shell/Workspace";
@@ -36,7 +37,8 @@ export function buildTabs(lanes: LanesState | null): TabSpec[] {
 
 export function App(p: { api: Api }): JSX.Element {
   const [lanes, setLanes] = useState<LanesState | null>(null);
-  const [calls, setCalls] = useState<Call[]>([]);
+  const [calls, setCalls] = useState<CallsState | null>(null);
+  const [target, setTarget] = useState<string | null>(null); // the call a clicked notification opens
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [active, setActive] = useState("cmd");
   const [health, setHealth] = useState<Health | null>(null);
@@ -44,7 +46,7 @@ export function App(p: { api: Api }): JSX.Element {
   useEffect(() => {
     const stops = [
       poll(() => p.api.lanes(), LANES_MS, setLanes),
-      poll(() => p.api.calls(), CALLS_MS, (c) => setCalls(c.calls)),
+      poll(() => p.api.calls(), CALLS_MS, setCalls),
       poll(() => p.api.auth(), AUTH_MS, setAuth),
       // The handshake: a restarted hub may bring other features, so keep asking.
       poll(() => p.api.health(), HEALTH_MS, setHealth),
@@ -67,6 +69,16 @@ export function App(p: { api: Api }): JSX.Element {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [tabs]);
+
+  useCallNotifications(calls, (id) => {
+    setActive("cmd");
+    setTarget(id);
+  });
+  useEffect(() => {
+    if (!target) return;
+    document.querySelector(`[data-call="${CSS.escape(target)}"]`)?.scrollIntoView({ block: "center" });
+    setTarget(null);
+  }, [target]);
 
   return (
     <FeaturesContext.Provider value={features}>

@@ -65,6 +65,12 @@ export function createMockApi(): Api {
       const typed = "letter" in body ? `${call?.num ?? id}${body.letter}` : `${id}: ${body.text}`;
       return ok("typed", { typed });
     },
+    snooze: async (id) => ({ ok: true, id, snoozedUntil: "2026-12-02T14:02:00Z" }),
+    retryRelay: async (id) => ({ ok: true, id, delivery: {}, status: "relayed" }),
+    refreshAll: async () => ({ at: "2026-12-01T14:02:00Z", rows: [], ungrounded: 0, errors: [] }),
+    refreshResults: async () => ({ rows: [] }),
+    refreshChoose: async () => ({ ok: true }),
+    refreshConfirm: async () => ({ ok: true }),
     auth: async () => copy(auth),
     tell: () => ok("delivered"),
     auto: async () => ({ desks: copy(switches) }),

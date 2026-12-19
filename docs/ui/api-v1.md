@@ -153,7 +153,10 @@ Right PageUp PageDown Home End C-c C-d C-l C-u C-r Space`. A literal is at most 
    "options": [{"letter": "a", "text": "build on that split", "rec": true, "downside": null},
                {"letter": "b", "text": "Tauri calls tmux directly", "rec": false, "downside": null}],
    "openedAt": "2026-12-01T03:31:22Z", "refreshedAt": null, "ageText": "asked 3h ago, not refreshed", "stale": false,
-   "ttl": "24h", "dueAt": "2026-12-02T03:31:22Z", "subject": null, "sourceTag": null, "policy": null}]}
+   "ttl": "24h", "dueAt": "2026-12-02T03:31:22Z", "subject": null, "sourceTag": null, "policy": null,
+   "allow": ["pick", "edit", "own", "snooze", "refuse"]}],
+ "snoozed": 1, "notify": true, "retries": [
+  {"id": "Q340", "question": "Keep the old name?", "verbatim": "340a", "relayedTo": ["demo-api"], "badge": "failed"}]}
 ```
 
 Issue #140: `openedAt`, `refreshedAt` (null until the asker refreshes), `ageText` (`asked 3h ago, not refreshed`, or
@@ -169,11 +172,28 @@ The open rows of `decisions.jsonl` (`status: "open"`), oldest first. `options` c
 from the question text when it is empty (`fleet_decisions.split_inline`, then `fleet_mesh.parse_option`). In that
 case `question` is the stem. `rec` is a flag and never a position (#59).
 
+For the card buttons (#985): `allow` is what the human may do with the call now, as on the older page (only `snooze` on a
+call with conflicting versions, `snooze` and `refuse` once its facts changed). `snoozed` counts the hidden calls, which
+are not in `calls`. `notify` is `decisions-ui.json`'s setting. `retries` lists answered calls whose relay is `failed` or
+`queued`, newest first. An older hub sends none of these, and neither does one that can't read the store they come
+from; the client then hides the buttons.
+
+The buttons post to the older page's own routes, on the same origin with the same `X-Fleet-Token`, Host and Origin
+checks, so both pages leave the same state. Errors are `{"error": "<sentence>"}` with 400, 404 or 409.
+
+| Route | Body | Answer |
+|---|---|---|
+| `POST /decide/api/snooze` | `{"id": "Q342", "when": "1d"}` | `{"ok", "id", "snoozedUntil"}` |
+| `POST /decide/api/retry` | `{"id": "Q340"}` | `{"ok", "id", "delivery", "status"}` |
+| `POST /decide/api/refresh`; `GET` reads the last one | `{}` | `{"at", "request", "rows", "ungrounded", "errors"}` |
+| `POST /decide/api/refresh/choose` | `{"id": "Q342", "choice": "B"}` | `{"ok", "id", "choice"}` |
+| `POST /decide/api/refresh/confirm`, only after choosing B | `{"id": "Q342"}` | the recorded answer |
+
 ### `POST /api/v1/calls/<id>/answer` with body `{"letter": "a"}` or `{"text": "free form"}`
 
 This types the answer into the pane of the `decide` desk, through the same path as `/input` with `submit: true`. A
 letter types `<num><letter>` (`342a`). Text types `<id>: <text>` (`Q342: free form`). The response is `/input`'s, plus
-`{"typed": "<what was typed>"}`. The UI never writes the decisions log; DECIDE records the answer as it does for any
+`{"typed": "<what was typed>"}`. This route never writes the decisions log; DECIDE records the answer as it does for any
 answer the human types (Q339). `404 {"error":"no_call"}` when the id is not open. `400 {"error":"bad_letter"}` when the
 letter is not one of the call's options.
 

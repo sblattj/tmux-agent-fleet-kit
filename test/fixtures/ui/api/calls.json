@@ -30,7 +30,14 @@
    "dueAt": "2026-12-01T19:10:00Z",
    "subject": null,
    "sourceTag": null,
-   "policy": null
+   "policy": null,
+   "allow": [
+    "pick",
+    "edit",
+    "own",
+    "snooze",
+    "refuse"
+   ]
   },
   {
    "id": "Q902",
@@ -66,7 +73,17 @@
    "dueAt": "2026-12-01T19:11:00Z",
    "subject": null,
    "sourceTag": null,
-   "policy": null
+   "policy": null,
+   "allow": [
+    "pick",
+    "edit",
+    "own",
+    "snooze",
+    "refuse"
+   ]
   }
- ]
+ ],
+ "snoozed": 0,
+ "notify": true,
+ "retries": []
 }

@@ -72,7 +72,21 @@ recommended option says **(rec)**; that comes from the call's own rec flag, neve
 - A click types the short answer into DECIDE's pane, for example `901a`, and shows what it typed.
 - The free-form box under the options types `Q901: <your text>` instead.
 - DECIDE then records the answer the same way as when you type it in the pane. The UI never writes the decisions log.
+- **Snooze 1d**, after the box, hides the call for a day, as `snooze 901` does in DECIDE's queue. A call that does not
+  allow snoozing has no button.
 - With many open calls the cards scroll inside their own box, so DECIDE's chat keeps at least half the column.
+
+A row of small buttons sits above the cards, and stays when no call is open:
+
+- **Refresh all** sends ROUTE a message to have every live lane re-sync, then looks for answers given elsewhere and
+  lists them. For each, **Keep A** leaves the call open; **Use B**, then **Confirm B**, records the found answer.
+  **Results** shows the last list again.
+- **Notify** asks the browser to allow a desktop notification per new call; a click on one opens the call. The desktop
+  app sends its own, so there the button only says so.
+- **N to retry** shows only when an answer did not reach its lane. It lists those answers, each with **Retry**.
+- `+N snoozed` counts the calls that are hidden for now.
+
+These are the buttons of the older decisions page, on the same hub routes. That page stays at `/decide/`.
 
 ## Tell ROUTE
 
@@ -88,8 +102,9 @@ seconds (default 300).
 ## What the UI will never do
 
 - It never launches, parks, stops or reopens a lane (Q341). Those stay ROUTE's; ask through "tell ROUTE".
-- It never writes `decisions.jsonl`, `decisions-log.jsonl` or the auth log (Q339). A call answer is typed into
-  DECIDE's pane, and DECIDE records it.
+- It never records your answer itself (Q339): a pick or free-form answer is typed into DECIDE's pane, and DECIDE
+  records it. It never writes the auth log. Snooze, Retry, and Confirm B after a Refresh all do change the decisions
+  store, through the same hub code as the older decisions page.
 - It never types over text already in a lane's input box, and never queues text for later.
 - It never listens beyond loopback. Remote use is `fleet app tunnel` (ssh -L).
 
@@ -98,8 +113,8 @@ too old" bar; update the kit and restart `fleet ui`. A control whose feature the
 composer without `input`, no tell-ROUTE box without `tell`, no call cards without `answer`, no Chat/Terminal toggle
 without `transcript` or `screen`, and a read-only terminal without `keys`.
 
-Every write the UI makes is something you could type yourself: text into a pane, allowed keys into a pane, or a
-message to ROUTE.
+Every write the UI makes is something you could do yourself: text into a pane, allowed keys into a pane, a message to
+ROUTE, or `fleet decisions snooze`, `refresh` and `retry`.
 
 ## Troubleshooting
 

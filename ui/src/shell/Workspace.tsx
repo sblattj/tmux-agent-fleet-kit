@@ -3,7 +3,7 @@
 // the composer and the tell-ROUTE box. Owner: fe-shell.
 import type { CSSProperties, JSX } from "react";
 import type { Api } from "../api/client";
-import type { Call, DeskSlot, LanesState, TabSpec } from "../api/types";
+import type { CallsState, DeskSlot, LanesState, TabSpec } from "../api/types";
 import { Composer } from "../compose/Composer";
 import { TellRoute } from "../compose/TellRoute";
 import { CallCards } from "../calls/CallCards";
@@ -13,7 +13,7 @@ import { useFeature } from "../api/features";
 import { AUTH_PANE_SHARE } from "./status";
 import "./shell.css";
 
-export function Workspace(p: { tab: TabSpec; lanes: LanesState; calls: Call[]; api: Api }): JSX.Element {
+export function Workspace(p: { tab: TabSpec; lanes: LanesState; calls: CallsState | null; api: Api }): JSX.Element {
   const canAnswer = useFeature("answer");
   const canInput = useFeature("input");
   const canTell = useFeature("tell");
@@ -32,7 +32,11 @@ export function Workspace(p: { tab: TabSpec; lanes: LanesState; calls: Call[]; a
           </div>
           <div className="col col-right">
             {desk("decide", "pane-grow pane-decide", {
-              above: p.calls.length && canAnswer ? <CallCards calls={p.calls} api={p.api} /> : undefined,
+              // with no open call the row of buttons stays (#985); an older hub has none, so there it is just the cards
+              above:
+                canAnswer && p.calls && (p.calls.calls.length || p.calls.notify !== undefined) ? (
+                  <CallCards calls={p.calls.calls} api={p.api} tools={p.calls} />
+                ) : undefined,
             })}
           </div>
         </div>

@@ -9,6 +9,10 @@
 - A lane that makes the same tool call with the same result 4 times or more in a row, with no file changed, is reported to ROUTE and DECIDE, one line each (fixes #982). One lane repeated the same `ls` and `wc` check every 40 seconds and never compacted, so nothing noticed. Report only; the count is `[compact_loop] repeats`, `0` is off.
 - Parking a worker whose goal is not met leaves DECIDE one `PARKED-UNMET` line with the reason when a call of the human's authorized the lane (refs #975). None for a lane that waits, is done or retired, or comes right back.
 
+- Fleet UI: the call cards on the CMD tab have the older decisions page's buttons (refs #985). Before this, snoozing a call, refreshing every lane, retrying a failed relay or turning on browser notifications meant opening `/decide/`. Each card that allows it has `Snooze 1d`; one small row above the cards, there with no open call too, has Refresh all with its results (keep the call open, or use the found answer in two clicks), Notify, the snoozed count, and the relays to retry when there are any. They post to the older page's own routes, so both pages leave the same state, and `GET /api/v1/calls` gains `allow`, `snoozed`, `notify` and `retries`.
+- Fleet UI app: Decisions in the Desks menu, by click or shortcut, shows the CMD tab instead of the older page, on every OS (fixes #985). `fleet app urls --json` rows gain `cmd`. The older page still opens at `/decide/`.
+
+
 ### Fixed
 
 - With lessons off, the default, LEARN no longer syncs or notifies by itself (fixes #977). The schedule's `learn` job ran `fleet learn sync` every 30 minutes on every box, since no `learn` entry in auto.json counted as on: it polled each configured source and wrote lesson rows and cards nobody had asked for, and the Mac app announced "lesson waiting". Now LEARN auto follows the lessons switch when you made no choice of your own, on a fresh install and after an update; `fleet auto status`, `fleet cost-mode status` and the pages say `auto: off (lessons are off)`. ROUTE sends its one line per finished lane to LEARN only while LEARN auto is on.

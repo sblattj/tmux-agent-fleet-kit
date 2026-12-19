@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """GET /api/v1/calls and POST /api/v1/calls/<id>/answer (docs/ui/api-v1.md, refs #124). Owner: build lane api-calls-auth.
 
-calls lists the open rows of decisions.jsonl, oldest first, with their options parsed into cards. answer types the
-human's short answer into the decide desk's pane through fleet_ui_input.type_input, the same path as /input. This
-module never writes decisions.jsonl or decisions-log.jsonl: DECIDE records the answer as it does for anything the
-human types (Q339). Python 3.9+ stdlib only. Reads state only through ctx (ctx.state, ctx.mesh)."""
+calls lists the open rows of decisions.jsonl, oldest first, with their options parsed into cards, and what the
+Snooze, Retry and Notify buttons need (#985). answer types the human's short answer into the decide desk's pane through
+fleet_ui_input.type_input, the same path as /input. This module never writes decisions.jsonl or decisions-log.jsonl:
+DECIDE records the answer as it does for anything the human types (Q339), and the buttons post to the older page's own
+routes (/decide/api/*, lib/fleet_decisions.py). Python 3.9+ stdlib only. Reads state through ctx (ctx.state, ctx.mesh),
+except tools(), which asks fleet_decisions and so needs ctx.state to be this process's FLEET_STATE, as in the hub."""
 import json
 import os
 import sys
@@ -82,9 +84,41 @@ def open_rows(ctx):
     return sorted(rows, key=lambda row: row.get("at") or "")
 
 
+def _allow(card):
+    """What the older page lets the human do on this card (lib/decisions-ui.html, card())."""
+    if card.get("conflict"):
+        return ["snooze"]
+    if card.get("factsChanged"):
+        return ["snooze", "refuse"]
+    return list(card.get("allow") or [])
+
+
+def tools(ctx):
+    """(open cards by id, {"snoozed", "notify", "retries"}) from the functions behind the older page (#985)."""
+    import fleet_decisions
+    cards = fleet_decisions.open_cards(include_snoozed=True)[0]
+    tabled = sum(1 for r in ctx.mesh.decisions(path=ctx.path("decisions.jsonl")) if r.get("status") == ctx.mesh.TABLED)
+    retries = [{"id": c["id"], "question": c.get("question") or "", "verbatim": c.get("verbatim") or "",
+                "relayedTo": c["relayedTo"], "badge": c["badge"]}
+               for c in fleet_decisions.called_list() if c["retry"]]
+    return ({c["id"]: c for c in cards},
+            {"snoozed": tabled + sum(1 for c in cards if c.get("snoozedUntil")),
+             "notify": bool(fleet_decisions.load_config().get("notify", True)), "retries": retries})
+
+
 def calls(ctx):
-    """(200, {"decide", "calls": [...]}) per api-v1.md "Calls (DECIDE)"."""
-    return 200, {"decide": decide_desk(ctx), "calls": [_card(r) for r in open_rows(ctx)]}
+    """(200, {"decide", "calls": [...], "snoozed", "notify", "retries"}) per api-v1.md "Calls (DECIDE)". A store that
+    tools() can't read costs the buttons, never the cards."""
+    out = {"decide": decide_desk(ctx), "calls": [_card(r) for r in open_rows(ctx)]}
+    try:
+        cards, extra = tools(ctx)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        ctx.mesh.log("ui calls: no Snooze, Refresh, Retry or Notify buttons: %s: %s" % (type(e).__name__, e))
+        return 200, out
+    out["calls"] = [dict(c, allow=_allow(cards.get(c["id"]) or {})) for c in out["calls"]
+                    if not (cards.get(c["id"]) or {}).get("snoozedUntil")]
+    out.update(extra)
+    return 200, out
 
 
 def answer(ctx, cid, letter, text):
