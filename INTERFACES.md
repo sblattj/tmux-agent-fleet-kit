@@ -345,7 +345,7 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_EXECPATH, exports FLEET_NAME=<name> FLEET_STATE, logs start/exit.
 - claude: `export CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1`;
   `claude --dangerously-skip-permissions -n <name> --model <m> --disallowed-tools=AskUserQuestion --session-id <uuid> -- "$(cat <txt>)"`
-  (a worker lane: `--disallowed-tools=AskUserQuestion,Workflow,ScheduleWakeup,ReportFindings`, minus any tool in the goal JSON's `keepTools` or `--keep-tools`; roster fields `keepTools` and `blockedTools`)
+  (a worker lane: `--disallowed-tools=AskUserQuestion,Workflow,ScheduleWakeup,ReportFindings`, minus any tool in the goal JSON's `keepTools` or `--keep-tools`; roster fields `keepTools` and `blockedTools`; `keepTools` `Artifact` is not in that list, see Artifact tool, #976)
   (resume: `--resume <id>` and a first prompt if there is a goal file or an explicit resume prompt). Proof: pid by `pgrep -f -- "-n <name> .*<uuid>"`; env from
   `/proc/<pid>/environ` (Linux) or `ps eww -o command= -p <pid>` (macOS) must contain the skip var and lack
   CLAUDE_CODE_CHILD_SESSION; goal mode waits <= 90 s for `Goal set:` in `~/.claude/projects/*/<uuid>.jsonl`.
@@ -2512,6 +2512,19 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   applied update (with nothing pending too) runs `fleet_update_migration.prefix2_on` before the layout step: `apply` with
   roles.toml `tmux_prefix2`, one `migration:` line, none without a live server, a WARN line and never a failure on an
   error. The dry run prints `migration: at the end: ` and the `apply --dry-run` line.
+- Artifact tool (#976, lib/fleet_artifact_tool.py): roles.toml top level `artifact_tool` = `off` (kit default) | `on`; a bad
+  value is named and reads as off. Every claude launch script (and the ACP host's env) sets
+  `CLAUDE_CODE_DISABLE_ARTIFACT` before the `--env` exports: `0` when the lane keeps the tool (`keepTools` /
+  `--keep-tools` has `Artifact`) or the setting is `on` with cost mode off, else `1` (also when the check itself fails).
+  It is not in launch.json, so a reopen, move or desk start reads the setting again; an `--env` value is, and wins.
+  `keepTools` `all` does not cover `Artifact`; the roster's `keepTools` records it, and `fleet move` back to claude passes
+  the last claude row's `keepTools`. `lane [--keep]` prints `on|off` for the launcher.
+  `on|off [--json]` rewrites or adds that one line (comment, file mode and symlink kept, atomic), exit 1 with the file
+  untouched when another key would change or the key is there twice; `off` with nothing set writes nothing.
+  `status [--json]`: `{setting, source: file|kit, path, costMode, lanes: on|off, blockedBy: [{file, why}], unread: [{file,
+  error}]}`. `blockedBy` reads the user's `settings.json` (`FLEET_CLAUDE_HOME`, `CLAUDE_CONFIG_DIR`, `~/.claude`) and the
+  managed settings for `enableArtifact` false, env `CLAUDE_CODE_DISABLE_ARTIFACT` truthy or `permissions.deny` with
+  `Artifact`; `lanes` is `off` with any. Read-only. Usage error: exit 2.
 - tmux RGB (#855, lib/fleet_tmux_rgb.py `apply [--dry-run] [--want on|off]`, `status`): roles.toml top level `tmux_rgb` =
   `off` (kit default) | `on`. `fleet desks up` runs `apply` after the Ctrl+Z step on every run. Only with
   `FLEET_TMUX_SOCKET`; without it (shared default server) nothing is set and `apply --want on` says so. On:
@@ -2746,8 +2759,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   (exit 1) from 100%; mode off, no cap or a failing source exit 0. Callers: an explicit `fleet launch` (not a resume, a
   desk launch or `--dry-run`) and an explicit `fleet reopen` (not `--for-message`, not restore's reopens), both with `--yes`,
   and `fleet pr-loop start|sweep --yes`. Clock: `$FLEET_COST_NOW`, else `$FLEET_AUTO_NOW`.
-- Launch: roster `modelSource` (`flag|file|cost-mode|kit`) and `goalFile` (goal-mode workers); with the mode on a
-  claude launch script exports `CLAUDE_CODE_DISABLE_ARTIFACT=1` before the `--env` exports. `fleet reopen` passes the roster
+- Launch: roster `modelSource` (`flag|file|cost-mode|kit`) and `goalFile` (goal-mode workers); the mode on
+  also means no Artifact tool (Artifact tool, #976). `fleet reopen` passes the roster
   model as `--model` (and `fleet desks up --resume` keeps it) only when `modelSource` is `flag`, or the row has no
   `modelSource` (launched before v0.39.0) and its model differs from the mode-off lookup; otherwise launch resolves it
   again, so the mode reaches a reopened lane. A relaunch prints no kit-default model note.
@@ -2759,7 +2772,7 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `cost_fresh_context_tokens` reopens `--fresh` from `$FLEET_STATE/handoff/NAME.md` (rewritten when older than the
   transcript): `reopen NAME fresh: context N tokens > cost mode threshold M (handoff PATH)`. A worker whose goal is
   active (transcript, else roster `goalState`) always resumes, since a fresh start would drop its goal.
-- With any parts on: the spend guard, the launch's `CLAUDE_CODE_DISABLE_ARTIFACT=1` and the fresh reopen apply (`is-on`).
+- With any parts on: the spend guard, the launch's `CLAUDE_CODE_DISABLE_ARTIFACT=1` over `artifact_tool = "on"` and the fresh reopen apply (`is-on`).
   WATCH's scheduled suggested-repo refresh and its repo call skip only with the `auto` part (`auto_part_on()`).
 - `fleet ls` prints `cost mode: on (since HH:MM by NAME), parts P...[, spend P% of cap | , spend unknown]` after the lanes while on (`MM-DD HH:MM` when not today).
 

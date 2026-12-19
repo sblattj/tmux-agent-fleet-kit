@@ -72,6 +72,7 @@ cat > "$T/bin/claude" <<EOS
 n=; prev=
 for a in "\$@"; do [ "\$prev" = -n ] && n=\$a; prev=\$a; done
 mkdir -p "$T/argv"; printf '%s\n' "\$@" > "$T/argv/\$n"
+printf '%s\n' "\${CLAUDE_CODE_DISABLE_ARTIFACT-unset}" > "$T/argv/\$n.artifact"
 # (6) only: register this pid the way Claude does once a resume is up, so a launch WITH its proof (the manual
 # reopen runs without --no-proof) passes it at once instead of timing out
 if [ -e "$T/register" ]; then
@@ -129,6 +130,7 @@ for d in ROUTE DECIDE; do
   printf '{"type":"user","timestamp":"2026-12-01T10:00:00Z","message":{"role":"user","content":"desk work"}}\n' > "$FLEET_CLAUDE_HOME/projects/slug/$(sid $d).jsonl"
 done
 dsid=$(sid DECIDE); oldp=$(pane DECIDE)
+rm -f "$T/argv/DECIDE.artifact"  # the restart writes it again
 
 # ---- (1) who may restart: a worker no, a desk on another desk no
 out=$(FLEET_ROLE=worker FLEET_NAME=w1 "$FLEET" desks restart DECIDE --no-proof 2>&1); rc=$?
@@ -173,6 +175,7 @@ t "DECIDE is live on a new pane" bash -c 'test -n "$1" && test "$1" != "$2"' _ "
 t "DECIDE's new pane is live" live DECIDE
 eq "DECIDE resumed its own session (roster)" "$dsid" "$(sid DECIDE)"
 eq "DECIDE resumed its own session (claude argv --resume)" "$dsid" "$(argsid DECIDE)"
+eq "the restarted desk leaves the Artifact tool out (#976)" 1 "$(cat "$T/argv/DECIDE.artifact" 2>/dev/null)"
 t "the log has ROLE-CURRENT ok" grep -q "^.* ROLE-CURRENT ok DECIDE role decide" "$LOG"
 t "DECIDE's inbox has one outcome line" until_ok 20 bash -c 'test "$(grep -c "desk restart of DECIDE done" "$1" 2>/dev/null)" = 1' _ "$FLEET_STATE/inbox/DECIDE.jsonl"
 t "ROUTE's inbox has one outcome line" until_ok 20 bash -c 'test "$(grep -c "desk restart of DECIDE done" "$1" 2>/dev/null)" = 1' _ "$FLEET_STATE/inbox/ROUTE.jsonl"

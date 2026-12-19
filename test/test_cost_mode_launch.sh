@@ -193,7 +193,7 @@ t "mode on, real launch: the lane's env has CLAUDE_CODE_DISABLE_ARTIFACT=1" bash
 t "mode on: launch.json does not store it (a reopen after off drops it)" bash -c '! jq -e ".env | has(\"CLAUDE_CODE_DISABLE_ARTIFACT\")" "$1"' _ "$FLEET_STATE/launch/W7.launch.json"
 export FLEET_COST_MODE=off
 dry claude W6 prompt "$T/prompt.txt"
-t "mode off, claude: not in the script at all" hasnt "$OUT" 'CLAUDE_CODE_DISABLE_ARTIFACT'
+t "mode off, claude: still out, the kit default (#976)" eq "$(last_export "$OUT" CLAUDE_CODE_DISABLE_ARTIFACT)" 1
 unset FLEET_COST_MODE
 
 # ---- 4. spend guard

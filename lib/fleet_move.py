@@ -195,7 +195,7 @@ def move_plan(name, args):
 
 
 def settings(row):
-    keys = ("cli", "session_id", "model", "modelSource", "effort", "effortSource",)
+    keys = ("cli", "session_id", "model", "modelSource", "effort", "effortSource", "keepTools")
     return {key: row[key] for key in keys if key in row}
 
 
@@ -230,7 +230,9 @@ def perform(name, path, args, fd):
         goal_condition.write_text(condition + "\n")
         launch = read(state() / "launch" / (name + ".launch.json"), {})
         flags = ["--cli", cli, "--dir", old["dir"]]
-        for flag, value in (("--needs", old.get("needs")), ("--keep-tools", old.get("keepTools")),
+        # issue #976: only a Claude launch records keepTools, so a row from another CLI takes the lane's last Claude one
+        keep = next((r.get("keepTools") for r in [old, *reversed(history)] if r.get("cli") == "claude"), None)
+        for flag, value in (("--needs", old.get("needs")), ("--keep-tools", keep),
                             ("--cost-tag", old.get("costTag")), ("--mcp", (launch.get("mcp") or {}).get("add")),
                             ("--mcp-only", (launch.get("mcp") or {}).get("only"))):
             if value:

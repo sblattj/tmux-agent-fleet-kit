@@ -68,6 +68,9 @@
 #   fleet roles show|get|check|path                     the box's per-role settings, roles.toml (lib/fleet_roles.py, #143)
 #   fleet cost-mode on|off|status [--json]              cost saving preset over roles.toml + WATCH/LEARN auto (lib/fleet_cost_mode.py, #147)
 #                                                       on [PART...]: model wake idle_park auto | all; no PART keeps every model (#267)
+#   fleet artifact-tool on|off|status [--json]          Claude lanes and desks load the Artifact tool, or start without it (the
+#                                                       default, about 8k tokens less); writes roles.toml artifact_tool
+#                                                       (lib/fleet_artifact_tool.py, #976)
 #   fleet burn [--all] [--json]                         tokens per lane and desk: last hour, 24 hours, so far, and an estimate of
 #                                                       what is left; read-only, no model call (lib/fleet_burn.py, #415);
 #                                                       roles.toml [burn] dollars = true adds a dollar estimate (off by default, #915)
@@ -249,8 +252,8 @@
 #   --model M                     override the model from roles.toml, the cost-mode preset or the kit default
 #   --effort E                    override the reasoning effort for the selected CLI (see fleet roles show)
 #   --yes                         launch past the cost-mode spend guard (cost_cap reached today); a resume, a fresh reopen from the
-#                                 lane's handoff, a desk launch and a dry run are not guarded. Cost mode on also exports
-#                                 CLAUDE_CODE_DISABLE_ARTIFACT=1 in a claude lane (--env CLAUDE_CODE_DISABLE_ARTIFACT=0 wins)
+#                                 lane's handoff, a desk launch and a dry run are not guarded. Cost mode on also leaves the
+#                                 Artifact tool out of a claude lane, with roles.toml artifact_tool = "on" too (#976)
 #   --bundle-reason R             a worker goal (its goal statement) or prompt that names 2+ issue/PR refs (#N, owner/repo#N, an
 #                                 issue or PR URL) is refused without it, dry runs too, unless the goal JSON has bundleReason;
 #                                 relaunches are not checked. Items and reason go to the roster and
@@ -284,6 +287,9 @@
 #                                 rarely uses). A goal-mode launch also reads keepTools from the goal JSON the
 #                                 condition names (for example "keepTools": ["Workflow"] for a goal that
 #                                 permits a workflow). Recorded in the roster so fleet reopen keeps it.
+#                                 Artifact keeps the Artifact tool, which every claude lane and desk starts without
+#                                 (about 8k tokens, fleet artifact-tool, #976); "all" does not cover it. A desk keeps
+#                                 it with --env CLAUDE_CODE_DISABLE_ARTIFACT=0
 #   --env KEY=VALUE               repeatable: an export line in the window script (VALUE shell-quoted, KEY an env
 #                                 name, not one fleet sets itself). Stored in launch/<name>.launch.json; a resume
 #                                 with no --env reapplies the stored set, and fleet reopen passes it again. The
@@ -519,11 +525,14 @@ worker_block() { # mode condition-text keep-flag
   fi
   all=",$flag,$gkeep,"
   for k in $(printf '%s' "$flag,$gkeep" | tr ',' ' '); do
-    case $k in all|Workflow|ScheduleWakeup|ReportFindings) ;; *) die "--keep-tools/keepTools: unknown tool $k (Workflow|ScheduleWakeup|ReportFindings|all)" ;; esac
+    case $k in all|Workflow|ScheduleWakeup|ReportFindings|Artifact) ;; *) die "--keep-tools/keepTools: unknown tool $k (Workflow|ScheduleWakeup|ReportFindings|Artifact|all)" ;; esac
   done
   for t in $WORKER_BLOCK; do
     case $all in *",all,"*|*",$t,"*) kept="${kept:+$kept,}$t" ;; *) blocked="${blocked:+$blocked,}$t" ;; esac
   done
+  # issue #976: not in the block (an env variable leaves it out, lib/fleet_artifact_tool.py) and not in `all`, which
+  # fleet reopen passes for a row from before the block. Recorded in $kept, so a reopen and a move keep it.
+  case $all in *,Artifact,*) kept="${kept:+$kept,}Artifact" ;; esac
 }
 
 # ---------------------------------------------------------------- desks guard
@@ -2147,10 +2156,14 @@ cmd_launch() {
       cenv=("$SKIPVAR=1" "FLEET_MESH=$ROOT/lib/fleet_mesh.py")  # the same env, raw, for the ACP meta (#296)
       # issue #5: a standing desk never hands its session to a background job on exit (that job would keep the name)
       case $mode:$role in desk:*|*:route|*:decide|*:watch|*:learn|*:auth|*:browse|*:listen|*:outbox|*:inbox) exports="$exports CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1"; cenv+=(CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1) ;; esac
-      # issue #147: cost mode drops the Artifact tool's schema (about 12-16k tokens a session). Here, before the --env
-      # lines, so --env CLAUDE_CODE_DISABLE_ARTIFACT=0 opts a lane back in; never in launch.json, so a reopen after
-      # the mode is off goes without it. Mode off: not exported.
-      if python3 "$ROOT/lib/fleet_cost_mode.py" is-on 2>/dev/null; then exports="$exports CLAUDE_CODE_DISABLE_ARTIFACT=1"; cenv+=(CLAUDE_CODE_DISABLE_ARTIFACT=1); fi
+      # issue #976: the Artifact tool's schema (about 8k tokens a session) stays out unless roles.toml artifact_tool is
+      # "on" with cost mode off (#147), or this lane keeps it. Here, before the --env lines, so --env
+      # CLAUDE_CODE_DISABLE_ARTIFACT=0 opts a lane back in; never in launch.json, so a reopen reads the setting again.
+      # Never in the lane settings' env block: a 1 there would beat that --env. An explicit 0 stops an inherited 1.
+      local artkeep= artoff=1
+      case ",$kept," in *,Artifact,*) artkeep=--keep ;; esac
+      [ "$(python3 "$ROOT/lib/fleet_artifact_tool.py" lane $artkeep 2>/dev/null)" != on ] || artoff=0
+      exports="$exports CLAUDE_CODE_DISABLE_ARTIFACT=$artoff"; cenv+=("CLAUDE_CODE_DISABLE_ARTIFACT=$artoff")
       # Q844: the window ctok (computed with the lane settings above) is exported too, before the --env lines, so
       # --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=... (capped at 233000, #700) wins here as it does in the settings file.
       exports="$exports CLAUDE_CODE_AUTO_COMPACT_WINDOW=$ctok"; cenv+=("CLAUDE_CODE_AUTO_COMPACT_WINDOW=$ctok")
@@ -3916,6 +3929,7 @@ case $sub in
   night) case ${1:-} in status|ls-line|''|-h|--help|help) ;; *) role_guard "night ${1:-}" ;; esac  # issue #269
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_night.py" "$@" ;;
   cost-mode) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_cost_mode.py" "$@" ;;  # issue #147: cost saving preset on|off|status
+  artifact-tool) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_artifact_tool.py" "$@" ;;  # issue #976: the Artifact tool in Claude lanes on|off|status
   cost) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_cost_doctor.py" "$@" ;;  # issue #853: fleet cost doctor, read-only
   burn) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_burn.py" "$@" ;;  # issue #415: token use per lane and desk, read-only
   info-pane|burn-pane) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_burn_pane.py" "$@" ;;  # issue #644, #659: the info pane (burn-pane is its old name), read-only, any role

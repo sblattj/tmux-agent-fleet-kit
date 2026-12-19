@@ -22,8 +22,9 @@
 #                                       reason of an open ROUTE hold moves that hold to outside in place (#962)
 # goal: a string, or an object with title/objective. phases[]: each needs an id. openCalls[]: calls waiting on the
 # decisions desk (legacy name openForHuman is still read).
-# Optional keepTools: ["Workflow"|"ScheduleWakeup"|"ReportFindings"|"all"] keeps those tools in a claude
-# worker lane, which fleet launch otherwise disallows (set "Workflow" when the goal permits a workflow).
+# Optional keepTools: ["Workflow"|"ScheduleWakeup"|"ReportFindings"|"Artifact"|"all"] keeps those tools in a
+# claude worker lane, which fleet launch otherwise leaves out (set "Workflow" when the goal permits a workflow;
+# "all" is the first three, never "Artifact", #976).
 # Optional costTag: a string without spaces; a worker launched in goal mode exports it as FLEET_COST_TAG and the OTEL
 # attribute fleet.cost_tag (roles.toml cost_tag is for desks, #143).
 # Optional complexity: a whole number 1..10; with cost mode on, a worker goal at or above roles.toml
@@ -61,7 +62,7 @@ import sys
 
 ISO = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$')
 AT_KEYS = ('at', 'answeredAt', 'lastReconciled')
-KEEP_TOOLS = ('Workflow', 'ScheduleWakeup', 'ReportFindings', 'all')
+KEEP_TOOLS = ('Workflow', 'ScheduleWakeup', 'ReportFindings', 'Artifact', 'all')  # all: the first three (#976)
 # Calls waiting on the decisions desk. openCalls is written; the legacy names after it are still read.
 OPEN_KEYS = ('openCalls', 'openForHuman')
 
