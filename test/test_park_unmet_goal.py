@@ -51,7 +51,7 @@ class ParkUnmet(unittest.TestCase):
 
     def test_a_stalled_lane_says_why(self):
         self.b.oc_lane("p-stall", oc_session([REREAD] * 3), decisionIds=["Q12"])
-        self.b.run("tick", "--hooks-only")
+        self.b.tick("--hooks-only")
         got = self.park("p-stall")
         self.assertEqual(len(got), 1)
         self.assertIn("3 compactions", got[0])

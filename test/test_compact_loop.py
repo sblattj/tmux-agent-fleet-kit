@@ -19,7 +19,7 @@ class CompactLoop(unittest.TestCase):
         self.addCleanup(self.b.close)
 
     def tick(self, *args, **env):
-        rc, out = self.b.run("tick", *args, **env)
+        rc, out = self.b.tick(*args, **env)
         self.assertEqual(rc, 0, out)
         return out
 

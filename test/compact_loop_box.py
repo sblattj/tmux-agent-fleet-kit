@@ -165,6 +165,10 @@ class Box:
         r[name].update(kv)
         self.put_roster(r)
 
+    def tick(self, *args, **env):
+        """`fleet tick` in this box's environment, which no_host_tick keeps off the host (__init__)."""
+        return self.run("tick", *args, **env)
+
     def run(self, *args, **env):
         p = subprocess.run(["bash", LC] + list(args), env=dict(self.env, **env), capture_output=True, text=True,
                            timeout=120)
