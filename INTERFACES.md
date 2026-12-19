@@ -1298,10 +1298,13 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   `decision_revise` and `decision_refresh` from OUTBOX are refused when their text names a draft number that isn't current or is
   another draft's, with the current one in the refusal.
 - `fleet outbox read-check --app APP --thread ID` (#890): reads one chat the way the reply check does, and prints OK or FAIL
-  with counts and times. No draft, no approval, nothing staged, sent or recorded.
+  with counts and times. No draft, no approval, nothing staged, sent or recorded. The newest message's time comes with
+  whose it is, `by the human` or `by someone else` (`author unknown` when the read can't tell, Jira), never a name (#949).
 - `fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
   [--app APP] [--thread ID] [--attachment FILE ... | --clear-attachments] [--mention NAME ... | --clear-mentions]`:
-  `OK ID drafted (chat C ...)`. `--mention NAME` (#731, repeat in order; one line, no leading `@`, no repeats) is a person to
+  `OK ID drafted (chat C ...)`. For a chat app (no `--app`, `teams`, `messages`, `slack`) a bare link inside parentheses,
+  outside code and markdown links, adds `WARN ID: URL is a bare link inside parentheses ...` with the `[label](https://...)`
+  form, and `verify` refuses that text, nothing verified (#949, `lib/fleet_outbox_lint.py`). `--mention NAME` (#731, repeat in order; one line, no leading `@`, no repeats) is a person to
   @mention by the full name the chat's @ list shows: kept as the row's `mentions`, passed in the stage file, shown on the card
   and, only when there are some, part of the approved binding and the send receipt, so a change voids the approval. A Teams
   text with an `@Name` no mention covers gets `WARN ID: the text has @Name but no --mention covers it ...`. A draft that is to be
@@ -1412,10 +1415,16 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   (`sendPreview`) and a live, unused approval for it with the current fingerprint and the send way, else `FAIL hand-sent: ...;
   nothing was recorded ...`, exit 1. Then, under the lock: the approval row is recorded `used` with `handSent: true`, the
   draft goes to `delivery-unclear` (`approval`, `handSentAt`), log event `hand-sent`, and DECIDE gets `[outbox result ...]
-  ... unclear`. It never records sent: one chat look follows (`adapter.posted`, then `adapter.arrived`, with `--mention NAME`
+  ... unclear`. Without a matching readback (below) it never records sent: one chat look follows (`adapter.posted`, then `adapter.arrived`, with `--mention NAME`
   per mention for whosaid's `drafts arrived`, and for whosaid's `drafts posted` when `whosaid --version` says 1.70.0 or
   later, read once per process (#736); an older or unreadable version keeps posted's argv), and only a proving post settles it (`sentBy: sync`); a post not seen yet never reopens it, the tick looks
   again and DECIDE asks the human. A draft already unclear is refused like `send`.
+  `--readback-file F|- [--message-id M]` (#949): the post as OUTBOX read it back from the chat after the press, never the
+  compose box; `--message-id` names that post (`messageId`) when the chat shows one. A mention reads back as the name, `@Name` or `Name`: the same words. When its words and links,
+  in order, are the approved text's (`fleet_jira_send.same_text`, as `jira-posted` compares), the same lock records the
+  draft `sent` (`sentBy: outbox`, `sentProof: readback`), log events `hand-sent` and `sent` (`reason: readback`), DECIDE
+  gets `... sent`, and no chat look runs: the human types no `sent N` or `confirm sent N`. A readback that differs or is
+  empty prints `WARN ID: ...` and takes the delivery-unclear path above; with no live approval it is refused as before.
 - `send ID`: the live OUTBOX desk only. `FAIL send is off` unless `send.enabled` is JSON `true`; also needs the app's switch and
   either the app in `send.apps`, `send.snapshot: true` and `{approval_file}` in `send.command`, or the app in `send.builtin`.
   With `{stage_file}` in `adapter.stage`, a draft added here must be staged with its current text first, else `FAIL send: stage the draft ...`, exit 1, nothing spent (#593).

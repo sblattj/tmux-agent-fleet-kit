@@ -76,6 +76,13 @@
 - The GOAL WAIT re-arm reads whether the wait is judged before it reads the goal state, so a verdict that lands between the two reads costs one more poll; the other order dropped the marker as a goal already active, and the lane was never re-armed (fixes #963).
 - `test_roles_fourdesks.sh` and `test_update_refreshes_copies.sh` seed both OpenCode plugin dirs, so `install/opencode.sh` never clones from GitHub in a test (fixes #964).
 
+- Three outbox friction fixes (fixes #949).
+  - A chat draft with a bare link inside parentheses, `(https://...)`, no longer reaches a card: the closing paren joins the link when it is pasted into a chat app. `fleet outbox add` warns with the `[label](https://...)` form and `verify` refuses that text. Code spans, markdown links and apps that aren't chats are left alone. New `lib/fleet_outbox_lint.py`.
+  - The card's chat line names who wrote the newest message (`by Pat`), says `by the human (their own message, not the other person's)` when it is the human's, and `author unknown` when the read can't tell (Jira). `read-check` adds `by the human` or `by someone else`, never a name. The name is shown only: the ledger, approvals and log still keep no names.
+  - `fleet outbox hand-sent ID --readback-file F|- [--message-id M]` records a hand send `sent` (proof: readback) when the post read back from the chat says what the approved text says, so the human no longer types `sent N` and then `confirm sent N` for a post OUTBOX already checked. A readback that differs or is empty keeps the delivery-unclear path; no live `send N` still records nothing. The OUTBOX brief says to pass it.
+  - New `test/test_outbox_lint_readlines_handsend.py`, red on v1.0.35.
+
+
 ## v1.0.35 (2026-12-18)
 
 ### Added

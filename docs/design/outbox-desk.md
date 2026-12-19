@@ -145,8 +145,10 @@ output and error-shaped IDs leave delivery unclear.
 
 An approved draft must not go out over a reply the human hadn't seen. The kit checks this itself, so no desk can skip it:
 
-1. `preview ID --card` reads the chat and puts what it saw on the card: `Chat read at 10:41: newest message 2026-01-05 10:38`.
-   The draft keeps only message ids, hashes, times and whose they are, never text or names. A card whose chat couldn't be
+1. `preview ID --card` reads the chat and puts what it saw on the card: `Chat read at 10:41: newest message 2026-01-05 10:38,
+   by Pat`, or `by the human (their own message, not the other person's)` when the newest one is the human's (#949): a
+   human quoting the other person's ask is not that person asking again. The name is shown on the card only; the draft
+   keeps only message ids, hashes, times and whose they are, never text or names. A card whose chat couldn't be
    read says `Chat NOT READ: why` and can't be approved.
 2. `send ID` reads the chat again as its last step before it spends the approval, and compares. Any change stops it: nothing
    is sent, the approval is used up, the command prints `STOPPED`, and DECIDE gets one line with how many messages came and
@@ -330,9 +332,11 @@ from the chat's @ list; the card shows it, send N approves it, and the read-back
 text, so a box with the wrong person, or none, is refused before the approval is spent. A `stage-file` stage into an agent
 tab is confirmed by that read-back too, with sending on. When OUTBOX pressed Send by hand for an approved card, `fleet outbox hand-sent ID`
 spends that approval and records delivery-unclear (so the card says unclear, never expired), then looks at the chat once;
-only a matching post records it sent, and a miss never reopens it. The look passes the mentions to `drafts arrived`,
+only a matching post records it sent, and a miss never reopens it. With `--readback-file F` (#949), OUTBOX's own read
+of the post after the press records it sent when it says what the approved text says (as `jira-posted` checks a Jira
+comment), so a verified hand send needs no `sent N` from the human; a readback that differs takes the unclear path. The look passes the mentions to `drafts arrived`,
 and to `drafts posted` when `whosaid --version` says 1.70.0 or later (#736), so the Teams cache settles a mention post
-without the open chat; an older whosaid keeps posted's argv and the open chat settles it. OUTBOX still never records a send on its own word. With no Teams page in the browser (the Teams desktop app) none of this runs
+without the open chat; an older whosaid keeps posted's argv and the open chat settles it. OUTBOX never records a send on its bare word: only on a readback of the post that matches the approved text, or the chat's own proof. With no Teams page in the browser (the Teams desktop app) none of this runs
 and the stager picks its window as before.
 App first (#843). That tab rule used to win every stage once an agent had a tab open, so one chat whose app box held
 text moved every later stage of every chat to the browser. Now a `stage-file` stage with no `--tab` goes to the Teams
