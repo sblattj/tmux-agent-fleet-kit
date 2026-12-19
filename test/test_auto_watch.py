@@ -235,6 +235,7 @@ class TestLearnHandoff(WatchCase):
 
     def test_no_handoff_by_default(self):  # #977: lessons are off until the human turns them on
         self.learn_row()
+        os.remove(self.p("decisions-lessons.json"))  # learn_row turns lessons on; a fresh install has no such file
         self.run_engine()
         self.assertEqual(jsonl(self.p("inbox", "LEARN.jsonl")), [])
 
