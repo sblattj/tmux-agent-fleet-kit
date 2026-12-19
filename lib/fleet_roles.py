@@ -117,6 +117,8 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
 
   [compact_loop]         # issue #975: a lane that compacts again and again with no progress
   limit = 3              # kit default 3; >= 2, 0 = off: that many in a row stop it and tell ROUTE and DECIDE
+  repeats = 4            # issue #982: kit default 4; >= 3, 0 = off: the same call with the same result that many times
+                         # in a row and no file change tells ROUTE and DECIDE; it never stops the lane
 
   [cli]
   desks = "claude"       # default CLI for the desks and, if worker is unset, lanes
@@ -168,6 +170,9 @@ BURN_KEYS = ("dollars", "price_multiplier", "daily_cap_usd")
 KIT_BURN = {"dollars": False, "price_multiplier": 1.0, "daily_cap_usd": 0}
 # issue #975: compactions in a row with no progress before a lane is stopped and told about (lib/fleet_compact_loop.py)
 KIT_COMPACT_LOOP = 3
+# issue #982: the same tool call with the same result in a row before ROUTE and DECIDE hear of it
+KIT_REPEATS = 4
+COMPACT_LOOP_KEYS = {"limit": (KIT_COMPACT_LOOP, 2, "compactions"), "repeats": (KIT_REPEATS, 3, "calls")}  # kit, least, unit
 # issue #920: [mcp_deny] names MCP servers by their configured name; the kit's own server carries the mesh, never left out
 _MCP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]*$")
 MCP_KEEP = ("fleet", "plugin:fleet:fleet")
@@ -726,22 +731,23 @@ def burn_settings(settings=None):
 
 
 def _validate_compact_loop(doc, s):
-    """issue #975: [compact_loop] limit, a whole number from 2, or 0 for off (one compaction is never a loop)."""
+    """issues #975, #982: [compact_loop] limit (from 2) and repeats (from 3), whole numbers, 0 for off."""
     if "compact_loop" not in doc:
         return
     for k, (v, n) in doc["compact_loop"].items():
-        if k != "limit":
-            raise RolesError(n, "compact_loop.%s" % k, "unknown key (limit)")
-        if not _is_int(v) or (v != 0 and v < 2):
-            raise RolesError(n, "compact_loop.limit", "a whole number of compactions, at least 2, or 0 for off (kit "
-                             "default %d)" % KIT_COMPACT_LOOP)
+        if k not in COMPACT_LOOP_KEYS:
+            raise RolesError(n, "compact_loop.%s" % k, "unknown key (%s)" % ", ".join(COMPACT_LOOP_KEYS))
+        kit, least, unit = COMPACT_LOOP_KEYS[k]
+        if not _is_int(v) or (v != 0 and v < least):
+            raise RolesError(n, "compact_loop.%s" % k, "a whole number of %s, at least %d, or 0 for off (kit default %d)"
+                             % (unit, least, kit))
     s["compact_loop"] = {k: v for k, (v, _) in doc["compact_loop"].items()}
 
 
-def compact_loop_limit(settings=None):
-    """issue #975: the resolved [compact_loop] limit; 0 is off."""
+def compact_loop_limit(settings=None, key="limit"):
+    """issues #975, #982: the resolved [compact_loop] limit (or repeats); 0 is off."""
     s = load(warn=False)[0] if settings is None else settings
-    return (s.get("compact_loop") or {}).get("limit", KIT_COMPACT_LOOP)
+    return (s.get("compact_loop") or {}).get(key, COMPACT_LOOP_KEYS[key][0])
 
 
 def compact_file_threshold(cli=None, settings=None):
@@ -1243,10 +1249,11 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, f
     """(value, source, why): the one choke point every reader goes through. source identifies the resolution layer or unsupported capability.
     value None means unset; why provides optional detail. mode: a cost_mode() dict (default: read it)."""
     s = load()[0] if settings is None else settings
-    if setting == "compact_loop":  # issue #975: `get compact_loop limit`
-        if (role or "limit") != "limit":
-            raise ValueError("unknown compact_loop key %s (limit)" % role)
-        return compact_loop_limit(s), "file" if "limit" in (s.get("compact_loop") or {}) else "kit", ""
+    if setting == "compact_loop":  # issues #975, #982: `get compact_loop limit|repeats`
+        key = role or "limit"
+        if key not in COMPACT_LOOP_KEYS:
+            raise ValueError("unknown compact_loop key %s (%s)" % (role, ", ".join(COMPACT_LOOP_KEYS)))
+        return compact_loop_limit(s, key), "file" if key in (s.get("compact_loop") or {}) else "kit", ""
     if setting == "compact":  # Q844: `get compact threshold --cli C`; the second word is the key, not a role
         if (role or "threshold") not in COMPACT_KEYS:
             raise ValueError("unknown compact key %s (%s)" % (role, ", ".join(COMPACT_KEYS)))
@@ -1387,6 +1394,8 @@ def show(settings=None, mode=None, cli=None):
         out["compact"][name] = {"value": v, "source": src}
     v, src = resolve("compact_loop", settings=s)
     out["compactLoop"] = {"value": v, "source": src}
+    v, src = resolve("compact_loop", "repeats", settings=s)
+    out["compactLoop"]["repeats"] = {"value": v, "source": src}
     out["cacheWarnings"] = wake_cache_warnings(s, mode=mode, roles=[r["role"] for r in rows
                                                                      if r["role"] not in ("worker", "probe")
                                                                      and not r.get("retired")])

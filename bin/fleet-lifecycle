@@ -106,6 +106,8 @@
 # a row (roles.toml, 3) with no progress, or whose first OpenCode request is already past the point it compacts at. An
 # OpenCode v1 lane's goal loop is halted; the row gets `stalled`; ROUTE and DECIDE get one line each (issue #975,
 # lib/fleet_compact_loop.py; also from fleet tick --hooks-only, stderr under --json; FLEET_TICK_NO_COMPACT_LOOP=1 skips it).
+# `WARN REPEAT-LOOP NAME: ...` per such lane whose latest calls are the same one with the same result, [compact_loop] repeats
+# times or more in a row (roles.toml, 4) with no file change; ROUTE and DECIDE get one line each, nothing is stopped (#982).
 # ACTION: park = worker AND (goal achieved OR goal stopped > 600 s) AND no unread inbox line under 3600 s old;
 # keep-pr-loop = a worker that would be park but owns a pr-loop whose PR waits on us (issue #115; never parked by
 # tick or cleanup, and fleet park refuses it without --force); keep-shell = a claude worker that would be park but has a
@@ -1674,7 +1676,7 @@ def compact_loop_tick(args):
             print("WARN compact-loop tick: %s" % ((p.stderr.strip().splitlines() or ["rc=%d" % p.returncode])[-1]),
                   file=sys.stderr)
         for ln in p.stdout.splitlines():
-            if ln.startswith("WARN COMPACT-LOOP "):
+            if ln.startswith(("WARN COMPACT-LOOP ", "WARN REPEAT-LOOP ")):
                 print(ln, file=sys.stderr if "--json" in args else sys.stdout)
     except Exception as e:  # bookkeeping: never breaks the tick
         print("WARN compact-loop tick: %s" % e, file=sys.stderr)

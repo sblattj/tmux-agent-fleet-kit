@@ -30,7 +30,7 @@
 #   goal plugin never arms: ses_MINE<port> gets an auto title with no play icon and "metadata": null. Then
 #   POST /session/<id>/command arms it the way the plugin does: it writes the plugin's per-session state file
 #   (<dir>/.opencode/goals/state.json.sessions/<sha256(id)>/state.json) with an active goal, title untouched.
-#   Every POST body is added to $FLEET_STATE/oc-command.jsonl as {"path": ..., "body": ...}.
+#   Every POST body is added to $FLEET_STATE/oc-command.jsonl as {"path": ..., "body": ..., "agent": the agent it runs as}.
 #   OC_STUB_SELFARM=1: the model armed the goal itself (the state file is written with the session).
 #   OC_STUB_NOARM=1: the command answers but arms nothing. OC_STUB_CMD_BLOCK=N: it answers after N seconds, like the
 #   real route, which answers only when the turn ends.
@@ -88,6 +88,20 @@ def arm(sid):
     with open(os.path.join(d, "state.json"), "w") as fh:
         json.dump({"version": 1, "goals": [goal], "results": [], "archives": [], "orderedSessions": []}, fh)
 
+def command_agent(body):
+    """The agent OpenCode 1.19.0 runs a command as (issue #981): the command entry's, the lane's own config over the box's
+    file, then the request's, then build."""
+    entry = {}
+    for read in (lambda: open(cfg["OC_STUB_NEED_CMD"]).read(), lambda: os.environ["OPENCODE_CONFIG_CONTENT"]):
+        try:
+            entry.update(json.loads(read())["command"][json.loads(body)["command"]])
+        except (KeyError, OSError, TypeError, ValueError):
+            pass
+    try:
+        return entry.get("agent") or json.loads(body).get("agent") or "build"
+    except (AttributeError, ValueError):
+        return None
+
 def make_own():
     time.sleep(float(cfg.get("OC_STUB_DELAY", "1")))
     now = int(time.time() * 1000)
@@ -123,7 +137,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8", "replace")
         with open(os.path.join(state, "oc-command.jsonl"), "a") as fh:
-            fh.write(json.dumps({"path": self.path, "body": body}) + "\n")
+            fh.write(json.dumps({"path": self.path, "body": body, "agent": command_agent(body)}) + "\n")
         m = re.fullmatch(r"/session/([^/]+)/command", self.path)
         if not m:
             return self.reply(404, {})

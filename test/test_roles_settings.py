@@ -68,6 +68,7 @@ BAD = [  # (text, line, key) the check must name
     ('[compact_loop]\nlimit = 1\n', 2, "compact_loop.limit"),  # issue #975: one compaction is never a loop
     ('[compact_loop]\nlimit = true\n', 2, "compact_loop.limit"),
     ('[compact_loop]\ncount = 3\n', 2, "compact_loop.count"),
+    ('[compact_loop]\nrepeats = 2\n', 2, "compact_loop.repeats"),  # issue #982
 ]
 
 PER_CLI = """[model]
@@ -132,6 +133,13 @@ class TestRolesSettings(unittest.TestCase):
             self.write("[compact_loop]\nlimit = %s\n" % value)
             self.assertEqual(self.get("compact_loop", "limit"), (value, "file"))
             self.assertEqual(self.run_("roles", "check").returncode, 0)
+
+    def test_repeats(self):  # issue #982
+        self.assertEqual(self.get("compact_loop", "repeats"), ("4", "kit"))
+        for value in ("6", "0"):  # 0 is off
+            self.write("[compact_loop]\nrepeats = %s\n" % value)
+            self.assertEqual(self.get("compact_loop", "repeats"), (value, "file"))
+            self.assertEqual(self.get("compact_loop", "limit"), ("3", "kit"))
 
     def test_the_file_beats_the_kit(self):
         self.write(GOOD)

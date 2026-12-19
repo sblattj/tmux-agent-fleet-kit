@@ -105,6 +105,23 @@ stub "$(jq -nc --arg c "$T/occfg/without.json" '{OC_STUB_V119: "1", OC_STUB_NEED
 out=$("$FLEET" launch --cli opencode --dir "$W" ARMG goal "$T/goal.txt" 2>&1); rc=$?
 t "control: without the entry the route refuses /goal and the launch fails" bash -c '[ "$2" != 0 ] && printf "%s" "$1" | grep -q "opencode goal for ARMG not active"' _ "$out" "$rc"
 
+# ---- (4c) issue #981: the box's goal command pins agent build and it beats the request's agent, so the lane's own
+# config has to name the lane's agent; otherwise the armed turn loses the role's prompt, tool cuts and rules
+mkdir -p "$T/xdg/opencode"
+jq '. + {agent: {"fleet-worker": {mode: "primary"}, "fleet-probe": {mode: "primary"}}}' "$T/occfg/with.json" > "$T/xdg/opencode/opencode.json"
+stub "$(jq -nc --arg c "$T/occfg/with.json" '{OC_STUB_V119: "1", OC_STUB_NEED_CMD: $c}')"
+ran_as() { grep "/session/ses_MINE$(port "$1")/command" "$CMDS" 2>/dev/null | head -1 | jq -r .agent; }
+out=$(XDG_CONFIG_HOME=$T/xdg "$FLEET" launch --cli opencode --dir "$W" ARMH goal "$T/goal.txt" 2>&1); rc=$?
+t "role agent installed: the goal launch exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+eq "the armed /goal turn runs as the lane's agent, not the box's build" fleet-worker "$(ran_as ARMH)"
+mkdir -p "$FLEET_STATE/decide"; printf '{"id":"ARMJ","lane":"ARMJ","status":"queued","target":"ACME/widgets"}\n' >> "$FLEET_STATE/decide/probes.jsonl"
+out=$(XDG_CONFIG_HOME=$T/xdg "$FLEET" launch --cli opencode --role probe --dir "$W" ARMJ goal "$T/goal.txt" 2>&1); rc=$?
+t "probe: the goal launch exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+eq "a probe's armed turn keeps its read-only agent" fleet-probe "$(ran_as ARMJ)"
+out=$(XDG_CONFIG_HOME=$T/noroles "$FLEET" launch --cli opencode --dir "$W" ARMI goal "$T/goal.txt" 2>&1); rc=$?
+t "no role agent installed: the goal launch exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+eq "control: that lane's armed turn keeps the box's agent" build "$(ran_as ARMI)"
+
 # ---- (5) the helper: state file rules and OPENCODE_GOAL_STATE_PATH
 H=$HERE/../lib/fleet_oc_goal_state.py
 D=$T/sf; mkdir -p "$D"
