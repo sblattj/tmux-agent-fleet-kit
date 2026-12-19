@@ -340,8 +340,15 @@ class Browser(object):
                       {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
 
     def goto(self, url):
-        self.cdp.call("Page.navigate", {"url": url})
-        self.cdp.wait("document.readyState === 'complete'")
+        page = json.dumps(url.split("?")[0])
+        end = time.time() + 15
+        while time.time() < end:  # a browser that is still starting can drop a navigation and stay on about:blank
+            self.cdp.call("Page.navigate", {"url": url})
+            try:
+                return self.cdp.wait("document.readyState === 'complete' && location.href.startsWith(%s)" % page, 3)
+            except AssertionError:
+                pass
+        raise AssertionError("the page never opened: " + url.split("?")[0])
 
     def shot(self, path):
         data = self.cdp.call("Page.captureScreenshot", {"format": "png"})["data"]
