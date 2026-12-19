@@ -2,7 +2,9 @@
 .left-list { list-style: none; margin: 0 -8px; padding: 0; } /* row text lines up with the label; the hover fill reaches past it */
 .left-list button, .sess-fold { font: inherit; color: inherit; background: none; border: 0; text-align: left; cursor: pointer; }
 .home .left-list button:focus-visible { outline-offset: -2px; }
-.left-note { min-height: 1.45em; margin-top: 6px; overflow-wrap: anywhere; }
+.left-note { overflow-wrap: anywhere; }
+/* Empty, it takes no room: the margin undoes the panel gap. Not display: none, which would silence the live region. */
+.left-note:empty { margin-top: -6px; }
 .left-note-error { color: var(--err); }
 
 .wait-row { display: flex; align-items: stretch; min-height: 32px; margin-bottom: 4px; border-radius: 6px; }
