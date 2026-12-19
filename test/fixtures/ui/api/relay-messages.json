@@ -1,0 +1,43 @@
+{
+ "rev": "r1",
+ "at": "2026-11-30T20:14:00Z",
+ "ageSec": 8,
+ "loading": false,
+ "stale": false,
+ "error": null,
+ "messages": [
+  {
+   "id": "m3",
+   "at": "2026-11-30T20:05:00Z",
+   "dir": "in",
+   "peer": "demo-fleet",
+   "relay": "demo",
+   "from_lane": "ROUTE",
+   "to_lane": "ROUTE",
+   "status": "delivered",
+   "line": "the sample data is ready"
+  },
+  {
+   "id": "m2",
+   "at": "2026-11-30T19:58:00Z",
+   "dir": "out",
+   "peer": "demo-fleet",
+   "relay": "demo",
+   "from_lane": "ROUTE",
+   "to_lane": "ROUTE",
+   "status": "sent",
+   "line": "please send the sample data"
+  },
+  {
+   "id": "m1",
+   "at": "2026-11-30T18:30:00Z",
+   "dir": "in",
+   "peer": "other-fleet",
+   "relay": "demo",
+   "from_lane": "ROUTE",
+   "to_lane": "ROUTE",
+   "status": "delivered",
+   "line": "hello from the other side"
+  }
+ ]
+}

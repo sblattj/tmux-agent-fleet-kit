@@ -1,0 +1,40 @@
+{
+ "rev": "d1",
+ "at": "2026-11-30T20:14:00Z",
+ "ageSec": 8,
+ "loading": false,
+ "stale": false,
+ "error": null,
+ "decisions": [
+  {
+   "id": "Q900",
+   "at": "2026-11-30T19:02:00Z",
+   "date": "30 Nov",
+   "pick": "a",
+   "kind": "pick",
+   "question": "Name the new setting?",
+   "answer": "call it page-size",
+   "asker": "demo-api"
+  },
+  {
+   "id": "Q899",
+   "at": "2026-11-30T17:40:00Z",
+   "date": "30 Nov",
+   "pick": null,
+   "kind": "own",
+   "question": "Where do the examples live?",
+   "answer": "keep them next to the docs",
+   "asker": "demo-docs"
+  },
+  {
+   "id": "Q898",
+   "at": "2026-11-29T21:15:00Z",
+   "date": "29 Nov",
+   "pick": "b",
+   "kind": "pick",
+   "question": "Drop the old theme?",
+   "answer": "not yet",
+   "asker": "demo-docs"
+  }
+ ]
+}

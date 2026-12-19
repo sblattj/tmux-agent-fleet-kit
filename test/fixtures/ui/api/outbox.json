@@ -1,0 +1,43 @@
+{
+ "rev": "o1",
+ "at": "2026-11-30T20:14:00Z",
+ "ageSec": 8,
+ "loading": false,
+ "stale": false,
+ "error": null,
+ "drafts": [
+  {
+   "id": "draft-demo-1",
+   "number": "4",
+   "topic": "docs page",
+   "line": "the docs page is up, can you read the setup part?",
+   "rec": "ready: checked against the page",
+   "state": "staged",
+   "chat": "Demo Docs",
+   "age": "12m",
+   "flags": []
+  },
+  {
+   "id": "draft-demo-2",
+   "number": "5",
+   "topic": "docs page",
+   "line": "screenshots come tomorrow",
+   "rec": "hold: wait for the new theme",
+   "state": "staged",
+   "chat": "Demo Docs",
+   "age": "9m",
+   "flags": []
+  },
+  {
+   "id": "draft-demo-3",
+   "number": null,
+   "topic": "api limits",
+   "line": "the limit is 50 rows a page now",
+   "rec": null,
+   "state": "draft",
+   "chat": "Demo API",
+   "age": "2m",
+   "flags": []
+  }
+ ]
+}

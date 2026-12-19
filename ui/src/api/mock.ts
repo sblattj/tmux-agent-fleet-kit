@@ -5,10 +5,15 @@ import type {
   AuthState,
   AutoDesk,
   AutoState,
+  BurnState,
   CallsState,
+  DecideChatPage,
+  DecisionsState,
   Health,
   InputResult,
   LanesState,
+  OutboxState,
+  RelayState,
   Screen,
   TranscriptPage,
 } from "./types";
@@ -19,6 +24,11 @@ import screenJson from "../../../test/fixtures/ui/api/screen.json";
 import callsJson from "../../../test/fixtures/ui/api/calls.json";
 import authJson from "../../../test/fixtures/ui/api/auth.json";
 import autoJson from "../../../test/fixtures/ui/api/auto.json";
+import burnJson from "../../../test/fixtures/ui/api/burn.json";
+import outboxJson from "../../../test/fixtures/ui/api/outbox.json";
+import decisionsJson from "../../../test/fixtures/ui/api/decisions-recent.json";
+import relayJson from "../../../test/fixtures/ui/api/relay-messages.json";
+import decideChatJson from "../../../test/fixtures/ui/api/decide-chat.json";
 
 // JSON imports widen literal unions to string; the fixtures are the contract's examples, so cast through unknown.
 const health = healthJson as unknown as Health;
@@ -28,6 +38,19 @@ const screen = screenJson as unknown as Screen;
 const calls = callsJson as unknown as CallsState;
 const auth = authJson as unknown as AuthState;
 const auto = autoJson as unknown as AutoState;
+const burn = burnJson as unknown as BurnState;
+const outbox = outboxJson as unknown as OutboxState;
+const decisions = decisionsJson as unknown as DecisionsState;
+const relay = relayJson as unknown as RelayState;
+const decideChat = decideChatJson as unknown as DecideChatPage;
+
+/** #989: features health.json does not list until every module is merged; the mock serves them all. */
+export const HOME_FEATURES = ["burn", "outbox", "decisions-recent", "relay-messages", "decide-chat", "answer-version"];
+
+/** The panels' ages count from `at`, so the mock's data is always a few seconds old. */
+function fresh<T extends { at: string | null }>(v: T): T {
+  return { ...copy(v), at: new Date(Date.now() - 8000).toISOString() };
+}
 
 /** A deep copy, so a caller that mutates a result never changes the fixture. */
 function copy<T>(v: T): T {
@@ -44,7 +67,7 @@ export function createMockApi(): Api {
   // The switch is the one mock write that changes what a read returns, so the toggle can be tried in mock mode.
   const switches: AutoDesk[] = copy(auto.desks);
   return {
-    health: async () => copy(health),
+    health: async () => ({ ...copy(health), features: [...new Set([...health.features, ...HOME_FEATURES])] }),
     lanes: async () => copy(lanes),
     transcript: async (lane, after) => {
       const page = copy(transcript);
@@ -83,6 +106,15 @@ export function createMockApi(): Api {
         d.text = body.on ? "auto: on" : "auto: off (since 14:02" + (body.for ? ", back on in " + body.for : "") + ")";
       }
       return { desks: copy(hit) };
+    },
+    burn: async () => fresh(burn),
+    outbox: async () => fresh(outbox),
+    decisionsRecent: async () => fresh(decisions),
+    relayMessages: async () => fresh(relay),
+    decideChat: async (q) => {
+      const page = copy(decideChat);
+      if (q?.after || q?.before) page.cards = []; // nothing newer and nothing older
+      return page;
     },
   };
 }

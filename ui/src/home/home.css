@@ -1,0 +1,21 @@
+/* The main screen's columns and what every panel shares (#989). Each part keeps its own css next to its files. */
+.home { flex: 1; min-height: 0; display: flex; flex-wrap: wrap; overflow: auto; background: var(--bg); color: var(--fg-body);
+        font: var(--text-sm)/1.45 var(--font-ui); }
+.home-left, .home-right { box-sizing: border-box; display: flex; flex-direction: column; padding: 20px 18px; min-width: 0;
+                          max-height: 100%; overflow-y: auto; }
+.home-left { flex: 1 1 280px; max-width: 300px; gap: 28px; border-right: 1px solid var(--border-column); }
+.home-right { flex: 1 1 300px; max-width: 340px; gap: 26px; border-left: 1px solid var(--border-column); }
+.home-centre { flex: 999 1 560px; display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
+
+.panel { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.panel-head { display: flex; flex-direction: column; gap: 2px; }
+.panel-label { margin: 0; font-size: var(--text-xs); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase;
+               color: var(--fg-muted); }
+.panel-cmd { font: var(--text-xs)/1.45 var(--font-mono); color: var(--fg-label); }
+.panel-note { margin: 0; color: var(--fg-muted); font-size: var(--text-sm); }
+
+/* One row, one line: the whole text goes in its title. */
+.one { display: flex; align-items: center; gap: 8px; min-height: 30px; min-width: 0; }
+.one > .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home button, .home a { font: inherit; }
+.home :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

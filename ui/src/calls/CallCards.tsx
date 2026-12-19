@@ -4,6 +4,7 @@
 import { useState, type JSX } from "react";
 import type { Api } from "../api/client";
 import type { AnswerBody, Call, CallTools } from "../api/types";
+import { withVersion } from "../api/types";
 import { errorNote } from "../compose/errorNote";
 import { CallToolbar } from "./CallToolbar";
 import "./calls.css";
@@ -28,7 +29,7 @@ function Card(p: { call: Call; api: Api }): JSX.Element {
     if (pending) return;
     setPending(true);
     try {
-      const r = await p.api.answer(p.call.id, body);
+      const r = await p.api.answer(p.call.id, withVersion(body, p.call.version));
       setNote({ text: r.typed ? `typed ${r.typed}` : (r.detail ?? "sent"), error: false });
       if ("text" in body) setText("");
     } catch (e) {

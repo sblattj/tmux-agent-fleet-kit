@@ -115,6 +115,46 @@ class TestEtag(unittest.TestCase):
             api._COMPILED = saved
 
 
+class TestUnbuiltModule(unittest.TestCase):
+    """refs #989: a route may land before its module. It answers 501 and is not a feature; other import errors show."""
+
+    def setUp(self):
+        sys.path.insert(0, LIB)
+        import fleet_ui_api
+        self.api = fleet_ui_api
+        saved = fleet_ui_api._COMPILED
+        self.addCleanup(setattr, fleet_ui_api, "_COMPILED", saved)
+        fleet_ui_api._COMPILED = [(m, rx, f, "fleet_ui_not_there" if f == "burn" else mod, fn, a)
+                                  for m, rx, f, mod, fn, a in saved]
+
+    def test_a_route_without_its_module_is_501_and_no_feature(self):
+        code, body, etag = self.api.dispatch("GET", "/burn", {}, {}, ctx=object())
+        self.assertEqual((code, body["error"], etag), (501, "not_implemented", None))
+        self.assertNotIn("burn", self.api.features())
+        self.assertIn("lanes", self.api.features())  # control
+
+    def test_answer_version_is_a_feature_once_answer_takes_one(self):
+        mod = type(sys)("fleet_ui_fake_answer")
+        sys.modules["fleet_ui_fake_answer"] = mod
+        self.addCleanup(sys.modules.pop, "fleet_ui_fake_answer", None)
+        self.api._COMPILED = [(m, rx, f, "fleet_ui_fake_answer" if f == "answer" else mo, fn, a)
+                              for m, rx, f, mo, fn, a in self.api._COMPILED]
+        mod.answer = lambda ctx, cid, letter, text: None
+        self.assertNotIn("answer-version", self.api.features())
+        mod.answer = lambda ctx, cid, letter, text, version=None: None
+        self.assertIn("answer-version", self.api.features())
+
+    def test_a_module_that_cannot_import_something_else_still_raises(self):
+        saved = self.api._mod
+        self.addCleanup(setattr, self.api, "_mod", saved)
+
+        def broken(name):
+            raise ModuleNotFoundError("No module named 'other'", name="other")
+        self.api._mod = broken
+        with self.assertRaises(ModuleNotFoundError):
+            self.api.dispatch("GET", "/burn", {}, {}, ctx=object())
+
+
 class TestStubTmux(UiCase):
     def run_tmux(self, *argv):
         return subprocess.run(["tmux"] + list(argv), env=self.env, capture_output=True, text=True)
