@@ -46,7 +46,7 @@ import fleet_ui  # noqa: E402
 BROWSER = os.environ.get("FLEET_UI_E2E_BROWSER", "")
 SHOTS = os.environ.get("FLEET_UI_E2E_SHOTS", "")
 FEATURES = ["lanes", "transcript", "screen", "input", "keys", "calls", "answer", "auth", "tell", "auto",
-            "decide-chat"]
+            "decide-chat", "burn", "outbox", "decisions-recent", "relay-messages"]
 
 
 def dist_built():
