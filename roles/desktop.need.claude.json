@@ -1,5 +1,5 @@
 {
-  "_comment": "Overlay for fleet launch --needs desktop (issue #935, docs/design/needs-desktop-host-lane.md): appended after the role's own hooks, never replacing them. __FLEET_ROOT__ becomes the kit's absolute path at launch. The gate runs on every tool call, with no FLEET_MESH guard, and blocks when it fails: until lib/fleet_desktop_gate.py lands (build row B3) every call of a desktop lane is refused.",
+  "_comment": "Overlay for a --needs desktop launch (issue #935, docs/design/needs-desktop-host-lane.md): appended after the role's own hooks, never replacing them. __FLEET_ROOT__ becomes the kit's absolute path at launch. The gate runs on every tool call, with no FLEET_MESH guard, and blocks when it fails: until lib/fleet_desktop_gate.py lands (build row B3) every call of a desktop lane is refused.",
   "hooks": {
     "PreToolUse": [
       {
