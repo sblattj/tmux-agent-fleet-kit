@@ -149,7 +149,9 @@ relay.json             fleet-to-fleet relay config (issue #93; $FLEET_RELAY_CONF
 relay/outbox.jsonl     relay items waiting for the relay agent: {"kind":"msg"|"ack",...}, append-only
 relay/outbox.offset    byte offset of the outbox the relay has taken; relay/recv.cursor: the relay cursor last received
 relay/seq/<fleet>      last per-pair seq sent to <fleet>; relay/next/<fleet>: next seq expected from it
-relay/seen/<fleet>.jsonl  {"id","seq","status","detail","at"} per message received from <fleet> (dedup, re-ack)
+relay/seen/<fleet>.jsonl  {"id","seq","status","detail","at","from_lane","to_lane","line"} per message received from
+                       <fleet> (dedup, re-ack; `line`: the text as one line, `fleet_relay.one_line`, 120 characters;
+                       lanes and line since #954, an older row has neither)
 relay/held/<fleet>/<seq>.json  a message that came before an earlier seq; relay/gap/<fleet>: when the gap started
 relay/acked.jsonl      {"key":"<msg id> <status>","at"}: RELAY-ACK lines already written (one per status)
 relay/lock/*           flocks (outbox append, one per peer while receiving, acks)
@@ -4165,6 +4167,15 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   `registered` (`GET /v1/roster` with this fleet's token lists it; else `relay/join-request.txt`, mode 0644, gets the
   line `fleet relay admit --admin-token-file <admin token file> --name N --pub B64 --token-sha256 HEX`, also printed),
   `start` (with `--start`, once registered; an agent already running is `ok`).
+- `messages [--json] [--limit N] [--since DUR]` (#954, `fleet_relay.messages`): recent relay messages in and out,
+  newest first, read only (no lock, no write; a damaged row is skipped). Out rows come from `relay/outbox.jsonl`
+  (`kind: msg`), with `status` from `relay/acked.jsonl` (the last ack: `delivered|queued|refused`, else `pending`);
+  in rows from `relay/seen/<fleet>.jsonl`, an older row without `line` showing its `detail`. Without `--relay` it
+  merges every relay this fleet is on. `--limit` defaults to 50 (0 = all); `--since` takes `<n>s|m|h|d` (else exit 2).
+  Text: one row per message, `<at> in|out <peer> <from_lane> -> <to_lane>  <status> <line>` (plus `relay=LABEL` when
+  more than one relay is here), or `no relay messages`. `--json`: `{"messages": [{"at", "dir": "in"|"out", "peer",
+  "relay", "from_lane", "to_lane", "status", "line", "id"}]}`; `at` is UTC ISO (out: the send time `sentAt`; in: when
+  this fleet received it), a lane of an older in row is null.
 - `start [--wait 25] [--bound 12h] [--parent LANE]`: checks relay.json, the token file and the endpoint, then runs
   `fleet side run --host relay --model <self fleet> --bound <bound> --log relay/agent/log [--parent LANE] -- python3
   lib/fleet_relay_agent.py _run --wait <wait>` and records `{"id","nonce","code"}` of that row in `relay/agent/side.json`
