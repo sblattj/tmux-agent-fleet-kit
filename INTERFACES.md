@@ -592,6 +592,27 @@ fleet decisions lr [--json] [--width N] [--topic NAME]   read-only, any role (#7
                                          deskRecText, cardRec (the rec ll and lc show), policyRow, pickVersion}],
                                          "closedOnDesk":[ids]}; texts whole, deskRec/deskRecText/policyRow null unless the
                                          desk's rec differs.
+fleet decisions chat [--json] [--after CURSOR] [--limit N] [--follow [--interval SECS] [--polls N]]   read-only, any role (#956):
+                                         the decide desk's chat (lib/fleet_decide_chat.py) as cards a UI renders, read from the desk's
+                                         Claude transcript (found as GET /lanes/<name>/transcript finds it) and decisions.jsonl. Every
+                                         card has id, type, at; ids are stable across reads (a text block that splits gives
+                                         "<block id>/<n>"). Types: text {role user|assistant, text} (user = only what a person typed:
+                                         mesh pointers, hook output, system reminders, pasted content and cross-session messages are
+                                         left out, as are tool calls and thinking); table {columns, align [left|right|center|null],
+                                         rows} split out of a desk message (pipes in a code fence are not a table, `\|` is a pipe);
+                                         chart {kind bar, title, unit, bars [{label, value}]} from a fenced ```fleet-chart block of
+                                         JSON, tokens or counts only: a money unit, title or label, or JSON that is not a chart, stays
+                                         text; call = the GET /calls card plus call, status, live (status open), answer, answeredAt,
+                                         each option with pick ("fleet decisions pick Qn x") and typed ("nx"), placed at the time
+                                         the call opened. --json: {decide, sessionId, source ("claude", or null with no transcript:
+                                         an empty stream, not an error), cursor "<sessionId>:<offset>:<read time>", reset, cards,
+                                         patches}. The first read keeps the newest --limit cards (default 200, at most 1000) and the
+                                         calls opened since the first of them; --after CURSOR returns the cards of lines appended
+                                         since and calls opened since, and patches: call cards opened before the cursor whose state
+                                         changed since (answeredAt, refreshedAt, factsRefreshedAt, overtakenAt, a revision). A cursor
+                                         from another session, past the file end or mid-line resets to a first read. --follow polls
+                                         every --interval (default 1 s) and prints NDJSON: each card, each patch (with patch: true),
+                                         then {"type": "cursor", cursor, reset}; --polls N stops after N polls. Plain: one line per card.
 fleet decisions refresh-call <id> [--note N] [--host H] [--ttl D] [--recheck-after T] [--by NAME]   the asker's shell route to
                                          decision_refresh (#140), for a lane whose session predates the tool; --host (#471) reads the
                                          pinned ref on H (github, bitbucket, gitlab, ado or a prSweep host name) and keeps H
