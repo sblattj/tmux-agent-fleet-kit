@@ -39,6 +39,7 @@
 - Tests: `test_opencode_idle.py`'s deadline case stubs the log stage, so a slow log read on Linux no longer uses up the 1 s deadline it times (fixes #951).
 - `fleet schedule run` ignores SIGTERM and SIGHUP once `run()` is done, so a SIGTERM from `fleet schedule stop` that lands as the loop ends on `hold` no longer raises `Stopped` after it returned (fixes #957).
 - `fleet-auth-claude-cdp` holds its Continue with Google press 0.1 s before the release, so a busy browser has the user gesture before the page asks for an identity; back to back, FedCM sometimes refused the sign-in at once (`MissingTransientUserActivation`) and no Google window opened (fixes #960).
+- `test/run_all.py` joins its workers with a timeout, so a stop signal the kernel gives a worker thread runs the handler within 0.25 s; in an untimed join the main thread never woke for it, and the runner went on until every file ended (fixes #961).
 
 ## v1.0.35 (2026-12-18)
 

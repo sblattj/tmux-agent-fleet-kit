@@ -7,6 +7,8 @@ touched), signals it, and polls (bounded, no fixed sleeps) until it exits.
 
 - a burst of TERMs while handlers run: before #251 a nested handler blocked on LIVE_LOCK held by its outer frame and
   the runner never exited (about half of the runs), so the burst case loops several times.
+- a TERM the kernel gives a worker thread (#961): the main thread sat in an untimed join and never ran the
+  handler; Linux only, since it aims the signal at a thread through /proc/<pid>/task.
 - more files than -j: before #251 the worker whose child was just killed started the next file, whose child outlived
   the runner.
 - a file that ignores TERM and leaves a process in its own session naming its TMPDIR: the KILL escalation and the
@@ -145,6 +147,21 @@ class RunAllSignal(unittest.TestCase):
         for r in range(BURST_ROUNDS):
             rows = self.assert_summary(os.path.join(self.root, f"burst{r}"), f"burst round {r}")
             self.assertEqual(len(rows), 3, f"burst round {r}: {rows}")
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/task"), "needs Linux /proc/<pid>/task to aim a TERM at a thread")
+    def test_a_term_the_kernel_gives_a_worker_thread_still_stops_the_runner(self):
+        """#961: the kernel hands a process-wide signal to any thread; one that landed on a worker only marked the
+        handler pending, and the main thread, parked in an untimed join, never woke to run it until the files ended
+        (here 300 s). kill() on a worker's thread id sends a process-wide TERM that Linux gives that thread first."""
+        d = self.tree(2, "thread")
+        p = self.start(d, jobs=2)
+        self.assertTrue(wait_for(lambda: len(self.recorded(d)) == 2, 30), "stubs never started")
+        tids = [int(t) for t in os.listdir(f"/proc/{p.pid}/task") if int(t) != p.pid]
+        self.assertTrue(tids, "run_all has no worker threads")
+        os.kill(tids[0], signal.SIGTERM)
+        self.assert_exited_clean(d, p, "TERM on a worker thread")
+        rows = self.assert_summary(d, "TERM on a worker thread")
+        self.assertEqual(len(rows), 2, rows)
 
     def test_term_ignoring_and_detached_children_are_killed_within_bound(self):
         d = self.tree(0, "stubborn")

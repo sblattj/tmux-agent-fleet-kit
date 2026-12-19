@@ -703,7 +703,8 @@ def main():
             threads.append(th)  # only a started thread, so on_signal never joins one that never ran
             batch.append(th)
         for th in batch:
-            th.join()
+            while th.is_alive():  # #961: an untimed join parks the main thread in C, and a stop signal the kernel gave
+                th.join(0.25)  # a worker thread then only marks the handler pending; a timed one wakes to run it
     return report(results)
 
 
