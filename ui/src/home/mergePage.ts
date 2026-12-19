@@ -7,7 +7,9 @@ export function mergePage(prev: DecideCard[], page: Pick<DecideChatPage, "reset"
   const byId = new Map(base.map((c) => [c.id, c]));
   const had = new Set(byId.keys());
   let changed = page.reset && prev.length > 0;
-  for (const c of [...page.cards, ...page.patches]) {
+  // A patch for a card that is not loaded belongs to a page further back, which will bring the new state itself.
+  const ids = new Set([...byId.keys(), ...page.cards.map((c) => c.id)]);
+  for (const c of [...page.cards, ...page.patches.filter((x) => ids.has(x.id))]) {
     const old = byId.get(c.id);
     if (old && JSON.stringify(old) === JSON.stringify(c)) continue;
     byId.set(c.id, c);

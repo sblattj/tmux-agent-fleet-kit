@@ -14,7 +14,10 @@ function api(over: Partial<Api> = {}): Api {
   return { ...createMockApi(), ...over };
 }
 
+/** The bar is on every screen but HOME, so go to CMD first. */
 async function bar(): Promise<HTMLElement> {
+  await screen.findByRole("button", { name: "Desks" });
+  act(() => void fireEvent.keyDown(window, { key: "2", metaKey: true }));
   const b = await screen.findByRole("tablist");
   await within(b).findByRole("tab", { name: "demo-api" });
   return b;
@@ -25,13 +28,13 @@ const selected = (b: HTMLElement) =>
   within(b).getAllByRole("tab").filter((t) => t.getAttribute("aria-selected") === "true").map((t) => t.textContent);
 
 describe("tab bar", () => {
-  test("CMD, MTR and LRN first and set apart, then one tab per worker lane", async () => {
+  test("HOME, CMD, MTR and LRN first and set apart, then one tab per worker lane", async () => {
     render(<App api={api()} />);
     const b = await bar();
     const tabs = within(b).getAllByRole("tab");
-    expect(tabs.map((t) => t.textContent)).toEqual(["CMD", "MTR", "LRN", "demo-api", "demo-docs", "demo-codex"]);
-    expect(tabs.slice(0, 3).every((t) => t.classList.contains("tab-fixed"))).toBe(true);
-    expect(tabs.slice(3).every((t) => t.classList.contains("tab-lane"))).toBe(true);
+    expect(tabs.map((t) => t.textContent)).toEqual(["HOME", "CMD", "MTR", "LRN", "demo-api", "demo-docs", "demo-codex"]);
+    expect(tabs.slice(0, 4).every((t) => t.classList.contains("tab-fixed"))).toBe(true);
+    expect(tabs.slice(4).every((t) => t.classList.contains("tab-lane"))).toBe(true);
   });
 
   test("each lane tab has a status dot coloured by activity, the fixed tabs have none", async () => {
@@ -78,24 +81,25 @@ describe("tab bar", () => {
     render(<App api={api()} />);
     const b = await bar();
     expect(selected(b)).toEqual(["CMD"]);
-    act(() => void fireEvent.keyDown(window, { key: "2", metaKey: true }));
+    act(() => void fireEvent.keyDown(window, { key: "3", metaKey: true }));
     expect(selected(b)).toEqual(["MTR"]);
-    act(() => void fireEvent.keyDown(window, { key: "4", ctrlKey: true }));
+    act(() => void fireEvent.keyDown(window, { key: "5", ctrlKey: true }));
     expect(selected(b)).toEqual(["demo-api"]);
-    act(() => void fireEvent.keyDown(window, { key: "3" }));
+    act(() => void fireEvent.keyDown(window, { key: "4" }));
     expect(selected(b)).toEqual(["demo-api"]);
     act(() => void fireEvent.keyDown(window, { key: "9", metaKey: true }));
     expect(selected(b)).toEqual(["demo-api"]);
     act(() => void fireEvent.keyDown(window, { key: "1", ctrlKey: true }));
-    expect(selected(b)).toEqual(["CMD"]);
+    expect(screen.queryByRole("tablist")).toBeNull();
+    expect(document.querySelector('[data-layout="home"]')).not.toBeNull();
   });
 
   test("a synthetic window keydown (the Tauri menu's forward) switches tabs", async () => {
     render(<App api={api()} />);
     const b = await bar();
-    act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "2", ctrlKey: true })));
+    act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "3", ctrlKey: true })));
     expect(selected(b)).toEqual(["MTR"]);
-    act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "3", metaKey: true })));
+    act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "4", metaKey: true })));
     expect(selected(b)).toEqual(["LRN"]);
   });
 
@@ -223,8 +227,8 @@ describe("auth banner", () => {
     render(<App api={api({ auth: async () => structuredClone(state) })} />);
     const b = await bar();
     await screen.findByRole("alert");
-    for (const t of within(b).getAllByRole("tab")) {
-      fireEvent.click(t);
+    for (const t of within(b).getAllByRole("tab").reverse()) {
+      fireEvent.click(t); // HOME last: it takes the bar away
       const alert = screen.getByRole("alert");
       expect(within(alert).getByText("54")).toBeTruthy();
       expect(alert.textContent).toContain("gh device login");

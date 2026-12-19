@@ -305,10 +305,10 @@ export class ApiError extends Error {
   }
 }
 
-/** One tab in the bar: CMD, then MTR and LRN while the fleet runs their desks, then one per worker lane. */
+/** One tab in the bar: HOME (the main screen, which hides the bar), CMD, then MTR and LRN while the fleet runs their desks, then one per worker lane. */
 export interface TabSpec {
   id: string;
-  kind: "cmd" | "mtr" | "lrn" | "lane";
+  kind: "home" | "cmd" | "mtr" | "lrn" | "lane";
   label: string;
   lane?: string;
 }

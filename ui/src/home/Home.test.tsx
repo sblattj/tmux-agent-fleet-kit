@@ -15,7 +15,7 @@ async function show(over: Partial<Api> = {}) {
   const { api, seen } = recordingApi(over);
   const [lanes, calls] = [await createMockApi().lanes(), await createMockApi().calls()];
   const ui = render(
-    <Home api={api} lanes={lanes} calls={calls} text="" onText={noop} onOpenCall={noop} onOpenLane={noop} onReloadCalls={noop} />,
+    <Home api={api} lanes={lanes} calls={calls} text="" onText={noop} onOpenCall={noop} onOpenTab={noop} onReloadCalls={noop} />,
   );
   return { ui, seen };
 }
@@ -61,6 +61,7 @@ test("mergePage upserts by id in time order and hands the same array back when n
   expect(mergePage(both, { reset: false, cards: [{ ...a }], patches: [] })).toBe(both);
   const patched = mergePage(both, { reset: false, cards: [], patches: [text("b", b.at, "new")] });
   expect((patched[1] as TextCard).text).toBe("new");
+  expect(mergePage(both, { reset: false, cards: [], patches: [text("z", a.at)] })).toBe(both); // not loaded: skipped
   expect(mergePage(both, { reset: true, cards: [b], patches: [] }).map((c) => c.id)).toEqual(["b"]);
 });
 

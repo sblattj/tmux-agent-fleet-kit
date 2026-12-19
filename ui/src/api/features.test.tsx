@@ -24,6 +24,7 @@ function hub(h: Partial<Health>, calls: string[] = []): Api {
 }
 
 async function openLane(name: string): Promise<void> {
+  fireEvent.click(await screen.findByRole("button", { name: "Desks" }));
   const bar = await screen.findByRole("tablist");
   fireEvent.click(await within(bar).findByRole("tab", { name }));
 }
@@ -77,6 +78,7 @@ describe("health handshake", () => {
   test("answer missing: CMD shows no call cards", async () => {
     const calls: string[] = [];
     render(<App api={hub({ features: ALL.filter((f) => f !== "answer") }, calls)} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Desks" }));
     await screen.findByRole("tablist");
     await waitFor(() => expect(calls.length > 0).toBe(true));
     await waitFor(() => expect(screen.queryByText("Q902") === null).toBe(true));
