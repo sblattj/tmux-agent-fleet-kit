@@ -19,13 +19,14 @@ export const chart: ChartCard = {
 };
 
 export const call = (over: Partial<CallCard> = {}): CallCard => ({
-  id: "Q118", type: "call", call: "Q118", num: "118", from: "demo-api", at: at(5),
+  id: "card-118", type: "call", call: "Q118", num: "118", from: "demo-api", at: at(5),
   question: "Move the widget service in which window?",
   options: [
     { letter: "a", text: "Friday", rec: false, downside: null },
     { letter: "b", text: "Monday", rec: true, downside: "two days later" },
   ],
   status: "open", live: true, answer: null, answeredAt: null, refreshedAt: null, ageText: "asked 1h ago", stale: false,
+  version: "v1",
   ...over,
 });
 

@@ -112,7 +112,7 @@ describe("the answer card", () => {
 
   test("the rec comes first and filled, by its flag and not its position", () => {
     render(ui());
-    const buttons = within(row("Q118")).getAllByRole("button");
+    const buttons = within(row("card-118")).getAllByRole("button");
     expect(buttons.map((b) => b.textContent)).toEqual(["Monday · recommended", "Friday"]);
     expect(buttons[0].classList.contains("dc-rec")).toBe(true);
   });
@@ -163,15 +163,46 @@ describe("the answer card", () => {
     expect(rec().disabled).toBe(true);
   });
 
+  test("a call with no version is never answered from here: the hub could not refuse a stale click", () => {
+    for (const version of [undefined, null, ""]) {
+      const sent: string[] = [];
+      render(ui({ cards: [call({ version })], onAnswer: (c) => (sent.push(c.call), ok()) }));
+      const buttons = within(screen.getByRole("region", { name: "Call Q118" })).getAllByRole("button");
+      expect(buttons.length).toBe(2);
+      for (const b of buttons) {
+        expect((b as HTMLButtonElement).disabled).toBe(true);
+        fireEvent.click(b);
+      }
+      expect(sent).toEqual([]);
+      expect(screen.getByText(/can't be checked for changes/).textContent).toContain("118b");
+      cleanup();
+    }
+  });
+
+  test("markup in a call, a table or a chart stays plain text", () => {
+    const bad = '<img src=x onerror="boom()">';
+    const { container } = render(
+      ui({
+        cards: [
+          call({ question: bad, from: bad, options: [{ letter: "a", text: bad, rec: true, downside: bad }] }),
+          { id: "t9", type: "table", at: "2026-11-30T10:00:00Z", columns: [bad], align: [null], rows: [[bad]] },
+          { id: "c9", type: "chart", at: "2026-11-30T10:00:00Z", kind: "bar", title: bad, unit: bad, bars: [{ label: bad, value: 1 }] },
+        ],
+      }),
+    );
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.textContent!.split(bad).length).toBeGreaterThan(8);
+  });
+
   test("an answered call shows its answer and has no buttons", () => {
     render(ui({ cards: [call({ status: "answered", live: false, answer: "b" })] }));
-    expect(within(row("Q118")).queryByRole("button")).toBeNull();
-    expect(row("Q118").textContent).toContain("Answered: b) Monday");
+    expect(within(row("card-118")).queryByRole("button")).toBeNull();
+    expect(row("card-118").textContent).toContain("Answered: b) Monday");
   });
 
   test("the label is the real verb", () => {
     render(ui());
-    expect(row("Q118").textContent).toContain("fleet decisions pick Q118");
+    expect(row("card-118").textContent).toContain("fleet decisions pick Q118");
   });
 });
 
@@ -200,7 +231,7 @@ describe("scrolling", () => {
     const cards = [call(), ...many(20, 10)];
     let tall = 50;
     const { rerender } = render(ui({ cards }));
-    const l = layout((id) => (id === "Q118" ? tall : 50));
+    const l = layout((id) => (id === "card-118" ? tall : 50));
     l.scrollTo(9999);
     l.scrollTo(310);
     const before = l.seen("m16");
