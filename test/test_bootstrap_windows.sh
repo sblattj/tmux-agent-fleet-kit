@@ -85,6 +85,7 @@ case ${1:-} in
           "# fleet-probe hub")
             [ -f "$W/hub_up" ] && { echo "FW hub=1"; echo "FW port=7343"; echo "FW id=$(cat "$W/hub_up")"; echo "FW listen=$(cat "$W/lxlisten" 2>/dev/null || echo 127.0.0.1:7343)"; }; exit 0 ;;
           "# fleet-hub hold") echo hold > "$W/hub_up"; echo hold >> "$W/hub.log"; for _ in $(seq 300); do [ -f "$W/hub_up" ] || exit 0; sleep 0.1; done; exit 0 ;;
+          "# fleet-ubuntu metrics") echo "FW metrics=$(cat "$W/metrics_says" 2>/dev/null || echo off)"; exit 0 ;;
           "# fleet-hub stop") rm -f "$W/hub_up"; echo stop >> "$W/hub.log"; exit 0 ;;
           "# fleet-log "*) cat "$W/log.txt" 2>/dev/null; exit 0 ;;
         esac
@@ -103,7 +104,7 @@ echo "ELEVATE $*" >> "$W/elevate.log"; shift; exec "$W/../fakebin/wsl" "$@"
 EOS
 cat > "$FB/start" <<'EOS'
 #!/usr/bin/env bash
-echo "START $*" >> "$W/start.log"; touch "$W/port_ok"
+echo "START $*" >> "$W/start.log"; touch "$W/port_ok"; echo 900 >> "$W/windows"
 EOS
 cat > "$FB/claude-install" <<'EOS'
 #!/usr/bin/env bash
@@ -112,14 +113,20 @@ mkdir -p "$W/../home/.local/bin"; : > "$W/../home/.local/bin/claude.exe"  # wher
 EOS
 cat > "$FB/winget" <<'EOS'
 #!/usr/bin/env bash
-echo "WINGET $*" >> "$W/winget.log"
+echo "WINGET ${__COMPAT_LAYER:-none} $*" >> "$W/winget.log"
+while [ $# -gt 1 ]; do [ "$1" != --location ] || { mkdir -p "$2/cmd"; : > "$2/cmd/git.exe"; }; shift; done
+EOS
+# the open windows of browsers and the app, one process id per line; `min ID` is the minimize
+cat > "$FB/windows" <<'EOS'
+#!/usr/bin/env bash
+case $1 in list) cat "$W/windows" 2>/dev/null ;; min) echo "MINIMIZED $2" ;; esac; exit 0
 EOS
 # the app: what starts, closes and looks for its window; its installer; Windows' curl and its list of listeners
 cat > "$FB/app" <<'EOS'
 #!/usr/bin/env bash
 echo "APP $1" >> "$W/app.log"
 case $1 in
-  start) [ -f "$W/app_broken" ] || [ -f "$W/hub_up" ] || echo "hub$(wc -l < "$W/app.log" | tr -d ' ')" > "$W/hub_up" ;;
+  start) echo 901 >> "$W/windows"; [ -f "$W/app_broken" ] || [ -f "$W/hub_up" ] || echo "hub$(wc -l < "$W/app.log" | tr -d ' ')" > "$W/hub_up" ;;
   close) [ ! -f "$W/hub_dies" ] || rm -f "$W/hub_up" ;;
   running) [ -f "$W/app_open" ] || exit 1 ;;
 esac
@@ -204,7 +211,7 @@ pw() {
     FLEET_WIN_CLAUDE_CMD=fleet-test-no-claude FLEET_WIN_GIT_CMD="${GITCMD:-bash}" FLEET_KIT_RAW=https://kit.invalid/raw \
     FLEET_WIN_STARTER_URL=https://kit.invalid/raw/install/windows/bootstrap.ps1 \
     FLEET_WIN_DESKTOP="$WD" FLEET_WIN_APP_API="$API/$WN" FLEET_WIN_APP_SETUP="$FB/setup-run" FLEET_WIN_APP_CTL="$FB/app" \
-    FLEET_WIN_APP_VERSION="$W/appver" FLEET_WIN_CURL="$FB/wincurl" FLEET_WIN_LISTEN="$FB/listen" FLEET_WIN_CLOSE_WAIT=0 \
+    FLEET_WIN_APP_VERSION="$W/appver" FLEET_WIN_CURL="$FB/wincurl" FLEET_WIN_LISTEN="$FB/listen" FLEET_WIN_WINDOWS="$FB/windows" FLEET_WIN_METRICS="$W/metrics" FLEET_WIN_CLOSE_WAIT=0 \
     FLEET_WIN_HUB_WAIT="${HUBWAIT:-10}" USERNAME="${WUSER:-Sam.Doe}" COMPUTERNAME=FRONTDESK-PC USERPROFILE="$WH" \
     "$PWSH" -NoProfile -NonInteractive "$@" < /dev/null 2>&1); rc=$?
 }
@@ -477,16 +484,19 @@ label="the report has no FAIL line"; [ -n "$R" ] && ! has "$R" "FAIL"; check [ $
 label="one command is left for the person: fleet start"; [ "$(printf '%s\n' "$out" | sed -n '/==> done/,$p' | grep -cE '^ +fleet ')" = 1 ] && printf '%s\n' "$out" | grep -qE '^ +fleet start *$'; check [ $? = 0 ]
 label="it says Claude will ask them to sign in"; check has "$out" "opens Claude for you to sign in with your own account"
 label="claude's folder is put on the Windows PATH"; check [ "$(cat "$W/userpath")" = "$WH/.local/bin" ]
-label="it says windows open over this one"; check has "$out" "this window carries on behind them"
+label="it says windows open and are minimized"; check has "$out" "minimizes them"
+label="the browser and the app are minimized before the last lines"; last=$(printf '%s\n' "$out" | sed -n '/Ubuntu reaches the browser/,/==> done/p'); has "$last" "MINIMIZED 900" && has "$last" "MINIMIZED 901"; check [ $? = 0 ]
+label="Ubuntu's metrics question is settled as off, and said so"; has "$out" "usage reports to Canonical: left off"; check [ $? = 0 ]
 label="the screen names the report file"; check has "$out" "fleet-setup-report.txt"
 label="it says nothing was uploaded"; check has "$out" "Nothing was uploaded"
 
 # a rerun of the same line: nothing installed twice, an open app left alone, no Ubuntu restart
-echo samdoe > "$W/user.Ubuntu"; touch "$W/app_open"; printf '%s' "%KEEP%\\x;$WH/.local/bin/;C:\\y" > "$W/userpath"; : > "$W/claude.log"; : > "$W/setup.log"; : > "$W/app.log"; : > "$W/wsl.log"
+echo samdoe > "$W/user.Ubuntu"; touch "$W/app_open"; printf '%s' "%KEEP%\\x;$WH/.local/bin/;C:\\y" > "$W/userpath"; : > "$W/claude.log"; : > "$W/setup.log"; : > "$W/app.log"; : > "$W/wsl.log"; : > "$W/start.log"
 pw -Command "Get-Content -Raw '$PS1F' | iex; exit \$LASTEXITCODE"
 label="a second paste exits 0"; check [ "$rc" = 0 ]
 label="a second paste leaves the PATH as it is"; check [ "$(cat "$W/userpath")" = "%KEEP%\\x;$WH/.local/bin/;C:\\y" ]
 label="a second paste does not install Claude again"; check [ ! -s "$W/claude.log" ]
+label="a second paste does not start the open browser again (a new tab over the result)"; [ ! -s "$W/start.log" ] && has "$out" "PASS  Ubuntu reaches the browser"; check [ $? = 0 ]
 label="a second paste installs no app"; check [ ! -s "$W/setup.log" ]
 label="a second paste never closes an open app"; check no grep -q 'APP close' "$W/app.log"
 label="a second paste never restarts Ubuntu"; check no grep -qE -- '--(terminate|shutdown)' "$W/wsl.log"
@@ -521,13 +531,45 @@ run -NoClaude
 label="a failed app install is exit 1 and a FAIL line"; [ "$rc" = 1 ] && has "$out" "FAIL The Fleet UI installer stopped (exit 2)"; check [ $? = 0 ]
 label="and the rest still runs to a report"; check grep -q 'PASS  The fleet and its tools are in Ubuntu' "$REP"
 ready nogit; GITCMD=fleet-test-no-git run
-label="git missing: winget installs it for this user only, so no second permission prompt"; check grep -q -- '--id Git.Git .*--scope user' "$W/winget.log"
+label="git missing: installed unelevated, in this user's own folder, so no second permission prompt"; check grep -qF -- "WINGET RunAsInvoker install --id Git.Git -e --source winget --scope user --location $WL/Programs/Git " "$W/winget.log"
+label="git missing: only its installer runs unelevated"; check no grep -q 'COMPAT_LAYER' "$W/scripts"/*.sh
+: > "$W/winget.log"; GITCMD=fleet-test-no-git run
+label="git there but not on this window's PATH: a rerun does not install it again"; [ ! -s "$W/winget.log" ] && has "$out" "ok: git: $WL"; check [ $? = 0 ]
 ready noapp; release 0.2.0
 run -NoClaude -NoApp; label="-NoApp installs no app"; [ "$rc" = 0 ] && [ ! -e "$W/setup.log" ]; check [ $? = 0 ]
 ready have; release 0.2.0; echo 0.2.0 > "$W/appver"; run -NoClaude
 label="the same app version is kept"; [ "$rc" = 0 ] && [ ! -e "$W/setup.log" ]; check [ $? = 0 ]
 ready upg; release 0.2.0; echo 0.1.0 > "$W/appver"; run -NoClaude
 label="an older app is updated"; check [ "$(cat "$W/appver")" = 0.2.0 ]
+
+# ---- R. nothing covers the result, and Ubuntu's own question never meets the person
+ready wins; echo 100 > "$W/windows"; run -NoClaude
+label="a window that was open before is never minimized"; has "$out" "MINIMIZED 900" && no has "$out" "MINIMIZED 100"; check [ $? = 0 ]
+met=$(script_with '# fleet-ubuntu metrics')
+label="the metrics answer is written as root"; case $met in *.root.sh) true ;; *) false ;; esac; check [ $? = 0 ]
+UI=$T/insights; mkdir -p "$UI/bin"
+cat > "$UI/bin/su" <<'EOS'
+#!/usr/bin/env bash
+echo "su $1" >> "$UILOG"; [ "$2" = -c ] && exec bash -c "$3"
+EOS
+cat > "$UI/bin/ubuntu-insights" <<'EOS'
+#!/usr/bin/env bash
+# like the real one: `consent SOURCE` exits 1 until an answer is stored
+if [ $# = 2 ]; then [ -f "$UISTATE" ]; else echo "$*" >> "$UILOG"; [ -z "${UIFAIL:-}" ] && echo "$3" > "$UISTATE"; fi
+EOS
+chmod +x "$UI/bin"/*
+ui() { : > "$UI/log"; env -i PATH="$1/usr/bin:/bin" UILOG="$UI/log" UISTATE="$UI/state" UIFAIL="${UIFAIL:-}" bash "$met" > "$UI/out" 2>&1; }
+ui "$UI/bin:"; label="no answer yet: only Ubuntu's setup source is set, to false, as the person's user"; [ $? = 0 ] && grep -qx "FW metrics=off" "$UI/out" && grep -qx "su sam" "$UI/log" && grep -qx "consent wsl_setup -s=false" "$UI/log" && no grep -q true "$UI/log"; check [ $? = 0 ]
+echo "-s=true" > "$UI/state"; ui "$UI/bin:"; label="an answer the person gave is kept"; [ $? = 0 ] && [ "$(cat "$UI/state")" = "-s=true" ] && no grep -q consent "$UI/log"; check [ $? = 0 ]
+echo "-s=false" > "$UI/state"; ui "$UI/bin:"; label="an earlier no is kept too"; [ "$(cat "$UI/state")" = "-s=false" ] && no grep -q consent "$UI/log"; check [ $? = 0 ]
+rm -f "$UI/state"; ui "$UI/bin:"; label="nothing is opted in: one answer in all, and it is no; nothing collected or sent"; [ "$(grep -v '^su ' "$UI/log")" = "consent wsl_setup -s=false" ] && [ "$(cat "$UI/state")" = "-s=false" ]; check [ $? = 0 ]
+label="no Linux script the setup ran says yes to a usage report"; check [ -z "$(grep -l -- '-s=true\|-s true\|insights collect\|insights upload' "$W"/scripts/* 2>/dev/null)" ]
+ui ""; label="an Ubuntu without that question: nothing to do"; check grep -qx "FW metrics=none" "$UI/out"
+rm -f "$UI/state"; UIFAIL=1 ui "$UI/bin:"; label="an answer that did not stick is told apart"; check grep -qx "FW metrics=ask" "$UI/out"
+ready asked; echo 1 > "$W/metrics"; run -NoClaude
+label="answered on this PC before: Ubuntu uses that, nothing is written"; check [ -z "$(script_with '# fleet-ubuntu metrics')" ]
+ready askfail; echo ask > "$W/metrics_says"; run -NoClaude
+label="when it cannot be settled, the last lines say what to answer first"; [ "$rc" = 0 ] && has "$(printf '%s\n' "$out" | sed -n '/==> done/,$p')" "type y or n"; check [ $? = 0 ]
 
 # ---- O. a failure: a readable message, the error text in the report with nothing personal in it, and a rerun that works
 ready broke; release 0.2.0; echo 5 > "$W/kitrc"

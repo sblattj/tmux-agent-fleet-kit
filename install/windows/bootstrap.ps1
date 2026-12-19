@@ -91,6 +91,8 @@ param(
 #   FLEET_WIN_APP_SETUP     a command run as `<cmd> <setup.exe> /S` instead of the installer itself
 #   FLEET_WIN_APP_VERSION   a file holding the installed app's version instead of its HKCU uninstall key
 #   FLEET_WIN_APP_CTL       a command run as `<cmd> start|close|running` instead of the app itself
+#   FLEET_WIN_WINDOWS       a command run as `<cmd> list` (process ids with a window) and `<cmd> min <id>`
+#   FLEET_WIN_METRICS       a file holding the answer Ubuntu saved in HKCU\Software\Canonical\Ubuntu
 #   FLEET_WIN_CURL          instead of curl.exe; FLEET_WIN_LISTEN a command printing the Windows listen addresses
 #   FLEET_WIN_HUB_WAIT, FLEET_WIN_CLOSE_WAIT seconds: for the hub to answer (90), with the app closed (120)
 #   FLEET_KIT_REF           the kit ref to fetch from (default: the newest release tag, else main); also handed to
@@ -120,6 +122,8 @@ $script:Facts = [ordered]@{}                                      # versions, fo
 $script:LinuxLog = ''                                             # the end of a failed Linux step's output
 $script:User = ''
 $script:NewDistro = $false
+$script:WindowsBefore = $null                                     # process ids with a window before the checks
+$script:MetricsOpen = $false                                      # Ubuntu will still ask its own question
 $script:AppApi = Get-Seam 'FLEET_WIN_APP_API' 'https://api.github.com/repos/sblattj/tmux-agent-fleet-kit'
 $script:AppMin = [version](Get-Seam 'FLEET_WIN_APP_MIN' '0.2.0')  # 0.1.0 cannot find a fleet in WSL
 $script:ReportName = 'fleet-setup-report.txt'
@@ -132,7 +136,31 @@ $script:Browsers = [ordered]@{
 # WSL prints UTF-16 unless told otherwise; this makes its list output plain text.
 $env:WSL_UTF8 = '1'
 
-function Say([string]$t) { Write-Host $t; $script:Log.Add($t) }
+# Windows' own calls for the console and for minimizing a window. Without them the setup works, only less tidily.
+$script:Native = $false
+if ($env:OS -eq 'Windows_NT') {
+  try {
+    if (-not ('FleetSetup.Native' -as [type])) {
+      Add-Type -Namespace FleetSetup -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr h, out uint m);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr h, uint m);
+[DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int how);
+'@
+    }
+    $script:Native = $true
+  } catch { }
+}
+function Repair-Console {
+  # wsl.exe can leave the console in a mode where a new line keeps its column (DISABLE_NEWLINE_AUTO_RETURN, 8), so
+  # each later line starts where the last one ended. Take that one flag off again.
+  if (-not $script:Native) { return }
+  try {
+    $h = [FleetSetup.Native]::GetStdHandle(-11); $m = [uint32]0
+    if ([FleetSetup.Native]::GetConsoleMode($h, [ref]$m) -and ($m -band 8)) { $null = [FleetSetup.Native]::SetConsoleMode($h, [uint32]($m -bxor 8)) }
+  } catch { }
+}
+function Say([string]$t) { Repair-Console; Write-Host $t; $script:Log.Add($t) }
 function Step([string]$t) { Say "==> $t" }
 function Ok([string]$t) { Say "    ok: $t" }
 function Plan([string]$t) { Say "    [dry-run] would $t" }
@@ -168,6 +196,22 @@ function Invoke-Console([string]$exe, [string[]]$argv) {
   $c = $p.ExitCode
   if ($null -eq $c) { $c = 0 }
   return [int]$c
+}
+
+function Find-Git([string]$cmd) {
+  # Git's path, or ''. A window opened before Git was installed does not have it on its PATH, so look on disk too.
+  $c = Get-Command $cmd -ErrorAction SilentlyContinue
+  if ($c) { return [string]$c.Source }
+  $dirs = @()
+  if ($script:LocalDir) { $dirs += (Join-Path $script:LocalDir 'Programs\Git\cmd') }
+  if ($env:ProgramFiles) { $dirs += (Join-Path $env:ProgramFiles 'Git\cmd') }
+  foreach ($scope in @('User', 'Machine')) {
+    $dirs += @(([string][Environment]::GetEnvironmentVariable('Path', $scope)).Split(';') | Where-Object { $_.Trim() })
+  }
+  foreach ($d in $dirs) {
+    try { $f = [IO.Path]::Combine($d.Trim().Trim('"'), 'git.exe'); if (Test-Path -LiteralPath $f) { return $f } } catch { }  # a PATH can hold anything
+  }
+  return ''
 }
 
 function Add-UserPath([string]$dir) {
@@ -542,6 +586,7 @@ fi
     $user = $want
   }
   $script:User = $user
+  if (-not $script:Dry) { Set-UbuntuMetricsOff $user }
 
   # ---- 4. network
   Step "4/10 network: Linux reaches Windows on 127.0.0.1"
@@ -588,7 +633,7 @@ fi
       # the profile cdp-toolkit's own launcher (cdp browser-launch) uses, so both share one profile and its sign-ins
       $profileDir = Join-Path (Join-Path $script:LocalDir 'cdp-toolkit') "$pick-profile"
       $flags += ' --user-data-dir="' + $profileDir + '"'
-      $body = "@echo off`r`nrem fleet-cdp-browser: $($info.Name) with its debug port for the fleet (tmux-agent-fleet-kit)`r`nstart `"`" %FLEET_BROWSER_START% `"$exe`" $flags %*`r`n"
+      $body = "@echo off`r`nrem fleet-cdp-browser: $($info.Name) with its debug port for the fleet (tmux-agent-fleet-kit)`r`nstart `"`" `"$exe`" $flags %*`r`n"
       $cur = if (Test-Path -LiteralPath $launcher) { [IO.File]::ReadAllText($launcher) } else { $null }
       if ($cur -eq $body) { Ok "launcher $launcher ($($info.Name), port $Port)" }
       elseif ($script:Dry) { Plan "write ${launcher}: starts $($info.Name) with --remote-debugging-port=$Port and the fleet's own profile ($profileDir)"; Plan "add the Start menu shortcut 'Fleet CDP browser'" }
@@ -698,12 +743,20 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
     Step "8/10 claude: Claude Code for PowerShell"
     $gitCmd = Get-Seam 'FLEET_WIN_GIT_CMD' 'git'
     $claudeCmd = Get-Seam 'FLEET_WIN_CLAUDE_CMD' 'claude'
-    if (Get-Command $gitCmd -ErrorAction SilentlyContinue) { Ok "git: $((Get-Command $gitCmd).Source)" }
-    elseif ($script:Dry) { Plan "run: winget install --id Git.Git -e --source winget --scope user (Claude Code on Windows uses Git Bash)" }
+    $git = Find-Git $gitCmd
+    $gitDir = Join-Path (Join-Path $script:LocalDir 'Programs') 'Git'
+    if ($git) { Ok "git: $git" }
+    elseif ($script:Dry) { Plan "run: winget install --id Git.Git -e --source winget --scope user --location $gitDir (Claude Code on Windows uses Git Bash)" }
     else {
       $wg = Get-Seam 'FLEET_WIN_WINGET' 'winget'
-      Say "    running: $wg install --id Git.Git -e --source winget --scope user"
-      if ((Invoke-Console $wg @('install', '--id', 'Git.Git', '-e', '--source', 'winget', '--scope', 'user', '--accept-package-agreements', '--accept-source-agreements')) -ne 0) { Warn "winget could not install Git for Windows; Claude Code works without it. To add it later, get it from https://git-scm.com/download/win" } else { Ok "Git for Windows installed" }
+      Say "    running: $wg install --id Git.Git -e --source winget --scope user --location $gitDir"
+      # Git's installer asks for admin rights whenever the person could give them, --scope user or not. RunAsInvoker
+      # makes Windows start it without: no second permission prompt, and Git lands in this user's own folder.
+      $layer = $env:__COMPAT_LAYER
+      $env:__COMPAT_LAYER = 'RunAsInvoker'
+      try { $wrc = Invoke-Console $wg @('install', '--id', 'Git.Git', '-e', '--source', 'winget', '--scope', 'user', '--location', $gitDir, '--accept-package-agreements', '--accept-source-agreements') }
+      finally { $env:__COMPAT_LAYER = $layer }
+      if ($wrc -ne 0) { Warn "winget could not install Git for Windows; Claude Code works without it. To add it later, get it from https://git-scm.com/download/win" } else { Ok "Git for Windows installed" }
     }
     $claudeBin = Join-Path (Join-Path $script:HomeDir '.local') 'bin'  # where Anthropic's installer puts claude.exe
     $claudeExe = Join-Path $claudeBin 'claude.exe'
@@ -755,6 +808,7 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
     return 0
   }
   Step "10/10 checks: what works on this PC (a few minutes; Fleet UI and the browser may open and close by themselves)"
+  $script:WindowsBefore = @(Get-OpenWindows)
   $state = Get-WslState
   $now = if ($state.Versions.ContainsKey($Distro)) { $state.Versions[$Distro] } else { 0 }
   if ($now -eq 2) { Check 'PASS' "$Distro runs on WSL 2" '' }
@@ -768,14 +822,18 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
   elseif (-not (Test-Path -LiteralPath $launcher)) { Check 'FAIL' 'Ubuntu reaches the browser' 'the browser launcher is missing' }
   else {
     $okp = $false
+    $asks = @('-d', $Distro, '-u', $user, '-e', 'curl', '-fsS', '--max-time', '3', "$cdp/json/version")
+    $c = Invoke-Wsl $asks
+    $isUp = $c.Code -eq 0 -and $c.Out -match '"Browser"'  # started again, it would open a new tab over this window
     $start = Get-Seam 'FLEET_WIN_START' ''
-    $env:FLEET_BROWSER_START = '/min'  # minimized for this check only, so its window does not cover the result
-    if ($start) { $null = Invoke-Console $start @($launcher) } else { Start-Process -FilePath $launcher -WindowStyle Hidden }
-    $env:FLEET_BROWSER_START = $null
+    if ($isUp) { $okp = $true }
+    elseif ($start) { $null = Invoke-Console $start @($launcher) } else { Start-Process -FilePath $launcher -WindowStyle Hidden }
     for ($i = 0; $i -lt 15 -and -not $okp; $i++) {
-      $c = Invoke-Wsl @('-d', $Distro, '-u', $user, '-e', 'curl', '-fsS', '--max-time', '3', "$cdp/json/version")
+      $c = Invoke-Wsl $asks
       if ($c.Code -eq 0 -and $c.Out -match '"Browser"') { $okp = $true } else { Start-Sleep -Seconds 2 }
     }
+    # its window can come after its debug port answers, and Edge opens large whatever it is asked
+    for ($i = 0; $i -lt 20 -and $okp -and -not $isUp -and -not (Hide-OwnWindows); $i++) { Start-Sleep -Milliseconds 500 }
     if ($okp) { Ok "Linux reaches the browser at $cdp"; Check 'PASS' 'Ubuntu reaches the browser' '' }
     elseif ($ver -eq 2 -and -not $mirrorOk) { Check 'SKIP' 'Ubuntu reaches the browser' 'this Windows version cannot share it with Linux' }
     else {
@@ -796,7 +854,7 @@ function Show-Intro {
   Say "  - It can take half an hour. Leave this window open and the PC awake."
   Say "  - Windows may need one restart. This tells you when; after you sign in again it carries on by itself."
   Say "  - If anything stops it, paste the same line again: what is already done is kept."
-  Say "  - A browser window and the Fleet UI app open near the end. Leave them: this window carries on behind them."
+  Say "  - A browser window and the Fleet UI app open near the end. Leave them: this setup minimizes them when it is done."
   Say "  - At the end it checks what works and puts a report on your Desktop."
   Say ""
 }
@@ -990,6 +1048,51 @@ function Invoke-App([string]$what) {
     Start-Sleep -Milliseconds 500
   }
   return $false
+}
+
+function Set-UbuntuMetricsOff([string]$user) {
+  # The first time Ubuntu opens it asks whether to send usage reports to Canonical, with yes filled in, and what the
+  # person types next (fleet start) lands in that question. Ubuntu skips it once its `wsl_setup` consent has a value,
+  # so write the one that shares nothing, and say so. An answer already given, here or in Windows, is kept.
+  $seam = Get-Seam 'FLEET_WIN_METRICS' ''
+  $said = $null
+  if ($seam) { if (Test-Path -LiteralPath $seam) { $said = [IO.File]::ReadAllText($seam).Trim() } }
+  else { try { $said = [string](Get-ItemProperty -Path 'HKCU:\Software\Canonical\Ubuntu' -Name 'UbuntuInsightsConsent' -ErrorAction Stop).UbuntuInsightsConsent } catch { } }
+  if ($said -match '^[01]$') { return }
+  $c = Invoke-WslRead 'root' @"
+# fleet-ubuntu metrics
+command -v ubuntu-insights >/dev/null 2>&1 || { echo 'FW metrics=none'; exit 0; }
+if su '$user' -c 'ubuntu-insights consent wsl_setup' >/dev/null 2>&1; then echo 'FW metrics=kept'; exit 0; fi
+su '$user' -c 'ubuntu-insights consent wsl_setup -s=false' >/dev/null 2>&1
+if su '$user' -c 'ubuntu-insights consent wsl_setup' >/dev/null 2>&1; then echo 'FW metrics=off'; else echo 'FW metrics=ask'; fi
+"@
+  $r = Get-FwValues $c.Out
+  if ($r['metrics'] -eq 'off') { Ok "Ubuntu's usage reports to Canonical: left off. To share them, type in Ubuntu: ubuntu-insights consent wsl_setup -s=true" }
+  elseif ($r['metrics'] -eq 'ask') { $script:MetricsOpen = $true }
+}
+
+function Get-OpenWindows {
+  # process ids of the browsers and the app that show a window
+  $seam = Get-Seam 'FLEET_WIN_WINDOWS' ''
+  if ($seam) { return @(& $seam 'list' | Where-Object { $_ } | ForEach-Object { [int]$_ }) }
+  $names = @($script:Browsers.Values | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension(($_.Paths[0] -split '\\')[-1]) })
+  $exe = Get-AppExe
+  if ($exe) { $names += [IO.Path]::GetFileNameWithoutExtension($exe) }
+  return @(Get-Process -Name $names -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { $_.Id })
+}
+function Hide-OwnWindows {
+  # Minimizes what the checks opened, so this window and its last lines stay in view. Windows of a program that was
+  # open before the checks are left alone. Returns how many there are.
+  if ($null -eq $script:WindowsBefore) { return 0 }
+  $seam = Get-Seam 'FLEET_WIN_WINDOWS' ''
+  $own = @(Get-OpenWindows | Where-Object { $script:WindowsBefore -notcontains $_ })
+  foreach ($id in $own) {
+    if ($seam) { $null = Invoke-Console $seam @('min', [string]$id) }
+    elseif ($script:Native) {
+      try { $null = [FleetSetup.Native]::ShowWindowAsync((Get-Process -Id $id -ErrorAction Stop).MainWindowHandle, 6) } catch { }
+    }
+  }
+  return $own.Count
 }
 
 # ---------------------------------------------------------------- the checks
@@ -1242,10 +1345,13 @@ function Invoke-Main([hashtable]$bound) {
   if ($script:Dry -or $rc -eq 2 -or $rc -eq 3) { return $rc }
   $file = ''
   try { $file = Save-Report $rc } catch { Say "    the report could not be made: $($_.Exception.Message)" }
+  try { $null = Hide-OwnWindows } catch { }
   Say ""
   if ($rc -eq 0) {
     Say "==> done."
-    Say "    One step is yours: open $Distro from the Start menu, type this and press Enter:"
+    Say "    One step is yours: open $Distro from the Start menu. The first time it needs a minute to get ready."
+    if ($script:MetricsOpen) { Say "    It then asks about platform metrics: type y or n, as you like, and press Enter." }
+    Say "    Then type this and press Enter:"
     Say ""
     Say "        fleet start"
     Say ""

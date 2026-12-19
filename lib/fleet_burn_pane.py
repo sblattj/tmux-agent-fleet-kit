@@ -744,6 +744,8 @@ def paint(line, g, bg=None):
         span(0, len(text), "b")
     elif kind == "rest":
         span(0, len(text), "rest")
+    elif kind in ("file-bad", "file-wait"):  # a relay transfer that failed or stalled (#991)
+        span(0, len(text), "hot" if kind == "file-bad" else "wait")
     elif kind == "week":
         span(0, 4, "inv")
         glyph_runs(5, len(text))

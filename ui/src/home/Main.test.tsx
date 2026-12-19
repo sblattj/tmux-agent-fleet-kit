@@ -56,6 +56,12 @@ test("half-typed text stays in its own box: DECIDE's never shows in a lane, a la
   const lane = await box("message to demo-api");
   expect(lane.value).toBe("");
   type(lane, "for demo-api only");
+  fireEvent.click(screen.getByRole("tab", { name: /demo-codex/ }));
+  const next = await box("message to demo-codex");
+  expect(next.value).toBe("");
+  type(next, "for demo-codex only");
+  fireEvent.click(screen.getByRole("tab", { name: /demo-api/ }));
+  expect((await box("message to demo-api")).value).toBe("for demo-api only");
   expect(screen.queryByRole("textbox", { name: "Message DECIDE" })).toBeNull();
 
   key("1");

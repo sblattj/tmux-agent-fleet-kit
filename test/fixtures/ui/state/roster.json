@@ -127,6 +127,7 @@
   "role": "worker",
   "pane": "%7",
   "session_id": "00000007-0000-4000-8000-000000000007",
+  "laneId": "00000007-0000-4001-8000-000000000007",
   "port": null,
   "dir": "/home/demo/code/kit",
   "model": "opus",
