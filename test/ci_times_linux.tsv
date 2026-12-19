@@ -616,3 +616,4 @@ test_outbox_numbers_counts_freshness.py	25.6
 test_outbox_outlook_web.py	68.1
 test_burn_vault_account.py	2.1
 test_git_env_leak.py	9.0
+test_rewake_carries_lines.py	1.3
