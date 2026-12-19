@@ -8,8 +8,11 @@ Run: python3 -m unittest test.test_ui_panels -v"""
 import datetime
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -104,9 +107,22 @@ class TestSameAsTheCli(PanelCase):
         self.assertNotIn("$", json.dumps(body))
         assert_shape(self, body, example("burn"), NULLABLE["burn"])
 
+    def answered(self, *rows):
+        """More answered calls in this test's own copy of the state: the shared fixture has one, Q900."""
+        for cid, at, letter in rows:
+            with open(os.path.join(self.state, "decisions.jsonl"), "a") as f:
+                f.write(json.dumps({"id": cid, "from": "demo-docs", "question": "Made-up call %s (a) yes (b) no" % cid,
+                                    "origin": "lane", "at": at, "status": "answered", "answer": cid[1:] + letter,
+                                    "answeredAt": at, "options": []}) + "\n")
+            with open(os.path.join(self.state, "decisions-log.jsonl"), "a") as f:
+                f.write(json.dumps({"id": cid, "at": at, "asker": "demo-docs", "verbatim": cid[1:] + letter,
+                                    "relayedTo": ["demo-docs"]}) + "\n")
+
     def test_decisions_and_the_limit(self):
+        self.answered(("Q903", "2026-11-30T18:30:00Z", "a"), ("Q904", "2026-11-30T18:40:00Z", "b"))
         want = self.cli("decisions", "recent", "--json", "--limit", "200")
-        self.assertGreater(len(want), 1, "the fixture has answered calls")
+        self.assertEqual([r["id"] for r in want], ["Q904", "Q903", "Q900"])
+        self.assertEqual(self.ready(panels.decisions_recent, 2)["decisions"], want[:2])
         body = self.ready(panels.decisions_recent, 200)
         self.assertEqual(body["decisions"], want)
         assert_shape(self, body, example("decisions-recent"), NULLABLE["decisions-recent"])
@@ -250,6 +266,61 @@ class TestSlowAndBroken(PanelCase):
             two = self.ready(panels.decisions_recent)
         self.assertEqual(one["rev"], two["rev"])
         self.assertGreater(two["ageSec"], one["ageSec"])
+
+
+class TestHostData(PanelCase):
+    """A fixture hub never sees the host's own data, whatever the lane that runs the test has in its environment."""
+    # names lib/ reads that name no data of the host's: the terminal, the shell, the build and where tools are
+    HARMLESS = {"PATH", "HOME", "USER", "SHELL", "TERM", "COLUMNS", "NO_COLOR", "PORT", "SSL_CERT_DIR",
+                "CARGO_TARGET_DIR", "PLAYWRIGHT_BROWSERS_PATH", "TMPDIR"}
+
+    def setUp(self):
+        before = dict(os.environ)
+
+        def restore():  # runs after tearDown, which puts the planted names back
+            os.environ.clear()
+            os.environ.update(before)
+        self.addCleanup(restore)
+        self.host = tempfile.mkdtemp(prefix="fleet-ui-host-")
+        self.addCleanup(shutil.rmtree, self.host, True)
+        self.names = self.names_lib_reads()
+        os.environ.update(dict.fromkeys(self.names, self.host))
+        super().setUp()
+
+    def names_lib_reads(self):
+        out = set()
+        for base, _, files in os.walk(LIB):
+            for name in files:
+                if name.endswith(".py"):
+                    with open(os.path.join(base, name), encoding="utf-8") as f:
+                        out.update(re.findall(r"""(?:environ(?:\.get\(|\.pop\(|\[)|getenv\()\s*["']([A-Z][A-Z0-9_]+)["']""",
+                                              f.read()))
+        return out - self.HARMLESS
+
+    def test_no_name_the_kit_reads_gets_through(self):
+        for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_DATA_HOME", "XDG_STATE_HOME", "KIRO_HOME", "FLEET_STATE"):
+            self.assertIn(name, self.names)  # the scan finds the ones known to matter
+        for env in (self.env, os.environ):
+            self.assertEqual(sorted(k for k, v in env.items() if v == self.host), [])
+            self.assertEqual(env["HOME"], self.tmp)
+
+    def test_a_hub_counts_none_of_the_hosts_tokens(self):
+        d = os.path.join(self.host, "sessions", "2026", "12", "01")
+        os.makedirs(d)
+        usage = {"input_tokens": 700, "cached_input_tokens": 0, "output_tokens": 7, "total_tokens": 707}
+        with open(os.path.join(d, "rollout-x-h1.jsonl"), "w") as f:
+            f.write(json.dumps({"type": "session_meta", "timestamp": iso(120), "payload": {"id": "h1"}}) + "\n")
+            f.write(json.dumps({"type": "event_msg", "timestamp": iso(60), "payload": {
+                "type": "token_count", "info": {"total_token_usage": usage, "last_token_usage": usage}}}) + "\n")
+        seen = subprocess.run([FLEET, "burn", "--json"], env=dict(self.env, CODEX_HOME=self.host),
+                              stdout=subprocess.PIPE, timeout=BOUND)
+        self.assertEqual(json.loads(seen.stdout.decode())["totals"]["h1"]["out"], 7, "the control: it is there to find")
+        with self.hub() as h:
+            def got():
+                b = h.get("/api/v1/burn")[1]
+                return None if b["loading"] else b
+            body = wait_for(got, "burn")
+        self.assertEqual([body[k]["total"] for k in ("h1", "h24", "d3", "d7")], [0] * 4)
 
 
 class TestHub(PanelCase):
