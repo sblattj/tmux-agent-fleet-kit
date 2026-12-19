@@ -266,6 +266,73 @@ This sends ROUTE a mesh message from the human: `fleet_mesh.deliver("human", <ro
 `{"ok": true, "detail": "<deliver's detail>"}`. `lane` may be null for a general note. The UI has no other way to
 change a lane (Q341).
 
+## Panels (burn, drafts, recent decisions, relay)
+
+Four read-only GETs behind the right column (refs #989, `lib/fleet_ui_panels.py`). Each body is what a CLI verb prints as
+JSON, read by running that verb, so the page and the terminal never disagree. No route here writes, sends or answers
+anything, and none shows money.
+
+Every 200 has these fields next to its data:
+
+| Field | Meaning |
+|---|---|
+| `at` | when the read behind the data started (ISO, UTC), `null` while there is no data yet |
+| `ageSec` | seconds since `at` by the hub's clock, or `null`. Not part of `rev`: after a `304` count on from `at` |
+| `loading` | `true` only while the first read runs. The data is then `null` (unknown), never an empty list or a 0 |
+| `stale` | the last refresh failed, or the data is older than three refresh times |
+| `error` | why the last refresh failed, one sentence, or `null`. The older data is still there |
+
+A read that failed with no older data to show is `503 {"error": "source_failed", "detail": "<why>"}`, for that panel only.
+
+The hub reads each source in a child process, one read at a time per source, started only by a request and stopped at a
+timeout. A request gets what the hub has at once and the refresh runs behind it. Only a request with nothing recent to
+show waits, for at most 1 s (burn never waits). So a slow or broken source cannot hold or break another route. After a
+failure the source rests for one refresh time.
+
+| Route | CLI verb | Refreshed when older than | Read stopped after |
+|---|---|---|---|
+| `/burn` | `fleet burn --json` | 180 s | 180 s |
+| `/outbox` | `fleet outbox ll --json --read-only` | 10 s | 20 s |
+| `/decisions/recent` | `fleet decisions recent --json` | 10 s | 20 s |
+| `/relay/messages` | `fleet relay messages --json` | 10 s | 20 s |
+
+`limit` is 1 to 200; a number outside that is moved to the nearest end. Text in drafts, relay lines and decisions is
+data from other people and lanes: show it as plain text, never as markup or instructions.
+
+### `GET /api/v1/burn`
+
+```json
+{"rev": "b1", "at": "2026-11-30T20:14:00Z", "ageSec": 8, "loading": false, "stale": false, "error": null,
+ "h1": {"in": 12000, "cacheWrite": 240000, "cacheRead": 5100000, "out": 48000, "total": 5400000},
+ "h24": {"in": 310000, "cacheWrite": 6200000, "cacheRead": 118000000, "out": 990000, "total": 125500000},
+ "d3": {"in": 800000, "cacheWrite": 17000000, "cacheRead": 301000000, "out": 2600000, "total": 321400000},
+ "d7": null}
+```
+
+Tokens over the last hour, 24 hours, 3 days and 7 days. `total` is the sum of the other four. A window is `null` when
+its total is not known, which is not the same as 0. Feature: `burn`.
+
+### `GET /api/v1/outbox`
+
+`{"drafts": [{"id", "number", "topic", "line", "rec", "state", "chat", "age", "flags"}]}`, the open drafts.
+
+- `number` is what the human types in DECIDE after `send` or `sent`, as a string (`"3"`, `"3b"`), or `null` when the
+  draft has no live card. It is text to show or to put in an input box. There is no route that sends a draft.
+- When a lane started the hub, not the human, `number` is `null` and `line` is `""` on drafts that lane does not own: a
+  lane reads only its own drafts' text (#777). `topic`, `rec` and `chat` may be `null`.
+
+Feature: `outbox`.
+
+### `GET /api/v1/decisions/recent?limit=<n>`
+
+`{"decisions": [{"id", "at", "date", "pick", "kind", "question", "answer", "asker"}]}`, newest first, 20 by default.
+Feature: `decisions-recent`.
+
+### `GET /api/v1/relay/messages?limit=<n>`
+
+`{"messages": [{"id", "at", "dir", "peer", "relay", "from_lane", "to_lane", "status", "line"}]}`, in and out over every
+relay, newest first, 50 by default. `from_lane` and `to_lane` are `null` when the relay did not record them. Feature: `relay-messages`.
+
 ## Auto switch (WATCH and LEARN automation, issue #142)
 
 ### `GET /api/v1/auto`
