@@ -180,14 +180,23 @@ t "the log names the re-armed tasks" grep -q "re-arm: 3 background task(s) still
 t "DECIDE's outcome line names what its resume prompt re-arms" until_ok 20 grep -q "its resume prompt told it to re-arm first the 3 background task" "$FLEET_STATE/inbox/DECIDE.jsonl"
 
 # ---- (3) controls: an idle desk (no background task) gets no resume prompt; `shell` with nothing live in the
-# transcript keeps the hand re-arm note
+# transcript keeps the hand re-arm note. The transcript holds a load of the current desk skill, so the #970 check
+# (a changed or never-loaded desk skill adds a resume prompt line) adds nothing here.
+skill_loaded() { # -> a meta user record of a load of the current running-the-decisions-desk text
+  local sk=$HERE/../skills/running-the-decisions-desk/SKILL.md
+  jq -cn --arg t "Base directory for this skill: $(cd "$(dirname "$sk")" && pwd -P)
+
+$(python3 -c 'import re,sys; t=open(sys.argv[1]).read(); m=re.match(r"^---\n.*?\n---\n", t, re.S); print((t[m.end():] if m else t).strip())' "$sk")" \
+    '{type:"user",timestamp:"2026-12-01T10:00:01Z",isMeta:true,message:{role:"user",content:[{type:"text",text:$t}]}}'
+}
+skill_loaded >> "$FLEET_CLAUDE_HOME/projects/slug/$dsid.jsonl"
 status DECIDE idle; rm -f "$T/prompt/DECIDE"
 out=$("$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 60 --wait 2>&1); rc=$?
 eq "idle restart exits 0" 0 "$rc"
 t "idle: no resume prompt reached the desk" test ! -e "$T/prompt/DECIDE"
 t "idle: no -- in its argv" bash -c '! grep -qx -- "--" "$1"' _ "$T/argv/DECIDE"
 t "idle: no re-arm spec left from the earlier run is reused" bash -c '! grep -q -- "--resume-prompt" "$1"' _ "$LOG"
-printf '{"type":"user","timestamp":"2026-12-01T10:00:00Z","message":{"role":"user","content":"desk work"}}\n' > "$FLEET_CLAUDE_HOME/projects/slug/$dsid.jsonl"
+{ printf '{"type":"user","timestamp":"2026-12-01T10:00:00Z","message":{"role":"user","content":"desk work"}}\n'; skill_loaded; } > "$FLEET_CLAUDE_HOME/projects/slug/$dsid.jsonl"
 status DECIDE shell
 out=$("$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 60 --wait 2>&1); rc=$?
 eq "shell, nothing in the transcript: restart exits 0" 0 "$rc"; [ "$rc" = 0 ] || printf '    %s\n' "$out" | tail -12

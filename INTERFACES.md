@@ -190,6 +190,8 @@ launch/<name>.resume.txt  a resumed claude session's one-shot first prompt (--re
 desks/<DESK>.rearm.json   {desk, session_id, recordedAt, transcript, tasks: [{tool: Monitor|Bash, task_id, started,
                        description, command, input}]}: the background tasks fleet desks restart found still running
                        before its stop (issue #246); desks/<DESK>.rearm-prompt.txt is the resume prompt made from it
+desks/<DESK>.resume-prompt.txt  the resume prompt fleet desks restart passes when the desk's skill copy is not current
+                       (issue #970): the re-arm prompt, when there is one, then the line to invoke the desk skill again
 log/fleet.log          one line per launch/exit/delivery
 wake.json              {"<NAME>": ISO of the last roles.toml cron wake, "_expiry_checked": ISO, "_expiry_set": [what is due and was woken for]} (issue #143,
                        lib/fleet_tick_hooks.py)
@@ -2598,6 +2600,17 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   task(s) still running, recorded in ...`; outcome line: `its resume prompt told it to re-arm first the N background
   task(s) that stopped with the old pane (...)`. No transcript, a read error or an empty list: a `re-arm: ...` log line,
   no prompt, and the outcome line keeps `re-arm any standing Monitor or watch now`; it never fails the restart.
+  Desk skill (issue #970): for a restart (not a move) of a claude desk that has a desk skill (DECIDE:
+  running-the-decisions-desk, `DESK_SKILLS` in `lib/fleet_desk_skill.py`), `fleet_desk_skill.py check --desk DESK
+  --transcript <sid>.jsonl` prints `STATUS|fleet:<skill>|detail`. It takes the last copy of the skill the session holds,
+  in file order: a `user` record's text `Base directory for this skill: DIR\n\n<body>` (the load) or an `attachment`
+  `invoked_skills` entry (a compaction's re-attach), and compares its body with DIR/SKILL.md now (else the kit's
+  skills/<skill>/SKILL.md), frontmatter dropped and outer whitespace stripped. `current`: log `SKILL-CURRENT ok`, nothing
+  added. `changed` or `never` (no load in the session): log `SKILL-CURRENT stale DESK fleet:<skill> (STATUS): ...`, and
+  `desks/DESK.resume-prompt.txt` (the re-arm prompt first, when there is one, then `fleet_desk_skill.py prompt`: invoke
+  the skill again with the Skill tool, or read `fleet skills show <skill>`) becomes the `--resume-prompt`; the outcome
+  line adds `its resume prompt told it to invoke fleet:<skill> again (...)`. `none` (no desk skill, transcript or file)
+  or a check that fails: `SKILL-CURRENT unchecked`, nothing added; it never fails the restart.
   Checks: a new live pane, the same `session_id`, and `ROLE-CURRENT ok|FAIL|unverified`: the launch script was
   rewritten by this run (its mtime is later than the run's stamp, compared at full resolution, issue #614), and the role text the relaunch runs on starts with the kit's `roles/<role>.md`. claude: the
   script's `--append-system-prompt-file`. codex, kiro, agy, opencode (issue #172): the script passes the role

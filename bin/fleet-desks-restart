@@ -15,6 +15,10 @@
 #      them to $FLEET_STATE/desks/<DESK>.rearm.json, and resumes DESK with a first prompt that names each Monitor's
 #      exact input and tells it to re-arm them first (background shells are named, never replayed blindly). The
 #      outcome line names them. Nothing found in the transcript: the outcome line asks the desk to re-arm by hand.
+#   1d. (issue #970) a restart (not a move) of a claude desk with a desk skill (DECIDE) compares the last copy of that
+#      skill its transcript holds (the load, or a compaction's re-attach of it) with the skill file now
+#      (lib/fleet_desk_skill.py). Changed, or never loaded: the resume prompt (after any re-arm lines) tells it to invoke
+#      the skill again; logged as SKILL-CURRENT ok|stale|unchecked, and the outcome line says so.
 #      and no "esc to interrupt" on its screen, and nobody mid-input: no unsent text in its input box, no keys from an
 #      attached client a moment ago, no copy mode (issue #171: a restart would drop the human's half-typed text; it is
 #      never submitted or quoted, only the reason is logged), and an empty prompt on screen: a dialog, a menu, a
@@ -282,6 +286,35 @@ rearm_record() { # sid -> writes the re-arm spec and prompt; prints "N|desc; des
   rm -f "$tmp"
   jq -r '[.tasks[] | "\(.tool) \(.description // .command | .[0:80])"] | "\(length)|\(join("; "))"' "$spec"
 }
+skill_prompt() { # sid -> issue #970: a resumed claude desk keeps the desk skill text it loaded (a compaction re-attaches
+  # that copy, a resume loads nothing), so when the copy its transcript holds differs from the skill file now, or it never
+  # loaded the skill, write a resume prompt that tells it to invoke the skill again (after the #246 re-arm prompt when
+  # there is one) to $STATE/desks/<DESK>.resume-prompt.txt and point rpf at it. Sets skillname and skillnote (the
+  # outcome text); logs one SKILL-CURRENT line. Never fails: a check it cannot run adds nothing.
+  local tx line st detail pf=$STATE/desks/$desk.resume-prompt.txt tmp
+  skillnote= skillname=
+  rm -f "$pf"
+  case $(roster_get "$desk" cli) in ''|claude) ;; *) return 0 ;; esac
+  tx=$(compgen -G "$CHOME/projects/*/$1.jsonl" | head -1 || true)
+  line=$(python3 "$ROOT/lib/fleet_desk_skill.py" check --desk "$desk" --transcript "$tx" 2>>"$LOG") || line="none||the check failed"
+  st=${line%%|*}; detail=${line#*|*|}; skillname=${line#*|}; skillname=${skillname%%|*}
+  case $st in
+    current) log "SKILL-CURRENT ok $desk $skillname: $detail"; return 0 ;;
+    changed|never) ;;
+    *) log "SKILL-CURRENT unchecked $desk${skillname:+ $skillname}: $detail"; return 0 ;;
+  esac
+  log "SKILL-CURRENT stale $desk $skillname ($st): $detail"
+  mkdir -p "$STATE/desks" && tmp=$(mktemp "$STATE/desks/.resume-prompt.XXXXXX") || tmp=/dev/null/none
+  if { [ -z "$rpf" ] || cat "$rpf"; python3 "$ROOT/lib/fleet_desk_skill.py" prompt --desk "$desk" --status "$st"; } > "$tmp" 2>>"$LOG" \
+     && [ -s "$tmp" ] && mv "$tmp" "$pf"; then
+    rpf=$pf
+    if [ "$st" = never ]; then skillnote="; its resume prompt told it to invoke $skillname again (never loaded in this session)"
+    else skillnote="; its resume prompt told it to invoke $skillname again (the skill file changed since this session loaded it)"; fi
+  else
+    rm -f "$tmp"; log "SKILL-CURRENT: could not write $pf"
+    skillnote="; its desk skill $skillname is not current in its session and the resume prompt could not be written: invoke it again now"
+  fi
+}
 lane_lock_wait() { # deadline -> 0 once no lifecycle command holds DESK's lane lock (lib/fleet_move.py lane_lock,
   # issue #569); 1 past the deadline. Each probe takes the lock for an instant and lets it go at once.
   python3 - "$STATE/move-locks/$desk.lock" "$1" <<'PY'
@@ -509,7 +542,7 @@ move_done() { # role_current's rc -> the move worked: record it on the row, star
 }
 runner() {
   local tabs; sides=${FLEET_RESTART_CHECK_TABS:-}; unset FLEET_RESTART_CHECK_TABS  # only `fleet update` sets it; not for the desk
-  local pane sid start dl ok=0 why up rc dir rc_line newp= newsid held bgseen= rearm= lh upwarn= rr= rpf= backnote= relay= relaynote= upok= dlg= rdlg= reopened= focus_win= focus_clients=
+  local pane sid start dl ok=0 why up rc dir rc_line newp= newsid held bgseen= rearm= lh upwarn= rr= rpf= skillnote= skillname= backnote= relay= relaynote= upok= dlg= rdlg= reopened= focus_win= focus_clients=
   local mfcli= bcli= bsid=
   trap 'rm -rf "${LOCK:?}"; desks_lock_drop $$' EXIT
   pane=$(roster_get "$desk" pane); sid=$(roster_get "$desk" session_id); dir=$(roster_get "$desk" dir)
@@ -619,6 +652,7 @@ runner() {
   fi
   [ -z "$dir" ] || [ ! -d "$dir" ] || up+=(--dir "$dir")
   [ "$noproof" = 0 ] || up+=(--no-proof)
+  if [ "$move" = 0 ]; then skill_prompt "$sid"; rearm="$rearm$skillnote"; fi  # issue #970
   [ -z "$rpf" ] || up+=(--resume-prompt "$rpf")
   log "running fleet ${up[*]}"
   local upout=$STATE/log/desk-restart-$desk.up.out why_up
@@ -721,7 +755,8 @@ runner() {
   fi
   rm -f "${STATE:?}/migration-1.0/restart-queued-${desk:?}"  # issue #505: without this, `fleet update` does the restart again
   if [ -n "$reopened" ]; then  # issue #569: another lifecycle command relaunched it, so --resume-prompt never reached it
-    [ -z "$rpf" ] || rearm="; another lifecycle command (a message's reopen?) relaunched it mid-restart, so its re-arm prompt never reached it: re-arm the ${rr%%|*} background task(s) in $STATE/desks/$desk.rearm.json now"
+    [ -z "$rpf" ] || [ -z "$rr" ] || rearm="; another lifecycle command (a message's reopen?) relaunched it mid-restart, so its re-arm prompt never reached it: re-arm the ${rr%%|*} background task(s) in $STATE/desks/$desk.rearm.json now"
+    [ -z "$rpf" ] || [ -z "$skillnote" ] || rearm="$rearm; its resume prompt never reached it either: invoke $skillname again now (issue #970)"
     rearm="$rearm; another lifecycle command (a message's reopen?) relaunched it mid-restart"
   fi
   focus_back
@@ -864,6 +899,7 @@ if [ "$dry" = 1 ]; then
   echo "would run: fleet stop $desk"
   echo "would run: fleet desks up --only $desk --resume --reopen $desk (session $sid)"
   echo "if $desk reads claude session status shell: would list its still-running background tasks from the transcript and pass them as its resume prompt to re-arm (--resume-prompt)"
+  echo "if $desk has a desk skill (claude only): would check SKILL-CURRENT, the copy of it its transcript holds against the skill file now, and when it changed or was never loaded add a line to its resume prompt to invoke the skill again (issue #970)"
   echo "would check ROLE-CURRENT (the ${cli:-claude} role install) against $ROOT/roles/$role.md, log to $LOG, and message $desk and ROUTE"
   [ "$wait" = 1 ] && echo "in the foreground (--wait)" || echo "in tmux window $BG:$WIN, detached from this pane"
   exit 0
