@@ -80,8 +80,9 @@ with open(p, "w") as f:
 PY
 out=$(launch --role probe probe-c1 prompt "$T/prompt.txt"); occ=$(occ_of "$out")
 want "[compact] threshold = 150000 reaches a probe lane" "$occ" 150000
-if jq -e 'keys == ["plugin"]' <<< "$occ" >/dev/null 2>&1; then pass "a probe's config holds only the plugin list (its agent keeps the allowlist)"
-else fail "a probe's config holds only the plugin list (got: ${occ:-none})"; fi
+if jq -e '(keys - ["command"]) == ["plugin"] and (.command | keys == ["goal"] and .goal.agent == "fleet-probe")' <<< "$occ" >/dev/null 2>&1; then
+  pass "a probe's config holds only the plugin list and the goal command's agent (#981; its agent keeps the allowlist)"
+else fail "a probe's config holds only the plugin list and the goal command's agent (got: ${occ:-none})"; fi
 
 # ---- per-CLI override, other CLIs' tables, TOML digit separators, 0
 roles '[compact]' 'threshold = 150000' '' '[compact.opencode]' 'threshold = 120_000  # opencode only'
