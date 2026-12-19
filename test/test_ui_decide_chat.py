@@ -132,12 +132,13 @@ class TestRoute(UiCase):
                 json.dump(panes, f)
             self.assertIsNone(self.get()[1]["working"])
 
-    def test_a_turn_is_the_busy_words_or_the_spinner_row(self):
-        for text, want in (("✻ Thinking… (12s · ↓ 1.2k tokens)", True), ("· Generating…", True), (BUSY, True),
-                           ("⏺ Bash(make)\n  ⎿  Running…\n\n✶ Baking… (1m 2s)\n\n❯ ", True),
-                           ("✻ Baked for 7m 12s\n\n❯ ", False), ("⏺ Next:\n  · read the rest…\n❯ ", False),
-                           ("❯ ", False), ("", False)):
-            self.assertIs(route.in_turn(text), want, text)
+    def test_working_reads_the_spinner_not_words_in_the_chat(self):
+        # every screen shape is in test_pane_turn.py; here, that the route uses that check
+        for text, want in (("✻ Thinking… (12s · ↓ 1.2k tokens)\n\n❯ ", True), ("✻ Baked for 7m 12s\n\n❯ ", False),
+                           ('⏺ The footer said "esc to interrupt".\n\n\n❯ ', False)):
+            route._working.clear()
+            with mock.patch.object(fleet_ui_lanes, "_tmux", return_value=text):
+                self.assertIs(self.get()[1]["working"], want, text)
 
     def test_many_clients_read_the_pane_once(self):
         with mock.patch.object(fleet_ui_lanes, "_tmux", return_value=BUSY) as tmux:

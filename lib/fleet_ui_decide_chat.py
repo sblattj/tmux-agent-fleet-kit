@@ -12,8 +12,8 @@ import threading
 import time
 
 import fleet_decide_chat
-import fleet_lane_view
 import fleet_pane_owner
+import fleet_pane_turn
 import fleet_ui_lanes
 
 STUBS = ()
@@ -22,13 +22,6 @@ WORKING_TTL = 0.9   # seconds a reading of the desk's pane stands: the client po
 MAX_LAG = 16 * 1024 * 1024  # a client further behind than this (a laptop that slept) gets the newest page, not it all
 
 _working, _lock = {}, threading.Lock()
-
-
-def in_turn(text):
-    """True when a captured screen shows a running turn: the busy words, or Claude Code's spinner row ("* Thinking...
-    (12s)" with its own glyphs). With a status line set up, Claude Code often leaves the busy words out. The row starts in
-    column 0, where chat text never does, and a finished turn's row has no ellipsis."""
-    return fleet_ui_lanes.busy(text) or any(fleet_lane_view.CLAUDE_TURN.match(ln) for ln in text.split("\n"))
 
 
 def working(ctx, desk, entry):
@@ -45,7 +38,7 @@ def working(ctx, desk, entry):
         snap = fleet_pane_owner.snapshot()
         owned = snap and fleet_pane_owner.state(desk, pane, snap, state_path=ctx.state) in fleet_pane_owner.ALIVE
         text = fleet_ui_lanes._tmux(ctx, "capture-pane", "-p", "-t", pane) if owned else None
-        value = None if text is None else in_turn(text)
+        value = None if text is None else fleet_pane_turn.in_turn(text, entry.get("cli"))
         _working.clear()
         _working[key] = (value, time.monotonic())
         return value

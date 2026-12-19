@@ -417,6 +417,29 @@ esac
         self.assertEqual({row["name"]: row["state"] for row in json.loads(self.view("--json").stdout)},
                          expected)
 
+    def test_claude_spinner_without_the_interrupt_words(self):
+        # issue #990: with a status line Claude leaves "esc to interrupt" out, and the spinner row is all there is.
+        box = "\n\n" + "─" * 60 + "\n❯ \n" + "─" * 60 + "\n  ~/code/kit on main\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+        screens = {"spin": ("✻ Thinking… (12s · ↓ 1.2k tokens)", "working"), "done": ("✻ Baked for 7m 12s", "idle"),
+                   "indented": ("  · read the rest…", "idle"), "quoted": ('⏺ It said "esc to interrupt".', "unknown")}
+        snapshot = ""
+        for i, (name, (row, _)) in enumerate(screens.items(), 1):
+            (self.root / str(i)).write_text("2 3 0\n" + row + box)
+            snapshot += f"%{i}\t0\t1\t1\tbash {self.root}/launch/{name}.sh\n"
+        (self.root / "snapshot").write_text(snapshot)
+        fake = self.root / "tmux"
+        fake.write_text("""#!/bin/sh
+case "$*" in
+    *list-panes*) cat "$FLEET_STATE/snapshot";;
+    *capture-pane*) for arg do :; done; cat "$FLEET_STATE/${arg#%}";;
+esac
+""")
+        fake.chmod(0o755)
+        self.env["PATH"] = f'{self.root}:{self.env["PATH"]}'
+        self.write("roster.json", {name: {"pane": f"%{i}", "cli": "claude"} for i, name in enumerate(screens, 1)})
+        self.assertEqual({r["name"]: r["state"] for r in json.loads(self.view("--json").stdout)},
+                         {name: want for name, (_, want) in screens.items()})
+
     def test_bad_wait_and_handoff_rows_are_isolated(self):
         self.acp_roster({"ROUTE": {}, "worker": {"goalFile": str(self.root / "work.json")}, "crash": {}})
         self.write("acp/worker.handoff.json", {"state": "tui", "pid": os.getpid()})

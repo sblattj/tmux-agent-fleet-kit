@@ -62,7 +62,7 @@ is not 1, and hides any control whose feature is missing.
 - `status`: `live` (roster says live and the pane exists in tmux), `parked`, or `gone` (roster says live, but the pane
   is missing).
 - `activity`: `waiting` when an open call's `from` is this lane. Otherwise `working` when the pane shows the CLI's
-  busy line (Claude Code: `esc to interrupt`). Otherwise `idle`, or `unknown` when there is no readable pane.
+  busy line (Claude Code: its spinner row, or `esc to interrupt` in its footer). Otherwise `idle`, or `unknown` when there is no readable pane.
 - `unread`: lines in `inbox/<name>.jsonl` past `inbox/<name>.cursor` (`fleet_mesh.read_cursor`).
 - `view`: `chat` for `cli: "claude"`, `terminal` for everything else (codex and opencode lanes start terminal-only,
   Q336).
