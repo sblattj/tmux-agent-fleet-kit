@@ -111,9 +111,10 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     whether it landed
   fleet outbox hand-sent ID         OUTBOX only (#731): it pressed Send by hand for the card the human's live send N
                                     approved. Spends that approval, records delivery-unclear (never sent on OUTBOX's
-                                    word) and reads the chat once: a post of the text settles it sent. No live send N
+                                    bare word) and reads the chat once: a post of the text settles it sent. No live send N
                                     for the shown card: refused, nothing recorded.
-                                    --readback-file F|- (#949): the post as read back after the press; when it says
+                                    --readback-file F|- [--message-id M] (#949): the post as read back from the chat
+                                    (never the compose box) after the press; when it says
                                     what the approved text says, it is recorded sent (proof readback), no sent N or
                                     confirm sent N needed. A readback that differs or is empty: delivery-unclear
   fleet outbox check-delivery ID [--json]
@@ -3439,14 +3440,14 @@ def messages_chat(thread):
 def cmd_hand_sent(a):
     """Issue #731: OUTBOX pressed Send by hand, in its own tab, for the card the human approved with send N. Never a
     way to send: it records a press already made, and only one the human's live send N for the shown card covers,
-    which it spends. The draft goes to delivery-unclear (never sent on OUTBOX's word, since recorder() keeps OUTBOX
-    from declaring a send delivered), so the card says unclear, not expired; then the chat is read once (adapter.posted
+    which it spends. With no matching readback (below) the draft goes to delivery-unclear (never sent on OUTBOX's bare
+    word, since recorder() keeps OUTBOX from declaring a send delivered), so the card says unclear, not expired; then the chat is read once (adapter.posted
     or arrived), and a post of the text settles it sent. Else the tick looks again and DECIDE asks the human. That
     look only settles sent: a chat read seconds after the press may not show the post yet, so "not there" is left to
     the tick's later looks, never a reopen that would invite a second send.
-    Issue #949: --readback-file F (- for stdin) is the post as OUTBOX read it back from the chat after the press. When
-    it says what the approved text says (the words and links in order, as jira-posted compares), the send is recorded
-    sent on that readback, with no sent N or confirm sent N from the human. A readback that differs or is empty changes
+    Issue #949: --readback-file F (- for stdin) is the post as OUTBOX read it back from the chat after the press, never
+    the compose box. When it says what the approved text says (the words and links in order, as jira-posted compares),
+    the send is recorded sent on that readback (--message-id names the post when the chat shows one), with no sent N or confirm sent N from the human. A readback that differs or is empty changes
     nothing above: the draft goes to delivery-unclear and the chat look runs."""
     require_sender("hand-sent")
     said = None
@@ -3485,7 +3486,8 @@ def cmd_hand_sent(a):
         m["handSentAt"] = iso()
         if matched:
             set_state(m, "sent")
-            m.update(sentAt=iso(), sentBy="outbox", sentProof="readback")
+            m.update(sentAt=iso(), sentBy="outbox", sentProof="readback",
+                     **({"messageId": a.message_id} if a.message_id else {}))
             for key in ("flag", "droppedReason"):
                 m.pop(key, None)
         else:
@@ -3495,7 +3497,7 @@ def cmd_hand_sent(a):
         if matched:
             log("sent", m, approval=ap["approval"], words=ap["words"], reason="readback")
     if matched:
-        living.close_in_whosaid(a.id, None)
+        living.close_in_whosaid(a.id, a.message_id)
         desk.tell_decide(ap, "sent", "OUTBOX pressed Send by hand and read the post back; it matches the approved text")
         print("OK sent %s on approval %s: the hand send's readback matches the approved text, so it is recorded sent "
               "and never sent again" % (a.id, ap["approval"]))
@@ -3643,7 +3645,9 @@ def main(argv=None):
                       "the draft goes to delivery-unclear and the chat is checked, or sent when --readback-file matches "
                       "the approved text (#949)")
     x.add_argument("id")
-    x.add_argument("--readback-file", help="the post as read back from the chat after the press (- for stdin, #949)")
+    x.add_argument("--readback-file", help="the post as read back from the chat after the press, never the compose box "
+                   "(- for stdin, #949)")
+    x.add_argument("--message-id", help="with --readback-file: the id of the post read back, when the chat shows one")
     sp.add_parser("repair-approvals")
     sp.add_parser("log").add_argument("--json", action="store_true")
     sp.add_parser("config")

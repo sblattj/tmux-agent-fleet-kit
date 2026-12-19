@@ -12,7 +12,9 @@ Where a chat can be read:
 
 What such a command prints ({thread} and {since} are filled in): one JSON object
   {"chat": "<the thread id>", "as_of": "<UTC time up to which it is complete>", "messages": [{"id", "at", "own", ...}]}
-with the chat's newest messages since {since}, at least the newest 50 when there are more. Every other field of a message
+with the chat's newest messages since {since}, at least the newest 50 when there are more. A message may name its
+"author" (a display name, as whosaid's "author" does): the card's chat line names the newest message's author (#949),
+and the name is never kept. Every other field of a message
 counts as its content: when one changes, the message was edited. "format": "whosaid" reads `whosaid teams live --json`
 and takes as_of from `status`, `whosaid teams cache-status --json` (its written_at; whosaid has no `teams status`, #904).
 `fleet doctor` runs each configured status command once (probe) and names one that fails. Off macOS whosaid's default
@@ -325,7 +327,7 @@ def _read(cfg, app, binding, mid, since):
 def name_of(value):
     """An author's display name as a read gives it, on one line, else None."""
     name = " ".join(value.split()) if isinstance(value, str) else ""
-    return name[:120] if name and name.isprintable() else None
+    return name[:120] if name and name.isprintable() and name != "Unknown" else None  # whosaid's no-name fallback
 
 
 def author(by, named=True):

@@ -1409,11 +1409,12 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   (`sendPreview`) and a live, unused approval for it with the current fingerprint and the send way, else `FAIL hand-sent: ...;
   nothing was recorded ...`, exit 1. Then, under the lock: the approval row is recorded `used` with `handSent: true`, the
   draft goes to `delivery-unclear` (`approval`, `handSentAt`), log event `hand-sent`, and DECIDE gets `[outbox result ...]
-  ... unclear`. It never records sent: one chat look follows (`adapter.posted`, then `adapter.arrived`, with `--mention NAME`
+  ... unclear`. Without a matching readback (below) it never records sent: one chat look follows (`adapter.posted`, then `adapter.arrived`, with `--mention NAME`
   per mention for whosaid's `drafts arrived`, and for whosaid's `drafts posted` when `whosaid --version` says 1.70.0 or
   later, read once per process (#736); an older or unreadable version keeps posted's argv), and only a proving post settles it (`sentBy: sync`); a post not seen yet never reopens it, the tick looks
   again and DECIDE asks the human. A draft already unclear is refused like `send`.
-  `--readback-file F|-` (#949): the post as OUTBOX read it back from the chat after the press. When its words and links,
+  `--readback-file F|- [--message-id M]` (#949): the post as OUTBOX read it back from the chat after the press, never the
+  compose box; `--message-id` names that post (`messageId`) when the chat shows one. A mention reads back as the name, `@Name` or `Name`: the same words. When its words and links,
   in order, are the approved text's (`fleet_jira_send.same_text`, as `jira-posted` compares), the same lock records the
   draft `sent` (`sentBy: outbox`, `sentProof: readback`), log events `hand-sent` and `sent` (`reason: readback`), DECIDE
   gets `... sent`, and no chat look runs: the human types no `sent N` or `confirm sent N`. A readback that differs or is

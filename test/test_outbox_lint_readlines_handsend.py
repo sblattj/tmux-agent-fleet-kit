@@ -79,11 +79,19 @@ class ReadLinesNameTheNewestAuthor(LivingBase):
     def test_no_author_name_is_kept(self):
         self.says("m-1", "can you send the table?", own=False, ago=60, author="Pat Example")
         self.ready("rl-4")
+        self.assertIn("by Pat Example", self.card_text("rl-4"))  # control: the read named the author
+        self.fleet("cards", desk="decide")
         self.approve("rl-4")
-        for name in ("ledger.json", "approvals.jsonl", "log.jsonl"):
-            path = self.odir / name
-            if path.exists():
-                self.assertNotIn("Pat Example", path.read_text(), name)
+        self.send("rl-4")
+        files = [p for p in self.state.rglob("*") if p.is_file()]
+        self.assertTrue(any(p.name == "ledger.json" for p in files))
+        for path in files:
+            self.assertNotIn(b"Pat Example", path.read_bytes(), str(path))
+
+    def test_whosaids_unknown_author_is_no_name(self):
+        self.says("m-1", "ok", own=False, ago=60, author="Unknown")
+        self.ready("rl-5")
+        self.assertIn("by someone else (no name in the read)", self.card_text("rl-5"))
 
     def test_read_check_says_whose_the_newest_message_is_without_a_name(self):
         self.says("m-1", "can you send the table?", own=False, ago=60, author="Pat Example")
@@ -130,6 +138,25 @@ class HandSentReadbackRecordsSent(LivingBase):
                 rows = [json.loads(x) for x in (self.odir / "approvals.jsonl").read_text().splitlines()]
                 self.assertTrue([r for r in rows if r["id"] == mid][-1].get("used"))
                 self.assertIn("read back", out)
+
+    def test_a_message_id_names_the_post(self):
+        self.ready("hs-5", self.TEXT, thread="t-hs-5")
+        self.approve("hs-5")
+        path = self.root / "readback-hs-5.txt"
+        path.write_text("The report is done, see the sheet https://example.test/sheet")
+        out = self.fleet("hand-sent", "hs-5", "--readback-file", str(path), "--message-id", "1765400000949",
+                         desk="outbox")
+        row = self.row("hs-5")
+        self.assertEqual((row["state"], row.get("messageId")), ("sent", "1765400000949"), out)
+
+    def test_a_mention_draft_matches_its_post_as_the_chat_shows_it(self):
+        # the chat shows a mention as the name without the @, which is the same words
+        self.add("hs-6", "@Alex Example can you check the release notes?\n", "--mention", "Alex Example",
+                 thread="t-hs-6")
+        self.fleet("verify", "hs-6")
+        self.approve("hs-6")
+        out = self.hand_sent("hs-6", "Alex Example can you check the release notes?")
+        self.assertEqual(self.row("hs-6")["state"], "sent", out)
 
     def test_no_live_send_n_records_nothing_even_with_a_matching_readback(self):
         self.ready("hs-4", self.TEXT)

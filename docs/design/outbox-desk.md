@@ -302,7 +302,7 @@ only a matching post records it sent, and a miss never reopens it. With `--readb
 of the post after the press records it sent when it says what the approved text says (as `jira-posted` checks a Jira
 comment), so a verified hand send needs no `sent N` from the human; a readback that differs takes the unclear path. The look passes the mentions to `drafts arrived`,
 and to `drafts posted` when `whosaid --version` says 1.70.0 or later (#736), so the Teams cache settles a mention post
-without the open chat; an older whosaid keeps posted's argv and the open chat settles it. OUTBOX still never records a send on its own word. With no Teams page in the browser (the Teams desktop app) none of this runs
+without the open chat; an older whosaid keeps posted's argv and the open chat settles it. OUTBOX never records a send on its bare word: only on a readback of the post that matches the approved text, or the chat's own proof. With no Teams page in the browser (the Teams desktop app) none of this runs
 and the stager picks its window as before.
 App first (#843). That tab rule used to win every stage once an agent had a tab open, so one chat whose app box held
 text moved every later stage of every chat to the browser. Now a `stage-file` stage with no `--tab` goes to the Teams
