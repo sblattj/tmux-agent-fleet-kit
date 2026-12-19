@@ -9,5 +9,6 @@ no_host_tick() {
   export HOME=$1/nohost-home FLEET_CDP_URL=http://127.0.0.1:1 CDP_ARTIFACT_DIR=$1/nohost-cdp
   export FLEET_ROLES_FILE=$1/nohost-roles.toml  # never written
   export FLEET_SCHEDULE_SPAWN=0  # a 1.x tick starts the timer jobs, which outlive the test
+  export FLEET_DESK_TMUX_SOCKET=nohost-desk-${1##*/}  # issue #935: tick sweeps the desk socket; never the host's
   mkdir -p "$HOME"
 }

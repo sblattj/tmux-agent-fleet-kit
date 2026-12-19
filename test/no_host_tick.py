@@ -24,5 +24,6 @@ def no_host_tick(env, root):
     os.makedirs(home, exist_ok=True)
     env.update(HOME=home, FLEET_CDP_URL="http://127.0.0.1:1", CDP_ARTIFACT_DIR=os.path.join(root, "nohost-cdp"),
                FLEET_ROLES_FILE=os.path.join(root, "nohost-roles.toml"),  # never written
-               FLEET_SCHEDULE_SPAWN="0")
+               FLEET_SCHEDULE_SPAWN="0",
+               FLEET_DESK_TMUX_SOCKET="nohost-desk-" + os.path.basename(root.rstrip("/")))  # #935: never the host's desk
     return env

@@ -1138,7 +1138,6 @@ record_last_working() { # name -> after a proved launch: the row's cli, session 
 # returns 1 on FAIL. Nothing here reads the TCC database, runs tccutil or opens a System Settings pane.
 DESKTOP_MIN_CLAUDE=2.1.353  # hook "onFailure": "block" (the gate's fail-closed setting) is in this build; older ones unverified
 DESKTOP_LOCK= DESKTOP_LOCK_PID=
-desktop_lock_dir() { printf '%s\n' "$STATE/desktop/.lock"; }
 desktop_lock_release() { # only the process that took the lock, once
   [ -n "${DESKTOP_LOCK:-}" ] && [ "${BASHPID:-$$}" = "$DESKTOP_LOCK_PID" ] || return 0
   rm -f "$DESKTOP_LOCK/pid"; rmdir "$DESKTOP_LOCK" 2>/dev/null || true
@@ -3672,14 +3671,29 @@ cmd_stop() {
   lock_lane_command "$name" "$SELF" stop "${original_argv[@]}"
   if [ "$(roster_get "$name" transport)" = acp ]; then acp_stop "$name" "$keep"; return; fi
   pane=$(roster_get "$name" pane)
+  # issue #935 (B2b): a desktop lane's claude runs in its own desk session, so it is ended first, before the pane
+  # checks below that can die: fleet stop halts a desktop lane whose fleet pane is gone. The fleet pane is that
+  # session's attach client, so it ends with it.
+  local dk=0 dkrc i
+  if desktop_lane "$name"; then
+    dkrc=0; desktop_teardown "$name" || dkrc=$?
+    case $dkrc in
+      0) dk=1
+         for (( i = 0; i < 25; i++ )); do [ "$(lane_pane_state "$name" "$pane")" = own ] || break; sleep 0.2; done ;;
+      3) ;;
+      *) die "could not end the desk session of desktop lane $name on tmux -L $(desktop_row_socket "$name"); nothing else was stopped" ;;
+    esac
+  fi
   if [ -z "$pane" ] && lane_paneless "$name"; then  # issue #836
     die "$name runs with no pane (pid $(roster_get "$name" pid), adopted with fleet desks adopt --pid): the kit has no pane to close, so nothing was stopped; end it where it was started"
   fi
   [ -n "$pane" ] || die "no lane named $name in the roster"
   pane_state=$(lane_pane_state "$name" "$pane")
+  # issue #935: once the desk session is ended, a fleet pane that is gone, or not provably the lane's, is left alone
+  [ "$dk" = 0 ] || [ "$pane_state" = own ] || pane_state=gone
   case $pane_state in  # issue #388: before any side effect
     own) ;;
-    gone) [ "$(roster_get "$name" launchPending)" = true ] || die "lane $name has no live pane ($pane)" ;;
+    gone) [ "$dk" = 1 ] || [ "$(roster_get "$name" launchPending)" = true ] || die "lane $name has no live pane ($pane)" ;;
     other) die "lane $name has no live pane: $pane now belongs to something else, left alone" ;;
     unknown) die "can't tell whether pane $pane is still $name's, so nothing was closed; look at it with tmux, then retry" ;;
     *) die "lane $name has no live pane ($pane)" ;;
@@ -3688,10 +3702,14 @@ cmd_stop() {
   python3 "$ROOT/lib/fleet_side.py" stop-parent "$name" $keep || echo "WARN could not stop side runs of $name" >&2
   if [ "$pane_state" = own ]; then
     # A CLI can outlive the pane's SIGHUP. Stop only the captured process tree.
-    left=$(stop_lane_pane "$name" "$pane" $keep) || die "could not kill pane $pane"
+    if ! left=$(stop_lane_pane "$name" "$pane" $keep); then
+      # #935: a desktop lane's fleet pane can close on its own between the look and the kill
+      [ "$dk" = 1 ] && [ "$(lane_pane_state "$name" "$pane")" != own ] || die "could not kill pane $pane"
+      left=
+    fi
   fi
   flog "$name stopped pane=$pane${left:+ leftover=$left}"
-  echo "OK stopped $name pane=$pane${left:+ (ended leftover pid $left)}"
+  echo "OK stopped $name pane=$pane${left:+ (ended leftover pid $left)}${DESKTOP_TORN:+ ($DESKTOP_TORN)}"
   # Reap unreserved tabs as before. Keep reservations so this lane can continue on the same tabs.
   roster_merge "$name" '{"browseStopped":true,"launchPending":false}'
   python3 "$ROOT/lib/fleet_browse.py" sweep --lane "$name" || echo "WARN could not release the tab leases of $name" >&2

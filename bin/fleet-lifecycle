@@ -163,6 +163,7 @@ roster_get() {
 }
 
 . "$HERE/../lib/fleet_roster.sh"  # issue #224: roster_merge / roster_del, every roster write under one lock
+. "$HERE/../lib/fleet_desktop_launch.sh"  # issue #935 (B2b): desktop_teardown and desktop_sweep for park, cleanup and tick
 FLEET_MOVE_LIB=$HERE/../lib
 . "$FLEET_MOVE_LIB/fleet_move.sh"
 
@@ -2536,6 +2537,9 @@ PYH
   # HOLDS-DUE digest line; dead waits (retired, PR merged or closed, blocks all done) are skipped (#781); on stderr, so
   # --json stays JSON
   FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_hold_recheck.py" send >&2 || flog "tick: hold recheck failed"
+  # issue #935 (B2b): a desk session with no live desktop lane (its fleet pane gone, its row parked or gone) is ended;
+  # on stderr, so --json stays JSON
+  desktop_sweep >&2 || true
   fi
   pyh tick ${rest[@]+"${rest[@]}"}
   # issue #713: who waits on each resource (fleet-goal wait --resource KEY), oldest first
@@ -2752,6 +2756,15 @@ cmd_park() {
     esac
   fi
   if [ "$name" = BROWSER-JOBS ]; then FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_browser_job.py" finish-tabs >&2 || true; fi
+  # issue #935 (B2b): a desktop lane's claude runs in its own desk session, which the C-c below may not end and the pane
+  # close below never reaches: it is ended here, before the pane is closed (the fleet pane, its attach client, ends with it)
+  if desktop_lane "$name"; then
+    local dkrc=0
+    desktop_teardown "$name" || dkrc=$?
+    case $dkrc in 0|3) ;; *) rm -f "${STATE:?}/parking/${name:?}"; die "could not end the desk session of desktop lane $name; not parked" ;; esac
+    [ -z "$DESKTOP_TORN" ] || echo "OK $DESKTOP_TORN"
+    poll '[ "$(lane_pane_state "$name" "$pane")" != own ]' 5 || true
+  fi
   local procs left= ended=  # issue #479 (end_tree sets all three): the lane's own processes; what an earlier park could not end is checked again
   procs=$(roster_get "$name" parkLeft)
   # never this park itself, started inside the lane, nor the parent that holds its lane lock (lock_lane_command), nor a kept
@@ -3382,7 +3395,11 @@ cmd_cleanup() {
   done
   need jq; need python3
   [ "$apply" = 0 ] || role_guard "cleanup --apply"
-  [ -s "$ROSTER" ] || { echo "(no lanes)"; return 0; }
+  if [ ! -s "$ROSTER" ]; then  # issue #935: a desk session outlives an emptied roster too
+    echo "(8) desk sessions on tmux -L $(desktop_socket) with no live desktop lane (issue #935):"
+    if [ "$apply" = 1 ]; then desktop_sweep || echo "WARN could not sweep the desk sessions" >&2; else desktop_sweep --dry || true; fi
+    echo "(no lanes)"; return 0
+  fi
   scan=$(pyh scan)
   echo "(1) goal-less workers quiet > ${FLEET_QUIET_SECS:-7200}s:"
   printf '%s' "$scan" | jq -r '.quiet[] | "  QUIET \(.name) idle=\(.age)"'
@@ -3402,6 +3419,8 @@ cmd_cleanup() {
   python3 "$HERE/../lib/fleet_side.py" orphans --dead "$dead" || echo "WARN could not list side runs" >&2
   echo "(7) stale worker rows (parked or done, pane gone, goal finished or none) silent > ${FLEET_STALE_SECS:-86400}s:"
   printf '%s' "$scan" | jq -r '.stale[] | "  STALE \(.name) status=\(.status) idle=\(.age)"'
+  echo "(8) desk sessions on tmux -L $(desktop_socket) with no live desktop lane (issue #935; --apply ends them):"
+  desktop_sweep --dry || true
   if [ "$apply" = 0 ]; then
     echo "dry run: nothing changed (pass --apply; add --kill-orphans to kill (2), (4) and (6))"
     return 0
@@ -3441,6 +3460,8 @@ cmd_cleanup() {
   for n in $(printf '%s' "$scan" | jq -r '.stale[].name'); do
     ( cmd_forget "$n" ) || echo "WARN could not forget stale $n" >&2
   done
+  # issue #935 (B2b): after the parks and the dead-lane pass above, so a desktop row they just parked counts as gone
+  desktop_sweep || echo "WARN could not sweep the desk sessions on tmux -L $(desktop_socket)" >&2
   if [ "$kill" = 1 ]; then
     for i in $(printf '%s' "$scan" | jq -r '.orphanWindows[].window'); do
       tm kill-window -t "$i" 2>/dev/null && echo "OK killed window $i" || echo "WARN could not kill window $i" >&2

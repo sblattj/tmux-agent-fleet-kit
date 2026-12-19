@@ -17,11 +17,16 @@
 # lib/fleet_desktop_gate.py, is build row B3: until it lands the hook's command fails (python3 exits 2 on a missing
 # file, which blocks the call) and every tool call of a desktop lane is refused, closed by default.
 #
-# Nothing here reads or changes macOS privacy settings, and nothing here kills a tmux server: desktop_abort ends only
-# the lane's own session, by name, on the named desk socket.
+# Nothing here reads or changes macOS privacy settings, and nothing here kills a tmux server: desktop_abort and
+# desktop_teardown end only the lane's own session, by name, on the named desk socket, and the teardown refuses a desk
+# socket that names the fleet's own server.
+#
+# Sourced by bin/fleet (launch, stop) and bin/fleet-lifecycle (park, cleanup, tick), after lib/fleet_procs.sh and
+# lib/fleet_pane_owner.sh: the teardown (build row B2b) uses stop_procs, reap_procs, lane_alive, roster_get and flog.
 
 desktop_socket() { printf '%s\n' "${FLEET_DESK_TMUX_SOCKET:-fleet-desk}"; }
 desktop_dir() { printf '%s\n' "$STATE/desktop/$1"; }  # name
+desktop_lock_dir() { printf '%s\n' "$STATE/desktop/.lock"; }  # the one-desktop-lane launch lock (bin/fleet desktop_lock_take)
 
 # The tmux server dir both sides use: the fleet's own (a launch from inside a lane on a default-socket fleet has a
 # private TMUX_TMPDIR, issue #673, and keeps the server's in FLEET_SERVER_TMUX_TMPDIR). Empty: tmux's default.
@@ -89,8 +94,23 @@ export FLEET_NAME=$name FLEET_ROLE=worker FLEET_STATE=$(printf '%q' "$STATE") FL
 $(desktop_tmpdir_line)
 $q_t -L $sock new-session -d -s $name -x 200 -y 50 -c $(printf '%q' "$dir") $(printf '%q' "bash $(printf '%q' "$lsh")") \\
   || { echo "fleet: could not start session $name on tmux -L $sock"; sleep 30; exit 1; }
-$q_t -L $sock set-option -t =$name status off >/dev/null 2>&1 || true
-exec $q_t -L $sock attach -t =$name
+$q_t -L $sock set-option -t =$name: status off >/dev/null 2>&1 || true
+$q_t -L $sock set-option -t =$name: @fleet_state $(printf '%q' "$STATE") >/dev/null 2>&1 || true
+tt=\$(tty 2>/dev/null) || tt=
+[ -z "\$tt" ] || printf '%s\\n' "\$tt" > $(printf '%q' "$(desktop_dir "$name")/terminal.tty")
+$q_t -L $sock attach -t =$name
+# Once the session is gone (fleet stop, park, cleanup or tick, or the lane exited) this window closes itself: Terminal
+# is asked by this window's tty, never "front window", after this shell has exited, by a process with no controlling
+# tty (perl setsid), so the window has nothing left running to ask about. No tty or no osascript: nothing to close.
+# A plain detach (the session still runs) leaves the window open.
+osa=\${FLEET_DESKTOP_OSASCRIPT:-\$(type -P osascript 2>/dev/null)}
+if [ -n "\$tt" ] && [ -n "\$osa" ] && ! $q_t -L $sock has-session -t =$name 2>/dev/null; then
+  scr="tell application \"Terminal\" to close (every window whose tty is \"\$tt\")"
+  /usr/bin/perl -MPOSIX -e 'exit 0 if fork; POSIX::setsid(); open STDIN, "<", "/dev/null"; open STDOUT, ">", "/dev/null";
+    open STDERR, ">", "/dev/null"; sleep 1; exec @ARGV' "\$osa" -e "\$scr" 2>/dev/null \\
+    || ( "\$osa" -e "\$scr" </dev/null >/dev/null 2>&1 & )
+fi
+exit 0
 EOF
 }
 
@@ -130,4 +150,103 @@ desktop_abort() {
   desktop_tmux kill-session -t "=$DESKTOP_STARTED" 2>/dev/null || true
   printf 'note: ended desk session %s on tmux -L %s (the launch failed)\n' "$DESKTOP_STARTED" "$(desktop_socket)" >&2
   DESKTOP_STARTED=
+}
+
+# ---- teardown (build row B2b, docs/design/needs-desktop-host-lane.md Kill paths): keyed on the roster's needs and the
+# desk session, never on the fleet pane, so fleet stop ends a desktop lane whose fleet pane is gone. The yield watcher
+# (row B5) is not built yet; when it is, the teardown stops it here too.
+desktop_lane() { case ",$(roster_get "$1" needs)," in *,desktop,*) return 0 ;; esac; return 1; }  # name
+desktop_row_socket() { # name -> the desk socket the launch recorded on the row, else the current one
+  local s=
+  [ ! -s "${ROSTER:-}" ] || s=$(jq -r --arg n "$1" '.[$n].desktop.socket // empty' "$ROSTER" 2>/dev/null || true)
+  if [ -n "$s" ]; then printf '%s\n' "$s"; else desktop_socket; fi
+}
+desktop_socket_ok() { # socket -> 0 unless it is not a plain -L name or names the fleet's own tmux server
+  local s=$1
+  case $s in ''|*/*|-*) echo "desktop: refused desk socket '$s': not a plain tmux -L name" >&2; return 1 ;; esac
+  if [ "$s" = "${SOCKET:-default}" ] || [ "$s" = "${FLEET_TMUX_SOCKET:-}" ]; then
+    echo "desktop: refused: the desk socket $s is the fleet's own tmux server, so no session there is ended" >&2; return 1
+  fi
+}
+desktop_tmux_on() { # socket args... -> tmux on that desk socket, from the fleet side, in the server's dir
+  local s=$1 d; shift; d=$(desktop_tmux_tmpdir)
+  if [ -n "$d" ]; then env -u TMUX TMUX_TMPDIR="$d" tmux -L "$s" "$@"
+  else env -u TMUX -u TMUX_TMPDIR tmux -L "$s" "$@"; fi
+}
+desktop_launch_live() { # 0 while a launch holds the one-desktop-lane lock with a live pid: its session may have no row yet
+  local pid
+  pid=$(cat "$(desktop_lock_dir)/pid" 2>/dev/null || true)
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+desktop_lock_drop_stale() { # a lock left by a launch that died (its pid gone) is removed; a live launch's never is
+  # Not atomic: a launch that takes over the same dead lock (desktop_lock_take does) after the pid is read again below and
+  # before the rm would lose its fresh pid, and run unlocked until its roster row is written; that window is one line.
+  local d pid
+  d=$(desktop_lock_dir); [ -d "$d" ] || return 0
+  pid=$(cat "$d/pid" 2>/dev/null || true)
+  [ -n "$pid" ] || return 0  # no pid yet: a launch between its mkdir and its pid write (the next take judges its age)
+  ! kill -0 "$pid" 2>/dev/null || return 0
+  [ "$(cat "$d/pid" 2>/dev/null || true)" = "$pid" ] || return 0  # taken over meanwhile: leave the new launch's lock
+  rm -f "$d/pid"; rmdir "$d" 2>/dev/null || true
+}
+# desktop_teardown name [socket]: end session =name on tmux -L socket, then whatever of the lane's processes outlive it.
+# The desk pane's process tree is recorded first (stop_procs), the session is killed by name, then reap_procs waits
+# FLEET_DESKTOP_STOP_WAIT (else FLEET_STOP_WAIT, else 5 s) for the tree to exit, TERMs it, and KILLs what is left, by
+# recorded pid only (the same process: start time or command line). The session's end also ends the Terminal window's
+# attach client, and that window closes itself (desktop_terminal_script). Sets DESKTOP_TORN to a summary.
+# Returns 0 ended, 3 no such session, 1 refused or still running.
+DESKTOP_TORN=
+desktop_teardown() {
+  local name=$1 sock=${2:-} owner sn dead pid procs left
+  DESKTOP_TORN=
+  [ -n "$sock" ] || sock=$(desktop_row_socket "$name")
+  desktop_socket_ok "$sock" || return 1
+  if ! desktop_tmux_on "$sock" has-session -t "=$name" 2>/dev/null; then desktop_lock_drop_stale; return 3; fi
+  owner=$(desktop_tmux_on "$sock" show-options -qv -t "=$name:" @fleet_state 2>/dev/null || true)
+  if [ -n "$owner" ] && [ "$owner" != "$STATE" ]; then
+    echo "desktop: refused: session $name on tmux -L $sock belongs to another fleet state ($owner)" >&2; return 1
+  fi
+  # list-panes, not display-message: display-message falls back to another session's pane when this one is gone
+  read -r sn dead pid <<< "$(desktop_tmux_on "$sock" list-panes -s -t "=$name" -F '#{session_name} #{pane_dead} #{pane_pid}' 2>/dev/null | head -n 1)"
+  [ "$sn" = "$name" ] && [ "$dead" = 0 ] || pid=
+  procs=$(stop_procs "$pid")
+  desktop_tmux_on "$sock" kill-session -t "=$name" 2>/dev/null || true
+  if desktop_tmux_on "$sock" has-session -t "=$name" 2>/dev/null; then
+    echo "desktop: could not end session $name on tmux -L $sock" >&2; return 1
+  fi
+  left=$(FLEET_STOP_WAIT=${FLEET_DESKTOP_STOP_WAIT:-${FLEET_STOP_WAIT:-5}} reap_procs "$procs")
+  desktop_lock_drop_stale
+  DESKTOP_TORN="ended desk session $name on tmux -L $sock${left:+, killed pid $left}"
+  flog "$name desktop teardown: $DESKTOP_TORN"
+}
+# desktop_sweep [--dry]: each session on the desk socket that this fleet state launched (its @fleet_state option, set
+# by terminal.command) with no live desktop lane behind it (a roster row with needs desktop, not parked, done or
+# archived, and launchPending or its fleet pane alive) is torn down, or with --dry only listed. A session with no mark
+# or another state's is never touched: the desk socket is per Mac, not per fleet. Skipped while a launch holds the lock. Lines on stdout (DESK-ORPHAN, DESK-SKIP); a refusal on stderr, rc 1.
+desktop_sweep() {
+  local dry=${1:-} sock sessions n
+  sock=$(desktop_socket)
+  desktop_socket_ok "$sock" || return 1
+  sessions=$(desktop_tmux_on "$sock" list-sessions -F '#{session_name}' 2>/dev/null || true)
+  local own
+  own=$(while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    [ "$(desktop_tmux_on "$sock" show-options -qv -t "=$n:" @fleet_state 2>/dev/null)" = "$STATE" ] && printf '%s\n' "$n"
+  done <<< "$sessions")
+  sessions=$own
+  [ -n "$sessions" ] || return 0
+  if desktop_launch_live; then
+    echo "  DESK-SKIP a --needs desktop launch holds the lock ($(desktop_lock_dir)): its session may have no row yet"; return 0
+  fi
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    if desktop_lane "$n"; then
+      case $(roster_get "$n" status) in parked|done|archived) ;; *)
+        if [ "$(roster_get "$n" launchPending)" = true ] || lane_alive "$n" "$(roster_get "$n" pane)" --no-dead; then continue; fi ;;
+      esac
+    fi
+    if [ "$dry" = --dry ]; then echo "  DESK-ORPHAN $n (session on tmux -L $sock, no live desktop lane)"; continue; fi
+    if desktop_teardown "$n" "$sock"; then echo "  DESK-ORPHAN $n: $DESKTOP_TORN"
+    else echo "  DESK-ORPHAN $n: WARN not ended" >&2; fi
+  done <<< "$sessions"
 }

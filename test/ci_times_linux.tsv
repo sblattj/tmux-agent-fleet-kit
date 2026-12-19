@@ -592,3 +592,4 @@ test_info_relay_files.py	0.5
 test_reopen_keeps_needs.sh	7.0
 test_needs_desktop.sh	16.0
 test_needs_desktop_launch.sh	20.0
+test_needs_desktop_teardown.sh	40.0

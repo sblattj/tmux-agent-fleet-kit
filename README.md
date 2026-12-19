@@ -448,6 +448,16 @@ the action gate, which is a later step: until it lands every tool call of a desk
 `--needs desktop,browser`, and direct MCP servers on a desktop lane. The kit never reads or changes macOS privacy
 permissions.
 
+Ending a desktop lane is keyed on its roster row and its desk session, not on the fleet pane. `fleet stop` and
+`fleet park` first end session `=<name>` on the desk socket (never the server, and never a socket that is the fleet's
+own), wait `FLEET_DESKTOP_STOP_WAIT` s (default `FLEET_STOP_WAIT`, 5) for the claude in it to exit, then TERM and KILL
+whatever is left by recorded pid. So `fleet stop` works even when the fleet pane is already gone. The Terminal window's
+script then asks Terminal to close the window with its own tty (never the front window). `fleet tick` and
+`fleet cleanup --apply` end any desk session this fleet launched with no live desktop lane behind it (`fleet cleanup`
+lists them as `DESK-ORPHAN`), except while a desktop launch holds the lock. The desk socket is one per Mac, so each
+session carries the `FLEET_STATE` that launched it (tmux option `@fleet_state`), and a session another fleet launched,
+or one with no mark, is never swept. A lock left by a dead launch is removed.
+
 **Where a lane's CLI came from (issue #754).** `launch/<name>.launch.json` and the roster row record `cliSource`:
 `flag` (`--cli`), `roles.toml` (the file's `[cli]` value), `kit` (no value in the file: Claude), or `fallback`, with
 `fallbackReason` saying why. A fallback is `--needs monitor` on a non-Claude default, a `[cli]` value the roles reader
