@@ -576,7 +576,9 @@ fleet decisions lc [--json] [--width N] [--topic NAME] [--by subject|topic]   re
                                          batch exists. A batch line is data only: the desk expands it to the listed picks, which go through the normal
                                          pick path with its version, stale and moved-subject refusals. Width as ll.
                                          --json: {"calls":[{id, age, stale, question, rec, recText, asker, askers, options[{letter,text,downside}],
-                                         pickVersion, group, groupTitle, dueAt, dueSoon, dueIn, posts, unchecked (count), urgent, cheap}],
+                                         pickVersion, group, groupTitle, dueAt, dueSoon, dueIn, posts, unchecked (count), urgent, cheap,
+                                         recImpact (the rec option's impact or null), recPosts (the rec acts outside the
+                                         fleet: option_irreversible, #947)}],
                                          "groups":[{id, title, askers, calls (the call objects), batch, batchExpands, staleCount, cheap (ids)}],
                                          "closedOnDesk":[ids]}; calls stays flat in ll order, groups nests the same objects.
 fleet decisions lr [--json] [--width N] [--topic NAME]   read-only, any role (#758): the ll calls (same set, same order, same footer for calls
@@ -691,7 +693,8 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
   hold different questions (normalized, neither containing the other) is not one call: the card carries `conflict`,
   offers no answer buttons, and `pick` refuses it (exit 1, "ambiguous"); answer it in the desk pane.
 - Options come from `decision_open.options` or, for goal-file items, inline `(a, rec) x (b) y` markers. `decision_open`
-  stores them as `[{letter, text, rec}]` (plus `downside`), letters fixed at open (`fleet_mesh._clean_options`); every
+  stores them as `[{letter, text, rec}]` (plus `downside`, and `impact`, #947: one plain sentence, what picking it
+  does, which the info pane's RECS shows for the rec), letters fixed at open (`fleet_mesh._clean_options`); every
   reader goes through `fleet_mesh.option_list(row)`, which also reads old plain-string rows. A plain string's `(rec)` /
   `(c, rec)` / `[rec]` sets the rec flag, a leading `(c)` / `c)` is the asker's letter, `(downside: ...)` is split off.
   The asker's letters are kept when every option has one and none repeats; otherwise a, b, c in the asker's order.
@@ -2816,6 +2819,15 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   raised, or when there is no file and a goal call names a `Q<n>`. The one-glance view's WAITING ON YOU rows, count and
   keys are the lanes of `pinned`, then `parked.waits`, with a `human` call; below them a line counts the open calls with
   no row, and one says the store can't be read (the count is then `?`) or has unreadable rows.
+- RECS (#947, `fleet_info_glance.recs` / `recs_lines`), above WORKING: from the calls model (`lc --json` in process;
+  no section when it can't be read or no call is open). Not stale calls by number, one wrapped line each: `!` when
+  `recPosts`, then the id, then `recImpact`, else `recText (no impact line)`, else `no rec`. Stale calls: one `STALE
+  (ids)` line. `Net:` counts the picks, the recs left for your own pick, the no-rec and stale calls. `Take all:` is the
+  `<number><rec>` picks of every call with a rec that is not stale and not `recPosts` (a missing `recPosts` counts as
+  posting), then `(left for your own pick: ids)`; with none, `nothing safe to take`. Under 64 columns the same counts
+  and picks in short words (`Net: 2 to take, 1 yours (! outside)`, `Take all: 12a 15b (left for you: Q14)`). When the
+  pane is short it folds right after DONE TODAY, to `+N more recs` (the STALE line too), down to `Net:` and `Take all:`
+  alone.
 - Ranking: `h1.out` descending, unknown last, then name. Bar: 20 cells of 8k out (SCALE 160000); used = `total.out`,
   rest = `estimate.tokens.out`, band = `projected_high` past the rest. ASCII terminals get `# = - .`.
 - `fleet_burn_extra` (guarded import): `collect(now, state_dir[, report]) -> {lane: {projected_rest, projected_low,

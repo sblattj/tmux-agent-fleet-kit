@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- The info pane's one-glance view shows RECS above WORKING and WAITING ON YOU (refs #947): one line per open call saying what taking its rec does, wrapped to the pane, never cut. The words come from a new optional `impact` sentence on a `decision_open` / `decision_revise` option; with none the rec's text shows, marked `(no impact line)`. A `!` leads a rec that acts outside the fleet (posts, sends, merges, pushes, deletes: the pick path's own `option_irreversible` test), calls with no rec say `no rec`, and calls past their TTL share one `STALE (...)` line. A `Net:` line counts what taking every rec does, and `Take all:` gives the picks to type (`12a 15b`). It never includes a rec that acts outside the fleet, nor a stale or no-rec call, and names the ones it leaves for your own pick. That is stricter than "posts or sends": a merge is left out too. `lc --json` calls carry `recImpact` and `recPosts`. When the pane is short, RECS folds right after DONE TODAY, to a `+N more recs` line and down to `Net:` and `Take all:` alone, so WORKING, WAITING ON YOU and the totals keep their room. New `test/test_info_recs.py`, red on the base (12 of its 13 cases; the control passes).
+
 ### Changed
 
 - The info pane's view 1 in dev mode lists WAITING ON SOMEONE below the active lanes by default (fixes #932): the ranked lanes first, then the lanes that wait on someone, then the parked ones. roles.toml `info_lane_order` (#898) now defaults to `working-first`, so every fleet with no `info_lane_order` line gets the new order when it updates, with no restart of the info pane. `info_lane_order = "waiting-first"` keeps the old order. The one-glance view already showed WORKING above WAITING ON YOU and doesn't change, and neither do `fleet burn-pane` or `--json`. New default-order cases in `test/test_info_lane_order.py`, red on v1.0.36.

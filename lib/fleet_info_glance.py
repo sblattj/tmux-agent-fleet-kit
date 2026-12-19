@@ -2,7 +2,8 @@
 mode on d.
 
   one-glance   (the default) NEEDS YOU counts (open calls, outbox drafts to send, open sign-in asks, the oldest
-               call), working / waiting / parked counts, WORKING rows (doing text, 1h out), WAITING ON YOU rows (the
+               call), working / waiting / parked counts, RECS (#947: what taking each open call's rec does, STALE
+               calls, Net, Take all without a rec that acts outside the fleet), WORKING rows (doing text, 1h out), WAITING ON YOU rows (the
                lanes in a goal wait on a call that is open on the desk and their own (#887): id, question, age),
                THIS WEEK (left per account with its reset, Kiro's credit plan under them with its reset
                day (#911), whether every goal's rest fits before the weekly reset), DONE TODAY (lanes parked today
@@ -151,6 +152,112 @@ def call_notes(m):
     if cs.get("damaged"):
         out.append("? %d unreadable row%s in the call store: a call may be missing" % (
             cs["damaged"], "" if cs["damaged"] == 1 else "s"))
+    return out
+
+
+def wrap(text, width, indent, first=""):
+    """first + text as lines of at most width display columns, words kept whole where they fit; lines after the first
+    start with indent spaces (issue #947: RECS lines wrap, never cut)."""
+    out, cur, lead = [], "", first
+    for word in str(text).split():
+        room = max(8, width - (width_of(lead) if not out else indent))
+        if cur and width_of(cur + " " + word) > room:
+            out.append(cur)
+            cur = ""
+            room = max(8, width - indent)
+        while width_of(word) > room:  # a word wider than the line: split it
+            head = ""
+            for ch in word:
+                if width_of(cur + head + ch) > room:
+                    break
+                head += ch
+            out.append(cur + head)
+            cur, word = "", word[len(head):]
+            room = max(8, width - indent)
+        cur = cur + " " + word if cur else word
+    out.append(cur)
+    return [(lead if i == 0 else " " * indent) + ln for i, ln in enumerate(out)]
+
+
+def _num(cid):
+    d = re.sub(r"\D", "", str(cid))
+    return int(d) if d else 0
+
+
+def recs(m):
+    """Issue #947: what taking each open call's rec does, from the calls model (None when it can't be read).
+    {"rows": [{id, rec, text, posts, impact}] (not stale, by number), "stale": [ids], "take": ["12a"], "held": [ids]
+    (a rec that posts or sends: never in take), "norec": [ids]}."""
+    calls = calls_of(m)
+    if calls is None:
+        return None
+    seen, rows, stale_ids = set(), [], []
+    for c in sorted(calls, key=lambda c: _num(c.get("id"))):
+        cid = str(c.get("id"))
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if c.get("stale"):
+            stale_ids.append(cid)
+            continue
+        rec = c.get("rec")
+        impact = " ".join(str(c.get("recImpact") or "").split())
+        if not rec:
+            text = "no rec"
+        elif impact:
+            text = impact
+        else:
+            text = "%s (no impact line)" % (c.get("recText") or "rec %s" % rec)
+        rows.append({"id": cid, "rec": rec, "text": text, "posts": bool(rec and c.get("recPosts", True)),
+                     "impact": bool(impact)})
+    take = ["%d%s" % (_num(r["id"]), r["rec"]) for r in rows if r["rec"] and not r["posts"]]
+    return {"rows": rows, "stale": stale_ids, "take": take, "held": [r["id"] for r in rows if r["posts"]],
+            "norec": [r["id"] for r in rows if not r["rec"]]}
+
+
+def recs_lines(m, width, cap=None):
+    """Issue #947: the RECS section, [] when there is no open call (or the calls can't be read: NEEDS YOU says ?).
+    One wrapped line per call (a leading ! on a rec that posts or sends), the STALE ones on one line, then Net and
+    Take all. Take all never holds a rec that posts or sends, nor a stale or no-rec call; it names what it leaves
+    out. At most cap call lines, the rest folded to one "+N more" line."""
+    r = recs(m)
+    if not r or not (r["rows"] or r["stale"]):
+        return []
+    out = [Line("RECS", "dim")]
+    id_w = max([len(x["id"]) for x in r["rows"]] + [3])
+    rows, more = _capped(r["rows"], cap, None)
+    if more and r["stale"]:  # folded: the STALE ids join the +N line
+        more += len(r["stale"])
+    for x in rows:
+        pre = ("! " if x["posts"] else "  ") + x["id"].ljust(id_w) + "  "
+        kind = "bad" if x["posts"] else "dim" if not x["rec"] else None
+        out += [Line(ln, kind) for ln in wrap(x["text"], width, len(pre), pre)]
+    if more:
+        out.append(Line("  +%d more recs (c: the calls)" % more, "dim"))
+    elif r["stale"]:
+        out += [Line(ln, "dim") for ln in wrap("(%s): nothing happens until their askers refresh them." %
+                                               ", ".join(r["stale"]), width, 2, "STALE ")]
+    if width < NARROW:  # the phone layout: the same counts and picks, short words
+        net = ["%d to take" % len(r["take"])] + (["%d yours (! outside)" % len(r["held"])] if r["held"] else []) + (
+            ["%d no rec" % len(r["norec"])] if r["norec"] else []) + (["%d stale" % len(r["stale"])] if r["stale"] else [])
+        out += [Line(ln, None) for ln in wrap(", ".join(net), width, 5, "Net: ")]
+        take = (" ".join(r["take"]) if r["take"] else "none") + (
+            " (left for you: %s)" % ", ".join(r["held"]) if r["held"] else "")
+        out += [Line(ln, "title") for ln in wrap(take, width, 10, "Take all: ")]
+        return out
+    net = ["Take all answers %d call%s" % (len(r["take"]), "" if len(r["take"]) == 1 else "s")]
+    if r["held"]:
+        net.append("%d act%s outside the fleet (post, send, merge), left for your own pick" % (
+            len(r["held"]), "s" if len(r["held"]) == 1 else ""))
+    if r["norec"]:
+        net.append("%d %s no rec" % (len(r["norec"]), "has" if len(r["norec"]) == 1 else "have"))
+    if r["stale"]:
+        net.append("%d stale do%s nothing" % (len(r["stale"]), "es" if len(r["stale"]) == 1 else ""))
+    out += [Line(ln, None) for ln in wrap("; ".join(net) + ".", width, 5, "Net: ")]
+    take = " ".join(r["take"]) if r["take"] else "nothing safe to take"
+    if r["held"]:
+        take += " (left for your own pick: %s)" % ", ".join(r["held"])
+    out += [Line(ln, "title") for ln in wrap(take, width, 10, "Take all: ")]
     return out
 
 
@@ -671,16 +778,17 @@ def week_lines(m, width, narrow, gl):
 
 def glance_lines(m, width, st, gl, room=None):
     """The one-glance view's lines (header first, keys line not included), at most room lines when room is given:
-    DONE TODAY folds first, then WORKING, then WAITING, each to a "+N more" line, so the week gauge, the out totals
-    and the cost line always show. Items: lane:<name>."""
-    caps = {"done": None, "files": None, "work": None, "wait": None}
+    DONE TODAY folds first, then the relay files, then RECS (issue #947: down to its Net and Take all lines), then
+    WORKING, then WAITING, each to a "+N more" line, so the week gauge, the out totals and the cost line always show.
+    Items: lane:<name>."""
+    caps = {"done": None, "files": None, "work": None, "wait": None, "recs": None}
     while True:
         out = _glance(m, width, st, gl, caps)
         if room is None or len(out) <= room:
             return out
-        for key in ("done", "files", "work", "wait"):
+        for key in ("done", "files", "recs", "work", "wait"):  # issue #947: RECS folds to its Net and Take all lines alone
             n = _section_len(m, key) if caps[key] is None else caps[key]
-            if n > 1:
+            if n > (0 if key == "recs" else 1):
                 caps[key] = n - 1
                 break
         else:
@@ -695,6 +803,8 @@ def _section_len(m, key):
         return min(rp.MAX_ROWS, len(m.get("relayFiles") or []))
     if key == "work":
         return sum(1 for r in m.get("lanes") or [] if r.get("state") == "work")
+    if key == "recs":
+        return len((recs(m) or {}).get("rows") or [])
     return len(human_rows(m))
 
 
@@ -732,6 +842,9 @@ def _glance(m, width, st, gl, caps):
     out += [Line(cut(counts, width)), Line("")]
     sel = (st or {}).get("gsel")
     name_w = min(28, max([len(r["name"]) for r in working + pinned] + [8]))
+    rl = recs_lines(m, width, caps.get("recs"))  # issue #947: above WORKING and WAITING ON YOU
+    if rl:
+        out += rl + [Line("")]
     if working:
         out.append(Line("WORKING", "dim"))
         rows_, more = _capped(working, caps["work"], None)
@@ -945,6 +1058,8 @@ LEGEND = ["SIMPLE MODE KEYS",
           "",
           "WHAT IT SHOWS",
           "  NEEDS YOU     open calls, outbox drafts to send, open sign-in asks, the oldest call",
+          "  RECS          what taking each open call's rec does (! acts outside the fleet), STALE calls,",
+          "                Net, and Take all: the picks for every rec that posts or sends nothing",
           "  WORKING       lanes at work: what each is doing, out tokens in the last hour",
           "  WAITING       lanes held by a call: the call, its question, how long",
           "  THIS WEEK     left per account and its reset, a credit plan (kiro) under them; whether every goal's",
