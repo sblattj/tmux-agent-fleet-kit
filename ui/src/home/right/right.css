@@ -1,0 +1,27 @@
+/* The right column (#989): tokens, drafts, decisions, wire. The panel frame and .one rows are in ../home.css. */
+.right-list { list-style: none; margin: 0; padding: 0; }
+.right-dim { color: var(--fg-muted); }
+.right-ok { color: var(--ok); }
+.right-warn { color: var(--warn); }
+.right-err { color: var(--err); }
+.right-out { color: var(--accent); }
+.right-more { align-self: flex-start; min-height: 24px; padding: 0; background: none; border: 0; color: var(--accent); cursor: pointer; }
+.right-more:hover { color: var(--accent-hover); }
+.right-hint { font: var(--text-xs)/1.45 var(--font-mono); color: var(--fg-label); }
+
+.right-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 0; }
+.right-tile { box-sizing: border-box; min-width: 0; padding: 8px; background: var(--bg-pane); border-radius: 6px; }
+.right-tile dt { color: var(--fg-muted); font-size: var(--text-xs); }
+.right-tile dd { margin: 0; color: var(--fg); font-weight: 600; }
+.right-tile dd.right-unknown { color: var(--fg-muted); font-size: var(--text-xs); font-weight: 400; line-height: 1.7; }
+
+.right-topic { margin: 6px 0 2px; overflow: hidden; color: var(--fg-muted); font-size: var(--text-xs); font-weight: 400;
+               text-overflow: ellipsis; white-space: nowrap; }
+.right-fill { min-height: 30px; padding: 0; background: none; border: 0; color: inherit; text-align: left; cursor: pointer; }
+.right-fill:hover { color: var(--accent); }
+.right-date { flex: 0 0 3.6em; color: var(--fg-label); }
+.right-pick { flex: 0 0 auto; max-width: 35%; overflow: hidden; color: var(--fg-muted); text-overflow: ellipsis; white-space: nowrap; }
+.right-arrow { flex: 0 0 14px; }
+.right-peer { flex: 0 0 5.4em; overflow: hidden; color: var(--fg-muted); text-overflow: ellipsis; white-space: nowrap; }
+.right-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.right-list .one { position: relative; }
