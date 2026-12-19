@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- At most two full Linux suites run at once on a box (fixes #942). `test/release_gate_linux_leg.sh` now takes one of two host-wide locks, `linux-suite:1` and `linux-suite:2` (`fleet test-slot` lock records, `TAFK_GATE_SUITE_LOCKS`), before a full-suite run, so a leg started outside `fleet release-gate` counts too. Five suites at once kept every CPU of the OrbStack VM busy and timed tests out. A third leg prints `leg: waiting for a Linux suite lock` with each holder, then runs once a lock is free, or FAILs after `TAFK_GATE_SUITE_LOCK_WAIT` (7200 s). A lock whose leg has exited is taken over and its holder named. Every exit frees it after the run is stopped, and `TAFK_GATE_TESTS` subsets skip it. New checks in `test/test_release_gate_linux_leg.sh`, with a fake orb and a temp `FLEET_STATE`: two legs run while a third waits and names a holder, a full wait FAILs before any orb call, a subset never waits, a stale holder is taken over, a TERM while waiting and a failed run leave no lock. Red on v1.0.35 (8 checks).
+
 ## v1.0.35 (2026-12-18)
 
 ### Added
