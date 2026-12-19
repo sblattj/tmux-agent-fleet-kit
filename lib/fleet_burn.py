@@ -980,11 +980,13 @@ def day_totals(now, cx_sids, oc_events):
     return {"d%d" % n: add([e for e in evs if until - n * DAY <= e.ts < until]) for n in (3, 7)}
 
 
-def report(now, hours=0, money=None, days=False):
+def report(now, hours=0, money=None, days=False, on_error=None):
     """fleet burn's report. hours > 0 (#652, the burn pane) adds outByHour: out tokens per clock hour for that many
     hours, oldest first, to each lane and desk with usage (None without) and to totals. money (issue #915): the
     [burn] settings when dollars is on; only main() passes it, so the info pane never gets money. days (issue #955):
-    add totals.d3 and totals.d7, tokens only; only main() asks, so the pane's 30 s refresh keeps its 24-hour read."""
+    add totals.d3 and totals.d7, tokens only; only main() asks, so the pane's 30 s refresh keeps its 24-hour read.
+    on_error (issue #991, the info pane): called with (name, exception) for a lane or desk whose row fails, it gives
+    the words for that row's "error" and the others still report; None (fleet burn): it raises."""
     roster, sides, owner, side_sids, cx_sids = usage_scope()
     cl = Claude(now)
     cl.scan(lambda p, sid, helper, mt: mt > now - DAY)
@@ -1013,14 +1015,21 @@ def report(now, hours=0, money=None, days=False):
         (by.setdefault(n, []) if n else other).append(e)
     readable = {e.sid for e in every} & side_sids
     states, lanes, desks = claude_states(), [], []
-    for n, e in roster.items():
+
+    def failed(n, e, err):
+        return {"name": n, "role": e.get("role"), "cli": e.get("cli") or "claude", "sessions": 0, "h1": None,
+                "state": "unknown" if n in live else "parked", "h24": None, "helpers24": None, "activeHours24": None,
+                "sides24": None, "why": None, "lastAt": None, "reader": True, "cacheWaste24": None, "total": None,
+                "outByHour": None, "error": on_error(n, err)}
+
+    def add_row(n, e):
         evs, desk = by.get(n, []), e.get("role") in DESK_ROLES
         credits = kiro_credits(e) if e.get("cli") == "kiro" else None
         recent = any(x.ts > now - DAY for x in evs) or any(t > now - DAY for t, _ in credits or ())
         if n not in live and not recent:
-            continue
+            return
         if desk and e.get("role") in RETIRED_ROLES and not recent:
-            continue  # a retired desk's stale row is only a ?
+            return  # a retired desk's stale row is only a ?
         sid, cli = e.get("session_id"), e.get("cli") or "claude"
         st = ("parked" if n not in live else states.get(sid, "stopped") if cli == "claude"
               else cx_states.get(sid, "unknown") if cli == "codex" else "unknown")
@@ -1031,7 +1040,7 @@ def report(now, hours=0, money=None, days=False):
         if st == "idle" and any(x.helper and x.ts > now - HELPER_NOW for x in evs):
             st = "working"
         if desk and st == "stopped" and not evs:
-            continue
+            return
         own = {x.sid for x in evs}
         r = {"name": n, "role": e.get("role"), "cli": cli, "state": st, "sessions": len(own - side_sids),
              "h1": add(evs, now - HOUR) if evs else None, "h24": add(evs, now - DAY) if evs else None,
@@ -1057,11 +1066,24 @@ def report(now, hours=0, money=None, days=False):
         else:
             r["total"] = add(evs) if evs else None
             lanes.append(r)
+    for n, e in roster.items():
+        try:
+            add_row(n, e)
+        except Exception as err:
+            if on_error is None:
+                raise
+            (desks if e.get("role") in DESK_ROLES else lanes).append(failed(n, e, err))
     finished = [r["total"] for r in lanes if r["total"] and r["state"] == "parked"
                 and roster[r["name"]].get("goalState") == "achieved"]
     for r in lanes:
-        r["estimate"] = (estimate(r, by.get(r["name"], []), roster[r["name"]], finished) if r["state"] != "parked"
-                         else {"tokens": None, "basis": "parked"})
+        try:
+            r["estimate"] = ({"tokens": None, "basis": None} if r.get("error") else
+                             estimate(r, by.get(r["name"], []), roster[r["name"]], finished) if r["state"] != "parked"
+                             else {"tokens": None, "basis": "parked"})
+        except Exception as err:
+            if on_error is None:
+                raise
+            r.update(estimate={"tokens": None, "basis": None}, error=on_error(r["name"], err))
 
     def heat(r):
         h, d = r["h1"] or {}, r["h24"] or {}

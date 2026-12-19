@@ -208,6 +208,8 @@ class RelayFiles(unittest.TestCase):
                 text = "\n".join(self.ui.screen(m, width, 70, self.g, st, color=True))
                 self.assertIn("RELAY FILES", text)
                 self.assertNotIn("KeyError", text)
+        self.assertEqual(m.get("errors") or [], [])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "info-pane-errors.log")))
 
     # ---- the four transfers, both views
 

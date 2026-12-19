@@ -601,3 +601,4 @@ test_compact_loop.py	34.0
 test_park_unmet_goal.py	15.7
 test_repeat_loop.py	17.9
 test_start.sh	1.2
+test_info_pane_bad_read.py	70.0
