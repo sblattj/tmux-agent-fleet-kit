@@ -109,6 +109,7 @@ t "the HOLDS-DUE digest leaves hx out (#962)" bash -c '! grep -q "hx R1" "$1"' _
 eq "DECIDE gets no per-hold RECHECK line (#781)" 0 "$(count DECIDE)"
 eq "DECIDE gets one HOLDS-DUE digest naming both" 1 "$(jq -r 'select(.text|test("^HOLDS-DUE 2 holds on ROUTE")) | .text' "$FLEET_STATE/inbox/DECIDE.jsonl" | grep -c 'hl R1' )"
 t "the RECHECK is a plain line, not a quiet one (it wakes)" bash -c '[ "$(jq -r "select(.text|test(\"RECHECK\")) | .quiet // false" "$1" | sort -u)" = false ]' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
+t "the HOLDS-DUE digest is passive: quiet record-only, no wake (#920)" bash -c '[ "$(jq -r "select(.text|test(\"^HOLDS-DUE\")) | .quiet // false" "$1" | sort -u)" = record-only ]' _ "$FLEET_STATE/inbox/DECIDE.jsonl"
 t "tick prints what it sent (stderr)" grep -q "^sent RECHECK R1 ho" "$T/tick.err"
 t "tick lists test-slot's waiters, oldest first" bash -c 'printf "%s\n" "$1" | grep -qx "QUEUE test-slot: ho R1 (3h0[0-9]m), hy R1 (30m)"' _ "$out"
 t "text tick lists hx's outside wait (#962)" bash -c 'printf "%s\n" "$1" | grep -qx "OUTSIDE hx R1: PR 12 gets a new push (3h0[0-9]m), not rechecked"' _ "$out"
