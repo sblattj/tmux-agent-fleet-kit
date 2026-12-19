@@ -596,3 +596,4 @@ test_reopen_keeps_needs.sh	7.0
 test_needs_desktop.sh	16.0
 test_adopt_dead_desk.py	169.2
 test_lessons_off_by_default.py	19.1
+test_desks_restart_skill_reload.sh	22.2
