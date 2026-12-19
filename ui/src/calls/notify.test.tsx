@@ -64,7 +64,7 @@ async function app(over: Partial<CallsState> = {}) {
   let state: CallsState = { ...fixture, ...over };
   let polls = 0;
   render(<App api={{ ...createMockApi(), calls: async () => (polls++, structuredClone(state)) }} />);
-  await screen.findByText("Q902");
+  await screen.findByText(/Call tools/);
   return async (calls: Call[]) => {
     state = { ...state, rev: "next", calls };
     const from = polls;
@@ -75,15 +75,16 @@ async function app(over: Partial<CallsState> = {}) {
 }
 
 describe("a new call", () => {
-  test("notifies once, never for the calls of the first load; a click opens it on CMD", async () => {
+  test("notifies once, never for the calls of the first load; a click opens it in full on HOME", async () => {
     const next = await app();
     expect(shown).toEqual([]);
+    fireEvent.click(await screen.findByRole("button", { name: "Desks" }));
     fireEvent.click(await screen.findByRole("tab", { name: "demo-api" }));
     await next([...fixture.calls, fresh]);
     expect(shown.map((n) => [n.title, n.body, n.tag])).toEqual([["DECISIONS: Q910 from demo-api", "x".repeat(180), "Q910"]]);
     act(() => shown[0]!.onclick!());
-    expect(screen.getByRole("tab", { name: "CMD" }).getAttribute("aria-selected")).toBe("true");
-    expect(screen.getByRole("article", { name: "call Q910" })).toBeTruthy();
+    const full = within(document.querySelector('[data-layout="home"]') as HTMLElement).getByRole("region", { name: "Q910 in full" });
+    expect(within(full).getByRole("article", { name: "call Q910" })).toBeTruthy();
     expect(shown[0]!.closed).toBe(true);
     await next([...fixture.calls, fresh]);
     expect(shown.length).toBe(1);
@@ -105,6 +106,7 @@ describe("a new call", () => {
 describe("the Notify button", () => {
   const press = async (over: Partial<CallsState> = {}) => {
     await app(over);
+    fireEvent.click(screen.getByText(/Call tools/));
     const row = screen.getByRole("group", { name: "call tools" });
     fireEvent.click(within(row).getByRole("button", { name: "Notify" }));
     return (await within(row).findByRole("status")).textContent;

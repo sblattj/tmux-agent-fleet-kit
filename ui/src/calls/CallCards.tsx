@@ -9,7 +9,7 @@ import { errorNote } from "../compose/errorNote";
 import { CallToolbar } from "./CallToolbar";
 import "./calls.css";
 
-function Card(p: { call: Call; api: Api }): JSX.Element {
+export function Card(p: { call: Call; api: Api }): JSX.Element {
   const [text, setText] = useState("");
   const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
   const [pending, setPending] = useState(false);

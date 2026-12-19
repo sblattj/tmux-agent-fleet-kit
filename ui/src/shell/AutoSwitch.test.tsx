@@ -77,6 +77,7 @@ describe("on the MTR and LRN tabs", () => {
   test("MTR shows WATCH's switch, LRN shows LEARN's", async () => {
     const { api } = recordingApi();
     render(<App api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Desks" }));
     fireEvent.click(await screen.findByRole("tab", { name: "MTR" }));
     expect(await screen.findByRole("group", { name: "watch automation" })).toBeTruthy();
     expect(screen.queryByRole("group", { name: "learn automation" })).toBeNull();
