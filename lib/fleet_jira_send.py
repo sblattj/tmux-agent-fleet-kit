@@ -164,9 +164,12 @@ def template_error(name, argv):
 
 
 def sender_of(block):
-    """rest, mcp or command for a usable jira block (issue #724); rest when the block says nothing."""
+    """rest, mcp or command for a usable jira block (issue #724); rest when the block says nothing. A value that
+    is no string or object ([] say) is "unknown": callers look the answer up in a dict, and settings_error says what's wrong."""
     sender = block.get("sender", "rest") if isinstance(block, dict) else "rest"
-    return "command" if isinstance(sender, dict) else sender
+    if isinstance(sender, dict):
+        return "command"
+    return sender if isinstance(sender, str) else "unknown"
 
 
 def settings_error(block):

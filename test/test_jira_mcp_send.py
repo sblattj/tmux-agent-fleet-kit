@@ -136,6 +136,16 @@ class JiraMcp(living.LivingBase):
                 rows = {x["app"]: x for x in json.loads(self.fleet("switches", "--json"))}
                 self.assertEqual(rows["jira"]["way"], "copy", rows["jira"])
 
+    def test_a_junk_sender_gets_a_copy_card_that_names_the_setting(self):
+        for i, junk in enumerate(([], ["mcp"], 5, None, "smoke")):
+            with self.subTest(junk=junk):
+                self.jira("mcp")
+                self.ready("junk%d" % i)
+                self.jira(junk)
+                card = self.preview("junk%d" % i)
+                self.assertEqual(card["delivery"]["way"], "copy", card)
+                self.assertIn("jira.sender must be rest, mcp or", card["delivery"]["reason"])
+
     # ---- MCP: posted once, read back
 
     def test_send_n_posts_once_through_the_desk_and_records_the_comment(self):
