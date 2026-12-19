@@ -969,7 +969,7 @@ class TestDecideQueue(Base):
                           self.operator_input("send 42", shown, send_card=preview).stderr)
         send = self.operator_input("send  42", shown, send_card=("42", "draft-a", "shown-version"))
         self.assertEqual(json.loads(send.stdout), {"route": "send", "text": "send  42", "words": "send 42", "number": 42,
-                                                  "id": "draft-a", "version": "shown-version"})
+                                                  "label": "42", "id": "draft-a", "version": "shown-version"})
         second.update(question="Send the staged message?", options=["Approve"], sendApproval=True)
         self.store_rows()
         shown = self.receipt()

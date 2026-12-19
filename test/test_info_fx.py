@@ -274,7 +274,7 @@ class ViewTriggers(unittest.TestCase):
 
     def typed(self, words):
         sub = self.view.sub(self.st)
-        sub["card"] = {"id": "d-3", "number": 3, "version": "abc123", "lines": ["card"], "way": "send"}
+        sub["card"] = {"id": "d-3", "number": "3", "version": "abc123", "lines": ["card"], "way": "send"}
         sub["prompt"], sub["mark"] = words, "1|t|C-b|None"
         self.view.key("enter", self.st, {"outbox": []}, None)
         return sub["msg"]
@@ -317,7 +317,7 @@ class ViewTriggers(unittest.TestCase):
         vs = others + [self.view] + [types.SimpleNamespace(name=n) for n in ("desks", "usage")]
         self.st.update(legend=False, prompt=None)
         sub = self.view.sub(self.st)
-        sub["card"] = {"id": "d-4", "number": 4, "version": "abc123", "lines": ["card"], "way": "send"}
+        sub["card"] = {"id": "d-4", "number": "4", "version": "abc123", "lines": ["card"], "way": "send"}
         sub["keysIdle"] = None
         for t in list(":send 4") + ["tab", "s", "q", "enter"]:
             views.apply(t, self.st, {"outbox": [{"id": "d-4"}]}, vs)

@@ -513,7 +513,10 @@ t "port: up" "$FLEET" browse port
 t "port: down exits 1" bash -c '! FLEET_CDP_URL=http://127.0.0.1:1 "$1" browse port' _ "$FLEET"
 
 # ---- desk -> BROWSE handoff: a coordination desk sends BROWSE a browser task with peer_send, BROWSE answers
-for d in route watch learn; do
+# issue #967: ROUTE hands browser work to a worker lane or the browser-job queue, since BROWSE is retired in 1.0
+t "route.md hands browser work to a --needs browser lane or fleet browser-job request" grep -qE "needs browser.*fleet browser-job request" "$ROOT/roles/route.md"
+t "route.md no longer hands browser tasks to BROWSE" bash -c '! grep -qiE "browser task.*BROWSE (with|via) \`peer_send\`" "$1/roles/route.md"' _ "$ROOT"
+for d in watch learn; do
   t "$d.md hands browser tasks to BROWSE with peer_send" grep -qiE "browser task.*BROWSE (with|via) \`peer_send\`" "$ROOT/roles/$d.md"
 done
 # issue #920: DECIDE hands a browser task to the browser-job queue (BROWSE is retired), never to BROWSE

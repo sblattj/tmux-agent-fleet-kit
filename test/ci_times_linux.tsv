@@ -604,3 +604,15 @@ test_run_all_retry.py	10.0
 test_ci_rerun_no_runner.py	2.5
 test_reopen_keeps_needs.sh	7.0
 test_needs_desktop.sh	16.0
+test_cost_mode_role_pin.sh	26.5
+test_decide_chart_rule.py	0.6
+test_decide_skill_size.py	0.1
+test_hold_outside_wait.py	1.1
+test_info_recs.py	0.5
+test_outbox_lint_readlines_handsend.py	14.0
+test_outbox_new_chat_whosaid.py	22.4
+test_outbox_new_group_chat.py	32.9
+test_outbox_numbers_counts_freshness.py	25.6
+test_outbox_outlook_web.py	68.1
+test_burn_vault_account.py	2.1
+test_git_env_leak.py	9.0

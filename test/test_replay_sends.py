@@ -65,7 +65,7 @@ class Sends(C.Box):
         """The human types at DECIDE, which passes on the draft card and any quiz card they saw."""
         quiz = re.findall(r"^Card receipt: (\S+)$", screen, re.M)
         return self.fleet("decisions", "queue", "input", *(["--card", quiz[-1]] if quiz else []),
-                          "--send-card", str(card["number"]), card["id"], card["version"], "--", words, code=code)
+                          "--send-card", str(card.get("label", card["number"])), card["id"], card["version"], "--", words, code=code)
 
     def approve(self, routed, code=0):
         route = json.loads(routed)
@@ -87,7 +87,7 @@ class Sends(C.Box):
         return json.loads(self.fleet("outbox", "show", mid, "--json", name="", role=""))["state"]
 
     def words(self, card):
-        return "send %d" % card["number"]
+        return "send %s" % card.get("label", card["number"])  # #950: a new version of a card shows 1b, not 1
 
 
 class ReplaySends(Sends):

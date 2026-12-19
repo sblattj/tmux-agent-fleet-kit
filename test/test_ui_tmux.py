@@ -4,6 +4,7 @@ Never starts a live tmux: the layout is checked through --dry-run and a stub `tm
 and the panels through their renderers over synthetic fixtures and a stub fleet binary.
 Run: python3 -m unittest test/test_ui_tmux.py
 """
+# own-tmux: tmux is a stub on PATH that records its argv; no server is started or killed.
 import json
 import os
 import shlex

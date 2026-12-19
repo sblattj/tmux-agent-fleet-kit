@@ -110,7 +110,7 @@ class Jobs(jobs.AdoptBackgroundJob):
 
     def approve_from(self, job, card, mid="d1", **env):
         return self.in_job([FLEET, "outbox", "approve", mid, "--version", card["version"], "--words",
-                            "send %d" % card["number"]], job=job, **env)
+                            "send %s" % card.get("label", card["number"])], job=job, **env)  # #950: 1b, not 1
 
 
 class DeadDesk(Jobs):
@@ -300,7 +300,8 @@ class Approvals(Jobs):
         fresh = self.card_from(new)
         self.assertGreater(fresh["number"], max(card["number"], shown["number"]))
         self.assertNotEqual(fresh["version"], card["version"])
-        rc, out = self.approve_from(new, dict(fresh, number=card["number"]))  # the old number on the new card
+        old = dict(fresh, number=card["number"], label=card.get("label", str(card["number"])))
+        rc, out = self.approve_from(new, old)  # the old number on the new card
         self.assertNotEqual(rc, 0, out)
         rc, out = self.approve_from(new, fresh)
         self.assertEqual(rc, 0, out)

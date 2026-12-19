@@ -119,6 +119,9 @@ ALLOW = [
     {"file": "test_ui_app.py", "rule": "tmux-default", "needle": '["tmux"] + list(argv), env=self.env',
      "reason": "self.env puts test/stubs/tmux-ui first on PATH (ui_harness.UiCase), so this runs the stub tmux "
                "that answers from a fixture, never a server"},
+    {"file": "test_ui_tmux.py", "rule": "tmux-default", "needle": 'return subprocess.run([FLEET, "ui", "tmux"] + list(args)',
+     "reason": "self.env puts the test's own STUB_TMUX first on PATH, which only records its argv to TMUX_LOG and "
+               "exits; every test asserts the calls landed in that log, so no server is reached (#959)"},
     {"file": "test_show.sh", "rule": "tmux-default", "needle": "tmux set-option allow-passthrough on",
      "reason": "text, not a call: a line of the fake chafa the test writes (run only under the test's pane shim, "
                "which drops it) and the log lines and dry-run output it greps for"},
