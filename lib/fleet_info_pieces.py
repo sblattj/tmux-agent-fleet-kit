@@ -117,12 +117,13 @@ def enabled(settings=None):
 
 
 def lane_order(settings=None):
-    """Issue #898: which lanes lead view 1, roles.toml info_lane_order: waiting-first (the default) or working-first."""
+    """Issue #898: which lanes lead view 1, roles.toml info_lane_order: working-first (the default since #932) or
+    waiting-first."""
     try:
         import fleet_roles
         return fleet_roles.resolve("info_lane_order", settings=settings)[0]
     except Exception:  # an unreadable roles.toml keeps the default; fleet roles check names the line
-        return "waiting-first"
+        return "working-first"
 
 
 def frame_on(piece, on=None):
