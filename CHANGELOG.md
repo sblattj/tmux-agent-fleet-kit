@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.38 (2026-12-19)
+
 ### Added
 
 - Claude lanes and desks start without the Artifact tool, with one switch to bring it back (fixes #976). It costs about 8k tokens at the start of every session (first request on Claude Code 2.1.353, sonnet, no user settings: a worker 27,478 to 19,223, a ROUTE desk 37,350 to 29,033), and only cost mode left it out (#147). New roles.toml key `artifact_tool` (`off` by default) and `fleet artifact-tool on|off|status`, which writes only that line. One worker keeps the tool with `"keepTools": ["Artifact"]` or `--keep-tools Artifact` (`all` does not cover it), any lane or desk with `--env CLAUDE_CODE_DISABLE_ARTIFACT=0`; both last across a reopen and win over cost mode. `status` and `on` name any Claude settings file that turns the tool off on its own, since the kit can't override that. `fleet move` back to Claude now also restores a lane's `keepTools` given as a flag. Running sessions keep what they started with.
