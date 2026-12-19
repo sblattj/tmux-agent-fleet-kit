@@ -92,7 +92,13 @@ eq "desks up starting the server: no FLEET_DESK_LAYOUT_WHY in the server env" ""
 
 # a reapply that fails only warns: desks up (and fleet restore after it) goes on
 new_server || { echo "FAIL could not start a new tmux server"; exit 1; }
-rm -f "$FLEET_STATE/desk-layout.lock"; mkdir "$FLEET_STATE/desk-layout.lock"  # enable can't open its lock: it fails
+# enable can't open its lock: it fails. #933: the old server's watcher opens the lock (mode a) until its next poll
+# sees the server gone, so it can make it a file again between rm and mkdir: retry, bounded, until it is a directory
+i=0
+until [ -d "$FLEET_STATE/desk-layout.lock" ] && [ ! -L "$FLEET_STATE/desk-layout.lock" ]; do
+  [ "$i" -lt 100 ] || { echo "FAIL failing reapply: could not make desk-layout.lock a directory"; exit 1; }
+  rm -f "$FLEET_STATE/desk-layout.lock"; mkdir "$FLEET_STATE/desk-layout.lock" 2>/dev/null || sleep 0.1; i=$((i + 1))
+done
 out=$("$FLEET" desks up --no-proof --dir "$W" --only ROUTE,DECIDE,AUTH,INBOX,OUTBOX 2>&1); rc=$?
 rmdir "$FLEET_STATE/desk-layout.lock"
 eq "failing reapply: desks up exits 0" 0 "$rc"
