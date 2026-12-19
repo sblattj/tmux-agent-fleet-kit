@@ -134,6 +134,7 @@ test_decisions.py	106.4
 test_decisions_intake_owner.py	11.5
 test_decisions_claims.py	0.3
 test_decisions_letters.py	3.3
+test_decisions_recent.py	9.0
 test_decisions_store.py	27.9
 test_desk_restart_message_hold.sh	28.0
 test_desk_session_names.sh	15.8

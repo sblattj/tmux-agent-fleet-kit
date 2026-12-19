@@ -48,7 +48,8 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
                                                                   3 closed as overtaken (nobody answered)
   fleet decisions find "<text>"                                   past answered calls matching the text
   fleet decisions recent [--json] [--limit N] [--width N]         answered calls, newest answer first (default 20): id,
-                                                                  date, pick (the option letter, else own/refuse...),
+                                                                  date, pick (the option letter, else the log's kind:
+                                                                  own, refuse, ...),
                                                                   the question on one line clipped to the width (#953)
   fleet decisions learn [<id>]                                    learn this: one LEARN row with the human's words
   fleet decisions intake ["<WATCH lines>"|-]                      DECIDE: FYI lines to ROUTE alone; TASK-CANDIDATE

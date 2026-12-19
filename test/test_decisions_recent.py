@@ -13,6 +13,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_decisions import Base, Q1, Q2  # noqa: E402
 
 
+def snapshot(root):
+    out = {}
+    for d, _, names in os.walk(root):
+        for n in names:
+            with open(os.path.join(d, n), "rb") as f:
+                out[os.path.relpath(os.path.join(d, n), root)] = f.read()
+    return out
+
+
 class TestRecent(Base):
     def set_answer_time(self, cid, at):
         """Move one call's answer time in both the log and the store, so the order does not hang on the clock."""
@@ -88,6 +97,24 @@ class TestRecent(Base):
         p = self.fleet("recent")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout.strip(), "no answered decisions")
+
+    def test_a_refusal_shows_its_kind(self):
+        p = self.fleet("pick", "Q2", "--refuse", "not this week")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        rows = self.recent_json()
+        self.assertEqual([r["id"] for r in rows], ["Q2"])
+        self.assertNotIn(rows[0]["pick"], ("a", "b"), "a refusal is never shown as an option letter")
+        self.assertEqual(rows[0]["pick"], rows[0]["kind"])
+        self.assertEqual(self.log_lines()[-1].get("kind"), "refuse")
+        self.assertEqual(rows[0]["kind"], "refuse", "the kind the log records")
+        self.assertEqual(rows[0]["answer"], "not this week")
+
+    def test_reading_changes_nothing(self):
+        self.answer_both()
+        before = snapshot(self.state)
+        for args in (["--json"], [], ["--limit", "1", "--width", "50"]):
+            self.assertEqual(self.fleet("recent", *args).returncode, 0, args)
+        self.assertEqual(snapshot(self.state), before, "recent is read-only")
 
     def test_help_and_bad_flags(self):
         p = self.fleet("recent", "-h")
