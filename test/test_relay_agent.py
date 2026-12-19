@@ -1575,6 +1575,18 @@ class TestRelayFleetType(RelayAgentBase):
         self.assertIn("STEP peers      done", p.stdout, p.stdout + p.stderr)
         self.assertEqual(self._cfg()["peers"]["b"]["type"], "personal")
 
+    def test_join_peer_rerun_keeps_the_calendar_only_switch(self):  # #993
+        for setting in ({"auto_forward_only": "calendar"}, {"auto_forward": True}, {"auto_forward": False}):
+            with self.subTest(setting):
+                doc = self._cfg()
+                doc["peers"]["b"] = dict({"pub": self.b.pub, "allow": ["ROUTE"]}, **setting)
+                with open(self._path(), "w") as f:
+                    json.dump(doc, f)
+                p = self.a.fleet("relay", "join", "--name", "a", "--endpoint", self.relay.url, "--no-tools",
+                                 "--peer", "b=%s:ROUTE" % self.b.pub, check=False)
+                self.assertIn("STEP peers      done", p.stdout, p.stdout + p.stderr)
+                self.assertEqual(self._cfg()["peers"]["b"], dict({"pub": self.b.pub, "allow": ["ROUTE"]}, **setting))
+
     def test_refuses_bad_values_and_leaves_the_file(self):
         self.relay.stop()
         before = self._raw()

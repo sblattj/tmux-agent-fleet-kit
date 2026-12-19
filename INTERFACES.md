@@ -1940,8 +1940,11 @@ back but the relay's own acks. Ingest (primary INBOX) and the conflict check bui
   #577; the detail holds `takes no automatic forwarding`) holds the forward: `held: {until, tries, reason}` in the
   state, runs before `until` send nothing and print `calendar forward: held until <until>: <reason>` (exit 0), the wait
   is 600 s doubling per refusal up to 3600 s, and a delivered transfer drops `held`. `status` prints the same line.
+  Any refusal by the primary (`meta.refused`, set by `on_file_ack`) is kept as `refused: <detail>` until a transfer is
+  delivered, and `status` prints `calendar forward: REFUSED by primary P: <detail>` (#993), from the moment the ack is
+  in: it reads the transfers in flight itself and writes nothing.
   State: `$FLEET_STATE/calendar/forward-state.json` (0600; per uid a content hash, source and start and end;
-  transfers in flight; the last run's counts; `held`), inside `calendar/`, which the relay never sends.
+  transfers in flight; the last run's counts; `held`; `refused`), inside `calendar/`, which the relay never sends.
 - **Wire.** `send_file("INBOX", "INBOX@<primary>", [cal-events.jsonl])` from a 0600 spool in
   `$FLEET_STATE/cal-forward-out/` (removed once the relay has its copy), then one relay message from INBOX to
   `INBOX@<primary>`: `CAL-EVENT <xfer> cal-events.jsonl from <fleet>: N records (U upsert, C cancel)`. The notice and
@@ -4186,8 +4189,8 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   transfers; default true, a non-bool is a config error). `fleet relay peer FLEET --files off|on` sets it (#362): an
   atomic write of that one key, every other key kept, no key, token or relay call; an unknown peer or bad fleet name
   is refused with exit 1 and the file untouched; with no `--files` it prints `peer FLEET: files=on|off allow=...`.
-  `join --peer` on a rerun keeps an existing peer's `files`, `type` and `auto_forward` and replaces its `pub`; it
-  replaces `allow` only when the spec has a lane list (`FLEET=PUB:LANE,LANE`), else keeps it (#519).
+  `join --peer` on a rerun keeps an existing peer's `files`, `type`, `auto_forward` and `auto_forward_only` and
+  replaces its `pub`; it replaces `allow` only when the spec has a lane list (`FLEET=PUB:LANE,LANE`), else keeps it (#519).
   Allow list (#519): `fleet relay peer FLEET --allow LANE[,LANE]` appends the names not already in `peers.FLEET.allow`
   (order kept, repeats dropped), `--disallow LANE[,LANE]` removes them (each must be on it; an empty result is kept as
   `[]`, reach nothing, plus a `NOTE` line), `--allow-default` deletes the key (the live default list). The three are
@@ -4215,17 +4218,35 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   `self.type` is `personal` delivers each message and `RELAY-FILE` notice from a company or unset peer with
   `[company fleet] ` in front of the text (`inbound_tag`); RELAY-ACK and RELAY-FILE-ACK lines, INBOX-INTAKE and
   LIVE-INTAKE are not tagged. No sender prints a warning for any pairing (Q1101 a dropped the old `WARN`).
-  Automatic forwarding gate (Q1101 a): optional per peer `"auto_forward"` (true or false, default false; anything
-  else is a config error), set by `fleet relay peer FLEET --auto-forward on|off`, which prints
-  `peer FLEET: files=on|off allow=... type=LABEL auto_forward=on|off` and, while the gate refuses that peer, a
+  Automatic forwarding gate (Q1101 a): optional per peer `"auto_forward"` (true or false, default false), set by
+  `fleet relay peer FLEET --auto-forward on|off|calendar`, which prints
+  `peer FLEET: files=on|off allow=... type=LABEL auto_forward=on|off|calendar` and, while the gate refuses that peer, a
   `NOTE <refusal>` line. When `self.type` is `personal`, the peer's type is company or unset and its `auto_forward` is
   not true, `auto_forward_refusal(cfg, FLEET)` returns `personal fleet NAME takes no automatic forwarding from
-  company fleet FLEET; its human can turn it on with: fleet relay peer FLEET --auto-forward on`, and the receiver
+  company fleet FLEET; its human can turn it on with: fleet relay peer FLEET --auto-forward on, or only its
+  calendar with: --auto-forward calendar`, and the receiver
   refuses, with that detail in the ack: a file manifest to LIVE-INTAKE or `INBOX-INTAKE:1`, or naming a file whose
   last path part is `cal-events.jsonl`, on any lane (`fleet_relay_file._auto_forward`); a chunk labeled `live`; and a
   message whose text starts with `CAL-EVENT `. `live_permitted(cfg, FLEET)` is false for such a peer, so the
   live-intake capability it advertises says not permitted. Every other pairing and every other message passes as
-  before. A running agent takes `self.type` and every peer key on its next pump (`Agent.reload_config`); other
+  before.
+  Calendar only (#993): `--auto-forward calendar` writes `"auto_forward_only": "calendar"` and removes `auto_forward`;
+  `on` and `off` remove `auto_forward_only`. An `auto_forward` key wins over it. Any other value of either key reads as
+  off (`auto_forward_unknown` names the key; `check` and `peer` print a `NOTE`), not a config error: a running agent
+  that can't load relay.json keeps its last good copy, which may say on. The setting has its own key because a kit
+  before v1.0.39 fails to load `"auto_forward": "calendar"` but ignores an unknown key, and so refuses everything.
+  `calendar_only(cfg, FLEET)` is true where the gate applies and this is set. `auto_forward_refusal` still refuses there
+  (`... takes no automatic forwarding from company fleet FLEET but its calendar; its human can turn the rest on with:
+  fleet relay peer FLEET --auto-forward on`), and two things get past it and past the allow list (`files: false` still
+  refuses): (1) a manifest to `INBOX` with exactly one file named exactly `cal-events.jsonl`, at most 5000 * 8192 bytes.
+  `_complete` reads it in staging, before any lane, index row or notice: 1 to 5000 lines of at most 8192 bytes, UTF-8
+  JSON with no repeated key, each passing `fleet_calendar_ingest.validate(rec, FLEET)`. A failure refuses the transfer
+  with `personal fleet NAME takes no automatic forwarding from company fleet FLEET but calendar records: line N: <why>`
+  (no value from the record). The manifest's meta holds `calendar_only: true`, so a change of setting midway doesn't
+  skip the check. (2) a message to `INBOX` that is exactly `CAL-EVENT <xfer> cal-events.jsonl from FLEET: N records (U
+  upsert, C cancel)`, FLEET the authenticated sender, N = U + C, 1 to 5000, unless that transfer was refused here. With
+  `on` the file's content is not checked by the relay, as before.
+  A running agent takes `self.type` and every peer key on its next pump (`Agent.reload_config`); other
   `self` keys and `relay` still need a restart.
   `LIVE-INTAKE` and `INBOX-INTAKE` are reserved lane names (#447, #495): `deliver()` and `peer_send` refuse them (ValueError), and a
   plain message to one is `refused`. Put them in a peer's `allow` only to take routed calls or routed mail and chat from it.

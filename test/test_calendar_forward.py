@@ -478,6 +478,55 @@ class HoldTest(Base):
         self.assertNotIn("held", r.stdout)
         self.assertNotIn("held", self.state())
 
+    def bravo_peer(self, **keys):
+        """Set (or, with None, drop) keys of alpha's entry in the primary's relay.json."""
+        path = os.path.join(self.b.state, "relay.json")
+        with open(path) as f:
+            doc = json.load(f)
+        entry = dict(doc["peers"]["alpha"], **keys)
+        doc["peers"]["alpha"] = {k: v for k, v in entry.items() if v is not None}
+        with open(path, "w") as f:
+            json.dump(doc, f)
+
+    def test_status_says_the_primary_refuses_and_stops_once_it_takes_the_calendar(self):
+        """#993: the real sender against a primary that turns on the calendar forward alone, INBOX off its allow list."""
+        self.bravo_peer(allow=["ROUTE"])
+        self.forward()
+        self.assertEqual(self.settle()["state"], "failed")
+        before = self.state()
+        out = self.forward("status").stdout  # at once: no second run needed, and status writes nothing
+        self.assertIn("calendar forward: REFUSED by primary bravo: personal fleet bravo " + self.GATE, out)
+        self.assertIn("fleet relay peer alpha --auto-forward on, or only its calendar with: --auto-forward calendar", out)
+        self.assertEqual(self.state(), before)
+        self.now += 300
+        self.assertIn("held until", self.forward().stdout)
+        out = self.forward("status").stdout
+        self.assertIn("calendar forward: REFUSED by primary bravo: ", out)
+        self.assertIn("held until", out)
+        self.bravo_peer(auto_forward_only="calendar")
+        self.now += 7200
+        self.assertIn("6 record(s)", self.forward().stdout)
+        self.assertEqual(self.settle()["state"], "delivered")
+        texts = [m["text"] for m in self.b.inbox("INBOX")]
+        self.assertEqual(len([t for t in texts if t.startswith("[company fleet] CAL-EVENT ")]), 1, texts)
+        self.assertNotIn("REFUSED", self.forward("status").stdout)
+        self.now += 300
+        self.forward()
+        self.assertNotIn("REFUSED", self.forward("status").stdout)
+        self.assertEqual([k for k in self.state() if k in ("held", "refused")], [])
+
+    def test_status_names_a_refusal_that_does_not_hold(self):
+        self.auto_forward(True)
+        self.bravo_peer(allow=["ROUTE"])  # `on` leaves the allow list in charge
+        self.forward()
+        self.assertEqual(self.settle()["state"], "failed")
+        for _ in range(2):
+            out = self.forward("status").stdout
+            self.assertIn("REFUSED by primary bravo: INBOX is not on fleet bravo's allowlist", out)
+            self.assertNotIn("held until", out)
+            self.now += 300
+            self.forward()  # settles the refusal, tries again
+
     def test_another_failure_does_not_hold(self):
         self.auto_forward(True)
         self.forward()
