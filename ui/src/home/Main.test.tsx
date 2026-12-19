@@ -41,3 +41,26 @@ test("an older hub: no tools, and DECIDE's plain chat in the centre", async () =
   await waitFor(() => expect(container.querySelector('.home-centre [data-lane="DECIDE"] .chat')).not.toBeNull());
   expect(screen.queryByText(/Call tools/)).toBeNull();
 });
+
+test("half-typed text stays in its own box: DECIDE's never shows in a lane, a lane's never in DECIDE's", async () => {
+  const sent: [string, string][] = [];
+  const mock = createMockApi();
+  const api: Api = { ...mock, input: async (lane, text, enter) => (sent.push([lane, text]), mock.input(lane, text, enter)) };
+  render(<App api={api} />);
+  const box = async (name: string) => (await screen.findByRole("textbox", { name })) as HTMLTextAreaElement;
+  const type = (el: HTMLTextAreaElement, value: string) => fireEvent.change(el, { target: { value } });
+  type(await box("Message DECIDE"), "for DECIDE only");
+
+  key("2");
+  fireEvent.click(await screen.findByRole("tab", { name: /demo-api/ }));
+  const lane = await box("message to demo-api");
+  expect(lane.value).toBe("");
+  type(lane, "for demo-api only");
+  expect(screen.queryByRole("textbox", { name: "Message DECIDE" })).toBeNull();
+
+  key("1");
+  const decide = await box("Message DECIDE");
+  expect(decide.value).toBe("for DECIDE only");
+  fireEvent.keyDown(decide, { key: "Enter" });
+  await waitFor(() => expect(sent).toEqual([["DECIDE", "for DECIDE only"]]));
+});
