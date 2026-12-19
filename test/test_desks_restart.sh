@@ -12,6 +12,8 @@ export FLEET_TMUX_SOCKET=drtest-$$
 export FLEET_TMUX_SESSION=drs
 export FLEET_STATE=$T/state
 export FLEET_CLAUDE_HOME=$T/claude
+export FLEET_CONFIG_DIR=$T/config  # no roles.toml: the box's own desk layout or artifact_tool would change what this checks
+unset FLEET_ROLES_FILE
 export FLEET_SIDE_WATCH_SPAWN=0
 export FLEET_CDP_URL=http://127.0.0.1:1
 export CDP_ARTIFACT_DIR=$T/cdp

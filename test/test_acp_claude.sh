@@ -19,6 +19,8 @@ export FLEET_CLAUDE_BIN=$HERE/stubs/claude
 export FLEET_DIR=$T
 export FLEET_NO_DESKS=1
 export FLEET_CLAUDE_HOME=$T/claude-home
+export FLEET_CONFIG_DIR=$T/config  # no roles.toml: the box's own artifact_tool would change the meta checked here
+unset FLEET_ROLES_FILE
 export FLEET_STOP_WAIT=1
 export FLEET_ACP_STOP_WAIT=2
 export FLEET_ACP_START_T=30
