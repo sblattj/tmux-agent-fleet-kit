@@ -3,7 +3,7 @@
         font: var(--text-sm)/1.45 var(--font-ui); }
 .home-left, .home-right { box-sizing: border-box; display: flex; flex-direction: column; padding: 20px 18px; min-width: 0;
                           max-height: 100%; overflow-y: auto; }
-.home-left { flex: 1 1 280px; max-width: 300px; gap: 28px; border-right: 1px solid var(--border-column); }
+.home-left { flex: 1 1 300px; max-width: 300px; gap: 28px; border-right: 1px solid var(--border-column); }
 .home-right { flex: 1 1 300px; max-width: 340px; gap: 26px; border-left: 1px solid var(--border-column); }
 .home-centre { flex: 999 1 560px; display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
 
