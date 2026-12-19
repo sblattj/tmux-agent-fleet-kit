@@ -7,7 +7,8 @@
     ]
   },
   "env": {
-    "SLASH_COMMAND_TOOL_CHAR_BUDGET": "3000"
+    "SLASH_COMMAND_TOOL_CHAR_BUDGET": "3000",
+    "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"
   },
   "hooks": {
     "PreToolUse": [

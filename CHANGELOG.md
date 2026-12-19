@@ -7,6 +7,7 @@
 - DECIDE loads a shorter skills listing: `roles/decide.claude.json` sets `SLASH_COMMAND_TOOL_CHAR_BUDGET=3000` in its env, which the launcher merges into the desk's settings file (refs #930). In a headless A/B on a throwaway desk the first request after a compaction fell from a median of 56,216 tokens to 48,643; the desk skill still loaded in every run.
 - DECIDE's compaction keeps what the desk needs: a `PreCompact` hook prints `roles/decide.precompact.txt`, which tells the summary to keep open call ids with askers, joins, answers and relay delivery, pending outbox and relay items and the queue receipt, and to drop tables, tool output and skill text (refs #931). In the same A/B a joined call stayed joined after compaction in 4 of 5 runs (0 of 5 before), and compaction took 15 s instead of 27 s.
 - DECIDE runs without the Agent tool: `roles/decide.claude.json` denies `Agent` (and `Task`, its `claude -p` name), and step 2 of the refuting-claims-before-opening-a-call skill now says what to do without one: check each claim yourself, read-only (refs #934). In the A/B the desk never started a helper agent, and the denied tool saved a median of about 3.1k tokens per request.
+- DECIDE runs with the advisor tool off: `roles/decide.claude.json` adds `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1` to its env; the output style is left alone (refs #937). In the A/B each request was about 1.2k to 1.4k tokens smaller and every desk rubric item held; the headless runs never called the advisor, so what it adds on a live desk is not measured.
 
 ## v1.0.35 (2026-12-18)
 
