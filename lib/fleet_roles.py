@@ -14,7 +14,8 @@
                                         lib/fleet_compact_codex.py)
   fleet roles get cache ROLE [--cli C] [--goal FILE]
                                         the prompt-cache TTL a Claude lane of ROLE runs with (issue #850): the goal's
-                                        cacheTtl, else [cache] ROLE, else desks or worker, else auto (nothing exported;
+                                        cacheTtl, else [cache] ROLE, else desks or worker, else the kit's 1h for
+                                        route, decide, inbox and a worker whose goal waits (#920), else auto (nothing exported;
                                         with CLAUDE_CODE_USE_BEDROCK set auto picks 1h for a desk, 5m for a worker,
                                         source "auto", --why says why; --ttl V starts from a --cache-ttl value)
   fleet roles claude-window             the CLAUDE_CODE_AUTO_COMPACT_WINDOW a Claude launch exports (issue #603): the
@@ -208,9 +209,16 @@ EFFORT_CLIS = ("claude", "codex", "kiro", "agy")
 # which is Claude's own Bedrock default, so the launcher exports nothing for it (a user's promptCacheTtl still applies).
 # desks and worker are the defaults, a desk's own key beats desks; a lane's --cache-ttl or its goal
 # file's cacheTtl beats the file. Only Claude has the knob; other CLIs get a note and nothing exported.
+# Issue #920 (Q1349): with no [cache] key the kit default is an explicit 1h for ROUTE, DECIDE and INBOX (KIT_CACHE_ROLE)
+# and for a worker whose goal waits (goal_waits: an open call or hold, or a PR loop), on the subscription and on Bedrock
+# alike, since auto silently drops to 5m past the plan's usage limit and on a cloud provider. Measured on a 24h fleet
+# sample (155 sessions, 13,594 requests): a 5m cache would have cost about a third more on the input side, and 1h won
+# for INBOX, DECIDE and ROUTE; AUTH was a wash and OUTBOX the one desk cheaper on 5m, so they stay auto.
 CACHE_TTLS = ("5m", "1h", "auto")
 CACHE_KEYS = ("desks", "worker", "auth", "route", "decide", "outbox", "inbox")
 KIT_CACHE = "auto"
+KIT_CACHE_ROLE = {"route": "1h", "decide": "1h", "inbox": "1h"}
+KIT_CACHE_WAIT = "1h"
 CACHE_SECS = {"5m": 300, "1h": 3600}
 CACHE_CLIS = ("claude",)
 CLAUDE_CACHE_ENV = "CLAUDE_CODE_PROMPT_CACHE_TTL"
@@ -1084,6 +1092,42 @@ def goal_cache_ttl(goal):
     return v if v in CACHE_TTLS else None
 
 
+def goal_waits(goal):
+    """Issue #920: (True, why) when the goal JSON says its lane waits: an openCalls item with status open (a DECIDE
+    call, an AUTH ask or a ROUTE hold) or a prLoop / prLanes marker (a PR loop that waits on reviews). Such a lane
+    sits idle until an answer reopens it, so a 1h cache is still warm for the reopen; else (False, "")."""
+    if not goal:
+        return False, ""
+    try:
+        with open(goal) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return False, ""
+    if not isinstance(d, dict):
+        return False, ""
+    if d.get("prLoop") or d.get("prLanes"):
+        return True, "kit: the goal is a PR loop's, which waits on reviews, so a 1h cache (issue #920)"
+    calls = d.get("openCalls")
+    ids = [str(c.get("id")) for c in calls if isinstance(c, dict) and c.get("status") == "open"] \
+        if isinstance(calls, list) else []
+    if ids:
+        return True, "kit: the goal waits on %s, so a 1h cache outlives the wait (issue #920)" % " ".join(ids)
+    return False, ""
+
+
+def kit_cache(role, goal=None):
+    """Issue #920 (Q1349): (value, why) the kit default for ROLE with no [cache] key: 1h for ROUTE, DECIDE and INBOX
+    and for a worker whose goal waits (goal_waits), else auto."""
+    if role in KIT_CACHE_ROLE:
+        return KIT_CACHE_ROLE[role], ("kit: %s idles between wakes, and auto drops to 5m past the plan's usage limit and "
+                                      "on a cloud provider (issue #920)" % role.upper())
+    if role.upper() not in DESKS:
+        w, why = goal_waits(goal)
+        if w:
+            return KIT_CACHE_WAIT, why
+    return KIT_CACHE, ""
+
+
 def _truthy_env(env, k):
     return (env.get(k) or "").strip().lower() not in ("", "0", "false", "no", "off")
 
@@ -1193,7 +1237,9 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, f
         if key in t:
             v, why = t[key], "[cache] %s" % key
         else:
-            v, why = KIT_CACHE, ""
+            v, why = kit_cache(role, goal)
+            if cli is not None and cli not in CACHE_CLIS:  # issue #920: the kit's 1h is Claude-only, no note
+                v, why = KIT_CACHE, ""
         if cli is not None and cli not in CACHE_CLIS and v != "auto":
             return v, "unsupported", "%s has no prompt-cache TTL setting; nothing is exported" % cli
         return cache_auto(v, ("file" if key in t else "kit"), why, role, cli)

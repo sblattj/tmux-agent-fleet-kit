@@ -2674,7 +2674,10 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
 - Python: `fleet_roles.resolve(setting, role=None, cli="claude") -> (value, "file"|"kit")`,
   `idle_park_secs(role) -> int|None`, `duration_secs("30m") -> 1800`, `load()`, `show()`, `check()`, `PARKABLE`.
 - Prompt-cache TTL (issue #850): `fleet roles get cache ROLE [--cli C] [--goal FILE] --source` resolves the goal
-  JSON's `cacheTtl` (source `goal`), then `[cache] ROLE`, then `desks` (a desk role) or `worker`, then `auto` (`kit`);
+  JSON's `cacheTtl` (source `goal`), then `[cache] ROLE`, then `desks` (a desk role) or `worker`, then the kit default
+  (`kit`): `1h` for `route`, `decide` and `inbox` and for a worker whose `--goal` waits (`goal_waits`: an `openCalls`
+  item with status `open`, or a `prLoop` / `prLanes` marker; issue #920, `kit_cache`), else `auto`; with `--cli` other
+  than claude the kit default is `auto`, and the launcher drops a `kit` value for another CLI with no note;
   a non-Claude CLI with a non-auto value reads source `unsupported`. Q849: with `CLAUDE_CODE_USE_BEDROCK` set (the
   caller's env; the launcher adds a `--env CLAUDE_CODE_USE_BEDROCK=`, `FORCE_PROMPT_CACHING_5M=` or
   `ENABLE_PROMPT_CACHING_1H=` line) an `auto` from any source on a Claude lane resolves to `1h` for a desk role and

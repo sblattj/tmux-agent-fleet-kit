@@ -86,7 +86,8 @@ class TestParse(Base):
 
     def test_default_is_auto(self):
         self.assertEqual(self.get("worker"), ("auto", "kit"))
-        self.assertEqual(self.get("inbox"), ("auto", "kit"))
+        self.assertEqual(self.get("auth"), ("auto", "kit"))
+        self.assertEqual(self.get("inbox"), ("1h", "kit"))  # issue #920: the kit's explicit 1h (TestExplicit1h)
 
     def test_desks_worker_and_role_override(self):
         self.write_roles('[cache]\ndesks = "1h"\nworker = "5m"\ninbox = "5m"\n')
@@ -321,8 +322,10 @@ class TestBedrockAuto(Base):
         return tuple(r.stdout.rstrip("\n").split("\t"))
 
     def test_get_names_the_pick(self):
-        for desk in ("auth", "route", "decide", "outbox", "inbox"):
+        for desk in ("auth", "outbox"):
             self.assertEqual(self.get(desk, **self.BR), ("1h", "auto"), desk)
+        for desk in ("route", "decide", "inbox"):  # issue #920: the kit's own 1h comes first, not auto's pick
+            self.assertEqual(self.get(desk, **self.BR), ("1h", "kit"), desk)
         self.assertEqual(self.get("worker", **self.BR), ("5m", "auto"))
         v, src, why = self.get3("auth", **self.BR)  # --source alone says why for an auto pick
         self.assertIn("CLAUDE_CODE_USE_BEDROCK", why)
@@ -338,7 +341,7 @@ class TestBedrockAuto(Base):
         self.assertEqual(self.get("auth", CLAUDE_CODE_USE_BEDROCK="0"), ("auto", "kit"))
         self.write_roles('[cache]\nauth = "5m"\n')
         self.assertEqual(self.get("auth", **self.BR), ("5m", "file"))  # an explicit value is never auto's pick
-        v, src = self.get("route", FORCE_PROMPT_CACHING_5M="1", **self.BR)
+        v, src = self.get("outbox", FORCE_PROMPT_CACHING_5M="1", **self.BR)
         self.assertEqual((v, src), ("5m", "auto"))  # Claude's FORCE_PROMPT_CACHING_5M beats every TTL
 
     def test_show_says_the_pick_and_why(self):
@@ -405,6 +408,92 @@ class TestBedrockAuto(Base):
         self.assertEqual(fleet_roles.cache_secs("auto", self.BR, role="auth")[0], 3600)
         self.assertEqual(fleet_roles.cache_secs("auto", self.BR, role="worker")[0], 300)
         self.assertEqual(fleet_roles.cache_secs("auto", dict(self.BR, ANTHROPIC_API_KEY="k"), role="auth")[0], 3600)
+
+
+class TestExplicit1h(Base):
+    """Issue #920 (Q1349): ROUTE, DECIDE and INBOX, and a worker whose goal waits (an open call or hold, or a PR loop),
+    get an explicit 1h prompt cache from the kit default, on the subscription and on Bedrock alike. auto silently drops
+    to 5m past the plan's usage limit and on a cloud provider, and these lanes sit idle between wakes for longer."""
+    BR = {"CLAUDE_CODE_USE_BEDROCK": "1"}
+
+    def get(self, role, *more, **extra):
+        r = self.roles("get", "cache", role, "--source", *more, **extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return tuple(r.stdout.rstrip("\n").split("\t"))[:2]
+
+    def goal(self, name, **fields):
+        g = os.path.join(self.td, name + ".goal.json")
+        subprocess.run([os.path.join(ROOT, "bin", "fleet-goal"), "new", g, "--goal", "explicit cache goal " + name,
+                        "--report-to", "ROUTE"], env=self.env(), capture_output=True, text=True, timeout=60, check=True)
+        with open(g) as f:
+            d = json.load(f)
+        d.update(fields)
+        with open(g, "w") as f:
+            json.dump(d, f)
+        cond = os.path.join(self.td, name + ".cond.txt")
+        with open(cond, "w") as f:
+            f.write(subprocess.run([os.path.join(ROOT, "bin", "fleet-goal"), "condition", g], env=self.env(),
+                                   capture_output=True, text=True, timeout=60, check=True).stdout)
+        return g, cond
+
+    OPEN = [{"id": "Q7", "question": "which one?", "status": "open", "blocks": ["P1"]}]
+
+    def test_kit_default_per_role(self):
+        for role in ("route", "decide", "inbox"):
+            self.assertEqual(self.get(role), ("1h", "kit"), role)
+            self.assertEqual(self.get(role, **self.BR), ("1h", "kit"), role)
+        for role in ("auth", "outbox", "worker"):
+            self.assertEqual(self.get(role), ("auto", "kit"), role)  # controls: auto as before
+
+    def test_file_beats_the_kit_default(self):
+        self.write_roles('[cache]\ndesks = "5m"\n')
+        self.assertEqual(self.get("route"), ("5m", "file"))
+        self.write_roles('[cache]\ndecide = "auto"\n')
+        self.assertEqual(self.get("decide"), ("auto", "file"))
+        self.assertEqual(self.get("route"), ("1h", "kit"))
+
+    def test_desk_launch_exports_1h_on_the_subscription(self):
+        for role, name in (("route", "CTXROUTE"), ("decide", "CTXDECIDE"), ("inbox", "CTXINBOX")):
+            rc, out, senv = self.dry("--role", role, name, "desk", "hi")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual((self.exported(out), senv.get(VAR)), ("1h", "1h"), role)
+        rc, out, senv = self.dry("--role", "outbox", "CTXOUTBOX", "desk", "hi")  # control: still auto
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(VAR, senv)
+
+    def test_desk_launch_exports_1h_on_bedrock(self):
+        rc, out, senv = self.dry("--role", "decide", "CTXDECIDE", "desk", "hi", **self.BR)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((self.exported(out), senv.get(VAR)), ("1h", "1h"))
+
+    def test_waiting_worker_gets_1h(self):
+        g, cond = self.goal("ctxwait", openCalls=self.OPEN)
+        self.assertEqual(self.get("worker", "--goal", g), ("1h", "kit"))
+        rc, out, senv = self.dry("CTXWAIT", "goal", cond)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((self.exported(out), senv.get(VAR)), ("1h", "1h"))
+        rc, out, senv = self.dry("CTXWAIT", "goal", cond, **self.BR)
+        self.assertEqual((self.exported(out), senv.get(VAR)), ("1h", "1h"))
+        g, cond = self.goal("ctxloop", prLoop={"key": "o/r#1", "as": "author", "lane": "CTXLOOP"})
+        self.assertEqual(self.get("worker", "--goal", g), ("1h", "kit"))
+
+    def test_worker_that_does_not_wait_keeps_auto(self):
+        g, cond = self.goal("ctxdone", openCalls=[dict(self.OPEN[0], status="answered")])
+        self.assertEqual(self.get("worker", "--goal", g), ("auto", "kit"))
+        rc, out, senv = self.dry("CTXDONE", "goal", cond)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(VAR, senv)
+        rc, out, senv = self.dry("CTXDONE", "goal", cond, **self.BR)  # Bedrock: Claude's own 5m, nothing exported
+        self.assertNotIn(VAR, senv)
+        self.write_roles('[cache]\nworker = "5m"\n')  # the file beats the kit's waiting-lane default
+        g, cond = self.goal("ctxwait5", openCalls=self.OPEN)
+        self.assertEqual(self.get("worker", "--goal", g), ("5m", "file"))
+
+    def test_other_cli_desk_gets_no_note(self):
+        rc, out, _ = self.dry("--role", "decide", "CTXCDX", "desk", "hi", cli="codex")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(VAR + "=", out)
+        self.assertNotIn("no prompt-cache TTL setting", out)
 
 
 if __name__ == "__main__":
