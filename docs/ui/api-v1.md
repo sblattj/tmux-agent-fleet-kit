@@ -331,7 +331,7 @@ Feature: `decisions-recent`.
 ### `GET /api/v1/relay/messages?limit=<n>`
 
 `{"messages": [{"id", "at", "dir", "peer", "relay", "from_lane", "to_lane", "status", "line"}]}`, in and out over every
-relay, newest first, 50 by default. Feature: `relay-messages`.
+relay, newest first, 50 by default. `from_lane` and `to_lane` are `null` when the relay did not record them. Feature: `relay-messages`.
 
 ## Auto switch (WATCH and LEARN automation, issue #142)
 

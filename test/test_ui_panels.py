@@ -17,7 +17,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from ui_harness import LIB, ROOT, UiCase, example  # noqa: E402
-from ui_shape import assert_shape  # noqa: E402
+from ui_shape import NULLABLE, assert_shape  # noqa: E402
 
 import fleet_ui_api  # noqa: E402
 import fleet_ui_panels as panels  # noqa: E402
@@ -102,14 +102,14 @@ class TestSameAsTheCli(PanelCase):
             self.assertEqual(total, sum(want[k].values()), k)
         self.assertEqual([body[k]["out"] for k in ("h1", "h24", "d3", "d7")], [1, 101, 10101, 1010101])
         self.assertNotIn("$", json.dumps(body))
-        assert_shape(self, body, example("burn"))
+        assert_shape(self, body, example("burn"), NULLABLE["burn"])
 
     def test_decisions_and_the_limit(self):
         want = self.cli("decisions", "recent", "--json", "--limit", "200")
         self.assertGreater(len(want), 1, "the fixture has answered calls")
         body = self.ready(panels.decisions_recent, 200)
         self.assertEqual(body["decisions"], want)
-        assert_shape(self, body, example("decisions-recent"), ("decisions[].pick",))
+        assert_shape(self, body, example("decisions-recent"), NULLABLE["decisions-recent"])
         self.assertEqual(self.ready(panels.decisions_recent, 1)["decisions"], want[:1])
         self.assertEqual(self.ready(panels.decisions_recent, 0)["decisions"], want[:1])
 
@@ -120,7 +120,7 @@ class TestSameAsTheCli(PanelCase):
         self.assertEqual(self.ready(panels.relay_messages, 3)["messages"], want[:3])
         body = self.ready(panels.relay_messages)
         self.assertEqual(body["messages"], want[:50])
-        assert_shape(self, body, example("relay-messages"))
+        assert_shape(self, body, example("relay-messages"), NULLABLE["relay-messages"])
         self.assertEqual(self.ready(panels.relay_messages, 10 ** 6)["messages"], want[:panels.LIMIT_MAX])
 
     def test_outbox_as_the_human(self):
@@ -158,7 +158,7 @@ class TestSameAsTheCli(PanelCase):
         got = human(sys.executable, "-c", route)
         want = human(FLEET, "outbox", "ll", "--json")
         self.assertEqual(got["drafts"], [{k: r[k] for k in panels.DRAFT_FIELDS} for r in want])
-        assert_shape(self, got, example("outbox"), ("drafts[].number", "drafts[].rec"))
+        assert_shape(self, got, example("outbox"), NULLABLE["outbox"])
         rows = {r["id"]: r for r in got["drafts"]}
         self.assertEqual(rows["draft-live"]["number"], "7b")
         self.assertIsNone(rows["draft-old-card"]["number"], "a card that shows older text has no live number")
