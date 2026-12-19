@@ -1,0 +1,40 @@
+# Re-runs the failed jobs of a tests run when the only trouble was parts GitHub found no runner for (#943).
+#
+# A part that waits too long for a hosted runner (mostly macOS) ends cancelled with the annotation "The job was not
+# acquired by Runner of type hosted even after multiple attempts", so "suite complete" fails and the run is red. When a
+# tests run completes with conclusion failure, test/ci_rerun_no_runner.py reads that attempt's jobs and annotations and
+# calls "re-run failed jobs" only when every job that is not green is such a part or the "suite complete" check, no job
+# says a person cancelled the run, and the attempt is 1 or 2 (at most 2 automatic re-runs a run). A run a person
+# cancelled ends cancelled, not failure, so this job does not even start for it; the script checks again anyway.
+# A no-runner part costs no runner minutes, so a re-run during a long macOS outage only ends cancelled again.
+# workflow_run runs this file from the default branch, so a change here takes effect once it is on main.
+name: rerun no-runner parts
+
+on:
+  workflow_run:
+    workflows: [tests]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: re-run failed jobs if only no-runner parts failed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: set -o pipefail; python3 test/ci_rerun_no_runner.py --repo "$REPO" --run-id "$RUN_ID" --attempt "$ATTEMPT" | tee -a "$GITHUB_STEP_SUMMARY"

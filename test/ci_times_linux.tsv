@@ -594,3 +594,4 @@ test_decide_diet_mesh.py	0.5
 test_decide_diet_moved_rules.py	0.5
 test_skill_show_file.py	0.5
 test_run_all_retry.py	10.0
+test_ci_rerun_no_runner.py	2.5
