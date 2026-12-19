@@ -2,9 +2,9 @@ import { afterEach, expect, test } from "bun:test";
 import { cleanup, render, waitFor } from "@testing-library/react";
 import { createApi, isUnsupported, type Api } from "../api/client";
 import { createMockApi } from "../api/mock";
-import { ApiError, type DecideCard, type TextCard } from "../api/types";
+import { ApiError, type CallsState, type DecideCard, type TextCard } from "../api/types";
 import { recordingApi } from "../compose/fakeApi";
-import { Home } from "./Home";
+import { Home, withAllow } from "./Home";
 import { mergePage } from "./mergePage";
 import { ageOf, panelProps } from "./useRoute";
 
@@ -92,4 +92,13 @@ test("the client keeps one cached page per route, and only answers a 304 for the
   const again = await api.decideChat({ after: "s:2" });
   expect(urls.map((u) => u[1])).toEqual([null, null, '"1"']);
   expect(again as unknown).toEqual({ url: "http://h/api/v1/decide/chat?after=s%3A2" });
+});
+
+test("a live chat card takes `allow` from the calls list; an answered one and an unknown one stay as they are", () => {
+  const card = (call: string, live: boolean) => ({ id: "c" + call, type: "call", call, live }) as unknown as DecideCard;
+  const cards = [card("Q1", true), card("Q2", false), card("Q3", true)];
+  const calls = { calls: [{ id: "Q1", allow: ["reply"] }, { id: "Q2", allow: ["reply"] }] } as unknown as CallsState;
+  const out = withAllow(cards, calls) as { allow?: string[] }[];
+  expect(out.map((c) => c.allow)).toEqual([["reply"], undefined, undefined]);
+  expect(withAllow(cards, null)).toEqual(cards);
 });

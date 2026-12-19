@@ -3,7 +3,7 @@
 a temp FLEET_STATE, the stub tmux, never the live fleet.
 
 Always on (stdlib only):
-  - /api/v1/health lists all nine features.
+  - /api/v1/health lists every feature.
   - Every GET endpoint's live output matches its contract example (test/fixtures/ui/api/*.json, ui_shape.NULLABLE).
   - The built ui/dist loads from /app/ with every asset 200 (skipped while ui/dist is not built: `fleet ui build`,
     or `cd ui && bun run build`).
@@ -45,7 +45,8 @@ import fleet_ui  # noqa: E402
 # Read at import: UiCase.setUp clears os.environ and drops every FLEET_* name.
 BROWSER = os.environ.get("FLEET_UI_E2E_BROWSER", "")
 SHOTS = os.environ.get("FLEET_UI_E2E_SHOTS", "")
-FEATURES = ["lanes", "transcript", "screen", "input", "keys", "calls", "answer", "auth", "tell", "auto"]
+FEATURES = ["lanes", "transcript", "screen", "input", "keys", "calls", "answer", "auth", "tell", "auto",
+            "decide-chat"]
 
 
 def dist_built():

@@ -1,6 +1,6 @@
 // The main screen (#989): what waits on the human and the sessions on the left, the chat with DECIDE in the centre,
 // tokens, drafts, decisions and the wire on the right. Only this file polls the new routes; the panels get props.
-import { useCallback, useEffect, useRef, useState, type JSX } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import type { Api } from "../api/client";
 import {
   ApiError,
@@ -79,6 +79,15 @@ function useDecideChat(api: Api) {
   return { ...route, cards, hasOlder: older !== null, loadOlder };
 }
 
+/** The chat's live call cards with `allow` from the calls list. */
+export function withAllow(cards: DecideCard[], calls: CallsState | null): DecideCard[] {
+  const by = new Map(calls?.calls.map((c) => [c.id, c.allow]));
+  return cards.map((c) => {
+    const allow = c.type === "call" && c.live ? by.get(c.call) : undefined;
+    return c.type === "call" && allow ? { ...c, allow } : c;
+  });
+}
+
 export function Home(p: HomeProps): JSX.Element {
   const { api } = p;
   const burn = useRoute(() => api.burn(), BURN_MS);
@@ -92,6 +101,9 @@ export function Home(p: HomeProps): JSX.Element {
     const t = setInterval(() => setNow(Date.now()), 5000);
     return () => clearInterval(t);
   }, []);
+
+  // Which answers a call takes is on GET /calls only; a call whose facts changed must not be picked from the chat either.
+  const cards = useMemo(() => withAllow(chat.cards, p.calls), [chat.cards, p.calls]);
 
   const desk = chat.data?.decide ?? p.calls?.decide ?? p.lanes?.desks.decide ?? null;
   const reload = () => {
@@ -156,7 +168,7 @@ export function Home(p: HomeProps): JSX.Element {
           <Pane lane={deskLane} slot="decide" api={api} className="pane-grow home-old-chat" />
         ) : (
           <DecideChat
-            cards={chat.cards}
+            cards={cards}
             working={chat.data?.working ?? null}
             desk={desk}
             error={chat.error}
