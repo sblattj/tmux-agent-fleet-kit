@@ -4244,7 +4244,8 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   with `personal fleet NAME takes no automatic forwarding from company fleet FLEET but calendar records: line N: <why>`
   (no value from the record). The manifest's meta holds `calendar_only: true`, so a change of setting midway doesn't
   skip the check. (2) a message to `INBOX` that is exactly `CAL-EVENT <xfer> cal-events.jsonl from FLEET: N records (U
-  upsert, C cancel)`, FLEET the authenticated sender, N = U + C, 1 to 5000, unless that transfer was refused here. With
+  upsert, C cancel)`, FLEET the authenticated sender, N = U + C, 1 to 5000, unless that transfer was refused here. The notice often
+  arrives before its file, so one that names a transfer this fleet never saw passes too: counts and an id, no text. With
   `on` the file's content is not checked by the relay, as before.
   A running agent takes `self.type` and every peer key on its next pump (`Agent.reload_config`); other
   `self` keys and `relay` still need a restart.

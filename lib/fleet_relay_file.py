@@ -843,7 +843,8 @@ def _valid_advertisement(record):
 CAL_EVENTS_FILE = "cal-events.jsonl"  # the calendar forward's one file (#651, fleet_calendar_forward.FILE_NAME)
 
 CAL_EVENTS_MAX_LINES = 5000  # what the sender puts in one file at most (fleet_calendar_forward.LINES_MAX)
-CAL_EVENTS_MAX_BYTES = CAL_EVENTS_MAX_LINES * 8192  # fleet_calendar_ingest.MAX_LINE
+CAL_EVENTS_MAX_LINE = 8192  # bytes, newline included (fleet_calendar_ingest.MAX_LINE)
+CAL_EVENTS_MAX_BYTES = CAL_EVENTS_MAX_LINES * CAL_EVENTS_MAX_LINE
 
 
 def _is_calendar(lane, manifest):
@@ -866,7 +867,7 @@ def _calendar_problem(path, fleet):
     n = 0
     with open(path, "rb") as f:
         while True:
-            raw = f.readline(CAL_EVENTS_MAX_BYTES + 1)
+            raw = f.readline(CAL_EVENTS_MAX_LINE + 1)
             if not raw:
                 return None if n else "the file holds no record"
             n += 1
@@ -874,8 +875,8 @@ def _calendar_problem(path, fleet):
                 return "more than %d records" % CAL_EVENTS_MAX_LINES
             try:
                 import fleet_calendar_ingest as ingest
-                if len(raw) > ingest.MAX_LINE:
-                    return "line %d: longer than %d bytes" % (n, ingest.MAX_LINE)
+                if len(raw) > CAL_EVENTS_MAX_LINE:
+                    return "line %d: longer than %d bytes" % (n, CAL_EVENTS_MAX_LINE)
                 try:
                     rec = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
                 except (ValueError, RecursionError):
