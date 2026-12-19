@@ -26,6 +26,12 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
   fleet decisions queue mode [quiet|classic|toggle]               set/flip the pane view (no argument shows it)
   fleet decisions queue input [--shown RECEIPT] -- "WORDS"         route the exact operator input
       [--card RECEIPT]                                            the lesson or quiz on screen (#502)
+  fleet decisions chat [--json] [--after CURSOR] [--limit N]    the DECIDE chat as cards a UI renders: text (both
+      [--follow [--interval SECS] [--polls N]]                  sides, notices left out), table, chart (a ```fleet-chart
+                                                                  JSON block, tokens only) and live call cards with a
+                                                                  pick command per option; --after returns what was
+                                                                  appended since plus changed calls as patches;
+                                                                  --follow streams NDJSON cards and cursor lines (#956)
   fleet decisions lessons on|off|pause|next|status|list           lessons and quizzes in the quiet view (#502),
                                                                   off by default
   fleet decisions ll [--json] [--width N]                         every open call, one block each, fit to the width:
@@ -3043,6 +3049,7 @@ def state_text(snap):
 HELP_FLAGS = ("-h", "--help")
 COMMANDS = ("serve", "tui", "pick", "retry", "upkeep", "revise", "overtaken", "snooze", "topic", "state", "queue", "lessons",
             "ll", "lc", "lr", "refresh-call", "ask", "find", "recent", "learn", "intake", "forward", "report", "desk",
+            "ll", "lc", "lr", "chat", "refresh-call", "ask", "find", "learn", "intake", "forward", "report", "desk",
             "desk-path", "doctor", "refresh")
 
 
@@ -3219,6 +3226,9 @@ def main(argv):
         if cmd == "queue":
             import fleet_decide_queue
             return fleet_decide_queue.main(rest)
+        if cmd == "chat":  # issue #956: the DECIDE chat as cards (read-only, any role)
+            import fleet_decide_chat
+            return fleet_decide_chat.main(rest)
         if cmd == "lessons":  # issue #502
             import fleet_decide_lessons
             return fleet_decide_lessons.main(rest)

@@ -1533,6 +1533,7 @@ fleet decisions queue release on      # release push: the release's calls go fir
 fleet decisions ll                    # every open call, one block each: age (STALE, ttl, last refresh), rec, asker, full question, options with their downsides, and the call's version to answer against; --json
 fleet decisions lc                    # the same open calls, one line each, grouped by PR, ticket or lane with a batch line for the cheap ones (STALE, due 30m, posts, [rec]); --json
 fleet decisions lr                    # the same open calls, one line each, with what each recommends: rec letter and the rec option's text, plus the policy-prefilled rec where it differs (DECIDE x); --json
+fleet decisions chat                  # the DECIDE chat as cards a UI renders: text, table, chart (a fleet-chart JSON block, tokens only) and live call cards with a pick command per option; --json, --after CURSOR, --follow (NDJSON)
 fleet decisions lc --tui              # a standing pane: the calls grouped by PR, issue or lane, a cursor (j/k, PgUp/PgDn, g/G), the selected call or group in full below, a letter answers it through pick with its version; ? keys, q asks quit y/n
 fleet decisions find "ship it"        # past answers; an exact repeat of an answered call is answered from the log with its quote
 fleet decisions recent               # answered calls, newest first: id, date, pick (the letter, else own/refuse), the question on one line; --limit N, --json
