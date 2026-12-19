@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
@@ -231,6 +232,208 @@ class TestCards(ChatCase):
         self.assertEqual((body["source"], body["cards"], body["patches"]), (None, [], []))
 
 
+def queued(uuid, at, prompt, kind="human", **extra):
+    """Words typed (or a notice queued) while the desk was mid-turn, the way Claude Code saves them."""
+    a = {"type": "queued_command", "commandMode": "prompt", "origin": {"kind": kind}, "prompt": prompt}
+    a.update(extra)
+    return {"type": "attachment", "uuid": uuid, "timestamp": at, "sessionId": SID, "isSidechain": False,
+            "attachment": a}
+
+
+def say(i, text=None):
+    """Record i of a long chat: person and desk in turn, one a second from 10:00."""
+    at = "2026-12-01T%02d:%02d:%02dZ" % (10 + i // 3600, i // 60 % 60, i % 60)
+    if i % 2 == 0:
+        return rec("user", "u%d" % i, at, text or "m%d" % i)
+    return rec("assistant", "a%d" % i, at, [{"type": "text", "text": text or "m%d" % i}])
+
+
+class TestQueuedWords(ChatCase):
+    def test_words_typed_while_the_desk_is_busy_are_a_user_card(self):
+        self.write_records([
+            queued("q1", "2026-12-01T10:00:00Z", "901a"),
+            queued("q2", "2026-12-01T10:00:01Z", [{"type": "text", "text": "and 902b"}]),
+            queued("q3", "2026-12-01T10:00:02Z", "lane-a says hi", kind="peer"),
+            queued("q4", "2026-12-01T10:00:03Z", "<task-notification>\nx\n</task-notification>", kind="task-notification"),
+            queued("q5", "2026-12-01T10:00:04Z", "[fleet] message from lane-a: run peer_inbox to read it"),
+            queued("q6", "2026-12-01T10:00:05Z", "reminder", isMeta=True),
+            {"type": "attachment", "uuid": "x1", "timestamp": "2026-12-01T10:00:06Z", "attachment": {"type": "date"}},
+        ])
+        self.assertEqual([(c["id"], c["role"], c["text"]) for c in self.page()["cards"]],
+                         [("q1", "user", "901a"), ("q2", "user", "and 902b")])
+
+
+class TestPaging(ChatCase):
+    def walk(self, limit):
+        """Every page from the newest back, oldest first."""
+        import fleet_decide_chat
+        body = self.page(limit=limit)
+        pages = [body["cards"]]
+        while body["older"]:
+            self.assertLess(len(pages), 500, "paging back never ends")
+            body = fleet_decide_chat.chat(self.ctx(), before=body["older"], limit=limit, now="2026-12-01T12:00:00Z")
+            self.assertEqual((body["reset"], body["cursor"], body["patches"]), (False, None, []))
+            pages.insert(0, body["cards"])
+        return pages
+
+    def test_paging_back_gives_every_card_once_in_order(self):
+        records = [say(i, TABLE_TEXT if i % 7 == 1 else None) for i in range(60)]
+        self.write_records(records)
+        # several calls in one second, a run of calls longer than a page, one at the first words and one at the last
+        ats = ["10:00:00", "10:00:09", "10:00:09", "10:00:09"] + ["10:00:2%d" % i for i in range(9)] + ["10:00:59"]
+        self.write_calls([call_row("Q%d" % (900 + i), "2026-12-01T%sZ" % t) for i, t in enumerate(ats)])
+        whole = self.page(limit=1000)
+        self.assertIsNone(whole["older"])
+        want = [c["id"] for c in whole["cards"]]
+        self.assertEqual(sum(1 for c in whole["cards"] if c["type"] == "call"), len(ats))
+        for limit in (1, 2, 3, 5, 8, 33):
+            pages = self.walk(limit)
+            self.assertEqual([c["id"] for p in pages for c in p], want, "limit %d" % limit)
+            self.assertGreater(len(pages), 1)
+
+    def test_a_short_chat_has_nothing_older(self):
+        self.write_records([say(0), say(1)])
+        self.assertIsNone(self.page(limit=2)["older"])
+        self.assertIsNotNone(self.page(limit=1)["older"])
+
+    def test_a_first_load_reads_only_the_end_of_a_large_transcript(self):
+        import fleet_decide_chat
+        filler = rec("user", "t", "2026-12-01T10:00:00Z", [{"type": "tool_result", "tool_use_id": "t", "content":
+                                                            "x" * 900000}])
+        self.write_records([say(0)] + [filler] * 20 + [say(i) for i in range(1, 9)])
+        size = os.path.getsize(self.transcript)
+        seen = []
+        real = fleet_decide_chat._lines_back
+
+        def spy(path, end):
+            for start, raw in real(path, end):
+                seen.append(start)
+                yield start, raw
+        with mock.patch.object(fleet_decide_chat, "_lines_back", spy):
+            body = self.page(limit=4)
+        self.assertEqual([c["text"] for c in body["cards"]], ["m5", "m6", "m7", "m8"])
+        self.assertGreater(min(seen), size - 4096)
+
+    def test_lines_back_equals_the_lines_at_any_chunk_size(self):
+        import fleet_decide_chat
+        lines = [b"a", b"", b"b" * 50, b"cc", b"", b"d" * 7]
+        with open(self.transcript, "wb") as f:
+            f.write(b"".join(ln + b"\n" for ln in lines) + b"half a li")
+        end = fleet_decide_chat._whole_end(self.transcript)
+        self.assertEqual(end, sum(len(ln) + 1 for ln in lines))
+        offs = [sum(len(x) + 1 for x in lines[:i]) for i in range(len(lines))]
+        for chunk in (1, 2, 3, 7, 64, 4096):
+            with mock.patch.object(fleet_decide_chat, "CHUNK", chunk):
+                self.assertEqual(fleet_decide_chat._whole_end(self.transcript), end)
+                self.assertEqual(list(fleet_decide_chat._lines_back(self.transcript, end)),
+                                 list(zip(offs, lines))[::-1], "chunk %d" % chunk)
+
+
+class TestEdges(ChatCase):
+    def test_a_partly_written_last_line_waits_for_its_newline(self):
+        self.write_records([say(0)])
+        line = json.dumps(say(1)).encode()
+        with open(self.transcript, "ab") as f:
+            f.write(line[:40])
+        first = self.page()
+        self.assertEqual([c["text"] for c in first["cards"]], ["m0"])
+        self.assertEqual(self.page(after=first["cursor"])["cards"], [])
+        with open(self.transcript, "ab") as f:
+            f.write(line[40:])
+        self.assertEqual(self.page(after=first["cursor"])["cards"], [])
+        with open(self.transcript, "ab") as f:
+            f.write(b"\n")
+        nxt = self.page(after=first["cursor"])
+        self.assertEqual(([c["text"] for c in nxt["cards"]], nxt["reset"]), (["m1"], False))
+
+    def test_a_compaction_keeps_the_cursor_and_its_summary_is_no_bubble(self):
+        self.write_records([say(i) for i in range(4)])
+        first = self.page(limit=2)
+        self.write_records([
+            {"type": "system", "subtype": "compact_boundary", "uuid": "c1", "timestamp": "2026-12-01T10:00:05Z",
+             "content": "Conversation compacted", "isSidechain": False, "compactMetadata": {"trigger": "auto"}},
+            rec("user", "c2", "2026-12-01T10:00:05Z", "This session is being continued from a previous conversation.",
+                isCompactSummary=True, isVisibleInTranscriptOnly=True),
+            say(6)], mode="a")
+        nxt = self.page(after=first["cursor"])
+        self.assertEqual((nxt["reset"], [c["text"] for c in nxt["cards"]]), (False, ["m6"]))
+        import fleet_decide_chat
+        old = fleet_decide_chat.chat(self.ctx(), before=first["older"])
+        self.assertEqual([c["text"] for c in old["cards"]], ["m0", "m1"])
+        self.assertEqual([c["text"] for c in self.page()["cards"]], ["m0", "m1", "m2", "m3", "m6"])
+
+    def test_a_restarted_desk_moves_to_its_new_session_and_resets(self):
+        self.write_records([say(0)])
+        first = self.page()
+        new = SID[:-3] + "957"
+        with open(os.path.join(self.projects, "-proj", new + ".jsonl"), "w") as f:
+            f.write(json.dumps(rec("user", "n0", "2026-12-01T11:00:00Z", "hello again")) + "\n")
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump({"DECIDE": {"name": "DECIDE", "role": "decide", "status": "live", "session_id": new,
+                                  "at": "2026-12-01T11:00:00Z"}}, f)
+        nxt = self.page(after=first["cursor"])
+        self.assertEqual((nxt["reset"], nxt["sessionId"], [c["text"] for c in nxt["cards"]]),
+                         (True, new, ["hello again"]))
+        self.assertFalse(self.page(after=nxt["cursor"])["reset"])
+
+    def test_a_cut_or_replaced_file_resets(self):
+        self.write_records([say(i) for i in range(4)])
+        first = self.page()
+        self.write_records([say(5)])
+        self.assertTrue(self.page(after=first["cursor"])["reset"])
+        mid = first["cursor"].split(":", 2)
+        self.assertTrue(self.page(after="%s:%d:%s" % (mid[0], 7, mid[2]))["reset"])
+
+    def test_a_desk_that_is_not_claude_is_never_searched_by_name(self):
+        import fleet_ui_transcript
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump({"DECIDE": {"name": "DECIDE", "role": "decide", "status": "live", "cli": "codex",
+                                  "session_id": "s", "at": "2026-12-01T11:00:00Z"}}, f)
+        with mock.patch.object(fleet_ui_transcript, "find_source", side_effect=AssertionError("searched")):
+            self.assertIsNone(self.page()["source"])
+
+    def test_a_client_far_behind_gets_the_newest_page(self):
+        import fleet_decide_chat
+        self.write_records([say(0)])
+        first = self.page()
+        self.write_records([say(i) for i in range(1, 9)], mode="a")
+        body = fleet_decide_chat.chat(self.ctx(), after=first["cursor"], limit=2, max_lag=100)
+        self.assertEqual((body["reset"], [c["text"] for c in body["cards"]]), (True, ["m7", "m8"]))
+        self.assertIsNotNone(body["older"])
+
+
+class TestCost(ChatCase):
+    def test_an_idle_poll_keeps_the_cursor_and_parses_nothing(self):
+        self.write_records([say(i) for i in range(50)])
+        self.write_calls([call_row("Q901", "2026-12-01T10:00:05Z")])
+        ctx = self.ctx()
+        import fleet_decide_chat
+        first = fleet_decide_chat.chat(ctx, now="2026-12-01T10:10:00Z")
+        with mock.patch.object(ctx.mesh, "decisions", side_effect=AssertionError("call store parsed again")), \
+                mock.patch.object(fleet_decide_chat, "_record", side_effect=AssertionError("a record parsed")):
+            for sec in (10, 40):
+                body = fleet_decide_chat.chat(ctx, after=first["cursor"], now="2026-12-01T10:11:%dZ" % sec)
+                self.assertEqual((body["cursor"], body["cards"], body["patches"]), (first["cursor"], [], []))
+        self.write_calls([call_row("Q901", "2026-12-01T10:00:05Z", "answered", "a", "2026-12-01T10:12:00Z")])
+        body = fleet_decide_chat.chat(ctx, after=first["cursor"], now="2026-12-01T10:12:01Z")
+        self.assertEqual([p["status"] for p in body["patches"]], ["answered"])
+
+
+class TestVersion(ChatCase):
+    def test_an_open_call_carries_the_version_pick_checks_and_an_answered_one_none(self):
+        import fleet_mesh
+        self.write_records([say(0)])
+        row = call_row("Q901", "2026-12-01T10:05:00Z")
+        self.write_calls([row])
+        one = self.page()["cards"][1]
+        self.assertEqual(one["version"], fleet_mesh.decision_version(row))
+        self.write_calls([dict(row, question="Ship the docs page on Monday?")])
+        self.assertNotEqual(self.page()["cards"][1]["version"], one["version"])
+        self.write_calls([dict(row, status="answered", answer="a", answeredAt="2026-12-01T10:06:00Z")])
+        done = self.page()["cards"][1]
+        self.assertEqual((done["live"], done["version"], done["answer"]), (False, None, "a"))
+
+
 class TestCli(ChatCase):
     def test_json_document(self):
         self.write_records([rec("assistant", "a1", "2026-12-01T10:00:00Z", [{"type": "text", "text": TABLE_TEXT}])])
@@ -255,6 +458,14 @@ class TestCli(ChatCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("you: hi", p.stdout)
         self.assertIn("chart tokens per lane (tokens): lane-a 41000, lane-b 9000", p.stdout)
+
+    def test_before_pages_back(self):
+        self.write_records([say(i) for i in range(5)])
+        body = json.loads(self.cli("--json", "--limit", "2").stdout)
+        self.assertEqual([c["text"] for c in body["cards"]], ["m3", "m4"])
+        p = self.cli("--json", "--limit", "2", "--before", body["older"])
+        self.assertEqual([c["text"] for c in json.loads(p.stdout)["cards"]], ["m1", "m2"])
+        self.assertEqual(self.cli("--before", body["older"], "--follow").returncode, 2)
 
     def test_help_and_unknown_flag(self):
         p = self.cli("-h")
