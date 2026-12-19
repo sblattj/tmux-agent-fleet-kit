@@ -2062,7 +2062,10 @@ Run the whole suite with the parallel runner (about a minute on an 18-core Mac, 
 python3 test/run_all.py            # every test/test_*.sh and test_*.py, -j <CPU count, at most 16>, 900 s per file
 python3 test/run_all.py -j 4 -t 300 test_fleet test_roles   # fewer at once, a shorter timeout, only these files
 python3 test/run_all.py --serial   # one file at a time
+python3 test/run_all.py --retry-failed   # give up to 5 failed files one retry each, alone (the gate and CI do)
 ```
+
+`--retry-failed` (#941): after every file has run, each file that failed or timed out gets exactly one retry, whole and alone (one file at a time, after the first pass), with its log in `<logs>/<file>.retry.log`. A file that passes its retry is `FLAKY`: it counts as passed, gets a `run_all: FLAKY <file>` line naming both logs, goes in `<logs>/flaky.txt` and the `flaky` list of `part.json`, and the summary adds `, N flaky`. A file that fails its retry too stays `FAIL` or `TIMEOUT`, so the run fails. When more than 5 files fail, nothing is retried and the run fails: that many failures are a real break, not noise. A stopped run retries nothing, and `STOPPED` files are never retried. Without the flag a run never retries.
 
 A file named in `test/ci_caps.tsv` (`<file><TAB><secs>`) gets the larger of `-t` and its own seconds, for a file that only waits out a slow box (`test_desks_restart.sh`: 1500 s, #909); every other file keeps `-t`.
 
@@ -2801,6 +2804,7 @@ fleet release-gate status SHA [--json]
 - It refuses a tree with uncommitted changes to tracked files, a `--commit` that is not a commit, and a gate worktree that is not at that commit (exit 2, nothing recorded).
 - The result goes to `$FLEET_STATE/release-gate/<sha>.json`: `sha`, `legs.mac` and `legs.linux` (each `verdict`, `secs`, `log`, `started`, `ended`, plus `rc` and `reason`), and `overall`. `overall` is PASS only when both legs passed for that SHA. `--legs linux` reruns one leg and keeps the other leg's earlier result for the same SHA.
 - `status SHA` prints the record and exits 0 only on an overall PASS (1 for FAIL or a missing leg, 3 for no record).
+- Both legs run `run_all.py --retry-failed` (#941), and so does every CI part. A leg that passed with flaky files prints `GATE-FLAKY <leg> <sha> <files>`, the record's `legs.<leg>.flaky` lists them, the `GATE` line ends with `(FLAKY: <leg> <files> ...)`, `status` prints the same, and each one appends a `{leg, file, sha, at}` row to `$FLEET_STATE/release-gate/flaky.jsonl`, the history of which files flake. The Linux leg also fails when its 26 parts together had more than 5 files fail on their first run (`check_parts.py`), the same cap CI's `suite complete` applies per system; CI lists each part's flaky files in its job summary, warns on each, and uploads their logs.
 
 The order for a release:
 

@@ -589,3 +589,4 @@ test_own_tmux_guard.py	6.1
 test_bootstrap_windows.sh	30.0
 test_adopt_dead_desk.py	108.1
 test_info_relay_files.py	0.5
+test_run_all_retry.py	10.0

@@ -32,7 +32,8 @@
 #    leg's group can get the signal more than once (#874). A cleanup that fails says "STILL BUSY: machine ...", which
 #    the gate copies into its record, and the next leg in that machine FAILs on the live run.
 # 5. Copies out/ back into LOGDIR as a tarball checked against its sha256 (orb's stdout can drop its tail when the
-#    command exits at once, so the fetch waits a second and retries on a mismatch), and writes LOGDIR/leg.log.
+#    command exits at once, so the fetch waits a second and retries on a mismatch), and writes LOGDIR/leg.log. Every
+#    run_all there runs with --retry-failed (#941); each file a retry passed gets a "leg: FLAKY <file>" line.
 #
 # The machine is arm64 on an Apple silicon Mac while the CI job runs on x86_64, so this leg is not the amd64
 # confirmation: the GitHub Actions run on the tag stays that. TAFK_GATE_ARCH=amd64 makes an amd64 machine (Rosetta,
@@ -233,6 +234,8 @@ done
 [ -n "$ok" ] || fail "could not fetch the run's logs intact"
 tar -C "$LOGDIR" -xzf "$TMP/out.tgz" || fail "cannot unpack the run's logs"
 say "logs in $LOGDIR/out"
+# issue #941: name every file a run_all retried into a pass (FLAKY), one line each, for the gate's record
+for f in $(cat "$LOGDIR"/out/*/flaky.txt 2>/dev/null | sort -u); do say "FLAKY $f"; done
 stop_run || fail "the run's processes are still going in the machine"
 
 rc=$(cat "$LOGDIR/out/rc" 2>/dev/null)

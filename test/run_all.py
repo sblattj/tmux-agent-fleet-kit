@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run the kit's full test suite: every test/test_*.sh (bash) and test/test_*.py (python3 -m unittest), in parallel.
 
-    python3 test/run_all.py [-j N] [-t SECS] [-o DIR] [--serial] [--list] [--no-shard] [--part I/N] [--set FILE] [NAME ...]
+    python3 test/run_all.py [-j N] [-t SECS] [-o DIR] [--serial] [--list] [--no-shard] [--part I/N] [--set FILE]
+                            [--retry-failed] [NAME ...]
 
 - -j N       files run at once (default: CPU count, at most 16).
 - -t SECS    per-file timeout (default 900; a file named in test/ci_caps.tsv gets the larger of -t and its own seconds,
@@ -17,6 +18,14 @@
 - --set FILE only the test files named in FILE (one per line, # comments allowed): discovery is restricted to them and
              a listed name that is not discovered is an error. --part then splits just that set.
 - --serial   same as -j 1.
+- --retry-failed  when 1 to RETRY_MAX (5) files failed or timed out, run each of them once more, whole (no shards),
+             one at a time with nothing else running, after every other file is done (issue #941). A file that passes
+             then is FLAKY: that status in results.tsv and part.json (plus part.json "flaky"), a `run_all: FLAKY` line
+             naming both logs, and a line in DIR/flaky.txt; the run still passes. A file that fails again stays FAIL or
+             TIMEOUT and fails the run; its first log stays <file>.log and the retry's is <file>.retry.log. More than
+             RETRY_MAX failed files is a real break: no retry. A STOPPED file is never retried. The gate legs and the
+             CI parts run with it; check_parts.py fails a system with more than RETRY_MAX flaky plus failed files
+             across its parts.
 - quiet files: the files named in test/ci_quiet.txt (one per line, # comments allowed) run first, one run (a file
              or one of its shards) at a time; every other file starts once they are done. They hold a timing
              assertion that a busy neighbour (dozens of child processes on a 3-CPU runner, or its own shards) can
@@ -72,6 +81,7 @@ CI_TEST_TIMES_LINUX = os.path.join(HERE, "ci_test_times_linux.tsv")  # the same 
 PART_DEFAULT_SECS = 30.0  # a file with no committed time
 CI_QUIET = os.path.join(HERE, "ci_quiet.txt")  # files that run first, before any other file starts
 CI_CAPS = os.path.join(HERE, "ci_caps.tsv")  # files whose per-file timeout is longer than -t (#909)
+RETRY_MAX = 5  # --retry-failed: at most this many failed files get their one retry (#941)
 
 
 def ci_times_path(system=None):
@@ -445,12 +455,13 @@ def parse_durations(text):
     return out
 
 
-def run_one(unit, outdir, timeout, base_env):
+def run_one(unit, outdir, timeout, base_env, suffix=""):
+    """suffix: a tag for the log name (".retry" for a --retry-failed run), so a retry never overwrites the first log"""
     name, part, ids = unit[:3]
     cmd = ["bash", os.path.join("test", name)] if name.endswith(".sh") else \
         [sys.executable, "-m", "unittest", "-v"] + (["--durations", "0"] if sys.version_info >= (3, 12) else []) + (ids or [os.path.join("test", name)])
     label = name + (f"#{part}" if part else "")
-    log = os.path.join(outdir, name + (f".{part}" if part else "") + ".log")
+    log = os.path.join(outdir, name + (f".{part}" if part else "") + suffix + ".log")
     t0 = time.monotonic()
     # the STOPPING check, the spawn and LIVE.add happen under one LIVE_LOCK hold, so the signal handler's snapshot
     # (taken under the same lock, after STOPPING is set) holds every child that will ever start (#251)
@@ -545,6 +556,7 @@ def main():
     ap.add_argument("--no-shard", action="store_true")
     ap.add_argument("--part", type=part_arg, metavar="I/N")
     ap.add_argument("--set", metavar="FILE")
+    ap.add_argument("--retry-failed", action="store_true")
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
     if a.part and a.names:
@@ -590,9 +602,11 @@ def main():
     results = []
     t0 = time.monotonic()
 
-    def report(rows, stopped_by=None, not_started=0):
-        """Write results.tsv and print the failures and the verdict line; -> exit code."""
+    def report(rows, stopped_by=None, not_started=0, retries=None):
+        """Write results.tsv and print the failures and the verdict line; -> exit code. retries: {file: row} of the
+        --retry-failed runs; a file whose retry passed is FLAKY, one whose retry did not keeps its first status."""
         wall = time.monotonic() - t0
+        retries = retries or {}
         # one row per file: a split file is the sum of its shards, and it fails, times out or stops if any shard did
         files = {}
         for label, s, rc, secs, log, tests in rows:
@@ -602,7 +616,16 @@ def main():
             if s != "PASS" and f["status"] not in ("TIMEOUT", "STOPPED"):
                 f["status"], f["rc"] = s, rc
         if stopped_by is None:
-            save_times({n: f["secs"] for n, f in files.items() if f["status"] != "TIMEOUT"})
+            # first-pass seconds only, and none of a file that failed or timed out: a failure's time is no estimate
+            save_times({n: f["secs"] for n, f in files.items() if f["status"] == "PASS"})
+        flaky = []
+        for n, r in sorted(retries.items()):
+            if r[1] == "PASS" and files[n]["status"] in ("FAIL", "TIMEOUT"):
+                files[n]["status"], files[n]["rc"] = "FLAKY", 0
+                flaky.append(n)
+        if flaky:
+            with open(os.path.join(outdir, "flaky.txt"), "w") as f:
+                f.write("".join(n + "\n" for n in flaky))
         with open(os.path.join(outdir, "results.tsv"), "w") as f:
             for n in sorted(files):
                 f.write(f"{n}\t{files[n]['status']}\t{files[n]['rc']}\t{files[n]['secs']:.1f}\n")
@@ -613,11 +636,24 @@ def main():
                                   "status": s, "secs": round(secs, 1)} for label, s, rc, secs, log, tests in sorted(rows)],
                        "tests": {i: round(x, 2) for r in sorted(rows) for i, x in sorted(r[5].items())},
                        "results": [{"file": n, "status": files[n]["status"], "secs": round(files[n]["secs"], 1)}
-                                   for n in sorted(files)]}, f, indent=1)
+                                   for n in sorted(files)],
+                       "flaky": flaky,
+                       "retries": [{"file": n, "status": r[1], "secs": round(r[3], 1)} for n, r in sorted(retries.items())]},
+                      f, indent=1)
         print("")
         for label, s, rc, secs, log, tests in sorted(rows):
-            if s != "PASS":
+            if s != "PASS" and files[label.split("#")[0]]["status"] != "FLAKY":
                 print(f"{s} {label} (rc={rc}, {secs:.1f}s): {log}")
+        for n, r in sorted(retries.items()):
+            if n not in flaky:
+                print(f"{r[1]} {n} again on its retry (rc={r[2]}, {r[3]:.1f}s): {r[4]}")
+        firsts = {}
+        for label, s, rc, secs, log, tests in sorted(rows):
+            if s != "PASS":
+                firsts.setdefault(label.split("#")[0], []).append(f"{s} {log}")
+        for n in flaky:
+            print(f"run_all: FLAKY {n} (failed, then passed alone on its retry): first " + ", ".join(firsts.get(n, []))
+                  + f"; retry {retries[n][4]}")
         nfail = sum(f["status"] == "FAIL" for f in files.values())
         nto = sum(f["status"] == "TIMEOUT" for f in files.values())
         nstop = sum(f["status"] == "STOPPED" for f in files.values())
@@ -626,7 +662,8 @@ def main():
         else:
             verdict = "PASS" if not (nfail or nto) else "FAIL"
         print(f"run_all: {verdict} {len(files) - nfail - nto - nstop}/{len(files)} files passed, {nfail} failed, "
-              f"{nto} timed out" + (f", {nstop} stopped, {not_started} not started" if stopped_by is not None else "")
+              f"{nto} timed out" + (f", {len(flaky)} flaky" if flaky else "")
+              + (f", {nstop} stopped, {not_started} not started" if stopped_by is not None else "")
               + f", wall {wall:.1f}s, results {os.path.join(outdir, 'results.tsv')}", flush=True)
         if stopped_by is not None:
             return 128 + stopped_by
@@ -705,7 +742,32 @@ def main():
         for th in batch:
             while th.is_alive():  # #961: an untimed join parks the main thread in C, and a stop signal the kernel gave
                 th.join(0.25)  # a worker thread then only marks the handler pending; a timed one wakes to run it
-    return report(results)
+    retries = {}
+    if a.retry_failed and not STOPPING:
+        failed = sorted({r[0].split("#")[0] for r in results if r[1] in ("FAIL", "TIMEOUT")}
+                        - {r[0].split("#")[0] for r in results if r[1] == "STOPPED"})
+        if len(failed) > RETRY_MAX:
+            print(f"run_all: {len(failed)} files failed, more than {RETRY_MAX}: no retry", flush=True)
+        elif failed:
+            print(f"run_all: retrying {len(failed)} failed file(s) once each, one at a time: {' '.join(failed)}", flush=True)
+
+            def retrier():  # one thread, so the retries run alone; it is in threads, so on_signal joins it
+                for n in failed:
+                    if STOPPING:
+                        return
+                    r = run_one((n, None, None, times.get(n, 0.0)), outdir, file_cap(n, a.t, caps), env, ".retry")
+                    if r is None:
+                        return
+                    with lock:
+                        retries[n] = r
+                        print(f"{r[1]:7} {n} (retry, {r[3]:.1f}s)", flush=True)
+
+            th = threading.Thread(target=retrier, daemon=True)
+            th.start()
+            threads.append(th)
+            while th.is_alive():  # timed, as above (#961)
+                th.join(0.25)
+    return report(results, retries=retries)
 
 
 if __name__ == "__main__":

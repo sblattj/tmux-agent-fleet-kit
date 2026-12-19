@@ -193,7 +193,7 @@ class Wiring(unittest.TestCase):
             return f.read()
 
     def test_mac_leg_passes_the_flag(self):
-        self.assertRegex(self.read("bin", "fleet-release-gate"), r'"run_all\.py"\), "--retry-failed"')
+        self.assertRegex(self.read("bin", "fleet-release-gate"), r'"run_all\.py"\)[^\n]*"--retry-failed"')
 
     def test_linux_inner_run_passes_the_flag_on_every_run_all(self):
         calls = re.findall(r"python3 test/run_all\.py[^\n]*", self.read("test", "release_gate_linux_leg_inner.sh"))
@@ -203,7 +203,7 @@ class Wiring(unittest.TestCase):
 
     def test_ci_parts_pass_the_flag_and_list_flaky_files(self):
         wf = self.read(".github", "workflows", "tests.yml")
-        calls = re.findall(r"python3 test/run_all\.py[^\n]*", wf)
+        calls = re.findall(r"(?m)^(?!\s*#).*?(python3 test/run_all\.py[^\n]*)", wf)
         self.assertEqual(len(calls), 1, calls)
         self.assertIn("--retry-failed", calls[0])
         self.assertIn("flaky.txt", wf)
