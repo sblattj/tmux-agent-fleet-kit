@@ -141,6 +141,10 @@ def move_plan(name, args):
         raise Refused(f"{name} must be a parked worker; see fleet ls and fleet park {name}")
     if row.get("transport", "tmux") != "tmux":
         raise Refused("CLI moves require a parked tmux worker; an ACP lane can reopen on its current CLI")
+    if "desktop" in (row.get("needs") or "").split(","):
+        # issue #935: every path (--cli claude, --back to claude, --cli X) would relaunch the session; a desktop lane
+        # runs on Claude only and never reopens, so it never moves either
+        raise Refused(f"{name} has --needs desktop: a desktop lane does not move or reopen; launch a fresh one through ROUTE")
     snap = panes.snapshot()
     if snap is None or panes.state(name, row.get("pane"), snap, no_dead=True) == panes.UNKNOWN:
         raise Refused(f"could not verify whether the parked pane still belongs to {name}")

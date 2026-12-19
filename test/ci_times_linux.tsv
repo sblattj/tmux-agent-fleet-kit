@@ -603,3 +603,4 @@ test_skill_show_file.py	0.5
 test_run_all_retry.py	10.0
 test_ci_rerun_no_runner.py	2.5
 test_reopen_keeps_needs.sh	7.0
+test_needs_desktop.sh	16.0

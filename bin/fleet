@@ -233,13 +233,19 @@
 #   fleet mcp ls|check|path|resolve [...]               direct MCP servers per role from mcp.json (lib/fleet_mcp_direct.py):
 #                                                       ls = each role's list; check [NAME..|--role R] [--call NAME:TOOL:JSON]
 #                                                       starts each over stdio (initialize, tools/list, the call): OK/FAIL lines
+#   fleet desktop check [--goal FILE]                   read-only --needs desktop checks (issue #935): host macOS 14+, claude
+#                                                       new enough for hook onFailure, the one-desktop-lane lock, live desktop
+#                                                       lanes, the goal's desktop.apps; one OK/FAIL line each, exit 1 on a FAIL.
+#                                                       The Terminal.app grants are NOT CHECKED here (never the TCC database)
 #   fleet version                                       this kit's version (git describe, else the VERSION file)
 #
 # launch opts:
 #   --cli claude|codex|opencode|kiro|agy  which CLI (agy = Antigravity CLI). Default: a resume keeps its roster row's CLI, a worker
 #                                 lane gets roles.toml [cli] worker, then [cli] desks, then claude
-#   --needs browser,monitor       require cdp-toolkit in the selected CLI's launch profile (browser), the Claude-only
-#                                 Monitor tool (monitor), or both (repeatable)
+#   --needs browser,monitor,desktop  require cdp-toolkit in the selected CLI's launch profile (browser), the Claude-only
+#                                 Monitor tool (monitor), computer use on this Mac (desktop: Claude only, one lane at a
+#                                 time under a lock, tmux only, a goal file with desktop.apps, no reopen; issue #935), or
+#                                 several (repeatable)
 #   --model M                     override the model from roles.toml, the cost-mode preset or the kit default
 #   --effort E                    override the reasoning effort for the selected CLI (see fleet roles show)
 #   --yes                         launch past the cost-mode spend guard (cost_cap reached today); a resume, a fresh reopen from the
@@ -383,7 +389,7 @@ launch_rollback() {
       "$(jq -r '.cli // "?"' <<< "$patch")" "$(jq -r '.session_id // "none"' <<< "$patch")" "$LAUNCH_ROLLBACK_NAME" >&2
   fi
 }
-die() { printf 'FAIL %s\n' "$*" >&2; launch_rollback; exit 1; }
+die() { printf 'FAIL %s\n' "$*" >&2; launch_rollback; desktop_lock_release; exit 1; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 now_ms() { # ms epoch, floored (never rounded up, so "created at or after it" holds for anything made later)
   if [ -n "${EPOCHREALTIME:-}" ]; then local e=${EPOCHREALTIME/[.,]/}; printf '%s\n' "${e:0:13}"
@@ -1131,6 +1137,129 @@ record_last_working() { # name -> after a proved launch: the row's cli, session 
      | {lastWorking: (($r.lastWorking // {}) + {($s.cli // "claude"): ($s + {at: $at})})}' <<< "$row")" || true
 }
 
+# ---- --needs desktop (issue #935, docs/design/needs-desktop-host-lane.md build row B1): the checks fleet launch runs
+# under the one-desktop-lane lock, and fleet desktop check runs read-only. Each dk_* prints one OK/FAIL line and
+# returns 1 on FAIL. Nothing here reads the TCC database, runs tccutil or opens a System Settings pane.
+DESKTOP_MIN_CLAUDE=2.1.353  # hook "onFailure": "block" (the gate's fail-closed setting) is in this build; older ones unverified
+DESKTOP_LOCK= DESKTOP_LOCK_PID=
+desktop_lock_dir() { printf '%s\n' "$STATE/desktop/.lock"; }
+desktop_lock_release() { # only the process that took the lock, once
+  [ -n "${DESKTOP_LOCK:-}" ] && [ "${BASHPID:-$$}" = "$DESKTOP_LOCK_PID" ] || return 0
+  rm -f "$DESKTOP_LOCK/pid"; rmdir "$DESKTOP_LOCK" 2>/dev/null || true
+  DESKTOP_LOCK=
+}
+desktop_lock_take() { # mkdir lock; a lock whose pid is gone (or an empty one over 60 s old) is taken over
+  local d pid age
+  d=$(desktop_lock_dir); mkdir -p "$STATE/desktop"
+  if ! mkdir "$d" 2>/dev/null; then
+    pid=$(cat "$d/pid" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      die "another --needs desktop launch holds the lock (pid $pid, $d); one desktop lane at a time"
+    fi
+    if [ -z "$pid" ]; then
+      age=$(python3 -c 'import os,sys,time; print(int(time.time()-os.stat(sys.argv[1]).st_mtime))' "$d" 2>/dev/null || echo 0)
+      [ "$age" -ge 60 ] || die "another --needs desktop launch holds the lock (taking it now, $d); one desktop lane at a time"
+    fi
+    rm -f "$d/pid"; rmdir "$d" 2>/dev/null || true
+    mkdir "$d" 2>/dev/null || die "another --needs desktop launch holds the lock ($d); one desktop lane at a time"
+    flog "desktop lock: took over a stale lock (pid ${pid:-none})"
+  fi
+  printf '%s\n' "$$" > "$d/pid"
+  DESKTOP_LOCK=$d DESKTOP_LOCK_PID=${BASHPID:-$$}
+}
+dk_host() { # macOS 14 or later
+  local os v major
+  os=$(uname -s 2>/dev/null || true)
+  if [ "$os" != Darwin ]; then echo "FAIL host ${os:-unknown}: --needs desktop needs macOS 14 or later"; return 1; fi
+  v=$(sw_vers -productVersion 2>/dev/null || true); major=${v%%.*}
+  if ! [[ "$major" =~ ^[0-9]+$ ]] || [ "$major" -lt 14 ]; then
+    echo "FAIL host macOS ${v:-unknown}: --needs desktop needs macOS 14 or later"; return 1
+  fi
+  echo "OK host macOS $v"
+}
+dk_claude() { # claude --version (bounded) at or above DESKTOP_MIN_CLAUDE
+  local bin=${FLEET_CLAUDE_BIN:-claude} v
+  v=$(python3 - "$bin" "$DESKTOP_MIN_CLAUDE" <<'PY' 2>/dev/null
+import re, subprocess, sys
+try:
+    out = subprocess.run([sys.argv[1], "--version"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL).stdout
+except Exception:
+    out = ""
+m = re.search(r"\d+(?:\.\d+)+", out)
+if not m:
+    print("unknown"); sys.exit(1)
+key = lambda s: tuple(int(x) for x in s.split("."))
+print(m.group(0)); sys.exit(0 if key(m.group(0)) >= key(sys.argv[2]) else 1)
+PY
+  ) && { echo "OK claude $v"; return 0; }
+  echo "FAIL claude ${v:-unknown}: --needs desktop needs Claude Code $DESKTOP_MIN_CLAUDE or later (hook onFailure)"; return 1
+}
+dk_lanes() { # live roster rows with needs desktop, and any session on the desk tmux socket
+  local rows alive live= n sess
+  rows=$(jq -r 'to_entries[] | select((.value|type)=="object")
+    | select(((.value.needs // "") | split(",") | index("desktop")) and ((.value.status // "live") | IN("parked","done") | not))
+    | .key' "$ROSTER" 2>/dev/null || true)
+  if [ -n "$rows" ]; then
+    alive=$(lanes_alive)
+    while IFS= read -r n; do
+      [ -n "$n" ] || continue
+      if grep -qxF -- "$n" <<< "$alive"; then live="${live:+$live, }$n"; fi
+    done <<< "$rows"
+  fi
+  sess=$(tmux -L "${FLEET_DESK_TMUX_SOCKET:-fleet-desk}" list-sessions -F '#{session_name}' 2>/dev/null | paste -sd, - || true)
+  if [ -n "$live$sess" ]; then
+    echo "FAIL desktop lanes: ${live:+live in the roster: $live}${live:+${sess:+; }}${sess:+sessions on tmux -L ${FLEET_DESK_TMUX_SOCKET:-fleet-desk}: $sess}; one desktop lane at a time"
+    return 1
+  fi
+  echo "OK desktop lanes none live"
+}
+dk_goal() { # goal file -> desktop.apps is a non-empty list of names
+  local g=$1 apps
+  if [ -z "$g" ] || [ ! -r "$g" ]; then echo "FAIL goal: --needs desktop needs a goal file with desktop.apps (the apps the lane may use)"; return 1; fi
+  apps=$(jq -er '.desktop.apps | select(type=="array" and length>0 and all(.[]; type=="string" and length>0)) | join(",")' "$g" 2>/dev/null) || {
+    echo "FAIL goal $g: no desktop.apps (a non-empty list of app names); --needs desktop needs it"; return 1; }
+  echo "OK goal desktop.apps $apps"
+}
+desktop_preflight() { # cmd_launch locals: refuse before anything starts; the lock is held until the roster row is written
+  desktop_lock_take
+  local line
+  [ "$cli" = claude ] || die "--needs desktop needs claude (selected CLI: $cli)"
+  [ "$transport" = tmux ] || die "--needs desktop: transport must be tmux (got $transport)"
+  if [ "$relaunch" = 1 ] || [ -n "${move_stage:-}" ]; then
+    die "--needs desktop: a desktop lane does not reopen (its computer-use lock and app approvals are per session); launch a fresh one through ROUTE"
+  fi
+  line=$(dk_lanes) || die "--needs desktop: ${line#FAIL }"
+  line=$(dk_goal "$gpath") || die "--needs desktop: ${line#FAIL }"
+  line=$(dk_claude) || die "--needs desktop: ${line#FAIL }"
+  line=$(dk_host) || die "--needs desktop: ${line#FAIL }"
+}
+cmd_desktop() { # fleet desktop check [--goal FILE]: read-only, any role
+  local sub=${1:-} goal= rc=0 d pid
+  [ "$sub" = check ] || die "usage: fleet desktop check [--goal FILE]"
+  shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --goal) [ $# -ge 2 ] || die "--goal needs a file"; goal=$2; shift 2 ;;
+      *) die "usage: fleet desktop check [--goal FILE]" ;;
+    esac
+  done
+  need jq
+  dk_host || rc=1
+  dk_claude || rc=1
+  d=$(desktop_lock_dir)
+  if [ -d "$d" ]; then
+    pid=$(cat "$d/pid" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo "FAIL lock held by pid $pid ($d)"; rc=1
+    else echo "OK lock stale (pid ${pid:-none} gone; the next launch takes it over)"; fi
+  else
+    echo "OK lock free"
+  fi
+  dk_lanes || rc=1
+  [ -z "$goal" ] || dk_goal "$goal" || rc=1
+  echo "NOT CHECKED grants: Screen Recording and Accessibility for Terminal.app are asked of a desktop lane's claude, never read from the TCC database"
+  return "$rc"
+}
+
 cmd_launch() {
   local original_argv=("$@")
   local cli= needs= model= effort= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
@@ -1200,13 +1329,14 @@ cmd_launch() {
       case " $old_gone " in *" $upname "*) die "$(FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_desks_retired.py" describe "$upname")" ;; esac ;;
   esac
   # Browser follows normal CLI selection. Monitor picks Claude for a fresh implicit launch.
-  local clirole=${role:-worker} need1 clisrc=flag browser_needed=0 monitor_needed=0
+  local clirole=${role:-worker} need1 clisrc=flag browser_needed=0 monitor_needed=0 desktop_needed=0
   [ "$mode" != desk ] || clirole=${role:-decide}
   for need1 in ${needs//,/ }; do
     case $need1 in
       browser) browser_needed=1 ;;
       monitor) monitor_needed=1 ;;
-      *) die "unknown --needs $need1 (browser, monitor)" ;;
+      desktop) desktop_needed=1 ;;  # issue #935
+      *) die "unknown --needs $need1 (browser, monitor, desktop)" ;;
     esac
   done
   # issue #754: clisrc says where the CLI came from (flag, roles.toml, kit, fallback, roster) and goes on the roster row
@@ -1264,6 +1394,10 @@ cmd_launch() {
       clisrc=fallback cliwant=$cli
       clireason="--needs monitor runs on claude only ([cli] $clirole is $cli)"; cli=claude
     fi
+    if [ "$desktop_needed" = 1 ] && [ "$cli" != claude ]; then  # issue #935: computer use is a Claude Code feature
+      clisrc=fallback cliwant=$cli
+      clireason="--needs desktop runs on claude only ([cli] $clirole is $cli)"; cli=claude
+    fi
   fi
   local clirecsrc=$clisrc
   if [ "$clisrc" = fallback ]; then
@@ -1286,6 +1420,9 @@ cmd_launch() {
   fi
   if [ "$monitor_needed" = 1 ] && [ "$cli" != claude ]; then
     die "--needs monitor needs claude (selected $clisrc CLI: $cli)"
+  fi
+  if [ "$desktop_needed" = 1 ] && [ "$cli" != claude ]; then
+    die "--needs desktop needs claude (selected $clisrc CLI: $cli)"
   fi
   case $cli in claude|codex|opencode|kiro|agy) ;; *) die "unknown --cli $cli (claude|codex|opencode|kiro|agy)" ;; esac
   need jq
@@ -1431,6 +1568,8 @@ cmd_launch() {
     fi
     gpath=${gpath:-$previous_goal}
   fi
+  # issue #935: --needs desktop checks under the one-desktop-lane lock, before any open or tmux call that starts something
+  [ "$desktop_needed" = 0 ] || desktop_preflight
   [ "$role" != worker ] || mgoal=$gpath
   if [ -n "$gpath" ] && [ "$mode" != goal ]; then
     goal_note="FLEET_GOAL_FILE names $gpath. Read that living goal file before taking another action."
@@ -2386,6 +2525,7 @@ EOF
     [ -z "$agyadir" ] || printf '## agy agent %s\n%s\n' "$agyadir/.agents/agents/$agyagent.md" "$agytext"
     [ "$cli" != claude ] || printf '## settings %s\n%s\n' "$rset" "$rsetjson"
     printf '## tmux %s\n' "$tmcmd"
+    desktop_lock_release
     return 0
   fi
 
@@ -2483,6 +2623,7 @@ EOF
   if [ -n "$needs" ]; then
     roster_merge "$name" "$(jq -n --arg needs "$needs" '{needs:$needs}')"
   fi
+  desktop_lock_release  # issue #935: the row now says needs=desktop, so the next launch's live-lane check sees this one
   local goal=n/a
   if [ "$mode" = goal ]; then goal=unverified; fi
   # issue #374: the account-dialog watcher, before the proof (which may stop at that dialog); nothing while it is off
@@ -3743,6 +3884,7 @@ case $sub in
     exec python3 "$ROOT/lib/fleet_doctor.py" "$@" ;;
   skills) exec python3 "$ROOT/lib/fleet_skill_local.py" "$@" ;;
   reground) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_reground.py" "$@" ;;  # issue #818: read every source before recommending, read-only  # fleet skills local|path <name> (issue #82), read-only
+  desktop) cmd_desktop "$@" ;;  # issue #935: fleet desktop check, read-only
   mcp) exec python3 "$ROOT/lib/fleet_mcp_direct.py" "$@" ;;  # fleet mcp ls|check|path|resolve (issue #87), read-only
   app) exec python3 "$ROOT/lib/fleet_app.py" "$@" ;;
   ui) exec env FLEET_UI_FLEET_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_ui.py" "$@" ;;  # fleet ui [open|build|serve|url]: the fleet UI (#124) and its hub: one port, one token
