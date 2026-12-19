@@ -167,6 +167,8 @@ Issue #140: `openedAt`, `refreshedAt` (null until the asker refreshes), `ageText
 `policy` (#552): the PR action policy row that prefilled the rec, `{row, action, letter, rule, askerRec, note?, body?}`
 (`letter` null when no option offers the action); null when no row fit or the call has no PR facts. It only moved the
 rec; nothing posts until the human picks.
+`version` (#989): the same value `fleet decisions pick --version` checks. Send it back with the answer, so a click on a
+card that changed since it was drawn is refused. An older hub sends none.
 
 The open rows of `decisions.jsonl` (`status: "open"`), oldest first. `options` comes from the stored `options`, or
 from the question text when it is empty (`fleet_decisions.split_inline`, then `fleet_mesh.parse_option`). In that
@@ -189,13 +191,18 @@ checks, so both pages leave the same state. Errors are `{"error": "<sentence>"}`
 | `POST /decide/api/refresh/choose` | `{"id": "Q342", "choice": "B"}` | `{"ok", "id", "choice"}` |
 | `POST /decide/api/refresh/confirm`, only after choosing B | `{"id": "Q342"}` | the recorded answer |
 
-### `POST /api/v1/calls/<id>/answer` with body `{"letter": "a"}` or `{"text": "free form"}`
+### `POST /api/v1/calls/<id>/answer` with body `{"letter": "a"}` or `{"text": "free form"}`, plus `"version"`
 
 This types the answer into the pane of the `decide` desk, through the same path as `/input` with `submit: true`. A
 letter types `<num><letter>` (`342a`). Text types `<id>: <text>` (`Q342: free form`). The response is `/input`'s, plus
 `{"typed": "<what was typed>"}`. This route never writes the decisions log; DECIDE records the answer as it does for any
 answer the human types (Q339). `404 {"error":"no_call"}` when the id is not open. `400 {"error":"bad_letter"}` when the
 letter is not one of the call's options.
+
+`version` (#989) is the one on the card the human clicked. `409 {"error":"stale_version"}` when the call changed or was
+closed since; nothing is typed, and the client reloads the calls. The check and the typing run under the store's lock, so
+the call cannot change between them. Without `version` only the id and the letter are checked, as before; `400
+{"error":"bad_body"}` when it is not a string or is empty. `/health` lists `answer-version` when the hub checks it.
 
 ## DECIDE chat
 

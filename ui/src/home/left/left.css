@@ -1,0 +1,35 @@
+/* Left column of the three-column home (#989): calls waiting and sessions. Colours come from styles/tokens.css. */
+.left-list { list-style: none; margin: 0 -8px; padding: 0; } /* row text lines up with the label; the hover fill reaches past it */
+.left-list button, .sess-fold { font: inherit; color: inherit; background: none; border: 0; text-align: left; cursor: pointer; }
+.home .left-list button:focus-visible { outline-offset: -2px; }
+.left-note { min-height: 1.45em; margin-top: 6px; overflow-wrap: anywhere; }
+.left-note-error { color: var(--err); }
+
+.wait-row { display: flex; align-items: stretch; min-height: 32px; margin-bottom: 4px; border-radius: 6px; }
+.wait-row:hover, .wait-row:focus-within, .wait-row:has([aria-current]) { background: var(--bg-raised); }
+.wait-q { flex: 1 1 auto; min-width: 0; padding: 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-radius: 6px; }
+.wait-rec { flex: 0 0 auto; box-sizing: border-box; display: flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 64px; max-width: 48%;
+            padding: 0 8px; border-radius: 6px; }
+.left-list .wait-rec { color: var(--fg-muted); }
+.left-list .wait-rec-live { color: var(--accent); font-weight: 500; }
+.wait-rec-live:hover { text-decoration: underline; }
+.wait-rec-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wait-tip { position: fixed; z-index: 50; box-sizing: border-box; max-height: 50vh; overflow: hidden; padding: 10px 12px;
+            display: grid; gap: 6px; background: var(--bg-raised); color: var(--fg); border: 1px solid var(--border);
+            border-radius: var(--radius); font-size: var(--text-sm); line-height: 1.5; overflow-wrap: anywhere; pointer-events: none; }
+.wait-tip-q { white-space: pre-wrap; }
+
+.sess-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 30px; padding: 0 8px; border-radius: 6px; white-space: nowrap; }
+.sess-row:hover, .sess-row[aria-current] { background: var(--bg-raised); }
+.sess-dot { flex: 0 0 auto; box-sizing: border-box; width: 7px; height: 7px; border-radius: 50%; }
+.sess-row[data-state="working"] .sess-dot { background: var(--working); }
+.sess-row[data-state="waiting"] .sess-dot { background: var(--warn); }
+.sess-row[data-state="idle"] .sess-dot { border: 1.5px solid var(--idle); }
+.sess-row[data-state="parked"] .sess-dot { height: 2px; border-radius: 0; background: var(--parked); }
+.sess-name { flex: 1 1 0; min-width: 5em; overflow: hidden; text-overflow: ellipsis; }
+.sess-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--fg-muted); }
+.sess-row[data-state="waiting"] .sess-text { color: var(--warn); }
+.sess-row[data-state="parked"] .sess-name { color: var(--fg-muted); }
+.sess-fold { min-height: 30px; margin: 0 -8px; padding: 0 8px 0 23px; color: var(--fg-muted); border-radius: 6px; }
+.sess-fold:hover { color: var(--fg); }
+.sess-parked { max-height: 40vh; overflow-y: auto; }

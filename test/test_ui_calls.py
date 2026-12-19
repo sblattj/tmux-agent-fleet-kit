@@ -112,6 +112,66 @@ class TestCalls(UiCase):
         self.assertEqual(fake.calls, [])
         self.assertEqual(self._files(), before)
 
+    def _answer(self, cid, body):
+        """(status, error code, what was typed) of one POST /calls/<cid>/answer."""
+        fake = FakeInput()
+        with mock.patch.object(fleet_ui_input, "type_input", fake):
+            status, out, _ = fleet_ui_api.dispatch("POST", "/calls/%s/answer" % cid, {}, body, self.ctx())
+        return status, out.get("error"), [c[1] for c in fake.calls]
+
+    def _rewrite(self, cid, **change):
+        path = os.path.join(self.state, "decisions.jsonl")
+        with open(path, encoding="utf-8") as f:
+            rows = [json.loads(ln) for ln in f if ln.strip()]
+        with open(path, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(dict(r, **change) if r["id"] == cid else r) + "\n")
+
+    def test_the_version_on_the_card_answers_and_a_stale_one_types_nothing(self):
+        card = fleet_ui_calls.calls(self.ctx())[1]["calls"][0]
+        seen = card["version"]
+        self.assertEqual(self._answer("Q901", {"letter": "a", "version": seen}), (200, None, ["901a"]))
+        self.assertEqual(self._answer("Q901", {"text": "later", "version": seen}), (200, None, ["Q901: later"]))
+        self._rewrite("Q901", at="2026-11-30T20:00:00Z")
+        stale = (409, "stale_version", [])
+        self.assertEqual(self._answer("Q901", {"letter": "a", "version": seen}), stale)
+        self.assertEqual(self._answer("Q901", {"text": "later", "version": seen}), stale)
+        self.assertEqual(self._answer("Q901", {"letter": "a"}), (200, None, ["901a"]))  # an older client
+        now = fleet_ui_calls.calls(self.ctx())[1]["calls"][0]["version"]
+        self.assertNotEqual(now, seen)
+        self._rewrite("Q901", status="answered", answer="a")
+        self.assertEqual(self._answer("Q901", {"letter": "a", "version": now}), stale)
+        self.assertEqual(self._answer("Q901", {"letter": "a"}), (404, "no_call", []))
+        self.assertEqual(self._answer("Q999", {"letter": "a", "version": now}), (404, "no_call", []))
+
+    def test_no_writer_gets_in_between_the_check_and_the_typing(self):
+        import fcntl
+        path = os.path.join(self.state, "decisions.jsonl")
+        held = []
+
+        def typing(ctx, name, text, submit):
+            with open(path + ".lock", "a") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held.append(False)
+                except OSError:
+                    held.append(True)
+            return 200, {"ok": True}
+        seen = fleet_ui_calls.calls(self.ctx())[1]["calls"][0]["version"]
+        with mock.patch.object(fleet_ui_input, "type_input", typing):
+            fleet_ui_calls.answer(self.ctx(), "Q901", "a", None, seen)
+            fleet_ui_calls.answer(self.ctx(), "Q901", "a", None)  # the control: no version, no lock
+        self.assertEqual(held, [True, False])
+
+    def test_version_is_the_one_a_pick_checks(self):
+        import fleet_decisions
+        mine = {c["id"]: c["version"] for c in fleet_ui_calls.calls(self.ctx())[1]["calls"]}
+        self.assertEqual(mine, {c["id"]: c["pickVersion"] for c in fleet_decisions.open_cards()[0]})
+
+    def test_a_version_that_is_not_one_is_refused(self):
+        for bad in ("", 3, True, ["x"]):
+            self.assertEqual(self._answer("Q901", {"letter": "a", "version": bad}), (400, "bad_body", []), bad)
+
     def test_feature_is_listed(self):
         feats = fleet_ui_api.features()
         self.assertIn("calls", feats)
@@ -121,7 +181,12 @@ class TestCalls(UiCase):
     def test_end_to_end_answer_through_the_stub_tmux(self):
         before = self._files()
         with self.hub() as h:
-            code, body, _ = h.post("/api/v1/calls/Q901/answer", {"letter": "a"})
+            _, listed, _ = h.get("/api/v1/calls")
+            seen = {c["id"]: c["version"] for c in listed["calls"]}
+            code, body, _ = h.post("/api/v1/calls/Q901/answer", {"letter": "a", "version": "0" * 32})
+            self.assertEqual((code, body["error"]), (409, "stale_version"))
+            self.assertNotIn("901a", "".join(self.panes()["%3"]["lines"]))
+            code, body, _ = h.post("/api/v1/calls/Q901/answer", {"letter": "a", "version": seen["Q901"]})
             self.assertEqual(code, 200, body)
             self.assertEqual(body["typed"], "901a")
             code, body, _ = h.post("/api/v1/calls/Q902/answer", {"text": "mint, but darker"})
