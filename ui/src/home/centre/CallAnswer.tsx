@@ -25,7 +25,7 @@ const subscribe = (f: () => void) => {
   return () => void listeners.delete(f);
 };
 /** One version of one call: a changed call starts free again. */
-const keyOf = (c: CallCard) => JSON.stringify([c.id, c.version ?? [c.question, c.options, c.refreshedAt]]);
+const keyOf = (c: CallCard) => JSON.stringify([c.call, c.version]);
 
 /** For tests: forget every answer. */
 export function resetAnswers(): void {
@@ -59,12 +59,14 @@ export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer }): JSX.Eleme
   const s = useSyncExternalStore(subscribe, () => states.get(keyOf(c)) ?? FREE);
   const options = [...c.options.filter((o) => o.rec), ...c.options.filter((o) => !o.rec)];
   const closed = c.allow !== undefined && !c.allow.includes("pick");
+  // Without a version the hub can't refuse an answer to a call that changed since, so nothing is sent from here.
+  const unchecked = !c.version;
   const downsides = options.filter((o) => o.downside);
   return (
-    <section className={c.live ? "dc-call" : "dc-call dc-call-done"} aria-label={`Call ${c.id}`}>
+    <section className={c.live ? "dc-call" : "dc-call dc-call-done"} aria-label={`Call ${c.call}`}>
       <div className="dc-head">
         <span className="dc-label">Answer card</span>
-        <span className="dc-cmd">fleet decisions pick {c.id}</span>
+        <span className="dc-cmd">fleet decisions pick {c.call}</span>
       </div>
       <div className="dc-question">{c.question}</div>
       <div className={c.stale ? "dc-meta dc-warn" : "dc-meta"}>
@@ -78,7 +80,7 @@ export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer }): JSX.Eleme
               key={o.letter}
               type="button"
               className={o.rec ? "dc-option dc-rec" : "dc-option"}
-              disabled={s.locked || closed}
+              disabled={s.locked || closed || unchecked}
               onClick={() => void answerOnce(c, o.letter, p.onAnswer)}
             >
               {o.text}
@@ -89,6 +91,12 @@ export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer }): JSX.Eleme
       )}
       {c.live && options.length === 0 && <div className="dc-meta">Answer in the box below: {c.num}: your words</div>}
       {c.live && closed && <div className="dc-meta">The facts behind this call changed, so it can't be picked here.</div>}
+      {c.live && !closed && unchecked && options[0] && (
+        <div className="dc-meta">
+          This call can't be checked for changes, so its buttons are off. Answer in the box below, like {c.num}
+          {options[0].letter}.
+        </div>
+      )}
       {c.live &&
         downsides.map((o) => (
           <div key={o.letter} className="dc-meta">
