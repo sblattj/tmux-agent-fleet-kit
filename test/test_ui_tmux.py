@@ -147,6 +147,15 @@ class TestRender(unittest.TestCase):
         self.assertNotIn("$", out)
         self.assertIn("out", out)
 
+    def test_burn_billions(self):
+        out = "\n".join(self.m.render_burn({"totals": {"h24": {"cacheRead": 1443700000}}}, 40))
+        self.assertIn("1.44B", out)
+
+    def test_outbox_rec_survives_a_long_chat_name(self):
+        rows = [{"id": "d1", "chat": "email: " + "x" * 80, "topic": "T", "rec": "copy: waits on DECIDE's card"}]
+        out = "\n".join(self.m.render_outbox(rows, 30))
+        self.assertIn("copy", out)
+
     def test_burn_before_3d_and_7d_exist(self):
         out = "\n".join(self.m.render_burn({"totals": {"h1": {"in": 5}, "h24": {"in": 9}}}, 40))
         self.assertIn("3d", out)

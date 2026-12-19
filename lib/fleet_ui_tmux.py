@@ -63,6 +63,8 @@ def fleet_bin():
 
 
 def human(n):
+    if n >= 999.5e6:
+        return "%.2fB" % (n / 1e9)
     return "%.1fM" % (n / 1e6) if n >= 999500 else "%dk" % round(n / 1e3) if n >= 1000 else str(n)
 
 
@@ -115,7 +117,7 @@ def render_outbox(rows, width):
         out.append(clip(topic, width))
         for r in items:
             rec = (r.get("rec") or "").split(":")[0].strip() or "-"
-            out.append(clip("  \u2192 %s: %s" % (r.get("chat") or r.get("id") or "", rec), width))
+            out.append(clip("  %-5s \u2192 %s" % (rec, r.get("chat") or r.get("id") or ""), width))  # rec first: never clipped
     out.append(clip(SEND_NOTE, width))
     return out
 
@@ -200,11 +202,18 @@ def panel_lines(name, width, height):
         data, width)
 
 
-def paint(label, lines, width, height, stream=sys.stdout):
+def paint(label, lines, width, height, stream=None):
+    """Each row placed with a cursor move and cleared to the end, never a newline at the last row: the pane never
+    scrolls, so the header and the newest rows stay on screen."""
+    stream = stream or sys.stdout
     head = clip("%s  %s" % (label, time.strftime("%H:%M:%S")), width)
-    body = lines[:max(0, height - 1)] if len(lines) > height - 1 else lines
-    stream.write("\033[H\033[2J" + "\033[2m" + head + "\033[0m\n" + "\n".join(body) + "\n")
-    stream.flush()
+    rows = ["\033[2m" + head + "\033[0m"] + [clip(x, width) for x in lines[:max(0, height - 1)]]
+    out = ["\033[H"] + ["\033[%d;1H%s\033[K" % (i + 1, r) for i, r in enumerate(rows)] + ["\033[J"]
+    try:
+        stream.write("".join(out))
+        stream.flush()
+    except BrokenPipeError:
+        sys.exit(0)
 
 
 def size():
