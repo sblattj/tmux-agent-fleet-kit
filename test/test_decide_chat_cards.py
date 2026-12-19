@@ -197,6 +197,24 @@ class TestCards(ChatCase):
         again = self.page(after=nxt["cursor"], now="2026-12-01T10:50:00Z")
         self.assertEqual((again["cards"], again["patches"]), ([], []))
 
+    def test_a_call_written_late_with_an_earlier_stamp_still_arrives(self):
+        self.write_records([rec("user", "u1", "2026-12-01T10:00:00Z", "hi")])
+        first = self.page(now="2026-12-01T10:30:00Z")
+        self.write_calls([call_row("Q904", "2026-12-01T10:29:50Z")])
+        nxt = self.page(after=first["cursor"], now="2026-12-01T10:30:05Z")
+        self.assertEqual([c["id"] for c in nxt["cards"]], ["Q904"])
+
+    def test_follow_does_not_repeat_an_unchanged_call(self):
+        self.write_records([rec("user", "u1", "2026-12-01T10:00:00Z", "hi")])
+        self.write_calls([call_row("Q905", "2026-01-01T00:00:00Z")])
+        import fleet_decide_chat
+        first = fleet_decide_chat.chat(self.ctx())
+        self.write_calls([call_row("Q905", fleet_decide_chat._now_iso())])
+        p = self.cli("--follow", "--polls", "3", "--interval", "0.2", "--after", first["cursor"])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        ids = [json.loads(ln).get("id") for ln in p.stdout.splitlines()]
+        self.assertEqual(ids.count("Q905"), 1)
+
     def test_a_foreign_cursor_resets(self):
         self.write_records([rec("user", "u1", "2026-12-01T10:00:00Z", "hi")])
         body = self.page(after="other-session:12:2026-12-01T10:00:00Z")

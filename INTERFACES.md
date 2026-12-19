@@ -613,6 +613,11 @@ fleet decisions chat [--json] [--after CURSOR] [--limit N] [--follow [--interval
                                          from another session, past the file end or mid-line resets to a first read. --follow polls
                                          every --interval (default 1 s) and prints NDJSON: each card, each patch (with patch: true),
                                          then {"type": "cursor", cursor, reset}; --polls N stops after N polls. Plain: one line per card.
+                                         A client upserts call cards and patches by id (a patch for an id it lacks is inserted): an
+                                         --after read looks 30 s back past its cursor for calls, so a row stamped just before it was
+                                         written still arrives and an unchanged one may come again; --follow drops those repeats.
+                                         Chart cards appear only when the desk writes a fleet-chart block; the desk rules do not ask
+                                         for one yet.
 fleet decisions refresh-call <id> [--note N] [--host H] [--ttl D] [--recheck-after T] [--by NAME]   the asker's shell route to
                                          decision_refresh (#140), for a lane whose session predates the tool; --host (#471) reads the
                                          pinned ref on H (github, bitbucket, gitlab, ado or a prSweep host name) and keeps H

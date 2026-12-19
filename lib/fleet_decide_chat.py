@@ -17,7 +17,8 @@ lib/fleet_ui_transcript.py) and the calls in decisions.jsonl, and returns one or
 Every card has id, type and at. Ids are stable across reads: a text block that splits into parts gives
 "<block id>/<n>". The cursor is "<sessionId>:<byte offset>:<read time>"; a read with after=<cursor> returns only
 cards from lines appended since and calls opened since, plus `patches`: the call cards opened before the cursor
-whose state changed since. Read-only; Python 3.9+ stdlib only.
+whose state changed since. A client upserts call cards and patches by id (a patch for an id it lacks is inserted):
+an --after read looks OVERLAP_S back for calls, so one may come again. Read-only; Python 3.9+ stdlib only.
 """
 import argparse
 import datetime
@@ -38,6 +39,9 @@ import fleet_ui_transcript as tr  # noqa: E402
 EXTRA_NOTICES = ("Another Claude session sent a message:", "<cross-session-message", "<pasted_content",
                  "[sent ", "<fleet-")
 CHART_INFO = "fleet-chart"
+# Seconds an --after read looks back past its cursor for calls: a row stamped just before it is written (a desk
+# merge, a slow writer) still arrives. Call cards and patches are upserts by id, so a repeat is harmless.
+OVERLAP_S = 30
 MONEY = re.compile(r"[$\u20ac\u00a3\u00a5]|\b(usd|eur|gbp|dollars?|cents?)\b", re.I)
 FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})\s*([^`\s]*)")
 SEP_CELL = re.compile(r"^\s*(:?)-{1,}(:?)\s*$")
@@ -303,7 +307,7 @@ def chat(ctx, after=None, limit=200, now=None):
         lines, _ = tr.read_lines(path, cur[1])
         end = lines[-1][0] if lines else cur[1]
         cards = [c for r in _records(lines) for c in record_cards(r)]
-        since = cur[2]
+        since = cur[2] - OVERLAP_S
         calls, patches = [], []
         for row in rows:
             opened, changed = _ts(row.get("at")), changed_at(row)
@@ -376,14 +380,19 @@ def main(argv):
             for c in body["cards"] + body["patches"]:
                 print(plain(c, body["decide"]))
         return 0
-    cursor, n = a.after, 0
+    cursor, n, sent = a.after, 0, {}
     try:
         while True:
             body = chat(ctx, after=cursor, limit=limit)
-            for c in body["cards"]:
-                print(json.dumps(c))
-            for c in body["patches"]:
-                print(json.dumps(dict(c, patch=True)))
+            if body["reset"]:
+                sent = {}
+            for c, patch in [(c, False) for c in body["cards"]] + [(c, True) for c in body["patches"]]:
+                sig = json.dumps({k: v for k, v in c.items() if k != "ageText"}, sort_keys=True)  # ages tick
+                if c["type"] == "call" and sent.get(c["id"]) == sig:
+                    continue  # the overlap read it again unchanged
+                if c["type"] == "call":
+                    sent[c["id"]] = sig
+                print(json.dumps(dict(c, patch=True) if patch else c))
             print(json.dumps({"type": "cursor", "cursor": body["cursor"], "reset": body["reset"]}))
             sys.stdout.flush()
             cursor = body["cursor"] or cursor
