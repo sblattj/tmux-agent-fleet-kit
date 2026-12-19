@@ -37,8 +37,9 @@ import fleet_ui  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP_DIR = os.path.join(ROOT, "ui", "src-tauri")
 
-# One row per entry in the app's Desks menu (Cmd/Ctrl+Alt+<key>; Cmd/Ctrl+0..9 belong to the Fleet UI's own tabs),
-# in menu order. `tab` is the hub tab that shows it (a desk inside
+# One row per entry the app's Desks menu can have (Cmd/Ctrl+Alt+<key>, on Windows Ctrl+Shift+<key>; Cmd/Ctrl+0..9
+# belong to the Fleet UI's own tabs), in menu order. listed_desks() leaves out the ones this fleet no longer has.
+# `tab` is the hub tab that shows it (a desk inside
 # another page, like Lesson, shares its tab); `pane` is the same thing in the pane.
 DESKS = [
     {"name": "decisions", "title": "Decisions", "server": "ui", "tab": "decide", "anchor": "", "key": "1",
@@ -142,11 +143,19 @@ def alive(url):
         return False
 
 
+def listed_desks():
+    """The DESKS this fleet has (#984): a tab of a desk that 1.0 retired is out, unless the fleet still runs it
+    (fleet_desks_retired.gone: the retired record, then the roster)."""
+    import fleet_roles
+    gone = fleet_roles.gone_roles()
+    return [d for d in DESKS if d["tab"] not in gone]
+
+
 def desks():
     up = {s: read_url(s) for s in SERVERS}
     ok = {s: alive(u) for s, u in up.items()}
     out = []
-    for d in DESKS:
+    for d in listed_desks():
         u = up[d["server"]]
         out.append({"name": d["name"], "title": d["title"], "key": d["key"], "pane": d["pane"],
                     "server": d["server"], "url": tab_url(u, d["tab"], d["anchor"]) if u else None,
@@ -245,6 +254,7 @@ def notify(dry_run=False):
         seen = _load_seen(f)
         quiet_calls = _decisions_notifies_itself()
         notes, mark = [], []
+        has_lesson = any(d["name"] == "lesson" for d in listed_desks())  # #984: no "Open Lesson" without the menu item
         for cid, title, body in candidates():
             if cid.startswith("lessons:"):
                 new = [l for l in body if "lesson:%s" % l not in seen]
@@ -252,8 +262,9 @@ def notify(dry_run=False):
                     continue
                 mark += ["lesson:%s" % l for l in new]
                 notes.append({"id": "%s:%s" % (cid, new[0]), "title": title,
-                              "body": "%d new lesson row(s). Open Lesson, or in the pane: fleet learn lesson --topic %s"
-                                      % (len(new), cid.split(":", 1)[1])})
+                              "body": "%d new lesson row(s). %s: fleet learn lesson --topic %s"
+                                      % (len(new), "Open Lesson, or in the pane" if has_lesson else "In the pane",
+                                         cid.split(":", 1)[1])})
             elif cid not in seen:
                 mark.append(cid)
                 if not quiet_calls:

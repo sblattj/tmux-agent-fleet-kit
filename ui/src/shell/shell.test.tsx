@@ -141,6 +141,16 @@ describe("layouts", () => {
     expect(container.querySelector('[data-layout="cmd"]')).toBeNull();
   });
 
+  test("MTR leaves out the pane of a retired desk (#984)", async () => {
+    const lanes = (await createMockApi().lanes()) as LanesState;
+    lanes.retired = ["watch"];
+    const { container } = render(<App api={api({ lanes: async () => structuredClone(lanes) })} />);
+    const b = await bar();
+    fireEvent.click(tab(b, "MTR"));
+    const ws = container.querySelector('[data-layout="mtr"]')!;
+    expect(Array.from(ws.children).map((e) => e.getAttribute("data-lane"))).toEqual(["BROWSE"]);
+  });
+
   test("LRN shows LEARN full", async () => {
     const { container } = render(<App api={api()} />);
     const b = await bar();

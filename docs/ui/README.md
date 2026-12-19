@@ -33,10 +33,12 @@ fleet ui url          # the hub URL (token included) while the hub answers, else
 | Tab | Shows |
 |---|---|
 | **CMD** (Cmd/Ctrl+1, the default) | AUTH, short, top left over ROUTE. DECIDE is the full right column, with the call cards above its chat. |
-| **MTR** (Cmd/Ctrl+2) | WATCH and BROWSE side by side. |
-| **LRN** (Cmd/Ctrl+3) | LEARN, full size. |
-| one tab per live worker lane (Cmd/Ctrl+4..9) | The lane's chat or terminal, the composer, and the "tell ROUTE" box. |
+| **MTR** (only while the fleet runs WATCH or BROWSE) | WATCH and BROWSE side by side. |
+| **LRN** (only while the fleet runs LEARN) | LEARN, full size. |
+| one tab per live worker lane | The lane's chat or terminal, the composer, and the "tell ROUTE" box. |
 
+- Cmd/Ctrl+1..9 picks a tab by its place in the bar. 1.0 retired WATCH, BROWSE and LEARN, so on a 1.x fleet the lanes
+  start at 2. A fleet that still runs them keeps MTR and LRN, and its lanes start at 4.
 - Each lane tab has a status dot: green pulsing = working, grey = idle, amber = waiting on you (it asked an open
   call), dim outline = parked or gone. A blue pill shows the lane's unread inbox count.
 - Parked workers have no tab. A worker whose pane is gone keeps its tab, with a dim dot, until the roster drops it.

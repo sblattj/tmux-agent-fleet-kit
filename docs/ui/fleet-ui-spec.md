@@ -7,7 +7,7 @@ Umbrella issue: #124. API contract: [api-v1.md](api-v1.md).
 | Call | Answer |
 |---|---|
 | Q336 rendering | A rich chat view built from each lane's transcript (messages, collapsible tool calls, diffs). Input goes into the lane's tmux pane. Each tab has a raw-terminal toggle. Codex and OpenCode lanes start terminal-only. |
-| Q337 layout | About 3 fixed tabs. **CMD** = ROUTE and DECIDE side by side, the default tab 0. **MTR** = WATCH and BROWSE. **LRN** = LEARN, full screen. Lane tabs follow: large, clickable, each with a status dot and an unread count. |
+| Q337 layout | About 3 fixed tabs. **CMD** = ROUTE and DECIDE side by side, the default tab 0. **MTR** = WATCH and BROWSE. **LRN** = LEARN, full screen. MTR and LRN show only while the fleet still runs their desks, which 1.0 retired (#984). Lane tabs follow: large, clickable, each with a status dot and an unread count. |
 | Q338 AUTH | CMD has a short AUTH pane top left over ROUTE, with DECIDE as the full right column (today's deskA). A big sign-in-number banner shows over any tab. |
 | Q339 calls | Open DECIDE calls render as cards with one button per option, (rec) marked. A click types the short answer (`339a`) into DECIDE's pane. A text box takes free-form answers. Never write the decisions log directly. |
 | Q340 home | A `ui/` folder in the kit, opened with `fleet ui`, built with bun + Tauri 2. Public repo rules apply: issue first, no AI trailers, `test/test_privacy.sh` green. |
@@ -110,7 +110,8 @@ T3 Code patterns used as reference only (no code or assets copied):
   and the text stays in the box.
 - Status dots: green pulsing = working, grey = idle, amber = waiting on you, dim outline = parked or gone. The unread
   count is a pill on the tab.
-- Tabs: at least 44 px tall, large type, a keyboard shortcut per tab (Cmd/Ctrl+1..9), the CMD/MTR/LRN tabs first
+- Tabs: at least 44 px tall, large type, a keyboard shortcut per tab (Cmd/Ctrl+1..9), the CMD/MTR/LRN tabs (MTR and LRN
+  only while the fleet runs their desks, #984) first
   and visually set apart.
 - Each pane has a header (name, role, CLI, activity) and a chat/terminal toggle. CMD's AUTH pane is short (about a
   quarter of the height). DECIDE's column shows the call cards above DECIDE's own chat.

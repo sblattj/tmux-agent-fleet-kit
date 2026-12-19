@@ -109,6 +109,19 @@ def desks(entries):
     return out
 
 
+def retired(ctx, entries):
+    """The slots of the desks that are gone from this fleet (#984, fleet_desks_retired.gone, read from ctx.state). An
+    empty slot alone does not say: a retired desk keeps its roster row. With a damaged desks-off.json nothing starts
+    the four old desks, so all four."""
+    import fleet_desks_retired as fdr
+    path = ctx.path("desks-off.json")
+    off = _read_json(path) if os.path.exists(path) else {}
+    if not isinstance(off, dict):
+        return [d.lower() for d in fdr.RETIRED]
+    names = set(e["name"] for e in entries)
+    return [d.lower() for d in fdr.RETIRED if fdr.gone(d, names, off)]
+
+
 # ---------------------------------------------------------------- unread
 
 def unread(ctx, name):
@@ -275,7 +288,7 @@ def last_at(path):
 # ---------------------------------------------------------------- the endpoint
 
 def lanes(ctx):
-    """(200, {"desks": {...}, "lanes": [...]}) per api-v1.md "Lanes and desks"."""
+    """(200, {"desks": {...}, "retired": [...], "lanes": [...]}) per api-v1.md "Lanes and desks"."""
     entries = _roster(ctx)
     slots = desks(entries)
     desk_names = set(n for n in slots.values() if n)
@@ -316,4 +329,4 @@ def lanes(ctx):
             "at": e.get("at"),
             "lastAt": last_at(transcript_file(ctx, e)),
         })
-    return 200, {"desks": slots, "lanes": out}
+    return 200, {"desks": slots, "retired": retired(ctx, entries), "lanes": out}

@@ -56,6 +56,16 @@ class Base(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def seed_old_desks(self, retired=()):
+        """A fleet that came from 0.x: roster rows for the four old desks, a retired record for each in RETIRED."""
+        rows = {n: {"name": n, "role": n.lower(), "status": "parked", "cli": "claude", "at": "2026-11-30T18:00:00Z"}
+                for n in ("WATCH", "LEARN", "LISTEN", "BROWSE")}
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(rows, f)
+        with open(os.path.join(self.state, "desks-off.json"), "w") as f:
+            json.dump({n: {"since": "2026-12-01T00:00:00Z", "by": "fleet update", "why": None, "retired": True,
+                           "prior": None} for n in retired}, f)
+
     def run_fleet(self, *args, role=None):
         env = dict(self.env)
         if role:
@@ -92,8 +102,37 @@ class TestHumanOnly(Base):
         p = self.run_fleet("app", "urls", "--json")
         self.assertEqual(p.returncode, 0, p.stderr)
         rows = json.loads(p.stdout)
-        self.assertEqual([r["name"] for r in rows], [d["name"] for d in fa.DESKS])
+        self.assertEqual([r["name"] for r in rows], ["decisions", "route"])
         self.assertFalse(any(r["alive"] for r in rows))  # nothing serves in a fresh state
+
+
+class TestDesksOfThisFleet(Base):
+    """Issue #984: the Desks menu lists the desks this fleet has, not a fixed list."""
+
+    def listed(self):
+        p = self.run_fleet("app", "urls", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return [(r["name"], r["key"]) for r in json.loads(p.stdout)]
+
+    def test_a_new_1x_fleet_has_no_old_desks(self):
+        self.assertEqual(self.listed(), [("decisions", "1"), ("route", "5")])
+
+    def test_a_fleet_that_still_runs_them_keeps_them(self):
+        self.seed_old_desks()
+        self.assertEqual(self.listed(), [("decisions", "1"), ("learn", "2"), ("lesson", "3"), ("watch", "4"),
+                                         ("route", "5")])
+
+    def test_an_updated_fleet_drops_the_retired_ones_though_their_rows_stay(self):
+        self.seed_old_desks(retired=("WATCH", "LEARN", "LISTEN", "BROWSE"))
+        self.assertEqual(self.listed(), [("decisions", "1"), ("route", "5")])
+        self.seed_old_desks(retired=("LEARN",))  # each desk on its own record
+        self.assertEqual(self.listed(), [("decisions", "1"), ("watch", "4"), ("route", "5")])
+
+    def test_a_damaged_record_lists_none_of_them(self):
+        self.seed_old_desks()
+        with open(os.path.join(self.state, "desks-off.json"), "w") as f:
+            f.write("{not json")
+        self.assertEqual(self.listed(), [("decisions", "1"), ("route", "5")])
 
 
 class TestAppHubCallerGuard(Base):
@@ -254,6 +293,7 @@ class TestServeAndTunnel(Base):
         return r.status
 
     def test_serve_starts_the_hub_on_loopback(self):
+        self.seed_old_desks()
         p = self.run_fleet("app", "serve", "--json")
         self.assertEqual(p.returncode, 0, p.stderr)
         rows = {r["name"]: r for r in json.loads(p.stdout)}
@@ -293,6 +333,7 @@ class TestServeAndTunnel(Base):
         self.assertEqual(self.get(lp, "/learn/", "127.0.0.1:%d" % lp), 403)  # no token
 
     def test_stale_url_file_is_not_alive(self):
+        self.seed_old_desks()
         dead = free_port()
         with open(os.path.join(self.state, "ui.url"), "w") as f:
             f.write("http://127.0.0.1:%d/?t=old\n" % dead)
@@ -453,13 +494,25 @@ class TestAppParity(unittest.TestCase):
         self.assertIn('"CmdOrCtrl+0"', body)  # Cmd-0: the Fleet UI (<hub>/app/)
         self.assertIn("for n in 1..=9u8", body)  # Cmd-1..9: forwarded to the client's tab shortcuts
         self.assertIn('format!("CmdOrCtrl+{}", n)', body)
-        self.assertIn('format!("CmdOrCtrl+Alt+{}", d.key)', body)  # desk pages never take Cmd-<digit>
+        self.assertIn('desk_accel(cfg!(windows), &d.key)', body)  # desk pages never take Cmd-<digit>
+        accel = self.code.split("fn desk_accel(", 1)[1].split("\n}", 1)[0]
+        self.assertIn('"CmdOrCtrl+Alt+{}"', accel)  # macOS and Linux, unchanged
+        self.assertIn('"Ctrl+Shift+{}"', accel)  # Windows: Ctrl+Alt is AltGr there (#983)
         keys = [d["key"] for d in fa.DESKS]
         self.assertEqual(len(keys), len(set(keys)))
         for d in fa.DESKS:
             self.assertIn(d["server"], fa.SERVERS)
             self.assertTrue(d["pane"].startswith("fleet "), d)
             self.assertRegex(d["key"], r"^[1-9]$")
+
+    def test_windows_hears_the_shortcuts_while_the_page_has_focus(self):
+        """Issue #983: WebView2 keeps the keys, so the menu's own accelerators never fire; the app must ask for them.
+        A source check: only a Windows PC can press the keys (docs/ui/windows.md). The mapping has Rust tests."""
+        self.assertIn("add_AcceleratorKeyPressed(", self.code)
+        hook = self.code.split("fn hook_shortcuts(", 1)[1].split("\n}", 1)[0]
+        for want in ("shortcut_id(", "SetHandled(true)", "on_menu("):
+            self.assertIn(want, hook)
+        self.assertIn("hook_shortcuts(", self.code.split("fn main()", 1)[1])
 
     def test_tab_key_forward_is_pinned(self):
         # the exact event fe-shell handles; main.rs has Rust unit tests on the same string

@@ -135,7 +135,10 @@ class TestHub(Base):
         # a roster row and an answer whose text is HTML: the ROUTE board must show it as text
         with open(os.path.join(self.state, "roster.json"), "w") as f:
             json.dump({"lane-<b>x</b>": {"role": "worker", "cli": "claude", "status": "live",
-                                         "goal": "/tmp/<script>alert(1)</script>.json"}}, f)
+                                         "goal": "/tmp/<script>alert(1)</script>.json"},
+                       # a fleet that still runs the old desks, so every tab is in the strip (#984)
+                       "WATCH": {"role": "watch", "cli": "claude", "status": "parked"},
+                       "LEARN": {"role": "learn", "cli": "claude", "status": "parked"}}, f)
         with open(os.path.join(self.state, "decisions-log.jsonl"), "w") as f:
             f.write(json.dumps({"id": "Q7", "at": "2026-11-26T00:00:00Z", "asker": "lane-a",
                                 "verbatim": "<img src=x onerror=alert(1)>"}) + "\n")
@@ -179,6 +182,16 @@ class TestHub(Base):
             self.assertIn("fetch(BASE + path", src, f)
             self.assertNotRegex(src, r'fetch\("/', f)
             self.assertNotRegex(src, r'EventSource\("/', f)
+
+    def test_the_tab_strip_leaves_out_retired_desks(self):
+        with open(os.path.join(self.state, "desks-off.json"), "w") as f:
+            json.dump({n: {"retired": True, "prior": None} for n in ("WATCH", "LEARN")}, f)
+        strip = self.h.req("GET", "/route/", token="query")[1].split('id="fleet-tabs"', 1)[1].split("</nav>", 1)[0]
+        self.assertEqual(re.findall(r'href="/(\w+)/', strip), ["decide", "route"])
+        # an old bookmark still opens, with its own tab marked
+        body = self.h.req("GET", "/watch/", token="query")[1]
+        strip = body.split('id="fleet-tabs"', 1)[1].split("</nav>", 1)[0]
+        self.assertEqual(re.findall(r'href="/(\w+)/', strip), ["decide", "watch", "route"])
 
     def test_keep_alive_connection_moves_between_tabs(self):
         c = self.h.conn()
@@ -235,7 +248,7 @@ class TestHub(Base):
         self.assertIn("&lt;img src=x onerror=alert(1)&gt;", body)
         st, body, _ = self.h.req("GET", "/route/api/state")
         s = json.loads(body)
-        self.assertEqual([l["name"] for l in s["lanes"]], ["lane-<b>x</b>"])
+        self.assertEqual([l["name"] for l in s["lanes"]], ["LEARN", "WATCH", "lane-<b>x</b>"])
         self.assertEqual(s["log"][0]["id"], "Q7")
 
     def test_url_file_is_private_and_matches(self):
@@ -394,6 +407,9 @@ class TestGuards(Base):
 
 class TestAppPointsAtHub(Base):
     def test_desk_urls_are_hub_tabs(self):
+        with open(os.path.join(self.state, "roster.json"), "w") as f:  # a fleet that still runs LEARN and WATCH (#984)
+            json.dump({n: {"name": n, "role": n.lower(), "cli": "claude", "status": "parked"}
+                       for n in ("LEARN", "WATCH")}, f)
         h = Hub(self)
         try:
             p = self.run_fleet("app", "urls", "--json")
