@@ -1,8 +1,20 @@
 """The outbox's own sender for Jira: one approved draft becomes one comment on its issue (issue #709).
 
 The outbox's send verb starts it with the private snapshot of an approval that is already spent, the same way it starts the
-Messages sender. It posts the approved text once, as Jira wiki markup, to `<api>/rest/api/2/issue/<KEY>/comment` and
-follows nothing: no redirect, no proxy from the environment, no other origin.
+Messages sender. It posts the approved text once and follows nothing: no redirect, no proxy from the environment, no
+other origin. On Jira Cloud (jira.deployment cloud, or an *.atlassian.net api) it posts an ADF doc to
+`<api>/rest/api/3/issue/<KEY>/comment` (#945); on Server/Data Center (jira.deployment server, or any other host) Jira
+wiki markup to `<api>/rest/api/2/issue/<KEY>/comment`.
+
+Mentions (#945): a Jira draft names each person as `--mention "Full Name=accountid:ID"`, bound by send N like every
+mention (#731), and writes @First outside code. On Cloud each becomes an ADF mention node with that accountId. Nothing
+is posted (exit 3) when an @Name has no mention (mention-loose), a mention is never used (mention-unused) or malformed
+(mentions), or the Jira isn't Cloud (mentions-server: Server has no accountIds). Never a plain-text @Name.
+
+Read-back (#945): after a 2xx that names the comment, one GET of `.../comment/<id>` on the same origin, compared with
+the approved text (same_text, a mention by its accountId) and written next to the snapshot as VERDICT (match, differs,
+failed), so the send verb records a difference or a failed read as sent with `sent-unverified`. A read-back never makes
+a posted comment exit 3 or 4, and nothing is posted twice.
 
 The token is a credential reference in outbox.json (jira.auth.token: `keychain:NAME` or `cmd:ARGV`, never `env:` and never
 a value). It is resolved here, in this process only, from the reference's stdout, and goes in the Authorization header
@@ -38,6 +50,8 @@ if _LIB not in sys.path:
 BUILTIN = "builtin:jira"  # stands for this file in the settings an approval is bound to, so a moved kit changes nothing
 NOT_SENT, UNCLEAR = 3, 4
 CONNECT_TIMEOUT, ANSWER_TIMEOUT = 15, 45  # seconds; together below the outbox's 120
+READBACK_CONNECT, READBACK_ANSWER = 5, 10  # the read-back after a post (#945): all four stay below the outbox's 120
+VERDICT = "readback"  # match | differs | failed, in the snapshot folder while the send verb runs (#724, #945)
 MAX_BODY = 32000  # Jira refuses a comment above 32767 characters; the converted text has to fit with room to spare
 USER_AGENT = "fleet-outbox"
 KEY = re.compile(r"[A-Z][A-Z0-9_]{0,49}-[1-9][0-9]{0,9}")
@@ -66,6 +80,15 @@ REASONS = {
     "failed": "the Jira sender failed before it posted",
     "sender-changed": "jira.sender in outbox.json changed since the card was shown",
     "command-refused": "the jira.sender command says it posted nothing",
+    # issue #945: an @mention is a real one by Jira accountId, or the draft isn't sent; never a plain-text @Name
+    "mentions": "a --mention of this Jira draft isn't \"Full Name=accountid:ID\", or two of them share a first name",
+    "mention-loose": "the text has an @Name that no --mention covers, so it would post as plain text and ping nobody",
+    "mention-unused": "a --mention names someone the text never @mentions by first name",
+    "mentions-server": "this Jira isn't Cloud (jira.deployment server, or not an atlassian.net host), and only Cloud "
+                       "takes an @mention by accountId",
+    "mentions-mcp": "the Atlassian MCP path can't be proven to make a real @mention, so a Jira draft with mentions "
+                    "goes by another sender",
+    "mentions-command": "the jira.sender command doesn't take {mentions_file}, so it can't make the @mentions",
 }
 AUTH_ASK = {"no-token": "outbox jira send: the Jira token reference in outbox.json (jira.auth.token) did not resolve",
             "http-401": "outbox jira send: the Jira server refused the token from outbox.json (jira.auth.token)"}
@@ -118,7 +141,9 @@ def auth_ok(auth):
 
 SENDERS = ("rest", "mcp", "command")  # issue #724: how an approved draft goes out; rest is this file
 PLACEHOLDER = re.compile(r"\{[^{}]*\}")
-COMMAND_FIELDS = {"command": ("{approval_file}", "{issue}"), "readback": ("{issue}", "{comment_id}")}
+COMMAND_FIELDS = {"command": ("{approval_file}", "{issue}", "{mentions_file}"),  # {mentions_file}: optional (#945)
+                  "readback": ("{issue}", "{comment_id}")}
+DEPLOYMENTS = ("cloud", "server")  # issue #945: Cloud posts ADF through REST v3; Server/Data Center keeps v2 wiki
 
 
 def template_error(name, argv):
@@ -147,10 +172,12 @@ def settings_error(block):
     """Why outbox.json's jira block can't be used, or None. The text names keys only, never a value."""
     if not isinstance(block, dict):
         return "jira must be an object with api and auth"
-    if set(block) - {"api", "auth", "sender"}:
-        return "jira takes only api, auth and sender"
+    if set(block) - {"api", "auth", "sender", "deployment"}:
+        return "jira takes only api, auth, sender and deployment"
     if not api_of(block.get("api")):
         return REASONS["no-host"]
+    if "deployment" in block and block["deployment"] not in DEPLOYMENTS:
+        return "jira.deployment must be cloud or server"
     sender = block.get("sender", "rest")
     if isinstance(sender, dict):
         if set(sender) != {"command", "readback"}:
@@ -161,6 +188,30 @@ def settings_error(block):
     if sender == "rest" and not auth_ok(block.get("auth")):
         return REASONS["no-auth"]
     return None
+
+
+def cloud(block):
+    """True when the configured Jira is Cloud (#945): jira.deployment says so, or the api host is *.atlassian.net."""
+    if block.get("deployment") in DEPLOYMENTS:
+        return block["deployment"] == "cloud"
+    host = urllib.parse.urlsplit(api_of(block.get("api")) or "").hostname or ""
+    return host.endswith(".atlassian.net")
+
+
+def mentions_refusal(block, mentions):
+    """The REASONS code that stops a Jira draft with these mentions on this sender, or None (#945). Needs no text."""
+    if not mentions:
+        return None
+    try:
+        jira_mentions(mentions)
+    except ValueError:
+        return "mentions"
+    sender = sender_of(block)
+    if sender == "mcp":
+        return "mentions-mcp"
+    if sender == "command":
+        return None if any("{mentions_file}" in x for x in block["sender"]["command"]) else "mentions-command"
+    return None if cloud(block) else "mentions-server"
 
 
 def target(api, key):
@@ -186,7 +237,8 @@ def refusal(block, m=None):
         return REASONS["attachments"]
     if not (isinstance(m.get("threadId"), str) and KEY.fullmatch(m["threadId"])):
         return "%s; add the draft with --thread set to the issue key" % REASONS["target"]
-    return None
+    code = mentions_refusal(block, m.get("mentions"))
+    return REASONS[code] if code else None
 
 
 def reason_of(out):
@@ -307,6 +359,208 @@ def to_jira(text):
     return "\n".join(out).strip("\n")
 
 
+# ---- @mentions by accountId, and Markdown to ADF for Jira Cloud (issue #945) ------------------------------------
+
+# A Jira draft names whom it @mentions as `--mention "Full Name=accountid:ID"`; the text's @First (outside code) is that
+# person. The strings ride metadata["mentions"], so the card shows the ids and send N approves them (#731).
+MENTION = re.compile(r"(\S(?:.*\S)?)=accountid:([A-Za-z0-9:_-]{1,128})")
+AT_NAME = re.compile(r"(?<![\w@./:+-])@([A-Za-z][\w'-]*)")  # the same @Name as the Teams check in fleet_outbox
+WIKI_MENTION = re.compile(r"\[~accountid:([A-Za-z0-9:_-]{1,128})\]")
+
+
+def parse_mention(value):
+    """(full name, accountId) for one `Full Name=accountid:ID`, or None."""
+    m = MENTION.fullmatch(value) if isinstance(value, str) else None
+    if not m or m[1].startswith("@") or not m[1].isprintable() or "=accountid:" in m[1]:
+        return None
+    return m[1], m[2]
+
+
+def jira_mentions(raw):
+    """[(full name, accountId)] in order. ValueError when one doesn't parse or two share a first name."""
+    out, firsts = [], set()
+    for value in raw or []:
+        got = parse_mention(value)
+        if not got:
+            raise ValueError("not Full Name=accountid:ID")
+        first = got[0].split()[0].lower()
+        if first in firsts:
+            raise ValueError("two mentions share a first name")
+        firsts.add(first)
+        out.append(got)
+    return out
+
+
+class Seen:
+    """What a conversion did with the @Names: the accountIds it made mentions of, and the @Names it left as text."""
+
+    def __init__(self):
+        self.used, self.loose = [], []
+
+
+def at_names(segment, people, seen):
+    """[(plain text) | (name, accountId)] for one piece of plain text: each @First of a mention, and the rest of the
+    full name right after it if the text spells it out, becomes that person; every other @Name stays text."""
+    out, at = [], 0
+    for hit in AT_NAME.finditer(segment):
+        person = people.get(hit[1].lower())
+        if not person:
+            seen.loose.append("@" + hit[1])
+            continue
+        out.append(segment[at:hit.start()])
+        end = hit.end()
+        rest = person[0].split(None, 1)[1:]
+        if rest and segment[end:end + 1 + len(rest[0])].lower() == " " + rest[0].lower():
+            end += 1 + len(rest[0])
+        out.append(person)
+        seen.used.append(person[1])
+        at = end
+    return out + [segment[at:]]
+
+
+def people_of(mentions):
+    return {name.split()[0].lower(): (name, acct) for name, acct in mentions}
+
+
+def _text(text, marks):
+    node = {"type": "text", "text": text}
+    if marks:
+        node["marks"] = [dict(x) for x in marks]
+    return node
+
+
+def _plain(segment, marks, people, seen):
+    out = []
+    for part in at_names(segment, people, seen):
+        if isinstance(part, tuple):
+            out.append({"type": "mention", "attrs": {"id": part[1], "text": "@" + part[0]}})
+        elif part:
+            out.append(_text(part, marks))
+    return out
+
+
+def _mark(marks, kind):
+    return marks if any(x["type"] == kind for x in marks) else marks + [{"type": kind}]
+
+
+def _linked(marks, href):
+    return [x for x in marks if x["type"] != "link"] + [{"type": "link", "attrs": {"href": href}}]
+
+
+def adf_inline(line, people, seen, marks=()):
+    marks, out, at = list(marks), [], 0
+    for m in INLINE.finditer(line):
+        out += _plain(line[at:m.start()], marks, people, seen)
+        code, label, url, bold, em1, em2, bare = m.groups()
+        link = [x for x in marks if x["type"] == "link"]
+        if code is not None:
+            out.append(_text(code, [{"type": "code"}] + link))  # a code mark goes with a link mark only
+        elif label is not None:
+            seen.loose += ["@" + x for x in AT_NAME.findall(label)]  # a link's words can't hold a mention
+            out.append(_text(label, _linked(marks, url)))
+        elif bold is not None:
+            out += adf_inline(bold, people, seen, _mark(marks, "strong"))
+        elif em1 is not None or em2 is not None:
+            out += adf_inline(em1 if em1 is not None else em2, people, seen, _mark(marks, "em"))
+        else:
+            out.append(_text(bare, _linked(marks, bare)))
+        at = m.end()
+    return out + _plain(line[at:], marks, people, seen)
+
+
+def _para(content):
+    return {"type": "paragraph", "content": content} if content else {"type": "paragraph"}
+
+
+def to_adf(text, mentions=(), seen=None):
+    """The Markdown of a chat message as an Atlassian Document Format doc for Jira Cloud (#945): paragraphs, links as
+    link marks, bold, italic and code marks, fences as code blocks, bullets, numbered lists, headings and quotes, and
+    each @First of a mention as a mention node with its accountId. Text needs no escaping in ADF."""
+    seen = seen if seen is not None else Seen()
+    people = people_of(mentions)
+    blocks, para, lists, quote, fence, code = [], None, [], None, None, []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        opener = re.match(r"\s*(```|~~~)", line)
+        if fence is not None:
+            if opener and line.strip() == fence:
+                body = "\n".join(code)
+                blocks.append({"type": "codeBlock", "content": [_text(body, ())]} if body else {"type": "codeBlock"})
+                fence, code = None, []
+            else:
+                code.append(line)
+            continue
+        listed = re.match(r"([ \t]*)(?:([-*+])|[0-9]{1,9}[.)])[ \t]+(.*)", line)
+        quoted = re.match(r">[ \t]?(.*)", line)
+        if not listed:
+            lists = []
+        if not quoted:
+            quote = None
+        if opener or not line.strip() or listed or quoted or re.match(r"#{1,6}[ \t]+", line):
+            para = None
+        if opener:
+            fence = opener[1]
+            continue
+        if not line.strip():
+            continue
+        m = re.match(r"(#{1,6})[ \t]+(.*)", line)
+        if m:
+            content = adf_inline(m[2].rstrip().rstrip("#").rstrip(), people, seen)
+            node = {"type": "heading", "attrs": {"level": len(m[1])}}
+            if content:
+                node["content"] = content
+            blocks.append(node)
+            continue
+        if listed:
+            kind = "bulletList" if listed[2] else "orderedList"
+            depth = len(listed[1].expandtabs(2)) // 2
+            while lists and (lists[-1][1] > depth or (lists[-1][1] == depth and lists[-1][0] != kind)):
+                lists.pop()
+            item = {"type": "listItem", "content": [_para(adf_inline(listed[3], people, seen))]}
+            if lists and lists[-1][1] == depth:
+                lists[-1][2]["content"].append(item)
+                continue
+            node = {"type": kind, "content": [item]}
+            if lists:
+                lists[-1][2]["content"][-1]["content"].append(node)  # nested in the item above it
+            else:
+                blocks.append(node)
+            lists.append((kind, depth, node))
+            continue
+        if quoted:
+            content = adf_inline(quoted[1], people, seen)
+            if quote is None:
+                quote = {"type": "blockquote", "content": []}
+                blocks.append(quote)
+            quote["content"].append(_para(content))
+            continue
+        content = adf_inline(line, people, seen)
+        if para is None:
+            para = _para(content)
+            blocks.append(para)
+        elif content:
+            para.setdefault("content", []).extend([{"type": "hardBreak"}] + content)
+    if fence is not None:
+        body = "\n".join(code)
+        blocks.append({"type": "codeBlock", "content": [_text(body, ())]} if body else {"type": "codeBlock"})
+    return {"type": "doc", "version": 1, "content": blocks}
+
+
+def mention_problem(text, mentions):
+    """The REASONS code when the text and its mentions don't make real @mentions (#945), else None: a bad mention, an
+    @Name no mention covers (outside code), or a mention the text never uses."""
+    try:
+        people = jira_mentions(mentions)
+    except ValueError:
+        return "mentions"
+    seen = Seen()
+    to_adf(text, people, seen)
+    if seen.loose:
+        return "mention-loose"
+    if set(acct for _, acct in people) - set(seen.used):
+        return "mention-unused"
+    return None
+
+
 # ---- reading the comment back (issue #724) -------------------------------------------------------------------
 
 WIKI_MARKERS = re.compile(r"(?m)^[ \t]*(?:h[1-6]\.|bq\.)[ \t]+|\{(?:noformat|code)(?::[^}]*)?\}")
@@ -328,9 +582,105 @@ def words(text):
     return out + WORD.findall(text[at:])
 
 
-def same_text(approved, readback):
-    """True when the comment read back says what the approved Markdown says (see words)."""
-    return isinstance(readback, str) and bool(readback.strip()) and words(approved) == words(readback)
+def adf_of(readback):
+    """The ADF doc a read-back is, as a dict or its JSON text, or None."""
+    if isinstance(readback, str) and readback.lstrip().startswith("{"):
+        with contextlib.suppress(ValueError, RecursionError):
+            readback = json.loads(readback)
+    return readback if isinstance(readback, dict) and readback.get("type") == "doc" else None
+
+
+def adf_tokens(doc):
+    """What an ADF doc says (#945): its words (see words), each link by its href where it starts, each mention by its
+    accountId only (Jira may show another display name). Marks and block kinds don't count, as in words."""
+    out, buf, href = [], [], [None]
+
+    def flush():
+        out.extend(("word", w) for w in words("".join(buf)))
+        buf.clear()
+
+    def walk(node, depth=0):
+        if not isinstance(node, dict) or depth > 64:
+            return
+        kind = node.get("type")
+        attrs = node.get("attrs") if isinstance(node.get("attrs"), dict) else {}
+        if kind == "text":
+            marks = node.get("marks") if isinstance(node.get("marks"), list) else []
+            link = next((m["attrs"].get("href") for m in marks if isinstance(m, dict)
+                         and m.get("type") == "link" and isinstance(m.get("attrs"), dict)), None)
+            if link and link != href[0]:
+                flush()
+                out.append(("link", link))
+            href[0] = link
+            buf.append(node.get("text") if isinstance(node.get("text"), str) else "")
+            return
+        href[0] = None
+        if kind == "mention":
+            flush()
+            out.append(("mention", attrs.get("id")))
+            return
+        if kind == "hardBreak":
+            buf.append("\n")
+            return
+        for child in node.get("content") if isinstance(node.get("content"), list) else []:
+            walk(child, depth + 1)
+        buf.append("\n")
+
+    walk(doc)
+    flush()
+    return out
+
+
+def wiki_tokens(text):
+    """words, with each Jira wiki mention [~accountid:ID] as that one accountId (#945)."""
+    out, at = [], 0
+    for m in WIKI_MENTION.finditer(text or ""):
+        out += [("word", w) for w in words(text[at:m.start()])]
+        out.append(("mention", m[1]))
+        at = m.end()
+    return out + [("word", w) for w in words((text or "")[at:])]
+
+
+def mark_mentions(text, mentions):
+    """The approved Markdown with each @First of a mention (outside code) as [~accountid:ID], for a read-back that comes
+    as wiki markup or text."""
+    people, seen, out, fence = people_of(mentions), Seen(), [], None
+    for line in text.replace("\r\n", "\n").split("\n"):
+        opener = re.match(r"\s*(```|~~~)", line)
+        if fence is not None:
+            fence = None if opener and line.strip() == fence else fence
+            out.append(line)
+            continue
+        if opener:
+            fence = opener[1]
+            out.append(line)
+            continue
+        parts = re.split(r"(`[^`\n]+`)", line)
+        out.append("".join(p if i % 2 else "".join(
+            "[~accountid:%s]" % x[1] if isinstance(x, tuple) else x for x in at_names(p, people, seen))
+            for i, p in enumerate(parts)))
+    return "\n".join(out)
+
+
+def same_text(approved, readback, mentions=None):
+    """True when the comment read back says what the approved Markdown says (see words).
+
+    Issue #945: a read-back that is an ADF doc (REST v3) is compared with the doc the approved text makes (adf_tokens);
+    with mentions, a wiki or text read-back is compared with [~accountid:ID] for each @First. Either way a mention is
+    its accountId: a plain-text @Name, or a mention of another account, is a difference."""
+    doc = adf_of(readback)
+    try:
+        people = jira_mentions(mentions)
+    except ValueError:
+        return False
+    if doc is not None:
+        mine = adf_tokens(to_adf(approved, people))
+        return bool(mine) and mine == adf_tokens(doc)
+    if not isinstance(readback, str) or not readback.strip():
+        return False
+    if not people:
+        return words(approved) == words(readback)
+    return wiki_tokens(mark_mentions(approved, people)) == wiki_tokens(readback)
 
 
 COMMENT_ID = re.compile(r"[0-9]{1,20}")
@@ -350,8 +700,9 @@ def inherited(lease):
     raise NotSent("not-approved")
 
 
-def load(path):
-    """The approved text and issue, only while the outbox holds the snapshot for a spent approval."""
+def load(path, with_mentions=False):
+    """The approved text and issue, only while the outbox holds the snapshot for a spent approval. with_mentions: the
+    approved mentions too, as a fifth item (#945); they must be what the approval row binds."""
     folder = os.path.dirname(os.path.abspath(path))
     try:
         with open(path, encoding="utf-8") as f:
@@ -374,7 +725,7 @@ def load(path):
         if not (last and last.get("used") is True and not last.get("outcome") and last.get("id") == ap["id"]
                 and last.get("fingerprint") == ap["fingerprint"] and ap["app"] == "jira"
                 and last.get("threadId") == ap["threadId"] and last.get("chatId") == ap["chatId"]
-                and last.get("bodyHash") == ap["bodyHash"]
+                and last.get("bodyHash") == ap["bodyHash"] and last.get("mentions") == ap.get("mentions")
                 and hashlib.sha256(body).hexdigest() == ap["bodyHash"]):
             raise NotSent("not-approved")
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
@@ -389,7 +740,12 @@ def load(path):
         raise NotSent("text")
     if not (isinstance(ap["threadId"], str) and KEY.fullmatch(ap["threadId"])):
         raise NotSent("target")
-    return folder, text, ap["threadId"], ap["chatId"]
+    if not with_mentions:
+        return folder, text, ap["threadId"], ap["chatId"]
+    mentions = ap.get("mentions") or []
+    if not (isinstance(mentions, list) and all(isinstance(x, str) for x in mentions)):
+        raise NotSent("mentions")
+    return folder, text, ap["threadId"], ap["chatId"], mentions
 
 
 def token_of(auth):
@@ -425,11 +781,72 @@ def write(folder, name, text):
     return path
 
 
-def post(api, key, body, authorization):
-    """One POST. Everything up to the connect is proven not sent; from the first byte written, only the answer counts."""
+def connection(api, connect_timeout):
+    """A connection to the configured origin only: http.client follows no redirect and takes no proxy from the
+    environment."""
     u = urllib.parse.urlsplit(api)
     kind_ = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-    conn = kind_(u.hostname, u.port, timeout=CONNECT_TIMEOUT)
+    return kind_(u.hostname, u.port, timeout=connect_timeout)
+
+
+def read_back(api, version, key, cid, authorization):
+    """The comment's body as Jira stored it (#945): one GET of .../comment/<id> on the same origin, the token in the
+    Authorization header only. None for anything but a 200 that names this very comment; it never raises."""
+    conn = None
+    try:
+        conn = connection(api, READBACK_CONNECT)
+        conn.connect()
+        conn.sock.settimeout(min(READBACK_ANSWER, answer_timeout()))
+        conn.request("GET", "/rest/api/%d/issue/%s/comment/%s" % (version, key, cid), headers={
+            "Authorization": authorization, "Accept": "application/json", "User-Agent": USER_AGENT})
+        r = conn.getresponse()
+        raw = r.read((1 << 20) + 1)
+        if r.status != 200 or len(raw) > 1 << 20:
+            return None
+        got = json.loads(raw.decode("utf-8"))
+        if isinstance(got, dict) and str(got.get("id")) == str(cid):
+            return got.get("body")
+    except Exception:  # the comment is posted: a read-back that breaks only leaves it unverified
+        return None
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+    return None
+
+
+def verdict(folder, approved, readback, mentions, body):
+    """match, differs or failed for the read-back, written next to the snapshot as VERDICT. Never raises."""
+    try:
+        if readback is None:
+            got = "failed"
+        elif isinstance(body, dict):
+            got = "match" if same_text(approved, readback, mentions) else "differs"
+        else:  # v2: Jira keeps the wiki markup that was posted, so that is what it is compared with
+            got = "match" if same_text(body, readback) else "differs"
+    except Exception:
+        got = "failed"
+    with contextlib.suppress(Exception):
+        write(folder, VERDICT, got)
+    return got
+
+
+def verdict_of(receipt):
+    """match, differs or failed for the snapshot this receipt belongs to; failed when nothing was written."""
+    try:
+        with open(os.path.join(os.path.dirname(str(receipt)), VERDICT), encoding="utf-8") as f:
+            got = f.read().strip()
+    except OSError:
+        return "failed"
+    return got if got in ("match", "differs") else "failed"
+
+
+def post(api, key, body, authorization, after=None):
+    """One POST. Everything up to the connect is proven not sent; from the first byte written, only the answer counts.
+    body is wiki markup (REST v2) or an ADF doc (REST v3, #945). after(cid) runs once the comment is proven posted
+    (the read-back); whatever it does, the send is exit 0."""
+    conn = connection(api, CONNECT_TIMEOUT)
+    version = 3 if isinstance(body, dict) else 2
     try:
         try:
             conn.connect()
@@ -438,7 +855,7 @@ def post(api, key, body, authorization):
         conn.sock.settimeout(answer_timeout())
         payload = json.dumps({"body": body}).encode("utf-8")
         try:
-            conn.request("POST", "/rest/api/2/issue/%s/comment" % key, body=payload, headers={
+            conn.request("POST", "/rest/api/%d/issue/%s/comment" % (version, key), body=payload, headers={
                 "Authorization": authorization, "Content-Type": "application/json", "Accept": "application/json",
                 "User-Agent": USER_AGENT})
             r = conn.getresponse()
@@ -452,22 +869,27 @@ def post(api, key, body, authorization):
                 if not (isinstance(cid, (str, int)) and not isinstance(cid, bool)
                         and re.fullmatch(r"[0-9]{1,20}", str(cid))):
                     return UNCLEAR
-                print(json.dumps({"ok": True, "messageId": "jira-comment:%s" % cid}))
-                return 0
+                cid = str(cid)
             else:
                 return UNCLEAR  # a 3xx or 5xx: it may have been posted before the server answered
         except Exception:  # anything after the first byte: only the human can say what came of it
             return UNCLEAR
+        if 200 <= status < 300:
+            conn.close()
+            if after is not None:
+                with contextlib.suppress(Exception):  # the comment is posted; nothing here makes it unsent or unclear
+                    after(cid)
+            print(json.dumps({"ok": True, "messageId": "jira-comment:%s" % cid}))
+            return 0
         raise NotSent(code)  # a complete 4xx answer: Jira refused it, nothing was posted
     finally:
         conn.close()
 
 
 def comments(api, key, authorization, most):
-    """The issue's newest comments and how many it has (#890, the reply check). One GET; NotSent when it can't be read."""
-    u = urllib.parse.urlsplit(api)
-    kind_ = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-    conn = kind_(u.hostname, u.port, timeout=CONNECT_TIMEOUT)
+    """The issue's newest comments and how many it has (#890, the reply check). One GET; NotSent when it can't be read.
+    It stays on REST v2 for Cloud too (#945): Cloud serves it, and the check compares only what this same read gave."""
+    conn = connection(api, CONNECT_TIMEOUT)
     try:
         try:
             conn.connect()
@@ -498,22 +920,35 @@ def main(argv):
     try:
         if len(argv) != 1:
             raise NotSent("not-approved")
-        folder, text, key, chat = load(argv[0])
+        folder, text, key, chat, mentions = load(argv[0], with_mentions=True)
         block = read_block()
         why = settings_error(block)
         if why or sender_of(block) != "rest":  # issue #724: another sender was set after the card; nothing goes out
             raise NotSent("no-host" if why == REASONS["no-host"] else "no-auth" if why else "sender-changed")
         if target(block["api"], key) != chat:
             raise NotSent("host-changed")  # the card named another host; the outbox checks this too
-        body = to_jira(text)
-        if len(body) > MAX_BODY:
-            raise NotSent("too-long")
+        code = mentions_refusal(block, mentions) or mention_problem(text, mentions)
+        if code:
+            raise NotSent(code)  # issue #945: a real @mention by accountId, or nothing goes out
+        if cloud(block):
+            body = to_adf(text, jira_mentions(mentions))
+            if len(text) > MAX_BODY:
+                raise NotSent("too-long")
+        else:
+            body = to_jira(text)
+            if len(body) > MAX_BODY:
+                raise NotSent("too-long")
         authorization = header(block["auth"], token_of(block["auth"]))
+        api = api_of(block["api"])
+
+        def check(cid):  # one read-back by the comment's id; its verdict is what the send verb records (#945)
+            verdict(folder, text, read_back(api, 3 if isinstance(body, dict) else 2, key, cid, authorization),
+                    mentions, body)
         try:
             write(folder, "started", "")
         except FileExistsError:
             return UNCLEAR  # another run of this very snapshot may have posted; only the human can say what came of it
-        return post(api_of(block["api"]), key, body, authorization)
+        return post(api, key, body, authorization, after=check)
     except NotSent as e:
         code = str(e)
     except Exception:  # post() lets nothing out once the request may have been written

@@ -1,0 +1,23 @@
+{
+  "startAt": 0,
+  "maxResults": 2,
+  "total": 3,
+  "issues": [
+    {
+      "id": "20001",
+      "key": "OPS-1",
+      "fields": {
+        "summary": "Rotate the build key",
+        "updated": "2026-12-11T07:00:00.000+0000"
+      }
+    },
+    {
+      "id": "20002",
+      "key": "OPS-2",
+      "fields": {
+        "summary": "Clean the cache",
+        "updated": "2026-12-11T07:30:00.000+0000"
+      }
+    }
+  ]
+}

@@ -2147,7 +2147,8 @@ def add_parsers(sp):
 # ---- Jira through the Atlassian MCP, and a Jira command of the box's own (issue #724) -------------------------------
 #
 # lib/fleet_jira_mcp.py has the three steps. The send verb calls handoff() after its sender ran; the desk then runs
-# jira-body and jira-posted. A command sender reads the comment back itself, and unverified() says what it found.
+# jira-body and jira-posted. A command sender and the REST sender (#945) read the comment back themselves, and
+# unverified() says what they found.
 
 def mcp_pending(m):
     """True while an MCP post ticket waits for the desk, inside its grace: the tick asks nobody about it yet."""
@@ -2190,11 +2191,12 @@ def handoff(command, rc, out, mid, ap):
 
 
 def unverified(command, receipt):
-    """Why a comment the command sender posted isn't proven to say the approved text, or None. Other senders: None."""
-    if own_sender(command) is not jira_command:
+    """Why a comment the command sender or the REST sender (#945) posted isn't proven to say the approved text, or
+    None. Other senders: None."""
+    if own_sender(command) not in (jira_command, jira):
         return None
     return {"match": None, "differs": "the comment read back differs from the approved text"}.get(
-        jira_command.verdict_of(receipt), "the comment could not be read back")
+        jira.verdict_of(receipt), "the comment could not be read back")
 
 
 def ticket_of(m, attempt):

@@ -6,7 +6,7 @@ Python 3.9+ stdlib only. Builds against lib/fleet_probe_contract.py (state paths
   fleet_probe.py serve                      stdio MCP server a probe lane loads as `fleet-probe`: the read verbs
                                             plus probe_report, nothing else (a probe lane has no Bash)
   fleet_probe.py <read verb> --id ID [...]  the same verbs from a shell: git-log git-show git-diff git-blame
-                                            git-grep git-fetch gh-get ci-status read ado-get
+                                            git-grep git-fetch gh-get ci-status read ado-get jira-get
   fleet_probe.py start <target> [--cli C] [--what TEXT] [--eid E] [--reply-to LANE]
                                             DECIDE or ROUTE: queue a probe and send ROUTE one PROBE-REQUEST line.
                                             <target> is owner/repo (cloned from FLEET_PROBE_GIT_BASE) or
@@ -43,8 +43,9 @@ Python 3.9+ stdlib only. Builds against lib/fleet_probe_contract.py (state paths
 env: FLEET_STATE  FLEET_NAME (a lane's probe id)  FLEET_ROLE  FLEET_BIN (fleet, for tick and park)
      FLEET_PROBE_GIT_BASE (https://github.com/)  FLEET_PROBE_GH_API (https://api.github.com)
      FLEET_PROBE_ADO_API (https://dev.azure.com)  AZURE_CONFIG_DIR (~/.azure; the az devops defaults for ado-get)
+     FLEET_PROBE_JIRA_API (probe.jira.api; https or loopback http; no default, issue #945)
 watch.json (or, without one, $FLEET_STATE/probe.json holding only {"probe": ...}) probe: auth (GitHub token reference), authByOwner {owner: auth} (picked by the probe target's owner),
-     ado {org, project, auth} (org and project default to the az devops defaults). References only: env:, keychain:,
+     ado {org, project, auth} (org and project default to the az devops defaults). jira {api, auth} (jira-get; api https://<site>.atlassian.net; auth basic {user, token} for Jira Cloud, #945). References only: env:, keychain:,
      cmd:. A probe never reads GH_TOKEN or a CLI's own sign-in; it gets only what is configured here (issue #138).
      FLEET_PROBE_DEPTH (50)  FLEET_CONFIG_DIR (probe-repos.json; ~/.config/fleet)  FLEET_PROBE_NOW (epoch seconds; tests)  FLEET_CLAUDE_HOME (~/.claude)  CODEX_HOME
 """
@@ -833,9 +834,13 @@ class _NoRedirectToOtherHost(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _http_get(url, headers, tok):
+def _http_get(url, headers, tok, authz=None):
+    """One GET. `tok` goes out as a Bearer header unless `authz` (a full Authorization value, e.g. Basic) is given;
+    either way `tok` is scrubbed from the reply."""
     req = urllib.request.Request(url, method="GET", headers=headers)
-    if tok:
+    if authz:
+        req.add_header("Authorization", authz)
+    elif tok:
         req.add_header("Authorization", "Bearer " + tok)
     opener = urllib.request.build_opener(_NoRedirectToOtherHost)
     try:
@@ -846,6 +851,8 @@ def _http_get(url, headers, tok):
     text = body.decode("utf-8", "replace")
     if tok:
         text = text.replace(tok, "[token]")
+    if authz:
+        text = text.replace(authz.split(" ", 1)[-1], "[token]")
     return status, cap(text, HTTP_CAP)
 
 
@@ -935,6 +942,67 @@ def v_ado_get(pid, a):
     return "HTTP %d\n%s" % (status, text)
 
 
+# ---------------------------------------------------------------- Jira (issue #945)
+
+_JIRAPATH = re.compile(r"^/rest/(api|agile)/[A-Za-z0-9._~/%?=&,:+@$-]{0,400}$")
+
+
+def jira_api_base():
+    """The Jira site: FLEET_PROBE_JIRA_API, else watch.json probe.jira.api. https or loopback http only."""
+    b = (os.environ.get("FLEET_PROBE_JIRA_API") or (_probe_cfg().get("jira") or {}).get("api") or "").strip().rstrip("/")
+    if not b:
+        raise ValueError("jira-get needs probe.jira.api in watch.json")
+    u = urllib.parse.urlparse(b)
+    if u.scheme == "https" or (u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost")):
+        return b
+    raise ValueError("probe.jira.api must be https (or loopback http)")
+
+
+def _jira_authz(auth, where):
+    """(token, Authorization value) for one probe.jira.auth block. basic (Jira Cloud) is `user` (an email, or a
+    reference) plus an API token reference; bearer is a Jira Server or Data Center PAT. (None, None) for none."""
+    if not auth or auth.get("type") == "none":
+        return None, None
+    if auth.get("type", "bearer") != "basic":
+        tok = _auth_token(auth, where)
+        return tok, ("Bearer " + tok) if tok else None
+    import base64
+    import fleet_watch_contract as W
+    errs = W.auth_errors(auth, where)
+    if errs:
+        raise RuntimeError("; ".join(errs))
+    user = auth.get("user")
+    if not isinstance(user, str) or not user:
+        raise RuntimeError("%s.user is needed for basic auth (the account email, or a reference)" % where)
+    if W.is_credential_ref(user):
+        user = resolve_ref(user)
+    ref = auth.get("token")
+    if not ref:
+        raise RuntimeError("%s has no token reference" % where)
+    tok = resolve_ref(ref)
+    if not re.fullmatch(r"[\x21-\x7e]+", tok) or not re.fullmatch(r"[\x21-\x7e]+", user) or ":" in user:
+        raise RuntimeError("%s is not one user and one token: a space, a line break or another character no token has"
+                           % where)
+    return tok, "Basic " + base64.b64encode(("%s:%s" % (user, tok)).encode("utf-8")).decode("ascii")
+
+
+def jira_get(path):
+    if (not isinstance(path, str) or not _JIRAPATH.match(path) or ".." in path or "//" in path
+            or re.search(r"%(2e|2f|5c)", path, re.I)):
+        raise ValueError("jira-get path must be a REST path like /rest/api/3/issue/PROJ-12")
+    url = jira_api_base() + path
+    tok, authz = _jira_authz((_probe_cfg().get("jira") or {}).get("auth"), "probe.jira.auth")
+    status, text = _http_get(url, {"Accept": "application/json", "User-Agent": "fleet-probe"}, tok, authz)
+    if not authz and status in (203, 302, 401, 403, 404):
+        text = "(no probe.jira.auth configured: this was an anonymous request)\n" + text
+    return status, text
+
+
+def v_jira_get(pid, a):
+    status, text = jira_get(a.get("path") or "")
+    return "HTTP %d\n%s" % (status, text)
+
+
 def v_ci_status(pid, a):
     r = row(pid) or {}
     t = check_target(a.get("target") or r.get("target") or "")
@@ -963,7 +1031,7 @@ def v_ci_status(pid, a):
 
 VERBS = {"git-log": v_git_log, "git-show": v_git_show, "git-diff": v_git_diff, "git-blame": v_git_blame,
          "git-grep": v_git_grep, "git-fetch": v_git_fetch, "gh-get": v_gh_get, "ci-status": v_ci_status, "read": v_read,
-         "ado-get": v_ado_get}
+         "ado-get": v_ado_get, "jira-get": v_jira_get}
 assert tuple(VERBS) == C.READ_VERBS
 
 
@@ -1733,6 +1801,8 @@ MCP_TOOLS = [
     ("probe_read", "Read a file (or list a directory) in the clone, by relative path.", _schema({"path": _S}), "read"),
     ("probe_ado_get", "Azure DevOps REST GET under the configured org and project, e.g. /_apis/wit/workitems/42 or"
      " /_apis/git/repositories/<repo>/pullrequests/7.", _schema({"path": _S}, ["path"]), "ado-get"),
+    ("probe_jira_get", "Jira REST GET on the configured site (probe.jira.api), e.g. /rest/api/3/issue/PROJ-12 or"
+     " /rest/api/3/search?jql=project%3DPROJ.", _schema({"path": _S}, ["path"]), "jira-get"),
     ("probe_report", "Finish this probe, once: found work or not, a one-line summary, verbatim quotes, for a"
      " problem probe up to 3 solutions {fix, quotes, cost}, and answer: the full answer the engine sends to the lane"
      " that asked (when the brief names one).",

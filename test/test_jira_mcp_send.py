@@ -21,6 +21,8 @@ import outbox_living_base as living  # noqa: E402
 KEY = "ABC-12"
 TEXT = "The fix is in [PR 7](https://example.com/pr/7).\n"
 API = "https://jira.example.com"
+SAM = "Sam Example=accountid:acct-example-0001"  # made-up person and accountId (#945)
+MENTIONED = "Thanks @Sam, the fix is in [PR 7](https://example.com/pr/7).\n"
 POSTER = r'''import json, os, sys
 fix = os.environ["FIXTURE"]
 with open(os.path.join(fix, "post-argv"), "a") as f:
@@ -29,6 +31,8 @@ with open(os.path.join(fix, "post-env"), "a") as f:
     f.write(json.dumps(sorted(os.environ)) + "\n")
 ap = json.load(open(sys.argv[1]))
 open(os.path.join(fix, "posted"), "w").write(open(ap["body_file"]).read())
+if len(sys.argv) > 3:  # {mentions_file} (#945)
+    open(os.path.join(fix, "mentions-got"), "w").write(open(sys.argv[3]).read())
 how = open(os.path.join(fix, "post-how")).read().strip() if os.path.exists(os.path.join(fix, "post-how")) else "ok"
 if how == "refuse":
     print(json.dumps({"ok": False, "sent": False}))
@@ -70,12 +74,12 @@ class JiraMcp(living.LivingBase):
             cfg["jira"]["auth"] = {"type": "bearer", "token": "cmd:/bin/false"}
         self.config.write_text(json.dumps(cfg))
 
-    def command(self):
-        self.jira({"command": [sys.executable, str(self.root / "poster.py"), "{approval_file}", "{issue}"],
+    def command(self, *more):
+        self.jira({"command": [sys.executable, str(self.root / "poster.py"), "{approval_file}", "{issue}", *more],
                    "readback": [sys.executable, str(self.root / "reader.py"), "{issue}", "{comment_id}"]})
 
-    def ready(self, mid="j1", text=TEXT, key=KEY, **kw):
-        self.add(mid, text, app="jira", thread=key, chat="Issue " + key, **kw)
+    def ready(self, mid="j1", text=TEXT, key=KEY, extra=(), **kw):
+        self.add(mid, text, *extra, app="jira", thread=key, chat="Issue " + key, **kw)
         self.fleet("verify", mid)
 
     def handed(self, mid="j1", **kw):
@@ -346,6 +350,53 @@ class JiraMcp(living.LivingBase):
         self.assertEqual(self.row("j2")["state"], "delivery-unclear")
         self.send("j2", rc=1)  # never retried
         self.assertEqual(len(self.lines("post-argv")), 2)
+
+    # ---- @mentions by accountId (#945)
+
+    def test_the_command_sender_gets_the_mentions_and_reads_them_back(self):
+        self.command("{mentions_file}")
+        self.ready(text=MENTIONED, extra=("--mention", SAM))
+        (self.root / "read-says").write_text(
+            "Thanks [~accountid:acct-example-0001], the fix is in [PR 7|https://example.com/pr/7].")
+        self.approve("j1")
+        out = self.send("j1")
+        self.assertIn("OK sent j1 (message jira-comment:20088)", out)
+        self.assertEqual(json.loads((self.root / "mentions-got").read_text()),
+                         [{"name": "Sam Example", "accountId": "acct-example-0001"}])
+        self.assertIsNone(self.row("j1").get("flag"))
+        # control: a comment that reads back the @Sam as plain text is flagged, and never posted again
+        (self.root / "read-says").unlink()
+        self.ready("j2", text=MENTIONED, key="ABC-13", extra=("--mention", SAM))
+        self.approve("j2")
+        out = self.send("j2")
+        self.assertIn("unverified", out)
+        self.assertIn("differs", out)
+        self.assertTrue(self.row("j2")["flag"].startswith("sent-unverified: "))
+        self.assertEqual(len(self.lines("post-argv")), 2)
+
+    def test_mentions_never_go_by_a_path_that_cant_make_them(self):
+        for mid, setup, says in (("n1", self.command, "doesn't take {mentions_file}"),
+                                 ("n2", lambda: self.jira("mcp"), "can't be proven to make a real @mention")):
+            with self.subTest(mid):
+                setup()
+                self.ready(mid, text=MENTIONED, key="ABC-2%s" % mid[1], extra=("--mention", SAM))
+                card = self.preview(mid)
+                self.assertEqual(card["delivery"]["way"], "copy", card)
+                self.assertIn(says, card["delivery"]["reason"])
+        self.assertEqual(self.tickets(), [])
+        self.assertFalse((self.root / "post-argv").exists())
+        self.command("{mentions_file}")  # control: a command that takes the mentions sends it
+        self.assertEqual(self.preview("n1")["delivery"]["way"], "send")
+
+    def test_an_at_name_no_mention_covers_is_never_handed_out(self):
+        for mid, setup in (("a1", lambda: self.jira("mcp")), ("a2", self.command)):
+            with self.subTest(mid):
+                setup()
+                self.ready(mid, text="Thanks @Pat.\n", key="ABC-3%s" % mid[1])
+                self.approve(mid)
+                self.assertIn("no --mention covers", self.send(mid, rc=1))
+        self.assertEqual(self.tickets(), [])
+        self.assertFalse((self.root / "post-argv").exists())
 
     # ---- never edit, never delete
 

@@ -1551,7 +1551,8 @@ _EID_OK = re.compile(r"^[A-Za-z0-9][^\s\"]{0,279}$")
 _TASK_LINE = re.compile(r'^TASK-CANDIDATE\s+(\S+)\s+(\S+)\s+"(.*)"\s+(\S+)((?:\s+\S+=\S*)*)\s*$')  # #821: owner keys
 OWNER_SIDECAR = os.path.join("decide", "candidate-owners.jsonl")  # issue #821: {eid, author, assignee, reviewer} rows
 NOT_OURS_MODES = ("mark", "fyi", "drop")  # decisions-ui.json intakeNotOurs; anything else is mark
-_MERGE_REF = re.compile(r"^[^\s#]+#\d+$")  # issue #821: a PR or issue ref; candidates for one merge into one call
+_MERGE_REF = re.compile(r"^(?:[^\s#]+#\d+|[A-Z][A-Z0-9_]+-\d+)$")  # #821: a PR or issue ref, or a Jira key (#945);
+# candidates for one merge into one call
 TASK_FORM = WC.TASK_FORM  # issue #193: the one form intake accepts (built by WC.task_candidate_line)
 PR_SWEEP_FORM = "PR-SWEEP <n> pending: <key>(as=<role>,host=<host>) ... file=<snapshots.jsonl>"  # issue #206
 _PR_SWEEP_LINE = re.compile(r"^PR-SWEEP\s+(\d+)\s+pending:\s+(.+?)\s+file=(\S+)\s*$")
@@ -2168,7 +2169,8 @@ def not_ours_mode():
 
 
 STATE_WORDS = frozenset(("opened", "reopened", "approved", "changes_requested", "dismissed", "merged", "closed",
-                         "released", "ready_for_review", "converted_to_draft", "transition", "transitioned"))
+                         "released", "ready_for_review", "converted_to_draft", "transition", "transitioned",
+                         "status"))  # #945: a Jira watch eid ends in :status for a transition
 
 
 def ask_key(eid, ref, quote):
@@ -2184,7 +2186,7 @@ def ask_key(eid, ref, quote):
 
 
 def _open_call_for_ref(ref, ask=None, owner=None):
-    """Issue #821: the open task-candidate call this candidate merges into: same owner/repo#N ref, same ask (see
+    """Issue #821: the open task-candidate call this candidate merges into: same owner/repo#N ref (or Jira key, #945), same ask (see
     ask_key; a call with no ask never merges), the same not-yours mark (both marked or both not), not settled."""
     if not _MERGE_REF.match(ref or "") or not ask:
         return None

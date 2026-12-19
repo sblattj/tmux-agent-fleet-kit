@@ -1073,6 +1073,81 @@ class TestProbeAuthIssue138(Base):
         self.assertIn("ado-get", C.READ_VERBS)
         self.assertIn("probe_ado_get", [t[0] for t in P.MCP_TOOLS])
 
+    def test_jira_get_reads_an_issue_get_only_with_its_own_basic_token(self):
+        import base64
+        os.environ.pop("FLEET_PROBE_JIRA_API", None)
+        os.environ["JIRA_READ"] = "jira-tok-5"
+        os.environ["GH_TOKEN"] = "human-write-token"
+        self.watch({"jira": {"api": self.base, "auth": {"type": "basic", "user": "bot@example.invalid",
+                                                        "token": "env:JIRA_READ"}}})
+        pid = self.lane("acme/widget")
+        out = P.run_verb("jira-get", pid, {"path": "/rest/api/3/issue/PROJ-12"})
+        self.assertIn("HTTP 200", out)
+        want = "Basic " + base64.b64encode(b"bot@example.invalid:jira-tok-5").decode()
+        self.assertEqual(_GH.seen, [("GET", "/rest/api/3/issue/PROJ-12", want)])
+        self.assertNotIn("human-write-token", want)
+        P.run_verb("jira-get", pid, {"path": "/rest/agile/1.0/board?maxResults=5"})
+        self.assertEqual(_GH.seen[-1][:2], ("GET", "/rest/agile/1.0/board?maxResults=5"))
+        self.assertEqual({m for m, _, _ in _GH.seen}, {"GET"})
+        with open(os.path.join(self.state, "decide", "probe.log")) as f:
+            log = f.read()
+        self.assertNotIn("jira-tok-5", log)
+        self.assertNotIn(want.split()[1], log)
+        # control: a bearer block sends a different header, no auth block sends none and says so
+        self.watch({"jira": {"api": self.base, "auth": {"type": "bearer", "token": "env:JIRA_READ"}}})
+        P.run_verb("jira-get", pid, {"path": "/rest/api/3/issue/PROJ-12"})
+        self.assertEqual(_GH.seen[-1][2], "Bearer jira-tok-5")
+        self.assertNotEqual(_GH.seen[-1][2], want)
+        self.watch({"jira": {"api": self.base}})
+        out = P.run_verb("jira-get", pid, {"path": "/rest/api/3/private"})
+        self.assertIsNone(_GH.seen[-1][2])
+        self.assertIn("HTTP 404", out)
+        self.assertIn("no probe.jira.auth configured", out)
+
+    def test_jira_get_api_can_come_from_the_env(self):
+        os.environ["FLEET_PROBE_JIRA_API"] = self.base
+        P.run_verb("jira-get", self.lane("acme/widget"), {"path": "/rest/api/3/issue/PROJ-12"})
+        self.assertEqual(_GH.seen, [("GET", "/rest/api/3/issue/PROJ-12", None)])
+
+    def test_jira_get_refuses_bad_paths_and_a_missing_api(self):
+        os.environ.pop("FLEET_PROBE_JIRA_API", None)
+        pid = self.lane("acme/widget")
+        with self.assertRaises(ValueError) as cm:
+            P.run_verb("jira-get", pid, {"path": "/rest/api/3/issue/PROJ-12"})  # no api anywhere
+        self.assertIn("jira-get needs probe.jira.api in watch.json", str(cm.exception))
+        self.watch({"jira": {"api": self.base}})
+        for p in ("rest/api/3/issue/PROJ-12", "/rest/../x", "//x", "/other/api", "/rest/api/../../x",
+                  "//evil.example.com/rest/api/3", "/rest/api/3/a b", "/rest/api/%2e%2e/x", "/rest/api/3//x", ""):
+            with self.assertRaises(ValueError, msg=p):
+                P.run_verb("jira-get", pid, {"path": p})
+        self.assertEqual(_GH.seen, [])
+        P.run_verb("jira-get", pid, {"path": "/rest/api/3/issue/PROJ-12"})  # control: the good path does go out
+        self.assertEqual(len(_GH.seen), 1)
+        self.watch({"jira": {"api": "http://jira.example.invalid"}})
+        with self.assertRaises(ValueError):
+            P.run_verb("jira-get", pid, {"path": "/rest/api/3/issue/PROJ-12"})
+        self.assertEqual(len(_GH.seen), 1)
+
+    def test_the_probe_tools_list_jira_get(self):
+        self.assertIn("jira-get", C.READ_VERBS)
+        self.assertIn("probe_jira_get", [t[0] for t in P.MCP_TOOLS])
+        self.assertIn("jira-get", P.VERBS)
+
+    def test_watch_json_validation_refuses_a_non_loopback_http_jira_api(self):
+        import fleet_watch_contract as W
+        bad = W.validate_config({"sources": [], "probe": {"jira": {
+            "api": "http://jira.example.invalid", "auth": {"type": "basic", "user": "bot@example.invalid",
+                                                           "token": "literal-jira"}}}})
+        joined = "; ".join(bad)
+        self.assertIn("probe.jira.api must be an https address", joined)
+        self.assertIn("probe.jira.auth.token holds a literal value", joined)
+        self.assertNotIn("literal-jira", joined)
+        self.assertTrue([e for e in W.validate_config({"sources": [], "probe": {"jira": "x"}}) if "probe.jira" in e])
+        for api in ("https://jira.example.invalid", "http://127.0.0.1:8080"):
+            ok = W.validate_config({"sources": [], "probe": {"jira": {
+                "api": api, "auth": {"type": "basic", "user": "bot@example.invalid", "token": "env:JIRA_READ"}}}})
+            self.assertFalse([e for e in ok if "probe" in e], ok)
+
 
 class TestMcp(Base):
     def rpc(self, msgs):

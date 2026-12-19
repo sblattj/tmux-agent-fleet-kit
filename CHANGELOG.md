@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- Jira at parity with Azure DevOps (refs #945):
+  - The prSweep Jira ticket reader pages. Cloud reads the enhanced search `GET /rest/api/3/search/jql` and follows `nextPageToken`; Server / Data Center reads `/rest/api/2/search` with `startAt`. Before, it read one page of 100 from `/rest/api/2/search` on every host, while the Jira watch source already used the enhanced search on Cloud. New `deployment: cloud|server` on the entry; without it `*.atlassian.net` is cloud. `updated` is UTC ISO.
+  - `fleet watch check` holds a jira ticket entry to the ado bar: an https (or loopback) `api` and `web`, string `jql`, `deployment` cloud or server.
+  - Probe verb `jira-get` and MCP tool `probe_jira_get`: a read-only GET under `probe.jira.api`, `/rest/api/...` and `/rest/agile/...` paths only, with `probe.jira.auth` (basic or bearer references).
+  - A PR whose title or branch names a Jira ticket assigned to me reads as mine (author): the sweep fills each snapshot's `me.tickets` from the default-query ticket rows. A custom `jql` entry adds none (#821).
+  - A decision call's `subject` may be a Jira key (`PROJ-12`, host `jira` or a jira ticket entry's name). The pin reads the issue's status category (done = closed) and `updated`, so the call goes stale when the ticket closes.
+  - `fleet decisions intake` merges same-ask candidates for one Jira key into one call, as it does for `owner/repo#N`; a Jira `:status` eid reads as a state update.
+  - Jira comments carry real @mentions. Give each person as `--mention "Full Name=accountid:ID"` and write `@First` in the text; on Cloud the REST sender posts REST v3 with an ADF body (mention nodes by accountId, Markdown links as ADF links). Server / Data Center keeps the v2 wiki post and sends a draft with mentions by copy. The command sender gets the ids in `{mentions_file}`; the MCP sender refuses mentions. Changing a mention needs a new card.
+  - After a post, the REST and command senders read the comment back by its id (`GET .../comment/<id>`) and compare it with the card, mention ids and link targets included. A read-back that fails or differs leaves it `sent-unverified`, never a second post.
+
+### Changed
+
+- A Jira draft with an `@Name` that no `--mention` covers, or a mention its text never uses, is refused at send on every Jira sender (with a WARN at `fleet outbox add`), so a name never posts as plain text that looks like a mention. Email addresses and a backticked `@word` are untouched (refs #945).
+
 ## v1.0.35 (2026-12-18)
 
 ### Added

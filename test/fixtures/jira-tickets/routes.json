@@ -1,0 +1,4 @@
+{
+  "/rest/api/3/search/jql": "cloud-page1.json",
+  "/rest/api/3/search/jql?nextPageToken=page-2-example": "cloud-page2.json"
+}

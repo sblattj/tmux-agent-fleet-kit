@@ -407,6 +407,28 @@ class TestUnchanged(OwnerBase):
                          ["yes: start a writing lane", "hold: only a note is kept, nothing runs", "no: drop"])
 
 
+class TestJiraKeyMerge(OwnerBase):
+    """Issue #945: a Jira key (PROJ-12) is a ref like owner/repo#N, so two status changes on one ticket merge."""
+
+    @staticmethod
+    def line(key, at, quote="PROJ ticket moved to In Review"):
+        eid = "jira:tracker-example:%s:%s:status" % (key, at)
+        return 'TASK-CANDIDATE %s %s "%s" https://jira.example.invalid/browse/%s' % (eid, key, quote, key)
+
+    def test_two_status_changes_on_one_ticket_merge(self):
+        res = self.take(self.line("PROJ-12", "2026-12-15T09:00:00Z") + "\n"
+                        + self.line("PROJ-12", "2026-12-15T10:00:00Z", "PROJ ticket moved to Done"))
+        self.assertEqual(len(self.task_calls()), 1, [c["question"] for c in self.task_calls()])
+        self.assertEqual([m["eid"] for m in res.get("merged") or []],
+                         ["jira:tracker-example:PROJ-12:2026-12-15T10:00:00Z:status"])
+
+    def test_another_ticket_stays_its_own_call(self):
+        res = self.take(self.line("PROJ-12", "2026-12-15T09:00:00Z") + "\n"
+                        + self.line("PROJ-13", "2026-12-15T10:00:00Z"))
+        self.assertEqual(len(res["calls"]), 2, "control: a different key never merges")
+        self.assertEqual(res.get("merged") or [], [])
+
+
 class TestBuilder(unittest.TestCase):
     def test_builder_round_trips_owner_keys(self):
         WC = _load("fleet_watch_contract", os.path.join(ROOT, "lib", "fleet_watch_contract.py"))

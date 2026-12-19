@@ -5804,8 +5804,8 @@ def _decision_identified(row):
     subject = row.get("subject") or {}
     if row.get("outboxDraftId") or ("sendApproval" in row and not isinstance(row["sendApproval"], bool)):
         return False
-    if st.parse_pr_ref(subject.get("ref")) and (subject.get("headSha") or subject.get("state")):
-        return True
+    if st.parse_subject_ref(subject.get("ref")) and (subject.get("headSha") or subject.get("state")):
+        return True  # a PR, a GitHub issue or a Jira key (#945); a claim ref below stays PR-shaped (UTF-8 is no ticket)
     repo_url = (r"https?://[^/\s]+/(?:[a-z0-9_.-]+/){2,}(?:-/)?"
                 r"(?:commit|commits|releases/tag|pull|pull-requests|merge_requests|issues)/[^\s]+")
     return any(st.parse_pr_ref(ref) or re.fullmatch(repo_url, ref, re.I) for _, ref in st.claim_refs(row))
@@ -6601,12 +6601,16 @@ def _clean_subject(v, rec):
     st = _stale()
     if isinstance(v, str):
         v = {"ref": v}
-    if not isinstance(v, dict) or not st.parse_pr_ref(v.get("ref")):
-        raise ValueError("`subject` must be {ref: \"owner/repo#12\", headSha?, state?, reviewDecision?, host?}")
+    if not isinstance(v, dict) or not st.parse_subject_ref(v.get("ref")):
+        raise ValueError("`subject` must be {ref: \"owner/repo#12\", headSha?, state?, reviewDecision?, host?}"
+                         " or {ref: \"PROJ-12\" (a Jira key), host?}")
     host = v.get("host")
     if host is not None and (not isinstance(host, str) or not host.strip() or len(host) > 200 or "\n" in host):
-        raise ValueError("`subject.host` (--host in a shell) must be github, bitbucket, gitlab, ado or a prSweep host "
-                         "name (one line, at most 200 characters), or left out; nothing was read")
+        raise ValueError("`subject.host` (--host in a shell) must be github, bitbucket, gitlab, ado, jira or a prSweep "
+                         "host or ticket entry name (one line, at most 200 characters), or left out; nothing was read")
+    jira = st.parse_ticket_ref(v["ref"])
+    if jira:  # #945: no head or review, and a hand-passed state is Jira's own word: it is read every time, which pins
+        v = {k: x for k, x in v.items() if k not in ("headSha", "reviewDecision", "state", "updatedAt")}
     old = rec.get("subject") if isinstance(rec, dict) else None
     if isinstance(old, dict) and old.get("host") and not v.get("host") and old.get("ref") == v["ref"].strip():
         v = dict(v, host=old["host"])
@@ -6616,6 +6620,8 @@ def _clean_subject(v, rec):
         try:
             cur = st.read_subject(pin["ref"], pin.get("host"))
         except RuntimeError as e:
+            if jira:
+                raise ValueError("could not pin subject %s (%s)" % (pin["ref"], e))
             raise ValueError("could not pin subject %s (%s); pass subject.headSha and state yourself" % (pin["ref"], e))
         for k in ("host", "headSha", "state", "reviewDecision", "updatedAt"):
             if cur.get(k) and not pin.get(k):
@@ -8170,8 +8176,10 @@ TOOLS = [
                          "shows at once even while the calendar says busy. Other calls wait for the busy block's "
                          "end, except AUTH asks and outside-the-fleet calls due before it ends"},
               "subject": {"type": "object", "description": "PR or issue the call is about, pinned now: ref owner/repo#12, headSha, "
-                          "state, reviewDecision (read if left out; an issue has state only). host: github, "
-                          "bitbucket, gitlab, ado or a prSweep host name, when watch.json lacks the repo. An "
+                          "state, reviewDecision (read if left out; an issue has state only), or a Jira key "
+                          "PROJ-12 (state only, always read). host: github, bitbucket, gitlab, ado or a prSweep "
+                          "host name, when watch.json lacks the repo; jira or a prSweep.tickets jira entry's name "
+                          "for a Jira key (needed only with several). An "
                           "irreversible pick is refused if it moved (subject moved: head abc -> def)",
                           "properties": {"ref": _S, "host": _S, "headSha": _S, "state": _S, "reviewDecision": _S,
                                          "updatedAt": _S}, "required": ["ref"]},

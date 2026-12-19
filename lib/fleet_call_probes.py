@@ -973,7 +973,7 @@ def probe_reads(pid):
         args = r.get("args") if isinstance(r.get("args"), dict) else {}
         text = one_line(" ".join([str(r.get("verb"))] + [str(args[k]) for k in sorted(args)]), 200)
         m = re.match(r"/repos/([^/?]+/[^/?]+)", str(args.get("path") or "")) if r.get("verb") == "gh-get" else None
-        repo = m.group(1) if m else None if r.get("verb") in ("gh-get", "ado-get") else target
+        repo = m.group(1) if m else None if r.get("verb") in ("gh-get", "ado-get", "jira-get") else target
         if text not in reads:
             reads.append(text)
         repo = clean(repo)
