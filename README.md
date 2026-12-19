@@ -1535,6 +1535,7 @@ fleet decisions lc                    # the same open calls, one line each, grou
 fleet decisions lr                    # the same open calls, one line each, with what each recommends: rec letter and the rec option's text, plus the policy-prefilled rec where it differs (DECIDE x); --json
 fleet decisions lc --tui              # a standing pane: the calls grouped by PR, issue or lane, a cursor (j/k, PgUp/PgDn, g/G), the selected call or group in full below, a letter answers it through pick with its version; ? keys, q asks quit y/n
 fleet decisions find "ship it"        # past answers; an exact repeat of an answered call is answered from the log with its quote
+fleet decisions recent               # answered calls, newest first: id, date, pick (the letter, else own/refuse), the question on one line; --limit N, --json
 fleet decisions report Q12 ok "merged"   # the asker says whether it acted on the answer
 ```
 
