@@ -9,6 +9,7 @@ Python 3.9+ stdlib only. See INTERFACES.md for the contract.
 import argparse
 import base64
 from contextlib import ExitStack, contextmanager, nullcontext
+import copy
 import datetime
 import errno
 import fcntl
@@ -5526,8 +5527,10 @@ def _read_decision_rows(stream, *, require_id=True, path=None, limit=None, answe
                     for key, kind in (("question", str), ("from", str), ("subject", dict), ("askers", list), ("aliases", list),
                                       ("at", str), ("answer", str), ("answeredAt", str),
                                       ("options", list), ("revisions", list), ("earlierAnswers", list),
-                                      ("answerDelivery", dict), ("pendingNotices", list), ("factParents", list)))
+                                      ("answerDelivery", dict), ("pendingNotices", list), ("factParents", list),
+                                      ("joinedWith", list)))
                     or any(not isinstance(lane, str) for lane in row.get("askers") or [])
+                    or any(not isinstance(cid, str) for cid in row.get("joinedWith") or [])
                     or isinstance(row.get("rev"), float) and not math.isfinite(row["rev"])
                     or not _valid_recovery(row)):
                 issue = "invalid decision or recovery fields"
@@ -5589,7 +5592,19 @@ def _notify_decision_damage(damaged):
 
 
 def _with_decisions(fn, write=True, *, with_damage=False, path=None, repair=True, strict=True):
-    """Take the stable lock first, then the inode lock used by older servers."""
+    """Take the stable lock first, then the inode lock used by older servers.
+
+    Issue #925: a write to the decision store also settles desk joins (an open call joined to a call answered in this
+    transaction takes the same answer); their deliveries run once the lock is released."""
+    settled = []
+    out = _with_decisions_txn(fn, write, with_damage=with_damage, path=path, repair=repair, strict=strict,
+                              settled=settled if write and path is None else None)
+    for did in settled:
+        _deliver_joined_answer(did)
+    return out
+
+
+def _with_decisions_txn(fn, write, *, with_damage, path, repair, strict, settled):
     path = os.fspath(_decisions_path() if path is None else path)
     if not write and not os.path.exists(path):
         return fn([], []) if with_damage else fn([])
@@ -5624,6 +5639,8 @@ def _with_decisions(fn, write=True, *, with_damage=False, path=None, repair=True
                 original = decision_store.recover(stream, path, repair=stream.writable(), report=log, required=write)
                 rows, damaged = _read_decision_rows(io.BytesIO(original), require_id=strict, path=path)
                 out = fn(rows, damaged) if with_damage else fn(rows)
+                if settled is not None:
+                    settled.extend(_settle_joins(rows))
                 if write:
                     try:
                         data = _decision_store_text(rows, damaged)
@@ -6746,7 +6763,9 @@ def _picked_option(row, answer):
 def decision_version(row):
     """Bind the proposition and pin, independent of recipient joins and pending notices."""
     # Issue #859: the topic only files the call; changing it never bounces a displayed card.
-    content = {key: value for key, value in row.items() if key not in ("askers", "pendingNotices", "topic")}
+    # Issue #925: a desk join only routes the answer, so joining or splitting never bounces a card either.
+    skip = ("askers", "pendingNotices", "topic") + JOIN_FIELDS
+    content = {key: value for key, value in row.items() if key not in skip}
     return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:32]
 
 
@@ -7034,7 +7053,7 @@ def _ago_iso(at):
 
 _ANSWER_FIELDS = (
     "shownVersion", "subjectCheck", "answerDelivery", "answerAmendment", "answerAmendmentLogged",
-    "via", "answerFrontend", "answerKind", "answeredRev", "answerLogDamageBefore",
+    "via", "answerFrontend", "answerKind", "answeredRev", "answerLogDamageBefore", "joinedAnswerOf",
 )
 
 
@@ -7256,10 +7275,24 @@ def decision_delivery_lock(did, *, blocking=True):
     """Serialize relay attempts and amendments for the canonical call ID."""
     path = os.path.join(state_dir(), ".decision-delivery-%s.lock" % _check_name(did))
     _ensure_write_dir(path)
+    held = _held_delivery_locks()
     with open(path, "a+") as lock:
         flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
         fcntl.flock(lock.fileno(), flags)
-        yield
+        held.append(did)
+        try:
+            yield
+        finally:
+            held.remove(did)
+
+
+_delivery_locks_held = threading.local()
+
+
+def _held_delivery_locks():
+    if not hasattr(_delivery_locks_held, "ids"):
+        _delivery_locks_held.ids = []
+    return _delivery_locks_held.ids
 
 
 class UnverifiedDecisionAnswer(OSError):
@@ -7415,8 +7448,9 @@ def _flush_amendment(line):
     update_decision(line["id"], mark_logged)
 
 
-def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=None):
-    """Commit the replacement and cancel the old receipt before returning to the desk."""
+def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=None, joined=True):
+    """Commit the replacement and cancel the old receipt before returning to the desk. Issue #925: the calls one
+    join answered with this answer get the same addendum, each for its own askers."""
     row = _amendment_target(did)
     cid = row["id"]
     with ExitStack() as locks:
@@ -7507,6 +7541,25 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
         except (OSError, subprocess.SubprocessError) as exc:
             raise Refused("%s amendment saved in the store, but finishing the log or desk copy failed: %s" %
                           (cid, exc)) from exc
+    if joined:
+        for partner in _joined_answer_partners(row):
+            try:
+                amend_decision(partner, addendum, desk_script=desk_script, legacy=legacy, joined=False)
+            except (OSError, ValueError) as exc:
+                print("WARN %s amended; its joined call %s was not: %s" % (cid, partner, exc), file=sys.stderr)
+
+
+def _joined_answer_partners(row):
+    """The answered calls of this call's join that took the same answer through it (issue #925)."""
+    rows = {r["id"]: r for r in decisions()}
+    source = row.get("joinedAnswerOf") or row["id"]
+    out = []
+    for cid in _uniq_keep([source] + list(row.get("joinedWith") or [])):
+        other = rows.get(cid)
+        if (cid != row["id"] and other and other.get("status") == "answered" and other.get("answer") == row.get("answer")
+                and (cid == source or other.get("joinedAnswerOf") == source)):
+            out.append(cid)
+    return out
 
 
 def _answer_log_line(row, delivery, results):
@@ -7829,6 +7882,150 @@ def overtaken_fence(verb="close a call as overtaken"):
         return
     raise PermissionError("%s can't %s: only %s or the human does; send %s the reason" % (
         who or "role %s" % role, verb, desk_name(), desk_name()))
+
+
+# Issue #925: a desk join of same-text calls lives in the rows, so it outlasts the desk's conversation.
+JOIN_FIELDS = ("joinedWith", "joinedAt", "joinedBy", "joinBase", "joinRev")
+_JOIN_KEEPS = ("open", "answered")
+
+
+def _clear_join(row):
+    for field in JOIN_FIELDS:
+        row.pop(field, None)
+
+
+def join_decisions(ids, by):
+    """Join two or more open lane calls with the same options under one store lock. Each keeps its own ID and
+    askers; one answer to any of them answers them all (see _settle_joins). Returns the joined rows."""
+    wanted = _uniq_keep(ids)
+    if len(wanted) < 2:
+        raise Refused("join needs two or more different calls")
+    st = _stale()
+
+    def go(rows):
+        found = []
+        for did in wanted:
+            row = _find_row(rows, did)
+            if row is None:
+                raise Refused("%s: no such call in the store" % did)
+            if row.get("status") != "open":
+                raise Refused("%s is %s: only open calls can be joined" % (row["id"], row.get("status")))
+            if st.call_kind(row) == "external" or any(st.option_irreversible(o, row) for o in row.get("options") or []):
+                raise Refused("%s posts or changes something outside the fleet: answer each one on its own"
+                              % row["id"])
+            found.append(row)
+        members = {row["id"]: row for row in found}
+        for row in found:  # Joining a member of an existing join adds to that join.
+            for other in row.get("joinedWith") or []:
+                partner = _find_row(rows, other)
+                if partner is not None and partner.get("status") == "open":
+                    members.setdefault(partner["id"], partner)
+        if len(members) < 2:
+            raise Refused("join needs two or more different calls")
+        first = next(iter(members.values()))
+        for row in members.values():
+            if (row.get("options") or []) != (first.get("options") or []):
+                raise Refused("%s and %s have different options (letters and words must match): answer each one, "
+                              "or ask one asker to revise" % (first["id"], row["id"]))
+        stamp = now()
+        for row in members.values():
+            row.update(joinedWith=[cid for cid in members if cid != row["id"]], joinedAt=stamp, joinedBy=by,
+                       joinBase=len(row.get("earlierAnswers") or []), joinRev=_revisions().current_rev(row))
+        return [dict(row) for row in members.values()]
+    return _with_decisions(go)
+
+
+def unjoin_decision(did):
+    """Take one call out of its join; the rest stay joined while two or more remain."""
+    def go(rows):
+        row = _find_row(rows, did)
+        if row is None or not row.get("joinedWith"):
+            raise Refused("%s is not joined" % did)
+        partners = [_find_row(rows, other) for other in row["joinedWith"]]
+        _clear_join(row)
+        rest = [p for p in partners if p is not None]
+        for partner in rest:
+            partner["joinedWith"] = [cid for cid in partner.get("joinedWith") or [] if cid != row["id"]]
+            if not partner["joinedWith"]:
+                _clear_join(partner)
+        return [p["id"] for p in rest]
+    return _with_decisions(go)
+
+
+def _settle_joins(rows):
+    """Under the store lock: split joins a revise or close broke, then give each open joined call the answer its
+    partner got. Returns the IDs that took an answer; their delivery runs after the lock is released."""
+    joined = {row["id"]: row for row in rows if isinstance(row, dict) and row.get("joinedWith")}
+    if not joined:
+        return []
+    for row in list(joined.values()):
+        if not row.get("joinedWith"):  # An earlier member's split already cleared it.
+            continue
+        group = [row] + [joined.get(cid) for cid in row["joinedWith"]]
+        if any(m is None or m.get("status") not in _JOIN_KEEPS or "joinRev" not in m
+               or _revisions().current_rev(m) != m.get("joinRev") for m in group):
+            for member in group:
+                if member is not None:
+                    _clear_join(member)
+    settled = []
+    for row in rows:
+        if (not isinstance(row, dict) or not row.get("joinedWith") or row.get("status") != "open"
+                or len(row.get("earlierAnswers") or []) != row.get("joinBase")):
+            continue
+        source = next((p for p in (joined.get(cid) for cid in row["joinedWith"])
+                       if p is not None and p.get("joinedWith") and p.get("status") == "answered"
+                       and not p.get("joinedAnswerOf") and isinstance(p.get("answer"), str)), None)
+        if source is None:
+            continue
+        before = copy.deepcopy(row)
+        try:
+            kind = source.get("answerKind")
+            check_answer_facts(row, kind)
+            fields = {"via": "join", "joinedAnswerOf": source["id"], "answeredRev": row.get("rev") or 1}
+            if kind:
+                fields["answerKind"] = kind
+            set_decision_answer(row, source["answer"], fields, recorded=True)
+            delivery = source.get("answerDelivery") or {}
+            queue_decision_delivery(row, delivery.get("from") or desk_name(), delivery.get("note") or "")
+        except Exception as exc:  # never fail the write that settled it: the call stays open, still joined
+            row.clear()
+            row.update(before)
+            log("decision %s stays open though joined %s was answered: %s" % (row["id"], source["id"], exc))
+            continue
+        settled.append(row["id"])
+    return settled
+
+
+def _deliver_joined_answer(did):
+    """Deliver and log a join's answer, then close the desk's copy. A caller already holding this call's delivery
+    lock leaves the delivery to upkeep; `fleet decisions doctor --apply` closes a desk copy this missed."""
+    if did not in _held_delivery_locks():
+        try:
+            retry_decision_delivery(did, record_log=True)
+        except Exception as exc:  # The queued delivery stays in the row; upkeep retries it.
+            log("decision %s joined answer delivery: %s" % (did, type(exc).__name__))
+    try:
+        _record_joined_answer_on_desk(did)
+    except Exception as exc:
+        log("decision %s joined answer desk copy: %s" % (did, type(exc).__name__))
+
+
+def _record_joined_answer_on_desk(did):
+    """The desk goal file holds the call open: record the join's answer there too (desk.sh _record-answer)."""
+    row = get_decision(did)
+    goal = os.environ.get("FLEET_DESK_GOAL") or os.path.join(state_dir(), "desk.goal.json")
+    if not row or row.get("status") != "answered" or not row.get("joinedAnswerOf") or not os.path.exists(goal):
+        return
+    if not any(item.get("id") in _decision_identities(row) and item.get("status") == "open"
+               for item in decision_desk_items(goal)):
+        return
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "skills", "running-the-decisions-desk", "desk.sh")
+    env = dict(os.environ, FLEET_DESK_GOAL=goal)
+    p = subprocess.run(["bash", script, "_record-answer", row["id"], row["answer"]] + current_askers(row), env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+    if p.returncode:
+        log("decision %s joined answer desk copy failed: %s" % (row["id"], (p.stdout + p.stderr).strip()[-300:]))
 
 
 def inbox_note(frm, to, text):

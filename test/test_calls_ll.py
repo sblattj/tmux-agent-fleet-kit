@@ -380,8 +380,8 @@ class TestLc(TD.Base):
         self.assertEqual(d["closedOnDesk"], [])
         for c in d["calls"]:  # issue #655 added the grouping fields
             self.assertEqual(sorted(c), ["age", "asker", "askers", "cheap", "dueAt", "dueIn", "dueSoon", "group",
-                                         "groupTitle", "id", "options", "pickVersion", "posts", "question", "rec",
-                                         "recText", "stale", "topic", "topicFrom", "unchecked", "urgent"])
+                                         "groupTitle", "id", "joinedWith", "options", "pickVersion", "posts",
+                                         "question", "rec", "recText", "stale", "topic", "topicFrom", "unchecked", "urgent"])
         by = {c["id"]: c for c in d["calls"]}
         self.assertEqual({k: by["Q364"][k] for k in ("id", "age", "stale", "rec", "recText", "question")},
                          {"id": "Q364", "age": "5h", "stale": True, "rec": "a", "recText": "post needs work",
@@ -517,8 +517,9 @@ class TestLr(TD.Base):
         self.assertEqual(d["closedOnDesk"], [])
         by = {c["id"]: c for c in d["calls"]}
         for c in d["calls"]:
-            self.assertEqual(sorted(c), ["age", "cardRec", "deskRec", "deskRecText", "id", "options", "pickVersion",
-                                         "policyRow", "question", "rec", "recText", "stale", "topic", "topicFrom"])
+            self.assertEqual(sorted(c), ["age", "cardRec", "deskRec", "deskRecText", "id", "joinedWith", "options",
+                                         "pickVersion", "policyRow", "question", "rec", "recText", "stale", "topic",
+                                         "topicFrom"])
         self.assertEqual({k: by["Q910"][k] for k in ("rec", "recText", "deskRec", "deskRecText", "cardRec",
                                                      "policyRow")},
                          {"rec": "a", "recText": "approve", "deskRec": "b", "deskRecText": "comment only",

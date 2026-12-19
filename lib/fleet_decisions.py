@@ -15,6 +15,9 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
   fleet decisions overtaken <id> --reason "<why>"                 DECIDE: close a call events have overtaken (#384);
                                                                   not an answer: nothing logged or forwarded, no
                                                                   lane woken; works on a stale or moved call
+  fleet decisions join <id> <id>... | join --undo <id>            DECIDE: one answer to any joined call answers them
+                                                                  all, each asker under its own id; options must
+                                                                  match; kept in the rows, so a compact keeps it (#925)
   fleet decisions snooze <id> [when]                              hide a call until a time you pick, default 1 day
                                                                   (3h, 2d, 17:30, 9am, mon 9am, tomorrow, ISO with a
                                                                   zone; a bare number is minutes), on the table (#859)
@@ -358,6 +361,7 @@ def open_cards(include_snoozed=False):
                 "watch": watch_of(cid, prim, meta), "task": (meta.get(cid) or {}).get("kind"),
                 "sourceTag": mesh.source_tag(prim)}
         card.update(_rev_fields(cid, rows))
+        card["joinedWith"] = list((rows.get(cid) or {}).get("joinedWith") or [])  # issue #925: answered together
         card["policy"] = (rows.get(cid) or {}).get("policy")  # issue #552: the PR action policy row that prefilled
         card["pickVersion"] = pick_version(card, rows.get(cid) or {})
         card.update(card_claims(prim["id"], card["options"]))
@@ -2680,6 +2684,9 @@ class Tui:
                                             ("   also asked by: " + ", ".join(c["alsoAskedBy"])) if c["alsoAskedBy"]
                                             else "")]
         lines.append("    Version: " + c["pickVersion"])
+        if c.get("joinedWith"):  # issue #925
+            lines.append("    joined with %s: one answer answers each asker under its own id"
+                         % ", ".join(c["joinedWith"]))
         lines.append("    " + c["question"])
         if c.get("revSummary"):  # issue #60
             r = c.get("revision") or {}
@@ -2945,8 +2952,8 @@ def state_text(snap):
 
 
 HELP_FLAGS = ("-h", "--help")
-COMMANDS = ("serve", "tui", "pick", "retry", "upkeep", "revise", "overtaken", "snooze", "topic", "state", "queue", "lessons",
-            "ll", "lc", "lr", "refresh-call", "ask", "find", "learn", "intake", "forward", "report", "desk",
+COMMANDS = ("serve", "tui", "pick", "retry", "upkeep", "revise", "overtaken", "join", "snooze", "topic", "state", "queue",
+            "lessons", "ll", "lc", "lr", "refresh-call", "ask", "find", "learn", "intake", "forward", "report", "desk",
             "desk-path", "doctor", "refresh")
 
 
@@ -3173,6 +3180,25 @@ def main(argv):
                 raise PermissionError("%s can't revise as %s: only %s or the human passes --by for someone else"
                                       % (sender(), kw["by"], mesh.desk_name()))
             _print(revise(cid, **kw))
+            return 0
+        if cmd == "join":  # issue #925; desk.sh join calls this
+            mesh.overtaken_fence("join calls")
+            if rest[:1] == ["--undo"]:
+                if len(rest) != 2:
+                    raise ValueError("one call id is required: join --undo <id>")
+                left = mesh.unjoin_decision(rest[1])
+                print("%s left its join%s" % (rest[1], "; still joined: " + " ".join(left) if len(left) > 1 else ""))
+                return 0
+            if len(rest) < 2 or any(a.startswith("-") for a in rest):
+                raise ValueError("two or more call ids are required: join <id> <id>...")
+            meta = calls_meta()
+            tasks = [cid for cid in rest if (meta.get(mesh.canonical_id(cid)) or meta.get(cid) or {}).get("kind")
+                     in TASK_KINDS]
+            if tasks:  # its yes forwards one TASK to ROUTE; a join would hide which call carried it
+                raise mesh.Refused("%s forwards a task on a yes: answer each one on its own" % " ".join(tasks))
+            rows = mesh.join_decisions(rest, sender())
+            print("joined %s: one answer to any of them answers each asker under its own id"
+                  % " ".join(r["id"] for r in rows))
             return 0
         if cmd == "overtaken":  # issue #384; desk.sh overtaken calls this
             need_id(cmd, rest)

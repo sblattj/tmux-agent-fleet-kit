@@ -247,6 +247,11 @@ def apply():
                                         answeredAt=row.get("answeredAt"))
                 actions.append("stale %s restored the current amendment on the desk" % sl["id"])
                 continue
+            if row.get("status") == "answered" and row.get("joinedAnswerOf"):  # issue #925: its join answered it
+                desk[sl["desk"]].update(status="answered", answer=row.get("answer"), answeredAt=row.get("answeredAt"))
+                actions.append("stale %s closed on the desk with the answer of its join %s"
+                               % (sl["id"], row["joinedAnswerOf"]))
+                continue
             mesh.reopen_decision(row, stamp)
             actions.append("stale %s reopened in decisions.jsonl (the desk still has it open)" % sl["id"])
         if goal is not None:
