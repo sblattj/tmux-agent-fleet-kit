@@ -56,7 +56,7 @@ def assert_shape(test, actual, example, nullable=()):
 # Fields the contract allows to be null (docs/ui/api-v1.md), per example file. Pass as nullable=NULLABLE["lanes"].
 NULLABLE = {
     "health": ("kit",),
-    "lanes": ("lanes[].pane", "lanes[].sessionId", "lanes[].lastAt", "lanes[].dir"),
+    "lanes": ("lanes[].pane", "lanes[].sessionId", "lanes[].laneId", "lanes[].lastAt", "lanes[].dir"),
     "transcript": ("sessionId", "source", "cursor", "messages[].tool.result", "messages[].text", "patches[].result"),
     "screen": (),
     "calls": ("calls[].options[].downside", "calls[].from", "calls[].refreshedAt", "calls[].dueAt", "calls[].subject",

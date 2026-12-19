@@ -4,37 +4,45 @@
 import { useState, type JSX } from "react";
 import type { Api } from "../api/client";
 import type { AnswerBody, Call, CallTools } from "../api/types";
+import { callVersion, useDraft } from "../compose/drafts";
 import { errorNote } from "../compose/errorNote";
 import { CallToolbar } from "./CallToolbar";
 import "./calls.css";
 
 function Card(p: { call: Call; api: Api }): JSX.Element {
-  const [text, setText] = useState("");
-  const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
-  const [pending, setPending] = useState(false);
+  // The half-typed answer, its send and its note outlive the card (#992). A snooze does not: the card comes back unlocked.
+  const draft = useDraft(p.api, "call:" + p.call.id);
+  const { text, patch } = draft;
+  const [snoozing, setSnoozing] = useState(false);
+  const [snoozeNote, setSnoozeNote] = useState<typeof draft.note>(null);
+  const note = snoozeNote ?? draft.note;
+  const pending = snoozing || draft.sending;
+  const version = callVersion(p.call);
+  const changed = !!text.trim() && draft.version !== version;
   const snooze = async () => {
     if (pending) return;
-    setPending(true);
+    setSnoozing(true);
     try {
       const r = await p.api.snooze(p.call.id, "1d");
-      setNote({ text: `snoozed until ${new Date(r.snoozedUntil).toLocaleString()}`, error: false });
+      setSnoozeNote({ text: `snoozed until ${new Date(r.snoozedUntil).toLocaleString()}`, error: false });
       // stays locked: the next poll takes the card off the list
     } catch (e) {
-      setNote({ text: errorNote(e), error: true });
-      setPending(false);
+      setSnoozeNote({ text: errorNote(e), error: true });
+      setSnoozing(false);
     }
   };
   const answer = async (body: AnswerBody) => {
     if (pending) return;
-    setPending(true);
+    setSnoozeNote(null);
+    patch({ sending: true });
     try {
       const r = await p.api.answer(p.call.id, body);
-      setNote({ text: r.typed ? `typed ${r.typed}` : (r.detail ?? "sent"), error: false });
-      if ("text" in body) setText("");
+      patch({ note: { text: r.typed ? `typed ${r.typed}` : (r.detail ?? "sent"), error: false } });
+      if ("text" in body) draft.clear(body.text);
     } catch (e) {
-      setNote({ text: errorNote(e), error: true });
+      patch({ note: { text: errorNote(e), error: true } });
     } finally {
-      setPending(false);
+      patch({ sending: false });
     }
   };
   return (
@@ -81,16 +89,16 @@ function Card(p: { call: Call; api: Api }): JSX.Element {
         className="call-freeform"
         onSubmit={(e) => {
           e.preventDefault();
-          if (text.trim()) void answer({ text });
+          if (text.trim() && !changed) void answer({ text });
         }}
       >
         <input
           value={text}
           aria-label={`free-form answer to ${p.call.id}`}
           placeholder="free-form answer"
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => draft.type(e.target.value, version)}
         />
-        <button type="submit" disabled={pending || !text.trim()}>
+        <button type="submit" disabled={pending || !text.trim() || changed}>
           Answer
         </button>
         {p.call.allow?.includes("snooze") && (
@@ -106,6 +114,14 @@ function Card(p: { call: Call; api: Api }): JSX.Element {
           </button>
         )}
       </form>
+      {changed && (
+        <div className="call-note call-note-error" role="alert">
+          This call changed after you wrote this answer. Read it again.{" "}
+          <button type="button" className="call-quiet" onClick={() => patch({ version })}>
+            It still fits
+          </button>
+        </div>
+      )}
       {note && (
         <div className={note.error ? "call-note call-note-error" : "call-note muted"} role="status">
           {note.text}

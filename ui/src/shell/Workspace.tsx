@@ -6,6 +6,7 @@ import type { Api } from "../api/client";
 import type { CallsState, DeskSlot, LanesState, TabSpec } from "../api/types";
 import { Composer } from "../compose/Composer";
 import { TellRoute } from "../compose/TellRoute";
+import { laneKey } from "../compose/drafts";
 import { CallCards } from "../calls/CallCards";
 import { AutoSwitch } from "./AutoSwitch";
 import { Pane } from "./Pane";
@@ -57,11 +58,13 @@ export function Workspace(p: { tab: TabSpec; lanes: LanesState; calls: CallsStat
     case "lane": {
       const lane = find(p.tab.lane);
       if (!lane) return <div className="ws muted">Lane {p.tab.lane} is no longer listed.</div>;
+      // Keyed by lane, so undo or an open IME never carries text from one lane's box into the next (#992).
+      const key = laneKey(lane);
       return (
         <div className="ws ws-lane" data-layout="lane">
           <Pane lane={lane} api={p.api} className="pane-grow" />
-          {canInput && <Composer lane={lane.name} api={p.api} disabled={lane.status !== "live"} />}
-          {canTell && <TellRoute lane={lane.name} api={p.api} />}
+          {canInput && <Composer key={"input:" + key} draftKey={key} lane={lane.name} api={p.api} disabled={lane.status !== "live"} />}
+          {canTell && <TellRoute key={"tell:" + key} draftKey={key} lane={lane.name} api={p.api} />}
         </div>
       );
     }

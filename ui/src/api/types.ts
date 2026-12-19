@@ -25,6 +25,8 @@ export interface Lane {
   pane: string | null;
   view: LaneView;
   sessionId: string | null;
+  /** #992: stays through a park and reopen, and differs for a new lane under an old name; an older hub does not send it */
+  laneId?: string | null;
   /** home directory shown as ~ */
   dir: string | null;
   at: string;

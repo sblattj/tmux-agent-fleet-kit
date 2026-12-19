@@ -496,6 +496,80 @@ class TestBrowser(Base):
         self.assertEqual(errs, [], "console errors or CSP violations in the page")
         self.assertEqual(self.frozen(), before)
 
+    def test_half_typed_text_stays_with_its_lane_and_its_call(self):
+        """Issue #992, with a real mouse and real keys."""
+        b = self.browser
+        api, codex = ('textarea[aria-label="message to %s"]' % n for n in ("demo-api", "demo-codex"))
+        answer, send = ('[aria-label="call Q901"] .call-freeform ' + s for s in ("input", "button[type=submit]"))
+        tell = 'input[aria-label="tell ROUTE"]'
+
+        def value(selector):
+            return b.cdp.eval("document.querySelector(%s).value" % json.dumps(selector))
+
+        def mouse(selector):
+            at = b.cdp.eval("(() => { const e = document.querySelector(%s); e.scrollIntoView({block: 'center'}); const r = "
+                            "e.getBoundingClientRect(); return {x: r.x + r.width / 2, y: r.y + r.height / 2}; })()"
+                            % json.dumps(selector))
+            for t in ("mousePressed", "mouseReleased"):
+                b.cdp.call("Input.dispatchMouseEvent", dict(at, type=t, button="left", clickCount=1))
+
+        def go(tab, shows):
+            mouse('[role=tab][data-tab="%s"]' % tab)
+            b.cdp.wait("!!document.querySelector(%s)" % json.dumps(shows))
+
+        def edit(name, fn):
+            path = os.path.join(self.state, name)
+            with open(path, encoding="utf-8") as f:
+                new = fn(f.read())
+            with open(path + ".new", "w", encoding="utf-8") as f:
+                f.write(new)
+            os.replace(path + ".new", path)
+
+        with self.hub() as h:
+            b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+            b.cdp.wait("!!document.querySelector(%s)" % json.dumps(answer))
+            b.type_into(answer, "ship, but")
+            go("lane:demo-api", api)
+            b.type_into(api, "for demo-api")
+            b.type_into(tell, "about demo-api")
+            go("lane:demo-codex", codex)
+            self.assertEqual((value(codex), value(tell)), ("", ""))
+            before = self.panes()
+            b.type_into(codex, "", enter=True)
+            b.type_into(codex, "for demo-codex")
+            b.shot(os.path.join(self.shots, "fleet-ui-half-typed-next-lane.png"))
+            go("cmd", answer)
+            self.assertEqual(value(answer), "ship, but")
+            go("lane:demo-api", api)
+            self.assertEqual((value(api), value(tell)), ("for demo-api", "about demo-api"))
+            go("lane:demo-codex", codex)
+            self.assertEqual(value(codex), "for demo-codex")
+            self.assertEqual(self.panes(), before)  # nothing was typed into any lane
+
+            # another lane under the same name: the old text is not its
+            edit("roster.json", lambda s: s.replace("00000007-0000-4001", "00000097-0000-4001"))
+            go("lane:demo-api", api)
+            b.cdp.wait("document.querySelector(%s).value === ''" % json.dumps(api))
+
+            # a call revised meanwhile: its old answer waits for the human
+            def revised(s):
+                row = [r for r in map(json.loads, s.splitlines()) if r["id"] == "Q901"][-1]
+                return s + json.dumps(dict(row, question="Ship the docs page to every customer now?")) + "\n"
+            edit("decisions.jsonl", revised)
+            go("cmd", answer)
+            b.cdp.wait("!!document.querySelector('[aria-label=\"call Q901\"] [role=alert]')")
+            b.shot(os.path.join(self.shots, "fleet-ui-half-typed-call-changed.png"))
+            b.type_into(answer, "", enter=True)
+            mouse(send)
+            self.assertEqual((value(answer), b.cdp.eval("document.querySelector(%s).disabled" % json.dumps(send))),
+                             ("ship, but", True))
+            self.assertEqual(self.panes(), before)
+            mouse('[aria-label="call Q901"] [role=alert] button')
+            b.cdp.wait("!document.querySelector(%s).disabled" % json.dumps(send))
+            mouse(send)
+            self.wait_for(lambda: "> Q901: ship, but" in self.panes()["%3"]["lines"], "the answer typed into DECIDE's pane")
+            self.assertEqual(b.cdp.eval("[localStorage.length, sessionStorage.length]"), [0, 0])
+
     def test_sign_in_banner_covers_every_tab(self):
         b = self.browser
         self.env["FLEET_UI_BANNER_SEC"] = str(10 ** 9)  # the fixture's number-shown row is old; keep it showing

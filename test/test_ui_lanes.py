@@ -47,6 +47,9 @@ class LanesHub(UiCase):
             self.assertEqual(lanes["demo-api"]["view"], "chat")
             self.assertEqual((lanes["ROUTE"]["unread"], lanes["demo-docs"]["unread"], lanes["demo-api"]["unread"]),
                              (2, 4, 0))
+            # #992: the roster's laneId, which the client keeps half-typed text by; null when the row has none
+            self.assertEqual(lanes["demo-api"]["laneId"], "00000007-0000-4001-8000-000000000007")
+            self.assertIsNone(lanes["ROUTE"]["laneId"])
             for ln in body["lanes"]:
                 self.assertFalse(ln["dir"].startswith("/home/"), ln["dir"])
                 self.assertFalse(ln["dir"].startswith(os.path.expanduser("~")), ln["dir"])
