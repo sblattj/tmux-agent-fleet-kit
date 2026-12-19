@@ -115,9 +115,10 @@ class Helper(unittest.TestCase):
         self.assertEqual(got, dict({k: "UNSET" for k in VARS}, KEEPME="1"))
 
 
-# A line that runs an installer, a rules refresh or `fleet update` / `fleet install`.
+# A line that runs an installer, a rules refresh or `fleet update` / `fleet install`. A fixture's `"by": "fleet update"` is a
+# recorded name (who retired a desk), not a run.
 INSTALLS = re.compile(r"install/(rules|codex|kiro|opencode|claude|agy|kiro-lane-home)\.sh"
-                      r"|\b(bin/fleet|fleet|FLEET|KIT|kit|F)\b[\"'}]*[ ,(]+[\"']?(update|install)\b(?![-_])"
+                      r"|(?<!\"by\": \")\b(bin/fleet|fleet|FLEET|KIT|kit|F)\b[\"'}]*[ ,(]+[\"']?(update|install)\b(?![-_])"
                       r"|\brules[\"']?[ ,]+[\"']?refresh\b|bootstrap\.sh")
 # A line that sets HOME for what the test runs (a shell assignment or export, an env dict key, a keyword argument,
 # `env HOME=...`), or calls a helper that does (no_host_tick).
@@ -206,6 +207,12 @@ class Lint(unittest.TestCase):
             self.assertTrue(any(INSTALLS.search(l) for l in code_lines(p)))
         self.assertFalse(sets_home(bad))
         self.assertTrue(sets_home(good))
+
+    def test_a_recorded_by_is_data_and_a_call_is_a_run(self):
+        self.assertIsNone(INSTALLS.search('json.dump({n: {"by": "fleet update", "why": None, "retired": True}}, f)'))
+        for l in ('subprocess.run([FLEET, "update"])', 'bash -c "fleet update"', 'run("fleet update")', '"$ROOT/bin/fleet" update',
+                  'x = {"by": "fleet update"}; run("fleet update")'):
+            self.assertIsNotNone(INSTALLS.search(l), l)
 
 
 if __name__ == "__main__":
