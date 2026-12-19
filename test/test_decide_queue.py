@@ -794,6 +794,82 @@ class TestDecideQueue(Base):
             self.assertEqual(len(messages), 1)
             self.assertIn("[answer %s] a: %s" % (cid, shown[cid]), messages[0])
 
+    def three_calls_one_off_screen(self, **fields):
+        """Issue #924: three open calls; the quiet queue shows two cards, the third is open but off screen."""
+        for n, cid in enumerate(("Q41", "Q42", "Q43")):
+            self.opened(cid, offset=n, **fields)
+        self.store_rows()
+        out = self.run_ok([FLEET, "decisions", "queue", "--receipt"]).stdout
+        shown = re.search(r"^View receipt: ([a-f0-9]+)$", out, re.M)[1]
+        on = self.ids(out)
+        self.assertEqual(len(on), 2, out)
+        off = [cid for cid in ("Q41", "Q42", "Q43") if cid not in on]
+        self.assertEqual(len(off), 1, out)
+        return shown, on, off[0]
+
+    def test_numbered_pick_answers_an_open_call_that_is_off_screen(self):  # issue #924
+        shown, _, off = self.three_calls_one_off_screen()
+        out = self.operator_input(off + "a", shown)
+        self.assertEqual(out.returncode, 0, out.stderr + out.stdout)
+        self.assertEqual([(r["id"], r["verbatim"]) for r in self.log_lines()], [(off, "a: draft first")])
+        self.assertEqual(self.answers_in("lane-a"), ["[answer %s] a: draft first" % off])
+
+    def test_numbered_pick_off_screen_needs_no_receipt(self):  # issue #924
+        _, _, off = self.three_calls_one_off_screen()
+        out = self.operator_input(off.lower().lstrip("q") + "b")
+        self.assertEqual(out.returncode, 0, out.stderr + out.stdout)
+        self.assertEqual([(r["id"], r["verbatim"]) for r in self.log_lines()], [(off, "b: keep current")])
+
+    def test_mixed_line_answers_the_card_on_screen_and_the_call_off_screen(self):  # issue #924
+        shown, on, off = self.three_calls_one_off_screen()
+        out = self.operator_input("%sb %sa" % (on[0], off), shown)
+        self.assertEqual(out.returncode, 0, out.stderr + out.stdout)
+        self.assertEqual(sorted((r["id"], r["verbatim"]) for r in self.log_lines()),
+                         sorted([(on[0], "b: keep current"), (off, "a: draft first")]))
+        self.assertEqual(sorted(self.answers_in("lane-a")),
+                         sorted(["[answer %s] b: keep current" % on[0], "[answer %s] a: draft first" % off]))
+        self.assertEqual(self.rows()[on[1]]["status"], "open")
+
+    def test_numbered_pick_for_an_unknown_id_says_so_and_records_nothing(self):  # issue #924
+        shown, on, _ = self.three_calls_one_off_screen()
+        before = self.store.read_bytes()
+        out = self.operator_input("%sa Q99b" % on[0], shown)
+        self.assertNotEqual(out.returncode, 0, out.stdout)
+        self.assertIn("no such call: Q99", out.stderr + out.stdout)
+        self.assertNotIn("do not offer", out.stderr + out.stdout)
+        self.assertEqual(self.store.read_bytes(), before)
+        self.assertEqual(self.log_lines(), [])
+        self.assertEqual(self.answers_in("lane-a"), [])
+
+    def test_numbered_pick_for_an_answered_off_screen_call_says_so_and_records_nothing(self):  # issue #924
+        shown, on, off = self.three_calls_one_off_screen()
+        first = self.fleet("pick", off, "a", env={"FLEET_NAME": "DECISIONS", "FLEET_ROLE": "decide"})
+        self.assertEqual(first.returncode, 0, first.stderr + first.stdout)
+        out = self.operator_input("%sa %sb" % (on[0], off), shown)
+        self.assertNotEqual(out.returncode, 0, out.stdout)
+        text = out.stderr + out.stdout
+        self.assertIn("%s is already answered" % off, text)
+        self.assertIn("a: draft first", text)
+        self.assertEqual(self.rows()[on[0]]["status"], "open")
+        self.assertEqual([r["id"] for r in self.log_lines()], [off])
+
+    def test_numbered_pick_off_screen_on_a_revised_call_asks_for_its_version(self):  # issue #924
+        shown, on, off = self.three_calls_one_off_screen(rev=2)
+        out = self.operator_input("%sa %sb" % (on[0], off), shown)
+        self.assertNotEqual(out.returncode, 0, out.stdout)
+        self.assertIn("%s requires the displayed revision or pickVersion" % off, out.stderr + out.stdout)
+        self.assertEqual(self.log_lines(), [])
+        ok = self.operator_input(on[0] + "a", shown)
+        self.assertEqual(ok.returncode, 0, ok.stderr + ok.stdout)
+        self.assertEqual([r["id"] for r in self.log_lines()], [on[0]])
+
+    def test_numbered_pick_off_screen_with_a_letter_it_lacks_names_the_call(self):  # issue #924
+        shown, _, off = self.three_calls_one_off_screen()
+        out = self.operator_input(off + "z", shown)
+        self.assertNotEqual(out.returncode, 0, out.stdout)
+        self.assertIn("%s has no option 'z'" % off, out.stderr + out.stdout)
+        self.assertEqual(self.log_lines(), [])
+
     def test_batch_binds_exact_ids_and_delivers_each_option_once(self):
         self.opened("Q10", question="Proceed?", rev=2, options=["Merge the send feature"],
                     askers=["lane-a", "lane-c"])

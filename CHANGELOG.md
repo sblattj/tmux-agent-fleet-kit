@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- DECIDE's quiet queue answers a numbered pick (`Q12a`, `12a`, `12a 14b`) for any open call by id, not only the two cards on screen (fixes #924). After `ll` or `lc` the human picks from the whole list, and `fleet decisions queue input` refused a call that was open but off the cards with `The displayed calls do not offer b.`; the desk only sometimes fell back to `fleet decisions pick`, so in a 5-run headless A/B of the desk the pick was lost in 2 of 5 runs. `answer` in `lib/fleet_decide_queue.py` now sends an off-screen id through the same path as `fleet decisions pick ID LETTER`, and the cards on screen keep their receipt binding. A view that changed since the human saw it (a redraw, a quiz) still refuses the whole line and redraws, as before; with no receipt, an off-screen id needs none, like `fleet decisions pick`. Every id on the line is checked before anything is recorded, and a bad one is refused by id: `no such call: Q99`, `Q43 is already answered: a: ...`, `Q43 has no option 'z'`, or a revised or irreversible call that `requires the displayed ... pickVersion`. New tests in `test/test_decide_queue.py`, red on v1.0.35 (7 of 7).
+
 ## v1.0.36 (2026-12-19)
 
 ### Added
