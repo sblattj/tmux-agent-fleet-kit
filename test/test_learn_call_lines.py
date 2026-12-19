@@ -70,6 +70,8 @@ class Tmp(unittest.TestCase):
         return ws
 
     def sources(self, ws):
+        with open(os.path.join(self.state, "decisions-lessons.json"), "w") as f:
+            json.dump({"on": True}, f)  # LEARN syncs on its own only with lessons on (#977)
         with open(os.path.join(self.state, "sources.json"), "w") as f:
             json.dump({"sources": [{"name": "calls", "kind": "whosaid", "workspace": ws, "bin": FAKE_WHOSAID}]}, f)
 

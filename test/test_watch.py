@@ -105,6 +105,8 @@ class StateCase(unittest.TestCase):
 
     def learn_row(self):
         """1.x delivers to LEARN only while the roster has a row for it."""
+        with open(self.p("decisions-lessons.json"), "w") as f:  # LEARN auto follows the lessons switch, off by default (#977)
+            json.dump({"on": True}, f)
         with open(self.p("roster.json"), "w") as f:
             json.dump({"LEARN": {"name": "LEARN", "role": "learn"}}, f)
 

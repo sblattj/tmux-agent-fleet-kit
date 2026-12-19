@@ -384,7 +384,7 @@ print(json.dumps(steps))
                 goal.write_text(json.dumps({"goal": "Ship PROJ-9", "createdAt": now, "learn": "teach",
                                             "done": [keep, drop]}))
                 if revision == "fresh":
-                    checked(seed, FLEARN, "sync", "--goal", str(goal), "--lane", "lane-c")
+                    checked(seed, FLEARN, "sync", "--force", "--goal", str(goal), "--lane", "lane-c")
                     cli = [FLEARN]
                 else:
                     # The old CLI writes the ledger and cursor used to exercise the upgrade.

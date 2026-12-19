@@ -611,6 +611,8 @@ class TestDrainBounds(Tmp):
         self.assertLess(S._clock() - 1_000_000.0, 300 + 40 + 1)  # never ran past the bound by more than one poll
 
     def test_sync_keeps_the_partial_result_and_names_the_bound(self):
+        with open(os.path.join(self.state, "decisions-lessons.json"), "w") as f:
+            json.dump({"on": True}, f)  # LEARN syncs on its own only with lessons on (#977)
         self.write()
         S.OVERRIDES["command"] = http_source(0, None, self.clock, sec_per_poll=40)
         rc, out, err = self.run_cli("sync")

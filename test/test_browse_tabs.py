@@ -1935,7 +1935,7 @@ esac
         rebuild_twice([first])
         def manual_same_goal(items, expected):
             self.write_learn_goal(goal, "Ship PROJ-1", items)
-            manual = self.fleet("learn", "sync", "--goal", str(goal), "--lane", OWNER, "--json", **opts)
+            manual = self.fleet("learn", "sync", "--force", "--goal", str(goal), "--lane", OWNER, "--json", **opts)
             self.assertEqual(json.loads(manual)["added"], [])
             check(expected)
             rebuild_twice(expected)
@@ -1994,7 +1994,7 @@ esac
         # After forget, explicit sync of the same identifiable goal is still idempotent.
         self.fleet("forget", OWNER, **opts)
         check([first, inserted, second])
-        manual = self.fleet("learn", "sync", "--goal", str(goal), "--lane", OWNER, "--json", **opts)
+        manual = self.fleet("learn", "sync", "--force", "--goal", str(goal), "--lane", OWNER, "--json", **opts)
         self.assertEqual(json.loads(manual)["added"], [])
         check([first, inserted, second])
 
@@ -2147,14 +2147,14 @@ esac
             self.assertEqual(len(self.learn_sync(opts)["added"]), 1)
             self.assertCountEqual([r["quote"] for r in self.learned_goals(opts)], [a, b, c])
         elif sequence == "manual":
-            manual = self.fleet("learn", "sync", "--goal", str(goal), "--lane", OWNER, "--json", **opts)
+            manual = self.fleet("learn", "sync", "--force", "--goal", str(goal), "--lane", OWNER, "--json", **opts)
             self.assertEqual(json.loads(manual)["added"], [])
             self.write_learn_goal(goal, "Ship PROJ-1", [c, b, a])
-            manual = self.fleet("learn", "sync", "--goal", str(goal), "--lane", OWNER, "--json", **opts)
+            manual = self.fleet("learn", "sync", "--force", "--goal", str(goal), "--lane", OWNER, "--json", **opts)
             self.assertEqual(len(json.loads(manual)["added"]), 1)
             # Same text in another identified goal remains eligible.
             self.write_learn_goal(goal, "Ship PROJ-2", [a], created="2026-01-05T00:00:00Z")
-            manual = self.fleet("learn", "sync", "--goal", str(goal), "--lane", OWNER, "--json", **opts)
+            manual = self.fleet("learn", "sync", "--force", "--goal", str(goal), "--lane", OWNER, "--json", **opts)
             self.assertEqual(len(json.loads(manual)["added"]), 1)
         else:
             items = [c, a, b] if sequence == "inserted" else [c]

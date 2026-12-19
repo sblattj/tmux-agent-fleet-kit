@@ -23,7 +23,16 @@ class TestHubAuto(UiCase):
         self.env["FLEET_AUTO_NOW"] = NOW
         os.environ["FLEET_AUTO_NOW"] = NOW
 
-    def test_get_with_no_auto_json_has_both_desks_on(self):
+    def lessons_on(self):
+        with open(os.path.join(self.state, "decisions-lessons.json"), "w") as f:
+            json.dump({"on": True}, f)
+
+    def test_get_with_no_auto_json_has_learn_off_until_lessons_are_on(self):
+        with self.hub() as h:
+            _, body, _ = h.get("/api/v1/auto")
+        self.assertEqual([(d["desk"], d["on"], d["text"]) for d in body["desks"]],
+                         [("watch", True, "auto: on"), ("learn", False, "auto: off (lessons are off)"), ("listen", True, "auto: on")])
+        self.lessons_on()
         self.assertFalse(os.path.exists(os.path.join(self.state, "auto.json")))
         with self.hub() as h:
             code, body, _ = h.get("/api/v1/auto")
@@ -35,6 +44,7 @@ class TestHubAuto(UiCase):
             self.assertIsNone(d["until"])
 
     def test_post_off_watch_for_2h_then_get_shows_off_with_until(self):
+        self.lessons_on()
         with self.hub() as h:
             code, body, _ = h.post("/api/v1/auto", {"desk": "watch", "on": False, "for": "2h"})
             self.assertEqual(code, 200)
@@ -53,6 +63,7 @@ class TestHubAuto(UiCase):
         self.assertEqual([r["desk"] for r in rows if r.get("kind") == "auto"], ["watch"])
 
     def test_post_on_all_turns_both_back_on(self):
+        self.lessons_on()
         with self.hub() as h:
             h.post("/api/v1/auto", {"desk": "all", "on": False})
             code, body, _ = h.post("/api/v1/auto", {"desk": "all", "on": True})
@@ -60,6 +71,7 @@ class TestHubAuto(UiCase):
         self.assertEqual([(d["desk"], d["on"]) for d in body["desks"]], [("watch", True), ("learn", True), ("listen", True)])
 
     def test_post_without_a_token_is_refused_and_changes_nothing(self):
+        self.lessons_on()
         with self.hub() as h:
             code, _, _ = h.post("/api/v1/auto", {"desk": "watch", "on": False}, token=False)
             self.assertEqual(code, 403)
@@ -145,6 +157,8 @@ class TestPages(UiCase):
         os.environ["FLEET_AUTO_NOW"] = NOW
 
     def _check(self, script, urlfile, desk, other):
+        with open(os.path.join(self.state, "decisions-lessons.json"), "w") as f:
+            json.dump({"on": True}, f)  # else LEARN is off by default (#977)
         with Page(self.env, self.state, script, urlfile) as p:
             code, body = p.call("GET", "/api/auto")
             self.assertEqual(code, 200)

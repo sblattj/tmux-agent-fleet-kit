@@ -250,14 +250,8 @@ def turn_off(by=None):
 
 
 def _entry_text(desk, e):
-    """The `auto: ...` text an auto.json entry reads as now (None: auto: on)."""
-    if not isinstance(e, dict):
-        return "auto: on"
-    until = fleet_auto._parse(e.get("until"))
-    off = e.get("on") is False and not (until and until <= now())
-    if not off:
-        return "auto: on"
-    return fleet_auto.text({"on": False, "since": e.get("since"), "until": e.get("until")})
+    """The `auto: ...` text an auto.json entry reads as now (None: the desk's default)."""
+    return fleet_auto.entry_state(desk, e, now())["text"]
 
 
 # ---- spend -----------------------------------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """test_auto_learn.py: issue #142, the LEARN side of `fleet auto`. `fleet learn sync` is LEARN's source mining; while
-LEARN is off it changes nothing on disk, says why and exits 0; --force runs it; --for expires on the injected clock.
+LEARN is off (its default, with lessons off: #977) it changes nothing on disk, says why and exits 0; --force runs it; --for expires on the injected clock.
 Fixtures only (acme/widget names). Run: python3 -m unittest test/test_auto_learn.py -v
 """
 import json
@@ -43,6 +43,10 @@ class Base(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def lessons_on(self):
+        with open(os.path.join(self.state, "decisions-lessons.json"), "w") as f:
+            json.dump({"on": True}, f)
+
     def env(self, **extra):
         e = {k: v for k, v in os.environ.items()
              if not k.startswith("FLEET_") and not k.startswith("CLAUDE_CODE_") and k != "CLAUDECODE"}
@@ -72,8 +76,14 @@ class Base(unittest.TestCase):
 
 
 class TestAutoLearn(Base):
-    def test_no_auto_json_sync_runs(self):
+    def test_no_auto_json_sync_runs_only_with_lessons_on(self):
         self.assertFalse(os.path.exists(os.path.join(self.state, "auto.json")))
+        before = tree(self.state)
+        p = self.learn("sync")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("sync skipped: LEARN auto: off (lessons are off) (`fleet decisions lessons on`", p.stdout)
+        self.assertEqual(tree(self.state), before)
+        self.lessons_on()
         p = self.learn("sync", "--json")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(len(json.loads(p.stdout)["added"]), 1)
@@ -108,6 +118,7 @@ class TestAutoLearn(Base):
         self.assertEqual(len(self.ledger_rows()), 1)
 
     def test_for_expiry_on_the_injected_clock(self):
+        self.lessons_on()
         self.auto_off(for_="2h")
         p = self.learn("sync", "--json", FLEET_AUTO_NOW="2026-03-01T11:00:00Z")
         self.assertEqual(json.loads(p.stdout).get("skipped"), "auto off")
@@ -118,6 +129,8 @@ class TestAutoLearn(Base):
         self.assertEqual(len(self.ledger_rows()), 1)
 
     def test_snapshot_carries_auto(self):
+        self.assertEqual(json.loads(self.learn("snapshot").stdout)["auto"]["text"], "auto: off (lessons are off)")
+        self.lessons_on()
         d = json.loads(self.learn("snapshot").stdout)
         self.assertTrue(d["auto"]["on"])
         self.assertEqual(d["auto"]["text"], "auto: on")

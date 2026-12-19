@@ -802,7 +802,7 @@ learn._append("reviews.jsonl", {"ckey": "outcome:lane:gone/outcome", "lid": "L1"
             ref="example/widget#7", source="fixture", sourceKind="github",
             quote=quote + (" learn: teach" if teach_in_source else ""), title="Sample report", tags=[],
         )) + "\n" for i, quote in enumerate(quotes)))
-        self.run_ok("sync")
+        self.run_ok("sync", "--force")
 
     def offered_lids(self, day, reason=None):
         return {lid for offer in self.offers(day=day) if reason is None or offer["reason"] == reason

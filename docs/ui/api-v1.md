@@ -204,12 +204,13 @@ change a lane (Q341).
 {"rev": "b2", "desks": [
   {"desk": "watch", "on": false, "since": "2026-12-01T14:02:00Z", "until": "2026-12-01T16:02:00Z", "by": "ui", "why": null,
    "text": "auto: off (since 14:02, back on at 16:02)"},
-  {"desk": "learn", "on": true, "since": null, "until": null, "by": null, "why": null, "text": "auto: on"}]}
+  {"desk": "learn", "on": false, "since": null, "until": null, "by": null, "why": null, "default": "lessons are off",
+   "text": "auto: off (lessons are off)"}]}
 ```
 
 Each entry is `fleet_auto.state(desk)`: the switch behind `fleet auto on|off|status`, kept in `$FLEET_STATE/auto.json`.
-No file means both desks are on. `text` is the line the page shows; its clock times are in the hub's local time zone.
-`since`, `until`, `by` and `why` are `null` while the desk is on. A past `until` reads as on.
+No file means WATCH is on and LEARN follows the lessons switch, off by default; `default` says why, and is only there then. `text` is the line the page shows; its clock times are in the hub's local time zone.
+`since`, `until`, `by` and `why` are `null` unless an off was set. A past `until` reads as the default.
 
 ### `POST /api/v1/auto` with body `{"desk": "watch", "on": false, "for": "2h"}`
 
