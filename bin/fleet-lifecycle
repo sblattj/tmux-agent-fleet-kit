@@ -3052,6 +3052,11 @@ cmd_reopen() {
       flog "$name reopen of a stopped lane (status live, pane gone)" ;;
     *) die "lane $name is $status, only parked, done or stopped lanes reopen" ;;
   esac
+  # issue #935 (B1): a desktop lane never reopens, on any path (--for-message, restore, --fresh): its computer-use lock
+  # and app approvals are per session. Refused before the spend guard and before anything starts.
+  case ",$(roster_get "$name" needs)," in
+    *,desktop,*) die "lane $name has --needs desktop: a desktop lane does not reopen (its computer-use lock and app approvals are per session); launch a fresh one through ROUTE" ;;
+  esac
   # issue #147: the cost-mode spend guard, on an explicit reopen only. A message-driven reopen (--for-message) and
   # fleet restore's reopens (FLEET_REOPEN_NO_SPEND_GUARD=1) have nobody to type --yes. Its lines go to stderr as they
   # are; only its FAIL refuses, before anything changes (a crashed guard lets the reopen through)

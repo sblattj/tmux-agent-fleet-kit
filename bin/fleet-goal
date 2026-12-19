@@ -31,6 +31,9 @@
 # Optional authorizedBy: the decision-desk call ids (["Q123"]) that authorized the lane; the launcher records them in
 # the roster (decisionIds) so the info pane can map a call to its lanes (#854). Not `decisions`: that list holds the
 # lane's own answered calls. `new` takes --decision Qn[,Qn] (repeatable; "123" means Q123).
+# Optional desktop: {"apps": ["TextEdit", ...], "trust": 0..3} for a --needs desktop lane (issue #935): apps is the
+# non-empty list of apps the lane may ask computer use for; trust is the trust level (0 watched .. 3 relaxed). The
+# launcher refuses --needs desktop without desktop.apps.
 # Needs python3 (stdlib only). Portable to bash 3.2 and 5.
 set -eu
 
@@ -177,6 +180,19 @@ def _validate(path):
     if 'authorizedBy' in d and (not isinstance(ab, list) or not ab
                                 or not all(isinstance(x, str) and re.match(r'^Q[0-9]+$', x) for x in ab)):
         return 'authorizedBy: must be a non-empty list of decision call ids like "Q123"'
+    if 'desktop' in d:
+        dk = d['desktop']
+        if not isinstance(dk, dict):
+            return 'desktop: must be an object like {"apps": ["TextEdit"], "trust": 0}'
+        extra = sorted(set(dk) - {'apps', 'trust'})
+        if extra:
+            return 'desktop: unknown key %s (apps, trust)' % extra[0]
+        apps = dk.get('apps')
+        if not isinstance(apps, list) or not apps or not all(isinstance(a, str) and a.strip() for a in apps):
+            return 'desktop.apps: must be a non-empty list of app names'
+        tr = dk.get('trust', 0)
+        if not isinstance(tr, int) or isinstance(tr, bool) or not 0 <= tr <= 3:
+            return 'desktop.trust: must be a whole number from 0 to 3 (got %s)' % json.dumps(tr)
     gates = d.get('gates', {})
     if not isinstance(gates, (dict, list)):
         return 'gates: must be an object (or a list of {id})'

@@ -434,6 +434,14 @@ and browser access can still fail when the lane runs.
 `--needs monitor` continues to select Claude for a fresh launch without `--cli`. An explicit or saved
 non-Claude CLI is refused. Use `--needs browser,monitor` or repeat the flag to require both.
 
+`--needs desktop` (issue #935, in progress; design: `docs/design/needs-desktop-host-lane.md`) marks a lane that will
+use computer use on this Mac. It follows the monitor rule for the CLI. Before anything starts, and under a lock, it
+refuses a second live desktop lane, a non-tmux transport, a goal file with no `desktop.apps`, a reopen or move,
+Claude Code older than 2.1.353, and a host older than macOS 14. `fleet reopen` and `fleet move` refuse a desktop lane.
+`fleet desktop check [--goal FILE]` runs the same checks read-only. Today the lane itself is still an ordinary worker
+lane: computer use, the action gate and the Terminal.app desk server are later steps, and the kit never reads or
+changes macOS privacy permissions.
+
 **Where a lane's CLI came from (issue #754).** `launch/<name>.launch.json` and the roster row record `cliSource`:
 `flag` (`--cli`), `roles.toml` (the file's `[cli]` value), `kit` (no value in the file: Claude), or `fallback`, with
 `fallbackReason` saying why. A fallback is `--needs monitor` on a non-Claude default, a `[cli]` value the roles reader
