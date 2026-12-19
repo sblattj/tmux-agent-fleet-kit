@@ -34,6 +34,8 @@
 - Tests: this release's new code passes the v1.0.35 test lints (a bootstrap test's expected port text and launcher flags are allowed with reasons, `test_auth_identity.py` binds through `test/loopback_httpd.py`, CI part times cover the new files), and `test_watchers_restart.py` gives each test its own tmux server and stops its watchers before that server goes (fixes #928).
 - Tests: the adopt tests no longer trip each other when they run at once: each test process gets its own fake session ids, `test_adopt_dead_desk.py` (which leaves an unreadable session record on purpose) runs alone as a quiet file, and the stub runner's requests are written whole before it can read them (fixes #929).
 - Tests: `test_desks_layout_reapply.sh` makes sure its poisoned layout lock really is a directory before the failing-reapply case, since the previous server's layout watcher can make it a file again, and `test_ci_parts.py` ranks heavy files by the weight the split gives them (fixes #933).
+- Tests: `test_info_one_glance.py` pins its clock to local noon, so its lanes parked minutes earlier still count as done today when the suite runs just after midnight (fixes #939).
+- Tests: `test_bootstrap_linux.sh` builds its fake bun archive with python3 `zipfile` when `zip` is missing, as on the release gate's Linux machine (fixes #940).
 
 ## v1.0.35 (2026-12-18)
 

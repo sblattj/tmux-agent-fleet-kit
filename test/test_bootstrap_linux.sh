@@ -71,8 +71,18 @@ mk_bin "$A/src/bun-linux-x64/bun" 1.4.5
 mk_bin "$A/src/uv-x86_64-unknown-linux-gnu/uv" "uv 0.9.0"
 mk_bin "$A/src/uv-x86_64-unknown-linux-gnu/uvx" "uvx 0.9.0"
 find "$A/src" -type d -exec chmod 755 {} +
+# #940: zip is not on every box (the release gate's Linux machine has unzip only); python3 zipfile makes the same archive
+zipdir() { # <zip> <dir>: zip -r, keeping each file's mode so the unpacked bun stays executable
+  if command -v zip >/dev/null 2>&1; then zip -qr "$1" "$2"; return; fi
+  python3 -c 'import os, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED)
+for root, dirs, files in os.walk(sys.argv[2]):
+    for n in sorted(dirs) + sorted(files):
+        z.write(os.path.join(root, n))
+z.close()' "$1" "$2"
+}
 (cd "$A/src" && tar -cJf "$A/node.tar.xz" node-v24.22.3-linux-x64 && tar -czf "$A/uv.tar.gz" uv-x86_64-unknown-linux-gnu \
-  && zip -qr "$A/bun.zip" bun-linux-x64)
+  && zipdir "$A/bun.zip" bun-linux-x64)
 pins() { # [bad-tool]: a pins file; the named tool gets a wrong sha256
   local bad=${1:-} ns bs us; ns=$(sha "$A/node.tar.xz"); bs=$(sha "$A/bun.zip"); us=$(sha "$A/uv.tar.gz")
   [ "$bad" != node ] || ns=0000000000000000000000000000000000000000000000000000000000000000

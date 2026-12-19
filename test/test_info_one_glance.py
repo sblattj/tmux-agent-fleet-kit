@@ -110,7 +110,8 @@ class OneGlance(unittest.TestCase):
         import fleet_info_pieces as pieces
         import fleet_info_views as V
         self.bp, self.pieces, self.V, self.g = bp, pieces, V, bp.ASCII
-        self.now = time.time()
+        # #939: a fixed local noon, so a lane parked minutes ago is parked today at any hour the suite runs
+        self.now = time.mktime(time.localtime()[:3] + (12, 0, 0, 0, 0, -1))
         self.ran = []
         self.ui = V.UI(self.g)
         self.ui.run = lambda args: self.ran.append(list(args)) or "ran " + " ".join(args)
