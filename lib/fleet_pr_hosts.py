@@ -1116,28 +1116,88 @@ def tickets_github(cfg, env=None, state=None, token=None):
     return out
 
 
+JIRA_TICKET_PAGE = 100  # issues per search page; at most MAX_PAGES pages (the ado reader's WIQL $top is 200)
+
+
+def jira_deployment(cfg):
+    """'cloud' or 'server' (Server and Data Center): `deployment` when set, else cloud for *.atlassian.net, as the
+    Jira watch source decides (watch_sources/jira.py)."""
+    dep = cfg.get("deployment")
+    if dep:
+        if dep not in ("cloud", "server"):
+            raise HostError("jira deployment must be cloud or server, got %r" % dep)
+        return dep
+    host = urllib.parse.urlsplit(str(cfg.get("api") or "")).hostname or ""
+    return "cloud" if host.endswith(".atlassian.net") else "server"
+
+
+def _jira_search(http, cloud, jql, fields):
+    """Every issue the JQL finds, page by page: Cloud's enhanced search GET /rest/api/3/search/jql with
+    nextPageToken (Atlassian's replacement for /search there), Server / Data Center's GET /rest/api/2/search with
+    startAt. At most MAX_PAGES pages; a token or page seen twice ends it."""
+    out, token, start, seen = [], None, 0, set()
+    for _ in range(MAX_PAGES):
+        params = {"jql": jql, "fields": fields, "maxResults": JIRA_TICKET_PAGE}
+        if cloud:
+            if token:
+                params["nextPageToken"] = token
+            d = http.get("/rest/api/3/search/jql", params) or {}
+        else:
+            params["startAt"] = start
+            d = http.get("/rest/api/2/search", params) or {}
+        issues = [i for i in d.get("issues") or [] if isinstance(i, dict)]
+        out.extend(issues)
+        if cloud:
+            token = d.get("nextPageToken")
+            if d.get("isLast", not token) or not token or not issues or token in seen:
+                break
+            seen.add(token)
+        else:
+            start += len(issues)
+            total = _int(d.get("total"))
+            # no total: a short page is the last one (with a total, the server may cap maxResults below ours)
+            if not issues or (start >= total if total is not None else len(issues) < JIRA_TICKET_PAGE):
+                break
+    return out
+
+
 def tickets_jira(cfg, env=None, state=None):
+    """Issues assigned to me (or the entry's own `jql`), Cloud or Server / Data Center, every page (issue #945)."""
     api = (cfg.get("api") or "").rstrip("/")
     if not api:
         raise HostError("jira ticket host needs api (https://<site>.atlassian.net)")
+    cloud = jira_deployment(cfg) == "cloud"
     http = _Http(api, cfg.get("auth"), env)
     jql = cfg.get("jql") or "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"
     custom = bool(cfg.get("jql"))  # issue #821: the default query is assigned-to-me; a custom one may not be
-    d = http.get("/rest/api/2/search", {"jql": jql, "fields": "summary,updated" + (",assignee" if custom else ""),
-                                        "maxResults": 100}) or {}
+    issues = _jira_search(http, cloud, jql, "summary,updated" + (",assignee" if custom else ""))
+    from watch_sources import jira as jira_src
     web = (cfg.get("web") or api).rstrip("/")
-    out = []
-    for i in d.get("issues") or []:
-        if not (isinstance(i, dict) and i.get("key")):
+    out, keys = [], set()
+    for i in issues:
+        if not i.get("key") or i["key"] in keys:
             continue
+        keys.add(i["key"])
         f = i.get("fields") or {}
+        try:
+            updated = jira_src.iso(jira_src.parse_time(f["updated"])) if f.get("updated") else ""
+        except (ValueError, AttributeError):
+            updated = ""
         t = {"ref": i["key"], "title": f.get("summary") or "", "url": "%s/browse/%s" % (web, i["key"]),
-             "updated": f.get("updated") or ""}
+             "updated": updated}
         if custom:
             a = f.get("assignee") if isinstance(f.get("assignee"), dict) else {}
             t["assignee"] = a.get("accountId") or a.get("name") or a.get("emailAddress") or ""
         out.append(t)
     return out
+
+
+def my_jira_keys(entries, rows):
+    """The Jira keys of this pass that are surely mine (issue #945): rows of a jira ticket entry with the default,
+    assigned-to-me query. A custom `jql` row carries its `assignee` (#821) and may be anyone's, so it never counts."""
+    jira = {str(t.get("name") or t.get("kind")) for t in entries if isinstance(t, dict) and t.get("kind") == "jira"
+            and not t.get("jql")}
+    return {r["ref"] for r in rows if r.get("source") in jira and "assignee" not in r and r.get("ref")}
 
 
 ADO_TICKET_FIELDS = ("System.Id", "System.Title", "System.ChangedDate")
@@ -1538,6 +1598,14 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
             limited(name, ks, e)
         except (HostError, subprocess.SubprocessError, OSError, ValueError) as e:
             out["errors"].append((name, str(e) or type(e).__name__))
+    mine_keys = my_jira_keys(tix, out["tickets"])
+    if mine_keys:  # issue #945: a PR whose title or branch names a Jira ticket assigned to me is mine (author)
+        for n, s in enumerate(out["snaps"]):
+            me = s.setdefault("me", {})
+            me["tickets"] = sorted(set(me.get("tickets") or []) | mine_keys)
+            host_kind = out["evals"][n].get("host")
+            out["evals"][n] = prl.evaluate(s, None, regex, review_drafts=(cfg or {}).get("reviewDrafts"))
+            out["evals"][n]["host"] = host_kind
     for k in ok_keys - hit_now:  # a clean pass ends the streak
         boff.pop(k, None)
     try:

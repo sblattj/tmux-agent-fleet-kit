@@ -280,6 +280,8 @@ _SAFE = re.compile(r"^\s*(\(?[a-z]\)\s*|[a-z]:\s*)?(no\b|not\b|hold|skip|wait|do
 # owner/repo#12; more parts for a GitLab subgroup or an Azure DevOps org/project/repo (#405)
 _PR_REF = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,99}(?:/[A-Za-z0-9._-]{1,100}){0,8})/([A-Za-z0-9._-]{1,100})"
                      r"#(\d{1,9})$")
+# PROJ-12: a Jira issue key (#945); upper case only, as Jira writes it, so UTF-8 or a lane name is no ticket
+_TICKET_REF = re.compile(r"[A-Z][A-Z0-9_]{1,99}-\d{1,9}")
 SUBJECT_KEYS = ("ref", "host", "headSha", "state", "reviewDecision", "updatedAt", "pinnedAt")
 _COMPARED = (("headSha", "head"), ("state", "state"), ("reviewDecision", "review"))
 
@@ -433,6 +435,17 @@ def parse_pr_ref(ref):
     return (m.group(1), m.group(2), int(m.group(3))) if m else None
 
 
+def parse_ticket_ref(ref):
+    """'PROJ-12' for a Jira issue key subject (#945), else None. Never matches an owner/repo#N ref."""
+    v = ref.strip() if isinstance(ref, str) else ""
+    return v if _TICKET_REF.fullmatch(v) else None
+
+
+def parse_subject_ref(ref):
+    """True when REF is a subject the kit can pin: owner/repo#N (a PR or a GitHub issue) or a Jira issue key."""
+    return bool(parse_pr_ref(ref) or parse_ticket_ref(ref))
+
+
 def _owner_env(repo):
     """Issue #258: the environment for a GitHub read of REPO: GH_TOKEN of the account the prSweep mapping
     ($FLEET_STATE/watch.json github entries, `owners`/`repos`) names for its owner; None (inherit) without one.
@@ -482,10 +495,15 @@ def read_subject(ref, host=None, timeout=20):
     """Re-read a subject 'owner/repo#12' on the host it is on (issue #405, fleet_subject_host.where: HOST from the
     subject, else the box's own config, else GitHub). Raises RuntimeError when it can't be read there; the message
     names that host. A given HOST is kept in the result, so a re-pin stays on it (an entry's name for a github entry
-    becomes "github")."""
-    if not parse_pr_ref(ref):
-        raise RuntimeError("subject ref %r is not owner/repo#number" % ref)
+    becomes "github").
+    A Jira key 'PROJ-12' (#945) is read on the prSweep.tickets jira entry HOST names (or "jira": the only one), as an
+    issue: state open or closed (its status category is done), no head."""
     import fleet_subject_host as sh
+    key = parse_ticket_ref(ref)
+    if key:
+        return dict(sh.read_jira(sh.jira_entry(host, key), key), host=host or "jira")
+    if not parse_pr_ref(ref):
+        raise RuntimeError("subject ref %r is not owner/repo#number or a Jira key (PROJ-12)" % ref)
     kind, entry, sure = sh.where(ref, host)
     if kind != "github":
         got = sh.read(entry, ref)
@@ -504,7 +522,11 @@ def check_host(ref, host):
     """ValueError when a subject's given HOST can't be used for REF: such a call could never be picked (#405)."""
     import fleet_subject_host as sh
     try:
-        sh.where(ref, host)
+        key = parse_ticket_ref(ref)
+        if key:
+            sh.jira_entry(host, key)
+        else:
+            sh.where(ref, host)
     except RuntimeError as e:
         raise ValueError(str(e))
 
@@ -569,9 +591,10 @@ def subject_moved(pin, now):
     """['head abc1234 -> def5678', 'state open -> merged', ...] for every pinned field that differs; [] when none.
     A field the pin never recorded is not compared, nor a PR-only field when NOW was read as an issue (#313: an
     issue pin opened before the fix carries a hand-passed head). A PR on another host than GitHub (#405) has no
-    reviewDecision either, and its pinned state may be in the host's own words."""
+    reviewDecision either, and its pinned state may be in the host's own words. A Jira issue (#945) is an issue on
+    another host: open or closed as read, so its pinned "closed" is not a PR host's word for declined."""
     out = []
-    if now.get("host") not in (None, "", "github"):
+    if now.get("host") not in (None, "", "github") and now.get("kind") != "issue":
         st = str(pin.get("state") or "").strip().lower()
         pin = dict(pin, state=_STATE_WORDS.get(st, st), reviewDecision="")
     for k, label in _COMPARED:

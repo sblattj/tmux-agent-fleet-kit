@@ -3,12 +3,19 @@
 The outbox's send verb starts it with the private snapshot of an approval that is already spent, like the REST sender.
 It checks the snapshot the same way (approved, spent, the body hash, the issue, the host), then runs
 
-  command   argv with {approval_file} (the snapshot receipt; its body_file is the approved Markdown) and {issue}. It
-            posts one comment and prints, as its last line, {"ok": true, "messageId": "jira-comment:ID"} with exit 0;
-            {"ok": false, "sent": false} with exit 3 when it proved nothing was posted. Anything else is unclear.
-  readback  argv with {issue} and {comment_id}: prints that comment's body. The kit compares it with the approved text
-            (fleet_jira_send.same_text) and writes the verdict next to the snapshot; the send verb records a difference,
-            or a read-back that failed, as sent with a `sent-unverified` flag and tells DECIDE.
+  command   argv with {approval_file} (the snapshot receipt; its body_file is the approved Markdown), {issue} and,
+            optionally, {mentions_file}. It posts one comment and prints, as its last line, {"ok": true, "messageId":
+            "jira-comment:ID"} with exit 0; {"ok": false, "sent": false} with exit 3 when it proved nothing was posted.
+            Anything else is unclear.
+            Issue #945: {mentions_file} is a JSON file, [{"name": "Full Name", "accountId": ID}] in the draft's order,
+            and passing it is how the command says it makes each @First a real mention by accountId. A draft with
+            mentions is never given to a command that doesn't pass it (mentions-command), and a draft whose @Names and
+            mentions don't agree is sent by no sender (fleet_jira_send.mention_problem).
+  readback  argv with {issue} and {comment_id}: prints that comment's body (an ADF doc as JSON, wiki markup or text).
+            The kit compares it with the approved text (fleet_jira_send.same_text, mention-aware: a mention is its
+            accountId, so a plain-text @Name is a difference) and writes the verdict next to the snapshot; the send
+            verb records a difference, or a read-back that failed, as sent with a `sent-unverified` flag and tells
+            DECIDE.
 
 Only those placeholders are filled, so no token reaches either argv from the kit; the commands read their own
 credentials. Neither is ever run twice for one approval (an O_EXCL started file), and nothing here edits or deletes a
@@ -34,7 +41,8 @@ import fleet_jira_send as jira  # noqa: E402
 BUILTIN = "builtin:jira-command"
 NOT_SENT, UNCLEAR = 3, 4
 COMMAND_TIMEOUT, READBACK_TIMEOUT = 60, 30  # seconds; together below the outbox's 120
-VERDICT = "readback"  # match | differs | failed, in the snapshot folder while the send verb runs
+VERDICT = jira.VERDICT  # match | differs | failed, in the snapshot folder while the send verb runs
+MENTIONS_FILE = "mentions.json"
 
 reason_of = jira.reason_of
 code_of = jira.code_of
@@ -76,21 +84,28 @@ def main(argv):
     try:
         if len(argv) != 1:
             raise jira.NotSent("not-approved")
-        folder, text, key, chat = jira.load(argv[0])
+        folder, text, key, chat, mentions = jira.load(argv[0], with_mentions=True)
         block = jira.read_block()
         why = jira.settings_error(block)
         if why or jira.sender_of(block) != "command":
             raise jira.NotSent("no-host" if why == jira.REASONS["no-host"] else "no-auth" if why else "sender-changed")
         if jira.target(block["api"], key) != chat:
             raise jira.NotSent("host-changed")
+        code = jira.mentions_refusal(block, mentions) or jira.mention_problem(text, mentions)
+        if code:
+            raise jira.NotSent(code)  # issue #945: never a plain-text @Name
         if len(text) > jira.MAX_BODY:
             raise jira.NotSent("too-long")
-        fill = {"{approval_file}": os.path.abspath(argv[0]), "{issue}": key}
+        fill = {"{approval_file}": os.path.abspath(argv[0]), "{issue}": key,
+                "{mentions_file}": os.path.join(folder, MENTIONS_FILE)}
         command = [jira.PLACEHOLDER.sub(lambda m: fill[m[0]], x) for x in block["sender"]["command"]]
         try:
             jira.write(folder, "started", "")
         except FileExistsError:
             return UNCLEAR  # another run of this very snapshot may have posted
+        if any("{mentions_file}" in x for x in block["sender"]["command"]):  # after started: one run only gets here
+            jira.write(folder, MENTIONS_FILE, json.dumps(
+                [{"name": name, "accountId": acct} for name, acct in jira.jira_mentions(mentions)]))
     except jira.NotSent as e:
         print(json.dumps({"ok": False, "sent": False, "reason": str(e)}))
         return NOT_SENT
@@ -108,7 +123,7 @@ def main(argv):
     fill = {"{issue}": key, "{comment_id}": cid}
     rb_rc, said = run([jira.PLACEHOLDER.sub(lambda m: fill[m[0]], x) for x in block["sender"]["readback"]],
                       timeout("FLEET_JIRA_READBACK_TIMEOUT", READBACK_TIMEOUT))
-    verdict = "failed" if rb_rc != 0 else "match" if jira.same_text(text, said) else "differs"
+    verdict = "failed" if rb_rc != 0 else "match" if jira.same_text(text, said, mentions or None) else "differs"
     try:
         jira.write(folder, VERDICT, verdict)
     except OSError:
@@ -117,14 +132,7 @@ def main(argv):
     return 0
 
 
-def verdict_of(receipt):
-    """match, differs or failed for the snapshot this receipt belongs to; failed when nothing was written."""
-    try:
-        with open(os.path.join(os.path.dirname(str(receipt)), VERDICT), encoding="utf-8") as f:
-            got = f.read().strip()
-    except OSError:
-        return "failed"
-    return got if got in ("match", "differs") else "failed"
+verdict_of = jira.verdict_of  # match, differs or failed for a receipt's snapshot; failed when nothing was written
 
 
 if __name__ == "__main__":

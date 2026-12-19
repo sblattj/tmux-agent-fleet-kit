@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
 _LIB = os.path.dirname(os.path.abspath(__file__))
@@ -549,6 +550,14 @@ def validate_config(cfg):
                     errs.append("probe.ado must be an object {org, project, auth}")
                 else:
                     errs.extend(auth_errors(ado.get("auth"), "probe.ado"))
+            jira = probe.get("jira")  # issue #945
+            if jira is not None:
+                if not isinstance(jira, dict):
+                    errs.append("probe.jira must be an object {api, auth}")
+                else:
+                    if "api" in jira and (not isinstance(jira["api"], str) or not _https_or_loopback(jira["api"])):
+                        errs.append("probe.jira.api must be an https address (https://<site>.atlassian.net)")
+                    errs.extend(auth_errors(jira.get("auth"), "probe.jira"))
     errs.extend(pr_sweep_errors(cfg.get("prSweep")))
     return errs
 
@@ -556,6 +565,12 @@ def validate_config(cfg):
 PR_SWEEP_HOSTS = ("github", "bitbucket", "gitlab", "ado")
 PR_SWEEP_TICKETS = ("github", "jira", "ado")
 _ADO_REPO_NAME = re.compile(r"^[^/\\]+$")
+
+
+def _https_or_loopback(url):
+    """https, or http on a loopback host (a local test server): where a credential may go."""
+    u = urllib.parse.urlsplit(url.strip())
+    return bool(u.hostname) and (u.scheme == "https" or (u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost")))
 
 
 def pr_sweep_errors(ps):
@@ -611,8 +626,16 @@ def pr_sweep_errors(ps):
                 if "repos" in h and not (h["repos"] in ("accepted", "active") or (isinstance(h["repos"], list) and all(
                         isinstance(r, str) and r.strip() and _ADO_REPO_NAME.match(r) for r in h["repos"]))):
                     errs.append("%s.repos must be a list of repo names (no project part), or \"accepted\"" % where)
-            if h.get("kind") == "jira" and not isinstance(h.get("api"), str):
-                errs.append("%s needs api (https://<site>.atlassian.net)" % where)
+            if h.get("kind") == "jira":  # issue #945: as strict as the ado entry
+                if not isinstance(h.get("api"), str) or not _https_or_loopback(h["api"]):
+                    errs.append("%s needs api (https://<site>.atlassian.net)" % where)
+                for key in ("jql", "web"):
+                    if key in h and not isinstance(h[key], str):
+                        errs.append("%s.%s must be a string" % (where, key))
+                if "web" in h and isinstance(h["web"], str) and not _https_or_loopback(h["web"]):
+                    errs.append("%s.web must be an https address" % where)
+                if "deployment" in h and h["deployment"] not in ("cloud", "server"):
+                    errs.append("%s.deployment must be cloud or server" % where)
             for key in SECRET_KEYS:
                 if key in h:
                     errs.append("%s.%s outside an auth block; credentials go in auth as references" % (where, key))

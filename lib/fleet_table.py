@@ -117,7 +117,7 @@ def _issue(ref, cached):
         rc, out, _ = stale._gh_view("issue", stale.parse_pr_ref(ref), "state", 5)
         state = json.loads(out).get("state") if rc == 0 else None
         result = {"OPEN": "waiting", "CLOSED": "ready"}.get(state, "unknown")
-    except (OSError, RuntimeError, ValueError, AttributeError):
+    except (OSError, RuntimeError, ValueError, AttributeError, TypeError):  # TypeError: a hand-written Jira key
         result = "unknown"
     if cached and result != "ready":
         _issue_cache[ref] = (now, result)

@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -26,6 +27,9 @@ TOKEN = "tok-Zq81-jira-4242-made-up"
 USER = "me@example.com"
 BASIC = base64.b64encode(("%s:%s" % (USER, TOKEN)).encode()).decode()
 KEY = "ABC-12"
+SAM = "Sam Example=accountid:acct-example-0001"  # made-up people and accountIds (#945)
+SAM_ID, OTHER_ID = "acct-example-0001", "557058:00000000-0000-0000-0000-000000000001"
+BY_ID = re.compile(r"/rest/api/([23])/issue/([^/?]+)/comment/([0-9]+)")
 
 
 class Stub(http.server.BaseHTTPRequestHandler):
@@ -35,12 +39,30 @@ class Stub(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        """The issue's comments, newest first: the reply check's read (#890). Kept apart from the posts."""
+        """The issue's comments, newest first: the reply check's read (#890). Kept apart from the posts. A GET of one
+        comment by its id is the sender's read-back (#945): it answers the last posted body unless told otherwise."""
         srv = self.server
+        if BY_ID.fullmatch(self.path):
+            return self.read_back()
         srv.reads.append({"path": self.path, "auth": self.headers.get("Authorization")})
         rows = srv.comments
         out = json.dumps({"total": len(rows), "comments": rows} if srv.read_status == 200 else {}).encode()
         self.send_response(srv.read_status)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def read_back(self):
+        srv = self.server
+        srv.readbacks.append({"path": self.path, "auth": self.headers.get("Authorization")})
+        how = srv.readback
+        if how.get("reset"):
+            self.connection.close()
+            return
+        posted = json.loads(srv.requests[-1]["body"])["body"] if srv.requests else None
+        out = json.dumps({"id": BY_ID.fullmatch(self.path).group(3), "body": how.get("body", posted)}).encode()
+        self.send_response(how.get("status", 200))
+        self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))
         self.end_headers()
         self.wfile.write(out)
@@ -80,6 +102,7 @@ class JiraSend(living.LivingBase):
         self.srv.daemon_threads = True
         self.srv.requests, self.srv.mode = [], {}
         self.srv.reads, self.srv.comments, self.srv.read_status = [], [], 200
+        self.srv.readbacks, self.srv.readback = [], {}  # the sender's read-back of its own comment (#945)
         self.srv.arrived, self.srv.release = threading.Event(), threading.Event()
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.server_close)
@@ -94,12 +117,14 @@ class JiraSend(living.LivingBase):
         self.env.update(FLEET_JIRA_SEND_TIMEOUT="2", FLEET_NAME="OUTBOX")
         self.jira()
 
-    def jira(self, switch=True, enabled=True, builtin=("jira",), auth=None, api=None, **top):
+    def jira(self, switch=True, enabled=True, builtin=("jira",), auth=None, api=None, deployment=None, **top):
         run = [sys.executable, str(self.root / "adapter.py")]
         cfg = {"switches": {"teams": True, "jira": switch}, "copy": {"command": run + ["copy", "{body_file}"]},
                "send": {"enabled": enabled, "apps": [], "builtin": list(builtin)},
                "jira": {"api": api or self.api,
                         "auth": auth or {"type": "basic", "user": USER, "token": "cmd:%s" % self.printer}}}
+        if deployment:
+            cfg["jira"]["deployment"] = deployment
         cfg.update(top)
         self.config.write_text(json.dumps(cfg))
 
@@ -323,6 +348,227 @@ class JiraSend(living.LivingBase):
             out = p.communicate(timeout=90)[0]
         self.assertEqual(p.returncode, 0, out)
         self.assert_no_token(ps, environ, out, self.fleet("log", "--json"), self.fleet("status"))
+
+    # ---- read back by the comment's id (#945)
+
+    def test_a_sent_comment_is_read_back_by_its_id(self):
+        out = self.go()
+        self.assertIn("OK sent j1 (message jira-comment:10077)", out)
+        self.assertEqual(len(self.requests()), 1)
+        self.assertEqual(self.srv.readbacks, [{"path": "/rest/api/2/issue/%s/comment/10077" % KEY,
+                                               "auth": "Basic " + BASIC}])
+        self.assertIsNone(self.row("j1").get("flag"))
+        self.assertEqual(self.row("j1").get("sentProof"), "readback")  # the match is recorded (#945)
+        # control: a comment that reads back other words is sent and flagged, and never posted again
+        self.srv.readback = {"body": "Something else entirely."}
+        out = self.go("j2", key="ABC-13")
+        self.assertIn("unverified", out)
+        self.assertIn("differs", out)
+        row = self.row("j2")
+        self.assertEqual(row["state"], "sent")
+        self.assertTrue(row["flag"].startswith("sent-unverified: "), row)
+        self.assertNotIn("sentProof", row)
+        self.assertEqual(len(self.requests()), 2)
+        self.send("j2", rc=1)
+        self.assertEqual(len(self.requests()), 2)
+        self.assert_no_token(out)
+
+    def test_a_read_back_that_fails_leaves_it_sent_unverified(self):
+        for n, how in enumerate(({"status": 500}, {"reset": True}, {"status": 404})):
+            with self.subTest(how=how):
+                self.srv.readback = how
+                mid = "b%d" % n
+                out = self.go(mid, key="ABC-3%d" % n)  # exit 0: posted, whatever the read-back did
+                self.assertIn("could not be read back", out)
+                row = self.row(mid)
+                self.assertEqual((row["state"], row["messageId"]), ("sent", "jira-comment:10077"))
+                self.assertTrue(row["flag"].startswith("sent-unverified: "), row)
+                self.assertEqual((len(self.requests()), len(self.srv.readbacks)), (n + 1, n + 1))
+                self.send(mid, rc=1)
+                self.assertEqual(len(self.requests()), n + 1)  # never posted again
+
+    # ---- @mentions by accountId on Cloud (#945)
+
+    MENTIONED = "Thanks @Sam, the fix is in [PR 7](https://example.com/pr/7).\n"
+
+    def cloud_draft(self, mid="m1", text=MENTIONED, mentions=(SAM,), key=KEY):
+        self.jira(deployment="cloud")
+        self.ready(mid, text=text, key=key, extra=[w for m in mentions for w in ("--mention", m)])
+
+    @staticmethod
+    def nodes(doc):
+        out = [doc]
+        for child in doc.get("content") or []:
+            out += JiraSend.nodes(child)
+        return out
+
+    def test_cloud_posts_adf_with_a_real_mention_and_reads_it_back(self):
+        self.cloud_draft()
+        self.approve("m1")
+        out = self.send("m1")
+        self.assertIn("OK sent m1 (message jira-comment:10077)", out)
+        reqs = self.requests()
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(reqs[0]["path"], "/rest/api/3/issue/%s/comment" % KEY)
+        doc = json.loads(reqs[0]["body"])["body"]
+        self.assertEqual((doc["type"], doc["version"]), ("doc", 1))
+        nodes = self.nodes(doc)
+        self.assertEqual([n["attrs"] for n in nodes if n["type"] == "mention"], [{"id": SAM_ID, "text": "@Sam Example"}])
+        self.assertIn({"type": "link", "attrs": {"href": "https://example.com/pr/7"}},
+                      [m for n in nodes for m in n.get("marks") or []])
+        self.assertFalse([n for n in nodes if n["type"] == "text" and "@Sam" in n["text"]])  # not plain text
+        self.assertNotIn("[~", reqs[0]["body"])
+        self.assertNotIn("\\\\[", reqs[0]["body"])
+        self.assertEqual(self.srv.readbacks, [{"path": "/rest/api/3/issue/%s/comment/10077" % KEY,
+                                               "auth": "Basic " + BASIC}])
+        self.assertEqual((self.row("m1")["state"], self.row("m1").get("flag")), ("sent", None))
+        # control: the comment reads back with a mention of another account: sent, flagged, one post only
+        self.srv.readback = {"body": json.loads(json.dumps(doc).replace(SAM_ID, OTHER_ID))}
+        self.cloud_draft("m2", key="ABC-14")
+        self.approve("m2")
+        out = self.send("m2")
+        self.assertIn("unverified", out)
+        self.assertIn("differs", out)
+        self.assertTrue(self.row("m2")["flag"].startswith("sent-unverified: "))
+        self.assertEqual(len(self.requests()), 2)
+        self.send("m2", rc=1)
+        self.assertEqual(len(self.requests()), 2)
+
+    def test_an_at_name_no_mention_covers_is_refused_and_nothing_is_posted(self):
+        self.jira(deployment="cloud")
+        added = self.add("c1", "Thanks @Pat, see the fix.\n", "--mention", SAM, app="jira", thread=KEY,
+                         chat="Issue " + KEY)
+        self.assertIn("WARN c1", added)
+        self.assertIn("no --mention covers", added)
+        self.fleet("verify", "c1")
+        self.approve("c1")
+        out = self.send("c1", rc=1)
+        self.assertIn("not sent", out)
+        self.assertIn("no --mention covers", out)
+        self.cloud_draft("u1", text="Thanks all.\n", key="ABC-15")  # a mention the text never uses
+        self.approve("u1")
+        self.assertIn("never @mentions", self.send("u1", rc=1))
+        self.jira()  # Server: a plain @Name with no mention is refused too
+        self.ready("p1", text="Thanks @Pat.\n", key="ABC-16")
+        self.approve("p1")
+        self.assertIn("no --mention covers", self.send("p1", rc=1))
+        self.assertEqual(self.requests(), [])
+        # control: code is not a mention, and the same draft with the mention covered goes out
+        self.cloud_draft("k1", text="Thanks @Sam, run `@Pat` again.\n", key="ABC-17")
+        self.approve("k1")
+        self.send("k1")
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_a_teams_draft_keeps_its_own_mention_warning(self):
+        added = self.add("t1", "Thanks @Pat.\n")
+        self.assertIn("so a Teams stage refuses it", added)
+        self.assertNotIn("Jira sender", added)
+        self.assertNotIn("mentions", self.row("t1"))
+        self.add("t2", "Thanks @Pat.\n", "--mention", "Pat Example", chat="Pat 2", thread="t-2")
+        self.assertEqual(self.row("t2")["mentions"], ["Pat Example"])  # a plain full name, as before
+
+    def test_mentions_on_server_or_malformed_go_by_copy(self):
+        self.jira()  # 127.0.0.1 is not *.atlassian.net, so Server: no accountIds there
+        self.ready("s1", text="Thanks @Sam.\n", extra=("--mention", SAM))
+        card = self.preview("s1")
+        self.assertEqual(card["delivery"]["way"], "copy", card)
+        self.assertIn("only Cloud takes an @mention", card["delivery"]["reason"])
+        out = self.add("x1", "Hi @Sam.\n", "--mention", "Sam Example=accountid:bad id!", app="jira", thread="ABC-18",
+                       chat="Issue ABC-18", rc=None)
+        self.assertIn("a Jira mention is", out)
+        self.assertNotIn("x1", self.ledger())
+        self.jira(deployment="cloud")  # control: the same draft on Cloud is sent
+        self.assertEqual(self.preview("s1")["delivery"]["way"], "send")
+        self.assertEqual(self.requests(), [])
+
+    def test_changed_mentions_need_a_new_card(self):
+        self.cloud_draft("b1")
+        self.approve("b1")
+        self.add("b1", self.MENTIONED, "--mention", "Sam Example=accountid:%s" % OTHER_ID, app="jira", thread=KEY,
+                 chat="Issue " + KEY)
+        self.send("b1", rc=1)
+        self.fleet("verify", "b1")
+        self.assertIn("draft changed", self.send("b1", rc=1))
+        self.assertEqual(self.requests(), [])
+
+    def test_load_refuses_mentions_the_approval_row_does_not_bind(self):
+        """#945: the snapshot's mentions must be the ones the spent approval row names; a changed list is not sent."""
+        import fcntl
+        import hashlib
+        import fleet_jira_send as j
+        body = self.MENTIONED.encode("utf-8")
+        ap = {"approval": "ap-example-1", "id": "l1", "fingerprint": "fp-example", "app": "jira", "threadId": KEY,
+              "chatId": "Issue " + KEY, "bodyHash": hashlib.sha256(body).hexdigest(), "mentions": [SAM]}
+        for n, (row_mentions, refused) in enumerate((([SAM], False), ([], True), (None, True),
+                                                      (["Sam Example=accountid:%s" % OTHER_ID], True))):
+            with self.subTest(row_mentions=row_mentions):
+                folder = self.root / ("load-%d" % n) / "snap"
+                folder.mkdir(parents=True)
+                (folder / "body").write_bytes(body)
+                (folder / "approval.json").write_text(json.dumps(ap))
+                row = dict(ap, used=True)
+                if row_mentions is None:
+                    row.pop("mentions")
+                else:
+                    row["mentions"] = row_mentions
+                (folder.parent / "approvals.jsonl").write_text(json.dumps(row) + "\n")
+                with open(folder / ".lease", "wb") as lease:  # the outbox holds the lease while the sender runs
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if refused:
+                        with self.assertRaises(j.NotSent) as got:
+                            j.load(str(folder / "approval.json"), with_mentions=True)
+                        self.assertEqual(str(got.exception.args[0]), "not-approved")
+                    else:  # control: the same mentions load
+                        self.assertEqual(j.load(str(folder / "approval.json"), with_mentions=True)[1:],
+                                         (self.MENTIONED, KEY, "Issue " + KEY, [SAM]))
+
+    def test_mention_aware_same_text(self):
+        import fleet_jira_send as j
+        mentions = [SAM]
+        text = self.MENTIONED
+        doc = j.to_adf(text, j.jira_mentions(mentions))
+        wiki = "Thanks [~accountid:%s], the fix is in [PR 7|https://example.com/pr/7]." % SAM_ID
+        for readback in (doc, json.dumps(doc), wiki,
+                         json.loads(json.dumps(doc).replace("@Sam Example", "@Sam E."))):  # Jira's display name
+            with self.subTest(readback=str(readback)[:60]):
+                self.assertTrue(j.same_text(text, readback, mentions))
+        self.assertTrue(j.same_text("Thanks @Sam Example, ok", "Thanks [~accountid:%s], ok" % SAM_ID, mentions))
+        for readback in (json.loads(json.dumps(doc).replace(SAM_ID, OTHER_ID)),  # another account
+                         j.to_adf(text, []),  # @Sam as plain text
+                         json.loads(json.dumps(doc).replace("pr/7", "pr/8")),  # another link
+                         "Thanks @Sam, the fix is in [PR 7|https://example.com/pr/7].",
+                         wiki.replace(SAM_ID, OTHER_ID), "", None):
+            with self.subTest(readback=str(readback)[:60]):
+                self.assertFalse(j.same_text(text, readback, mentions))
+        # no mentions: the comparison of #724 as before
+        self.assertTrue(j.same_text(text, "Thanks @Sam, the fix is in [PR 7|https://example.com/pr/7]."))
+        self.assertFalse(j.same_text(text, "Thanks @Sam, the fix is NOT in [PR 7|https://example.com/pr/7]."))
+        self.assertFalse(j.same_text(text, doc, ["Sam Example"]))  # not a Jira mention: never a match
+        for draft, given, want in (("Hi @Sam", [SAM], None), ("Hi @Pat", [SAM], "mention-loose"),
+                                   ("Hi all", [SAM], "mention-unused"), ("Hi @Sam, `@Pat`", [SAM], None),
+                                   ("Hi [@Sam](https://example.com)", [SAM], "mention-loose"),
+                                   ("Hi @Sam", ["Sam Example"], "mentions"),
+                                   ("Hi @Sam", [SAM, "sam Other=accountid:acct-example-0002"], "mentions"),
+                                   ("mail me@example.com", [], None), ("Hi @Pat", [], "mention-loose")):
+            with self.subTest(draft=draft):
+                self.assertEqual(j.mention_problem(draft, given), want)
+
+    def test_markdown_to_adf(self):
+        import fleet_jira_send as j
+        doc = j.to_adf("# Title\n**bold** `a_b` [doc](https://example.com/a)\nnext\n\n- one\n  - two\n1. first\n"
+                       "> quoted\n```\nraw *x*\n```")
+        self.assertEqual([n["type"] for n in doc["content"]],
+                         ["heading", "paragraph", "bulletList", "orderedList", "blockquote", "codeBlock"])
+        para = doc["content"][1]["content"]
+        self.assertEqual([(n["type"], n.get("text"), n.get("marks")) for n in para[:3]],
+                         [("text", "bold", [{"type": "strong"}]), ("text", " ", None),
+                          ("text", "a_b", [{"type": "code"}])])
+        self.assertIn({"type": "hardBreak"}, para)
+        nested = doc["content"][2]["content"][0]["content"]
+        self.assertEqual([n["type"] for n in nested], ["paragraph", "bulletList"])
+        self.assertEqual(doc["content"][5]["content"], [{"type": "text", "text": "raw *x*"}])
+        for n in self.nodes(doc):  # ADF refuses an empty text node
+            self.assertTrue(n["type"] != "text" or n["text"], n)
 
     # ---- markdown to Jira
 

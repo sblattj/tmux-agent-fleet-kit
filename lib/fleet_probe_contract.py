@@ -17,7 +17,7 @@ CHOICES = ("yes", "no", "nuke")  # every "found X, start a lane?" call offers th
 # the only verbs `fleet probe` runs (tool allowlist layer); none can write outside the probe's own throwaway clone
 # (git-fetch refreshes that clone's remote-tracking refs; the box's source clone is never written)
 READ_VERBS = ("git-log", "git-show", "git-diff", "git-blame", "git-grep", "git-fetch", "gh-get", "ci-status", "read",
-              "ado-get")
+              "ado-get", "jira-get")
 STAT_VERBS = ("stats", "nuked", "resume")
 
 PROBE_STATUS = ("queued", "running", "done", "stalled", "failed")

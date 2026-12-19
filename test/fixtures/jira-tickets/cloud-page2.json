@@ -1,0 +1,21 @@
+{
+  "isLast": true,
+  "issues": [
+    {
+      "id": "10013",
+      "key": "PROJ-13",
+      "fields": {
+        "summary": "Flaky import test",
+        "updated": "2026-12-09T12:00:00.000+0000"
+      }
+    },
+    {
+      "id": "10014",
+      "key": "PROJ-14",
+      "fields": {
+        "summary": "Bad time on purpose",
+        "updated": "not a time"
+      }
+    }
+  ]
+}

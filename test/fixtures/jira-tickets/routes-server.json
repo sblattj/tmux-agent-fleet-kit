@@ -1,0 +1,4 @@
+{
+  "/rest/api/2/search": "server-page1.json",
+  "/rest/api/2/search?startAt=2": "server-page2.json"
+}

@@ -16,7 +16,9 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
         with OLD only and keeps both texts (MERGE line), for fleet outbox merge to combine (#628).
         Re-adding an open ID with new text records the new hash (staged -> stale). --mention NAME (repeat, in order):
         the people to @mention, by full name; they go to the stager and onto the card, and send N approves them (#731).
-        An @Name in the text that no --mention covers gets a WARN line
+        An @Name in the text that no --mention covers gets a WARN line. A Jira draft names each person as
+        --mention "Full Name=accountid:ID" and writes @First (outside code); the Jira sender makes it a real mention by
+        that accountId, and refuses an @Name no mention covers or a mention the text doesn't use (#945)
   fleet outbox verify ID            drafted|stale -> verified (pins the hash)
   fleet outbox stage ID [--replace] [--tab TARGET | --in-app]
                                     runs the adapter's stage command when one is set (it fills a compose box; it never
@@ -1230,6 +1232,9 @@ def check_mentions(raw):
             raise Fail("--mention takes the name without the @ (--mention %s)" % shlex.quote(name[1:]))
         if name in names:
             raise Fail("--mention %s is given twice" % shlex.quote(name))
+        if "=accountid:" in name and not living.jira.parse_mention(name):  # issue #945, a Jira draft's form
+            raise Fail("--mention %s: a Jira mention is \"Full Name=accountid:ID\", the id only letters, digits, "
+                       "and : _ - (at most 128)" % shlex.quote(name))
         names.append(name)
     return names
 
@@ -1251,6 +1256,8 @@ def unlisted_mentions(text, mentions):
 
 
 def warn_unlisted_mentions(m):
+    if m.get("app") == "jira":
+        return warn_jira_mentions(m)
     if m.get("app") not in (None, "teams") or not living.local(m) or not os.path.isfile(body_path(m["id"])):
         return
     try:
@@ -1261,6 +1268,21 @@ def warn_unlisted_mentions(m):
         print("WARN %s: the text has %s but no --mention covers it, so a Teams stage refuses it (it would paste as "
               "plain text and ping nobody). Add it again with --mention \"Full Name\" (every name, in order), or "
               "put it in backticks if it isn't a person" % (m["id"], word))
+
+
+def warn_jira_mentions(m):
+    """Issue #945: say at add what the Jira sender would refuse at send, so the text or the mentions get fixed first."""
+    if not living.local(m) or not os.path.isfile(body_path(m["id"])):
+        return
+    try:
+        text = Path(body_path(m["id"])).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return
+    code = living.jira.mention_problem(text, m.get("mentions"))
+    if code:
+        print("WARN %s: %s, so the Jira sender refuses it. Give every person as --mention \"Full Name=accountid:ID\" "
+              "and @First in the text (outside code), or put a non-person @word in backticks"
+              % (m["id"], living.jira.REASONS[code]))
 
 
 def _transition(a, verb, to, seen=None, unset=(), **extra):
@@ -3568,6 +3590,8 @@ def cmd_send(a):
                     m.pop("droppedReason", None)
                     if unverified:
                         m["flag"] = "sent-unverified: " + unverified
+                    elif rc == 0 and living.read_back_proven(settings["command"], receipt):
+                        m["sentProof"] = "readback"  # issue #945: the comment read back by its id said the card
                     m.pop("delivery", None)
                     if rc == 0 and check is not None and not unverified:
                         m["delivery"] = check  # the read-back below fills it in (issue #778)
@@ -3806,7 +3830,8 @@ def main(argv=None):
     attachments.add_argument("--clear-attachments", action="store_true")
     mentions = x.add_mutually_exclusive_group()
     mentions.add_argument("--mention", action="append",
-                          help="a person to @mention, by full name as the chat's @ list shows it; repeat in order (#731)")
+                          help="a person to @mention, by full name as the chat's @ list shows it; repeat in order (#731). "
+                               "A Jira draft: \"Full Name=accountid:ID\" (#945)")
     mentions.add_argument("--clear-mentions", action="store_true")
     x.add_argument("--sha")
     x.add_argument("--from", dest="from_")

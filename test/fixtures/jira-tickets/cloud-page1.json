@@ -1,0 +1,26 @@
+{
+  "isLast": false,
+  "nextPageToken": "page-2-example",
+  "issues": [
+    {
+      "id": "10012",
+      "key": "PROJ-12",
+      "fields": {
+        "summary": "Retry the export job",
+        "updated": "2026-12-10T09:30:00.000-0800",
+        "assignee": {
+          "accountId": "acct-other-example",
+          "displayName": "Other Example"
+        }
+      }
+    },
+    {
+      "id": "10013",
+      "key": "PROJ-13",
+      "fields": {
+        "summary": "Flaky import test",
+        "updated": "2026-12-09T12:00:00.000+0000"
+      }
+    }
+  ]
+}

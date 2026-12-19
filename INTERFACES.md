@@ -601,7 +601,7 @@ fleet decisions refresh-call <id> [--note N] [--host H] [--ttl D] [--recheck-aft
 fleet decisions overtaken <id> --reason "<why>"   close an open call that events overtook (#384); `desk.sh overtaken <id> "<why>"`
                                          is the same. $FLEET_DECIDE or a shell with no FLEET_NAME/FLEET_ROLE; exit 4 for anyone
                                          else, 3 already closed, 1 unknown id or no reason
-fleet decisions intake ["<lines>"|-]      WATCH TASK-CANDIDATE/FYI/STALE/RECHECK lines -> task calls / fyi forward / stale list / asker ping (role decide or none; exit 4 otherwise); fleet tick's lane-hold lines `RECHECK R<n> <lane>: ...` and `HOLDS-DUE <n> ...` are listed under `holds` with a note that ROUTE answers them, never skipped or forwarded (#781); each skipped line gets a reason in `why` (and on stderr), and a wrong-shape line the expected form, e.g. `TASK-CANDIDATE <eid> <ref> "<quote>" <url>` (#193). Optional owner keys after the url, `author=` `assignee=` `reviewer=` (one login or a comma list each, `key=` when known and empty; any other word there is skipped; WATCH's github and gitlab events and custom-JQL Jira tickets fill them, never from the actor), else the latest `$FLEET_STATE/decide/candidate-owners.jsonl` row `{eid, author, assignee, reviewer}` for the eid; when no field names one of the human's identities (decisions-ui.json `intakeIdentities`, watch.json `me.names`/`me.ids`, prSweep hosts' `me`/`account`; none configured = cannot tell, as before) the candidate is not ours and `intakeNotOurs` picks: `mark` (default) opens the call with `not yours: owner X. ` before the question and `owners`/`notOurs` in calls.json, `fyi` sends ROUTE one `FYI <ref> not yours: owner X, ...` line per eid and opens no call, `drop` skips it with the reason. `fyi` and `drop` act only when no owner field is empty, an author or assignee is named, and the identities cover the candidate's source kind (the eid's first word: `intakeIdentities` covers every kind, a `me.ids` entry or a prSweep login its own kind); otherwise the call is only marked and calls.json `notOursWhy` says why. A candidate whose ref is `owner/repo#N` while an open task-candidate call has that ref, the same ask (calls.json `ask`: `state` when the eid after the ref names a state such as approved or merged, else the normalized quote) and the same not-yours mark is merged into it: the call is revised to add `Also: "<quote>"`, the eid is listed in `merged: [{eid, into}]` and kept in the call's `merged` and `mergedTasks`, so a replay opens nothing, and a yes forwards one TASK line per eid with one items line (#821)
+fleet decisions intake ["<lines>"|-]      WATCH TASK-CANDIDATE/FYI/STALE/RECHECK lines -> task calls / fyi forward / stale list / asker ping (role decide or none; exit 4 otherwise); fleet tick's lane-hold lines `RECHECK R<n> <lane>: ...` and `HOLDS-DUE <n> ...` are listed under `holds` with a note that ROUTE answers them, never skipped or forwarded (#781); each skipped line gets a reason in `why` (and on stderr), and a wrong-shape line the expected form, e.g. `TASK-CANDIDATE <eid> <ref> "<quote>" <url>` (#193). Optional owner keys after the url, `author=` `assignee=` `reviewer=` (one login or a comma list each, `key=` when known and empty; any other word there is skipped; WATCH's github and gitlab events and custom-JQL Jira tickets fill them, never from the actor), else the latest `$FLEET_STATE/decide/candidate-owners.jsonl` row `{eid, author, assignee, reviewer}` for the eid; when no field names one of the human's identities (decisions-ui.json `intakeIdentities`, watch.json `me.names`/`me.ids`, prSweep hosts' `me`/`account`; none configured = cannot tell, as before) the candidate is not ours and `intakeNotOurs` picks: `mark` (default) opens the call with `not yours: owner X. ` before the question and `owners`/`notOurs` in calls.json, `fyi` sends ROUTE one `FYI <ref> not yours: owner X, ...` line per eid and opens no call, `drop` skips it with the reason. `fyi` and `drop` act only when no owner field is empty, an author or assignee is named, and the identities cover the candidate's source kind (the eid's first word: `intakeIdentities` covers every kind, a `me.ids` entry or a prSweep login its own kind); otherwise the call is only marked and calls.json `notOursWhy` says why. A candidate whose ref is `owner/repo#N` (or a Jira key such as `PROJ-12`, #945) while an open task-candidate call has that ref, the same ask (calls.json `ask`: `state` when the eid after the ref names a state such as approved, merged or a Jira `status` change, else the normalized quote) and the same not-yours mark is merged into it: the call is revised to add `Also: "<quote>"`, the eid is listed in `merged: [{eid, into}]` and kept in the call's `merged` and `mergedTasks`, so a replay opens nothing, and a yes forwards one TASK line per eid with one items line (#821)
                                          PROBE-ASK <o/r> "<line>" (<who>, <clock>) -> fleet probe start <o/r> --what 'heard on the call (...): "<line>"'; JSON key probes[{target,id,result}]
 fleet probe hear [--config F] [--plain]  LISTEN's: stdin: call lines (whosaid live follow --agent events, or fleet listen lines) -> PROBE-ASK lines to $FLEET_DECIDE (#86, LISTEN since #208)
                                          a problem line with no target -> fleet probe start <cands> --problem: one
@@ -894,6 +894,17 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
   A failed read, or an answer with no state or no head on an open PR, refuses and names that host. A failed GitHub read
   that was only the default also says to pass `subject.host`. A `subject.host` that is empty, blank, over 200 characters or
   has a newline is refused and nothing is read; leave it out to keep the call's host (#471).
+- Jira subject (issue #945, `fleet_stale.parse_ticket_ref`, `fleet_subject_host.jira_entry` / `read_jira`): `subject.ref`
+  may also be a bare Jira issue key (`PROJ-12`, `^[A-Z][A-Z0-9_]+-\d+$`; `proj-12` or `PROJ-12x` is refused). It is read
+  on a `prSweep.tickets` entry of kind `jira`: `subject.host` `jira` or that entry's `name`; with no host (or `jira`) the
+  only jira entry, and none, or several with none named, refuses the call and says so. A PR host kind or name on a Jira
+  key is refused, and `jira` on an `owner/repo#N` ref too. The read is one GET with the entry's own `auth`:
+  `{api}/rest/api/3/issue/KEY?fields=status,updated` on Cloud, `/rest/api/2/issue/KEY` on Server / Data Center
+  (`deployment`, else Cloud for `*.atlassian.net`). The pin is an issue: `state` is `closed` when
+  `fields.status.statusCategory.key` is `done`, else `open`, `updatedAt` is UTC ISO, no `headSha` or `reviewDecision`
+  (a hand-passed one is dropped, so the key is always read), `host` is the given host or `jira`. It is compared on
+  `state` alone. A failed read, or an answer with no status category, refuses and names Jira and the key, never the
+  token.
 - Calendar hold (issue #633, `lib/fleet_decide_hold.py`): while `$FLEET_STATE/calendar/busy.json` is at most 15
   minutes old, covers now and has a busy block now, `fleet decisions queue` fills a free slot only with urgent calls: an
   AUTH ask (`from`, `source` or an asker is `$FLEET_AUTH`, else AUTH), a row with `urgent: true`, a call whose deadline
@@ -1307,7 +1318,10 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   form, and `verify` refuses that text, nothing verified (#949, `lib/fleet_outbox_lint.py`). `--mention NAME` (#731, repeat in order; one line, no leading `@`, no repeats) is a person to
   @mention by the full name the chat's @ list shows: kept as the row's `mentions`, passed in the stage file, shown on the card
   and, only when there are some, part of the approved binding and the send receipt, so a change voids the approval. A Teams
-  text with an `@Name` no mention covers gets `WARN ID: the text has @Name but no --mention covers it ...`. A draft that is to be
+  text with an `@Name` no mention covers gets `WARN ID: the text has @Name but no --mention covers it ...`. A Jira draft (#945)
+  names each person as `--mention "Full Name=accountid:ID"` (ID `[A-Za-z0-9:_-]{1,128}`; a malformed one fails the add) and
+  writes `@First` outside code; a text and mentions the Jira sender would refuse get `WARN ID: <reason>, so the Jira sender
+  refuses it ...`. A draft that is to be
   sent needs `--app` and its full text. An open draft with text and the same `--app` and exact `--thread` stays separate:
   `NOTE ID stays apart from OLD ...` (#628); `--join OLD` merges ID with OLD only and keeps both texts: `MERGE NEW into OLD: ...`
   (#492). A send that comes back not sent takes no other draft in. Otherwise, a chat holding another open draft: `ASK chat C
@@ -1478,17 +1492,28 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   `FLEET_MESSAGES_PROOF_WAIT` shortens the 20 s wait for proof (tests). The card of a Messages draft also has
   `Goes to: one person` or `Goes to: a group`, when the chat's id says which.
 - Jira (`send.builtin` lists `jira`, #709): `lib/fleet_jira_send.py APPROVAL_FILE`, any system. Needs `switches.jira` and an
-  outbox.json block `"jira": {"api": "https://HOST", "auth": {"type": "basic"|"bearer", "user": "...", "token": REF}}`: `api`
+  outbox.json block `"jira": {"api": "https://HOST", "auth": {"type": "basic"|"bearer", "user": "...", "token": REF},
+  "deployment": "cloud"|"server"}` (`deployment` optional, #945; without it `*.atlassian.net` is Cloud and any other host Server): `api`
   is an origin only (https, or plain http to a loopback host), `user` only with `basic`, and `token` a `keychain:` or `cmd:`
   reference (an `env:` reference or a value makes the draft go by copy). The draft's `--thread` is the issue key
   (`[A-Z][A-Z0-9_]*-N`); attachments go by copy. The card binds `chatId` `<api>/browse/<KEY>` and shows
   `Goes to: Jira issue KEY on HOST`, so another host needs a new card. The sender resolves the token in its own process from the
-  reference's stdout and puts it only in the Authorization header. It converts the Markdown to Jira wiki markup (links
+  reference's stdout and puts it only in the Authorization header. On Server it converts the Markdown to Jira wiki markup (links
   `[label|url]`, `*bold*`, `_italic_`, `{{code}}`, fences as `{noformat}`, `*`/`#` lists, `hN.` headings, `bq.` quotes; every
-  other markup character escaped) and makes one `POST /rest/api/2/issue/KEY/comment` with no redirect, no proxy and no other
-  origin. Exit 0: `{"ok": true, "messageId": "jira-comment:ID"}` from a 2xx whose JSON names the comment id. Exit 3, nothing sent:
+  other markup character escaped) and makes one `POST /rest/api/2/issue/KEY/comment`; on Cloud (#945) it makes one
+  `POST /rest/api/3/issue/KEY/comment` with an ADF doc (paragraphs, `link` marks by href, `strong`/`em`/`code` marks,
+  `codeBlock`, `bulletList`/`orderedList`, `heading`, `blockquote`, and each `@First` of a mention as
+  `{"type": "mention", "attrs": {"id": ACCOUNTID, "text": "@Full Name"}}`). Either way no redirect, no proxy and no other
+  origin. After a 2xx that names the comment it makes one `GET /rest/api/{2|3}/issue/KEY/comment/ID` (same origin and header,
+  5 s connect, 10 s answer), compares it with the approved text (`same_text`; an ADF read-back by words, link hrefs and
+  mention accountIds, so a plain-text `@Name` or another account differs) and writes `readback` (`match`, `differs`, `failed`)
+  next to the snapshot: `send` records a match as `sentProof` `readback`, and a difference or a failed read-back as `sent`
+  with `sent-unverified: ...` and tells DECIDE. The read-back never changes the exit code and nothing is posted twice.
+  Exit 0: `{"ok": true, "messageId": "jira-comment:ID"}` from a 2xx whose JSON names the comment id. Exit 3, nothing sent:
   stopped before a byte was written (`not-approved`, `text`, `too-long` above 32000 characters, `target`, `attachments`,
-  `no-host`, `host-changed`, `no-auth`, `no-token`, `no-answer` when the connect fails) or a complete 4xx answer
+  `no-host`, `host-changed`, `no-auth`, `no-token`, `no-answer` when the connect fails; #945: `mentions` a malformed mention
+  or two with one first name, `mention-loose` an `@Name` outside code that no mention covers, `mention-unused` a mention the
+  text never uses, `mentions-server` mentions on a Server Jira, which has no accountIds) or a complete 4xx answer
   (`http-400`, `http-401`, `http-403`, `http-404`, `http-413`, `http-429`, `http-4xx`); the server's text is never passed on.
   Exit 4, unclear: a timeout, reset, 3xx, 5xx or 2xx without a comment id after the request was written. On `no-token` and
   `http-401` OUTBOX runs `fleet auth ask --what "outbox jira send: ..."` once per attempt (the text names the setting, never
@@ -1508,13 +1533,18 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   call failed) keeps the draft unclear and DECIDE is asked by the tick. The tick leaves a waiting ticket alone for
   `FLEET_OUTBOX_MCP_GRACE` seconds (default 1800). An object
   `{"command": [argv], "readback": [argv]}` is `lib/fleet_jira_command.py APPROVAL_FILE`: after the same checks it runs
-  `command` once with `{approval_file}` and `{issue}` filled (no other placeholder; no token from the kit), which exits 0 with
+  `command` once with `{approval_file}`, `{issue}` and the optional `{mentions_file}` filled (no other placeholder; no token
+  from the kit; `{mentions_file}` is JSON `[{"name", "accountId"}]` in order, #945, and a draft with mentions goes by copy,
+  `mentions-command`, when the command doesn't take it), which exits 0 with
   `{"ok": true, "messageId": "jira-comment:ID"}` as its last line, or 3 with `{"ok": false, "sent": false}` when it posted
   nothing (`command-refused`); anything else is unclear (exit 4). It then runs `readback` with `{issue}` and `{comment_id}`
-  and compares its stdout like `jira-posted`; a difference, or a read-back that fails, is recorded `sent` with the
+  and compares its stdout like `jira-posted` (mention-aware: an ADF doc as JSON, or `[~accountid:ID]` in wiki markup, for each
+  mention); a difference, or a read-back that fails, is recorded `sent` with the
   `sent-unverified` flag and told to DECIDE. 60 s and 30 s at most (`FLEET_JIRA_COMMAND_TIMEOUT`,
   `FLEET_JIRA_READBACK_TIMEOUT` shorten them). Each sender has its own builtin name in the card's settings, so a card shown
-  for one sender can't be sent by another. No sender edits or deletes a comment.
+  for one sender can't be sent by another. No sender edits or deletes a comment. A draft with mentions never goes by `"mcp"`
+  (`mentions-mcp`, copy on the card): the desk hands the MCP Markdown, and nothing proves the tool makes a real mention. Every
+  sender refuses an `@Name` no mention covers (#945).
   Add-only is enforced, not just asked: OUTBOX's role guard runs on the Atlassian comment tool and denies `addOrEditJiraIssueComment` whenever its input names a comment id, at any depth. The read-back goes to `jira-posted` through a file or stdin, never in the command text. Caveats: the live MCP round trip is unproven until the first real send (the tests stand in for the desk, and the comment id and read-back are what the desk reports); a Codex OUTBOX loads no Atlassian MCP and is not allowed the two new verbs, so it uses the command form; and only OUTBOX may run `jira-body` and `jira-posted` (the send-role check refuses every other desk; the other roles' guard files don't list them).
 - `mark-sent ID [--version V] [--message MID] [--confirmed]`: the live DECIDE desk, which must pass the shown version, or the
   human's own shell. `--by` is accepted and ignored. Exit 4: the draft changed since the card. From DECIDE it records only on
@@ -3459,7 +3489,9 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
 - **author**: `pr.author` is in `me.ids`; or the PR names a ticket that `ticket.assignee` (in `me.ids`) or
   `me.tickets` says is ours. That covers a bot-opened PR on our ticket. The ticket id is `ticket.id`, else the first
   match of the ticket regex in `pr.title`, then `pr.branch`. The regex is `[A-Z][A-Z0-9]+-\d+|#\d+`, overridden by
-  `FLEET_PR_LOOP_TICKET_RE`.
+  `FLEET_PR_LOOP_TICKET_RE`. The sweep (issue #945) adds to every snapshot's `me.tickets` the keys its prSweep jira
+  ticket entries read with the default, assigned-to-me query; an entry with its own `jql` adds none, since its tickets
+  may be anyone's (#821). No extra Jira call: the keys come from the same pass's ticket read.
 - **reviewer**: otherwise, when a `pr.reviewers` entry is in `me.ids`.
 - neither: not ours (`SKIP <key> not-ours`; eval says `waiting-on-them` with reason `not-ours`).
 
@@ -3583,12 +3615,17 @@ On 0.x WATCH's sweep, on 1.0 the schedule's `pr-new` job (`lib/fleet_schedule.py
              "repos": ["<repo>", ...] | "accepted",                  optional repo names; default every repo
              "auth": {"type": "pat", "token": "cmd:<argv that prints a token>"}}],  Code (Read) scope; Build (Read) for builds
   "tickets": [{"kind": "github"},                              is:issue is:open, folded into its account's request (account/auth too)
-              {"kind": "jira", "api": "https://<site>.atlassian.net", "auth": {...}, "jql": "..."},
+              {"kind": "jira", "api": "https://<site>.atlassian.net", "auth": {...}, "jql": "...",   jql, web optional
+               "deployment": "cloud" | "server"},                     optional; default cloud for *.atlassian.net (#945)
               {"kind": "ado", "org": "<org>", "project": "<project>", "base": "...",   Work Items (Read) scope
                "query": "<optional extra WIQL clause>", "auth": {"type": "pat", "token": "env:ADO_PAT"}}]}
 ```
 
-  `fleet watch check` validates it (`pr_sweep_errors` in lib/fleet_watch_contract.py): unknown kinds, a bitbucket host without `repos`, a jira source without `api`, an ado entry without `org` or `project` (or with a `repos` entry that holds a `/`), a credential outside `auth`, an `account` that is not a GitHub login or sits on a non-github entry. With WATCH automation on and no `prSweep` block at all, `check` prints `WARN prSweep missing while WATCH is on ...` (exit stays 0): the sweep never runs without it (#247). A `prSweep` block with hosts and no or an empty `repos` prints `WARN prSweep.repos is missing or empty ...` (`pr_sweep_warnings`, #354; exit stays 0, wired by #355).
+  Jira tickets (#945): Cloud reads the enhanced search `GET /rest/api/3/search/jql` and follows `nextPageToken`
+  until `isLast`; Server / Data Center reads `GET /rest/api/2/search` and pages with `startAt` until `total`. Both read
+  up to 10 pages of 100, drop a repeated key, and give `updated` as UTC ISO (`""` when Jira's time does not parse).
+  `deployment` picks the API; without it a `*.atlassian.net` api is cloud and any other host is server.
+  `fleet watch check` validates it (`pr_sweep_errors` in lib/fleet_watch_contract.py): unknown kinds, a bitbucket host without `repos`, a jira source without an https (or loopback http) `api`, or with a non-string `jql` or `web`, a non-https `web`, or a `deployment` other than cloud or server (#945), an ado entry without `org` or `project` (or with a `repos` entry that holds a `/`), a credential outside `auth`, an `account` that is not a GitHub login or sits on a non-github entry. With WATCH automation on and no `prSweep` block at all, `check` prints `WARN prSweep missing while WATCH is on ...` (exit stays 0): the sweep never runs without it (#247). A `prSweep` block with hosts and no or an empty `repos` prints `WARN prSweep.repos is missing or empty ...` (`pr_sweep_warnings`, #354; exit stays 0, wired by #355).
 - Repo list (#354): `prSweep.repos` is the human's explicit list of repo paths (`owner/repo`, an ado
   `org/project/repo`, a gitlab `group/sub/repo`; matched exactly, case-insensitive, no wildcards or prefixes). Nothing
   outside it is babysat:

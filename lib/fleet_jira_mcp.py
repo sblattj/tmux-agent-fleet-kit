@@ -16,6 +16,11 @@ and every check stays in the kit:
              `sent-unverified`, and DECIDE hears it. `--no-comment` (the MCP call failed): it stays unclear and DECIDE is
              asked. Nothing is ever posted again by the kit, and nothing edits or deletes a comment.
 
+Issue #945: a draft with mentions never goes this way (mentions-mcp, refused on the card already): the desk hands the
+MCP the approved Markdown, and nothing here can prove the tool turns an @First into a real mention by accountId rather
+than plain text. An @Name that no mention covers is refused the same way (mention-loose). Such a draft goes by the
+REST sender on Cloud or a jira.sender command that takes {mentions_file}.
+
 While a ticket waits for step 3 the tick leaves it alone for MCP_GRACE; after that it is an ordinary unclear delivery,
 and step 2 is refused.
 
@@ -64,7 +69,7 @@ def main(argv):
     try:
         if len(argv) != 1:
             raise jira.NotSent("not-approved")
-        folder, text, key, chat = jira.load(argv[0])
+        folder, text, key, chat, mentions = jira.load(argv[0], with_mentions=True)
         with open(argv[0], encoding="utf-8") as f:
             ap = json.load(f)
         block = jira.read_block()
@@ -73,6 +78,9 @@ def main(argv):
             raise jira.NotSent("no-host" if why == jira.REASONS["no-host"] else "no-auth" if why else "sender-changed")
         if jira.target(block["api"], key) != chat:
             raise jira.NotSent("host-changed")
+        code = jira.mentions_refusal(block, mentions) or jira.mention_problem(text, mentions)
+        if code:
+            raise jira.NotSent(code)  # issue #945: never a plain-text @Name
         if len(text) > jira.MAX_BODY:
             raise jira.NotSent("too-long")
         body = text.encode("utf-8")
