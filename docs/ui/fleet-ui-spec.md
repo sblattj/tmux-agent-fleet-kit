@@ -110,7 +110,8 @@ T3 Code patterns used as reference only (no code or assets copied):
   and the text stays in the box.
 - Status dots: green pulsing = working, grey = idle, amber = waiting on you, dim outline = parked or gone. The unread
   count is a pill on the tab.
-- Tabs: at least 44 px tall, large type, a keyboard shortcut per tab (Cmd/Ctrl+1..9), the CMD/MTR/LRN tabs first
+- Tabs: at least 44 px tall, large type, a keyboard shortcut per tab (Cmd/Ctrl+1..9), the CMD/MTR/LRN tabs (MTR and LRN
+  only while the fleet runs their desks, #984) first
   and visually set apart.
 - Each pane has a header (name, role, CLI, activity) and a chat/terminal toggle. CMD's AUTH pane is short (about a
   quarter of the height). DECIDE's column shows the call cards above DECIDE's own chat.
