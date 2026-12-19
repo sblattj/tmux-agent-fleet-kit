@@ -15,15 +15,17 @@ irm https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/install/
 What the person sees:
 
 1. A few sentences saying what will happen. The setup asks no questions.
-2. One Windows permission prompt, to install WSL: choose Yes. A PC that already has WSL shows none.
+2. One Windows permission prompt, to install WSL: choose Yes. A PC that already has WSL shows none. Git for
+   Windows goes in this user's own folder, without a second prompt.
 3. Perhaps a request to restart Windows. After signing in again the setup opens and carries on by itself.
 4. Ten numbered steps, then a list of checks, each `PASS`, `FAIL` or `SKIP`. A skipped check says why and is not a
-   pass. Fleet UI and the browser may open and close by themselves.
+   pass. Fleet UI and the browser may open and close by themselves; the setup then minimizes what it opened.
 5. `done`, and one step left for the person: open Ubuntu and type `fleet start`. The first time it opens Claude for
    them to sign in and to accept Bypass Permissions mode (see [Claude's first-run screens](#claudes-first-run-screens)),
    then it starts the desks. Later, the same command just starts the desks.
 
-If anything stops it, paste the same line again: what is already done is kept. Nothing running is stopped on a rerun,
+If PowerShell only says "Unable to connect to the remote server", the PC is offline and nothing has started: connect,
+then paste the line again. If anything stops it, paste the same line again: what is already done is kept. Nothing running is stopped on a rerun,
 except that a changed `.wslconfig` restarts WSL once.
 
 **The app.** The setup takes the newest `ui-v*` release that has a Windows installer (0.2.0 or newer), over GitHub's
@@ -34,6 +36,11 @@ Windows user. The same or a newer installed app is kept. With no such release it
 user, with no password (set one with `wsl -d Ubuntu -u root -- passwd NAME`); Edge, else the first Chromium browser
 it finds. `-NoApp`, `-NoClaude`, `-NoBrowser` and `-NoKit` leave parts out, and `-DryRun` changes nothing. All
 options are at the top of `install/windows/bootstrap.ps1`.
+
+**Ubuntu's usage reports stay off.** A new Ubuntu asks on its first open whether to send usage reports to Canonical,
+with yes filled in, and would take `fleet start` as the answer. The setup answers no for its own `wsl_setup` reports
+(Ubuntu then sends Canonical only a note that says "opted out") and says so. An answer the person gave before is kept.
+To share them: `ubuntu-insights consent wsl_setup -s=true` in Ubuntu.
 
 **The report.** `fleet-setup-report.txt` on the Desktop, replaced by each run and written after a failure too:
 versions, the steps, the checks and any error text. User names, the PC's name, home folders, email and network
@@ -137,7 +144,8 @@ Before it: this branch, the Ubuntu bootstrap (#916) and the Windows starter (#91
 12. The Desks menu lists the desks once the hub is up; a 1.0 fleet has Decisions and Route only.
     Click into the page first, then press Ctrl+Shift+1 (Decisions: the CMD tab), Ctrl+Shift+5 (Route), Ctrl+0 (back to the app
     page) and Ctrl+2 (the second tab): each does what clicking the menu item does, once per press. Repeat with a
-    lane's Terminal view focused. On a German or French layout AltGr+2 and AltGr+3 still type their character.
+    lane's Terminal view focused. Then open the Desks menu with the mouse, press Esc twice and try the keys again: after
+    one Esc Windows is still in menu mode and the keys do nothing. On a German or French layout AltGr+2 and AltGr+3 still type their character.
 13. A notification for a new call shows as a Windows toast.
 14. cdp-toolkit in Ubuntu reaches the Windows browser the starter set up (`curl -fsS 127.0.0.1:9222/json/version`
     in Ubuntu).

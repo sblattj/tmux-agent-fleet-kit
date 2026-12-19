@@ -17,6 +17,7 @@
   - One step is left for the person: open Ubuntu and type `fleet start`. `claude` now works in a new PowerShell window (its folder goes on the user's PATH), and the fleet's tmux gets `CDP_BROWSER_APP` too, not only an interactive shell.
   - It leaves one report on the Desktop, `fleet-setup-report.txt`, after a failure too, with names, home folders, addresses and tokens taken out. Nothing is uploaded.
   - The resume entry no longer empties other programs' values under HKCU RunOnce, and a failing Claude Code installer no longer closes the window.
+- The Windows starter, tidied after a second VM run (refs #917): Git for Windows is asked to install in this user's own folder with no second permission prompt, and a rerun finds it on disk instead of installing it again; Ubuntu's first-open question about usage reports is answered no and the setup says so (an earlier answer is kept); the browser and Fleet UI windows it opened are minimized at the end, and an open browser is not started again; lines after a Linux step no longer drift to the right.
 - Fleet UI's version is 0.2.0 (refs #917), for the first `ui-v*` release whose Windows app finds a fleet in WSL.
 
 ### Fixed
