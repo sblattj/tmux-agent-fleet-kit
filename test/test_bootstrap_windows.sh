@@ -145,13 +145,15 @@ chmod +x "$FB"/*
 mkdir -p "$T/api"
 cat > "$T/api.py" <<'EOS'
 import functools, http.server, os, sys
+from loopback_httpd import ThreadingServer  # copied next to this file: no reverse DNS lookup at bind (#367)
 class H(http.server.SimpleHTTPRequestHandler):
     def guess_type(self, p): return "application/json" if "/downloads/" not in p else "application/octet-stream"
     def log_message(self, *a): pass
-s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(H, directory=sys.argv[1]))
+s = ThreadingServer(("127.0.0.1", 0), functools.partial(H, directory=sys.argv[1]))
 open(sys.argv[2] + ".tmp", "w").write(str(s.server_address[1])); os.replace(sys.argv[2] + ".tmp", sys.argv[2])
 s.serve_forever()
 EOS
+cp "$ROOT/test/loopback_httpd.py" "$T/"
 python3 "$T/api.py" "$T/api" "$T/api.port" & APIPID=$!
 for _ in $(seq 100); do [ -s "$T/api.port" ] && break; sleep 0.1; done
 API=http://127.0.0.1:$(cat "$T/api.port")
