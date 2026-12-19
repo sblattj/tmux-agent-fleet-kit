@@ -182,6 +182,10 @@ from pathlib import Path
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Run as a script, this is fleet_outbox to the modules that look it up (fleet_outbox_surface, fleet_outbox_tab): a second
+# copy would raise a Fail this entry point never catches (a traceback) and rebind them to its own globals (#948)
+if __name__ == "__main__":
+    sys.modules.setdefault("fleet_outbox", sys.modules[__name__])
 import fleet_decide_send as desk  # noqa: E402  the card, status and who records a send (issue #503)
 import fleet_outbox_living as living  # noqa: E402  merging, reminders, unclear deliveries, switches (issue #492)
 import fleet_outbox_refresh as refresh  # noqa: E402  claims, TTLs, the cheap ref check, events (issue #557)
@@ -1178,8 +1182,9 @@ def check_members(raw, thread):
         raise Fail("--member is for a chat that doesn't exist yet; a draft with --thread goes to that chat")
     out, seen = [], set()
     for who in raw:
-        if not who or who != who.strip() or not who.isprintable() or len(who) > 200:
-            raise Fail("--member needs the exact id of one member, as the chat app lists it")
+        # whosaid (1.77.0) reads a name with runs of spaces as one space, so its echo would never match it (#948)
+        if not who or who != " ".join(who.split()) or not who.isprintable() or len(who) > 200:
+            raise Fail("--member needs the exact id of one member, as the chat app lists it, with single spaces")
         if who.casefold() not in seen:
             seen.add(who.casefold())
             out.append(who)
@@ -1332,7 +1337,10 @@ def stage_file(m):
             "id": m["id"], "app": m.get("app"), "destination": m.get("chat"), "threadId": m.get("threadId"),
             "body_file": os.path.abspath(body), "bodyHash": digest,
             "attachments": [os.path.abspath(p) for p in m.get("attachments", [])],
-            "mentions": list(m.get("mentions") or [])}))
+            "mentions": list(m.get("mentions") or []),
+            # issue #948: a chat that doesn't exist yet is staged by its members (whosaid 1.77.0 opens New message to
+            # exactly them); a draft with a thread, one whose chat was found by its members included, goes to that thread
+            **({"members": list(m["members"])} if m.get("members") and not m.get("threadId") else {})}))
         yield str(path)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
@@ -1938,11 +1946,13 @@ def send_payload(m, cfg, verb):
             app, chat, thread = m.get("app"), m.get("chat"), m.get("threadId")
             # whosaid only knows Teams chats, and a copy needs no thread.
             if adapter["format"] == "whosaid" and app == "teams" and verb != "copy" and (not isinstance(thread, str) or not thread.strip()):
-                if m.get("members"):  # issue #948
-                    raise Fail("whosaid can't make a new chat: its sender only posts in a chat that exists. Once the chat "
-                               "exists, give the draft its --thread, or copy it (fleet outbox copy %s) and send it by hand"
-                               % m["id"])
-                raise Fail("local draft has no whosaid thread; create it in whosaid, then sync and preview again")
+                if m.get("members") and not living.stages_on_send(cfg, m):  # issue #948
+                    raise Fail("whosaid makes a new chat only when OUTBOX stages the draft with drafts stage-file and "
+                               "sends it with drafts send --snapshot (whosaid 1.77.0 or later): set adapter.show to "
+                               "whosaid's drafts show and send.command to its drafts send. Or give the draft its --thread "
+                               "once the chat exists, or copy it (fleet outbox copy %s) and send it by hand" % m["id"])
+                if not m.get("members"):
+                    raise Fail("local draft has no whosaid thread; create it in whosaid, then sync and preview again")
             # A stager fed by {stage_file} fills the compose box; a sender that only presses (whosaid --snapshot)
             # finds it empty unless this exact text was staged, so refuse before the approval is spent. hand-sent
             # (#731) records a press already made, so it needs no stage here.
@@ -2970,6 +2980,8 @@ def prepare_snapshot(stack, ap, text, files):
         receipt = snapshot / "approval.json"
         # the read behind the card (#890) and the rest of a typed line (#896) are no sender's business
         kept = {k: v for k, v in ap.items() if k not in ("replies", "typedLine")}
+        if new_chat(ap):  # issue #948: so the receipt echoes the members (whosaid drafts_sender.snapshot_approval)
+            kept.setdefault("mentions", [])
         receipt.write_text(json.dumps({**kept, "body_file": str(body), "attachments": attachments}))
     except (OSError, UnicodeError):
         shutil.rmtree(snapshot, ignore_errors=True)
@@ -3034,15 +3046,25 @@ WHOSAID_APPROVAL_FIELDS = ("id", "hash", "by", "words", "decision_id")
 WHOSAID_CHAT_APPROVAL_FIELDS = ("threadId", "app", "destination", "bodyHash", "mentions", "attachments")
 
 
+def whosaid_thread(value):
+    """Issue #948: a thread id whosaid names for a chat its send made: one line, no spaces, not a 19:preview- id (Teams
+    gives a chat that isn't made yet one of those)."""
+    return (isinstance(value, str) and MESSAGE_ID.fullmatch(value) is not None and not error_id(value)
+            and "preview-" not in value)
+
+
 def whosaid_confirmed(result, approval, approval_file):
     if set(result) != WHOSAID_RECEIPT_FIELDS:
+        return False
+    made = new_chat(approval)  # issue #948: the approved thread is null and the receipt names the chat the send made
+    if made and not whosaid_thread(result["thread_id"]):
         return False
     if not (type(result["exit"]) is int and result["exit"] == 0
             and result["result"] == "sent"
             and (result["mid"] is None or isinstance(result["mid"], str) and receipt_message_id(result["mid"]) is not None)
             and all(result[key] is True for key in ("ok", "sent", "box_emptied", "message_shown"))
             and result["id"] == approval["id"] and result["chat"] == approval["destination"]
-            and result["thread_id"] == approval["threadId"] and result["hash"] == approval["hash"]
+            and (made or result["thread_id"] == approval["threadId"]) and result["hash"] == approval["hash"]
             and isinstance(result["target"], str) and result["target"]
             and isinstance(result["title"], str)
             and isinstance(result["attempt_at"], str) and parse_iso(result["attempt_at"]) is not None):
@@ -3050,6 +3072,18 @@ def whosaid_confirmed(result, approval, approval_file):
     echoed = result["approval"]
     if not isinstance(echoed, dict):
         return False
+    if made:
+        # A new chat takes only the whole echo: the chat binding with a null thread and exactly the approved members,
+        # as whosaid 1.77.0 echoes a receipt with members and mentions (prepare_snapshot always writes mentions for it)
+        session = echoed.get("session")
+        if "session" not in echoed or session is not None and not (isinstance(session, str) and session):
+            return False
+        expected = {key: approval[key] for key in WHOSAID_APPROVAL_FIELDS}
+        expected.update(file=os.path.abspath(approval_file), session=session, threadId=None, app=approval["app"],
+                        destination=approval["destination"], bodyHash=approval["bodyHash"],
+                        mentions=list(approval.get("mentions") or []), attachments=approval["attachments"],
+                        members=list(approval["members"]))
+        return echoed == expected
     # Some wrappers forward only the original three approval fields. The
     # outer receipt still has to bind draft, destination, thread and hash.
     if echoed == {key: approval[key] for key in ("by", "words", "decision_id")}:
@@ -3220,6 +3254,8 @@ def stage_for_send(a, cfg):
             out = run_adapter("stage", argv, mid=a.id, stage_file=path)
         result = json.loads((out.strip().splitlines() or [""])[-1])
     except (Fail, ValueError) as e:
+        if chat_exists(getattr(e, "stdout", "")):
+            raise Fail(CHAT_EXISTS % (a.id, a.id))
         # whosaid's stager refuses a compose box that holds any text, the text of an earlier try included: clearing a
         # box the human may have typed in is theirs to do, never this send's. An agent's own tab is replaced (#711).
         raise Fail("send: %s was not staged in whosaid, so nothing was sent and the approval still counts (%s). If "
@@ -3230,6 +3266,21 @@ def stage_for_send(a, cfg):
                    "still counts" % a.id)
     _record_stage(a.id, m, tab, "tab" if tab else None, fell)
     return True, tab
+
+
+CHAT_EXISTS = ("send: Teams shows a chat that %s's members already have, so its messages were never read; nothing was "
+               "sent and the approval still counts, but it can't go out as a new chat. Show a fresh card (fleet outbox "
+               "preview %s), which reads that chat")
+
+
+def chat_exists(out):
+    """Issue #948: whosaid 1.77.0's stager stopped before the compose box because Teams has a chat with exactly these
+    people (its last line: reason chat_exists)."""
+    try:
+        r = json.loads(((out or "").strip().splitlines() or [""])[-1])
+    except ValueError:
+        return False
+    return isinstance(r, dict) and r.get("reason") == "chat_exists" and r.get("staged") is not True
 
 
 def _record_stage(mid, m, tab, where, why):
@@ -3435,6 +3486,8 @@ def cmd_send(a):
                 unverified = living.unverified(settings["command"], receipt)  # issue #724: the read-back said otherwise
             elif rc in unconfirmed:
                 copies = whosaid_copies(out, ap, receipt)
+                if copies:  # issue #948: copies still made the chat, so later drafts to them go there
+                    made = created_thread(out, ap)
             undelivered = living.confirmed_not_delivered(rc, out, cfg)
             if rc in cfg["notDeliveredExit"] and not undelivered:
                 raise Fail("send adapter did not confirm that nothing was sent")

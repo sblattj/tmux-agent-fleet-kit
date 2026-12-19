@@ -198,6 +198,8 @@ def stage_in_app(mid, m, argv, replace, in_app):
             keep(mid, path)
             return target, None
     reason = r.get("reason")
+    if reason == "chat_exists":  # issue #948: never a fallback, the other page would show the same chat
+        raise ob.Fail(ob.CHAT_EXISTS.replace("send: ", "", 1) % (mid, mid))
     if reason in FALLBACK:
         why = "%s (%s)" % (WHY[reason], reason)
         if in_app:

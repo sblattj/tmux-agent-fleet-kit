@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Issue #599: `fleet doctor install` and `fleet outbox switches` read `whosaid --version` once and compare it with the
 # minimum the box's outbox.json needs: 1.64.0 for send --approval-file, 1.65.0 for drafts stage-file or send
-# --snapshot, 1.66.0 for adapter.posted, 1.68.0 for adapter.arrived (#634). A stub whosaid (first on PATH) prints STUB_VERSION and counts its calls.
+# --snapshot, 1.66.0 for adapter.posted, 1.68.0 for adapter.arrived (#634), 1.77.0 for replies.teams.find (#948). A stub whosaid (first on PATH) prints STUB_VERSION and counts its calls.
 # Scratch HOME, config dir, state and tmux socket name; never reads the host's outbox.json or whosaid.
 # WHOSAID_TEST_KIT runs it against an older tree for a red run. One PASS/FAIL line per assertion; exit 1 on any FAIL.
 set -u
@@ -89,6 +89,17 @@ done
 has "doctor names the setting behind 1.68.0" "$(cp "$T/whosaid.json" "$CFG"; STUB_VERSION=1.67.0 doc; W detail)" "adapter.arrived (drafts arrived)"
 has "doctor names the setting behind 1.66.0" "$(cp "$T/whosaid-noarrived.json" "$CFG"; STUB_VERSION=1.65.0 doc; W detail)" "adapter.posted (drafts posted)"
 has "doctor names the settings behind 1.65.0" "$(cp "$T/ledger-noposted.json" "$CFG"; STUB_VERSION=1.64.0 doc; W detail)" "send.command (drafts send --snapshot)"
+
+# ---- issue #948: replies.teams.find runs whosaid's teams find, which came in 1.77.0
+jq '.replies.teams.find=["whosaid","teams","find","--members-file","{members_file}","--json"]' "$T/whosaid.json" > "$T/find.json"
+cp "$T/find.json" "$CFG"
+STUB_VERSION=1.76.0 doc
+eq "doctor, find config, whosaid 1.76.0: verdict stale" stale "$(W verdict)"
+has "doctor, find config, whosaid 1.76.0: the detail names replies.teams.find" "$(W detail)" "replies.teams.find (teams find)"
+has "doctor, find config, whosaid 1.76.0: the fix names 1.77.0" "$(W fix)" "upgrade whosaid to 1.77.0 or later"
+STUB_VERSION=1.77.0 doc
+eq "doctor, find config, whosaid 1.77.0: verdict ok" ok "$(W verdict)"
+unset STUB_VERSION
 
 # ---- optional, never a finding: no outbox.json, no whosaid in it, no whosaid on PATH
 export STUB_VERSION=1.0.0

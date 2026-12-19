@@ -267,13 +267,13 @@ class NewGroupChat(LivingBase):
         self.assertEqual(self.sent()[0]["threadId"], "t-1")
         self.assertEqual(self.created(), [])
 
-    def test_whosaid_format_says_it_cannot_make_a_chat(self):
+    def test_whosaid_without_its_stager_says_how_to_make_a_chat(self):
         self.configure(adapter={"format": "whosaid", "list": [sys.executable, "-c", "print('[]')"]},
                        replies={"teams": {"command": ["true", "{thread}"], "find": ["true", "{members_file}"]}})
         self.add("d", "x\n", "--member", "ann@example.com", thread=None)
         self.fleet("verify", "d")
         out = self.preview("d", rc=1)
-        self.assertIn("whosaid can't make a new chat", out)
+        self.assertIn("whosaid makes a new chat only when OUTBOX stages the draft", out)
 
 
 if __name__ == "__main__":

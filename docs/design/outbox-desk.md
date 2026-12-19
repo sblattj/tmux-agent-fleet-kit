@@ -209,8 +209,18 @@ looks again as its last step; a chat with exactly them that turned up since the 
 messages were never read, and the new card reads that chat. Otherwise the one adapter send makes the chat after the
 approval is spent, so a crash leaves delivery-unclear and never a second chat. The receipt `send.command` prints then also
 names the new chat as `threadId` (or `thread_id`); one without it is delivery-unclear. The kit records it as the draft's
-`threadId` and `createdChat`, so later drafts to them go to that chat. whosaid's sender only posts in a chat that exists,
-so with `adapter.format` `whosaid` a new-chat draft is refused at the card and says so.
+`threadId` and `createdChat`, so later drafts to them go to that chat. With `adapter.format` `whosaid`, whosaid 1.77.0 or later makes the chat (whosaid#315): on `send N` OUTBOX
+stages the draft with `drafts stage-file`, whose stage file names `members` and no `threadId`, so whosaid opens New
+message to exactly them (it stops with `reason: "chat_exists"`, before the compose box, when Teams shows a chat they
+already have: the send stops, the approval still counts, and a fresh card reads that chat). Then `drafts send
+--snapshot` presses Send once and names the chat it made as the receipt's `thread_id`. The kit takes that receipt only
+with a real thread id (never a `19:preview-` one) and the whole approval echo: a null `threadId` and exactly the
+approved members (the receipt always carries `mentions`, so whosaid echoes the binding). Anything else is
+delivery-unclear and never sent again. `replies.teams.find` is `["whosaid", "teams", "find", "--members-file",
+"{members_file}", "--json"]`, and `fleet doctor install` asks for whosaid 1.77.0 when it is set. The example configs
+leave it out, so they keep working with whosaid 1.68.0; add it to send new-chat drafts. Names with runs of
+spaces are refused at `add`, since whosaid reads them as one space. Without whosaid's stager and `drafts send` the card
+says how to set them.
 
 **What is still open.** A reply that lands between the end of the second read and the press isn't seen. The approval is spent
 at most 10 seconds after the read (a slower run refuses), then the adapter needs its own time to press. whosaid reads its

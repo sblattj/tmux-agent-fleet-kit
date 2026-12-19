@@ -23,7 +23,8 @@ A new chat (#948): a Teams draft with --member and no thread has no chat to read
 ({members_file} is filled in with a JSON list of the members) that prints {"as_of": "<UTC time>", "chats": [{"thread":
 "<id>", "members": [...]}]}: chats the members are in, with every member but the human. The kit keeps the ones whose
 members are exactly the draft's (case aside): none gives a "new chat" baseline the send looks for again, one is bound to
-the draft and read like any chat, two or more, a failed lookup or no find command leave the card unapprovable.
+the draft and read like any chat, two or more, a failed lookup or no find command leave the card unapprovable. whosaid 1.77.0's `teams find --members-file
+{members_file} --json` prints that shape.
 
 Times carry their zone (Z or an offset); one without is refused. Only ids, times and hashes are kept. No text reaches the ledger, the approvals, a log or a message to DECIDE."""
 import calendar
