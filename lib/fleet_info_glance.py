@@ -3,7 +3,7 @@ mode on d.
 
   one-glance   (the default) NEEDS YOU counts (open calls, outbox drafts to send, open sign-in asks, the oldest
                call), working / waiting / parked counts, RECS (#947: what taking each open call's rec does, STALE
-               calls, Net, Take all without a rec that acts outside the fleet), WORKING rows (doing text, 1h out), WAITING ON YOU rows (the
+               calls, Net, Take all: the cheap calls, never a rec that acts outside the fleet), WORKING rows (doing text, 1h out), WAITING ON YOU rows (the
                lanes in a goal wait on a call that is open on the desk and their own (#887): id, question, age),
                THIS WEEK (left per account with its reset, Kiro's credit plan under them with its reset
                day (#911), whether every goal's rest fits before the weekly reset), DONE TODAY (lanes parked today
@@ -195,8 +195,9 @@ def _plain(text):
 
 def recs(m):
     """Issue #947: what taking each open call's rec does, from the calls model (None when it can't be read).
-    {"rows": [{id, rec, text, posts, impact}] (not stale, by number), "stale": [ids], "take": ["12a"], "held": [ids]
-    (a rec that posts or sends: never in take), "norec": [ids]}."""
+    {"rows": [{id, rec, text, posts, impact, take}] (not stale, by number), "stale": [ids], "take": ["12a"] (the cheap
+    calls whose rec posts nothing), "held": [ids] (a rec left out of take), "outside": [ids] (a rec that posts or
+    sends), "norec": [ids]}."""
     calls = calls_of(m)
     if calls is None:
         return None
@@ -217,18 +218,22 @@ def recs(m):
             text = impact
         else:
             text = "%s (no impact line)" % (_plain(c.get("recText")) or "rec %s" % rec)
-        rows.append({"id": cid, "rec": rec, "text": text, "posts": bool(rec and c.get("recPosts", True)),
-                     "impact": bool(impact)})
-    take = ["%d%s" % (_num(r["id"]), r["rec"]) for r in rows if r["rec"] and not r["posts"]]
-    return {"rows": rows, "stale": stale_ids, "take": take, "held": [r["id"] for r in rows if r["posts"]],
+        posts = bool(rec and c.get("recPosts", True))
+        # Q1330: Take all takes only what the kit's own batch would (lc's cheap flag: no unchecked claims, not urgent,
+        # no option that posts), and never a rec whose own words or impact post (recPosts)
+        rows.append({"id": cid, "rec": rec, "text": text, "posts": posts, "impact": bool(impact),
+                     "take": bool(rec and not posts and c.get("cheap") is True)})
+    take = ["%d%s" % (_num(r["id"]), r["rec"]) for r in rows if r["take"]]
+    return {"rows": rows, "stale": stale_ids, "take": take, "held": [r["id"] for r in rows if r["rec"] and not r["take"]],
+            "outside": [r["id"] for r in rows if r["posts"]],
             "norec": [r["id"] for r in rows if not r["rec"]]}
 
 
 def recs_lines(m, width, cap=None):
     """Issue #947: the RECS section, [] when there is no open call (or the calls can't be read: NEEDS YOU says ?).
     One wrapped line per call (a leading ! on a rec that posts or sends), the STALE ones on one line, then Net and
-    Take all. Take all never holds a rec that posts or sends, nor a stale or no-rec call; it names what it leaves
-    out. At most cap call lines, the rest folded to one "+N more" line."""
+    Take all. Take all holds only the cheap calls (lc's rule: no unchecked claims, not urgent, no option that posts)
+    whose rec posts or sends nothing, never a stale or no-rec call; it names what it leaves out. At most cap call lines, the rest folded to one "+N more" line."""
     r = recs(m)
     if not r or not (r["rows"] or r["stale"]):
         return []
@@ -247,7 +252,8 @@ def recs_lines(m, width, cap=None):
         out += [Line(ln, "dim") for ln in wrap("(%s): nothing happens until their askers refresh them." %
                                                ", ".join(r["stale"]), width, 2, "STALE ")]
     if width < NARROW:  # the phone layout: the same counts and picks, short words
-        net = ["%d to take" % len(r["take"])] + (["%d yours (! outside)" % len(r["held"])] if r["held"] else []) + (
+        net = ["%d to take" % len(r["take"])] + (["%d yours (%d ! outside)" % (len(r["held"]), len(r["outside"]))
+                                                   if r["outside"] else "%d yours" % len(r["held"])] if r["held"] else []) + (
             ["%d no rec" % len(r["norec"])] if r["norec"] else []) + (["%d stale" % len(r["stale"])] if r["stale"] else [])
         out += [Line(ln, None) for ln in wrap(", ".join(net), width, 5, "Net: ")]
         take = (" ".join(r["take"]) if r["take"] else "none") + (
@@ -255,9 +261,12 @@ def recs_lines(m, width, cap=None):
         out += [Line(ln, "title") for ln in wrap(take, width, 10, "Take all: ")]
         return out
     net = ["Take all answers %d call%s" % (len(r["take"]), "" if len(r["take"]) == 1 else "s")]
-    if r["held"]:
+    if r["outside"]:
         net.append("%d act%s outside the fleet (post, send, merge), left for your own pick" % (
-            len(r["held"]), "s" if len(r["held"]) == 1 else ""))
+            len(r["outside"]), "s" if len(r["outside"]) == 1 else ""))
+    other = len(r["held"]) - len(r["outside"])
+    if other:
+        net.append("%d more left for your own pick (unchecked claims, urgent, or an option that posts)" % other)
     if r["norec"]:
         net.append("%d %s no rec" % (len(r["norec"]), "has" if len(r["norec"]) == 1 else "have"))
     if r["stale"]:
@@ -1068,7 +1077,7 @@ LEGEND = ["SIMPLE MODE KEYS",
           "WHAT IT SHOWS",
           "  NEEDS YOU     open calls, outbox drafts to send, open sign-in asks, the oldest call",
           "  RECS          what taking each open call's rec does (! acts outside the fleet), STALE calls,",
-          "                Net, and Take all: the picks for every rec that posts or sends nothing",
+          "                Net, and Take all: the picks the cheap batch would take, none that posts or sends",
           "  WORKING       lanes at work: what each is doing, out tokens in the last hour",
           "  WAITING       lanes held by a call: the call, its question, how long",
           "  THIS WEEK     left per account and its reset, a credit plan (kiro) under them; whether every goal's",

@@ -2824,8 +2824,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   no section when it can't be read or no call is open). Not stale calls by number, one wrapped line each: `!` when
   `recPosts`, then the id, then `recImpact`, else `recText (no impact line)`, else `no rec`. Stale calls: one `STALE
   (ids)` line. `Net:` counts the picks, the recs left for your own pick, the no-rec and stale calls. `Take all:` is the
-  `<number><rec>` picks of every call with a rec that is not stale and not `recPosts` (a missing `recPosts` counts as
-  posting), then `(left for your own pick: ids)`; with none, `nothing safe to take`. Under 64 columns the same counts
+  `<number><rec>` picks of every call lc marks `cheap` (a rec, not stale, no option that posts, no unchecked claims, not
+  urgent: the batch line's own rule, Q1330) whose rec is not `recPosts` either (a missing `recPosts` counts as posting,
+  a missing `cheap` as not cheap), then `(left for your own pick: ids)`; with none, `nothing safe to take`. Under 64 columns the same counts
   and picks in short words (`Net: 2 to take, 1 yours (! outside)`, `Take all: 12a 15b (left for you: Q14)`). When the
   pane is short it folds right after DONE TODAY, to `+N more recs` (the STALE line too), down to `Net:` and `Take all:`
   alone.

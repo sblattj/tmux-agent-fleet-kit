@@ -188,6 +188,29 @@ class Recs(tw.WaitingOnYou):
         for q in ("Q40", "Q41", "Q42"):
             self.assertIn(q, text.split("Take all", 1)[1], "Take all names what it leaves for your own pick")
 
+    def test_take_all_follows_the_cheap_rule(self):
+        """Q1330: Take all takes only the calls the kit's own batch would (lc's cheap flag): no unchecked claims, not
+        urgent, no option that posts. Each one it leaves out is named for your own pick."""
+        self.open_call("Q60", [opt("a", "start a lane", rec=True, impact="a lane starts."), opt("b", "hold")],
+                       claims=[{"id": "c1", "text": "only one lane holds the file"}])
+        self.open_call("Q61", [opt("a", "start a lane", rec=True, impact="a lane starts."), opt("b", "hold")],
+                       urgent=True)
+        self.open_call("Q62", [opt("a", "start a lane", rec=True, impact="a lane starts."),
+                               opt("b", "merge the PR")])
+        self.open_call("Q63", [opt("a", "start a lane", rec=True, impact="a lane starts."), opt("b", "hold")],
+                       claims=[{"id": "c1", "text": "only one lane holds the file"}],
+                       verified=[{"claim": "c1", "how": "grep", "result": "held"}])
+        self.model()
+        for width in (100, 46):
+            take = self.take_all(width)
+            picks = re.findall(r"\b(\d+[a-z])\b", take.split(":", 1)[1].split("(")[0])
+            self.assertEqual(picks, ["63a"], "%d columns: %s" % (width, take))
+            left = take.split("(", 1)[1] if "(" in take else ""
+            for q in ("Q60", "Q61", "Q62"):
+                self.assertIn(q, left, "%d columns: %s" % (width, take))
+        for q in ("Q60", "Q61"):
+            self.assertTrue(self.line_of(q).startswith("  "), "a safe rec held for its claims or urgency has no !")
+
     def test_an_impact_that_posts_holds_a_mild_worded_rec(self):
         """The option says only "go ahead"; its impact says what goes out. No flag: the impact alone holds it."""
         self.open_call("Q45", [opt("a", "go ahead", rec=True, impact="the reply goes out on the PR thread."),
