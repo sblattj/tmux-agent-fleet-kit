@@ -1,6 +1,6 @@
 [package]
 name = "fleet-ui"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fleet UI: a thin Tauri 2 window on the fleet hub's /app/ page, with native notifications"
 license = "MIT"
 edition = "2021"

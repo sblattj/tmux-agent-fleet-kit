@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# fleet start: the one command that brings the fleet up for a person who has never started it (issue #917).
+#
+#   fleet start [--dir D] [fleet desks up options]
+#
+# The desks work in a folder of their own, ~/fleet (--dir or FLEET_DIR for another): Claude Code never records trust for
+# the home folder, so desks started from there would stop at its folder question on every start. The kit makes
+# ~/fleet, so it records the trust for it (install/claude.sh --trust); a folder you name is Claude's to ask about.
+# Until Claude is signed in and you have accepted its Bypass Permissions mode, Claude opens first, in this window,
+# for you to do both: the kit explains the two screens and answers neither. Then: fleet desks up. Safe to run again.
+set -u
+SELF=${BASH_SOURCE[0]}
+BINDIR=$(cd "$(dirname "$SELF")" && pwd -P)
+ROOT=$(cd "$BINDIR/.." && pwd -P)
+
+die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
+
+dir= rest=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$SELF"; exit 0 ;;
+    --dir) [ $# -ge 2 ] || { echo "usage: fleet start [--dir D] [fleet desks up options]" >&2; exit 2; }; dir=$2; shift 2 ;;
+    *) rest+=("$1"); shift ;;
+  esac
+done
+named=${dir:-${FLEET_DIR:-}}
+dir=${named:-$HOME/fleet}
+mkdir -p "$dir" || die "could not make $dir"
+dir=$(cd "$dir" && pwd -P) || die "could not open $dir"
+
+claude=${FLEET_CLAUDE_BIN:-claude}
+command -v "$claude" >/dev/null 2>&1 || die "Claude Code is not installed here (no claude command). Run the setup again, or: fleet bootstrap"
+
+signed_in() { "$claude" auth status >/dev/null 2>&1; }
+accepted() { # the person's own "Yes, I accept", as Claude records it
+  jq -e '.skipDangerousModePermissionPrompt == true' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" >/dev/null 2>&1
+}
+
+[ -n "$named" ] || bash "$ROOT/install/claude.sh" --trust "$dir" --trust-only >/dev/null ||
+  echo "warn: could not mark $dir as trusted; if Claude asks, choose Yes, I trust this folder" >&2
+
+if ! signed_in || ! accepted; then
+  [ -t 0 ] || [ "${FLEET_START_NO_TTY:-0}" = 1 ] || die "Claude needs you once, to sign in and to accept how the fleet works: run fleet start in a terminal window"
+  cat <<'T'
+
+Claude opens now in this window. Two things are yours to do, only this first time:
+
+  1. Sign in with your own Claude account. Your browser opens for it; if it does not, copy the
+     address Claude shows into your browser.
+  2. Claude asks about "Bypass Permissions mode". In this mode Claude works without asking you
+     before each step, and the fleet needs it. Read it. If you agree: press the Down arrow to
+     "Yes, I accept", then Enter. (Enter alone picks "No, exit".)
+
+If it first asks about colors or shows a note, press Enter.
+If it asks whether you trust this folder: Down arrow to "Yes", then Enter.
+When you see an empty box to type in, type /exit and press Enter. The fleet starts after that.
+
+T
+  printf 'Press Enter to open Claude. '
+  read -r _ || true
+  (cd "$dir" && "$claude" --permission-mode bypassPermissions) || true
+  echo
+  signed_in || die "Claude is not signed in yet. Run this again: fleet start"
+  accepted || die "Bypass Permissions mode was not accepted, so the fleet was not started. To do it: fleet start"
+fi
+
+bash "$BINDIR/fleet" desks up --dir "$dir" ${rest[@]+"${rest[@]}"} || {
+  rc=$?
+  echo "The fleet did not start fully: the lines above say why. To try again: fleet start" >&2
+  exit "$rc"
+}
+echo "The fleet is running. Open the Fleet UI app to see it, or here: fleet attach"

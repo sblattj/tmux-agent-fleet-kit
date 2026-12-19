@@ -311,6 +311,10 @@ t "trust dialog cleanup: a worker launch into an untrusted dir FAILs naming the 
 t "trust dialog cleanup: a non-probe dir is never auto-trusted" bash -c '! jq -e --arg d "$1" ".projects[\$d]" "$2" >/dev/null 2>&1' _ "$udir" "$TH/.claude.json"
 wpane=$(jq -r '.WTRUSTCHK.pane // empty' "$FLEET_STATE/roster.json")
 t "trust dialog cleanup: the half-started lane's pane is gone" bash -c '[ -n "$2" ] && ! tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$wpane"
+hint=$(printf '%s\n' "$out" | sed -n 's/.* run: \(.* --trust-only\) and launch .*/\1/p')
+(cd / && env -u CLAUDE_CONFIG_DIR -u FLEET_CLAUDE_JSON -u FLEET_CONFIG_DIR -u CODEX_HOME HOME="$T/hinthome" bash -c "mkdir -p \"\$HOME\"; $hint") >/dev/null 2>&1
+t "trust dialog: the printed command works from any folder (issue #917)" bash -c '[ -n "$3" ] && jq -e --arg d "$1" ".projects[\$d].hasTrustDialogAccepted == true" "$2" >/dev/null 2>&1' _ "$udir" "$T/hinthome/.claude.json" "$hint" \
+  || printf '    printed: %s\n' "$hint"
 [ -f "$TH/.claude.json" ] || echo '{}' > "$TH/.claude.json"
 jq --arg d "$udir" '.projects[$d].hasTrustDialogAccepted = true' "$TH/.claude.json" > "$TH/.claude.json.new" && mv "$TH/.claude.json.new" "$TH/.claude.json"
 out=$(tdlg --dir "$T/untrusted" WTRUSTCHK prompt "$T/prompt.txt"); rc=$?

@@ -277,6 +277,11 @@ fleet ls                      roster + liveness (pane alive?) + mesh=yes|no, one
 fleet attach [NAME]           tmux attach -t $FLEET_TMUX_SESSION; NAME selects that desk or lane's window and pane first (#644)
 fleet layout                  print the tmux window/pane map
 fleet stop <name>             kill that pane (asks nothing; used by tests and retire)
+fleet start [--dir D] [desks up options]   the first start for a person (bin/fleet-start, issue #917): desks in ~/fleet
+                              (made and trusted by the kit; a named D is not), Claude opened once by hand until
+                              `claude auth status` passes and settings.json has skipDangerousModePermissionPrompt, then
+                              `fleet desks up --dir D`. Exit 1 and no desk while either is missing; needs a terminal then.
+                              The kit never writes that key. Human or ROUTE only. Test: test/test_start.sh
 fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41): mode kitty, symbols or text, then one
                               text line; `fleet-show: mode=<m> (<why>)` on stderr; never sets a tmux option
 ```
@@ -4975,8 +4980,8 @@ fleet bootstrap ...                                                             
   since bash reads only the first), `~/.zshenv` for zsh, with the same markers and the same managed or symlink rule.
 - The bootstrap writes no `CDP_BASE`: cdp-toolkit finds the Windows browser from WSL itself. The Windows starter writes
   `export CDP_PORT=<port> CDP_BROWSER_APP=<edge|chrome|brave|vivaldi>` (plus `<CHOICE>_BIN='/mnt/c/...exe'`) in its own block
-  (`# >>> fleet cdp browser (tmux-agent-fleet-kit windows) >>>` ... `# <<< fleet cdp browser (windows) <<<`, in `~/.bashrc`, and
-  `~/.zshenv` for zsh) and runs bootstrap with `FLEET_BOOTSTRAP_WSL=1 CDP_PORT CDP_BROWSER_APP` in its env. On Linux with no
+  (`# >>> fleet cdp browser (tmux-agent-fleet-kit windows) >>>` ... `# <<< fleet cdp browser (windows) <<<`, in `~/.bashrc`, the
+  login file bash reads (`~/.profile`, or `~/.bash_profile` or `~/.bash_login` when one exists), and `~/.zshenv` for zsh) and runs bootstrap with `FLEET_BOOTSTRAP_WSL=1 CDP_PORT CDP_BROWSER_APP` in its env. On Linux with no
   `--browser`, bootstrap hands `CDP_BROWSER_APP` to the tools module as `--browser`, so both blocks name the same browser.
 - Env: `FLEET_BOOTSTRAP_WSL`, `FLEET_BOOTSTRAP_ARCH` (`x64`/`arm64`, default from `uname -m`), `FLEET_LINUX_TOOLCHAIN` (the pins
   file), `FLEET_CLAUDE_INSTALL_URL`, `FLEET_BOOTSTRAP_WINPATH_RE`. Tests: `test/test_bootstrap_linux.sh`.
