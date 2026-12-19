@@ -561,12 +561,14 @@ def call_words(words):
     Such text is never a quiz answer. "" for any other text."""
     import fleet_calls_table as table
     text = words.strip().rstrip(".! ")
-    sent = re.fullmatch(r"(?:(not)[\s-]+)?(sent|send(?=.*\d))(?:[\s#]*0*([1-9]\d*))?", text, re.I)
+    label = r"([1-9]\d*(?:[b-z](?:[1-9]\d*)?)?)"  # a card label: 3, or 3b for a later version (#950)
+    sent = re.fullmatch(r"(?:(not)[\s-]+)?(sent|send(?=.*\d))(?:[\s#]*0*%s)?" % label, text, re.I)
     if sent:  # the send path takes only the plain form, so "sent #02" becomes "sent 2"
-        return " ".join(filter(None, sent.groups()))
-    one_send = r"(not[\s-]+)?(sent|send)[\s#]*0*([1-9]\d*)"
+        return " ".join(filter(None, sent.groups())).lower() if sent[3] else " ".join(filter(None, sent.groups()))
+    one_send = r"(not[\s-]+)?(sent|send)[\s#]*0*" + label
     if re.fullmatch(r"%s(?:[\s,;.&!]*(?:and\s+)?%s)+" % (one_send, one_send), text, re.I):  # a line of them, issue #896
-        return " ".join(("not " if no else "") + verb + " " + number for no, verb, number in re.findall(one_send, text, re.I))
+        return " ".join(("not " if no else "") + verb + " " + number.lower()
+                        for no, verb, number in re.findall(one_send, text, re.I))
     if re.fullmatch(r"later(\s+Q?[1-9]\d*)?(\s+(until\s+)?(tomorrow|\d\S*))?", text, re.I):
         return text
     opened = {row["id"]: row for row in mesh.decisions() if row.get("status") == "open"}

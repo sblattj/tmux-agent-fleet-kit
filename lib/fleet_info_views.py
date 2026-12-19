@@ -501,7 +501,7 @@ def outbox_rows(now=None):
                      "target": msg.get("chat") or "?", "topic": msg.get("topic") or "",
                      "from": msg.get("from") or msg.get("source") or "", "at": at, "age": age, "text": text,
                      "trail": trail.get(mid, [])[-4:], "status": (found.get(mid) or {}).get("state"),
-                     "number": (found.get(mid) or {}).get("number")})
+                     "number": (found.get(mid) or {}).get("number"), "label": (found.get(mid) or {}).get("label")})
     rows.sort(key=lambda r: str(r.get("at") or ""), reverse=True)
     return rows
 
@@ -522,7 +522,7 @@ STATE_MARK = {"waiting": ("READY", "work"), "staged": ("STAGED", "acc"), "approv
 CHANNEL_STYLE = {"teams": "used", "slack": "new", "outlook": "rest", "email": "rest", "mail": "rest",
                  "imessage": "work", "sms": "work"}
 SENT_SHOWN = 24 * 3600  # sent drafts stay in the list this long, dimmed
-SEND_WORDS = re.compile(r"send\s+([1-9]\d*)", re.I)
+SEND_WORDS = re.compile(r"send\s+([1-9][0-9]*(?:[b-z](?:[1-9][0-9]*)?)?)", re.I)  # a card label (#950): 3 or 3b
 
 
 def mark_of(r):
@@ -633,7 +633,7 @@ class OutboxView(PlainView):
         out = []
         for r in rows:
             mark, style = mark_of(r)
-            number = "#%d" % r["number"] if type(r.get("number")) is int else ""
+            number = "#%s" % (r.get("label") or r["number"]) if type(r.get("number")) is int else ""
             text = "%s %-20s %-8s %-18s %-9s %4s %-8s %s" % (">" if r["id"] == sel else " ", r["id"][:20],
                                                             r["channel"][:8], r["target"][:18], r["state"][:9],
                                                             age_text(r["age"]), mark, number)
@@ -648,8 +648,8 @@ class OutboxView(PlainView):
         if sub.get("card"):
             c = sub["card"]
             if c["way"] == "copy":
-                return ["  copy it by hand, then :sent %d here; esc closes the card" % c["number"]]
-            return ["  :send %d sends this exact version once (OUTBOX sends it); esc closes the card" % c["number"],
+                return ["  copy it by hand, then :sent %s here; esc closes the card" % c["number"]]
+            return ["  :send %s sends this exact version once (OUTBOX sends it); esc closes the card" % c["number"],
                     "  j/k scroll the card, w %s" % ("cuts long lines at the edge" if sub.get("wrap", True) else
                                                      "wraps long lines")]
         if "outboxdetail" not in m.get("on", pieces.ALL):
@@ -814,15 +814,15 @@ class OutboxView(PlainView):
     def open_card(self, mid, sub, st):
         rc, out, err = self.fleet(["outbox", "preview", mid, "--card", "--from-info-pane"])
         lines = out.rstrip("\n").splitlines()
-        last = re.fullmatch(r"Send card: (\d+) (\S+) ([0-9a-f]+)", lines[-1]) if lines else None
+        last = re.fullmatch(r"Send card: ([1-9][0-9]*(?:[b-z](?:[1-9][0-9]*)?)?) (\S+) ([0-9a-f]+)", lines[-1]) if lines else None
         if rc != 0 or not last or last[2] != mid:
             sub["card"] = None
             return "card: " + (_last(err) or _last(out) or "exit %d" % rc)
         first = lines[0] if lines else ""
-        sub["card"] = {"id": mid, "number": int(last[1]), "version": last[3], "lines": lines,
+        sub["card"] = {"id": mid, "number": last[1], "version": last[3], "lines": lines,
                        "way": "copy" if "copy" in first.lower() or "unclear" in first.lower() else "send"}
         st["top"][self.name] = 0
-        return "card %d: %s" % (int(last[1]), mid)
+        return "card %s: %s" % (last[1], mid)
 
     def turn(self, words, sub):
         import fleet_outbox as ob
@@ -834,17 +834,17 @@ class OutboxView(PlainView):
         send = SEND_WORDS.fullmatch(words)
         card = sub["card"]
         if send:
-            number = int(send[1])
+            number = send[1].lower()
             if not card or card["number"] != number:
-                return "send %d: open that draft's card first (enter on its row), then type send with its number" \
+                return "send %s: open that draft's card first (enter on its row), then type send with its number" \
                     % number
-            words = "send %d" % number
+            words = "send %s" % number
             tid = self.turn(words, sub)
             rc, out, err = self.fleet(["outbox", "approve", card["id"], "--version", card["version"], "--words", words,
                                        "--turn", tid, "--from-info-pane"])
             if rc == 0:
                 sub["card"], sub["sent"] = None, True
-                return "approved draft %d (%s): OUTBOX sends this version once" % (number, card["id"])
+                return "approved draft %s (%s): OUTBOX sends this version once" % (number, card["id"])
             if rc == 4:
                 again = self.open_card(card["id"], sub, {"top": {}})
                 return "the draft changed; nothing was approved. Its new card is shown (%s)" % again

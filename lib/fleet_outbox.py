@@ -2269,7 +2269,8 @@ def read_chat(mid, cfg):
     if how is None:
         return {**found, "unchecked": True, "why": why}
     try:
-        return {**found, "now": replies.read(own, binding["app"], binding, mid)}
+        # issue #950: a read that is only too old still gives the card a base; the send reads again, fresh
+        return {**found, "now": replies.read(own, binding["app"], binding, mid, allow_old=True)}
     except replies.Unread as e:
         ask_auth_once(e)
         return {**found, "why": str(e)}
@@ -2294,9 +2295,10 @@ def ask_auth_once(error):
 def preview_card(mid, cfg, card, caller):
     """One showing of a draft, the path preview and cards share (#835): with card, read its cites again first
     (send.recheck_before_card), then give the shown version its number: the same number and version while the text,
-    the way out and the showing are unchanged and fresh, else a new version with a fresh number. Returns (held, None)
-    when the card must wait, else ([], (result, ledger row, way, reason)). caller() checks the caller once more under the
-    ledger lock (#895): a desk that was taken over since this command started gives out no number."""
+    the way out and the showing are unchanged and fresh, else a new version under the draft's same number with the
+    next letter (#950). Returns (held, None) when the card must wait, else ([], (result, ledger row, way, reason)).
+    caller() checks the caller once more under the ledger lock (#895): a desk that was taken over since this command
+    started gives out no number."""
     if card:
         mode = cfg["send"]["recheck_before_card"]
         held = recheck_before_card(mid) if mode != "off" else []
@@ -2319,12 +2321,18 @@ def preview_card(mid, cfg, card, caller):
         new_version = (shown.get("fingerprint") != fingerprint or shown.get("way") != way
                        or not fresh((approved or shown).get("at"))
                        or shown.get("maskedCount") != masked
-                       # issue #890: a chat that moved since this number was shown needs another number
+                       # issue #890: a chat that moved since this card was shown needs another version
                        or (seen is not None and (not replies.usable(base) or replies.changes(base, seen) is not None))
                        or (approved is not None and needs_turn and not approved.get("turn")))
-        number = save_preview_sequence(ledger, approvals, allocate=new_version)
+        # issue #950: a draft keeps its number across new versions, so the number the human remembers still names it.
+        # Each new version adds a letter (Q1331: 3, 3b, 3c), so the words typed for one card never approve another.
+        kept = shown.get("number") if type(shown.get("number")) is int and shown["number"] > 0 else None
+        # called either way: it writes the high-water mark when only the ledger holds it, so a lost ledger reuses none
+        reserved = save_preview_sequence(ledger, approvals, allocate=new_version and not kept)
+        number = kept or reserved
         if new_version:
-            shown = {"number": number, "fingerprint": fingerprint, "version": uuid.uuid4().hex,
+            letter = desk.next_letter(shown.get("letter") if desk.label(shown) else "") if kept else ""
+            shown = {"number": number, "letter": letter, "fingerprint": fingerprint, "version": uuid.uuid4().hex,
                      "at": iso(), "maskedCount": masked, "way": way, "what": desk.what(m)}
             if seen is not None:
                 shown["replies"] = seen
@@ -2337,7 +2345,7 @@ def preview_card(mid, cfg, card, caller):
         if new_version or card or moved:
             save_ledger(ledger)
     result = {
-        "id": mid, "number": shown["number"], "version": shown["version"],
+        "id": mid, "number": shown["number"], "label": desk.label(shown), "version": shown["version"],
         "app": binding["app"], "destination": binding["destination"], "threadId": binding["threadId"],
         "text": text, "maskedCount": masked,
         "attachments": [item["name"] for item in binding["attachments"]],
@@ -2420,7 +2428,7 @@ def cmd_cards(a):
         for why in s["why"]:
             print("%s %s: %s" % ("HOLD" if s.get("hold") else "SKIP", s["id"], why))
     # the kit's own last line: the receipts DECIDE keeps for send N, which no draft's text can forge (#835)
-    print("Send cards: " + ("; ".join("%d %s %s" % (r["number"], r["id"], r["version"]) for r, _, _, _ in shown)
+    print("Send cards: " + ("; ".join("%s %s %s" % (r["label"], r["id"], r["version"]) for r, _, _, _ in shown)
                             or "none"))
     return 3 if skipped else 0
 
@@ -2684,7 +2692,7 @@ def approve_line(a, cards):
     if a.id or a.version or a.from_info_pane:
         raise Fail("approve: --send-card names the drafts and versions; leave out ID, --version and --from-info-pane")
     require_sender("approve")
-    if any(not re.fullmatch(r"[1-9][0-9]*", number) for number, _, _ in cards):
+    if any(not re.fullmatch(desk.LABEL, number) for number, _, _ in cards):
         raise Fail("approve: --send-card takes NUMBER ID VERSION of a displayed card; nothing was approved")
     if len({number for number, _, _ in cards}) < len(cards) or len({mid for _, mid, _ in cards}) < len(cards):
         raise Fail("approve: each number and each draft counts once; nothing was approved")
@@ -2725,8 +2733,8 @@ def approve_line(a, cards):
         approval_done(row, new)
         first = chats.setdefault((row["app"], row.get("threadId") or row["destination"]), row)
         if first is not row and "replies" in row:  # issue #890: the first one to land is a new message in that chat
-            print("NOTE send %d goes to the same chat as send %d: once one of them is sent, the chat has a new message, "
-                  "so the other stops and needs a new card" % (row["number"], first["number"]))
+            print("NOTE send %s goes to the same chat as send %s: once one of them is sent, the chat has a new message, "
+                  "so the other stops and needs a new card" % (desk.tag(row), desk.tag(first)))
     return 0
 
 
@@ -2747,7 +2755,7 @@ def approval_row(a, m, binding, fingerprint, cfg, pane):
     desk.require_way(cfg, binding["app"], m, shown, "approve")
     if shown["fingerprint"] != fingerprint:
         raise Changed("approve: draft changed; show a fresh preview in DECIDE")
-    words = "send %d" % shown["number"]
+    words = "send " + desk.label(shown)  # issue #950 (Q1331): the label names the version, not only the draft
     if a.words != words:
         raise Fail("approve: expected %s from the human in DECIDE; %s" % (words, numbers.say(a.id, m, numbers.approvals(os.path.dirname(ODIR)))))
     needs_turn = cfg["send"]["require_typed_turn"]
@@ -2755,14 +2763,14 @@ def approval_row(a, m, binding, fingerprint, cfg, pane):
         raise Fail("approve: this version already has an approval that can't be used again")
     base, checked = shown.get("replies"), replies.source(living.for_app(cfg, binding["app"]), binding["app"])[0]
     if checked is not None and not replies.usable(base):  # issue #890: nothing to compare the chat with before the send
-        raise Fail("approve: the chat wasn't read when card %d was shown, so a reply can't be ruled out; show a new "
-                   "card in DECIDE (it says why the chat can't be read)" % shown["number"])
+        raise Fail("approve: the chat wasn't read when card %s was shown, so a reply can't be ruled out; show a new "
+                   "card in DECIDE (it says why the chat can't be read)" % desk.label(shown))
     if earlier:
         return earlier[-1], False
     verify_typed_turn(a.turn, words, shown, approvals, needs_turn or bool(pane), ips.FRONTEND if pane else None)
     aid = "ap-" + uuid.uuid4().hex
     decision = (a.decision or "").strip() or aid
-    row = {"approval": aid, **binding, "number": shown["number"], "version": a.version,
+    row = {"approval": aid, **binding, "number": shown["number"], "label": desk.label(shown), "version": a.version,
            "fingerprint": fingerprint, "words": words, "by": "human", "decision_id": decision,
            "at": iso(), "used": False, "maskedCount": shown["maskedCount"]}
     if checked is not None:
@@ -2783,7 +2791,7 @@ def log_approval(m, row):
 
 
 def approval_done(row, new):
-    withdraw_ask(row["id"], "send %d" % row["number"])
+    withdraw_ask(row["id"], "send %s" % desk.tag(row))
     print("OK %s %s for %s: %s" % ("approval" if new else "already approved,", row["approval"], row["id"], row["words"]))
     desk.tell_outbox(row)
 

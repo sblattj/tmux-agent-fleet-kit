@@ -93,10 +93,10 @@ class MarkSentOwnPost(LivingBase):
         self.add(mid, text, *[w for name in mentions for w in ("--mention", name)], thread=thread)
         self.fleet("verify", mid)
         self.assertIn("type sent", self.fleet("copy", mid))
-        return self.card(mid)[1]
+        return (self.card(mid), self.label)[1]
 
     def asked(self, mid, n):
-        _, rc, out = self.say("sent %d" % n)
+        _, rc, out = self.say("sent %s" % n)
         self.assertEqual(rc, 3, out)
         self.assertIn("confirm you pasted and sent it yourself", out)
         row = self.row(mid)
@@ -106,7 +106,7 @@ class MarkSentOwnPost(LivingBase):
         self.assertNotIn("sent", self.events(mid))
 
     def recorded(self, mid, n, message):
-        _, rc, out = self.say("sent %d" % n)
+        _, rc, out = self.say("sent %s" % n)
         self.assertEqual(rc, 0, out)
         row = self.row(mid)
         self.assertEqual((row["state"], row["sentBy"], row["sentProof"], row["messageId"]),
@@ -198,7 +198,7 @@ class MarkSentOwnPost(LivingBase):
         self.whosaid({"id": "wc", "state": "verified", "thread_id": "19:wc11@thread.v2", "text": DRAFT})
         self.copy_only()
         self.assertIn("type sent", self.fleet("copy", "wc"))
-        n = self.card("wc")[1]
+        n = (self.card("wc"), self.label)[1]
         self.looks(whosaid_says(post("1765400000301", PASTED)))
         self.recorded("wc", n, "1765400000301")
         self.assertEqual(self.look_calls()[-1]["body"], DRAFT)  # compared with whosaid's own text of the draft
@@ -213,15 +213,15 @@ class MarkSentOwnPost(LivingBase):
         self.config.write_text(json.dumps(cfg))
         card, _ = self.approve("wu")
         self.looks(whosaid_says())
-        self.assertEqual(self.say("sent %d" % card["number"])[1], 3)
-        self.assertEqual(self.say("confirm sent %d" % card["number"])[1], 0)
+        self.assertEqual(self.say("sent %s" % card.get("label", card["number"]))[1], 3)
+        self.assertEqual(self.say("confirm sent %s" % card.get("label", card["number"]))[1], 0)
         rows = json.loads((self.root / "list.json").read_text())
         rows[0]["state"] = "sent"
         (self.root / "list.json").write_text(json.dumps(rows))
-        self.assertEqual(self.say("not sent %d" % card["number"])[1], 0)
+        self.assertEqual(self.say("not sent %s" % card.get("label", card["number"]))[1], 0)
         self.fleet("sync")
         self.assertIn("type sent", self.fleet("copy", "wu"))
-        n = self.card("wu")[1]
+        n = (self.card("wu"), self.label)[1]
         self.looks(whosaid_says(post("1765400000401", PASTED)))
         self.recorded("wu", n, "1765400000401")
         self.assertEqual(self.look_calls()[-1]["body"], DRAFT)

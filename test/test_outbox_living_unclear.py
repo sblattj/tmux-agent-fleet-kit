@@ -509,43 +509,49 @@ class Living(LivingBase):
                 self.configure(switches={"teams": on})
                 self.ready(mid, thread=mid, chat=mid)
                 self.assertIn("type sent NUMBER in DECIDE", self.fleet("copy", mid))  # no card was shown yet
-                _, number = self.card(mid)
-                self.assertIn("type sent %d in DECIDE" % number, self.fleet("copy", mid))
-                if on:  # a card shown after the copy has a new number, and says what to type
-                    out, number = self.card(mid)
-                    self.assertIn("If you already pasted and sent it, type sent %d instead" % number, out)
-                self.assertIsNone(self.typed("not sent %d" % number)["run"])
+                self.card(mid)
+                number = self.label
+                self.assertIn("type sent %s in DECIDE" % number, self.fleet("copy", mid))
+                if on:  # a card shown after the copy is a new version (2b, #950), and says what to type
+                    out, _ = self.card(mid)
+                    number = self.label
+                    self.assertIn("If you already pasted and sent it, type sent %s instead" % number, out)
+                self.assertIsNone(self.typed("not sent %s" % number)["run"])
                 self.assertEqual(self.row(mid)["state"], "verified")
-                self.typed("sent %d" % number, run_rc=3)  # #619: the kit asks first, and records on the confirm
+                self.typed("sent %s" % number, run_rc=3)  # #619: the kit asks first, and records on the confirm
                 self.assertEqual(self.row(mid)["state"], "verified")
-                self.typed("confirm sent %d" % number)
+                self.typed("confirm sent %s" % number)
                 self.assertEqual((self.row(mid)["state"], self.row(mid)["sentBy"]), ("sent", "decide"))
         # controls, with the switch on: never copied, and copied before the text changed
         self.ready("d1")
-        self.typed("sent %d" % self.card("d1")[1], run_rc=3)  # #619: asks, records nothing
+        self.card("d1")
+        self.typed("sent %s" % self.label, run_rc=3)  # #619: asks, records nothing
         self.assertEqual(self.row("d1")["state"], "verified")
         self.fleet("copy", "d1")
         self.add("d1", "Another text.")
         self.fleet("verify", "d1")
-        out, number = self.card("d1")
+        out, _ = self.card("d1")
+        number = self.label
         self.assertNotIn("already pasted", out)
-        self.typed("sent %d" % number, run_rc=3)
+        self.typed("sent %s" % number, run_rc=3)
         self.assertEqual((self.row("d1")["state"], self.sent()), ("verified", []))
 
     def test_a_bare_sent_needs_a_card_that_said_copied(self):
         self.ready("d1")
-        out, number = self.card("d1")
+        out, _ = self.card("d1")
+        number = self.label
         self.assertNotIn("already pasted", out)
         self.fleet("copy", "d1")
         for words in ("sent", "not sent"):
-            self.assertIn("Type the number: %s %d (d1)" % (words, number), self.typed(words, rc=1))
+            self.assertIn("Type the number: %s %s (d1)" % (words, number), self.typed(words, rc=1))
         self.assertEqual(self.row("d1")["state"], "verified")
-        self.assertEqual(self.typed("not sent %d" % number)["id"], "d1")  # control: the number still works
-        out, number = self.card("d1")
+        self.assertEqual(self.typed("not sent %s" % number)["id"], "d1")  # control: the number still works
+        out, _ = self.card("d1")
+        number = self.label
         self.assertIn("already pasted", out)
         self.typed("sent", run_rc=3)
         self.assertEqual(self.row("d1")["state"], "verified")
-        self.typed("confirm sent %d" % number)
+        self.typed("confirm sent %s" % number)
         self.assertEqual((self.row("d1")["state"], self.row("d1")["sentBy"], self.sent()), ("sent", "decide", []))
 
     def test_a_bare_sent_with_a_damaged_card_number_closes_nothing(self):

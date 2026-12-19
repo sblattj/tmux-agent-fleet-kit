@@ -67,6 +67,7 @@ ob verify m1 >/dev/null
 changed "DECIDE cannot approve before preview" as_decide approve m1 --version unseen --words 'send 1'
 preview m1
 first_number=$number
+first_label=$send_label
 old_version=$version
 t "DECIDE card masks only eight credential values and preserves every other field" jq -e \
   '.app=="teams" and .destination=="5551234" and .attachments==["note.txt"] and .maskedCount==8
@@ -88,7 +89,8 @@ refused "DECIDE cannot execute the adapter" as_decide send m1
 printf edited > "$T/note.txt"
 refused "in-place attachment edit invalidates approval" send m1
 preview m1
-t "a changed preview gets a new send number" test "$number" -gt "$first_number"
+eq "a changed preview keeps its number (#950)" "$first_number" "$number"
+t "a changed preview gets new send words: the next letter" test "$send_label" = "${first_number}b"
 refused "old typed words cannot approve with a fresh version token" as_decide approve m1 --version "$version" --words "send $first_number"
 changed "previously displayed version cannot approve after new preview" as_decide approve m1 --version "$old_version" --words "send $number"
 t "fresh attachment approval succeeds" approve m1

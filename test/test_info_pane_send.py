@@ -31,7 +31,7 @@ from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners  # noqa: E4
 
 FLEET = os.environ.get("INFO_PANE_SEND_TEST_FLEET") or os.path.join(ROOT, "bin", "fleet")
 SESSION = "ipsend"
-CARD = re.compile(r"Send card: (\d+) (\S+) ([0-9a-f]+)")
+CARD = re.compile(r"Send card: ([1-9][0-9]*(?:[b-z][0-9]*)?) (\S+) ([0-9a-f]+)")  # a label: 3, 3b (#950)
 # an open card's detail line: on screen however far the card is scrolled (#708: a wrapped card can be taller than the
 # pane, so its last line, Send card, can be below the fold)
 CARD_OPEN = "esc closes the card"
@@ -225,12 +225,12 @@ class InfoPaneSend(unittest.TestCase):
         return self.card_end(mid)
 
     def card_end(self, mid):
-        """Scroll the open card to its end (G) and read its Send card line: (N, V)."""
+        """Scroll the open card to its end (G) and read its Send card line: (N, V), N its label (3, 3b)."""
         self.assertTrue(wait(lambda: CARD_OPEN in self.screen()), self.screen())
         self.type(self.human, "G")
         got = wait(lambda: CARD.search(self.screen()))
         self.assertTrue(got and got[2] == mid, self.screen())
-        return int(got[1]), got[3]
+        return got[1], got[3]
 
     def rows(self):
         """(ids top to bottom, the id the cursor is on or None) of the outbox list on the screen. The detail line
@@ -279,7 +279,7 @@ class InfoPaneSend(unittest.TestCase):
         n, v = self.draft("ctl")
         before, alerts = len(self.approvals()), len(self.alerts())
         self.armed()
-        self.type(self.human, ":send %d\r" % n)
+        self.type(self.human, ":send %s\r" % n)
         frame = wait(lambda: next((x for x in [self.screen()] if ".---------." in x), None), 20, 0.03)
         self.assertTrue(frame, self.screen())
         self.assertNotIn("room-ctl", frame)
@@ -287,12 +287,12 @@ class InfoPaneSend(unittest.TestCase):
         print("PASS the approved send plays the ASCII send animation over the pane")
         self.assertTrue(wait(lambda: len(self.approvals()) > before), self.footer())
         row = self.approvals()[-1]
-        print("PASS the human's typed send %d records an approval row" % n)
-        self.assertEqual((row["id"], row["version"], row["number"], row["words"], row["by"], row["used"],
-                          row.get("frontend")), ("ctl", v, n, "send %d" % n, "human", False, "info-pane"))
+        print("PASS the human's typed send %s records an approval row" % n)
+        self.assertEqual((row["id"], row["version"], row["label"], row["words"], row["by"], row["used"],
+                          row.get("frontend")), ("ctl", v, n, "send %s" % n, "human", False, "info-pane"))
         self.assertTrue(row.get("turn", "").startswith("ip-"), row)
         print("PASS the row is DECIDE's (words send N, by human, version shown) plus frontend info-pane")
-        self.assertTrue(wait(lambda: "approved draft %d" % n in self.footer()), self.footer())
+        self.assertTrue(wait(lambda: "approved draft %s" % n in self.footer()), self.footer())
         self.assertNotIn(".---------.", self.screen())
         self.assertEqual(len(self.alerts()), alerts, self.alerts()[alerts:])
         print("PASS the view comes back after it, and the typed send raised no alert")
@@ -330,11 +330,11 @@ class InfoPaneSend(unittest.TestCase):
         self.assertTrue(wait(pane, 10), (label, self.alerts()[alerts:]))
 
     def test_02_send_keys_is_refused(self):
-        self.refused_keys("send-keys", "sk", lambda n: self.tmux("send-keys", "-t", self.pane, ":send %d" % n, "Enter"))
+        self.refused_keys("send-keys", "sk", lambda n: self.tmux("send-keys", "-t", self.pane, ":send %s" % n, "Enter"))
 
     def test_03_send_keys_K_is_refused(self):
         client = self.tmux("list-clients", "-F", "#{client_name}").split()[0]
-        keys = lambda n: ["Space" if c == " " else c for c in ":send %d" % n] + ["Enter"]  # noqa: E731
+        keys = lambda n: ["Space" if c == " " else c for c in ":send %s" % n] + ["Enter"]  # noqa: E731
         # tmux before 3.5 delivers no send-keys -K keys to the pane at all (measured on 3.4; 3.6 delivers them)
         v = re.search(r"(\d+)\.(\d+)", subprocess.run(["tmux", "-V"], capture_output=True, text=True).stdout)
         old = bool(v) and (int(v[1]), int(v[2])) < (3, 5)
@@ -343,21 +343,21 @@ class InfoPaneSend(unittest.TestCase):
 
     def test_04_paste_buffer_is_refused(self):
         def paste(n):
-            self.tmux("set-buffer", ":send %d\r" % n)
+            self.tmux("set-buffer", ":send %s\r" % n)
             self.tmux("paste-buffer", "-t", self.pane)
         self.refused_keys("paste-buffer", "paste", paste)
 
     def test_05_typed_words_with_an_injected_enter_are_refused(self):
         def split(n):
-            self.type(self.human, ":send %d" % n)
-            wait(lambda: ("send %d" % n) in self.footer(), 5)
+            self.type(self.human, ":send %s" % n)
+            wait(lambda: ("send %s" % n) in self.footer(), 5)
             self.tmux("send-keys", "-t", self.pane, "Enter")
         self.refused_keys("typed words, injected Enter", "split1", split)
 
     def test_06_injected_words_with_a_typed_enter_are_refused(self):
         def split(n):
-            self.tmux("send-keys", "-t", self.pane, ":send %d" % n)
-            wait(lambda: ("send %d" % n) in self.footer(), 5)
+            self.tmux("send-keys", "-t", self.pane, ":send %s" % n)
+            wait(lambda: ("send %s" % n) in self.footer(), 5)
             self.type(self.human, "\r")
         self.refused_keys("injected words, typed Enter", "split2", split)
 
@@ -374,7 +374,7 @@ class InfoPaneSend(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         before = len(self.approvals())
         self.armed()
-        self.type(self.human, ":send %d\r" % n)
+        self.type(self.human, ":send %s\r" % n)
         self.assertTrue(wait(lambda: "the draft changed; nothing was approved" in self.footer(), 30), self.footer())
         self.assertEqual(len(self.approvals()), before)
         self.assertNotEqual(self.card_end("stale")[1], v, self.screen())
@@ -387,7 +387,7 @@ class InfoPaneSend(unittest.TestCase):
         self.assertIn("copy", self.screen().lower())
         before = len(self.approvals())
         self.armed()
-        self.type(self.human, ":send %d\r" % n)
+        self.type(self.human, ":send %s\r" % n)
         self.assertTrue(wait(lambda: "nothing was approved" in self.footer(), 30), self.footer())
         self.assertEqual(len(self.approvals()), before)
         rc, out = self.fleet("outbox", "send", "off", as_="lane:outbox:OUTBOX")
@@ -400,23 +400,23 @@ class InfoPaneSend(unittest.TestCase):
         print("PASS outbox.json send off: nothing approved, nothing sent")
         # a hand-sent copy: sent N asks, confirm sent N records, both typed here
         self.armed()
-        self.type(self.human, ":sent %d\r" % n)
-        self.assertTrue(wait(lambda: "ASK sent %d" % n in self.footer(), 30), self.footer())
+        self.type(self.human, ":sent %s\r" % n)
+        self.assertTrue(wait(lambda: "ASK sent %s" % n in self.footer(), 30), self.footer())
         self.assertNotEqual(self.ledger("off")["state"], "sent")
-        print("PASS sent %d asks first and records nothing" % n)
+        print("PASS sent %s asks first and records nothing" % n)
         self.armed()
-        self.type(self.human, ":confirm sent %d\r" % n)
+        self.type(self.human, ":confirm sent %s\r" % n)
         self.assertTrue(wait(lambda: self.ledger("off")["state"] == "sent", 30), self.footer())
         self.assertEqual(self.ledger("off").get("sentBy"), "info-pane")
-        print("PASS confirm sent %d records it, sentBy info-pane" % n)
+        print("PASS confirm sent %s records it, sentBy info-pane" % n)
 
     def test_09_callers_that_are_not_the_pane_are_refused(self):
         n, v = self.draft("caller")
         sys.path.insert(0, os.path.join(ROOT, "lib"))
         import fleet_info_pane_send as ips
-        tid = ips.write_turn(os.path.join(self.T, "state", "outbox", "decide-turns.jsonl"), "send %d" % n, self.pane,
+        tid = ips.write_turn(os.path.join(self.T, "state", "outbox", "decide-turns.jsonl"), "send %s" % n, self.pane,
                              ips.mark_now(lambda *a: self.tmux(*a, check=False), self.pane))
-        argv = ("outbox", "approve", "caller", "--version", v, "--words", "send %d" % n, "--turn", tid,
+        argv = ("outbox", "approve", "caller", "--version", v, "--words", "send %s" % n, "--turn", tid,
                 "--from-info-pane")
         before, alerts = len(self.approvals()), len(self.alerts())
         for who in (None, "lane:worker:LANEA", "lane:decide:DECIDE"):
@@ -449,11 +449,11 @@ class InfoPaneSend(unittest.TestCase):
             time.sleep(1.3)
             self.type(lane, ":")
             self.assertTrue(wait(lambda: self.footer().startswith(":"), 10), self.footer())
-            self.type(lane, "send %d\r" % n)
+            self.type(lane, "send %s\r" % n)
             self.assertTrue(wait(lambda: "nothing was approved" in self.footer(), 30), self.footer())
             self.assertIn("no person's terminal", self.footer())
             self.assertEqual(len(self.approvals()), before)
-            print("PASS a lane's own attached client typing send %d: refused, nothing recorded" % n)
+            print("PASS a lane's own attached client typing send %s: refused, nothing recorded" % n)
         finally:
             self.type(lane, "QUIT\n")
             type(self).human = self.terminal("human2")
@@ -483,7 +483,7 @@ class InfoPaneSend(unittest.TestCase):
     def test_11_send_keys_then_a_counter_reset_on_one_line_is_refused(self):
         def inject(n):
             old = self.tmux("show-options", "-p", "-q", "-v", "-t", self.pane, "@fleet-keys-in").strip() or "0"
-            self.tmux("send-keys", "-t", self.pane, ":send %d" % n, "Enter", ";",
+            self.tmux("send-keys", "-t", self.pane, ":send %s" % n, "Enter", ";",
                       "set-option", "-p", "-t", self.pane, "@fleet-keys-in", old)
         try:
             self.no_approval("send-keys then a counter reset", "reset", inject, ("nothing was approved",))
@@ -494,7 +494,7 @@ class InfoPaneSend(unittest.TestCase):
     def test_12_send_keys_run_from_a_hook_is_refused(self):
         def inject(n):
             self.tmux("set-hook", "-g", "after-list-panes[9]",
-                      "send-keys -t %s ':send %d' Enter" % (self.pane, n))
+                      "send-keys -t %s ':send %s' Enter" % (self.pane, n))
             self.tmux("list-panes")
             self.tmux("set-hook", "-gu", "after-list-panes[9]")
         try:
@@ -505,8 +505,8 @@ class InfoPaneSend(unittest.TestCase):
 
     def test_13_an_enter_from_send_prefix_is_refused(self):
         def inject(n):
-            self.type(self.human, ":send %d" % n)
-            self.assertTrue(wait(lambda: ("send %d" % n) in self.footer(), 5), self.footer())
+            self.type(self.human, ":send %s" % n)
+            self.assertTrue(wait(lambda: ("send %s" % n) in self.footer(), 5), self.footer())
             self.tmux("set-option", "-g", "prefix", "Enter")
             self.tmux("send-prefix", "-t", self.pane)
         try:
@@ -524,7 +524,7 @@ class InfoPaneSend(unittest.TestCase):
         self.tmux("set-hook", "-g", "after-list-panes[9]", "send-keys -t %s x" % self.pane)
         try:
             self.assertTrue(wait(lambda: any(r["code"] == "hooks" for r in self.alerts()[alerts:]), 20), self.alerts())
-            self.type(self.human, ":send %d\r" % n)
+            self.type(self.human, ":send %s\r" % n)
             self.assertTrue(wait(lambda: "nothing was approved" in self.footer(), 15), self.footer())
             self.assertIn("after-list-panes[9]", self.footer())  # the reason the pane had no mark
             self.assertIn("[3 outbox]", self.screen())
@@ -541,11 +541,11 @@ class InfoPaneSend(unittest.TestCase):
         self.armed()
         self.tmux("set-option", "-p", "-t", self.pane, "@fleet_unread", "2 from ROUTE")
         self.tmux("set-option", "-g", "status-left", "x")
-        self.type(self.human, ":send %d\r" % n)
+        self.type(self.human, ":send %s\r" % n)
         self.assertTrue(wait(lambda: len(self.approvals()) > before), self.footer())
         self.assertEqual(self.approvals()[-1]["id"], "calm")
         self.assertEqual(len(self.alerts()), alerts, self.alerts()[alerts:])
-        print("PASS @fleet_unread and status-left sets don't move the mark: the typed send %d is recorded" % n)
+        print("PASS @fleet_unread and status-left sets don't move the mark: the typed send %s is recorded" % n)
 
     def test_16_a_long_line_wraps_and_w_cuts_it_in_the_real_pane(self):
         """Issue #708: typed into the pane through its real key loop, the card wraps a long line by default (no row
@@ -570,11 +570,11 @@ class InfoPaneSend(unittest.TestCase):
 
     def test_10_decides_path_takes_no_pane_turn_and_writes_no_frontend(self):
         n, v = self.draft("decide")
-        rc, out = self.fleet("outbox", "approve", "decide", "--version", v, "--words", "send %d" % n,
+        rc, out = self.fleet("outbox", "approve", "decide", "--version", v, "--words", "send %s" % n,
                              as_="lane:decide:DECIDE")
         self.assertEqual(rc, 0, out)
         row = self.approvals()[-1]
-        self.assertEqual((row["id"], row["by"], row["words"]), ("decide", "human", "send %d" % n))
+        self.assertEqual((row["id"], row["by"], row["words"]), ("decide", "human", "send %s" % n))
         self.assertNotIn("frontend", row)
         print("PASS DECIDE's send N still records its row, with no frontend key")
 

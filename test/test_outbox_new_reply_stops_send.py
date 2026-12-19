@@ -156,11 +156,12 @@ class NewReply(LivingBase):
         self.send("d")
         self.assertEqual(len(self.sent()), 1)
 
-    def test_a_card_shown_again_after_a_reply_has_another_number(self):
+    def test_a_card_shown_again_after_a_reply_is_another_version(self):
         first = self.approved()
         self.says("m-2", "wait")
         second = self.preview("d")
-        self.assertNotEqual(first["number"], second["number"])
+        self.assertEqual(first["number"], second["number"])  # #950: the number stays with its draft
+        self.assertNotEqual(first["version"], second["version"])
         self.send("d", rc=1)  # the approval was for the first card
         self.assertEqual(self.sent(), [])
 

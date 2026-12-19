@@ -158,7 +158,13 @@ def drafts_of(m):
     rows = m.get("outbox")
     if not isinstance(rows, list):
         return None
-    return sum(1 for r in rows if (r.get("state") or "waiting") in ("waiting", "staged", "approved"))
+    # issue #950: the queue's rule (fleet_decide_send.need) over each row's status entry, so both say the same "to send"
+    try:
+        import fleet_decide_send as desk
+    except Exception:
+        return None
+    return sum(1 for r in rows if isinstance(r, dict) and desk.need(
+        {"state": r.get("status"), "number": r.get("number")}) == "to send")
 
 
 def signin_asks():

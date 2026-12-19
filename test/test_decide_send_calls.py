@@ -25,7 +25,7 @@ class Calls(desk.Base):
                        env=self.env, stdout=subprocess.DEVNULL, check=True)
         self.draft()
         self.number, self.version, _ = self.card()
-        self.words = "send %d" % self.number
+        self.words = "send %s" % self.number
 
     def mcp(self, who, tool, **arguments):
         rows = [{"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
@@ -41,7 +41,7 @@ class Calls(desk.Base):
                      # An OUTBOX question with no send marker, and a lane's call that names OUTBOX as its source.
                      "unmarked": ("outbox", {}), "relayed": ("worker", {"source": "OUTBOX"})}[kind]
         self.asked = getattr(self, "asked", 0) + 1
-        out = self.mcp(who, "decision_open", question="Which one, take %d?" % self.asked,
+        out = self.mcp(who, "decision_open", question="Which one, take %s?" % self.asked,
                        options=[self.words, "send", "drop"], **more)
         cid = re.search(r"opened (Q\d+)", out)
         self.assertIsNotNone(cid, out)
@@ -210,7 +210,7 @@ class Calls(desk.Base):
         receipt = re.search(r"View receipt: (\S+)", out)[1]
         out = self.route("sent", rc=None, receipt=receipt)
         self.assertNotEqual(self.rc, 0)
-        self.assertIn("Type the number: sent %d (d1)" % number, out)
+        self.assertIn("Type the number: sent %s (d1)" % number, out)
         self.assertEqual((self.row(cid)["status"], self.ledger()["d1"]["state"]), ("open", "verified"))
 
     def test_an_unreadable_queue_file_counts_as_a_call_on_screen(self):
@@ -226,8 +226,8 @@ class Calls(desk.Base):
                 for words in ("sent", "not sent"):
                     out = self.route(words, rc=None)
                     self.assertNotEqual(self.rc, 0)
-                    self.assertIn("Type the number: %s %d (d1)" % (words, number), out)
-                self.assertEqual(self.route("sent %d" % number)["id"], "d1")
+                    self.assertIn("Type the number: %s %s (d1)" % (words, number), out)
+                self.assertEqual(self.route("sent %s" % number)["id"], "d1")
         self.assertEqual(self.ledger()["d1"]["state"], "verified")
 
 

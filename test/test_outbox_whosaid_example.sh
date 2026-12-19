@@ -83,7 +83,7 @@ eq "ledger state is sent" sent "$(state wsx1)"
 eq "the press marker exists once" 1 "$(presses)"
 eq "the sent draft is closed in whosaid too (#608)" wsx1 "$(grep -v -- --check "$T/fixture/mark-sent.calls" 2>/dev/null)"
 FX=$T/fixture/wsx1.receipt.json
-want=$(printf '%s\n' approval id revision hash bodyHash app destination threadId attachments adapterHash mentions number version fingerprint words by decision_id at used maskedCount body_file | sort)
+want=$(printf '%s\n' approval id revision hash bodyHash app destination threadId attachments adapterHash mentions number label version fingerprint words by decision_id at used maskedCount body_file | sort)
 got=$(jq -r 'keys[]' "$FX" 2>/dev/null | sort)
 if [ "$want" = "$got" ]; then echo "PASS the snapshot receipt has the documented key set"
 else echo "FAIL the snapshot receipt has the documented key set"; diff <(echo "$want") <(echo "$got") | sed 's/^/  /'; FAILS=$((FAILS+1)); fi

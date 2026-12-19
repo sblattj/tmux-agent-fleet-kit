@@ -273,16 +273,16 @@ def from_jira(cfg, key):
     return as_of, out, total
 
 
-def read(cfg, app, binding, mid, since=None):
+def read(cfg, app, binding, mid, since=None, allow_old=False):
     """The chat as it is now: {"source", "chat", "since", "asOf", "at", "ids": [[id, hash, time, own]], "all"}, newest
     first. "all" is how many messages there are and one hash over every one that was read, for those past KEEP."""
     try:
-        return _read(cfg, app, binding, mid, since)
+        return _read(cfg, app, binding, mid, since, allow_old)
     except (ArithmeticError, AttributeError, LookupError, OSError, RecursionError, TypeError, ValueError):
         raise Unread("the read gave something that isn't a list of messages")
 
 
-def _read(cfg, app, binding, mid, since):
+def _read(cfg, app, binding, mid, since, allow_old=False):
     how, why = source(cfg, app)
     since = int(ob.now() - SPAN) if since is None else since
     if how in (None, "missing"):
@@ -301,7 +301,8 @@ def _read(cfg, app, binding, mid, since):
     seen = when(as_of)
     if seen is None or seen > ob.now() + 60:
         raise Unread("the read doesn't say up to when it is complete")
-    if ob.now() - seen > age:
+    late = ob.now() - seen > age
+    if late and not allow_old:
         raise Unread("what was read is %d minutes old" % max(1, (ob.now() - seen) // 60))
     ids = []
     for key, at, own, mark in rows:
@@ -312,8 +313,11 @@ def _read(cfg, app, binding, mid, since):
     if len({x[0] for x in ids}) != len(ids):
         raise Unread("the read named one message twice")
     ids.sort(key=lambda x: (-x[2], x[0]))
-    return {"source": how, "chat": chat, "since": since, "asOf": ob.iso(seen), "at": ob.iso(), "ids": ids[:KEEP],
-            "all": [total, digest(sorted(x[:2] for x in ids))]}
+    out = {"source": how, "chat": chat, "since": since, "asOf": ob.iso(seen), "at": ob.iso(), "ids": ids[:KEEP],
+           "all": [total, digest(sorted(x[:2] for x in ids))]}
+    if late:  # issue #950: only a card's read may be old; the send's read never is
+        out["old"] = max(1, int(ob.now() - seen) // 60)
+    return out
 
 
 # ---- two reads -----------------------------------------------------------------------------------------------
@@ -391,8 +395,9 @@ def card_line(result):
     if result.get("base"):
         base = result["base"]
         newest = base["ids"][0] if base["ids"] else None
-        return "Chat read at %s: %s. A new message before the send stops it.%s" % (
-            clock(base["at"]), "newest message %s%s" % (
+        return "Chat read at %s%s: %s. A new message before the send stops it.%s" % (
+            clock(base["at"]), ", from a copy %d minutes old (the send reads it again first)" % base["old"]
+            if type(base.get("old")) is int else "", "newest message %s%s" % (
                 time.strftime("%Y-%m-%d %H:%M", time.localtime(newest[2])),
                 " (the human's own)" if newest[3] else "") if newest else "no messages",
             " It can't be read right now: %s." % result["why"] if result.get("why") else "")

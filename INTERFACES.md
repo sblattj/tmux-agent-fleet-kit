@@ -524,8 +524,8 @@ fleet decisions queue release [on|off|status] [--for DURATION] [--repo REPO]... 
                                          unchanged. An invalid setting warns `Invalid releaseQueue setting. Release push is off.`
 fleet decisions queue input [--shown RECEIPT] [--send-card N ID VERSION]... [--context calls|quiz] [--card RECEIPT] "<words>"
                                          DECIDE's typed line. Human or DECIDE only (exit 4 otherwise). Prints one JSON line, exit 0:
-                                         {"route":"quiz"} when --context quiz; {"route":"send",number,id,version} for `send N` with
-                                         a matching --send-card (else exit 1); {"route":"sends",words,sends:[{number,id,version}],run} for
+                                         {"route":"quiz"} when --context quiz; {"route":"send",number,label,id,version} for `send N` with
+                                         a matching --send-card (else exit 1); {"route":"sends",words,sends:[{number,label,id,version}],run} for
                                          one line of only `send N send M`, each with its own --send-card (a repeated N counts once; a
                                          missing or second card for one N, or any other text, refuses the line, exit 1; `run` is the
                                          one `fleet outbox` argv that approves all of them or none, #896); {"route":"sent",number,id,version,run,note} for
@@ -1375,7 +1375,9 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   number and exits 3. `warn` prints `WARN ID: <why>` on stderr and shows the card; `off` reads nothing. Any other
   value is refused when the config loads.
 - `approve ID --version V --words 'send N' [--decision DID] [--turn TURN_ID] [--from-info-pane]`: the live DECIDE desk only,
-  or the info pane with `--from-info-pane` (#683). Records one approval for
+  or the info pane with `--from-info-pane` (#683). N is the card's label: its number, plus a letter from the draft's
+  second version on (`3`, then `3b`, `3c`: #950), and it is the first field of the card's `Send card:` receipt, so words
+  typed for one version never approve another. Records one approval for
   that version, valid for two hours, then writes OUTBOX the inbox line `[outbox approved APPROVAL] ...`, which only wakes it.
   The same version again before it is spent prints `OK already approved, ...` and records nothing. Exit 4: the draft, the way
   (send or copy) or the card changed or expired, and nothing was recorded. Exit 1: any other refusal, a copy card included.

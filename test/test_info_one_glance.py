@@ -74,7 +74,10 @@ def model(pieces, now, working=4, done=2):
                                       "calls": [dict(id=q, age=a, question="call " + q, rec="a", options=[],
                                                      unchecked=[], stale=False, urgent=False)
                                                 for q, a in (("Q217", "26h"), ("Q214", "2h"), ("Q216", "40m"))]}]},
-            "outbox": [{"id": "d1", "state": "waiting"}, {"id": "d2", "state": "sent"}],
+            # rows as outbox_rows gives them: the ledger state, and the status entry's state and number (#950)
+            "outbox": [{"id": "d1", "state": "verified", "status": "waiting", "number": 3},
+                       {"id": "d3", "state": "verified", "status": "expired", "number": 2},
+                       {"id": "d2", "state": "sent", "status": "sent", "number": 1}],
             "on": list(pieces.ALL)}
 
 

@@ -27,7 +27,7 @@ class SendDuringQuiz(desk.Base):
         self.assertIn("Quiz: Why use Alpha?", self.screen)
 
     def raw(self, who, argv, rc=0, **env):
-        return super().raw(who, argv, rc, **{"FLEET_LEARN_NOW": "2026-01-0%dT12:00:00Z" % self.day, "TZ": "UTC", **env})
+        return super().raw(who, argv, rc, **{"FLEET_LEARN_NOW": "2026-01-0%sT12:00:00Z" % self.day, "TZ": "UTC", **env})
 
     def typed(self, words, screen="", shown=None, rc=0):
         args = ["decisions", "queue", "input"]
@@ -48,7 +48,7 @@ class SendDuringQuiz(desk.Base):
 
     def test_send_number_approves_nothing_until_the_quiz_is_gone(self):
         before = self.practice()
-        words = "send %d" % self.number
+        words = "send %s" % self.number
         for screen in (self.screen, ""):
             for shown in (self.shown, None):
                 with self.subTest(receipt=bool(screen), send_card=bool(shown)):
@@ -65,15 +65,15 @@ class SendDuringQuiz(desk.Base):
     def test_a_line_of_sends_approves_nothing_at_a_quiz(self):
         """Issue #896: the quiz says what to type after it, also for a form that no line of sends may have."""
         before, n = self.practice(), self.number
-        for words in ("send %d send 9", "send %d, send 9", "send %d and send #09"):
+        for words in ("send %s send 9", "send %s, send 9", "send %s and send #09"):
             for screen in (self.screen, ""):
                 with self.subTest(words=words, receipt=bool(screen)):
                     out = self.typed(words % n, screen, self.shown, rc=4)
                     self.assertNotIn('"route"', out)
-                    self.assertIn("then send %d send 9." % n if screen else "Nothing was recorded.", out)
+                    self.assertIn("then send %s send 9." % n if screen else "Nothing was recorded.", out)
                     self.assertEqual((self.approvals(), self.sent(), self.practice()), ([], [], before))
         self.typed("skip", self.typed("learn"))
-        for words in ("send %d, send %d" % (n, n), "send %d and send %d" % (n, n)):
+        for words in ("send %s, send %s" % (n, n), "send %s and send %s" % (n, n)):
             self.assertIn("Nothing was approved", self.typed(words, shown=self.shown, rc=1))
         self.assertEqual(self.approvals(), [])
 
@@ -81,23 +81,23 @@ class SendDuringQuiz(desk.Base):
         before = self.practice()
         self.sending(False)  # now the draft is one to copy, so sent NUMBER has a route
         number = self.card()[0]
-        for words in ("sent %d" % number, "not sent %d" % number, "sent", "Not sent"):
+        for words in ("sent %s" % number, "not sent %s" % number, "sent", "Not sent"):
             with self.subTest(words=words):
                 self.assertIn("then " + words, self.typed(words, self.screen, rc=4))
                 self.assertNotIn("You said:", self.typed("", rc=None))  # the quiz still waits for its answer
                 self.assertEqual((self.practice(), self.state_of()), (before, "copy"))
         self.assertIn("You said: sent it", self.typed("sent it", self.screen))  # other text is still an answer
         self.desk("decide", "decisions", "lessons", "pause")
-        route = json.loads(self.typed("sent %d" % number))  # the control
+        route = json.loads(self.typed("sent %s" % number))  # the control
         self.assertEqual((route["route"], route["id"]), ("sent", "d1"))
 
     def test_other_spellings_are_no_quiz_answer_and_the_refusal_names_the_plain_one(self):
         before = self.practice()
         self.sending(False)
         n = self.card()[0]
-        spellings = {"sent %d" % n: ("sent %d.", "sent %d!", "sent %d .", "sent #%d", "sent%d", "sent 0%d", "sent #%d."),
-                     "not sent %d" % n: ("not sent %d.", "not-sent %d", "not sent #%d!"),
-                     "send %d" % n: ("send %d.", "send #%d", "send%d", "send 0%d!")}
+        spellings = {"sent %s" % n: ("sent %s.", "sent %s!", "sent %s .", "sent #%s", "sent%s", "sent 0%s", "sent #%s."),
+                     "not sent %s" % n: ("not sent %s.", "not-sent %s", "not sent #%s!"),
+                     "send %s" % n: ("send %s.", "send #%s", "send%s", "send 0%s!")}
         cases = [(form % n, plain) for plain, forms in spellings.items() for form in forms]
         for words, plain in cases + [("sent.", "sent"), ("Not sent!", "Not sent")]:
             with self.subTest(words=words):

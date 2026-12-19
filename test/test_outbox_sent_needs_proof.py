@@ -97,31 +97,31 @@ class SentNeedsProof(LivingBase):
         card = self.shown("d18")
         number = card[0]
         # Control: before any slip, `send N` on a copy card names the copy step and approves nothing.
-        _, rc, before = self.say("send %d" % number, card)
+        _, rc, before = self.say("send %s" % number, card)
         self.assertEqual(rc, 1, before)
         self.assertIn("isn't sent from here", before)
 
         # The slip: `sent N` meant as `send N`. It asks and records nothing.
-        route, rc, out = self.say("sent %d" % number)
+        route, rc, out = self.say("sent %s" % number)
         self.assertEqual((rc, self.row("d18")["state"]), (3, "verified"), out)
-        self.assertIn("sent %d: %s" % (number, ASK), out)
+        self.assertIn("sent %s: %s" % (number, ASK), out)
         self.assertEqual(self.events("d18").count("sent"), 0)
         self.assertIn("sent-ask", self.events("d18"))
         self.assertEqual(json.loads(self.fleet("status", "--json"))["drafts"][0]["state"], "copy")
 
         # `not sent N` withdraws the question; the card and `send N` answer as before.
-        _, rc, out = self.say("not sent %d" % number)
+        _, rc, out = self.say("not sent %s" % number)
         self.assertEqual(rc, 0, out)
         self.assertNotIn("sentAsk", self.row("d18"))
-        self.assertEqual(self.say("send %d" % number, card)[2], before)
+        self.assertEqual(self.say("send %s" % number, card)[2], before)
 
         # A confirm with no open question records nothing.
-        _, rc, out = self.say("confirm sent %d" % number)
+        _, rc, out = self.say("confirm sent %s" % number)
         self.assertEqual((rc, self.row("d18")["state"]), (1, "verified"), out)
 
         # The wrong record the old kit made: asked, then confirmed (the human answered the confirm by mistake too).
-        self.assertEqual(self.say("sent %d" % number)[1], 3)
-        _, rc, out = self.say("confirm sent %d" % number)
+        self.assertEqual(self.say("sent %s" % number)[1], 3)
+        _, rc, out = self.say("confirm sent %s" % number)
         self.assertEqual(rc, 0, out)
         row = self.row("d18")
         self.assertEqual((row["state"], row["sentBy"], row["sentProof"]), ("sent", "decide", "confirmed"))
@@ -133,7 +133,7 @@ class SentNeedsProof(LivingBase):
         self.assertIn("already holds open draft d19", out)
 
         # The undo: `not sent N` runs mark-unsent, logged, back to verified.
-        route, rc, out = self.say("not sent %d" % number)
+        route, rc, out = self.say("not sent %s" % number)
         self.assertEqual(route["run"][:4], ["fleet", "outbox", "mark-unsent", "d18"])
         self.assertEqual(rc, 0, out)
         row = self.row("d18")
@@ -143,7 +143,7 @@ class SentNeedsProof(LivingBase):
         self.assertIn("unsent", self.events("d18"))
         # `send 18` works again: the same card, the same answer as before the slip.
         self.assertEqual(self.shown("d18")[0], number)
-        self.assertEqual(self.say("send %d" % number, self.shown("d18"))[2], before)
+        self.assertEqual(self.say("send %s" % number, self.shown("d18"))[2], before)
         # Re-adding the draft is no longer blocked, though d19, another open ask, waits in the same chat.
         out = self.add("d18", "Can you look at the report today?\n", thread="19:t18@thread.v2")
         self.assertIn("OK d18", out)
@@ -176,12 +176,12 @@ class SentNeedsProof(LivingBase):
         d["st"].update(sentBy="decide", sentAt="2026-12-01T00:00:00Z")
         (self.odir / "ledger.json").write_text(json.dumps(d))
         self.assertEqual(json.loads(self.fleet("status", "--json"))["drafts"], [])
-        route, rc, out = self.say("not sent %d" % number)
+        route, rc, out = self.say("not sent %s" % number)
         self.assertEqual(route["run"][:4], ["fleet", "outbox", "mark-unsent", "st"], route)
         self.assertEqual((rc, self.row("st")["state"]), (0, "verified"), out)
         # `sent N` for a draft already recorded sent is refused, not recorded twice.
         self.fleet("mark-sent", "st", desk="human")
-        self.assertEqual(self.say("sent %d" % number)[1], 1)
+        self.assertEqual(self.say("sent %s" % number)[1], 1)
 
     def test_decide_role_text_names_the_confirm_and_the_undo(self):
         root = Path(__file__).resolve().parent.parent
@@ -198,30 +198,31 @@ class SentNeedsProof(LivingBase):
     def test_approved_draft_asks_holds_the_send_and_records_on_confirm(self):
         self.ready("ap", thread="19:ap@thread.v2")
         card, _ = self.approve("ap")
-        number = card["number"]
-        _, rc, out = self.say("sent %d" % number)
+        number = card.get("label", card["number"])
+        _, rc, out = self.say("sent %s" % number)
         self.assertEqual((rc, self.row("ap")["state"]), (3, "verified"), out)
         # While the question is open OUTBOX's send waits: nothing goes out twice.
         self.assertIn("was asked", self.send("ap", rc=1))
         self.assertEqual(self.dispatched(), [])
-        _, rc, out = self.say("confirm sent %d" % number)
+        _, rc, out = self.say("confirm sent %s" % number)
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.row("ap")["state"], "sent")
         self.send("ap", rc=1)
         self.assertEqual(self.dispatched(), [])
         # Undo: the earlier send N is void. OUTBOX sends nothing, even the old send N is refused, until the human
         # sees a new card and types its send N; then it goes out once.
-        _, rc, out = self.say("not sent %d" % number)
+        _, rc, out = self.say("not sent %s" % number)
         self.assertEqual(rc, 0, out)
         self.assertIn("approval is void", out)
         self.assertNotEqual(json.loads(self.fleet("status", "--json"))["drafts"][0]["state"], "approved")
         self.send("ap", rc=1)
         self.assertEqual(self.dispatched(), [])
-        self.assertNotEqual(self.say("send %d" % number, (number, "ap", card["version"]))[1], 0)
+        self.assertNotEqual(self.say("send %s" % number, (number, "ap", card["version"]))[1], 0)
         self.send("ap", rc=1)
         self.assertEqual(self.dispatched(), [])
         fresh, _ = self.approve("ap")
-        self.assertNotEqual(fresh["number"], number)
+        self.assertEqual(fresh["number"], card["number"])  # #950: the same draft number
+        self.assertNotEqual(fresh.get("label", fresh["number"]), number)  # a new version, so new send words
         self.send("ap")
         self.send("ap", rc=1)
         self.assertEqual([s["id"] for s in self.dispatched()], ["ap"])
@@ -231,14 +232,14 @@ class SentNeedsProof(LivingBase):
         # what the human may have posted by hand; `not sent N` still lets it go.
         self.ready("old", thread="19:oq@thread.v2")
         card, _ = self.approve("old")
-        self.assertEqual(self.say("sent %d" % card["number"])[1], 3)
+        self.assertEqual(self.say("sent %s" % card.get("label", card["number"]))[1], 3)
         ask = self.row("old")["sentAsk"]
         self.edit("old", sentAsk=dict(ask, at="2026-12-01T00:00:00Z"))
         self.assertIn("was asked", self.send("old", rc=1))
         self.assertEqual(self.dispatched(), [])
-        _, rc, out = self.say("confirm sent %d" % card["number"])
+        _, rc, out = self.say("confirm sent %s" % card.get("label", card["number"]))
         self.assertEqual((rc, self.row("old")["state"]), (1, "verified"), out)  # too old to confirm: ask again
-        _, rc, out = self.say("not sent %d" % card["number"])
+        _, rc, out = self.say("not sent %s" % card.get("label", card["number"]))
         self.assertEqual(rc, 0, out)
         self.send("old")
         self.assertEqual([s["id"] for s in self.dispatched()], ["old"])
@@ -252,13 +253,13 @@ class SentNeedsProof(LivingBase):
         cfg["adapter"]["close"] = [sys.executable, str(self.root / "close.py"), "{id}"]
         self.config.write_text(json.dumps(cfg))
         card, _ = self.approve("ws")
-        self.assertEqual(self.say("sent %d" % card["number"])[1], 3)
-        self.assertEqual(self.say("confirm sent %d" % card["number"])[1], 0)
+        self.assertEqual(self.say("sent %s" % card.get("label", card["number"]))[1], 3)
+        self.assertEqual(self.say("confirm sent %s" % card.get("label", card["number"]))[1], 0)
         self.assertEqual(self.row("ws")["state"], "sent")
         rows = json.loads((self.root / "list.json").read_text())
         rows[0]["state"] = "sent"
         (self.root / "list.json").write_text(json.dumps(rows))
-        _, rc, out = self.say("not sent %d" % card["number"])
+        _, rc, out = self.say("not sent %s" % card.get("label", card["number"]))
         self.assertEqual(rc, 0, out)
         self.assertIn("whosaid", out)  # it says the whosaid copy stays closed
         self.assertIn("a person said it wasn't", self.fleet("sync"))
@@ -268,9 +269,9 @@ class SentNeedsProof(LivingBase):
         self.assertEqual(self.dispatched(), [])
         self.assertIn("type sent", self.fleet("copy", "ws"))
         # pasted by hand: sent N asks, confirm records it; closing a row whosaid already lists sent is no failure
-        n = self.card("ws")[1]
-        self.assertEqual(self.say("sent %d" % n)[1], 3)
-        _, rc, out = self.say("confirm sent %d" % n)
+        n = (self.card("ws"), self.label)[1]
+        self.assertEqual(self.say("sent %s" % n)[1], 3)
+        _, rc, out = self.say("confirm sent %s" % n)
         self.assertEqual(rc, 0, out)
         self.assertNotIn("WARN", out)
         self.assertEqual(self.row("ws")["state"], "sent")
@@ -290,9 +291,9 @@ class SentNeedsProof(LivingBase):
         cfg["adapter"]["close"] = [sys.executable, str(self.root / "close.py"), "{id}"]
         self.config.write_text(json.dumps(cfg))
         card, _ = self.approve("wo")
-        self.assertEqual(self.say("sent %d" % card["number"])[1], 3)
-        self.assertEqual(self.say("confirm sent %d" % card["number"])[1], 0)
-        _, rc, out = self.say("not sent %d" % card["number"])
+        self.assertEqual(self.say("sent %s" % card.get("label", card["number"]))[1], 3)
+        self.assertEqual(self.say("confirm sent %s" % card.get("label", card["number"]))[1], 0)
+        _, rc, out = self.say("not sent %s" % card.get("label", card["number"]))
         self.assertEqual(rc, 0, out)
         self.assertNotIn("WARN", out)
         self.assertFalse(self.row("wo").get("whosaidClosed"))
@@ -306,9 +307,9 @@ class SentNeedsProof(LivingBase):
     def test_send_number_after_the_question_withdraws_it_and_sends_once(self):
         self.ready("sw", thread="19:sw@thread.v2")
         number, mid, version = self.shown("sw")
-        self.assertEqual(self.say("sent %d" % number)[1], 3)  # a waiting card: send N never typed
+        self.assertEqual(self.say("sent %s" % number)[1], 3)  # a waiting card: send N never typed
         self.assertTrue(self.row("sw").get("sentAsk"))
-        _, rc, out = self.say("send %d" % number, (number, mid, version))
+        _, rc, out = self.say("send %s" % number, (number, mid, version))
         self.assertEqual(rc, 0, out)
         self.assertNotIn("sentAsk", self.row("sw"))
         self.send("sw")
@@ -318,9 +319,9 @@ class SentNeedsProof(LivingBase):
         self.ready("cm", "Report is done.\n", thread="19:cm@thread.v2")
         card, _ = self.approve("cm")
         self.with_posted()  # no post yet: the kit asks
-        self.assertEqual(self.say("sent %d" % card["number"])[1], 3)
+        self.assertEqual(self.say("sent %s" % card.get("label", card["number"]))[1], 3)
         self.with_posted("1765400000077")
-        _, rc, out = self.say("sent %d" % card["number"])
+        _, rc, out = self.say("sent %s" % card.get("label", card["number"]))
         self.assertEqual(rc, 0, out)
         row = self.row("cm")
         self.assertEqual((row["state"], row["sentBy"], row["sentProof"], row["messageId"]),
@@ -371,7 +372,7 @@ class SentNeedsProof(LivingBase):
         out = self.fleet("preview", "un", "--card", desk="decide")
         self.assertIn("delivery unclear", out)
         number = json.loads(self.fleet("status", "--json"))["drafts"][0]["number"]
-        route, rc, out = self.say("sent %d" % number)
+        route, rc, out = self.say("sent %s" % number)
         self.assertIsNotNone(route, out)
         self.assertEqual(route["run"][2], "answer", route)
         self.assertEqual((rc, self.row("un")["state"]), (0, "sent"), out)

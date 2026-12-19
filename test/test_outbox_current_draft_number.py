@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""A draft's number moves when its text changes: an old number never approves anything, every refusal names the current
-number, and the kit builds OUTBOX's line to DECIDE, so it can't quote an old one (#891).
+"""A draft keeps its number when its text changes (#950), but the old card's version never approves the new text; a
+number that names no current card approves nothing, every refusal names the current number, and the kit builds OUTBOX's
+line to DECIDE, so it can't quote a wrong one (#891).
 
 Everything runs through bin/fleet with scratch state and a fake chat adapter.
 usage: test_outbox_current_draft_number.py [unittest args]
@@ -21,15 +22,19 @@ from fleet_outbox_numbers import find  # noqa: E402
 
 class CurrentNumber(LivingBase):
     def moved(self):
-        """Draft d, shown as number 1, then with a new text shown as the next number."""
+        """Draft d, shown as a card, then with a new text shown as a new version under the same number (#950), so its
+        label moved from 1 to 1b. Returns (the first card with its label as "number", the current label): the old
+        label is what the refusals are about (Q1331)."""
         self.lane("DECIDE", role="decide")
         self.ready("d")
         first = self.preview("d")
         self.add("d", "A newer text.\n")
         self.fleet("verify", "d")
         _, number = self.card("d")
-        self.assertNotEqual(number, first["number"])
-        return first, number
+        self.assertEqual(number, first["number"])
+        self.assertNotEqual(self.row("d")["sendPreview"]["version"], first["version"])
+        self.assertEqual((first["label"], self.label), (str(number), "%db" % number))
+        return dict(first, number=first["label"]), self.label
 
     def outbox_says(self, text, call="t_peer_send({'to': 'DECIDE', 'text': sys.argv[1]})", name="OUTBOX", role="outbox"):
         code = ("import sys; sys.path.insert(0, %r); import fleet_mesh as m; "
@@ -41,13 +46,13 @@ class CurrentNumber(LivingBase):
 
     # ---- guards: these already held on v1.0.32
 
-    def test_an_old_number_approves_nothing(self):
+    def test_an_old_card_or_number_approves_nothing(self):
         first, number = self.moved()
-        out = self.fleet("approve", "d", "--version", first["version"], "--words", "send %d" % first["number"],
+        out = self.fleet("approve", "d", "--version", first["version"], "--words", "send %s" % number,
                          desk="decide", rc=4)
         self.fleet("approve", "d", "--version", self.row("d")["sendPreview"]["version"],
-                   "--words", "send %d" % first["number"], desk="decide", rc=1)
-        self.typed("send %d" % first["number"], rc=1)
+                   "--words", "send %s" % first["number"], desk="decide", rc=1)
+        self.typed("send %s" % first["number"], rc=1)
         self.assertFalse((self.odir / "approvals.jsonl").exists(), out)
         self.assertEqual(self.sent(), [])
 
@@ -55,36 +60,36 @@ class CurrentNumber(LivingBase):
 
     def test_the_refusal_names_the_current_number(self):
         first, number = self.moved()
-        out = self.fleet("approve", "d", "--version", first["version"], "--words", "send %d" % first["number"],
+        out = self.fleet("approve", "d", "--version", first["version"], "--words", "send %s" % number,
                          desk="decide", rc=4)
-        self.assertIn("the current number is %d" % number, out)
+        self.assertIn("the current number is %s" % number, out)
         out = self.fleet("approve", "d", "--version", self.row("d")["sendPreview"]["version"],
-                         "--words", "send %d" % first["number"], desk="decide", rc=1)
-        self.assertIn("the current number is %d" % number, out)
+                         "--words", "send %s" % first["number"], desk="decide", rc=1)
+        self.assertIn("the current number is %s" % number, out)
 
     def test_outbox_cannot_tell_decide_an_old_number(self):
         first, number = self.moved()
-        old = "Draft %d is verified; the human can type send %d." % (first["number"], first["number"])
+        old = "Draft %s is verified; the human can type send %s." % (first["number"], first["number"])
         out = self.outbox_says(old)
         self.assertNotIn(old, "\n".join(self.inbox("DECIDE")), "DECIDE was told an old number")
-        self.assertIn("the current number of d is %d" % number, out)
+        self.assertIn("the current number of d is %s" % number, out)
 
     def test_every_way_outbox_writes_to_decide_is_checked(self):
         first, number = self.moved()
-        old = "The human can type send %d for d." % first["number"]
+        old = "The human can type send %s for d." % first["number"]
         out = self.outbox_says(old, "t_decision_open({'question': sys.argv[1], 'kind': 'decision'})")
-        self.assertIn("the current number of d is %d" % number, out)
+        self.assertIn("the current number of d is %s" % number, out)
         p = subprocess.run([FLEET, "send", "DECIDE", old], env=dict(self.env, FLEET_NAME="OUTBOX", FLEET_ROLE="outbox"),
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=60)
         self.assertEqual(p.returncode, 1, p.stdout)
-        self.assertIn("the current number of d is %d" % number, p.stdout)
+        self.assertIn("the current number of d is %s" % number, p.stdout)
         self.assertNotIn(old, "\n".join(self.inbox("DECIDE")))
 
     def test_a_current_number_and_another_lane_pass(self):
         first, number = self.moved()
-        good = "Draft d is ready: send %d." % number
+        good = "Draft d is ready: send %s." % number
         self.assertNotIn("not sent", self.outbox_says(good))
-        old = "As a worker I mention draft %d." % first["number"]
+        old = "As a worker I mention draft %s." % first["number"]
         self.assertNotIn("not sent:", self.outbox_says(old, name="W-NUM", role="worker"))
         self.assertTrue(any(good in x for x in self.inbox("DECIDE")))
         self.assertTrue(any(old in x for x in self.inbox("DECIDE")))
@@ -92,8 +97,9 @@ class CurrentNumber(LivingBase):
     def test_a_number_of_another_draft_is_not_this_ones(self):
         first, number = self.moved()
         self.ready("e", thread="t-2")
-        _, other = self.card("e")
-        self.assertIn("the current number of d is %d" % number, self.outbox_says("d is ready: send %d" % other))
+        self.card("e")
+        other = self.label
+        self.assertIn("the current number of d is %s" % number, self.outbox_says("d is ready: send %s" % other))
 
     def test_the_kit_writes_the_line_with_the_number_of_that_moment(self):
         self.moved()
@@ -101,19 +107,20 @@ class CurrentNumber(LivingBase):
         self.fleet("verify", "d")
         out = self.fleet("tell", "d", desk="outbox")  # the text moved and no card shows it: no number to quote
         self.assertIn("It has no current card", out)
-        _, number = self.card("d")
+        self.card("d")
+        number = self.label
         out = self.fleet("tell", "d", "--note", "It answers the question from Monday.", desk="outbox")
-        line = "[outbox ready] d is verified. Its card is number %d: the human types send %d" % (number, number)
+        line = "[outbox ready] d is verified. Its card is number %s: the human types send %s" % (number, number)
         self.assertIn(line, out)
         self.fleet("tell", "d", "--note", "It answers the question from Monday.", desk="outbox")  # the same line, once
         self.assertEqual(sum(line in x for x in self.inbox("DECIDE")), 1)
-        out = self.fleet("tell", "d", "--note", "Was send %d." % (number - 1), desk="outbox", rc=1)
+        out = self.fleet("tell", "d", "--note", "Was send %s." % (int(number.rstrip("bcdefghijklmnopqrstuvwxyz")) + 1), desk="outbox", rc=1)
         self.assertIn("leave the number out", out)
 
     def test_a_refresh_a_revision_and_a_claim_are_checked(self):
         first, number = self.moved()
-        want = "the current number of d is %d" % number
-        old = "The human can type send %d for d." % first["number"]
+        want = "the current number of d is %s" % number
+        old = "The human can type send %s for d." % first["number"]
         self.outbox_says("Does d go out today?", "t_decision_open({'question': sys.argv[1], 'kind': 'decision'})")
         did = self.questions()[0]["id"]
         for call in ("t_decision_refresh({'id': '%s', 'note': sys.argv[1]})" % did,
@@ -152,8 +159,9 @@ class CurrentNumber(LivingBase):
                 mid = "n%d" % n
                 self.ready(mid, thread=mid, chat=mid) if name != "an attachment" else (
                     self.add(mid, "See the page.\n", "--attach", str(page), thread=mid, chat=mid), self.fleet("verify", mid))
-                _, number = self.card(mid)
-                text = "%s is ready: send %d" % (mid, number)
+                self.card(mid)
+                number = self.label
+                text = "%s is ready: send %s" % (mid, number)
                 self.assertNotIn("not sent:", self.outbox_says(text))  # control
                 act(mid)
                 self.assertIn("%s has no current number" % mid, self.outbox_says(text))
@@ -161,10 +169,11 @@ class CurrentNumber(LivingBase):
     def test_two_numbers_the_wrong_way_round(self):
         _, d = self.moved()
         self.ready("e", thread="t-2")
-        _, e = self.card("e")
-        self.assertIn("is not current", self.outbox_says("d is send %d and e is send %d" % (e, d)))
-        self.assertNotIn("not sent:", self.outbox_says("d is send %d and e is send %d" % (d, e)))
-        self.assertNotIn("not sent:", self.outbox_says("drafts d and e wait: send %d and send %d" % (d, e)))
+        self.card("e")
+        e = self.label
+        self.assertIn("is not current", self.outbox_says("d is send %s and e is send %s" % (e, d)))
+        self.assertNotIn("not sent:", self.outbox_says("d is send %s and e is send %s" % (d, e)))
+        self.assertNotIn("not sent:", self.outbox_says("drafts d and e wait: send %s and send %s" % (d, e)))
 
     def test_what_counts_as_a_draft_number(self):
         for text, want in (("send 12", ["12"]), ("drafts 3, 4 and 5 wait", ["3", "4", "5"]), ("card number #7", ["7"]),

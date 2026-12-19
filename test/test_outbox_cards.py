@@ -21,7 +21,7 @@ from outbox_living_base import LivingBase  # noqa: E402
 import test_outbox_recheck_before_card as rb  # noqa: E402
 import subprocess  # noqa: E402
 
-CARD = re.compile(r"^Send card: (\d+) (\S+) ([0-9a-f]+)$", re.M)
+CARD = re.compile(r"^Send card: ([1-9][0-9]*(?:[b-z][0-9]*)?) (\S+) ([0-9a-f]+)$", re.M)  # a label: 3, 3b (#950)
 
 
 class Cards(LivingBase):
@@ -34,13 +34,13 @@ class Cards(LivingBase):
         self.fleet("drop", "cards-gone", "--reason", "test")
 
     def shown(self, out):
-        return {m[2]: (int(m[1]), m[3]) for m in CARD.finditer(out)}
+        return {m[2]: (m[1], m[3]) for m in CARD.finditer(out)}
 
     def receipts(self, out):
         """The kit's own last line, the receipts DECIDE keeps."""
         last = out.rstrip("\n").splitlines()[-1]
         self.assertTrue(last.startswith("Send cards: "), out)
-        return {mid: (int(n), v) for n, mid, v in (x.split() for x in last[len("Send cards: "):].split("; "))}
+        return {mid: (n, v) for n, mid, v in (x.split() for x in last[len("Send cards: "):].split("; "))}
 
     def as_mode(self, mode, *args, rc=None, **env):
         argv = [sys.executable, str(HERE / "fleet_as.py"), mode, "--", str(HERE.parent / "bin" / "fleet"), "outbox", *args]
@@ -67,7 +67,7 @@ class Cards(LivingBase):
         self.assertNotEqual(cards["cards-a"][0], cards["cards-b"][0], "each card has its own number")
         for mid, (number, version) in cards.items():
             shown = self.row(mid)["sendPreview"]
-            self.assertEqual((shown["number"], shown["version"]), (number, version), "the printed number is recorded")
+            self.assertEqual((str(shown["number"]) + shown.get("letter", ""), shown["version"]), (number, version), "the printed number is recorded")
             self.assertEqual(shown.get("card"), "send")
         self.assertEqual(self.states(), before, "no draft changed state")
         self.assertEqual(self.sent(), [], "nothing was sent")
@@ -94,17 +94,21 @@ class Cards(LivingBase):
 
     def test_send_n_from_a_printed_card_approves_that_version(self):
         number, version = self.shown(self.fleet("cards", desk="decide"))["cards-b"]
-        self.fleet("approve", "cards-b", "--version", version, "--words", "send %d" % number, desk="decide")
+        self.fleet("approve", "cards-b", "--version", version, "--words", "send %s" % number, desk="decide")
         self.assertEqual(self.sent(), [], "approving sends nothing by itself")
 
-    def test_changed_text_gets_a_new_number_so_the_old_one_never_approves_it(self):
+    def test_changed_text_keeps_its_number_but_the_old_card_never_approves_it(self):
         number, version = self.shown(self.fleet("cards", desk="decide"))["cards-a"]
         self.add("cards-a", "Alpha rewritten.\n", thread="t-a", chat="Pat")
         self.fleet("verify", "cards-a")
-        self.fleet("approve", "cards-a", "--version", version, "--words", "send %d" % number, desk="decide", rc=4)
+        self.fleet("approve", "cards-a", "--version", version, "--words", "send %s" % number, desk="decide", rc=4)
         again = self.shown(self.fleet("cards", desk="decide"))["cards-a"]
-        self.assertNotEqual(again[0], number)
+        self.assertEqual(again[0], number + "b")  # #950: the number stays with its draft, the new version adds a letter
         self.assertNotEqual(again[1], version)
+        self.fleet("approve", "cards-a", "--version", version, "--words", "send %s" % number, desk="decide", rc=4)
+        self.fleet("approve", "cards-a", "--version", again[1], "--words", "send %s" % number, desk="decide", rc=1)
+        self.assertFalse((self.odir / "approvals.jsonl").exists(), "the old card's words approved the new text")
+        self.fleet("approve", "cards-a", "--version", again[1], "--words", "send %s" % again[0], desk="decide")
 
     def test_json_lists_one_object_per_card(self):
         found = json.loads(self.fleet("cards", "--json", desk="decide"))
@@ -134,20 +138,20 @@ class Cards(LivingBase):
         self.assertEqual(sorted(got), ["cards-a", "cards-b", "cards-evil"])
         for mid, pair in got.items():
             shown = self.row(mid)["sendPreview"]
-            self.assertEqual(pair, (shown["number"], shown["version"]))
-        self.assertNotEqual(got["cards-a"][0], 999)
+            self.assertEqual(pair, (str(shown["number"]) + shown.get("letter", ""), shown["version"]))
+        self.assertNotEqual(got["cards-a"][0], "999")
 
     def test_send_n_through_decides_input_route_approves_the_card_the_human_shell_showed(self):
         number, version = self.receipts(self.fleet("cards", desk="human"))["cards-a"]
         # control: DECIDE holds no receipt for that card, so a bare send N is refused by the route
-        bare = self.argv(desk="decide")[:-1] + ["decisions", "queue", "input", "--", "send %d" % number]
+        bare = self.argv(desk="decide")[:-1] + ["decisions", "queue", "input", "--", "send %s" % number]
         p = subprocess.run(bare, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
                            timeout=90)
         self.assertNotEqual(p.returncode, 0, p.stdout)
         # DECIDE's own cards run shows the same number and version for the unchanged draft
         self.assertEqual(self.receipts(self.fleet("cards", desk="decide"))["cards-a"], (number, version))
         argv = self.argv(desk="decide")[:-1] + ["decisions", "queue", "input", "--send-card", str(number), "cards-a",
-                                                 version, "--", "send %d" % number]
+                                                 version, "--", "send %s" % number]
         p = subprocess.run(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
                            timeout=90)
         self.assertEqual(p.returncode, 0, p.stdout)
@@ -156,7 +160,7 @@ class Cards(LivingBase):
         self.fleet("approve", route["id"], "--version", route["version"], "--words", route["words"], desk="decide")
         self.assertEqual(json.loads(self.fleet("status", "--json"))["drafts"][0]["state"], "approved")
         # control: a number no card showed for that draft is refused by the route
-        argv[argv.index("--") + 1] = "send %d" % (number + 50)
+        argv[argv.index("--") + 1] = "send %d" % (int(number) + 50)
         p = subprocess.run(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
                            timeout=90)
         self.assertNotEqual(p.returncode, 0, p.stdout)

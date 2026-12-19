@@ -1,6 +1,8 @@
-"""Draft numbers in what OUTBOX writes (#891). A draft gets another number whenever what its card shows changes, so a
-number somebody remembered can be an old one. The kit builds the line that says a draft is ready (`fleet outbox tell`),
-and a message or call from OUTBOX that names a number which isn't current is refused with the current one.
+"""Draft numbers in what OUTBOX writes (#891). A draft keeps its number across new versions (#950) and each new version
+adds a letter (3, 3b, 3c), so `send 3` names one version only. A number has no current card while what the card shows
+changed and it isn't shown again, and a number can name another draft or none.
+The kit builds the line that says a draft is ready (`fleet outbox tell`), and a message or call from OUTBOX that names a
+number which isn't current is refused with the current one.
 
 It reads ledger.json and approvals.jsonl only and takes no lock: every write replaces the first whole, and adds lines to
 the second or replaces it whole."""
@@ -13,7 +15,7 @@ import time
 
 import fleet_decide_send as desk
 
-_N = r"#?[1-9][0-9]{0,8}\b"
+_N = r"#?[1-9][0-9]{0,8}(?:[b-z](?:[1-9][0-9]*)?)?\b"  # a card label too (#950): 3b
 # a number right after one of these words is a draft's number, unless it counts something ("sent 3 replies")
 NAMED = re.compile(r"(?<![\w.-])(?:drafts?|cards?|(?:re)?send|sent|numbers?|types?|typed|approved?)[\s:=#-]+"
                    r"(?:(?:draft|card|number|no\.?|is|now|send|sent)[\s:=#-]+)*"
@@ -65,6 +67,15 @@ def current(m, last=None):
     return number
 
 
+def current_label(m, last=None):
+    """The label (3, 3b) of the current card, or None: what the human types after send or sent."""
+    return desk.label(m.get("sendPreview") or {}) if current(m, last) else None
+
+
+#: send 3b or sent 3b: the words that name one version of a card (#950)
+TYPED = re.compile(r"(?<![\w.-])(?:re)?sen[dt][\s:=#-]+#?([1-9][0-9]{0,8}(?:[b-z](?:[1-9][0-9]*)?)?)(?![\w-])", re.I)
+
+
 def approvals(state_dir):
     """(draft id, card version) -> its newest approval row. A damaged line is skipped: sends refuse on it themselves."""
     out = {}
@@ -87,8 +98,8 @@ def last_of(mid, m, rows):
 
 def say(mid, m, rows=None):
     """The sentence every refusal of an old number ends in."""
-    number = current(m, last_of(mid, m, rows or {}))
-    return ("the current number is %d" % number if number else
+    number = current_label(m, last_of(mid, m, rows or {}))
+    return ("the current number is %s" % number if number else
             "it has no current number until DECIDE shows its card (fleet outbox preview %s --card)" % mid)
 
 
@@ -113,7 +124,7 @@ def find(text, ids=()):
     text = re.sub(r"[\[\]()]", " ", re.sub(r"[`*_~\"'\u201c\u201d\u2018\u2019]", "", text))
     out = [int(n) for n in READY_REF.findall(text)]
     for found in NAMED.findall(text):
-        out += [int(n) for n in re.findall(r"[0-9]+", found)]
+        out += [int(n) for n in re.findall(r"(?<![0-9a-z])[1-9][0-9]*", found, re.I)]
     return out
 
 
@@ -152,12 +163,18 @@ def wrong(text, state_dir):
     holders = {n: mid for mid, n in numbers.items() if n}
     old = {n for n in asked if n not in holders or (named and holders[n] not in named)}
     old |= {n for mid, n in pairs(text, named, asked) if holders.get(n) != mid}
-    if not old:
+    labels = {mid: current_label(m, last_of(mid, m, rows)) for mid, m in drafts.items()}
+    # issue #950: send 3 written when the card shown now is 3b names an old version of that draft
+    worn = sorted({typed.lower() for typed in TYPED.findall(re.sub(r"[`*_~]", "", text))
+                   if int(re.match(r"[0-9]+", typed)[0]) in holders and int(re.match(r"[0-9]+", typed)[0]) not in old
+                   and labels.get(holders[int(re.match(r"[0-9]+", typed)[0])]) != typed.lower()})
+    if not old and not worn:
         return None
     about = sorted(named) or sorted(mid for mid, m in drafts.items() if m.get("state") in desk.READY)
-    now = ["the current number of %s is %d" % (mid, numbers[mid]) if numbers[mid] else
+    now = ["the current number of %s is %s" % (mid, labels[mid]) if labels[mid] else
            "%s has no current number until DECIDE shows its card" % mid for mid in about[:10]]
-    return "draft number %s is not current%s" % (", ".join(map(str, sorted(old))), ": " + "; ".join(now) if now else "")
+    return "draft number %s is not current%s" % (", ".join([str(n) for n in sorted(old)] + worn),
+                                                  ": " + "; ".join(now) if now else "")
 
 
 def check(sender, roster, state_dir, *texts):
@@ -173,10 +190,10 @@ def is_outbox(name, roster):
 
 
 def line(mid, m, note="", rows=None):
-    number = current(m, last_of(mid, m, rows or {}))
+    number = current_label(m, last_of(mid, m, rows or {}))
     copies = (m.get("sendPreview") or {}).get("way") != "send"
     return "[outbox ready] %s is %s. %s%s" % (
         mid, m["state"], "It has no current card: fleet outbox preview %s --card shows it and gives its number." % mid
-        if not number else "Its card is number %d: the human copies it, sends it and types sent %d." % (number, number)
-        if copies else "Its card is number %d: the human types send %d for exactly that text." % (number, number),
+        if not number else "Its card is number %s: the human copies it, sends it and types sent %s." % (number, number)
+        if copies else "Its card is number %s: the human types send %s for exactly that text." % (number, number),
         " " + note if note else "")
