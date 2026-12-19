@@ -123,7 +123,7 @@ def main(argv):
     fill = {"{issue}": key, "{comment_id}": cid}
     rb_rc, said = run([jira.PLACEHOLDER.sub(lambda m: fill[m[0]], x) for x in block["sender"]["readback"]],
                       timeout("FLEET_JIRA_READBACK_TIMEOUT", READBACK_TIMEOUT))
-    verdict = "failed" if rb_rc != 0 else "match" if jira.same_text(text, said, mentions or None) else "differs"
+    verdict = "failed" if rb_rc != 0 else jira.compared(text, said, mentions or None)
     try:
         jira.write(folder, VERDICT, verdict)
     except OSError:
@@ -132,7 +132,7 @@ def main(argv):
     return 0
 
 
-verdict_of = jira.verdict_of  # match, differs or failed for a receipt's snapshot; failed when nothing was written
+verdict_of = jira.verdict_of  # match or a READBACK code for a receipt's snapshot; failed when nothing was written
 
 
 if __name__ == "__main__":

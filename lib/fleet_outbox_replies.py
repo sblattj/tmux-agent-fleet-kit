@@ -14,9 +14,11 @@ What such a command prints ({thread} and {since} are filled in): one JSON object
   {"chat": "<the thread id>", "as_of": "<UTC time up to which it is complete>", "messages": [{"id", "at", "own", ...}]}
 with the chat's newest messages since {since}, at least the newest 50 when there are more. A message may name its
 "author" (a display name, as whosaid's "author" does): the card's chat line names the newest message's author (#949),
-and the name is never kept. Every other field of a message
-counts as its content: when one changes, the message was edited. "format": "whosaid" reads `whosaid teams live --json`
-and takes as_of from `status`, `whosaid teams cache-status --json` (its written_at; whosaid has no `teams status`, #904).
+and the name is never kept. For a Jira issue a message may also name its "text", whole (a string, or the comment's ADF
+doc): `sent N` (#979) and the read-back of a comment the desk posted through the MCP (#980) compare it with the draft.
+Every other field of a message counts as its content: when one changes, the message was edited. "format": "whosaid"
+reads `whosaid teams live --json` and takes as_of from `status`, `whosaid teams cache-status --json` (its written_at;
+whosaid has no `teams status`, #904).
 `fleet doctor` runs each configured status command once (probe) and names one that fails. Off macOS whosaid's default
 cache (the Teams desktop app's) isn't there, so the suggested line starts both argv lists with
 `env WHOSAID_TEAMS_CACHE=<Chrome profile>/Default/IndexedDB`, the profile whose IndexedDB holds Teams web's store (#905).
@@ -266,6 +268,71 @@ def from_messages(chat, since):
         raise Unread("the Messages database can't be read")
     return as_of, [(r[0], ob.iso(r[1] / 10 ** 9 + messages.EPOCH_2001), bool(r[2]), digest(r[0], *r[2:]))
                       for r in rows], len(rows)
+
+
+def issue_rows(cfg, key, since, mid):
+    """The issue's comments through the box's replies.jira command, as it printed them (#979, #980)."""
+    spec = cfg["replies"].get("jira")
+    if not spec:
+        raise Unread("outbox.json has no replies.jira command, and jira.sender %s gives the kit no way to read an issue"
+                     % jira.sender_of(cfg["jira"]))
+    if spec["format"] != "fleet":
+        raise Unread("replies.jira prints another format than fleet, which names no comment text")
+    got = run(spec["command"], mid, {"thread": key, "since": ob.iso(since)})
+    rows = got.get("messages") if isinstance(got, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
+        raise Unread("the read named no list of messages")
+    if got.get("chat") != key:
+        raise Unread("the read was of another chat")
+    seen = when(got.get("as_of"))
+    if seen is None or not -60 <= ob.now() - seen <= spec["max_age"]:
+        raise Unread("the read doesn't say that it is complete up to now")
+    return rows
+
+
+def own_comments(cfg, key, since, mid):
+    """[(id, text or ADF doc)] of the human's own comments on the issue since then, for sent N (#979): from the
+    replies.jira command, else with jira.sender rest from Jira itself (two GETs). Unread when not all of them can be
+    known, so one match is the only one."""
+    since, out = int(since), []
+    if "jira" in cfg["replies"] or jira.sender_of(cfg["jira"]) != "rest":
+        for x in issue_rows(cfg, key, since, mid):
+            at = when(x.get("at"))
+            if not isinstance(x.get("id"), str) or at is None or type(x.get("own")) is not bool:
+                raise Unread("the read named a message without an id, a time with its zone, or an owner")
+            if x["own"] and at >= since:
+                if not isinstance(x.get("text"), (str, dict)):
+                    raise Unread("the replies.jira command names no text of a comment")
+                out.append((x["id"], x["text"]))
+        return out
+    block = cfg["jira"]
+    if jira.settings_error(block):
+        raise Unread("the jira block of outbox.json can't be used: %s" % jira.settings_error(block))
+    limits = {"connect": 4, "answer": 6}  # sent N answers while the human waits
+    try:
+        api, authorization = jira.api_of(block["api"]), jira.header(block["auth"], jira.token_of(block["auth"]))
+        field, me = jira.whoami(api, authorization, **limits)
+        rows, total = jira.comments(api, key, authorization, KEEP, 3 if jira.cloud(block) else 2, **limits)
+    except jira.NotSent as e:
+        raise Unread(jira.REASONS[e.args[0]].split(";")[0].split(", so ")[0])
+    times = [when(x.get("created")) for x in rows]
+    if None in times:
+        raise Unread("Jira named a comment without its time")
+    if len(rows) < total and (times != sorted(times, reverse=True) or not times or times[-1] >= since):
+        raise Unread("Jira named only some of the issue's comments")
+    for x, at in zip(rows, times):
+        author = x.get("author") if isinstance(x.get("author"), dict) else {}
+        if at >= since and author.get(field) == me and jira.COMMENT_ID.fullmatch(str(x.get("id"))):
+            out.append((str(x["id"]), x.get("body")))
+    return out
+
+
+def comment_text(cfg, key, cid, mid):
+    """The text of one comment as the box's replies.jira command gives it, for the read-back of an MCP post (#980)."""
+    said = [x.get("text") for x in issue_rows(cfg, key, int(ob.now() - SPAN), mid) if str(x.get("id")) == cid]
+    if len(said) != 1 or not isinstance(said[0], (str, dict)):
+        raise Unread("the read names no such comment with its text")
+    return said[0]
 
 
 def from_jira(cfg, key):

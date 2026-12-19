@@ -268,11 +268,16 @@ def local(m):
     return not (m.get("orphan") or m.get("whosaidCollision") or m.get("source") in ("adapter", "compose"))
 
 
+def thread_of(m):
+    """The exact place a draft goes to. Issue #978: a Jira draft with no thread goes to the issue its To names."""
+    return jira.issue_of(m) if m.get("app") == "jira" else m.get("threadId")
+
+
 def merge_key(m):
     """What two drafts must share to become one: the app and the exact thread, never a name. None never merges."""
-    if (m.get("state") in ob.OPEN and local(m) and m.get("app") and m.get("threadId")
+    if (m.get("state") in ob.OPEN and local(m) and m.get("app") and thread_of(m)
             and os.path.isfile(ob.body_path(m["id"]))):
-        return m["app"], m["threadId"]
+        return m["app"], thread_of(m)
     return None
 
 
@@ -290,8 +295,8 @@ def same_chat(o, app, thread, chat):
     thread id is missing. An app nobody named rules nothing out."""
     if app and app_of(o) and app_of(o) != app:
         return False
-    if thread and o.get("threadId"):
-        return o["threadId"] == thread
+    if thread and thread_of(o):
+        return thread_of(o) == thread
     return o.get("chat") == chat
 
 
@@ -413,8 +418,9 @@ def add_part(d, a, cur, text, sha, metadata):
         raise ob.Fail("%s is already part of %s; it can't be joined or kept separate" % (a.id, host["id"]))
     if text is None and sha:
         raise ob.Fail("%s is part of %s; a new text needs --text-file, not only --sha" % (a.id, host["id"]))
-    place = [metadata.get(k, cur.get(k)) for k in ("app", "threadId")]
-    if place != [host.get("app"), host.get("threadId")]:
+    app, thread = (metadata.get(k, cur.get(k)) for k in ("app", "threadId"))
+    place = [app, thread_of({"app": app, "threadId": thread, "chat": a.chat or cur.get("chat")})]
+    if place != [host.get("app"), thread_of(host)]:
         # The owner says the destination is wrong. A merged draft can't move, but what was approved must not go out.
         void(host)
         ob.save_ledger(d)
@@ -477,8 +483,8 @@ def say_merged(mid, host):
 def kept_apart(d, m):
     """Say which other unsent drafts for the same thread stay separate, and why."""
     for o in d.values():
-        if (o["id"] == m["id"] or o["state"] not in ob.OPEN + (ob.UNCLEAR,) or not m.get("threadId")
-                or (o.get("threadId"), o.get("app") or "teams") != (m["threadId"], m.get("app"))):
+        if (o["id"] == m["id"] or o["state"] not in ob.OPEN + (ob.UNCLEAR,) or not thread_of(m)
+                or (thread_of(o), o.get("app") or "teams") != (thread_of(m), m.get("app"))):
             continue
         why = ("its delivery is unclear" if o["state"] == ob.UNCLEAR else
                "the chat app owns it" if not local(o) else
@@ -504,7 +510,7 @@ def cmd_merge(a):
             if not m.get("merge"):
                 raise ob.Fail("%s has no texts to combine" % a.id)
             parts = [dict(p, text=read_part(p)) for p in m["merge"]["parts"]]
-        out = {"id": a.id, "app": m.get("app"), "chat": m.get("chat"), "threadId": m.get("threadId"),
+        out = {"id": a.id, "app": m.get("app"), "chat": m.get("chat"), "threadId": thread_of(m),
                "token": m["merge"]["token"], "parts": parts, "attachments": all_attachments(m), "sentOutside": m.get("sentOutside") or {}}
         if a.json:
             print(json.dumps(out, indent=1))
@@ -690,7 +696,7 @@ def bound_chat(cfg, app, m):
                 "tab": m.get("stagedTab") if m.get("stagedSurface") == "tab" else None}
     if app == "jira":  # the issue on the configured host: another host needs a new card (issue #709)
         return {"chatId": jira.target((cfg["jira"] or {}).get("api") if isinstance(cfg["jira"], dict) else None,
-                                      m.get("threadId"))}
+                                      thread_of(m))}
     if sys.platform != "darwin":
         return {}
     return {"chatId": messages.chat_of(m.get("threadId"))}
@@ -881,7 +887,7 @@ def way(cfg, app, m=None):
         by = {"rest": "the kit posts it", "mcp": "OUTBOX posts it through the Atlassian MCP, add only, and reads it back,",
               "command": "the jira.sender command posts it, and the kit reads it back,"}[jira.sender_of(cfg["jira"])]
         return "send", "the switch is on and %s as one Jira comment%s" % (
-            by, " on issue " + m["threadId"] if m is not None else "")
+            by, " on issue " + thread_of(m) if m is not None else "")
     if own and app == "outlook":  # issue #944
         why = outlook.refusal(cfg["outlook"], m)
         if why:
@@ -1764,7 +1770,12 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None,
     (time.monotonic), before(c) runs before each look, looks gets {id: verdict}, reopened the drafts recorded not sent.
     settle_absent=False: never record not sent (hand-sent's look right after the press, #731). relook: pauses before
     each further look at a draft while a look learned nothing or found it absent; each further look ends by deadline.
-    With only (sent N), the kit's own match of the posts counts too when the adapter matched none (#753)."""
+    With only (sent N), the kit's own match of the posts counts too when the adapter matched none (#753), and a Jira
+    draft's issue is read instead (#979)."""
+    if only is not None:
+        on_issue = comment_once(cfg, only, version, wait)
+        if on_issue is not None:
+            return on_issue
     if not (cfg["adapter"].get("posted") or cfg["adapter"].get("arrived")):
         return []
     with ob.Locked(wait):
@@ -1851,6 +1862,75 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None,
     for mid, message in closing:
         close_in_whosaid(mid, message)
     return changes
+
+
+def comment_once(cfg, mid, version, wait=None):
+    """`sent N` on a Jira draft (issue #979): record it sent when exactly one comment on its issue is by the human's own
+    account, isn't older than the draft and says the draft's text. It only reads, outside the lock, and the draft is
+    checked again under it. None for another app's draft; else what to print: a WARN says why nothing was settled, and
+    then sent N asks as before."""
+    def seen(d):
+        m = d.get(mid)
+        if not m or m.get("app") != "jira" or not local(m):
+            return None
+        shown = m.get("sendPreview") or {}
+        ok = (ob.allowed(m, "mark-sent") and not m.get("merge") and shown.get("version") == version
+              and shown.get("what") == ob.desk.what(m) and not jira.two_issues(m) and not ob.snapshot_active(m))
+        return {"ok": ok, "draft": [m.get(k) for k in ("state", "sha", "createdAt", "approval", "mentions")],
+                "issue": thread_of(m)}
+
+    with ob.Locked(wait):
+        was = seen(ob.load_ledger())
+    if was is None:
+        return None
+    state, sha, created, _, mentions = was["draft"]
+    since = ob.parse_iso(created) if isinstance(created, str) else None
+    if not was["ok"] or since is None or not was["issue"]:
+        return []
+
+    def warn(why):
+        return [("WARN", mid, why)]
+    try:
+        with open(ob.body_path(mid), "rb") as f:
+            body = f.read()
+        if hashlib.sha256(body).hexdigest() != sha:
+            return []
+        text = body.decode("utf-8")
+        rows = ob.replies.own_comments(cfg, was["issue"], since, mid)
+    except (OSError, UnicodeError):
+        return warn("its text can't be read here, so the issue wasn't checked")
+    except ob.replies.Unread as e:
+        return warn("the issue's comments weren't checked: %s" % e)
+    said = [(cid, jira.compared(text, x, mentions)) for cid, x in rows]
+    found = [cid for cid, got in said if got == "match"]
+    if not found:
+        unsure = [(cid, got) for cid, got in said if got not in ("match", "differs")]
+        if unsure:
+            return warn("comment %s on %s can't be compared with the draft: %s" % (
+                unsure[0][0], was["issue"], jira.READBACK[unsure[0][1]]))
+        return warn("no comment of yours on %s since the draft says this text" % was["issue"])
+    message = "jira-comment:%s" % found[0]
+    with ob.Locked(wait):
+        d = ob.load_ledger()
+        if len(found) > 1 or found[0] in {ob.receipt_message_id(x.get("messageId")) for x in d.values()} \
+                or message in {x.get("messageId") for x in d.values()}:
+            return warn("comment %s on %s can't be told apart from another draft or comment; nothing changed"
+                        % (", ".join(found), was["issue"]))
+        if seen(d) != was:
+            return []
+        m = d[mid]
+        approvals = ob.read_send_approvals(mid)
+        live = live_approval(m, approvals) if state in ob.READY else None
+        tried = attempt(m, approvals) if state == ob.UNCLEAR else None
+        ob.set_state(m, "sent")
+        m.update(sentAt=ob.iso(), sentBy="decide", sentProof="chat", sentPrior=state, messageId=message)
+        for k in ("sentAsk", "mcpPost"):
+            m.pop(k, None)
+        ob.log("sent", m, settledBy="sync", messageId=message, **({"attempt": tried} if tried else {}),
+               **({"approval": live["approval"], "sentByHand": True} if live else {}))
+        ob.save_ledger(d)
+    close_in_whosaid(mid, message)
+    return [("state", mid, "%s -> sent (comment %s is on %s)" % (state, found[0], was["issue"]))]
 
 
 LOOK_EVERY = 5 * 60    # a tick reads one draft's chat again after this
@@ -2202,10 +2282,12 @@ def handoff(command, rc, out, mid, ap):
         ob.log("send-handed-off", m, approval=ap["approval"])
     print("POST-MCP %s issue=%s attempt=%s" % (mid, issue, ap["approval"]))
     print("Next, once: fleet outbox jira-body %s --attempt %s prints the approved text. Post exactly that text with the "
-          "Atlassian MCP add-comment tool on issue %s, with no comment id, read the comment back, then run fleet outbox "
-          "jira-posted %s --attempt %s --comment-id CID --readback-file - (the read-back on stdin), or --no-comment when "
-          "the MCP call failed. Never post it twice, never edit or delete a comment." % (mid, ap["approval"], issue, mid,
-                                                                                         ap["approval"]))
+          "Atlassian MCP add-comment tool on issue %s, with no comment id, then run fleet outbox jira-posted %s --attempt "
+          "%s --comment-id CID%s, or --no-comment when the MCP call failed. Never post it twice, never edit or delete a "
+          "comment." % (mid, ap["approval"], issue, mid, ap["approval"],
+                        ": the kit reads the comment back itself; if it says it can't, read it back and add "
+                        "--readback-file - (the read-back on stdin)" if "jira" in ob.load_config()["replies"] else
+                        " --readback-file - (the comment as you read it back, as ADF, HTML or text, on stdin)"))
     return True
 
 
@@ -2216,8 +2298,7 @@ def unverified(command, receipt):
         return "Outlook closed the compose box; the kit doesn't read the Sent folder, so it can't prove the email arrived"
     if own_sender(command) not in (jira_command, jira):
         return None
-    return {"match": None, "differs": "the comment read back differs from the approved text"}.get(
-        jira.verdict_of(receipt), "the comment could not be read back")
+    return jira.READBACK.get(jira.verdict_of(receipt))
 
 
 def read_back_proven(command, receipt):
@@ -2273,20 +2354,30 @@ def cmd_jira_body(a):
 
 
 def cmd_jira_posted(a):
-    """Step 3 of an MCP post: record what the desk saw. Once per attempt; a difference is flagged, never retried."""
+    """Step 3 of an MCP post: record what the desk saw. Once per attempt; a difference is flagged, never retried.
+    Issue #980: with no --readback-file the kit reads the comment itself through the box's replies.jira command; when that
+    can't be done nothing is recorded, so the desk can still pass the file."""
     ob.require_sender(a.verb)
     if a.no_comment == bool(a.comment_id):
-        raise ob.Fail("jira-posted: give --comment-id CID with --readback-file, or --no-comment")
+        raise ob.Fail("jira-posted: give --comment-id CID, or --no-comment")
     if a.comment_id and not jira.COMMENT_ID.fullmatch(a.comment_id):
         raise ob.Fail("jira-posted: --comment-id is the comment's number")
-    said = ""
-    if a.comment_id:
-        if not a.readback_file:
-            raise ob.Fail("jira-posted: --readback-file is the comment's text as read back (- for stdin)")
+    said = code = None
+    if a.comment_id and a.readback_file:
         try:
-            said = sys.stdin.read() if a.readback_file == "-" else Path(a.readback_file).read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            said = ""
+            said = (sys.stdin.buffer.read() if a.readback_file == "-" else Path(a.readback_file).read_bytes()).decode("utf-8")
+        except OSError:
+            code = "failed"
+        except UnicodeError:
+            code = "format-text"
+    elif a.comment_id:
+        with ob.Locked():
+            issue = ticket_of(ob.get(ob.load_ledger(), a.id), a.attempt)[1]["issue"]
+        try:
+            said = ob.replies.comment_text(ob.load_config(), issue, a.comment_id, a.id)
+        except ob.replies.Unread as e:
+            raise ob.Fail("jira-posted: the kit can't read comment %s back (%s). Nothing was recorded: read it back "
+                          "yourself and run this again with --readback-file F (- for stdin)" % (a.comment_id, e))
     with ob.Locked():
         d = ob.load_ledger()
         m = ob.get(d, a.id)
@@ -2304,9 +2395,7 @@ def cmd_jira_posted(a):
             ob.log("send-unconfirmed", m, approval=a.attempt, reason="the Jira MCP call failed")
             why = None
         else:
-            why = None if jira.same_text(body.decode("utf-8"), said) else (
-                "the comment read back differs from the approved text" if said.strip()
-                else "the comment could not be read back")
+            why = jira.READBACK.get(code or jira.compared(body.decode("utf-8"), said))
             ob.set_state(m, "sent")
             m.update(messageId="jira-comment:%s" % a.comment_id, sentAt=ob.iso(), sentBy="outbox")
             m.pop("mcpPost", None)
