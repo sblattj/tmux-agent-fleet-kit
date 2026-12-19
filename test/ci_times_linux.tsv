@@ -621,3 +621,7 @@ test_git_env_leak.py	9.0
 test_rewake_carries_lines.py	1.3
 test_lessons_off_by_default.py	19.1
 test_desks_restart_skill_reload.sh	22.2
+test_compact_loop.py	34.0
+test_park_unmet_goal.py	15.7
+test_repeat_loop.py	17.9
+test_start.sh	1.2
