@@ -9,6 +9,9 @@
   fleet relay init --name FLEET --endpoint URL      (once per fleet: key, token, relay.json; prints pub and token_sha256)
   fleet relay start [--wait 25] [--bound 12h] [--parent LANE]
   fleet relay ls | status | stop
+  fleet relay messages [--json] [--limit N] [--since DUR]
+                                                     (recent messages in and out, newest first: time, in/out, peer,
+                                                     lanes, status, one line; every relay unless --relay; #954)
   fleet relay restart [--dry-run] [--wait S]       (stop the running agent, wait for it to exit, start it again with
                                                      the same bound and parent; ROUTE or the human; #519)
   fleet relay tick                                  (what `fleet tick` runs: restart a dead agent, backed off; #339;
@@ -751,6 +754,52 @@ def cmd_status(argv):
     for ln in rename_status_lines():  # a pending or finished rename of this fleet, and peers that renamed (#722)
         print(ln)
     print("log %s" % os.path.join(d, "log"))
+
+
+_SINCE = re.compile(r"^(\d+)([smhd])$")
+
+
+def _since_arg(value):
+    m = _SINCE.match(value or "")
+    if not m:
+        raise argparse.ArgumentTypeError("--since takes a number and s, m, h or d (30m, 24h, 7d), not %r" % value)
+    return int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def cmd_messages(argv, labels=None):
+    """Recent relay messages in and out, newest first (#954). labels: the relays to cover (every relay when --relay
+    is not given); None is the current relay only."""
+    ap = argparse.ArgumentParser(prog="fleet relay messages",
+                                 description="Recent relay messages in and out, newest first: time, in/out, peer, "
+                                             "lanes, status, one line. Reads relay/outbox.jsonl, relay/acked.jsonl and "
+                                             "relay/seen/*.jsonl; never writes.")
+    ap.add_argument("--json", action="store_true", help='print {"messages": [...]}')
+    ap.add_argument("--limit", type=int, default=50, help="at most N rows (default 50; 0 = all)")
+    ap.add_argument("--since", type=_since_arg, metavar="DUR", help="only rows newer than DUR ago (30m, 24h, 7d)")
+    a = ap.parse_args(argv)
+    if a.limit < 0:
+        ap.error("--limit must be 0 or more")
+    core = _core()
+    since = time.time() - a.since if a.since is not None else None
+    rows = []
+    for label in (labels if labels is not None else [core.relay_label()]):
+        with core.on_relay(label):
+            rows.extend(core.messages(since))
+    rows.sort(key=lambda r: r["at"] or "", reverse=True)  # stable: each relay's own order holds within one second
+    if a.limit:
+        rows = rows[:a.limit]
+    if a.json:
+        print(json.dumps({"messages": rows}, indent=1))
+        return 0
+    if not rows:
+        print("no relay messages")
+        return 0
+    many = len({r["relay"] for r in rows}) > 1 or _many()
+    for r in rows:
+        print("%-20s %-3s %-12s %s -> %s  %-9s %s%s" % (
+            r["at"] or "-", r["dir"], r["peer"] or "-", r["from_lane"] or "?", r["to_lane"] or "?", r["status"],
+            r["line"], "  relay=%s" % r["relay"] if many else ""))
+    return 0
 
 
 def cmd_stop(argv):
@@ -2029,6 +2078,8 @@ def _dispatch(verb, argv, named):
         return _on(label, fn, argv)
     if verb in ("init", "join"):
         return _on("", fn, argv)
+    if verb == "messages":  # one merged list over every relay, newest first (#954)
+        return cmd_messages(argv, labels or [""])
     if len(labels) < 2:
         if verb == "peer":
             label, argv = _peer_relay(argv)
@@ -2046,10 +2097,12 @@ def _dispatch(verb, argv, named):
 
 
 COMMANDS = {"init": cmd_init, "join": cmd_join, "start": cmd_start, "ls": cmd_ls, "stop": cmd_stop, "status": cmd_status,
-            "admit": cmd_admit, "revoke": cmd_revoke, "peer": cmd_peer, "restart": cmd_restart, "tick": cmd_tick, "rename": cmd_rename, "type": cmd_type}
+            "admit": cmd_admit, "revoke": cmd_revoke, "peer": cmd_peer, "restart": cmd_restart, "tick": cmd_tick, "rename": cmd_rename, "type": cmd_type,
+            "messages": cmd_messages}
 USAGE = ("usage: fleet relay COMMAND [--relay LABEL] ...   (LABEL: a further relay; `default` is the first one)\n"
          "  join --name N --endpoint URL [--peer F=PUB[:LANES]] [--admin-token-file F] [--cloudflare] "
          "[--no-tools] [--start] [--trust-ca-file PEM] | init --name N --endpoint URL [--trust-ca-file PEM] | start [--wait S] [--bound 12h] | restart [--dry-run] [--wait S] | ls | status | stop | tick | "
+         "messages [--json] [--limit N] [--since DUR] | "
          "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] [--trust-ca-file PEM] | "
          "revoke NAME --admin-token-file F [--trust-ca-file PEM] | peer FLEET [--files on|off] [--renamed-to NEW] [--type personal|company] [--auto-forward on|off] [--allow LANE,LANE | --disallow LANE,LANE | --allow-default] | "
          "type [personal|company] | rename OLD NEW [--apply] [--grace S] | send PEER[:LABEL]|NAME@PEER[:LABEL] TEXT|- [--from NAME] |\n"

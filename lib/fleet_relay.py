@@ -1065,11 +1065,92 @@ def _process(cfg, fleet, msg_id, inner, refusal=None):
     except Exception as exc:
         raise DeliveryStorageError() from LocalStateError("local mailbox state (%s)" % type(exc).__name__)
     log("relay: %s %s from %s@%s to %s: %s" % (status, msg_id, from_lane, fleet, lane, detail))
-    record = {"id": msg_id, "seq": inner["seq"], "status": status, "detail": detail[:DETAIL_CAP], "at": mesh.now()}
+    record = {"id": msg_id, "seq": inner["seq"], "status": status, "detail": detail[:DETAIL_CAP], "at": mesh.now(),
+              "from_lane": from_lane, "to_lane": lane, "line": one_line(text)}  # lanes and line: fleet relay messages (#954)
     mesh._append_line(seen_path, json.dumps(record))
     _ack(cfg, fleet, msg_id, status, detail, from_lane)
     _advance(fleet, inner["seq"])
     return status, detail
+
+
+LINE_CAP = 120  # one line of a message in `fleet relay messages` and in a relay/seen row (#954)
+
+
+def one_line(text, cap=LINE_CAP):
+    """A message as one line: every run of whitespace is one space, clipped to cap characters with "..."."""
+    line = " ".join(str(text or "").split())
+    return line if len(line) <= cap else line[:cap - 3].rstrip() + "..."
+
+
+def _plain_rows(path):
+    """Rows of a JSONL ledger for a read-only listing: a damaged row is skipped, nothing is written (no
+    preserve_damage, unlike state_rows), and a missing file is no rows."""
+    out = []
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        return out
+    for raw in data.split(b"\n"):
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(row, dict):
+            out.append(row)
+    return out
+
+
+def _iso_ok(value):
+    return isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value) is not None
+
+
+def messages(since=None):
+    """`fleet relay messages` on the current relay (#954): the messages this fleet sent (relay/outbox.jsonl, status from
+    relay/acked.jsonl, `pending` until an ack) and received (relay/seen/<fleet>.jsonl), newest first. Each row:
+    {at, dir: in|out, peer, relay, from_lane, to_lane, status, line, id}. since: an epoch; older rows are left out.
+    Read-only: no lock, and a damaged row is skipped, never preserved or rewritten."""
+    status = {}
+    for row in _plain_rows(relay_dir("acked.jsonl")):
+        key = row.get("key")
+        if isinstance(key, str) and " " in key:
+            of, st = key.split(" ", 1)
+            if st in STATUSES:
+                status[of] = st
+    rows, label = [], shown()
+    for n, item in enumerate(_plain_rows(outbox_path())):
+        if item.get("kind") != "msg" or not isinstance(item.get("id"), str):
+            continue
+        at = item.get("sentAt") if _iso_ok(item.get("sentAt")) else (
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(item["ts"])) if type(item.get("ts")) is int else None)
+        rows.append({"at": at, "dir": "out", "peer": item.get("to"), "relay": label, "from_lane": item.get("from_lane"),
+                     "to_lane": item.get("to_lane"), "status": status.get(item["id"], "pending"),
+                     "line": one_line(item.get("text")), "id": item["id"], "_n": n})
+    try:
+        names = sorted(os.listdir(relay_dir("seen")))
+    except OSError:
+        names = []
+    for name in names:
+        fleet = name[:-len(".jsonl")] if name.endswith(".jsonl") else None
+        if not fleet or not FLEET_NAME.fullmatch(fleet):
+            continue
+        for n, row in enumerate(_plain_rows(relay_dir("seen", name))):
+            if not isinstance(row.get("id"), str) or not _iso_ok(row.get("at")):
+                continue
+            line = row.get("line") if isinstance(row.get("line"), str) else one_line(row.get("detail"))
+            rows.append({"at": row["at"], "dir": "in", "peer": fleet, "relay": label,
+                         "from_lane": row.get("from_lane") if isinstance(row.get("from_lane"), str) else None,
+                         "to_lane": row.get("to_lane") if isinstance(row.get("to_lane"), str) else None,
+                         "status": row.get("status") if row.get("status") in STATUSES else "unknown",
+                         "line": one_line(line), "id": row["id"], "_n": n})
+    if since is not None:
+        rows = [r for r in rows if r["at"] and mesh._parse_ts(r["at"]) >= since]
+    rows.sort(key=lambda r: (r["at"] or "", r["_n"]), reverse=True)
+    for r in rows:
+        del r["_n"]
+    return rows
 
 
 def _advance(fleet, seq):
