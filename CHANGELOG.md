@@ -5,6 +5,7 @@
 ### Added
 
 - Fleet UI: the call cards on the CMD tab have the older decisions page's buttons (refs #985). Before this, snoozing a call, refreshing every lane, retrying a failed relay or turning on browser notifications meant opening `/decide/`. Each card that allows it has `Snooze 1d`; one small row above the cards, there with no open call too, has Refresh all with its results (keep the call open, or use the found answer in two clicks), Notify, the snoozed count, and the relays to retry when there are any. They post to the older page's own routes, so both pages leave the same state, and `GET /api/v1/calls` gains `allow`, `snoozed`, `notify` and `retries`.
+- Fleet UI app: Decisions in the Desks menu, by click or shortcut, shows the CMD tab instead of the older page, on every OS (fixes #985). `fleet app urls --json` rows gain `cmd`. The older page still opens at `/decide/`.
 
 ### Fixed
 

@@ -1693,7 +1693,7 @@ The Cargo target dir is `~/.cache/fleet-ui/target` (`CARGO_TARGET_DIR` overrides
 | --- | --- |
 | The window at start, View menu Fleet UI (Cmd-0) | `fleet ui` (the hub's `/app/` page in the browser) |
 | View menu Tab 1 to Tab 9 (Cmd-1..9): the UI's own tab shortcuts, Cmd-R reload | the same keys in the browser |
-| Desks menu (Cmd-Option-1 Decisions, Cmd-Option-5 Route; on a fleet that still runs LEARN or WATCH also Cmd-Option-2 Learn, Cmd-Option-3 Lesson, Cmd-Option-4 Watch) | `fleet app urls`, then `fleet decisions tui`, `fleet learn lessons` / `quiz`, `fleet learn lesson`, `fleet watch status`, `fleet ls` |
+| Desks menu (Cmd-Option-1 Decisions, which shows the CMD tab; Cmd-Option-5 Route; on a fleet that still runs LEARN or WATCH also Cmd-Option-2 Learn, Cmd-Option-3 Lesson, Cmd-Option-4 Watch) | `fleet app urls`, then `fleet decisions tui`, `fleet learn lessons` / `quiz`, `fleet learn lesson`, `fleet watch status`, `fleet ls` |
 | Starts the hub when it is not answering | `fleet ui serve`, or `fleet app serve` (detached; log in `$FLEET_STATE/app-ui.log`) |
 | A native notification per new DECIDE call and per topic with new lessons waiting | `fleet app notify` (`--dry-run` shows without recording) |
 | (not in the app) | `fleet app tunnel [user@host]`: the phone tunnel |
