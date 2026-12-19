@@ -10,10 +10,12 @@ and every check stays in the kit:
              attempt=A` and leaves the draft delivery-unclear with an `mcpPost` mark.
   2. post    the desk runs `jira-body ID --attempt A`, which checks the hashes again and prints the approved text once
              (a second run is refused), then calls the MCP's add-comment tool once with the issue key and that text and
-             never a comment id, so it can only add. It reads the comment back.
-  3. record  `jira-posted ID --attempt A --comment-id CID --readback-file -` compares the read-back with the approved
-             text (fleet_jira_send.same_text). Same: sent, `jira-comment:CID`. Different or empty: sent, flagged
-             `sent-unverified`, and DECIDE hears it. `--no-comment` (the MCP call failed): it stays unclear and DECIDE is
+             never a comment id, so it can only add.
+  3. record  `jira-posted ID --attempt A --comment-id CID` reads the comment back through the box's replies.jira command
+             (issue #980); this process can't call an MCP tool, so without that command the desk reads it and adds
+             `--readback-file -`. It is compared with the approved text (fleet_jira_send.compared; ADF, HTML or text).
+             Same: sent, `jira-comment:CID`. Not proven the same: sent, flagged `sent-unverified` with the reason, and
+             DECIDE hears it. `--no-comment` (the MCP call failed): it stays unclear and DECIDE is
              asked. Nothing is ever posted again by the kit, and nothing edits or deletes a comment.
 
 Issue #945: a draft with mentions never goes this way (mentions-mcp, refused on the card already): the desk hands the

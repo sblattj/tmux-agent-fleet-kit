@@ -1562,7 +1562,9 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   "deployment": "cloud"|"server"}` (`deployment` optional, #945; without it `*.atlassian.net` is Cloud and any other host Server): `api`
   is an origin only (https, or plain http to a loopback host), `user` only with `basic`, and `token` a `keychain:` or `cmd:`
   reference (an `env:` reference or a value makes the draft go by copy). The draft's `--thread` is the issue key
-  (`[A-Z][A-Z0-9_]*-N`); attachments go by copy. The card binds `chatId` `<api>/browse/<KEY>` and shows
+  (`[A-Z][A-Z0-9_]*-N`); with no thread, a `--chat` that is exactly `jira:KEY` names the issue (#978, worked out at each read, so
+  a draft saved earlier has it too), and a To and a thread that name two issues are refused by `add` and by the card, which name
+  both; attachments go by copy. The card binds `chatId` `<api>/browse/<KEY>` and shows
   `Goes to: Jira issue KEY on HOST`, so another host needs a new card. The sender resolves the token in its own process from the
   reference's stdout and puts it only in the Authorization header. On Server it converts the Markdown to Jira wiki markup (links
   `[label|url]`, `*bold*`, `_italic_`, `{{code}}`, fences as `{noformat}`, `*`/`#` lists, `hN.` headings, `bq.` quotes; every
@@ -1571,9 +1573,9 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   `codeBlock`, `bulletList`/`orderedList`, `heading`, `blockquote`, and each `@First` of a mention as
   `{"type": "mention", "attrs": {"id": ACCOUNTID, "text": "@Full Name"}}`). Either way no redirect, no proxy and no other
   origin. After a 2xx that names the comment it makes one `GET /rest/api/{2|3}/issue/KEY/comment/ID` (same origin and header,
-  5 s connect, 10 s answer), compares it with the approved text (`same_text`; an ADF read-back by words, link hrefs and
-  mention accountIds, so a plain-text `@Name` or another account differs) and writes `readback` (`match`, `differs`, `failed`)
-  next to the snapshot: `send` records a match as `sentProof` `readback`, and a difference or a failed read-back as `sent`
+  5 s connect, 10 s answer), compares it with the approved text (`compared`; an ADF read-back by words, link hrefs and
+  mention accountIds, so a plain-text `@Name` or another account differs) and writes `readback` (`match`, or why not: `differs`,
+  `links`, `format-json`, `format-html`, `format-text`, `failed`) next to the snapshot: `send` records a match as `sentProof` `readback`, and a difference or a failed read-back as `sent`
   with `sent-unverified: ...` and tells DECIDE. The read-back never changes the exit code and nothing is posted twice.
   Exit 0: `{"ok": true, "messageId": "jira-comment:ID"}` from a 2xx whose JSON names the comment id. Exit 3, nothing sent:
   stopped before a byte was written (`not-approved`, `text`, `too-long` above 32000 characters, `target`, `attachments`,
@@ -1592,10 +1594,14 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   desk runs `jira-body ID --attempt A` (OUTBOX only; refused when DECIDE was taken over after the approval, #895; prints the approved text once, after checking the ticket's body against
   its own hash and the approval row's `bodyHash`; refused a second time, for another attempt, or after the grace), posts it with
   the Atlassian MCP add-comment tool with no comment id, reads it back and runs
-  `jira-posted ID --attempt A --comment-id CID --readback-file F|-` (OUTBOX only, once per attempt, only after `jira-body`).
-  A read-back that says the approved text (`fleet_jira_send.same_text`: the same words and links once Markdown and wiki markup
-  are set aside) records `sent`, `messageId` `jira-comment:CID`, `sentProof` `readback`; a different or empty one records `sent`
-  with flag `sent-unverified: ...`. Either way DECIDE is told and nothing is posted again. `jira-posted ... --no-comment` (the MCP
+  `jira-posted ID --attempt A --comment-id CID [--readback-file F|-]` (OUTBOX only, once per attempt, only after `jira-body`).
+  Without the file the kit reads the comment itself with the `replies.jira` command (#980; it can't call an MCP tool); with no such
+  command, or when the read fails or lacks that comment's `text`, it exits 1, records nothing and asks for the file.
+  The read-back may be Markdown, wiki markup, plain text, HTML, an ADF doc or a REST comment as JSON (#980). One that says the
+  approved text (`fleet_jira_send.compared`: the same words and links in order, once markup is set aside; the markup changes
+  allowed are listed above `READBACK` there) records `sent`, `messageId` `jira-comment:CID`, `sentProof` `readback`; any other
+  records `sent` with flag `sent-unverified: ...`, whose reason says whether the text differs, plain text left out a link's address,
+  or the JSON, HTML or bytes couldn't be parsed. Either way DECIDE is told and nothing is posted again. `jira-posted ... --no-comment` (the MCP
   call failed) keeps the draft unclear and DECIDE is asked by the tick. The tick leaves a waiting ticket alone for
   `FLEET_OUTBOX_MCP_GRACE` seconds (default 1800). An object
   `{"command": [argv], "readback": [argv]}` is `lib/fleet_jira_command.py APPROVAL_FILE`: after the same checks it runs
@@ -1614,7 +1620,9 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   Add-only is enforced, not just asked: OUTBOX's role guard runs on the Atlassian comment tool and denies `addOrEditJiraIssueComment` whenever its input names a comment id, at any depth. The read-back goes to `jira-posted` through a file or stdin, never in the command text. Caveats: the live MCP round trip is unproven until the first real send (the tests stand in for the desk, and the comment id and read-back are what the desk reports); a Codex OUTBOX loads no Atlassian MCP and is not allowed the two new verbs, so it uses the command form; and only OUTBOX may run `jira-body` and `jira-posted` (the send-role check refuses every other desk; the other roles' guard files don't list them).
 - `mark-sent ID [--version V] [--message MID] [--confirmed]`: the live DECIDE desk, which must pass the shown version, or the
   human's own shell. `--by` is accepted and ignored. Exit 4: the draft changed since the card. From DECIDE it records only on
-  one post of the human's own in the chat (`sentProof: chat`) or with `--confirmed` after its question (#619); otherwise it
+  one post of the human's own in the chat (`sentProof: chat`; for a Jira draft one comment by the human's own account on its issue,
+  not older than the draft, with its text, `messageId` `jira-comment:ID`, #979: read with `replies.jira`, else by the `rest`
+  settings with `GET .../myself` and the issue's comments, whatever the send switches say; a `WARN` says why nothing was found) or with `--confirmed` after its question (#619); otherwise it
   saves the question on the draft, prints `ASK sent N: ...`, records nothing and exits 3. `--confirmed` with no open
   question for that card exits 1.
 - `mark-unsent ID --reason R`: DECIDE (on `not sent N`) or the human's own shell (#619). Undoes a send recorded on a

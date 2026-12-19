@@ -12,8 +12,8 @@ is posted (exit 3) when an @Name has no mention (mention-loose), a mention is ne
 (mentions), or the Jira isn't Cloud (mentions-server: Server has no accountIds). Never a plain-text @Name.
 
 Read-back (#945): after a 2xx that names the comment, one GET of `.../comment/<id>` on the same origin, compared with
-the approved text (same_text, a mention by its accountId) and written next to the snapshot as VERDICT (match, differs,
-failed), so the send verb records a difference or a failed read as sent with `sent-unverified`. A read-back never makes
+the approved text (compared, a mention by its accountId) and written next to the snapshot as VERDICT (match, or a code
+of READBACK), so the send verb records a difference or a failed read as sent with `sent-unverified`. A read-back never makes
 a posted comment exit 3 or 4, and nothing is posted twice.
 
 The token is a credential reference in outbox.json (jira.auth.token: `keychain:NAME` or `cmd:ARGV`, never `env:` and never
@@ -51,10 +51,11 @@ BUILTIN = "builtin:jira"  # stands for this file in the settings an approval is 
 NOT_SENT, UNCLEAR = 3, 4
 CONNECT_TIMEOUT, ANSWER_TIMEOUT = 15, 45  # seconds; together below the outbox's 120
 READBACK_CONNECT, READBACK_ANSWER = 5, 10  # the read-back after a post (#945): all four stay below the outbox's 120
-VERDICT = "readback"  # match | differs | failed, in the snapshot folder while the send verb runs (#724, #945)
+VERDICT = "readback"  # match or a READBACK code, in the snapshot folder while the send verb runs (#724, #945)
 MAX_BODY = 32000  # Jira refuses a comment above 32767 characters; the converted text has to fit with room to spare
 USER_AGENT = "fleet-outbox"
 KEY = re.compile(r"[A-Z][A-Z0-9_]{0,49}-[1-9][0-9]{0,9}")
+TO_ISSUE = re.compile(r"jira:(%s)" % KEY.pattern)  # issue #978: a To that is an issue's address, and nothing else
 AUTH_TYPES = ("basic", "bearer")
 TOKEN_SCHEMES = ("keychain", "cmd")
 
@@ -226,6 +227,22 @@ def kind(chat):
     return m and "Jira issue %s on %s" % (m[2], urllib.parse.urlsplit(m[1]).hostname)
 
 
+def issue_of(m):
+    """The thread of a Jira draft (issue #978): its own, else the key when its To is exactly jira:KEY. A label that only
+    mentions a key names no issue. Worked out at each read, so a draft saved before the fix has it too."""
+    to = TO_ISSUE.fullmatch(m["chat"]) if isinstance(m.get("chat"), str) else None
+    return m.get("threadId") or (to[1] if to else m.get("threadId"))
+
+
+def two_issues(m):
+    """Why a Jira draft whose To is jira:KEY and whose thread is another issue goes nowhere, or None."""
+    to = TO_ISSUE.fullmatch(m["chat"]) if isinstance(m.get("chat"), str) else None
+    if not to or not m.get("threadId") or m["threadId"] == to[1]:
+        return None
+    return "the To names Jira issue %s and the thread names %s; give both the same issue, or leave one out" % (
+        to[1], m["threadId"])
+
+
 def refusal(block, m=None):
     """Why this fleet or this draft can't use the sender, or None. Starts no process and resolves no token."""
     why = settings_error(block)
@@ -235,8 +252,11 @@ def refusal(block, m=None):
         return "this draft lives in the chat adapter, and the Jira sender can't send it"
     if m.get("attachments"):
         return REASONS["attachments"]
-    if not (isinstance(m.get("threadId"), str) and KEY.fullmatch(m["threadId"])):
-        return "%s; add the draft with --thread set to the issue key" % REASONS["target"]
+    if two_issues(m):
+        return two_issues(m)
+    key = issue_of(m)
+    if not (isinstance(key, str) and KEY.fullmatch(key)):
+        return "%s; add the draft with --thread set to the issue key, or --chat jira:KEY" % REASONS["target"]
     code = mentions_refusal(block, m.get("mentions"))
     return REASONS[code] if code else None
 
@@ -582,17 +602,16 @@ def words(text):
     return out + WORD.findall(text[at:])
 
 
-def adf_of(readback):
-    """The ADF doc a read-back is, as a dict or its JSON text, or None."""
-    if isinstance(readback, str) and readback.lstrip().startswith("{"):
-        with contextlib.suppress(ValueError, RecursionError):
-            readback = json.loads(readback)
-    return readback if isinstance(readback, dict) and readback.get("type") == "doc" else None
+ADF_CARDS = ("inlineCard", "blockCard", "embedCard")  # how Cloud's editor may store a bare link
+ADF_KNOWN = {"doc", "paragraph", "heading", "bulletList", "orderedList", "listItem", "blockquote", "codeBlock",  # to_adf's
+             "rule", "emoji"}  # these two say no word
 
 
 def adf_tokens(doc):
     """What an ADF doc says (#945): its words (see words), each link by its href where it starts, each mention by its
-    accountId only (Jira may show another display name). Marks and block kinds don't count, as in words."""
+    accountId only (Jira may show another display name). Marks and block kinds don't count, as in words. Issue #980: a
+    link Jira shows as a card says its address, and a node that to_adf never makes (an image, a status, a table) says
+    something no approved text has."""
     out, buf, href = [], [], [None]
 
     def flush():
@@ -601,6 +620,7 @@ def adf_tokens(doc):
 
     def walk(node, depth=0):
         if not isinstance(node, dict) or depth > 64:
+            out.append(("other", None))
             return
         kind = node.get("type")
         attrs = node.get("attrs") if isinstance(node.get("attrs"), dict) else {}
@@ -622,6 +642,15 @@ def adf_tokens(doc):
         if kind == "hardBreak":
             buf.append("\n")
             return
+        if kind in ADF_CARDS and isinstance(attrs.get("url"), str):
+            flush()
+            out.append(("link", attrs["url"]))
+            buf.append(attrs["url"])
+            flush()
+            return
+        if kind not in ADF_KNOWN:
+            flush()
+            out.append(("other", kind))
         for child in node.get("content") if isinstance(node.get("content"), list) else []:
             walk(child, depth + 1)
         buf.append("\n")
@@ -662,25 +691,192 @@ def mark_mentions(text, mentions):
     return "\n".join(out)
 
 
-def same_text(approved, readback, mentions=None):
-    """True when the comment read back says what the approved Markdown says (see words).
+# Issue #980: what a read-back is compared as, and the only changes of markup a Jira round trip makes to it. Each has a
+# case in test/test_outbox_jira_issue_and_proof.py (test_each_markup_change_jira_makes).
+#   text   a bare link comes back as [url|url], [url](url) or [url|url|smart-link]: both sides are read as the bare link
+#          a numbered list comes back without its numbers (wiki "# one"), a fence without its language ({code}): the
+#          approved text is compared with them and without them, all of them or none
+#   ADF    a bare link comes back as a card; a REST comment wraps the doc as its "body"
+#   HTML   tags, entities, <a href>; an issue key in the text becomes an issue-link to itself
+# Everything else that differs is a difference.
 
-    Issue #945: a read-back that is an ADF doc (REST v3) is compared with the doc the approved text makes (adf_tokens);
-    with mentions, a wiki or text read-back is compared with [~accountid:ID] for each @First. Either way a mention is
-    its accountId: a plain-text @Name, or a mention of another account, is a difference."""
-    doc = adf_of(readback)
+READBACK = {  # why a comment that was read back isn't proven to say the approved text, by what compared() says
+    "differs": "the comment read back differs from the approved text",
+    "links": "the comment was read back as text that leaves out a link's address, so that link can't be checked",
+    "format-json": "the comment was read back as JSON that isn't a whole Jira comment, so nothing could be compared",
+    "format-html": "the comment was read back as HTML that is cut off or broken, so nothing could be compared",
+    "format-text": "the comment was read back as something that isn't UTF-8 text, so nothing could be compared",
+    "failed": "the comment could not be read back"}
+_URL = URL.pattern
+TWICE = re.compile(r"\[(%s)(?:\|\1(?:\|smart-(?:link|card|embed))?\]|\]\(\1\))" % _URL)
+SMART = re.compile(r"\|smart-(?:link|card|embed)\]")
+LABELLED = re.compile(r"\[([^\]\n]+)\]\((%s)\)" % _URL)
+ABSENT = "\ue000"  # marks the address of a labelled link inside the approved text, for left_out
+HTML_VOID = {"br", "hr", "img", "wbr", "input", "col"}
+HTML_BLOCKS = {"p", "div", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote", "table", "thead",
+               "tbody", "tr", "td", "th", "br", "hr"}
+HTML_TAG = re.compile(r"<(/?(?:%s|a|b|strong|i|em|u|s|del|ins|sub|sup|tt|code|span|font|img|cite))(?=[\s/>]|$)"
+                      % "|".join(sorted(HTML_BLOCKS)), re.I)
+JSON_START = re.compile(r"\s*(?:\{\s*[\"}]|\[\s*\{)")
+
+
+def html_tokens(text, issue_links=True):
+    """What rendered HTML says, as adf_tokens gives it, or None when a tag is cut off, unclosed or closed twice.
+    issue_links=False: a key Jira made a link to its own issue is only that word."""
+    from html.parser import HTMLParser
+    out, buf, stack, links, broken = [], [], [], [], []
+
+    def flush():
+        out.extend(("word", w) for w in words("".join(buf)))
+        buf.clear()
+
+    class Reader(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            attrs = {k: v or "" for k, v in attrs}
+            if tag in HTML_BLOCKS:
+                self.handle_data("\n")
+            if tag == "img" or not HTML_TAG.match("<%s>" % tag):  # a picture, a frame, a script: no approved text has it
+                flush()
+                out.append(("other", tag))
+            if tag == "a":
+                links.append((attrs, []))
+            if tag not in HTML_VOID:
+                stack.append(tag)
+
+        def handle_startendtag(self, tag, attrs):
+            self.handle_starttag(tag, attrs)
+            if tag not in HTML_VOID:
+                self.handle_endtag(tag)
+
+        def handle_endtag(self, tag):
+            if tag in HTML_VOID:
+                return
+            if not stack or stack.pop() != tag:
+                broken.append(tag)
+                return
+            if tag == "a":
+                attrs, said = links.pop()
+                said, href = "".join(said), attrs.get("href")
+                key = attrs.get("data-issue-key")
+                account = attrs.get("data-account-id") or attrs.get("accountid")
+                if account:
+                    flush()
+                    out.append(("mention", account))
+                    return
+                own = (key and "issue-link" in attrs.get("class", "").split() and said.strip() == key
+                       and (href or "").endswith("/browse/" + key))
+                if href and not (own and not issue_links):
+                    flush()
+                    out.append(("link", href))
+                self.handle_data(said)
+            if tag in HTML_BLOCKS:
+                self.handle_data("\n")
+
+        def handle_data(self, data):
+            (links[-1][1] if links else buf).append(data)
+
+    reader = Reader(convert_charrefs=True)
+    reader.feed(text)
+    if re.search(r"<[A-Za-z/!][^>]*\Z", text):
+        return None
+    reader.close()
+    if stack or broken:
+        return None
+    flush()
+    return out
+
+
+def told_again(approved):
+    """The approved text as Jira may give it back: as written, its lists without their numbers, its fences without their
+    language, or both."""
+    out = []
+    for numbers in (True, False):
+        for language in (True, False):
+            lines, fence = [], None
+            for line in approved.replace("\r\n", "\n").split("\n"):
+                opener = re.match(r"\s*(```|~~~)", line)
+                if fence is not None:
+                    fence = None if opener and line.strip() == fence else fence
+                elif opener:
+                    fence = opener[1]
+                    line = line if language else fence
+                elif not numbers:
+                    line = re.sub(r"^([ \t]*)[0-9]{1,9}[.)][ \t]+", r"\1", line)
+                lines.append(line)
+            text = "\n".join(lines)
+            if text not in out:
+                out.append(text)
+    return out
+
+
+def text_tokens(text):
+    return wiki_tokens(SMART.sub("]", TWICE.sub(r" \1 ", text)))
+
+
+def left_out(approved, said):
+    """True when the read-back says the approved words in order and only addresses of labelled links are missing."""
+    tokens, at = text_tokens(LABELLED.sub(lambda m: "[%s](%s%s)" % (m[1], m[2].rstrip(".,;:!?'"), ABSENT),
+                                          TWICE.sub(r" \1 ", approved))), 0
+    for kind_, value in tokens:
+        bare = value.replace(ABSENT, "")
+        if at < len(said) and said[at] == (kind_, bare):
+            at += 1
+        elif bare == value:
+            return False
+    return at == len(said)
+
+
+def compared(approved, readback, mentions=None):
+    """"match" when the comment read back says what the approved Markdown says, else the READBACK code that says why it
+    isn't proven (#980).
+
+    The read-back is text (Markdown, Jira wiki markup, plain), HTML, an ADF doc or a REST comment around one of these.
+    In each, the words and the links have to be the same, in order. Issue #945: a mention is its accountId: a plain-text
+    @Name, or a mention of another account, is a difference."""
     try:
         people = jira_mentions(mentions)
     except ValueError:
-        return False
-    if doc is not None:
-        mine = adf_tokens(to_adf(approved, people))
-        return bool(mine) and mine == adf_tokens(doc)
-    if not isinstance(readback, str) or not readback.strip():
-        return False
-    if not people:
-        return words(approved) == words(readback)
-    return wiki_tokens(mark_mentions(approved, people)) == wiki_tokens(readback)
+        return "differs"
+    if isinstance(readback, str):
+        if not readback.strip():
+            return "failed"
+        marked = [mark_mentions(x, people) if people else x for x in told_again(approved)]
+        said = text_tokens(readback)
+        if any(text_tokens(x) == said for x in marked):
+            # a text with no word in it (an emoji, a sign) is compared as it is
+            return "match" if said or approved.strip() == readback.strip() else "differs"
+        if JSON_START.match(readback):
+            try:
+                readback = json.loads(readback)
+            except (ValueError, RecursionError):
+                return "format-json"
+        else:
+            if set(HTML_TAG.findall(readback.lower())) - set(HTML_TAG.findall(approved.lower())):
+                mine = adf_tokens(to_adf(approved, people))
+                for issue_links in (True, False):
+                    said = html_tokens(readback, issue_links)
+                    if said is None:
+                        return "format-html"
+                    if mine and said == mine:
+                        return "match"
+                return "differs"
+            return "links" if any(left_out(x, said) for x in marked) else "differs"
+    if readback is None:
+        return "failed"
+    if isinstance(readback, dict) and readback.get("type") != "doc" and isinstance(readback.get("body"), (str, dict)):
+        readback = readback["body"]
+        if isinstance(readback, str):
+            return "format-json" if JSON_START.match(readback) and not JSON_START.match(approved) \
+                else compared(approved, readback, mentions)
+    if not (isinstance(readback, dict) and readback.get("type") == "doc" and isinstance(readback.get("content"), list)):
+        return "format-json"
+    mine = adf_tokens(to_adf(approved, people))
+    return "match" if mine and mine == adf_tokens(readback) else "differs"
+
+
+def same_text(approved, readback, mentions=None):
+    """True when the comment read back says what the approved Markdown says (see compared)."""
+    return compared(approved, readback, mentions) == "match"
 
 
 COMMENT_ID = re.compile(r"[0-9]{1,20}")
@@ -816,14 +1012,12 @@ def read_back(api, version, key, cid, authorization):
 
 
 def verdict(folder, approved, readback, mentions, body):
-    """match, differs or failed for the read-back, written next to the snapshot as VERDICT. Never raises."""
+    """What compared() says of the read-back, written next to the snapshot as VERDICT. Never raises."""
     try:
-        if readback is None:
-            got = "failed"
-        elif isinstance(body, dict):
-            got = "match" if same_text(approved, readback, mentions) else "differs"
+        if isinstance(body, dict):
+            got = compared(approved, readback, mentions)
         else:  # v2: Jira keeps the wiki markup that was posted, so that is what it is compared with
-            got = "match" if same_text(body, readback) else "differs"
+            got = compared(body, readback)
     except Exception:
         got = "failed"
     with contextlib.suppress(Exception):
@@ -832,13 +1026,13 @@ def verdict(folder, approved, readback, mentions, body):
 
 
 def verdict_of(receipt):
-    """match, differs or failed for the snapshot this receipt belongs to; failed when nothing was written."""
+    """match or a READBACK code for the snapshot this receipt belongs to; failed when nothing was written."""
     try:
         with open(os.path.join(os.path.dirname(str(receipt)), VERDICT), encoding="utf-8") as f:
             got = f.read().strip()
     except OSError:
         return "failed"
-    return got if got in ("match", "differs") else "failed"
+    return got if got == "match" or got in READBACK else "failed"
 
 
 def post(api, key, body, authorization, after=None):
@@ -886,15 +1080,14 @@ def post(api, key, body, authorization, after=None):
         conn.close()
 
 
-def comments(api, key, authorization, most):
-    """The issue's newest comments and how many it has (#890, the reply check). One GET; NotSent when it can't be read.
-    It stays on REST v2 for Cloud too (#945): Cloud serves it, and the check compares only what this same read gave."""
-    conn = connection(api, CONNECT_TIMEOUT)
+def get_json(api, path, authorization, connect=CONNECT_TIMEOUT, answer=ANSWER_TIMEOUT):
+    """The JSON of one GET on the configured origin. NotSent with a REASONS code when it can't be read."""
+    conn = connection(api, connect)
     try:
         try:
             conn.connect()
-            conn.sock.settimeout(answer_timeout())
-            conn.request("GET", "/rest/api/2/issue/%s/comment?orderBy=-created&maxResults=%d" % (key, most), headers={
+            conn.sock.settimeout(min(answer, answer_timeout()))
+            conn.request("GET", path, headers={
                 "Authorization": authorization, "Accept": "application/json", "User-Agent": USER_AGENT})
             r = conn.getresponse()
             raw = r.read((8 << 20) + 1)
@@ -903,17 +1096,36 @@ def comments(api, key, authorization, most):
         if r.status != 200:
             code = "http-%d" % r.status
             raise NotSent(code if code in REASONS else "http-4xx" if 400 <= r.status < 500 else "read-failed")
+        if len(raw) > 8 << 20:
+            raise NotSent("no-answer")
         try:
-            got = json.loads(raw.decode("utf-8"))
-            rows, total = got["comments"], got["total"]
-        except (ValueError, KeyError, TypeError, RecursionError):
+            return json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
             raise NotSent("no-answer")
-        if len(raw) > 8 << 20 or type(total) is not int or not (
-                isinstance(rows, list) and all(isinstance(x, dict) for x in rows)):
-            raise NotSent("no-answer")
-        return rows, total
     finally:
         conn.close()
+
+
+def comments(api, key, authorization, most, version=2, **timeouts):
+    """The issue's newest comments and how many it has (#890, the reply check). One GET; NotSent when it can't be read.
+    The check stays on REST v2 for Cloud too (#945): Cloud serves it, and the check compares only what this same read
+    gave. sent N (#979) asks Cloud for v3, whose bodies are ADF."""
+    got = get_json(api, "/rest/api/%d/issue/%s/comment?orderBy=-created&maxResults=%d" % (version, key, most),
+                   authorization, **timeouts)
+    rows, total = (got.get("comments"), got.get("total")) if isinstance(got, dict) else (None, None)
+    if type(total) is not int or not (isinstance(rows, list) and all(isinstance(x, dict) for x in rows)):
+        raise NotSent("no-answer")
+    return rows, total
+
+
+def whoami(api, authorization, **timeouts):
+    """(field, value) that names the token's own account in a comment's author (#979): the accountId on Cloud, the key or
+    the name on Server. One GET; NotSent when the answer names nobody."""
+    got = get_json(api, "/rest/api/2/myself", authorization, **timeouts)
+    for field in ("accountId", "key", "name"):
+        if isinstance(got, dict) and isinstance(got.get(field), str) and got[field].strip():
+            return field, got[field]
+    raise NotSent("read-failed")
 
 
 def main(argv):

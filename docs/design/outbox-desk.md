@@ -106,7 +106,10 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    way shows as sending or unclear, not approved, and goes through the unclear answer as before.
    Issue #619: `sent NUMBER` alone is not proof. A human who means `send 18` and types `sent 18` on a copy-only
    card must not close a draft nothing posted. So `mark-sent` from DECIDE first looks in the chat for exactly one post
-   of the human's own with the draft's text (`adapter.posted`) and records it on that (`sentProof: chat`). With no
+   of the human's own with the draft's text (`adapter.posted`) and records it on that (`sentProof: chat`). For a Jira
+   draft it reads the issue instead (#979): one comment by the human's own account, not older than the draft, with the
+   same words and links. It only reads. Nobody else's comment, an older one, two that match, one another draft already
+   has or a failed read settles anything. With no
    such post it records nothing, saves an open question on the draft (`sentAsk`, 30 minutes, for that card's
    version) and prints `ASK sent N: confirm you pasted and sent it yourself`, exit 3. Only `confirm sent N`
    (`mark-sent ID --version V --confirmed`) records it then (`sentProof: confirmed`). While the question is open
@@ -173,7 +176,7 @@ compared, so a message that came in late with an old date stops the send too.
 | Teams, or Messages through your own `send.command` | the adapter | yes, with `replies.APP`; without that setting nothing can be approved or sent |
 | Messages, built in | the Messages app | yes, from the Mac's own Messages database, every service (iMessage, SMS, RCS) of that address or group |
 | Jira, `jira.sender` `rest` | one POST | yes, the issue's comments through the same API |
-| Jira, `jira.sender` `mcp` or a command | OUTBOX's MCP tool, or your command | only with `replies.jira`; else no, and the card says `Chat not read` and that nothing checks for a new reply |
+| Jira, `jira.sender` `mcp` or a command | OUTBOX's MCP tool, or your command | only with `replies.jira` (each message's `text` also lets `sent N` and `jira-posted` read the comment, #979, #980); else no, and the card says `Chat not read` and that nothing checks for a new reply |
 | Email, Slack, anything else | the human copies and sends | no: the kit sends nothing, and the human sees the chat when they paste |
 
 **The setting.** `replies.APP` in `outbox.json` has `command`, an argv list with `{thread}` and optionally `{since}` (UTC
@@ -629,8 +632,8 @@ A send needs the app's switch, `send.enabled` and the app in `send.apps` or `sen
 
 ### Jira comments (#709)
 
-With `"jira"` in `send.builtin`, `switches.jira` and `send.enabled` on, a draft added with `--app jira --thread ABC-12` goes
-out as one comment on issue ABC-12, on the human's own `send N` for its card, like a Teams or Messages draft. Off by default.
+With `"jira"` in `send.builtin`, `switches.jira` and `send.enabled` on, a draft added with `--app jira --thread ABC-12` (or `--app jira --chat
+jira:ABC-12` and no thread, #978) goes out as one comment on issue ABC-12, on the human's own `send N` for its card, like a Teams or Messages draft. Off by default.
 
 - **Host per fleet.** `jira.api` is the origin (no path): https, or plain http to this machine only. The card binds
   `<api>/browse/<KEY>` and says `Goes to: Jira issue KEY on HOST`; another host needs a new card.
@@ -638,6 +641,8 @@ out as one comment on issue ABC-12, on the human's own `send N` for its card, li
   token is never in an environment. `lib/fleet_jira_send.py` resolves it in its own process from the reference's stdout and
   puts it only in the Authorization header (`basic` with `user`, for Jira Cloud's API tokens; `bearer` for a personal access
   token). When it doesn't resolve, or Jira answers 401, nothing was sent and OUTBOX files one `fleet auth ask`.
+- **One issue.** The key comes from the thread, else from a To that is exactly `jira:KEY`; a label that only mentions a key
+  names no issue. When the two name different issues, nothing is written and no card is shown: the refusal names both.
 - **Once.** One `POST /rest/api/2/issue/KEY/comment`, no redirect, no proxy, no retry, guarded per snapshot like the
   Messages sender. Nothing written yet, or a complete 4xx: not sent, with a fixed reason, and the approval keeps its one
   retry as for Teams. Written and no comment id back (timeout, reset, 3xx, 5xx): delivery unclear, never retried, and
@@ -649,12 +654,18 @@ out as one comment on issue ABC-12, on the human's own `send N` for its card, li
   [...]}`. The sender is part of the settings the card binds, so changing it voids every approval. A python process can't
   call an MCP tool, so with `"mcp"` the post is split in three: `send` checks the snapshot and writes one post ticket
   (the approved text and its hash), leaving the draft unclear; OUTBOX gets the text once from `jira-body`, posts it with the
-  Atlassian MCP add-comment tool with no comment id (so it can only add), reads the comment back and hands the read-back to
-  `jira-posted`, which records it sent, or sent and flagged `sent-unverified` when the words differ. A failed MCP call is
+  Atlassian MCP add-comment tool with no comment id (so it can only add), and `jira-posted` records it sent, or sent and flagged
+  `sent-unverified` when the read-back doesn't prove the same words and links. With a `replies.jira` command that prints each
+  comment's `text`, the kit reads the comment back itself; without one, the desk reads it with the MCP and passes the file. A failed MCP call is
   recorded with `--no-comment` and DECIDE asks whether it arrived; nothing is posted twice. The command form runs a command
   of the box's own with only the snapshot path and issue key as arguments, then its read-back command, with the same
   verdicts. The MCP path needs a Claude OUTBOX with the Atlassian MCP; a Codex OUTBOX loads no MCP but fleet, so use the
   command form there. The live MCP round trip is not covered by the kit's tests, which stand in for the desk.
+- **What a read-back may look like (#980).** Markdown, wiki markup, plain text, HTML, ADF, or the REST comment around one. The
+  words and the links have to be the same, in order. Only markup a Jira round trip changes is set aside: a bare link written
+  twice (`[url|url]`, `|smart-link`) or shown as a card, list numbers and a fence's language dropped, HTML tags and entities,
+  an issue key made a link to itself. Plain text that leaves out a labelled link's address is unverified and says so, since the
+  link can't be checked; JSON or HTML that can't be parsed says that, not that the text differs.
   Add-only is enforced, not just asked: OUTBOX's role guard runs on the Atlassian comment tool and denies `addOrEditJiraIssueComment` whenever its input names a comment id, at any depth. The read-back goes to `jira-posted` through a file or stdin, never in the command text. Caveats: the live MCP round trip is unproven until the first real send (the tests stand in for the desk, and the comment id and read-back are what the desk reports); a Codex OUTBOX loads no Atlassian MCP and is not allowed the two new verbs, so it uses the command form; and only OUTBOX may run `jira-body` and `jira-posted` (the send-role check refuses every other desk; the other roles' guard files don't list them).
 
 ### Email in Outlook on the web (#944)

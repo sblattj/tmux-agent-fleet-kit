@@ -58,7 +58,7 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
   fleet outbox jira-body ID --attempt A
                                     OUTBOX only, jira.sender mcp (#724): the approved text of a waiting Jira MCP post,
                                     once, after its hashes agree
-  fleet outbox jira-posted ID --attempt A (--comment-id CID --readback-file F|- | --no-comment)
+  fleet outbox jira-posted ID --attempt A (--comment-id CID [--readback-file F|-] | --no-comment)
                                     OUTBOX only: record that post from the comment read back (sent, or sent and flagged
                                     sent-unverified), or that the MCP call failed (stays unclear for DECIDE)
   fleet outbox drop ID [--reason R] [--with-merged]
@@ -1119,6 +1119,11 @@ def cmd_add(a):
             raise Fail("%s is already %s; use a new id" % (a.id, cur["state"]))
         new_chat_metadata(cur, metadata, a)
         app, thread = (metadata.get(k, (cur or {}).get(k)) for k in ("app", "threadId"))
+        if app == "jira":  # issue #978: the To can name the issue, and then the thread can't name another
+            place = {"app": app, "threadId": thread, "chat": a.chat or (cur or {}).get("chat")}
+            if living.jira.two_issues(place):
+                raise Fail("%s: %s; nothing was written" % (a.id, living.jira.two_issues(place)))
+            thread = living.thread_of(place)
         has_text = text is not None or (cur and living.local(cur) and os.path.isfile(body_path(a.id)))
         twins = [x["id"] for x in living.twins(d, a.id, app, thread)] if has_text else []
         if text is not None:
@@ -1152,7 +1157,7 @@ def cmd_add(a):
                   "(--join %s) or stays separate (--separate); nothing was written. %s: only drafts with the same --app and "
                   "--thread and a text here keep both texts when joined"
                   % (a.chat, o["id"], o["state"], o.get("topic") or "no topic", age(o.get("createdAt")), o["id"],
-                     "Both have the same thread id" if thread and o.get("threadId") == thread else
+                     "Both have the same thread id" if thread and living.thread_of(o) == thread else
                      "It isn't certain that both go to the same place"))
             return 3
         if text is not None:
@@ -1583,7 +1588,8 @@ def cmd_mark_sent(a):
         with Locked():
             m = get(load_ledger(), a.id)
         if m["state"] == "sent" and m.get("sentProof") == "chat":
-            print("OK %s sent (message %s is in the chat)" % (a.id, m.get("messageId")))
+            print("OK %s sent (message %s is %s)" % (a.id, m.get("messageId"), "on the issue" if m.get("app") == "jira"
+                                                     else "in the chat"))
             return 0
         for kind, mid, what in matched:
             if kind == "WARN":
@@ -1682,7 +1688,7 @@ def flags(m, d):
     out = []
     if m.get("orphan"):
         out.append("orphan-compose")
-    if m.get("state") in OPEN and open_in_chat(d, living.app_of(m), m.get("threadId"), m.get("chat"), but=m["id"]):
+    if m.get("state") in OPEN and open_in_chat(d, living.app_of(m), living.thread_of(m), m.get("chat"), but=m["id"]):
         out.append("dup-chat")
     if m.get("state") == "staged" and m.get("stagedSha") and m.get("sha") and m["stagedSha"] != m["sha"]:
         out.append("changed-since-staged")
@@ -2099,7 +2105,9 @@ def send_payload(m, cfg, verb):
             app, chat, thread, text, paths, extra = whosaid_payload(m, adapter, verb)
             body = text.encode("utf-8")
         else:
-            app, chat, thread = m.get("app"), m.get("chat"), m.get("threadId")
+            app, chat, thread = m.get("app"), m.get("chat"), living.thread_of(m)  # issue #978: a Jira To names the issue
+            if app == "jira" and not spent_view and living.jira.two_issues(m):
+                raise Fail("%s: %s" % (m["id"], living.jira.two_issues(m)))
             # whosaid only knows Teams chats, and a copy needs no thread.
             if adapter["format"] == "whosaid" and app == "teams" and verb != "copy" and (not isinstance(thread, str) or not thread.strip()):
                 if m.get("members") and not living.stages_on_send(cfg, m):  # issue #948
