@@ -6347,6 +6347,8 @@ def parse_option(o):
                 "text": " ".join(str(o.get("text") or "").split()), "rec": bool(o.get("rec"))}
         if o.get("downside"):
             item["downside"] = o["downside"]
+        if isinstance(o.get("impact"), str) and o["impact"].strip():  # issue #947: what picking it does, for RECS
+            item["impact"] = " ".join(o["impact"].split())
         if isinstance(o.get("irreversible"), bool):  # issue #140: the asker says whether this pick posts outside
             item["irreversible"] = o["irreversible"]
         if o.get("action") in _pr_policy().ACTIONS:  # issue #552: the PR action this pick posts (policy prefill)
@@ -8397,6 +8399,10 @@ _S = {"type": "string"}
 _PR_ACTIONS = list(_pr_policy().ACTIONS)
 OPTIONS_SCHEMA = {"type": "array", "items": {"anyOf": [_S, {
     "type": "object", "properties": {"letter": _S, "text": _S, "rec": {"type": "boolean"}, "downside": _S,
+                                     "impact": {"type": "string", "description":
+                                                "one plain sentence: what happens if this option is picked (what "
+                                                "lands, is created, sent or merged); the info pane's RECS shows it "
+                                                "for the rec"},
                                      "action": {"type": "string", "enum": _PR_ACTIONS, "description":
                                                 "PR calls: the PR action this pick posts; the PR action policy "
                                                 "prefills the rec on the option naming it"}},

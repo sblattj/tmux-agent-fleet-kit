@@ -378,10 +378,11 @@ class TestLc(TD.Base):
         d = json.loads(self.run_cmd("lc", "--json"))
         self.assertEqual(sorted(d), ["calls", "closedOnDesk", "groups"])
         self.assertEqual(d["closedOnDesk"], [])
-        for c in d["calls"]:  # issue #655 added the grouping fields
+        for c in d["calls"]:  # issue #655 added the grouping fields, #947 recImpact and recPosts
             self.assertEqual(sorted(c), ["age", "asker", "askers", "cheap", "dueAt", "dueIn", "dueSoon", "group",
                                          "groupTitle", "id", "joinedWith", "options", "pickVersion", "posts",
-                                         "question", "rec", "recText", "stale", "topic", "topicFrom", "unchecked", "urgent"])
+                                         "question", "rec", "recImpact", "recPosts", "recText", "stale", "topic",
+                                         "topicFrom", "unchecked", "urgent"])
         by = {c["id"]: c for c in d["calls"]}
         self.assertEqual({k: by["Q364"][k] for k in ("id", "age", "stale", "rec", "recText", "question")},
                          {"id": "Q364", "age": "5h", "stale": True, "rec": "a", "recText": "post needs work",
