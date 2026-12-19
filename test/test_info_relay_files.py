@@ -193,6 +193,22 @@ class RelayFiles(unittest.TestCase):
         self.assertEqual(len(hits), 1, "one row with %r in:\n%s" % (needle, "\n".join(lines)))
         return hits[0]
 
+    # ---- issue #991: in color too
+
+    def test_a_failed_or_stalled_transfer_draws_in_color(self):
+        """The row was painted as a parked lane's wait, whose painter needs name_w: KeyError, and no pane at all."""
+        self.refused()
+        self.outgoing(last=self.now - 600)
+        m = self.model()
+        self.assertEqual({r["state"] for r in m["relayFiles"]}, {"failed", "stalled"})
+        for mode in ("simple", "dev"):
+            for width in (40, 140):
+                st = self.ui.new_state()
+                st["mode"] = mode
+                text = "\n".join(self.ui.screen(m, width, 70, self.g, st, color=True))
+                self.assertIn("RELAY FILES", text)
+                self.assertNotIn("KeyError", text)
+
     # ---- the four transfers, both views
 
     def test_every_transfer_has_its_row_in_both_views(self):
