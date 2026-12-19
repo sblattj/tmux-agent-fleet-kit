@@ -240,7 +240,9 @@ def reason_of(out):
 
 def compose_url(block, to, subject):
     host, path, _ = settings(block)
-    return "%s%s?%s" % (host, path, urllib.parse.urlencode({"to": ",".join(to), "subject": subject}))
+    # %20, never '+': Outlook on the web percent-decodes deeplink params only, so a '+' lands in the subject as '+'
+    return "%s%s?%s" % (host, path, urllib.parse.urlencode({"to": ",".join(to), "subject": subject},
+                                                            quote_via=urllib.parse.quote))
 
 
 # ---- the browser --------------------------------------------------------------------------------------------------

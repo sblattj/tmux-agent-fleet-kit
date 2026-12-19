@@ -14,7 +14,14 @@
 <div id="app"></div>
 <script>
 (function () {
-  const q = new URLSearchParams(location.search);
+  // Outlook on the web decodes deeplink params with percent-decoding only: a '+' stays a '+' in the subject
+  // (seen live on outlook.live.com), so this page does the same instead of URLSearchParams' '+' to space.
+  const raw = {};
+  for (const kv of location.search.slice(1).split('&').filter(Boolean)) {
+    const i = kv.indexOf('=');
+    raw[decodeURIComponent(i < 0 ? kv : kv.slice(0, i))] = i < 0 ? '' : decodeURIComponent(kv.slice(i + 1));
+  }
+  const q = {get: (k) => (k in raw ? raw[k] : null)};
   const M = window.MODE || {};
   window.__presses = 0;
   function build() {
