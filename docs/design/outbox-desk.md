@@ -190,6 +190,28 @@ and runs each `status` command once and names one that fails (#904).
 `fleet outbox read-check --app teams --thread ID` proves one chat can be read: it sends, stages and records nothing and
 prints counts and times only.
 
+**A chat that doesn't exist yet (#948).** Teams makes a group chat, and its thread id, only when its first message is
+posted. A draft for one names its members instead of a thread: `fleet outbox add ID --app teams --chat "Ann and Bo"
+--member ann@example.com --member bo@example.com` (each member but the human, by the id the chat lists; no `--thread`).
+The members are part of what `send N` approves: they are in the fingerprint and the send receipt, so other members need a
+new card. Before the card the kit looks for a chat with exactly those members (case aside; a chat with one more or one
+fewer is another chat):
+
+1. In its own ledger: a chat an earlier draft to them made (`createdChat`). A send to them that is still delivery-unclear
+   may have made one, so until it is settled the card can't be approved.
+2. With `replies.teams.find`, an argv list with `{members_file}` (a JSON list of the members). It prints `{"as_of":
+   UTC-TIME, "chats": [{"thread": ID, "members": [...]}]}`, each chat's members without the human.
+
+One match: the draft is bound to that thread (`chatFound`) and read like any chat. None: the card says `New chat with Ann
+and Bo; nothing to read yet` and lists `Members:`, and the human's `send N` approves it like any card. Two or more matches,
+a lookup that fails or is older than `max_age`, or no `find` command: `Chat NOT READ` and nothing can be approved. The send
+looks again as its last step; a chat with exactly them that turned up since the card stops it like a new reply, since its
+messages were never read, and the new card reads that chat. Otherwise the one adapter send makes the chat after the
+approval is spent, so a crash leaves delivery-unclear and never a second chat. The receipt `send.command` prints then also
+names the new chat as `threadId` (or `thread_id`); one without it is delivery-unclear. The kit records it as the draft's
+`threadId` and `createdChat`, so later drafts to them go to that chat. whosaid's sender only posts in a chat that exists,
+so with `adapter.format` `whosaid` a new-chat draft is refused at the card and says so.
+
 **What is still open.** A reply that lands between the end of the second read and the press isn't seen. The approval is spent
 at most 10 seconds after the read (a slower run refuses), then the adapter needs its own time to press. whosaid reads its
 copy of Teams, so a reply can also be up to `max_age` old and not there yet. whosaid leaves out reactions and replies that

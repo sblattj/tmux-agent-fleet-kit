@@ -19,6 +19,12 @@ and takes as_of from `status`, `whosaid teams cache-status --json` (its written_
 cache (the Teams desktop app's) isn't there, so the suggested line starts both argv lists with
 `env WHOSAID_TEAMS_CACHE=<Chrome profile>/Default/IndexedDB`, the profile whose IndexedDB holds Teams web's store (#905).
 
+A new chat (#948): a Teams draft with --member and no thread has no chat to read yet. replies.teams.find names a command
+({members_file} is filled in with a JSON list of the members) that prints {"as_of": "<UTC time>", "chats": [{"thread":
+"<id>", "members": [...]}]}: chats the members are in, with every member but the human. The kit keeps the ones whose
+members are exactly the draft's (case aside): none gives a "new chat" baseline the send looks for again, one is bound to
+the draft and read like any chat, two or more, a failed lookup or no find command leave the card unapprovable.
+
 Times carry their zone (Z or an offset); one without is refused. Only ids, times and hashes are kept. No text reaches the ledger, the approvals, a log or a message to DECIDE."""
 import calendar
 import hashlib
@@ -26,6 +32,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 
 import fleet_jira_send as jira
@@ -64,8 +71,8 @@ def read_config(cfg, path):
         raise ob.Fail("outbox config %s: replies must be an object with only %s" % (path, ", ".join(APPS)))
     for app, spec in block.items():
         where = "outbox config %s: replies.%s" % (path, app)
-        if not isinstance(spec, dict) or set(spec) - {"command", "format", "status", "max_age"}:
-            raise ob.Fail("%s must be an object with command, and format, status or max_age" % where)
+        if not isinstance(spec, dict) or set(spec) - {"command", "format", "status", "max_age", "find"}:
+            raise ob.Fail("%s must be an object with command, and format, status, max_age or find" % where)
         form = spec.get("format", "fleet")
         if form not in MAX_AGE:
             raise ob.Fail("%s.format must be fleet or whosaid" % where)
@@ -76,7 +83,10 @@ def read_config(cfg, path):
         age = spec.get("max_age", MAX_AGE[form])
         if type(age) is not int or not 0 < age <= 3600:
             raise ob.Fail("%s.max_age must be 1 to 3600 seconds" % where)
-        out[app] = {"command": spec["command"], "format": form, "status": spec.get("status"), "max_age": age}
+        if "find" in spec and (not argv(spec["find"]) or not any("{members_file}" in x for x in spec["find"])):
+            raise ob.Fail("%s.find must be an argv list with {members_file}" % where)
+        out[app] = {"command": spec["command"], "format": form, "status": spec.get("status"), "max_age": age,
+                    "find": spec.get("find")}
     return {"replies": out}
 
 
@@ -316,6 +326,59 @@ def _read(cfg, app, binding, mid, since):
             "all": [total, digest(sorted(x[:2] for x in ids))]}
 
 
+# ---- a new chat (#948) ---------------------------------------------------------------------------------------
+
+NEW_CHAT = "new-chat"  # the source of a baseline for a chat that doesn't exist yet
+
+
+def member_set(members):
+    return frozenset(x.casefold() for x in members)
+
+
+def names(members):
+    """A and B, or A, B and C."""
+    members = list(members)
+    return members[0] if len(members) == 1 else "%s and %s" % (", ".join(members[:-1]), members[-1])
+
+
+def find_chat(cfg, app, members, mid):
+    """The thread of the one chat whose members are exactly these, else None. Unread when that can't be told."""
+    spec = cfg["replies"].get(app) or {}
+    if not spec.get("find"):
+        raise Unread("outbox.json has no replies.%s.find command that looks for a chat with exactly these members" % app)
+    fd, path = tempfile.mkstemp(prefix="members-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(list(members), f)
+        try:
+            got = run(spec["find"], mid, {"members_file": path})
+        except Unread as e:
+            raise Unread("the kit looked for a chat with exactly these members and %s" % str(e).replace("the read ", "the lookup ", 1))
+    finally:
+        os.unlink(path)
+    seen = when(got.get("as_of")) if isinstance(got, dict) else None
+    if seen is None or seen > ob.now() + 60 or ob.now() - seen > spec.get("max_age", MAX_AGE["fleet"]):
+        raise Unread("the kit looked for a chat with exactly these members, but the lookup doesn't say up to when it is "
+                     "complete, or is too old")
+    rows = got.get("chats")
+    if not isinstance(rows, list) or not all(
+            isinstance(x, dict) and isinstance(x.get("thread"), str) and x["thread"].strip()
+            and isinstance(x.get("members"), list) and all(isinstance(y, str) for y in x["members"]) for x in rows):
+        raise Unread("the kit looked for a chat with exactly these members, but the lookup named no list of chats")
+    want = member_set(members)
+    exact = sorted({x["thread"] for x in rows if member_set(x["members"]) == want})
+    if len(exact) > 1:
+        raise Unread("%d chats have exactly these members, so it isn't certain which one is meant; give the draft "
+                     "--thread" % len(exact))
+    return exact[0] if exact else None
+
+
+def new_chat_base(members):
+    """The baseline of a chat that isn't there yet: no messages, and the members it is looked for by again."""
+    return {"source": NEW_CHAT, "chat": None, "since": int(ob.now()), "asOf": ob.iso(), "at": ob.iso(), "ids": [],
+            "all": [0, digest([])], "members": list(members)}
+
+
 # ---- two reads -----------------------------------------------------------------------------------------------
 
 def usable(base):
@@ -365,6 +428,8 @@ def told(stop):
     """What DECIDE, the sender and status say about one stop."""
     if not isinstance(stop, dict):
         return "the chat changed since the card"
+    if stop.get("exists"):
+        return "a chat with exactly these members turned up since the card, so its messages were never read"
     if stop.get("unread"):
         return "the chat couldn't be read again (%s), so a reply can't be ruled out" % stop["unread"]
     if stop.get("moved"):
@@ -388,6 +453,9 @@ def told(stop):
 
 def card_line(result):
     """The card's line about the chat, for a draft that would be sent from here."""
+    if result.get("base") and result["base"].get("source") == NEW_CHAT:
+        return ("New chat with %s; nothing to read yet. The send makes it; a chat with exactly these members found "
+                "first stops the send." % names(result["base"].get("members") or []))
     if result.get("base"):
         base = result["base"]
         newest = base["ids"][0] if base["ids"] else None
