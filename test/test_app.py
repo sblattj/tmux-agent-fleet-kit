@@ -288,6 +288,10 @@ class TestServeAndTunnel(Base):
             self.assertTrue(rows[name]["url"].startswith("http://127.0.0.1:%d/%s/?t=" % (port, tab)), rows[name])
             tokens.add(rows[name]["url"].split("?t=")[1])
         self.assertEqual(len(tokens), 1, tokens)  # one token for every desk
+        # #985: the app's menu shows Decisions on its CMD tab; the address above still serves the older page
+        self.assertEqual([n for n, r in rows.items() if r["cmd"]], ["decisions"])
+        path = rows["decisions"]["url"].split(str(port), 1)[1]
+        self.assertEqual(self.get(port, path, "127.0.0.1:%d" % port), 200)
         self.assertEqual(rows["lesson"]["url"], rows["learn"]["url"] + "#lesson")
         for s, port in self.ports.items():
             out = subprocess.run(["lsof", "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN"], stdout=subprocess.PIPE,
@@ -496,6 +500,18 @@ class TestAppParity(unittest.TestCase):
         for want in ("shortcut_id(", "SetHandled(true)", "on_menu("):
             self.assertIn(want, hook)
         self.assertIn("hook_shortcuts(", self.code.split("fn main()", 1)[1])
+
+    def test_decisions_opens_the_cmd_tab_by_click_and_by_shortcut(self):
+        """#985: every way in (menu click, accelerator, the Windows key hook) ends in open_desk, which has no OS branch.
+        Where each desk goes has Rust tests (desk_target, same_page)."""
+        desk = self.code.split("fn open_desk(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("desk_target(&d)", desk)
+        self.assertIn("if d.cmd {\n                show_cmd(", desk)
+        cmd = self.code.split("fn show_cmd(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("tab_key_js(1,", cmd)
+        for body in (desk, cmd):
+            self.assertNotIn("windows", body)
+        self.assertIn("open_desk(", self.code.split("fn on_menu(", 1)[1].split("\n}", 1)[0])
 
     def test_tab_key_forward_is_pinned(self):
         # the exact event fe-shell handles; main.rs has Rust unit tests on the same string
