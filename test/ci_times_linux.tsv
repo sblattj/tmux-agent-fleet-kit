@@ -205,6 +205,7 @@ test_installs.sh	42.9
 test_items.py	0.4
 test_jira_mcp_send.py	50.0
 test_jira_send.py	61.1
+test_jira_tickets.py	1.0
 test_jsonl_read_lock.py	2.6
 test_kiro_compact.sh	14.0
 test_kiro_compact_live.sh	0.0
@@ -431,6 +432,7 @@ test_skill_local.sh	4.3
 test_stale.py	4.6
 test_status_label.sh	5.3
 test_subject_hosts.py	78.8
+test_subject_jira.py	7.0
 test_subject_issue.py	16.5
 test_tabling.py	32.3
 test_tick_hooks_schedule.sh	25.6

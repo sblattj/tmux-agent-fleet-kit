@@ -2199,6 +2199,12 @@ def unverified(command, receipt):
         jira.verdict_of(receipt), "the comment could not be read back")
 
 
+def read_back_proven(command, receipt):
+    """Issue #945: True when the command sender or the REST sender read the posted comment back by its id and it said
+    the approved text, so the ledger can record sentProof readback as the MCP path does. Other senders: False."""
+    return own_sender(command) in (jira_command, jira) and jira.verdict_of(receipt) == "match"
+
+
 def ticket_of(m, attempt):
     """(folder, ticket, approval row, approved body) for this attempt, after every hash agrees. Fail otherwise."""
     post = m.get("mcpPost")

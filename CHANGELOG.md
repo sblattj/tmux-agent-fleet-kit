@@ -12,7 +12,7 @@
   - A decision call's `subject` may be a Jira key (`PROJ-12`, host `jira` or a jira ticket entry's name). The pin reads the issue's status category (done = closed) and `updated`, so the call goes stale when the ticket closes.
   - `fleet decisions intake` merges same-ask candidates for one Jira key into one call, as it does for `owner/repo#N`; a Jira `:status` eid reads as a state update.
   - Jira comments carry real @mentions. Give each person as `--mention "Full Name=accountid:ID"` and write `@First` in the text; on Cloud the REST sender posts REST v3 with an ADF body (mention nodes by accountId, Markdown links as ADF links). Server / Data Center keeps the v2 wiki post and sends a draft with mentions by copy. The command sender gets the ids in `{mentions_file}`; the MCP sender refuses mentions. Changing a mention needs a new card.
-  - After a post, the REST and command senders read the comment back by its id (`GET .../comment/<id>`) and compare it with the card, mention ids and link targets included. A read-back that fails or differs leaves it `sent-unverified`, never a second post.
+  - After a post, the REST and command senders read the comment back by its id (`GET .../comment/<id>`) and compare it with the card, mention ids and link targets included. A match records `sentProof: "readback"` on the ledger row, as the MCP path does; a read-back that fails or differs leaves it `sent-unverified`, never a second post.
 
 ### Changed
 

@@ -364,6 +364,7 @@ class JiraMcp(living.LivingBase):
         self.assertEqual(json.loads((self.root / "mentions-got").read_text()),
                          [{"name": "Sam Example", "accountId": "acct-example-0001"}])
         self.assertIsNone(self.row("j1").get("flag"))
+        self.assertEqual(self.row("j1").get("sentProof"), "readback")  # the match is recorded (#945)
         # control: a comment that reads back the @Sam as plain text is flagged, and never posted again
         (self.root / "read-says").unlink()
         self.ready("j2", text=MENTIONED, key="ABC-13", extra=("--mention", SAM))
@@ -372,6 +373,7 @@ class JiraMcp(living.LivingBase):
         self.assertIn("unverified", out)
         self.assertIn("differs", out)
         self.assertTrue(self.row("j2")["flag"].startswith("sent-unverified: "))
+        self.assertNotIn("sentProof", self.row("j2"))
         self.assertEqual(len(self.lines("post-argv")), 2)
 
     def test_mentions_never_go_by_a_path_that_cant_make_them(self):

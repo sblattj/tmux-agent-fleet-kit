@@ -1492,8 +1492,8 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   origin. After a 2xx that names the comment it makes one `GET /rest/api/{2|3}/issue/KEY/comment/ID` (same origin and header,
   5 s connect, 10 s answer), compares it with the approved text (`same_text`; an ADF read-back by words, link hrefs and
   mention accountIds, so a plain-text `@Name` or another account differs) and writes `readback` (`match`, `differs`, `failed`)
-  next to the snapshot: `send` records a difference or a failed read-back as `sent` with `sent-unverified: ...` and tells
-  DECIDE. The read-back never changes the exit code and nothing is posted twice.
+  next to the snapshot: `send` records a match as `sentProof` `readback`, and a difference or a failed read-back as `sent`
+  with `sent-unverified: ...` and tells DECIDE. The read-back never changes the exit code and nothing is posted twice.
   Exit 0: `{"ok": true, "messageId": "jira-comment:ID"}` from a 2xx whose JSON names the comment id. Exit 3, nothing sent:
   stopped before a byte was written (`not-approved`, `text`, `too-long` above 32000 characters, `target`, `attachments`,
   `no-host`, `host-changed`, `no-auth`, `no-token`, `no-answer` when the connect fails; #945: `mentions` a malformed mention

@@ -3334,6 +3334,8 @@ def cmd_send(a):
                     m.pop("droppedReason", None)
                     if unverified:
                         m["flag"] = "sent-unverified: " + unverified
+                    elif rc == 0 and living.read_back_proven(settings["command"], receipt):
+                        m["sentProof"] = "readback"  # issue #945: the comment read back by its id said the card
                     m.pop("delivery", None)
                     if rc == 0 and check is not None and not unverified:
                         m["delivery"] = check  # the read-back below fills it in (issue #778)

@@ -358,6 +358,7 @@ class JiraSend(living.LivingBase):
         self.assertEqual(self.srv.readbacks, [{"path": "/rest/api/2/issue/%s/comment/10077" % KEY,
                                                "auth": "Basic " + BASIC}])
         self.assertIsNone(self.row("j1").get("flag"))
+        self.assertEqual(self.row("j1").get("sentProof"), "readback")  # the match is recorded (#945)
         # control: a comment that reads back other words is sent and flagged, and never posted again
         self.srv.readback = {"body": "Something else entirely."}
         out = self.go("j2", key="ABC-13")
@@ -366,6 +367,7 @@ class JiraSend(living.LivingBase):
         row = self.row("j2")
         self.assertEqual(row["state"], "sent")
         self.assertTrue(row["flag"].startswith("sent-unverified: "), row)
+        self.assertNotIn("sentProof", row)
         self.assertEqual(len(self.requests()), 2)
         self.send("j2", rc=1)
         self.assertEqual(len(self.requests()), 2)
@@ -488,6 +490,37 @@ class JiraSend(living.LivingBase):
         self.fleet("verify", "b1")
         self.assertIn("draft changed", self.send("b1", rc=1))
         self.assertEqual(self.requests(), [])
+
+    def test_load_refuses_mentions_the_approval_row_does_not_bind(self):
+        """#945: the snapshot's mentions must be the ones the spent approval row names; a changed list is not sent."""
+        import fcntl
+        import hashlib
+        import fleet_jira_send as j
+        body = self.MENTIONED.encode("utf-8")
+        ap = {"approval": "ap-example-1", "id": "l1", "fingerprint": "fp-example", "app": "jira", "threadId": KEY,
+              "chatId": "Issue " + KEY, "bodyHash": hashlib.sha256(body).hexdigest(), "mentions": [SAM]}
+        for n, (row_mentions, refused) in enumerate((([SAM], False), ([], True), (None, True),
+                                                      (["Sam Example=accountid:%s" % OTHER_ID], True))):
+            with self.subTest(row_mentions=row_mentions):
+                folder = self.root / ("load-%d" % n) / "snap"
+                folder.mkdir(parents=True)
+                (folder / "body").write_bytes(body)
+                (folder / "approval.json").write_text(json.dumps(ap))
+                row = dict(ap, used=True)
+                if row_mentions is None:
+                    row.pop("mentions")
+                else:
+                    row["mentions"] = row_mentions
+                (folder.parent / "approvals.jsonl").write_text(json.dumps(row) + "\n")
+                with open(folder / ".lease", "wb") as lease:  # the outbox holds the lease while the sender runs
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if refused:
+                        with self.assertRaises(j.NotSent) as got:
+                            j.load(str(folder / "approval.json"), with_mentions=True)
+                        self.assertEqual(str(got.exception.args[0]), "not-approved")
+                    else:  # control: the same mentions load
+                        self.assertEqual(j.load(str(folder / "approval.json"), with_mentions=True)[1:],
+                                         (self.MENTIONED, KEY, "Issue " + KEY, [SAM]))
 
     def test_mention_aware_same_text(self):
         import fleet_jira_send as j
