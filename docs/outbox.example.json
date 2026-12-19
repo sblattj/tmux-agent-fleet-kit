@@ -23,6 +23,7 @@
   },
   "switches": {
     "teams": false,
-    "messages": false
+    "messages": false,
+    "outlook": false
   }
 }

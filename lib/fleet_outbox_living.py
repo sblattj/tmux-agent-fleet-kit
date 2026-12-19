@@ -6,7 +6,7 @@ approvals and the send; it calls in here for five things:
               somebody wrote the combined text (fleet outbox merge).
   reminders   one line to DECIDE when a draft has waited FIRST_REMINDER, then every REPEAT_REMINDER.
   unclear     a delivery nobody could confirm is checked once, read-only, then asked about once. It is never retried.
-  switches    Teams, Messages and Jira each have a switch in outbox.json, off by default. Without one the way out is a
+  switches    Teams, Messages, Jira and Outlook each have a switch in outbox.json, off by default. Without one the way out is a
               copy.
   damage      a ledger row that can't be read is set aside, ROUTE hears it once, and the other drafts go on.
 
@@ -36,6 +36,7 @@ import fleet_jira_command as jira_command
 import fleet_jira_mcp as jira_mcp
 import fleet_jira_send as jira
 import fleet_messages_send as messages
+import fleet_outlook_web as outlook
 
 # The waiting times, all in seconds. Change them here only.
 FIRST_REMINDER = 4 * 3600     # a draft has waited this long: the first line to DECIDE
@@ -47,10 +48,10 @@ TICK_ADAPTER_TIMEOUT = (float(os.environ["FLEET_OUTBOX_TICK_ADAPTER_TIMEOUT"])
 TICK_LOCK_WAIT = (float(os.environ["FLEET_OUTBOX_TICK_LOCK_WAIT"])
                   if os.environ.get("FLEET_OUTBOX_TICK_LOCK_WAIT") else 5)  # a tick waits this long for the ledger, then leaves it to the next one; tests shorten it: FLEET_OUTBOX_TICK_LOCK_WAIT (issue #611)
 
-SWITCHED_APPS = ("teams", "messages", "jira")
-BUILTINS = {"messages": messages, "jira": jira}  # the kit's own senders, by app (send.builtin)
+SWITCHED_APPS = ("teams", "messages", "jira", "outlook")
+BUILTINS = {"messages": messages, "jira": jira, "outlook": outlook}  # the kit's own senders, by app (send.builtin)
 JIRA_SENDERS = {"rest": jira, "mcp": jira_mcp, "command": jira_command}  # by jira.sender (issue #724)
-OWN = (messages, jira, jira_mcp, jira_command)  # every module a send.builtin command can stand for
+OWN = (messages, jira, jira_mcp, jira_command, outlook)  # every module a send.builtin command can stand for
 SENDER = "OUTBOX"
 NOT_SENT = "not-sent"
 EARLIER_TEXT = "earlier-text-sent"
@@ -311,7 +312,8 @@ def facts(m):
     """What the human approves about a draft, in the fingerprint's own fields, with attachment paths instead of their
     bytes: the same path with new bytes is caught by the fingerprint itself, which reads the files again."""
     return ob.content(m.get("app"), m.get("chat"), m.get("threadId"), m.get("sha"),
-                      [(path, None) for path in m.get("attachments") or []], m.get("mentions"), m.get("members"))
+                      [(path, None) for path in m.get("attachments") or []], m.get("mentions"), m.get("members"),
+                      subject=m.get("topic"))
 
 
 def void(m):
@@ -662,7 +664,7 @@ def read_config(cfg, path):
         raise ob.Fail("outbox config %s: an exit code can't be both unconfirmed and not delivered" % path)
     # on only for a literal true, like send.enabled
     return {"switches": {app: switches.get(app) is True for app in SWITCHED_APPS}, "sendApps": apps,
-            "sendBuiltin": builtin, "jira": cfg.get("jira"),
+            "sendBuiltin": builtin, "jira": cfg.get("jira"), "outlook": cfg.get("outlook"),
             "notDeliveredExit": codes, "copy": {"command": copy.get("command")}}
 
 
@@ -683,6 +685,9 @@ def bound_chat(cfg, app, m):
     Empty for every other sender and while the app is off."""
     if app not in cfg["sendBuiltin"] or not cfg["switches"][app] or not cfg["send"]["enabled"]:
         return {}
+    if app == "outlook":  # issue #944: the host and the exact recipients, and the agent tab it was staged in
+        return {"chatId": outlook.chat_id(cfg["outlook"], m.get("threadId")),
+                "tab": m.get("stagedTab") if m.get("stagedSurface") == "tab" else None}
     if app == "jira":  # the issue on the configured host: another host needs a new card (issue #709)
         return {"chatId": jira.target((cfg["jira"] or {}).get("api") if isinstance(cfg["jira"], dict) else None,
                                       m.get("threadId"))}
@@ -694,7 +699,7 @@ def bound_chat(cfg, app, m):
 def chat_kind(chat):
     """"one person" or "a group" for a chat id of the kit's own sender. Another sender's ids say nothing about that."""
     where = messages.target(chat)
-    return (where and {"person": "one person", "group": "a group"}[where[0]]) or jira.kind(chat)
+    return (where and {"person": "one person", "group": "a group"}[where[0]]) or outlook.kind(chat) or jira.kind(chat)
 
 
 def own_sender(command):
@@ -877,6 +882,14 @@ def way(cfg, app, m=None):
               "command": "the jira.sender command posts it, and the kit reads it back,"}[jira.sender_of(cfg["jira"])]
         return "send", "the switch is on and %s as one Jira comment%s" % (
             by, " on issue " + m["threadId"] if m is not None else "")
+    if own and app == "outlook":  # issue #944
+        why = outlook.refusal(cfg["outlook"], m)
+        if why:
+            return "copy", "%s (outlook in %s)" % (why, path) if m is None or why == outlook.settings_error(cfg["outlook"]) else why
+        if m is not None and (m.get("state") != "staged" or m.get("stagedSha") != m.get("sha") or not m.get("stagedTab")):
+            return "send", "the switch is on: stage it first (fleet outbox stage %s) and the kit sends it from its own Outlook tab" % m["id"]
+        return "send", "the switch is on and the kit sends it from its own Outlook tab%s" % (
+            ", " + outlook.kind(outlook.chat_id(cfg["outlook"], m.get("threadId"))) if m is not None else "")
     if own:
         why = messages.refusal(m)
         if why:
@@ -2199,6 +2212,8 @@ def handoff(command, rc, out, mid, ap):
 def unverified(command, receipt):
     """Why a comment the command sender or the REST sender (#945) posted isn't proven to say the approved text, or
     None. Other senders: None."""
+    if own_sender(command) is outlook:  # issue #944: a closed compose box is all the kit sees; it never reads the mailbox
+        return "Outlook closed the compose box; the kit doesn't read the Sent folder, so it can't prove the email arrived"
     if own_sender(command) not in (jira_command, jira):
         return None
     return {"match": None, "differs": "the comment read back differs from the approved text"}.get(

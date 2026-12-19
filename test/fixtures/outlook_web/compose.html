@@ -1,0 +1,77 @@
+<!doctype html>
+<!-- A stand-in for Outlook on the web's new-mail compose page, for test/test_outbox_outlook_web.py (issue #944).
+     The test server serves it at /mail/deeplink/compose?to=...&subject=... and puts its mode in window.MODE:
+       late    build the compose box this many ms after load
+       sig     the new body already holds a signature
+       extra   the page adds this recipient chip of its own (an autocomplete gone wrong)
+       cc      the page puts this address in a Cc well
+       stuck   Send counts the press and leaves the compose box open
+       nosend  no Send button at all
+     A press of Send never goes anywhere: it is counted in window.__presses and with a POST to /pressed. -->
+<html><head><meta charset="utf-8"><title>New message - fixture mail</title>
+<script>window.MODE = /*MODE*/{};</script></head>
+<body>
+<div id="app"></div>
+<script>
+(function () {
+  // Outlook on the web decodes deeplink params with percent-decoding only: a '+' stays a '+' in the subject
+  // (seen live on outlook.live.com), so this page does the same instead of URLSearchParams' '+' to space.
+  const raw = {};
+  for (const kv of location.search.slice(1).split('&').filter(Boolean)) {
+    const i = kv.indexOf('=');
+    raw[decodeURIComponent(i < 0 ? kv : kv.slice(0, i))] = i < 0 ? '' : decodeURIComponent(kv.slice(i + 1));
+  }
+  const q = {get: (k) => (k in raw ? raw[k] : null)};
+  const M = window.MODE || {};
+  window.__presses = 0;
+  function build() {
+    const app = document.getElementById('app');
+    const compose = document.createElement('div');
+    compose.id = 'compose';
+    const well = document.createElement('div');
+    well.setAttribute('aria-label', 'To');
+    const to = (q.get('to') || '').split(',').filter(Boolean);
+    if (M.extra) to.push(M.extra);
+    for (const addr of to) {
+      const chip = document.createElement('span');
+      chip.className = 'chip';
+      chip.setAttribute('title', addr);
+      chip.textContent = 'Person ' + addr.split('@')[0].slice(0, 1).toUpperCase();  // a display name, never an address
+      well.appendChild(chip);
+    }
+    const subject = document.createElement('input');
+    subject.setAttribute('aria-label', 'Add a subject');
+    subject.value = q.get('subject') || '';
+    const body = document.createElement('div');
+    body.setAttribute('contenteditable', 'true');
+    body.setAttribute('aria-label', 'Message body');
+    body.setAttribute('role', 'textbox');
+    if (M.sig) body.innerHTML = '<div><br></div><div>-- </div><div>Sent from the fixture</div>';
+    const cc = document.createElement('div');
+    cc.setAttribute('aria-label', 'Cc');
+    if (M.cc) {
+      const chip = document.createElement('span');
+      chip.setAttribute('title', M.cc);
+      chip.textContent = 'Someone';
+      cc.appendChild(chip);
+    }
+    compose.append(well, cc, subject, body);
+    if (!M.nosend) {
+      const send = document.createElement('button');
+      send.setAttribute('aria-label', 'Send');
+      send.textContent = 'Send';
+      send.addEventListener('click', () => {
+        window.__presses += 1;
+        fetch('/pressed', {method: 'POST', body: JSON.stringify({
+          to: [...well.querySelectorAll('[title]')].map((x) => x.getAttribute('title')),
+          subject: subject.value, body: body.innerText})});
+        if (!M.stuck) compose.remove();
+      });
+      compose.appendChild(send);
+    }
+    app.appendChild(compose);
+  }
+  if (M.late) setTimeout(build, M.late); else build();
+})();
+</script>
+</body></html>

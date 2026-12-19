@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""A cdp-toolkit MCP server over stdio for test/test_outbox_outlook_web.py (issue #944), set as FLEET_CDP_CLI.
+
+It drives the test's own headless browser ($OUTLOOK_TEST_CDP, never the human's) for the four tools the Outlook stager
+and sender call: list_pages, new_page, evaluate_script and close_page. new_page writes the origin record cdp-toolkit
+writes ($CDP_ARTIFACT_DIR/origin-chrome-<id>.json) unless $OUTLOOK_TEST_DIR/no-origin exists. Every run logs its argv
+to $OUTLOOK_TEST_DIR/shim-argv and every tool name to $OUTLOOK_TEST_DIR/shim-calls, so a test can check no address,
+subject or text reached argv."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import time
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+D = os.environ["OUTLOOK_TEST_DIR"]
+BASE = os.environ["OUTLOOK_TEST_CDP"]
+
+
+def _githost():
+    ld = importlib.machinery.SourceFileLoader("githost_ws_for_shim", os.path.join(ROOT, "bin", "fleet-auth-githost"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+    ld.exec_module(mod)
+    return mod
+
+
+G = _githost()
+
+
+def log(name, line):
+    with open(os.path.join(D, name), "a") as f:
+        f.write(line + "\n")
+
+
+def pages():
+    return [t for t in G.cdp_http(BASE, "/json/list") if t.get("type") == "page"]
+
+
+def evaluate(tid, expr):
+    t = next(t for t in pages() if t["id"] == tid)
+    ws = G.WS(t["webSocketDebuggerUrl"])
+    try:
+        r = ws.call("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True})
+    finally:
+        ws.close()
+    if r.get("exceptionDetails"):
+        raise RuntimeError("the expression threw")
+    return r["result"].get("value")
+
+
+def tool(name, args):
+    log("shim-calls", name)
+    if name == "list_pages":
+        return {"pages": [{"targetId": t["id"], "url": t.get("url"), "title": t.get("title")} for t in pages()]}
+    if name == "new_page":
+        b = G.WS(G.cdp_http(BASE, "/json/version")["webSocketDebuggerUrl"])
+        try:
+            tid = b.call("Target.createTarget", {"url": args["url"], "background": True})["targetId"]
+        finally:
+            b.close()
+        if not os.path.exists(os.path.join(D, "no-origin")):
+            art = os.environ["CDP_ARTIFACT_DIR"]
+            with open(os.path.join(art, "origin-chrome-%s.json" % tid), "w") as f:
+                json.dump({"backend": "chrome", "targetId": tid, "openedBy": "mcp", "kept": False,
+                           "label": args.get("label"), "createdAt": int(time.time() * 1000), "pid": os.getpid()}, f)
+        log("shim-new", json.dumps({"label": args.get("label"), "focus": args.get("focus")}))
+        return {"targetId": tid}
+    if name == "evaluate_script":
+        if os.path.exists(os.path.join(D, "eval-fails")):
+            raise RuntimeError("no page")
+        return evaluate(args["target"], args["expression"])
+    if name == "close_page":
+        urllib.request.urlopen(BASE + "/json/close/" + args["target"], timeout=5).read()
+        return {"closed": True}
+    raise RuntimeError("unknown tool")
+
+
+def main():
+    log("shim-argv", json.dumps(sys.argv[1:]))
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if "id" not in msg:
+            continue
+        if msg["method"] == "initialize":
+            result = {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "fake-cdp", "version": "1"}}
+        elif msg["method"] == "tools/call":
+            try:
+                result = {"content": [{"type": "text", "text": json.dumps(tool(msg["params"]["name"],
+                                                                                msg["params"].get("arguments") or {}))}]}
+            except Exception as e:
+                result = {"isError": True, "content": [{"type": "text", "text": str(e)}]}
+        else:
+            result = {}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
