@@ -26,7 +26,7 @@
 #                                                       (local/ssh/mosh), remote addr and marks the keeper; no keeper:
 #                                                       refused. Detach only, never kill; a row in detach-others.jsonl;
 #                                                       lanes may only --dry-run (lib/fleet_detach_others.py, #791)
-#   fleet decisions serve|tui|pick|ask|find|report|refresh|desk   DECISIONS UI (lib/fleet_decisions.py; `fleet decisions -h`)
+#   fleet decisions serve|tui|pick|ask|find|recent|report|refresh|desk   DECISIONS UI (lib/fleet_decisions.py; `fleet decisions -h`)
 #   fleet table call|work|ls|resume|drop|reset          save and return calls or work (fleet table --help)
 #   fleet layout                                        print the tmux window/pane map
 #   fleet tmux-socket [move --dry-run|--apply [--yes]]  which tmux server is the fleet's (issue #680); move --dry-run prints the steps
@@ -3721,7 +3721,7 @@ case $sub in
     if [ "$2" = check ]; then exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_acp_check.py" check "$1" "${@:3}"; fi
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_acp_host.py" ctl "$@" ;;
   table) exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" python3 "$ROOT/lib/fleet_table.py" "$@" ;;
-  decisions) exec python3 "$ROOT/lib/fleet_decisions.py" "$@" ;;  # DECISIONS UI: serve|tui|pick|ll|lc|lr|ask|find|report|refresh|refresh-call|overtaken|desk
+  decisions) exec python3 "$ROOT/lib/fleet_decisions.py" "$@" ;;  # DECISIONS UI: serve|tui|pick|ll|lc|lr|ask|find|recent|report|refresh|refresh-call|overtaken|desk
   doctor)  # fleet doctor install [--json] (issue #83), read-only
     . "$ROOT/bootstrap.sh"
     fleet_python_check "FAIL " || exit $?

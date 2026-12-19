@@ -47,6 +47,9 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
                                                                   exit 0 picked, 1 refused / own answer, 2 no answer yet,
                                                                   3 closed as overtaken (nobody answered)
   fleet decisions find "<text>"                                   past answered calls matching the text
+  fleet decisions recent [--json] [--limit N] [--width N]         answered calls, newest answer first (default 20): id,
+                                                                  date, pick (the option letter, else own/refuse...),
+                                                                  the question on one line clipped to the width (#953)
   fleet decisions learn [<id>]                                    learn this: one LEARN row with the human's words
   fleet decisions intake ["<WATCH lines>"|-]                      DECIDE: FYI lines to ROUTE alone; TASK-CANDIDATE
                                                                   lines become calls (ROUTE hears only after a yes);
@@ -1110,6 +1113,98 @@ def find(text):
                          "at": lg.get("at") or g.get("answeredAt"), "asker": g.get("from"), "exact": q == want})
     hits.sort(key=lambda h: not h["exact"])
     return hits
+
+
+def _answer_pick(row, verbatim, kind):
+    """issue #953: the option letter for a clean pick of one option, else the answer kind (own, refuse, ...)."""
+    o = mesh._picked_option(row, verbatim)
+    if o and kind in ("", "pick"):
+        return o["letter"], "pick"
+    kind = kind if kind and kind != "pick" else "own"
+    return kind, kind
+
+
+def recent(limit=20):
+    """issue #953: answered calls, newest answer first: [{id, at, date, pick, kind, question, answer, asker}].
+    The same sources as find: the store joined with the answer log (amendments applied), then desk-only answered
+    items."""
+    logs = latest_log()
+    entries = mesh.answer_log()
+    out, seen = [], set()
+
+    def add(row, lg):
+        verbatim = lg.get("verbatim") or row.get("answer") or ""
+        pick, kind = _answer_pick(row, verbatim, lg.get("kind") or row.get("answerKind") or "")
+        at = lg.get("at") or row.get("answeredAt") or ""
+        out.append({"id": row.get("id"), "at": at, "date": at[:10], "pick": pick, "kind": kind,
+                    "question": row.get("question") or "", "answer": verbatim, "asker": row.get("from") or ""})
+        seen.add(row.get("id"))
+
+    for d in mesh.decisions():
+        if d.get("status") not in ("answered", "answered-elsewhere") or d.get("id") in seen:
+            continue
+        lg = logs.get(d.get("id")) or {}
+        try:
+            d = mesh.effective_answer_row(d, entries)
+        except mesh.UnverifiedDecisionAnswer:
+            continue
+        if d.get("answerAmendment"):
+            lg = dict(lg, verbatim=d.get("answer"))
+        add(d, lg)
+    for g in goal_items():
+        if g.get("id") in seen or g.get("status") not in ("answered", "answered-elsewhere"):
+            continue
+        try:
+            if mesh.decision_write_target(g["id"], g) is not None:
+                continue
+            g = mesh.effective_answer_row(g, entries)
+        except (mesh.Refused, mesh.UnverifiedDecisionAnswer):
+            continue
+        add(g, logs.get(g["id"]) or {})
+
+    def num(cid):
+        m = re.match(r"^[A-Za-z]*(\d+)$", str(cid or ""))
+        return int(m.group(1)) if m else -1
+    out.sort(key=lambda r: (r["at"], num(r["id"])), reverse=True)
+    return out[:limit]
+
+
+def recent_text(rows, width):
+    """One line per call: id, date and minute, pick, the question on one line clipped to the width (issue #953)."""
+    if not rows:
+        return "no answered decisions"
+    idw = max(len(str(r["id"])) for r in rows)
+    pw = max(len(r["pick"]) for r in rows)
+    lines = []
+    for r in rows:
+        at = r["at"]
+        when = "%s %sZ" % (at[:10], at[11:16]) if len(at) >= 16 else (at or "?").ljust(17)
+        head = "%s  %s  %s  " % (str(r["id"]).ljust(idw), when, r["pick"].ljust(pw))
+        q = " ".join(r["question"].split())
+        room = max(4, width - len(head))
+        if len(q) > room:
+            q = q[:room - 3].rstrip() + "..."
+        lines.append(head + q)
+    return "\n".join(lines)
+
+
+def recent_args(rest):
+    """recent [--json] [--limit N] [--width N] -> (as_json, limit, width); a bad or unknown flag is refused."""
+    usage = "usage: recent [--json] [--limit N] [--width N]"
+    as_json, limit, width, i = False, 20, None, 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--json":
+            as_json, i = True, i + 1
+        elif a in ("--limit", "--width") and i + 1 < len(rest) and re.match(r"^[1-9]\d*$", rest[i + 1]):
+            if a == "--limit":
+                limit = int(rest[i + 1])
+            else:
+                width = int(rest[i + 1])
+            i += 2
+        else:
+            raise ValueError("recent: unknown or bad argument %s; %s" % (a, usage))
+    return as_json, limit, width
 
 
 def answer_code(verbatim, kind, raw_options):
@@ -2946,7 +3041,7 @@ def state_text(snap):
 
 HELP_FLAGS = ("-h", "--help")
 COMMANDS = ("serve", "tui", "pick", "retry", "upkeep", "revise", "overtaken", "snooze", "topic", "state", "queue", "lessons",
-            "ll", "lc", "lr", "refresh-call", "ask", "find", "learn", "intake", "forward", "report", "desk",
+            "ll", "lc", "lr", "refresh-call", "ask", "find", "recent", "learn", "intake", "forward", "report", "desk",
             "desk-path", "doctor", "refresh")
 
 
@@ -3219,6 +3314,17 @@ def main(argv):
                 raise ValueError("usage: state [--json]")
             snap = snapshot()
             print(json.dumps(snap, indent=2) if "--json" in rest else state_text(snap))
+            return 0
+        if cmd == "recent":  # issue #953: answered calls, newest first (read-only, any role)
+            as_json, limit, width = recent_args(rest)
+            rows = recent(limit)
+            if as_json:
+                print(json.dumps(rows, indent=2))
+            else:
+                if width is None:
+                    import fleet_calls_table
+                    width = fleet_calls_table.term_width()
+                print(recent_text(rows, width))
             return 0
         if cmd == "find":
             refuse_flags(cmd, rest)
