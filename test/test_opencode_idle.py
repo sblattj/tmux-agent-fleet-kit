@@ -450,12 +450,15 @@ class ServerTest(unittest.TestCase):
                     h.wfile.flush()
                     time.sleep(0.1)
             return send
+        # #951: the log stage is stubbed here, so the one deadline these cases time covers only the replies they make slow
+        # (a slow log read alone used it up on Linux); the log stage's own deadline is tested above
+        loaded = mock.patch.object(oc, "_loaded", lambda port, end: [OWN])
         for head in (True, False):
-            with self.subTest(slow_headers=head), FakeServer(dict(idle, **{"/question " + OWN: slow(head)})) as port:
+            with self.subTest(slow_headers=head), loaded, FakeServer(dict(idle, **{"/question " + OWN: slow(head)})) as port:
                 t = time.monotonic()
                 self.assertEqual(oc.server_reason(port, SID, timeout=1), "the OpenCode server did not answer in time")
                 self.assertLess(time.monotonic() - t, 6)
-        with FakeServer(idle, delay=0.3) as port:  # each reply is quick enough, all of them together are not
+        with loaded, FakeServer(idle, delay=0.3) as port:  # each reply is quick enough, all of them together are not
             self.assertEqual(oc.server_reason(port, SID, timeout=1), "the OpenCode server did not answer in time")
         with mock.patch.object(oc, "MAX_REPLY", 5000), FakeServer(dict(idle, **{"/question " + OWN: b"[" + b" " * 9000 + b"]"})) as port:
             self.assertEqual(oc.server_reason(port, SID), "the OpenCode server's answer is too large")

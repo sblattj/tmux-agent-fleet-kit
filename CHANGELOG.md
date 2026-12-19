@@ -36,6 +36,7 @@
 - Tests: `test_desks_layout_reapply.sh` makes sure its poisoned layout lock really is a directory before the failing-reapply case, since the previous server's layout watcher can make it a file again, and `test_ci_parts.py` ranks heavy files by the weight the split gives them (fixes #933).
 - Tests: `test_info_one_glance.py` pins its clock to local noon, so its lanes parked minutes earlier still count as done today when the suite runs just after midnight (fixes #939).
 - Tests: `test_bootstrap_linux.sh` builds its fake bun archive with python3 `zipfile` when `zip` is missing, as on the release gate's Linux machine (fixes #940).
+- Tests: `test_opencode_idle.py`'s deadline case stubs the log stage, so a slow log read on Linux no longer uses up the 1 s deadline it times (fixes #951).
 
 ## v1.0.35 (2026-12-18)
 
