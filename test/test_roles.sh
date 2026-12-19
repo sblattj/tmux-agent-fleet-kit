@@ -406,8 +406,18 @@ t "desk settings keep the role env: a 3000-char skills listing, advisor off (#93
 t "decide skill check has a stand-in for a lane with no Agent tool (refuting-claims step 2)" grep -q "No Agent tool (DECIDE runs without one): do step 2 yourself, read-only" "$ROOT/skills/refuting-claims-before-opening-a-call/SKILL.md"
 t "decide PreCompact hook prints the kit steer text, and nothing without FLEET_MESH (#931)" bash -c 'c=$(jq -r ".hooks.PreCompact[0].hooks[0].command" "$1/roles/decide.claude.json"); test "$(FLEET_MESH="$1/lib/fleet_mesh.py" sh -c "$c")" = "$(cat "$1/roles/decide.precompact.txt")" && test -z "$(env -u FLEET_MESH sh -c "$c")" && grep -q "joined" "$1/roles/decide.precompact.txt"' _ "$ROOT"
 t "desk mode defaults to role decide (FLEET_ROLE)" has "$out" "FLEET_ROLE=decide"
+t "#920 DECIDE on claude disallows Workflow, ScheduleWakeup and ListAgents" has "$(dry --cli claude --dir "$T" N1 desk)" '--disallowed-tools=AskUserQuestion,EnterPlanMode,Workflow,ScheduleWakeup,ListAgents '
 out=$(dry --cli claude --role route --dir "$T" N1 desk)
 t "explicit --role overrides desk-mode default" has "$out" "FLEET_ROLE=route"
+t "#920 control: ROUTE keeps Workflow, ScheduleWakeup and ListAgents" has "$out" '--disallowed-tools=AskUserQuestion,EnterPlanMode '
+rf920=$(python3 "$ROOT/lib/fleet_roles.py" path)  # no_host_tick's FLEET_ROLES_FILE, which is never written
+printf '%s\n' '[mcp_deny]' 'decide = ["oss-search", "box-mail"]' > "$rf920"
+t "#920 [mcp_deny] decide lands in DECIDE's settings as deniedMcpServers" bash -c 'printf "%s\n" "$1" | awk "/^## settings /{f=1; next} f && /^\\{/{p=1} p{print} p && /^\\}/{exit}" | jq -e ".deniedMcpServers == [{\"serverName\":\"box-mail\"},{\"serverName\":\"oss-search\"}]"' _ "$(dry --cli claude --dir "$T" N1 desk)"
+t "#920 control: [mcp_deny] decide leaves ROUTE's settings alone" bash -c 'printf "%s\n" "$1" | awk "/^## settings /{f=1; next} f && /^\\{/{p=1} p{print} p && /^\\}/{exit}" | jq -e "has(\"deniedMcpServers\") | not"' _ "$(dry --cli claude --role route --dir "$T" N1 desk)"
+printf '%s\n' '[mcp_deny]' 'decide = ["plugin:fleet:fleet"]' > "$rf920"
+t "#920 [mcp_deny] refuses the fleet's own server (roles check exit 1)" bash -c '! python3 "$1/lib/fleet_roles.py" check' _ "$ROOT"
+t "#920 a refused [mcp_deny] entry is ignored: DECIDE keeps the fleet server" bash -c 'printf "%s\n" "$1" | awk "/^## settings /{f=1; next} f && /^\\{/{p=1} p{print} p && /^\\}/{exit}" | jq -e "has(\"deniedMcpServers\") | not"' _ "$(dry --cli claude --dir "$T" N1 desk)"
+rm -f "$rf920"
 out=$("$FLEET" launch --dry-run --role bogus --dir "$T" N1 prompt hi 2>&1); rc=$?
 t "unknown role rejected (exit 1, FAIL)" bash -c 'test "$1" = 1 && printf "%s" "$2" | grep -q "^FAIL unknown --role"' _ "$rc" "$out"
 t "dry-run touches no state" test ! -e "$FLEET_STATE/roster.json" -a ! -d "$FLEET_STATE/launch"

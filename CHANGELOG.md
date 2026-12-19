@@ -12,6 +12,15 @@
 - DECIDE's compaction keeps what the desk needs: a `PreCompact` hook prints `roles/decide.precompact.txt`, which tells the summary to keep open call ids with askers, joins, answers and relay delivery, pending outbox and relay items and the queue receipt, and to drop tables, tool output and skill text (refs #931). In the same A/B a joined call stayed joined after compaction in 4 of 5 runs (0 of 5 before), and compaction took 15 s instead of 27 s.
 - DECIDE runs without the Agent tool: `roles/decide.claude.json` denies `Agent` (and `Task`, its `claude -p` name), and step 2 of the refuting-claims-before-opening-a-call skill now says what to do without one: check each claim yourself, read-only (refs #934). In the A/B the desk never started a helper agent, and the denied tool saved a median of about 3.1k tokens per request.
 - DECIDE runs with the advisor tool off: `roles/decide.claude.json` adds `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1` to its env; the output style is left alone (refs #937). In the A/B each request was about 1.2k to 1.4k tokens smaller and every desk rubric item held; the headless runs never called the advisor, so what it adds on a live desk is not measured.
+- DECIDE loads fewer tokens at each start, and no rule is lost (refs #920). Every removed rule line is listed in `test/fixtures/decide_diet/moved-rules.tsv` with its new home, and `test/test_decide_diet_moved_rules.py` checks each one is there.
+  - A Claude DECIDE launches with `Workflow`, `ScheduleWakeup` and `ListAgents` disallowed (`DECIDE_BLOCK` in `bin/fleet`), tools the desk never calls.
+  - `roles/decide.claude.json` already denies the whole Agent tool (#934), so the helper agents' text is gone too; the claim-refuting skill's read-only stand-in covers the check.
+  - New `[mcp_deny]` table in `roles.toml`: MCP servers a role's lanes start without, per role or `default`, merged into the lane's `deniedMcpServers` at launch. `fleet roles mcp-deny ROLE` prints the list; `fleet roles check` refuses the fleet's own server.
+  - The desk skill keeps its core in `SKILL.md`; the rare cases moved to `rare-cases.md` beside it, and the core names each case that sends the desk there. `fleet skills show NAME FILE.md` prints a skill's other file for CLIs with no skill dir.
+  - ROUTE-only lifecycle detail (move, reopen, handoff, cleanup, follow-up calls) moved from `rules/AGENTS.fleet.md` into `roles/route.md` and `roles/route.codex.toml`, so other lanes load less.
+  - DECIDE hands a browser task to `fleet browser-job request` instead of the retired BROWSE desk.
+  - A message that already reached a lane as a native message shows in `peer_inbox` as a short stub, not a second full copy (`peer_inbox all=true` prints it in full).
+  - A relay delivery receipt (`RELAY-ACK` delivered) is still written to the inbox but no longer wakes the desk; a failed receipt still does.
 
 ## v1.0.36 (2026-12-19)
 

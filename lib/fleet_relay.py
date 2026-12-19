@@ -1307,6 +1307,16 @@ def _valid_msg(inner):
             and isinstance(inner.get("text"), str))
 
 
+def receipt_row(ident, to, text, status):
+    """The inbox row of a RELAY-ACK or RELAY-FILE-ACK receipt. A `delivered` one is only news the lane can read at its
+    next peer_inbox, so it carries `quiet` (issue #920: no doorbell, no wake, no unread watch). `queued` and `refused`
+    need a reaction and stay unquiet. Neither kind reopens a lane."""
+    rec = {"id": ident, "at": mesh.now(), "from": "RELAY", "to": to, "text": text}
+    if status == "delivered":
+        rec["quiet"] = "receipt"
+    return rec
+
+
 def _on_ack(cfg, fleet, inner):
     """An ack from `fleet`: a RELAY-ACK line into the inbox of the lane that sent the message, once per status."""
     of, status = inner.get("of"), inner.get("status")
@@ -1336,10 +1346,10 @@ def _on_ack(cfg, fleet, inner):
         text = "RELAY-ACK %s %s %s@%s: %s" % (of, status, sent["to_lane"], sender_ref(fleet), detail[:DETAIL_CAP])
         ident = "relay-ack-%s-%s" % (of, status)
         frm_lane, text = fleet_desks_retired.readdress(sent["from_lane"], text, ident)
-        rec = {"id": ident, "at": mesh.now(), "from": "RELAY", "to": frm_lane, "text": text}
+        rec = receipt_row(ident, frm_lane, text, status)
         path = mesh._inbox_path(frm_lane)
         if not any(row.get("id") == rec["id"] for row in state_rows(path)):
-            mesh._append_line(path, json.dumps(rec))  # an ack never wakes or reopens
+            mesh._append_line(path, json.dumps(rec))  # a delivered receipt is quiet (no wake); queued and refused wake
         mesh._append_line(acked, json.dumps({"key": key, "at": mesh.now()}))
     log("relay: ack %s %s from %s for %s" % (status, of, fleet, frm_lane))
     return "acked", status

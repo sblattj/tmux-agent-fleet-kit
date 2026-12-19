@@ -580,3 +580,6 @@ test_info_waiting_on_you.py	0.2
 test_two_relays.py	59.8
 test_own_tmux_guard.py	8.0
 test_bootstrap_windows.sh	55.0
+test_decide_diet_mesh.py	0.5
+test_decide_diet_moved_rules.py	0.5
+test_skill_show_file.py	0.5

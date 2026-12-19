@@ -388,6 +388,32 @@ def inbox_line(rec, now_s=None):
                                    rec.get("text", ""))
 
 
+NATIVE_STUB_NOTE = " ... (already reached you as a native message; peer_inbox all=true prints it in full)"
+NATIVE_STUB_CLIP = 80
+
+
+def _reached_natively(rec, done):
+    """Issue #920: proof that the lane already got this row's full text as a native SendMessage: a via=native copy the
+    mirror hook wrote after a successful send (`nativeOk`), or a linked peer_send row whose `same:<id>` the hook
+    recorded because the SendMessage text held the row's text. A row with no such proof prints in full."""
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("via") == "native":
+        return rec.get("nativeOk") is True
+    return rec.get("native") == "pending" and "same:%s" % rec.get("id") in done
+
+
+def inbox_stub(rec, now_s=None):
+    """The one-line form of a row that already reached the lane natively (issue #920): inbox_line's prefix, the first
+    line of the text clipped to NATIVE_STUB_CLIP characters, then NATIVE_STUB_NOTE."""
+    full = inbox_line(rec, now_s)
+    head = full[:len(full) - len(str(rec.get("text", "")))]
+    first = str(rec.get("text", "")).split("\n", 1)[0]
+    if len(first) > NATIVE_STUB_CLIP:
+        first = first[:NATIVE_STUB_CLIP]
+    return head + first + NATIVE_STUB_NOTE
+
+
 def _newest_unread_time(frm, to):
     """The send time of the newest unread inbox row from `frm` to `to`, for the typed pointer (#776), else None."""
     try:
@@ -5212,19 +5238,52 @@ def mirror(payload):
             return "skip: %r is not another fleet lane" % (ti.get("to"),)
         _check_name(to)
         pending = _oldest_pending(frm, to)
+        sent_ok = _send_succeeded(payload)  # issue #920: only a send the tool reported as done proves delivery
         if pending:
-            _append_line(os.path.join(state_dir(), "inbox", "%s.native" % to), pending)
+            native_file = os.path.join(state_dir(), "inbox", "%s.native" % to)
+            _append_line(native_file, pending)
+            held_text = _pending_text(to, pending)
+            if sent_ok and held_text and held_text in _unstamped(text):
+                _append_line(native_file, "same:%s" % pending)
             log("mirror %s -> %s linked to %s (native SendMessage after peer_send)" % (frm, to, pending))
             return "linked %s -> %s %s" % (frm, to, pending)
         ts = now()
         rec = {"id": "%s-%s-%d" % (ts, to, len(_read_lines(_inbox_path(to))) + 1), "at": ts, "from": frm,
                "to": to, "text": text, "via": "native"}
+        if sent_ok:
+            rec["nativeOk"] = True
         _append_line(_inbox_path(to), json.dumps(rec))
         log("mirror %s -> %s (native SendMessage)" % (frm, to))
         return "mirrored %s -> %s" % (frm, to)
     except Exception as e:
         log("mirror error: %s" % e)
         return "mirror error: %s" % e
+
+
+_SENT_STAMP = re.compile(r"^\[sent [^\]\n]*\] ")
+
+
+def _unstamped(text):
+    """A SendMessage text without a leading `[sent <...>] ` stamp."""
+    return _SENT_STAMP.sub("", text, count=1)
+
+
+def _send_succeeded(payload):
+    """True when the PostToolUse payload's tool_response reports success; an absent or other response is not proof."""
+    resp = payload.get("tool_response")
+    return isinstance(resp, dict) and resp.get("success") is True
+
+
+def _pending_text(to, rid):
+    """The text of the inbox row `rid` (None when it is not there, so no text can match it)."""
+    for ln in _read_lines(_inbox_path(to))[-200:]:
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and rec.get("id") == rid and isinstance(rec.get("text"), str) and rec["text"]:
+            return rec["text"]
+    return None
 
 
 def _oldest_pending(frm, to, max_age=1800):
@@ -6074,7 +6133,10 @@ def t_peer_inbox(args):
         if (load_roster().get(name) or {}).get("cli") == "opencode" and not args.get("all"):
             return "no unread messages (one that came as a [fleet message from ...] prompt is not repeated; all=true lists it)"
         return "no unread messages"
-    return "\n".join(inbox_line(m) for m in msgs)
+    if args.get("all"):
+        return "\n".join(inbox_line(m) for m in msgs)
+    done = _native_confirmed(name)  # issue #920: a row the lane already got as a native message is a stub
+    return "\n".join(inbox_stub(m) if _reached_natively(m, done) else inbox_line(m) for m in msgs)
 
 
 ALLOW_TYPES = ("pick", "edit", "own", "snooze", "refuse")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Issue #699: follow-ups in a finished lane's report that need the human's yes become one DECIDE call each,
-opened by ROUTE before it parks the lane. ROUTE's role text (both copies) and the fleet rules carry the rule; the
-worker close step does not change and never asks a lane to open them."""
+opened by ROUTE before it parks the lane. ROUTE's role text (both copies) carries the rule (#920 moved the fleet
+rules' copy there); the worker close step does not change and never asks a lane to open them."""
 import os
 import tomllib
 import unittest
@@ -42,11 +42,14 @@ class TestRouteFollowupCalls(unittest.TestCase):
         toml = followup_lines(instr)
         self.assertEqual(toml, md, "route.codex.toml carries the same rule line as route.md")
 
-    def test_fleet_rules_carry_the_rule(self):
-        hits = followup_lines(read("rules/AGENTS.fleet.md"))
-        self.assertEqual(len(hits), 1, "one follow-up rule line in rules/AGENTS.fleet.md")
-        self.assert_rule(hits[0], "rules/AGENTS.fleet.md")
-        self.assertIn("{{ROUTE}} opens", hits[0])
+    def test_fleet_rules_line_moved_to_route_md(self):
+        """#920: the fleet rules' copy (only ROUTE acts on it) moved verbatim into ROUTE's role text, joined onto the
+        lane-finishes bullet; every lane but ROUTE no longer loads it."""
+        self.assertEqual(followup_lines(read("rules/AGENTS.fleet.md")), [], "rules/AGENTS.fleet.md")
+        hits = followup_lines(read("roles/route.md"))
+        self.assertEqual(len(hits), 1, "one follow-up rule line in roles/route.md")
+        self.assert_rule(hits[0], "roles/route.md")
+        self.assertIn("ROUTE opens one call on DECIDE per follow-up", hits[0])
 
     def test_worker_close_step_unchanged(self):
         for rel in ("roles/worker.md",):
