@@ -155,6 +155,12 @@ run_leg TAFK_GATE_PARTS=8 TAFK_GATE_CONCURRENCY=3 TAFK_GATE_ARCH=amd64 -- "$SHA"
 check "knobs: amd64 machine under its own name, 8 parts, 3 at a time" \
   'has "orb create --isolated --isolate-network -u tafk -a amd64 ubuntu:26.04 tafk-gate-ubuntu2604-amd64" && has "args=$SHA 8 4 3 6600"'
 
+# 10b. issue #941: every flaky file a part's run_all retried into a pass is named with a "leg: FLAKY" line, and the leg still passes
+run_leg FAKE_FLAKY="test_a.py test_b.sh" -- "$SHA" "$T/logs-flaky"
+check "flaky: the leg passes and names each flaky file" 'pass_line && grep -qx "leg: FLAKY test_a.py" <<< "$OUT" && grep -qx "leg: FLAKY test_b.sh" <<< "$OUT" && grep -qx "leg: FLAKY test_a.py" "$T/logs-flaky/leg.log"'
+run_leg -- "$SHA" "$T/logs-noflaky"
+check "flaky: none, no FLAKY line" 'pass_line && ! grep -q FLAKY <<< "$OUT"'
+
 # 11. a TERM (the gate runner's timeout) still ends with the FAIL line
 FAKE_ORB_DIR="$T/box-term"; export FAKE_ORB_DIR; mkdir -p "$FAKE_ORB_DIR/home"
 cat > "$T/fakebin-slow-orbctl" <<'EOF'

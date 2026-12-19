@@ -57,6 +57,7 @@ case $mode in
   othersha) echo "GATE-LEG $leg PASS 0000000000000000000000000000000000000000 1s" ;;
   busy) echo "leg: STILL BUSY: machine m1 may still run run-x"; echo "GATE-LEG $leg FAIL $sha 1s"; exit 1 ;;
   passrc) echo "GATE-LEG $leg PASS $sha 1s"; exit 3 ;;
+  flaky) echo "leg: FLAKY test_b.sh"; echo "FLAKY test_a.py"; echo "run_all: FLAKY test_c.sh (noise)"; echo "GATE-LEG $leg PASS $sha 1s" ;;
   hang) sleep 300 & echo $! > "$STUB_OUT/$leg.child"; wait ;;
   machine) exec python3 "$STUB_MACHINE" "$sha" ;;
 esac
@@ -117,6 +118,11 @@ FAKE_RUN_ALL = """import json, os, sys
 out = os.environ["FAKE_RUN_ALL_OUT"]
 with open(out, "w") as f:
     json.dump({"argv": sys.argv[1:], "cwd": os.getcwd()}, f)
+if os.environ.get("FAKE_RUN_ALL_FLAKY"):
+    o = sys.argv[sys.argv.index("-o") + 1]
+    os.makedirs(o, exist_ok=True)
+    with open(os.path.join(o, "flaky.txt"), "w") as f:
+        f.write(os.environ["FAKE_RUN_ALL_FLAKY"].replace(" ", "\\n") + "\\n")
 sys.exit(int(os.environ.get("FAKE_RUN_ALL_RC", "0")))
 """
 
@@ -393,6 +399,44 @@ class ReleaseGate(unittest.TestCase):
         p = self.gate("run", "--legs", "mac", FAKE_RUN_ALL_RC="1", **env)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertEqual(self.leg_line(p.stdout, "mac").group(1), "FAIL")
+
+    def test_real_mac_leg_retries_failed_files_and_names_the_flaky_ones(self):
+        """issue #941: the mac leg runs run_all --retry-failed and prints a FLAKY line per file in its flaky.txt."""
+        fake = os.path.join(self.tmp, "run_all.json")
+        p = self.gate("run", "--legs", "mac", FAKE_RUN_ALL_OUT=fake, FLEET_RELEASE_GATE_MAC_LEG="", FLEET_TEST_SLOTS="1",
+                      FAKE_RUN_ALL_FLAKY="test_x.sh test_y.py")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        with open(fake) as f:
+            self.assertIn("--retry-failed", json.load(f)["argv"])
+        self.assertEqual(self.record()["legs"]["mac"]["flaky"], ["test_x.sh", "test_y.py"])
+        self.assertRegex(p.stdout, rf"(?m)^GATE-FLAKY mac {self.sha} test_x\.sh test_y\.py$")
+
+    def test_flaky_files_reach_the_record_the_verdict_status_and_the_history(self):
+        """issue #941: a leg's FLAKY lines (with or without the linux leg's "leg: " prefix) go into its record, a
+        GATE-FLAKY line, the GATE verdict line, status, and one history row per file; run_all's own lines do not."""
+        p = self.gate("run", STUB_MODE_linux="flaky")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        rec = self.record()
+        self.assertEqual(rec["legs"]["linux"]["flaky"], ["test_a.py", "test_b.sh"])
+        self.assertEqual(rec["legs"]["mac"]["flaky"], [])
+        self.assertEqual(rec["overall"], "PASS")
+        self.assertRegex(p.stdout, rf"(?m)^GATE-FLAKY linux {self.sha} test_a\.py test_b\.sh$")
+        self.assertNotRegex(p.stdout, r"(?m)^GATE-FLAKY mac ")
+        self.assertRegex(p.stdout, rf"(?m)^GATE PASS {self.sha} \S+ \(FLAKY: linux test_a\.py test_b\.sh\)$")
+        self.leg_line(p.stdout, "linux")
+        st = self.gate("status", self.sha)
+        self.assertEqual(st.returncode, 0, st.stdout)
+        self.assertRegex(st.stdout, rf"(?m)^GATE-FLAKY linux {self.sha} test_a\.py test_b\.sh$")
+        with open(os.path.join(self.state, "release-gate", "flaky.jsonl")) as f:
+            rows = [json.loads(l) for l in f]
+        self.assertEqual(sorted((r["leg"], r["file"], r["sha"]) for r in rows),
+                         [("linux", "test_a.py", self.sha), ("linux", "test_b.sh", self.sha)])
+
+    def test_a_gate_with_no_flaky_file_says_nothing_about_flaky(self):
+        p = self.gate("run")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("FLAKY", p.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "release-gate", "flaky.jsonl")))
 
     def test_mac_leg_runs_in_a_test_slot_with_its_jobs_share(self):
         """issue #675: the real mac leg runs under fleet test-slot run, so its run_all gets the slot's -j share
