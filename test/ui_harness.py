@@ -32,10 +32,14 @@ if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
 
+# Each names a place outside the test's HOME where `fleet burn` finds the host's own transcripts.
+HOST_HOMES = ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_DATA_HOME")
+
+
 def clean_env(extra=None):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("FLEET_") and not k.startswith("TMUX") and not k.startswith("CLAUDE_CODE_")
-           and k != "CLAUDECODE"}
+           and k != "CLAUDECODE" and k not in HOST_HOMES}
     env.update(extra or {})
     return env
 
