@@ -986,7 +986,7 @@ class LanesView(BurnView):
         files = relay_lines(m, width)
         if files:  # Q1272: above the parked lines; no item, so the selection never lands on it
             import fleet_burn_pane as bp
-            kind = {"head": "head", "more": "dim", "done": "dim", "failed": "park-wait", "stalled": "park-wait"}
+            kind = {"head": "head", "more": "dim", "done": "dim", "failed": "file-bad", "stalled": "file-wait"}
             block = [bp.tag(kind.get(st, "plain"), fit(t, width)) for t, st in files] + [bp.tag("plain", "")]
             at = next((i for i, ln in enumerate(out) if getattr(ln, "kind", "") in ("park", "park-wait", "park-old")),
                       len(out))
