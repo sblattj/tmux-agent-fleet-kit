@@ -58,9 +58,11 @@ class Recs(tw.WaitingOnYou):
         return line
 
     def take_all(self, width=100):
-        line = next((ln for ln in self.recs(width) if ln.startswith("Take all")), None)
-        self.assertIsNotNone(line, "\n".join(self.simple(width)))
-        return line
+        """The Take all line with its wrapped parts joined."""
+        recs = self.recs(width)
+        at = next((i for i, ln in enumerate(recs) if ln.startswith("Take all")), None)
+        self.assertIsNotNone(at, "\n".join(self.simple(width)))
+        return " ".join(ln.strip() for ln in recs[at:])
 
     def frame(self, width=100):
         return "\n".join(self.simple(width))
@@ -185,6 +187,30 @@ class Recs(tw.WaitingOnYou):
         text = " ".join(self.recs())
         for q in ("Q40", "Q41", "Q42"):
             self.assertIn(q, text.split("Take all", 1)[1], "Take all names what it leaves for your own pick")
+
+    def test_an_impact_that_posts_holds_a_mild_worded_rec(self):
+        """The option says only "go ahead"; its impact says what goes out. No flag: the impact alone holds it."""
+        self.open_call("Q45", [opt("a", "go ahead", rec=True, impact="the reply goes out on the PR thread."),
+                               opt("b", "hold")])
+        self.open_call("Q46", [opt("a", "yes", rec=True, impact="the PR merges into the trunk."), opt("b", "hold")])
+        self.open_call("Q47", [opt("a", "go ahead", rec=True, irreversible=False, impact="the draft is merged into "
+                                    "the local notes file."), opt("b", "hold")])
+        self.model()
+        take = self.take_all().split(":", 1)[1].split("(")[0].split()
+        self.assertNotIn("45a", take)
+        self.assertNotIn("46a", take)
+        self.assertIn("47a", take, "the asker's own irreversible: false still wins")
+        self.assertTrue(self.line_of("Q45").startswith("! "))
+        self.assertTrue(self.line_of("Q46").startswith("! "))
+
+    def test_an_impact_with_terminal_escapes_draws_plain(self):
+        self.open_call("Q48", [opt("a", "start a lane", rec=True, impact="a lane \x1b[31mstarts\x1b[0m\x07 now."),
+                               opt("b", "hold")])
+        self.model()
+        line = self.line_of("Q48")
+        self.assertNotIn("\x1b", line)
+        self.assertNotIn("\x07", line)
+        self.assertIn("a lane starts now.", line)
 
     def test_no_safe_rec_says_so(self):
         self.open_call("Q44", [opt("a", "send it", rec=True), opt("b", "hold")])

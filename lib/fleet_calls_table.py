@@ -491,7 +491,9 @@ def lc_entry(e, row=None, now=None):
     # issue #947: the rec option as stored (impact and the irreversible flag survive only there), for the info
     # pane's RECS line and its Take all, which leaves out a rec that posts or sends (the pick path's own test)
     raw = next((o for o in mesh.option_list(row) if o["letter"] == e["rec"]), None) if row and e["rec"] else None
-    rec_posts = bool(rec and stale.option_irreversible(raw or dict(rec), row or None))
+    rec_posts = bool(rec and (stale.option_irreversible(raw or dict(rec), row or None) or (
+        raw and raw.get("impact") and not isinstance(raw.get("irreversible"), bool)
+        and stale.option_irreversible({"text": raw["impact"]}))))  # the impact saying it posts holds it too
     return {"id": e["id"], "age": e["age"], "stale": e["stale"], "question": e["question"], "rec": e["rec"],
             "recText": rec_text, "recImpact": (raw or {}).get("impact"), "recPosts": rec_posts, "asker": e.get("asker"), "askers": mesh.decision_askers(row) if row else [],
             "options": [{"letter": o["letter"], "text": o["text"], "downside": o.get("downside") or None}

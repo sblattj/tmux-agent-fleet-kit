@@ -184,6 +184,15 @@ def _num(cid):
     return int(d) if d else 0
 
 
+def _plain(text):
+    """An asker's words for the pane: terminal escapes and control characters out, spaces folded."""
+    try:
+        from fleet_decide_queue import plain
+        return plain(text)
+    except Exception:
+        return " ".join("".join(ch for ch in str(text or "") if ch.isprintable() or ch.isspace()).split())
+
+
 def recs(m):
     """Issue #947: what taking each open call's rec does, from the calls model (None when it can't be read).
     {"rows": [{id, rec, text, posts, impact}] (not stale, by number), "stale": [ids], "take": ["12a"], "held": [ids]
@@ -201,13 +210,13 @@ def recs(m):
             stale_ids.append(cid)
             continue
         rec = c.get("rec")
-        impact = " ".join(str(c.get("recImpact") or "").split())
+        impact = _plain(c.get("recImpact"))
         if not rec:
             text = "no rec"
         elif impact:
             text = impact
         else:
-            text = "%s (no impact line)" % (c.get("recText") or "rec %s" % rec)
+            text = "%s (no impact line)" % (_plain(c.get("recText")) or "rec %s" % rec)
         rows.append({"id": cid, "rec": rec, "text": text, "posts": bool(rec and c.get("recPosts", True)),
                      "impact": bool(impact)})
     take = ["%d%s" % (_num(r["id"]), r["rec"]) for r in rows if r["rec"] and not r["posts"]]

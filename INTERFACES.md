@@ -578,7 +578,8 @@ fleet decisions lc [--json] [--width N] [--topic NAME] [--by subject|topic]   re
                                          --json: {"calls":[{id, age, stale, question, rec, recText, asker, askers, options[{letter,text,downside}],
                                          pickVersion, group, groupTitle, dueAt, dueSoon, dueIn, posts, unchecked (count), urgent, cheap,
                                          recImpact (the rec option's impact or null), recPosts (the rec acts outside the
-                                         fleet: option_irreversible, #947)}],
+                                         fleet: option_irreversible on it, or on its impact when it has no
+                                         irreversible flag, #947)}],
                                          "groups":[{id, title, askers, calls (the call objects), batch, batchExpands, staleCount, cheap (ids)}],
                                          "closedOnDesk":[ids]}; calls stays flat in ll order, groups nests the same objects.
 fleet decisions lr [--json] [--width N] [--topic NAME]   read-only, any role (#758): the ll calls (same set, same order, same footer for calls
