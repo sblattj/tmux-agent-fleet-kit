@@ -1042,6 +1042,20 @@ DECIDE never read WATCH's `fleet send` lines. `roles/decide.claude.json` runs `f
 is idle; when an inbox line needs a wake (unread past `max(cursor, woken)`, not self-sent, not delivered natively,
 outside the native grace) it records the wake (`wake/<name>.woken`) and exits 2 with `[fleet] DECIDE has N unread inbox
 message(s), latest from X. Run peer_inbox ...`, which Claude Code shows as a system reminder and answers with a turn.
+**The doorbell carries the lines (issue #971).** A wake used to cost two full-context requests, one only to call
+`peer_inbox`. Now the wake text holds every unread row past the read cursor as `peer_inbox` prints them (`inbox_text`,
+natively delivered rows as stubs), says they are already read and not to call `peer_inbox`, frames them as peer
+messages, and ends with a `[carry-<hex>]` token on its last line (a wake Claude Code cut has none). All or nothing: over `FLEET_REWAKE_CARRY_MAX` characters
+(default 4000; 0 turns carrying off), on an OpenCode lane, or when the masker can't load, it is the plain pointer. Payment
+card numbers (13 to 19 digits passing the Luhn check) and spans matching `fleet_listen.SECRET_PATTERNS` are replaced by
+`(card number masked)` / `(secret masked)` in the wake only; the inbox keeps the original. The cursor moves in a second
+step: `wake/<name>.carry` records `{token, from, upto}`, and the next hook run (the Stop that ends the woken turn) reads
+the last 16 MB of the payload's `transcript_path`; the token there moves the cursor to `upto` and clears the notice.
+No token there, or no transcript to read, was a lost wake: the cursor stays, `woken` goes back to `from` so the lines
+ring again, and after 2 lost carried wakes the next wake is the plain pointer (then carrying is tried again). An error
+while carrying falls back to the pointer, and a damaged `.carry` record is dropped, so the doorbell still rings.
+`fleet.log` (whose lines `log()` also writes to stderr, ahead of the wake) records the line count, never the carried
+text or the token. A masked span: plain `peer_inbox` prints it in full until the woken turn ends.
 No keys are typed, and half-typed input stays put (PROVEN 2.1.332 in an interactive session; Claude Code kills a hook
 at its timeout with no wake, so before `FLEET_REWAKE_MAX` it exits 2 once with a `re-arm` line that needs no action).
 `wake/<name>.rewake.pid` names the live waiter; a newer one (the next Stop) takes over and the old one exits 0. A headless run (`CLAUDE_CODE_ENTRYPOINT` starting `sdk`,

@@ -101,9 +101,13 @@ class Doorbell(Base):
 
     def test_woken_lines_do_not_wake_again_and_the_waiter_rearms_quietly(self):
         self.put("DECIDE", "WATCH", "FYI one")
-        self.assertEqual(mesh.rewake("DECIDE")[0], 2)
+        code, text = mesh.rewake("DECIDE")
+        self.assertEqual(code, 2)
+        seen = {"transcript_path": os.path.join(self.tmp, "session.jsonl")}  # issue #971: the wake reached the model
+        with open(seen["transcript_path"], "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"content": text}}) + "\n")
         t0 = time.time()
-        code, text = mesh.rewake("DECIDE")  # same unread line, already rung for: waits, then the quiet re-arm
+        code, text = mesh.rewake("DECIDE", seen)  # same unread line, already rung for: waits, then the quiet re-arm
         self.assertEqual(code, 2)
         self.assertIn("re-arm", text)
         self.assertGreaterEqual(time.time() - t0, 0.9)
