@@ -85,10 +85,13 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     line: Send cards: N ID VERSION; ... (the receipts for --send-card). Exit 3 when a
                                     draft was held or skipped. Never sends, approves, stages or copies; the cite
                                     re-check can turn a draft whose cite moved stale and ask its owner, as tick does
-  fleet outbox ll [--all] [--json]  every unsent message: id, chat, state, age, flags, one line of text (local only).
-                                    --json from a lane (#777): full ids, state, app, chat, topic, owner, created,
-                                    updated, staged and sent times, messageId, age, flags, mine; line and text only on
-                                    the lane's own drafts. DECIDE, OUTBOX and the human get the whole ledger rows
+  fleet outbox ll [--all] [--json]  every unsent message: id, chat, state, age, flags, rec, one line of text (local
+                                    only). rec (#952): one line on what comes next, from the status entry and the flags
+                                    (ready: the human's send N in DECIDE; hold: ...; copy: ...; wait: ...; none: ...),
+                                    text only, never an action. --json from a lane (#777): full ids, state, app, chat,
+                                    topic, owner, created, updated, staged and sent times, messageId, age, flags, mine,
+                                    rec; line and text only on the lane's own drafts. DECIDE, OUTBOX and the human get
+                                    the whole ledger rows, plus rec
   fleet outbox show ID [--json | --body --version V]
                                     --body prints a preview version's full text locally
   fleet outbox sync [--json]        reconcile against the chat app through the adapter: states, sent message ids,
@@ -1597,7 +1600,8 @@ def lane_row(m, x, viewer):
     row = {k: m.get(k) for k in LANE_FIELDS}
     owner = m.get("from")
     mine = bool(viewer) and owner == viewer
-    row.update(owner=owner, age=x["age"], flags=x["flags"], mine=mine, line=x["line"] if mine else "", text=None)
+    row.update(owner=owner, age=x["age"], flags=x["flags"], mine=mine, line=x["line"] if mine else "", text=None,
+               rec=x.get("rec", ""))
     if mine and living.local(m):
         try:
             with open(body_path(m["id"]), encoding="utf-8") as f:
@@ -1607,6 +1611,75 @@ def lane_row(m, x, viewer):
     return row
 
 
+# issue #952: one line per draft saying what comes next, for `ll` and its --json. Derived from the status entry
+# (fleet_decide_send.describe) and the ll flags, never written by anyone. Text only: a send is still the human's typed
+# send N in DECIDE, and the table prints in OUTBOX's pane, so a send word is only ever named with DECIDE (#590).
+RESTAGE = (("changed-since-staged", "hold: changed since staged; stage it again"),
+           ("dup-chat", "hold: another draft is open in this chat"),
+           ("replied-since-staged", "hold: a reply came in since staging; its owner re-checks it"))
+DAMAGED_REC = "hold: damaged row; fleet outbox show ID says where"
+
+
+def rec_line(m, entry, fl):
+    st = m.get("state")
+    if st == "sent":
+        return "none: sent"
+    if st == "dropped":
+        return "none: dropped"
+    if not entry:
+        return "none: nothing to send"
+    es = entry.get("state")
+    n = entry.get("number") if type(entry.get("number")) is int else None
+    if es == "unreadable":
+        return "hold: can't be read; fleet outbox show ID"
+    if es == "sending":
+        return "wait: sending now"
+    if es == "unclear":
+        return "hold: delivery unclear; check the chat, then sent N or not sent N in DECIDE"
+    if es == desk.COMBINE:
+        return "hold: texts waiting to be combined"
+    if st == "stale":
+        return "hold: stale; its owner re-checks it"
+    if es == "not verified":
+        return "hold: not verified yet"
+    for flag, text in RESTAGE:
+        if flag in fl:
+            return text
+    if es == "copy":
+        return "copy: the human pastes it, then sent %d in DECIDE" % n if n else "copy: waits on DECIDE's card"
+    if es == "approved":
+        return "wait: approved; OUTBOX sends it"
+    if es == "expired":
+        return "ready: approval expired; the human's send %d in DECIDE again" % n if n else "hold: approval expired"
+    if es == desk.OLD:
+        return "hold: old approval; waits on a new card in DECIDE"
+    if entry.get("stopped"):
+        return "hold: not sent, %s; it needs a new card" % entry["stopped"]
+    if n:
+        return "ready: the human's send %d in DECIDE" % n
+    return "hold: waits on DECIDE's card number"
+
+
+def add_recs(rs, more):
+    """Put `rec` on each listed row. Reads only: approvals and outbox.json are loaded once; one that can't be read
+    blocks nothing here, it only makes the recs say less, as `fleet outbox status` does."""
+    try:
+        approvals, damaged = approval_history()
+        blocked = {owner for _, owner in damaged}
+    except (Fail, RecursionError):
+        approvals, blocked = [], {None}
+    try:
+        cfg = load_config()
+    except (Fail, RecursionError, OSError, ValueError):
+        cfg = None
+    for m, x in zip(rs, more):
+        try:
+            entry = desk.describe(m["id"], m, approvals, blocked, cfg)
+        except Exception:  # whatever is wrong with this draft, the others still get their rec
+            entry = {"state": "unreadable"}
+        x["rec"] = rec_line(m, entry, x.get("flags") or [])
+
+
 def cmd_ll(a):
     if a.json:
         kind, viewer = ll_viewer()
@@ -1614,30 +1687,34 @@ def cmd_ll(a):
             # read-only: no lock (the ledger is replaced whole, so a read sees one version) and no snapshot cleanup
             d = load_ledger()
             rs = rows(d, a.all)
-            print(json.dumps([lane_row(m, living.listed(m, d), viewer) for m in rs]
+            more = [living.listed(m, d) for m in rs]
+            add_recs(rs, more)
+            print(json.dumps([lane_row(m, x, viewer) for m, x in zip(rs, more)]
                              + [{"id": mid, "state": "damaged", "flags": ["damaged"], "mine": False, "line": "",
-                                 "text": None} for mid in sorted(d.damaged)], indent=1))
+                                 "text": None, "rec": DAMAGED_REC} for mid in sorted(d.damaged)], indent=1))
             return 0
     with Locked():
         clean_snapshots()
         d = load_ledger()
     rs = rows(d, a.all)
     more = [living.listed(m, d) for m in rs]
+    add_recs(rs, more)
     if a.json:
         print(json.dumps([dict(m, **x) for m, x in zip(rs, more)]
-                         + [{"id": mid, "chat": None, "state": "damaged", "flags": ["damaged"], "line": "", "age": "?"}
-                            for mid in sorted(d.damaged)], indent=1))
+                         + [{"id": mid, "chat": None, "state": "damaged", "flags": ["damaged"], "line": "", "age": "?",
+                             "rec": DAMAGED_REC} for mid in sorted(d.damaged)], indent=1))
         return 0
     if not rs and not d.damaged:
         print("outbox: nothing unsent" if not a.all else "outbox: empty")
         return 0
-    print("%-22s %-20s %-9s %5s  %-24s %s" % ("ID", "CHAT", "STATE", "AGE", "FLAGS", "TEXT"))
+    row = "%-22s %-20s %-9s %5s  %-24s %-44s %s"
+    print(row % ("ID", "CHAT", "STATE", "AGE", "FLAGS", "REC", "TEXT"))
     cell = living.cell
     for m, x in zip(rs, more):
-        print("%-22s %-20s %-9s %5s  %-24s %s" % (cell(m["id"], 22), cell(m.get("chat"), 20) or "?", m["state"], x["age"],
-                                                 cell(",".join(x["flags"])) or "-", cell(x["line"], 60)))
+        print(row % (cell(m["id"], 22), cell(m.get("chat"), 20) or "?", m["state"], x["age"],
+                     cell(",".join(x["flags"])) or "-", cell(x["rec"], 44), cell(x["line"], 60)))
     for mid in sorted(d.damaged):
-        print("%-22s %-20s %-9s %5s  %-24s %s" % (cell(mid, 22), "?", "damaged", "?", "damaged", "set aside, fleet outbox show ID says where"))
+        print(row % (cell(mid, 22), "?", "damaged", "?", "damaged", cell(DAMAGED_REC, 44), "set aside"))
     # issue #590: this prints in OUTBOX's pane, so it names no word for the human to type here
     print("%d unsent; each is approved or dropped in DECIDE, on its card" % sum(1 for m in rs if m["state"] in OPEN))
     if d.damaged:
