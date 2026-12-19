@@ -153,7 +153,8 @@ Right PageUp PageDown Home End C-c C-d C-l C-u C-r Space`. A literal is at most 
    "options": [{"letter": "a", "text": "build on that split", "rec": true, "downside": null},
                {"letter": "b", "text": "Tauri calls tmux directly", "rec": false, "downside": null}],
    "openedAt": "2026-12-01T03:31:22Z", "refreshedAt": null, "ageText": "asked 3h ago, not refreshed", "stale": false,
-   "ttl": "24h", "dueAt": "2026-12-02T03:31:22Z", "subject": null, "sourceTag": null, "policy": null,
+   "ttl": "24h", "dueAt": "2026-12-02T03:31:22Z", "subject": null, "sourceTag": null,
+   "version": "64542408d9c16b9c0d8baaf6c5d37ebd", "policy": null,
    "allow": ["pick", "edit", "own", "snooze", "refuse"]}],
  "snoozed": 1, "notify": true, "retries": [
   {"id": "Q340", "question": "Keep the old name?", "verbatim": "340a", "relayedTo": ["demo-api"], "badge": "failed"}]}
