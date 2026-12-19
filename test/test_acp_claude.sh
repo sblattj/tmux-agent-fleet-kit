@@ -19,6 +19,8 @@ export FLEET_CLAUDE_BIN=$HERE/stubs/claude
 export FLEET_DIR=$T
 export FLEET_NO_DESKS=1
 export FLEET_CLAUDE_HOME=$T/claude-home
+export FLEET_CONFIG_DIR=$T/config  # no roles.toml: the box's own artifact_tool would change the meta checked here
+unset FLEET_ROLES_FILE
 export FLEET_STOP_WAIT=1
 export FLEET_ACP_STOP_WAIT=2
 export FLEET_ACP_START_T=30
@@ -60,6 +62,7 @@ t "meta: no mesh in mcpServers next to plugin-dir, and no --mcp-config (the plug
 t "config: mode bypassPermissions" bash -c 'jq -e ".mode == \"bypassPermissions\"" <<< "$1"' _ "$cfg"
 out=$("$FLEET" launch --dry-run --cli claude --dir "$T" --transport acp --env FOO296=bar m2 prompt "$T/first.txt" 2>&1)
 t "meta: --env pairs join the meta env" bash -c 'printf "%s" "$1" | grep -q "\"FOO296\": \"bar\""' _ "$out"
+t "meta: the Artifact tool is left out (#976)" bash -c 'printf "%s" "$1" | grep -q "\"CLAUDE_CODE_DISABLE_ARTIFACT\": \"1\""' _ "$out"
 # issue #318: the probe role over ACP, claude only (#301 Q2 proved the tools allowlist there). Each probe lane name is a
 # registered probe row, so a refusal below is the transport gate, never launch-check.
 mkdir -p "$FLEET_STATE/decide"

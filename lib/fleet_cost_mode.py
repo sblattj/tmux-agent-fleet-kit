@@ -16,7 +16,7 @@ The preset itself (model sonnet, wake event/expiry, idle_park 15m, inbox 10m und
 applied in fleet_roles.explain(), between roles.toml and the kit, for the parts that are on: a CLI flag beats
 roles.toml beats the preset beats the kit. The mode never edits roles.toml and never touches a running lane.
 The auto part also skips WATCH's scheduled suggested-repo refresh and its repo questions. With any parts on, the
-spend guard, the Artifact tool drop and the fresh reopen past cost_fresh_context_tokens apply (none changes a model).
+spend guard, the Artifact tool drop (whatever roles.toml artifact_tool says, #976) and the fresh reopen past cost_fresh_context_tokens apply (none changes a model).
 
 State: $FLEET_STATE/cost-mode.json {"on", "since", "by", "parts": [...], "autoPrior": {"watch": ENTRY|null, ...}}
 (autoPrior only while the auto part is on; a file with no parts, from before #267, reads as the default set).

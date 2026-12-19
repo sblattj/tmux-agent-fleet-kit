@@ -45,7 +45,7 @@ cat > "$FLEET_CLAUDE_HOME/projects/test/$sid.jsonl" <<'JSON'
 JSON
 jq -n --arg dir "$T/work" --arg sid "$sid" --arg goal "$goal" '
   {MV419:{name:"MV419",role:"worker",status:"parked",mode:"goal",cli:"claude",dir:$dir,goalFile:$goal,
-  session_id:$sid,model:"opus",effort:"high",effortSource:"flag",modelSource:"flag",items:["example/repo#1"]}}' > "$FLEET_STATE/roster.json"
+  session_id:$sid,model:"opus",effort:"high",effortSource:"flag",modelSource:"flag",items:["example/repo#1"],keepTools:"Artifact",blockedTools:"Workflow,ScheduleWakeup,ReportFindings"}}' > "$FLEET_STATE/roster.json"
 cp "$FLEET_STATE/roster.json" "$T/before"
 
 row() { jq -er --arg name "$1" "$2" "$FLEET_STATE/roster.json"; }
@@ -67,6 +67,7 @@ while [ "$#" -gt 0 ]; do
     *) shift ;;
   esac
 done
+printf '%s\n' "${CLAUDE_CODE_DISABLE_ARTIFACT-unset}" > "$FLEET_STATE/$FLEET_NAME.artifact"
 printf '{"pid":%s,"sessionId":"%s","status":"idle"}\n' "$$" "$sid" > "$config/sessions/$$.json"
 transcript=$config/projects/test/$sid.jsonl
 if [[ ${1:-} = "/goal "* && ! -f "$FLEET_STATE/no-claude-goal" ]]; then
@@ -147,6 +148,7 @@ rm "$FLEET_STATE/no-claude-goal"
 out=$("$FLEET" move MV419 --back 2>&1) || true
 printf '%s\n' "$out"
 verdict 'return activates a goal in the original Claude session' grep -q "^OK moved .*to=claude session=$sid goal=active" <<< "$out"
+verdict 'a lane that kept the Artifact tool has it after the round trip (#976)' test "$(cat "$FLEET_STATE/MV419.artifact")" = 0
 verdict 'return handoff contains the intervening Codex work' grep -q 'Finished the intervening Codex work' "$FLEET_STATE/handoff/MV419.md"
 verdict 'Codex session remains available for another return' test "$(row MV419 '.[$name].cliMoves[-1].session_id')" = "$codex_sid"
 
@@ -186,8 +188,18 @@ verdict 'return explicitly wakes Codex to read its inbox' \
 verdict 'the updated handoff line waits in the inbox the wake points to (#705)' \
   jq -e 'select(.text | contains("updated CLI handoff"))' "$FLEET_STATE/inbox/MV419.jsonl"
 verdict 'park Codex before the failure cases' "$FLEET" park MV419 --force --no-compact
+# #976: without a kept tool the same return starts Claude without it
+python3 - "$FLEET_STATE/roster.json" <<'PY_KEEP'
+import json, sys
+rows = json.load(open(sys.argv[1]))
+for row in [rows["MV419"], *rows["MV419"]["cliMoves"]]:
+    if "keepTools" in row:
+        row["keepTools"] = ""
+json.dump(rows, open(sys.argv[1], "w"))
+PY_KEEP
 # The failure controls below need a parked source on the other CLI.
 verdict 'restore Claude as the source of the failure controls' "$FLEET" move MV419 --back
+verdict 'a move to Claude leaves the Artifact tool out by default (#976)' test "$(cat "$FLEET_STATE/MV419.artifact")" = 1
 verdict 'park Claude before the failure cases' "$FLEET" park MV419 --force --no-compact
 
 # issue #701: a person types into the box while the kit's /goal waits after a dropped Enter. Whatever the kit then

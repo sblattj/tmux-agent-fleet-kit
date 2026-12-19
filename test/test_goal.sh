@@ -36,6 +36,7 @@ expect "new records reportTo" jq -e '.reportTo == "ORCHESTRATOR"' "$g"
 expect "new has all required keys" jq -e 'has("goal") and has("phases") and has("nextAction") and has("done") and has("openCalls") and (has("openForHuman")|not) and has("decisions") and has("gates") and has("mustNot") and has("changelog")' "$g"
 
 jq '.keepTools=["Workflow"]' "$g" > "$g.kt" && expect "check accepts keepTools [Workflow]" "$GOAL" check "$g.kt"
+jq '.keepTools=["Artifact"]' "$g" > "$g.kt" && expect "check accepts keepTools [Artifact] (#976)" "$GOAL" check "$g.kt"
 jq '.keepTools=["Bogus"]' "$g" > "$g.kt" && expect_not "check refuses an unknown keepTools entry" "$GOAL" check "$g.kt"
 jq '.keepTools="Workflow"' "$g" > "$g.kt" && expect_not "check refuses a non-list keepTools" "$GOAL" check "$g.kt"
 # issue #147: optional integer complexity 1..10 (cost mode: a worker goal this complex gets the top model)
