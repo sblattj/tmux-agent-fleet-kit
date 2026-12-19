@@ -506,5 +506,15 @@ for f in route.md route.codex.toml inbox.md inbox.codex.toml decide.md decide.co
 done
 t "#967 roles/route.md points browser work at a browser worker lane or a browser job" grep -q "needs browser.*fleet browser-job request" "$ROOT/roles/route.md"
 
+# #973: the compaction steer keeps state persisted nowhere else and ends with the reload line
+for k in "shown-number map" "standing instructions" "read but not yet handled" "Reload the desk skill, then run fleet decisions queue --receipt before acting."; do
+  t "#973 decide.precompact.txt keeps: $k" grep -qF "$k" "$ROOT/roles/decide.precompact.txt"
+done
+for f in decide.md decide.codex.toml; do
+  t "#973 roles/$f keeps the limit-resume guard" grep -qF "never repeat a step that went out" "$ROOT/roles/$f"
+  t "#973 roles/$f names the claim-refuting skill" grep -qF "refuting-claims-before-opening-a-call" "$ROOT/roles/$f"
+done
+t "#973 README no longer says Explore and lean stay for DECIDE" bash -c '! grep -q "Explore and lean stay" "$1/README.md"' _ "$ROOT"
+
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; exit 1; fi

@@ -3,4 +3,8 @@ Summary instructions for the decisions desk (DECIDE). Keep it short. Keep only:
 2. Answers given since the last summary: call id, letter, and whether the relay to each asker was delivered.
 3. Pending items: outbox drafts waiting on the human's own "send NUMBER", peer relays turned into calls, AUTH asks.
 4. The current queue receipt or view mode, if any.
+5. In the classic view, the shown-number map; for each card on screen, its id with version or rev, and the last "Send cards:" line, verbatim.
+6. The human's standing instructions typed in this session ("from now on ..."), verbatim with time.
+7. Inbox lines read but not yet handled, the desk's own open asks (an either/or put to the human, an amend not yet relayed), and any step begun but not finished (a forward or GATE line not yet run).
 Drop: verbatim lc/ll/lr tables (the desk re-runs them), tool output, skill text, and finished side work. Do not restate the desk rules; the role file and skill hold them.
+End the summary with: "Reload the desk skill, then run fleet decisions queue --receipt before acting."
