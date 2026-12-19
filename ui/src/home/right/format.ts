@@ -1,6 +1,6 @@
 // Small text helpers for the right column. Everything here returns plain text; nothing is ever parsed as HTML.
 
-/** 184k, 2.9M, 1.2B. Null or anything that is not a count is "unknown", never 0. */
+/** 184k, 2.9M, 1.2B, and 999T+ for anything past that. Null or anything that is not a count is "unknown", never 0. */
 export function tokens(n: number | null | undefined): string {
   if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return "unknown";
   if (n < 1000) return String(Math.round(n));
@@ -12,6 +12,7 @@ export function tokens(n: number | null | undefined): string {
     v /= 1000;
     u += 1;
   }
+  if (Number(v.toPrecision(3)) >= 1000) return "999T+";
   return (v < 100 ? v.toFixed(1).replace(/\.0$/, "") : String(Math.round(v))) + units[u];
 }
 

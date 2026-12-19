@@ -20,17 +20,19 @@ export function Tokens(p: TokensProps): JSX.Element {
   const has = d !== null && (TILES.some((t) => d[t.key]) || (!d.loading && p.error === null));
   return (
     <RightPanel label="Tokens" cmd="fleet burn" state={p} has={has}>
-      <dl className="right-tiles">
-        {TILES.map((t) => {
-          const text = tokens(d?.[t.key]?.total);
-          return (
-            <div className="right-tile" key={t.key}>
-              <dt title={t.long}>{t.label}</dt>
-              <dd className={text === "unknown" ? "right-unknown" : undefined}>{text}</dd>
-            </div>
-          );
-        })}
-      </dl>
+      <div className="right-burn">
+        <dl className="right-tiles">
+          {TILES.map((t) => {
+            const text = tokens(d?.[t.key]?.total);
+            return (
+              <div className="right-tile" key={t.key}>
+                <dt title={t.long}>{t.label}</dt>
+                <dd className={text === "unknown" ? "right-unknown" : undefined}>{text}</dd>
+              </div>
+            );
+          })}
+        </dl>
+      </div>
     </RightPanel>
   );
 }
