@@ -50,12 +50,15 @@ case ${1:-} in
   --status) [ -f "$W/installed" ] && { echo "Default Version: 2"; exit 0; }; echo "WSL is not installed"; exit 1 ;;
   -l) [ -f "$W/installed" ] || exit 1; [ -f "$W/pending" ] && [ ! -f "$W/quiet" ] && exit 255; printf '  NAME      STATE           VERSION\n'
       [ -f "$W/distros" ] && while read -r n v; do printf '* %s    Stopped         %s\n' "$n" "$v"; done < "$W/distros"; exit 0 ;;
-  --set-default-version) [ -f "$W/pending" ] && [ ! -f "$W/quiet" ] && exit 255; echo "$2" > "$W/defver"; exit 0 ;;
+  --set-default-version) [ "$2" = 1 ] && [ -f "$W/nowsl1" ] && { echo "Error code: Wsl/WSL_E_WSL1_NOT_SUPPORTED"; exit 255; }; [ -f "$W/pending" ] && [ ! -f "$W/quiet" ] && exit 255; echo "$2" > "$W/defver"; exit 0 ;;
   --shutdown|--terminate) exit 0 ;;
   --install)
     echo "WSL-SAYS installing"  # real wsl.exe prints progress; it must reach the screen, not the exit code
+    if [ "${3:-}" = --enable-wsl1 ] && [ ! -f "$W/wsl1stuck" ]; then rm -f "$W/nowsl1"; fi
     if [ "${2:-}" = --no-distribution ]; then touch "$W/installed"; [ -f "$W/reboot" ] && touch "$W/pending"; exit 0; fi
     if [ "${2:-}" = -d ] && [ -f "$W/pending" ]; then echo "Changes will not be effective until the system is rebooted."; exit 0; fi
+    if [ "${2:-}" = -d ] && [ "${6:-}" = 1 ] && [ -f "$W/nowsl1" ]; then
+      printf 'Downloading: Ubuntu\nError code: Wsl/WSL_E_WSL1_NOT_SUPPORTED\nIf this error was unexpected, see https://github.com/microsoft/WSL/issues\n'; exit 255; fi
     if [ "${2:-}" = -d ]; then v=2; [ "${5:-}" = --version ] && v=$6; echo "$3 $v" >> "$W/distros"; exit 0; fi
     exit 1 ;;
   -d)
@@ -388,6 +391,19 @@ label="-Wsl1 sets default version 1"; check grep -qx 1 "$W/defver"
 label="-Wsl1 installs Ubuntu as WSL 1"; check grep -qx "wsl --install -d Ubuntu --no-launch --version 1" "$W/wsl.log"
 label="-Wsl1 writes no .wslconfig"; check [ ! -e "$WH/.wslconfig" ]
 label="-Wsl1 says localhost is shared"; check has "$out" "WSL 1 shares localhost"
+
+# -Wsl1 on a PC where a plain run installed WSL without WSL 1
+world wsl1late; touch "$W/installed" "$W/nowsl1" "$W/reboot"
+run -Wsl1 -NoKit -NoClaude -NoBrowser -NoApp
+label="-Wsl1 after a plain run: asks Windows for WSL 1, then for a restart"; [ "$rc" = 3 ] && grep -qx "ELEVATE $FB/wsl --install --no-distribution --enable-wsl1" "$W/elevate.log"; check [ $? = 0 ]
+rm -f "$W/reboot" "$W/pending"; : > "$W/elevate.log"
+run -Wsl1 -NoKit -NoClaude -NoBrowser -NoApp
+label="after that restart Ubuntu installs as WSL 1, no second prompt"; grep -qx 'Ubuntu 1' "$W/distros" && [ ! -s "$W/elevate.log" ]; check [ $? = 0 ]
+world wsl1stuck; touch "$W/installed" "$W/nowsl1" "$W/wsl1stuck" "$W/reboot"
+run -Wsl1 -NoKit -NoClaude -NoBrowser -NoApp; rm -f "$W/reboot" "$W/pending"; : > "$W/elevate.log"
+run -Wsl1 -NoKit -NoClaude -NoBrowser -NoApp
+label="WSL 1 still off after the restart: a FAIL, not a restart loop"; [ "$rc" = 1 ] && has "$out" "FAIL Ubuntu did not install" && [ ! -s "$W/elevate.log" ]; check [ $? = 0 ]
+label="the error keeps WSL's code, without its progress and issue lines"; has "$out" WSL_E_WSL1_NOT_SUPPORTED && ! has "$out" "microsoft/WSL/issues" && ! has "$out" "Downloading: Ubuntu"; check [ $? = 0 ]
 
 # ---- H. Windows 10 with WSL 2: a warning, no mirrored setting
 world ten; touch "$W/installed"; echo "Ubuntu 2" > "$W/distros"; echo sam > "$W/user.Ubuntu"

@@ -458,13 +458,26 @@ function Invoke-FleetWindowsBootstrap([hashtable]$bound) {
     # Right after the install, wsl --status already answers, but nothing else works until Windows restarts:
     # a failed --set-default-version then means "restart", not "broken".
     $d = Invoke-Wsl @('--set-default-version', "$ver")
+    # -Wsl1 on a PC whose WSL came without WSL 1 (a plain run first): Windows has to turn that part on. Asked once only.
+    $asked1 = Join-Path $script:StateDir 'wsl1-asked'
+    if ($d.Code -ne 0 -and $Wsl1 -and -not $justInstalled -and -not (Test-RestartPending) -and -not (Test-Path -LiteralPath $asked1)) {
+      $wa = @('--install', '--no-distribution', '--enable-wsl1')
+      Say "    Windows now asks for permission to turn on WSL 1: choose Yes"
+      Say "    running (admin prompt): $script:Wsl $($wa -join ' ')"
+      $rc = Invoke-Elevated $script:Wsl $wa
+      if ($rc -ne 0 -and $rc -ne 3010 -and $rc -ne 1641) { Fail "Windows did not turn on WSL 1 (exit $rc). If you chose No when Windows asked for permission, run this again and choose Yes"; return 1 }
+      New-Item -ItemType Directory -Force -Path $script:StateDir | Out-Null
+      [IO.File]::WriteAllText($asked1, "bootstrap.ps1 turned on WSL 1 here once`r`n")
+      $justInstalled = $true
+      $d = Invoke-Wsl @('--set-default-version', "$ver")
+    }
     if ($d.Code -eq 0) {
       Ok "new distributions use WSL $ver"
       # it can also answer while the Linux part still waits for the restart; then no distribution installs
       if ($justInstalled -and (Test-RestartPending)) { return (Request-Restart $bound) }
     }
     elseif ($justInstalled -or (Test-RestartPending)) { return (Request-Restart $bound) }
-    else { Warn "wsl --set-default-version $ver failed: $($d.Out)" }
+    else { Warn "wsl --set-default-version $ver failed: $(Format-WslText $d.Out)" }
   }
 
   # ---- 3. distro
@@ -490,11 +503,12 @@ function Invoke-FleetWindowsBootstrap([hashtable]$bound) {
     }
     if (-not ($state.Distros -contains $Distro)) {
       if (Test-RestartPending) {
-        Say "    $Distro cannot install before Windows restarts. WSL said: $($r.Out)"
+        Say "    $Distro cannot install before Windows restarts. WSL said: $(Format-WslText $r.Out)"
         return (Request-Restart $bound)
       }
-      Fail "$Distro did not install: $($r.Out)$(if ($r2.Out -and $r2.Out -ne $r.Out) { "; $($r2.Out)" })"
-      $h = Get-WslHint "$($r.Out) $($r2.Out)"; if ($h) { Say "    $h" }
+      $h = Get-WslHint "$($r.Out) $($r2.Out)"
+      Fail "$Distro did not install.$(if ($h) { " $h" })"
+      Say "    WSL said: $(Format-WslText "$($r.Out)`n$($r2.Out)")"
       return 1
     }
     Ok "$Distro installed (WSL $($state.Versions[$Distro]))"
@@ -785,6 +799,16 @@ function Show-Intro {
   Say "  - A browser window and the Fleet UI app open near the end. Leave them: this window carries on behind them."
   Say "  - At the end it checks what works and puts a report on your Desktop."
   Say ""
+}
+
+function Format-WslText([string]$out) {
+  # wsl.exe's message without its progress lines, its "file an issue" line and repeats
+  $seen = @()
+  foreach ($l in ($out -split "`r?`n")) {
+    $l = $l.Trim()
+    if ($l -and $l -notmatch '^(Downloading|Installing): |github\.com/microsoft/WSL/issues' -and $seen -notcontains $l) { $seen += $l }
+  }
+  return ($seen -join "`n      ")
 }
 
 function Get-WslHint([string]$out) {
