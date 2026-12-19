@@ -520,6 +520,8 @@ def press_google(ws, tid):
                 for typ in ("mousePressed", "mouseReleased"):
                     ws.post("Input.dispatchMouseEvent", {"type": typ, "x": now["x"], "y": now["y"],
                                                          "button": "left", "clickCount": 1})
+                    if typ == "mousePressed":  # #960: held as a hand does, so the browser has the gesture before the
+                        time.sleep(0.1)  # click asks for an identity; back to back, a busy one refused it at once
                 return True
         time.sleep(0.5)
     out({"ok": False, "reason": "%s; %s" % (why or "its Continue with Google button kept moving", seen(ws))})
