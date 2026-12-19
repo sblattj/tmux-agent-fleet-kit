@@ -48,9 +48,9 @@ EOF
 chmod +x "$T/fakefleet"
 export FLEET_BIN=$T/fakefleet
 
-holdgoal() { # name secs-ago reason [resource] -> path of a goal file with one open hold R1 on ROUTE that old
-  jq -n --arg n "$1" --arg at "$(iso_ago "$2")" --arg r "$3" --arg k "${4:-}" \
-    '{goal:("g "+$n), phases:[{id:"P1"}], done:[], openCalls:[{id:"R1", question:$r, status:"open", on:"ROUTE",
+holdgoal() { # name secs-ago reason [resource] [on] -> path of a goal file with one open hold R1 (on ROUTE) that old
+  jq -n --arg n "$1" --arg at "$(iso_ago "$2")" --arg r "$3" --arg k "${4:-}" --arg on "${5:-ROUTE}" \
+    '{goal:("g "+$n), phases:[{id:"P1"}], done:[], openCalls:[{id:"R1", question:$r, status:"open", on:$on,
       blocks:["P1"], at:$at} + (if $k == "" then {} else {resource:$k} end)]}' > "$T/goals/$1.json"
   printf '%s' "$T/goals/$1.json"
 }
@@ -71,11 +71,13 @@ go=$(holdgoal ho 10800 "TEST SLOT GO" test-slot)   # parked, 3h: rechecked, pinn
 gy=$(holdgoal hy 1800 "TEST SLOT GO" test-slot)    # parked, 30m: too young
 gr=$(holdgoal hr 18000 "PUBLISH GO")               # retired (status done): never rechecked
 gl=$(holdgoal hl 14400 "PUBLISH GO")               # live lane, 4h: rechecked too
+gx=$(holdgoal hx 10800 "PR 12 gets a new push" "" outside)  # parked, 3h, on outside: listed, never rechecked (#962)
 lvpane=$(mkwin hl)
 addlane ho claude worker "$(uid 1)" %901 "$(jq -n --arg g "$go" '{status:"parked",goalFile:$g}')"
 addlane hy claude worker "$(uid 2)" %902 "$(jq -n --arg g "$gy" '{status:"parked",goalFile:$g}')"
 addlane hr claude worker "$(uid 3)" %903 "$(jq -n --arg g "$gr" '{status:"done",goalFile:$g,retiredAt:"x"}')"
 addlane hl claude worker "$(uid 4)" "$lvpane" "$(jq -n --arg g "$gl" '{status:"live",goalFile:$g}')"
+addlane hx claude worker "$(uid 5)" %905 "$(jq -n --arg g "$gx" '{status:"parked",goalFile:$g}')"
 marker ho "$go" 10800; marker hy "$gy" 1800
 
 # ---- view 1: a parked wait 2h old leads the parked rows with its age, a younger one follows (#713, #886)
@@ -102,16 +104,20 @@ t "ROUTE gets RECHECK for ho, with reason, age and its queue place" bash -c 'pri
 t "ROUTE gets RECHECK for the live lane hl" bash -c 'printf "%s\n" "$1" | grep -qx "RECHECK R1 hl: PUBLISH GO (4h0[0-9]m)"' _ "$r"
 t "no RECHECK for hy (30m old)" bash -c '! printf "%s\n" "$1" | grep -q " hy:"' _ "$r"
 t "no RECHECK for the retired hr" bash -c '! printf "%s\n" "$1" | grep -q " hr:"' _ "$r"
+t "no RECHECK for hx, a 3h hold on outside (#962)" bash -c '! printf "%s\n" "$1" | grep -q " hx:"' _ "$r"
+t "the HOLDS-DUE digest leaves hx out (#962)" bash -c '! grep -q "hx R1" "$1"' _ "$FLEET_STATE/inbox/DECIDE.jsonl"
 eq "DECIDE gets no per-hold RECHECK line (#781)" 0 "$(count DECIDE)"
 eq "DECIDE gets one HOLDS-DUE digest naming both" 1 "$(jq -r 'select(.text|test("^HOLDS-DUE 2 holds on ROUTE")) | .text' "$FLEET_STATE/inbox/DECIDE.jsonl" | grep -c 'hl R1' )"
 t "the RECHECK is a plain line, not a quiet one (it wakes)" bash -c '[ "$(jq -r "select(.text|test(\"RECHECK\")) | .quiet // false" "$1" | sort -u)" = false ]' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
 t "tick prints what it sent (stderr)" grep -q "^sent RECHECK R1 ho" "$T/tick.err"
 t "tick lists test-slot's waiters, oldest first" bash -c 'printf "%s\n" "$1" | grep -qx "QUEUE test-slot: ho R1 (3h0[0-9]m), hy R1 (30m)"' _ "$out"
+t "text tick lists hx's outside wait (#962)" bash -c 'printf "%s\n" "$1" | grep -qx "OUTSIDE hx R1: PR 12 gets a new push (3h0[0-9]m), not rechecked"' _ "$out"
 t "no reopen was asked for (FLEET_BIN not called with reopen)" bash -c '! grep -q reopen "$1" 2>/dev/null' _ "$T/fake.log"
 
 # ---- throttle, and --json stays JSON
 "$LC" tick --json > "$T/tick.json" 2>/dev/null
 t "tick --json stdout is pure JSON" jq -e . "$T/tick.json"
+t "tick --json stdout has no OUTSIDE line (#962)" bash -c '! grep -q "^OUTSIDE" "$1"' _ "$T/tick.json"
 eq "a second tick within 2h sends nothing more" 2 "$(count ROUTE)"
 python3 - "$FLEET_STATE/hold-recheck.json" <<'PY'
 import json, sys, time
