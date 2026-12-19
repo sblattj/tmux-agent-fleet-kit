@@ -63,7 +63,8 @@ def _num(cid):
 
 def _card(row):
     """One call card. Issue #140: openedAt, refreshedAt, ageText ('asked 3h ago, not refreshed' or 'STALE: ...'),
-    stale (past its TTL), ttl, dueAt and the pinned subject ('acme/widget#12 @ abc1234 (open)')."""
+    stale (past its TTL), ttl, dueAt and the pinned subject ('acme/widget#12 @ abc1234 (open)'). version (#989) is the one
+    `fleet decisions pick --version` checks; answer() checks it too."""
     import fleet_mesh
     import fleet_stale
     cid = str(row.get("id") or "")
@@ -74,12 +75,18 @@ def _card(row):
             "ageText": info["text"], "stale": info["stale"], "ttl": info["ttl"], "dueAt": info["dueAt"],
             "subject": fleet_mesh.subject_text(row.get("subject")) or None,
             "sourceTag": fleet_mesh.source_tag(row) or None,
+            "version": fleet_mesh.decision_version(row),
             "policy": row.get("policy") or None}  # issue #552: the PR action policy row that prefilled the rec
 
 
+def _latest(rows):
+    """Every call by id; a later row for the same id wins."""
+    return {row["id"]: row for row in rows}
+
+
 def open_rows(ctx):
-    """The open decisions.jsonl rows, oldest first (by at, then file order). A later row for the same id wins."""
-    latest = {row["id"]: row for row in ctx.mesh.decisions(path=ctx.path("decisions.jsonl"))}
+    """The open decisions.jsonl rows, oldest first (by at, then file order)."""
+    latest = _latest(ctx.mesh.decisions(path=ctx.path("decisions.jsonl")))
     rows = [row for row in latest.values() if row.get("status") == "open"]
     return sorted(rows, key=lambda row: row.get("at") or "")
 
@@ -121,29 +128,47 @@ def calls(ctx):
     return 200, out
 
 
-def answer(ctx, cid, letter, text):
-    """Type <num><letter> or '<id>: <text>' into the decide desk's pane via fleet_ui_input.type_input."""
+def answer(ctx, cid, letter, text, version=None):
+    """Type <num><letter> or '<id>: <text>' into the decide desk's pane via fleet_ui_input.type_input.
+
+    version is the one on the card the human clicked (#989). A call that changed or closed since is a 409 stale_version
+    and nothing is typed. The check and the typing run under the store's lock, so no writer can change the call between
+    them. Without a version (an older client) only the id and the letter are checked, as before."""
     api = _api()
-    row = next((r for r in open_rows(ctx) if str(r.get("id")) == cid), None)
-    if row is None:
-        raise api.ApiError(404, "no_call", "%s is not an open call" % cid)
+    if version is not None and (not isinstance(version, str) or not version):
+        raise api.ApiError(400, "bad_body", "version must be the version of the card that was shown")
     if letter is not None and not isinstance(letter, str):
         raise api.ApiError(400, "bad_letter", "letter must be a string")
     if text is not None and not isinstance(text, str):
         raise api.ApiError(400, "bad_body", "text must be a string")
+    path = ctx.path("decisions.jsonl")
+
+    def type_now(rows):
+        typed = _typed(api, ctx, _latest(rows).get(cid), cid, letter, text, version)
+        import fleet_ui_input
+        status, out = fleet_ui_input.type_input(ctx, decide_desk(ctx), typed, True)
+        return status, dict(out or {}, typed=typed)
+
+    if version is None:
+        return type_now(ctx.mesh.decisions(path=path))
+    return ctx.mesh._with_decisions(type_now, write=False, path=path)
+
+
+def _typed(api, ctx, row, cid, letter, text, version):
+    """What the answer types, or an ApiError when the call or the answer does not hold."""
+    is_open = row is not None and row.get("status") == "open"
+    if version is not None and row is not None and not (is_open and version == ctx.mesh.decision_version(row)):
+        raise api.ApiError(409, "stale_version", "%s %s since this card was shown. Nothing was typed."
+                           % (cid, "changed" if is_open else "was closed"))
+    if not is_open:
+        raise api.ApiError(404, "no_call", "%s is not an open call" % cid)
     card = _card(row)
     letter = (letter or "").strip().lower()
     text = " ".join((text or "").split())
     if letter:
         if letter not in [o["letter"] for o in card["options"]]:
             raise api.ApiError(400, "bad_letter", "%s has no option %s" % (cid, letter))
-        typed = "%s%s" % (card["num"], letter)
-    elif text:
-        typed = "%s: %s" % (card["id"], text)
-    else:
-        raise api.ApiError(400, "empty", "give a letter or a text answer")
-    import fleet_ui_input
-    status, out = fleet_ui_input.type_input(ctx, decide_desk(ctx), typed, True)
-    out = dict(out or {})
-    out["typed"] = typed
-    return status, out
+        return "%s%s" % (card["num"], letter)
+    if text:
+        return "%s: %s" % (card["id"], text)
+    raise api.ApiError(400, "empty", "give a letter or a text answer")

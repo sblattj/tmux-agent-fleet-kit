@@ -92,7 +92,7 @@ ROUTES = [
     ("POST", r"/tell", "tell", "fleet_ui_input", "tell", lambda m, q, b: (b.get("lane"), _str(b, "text"))),
     ("GET", r"/calls", "calls", "fleet_ui_calls", "calls", lambda m, q, b: ()),
     ("POST", r"/calls/(Q\d+)/answer", "answer", "fleet_ui_calls", "answer",
-     lambda m, q, b: (m.group(1), b.get("letter"), b.get("text"))),
+     lambda m, q, b: (m.group(1), b.get("letter"), b.get("text"), b.get("version"))),
     ("GET", r"/auth", "auth", "fleet_ui_authbanner", "auth", lambda m, q, b: ()),
     ("GET", r"/auto", "auto", "fleet_ui_auto", "auto", lambda m, q, b: ()),
     ("POST", r"/auto", "auto", "fleet_ui_auto", "set_auto", lambda m, q, b: (b,)),
