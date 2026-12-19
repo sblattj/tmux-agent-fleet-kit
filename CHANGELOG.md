@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- A Teams draft to a group chat that doesn't exist yet can be approved and sent (fixes #948). Teams makes a group chat and its thread id only when the first message is posted, so a card for one said `Chat NOT READ: the draft names no thread id` and could never be approved. Now `fleet outbox add ID --app teams --member A --member B` (no `--thread`) names the members; they join the approved binding and the send receipt, and a draft with none keeps its fingerprint. Before the card the kit looks for a chat with exactly those members, in its ledger and with the new `replies.teams.find` command: one match binds that thread and reads it like any chat; none gives a card that says `New chat with A and B; nothing to read yet` and lists the members, approvable by the human's `send N`; two matches, a failed lookup, no `find` command or an unclear earlier send to them can't be approved. The send looks again and stops if a chat with exactly them turned up. The chat is made inside the one adapter send, after the approval is spent, and the receipt names its `threadId`, which the kit records so later drafts go there; a receipt without it is delivery-unclear. whosaid's sender can't make a chat yet, so with `adapter.format` `whosaid` the card says so. New test `test/test_outbox_new_group_chat.py` with a fake lookup and a fake sender; red on v1.0.35 (16 of its checks).
+
 ## v1.0.35 (2026-12-18)
 
 ### Added

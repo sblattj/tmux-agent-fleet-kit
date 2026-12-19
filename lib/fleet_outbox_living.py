@@ -311,7 +311,7 @@ def facts(m):
     """What the human approves about a draft, in the fingerprint's own fields, with attachment paths instead of their
     bytes: the same path with new bytes is caught by the fingerprint itself, which reads the files again."""
     return ob.content(m.get("app"), m.get("chat"), m.get("threadId"), m.get("sha"),
-                      [(path, None) for path in m.get("attachments") or []], m.get("mentions"))
+                      [(path, None) for path in m.get("attachments") or []], m.get("mentions"), m.get("members"))
 
 
 def void(m):

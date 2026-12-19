@@ -6,7 +6,7 @@ One list, one state per message: drafted, verified, staged, sent, dropped, stale
 for that exact version in DECIDE: off by default, and a peer message or a stage request never counts.
 
   fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
-                                    [--app APP] [--thread ID] [--attachment FILE ... | --clear-attachments]
+                                    [--app APP] [--thread ID | --member WHO ...] [--attachment FILE ... | --clear-attachments]
                                     [--mention NAME ... | --clear-mentions]
         record a draft (state drafted). Trailing whitespace and newlines are stripped from the text, inner ones kept
         (#870); --sha may name the file as written or the stripped text. The body is kept locally (mode 600) and only its sha256 goes in
@@ -1076,6 +1076,8 @@ def cmd_add(a):
         if not a.thread or a.thread != a.thread.strip() or not a.thread.isprintable():
             raise Fail("--thread needs the exact thread or chat id")
         metadata["threadId"] = a.thread
+    if a.member is not None:
+        metadata["members"] = check_members(a.member, a.thread)
     if a.attachment is not None or a.clear_attachments:
         metadata["attachments"] = [os.path.abspath(path) for path in (a.attachment or [])]
         for path in metadata["attachments"]:
@@ -1095,6 +1097,7 @@ def cmd_add(a):
             return living.add_part(d, a, cur, text, sha, metadata)
         if cur and not allowed(cur, "add"):
             raise Fail("%s is already %s; use a new id" % (a.id, cur["state"]))
+        new_chat_metadata(cur, metadata, a)
         app, thread = (metadata.get(k, (cur or {}).get(k)) for k in ("app", "threadId"))
         has_text = text is not None or (cur and living.local(cur) and os.path.isfile(body_path(a.id)))
         twins = [x["id"] for x in living.twins(d, a.id, app, thread)] if has_text else []
@@ -1165,6 +1168,40 @@ def cmd_add(a):
     print("OK %s %s (chat %s, sha %s)" % (a.id, m["state"], m["chat"], (m.get("sha") or "-")[:12]))
     warn_unlisted_mentions(m)
     return 0
+
+
+def check_members(raw, thread):
+    """Issue #948: the members of a chat that doesn't exist yet, in the order given, each once (case aside)."""
+    if thread is not None:
+        raise Fail("--member is for a chat that doesn't exist yet; a draft with --thread goes to that chat")
+    out, seen = [], set()
+    for who in raw:
+        if not who or who != who.strip() or not who.isprintable() or len(who) > 200:
+            raise Fail("--member needs the exact id of one member, as the chat app lists it")
+        if who.casefold() not in seen:
+            seen.add(who.casefold())
+            out.append(who)
+    if len(out) > 50:
+        raise Fail("--member: at most 50 members")
+    return out
+
+
+def new_chat_metadata(cur, metadata, a):
+    """A draft names its members or its thread. A thread the kit found by its members (chatFound) goes with them."""
+    if not cur:
+        if "members" in metadata and (metadata.get("app") or "") != "teams":
+            raise Fail("--member is only for --app teams")
+        return
+    if "members" in metadata:
+        if (metadata.get("app") or cur.get("app")) != "teams":
+            raise Fail("--member is only for --app teams")
+        if cur.get("threadId") and cur.get("threadId") != cur.get("chatFound"):
+            raise Fail("--member: %s goes to thread %s; a draft names its members or its thread" % (a.id, cur["threadId"]))
+        if replies.member_set(metadata["members"]) != replies.member_set(cur.get("members") or []):
+            cur.pop("threadId", None)
+            cur.pop("chatFound", None)
+    elif "threadId" in metadata and cur.get("members"):
+        raise Fail("--thread: %s names its members, so it goes to a chat with exactly them" % a.id)
 
 
 def check_mentions(raw):
@@ -1865,7 +1902,7 @@ def read_attachment(path):
         return f.read()
 
 
-def content(app, chat, thread, digest, files, mentions=None):
+def content(app, chat, thread, digest, files, mentions=None, members=None):
     """What the human approves, apart from the draft's id and version. The fingerprint is made of it, and `add`
     compares it to see whether anything changed (living.facts). A new field in here counts in both.
     Issue #731: who gets @mentioned is part of what send N approves, so a draft's mentions are in here, in order, and
@@ -1876,6 +1913,8 @@ def content(app, chat, thread, digest, files, mentions=None):
                            for name, data in files]}
     if mentions:
         out["mentions"] = list(mentions)
+    if members:  # issue #948: who a new chat is made with is part of what send N approves; none keeps the old fingerprint
+        out["members"] = list(members)
     return out
 
 
@@ -1897,6 +1936,10 @@ def send_payload(m, cfg, verb):
             app, chat, thread = m.get("app"), m.get("chat"), m.get("threadId")
             # whosaid only knows Teams chats, and a copy needs no thread.
             if adapter["format"] == "whosaid" and app == "teams" and verb != "copy" and (not isinstance(thread, str) or not thread.strip()):
+                if m.get("members"):  # issue #948
+                    raise Fail("whosaid can't make a new chat: its sender only posts in a chat that exists. Once the chat "
+                               "exists, give the draft its --thread, or copy it (fleet outbox copy %s) and send it by hand"
+                               % m["id"])
                 raise Fail("local draft has no whosaid thread; create it in whosaid, then sync and preview again")
             # A stager fed by {stage_file} fills the compose box; a sender that only presses (whosaid --snapshot)
             # finds it empty unless this exact text was staged, so refuse before the approval is spent. hand-sent
@@ -1919,7 +1962,8 @@ def send_payload(m, cfg, verb):
         raise Fail("draft body differs from its ledger hash; refresh and verify it")
     binding = {
         "id": m["id"], "revision": m.get("sendRevision"), "hash": extra.get("adapterHash", digest),
-        **content(app, chat, thread, digest, files, m.get("mentions") if not extra else None), **extra,
+        **content(app, chat, thread, digest, files, m.get("mentions") if not extra else None,
+                  m.get("members") if not extra else None), **extra,
         **(living.bound_chat(cfg, app, m) if verb != "copy" and not spent_view else {}),
     }
     encoded = json.dumps([binding, living.for_app(cfg, app)["send"], adapter["show"]], sort_keys=True, separators=(",", ":")).encode()
@@ -2261,15 +2305,55 @@ def read_chat(mid, cfg):
     own = living.for_app(cfg, binding["app"])
     if desk.way(cfg, binding["app"], m)[0] != "send":
         return None
-    found = {"of": chat_key(binding)}
     how, why = replies.source(own, binding["app"])
     if how is None:
-        return {**found, "unchecked": True, "why": why}
+        return {"of": chat_key(binding), "unchecked": True, "why": why}
+    if binding.get("members") and not binding.get("threadId"):  # issue #948: a chat that may not exist yet
+        try:
+            thread = new_chat_thread(own, binding, mid) if how == "command" else None
+            if how != "command":
+                raise replies.Unread(why)
+        except replies.Unread as e:
+            return {"of": chat_key(binding), "why": str(e)}
+        if thread is None:
+            return {"of": chat_key(binding), "now": replies.new_chat_base(binding["members"])}
+        with Locked():
+            d = load_ledger()
+            m = get(d, mid)
+            if m.get("threadId") or replies.member_set(m.get("members") or []) != replies.member_set(binding["members"]):
+                return {"of": None, "why": "the draft changed while its chat was looked for"}
+            m.update(threadId=thread, chatFound=thread)
+            save_ledger(d)
+            log("chat-found", m, threadId=thread)
+        binding = send_payload(m, cfg, "preview")[0]
+    found = {"of": chat_key(binding)}
     try:
         return {**found, "now": replies.read(own, binding["app"], binding, mid)}
     except replies.Unread as e:
         ask_auth_once(e)
         return {**found, "why": str(e)}
+
+
+def new_chat_thread(cfg, binding, mid):
+    """Issue #948: the thread of the chat with exactly the draft's members, else None (it is made on send). The ledger
+    first: a chat this kit made is there before any lookup knows it, and a send to them that is still unclear may have
+    made one, so nothing can be told until it is settled."""
+    want = replies.member_set(binding["members"])
+    with Locked():
+        d = load_ledger()
+    known = set()
+    for o in d.values():
+        if o["id"] == mid or living.app_of(o) != binding["app"] or replies.member_set(o.get("members") or []) != want:
+            continue
+        if o.get("createdChat"):
+            known.add(o["createdChat"])
+        elif o.get("state") == UNCLEAR and not o.get("threadId"):
+            raise replies.Unread("the send of %s to these members is delivery-unclear, so it may have made the chat; "
+                                 "settle it first" % o["id"])
+    if len(known) > 1:
+        raise replies.Unread("this kit made %d chats with exactly these members, so it isn't certain which one is "
+                             "meant; give the draft --thread" % len(known))
+    return known.pop() if known else replies.find_chat(cfg, binding["app"], binding["members"], mid)
 
 
 def ask_auth_once(error):
@@ -2343,6 +2427,8 @@ def preview_card(mid, cfg, card):
         result["chatId"] = binding["chatId"]
     if "mentions" in binding:
         result["mentions"] = binding["mentions"]
+    if binding.get("members"):
+        result["members"] = binding["members"]
     result["delivery"] = {"way": way, "reason": reason}
     if way == "send":
         result["chatRead"] = {**(chat or {"why": "the draft changed while its chat was read"}), "base": shown.get("replies")}
@@ -2842,6 +2928,22 @@ def error_id(value):
 RECEIPT_IDS = {"messageId", "message_id", "mid"}
 RECEIPT_STATE = {"status", "state", "result"}
 RECEIPT_FLAGS = {"ok", "sent", "delivered"}
+RECEIPT_THREAD = {"threadId", "thread_id"}  # issue #948: only a send that made a new chat names its thread
+
+
+def new_chat(approval):
+    return bool(approval.get("members")) and not approval.get("threadId")
+
+
+def created_thread(out, approval):
+    """The thread id a new-chat send's receipt names (confirmed_message has checked it), else None."""
+    if not new_chat(approval):
+        return None
+    try:
+        result = json.loads(out)
+    except (ValueError, RecursionError):
+        return None
+    return next((v for k, v in result.items() if k in RECEIPT_THREAD), None) if isinstance(result, dict) else None
 SENT_VALUES = ("sent", "delivered", "success", "succeeded")
 MESSAGE_ID = re.compile(r"[A-Za-z0-9:@.#/_-]{1,200}")
 
@@ -2938,7 +3040,13 @@ def confirmed_message(out, adapter_format, approval, approval_file):
             return receipt_message_id(result["mid"])
         ids = set()
         confirmed = False
+        threads = [v for k, v in result.items() if k in RECEIPT_THREAD]
+        if new_chat(approval) and not (len(threads) == 1 and isinstance(threads[0], str) and threads[0].strip()
+                                       and threads[0] == threads[0].strip() and threads[0].isprintable()):
+            raise Fail("send adapter did not name the thread of the new chat")
         for key, value in result.items():
+            if key in RECEIPT_THREAD and new_chat(approval):
+                continue
             if key in RECEIPT_IDS:
                 ids.add(receipt_message_id(value))
             elif (key in RECEIPT_STATE and value in SENT_VALUES) or (key in RECEIPT_FLAGS and value is True):
@@ -3109,6 +3217,11 @@ def check_replies(a, cfg, staged=False):
         stop = {"unread": missing}
     elif not replies.usable(ap.get("replies")):
         stop = {"unread": "its card was shown without a read of the chat"}
+    elif ap["replies"].get("source") == replies.NEW_CHAT:  # issue #948: look again for a chat with exactly them
+        try:
+            stop = None if not ap.get("threadId") and new_chat_thread(cfg, ap, a.id) is None else {"exists": True}
+        except replies.Unread as e:
+            stop = {"unread": str(e)}
     else:
         try:
             seen = replies.read(cfg, ap["app"], ap, a.id, ap["replies"]["since"])
@@ -3248,11 +3361,14 @@ def cmd_send(a):
                 if not living.confirmed_not_delivered(e.rc, getattr(e, "stdout", ""), cfg):
                     raise
                 rc, out, err = e.rc, e.stdout, e.stderr
-            mid = copies = unverified = None
+            mid = copies = unverified = made = None
             if rc == 0:
                 if err.strip():
                     raise Fail("send adapter did not confirm delivery")
                 mid = confirmed_message(out, cfg["adapter"]["format"], ap, receipt)
+                made = created_thread(out, ap)
+                if made and check is not None:
+                    check["thread"] = made
                 unverified = living.unverified(settings["command"], receipt)  # issue #724: the read-back said otherwise
             elif rc in unconfirmed:
                 copies = whosaid_copies(out, ap, receipt)
@@ -3308,6 +3424,8 @@ def cmd_send(a):
                 if rc == 0 or copies:
                     set_state(m, "sent")
                     m.update(messageId=mid or m.get("messageId"), sentAt=iso(), sentBy="outbox")
+                    if made:  # issue #948: later drafts to these members go to this chat
+                        m.update(threadId=made, createdChat=made)
                     m.pop("flag", None)
                     m.pop("droppedReason", None)
                     if unverified:
@@ -3323,6 +3441,7 @@ def cmd_send(a):
                         del m["sentOutside"][a.id]  # the app had named this very message before the adapter did
                     save_ledger(d)
                     log("sent", m, approval=ap["approval"], words=ap["words"], messageId=m.get("messageId"),
+                        **({"createdChat": made} if made else {}),
                         **({"copies": copies} if copies else {}))
                 else:
                     log("send-unconfirmed", m, approval=ap["approval"])
@@ -3499,6 +3618,9 @@ def main(argv=None):
     x.add_argument("--text-file")
     x.add_argument("--app")
     x.add_argument("--thread", help="the exact thread or chat id in the app")
+    x.add_argument("--member", action="append",
+                   help="a Teams chat that doesn't exist yet: each member but the human, by the id the chat lists; "
+                        "repeat for each, and leave out --thread (#948)")
     attachments = x.add_mutually_exclusive_group()
     attachments.add_argument("--attachment", action="append")
     attachments.add_argument("--clear-attachments", action="store_true")
