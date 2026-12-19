@@ -623,6 +623,16 @@ fleet decisions chat [--json] [--after CURSOR] [--limit N] [--follow [--interval
                                          written still arrives and an unchanged one may come again; --follow drops those repeats.
                                          Chart cards appear only when the desk writes a fleet-chart block; the desk rules do not ask
                                          for one yet.
+fleet decisions recent [--json] [--limit N] [--width N]   read-only, any role (#953): answered calls, newest answer first,
+                                         default 20. Same sources as find: decisions.jsonl joined with the latest
+                                         decisions-log.jsonl line per id (amendments applied), then desk-only answered items.
+                                         One line each: "<id>  <YYYY-MM-DD HH:MMZ>  <pick>  <question>", the question on one line
+                                         clipped with ... to the width (width as ll). pick is the option letter for a clean pick of
+                                         one option, else the kind the log line records (own, refuse, desks-off, auto; own when an old
+                                         line has none). Same answer time: the higher id first.
+                                         None answered: "no answered decisions", exit 0. --json: [{id, at, date, pick, kind
+                                         (pick or that log kind), question, answer (the current verbatim), asker}]. --limit and
+                                         --width take a positive integer; anything else is refused (exit 1).
 fleet decisions refresh-call <id> [--note N] [--host H] [--ttl D] [--recheck-after T] [--by NAME]   the asker's shell route to
                                          decision_refresh (#140), for a lane whose session predates the tool; --host (#471) reads the
                                          pinned ref on H (github, bitbucket, gitlab, ado or a prSweep host name) and keeps H
