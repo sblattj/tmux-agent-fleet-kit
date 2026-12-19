@@ -159,13 +159,17 @@ def sample_row(sample):
             "resetsAt": burn.iso(resets)}
 
 
-def save_claude_latest(sample, now, parser):
+def save_claude_latest(sample, now, parser, tag=None):
     """Save a status-line reading as the latest Claude share (claude-limits.json, numbers only; refs #644), the file
-    fleet burn reads. True when it differs from the one saved before it."""
+    fleet burn reads, with the vaulted account it matched (issue #972). True when it differs from the one saved before
+    it."""
     path = os.environ.get("FLEET_BURN_LIMITS") or os.path.join(mesh.state_dir(), "claude-limits.json")
     before = burn.claude_limit_sample()
+    before_tag = burn.claude_limit_tag()
     _, used, resets = sample
     body = {"rate_limits": {"seven_day": {"used_percentage": used, "resets_at": int(resets)}}}
+    if tag:
+        body["vaultAccount"] = tag
     tmp = "%s.%d.tmp" % (path, os.getpid())
     try:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -175,7 +179,18 @@ def save_claude_latest(sample, now, parser):
         os.replace(tmp, path)
     except OSError:
         parser.error("cannot write the Claude weekly share; check FLEET_STATE permissions")
-    return before is None or before[1:] != (float(used), float(int(resets)))
+    return before is None or before[1:] != (float(used), float(int(resets))) or before_tag != tag
+
+
+def stale_claude(sample, tag, weeks):
+    """Issue #972: True when an earlier Claude reading of the same account and weekly reset is higher, so SAMPLE is
+    an idle session repeating an old payload. Its account is TAG, else the one its reset matches."""
+    at, used, resets = sample
+    for s in burn.claude_tagged_samples():
+        same = (s[3] or burn.vault_account(s[2], weeks)) == tag
+        if same and abs(s[2] - resets) <= burn.VAULT_RESET_JITTER and s[0] <= at and s[1] > used:
+            return True
+    return False
 
 
 def record(account, now, parser):
@@ -192,10 +207,19 @@ def record(account, now, parser):
         statusline = sample is not None
     if sample is None or not sample[2] - burn.WEEK <= sample[0] <= min(sample[2], now):
         parser.error("expected a weekly used percentage, a reading time and a weekly reset; see --help")
-    if statusline and not save_claude_latest(sample, now, parser):
+    tag = None
+    if account == "claude":  # issue #972: which vaulted account, by its weekly reset; a lower repeat is stale
+        _, weeks = burn.vault_weeks()
+        tag = burn.vault_account(sample[2], weeks)
+        if stale_claude(sample, tag, weeks):
+            return
+    if statusline and not save_claude_latest(sample, now, parser, tag):
         return  # the status line repeats an unchanged reading many times a minute: one history row is enough
+    row = dict(sample_row(sample), account=account)
+    if tag:
+        row["vaultAccount"] = tag
     try:
-        mesh._append_line(store_path(), json.dumps(dict(sample_row(sample), account=account)))
+        mesh._append_line(store_path(), json.dumps(row))
     except OSError:
         parser.error("cannot write the weekly history; check FLEET_STATE permissions")
 
@@ -260,8 +284,8 @@ def recent_changes(history):
 
 def weekly_report(since, until, now, source, all_history):
     _, _, codex = burn.codex_read(set(), now, since=since, include_archive=True, usage=False)
-    claude = burn.claude_limit_sample()
-    accounts = {"codex": codex, "claude": [claude] if claude else []}
+    tag, claude = burn.claude_readings()  # issue #972: the active vaulted account's, stale lower readings dropped
+    accounts = {"codex": codex, "claude": list(claude)}
     agy = agy_quota.weekly_samples()  # issue #662
     live_end = time.time()  # issue #808: agy usage may run past the second the window ends at
     for name, samples in agy.items():
@@ -282,6 +306,8 @@ def weekly_report(since, until, now, source, all_history):
             unavailable.append(label)
         for row in rows:
             account = row.get("account") if isinstance(row, dict) else None
+            if account == "claude" and path == store_path():
+                continue  # already in claude_readings()
             sample = account_sample(row)
             if isinstance(account, str) and ACCOUNT_NAME.fullmatch(account) and sample is not None:
                 accounts.setdefault(account, []).append(sample)
@@ -303,6 +329,8 @@ def weekly_report(since, until, now, source, all_history):
             latest = segment[-1]
             item.update(latest=sample_row(latest), remainingPercent=max(0, 100 - latest[1]),
                         staleReadingsIgnored=stale, estimate=project(segment))
+        if name == "claude" and tag:
+            item["vaultAccount"] = tag
         d["accounts"][name] = item
     return d
 

@@ -44,7 +44,9 @@ Wakes of a desk in the last 24 hours: timer (a cron wake, or Claude's own schedu
 Account: Codex writes its weekly share into the rollouts. Claude Code gives it only to the status line command: pipe
   that JSON into `fleet burn weekly record --account claude` (it saves $FLEET_STATE/claude-limits.json and a row in
   burn-weekly.jsonl), or name a file in $FLEET_BURN_LIMITS. The latest reading of the two files wins; with none, `why`
-  names both files and `looked` lists their paths. A reading from before the weekly reset is kept, with stale: true and
+  names both files and `looked` lists their paths. With an account vault (macsub) a reading is tagged vaultAccount with
+  the vaulted account whose weekly reset it matches, and only the active account's readings count; within one account
+  and reset a lower reading after a higher one is stale and dropped (issue #972). A reading from before the weekly reset is kept, with stale: true and
   its age (ageSecs), not dropped. A proxied Claude backend (issue #658: ANTHROPIC_BASE_URL set to a host other than
   api.anthropic.com in a lane's launch env, this process's env, or the env block of the Claude settings.json or
   settings.local.json) has no Claude plan limit: when every Claude row is proxied the claude account is
@@ -596,15 +598,114 @@ def claude_limit_sample():
         return None
 
 
-def claude_weekly_samples():
-    """Every Claude reading: the saved status line file and the claude rows of burn-weekly.jsonl (issue #658)."""
-    out = [s for s in [claude_limit_sample()] if s]
+# ---------------------------------------------------------------- vault account (issue #972)
+# The status line payload names no account. A reading's weekly reset says which vaulted account it is: each account's
+# week resets at its own time. An idle session repeats the rate limits of its last API response, so its reading has the
+# live reset but an older, lower percent: within one account and reset the share never goes down.
+
+VAULT_RESET_JITTER = 120  # seconds: the same reset read by two clients wobbles by a few seconds
+
+
+def vault_weeks():
+    """(active, {name: weekly reset in epoch seconds, or None when the vault has no reading of it}) from the account
+    vault's own files (macsub: accounts/*.json, usage.json, config.json). A name that is an address is left out, so no
+    address is ever kept. (None, {}) with no vault. Reads files only: the status line path runs it."""
+    import fleet_info_pieces as pieces
+
+    d = pieces.vault_dir()
+    names = {os.path.basename(p)[:-5] for p in glob.glob(os.path.join(glob.escape(d), "accounts", "*.json"))}
+    names = {n for n in names if n and "@" not in n}
+    usage = _json(os.path.join(d, "usage.json"))
+    weeks = {}
+    for n in sorted(names):
+        u = usage.get(n)
+        w = u.get("weekly") if isinstance(u, dict) else None
+        r = w.get("resetsAt") if isinstance(w, dict) else None
+        ok = isinstance(r, (int, float)) and not isinstance(r, bool) and r > 0
+        weeks[n] = (r / 1000.0 if r > 1e11 else float(r)) if ok else None
+    active = _json(os.path.join(d, "config.json")).get("activeAccount")
+    return (active if isinstance(active, str) and active in names else None), weeks
+
+
+def vault_account(resets, weeks):
+    """The one vaulted account whose weekly reset matches RESETS, else None. An account's week resets at the same hour
+    every week, so the match is modulo a week: a reading from last week, or from a new week the vault has not read
+    yet, still finds its account. With an account whose reset the vault has not read, no match is unique: None."""
+    if not weeks or any(r is None for r in weeks.values()):
+        return None
+
+    def off(r):
+        d = (r - resets) % WEEK
+        return min(d, WEEK - d)
+
+    m = [n for n, r in weeks.items() if off(r) <= VAULT_RESET_JITTER]
+    return m[0] if len(m) == 1 else None
+
+
+def _same_reset(a, b):
+    return abs(a - b) <= VAULT_RESET_JITTER
+
+
+def claude_limit_tag():
+    """The vaultAccount saved with claude-limits.json, else None."""
+    t = _json(claude_limits_path()).get("vaultAccount")
+    return t if isinstance(t, str) and t and "@" not in t else None
+
+
+def claude_tagged_samples():
+    """[(at, used, resets, tag)] of every Claude reading: the saved status line file and the claude rows of
+    burn-weekly.jsonl (issue #658). TAG is the row's vaultAccount (issue #972), else None."""
+    out = []
+    s = claude_limit_sample()
+    if s:
+        out.append(s + (claude_limit_tag(),))
     for r in mesh._parse_lines(weekly_store_path()):
         if isinstance(r, dict) and r.get("account") == "claude":
             s = limit_sample(r.get("at"), r.get("usedPercent"), r.get("resetsAt"))
             if s:
-                out.append(s)
+                t = r.get("vaultAccount")
+                out.append(s + (t if isinstance(t, str) and t and "@" not in t else None,))
     return out
+
+
+def drop_stale(samples, key=lambda s: None):
+    """Issue #972: within one KEY (the account) and one weekly reset the share never goes down, so a later reading
+    lower than an earlier one is an idle session's old payload: drop it. Samples are (at, used, resets, ...)."""
+    peaks, out = [], []
+    for s in sorted(samples, key=lambda s: (s[0], s[1])):
+        k = key(s)
+        peak = next((p for p in peaks if p[0] == k and _same_reset(p[1], s[2])), None)
+        if peak is None:
+            peaks.append([k, s[2], s[1]])
+        elif s[1] < peak[2]:
+            continue
+        else:
+            peak[2] = s[1]
+        out.append(s)
+    return out
+
+
+def claude_readings(weeks=None):
+    """(vaultAccount, [(at, used, resets)]): the Claude readings of the active vaulted account, tagged or matched by
+    their reset (issue #972), with stale lower readings dropped. With no vault, or no reading of the active account,
+    every reading but those of another vaulted account, and vaultAccount None (right after a swap the old account's
+    share is not the new one's)."""
+    active, weeks = vault_weeks() if weeks is None else weeks
+    tagged = claude_tagged_samples()
+
+    def account(s):
+        return s[3] or vault_account(s[2], weeks)
+
+    mine = [s for s in tagged if active and account(s) == active]
+    if mine:
+        return active, [s[:3] for s in drop_stale(mine)]
+    rest = [s for s in tagged if not active or account(s) is None]
+    return None, [s[:3] for s in drop_stale(rest, account)]
+
+
+def claude_weekly_samples():
+    """The Claude readings fleet burn reads (claude_readings, issue #972)."""
+    return claude_readings()[1]
 
 
 def claude_account(now, backends=None):
@@ -612,7 +713,8 @@ def claude_account(now, backends=None):
     proxied = sum(1 for x in b if x == "proxied")
     if b and proxied == len(b):
         return {"usedPercent": None, "kind": "proxied", "proxiedRows": proxied, "why": "proxied: no plan limit"}
-    samples = [s for s in claude_weekly_samples() if s[0] <= now]
+    tag, samples = claude_readings()
+    samples = [s for s in samples if s[0] <= now]
     if not samples:
         return {"usedPercent": None, "why": "no status line reading in claude-limits.json or burn-weekly.jsonl; pipe the "
                 "status line JSON into `fleet burn weekly record --account claude`",
@@ -621,6 +723,8 @@ def claude_account(now, backends=None):
     older = [s for s in samples if abs(s[2] - resets) < HOUR and at - DAY <= s[0] <= at - HOUR]
     a = pace(used, at, resets, now, min(older) if older else None)
     a["proxiedRows"] = proxied
+    if tag:
+        a["vaultAccount"] = tag  # issue #972: the vaulted account these readings are of
     return a
 
 
