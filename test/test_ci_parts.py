@@ -179,7 +179,9 @@ class Runs(unittest.TestCase):
         git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
                "-c", "core.hooksPath=/dev/null"]
         for c in (["init", "-q"], ["add", "test"], ["commit", "-q", "-m", "x"]):
-            subprocess.run(git + c, cwd=tree, check=True, capture_output=True)
+            # #974: without GIT_DIR and friends, so this init can't land in a calling repo (git bisect run, a hook)
+            subprocess.run(git + c, cwd=tree, check=True, capture_output=True,
+                           env={k: v for k, v in os.environ.items() if k not in run_all.GIT_REPO_VARS})
         cls.records = os.path.join(cls.t, "records")
         cls.run_parts(cls.records)
 

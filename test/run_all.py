@@ -221,6 +221,12 @@ SECRET_WORDS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "APIKEY", "CREDENTIAL")
 # test/scrub_secret_env.sh unsets the same names for a file run directly; test_env_isolation.py checks the two agree.
 USER_CONFIG_VARS = ("CODEX_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
                     "CLAUDE_CONFIG_DIR", "KIRO_HOME", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR")
+# issue #974: git's repo-local variables (`git rev-parse --local-env-vars`). `git bisect run` and git hooks export
+# GIT_DIR, so a test's fixture `git init` (cwd= only) would reinitialize the calling repo, as bare from a worktree.
+GIT_REPO_VARS = ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+                 "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+                 "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE",
+                 "GIT_COMMON_DIR")
 KEEP_VAR = "TAFK_TEST_KEEP_ENV"  # comma or space list of secret-shaped names a run really needs (opt-in, empty)
 
 
@@ -231,7 +237,7 @@ def secret_env_name(name):
 
 def clean_env():
     keep = set(os.environ.get(KEEP_VAR, "").replace(",", " ").split())
-    env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") and k not in ("TMUX", "TMUX_PANE")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") and k not in ("TMUX", "TMUX_PANE") and k not in GIT_REPO_VARS
            and (k in keep or (not secret_env_name(k) and k not in USER_CONFIG_VARS))}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     # issue #143: never read the box's own roles.toml (a test that wants one sets FLEET_ROLES_FILE)
