@@ -138,6 +138,15 @@ class LaneViewTest(unittest.TestCase):
         self.assertNotIn("OUTBOX", control)
         self.assertNotIn("standby", control)
 
+    def test_a_lane_marked_stalled_is_stuck_with_the_reason(self):  # issue #975
+        row = {"status": "live", "pane": self.pane("looping")}
+        why = "3 compactions in a row with no progress"
+        for mark, state in (({"why": why}, "stuck"), (None, "unknown")):
+            self.write("roster.json", {"looping": dict(row, stalled=mark)})
+            got = json.loads(self.view("--json").stdout)[0]
+            self.assertEqual(got["state"], state)
+            (self.assertEqual if mark else self.assertNotEqual)(got["reason"], why)
+
     def test_acp_status_can_report_a_live_agent_failure(self):
         (self.root / "acp").mkdir()
         self.write("roster.json", {

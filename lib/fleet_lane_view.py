@@ -429,6 +429,8 @@ def lane_record(name, row, snapshot, root):
             ):
                 return None
             live, state, reason = liveness(name, row, snapshot, root)
+            if live is True and isinstance(row.get("stalled"), dict):  # issue #975: fleet_compact_loop's mark
+                state, reason = "stuck", clean(row["stalled"].get("why")) or "compacting with no progress"
     except RECORD_ERRORS:
         pass
     if live is False and name not in ATTENTION_DESKS:
