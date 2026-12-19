@@ -43,17 +43,19 @@ cat > "$FB/wsl" <<'EOS'
 #!/usr/bin/env bash
 # fake wsl.exe: state in $W (installed, reboot, pending, distros "name ver", user.<distro>, kitrc, port_ok)
 # Like a real PC (seen on Windows 11 26300): after `--install --no-distribution` that needs a restart,
-# --status already exits 0 while -l and --set-default-version exit -1 until the restart (pending).
+# --status already exits 0 while -l and --set-default-version exit -1 until the restart (pending). Seen on the same
+# build later: both answer too, and only the distribution's install fails (quiet).
 echo "wsl $*" >> "$W/wsl.log"
 case ${1:-} in
   --status) [ -f "$W/installed" ] && { echo "Default Version: 2"; exit 0; }; echo "WSL is not installed"; exit 1 ;;
-  -l) [ -f "$W/installed" ] || exit 1; [ -f "$W/pending" ] && exit 255; printf '  NAME      STATE           VERSION\n'
+  -l) [ -f "$W/installed" ] || exit 1; [ -f "$W/pending" ] && [ ! -f "$W/quiet" ] && exit 255; printf '  NAME      STATE           VERSION\n'
       [ -f "$W/distros" ] && while read -r n v; do printf '* %s    Stopped         %s\n' "$n" "$v"; done < "$W/distros"; exit 0 ;;
-  --set-default-version) [ -f "$W/pending" ] && exit 255; echo "$2" > "$W/defver"; exit 0 ;;
+  --set-default-version) [ -f "$W/pending" ] && [ ! -f "$W/quiet" ] && exit 255; echo "$2" > "$W/defver"; exit 0 ;;
   --shutdown|--terminate) exit 0 ;;
   --install)
     echo "WSL-SAYS installing"  # real wsl.exe prints progress; it must reach the screen, not the exit code
     if [ "${2:-}" = --no-distribution ]; then touch "$W/installed"; [ -f "$W/reboot" ] && touch "$W/pending"; exit 0; fi
+    if [ "${2:-}" = -d ] && [ -f "$W/pending" ]; then echo "Changes will not be effective until the system is rebooted."; exit 0; fi
     if [ "${2:-}" = -d ]; then v=2; [ "${5:-}" = --version ] && v=$6; echo "$3 $v" >> "$W/distros"; exit 0; fi
     exit 1 ;;
   -d)
@@ -103,6 +105,7 @@ EOS
 cat > "$FB/claude-install" <<'EOS'
 #!/usr/bin/env bash
 echo "CLAUDE-INSTALL" >> "$W/claude.log"
+mkdir -p "$W/../home/.local/bin"; : > "$W/../home/.local/bin/claude.exe"  # where Anthropic's installer puts it
 EOS
 cat > "$FB/winget" <<'EOS'
 #!/usr/bin/env bash
@@ -191,7 +194,7 @@ run() { pw -File "$PS1F" "$@"; }
 runc() { pw -Command "& '$PS1F' $1; exit \$LASTEXITCODE"; }
 pw() {
   out=$(cd "$T" && env W="$W" FLEET_WIN_WSL="$FB/wsl" FLEET_WIN_ELEVATE="$FB/elevate" FLEET_WIN_START="$FB/start" \
-    FLEET_WIN_CLAUDE_INSTALL="$FB/claude-install" FLEET_WIN_WINGET="$FB/winget" FLEET_WIN_RUNONCE="$W/runonce" FLEET_WIN_RESTART_PENDING="$W/pending" \
+    FLEET_WIN_CLAUDE_INSTALL="$FB/claude-install" FLEET_WIN_WINGET="$FB/winget" FLEET_WIN_RUNONCE="$W/runonce" FLEET_WIN_USERPATH="$W/userpath" FLEET_WIN_RESTART_PENDING="$W/pending" \
     FLEET_WIN_HOME="$WH" FLEET_WIN_LOCALAPPDATA="$WL" FLEET_WIN_BROWSER_ROOTS="$WB" FLEET_WIN_BUILD="${BUILD:-26100}" \
     FLEET_WIN_CLAUDE_CMD=fleet-test-no-claude FLEET_WIN_GIT_CMD="${GITCMD:-bash}" FLEET_KIT_RAW=https://kit.invalid/raw \
     FLEET_WIN_STARTER_URL=https://kit.invalid/raw/install/windows/bootstrap.ps1 \
@@ -237,6 +240,21 @@ label="resume.ps1 keeps the kit scripts' source (FLEET_KIT_RAW) across the resta
 label="resume.ps1 keeps -LinuxUser and -Browser"; grep -qF -- "-LinuxUser 'sam'" "$RS" && grep -qF -- "-Browser 'edge'" "$RS"; check [ $? = 0 ]
 label="the saved copy is this script"; check cmp -s "$PS1F" "$WL/fleet-bootstrap/bootstrap.ps1"
 label="no distro install before the restart"; check [ ! -e "$W/distros" ]
+
+# ---- B1. the restart is pending but WSL answers as if it were ready (Windows 11 26300): still exit 3, never a FAIL
+(
+world pendquiet; touch "$W/reboot" "$W/quiet"
+run -Yes
+label="quiet pending restart: exit 3 right after WSL installs"; check [ "$rc" = 3 ]
+label="quiet pending restart: no distribution is tried before it"; check no grep -q -- '--install -d' "$W/wsl.log"
+label="quiet pending restart: it carries on after the restart"; check [ -s "$W/runonce" ]
+rm -f "$W/runonce"; run -Yes
+label="pasted again before restarting: exit 3, no FAIL"; [ "$rc" = 3 ] && no has "$out" "FAIL"; check [ $? = 0 ]
+label="pasted again before restarting: registered again"; check [ -s "$W/runonce" ]
+rm -f "$W/pending"; run -Yes -NoKit -NoClaude -NoBrowser -NoApp
+label="after the restart Ubuntu installs"; check grep -q '^Ubuntu 2' "$W/distros"
+exit "$fails"
+); fails=$((fails + $?))
 
 # ---- B2. rerun before restarting: WSL looks installed, Windows still has the restart pending: exit 3 again
 rm -f "$W/runonce" "$W/elevate.log"
@@ -310,9 +328,15 @@ LH=$T/linuxhome; mkdir -p "$LH"; echo 'export KEEP=1' > "$LH/.bashrc"
 HOME=$LH bash "$cdps" > /dev/null 2>&1; HOME=$LH bash "$cdps" > /dev/null 2>&1
 label="CDP_PORT block lands once after two runs"; check [ "$(grep -c '^export CDP_PORT=9222 CDP_BROWSER_APP=edge$' "$LH/.bashrc")" = 1 ]
 label="the rest of ~/.bashrc is kept"; check grep -qx 'export KEEP=1' "$LH/.bashrc"
+label="a login shell that is not interactive gets it too (~/.profile), once"; check [ "$(grep -c '^export CDP_PORT=9222 CDP_BROWSER_APP=edge$' "$LH/.profile")" = 1 ]
+LB=$T/bphome; mkdir -p "$LB"; : > "$LB/.bash_profile"; HOME=$LB bash "$cdps" > /dev/null 2>&1
+label="with a ~/.bash_profile the block goes there, not in an unread ~/.profile"; grep -q '^export CDP_PORT=' "$LB/.bash_profile" && [ ! -e "$LB/.profile" ]; check [ $? = 0 ]
 label="no ~/.zshenv for a bash user"; check [ ! -e "$LH/.zshenv" ]
 sed 's/9222/9333/g' "$cdps" > "$T/cdp9333.sh"; HOME=$LH bash "$T/cdp9333.sh" > /dev/null 2>&1
 label="a new port replaces the block"; [ "$(grep -c '^export CDP_PORT=' "$LH/.bashrc")" = 1 ] && grep -qx 'export CDP_PORT=9333 CDP_BROWSER_APP=edge' "$LH/.bashrc"; check [ $? = 0 ]
+
+# the doc's PowerShell lines: Windows PowerShell 5.1 drops double quotes inside an argument it hands to wsl.exe
+label="docs/ui/windows.md: no double quotes inside a bash -lc '...' line"; check no grep -qE "wsl -d [A-Za-z]+ --exec bash -lc '[^']*\"" "$ROOT/docs/ui/windows.md"
 
 # ---- D. rerun: nothing installed twice, files unchanged
 echo sam > "$W/user.Ubuntu"; : > "$W/wsl.log"; rm -f "$W/passwd.log"
@@ -432,14 +456,19 @@ for want in "PASS  Ubuntu runs on WSL 2" "PASS  The fleet and its tools are in U
   case $want in PASS*) label="the screen says: $want"; check has "$out" "$want" ;; esac
 done
 label="the report has no FAIL line"; [ -n "$R" ] && ! has "$R" "FAIL"; check [ $? = 0 ]
-label="Claude's sign-in is the person's step"; check has "$out" "type claude and sign in"
+label="one command is left for the person: fleet start"; [ "$(printf '%s\n' "$out" | sed -n '/==> done/,$p' | grep -cE '^ +fleet ')" = 1 ] && printf '%s\n' "$out" | grep -qE '^ +fleet start *$'; check [ $? = 0 ]
+label="it says Claude will ask them to sign in"; check has "$out" "opens Claude for you to sign in with your own account"
+label="claude's folder is put on the Windows PATH"; check [ "$(cat "$W/userpath")" = "$WH/.local/bin" ]
+label="it says windows open over this one"; check has "$out" "this window carries on behind them"
 label="the screen names the report file"; check has "$out" "fleet-setup-report.txt"
 label="it says nothing was uploaded"; check has "$out" "Nothing was uploaded"
 
 # a rerun of the same line: nothing installed twice, an open app left alone, no Ubuntu restart
-echo samdoe > "$W/user.Ubuntu"; touch "$W/app_open"; : > "$W/setup.log"; : > "$W/app.log"; : > "$W/wsl.log"
+echo samdoe > "$W/user.Ubuntu"; touch "$W/app_open"; printf '%s' "%KEEP%\\x;$WH/.local/bin/;C:\\y" > "$W/userpath"; : > "$W/claude.log"; : > "$W/setup.log"; : > "$W/app.log"; : > "$W/wsl.log"
 pw -Command "Get-Content -Raw '$PS1F' | iex; exit \$LASTEXITCODE"
 label="a second paste exits 0"; check [ "$rc" = 0 ]
+label="a second paste leaves the PATH as it is"; check [ "$(cat "$W/userpath")" = "%KEEP%\\x;$WH/.local/bin/;C:\\y" ]
+label="a second paste does not install Claude again"; check [ ! -s "$W/claude.log" ]
 label="a second paste installs no app"; check [ ! -s "$W/setup.log" ]
 label="a second paste never closes an open app"; check no grep -q 'APP close' "$W/app.log"
 label="a second paste never restarts Ubuntu"; check no grep -qE -- '--(terminate|shutdown)' "$W/wsl.log"

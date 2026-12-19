@@ -19,8 +19,9 @@ What the person sees:
 3. Perhaps a request to restart Windows. After signing in again the setup opens and carries on by itself.
 4. Ten numbered steps, then a list of checks, each `PASS`, `FAIL` or `SKIP`. A skipped check says why and is not a
    pass. Fleet UI and the browser may open and close by themselves.
-5. `done`, and one step left for the person: open Ubuntu, type `claude` and sign in with their own account. Then
-   `fleet desks up` in Ubuntu.
+5. `done`, and one step left for the person: open Ubuntu and type `fleet start`. The first time it opens Claude for
+   them to sign in and to accept Bypass Permissions mode (see [Claude's first-run screens](#claudes-first-run-screens)),
+   then it starts the desks. Later, the same command just starts the desks.
 
 If anything stops it, paste the same line again: what is already done is kept. Nothing running is stopped on a rerun,
 except that a changed `.wslconfig` restarts WSL once.
@@ -87,9 +88,9 @@ A desk's first start in a new Linux user stops on Claude Code's first-run screen
 
 | Screen | Kit |
 |---|---|
-| Theme picker, then the security note | Claude's onboarding, shown before and at the first sign-in. The kit treats the theme picker as a sign-in screen (types nothing into it, hands it to AUTH). Run `claude` once inside Ubuntu and sign in before `fleet desks up` |
-| Folder trust | Pre-accepted for each lane's directory (`fleet launch`, #326; `install/claude.sh --trust DIR`) |
-| Bypass Permissions accept | Named, never answered: `fleet launch` reports the pane waiting on it. Accept it once in the pane (`fleet attach`) |
+| Theme picker, then the security note | Claude's onboarding, shown before and at the first sign-in. The kit treats the theme picker as a sign-in screen (types nothing into it, hands it to AUTH). `fleet start` opens Claude for it before any desk starts |
+| Folder trust | `fleet start` runs the desks in `~/fleet`, a folder the kit makes and marks as trusted (`install/claude.sh --trust`). Any other folder is the person's to accept: `fleet launch` stops and prints the command. In the home folder Claude keeps a yes for that session only, so desks started there stop at this screen every time |
+| Bypass Permissions accept | Never answered by the kit. `fleet start` says what it means and which keys to press (the default is "No, exit": Down arrow, then Enter), opens Claude once, and starts no desk until Claude has recorded the yes. With `fleet desks up` alone, the launch fails and names the pane |
 | Plugin install dialogs | Turned off by `install/claude.sh` (#69) |
 
 ## Real PC check
@@ -106,7 +107,7 @@ Before it: this branch, the Ubuntu bootstrap (#916) and the Windows starter (#91
 1. In a normal PowerShell, `irm https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/install/windows/bootstrap.ps1 | iex`
    finishes with "done", across the restart it asks for. `wsl -l -v` shows `Ubuntu` at VERSION 2.
 2. In Ubuntu, from PowerShell: `wsl -d Ubuntu --exec bash -lc 'command -v fleet bun node uv; node --version'` prints
-   four paths and node 22 or newer. `wsl -d Ubuntu --exec bash -lc 'ls "$(dirname "$(readlink -f "$(command -v fleet)")")/../ui/dist/index.html"'`
+   four paths and node 22 or newer. `wsl -d Ubuntu --exec bash -lc 'ls $(dirname $(readlink -f $(command -v fleet)))/../ui/dist/index.html'`
    shows the built page.
 3. The app is installed (the starter does it; by hand, run `fleet-ui-<version>-windows-x64-setup.exe` from the
    release or the CI artifact, where SmartScreen warns once: More info, Run anyway). Open Fleet UI with no `FLEET_UI_HUB_URL` set: within 60 s of a cold start (`wsl --shutdown`
@@ -121,7 +122,8 @@ Before it: this branch, the Ubuntu bootstrap (#916) and the Windows starter (#91
    Debian. Remove the variable afterwards.
 7. Delete the page (`rm -r ~/.local/share/tmux-agent-fleet-kit/ui/dist`, the starter's kit clone), stop the hub, open the app: it
    shows "Building the fleet page..." and then the hub page, never "client is not built".
-8. Run `claude` once in Ubuntu and sign in, then `fleet desks up` in Ubuntu. The app's lane tabs show the desks
+8. In Ubuntu run `fleet start`, sign in and accept as it says. No desk stops at a Claude screen. In a new PowerShell
+   `claude --version` answers too. The app's lane tabs show the desks
    live; typing into the ROUTE desk from the app reaches its pane.
 9. On the hub, `netstat -ano | findstr 7343` in PowerShell shows it on 127.0.0.1 (or ::1) only, never 0.0.0.0, and
    `curl http://127.0.0.1:7343/api/v1/health` without the token gets 403.

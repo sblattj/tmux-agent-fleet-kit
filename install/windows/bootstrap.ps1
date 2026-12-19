@@ -78,6 +78,7 @@ param(
 #   FLEET_WIN_BUILD         the Windows build number
 #   FLEET_WIN_ELEVATE       a command run as `<cmd> <exe> <args...>` instead of the Windows admin prompt
 #   FLEET_WIN_RUNONCE       a file the resume command is written to instead of HKCU RunOnce
+#   FLEET_WIN_USERPATH      a file holding the user's PATH instead of HKCU\Environment
 #   FLEET_WIN_RESTART_PENDING a file whose presence means "Windows has a restart pending" instead of the CBS key
 #   FLEET_WIN_HOME          instead of %USERPROFILE%; FLEET_WIN_LOCALAPPDATA instead of %LOCALAPPDATA%
 #   FLEET_WIN_BROWSER_ROOTS ';'-separated dirs searched for browsers instead of Program Files and %LOCALAPPDATA%
@@ -167,6 +168,30 @@ function Invoke-Console([string]$exe, [string[]]$argv) {
   $c = $p.ExitCode
   if ($null -eq $c) { $c = 0 }
   return [int]$c
+}
+
+function Add-UserPath([string]$dir) {
+  # Puts a folder on this Windows user's PATH, once; returns $true when it was added. The registry value is read
+  # unexpanded and keeps its kind, so entries like %USERPROFILE%\x stay as they are.
+  $seam = Get-Seam 'FLEET_WIN_USERPATH' ''
+  $key = $null; $kind = 'ExpandString'
+  if ($seam) { $cur = if (Test-Path -LiteralPath $seam) { [IO.File]::ReadAllText($seam).Trim() } else { '' } }
+  else {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    $cur = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if (@($key.GetValueNames()) -contains 'Path') { $kind = $key.GetValueKind('Path') }
+  }
+  try {
+    foreach ($p in $cur.Split(';')) {
+      if ([Environment]::ExpandEnvironmentVariables($p.Trim()).TrimEnd('\', '/') -eq $dir.TrimEnd('\', '/')) { return $false }
+    }
+    $new = if ($cur.Trim(';')) { $cur.TrimEnd(';') + ';' + $dir } else { $dir }
+    if ($seam) { [IO.File]::WriteAllText($seam, $new); return $true }
+    $key.SetValue('Path', $new, $kind)
+  } finally { if ($key) { $key.Close() } }
+  # removing a variable that does not exist changes nothing, and Windows then tells open programs to read PATH again
+  [Environment]::SetEnvironmentVariable('FLEET_PATH_REFRESH', $null, 'User')
+  return $true
 }
 
 function Invoke-Wsl {
@@ -433,7 +458,11 @@ function Invoke-FleetWindowsBootstrap([hashtable]$bound) {
     # Right after the install, wsl --status already answers, but nothing else works until Windows restarts:
     # a failed --set-default-version then means "restart", not "broken".
     $d = Invoke-Wsl @('--set-default-version', "$ver")
-    if ($d.Code -eq 0) { Ok "new distributions use WSL $ver" }
+    if ($d.Code -eq 0) {
+      Ok "new distributions use WSL $ver"
+      # it can also answer while the Linux part still waits for the restart; then no distribution installs
+      if ($justInstalled -and (Test-RestartPending)) { return (Request-Restart $bound) }
+    }
     elseif ($justInstalled -or (Test-RestartPending)) { return (Request-Restart $bound) }
     else { Warn "wsl --set-default-version $ver failed: $($d.Out)" }
   }
@@ -460,6 +489,10 @@ function Invoke-FleetWindowsBootstrap([hashtable]$bound) {
       $state = Get-WslState
     }
     if (-not ($state.Distros -contains $Distro)) {
+      if (Test-RestartPending) {
+        Say "    $Distro cannot install before Windows restarts. WSL said: $($r.Out)"
+        return (Request-Restart $bound)
+      }
       Fail "$Distro did not install: $($r.Out)$(if ($r2.Out -and $r2.Out -ne $r.Out) { "; $($r2.Out)" })"
       $h = Get-WslHint "$($r.Out) $($r2.Out)"; if ($h) { Say "    $h" }
       return 1
@@ -541,7 +574,7 @@ fi
       # the profile cdp-toolkit's own launcher (cdp browser-launch) uses, so both share one profile and its sign-ins
       $profileDir = Join-Path (Join-Path $script:LocalDir 'cdp-toolkit') "$pick-profile"
       $flags += ' --user-data-dir="' + $profileDir + '"'
-      $body = "@echo off`r`nrem fleet-cdp-browser: $($info.Name) with its debug port for the fleet (tmux-agent-fleet-kit)`r`nstart `"`" `"$exe`" $flags %*`r`n"
+      $body = "@echo off`r`nrem fleet-cdp-browser: $($info.Name) with its debug port for the fleet (tmux-agent-fleet-kit)`r`nstart `"`" %FLEET_BROWSER_START% `"$exe`" $flags %*`r`n"
       $cur = if (Test-Path -LiteralPath $launcher) { [IO.File]::ReadAllText($launcher) } else { $null }
       if ($cur -eq $body) { Ok "launcher $launcher ($($info.Name), port $Port)" }
       elseif ($script:Dry) { Plan "write ${launcher}: starts $($info.Name) with --remote-debugging-port=$Port and the fleet's own profile ($profileDir)"; Plan "add the Start menu shortcut 'Fleet CDP browser'" }
@@ -579,7 +612,11 @@ fi
 block="`$b
 `$body
 `$e"
-files="`$HOME/.bashrc"
+# a login shell that is not interactive (how the app and wsl.exe start the fleet) stops early in Ubuntu's ~/.bashrc,
+# so the block also goes in the file such a shell reads
+login="`$HOME/.profile"
+for f in .bash_login .bash_profile; do [ ! -e "`$HOME/`$f" ] || login="`$HOME/`$f"; done
+files="`$HOME/.bashrc `$login"
 case "`$(getent passwd "`$(id -un)" 2>/dev/null | cut -d: -f7)" in */zsh) files="`$files `$HOME/.zshenv" ;; esac
 for f in `$files; do
   [ -L "`$f" ] && { echo "    warn: `$f is a symlink; add: `$body"; continue; }
@@ -591,7 +628,7 @@ for f in `$files; do
   echo "    ok: CDP_PORT and CDP_BROWSER_APP added to `$f"
 done
 "@
-    if ($script:Dry -or -not $user -or -not $pick) { Plan "add 'export CDP_PORT=$Port CDP_BROWSER_APP=$(if ($pick) { $pick } else { '<browser>' })' and $binVar (a marked block) to ~/.bashrc (and ~/.zshenv when the login shell is zsh) of $(if ($user) { $user } else { 'your Linux user' }) in $Distro" }
+    if ($script:Dry -or -not $user -or -not $pick) { Plan "add 'export CDP_PORT=$Port CDP_BROWSER_APP=$(if ($pick) { $pick } else { '<browser>' })' and $binVar (a marked block) to ~/.bashrc and ~/.profile (and ~/.zshenv when the login shell is zsh) of $(if ($user) { $user } else { 'your Linux user' }) in $Distro" }
     elseif ((Invoke-WslBash -User $user -Script $rc6) -ne 0) { Fail "could not write CDP_PORT in Linux" }
   }
 
@@ -654,7 +691,10 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
       Say "    running: $wg install --id Git.Git -e --source winget --scope user"
       if ((Invoke-Console $wg @('install', '--id', 'Git.Git', '-e', '--source', 'winget', '--scope', 'user', '--accept-package-agreements', '--accept-source-agreements')) -ne 0) { Warn "winget could not install Git for Windows; Claude Code works without it. To add it later, get it from https://git-scm.com/download/win" } else { Ok "Git for Windows installed" }
     }
+    $claudeBin = Join-Path (Join-Path $script:HomeDir '.local') 'bin'  # where Anthropic's installer puts claude.exe
+    $claudeExe = Join-Path $claudeBin 'claude.exe'
     if (Get-Command $claudeCmd -ErrorAction SilentlyContinue) { Ok "claude: $((Get-Command $claudeCmd).Source)" }
+    elseif (Test-Path -LiteralPath $claudeExe) { Ok "claude: $claudeExe" }
     elseif ($script:Dry) { Plan "run: irm https://claude.ai/install.ps1 | iex (Anthropic's Claude Code installer)" }
     else {
       $ci = Get-Seam 'FLEET_WIN_CLAUDE_INSTALL' ''
@@ -663,11 +703,21 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
         if ($ci) { $e = Invoke-Console $ci @(); if ($e -ne 0) { throw "exit $e" } }
         else {
           # in a PowerShell of its own: that installer ends with `exit` on a failure, which would close this window
-          $e = Invoke-Console 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://claude.ai/install.ps1 | iex')
+          # It prints UTF-8, which an older console code page shows as garbage
+          $enc = $null
+          try { $enc = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch { }
+          try { $e = Invoke-Console 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://claude.ai/install.ps1 | iex') }
+          finally { if ($enc) { try { [Console]::OutputEncoding = $enc } catch { } } }
           if ($e -ne 0) { throw "exit $e" }
         }
-        Ok "Claude Code installed (open a new PowerShell window, then: claude)"
+        Ok "Claude Code installed"
       } catch { Warn "the Claude Code installer failed ($($_.Exception.Message)); see https://docs.anthropic.com/en/docs/claude-code/setup" }
+    }
+    # that installer leaves its folder off the PATH, and says so; without it `claude` is not found in PowerShell
+    if (-not $script:Dry -and (Test-Path -LiteralPath $claudeExe)) {
+      try {
+        if (Add-UserPath $claudeBin) { Ok "claude works in a new PowerShell window (its folder was added to your PATH)" } else { Ok "claude's folder is on your PATH" }
+      } catch { Warn "could not add $claudeBin to your PATH ($($_.Exception.Message)); start claude with its full path: $claudeExe" }
     }
   }
 
@@ -705,7 +755,9 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
   else {
     $okp = $false
     $start = Get-Seam 'FLEET_WIN_START' ''
+    $env:FLEET_BROWSER_START = '/min'  # minimized for this check only, so its window does not cover the result
     if ($start) { $null = Invoke-Console $start @($launcher) } else { Start-Process -FilePath $launcher -WindowStyle Hidden }
+    $env:FLEET_BROWSER_START = $null
     for ($i = 0; $i -lt 15 -and -not $okp; $i++) {
       $c = Invoke-Wsl @('-d', $Distro, '-u', $user, '-e', 'curl', '-fsS', '--max-time', '3', "$cdp/json/version")
       if ($c.Code -eq 0 -and $c.Out -match '"Browser"') { $okp = $true } else { Start-Sleep -Seconds 2 }
@@ -730,6 +782,7 @@ function Show-Intro {
   Say "  - It can take half an hour. Leave this window open and the PC awake."
   Say "  - Windows may need one restart. This tells you when; after you sign in again it carries on by itself."
   Say "  - If anything stops it, paste the same line again: what is already done is kept."
+  Say "  - A browser window and the Fleet UI app open near the end. Leave them: this window carries on behind them."
   Say "  - At the end it checks what works and puts a report on your Desktop."
   Say ""
 }
@@ -1168,10 +1221,12 @@ function Invoke-Main([hashtable]$bound) {
   Say ""
   if ($rc -eq 0) {
     Say "==> done."
-    if (-not ($script:Facts.Contains('Claude signed in, in Ubuntu') -and $script:Facts['Claude signed in, in Ubuntu'] -eq 'yes')) {
-      Say "    One step is yours: open $Distro from the Start menu, type claude and sign in with your own Claude account in the browser."
-    }
-    Say "    Then, in ${Distro}: fleet desks up"
+    Say "    One step is yours: open $Distro from the Start menu, type this and press Enter:"
+    Say ""
+    Say "        fleet start"
+    Say ""
+    Say "    The first time, it opens Claude for you to sign in with your own account and to say yes to how the fleet"
+    Say "    works. It tells you which keys to press. After that the fleet starts."
   } else {
     Say "==> done with failures: the lines marked FAIL above say what did not work."
     Say "    Try once more: paste the same line again. What is already done is kept."
