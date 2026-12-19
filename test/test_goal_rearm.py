@@ -1252,6 +1252,26 @@ class ParkMidType(RearmBase):
         self.later(0.5, lambda: self.verdict(True))
         self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")
 
+    def test_a_verdict_written_between_the_two_reads_still_re_arms(self):
+        """#963: the re-arm read the goal state, then whether the wait was judged. A verdict the judge wrote between
+        the two reads made it see "judged" with the old "active" state and drop the marker as a goal already
+        active, so the lane was never re-armed. Here the verdict lands right after the first goal-state read."""
+        self.judged_before(30)
+        self.wait()
+        os.environ["FLEET_GOAL_REARM_WAIT"] = "10"
+        real, wrote = mesh.transcript_goal, []
+
+        def read_then_judge(sid):
+            out = real(sid)
+            if not wrote and out[0] == "active":
+                wrote.append(1)
+                self.verdict(True)
+            return out
+        mesh.transcript_goal = read_then_judge
+        self.addCleanup(setattr, mesh, "transcript_goal", real)
+        self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")
+        self.assertEqual(wrote, [1], "the verdict was never injected")
+
     def test_a_sentinel_row_after_the_marker_does_not_judge_the_wait(self):
         self.judged_before(30)
         marker = self.wait()

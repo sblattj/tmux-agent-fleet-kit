@@ -4874,8 +4874,12 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None, owed=
         sid, pane = entry.get("session_id"), entry.get("pane")
         if pane and not_own_pane(to, entry):  # issue #388: never read or type into a pane that is not this lane's
             pane = None
+        # issue #963: whether the wait is judged is read before the goal state. A verdict landing between the two
+        # reads then only costs one more poll; the other order saw it judged with the old "active" state and dropped
+        # the marker as a goal already active.
+        pre = not force and wait_unjudged(sid, marker)
         state, old_cond, n_set = transcript_goal(sid)
-        unjudged = state == "active" and not force and wait_unjudged(sid, marker)  # issue #550: going to GOAL WAIT
+        unjudged = state == "active" and pre  # issue #550: going to GOAL WAIT
         if unjudged and (lane_parking(to) or _parked_since(entry, start)):  # never hold a parked lane's flock
             log("goal-rearm %s: the lane is being parked before its GOAL WAIT turn was judged; marker kept" % to)
             return "skipped: %s is being parked before its wait was judged; marker kept" % to
