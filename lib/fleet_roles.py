@@ -121,7 +121,8 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   outbox = "claude"      # one desk's own CLI (auth, route, decide, outbox, inbox); beats desks (issue #676)
 
 Precedence: a CLI flag beats the file, the file beats the cost-mode preset (only while `fleet cost-mode` is on), the
-preset beats the kit default. No file and the mode off means today's behavior. A bad key or line in the file is
+preset beats the kit default (a resumed kit lane skips the file's model, but a [model] key naming its role still
+keeps the model preset off it, issue #920). No file and the mode off means today's behavior. A bad key or line in the file is
 ignored on its own, with one warning on stderr naming each (issue #676): every other setting still applies, so a typo
 never stops a launch and never throws the rest of the file away. `check` lists every one and exits 1.
 Cost-mode preset (COST_PRESET), in parts (issue #267): model (sonnet for every Claude role; a worker whose goal
@@ -1214,7 +1215,11 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, f
             v = _cli_value(s, "model", role, cli)
             if v:
                 return v, "file", ""
-        if part_on(setting, mode):  # issue #267: only the parts of the preset that are on
+        # issue #920: a resumed kit or cost-mode Claude lane skips the file's model (#418: a changed file applies to new
+        # launches), but a [model] key naming this role still keeps the preset off it, as it does on a fresh launch,
+        # so a role pinned to opus never comes back on sonnet; it keeps the kit model. A file `default` is no pin.
+        pinned = setting == "model" and not file_model and cli == "claude" and role in (s.get("model") or {})
+        if part_on(setting, mode) and not pinned:  # issue #267: only the parts of the preset that are on
             v, why = preset(setting, role, cli=cli, settings=s, goal=goal)
             if v:
                 return v, "cost-mode", why
