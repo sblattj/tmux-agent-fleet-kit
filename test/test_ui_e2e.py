@@ -379,7 +379,8 @@ class Browser(object):
                 out.append("exception: %s" % p.get("exceptionDetails", {}).get("text"))
             elif m == "Runtime.consoleAPICalled" and p.get("type") == "error":
                 out.append("console: %s" % [a.get("value") for a in p.get("args", [])])
-            elif m == "Log.entryAdded" and p.get("entry", {}).get("level") == "error":
+            elif m == "Log.entryAdded" and p.get("entry", {}).get("level") == "error" \
+                    and not (p["entry"].get("url") or "").endswith("/favicon.ico"):  # the browser's own request
                 out.append("log: %s" % p["entry"].get("text"))
         return out
 
