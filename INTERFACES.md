@@ -1342,6 +1342,17 @@ State: `$FLEET_STATE/outbox/` (dir 700): `ledger.json` id -> {id, chat, topic, s
 `bodies/<id>.md` (600), `living.json` (reminders and questions), `parts/<sha256>.md` (merged texts). States: drafted,
 verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX_CONFIG`, else
 `${FLEET_CONFIG_DIR:-~/.config/fleet}/outbox.json` (`docs/outbox.example.json` for whosaid drafts, `docs/outbox.whosaid-ledger.example.json` for drafts added here; both ship with sending off); no file = no adapter and send off.
+- `fleet outbox ll [--all] [--json]` (#952): every row, the lane view (#777) and damaged rows too, carries `rec`, one line on
+  what comes next, and the table has a REC column. It is derived on each read from the `fleet outbox status` entry
+  (`fleet_decide_send.describe`) and the ll flags, never stored: `none: sent` / `none: dropped`; `hold: delivery unclear;
+  check the chat, then sent N or not sent N in DECIDE`; `wait: sending now`; `hold: texts waiting to be combined`;
+  `hold: stale; its owner re-checks it`; `hold: not verified yet`; `hold: changed since staged; stage it again`
+  (`changed-since-staged`), `hold: another draft is open in this chat` (`dup-chat`), `hold: a reply came in since
+  staging; its owner re-checks it`; `copy: the human pastes it, then sent N in DECIDE` (`copy: waits on DECIDE's card`
+  with no number); `wait: approved; OUTBOX sends it`; `ready: approval expired; the human's send N in DECIDE again`;
+  `hold: old approval; waits on a new card in DECIDE`; `ready: the human's send N in DECIDE`; `hold: waits on DECIDE's
+  card number`; `hold: can't be read; fleet outbox show ID`. A send word is named only with DECIDE, since the table prints
+  in OUTBOX's pane (#590). Reading the recs loads `approvals.jsonl` and `outbox.json` once and writes nothing.
 - `fleet outbox tell ID [--note TEXT]` (#891, OUTBOX or the human): writes DECIDE the `[outbox ready]` line for a verified or
   staged draft, with the number its card has now, or that it has no current card. `peer_send`, `fleet send`, `decision_open`,
   `decision_revise` and `decision_refresh` from OUTBOX are refused when their text names a draft number that isn't current or is
