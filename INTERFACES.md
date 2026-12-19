@@ -4950,6 +4950,16 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
 - State: `$FLEET_STATE/limit-resume/state.json`; accounts are kept as short hashes.
 - Env, in seconds: `FLEET_LIMIT_GRACE` (after the reset, 90), `FLEET_LIMIT_GAP` (between wakes, 15), `FLEET_LIMIT_REPLY` (for an answer, 120), `FLEET_LIMIT_STUCK` (a pane that can't take a line, 120), `FLEET_LIMIT_RETRY` (1800).
 
+## fleet burn 3d and 7d totals (lib/fleet_burn.py, issue #955)
+
+- `fleet burn --json` `totals.d3` and `totals.d7`: `{in, cacheWrite, cacheRead, out}` over every token of the last 3 and 7
+  days (`now - N days <= ts < now`), lanes, desks and no-lane sessions alike. Tokens only, never money. They come from a
+  read of their own (`day_totals`): Claude transcripts written in the last 7 days, Codex rollouts written in that window
+  with the archive, OpenCode as the main read, the same as `fleet burn hourly --since 3d|7d`, so each equals that
+  report's `observed`. Rows, `other`, `h1` and `h24` keep their 24-hour read and do not change.
+- Only the `fleet burn` CLI asks for them (`report(..., days=True)`); the info pane's `report(now, hours=24)` has no
+  `d3` or `d7` key. The plain report prints them on a `3d/7d all:` line under TOTAL.
+
 ## fleet burn cache waste and --compare (lib/fleet_burn.py, issue #851)
 
 - `fleet burn --json`: each lane and desk row has `cacheWaste24` `{rewrites, tokens, byTtl: {"5m", "1h"}, compactions,

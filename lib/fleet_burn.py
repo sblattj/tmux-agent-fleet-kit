@@ -4,6 +4,8 @@ dollars = true (issue #915, off by default): then a dollar estimate column per l
 and a daily total, priced offline from lib/fleet_burn_prices.py, every money figure marked estimate.
 
   fleet burn [--all] [--json]    --all also lists every parked lane with use in the last 24 hours (default: the top 5)
+                                 totals also carry d3 and d7 (issue #955): every token of the last 3 and 7 days,
+                                 read the way `fleet burn hourly --since 3d|7d` reads, so the two agree
   fleet burn --compare A B [--hours N] [--json]   A/B of two or more lanes: tokens per turn and per hour (issue #851)
 
 Four kinds, never summed into one: in (fresh input), cacheWrite, cacheRead, out. cacheRead is by far the largest.
@@ -862,10 +864,23 @@ def add_dollars(d, by, other, every, now, money):
     return d
 
 
-def report(now, hours=0, money=None):
+def day_totals(now, cx_sids, oc_events):
+    """totals.d3 and totals.d7 (issue #955): a read of its own over 7 days, the one `fleet burn hourly --since` does
+    (Claude transcripts written in the window, Codex rollouts with the archive), so they equal its observed sums. Kept
+    apart from the 24-hour read, so rows, other, h1 and h24 stay as they were."""
+    until = int(now)
+    cl = Claude(now)
+    cl.scan(lambda p, sid, helper, mt: mt >= until - WEEK)
+    cx, _, _ = codex_read(cx_sids, now, since=until - WEEK, include_archive=True)
+    evs = list(cl.msgs.values()) + cx + oc_events
+    return {"d%d" % n: add([e for e in evs if until - n * DAY <= e.ts < until]) for n in (3, 7)}
+
+
+def report(now, hours=0, money=None, days=False):
     """fleet burn's report. hours > 0 (#652, the burn pane) adds outByHour: out tokens per clock hour for that many
     hours, oldest first, to each lane and desk with usage (None without) and to totals. money (issue #915): the
-    [burn] settings when dollars is on; only main() passes it, so the info pane never gets money."""
+    [burn] settings when dollars is on; only main() passes it, so the info pane never gets money. days (issue #955):
+    add totals.d3 and totals.d7, tokens only; only main() asks, so the pane's 30 s refresh keeps its 24-hour read."""
     roster, sides, owner, side_sids, cx_sids = usage_scope()
     cl = Claude(now)
     cl.scan(lambda p, sid, helper, mt: mt > now - DAY)
@@ -953,6 +968,8 @@ def report(now, hours=0, money=None):
               "cacheWaste24": cache_waste(every, cl.compacts, now - DAY)}
     if hours:
         totals["outByHour"] = out_by_hour(every, now, hours)
+    if days:
+        totals.update(day_totals(now, cx_sids, oc_events))
     shown_claude = [r["name"] for r in lanes + desks if r["cli"] == "claude"]
     backends = claude_backend(shown_claude)
     for r in lanes + desks:
@@ -1160,6 +1177,11 @@ def show(d, every):
            {"name": "other", "state": "", "h1": o["h1"], "h24": o["h24"],
             "n": "%d sessions that belong to no lane" % o["sessions"], "estimateUsd24": o.get("estimateUsd24")}],
           "h24", "TOTAL", ("", lambda r: r["n"]), money)
+    t = d["totals"]
+    if "d3" in t:
+        print("3d/7d all: last 3 days %s; last 7 days %s" % tuple(
+            ", ".join("%s %s" % (human(t[n][x]), x if x in ("in", "out") else "c." + x[5:].lower()) for x in KINDS)
+            for n in ("d3", "d7")))
     print("Claude rows are a floor: Claude Code writes no usage for some background calls (roughly 10 to 30% is missing).")
     for ln in money_lines(d["dollars"]) if money else ():
         print(ln)
@@ -1193,6 +1215,7 @@ def show(d, every):
 
 
 USAGE = ("usage: fleet burn [--all] [--json]   (read-only: tokens per lane and desk, no model call)\n"
+         "       totals add d3 and d7: tokens of the last 3 and 7 days, as `fleet burn hourly --since` counts (#955)\n"
          "       fleet burn --compare LANE_A LANE_B [--hours N] [--json]   (A/B: tokens per turn and per hour, #851)\n"
          "       fleet burn hourly|top|weekly --help\n"
          "       fleet burn kiro record --help   (save Kiro's plan reading for the info pane, #743)\n"
@@ -1254,7 +1277,7 @@ def main(argv):
     import fleet_roles
 
     money = fleet_roles.burn_settings()  # issue #915: [burn] in roles.toml; off (the kit default) changes nothing
-    d = report(now, money=money if money.get("dollars") else None)
+    d = report(now, money=money if money.get("dollars") else None, days=True)
     if "--json" in argv:
         print(json.dumps(d, indent=1))
     else:

@@ -912,5 +912,73 @@ class RetiredDesks(Base):
         self.assertIn("retired desk", self.run_burn())
 
 
+class Days(Base):
+    """Issue #955: totals.d3 and totals.d7, read over 7 days the way `fleet burn hourly --since` reads, CLI only."""
+    DAY = 86400
+
+    def fixture(self):
+        D = self.DAY
+        self.lane("widget", "s1")
+        self.claude_file("s1", [self.named("widget"), self.msg("m1", 7200, o=1), self.msg("m2", 600, o=2)])
+        self.claude_file("s9", [self.msg("o1", 8 * D, i=7, o=1000), self.msg("o2", 5 * D, i=6, o=100),
+                                self.msg("o3", 2 * D + 3600, i=5, o=10)], ago=2 * D + 3600)
+        self.claude_file("s8", [self.msg("o4", 30 * 3600, cr=4, o=20)], ago=30 * 3600)
+
+        def count(ago, i, o):
+            return {"timestamp": iso(NOW - ago), "type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": i, "cached_input_tokens": 0, "output_tokens": o}}}}
+        meta = {"type": "session_meta", "timestamp": iso(NOW - 9 * D), "payload": {"id": "c9"}}
+        self.write(os.path.join(self.codex, "sessions", "2026", "11", "23", "rollout-x-c9.jsonl"),
+                   [meta, count(8 * D, 1000, 20000), count(5 * D, 1100, 22000), count(2 * D, 1110, 22200)],
+                   ago=2 * D)
+
+    D3 = k(5 + 10, 0, 4, 10 + 20 + 200 + 3)
+    D7 = k(5 + 6 + 10 + 100, 0, 4, 10 + 100 + 20 + 200 + 2000 + 3)
+
+    def test_d3_and_d7_count_old_files_of_no_lane(self):
+        self.fixture()
+        t = self.burn()["totals"]
+        self.assertEqual(t.get("d3"), self.D3)
+        self.assertEqual(t.get("d7"), self.D7)
+
+    def test_d3_and_d7_equal_burn_hourly_since(self):
+        self.fixture()
+        t = self.burn()["totals"]
+        for span, key in (("3d", "d3"), ("7d", "d7")):
+            h = json.loads(self.run_burn("hourly", "--since", span, "--json"))
+            self.assertEqual(t.get(key), h["observed"], span)
+
+    def test_h1_h24_and_rows_unchanged(self):
+        self.fixture()
+        d = self.burn()
+        self.assertEqual(d["totals"]["h1"], k(0, 0, 0, 2))
+        self.assertEqual(d["totals"]["h24"], k(0, 0, 0, 3))
+        self.assertEqual(self.rows["widget"]["total"], k(0, 0, 0, 3))
+        self.assertEqual(d["other"]["h24"], k(0, 0, 0, 0))
+        self.assertEqual(d["other"]["sessions"], 0)
+
+    def test_plain_total_table_shows_3d_and_7d(self):
+        self.fixture()
+        out = self.run_burn()
+        line = next((ln for ln in out.splitlines() if ln.startswith("3d/7d")), None)
+        self.assertIsNotNone(line, out)
+        self.assertIn("233 out", line)
+        self.assertIn("2k out", line)
+
+    def test_info_pane_report_has_no_d3_d7(self):
+        self.fixture()
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        code = ("import json, sys; sys.path.insert(0, %r); import fleet_burn as b; "
+                "print(json.dumps(sorted(b.report(%d, hours=24)['totals'])))" % (os.path.join(ROOT, "lib"), NOW))
+        p = subprocess.run(["python3", "-c", code], env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        keys = json.loads(p.stdout)
+        self.assertIn("h24", keys)
+        self.assertNotIn("d3", keys)
+        self.assertNotIn("d7", keys)
+
+
 if __name__ == "__main__":
     unittest.main()
