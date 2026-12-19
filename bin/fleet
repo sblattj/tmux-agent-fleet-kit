@@ -641,22 +641,27 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
   # key ordering, while question/plan_enter/plan_exit stay denied so --bypass never re-enables blocking QuestionTool),
   # fleet-mesh and direct MCP servers go in one OPENCODE_CONFIG_CONTENT merged last over global and project configs.
   # Role agent rules (roles/*.opencode.json) merge after top-level permission and keep their bash/edit denies.
-  # Probe lanes get only the compact plugin entry (their installed fleet-probe agent owns the strict read-only allowlist).
+  # Probe lanes get only the compact plugin entry and that goal command (their installed fleet-probe agent owns the strict read-only allowlist).
   # Q844: every lane's config carries the compact plugin at the roles.toml [compact] threshold (lib/fleet_opencode_compact.py).
   # #704: no plugin installed refuses the launch; OPENCODE_PURE (skips every plugin) is stripped, and refused from --env.
   # Shell env overrides that could re-introduce interactive prompts or dialogs are stripped; --env after unset still wins.
-  local direct perm mcp
+  # issue #981: v1 runs a /goal sent over the command route as the agent the config's `goal` command names ("build", from
+  # install/opencode.sh or the goal plugin's installer), whatever the request says, so the lane's config names its own.
+  local direct perm mcp goalcmd='{}'
+  if [ "${ocgen:-}" != v2 ] && [ -n "${selected_profile:-}" ]; then
+    goalcmd=$(jq -cn --arg a "$selected_profile" '{command: {goal: {description: "Set a session-scoped goal and auto-continue until complete.", template: "$ARGUMENTS", agent: $a}}}')
+  fi
   strip="$strip OPENCODE_PURE OPENCODE_CONFIG OPENCODE_PERMISSION OPENCODE_ALWAYS_NOTIFY_UPDATE OPENCODE_ENABLE_QUESTION_TOOL OPENCODE_EXPERIMENTAL OPENCODE_EXPERIMENTAL_PLAN_MODE OPENCODE_EXPERIMENTAL_WORKSPACES"
   if [ "$role" = probe ]; then
-    occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< '{}') || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"
+    occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< "$goalcmd") || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"
     exports="export OPENCODE_DISABLE_AUTOUPDATE=1"
     [ "$occ" = '{}' ] || exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
     return 0
   fi
-  occ='{}'
+  occ=$goalcmd
   if [ -n "$mcpnames" ]; then
     direct=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli opencode "${mcpargs[@]}" 2>&1) || die "direct MCP: ${direct#FAIL }"
-    [ -z "$direct" ] || occ=$direct
+    [ -z "$direct" ] || occ=$(jq -c --argjson g "$goalcmd" '. * $g' <<< "$direct")
   fi
   perm='{"*":"allow","read":"allow","edit":"allow","glob":"allow","grep":"allow","list":"allow","bash":"allow","task":"allow","skill":"allow","lsp":"allow","webfetch":"allow","websearch":"allow","codesearch":"allow","external_directory":"allow","doom_loop":"allow","question":"deny","plan_enter":"deny","plan_exit":"deny"}'
   mcp=$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" '{fleet:{type:"local",command:["python3",$m,"serve"],enabled:true}}')

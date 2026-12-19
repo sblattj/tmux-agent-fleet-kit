@@ -133,7 +133,10 @@ def v1_shape(m):
     if t == "user":
         return {"info": {"role": "user", "time": when}, "parts": [{"type": "text", "text": m.get("text") or ""}]}
     if t == "assistant":
-        return {"info": {"role": "assistant", "time": when}, "parts": m.get("content") or []}
+        info = {"role": "assistant", "time": when}
+        if isinstance(m.get("tokens"), dict):  # issue #975: the compaction-loop check reads the context size
+            info["tokens"] = m["tokens"]
+        return {"info": info, "parts": m.get("content") or []}
     if t == "compaction" and m.get("status") == "completed":  # v1: an assistant message with summary true
         return {"info": {"role": "assistant", "summary": True, "time": {"completed": when.get("created")}},
                 "parts": [{"type": "text", "text": m.get("summary") or ""}]}

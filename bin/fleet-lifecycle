@@ -102,6 +102,12 @@
 # Then `REARM NAME: re-arm started (owed for Nm)` per lane whose goal re-arm is still owed and that is at an empty prompt
 # now, or `WARN goal re-arm of NAME owed for Nm` after 2 h (issue #902; also from fleet tick --hooks-only, stderr under
 # --json; FLEET_TICK_NO_REARM=1 skips it).
+# Before the re-arm lines, `WARN COMPACT-LOOP NAME: ...` per live worker lane that compacted [compact_loop] limit times in
+# a row (roles.toml, 3) with no progress, or whose first OpenCode request is already past the point it compacts at. An
+# OpenCode v1 lane's goal loop is halted; the row gets `stalled`; ROUTE and DECIDE get one line each (issue #975,
+# lib/fleet_compact_loop.py; also from fleet tick --hooks-only, stderr under --json; FLEET_TICK_NO_COMPACT_LOOP=1 skips it).
+# `WARN REPEAT-LOOP NAME: ...` per such lane whose latest calls are the same one with the same result, [compact_loop] repeats
+# times or more in a row (roles.toml, 4) with no file change; ROUTE and DECIDE get one line each, nothing is stopped (#982).
 # ACTION: park = worker AND (goal achieved OR goal stopped > 600 s) AND no unread inbox line under 3600 s old;
 # keep-pr-loop = a worker that would be park but owns a pr-loop whose PR waits on us (issue #115; never parked by
 # tick or cleanup, and fleet park refuses it without --force); keep-shell = a claude worker that would be park but has a
@@ -293,6 +299,11 @@ def strings(o):
 
 def claude_file(sid):
     fs = glob.glob(os.path.join(CLAUDE_HOME, "projects", "*", sid + ".jsonl")) if sid else []
+    return fs[0] if fs else None
+
+
+def codex_file(sid):
+    fs = glob.glob(os.path.join(CODEX_HOME, "sessions", "**", "rollout-*%s.jsonl" % sid), recursive=True) if sid else []
     return fs[0] if fs else None
 
 
@@ -1634,8 +1645,46 @@ def rearm_tick(args):
             print(ln, file=sys.stderr if "--json" in args else sys.stdout)
 
 
+def compact_loop_tick(args):
+    """Issue #975: the live worker lanes that compact again and again with no progress (lib/fleet_compact_loop.py): an
+    OpenCode lane's goal loop is stopped, the row marked stalled, ROUTE and DECIDE told once. Skipped with
+    FLEET_TICK_READONLY=1 and FLEET_TICK_NO_COMPACT_LOOP=1; its lines go to stderr under --json. Never fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or "1" in (os.environ.get("FLEET_TICK_READONLY"), os.environ.get("FLEET_TICK_NO_COMPACT_LOOP")):
+        return
+    try:
+        lanes, act = [], pane_activity()
+        for name, e in sorted(load_roster().items()):
+            if not isinstance(e, dict) or (e.get("role") or "worker") != "worker" or not e.get("session_id") \
+                    or (e.get("status") or "live") != "live" \
+                    or not (acp_alive(name) if e.get("transport") == "acp" else pane_is_live(name, e, act)):
+                continue
+            cli, sid = e.get("cli"), e["session_id"]
+            f = {"claude": claude_file, "codex": codex_file, "kiro": kiro_msgs, "agy": agy_file}.get(cli)
+            if f is None and not (cli == "opencode" and e.get("port")):
+                continue
+            lanes.append({"name": name, "cli": cli, "session_id": sid, "port": e.get("port"), "dir": e.get("dir"),
+                          "opencodeApi": e.get("opencodeApi"), "file": f(sid) if f else None,
+                          "since": max(to_epoch(e.get("at")), to_epoch(e.get("resumedAt"))),
+                          "stalled": bool(e.get("stalled"))})
+        if not lanes:
+            return
+        p = subprocess.run([sys.executable, os.path.join(lib, "fleet_compact_loop.py"), "tick"], text=True,
+                           input=json.dumps(lanes), capture_output=True, timeout=110,
+                           env=dict(os.environ, FLEET_STATE=STATE))
+        if p.returncode:
+            print("WARN compact-loop tick: %s" % ((p.stderr.strip().splitlines() or ["rc=%d" % p.returncode])[-1]),
+                  file=sys.stderr)
+        for ln in p.stdout.splitlines():
+            if ln.startswith(("WARN COMPACT-LOOP ", "WARN REPEAT-LOOP ")):
+                print(ln, file=sys.stderr if "--json" in args else sys.stdout)
+    except Exception as e:  # bookkeeping: never breaks the tick
+        print("WARN compact-loop tick: %s" % e, file=sys.stderr)
+
+
 def cmd_tick(args):
     cmd_tick_table(args)
+    compact_loop_tick(args)
     rearm_tick(args)
     tick_hooks(args)
     pr_ledger_tick(args)
@@ -1653,6 +1702,7 @@ def cmd_tick_hooks(args):
     tick_hooks(args, tell_route=True)
     for ln in approval_lines():  # issue #370: the APPROVAL-DIALOG alert to ROUTE must not wait on a ROUTE tick
         print(ln)
+    compact_loop_tick(args)  # issue #975: a compaction loop ran 2 hours while ROUTE did not tick
     rearm_tick(args)  # issue #902: ROUTE may not tick for a long time; this job runs every 2 minutes
     relay_tick(args)
     after_turn(args)
@@ -2820,8 +2870,34 @@ $(printf '%s\n' "$procs" | awk -F '\t' '{ print "  pid " $1 ": " substr($3, 1, 1
   rm -f "${STATE:?}/parking/${name:?}"
   flog "$name parked pane=$pane goal=$gs${ended:+ leftover=${ended# }}"
   echo "OK parked $name goal=$gs resume=${res:-none}${ended:+ (ended leftover pid ${ended# })}"
+  park_unmet_notice "$name" "$gs" "$night"
   # issue #84: a parked lane loses its tab leases; BROWSE reaps its agent tabs. Never blocks the park
   python3 "$HERE/../lib/fleet_browse.py" sweep --lane "$name" || echo "WARN could not release the tab leases of $name" >&2
+}
+
+park_unmet_notice() { # name goal-state night -> issue #975: one passive line to DECIDE when a worker that a call of the
+  # human's authorized (decisionIds on its row) is parked with its goal not met, and why. None for a lane that waits
+  # (GOAL WAIT), is done or retired, or comes right back (--night, fleet restore, the move to 1.0). Never fails the park
+  case $2 in active|stopped) ;; *) return 0 ;; esac
+  [ "$3" != true ] && [ "${FLEET_PARK_IF_IDLE:-}" != 1 ] && [ "${FLEET_PARK_REOPENS:-}" != 1 ] || return 0
+  [ "$(roster_get "$1" role)" = worker ] && [ -z "$(roster_get "$1" retiredAt)" ] || return 0
+  ! pyh goalwait "$1" >/dev/null 2>&1 || return 0
+  FLEET_STATE=$STATE python3 - "$HERE/../lib" "$1" "$2" <<'PYN' >/dev/null 2>&1 || flog "park notice to DECIDE not written: $1"
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import fleet_lane_decisions as d
+import fleet_mesh as m
+name, goal = sys.argv[2:]
+row = m.load_roster().get(name) or {}
+ids = d.row_ids(row)
+if ids:
+    why = "its goal was still active when it was parked" if goal == "active" else "its goal had stopped, not finished"
+    mark = row.get("stalled")
+    if isinstance(mark, dict) and mark.get("why") and str(mark.get("at") or "") >= str(row.get("resumedAt") or ""):
+        why += "; it was stalled: " + mark["why"]
+    m.deliver("fleet", os.environ.get("FLEET_DECIDE") or "DECIDE", "PARKED-UNMET %s (%s): parked with its goal not met: "
+              "%s. fleet reopen %s brings it back (issue #975)" % (name, ", ".join(ids), why, name), record_only=True)
+PYN
 }
 
 message_waiting() { # name -> exit 0 when its inbox has an unread line under 600 s old (the message a reopen delivers)
@@ -3239,7 +3315,7 @@ cmd_restore() {
         if [ "$dry" = 1 ]; then echo "would run: fleet park $n --no-compact; fleet reopen $n  (session $(roster_get "$n" session_id))"; continue; fi
         # the marker makes a rerun finish a lane whose park worked but whose reopen did not
         roster_merge "$n" '{"restorePending":true}'
-        if FLEET_ROLE= bash "$HERE/fleet-lifecycle" park "$n" --no-compact --force && FLEET_ROLE= FLEET_REOPEN_NO_SPEND_GUARD=1 bash "$HERE/fleet-lifecycle" reopen "$n" $np; then
+        if FLEET_ROLE= FLEET_PARK_REOPENS=1 bash "$HERE/fleet-lifecycle" park "$n" --no-compact --force && FLEET_ROLE= FLEET_REOPEN_NO_SPEND_GUARD=1 bash "$HERE/fleet-lifecycle" reopen "$n" $np; then
           roster_merge "$n" '{"restorePending":null}'; echo "OK restored $n session $(roster_get "$n" session_id)"
         else echo "FAIL $n not restored"; failed="$failed $n"
         fi ;;

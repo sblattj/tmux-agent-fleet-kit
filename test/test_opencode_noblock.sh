@@ -100,8 +100,8 @@ with open(p, "w") as f:
 PY
 out_prb=$("$FLEET" launch --dry-run --cli opencode --role probe --dir "$T/work" probe-1 prompt "$T/prompt.txt" 2>&1)
 occ_prb=$(occ_of "$out_prb" || true)
-t "probe dry-run passes --auto, disables autoupdate, strips overrides, and its OPENCODE_CONFIG_CONTENT (if any) holds only the compact plugin (Q844)" \
-  bash -c 'printf "%s\n" "$1" | grep -q -- "--auto --port " && printf "%s\n" "$1" | grep -q "OPENCODE_DISABLE_AUTOUPDATE=1" && { [ -z "$2" ] || jq -e "keys == [\"plugin\"]" <<< "$2"; }' _ "$out_prb" "$occ_prb"
+t "probe dry-run passes --auto, disables autoupdate, strips overrides, and its OPENCODE_CONFIG_CONTENT holds only the compact plugin (Q844) and the goal command's agent (#981)" \
+  bash -c 'printf "%s\n" "$1" | grep -q -- "--auto --port " && printf "%s\n" "$1" | grep -q "OPENCODE_DISABLE_AUTOUPDATE=1" && { jq -e "(keys - [\"command\"]) == [\"plugin\"] and (.command | keys == [\"goal\"] and .goal.agent == \"fleet-probe\")" <<< "$2"; }' _ "$out_prb" "$occ_prb"
 
 # ---- (2) Role files: question/plan_* denied everywhere; upgrade & interactive CLI sign-in denied per role
 ROLES_ALL="worker route decide watch learn auth browse listen outbox inbox probe"
