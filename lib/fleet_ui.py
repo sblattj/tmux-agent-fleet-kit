@@ -584,6 +584,9 @@ def build_ui(client_only=False):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["tmux"]:  # issue #959: layout A as a tmux layout on its own server, read only
+        import fleet_ui_tmux
+        return fleet_ui_tmux.main(argv[1:])
     if argv[:1] == ["build"] and len(argv) == 2 and argv[1] in ("-h", "--help"):
         sys.stdout.write(BUILD_USAGE)
         return 0

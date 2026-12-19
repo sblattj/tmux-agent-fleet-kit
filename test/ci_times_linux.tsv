@@ -90,6 +90,7 @@ test_call_probes_repos.py	69.5
 test_call_probes_restart.py	255.0
 test_call_snooze_topic.py	9.0
 test_call_source.py	2.6
+test_decide_chat_cards.py	3.0
 test_fresh_handoff_account_change.sh	20.0
 test_lane_name_rule.py	1.0
 test_call_ttl.py	46.2
@@ -297,6 +298,7 @@ test_outbox_dispatch.py	11.5
 test_outbox_failed_send_keeps_approval.py	11.4
 test_outbox_hand_sent_after_approval.py	10.0
 test_outbox_ll_lane_view.py	4.0
+test_outbox_ll_rec.py	3.0
 test_outbox_local_draft_sends_via_whosaid.sh	5.0
 test_outbox_send_delivered.py	60.0
 test_outbox_sent_needs_proof.py	25.0
@@ -375,6 +377,7 @@ test_relay_cf_storage.py	3.0
 test_relay_door.py	1.0
 test_relay_file.py	73.8
 test_relay_live_desk.sh	7.8
+test_relay_messages.py	3.0
 test_relay_moved_socket.sh	12.0
 test_relay_rename.py	2.2
 test_relay_rename_agents.py	54.9
@@ -459,6 +462,7 @@ test_ui_calls.py	2.0
 test_ui_e2e.py	5.4
 test_ui_input.py	10.5
 test_ui_lanes.py	6.6
+test_ui_tmux.py	1.5
 test_ui_transcript.py	0.8
 test_ui_version.sh	1.8
 test_unlisted_sender.py	2.2

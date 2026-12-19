@@ -448,6 +448,17 @@ fleet ui [open] [--browser]   start the hub when it is not answering (detached, 
     stdout "OK fleet ui: app <path>" or "OK fleet ui: browser on the hub's /app/ page"
 fleet ui build                bun install --frozen-lockfile, bun run build, bun run tauri build in ui/; "OK fleet ui build: ..."
     exit 4 for any FLEET_ROLE (human only), 1 on a failure ("FAIL <reason>" on stderr)
+fleet ui tmux [--socket S] [--session N] [--no-attach] [--dry-run]   read-only, any role (#959): layout A of the Fleet UI
+    as a tmux layout on its own server (default -L fleet-ui-try, session fleet-ui), 7 panes: left `fleet decisions lr`
+    over `fleet lane-view` (lanes by state), centre `fleet decisions chat --follow` rendered as text (read only; the
+    border says to answer in the DECIDE pane), right `fleet burn` (total tokens 1h 24h 3d 7d, never money), `fleet outbox
+    ll` (drafts by topic, the rec word each; a send stays typed `send N` in DECIDE), `fleet decisions recent`, `fleet relay
+    messages` (in and out arrows). Each pane runs `fleet ui tmux panel NAME [--interval SECS] [--once]`, a refresh loop
+    over this checkout's own bin/fleet, and its border title is the real command. Every tmux call carries -L S; S must be
+    a plain name and never the fleet's socket (fleet, default, $FLEET_TMUX_SOCKET): exit 2. A session already up is
+    attached, not rebuilt. --dry-run prints the tmux commands and runs none. It attaches when stdout is a terminal outside
+    tmux, else prints the attach line.
+fleet ui tmux --stop [--socket S]   `tmux -L S kill-server`, only that socket (exit 2 for the fleet's own)
 ```
 
 - `/app/` serves `ui/dist/index.html` with the token as `<meta name="fleet-token">` (403 without `?t=`, 503 when not
