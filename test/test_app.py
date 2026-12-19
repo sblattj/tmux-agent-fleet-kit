@@ -146,6 +146,22 @@ class TestAppHubCallerGuard(Base):
 
 
 class TestNotify(Base):
+    def setUp(self):
+        super().setUp()
+        self.lessons(True)
+
+    def lessons(self, on):
+        with open(os.path.join(self.state, "decisions-lessons.json"), "w") as f:
+            json.dump({"on": on}, f)
+
+    def test_no_lesson_notice_while_lessons_are_off(self):  # #977
+        self.call("lane-a", "Ship tonight?")
+        self.lesson("tunnel", "net")
+        os.unlink(os.path.join(self.state, "decisions-lessons.json"))
+        self.assertEqual([n["body"] for n in self.notify()], ["Ship tonight?"])
+        self.lessons(True)
+        self.assertEqual([n["title"] for n in self.notify()], ["LEARN: lesson waiting on net"])
+
     def test_calls_and_lessons_fire_once(self):
         self.call("lane-a", "Ship tonight?")
         self.call("lane-b", "Fixed ports?")

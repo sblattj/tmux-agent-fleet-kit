@@ -1072,7 +1072,7 @@ On a 1.x kit a background loop in the tmux session `<fleet session>-bg` runs the
 | `pr-lanes` | `fleet pr-lanes sync` | 180 seconds (`intervalSec` in `$FLEET_STATE/pr-poller/schedule.json`, 30 to 86400) |
 | `pr-poll` | `fleet pr-loop poll once`, after that sync; not without `watch.json` | the same |
 | `pr-new` | `fleet pr-loop find-new`; does nothing while PR lanes are off. Without `watch.json` it asks which repos to follow (below) | `prSweep.everyMin` minutes (15) |
-| `learn` | `fleet learn sync`; `fleet auto off learn` makes it do nothing | 30 minutes |
+| `learn` | `fleet learn sync`; does nothing while LEARN auto is off, which is the default until `fleet decisions lessons on` | 30 minutes |
 | `decisions` | `fleet decisions upkeep` | 180 seconds |
 | `calendar` | `fleet inbox calendar busy`: writes `calendar/busy.json` from the accepted calendar sources; with none on it does nothing ([Calendars](#calendars-596)) | 300 seconds |
 | `calendar-forward` | `fleet inbox calendar forward`: opt-in, off by default; sends scrubbed calendar records to the primary fleet's INBOX ([docs/calendar-forward.md](docs/calendar-forward.md)) | 300 seconds |
@@ -2435,7 +2435,9 @@ fleet auto off kiro-usage                                  stop the schedule's K
 fleet desks status                                         each desk live or down, plus WATCH/LEARN/LISTEN auto
 ```
 
-It is on by default and stored in `$FLEET_STATE/auto.json`, so it survives a desk restart. While off, the scheduled
+WATCH and LISTEN are on by default. LEARN follows the lessons switch, which is off by default: it mines sources only after
+`fleet decisions lessons on`, and `fleet auto status` says `LEARN auto: off (lessons are off)` until then. `fleet auto on learn`
+keeps the mining on without the lesson cards, and a plain `fleet auto on` never turns LEARN on against the switch. The state is stored in `$FLEET_STATE/auto.json`, so it survives a desk restart. While off, the scheduled
 path prints why it skipped; explicit commands still run (`fleet watch run --once`, `fleet watch poll-now NAME`,
 `fleet probe start`, `fleet learn sync --force`), and the desks keep reading their inboxes. Each flip writes a row
 to the decisions log, so ROUTE sees it. `listen` is a third desk: with no `listen` entry in `auto.json`, LISTEN follows

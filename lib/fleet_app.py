@@ -196,6 +196,12 @@ def waiting_lessons():
     return les.lessons()
 
 
+def lessons_wanted():
+    """Lessons are off by default: their notifications wait until the human turns lessons, or LEARN auto, on."""
+    import fleet_auto
+    return not fleet_auto.lessons_off() or fleet_auto.is_on("learn")
+
+
 def _decisions_notifies_itself():
     """The hub's DECIDE tab (like `fleet decisions serve` before it) already notifies new calls when
     decisions-ui.json sets notifyCommand; the app then stays quiet on calls (still marking them) so a call never
@@ -218,7 +224,7 @@ def candidates():
     except Exception as e:
         mesh.log("fleet app notify: calls skipped: %s" % e)
     try:
-        for t in waiting_lessons():
+        for t in waiting_lessons() if lessons_wanted() else ():
             manual = t.get("stack") == "manual"  # a topic can wait on both stacks; the auto id stays as it was
             out.append(("lessons:%s%s" % ("manual:" if manual else "", t["topic"]),
                         "LEARN: %slesson waiting on %s" % ("manual " if manual else "", t["topic"]), list(t["lids"])))

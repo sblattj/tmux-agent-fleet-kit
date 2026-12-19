@@ -67,6 +67,8 @@ class GitEvents(unittest.TestCase):
         with open(os.path.join(self.state, "decisions-log.jsonl"), "w") as f:
             f.write(json.dumps({"id": "Q1", "at": "2026-02-02T09:00:00Z", "asker": "export-lane",
                                 "verbatim": ANSWER}) + "\n")
+        with open(os.path.join(self.state, "decisions-lessons.json"), "w") as f:
+            json.dump({"on": True}, f)  # LEARN syncs on its own only with lessons on (#977)
         self._env = {k: os.environ.get(k) for k in ("FLEET_STATE", "FLEET_ROLE", "FLEET_LEARN_NOW")}
         os.environ["FLEET_STATE"] = self.state
         os.environ.pop("FLEET_ROLE", None)

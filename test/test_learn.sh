@@ -23,7 +23,9 @@ hasnt() { if contains "$2" "$3"; then fail "$1 (unexpected: $3)"; else pass "$1"
 rc_is() { if [ "$2" -eq "$3" ]; then pass "$1"; else fail "$1 (rc=$2, want $3)"; fi; }
 nlines() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
 # Phase 3 checks pin the fixed 1/3/7/21 d scheduler (the default is fsrs, tested at the end). The pin keeps the pre-#275 card formats (source cards) and first due (0 h): this file tests those paths.
-pin_fixed() { [ -e "$1/learn/learn.json" ] || { mkdir -p "$1/learn" && printf '%s\n' '{"scheduler":"fixed","cardFormats":["recall","source","choice"],"firstDueHours":0,"cardLevel":"detail","newPerDay":1000}' > "$1/learn/learn.json"; }; }
+pin_fixed() { [ -e "$1/learn/learn.json" ] || { mkdir -p "$1/learn" && printf '%s\n' '{"scheduler":"fixed","cardFormats":["recall","source","choice"],"firstDueHours":0,"cardLevel":"detail","newPerDay":1000}' > "$1/learn/learn.json"; }
+  # A plain sync runs only while lessons are on (off is the default, test_lessons_off_by_default.py); this file tests what it does then.
+  [ -e "$1/decisions-lessons.json" ] || printf '{"on": true}\n' > "$1/decisions-lessons.json"; }
 fl() { pin_fixed "$FLEET_STATE"; "$FL" "$@"; }
 jqs() { local st=$1; shift; pin_fixed "$st"; FLEET_STATE=$st "$FL" "$@"; }
 # Teach before test: a card comes due only once its row's lesson was seen. seen_all shows every waiting lesson.

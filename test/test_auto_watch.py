@@ -205,6 +205,8 @@ class TestSnapshotAndPane(WatchCase):
         snap = W.snapshot(self.state)
         self.assertFalse(snap["auto"]["on"])
         self.assertIn("auto: off (since", W.render(snap))
+        with open(self.p("decisions-lessons.json"), "w") as f:
+            json.dump({"on": True}, f)
         self.assertIn("auto: on", W.render(dict(snap, auto=fleet_auto.state("learn"))))
 
     def test_pane_key_a_toggles(self):
@@ -227,7 +229,17 @@ class TestLearnHandoff(WatchCase):
                "filters": [{"kind": "fyi", "when": {"any": True}}], "learn": {"minScore": 1}}
         return W.Engine(self.state, cfg, now=Clock(), sources={"command": Fake}).run_once(force=True)
 
+    def lessons_on(self):
+        with open(self.p("decisions-lessons.json"), "w") as f:
+            json.dump({"on": True}, f)
+
+    def test_no_handoff_by_default(self):  # #977: lessons are off until the human turns them on
+        self.learn_row()
+        self.run_engine()
+        self.assertEqual(jsonl(self.p("inbox", "LEARN.jsonl")), [])
+
     def test_handoff_sent_when_learn_on(self):
+        self.lessons_on()
         self.learn_row()
         self.run_engine()
         self.assertEqual(len(jsonl(self.p("inbox", "LEARN.jsonl"))), 1)
@@ -241,6 +253,7 @@ class TestLearnHandoff(WatchCase):
         self.assertEqual(len(jsonl(self.p("watch", "events.jsonl"))), 1)  # `fleet learn sync` reads this file
 
     def test_watch_off_alone_does_not_stop_the_handoff(self):
+        self.lessons_on()
         self.learn_row()
         write_auto(self.state, off("watch"))
         self.run_engine()

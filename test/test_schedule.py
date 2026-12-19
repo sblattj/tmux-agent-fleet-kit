@@ -226,6 +226,10 @@ class Schedule(unittest.TestCase):
                 self.assertEqual(self.rec("learn")["result"], "ok")
                 self.assertEqual(self.told(), [])
         self.put("watch.json", {"sources": [{"kind": "no-such-source", "name": "fixture"}]})
+        for _ in range(3):  # #977: lessons are off, so no source is read and there is nothing to report
+            self.assertEqual(self.fleet("job", "learn", FLEET_BIN=fleet)[0], 0)
+        self.assertEqual((self.rec("learn")["result"], self.told()), ("ok", []))
+        self.put("decisions-lessons.json", {"on": True})
         for _ in range(3):
             self.assertEqual(self.fleet("job", "learn", FLEET_BIN=fleet)[0], 0)
         self.assertEqual(self.rec("learn")["fails"], 3)

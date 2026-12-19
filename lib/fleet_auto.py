@@ -1,5 +1,5 @@
-"""fleet auto (issue #142): one switch for WATCH's, LEARN's and LISTEN's automated work, on by default (and one
-for the schedule's kiro-usage job, #743).
+"""fleet auto (issue #142): one switch for WATCH's, LEARN's and LISTEN's automated work (and one for the
+schedule's kiro-usage job, #743). On by default, except LEARN: it follows the lessons switch, which is off by default.
 
   fleet auto status [watch|learn|listen|all|kiro-usage] [--json] each desk's state: `auto: on`, or
                                                       `auto: off (since 14:02, back on at 16:02)`
@@ -15,6 +15,9 @@ The desk defaults to all. What "off" stops:
           "migratedFrom": "watch"), prints one WARN on stderr and logs the flip, so `fleet auto off watch` from
           before still holds for LISTEN once. Every write keeps a listen key, so the copy never happens again.
   learn: `fleet learn sync` run on its own (LEARN's source mining) and WATCH's LEARN-ITEM hand-offs to LEARN.
+          With no flip of its own LEARN is on only while `fleet decisions lessons on` holds. `fleet auto on learn`
+          keeps it on either way, `fleet auto off learn` off. `fleet auto on` (all) undoes an off; it never turns
+          LEARN on against the lessons switch.
   kiro-usage (issue #743): the schedule's `fleet burn kiro record`, Kiro's plan reading for the info pane. A job, not
           a desk: `all` (and so night mode and cost mode) leaves it alone; name it: `fleet auto off kiro-usage`.
 What it does not stop: explicit commands (`fleet burn kiro record --force`, `fleet watch run --once`, `fleet watch poll-now NAME`, `fleet probe start`,
@@ -22,7 +25,9 @@ What it does not stop: explicit commands (`fleet burn kiro record --force`, `fle
 inboxes).
 
 State: $FLEET_STATE/auto.json {"watch": {"on": false, "since": ISO, "until": ISO|null, "by": NAME, "why": TEXT}, ...}.
-No file, no entry for a desk, or an unreadable or wrong-shaped one means on (fail open). A past `until` means on (read time; the next write drops the entry).
+No file, no entry for a desk, or an unreadable or wrong-shaped one means on (fail open), for LEARN "as the lessons
+switch" (decisions-lessons.json; missing or unreadable is off). LEARN's explicit on is stored as {"on": true}, and an
+off that replaced one carries "back": true, so it comes back when --for ends. A past `until` means on (read time; the next write drops the entry).
 A WATCH that the move to 1.0 retired (lib/fleet_desks_retired.py) is off whatever auto.json says, so a `fleet watch run`
 loop started outside its pane stops its scheduled work once WATCH is retired; `fleet auto on watch` doesn't undo that.
 When desks-off.json or the roster can't be read, a 1.x kit counts WATCH as retired and a 0.x kit as not.
@@ -99,13 +104,37 @@ def _desks(which):
     return [which]
 
 
+def lessons_off():
+    """Why the lessons switch counts as off, or None while the human has lessons on."""
+    import fleet_decide_lessons as lessons
+    try:
+        return None if lessons.read_state().get("on") is True else "lessons are off"
+    except lessons.Unreadable:
+        return "the lessons switch can't be read"
+
+
+def _kept_on(e):
+    """Is this LEARN entry an explicit on, or an off that replaced one?"""
+    return isinstance(e, dict) and (e.get("on") is True or (e.get("on") is False and e.get("back") is True))
+
+
 def state(desk, at=None):
     """{"desk", "on", "since", "until", "by", "why", "text"} for one desk, at `at` (default now)."""
     at = at or now()
     d = _read()
     if desk == "listen" and "listen" not in d:  # issue #230: LISTEN has its own entry; a pre-#230 file migrates once
         _migrate_listen(d, at, write=True)
-    e = d.get(desk)
+    st = entry_state(desk, d.get(desk), at)
+    retired = _retired(desk) if desk == "watch" else None
+    if retired:
+        st.update(on=False, since=None, until=None, by=None, why=None, retired=retired)
+        st["text"] = text(st)
+    return st
+
+
+def entry_state(desk, e, at=None):
+    """state() for the auto.json entry E (None when absent), whatever the file holds now; WATCH's retirement aside."""
+    at = at or now()
     if not isinstance(e, dict):  # a hand-edited or wrong-shaped file fails open: automation stays on
         e = {}
     until = _parse(e.get("until"))
@@ -113,9 +142,10 @@ def state(desk, at=None):
     st = {"desk": desk, "on": not off, "since": e.get("since") if off else None,
           "until": e.get("until") if off else None, "by": e.get("by") if off else None,
           "why": e.get("why") if off else None}
-    retired = _retired(desk) if desk == "watch" else None
-    if retired:
-        st.update(on=False, since=None, until=None, by=None, why=None, retired=retired)
+    if desk == "learn" and not _kept_on(e):
+        default = lessons_off()
+        if default and (not off or until):  # off now, or still off once a --for ends
+            st.update(on=False, default=default)
     st["text"] = text(st)
     return st
 
@@ -180,8 +210,10 @@ def text(st):
         return "auto: on"
     if st.get("retired"):
         return "auto: off (%s)" % st["retired"]
-    bits = ["since %s" % _clock(st["since"])]
-    if st.get("until"):
+    bits = ["since %s" % _clock(st["since"])] if st.get("since") else []
+    if st.get("default"):
+        bits.append(st["default"])
+    elif st.get("until"):
         bits.append("back on at %s" % _clock(st["until"]))
     return "auto: off (%s)" % ", ".join(bits)
 
@@ -195,6 +227,9 @@ def why_skipped(desk, what):
     st = state(desk)
     if st.get("retired"):
         return "%s skipped: %s %s" % (what, desk.upper(), st["text"])
+    if st.get("default") and not st.get("since"):
+        return "%s skipped: %s %s (`fleet decisions lessons on` turns lessons on, `fleet auto on %s` only this)" % (
+            what, desk.upper(), st["text"], desk)
     return "%s skipped: %s %s (`fleet auto on %s` turns it back on)" % (what, desk.upper(), st["text"], desk)
 
 
@@ -222,20 +257,26 @@ def set_auto(which, on, for_=None, why=None, by=None):
     if "listen" not in d:  # issue #230: migrate before any flip, so a WATCH flip can never move LISTEN
         _migrate_listen(d, at)
     out = []
+    which = (which or "all").lower()
     for desk in _desks(which):
         if on and desk == "listen":  # an explicit on: the listen key always exists after a write (#230)
             d[desk] = {"on": True}
+        elif on and desk == "learn" and (which == "learn" or _kept_on(d.get(desk))):
+            d[desk] = {"on": True}  # no entry means "as the lessons switch", so an explicit on is stored
         elif on:
             d.pop(desk, None)
         else:
+            kept = desk == "learn" and _kept_on(d.get(desk))
             d[desk] = {"on": False, "since": _iso(at), "until": _iso(until) if until else None, "by": by,
                        "why": why or None}
+            if kept:
+                d[desk]["back"] = True
         out.append(desk)
     for k in list(d):  # drop expired and wrong-shaped entries while we are writing anyway
         if not isinstance(d[k], dict):
             d.pop(k)
         elif d[k].get("on") is False and _parse(d[k].get("until")) and _parse(d[k]["until"]) <= at:
-            if k == "listen":
+            if k == "listen" or (k == "learn" and _kept_on(d[k])):
                 d[k] = {"on": True}  # #230: keep the key, or the next read would migrate WATCH's off again
             else:
                 d.pop(k)

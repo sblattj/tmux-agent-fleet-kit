@@ -385,7 +385,7 @@ class TestOffRestores(Base):
         self.assertEqual(self.cost_state()["autoPrior"], prior)
         self.assertEqual(self.auto_bytes(), mid)
         self.ok(self.fleet("cost-mode", "off", now=T1))
-        self.assertEqual(self.auto_bytes(), b_bytes)
+        self.assertEqual(json.loads(self.auto_bytes()), dict(json.loads(b_bytes), learn={"on": True}))  # the flip stays
 
     def test_off_when_already_off_touches_nothing(self):
         self.ok(self.fleet("auto", "off", "watch"))

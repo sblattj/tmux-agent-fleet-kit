@@ -13,7 +13,8 @@ Jobs (JOBS below), each in its own process with its own time limit, never two of
   pr-new     fleet pr-loop find-new       every prSweep.everyMin minutes (15) of watch.json; it does nothing while
                                           PR lanes are off. Without that file it asks DECIDE which repos to follow;
                                           the accept writes the file and turns PR lanes on
-  learn      fleet learn sync --json      every 30 minutes; `fleet auto off learn` makes it do nothing
+  learn      fleet learn sync --json      every 30 minutes; does nothing while LEARN auto is off, the default until
+                                          `fleet decisions lessons on` (`fleet auto status learn`)
   decisions  fleet decisions upkeep       every 180 s
   calendar   fleet inbox calendar busy    every 300 s: runs the accepted calendar sources (inbox.toml kind = "calendar")
                                           and writes calendar/busy.json, times only; with none it does nothing (#596)
@@ -622,10 +623,13 @@ def main(argv):
             print(json.dumps(st, sort_keys=True))
             return 0 if st["ok"] else 1
         print("schedule %s" % ("running" if st["running"] else "not running" + (" (%s)" % st["why"] if st["why"] else "")))
+        import fleet_auto
+        learn = fleet_auto.state("learn")
         for n, j in st["jobs"].items():
             print("%-9s every %d s, %s, last ok %s, last result %s%s" % (
                 n, j["everySec"], "running since %s" % stamp(j["startedAt"]) if j["running"] else
-                "off: no watch.json" if n == "pr-poll" and not poll_is_set_up() else "idle",
+                "off: no watch.json" if n == "pr-poll" and not poll_is_set_up() else
+                "idle, LEARN %s" % learn["text"] if n == "learn" and not learn["on"] else "idle",
                 stamp(j["okAt"]), j["result"] or "none", ", %d failed in a row" % j["fails"] if j["fails"] else ""))
         return 0 if st["ok"] else 1
     ap.print_help()

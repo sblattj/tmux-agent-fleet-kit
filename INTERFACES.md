@@ -205,7 +205,8 @@ started-on-1.json      {"version": "1.0.0"}: this fleet started on 1.x, so `flee
 schedule/              `fleet schedule`: run.lock, hold (after `stop`), and per job NAME.lock, NAME.json (last run), NAME.out, NAME.err
 night.json             {"on", "since", "by", "desks", "lanes", "autoPrior", "offAt", "offBy", "left"} of `fleet night` (issue #269)
 auto.json              {"watch"|"learn"|"listen"|"kiro-usage": {"on": false, "since", "until": ISO|null, "by", "why"}} (issue #142): no file or no
-                       entry = automation on; a past "until" reads as on (`fleet auto`, lib/fleet_auto.py)
+                       entry = automation on, for learn "as decisions-lessons.json" (off unless lessons are on); learn's explicit on is
+                       {"on": true}, "back": true on an off that replaced one; a past "until" reads as the default (`fleet auto`, lib/fleet_auto.py)
 kiro-usage.json        {"at", "used", "plan", "percent", "resetsAt", "checkedAt", "state", "why", "exitCode"} (issue #743,
                        lib/fleet_kiro_usage.py): Kiro's plan reading from `fleet burn kiro record`, numbers and fixed
                        words only; `state` is `ok`, `no login`, `no kiro`, `failed` or `off` (#911), the reading keys
@@ -2658,7 +2659,12 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
 - `listen` fallback (#208): with no `listen` entry in `auto.json`, LISTEN follows WATCH's entry, so an old `fleet auto off watch`
   keeps the live-call half off; an explicit `fleet auto on listen` or `off listen` stands on its own. `fleet cost-mode on`
   turns listen off too and restores it after.
-- A malformed `auto.json`, a wrong-shaped entry or a bad `$FLEET_AUTO_NOW` reads as on (fail open). The gated loops
+- `learn` with no flip of its own follows `fleet decisions lessons on|off`; a missing or unreadable decisions-lessons.json
+  is off. Then the state carries `"default"` (why) and the text is `auto: off (lessons are off)`. `fleet auto on learn` stores
+  `{"on": true}` and stands on its own; `fleet auto on` (all) only undoes an off. An `off --for` ends in what held before.
+  `fleet app notify` lists waiting lessons only while lessons or LEARN auto are on.
+- A malformed `auto.json`, a wrong-shaped entry or a bad `$FLEET_AUTO_NOW` reads as on (fail open), for learn as the
+  lessons switch. The gated loops
   re-read the state each pass. `$FLEET_WATCH_MAX_LOOPS` bounds `fleet watch run`'s loop (tests). While LISTEN is off the
   live-nudge watcher marks nothing seen, so a call still under 15 minutes old gets its nudge once auto is back on.
 
