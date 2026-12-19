@@ -1548,7 +1548,8 @@ fleet ui --browser    # the browser client even when the app is built
 fleet ui build        # bun install + bun run build in ui/, then the Tauri app (target dir ~/.cache/fleet-ui/target)
 ```
 
-- **Tabs**: CMD (AUTH short over ROUTE, DECIDE as the full right column with the call cards above its chat), MTR (on 0.x WATCH and BROWSE) and LRN (on 0.x LEARN), which stay in the bar as fixed tabs (`ui/src/App.tsx:17-19`) though 1.0 retires those desks, then one tab per live worker lane with a status dot and an unread pill. Cmd/Ctrl+1..9 switch tabs.
+- **Main screen** (#989): three columns. Left: the calls that wait on you, your sessions, and the call tools. Centre: the chat with DECIDE, with answer cards. Right: tokens, drafts, decisions and messages with other fleets. Nothing on it sends a draft. The tab bar is on every other screen.
+- **Tabs**: HOME (the main screen), CMD (AUTH short over ROUTE, DECIDE as the full right column with the call cards above its chat), MTR (on 0.x WATCH and BROWSE) and LRN (on 0.x LEARN), which stay in the bar as fixed tabs (`ui/src/App.tsx:17-19`) though 1.0 retires those desks, then one tab per live worker lane with a status dot and an unread pill. Cmd/Ctrl+1..9 switch tabs.
 - **Chat or Terminal**: every pane has the toggle. Claude lanes open in Chat; Codex and OpenCode lanes open in Terminal.
 - **Writes are the human's own keys**: the composer types into the lane's pane only when its input box is empty, a call card types the short answer (`901a`) into DECIDE's pane, and "tell ROUTE" sends ROUTE a mesh message. The cards' Snooze 1d, Refresh all, Retry and Notify buttons do what the older decisions page's do, through its routes (#985). The UI never launches, parks or stops a lane (Q341) and never writes the auth log; an answer you click is recorded by DECIDE, not by the UI (Q339).
 - Human only: inside a lane (`FLEET_ROLE` set) `fleet ui` exits 4. Prebuilt apps ship on `ui-v*` releases ([docs/ui/release.md](docs/ui/release.md)).
@@ -1735,7 +1736,7 @@ The Cargo target dir is `~/.cache/fleet-ui/target` (`CARGO_TARGET_DIR` overrides
 | --- | --- |
 | The window at start, View menu Fleet UI (Cmd-0) | `fleet ui` (the hub's `/app/` page in the browser) |
 | View menu Tab 1 to Tab 9 (Cmd-1..9): the UI's own tab shortcuts, Cmd-R reload | the same keys in the browser |
-| Desks menu (Cmd-Option-1 Decisions, which shows the CMD tab; Cmd-Option-5 Route; on a fleet that still runs LEARN or WATCH also Cmd-Option-2 Learn, Cmd-Option-3 Lesson, Cmd-Option-4 Watch) | `fleet app urls`, then `fleet decisions tui`, `fleet learn lessons` / `quiz`, `fleet learn lesson`, `fleet watch status`, `fleet ls` |
+| Desks menu (Cmd-Option-1 Decisions, which shows the main screen; Cmd-Option-5 Route; on a fleet that still runs LEARN or WATCH also Cmd-Option-2 Learn, Cmd-Option-3 Lesson, Cmd-Option-4 Watch) | `fleet app urls`, then `fleet decisions tui`, `fleet learn lessons` / `quiz`, `fleet learn lesson`, `fleet watch status`, `fleet ls` |
 | Starts the hub when it is not answering | `fleet ui serve`, or `fleet app serve` (detached; log in `$FLEET_STATE/app-ui.log`) |
 | A native notification per new DECIDE call and per topic with new lessons waiting | `fleet app notify` (`--dry-run` shows without recording) |
 | (not in the app) | `fleet app tunnel [user@host]`: the phone tunnel |

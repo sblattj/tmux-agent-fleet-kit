@@ -32,7 +32,7 @@
 .home-old-chat { margin: 12px 32px 0; }
 
 .panel { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.panel-head { display: flex; flex-direction: column; gap: 2px; }
+.panel-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 8px; }
 .panel-label { margin: 0; font-size: var(--text-xs); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase;
                color: var(--fg-muted); }
 .panel-cmd { font: var(--text-xs)/1.45 var(--font-mono); color: var(--fg-label); }

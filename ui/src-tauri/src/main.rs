@@ -276,7 +276,7 @@ struct Desk {
     alive: bool,
     pane: String,
     key: String,
-    /// The app shows this desk on its own CMD tab, not on the page at `url` (#985). Older kits don't say.
+    /// The app shows this desk on its own main screen, not on the page at `url` (#985). Older kits don't say.
     #[serde(default)]
     cmd: bool,
 }
@@ -580,7 +580,7 @@ fn desk_list(start: bool) -> Result<Vec<Desk>, String> {
     serde_json::from_str(&raw).map_err(|e| format!("bad fleet app output: {}", e))
 }
 
-/// Where a Desks menu item goes: the app page (it opens on the CMD tab) for a `cmd` desk, else the desk's own page.
+/// Where a Desks menu item goes: the app page (it opens on the main screen) for a `cmd` desk, else the desk's own page.
 fn desk_target(d: &Desk) -> Result<Url, String> {
     match (d.alive, d.url.as_deref()) {
         (true, Some(u)) if d.cmd => app_url(u),
@@ -597,7 +597,7 @@ fn same_page(now: &Url, target: &Url) -> bool {
     a == b
 }
 
-/// Show the app page's CMD tab. A page that is already open only switches tabs, so a half-typed answer stays.
+/// Show the app page's main screen. A page that is already open only switches tabs, so a half-typed answer stays.
 fn show_cmd(app: &AppHandle, target: Url) -> Result<(), String> {
     let w = app.get_webview_window("main").ok_or("no main window")?;
     if !w.url().map(|now| same_page(&now, &target)).unwrap_or(false) {

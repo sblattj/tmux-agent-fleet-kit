@@ -41,7 +41,7 @@ APP_DIR = os.path.join(ROOT, "ui", "src-tauri")
 # belong to the Fleet UI's own tabs), in menu order. listed_desks() leaves out the ones this fleet no longer has.
 # `tab` is the hub tab that shows it (a desk inside
 # another page, like Lesson, shares its tab); `pane` is the same thing in the pane. `cmd`: the app's menu item opens
-# the Fleet UI's CMD tab instead (#985); the desk's page stays at its address, for browsers and the phone.
+# the Fleet UI's main screen instead (#985); the desk's page stays at its address, for browsers and the phone.
 DESKS = [
     {"name": "decisions", "title": "Decisions", "server": "ui", "tab": "decide", "anchor": "", "key": "1",
      "pane": "fleet decisions tui", "cmd": True},
