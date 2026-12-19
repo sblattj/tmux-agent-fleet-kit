@@ -1,0 +1,87 @@
+/* The centre column: the DECIDE chat and its composer. Sizes are in rem, so larger text in the system or the page
+   scales the whole column. Colours come from styles/tokens.css. */
+.dc { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; font-size: var(--text-chat); color: var(--fg-body); }
+.dc-top { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 1rem 2rem;
+          border-bottom: 1px solid var(--border-column); }
+.dc-top > div { display: flex; align-items: center; gap: .625rem; min-width: 0; }
+.dc-top h2 { margin: 0; color: var(--fg); font-size: .9375rem; font-weight: 600; letter-spacing: .04em; }
+.dc-sub, .dc-meta { color: var(--fg-muted); }
+.dc-cmd { font: 400 .6875rem/1.4 var(--font-mono); color: var(--fg-label); }
+.dc-body { position: relative; flex: 1; min-height: 0; display: flex; }
+/* position: relative makes the cards' offsetTop count from here. The place is kept by hand (DecideChat's anchor), so
+   the browser's own scroll anchoring stays off: WebKit has none, and two would move the reader twice. */
+.dc-scroll { position: relative; flex: 1; min-width: 0; overflow-y: auto; overscroll-behavior: contain; overflow-anchor: none;
+             padding: 1.75rem max(2rem, calc((100% - 49.75rem) / 2)); }
+.dc-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1.375rem; }
+.dc-row { min-width: 0; line-height: 1.6; overflow-wrap: anywhere; }
+.dc-user { align-self: flex-end; max-width: 70%; background: var(--bg-raised); padding: .625rem .875rem; border-radius: .75rem;
+           line-height: 1.5; }
+.dc-words { white-space: pre-wrap; }
+.dc-row .md > :first-child { margin-top: 0; }
+.dc-row .md > :last-child { margin-bottom: 0; }
+.dc-older { display: block; margin: 0 auto 1.25rem; }
+
+.dc-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: .5rem; }
+.dc-table { width: 100%; border-collapse: collapse; }
+.dc-table th, .dc-table td { padding: .5rem .75rem; border-bottom: 1px solid var(--border); font-weight: 400; overflow-wrap: normal; }
+.dc-table th { font-weight: 500; }
+.dc-table thead th { color: var(--fg-muted); }
+.dc-table tbody tr:last-child > * { border-bottom: 0; }
+
+.dc-head { display: flex; justify-content: space-between; align-items: baseline; gap: .75rem; }
+.dc-chart { margin: 0; border: 1px solid var(--border); border-radius: .5rem; padding: .875rem 1rem; }
+.dc-chart .dc-head { color: var(--fg-muted); margin-bottom: .75rem; }
+.dc-bars { display: flex; gap: .625rem; }
+.dc-slot { flex: 1; min-width: 0; text-align: center; }
+.dc-track { height: 5.625rem; display: flex; align-items: flex-end; }
+.dc-bar { width: 100%; border-radius: 3px; background: var(--bar); }
+.dc-slot:last-child .dc-bar { background: var(--accent); }
+.dc-value, .dc-tick { display: block; font-size: .6875rem; color: var(--fg-muted); white-space: nowrap; overflow: hidden;
+                      text-overflow: ellipsis; }
+.dc-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.dc-call { background: var(--bg-answer); border-radius: .625rem; padding: 1rem;
+           border: 1px solid var(--border-answer); }
+.dc-call-done { background: none; border-color: var(--border); }
+.dc-label { font-size: .6875rem; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
+.dc-call-done .dc-label { color: var(--fg-muted); }
+.dc-question { margin-top: .375rem; color: var(--fg); font-size: .9375rem; font-weight: 500; line-height: 1.45; white-space: pre-wrap; }
+.dc-call .dc-meta { margin-top: .25rem; font-size: .75rem; }
+.dc-answered { margin-top: .625rem; }
+.dc-options { display: flex; flex-wrap: wrap; gap: .5rem; margin: .75rem 0 .5rem; }
+.dc-option { min-height: 2.25rem; padding: .5rem .875rem; border: 1px solid var(--border-button); border-radius: .4375rem; background: none;
+             color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.dc-option:hover:enabled { border-color: var(--accent); }
+.dc .dc-rec { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+.dc-rec:hover:enabled { background: var(--accent-hover); border-color: var(--accent-hover); }
+.dc-option:disabled { opacity: .5; cursor: default; }
+.dc .dc-warn, .dc-error { color: var(--warn); }
+
+.dc-working { min-height: 1.25rem; margin-top: 1.375rem; display: flex; align-items: center; gap: .5rem; color: var(--fg-muted); }
+.dc-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--working); animation: dc-pulse 1.6s ease-in-out infinite; }
+@keyframes dc-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .dc-dot { animation: none; } }
+.dc-jump { position: absolute; left: 50%; bottom: .75rem; transform: translateX(-50%); padding: .375rem .875rem; border-radius: 999px;
+           border: 1px solid var(--accent); background: var(--bg-raised); color: var(--accent); font: inherit; cursor: pointer; }
+.dc-quiet { padding: .25rem .625rem; border: 1px solid var(--border); border-radius: .375rem; background: none; color: var(--fg-muted);
+            font: inherit; cursor: pointer; }
+.dc-quiet:hover:enabled { color: var(--fg); }
+.dc-error { padding: .375rem 2rem; }
+
+.dc-composer { width: 100%; max-width: 53.75rem; box-sizing: border-box; align-self: center; padding: 1rem 2rem 1.375rem;
+               font-size: var(--text-chat); }
+.dc-note { margin-bottom: .5rem; color: var(--warn); }
+.dc-note .dc-quiet { margin-left: .625rem; }
+.dc-box { display: flex; align-items: center; gap: .625rem; padding: .75rem .875rem; border: 1px solid var(--border-input);
+          border-radius: .75rem; background: var(--bg-input); }
+.dc-box:focus-within { border-color: var(--accent); }
+.dc-box textarea { flex: 1; min-width: 0; max-height: 12rem; padding: 0; border: 0; outline: none; resize: none; background: none;
+                   color: var(--fg); font: inherit; line-height: 1.5; field-sizing: content; }
+.dc-box textarea::placeholder { color: var(--fg-muted); opacity: 1; }
+.dc :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.dc-scroll:focus-visible { outline-offset: -2px; }
+@media (max-width: 1000px) {
+  .dc-top { padding-inline: 1rem; }
+  .dc-scroll { padding-inline: 1rem; }
+  .dc-composer { padding-inline: 1rem; }
+}
