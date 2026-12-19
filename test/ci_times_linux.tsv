@@ -619,3 +619,4 @@ test_outbox_outlook_web.py	68.1
 test_burn_vault_account.py	2.1
 test_git_env_leak.py	9.0
 test_rewake_carries_lines.py	1.3
+test_lessons_off_by_default.py	19.1
