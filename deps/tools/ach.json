@@ -2,9 +2,9 @@
   "tool": "ach",
   "channel": "npm",
   "package": "agentic-coding-harness",
-  "version": "0.48.0",
-  "published": "2026-12-14T03:15:30.226Z",
-  "integrity": "sha512-iz/DQEznULHquEmtzuDBmkwiYcMZ86fk+pVAtcGxO4uxRnTQsDNI3GQNJ0Lnh+bToCWABmPd28M5DpxTOyBF/Q==",
+  "version": "0.49.1",
+  "published": "2026-12-19T13:37:30.988Z",
+  "integrity": "sha512-cjr33kGi+xvasABu93hgOnXQU9aApvnbWDw/SaiLb3S2t0ADe/Jip999FIehzg2ru5qhvpwuzOpfSPEyX72uSw==",
   "repository": "sblattj/agentic-coding-harness",
   "bins": [
     "ach"

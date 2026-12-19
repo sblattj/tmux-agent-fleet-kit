@@ -27,7 +27,7 @@ YOUNG = "2026-12-19T00:00:00.000Z"
 NPM_TOOLS = {
     # tool name: (package, version, bins, wrappers, deps)
     "macsub": ("multi-auto-claude-sub", "0.8.0", ["macsub"], {}, {}),
-    "ach": ("agentic-coding-harness", "0.48.0", ["ach"], {}, {"bun-pty": "0.4.10"}),
+    "ach": ("agentic-coding-harness", "0.49.1", ["ach"], {}, {"bun-pty": "0.4.10"}),
     "agentic-password-injector": ("agentic-password-injector", "0.18.3", ["apinj-accounts"],
                                   {"agentic-password-injector-mcp": "src/mcp.ts"}, {"tldts": "7.6.1"}),
 }
@@ -314,7 +314,7 @@ class Tools(unittest.TestCase):
         b = self.b
         rc, out, err = b.run("--yes", "--browser", "vivaldi")
         self.assertEqual(rc, 0, out + err)
-        for line in ("ok: macsub 0.8.0", "ok: ach 0.48.0", "ok: agentic-password-injector 0.18.3", "ok: whosaid 1.75.3",
+        for line in ("ok: macsub 0.8.0", "ok: ach 0.49.1", "ok: agentic-password-injector 0.18.3", "ok: whosaid 1.75.3",
                      "ok: mcp agentic-password-injector registered", "ok: mcp whosaid registered",
                      "ok: CDP_BROWSER_APP=Vivaldi"):
             self.assertIn(line, out)
@@ -368,7 +368,7 @@ class Tools(unittest.TestCase):
 
     def test_refuses_wrong_repo_owner(self):
         p = os.path.join(self.b.npm, "agentic-coding-harness")
-        self.refused("ach", "repository", lambda: self.b.edit(p, lambda d: d["versions"]["0.48.0"].__setitem__(
+        self.refused("ach", "repository", lambda: self.b.edit(p, lambda d: d["versions"]["0.49.1"].__setitem__(
             "repository", {"url": "git+https://github.com/someone-else/agentic-coding-harness.git"})))
 
     def test_refuses_not_trusted_publisher(self):
@@ -382,7 +382,7 @@ class Tools(unittest.TestCase):
             "integrity", integrity_of("other", "1.0.0")[0])))
 
     def test_refuses_attestation_from_another_repo(self):
-        p = os.path.join(self.b.npm, "-", "npm", "v1", "attestations", "agentic-coding-harness@0.48.0")
+        p = os.path.join(self.b.npm, "-", "npm", "v1", "attestations", "agentic-coding-harness@0.49.1")
 
         def mut():
             def f(d):
@@ -766,7 +766,7 @@ class Linux(unittest.TestCase):
         self.assertEqual(rc, 0, out + err)
         self.assertIn("skip: whosaid is not available on Linux yet", out)
         self.assertNotIn("uv tool install", self.b.calls())
-        for t, v in (("macsub", "0.8.0"), ("ach", "0.48.0"), ("agentic-password-injector", "0.18.3")):
+        for t, v in (("macsub", "0.8.0"), ("ach", "0.49.1"), ("agentic-password-injector", "0.18.3")):
             self.assertIn("ok: %s %s" % (t, v), out)
 
     def test_mac_still_installs_whosaid(self):
