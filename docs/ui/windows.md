@@ -144,7 +144,8 @@ Before it: this branch, the Ubuntu bootstrap (#916) and the Windows starter (#91
 12. The Desks menu lists the desks once the hub is up; a 1.0 fleet has Decisions and Route only.
     Click into the page first, then press Ctrl+Shift+1 (Decisions: the CMD tab), Ctrl+Shift+5 (Route), Ctrl+0 (back to the app
     page) and Ctrl+2 (the second tab): each does what clicking the menu item does, once per press. Repeat with a
-    lane's Terminal view focused. On a German or French layout AltGr+2 and AltGr+3 still type their character.
+    lane's Terminal view focused. Then open the Desks menu with the mouse, press Esc twice and try the keys again: after
+    one Esc Windows is still in menu mode and the keys do nothing. On a German or French layout AltGr+2 and AltGr+3 still type their character.
 13. A notification for a new call shows as a Windows toast.
 14. cdp-toolkit in Ubuntu reaches the Windows browser the starter set up (`curl -fsS 127.0.0.1:9222/json/version`
     in Ubuntu).
