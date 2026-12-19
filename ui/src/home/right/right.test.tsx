@@ -211,7 +211,7 @@ describe("Wire", () => {
   test("arrow, peer, line and state; missing fields read as unknown", () => {
     render(<Wire {...ok(relay([msg(1), msg(2, { dir: "out", status: "pending" }), msg(3, { id: null, peer: "", at: "", from_lane: null, line: "", status: "odd" })]))} />);
     expect(screen.getAllByRole("listitem").map((r) => r.textContent)).toEqual([
-      "↓from demo-boxseed list 1delivered",
+      "↓from demo-boxseed list 1✓delivered",
       "↑to demo-boxseed list 2pending",
       "↓from unknown(no text)odd",
     ]);
