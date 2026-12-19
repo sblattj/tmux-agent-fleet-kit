@@ -3099,6 +3099,9 @@ cmd_reopen() {
   else
     set -- "$@" --keep-tools all
   fi
+  # issue #936: the lane's --needs (browser, monitor) from its row, so the launch reruns its checks and setup
+  local rneeds; rneeds=$(roster_get "$name" needs)
+  [ -z "$rneeds" ] || set -- "$@" --needs "$rneeds"
   # issue #4: the lane's --env set from its last launch record, reapplied on both resume and --fresh
   local kv
   if [ -s "$STATE/launch/$name.launch.json" ]; then

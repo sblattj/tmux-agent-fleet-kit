@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet reopen` brings a lane back with the `--needs` (browser, monitor) it was launched with (fixes #936). The roster row kept `needs`, but `cmd_reopen` in `bin/fleet-lifecycle` never passed it to the launch, so a plain resume, `--fresh`, `--with-goal`, `--native-script`, a message-driven `--for-message` reopen and `fleet restore`'s reopens all skipped the launch's checks: a codex, kiro, opencode or agy lane whose profile had lost cdp-toolkit came back without browser tools instead of being refused, the browser config home for opencode, kiro and agy was not chosen, and the `--needs monitor` Claude-only guard did not run. The reopen now passes `--needs` from the row; a row with no needs keeps its exact launch line. `fleet move` already forwarded it. New `test/test_reopen_keeps_needs.sh` (dry runs only: a fake `FLEET_BIN` and the launcher's `--dry-run`): the launch line for each reopen form, a no-needs control, and a codex `needs=browser` row refused by `reopen --native-script` without cdp-toolkit and accepted with it. Red on v1.0.36 (6 of its checks).
+
 ## v1.0.36 (2026-12-19)
 
 ### Added
