@@ -21,6 +21,7 @@ export function Workspace(p: { tab: TabSpec; lanes: LanesState; calls: Call[]; a
   const desk = (slot: DeskSlot, className: string, extra: { above?: JSX.Element; style?: CSSProperties } = {}) => (
     <Pane lane={find(p.lanes.desks[slot])} slot={slot} api={p.api} className={className} {...extra} />
   );
+  const has = (slot: DeskSlot) => !p.lanes.retired?.includes(slot);
   switch (p.tab.kind) {
     case "cmd":
       return (
@@ -39,8 +40,8 @@ export function Workspace(p: { tab: TabSpec; lanes: LanesState; calls: Call[]; a
     case "mtr":
       return (
         <div className="ws ws-mtr" data-layout="mtr">
-          {desk("watch", "pane-grow pane-watch", { above: <AutoSwitch desk="watch" api={p.api} /> })}
-          {desk("browse", "pane-grow pane-browse")}
+          {has("watch") && desk("watch", "pane-grow pane-watch", { above: <AutoSwitch desk="watch" api={p.api} /> })}
+          {has("browse") && desk("browse", "pane-grow pane-browse")}
         </div>
       );
     case "lrn":

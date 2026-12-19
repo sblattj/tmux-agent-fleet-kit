@@ -30,7 +30,7 @@ describe("App with the mock api", () => {
   });
 
   test("buildTabs keeps desk lanes off the lane tabs, a parked second desk entry too", () => {
-    expect(buildTabs(null).map((t) => t.id)).toEqual(["cmd", "mtr", "lrn"]);
+    expect(buildTabs(null).map((t) => t.id)).toEqual(["cmd"]); // not known yet: no tab that would vanish again
     const lane = (name: string, role: string, status: Lane["status"] = "live"): Lane => ({
       name, role, cli: "claude", status, activity: "idle", unread: 0, pane: "%1", view: "chat", sessionId: null,
       dir: "~/code/kit", at: "2026-11-30T18:00:00Z", lastAt: null,
@@ -41,5 +41,20 @@ describe("App with the mock api", () => {
       lanes: [lane("ROUTE", "route"), lane("DECIDE-old", "decide", "parked"), lane("DECIDE", "decide"), lane("w1", "worker")],
     };
     expect(buildTabs(state).filter((t) => t.kind === "lane").map((t) => t.lane)).toEqual(["w1"]);
+  });
+
+  test("buildTabs leaves out MTR and LRN when their desks are retired (#984)", () => {
+    const ids = (retired?: LanesState["retired"]) =>
+      buildTabs({
+        rev: "r",
+        desks: { auth: null, route: "ROUTE", decide: "DECIDE", watch: "WATCH", browse: "BROWSE", learn: "LEARN" },
+        ...(retired ? { retired } : {}),
+        lanes: [],
+      }).map((t) => t.id);
+    expect(ids(["watch", "browse", "learn", "listen"])).toEqual(["cmd"]);
+    expect(ids([])).toEqual(["cmd", "mtr", "lrn"]);
+    expect(ids()).toEqual(["cmd", "mtr", "lrn"]); // an older hub does not say
+    expect(ids(["learn"])).toEqual(["cmd", "mtr"]);
+    expect(ids(["watch"])).toEqual(["cmd", "mtr", "lrn"]); // BROWSE still runs
   });
 });

@@ -37,6 +37,8 @@ export interface LanesState {
   rev: string;
   /** desk slot -> roster name filling it, or null */
   desks: Record<DeskSlot, string | null>;
+  /** slots of the desks this fleet no longer has; an older hub does not send it */
+  retired?: (DeskSlot | "listen")[];
   lanes: Lane[];
 }
 
@@ -241,7 +243,7 @@ export class ApiError extends Error {
   }
 }
 
-/** One tab in the bar: the fixed CMD, MTR and LRN tabs, then one per worker lane. */
+/** One tab in the bar: CMD, then MTR and LRN while the fleet runs their desks, then one per worker lane. */
 export interface TabSpec {
   id: string;
   kind: "cmd" | "mtr" | "lrn" | "lane";

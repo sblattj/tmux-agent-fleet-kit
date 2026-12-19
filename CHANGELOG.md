@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- The Fleet UI app's menu shortcuts work on Windows while the page has focus (fixes #983). Ctrl+0, Ctrl+1..9 and the desk shortcuts did nothing there, though clicking the items worked: Tauri matches menu shortcuts on its own message loop, and a focused WebView2 keeps the keys. The app now takes them from WebView2's `AcceleratorKeyPressed` and runs the same menu action. On Windows the desks move from Ctrl+Alt to Ctrl+Shift+<key>, because Ctrl+Alt is AltGr and types characters on many layouts. macOS and Linux shortcuts are unchanged. Type-checked for Windows and unit tested; not yet pressed on a real Windows PC (`docs/ui/windows.md`, item 12).
+- The Fleet UI lists only desks the fleet has (fixes #984). On a 1.x fleet the Desks menu drops Learn, Lesson and Watch, the MTR and LRN tabs are gone (lane tabs start at Cmd/Ctrl+2), and the tab strip of the older pages drops LEARN and WATCH. A fleet that still runs those desks keeps them. `GET /api/v1/lanes` has a new `retired` list, read from `desks-off.json` and the roster.
+
 ## v1.0.37 (2026-12-19)
 
 ### Added

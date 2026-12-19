@@ -1,8 +1,9 @@
-// Mount point state: the tab list (CMD, MTR, LRN, then one per worker lane), polling of lanes, calls, auth and the
+// Mount point state: the tab list (CMD, MTR and LRN while their desks exist, then one per worker lane),
+// polling of lanes, calls, auth and the
 // /health handshake at the api-v1.md intervals, and the active tab. Owner: lead (fe-shell wires the tab bar lanes and the shortcuts).
 import { useEffect, useMemo, useState, type JSX } from "react";
 import { poll, type Api } from "./api/client";
-import type { AuthState, Call, Health, LanesState, TabSpec } from "./api/types";
+import type { AuthState, Call, DeskSlot, Health, LanesState, TabSpec } from "./api/types";
 import { FeaturesContext, HEALTH_MS, HubTooOld, featureSet } from "./api/features";
 import { AuthBanner } from "./shell/AuthBanner";
 import { TabBar } from "./shell/TabBar";
@@ -13,10 +14,11 @@ export const LANES_MS = 1500;
 export const CALLS_MS = 1500;
 export const AUTH_MS = 1000;
 
-const FIXED: TabSpec[] = [
-  { id: "cmd", kind: "cmd", label: "CMD" },
-  { id: "mtr", kind: "mtr", label: "MTR" },
-  { id: "lrn", kind: "lrn", label: "LRN" },
+const CMD: TabSpec = { id: "cmd", kind: "cmd", label: "CMD" };
+/** The tabs of desks that 1.0 retired: shown while the fleet still runs one of the tab's desks (#984). */
+const OLD_DESK_TABS: { tab: TabSpec; slots: DeskSlot[] }[] = [
+  { tab: { id: "mtr", kind: "mtr", label: "MTR" }, slots: ["watch", "browse"] },
+  { tab: { id: "lrn", kind: "lrn", label: "LRN" }, slots: ["learn"] },
 ];
 
 /**
@@ -24,10 +26,12 @@ const FIXED: TabSpec[] = [
  * keeps a second desk entry (a parked old DECIDE) off the lane tabs.
  */
 export function buildTabs(lanes: LanesState | null): TabSpec[] {
-  if (!lanes) return FIXED;
+  if (!lanes) return [CMD];
+  const gone = new Set<string>(lanes.retired ?? []);
+  const old = OLD_DESK_TABS.filter((o) => o.slots.some((s) => !gone.has(s))).map((o) => o.tab);
   const slots = new Set(Object.keys(lanes.desks));
   const workers = lanes.lanes.filter((l) => !slots.has(l.role));
-  return FIXED.concat(workers.map((l) => ({ id: "lane:" + l.name, kind: "lane" as const, label: l.name, lane: l.name })));
+  return [CMD, ...old].concat(workers.map((l) => ({ id: "lane:" + l.name, kind: "lane" as const, label: l.name, lane: l.name })));
 }
 
 export function App(p: { api: Api }): JSX.Element {

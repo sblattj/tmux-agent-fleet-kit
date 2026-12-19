@@ -24,6 +24,7 @@ The arguments ride as `"$@"`, never as shell text.
 | Hub | `fleet ui url --json`; when the hub is not answering, `fleet ui serve` through `wsl.exe`, up to 60 s (10 s on macOS and Linux) |
 | Page | When `fleet ui url --json` says `"client": false`, the app runs `fleet ui build --client` once (bun install + vite build, no Tauri build in Linux), then opens the hub. `bootstrap.sh` runs the same build on Linux |
 | Menus | The Desks menu and the 20 s notify poll start only after the hub answers, so a missing or cold WSL never holds up the window |
+| Shortcuts | Ctrl+0, Ctrl+1..9 and Ctrl+Shift+<desk key>. While the page has focus WebView2 gets the keys and the menu never sees them, so the app asks WebView2 for them (`AcceleratorKeyPressed`, #983). Ctrl+Alt is not used: it is AltGr. Built and type-checked for Windows, not yet pressed on a real one |
 | Closing | The app never kills the `wsl.exe` child that started the hub, so the hub stays up after the window closes (seen on WSL 1) |
 
 The hub listens on 127.0.0.1 inside Linux. WSL 2 forwards a Linux localhost port to Windows' localhost by default
@@ -83,7 +84,10 @@ Before it: this branch, the Ubuntu bootstrap (#916) and the Windows starter (#91
 10. Mirrored mode on and off (`networkingMode` in `%USERPROFILE%\.wslconfig`, then `wsl --shutdown`): the app finds
     the hub both ways.
 11. The chat box and a call card: launch one worker lane with a goal, open a DECIDE call; answer it from the app.
-12. The Desks menu lists the desks once the hub is up; Ctrl+Alt+<key> opens one.
+12. The Desks menu lists the desks once the hub is up; a 1.0 fleet has Decisions and Route only.
+    Click into the page first, then press Ctrl+Shift+1 (Decisions), Ctrl+Shift+5 (Route), Ctrl+0 (back to the app
+    page) and Ctrl+2 (the second tab): each does what clicking the menu item does, once per press. Repeat with a
+    lane's Terminal view focused. On a German or French layout AltGr+2 and AltGr+3 still type their character.
 13. A notification for a new call shows as a Windows toast.
 14. cdp-toolkit in Ubuntu reaches the Windows browser the starter set up (`curl -fsS 127.0.0.1:9222/json/version`
     in Ubuntu).

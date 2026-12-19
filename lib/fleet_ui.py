@@ -151,8 +151,12 @@ def route_state(limit=ROUTE_LOG_ROWS):
 
 def _tab_strip(active, token):
     q = "?t=" + urllib.parse.quote(token)
+    import fleet_roles
+    gone = fleet_roles.gone_roles()  # #984: no link to a desk this fleet no longer has
     links = []
     for t, (title, _) in TABS.items():
+        if t in gone and t != active:
+            continue
         cls = ' class="on"' if t == active else ""
         links.append('<a%s href="/%s/%s">%s</a>' % (cls, t, q, title))
     return ('<nav id="fleet-tabs" style="display:flex;gap:4px;padding:6px 10px;background:#111827;'

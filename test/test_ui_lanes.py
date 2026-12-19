@@ -56,6 +56,26 @@ class LanesHub(UiCase):
             self.assertEqual(ats, sorted(ats), "lanes are in roster `at` order")
             self.assertEqual(headers.get("ETag"), '"%s"' % body["rev"])
 
+    def test_retired_desks(self):
+        """Issue #984: a desk is retired by its record, or on a 1.x kit by having no roster row."""
+        def retired():
+            return fleet_ui_lanes.lanes(self.ctx())[1]["retired"]
+        off = os.path.join(self.state, "desks-off.json")
+        self.assertEqual(retired(), [])  # the demo fleet still runs all four
+        with open(off, "w") as f:
+            json.dump({"WATCH": {"retired": True, "prior": None}, "INBOX": {"by": "human"}, "LEARN": {"by": "human"}}, f)
+        self.assertEqual(retired(), ["watch"])  # off is not retired
+        with open(off, "w") as f:
+            f.write("{not json")
+        self.assertEqual(sorted(retired()), ["browse", "learn", "listen", "watch"])
+        os.remove(off)
+        path = os.path.join(self.state, "roster.json")
+        with open(path) as f:
+            rows = json.load(f)
+        with open(path, "w") as f:
+            json.dump({k: v for k, v in rows.items() if k != "LEARN"}, f)
+        self.assertEqual(retired(), ["learn"])
+
     def test_if_none_match_gets_304(self):
         with self.hub() as h:
             code, body, headers = h.get("/api/v1/lanes")

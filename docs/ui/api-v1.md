@@ -43,6 +43,7 @@ is not 1, and hides any control whose feature is missing.
 {
   "rev": "9f2c...",
   "desks": {"auth": "AUTH", "route": "ROUTE", "decide": "DECIDE", "watch": "WATCH", "browse": "BROWSE", "learn": "LEARN"},
+  "retired": [],
   "lanes": [
     {"name": "ROUTE", "role": "route", "cli": "claude", "status": "live", "activity": "idle", "unread": 0,
      "pane": "%3", "view": "chat", "sessionId": "1111...", "dir": "~/code/kit", "at": "2026-11-30T20:00:00Z",
@@ -53,6 +54,10 @@ is not 1, and hides any control whose feature is missing.
 
 - `desks` maps each desk slot to the roster name filling it, or `null`. A slot is filled by the roster entry with
   that `role`, preferring `status: "live"`, then the newest `at` (the live roster has two entries with role `decide`).
+- `retired` lists the slots of the desks this fleet no longer has: `watch`, `learn`, `listen`, `browse`, each when
+  `desks-off.json` records it as retired or, on a 1.x kit, when the roster has no row for it. All four while that file
+  can't be read. A retired desk keeps its roster row, so its slot in `desks` can still hold a name. A hub before
+  #984 does not send the field; read that as none.
 - `lanes` holds every desk entry plus every live worker, in roster `at` order. Parked and gone workers are left out.
 - `status`: `live` (roster says live and the pane exists in tmux), `parked`, or `gone` (roster says live, but the pane
   is missing).

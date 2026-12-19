@@ -13,8 +13,9 @@
 //   - the View menu: Cmd/Ctrl+0 opens <hub>/app/ with a fresh token, Cmd/Ctrl+1..9 forward to the web client's own
 //     tab shortcuts (a native accelerator takes the keystroke before the page sees it, see tab_key_js), Cmd+R
 //     reloads.
-//   - the Desks menu: the legacy desk pages `fleet app urls --json` lists (Decisions, Learn, Lesson, Watch, Route) on
-//     Cmd/Ctrl+Alt+<key> (Cmd+Shift+3/4/5 are the macOS screenshot keys).
+//   - the Desks menu: the legacy desk pages `fleet app urls --json` lists (Decisions and Route; Learn, Lesson and Watch
+//     only on a fleet that still runs those desks) on Cmd/Ctrl+Alt+<key> (Cmd+Shift+3/4/5 are the macOS screenshot
+//     keys), on Windows Ctrl+Shift+<key> (Ctrl+Alt is AltGr).
 // No tauri command (IPC handler): the hub page is remote and gets no IPC, and the loader page needs none.
 //
 // Windows (#922): the kit and its hub live in Linux under WSL, so every kit command runs through
@@ -559,8 +560,10 @@ fn after_hub(app: &AppHandle) {
         return;
     }
     if let Some(desks) = app.menu().and_then(|m| m.get("desks")).and_then(|k| k.as_submenu().cloned()) {
-        for d in desk_list(false).unwrap_or_default() {
-            let accel = format!("CmdOrCtrl+Alt+{}", d.key);
+        let listed = desk_list(false).unwrap_or_default();
+        let _ = DESK_KEYS.set(listed.iter().map(|d| (d.key.clone(), d.name.clone())).collect());
+        for d in listed {
+            let accel = desk_accel(cfg!(windows), &d.key);
             if let Ok(item) = MenuItem::with_id(app, format!("desk:{}", d.name), &d.title, true, Some(accel.as_str())) {
                 let _ = desks.append(&item);
             }
@@ -603,6 +606,83 @@ fn tab_key_js(n: u8, mac: bool) -> String {
         m = mac,
         c = !mac
     )
+}
+
+/// A desk's menu shortcut. Windows gets Ctrl+Shift: Ctrl+Alt is AltGr there, which types characters such as # and {
+/// on the digit row of many layouts (#983).
+fn desk_accel(windows: bool, key: &str) -> String {
+    if windows {
+        format!("Ctrl+Shift+{}", key)
+    } else {
+        format!("CmdOrCtrl+Alt+{}", key)
+    }
+}
+
+/// The (key, name) of each desk in the Desks menu, once after_hub has listed them (Windows).
+static DESK_KEYS: OnceLock<Vec<(String, String)>> = OnceLock::new();
+
+/// The menu item id for a key press on Windows, or None when it is not one of our shortcuts. `vk` is the virtual key
+/// code: 0x30..0x39 is the digit row on every layout. Ctrl+R is left to the page: a terminal in it needs C-r.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn shortcut_id(vk: u32, ctrl: bool, shift: bool, alt: bool, desks: &[(String, String)]) -> Option<String> {
+    let digit = vk.checked_sub(0x30).filter(|d| *d <= 9)?;
+    if !ctrl || alt {
+        return None; // Ctrl+Alt is AltGr: the user is typing
+    }
+    if shift {
+        let key = digit.to_string();
+        return desks.iter().find(|(k, _)| *k == key).map(|(_, name)| format!("desk:{}", name));
+    }
+    Some(if digit == 0 { "home".into() } else { format!("tab:{}", digit) })
+}
+
+/// Windows: run the menu shortcuts while the page has focus (#983). Tauri matches menu accelerators on the messages
+/// its own loop pulls, and with WebView2 focused the keys go to the browser process instead (tauri-apps/wry#451).
+/// WebView2 offers each Ctrl or Alt combination to its host first; take ours and leave the rest to the page.
+#[cfg(windows)]
+fn hook_shortcuts(app: &AppHandle) {
+    use webview2_com::AcceleratorKeyPressedEventHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT};
+
+    let Some(w) = app.get_webview_window("main") else { return };
+    let app = app.clone();
+    let res = w.with_webview(move |view| {
+        let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(k.0)) } < 0;
+            let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+            let mut vk = 0u32;
+            let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+            unsafe {
+                args.KeyEventKind(&mut kind)?;
+                args.VirtualKey(&mut vk)?;
+                args.PhysicalKeyStatus(&mut status)?;
+            }
+            if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN {
+                return Ok(()); // key up, or Alt without Ctrl (SYSTEM_KEY_DOWN): never ours
+            }
+            let desks = DESK_KEYS.get().map(Vec::as_slice).unwrap_or_default();
+            if let Some(id) = shortcut_id(vk, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU), desks) {
+                unsafe { args.SetHandled(true)? };
+                if !status.WasKeyDown.as_bool() {
+                    // not a repeat of a held key. Off this callback: the page can't be called from inside it.
+                    let app = app.clone();
+                    std::thread::spawn(move || on_menu(&app, &id));
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        if let Err(e) = unsafe { view.controller().add_AcceleratorKeyPressed(&handler, &mut token) } {
+            eprintln!("fleet ui: no menu shortcuts while the page has focus: {}", e);
+        }
+    });
+    if let Err(e) = res {
+        eprintln!("fleet ui: no menu shortcuts while the page has focus: {}", e);
+    }
 }
 
 fn notify_loop(app: AppHandle) {
@@ -665,7 +745,7 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     // Windows fills it in after_hub: listing desks is a wsl.exe call.
     let listed = if cfg!(windows) { Vec::new() } else { desk_list(false).unwrap_or_default() };
     for d in listed {
-        let accel = format!("CmdOrCtrl+Alt+{}", d.key);
+        let accel = desk_accel(cfg!(windows), &d.key);
         desks.append(&MenuItem::with_id(app, format!("desk:{}", d.name), &d.title, true, Some(accel.as_str()))?)?;
     }
     let window = Submenu::with_items(
@@ -700,6 +780,8 @@ fn main() {
             let h = app.handle().clone();
             app.set_menu(menu(&h)?)?;
             app.on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()));
+            #[cfg(windows)]
+            hook_shortcuts(&h);
             open_hub(h.clone());
             if !cfg!(windows) {
                 notify_loop(h); // Windows: after_hub starts it
@@ -713,7 +795,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        app_url, hub_wait, parse_wsl_list, pick_distro, resolve_kit_root, start_plan, tab_key_js, wsl_args,
+        app_url, desk_accel, hub_wait, parse_wsl_list, pick_distro, resolve_kit_root, shortcut_id, start_plan,
+        tab_key_js, wsl_args,
         wsl_probe_args, wsl_setup_text, wsl_state, Desk, HubUrl, Note, Start, WslState, NO_KIT, STARTER_DISTRO,
     };
     use std::cell::Cell;
@@ -836,6 +919,32 @@ mod tests {
             "document.dispatchEvent(new KeyboardEvent(\"keydown\", {key: \"9\", code: \"Digit9\", metaKey: false, \
              ctrlKey: true, shiftKey: false, altKey: false, bubbles: true, cancelable: true}))"
         );
+    }
+
+    #[test]
+    fn desk_shortcuts_per_os() {
+        assert_eq!(desk_accel(false, "1"), "CmdOrCtrl+Alt+1"); // macOS and Linux
+        assert_eq!(desk_accel(true, "1"), "Ctrl+Shift+1");
+    }
+
+    #[test]
+    fn windows_key_presses_map_to_menu_items() {
+        let desks = [("1".to_string(), "decisions".to_string()), ("5".to_string(), "route".to_string())];
+        let id = |vk, ctrl, shift, alt| shortcut_id(vk, ctrl, shift, alt, &desks);
+        assert_eq!(id(0x30, true, false, false).as_deref(), Some("home"));
+        assert_eq!(id(0x31, true, false, false).as_deref(), Some("tab:1"));
+        assert_eq!(id(0x39, true, false, false).as_deref(), Some("tab:9"));
+        assert_eq!(id(0x31, true, true, false).as_deref(), Some("desk:decisions"));
+        assert_eq!(id(0x35, true, true, false).as_deref(), Some("desk:route"));
+        // left to the page: a key with no desk, AltGr+digit (with and without Shift), no Ctrl, Ctrl+F, Ctrl+R
+        assert_eq!(id(0x32, true, true, false), None);
+        assert_eq!(id(0x31, true, false, true), None);
+        assert_eq!(id(0x31, true, true, true), None);
+        assert_eq!(id(0x31, false, false, false), None);
+        assert_eq!(id(0x46, true, false, false), None);
+        assert_eq!(id(0x52, true, false, false), None);
+        // before the hub answered no desk is known yet
+        assert_eq!(shortcut_id(0x31, true, true, false, &[]), None);
     }
 
     // ---- Windows: the fleet lives in WSL (#922). Pure functions, so these run on any OS.
