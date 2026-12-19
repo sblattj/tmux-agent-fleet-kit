@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.36 (2026-12-19)
+
 ### Added
 
 - `bootstrap.sh` sets up a new person on Ubuntu, WSL 2 included (refs #916). Before this, on Linux without Homebrew it stopped at step 2 with `missing ...; install them with your package manager`, and Claude Code, node 22, bun and uv had no source at all. Now the apt half is the new `install/linux-root.sh`, run once as root (`sudo bash ...`, or `wsl.exe -u root -- bash -c 'curl ... | bash'` from Windows). Bootstrap never runs it: when a package is missing it prints both lines and exits 3 before writing anything. node 24.22.3, bun 1.4.5 and uv 0.13.14 come from the vendors' archives, pinned with their sha256 per arch in `deps/linux/toolchain.json`. They are unpacked under `~/.local/lib/fleet-toolchain` only after the hash matches, and linked into `~/.local/bin`. Claude Code comes from its own installer. `~/.local/bin` goes on PATH in `~/.profile` for bash. In WSL, Windows programs under `/mnt/` never count as installed. `--orbstack` says OrbStack is macOS only, and `--codex` installs Codex with npm into `~/.local`. The tools module installs whosaid's Linux pin there and refuses `--whosaid-full` (its live-call install is macOS only). Inside WSL the entry point is plain `bootstrap.sh` (INTERFACES.md "bootstrap.sh on Ubuntu and WSL 2"). New `test/test_bootstrap_linux.sh` covers a fresh machine, a rerun, missing root packages, an old apt node, a sha256 mismatch, a dry run, a managed `~/.profile`, `linux-root.sh` and the pins file. Red on v1.0.34: 39 of its checks fail.
