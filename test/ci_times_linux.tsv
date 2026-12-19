@@ -49,6 +49,7 @@ test_agy_desk_doorbell.py	2.0
 test_agy_direct_mcp.sh	7.7
 test_agy_noblock.sh	19.8
 test_app.py	8.7
+test_artifact_tool.sh	16.0
 test_auth.py	50.3
 test_auth_claude.py	18.1
 test_auth_claude_button.py	168.5
