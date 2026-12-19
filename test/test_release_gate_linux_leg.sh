@@ -8,11 +8,16 @@ set -uo pipefail
 # the caller's gate knobs never reach a leg run here (a gate started with TAFK_GATE_MACHINE pinned runs this file in its Mac leg, #828);
 # TAFK_GATE_REAL stays, it turns on the real run at the end
 unset TAFK_GATE_TESTS TAFK_GATE_MACHINE TAFK_GATE_ARCH TAFK_GATE_PARTS TAFK_GATE_JOBS TAFK_GATE_CONCURRENCY TAFK_GATE_TIMEOUT \
-  TAFK_GATE_KEEP_RUN TAFK_GATE_REAP FLEET_TEST_LOCK_ANY
+  TAFK_GATE_KEEP_RUN TAFK_GATE_REAP FLEET_TEST_LOCK_ANY TAFK_GATE_SUITE_LOCKS TAFK_GATE_SUITE_LOCK_WAIT
 HERE=$(cd "$(dirname "$0")" && pwd)
 LEG="$HERE/release_gate_linux_leg.sh"
+SLOTCMD="$HERE/../bin/fleet-test-slot"
 T=$(mktemp -d "${TMPDIR:-/tmp}/tafk-test-gate-linux.XXXXXX")
 trap 'rm -rf "${T:?}"' EXIT
+# issue #942: a full-suite leg takes one of the box's Linux suite locks under $FLEET_STATE; never the host's own
+export FLEET_STATE="$T/state"
+mkdir -p "$FLEET_STATE"
+LOCKS="$FLEET_STATE/test-slots"
 fails=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fails=$((fails + 1)); }
@@ -58,7 +63,8 @@ run_leg() {
   shift
   OUT=$(env -u TAFK_GATE_TESTS -u TAFK_GATE_MACHINE -u TAFK_GATE_ARCH -u TAFK_GATE_PARTS -u TAFK_GATE_JOBS \
     -u TAFK_GATE_CONCURRENCY -u TAFK_GATE_TIMEOUT -u TAFK_GATE_KEEP_RUN -u TAFK_GATE_REAP -u FLEET_TEST_LOCK_ANY \
-    PATH="$T/fakebin:$CLEAN" TAFK_GATE_REPO="$REPO" ${envs[@]+"${envs[@]}"} bash "$LEG" "$@" 2>&1)
+    -u TAFK_GATE_SUITE_LOCKS -u TAFK_GATE_SUITE_LOCK_WAIT \
+    PATH="$T/fakebin:$CLEAN" TAFK_GATE_REPO="$REPO" FLEET_STATE="$FLEET_STATE" ${envs[@]+"${envs[@]}"} bash "$LEG" "$@" 2>&1)
   RC=$?
   LAST=$(printf '%s\n' "$OUT" | grep -v '^$' | tail -n 1)
   CALLS=$(cat "$FAKE_ORB_DIR/calls.log" 2>/dev/null)
@@ -282,6 +288,80 @@ if [ "$(uname -s)" = Linux ]; then
 else
   echo "SKIP the guest helper's own processes: Linux only"
 fi
+
+# 19. issue #942: at most TAFK_GATE_SUITE_LOCKS (default 2) full suites at once on the box, by the leg itself
+locks_left() { ls "$LOCKS"/lock-linux-suite_* 2>/dev/null; }
+hold() {  # hold NAME HOLDER: lock NAME for a live stand-in process; sets HELD_PID
+  sleep 300 & HELD_PID=$!
+  python3 "$SLOTCMD" lock "$1" --holder "$2" --pid "$HELD_PID" --ttl 900 > /dev/null || bad "could not set up lock $1"
+}
+# bg_leg NAME ENV...: a full leg in the background in its own fake box; sets BGPID, its output in $T/NAME.out
+bg_leg() {
+  local name=$1; shift
+  mkdir -p "$T/box-$name/home"
+  env FAKE_ORB_DIR="$T/box-$name" PATH="$T/fakebin:$CLEAN" TAFK_GATE_REPO="$REPO" "$@" bash "$LEG" "$SHA" "$T/logs-$name" > "$T/$name.out" 2>&1 &
+  BGPID=$!
+}
+waitfor() {  # waitfor FILE PATTERN SECS: poll until FILE has a line matching PATTERN
+  local _
+  for _ in $(seq 1 $(( $3 * 10 ))); do grep -qE -- "$2" "$1" 2>/dev/null && return 0; sleep 0.1; done
+  return 1
+}
+
+# 19a. two full legs run; a third waits, names a holder, and runs only once one of them is done
+bg_leg two-1 FAKE_INNER_SLEEP=8; p1=$BGPID
+bg_leg two-2 FAKE_INNER_SLEEP=8; p2=$BGPID
+up1=; waitfor "$T/box-two-1/calls.log" '^inner ' 30 && waitfor "$T/box-two-2/calls.log" '^inner ' 30 && up1=1
+check "two suites: both run at once" '[ -n "$up1" ]'
+lockrec=$(cat "$LOCKS"/lock-linux-suite_1.json 2>/dev/null)
+check "two suites: each holds a Linux suite lock with its pid, and a ttl past the suite's own bound" \
+  '[ "$(locks_left | wc -l | tr -d " ")" = 2 ] && grep -qE "\"pid\": ($p1|$p2)" <<< "$lockrec" && python3 -c "import json,sys; sys.exit(0 if json.loads(sys.argv[1])[\"ttl\"] > 6600 else 1)" "$lockrec"'
+bg_leg two-3 TAFK_GATE_SUITE_LOCK_WAIT=60; p3=$BGPID
+waited=; waitfor "$T/two-3.out" '^leg: waiting for a Linux suite lock' 20 && waited=1
+check "third suite: says it waits, naming a holder" \
+  '[ -n "$waited" ] && grep -E "^leg: waiting for a Linux suite lock" "$T/two-3.out" | grep -qE "holder=.*linux leg ${SHA:0:12} pid ($p1|$p2)"'
+check "third suite: no inner run while it waits" '! grep -q "^inner " "$T/box-two-3/calls.log" 2>/dev/null'
+wait "$p1"; r1=$?; wait "$p2"; r2=$?; wait "$p3"; r3=$?
+check "third suite: runs once a lock is free; all three PASS" \
+  '[ "$r1$r2$r3" = 000 ] && grep -q "^inner " "$T/box-two-3/calls.log" && [ "$(grep -c "GATE-LEG linux PASS" "$T"/two-[123].out | grep -c ":1$")" = 3 ]'
+check "three suites done: no Linux suite lock left" '[ -z "$(locks_left)" ]'
+
+# 19b. both locks held and the wait runs out: FAIL with the contract's line, before the machine is touched
+hold linux-suite:1 "lane-one linux leg"; h1=$HELD_PID
+hold linux-suite:2 "lane-two linux leg"; h2=$HELD_PID
+run_leg TAFK_GATE_SUITE_LOCK_WAIT=1 -- "$SHA" "$T/logs-lockbusy"
+check "both locks held, wait over: exit 1 and FAIL, names both holders, no orb call" \
+  '[ "$RC" -eq 1 ] && fail_line "$SHA" && grep -q "holder=lane-one linux leg" <<< "$OUT" && grep -q "holder=lane-two linux leg" <<< "$OUT" && [ -z "$CALLS" ]'
+
+# 19c. a subset run (TAFK_GATE_TESTS) skips the lock
+run_leg TAFK_GATE_TESTS=test_a.py TAFK_GATE_SUITE_LOCK_WAIT=1 -- "$SHA" "$T/logs-sublock"
+check "subset with both locks held: PASS, never waits" '[ "$RC" -eq 0 ] && pass_line && ! grep -q "waiting for a Linux suite lock" <<< "$OUT"'
+
+# 19d. a holder whose process is gone is stale: the leg takes its lock over and says so
+kill "$h2"; wait "$h2" 2>/dev/null
+run_leg TAFK_GATE_SUITE_LOCK_WAIT=5 -- "$SHA" "$T/logs-stale"
+check "stale holder: its lock is taken over, PASS" \
+  '[ "$RC" -eq 0 ] && pass_line && grep -qE "^leg: took Linux suite lock linux-suite:2 .*stale holder=lane-two linux leg" "$T/logs-stale/leg.log"'
+check "stale holder: the live holder's lock is left alone, and the leg's own is freed" \
+  '[ "$(locks_left)" = "$LOCKS/lock-linux-suite_1.json" ] && grep -q "lane-one" "$LOCKS/lock-linux-suite_1.json"'
+
+# 19e. a TERM while waiting: FAIL line, and nothing is held
+set -m
+FAKE_ORB_DIR="$T/box-lockterm" PATH="$T/fakebin:$CLEAN" TAFK_GATE_REPO="$REPO" TAFK_GATE_SUITE_LOCKS=1 TAFK_GATE_SUITE_LOCK_WAIT=60 \
+  bash "$LEG" "$SHA" "$T/logs-lockterm" > "$T/lockterm.out" 2>&1 &
+pid=$!
+set +m
+waited=; waitfor "$T/lockterm.out" '^leg: waiting for a Linux suite lock' 20 && waited=1
+kill -TERM -- "-$pid"; wait "$pid"; RC=$?
+LAST=$(grep -v '^$' "$T/lockterm.out" | tail -n 1)
+check "TERM while waiting (TAFK_GATE_SUITE_LOCKS=1): FAIL, only the live holder's lock left" \
+  '[ -n "$waited" ] && [ "$RC" -ne 0 ] && fail_line "$SHA" && [ "$(locks_left)" = "$LOCKS/lock-linux-suite_1.json" ] && grep -q "lane-one" "$LOCKS/lock-linux-suite_1.json"'
+kill "$h1" 2>/dev/null; wait "$h1" 2>/dev/null
+
+# 19f. a failed full run frees its lock too
+rm -f "$LOCKS/lock-linux-suite_1.json" "$LOCKS/lock-linux-suite_2.json"  # 19b's stand-ins, gone now
+run_leg FAKE_NO_OUTSHA=1 -- "$SHA" "$T/logs-lockfail"
+check "failed full run: FAIL, no Linux suite lock left" '[ "$RC" -eq 1 ] && fail_line "$SHA" && [ -z "$(locks_left)" ]'
 
 # opt-in: one real run in the OrbStack machine, two small files
 if [ "${TAFK_GATE_REAL:-}" = 1 ]; then

@@ -38,10 +38,18 @@
 # confirmation: the GitHub Actions run on the tag stays that. TAFK_GATE_ARCH=amd64 makes an amd64 machine (Rosetta,
 # slower) under another name.
 #
+# Before step 1 a full-suite run (no TAFK_GATE_TESTS) takes one of the box's $TAFK_GATE_SUITE_LOCKS (default 2) Linux
+# suite locks, linux-suite:1 .. linux-suite:N, with bin/fleet-test-slot's lock records ($FLEET_STATE/test-slots), so
+# at most that many full Linux suites share the OrbStack VM's CPUs however the leg is started (issue #942; five at once
+# timed tests out under load, as in #867). With every lock held it says once "leg: waiting for a Linux suite lock"
+# with each holder, and FAILs after $TAFK_GATE_SUITE_LOCK_WAIT seconds (default 7200; a gate's leg waits inside its
+# own --timeout). A lock whose leg is gone (its pid) is taken over, and the leg says whose it was. Every exit frees
+# it, after the run in the machine is stopped. Subset runs skip it.
+#
 # Knobs: TAFK_GATE_MACHINE, TAFK_GATE_DISTRO (ubuntu:26.04), TAFK_GATE_ARCH, TAFK_GATE_PARTS (26), TAFK_GATE_JOBS (4),
 # TAFK_GATE_CONCURRENCY (2, reduced for small shared slots by the gate, #867), TAFK_GATE_TIMEOUT (seconds for the suite, 6600), TAFK_GATE_TESTS, TAFK_GATE_REPO (the
 # repo holding SHA, default this checkout), TAFK_GATE_KEEP_RUN=1 keeps the run dir inside the machine (its processes still end),
-# TAFK_GATE_REAP=1 stops a live run in the machine instead of failing.
+# TAFK_GATE_REAP=1 stops a live run in the machine instead of failing, TAFK_GATE_SUITE_LOCKS (2), TAFK_GATE_SUITE_LOCK_WAIT (7200).
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -61,6 +69,11 @@ CONC=${TAFK_GATE_CONCURRENCY:-2}
 TIMEOUT=${TAFK_GATE_TIMEOUT:-6600}  # under the gate runner's 7200 s for the whole leg, leaving time to provision and fetch
 TESTS=${TAFK_GATE_TESTS:-}
 REPO=${TAFK_GATE_REPO:-$(cd "$HERE/.." && pwd)}
+SUITE_LOCKS=${TAFK_GATE_SUITE_LOCKS:-2}
+SUITE_WAIT=${TAFK_GATE_SUITE_LOCK_WAIT:-7200}
+SLOTCMD="$HERE/../bin/fleet-test-slot"
+SUITE_LOCK=   # the Linux suite lock this leg holds, once it has one
+SUITE_HOLDER=
 
 SHA=${1:-}
 LOGDIR=${2:-}
@@ -75,6 +88,7 @@ end() {  # the contract's last line, on every path
   rc=$?
   trap '' TERM INT HUP
   [ -n "$RUN" ] && stop_run
+  [ -n "$SUITE_LOCK" ] && python3 "$SLOTCMD" unlock "$SUITE_LOCK" --holder "$SUITE_HOLDER" > /dev/null 2>&1
   if [ -n "$TMP" ] && [ -d "$TMP" ]; then rm -rf "${TMP:?}"; fi
   [ "$VERDICT" = PASS ] && [ "$rc" -eq 0 ] || { VERDICT=FAIL; rc=1; }
   line="GATE-LEG linux $VERDICT ${SHA:-none} $(( $(date +%s) - T0 ))s"
@@ -111,6 +125,47 @@ stop_run() {
   RUN=
   return 1
 }
+# suite_lock: take one of the box's Linux suite locks (issue #942), waiting up to SUITE_WAIT seconds. One poll is one
+# python run under fleet-test-slot's mutex: the first free or stale lock is taken (LOCK NAME, plus STALE <holder> when
+# it took a gone leg's), else BUSY with every holder.
+SUITE_PY='
+import importlib.machinery, importlib.util, sys
+slot, holder, pid, ttl, note, names = sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4]), sys.argv[5], sys.argv[6:]
+loader = importlib.machinery.SourceFileLoader("fleet_test_slot", slot)
+lib = importlib.util.module_from_spec(importlib.util.spec_from_loader("fleet_test_slot", loader))
+loader.exec_module(lib)
+d, busy = lib.state_dir(), []
+for name in names:
+    before = lib.read(lib.lock_path(d, name))
+    ok, rec = lib.try_lock(d, name, holder, pid, ttl, note)
+    if ok:
+        print("LOCK " + name + (" STALE " + lib.describe(before) if before and before.get("pid") != pid else ""))
+        sys.exit(0)
+    busy.append(name + " held by " + lib.describe(rec))
+print("BUSY " + "; ".join(busy))
+'
+suite_lock() {
+  local names=() i out said="" until=$((SECONDS + SUITE_WAIT)) ttl=$((SUITE_WAIT + TIMEOUT + 1800))
+  case $SUITE_LOCKS in ''|*[!0-9]*|0) fail "TAFK_GATE_SUITE_LOCKS must be a whole number of at least 1, got '$SUITE_LOCKS'" ;; esac
+  for ((i = 1; i <= SUITE_LOCKS; i++)); do names+=("linux-suite:$i"); done
+  SUITE_HOLDER="${FLEET_NAME:-leg} linux leg $(printf '%s' "$SHA" | cut -c1-12) pid $$"
+  while :; do
+    out=$(python3 -c "$SUITE_PY" "$SLOTCMD" "$SUITE_HOLDER" "$$" "$ttl" "release_gate_linux_leg.sh full suite" "${names[@]}" 2>>"$LOG")
+    case $out in
+      LOCK\ *)
+        out=${out#LOCK }; SUITE_LOCK=${out%% *}
+        case $out in *" STALE "*) say "took Linux suite lock $SUITE_LOCK from a stale holder=${out#* STALE holder=}" ;;
+          *) say "took Linux suite lock $SUITE_LOCK" ;; esac
+        return 0 ;;
+      BUSY\ *) ;;
+      *) fail "cannot read the Linux suite locks (got '$out')" ;;
+    esac
+    [ "$SECONDS" -lt "$until" ] || fail "no Linux suite lock after ${SUITE_WAIT}s: ${out#BUSY }"
+    [ -n "$said" ] || say "waiting for a Linux suite lock (at most $SUITE_LOCKS full suites at once on this box, up to ${SUITE_WAIT}s): ${out#BUSY }"
+    said=1
+    sleep 2 & wait "$!"
+  done
+}
 sha256() { if command -v shasum >/dev/null; then shasum -a 256 "$1"; else sha256sum "$1"; fi | cut -d' ' -f1; }
 
 [ "$#" -eq 2 ] || { echo "usage: $0 SHA LOGDIR" >&2; exit 1; }
@@ -129,6 +184,7 @@ git -C "$REPO" cat-file -e "$SHA^{commit}" 2>/dev/null || fail "$SHA is not a co
 
 command -v orb >/dev/null || fail "orb not found: install OrbStack (this leg never uses Docker)"
 command -v orbctl >/dev/null || fail "orbctl not found: install OrbStack (this leg never uses Docker)"
+if [ -z "$TESTS" ]; then suite_lock; fi  # issue #942: at most SUITE_LOCKS full suites at once on this box
 
 # 1. the machine
 list=$(orbctl list -f json 2>>"$LOG") || fail "orbctl list failed (is OrbStack running?)"

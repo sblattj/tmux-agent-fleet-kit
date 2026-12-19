@@ -22,7 +22,8 @@ take    claims a free slot 1..N and prints `SLOT K/N holder=H jobs=J`. J is this
         when every free slot is an earlier waiter's.
 done    frees the holder's slot (or slot K). Exit 1 when it held none.
 lock    takes the exclusive lock NAME (one holder at a time): `orbstack:MACHINE` for one OrbStack machine,
-        `browser` for a test that drives a real browser, `port:NNNN` for a fixed port. Prints `LOCK NAME holder=H`,
+        `browser` for a test that drives a real browser, `port:NNNN` for a fixed port, `linux-suite:K` for one of the
+        box's full Linux suites (test/release_gate_linux_leg.sh takes one, issue #942). Prints `LOCK NAME holder=H`,
         or waits like take and ends with `BUSY: lock NAME held by ...`, exit 3.
 unlock  frees the lock. Exit 1 when the holder did not hold it.
 status  prints every slot, the queue of waiters in order, and every lock, with holder, pid, age and whether it is stale;
