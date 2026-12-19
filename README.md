@@ -1563,6 +1563,7 @@ One loopback page for every desk, on one port with one token (Q700). Each desk p
 ```bash
 fleet ui serve --open     # http://127.0.0.1:7343/?t=<token>: tabs /decide/ /learn/ /watch/ /route/ (/ goes to /decide/)
 fleet ui url [--tab T]    # the hub URL (token included) while it answers, else exit 3
+fleet ui serve --port 0 --url-file PATH   # a second hub beside it, its URL in a new file of your own: nothing that finds the first one changes
 ```
 
 To try the Fleet UI layout A (three columns) in a terminal, `fleet ui tmux` opens it as a tmux layout on its own server, `tmux -L fleet-ui-try`, never the fleet's (#959). Left: the calls waiting with their recs (`fleet decisions lr`) over the lanes by state (`fleet lane-view`). Centre: the DECIDE chat (`fleet decisions chat --follow`), read only; answers stay typed in the DECIDE pane. Right: tokens for 1h, 24h, 3d and 7d (`fleet burn`), drafts by topic with a rec each (`fleet outbox ll`), recent decisions (`fleet decisions recent`) and relay messages in and out (`fleet relay messages`). Each pane refreshes on its own and its border shows its command. `fleet ui tmux --dry-run` prints the tmux commands; `fleet ui tmux --stop` ends only that server.

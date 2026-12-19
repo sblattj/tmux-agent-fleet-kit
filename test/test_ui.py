@@ -275,6 +275,28 @@ class TestHub(Base):
         # a second hub was not started: still one listener
         self.assertEqual(self.h.p.poll(), None)
 
+    def test_a_second_hub_with_its_own_url_file_leaves_the_first_alone(self):
+        mine, theirs = os.path.join(self.state, "ui.url"), os.path.join(self.tmp, "second.url")
+        second = Hub(self, "ui", "serve", "--port", "0", "--url-file", theirs)
+        try:
+            self.assertNotEqual(second.url, self.h.url)
+            self.assertEqual(open(theirs).read().strip(), second.url)
+            self.assertEqual(stat.S_IMODE(os.stat(theirs).st_mode), 0o600)
+            self.assertEqual(open(mine).read().strip(), self.h.url)
+        finally:
+            second.stop()
+        self.assertFalse(os.path.exists(theirs))
+        self.assertEqual(self.run_fleet("ui", "url").stdout.strip(), self.h.url)
+
+    def test_url_file_never_takes_a_file_that_exists(self):
+        path = os.path.join(self.tmp, "notes.txt")
+        with open(path, "w") as f:
+            f.write("keep me")
+        p = self.run_fleet("ui", "serve", "--port", "0", "--url-file", path)
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("exists already", p.stderr)
+        self.assertEqual(open(path).read(), "keep me")
+
     def test_url_file_goes_away_on_exit(self):
         self.h.stop()
         self.assertFalse(os.path.exists(os.path.join(self.state, "ui.url")))
