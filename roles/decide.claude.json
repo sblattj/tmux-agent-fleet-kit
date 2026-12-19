@@ -1,8 +1,14 @@
 {
   "permissions": {
     "deny": [
-      "AskUserQuestion"
+      "AskUserQuestion",
+      "Agent",
+      "Task"
     ]
+  },
+  "env": {
+    "SLASH_COMMAND_TOOL_CHAR_BUDGET": "3000",
+    "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"
   },
   "hooks": {
     "PreToolUse": [
@@ -81,6 +87,17 @@
             "command": "[ -z \"${FLEET_MESH:-}\" ] && exit 0; exec python3 \"${FLEET_MESH%/*}/fleet_stopped.py\" hook \"${FLEET_NAME:-}\"",
             "asyncRewake": true,
             "timeout": 777600
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_MESH:-}\" ] || cat \"${FLEET_MESH%/*}/../roles/decide.precompact.txt\" 2>/dev/null; exit 0",
+            "timeout": 10
           }
         ]
       }

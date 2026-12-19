@@ -6,6 +6,13 @@
 
 - DECIDE's quiet queue answers a numbered pick (`Q12a`, `12a`, `12a 14b`) for any open call by id, not only the two cards on screen (fixes #924). After `ll` or `lc` the human picks from the whole list, and `fleet decisions queue input` refused a call that was open but off the cards with `The displayed calls do not offer b.`; the desk only sometimes fell back to `fleet decisions pick`, so in a 5-run headless A/B of the desk the pick was lost in 2 of 5 runs. `answer` in `lib/fleet_decide_queue.py` now sends an off-screen id through the same path as `fleet decisions pick ID LETTER`, and the cards on screen keep their receipt binding. A view that changed since the human saw it (a redraw, a quiz) still refuses the whole line and redraws, as before; with no receipt, an off-screen id needs none, like `fleet decisions pick`. Every id on the line is checked before anything is recorded, and a bad one is refused by id: `no such call: Q99`, `Q43 is already answered: a: ...`, `Q43 has no option 'z'`, or a revised or irreversible call that `requires the displayed ... pickVersion`. New tests in `test/test_decide_queue.py`, red on v1.0.35 (7 of 7).
 
+### Changed
+
+- DECIDE loads a shorter skills listing: `roles/decide.claude.json` sets `SLASH_COMMAND_TOOL_CHAR_BUDGET=3000` in its env, which the launcher merges into the desk's settings file (refs #930). In a headless A/B on a throwaway desk the first request after a compaction fell from a median of 56,216 tokens to 48,643; the desk skill still loaded in every run.
+- DECIDE's compaction keeps what the desk needs: a `PreCompact` hook prints `roles/decide.precompact.txt`, which tells the summary to keep open call ids with askers, joins, answers and relay delivery, pending outbox and relay items and the queue receipt, and to drop tables, tool output and skill text (refs #931). In the same A/B a joined call stayed joined after compaction in 4 of 5 runs (0 of 5 before), and compaction took 15 s instead of 27 s.
+- DECIDE runs without the Agent tool: `roles/decide.claude.json` denies `Agent` (and `Task`, its `claude -p` name), and step 2 of the refuting-claims-before-opening-a-call skill now says what to do without one: check each claim yourself, read-only (refs #934). In the A/B the desk never started a helper agent, and the denied tool saved a median of about 3.1k tokens per request.
+- DECIDE runs with the advisor tool off: `roles/decide.claude.json` adds `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1` to its env; the output style is left alone (refs #937). In the A/B each request was about 1.2k to 1.4k tokens smaller and every desk rubric item held; the headless runs never called the advisor, so what it adds on a live desk is not measured.
+
 ## v1.0.36 (2026-12-19)
 
 ### Added

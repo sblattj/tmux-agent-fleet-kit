@@ -14,7 +14,7 @@ Only when the call asserts facts: the claims lint flags an option (it says "no X
 
 ## Do this
 1. Write the call's `claims`: `[{id: "c1", text, source, options: [letters], refs}]`.
-2. Spawn **one read-only subagent** (Claude Code: an `Explore` or `lean` agent told not to edit; other CLIs: do it yourself, read-only). Give it the claim list and this brief:
+2. No Agent tool (DECIDE runs without one): do step 2 yourself, read-only, one command or quote per claim, and report each result in the same shape. Otherwise spawn **one read-only subagent** (Claude Code: an `Explore` or `lean` agent told not to edit; other CLIs: do it yourself, read-only). Give it the claim list and this brief:
    > Try to refute each claim. For each, run one command or find one quote that would show it false. Report per claim: `claim` (its id), `how` (the exact command or quote, with file:line or URL), `result`: `refuted` if the evidence contradicts it, `held` if the evidence supports it, `unchecked` if you could not check it. Do not edit anything.
 3. Any `refuted`: fix the call (correct or drop the claim, reword the options) and run the check again on what changed. Do not open it as is; `decision_open` refuses it with `refused: N claim(s) refuted ...` and nothing reaches the desk.
 4. Open with the results: `decision_open {question, options, claims, verified: [{claim: "c1", how, result}]}`. Anything left `unchecked` shows on the human's card as `unchecked: <text>`, so they know which premises nobody confirmed.
