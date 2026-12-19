@@ -393,8 +393,10 @@ tmux -L beside-$$ kill-server >/dev/null 2>&1
 
 FLEET=$FLEET1
 # ---- installers write fleet-<role> for the new roles and no profile for the retired ones (throwaway HOME, no network)
-IH=$T/insthome; mkdir -p "$IH/.local/share/opencode-goal-pro-max-complete-plugin"
-printf '{"name":"fixture"}\n' > "$IH/.local/share/opencode-goal-pro-max-complete-plugin/package.json"
+IH=$T/insthome
+for pl in opencode-goal-pro-max-complete-plugin opencode-compact-at-token-limit; do  # #964: both plugins, or it clones
+  mkdir -p "$IH/.local/share/$pl" && printf '{"name":"fixture"}\n' > "$IH/.local/share/$pl/package.json"
+done
 mkdir -p "$T/inststubs"  # test/stubs/codex is a lane stub that never exits; the installer only needs `codex mcp list|add`
 printf '#!/bin/sh\nexit 0\n' > "$T/inststubs/codex"; chmod +x "$T/inststubs/codex"
 for s in codex kiro opencode; do

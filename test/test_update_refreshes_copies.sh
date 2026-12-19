@@ -47,6 +47,10 @@ new_home() {
   H=$tmp/$1/home K=$tmp/$1/kit
   mkdir -p "$H"
   git clone -q "$src" "$K" && git -C "$K" checkout -q -B main "v$A"
+  local pl  # #964: install/opencode.sh reuses a plugin dir holding a package.json; without one it cloned from GitHub
+  for pl in opencode-goal-pro-max-complete-plugin opencode-compact-at-token-limit; do
+    mkdir -p "$H/.local/share/$pl" && printf '{"name":"fixture"}\n' > "$H/.local/share/$pl/package.json"
+  done
 }
 inst() { HOME=$H FLEET_PREFIX=$H/.local bash "$K/install/$1.sh" --no-desks "${@:2}" > "$tmp/install.log" 2>&1 \
   || { fail "install $1 ($(tail -1 "$tmp/install.log"))"; }; }
