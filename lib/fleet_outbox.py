@@ -138,7 +138,11 @@ Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.con
                "reconcile": [argv]},
    "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"], "unconfirmed_exit": [3],
             "apps": ["teams"], "not_delivered_exit": []},
-   "switches": {"teams": false, "messages": false}, "copy": {"command": [argv, "{body_file}"]}}
+   "switches": {"teams": false, "messages": false, "jira": false, "outlook": false}, "copy": {"command": [argv, "{body_file}"]},
+   "outlook": {"host": "https://outlook.office.com"}}
+  An email (issue #944): "outlook" in send.builtin plus switches.outlook; add with --app outlook --thread ADDRESS[,ADDRESS]
+  --topic SUBJECT, stage it (the kit's own Outlook tab, read back), then send N. docs/design/outbox-desk.md, "Email in
+  Outlook on the web".
   A send needs the app's switch, send.enabled and the app in send.apps (the apps the send command can reach).
   not_delivered_exit: exit codes that mean "nothing was sent" when the last output line is JSON with ok false and sent
   false. With no list, that line must also say result "not_sent" and exit with its own code (whosaid does). Such a
@@ -1339,6 +1343,8 @@ def cmd_stage(a):
         m = get(load_ledger(), a.id)
     check(m, "stage")  # before the adapter runs, not only before the write
     _already_staged(a)(m)
+    if m.get("app") == "outlook":
+        return stage_outlook(a, cfg, m)
     argv, derived = _stage_argv(cfg, m)
     name = "stage"
     from_file = bool(argv) and any("{stage_file}" in word for word in argv)
@@ -1397,6 +1403,35 @@ def cmd_stage(a):
                        stagedAt=iso(), stagedTab=tab, stagedSurface="tab" if tab else None, stagedWhy=fell,
                        unset=("stagedBy",) + (() if tab else ("stagedTab", "stagedSurface"))
                        + (() if fell else ("stagedWhy",)))
+
+
+def stage_outlook(a, cfg, m):
+    """Issue #944: an email draft is staged by the kit itself, in its own Outlook tab (lib/fleet_outlook_web.py), and only
+    with the outlook switch on, so with it off nothing touches the browser. The box is read back before the ledger says
+    staged. --replace closes the earlier agent tab and stages in a new one."""
+    if not cfg["switches"].get("outlook") or "outlook" not in cfg["sendBuiltin"]:
+        raise Fail("%s: the outlook switch is off (switches.outlook and send.builtin in %s), so nothing was opened or "
+                   "staged; copy it instead (fleet outbox copy %s)" % (a.id, cfg["path"], a.id))
+    if a.tab or getattr(a, "in_app", False):
+        raise Fail("%s: an Outlook draft is staged in the kit's own new tab; --tab and --in-app are for Teams" % a.id)
+    why = living.outlook.refusal(cfg["outlook"], m)
+    if why:
+        raise Fail("%s was not staged: %s" % (a.id, why))
+    if not living.local(m):
+        raise Fail("%s was not staged: only a draft added with fleet outbox add can be staged in Outlook" % a.id)
+    try:
+        text = Path(body_path(a.id)).read_bytes().decode("utf-8")
+    except (OSError, UnicodeError):
+        raise Fail("%s: cannot read its body to stage it" % a.id)
+    if hashlib.sha256(text.encode("utf-8")).hexdigest() != m.get("sha"):
+        raise Fail("%s: its body differs from its ledger hash; refresh and verify it" % a.id)
+    earlier = m.get("stagedTab") if m.get("stagedSurface") == "tab" else None  # never leave an old box with real addresses
+    try:
+        tab = living.outlook.stage(cfg["outlook"], m, text, earlier)
+    except living.outlook.Refused as e:
+        raise Fail("%s was not staged: %s" % (a.id, e))
+    return _transition(a, "stage", "staged", seen=_already_staged(a, ran=True), stagedSha=m.get("sha"),
+                       stagedAt=iso(), stagedTab=tab, stagedSurface="tab", unset=("stagedBy", "stagedWhy"))
 
 
 def cmd_mark_staged(a):
@@ -1865,7 +1900,7 @@ def read_attachment(path):
         return f.read()
 
 
-def content(app, chat, thread, digest, files, mentions=None):
+def content(app, chat, thread, digest, files, mentions=None, subject=None):
     """What the human approves, apart from the draft's id and version. The fingerprint is made of it, and `add`
     compares it to see whether anything changed (living.facts). A new field in here counts in both.
     Issue #731: who gets @mentioned is part of what send N approves, so a draft's mentions are in here, in order, and
@@ -1876,6 +1911,8 @@ def content(app, chat, thread, digest, files, mentions=None):
                            for name, data in files]}
     if mentions:
         out["mentions"] = list(mentions)
+    if app == "outlook":  # issue #944: an email's subject is part of what send N approves; only there, so others keep theirs
+        out["subject"] = subject
     return out
 
 
@@ -1905,6 +1942,9 @@ def send_payload(m, cfg, verb):
                     and any("{stage_file}" in word for word in adapter.get("stage") or [])
                     and (m["state"] != "staged" or m.get("stagedSha") != m.get("sha"))):
                 raise Fail("send: stage the draft (fleet outbox stage %s) before sending it" % m["id"])
+            if (verb == "send" and app == "outlook"
+                    and (m["state"] != "staged" or m.get("stagedSha") != m.get("sha") or not m.get("stagedTab"))):
+                raise Fail("send: stage the draft (fleet outbox stage %s) before sending it" % m["id"])  # issue #944
             body = Path(body_path(m["id"])).read_bytes()
             text = body.decode("utf-8")
             paths = m.get("attachments", [])
@@ -1919,7 +1959,7 @@ def send_payload(m, cfg, verb):
         raise Fail("draft body differs from its ledger hash; refresh and verify it")
     binding = {
         "id": m["id"], "revision": m.get("sendRevision"), "hash": extra.get("adapterHash", digest),
-        **content(app, chat, thread, digest, files, m.get("mentions") if not extra else None), **extra,
+        **content(app, chat, thread, digest, files, m.get("mentions") if not extra else None, m.get("topic")), **extra,
         **(living.bound_chat(cfg, app, m) if verb != "copy" and not spent_view else {}),
     }
     encoded = json.dumps([binding, living.for_app(cfg, app)["send"], adapter["show"]], sort_keys=True, separators=(",", ":")).encode()
@@ -2132,7 +2172,7 @@ def mask_preview(value):
 # Recheck the ledger version after slow reads. Preview metadata and the latest
 # approval history are read only after reacquiring the lock.
 PAYLOAD_FIELDS = ("state", "source", "whosaidCollision", "orphan", "app", "chat", "threadId",
-                  "sha", "attachments", "mentions", "sendRevision")
+                  "sha", "attachments", "mentions", "sendRevision", "topic")
 
 
 @contextmanager
@@ -2343,6 +2383,8 @@ def preview_card(mid, cfg, card):
         result["chatId"] = binding["chatId"]
     if "mentions" in binding:
         result["mentions"] = binding["mentions"]
+    if "subject" in binding:
+        result["subject"] = binding["subject"]
     result["delivery"] = {"way": way, "reason": reason}
     if way == "send":
         result["chatRead"] = {**(chat or {"why": "the draft changed while its chat was read"}), "base": shown.get("replies")}
@@ -3185,7 +3227,9 @@ def cmd_send(a):
     timeout = adapter_timeout()
     staged_now, tab = stage_for_send(a, cfg)
     command = living.snapshot_command(settings["command"]) if staged_now else settings["command"]
-    if not staged_now:  # issue #711: a draft staged earlier is sent from the tab it was staged in, an agent's
+    with Locked():
+        outlook_draft = get(load_ledger(), a.id).get("app") == "outlook"
+    if not staged_now and not outlook_draft:  # issue #711: a draft staged earlier is sent from the tab it was staged in, an agent's
         with Locked():
             row = get(load_ledger(), a.id)
         recorded = row.get("stagedTab")

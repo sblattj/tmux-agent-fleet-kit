@@ -133,6 +133,8 @@ def card(result, m, how, why, unclear=None):
     field("App", result["app"])
     field("To", result["destination"])
     field("Thread", result["threadId"] or "none")
+    if "subject" in result:  # issue #944: an email's subject, part of what send N approves
+        field("Subject", result["subject"] or "none")
     chat_kind = later_piece("chat_kind")
     kind = chat_kind and chat_kind(result.get("chatId"))
     if kind:

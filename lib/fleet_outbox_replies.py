@@ -152,6 +152,8 @@ def source(cfg, app):
     if app in cfg["sendBuiltin"]:
         if app == "messages":
             return "messages", ""
+        if app == "outlook":  # issue #944: the kit never reads the mailbox
+            return None, "the kit doesn't read the mailbox, so a reply since the card can't be seen"
         if app == "jira":
             sender = jira.sender_of(cfg["jira"])
             return ("jira", "") if sender == "rest" else (

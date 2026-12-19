@@ -227,6 +227,7 @@ approve, refuses every send (issue #593).
 | `app`, `destination`, `threadId` | where it goes: the app, the chat's name and the exact thread id |
 | `attachments` | `[{name, hash, path}]`: the original file name, the SHA-256 of its bytes and the snapshot copy |
 | `adapterHash`, `mentions` | whosaid drafts only |
+| `chatId`, `tab`, `subject` | the chat or mailbox the card was bound to; for `outlook` the kit's own staged tab id and the approved subject (the draft's topic), which the sender must find in that tab's compose box |
 | `number`, `version`, `fingerprint` | the card the human saw: `send N` names `number` |
 | `words`, `by`, `decision_id`, `at`, `turn` | the human's typed words (`send N`), `human`, the DECIDE call, when, and the typed turn when `send.require_typed_turn` is on |
 | `used`, `maskedCount` | always `false` in the receipt; how many values the card masked |
@@ -611,6 +612,35 @@ out as one comment on issue ABC-12, on the human's own `send N` for its card, li
   verdicts. The MCP path needs a Claude OUTBOX with the Atlassian MCP; a Codex OUTBOX loads no MCP but fleet, so use the
   command form there. The live MCP round trip is not covered by the kit's tests, which stand in for the desk.
   Add-only is enforced, not just asked: OUTBOX's role guard runs on the Atlassian comment tool and denies `addOrEditJiraIssueComment` whenever its input names a comment id, at any depth. The read-back goes to `jira-posted` through a file or stdin, never in the command text. Caveats: the live MCP round trip is unproven until the first real send (the tests stand in for the desk, and the comment id and read-back are what the desk reports); a Codex OUTBOX loads no Atlassian MCP and is not allowed the two new verbs, so it uses the command form; and only OUTBOX may run `jira-body` and `jira-posted` (the send-role check refuses every other desk; the other roles' guard files don't list them).
+
+### Email in Outlook on the web (#944)
+
+With `"outlook"` in `send.builtin`, `switches.outlook` and `send.enabled` on, a draft added with
+`--app outlook --thread pat@example.com,lee@example.com --topic "Subject"` is an email. Off by default: with the switch or
+the builtin off, `stage` opens nothing and the way out is a copy.
+
+- **The card.** It names the recipients (`Thread:`), the subject (`Subject:`) and `Goes to: an email to N people`. The
+  subject, the recipients, the configured host and the staged tab are all part of what `send N` approves, so changing any
+  of them needs a new card. Other apps' fingerprints don't carry a subject, so their approvals are unchanged.
+- **Stage, in the kit's own tab.** `fleet outbox stage ID` opens a new compose box in the human's everyday CDP browser
+  through cdp-toolkit (`new_page`, not focused, labelled `outbox-ID`), and refuses a tab without cdp-toolkit's origin
+  record. It waits for the box, types the body into it, then reads the box back: the recipients (the addresses in the To
+  well; display names never count), the subject and the body must all match the draft, or the stage is refused and the
+  ledger stays verified. A new box that isn't empty (a signature) is refused before anything is typed. `--replace` closes
+  the earlier agent tab and stages in a new one, so a box someone may be typing in is never cleared.
+- **Send.** On the human's own `send N`, OUTBOX runs `lib/fleet_outlook_web.py` with the spent approval's snapshot. It
+  checks the receipt like the Messages sender, checks the staged tab is still an agent's on the configured host, reads the
+  box back and compares it again, then presses Send once and waits for the compose box to close. Anything wrong before the
+  press is "not sent" with a fixed reason and the approval keeps its retry. A box that stays open, or an error after the
+  press, is delivery-unclear and DECIDE asks.
+- **What the kit can see.** It never reads the mailbox. A closed compose box is recorded as sent and flagged
+  `sent-unverified`, and the card says the reply check is unchecked. No attachments.
+- **Privacy.** Every browser call goes through `fleet_browse.private_cdp_json` (MCP over stdio): no address, subject or
+  text is in any argv, and the sender's output carries only fixed reason codes.
+- **Settings.** `outlook.host` is the Outlook on the web origin (`https://outlook.office.com`, the default;
+  `outlook.office365.com`, `outlook.cloud.microsoft` or `outlook.live.com`; plain http only on loopback, for tests).
+  `outlook.compose_path` (default `/mail/deeplink/compose`) and `outlook.selectors` (`to`, `subject`, `body`, `send`,
+  each a CSS selector) override the defaults if Outlook's page changes.
 
 `stage ID` on a draft that is already staged runs nothing and exits 1 ("already staged"). `stage ID --replace` runs
 `adapter.replace` to put it back in its chat (whosaid format default: `adapter.stage` plus `--replace`; `replace` needs
