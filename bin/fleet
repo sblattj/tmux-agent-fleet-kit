@@ -106,6 +106,8 @@
 #                                                       (fleet restore [--dry-run]: a fleet back after a mass death)
 #   fleet watch run|check|status|stats|serve|webhook ...  WATCH engine: poll sources, route events to DECIDE/LEARN (bin/fleet-watch)
 #   fleet ui [open|build] [--browser]                  the fleet UI app (#124): starts the hub, opens the app or /app/
+#   fleet ui tmux [--socket S] [--no-attach] [--dry-run] | --stop   try layout A (three columns) in tmux on its own
+#                                                       server (-L fleet-ui-try), read only (lib/fleet_ui_tmux.py, #959)
 #   fleet ui serve|url [--port P] [--tab T]             one loopback page for every desk: /decide /learn /watch /route,
 #                                                       one port, one token (lib/fleet_ui.py); `fleet decisions|learn|watch
 #                                                       serve` are aliases: they print the hub URL, or start the hub
@@ -3743,7 +3745,7 @@ case $sub in
   reground) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_reground.py" "$@" ;;  # issue #818: read every source before recommending, read-only  # fleet skills local|path <name> (issue #82), read-only
   mcp) exec python3 "$ROOT/lib/fleet_mcp_direct.py" "$@" ;;  # fleet mcp ls|check|path|resolve (issue #87), read-only
   app) exec python3 "$ROOT/lib/fleet_app.py" "$@" ;;
-  ui) exec python3 "$ROOT/lib/fleet_ui.py" "$@" ;;  # fleet ui [open|build|serve|url]: the fleet UI (#124) and its hub: one port, one token
+  ui) exec env FLEET_UI_FLEET_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_ui.py" "$@" ;;  # fleet ui [open|build|serve|url]: the fleet UI (#124) and its hub: one port, one token
   send) exec python3 "$ROOT/lib/fleet_send_cli.py" "$@" ;;
   opencode-sid) [ $# -eq 1 ] || die "opencode-sid is internal to fleet tick and fleet park"; opencode_late_sid "$1" ;;  # issue #479
   approval-decline) role_guard approval-decline; [ $# -eq 1 ] || die "usage: fleet approval-decline <name>"
