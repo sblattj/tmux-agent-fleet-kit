@@ -5,9 +5,9 @@ inside WSL, installs the Fleet UI app, checks the result and leaves one report f
 
   irm https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/install/windows/bootstrap.ps1 | iex
 
-Paste that into a normal (not admin) PowerShell window. It asks nothing. Windows asks for permission once, only when
-WSL itself has to be installed, and may need one restart; the script then carries on by itself. Paste the same line
-again at any time: every step checks first and skips what is already done. With options:
+Paste that into a normal (not admin) PowerShell window. It asks nothing. Windows asks for permission twice, once for
+WSL and once for Git, each only when it has to be installed, and may need one restart; the script then carries on by
+itself. Paste the same line again at any time: every step checks first and skips what is already done. With options:
 
   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/install/windows/bootstrap.ps1))) -DryRun
   powershell -ExecutionPolicy Bypass -File bootstrap.ps1 [-DryRun] [options]
@@ -78,6 +78,7 @@ param(
 #   FLEET_WIN_BUILD         the Windows build number
 #   FLEET_WIN_ELEVATE       a command run as `<cmd> <exe> <args...>` instead of the Windows admin prompt
 #   FLEET_WIN_RUNONCE       a file the resume command is written to instead of HKCU RunOnce
+#   FLEET_WIN_RUNONCE_WAIT  seconds the resume command must stay registered before it counts (5)
 #   FLEET_WIN_USERPATH      a file holding the user's PATH instead of HKCU\Environment
 #   FLEET_WIN_RESTART_PENDING a file whose presence means "Windows has a restart pending" instead of the CBS key
 #   FLEET_WIN_HOME          instead of %USERPROFILE%; FLEET_WIN_LOCALAPPDATA instead of %LOCALAPPDATA%
@@ -320,10 +321,46 @@ function Test-RestartPending {
 }
 
 function Request-Restart([hashtable]$bound) {
-  Register-Resume $bound
+  $kept = $false
+  try { $kept = Register-Resume $bound }
+  catch { $script:Log.Add("    the resume after the restart could not be arranged: $($_.Exception.Message)") }
   Say ""
-  Say "==> restart Windows now (Start menu, Power, Restart). After you sign in again this setup opens and carries on by itself."
+  if ($kept) {
+    Say "==> restart Windows now (Start menu, Power, Restart). After you sign in again this setup opens and carries on by itself."
+    Say "    If it has not opened after a minute, open PowerShell and paste the same line again: it picks up where it stopped."
+  } else {
+    Say "==> restart Windows now (Start menu, Power, Restart). This setup could not arrange to open by itself afterwards, so"
+    Say "    after you sign in again, open PowerShell and paste the same line again: it picks up where it stopped."
+  }
   return 3
+}
+
+function Set-ResumeCommand([string]$cmd) {
+  # Registers the command for the next sign-in and reads it back for a few seconds: seen on a real Windows, the entry
+  # was written and gone moments later. Written again when that happens; $true only when it stayed.
+  $file = Get-Seam 'FLEET_WIN_RUNONCE' ''
+  $wait = [double]::Parse((Get-Seam 'FLEET_WIN_RUNONCE_WAIT' '5'), [Globalization.CultureInfo]::InvariantCulture)
+  $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
+  foreach ($try in 1..3) {
+    $there = $false
+    try {
+      if ($file) { Set-Content -Path $file -Value $cmd }
+      else {
+        # only when it is missing: New-Item -Force on a key that exists empties it, and other programs' entries live there
+        if (-not (Test-Path $key)) { New-Item -Force -Path $key | Out-Null }
+        Set-ItemProperty -Path $key -Name 'FleetBootstrap' -Value $cmd
+      }
+      $until = [DateTime]::UtcNow.AddSeconds($wait)
+      do {
+        Start-Sleep -Milliseconds 200
+        if ($file) { $now = (@(Get-Content -Path $file) -join "`n") } else { $now = [string](Get-ItemProperty -Path $key -Name 'FleetBootstrap').FleetBootstrap }
+        $there = ($now -eq $cmd)
+      } while ($there -and [DateTime]::UtcNow -lt $until)
+    } catch { $there = $false }  # the value is gone, or could not be written
+    if ($there) { return $true }
+    $script:Log.Add("    the entry that reopens this setup was gone after a moment (try $try)")
+  }
+  return $false
 }
 
 function Register-Resume([hashtable]$bound) {
@@ -355,12 +392,7 @@ function Register-Resume([hashtable]$bound) {
   $resume = Join-Path $script:StateDir 'resume.ps1'
   [IO.File]::WriteAllText($resume, "# written by bootstrap.ps1: reruns it after the restart with the same options`r`n$pin$line`r`nexit `$LASTEXITCODE`r`n", (New-Object Text.ASCIIEncoding))
   $cmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -NoExit -File "' + $resume + '"'
-  $file = Get-Seam 'FLEET_WIN_RUNONCE' ''
-  if ($file) { Set-Content -Path $file -Value $cmd; return }
-  $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
-  # only when it is missing: New-Item -Force on a key that exists empties it, and other programs' entries live there
-  if (-not (Test-Path $key)) { New-Item -Force -Path $key | Out-Null }
-  Set-ItemProperty -Path $key -Name 'FleetBootstrap' -Value $cmd
+  return (Set-ResumeCommand $cmd)
 }
 
 function Invoke-Elevated([string]$exe, [string[]]$exeArgs) {
@@ -744,18 +776,14 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
     $gitCmd = Get-Seam 'FLEET_WIN_GIT_CMD' 'git'
     $claudeCmd = Get-Seam 'FLEET_WIN_CLAUDE_CMD' 'claude'
     $git = Find-Git $gitCmd
-    $gitDir = Join-Path (Join-Path $script:LocalDir 'Programs') 'Git'
     if ($git) { Ok "git: $git" }
-    elseif ($script:Dry) { Plan "run: winget install --id Git.Git -e --source winget --scope user --location $gitDir (Claude Code on Windows uses Git Bash)" }
+    elseif ($script:Dry) { Plan "run: winget install --id Git.Git -e --source winget --scope user (Claude Code on Windows uses Git Bash)" }
     else {
       $wg = Get-Seam 'FLEET_WIN_WINGET' 'winget'
-      Say "    running: $wg install --id Git.Git -e --source winget --scope user --location $gitDir"
-      # Git's installer asks for admin rights whenever the person could give them, --scope user or not. RunAsInvoker
-      # makes Windows start it without: no second permission prompt, and Git lands in this user's own folder.
-      $layer = $env:__COMPAT_LAYER
-      $env:__COMPAT_LAYER = 'RunAsInvoker'
-      try { $wrc = Invoke-Console $wg @('install', '--id', 'Git.Git', '-e', '--source', 'winget', '--scope', 'user', '--location', $gitDir, '--accept-package-agreements', '--accept-source-agreements') }
-      finally { $env:__COMPAT_LAYER = $layer }
+      # Git's installer restarts itself with admin rights whenever the person could give them, --scope user or not
+      Say "    Windows now asks for permission to install Git: choose Yes"
+      Say "    running: $wg install --id Git.Git -e --source winget --scope user"
+      $wrc = Invoke-Console $wg @('install', '--id', 'Git.Git', '-e', '--source', 'winget', '--scope', 'user', '--accept-package-agreements', '--accept-source-agreements')
       if ($wrc -ne 0) { Warn "winget could not install Git for Windows; Claude Code works without it. To add it later, get it from https://git-scm.com/download/win" } else { Ok "Git for Windows installed" }
     }
     $claudeBin = Join-Path (Join-Path $script:HomeDir '.local') 'bin'  # where Anthropic's installer puts claude.exe
@@ -849,8 +877,8 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
 function Show-Intro {
   Say ""
   Say "This sets up the fleet on this PC: Linux inside Windows (WSL), the fleet itself, Claude Code and the Fleet UI app."
-  if ($Ask) { Say "  - It asks a few questions (-Ask). Windows itself asks for permission once, to install WSL: choose Yes." }
-  else { Say "  - It asks you nothing. Windows itself asks for permission once, to install WSL: choose Yes." }
+  if ($Ask) { Say "  - It asks a few questions (-Ask). Windows itself asks for permission twice, once for WSL and once for Git: choose Yes both times." }
+  else { Say "  - It asks you nothing. Windows itself asks for permission twice, once for WSL and once for Git: choose Yes both times." }
   Say "  - It can take half an hour. Leave this window open and the PC awake."
   Say "  - Windows may need one restart. This tells you when; after you sign in again it carries on by itself."
   Say "  - If anything stops it, paste the same line again: what is already done is kept."
