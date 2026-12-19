@@ -138,6 +138,8 @@ export interface Call {
   subject?: string | null;
   /** #552: the PR action policy row that prefilled the rec; null when no row fit or the call has no PR facts */
   policy?: CallPolicy | null;
+  /** #985: what the human may do with the call now ("snooze" shows the button); an older hub does not send it */
+  allow?: string[];
 }
 
 /** #552: a pr-policy.json row matched at open. It only moved the rec; nothing posts until the human picks. */
@@ -157,6 +159,56 @@ export interface CallsState {
   rev: string;
   decide: string | null;
   calls: Call[];
+  /** #985: how many calls are snoozed. This and the next two are missing on an older hub, and then their buttons hide. */
+  snoozed?: number;
+  /** false when decisions-ui.json turns desktop notifications off */
+  notify?: boolean;
+  /** answered calls whose relay failed or is still queued, newest first */
+  retries?: RetryRow[];
+}
+
+/** The desk-wide part of CallsState, for the row of buttons above the cards. */
+export type CallTools = Pick<CallsState, "snoozed" | "notify" | "retries">;
+
+export interface RetryRow {
+  id: string;
+  question: string;
+  verbatim: string;
+  relayedTo: string[];
+  badge: "failed" | "queued";
+}
+
+/** POST /decide/api/snooze (the older page's route) */
+export interface SnoozeResult {
+  ok: boolean;
+  id: string;
+  snoozedUntil: string;
+}
+
+/** POST /decide/api/retry */
+export interface RetryResult {
+  ok: boolean;
+  id: string;
+  delivery: Record<string, string>;
+  status: string;
+}
+
+/** An answer Refresh all found elsewhere: keep the call open (A) or use it (B, then confirm). */
+export interface RefreshRow {
+  id: string;
+  from: string;
+  question: string;
+  b: { kind: string; quote: string; text: string; at?: string | null; source: string };
+  choice: "A" | "B" | null;
+  state: string;
+}
+
+/** GET and POST /decide/api/refresh. Before the first refresh the hub sends only empty rows. */
+export interface RefreshState {
+  at?: string;
+  rows: RefreshRow[];
+  ungrounded?: number;
+  errors?: string[];
 }
 
 export interface Banner {

@@ -88,7 +88,7 @@ export function Composer(p: { lane: string; api: Api; disabled?: boolean }): JSX
 // ui/src/compose/TellRoute.tsx
 export function TellRoute(p: { lane: string | null; api: Api }): JSX.Element
 // ui/src/calls/CallCards.tsx
-export function CallCards(p: { calls: Call[]; api: Api }): JSX.Element
+export function CallCards(p: { calls: Call[]; api: Api; tools?: CallTools }): JSX.Element
 // ui/src/shell/AuthBanner.tsx
 export function AuthBanner(p: { auth: AuthState | null }): JSX.Element | null
 // ui/src/shell/TabBar.tsx

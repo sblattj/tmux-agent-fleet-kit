@@ -1,15 +1,29 @@
 // Open DECIDE calls as cards: one button per option, (rec) marked, and a free-form box. POST /calls/<id>/answer.
-// The UI never writes the decisions log: the hub types the answer into DECIDE's pane (Q339). Owner: fe-compose.
+// The UI never writes the decisions log: the hub types the answer into DECIDE's pane (Q339). Snooze, and the row of
+// buttons above the cards (CallTools), use the older decisions page's routes (#985). Owner: fe-compose.
 import { useState, type JSX } from "react";
 import type { Api } from "../api/client";
-import type { AnswerBody, Call } from "../api/types";
+import type { AnswerBody, Call, CallTools } from "../api/types";
 import { errorNote } from "../compose/errorNote";
+import { CallToolbar } from "./CallToolbar";
 import "./calls.css";
 
 function Card(p: { call: Call; api: Api }): JSX.Element {
   const [text, setText] = useState("");
   const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
   const [pending, setPending] = useState(false);
+  const snooze = async () => {
+    if (pending) return;
+    setPending(true);
+    try {
+      const r = await p.api.snooze(p.call.id, "1d");
+      setNote({ text: `snoozed until ${new Date(r.snoozedUntil).toLocaleString()}`, error: false });
+      // stays locked: the next poll takes the card off the list
+    } catch (e) {
+      setNote({ text: errorNote(e), error: true });
+      setPending(false);
+    }
+  };
   const answer = async (body: AnswerBody) => {
     if (pending) return;
     setPending(true);
@@ -24,7 +38,7 @@ function Card(p: { call: Call; api: Api }): JSX.Element {
     }
   };
   return (
-    <article className="call-card" aria-label={`call ${p.call.id}`}>
+    <article className="call-card" data-call={p.call.id} aria-label={`call ${p.call.id}`}>
       <header>
         <strong>{p.call.id}</strong> <span className="muted">from {p.call.from}</span>
         {p.call.sourceTag && <span className="call-source"> [{p.call.sourceTag}]</span>}
@@ -79,6 +93,18 @@ function Card(p: { call: Call; api: Api }): JSX.Element {
         <button type="submit" disabled={pending || !text.trim()}>
           Answer
         </button>
+        {p.call.allow?.includes("snooze") && (
+          <button
+            type="button"
+            className="call-quiet"
+            disabled={pending}
+            aria-label={`Snooze ${p.call.id} for 1 day`}
+            title="hide this call for a day (DECIDE: snooze N 3h, mon 9am)"
+            onClick={() => void snooze()}
+          >
+            Snooze 1d
+          </button>
+        )}
       </form>
       {note && (
         <div className={note.error ? "call-note call-note-error" : "call-note muted"} role="status">
@@ -89,9 +115,10 @@ function Card(p: { call: Call; api: Api }): JSX.Element {
   );
 }
 
-export function CallCards(p: { calls: Call[]; api: Api }): JSX.Element {
+export function CallCards(p: { calls: Call[]; api: Api; tools?: CallTools }): JSX.Element {
   return (
     <div className="call-cards">
+      {p.tools && <CallToolbar tools={p.tools} api={p.api} />}
       {p.calls.length === 0 && <div className="muted">No open calls.</div>}
       {p.calls.map((c) => (
         <Card key={c.id} call={c} api={p.api} />

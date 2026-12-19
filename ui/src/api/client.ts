@@ -11,7 +11,10 @@ import {
   type InputResult,
   type Key,
   type LanesState,
+  type RefreshState,
+  type RetryResult,
   type Screen,
+  type SnoozeResult,
   type TranscriptPage,
 } from "./types";
 
@@ -24,6 +27,13 @@ export interface Api {
   keys(lane: string, keys: Key[]): Promise<InputResult>;
   calls(): Promise<CallsState>;
   answer(id: string, body: AnswerBody): Promise<InputResult>;
+  /** #985: the older decisions page's own routes, so both pages leave the same state */
+  snooze(id: string, when: string): Promise<SnoozeResult>;
+  retryRelay(id: string): Promise<RetryResult>;
+  refreshAll(): Promise<RefreshState>;
+  refreshResults(): Promise<RefreshState>;
+  refreshChoose(id: string, choice: "A" | "B"): Promise<unknown>;
+  refreshConfirm(id: string): Promise<unknown>;
   auth(): Promise<AuthState>;
   tell(lane: string | null, text: string): Promise<InputResult>;
   auto(): Promise<AutoState>;
@@ -41,7 +51,9 @@ export function tokenFromPage(doc: Document | undefined = globalThis.document): 
 const enc = encodeURIComponent;
 
 export function createApi(base: string, token: string, fetchFn: FetchLike = (i, init) => fetch(i, init)): Api {
-  const root = base.replace(/\/+$/, "") + "/api/v1";
+  const hub = base.replace(/\/+$/, "");
+  const root = hub + "/api/v1";
+  const desk = hub + "/decide/api";
   const cache = new Map<string, { etag: string; body: unknown }>();
 
   async function fail(res: Response): Promise<never> {
@@ -57,8 +69,8 @@ export function createApi(base: string, token: string, fetchFn: FetchLike = (i, 
     throw new ApiError(res.status, error, detail);
   }
 
-  async function get<T>(path: string): Promise<T> {
-    const url = root + path;
+  async function get<T>(path: string, at = root): Promise<T> {
+    const url = at + path;
     const headers: Record<string, string> = { "X-Fleet-Token": token };
     const hit = cache.get(url);
     if (hit) headers["If-None-Match"] = hit.etag;
@@ -72,8 +84,8 @@ export function createApi(base: string, token: string, fetchFn: FetchLike = (i, 
     return body;
   }
 
-  async function post<T>(path: string, body: unknown): Promise<T> {
-    const res = await fetchFn(root + path, {
+  async function post<T>(path: string, body: unknown, at = root): Promise<T> {
+    const res = await fetchFn(at + path, {
       method: "POST",
       headers: { "X-Fleet-Token": token, "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -91,6 +103,12 @@ export function createApi(base: string, token: string, fetchFn: FetchLike = (i, 
     keys: (lane, keys) => post(`/lanes/${enc(lane)}/keys`, { keys }),
     calls: () => get("/calls"),
     answer: (id, body) => post(`/calls/${enc(id)}/answer`, body),
+    snooze: (id, when) => post("/snooze", { id, when }, desk),
+    retryRelay: (id) => post("/retry", { id }, desk),
+    refreshAll: () => post("/refresh", {}, desk),
+    refreshResults: () => get("/refresh", desk),
+    refreshChoose: (id, choice) => post("/refresh/choose", { id, choice }, desk),
+    refreshConfirm: (id) => post("/refresh/confirm", { id }, desk),
     auth: () => get("/auth"),
     tell: (lane, text) => post("/tell", { lane, text }),
     auto: () => get("/auto"),

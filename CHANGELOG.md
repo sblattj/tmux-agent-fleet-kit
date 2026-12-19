@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Fleet UI: the call cards on the CMD tab have the older decisions page's buttons (refs #985). Before this, snoozing a call, refreshing every lane, retrying a failed relay or turning on browser notifications meant opening `/decide/`. Each card that allows it has `Snooze 1d`; one small row above the cards, there with no open call too, has Refresh all with its results (keep the call open, or use the found answer in two clicks), Notify, the snoozed count, and the relays to retry when there are any. They post to the older page's own routes, so both pages leave the same state, and `GET /api/v1/calls` gains `allow`, `snoozed`, `notify` and `retries`.
+
 ### Fixed
 
 - The Fleet UI app's menu shortcuts work on Windows while the page has focus (fixes #983). Ctrl+0, Ctrl+1..9 and the desk shortcuts did nothing there, though clicking the items worked: Tauri matches menu shortcuts on its own message loop, and a focused WebView2 keeps the keys. The app now takes them from WebView2's `AcceleratorKeyPressed` and runs the same menu action. On Windows the desks move from Ctrl+Alt to Ctrl+Shift+<key>, because Ctrl+Alt is AltGr and types characters on many layouts. macOS and Linux shortcuts are unchanged. Type-checked for Windows and unit tested; not yet pressed on a real Windows PC (`docs/ui/windows.md`, item 12).

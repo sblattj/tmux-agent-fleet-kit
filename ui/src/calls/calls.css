@@ -10,3 +10,25 @@
 .call-note { margin-top: 4px; font-size: var(--text-sm); }
 .call-note-error { color: var(--err); }
 .call-age-stale { color: var(--err); font-weight: 600; } /* #140: a call past its TTL */
+
+/* #985: Snooze on a card and the row above the cards. Quieter than the answers: no fill, muted text, small. */
+.call-freeform { flex-wrap: wrap; }
+.call-freeform input { min-width: 120px; }
+.call-quiet { min-height: 28px; padding: 2px 8px; background: transparent; color: var(--fg-muted);
+              border: 1px solid transparent; border-radius: var(--radius); font: inherit; font-size: var(--text-sm);
+              white-space: nowrap; cursor: pointer; }
+.call-quiet:hover:not(:disabled) { color: var(--fg); border-color: var(--border); }
+.call-quiet:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.call-quiet:disabled { opacity: 0.6; cursor: default; }
+.call-quiet[aria-expanded="true"], .call-quiet[aria-pressed="true"] { color: var(--fg); border-color: var(--border); }
+.call-retries { color: var(--warn); }
+.call-tools { font-size: var(--text-sm); }
+.call-tool-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.call-tool-panel { margin: 4px 0 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius);
+                   list-style: none; }
+.call-tool-panel ul { margin: 0; padding: 0; list-style: none; }
+.call-tool-row { display: flex; align-items: center; gap: 8px; }
+.call-tool-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.call-relay-failed { color: var(--err); font-weight: 600; }
+.call-found { padding: 6px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.call-quote { display: block; margin: 2px 0; white-space: pre-wrap; }
