@@ -163,5 +163,103 @@ class TestCalls(UiCase):
             self.assertEqual(code, 304)
 
 
+class TestCallButtons(UiCase):
+    """#985: what the CMD cards' Snooze, Refresh all, Retry and Notify need, and the older page's routes behind them."""
+
+    def rows(self, name):
+        with open(os.path.join(self.state, name), encoding="utf-8") as f:
+            return [json.loads(ln) for ln in f if ln.strip()]
+
+    def append(self, name, row):
+        with open(os.path.join(self.state, name), "a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+
+    def fail_the_relay(self):
+        self.append("decisions-log.jsonl", {"id": "Q900", "at": "2026-11-30T18:21:00Z", "asker": "ROUTE",
+                                            "verbatim": "900a", "relayedTo": ["ROUTE"],
+                                            "delivery": {"ROUTE": "FAILED ROUTE: no pane"}})
+
+    def test_snooze_takes_the_card_off_both_pages(self):
+        with self.hub() as h:
+            _, body, _ = h.get("/api/v1/calls")
+            self.assertIn("snooze", body["calls"][0]["allow"])
+            self.assertEqual(body["snoozed"], 0)
+            code, res, _ = h.post("/decide/api/snooze", {"id": "Q901", "when": "1d"})
+            self.assertEqual((code, res["ok"], res["id"]), (200, True, "Q901"), res)
+            _, body, _ = h.get("/api/v1/calls")
+            _, old, _ = h.get("/decide/api/state")
+        self.assertEqual([c["id"] for c in body["calls"]], ["Q902"])
+        self.assertEqual(body["snoozed"], 1)
+        self.assertEqual([c["id"] for c in old["open"]], ["Q902"])
+        self.assertEqual(old["snoozed"], body["snoozed"])
+        self.assertEqual({r["id"]: r["status"] for r in self.rows("decisions.jsonl")}["Q901"], "tabled")
+
+    def test_a_snooze_kept_by_the_older_page_hides_the_card_too(self):
+        card = {"id": "Q901", "allow": ["pick", "snooze"], "snoozedUntil": "2099-01-01T00:00:00Z"}
+        with mock.patch("fleet_decisions.open_cards", return_value=([card], 1)):
+            _, body = fleet_ui_calls.calls(self.ctx())
+        self.assertEqual(([c["id"] for c in body["calls"]], body["snoozed"]), (["Q902"], 1))
+
+    def test_retry_lists_a_failed_relay_and_sends_it_again(self):
+        self.fail_the_relay()
+        with self.hub() as h:
+            _, body, _ = h.get("/api/v1/calls")
+            self.assertEqual(body["retries"], [{"id": "Q900", "question": "Old call", "verbatim": "900a",
+                                                "relayedTo": ["ROUTE"], "badge": "failed"}])
+            code, res, _ = h.post("/decide/api/retry", {"id": "Q900"})
+            self.assertEqual((code, res["ok"]), (200, True), res)
+            _, body, _ = h.get("/api/v1/calls")
+        self.assertNotIn("failed", [r["badge"] for r in body["retries"]])
+        self.assertTrue(self.rows("decisions-log.jsonl")[-1]["retry"])
+
+    def test_refresh_all_asks_the_lanes_and_keeps_its_results(self):
+        self.append("decisions-log.jsonl", {"id": "Q901", "at": "2026-11-30T19:20:00Z", "verbatim": "yes, today"})
+        with self.hub() as h:
+            _, body, _ = h.get("/api/v1/calls")
+            self.assertTrue(body["notify"])  # the fields that show the row of buttons
+            code, empty, _ = h.get("/decide/api/refresh")
+            self.assertEqual((code, empty["rows"]), (200, []))
+            code, res, _ = h.post("/decide/api/refresh", {})
+            self.assertEqual(code, 200, res)
+            row = res["rows"][0]
+            self.assertEqual((row["id"], row["state"], row["choice"]), ("Q901", "pending", None))
+            code, err, _ = h.post("/decide/api/refresh/confirm", {"id": "Q901"})
+            self.assertEqual(code, 400, err)  # B is never used without choosing it first
+            code, err, _ = h.post("/decide/api/refresh/choose", {"id": "Q901", "choice": "B"})
+            self.assertEqual(code, 200, err)
+            _, again, _ = h.get("/decide/api/refresh")
+        self.assertEqual(again["rows"][0]["choice"], "B")
+        with open(os.path.join(self.state, "inbox", "ROUTE.jsonl"), encoding="utf-8") as f:
+            self.assertIn("refresh all", f.read())
+
+    def test_notify_follows_the_fleets_setting(self):
+        with open(os.path.join(self.state, "decisions-ui.json"), "w") as f:
+            f.write('{"notify": false}')
+        self.assertIs(fleet_ui_calls.calls(self.ctx())[1]["notify"], False)
+
+    def test_allow_is_what_the_older_page_lets_the_human_do(self):
+        every = ["pick", "edit", "own", "snooze", "refuse"]
+        for card, want in (({"allow": every}, every), ({"allow": ["pick"]}, ["pick"]),
+                           ({"allow": every, "factsChanged": ["head moved"]}, ["snooze", "refuse"]),
+                           ({"allow": every, "factsChanged": ["head moved"], "conflict": True}, ["snooze"]), ({}, [])):
+            self.assertEqual(fleet_ui_calls._allow(card), want, card)
+
+    def test_a_broken_store_costs_the_buttons_not_the_cards(self):
+        with mock.patch("fleet_decisions.called_list", side_effect=ValueError("bad row")):
+            status, body, _ = fleet_ui_api.dispatch("GET", "/calls", {}, None, self.ctx())
+        self.assertEqual((status, [c["id"] for c in body["calls"]]), (200, ["Q901", "Q902"]))
+        self.assertNotIn("notify", body)
+
+    def test_the_older_routes_refuse_a_stranger(self):
+        with self.hub() as h:
+            _, body, _ = h.get("/api/v1/calls")
+            self.assertIn("retries", body)
+            for path in ("snooze", "retry", "refresh", "refresh/choose", "refresh/confirm"):
+                code, _, _ = h.post("/decide/api/" + path, {"id": "Q901"}, token=False)
+                self.assertEqual(code, 403, path)
+                code, _, _ = h.post("/decide/api/" + path, {"id": "Q901"}, headers={"Origin": "http://evil.example"})
+                self.assertEqual(code, 403, path)
+
+
 if __name__ == "__main__":
     unittest.main()

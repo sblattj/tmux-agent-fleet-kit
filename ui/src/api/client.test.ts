@@ -37,6 +37,28 @@ describe("createApi", () => {
     expect(JSON.parse(String(f.seen[1]!.init?.body))).toEqual({ text: "hi", submit: true });
   });
 
+  test("#985: the call buttons use the older page's routes, with the token", async () => {
+    const ok = () => json({ ok: true });
+    const f = fakeFetch([ok(), ok(), ok(), ok(), ok(), ok()]);
+    const api = createApi("http://127.0.0.1:7343/", "tok123", f.fetch);
+    await api.snooze("Q1", "1d");
+    await api.retryRelay("Q1");
+    await api.refreshAll();
+    await api.refreshResults();
+    await api.refreshChoose("Q1", "B");
+    await api.refreshConfirm("Q1");
+    const at = "http://127.0.0.1:7343/decide/api";
+    expect(f.seen.map((s) => [s.init?.method ?? "GET", s.url, s.init?.body ? JSON.parse(String(s.init.body)) : null])).toEqual([
+      ["POST", `${at}/snooze`, { id: "Q1", when: "1d" }],
+      ["POST", `${at}/retry`, { id: "Q1" }],
+      ["POST", `${at}/refresh`, {}],
+      ["GET", `${at}/refresh`, null],
+      ["POST", `${at}/refresh/choose`, { id: "Q1", choice: "B" }],
+      ["POST", `${at}/refresh/confirm`, { id: "Q1" }],
+    ]);
+    expect(f.seen.every((s) => header(s, "X-Fleet-Token") === "tok123")).toBe(true);
+  });
+
   test("a 304 returns the cached body and sends If-None-Match", async () => {
     const body = { rev: "r1", desks: {}, lanes: [] };
     const f = fakeFetch([json(body, 200, { ETag: '"r1"' }), new Response(null, { status: 304 })]);

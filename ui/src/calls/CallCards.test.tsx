@@ -117,4 +117,33 @@ describe("CallCards on the contract fixture", () => {
     rerender(<CallCards calls={[]} api={api} />);
     await waitFor(() => expect(screen.getByText("No open calls.")).toBeTruthy());
   });
+
+  test("#985: Snooze 1d calls snooze(id, 1d), locks the card and says until when", async () => {
+    const { api, seen } = recordingApi();
+    render(<CallCards calls={calls} api={api} />);
+    const b = within(card("Q901")).getByRole("button", { name: "Snooze Q901 for 1 day" }) as HTMLButtonElement;
+    expect(b.textContent).toBe("Snooze 1d");
+    expect(b.classList.contains("call-option")).toBe(false);
+    fireEvent.click(b);
+    expect((await within(card("Q901")).findByRole("status")).textContent).toMatch(/^snoozed until /);
+    expect(seen).toEqual([{ fn: "snooze", args: ["Q901", "1d"] }]);
+    expect(b.disabled).toBe(true);
+    expect((within(card("Q901")).getByRole("button", { name: "a) yes, today (rec)" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  test("#985: a refused snooze shows why and can be pressed again", async () => {
+    const { api } = recordingApi({ snooze: () => Promise.reject(new ApiError(409, "Q901 was answered")) });
+    render(<CallCards calls={calls} api={api} />);
+    const b = within(card("Q901")).getByRole("button", { name: "Snooze Q901 for 1 day" }) as HTMLButtonElement;
+    fireEvent.click(b);
+    expect((await within(card("Q901")).findByRole("status")).textContent).toBe("Q901 was answered");
+    expect(b.disabled).toBe(false);
+  });
+
+  test("#985: no Snooze on a call that does not allow it, or on an older hub", () => {
+    const { api } = recordingApi();
+    const { allow: _old, ...older } = calls[1]!;
+    render(<CallCards calls={[{ ...calls[0]!, allow: ["pick"] }, older]} api={api} />);
+    expect(screen.queryByRole("button", { name: /Snooze/ })).toBeNull();
+  });
 });
