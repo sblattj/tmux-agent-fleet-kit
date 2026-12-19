@@ -44,12 +44,14 @@ add_fixture expiry
 preview expiry
 t "DECIDE can grant a time-bounded approval" approve expiry
 expired_number=$number
+expired_label=$send_label
 AP=$FLEET_STATE/outbox/approvals.jsonl
 jq -c 'if .id == "expiry" then .at = "2000-01-01T00:00:00Z" else . end' "$AP" > "$T/aged-history"
 mv "$T/aged-history" "$AP"
 refused "an approval expires at two hours" send expiry
 preview expiry
-t "expiry rotates the preview number" test "$number" -gt "$expired_number"
+eq "expiry keeps the preview number (#950)" "$expired_number" "$number"
+t "expiry rotates the send words to the next letter" test "$send_label" != "$expired_label"
 refused "expired words cannot authorize the replacement preview" as_decide approve expiry --version "$version" --words "send $expired_number"
 t "fresh words authorize the replacement preview" approve expiry
 t "the replacement approval dispatches" send expiry

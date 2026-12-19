@@ -59,6 +59,38 @@ def what(m):
     return hashlib.sha256(json.dumps(seen).encode()).hexdigest()
 
 
+#: issue #950 (Q1331): a draft keeps its card number, and each new version of its card adds a letter (3, 3b, 3c, ... 3z,
+#: 3z2), so the words typed for one card (send 3b) never approve another version's text.
+LETTER = r"(?:[b-z](?:[1-9][0-9]*)?)?"
+LABEL = r"[1-9][0-9]*" + LETTER
+
+
+def next_letter(letter):
+    """The letter of the version after one with this letter: '' -> 'b', 'b' -> 'c', 'z' -> 'z2', 'z2' -> 'z3'."""
+    if not letter:
+        return "b"
+    if len(letter) == 1 and letter < "z":
+        return chr(ord(letter) + 1)
+    return "z%d" % (int(letter[1:] or 1) + 1)
+
+
+def label(shown):
+    """The card's label, its number and the version letter ('3', '3b'), or None when it has no number."""
+    number = (shown or {}).get("number")
+    if type(number) is not int or number < 1:
+        return None
+    letter = shown.get("letter")
+    return "%d%s" % (number, letter if isinstance(letter, str) and re.fullmatch(LETTER, letter) else "")
+
+
+def tag(entry):
+    """The label of a status entry or an approval row: its own 'label', else its number alone."""
+    found = entry.get("label")
+    if isinstance(found, str) and re.fullmatch(LABEL, found):
+        return found
+    return label({"number": entry.get("number")})
+
+
 def copied(m):
     """Whether what is in the draft now was put on the clipboard, and not only an older text."""
     return bool(m.get("copiedAt")) and m.get("copiedWhat") == what(m)
@@ -66,8 +98,8 @@ def copied(m):
 
 def copy_hint(m, number):
     if later_piece("cmd_copy"):
-        return "run fleet outbox copy %s, paste it, then type sent %d" % (m["id"], number)
-    return "copy the text by hand, then type sent %d" % number
+        return "run fleet outbox copy %s, paste it, then type sent %s" % (m["id"], number)
+    return "copy the text by hand, then type sent %s" % number
 
 
 def require_way(cfg, app, m, shown, verb):
@@ -76,7 +108,7 @@ def require_way(cfg, app, m, shown, verb):
     if shown.get("way") != current:
         raise ob.Changed("%s: this draft now goes out by %s (%s); show a new card in DECIDE" % (verb, current, why))
     if current != "send":
-        raise ob.Fail("%s: this draft isn't sent from here (%s); %s" % (verb, why, copy_hint(m, shown["number"])))
+        raise ob.Fail("%s: this draft isn't sent from here (%s); %s" % (verb, why, copy_hint(m, label(shown))))
 
 
 def require_shown(mid, version):
@@ -123,8 +155,8 @@ def plain(value, keep="", names=False):
 
 def card(result, m, how, why, unclear=None):
     """The whole draft as plain text, so nobody retypes it. The last line is what DECIDE keeps."""
-    number = result["number"]
-    lines = ["Draft %d: %s" % (number, "delivery unclear" if unclear else how)]
+    number = result.get("label") or label(result)
+    lines = ["Draft %s: %s" % (number, "delivery unclear" if unclear else how)]
 
     def field(label, value):
         text, odd = plain(value, names=True)
@@ -170,17 +202,17 @@ def card(result, m, how, why, unclear=None):
                   "--- end of text ---"]
     if unclear:
         lines.append("It may or may not have arrived, and it won't be tried again by itself. Check the chat, then type "
-                     "sent %d or not sent %d." % (number, number))
+                     "sent %s or not sent %s." % (number, number))
     elif how == "send" and (result.get("chatRead") or {}).get("why") and not (
             result["chatRead"].get("base") or result["chatRead"].get("unchecked")):
         lines.append("It can't be sent yet; show this card again once the chat can be read.")
     elif how == "send":
-        lines.append("To send exactly this, type send %d." % number)
+        lines.append("To send exactly this, type send %s." % number)
         if copied(m):
-            lines.append("If you already pasted and sent it, type sent %d instead." % number)
+            lines.append("If you already pasted and sent it, type sent %s instead." % number)
     else:
         lines.append("It isn't sent from here: %s. To deliver it, %s." % (plain(why)[0], copy_hint(m, number)))
-    lines.append("Send card: %d %s %s" % (number, result["id"], result["version"]))
+    lines.append("Send card: %s %s %s" % (number, result["id"], result["version"]))
     return "\n".join(lines)
 
 
@@ -207,7 +239,8 @@ def unclear_card(a, cfg):
                 text, masked = ob.mask_preview(body)
     except ob.Fail:
         pass  # the recipient and the number are enough to answer
-    result = {"id": a.id, "number": number, "version": version, "app": row.get("app") or m.get("app") or "unknown",
+    result = {"id": a.id, "number": number, "label": tag(row) if row.get("number") else label(shown), "version": version,
+              "app": row.get("app") or m.get("app") or "unknown",
               "destination": row.get("destination") or m.get("chat") or "unknown",
               "threadId": row.get("threadId") or m.get("threadId"), "chatId": row.get("chatId"), "mentions": row.get("mentions"),
               "attachments": [x["name"] for x in row["attachments"]] if row.get("attachments") is not None
@@ -234,12 +267,12 @@ def pane_words(a, verb):
     the card's own number."""
     with ob.Locked():
         m = ob.get(ob.load_ledger(), a.id)
-    number = (m.get("sendPreview") or {}).get("number")
-    if type(number) is not int:
+    number = label(m.get("sendPreview") or {})
+    if number is None:
         raise ob.Fail("%s: %s has no card number, so nothing was recorded" % (verb, a.id))
     if verb == "mark-unsent":
-        return "not sent %d" % number
-    return ("confirm sent %d" if a.confirmed else "sent %d") % number
+        return "not sent %s" % number
+    return ("confirm sent %s" if a.confirmed else "sent %s") % number
 
 
 def recorder(a, verb="mark-sent"):
@@ -300,8 +333,8 @@ def tell_outbox(row):
 
 
 def tell_decide(row, state, more="", again=True):
-    told = tell("OUTBOX", None, "[outbox result %s] Draft %d (%s): %s%s"
-                % (row["approval"], row["number"], row["id"], state, more and ". " + more),
+    told = tell("OUTBOX", None, "[outbox result %s] Draft %s (%s): %s%s"
+                % (row["approval"], tag(row), row["id"], state, more and ". " + more),
                 "outbox-result-%s-%s" % (row["approval"], state), again)
     if told.startswith("not told"):
         print("WARN DECIDE was %s" % told, file=sys.stderr)
@@ -388,7 +421,8 @@ def describe(mid, m, approvals, blocked, cfg):
     if m["state"] == "dropped" or m.get("orphan"):
         return None
     shown = m.get("sendPreview") or {}
-    entry = {"id": mid, "number": shown.get("number"), "version": shown.get("version"), "card": shown.get("card")}
+    entry = {"id": mid, "number": shown.get("number"), "label": label(shown), "version": shown.get("version"),
+             "card": shown.get("card")}
     if copied(m):
         entry["copied"] = True
     if shown.get("cardCopied") is True:
@@ -403,7 +437,7 @@ def describe(mid, m, approvals, blocked, cfg):
     spent = unsettled(rows)
     if spent or m["state"] == ob.UNCLEAR:
         if spent:
-            entry.update(number=spent[-1]["number"], version=spent[-1]["version"])
+            entry.update(number=spent[-1]["number"], label=tag(spent[-1]), version=spent[-1]["version"])
         attempt = later_piece("attempt")
         if attempt:
             entry["attempt"] = attempt({**m, "id": mid}, rows)
@@ -471,7 +505,7 @@ def waits_on(entries, warnings):
     unnumbered = [e for e in entries if e.get("state") == "waiting" and type(e.get("number")) is not int]
     for e in entries:
         if e.get("state") == "waiting" and type(e.get("number")) is int:
-            e["waitsOn"] = "the human's send %d in %s" % (e["number"], name)
+            e["waitsOn"] = "the human's send %s in %s" % (tag(e), name)
     if not unnumbered:
         return
     why = "preview by %s, which numbers its card" % name
@@ -527,31 +561,51 @@ def ask_status(state_dir):
         return None
 
 
+#: issue #950: what a draft in `fleet outbox status` needs from the human, in the order the counts are shown. The queue's
+#: Drafts line and the info pane's NEEDS YOU line both count by this one rule.
+NEEDS = ("to send", "expired", "needs a card", "to copy", "unclear", "unreadable")
+
+
+def need(entry):
+    """Which of NEEDS one status entry counts in, or None when it needs nobody (approved, sending, sent, not
+    verified)."""
+    state = entry.get("state")
+    if state == "waiting":
+        return "to send" if type(entry.get("number")) is int else "needs a card"
+    if state in ("expired", OLD):
+        return "expired"
+    return {"copy": "to copy", "unclear": "unclear", "unreadable": "unreadable"}.get(state)
+
+
+def tally(entries):
+    """[(count, what)] of NEEDS, in order, for the status entries given."""
+    found = [need(e) for e in entries if isinstance(e, dict)]
+    return [(found.count(what), what) for what in NEEDS]
+
+
 def drafts_line(state_dir):
     """One line for under the calls when a draft needs the human, else ''."""
     found = ask_status(state_dir)
     if found is None:
         return "Drafts: the list can't be read. Run fleet outbox status."
-    states = [entry["state"] for entry in found["drafts"]]
-    counts = [(sum(s in ("waiting", "expired", OLD) for s in states), "to send"), (states.count("copy"), "to copy"),
-              (states.count("unclear"), "unclear"), (states.count("unreadable"), "unreadable")]
-    parts = ["%d %s" % pair for pair in counts if pair[0]]
+    parts = ["%d %s" % pair for pair in tally(found["drafts"]) if pair[0]]
     if found["warnings"]:
         parts.append("a problem (run fleet outbox status)")
     return "Drafts: %s." % ", ".join(parts) if parts else ""
 
 
-def sent_on_a_word(state_dir, number):
+def sent_on_a_word(state_dir, ref):
     """Sent drafts recorded on a person's word whose card was `number`, read from the ledger itself: the status list
     drops a send after AUTHORITY_TTL, and an old wrong record must still be undone with `not sent N` (#619). Card numbers
     are never reused, so the number names one draft."""
     try:
         with open(os.path.join(state_dir, "outbox", "ledger.json"), encoding="utf-8") as f:
             rows = json.load(f)
-        hits = [{"id": mid, "version": (m.get("sendPreview") or {}).get("version"), "number": number, "state": "sent"}
+        hits = [{"id": mid, "version": (m.get("sendPreview") or {}).get("version"),
+                 "number": (m.get("sendPreview") or {}).get("number"), "label": ref, "state": "sent"}
                 for mid, m in rows.items() if isinstance(m, dict) and m.get("state") == "sent"
                 and m.get("sentBy") in ("decide", "human", "info-pane")
-                and (m.get("sendPreview") or {}).get("number") == number]
+                and label(m.get("sendPreview") or {}) == ref]
     except (OSError, ValueError, AttributeError):
         return []
     return hits if len(hits) == 1 else []
@@ -561,10 +615,11 @@ def sent_route(words, state_dir, call_showing):
     """The route for `sent 3`, `not sent 3`, `confirm sent 3`, or the bare words; None when they're ordinary input. It
     records nothing. Issue #619: `sent N` alone never records a send. Its `run` asks the kit, which records it on one
     post of the human's own in the chat or else asks `confirm sent N`; `not sent N` undoes a send recorded on a word."""
-    typed = re.fullmatch(r"(confirm\s+)?(not\s+)?sent(?:\s+([1-9]\d*))?", words.strip(), re.I)
+    typed = re.fullmatch(r"(confirm\s+)?(not\s+)?sent(?:\s+(%s))?" % LABEL, words.strip(), re.I)
     if not typed or typed[1] and typed[2]:
         return None
-    confirm, arrived, number = bool(typed[1]), not typed[2], int(typed[3]) if typed[3] else None
+    # number is the card label typed (3, 3b): #950, the letter names the version the human copied
+    confirm, arrived, number = bool(typed[1]), not typed[2], typed[3].lower() if typed[3] else None
     found = ask_status(state_dir)
     if found is None:
         if number is None and not confirm:
@@ -573,25 +628,27 @@ def sent_route(words, state_dir, call_showing):
     if confirm:
         if number is None:
             raise ValueError("Confirm which draft? Type confirm sent NUMBER.")
-        hit = [d for d in found["drafts"] if d.get("sentAsk") and d.get("number") == number]
+        hit = [d for d in found["drafts"] if d.get("sentAsk") and tag(d) == number]
         if len(hit) != 1:
-            raise ValueError("No sent %d question is open, so nothing was recorded. Type sent %d first." % (number, number))
+            raise ValueError("No sent %s question is open, so nothing was recorded. Type sent %s first." % (number, number))
         d = hit[0]
-        return {"route": "sent", "text": words, "words": "confirm sent %d" % number, "number": number, "id": d["id"],
+        return {"route": "sent", "text": words, "words": "confirm sent %s" % number, "number": d["number"],
+                "label": number, "id": d["id"],
                 "version": d["version"], "run": ["fleet", "outbox", "mark-sent", d["id"], "--version", d["version"],
                                                  "--confirmed"], "note": ""}
     if number is not None and not arrived:
         # Undo a send recorded on a person's word, or withdraw an open question about it.
-        recorded = [d for d in found["drafts"] if d.get("number") == number
+        recorded = [d for d in found["drafts"] if tag(d) == number
                     and (d["state"] == "sent" and d.get("sentBy") in ("decide", "human", "info-pane")
                          or d.get("sentAsk"))]
         if not recorded:
             recorded = sent_on_a_word(state_dir, number)
         if len(recorded) == 1:
             d = recorded[0]
-            return {"route": "sent", "text": words, "words": "not sent %d" % number, "number": number, "id": d["id"],
+            return {"route": "sent", "text": words, "words": "not sent %s" % number, "number": d["number"],
+                    "label": number, "id": d["id"],
                     "version": d["version"], "run": ["fleet", "outbox", "mark-unsent", d["id"], "--reason",
-                                                     "not sent %d, the human said in DECIDE" % number], "note": ""}
+                                                     "not sent %s, the human said in DECIDE" % number], "note": ""}
     # A draft that could be sent from here may have been copied and sent by hand all the same.
     asked = [d for d in found["drafts"] if d["state"] in ("copy", "unclear") and d.get("card") == d["state"]
              or d["state"] in ("copy", "waiting", "expired") and d.get("copied") and d.get("card")]
@@ -610,24 +667,25 @@ def sent_route(words, state_dir, call_showing):
         if damaged:
             raise ValueError("The card number of %s is damaged, so nothing was recorded.%s" % (
                 ", ".join(damaged), numbered and " For another draft, type the number: %s." % ", ".join(
-                    "%s %d (%s)" % ("sent" if arrived else "not sent", d["number"], d["id"]) for d in numbered) or ""))
+                    "%s %s (%s)" % ("sent" if arrived else "not sent", tag(d), d["id"]) for d in numbered) or ""))
         # The bare word answers a card that said copied or unclear. A copy made after the card needs the number.
         told = asked[0].get("card") == asked[0]["state"] or asked[0].get("cardCopied")
         if len(asked) > 1 or not told or call_showing():
             raise ValueError("Which draft? Type the number: %s." % ", ".join(
-                "%s %d (%s)" % ("sent" if arrived else "not sent", d["number"], d["id"]) for d in asked))
+                "%s %s (%s)" % ("sent" if arrived else "not sent", tag(d), d["id"]) for d in asked))
     else:
-        asked = [d for d in numbered + hand if d["number"] == number]
+        asked = [d for d in numbered + hand if tag(d) == number]
         if not asked:
-            raise ValueError("No copied, unclear or approved draft is shown as %d, so nothing was recorded. Run fleet "
+            raise ValueError("No copied, unclear or approved draft is shown as %s, so nothing was recorded. Run fleet "
                              "outbox status, then show its card." % number)
         # Numbers are never reused, so two drafts with one number mean a damaged list, whatever state the other is in.
-        same = [d["id"] for d in found["drafts"] if type(d.get("number")) is int and d["number"] == number]
+        digits = int(re.match(r"[0-9]+", number)[0])
+        same = [d["id"] for d in found["drafts"] if type(d.get("number")) is int and d["number"] == digits]
         if len(same) > 1:
             raise ValueError("The draft list is damaged: %s have the same card number %d, so nothing was recorded."
-                             % (" and ".join(same), number))
+                             % (" and ".join(same), digits))
     draft = asked[0]
-    canonical = "%s %d" % ("sent" if arrived else "not sent", draft["number"])
+    canonical = "%s %s" % ("sent" if arrived else "not sent", tag(draft))
     if draft["state"] == "unclear" and draft.get("attempt"):
         run = ["answer", draft["id"], "sent" if arrived else "not-sent", "--attempt", draft["attempt"]]
     elif arrived:
@@ -636,6 +694,6 @@ def sent_route(words, state_dir, call_showing):
         run = ["drop", draft["id"], "--reason", "not sent, the human checked"]
     else:
         run = None
-    return {"route": "sent", "text": words, "words": canonical, "number": draft["number"], "id": draft["id"],
-            "version": draft["version"], "run": ["fleet", "outbox"] + run if run else None,
-            "note": "" if run else "Nothing to record: draft %d stays open." % draft["number"]}
+    return {"route": "sent", "text": words, "words": canonical, "number": draft["number"], "label": tag(draft),
+            "id": draft["id"], "version": draft["version"], "run": ["fleet", "outbox"] + run if run else None,
+            "note": "" if run else "Nothing to record: draft %s stays open." % tag(draft)}

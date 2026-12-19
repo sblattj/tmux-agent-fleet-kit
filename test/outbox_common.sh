@@ -49,9 +49,10 @@ send() { as_outbox "$FLEET" outbox send "$@"; }
 preview() {
   card=$(as_decide preview "$1") || { printf '%s\n' "$card" >&2; return 1; }
   number=$(jq -er .number <<<"$card") || return
+  send_label=$(jq -er '.label // .number' <<<"$card") || return  # what send names: 3, or 3b for a later version (#950)
   version=$(jq -er .version <<<"$card")
 }
-approve() { local id=$1; shift; as_decide approve "$id" --version "$version" --words "send $number" "$@"; }
+approve() { local id=$1; shift; as_decide approve "$id" --version "$version" --words "send $send_label" "$@"; }
 refused() {
   local label=$1 rc=0; shift
   "$@" >"$T/refusal" 2>&1 || rc=$?

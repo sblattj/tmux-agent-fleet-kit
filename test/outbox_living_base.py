@@ -180,13 +180,15 @@ class LivingBase(unittest.TestCase):
 
     def approve(self, mid, rc=0):
         card = self.preview(mid)
-        return card, self.fleet("approve", mid, "--version", card["version"], "--words", "send %d" % card["number"],
-                                desk="decide", rc=rc)
+        return card, self.fleet("approve", mid, "--version", card["version"], "--words",
+                                "send %s" % (card.get("label") or card["number"]), desk="decide", rc=rc)
 
     def card(self, mid):
-        """The card DECIDE shows, and its number."""
+        """The card DECIDE shows, and its number. self.label is the card's label (3, or 3b for a later version, #950),
+        what the human types after send."""
         out = self.fleet("preview", mid, "--card", desk="decide")
-        return out, int(re.search(r"^Send card: (\d+) ", out, re.M).group(1))
+        self.label = re.search(r"^Send card: ([1-9][0-9]*(?:[b-z][0-9]*)?) ", out, re.M).group(1)
+        return out, int(re.match(r"[0-9]+", self.label).group(0))
 
     def typed(self, words, rc=0, run_rc=0):
         """What the human types in DECIDE: the queue names the command, and DECIDE runs it (run_rc: its exit code)."""

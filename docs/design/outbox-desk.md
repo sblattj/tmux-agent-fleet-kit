@@ -59,7 +59,11 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    available body against the spent approval.
    A pipe receives the exact UTF-8 bytes. On a terminal, the command escapes control characters while preserving
    line breaks. The approval journal records the mask count. The masker leaves ambiguous text and the portion beyond its 16,384-character scan limit visible.
-   Changed or expired previews get a new number. Reopening an unchanged current preview keeps its number and version. `outbox/preview-sequence` stores the highest reserved number alongside the
+   Changed or expired previews get a new version under the same number, with the next letter: a draft keeps the
+   number it was first shown with (#950), and its cards read 3, then 3b, 3c, up to 3z, then 3z2. The card's label
+   is what the human types (`send 3b`, `sent 3b`), and the `Send card:` receipt starts with it, so the words typed
+   for one version never approve another, whichever version DECIDE passes; the old version is refused as replaced.
+   Reopening an unchanged current preview keeps its number and version. `outbox/preview-sequence` stores the highest reserved number alongside the
    approvals journal, so loss of the draft ledger cannot reuse a number.
 3. DECIDE records the exact local human command with
    `fleet outbox approve ID --version VERSION --words 'send NUMBER'`. Exit 4 means the draft, or whether it is sent or
@@ -264,7 +268,7 @@ approve, refuses every send (issue #593).
 | `attachments` | `[{name, hash, path}]`: the original file name, the SHA-256 of its bytes and the snapshot copy |
 | `adapterHash`, `mentions` | whosaid drafts only |
 | `chatId`, `tab`, `subject` | the chat or mailbox the card was bound to; for `outlook` the kit's own staged tab id and the approved subject (the draft's topic), which the sender must find in that tab's compose box |
-| `number`, `version`, `fingerprint` | the card the human saw: `send N` names `number` |
+| `number`, `label`, `version`, `fingerprint` | the card the human saw: `send N` names its `label` (`3`, `3b`), the number with the version letter (#950) |
 | `words`, `by`, `decision_id`, `at`, `turn` | the human's typed words (`send N`), `human`, the DECIDE call, when, and the typed turn when `send.require_typed_turn` is on |
 | `used`, `maskedCount` | always `false` in the receipt; how many values the card masked |
 

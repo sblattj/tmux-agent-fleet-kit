@@ -20,7 +20,7 @@ class Several(base.Base):
             self.draft(mid, text="Text of %s\n" % mid)
         self.cards = {mid: self.card(mid)[:2] for mid in ("d1", "d2", "d3")}
         self.n1, self.n2, self.n3 = (self.cards[mid][0] for mid in ("d1", "d2", "d3"))
-        self.line = "send %d send %d" % (self.n1, self.n2)
+        self.line = "send %s send %s" % (self.n1, self.n2)
 
     def shown(self, *mids):
         return [(self.cards[mid][0], mid, self.cards[mid][1]) for mid in mids]
@@ -44,15 +44,15 @@ class Several(base.Base):
 
     # ---- the line is taken
     def test_one_send_is_routed_as_before(self):
-        words = "send %d" % self.n1
-        want = {"route": "send", "text": words, "words": words, "number": self.n1, "id": "d1", "version": self.cards["d1"][1]}
+        words = "send %s" % self.n1
+        want = {"route": "send", "text": words, "words": words, "number": int(self.n1), "label": self.n1, "id": "d1", "version": self.cards["d1"][1]}
         self.assertEqual(self.type_line(words, self.shown("d1")), want)
         self.assertEqual(self.type_line(words, self.shown("d1", "d2")), want)  # its own card, not the last one given
 
     def test_two_sends_for_two_shown_cards_record_two_approvals(self):
         route = self.type_line(self.line, self.shown("d1", "d2", "d3"))
         self.assertEqual((route["route"], route["text"], route["words"]), ("sends", self.line, self.line))
-        self.assertEqual([(s["number"], s["id"], s["version"]) for s in route["sends"]], self.shown("d1", "d2"))
+        self.assertEqual([(s["label"], s["id"], s["version"]) for s in route["sends"]], self.shown("d1", "d2"))
         self.assert_nothing()  # routing records nothing
         self.assertEqual(route["run"][0], "fleet")
         allowed = base.rule_files("decide", shlex.join(route["run"]))
@@ -61,8 +61,8 @@ class Several(base.Base):
         self.assertEqual(out.count("OK approval"), 2)
         self.assertNotIn("NOTE", out)
         rows = self.approvals()
-        self.assertEqual([(r["id"], r["version"], r["number"], r["words"], r["typedLine"], r["by"], r["used"]) for r in rows],
-                         [(mid, v, n, "send %d" % n, self.line, "human", False) for n, mid, v in self.shown("d1", "d2")])
+        self.assertEqual([(r["id"], r["version"], r["label"], r["words"], r["typedLine"], r["by"], r["used"]) for r in rows],
+                         [(mid, v, n, "send %s" % n, self.line, "human", False) for n, mid, v in self.shown("d1", "d2")])
         self.assertEqual(len({r["approval"] for r in rows}), 2)
         shown = self.ledger()
         self.assertEqual([r["replies"] for r in rows], [shown[r["id"]]["sendPreview"]["replies"] for r in rows])
@@ -77,13 +77,13 @@ class Several(base.Base):
         self.assertEqual(len([r for r in self.approvals() if not r["used"]]), 2)
 
     def test_case_spacing_order_and_a_repeated_number(self):
-        for words in ("SEND %d  Send\t%d" % (self.n2, self.n1), "  send %d send %d send %d " % (self.n2, self.n1, self.n2)):
+        for words in ("SEND %s  Send\t%s" % (self.n2, self.n1), "  send %s send %s send %s " % (self.n2, self.n1, self.n2)):
             route = self.type_line(words, self.shown("d1", "d2"))
-            self.assertEqual((route["text"], route["words"]), (words, "send %d send %d" % (self.n2, self.n1)))
+            self.assertEqual((route["text"], route["words"]), (words, "send %s send %s" % (self.n2, self.n1)))
         self.desk("decide", *route["run"][1:])
         self.assertEqual([r["id"] for r in self.approvals()], ["d2", "d1"])
-        again = self.type_line("send %d send %d" % (self.n3, self.n3), self.shown("d3"))
-        self.assertEqual((again["route"], again["words"], again["id"]), ("send", "send %d" % self.n3, "d3"))
+        again = self.type_line("send %s send %s" % (self.n3, self.n3), self.shown("d3"))
+        self.assertEqual((again["route"], again["words"], again["id"]), ("send", "send %s" % self.n3, "d3"))
 
     def test_an_earlier_approval_is_kept_and_not_doubled(self):
         self.type_send(self.n1, self.cards["d1"][1], "d1")
@@ -97,17 +97,17 @@ class Several(base.Base):
     # ---- and what is refused whole
     def test_every_other_line_records_nothing(self):
         a, b = self.n1, self.n2
-        for words in ("send %d %d" % (a, b), "send all", "send", "send send", "send %d send" % a, "send send %d" % a,
-                      "send %d, send %d" % (a, b), "send %d and send %d" % (a, b), "send %d send %d please" % (a, b),
-                      "send %d send %d." % (a, b), "send %d send all" % a, "send %d send 0" % a, "send %d send 0%d" % (a, b),
-                      "send %dsend %d" % (a, b), "send %d sent %d" % (a, b),
-                      "send %d a" % a, "send %d yes" % a, "send %d\nsend %d" % (a, b), "send %d\u2028send %d" % (a, b),
-                      "send %d-%d" % (a, b), "send #%d send #%d" % (a, b)):
+        for words in ("send %s %s" % (a, b), "send all", "send", "send send", "send %s send" % a, "send send %s" % a,
+                      "send %s, send %s" % (a, b), "send %s and send %s" % (a, b), "send %s send %s please" % (a, b),
+                      "send %s send %s." % (a, b), "send %s send all" % a, "send %s send 0" % a, "send %s send 0%s" % (a, b),
+                      "send %ssend %s" % (a, b), "send %s sent %s" % (a, b),
+                      "send %s a" % a, "send %s yes" % a, "send %s\nsend %s" % (a, b), "send %s\u2028send %s" % (a, b),
+                      "send %s-%s" % (a, b), "send #%s send #%s" % (a, b)):
             with self.subTest(words):
                 self.assertIn("Nothing was approved", self.type_line(words, self.shown("d1", "d2"), rc=1))
                 self.approve_line(words, self.shown("d1", "d2"), rc=1)
-        for words in ("a", "yes", "send%d send%d" % (a, b), "%d %d" % (a, b), "a a", "ok", "please send %d send %d" % (a, b),
-                      "he said send %d send %d" % (a, b), "don't send %d send %d" % (a, b)):
+        for words in ("a", "yes", "send%s send%s" % (a, b), "%s %s" % (a, b), "a a", "ok", "please send %s send %s" % (a, b),
+                      "he said send %s send %s" % (a, b), "don't send %s send %s" % (a, b)):
             with self.subTest(words):
                 self.assertNotRegex(str(self.type_line(words, self.shown("d1", "d2"), rc=None)), r'"route": "sends?"')
                 self.approve_line(words, self.shown("d1", "d2"), rc=1)
@@ -116,13 +116,13 @@ class Several(base.Base):
     def test_a_number_without_its_own_card_is_named(self):
         (n1, _, v1), (n2, _, v2) = self.shown("d1", "d2")
         for cards, said in (
-                (self.shown("d1"), "Send %d needs its displayed draft preview" % n2),
-                (self.shown("d2"), "Send %d needs its displayed draft preview" % n1),
-                ([], "Send %d needs its displayed draft preview" % n1),
-                (self.shown("d1", "d3"), "Send %d needs" % n2),
-                (self.shown("d1", "d2") + [(n2, "d3", v2)], "Send %d was given with two different cards" % n2),
-                ([(n1, "d1", v1), (n2, "d1", v2)], "Send %d and send %d name the same draft d1" % (n1, n2)),
-                ([(n1, "d1", v1), (n2, "d2", "")], "Send %d: the displayed draft preview needs" % n2)):
+                (self.shown("d1"), "Send %s needs its displayed draft preview" % n2),
+                (self.shown("d2"), "Send %s needs its displayed draft preview" % n1),
+                ([], "Send %s needs its displayed draft preview" % n1),
+                (self.shown("d1", "d3"), "Send %s needs" % n2),
+                (self.shown("d1", "d2") + [(n2, "d3", v2)], "Send %s was given with two different cards" % n2),
+                ([(n1, "d1", v1), (n2, "d1", v2)], "Send %s and send %s name the same draft d1" % (n1, n2)),
+                ([(n1, "d1", v1), (n2, "d2", "")], "Send %s: the displayed draft preview needs" % n2)):
             with self.subTest(said):
                 out = self.type_line(self.line, cards, rc=1)
                 self.assertIn(said, out)
@@ -132,27 +132,27 @@ class Several(base.Base):
     def test_one_stale_card_refuses_the_line_and_is_named(self):
         self.draft("d2", text="Another text\n")  # the human saw the old one
         out = self.approve_two(rc=4)
-        self.assertIn("send %d (d2): " % self.n2, out)
+        self.assertIn("send %s (d2): " % self.n2, out)
         self.assertIn("Nothing on the line was approved", out)
         self.assert_nothing("edited")
         new, old = self.card("d2")[:2], self.cards["d2"]
-        self.assertIn("send %d (d2): " % old[0], self.approve_two(rc=4))  # the old version
+        self.assertIn("send %s (d2): " % old[0], self.approve_two(rc=4))  # the old version
         self.cards["d2"] = new
         self.assert_nothing("old card")
         mixed = [self.shown("d1")[0], (old[0], "d2", self.cards["d2"][1])]
-        self.assertIn("send %d (d2): " % old[0], self.approve_line(self.line, mixed, rc=1))  # an old number, a current version
+        self.assertIn("send %s (d2): " % old[0], self.approve_line(self.line, mixed, rc=1))  # an old number, a current version
         self.assert_nothing("old number")
         self.edit_ledger(lambda rows: rows["d1"]["sendPreview"].update(at="2026-01-01T00:00:00Z"))
-        line = "send %d send %d" % (self.cards["d2"][0], self.n1)
-        self.assertIn("send %d (d1): " % self.n1, self.approve_line(line, self.shown("d2", "d1"), rc=4))
+        line = "send %s send %s" % (self.cards["d2"][0], self.n1)
+        self.assertIn("send %s (d1): " % self.n1, self.approve_line(line, self.shown("d2", "d1"), rc=4))
         self.assert_nothing("expired card")
         self.cards["d1"] = self.card("d1")[:2]  # control: both cards are current
-        self.approve_line("send %d send %d" % (self.cards["d1"][0], self.cards["d2"][0]), self.shown("d1", "d2"))
+        self.approve_line("send %s send %s" % (self.cards["d1"][0], self.cards["d2"][0]), self.shown("d1", "d2"))
         self.assertEqual(len(self.approvals()), 2)
 
     def test_a_file_edited_after_the_card_refuses_the_line(self):
         (self.state / "outbox/bodies/d2.md").write_text("Slipped in\n")
-        self.assertIn("send %d (d2): " % self.n2, self.approve_two(rc=None))
+        self.assertIn("send %s (d2): " % self.n2, self.approve_two(rc=None))
         self.assertNotEqual(self.rc, 0)
         self.assert_nothing()
 
@@ -160,10 +160,10 @@ class Several(base.Base):
         two = self.shown("d1", "d2")
         for words, cards in ((self.line, self.shown("d1", "d2", "d3")),  # a third draft behind the human's line
                              (self.line, self.shown("d1", "d3")), (self.line, self.shown("d1")), (self.line, self.shown("d2", "d1")),
-                             ("send %d" % self.n1, two), (self.line + " send %d" % self.n3, two), (self.line, two + two[:1]),
+                             ("send %s" % self.n1, two), (self.line + " send %s" % self.n3, two), (self.line, two + two[:1]),
                              (self.line, [two[0], (self.n2, "d3", self.cards["d3"][1])]),  # another draft under that number
                              (self.line, [two[0], (self.n2, "d3", two[1][2])]), (self.line, [two[0], (self.n2, "d1", two[0][2])]),
-                             (self.line, [two[0], (self.n2, "d9", two[1][2])]), (self.line, [(two[0]), ("0%d" % self.n2,) + two[1][1:]])):
+                             (self.line, [two[0], (self.n2, "d9", two[1][2])]), (self.line, [(two[0]), ("0%s" % self.n2,) + two[1][1:]])):
             with self.subTest(words=words, cards=cards):
                 self.approve_line(words, cards, rc=None)
                 self.assertNotEqual(self.rc, 0)
@@ -198,7 +198,7 @@ class Several(base.Base):
     def test_one_card_needs_the_same_typed_turn_as_without_the_flag(self):
         self.sending(True, require_typed_turn=True)
         self.cards["d1"] = self.card("d1")[:2]  # another config, another card
-        path, words, one = self.state / "outbox/decide-turns.jsonl", "send %d" % self.cards["d1"][0], self.shown("d1")
+        path, words, one = self.state / "outbox/decide-turns.jsonl", "send %s" % self.cards["d1"][0], self.shown("d1")
         at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         path.write_text("".join(json.dumps({"id": i, "at": at, "text": t, "human": True}) + "\n"
                                 for i, t in (("t1", self.line), ("t2", words))))
@@ -214,7 +214,7 @@ class Several(base.Base):
         route = self.type_line(self.line, self.shown("d1", "d2"))
         self.draft("d2", text="Newer text\n")
         self.card("d2")
-        self.assertIn("send %d (d2): " % self.n2, self.desk("decide", *route["run"][1:], rc=4))
+        self.assertIn("send %s (d2): " % self.n2, self.desk("decide", *route["run"][1:], rc=4))
         self.assert_nothing()
 
     def test_a_shared_decision_id_still_spends_each_approval_alone(self):
@@ -227,7 +227,7 @@ class Several(base.Base):
 
     def test_sent_twice_on_one_line_is_still_no_record(self):
         before = self.ledger()
-        for words in ("sent %d sent %d", "confirm sent %d confirm sent %d", "not sent %d not sent %d"):
+        for words in ("sent %s sent %s", "confirm sent %s confirm sent %s", "not sent %s not sent %s"):
             route = self.type_line(words % (self.n1, self.n2), self.shown("d1", "d2"))
             self.assertEqual(route["route"], "decision")
         self.assertEqual(self.ledger(), before)
@@ -258,8 +258,8 @@ class Several(base.Base):
         self.desk("outbox", "outbox", "verify", "d4")
         self.cards["d4"] = self.card("d4")[:2]
         n4 = self.cards["d4"][0]
-        out = self.approve_line("send %d send %d" % (self.n1, n4), self.shown("d1", "d4"))
-        self.assertIn("NOTE send %d goes to the same chat as send %d" % (n4, self.n1), out)
+        out = self.approve_line("send %s send %s" % (self.n1, n4), self.shown("d1", "d4"))
+        self.assertIn("NOTE send %s goes to the same chat as send %s" % (n4, self.n1), out)
         self.send("d1")
         chat = self.tmp / "chat.json"  # what landed is a new message in that chat
         chat.write_text(json.dumps([{"id": "m1", "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "own": True,
@@ -272,7 +272,7 @@ class Several(base.Base):
         self.approve_two()
         self.send("d1")
         receipt = json.loads((self.bin / "receipt").read_text())
-        self.assertEqual(receipt["words"], "send %d" % self.n1)
+        self.assertEqual(receipt["words"], "send %s" % self.n1)
         self.assertNotIn("typedLine", receipt)
 
     # ---- the journal
@@ -309,7 +309,7 @@ class Several(base.Base):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.send("d1")
         path.write_bytes(b'{"broken')  # whose row it is can't be told: nothing is approved
-        self.approve_line("send %d send %d" % (self.n2, self.n3), self.shown("d2", "d3"), rc=1)
+        self.approve_line("send %s send %s" % (self.n2, self.n3), self.shown("d2", "d3"), rc=1)
         self.assertEqual(path.read_bytes(), b'{"broken')
 
     def test_a_linked_approvals_file_stays_linked(self):

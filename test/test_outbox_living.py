@@ -113,7 +113,8 @@ class Living(LivingBase):
         self.approve("c1")
         self.send("c1")
         new, _ = self.approve("d1")
-        self.assertNotEqual(new["number"], card["number"])
+        self.assertEqual(new["number"], card["number"])  # #950: same number, a new version
+        self.assertNotEqual(new["version"], card["version"])
         self.send("d1")
         self.assertEqual([x["id"] for x in self.sent()], ["c1", "d1"])
 

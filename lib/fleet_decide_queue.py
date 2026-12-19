@@ -985,14 +985,14 @@ def call_showing(shown):
     return bool(unreadable) or any(slots)
 
 
-SEND = r"send\s+([1-9][0-9]*)"
+SEND = r"send\s+(%s)" % fleet_decide_send.LABEL  # issue #950 (Q1331): a card label, 3 or 3b
 
 
 def several_sends(text):
     """The numbers of one line made only of `send N send M`, each once, in order. None for anything else."""
     if len(text.splitlines()) != 1 or not re.fullmatch(r"%s(?:\s+%s)+" % (SEND, SEND), text, re.I):
         return None
-    return list(dict.fromkeys(re.findall(SEND, text, re.I)))
+    return list(dict.fromkeys(n.lower() for n in re.findall(SEND, text, re.I)))
 
 
 def shown_card(number, cards):
@@ -1021,11 +1021,12 @@ def sends_route(words, numbers, cards):
             raise ValueError("Send %s and send %s name the same draft %s, so one of those cards is old. Nothing on the line "
                              "was approved." % (seen[draft_id], number, draft_id))
         seen[draft_id] = number
-        sends.append({"number": int(number), "id": draft_id, "version": version})
+        sends.append({"number": int(re.match(r"[0-9]+", number)[0]), "label": number, "id": draft_id,
+                      "version": version})
     plain = " ".join("send " + number for number in numbers)
     run = ["fleet", "outbox", "approve", "--words", plain]
     for send in sends:
-        run += ["--send-card", str(send["number"]), send["id"], send["version"]]
+        run += ["--send-card", send["label"], send["id"], send["version"]]
     print(json.dumps({"route": "sends", "text": words, "words": plain, "sends": sends, "run": run}))
     return 0
 
@@ -1043,13 +1044,14 @@ def route_input(words, context, shown, send_cards=None, card=None):
         several = several_sends(text) or []
         if len(several) > 1:
             return sends_route(words, several, send_cards or [])
-        send = re.fullmatch(r"send\s+([1-9]\d*)", "send " + several[0] if several else text, re.I)
+        send = re.fullmatch(SEND, "send " + several[0] if several else text, re.I)
         if not send:
             raise ValueError("Use send NUMBER for a displayed draft. For several, the line holds only send NUMBER send "
                              "NUMBER. Nothing was approved.")
-        draft_id, version = shown_card(send[1], send_cards or [])
-        print(json.dumps({"route": "send", "text": words, "words": "send " + send[1], "number": int(send[1]),
-                          "id": draft_id, "version": version}))
+        ref = send[1].lower()
+        draft_id, version = shown_card(ref, send_cards or [])
+        print(json.dumps({"route": "send", "text": words, "words": "send " + ref,
+                          "number": int(re.match(r"[0-9]+", ref)[0]), "label": ref, "id": draft_id, "version": version}))
         return 0
     sent = fleet_decide_send.sent_route(words, mesh.state_dir(), lambda: call_showing(shown))
     if sent:
