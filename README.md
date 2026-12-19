@@ -438,9 +438,15 @@ non-Claude CLI is refused. Use `--needs browser,monitor` or repeat the flag to r
 use computer use on this Mac. It follows the monitor rule for the CLI. Before anything starts, and under a lock, it
 refuses a second live desktop lane, a non-tmux transport, a goal file with no `desktop.apps`, a reopen or move,
 Claude Code older than 2.1.353, and a host older than macOS 14. `fleet reopen` and `fleet move` refuse a desktop lane.
-`fleet desktop check [--goal FILE]` runs the same checks read-only. Today the lane itself is still an ordinary worker
-lane: computer use, the action gate and the Terminal.app desk server are later steps, and the kit never reads or
-changes macOS privacy permissions.
+`fleet desktop check [--goal FILE]` runs the same checks read-only. A launch that passes runs `open -a Terminal` on
+`$FLEET_STATE/desktop/<name>/terminal.command`, which starts the lane's own tmux server (`tmux -L fleet-desk`, or
+`FLEET_DESK_TMUX_SOCKET`) with claude in it, so macOS charges it to Terminal.app. The lane's pane in the fleet layout is
+a client of that session (`tmux -L fleet-desk attach -t =<name>`), so `fleet attach`, wakes and captures work as for any
+lane. Claude gets only `--tools Read`, `--strict-mcp-config` and the fleet server (computer use is Claude Code's own
+built-in server), no kit plugin, and a hook on every tool call from `roles/desktop.need.claude.json`. That hook runs
+the action gate, which is a later step: until it lands every tool call of a desktop lane is blocked. Also refused:
+`--needs desktop,browser`, and direct MCP servers on a desktop lane. The kit never reads or changes macOS privacy
+permissions.
 
 **Where a lane's CLI came from (issue #754).** `launch/<name>.launch.json` and the roster row record `cliSource`:
 `flag` (`--cli`), `roles.toml` (the file's `[cli]` value), `kit` (no value in the file: Claude), or `fallback`, with

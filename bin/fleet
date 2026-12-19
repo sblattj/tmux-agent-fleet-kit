@@ -365,6 +365,7 @@ ROOT=$(cd "$BINDIR/.." && pwd -P)
 . "$ROOT/lib/fleet_node_candidates.sh"  # fleet_node_find: the login shell's node, else fnm, nvm, Homebrew (#473)
 . "$ROOT/lib/fleet_procs.sh"  # stop_procs / reap_procs: a lane's own process tree, shared with fleet park (#479)
 . "$ROOT/lib/fleet_tmux_pane.sh"  # tm_new_pane: a pane tmux fails to fork is retried for FLEET_PANE_RETRY s (#190)
+. "$ROOT/lib/fleet_desktop_launch.sh"  # --needs desktop: the Terminal.app desk server, its client pane, hands-only flags (#935)
 
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 # issue #679: a launch that fails after it wrote the roster row puts back the cli, session and settings the row had
@@ -387,7 +388,7 @@ launch_rollback() {
       "$(jq -r '.cli // "?"' <<< "$patch")" "$(jq -r '.session_id // "none"' <<< "$patch")" "$LAUNCH_ROLLBACK_NAME" >&2
   fi
 }
-die() { printf 'FAIL %s\n' "$*" >&2; launch_rollback; desktop_lock_release; exit 1; }
+die() { printf 'FAIL %s\n' "$*" >&2; launch_rollback; desktop_abort; desktop_lock_release; exit 1; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 now_ms() { # ms epoch, floored (never rounded up, so "created at or after it" holds for anything made later)
   if [ -n "${EPOCHREALTIME:-}" ]; then local e=${EPOCHREALTIME/[.,]/}; printf '%s\n' "${e:0:13}"
@@ -1334,6 +1335,8 @@ cmd_launch() {
       *) die "unknown --needs $need1 (browser, monitor, desktop)" ;;
     esac
   done
+  # issue #935: a desktop lane has only Read and its MCP servers; the browser tools would be a second pair of hands
+  [ "$browser_needed:$desktop_needed" != 1:1 ] || die "--needs desktop takes no browser: a desktop lane drives apps through computer use only (docs/design/needs-desktop-host-lane.md)"
   # issue #754: clisrc says where the CLI came from (flag, roles.toml, kit, fallback, roster) and goes on the roster row
   # and launch.json with clireason. A fallback (the configured CLI could not be used) prints one `fleet: CLI fallback:`
   # line; a caller that resolved the default itself (pr-loop) passes --cli-source roles.toml|kit|fallback with --cli.
@@ -1887,6 +1890,8 @@ cmd_launch() {
     fi
     # agy attaches them through a per-lane agent (issue #666, the agy branch below); kiro has no per-launch way
     case $cli in kiro) [ -z "$mcpnames" ] || printf 'warn: direct MCP servers (%s) are not attached on --cli %s: add them to its own MCP config\n' "$mcpnames" "$cli" >&2; mcpnames= ;; esac
+    # issue #935: a desktop lane's MCP file holds the fleet server only (its hands are computer use)
+    [ "$desktop_needed" = 0 ] || [ -z "$mcpnames" ] || die "--needs desktop: direct MCP servers ($mcpnames) are not allowed on a desktop lane; drop them with --mcp-only or the role's mcp.json"
   fi
   # Each lane gets its own goal file path, so strip an inherited value before applying the lane environment.
   local strip="$STRIP FLEET_GOAL_FILE FLEET_LIFECYCLE_LOCK FLEET_MOVE_STAGE FLEET_MOVE_RESUME"
@@ -1940,7 +1945,7 @@ cmd_launch() {
 
   local rdir=$ROOT/roles
   [ -f "$rdir/$role.md" ] || die "role file missing: $rdir/$role.md"
-  local first= cmd= extra= exports= rflags= pre= cenv=() occ= selected_profile= agyadir= agyagent= agytext=
+  local first= cmd= extra= exports= rflags= pre= cenv=() occ= selected_profile= agyadir= agyagent= agytext= dmcp=
   case $cli in
     claude)
       [ -f "$rdir/$role.claude.json" ] || die "role file missing: $rdir/$role.claude.json"
@@ -1981,6 +1986,9 @@ cmd_launch() {
             + (if $ttl == "" then {} else {CLAUDE_CODE_PROMPT_CACHE_TTL: $ttl} end))}
         + (if $lrs == 1 then {autoContinueAtUsageLimit: false} else {} end)' "$rdir/$role.claude.json") \
         || die "could not build the lane settings from $rdir/$role.claude.json"
+      if [ "$desktop_needed" = 1 ]; then  # issue #935: the action gate on every tool, after the role's own hooks
+        rsetjson=$(desktop_settings_merge <<< "$rsetjson") || die "could not merge roles/desktop.need.claude.json into the lane settings"
+      fi
       # Only Claude Code's managed settings rank above --settings; one that lifts the cap refuses the launch (#704).
       python3 "$ROOT/lib/fleet_compact_cap.py" claude-managed \
         || die "--cli claude: launch refused, managed settings would lift this lane's 200000-token compaction cap (the line above names the file, #704)"
@@ -2006,6 +2014,10 @@ cmd_launch() {
           pmcp=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli claude "${mcpargs[@]}" --base "$pmcp" 2>&1) || die "direct MCP: ${pmcp#FAIL }"
         fi
         rflags="$rflags --tools Read,Grep,Glob,WebFetch --strict-mcp-config --mcp-config $(printf '%q' "$pmcp")"
+      elif [ "$desktop_needed" = 1 ]; then # issue #935: hands only. Read, the fleet server and computer use; no plugin
+        # (its skills and hooks would add tools), so the kit's mesh comes from the launcher's own entry
+        dmcp=$(desktop_mcp_json)
+        rflags="$rflags$(desktop_claude_flags "$dmcp")"
       else
         # issue #79: the kit as a plugin, in place from this checkout, so the lane has the fleet:<name> skills with no
         # install; it replaces an installed copy of the plugin for this session. Probe gets no plugin (above).
@@ -2481,6 +2493,19 @@ fl "$name exited rc=\$rc"
 exit \$rc
 EOF
 )
+  # issue #935: a desktop lane's CLI runs in the desk server Terminal.app starts (lane.sh, outside launch/), and
+  # launch/<name>.sh becomes the fleet pane's client of that session (lib/fleet_desktop_launch.sh)
+  local dkdir= dkterm= dklane= dkbody= dkterms=
+  if [ "$desktop_needed" = 1 ]; then
+    dkdir=$(desktop_dir "$name"); dkterm=$dkdir/terminal.command; dklane=$dkdir/lane.sh
+    dkbody="#!/usr/bin/env bash
+# the desk tmux server's pane: TMUX there names the desk server, so it goes, and tmux calls go to the fleet's dir
+unset TMUX TMUX_PANE
+$(desktop_tmpdir_line)
+${body#*$'\n'}"
+    body=$(desktop_client_script "$name" "$dir" "$STATE/log/fleet.log")
+    dkterms=$(desktop_terminal_script "$name" "$dir" "$dklane")
+  fi
 
   local q_sh tmcmd tmprefix=tmux
   q_sh=$(printf '%q' "$sh")
@@ -2501,6 +2526,12 @@ EOF
     printf '## cli %s source=%s%s\n' "$cli" "$clirecsrc" "${clireason:+ reason=$clireason}"  # issue #754
     [ -z "$decisionsjson" ] || jq -r '"## decisions \(.decisionIds | join(",")) source=\(.decisionSource)"' <<< "$decisionsjson"  # issue #854
     printf '## script %s\n%s\n' "$sh" "$body"
+    if [ "$desktop_needed" = 1 ]; then
+      printf '## desktop terminal %s\n%s\n' "$dkterm" "$dkterms"
+      printf '## desktop open open -a Terminal %s\n' "$dkterm"
+      printf '## desktop lane %s\n%s\n' "$dklane" "$dkbody"
+      printf '## desktop mcp (inline --mcp-config)\n%s\n' "$dmcp"
+    fi
     [ "$transport" != acp ] || printf '## acp config %s\n%s\n' "$STATE/acp/$name.config.json" "$acpcfg"
     if [ -n "$text" ]; then printf '## prompt %s (%s chars)\n%s\n' "$txt" "${#text}" "$text"; fi
     [ -z "$longfile" ] || printf '## long prompt %s (the lane gets a short prompt that names this file%s)\n' "$longfile" \
@@ -2559,6 +2590,17 @@ EOF
     [ ! -f "$transcript" ] || goal_offset=$(wc -c < "$transcript" | tr -d ' ')
   fi
   [ "$cli" != opencode ] || t0ms=$(now_ms)  # issue #104: a fresh opencode lane's own session is created after this
+  local dkpid=
+  if [ "$desktop_needed" = 1 ]; then # issue #935: Terminal.app starts the desk server; the fleet pane attaches to it
+    (umask 077; mkdir -p "$dkdir") || die "could not make $dkdir"
+    printf '%s\n' "$dkbody" > "$dklane" && printf '%s\n' "$dkterms" > "$dkterm" && chmod 700 "$dkterm" \
+      || die "could not write $dkterm"
+    if [ -n "$gpath" ] && [ -f "$gpath" ]; then
+      desktop_pin_json "$name" "$gpath" > "$dkdir/launch.json" 2>/dev/null || rm -f "$dkdir/launch.json"
+    fi
+    desktop_arm "$name"
+    dkpid=$(desktop_start "$name" "${FLEET_DESKTOP_START_TIMEOUT:-30}") || die "--needs desktop: the desk session did not start"
+  fi
   if [ -n "$split" ]; then
     tm_new_pane split-window -d $splitflags -P -F '#{pane_id}' -t "$splitpane" -c "$dir" "bash $q_sh" \
       || die "tmux split-window failed: ${TMERR:-no error text}"
@@ -2608,6 +2650,9 @@ EOF
   if [ -n "$needs" ]; then
     roster_merge "$name" "$(jq -n --arg needs "$needs" '{needs:$needs}')"
   fi
+  if [ "$desktop_needed" = 1 ]; then # issue #935: where the claude runs, for park, tick and doctor (B2b)
+    roster_merge "$name" "$(jq -nc --arg s "$(desktop_socket)" --arg n "$name" --arg d "$dkdir" '{desktop:{socket:$s, session:$n, dir:$d}}')"
+  fi
   desktop_lock_release  # issue #935: the row now says needs=desktop, so the next launch's live-lane check sees this one
   local goal=n/a
   if [ "$mode" = goal ]; then goal=unverified; fi
@@ -2616,7 +2661,7 @@ EOF
 
   if [ "$noproof" = 0 ] || { [ "$cli" = codex ] && [ "$mode" = goal ]; }; then
     case $cli in
-      claude) proof_claude "$name" "$sid" "$pane" "$mode" "${panepid:-}" "$goal_offset" ;;
+      claude) proof_claude "$name" "$sid" "$pane" "$mode" "${dkpid:-${panepid:-}}" "$goal_offset" ;;  # desktop: the desk pane's tree (#935)
       codex) proof_codex "$name" "$pane" "$dir" "$mode" "$sid" "$txt" "$move_stage" "$role" ;;
       opencode) proof_opencode "$name" "$port" "$dir" "$mode" "$sid" "$t0ms" "$pane" "$model" "$logat" "$ocgen" ;;
       kiro) proof_kiro "$name" "$pane" "${panepid:-}" "$mode" "$sid" "$goal_offset" ;;
@@ -2630,6 +2675,7 @@ EOF
     die "the $cli CLI of $name could not be started (rc 126 or 127 in $STATE/log/fleet.log); run bash $sh to see why"
   fi
   roster_merge "$name" '{"launchPending":false}'
+  DESKTOP_STARTED=  # the lane is up: a later failure is the lane's, not this launch's
   printf 'OK %s cli=%s mode=%s pane=%s session=%s goal=%s\n' "$name" "$cli" "$mode" "$pane" "${sid:-pending}" "$goal"
 }
 

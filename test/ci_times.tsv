@@ -582,3 +582,4 @@ test_own_tmux_guard.py	8.0
 test_bootstrap_windows.sh	55.0
 test_reopen_keeps_needs.sh	7.0
 test_needs_desktop.sh	16.0
+test_needs_desktop_launch.sh	20.0
