@@ -19,9 +19,10 @@ import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, "lib"))
+sys.path[:0] = [os.path.join(ROOT, "lib"), os.path.join(ROOT, "test")]
 FLEARN = os.path.join(ROOT, "bin", "fleet-learn")
 
+import drop_lane_env  # noqa: E402,F401  (first: a lane's FLEET_NAME makes the human-only verbs refuse)
 import fleet_learn as fl  # noqa: E402
 import fleet_learn_lesson as les  # noqa: E402
 import fleet_learn_zoom as zoom  # noqa: E402

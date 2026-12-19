@@ -24,7 +24,8 @@ TAURI = os.path.join(ROOT, "ui", "src-tauri")
 MAIN_RS = os.path.join(TAURI, "src", "main.rs")
 CONF = os.path.join(TAURI, "tauri.conf.json")
 LOADER = os.path.join(TAURI, "loader", "index.html")
-sys.path.insert(0, LIB)
+sys.path[:0] = [LIB, os.path.join(ROOT, "test")]
+import drop_lane_env  # noqa: E402,F401  (first: a lane's FLEET_NAME makes the human-only verbs refuse)
 import fleet_app as fa  # noqa: E402
 
 
