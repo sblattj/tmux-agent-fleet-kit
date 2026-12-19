@@ -1,0 +1,472 @@
+{
+ "source": "sblattj/tmux-agent-fleet-kit tests run 49166167194 attempt 1",
+ "run": {
+  "id": 49166167194,
+  "name": "tests",
+  "event": "schedule",
+  "status": "completed",
+  "conclusion": "cancelled",
+  "run_attempt": 1,
+  "head_branch": "main"
+ },
+ "jobs": [
+  {
+   "id": 151246098260,
+   "name": "suite (ubuntu-latest, 9/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098436,
+   "name": "suite (ubuntu-latest, 3/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098441,
+   "name": "suite (ubuntu-latest, 4/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098444,
+   "name": "suite (macos-latest, 4/5)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098449,
+   "name": "suite (macos-latest, 1/5)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098458,
+   "name": "suite (ubuntu-latest, 17/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098462,
+   "name": "suite (ubuntu-latest, 2/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098463,
+   "name": "suite (ubuntu-latest, 11/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098464,
+   "name": "suite (ubuntu-latest, 15/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098466,
+   "name": "suite (ubuntu-latest, 16/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098470,
+   "name": "suite (macos-latest, 2/5)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098474,
+   "name": "suite (ubuntu-latest, 24/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098479,
+   "name": "suite (ubuntu-latest, 5/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098482,
+   "name": "suite (ubuntu-latest, 1/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098489,
+   "name": "suite (macos-latest, 3/5)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098494,
+   "name": "suite (ubuntu-latest, 7/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098510,
+   "name": "suite (ubuntu-latest, 8/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098512,
+   "name": "suite (ubuntu-latest, 26/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098536,
+   "name": "suite (ubuntu-latest, 18/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098541,
+   "name": "suite (ubuntu-latest, 23/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098556,
+   "name": "suite (ubuntu-latest, 19/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098558,
+   "name": "suite (ubuntu-latest, 25/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098561,
+   "name": "suite (ubuntu-latest, 20/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098566,
+   "name": "suite (ubuntu-latest, 10/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098567,
+   "name": "suite (ubuntu-latest, 22/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098570,
+   "name": "suite (macos-latest, 5/5)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098584,
+   "name": "suite (ubuntu-latest, 6/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098601,
+   "name": "suite (ubuntu-latest, 21/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098626,
+   "name": "suite (ubuntu-latest, 14/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098632,
+   "name": "suite (ubuntu-latest, 13/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246098719,
+   "name": "suite (ubuntu-latest, 12/26)",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "started_at": "2026-12-13T21:27:49Z",
+   "completed_at": "2026-12-13T21:29:11Z",
+   "steps": []
+  },
+  {
+   "id": 151246562042,
+   "name": "suite complete",
+   "status": "completed",
+   "conclusion": "failure",
+   "runner_id": 1000015687,
+   "runner_name": "GitHub Actions 1000015687",
+   "started_at": "2026-12-13T21:31:18Z",
+   "completed_at": "2026-12-13T21:31:24Z",
+   "steps": [
+    "Set up job",
+    "Run actions/checkout@v7",
+    "Run actions/download-artifact@v8",
+    "Every test file ran exactly once per system and passed",
+    "Run actions/upload-artifact@v7",
+    "Post Run actions/checkout@v7",
+    "Complete job"
+   ]
+  }
+ ],
+ "annotations": {
+  "151246098260": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098436": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098441": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098444": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098449": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098458": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098462": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098463": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098464": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098466": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098470": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098474": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098479": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098482": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098489": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098494": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098510": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098512": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098536": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098541": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098556": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098558": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098561": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098566": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098567": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098570": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098584": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098601": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098626": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098632": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246098719": [
+   "The run was canceled by @sblattj."
+  ],
+  "151246562042": [
+   "Process completed with exit code 1."
+  ]
+ }
+}

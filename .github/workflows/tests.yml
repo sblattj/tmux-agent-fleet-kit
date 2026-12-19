@@ -23,7 +23,8 @@
 #   --expect together: test/test_ci_parts.py compares them, for all four shapes.
 # - Every part runs at -j 4, or a manual run's input jobs: the split weighs the quiet file by -j, so every part of one
 #   run needs the same -j. The Linux test step prints how idle the CPUs were.
-# - A part GitHub found no runner for shows as cancelled: "Re-run failed jobs" runs that part and the check again.
+# - A part GitHub found no runner for shows as cancelled: rerun-no-runner.yml re-runs the failed jobs (that part and
+#   the check) by itself, at most twice a run and never for a run a person cancelled (#943).
 # - Every push to main gets a finished run: pushes never cancel or replace each other (see concurrency below).
 # - Tools the tests use are installed, then checked: a missing one fails the job here instead of letting the tests
 #   that need it skip.
