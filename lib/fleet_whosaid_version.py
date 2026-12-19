@@ -33,6 +33,7 @@ STAGE_FILE = ((1, 65, 0), "adapter.%s", "drafts stage-file")
 SEND_SNAPSHOT = ((1, 65, 0), "send.command", "drafts send --snapshot")
 POSTED = ((1, 66, 0), "adapter.posted", "drafts posted")
 ARRIVED = ((1, 68, 0), "adapter.arrived", "drafts arrived")
+TEAMS_FIND = ((1, 77, 0), "replies.teams.find", "teams find")  # issue #948: a chat looked for by its members
 
 
 def config_path():
@@ -79,6 +80,12 @@ def needs(cfg):
             found.append(POSTED)
         if key == "arrived":
             found.append(ARRIVED)
+    rp = cfg.get("replies") if isinstance(cfg.get("replies"), dict) else {}
+    teams = rp.get("teams") if isinstance(rp.get("teams"), dict) else {}
+    p, rest = program(teams.get("find"))
+    if is_whosaid(p) and rest[:2] == ["teams", "find"]:
+        prog = prog or p
+        found.append(TEAMS_FIND)
     p, rest = program(sd.get("command"))
     if is_whosaid(p):
         prog = prog or p

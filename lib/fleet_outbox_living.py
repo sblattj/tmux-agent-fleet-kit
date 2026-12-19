@@ -833,11 +833,15 @@ def snapshot_command(command):
 def stages_on_send(cfg, m):
     """Issue #629: under the whosaid format a Teams draft that lives only in this ledger has no whosaid draft to send,
     so on send N OUTBOX stages that exact text with `drafts stage-file`, then sends it with `drafts send --snapshot`
-    through whosaid's compose-box checks. Only for whosaid's own `drafts send` and a draft with a thread."""
+    through whosaid's compose-box checks. Only for whosaid's own `drafts send` and a draft with a thread, or (#948,
+    whosaid 1.77.0) one for a chat that doesn't exist yet, named by its members: whosaid stages it into New message to
+    exactly them and the send makes the chat."""
     command = cfg["send"]["command"] or []
+    thread = m.get("threadId") if m is not None else None
     return bool(m is not None and cfg["adapter"]["format"] == "whosaid" and local(m) and m.get("app") == "teams"
-                and m.get("app") not in cfg["sendBuiltin"] and isinstance(m.get("threadId"), str)
-                and m["threadId"].strip() and stage_file_argv(cfg["adapter"])
+                and m.get("app") not in cfg["sendBuiltin"]
+                and (isinstance(thread, str) and thread.strip() or thread is None and bool(m.get("members")))
+                and stage_file_argv(cfg["adapter"])
                 and any(command[i:i + 2] == ["drafts", "send"] for i in range(len(command))))
 
 
