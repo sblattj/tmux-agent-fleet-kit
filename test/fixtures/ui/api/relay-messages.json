@@ -25,7 +25,7 @@
    "relay": "demo",
    "from_lane": "ROUTE",
    "to_lane": "ROUTE",
-   "status": "sent",
+   "status": "delivered",
    "line": "please send the sample data"
   },
   {

@@ -38,7 +38,7 @@ describe("health handshake", () => {
 
   test("an API version other than 1 shows hub too old", async () => {
     render(<App api={hub({ api: 2 })} />);
-    const bar = await screen.findByRole("status");
+    const bar = (await screen.findByText(/Hub too old/)).closest('[role="status"]') as HTMLElement;
     expect(bar.textContent).toContain("Hub too old");
     expect(bar.textContent).toContain("v2");
   });

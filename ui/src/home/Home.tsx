@@ -15,6 +15,7 @@ import {
 } from "../api/types";
 import { DecideChat } from "./centre/DecideChat";
 import { DecideComposer } from "./centre/DecideComposer";
+import { fillDraft } from "./centre/fill";
 import { Sessions } from "./left/Sessions";
 import { Waiting } from "./left/Waiting";
 import { mergePage } from "./mergePage";
@@ -116,9 +117,10 @@ export function Home(p: HomeProps): JSX.Element {
     return r;
   };
 
-  // A click on a draft never wipes the human's own words: it fills an empty box, or replaces an earlier "send N".
-  const fill = (next: string) => {
-    if (/^\s*(send(\s+\w+)?)?\s*$/i.test(p.text)) p.onText(next);
+  // A click on a draft never wipes the human's own words (null then).
+  const fill = (draft: string) => {
+    const next = fillDraft(p.text, draft);
+    if (next !== null) p.onText(next);
   };
 
   const deskLane = p.lanes?.lanes.find((l) => l.name === desk);
