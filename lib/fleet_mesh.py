@@ -3842,7 +3842,8 @@ def rearm_reason(frm, text, marker):
     calls = [q for q in (marker.get("calls") or []) if isinstance(q, str) and q]
     if holds and calls and all(q in holds for q in calls):
         # issue #368: a wait on ROUTE holds alone (fleet-goal wait --on ROUTE) re-arms only on a message from ROUTE
-        owners = set(orch_name() if o == "ROUTE" else o for o in holds.values())
+        # issue #962: an outside hold (a PR push, a person's reply) is re-armed by ROUTE relaying it, as a ROUTE hold
+        owners = set(orch_name() if o in ("ROUTE", "outside") else o for o in holds.values())
         sender = RETIRED_DESKS.get(frm, frm)
         return "from %s" % frm if sender in owners or frm in owners else None
     if frm in (desk_name(), orch_name()) or frm in RETIRED_DESKS:

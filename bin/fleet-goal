@@ -16,6 +16,10 @@
 #                                       a message from ROUTE re-arms a wait on holds alone (#368). --resource tags the
 #                                       hold with what it waits for (test-slot): fleet tick lists each resource's
 #                                       waiters oldest first, and rechecks any hold 2h old with ROUTE and DECIDE (#713)
+#   fleet-goal wait <goal.json> --on outside --reason "<what>" [--blocks ID,ID]
+#                                       a wait on someone outside the fleet (a PR push, a person's reply): the same
+#                                       hold with on "outside", which tick lists but never rechecks; a repeat with the
+#                                       reason of an open ROUTE hold moves that hold to outside in place (#962)
 # goal: a string, or an object with title/objective. phases[]: each needs an id. openCalls[]: calls waiting on the
 # decisions desk (legacy name openForHuman is still read).
 # Optional keepTools: ["Workflow"|"ScheduleWakeup"|"ReportFindings"|"all"] keeps those tools in a claude
@@ -34,7 +38,7 @@
 # Needs python3 (stdlib only). Portable to bash 3.2 and 5.
 set -eu
 
-usage() { sed -n '2,20p' "$0"; }
+usage() { sed -n '2,24p' "$0"; }
 
 [ $# -ge 1 ] || { usage; exit 2; }
 
@@ -404,7 +408,8 @@ def closed_without_answer(ids):
     return out
 
 
-HOLD_ON = ('ROUTE',)  # issue #368: whose hold a lane may wait on with --on (DECIDE calls and AUTH asks have their own)
+HOLD_ON = ('ROUTE', 'outside')  # issue #368: whose hold a lane may wait on with --on (DECIDE calls and AUTH asks have
+# their own); issue #962: outside is someone outside the fleet, listed by tick but never rechecked with ROUTE
 
 
 def is_hold(q):
@@ -414,12 +419,18 @@ def is_hold(q):
 def add_hold(path, d, on, reason, blocks, resource=None):
     """Issue #368: record (once) an open hold item R<n> on `on` in the goal file; returns the possibly edited d.
     Without --blocks it blocks every phase and gate not yet in done[]. An open hold with the same on and reason is
-    reused, so a repeated wait never adds a second one."""
+    reused, so a repeated wait never adds a second one; issue #962: one with the same reason on another owner is moved
+    to `on` in place (a lane re-records its ROUTE hold as outside), keeping its id, blocks and at."""
     ok = open_key(d)
     items = d.setdefault(ok, [])
     for q in items:
-        if is_hold(q) and q.get('on') == on and q.get('question') == reason \
-                and str(q.get('status', '')).lower() in WAIT_OPEN:
+        if is_hold(q) and q.get('question') == reason and str(q.get('status', '')).lower() in WAIT_OPEN:
+            if q.get('on') == on:
+                return d
+            was, q['on'] = q.get('on'), on
+            d.setdefault('changelog', []).append({'at': now(), 'change': 'hold %s moved from %s to %s: %s'
+                                                  % (q.get('id'), was, on, reason), 'why': 'fleet-goal wait --on %s' % on})
+            write_goal(path, d, 'move the hold')
             return d
     done = done_ids(d)
     if blocks is None:
@@ -435,6 +446,12 @@ def add_hold(path, d, on, reason, blocks, resource=None):
     items.append(q)
     d.setdefault('changelog', []).append({'at': t, 'change': 'hold R%d on %s: %s' % (n, on, reason),
                                          'why': 'fleet-goal wait --on %s' % on})
+    write_goal(path, d, 'record the hold')
+    return d
+
+
+def write_goal(path, d, what):
+    """Write d over path only when it still validates; else NOT WAITING, exit 1, the old file kept."""
     tmp = '%s.%d.tmp' % (path, os.getpid())
     with open(tmp, 'w') as fh:
         json.dump(d, fh, indent=2)
@@ -442,10 +459,9 @@ def add_hold(path, d, on, reason, blocks, resource=None):
     why = validate(tmp)
     if why:
         os.remove(tmp)
-        print('NOT WAITING: the hold would break the goal file: %s' % why)
+        print('NOT WAITING: the hold would break the goal file (%s): %s' % (what, why))
         sys.exit(1)
     os.rename(tmp, path)
-    return d
 
 
 def wait_why_not_owner(path):
@@ -493,18 +509,21 @@ def cmd_would_wait(args):
 
 def cmd_wait(args):
     if not args or args[0].startswith('--'):
-        die('usage: fleet-goal wait <goal.json> [--on ROUTE --reason "<what>" [--blocks ID,ID] [--resource KEY]]')
+        die('usage: fleet-goal wait <goal.json> [--on ROUTE|outside --reason "<what>" [--blocks ID,ID] [--resource KEY]]')
     path = args[0]
     fl = parse_flags(args[1:], ('--on', '--reason', '--blocks', '--resource'))
     if ('--reason' in fl or '--blocks' in fl or '--resource' in fl) and '--on' not in fl:
-        die('--reason, --blocks and --resource go with --on ROUTE')
+        die('--reason, --blocks and --resource go with --on ROUTE or --on outside')
     if '--resource' in fl and not re.match(r'^[A-Za-z0-9_.:-]+$', fl['--resource']):
         die('--resource takes a key like test-slot (letters, digits, _ . : -), not %s' % fl['--resource'])
     if '--on' in fl:
+        if fl['--on'] == 'outside' and '--resource' in fl:  # issue #962: resources are granted by ROUTE
+            die('--resource goes with --on ROUTE: a resource queue is for what ROUTE grants, not an outside wait')
         if fl['--on'] not in HOLD_ON:
-            die('--on takes ROUTE (a DECIDE call or an AUTH ask goes in openCalls as Q<n> or A<n>), not %s' % fl['--on'])
+            die('--on takes ROUTE or outside (a DECIDE call or an AUTH ask goes in openCalls as Q<n> or A<n>), not %s'
+                % fl['--on'])
         if not fl.get('--reason', '').strip():
-            die('--on ROUTE needs --reason "<what ROUTE must say>", e.g. --reason "PUBLISH GO"')
+            die('--on %s needs --reason "<what you wait for>", e.g. --reason "PUBLISH GO"' % fl['--on'])
     why = validate(path)
     if why:
         print('NOT WAITING: the goal file fails its check: %s' % why)

@@ -15,7 +15,10 @@ in its goal file and parks. If ROUTE misses the message that should answer it, t
                                 (prLoop.key) whose loop is done (its PR merged or closed). At most once per hold per
                                 2h; the last send of each hold is kept in $FLEET_STATE/hold-recheck.json. Prints one
                                 line per send.
-  fleet_hold_recheck.py queue   who waits on each resource (--resource KEY), oldest first, one line per resource
+                                A hold on someone outside the fleet (`fleet-goal wait --on outside`, issue #962: a PR
+                                author's push, a person's reply) is never sent: ROUTE cannot answer it.
+  fleet_hold_recheck.py queue   who waits on each resource (--resource KEY), oldest first, one line per resource, then
+                                one "OUTSIDE <lane> R<n>: <reason> (<age>), not rechecked" line per outside hold
   fleet_hold_recheck.py holds   the open holds as JSON (for tests and tools)
 """
 import fcntl
@@ -30,6 +33,7 @@ from fleet_probe import to_epoch  # noqa: E402
 
 RECHECK_AFTER = 2 * 3600  # a hold this old is rechecked, and again at most every RECHECK_AFTER
 OPEN = ("open", "waiting", "pending")
+HOLD_ON = ("ROUTE", "outside")  # bin/fleet-goal HOLD_ON; outside holds are listed, never sent (issue #962)
 DESK_ROLES = ("route", "decide", "watch", "learn", "auth", "browse", "listen", "outbox", "inbox")
 RETIRED = ("done", "archived", "retired")  # fleet retire (issue #710) sets done
 DIGEST_MAX = 400  # the HOLDS-DUE digest stays one short line; past this it ends with "+N more"
@@ -52,8 +56,8 @@ def age_text(secs):
 
 
 def holds(now=None, roster=None, state=None):
-    """Every open hold on ROUTE in a worker's goal file whose row is not retired: dicts with lane, id, reason,
-    resource, at (epoch, None when unreadable) and age (seconds or None)."""
+    """Every open hold (on ROUTE or outside) in a worker's goal file: dicts with lane, id, on, reason, resource, at
+    (epoch, None when unreadable), age (seconds or None), status and dead (why it is dead, or None)."""
     now = time.time() if now is None else now
     state = state or mesh.state_dir()
     roster = mesh.load_roster() if roster is None else roster
@@ -72,12 +76,12 @@ def holds(now=None, roster=None, state=None):
             continue
         items = g.get("openCalls", g.get("openForHuman"))
         for q in items if isinstance(items, list) else []:
-            if not (isinstance(q, dict) and str(q.get("on", "")) == "ROUTE"
+            if not (isinstance(q, dict) and str(q.get("on", "")) in HOLD_ON
                     and str(q.get("status", "")).lower() in OPEN and q.get("id")):
                 continue
             dead = "lane retired (status %s)" % entry.get("status") if retired else dead_wait(g, q, loops)
             at = to_epoch(q.get("at")) if isinstance(q.get("at"), str) else None
-            out.append({"lane": name, "id": str(q["id"]), "reason": str(q.get("question") or "").strip(),
+            out.append({"lane": name, "id": str(q["id"]), "on": str(q["on"]), "reason": str(q.get("question") or "").strip(),
                         "resource": str(q.get("resource") or "").strip() or None, "at": at,
                         "age": max(0, round(now - at)) if at is not None else None,
                         "status": entry.get("status"), "dead": dead})
@@ -126,7 +130,7 @@ def queues(hs):
     """resource -> its holds, oldest first (FIFO)."""
     q = {}
     for h in hs:
-        if h["resource"] and not h.get("dead"):
+        if h["resource"] and not h.get("dead") and h.get("on") != "outside":
             q.setdefault(h["resource"], []).append(h)
     for v in q.values():
         v.sort(key=lambda h: (h["at"] if h["at"] is not None else float("inf"), h["lane"]))
@@ -177,6 +181,8 @@ def _send_locked(state, now):
     qs = queues(hs)
     keep, due = {}, []
     for h in hs:
+        if h.get("on") == "outside":  # issue #962: ROUTE cannot answer it; never sent, never kept in the throttle file
+            continue
         key = "%s:%s:%s" % (h["lane"], h["id"], int(h["at"]) if h["at"] is not None else "?")
         last = seen.get(key)
         if isinstance(last, (int, float)):
@@ -215,8 +221,21 @@ def _send_locked(state, now):
     return sent
 
 
+def outside_lines(hs):
+    """Issue #962: the outside holds tick lists for ROUTE instead of sending them, oldest first."""
+    out = [h for h in hs if h.get("on") == "outside" and not h.get("dead")]
+    out.sort(key=lambda h: (h["at"] if h["at"] is not None else float("inf"), h["lane"]))
+    return ["OUTSIDE %s %s: %s (%s), not rechecked" % (h["lane"], h["id"], h["reason"] or "no reason kept",
+                                                      age_text(h["age"]) if h["age"] is not None else "?") for h in out]
+
+
 def queue_lines(now=None):
-    qs = queues(holds(now))
+    hs = holds(now)
+    return queue_resource_lines(hs) + outside_lines(hs)
+
+
+def queue_resource_lines(hs):
+    qs = queues(hs)
     return ["QUEUE %s: %s" % (k, ", ".join("%s %s (%s)" % (h["lane"], h["id"],
                                                          age_text(h["age"]) if h["age"] is not None else "?")
                                           for h in v)) for k, v in sorted(qs.items())]
