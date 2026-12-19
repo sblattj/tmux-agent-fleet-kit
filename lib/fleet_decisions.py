@@ -3048,8 +3048,8 @@ def state_text(snap):
 
 HELP_FLAGS = ("-h", "--help")
 COMMANDS = ("serve", "tui", "pick", "retry", "upkeep", "revise", "overtaken", "snooze", "topic", "state", "queue", "lessons",
-            "ll", "lc", "lr", "refresh-call", "ask", "find", "recent", "learn", "intake", "forward", "report", "desk",
-            "ll", "lc", "lr", "chat", "refresh-call", "ask", "find", "learn", "intake", "forward", "report", "desk",
+            "ll", "lc", "lr", "chat", "refresh-call", "ask", "find", "recent", "learn", "intake", "forward", "report",
+            "desk",
             "desk-path", "doctor", "refresh")
 
 
