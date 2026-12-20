@@ -103,11 +103,22 @@ t "  no TUI ran" test ! -e "$STUB_ACP_STORE/tui.argv"
 
 # ---- (3) acceptance: an ACP turn is recalled in the TUI, a TUI turn is recalled after the ACP reopen
 printf 'recall\nremember N-2\n' > "$T/in.txt"
-out=$(STUB_TUI_INPUT=$T/in.txt "$FLEET" acp handoff L1 --stop --no-proof 2>&1); rc=$?
+# #1023: a made-up key in the caller's FLEET_* env reaches the TUI, but never a command line: a tmux wrapper logs argv
+mkdir -p "$T/wrap"
+REAL_TMUX=$(command -v tmux)
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/tmux.argv"\nexec "%s" "$@"\n' "$T" "$REAL_TMUX" > "$T/wrap/tmux"
+chmod +x "$T/wrap/tmux"
+CANARY=canary-key-$$-$RANDOM$RANDOM
+out=$(PATH=$T/wrap:$PATH FLEET_FAKE_MODEL_KEY=$CANARY STUB_TUI_ENV_SHA=FLEET_FAKE_MODEL_KEY STUB_TUI_INPUT=$T/in.txt \
+  "$FLEET" acp handoff L1 --stop --no-proof 2>&1); rc=$?
 t "handoff --stop: OK, a TUI window holds the session" bash -c '[ "$2" = 0 ] && printf "%s" "$1" | grep -q "^OK L1 handoff cli=claude session=$3 .*writer=tui"' _ "$out" "$rc" "$SID" || printf '%s\n' "$out" >&2
 t "  the ACP host is down" bash -c '! FLEET_STATE=$1 python3 "$2" alive L1' _ "$FLEET_STATE" "$HERE/../lib/fleet_acp_host.py"
 t "  the window runs in the fleet's tmux session" bash -c 'tmux -L "$1" list-windows -t =hosess -F "#{window_name}" | grep -qx L1-tui' _ "$FLEET_TMUX_SOCKET"
 t "ACP turn -> TUI: the TUI recalls N-1" until_ok 10 grep -qx 'NONCE N-1' "$STUB_ACP_STORE/tui.out"
+t "  the handoff went through the logging tmux" grep -q -- '-tui' "$T/tmux.argv"
+t "  the caller's FLEET_* key reached the TUI (#1023)" bash -c '[ "$(tail -1 "$1")" = "$(python3 -c "import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())" "$2")" ]' _ "$STUB_ACP_STORE/tui.envsha" "$CANARY"
+t "  but no tmux command line held it (#1023)" bash -c '! grep -qF -- "$2" "$1"' _ "$T/tmux.argv" "$CANARY"
+t "  and the env file the window read is gone" bash -c '! ls "$1"/.handoff-env-* >/dev/null 2>&1' _ "$A"
 t "  the TUI resumed the session (--resume SID)" bash -c 'tail -1 "$1" | jq -e --arg s "$2" "(index(\"--resume\") as \$i | .[\$i+1]) == \$s"' _ "$STUB_ACP_STORE/tui.argv" "$SID"
 t "  claude keeps --dangerously-skip-permissions" argv_has --dangerously-skip-permissions
 t "  the script exports CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1" grep -q 'CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1' "$A/L1.handoff.sh"

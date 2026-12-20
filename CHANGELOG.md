@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- The test helper `test/fleet_as.py` no longer puts your environment on a command line (fixes #1023). It started its detached parent with the command and every environment variable of the test run as base64 in its arguments, so any local `ps` could read them, tokens included, while a test that uses it ran. It now hands both over a pipe. `test/test_fleet_as_argv.py` puts a made-up value in the environment and checks that no process's command line shows it, as it is or in base64.
+- `fleet acp handoff` no longer puts your `FLEET_*` variables on tmux's command line (fixes #1023). It opened the TUI window with `-e NAME=value` for each one, so a key held in one, such as the local model key, showed in `ps` while the window opened. The window now reads them from a file only you can read, and deletes it at once.
+
 ## v1.0.42 (2026-12-20)
 
 ### Added

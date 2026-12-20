@@ -10,6 +10,8 @@
         A claude lane's transcript is checked for a forked conversation after the TUI exits (one branch expected).
     fleet_acp_handoff.py run NAME --script S [--no-reopen] [--no-proof]
         the pane side of a handoff (internal)
+    fleet_acp_handoff.py run-env FILE run NAME ...
+        the same, with the window's env read from FILE (0600, deleted on read), never from tmux's argv (internal)
     fleet_acp_handoff.py branches JSONL     claude transcript: how many prompts fork off an earlier prompt that already
                                             has a successor (0 = one branch); exit 1 on a fork
     fleet_acp_handoff.py writer SID         the writer lock record of a session, with held true|false
@@ -278,20 +280,28 @@ def handoff(argv):
         return run(run_argv[3:])
     sock, sess = os.environ.get("FLEET_TMUX_SOCKET", ""), os.environ.get("FLEET_TMUX_SESSION", "fleet")
     tm = ["tmux"] + (["-uL", sock] if sock else ["-u"])
-    envs = []
-    for k, v in os.environ.items():
-        if k.startswith(("FLEET_", "STUB_")) or k in PASS_ENV:
-            if k == "FLEET_ROLE":
-                continue
-            envs += ["-e", "%s=%s" % (k, v)]
+    # issue #1023: the window's env goes in a 0600 file its command reads and deletes, never tmux's argv (-e NAME=value
+    # is public to any local ps, and FLEET_* can hold a key, e.g. FLEET_LOCAL_MODEL_KEY)
+    envs = {k: v for k, v in os.environ.items()
+            if (k.startswith(("FLEET_", "STUB_")) or k in PASS_ENV) and k != "FLEET_ROLE"}
+    import tempfile
+    os.makedirs(os.path.join(state_dir(), "acp"), exist_ok=True)
+    efd, envf = tempfile.mkstemp(prefix=".handoff-env-", suffix=".json", dir=os.path.join(state_dir(), "acp"))
+    with os.fdopen(efd, "w") as f:
+        json.dump(envs, f)
+    run_argv = run_argv[:2] + ["run-env", envf] + run_argv[2:]
     has = subprocess.run(tm + ["has-session", "-t", "=" + sess], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # an all-ACP fleet may have no tmux session yet: the handoff window starts it
     where = ["new-window", "-t", "=%s:" % sess] if has.returncode == 0 else ["new-session", "-d", "-s", sess]
     import fleet_mesh  # issue #725: a new-session inside a systemd .service unit starts its server in a scope
     p = subprocess.run(fleet_mesh.scoped_tmux_argv(tm + where + ["-P", "-F", "#{pane_id}", "-n", name + "-tui", "-c",
-                                                         e.get("dir") or os.getcwd()] + envs + [shlex.join(run_argv)]),
+                                                         e.get("dir") or os.getcwd()] + [shlex.join(run_argv)]),
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
     if p.returncode != 0:
+        try:
+            os.unlink(envf)
+        except OSError:
+            pass
         write_handoff(name, state="failed", error="tmux new-window: %s" % p.stderr.strip())
         die("could not open the handoff window: %s%s" % (p.stderr.strip(), down))
     pane = p.stdout.strip()
@@ -388,6 +398,18 @@ def main(argv):
     if not argv:
         sys.exit(__doc__)
     cmd, rest = argv[0], argv[1:]
+    if cmd == "run-env":  # run-env FILE run NAME ...: the handoff window's env from a 0600 file, then run (#1023)
+        if len(rest) < 2:
+            die("usage: fleet_acp_handoff.py run-env FILE run NAME --script S", 2)
+        try:
+            with open(rest[0]) as f:
+                extra = json.load(f)
+        finally:
+            try:
+                os.unlink(rest[0])
+            except OSError:
+                pass
+        os.execve(sys.executable, [sys.executable, os.path.abspath(__file__)] + rest[1:], dict(os.environ, **extra))
     if cmd == "run":
         return run(rest)
     if cmd == "branches":
