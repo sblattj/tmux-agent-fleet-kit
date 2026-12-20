@@ -21,6 +21,11 @@
 #   fleet desk-view [--full|--json] [--width N]         every standing desk: live, parked, stopped, stuck or off, the
 #                                                       unhealthy first with the reason, what it does, unread mail
 #                                                       (fleet desks status: one plain word per desk from the same rules)
+#   fleet export [--to FILE] [--all-parked]             show what one file would hold to move this fleet to another
+#                                                       computer; --to writes it (mode 600). Only listed fields travel,
+#                                                       and text shaped like a key holds its item back (#1012)
+#   fleet import FILE [--apply]                         show what that file adds here; --apply adds it to a fleet with no
+#                                                       lanes or calls: lanes parked, timers on hold, nothing started
 #   fleet attach [NAME] [--only-me|--detach-others]    tmux attach to the fleet session; NAME (a desk or lane, e.g.
 #                                                       ROUTE in its hidden-route window, #644) selects its window first;
 #                                                       --only-me (alias --detach-others) first detaches every other
@@ -3890,6 +3895,10 @@ case $sub in
   ls) cmd_ls; migration_line ;;  # the lanes never wait for it
   lane-view) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_lane_view.py" "$@" ;;
   desk-view) exec env FLEET_STATE="$STATE" FLEET_TMUX_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_desk_view.py" "$@" ;;  # issue #995
+  export) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_export.py" "$@" ;;  # issue #1012: a preview unless --to
+  import) # issue #1012: a preview unless --apply, which adds lanes, so only the human or ROUTE
+    case " $* " in *" --apply "*) role_guard "import --apply" ;; esac
+    exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_import.py" "$@" ;;
   attach) cmd_attach "$@" ;;
   detach-others) detach_others "$@"; exit ;;  # issue #791
   layout) cmd_layout ;;

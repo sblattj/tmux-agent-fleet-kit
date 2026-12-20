@@ -185,6 +185,7 @@ test_desks_up_empty_server.sh	35.0
 test_doctor.sh	100.2
 test_eval_route_score.py	0.4
 test_explain.py	1.2
+test_export_import.py	53.0
 test_feed.py	29.0
 test_fleet.sh	95.5
 test_fleet_accounts.py	32.8

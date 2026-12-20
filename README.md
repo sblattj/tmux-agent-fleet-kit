@@ -1684,6 +1684,27 @@ fleet table drop Q12
 - `account-reset:NAME` uses a named reset time recorded by AUTH or the human. It works with any provider that reports a reset time. Record a fresh time for a later reset cycle. A missing, stale, or unreadable reset, goal, call or issue shows `unknown` and stays tabled.
 - A tabled call leaves the open list. DECIDE or the human can table, resume or drop it. On return it opens under its original ID with its options and saved note. Dropping it closes it without an answer.
 
+### Moving a fleet to another computer
+
+`fleet export` puts the fleet's settings, unfinished lanes, open and tabled calls, and saved work in one file. `fleet import` adds that file to an empty fleet on another computer (#1012). Both only show what they would do until you say where or `--apply`.
+
+```bash
+fleet export                                  # what would travel, what is held back, what stays here
+fleet export --to ~/fleet-export.json         # write it (mode 600, never over another file)
+# copy the file to the other computer, then there:
+fleet import ~/fleet-export.json              # what would be added
+fleet import ~/fleet-export.json --apply      # add it (you or ROUTE)
+```
+
+**Read the preview and the file before you share it.** Only fields on a fixed list travel, and an item with text shaped like a key (a token, a password in a URL, `password: ...`, a long random run) is held back, with the place named and the text not shown. A secret written in ordinary words has no shape to find: if a goal says "the door code is the year we met", it travels. The file is not encrypted.
+
+- **Travels:** live lanes and lanes parked while they wait (`--all-parked` adds the other parked lanes with an unfinished goal), each as its goal file and launch options; open and tabled calls with their numbers; `fleet table` work; `roles.toml`, the names in `rules.env`, the browser-job switch and which desks are off.
+- **Stays:** sign-ins and keys, relay pairing, unsent drafts, PR sweeps and their lanes, inbox sources, agent sessions, env and MCP settings of a lane (import names the lanes that had some), answered calls and other history.
+- **The other fleet has to be empty:** no lanes, no call ever opened, no saved work, and its timers stopped (`fleet schedule stop`). Its desks may be there and stay as they are. A setting that is there already is kept, and what the file says is printed next to it.
+- **Nothing starts by itself.** Imported lanes are parked, the timers are on hold, and no message is sent. The last lines of `--apply` list what to do by hand, in order: stop the old fleet first, so two fleets never work on the same thing.
+- **Your home folder may have another path:** the old one is replaced everywhere in goals, calls and settings. A folder that is missing is listed, so you can clone it. A folder Claude does not trust yet on this computer is listed with the command that trusts it; import never trusts one itself, and until you do, that lane's first start stops at Claude's trust question.
+- A file that is cut, changed, from a newer format or with an unsafe path or name is refused before anything is written, and an import that fails part way takes back what it made. The checksums find damage; they don't prove who wrote the file, so import only a file you made.
+
 ### Snooze a call, and call topics
 
 Snooze hides a call until a time you pick (default one day) and brings it back on time, through the same table as `fleet table call` (#859). A snooze is not clamped to the call's TTL, so a call snoozed past it comes back STALE.
