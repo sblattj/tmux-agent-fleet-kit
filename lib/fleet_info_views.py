@@ -32,6 +32,7 @@ import os
 import re
 import sys
 import time
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -993,6 +994,10 @@ class LanesView(BurnView):
             at = next((i for i, ln in enumerate(out) if getattr(ln, "kind", "") in ("park", "park-wait", "park-old")),
                       len(out))
             out = out[:at] + block + out[at:]
+        down = desk_down_line(m)
+        if down:  # issue #995: on top, no item, so the selection never lands on it
+            import fleet_burn_pane as bp
+            out = [bp.tag("file-bad", fit(down, width))] + out
         return out or [Row("  no lanes (or lane rows switched off: info_pieces_off)")]
 
     def detail_lines(self, m, sel, width):
@@ -1457,6 +1462,44 @@ def relay_lines(m, width, narrow=False):
         ("  " + t, s) for t, s in rp.lines(rows, narrow)]
 
 
+DESK_EVERY = 120  # seconds one read of the desks serves: it runs fleet desks status, about 1 CPU second each
+_desks_read = {}
+
+
+def desks_down(now):
+    """Issue #995: the desks fleet desk-view calls unhealthy, as {name, state, reason}; None when they can't be read."""
+    import fleet_lane_view as lanes
+    root = Path(lanes.panes.state_dir())
+    got = _desks_read.get(str(root))
+    if got and 0 <= now - got[0] < DESK_EVERY:
+        return got[1]
+    try:
+        import fleet_desk_view as desk_view
+        roster = lanes.read_object(root / "roster.json")
+        down = [{key: row[key] for key in ("name", "state", "reason")}
+                for row in desk_view.records(roster, root).values() if row["healthy"] is False]
+    except FileNotFoundError:
+        down = []  # no roster yet: no fleet here
+    except (Exception, SystemExit):  # desk-view exits when fleet desks status fails
+        down = None
+    _desks_read[str(root)] = (now, down)
+    return down
+
+
+def desk_down_line(m):
+    """The DESKS DOWN line, "" while no desk is down: the reason when it is one desk, every name when more. One line,
+    so a short pane keeps its lanes and totals."""
+    rows = m.get("desksDown", [])
+    if rows == [] or "deskdown" not in m.get("on", pieces.ALL):
+        return ""
+    if rows is None:
+        return "DESKS ?  fleet desk-view could not read them"
+    if len(rows) == 1:
+        r = rows[0]
+        return "DESK DOWN  %s %s: %s" % (r["name"], r["state"], (r["reason"] or "?").replace("\n", " "))
+    return "DESKS DOWN  %s (why: fleet desk-view)" % ", ".join("%s %s" % (r["name"], r["state"]) for r in rows)
+
+
 def info(m, now):
     """Add the info pane's own data to the burn pane's model, in place: the switches, open outbox drafts, the open
     calls, the fleet-wide status line pieces, the desks' inbox and park facts. A piece switched off is not read. One
@@ -1482,6 +1525,7 @@ def info(m, now):
     m["deskFacts"] = parts.run("desk facts", lambda: desk_facts(m.get("desks")), {}) if (
         "deskdetail" in on) else {}
     m["relayFiles"] = parts.run("relay files", lambda: relay_files(now), []) if "relayfiles" in on else []
+    m["desksDown"] = parts.run("desks down", lambda: desks_down(now), None) if "deskdown" in on else []
     if "oneglance" in on:  # issue #856: the simple mode's own data (needs-you, done today, yes links, cost, sign-in)
         import fleet_info_glance as gl
         try:

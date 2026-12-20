@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -183,6 +184,36 @@ class TestRender(unittest.TestCase):
         for s in ("working", "waiting", "idle", "parked"):
             self.assertIn(s, out)
         self.assertLess(out.index("working"), out.index("idle"))
+
+    def lanes_panel(self, desks, lanes=(json.dumps([{"name": "lane-a", "state": "working", "task": "t1"}]), None)):
+        """The lanes pane's rows, with desk-view and lane-view answering DESKS and LANES as (text, error)."""
+        with mock.patch.object(self.m, "run_fleet", lambda args: desks if args[0] == "desk-view" else lanes):
+            return self.m.panel_lines("lanes", 60, 30)
+
+    def test_the_lanes_pane_shows_the_desks_on_top_and_why_one_is_down(self):
+        desks = [{"name": "AUTH", "state": "stopped", "activity": None, "healthy": False, "reason": "its pane is gone",
+                  "task": "Handle sign-ins"},
+                 {"name": "ROUTE", "state": "live", "activity": "working", "healthy": True, "reason": None,
+                  "task": "Route work"},
+                 {"name": "INBOX", "state": "off", "activity": None, "healthy": True, "reason": "off since 09:00",
+                  "task": None}]
+        out = self.lanes_panel((json.dumps(desks), None))
+        self.assertEqual([x.split()[:3] for x in out[:5]],
+                         [["DESKS"], ["!", "AUTH", "stopped"], ["ROUTE", "working", "Route"],
+                          ["INBOX", "off", "off"], ["LANES"]])
+        self.assertIn("its pane is gone", out[1])
+        self.assertIn("lane-a", out[5])
+        for x in out:
+            self.assertLessEqual(len(x), 60, x)
+
+    def test_a_desk_view_that_fails_says_so_and_keeps_the_lanes(self):
+        for desks in ((None, "ERROR: exit 1: FAIL cannot read roster.json"), ("not json", None)):
+            out = self.lanes_panel(desks)
+            self.assertEqual(out[0], "DESKS")
+            self.assertTrue(out[1].startswith("ERROR"), out)
+            self.assertIn("lane-a", out[-1])
+        out = self.lanes_panel(("[]", None), (None, "ERROR: exit 1: no roster"))
+        self.assertEqual(out, ["DESKS", "no desks", "LANES", "ERROR: exit 1: no roster"])
 
     def test_relay_in_and_out_arrows(self):
         rows = [{"at": "2026-01-02T03:04:05Z", "dir": "in", "peer": "p1", "line": "ci passed", "status": "delivered"},

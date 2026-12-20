@@ -282,24 +282,31 @@ if [ "${1:-}" = restart ] || [ "${1:-}" = move ]; then  # issue #161 (#660: move
   shift; exec bash "$BINDIR/fleet-desks-restart" "$@"
 fi
 if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN/LISTEN automation state
-  [ -z "$DAMAGED" ] || echo "$DAMAGED"
+  # --keys (internal, issue #995: lib/fleet_desk_view.py reads it): DESK<TAB>key<TAB>yes|no<TAB>text per desk and no
+  # other line. yes: this box has the desk set up, so it should run unless it is off or parked
+  keys=0; [ "${2:-}" != --keys ] || keys=1
+  [ "$keys" = 1 ] || [ -z "$DAMAGED" ] || echo "$DAMAGED"
   fdesks=$(file_desks)
-  file_gone_msg "$fdesks"
+  [ "$keys" = 1 ] || file_gone_msg "$fdesks"
   ! inbox_takes_over "$fdesks" || fdesks="$fdesks INBOX"
   for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX INBOX; do
     ! gone "$d" || running "$d" || continue
     p=$(roster_get "$d" pane)
     ipr=; case $d in AUTH|WATCH|LEARN|BROWSE|OUTBOX|INBOX) ipr=$(python3 "$ROLES_PY" get idle_park "$(printf %s "$d" | tr A-Z a-z)" --source 2>/dev/null || true) ;; esac
     ipv=${ipr%%$'\t'*}; ips=; case $ipr in *$'\t'*) ips=${ipr#*$'\t'} ;; esac
-    if live "$d"; then st="live (pane $p)"
-    elif lane_paneless "$d"; then st="live (no pane: pid $(roster_get "$d" pid), adopted with fleet desks adopt --pid)"  # issue #836
-    elif unsure "$d"; then st="not live, and it isn't known whether it is off"
-    elif desk_off "$d"; then st=$(FLEET_STATE="$STATE" python3 "$DESKS_OFF_PY" describe "$d")  # issue #268
-    elif parked_by_design "$d" "$ipv"; then st="parked ($(park_label "$d" "$ipv" "$ips")): a message reopens it"  # issue #143/#147
-    elif [ -n "$p" ]; then st="down"
-    elif [ -n "$fdesks" ] && case " $fdesks " in *" $d "*) false ;; *) true ;; esac; then st="not in roles.toml desks"
-    elif [ "$d" = INBOX ] && ! new_set; then st="not launched (opt-in: name it in desks, or desks up --only INBOX)"  # issue #345
-    else st="not launched"; fi
+    setup=yes
+    if [ -n "$fdesks" ]; then case " $fdesks " in *" $d "*) ;; *) setup=no ;; esac
+    elif [ "$d" = INBOX ] && ! new_set && [ -z "$p$(roster_get INBOX status)" ]; then setup=no; fi  # #345: opt-in on 0.x
+    if live "$d"; then key=live; st="live (pane $p)"
+    elif lane_paneless "$d"; then key=paneless; st="live (no pane: pid $(roster_get "$d" pid), adopted with fleet desks adopt --pid)"  # issue #836
+    elif unsure "$d"; then key=unsure; st="not live, and it isn't known whether it is off"
+    elif desk_off "$d"; then key=off; st=$(FLEET_STATE="$STATE" python3 "$DESKS_OFF_PY" describe "$d")  # issue #268
+    elif parked_by_design "$d" "$ipv"; then key=parked; st="parked ($(park_label "$d" "$ipv" "$ips")): a message reopens it"  # issue #143/#147
+    elif [ -n "$p" ]; then key=down; st="down"
+    elif [ -n "$fdesks" ] && [ "$setup" = no ]; then key=not-in-roles; st="not in roles.toml desks"
+    elif [ "$d" = INBOX ] && ! new_set; then key=not-launched; st="not launched (opt-in: name it in desks, or desks up --only INBOX)"  # issue #345
+    else key=not-launched; st="not launched"; fi
+    if [ "$keys" = 1 ]; then printf '%s\t%s\t%s\t%s\n' "$d" "$key" "$setup" "$st"; continue; fi
     case $d in
       WATCH|LEARN|LISTEN) au=$(FLEET_STATE="$STATE" python3 "$BINDIR/../lib/fleet_auto.py" status "$(printf %s "$d" | tr A-Z a-z)" --json \
                       | jq -r '.desks[0].text' 2>/dev/null || echo "auto: ?")

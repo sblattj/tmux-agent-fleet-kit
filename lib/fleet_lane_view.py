@@ -1,4 +1,4 @@
-"""Read-only lane overview for ROUTE and desk attention records for DECIDE."""
+"""Read-only view of the live lanes. Never a standing desk, healthy or not: those are in `fleet desk-view` (issue #995)."""
 
 import argparse
 import calendar
@@ -34,7 +34,6 @@ DESK_TASKS = {
     "ROUTE": "Route work",
     "WATCH": "Watch pull requests",
 }
-ATTENTION_DESKS = {"ROUTE", "OUTBOX"}
 OPEN = {"open", "waiting", "pending"}
 LANE_NAME = re.compile(r"[A-Za-z0-9_.-]+\Z")
 
@@ -361,7 +360,8 @@ def probe_acp(name, root):
     return True, "working" if turn == "busy" else "idle" if turn == "idle" else "unknown", None
 
 
-def pane_activity(pane, cli):
+def pane_screen(pane):
+    """(cursor x, cursor y, in a tmux mode, the screen with its escapes) of one pane, None when it can't be read."""
     args = mesh._tmux_argv(
         "display-message", "-p", "-t", pane, "#{cursor_x} #{cursor_y} #{pane_in_mode}",
         ";", "capture-pane", "-p", "-e", "-t", pane,
@@ -372,7 +372,15 @@ def pane_activity(pane, cli):
         info, _, screen = out.partition("\n")
         cx, cy, mode = map(int, info.split())
     except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return cx, cy, mode, screen
+
+
+def pane_activity(pane, cli):
+    got = pane_screen(pane)
+    if got is None:
         return "unknown"
+    cx, cy, mode, screen = got
     if mode or cli not in (None, "", "claude", "codex"):
         return "unknown"
     rows = [mesh._plain(mesh.screen_cells(line)) for line in screen.splitlines()]
@@ -422,7 +430,7 @@ def lane_record(name, row, snapshot, root):
                 state, reason = "stuck", clean(row["stalled"].get("why")) or "compacting with no progress"
     except RECORD_ERRORS:
         pass
-    if live is False and name not in ATTENTION_DESKS:
+    if live is False:
         return None
     try:
         if not valid_row(row, ("mode", "goalFile", "goal", "cli", "model")):
@@ -438,7 +446,6 @@ def lane_record(name, row, snapshot, root):
     return {
         "name": "".join(c for c in name if unicodedata.category(c) != "Cc"), "state": state, "task": task, "nextAction": action or None,
         "reason": reason, "live": live,
-        "attention": name in ATTENTION_DESKS and state == "stuck",
         "cli": clean(row.get("cli")) or None if isinstance(row, dict) else None,
         "model": clean(row.get("model")) or None if isinstance(row, dict) else None,
         "done": done, "openCalls": calls,
@@ -460,7 +467,7 @@ def pane_snapshot():
 def records(roster, root):
     candidates = {}
     for name, row in sorted(roster.items()):
-        if not LANE_NAME.fullmatch(name):
+        if name in DESK_TASKS or not LANE_NAME.fullmatch(name):
             continue
         if isinstance(row, dict):
             status = row.get("status")
@@ -496,7 +503,7 @@ def clip(text, width, ellipsis="…"):
 
 
 def compact(row, width, arrow="→", ellipsis="…"):
-    state = ("!" if row["attention"] else "") + row["state"]
+    state = ("!" if row.get("attention") else "") + row["state"]
     fields = [row["task"]]
     separators = []
     if row["nextAction"]:
@@ -527,7 +534,7 @@ def compact(row, width, arrow="→", ellipsis="…"):
 
 
 def full(row):
-    line = f'{row["name"]} {"!" if row["attention"] else ""}{row["state"]}  {row["task"]}'
+    line = f'{row["name"]} {"!" if row.get("attention") else ""}{row["state"]}  {row["task"]}'
     if row["reason"]:
         line += f' | {row["reason"]}'
     if row["nextAction"]:
@@ -569,7 +576,12 @@ def lane_sides(root, roster):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="fleet lane-view", description=__doc__)
+    run("fleet lane-view", __doc__, records, full, compact, lane_sides)
+
+
+def run(prog, doc, records, full, compact, sides_of):
+    """The command line of lane-view and its twin desk-view (lib/fleet_desk_view.py): one set of options and one look."""
+    parser = argparse.ArgumentParser(prog=prog, description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--full", action="store_true", help="show full task and goal details")
     output.add_argument("--json", action="store_true", help="emit records as a JSON array")
@@ -592,7 +604,7 @@ def main():
         print(json.dumps(list(rows.values())))
     elif args.full:
         sys.stdout.reconfigure(errors="replace")
-        sides = lane_sides(root, roster)
+        sides = sides_of(root, roster)
         for name, row in rows.items():
             print(full(row))
             for side in sides.get(name, []):
