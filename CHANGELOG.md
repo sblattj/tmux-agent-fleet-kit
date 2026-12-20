@@ -39,6 +39,11 @@
 - The Fleet UI lists only desks the fleet has (fixes #984). On a 1.x fleet the Desks menu drops Learn, Lesson and Watch, the MTR and LRN tabs are gone (lane tabs start at Cmd/Ctrl+2), and the tab strip of the older pages drops LEARN and WATCH. A fleet that still runs those desks keeps them. `GET /api/v1/lanes` has a new `retired` list, read from `desks-off.json` and the roster.
 - An OpenCode lane's `/goal` sent over the command route runs as the lane's role agent again, not as `build` (fixes #981). The box's `goal` command names `build` and beats the request's agent, so the lane's own config now names the role agent, probes included.
 - A failed or stalled relay file transfer no longer takes the info pane down (refs #991). In dev mode's lanes view such a row was colored as a parked lane's, which needs a column it does not have: the whole pane showed `read failed (KeyError)` on every read for as long as the row was listed, 30 minutes after a refused transfer. The row now draws in its own color.
+- The info pane survives a failed read (fixes #991). One exception in a read or a draw used to replace the whole screen with `read failed (KeyError)`, with no key name and nothing logged.
+  - The last good screen stays, with one line: `stale since HH:MM: KeyError 'name_w' (12m old, read failed)`. The next good read clears it. A read that hangs says so the same way.
+  - One bad lane, desk or waiting lane shows its error in its own row, and the fleet totals turn into lower bounds. One bad section is named, and the rest stays current. `--json` lists them in `errors`.
+  - A pane whose reads keep failing restarts itself into a newer kit, once per kit. Before, it needed a good read first, so the kit with the fix never reached it.
+  - The traceback goes to `$FLEET_STATE/info-pane-errors.log`, size limited, with no message, value or path in it.
 
 ## v1.0.37 (2026-12-19)
 
