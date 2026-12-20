@@ -45,8 +45,9 @@ To share them: `ubuntu-insights consent wsl_setup -s=true` in Ubuntu.
 
 **The report.** `fleet-setup-report.txt` on the Desktop, replaced by each run and written after a failure too:
 versions, the steps, the checks and any error text. User names, the PC's name, home folders, email and network
-addresses and tokens are taken out. Nothing is uploaded; the person sends the file to whoever is helping. A dry run,
-a wrong option and the stop for a restart write none.
+addresses and tokens are taken out. Nothing is uploaded; the person sends the file to whoever is helping. A stop for
+a restart writes a short one that says Windows must be restarted, with no checks yet; the finished run replaces it. A
+dry run and a wrong option write none.
 
 | Check in the report | [Real PC check](#real-pc-check) line |
 |---|---|
