@@ -1625,8 +1625,9 @@ def ask_revise(cid, b):
     return {"ok": True, "id": cid, "asked": asker, "result": res}
 
 
-def _stale_intake(line, out, desk):
-    """STALE lines are listed (the card and refresh carry them); a RECHECK line pings the asker once."""
+def _stale_intake(line, out, batch):
+    """STALE lines are listed (the card and refresh carry them); a RECHECK line of a call that is still due joins BATCH,
+    {recheck key: (line, parsed, row)}, for _ask_rechecks."""
     h = stale.parse_stale_line(line)
     if h:
         out.setdefault("stale", []).append(h)
@@ -1635,20 +1636,82 @@ def _stale_intake(line, out, desk):
     if not r:
         return False
     row = mesh.get_decision(r["id"]) or {}
-    lp = _stale_paths()["pinged"]
-    key = stale.recheck_key(r)
-    if row.get("status") != "open" or stale.due_iso(row) != r["recheckAfter"]:  # #140: the effective due time
-        _skip(out, "%s (no longer open or recheck time changed)" % line[:80], "no longer open or recheck time changed")
-        return True
-    if key in {stale.recheck_key(x) for x in stale.read_jsonl(lp)}:
-        _skip(out, "%s (already pinged)" % line[:80], "already pinged")
-        return True
-    asker = next(iter(mesh.current_askers(row, [row.get("from")])), None)
-    res = fleet_owed.send(mesh.deliver, desk, asker, stale.recheck_text(row, r.get("note"))) if asker else "no asker"
-    stale.append_jsonl(lp, [{"at": mesh.now(), "id": r["id"], "recheckAfter": r["recheckAfter"], "to": asker,
-                             "result": res}])
-    out.setdefault("recheck", []).append({"id": r["id"], "to": asker, "result": res})
+    if row.get("status") != "open":
+        _skip(out, "%s (no longer open)" % line[:80], "no longer open")
+    elif stale.due_iso(row) != r["recheckAfter"]:  # #140: the effective due time
+        _skip(out, "%s (recheck time changed)" % line[:80], "refreshed at %s, after this line's recheck time" % row[
+            "refreshedAt"] if row.get("refreshedAt") else "recheck time changed")
+    elif stale.recheck_key(r) in batch:
+        _skip(out, "%s (twice in this batch)" % line[:80], "twice in this batch")
+    else:
+        batch[stale.recheck_key(r)] = (line, r, row)
     return True
+
+
+def _ask_rechecks(batch, out, desk):
+    """One message and one wake per asker for a batch of RECHECK lines. A call whose asker was asked a moment ago, or
+    that was revised since, is left out and said so; WATCH sends its line again once that is no longer recent."""
+    if not batch:
+        return
+    lp, now = _stale_paths()["pinged"], stale.utcnow()
+    asked = {}
+    for x in stale.read_jsonl(lp):
+        if not x.get("leftOut"):
+            asked[x.get("id"), x.get("to")] = x
+    written = {stale.recheck_key(x): stale.parse_iso(x.get("at")) for x in stale.read_jsonl(_stale_paths()["recheck"])}
+    roster, by_asker = mesh.load_roster(), {}
+    for key, (line, r, row) in batch.items():
+        by_asker.setdefault(next(iter(mesh.current_askers(row, [row.get("from")])), None), []).append((key, line, r, row))
+
+    def log(r, asker, **more):
+        stale.append_jsonl(lp, [{"at": mesh.now(), "id": r["id"], "recheckAfter": r["recheckAfter"], "to": asker, **more}])
+
+    def leave_out(line, r, asker, why, again):
+        _skip(out, "%s (%s)" % (line[:80], why), "%s; it comes back after %s if it is still due" % (why, stale.iso(again)))
+        log(r, asker, leftOut=why, again=stale.iso(again))
+
+    for asker, items in by_asker.items():
+        lane = mesh.live_name(asker, roster) if asker else None  # only read here; the send resolves it for sure
+        told = stale.asks_in_inbox(mesh._inbox_path(lane), desk) if lane and "@" not in lane else {}
+        send = []
+        for key, line, r, row in items:
+            since = stale.parse_iso(row.get("refreshedAt")) or stale.parse_iso(row.get("at"))
+            mine = asked.get((r["id"], asker)) if asker else None
+            pinged = stale.parse_iso(mine["at"]) if mine else None
+            if mine and stale.recheck_key(mine) == key and stale.recent(row, pinged, now):
+                _skip(out, "%s (already pinged)" % line[:80], "already pinged at %s" % mine["at"])
+                continue
+            # an ask the asker has since answered with a refresh does not count
+            ask = max((t for t in (pinged, told.get(r["id"])) if t and (not since or t >= since)), default=None)
+            again = stale.recent(row, ask, now)
+            if again:
+                leave_out(line, r, asker, "already asked at %s" % stale.iso(ask), again)
+                continue
+            revised = stale.parse_iso(((row.get("revisions") or [{}])[-1] or {}).get("at"))
+            again = stale.recent(row, revised, now)
+            if again and revised >= (written.get(key) or revised):
+                leave_out(line, r, asker, "revised at %s" % stale.iso(revised), again)
+                continue
+            send.append((line, r, row))
+        if not send:
+            continue
+        ids = [r["id"] for _, r, _ in send]
+        if asker:
+            try:
+                res = fleet_owed.send(mesh.deliver, desk, asker,
+                                      stale.recheck_batch_text([(row, r.get("note")) for _, r, row in send]))
+            except Exception as e:  # noqa: BLE001  one asker that can't be told must not cost the next one its message
+                for line, r, row in send:
+                    leave_out(line, r, asker, "not sent to %s: %s" % (asker, e), stale.recent(row, now, now))
+                continue
+        else:
+            res = "no asker"
+        if not asker or ("@" not in lane and lane not in roster):
+            out.setdefault("unreached", []).append({"to": asker, "ids": ids, "why": (
+                "no lane has that name now; the message waits in its inbox" if asker else "the call names no asker")})
+        for _, r, _ in send:
+            log(r, asker, result=res)
+            out.setdefault("recheck", []).append({"id": r["id"], "to": asker, "result": res})
 
 
 # ---------------------------------------------------------------- role guard
@@ -2050,6 +2113,8 @@ def intake(text):
         a read-only probe whose report comes back as a yes / no / nuke call; busy and nuked targets are not started
     RECHECK R<n> <lane>: ... / HOLDS-DUE <n> ...  -> listed in out["holds"] with a note that ROUTE answers them, no
         call and no forward (issue #781: fleet tick's lane holds on ROUTE)
+    RECHECK <Qn> from <asker>: ...  -> one message and one wake per asker for all of them, with every id. Left out, and
+        said so: a call its asker was asked about within the last hour, or revised since (WATCH sends that line again)
     Each eid is handled once. Unknown lines are skipped and listed; out["why"] says why for each skipped line and,
     for a line in the wrong form, the form intake expects (issue #193; also printed to stderr by the CLI)."""
     import fleet_probe_contract as probe_c
@@ -2066,6 +2131,14 @@ def intake(text):
 
 
 def _intake_lines(text, out, desk, orch, probe_c):
+    rechecks = {}
+    try:
+        _intake_each(text, out, desk, orch, probe_c, rechecks)
+    finally:  # also when a later line raises: the RECHECK lines before it are asked about all the same
+        _ask_rechecks(rechecks, out, desk)
+
+
+def _intake_each(text, out, desk, orch, probe_c, rechecks):
     for raw in (text or "").splitlines():
         line = raw.strip()
         if not line:
@@ -2170,7 +2243,7 @@ def _intake_lines(text, out, desk, orch, probe_c):
         if m:
             _fyi_text(line, out, desk, orch, probe_c)
             continue
-        if _stale_intake(line, out, desk):
+        if _stale_intake(line, out, rechecks):
             continue
         m = _HOLD_LINE.match(line) or _HOLDS_DUE_LINE.match(line)
         if m:
@@ -3227,6 +3300,9 @@ def main(argv):
                 exp = (" | ".join(exp) if isinstance(exp, list) else exp) if exp else ""
                 sys.stderr.write("intake skipped: %s\n  why: %s\n%s" % (
                     h["line"], h["why"], "  expected: %s\n" % exp if exp else ""))
+            for u in res.get("unreached") or []:
+                sys.stderr.write("intake: nobody to refresh %s (asker %s): %s\n" % (
+                    " ".join(u["ids"]), u["to"] or "unknown", u["why"]))
             if res.get("holds"):  # issue #781: say once where these belong
                 sys.stderr.write("intake: %d lane hold line(s) recorded: %s\n" % (len(res["holds"]), HOLD_NOTE))
             return 0
