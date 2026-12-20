@@ -4043,7 +4043,9 @@ case $sub in
   side) exec python3 "$ROOT/lib/fleet_side.py" "$@" ;;  # side runs: start|end|ls|show (+ later subcommands)
   browse) exec python3 "$ROOT/lib/fleet_browse.py" "$@" ;;
   browser-job) exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" python3 "$ROOT/lib/fleet_browser_job.py" "$@" ;;  # issue #483
-  outbox) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_outbox.py" "$@" ;;  # OUTBOX (issue #151): add|verify|stage|drop|ll|show|sync|status|preview|approve|send|mark-sent|log|config  # BROWSE (issue #84): claim|release|leases|sweep|reap|relaunch|fg|port
+  outbox)
+    if [ "${1:-}" = jira-replies ]; then shift; exec python3 "$ROOT/lib/fleet_jira_replies.py" "$@"; fi  # replies.jira reader: an issue's comments in the fleet format, read only
+    exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_outbox.py" "$@" ;;  # OUTBOX (issue #151): add|verify|stage|drop|ll|show|sync|status|preview|approve|send|mark-sent|log|config  # BROWSE (issue #84): claim|release|leases|sweep|reap|relaunch|fg|port
   calendar)
     if [ "${1:-}" = ingest ]; then shift; exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_calendar_ingest.py" "$@"; fi  # issue #651: CAL-EVENT relay files into a Google sub-calendar per fleet
     exec python3 "$ROOT/lib/fleet_calendar_write.py" "$@" ;;  # issue #650: calendar add|list, the write path (the read path is fleet inbox calendar)

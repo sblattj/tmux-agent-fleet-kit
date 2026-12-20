@@ -143,11 +143,15 @@ def _words(value):
 
 def fix(cfg, app):
     """What to add to outbox.json so that this app's chats can be read, on one line."""
-    block = suggested(cfg) if app == "teams" else None
+    block = suggested(cfg) if app == "teams" else JIRA_READER if app == "jira" else None
     if block:
         return 'add this line at the top level of %s: "replies": %s' % (cfg["path"], json.dumps({app: block}))
     return ("add replies.%s to %s: a command that prints the chat as JSON (docs/design/outbox-desk.md, "
             "\"The reply check\")" % (app, cfg["path"]))
+
+
+# the kit's own reader (lib/fleet_jira_replies.py); it needs jira.auth whatever jira.sender says
+JIRA_READER = {"command": ["fleet", "outbox", "jira-replies", "{thread}", "{since}"]}
 
 
 def unset(cfg):
