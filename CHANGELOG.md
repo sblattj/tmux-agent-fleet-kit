@@ -9,6 +9,14 @@
   - `fleet send LANE --image PATH [TEXT]` does it from a terminal, for a lane on any CLI that can open a picture file.
   - The kit keeps the pictures in `$FLEET_STATE/images`, readable only by you, for 7 days.
 
+### Fixed
+
+- Fleet's own wake lines no longer pile up unsent in a Claude lane's input box (fixes #1019). In a pane of 5 rows or less Claude Code hides the box, so it looked empty after every paste: Fleet never pressed Enter, and later typed the next line behind it.
+  - Such a pane now grows for a moment (mostly under a second), gets the line and its Enter, and the window goes back to the exact layout it had, also when the sender is killed half way. This happens once per batch of messages, at most every 5 minutes per pane, and only when nobody typed in that window for the last 3 seconds. Otherwise Fleet tries again later and then leaves the usual notice.
+  - A box that already holds only Fleet's own lines, however many, is emptied and gets one line.
+  - Text you typed is never sent or taken out. Fleet removes its own lines next to your text where it can and leaves yours.
+  - `FLEET_WAKE_GROW=0` turns the growing off. `FLEET_WAKE_GROW_EVERY` and `FLEET_WAKE_GROW_MAX` set the gap and the longest time.
+
 ## v1.0.41 (2026-12-20)
 
 ### Added

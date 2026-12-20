@@ -1955,9 +1955,13 @@ def _claude_vim():
 
 def _vim_normal(screen, cy):
     """True when a Claude pane in vim mode shows no `-- INSERT --` footer below its prompt row (vim NORMAL mode).
-    Only rows below the cursor count, so conversation text above the box can't fake the footer."""
-    rows = screen.split("\n")[cy + 1:]
-    return _claude_vim() and not any("-- INSERT --" in _plain(screen_cells(ln)) for ln in rows)
+    Only rows below the cursor count, so conversation text above the box can't fake the footer. Issue #1019: a pane of 6
+    to 11 rows ends at the rule under the box; no footer there says nothing about the mode, so that is not NORMAL."""
+    rows = [_plain(screen_cells(ln)) for ln in screen.split("\n")[cy + 1:]]
+    if not _claude_vim() or any("-- INSERT --" in t for t in rows):
+        return False
+    rule = next((i for i, t in enumerate(rows) if _is_rule(t)), None)
+    return rule is None or any(t.strip() for t in rows[rule + 1:])
 
 
 def _claude_prompt_row(screen, cy):
@@ -1965,9 +1969,10 @@ def _claude_prompt_row(screen, cy):
     return 0 <= cy < len(lines) and _plain(screen_cells(lines[cy])).lstrip()[:1] == "\u276f"
 
 
-# one pointer, squashed (whitespace dropped). The sender is a lane name or `?`, so two pointers glued together never
+# one pointer, squashed (whitespace dropped). The sender is a lane name (a side lane's and another fleet's have a `:` or
+# an `@`) or `?`, so two pointers glued together never
 # read as one (a lazy `\S+?` used to match `...readit[fleet]messagefrom...`, issue #150)
-_PTR_ONE = (r"\[fleet\]messagefrom[A-Za-z0-9._?-]+:runpeer_inboxtoreadit(?:\(sent\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\))?"
+_PTR_ONE = (r"\[fleet\]messagefrom[A-Za-z0-9._?:@-]+:runpeer_inboxtoreadit(?:\(sent\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\))?"
             r"(?:\(nopeer_inboxtool\?read[^()\[\]]+\))?")  # issue #776: the optional send time
 _POINTER = re.compile("^%s$" % _PTR_ONE)
 _POINTERS = re.compile("^(?:%s)+$" % _PTR_ONE)
@@ -2097,7 +2102,7 @@ def type_wake(pane, note, cli=None, still=None, lane=None, landed=None):
     with _PaneLock(pane) as got:
         if not got:
             return None, "another wake is typing into %s" % pane
-        res = _type_wake_locked(pane, note, cli, still, lane)
+        res = _type_wake_roomy(pane, note, cli, still, lane)
         if res[0] is True and landed is not None:
             landed()
     if res[0] is True and (cli or "claude") == "claude" and os.environ.get("FLEET_RESUME_DIALOG_AFTER") != "0":
@@ -2107,6 +2112,41 @@ def type_wake(pane, note, cli=None, still=None, lane=None, landed=None):
         except Exception:
             pass
     return res
+
+
+def _wake_box():
+    """(lib/fleet_wake_box.py, this module as its `me`, under whatever name it was loaded)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import types
+    import fleet_wake_box
+    return fleet_wake_box, types.SimpleNamespace(**globals())
+
+
+def _claude_pane(pane, cli):
+    if cli is not None:
+        return cli == "claude"
+    s = _read_screen(pane)
+    return bool(s and s[0] is not None and _claude_prompt_row(s[0], s[2]))
+
+
+def _type_wake_roomy(pane, note, cli, still, lane):
+    """_type_wake_locked, with a Claude pane too low to draw its input box made taller for that long (issue #1019). Typed
+    as it is, the pointer could not be read back: no Enter went, and the next pointer went in behind it."""
+    wb, me = _wake_box()
+    if not wb.low(me, pane) or not _claude_pane(pane, cli):
+        return _type_wake_locked(pane, note, cli, still, lane)
+    if still is not None and not still():
+        return _skip(pane, _squash(note), "0 unread at fire time")
+    with wb.Room(me, pane, note, lane) as why:
+        return (None, why) if why else _type_wake_locked(pane, note, cli, still, lane, brief=True)
+
+
+def _tidy(pane, keep):
+    """fleet_wake_box.tidy: what is left of the kit's own pointers in a Claude box."""
+    wb, me = _wake_box()
+    return wb.tidy(me, pane, keep)
 
 
 def _squash(text):
@@ -2306,7 +2346,7 @@ def _clear_ours(pane, want, span=None, lossy=False, whole=False):
     return False
 
 
-def _submit(pane, want):
+def _submit(pane, want, cli=None):
     """Enter, then wait for the box to stop holding our text. A box that still holds only our text after
     SUBMIT_WAIT is cleared, so an idle prompt is never left holding unsent text (issue #150). (ok, detail)."""
     ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "Enter"))
@@ -2323,14 +2363,22 @@ def _submit(pane, want):
     if got is None:
         return True, "ok (Enter sent; the box could not be read back)"
     log("type_wake %s: Enter left %r in the input; clearing it" % (pane, got))
-    cleared = _clear_ours(pane, _squash(got))
+    cleared = _clear_pointer(pane, got, cli)
     return False, ("Enter did not submit; the input %s" % ("was cleared" if cleared else "could not be cleared"))
 
 
-def _skip(pane, want, why):
+def _clear_pointer(pane, got, cli):
+    """Our text `got` out of the box. A Claude box clears by the drawn row, so a wrapped pointer goes by Backspaces."""
+    left = _tidy(pane, False) if cli == "claude" and _POINTERS.match(_squash(got)) else None
+    if left is not None:
+        return left == "empty"
+    return _clear_ours(pane, _squash(got))
+
+
+def _skip(pane, want, why, cli=None):
     """The lane has no unread line left: no pointer. Clear any pointer of ours already in the box."""
     got, _, _ = _box(pane, want)
-    cleared = bool(got and _ours(got, want)) and _clear_ours(pane, _squash(got))
+    cleared = bool(got and _ours(got, want)) and _clear_pointer(pane, got, cli)
     _set_inflight(pane, False)
     log("type_wake %s: skipped (%s)%s" % (pane, why, "; cleared an unsent pointer" if cleared else ""))
     return True, "skipped (%s)%s" % (why, "; cleared an unsent pointer" if cleared else "; nothing typed")
@@ -2345,7 +2393,7 @@ def _wraps(pane, note):
     return (cols, rows) if "\n" in note or sum(c[2] for c in screen_cells(note)) > cols - 6 else None
 
 
-def _type_long(pane, note, size, still):
+def _type_long(pane, note, size, still, brief=False):
     """Issue #1001: a wake of more than one row into an empty Claude box, under the pane lock. input_text reads at
     most 9 rows and stops at a blank one, so such a text read as empty, got no Enter and stayed in the box. It goes the
     fleet ui's way (fleet_claude_box, #998): small pieces, the whole box read back, our text taken out on a failure."""
@@ -2355,7 +2403,8 @@ def _type_long(pane, note, size, still):
     import types
     import fleet_claude_box as fcb
     me = types.SimpleNamespace(**globals())  # this module, under whatever name it was loaded
-    late = max(_env_float("FLEET_WAKE_ECHO_WAIT", ECHO_WAIT), _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX))
+    late = 0 if brief else max(_env_float("FLEET_WAKE_ECHO_WAIT", ECHO_WAIT),
+                               _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX))
     try:
         fcb.send(lambda *a: _run(_tmux_argv(*a)), me, pane, pane, note, True, size,
                  lambda part: _deliver_text(pane, part, True), vim=True, still=still, late=late)
@@ -2374,10 +2423,28 @@ def _type_long(pane, note, size, still):
     return True, "ok"
 
 
-def _type_wake_locked(pane, note, cli=None, still=None, lane=None):
+def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
+    """brief: the pane was made taller for this, so nothing here waits for a slow screen."""
     want = _squash(note)
     is_ptr = bool(_POINTER.match(want))
     busy, why = pane_busy(pane)
+    if busy and not why.startswith("keys from") and is_ptr and _claude_pane(pane, cli):
+        need = still is None or still()
+        left = _tidy(pane, need)  # issue #1019: the whole box, between its rules
+        if left is not None:
+            log("type_wake %s: unsent fleet pointers in the input: %s" % (pane, left))
+            _set_inflight(pane, False)  # whatever was in flight has landed
+            if left == "one":
+                ok, detail = _submit(pane, want, cli)
+                return ok, ("sent Enter for a pointer left unsent earlier" if ok else detail)
+            if left == "stuck":
+                return None, "the input holds unsent fleet pointers that could not be taken out"
+            if not need:
+                return True, "skipped (0 unread at fire time); " + (
+                    "cleared an unsent pointer" if left == "empty" else "there is typed text in the input")
+            busy, why = pane_busy(pane)
+            if busy:
+                return None, why
     if busy and not why.startswith("keys from") and is_ptr:
         n = _pointer_count(pane)
         if n:
@@ -2386,7 +2453,7 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None):
                 return _skip(pane, want, "0 unread at fire time")
             if n == 1:
                 log("type_wake %s: the input holds an unsent fleet pointer; sending its Enter" % pane)
-                ok, detail = _submit(pane, want)
+                ok, detail = _submit(pane, want, cli)
                 return ok, ("sent Enter for a pointer left unsent earlier" if ok else detail)
             log("type_wake %s: the input holds %d unsent fleet pointers; clearing them, then one pointer" % (pane, n))
             got, _, _ = _box(pane, want)
@@ -2415,9 +2482,14 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None):
         return None, "an earlier pointer paste into %s is still in flight" % pane
     if still is not None and not still():
         return _skip(pane, want, "0 unread at fire time")
-    size = _wraps(pane, note) if cli == "claude" and not is_ptr else None
+    size = _wraps(pane, note) if cli == "claude" else None
+    if size and is_ptr and len(note) <= (size[0] - 6) * max(3, size[1] // 2 - 5):
+        size = None  # the box shows all of it: one paste, read back whole
     if size:
-        return _type_long(pane, note, size, still)
+        res = _type_long(pane, note, size, still, brief)
+        if is_ptr and res[0] is None and res[1].startswith("in flight"):
+            _set_inflight(pane, True, lane)
+        return res
     paste = cli == "claude"
     if cli is None:
         s = _read_screen(pane)
@@ -2431,14 +2503,14 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None):
         # race guard: Enter only once the input reads exactly the text; a human key in between means no Enter
         # a pointer has a waker to finish it; other text (the park step's /compact) has nobody else, so it waits longer
         echo = _env_float("FLEET_WAKE_ECHO_WAIT", ECHO_WAIT)
-        end = time.time() + (echo if is_ptr else max(echo, _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX)))
+        end = time.time() + (echo if is_ptr or brief else max(echo, _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX)))
         while True:
             got, _, _ = _box(pane, want)
             if got is not None and _squash(got) == want:
                 _set_inflight(pane, False)
                 if still is not None and not still():
-                    return _skip(pane, want, "0 unread before Enter")
-                return _submit(pane, want)
+                    return _skip(pane, want, "0 unread before Enter", cli)
+                return _submit(pane, want, cli)
             if time.time() > end:
                 break
             time.sleep(0.05)
@@ -2453,6 +2525,8 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None):
         # anything else may hold a human's keys and stays as it is, without Enter
         if got is None or not _ours(got, want):
             log("type_wake %s: input read %r after typing, not the pointer alone; Enter not sent" % (pane, got))
+            if is_ptr and cli == "claude":  # None: the caller tries again, and the next look takes the pointer out
+                return None, "something else was typed at the same moment; Enter not sent"
             return False, ("typed the pointer, but the input then read %r, not the pointer alone; Enter not sent"
                            " (a human may have typed at the same moment)" % (got or "")[:80])
         log("type_wake %s: attempt %d left %r in the input (keys eaten); clearing it" % (pane, attempt, got))
@@ -2481,6 +2555,18 @@ def settle_box(to, entry=None):
     with _PaneLock(pane) as got_lock:
         if not got_lock:
             return False
+        if entry.get("cli") == "claude":  # issue #1019: more than a few rows of pointers, or a person's text with them
+            need = _wake_needed(to)[0]
+            left = _tidy(pane, need)
+            if left is not None:
+                _set_inflight(pane, False)
+                log("settle %s: unsent pointers in the box, %d unread; %s" % (to, need, left))
+                if left == "one":
+                    ok, detail = _submit(pane, _squash(_box(pane, "")[0]), "claude")
+                    log("settle %s: submitted a pointer left in the box (%s)" % (to, detail))
+                    if ok:
+                        mark_woken(to)
+                return left in ("one", "text", "stuck") or not need
         n = _pointer_count(pane)
         if not n:
             age = _inflight(pane, to, read_ends=False)

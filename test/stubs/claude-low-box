@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Stand-in for Claude Code's input box in a pane of any size, for test/test_wake_low_pane.py (issue #1019).
+
+What it copies was measured on Claude Code 2.1.353 in a tmux pane 86 columns wide:
+- under 6 rows the box is not drawn whole: 1 row shows an empty `❯ ` whatever the box holds, 2 to 5 rows show no prompt
+- from 6 rows on the box draws between two rules; text wraps between words, 4 columns short of the pane's width (a row
+  filled to the last of them keeps the cursor), and a box taller than about half the pane scrolls under a `N more` rule
+- the footer with the vim mode (`-- INSERT --`) draws from 12 rows on, under the status line: STATUS=N rows of it (1 when
+  not set) can push the footer off a low pane
+- a paste lands whole in either vim mode; Enter sends from either; in NORMAL mode Backspace only moves
+- C-k clears to the end of one drawn row, not of the whole text
+
+It writes LOG: `PASTE:<text>` per paste, `SUBMIT:<text>` per Enter on a box that holds text, `SIZE:<rows>` per resize, all
+with the time in front. While HIDDEN exists the box draws nothing at any size (a turn whose screen is not drawn).
+usage: claude-low-box LOG [insert|normal] [HIDDEN]
+"""
+import fcntl
+import os
+import select
+import struct
+import sys
+import termios
+import time
+import tty
+
+LOG = sys.argv[1]
+MODE = sys.argv[2] if len(sys.argv) > 2 else "insert"
+HIDDEN = sys.argv[3] if len(sys.argv) > 3 else ""
+STATUS = int(os.environ.get("STATUS", "1"))
+KEYS = {b"\x1b[200~": "paste", b"\x1b[201~": "end", b"\x1b[D": "Left", b"\x1b[C": "Right", b"\x1bOD": "Left",
+        b"\x1bOC": "Right"}
+
+
+def log(line):
+    with open(LOG, "a") as f:
+        f.write("%.3f %s\n" % (time.time(), line))
+
+
+def size():
+    rows, cols = struct.unpack("HHHH", fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8))[:2]
+    return rows, cols
+
+
+def wrap(box, wide):
+    """[(start, text)] of the drawn rows; the blank a row breaks at is not drawn."""
+    rows, i = [], 0
+    while True:
+        if len(box) - i <= wide:
+            return rows + [(i, box[i:])]
+        j = box.rfind(" ", i, i + wide + 1)
+        end = j if j > i else i + wide
+        rows.append((i, box[i:end]))
+        i = end + (j > i)
+
+
+def row_of(box, at, wide):
+    rows = wrap(box, wide)
+    n = max(i for i, (start, _) in enumerate(rows) if start <= at)
+    return rows, n, min(at - rows[n][0], wide)
+
+
+def draw(box, at, mode, rows, cols, hidden):
+    out = ["\x1b[H\x1b[2J"]
+    if rows < 6 or hidden:
+        sys.stdout.write("\x1b[H\x1b[2J" + ("❯ " if rows == 1 or hidden else "\r\n  0 tokens"))
+        sys.stdout.flush()
+        return
+    wide = cols - 4
+    got, r, c = row_of(box, at, wide)
+    lines = [t for _, t in got]
+    room = min(rows - 3, max(3, rows // 2 - 5))
+    skip = max(0, min(len(lines) - room, r))
+    top = ("─── ↑ %d more " % skip).ljust(cols, "─") if skip else "─" * cols
+    body = [("  " if i or skip else "❯ ") + t for i, t in enumerate(lines[skip:skip + room])]
+    foot = ["  status row"] * STATUS + ["  %sbypass permissions on" % ("-- INSERT -- " if mode == "insert" else "")]
+    foot = foot[:rows // 2 - 2] if rows >= 12 else []
+    shown = [top] + body + ["─" * cols] + foot
+    up = rows - len(shown)
+    out.append("\r\n" * up + "\r\n".join(t[:cols] for t in shown))
+    out.append("\x1b[%d;%dH" % (up + 2 + r - skip, 3 + c))
+    sys.stdout.write("".join(out))
+    sys.stdout.flush()
+
+
+def main():
+    old = termios.tcgetattr(0)
+    tty.setraw(0)
+    box, at, mode, raw, paste, was = "", 0, MODE, b"", None, None
+    try:
+        sys.stdout.write("\x1b[?2004h")
+        while True:
+            dim, hidden = size(), bool(HIDDEN) and os.path.exists(HIDDEN)
+            if was is None or dim[0] != was[0]:
+                log("SIZE:%d" % dim[0])
+            now = (dim[0], dim[1], box, at, mode, hidden)
+            if now != was:
+                draw(box, at, mode, dim[0], dim[1], hidden)
+                was = now
+            if not select.select([0], [], [], 0.02)[0]:
+                if raw == b"\x1b":  # a lone Escape
+                    raw, mode, at = b"", "normal", max(0, at - 1) if mode == "insert" else at
+                continue
+            got = os.read(0, 4096)
+            if not got:
+                return
+            raw += got
+            while raw:
+                seq = next((k for k in KEYS if raw.startswith(k)), None)
+                if seq is None and any(k.startswith(raw) for k in KEYS):
+                    break  # the rest is still on its way
+                if seq is None:
+                    n = 1 if raw[0] < 0x80 else 2 if raw[0] < 0xE0 else 3 if raw[0] < 0xF0 else 4
+                    if len(raw) < n:
+                        break
+                    ch, raw, name = raw[:n].decode("utf-8", "replace"), raw[n:], None
+                else:
+                    ch, raw, name = "", raw[len(seq):], KEYS[seq]
+                if name == "paste":
+                    paste = ""
+                elif name == "end":
+                    log("PASTE:" + paste)
+                    if at < len(box) and mode == "normal":
+                        at += 1
+                    box, at, paste = box[:at] + paste + box[at:], at + len(paste), None
+                    if mode == "normal":
+                        at -= 1
+                elif paste is not None:
+                    paste += ch
+                elif name == "Left" or (ch == "\x7f" and mode == "normal"):
+                    at = max(0, at - 1)
+                elif name == "Right":
+                    at = min(len(box) - (mode == "normal" and bool(box)), at + 1)
+                elif ch == "\r":
+                    if box.strip():
+                        log("SUBMIT:" + box)
+                    box, at = "", 0
+                elif mode == "normal":
+                    if ch == "A":
+                        mode, at = "insert", len(box)
+                    elif ch == "0":
+                        at = 0
+                    elif ch == "D":
+                        box, at = box[:at], max(0, at - 1)
+                elif ch == "\x7f":
+                    box, at = box[:max(0, at - 1)] + box[at:], max(0, at - 1)
+                elif ch == "\x01":
+                    at -= row_of(box, at, dim[1] - 4)[2]
+                elif ch == "\x0b":
+                    got, n, _ = row_of(box, at, dim[1] - 4)
+                    box = box[:at] + box[max(at, got[n][0] + len(got[n][1])):]
+                elif ch >= " ":
+                    box, at = box[:at] + ch + box[at:], at + len(ch)
+    finally:
+        termios.tcsetattr(0, termios.TCSADRAIN, old)
+
+
+if __name__ == "__main__":
+    main()
