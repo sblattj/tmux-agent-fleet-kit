@@ -776,8 +776,7 @@ class TestBrowser(Base):
         b, text = self.browser, "a longer note for the docs lane"
         docs = 'textarea[aria-label="message to demo-docs"]'
         with self.hub() as h:
-            b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
-            b.cdp.wait("document.querySelectorAll('[role=tab]').length >= 6")
+            self.open_desks(h)
             self.pick("lane:demo-docs")
             b.cdp.wait("!!document.querySelector(%s)" % json.dumps(docs))
             before = self.panes()["%8"]["lines"]
