@@ -6,6 +6,11 @@
 
 - The test helper `test/fleet_as.py` no longer puts your environment on a command line (fixes #1023). It started its detached parent with the command and every environment variable of the test run as base64 in its arguments, so any local `ps` could read them, tokens included, while a test that uses it ran. It now hands both over a pipe. `test/test_fleet_as_argv.py` puts a made-up value in the environment and checks that no process's command line shows it, as it is or in base64.
 - `fleet acp handoff` no longer puts your `FLEET_*` variables on tmux's command line (fixes #1023). It opened the TUI window with `-e NAME=value` for each one, so a key held in one, such as the local model key, showed in `ps` while the window opened. The window now reads them from a file only you can read, and deletes it at once.
+- Many stale calls coming back at once reach the lane that asked them as one message and one wake (fixes #1022). Before, 20 calls were 20 messages and 20 wakes within seconds.
+  - `fleet decisions intake` sends each asker one message that names all its calls and says what to do. A single call reads as before.
+  - It leaves out a call whose asker was asked to refresh it within the last hour, also when the desk asked in its own words, and a call that was refreshed or revised since. Its output says which and why. A call left out that is still due is asked about again later.
+  - A failed send to one asker no longer stops the others, and an asker with no lane is named in the output.
+  - `fleet table resume Q12 Q14 Q15` brings several calls back with one line to DECIDE. Calls that come due together are one line too.
 
 ## v1.0.42 (2026-12-20)
 

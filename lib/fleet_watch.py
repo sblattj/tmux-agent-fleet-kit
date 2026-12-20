@@ -988,8 +988,9 @@ class Engine:
             hits = self._record_stale(pool, now)
         calls = [row for row in mesh.decisions() if stale.is_open(row)]
         ledger = os.path.join(self.p["dir"], "recheck.jsonl")
+        again = stale.recheck_again(stale.ledger_paths(self.state)["pinged"], now)  # what intake left out earlier
         send, notes, refreshed = [], {}, 0
-        for c in stale.recheck_unflagged(ledger, stale.recheck_due(calls, now)):
+        for c in stale.recheck_unflagged(ledger, stale.recheck_due(calls, now), again):
             try:  # issue #280: a call pinned to a PR whose head and state did not move is refreshed, not sent
                 verdict, info = stale.check_pinned(c)
                 if verdict == "unchanged" and self._refresh_pinned(c, now):
@@ -1002,10 +1003,10 @@ class Engine:
             elif verdict == "failed":
                 notes[c["id"]] = "subject check failed: " + redact(info)
             send.append(c)
-        due = stale.new_recheck(ledger, send, now, notes, notice_pending=True)
+        due = stale.new_recheck(ledger, send, now, notes, notice_pending=True, again=again)
         pending = os.path.join(self.p["dir"], "stale.jsonl")
         batches = []
-        for path, key in ((pending, stale.stale_key), (ledger, stale.recheck_key)):
+        for path, key in ((pending, stale.stale_key), (ledger, stale.notice_key)):
             receipts = path.removesuffix(".jsonl") + "-notified.jsonl"
             notified = {row["key"] for row in stale.read_jsonl(receipts) if isinstance(row.get("key"), str)}
             notices = {key(row): row["line"] for row in stale.read_jsonl(path)

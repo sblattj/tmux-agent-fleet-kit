@@ -721,8 +721,15 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
   and a `stale: claim c1 ref <ref> changed (<type>)` line. `refresh` adds a built-in source after the configured ones
   and the exact-repeat check: a stale row has `b.kind` `stale`, grounded in the ledger line; choose B + confirm sends
   the asker a request to `decision_revise` and leaves the call unchanged and open. `intake` lists `STALE` lines under
-  `stale` and pings the asker once per `RECHECK` line (`decide/recheck-pinged.jsonl`), only while the call is open
-  with the same `recheckAfter`; a `; moved: ...` or `; subject check failed: ...` suffix (#280) rides in the ping.
+  `stale` and sends each asker one message with one wake for all its `RECHECK` lines (#1022), naming every call and what
+  to do; a single call reads as before. Only a call that is open with the same `recheckAfter` is asked about; a
+  `; moved: ...` or `; subject check failed: ...` suffix (#280) rides in the message. Past 3500 characters the message
+  lists the ids alone, all of them. `recheck` has `{id, to, result}` per call. Left out, with the reason in `why`: a call
+  whose asker was asked within the last hour (or the call's TTL when shorter) and has not refreshed it since, or that was
+  revised since WATCH wrote the line. An ask is a row in `decide/recheck-pinged.jsonl`, or a message from the desk in the
+  asker's inbox that woke it, names the call and says refresh, re-check or revise. A left-out call gets a row
+  `{..., leftOut, again}` there, and WATCH sends its line once more after `again` if it is still due; the same for a send
+  that failed. `unreached` lists `{to, ids, why}` for askers with no lane, also printed on stderr.
 - `FYI` intake delivers `FYI <n> events: <eids> decidedBy: decide:probe` to ROUTE once per eid set
   (`decide/fyi-forwarded.json`) and logs a `fleet_probe_contract.log_row("fyi-forward", ...)` row. Rows with an `action`
   key are not Called answers.
@@ -995,8 +1002,7 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
   stale when its facts changed (`fleet_stale.facts_changed`): the subject's `subjectChangedAt` (set by a live pin check) or a
   WATCH `watch/stale.jsonl` hit for a claim ref or the pin is newer than `factsRefreshedAt` (else `refreshedAt`, else `at`).
   `fleet_mesh.decision_upkeep` gives `{state: fresh|stale|closed, reasons: [ttl, facts-changed], dueAt, ttl, askers}`.
-  WATCH's RECHECK line and the desk's one ping per
-  (call, due) use the due time.
+  WATCH's RECHECK line and the desk's ask per (call, due) use the due time.
 - Age text (`fleet_stale.age_text`): `asked 3h ago, not refreshed`, `asked 5h ago, refreshed 10m ago`, or past due
   `STALE: asked 5h ago, not refreshed, ttl 2h`. Shown as `desk.sh open`'s 4th column (tab-separated), a
   `(...)` suffix on `decision_list` rows, `answered X ago` in `decision_find`, `ageText` (+ `openedAt`, `refreshedAt`,
@@ -4775,7 +4781,8 @@ Stale open calls (issue #63, lib/fleet_stale.py):
 - One `STALE <Qn> claim <claim id>: ref <ref> changed (<type>) <eid>` line per (call, claim, ref, eid), ledger
   `watch/stale.jsonl`; one `RECHECK <Qn> from <asker>: recheckAfter <iso> passed` line per (call, recheckAfter),
   ledger `watch/recheck.jsonl`. All of a run's lines go to DECIDE in one message; `run --json` adds `stale` and
-  `recheck` counts.
+  `recheck` counts. A call DECIDE intake left out (`leftOut`, `again` in `decide/recheck-pinged.jsonl`, #1022) gets its
+  line once more after `again` if it is still due; that ledger row carries `again` too.
 - Issue #280: a due call that pins a PR `subject` is re-read first (on its own host, #405; the same read and comparison as the
   #140 pick gate). Head and state unchanged: WATCH sets the row's `refreshedAt` (`refreshedBy: WATCH`) and
   `subject.pinnedAt` to now, drops a passed `recheckAfter`, sends DECIDE nothing and writes one

@@ -28,7 +28,8 @@ its url, after trimming. A claim ref must use WATCH's ref form ("owner/repo#12",
 Ledgers (append-only JSONL, each key once):
   $FLEET_STATE/watch/stale.jsonl     written by WATCH: {at, id, claim, ref, eid, type, url, line}
   $FLEET_STATE/watch/recheck.jsonl   written by WATCH: {at, id, recheckAfter, line}
-  $FLEET_STATE/decide/recheck-pinged.jsonl   written by DECIDE intake: {at, id, recheckAfter, to}
+  $FLEET_STATE/decide/recheck-pinged.jsonl   written by DECIDE intake: {at, id, recheckAfter, to}, or with
+                                             {leftOut, again}: not asked now, WATCH sends the line again after `again`
 
   python3 lib/fleet_stale.py candidates    JSON lines for a `candidates` refresh source (kind "stale")
   python3 lib/fleet_stale.py scan          what WATCH would flag now, without writing (debug)
@@ -259,6 +260,26 @@ def recheck_text(call, note=None):
             "anything moved, call decision_revise on %s (or `fleet decisions revise %s ... --why ...`)." % (
                 call["id"], due_iso(call), age_text(call), (" (WATCH: %s)" % note) if note else "", call["id"],
                 call["id"], call["id"], call["id"]))
+
+
+BATCH_MAX = 3500  # characters of one batch message: under fleet_mesh.REWAKE_CARRY_MAX, so a wake can still carry it
+
+
+def recheck_batch_text(rows):
+    """One message to an asker for ROWS, [(call, note)]. One call reads as recheck_text; a batch too long for a line per
+    call lists the ids alone, all of them."""
+    if len(rows) == 1:
+        return recheck_text(*rows[0])
+    head = ("[DECIDE] %d of your calls are still open and their recheck times have passed. Re-check what each one rests "
+            "on: if nothing moved, call decision_refresh on it (or run `fleet decisions refresh-call ID --note ...`); if "
+            "anything moved, call decision_revise on it (or `fleet decisions revise ID ... --why ...`).\n" % len(rows))
+    text = head + "\n".join("%s (%s, %s)%s" % (c["id"], due_iso(c), age_text(c), " (WATCH: %s)" % note if note else "")
+                            for c, note in rows)
+    if len(text) <= BATCH_MAX:
+        return text
+    noted = [c["id"] for c, note in rows if note]
+    return head + " ".join(c["id"] for c, _ in rows) + (
+        "\nWATCH saw a change on %s, or could not read its PR." % " ".join(noted) if noted else "")
 
 
 # ---------------------------------------------------------------- call TTL (issue #140)
@@ -687,10 +708,24 @@ def facts_changed(call, state_dir):
     return bool(current_fact_changes(call, current))
 
 
-def recheck_unflagged(ledger_path, calls):
-    """Issue #280: due calls not yet in the recheck ledger for their due time (nothing written)."""
-    seen = {recheck_key(r) for r in read_jsonl(ledger_path)}
-    return [c for c in calls if "%s|%s" % (c.get("id"), due_iso(c)) not in seen]
+def recheck_unflagged(ledger_path, calls, again=None):
+    """Issue #280: due calls not yet in the recheck ledger for their due time (nothing written). AGAIN is
+    recheck_again's: a call intake left out is due for its line once more."""
+    seen = {notice_key(r) for r in read_jsonl(ledger_path)}
+    return [c for c in calls if notice_key(_flag(c, again)) not in seen]
+
+
+def _flag(call, again):
+    """The recheck ledger's fields for a due CALL: its effective due time (issue #140), and `again` when this is the
+    line intake left out earlier."""
+    row = {"id": call.get("id"), "recheckAfter": due_iso(call)}
+    at = (again or {}).get(recheck_key(row))
+    return dict(row, again=at) if at else row
+
+
+def notice_key(row):
+    """recheck_key, plus the `again` time of a line that is sent once more."""
+    return recheck_key(row) + ("|" + row["again"] if row.get("again") else "")
 
 
 def check_pinned(call, read=None):
@@ -711,24 +746,64 @@ def check_pinned(call, read=None):
     return "unchanged", cur
 
 
-def new_recheck(ledger_path, calls, now=None, notes=None, *, notice_pending=False):
+def new_recheck(ledger_path, calls, now=None, notes=None, *, notice_pending=False, again=None):
     """Due calls not yet flagged for this recheckAfter value; appends them and returns them. NOTES {id: text}
-    (issue #280) rides on each one's RECHECK line."""
+    (issue #280) rides on each one's RECHECK line. AGAIN: see recheck_unflagged."""
     notes = notes or {}
-    seen = {recheck_key(r) for r in read_jsonl(ledger_path)}
+    seen = {notice_key(r) for r in read_jsonl(ledger_path)}
     at = iso(now or utcnow())
     fresh, recs = [], []
     for c in calls:
-        k = "%s|%s" % (c.get("id"), due_iso(c))  # a call row: its effective due time (issue #140)
+        flag = _flag(c, again)
+        k = notice_key(flag)
         if k in seen:
             continue
         seen.add(k)
         fresh.append(c)
-        recs.append({"at": at, "id": c["id"], "recheckAfter": due_iso(c),
+        recs.append({"at": at, **flag,
                      "line": recheck_line(c, notes.get(c["id"])),
                      **({"noticePending": True} if notice_pending else {})})
     append_jsonl(ledger_path, recs)
     return fresh
+
+
+# An asker that was just asked to refresh a call is not asked again within this time, or within the call's own TTL when
+# that is shorter.
+ASKED_RECENTLY = 3600
+_ASKS_REFRESH = re.compile(r"\b(?:decision_refresh|decision_revise|refresh|refresh-call|re-?check|revise)\b", re.I)
+_CALL_IDS = re.compile(r"\bQ[1-9][0-9]*\b")
+
+
+def asks_in_inbox(path, desk):
+    """{call id: when DESK last asked for it} from an asker's inbox: a message that woke the lane, names the call and
+    asks to refresh, re-check or revise. The desk also asks in its own words, and the inbox is the only record of that."""
+    out = {}
+    for row in read_jsonl(path):
+        text, at = row.get("text"), parse_iso(row.get("at"))
+        if row.get("from") != desk or row.get("quiet") or not at or not isinstance(text, str):
+            continue
+        if _ASKS_REFRESH.search(text):
+            for cid in _CALL_IDS.findall(text):
+                out[cid] = max(at, out.get(cid, at))
+    return out
+
+
+def recent(call, at, now):
+    """When AT (a time or None) is too recent to ask about CALL again: the time it may be asked, else None."""
+    if not at:
+        return None
+    until = at + datetime.timedelta(seconds=min(ASKED_RECENTLY, ttl_of(call)[0]))
+    return until if until > now else None
+
+
+def recheck_again(pinged_path, now):
+    """{recheck_key: again} of the lines intake left out (an ask was still recent, or a send failed) whose `again` time
+    has come. WATCH writes a line once per due time, so without this the call would never be asked about."""
+    last = {}
+    for r in read_jsonl(pinged_path):
+        last[recheck_key(r)] = r
+    return {k: r["again"] for k, r in last.items()
+            if r.get("leftOut") and (parse_iso(r.get("again")) or now + datetime.timedelta(1)) <= now}
 
 
 def stale_by_call(ledger_path, open_ids=None):

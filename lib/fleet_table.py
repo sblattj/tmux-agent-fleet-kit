@@ -327,15 +327,28 @@ def _owner_unavailable(name, entry):
     return None
 
 
-def _write_notice(to, key, text):
-    # The item token doubles as the inbox id. If the watcher dies after appending the
-    # notice and before committing the return, its replacement can safely retry.
+def _key(item):
+    return "table-" + item["token"]
+
+
+def _write_notice(to, items, text, suffix=""):
+    # The item token doubles as the inbox id, and a notice for several lists each one's in `covers`. If the watcher
+    # dies after appending the notice and before committing the returns, its replacement can safely retry.
+    # TEXT is a string, or a function of the items no notice names yet.
     path = Path(mesh._inbox_path(to))
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+") as f:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        if not any(row.get("id") == key for row in mesh._locked_rows(f)):
-            f.write(json.dumps(dict(id=key, at=mesh.now(), **{"from": FROM}, to=to, text=text)) + "\n")
+        said = set()
+        for row in mesh._locked_rows(f):
+            said.update([row.get("id")], row.get("covers") or [])
+        items = [i for i in items if _key(i) + suffix not in said]
+        if items:
+            row = dict(id=_key(items[0]) + suffix, at=mesh.now(), **{"from": FROM}, to=to,
+                       text=text(items) if callable(text) else text)
+            if len(items) > 1:
+                row["covers"] = [_key(i) for i in items]
+            f.write(json.dumps(row) + "\n")
             f.flush()
             os.fsync(f.fileno())
 
@@ -344,9 +357,8 @@ def _notify_return(item):
     roster = mesh.load_roster()
     owner = mesh.live_name(item["owner"], roster, sure=True)
     route = mesh.live_name(mesh.orch_name(), roster)
-    key = "table-" + item["token"]
     unavailable = _owner_unavailable(owner, roster.get(owner))
-    _write_notice(owner, key, _return_text(item))
+    _write_notice(owner, [item], _return_text(item))
     if not unavailable:
         return owner
     if item["kind"] == "work" and owner != route:
@@ -354,71 +366,141 @@ def _notify_return(item):
             next_step = "reopen it when you want this to go on"
         else:
             next_step = "route the work when you want it to go on"
-        _write_notice(route, key + "-route", "[table %s returned] %s (%s). %s: %s." %
-                      (item["id"], item["title"], owner, unavailable, next_step))
+        _write_notice(route, [item], "[table %s returned] %s (%s). %s: %s." %
+                      (item["id"], item["title"], owner, unavailable, next_step), suffix="-route")
         return route
     return None
 
 
-def _finish(item_id, action, expected=None):
-    with _lock():
-        if CALL_ID.fullmatch(item_id):
-            row = mesh.get_decision(item_id)
-            item = dict(row["table"], id=row["id"], title=row["question"]) if (
-                row and row.get("status") == mesh.TABLED and row.get("table")) else None
-        elif WORK_ID.fullmatch(item_id):
-            item = _read(_work_path(item_id))
-            if item and item.get("state") != "tabled":
-                item = None
-        else:
-            raise ValueError("use a Q or T id from fleet table ls")
-        if not item or (expected and expected != item["token"]):
-            if expected:
-                return False
-            raise ValueError("%s is no longer tabled; run fleet table ls" % item_id)
-        if not expected:
-            if item["kind"] == "call":
-                mesh.overtaken_fence("resume a tabled call" if action == "returned" else "drop a tabled call")
-            else:
-                _work_fence(item["owner"])
+def _batch_text(items):
+    """One line for several returned calls. Each card shows its own saved note and next step."""
+    if len(items) == 1:
+        return _return_text(items[0])
+    return "[table returned] %d calls are open again: %s. Their saved notes are on the cards (fleet decisions ll)." % (
+        len(items), " ".join(i["id"] for i in items))
 
-        recipient = _notify_return(item) if action == "returned" else None
+
+def _item(item_id, action, expected=None):
+    """The tabled item, or None when a watcher's EXPECTED token is out of date. Under _lock."""
+    if CALL_ID.fullmatch(item_id):
+        row = mesh.get_decision(item_id)
+        item = dict(row["table"], id=row["id"], title=row["question"]) if (
+            row and row.get("status") == mesh.TABLED and row.get("table")) else None
+    elif WORK_ID.fullmatch(item_id):
+        item = _read(_work_path(item_id))
+        if item and item.get("state") != "tabled":
+            item = None
+    else:
+        raise ValueError("use a Q or T id from fleet table ls")
+    if not item or (expected and expected != item["token"]):
+        if expected:
+            return None
+        raise ValueError("%s is no longer tabled; run fleet table ls" % item_id)
+    if not expected:
         if item["kind"] == "call":
-            def save(row):
-                if row["status"] != mesh.TABLED:
-                    raise mesh.closed_error(row)
-                stamp = mesh.now()
-                if action == "returned":
-                    mesh.reopen_decision(row, stamp)
-                else:
-                    row["status"] = mesh.TABLE_DROPPED
-                row["table"].update(state=action, resolvedAt=stamp)
-            mesh.update_decision(item_id, save)
+            mesh.overtaken_fence("resume a tabled call" if action == "returned" else "drop a tabled call")
         else:
-            item.update(state=action, resolvedAt=mesh.now())
-            _write(_work_path(item_id), item)
+            _work_fence(item["owner"])
+    return item
 
+
+def _commit(item, action):
+    if item["kind"] == "call":
+        def save(row):
+            if row["status"] != mesh.TABLED:
+                raise mesh.closed_error(row)
+            stamp = mesh.now()
+            if action == "returned":
+                mesh.reopen_decision(row, stamp)
+            else:
+                row["status"] = mesh.TABLE_DROPPED
+            row["table"].update(state=action, resolvedAt=stamp)
+        mesh.update_decision(item["id"], save)
+    else:
+        item.update(state=action, resolvedAt=mesh.now())
+        _write(_work_path(item["id"]), item)
+
+
+def _wake(recipient, what):
     if recipient:
         # Wakes use the committed inbox entry. Keep out of deliver's reopen/re-arm path.
         entry = mesh.load_roster().get(recipient)
         if not _owner_unavailable(recipient, entry):
-            mesh.wake(FROM, recipient, "[fleet table] Read peer_inbox for %s" % item_id, entry)
+            mesh.wake(FROM, recipient, "[fleet table] Read peer_inbox for %s" % what, entry)
+
+
+def _finish(item_id, action, expected=None):
+    with _lock():
+        item = _item(item_id, action, expected)
+        if not item:
+            return False
+        recipient = _notify_return(item) if action == "returned" else None
+        _commit(item, action)
+    _wake(recipient, item_id)
     return True
 
 
+def _return_calls(wanted):
+    """Open the tabled calls in WANTED, [(id, expected token or None)], again: one notice and one wake per desk, however
+    many they are. Returns ([(id, owner)], [error])."""
+    done, errors, owners = [], [], {}
+    with _lock():
+        for item_id, expected in dict(wanted).items():
+            try:
+                item = _item(item_id, "returned", expected)
+            except PermissionError:  # this caller may not resume calls: nothing is returned
+                raise
+            except (OSError, ValueError) as exc:
+                errors.append(str(exc))
+                continue
+            if item:
+                owners.setdefault(item["owner"], []).append(item)
+        wake = {}
+        for owner, items in owners.items():
+            roster = mesh.load_roster()
+            to = mesh.live_name(owner, roster, sure=True)
+            _write_notice(to, items, _batch_text)
+            for item in items:
+                try:
+                    _commit(item, "returned")
+                except (OSError, ValueError) as exc:
+                    errors.append("%s: %s" % (item["id"], exc))
+                    continue
+                done.append((item["id"], owner))
+                if not _owner_unavailable(to, roster.get(to)):
+                    wake.setdefault(to, []).append(item["id"])
+    for to, ids in wake.items():
+        _wake(to, ids[0] if len(ids) == 1 else "%d returned calls" % len(ids))
+    return done, errors
+
+
 def sweep(items):
-    checks = {}
+    checks, calls = {}, []
     for item in items:
         trigger = item["trigger"]
         key = (trigger["kind"], trigger["ref"], item["at"] if trigger["kind"] == "account-reset" else None)
         if key not in checks:
             checks[key] = status(item, cached=True)
-        if checks[key] == "ready":
-            try:
-                if _finish(item["id"], "returned", expected=item["token"]):
-                    print("%s returned to %s" % (item["id"], item["owner"]), flush=True)
-            except (OSError, ValueError) as exc:
-                mesh.log("table %s: %s" % (item["id"], exc))
+        if checks[key] != "ready":
+            continue
+        if item["kind"] == "call":
+            calls.append((item["id"], item["token"]))
+            continue
+        try:
+            if _finish(item["id"], "returned", expected=item["token"]):
+                print("%s returned to %s" % (item["id"], item["owner"]), flush=True)
+        except (OSError, ValueError) as exc:
+            mesh.log("table %s: %s" % (item["id"], exc))
+    if not calls:
+        return
+    try:
+        done, errors = _return_calls(calls)
+    except (OSError, ValueError) as exc:
+        done, errors = [], [str(exc)]
+    for cid, owner in done:
+        print("%s returned to %s" % (cid, owner), flush=True)
+    for error in errors:
+        mesh.log("table %s" % error)
 
 
 def _arg_parser():
@@ -439,8 +521,10 @@ def _arg_parser():
         p.add_argument("--file", action="append", default=[], help="associated path (repeatable)")
         if cmd == "work":
             p.add_argument("--owner", help="destination lane (default your own lane, or ROUTE from a human shell)")
-    for cmd, helptext in (("resume", "bring back an item now"), ("drop", "drop an item without answering it")):
-        sub.add_parser(cmd, help=helptext).add_argument("id")
+    resume = sub.add_parser("resume", help="bring back one item or several now; name all calls in one command, so DECIDE "
+                                           "gets one line for them")
+    resume.add_argument("ids", nargs="+", metavar="id")
+    sub.add_parser("drop", help="drop an item without answering it").add_argument("id")
     reset = sub.add_parser("reset", help="AUTH or the human records a named account's reset time")
     reset.add_argument("name")
     reset.add_argument("--at", required=True, metavar="ISO-TIME")
@@ -463,10 +547,26 @@ def main(argv=None):
                         **item, event=trigger["kind"] + ":" + trigger["ref"]))
                 if not items:
                     print("No tabled items")
-        elif args.cmd in ("resume", "drop"):
-            action = "returned" if args.cmd == "resume" else "dropped"
-            _finish(args.id, action)
-            print("%s %s" % (args.id, action))
+        elif args.cmd == "drop":
+            _finish(args.id, "dropped")
+            print("%s dropped" % args.id)
+        elif args.cmd == "resume":
+            done, errors = _return_calls([(i, None) for i in args.ids if not WORK_ID.fullmatch(i)])
+            for cid, _ in done:
+                print("%s returned" % cid)
+            refused = []
+            for item_id in dict.fromkeys(i for i in args.ids if WORK_ID.fullmatch(i)):
+                try:
+                    _finish(item_id, "returned")
+                    print("%s returned" % item_id)
+                except PermissionError as exc:
+                    refused.append(str(exc))
+                except (OSError, ValueError) as exc:
+                    errors.append(str(exc))
+            if refused:
+                raise PermissionError("; ".join(dict.fromkeys(refused + errors)))
+            if errors:
+                raise ValueError("; ".join(dict.fromkeys(errors)))
         elif args.cmd == "reset":
             mesh.side_refuse("record an account reset")
             role = os.environ.get("FLEET_ROLE")
