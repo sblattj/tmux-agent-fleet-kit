@@ -29,7 +29,7 @@ import os
 import re
 import sys
 
-REVISABLE = ("question", "options", "claims")  # fields a revision may change; claims arrive with #61
+REVISABLE = ("question", "options", "claims", "summary")  # fields a revision may change; claims arrive with #61
 TOPIC_MIN = 0.34  # overlap coefficient of content words with the rev 1 question; below it is a new topic
 
 _STOP = set("""a an the and or but if then else of to in on at by for from with without into onto over under is are
@@ -167,8 +167,34 @@ def closed_revision(row):
                    % (row.get("id"), row.get("status") or "missing its status"))
 
 
+def asks_differently(row, new):
+    """Issue #996: does this revision change what the call asks? A new question, or options whose letters or texts
+    differ. A moved rec, a downside, claims or PR facts do not."""
+    if "question" in new and (row.get("question") or "").split() != new["question"].split():
+        return True
+
+    def asked(options):
+        return [(_opt_letter(o, i), _opt_text(o).split()) for i, o in enumerate(options or [])]
+    return "options" in new and asked(row.get("options")) != asked(new["options"])
+
+
+def as_of_rev(row, rev):
+    """The row as it read at `rev` (issue #996): later revisions undone, newest first. Without a usable rev, as it is."""
+    try:
+        rev = int(rev)
+    except (TypeError, ValueError):
+        return row
+    out = dict(row)
+    for e in reversed(row.get("revisions") or []):
+        if isinstance(e, dict) and isinstance(e.get("rev"), int) and e["rev"] > rev >= 1:
+            out.update(e.get("old") or {})
+    return out
+
+
 def apply_revision(row, changes, why, by, source=None, at=None):
-    """Revise `row` in place. Returns the appended revisions[] entry. Raises Refused / TopicChanged."""
+    """Revise `row` in place. A revision that asks something else without a `summary` drops the old one (issue #996):
+    a summary never describes a question it was not written for. Giving the same summary again keeps it.
+    Returns the appended revisions[] entry. Raises Refused / TopicChanged."""
     why = (why or "").strip()
     if not why:
         raise Refused("a revision needs a reason (why)")
@@ -186,6 +212,9 @@ def apply_revision(row, changes, why, by, source=None, at=None):
             v = str(v).strip()
             if not v:
                 raise Refused("the question can't be empty")
+        elif k == "summary":
+            if not isinstance(v, str):
+                raise Refused("`summary` must be a string")
         elif k == "pr":
             if not isinstance(v, dict):
                 raise Refused("`pr` must be an object")
@@ -201,6 +230,8 @@ def apply_revision(row, changes, why, by, source=None, at=None):
             raise TopicChanged("%s: the new question shares too few words with rev 1 (%.2f < %.2f): that is a new "
                                "topic, open a new call" % (row.get("id"), topic_overlap(first, new["question"]),
                                                             TOPIC_MIN))
+    if row.get("summary") and not changes.get("summary") and asks_differently(row, new):
+        new["summary"] = None
     old = {k: row.get(k) for k in new}
     rev = current_rev(row) + 1
     entry = {"rev": rev, "at": at or now(), "by": by or "?", "why": why, "old": old, "new": new,
@@ -208,6 +239,8 @@ def apply_revision(row, changes, why, by, source=None, at=None):
     if source:
         entry["source"] = str(source)
     row.update(new)
+    if row.get("summary") is None:
+        row.pop("summary", None)
     row["rev"] = rev
     row["revisions"] = list(row.get("revisions") or []) + [entry]
     return entry
