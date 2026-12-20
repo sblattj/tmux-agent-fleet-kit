@@ -676,13 +676,12 @@ def on_file_ack(cfg, fleet, inner):
         if not meta or core.resolve_peer(cfg, meta.get("to")) != fleet:
             return "dropped", "file ack for a transfer this fleet did not send there"
         detail = inner.get("detail") if isinstance(inner.get("detail"), str) else ""
-        if meta.get("to_lane") == INBOX_WIRE:
-            if status == "refused":
-                meta["refused"] = True  # the owner does not have this copy
-            elif meta["state"] == "failed":
-                meta["state"] = "delivered"
-                _write_json(sending_dir(x, "meta.json"), meta)
-                return "acked", "late receipt"
+        if status == "refused":
+            meta["refused"] = True  # the peer said no: it does not have this copy, and it is not merely silent
+        elif meta.get("to_lane") == INBOX_WIRE and meta["state"] == "failed":
+            meta["state"] = "delivered"
+            _write_json(sending_dir(x, "meta.json"), meta)
+            return "acked", "late receipt"
         done = _finish_sender(meta, "delivered" if status == "delivered" else "failed", detail)
     return ("acked" if done else "dup"), status
 
@@ -842,6 +841,63 @@ def _valid_advertisement(record):
 
 
 CAL_EVENTS_FILE = "cal-events.jsonl"  # the calendar forward's one file (#651, fleet_calendar_forward.FILE_NAME)
+
+CAL_EVENTS_MAX_LINES = 5000  # what the sender puts in one file at most (fleet_calendar_forward.LINES_MAX)
+CAL_EVENTS_MAX_LINE = 8192  # bytes, newline included (fleet_calendar_ingest.MAX_LINE)
+CAL_EVENTS_MAX_BYTES = CAL_EVENTS_MAX_LINES * CAL_EVENTS_MAX_LINE
+
+
+def _is_calendar(lane, manifest):
+    """Whether a checked manifest has the calendar forward's exact shape: one cal-events.jsonl, to INBOX (#993)."""
+    files = manifest["files"]
+    return (lane == _core().CALENDAR_LANE and len(files) == 1 and files[0]["name"] == CAL_EVENTS_FILE
+            and files[0]["size"] <= CAL_EVENTS_MAX_BYTES)
+
+
+def _unique_keys(pairs):
+    keys = dict(pairs)
+    if len(keys) != len(pairs):
+        raise ValueError("repeated key")  # the JSON parser would drop all but the last, unseen
+    return keys
+
+
+def _calendar_problem(path, fleet):
+    """Why the assembled file at `path` is not calendar records from `fleet`, or None (#993). The same check ingest runs
+    (fleet_calendar_ingest.validate), on every line, before any lane can see the file. Names no value of a record."""
+    n = 0
+    with open(path, "rb") as f:
+        while True:
+            raw = f.readline(CAL_EVENTS_MAX_LINE + 1)
+            if not raw:
+                return None if n else "the file holds no record"
+            n += 1
+            if n > CAL_EVENTS_MAX_LINES:
+                return "more than %d records" % CAL_EVENTS_MAX_LINES
+            try:
+                import fleet_calendar_ingest as ingest
+                if len(raw) > CAL_EVENTS_MAX_LINE:
+                    return "line %d: longer than %d bytes" % (n, CAL_EVENTS_MAX_LINE)
+                try:
+                    rec = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
+                except (ValueError, RecursionError):
+                    return "line %d: not a JSON record" % n
+                try:
+                    ingest.validate(rec, fleet)
+                except ingest.Refused as e:
+                    return "line %d: %s" % (n, "".join(c if c.isprintable() else " " for c in str(e)))
+            except Exception as e:  # noqa: BLE001 - a line that can't be checked is a line that does not pass
+                return "line %d: could not be checked (%s)" % (n, type(e).__name__)
+
+
+def _calendar_refusal(cfg, fleet, why):
+    return "personal fleet %s takes no automatic forwarding from company fleet %s but calendar records: %s" % (
+        cfg["self"]["name"], fleet, why)
+
+
+def refused_transfer(fleet, x):
+    """Why transfer x from `fleet` was refused here, or None when it was not (or has not finished)."""
+    done = _done_record(fleet, x)
+    return done["detail"] if done and done["status"] == "refused" else None
 
 
 def _auto_forward(lane, manifest):
@@ -1062,6 +1118,13 @@ def _complete(cfg, fleet, x):
     if bad:
         shutil.rmtree(stage, ignore_errors=True)
         return _refuse(cfg, fleet, x, bad)
+    # Let past the gate as the calendar forward, or begun under `on` and finished under `calendar`: records only (#993).
+    if rec.get("calendar_only") or (_core().calendar_only(cfg, fleet) and _auto_forward(rec["to_lane"], m)):
+        why = (_calendar_problem(os.path.join(stage, CAL_EVENTS_FILE), fleet) if _is_calendar(rec["to_lane"], m)
+               else "not one %s to %s" % (CAL_EVENTS_FILE, _core().CALENDAR_LANE))
+        if why:
+            shutil.rmtree(stage, ignore_errors=True)
+            return _refuse(cfg, fleet, x, _calendar_refusal(cfg, fleet, why))
     if inbox:
         stored = _core().ref(fleet)  # local only: the refusal below goes to the peer, so it names the plain fleet
         try:
@@ -1156,13 +1219,14 @@ def _on_manifest(cfg, fleet, inner):
             return _refuse(cfg, fleet, x, "invalid mail or chat item name, count or size")
     elif lane.upper() == INBOX_INTAKE:
         return _refuse(cfg, fleet, x, "%s takes mail and chat from account routing only" % INBOX_INTAKE)
-    if _auto_forward(lane, inner["manifest"]) and _core().auto_forward_refusal(cfg, fleet):
+    calendar = _core().calendar_only(cfg, fleet) and _is_calendar(lane, inner["manifest"])
+    if not calendar and _auto_forward(lane, inner["manifest"]) and _core().auto_forward_refusal(cfg, fleet):
         return _refuse(cfg, fleet, x, _core().auto_forward_refusal(cfg, fleet))
     if not peer.get("files", True):
         return _refuse(cfg, fleet, x, "fleet %s does not take files from fleet %s (relay.json peers.%s.files; "
                        "turn it on there with: fleet relay peer %s --files on)" % (
                            cfg["self"]["name"], fleet, fleet, fleet))
-    if lane not in peer["allow"]:
+    if not calendar and lane not in peer["allow"]:
         return _refuse(cfg, fleet, x, "%s is not on fleet %s's allowlist for fleet %s" % (
             lane, cfg["self"]["name"], fleet))
     if lane == LIVE_INTAKE and not _live_enabled(cfg):
@@ -1185,6 +1249,8 @@ def _on_manifest(cfg, fleet, inner):
             have.discard(i)
         rec = {"xfer": x, "from_lane": from_lane, "to_lane": INBOX_WIRE if inbox else lane, "manifest": inner["manifest"],
                "progress": now, "nacked": 0, "got": len(have)}
+        if calendar:
+            rec["calendar_only"] = True  # checked line by line in _complete, whatever the setting says by then
         _make_private_incoming(fleet, x)
         _write_json(path, rec)
         try:

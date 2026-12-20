@@ -13,6 +13,7 @@ The fake relay refuses any body over 64 KiB with 413, like both real relays, and
 
 Run: python3 -m unittest test/test_relay_file.py
 """
+import base64
 import builtins
 import errno
 import hashlib
@@ -1691,10 +1692,8 @@ class TestFleetTypeCrossing(FileBase):
         self.assertNotIn("WARN", r.stderr)
 
 
-class TestAutoForwardGate(FileBase):
-    """#577 (Q1101 a): a personal fleet takes no automatic forwarding (live call transcripts, routed mail and chat,
-    the calendar forward) from a company or unset peer unless its own relay.json turns it on for that peer
-    (peers.FLEET.auto_forward, default off). Ordinary messages still pass, tagged, with no WARN on the sender."""
+class TestAutoForwardGateBase(FileBase):
+    """What the two auto-forward test classes share."""
 
     GATE = "takes no automatic forwarding"
     LANES = ["cx", "INBOX", rfile.LIVE_INTAKE, rfile.INBOX_INTAKE]
@@ -1731,6 +1730,12 @@ class TestAutoForwardGate(FileBase):
             return rfile.on_item(cfg, "alpha", os.urandom(16).hex(), {
                 "kind": "file-manifest", "xfer": os.urandom(16).hex(), "from_lane": "alice", "to_lane": lane,
                 "manifest": m})
+
+
+class TestAutoForwardGate(TestAutoForwardGateBase):
+    """#577 (Q1101 a): a personal fleet takes no automatic forwarding (live call transcripts, routed mail and chat,
+    the calendar forward) from a company or unset peer unless its own relay.json turns it on for that peer
+    (peers.FLEET.auto_forward, default off). Ordinary messages still pass, tagged, with no WARN on the sender."""
 
     AUTO = ((rfile.LIVE_INTAKE, rfile.LIVE_TRANSCRIPT), (rfile.INBOX_WIRE, rfile.INBOX_ITEM),
             ("INBOX", "cal-events.jsonl"))
@@ -1795,7 +1800,7 @@ class TestAutoForwardGate(FileBase):
         with self.at(self.b):
             self.assertTrue(rfile.live_permitted(relay.load_config(), "alpha"))
 
-    def test_peer_cli_turns_it_on_and_off_and_check_refuses_a_bad_value(self):
+    def test_peer_cli_turns_it_on_and_off(self):
         self.types(b_self="personal", b_peer="company")
         r = self.fleet_cli(self.b, "peer", "alpha")
         self.assertIn("auto_forward=off", r.stdout, r.stderr)
@@ -1806,15 +1811,6 @@ class TestAutoForwardGate(FileBase):
         self.assertNotIn(self.GATE, detail)
         r = self.fleet_cli(self.b, "peer", "alpha", "--auto-forward", "off")
         self.assertIn("auto_forward=off", r.stdout)
-        path = os.path.join(self.b.state, "relay.json")
-        with open(path) as f:
-            doc = json.load(f)
-        doc["peers"]["alpha"]["auto_forward"] = "yes"
-        with open(path, "w") as f:
-            json.dump(doc, f)
-        r = self.fleet_cli(self.b, "check")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("auto_forward must be true or false", r.stderr + r.stdout)
 
     def test_type_change_reaches_a_running_agent_without_a_restart(self):
         self.types(b_peer="company")
@@ -1827,6 +1823,265 @@ class TestAutoForwardGate(FileBase):
         self.assertNotIn("fleet relay stop", r.stdout)
         with self.at(self.b):
             self.assertEqual(agent.reload_config()["self"]["type"], "personal")
+
+
+class TestCalendarOnlyForward(TestAutoForwardGateBase):
+    """#993: `--auto-forward calendar` (relay.json peers.FLEET.auto_forward_only = "calendar") takes the calendar forward
+    from a company peer and nothing else a box sends by itself. What passes is judged on this side from the bytes: one
+    file named cal-events.jsonl to INBOX, every line a CAL-EVENT record, and the notice in its exact form. INBOX stays
+    off the allow list here. Every refusal below sits next to a clean forward that must pass under the same config."""
+
+    ONLY = {"auto_forward_only": "calendar"}
+    REC = {"v": 1, "fleet": "alpha", "uid": "a" * 64, "op": "upsert", "start": "2030-01-10T15:00:00Z",
+           "end": "2030-01-10T16:00:00Z", "allDay": False, "busy": "busy", "title": "Design review",
+           "attendees": ["J.D."], "updated": "2030-01-10T12:00:00Z"}
+    CANCEL = {"v": 1, "fleet": "alpha", "uid": "b" * 64, "op": "cancel", "updated": "2030-01-10T12:00:00Z"}
+
+    def setUp(self):
+        super().setUp()
+        self.only(**self.ONLY)
+
+    def only(self, allow=("cx", rfile.LIVE_INTAKE, rfile.INBOX_INTAKE), self_type="personal", peer_type="company", **peer):
+        """Fleet bravo's relay.json: its type, and alpha's entry with exactly these settings."""
+        self.b.configure({"alpha": dict({"pub": self.a.pub(), "allow": list(allow), "type": peer_type}, **peer)})
+        path = os.path.join(self.b.state, "relay.json")
+        with open(path) as f:
+            doc = json.load(f)
+        doc["self"]["type"] = self_type
+        with open(path, "w") as f:
+            json.dump(doc, f)
+
+    @staticmethod
+    def lines(*recs):
+        return b"".join(json.dumps(r, sort_keys=True).encode() + b"\n" for r in recs)
+
+    def push(self, files, lane="INBOX"):
+        """Hand bravo a whole transfer straight from the wire (the sender's own checks never run): (xfer, status, detail)."""
+        data, x = b"".join(files.values()), os.urandom(16).hex()
+        m = {"files": [{"name": n, "size": len(b), "sha256": hashlib.sha256(b).hexdigest()} for n, b in files.items()],
+             "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "chunk": rfile.CHUNK,
+             "chunks": max(1, -(-len(data) // rfile.CHUNK))}
+        with self.at(self.b):
+            cfg = relay.load_config()
+            st = rfile.on_item(cfg, "alpha", os.urandom(16).hex(), {
+                "kind": "file-manifest", "xfer": x, "from_lane": "INBOX", "to_lane": lane, "manifest": m})
+            for i in range(m["chunks"]):
+                if st[0] != "partial":
+                    break
+                st = rfile.on_item(cfg, "alpha", os.urandom(16).hex(), {
+                    "kind": "file-chunk", "xfer": x, "i": i, "n": m["chunks"],
+                    "data": base64.b64encode(data[i * rfile.CHUNK:(i + 1) * rfile.CHUNK]).decode()})
+        return (x,) + tuple(st)
+
+    def trace(self, x):
+        """Where transfer x left anything a lane could see: its drop, the drop index, any inbox."""
+        out = []
+        for d, _, names in os.walk(self.b.state):
+            for n in names:
+                rel = os.path.relpath(os.path.join(d, n), self.b.state)
+                if rel.startswith(os.path.join("relay", "files", "alpha", x)) or ".staging" in rel:
+                    out.append(rel)
+                elif rel.startswith("inbox" + os.sep) or rel == os.path.join("relay", "files", "index.jsonl"):
+                    with open(os.path.join(d, n)) as f:
+                        out += [rel] * (x in f.read())
+        return out
+
+    def passes(self, *recs):
+        x, st, detail = self.push({"cal-events.jsonl": self.lines(*(recs or (self.REC,)))})
+        self.assertEqual(st, "delivered", detail)
+        self.assertEqual(self.dropped(x), {"cal-events.jsonl": self.lines(*(recs or (self.REC,)))})
+        notes = [t for t in self.texts(self.b, "INBOX") if x in t]
+        self.assertEqual(len(notes), 1, notes)
+        self.assertTrue(notes[0].startswith("[company fleet] RELAY-FILE " + x), notes)
+        return x
+
+    def refused(self, files, why=None, lane="INBOX"):
+        x, st, detail = self.push(files, lane)
+        self.assertEqual(st, "refused", (list(files), lane, detail))
+        self.assertIn(why or self.GATE, detail)
+        self.assertEqual(self.trace(x), [], "a refused transfer left something behind")
+        return detail
+
+    def say(self, text, lane="INBOX", frm="INBOX"):
+        """One relay message from alpha to bravo; True when it landed in that lane's inbox."""
+        before = len(self.texts(self.b, lane))
+        self.send(self.a, frm, lane + "@bravo", text)
+        self.round_trip()
+        return len(self.texts(self.b, lane)) > before
+
+    def notice(self, x="c" * 32, n=1, u=1, c=0, fleet="alpha", name="cal-events.jsonl", tail=""):
+        return "CAL-EVENT %s %s from %s: %d records (%d upsert, %d cancel)%s" % (x, name, fleet, n, u, c, tail)
+
+    # -- what passes
+
+    def test_the_calendar_forward_lands_with_inbox_off_the_allow_list(self):
+        self.passes(self.REC, self.CANCEL)
+        self.assertTrue(self.say(self.notice()))
+        self.assertEqual(self.texts(self.b, "INBOX")[-1], "[company fleet] " + self.notice())
+
+    def test_without_the_switch_it_is_refused(self):
+        self.passes()
+        good = {"cal-events.jsonl": self.lines(self.REC)}
+        for setting in ({}, {"auto_forward": False}):
+            for allow in (("cx",), ("cx", "INBOX")):
+                self.only(allow=allow, **setting)
+                detail = self.refused(good)
+                self.assertIn("fleet relay peer alpha --auto-forward on", detail)
+                self.assertIn("--auto-forward calendar", detail)
+                self.assertFalse(self.say(self.notice()), (setting, allow))
+
+    def test_the_whole_refusal_fits_the_ack_with_the_longest_names(self):
+        for extra in ({}, self.ONLY):
+            cfg = {"self": {"name": "p" * 32, "type": "personal"},
+                   "peers": {"c" * 32: dict({"type": "company", "auto_forward": False}, **extra)}}
+            detail = relay.auto_forward_refusal(cfg, "c" * 32)
+            self.assertLessEqual(len(detail), relay.DETAIL_CAP)
+            self.assertIn("--auto-forward calendar" if not extra else "--auto-forward on", detail)
+
+    # -- what stays refused, one kind at a time
+
+    def test_other_content_under_the_calendar_name_is_refused(self):
+        self.passes()
+        rec = self.REC
+        for what, body in (
+                ("a chat log", b"alice: did you see the numbers\nbob: not yet\n"),
+                ("a JSON chat item", self.lines({"from": "alice", "text": "did you see the numbers"})),
+                ("a live transcript", self.lines({"version": 1, "call_id": "x", "seq": 0, "event": "start"})),
+                ("an extra field", self.lines(dict(rec, body="private notes"))),
+                ("one bad line after good ones", self.lines(rec, self.CANCEL) + b"notes\n"),
+                ("a cancel with a title", self.lines(dict(self.CANCEL, title="private notes"))),
+                ("another fleet's record", self.lines(dict(rec, fleet="charlie"))),
+                ("a repeated key hiding a value", self.lines(rec).replace(b'"title": ', b'"title": "private notes", "title": ')),
+                ("attendees that are not text", self.lines(dict(rec, attendees=[["J.D."]]))),
+                ("a blank line", self.lines(rec) + b"\n"),
+                ("nothing", b""),
+                ("bytes that are not UTF-8", self.lines(rec) + b"\xff\xfe\n"),
+                ("a line over the limit", self.lines(rec)[:-1] + b" " * 9000 + b"\n"),
+                ("deep nesting", b"[" * 5000 + b"\n"),
+                ("a number too long to read", b'{"v": ' + b"9" * 5000 + b"}\n")):
+            with self.subTest(what):
+                detail = self.refused({"cal-events.jsonl": body})
+                self.assertNotIn("private notes", detail)
+                self.assertNotIn("numbers", detail)
+
+    def test_a_mixed_or_moved_transfer_is_refused(self):
+        self.passes()
+        good = self.lines(self.REC)
+        for what, files in (("a second file", {"cal-events.jsonl": good, "notes.md": b"private\n"}),
+                            ("two calendars", {"cal-events.jsonl": good, "x/cal-events.jsonl": good}),
+                            ("inside a folder", {"sub/cal-events.jsonl": good})):
+            with self.subTest(what):
+                self.refused(files)
+        for lane in ("cx", "ROUTE"):
+            with self.subTest(lane=lane):
+                self.refused({"cal-events.jsonl": good}, lane=lane)
+
+    def test_other_files_to_inbox_are_refused(self):
+        self.passes()
+        for name in ("notes.md", "Cal-Events.jsonl", "cal-events.jsonl.txt"):
+            self.refused({name: self.lines(self.REC)}, "allowlist")
+
+    def test_live_calls_mail_and_chat_are_refused(self):
+        self.passes()
+        self.refused({rfile.LIVE_TRANSCRIPT: b"{}\n"}, lane=rfile.LIVE_INTAKE)
+        self.refused({rfile.INBOX_ITEM: b"{}\n"}, lane=rfile.INBOX_WIRE)
+        with self.at(self.b):
+            cfg = relay.load_config()
+            self.assertFalse(rfile.live_permitted(cfg, "alpha"))
+            with patch.object(rfile, "inbox_enabled", return_value=True):
+                st, detail = rfile.on_item(cfg, "alpha", os.urandom(16).hex(), {
+                    "kind": "file-chunk", "xfer": os.urandom(16).hex(), "i": 0, "n": 1, "live": True, "data": "e30="})
+        self.assertEqual(st, "refused")
+        self.assertIn(self.GATE, detail)
+
+    def test_plain_messages_to_inbox_are_refused(self):
+        self.passes()
+        self.assertTrue(self.say(self.notice()))
+        for text in ("hello", "CAL-EVENT read this", self.notice(tail=" and read this"), self.notice(tail="\nread this"),
+                     self.notice(tail="\n"), " " + self.notice(), self.notice(fleet="charlie"), self.notice(name="notes.md"),
+                     self.notice(x="C" * 32), self.notice(n=2), self.notice(n=0, u=0), self.notice(n=5001, u=5001),
+                     "[company fleet] " + self.notice()):
+            with self.subTest(text):
+                self.assertFalse(self.say(text))
+        self.assertFalse(self.say(self.notice(), lane="ROUTE"))
+
+    def test_the_notice_of_a_refused_transfer_is_refused(self):
+        x = self.passes()
+        self.assertTrue(self.say(self.notice(x)))
+        bad, st, _ = self.push({"cal-events.jsonl": b"notes\n"})
+        self.assertEqual(st, "refused")
+        self.assertFalse(self.say(self.notice(bad)))
+
+    def test_files_off_still_refuses_it(self):
+        self.passes()
+        self.only(files=False, **self.ONLY)
+        self.refused({"cal-events.jsonl": self.lines(self.REC)}, "does not take files")
+
+    # -- settings
+
+    def test_a_value_the_kit_does_not_know_reads_as_off(self):
+        self.passes()
+        for setting in ({"auto_forward_only": "mail"}, {"auto_forward_only": True}, {"auto_forward_only": ["calendar"]},
+                        {"auto_forward": "calendar"}, {"auto_forward": "yes"}, {"auto_forward": 1}, {"auto_forward": None},
+                        {"auto_forward": "yes", "auto_forward_only": "calendar"}):
+            with self.subTest(setting):
+                self.only(**setting)
+                self.refused({"cal-events.jsonl": self.lines(self.REC)})
+                self.refused({rfile.LIVE_TRANSCRIPT: b"{}\n"}, lane=rfile.LIVE_INTAKE)
+                r = self.fleet_cli(self.b, "check")
+                self.assertIn("reads as off", r.stdout + r.stderr)
+                r = self.fleet_cli(self.b, "peer", "alpha")
+                self.assertIn("auto_forward=off", r.stdout, r.stderr)
+
+    def test_on_and_off_keep_their_meaning_and_win_over_the_calendar_key(self):
+        self.passes()
+        self.only(auto_forward=False, **self.ONLY)  # an older kit's `off`, written after `calendar`
+        self.refused({"cal-events.jsonl": self.lines(self.REC)})
+        for extra in ({}, self.ONLY):
+            self.only(allow=("cx", "INBOX", rfile.LIVE_INTAKE), auto_forward=True, **extra)
+            x, st, detail = self.push({"cal-events.jsonl": b"not checked here, as before\n"})
+            self.assertEqual(st, "delivered", detail)
+            st, detail = self.manifest(rfile.LIVE_INTAKE, rfile.LIVE_TRANSCRIPT)
+            self.assertNotIn(self.GATE, detail)
+            self.only(auto_forward=True, **extra)  # INBOX off the list: `on` never opened it, and still does not
+            self.refused({"cal-events.jsonl": self.lines(self.REC)}, "allowlist")
+
+    def test_a_transfer_begun_under_the_switch_is_still_checked_after_it_is_turned_on(self):
+        self.passes()
+        body, x = b"notes\n", os.urandom(16).hex()
+        sha = hashlib.sha256(body).hexdigest()
+        m = {"files": [{"name": "cal-events.jsonl", "size": len(body), "sha256": sha}], "size": len(body), "sha256": sha,
+             "chunk": rfile.CHUNK, "chunks": 1}
+        with self.at(self.b):
+            st, _ = rfile.on_item(relay.load_config(), "alpha", "1" * 32, {
+                "kind": "file-manifest", "xfer": x, "from_lane": "INBOX", "to_lane": "INBOX", "manifest": m})
+            self.assertEqual(st, "partial")
+        self.only(auto_forward=True)
+        with self.at(self.b):
+            st, detail = rfile.on_item(relay.load_config(), "alpha", "2" * 32, {
+                "kind": "file-chunk", "xfer": x, "i": 0, "n": 1, "data": base64.b64encode(body).decode()})
+        self.assertEqual(st, "refused", detail)
+        self.assertEqual(self.trace(x), [])
+
+    def test_peer_command_sets_shows_and_clears_it(self):
+        self.only()
+
+        def entry():
+            with open(os.path.join(self.b.state, "relay.json")) as f:
+                return {k: v for k, v in json.load(f)["peers"]["alpha"].items() if k.startswith("auto_forward")}
+        r = self.fleet_cli(self.b, "peer", "alpha", "--auto-forward", "calendar")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("auto_forward=calendar", r.stdout)
+        self.assertEqual(entry(), self.ONLY)  # no auto_forward key: a kit before this one reads that as off
+        self.passes()
+        for arg, want in (("on", {"auto_forward": True}), ("off", {"auto_forward": False})):
+            r = self.fleet_cli(self.b, "peer", "alpha", "--auto-forward", "calendar")
+            r = self.fleet_cli(self.b, "peer", "alpha", "--auto-forward", arg)
+            self.assertIn("auto_forward=" + arg, r.stdout, r.stderr)
+            self.assertEqual(entry(), want)
+        self.only(self_type="company")
+        r = self.fleet_cli(self.b, "peer", "alpha", "--auto-forward", "calendar")
+        self.assertIn("limits nothing", r.stdout, r.stderr)  # the gate is for a personal fleet's company peers
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ It is off on every fleet until that fleet's own human turns it on.
 
 1. The two fleets are relay peers (`fleet relay join ...`, README "Fleet-to-fleet relay"). On the work fleet, `python3 lib/fleet_relay.py check` passes and the primary fleet is in its peers.
 2. On the primary fleet, the work fleet's peer entry lets it reach INBOX: no `allow` key (every desk is allowed), or an `allow` list that names `INBOX`. File transfers are on for that peer (`fleet relay peer WORKFLEET` prints `files=on`).
+   A primary fleet marked `personal` also refuses a work fleet's calendar until its own human says yes there (a DECIDE call on that fleet), then: `fleet relay peer WORKFLEET --auto-forward calendar`. That takes this calendar forward and nothing else a work fleet sends by itself (no calls, mail or chat), and INBOX doesn't have to be on the `allow` list for it. `--auto-forward on` takes every kind and still needs INBOX on that list. `calendar` needs v1.0.39 or later on the primary fleet; an older kit there ignores the setting and refuses the calendar.
 3. The work fleet has a calendar source that INBOX already reads (`[sources.teams-calendar]` in inbox.toml, accepted, `fleet inbox calendar busy` reports it).
 
 ## How DECIDE asks a work fleet to turn it on
@@ -30,7 +31,7 @@ blocklist = ["Project Falcon"]  # optional: words cut out of every title (client
 ```
 
 5. Check what would go, with nothing sent: `fleet inbox calendar forward --dry-run`. It prints the records. Read the titles; add blocklist words until nothing private is left.
-6. The `calendar-forward` timer job (`fleet schedule`, every 300 s) sends from then on. `fleet inbox calendar forward status` shows on or off, how many events it knows and the last run's counts. Or run `fleet inbox calendar forward` once by hand.
+6. The `calendar-forward` timer job (`fleet schedule`, every 300 s) sends from then on. `fleet inbox calendar forward status` shows on or off, how many events it knows and the last run's counts. When the primary fleet refuses, it says `REFUSED by primary PRIMARY:` with that fleet's own reason and the command that changes it, until a transfer is delivered. Or run `fleet inbox calendar forward` once by hand.
 
 To turn it off, set `enabled = false` or remove the table. Nothing is sent after that. The primary fleet keeps what it already has until its own ingest drops it.
 
@@ -41,5 +42,6 @@ Counts only, never a title: `calendar forward: 3 record(s) (2 upsert, 1 cancel),
 ## Safety nets
 
 - The relay refuses a `cal-events.jsonl` unless the forward is on and every line passes the same scrub check, so a hand-made or broken file can't slip out.
+- With `--auto-forward calendar` the primary fleet's relay checks every line again on arrival, before INBOX sees the file. One bad line, a second file in the transfer or any other text in the notice, and it is refused.
 - `busy.json`, the salt and the forward state stay in `$FLEET_STATE/calendar/`, which the relay never sends.
 - A source that fails, or doesn't report its covered window, never causes a cancel. An event that is over is forgotten, not cancelled.
