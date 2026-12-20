@@ -14,6 +14,8 @@ echo "burn pane stub"
 exec sleep 600
 STUB
 chmod +x "$T/burn.sh"
+# the burn panes are counted by this full path, as a fixed string: the temp folder's own name can hold "burn.sh" (#1006)
+BURN_SH=$T/burn.sh
 export BURN_ENV_OUT=$T/burn.env
 export FLEET_BURN_PANE_COMMAND="BURN_ENV_OUT=$T/burn.env $T/burn.sh"
 sopt() { tm show-options -qv -t "$FLEET_TMUX_SESSION" "$1"; }
@@ -54,7 +56,7 @@ t "on: DECIDE keeps 80 columns" test "$(geo DECIDE pane_width)" -ge 80
 t "on: the burn command got the fleet's state dir" await_geometry grep -qx "FLEET_STATE=$FLEET_STATE" "$T/burn.env"
 t "on: prefix R runs swap-route in this session" bash -c 'printf "%s" "$1" | grep -q swap-route && printf "%s" "$1" | grep -qF "#{session_id},$2}"' _ "$(key)" "$(tm display-message -p -t "=$FLEET_TMUX_SESSION:" '#{session_id}')"
 layout refresh || exit 1
-eq "on: a second refresh keeps the same burn pane" "1" "$(tm list-panes -a -F '#{pane_current_command} #{pane_start_command}' | grep -c burn.sh)"
+eq "on: a second refresh keeps the same burn pane" "1" "$(tm list-panes -a -F '#{pane_current_command} #{pane_start_command}' | grep -cF "$BURN_SH")"
 
 layout show AUTH || exit 1
 t "AUTH: shown in deskA" visible AUTH
@@ -119,7 +121,7 @@ t "swap-route: ROUTE hidden again" route_hidden
 old_burn=$(burn)
 kill "$(bgeo pane_pid)"
 t "dead burn pane: ROUTE back in deskA" await_geometry visible ROUTE
-t "dead burn pane: the watcher starts no new one" bash -c '! tmux -L "$1" list-panes -a -F "#{pane_start_command}" | grep -q burn.sh' _ "$FLEET_TMUX_SOCKET"
+t "dead burn pane: the watcher starts no new one" bash -c '! tmux -L "$1" list-panes -a -F "#{pane_start_command}" | grep -qF "$2"' _ "$FLEET_TMUX_SOCKET" "$BURN_SH"
 layout refresh || exit 1
 t "refresh: a new burn pane in deskA" burn_in_deska
 t "refresh: it is a new pane" test "$(burn)" != "$old_burn"
@@ -140,7 +142,7 @@ t "freed key: bound again" bash -c 'printf "%s" "$1" | grep -q swap-route' _ "$(
 printf 'deska_burn_pane = "off"\n' > "$FLEET_CONFIG_DIR/roles.toml"
 layout refresh || exit 1
 t "off again: ROUTE in deskA" visible ROUTE
-eq "off again: no burn pane left" 0 "$(tm list-panes -a -F '#{pane_start_command}' | grep -c burn.sh)"
+eq "off again: no burn pane left" 0 "$(tm list-panes -a -F '#{pane_start_command}' | grep -cF "$BURN_SH")"
 eq "off again: prefix R unbound" "" "$(key)"
 eq "off again: swap-route refuses" 1 "$(layout swap-route >/dev/null 2>&1; echo $?)"
 eq "off again: ROUTE keeps its process" "$route_pid" "$(geo ROUTE pane_pid)"
@@ -174,7 +176,7 @@ layout disable || exit 1
 t "disable: ROUTE back in deskA" visible ROUTE
 t "disable: ROUTE left of DECIDE" test "$(geo ROUTE pane_left)" -lt "$(geo DECIDE pane_left)"
 t "disable: AUTH over ROUTE" test "$(geo AUTH pane_left)" = "$(geo ROUTE pane_left)" -a "$(geo AUTH pane_top)" -lt "$(geo ROUTE pane_top)"
-eq "disable: the burn pane is ended" 0 "$(tm list-panes -a -F '#{pane_start_command}' | grep -c burn.sh)"
+eq "disable: the burn pane is ended" 0 "$(tm list-panes -a -F '#{pane_start_command}' | grep -cF "$BURN_SH")"
 eq "disable: prefix R unbound" "" "$(key)"
 eq "disable: burn options unset" "" "$(sopt @fleet-desk-burn)$(burn)$(sopt @fleet-desk-route-shown)$(sopt @fleet-desk-burn-key)"
 eq "disable: ROUTE keeps its process" "$route_pid" "$(geo ROUTE pane_pid)"
