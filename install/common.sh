@@ -811,6 +811,14 @@ fc_mark_installed() { # cli
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$FC_FLEET_DIR/installed/$1" || fc_warn "could not write $FC_FLEET_DIR/installed/$1"
 }
 
+# issue #1021: the Fleet UI page of this version, ready built, so nobody needs bun and a first open works offline. Never
+# a reason to fail an install: without it Fleet UI gets or builds the page when it opens.
+fc_ui_page() {
+  [ -f "$FC_REPO/lib/fleet_ui_page.py" ] || return 0
+  if [ "$FC_DRY" = 1 ]; then fc_say "would run: fleet ui page (the ready built Fleet UI page of this version)"; return 0; fi
+  python3 "$FC_REPO/lib/fleet_ui.py" page || true
+}
+
 fc_desks_up() { # cli
   local cli=$1 fb=${FLEET_BIN:-$FC_REPO/bin/fleet}
   if [ "$FC_DESKS" = 0 ]; then fc_say "skipped: fleet desks up (--no-desks)"; return 0; fi

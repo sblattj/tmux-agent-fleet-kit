@@ -137,5 +137,6 @@ fc_jq_edit "$STATE_OC/kv.json" "opencode upsell dialogs off in kv.json" \
 fc_opencode_rules "$CONF"
 
 fc_mark_installed opencode
+fc_ui_page
 fc_desks_up opencode
 fc_say "done: OpenCode install (config in $CONF)"

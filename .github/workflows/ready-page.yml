@@ -1,0 +1,110 @@
+# The Fleet UI page, ready built, on every kit release (#1021), so nobody needs bun to open Fleet UI.
+#
+# - Publishing a vX.Y.Z release builds ui/ from that tag's commit and adds fleet-page-X.Y.Z.tar.gz and
+#   fleet-page-X.Y.Z.json (version, source id, commit, checksums) to it. It never makes a release or a tag.
+# - workflow_dispatch on a tag (gh workflow run ready-page.yml --ref vX.Y.Z) does the same for a release that is already
+#   out (a failed run, a lost file). On a branch it is a dry run: build and pack, files kept on the run for 7 days.
+#   Both run at the tag itself, so the attestation names the release's own commit. When the tag's own copy of this file
+#   is broken: --ref main -f tag=vX.Y.Z builds the tag's ui/ with main's copy, and the attestation then names main.
+# - The build job runs the npm packages' code and can only read. The publish job runs none of it: it attests the files
+#   (GitHub build provenance), adds them, then downloads and checks them the way an install does.
+# What a person can check: docs/ui/release.md. The release is done when this run is green.
+name: ready-page
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Only when the workflow in the tag itself is broken: vX.Y.Z to build with this branch''s workflow'
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ready-page-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # the app's ui-v* releases are another line
+    if: ${{ !startsWith(github.ref_name, 'ui-') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+
+      - name: The tag is the version in VERSION
+        run: |
+          set -euo pipefail
+          v=v$(tr -d '[:space:]' < VERSION)
+          if [ -n "$TAG" ] && [ "$TAG" != "$v" ]; then echo "::error::tag $TAG, but VERSION says $v"; exit 1; fi
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Build the page
+        working-directory: ui
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Pack it
+        run: python3 lib/fleet_ui_page.py pack --out "$RUNNER_TEMP/page" --commit "$(git rev-parse HEAD)"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fleet-page
+          path: ${{ runner.temp }}/page/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag' || inputs.tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write      # add the two files to the release
+      id-token: write      # sign the attestation
+      attestations: write  # store it
+    env:
+      TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: fleet-page
+          path: ${{ runner.temp }}/page
+
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: ${{ runner.temp }}/page/*
+
+      - name: Add both files to the release, the record last
+        run: |
+          set -euo pipefail
+          p=$RUNNER_TEMP/page/fleet-page-${TAG#v}
+          gh release upload "$TAG" "$p.tar.gz" --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" "$p.json" --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Download and check it as an install does
+        env:
+          FLEET_UPDATE_REPO: ${{ github.repository }}
+        run: |
+          for _ in 1 2 3 4 5 6; do
+            if python3 lib/fleet_ui_page.py check; then exit 0; fi
+            sleep 10
+          done
+          exit 1

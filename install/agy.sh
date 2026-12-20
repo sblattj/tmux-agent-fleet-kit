@@ -83,5 +83,6 @@ if [ -n "$FC_TRUST" ]; then
 fi
 
 fc_mark_installed agy
+fc_ui_page
 fc_desks_up agy
 fc_say "done: agy install (config in $CFG)"

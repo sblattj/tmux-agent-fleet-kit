@@ -42,6 +42,7 @@ HOST_PREFIXES = ("FLEET_", "TMUX", "CLAUDE", "CODEX", "OPENCODE", "KIRO", "AGY_"
 
 def clean_env(extra=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith(HOST_PREFIXES)}
+    env["FLEET_UI_PAGES"] = "off"  # never the ready page from GitHub (#1021)
     env.update(extra or {})
     return env
 

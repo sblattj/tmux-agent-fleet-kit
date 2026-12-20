@@ -13,6 +13,7 @@ Refs #124. Spec and layout: [fleet-ui-spec.md](fleet-ui-spec.md). API: [api-v1.m
 fleet ui              # start the hub if it is not answering, then open the built app, else <hub>/app/ in the browser
 fleet ui open         # the same, spelled out
 fleet ui --browser    # skip the app: open <hub>/app/?t=<token> in the default browser
+fleet ui page         # fetch the page of this version, ready built (installers and fleet update do it for you)
 fleet ui build        # bun install + bun run build in ui/, then the Tauri app
 fleet ui url          # the hub URL (token included) while the hub answers, else exit 3
 ```
@@ -21,15 +22,18 @@ fleet ui url          # the hub URL (token included) while the hub answers, else
   token opens every tab, DECIDE's answers included.
 - The hub starts detached and logs to `$FLEET_STATE/ui-serve.log`. It binds loopback only, on port 7343 unless
   `--port` or `$FLEET_STATE/app.json` `{"ports": {"ui": N}}` says otherwise.
+- The page comes ready built with each kit release, so you don't need bun to open Fleet UI (#1021). When it is missing
+  or old, `fleet ui` and the app look for the ready page of this version first, for half a minute at most, then build it
+  with bun, then say how to install bun. With no network an old page still opens. `FLEET_UI_PAGES=off` fetches nothing.
 - `fleet ui build` needs [bun](https://bun.sh), and Rust for the Tauri step. It looks for bun on `PATH`, then in
   `$BUN_INSTALL/bin`, `~/.bun/bin` and `~/.local/bin`, so the app finds it when opened from the Dock too (#1020). The web client lands in
   `ui/dist` (the hub serves it at `/app/`). The app lands outside the repo in `~/.cache/fleet-ui/target`
   (`CARGO_TARGET_DIR` overrides it). Without a build, `/app/` answers 503 with "run `fleet ui build`".
-- After `fleet update`, the page is still the one you built before. The update prints the command when it is old or
-  missing (`fleet ui build --client`); `fleet ui` and the app from 0.3.0 on also rebuild an old page before they open it.
-  A failed build keeps the old page. A hub that was already running keeps its old code until you restart it: stop it
+- `fleet update` brings the page of the new version. When it can't (no network, or you changed `ui/`), it prints the
+  command (`fleet ui build --client`); `fleet ui` and the app from 0.3.0 on also do it before they open an old page.
+  A failure keeps the old page. A hub that was already running keeps its old code until you restart it: stop it
   (Ctrl-C where it runs, or `kill $(lsof -tiTCP:7343 -sTCP:LISTEN)`), then `fleet ui`.
-- Only the browser client: `cd ui && bun install && bun run build`, then `fleet ui --browser`.
+- Only the browser client, from this source: `fleet ui build --client --from-source`, then `fleet ui --browser`.
 - Prebuilt apps for macOS, Windows and Linux come from the `ui-v*` GitHub Releases (unsigned, see
   [release.md](release.md)). The app finds or starts the hub on the machine running tmux.
 

@@ -5,12 +5,15 @@
   fleet ui url [--json] [--tab T]     the hub URL (token included) when the hub answers, else exit 3; --json
                                       adds "client": whether ui/dist holds the built page,
                                       and "clientOld": whether that page was built from another kit's source (#1009)
-  fleet ui [open] [--browser]         the fleet UI (#124): start the hub when it is not answering, rebuild a page from
-                                      an older kit (a failed rebuild keeps the old page), then open the built
-                                      app (fleet ui build), else <hub>/app/ in the browser
+  fleet ui [open] [--browser]         the fleet UI (#124): start the hub when it is not answering, get a missing page or
+                                      one from an older kit as `build --client` does (a failure keeps the old
+                                      page), then open the built app (fleet ui build), else <hub>/app/ in the browser
   fleet ui build                      bun install + bun run build in ui/, then the Tauri app (target dir outside the repo)
-  fleet ui build --client             the web page only (bun install + bun run build): what the hub serves at /app/,
-                                      for Linux and WSL, where the Tauri app is not built (#922)
+  fleet ui build --client [--from-source]   the web page only, what the hub serves at /app/ (#922): the ready page of
+                                      this kit's release when it fits (lib/fleet_ui_page.py, #1021), else bun
+                                      install + bun run build; --from-source always builds
+  fleet ui page                       only the ready page of this kit's release; never builds. The installers and
+                                      fleet update use it, so a lane may run it too
 
 Tabs, each a mount of the desk page's own handler (the hub forks none of their code or HTML):
   /decide/   the DECISIONS page (fleet_decisions.make_handler, with its Hub thread for live updates and notify)
@@ -293,6 +296,8 @@ def make_handler(token, allowed_hosts, mounts):
 
         def _app_index(self):
             try:
+                if not client_built():
+                    raise OSError("no page")
                 with open(os.path.join(UI_DIST, "index.html"), encoding="utf-8") as f:
                     page = f.read()
             except OSError:
@@ -545,13 +550,17 @@ def native_app_env():
 def open_ui(browser=False):
     """`fleet ui` / `fleet ui open`: the app when built (unless --browser), else <hub>/app/ in the browser."""
     human_only("open the fleet UI")
-    if client_old():
-        print("The Fleet UI page is from an older kit; building the new one...", flush=True)
+    missing = not os.environ.get("FLEET_UI_DIST") and not client_built()
+    if missing or client_old():
+        print("The Fleet UI page is %s; getting the new one..." % ("not here yet" if missing else "from an older kit"),
+              flush=True)
         try:
             why = "see above" if build_ui(client_only=True) else ""
         except (ValueError, OSError) as e:
             why = str(e)
         if why:
+            if missing:
+                raise ValueError(why if why != "see above" else "the Fleet UI page could not be built (see above)")
             sys.stderr.write("Could not build the new Fleet UI page (%s). Opening the old one. To try again: "
                              "fleet ui build --client\n" % why)
     url = ensure_hub()
@@ -569,15 +578,19 @@ def open_ui(browser=False):
     return 0
 
 
-BUILD_USAGE = """usage: fleet ui build [--client]
+BUILD_USAGE = """usage: fleet ui build [--client [--from-source]]
   (no flag)  bun install + bun run build in ui/, then the Tauri app (unsigned, local)
-  --client   the web page only (bun install + bun run build), what the hub serves at /app/; for Linux and WSL
+  --client   the web page only, what the hub serves at /app/: the ready page of this kit's release when it fits
+             (no bun needed), else bun install + bun run build
+  --from-source   with --client: always build it with bun
 """
 
 
 def client_built():
-    """The hub has a page to serve at /app/ (ui/dist/index.html, or $FLEET_UI_DIST's)."""
-    return os.path.isfile(os.path.join(UI_DIST, "index.html"))
+    """The hub has a page to serve at /app/ (ui/dist/index.html, or $FLEET_UI_DIST's). A ready page with a damaged file
+    counts as none (#1021)."""
+    import fleet_ui_page
+    return os.path.isfile(os.path.join(UI_DIST, "index.html")) and not fleet_ui_page.damaged(UI_DIST)
 
 
 STAMP = "built-from.txt"  # ui/page-stamp.ts writes it into ui/dist; the two lists and hashes must stay the same
@@ -619,10 +632,19 @@ def client_old():
 
 
 def update_notes(say=print):
-    """`fleet update` runs this from the new tree (fleet info-pane --after-update), so an older updater says it too
-    (#1009): the command for an old or missing page, and the restart of a hub that still runs the kit from before."""
+    """`fleet update` runs this from the new tree (fleet info-pane --after-update), so an older updater does it too
+    (#1009): it fetches the ready page of the new version (#1021), else says the command for an old or missing page, and
+    names a hub that still runs the kit from before. Nothing here builds or needs the human."""
     import glob
+    import fleet_ui_page
     if not os.environ.get("FLEET_UI_DIST"):
+        try:
+            if fleet_ui_page.install() == "installed":
+                say("Fleet UI: the page of v%s is in place" % fleet_ui_page.version())
+        except fleet_ui_page.BadPage as e:
+            say("Fleet UI: %s" % e)
+        except fleet_ui_page.NoPage:
+            pass  # the notes below say what to run when the page is old or gone
         if client_old():
             say("Fleet UI: the page is from an older kit. To get the new one, run: fleet ui build --client")
         elif not client_built() and glob.glob(glob.escape(KIT) + ".prev-*/ui/dist/index.html"):
@@ -669,10 +691,26 @@ def find_bun():
     return shutil.which("bun") or shutil.which("bun", path=os.pathsep.join(dirs))
 
 
-def build_ui(client_only=False):
-    """bun install + bun run build in ui/, then the Tauri app unless client_only. Unsigned, local. The page is built
-    beside the one in use and swapped in when it is whole, so a failed build leaves the old page working (#1009)."""
+def build_ui(client_only=False, from_source=False):
+    """The page alone (client_only): the ready one of this kit's release when it fits (#1021), else built with bun. Not
+    client_only: bun install + bun run build in ui/, then the Tauri app. Unsigned, local. The page is built beside the
+    one in use and swapped in when it is whole, so a failed build leaves the old page working (#1009)."""
     human_only("build the fleet UI")
+    if client_only and not from_source:
+        import fleet_ui_page
+        print("Fleet UI: looking for the ready page of this version (%d seconds at most)..." % (
+            fleet_ui_page.RECORD_WAIT + fleet_ui_page.PAGE_WAIT), flush=True)
+        try:
+            # a page built here is replaced (the command was asked for); a whole ready page of this version stays
+            how = fleet_ui_page.install(force=fleet_ui_page.installed_record(os.path.join(UI_DIR, "dist")) is None)
+            print("OK fleet ui build --client: %s (%s)" % (
+                os.path.join(UI_DIST, "index.html"),
+                "already here" if how == "current" else "the ready page of v%s" % fleet_ui_page.version()))
+            return 0
+        except fleet_ui_page.BadPage as e:
+            sys.stderr.write("Fleet UI: %s\n" % e)
+        except fleet_ui_page.NoPage as e:
+            print("No ready page (%s); building it with bun..." % e, flush=True)
     bun = find_bun()
     if not bun:
         raise ValueError(NO_BUN)
@@ -714,13 +752,16 @@ def main(argv=None):
     if argv[:1] == ["build"] and len(argv) == 2 and argv[1] in ("-h", "--help"):
         sys.stdout.write(BUILD_USAGE)
         return 0
-    if argv[:1] == ["build"] and argv[1:] not in ([], ["--client"]):
+    if argv == ["page"]:
+        import fleet_ui_page
+        return fleet_ui_page.command()
+    if argv[:1] == ["build"] and argv[1:] not in ([], ["--client"], ["--client", "--from-source"]):
         sys.stderr.write(BUILD_USAGE)
         return 2
     if not argv or argv[0] in ("open", "--browser", "build"):
         try:
             if argv[:1] == ["build"]:
-                return build_ui(client_only=argv[1:] == ["--client"])
+                return build_ui(client_only="--client" in argv, from_source="--from-source" in argv)
             return open_ui(browser="--browser" in argv)
         except PermissionError as e:
             sys.stderr.write("FAIL %s\n" % e)

@@ -1,5 +1,8 @@
 # Releasing the Fleet UI app (`ui-v*`)
 
+This page is about the app. The web page inside it ships with the kit: see
+[The page on every kit release](#the-page-on-every-kit-release).
+
 The desktop app has its own release line, separate from the kit (Q343). The kit ships the hub, `fleet ui` and the
 web client in its `v*` releases. The app is a thin Tauri window on the hub's `/app/` page, and it ships on
 `ui-v*` tags from `.github/workflows/ui-release.yml`.
@@ -97,3 +100,39 @@ checkout with `FLEET_KIT_ROOT` when it is not where the app was built.
   step lists the bundle directory; compare it with the matrix's `bundles`.
 - **Windows: `icons/icon.ico not found`:** the icon step did not run or `tauri icon` failed. Adding
   `ui/src-tauri/icons/icon.ico` to the repo (and to `bundle.icon` in `tauri.conf.json`) removes the step.
+
+## The page on every kit release
+
+Publishing a kit release `vX.Y.Z` starts `.github/workflows/ready-page.yml` (#1021). It builds `ui/` from the tag's
+commit and adds two files to that release, about 0.5 MB together:
+
+| File | Holds |
+|---|---|
+| `fleet-page-X.Y.Z.tar.gz` | the built page |
+| `fleet-page-X.Y.Z.json` | the version, the id of the `ui/` source, the commit, and the sha256 of the archive and of each file |
+
+The page is not in the tag: it would have to be built before the commit it names exists. So there is a gap of a few
+minutes after a release is published. Who installs or updates in it has no ready page yet: Fleet UI builds the page
+with bun or says what is missing, and looks again the next time it opens. The steps for whoever makes the release are
+in the [README](../../README.md#releasing-the-kit).
+
+**What the kit checks itself**, each time it takes a ready page: the record names this kit's version and this kit's own
+`ui/`, the archive has the record's checksum and size, it holds exactly the files listed with their checksums, and the
+page's own stamp names the same source. Later, a page with a changed or missing file counts as no page. That catches a
+damaged, cut or wrong download.
+
+**What it does not check:** both files come from the same release, so someone able to change the release could swap
+both. For that, the workflow also makes a build provenance attestation, which GitHub signs and keeps apart from the
+release. It says which workflow built the file, and from which commit. You can check it with a recent `gh`, signed in:
+
+```sh
+v=X.Y.Z; d=$(mktemp -d)
+gh release download "v$v" -R sblattj/tmux-agent-fleet-kit -p 'fleet-page-*' -D "$d"
+gh attestation verify "$d/fleet-page-$v.tar.gz" --repo sblattj/tmux-agent-fleet-kit \
+  --signer-workflow sblattj/tmux-agent-fleet-kit/.github/workflows/ready-page.yml --source-ref "refs/tags/v$v"
+```
+
+A page made again later with a fixed workflow names `main` instead: the last line then needs
+`--source-ref refs/heads/main`.
+
+Don't want to rely on either? `fleet ui build --client --from-source` builds the page on your computer with bun.

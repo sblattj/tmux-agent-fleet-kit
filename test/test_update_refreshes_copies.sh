@@ -11,6 +11,7 @@
 set -u
 . "$(dirname "$0")/scrub_secret_env.sh"  # issue #321: no secret-shaped caller vars, umask 077
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+export FLEET_UI_PAGES=off  # never fetch the Fleet UI page from GitHub (#1021)
 . "$(dirname "$0")/no_host_roles.sh"  # issue #255
 unset CODEX_HOME KIRO_HOME CLAUDE_CONFIG_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME TMUX TMUX_PANE
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)

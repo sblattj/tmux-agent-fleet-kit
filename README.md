@@ -1553,9 +1553,11 @@ One window for the whole fleet (#124): a chat view of every lane's transcript wi
 ```bash
 fleet ui              # start the hub if needed, then open the built app, else <hub>/app/ in the browser
 fleet ui --browser    # the browser client even when the app is built
+fleet ui page         # fetch the page of this version, ready built; installers and fleet update do this for you
 fleet ui build        # bun install + bun run build in ui/, then the Tauri app (target dir ~/.cache/fleet-ui/target)
 ```
 
+- **No bun needed** (#1021): each kit release carries the page ready built. It is used only when it matches this version and this `ui/` exactly. If you changed `ui/`, or run a checkout between two releases that changed it, the page is built with bun. What is checked: [docs/ui/release.md](docs/ui/release.md#the-page-on-every-kit-release).
 - **Main screen** (#989): three columns. Left: the calls that wait on you, your sessions, and the call tools. Centre: the chat with DECIDE, with answer cards. Right: tokens, drafts with the number `send N` takes, and messages with other fleets. Nothing on it sends a draft. The tab bar is on every other screen.
 - **Tabs**: HOME (the main screen), CMD (AUTH short over ROUTE, DECIDE as the full right column with the call cards above its chat), MTR (on 0.x WATCH and BROWSE) and LRN (on 0.x LEARN), which stay in the bar as fixed tabs (`ui/src/App.tsx:17-19`) though 1.0 retires those desks, then one tab per live worker lane with a status dot and an unread pill. Cmd/Ctrl+1..9 switch tabs.
 - **Chat or Terminal**: every pane has the toggle. Claude lanes open in Chat; Codex and OpenCode lanes open in Terminal.
@@ -2914,7 +2916,18 @@ The order for a release:
 3. Gate that commit: `fleet release-gate run --commit "$(git rev-parse HEAD)"`. A FAIL means fix, amend the release commit, move the local tag to it and gate again.
 4. The blocking check: `fleet release-gate status "$(git rev-parse vX.Y.Z^{commit})"` must exit 0 for the commit the tag points at. Do not push without it.
 5. Push the branch and the tag (`git push origin main`, `git push origin vX.Y.Z`), then create the GitHub Release.
-6. GitHub Actions runs the suite on the tag. That is the confirmation: a red run there after a green local gate is a new bug in the gate or the runners, so open an issue for it.
+6. Wait for the Fleet UI page (#1021). Publishing the release starts the `ready-page` workflow, which builds the page from the tag and adds `fleet-page-X.Y.Z.tar.gz` and `.json` to the release. **The release is not done until both are there and check out.** In the release checkout, at the tag:
+
+   ```
+   gh run list --workflow ready-page.yml --limit 1    # then: gh run watch ID --exit-status
+   python3 lib/fleet_ui_page.py check                 # must say OK: downloads the page and checks it as an install does
+   gh release download vX.Y.Z -p 'fleet-page-*' -D /tmp/fleet-page-X.Y.Z
+   gh attestation verify /tmp/fleet-page-X.Y.Z/fleet-page-X.Y.Z.tar.gz --repo sblattj/tmux-agent-fleet-kit \
+     --signer-workflow sblattj/tmux-agent-fleet-kit/.github/workflows/ready-page.yml
+   ```
+
+   Who updates before that gets no error: Fleet UI uses bun or says what is missing, and gets the page the next time it opens. If the run failed, rerun it, or `gh workflow run ready-page.yml --ref vX.Y.Z`. If the workflow in the tag is itself broken, never move the tag: fix it on `main`, then `gh workflow run ready-page.yml --ref main -f tag=vX.Y.Z` builds the tag's page with the fixed workflow (the attestation then names `main`).
+7. GitHub Actions runs the suite on the tag. That is the confirmation: a red run there after a green local gate is a new bug in the gate or the runners, so open an issue for it.
 
 ## Contributing: issue first
 

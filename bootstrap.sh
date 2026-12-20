@@ -327,7 +327,7 @@ fleet_bootstrap() {
   fb_ssh_path "$fleet" "$dry" || bad=1
 
   # ---- 7. tools: the public companion tools (install/tools.sh)
-  fb_step "7/10 tools (and on Linux the Fleet UI page)"
+  fb_step "7/10 tools and the Fleet UI page"
   local tmod=${FLEET_BOOTSTRAP_TOOLS:-$kit/install/tools.sh}
   if [ "$notools" = 1 ]; then fb_ok "skipped (--no-tools)"
   elif [ ! -f "$tmod" ]; then fb_warn "no install/tools.sh in this kit ($tmod); the companion tools are not installed"
@@ -339,16 +339,20 @@ fleet_bootstrap() {
     if FLEET_BOOTSTRAP_TTY=${tty:-/dev/null} FLEET_TOOLS_TTY=${tty:-/dev/null} bash "$tmod" ${ta[@]+"${ta[@]}"}; then fb_ok "tools done"
     else fb_warn "the tools module failed (above); rerun: fleet bootstrap"; bad=1; fi
   fi
-  # Linux and WSL: the page-only Fleet UI build, so the hub serves /app/ (the Tauri app needs Rust and webkit there).
+  # Linux and WSL: the Fleet UI page, so the hub serves /app/ (the Tauri app needs Rust and webkit there): the ready one
+  # of this version, else a build with bun (#1021). A Mac gets only the ready one here; Fleet UI builds it otherwise.
   # Only where this kit's fleet ui build has --client (#922); an older kit skips it.
   if [ "$os" = Linux ]; then
     if ! "$fleet" ui build --help 2>/dev/null | grep -q -- --client; then fb_ok "UI page: skipped (this kit's fleet ui build has no --client yet)"
-    elif [ "$dry" = 1 ]; then fb_plan "would run: $fleet ui build --client (bun install + bun run build in ui/, for the hub's /app/)"
+    elif [ "$dry" = 1 ]; then fb_plan "would run: $fleet ui build --client (the ready page of this version, else bun install + bun run build in ui/, for the hub's /app/)"
     else
       echo "    running: $fleet ui build --client"
       if "$fleet" ui build --client; then fb_ok "UI page built (the hub serves it at /app/)"
       else fb_warn "fleet ui build --client failed (above); rerun: fleet ui build --client"; bad=1; fi
     fi
+  elif [ -f "$kit/lib/fleet_ui_page.py" ]; then
+    if [ "$dry" = 1 ]; then fb_plan "would run: $fleet ui page (the ready built Fleet UI page of this version)"
+    else "$fleet" ui page || true; fi
   fi
 
   # ---- 8. phone key

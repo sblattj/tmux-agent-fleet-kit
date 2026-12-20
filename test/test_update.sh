@@ -19,6 +19,7 @@ export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t
 export GIT_CONFIG_NOSYSTEM=1 FLEET_UPDATE_TIMEOUT=10
 # A lane's FLEET_STATE or CODEX_HOME points outside the scratch HOME, and the rules refresh then refuses to write (#946).
 for v in ${!FLEET_@}; do case $v in FLEET_UPDATE_TIMEOUT) ;; *) unset "$v" ;; esac; done
+export FLEET_UI_PAGES=off  # never fetch the Fleet UI page from GitHub (#1021)
 unset CODEX_HOME CLAUDE_CONFIG_DIR KIRO_HOME OPENCODE_CONFIG OPENCODE_CONFIG_DIR
 . "$HERE/no_host_roles.sh"; export FLEET_SCHEDULE_SPAWN=0   # what run_all.py sets and the loop above dropped
 # XDG_* point the installers away from $HOME/.config (the GitHub ubuntu runner sets XDG_CONFIG_HOME), so the scratch HOME must win

@@ -13,6 +13,7 @@
 # floor(threshold*100/window) from `kiro-cli chat --list-models`. Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do case $v in FLEET_KIRO_BIN) ;; *) unset "$v" ;; esac; done
+export FLEET_UI_PAGES=off  # never fetch the Fleet UI page from GitHub (#1021)
 unset TMUX TMUX_PANE
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 FLEET=$HERE/../bin/fleet
