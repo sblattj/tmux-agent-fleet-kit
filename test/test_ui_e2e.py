@@ -712,6 +712,53 @@ class TestBrowser(Base):
             self.assertEqual(b.cdp.eval("document.querySelector('.home textarea').value"), text)
             self.assertEqual(b.errors(), [])
 
+    def test_decisions_desks_and_lanes_are_on_screen_together(self):
+        """Desks sit above lanes and both show without scrolling, with many open calls, in a usual window and in the
+        app's smallest one (minWidth and minHeight in tauri.conf.json). No open call or unhealthy desk is dropped."""
+        path = os.path.join(self.state, "roster.json")
+        with open(path, encoding="utf-8") as f:
+            roster = json.load(f)
+        for name in ("WATCH", "LEARN", "BROWSE", "LISTEN"):  # a 1.x fleet has none of them
+            roster.pop(name, None)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        with open(os.path.join(os.path.dirname(LIB), "ui", "src-tauri", "tauri.conf.json"), encoding="utf-8") as f:
+            win = json.load(f)["app"]["windows"][0]
+        measure = """(() => {
+            const all = (s) => [...document.querySelectorAll(s)];
+            const seen = (e) => { const r = e.getBoundingClientRect(), x = r.x + Math.min(20, r.width / 2);
+                return r.height > 0 && e.contains(document.elementFromPoint(x, r.y + 3)) && e.contains(document.elementFromPoint(x, r.bottom - 3)); };
+            const left = document.querySelector('.home-left'), scroll = document.querySelector('.left-decisions .left-scroll');
+            const top = (l) => document.querySelector('.home-left [aria-label="' + l + '"]').getBoundingClientRect().top;
+            return {column: left.scrollHeight - left.clientHeight, order: [top('Decisions'), top('Desks'), top('Lanes')],
+                    desks: all('.home-left [data-desk]').map((e) => [e.dataset.desk, e.dataset.state, seen(e)]),
+                    cut: all('.desk-full .sess-text').filter((e) => e.scrollWidth > e.clientWidth + 1).length,
+                    lane: seen(document.querySelector('[data-lane]')), call: seen(document.querySelector('.wait-row .wait-q')),
+                    calls: all('.wait-row').length, callsScroll: scroll.scrollHeight > scroll.clientHeight};
+        })()"""
+        b = self.browser
+        with self.hub() as h:
+            b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+            b.cdp.wait("!!document.querySelector('.home-left [aria-label=Desks] .panel-cmd') && document.querySelector("
+                       "'.home-left [aria-label=Desks] .panel-cmd').textContent === 'fleet desk-view' && "
+                       "!!document.querySelector('[data-lane]')", 30)
+            for width, height in ((1440, 900), (win["minWidth"], win["minHeight"])):
+                b.cdp.call("Emulation.setDeviceMetricsOverride",
+                           {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+                time.sleep(0.4)
+                b.shot(os.path.join(self.shots, "fleet-ui-home-left-%dx%d.png" % (width, height)))
+                m = b.cdp.eval(measure)
+                where = "%dx%d: %s" % (width, height, m)
+                self.assertLessEqual(m["column"], 1, where)
+                self.assertEqual(m["order"], sorted(m["order"]), where)
+                self.assertTrue(m["desks"] and all(seen for _, _, seen in m["desks"]), where)
+                self.assertFalse({"WATCH", "LEARN", "BROWSE", "LISTEN"} & {name for name, _, _ in m["desks"]}, where)
+                self.assertEqual(m["cut"], 0, where)
+                self.assertTrue(m["lane"] and m["call"], where)
+                self.assertEqual(m["calls"], 2 + EXTRA_CALLS, where)
+                self.assertTrue(m["callsScroll"], where)
+            self.assertEqual(b.errors(), [])
+
     def test_half_typed_text_stays_with_its_lane_and_its_call(self):
         """Issue #992, with a real mouse and real keys."""
         b = self.browser

@@ -98,8 +98,10 @@ export function Lanes(p: LanesProps): JSX.Element {
       label="Lanes"
       count={p.lanes ? rows.length : null}
       cmd="fleet lane-view"
+      className="left-lanes"
       note={!p.lanes ? "Loading lanes..." : rows.length === 0 ? "No lanes are running." : null}
     >
+      <div className="left-scroll">
       <ul className="left-list">{rows.filter((r) => r.state !== "parked").concat(kept).map(item)}</ul>
       {folded.length > 0 && (
         <>
@@ -117,6 +119,7 @@ export function Lanes(p: LanesProps): JSX.Element {
           </ul>
         </>
       )}
+      </div>
     </Panel>
   );
 }

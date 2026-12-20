@@ -20,6 +20,9 @@ test("healthy and unhealthy desks, the unhealthy ones first with the reason", as
     ["AUTH", "idle", "idle"],
     ["INBOX", "parked", "off"],
   ]);
+  // a desk with a problem has a row of its own; the healthy ones share a line
+  expect([...document.querySelectorAll<HTMLElement>(".desk-full")].map((r) => r.dataset.desk)).toEqual(["OUTBOX"]);
+  expect(document.querySelectorAll(".desk-line [data-desk]").length).toBe(4);
   expect(screen.getByRole("heading", { name: "Desks · 5" })).toBeTruthy();
   expect(screen.getByText("fleet desk-view")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Open ROUTE, working" }));
@@ -34,6 +37,7 @@ test("an unhealthy desk comes first even when the list does not say so, and an u
   render(<Desks view={{ ...none, unsupported: false, data, ageS: 1 }} lanes={null} onOpenTab={() => {}} />);
   expect(rows().map((r) => r[0])).toEqual(["DECIDE", "AUTH", "ROUTE"]);
   expect(rows()[1]![2]).toBe("state unknown");
+  expect(document.querySelectorAll(".desk-full").length).toBe(2);
 });
 
 test("a hub without the desks route: the lanes list says which desks run", () => {

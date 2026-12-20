@@ -1,5 +1,6 @@
-// Left column, above the lanes: the fleet's desks, the ones with a problem first (#989). A healthy desk is one quiet
-// row. Owner: left.
+// Left column, above the lanes: the fleet's desks, the ones with a problem first (#989). A desk with a problem,
+// or one that can't be told, has its own row with the whole reason; the healthy ones share a wrapped line, so the lanes
+// stay on screen. Owner: left.
 import type { JSX } from "react";
 import type { DesksState, LanesState, PanelProps } from "../../api/types";
 import { Panel } from "../Panel";
@@ -56,6 +57,24 @@ export function Desks(p: { view: PanelProps<DesksState>; lanes: LanesState | nul
   // Without an answer from desk-view (an older hub, a failed read, the first second) the lanes list still says who runs.
   const all = view ? desksFrom(view, p.lanes) : p.lanes ? desksOf(p.lanes) : [];
   const rows = [false, null, true].flatMap((ok) => all.filter((d) => d.ok === ok));
+  const healthy = rows.filter((d) => d.ok);
+  const full = rows.filter((d) => !d.ok);
+  const desk = (d: DeskRow, className: string) => {
+    const inside = (
+      <>
+        <span className="sess-dot" aria-hidden="true" />
+        <span className="sess-name">{d.name}</span>
+        <span className="sess-text">{d.text}</span>
+      </>
+    );
+    const at = { className, "data-desk": d.name, "data-state": d.state, title: `${d.name}: ${d.text}` };
+    if (!d.tab) return <div {...at}>{inside}</div>;
+    return (
+      <button type="button" {...at} aria-label={`Open ${d.name}, ${d.text}`} onClick={() => p.onOpenTab(d.tab!)}>
+        {inside}
+      </button>
+    );
+  };
   const known = view !== null || p.lanes !== null;
   return (
     <Panel
@@ -64,38 +83,8 @@ export function Desks(p: { view: PanelProps<DesksState>; lanes: LanesState | nul
       cmd={view ? "fleet desk-view" : "fleet ls"}
       note={view ? stateLine(p.view, true, rows.length ? null : "No desks are running.") : !known ? "Loading desks..." : rows.length ? null : "No desks are running."}
     >
-      <ul className="left-list">
-        {rows.map((d) => {
-          const inside = (
-            <>
-              <span className="sess-dot" aria-hidden="true" />
-              <span className="sess-name">{d.name}</span>
-              <span className="sess-text">{d.text}</span>
-            </>
-          );
-          return (
-            <li key={d.name}>
-              {d.tab ? (
-                <button
-                  type="button"
-                  className="sess-row"
-                  data-desk={d.name}
-                  data-state={d.state}
-                  aria-label={`Open ${d.name}, ${d.text}`}
-                  title={`${d.name}: ${d.text}`}
-                  onClick={() => p.onOpenTab(d.tab!)}
-                >
-                  {inside}
-                </button>
-              ) : (
-                <div className="sess-row" data-desk={d.name} data-state={d.state} title={`${d.name}: ${d.text}`}>
-                  {inside}
-                </div>
-              )}
-            </li>
-          );
-        })}
-      </ul>
+      {full.length > 0 && <ul className="left-list">{full.map((d) => <li key={d.name}>{desk(d, "sess-row desk-full")}</li>)}</ul>}
+      {healthy.length > 0 && <ul className="left-list desk-line">{healthy.map((d) => <li key={d.name}>{desk(d, "desk-chip")}</li>)}</ul>}
     </Panel>
   );
 }

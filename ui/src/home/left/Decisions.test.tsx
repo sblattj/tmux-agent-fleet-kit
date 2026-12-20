@@ -204,10 +204,10 @@ describe("Decisions", () => {
     expect(document.querySelector(".done-pick")!.textContent).toBe("a) the blue one");
   });
 
-  test("answered calls come below, without a date, and fold after five", () => {
+  test("answered calls come below, without a date, and fold after two", () => {
     setup(state(call(1)), {}, answered([past(1), ...Array.from({ length: 7 }, (_, i) => past(i + 20))]));
     const rows = () => [...document.querySelectorAll<HTMLElement>(".done-row")];
-    expect(rows().map((r) => r.dataset.item)).toEqual([20, 21, 22, 23, 24].map((n) => `call:Q${n}`)); // Q1 is open: listed once
+    expect(rows().map((r) => r.dataset.item)).toEqual([20, 21].map((n) => `call:Q${n}`)); // Q1 is open: listed once
     expect(rows()[0]!.textContent).toBe("Use the blue door 20?picked a");
     expect(document.body.textContent).not.toMatch(/Nov|2026/);
     fireEvent.click(screen.getByRole("button", { name: "Show all 7 answered calls" }));

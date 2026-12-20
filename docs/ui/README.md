@@ -32,7 +32,7 @@ fleet ui url          # the hub URL (token included) while the hub answers, else
 
 | Column | Panels, each with its CLI command |
 |---|---|
-| Left | **Decisions**: the open calls first, each in two lines at most with its recommended answer, which one click picks; the answered ones below, with what was picked. **Desks**: every standing desk, the ones with a problem first. **Lanes**: one row per lane; a click opens its chat or terminal. **Call tools**, closed at the foot: Refresh all, Results, Notify and Retry. Its line says so when an answer was not delivered. |
+| Left | **Decisions**: the open calls first, each in two lines at most with its recommended answer, which one click picks; the answered ones below, with what was picked. **Desks**: every standing desk, one with a problem first, on its own row with the whole reason; the healthy ones share a line. With many calls or lanes, each list scrolls inside itself, so all three stay on screen. **Lanes**: one row per lane; a click opens its chat or terminal. **Call tools**, closed at the foot: Refresh all, Results, Notify and Retry. Its line says so when an answer was not delivered. |
 | Centre | The chat with DECIDE: your words, its text, tables and bar charts, and an answer card per call. The box below types into DECIDE. Enter sends, Shift+Enter adds a line. |
 | Right | **Tokens** used, **Drafts** by topic, each in two lines at most, and the **Wire**: messages with other fleets. |
 

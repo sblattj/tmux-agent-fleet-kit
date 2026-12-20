@@ -15,7 +15,8 @@ import "./left.css";
 
 /** A mouse click this soon after the rows moved was aimed at what stood there before, so it sends nothing. */
 export const MOVED_MS = 600;
-const ANSWERED_SHOWN = 5;
+/** Few, so the desks and the lanes stay on screen under them. */
+const ANSWERED_SHOWN = 2;
 
 export interface DecisionsProps {
   calls: CallsState | null;
@@ -100,9 +101,11 @@ export function Decisions(p: DecisionsProps): JSX.Element {
       label="Decisions"
       count={p.calls ? `${calls.length} open` : null}
       cmd="fleet decisions lr"
+      className="left-decisions"
     >
       {!p.calls && <p className="panel-note">Loading calls...</p>}
       {p.calls && calls.length === 0 && <p className="panel-note">Nothing is waiting on you.</p>}
+      <div className="left-scroll">
       <ul className="left-list" ref={list}>
         {calls.map((c, index) => {
           const rec = c.options.find((o) => o.rec);
@@ -172,9 +175,6 @@ export function Decisions(p: DecisionsProps): JSX.Element {
           );
         })}
       </ul>
-      <div className={note?.error ? "left-note left-note-error" : "left-note muted"} role="status">
-        {note?.text}
-      </div>
       <div className="panel-head">
         <h3 className="left-sub">Answered</h3>
         <code className="panel-cmd">fleet decisions recent</code>
@@ -200,6 +200,11 @@ export function Decisions(p: DecisionsProps): JSX.Element {
       )}
       {short.more}
       {answeredNote && <p className="panel-note">{answeredNote}</p>}
+      </div>
+      {/* outside the list, so what happened to an answer never scrolls away */}
+      <div className={note?.error ? "left-note left-note-error" : "left-note muted"} role="status">
+        {note?.text}
+      </div>
     </Panel>
   );
 }

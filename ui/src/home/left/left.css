@@ -2,6 +2,15 @@
 .left-list { list-style: none; margin: 0 -8px; padding: 0; } /* row text lines up with the label; the hover fill reaches past it */
 .left-list button, .sess-fold { font: inherit; color: inherit; background: none; border: 0; text-align: left; cursor: pointer; }
 .home .left-list button:focus-visible { outline-offset: -2px; }
+/* Decisions, desks and lanes are on screen together: the two long lists give up height and scroll inside themselves, the
+   desks never do. The padding keeps a row's hover fill and focus ring from being cut. */
+.home-left > * { flex: 0 0 auto; }
+.home-left > .left-decisions { flex: 0 1 auto; min-height: 160px; }
+.home-left > .left-lanes { flex: 0 1 auto; min-height: 120px; }
+.left-scroll { display: flex; flex-direction: column; gap: 6px; flex: 0 1 auto; min-height: 0; margin: 0 -8px; padding: 0 8px; overflow: hidden auto; }
+.left-scroll > * { flex: 0 0 auto; }
+.left-decisions > .panel-head, .left-lanes > .panel-head { flex: 0 0 auto; }
+
 .left-note { overflow-wrap: anywhere; }
 /* Empty, it takes no room: the margin undoes the panel gap. Not display: none, which would silence the live region. */
 .left-note:empty { margin-top: -6px; }
@@ -29,16 +38,31 @@
 .sess-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 30px; padding: 0 8px; border-radius: 6px; white-space: nowrap; box-sizing: border-box; }
 button.sess-row:hover, .sess-row[aria-current] { background: var(--bg-raised); }
 .sess-dot { flex: 0 0 auto; box-sizing: border-box; width: 7px; height: 7px; border-radius: 50%; }
-.sess-row[data-state="bad"] .sess-dot { background: var(--err); }
+[data-state="bad"] > .sess-dot { background: var(--err); }
 .sess-row[data-state="bad"] .sess-text { color: var(--err); }
-.sess-row[data-state="working"] .sess-dot { background: var(--working); }
-.sess-row[data-state="waiting"] .sess-dot { background: var(--warn); }
-.sess-row[data-state="idle"] .sess-dot { border: 1.5px solid var(--idle); }
-.sess-row[data-state="parked"] .sess-dot { height: 2px; border-radius: 0; background: var(--parked); }
+[data-state="working"] > .sess-dot { background: var(--working); }
+[data-state="waiting"] > .sess-dot { background: var(--warn); }
+[data-state="idle"] > .sess-dot { border: 1.5px solid var(--idle); }
+[data-state="parked"] > .sess-dot { height: 2px; border-radius: 0; background: var(--parked); }
 .sess-name { flex: 1 1 0; min-width: 5em; overflow: hidden; text-overflow: ellipsis; }
 .sess-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--fg-muted); }
 .sess-row[data-state="waiting"] .sess-text { color: var(--warn); }
 .sess-row[data-state="parked"] .sess-name { color: var(--fg-muted); }
 .sess-fold { min-height: 30px; margin: 0 -8px; padding: 0 8px 0 23px; color: var(--fg-muted); border-radius: 6px; }
 .sess-fold:hover { color: var(--fg); }
-.sess-parked { max-height: 40vh; overflow-y: auto; }
+
+/* The healthy desks, as many to a line as fit. One with a problem is a row of its own and is never cut short. */
+.desk-line { display: flex; flex-wrap: wrap; }
+.desk-chip { display: flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 8px; border-radius: 6px; white-space: nowrap; box-sizing: border-box; }
+button.desk-chip:hover { background: var(--bg-raised); }
+.desk-chip[data-state="parked"] .sess-name { color: var(--fg-muted); }
+.sess-row.desk-full { align-items: baseline; padding-block: 5px; white-space: normal; }
+.desk-full > .sess-dot { align-self: flex-start; margin-top: 6px; }
+.desk-full > .sess-name { flex: 0 0 auto; min-width: 0; }
+.desk-full > .sess-text { flex: 1 1 0; overflow: visible; overflow-wrap: anywhere; }
+
+/* A small window: less air, so all three still show. */
+@media (max-width: 1180px), (max-height: 700px) {
+  .home-left > .left-decisions { min-height: 84px; }
+  .home-left > .left-lanes { min-height: 54px; }
+}

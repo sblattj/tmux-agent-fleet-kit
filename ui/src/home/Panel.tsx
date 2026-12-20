@@ -9,10 +9,11 @@ export function Panel(p: {
   cmd: string;
   /** one muted line: loading, the age of old data, or why there is nothing */
   note?: ReactNode;
+  className?: string;
   children?: ReactNode;
 }): JSX.Element {
   return (
-    <section className="panel" aria-label={p.label}>
+    <section className={p.className ? `panel ${p.className}` : "panel"} aria-label={p.label}>
       <header className="panel-head">
         <h2 className="panel-label">
           {p.label}
