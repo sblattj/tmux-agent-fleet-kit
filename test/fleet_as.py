@@ -14,8 +14,10 @@ it. MODE:
   env:ROLE            P is launched with FLEET_ROLE=ROLE but has no roster entry
 
 Prints the command's merged stdout/stderr and exits with its exit code. The roster entry is removed afterwards.
+
+P gets the command and the caller's env as JSON on its stdin, a pipe, never on its command line: argv is public to any
+local `ps`, and the env holds whatever tokens the test run has (issue #1023).
 """
-import base64
 import json
 import os
 import subprocess
@@ -65,7 +67,8 @@ def parent(spec, argv, child_env):
 
 def main():
     if sys.argv[1] == "--parent":
-        parent(sys.argv[2], json.loads(base64.b64decode(sys.argv[3])), json.loads(base64.b64decode(sys.argv[4])))
+        job = json.loads(sys.stdin.buffer.read())
+        parent(sys.argv[2], job["argv"], job["env"])
     spec, sep, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
     if sep != "--" or not argv:
         sys.exit("usage: fleet_as.py MODE -- argv...")
@@ -75,20 +78,29 @@ def main():
     penv = {k: v for k, v in os.environ.items() if k not in IDENT}
     if kind in ("lane", "env"):
         penv["FLEET_ROLE"] = rest.partition(":")[0]
-    blob = lambda x: base64.b64encode(json.dumps(x).encode()).decode()
     r, w = os.pipe()
+    jr, jw = os.pipe()  # the job (argv and env) goes to P's stdin, never its argv (#1023)
     pid = os.fork()
     if pid == 0:
         os.close(r)
+        os.close(jw)
         os.setsid()
         if os.fork() > 0:
             os._exit(0)
+        os.dup2(jr, 0)
         os.dup2(w, 1)
         os.dup2(w, 2)
+        os.close(jr)
         os.close(w)
-        os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), "--parent", spec, blob(argv),
-                                   blob(dict(os.environ))], penv)
+        os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), "--parent", spec], penv)
     os.close(w)
+    os.close(jr)
+    job = json.dumps({"argv": argv, "env": dict(os.environ)}).encode()
+    try:
+        with os.fdopen(jw, "wb") as f:  # P reads it all before it starts the command, so this never blocks on output
+            f.write(job)
+    except BrokenPipeError:
+        pass  # P died before reading: no MARK in its output, so exit 125 below
     os.waitpid(pid, 0)
     chunks = []
     while True:

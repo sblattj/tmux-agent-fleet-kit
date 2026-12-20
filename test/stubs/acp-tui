@@ -24,6 +24,10 @@ os.makedirs(STORE, exist_ok=True)
 argv = sys.argv[1:]
 with open(os.path.join(STORE, "tui.argv"), "a") as f:
     f.write(json.dumps(argv) + "\n")
+if os.environ.get("STUB_TUI_ENV_SHA"):  # #1023: the sha256 of the named variable's value, so a test sees it arrived
+    import hashlib
+    with open(os.path.join(STORE, "tui.envsha"), "a") as f:
+        f.write(hashlib.sha256(os.environ.get(os.environ["STUB_TUI_ENV_SHA"], "").encode()).hexdigest() + "\n")
 with open(os.path.join(STORE, "tui.pid"), "w") as f:
     f.write("%d\n" % os.getpid())
 
