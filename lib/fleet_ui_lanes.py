@@ -125,6 +125,10 @@ def retired(ctx, entries):
 # ---------------------------------------------------------------- unread
 
 def unread(ctx, name):
+    return len(unread_rows(ctx, name))
+
+
+def unread_rows(ctx, name):
     """Inbox lines past the cursor (fleet_mesh.read_cursor), less those that already reached the lane natively
     (fleet_mesh._delivered, issue #70), so the pill agrees with `fleet` and peer_inbox. Read from ctx.state."""
     inbox = ctx.path("inbox")
@@ -135,7 +139,7 @@ def unread(ctx, name):
         cur = 0
     done = set(_lines(os.path.join(inbox, "%s.native" % name)))
     delivered = getattr(ctx.mesh, "_delivered", None)
-    n = 0
+    out = []
     for ln in _lines(os.path.join(inbox, "%s.jsonl" % name))[max(cur, 0):]:
         try:
             rec = json.loads(ln)
@@ -145,8 +149,8 @@ def unread(ctx, name):
             rec = {}
         if delivered and delivered(rec, done):
             continue
-        n += 1
-    return n
+        out.append(rec)
+    return out
 
 
 # ---------------------------------------------------------------- calls (waiting)

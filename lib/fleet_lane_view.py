@@ -363,7 +363,8 @@ def probe_acp(name, root):
     return True, "working" if turn == "busy" else "idle" if turn == "idle" else "unknown", None
 
 
-def pane_activity(pane, cli):
+def pane_screen(pane):
+    """(cursor x, cursor y, in a tmux mode, the screen with its escapes) of one pane, None when it can't be read."""
     args = mesh._tmux_argv(
         "display-message", "-p", "-t", pane, "#{cursor_x} #{cursor_y} #{pane_in_mode}",
         ";", "capture-pane", "-p", "-e", "-t", pane,
@@ -374,7 +375,15 @@ def pane_activity(pane, cli):
         info, _, screen = out.partition("\n")
         cx, cy, mode = map(int, info.split())
     except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return cx, cy, mode, screen
+
+
+def pane_activity(pane, cli):
+    got = pane_screen(pane)
+    if got is None:
         return "unknown"
+    cx, cy, mode, screen = got
     if mode or cli not in (None, "", "claude", "codex"):
         return "unknown"
     lines = [mesh._plain(mesh.screen_cells(line)).strip() for line in screen.splitlines()]
@@ -580,7 +589,12 @@ def lane_sides(root, roster):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="fleet lane-view", description=__doc__)
+    run("fleet lane-view", __doc__, records, full, compact, lane_sides)
+
+
+def run(prog, doc, records, full, compact, sides_of):
+    """The command line of lane-view and its twin desk-view (lib/fleet_desk_view.py): one set of options and one look."""
+    parser = argparse.ArgumentParser(prog=prog, description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--full", action="store_true", help="show full task and goal details")
     output.add_argument("--json", action="store_true", help="emit records as a JSON array")
@@ -603,7 +617,7 @@ def main():
         print(json.dumps(list(rows.values())))
     elif args.full:
         sys.stdout.reconfigure(errors="replace")
-        sides = lane_sides(root, roster)
+        sides = sides_of(root, roster)
         for name, row in rows.items():
             print(full(row))
             for side in sides.get(name, []):
