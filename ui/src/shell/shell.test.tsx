@@ -69,6 +69,28 @@ describe("tab bar", () => {
     expect(tab(b, "demo-codex").querySelector(".tab-unread")).toBeNull();
   });
 
+  test("a long lane name is cut in the middle, with the whole name on hover, and the open tab is scrolled to", async () => {
+    const long = ["demo-seed-catalogue-cleanup-q1291", "demo-seed-catalogue-cleanup-q1304"];
+    const lanes = (await createMockApi().lanes()) as LanesState;
+    const one = lanes.lanes.find((l) => l.name === "demo-codex")!;
+    lanes.lanes.push(...long.map((name) => ({ ...one, name })));
+    const seen: (string | null)[] = [];
+    const was = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (this: Element) { seen.push(this.getAttribute("data-tab")); };
+    try {
+      render(<App api={api({ lanes: async () => structuredClone(lanes) })} />);
+      const b = await bar();
+      const ends = long.map((n) => [...tab(b, n).querySelectorAll(".sess-mid > span")].map((s) => s.textContent));
+      expect(ends).toEqual([["demo-seed-catalogue-cleanup", "-q1291"], ["demo-seed-catalogue-cleanup", "-q1304"]]);
+      expect(tab(b, long[0]!).getAttribute("title")).toStartWith(long[0]!);
+      expect(tab(b, "demo-api").querySelector(".sess-mid")).toBeNull();
+      fireEvent.click(tab(b, long[1]!));
+      expect(seen.at(-1)).toBe(tab(b, long[1]!).getAttribute("data-tab"));
+    } finally {
+      Element.prototype.scrollIntoView = was;
+    }
+  });
+
   test("every tab is at least 44 px tall", async () => {
     render(<App api={api()} />);
     const b = await bar();

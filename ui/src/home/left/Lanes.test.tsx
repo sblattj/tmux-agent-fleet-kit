@@ -2,7 +2,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { Call, CallsState, Lane, LanesState } from "../../api/types";
-import { Lanes, TAIL, idleFor } from "./Lanes";
+import { TAIL } from "../../shell/MiddleCut";
+import { Lanes, idleFor } from "./Lanes";
 
 afterEach(cleanup);
 

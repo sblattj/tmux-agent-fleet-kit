@@ -56,9 +56,6 @@ button.sess-row:hover, .sess-row[aria-current] { background: var(--bg-raised); }
 [data-state="idle"] > .sess-dot { border: 1.5px solid var(--idle); }
 [data-state="parked"] > .sess-dot { height: 2px; border-radius: 0; background: var(--parked); }
 .sess-name { flex: 1 1 0; min-width: 5em; overflow: hidden; text-overflow: ellipsis; }
-.sess-mid { display: flex; }
-.sess-head { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
-.sess-mid > :last-child { flex: 0 0 auto; }
 .sess-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--fg-muted); }
 .sess-row[data-state="waiting"] .sess-text { color: var(--warn); }
 .sess-row[data-state="parked"] .sess-name { color: var(--fg-muted); }
