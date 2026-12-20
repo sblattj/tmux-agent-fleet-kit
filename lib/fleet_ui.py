@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fleet ui serve: one loopback page for every desk, on one port with one token (Q700).
 
-  fleet ui serve [--port P] [--bind 127.0.0.1|::1] [--open] [--tab decide|learn|watch|route]
+  fleet ui serve [--port P] [--bind 127.0.0.1|::1] [--open] [--tab decide|learn|watch|route] [--url-file PATH]
   fleet ui url [--json] [--tab T]     the hub URL (token included) when the hub answers, else exit 3; --json
                                       adds "client": whether ui/dist holds the built page
   fleet ui [open] [--browser]         the fleet UI (#124): start the hub when it is not answering, then open the built
@@ -30,6 +30,8 @@ The guard is LEARN's human_only (fleet_learn_serve.human_only). Only an operator
 can get the token or serve the hub. The token opens every tab, including DECIDE.
 
 The URL goes to $FLEET_STATE/ui.url (mode 0600) and stdout; the file is removed on exit.
+--url-file PATH (#989) writes the URL to a new file of your own instead of $FLEET_STATE/ui.url, for a second hub beside
+a running one (a build under test): `fleet ui url` and the installed app keep finding the first.
 Port: --port, else $FLEET_STATE/app.json {"ports": {"ui": N}}, else 7343 (the standalone pages use 7340-7342).
 Python 3.9+ stdlib only.
 """
@@ -388,8 +390,10 @@ def banner(url, tab=None):
     return "\n".join(lines) + "\n"
 
 
-def serve(port, bind, open_page, tab=None, out=sys.stdout):
+def serve(port, bind, open_page, tab=None, out=sys.stdout, url_file=None):
     human_only("serve the fleet UI hub")
+    if url_file is not None and os.path.lexists(url_file):  # the hub deletes it on exit, so never someone's file
+        raise ValueError("--url-file %s refused: it exists already; name a new file" % url_file)
     if bind not in LOOPBACK:
         raise ValueError("--bind %s refused: the fleet UI binds loopback only (127.0.0.1 or ::1)" % bind)
     if port is None:
@@ -423,7 +427,7 @@ def serve(port, bind, open_page, tab=None, out=sys.stdout):
     # SIGTERM cleans up like Ctrl-C: the URL file goes away. Set before the file is written, so a kill right after the
     # banner still removes it. The handler sets a flag and never raises (issue #411).
     signal.signal(signal.SIGTERM, srv.request_stop)
-    urlfile = _state(URL_FILE)
+    urlfile = os.path.abspath(url_file) if url_file is not None else _state(URL_FILE)
     os.makedirs(os.path.dirname(urlfile), exist_ok=True)
     tmp = "%s.%d.tmp" % (urlfile, os.getpid())  # write then rename: a reader never sees a half-written file
     fd_ = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -621,6 +625,7 @@ def main(argv=None):
     s.add_argument("--bind", default="127.0.0.1", help="127.0.0.1 (default), ::1 or localhost")
     s.add_argument("--open", action="store_true", help="open the page in the browser")
     s.add_argument("--tab", choices=list(TABS), help="print (and open) this tab's URL first")
+    s.add_argument("--url-file", metavar="PATH", help="write the URL to this new file, not $FLEET_STATE/ui.url")
     u = sub.add_parser("url")
     u.add_argument("--json", action="store_true")
     u.add_argument("--tab", choices=list(TABS))
@@ -630,7 +635,7 @@ def main(argv=None):
         return 2
     try:
         if a.verb == "serve":
-            return serve(a.port, a.bind, a.open, a.tab)
+            return serve(a.port, a.bind, a.open, a.tab, url_file=a.url_file)
         human_only("print the fleet UI URL")
         url = read_url()
         if not alive(url):

@@ -168,6 +168,7 @@ describe("tell ROUTE", () => {
 
 describe("a call's answer box", () => {
   const changed = (over: Partial<Call>) => ({ ...calls, calls: calls.calls.map((c) => (c.id === "Q901" ? { ...c, ...over } : c)) });
+  const version = calls.calls.find((c) => c.id === "Q901")!.version!;
   const button = (name: string) => within(screen.getByRole("article", { name: "call Q901" })).getByRole("button", { name }) as HTMLButtonElement;
 
   test("a half-typed answer is still on its own card after a look at a lane", () => {
@@ -216,7 +217,7 @@ describe("a call's answer box", () => {
       fireEvent.click(button("It still fits"));
       expect(screen.queryByText(/changed after you wrote this answer/)).toBeNull();
       submit(answerBox("Q901"));
-      expect(p.sent("answer")).toEqual([["Q901", { text: "yes to all of it" }]]);
+      expect(p.sent("answer")).toEqual([["Q901", { text: "yes to all of it", version }]]);
     });
   }
 
@@ -231,7 +232,7 @@ describe("a call's answer box", () => {
     type(answerBox("Q901"), "");
     type(answerBox("Q901"), "new words");
     submit(answerBox("Q901"));
-    await waitFor(() => expect(p.sent("answer")).toEqual([["Q901", { text: "new words" }]]));
+    await waitFor(() => expect(p.sent("answer")).toEqual([["Q901", { text: "new words", version }]]));
   });
 
   test("a call that is gone takes its text with it; a snoozed one comes back unlocked", async () => {

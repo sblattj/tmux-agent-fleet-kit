@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { createApi, tokenFromPage } from "./api/client";
 import { createMockApi, isMockMode } from "./api/mock";
+import "./styles/fonts.css";
 import "./styles/tokens.css";
 import "./styles/app.css";
 

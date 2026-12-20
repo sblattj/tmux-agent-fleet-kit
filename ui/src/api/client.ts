@@ -6,12 +6,19 @@ import {
   type AuthState,
   type AutoBody,
   type AutoState,
+  type BurnState,
   type CallsState,
+  type DecideChatPage,
+  type DecisionsState,
   type Health,
   type InputResult,
   type Key,
   type LanesState,
+  type OutboxState,
   type RefreshState,
+  type RelayState,
+  type DesksState,
+  type DraftText,
   type RetryResult,
   type Screen,
   type SnoozeResult,
@@ -38,6 +45,31 @@ export interface Api {
   tell(lane: string | null, text: string): Promise<InputResult>;
   auto(): Promise<AutoState>;
   setAuto(body: AutoBody): Promise<AutoState>;
+  /** #989: the main screen's panels. An older hub answers 404, one without the module 501 (see isUnsupported). */
+  burn(): Promise<BurnState>;
+  outbox(): Promise<OutboxState>;
+  decisionsRecent(limit?: number): Promise<DecisionsState>;
+  relayMessages(limit?: number): Promise<RelayState>;
+  desks(): Promise<DesksState>;
+  draftText(id: string): Promise<DraftText>;
+  decideChat(q?: ChatQuery): Promise<DecideChatPage>;
+}
+
+/** Which page of the DECIDE chat: what came after a cursor, the page before one, or (neither) the newest cards. */
+export interface ChatQuery {
+  after?: string;
+  before?: string;
+  limit?: number;
+}
+
+/** The hub has no such route (an older hub, or its module is not there). Not for a 404 about a lane or a call. */
+export function isUnsupported(e: unknown): boolean {
+  return e instanceof ApiError && ((e.status === 404 && e.error === "not_found") || e.status === 501);
+}
+
+function qs(q: Record<string, string | number | undefined>): string {
+  const p = Object.entries(q).filter(([, v]) => v !== undefined);
+  return p.length ? "?" + p.map(([k, v]) => `${k}=${enc(String(v))}`).join("&") : "";
 }
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -54,7 +86,8 @@ export function createApi(base: string, token: string, fetchFn: FetchLike = (i, 
   const hub = base.replace(/\/+$/, "");
   const root = hub + "/api/v1";
   const desk = hub + "/decide/api";
-  const cache = new Map<string, { etag: string; body: unknown }>();
+  // One entry per route, not per URL: a cursor in the query changes all day, and each page would stay in memory.
+  const cache = new Map<string, { url: string; etag: string; body: unknown }>();
 
   async function fail(res: Response): Promise<never> {
     let error = "http_" + res.status;
@@ -72,15 +105,17 @@ export function createApi(base: string, token: string, fetchFn: FetchLike = (i, 
   async function get<T>(path: string, at = root): Promise<T> {
     const url = at + path;
     const headers: Record<string, string> = { "X-Fleet-Token": token };
-    const hit = cache.get(url);
+    const key = url.replace(/\?.*$/, "");
+    const last = cache.get(key);
+    const hit = last?.url === url ? last : undefined;
     if (hit) headers["If-None-Match"] = hit.etag;
     const res = await fetchFn(url, { method: "GET", headers });
     if (res.status === 304 && hit) return hit.body as T;
     if (!res.ok) return fail(res);
     const body = (await res.json()) as T;
     const etag = res.headers.get("ETag");
-    if (etag) cache.set(url, { etag, body });
-    else cache.delete(url);
+    if (etag) cache.set(key, { url, etag, body });
+    else cache.delete(key);
     return body;
   }
 
@@ -113,6 +148,13 @@ export function createApi(base: string, token: string, fetchFn: FetchLike = (i, 
     tell: (lane, text) => post("/tell", { lane, text }),
     auto: () => get("/auto"),
     setAuto: (body) => post("/auto", body),
+    burn: () => get("/burn"),
+    outbox: () => get("/outbox"),
+    decisionsRecent: (limit) => get("/decisions/recent" + qs({ limit })),
+    relayMessages: (limit) => get("/relay/messages" + qs({ limit })),
+    desks: () => get("/desks"),
+    draftText: (id) => get(`/outbox/${encodeURIComponent(id)}/text`),
+    decideChat: (q = {}) => get("/decide/chat" + qs({ after: q.after, before: q.before, limit: q.limit })),
   };
 }
 

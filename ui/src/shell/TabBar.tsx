@@ -1,4 +1,4 @@
-// The tab bar: CMD, MTR and LRN first and set apart, then one big tab per worker lane with its status dot and an
+// The tab bar, on every screen but HOME: HOME, CMD, MTR and LRN first and set apart, then one big tab per worker lane with its status dot and an
 // unread pill. Owner: fe-shell.
 //
 // The tab's text is only its label (the dot is drawn, the pill's number comes from CSS attr(data-count)), so the

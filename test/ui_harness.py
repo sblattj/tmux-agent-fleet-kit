@@ -2,8 +2,8 @@
 
 Every test gets a temp copy of test/fixtures/ui/state as FLEET_STATE, a temp copy of test/fixtures/ui/claude-projects
 as FLEET_UI_CLAUDE_PROJECTS, and the stub tmux (test/stubs/tmux-ui) first on PATH, reading a temp copy of
-test/fixtures/ui/tmux-panes.json. Every FLEET_*, TMUX* and CLAUDE_CODE_* variable is dropped, so a worker lane can run
-the human-only hub against the fixture and never against the live fleet.
+test/fixtures/ui/tmux-panes.json. HOME is the temp dir and every variable that can name the host's own data is dropped
+(HOST_PREFIXES), so a worker lane can run the human-only hub against the fixture and never against the live fleet.
 
     class T(UiCase):                      # unittest.TestCase with self.env, self.state, self.projects, self.tmux_log
         def test_x(self):
@@ -32,10 +32,16 @@ if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
 
+# Variables that can point a hub, or a verb it runs, at the host's real data or sign-ins: the fleet's own, the agent CLIs'
+# homes, the XDG dirs, the browser, the chat app, the relay and the git host. test_ui_panels.py (TestHostData) reads lib/
+# for the names the kit uses and fails on one that gets through.
+HOST_PREFIXES = ("FLEET_", "TMUX", "CLAUDE", "CODEX", "OPENCODE", "KIRO", "AGY_", "GEMINI_", "ANTHROPIC_", "OPENAI_",
+                 "XDG_", "CDP_", "WHOSAID_", "RELAY_", "MACSUB_", "APINJ_", "FERRY_", "AGENTIC_CODING_HARNESS_", "GH_",
+                 "GITHUB_", "AZURE_", "NPM_CONFIG_")
+
+
 def clean_env(extra=None):
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith("FLEET_") and not k.startswith("TMUX") and not k.startswith("CLAUDE_CODE_")
-           and k != "CLAUDECODE"}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(HOST_PREFIXES)}
     env.update(extra or {})
     return env
 

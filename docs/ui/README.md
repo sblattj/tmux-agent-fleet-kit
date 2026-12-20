@@ -1,8 +1,8 @@
 # Fleet UI: user guide
 
-The Fleet UI shows every desk and lane in one window: a chat view of each lane's transcript, a raw terminal view of
-its tmux pane, DECIDE's open calls as cards with one button per option, and the sign-in number in big type when AUTH
-shows one. It is a client of the hub (`fleet ui serve`), so it works as the desktop app or in any browser.
+The Fleet UI opens on one screen with three columns: what waits on you and your sessions, the chat with DECIDE, and
+tokens, drafts, decisions and the wire to other fleets. One click or key further it shows every desk and lane as a chat
+or a raw terminal, and over any screen the sign-in number in big type when AUTH shows one. It is a client of the hub (`fleet ui serve`), so it works as the desktop app or in any browser.
 
 Refs #124. Spec and layout: [fleet-ui-spec.md](fleet-ui-spec.md). API: [api-v1.md](api-v1.md). App releases:
 [release.md](release.md).
@@ -28,17 +28,41 @@ fleet ui url          # the hub URL (token included) while the hub answers, else
 - Prebuilt apps for macOS, Windows and Linux come from the `ui-v*` GitHub Releases (unsigned, see
   [release.md](release.md)). The app finds or starts the hub on the machine running tmux.
 
+## The main screen
+
+| Column | Panels, each with its CLI command |
+|---|---|
+| Left | **Decisions**: the open calls first, each in two lines at most with its recommended answer, which one click picks; the answered ones below, with what was picked. **Desks**: every standing desk, one with a problem first, on its own row with the whole reason; the healthy ones share a line. With many calls or lanes, each list scrolls inside itself, so all three stay on screen. **Lanes**: one row per lane; a click opens its chat or terminal. **Call tools**, closed at the foot: Refresh all, Results, Notify and Retry. Its line says so when an answer was not delivered. |
+| Centre | The chat with DECIDE: your words, its text, tables and bar charts, and an answer card per call. The box below types into DECIDE. Enter sends, Shift+Enter adds a line. |
+| Right | **Tokens** used, **Drafts** by topic, each in two lines at most, and the **Wire**: messages with other fleets. |
+
+- **Hover** a call or a draft to see all of it in the middle column, with a short version and its options just above the
+  box. Move away and the chat is back. **Click** it, or press Enter on it, and it stays until you close it (the Close
+  button or Escape) or open another; now its options are buttons. The box is never covered, and what you typed stays in
+  it. The box goes to DECIDE as you typed it; "Answer Q12 in my own words" puts the call's number in front.
+- The short version is the asker's own summary (`decision_open` `summary`). Without one it is the sentence of the call
+  that asks something. For a draft it is the topic and the first line.
+- An answer carries the version of the call you saw. If the call changed in the meantime, nothing is typed and the new
+  call is shown.
+- Nothing on this screen sends a draft. A click on one only puts `send N` in the box, for you to read and press Enter on.
+- **Desks** at the top left, or Cmd/Ctrl+2, shows AUTH, ROUTE and DECIDE with their terminals. Cmd/Ctrl+1 comes back.
+- Under 1180 px both side columns share one column beside the chat.
+- An older hub has no chat route: the centre then shows DECIDE's plain chat, and a panel it can't fill says so.
+
 ## The tabs
+
+The tab bar is on every screen but the main one.
 
 | Tab | Shows |
 |---|---|
-| **CMD** (Cmd/Ctrl+1, the default) | AUTH, short, top left over ROUTE. DECIDE is the full right column, with the call cards above its chat. |
+| **HOME** (Cmd/Ctrl+1, the default) | The main screen, above. |
+| **CMD** (Cmd/Ctrl+2) | AUTH, short, top left over ROUTE. DECIDE is the full right column, with the call cards above its chat. |
 | **MTR** (only while the fleet runs WATCH or BROWSE) | WATCH and BROWSE side by side. |
 | **LRN** (only while the fleet runs LEARN) | LEARN, full size. |
 | one tab per live worker lane | The lane's chat or terminal, the composer, and the "tell ROUTE" box. |
 
 - Cmd/Ctrl+1..9 picks a tab by its place in the bar. 1.0 retired WATCH, BROWSE and LEARN, so on a 1.x fleet the lanes
-  start at 2. A fleet that still runs them keeps MTR and LRN, and its lanes start at 4.
+  start at 3. A fleet that still runs them keeps MTR and LRN, and its lanes start at 5.
 - Each lane tab has a status dot: green pulsing = working, grey = idle, amber = waiting on you (it asked an open
   call), dim outline = parked or gone. A blue pill shows the lane's unread inbox count.
 - Parked workers have no tab. A worker whose pane is gone keeps its tab, with a dim dot, until the roster drops it.
@@ -69,7 +93,7 @@ The composer under a lane's chat types into its tmux pane, as you would. Enter s
 
 ## Call cards (DECIDE)
 
-Every open call in DECIDE shows as a card above DECIDE's chat, oldest first, with one button per option. The
+On the CMD tab every open call shows as a card above DECIDE's chat, oldest first, with one button per option. The
 recommended option says **(rec)**; that comes from the call's own rec flag, never from its position.
 
 - A click types the short answer into DECIDE's pane, for example `901a`, and shows what it typed.

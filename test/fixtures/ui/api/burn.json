@@ -1,0 +1,30 @@
+{
+ "rev": "b1",
+ "at": "2026-11-30T20:14:00Z",
+ "ageSec": 8,
+ "loading": false,
+ "stale": false,
+ "error": null,
+ "h1": {
+  "in": 12000,
+  "cacheWrite": 240000,
+  "cacheRead": 5100000,
+  "out": 48000,
+  "total": 5400000
+ },
+ "h24": {
+  "in": 310000,
+  "cacheWrite": 6200000,
+  "cacheRead": 118000000,
+  "out": 990000,
+  "total": 125500000
+ },
+ "d3": {
+  "in": 800000,
+  "cacheWrite": 17000000,
+  "cacheRead": 301000000,
+  "out": 2600000,
+  "total": 321400000
+ },
+ "d7": null
+}

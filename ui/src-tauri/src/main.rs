@@ -10,6 +10,7 @@
 // (lib/fleet_app.py), so every app action has a pane command (Q698):
 //   - native notifications from `fleet app notify --json` every 20 s (deduped in the fleet state dir, so a restart
 //     or a second front end never fires the same call or lesson twice). FLEET_UI_NOTIFY=0 turns the loop off.
+//   - FLEET_UI_BACKGROUND=1 (macOS, with `open -g`) opens the app without taking the focus.
 //   - the View menu: Cmd/Ctrl+0 opens <hub>/app/ with a fresh token, Cmd/Ctrl+1..9 forward to the web client's own
 //     tab shortcuts (a native accelerator takes the keystroke before the page sees it, see tab_key_js), Cmd+R
 //     reloads.
@@ -276,7 +277,7 @@ struct Desk {
     alive: bool,
     pane: String,
     key: String,
-    /// The app shows this desk on its own CMD tab, not on the page at `url` (#985). Older kits don't say.
+    /// The app shows this desk on its own main screen, not on the page at `url` (#985). Older kits don't say.
     #[serde(default)]
     cmd: bool,
 }
@@ -580,7 +581,7 @@ fn desk_list(start: bool) -> Result<Vec<Desk>, String> {
     serde_json::from_str(&raw).map_err(|e| format!("bad fleet app output: {}", e))
 }
 
-/// Where a Desks menu item goes: the app page (it opens on the CMD tab) for a `cmd` desk, else the desk's own page.
+/// Where a Desks menu item goes: the app page (it opens on the main screen) for a `cmd` desk, else the desk's own page.
 fn desk_target(d: &Desk) -> Result<Url, String> {
     match (d.alive, d.url.as_deref()) {
         (true, Some(u)) if d.cmd => app_url(u),
@@ -597,7 +598,7 @@ fn same_page(now: &Url, target: &Url) -> bool {
     a == b
 }
 
-/// Show the app page's CMD tab. A page that is already open only switches tabs, so a half-typed answer stays.
+/// Show the app page's main screen. A page that is already open only switches tabs, so a half-typed answer stays.
 fn show_cmd(app: &AppHandle, target: Url) -> Result<(), String> {
     let w = app.get_webview_window("main").ok_or("no main window")?;
     if !w.url().map(|now| same_page(&now, &target)).unwrap_or(false) {
@@ -790,6 +791,13 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     Menu::with_items(app, &[&app_menu, &edit, &view, &desks, &window])
 }
 
+/// FLEET_UI_BACKGROUND=1 with `open -g`: the app opens behind what you are doing (macOS). Without it the app comes to
+/// the front by itself, whatever `open -g` asked for.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn in_background(v: Option<&str>) -> bool {
+    v == Some("1")
+}
+
 fn on_menu(app: &AppHandle, id: &str) {
     if id == "home" {
         open_hub(app.clone());
@@ -807,7 +815,10 @@ fn on_menu(app: &AppHandle, id: &str) {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.activate_ignoring_other_apps(!in_background(std::env::var("FLEET_UI_BACKGROUND").ok().as_deref()));
+    builder
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let h = app.handle().clone();
@@ -828,13 +839,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        app_url, desk_accel, desk_target, hub_wait, parse_wsl_list, pick_distro, resolve_kit_root, same_page,
+        app_url, desk_accel, desk_target, hub_wait, in_background, parse_wsl_list, pick_distro, resolve_kit_root, same_page,
         shortcut_id, start_plan,
         tab_key_js, wsl_args,
         wsl_probe_args, wsl_setup_text, wsl_state, Desk, HubUrl, Note, Start, Url, WslState, NO_KIT, STARTER_DISTRO,
     };
     use std::cell::Cell;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn background_only_when_asked() {
+        assert!(in_background(Some("1")));
+        assert!(!in_background(None) && !in_background(Some("")) && !in_background(Some("0")));
+    }
 
     /// A fresh scratch dir per test (no tempfile crate).
     fn scratch(tag: &str) -> PathBuf {

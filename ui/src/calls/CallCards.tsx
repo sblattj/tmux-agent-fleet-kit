@@ -4,12 +4,13 @@
 import { useState, type JSX } from "react";
 import type { Api } from "../api/client";
 import type { AnswerBody, Call, CallTools } from "../api/types";
+import { withVersion } from "../api/types";
 import { callVersion, useDraft } from "../compose/drafts";
 import { errorNote, unsentNote } from "../compose/errorNote";
 import { CallToolbar } from "./CallToolbar";
 import "./calls.css";
 
-function Card(p: { call: Call; api: Api }): JSX.Element {
+export function Card(p: { call: Call; api: Api }): JSX.Element {
   // The half-typed answer, its send and its note outlive the card (#992). A snooze does not: the card comes back unlocked.
   const draft = useDraft(p.api, "call:" + p.call.id);
   const { text, patch } = draft;
@@ -36,7 +37,7 @@ function Card(p: { call: Call; api: Api }): JSX.Element {
     setSnoozeNote(null);
     patch({ sending: true });
     try {
-      const r = await p.api.answer(p.call.id, body);
+      const r = await p.api.answer(p.call.id, withVersion(body, p.call.version));
       patch({ note: { text: r.typed ? `typed ${r.typed}` : (r.detail ?? "sent"), error: false } });
       if ("text" in body) draft.clear(body.text);
     } catch (e) {

@@ -4,6 +4,7 @@ import { CallCards } from "./CallCards";
 import { recordingApi } from "../compose/fakeApi";
 import { ApiError, type Call, type CallsState } from "../api/types";
 import callsJson from "../../../test/fixtures/ui/api/calls.json";
+import { withVersion } from "../api/types";
 
 afterEach(cleanup);
 
@@ -85,7 +86,15 @@ describe("CallCards on the contract fixture", () => {
     render(<CallCards calls={calls} api={api} />);
     fireEvent.click(within(card("Q902")).getByRole("button", { name: "b) mint (rec)" }));
     expect((await within(card("Q902")).findByRole("status")).textContent).toBe("typed 902b");
-    expect(seen).toEqual([{ fn: "answer", args: ["Q902", { letter: "b" }] }]);
+    expect(seen).toEqual([{ fn: "answer", args: ["Q902", withVersion({ letter: "b" }, calls[1]!.version)] }]);
+  });
+
+  test("#989: an answer carries the version the card was drawn from", async () => {
+    const { api, seen } = recordingApi();
+    render(<CallCards calls={[{ ...calls[0]!, version: "v1" }]} api={api} />);
+    fireEvent.click(within(card("Q901")).getByRole("button", { name: /^a\)/ }));
+    await within(card("Q901")).findByRole("status");
+    expect(seen[0]!.args).toEqual(["Q901", { letter: "a", version: "v1" }]);
   });
 
   test("the free-form box calls answer(id, {text}) and clears", async () => {
@@ -96,7 +105,7 @@ describe("CallCards on the contract fixture", () => {
     fireEvent.click(within(card("Q901")).getByRole("button", { name: "Answer" }));
     expect((await within(card("Q901")).findByRole("status")).textContent).toBe("typed Q901: ship tomorrow");
     expect(box.value).toBe("");
-    expect(seen).toEqual([{ fn: "answer", args: ["Q901", { text: "ship tomorrow" }] }]);
+    expect(seen).toEqual([{ fn: "answer", args: ["Q901", withVersion({ text: "ship tomorrow" }, calls[0]!.version)] }]);
   });
 
   test("an error shows the hub detail and keeps the free-form text", async () => {

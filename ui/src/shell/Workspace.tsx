@@ -24,6 +24,8 @@ export function Workspace(p: { tab: TabSpec; lanes: LanesState; calls: CallsStat
   );
   const has = (slot: DeskSlot) => !p.lanes.retired?.includes(slot);
   switch (p.tab.kind) {
+    case "home": // App draws the main screen itself (home/Home.tsx)
+      return <></>;
     case "cmd":
       return (
         <div className="ws ws-cmd" data-layout="cmd">

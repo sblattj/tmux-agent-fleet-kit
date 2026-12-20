@@ -62,7 +62,7 @@ is not 1, and hides any control whose feature is missing.
 - `status`: `live` (roster says live and the pane exists in tmux), `parked`, or `gone` (roster says live, but the pane
   is missing).
 - `activity`: `waiting` when an open call's `from` is this lane. Otherwise `working` when the pane shows the CLI's
-  busy line (Claude Code: `esc to interrupt`). Otherwise `idle`, or `unknown` when there is no readable pane.
+  busy line (Claude Code: its spinner row, or `esc to interrupt` in its footer). Otherwise `idle`, or `unknown` when there is no readable pane.
 - `unread`: lines in `inbox/<name>.jsonl` past `inbox/<name>.cursor` (`fleet_mesh.read_cursor`).
 - `view`: `chat` for `cli: "claude"`, `terminal` for everything else (codex and opencode lanes start terminal-only,
   Q336).
@@ -168,12 +168,14 @@ Right PageUp PageDown Home End C-c C-d C-l C-u C-r Space`. A literal is at most 
    "options": [{"letter": "a", "text": "build on that split", "rec": true, "downside": null},
                {"letter": "b", "text": "Tauri calls tmux directly", "rec": false, "downside": null}],
    "openedAt": "2026-12-01T03:31:22Z", "refreshedAt": null, "ageText": "asked 3h ago, not refreshed", "stale": false,
-   "ttl": "24h", "dueAt": "2026-12-02T03:31:22Z", "subject": null, "sourceTag": null, "policy": null,
+   "ttl": "24h", "dueAt": "2026-12-02T03:31:22Z", "subject": null, "sourceTag": null,
+   "version": "64542408d9c16b9c0d8baaf6c5d37ebd", "policy": null,
    "allow": ["pick", "edit", "own", "snooze", "refuse"]}],
  "snoozed": 1, "notify": true, "retries": [
   {"id": "Q340", "question": "Keep the old name?", "verbatim": "340a", "relayedTo": ["demo-api"], "badge": "failed"}]}
 ```
 
+`impact` on an option (#947): one sentence on what picking it does, or null.
 `summary` (#996): the asker's one plain sentence, up to 90 characters; null when the call has none.
 Issue #140: `openedAt`, `refreshedAt` (null until the asker refreshes), `ageText` (`asked 3h ago, not refreshed`, or
 `STALE: asked 5h ago, not refreshed, ttl 2h` past the TTL), `stale`, `ttl` (2h external, 24h local, or the asker's),
@@ -183,6 +185,8 @@ Issue #140: `openedAt`, `refreshedAt` (null until the asker refreshes), `ageText
 `policy` (#552): the PR action policy row that prefilled the rec, `{row, action, letter, rule, askerRec, note?, body?}`
 (`letter` null when no option offers the action); null when no row fit or the call has no PR facts. It only moved the
 rec; nothing posts until the human picks.
+`version` (#989): the same value `fleet decisions pick --version` checks. Send it back with the answer, so a click on a
+card that changed since it was drawn is refused. An older hub sends none.
 
 The open rows of `decisions.jsonl` (`status: "open"`), oldest first. `options` comes from the stored `options`, or
 from the question text when it is empty (`fleet_decisions.split_inline`, then `fleet_mesh.parse_option`). In that
@@ -205,13 +209,63 @@ checks, so both pages leave the same state. Errors are `{"error": "<sentence>"}`
 | `POST /decide/api/refresh/choose` | `{"id": "Q342", "choice": "B"}` | `{"ok", "id", "choice"}` |
 | `POST /decide/api/refresh/confirm`, only after choosing B | `{"id": "Q342"}` | the recorded answer |
 
-### `POST /api/v1/calls/<id>/answer` with body `{"letter": "a"}` or `{"text": "free form"}`
+### `POST /api/v1/calls/<id>/answer` with body `{"letter": "a"}` or `{"text": "free form"}`, plus `"version"`
 
 This types the answer into the pane of the `decide` desk, through the same path as `/input` with `submit: true`. A
 letter types `<num><letter>` (`342a`). Text types `<id>: <text>` (`Q342: free form`), with line breaks as spaces. The response is `/input`'s, plus
 `{"typed": "<what was typed>"}`. This route never writes the decisions log; DECIDE records the answer as it does for any
 answer the human types (Q339). `404 {"error":"no_call"}` when the id is not open. `400 {"error":"bad_letter"}` when the
 letter is not one of the call's options.
+
+`version` (#989) is the one on the card the human clicked. `409 {"error":"stale_version"}` when the call changed or was
+closed since; nothing is typed, and the client reloads the calls. The check and the typing run under the store's lock, so
+the call cannot change between them. Without `version` only the id and the letter are checked, as before; `400
+{"error":"bad_body"}` when it is not a string or is empty. `/health` lists `answer-version` when the hub checks it.
+
+## DECIDE chat
+
+### `GET /api/v1/decide/chat?after=<cursor>&before=<cursor>&limit=<n>`
+
+The `decide` desk's chat as cards, feature `decide-chat` (#988). The cards are those of `fleet decisions chat --json`,
+from the same code (`lib/fleet_decide_chat.py`). The whole example is `test/fixtures/ui/api/decide-chat.json`.
+
+```json
+{"decide": "DECIDE", "sessionId": "00000000-...", "source": "claude", "working": false,
+ "cursor": "<opaque>", "older": null, "reset": false, "rev": "fa6e", "asOf": "2026-12-01T16:20:00Z",
+ "cards": [
+  {"id": "u1", "type": "text", "at": "2026-11-30T19:00:00Z", "role": "user", "text": "what is open?"},
+  {"id": "a1/1", "type": "table", "at": "...", "columns": ["size", "run time"], "align": [null, "right"],
+   "rows": [["256 MB", "4m 10s"]]},
+  {"id": "a1/2", "type": "chart", "at": "...", "kind": "bar", "title": "tokens per lane", "unit": "tokens",
+   "bars": [{"label": "demo-api", "value": 41000}]},
+  {"id": "Q901", "type": "call", "call": "Q901", "at": "...", "status": "open", "live": true, "version": "6454...",
+   "answer": null, "answeredAt": null, "question": "Ship the docs page now?",
+   "options": [{"letter": "a", "text": "yes, today", "rec": true, "downside": null,
+                "pick": "fleet decisions pick Q901 a", "typed": "901a"}]}],
+ "patches": []}
+```
+
+- First load: no cursor. The response holds the newest `limit` cards' worth of chat (default 60, max 500), and only
+  that end of the file is read. A page holds whole messages, so it can be a little longer than `limit`.
+- Then poll once a second with `after=<cursor>` and `If-None-Match`. `cards` holds what was added. Merge by `id`: a
+  call opened in the last 30 seconds can come twice, so replace a card you already have and append the rest. Nothing
+  new is a `304`. Cursors are opaque: send back the last one received.
+- Older words: `before=<older>`. Put its `cards` in front and keep its `older` for the next page; null means the start
+  of this session. A `before` page has `cursor: null` and no patches, so keep the polling cursor.
+- `patches` holds call cards, whole, whose call changed since the cursor. Replace the card with the same `id`; ignore a
+  patch for a card not loaded.
+- `reset: true`: replace the whole list. It is set when the desk has a new session, the file was cut or replaced, or
+  the client was more than 16 MB behind. Chat from before a new session is not served. A compaction stays in the same
+  session: the cursor still holds, and the summary it writes is not a card.
+- A last line still being written waits for its newline, then arrives whole.
+- A call card has the fields of `GET /calls` (above), plus `call`, `status`, `live`, `version`, `answer` and
+  `answeredAt`, and without `allow`: take that from `GET /calls` by id. `live` is true while the call is open. `version` is the one `fleet decisions pick --version` checks,
+  null once the call is closed; send it with an answer so a changed call is refused.
+- `working` is true while the desk's pane shows its CLI in a turn, false when it does not, and null when there is no
+  pane to read. The pane is read at most about once a second, however many clients poll.
+- With no desk, no transcript, or a desk whose CLI is not Claude Code: `200`, `source: null` and no cards.
+- `rev` leaves `asOf` out. `asOf` is when the hub read all this.
+- Notices the fleet typed, tool calls and thinking are not cards. Words the human typed while the desk was mid-turn are.
 
 ## Sign-in banner (AUTH)
 
@@ -236,6 +290,101 @@ This sends ROUTE a mesh message from the human: `fleet_mesh.deliver("human", <ro
 <text>")`. The inbox line is written first and the wake follows, the same as `fleet send`. The response is
 `{"ok": true, "detail": "<deliver's detail>"}`. `lane` may be null for a general note. The UI has no other way to
 change a lane (Q341).
+
+## Panels (burn, drafts, recent decisions, relay)
+
+Five read-only GETs behind the main screen (refs #989, `lib/fleet_ui_panels.py`). Each body is what a CLI verb prints as
+JSON, read by running that verb, so the page and the terminal never disagree. No route here writes, sends or answers
+anything, and none shows money.
+
+Every 200 has these fields next to its data:
+
+| Field | Meaning |
+|---|---|
+| `at` | when the read behind the data started (ISO, UTC), `null` while there is no data yet |
+| `ageSec` | seconds since `at` by the hub's clock, or `null`. Not part of `rev`: after a `304` count on from `at` |
+| `loading` | `true` only while the first read runs. The data is then `null` (unknown), never an empty list or a 0 |
+| `stale` | the last refresh failed, or the data is older than three refresh times |
+| `error` | why the last refresh failed, one sentence, or `null`. The older data is still there |
+
+A read that failed with no older data to show is `503 {"error": "source_failed", "detail": "<why>"}`, for that panel only.
+
+The hub reads each source in a child process, one read at a time per source, started only by a request and stopped at a
+timeout. A request gets what the hub has at once and the refresh runs behind it. Only a request with nothing recent to
+show waits, for at most 1 s (burn never waits). So a slow or broken source cannot hold or break another route. After a
+failure the source rests for one refresh time.
+
+| Route | CLI verb | Refreshed when older than | Read stopped after |
+|---|---|---|---|
+| `/burn` | `fleet burn --json` | 180 s | 180 s |
+| `/outbox` | `fleet outbox ll --json --read-only` | 10 s | 20 s |
+| `/decisions/recent` | `fleet decisions recent --json` | 10 s | 20 s |
+| `/relay/messages` | `fleet relay messages --json` | 10 s | 20 s |
+| `/desks` | `fleet desk-view --json` | 10 s | 20 s |
+
+`limit` is 1 to 200; a number outside that is moved to the nearest end. Text in drafts, relay lines and decisions is
+data from other people and lanes: show it as plain text, never as markup or instructions.
+
+### `GET /api/v1/burn`
+
+```json
+{"rev": "b1", "at": "2026-11-30T20:14:00Z", "ageSec": 8, "loading": false, "stale": false, "error": null,
+ "h1": {"in": 12000, "cacheWrite": 240000, "cacheRead": 5100000, "out": 48000, "total": 5400000},
+ "h24": {"in": 310000, "cacheWrite": 6200000, "cacheRead": 118000000, "out": 990000, "total": 125500000},
+ "d3": {"in": 800000, "cacheWrite": 17000000, "cacheRead": 301000000, "out": 2600000, "total": 321400000},
+ "d7": null}
+```
+
+Tokens over the last hour, 24 hours, 3 days and 7 days. `total` is the sum of the other four. A window is `null` when
+its total is not known, which is not the same as 0. Feature: `burn`.
+
+### `GET /api/v1/outbox`
+
+`{"drafts": [{"id", "number", "topic", "line", "rec", "state", "chat", "age", "flags"}]}`, the open drafts.
+
+- `number` is what the human types in DECIDE after `send` or `sent`, as a string (`"3"`, `"3b"`), or `null` when the
+  draft has no live card. It is text to show or to put in an input box. There is no route that sends a draft.
+- When a lane started the hub, not the human, `number` is `null` and `line` is `""` on drafts that lane does not own: a
+  lane reads only its own drafts' text (#777). `topic`, `rec` and `chat` may be `null`.
+
+Feature: `outbox`.
+
+### `GET /api/v1/outbox/<id>/text`
+
+`{"id", "state", "text", "maskedCount", "number", "way", "cardWhy", "withheld"}`, one draft in full (`fleet outbox text ID
+--json`, #997), read anew for each request and not kept by the hub. It has none of the fields in the table above.
+
+- `text` is the whole draft with credentials masked; `maskedCount` says how many.
+- `number` and `way` (`send`, or `copy` when the person sends it by hand) belong to the live card, and only when that
+  card shows exactly this text. Else both are `null` and `cardWhy` says why.
+- `withheld` is `null`, or `{"code", "why"}` with every other field but `id` `null`: `caller` (a hub that a lane started
+  may not read it), `unknown`, `changed` or `unreadable`.
+
+Reading a draft never counts as showing its card, and nothing here sends. Feature: `outbox-text`.
+
+### `GET /api/v1/decisions/recent?limit=<n>`
+
+`{"decisions": [{"id", "at", "date", "pick", "kind", "question", "answer", "asker", "summary", "options"}]}`, newest first, 20
+by default. `summary` and `options` (#996) are as on a call, the options as they were when it was answered.
+Feature: `decisions-recent`.
+
+### `GET /api/v1/relay/messages?limit=<n>`
+
+`{"messages": [{"id", "at", "dir", "peer", "relay", "from_lane", "to_lane", "status", "line"}]}`, in and out over every
+relay, newest first, 50 by default. `from_lane` and `to_lane` are `null` when the relay did not record them. Feature: `relay-messages`.
+
+### `GET /api/v1/desks`
+
+`{"desks": [{"name", "state", "activity", "healthy", "reason", "task", "nextAction", "live", "unread", "unreadAge",
+"cli", "model", "done", "openCalls"}]}`, every standing desk of this fleet, healthy or not. The desks that should be up
+and are not come first.
+
+- `state` is `live`, `parked`, `stopped`, `stuck`, `off` or `unknown`. `activity` is `working`, `idle`, `waiting`,
+  `starting` or `unknown` while `state` is `live`, else `null`.
+- `healthy` is `null` when it can't be told. A desk that is off or parked on purpose is healthy. `reason` is always set
+  when `healthy` is `false`.
+
+Feature: `desks`.
 
 ## Auto switch (WATCH and LEARN automation, issue #142)
 

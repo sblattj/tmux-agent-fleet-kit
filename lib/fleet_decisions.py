@@ -31,10 +31,11 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
   fleet decisions queue input [--shown RECEIPT] -- "WORDS"         route the exact operator input
       [--card RECEIPT]                                            the lesson or quiz on screen (#502)
   fleet decisions chat [--json] [--after CURSOR] [--limit N]    the DECIDE chat as cards a UI renders: text (both
-      [--follow [--interval SECS] [--polls N]]                  sides, notices left out), table, chart (a ```fleet-chart
-                                                                  JSON block, tokens only) and live call cards with a
+      [--before CURSOR]                                         sides, notices left out), table, chart (a ```fleet-chart
+      [--follow [--interval SECS] [--polls N]]                  JSON block, tokens only) and live call cards with a
                                                                   pick command per option; --after returns what was
                                                                   appended since plus changed calls as patches;
+                                                                  --before (the last reply's "older") pages back;
                                                                   --follow streams NDJSON cards and cursor lines (#956)
   fleet decisions lessons on|off|pause|next|status|list           lessons and quizzes in the quiet view (#502),
                                                                   off by default

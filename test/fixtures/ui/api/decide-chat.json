@@ -1,0 +1,234 @@
+{
+ "rev": "c1",
+ "decide": "DECIDE",
+ "sessionId": "00000003-0000-4000-8000-000000000003",
+ "source": "claude",
+ "cursor": "00000003-0000-4000-8000-000000000003:4096:2026-11-30T20:14:00Z",
+ "older": null,
+ "reset": false,
+ "working": true,
+ "asOf": "2026-11-30T20:14:00Z",
+ "cards": [
+  {
+   "id": "t1",
+   "type": "text",
+   "at": "2026-11-30T18:55:00Z",
+   "role": "user",
+   "text": "what changed today?"
+  },
+  {
+   "id": "t2/0",
+   "type": "text",
+   "at": "2026-11-30T18:55:20Z",
+   "role": "assistant",
+   "text": "Three lanes finished. The `docs` page is **up**."
+  },
+  {
+   "id": "t2/1",
+   "type": "table",
+   "at": "2026-11-30T18:55:20Z",
+   "columns": [
+    "Lane",
+    "State",
+    "Files"
+   ],
+   "align": [
+    "left",
+    "left",
+    "right"
+   ],
+   "rows": [
+    [
+     "demo-api",
+     "done",
+     "4"
+    ],
+    [
+     "demo-docs",
+     "waits on Q901",
+     "2"
+    ],
+    [
+     "demo-codex",
+     "done",
+     "1"
+    ]
+   ]
+  },
+  {
+   "id": "t2/2",
+   "type": "chart",
+   "at": "2026-11-30T18:55:20Z",
+   "kind": "bar",
+   "title": "Files changed",
+   "unit": "files",
+   "bars": [
+    {
+     "label": "demo-api",
+     "value": 4
+    },
+    {
+     "label": "demo-docs",
+     "value": 2
+    },
+    {
+     "label": "demo-codex",
+     "value": 1
+    }
+   ]
+  },
+  {
+   "id": "Q900",
+   "num": "900",
+   "from": "demo-docs",
+   "at": "2026-11-30T19:00:00Z",
+   "question": "Name the new setting?",
+   "options": [
+    {
+     "letter": "a",
+     "text": "page-size",
+     "rec": true,
+     "downside": null,
+     "pick": "900a",
+     "typed": "900a"
+    },
+    {
+     "letter": "b",
+     "text": "limit",
+     "rec": false,
+     "downside": null,
+     "pick": "900b",
+     "typed": "900b"
+    }
+   ],
+   "openedAt": "2026-11-30T19:00:00Z",
+   "refreshedAt": null,
+   "ageText": "asked 21h ago, not refreshed",
+   "stale": false,
+   "ttl": "24h",
+   "dueAt": "2026-12-01T19:10:00Z",
+   "subject": null,
+   "sourceTag": null,
+   "policy": null,
+   "allow": [
+    "pick",
+    "edit",
+    "own",
+    "snooze",
+    "refuse"
+   ],
+   "version": null,
+   "type": "call",
+   "call": "Q900",
+   "status": "answered",
+   "live": false,
+   "answer": "a",
+   "answeredAt": "2026-11-30T19:02:00Z"
+  },
+  {
+   "id": "Q901",
+   "num": "901",
+   "from": "demo-docs",
+   "at": "2026-11-30T19:10:00Z",
+   "question": "Ship the docs page now?",
+   "options": [
+    {
+     "letter": "a",
+     "text": "yes, today",
+     "rec": true,
+     "downside": null,
+     "pick": "901a",
+     "typed": "901a"
+    },
+    {
+     "letter": "b",
+     "text": "wait for review",
+     "rec": false,
+     "downside": null,
+     "pick": "901b",
+     "typed": "901b"
+    }
+   ],
+   "openedAt": "2026-11-30T19:10:00Z",
+   "refreshedAt": null,
+   "ageText": "asked 21h ago, not refreshed",
+   "stale": false,
+   "ttl": "24h",
+   "dueAt": "2026-12-01T19:10:00Z",
+   "subject": null,
+   "sourceTag": null,
+   "policy": null,
+   "allow": [
+    "pick",
+    "edit",
+    "own",
+    "snooze",
+    "refuse"
+   ],
+   "version": "01010101010101010101010101010101",
+   "type": "call",
+   "call": "Q901",
+   "status": "open",
+   "live": true,
+   "answer": null,
+   "answeredAt": null
+  },
+  {
+   "id": "Q902",
+   "num": "902",
+   "from": "DECIDE",
+   "at": "2026-11-30T19:11:00Z",
+   "question": "Which colour for the working dot?",
+   "options": [
+    {
+     "letter": "a",
+     "text": "green",
+     "rec": false,
+     "downside": null,
+     "pick": "902a",
+     "typed": "902a"
+    },
+    {
+     "letter": "b",
+     "text": "mint",
+     "rec": true,
+     "downside": null,
+     "pick": "902b",
+     "typed": "902b"
+    },
+    {
+     "letter": "c",
+     "text": "blue",
+     "rec": false,
+     "downside": null,
+     "pick": "902c",
+     "typed": "902c"
+    }
+   ],
+   "openedAt": "2026-11-30T19:11:00Z",
+   "refreshedAt": null,
+   "ageText": "asked 4m ago, not refreshed",
+   "stale": false,
+   "ttl": "24h",
+   "dueAt": "2026-12-01T19:11:00Z",
+   "subject": null,
+   "sourceTag": null,
+   "policy": null,
+   "allow": [
+    "pick",
+    "edit",
+    "own",
+    "snooze",
+    "refuse"
+   ],
+   "version": "02020202020202020202020202020202",
+   "type": "call",
+   "call": "Q902",
+   "status": "open",
+   "live": true,
+   "answer": null,
+   "answeredAt": null
+  }
+ ],
+ "patches": []
+}

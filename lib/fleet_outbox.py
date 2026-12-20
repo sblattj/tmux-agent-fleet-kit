@@ -1813,8 +1813,9 @@ def rec_line(m, entry, fl):
 
 
 def add_recs(rs, more):
-    """Put `rec` on each listed row. Reads only: approvals and outbox.json are loaded once; one that can't be read
-    blocks nothing here, it only makes the recs say less, as `fleet outbox status` does."""
+    """Put `rec` and `number` on each listed row. `number` is what the human types after send or sent ("3", "3b"), None
+    when no card is live; lane_row leaves it out. Reads only: approvals and outbox.json are loaded once; one that can't
+    be read blocks nothing here, it only makes the recs say less, as `fleet outbox status` does."""
     try:
         approvals, damaged = approval_history()
         blocked = {owner for _, owner in damaged}
@@ -1824,12 +1825,18 @@ def add_recs(rs, more):
         cfg = load_config()
     except (Fail, RecursionError, OSError, ValueError):
         cfg = None
+    last = {(row["id"], row.get("version")): row for row in approvals}
     for m, x in zip(rs, more):
         try:
             entry = desk.describe(m["id"], m, approvals, blocked, cfg)
         except Exception:  # whatever is wrong with this draft, the others still get their rec
             entry = {"state": "unreadable"}
         x["rec"] = rec_line(m, entry, x.get("flags") or [])
+        try:
+            known = None not in blocked and m["id"] not in blocked  # can't tell whether its send was used: no number
+            x["number"] = numbers.current_label(m, numbers.last_of(m["id"], m, last)) if known else None
+        except Exception:
+            x["number"] = None
 
 
 def cmd_ll(a):
@@ -1845,7 +1852,7 @@ def cmd_ll(a):
                              + [{"id": mid, "state": "damaged", "flags": ["damaged"], "mine": False, "line": "",
                                  "text": None, "rec": DAMAGED_REC} for mid in sorted(d.damaged)], indent=1))
             return 0
-    if kind == "lane":
+    if a.read_only or kind == "lane":  # no lock and no cleanup: the fleet UI hub polls this, and a lane only reads
         d = load_ledger()
     else:
         with Locked():
@@ -4054,6 +4061,7 @@ def main(argv=None):
     x = sp.add_parser("ll")
     x.add_argument("--all", action="store_true")
     x.add_argument("--json", action="store_true")
+    x.add_argument("--read-only", action="store_true", help="take no lock and clean up nothing, for a program that polls")
     x = sp.add_parser("show")
     x.add_argument("id")
     output = x.add_mutually_exclusive_group()

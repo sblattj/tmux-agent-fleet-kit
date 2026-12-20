@@ -17,11 +17,21 @@ keeps its function signature. A function named in its module's STUBS tuple raise
   fleet_ui_authbanner.auth(ctx)                              GET  /api/v1/auth
   fleet_ui_auto.auto(ctx)                                    GET  /api/v1/auto
   fleet_ui_auto.set_auto(ctx, body)                          POST /api/v1/auto
+  fleet_ui_panels.burn(ctx)                                  GET  /api/v1/burn
+  fleet_ui_panels.outbox(ctx)                                GET  /api/v1/outbox
+  fleet_ui_panels.draft_text(ctx, mid)                       GET  /api/v1/outbox/<id>/text
+  fleet_ui_panels.decisions_recent(ctx, limit)               GET  /api/v1/decisions/recent
+  fleet_ui_panels.relay_messages(ctx, limit)                 GET  /api/v1/relay/messages
+  fleet_ui_panels.desks(ctx)                                 GET  /api/v1/desks
+  fleet_ui_decide_chat.chat(ctx, after, before, limit)       GET  /api/v1/decide/chat
+
+A routed module that is not in lib/ yet counts as a stub too: 501, and no feature (refs #989).
 
 Each function returns (status, body dict). ApiError(status, code, detail) is the way to refuse. ctx is a Ctx: the
 state dir and helpers, so tests and modules never read the live fleet by accident. Python 3.9+ stdlib only.
 """
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -84,10 +94,21 @@ ROUTES = [
     ("POST", r"/tell", "tell", "fleet_ui_input", "tell", lambda m, q, b: (b.get("lane"), _str(b, "text"))),
     ("GET", r"/calls", "calls", "fleet_ui_calls", "calls", lambda m, q, b: ()),
     ("POST", r"/calls/(Q\d+)/answer", "answer", "fleet_ui_calls", "answer",
-     lambda m, q, b: (m.group(1), b.get("letter"), b.get("text"))),
+     lambda m, q, b: (m.group(1), b.get("letter"), b.get("text"), b.get("version"))),
     ("GET", r"/auth", "auth", "fleet_ui_authbanner", "auth", lambda m, q, b: ()),
     ("GET", r"/auto", "auto", "fleet_ui_auto", "auto", lambda m, q, b: ()),
     ("POST", r"/auto", "auto", "fleet_ui_auto", "set_auto", lambda m, q, b: (b,)),
+    # refs #989: the read routes behind the three-column main screen
+    ("GET", r"/burn", "burn", "fleet_ui_panels", "burn", lambda m, q, b: ()),
+    ("GET", r"/outbox", "outbox", "fleet_ui_panels", "outbox", lambda m, q, b: ()),
+    ("GET", r"/outbox/([A-Za-z0-9._:@-]{1,128})/text", "outbox-text", "fleet_ui_panels", "draft_text", lambda m, q, b: (m.group(1),)),
+    ("GET", r"/decisions/recent", "decisions-recent", "fleet_ui_panels", "decisions_recent",
+     lambda m, q, b: (_int(q.get("limit"), 20, 1, 200),)),
+    ("GET", r"/relay/messages", "relay-messages", "fleet_ui_panels", "relay_messages",
+     lambda m, q, b: (_int(q.get("limit"), 50, 1, 200),)),
+    ("GET", r"/desks", "desks", "fleet_ui_panels", "desks", lambda m, q, b: ()),
+    ("GET", r"/decide/chat", "decide-chat", "fleet_ui_decide_chat", "chat",
+     lambda m, q, b: (q.get("after"), q.get("before"), _int(q.get("limit"), 60, 1, 500))),
 ]
 _COMPILED = [(meth, re.compile("^" + rx + "/?$"), feat, mod, fn, args) for meth, rx, feat, mod, fn, args in ROUTES]
 
@@ -116,6 +137,9 @@ def features():
             continue
         if hasattr(m, fn) and fn not in getattr(m, "STUBS", ()) and feat not in out:
             out.append(feat)
+            # #989: the answer route checks the call's version, so a client may rely on the 409
+            if feat == "answer" and "version" in inspect.signature(getattr(m, fn)).parameters:
+                out.append("answer-version")
     return out
 
 
@@ -147,6 +171,10 @@ def dispatch(method, path, query, body, ctx=None):
             return e.status, {"error": e.code, "detail": e.detail}, None
         except NotImplementedError:
             return 501, {"error": "not_implemented", "detail": "%s.%s is a scaffold stub" % (mod, fn)}, None
+        except ModuleNotFoundError as e:
+            if e.name != mod:  # a module that is there but misses an import of its own is a real failure
+                raise
+            return 501, {"error": "not_implemented", "detail": "%s is not built yet" % mod}, None
         etag = None
         if method == "GET" and isinstance(out, dict) and status == 200:
             out.setdefault("rev", rev_of(out))

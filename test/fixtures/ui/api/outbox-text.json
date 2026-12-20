@@ -1,0 +1,11 @@
+{
+ "rev": "t1",
+ "id": "draft-demo-1",
+ "state": "staged",
+ "text": "the docs page is up, can you read the setup part?\n\nthe old page stays until friday, so nothing breaks if it takes a day",
+ "maskedCount": 0,
+ "number": "4",
+ "way": "send",
+ "cardWhy": null,
+ "withheld": null
+}

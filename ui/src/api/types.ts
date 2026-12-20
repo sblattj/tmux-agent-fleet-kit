@@ -117,6 +117,8 @@ export interface CallOption {
   text: string;
   rec: boolean;
   downside: string | null;
+  /** what happens when it is picked; an older hub does not send it */
+  impact?: string | null;
 }
 
 export interface Call {
@@ -144,6 +146,8 @@ export interface Call {
   policy?: CallPolicy | null;
   /** #985: what the human may do with the call now ("snooze" shows the button); an older hub does not send it */
   allow?: string[];
+  /** #989: send it back with the answer; the hub refuses (409 stale_version) if the call changed. Missing on an older hub. */
+  version?: string | null;
 }
 
 /** #552: a pr-policy.json row matched at open. It only moved the rec; nothing posts until the human picks. */
@@ -277,7 +281,15 @@ export type Key =
   | "End" | "C-c" | "C-d" | "C-l" | "C-u" | "C-r" | "Space"
   | { literal: string };
 
-export type AnswerBody = { letter: string } | { text: string };
+/** #989: `version` is the Call.version the human saw; without it the hub does not check. */
+export type AnswerBody = ({ letter: string } | { text: string }) & { version?: string };
+
+export function withVersion(body: AnswerBody, version: string | null | undefined): AnswerBody {
+  return version ? { ...body, version } : body;
+}
+
+/** The ApiError.error of an answer to a call that changed or was answered since it was drawn. Nothing was typed. */
+export const STALE_VERSION = "stale_version";
 
 /** Every 4xx/5xx body: {"error": "<code>", "detail": "<human sentence>"} */
 export interface ApiErrorBody {
@@ -299,10 +311,203 @@ export class ApiError extends Error {
   }
 }
 
-/** One tab in the bar: CMD, then MTR and LRN while the fleet runs their desks, then one per worker lane. */
+/** One tab in the bar: HOME (the main screen, which hides the bar), CMD, then MTR and LRN while the fleet runs their desks, then one per worker lane. */
 export interface TabSpec {
   id: string;
-  kind: "cmd" | "mtr" | "lrn" | "lane";
+  kind: "home" | "cmd" | "mtr" | "lrn" | "lane";
   label: string;
   lane?: string;
+}
+
+// ---------------------------------------------------------------- the three-column main screen (#989)
+
+/** What every panel route says about its data. `at` is when it was read; a list is null until the first read is done. */
+export interface PanelState {
+  rev: string;
+  at: string | null;
+  ageSec: number | null;
+  /** no data yet, the first read is running */
+  loading: boolean;
+  /** the last refresh failed or is overdue; the data is the older read */
+  stale: boolean;
+  error: string | null;
+}
+
+/** Token counts, never money. */
+export interface BurnWindow {
+  in: number;
+  cacheWrite: number;
+  cacheRead: number;
+  out: number;
+  total: number;
+}
+
+/** GET /api/v1/burn. A null window is unknown, not zero. */
+export interface BurnState extends PanelState {
+  h1: BurnWindow | null;
+  h24: BurnWindow | null;
+  d3: BurnWindow | null;
+  d7: BurnWindow | null;
+}
+
+export interface DraftRow {
+  id: string;
+  /** what to type after "send", "3" or "3b"; null when no card for it is live, and then it can't be sent by number */
+  number: string | null;
+  topic: string | null;
+  line: string;
+  /** "ready: ..." or "hold: ..." */
+  rec: string | null;
+  state: string;
+  chat?: string | null;
+  age?: string | null;
+  flags?: string[];
+}
+
+/** GET /api/v1/outbox */
+export interface OutboxState extends PanelState {
+  drafts: DraftRow[] | null;
+}
+
+export interface DecisionRow {
+  id: string;
+  at: string;
+  date: string;
+  pick: string | null;
+  kind: string;
+  question: string;
+  answer: string;
+  asker: string | null;
+  /** #996: as on a call; both absent from an older hub */
+  summary?: string | null;
+  /** #996: the options as they were when the call was answered */
+  options?: CallOption[];
+}
+
+/** GET /api/v1/outbox/<id>/text (#997): one draft in full. When `withheld` is set, all else but `id` is null. */
+export interface DraftText {
+  id: string;
+  state: string | null;
+  text: string | null;
+  maskedCount: number | null;
+  /** the live card's number, only when that card shows exactly this text */
+  number: string | null;
+  /** "copy": the person sends it by hand, "send N" is refused */
+  way: "send" | "copy" | null;
+  cardWhy: string | null;
+  withheld: { code: string; why: string } | null;
+}
+
+/** GET /api/v1/decisions/recent?limit=N */
+export interface DecisionsState extends PanelState {
+  decisions: DecisionRow[] | null;
+}
+
+export interface RelayRow {
+  id: string | null;
+  at: string;
+  dir: "in" | "out";
+  peer: string;
+  relay?: string | null;
+  from_lane?: string | null;
+  to_lane?: string | null;
+  status?: string | null;
+  line: string;
+}
+
+export interface DeskViewRow {
+  name: string;
+  state: "live" | "parked" | "stopped" | "stuck" | "off" | "unknown";
+  /** null unless `state` is "live" */
+  activity: "working" | "idle" | "waiting" | "starting" | "unknown" | null;
+  /** null when it can't be told; a desk that is off or parked on purpose is healthy */
+  healthy: boolean | null;
+  reason: string | null;
+  task: string;
+  unread: number;
+}
+
+/** GET /api/v1/desks */
+export interface DesksState extends PanelState {
+  desks: DeskViewRow[] | null;
+}
+
+/** GET /api/v1/relay/messages?limit=N */
+export interface RelayState extends PanelState {
+  messages: RelayRow[] | null;
+}
+
+interface CardBase {
+  id: string;
+  at: string;
+}
+
+export interface TextCard extends CardBase {
+  type: "text";
+  role: MessageRole;
+  text: string;
+  truncated?: boolean;
+}
+
+export interface TableCard extends CardBase {
+  type: "table";
+  columns: string[];
+  align: ("left" | "right" | "center" | null)[];
+  rows: string[][];
+  truncated?: boolean;
+}
+
+export interface ChartCard extends CardBase {
+  type: "chart";
+  kind: "bar";
+  title: string | null;
+  unit: string | null;
+  bars: { label: string; value: number }[];
+  truncated?: boolean;
+}
+
+/** A call in the chat: the /calls card, what happened to it, and what each button types. */
+export interface CallCard extends Omit<Call, "options"> {
+  type: "call";
+  /** the call's id, "Q12" (`id` is the card's own) */
+  call: string;
+  status: string;
+  /** still open and answerable */
+  live: boolean;
+  answer: string | null;
+  answeredAt: string | null;
+  options: (CallOption & { pick?: string; typed?: string })[];
+}
+
+export type DecideCard = TextCard | TableCard | ChartCard | CallCard;
+
+/** GET /api/v1/decide/chat?after=CURSOR | ?before=CURSOR, &limit=N */
+export interface DecideChatPage {
+  rev: string;
+  decide: string | null;
+  sessionId: string | null;
+  source: string | null;
+  /** pass as ?after=; null on a ?before= page (keep the one you have) */
+  cursor: string | null;
+  /** pass as ?before= for the page before this one; null when there is none */
+  older: string | null;
+  /** the cursor no longer fits (a new session): replace the list */
+  reset: boolean;
+  working: boolean | null;
+  asOf: string | null;
+  cards: DecideCard[];
+  /** older call cards whose state changed: upsert by id */
+  patches: DecideCard[];
+}
+
+/** What Home.tsx gives each panel on the right. */
+export interface PanelProps<T> {
+  /** null until the first read came back */
+  data: T | null;
+  /** the last read failed; `data` may still hold the one before */
+  error: string | null;
+  /** the hub is older and has no such route: say so in one muted line */
+  unsupported: boolean;
+  /** seconds since the data was read, counted on this side; null when unknown */
+  ageS: number | null;
 }
