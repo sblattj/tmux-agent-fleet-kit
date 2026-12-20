@@ -22,7 +22,7 @@ A lane that adds a draft can tell the engine what the draft rests on:
 
 ```sh
 fleet outbox refresh claims ID --file claims.json      # or --file - for stdin
-fleet outbox refresh claims ID --show
+fleet outbox refresh claims ID --show                  # a lane: its own drafts only (#999)
 ```
 
 `claims.json` is a list:

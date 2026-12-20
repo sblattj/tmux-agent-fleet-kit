@@ -37,6 +37,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import fleet_info_pane_errors as errors  # noqa: E402
 
 COST_EVERY = 900        # seconds between cost doctor runs
 COST_TIMEOUT = 180      # a run older than this is dead: its lock no longer holds
@@ -839,6 +840,11 @@ def _capped(rows, cap, sel_of):
     return rows[:cap], len(rows) - cap
 
 
+def _part(name, width, fn):
+    """One section's lines, or one line with its error (issue #991): the rest of the view still draws."""
+    return errors.drawn(name, fn, lambda said: [Line(cut("%s: ? %s" % (name, said), width), "bad")])
+
+
 def _glance(m, width, st, gl, caps):
     narrow = width < NARROW
     g = m.get("glance") or {}
@@ -870,7 +876,7 @@ def _glance(m, width, st, gl, caps):
         out += [Line(cut(down, width), "bad"), Line("")]
     sel = (st or {}).get("gsel")
     name_w = min(28, max([len(r["name"]) for r in working + pinned] + [8]))
-    rl = recs_lines(m, width, caps.get("recs"))  # issue #947: above WORKING and WAITING ON YOU
+    rl = _part("recs", width, lambda: recs_lines(m, width, caps.get("recs")))  # issue #947: above WORKING and WAITING ON YOU
     if rl:
         out += rl + [Line("")]
     if working:
@@ -900,10 +906,10 @@ def _glance(m, width, st, gl, caps):
             out.append(Line("  +%d more waiting (c: the calls)" % more, "dim"))
         out += [Line(cut("  " + t, width), "dim") for t in notes]
         out.append(Line(""))
-    files = _relay(m, width, narrow, caps.get("files"))
+    files = _part("relay files", width, lambda: _relay(m, width, narrow, caps.get("files")))
     if files:
         out += files + [Line("")]
-    wk = week_lines(m, width, narrow, gl)
+    wk = _part("week", width, lambda: week_lines(m, width, narrow, gl))
     if wk:
         out += wk + [Line("")]
     done = g.get("done") or []

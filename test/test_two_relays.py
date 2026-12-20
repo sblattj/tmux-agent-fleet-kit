@@ -29,6 +29,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_calendar_forward as cal  # noqa: E402
 import test_relay_agent as base  # noqa: E402
 from bounded_case import BoundedCase  # noqa: E402
 from loopback_httpd import ThreadingServer  # noqa: E402
@@ -276,6 +277,50 @@ class TestIsolation(TwoRelays):
         self.assertNotIn("type", first["self"])
         self.assertEqual(digest(second), was)
         self.before = digest(self.first)  # the human changed it just now
+        self.apart()
+
+    def test_calendar_only_switch_holds_for_one_peer_on_the_second_relay(self):
+        """#993, end to end: real agents and relay servers on loopback, the real sender with a made-up calendar."""
+        src = os.path.join(self.root, "src")
+        os.makedirs(src)
+        with open(os.path.join(src, "whosaid"), "w") as f:
+            f.write(cal.WHOSAID)
+        os.chmod(os.path.join(src, "whosaid"), 0o755)
+        with open(os.path.join(src, "calendar.json"), "w") as f:
+            json.dump(cal.doc(*cal.ALL), f)
+        for f in (self.twin_b, self.bravo):
+            conf = os.path.join(self.root, "conf-" + f.name)
+            os.makedirs(conf)
+            with open(os.path.join(conf, "inbox.toml"), "w") as fh:
+                fh.write('[sources.teams-calendar]\ncmd = ["%s", "inbox", "calendar", "whosaid"]\n'
+                         '[calendar_forward]\nenabled = true\nprimary = "annex"\n' % base.FLEET)
+            f.env.update(FLEET_CONFIG_DIR=conf, FLEET_INBOX_CONFIG=os.path.join(conf, "inbox.toml"), HOME=conf,
+                         FLEET_NOW=str(cal.NOW), FLEET_WHOSAID_BIN=os.path.join(src, "whosaid"), FLEET_COST_MODE="off")
+        self.hub.fleet("relay", "type", "personal", "--relay", LABEL)
+        r = self.hub.fleet("relay", "peer", "twin:" + LABEL, "--type", "company", "--auto-forward", "calendar")
+        self.assertIn("auto_forward=calendar", r.stdout)
+        with open(os.path.join(self.home_b, "relay.json")) as f:
+            peers = json.load(f)["peers"]
+        self.assertEqual([p.get("auto_forward_only") for p in (peers["twin"], peers["bravo"])], ["calendar", None])
+        for f in (self.twin_b, self.bravo):
+            r = f.fleet("inbox", "calendar", "forward")
+            self.assertIn("6 record(s) (5 upsert, 1 cancel)", r.stdout)
+
+        def texts():
+            return [(m.get("from"), m.get("text")) for m in self.hub.inbox("INBOX")]
+        self.assertTrue(wait_for(lambda: len(texts()) >= 2), (texts(), self.hub.mesh_log()))
+        self.assertTrue(wait_for(lambda: "REFUSED by primary annex: personal fleet annex takes no automatic forwarding"
+                                 in self.bravo.fleet("inbox", "calendar", "forward", "status").stdout))
+        plain = self.say(self.twin_b, "INBOX", "INBOX@annex")
+        self.assertTrue(wait_for(lambda: any(a.get("text", "").startswith("RELAY-ACK") and "refused" in a["text"]
+                                             for a in self.twin_b.acks("INBOX"))), self.twin_b.acks("INBOX"))
+        got = texts()
+        self.assertEqual({frm for frm, _ in got}, {"INBOX@twin:" + LABEL}, got)
+        self.assertEqual(sorted(t.split()[2] for _, t in got), ["CAL-EVENT", "RELAY-FILE"], got)
+        self.assertFalse([t for _, t in got if plain in t])
+        drop = os.path.join(self.home_b, "relay", "files")
+        self.assertEqual([n.split(os.sep)[0] for n, _ in tree(drop) if n.endswith("cal-events.jsonl")], ["twin"])
+        self.assertNotIn("REFUSED", self.twin_b.fleet("inbox", "calendar", "forward", "status").stdout)
         self.apart()
 
     def test_files_land_only_with_the_named_twin_and_in_that_relays_folder(self):

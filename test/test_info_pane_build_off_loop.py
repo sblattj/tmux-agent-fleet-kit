@@ -133,8 +133,10 @@ class BuildOffLoop(unittest.TestCase):
         open(self.marker + ".release", "w").close()
         # the busy build's own result still lands, with the state the keys made
         self.assertIsNotNone(self.until(lambda f: "build=2 focus=True keys=j" in f, 20), self.last_frame())
-        # build 3 raises: the read-failed line, then build 4 draws data again
-        self.assertIsNotNone(self.until(lambda f: "read failed (ValueError)" in f, 20), self.last_frame())
+        # build 3 raises: build 2 stays with the stale line (#991), then build 4 draws data again
+        self.assertIsNotNone(self.until(lambda f: "ValueError" in f, 20), self.last_frame())
+        self.assertIn("build=2 ", self.last_frame())
+        self.assertIn("stale since ", self.last_frame())
         self.assertIsNotNone(self.until(lambda f: "build=4 " in f, 20), self.last_frame())
         os.write(self.master, b"qy")
         end = time.monotonic() + 10

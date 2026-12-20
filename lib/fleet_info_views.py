@@ -38,6 +38,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import fleet_info_pane_errors as errors  # noqa: E402
 import fleet_info_pieces as pieces  # noqa: E402
 
 VIEW_KEYS = ("1", "2", "3", "4", "5")
@@ -409,7 +410,8 @@ def screen(m, width, rows, st, views, header=None, on=None, g=None, color=False)
     st["top"][v.name] = top
     shown = body[top:top + list_rows]
     shown += [""] * (list_rows - len(shown))
-    detail = list(v.detail_lines(m, sel, width))[:detail_rows]
+    detail = errors.drawn("the detail", lambda: list(v.detail_lines(m, sel, width)),
+                          lambda said: ["  detail: ? " + said])[:detail_rows]
     detail += [""] * (detail_rows - len(detail))
     pos = " %d-%d/%d " % (top + 1, top + min(list_rows, len(body)), len(body)) if len(body) > list_rows else ""
     name = ("-- %s " % str(sel).split(":", 1)[-1]) if sel else ""  # the burn pane's rule: the selected row's name
@@ -428,8 +430,8 @@ def paint_line(v, ln, width, g, color, selected, st):
     """One list or detail line, cut then painted: burn pane lines with its painter, calls lines with the calls
     renderer's, others plain; the selected row reversed (the burn pane's cursor colors when in color)."""
     text = _fit(str(ln), width, g)
-    if hasattr(v, "paint"):
-        return v.paint(ln, text, width, g, color, selected, st)
+    if hasattr(v, "paint"):  # issue #991: a line whose color fails is the same line, plain
+        return errors.drawn("a line's color", lambda: v.paint(ln, text, width, g, color, selected, st), lambda _: text)
     if selected and not color:  # plain text: the cursor is the "> " mark, never an escape
         return "> " + text[2:] if text.startswith("  ") else text
     if selected:
@@ -1443,12 +1445,9 @@ def usage_subs(now, m, roster=None):
 
 
 def relay_files(now):
-    """Q1272: the relay's file transfers (lib/fleet_relay_progress.py); [] when they can't be read."""
-    try:
-        import fleet_relay_progress as rp
-        return rp.transfers(now)
-    except Exception:
-        return []
+    """Q1272: the relay's file transfers (lib/fleet_relay_progress.py)."""
+    import fleet_relay_progress as rp
+    return rp.transfers(now)
 
 
 def relay_lines(m, width, narrow=False):
@@ -1503,30 +1502,34 @@ def desk_down_line(m):
 
 def info(m, now):
     """Add the info pane's own data to the burn pane's model, in place: the switches, open outbox drafts, the open
-    calls, the fleet-wide status line pieces, the desks' inbox and park facts. A piece switched off is not read."""
-    on = pieces.enabled()
+    calls, the fleet-wide status line pieces, the desks' inbox and park facts. A piece switched off is not read. One
+    that fails is named in m["errors"], and the rest still reads (issue #991)."""
+    on, parts = pieces.enabled(), errors.Parts(m.setdefault("errors", []))
     m["on"] = on
-    m["laneOrder"] = pieces.lane_order()
-    m["outbox"] = outbox_rows(now) if {"outboxrows", "outboxdetail"} & set(on) else []
+    m["laneOrder"] = parts.run("lane order", pieces.lane_order)
+    m["outbox"] = parts.run("outbox", lambda: outbox_rows(now)) if {"outboxrows", "outboxdetail"} & set(on) else []
     m["callsView"], m["callsError"] = calls_model() if {"callrows", "calldetail", "header2"} & set(on) else (
         None, "switched off")
     # issue #686: one weekly reader. ach is read once; its 7d row and the kit's own reading merge here, so the WEEK
     # row, header line 1, the quota line and the subscription rows all draw the same reading.
     ach_rows = m["achQuota"] if isinstance(m.get("achQuota"), list) else (
-        (pieces.ach_quota() or []) if {"quota", "usageweek", "header1", "usagesubs"} & set(on) else [])
+        parts.run("ach quota", lambda: pieces.ach_quota() or [], []) if {
+            "quota", "usageweek", "header1", "usagesubs"} & set(on) else [])
     if isinstance((m.get("fleet") or {}).get("weekly"), dict):
         import fleet_usage_subs as subs
-        m["fleet"]["weekly"] = subs.merge_weekly(now, m["fleet"]["weekly"], ach_rows)
+        m["fleet"]["weekly"] = parts.run("weekly limits", lambda: subs.merge_weekly(
+            now, m["fleet"]["weekly"], ach_rows), m["fleet"]["weekly"])
     weekly = (m.get("fleet") or {}).get("weekly")
-    m["usage"] = usage_model(now, weekly, on, ach_rows)
+    m["usage"] = parts.run("usage", lambda: usage_model(now, weekly, on, ach_rows), [("usage", "? (not read)")])
     m["subs"] = usage_subs(now, m) if "usagesubs" in on else None
-    m["deskFacts"] = desk_facts(m.get("desks")) if "deskdetail" in on else {}
-    m["relayFiles"] = relay_files(now) if "relayfiles" in on else []
-    m["desksDown"] = desks_down(now) if "deskdown" in on else []
+    m["deskFacts"] = parts.run("desk facts", lambda: desk_facts(m.get("desks")), {}) if (
+        "deskdetail" in on) else {}
+    m["relayFiles"] = parts.run("relay files", lambda: relay_files(now), []) if "relayfiles" in on else []
+    m["desksDown"] = parts.run("desks down", lambda: desks_down(now), None) if "deskdown" in on else []
     if "oneglance" in on:  # issue #856: the simple mode's own data (needs-you, done today, yes links, cost, sign-in)
         import fleet_info_glance as gl
         try:
             gl.collect(m, now)
         except Exception as e:
-            m["glance"] = {"error": type(e).__name__}
+            m["glance"] = {"error": parts.note("simple view", e)}
     return m

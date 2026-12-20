@@ -717,6 +717,7 @@ def cmd_claims(a):
     if m["state"] not in ob.OPEN:
         raise ob.Fail("%s is %s; only an unsent draft gets claims" % (a.id, m["state"]))
     if a.show:
+        ob.own_text_only("claims", m["id"], m.get("from"))
         with Lock(wait=30):
             rec = load_state()["drafts"].get(m["id"])
         print(json.dumps({"id": m["id"], "claims": rec["claims"] if rec else []}, indent=1))

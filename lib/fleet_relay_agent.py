@@ -1300,7 +1300,8 @@ def cmd_join(argv):
                 prev = doc["peers"].get(fleet, {})
                 if not isinstance(prev, dict):
                     prev = {}
-                for kept in ("files", "type", "auto_forward"):  # set by `fleet relay peer`; a join rerun keeps them (#362, #577)
+                # set by `fleet relay peer`; a join rerun keeps them (#362, #577, #993)
+                for kept in ("files", "type", "auto_forward", "auto_forward_only"):
                     if kept in prev:
                         peer[kept] = prev[kept]
                 if "allow" not in peer and "allow" in prev:  # FLEET=PUB with no lane list keeps the list (#519)
@@ -1372,10 +1373,11 @@ def cmd_join(argv):
 
 
 def cmd_peer(argv):
-    """fleet relay peer FLEET [--files on|off] [--type personal|company] [--auto-forward on|off]: show a peer's
-    settings, turn its file transfers on or off (#362), record whether it is a personal or company fleet, or, on a
-    personal fleet, take or refuse its automatic forwarding (#577). Records account exclusions and changes only
-    peers.<fleet>.files, .type and .auto_forward in relay.json. Reads no secret and calls no relay."""
+    """fleet relay peer FLEET [--files on|off] [--type personal|company] [--auto-forward on|off|calendar]: show a
+    peer's settings, turn its file transfers on or off (#362), record whether it is a personal or company fleet, or, on
+    a personal fleet, take or refuse its automatic forwarding (#577) or take its calendar alone (#993). Records account
+    exclusions and changes only peers.<fleet>.files, .type, .auto_forward and .auto_forward_only in relay.json. Reads no
+    secret and calls no relay."""
     from fleet_accounts import record_exclusions_for_inspection
     core = _core()
     ap = argparse.ArgumentParser(prog="fleet relay peer")
@@ -1384,9 +1386,11 @@ def cmd_peer(argv):
     ap.add_argument("--renamed-to", metavar="NEW", help="re-key this peer as NEW by hand, when its rename notice can't "
                     "reach this fleet (#722); keeps allow, files and account_claims")
     ap.add_argument("--type", choices=core.FLEET_TYPES, help="record it as a personal or company fleet (unset: company)")
-    ap.add_argument("--auto-forward", choices=("on", "off"), dest="auto_forward",
+    ap.add_argument("--auto-forward", choices=("on", "off", core.CALENDAR_ONLY), dest="auto_forward",
                     help="on a personal fleet: take (on) or refuse (off, the default) automatic forwarding from this "
-                    "company peer: live call transcripts, routed mail and chat, the calendar forward (#577)")
+                    "company peer: live call transcripts, routed mail and chat, the calendar forward (#577). calendar: "
+                    "take the calendar forward alone, checked record by record, with INBOX on the allow list or not; "
+                    "all the rest is refused as with off (#993)")
     edit = ap.add_mutually_exclusive_group()
     edit.add_argument("--allow", metavar="LANE[,LANE]", help="add local lanes this peer may reach to its allow list "
                       "(names already there are kept once); a peer on the default list is refused: give it a list "
@@ -1442,14 +1446,24 @@ def cmd_peer(argv):
             if a.type is not None:
                 peer["type"] = a.type
             if a.auto_forward is not None:
-                peer["auto_forward"] = a.auto_forward == "on"
+                peer.pop("auto_forward", None)
+                peer.pop("auto_forward_only", None)
+                if a.auto_forward == core.CALENDAR_ONLY:  # its own key: see fleet_relay._auto_forward_setting
+                    peer["auto_forward_only"] = core.CALENDAR_ONLY
+                else:
+                    peer["auto_forward"] = a.auto_forward == "on"
             _replace_config(cfg_path, doc)
         cfg = core.load_config()  # a running agent rereads relay.json on its next pump (#589); no restart
     record_exclusions_for_inspection(cfg)
     p = cfg["peers"][a.fleet]
     print("peer %s: files=%s allow=%s type=%s auto_forward=%s" % (
         a.fleet, "on" if p["files"] else "off", ",".join(p["allow"]) or "none", core.type_label(p["type"]),
-        "on" if p["auto_forward"] else "off"))
+        core.auto_forward_label(p)))
+    for line in core.auto_forward_unknown({"peers": {a.fleet: p}}):
+        print("NOTE %s" % line)
+    if p["auto_forward_only"] and not core.calendar_only(cfg, a.fleet):
+        print("NOTE auto_forward=calendar limits nothing here: it is for a personal fleet's company peer, and this is "
+              "%s and %s; see fleet relay type" % (core.type_label(cfg["self"].get("type")), core.type_label(p["type"])))
     refusal = core.auto_forward_refusal(cfg, a.fleet)
     if refusal:
         print("NOTE %s" % refusal)
@@ -2104,7 +2118,7 @@ USAGE = ("usage: fleet relay COMMAND [--relay LABEL] ...   (LABEL: a further rel
          "[--no-tools] [--start] [--trust-ca-file PEM] | init --name N --endpoint URL [--trust-ca-file PEM] | start [--wait S] [--bound 12h] | restart [--dry-run] [--wait S] | ls | status | stop | tick | "
          "messages [--json] [--limit N] [--since DUR] | "
          "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] [--trust-ca-file PEM] | "
-         "revoke NAME --admin-token-file F [--trust-ca-file PEM] | peer FLEET [--files on|off] [--renamed-to NEW] [--type personal|company] [--auto-forward on|off] [--allow LANE,LANE | --disallow LANE,LANE | --allow-default] | "
+         "revoke NAME --admin-token-file F [--trust-ca-file PEM] | peer FLEET [--files on|off] [--renamed-to NEW] [--type personal|company] [--auto-forward on|off|calendar] [--allow LANE,LANE | --disallow LANE,LANE | --allow-default] | "
          "type [personal|company] | rename OLD NEW [--apply] [--grace S] | send PEER[:LABEL]|NAME@PEER[:LABEL] TEXT|- [--from NAME] |\n"
          "  send-file [LANE@]FLEET[:LABEL] PATH... [--from LANE] [--wait S] | pub | check | account-owner < ACCOUNT\n")
 

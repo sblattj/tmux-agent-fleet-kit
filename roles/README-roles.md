@@ -34,7 +34,8 @@ a person, and their `tafk` twins (issues #163 and #503). DECIDE may `preview`, `
 OUTBOX may only `send`. Every other role is denied all five. This is the second layer: `lib/fleet_outbox.py` checks the
 live calling desk for each of them. Other `fleet outbox` verbs (`add`, `ll`, `show`, `status`) stay open, since lanes
 hand drafts over with `fleet outbox add` (issue #163). `ll --json` from a lane prints a redacted view: no other lane's
-text and no send or approval fields (issue #777). Codex profiles run the same guard as a hook (issue #672, below);
+text and no send or approval fields (issue #777). `show`, `merge`, `copy` and plain `ll` follow the same rule (issue #999). `text ID` prints one draft in full to the human only and refuses every
+role (issue #997). Codex profiles run the same guard as a hook (issue #672, below);
 codex also gets `codex-outbox-deny.rules` (issue #175): `install/codex.sh` writes it to `$CODEX_HOME/rules/fleet-outbox.rules`
 with `host_executable()` lines for the kit's `bin/fleet` and `bin/tafk`, and codex execpolicy forbids `send`.
 Codex loads rules per `CODEX_HOME`, not per profile, and a forbidden match beats any allow, so the rule fences every codex

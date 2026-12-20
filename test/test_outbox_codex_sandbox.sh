@@ -196,6 +196,18 @@ eq "m1 is sent" sent "$(jq -r .m1.state "$FLEET_STATE/outbox/ledger.json")"
 out=$(in_pane OUTBOX outbox "$(mcp '{"args":["send","m1"]}')")
 t "a second kit step send is refused" has "$out" "exit 1"
 eq "the stub chat still has it once" 1 "$(chat send)"
+# issue #999: a lane reads only its own drafts, and OUTBOX keeps reading every lane's through its tool
+printf 'first words\n\nlast words\n' > "$T/r1.txt"; printf 'other words\n' > "$T/r2.txt"
+"$FLEET" outbox add r1 --app teams --chat chat-r --thread t-r --text-file "$T/r1.txt" --from LANE1 >/dev/null 2>&1
+out=$(in_pane OUTBOX outbox "$(mcp '{"args":["show","r1","--json"]}')")
+t "OUTBOX's tool shows another lane's draft" has "$out" "first words"
+"$FLEET" outbox add r2 --app teams --chat chat-r --thread t-r --text-file "$T/r2.txt" --from LANE2 --join r1 >/dev/null 2>&1
+out=$(in_pane OUTBOX outbox "$(mcp '{"args":["merge","r1"]}')")
+t "OUTBOX's tool reads the texts to merge" has "$out" "last words"
+out=$(in_pane W1 worker "'$FLEET' outbox show r1 --json")
+t "a worker's pane gets the short row" has "$out" '"mine": false'
+t "and none of the text" bash -c '! printf "%s" "$1" | grep -q "words"' _ "$out"
+
 out=$(as human python3 "$HERE/outbox_mcp_call.py" outbox '{"args":["send","m1"]}' 2>&1)
 t "the outbox tool from no lane is refused" has "$out" "OUTBOX's only"
 

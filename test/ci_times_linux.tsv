@@ -80,6 +80,7 @@ test_burn_cache_waste.py	2.5
 test_burn_dollars.py	5.0
 test_burn_extra.py	1.5
 test_burn_pane.py	8.5
+test_burn_tail.py	0.5
 test_calendar_ingest.py	12.5
 test_calendar_write.py	19.5
 test_calendar_forward.py	5.0
@@ -92,6 +93,7 @@ test_call_probes_restart.py	255.0
 test_call_snooze_topic.py	9.0
 test_call_source.py	2.6
 test_decide_chat_cards.py	3.0
+test_desk_view.py	50.0
 test_fresh_handoff_account_change.sh	20.0
 test_lane_name_rule.py	1.0
 test_call_summary.py	7.0
@@ -299,8 +301,10 @@ test_outbox_desks.sh	17.5
 test_outbox_detect_sent_via_arrived.py	12.0
 test_outbox_dispatch.py	11.5
 test_outbox_failed_send_keeps_approval.py	11.4
+test_outbox_full_text.py	28.0
 test_outbox_hand_sent_after_approval.py	10.0
 test_outbox_jira_issue_and_proof.py	60.0
+test_outbox_lane_reads_own_text.py	50.0
 test_outbox_ll_lane_view.py	4.0
 test_outbox_ll_rec.py	3.0
 test_outbox_local_draft_sends_via_whosaid.sh	5.0
@@ -331,6 +335,7 @@ test_pane_owner.py	0.2
 test_pane_ownership.sh	79.6
 test_pane_ownership_desks.sh	96.6
 test_pane_retry.sh	16.9
+test_pane_turn.py	0.5
 test_paneless_desk_live.py	60.0
 test_park_process_tree.sh	110.6
 test_parked_desk_cron_wake.py	0.8
@@ -626,6 +631,6 @@ test_compact_loop.py	34.0
 test_park_unmet_goal.py	15.7
 test_repeat_loop.py	17.9
 test_start.sh	1.2
-test_pane_turn.py	0.1
 test_ui_decide_chat.py	1.7
 test_ui_panels.py	7.9
+test_info_pane_bad_read.py	70.0

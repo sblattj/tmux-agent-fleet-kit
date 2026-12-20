@@ -62,6 +62,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import fleet_burn as burn  # noqa: E402
+import fleet_info_pane_errors as errors  # noqa: E402
 import fleet_lane_view as lane_view  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 from fleet_probe import to_epoch  # noqa: E402
@@ -307,6 +308,19 @@ def lane_row(r, entry, root, extra, tabled=None, store=None):
     }
 
 
+def bad_row(r, said):
+    """The row of a lane whose own data could not be read (issue #991): its name and the error, every number unknown."""
+    dead = r.get("state") in DEAD
+    none = {"out": None, "low": None, "high": None}
+    return {"name": r["name"], "cli": r.get("cli") or "claude", "state": STATE.get(r.get("state"), "?"),
+            "burnState": r.get("state"), "h1Out": None, "h24Out": None, "h24CacheRead": None, "soFarOut": None,
+            "lastAt": None, "rest": None if dead else none, "closing": False, "basis": None,
+            "basisLabel": r.get("state") if dead else "row failed", "phases": None, "doing": "? " + said, "wait": False,
+            "tabled": None, "readable": True, "credits": None, "backend": None, "task": "",
+            "kinds": dict.fromkeys(("h1", "h24", "soFar", "rest", "low", "high")), "basisSentence": None, "band": None,
+            "calls": [], "outByHour": None, "error": said}
+
+
 def wait_age(x):
     age = _number(x.get("wait_age_s")) if isinstance(x, dict) else None
     return age if age is None or age >= 0 else None
@@ -383,25 +397,27 @@ def parked_wait_age(root, name, extra, calls, now=None):
     return max(0, round(now - min(ats))) if ats else None
 
 
-def pinned_rows(root, roster, extra, live, tabled=None, dead=None, store=None):
+def pinned_rows(root, roster, extra, live, tabled=None, dead=None, store=None, note=None):
     """(pinned, waits). pinned: every LIVE lane whose goal waits on someone (a valid goal-wait marker, as lane-view
     reads it), then every parked or stopped lane whose wait is PIN_PARKED_AFTER old, marked parked, so a hold nobody
     answered (#713) is not left calm: the pane draws those first under the parked count, with their age, never above
     an active lane (#886). waits: a parked or stopped lane's younger wait, and every tabled lane that is not live
     (Q731); they show below those. A tabled lane never pins: it shows as tabled with its until time. dead: name ->
     burn state of the lanes in fleet burn's report that are not live (a parked lane with no use in 24h is not in it:
-    park). store: the build's CallStore, which says which of a row's calls wait on the human (#887)."""
+    park). store: the build's CallStore, which says which of a row's calls wait on the human (#887). note(part, error,
+    kind) -> the error's words: a lane that fails is then a row with its error (#991); None: it raises."""
     store = store or CallStore(root)
     out, waits, tabled, dead = [], [], tabled or {}, dead or {}
     try:
         names = sorted(f[:-5] for f in os.listdir(root / "goal-wait") if f.endswith(".json"))
     except OSError:
         names = []
-    for name in sorted(set(names) | set(tabled)):
+
+    def add(name):
         entry = roster.get(name)
         if not isinstance(entry, dict) or entry.get("status") in ("done", "archived") or entry.get(
                 "role") in burn.DESK_ROLES:
-            continue
+            return
         state = "live" if name in live else STATE.get(dead.get(name), "park")
         try:
             task, action, wait, _, _ = lane_view.goal_details(name, entry, root)
@@ -414,9 +430,9 @@ def pinned_rows(root, roster, extra, live, tabled=None, dead=None, store=None):
             if state != "live":  # a live tabled lane shows as tabl in the ranking (lane_row)
                 waits.append(dict(known, name=name, state=state, reason=tabled[name], tabled=True, parked=True,
                                   ageSecs=None, calls=[]))
-            continue
+            return
         if not wait:
-            continue
+            return
         # lane-view writes the reason as "ID question, ID question" for the marker's calls
         calls = [c for c in calls if c.get("id") and re.search(r"(?:^|, )%s(?: |,|$)" % re.escape(str(c["id"])), wait)]
         aged = wait_age(extra.get(name)) if state == "live" else parked_wait_age(root, name, extra, calls)
@@ -429,6 +445,16 @@ def pinned_rows(root, roster, extra, live, tabled=None, dead=None, store=None):
             out.append(dict(row, state=state, **known))
         else:
             waits.append(dict(row, state=state, tabled=False, **known))
+    for name in sorted(set(names) | set(tabled)):
+        try:
+            add(name)
+        except Exception as e:
+            if note is None:
+                raise
+            said = "? " + note("waiting lane " + name, e, "a waiting lane")
+            row = {"name": name, "parked": name not in live, "reason": said, "ageSecs": None, "calls": []}
+            (out if name in live else waits).append(dict(row, doing=said, phases=None, tabled=False, state=(
+                "live" if name in live else STATE.get(dead.get(name), "park"))))
     # live lanes first (#886), then the human's calls (DECIDE, AUTH), ROUTE's, the rest; the longest wait first
     rank = {"DECIDE": 0, "DECIDE?": 0, "AUTH": 0, "ROUTE": 1}
     out.sort(key=lambda p: (p["parked"], min([rank.get(c["on"], 2) for c in p["calls"]] or [3]),
@@ -487,17 +513,47 @@ def ach_rows():
 def build(now):
     """The pane's data: everything the text is drawn from, also what --json prints."""
     import fleet_usage_subs as subs
-    root = Path(mesh.state_dir())
-    d = burn.report(now, hours=FLEET_HOURS)
-    extra, extra_why = load_extra(now, str(root), d)
+    root, parts = Path(mesh.state_dir()), errors.Parts()  # issue #991: a bad row or section fails alone
     roster = {n: e for n, e in mesh.load_roster().items() if isinstance(e, dict)}
+    d = burn.report(now, hours=FLEET_HOURS, on_error=lambda n, e: parts.note(
+        ("desk " if (roster.get(n) or {}).get("role") in burn.DESK_ROLES else "lane ") + n, e, "a row's usage"))
+    extra, extra_why = load_extra(now, str(root), d)
     store = CallStore(root)
-    tabled = tabled_items(root, store)
-    row = lambda r: lane_row(r, roster.get(r["name"], {}), root, extra, tabled.get(r["name"]), store)  # noqa: E731
+    tabled = parts.run("tabled items", lambda: tabled_items(root, store), {})
+
+    def row(r):
+        if r.get("error"):
+            return bad_row(r, r["error"])
+        try:
+            return lane_row(r, roster.get(r["name"], {}), root, extra, tabled.get(r["name"]), store)
+        except Exception as e:
+            return bad_row(r, parts.note("lane " + r["name"], e, "a lane's row"))
+
+    def desk(r):
+        try:
+            if not r.get("error"):
+                return desk_row(r, store)
+            said = r["error"]
+        except Exception as e:
+            said = parts.note("desk " + r["name"], e, "a desk's row")
+        return {"name": r["name"], "state": STATE.get(r.get("state"), "?"), "h1Out": None, "h24Out": None,
+                "doing": "? " + said, "retired": False, "kinds": {}, "outByHour": None, "error": said}
+
+    def week(n):
+        try:
+            return weekly(d["account"].get(n), n, fx)
+        except Exception as e:
+            return dict(weekly(None, n, {}), why=parts.note("weekly limit " + n, e))
     rows = [row(r) for r in d["lanes"] if r["state"] not in DEAD]
     parked = [r for r in d["lanes"] if r["state"] in DEAD]
-    pinned, waits = pinned_rows(root, roster, extra, {x["name"] for x in rows}, tabled,
-                                {r["name"]: r["state"] for r in parked}, store)
+    pins = parts.run("waiting lanes", lambda: pinned_rows(
+        root, roster, extra, {x["name"] for x in rows}, tabled, {r["name"]: r["state"] for r in parked}, store,
+        parts.note))
+    pinned, waits = pins or ([], [])
+    call_store = store.state()
+    if pins is None and not call_store["why"]:  # an empty list would read as "nobody waits on you"
+        call_store["why"] = "the waiting lanes failed"
+    bad, lost = any(x.get("error") for x in rows), any(r.get("error") for r in parked)
     waiting = {w["name"] for w in waits} | {x["name"] for x in pinned if x["parked"]}  # #713: pinned ones too
     rows.sort(key=lambda x: (x["h1Out"] is None, -(x["h1Out"] or 0), x["name"]))
     fx = extra.get("_fleet") if isinstance(extra.get("_fleet"), dict) else {}
@@ -510,11 +566,16 @@ def build(now):
     rests = [x["rest"]["out"] if x["rest"]["out"] is not None else 0 for x in rows
              if x["rest"]["out"] is not None or x["closing"]]
     fits = fx.get("fits_before_reset")
+    if bad:
+        fits, so_far_low = None, True
     if ((d.get("account") or {}).get("claude") or {}).get("kind") == "proxied":
         fits = None  # issue #658: a leftover plan reading says nothing about a proxied backend
     t = d["totals"]
-    ach = ach_rows()
+    ach = parts.run("ach quota", ach_rows, [])
+    weeks = {n: week(n) for n in ("claude", "codex")}
+    weeks = parts.run("weekly limits", lambda: subs.merge_weekly(now, weeks, ach), weeks)
     return {
+        "errors": parts.errors,
         "at": d["at"], "scale": SCALE, "cells": BAR,
         "extra": {"available": not extra_why, "why": extra_why},
         "pinned": pinned,
@@ -526,18 +587,19 @@ def build(now):
                    "shown": len(waiting),
                    "hidden": len({r["name"] for r in parked} - waiting),
                    "stopped": sum(1 for r in parked if r["state"] == "stopped"),
-                   "h24Out": sum(_out(r["h24"]) or 0 for r in parked),
-                   "h24CacheRead": sum((r["h24"] or {}).get("cacheRead", 0) for r in parked),
+                   # a parked lane that failed makes the sums unknown, never a smaller number (#991)
+                   "h24Out": None if lost else sum(_out(r["h24"]) or 0 for r in parked),
+                   "h24CacheRead": None if lost else sum((r["h24"] or {}).get("cacheRead", 0) for r in parked),
                    "lanes": [row(r) for r in parked], "waits": waits},
-        "desks": [desk_row(r, store) for r in d["desks"]],
-        "callStore": store.state(),
+        "desks": [desk(r) for r in d["desks"]],
+        "callStore": call_store,
         "fleet": {
             "h1": t["h1"], "h24": t["h24"],
             "soFarOut": fleet_so_far, "soFarLowerBound": so_far_low if fleet_so_far is not None else False,
             "restOut": sum(rests) if rests else None,
             "restLowerBound": len(rests) < len(rows),
             # issue #686: the one weekly reading: the later of the kit's own and ach's 7d row, for every consumer
-            "weekly": subs.merge_weekly(now, {n: weekly(d["account"].get(n), n, fx) for n in ("claude", "codex")}, ach),
+            "weekly": weeks,
             "fitsBeforeReset": fits if isinstance(fits, bool) else None,
             "outByHour": series(t.get("outByHour"), FLEET_HOURS),
         },
@@ -801,7 +863,7 @@ def render(m, width, g, rows=None, color=False):
 def _render(m, width, g, rows=None):
     if width < TINY:
         return [fit("FLEET BURN", width, g)]
-    labels = [label(r) for r in m["lanes"] if r["readable"]]
+    labels = [errors.drawn("a lane's label", lambda: label(r) if r["readable"] else "", lambda _: "") for r in m["lanes"]]
     name_w, bar_w, show_h1 = layout(width, max([LABEL] + [min(12, width_of(t)) for t in labels]))
     rule, dbl = g["rule"] * width, g["double"] * width
     stamp = time.strftime("%H:%M", time.localtime(to_epoch(m["at"])))
@@ -835,8 +897,8 @@ def _render(m, width, g, rows=None):
     lanes = [tag("head", fit("%s %-4s%s %s %s" % (pad("lane", name_w, g), "st", h1("1h"), pad("used+rest", bar_w, g),
                                                   "sofar+rest"), width, g)),
              tag("rule", rule)]
-    blocks = []
-    for r in m["lanes"]:
+
+    def block(r):
         b = bar(r, g, bar_w)
         if not r["readable"]:
             c = r.get("credits")
@@ -851,7 +913,10 @@ def _render(m, width, g, rows=None):
                    "projected": not r["closing"] and "?" not in lab}, item="lane:" + r["name"])
         basis = " [%s]" % fit(basis_text(r), max(8, width // 2 - 3), g)
         two = pad("  " + (r["doing"] or ""), width - width_of(basis), g) + basis
-        blocks.append([one, tag("detail", fit(two, width, g), item="lane:" + r["name"])])
+        return [one, tag("detail", fit(two, width, g), item="lane:" + r["name"])]
+    blocks = [errors.drawn("a lane's row", lambda: block(r), lambda said: [
+        tag("detail", fit("%s ? %s" % (name_cell(r["name"], name_w, g), said), width, g), item="lane:" + r["name"])])
+        for r in m["lanes"]]
     p = m["parked"]
     count = [tag("park", fit(ln, width, g)) for ln in parked_count_lines(p, width, g)] if p["count"] else []
     park = [wait_line("park-old", w) for w in old]  # issue #886: below every active lane, the oldest waits first
@@ -1508,28 +1573,24 @@ def watch_loop(secs, width_arg, pane=None):
         signal.signal(signal.SIGWINCH, winch)
     out.write("\x1b[?25l\x1b[H\x1b[J")
     out.flush()
-    model, failed, due = None, None, 0.0
+    keep, due = errors.Keeper("fleet burn-pane", secs), 0.0
     color = use_color(out)
     try:
         while True:
             if time.monotonic() >= due:  # new data on the --watch cadence only; a resize redraws what it has
-                if pane is not None and model is not None and pane.tick() and pane.attempt():
+                if pane is not None and keep.tried and pane.tick() and pane.attempt():
                     break  # issue #813: a new kit that imports cleanly; nothing half done without keys
+                keep.started()
                 try:
-                    model, failed = build(now_epoch()), None
+                    box = {"got": build(now_epoch())}
                 except Exception as e:  # one bad read must not end the pane
-                    model, failed = None, e
+                    box = {"err": e}
+                keep.landed(box)
                 due = time.monotonic() + secs
             columns, rows = pane_size()
             width = frame_width(width_arg, columns)
-            try:
-                if model is None:
-                    raise failed or RuntimeError("no data")
-                lines = render(model, width, g, rows=max(5, rows - 1) - (1 if pane and pane.note else 0),
-                               color=color)
-            except Exception as e:
-                lines = [fit("fleet burn-pane: read failed (%s), retrying in %gs" % (type(e).__name__, secs),
-                             width, g)]
+            lines = keep.screen(lambda m, n: render(m, width, g, rows=n, color=color),
+                                max(5, rows - 1) - (1 if pane and pane.note else 0), lambda t: fit(t, width, g))
             if pane is not None and pane.note:
                 lines = lines + [fit(pane.note, width, g)]
             out.write("\x1b[H" + "".join(ln + "\x1b[K\n" for ln in lines) + "\x1b[J")
@@ -1577,7 +1638,7 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None, pane=None):
             pass
     if hasattr(signal, "SIGWINCH"):
         signal.signal(signal.SIGWINCH, winch)
-    st, model, failed, due, poll_at, pending, dirty = ui.new_state(), None, None, 0.0, 0.0, b"", True
+    st, due, poll_at, pending, dirty = ui.new_state(), 0.0, 0.0, b"", True
     if pane is not None and pane.carried:  # issue #813: the view and selection of the pane that exec'd this one
         import fleet_info_pane_reexec as reexec
         reexec.apply_carry(st, pane.carried)
@@ -1588,7 +1649,8 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None, pane=None):
     built_r, built_w = os.pipe()
     os.set_blocking(built_r, False)
     os.set_blocking(built_w, False)
-    job = None
+    job, slow_at = None, math.inf  # slow_at: when a read that does not end is said on the screen
+    keep = errors.Keeper("fleet info-pane", secs, take)
 
     def read_off_loop(at, box):
         try:
@@ -1600,14 +1662,6 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None, pane=None):
         except OSError:
             pass
 
-    def landed(box):
-        """(model, failed) from a finished read."""
-        try:
-            if "err" in box:
-                raise box["err"]
-            return (take(box["got"]) if take else box["got"]), None
-        except Exception as e:
-            return None, e
     color = use_color(out)
     in_tmux = own_tmux() is not None
     if in_tmux and hasattr(ui, "start"):
@@ -1628,17 +1682,19 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None, pane=None):
         out.flush()
         while True:
             now = time.monotonic()
-            if pane is not None and now >= due and job is None and model is not None and pane.tick():
+            if pane is not None and now >= due and job is None and keep.tried and pane.tick():
                 import fleet_info_pane_reexec as reexec  # issue #813: a new kit, read the same on two ticks
                 if reexec.busy(st, pending, job, ui) is None and pane.attempt(st):
                     return 0  # the finally below puts the terminal back; watch() then execs
                 dirty = dirty or bool(pane.note)
             if now >= due and job is None:
-                job, due = {}, math.inf
-                if model is None and failed is None:  # the first read: the pane just opened, nobody types yet
+                job, due, slow_at = {}, math.inf, now + keep.slow_after + 0.1
+                keep.started()
+                if not keep.tried:  # the first read: the pane just opened, nobody types yet
                     read_off_loop(now_epoch(), job)
                     drain_pipe(built_r)
-                    (model, failed), job, due, dirty = landed(job), None, time.monotonic() + secs, True
+                    keep.landed(job)
+                    job, due, dirty = None, time.monotonic() + secs, True
                 else:
                     threading.Thread(target=read_off_loop, args=(now_epoch(), job), daemon=True).start()
             if in_tmux and now >= poll_at:  # ask tmux each second
@@ -1654,25 +1710,21 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None, pane=None):
                 st["polled"] = polled
                 dirty = dirty or focus != st["focus"]
                 st["focus"] = focus
+            if job is not None and now >= slow_at:
+                slow_at, dirty = now + secs, True
             if dirty:  # new data, a resize, a key or a focus change: a focus poll alone draws nothing
                 columns, rows = pane_size()
                 width = frame_width(width_arg, columns)
-                try:
-                    if model is None:
-                        raise failed or RuntimeError("no data")
-                    lines = ui.screen(model, width, max(5, rows - 1) - (1 if pane and pane.note else 0), g, st,
-                                      color=color)
-                except Exception as e:
-                    lines = [fit("fleet info-pane: read failed (%s), retrying in %gs" % (type(e).__name__, secs),
-                                 width, g)]
-                    if hasattr(ui, "bar"):  # issue #717: the FOCUSED row stays even while a read fails
-                        lines = ui.bar(width, st, color) + lines
+                lines = keep.screen(  # issue #717: the FOCUSED row stays even while a read fails
+                    lambda m, n: ui.screen(m, width, n, g, st, color=color),
+                    max(5, rows - 1) - (1 if pane and pane.note else 0), lambda t: fit(t, width, g),
+                    lambda: ui.bar(width, st, color) if hasattr(ui, "bar") else [])
                 if pane is not None and pane.note:  # issue #813: the one line a failed restart leaves
                     lines = lines + [fit(pane.note, width, g)]
                 out.write("\x1b[H" + "".join(ln + "\x1b[K\n" for ln in lines) + "\x1b[J")
                 out.flush()
                 dirty = False
-            wait = due - time.monotonic()
+            wait = min(due, slow_at if job is not None else math.inf) - time.monotonic()
             if in_tmux:
                 wait = min(wait, poll_at - time.monotonic())
             every = ui.idle_every(st) if in_tmux and hasattr(ui, "idle_every") else None
@@ -1688,7 +1740,8 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None, pane=None):
             if built_r in ready:
                 drain_pipe(built_r)
                 if job is not None and ("got" in job or "err" in job):
-                    (model, failed), job, due, dirty = landed(job), None, time.monotonic() + secs, True
+                    keep.landed(job)
+                    job, due, dirty = None, time.monotonic() + secs, True
             if wake_r in ready:  # a drag sends a burst: wait until it settles (bounded), then draw once
                 drain_pipe(wake_r)
                 settle = time.monotonic() + 1.0
@@ -1715,7 +1768,7 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None, pane=None):
                     pending = b""  # a cut sequence: drop it
                 tokens = [t for t in tokens if t != "mouse"]  # issue #763: a wheel or click is no key, not even an
                 for t in tokens:  # unknown one (that answers a quit? y/n or a pick prompt)
-                    if ui.apply(t, st, model) == "exit":
+                    if ui.apply(t, st, keep.model) == "exit":
                         return 0
                 dirty = dirty or bool(tokens)
     finally:
@@ -1781,7 +1834,9 @@ def main(argv):
         m["pieces"] = info_pieces(m, now_epoch())
         print(json.dumps(m, indent=1))
         return 0
-    print("\n".join(render(m, frame_width(a.width, pane_size()[0]), glyphs(), color=use_color())))
+    width, g = frame_width(a.width, pane_size()[0]), glyphs()
+    said = errors.parts_text(m["errors"])
+    print("\n".join(render(m, width, g, color=use_color()) + ([fit(said, width, g)] if said else [])))
     return 0
 
 

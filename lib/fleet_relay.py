@@ -359,6 +359,59 @@ def inbound_tag(cfg, fleet):
 
 
 CAL_EVENT_NOTICE = "CAL-EVENT "  # the calendar forward's relay message (#651, fleet_calendar_forward.py)
+CALENDAR_ONLY = "calendar"  # peers.FLEET.auto_forward_only: the one value it knows (#993)
+CALENDAR_LANE = "INBOX"
+_CALENDAR_NOTICE = re.compile(r"CAL-EVENT ([0-9a-f]{32}) cal-events\.jsonl from ([a-z0-9][a-z0-9-]{0,31}): "
+                              r"([0-9]{1,4}) records \(([0-9]{1,4}) upsert, ([0-9]{1,4}) cancel\)")
+
+
+def _auto_forward_setting(p):
+    """(auto_forward, auto_forward_only, unknown) of a raw peer entry (#577, #993). An `auto_forward` key wins over
+    `auto_forward_only`. A value this kit does not know reads as off, and `unknown` names its key: never an error,
+    since a running agent that can't load relay.json keeps its last good copy, which may say on. `calendar` has a key of
+    its own for the same reason: a kit before #993 refuses to load `"auto_forward": "calendar"` but ignores this key."""
+    if "auto_forward" in p:
+        known = isinstance(p["auto_forward"], bool)
+        return known and p["auto_forward"], None, None if known else "auto_forward"
+    only = p.get("auto_forward_only")
+    if only == CALENDAR_ONLY:
+        return False, CALENDAR_ONLY, None
+    return False, None, "auto_forward_only" if "auto_forward_only" in p else None
+
+
+def auto_forward_label(peer):
+    """on, off or calendar, as `fleet relay peer --auto-forward` takes it."""
+    return "on" if peer["auto_forward"] else peer["auto_forward_only"] or "off"
+
+
+def auto_forward_unknown(cfg):
+    """One line per peer whose auto-forward setting this kit does not know and so reads as off."""
+    return ["relay.json peers.%s.%s has a value this kit does not know: it reads as off; set it with: fleet relay peer "
+            "%s --auto-forward on|off|calendar" % (fleet, p["auto_forward_unknown"], fleet)
+            for fleet, p in cfg["peers"].items() if p.get("auto_forward_unknown")]
+
+
+def _auto_forward_gated(cfg, fleet):
+    """Whether the gate is for this pair at all: a personal fleet and its company or unset peer (#577)."""
+    peer = cfg["peers"].get(fleet) or {}
+    return cfg["self"].get("type") == "personal" and fleet_type(peer.get("type")) == "company"
+
+
+def calendar_only(cfg, fleet):
+    """Whether this fleet takes peer `fleet`'s calendar forward and no other automatic forwarding (#993)."""
+    peer = cfg["peers"].get(fleet) or {}
+    return (_auto_forward_gated(cfg, fleet) and peer.get("auto_forward") is not True
+            and peer.get("auto_forward_only") == CALENDAR_ONLY)
+
+
+def _calendar_notice(cfg, fleet, lane, text):
+    """The transfer id when `text` is the calendar forward's notice to INBOX, in its exact form and naming the fleet
+    the envelope is from, and this fleet takes `fleet`'s calendar alone (#993). Else None."""
+    m = _CALENDAR_NOTICE.fullmatch(text) if lane == CALENDAR_LANE and calendar_only(cfg, fleet) else None
+    if not m or m.group(2) != fleet:
+        return None
+    n, ups, cancels = (int(g) for g in m.groups()[2:])
+    return m.group(1) if 1 <= n <= _files().CAL_EVENTS_MAX_LINES and n == ups + cancels else None
 
 
 def auto_forward_refusal(cfg, fleet):
@@ -366,13 +419,17 @@ def auto_forward_refusal(cfg, fleet):
     what a box sends with no lane writing it: live call transcripts and mail or chat from account routing (#495) and
     the calendar forward (#651). A personal fleet takes none of it from a company or unset peer unless its own
     relay.json turns it on for that peer (peers.FLEET.auto_forward, default off). Every other pairing passes, and so
-    does every ordinary message (tagged, see inbound_tag)."""
-    peer = cfg["peers"].get(fleet) or {}
-    if (cfg["self"].get("type") == "personal" and fleet_type(peer.get("type")) == "company"
-            and peer.get("auto_forward") is not True):
-        return ("personal fleet %s takes no automatic forwarding from company fleet %s; its human can turn it on with: "
-                "fleet relay peer %s --auto-forward on" % (cfg["self"]["name"], fleet, fleet))
-    return None
+    does every ordinary message (tagged, see inbound_tag). With the calendar alone turned on (calendar_only) this
+    still refuses; the calendar forward's file and notice are let past it where they are checked. Every sender looks
+    for `takes no automatic forwarding` (fleet_calendar_forward.AUTO_FORWARD_REFUSED)."""
+    if not _auto_forward_gated(cfg, fleet) or cfg["peers"].get(fleet, {}).get("auto_forward") is True:
+        return None
+    if calendar_only(cfg, fleet):
+        return ("personal fleet %s takes no automatic forwarding from company fleet %s but its calendar; its human can "
+                "turn the rest on with: fleet relay peer %s --auto-forward on" % (cfg["self"]["name"], fleet, fleet))
+    return ("personal fleet %s takes no automatic forwarding from company fleet %s; its human can turn it on with: "
+            "fleet relay peer %s --auto-forward on, or only its calendar with: --auto-forward calendar" % (
+                cfg["self"]["name"], fleet, fleet))
 
 
 def _check_type(value, where):
@@ -435,12 +492,11 @@ def _load_config(path):
         account_claims = p.get("account_claims")
         if "account_claims" in p and not isinstance(account_claims, bool):
             raise RelayError("relay.json peers.%s.account_claims must be true or false" % fleet)
-        auto_forward = p.get("auto_forward", False)
-        if not isinstance(auto_forward, bool):
-            raise RelayError("relay.json peers.%s.auto_forward must be true or false" % fleet)
+        auto_forward, auto_forward_only, unknown = _auto_forward_setting(p)
         peers[fleet] = {"account_claims": account_claims, "pub": _b64_32(p.get("pub"), "relay.json peers.%s.pub" % fleet), "allow": allow,
                         "files": files, "type": _check_type(p.get("type"), "peers.%s" % fleet),
-                        "auto_forward": auto_forward}
+                        "auto_forward": auto_forward, "auto_forward_only": auto_forward_only,
+                        "auto_forward_unknown": unknown}
     trust = relay.get("trust_ca_file")
     if trust is not None and (not isinstance(trust, str) or not trust):
         raise RelayError("relay.json relay.trust_ca_file must be a CA certificate file path")
@@ -1042,16 +1098,19 @@ def _process(cfg, fleet, msg_id, inner, refusal=None):
     with open(seen_path, "a"):
         pass
     try:
+        calendar = _calendar_notice(cfg, fleet, lane, text)  # past the allow list and the gate, nothing else is (#993)
         if refusal is not None:
             status, detail = "refused", refusal
-        elif not allowed(cfg, fleet, lane):
+        elif calendar and _files().refused_transfer(fleet, calendar):
+            status, detail = "refused", _files().refused_transfer(fleet, calendar)
+        elif not calendar and not allowed(cfg, fleet, lane):
             status = "refused"
             detail = "%s is not on fleet %s's allowlist for fleet %s" % (lane, cfg["self"]["name"], fleet)
         elif lane.upper() == _files().LIVE_INTAKE:
             status, detail = "refused", "LIVE-INTAKE accepts transcript files only"
         elif lane.upper() == _files().INBOX_INTAKE:
             status, detail = "refused", "INBOX-INTAKE takes mail and chat from account routing only"
-        elif text.startswith(CAL_EVENT_NOTICE) and auto_forward_refusal(cfg, fleet):
+        elif not calendar and text.startswith(CAL_EVENT_NOTICE) and auto_forward_refusal(cfg, fleet):
             status, detail = "refused", auto_forward_refusal(cfg, fleet)
         else:
             to = mesh.orch_name() if lane == DOOR else lane
@@ -2094,6 +2153,8 @@ def main(argv):
         record_exclusions_for_inspection(cfg)
         relay_key(cfg)
         print("relay.json OK: fleet %s, peers %s" % (cfg["self"]["name"], ", ".join(cfg["peers"]) or "none"))
+        for line in auto_forward_unknown(cfg):
+            print("NOTE %s" % line)
         print("types: %s" % ", ".join(["%s=%s" % (cfg["self"]["name"], type_label(cfg["self"]["type"]))]
                                       + ["%s=%s" % (f, type_label(p["type"])) for f, p in cfg["peers"].items()]))
         return 0

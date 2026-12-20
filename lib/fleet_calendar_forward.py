@@ -34,9 +34,10 @@ no covered window, cancels nothing; an event that is over is forgotten, not canc
 State: $FLEET_STATE/calendar/forward-state.json (0600; per uid a content hash, the source, start and end, plus the
 transfers in flight). It sits in calendar/, which the relay never sends. A transfer that failed, or whose spool is gone
 before a delivered ack, sends its records again on the next run. One refused because the primary is a personal fleet
-that takes no automatic forwarding from this one (#577: `fleet relay peer <this fleet> --auto-forward on` there turns it
-on) holds the forward instead: runs before `held.until` send nothing and print why; the wait starts at 10 minutes and
-doubles per refusal up to an hour, and a delivered transfer clears it.
+that takes no automatic forwarding from this one (#577: `fleet relay peer <this fleet> --auto-forward calendar` there
+turns on this forward alone, `on` every kind) holds the forward instead: runs before `held.until` send nothing and
+print why; the wait starts at 10 minutes and doubles per refusal up to an hour, and a delivered transfer clears it. `status` prints `REFUSED by primary P: <its
+reason>` from the moment a refusal is back until a transfer is delivered (#993).
 
 Wire: one relay file `cal-events.jsonl` to INBOX@<primary>, then one relay message to the same lane:
 `CAL-EVENT <xfer> cal-events.jsonl from <fleet>: N records (U upsert, C cancel)`. The sender lane is INBOX, so the
@@ -356,7 +357,8 @@ def load_state():
     return {"v": 1, "events": d.get("events") if isinstance(d.get("events"), dict) else {},
             "pending": d.get("pending") if isinstance(d.get("pending"), dict) else {},
             "fullAt": d.get("fullAt"), "last": d.get("last"),
-            **({"held": d["held"]} if isinstance(d.get("held"), dict) else {})}
+            **({"held": d["held"]} if isinstance(d.get("held"), dict) else {}),
+            **({"refused": d["refused"]} if isinstance(d.get("refused"), str) else {})}
 
 
 def save_state(st):
@@ -380,6 +382,11 @@ HOLD_FIRST_S, HOLD_MAX_S = 600, 3600
 AUTO_FORWARD_REFUSED = "takes no automatic forwarding"  # fleet_relay.auto_forward_refusal's words (#577)
 
 
+def plain(detail):
+    """The peer's words, safe to print on one line."""
+    return "".join(c if c.isprintable() else " " for c in str(detail or "")[:300])
+
+
 def settle_pending(st, at=None):
     """Forget the hashes of records whose transfer failed or vanished before a delivered ack: they go again. A
     transfer the primary refused as automatic forwarding it has not turned on (#577) sets st["held"] (a wait that
@@ -397,11 +404,13 @@ def settle_pending(st, at=None):
             continue
         if state == "delivered":
             st.pop("held", None)
-        elif state == "failed" and AUTO_FORWARD_REFUSED in str(meta.get("detail") or ""):
+            st.pop("refused", None)
+        elif state == "failed" and meta.get("refused"):
+            st["refused"] = plain(meta.get("detail"))
+        if state == "failed" and AUTO_FORWARD_REFUSED in str(meta.get("detail") or ""):
             tries = (st.get("held") or {}).get("tries", 0) + 1
-            reason = "".join(c if c.isprintable() else " " for c in str(meta["detail"])[:300])  # the peer's text
             st["held"] = {"until": C.iso(at + min(HOLD_MAX_S, HOLD_FIRST_S * 2 ** (tries - 1))), "tries": tries,
-                          "reason": reason}
+                          "reason": plain(meta["detail"])}
         if state != "delivered":
             for u in uids if isinstance(uids, list) else []:
                 ev = st["events"].get(u)
@@ -625,6 +634,17 @@ def status():
     print("calendar forward: %s%s; %d event(s) known, %d transfer(s) in flight%s" % (
         "on" if cfg["enabled"] else "off", ", primary %s" % cfg["primary"] if cfg["primary"] else "", len(st["events"]),
         len(st["pending"]), "; last run %s sent %s" % (last.get("at"), last.get("sent")) if last else ""))
+    st = json.loads(json.dumps(st))  # what the next run will find, worked out on a copy: status writes nothing
+    held = st.get("held")
+    try:
+        import fleet_relay as R
+        with R.on_relay(R.split_ref(cfg["primary"])[1] if cfg["primary"] else None):
+            settle_pending(st)
+    except Exception:  # noqa: BLE001 - no relay to ask: show what the last run stored
+        pass
+    if st.get("refused"):
+        print("calendar forward: REFUSED by primary %s: %s" % (cfg["primary"], st["refused"]))
+    st["held"] = held
     if st.get("held"):
         print("calendar forward: held until %s: %s" % (st["held"].get("until"), st["held"].get("reason")))
     return 0
