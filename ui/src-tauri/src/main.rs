@@ -605,25 +605,23 @@ fn load_page(app: &AppHandle) -> Result<Url, (&'static str, String)> {
 fn on_second_start(app: &AppHandle, args: &[String]) {
     let answer = page().second_start(args);
     if answer.front {
-        bring_back(app, true);
+        bring_back(app);
     }
     again(app, answer.hub);
 }
 
-/// macOS: the app was opened from the Dock, the Finder or with `open` while it runs. No second copy starts, and tao
-/// turns off what macOS does by itself about a minimized window.
+/// macOS: the app was opened from the Dock, the Finder or with `open` while it runs. No second copy starts,
+/// and macOS brings the window back itself; the hub is left to do.
 #[cfg(target_os = "macos")]
 fn on_reopen(app: &AppHandle) {
     let hub = page().reopened(matches!(plan(), Start::Address(_)));
-    bring_back(app, false); // macOS gives the app the focus itself, and leaves it out for `open -g`
     again(app, hub);
 }
 
-fn bring_back(app: &AppHandle, focus: bool) {
+fn bring_back(app: &AppHandle) {
     // No window yet: this copy is about to show it. In this order: on Windows a minimized window takes no focus.
     let Some(w) = app.get_webview_window("main") else { return };
-    let done = w.unminimize().and_then(|()| w.show()).and_then(|()| if focus { w.set_focus() } else { Ok(()) });
-    if let Err(e) = done {
+    if let Err(e) = w.unminimize().and_then(|()| w.show()).and_then(|()| w.set_focus()) {
         eprintln!("fleet ui: could not bring the window to the front: {}", e);
     }
 }

@@ -178,6 +178,11 @@ fn opening_the_bundle_again(kit: &kit::Kit) {
     brought_back(pid);
     assert_eq!(screen::only_pid(), pid, "the same process");
 
+    // a hub that was restarted: its page opens here too
+    kit.hub("three", true);
+    open(&[]);
+    wait_for("the restarted hub's page opens from the Dock", || kit.opened("three") == 1);
+
     // `open -g`: the window may come back, the focus stays where it is
     minimize(pid);
     screen::finder_in_front();

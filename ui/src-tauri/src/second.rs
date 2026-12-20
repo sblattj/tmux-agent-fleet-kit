@@ -65,8 +65,8 @@ impl Page {
         Answer { front: true, hub }
     }
 
-    /// macOS starts no second copy for a click in the Dock or a plain `open`: it tells the running one. The window
-    /// comes back either way; this says what to do about the hub. A copy with its own hub address has no other hub.
+    /// macOS starts no second copy for a click in the Dock or a plain `open`: it tells the running one and
+    /// brings its window back. This says what to do about the hub. A copy with its own hub address has no other hub.
     pub fn reopened(&mut self, has_address: bool) -> Hub {
         if has_address && matches!(self, Page::Open(_)) {
             return Hub::Leave;
