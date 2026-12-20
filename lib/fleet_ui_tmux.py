@@ -6,7 +6,7 @@
   fleet ui tmux panel NAME [--interval SECS] [--once]                        one panel's refresh loop (what each pane runs)
 
 Layout A: the left column holds the calls waiting with their recs (fleet decisions lr) over the lanes by state
-(fleet lane-view); the large centre is the DECIDE chat (fleet decisions chat --follow), read only; the right column
+(fleet lane-view), with the standing desks (fleet desk-view) on top; the large centre is the DECIDE chat (fleet decisions chat --follow), read only; the right column
 holds token totals for 1h, 24h, 3d and 7d (fleet burn), outbox drafts with a rec each (fleet outbox ll), recent
 decisions (fleet decisions recent) and relay messages in and out (fleet relay messages). Each pane's border shows the
 real fleet command behind it.
@@ -49,7 +49,7 @@ PANELS = {
 }
 TITLES = {
     "calls": "fleet decisions lr | waiting on you",
-    "lanes": "fleet lane-view | lanes by state",
+    "lanes": "fleet lane-view | desk-view over lanes by state",
     "chat": "fleet decisions chat --follow | %s" % READ_ONLY_NOTE,
     "burn": "fleet burn | tokens 1h 24h 3d 7d",
     "outbox": "fleet outbox ll | drafts by topic",
@@ -106,6 +106,29 @@ def render_lanes(rows, width):
         task = r.get("task") or ""
         out.append(clip("%s %-22s %-8s %s" % (glyph.get(st, "?"), clip(r.get("name") or "", 22), st, task), width))
     return out or ["no lanes"]
+
+
+def render_desks(rows, width):
+    """Issue #995: the desks in desk-view's own order (one that should be up and is not comes first), "!" and its
+    reason on an unhealthy one."""
+    out = []
+    for r in rows or []:
+        bad, state = r.get("healthy") is False, r.get("state") or "?"
+        if state == "live" and r.get("activity") not in (None, "unknown"):
+            state = r["activity"]
+        text = r.get("reason") if bad or r.get("state") != "live" else r.get("task")
+        out.append(clip("%s %-8s %-8s %s" % ("!" if bad else " ", r.get("name") or "", state, text or ""), width))
+    return out or ["no desks"]
+
+
+def desk_lines(width):
+    """The DESKS block over the lanes; a desk-view that fails says so and never hides the lanes."""
+    text, err = run_fleet(["desk-view", "--json"])
+    try:
+        rows = textwrap.wrap(err, width) if err else render_desks(json.loads(text), width)
+    except ValueError:
+        rows = ["ERROR: not JSON from fleet desk-view"]
+    return [clip(x, width) for x in ["DESKS"] + rows + ["LANES"]]
 
 
 def render_outbox(rows, width):
@@ -179,6 +202,10 @@ def run_fleet(args):
 
 
 def panel_lines(name, width, height):
+    return (desk_lines(width) if name == "lanes" else []) + fleet_lines(name, width, height)
+
+
+def fleet_lines(name, width, height):
     label, args, is_json, _ = PANELS[name]
     if name == "calls":
         args = args + ["--width", str(width)]

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased (v1.0.39)
+
+### Added
+
+- `fleet desk-view [--full|--json] [--width N]` shows every standing desk the box has set up, healthy or not: live, parked, stopped, stuck, off or unknown (fixes #995). A desk that should be up and is not comes first, with the reason. It uses the rules of `fleet desks status`, so the two agree.
+- A desk that is down now shows where a person looks (refs #995): one red `DESK DOWN` line in the info pane, in both modes (piece `deskdown`), and a DESKS block over the lanes in `fleet ui tmux`. Before this, the info pane showed nothing when ROUTE's pane was gone.
+
+### Changed
+
+- `fleet lane-view` lists lanes only (refs #995). It used to list live desks, and a stuck ROUTE or OUTBOX even with no pane; none shows now, in text, `--full` or `--json`. The JSON field `attention`, set only for those two, is gone. Scripts that looked for a desk there should read `fleet desk-view --json`.
+
 ## Unreleased
 
 ### Added

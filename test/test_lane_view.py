@@ -60,9 +60,9 @@ class LaneViewTest(unittest.TestCase):
             capture_output=True, text=True, timeout=timeout,
         )
 
-    def test_live_wait_attention_and_full_view(self):
+    def test_live_wait_and_full_view(self):
         worker = self.pane("worker")
-        route = self.pane("ROUTE")
+        route = self.pane("reader")
         standby = self.pane("standby")
         goal = self.root / "worker.json"
         (self.root / "launch" / "standby.txt").write_text("\nCheck release notes\nkeep these details out of the task")
@@ -79,8 +79,8 @@ class LaneViewTest(unittest.TestCase):
                   for i in range(600)}
         roster.update({
             "worker": {"status": "live", "pane": worker, "goalFile": str(goal), "cli": "codex"},
-            "ROUTE": {"status": "live", "pane": route},
-            "OUTBOX": {"status": "live", "pane": standby},
+            "reader": {"status": "live", "pane": route},
+            "agent": {"status": "live", "pane": standby},
             "standby": {"status": "parked", "pane": standby, "mode": "prompt"},
             "stale": {"status": "live", "pane": worker, "goalFile": str(unreachable)},
         })
@@ -89,9 +89,9 @@ class LaneViewTest(unittest.TestCase):
 
         raw = self.view("--json").stdout
         rows = {r["name"]: r for r in json.loads(raw)}
-        self.assertEqual(set(rows), {"worker", "ROUTE", "OUTBOX", "standby"})
-        self.assertEqual(rows["ROUTE"]["state"], "unknown")
-        self.assertTrue(rows["ROUTE"]["live"])
+        self.assertEqual(set(rows), {"worker", "reader", "standby"})
+        self.assertEqual(rows["reader"]["state"], "unknown")
+        self.assertTrue(rows["reader"]["live"])
         self.assertEqual(rows["worker"]["nextAction"], "Read PR")
         self.assertEqual(rows["standby"]["task"], "Check release notes")
         self.assertTrue(rows["standby"]["live"])
@@ -100,11 +100,8 @@ class LaneViewTest(unittest.TestCase):
         self.assertEqual(rows["worker"]["done"], 1)
         self.assertEqual(rows["worker"]["openCalls"], 1)
         self.assertIsNone(rows["worker"]["model"])
-        self.assertTrue(rows["OUTBOX"]["attention"])
-        self.assertFalse(rows["OUTBOX"]["live"])
-        self.assertIn("belongs to another lane", rows["OUTBOX"]["reason"])
         compact = self.view("--width", "40").stdout.splitlines()
-        self.assertEqual(len(compact), 4)
+        self.assertEqual(len(compact), 3)
         self.assertTrue(all(len(line) + line.count("界") <= 40 for line in compact))
         wide = self.view("--width", "80").stdout
         self.assertRegex(wide, r"worker waiting +Review .*Read PR.*R1 Publish go")
@@ -127,16 +124,31 @@ class LaneViewTest(unittest.TestCase):
         roster["worker"]["mode"] = "goal"
         self.tmux("kill-pane", "-t", route)
         self.tmux("kill-pane", "-t", standby)
-        roster["OUTBOX"]["status"] = "parked"
+        roster["agent"]["status"] = "parked"
         self.write("roster.json", roster)
         control = {r["name"]: r for r in json.loads(self.view("--json").stdout)}
         self.assertEqual(control["worker"]["state"], "unknown")
         self.assertEqual(control["worker"]["task"], title.replace("\n", " "))
         self.assertEqual(control["worker"]["openCalls"], 0)
-        self.assertTrue(control["ROUTE"]["attention"])
-        self.assertEqual(control["ROUTE"]["reason"], "pane exited or missing")
-        self.assertNotIn("OUTBOX", control)
+        self.assertNotIn("reader", control)
+        self.assertNotIn("agent", control)
         self.assertNotIn("standby", control)
+
+    def test_a_desk_never_shows_healthy_or_not(self):  # issue #995: desks are in fleet desk-view
+        panes = {name: self.pane(name) for name in ("ROUTE", "AUTH", "INBOX", "worker")}
+        self.tmux("kill-pane", "-t", panes["ROUTE"])
+        rows = {name: {"status": "live", "pane": pane} for name, pane in panes.items()}
+        rows["INBOX"]["stalled"] = {"why": "looping"}
+        rows["DECIDE"] = {"status": "parked", "pane": panes["ROUTE"]}
+        rows["OUTBOX"] = {"status": "live", "transport": "acp"}  # its host is gone
+        rows["WATCH"] = {"pane": []}  # unreadable record
+        self.write("roster.json", rows)
+        for args in (["--json"], ["--full"], ["--width", "100"]):
+            out = self.view(*args).stdout
+            with self.subTest(args=args):
+                self.assertIn("worker", out)
+                for desk in ("ROUTE", "AUTH", "INBOX", "DECIDE", "OUTBOX", "WATCH"):
+                    self.assertNotIn(desk, out)
 
     def test_a_lane_marked_stalled_is_stuck_with_the_reason(self):  # issue #975
         row = {"status": "live", "pane": self.pane("looping")}
@@ -150,16 +162,16 @@ class LaneViewTest(unittest.TestCase):
     def test_acp_status_can_report_a_live_agent_failure(self):
         (self.root / "acp").mkdir()
         self.write("roster.json", {
-            "OUTBOX": {"status": "live", "transport": "acp"},
+            "agent": {"status": "live", "transport": "acp"},
             "expired": {"status": "live", "transport": "acp"},
-            "ROUTE": {"status": "archived", "transport": "acp"},
+            "reader": {"status": "archived", "transport": "acp"},
         })
         with tempfile.TemporaryDirectory(dir="/tmp") as sockdir, socket.socket(socket.AF_UNIX) as server:
             address = Path(sockdir) / "status.sock"
             server.bind(str(address))
             server.listen()
             server.settimeout(5)
-            (self.root / "acp" / "OUTBOX.sock").symlink_to(address)
+            (self.root / "acp" / "agent.sock").symlink_to(address)
 
             def reply():
                 with server.accept()[0] as client, client.makefile("rb") as stream:
@@ -171,18 +183,15 @@ class LaneViewTest(unittest.TestCase):
             responder.start()
             rows = json.loads(self.view("--json").stdout)
             responder.join(timeout=5)
-        self.assertEqual([r["name"] for r in rows], ["OUTBOX"])
+        self.assertEqual([r["name"] for r in rows], ["agent"])
         self.assertTrue(rows[0]["live"])
-        self.assertTrue(rows[0]["attention"])
         self.assertEqual(rows[0]["state"], "stuck")
         self.assertEqual(rows[0]["reason"], "ACP agent failed")
-        control = json.loads(self.view("--json").stdout)
-        self.assertFalse(control[0]["live"])
-        self.assertEqual(control[0]["reason"], "ACP host unavailable")
+        self.assertEqual(json.loads(self.view("--json").stdout), [], "the host is gone")
 
     def test_acp_busy_idle_starting_and_slow_host(self):
         (self.root / "acp").mkdir()
-        self.write("roster.json", {"OUTBOX": {"transport": "acp"}})
+        self.write("roster.json", {"agent": {"transport": "acp"}})
         cases = (
             ({"ok": True, "turn": "busy"}, "working", True),
             ({"ok": True, "turn": "idle"}, "idle", True),
@@ -192,7 +201,7 @@ class LaneViewTest(unittest.TestCase):
         for reply, state, live in cases:
             with self.subTest(state=state), tempfile.TemporaryDirectory(dir="/tmp") as sockdir:
                 address = Path(sockdir) / "status.sock"
-                link = self.root / "acp" / "OUTBOX.sock"
+                link = self.root / "acp" / "agent.sock"
                 link.unlink(missing_ok=True)
                 link.symlink_to(address)
                 with socket.socket(socket.AF_UNIX) as server:
@@ -218,7 +227,6 @@ class LaneViewTest(unittest.TestCase):
                         responder.join(timeout=5)
                 self.assertEqual(row["state"], state)
                 self.assertIs(row["live"], live)
-                self.assertFalse(row["attention"])
 
     def test_pane_working_requires_visible_activity(self):
         working = self.pane("working", "esc to interrupt")
@@ -248,7 +256,7 @@ class LaneViewTest(unittest.TestCase):
         self.assertNotEqual(json.loads(self.view("--json").stdout)[0]["state"], "waiting")
 
     def test_a_live_pane_is_live_without_a_utf8_locale(self):
-        self.write("roster.json", {"ROUTE": {"status": "live", "pane": self.pane("ROUTE")}})
+        self.write("roster.json", {"reader": {"status": "live", "pane": self.pane("reader")}})
         for key in ("LANG", "LC_CTYPE"):
             self.env.pop(key, None)
         for self.env["LC_ALL"] in ("C", "xx_XX.missing"):
@@ -263,17 +271,16 @@ class LaneViewTest(unittest.TestCase):
             "broken": {"pane": []},
             "deep": {"pane": "%2", "goalFile": str(self.root / "deep.json")},
             "fifo": {"pane": "%3", "goalFile": str(self.root / "fifo")},
-            "ROUTE": {"pane": "%4"},
+            "reader": {"pane": "%4"},
         })
         os.mkfifo(self.root / "fifo")
         (self.root / "deep.json").write_text('{"goal":' + '[' * 3000 + '0' + ']' * 3000 + '}')
         rows = {r["name"]: r for r in json.loads(self.view("--json").stdout)}
-        self.assertEqual(set(rows), {"broken", "deep", "fifo", "ROUTE"})
+        self.assertEqual(set(rows), {"broken", "deep", "fifo", "reader"})
         for name in ("broken", "deep", "fifo"):
             self.assertEqual(rows[name]["reason"], "record unreadable")
-        self.assertEqual(rows["ROUTE"]["state"], "unknown")
-        self.assertIsNone(rows["ROUTE"]["live"])
-        self.assertFalse(rows["ROUTE"]["attention"])
+        self.assertEqual(rows["reader"]["state"], "unknown")
+        self.assertIsNone(rows["reader"]["live"])
 
     def test_handoff_and_display_controls(self):
         (self.root / "acp").mkdir()
@@ -292,7 +299,6 @@ class LaneViewTest(unittest.TestCase):
             self.assertIn("[redacted]", result)
         rows = {r["name"]: r for r in json.loads(self.view("--json").stdout)}
         self.assertTrue(rows["worker"]["live"])
-        self.assertFalse(rows["worker"]["attention"])
         self.assertTrue(all(len(line) <= 40 for line in self.view("--width", "40").stdout.splitlines()))
 
     def acp_roster(self, rows):
@@ -418,7 +424,7 @@ esac
                          expected)
 
     def test_bad_wait_and_handoff_rows_are_isolated(self):
-        self.acp_roster({"ROUTE": {}, "worker": {"goalFile": str(self.root / "work.json")}, "crash": {}})
+        self.acp_roster({"worker": {"goalFile": str(self.root / "work.json")}, "crash": {}})
         self.write("acp/worker.handoff.json", {"state": "tui", "pid": os.getpid()})
         self.write("acp/crash.handoff.json", {"state": "tui", "pid": 2**40})
         self.write("work.json", {"goal": "Review work"})
@@ -426,7 +432,7 @@ esac
             "lane": "worker", "goal": str(self.root / "work.json"), "goalMtime": 10**400,
         })
         rows = {r["name"]: r for r in json.loads(self.view("--json").stdout)}
-        self.assertEqual(set(rows), {"ROUTE", "worker"})
+        self.assertEqual(set(rows), {"worker"})
         self.assertEqual(rows["worker"]["reason"], "record unreadable")
 
     def test_bad_side_rows_preserve_other_runs_and_never_read_a_fifo(self):
@@ -448,24 +454,23 @@ esac
         self.assertNotIn("-> S1", full)
         self.assertNotIn("-> S3", full)
 
-    def test_handoff_transitions_do_not_mark_desks_stuck(self):
-        self.acp_roster({"ROUTE": {}, "OUTBOX": {}, "idle": {}})
-        self.write("acp/ROUTE.handoff.json", {"state": "starting", "pid": None})
-        self.write("acp/OUTBOX.handoff.json", {"state": "reopening", "pid": os.getpid()})
+    def test_handoff_transitions_read_as_starting(self):
+        self.acp_roster({"reader": {}, "agent": {}, "idle": {}})
+        self.write("acp/reader.handoff.json", {"state": "starting", "pid": None})
+        self.write("acp/agent.handoff.json", {"state": "reopening", "pid": os.getpid()})
         rows = {r["name"]: r for r in json.loads(self.view("--json").stdout)}
-        self.assertEqual(set(rows), {"ROUTE", "OUTBOX"})
+        self.assertEqual(set(rows), {"reader", "agent"})
         for row in rows.values():
             self.assertEqual(row["state"], "starting")
-            self.assertFalse(row["attention"])
-        self.write("acp/OUTBOX.handoff.json", {"state": "failed", "pid": os.getpid()})
+        self.write("acp/agent.handoff.json", {"state": "failed", "pid": os.getpid()})
         rows = {r["name"]: r for r in json.loads(self.view("--json").stdout)}
-        self.assertTrue(rows["OUTBOX"]["attention"])
+        self.assertNotIn("agent", rows)
 
     def test_acp_probe_has_a_total_deadline(self):
-        self.acp_roster({"OUTBOX": {}})
+        self.acp_roster({"agent": {}})
         with tempfile.TemporaryDirectory(dir="/tmp") as sockdir:
             address = Path(sockdir) / "status.sock"
-            (self.root / "acp" / "OUTBOX.sock").symlink_to(address)
+            (self.root / "acp" / "agent.sock").symlink_to(address)
             with socket.socket(socket.AF_UNIX) as server:
                 server.bind(str(address))
                 server.listen()
@@ -491,125 +496,100 @@ esac
                     done.set()
                     responder.join(timeout=5)
                 self.assertEqual(row["state"], "unknown")
-                self.assertFalse(row["attention"])
 
     def test_acp_refusal_distinguishes_a_crash_from_a_jammed_host(self):
-        self.acp_roster({"OUTBOX": {}, "worker": {}})
+        self.acp_roster({"agent": {}, "worker": {}})
         with tempfile.TemporaryDirectory(dir="/tmp") as sockdir:
             address = Path(sockdir) / "status.sock"
-            for name in ("OUTBOX", "worker"):
+            for name in ("agent", "worker"):
                 (self.root / "acp" / (name + ".sock")).symlink_to(address)
                 self.write(f"acp/{name}.status.json", {"hostPid": os.getpid()})
             with socket.socket(socket.AF_UNIX) as server:
                 server.bind(str(address))
             rows = json.loads(self.view("--json").stdout)
             self.assertEqual([row["state"] for row in rows], ["unknown", "unknown"])
-            self.assertFalse(rows[0]["attention"])
 
             with subprocess.Popen(["sleep", "30"]) as gone:
                 gone.terminate()
                 gone.wait(timeout=2)
-                for name in ("OUTBOX", "worker"):
+                for name in ("agent", "worker"):
                     self.write(f"acp/{name}.status.json", {"hostPid": gone.pid})
             rows = json.loads(self.view("--json").stdout)
-            self.assertEqual([(row["name"], row["state"], row["attention"]) for row in rows],
-                             [("OUTBOX", "stuck", True)])
+            self.assertEqual(rows, [])
 
     def test_refusing_acp_checks_status_and_process_identity(self):
-        self.acp_roster({name: {} for name in ("OUTBOX", "ROUTE")})
+        self.acp_roster({name: {} for name in ("agent", "reader")})
         with tempfile.TemporaryDirectory(dir="/tmp") as sockdir:
             address = Path(sockdir) / "status.sock"
             with socket.socket(socket.AF_UNIX) as server:
                 server.bind(str(address))
-            for name in ("OUTBOX", "ROUTE"):
+            for name in ("agent", "reader"):
                 (self.root / "acp" / (name + ".sock")).symlink_to(address)
             rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
-            self.assertTrue(all(row["attention"] for row in rows.values()))
+            self.assertEqual(rows, {})
 
-            (self.root / "acp/OUTBOX.status.json").write_text("{")
-            self.write("acp/ROUTE.status.json", {"hostPid": os.getpid(), "startedAt": time.time() - 86400})
+            (self.root / "acp/agent.status.json").write_text("{")
+            self.write("acp/reader.status.json", {"hostPid": os.getpid(), "startedAt": time.time() - 86400})
             rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
-            self.assertTrue(all(row["attention"] for row in rows.values()))
+            self.assertEqual(rows, {})
 
-            self.write("acp/ROUTE.status.json", {
+            self.write("acp/reader.status.json", {
                 "hostPid": os.getpid(), "startedAt": time.time(),
             })
             rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
-            self.assertEqual(rows["ROUTE"]["state"], "unknown")
-            self.assertFalse(rows["ROUTE"]["attention"])
+            self.assertEqual(rows["reader"]["state"], "unknown")
 
             fake_ps = self.root / "ps"
             fake_ps.write_text("#!/bin/sh\nexit 1\n")
             fake_ps.chmod(0o755)
             self.env["PATH"] = f'{self.root}:{self.env["PATH"]}'
             rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
-            self.assertEqual(rows["ROUTE"]["state"], "unknown")
-            self.assertTrue(rows["OUTBOX"]["attention"])
+            self.assertEqual(rows["reader"]["state"], "unknown")
+            self.assertNotIn("agent", rows)
 
-    def test_reused_handoff_pid_does_not_hide_attention(self):
-        self.acp_roster({"OUTBOX": {}})
-        self.write("acp/OUTBOX.handoff.json", {
+    def test_reused_handoff_pid_is_not_live(self):
+        self.acp_roster({"agent": {}})
+        self.write("acp/agent.handoff.json", {
             "state": "tui", "pid": os.getpid(), "at": "2000-01-01T00:00:00Z",
         })
-        self.assertTrue(json.loads(self.view("--json").stdout)[0]["attention"])
+        self.assertEqual(json.loads(self.view("--json").stdout), [])
 
     def test_handoff_process_matches_across_small_clock_step(self):
-        self.acp_roster({"OUTBOX": {}, "ROUTE": {}})
-        self.write("acp/OUTBOX.handoff.json", {"state": "tui", "pid": os.getpid(), "at": "2000-01-01T00:00:00Z"})
-        self.write("acp/ROUTE.handoff.json", {"state": "tui", "pid": os.getpid(), "at": "1999-12-31T23:59:59Z"})
+        self.acp_roster({"agent": {}, "reader": {}})
+        self.write("acp/agent.handoff.json", {"state": "tui", "pid": os.getpid(), "at": "2000-01-01T00:00:00Z"})
+        self.write("acp/reader.handoff.json", {"state": "tui", "pid": os.getpid(), "at": "1999-12-31T23:59:59Z"})
         fake_ps = self.root / "ps"
         fake_ps.write_text("#!/bin/sh\nprintf '%s\\n' 'Sat Jan 1 00:00:02 2000'\n")
         fake_ps.chmod(0o755)
         self.env["PATH"] = f'{self.root}:{self.env["PATH"]}'
         rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
-        self.assertTrue(rows["OUTBOX"]["live"])
-        self.assertFalse(rows["OUTBOX"]["attention"])
-        self.assertTrue(rows["ROUTE"]["attention"])
+        self.assertTrue(rows["agent"]["live"])
+        self.assertNotIn("reader", rows)
 
     def test_future_handoffs_with_live_matching_pids_stay_alive(self):
-        self.acp_roster({"OUTBOX": {}, "ROUTE": {}})
+        self.acp_roster({"agent": {}, "reader": {}})
         future = time.time() + 86400
-        for name, state in (("OUTBOX", "tui"), ("ROUTE", "reopening")):
+        for name, state in (("agent", "tui"), ("reader", "reopening")):
             self.write(f"acp/{name}.handoff.json", {
                 "state": state, "pid": os.getpid(),
                 "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             })
             os.utime(self.root / f"acp/{name}.handoff.json", (future, future))
         rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
-        self.assertEqual(rows["OUTBOX"]["state"], "unknown")
-        self.assertEqual(rows["ROUTE"]["state"], "starting")
-        self.assertTrue(all(row["live"] and not row["attention"] for row in rows.values()))
+        self.assertEqual(rows["agent"]["state"], "unknown")
+        self.assertEqual(rows["reader"]["state"], "starting")
+        self.assertTrue(all(row["live"] for row in rows.values()))
 
-    def test_dead_desks_keep_attention_with_unreadable_details(self):
-        route = self.pane("ROUTE")
-        worker = self.pane("worker")
-        self.tmux("kill-pane", "-t", route)
-        goal = self.root / "broken.json"
-        goal.write_text("{")
-        handoff = self.root / "acp/OUTBOX.handoff.json"
-        self.acp_roster({"OUTBOX": {}})
-        handoff.write_text("[")
-        roster = json.loads((self.root / "roster.json").read_text())
-        roster.update(ROUTE={"pane": route, "goalFile": str(goal)}, worker={"pane": worker})
-        self.write("roster.json", roster)
-        self.write("goal-wait/OUTBOX.json", {"lane": "OUTBOX", "goal": str(self.root / "deleted")})
-        rows = {r["name"]: r for r in json.loads(self.view("--json").stdout)}
-        for name in ("ROUTE", "OUTBOX"):
-            self.assertTrue(rows[name]["attention"])
-            self.assertFalse(rows[name]["live"])
-            self.assertIn("record unreadable", rows[name]["reason"])
-        self.assertIs(rows["worker"]["live"], True)
-
-    def test_future_handoff_does_not_hide_attention(self):
-        self.acp_roster({"ROUTE": {}, "OUTBOX": {}})
-        for name in ("ROUTE", "OUTBOX"):
+    def test_future_handoff_is_not_starting(self):
+        self.acp_roster({"reader": {}, "agent": {}})
+        for name in ("reader", "agent"):
             self.write(f"acp/{name}.handoff.json", {"state": "starting"})
-        path = self.root / "acp/OUTBOX.handoff.json"
+        path = self.root / "acp/agent.handoff.json"
         future = time.time() + 86400
         os.utime(path, (future, future))
         rows = {r["name"]: r for r in json.loads(self.view("--json").stdout)}
-        self.assertTrue(rows["OUTBOX"]["attention"])
-        self.assertEqual(rows["ROUTE"]["state"], "starting")
+        self.assertNotIn("agent", rows)
+        self.assertEqual(rows["reader"]["state"], "starting")
 
     def test_secret_forms_and_ordinary_text(self):
         cases = [
@@ -781,7 +761,7 @@ esac
         fake.write_text('#!/bin/sh\ncase "$*" in *list-panes*) exec sleep 30;; esac\n')
         fake.chmod(0o755)
         self.env["PATH"] = f'{self.root}:{self.env["PATH"]}'
-        self.write("roster.json", {"ROUTE": {"pane": "%2"}})
+        self.write("roster.json", {"reader": {"pane": "%2"}})
         started = time.monotonic()
         try:
             row = json.loads(self.view("--json").stdout)[0]
@@ -789,7 +769,6 @@ esac
             self.fail("list-panes exceeded the five-second command bound")
         self.assertLess(time.monotonic() - started, 4.5)
         self.assertEqual(row["state"], "unknown")
-        self.assertFalse(row["attention"])
 
     def test_prompt_fallback_is_bounded_masked_and_not_a_symlink(self):
         self.acp_roster({name: {"mode": "prompt"} for name in ("long", "split", "link")})

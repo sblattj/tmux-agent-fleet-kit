@@ -15,6 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
+import fleet_desks_retired as retired
 import fleet_lane_view as lanes
 import fleet_mesh as mesh
 import fleet_ui_lanes as ui_lanes
@@ -117,9 +118,11 @@ def desk_record(name, key, text, row, snapshot, root):
 
 def records(roster, root):
     """{desk: record}, the desks that should be up and are not first. A desk this box does not use is left out, unless it
-    runs, is off or is parked."""
+    runs, is off or is parked. A desk 1.0 retired is never listed, not even while its old session still runs."""
+    off = {} if retired.damage() else None  # unreadable: only the desks gone without a record, as desks status does
     shown = [(name, key, text) for name, key, setup, text in status_keys()
-             if name in lanes.DESK_TASKS and (setup or key in ("live", "paneless", "off", "parked"))]
+             if name in lanes.DESK_TASKS and (setup or key in ("live", "paneless", "off", "parked"))
+             and not retired.gone(name, roster, off)]
     snapshot = lanes.pane_snapshot()
     with ThreadPoolExecutor(max_workers=9) as pool:
         rows = list(pool.map(lambda d: desk_record(*d, roster.get(d[0], {}), snapshot, root), shown))

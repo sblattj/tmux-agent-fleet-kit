@@ -72,6 +72,7 @@ FRAME = {
     "burn": ("lane detail", "burn so far, rest, basis, 24h, cache reads"),
     "relayfiles": ("lanes", "RELAY FILES: relay file transfers in and out, both modes (name, size, chunks, %, rate, ETA, "
                    "peer, state)"),
+    "deskdown": ("lanes", "DESKS DOWN: one line, both modes, while a standing desk that should be up is not (name, state, why)"),
     "callrows": ("calls", "calls grouped by PR or lane, rec letter, STALE and due"),
     "calldetail": ("call detail", "full question, asker, every option with its downside, pick"),
     "outboxrows": ("outbox", "outbox rows: id, channel, target, state, age"),
