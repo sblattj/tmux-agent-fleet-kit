@@ -92,6 +92,7 @@ param(
 #   FLEET_WIN_APP_SETUP     a command run as `<cmd> <setup.exe> /S` instead of the installer itself
 #   FLEET_WIN_APP_VERSION   a file holding the installed app's version instead of its HKCU uninstall key
 #   FLEET_WIN_APP_CTL       a command run as `<cmd> start|close|running` instead of the app itself
+#   FLEET_WIN_APP_EXE       instead of the installed app's program file
 #   FLEET_WIN_WINDOWS       a command run as `<cmd> list` (process ids with a window) and `<cmd> min <id>`
 #   FLEET_WIN_METRICS       a file holding the answer Ubuntu saved in HKCU\Software\Canonical\Ubuntu
 #   FLEET_WIN_CURL          instead of curl.exe; FLEET_WIN_LISTEN a command printing the Windows listen addresses
@@ -125,6 +126,7 @@ $script:User = ''
 $script:NewDistro = $false
 $script:WindowsBefore = $null                                     # process ids with a window before the checks
 $script:MetricsOpen = $false                                      # Ubuntu will still ask its own question
+$script:ResumeKept = $false                                       # the setup reopens by itself after a restart
 $script:AppApi = Get-Seam 'FLEET_WIN_APP_API' 'https://api.github.com/repos/sblattj/tmux-agent-fleet-kit'
 $script:AppMin = [version](Get-Seam 'FLEET_WIN_APP_MIN' '0.2.0')  # 0.1.0 cannot find a fleet in WSL
 $script:ReportName = 'fleet-setup-report.txt'
@@ -324,6 +326,7 @@ function Request-Restart([hashtable]$bound) {
   $kept = $false
   try { $kept = Register-Resume $bound }
   catch { $script:Log.Add("    the resume after the restart could not be arranged: $($_.Exception.Message)") }
+  $script:ResumeKept = $kept
   Say ""
   if ($kept) {
     Say "==> restart Windows now (Start menu, Power, Restart). After you sign in again this setup opens and carries on by itself."
@@ -823,7 +826,14 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
   else {
     Step "9/10 app: Fleet UI for Windows"
     if ($script:Dry) { Plan "download and quietly install the Fleet UI app for this Windows user (newest ui-v* release, checked against its SHA256SUMS)" }
-    else { Install-FleetApp }
+    else {
+      try { Install-FleetApp }
+      catch {
+        # a refused, cancelled or removed installer throws: it must not take the checks and the rest with it
+        Fail "Fleet UI was not installed: Windows would not run or read its installer ($(($_.Exception.Message -replace '\s+', ' ').Trim())). Everything else goes on; paste the same line again later, and if it fails again send the report."
+        $script:AppWhy = 'the installer failed to start'
+      }
+    }
   }
 
   # ---- 10. checks
@@ -854,15 +864,27 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
     $c = Invoke-Wsl $asks
     $isUp = $c.Code -eq 0 -and $c.Out -match '"Browser"'  # started again, it would open a new tab over this window
     $start = Get-Seam 'FLEET_WIN_START' ''
+    $refused = $false
     if ($isUp) { $okp = $true }
-    elseif ($start) { $null = Invoke-Console $start @($launcher) } else { Start-Process -FilePath $launcher -WindowStyle Hidden }
-    for ($i = 0; $i -lt 15 -and -not $okp; $i++) {
+    else {
+      try {
+        if ($start) { Start-Process -FilePath $start -ArgumentList (ConvertTo-ArgLine @($launcher)) -Wait } else { Start-Process -FilePath $launcher -WindowStyle Hidden }
+      } catch {
+        $refused = $true
+        $script:Log.Add("    the browser did not start: $(($_.Exception.Message -replace '\s+', ' ').Trim())")
+      }
+    }
+    for ($i = 0; $i -lt 15 -and -not $okp -and -not $refused; $i++) {
       $c = Invoke-Wsl $asks
       if ($c.Code -eq 0 -and $c.Out -match '"Browser"') { $okp = $true } else { Start-Sleep -Seconds 2 }
     }
     # its window can come after its debug port answers, and Edge opens large whatever it is asked
     for ($i = 0; $i -lt 20 -and $okp -and -not $isUp -and -not (Hide-OwnWindows); $i++) { Start-Sleep -Milliseconds 500 }
     if ($okp) { Ok "Linux reaches the browser at $cdp"; Check 'PASS' 'Ubuntu reaches the browser' '' }
+    elseif ($refused) {
+      Check 'FAIL' 'Ubuntu reaches the browser' 'Windows did not let the browser start'
+      Say "    open that browser from the Start menu once, then paste the same line again"
+    }
     elseif ($ver -eq 2 -and -not $mirrorOk) { Check 'SKIP' 'Ubuntu reaches the browser' 'this Windows version cannot share it with Linux' }
     else {
       Check 'FAIL' 'Ubuntu reaches the browser' "no answer from $cdp"
@@ -960,6 +982,8 @@ function Get-AppVersion {
 }
 
 function Get-AppExe {
+  $f = Get-Seam 'FLEET_WIN_APP_EXE' ''
+  if ($f) { return $f }
   $k = Get-AppKey
   $dir = ''
   if ($k -and $k.PSObject.Properties['InstallLocation']) { $dir = ([string]$k.InstallLocation).Trim('"') }
@@ -1037,12 +1061,11 @@ function Install-FleetApp {
     }
     Ok "the download matches its published checksum"
     $seam = Get-Seam 'FLEET_WIN_APP_SETUP' ''
-    if ($seam) { $rc = Invoke-Console $seam @($file, '/S') }
-    else {
-      $p = Start-Process -FilePath $file -ArgumentList '/S' -PassThru
-      $null = $p.Handle
-      if ($p.WaitForExit(300000)) { $rc = $p.ExitCode } else { try { $p.Kill() } catch { }; $rc = 'no answer in 5 minutes' }
-    }
+    $run = $file; $line = '/S'
+    if ($seam) { $run = $seam; $line = ConvertTo-ArgLine @($file, '/S') }
+    $p = Start-Process -FilePath $run -ArgumentList $line -PassThru
+    $null = $p.Handle
+    if ($p.WaitForExit(300000)) { $rc = $p.ExitCode } else { try { $p.Kill() } catch { }; $rc = 'no answer in 5 minutes' }
     if ("$rc" -ne '0') { Fail "The Fleet UI installer stopped (exit $rc)"; $script:AppWhy = 'the installer failed'; return }
     $now = Get-AppVersion
     if (-not $now -or $now -lt $v) { Fail "The Fleet UI installer finished, but Windows does not list Fleet UI $v"; $script:AppWhy = 'the installer failed'; return }
@@ -1063,7 +1086,14 @@ function Invoke-App([string]$what) {
   $name = [IO.Path]::GetFileNameWithoutExtension($exe)
   if ($what -eq 'running') { return (@(Get-Process -Name $name -ErrorAction SilentlyContinue).Count -gt 0) }
   if ($what -eq 'start') {
-    Start-Process -FilePath $exe
+    $sp = @{ FilePath = $exe }
+    # a test's stand-in gets an argument: pwsh off Windows raises for a missing program only then
+    if (Get-Seam 'FLEET_WIN_APP_EXE' '') { $sp.ArgumentList = '/S' }
+    try { Start-Process @sp }
+    catch {
+      Say "    Windows did not let Fleet UI start ($(($_.Exception.Message -replace '\s+', ' ').Trim())). Open it from the Start menu later; the rest of the checks go on."
+      return $false
+    }
     for ($i = 0; $i -lt 60; $i++) {
       if (@(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }).Count) { return $true }
       Start-Sleep -Milliseconds 500
@@ -1334,23 +1364,30 @@ function Hide-Private([string]$t) {
 
 function Save-Report([int]$rc) {
   # Returns the file's path, or '' when it could not be written.
-  try {
+  $restart = $rc -eq 3
+  if (-not $restart) { try {
     $wv = Invoke-Wsl @('--version')
     if ($wv.Code -eq 0 -and $wv.Out -match '(\d+\.\d+\.\d+)') { $script:Facts['WSL'] = $Matches[1] }
-  } catch { }
+  } catch { } }
   $script:Facts['PowerShell'] = "$($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"
   $l = New-Object 'Collections.Generic.List[string]'
   $l.Add('Fleet setup report')
   $l.Add((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm') + ' UTC')
-  $l.Add('Result: ' + $(if ($rc -eq 0) { 'finished, nothing failed' } else { 'something failed, see FAIL below' }))
+  $result = if ($rc -eq 0) { 'finished, nothing failed' } else { 'something failed, see FAIL below' }
+  if ($restart) {
+    $then = if ($script:ResumeKept) { 'the setup carries on by itself' } else { 'paste the same line again' }
+    $result = "Windows has to be restarted. After you sign in again, $then."
+  }
+  $l.Add("Result: $result")
   $l.Add('Names, home folders, addresses and tokens were taken out. Nothing was uploaded.')
   $l.Add(''); $l.Add('Versions')
   foreach ($k in $script:Facts.Keys) { $l.Add("  ${k}: $($script:Facts[$k])") }
   $l.Add(''); $l.Add('Checks')
-  if ($script:Checks.Count) { foreach ($c in $script:Checks) { $l.Add("  $c") } } else { $l.Add('  none ran: the setup stopped before them') }
-  $l.Add(''); $l.Add('Not checked here (a person has to look)')
-  foreach ($n in @('the app on a PC with no WSL, with a second Linux, and with its page deleted', 'Claude signed in, the desks started, and typing into one from the app',
-      'the fleet still up 10 minutes after Fleet UI closes', 'the other WSL network mode', 'a call answered in the app, the Desks menu, a Windows notification')) { $l.Add("  - $n") }
+  if ($restart) { $l.Add('  none yet: they run after the restart') }
+  elseif ($script:Checks.Count) { foreach ($c in $script:Checks) { $l.Add("  $c") } } else { $l.Add('  none ran: the setup stopped before them') }
+  if (-not $restart) { $l.Add(''); $l.Add('Not checked here (a person has to look)') }
+  if (-not $restart) { foreach ($n in @('the app on a PC with no WSL, with a second Linux, and with its page deleted', 'Claude signed in, the desks started, and typing into one from the app',
+      'the fleet still up 10 minutes after Fleet UI closes', 'the other WSL network mode', 'a call answered in the app, the Desks menu, a Windows notification')) { $l.Add("  - $n") } }
   if ($script:LinuxLog) { $l.Add(''); $l.Add('What Linux said at the end of the failed step'); foreach ($x in ($script:LinuxLog -split "`r?`n")) { $l.Add("  $x") } }
   $l.Add(''); $l.Add('Steps'); foreach ($x in $script:Log) { $l.Add("  $x") }
   $text = (Hide-Private ($l -join "`n")) -replace "`r?`n", "`r`n"
@@ -1370,7 +1407,12 @@ function Invoke-Main([hashtable]$bound) {
     $script:Log.Add("    at line $($_.InvocationInfo.ScriptLineNumber)")
     $rc = 1
   }
-  if ($script:Dry -or $rc -eq 2 -or $rc -eq 3) { return $rc }
+  if ($script:Dry -or $rc -eq 2) { return $rc }
+  if ($rc -eq 3) {
+    # a person who waits sees a file that says what is going on; nothing more on screen, the restart line stays last
+    try { $null = Save-Report $rc } catch { }
+    return $rc
+  }
   $file = ''
   try { $file = Save-Report $rc } catch { Say "    the report could not be made: $($_.Exception.Message)" }
   try { $null = Hide-OwnWindows } catch { }

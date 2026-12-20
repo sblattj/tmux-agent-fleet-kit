@@ -205,12 +205,12 @@ run() { pw -File "$PS1F" "$@"; }
 # runc 'ARGS': the same, as PowerShell reads a typed command line (a list stays a list, as -File cannot)
 runc() { pw -Command "& '$PS1F' $1; exit \$LASTEXITCODE"; }
 pw() {
-  out=$(cd "$T" && env W="$W" FLEET_WIN_WSL="$FB/wsl" FLEET_WIN_ELEVATE="$FB/elevate" FLEET_WIN_START="$FB/start" \
+  out=$(cd "$T" && env W="$W" FLEET_WIN_WSL="$FB/wsl" FLEET_WIN_ELEVATE="$FB/elevate" FLEET_WIN_START="${WSTART:-$FB/start}" \
     FLEET_WIN_CLAUDE_INSTALL="$FB/claude-install" FLEET_WIN_WINGET="$FB/winget" FLEET_WIN_RUNONCE="${RUNONCE:-$W/runonce}" FLEET_WIN_RUNONCE_WAIT="${RUNONCEWAIT:-0.2}" FLEET_WIN_USERPATH="$W/userpath" FLEET_WIN_RESTART_PENDING="$W/pending" \
     FLEET_WIN_HOME="$WH" FLEET_WIN_LOCALAPPDATA="$WL" FLEET_WIN_BROWSER_ROOTS="$WB" FLEET_WIN_BUILD="${BUILD:-26100}" \
     FLEET_WIN_CLAUDE_CMD=fleet-test-no-claude FLEET_WIN_GIT_CMD="${GITCMD:-bash}" FLEET_KIT_RAW=https://kit.invalid/raw \
     FLEET_WIN_STARTER_URL="${STARTER:-https://kit.invalid/raw/install/windows/bootstrap.ps1}" \
-    FLEET_WIN_DESKTOP="$WD" FLEET_WIN_APP_API="$API/$WN" FLEET_WIN_APP_SETUP="$FB/setup-run" FLEET_WIN_APP_CTL="$FB/app" \
+    FLEET_WIN_DESKTOP="$WD" FLEET_WIN_APP_API="$API/$WN" FLEET_WIN_APP_SETUP="${APPSETUP:-$FB/setup-run}" FLEET_WIN_APP_CTL="${APPCTL-$FB/app}" FLEET_WIN_APP_EXE="${APPEXE:-}" \
     FLEET_WIN_APP_VERSION="$W/appver" FLEET_WIN_CURL="$FB/wincurl" FLEET_WIN_LISTEN="$FB/listen" FLEET_WIN_WINDOWS="$FB/windows" FLEET_WIN_METRICS="$W/metrics" FLEET_WIN_CLOSE_WAIT=0 \
     FLEET_WIN_HUB_WAIT="${HUBWAIT:-10}" USERNAME="${WUSER:-Sam.Doe}" COMPUTERNAME=FRONTDESK-PC USERPROFILE="$WH" \
     "$PWSH" -NoProfile -NonInteractive "$@" < /dev/null 2>&1); rc=$?
@@ -658,11 +658,36 @@ label="a missing tool is named"; check grep -q 'FAIL  The fleet and its tools ar
 label="an old node is named"; check grep -q 'FAIL  The fleet and its tools are in Ubuntu.*node 20' "$REP"
 label="a missing page is a FAIL"; check has "$out" "FAIL  The fleet page is built"
 
-# ---- Q. what writes no report: a dry run, bad usage, a restart
+# ---- Q. what writes no report (a dry run, bad usage), and the short one a restart leaves
 world quiet; release 0.2.0
 run -DryRun; label="a dry run plans the app and writes no report"; has "$out" "would download and quietly install the Fleet UI app" && [ ! -e "$REP" ]; check [ $? = 0 ]
 run -Port 0; label="bad usage writes no report"; [ "$rc" = 2 ] && [ ! -e "$REP" ]; check [ $? = 0 ]
-touch "$W/reboot"; run; label="a restart writes no report and says it carries on"; [ "$rc" = 3 ] && [ ! -e "$REP" ] && has "$out" "carries on by itself"; check [ $? = 0 ]
+touch "$W/reboot"; run; label="a restart leaves a short report and says it carries on"; [ "$rc" = 3 ] && [ -f "$REP" ] && has "$out" "carries on by itself"; check [ $? = 0 ]
+label="the restart report says Windows must restart and the setup carries on"; check grep -q '^Result: Windows has to be restarted.*carries on by itself' "$REP"
+label="the restart report claims no check"; no grep -qE '^ *(PASS|FAIL|SKIP) ' "$REP"; check [ $? = 0 ]
+label="the restart report holds no user or PC name"; no grep -qiE 'sam\.doe|FRONTDESK' "$REP"; check [ $? = 0 ]
+rm -f "$W/pending" "$W/reboot"; run -NoKit -NoClaude -NoBrowser -NoApp
+label="the finished run replaces the restart report"; grep -q '^Result: finished' "$REP" && no grep -q 'has to be restarted' "$REP"; check [ $? = 0 ]
+world restartnokeep; touch "$W/reboot"; RUNONCE=/dev/null run
+label="resume not kept: the restart report says to paste the line again"; grep -q '^Result: Windows has to be restarted.*paste the same line again' "$REP" && no grep -q '^Result:.*carries on by itself' "$REP"; check [ $? = 0 ]
+
+# ---- S. Windows refuses to start a program (blocked, cancelled, file gone): one plain line, the checks still run (#1004)
+ready refused; release 0.2.0; APPSETUP="$T/nothing-there" run
+label="installer cannot start: the setup says so in one line with what to do"; check has "$out" "FAIL Fleet UI was not installed"
+label="installer cannot start: it says to paste the line again"; printf '%s\n' "$out" | grep -F 'FAIL Fleet UI was not installed' | grep -qF 'paste the same line again'; check [ $? = 0 ]
+label="installer cannot start: nothing unexpected, the checks still run"; [ "$rc" = 1 ] && no has "$out" "did not expect" && has "$out" "PASS  Ubuntu reaches the browser" && has "$out" "Only this PC can reach the fleet"; check [ $? = 0 ]
+label="installer cannot start: the report names it"; check grep -q '^ *FAIL  Fleet UI is installed (the installer failed to start)' "$REP"
+ready appblocked; release 0.2.0; APPCTL= APPEXE="$T/nothing-there" run
+label="app cannot start: one line, the other checks still run"; [ "$rc" = 1 ] && no has "$out" "did not expect" && has "$out" "did not let Fleet UI start" && has "$out" "PASS  Ubuntu reaches the browser" && has "$out" "Only this PC can reach the fleet"; check [ $? = 0 ]
+label="app cannot start: the report names it"; check grep -q '^ *FAIL  Fleet UI opens the fleet' "$REP"
+ready browserblocked; release 0.2.0; WSTART="$T/nothing-there" run
+label="browser cannot start: nothing unexpected, the check names it"; [ "$rc" = 1 ] && no has "$out" "did not expect" && grep -q '^ *FAIL  Ubuntu reaches the browser (Windows did not let the browser start)' "$REP"; check [ $? = 0 ]
+
+# ---- T. a PC halfway through the earlier script: restart pending with its saved copy, WSL in, app already in
+ready halfway; release 0.2.0; echo 0.2.0 > "$W/appver"; mkdir -p "$WL/fleet-bootstrap"
+printf 'throw "old copy"\r\n' > "$WL/fleet-bootstrap/bootstrap.ps1"; printf 'old\r\n' > "$WL/fleet-bootstrap/resume.ps1"; echo old > "$W/runonce"
+run
+label="halfway PC: the new line finishes, installs nothing twice, asks for no permission"; [ "$rc" = 0 ] && [ ! -e "$W/setup.log" ] && [ ! -e "$W/elevate.log" ] && grep -q '^Result: finished' "$REP"; check [ $? = 0 ]
 
 if [ "$fails" = 0 ]; then echo "ALL PASS"; exit 0; fi
 echo "$fails FAILED"; exit 1
