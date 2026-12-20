@@ -8,3 +8,13 @@
 .tell-route button { min-height: 32px; }
 .tell-route-note { font-size: var(--text-sm); }
 .tell-route-error { color: var(--err); }
+/* Pasted pictures over a message box (pictures.tsx), in a lane and in DECIDE. */
+.pictures { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .5rem; }
+.pictures-note { flex-basis: 100%; color: var(--warn); font-size: var(--text-sm); }
+.picture { position: relative; min-width: 4rem; height: 4rem; border: 1px solid var(--border); border-radius: .375rem;
+           background: var(--bg-raised); }
+.picture img { display: block; min-width: 4rem; max-width: 9rem; height: 100%; border-radius: inherit; object-fit: cover; }
+.picture button { position: absolute; top: .125rem; right: .125rem; width: 1.5rem; height: 1.5rem; padding: 0;
+                  border: 1px solid var(--border); border-radius: 50%; background: var(--bg); color: var(--fg);
+                  font: inherit; line-height: 1; cursor: pointer; }
+.picture button:hover { border-color: var(--fg); }

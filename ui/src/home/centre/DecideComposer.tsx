@@ -1,15 +1,16 @@
 // The box under the DECIDE chat. What is typed goes to DECIDE as text; nothing here runs a command. Home holds the
 // text, so it survives a tab change, and a filled "send N" waits for the human's Enter.
 import { useEffect, useRef, type JSX } from "react";
-import type { InputResult } from "../../api/types";
-import { cleared, sendOnce, useSends } from "./sends";
+import type { InputImage, InputResult } from "../../api/types";
+import { PictureStrip, usePictures } from "../../compose/pictures";
+import { cleared, messageKey, sendOnce, useSends } from "./sends";
 import "./centre.css";
 
 export interface DecideComposerProps {
   desk: string | null;
   text: string;
   onText: (text: string) => void;
-  onSend: (text: string) => Promise<InputResult>;
+  onSend: (text: string, images?: InputImage[]) => Promise<InputResult>;
   disabled?: boolean;
 }
 
@@ -17,6 +18,7 @@ export function DecideComposer(p: DecideComposerProps): JSX.Element {
   const desk = p.desk ?? "DECIDE";
   const off = p.disabled || p.desk === null;
   const s = useSends(desk);
+  const pictures = usePictures("decide:" + desk);
   const box = useRef<HTMLTextAreaElement>(null);
   const own = useRef(p.text);
   const { text, onText } = p;
@@ -43,9 +45,9 @@ export function DecideComposer(p: DecideComposerProps): JSX.Element {
   }, [text]);
 
   const send = (again = false) => {
-    if (!off) void sendOnce(desk, text, p.onSend, again);
+    if (!off && pictures.ready) void sendOnce(desk, text, p.onSend, again, pictures);
   };
-  const unsure = s.unsure !== null && s.unsure === text;
+  const unsure = s.unsure !== null && s.unsure === messageKey(text, pictures.pics);
 
   return (
     <div className="dc-composer">
@@ -59,6 +61,7 @@ export function DecideComposer(p: DecideComposerProps): JSX.Element {
           )}
         </div>
       )}
+      <PictureStrip box={pictures} />
       <div className="dc-box">
         <textarea
           ref={box}
@@ -69,6 +72,7 @@ export function DecideComposer(p: DecideComposerProps): JSX.Element {
           aria-busy={s.sending}
           placeholder={off ? `${desk} is not live` : `Message ${desk}, or type a fleet command`}
           onChange={(e) => change(e.target.value)}
+          onPaste={pictures.onPaste}
           onKeyDown={(e) => {
             // Enter while an IME is composing confirms the composition; a held Enter must not send over and over.
             if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;

@@ -470,7 +470,8 @@ fleet ui url --json           {"url", "tabs", "client": ui/dist holds a page, "c
   built); `/app/assets/*` is build output, served without the token, Host check applied.
 - `/api/v1/*` is the Fleet UI JSON API, contract in `docs/ui/api-v1.md` with examples in `test/fixtures/ui/api/`:
   GET `health`, `lanes`, `lanes/<n>/transcript`, `lanes/<n>/screen`, `calls`, `auth`; POST `lanes/<n>/input`,
-  `lanes/<n>/keys`, `calls/<id>/answer`, `tell`. Token in `X-Fleet-Token` (GET also `?t=`), `ETag`/`304` on every
+  `lanes/<n>/keys`, `calls/<id>/answer`, `tell`. `input` also takes `images` (`/health` feature `input-images`, #1018),
+  kept in `$FLEET_STATE/images/` (0700, files 0600, deleted after 7 days; `lib/fleet_images.py`). Token in `X-Fleet-Token` (GET also `?t=`), `ETag`/`304` on every
   GET with a `rev`, errors `{"error", "detail"}`. No route launches, parks or stops a lane or writes the decisions or
   auth logs.
 

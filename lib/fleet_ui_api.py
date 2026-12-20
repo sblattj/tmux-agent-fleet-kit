@@ -9,7 +9,7 @@ keeps its function signature. A function named in its module's STUBS tuple raise
   fleet_ui_lanes.lanes(ctx)                                  GET  /api/v1/lanes
   fleet_ui_transcript.transcript(ctx, name, after, limit)    GET  /api/v1/lanes/<name>/transcript
   fleet_ui_input.screen(ctx, name, lines)                    GET  /api/v1/lanes/<name>/screen
-  fleet_ui_input.type_input(ctx, name, text, submit)         POST /api/v1/lanes/<name>/input
+  fleet_ui_input.type_input(ctx, name, text, submit, images) POST /api/v1/lanes/<name>/input
   fleet_ui_input.keys(ctx, name, keys)                       POST /api/v1/lanes/<name>/keys
   fleet_ui_input.tell(ctx, lane, text)                       POST /api/v1/tell
   fleet_ui_calls.calls(ctx)                                  GET  /api/v1/calls
@@ -44,6 +44,7 @@ if HERE not in sys.path:
 API = 1
 PREFIX = "/api/v1"
 MAX_BODY = 64 * 1024
+MAX_INPUT_BODY = 28 * 1024 * 1024  # /input only: 20 MB of pictures (fleet_images.py) as base64, and the text (#1018)
 import fleet_names  # noqa: E402
 _NAME = r"(%s)" % fleet_names.LANE_NAME_RX  # #737: every lane the launcher takes
 
@@ -88,7 +89,7 @@ ROUTES = [
     ("GET", r"/lanes/%s/screen" % _NAME, "screen", "fleet_ui_input", "screen",
      lambda m, q, b: (m.group(1), _int(q.get("lines"), 200, 1, 2000))),
     ("POST", r"/lanes/%s/input" % _NAME, "input", "fleet_ui_input", "type_input",
-     lambda m, q, b: (m.group(1), _str(b, "text"), bool(b.get("submit", True)))),
+     lambda m, q, b: (m.group(1), _str(b, "text"), bool(b.get("submit", True)), b.get("images"))),
     ("POST", r"/lanes/%s/keys" % _NAME, "keys", "fleet_ui_input", "keys",
      lambda m, q, b: (m.group(1), b.get("keys"))),
     ("POST", r"/tell", "tell", "fleet_ui_input", "tell", lambda m, q, b: (b.get("lane"), _str(b, "text"))),
@@ -140,6 +141,9 @@ def features():
             # #989: the answer route checks the call's version, so a client may rely on the 409
             if feat == "answer" and "version" in inspect.signature(getattr(m, fn)).parameters:
                 out.append("answer-version")
+            # #1018: an older hub drops `images` without a word, so a client offers pictures only with this
+            if feat == "input" and "images" in inspect.signature(getattr(m, fn)).parameters:
+                out.append("input-images")
     return out
 
 
@@ -194,8 +198,10 @@ def handle(req, method):
     body = {}
     if method == "POST":
         n = int(req.headers.get("Content-Length") or 0)
-        if n > MAX_BODY:
-            return req._send(413, {"error": "too_large", "detail": "body over %d bytes" % MAX_BODY})
+        most = MAX_INPUT_BODY if re.match(r"/lanes/%s/input/?$" % _NAME, path) else MAX_BODY
+        if n > most:
+            req.close_connection = True  # the body is not read
+            return req._send(413, {"error": "too_large", "detail": "body over %d bytes" % most})
         raw = req.rfile.read(n) if n else b""
         try:
             body = json.loads(raw.decode("utf-8") or "{}")

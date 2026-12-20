@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- Pictures in messages to a lane (fixes #1018). In the Fleet UI, paste one into the box to DECIDE or into a lane's box: it shows small above the box with a button to remove it, and goes out with your text or alone. Up to 5 at once, PNG, JPEG, GIF or WebP, 10 MB each. A message that was not sent keeps its text and its pictures.
+  - Claude and Codex lanes get the picture itself. For a lane on another CLI the box says it can't, and names the command that can.
+  - `fleet send LANE --image PATH [TEXT]` does it from a terminal, for a lane on any CLI that can open a picture file.
+  - The kit keeps the pictures in `$FLEET_STATE/images`, readable only by you, for 7 days.
+
 ## v1.0.41 (2026-12-20)
 
 ### Added

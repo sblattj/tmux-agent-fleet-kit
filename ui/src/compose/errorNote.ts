@@ -12,13 +12,21 @@ export function errorNote(e: unknown): string {
 
 const sentence = (s: string): string => (/[.!?]$/.test(s) ? s : s + ".");
 
-/** A failed send of typed text (#998), in plain words: not sent and why, or no clear answer, and where the text is. */
-export function unsentNote(e: unknown): string {
-  if (e instanceof ApiError && e.error === "unsure" && e.detail) return `${sentence(e.detail)} Your text is still here.`;
+/** A failed send of typed text (#998), in plain words: not sent and why, or no clear answer, and where the text is.
+ *  kept: what stays in the box. */
+export function unsentNote(e: unknown, kept = "Your text is still here."): string {
+  if (e instanceof ApiError && e.error === "unsure" && e.detail) return `${sentence(e.detail)} ${kept}`;
   // Any other named hub error means nothing was sent. A dropped connection or a bare HTTP error can come after the send.
   if (e instanceof ApiError && !e.error.startsWith("http_")) {
     const why = e.detail || (e.error === "busy" ? "Something else is using the lane's input box. Try again in a moment" : e.error);
-    return `Not sent. ${sentence(why)} Your text is still here.`;
+    return `Not sent. ${sentence(why)} ${kept}`;
   }
-  return `No clear answer from the fleet (${errorNote(e)}), so this may or may not have been sent. Check the lane before you send it again. Your text is still here.`;
+  return `No clear answer from the fleet (${errorNote(e)}), so this may or may not have been sent. Check the lane before you send it again. ${kept}`;
+}
+
+export function keptNote(text: string, pictures: number): string {
+  if (!pictures) return "Your text is still here.";
+  const pics = pictures > 1 ? "pictures" : "picture";
+  if (text.trim()) return `Your text and ${pics} are still here.`;
+  return `Your ${pics} ${pictures > 1 ? "are" : "is"} still here.`;
 }

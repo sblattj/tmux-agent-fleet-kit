@@ -94,6 +94,10 @@ The composer under a lane's chat types into its tmux pane, as you would. Enter s
   characters arrive as one message, as you typed them.
 - A message that was not sent stays in the composer, and the line above it says why. Your text is taken back out of the
   lane's own input box, so you can send again. If the line says part of it may still be there, clear that box first.
+- Paste a picture and it shows small above the box, with a button to remove it. This works in the box to DECIDE and in
+  every lane's box. Send it with text or alone, up to 5 at once (PNG, JPEG, GIF or WebP, 10 MB each). A message that was
+  not sent keeps its pictures too. It works for Claude and Codex lanes; for another lane the line says so, and
+  `fleet send LANE --image FILE` in a terminal hands it over as a file to open. An unsent picture is gone after a reload.
 
 ## Call cards (DECIDE)
 

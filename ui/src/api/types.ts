@@ -268,6 +268,11 @@ export interface AutoBody {
   for?: string;
 }
 
+/** One picture of POST /input, as base64. The hub tells its type from the bytes. */
+export interface InputImage {
+  data: string;
+}
+
 /** POST /input, /keys, /tell, /calls/<id>/answer */
 export interface InputResult {
   ok: boolean;

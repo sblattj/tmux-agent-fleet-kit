@@ -33,7 +33,8 @@ check their output against them with `test/ui_shape.py`, and the client's mock m
 ```
 
 `features` lists the endpoints whose module is implemented (not a stub). The client shows "hub too old" when `api`
-is not 1, and hides any control whose feature is missing.
+is not 1, and hides any control whose feature is missing. `input-images` is not an endpoint: it says `/input` takes
+pictures.
 
 ## Lanes and desks
 
@@ -156,6 +157,25 @@ up to 14 s for the limit. When it can't tell the two apart, or the person goes o
 more, and `detail` says that part of the text may still be there. In a pane of about 14 rows that is more common.
 A key that lands in the last moment before Enter (under 10 ms when measured) can't be seen yet and goes out at the end of the text. Control characters are dropped, blank lines around the text
 too, and a tab becomes 4 spaces, as Claude Code makes it. A long text takes a moment: about 0.4 s for 1,200 characters and 5 s for the limit, 32,768. A client needs no shorter timeout.
+
+#### Pictures (#1018)
+
+`{"text": "...", "submit": true, "images": [{"data": "<base64>"}]}` sends pictures with the text, or with `"text": ""`
+alone. A body without `images` means what it always did. `/health` lists `input-images`; an older hub drops `images`
+without a word, so a client takes no picture until it has seen that feature.
+
+- PNG, JPEG, GIF or WebP, told from the bytes: a name or type from the client is not read. Up to 5 pictures, 10 MB each,
+  20 MB together. This route's body may be 28 MB; every other one keeps its limit.
+- `400 {"error": "not_image"}`, `"too_large"` or `"too_many"`, and `"bad_body"` for `images` in another shape.
+  `413 {"error": "too_large"}` for a bigger body.
+- `422 {"error": "no_images"}` for a lane that is not on Claude or Codex. `fleet send NAME --image FILE` works there.
+- `500 {"error": "not_stored"}` when the picture could not be saved. The 409s above are the same.
+
+How: the hub writes each picture to `$FLEET_STATE/images/` (folder 0700, files 0600, names made by the hub) and pastes the
+path into the box, one at a time, before the text. Claude Code and Codex turn a pasted path into `[Image #N]` and
+give the model the picture itself. The hub waits up to 10 s for each `[Image #N]`, and a path that stays a path is taken
+back out and not sent. When nothing was sent the files are deleted again; the others stay 7 days, since a lane may open one later
+(`lib/fleet_images.py`).
 
 Measured on Claude Code 2.1.353 and Codex 0.177.4. Kiro and agy were not measured: they get the
 text by `send-keys -l` in one go, and the box is read at most 9 rows up and to the first blank row. OpenCode 1.19.0 was:

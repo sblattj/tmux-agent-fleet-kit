@@ -11,6 +11,7 @@ import {
   type DecideChatPage,
   type DecisionsState,
   type Health,
+  type InputImage,
   type InputResult,
   type Key,
   type LanesState,
@@ -30,7 +31,8 @@ export interface Api {
   lanes(): Promise<LanesState>;
   transcript(lane: string, after?: string): Promise<TranscriptPage>;
   screen(lane: string, lines?: number): Promise<Screen>;
-  input(lane: string, text: string, submit: boolean): Promise<InputResult>;
+  /** images: only for a hub that lists the feature input-images */
+  input(lane: string, text: string, submit: boolean, images?: InputImage[]): Promise<InputResult>;
   keys(lane: string, keys: Key[]): Promise<InputResult>;
   calls(): Promise<CallsState>;
   answer(id: string, body: AnswerBody): Promise<InputResult>;
@@ -134,7 +136,7 @@ export function createApi(base: string, token: string, fetchFn: FetchLike = (i, 
     lanes: () => get("/lanes"),
     transcript: (lane, after) => get(`/lanes/${enc(lane)}/transcript` + (after ? `?after=${enc(after)}` : "")),
     screen: (lane, lines) => get(`/lanes/${enc(lane)}/screen` + (lines ? `?lines=${lines}` : "")),
-    input: (lane, text, submit) => post(`/lanes/${enc(lane)}/input`, { text, submit }),
+    input: (lane, text, submit, images) => post(`/lanes/${enc(lane)}/input`, images ? { text, submit, images } : { text, submit }),
     keys: (lane, keys) => post(`/lanes/${enc(lane)}/keys`, { keys }),
     calls: () => get("/calls"),
     answer: (id, body) => post(`/calls/${enc(id)}/answer`, body),

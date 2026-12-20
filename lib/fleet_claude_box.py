@@ -17,7 +17,12 @@ person's key that landed before or after a piece stays in the box.
 Codex (0.177.4, measured) draws the same kind of box between two rules, and Backspace and the arrow keys count the same.
 Its placeholder is `[Pasted Content N chars]`, over 1000 characters. It takes fast typed keys for a paste, and an Enter
 right behind them for a new line (0 of 12 sent); behind a bracketed paste the Enter sends (12 of 12). When its box is
-taller than the pane allows, the first row on screen keeps the `\u203a` and ends in a dim arrow. Python 3.9+ stdlib only."""
+taller than the pane allows, the first row on screen keeps the `\u203a` and ends in a dim arrow.
+
+Pictures (issue #1018) go first, each path as a paste of its own: both CLIs turn it into `[Image #N]` and load the file
+(measured: png, jpg, gif, webp, 6 MB). N counts on over a Claude session and starts again in Codex, so it is read, not
+guessed. A path that stays a path was not taken. One Backspace removes a chip or only the blank behind it. Python 3.9+
+stdlib only."""
 import re
 import time
 
@@ -25,6 +30,7 @@ PIECE_CHARS = 300  # well under Claude Code's 800 and Codex's 1000
 PIECE_NEWLINES = 2  # 3 lines; the 4th makes it a placeholder
 ECHO_SEC = 3.0  # seconds for a piece to show in the box
 SUBMIT_SEC = 8.0  # seconds after Enter for the box to let go of our text
+PICTURE_SEC = 10.0  # seconds for a pasted picture path to become [Image #N]
 CLEAR_SEC = 4.0  # seconds for the Backspaces to show
 ARROWS = (150, 61, 7)  # arrow keys per batch (3 bytes each); the odd sizes tell the end from a chance same column
 MOVE_SEC = 0.5  # seconds for a batch of arrow keys to show
@@ -33,6 +39,7 @@ TRIES = 3  # attempts when keys are eaten and the box was emptied again
 POLL = 0.03
 MIN_OVERLAP = 8  # characters of the earlier text that must show above a new piece in a scrolled box
 _CHIP = re.compile(r"\[Pasted(?:text#\d+(?:\+\d+lines?)?|Content\d+chars)\]")
+_IMAGE = re.compile(r"\[Image#\d+\]")
 _CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # an ESC could end the bracketed paste early
 
 
@@ -227,6 +234,10 @@ def foreign(box, before, piece, squash):
     return None
 
 
+class Picture(str):
+    """A part that is the path of a picture, as it is typed."""
+
+
 class Typing(object):
     def __init__(self, tmux, mesh, pane, send_piece, vim=False, late=0):
         self.tmux, self.mesh, self.pane, self.send_piece = tmux, mesh, pane, send_piece
@@ -255,6 +266,11 @@ class Typing(object):
         self.before = self.piece = ""
         for part in parts:
             self.before, self.piece = self.before + self.piece, part
+            if isinstance(part, Picture):
+                why = self.picture(part)
+                if why:
+                    return why
+                continue
             ok, detail = self.send_piece(part)
             if not ok:
                 return "tmux: %s" % detail
@@ -266,6 +282,25 @@ class Typing(object):
             if not ok:
                 return self.judge(box)
         return None
+
+    def picture(self, path):
+        """Paste one picture's path and wait for its chip, which then counts as our text. None, or why not: "path" when
+        it stayed a path."""
+        had = len(_IMAGE.findall(self.before))
+
+        def chip(box):
+            for cells in box.views() if box else ():
+                got = _IMAGE.findall(_text(cells))
+                if len(got) > had:
+                    return got[had]
+        ok, detail = self.send_piece(path)
+        if not ok:
+            return "tmux: %s" % detail
+        ok, box = self.wait(chip, PICTURE_SEC)
+        if not ok:
+            return "path" if self.ours(box) else "slow" if self.undrawn(box) else self.judge(box)
+        self.piece = Picture(chip(box))
+        return None if self.ours(box) else self.judge(box)
 
     def undrawn(self, box):
         """True while the box still reads as it did before the last piece."""
@@ -322,7 +357,7 @@ class Typing(object):
             return False
         keep, where = hit
         between = where == "between"
-        if between and last is None:
+        if between and (last is None or isinstance(self.piece, Picture)):  # a chip is not one Backspace per character
             return False
         head, tail = (sq(self.before), sq(self.piece)) if between else (sq(text), "")
         full = head + keep + tail
@@ -416,15 +451,17 @@ def _left(taken):
     return "" if taken else " Part of your text may still be in its input box; clear it there before you send again."
 
 
-def send(tmux, mesh, pane, name, text, submit, size, send_piece, vim=False, still=None, late=0):
+def send(tmux, mesh, pane, name, text, submit, size, send_piece, vim=False, still=None, late=0,
+         pictures=()):
     """Type text into the empty Claude or Codex box of `pane` and press Enter when submit is true. The caller holds the
     pane lock and has seen the box empty. tmux(*args) -> (ok, detail); send_piece(text) -> (ok, detail), a bracketed
     paste; size (cols, rows); vim: a Claude pane, whose box may be in vim mode; still(): asked before Enter, False
-    takes the text back (Skipped); late: seconds a box that draws nothing at all is waited for."""
+    takes the text back (Skipped); late: seconds a box that draws nothing at all is waited for; pictures: paths as they
+    are typed, put before the text."""
     text = clean(text)
-    if not text.strip():
+    if not text.strip() and not pictures:
         raise NotSent("There is nothing to type once control characters are taken out.")
-    parts = pieces(text, *size)
+    parts = [Picture(p) for p in pictures] + (pieces(text, *size) if text.strip() else [])
     run = Typing(tmux, mesh, pane, send_piece, vim, late)
     for attempt in range(1, TRIES + 1):
         why = run.type(parts)
@@ -437,6 +474,8 @@ def send(tmux, mesh, pane, name, text, submit, size, send_piece, vim=False, stil
         if why == "other":
             raise NotSent("Something else was typed into %s's input box at the same moment, so Enter was not pressed.%s"
                           % (name, _left(taken)))
+        if why == "path":
+            raise NotSent("%s did not take the picture, so nothing was sent.%s" % (name, _left(taken)))
         if why == "slow" or why.startswith("tmux") or not taken:
             raise Undrawn("%s's input box did not take the whole text, so Enter was not pressed.%s"
                           % (name, _left(taken)))

@@ -639,3 +639,4 @@ test_info_pane_bad_read.py	70.0
 test_start_lane_from_goal.sh	46.9
 test_desk_model_line.sh	28.6
 test_long_typed_text.py	250.0
+test_send_pictures.py	42.0
