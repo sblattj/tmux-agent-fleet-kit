@@ -2136,7 +2136,7 @@ python3 test/run_all.py --retry-failed   # give up to 5 failed files one retry e
 
 `--retry-failed` (#941): after every file has run, each file that failed or timed out gets exactly one retry, whole and alone (one file at a time, after the first pass), with its log in `<logs>/<file>.retry.log`. A file that passes its retry is `FLAKY`: it counts as passed, gets a `run_all: FLAKY <file>` line naming both logs, goes in `<logs>/flaky.txt` and the `flaky` list of `part.json`, and the summary adds `, N flaky`. A file that fails its retry too stays `FAIL` or `TIMEOUT`, so the run fails. When more than 5 files fail, nothing is retried and the run fails: that many failures are a real break, not noise. A stopped run retries nothing, and `STOPPED` files are never retried. Without the flag a run never retries.
 
-A file named in `test/ci_caps.tsv` (`<file><TAB><secs>`) gets the larger of `-t` and its own seconds, for a file that only waits out a slow box (`test_desks_restart.sh`: 1500 s, #909); every other file keeps `-t`.
+A file named in `test/ci_caps.tsv` (`<file><TAB><secs>`) gets the larger of `-t` and its own seconds, for a file that only waits out a slow box (`test_desks_restart.sh`: 1500 s, #909; `test_bootstrap_windows.sh`: 1800 s, #1007); every other file keeps `-t`.
 
 A unittest class can subclass `BoundedCase` (`test/bounded_case.py`) for a per-test bound: a test over `FLEET_TEST_BOUND` seconds (default 240) errors by name, its cleanups still run and the file goes on, and each test prints a `TIME` line with its setUp, test and tearDown seconds, so a stuck or slow test is named in the file's log instead of the file eating the whole per-file timeout (#366).
 
