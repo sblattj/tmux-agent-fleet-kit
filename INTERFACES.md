@@ -61,6 +61,9 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_WAKE_ECHO_WAIT | `2` | seconds a typed wake waits for its text to show in the box; still empty after that means in flight, and the text is never typed again (issue #150) |
 | FLEET_WAKE_INFLIGHT_MAX | `30` | seconds an unseen paste blocks another paste into that pane when its lane is unknown; a lane's pointer is held until the lane reads its inbox, the pane runs another process or the lane gets another session, and is dropped after this long only when nothing is unread (issues #150, #618) |
 | FLEET_WAKE_SUBMIT_WAIT | `3` | seconds after Enter for the box to stop holding the pointer; after that the kit clears it, so no unsent text stays behind (issue #150) |
+| FLEET_WAKE_GROW | on | `0`: a Claude pane too low to show its input box is never made taller for a wake; the waker retries, then leaves the notice (issue #1019, see Typed wakes) |
+| FLEET_WAKE_GROW_EVERY | `300` | least seconds between two such grows of one pane |
+| FLEET_WAKE_GROW_MAX | `20` | seconds after which a separate process puts the old layout back if the waker has not |
 | FLEET_WAKE_QUIET | `3` | a pane that got keys from an attached client this many seconds ago counts as busy; `0` turns the check off |
 | FLEET_DESK_TYPED_DOORBELL | `agy,kiro` | CLIs whose no-type desk (DECIDE) gets the guarded typed pointer as its doorbell, since they have no background hook like Claude's `asyncRewake`; empty keeps every no-type desk notice-only (issue #663) |
 | FLEET_CODEX_DESK_RETRY_SECS | `120` | seconds a codex DECIDE's wake retry (`fleet_mesh.py codex-desk-retry`) waits before its first check, doubling after each retry (issue #663) |
@@ -1142,7 +1145,7 @@ the lane reads its inbox, or `FLEET_WAKE_DEFER_MAX` passes. Then it leaves a not
 Check, type, verify and Enter run under a per-pane flock (`wake/pane-<id>.lock`, waits up to 8 s, else counts as
 busy), so two senders never type into one box at once. After typing, Enter is sent only once the input row reads
 exactly the pointer (whitespace ignored, wrapped rows joined). When the box instead holds only a piece of what was
-just typed (the TUI ate keys), the kit clears it (`C-a C-k`, or `0 D` in Claude's vim NORMAL mode, read from
+just typed (the TUI ate keys), the kit clears it (a whole pointer in a Claude box by counted Backspaces, issue #1019; else `C-a C-k`, or `0 D` in Claude's vim NORMAL mode, read from
 `editorMode` in `~/.claude.json` ($FLEET_CLAUDE_JSON), `settings.json` and `settings.local.json` in
 `$CLAUDE_CONFIG_DIR` or `~/.claude`; `$FLEET_CLAUDE_SETTINGS` replaces that list), checks the box is empty and quiet
 again, and retries, up to `FLEET_WAKE_TYPE_TRIES` (3) attempts. After the last one the box is left empty, Enter is not
@@ -1164,10 +1167,22 @@ left gets its Enter, a pointer for a lane with 0 unread is cleared, and several 
 So a lane gets at most one pending pointer, however many messages arrive. A box holding several copies of the pointer
 (or several senders' pointers) counts as ours to clear; anything else in it is never touched. None of this applies to
 a no-type role (DECIDE): its pane still gets no keys at all, and Claude to Claude messages still go by `SendMessage`.
+**A Claude pane too low to show its box (issue #1019, `lib/fleet_wake_box.py`).** Claude Code 2.1.353 draws no input box in a
+pane under 6 rows, only an empty prompt row, so a paste there can't be read back (an echo that never draws used to leave the
+pointer unsent, and a later wake added one behind it). `type_wake` no longer types there. Under the pane lock it makes the
+pane taller, types, confirms, presses Enter and puts the exact `window_layout` back, checked by comparing the two strings. It
+does so only when no client typed in any pane of that window in the last `FLEET_WAKE_QUIET` seconds, and at most once per
+`FLEET_WAKE_GROW_EVERY` (stamp `wake/pane-<id>.grown`). It holds `desk-layout.lock` meanwhile, so the desk layout watcher
+stays out. A detached guard process restores the layout if the waker dies or `FLEET_WAKE_GROW_MAX` passes. When the window
+has no room, or the layout did not come back last time, nothing is typed and the usual retry and notice follow.
+A box that holds only fleet pointers, any number of them, is read whole between its rules and emptied with counted
+Backspaces, each step read back; then one pointer is typed. Pointers before or behind a person's text are taken out
+and the text stays, unsent. Nothing is touched when the cursor is not at the end, when a box is too narrow to show one whole
+pointer, or in vim NORMAL mode with a person's text behind the pointers.
 **Residual race:** a key the human presses in the milliseconds between the last check and `send-keys` still lands next
 to the pointer. The post-type check then sees more than the pointer and sends no Enter, so the human's half sentence
-is never submitted; the pointer stays in their box for them to delete. The kit cannot remove it without deleting
-their keys too. PROVEN on throwaway panes (tmux -L) of Claude Code 2.1.330, kiro-cli 3.5.0 and agy 1.5.13: an empty
+is never submitted. In a Claude box the next wake takes the pointer out and leaves their text (issue #1019); elsewhere it
+stays in their box for them to delete. PROVEN on throwaway panes (tmux -L) of Claude Code 2.1.330, kiro-cli 3.5.0 and agy 1.5.13: an empty
 prompt got the wake and the lane answered (190-char pointer wrapped on a 120-column pane, too); a pane holding
 `good morni` or `abc` with the cursor at the start was left exactly as it was.
 Issue #38 live loop (Claude Code 2.1.332, `editorMode: vim` in `~/.claude/settings.json`, throwaway pane on its own

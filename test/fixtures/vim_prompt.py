@@ -29,7 +29,8 @@ out = sys.stdout
 def draw():
     out.write("\x1b[?2004h\x1b[H\x1b[2J" + "─" * 40 + "\r\n❯ " + buf + "\r\n" + "─" * 40 + "\r\n")
     out.write("  " + ("-- INSERT -- " if mode == "insert" else "") + "bypass permissions on\r\n")
-    out.write("\x1b[2;%dH" % (3 + cur))
+    cols = os.get_terminal_size(fd).columns  # a wrapped text has its cursor on its own last row, like Claude Code
+    out.write("\x1b[%d;%dH" % (2 + (2 + cur) // cols, (2 + cur) % cols + 1))
     out.flush()
 
 
@@ -115,6 +116,8 @@ try:
                     buf, cur, mode = "", 0, "insert"
                 elif ch == "0":
                     cur = 0
+                elif ch == "\x7f":  # Backspace only moves left here, as in Claude Code 2.1.353 (measured, issue #1019)
+                    cur = max(0, cur - 1)
                 elif ch == "D":
                     buf = buf[:cur]
                     cur = max(0, len(buf) - 1) if buf else 0

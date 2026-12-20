@@ -2276,6 +2276,7 @@ bash test/test_listen.sh      # LISTEN UI in a real tmux pane on a private socke
 python3 -m unittest test/test_mesh.py   # fleet-mesh delivery, reopen, decisions log
 python3 -m unittest test/test_wake_splice.py   # typed wakes: input-box guard, and a vim NORMAL-mode fake Claude box gets the whole pointer (#38)
 python3 -m unittest test/test_wake_pointer_pileup.py   # a box that takes pastes but reads empty gets one wake pointer, not one per retry (#618)
+python3 -m unittest test/test_wake_low_pane.py   # a Claude pane too low to show its box grows for one wake and gets its exact layout back; piled-up pointers are cleared, a person's text stays (#1019)
 bash test/test_remote.sh     # fleet remote: sandboxed sshd/firewall stubs, tripwire sudo, private tmux socket; never touches this host
 bash test/test_bootstrap.sh  # fleet bootstrap / curl|bash: throwaway HOME, stub brew and CLIs, tripwire sudo, root script run in a sandbox
 bash test/test_bootstrap_new_person.sh  # a new person: deps, Claude Code cask, own name and GitHub user, no host data, rerun identical, release-tag clone

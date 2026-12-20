@@ -35,6 +35,7 @@ CLEAR_SEC = 4.0  # seconds for the Backspaces to show
 ARROWS = (150, 61, 7)  # arrow keys per batch (3 bytes each); the odd sizes tell the end from a chance same column
 MOVE_SEC = 0.5  # seconds for a batch of arrow keys to show
 STILL_SEC = 0.4  # the box must read the same for this long before our text is taken out from around a person's keys
+MIN_ROWS = 6  # rows a pane needs for Claude Code to draw its box at all (issue #1019)
 TRIES = 3  # attempts when keys are eaten and the box was emptied again
 POLL = 0.03
 MIN_OVERLAP = 8  # characters of the earlier text that must show above a new piece in a scrolled box
@@ -122,10 +123,11 @@ def steps(text):
 
 
 class Box(object):
-    """One read of the input box: cells [(char, row, col)] without blanks, for the solid text and for all of it."""
+    """One read of the input box: cells [(char, row, col)] without blanks, for the solid text and for all of it.
+    ruled: the rule under the box shows, so the cells end where the box does."""
 
-    def __init__(self, solid, every, cut, cursor):
-        self.solid, self.every, self.cut, self.cursor = solid, every, cut, cursor
+    def __init__(self, solid, every, cut, cursor, ruled=False):
+        self.solid, self.every, self.cut, self.cursor, self.ruled = solid, every, cut, cursor, ruled
 
     def views(self):
         return (self.solid, self.every)
@@ -162,7 +164,8 @@ def parse(mesh, screen, cx, cy):
     if first is None:  # the box is taller than the pane: its first rows are above the screen
         first, cut = 0, True
     end = next((r for r in range(cy + 1, len(lines)) if plain[r][:1] == "\u2500" and mesh._is_rule(plain[r])), None)
-    if end is None:
+    ruled = end is not None
+    if not ruled:
         if cut:
             return None
         end = len(lines)
@@ -183,7 +186,7 @@ def parse(mesh, screen, cx, cy):
                     if not dim:
                         solid.append((ch, r, col))
             col += width
-    return Box(solid, every, cut, (cx, cy))
+    return Box(solid, every, cut, (cx, cy), ruled)
 
 
 def _text(cells):
@@ -461,6 +464,8 @@ def send(tmux, mesh, pane, name, text, submit, size, send_piece, vim=False, stil
     text = clean(text)
     if not text.strip() and not pictures:
         raise NotSent("There is nothing to type once control characters are taken out.")
+    if vim and size[1] < MIN_ROWS:  # nothing typed there can be read back (issue #1019)
+        raise NotSent("%s's pane is too low to show its input box, so nothing was typed. Make the pane taller." % name)
     parts = [Picture(p) for p in pictures] + (pieces(text, *size) if text.strip() else [])
     run = Typing(tmux, mesh, pane, send_piece, vim, late)
     for attempt in range(1, TRIES + 1):
