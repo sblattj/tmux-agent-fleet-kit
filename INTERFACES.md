@@ -2846,7 +2846,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   also means no Artifact tool (Artifact tool, #976). `fleet reopen` passes the roster
   model as `--model` (and `fleet desks up --resume` keeps it) only when `modelSource` is `flag`, or the row has no
   `modelSource` (launched before v0.39.0) and its model differs from the mode-off lookup; otherwise launch resolves it
-  again, so the mode reaches a reopened lane. A relaunch prints no kit-default model note.
+  again, so the mode reaches a reopened lane. A desk that comes back takes the `[model]` (or `[model.CLI]`) line that
+  names it, over a saved `kit`, `cost-mode` or `file` model but not a saved `flag` one (issue #1008); a `default` or
+  CLI-wide line, or a worker's, moves no resumed lane. A relaunch prints no kit-default model note.
 - Park: a standing desk parked by `fleet park` or `fleet cleanup --apply` gets roster `idleParked: true` (reopen writes
   false); desks status, desks up, restore and the tick's desks line treat a stamped desk as parked by design whatever
   idle_park says now. Rows without the stamp keep the #143 rule.

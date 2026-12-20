@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- A desk that already ran comes back on the model `roles.toml` names for it (fixes #1008). Before, a new or changed line such as `[model] inbox = "claude-haiku-5-5"` did nothing for it, and nothing said so. Now `fleet desks restart`, `fleet desks up --resume` and `fleet reopen` all use that line, or the desk's line in `[model.codex]` and the like for a desk on another CLI. A model given with `--model` still wins and is still kept on later restarts. Cost mode still picks for a desk with no line of its own. A `default` line, one for a whole CLI, or a worker's still applies to new starts only.
 - The Fleet UI app, from 0.3.0 on, opens fully inside the free part of the screen, so the typing box shows on small and scaled screens too (fixes #1010). Before, it always opened 1400x900, with its bottom edge and the typing box below a shorter screen. It still opens 1400x900 when there is room, now in the middle of the screen.
 - Two messages at once to a parked lane no longer tell the second sender `reopen FAILED: ... has a lifecycle command in progress`: that sender waits for the first start and wakes the lane (refs #1011).
 

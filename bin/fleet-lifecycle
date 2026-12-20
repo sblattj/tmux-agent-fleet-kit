@@ -28,7 +28,8 @@
 #                                     has startFromGoal) starts fresh on its goal, with or without --fresh, and so
 #                                     does a message to it. Not while the fleet is on hold, its folder is missing or
 #                                     its goal file fails fleet-goal check; one that lost its session id is refused (#1011)
-#                                     A reopen keeps the CLI, effort and file/flag model. Claude kit models follow cost mode.
+#                                     A reopen keeps the CLI, effort and file/flag model. Claude kit models follow cost mode,
+#                                     and a desk takes the roles.toml [model] line that names it (#1008).
 #                                     Cost mode on: a claude lane (not a worker whose goal is active)
 #                                     whose last turn's context (input + cache read + cache creation tokens, after the
 #                                     last compact) is over cost_fresh_context_tokens reopens fresh from its handoff

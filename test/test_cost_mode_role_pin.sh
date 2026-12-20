@@ -89,8 +89,8 @@ roles_get() { python3 "$KIT/lib/fleet_roles.py" get model "$@" --cli claude --so
 # ---- the resolver, as the launcher asks it for a resumed kit-sourced lane
 mode_model
 eq "resolver: fresh ROUTE takes its pin" "opus file" "$(roles_get route)"
-eq "resolver: resumed kit ROUTE keeps opus (the pin keeps the preset off)" "opus kit" "$(roles_get route --skip-file-model)"
-eq "resolver: resumed kit DECIDE keeps opus" "opus kit" "$(roles_get decide --skip-file-model)"
+eq "resolver: resumed kit ROUTE takes its pin (#1008)" "opus file" "$(roles_get route --skip-file-model)"
+eq "resolver: resumed kit DECIDE takes its pin" "opus file" "$(roles_get decide --skip-file-model)"
 eq "resolver: resumed kit INBOX (no pin) goes to sonnet" "sonnet cost-mode" "$(roles_get inbox --skip-file-model)"
 eq "resolver: a file default is no pin, a resumed kit DECIDE still follows the mode (#418)" \
   "sonnet cost-mode" "$(FLEET_ROLES_FILE=$DEFAULT roles_get decide --skip-file-model)"
