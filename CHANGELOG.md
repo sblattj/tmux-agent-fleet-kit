@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.41 (2026-12-20)
+
 ### Added
 
 - `fleet export` and `fleet import` move a fleet to another computer in one file: settings, unfinished lanes with their goals, open and tabled calls, saved work (fixes #1012). Both show what they would do and write nothing until `--to FILE` or `--apply`. Only fields on a fixed list travel, and an item with text shaped like a key is held back with the place named. A secret in ordinary words can't be found that way, so read the preview first. Import only goes into a fleet with no lanes or calls, refuses a damaged, newer or unsafe file before it writes, takes back an import that fails part way, and starts nothing: lanes arrive parked and the timers are on hold.
