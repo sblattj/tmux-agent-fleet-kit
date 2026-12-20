@@ -22,6 +22,7 @@ FLEET = os.environ.get("OUTBOX_TEST_FLEET") or str(HERE.parent / "bin" / "fleet"
 AS = str(HERE / "fleet_as.py")
 sys.path.insert(0, str(HERE))
 from lane_env import LANE_ENV  # noqa: E402
+from no_host_tick import no_host_tick  # noqa: E402
 
 OWNER, OTHER, DECIDE, OUTBOX = "lane:worker:LRO1", "lane:worker:LRO2", "lane:decide:DECIDE", "lane:outbox:OUTBOX"
 FULL = ("human", OUTBOX, DECIDE)
@@ -43,8 +44,8 @@ class World(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix="outbox-own-text-")
         cls.t = t = Path(cls.tmp.name)
-        cls.env = {k: v for k, v in os.environ.items() if k not in LANE_ENV and k not in (
-            "TMUX", "TMUX_PANE", "FLEET_OUTBOX_CONFIG", "FLEET_ROLES_FILE", "FLEET_BIN")}
+        cls.env = no_host_tick({k: v for k, v in os.environ.items() if k not in LANE_ENV and k not in (
+            "TMUX", "TMUX_PANE", "FLEET_OUTBOX_CONFIG", "FLEET_ROLES_FILE", "FLEET_BIN")}, str(t))
         cls.env.update(FLEET_STATE=str(t / "state"), FLEET_CONFIG_DIR=str(t / "config"), FLEET_SIDE_WATCH_SPAWN="0",
                        FLEET_TMUX_SOCKET="outbox-own-text-%d" % os.getpid())
         (t / "state").mkdir()
