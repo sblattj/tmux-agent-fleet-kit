@@ -9,6 +9,7 @@ import type {
   CallsState,
   DecideChatPage,
   DecisionsState,
+  DesksState,
   Health,
   InputResult,
   LanesState,
@@ -28,6 +29,7 @@ import burnJson from "../../../test/fixtures/ui/api/burn.json";
 import outboxJson from "../../../test/fixtures/ui/api/outbox.json";
 import decisionsJson from "../../../test/fixtures/ui/api/decisions-recent.json";
 import relayJson from "../../../test/fixtures/ui/api/relay-messages.json";
+import desksJson from "../../../test/fixtures/ui/api/desks.json";
 import decideChatJson from "../../../test/fixtures/ui/api/decide-chat.json";
 
 // JSON imports widen literal unions to string; the fixtures are the contract's examples, so cast through unknown.
@@ -42,10 +44,11 @@ const burn = burnJson as unknown as BurnState;
 const outbox = outboxJson as unknown as OutboxState;
 const decisions = decisionsJson as unknown as DecisionsState;
 const relay = relayJson as unknown as RelayState;
+const desks = desksJson as unknown as DesksState;
 const decideChat = decideChatJson as unknown as DecideChatPage;
 
 /** #989: features health.json does not list until every module is merged; the mock serves them all. */
-export const HOME_FEATURES = ["burn", "outbox", "decisions-recent", "relay-messages", "decide-chat", "answer-version"];
+export const HOME_FEATURES = ["burn", "outbox", "decisions-recent", "relay-messages", "desks", "decide-chat", "answer-version"];
 
 /** The panels' ages count from `at`, so the mock's data is always a few seconds old. */
 function fresh<T extends { at: string | null }>(v: T): T {
@@ -111,6 +114,7 @@ export function createMockApi(): Api {
     outbox: async () => fresh(outbox),
     decisionsRecent: async () => fresh(decisions),
     relayMessages: async () => fresh(relay),
+    desks: async () => fresh(desks),
     decideChat: async (q) => {
       const page = copy(decideChat);
       if (q?.after || q?.before) page.cards = []; // nothing newer and nothing older

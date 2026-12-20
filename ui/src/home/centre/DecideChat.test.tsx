@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ApiError, type AnswerBody, type CallCard, type DecideCard, type InputResult } from "../../api/types";
-import { resetAnswers } from "./CallAnswer";
+import { resetAnswers } from "../answers";
 import { DecideChat, PAGE } from "./DecideChat";
 import { call, chart, everyKind, text } from "./fixtures";
 

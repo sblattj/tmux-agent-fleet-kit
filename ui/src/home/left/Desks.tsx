@@ -1,14 +1,17 @@
 // Left column, above the lanes: the fleet's desks, the ones with a problem first (#989). A healthy desk is one quiet
 // row. Owner: left.
 import type { JSX } from "react";
-import type { LanesState } from "../../api/types";
+import type { DesksState, LanesState, PanelProps } from "../../api/types";
 import { Panel } from "../Panel";
+import { oneLine } from "../right/format";
+import { stateLine } from "../right/RightPanel";
 import "./left.css";
 
 export interface DeskRow {
   name: string;
-  ok: boolean;
-  /** "working", "idle", "not running" */
+  /** null: it can't be told */
+  ok: boolean | null;
+  /** the dot: "working", "waiting", "idle", "parked" or "bad" */
   state: string;
   text: string;
   /** the tab that shows it; null when no tab does */
@@ -19,7 +22,21 @@ const TAB: Record<string, string> = { auth: "cmd", route: "cmd", decide: "cmd", 
 /** A fleet can't work without these, so an empty slot is a problem. The others are optional. */
 const NEEDED = ["route", "decide"];
 
-/** The desks as GET /lanes knows them: which ones there are, and whether each one runs. */
+/** The desks as `fleet desk-view` knows them, in its own order. */
+export function desksFrom(view: NonNullable<DesksState["desks"]>, lanes: LanesState | null): DeskRow[] {
+  const slotOf = new Map(Object.entries(lanes?.desks ?? {}).map(([slot, name]) => [name, slot]));
+  return view.map((d) => {
+    const tab = TAB[slotOf.get(d.name) ?? d.name.toLowerCase()] ?? null;
+    const reason = oneLine(d.reason);
+    if (d.healthy === false) return { name: d.name, ok: false, state: "bad", text: [d.state, reason].filter(Boolean).join(": "), tab };
+    if (d.state !== "live") return { name: d.name, ok: d.healthy, state: "parked", text: d.healthy === null ? ["state unknown", reason].filter(Boolean).join(": ") : d.state, tab };
+    const doing = d.activity === null || d.activity === "unknown" ? "running" : d.activity;
+    const state = doing === "working" || doing === "waiting" ? doing : "idle";
+    return { name: d.name, ok: d.healthy, state, text: doing + (d.unread > 0 ? `, ${d.unread} unread` : ""), tab };
+  });
+}
+
+/** The desks as GET /lanes knows them, for a hub without /desks: which ones there are, and whether each one runs. */
 export function desksOf(lanes: LanesState): DeskRow[] {
   const retired = new Set<string>(lanes.retired ?? []);
   return Object.entries(lanes.desks).flatMap(([slot, name]): DeskRow[] => {
@@ -34,16 +51,18 @@ export function desksOf(lanes: LanesState): DeskRow[] {
   });
 }
 
-export function Desks(p: { lanes: LanesState | null; onOpenTab(tab: string): void }): JSX.Element {
-  const all = p.lanes ? desksOf(p.lanes) : [];
-  const bad = all.filter((d) => !d.ok);
-  const rows = [...bad, ...all.filter((d) => d.ok)];
+export function Desks(p: { view: PanelProps<DesksState>; lanes: LanesState | null; onOpenTab(tab: string): void }): JSX.Element {
+  const view = p.view.data?.desks ?? null;
+  // Without an answer from desk-view (an older hub, a failed read, the first second) the lanes list still says who runs.
+  const all = view ? desksFrom(view, p.lanes) : p.lanes ? desksOf(p.lanes) : [];
+  const rows = [false, null, true].flatMap((ok) => all.filter((d) => d.ok === ok));
+  const known = view !== null || p.lanes !== null;
   return (
     <Panel
       label="Desks"
-      count={p.lanes ? rows.length : null}
-      cmd="fleet ls"
-      note={!p.lanes ? "Loading desks..." : rows.length === 0 ? "No desks are running." : null}
+      count={known ? rows.length : null}
+      cmd={view ? "fleet desk-view" : "fleet ls"}
+      note={view ? stateLine(p.view, true, rows.length ? null : "No desks are running.") : !known ? "Loading desks..." : rows.length ? null : "No desks are running."}
     >
       <ul className="left-list">
         {rows.map((d) => {

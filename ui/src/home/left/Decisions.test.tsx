@@ -4,9 +4,15 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { recordingApi } from "../../compose/fakeApi";
 import type { Api } from "../../api/client";
 import { ApiError, type Call, type CallsState } from "../../api/types";
-import { MOVED_MS, Waiting } from "./Waiting";
+import type { DecisionRow } from "../../api/types";
+import { withVersion } from "../../api/types";
+import { resetAnswers } from "../answers";
+import { Decisions, MOVED_MS } from "./Decisions";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetAnswers();
+});
 
 const call = (n: number, over: Partial<Call> = {}): Call => ({
   id: `Q${n}`, num: String(n), from: "demo-docs", at: "2026-11-30T19:10:00Z", question: `Ship page ${n} now?`,
@@ -18,7 +24,14 @@ const call = (n: number, over: Partial<Call> = {}): Call => ({
 });
 const state = (...calls: Call[]): CallsState => ({ rev: "r", decide: "DECIDE", calls });
 
-function setup(calls: CallsState | null, over: Partial<Api> = {}) {
+const past = (n: number, over: Partial<DecisionRow> = {}): DecisionRow => ({
+  id: `Q${n}`, at: "2026-11-29T10:00:00Z", date: "29 Nov", pick: "a", kind: "pick", question: `Use the blue door ${n}?`, answer: "a", asker: "demo-docs", ...over,
+});
+const answered = (rows: DecisionRow[] | null, error: string | null = null) => ({
+  data: rows && { rev: "d", at: "2026-11-30T20:00:00Z", ageSec: 1, loading: false, stale: false, error: null, decisions: rows }, error, unsupported: false, ageS: 1,
+});
+
+function setup(calls: CallsState | null, over: Partial<Api> = {}, done = answered([])) {
   // What the hub types: the call's number and the letter.
   const answer: Api["answer"] = (id, body) =>
     Promise.resolve({ ok: true, typed: id.slice(1) + ("letter" in body ? body.letter : "") });
@@ -26,7 +39,13 @@ function setup(calls: CallsState | null, over: Partial<Api> = {}) {
   const opened: string[] = [];
   const reloads: number[] = [];
   const el = (c: CallsState | null) => (
-    <Waiting calls={c} api={api} onOpenCall={(id) => opened.push(id)} onStale={() => reloads.push(1)} />
+    <Decisions
+      calls={c}
+      answered={done}
+      post={(call, body) => api.answer(call.id, withVersion(body, call.version))}
+      onOpen={(key) => opened.push(key)}
+      onStale={() => reloads.push(1)}
+    />
   );
   const r = render(el(calls));
   return { seen, opened, reloads, show: (c: CallsState | null) => r.rerender(el(c)) };
@@ -35,10 +54,10 @@ const rec = (n: number) => document.querySelector<HTMLButtonElement>(`[data-wait
 const question = (n: number) => document.querySelector<HTMLButtonElement>(`[data-waiting="Q${n}"] .wait-q`)!;
 const note = () => screen.getByRole("status").textContent;
 
-describe("Waiting", () => {
-  test("one line per call: the question and its rec with an arrow, under the real verb", () => {
+describe("Decisions", () => {
+  test("a row per call: its summary and its rec with an arrow, under the real verb", () => {
     setup(state(call(1), call(2)));
-    expect(screen.getByRole("heading", { name: "Waiting on you · 2" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Decisions · 2 open" })).toBeTruthy();
     expect(screen.getByText("fleet decisions lr")).toBeTruthy();
     expect(question(1).textContent).toBe("Ship page 1 now?");
     expect(rec(1).textContent).toBe("yes, today→");
@@ -61,7 +80,7 @@ describe("Waiting", () => {
     await waitFor(() => expect(rec(1).textContent).toBe("sent 1b"));
     fireEvent.click(rec(1));
     expect(t.seen.length).toBe(1);
-    expect(t.opened).toEqual(["Q1"]);
+    expect(t.opened).toEqual(["call:Q1"]);
   });
 
   test("the sent line outlives the row", async () => {
@@ -120,7 +139,7 @@ describe("Waiting", () => {
     await waitFor(() => expect(note()).toBe("Q1: the hub did not reply, so 1b may or may not have been sent. Check DECIDE."));
     fireEvent.click(rec(1));
     expect(t.seen.length).toBe(1);
-    expect(t.opened).toEqual(["Q1"]);
+    expect(t.opened).toEqual(["call:Q1"]);
   });
 
   test.each([
@@ -133,7 +152,7 @@ describe("Waiting", () => {
     expect(rec(1).getAttribute("aria-label")).toBe(`Open Q1 to answer it, ${why}. Recommended b: yes, today`);
     fireEvent.click(rec(1));
     expect(t.seen).toEqual([]);
-    expect(t.opened).toEqual(["Q1"]);
+    expect(t.opened).toEqual(["call:Q1"]);
   });
 
   test("a call with no rec says so and opens its card", () => {
@@ -141,13 +160,13 @@ describe("Waiting", () => {
     expect(rec(1).textContent).toBe("no rec");
     fireEvent.click(rec(1));
     expect(t.seen).toEqual([]);
-    expect(t.opened).toEqual(["Q1"]);
+    expect(t.opened).toEqual(["call:Q1"]);
   });
 
   test("clicking the question opens the card and answers nothing", () => {
     const t = setup(state(call(1)));
     fireEvent.click(question(1));
-    expect(t.opened).toEqual(["Q1"]);
+    expect(t.opened).toEqual(["call:Q1"]);
     expect(t.seen).toEqual([]);
   });
 
@@ -169,21 +188,22 @@ describe("Waiting", () => {
     await waitFor(() => expect(t.seen.length).toBe(1));
   });
 
-  test("focus and hover show the full question and the rec's downside; Escape hides them", () => {
-    const long = "Should the demo site move to the new theme before the review, " + "or after it, ".repeat(20) + "end?";
-    setup(state(call(1, { question: long })));
-    expect(screen.queryByRole("tooltip")).toBeNull();
-    fireEvent.focus(question(1));
-    const tip = screen.getByRole("tooltip");
-    expect(tip.textContent).toContain(long);
-    expect(tip.textContent).toContain("b) yes, today");
-    expect(tip.textContent).toContain("downside: no review");
-    expect(tip.textContent).toContain("from demo-docs");
-    expect(question(1).getAttribute("aria-describedby")).toBe(tip.id);
-    fireEvent.keyDown(question(1), { key: "Escape" });
-    expect(screen.queryByRole("tooltip")).toBeNull();
-    fireEvent.mouseOver(rec(1));
-    expect(screen.getByRole("tooltip")).toBeTruthy();
+  test("every open call is listed, however many there are and whatever happens to the answered ones", () => {
+    const many = Array.from({ length: 30 }, (_, i) => call(i + 1));
+    setup(state(...many), {}, answered(null, "the demo file is damaged"));
+    expect(document.querySelectorAll("[data-waiting]").length).toBe(30);
+    expect(screen.getByText("Can't read it: the demo file is damaged")).toBeTruthy();
+  });
+
+  test("answered calls come below, without a date, and fold after five", () => {
+    setup(state(call(1)), {}, answered([past(1), ...Array.from({ length: 7 }, (_, i) => past(i + 20))]));
+    const rows = () => [...document.querySelectorAll<HTMLElement>(".done-row")];
+    expect(rows().map((r) => r.dataset.item)).toEqual([20, 21, 22, 23, 24].map((n) => `call:Q${n}`)); // Q1 is open: listed once
+    expect(rows()[0]!.textContent).toBe("Use the blue door 20?picked a");
+    expect(document.body.textContent).not.toMatch(/Nov|2026/);
+    fireEvent.click(screen.getByRole("button", { name: "Show all 7 answered calls" }));
+    expect(rows().length).toBe(7);
+    expect(screen.getByText("fleet decisions recent")).toBeTruthy();
   });
 
   test("question text is shown as text, never as HTML", () => {

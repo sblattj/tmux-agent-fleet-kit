@@ -38,6 +38,7 @@ export const CHAT_MS = 1000;
 export const OUTBOX_MS = 5000;
 export const DECISIONS_MS = 5000;
 export const RELAY_MS = 5000;
+export const DESKS_MS = 5000;
 export const BURN_MS = 15_000;
 
 export interface HomeProps {
@@ -116,6 +117,7 @@ export function Home(p: HomeProps): JSX.Element {
   const outbox = useRoute(() => api.outbox(), OUTBOX_MS);
   const decisions = useRoute(() => api.decisionsRecent(20), DECISIONS_MS);
   const relay = useRoute(() => api.relayMessages(20), RELAY_MS);
+  const desks = useRoute(() => api.desks(), DESKS_MS);
   const chat = useDecideChat(api);
 
   const [now, setNow] = useState(() => Date.now());
@@ -237,7 +239,7 @@ export function Home(p: HomeProps): JSX.Element {
           </button>
         </header>
         <Decisions calls={p.calls} answered={panelProps(decisions, now)} post={post} held={held} onOpen={open} onStale={reload} />
-        <Desks lanes={p.lanes} onOpenTab={p.onOpenTab} />
+        <Desks view={panelProps(desks, now)} lanes={p.lanes} onOpenTab={p.onOpenTab} />
         <Lanes lanes={p.lanes} calls={p.calls} onOpenLane={openLane} />
         {p.calls && <Tools calls={p.calls} api={api} />}
       </aside>

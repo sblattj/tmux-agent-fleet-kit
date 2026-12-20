@@ -83,8 +83,10 @@ describe("a new call", () => {
     await next([...fixture.calls, fresh]);
     expect(shown.map((n) => [n.title, n.body, n.tag])).toEqual([["DECISIONS: Q910 from demo-api", "x".repeat(180), "Q910"]]);
     act(() => shown[0]!.onclick!());
-    const full = within(document.querySelector('[data-layout="home"]') as HTMLElement).getByRole("region", { name: "Q910 in full" });
-    expect(within(full).getByRole("article", { name: "call Q910" })).toBeTruthy();
+    const full = document.querySelector<HTMLElement>('[data-layout="home"] .item')!;
+    expect(full.dataset.kept).toBe("true");
+    expect(within(full).getByRole("heading", { name: "Q910" })).toBeTruthy();
+    expect(full.textContent).toContain("x".repeat(300));
     expect(shown[0]!.closed).toBe(true);
     await next([...fixture.calls, fresh]);
     expect(shown.length).toBe(1);

@@ -139,6 +139,14 @@ class TestSameAsTheCli(PanelCase):
         assert_shape(self, body, example("relay-messages"), NULLABLE["relay-messages"])
         self.assertEqual(self.ready(panels.relay_messages, 10 ** 6)["messages"], want[:panels.LIMIT_MAX])
 
+    def test_desks(self):
+        want = self.cli("desk-view", "--json")
+        self.assertTrue(want)
+        body = self.ready(panels.desks)
+        self.assertEqual([(d["name"], d["state"], d["healthy"]) for d in body["desks"]],
+                         [(d["name"], d["state"], d["healthy"]) for d in want])
+        assert_shape(self, body, example("desks"), NULLABLE["desks"])
+
     def test_outbox_as_the_human(self):
         """The hub runs as the human, so the read is made under a detached parent, as a lane sees less (#777)."""
         body = os.path.join(self.tmp, "body.md")
@@ -331,7 +339,7 @@ class TestHub(PanelCase):
         self.hang_relay()
         self.break_outbox()
         with self.hub() as h:
-            for p in ("burn", "outbox", "decisions/recent", "relay/messages"):
+            for p in ("burn", "outbox", "decisions/recent", "relay/messages", "desks"):
                 self.assertEqual(h.get("/api/v1/" + p, token=False)[0], 403, p)
 
             def body(path):

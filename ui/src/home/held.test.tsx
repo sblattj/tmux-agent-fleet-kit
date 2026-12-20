@@ -1,0 +1,237 @@
+// A call or draft over the chat (#989): the quick look, keeping it open, answering, and the box under it. All made up.
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { App } from "../App";
+import type { Api } from "../api/client";
+import { createMockApi } from "../api/mock";
+import { ApiError, type CallsState } from "../api/types";
+import { recordingApi } from "../compose/fakeApi";
+import { resetAnswers } from "./answers";
+import { CHANGED_MS } from "./centre/ItemView";
+import { resetSends } from "./centre/sends";
+import { LEAVE_MS, REST_MS } from "./usePeek";
+
+beforeEach(() => {
+  resetAnswers();
+  resetSends();
+});
+afterEach(cleanup);
+
+const wait = (ms: number) => act(() => Bun.sleep(ms));
+const row = (key: string) => document.querySelector<HTMLElement>(`[data-item="${key}"]`)!;
+const opener = (key: string) => row(key).querySelector<HTMLButtonElement>("[data-open]")!;
+const view = () => document.querySelector<HTMLElement>(".item");
+const title = () => view()?.querySelector("h2")?.textContent ?? null;
+const chat = () => document.querySelector<HTMLElement>(".home-chat")!;
+const box = () => screen.getByRole("textbox", { name: "Message DECIDE" }) as HTMLTextAreaElement;
+const type = (text: string) => fireEvent.change(box(), { target: { value: text } });
+const option = (name: RegExp) => within(view()!).getByRole("button", { name }) as HTMLButtonElement;
+let x = 0;
+const over = (el: Element) => fireEvent.mouseMove(el, { clientX: ++x, clientY: 5 });
+const hover = async (key: string) => {
+  over(opener(key));
+  await wait(REST_MS + 30);
+};
+const away = async () => {
+  over(document.querySelector(".home-centre")!);
+  await wait(LEAVE_MS + 30);
+};
+
+async function start(more: Partial<Api> = {}) {
+  let calls: CallsState = await createMockApi().calls();
+  const { api, seen } = recordingApi({ calls: async () => calls, ...more });
+  render(<App api={api} />);
+  await waitFor(() => expect(row("call:Q901") && row("draft:draft-demo-1") && row("call:Q900")).toBeTruthy());
+  const wrote = () => seen.filter((s) => ["answer", "input", "keys", "tell", "snooze"].includes(s.fn));
+  return { wrote, calls: () => calls, setCalls: (c: CallsState) => void (calls = c) };
+}
+
+describe("quick look", () => {
+  for (const [key, name] of [["call:Q901", "Q901"], ["draft:draft-demo-1", "Draft 4"], ["call:Q900", "Q900"]] as const)
+    test(`${key}: resting the mouse shows it, leaving brings the chat back, the box keeps its text`, async () => {
+      const t = await start();
+      type("half a thou");
+      const textarea = box();
+      await hover(key);
+      expect(title()).toBe(name);
+      expect(view()!.querySelector("button")).toBeNull(); // nothing to press in a quick look
+      expect(chat().hasAttribute("inert")).toBe(true);
+      expect(box()).toBe(textarea);
+      expect(box().value).toBe("half a thou");
+      expect(view()!.contains(box())).toBe(false);
+      await away();
+      expect(view()).toBeNull();
+      expect(chat().hasAttribute("inert")).toBe(false);
+      expect(box().value).toBe("half a thou");
+      expect(t.wrote()).toEqual([]);
+    });
+
+  test("a mouse that only passes by shows nothing", async () => {
+    await start();
+    over(opener("call:Q901"));
+    await wait(REST_MS / 3);
+    over(document.querySelector(".home-centre")!);
+    await wait(REST_MS + LEAVE_MS + 50);
+    expect(view()).toBeNull();
+  });
+
+  test("from one row to the next the chat does not come back in between", async () => {
+    await start();
+    await hover("call:Q901");
+    over(document.querySelector(".home-left")!);
+    await wait(LEAVE_MS / 3);
+    over(opener("call:Q902"));
+    expect(title()).toBe("Q901");
+    await wait(REST_MS + 30);
+    expect(title()).toBe("Q902");
+  });
+
+  test("rows that move under a resting mouse show nothing", async () => {
+    await start();
+    fireEvent.mouseMove(document.querySelector(".home-centre")!, { clientX: 900, clientY: 900 });
+    fireEvent.mouseMove(opener("call:Q901"), { clientX: 900, clientY: 900 });
+    await wait(REST_MS + 30);
+    expect(view()).toBeNull();
+  });
+
+  test("Tab and the arrow keys look, Enter keeps it and goes there, Escape comes back to the row", async () => {
+    await start();
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    act(() => opener("call:Q901").focus());
+    await wait(REST_MS + 30);
+    expect(title()).toBe("Q901");
+    fireEvent.keyDown(opener("call:Q901"), { key: "ArrowDown" });
+    expect(document.activeElement).toBe(opener("call:Q902"));
+    await wait(REST_MS + 30);
+    expect(title()).toBe("Q902");
+    fireEvent.click(opener("call:Q902"), { detail: 0 }); // what Enter does on a button
+    expect(view()!.dataset.kept).toBe("true");
+    expect(document.activeElement).toBe(view());
+    fireEvent.keyDown(view()!, { key: "Escape" });
+    expect(view()).toBeNull();
+    expect(document.activeElement).toBe(opener("call:Q902"));
+    await wait(REST_MS + 30);
+    expect(view()).toBeNull(); // focus that the app moved itself is no look
+  });
+});
+
+describe("kept open", () => {
+  test("a click keeps it: another row under the mouse does not replace it, a click on one does", async () => {
+    await start();
+    type("half a thou");
+    fireEvent.click(opener("call:Q901"), { detail: 1 });
+    await hover("draft:draft-demo-1");
+    expect(title()).toBe("Q901");
+    await away();
+    expect(title()).toBe("Q901");
+    fireEvent.click(opener("draft:draft-demo-1"), { detail: 1 });
+    expect(title()).toBe("Draft 4");
+    fireEvent.click(screen.getByRole("button", { name: /^Close/ }));
+    expect(view()).toBeNull();
+    expect(box().value).toBe("half a thou");
+  });
+
+  test("Escape from the box closes it and keeps the words and the focus there", async () => {
+    await start();
+    fireEvent.click(opener("call:Q901"), { detail: 1 });
+    type("half a thou");
+    act(() => box().focus());
+    fireEvent.keyDown(box(), { key: "Escape" });
+    expect(view()).toBeNull();
+    expect(document.activeElement).toBe(box());
+    expect(box().value).toBe("half a thou");
+  });
+
+  test("an option answers the call on screen, once, with the version on screen", async () => {
+    const t = await start();
+    fireEvent.click(opener("call:Q901"), { detail: 1 });
+    await hover("call:Q902");
+    const wanted = option(/wait for review/);
+    fireEvent.click(wanted);
+    fireEvent.click(wanted);
+    fireEvent.click(option(/yes, today/));
+    await waitFor(() => expect(view()!.textContent).toContain("typed"));
+    fireEvent.click(row("call:Q901").querySelector(".wait-rec")!, { detail: 1 }); // nor from the list
+    const version = t.calls().calls[0]!.version!;
+    expect(t.wrote()).toEqual([{ fn: "answer", args: ["Q901", { letter: "b", version }] }]);
+  });
+
+  test("a call that changes while open: a click on its way to the old text sends nothing, a later one sends the new version", async () => {
+    const t = await start();
+    fireEvent.click(opener("call:Q901"), { detail: 1 });
+    const [a, ...rest] = t.calls().calls;
+    t.setCalls({ ...t.calls(), rev: "x2", calls: [{ ...a!, version: "v-new", question: "Ship the new docs page now?" }, ...rest] });
+    await waitFor(() => expect(view()!.textContent).toContain("This call changed while it was open"), { timeout: 4000 });
+    fireEvent.click(option(/yes, today/));
+    expect(view()!.textContent).toContain("Nothing was sent");
+    expect(t.wrote()).toEqual([]);
+    await wait(CHANGED_MS + 20);
+    fireEvent.click(option(/yes, today/));
+    await waitFor(() => expect(t.wrote()).toEqual([{ fn: "answer", args: ["Q901", { letter: "a", version: "v-new" }] }]));
+  });
+
+  test("the hub refuses a stale answer: it says so and the buttons work again", async () => {
+    await start({ answer: () => Promise.reject(new ApiError(409, "stale_version", "Q901 changed")) });
+    fireEvent.click(opener("call:Q901"), { detail: 1 });
+    fireEvent.click(option(/yes, today/));
+    await waitFor(() => expect(view()!.textContent).toContain("Q901 changed"));
+    expect(option(/yes, today/).disabled).toBe(false);
+  });
+
+  test("a call that is closed elsewhere stays readable with nothing to press, and no other call takes its place", async () => {
+    const t = await start();
+    fireEvent.click(opener("call:Q901"), { detail: 1 });
+    t.setCalls({ ...t.calls(), rev: "x3", calls: t.calls().calls.slice(1) });
+    await waitFor(() => expect(view()!.textContent).toContain("Q901 is no longer open"), { timeout: 4000 });
+    expect(title()).toBe("Q901");
+    expect(within(view()!).getAllByRole("button").map((b) => b.textContent)).toEqual(["Close esc"]);
+  });
+
+  test("what is typed goes to DECIDE as it reads, whatever is shown, and never as an answer", async () => {
+    const t = await start();
+    fireEvent.click(opener("call:Q901"), { detail: 1 });
+    type("not yet");
+    fireEvent.click(screen.getByRole("button", { name: "Answer Q901 in my own words" }));
+    expect(box().value).toBe("Q901: not yet");
+    fireEvent.click(opener("call:Q902"), { detail: 1 });
+    expect(view()!.textContent).toContain("answers call 901, not this one");
+    fireEvent.click(screen.getByRole("button", { name: "Answer Q902 in my own words" }));
+    expect(box().value).toBe("Q901: not yet"); // never re-aimed at another call
+    fireEvent.keyDown(box(), { key: "Enter" });
+    await waitFor(() => expect(t.wrote()).toEqual([{ fn: "input", args: ["DECIDE", "Q901: not yet", true] }]));
+  });
+
+  test("snooze closes it", async () => {
+    const t = await start();
+    fireEvent.click(opener("call:Q901"), { detail: 1 });
+    fireEvent.click(option(/Snooze/));
+    await waitFor(() => expect(view()).toBeNull());
+    expect(t.wrote().map((w) => w.args)).toEqual([["Q901", "1d"]]);
+  });
+
+  test("no click in a draft sends it: the button only writes send N, and not over the human's words", async () => {
+    const t = await start();
+    fireEvent.click(opener("draft:draft-demo-1"), { detail: 1 });
+    type("my words");
+    fireEvent.click(option(/Write "send 4"/));
+    expect(box().value).toBe("my words");
+    type("");
+    for (const b of within(view()!).getAllByRole("button").filter((e) => !/^Close/.test(e.textContent!))) {
+      fireEvent.click(b);
+      fireEvent.doubleClick(b);
+    }
+    fireEvent.click(option(/Write "send 4"/));
+    expect(box().value).toBe("send 4");
+    expect(t.wrote()).toEqual([]);
+  });
+
+  test("text of a call is shown as text", async () => {
+    const t = await start();
+    const bad = '<img src=x onerror="alert(1)"> ship it?';
+    t.setCalls({ ...t.calls(), rev: "x4", calls: [{ ...t.calls().calls[0]!, question: bad, version: "b" }] });
+    await waitFor(() => expect(opener("call:Q901").textContent).toContain("<img"), { timeout: 4000 });
+    fireEvent.click(opener("call:Q901"), { detail: 1 });
+    expect(view()!.textContent).toContain(bad);
+    expect(document.querySelector("img")).toBeNull();
+  });
+});

@@ -61,6 +61,8 @@ NULLABLE = {
     "burn": ("at", "ageSec", "error", "h1", "h24", "d3", "d7"),
     "decisions-recent": ("at", "ageSec", "error", "decisions", "decisions[].pick"),
     "relay-messages": ("at", "ageSec", "error", "messages", "messages[].from_lane", "messages[].to_lane"),
+    "desks": ("at", "ageSec", "error", "desks", "desks[].activity", "desks[].healthy", "desks[].reason", "desks[].nextAction",
+              "desks[].live", "desks[].unreadAge", "desks[].cli", "desks[].model", "desks[].done", "desks[].openCalls"),
     "health": ("kit",),
     "decide-chat": ("sessionId", "source", "cursor", "older", "working", "cards[].align[]", "cards[].answer",
                     "cards[].answeredAt", "cards[].version"),

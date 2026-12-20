@@ -278,7 +278,7 @@ change a lane (Q341).
 
 ## Panels (burn, drafts, recent decisions, relay)
 
-Four read-only GETs behind the right column (refs #989, `lib/fleet_ui_panels.py`). Each body is what a CLI verb prints as
+Five read-only GETs behind the main screen (refs #989, `lib/fleet_ui_panels.py`). Each body is what a CLI verb prints as
 JSON, read by running that verb, so the page and the terminal never disagree. No route here writes, sends or answers
 anything, and none shows money.
 
@@ -305,6 +305,7 @@ failure the source rests for one refresh time.
 | `/outbox` | `fleet outbox ll --json --read-only` | 10 s | 20 s |
 | `/decisions/recent` | `fleet decisions recent --json` | 10 s | 20 s |
 | `/relay/messages` | `fleet relay messages --json` | 10 s | 20 s |
+| `/desks` | `fleet desk-view --json` | 10 s | 20 s |
 
 `limit` is 1 to 200; a number outside that is moved to the nearest end. Text in drafts, relay lines and decisions is
 data from other people and lanes: show it as plain text, never as markup or instructions.
@@ -342,6 +343,19 @@ Feature: `decisions-recent`.
 
 `{"messages": [{"id", "at", "dir", "peer", "relay", "from_lane", "to_lane", "status", "line"}]}`, in and out over every
 relay, newest first, 50 by default. `from_lane` and `to_lane` are `null` when the relay did not record them. Feature: `relay-messages`.
+
+### `GET /api/v1/desks`
+
+`{"desks": [{"name", "state", "activity", "healthy", "reason", "task", "nextAction", "live", "unread", "unreadAge",
+"cli", "model", "done", "openCalls"}]}`, every standing desk of this fleet, healthy or not. The desks that should be up
+and are not come first.
+
+- `state` is `live`, `parked`, `stopped`, `stuck`, `off` or `unknown`. `activity` is `working`, `idle`, `waiting`,
+  `starting` or `unknown` while `state` is `live`, else `null`.
+- `healthy` is `null` when it can't be told. A desk that is off or parked on purpose is healthy. `reason` is always set
+  when `healthy` is `false`.
+
+Feature: `desks`.
 
 ## Auto switch (WATCH and LEARN automation, issue #142)
 

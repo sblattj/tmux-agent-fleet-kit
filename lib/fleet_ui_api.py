@@ -21,6 +21,7 @@ keeps its function signature. A function named in its module's STUBS tuple raise
   fleet_ui_panels.outbox(ctx)                                GET  /api/v1/outbox
   fleet_ui_panels.decisions_recent(ctx, limit)               GET  /api/v1/decisions/recent
   fleet_ui_panels.relay_messages(ctx, limit)                 GET  /api/v1/relay/messages
+  fleet_ui_panels.desks(ctx)                                 GET  /api/v1/desks
   fleet_ui_decide_chat.chat(ctx, after, before, limit)       GET  /api/v1/decide/chat
 
 A routed module that is not in lib/ yet counts as a stub too: 501, and no feature (refs #989).
@@ -103,6 +104,7 @@ ROUTES = [
      lambda m, q, b: (_int(q.get("limit"), 20, 1, 200),)),
     ("GET", r"/relay/messages", "relay-messages", "fleet_ui_panels", "relay_messages",
      lambda m, q, b: (_int(q.get("limit"), 50, 1, 200),)),
+    ("GET", r"/desks", "desks", "fleet_ui_panels", "desks", lambda m, q, b: ()),
     ("GET", r"/decide/chat", "decide-chat", "fleet_ui_decide_chat", "chat",
      lambda m, q, b: (q.get("after"), q.get("before"), _int(q.get("limit"), 60, 1, 500))),
 ]

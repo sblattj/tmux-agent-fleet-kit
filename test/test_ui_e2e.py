@@ -13,7 +13,8 @@ Browser tier (local only, skipped unless FLEET_UI_E2E_BROWSER names a Chromium-f
   a headless test instance with its own --user-data-dir and a free debugging port, stopped on exit. It loads /app/,
   screenshots CMD, MTR, LRN and one lane tab, checks that DECIDE's chat keeps at least half its pane under several
   open call cards (pixel heights printed), then answers a call, types into a lane and tells ROUTE through the page. On
-  the first screen it clicks a recommendation whose call has changed: refused on screen, nothing typed.
+  the first screen it clicks a recommendation whose call has changed: refused on screen, nothing typed. It also opens
+  a long call and a draft there by hover and by click, in a large and a small window: the message box is never covered.
   Never point it at the browser you browse with.
 
     FLEET_UI_E2E_BROWSER=/path/to/chromium FLEET_UI_E2E_SHOTS=/tmp/fleet-ui-shots \\
@@ -47,7 +48,7 @@ import fleet_ui  # noqa: E402
 BROWSER = os.environ.get("FLEET_UI_E2E_BROWSER", "")
 SHOTS = os.environ.get("FLEET_UI_E2E_SHOTS", "")
 FEATURES = ["lanes", "transcript", "screen", "input", "keys", "calls", "answer", "auth", "tell", "auto",
-            "answer-version", "decide-chat", "burn", "outbox", "decisions-recent", "relay-messages"]
+            "answer-version", "decide-chat", "burn", "outbox", "decisions-recent", "relay-messages", "desks"]
 
 
 def dist_built():
@@ -611,6 +612,102 @@ class TestBrowser(Base):
             b.cdp.wait("/sent 901a/.test(document.querySelector('[data-waiting=\"Q901\"]').textContent)")
             self.assertEqual(b.posts("/calls/Q901/answer")[2:], [{"letter": "a", "version": new}])
             self.assertEqual(len(typed()), 1)
+
+    def test_a_call_or_draft_over_the_chat_never_covers_the_message_box(self):
+        """The first screen (#989): hover shows the whole thing over the chat, a click keeps it, the box stays usable."""
+        b = self.browser
+        self.edit_call("Q901", at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 1500)),
+                       question="Made-up background line about the docs page. " * 120 + "Ship the docs page now? "
+                                "(a, rec) yes, ship it " + "with the new index and the old links kept " * 4 + "(b) wait")
+        body = os.path.join(self.tmp, "draft.md")
+        with open(body, "w") as f:
+            f.write("made-up words for the garden plan " * 8 + "\n")
+        subprocess.run([os.path.join(os.path.dirname(LIB), "bin", "fleet"), "outbox", "add", "draft-demo", "--app", "teams",
+                        "--thread", "t-demo", "--chat", "Robin", "--topic", "Garden plan", "--text-file", body, "--from",
+                        "demo-api"], env=self.env, check=True, stdout=subprocess.DEVNULL, timeout=60)
+        box = ".home textarea"
+        state = """(() => {
+            const box = document.querySelector('.home textarea'), r = box.getBoundingClientRect();
+            const on = (x, y) => document.elementFromPoint(x, y) === box;
+            const item = document.querySelector('.item'), i = item && item.getBoundingClientRect();
+            const full = item && item.querySelector('.item-full');
+            return {name: item && item.querySelector('h2').textContent, kept: item && item.dataset.kept === 'true',
+                    text: box.value, inside: r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth,
+                    top: on(r.x + r.width / 2, r.y + 3) && on(r.x + r.width / 2, r.bottom - 3) && on(r.x + 3, r.y + r.height / 2),
+                    above: !item || i.bottom <= r.top + 1, fullPx: full && full.clientHeight,
+                    scrolls: full && full.scrollHeight > full.clientHeight,
+                    page: document.documentElement.scrollHeight <= innerHeight};
+        })()"""
+
+        def hover(selector):
+            at = b.cdp.eval("(() => { const e = document.querySelector(%s); e.scrollIntoView({block: 'nearest'}); "
+                            "const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()"
+                            % json.dumps(selector))
+            for dx in (0, 2):
+                b.cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": at[0] + dx, "y": at[1]})
+
+        def check(name, kept, text, where):
+            m = b.cdp.eval(state)
+            self.assertEqual((m["name"], bool(m["kept"]), m["text"]), (name, kept, text), where)
+            for k in ("inside", "top", "above", "page"):
+                self.assertTrue(m[k], "%s: %s %s" % (where, k, m))
+            return m
+
+        call, draft = '[data-item="call:Q901"] [data-open]', '[data-item="draft:draft-demo"] [data-open]'
+        with self.hub() as h:
+            b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+            b.cdp.call("Network.enable")
+            for sel in (call, draft, box):
+                b.cdp.wait("!!document.querySelector(%s)" % json.dumps(sel))
+            text = ""
+            for width, height in ((1440, 900), (1000, 560), (760, 420)):
+                size = "%dx%d" % (width, height)
+                b.cdp.call("Emulation.setDeviceMetricsOverride",
+                           {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+                time.sleep(0.4)
+                lines = b.cdp.eval("[...document.querySelectorAll('[data-item] .two-lines')].map(e => "
+                                   "e.getBoundingClientRect().height / parseFloat(getComputedStyle(e).lineHeight))")
+                self.assertGreaterEqual(len(lines), 3 + EXTRA_CALLS)
+                self.assertLessEqual(max(lines), 2.05, size)
+                for sel, kind in ((call, "call"), (draft, "draft")):
+                    if not b.cdp.eval("(() => { const e = document.querySelector(%s); return !!e && e.offsetParent !== null; "
+                                      "})()" % json.dumps(sel)):
+                        self.fail("no %s row at %s" % (kind, size))
+                    hover(sel)
+                    b.cdp.wait("!!document.querySelector('.item')")
+                    name = b.cdp.eval("document.querySelector('.item h2').textContent")
+                    m = check(name, False, text, "hover %s %s" % (kind, size))
+                    if kind == "call":
+                        self.assertEqual(name, "Q901")
+                        self.assertTrue(m["scrolls"], m)
+                        self.assertGreater(m["fullPx"], 40, "some of the full text shows at " + size)
+                    b.shot(os.path.join(self.shots, "fleet-ui-home-%s-hover-%s.png" % (kind, size)))
+                    b.mouse(box)  # off the row: the chat is back and the box has the keys
+                    b.cdp.wait("!document.querySelector('.item')")
+                    b.mouse(sel)
+                    b.cdp.wait("document.querySelector('.item')?.dataset.kept === 'true'")
+                    b.type_into(box, "x")
+                    text += "x"
+                    check(name, True, text, "kept %s %s" % (kind, size))
+                    b.shot(os.path.join(self.shots, "fleet-ui-home-%s-kept-%s.png" % (kind, size)))
+                    if kind == "call":  # every option can be reached with the mouse
+                        b.cdp.eval("document.querySelector('.item-option:last-child').scrollIntoView({block: 'nearest'})")
+                        self.assertTrue(b.cdp.eval(
+                            "(() => { const e = document.querySelector('.item-option:last-child'), r = "
+                            "e.getBoundingClientRect(); return e.contains(document.elementFromPoint(r.x + r.width / 2, "
+                            "r.y + r.height / 2)); })()"), size)
+                    b.mouse(".item-top button")
+                    b.cdp.wait("!document.querySelector('.item')")
+                    check(None, False, text, "closed %s %s" % (kind, size))
+            self.assertEqual(b.posts("/calls/Q901/answer"), [])
+            self.assertEqual(b.posts("/input"), [])
+            b.mouse(call)
+            b.cdp.wait("document.querySelector('.item')?.dataset.kept === 'true'")
+            b.mouse(".item-option-rec")
+            self.wait_for(lambda: any("901a" in ln for ln in self.panes()["%3"]["lines"]), "901a typed into DECIDE's pane")
+            self.assertEqual(len(b.posts("/calls/Q901/answer")), 1)
+            self.assertEqual(b.cdp.eval("document.querySelector('.home textarea').value"), text)
+            self.assertEqual(b.errors(), [])
 
     def test_half_typed_text_stays_with_its_lane_and_its_call(self):
         """Issue #992, with a real mouse and real keys."""

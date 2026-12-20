@@ -397,6 +397,23 @@ export interface RelayRow {
   line: string;
 }
 
+export interface DeskViewRow {
+  name: string;
+  state: "live" | "parked" | "stopped" | "stuck" | "off" | "unknown";
+  /** null unless `state` is "live" */
+  activity: "working" | "idle" | "waiting" | "starting" | "unknown" | null;
+  /** null when it can't be told; a desk that is off or parked on purpose is healthy */
+  healthy: boolean | null;
+  reason: string | null;
+  task: string;
+  unread: number;
+}
+
+/** GET /api/v1/desks */
+export interface DesksState extends PanelState {
+  desks: DeskViewRow[] | null;
+}
+
 /** GET /api/v1/relay/messages?limit=N */
 export interface RelayState extends PanelState {
   messages: RelayRow[] | null;

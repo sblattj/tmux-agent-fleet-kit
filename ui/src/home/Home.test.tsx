@@ -15,7 +15,7 @@ async function show(over: Partial<Api> = {}) {
   const { api, seen } = recordingApi(over);
   const [lanes, calls] = [await createMockApi().lanes(), await createMockApi().calls()];
   const ui = render(
-    <Home api={api} lanes={lanes} calls={calls} text="" onText={noop} onOpenCall={noop} onOpenTab={noop} onReloadCalls={noop} />,
+    <Home api={api} lanes={lanes} calls={calls} text="" onText={noop} onHold={noop} onOpenTab={noop} onReloadCalls={noop} />,
   );
   return { ui, seen };
 }
@@ -23,10 +23,10 @@ async function show(over: Partial<Api> = {}) {
 const text = (id: string, at: string, t = id): TextCard => ({ id, type: "text", at, role: "user", text: t });
 
 test("every panel is on the screen with the verb that prints the same thing", async () => {
-  const { ui, seen } = await show();
-  await waitFor(() => expect(seen.some((s) => s.fn === "decideChat")).toBe(true));
+  const { ui } = await show();
+  await waitFor(() => expect(ui.container.textContent).toContain("fleet desk-view"));
   const cmds = [...ui.container.querySelectorAll(".panel-cmd")].map((e) => e.textContent);
-  for (const c of ["fleet decisions lr", "fleet lane-view", "fleet burn", "fleet outbox ll", "fleet decisions recent", "fleet relay messages"]) {
+  for (const c of ["fleet decisions lr", "fleet desk-view", "fleet lane-view", "fleet burn", "fleet outbox ll", "fleet decisions recent", "fleet relay messages"]) {
     expect(cmds).toContain(c);
   }
 });
@@ -40,9 +40,12 @@ test("the chat is asked for news after the first page's cursor", async () => {
 
 test("an older hub's missing routes leave the screen up", async () => {
   const gone = () => Promise.reject(new ApiError(404, "not_found", "/burn"));
-  const { ui, seen } = await show({ burn: gone, outbox: gone, decisionsRecent: gone, relayMessages: gone, decideChat: gone });
+  const { ui, seen } = await show({ burn: gone, outbox: gone, decisionsRecent: gone, relayMessages: gone, decideChat: gone, desks: gone });
   await waitFor(() => expect(seen.some((s) => s.fn === "relayMessages")).toBe(true));
-  expect(ui.container.querySelectorAll(".panel").length).toBe(6);
+  expect([...ui.container.querySelectorAll(".panel")].map((e) => e.getAttribute("aria-label"))).toEqual([
+    "Decisions", "Desks", "Lanes", "Tokens", "Drafts", "Wire",
+  ]);
+  expect(ui.container.querySelector('[data-desk="ROUTE"]')).not.toBeNull(); // from the lanes list
 });
 
 test("only a missing route counts as unsupported", () => {

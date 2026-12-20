@@ -2,10 +2,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { JSX } from "react";
-import type { BurnState, BurnWindow, DecisionRow, DecisionsState, DraftRow, OutboxState, PanelProps, RelayRow, RelayState } from "../../api/types";
+import type { BurnState, BurnWindow, DraftRow, OutboxState, PanelProps, RelayRow, RelayState } from "../../api/types";
 import { oneLine, recWord, sendText, shortDate, span, tokens } from "./format";
 import { OLD_S } from "./RightPanel";
-import { Decisions } from "./Decisions";
 import { Drafts } from "./Drafts";
 import { Tokens } from "./Tokens";
 import { Wire } from "./Wire";
@@ -18,19 +17,15 @@ const ok = <T,>(data: T): PanelProps<T> => ({ ...none, data, ageS: 1 });
 const win = (total: number): BurnWindow => ({ in: 0, cacheWrite: 0, cacheRead: 0, out: 0, total });
 const burn: BurnState = { ...read, h1: win(184_000), h24: win(2_900_000), d3: win(0), d7: null };
 const outbox = (drafts: DraftRow[] | null): OutboxState => ({ ...read, drafts });
-const recent = (decisions: DecisionRow[] | null): DecisionsState => ({ ...read, decisions });
 const relay = (messages: RelayRow[] | null): RelayState => ({ ...read, messages });
 const draft = (n: number, o: Partial<DraftRow> = {}): DraftRow => ({
   id: `demo-${n}`, number: String(n), topic: "Garden shed", chat: "Robin", line: `paint order ${n}`, rec: "ready: the human's send N", state: "verified", ...o,
-});
-const call = (n: number, o: Partial<DecisionRow> = {}): DecisionRow => ({
-  id: `Q${n}`, at: "2026-12-17T12:00:00Z", pick: "a", kind: "pick", question: `Use the blue door ${n}?`, answer: "a", date: "2026-12-17", asker: "demo-docs", ...o,
 });
 const msg = (n: number, o: Partial<RelayRow> = {}): RelayRow => ({
   id: `m${n}`, at: "2026-12-17T12:00:00Z", dir: "in", peer: "demo-box", status: "delivered", line: `seed list ${n}`, from_lane: "ROUTE", to_lane: "demo-docs", ...o,
 });
 const many = <T,>(n: number, f: (i: number) => T) => Array.from({ length: n }, (_, i) => f(i + 1));
-const noFill = () => {};
+const noOpen = () => {};
 
 type Over = Partial<Pick<PanelProps<unknown>, "error" | "unsupported" | "ageS">>;
 type On = "none" | "first read" | "empty" | "full" | "stale";
@@ -46,12 +41,8 @@ const noBurn: BurnState = { ...read, h1: null, h24: null, d3: null, d7: null };
 const CASES: Case[] = [
   { title: "Tokens", verb: "fleet burn", empty: null, seen: "184k", el: (on, o) => <Tokens {...given(on, burn, noBurn, noBurn, o)} /> },
   {
-    title: "Drafts", verb: "fleet outbox ll", empty: "No drafts waiting", seen: "→ Robin: paint order 1",
-    el: (on, o) => <Drafts {...given(on, outbox([draft(1)]), outbox([]), outbox(null), o)} onFill={noFill} />,
-  },
-  {
-    title: "Decisions", verb: "fleet decisions recent", empty: "No answered calls yet", seen: "Use the blue door 1?",
-    el: (on, o) => <Decisions {...given(on, recent([call(1)]), recent([]), recent(null), o)} />,
+    title: "Drafts", verb: "fleet outbox ll", empty: "No drafts waiting", seen: "Garden shed",
+    el: (on, o) => <Drafts {...given(on, outbox([draft(1)]), outbox([]), outbox(null), o)} onOpen={noOpen} />,
   },
   {
     title: "Wire", verb: "fleet relay messages", empty: "No messages with other fleets", seen: "seed list 1",
@@ -127,42 +118,39 @@ describe("Tokens", () => {
 });
 
 describe("Drafts", () => {
-  test("grouped by topic, one rec word each, the whole rec for a screen reader", () => {
+  test("topic, then the words and who it is for; drafts about one thing stay together", () => {
     render(
       <Drafts
         {...ok(outbox([draft(1), draft(2, { topic: "Bike club", rec: "hold: the route moved" }), draft(3)]))}
-        onFill={noFill}
+        onOpen={noOpen}
       />,
     );
-    expect(screen.getAllByRole("group").map((g) => g.getAttribute("aria-label"))).toEqual(["Garden shed", "Bike club"]);
-    expect(within(screen.getByRole("group", { name: "Garden shed" })).getAllByRole("listitem")).toHaveLength(2);
+    expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual([
+      "Garden shed: paint order 1 → Robin", "Garden shed: paint order 3 → Robin", "Bike club: paint order 2 → Robin",
+    ]);
     const hold = screen.getByTitle("hold: the route moved");
     expect(hold.firstChild!.textContent).toBe("hold");
     expect(hold.textContent).toBe("hold: the route moved");
     expect(screen.getByRole("heading", { level: 2 }).textContent).toBe("Drafts · 3");
   });
-  test("a draft with no rec or topic shows no rec word", () => {
-    render(<Drafts {...ok(outbox([draft(1, { rec: null, topic: null, chat: null })]))} onFill={noFill} />);
-    expect(screen.getByRole("listitem").textContent).toBe("paint order 1");
-  });
-  test("a draft with no line or topic still shows", () => {
-    render(<Drafts {...ok(outbox([draft(1, { line: "", topic: "" })]))} onFill={noFill} />);
-    expect(screen.getByRole("group", { name: "No topic" }).textContent).toContain("→ Robin");
-  });
-  test("a click hands exactly send N to onFill", () => {
-    const got: string[] = [];
-    render(<Drafts {...ok(outbox([draft(1), draft(2, { number: "3b" })]))} onFill={(t) => got.push(t)} />);
-    for (const b of screen.getAllByRole("button")) fireEvent.click(b);
-    expect(got).toEqual(["send 1", "send 3b"]);
-  });
-  test("no live card, or a number that is not a card label: nothing to click", () => {
-    for (const number of [null, "", "0", "3\nsend 4", "3 send 4", "3b\n", "three"]) {
-      render(<Drafts {...ok(outbox([draft(1, { number })]))} onFill={noFill} />);
-      expect(screen.queryByRole("button")).toBeNull();
+  test("a draft with no rec, topic, words or chat shows what there is", () => {
+    const row = (o: Partial<DraftRow>) => {
+      render(<Drafts {...ok(outbox([draft(1, o)]))} onOpen={noOpen} />);
+      const text = screen.getByRole("listitem").textContent;
       cleanup();
-    }
+      return text;
+    };
+    expect(row({ rec: null, topic: null, chat: null })).toBe("paint order 1");
+    expect(row({ rec: null, line: "" })).toBe("Garden shed → Robin");
+    expect(row({ rec: null, line: "", topic: "", chat: null })).toBe("demo-1");
   });
-  test("nothing in the panel sends: every click and key on every element only fills", async () => {
+  test("a click opens the draft, with or without a live card", () => {
+    const got: string[] = [];
+    render(<Drafts {...ok(outbox([draft(1), draft(2, { number: null })]))} onOpen={(k) => got.push(k)} />);
+    for (const b of screen.getAllByRole("button")) fireEvent.click(b);
+    expect(got).toEqual(["draft:demo-1", "draft:demo-2"]);
+  });
+  test("nothing in the panel sends: every click and key on every element only opens", async () => {
     const real = globalThis.fetch;
     const net: unknown[] = [];
     const got: string[] = [];
@@ -172,7 +160,7 @@ describe("Drafts", () => {
     globalThis.fetch = ((...a: unknown[]) => (net.push(a), Promise.reject(new Error("no network")))) as unknown as typeof fetch;
     try {
       const { container } = render(
-        <Drafts {...ok(outbox(many(8, (i) => draft(i, { rec: i % 2 ? "send" : "ready: send it" }))))} onFill={(t) => got.push(t)} />,
+        <Drafts {...ok(outbox(many(8, (i) => draft(i, { rec: i % 2 ? "send" : "ready: send it" }))))} onOpen={(k) => got.push(k)} />,
       );
       fireEvent.click(screen.getByRole("button", { name: "Show all 8 drafts" }));
       for (const el of [...container.querySelectorAll("*")]) {
@@ -185,7 +173,7 @@ describe("Drafts", () => {
         }
       }
       await new Promise((r) => setTimeout(r, 0));
-      expect(got).toEqual(many(8, (i) => `send ${i}`)); // the row texts only: one fill each, no line break
+      expect(got).toEqual(expect.arrayContaining(many(8, (i) => `draft:demo-${i}`)));
       expect(net).toEqual([]);
       expect(submits).toBe(0);
       for (const b of container.querySelectorAll("button")) expect(b.type).toBe("button");
@@ -195,15 +183,6 @@ describe("Drafts", () => {
       globalThis.fetch = real;
       document.removeEventListener("submit", onSubmit, true);
     }
-  });
-});
-
-describe("Decisions", () => {
-  test("date, question on one line, the pick", () => {
-    render(<Decisions {...ok(recent([call(1, { question: "Blue\n  door?" }), call(2, { pick: null, kind: "own", at: "" })]))} />);
-    const rows = screen.getAllByRole("listitem");
-    expect(rows[0]!.textContent).toBe("Dec 17Blue door?picked a");
-    expect(rows[1]!.textContent).toBe("?Use the blue door 2?picked own");
   });
 });
 
@@ -234,8 +213,7 @@ describe("shared", () => {
     const { container } = render(
       <>
         <Wire {...ok(relay([msg(1, { line: bad, peer: bad })]))} />
-        <Decisions {...ok(recent([call(1, { question: bad, pick: bad })]))} />
-        <Drafts {...ok(outbox([draft(1, { line: bad, topic: bad, rec: bad })]))} onFill={noFill} />
+        <Drafts {...ok(outbox([draft(1, { line: bad, topic: bad, rec: bad })]))} onOpen={noOpen} />
       </>,
     );
     expect(container.querySelectorAll("img, a").length).toBe(0);

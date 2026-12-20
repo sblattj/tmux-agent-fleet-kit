@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""The right column's read-only data (docs/ui/api-v1.md "Panels", refs #989): token totals, drafts, recent decisions and
-relay messages.
+"""The main screen's read-only data (docs/ui/api-v1.md "Panels", refs #989): token totals, drafts, recent decisions,
+relay messages and the desks.
 
   burn(ctx)                     GET /api/v1/burn               fleet burn --json
   outbox(ctx)                   GET /api/v1/outbox             fleet outbox ll --json --read-only
   decisions_recent(ctx, limit)  GET /api/v1/decisions/recent   fleet decisions recent --json
   relay_messages(ctx, limit)    GET /api/v1/relay/messages     fleet relay messages --json
+  desks(ctx)                    GET /api/v1/desks              fleet desk-view --json
 
 Each source runs its CLI verb's own module in a child process, so there is one parser, a long read (burn takes many
 seconds of CPU) never holds the hub's interpreter, and a read that hangs is killed at its timeout. One read per source
@@ -50,6 +51,7 @@ SOURCES = {
                         ["fleet_decisions.py", "recent", "--json", "--limit", str(LIMIT_MAX)], 10, 20),
     "relay": Source("fleet relay messages",
                     ["fleet_relay_agent.py", "messages", "--json", "--limit", str(LIMIT_MAX)], 10, 20),
+    "desks": Source("fleet desk-view", ["fleet_desk_view.py", "--json"], 10, 20),
 }
 
 
@@ -238,3 +240,9 @@ def decisions_recent(ctx, limit=20):
 def relay_messages(ctx, limit=50):
     data, fields = _get(ctx, "relay", lambda d: _rows(d["messages"]))
     return _answer(fields, messages=None if data is None else data[:_limit(limit, 50)])
+
+
+def desks(ctx):
+    """Every standing desk, healthy or not, in the verb's own order: the ones that should be up and are not come first."""
+    data, fields = _get(ctx, "desks", _rows)
+    return _answer(fields, desks=data)
