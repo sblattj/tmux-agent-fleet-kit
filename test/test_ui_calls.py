@@ -49,6 +49,11 @@ class TestCalls(UiCase):
         self.assertEqual([(o["letter"], o["text"], o["rec"]) for o in q902["options"]],
                          [("a", "green", False), ("b", "mint", True), ("c", "blue", False)])
 
+    def test_an_options_impact_is_passed_on(self):
+        _, opts = fleet_ui_calls._options({"question": "Ship it?", "options": [
+            {"letter": "a", "text": "yes", "rec": True, "impact": "The page  goes live."}, {"letter": "b", "text": "no"}]})
+        self.assertEqual([o["impact"] for o in opts], ["The page goes live.", None])
+
     def test_call_list_skips_invalid_utf8_store_line(self):
         path = os.path.join(self.state, "decisions.jsonl")
         with open(path, "rb") as stream:

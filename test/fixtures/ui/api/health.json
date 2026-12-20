@@ -1,1 +1,1 @@
-{"ok": true, "api": 1, "hub": "fleet-ui", "kit": "0.29.0", "features": ["lanes", "transcript", "screen", "input", "keys", "calls", "answer", "auth", "tell", "auto", "answer-version", "decide-chat", "burn", "outbox", "decisions-recent", "relay-messages", "desks"]}
+{"ok": true, "api": 1, "hub": "fleet-ui", "kit": "0.29.0", "features": ["lanes", "transcript", "screen", "input", "keys", "calls", "answer", "auth", "tell", "auto", "answer-version", "decide-chat", "burn", "outbox", "decisions-recent", "relay-messages", "desks", "outbox-text"]}

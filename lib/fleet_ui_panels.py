@@ -7,6 +7,7 @@ relay messages and the desks.
   decisions_recent(ctx, limit)  GET /api/v1/decisions/recent   fleet decisions recent --json
   relay_messages(ctx, limit)    GET /api/v1/relay/messages     fleet relay messages --json
   desks(ctx)                    GET /api/v1/desks              fleet desk-view --json
+  draft_text(ctx, mid)          GET /api/v1/outbox/<id>/text   fleet outbox text <id> --json
 
 Each source runs its CLI verb's own module in a child process, so there is one parser, a long read (burn takes many
 seconds of CPU) never holds the hub's interpreter, and a read that hangs is killed at its timeout. One read per source
@@ -246,3 +247,21 @@ def desks(ctx):
     """Every standing desk, healthy or not, in the verb's own order: the ones that should be up and are not come first."""
     data, fields = _get(ctx, "desks", _rows)
     return _answer(fields, desks=data)
+
+
+TEXT_FIELDS = ("id", "state", "text", "maskedCount", "number", "way", "cardWhy", "withheld")
+
+
+def draft_text(ctx, mid):
+    """One draft in full, read anew each time and never kept here. The verb decides who may read it; when it says no,
+    `withheld` has the reason and every other field but id is null. It shows no card and sends nothing."""
+    import fleet_ui_api
+    try:
+        row = run(Source("fleet outbox text", ["fleet_outbox.py", "text", "--json", "--", mid], 0, 20), ctx.state)
+        body = {k: row[k] for k in TEXT_FIELDS}
+    except SourceError as e:
+        raise fleet_ui_api.ApiError(503, "source_failed", str(e))
+    except (KeyError, TypeError):
+        raise fleet_ui_api.ApiError(503, "source_failed", "fleet outbox text gave data this hub can't read")
+    body["rev"] = fleet_ui_api.rev_of(body)
+    return 200, body

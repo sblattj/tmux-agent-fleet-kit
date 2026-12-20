@@ -65,7 +65,7 @@ describe("DecideComposer", () => {
     const { sent } = setup(() => (fail ? Promise.reject(new ApiError(409, "busy", "the input box holds text")) : Promise.resolve({ ok: true })));
     type("hello");
     enter();
-    await screen.findByText("busy: the input box holds text");
+    await screen.findByText("busy: the input box holds text. Your text is still in the box.");
     expect(box().value).toBe("hello");
     fail = false;
     enter();

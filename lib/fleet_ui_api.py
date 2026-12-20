@@ -19,6 +19,7 @@ keeps its function signature. A function named in its module's STUBS tuple raise
   fleet_ui_auto.set_auto(ctx, body)                          POST /api/v1/auto
   fleet_ui_panels.burn(ctx)                                  GET  /api/v1/burn
   fleet_ui_panels.outbox(ctx)                                GET  /api/v1/outbox
+  fleet_ui_panels.draft_text(ctx, mid)                       GET  /api/v1/outbox/<id>/text
   fleet_ui_panels.decisions_recent(ctx, limit)               GET  /api/v1/decisions/recent
   fleet_ui_panels.relay_messages(ctx, limit)                 GET  /api/v1/relay/messages
   fleet_ui_panels.desks(ctx)                                 GET  /api/v1/desks
@@ -100,6 +101,7 @@ ROUTES = [
     # refs #989: the read routes behind the three-column main screen
     ("GET", r"/burn", "burn", "fleet_ui_panels", "burn", lambda m, q, b: ()),
     ("GET", r"/outbox", "outbox", "fleet_ui_panels", "outbox", lambda m, q, b: ()),
+    ("GET", r"/outbox/([A-Za-z0-9._:@-]{1,128})/text", "outbox-text", "fleet_ui_panels", "draft_text", lambda m, q, b: (m.group(1),)),
     ("GET", r"/decisions/recent", "decisions-recent", "fleet_ui_panels", "decisions_recent",
      lambda m, q, b: (_int(q.get("limit"), 20, 1, 200),)),
     ("GET", r"/relay/messages", "relay-messages", "fleet_ui_panels", "relay_messages",

@@ -14,13 +14,15 @@
      "letter": "a",
      "text": "yes, today",
      "rec": true,
-     "downside": null
+     "downside": null,
+     "impact": null
     },
     {
      "letter": "b",
      "text": "wait for review",
      "rec": false,
-     "downside": null
+     "downside": null,
+     "impact": null
     }
    ],
    "openedAt": "2026-11-30T19:10:00Z",
@@ -53,19 +55,22 @@
      "letter": "a",
      "text": "green",
      "rec": false,
-     "downside": null
+     "downside": null,
+     "impact": null
     },
     {
      "letter": "b",
      "text": "mint",
      "rec": true,
-     "downside": null
+     "downside": null,
+     "impact": null
     },
     {
      "letter": "c",
      "text": "blue",
      "rec": false,
-     "downside": null
+     "downside": null,
+     "impact": null
     }
    ],
    "openedAt": "2026-11-30T19:11:00Z",

@@ -189,6 +189,31 @@ class TestSameAsTheCli(PanelCase):
         self.assertIsNone(rows["draft-no-card"]["number"])
         self.assertEqual((rows["draft-live"]["line"], rows["draft-live"]["topic"]), ("made-up draft text", "made-up topic"))
 
+    def test_draft_text_is_the_verbs_answer_and_a_lane_gets_the_reason_only(self):
+        body = os.path.join(self.tmp, "body.md")
+        with open(body, "w") as f:
+            f.write("made-up first line\n\nmade-up last line\n")
+        self.env["FLEET_CONFIG_DIR"] = os.path.join(self.tmp, "config")
+        subprocess.run([FLEET, "outbox", "add", "draft-demo", "--app", "teams", "--thread", "t-demo", "--chat", "Robin",
+                        "--topic", "shed", "--text-file", body, "--from", "demo-api"], env=self.env, check=True,
+                       stdout=subprocess.DEVNULL, timeout=BOUND)
+        ask = "import json,sys,fleet_ui_api as a,fleet_ui_panels as p\nprint(json.dumps(p.draft_text(a.Ctx(),sys.argv[1])[1]))"
+
+        def read(role, mid):
+            p = subprocess.run([sys.executable, AS, role, "--", sys.executable, "-c", ask, mid],
+                               env=dict(self.env, PYTHONPATH=LIB), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=BOUND)
+            self.assertEqual(p.returncode, 0, p.stderr.decode())
+            return json.loads(p.stdout.decode())
+        got = read("human", "draft-demo")
+        self.assertEqual((got["text"], got["number"], got["withheld"]), ("made-up first line\n\nmade-up last line", None, None))
+        self.assertTrue(got["cardWhy"])
+        assert_shape(self, got, example("outbox-text"), NULLABLE["outbox-text"] + ("number", "way"))
+        self.assertEqual(read("human", "--help")["withheld"]["code"], "unknown")
+        self.assertEqual(read("human", "draft-gone")["withheld"]["code"], "unknown")
+        lane = read("lane:worker:demo-other", "draft-demo")
+        self.assertEqual((lane["withheld"]["code"], lane["text"]), ("caller", None))
+        self.assertNotIn("made-up", json.dumps(lane))
+
     def test_outbox_read_takes_no_lock(self):
         import fcntl
         os.makedirs(os.path.join(self.state, "outbox"), exist_ok=True)

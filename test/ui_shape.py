@@ -58,6 +58,7 @@ def assert_shape(test, actual, example, nullable=()):
 # Fields the contract allows to be null (docs/ui/api-v1.md), per example file. Pass as nullable=NULLABLE["lanes"].
 NULLABLE = {
     "outbox": ("at", "ageSec", "error", "drafts", "drafts[].number", "drafts[].rec"),
+    "outbox-text": ("cardWhy", "withheld"),
     "burn": ("at", "ageSec", "error", "h1", "h24", "d3", "d7"),
     "decisions-recent": ("at", "ageSec", "error", "decisions", "decisions[].pick", "decisions[].summary",
                          "decisions[].options[].downside"),
@@ -70,7 +71,7 @@ NULLABLE = {
     "lanes": ("lanes[].pane", "lanes[].sessionId", "lanes[].laneId", "lanes[].lastAt", "lanes[].dir"),
     "transcript": ("sessionId", "source", "cursor", "messages[].tool.result", "messages[].text", "patches[].result"),
     "screen": (),
-    "calls": ("calls[].options[].downside", "calls[].from", "calls[].refreshedAt", "calls[].dueAt", "calls[].subject",
+    "calls": ("calls[].options[].downside", "calls[].options[].impact", "calls[].from", "calls[].refreshedAt", "calls[].dueAt", "calls[].subject",
               "calls[].sourceTag", "calls[].policy", "calls[].summary"),
     "auth": ("banner", "signin"),
     "auto": ("desks[].since", "desks[].until", "desks[].by", "desks[].why"),

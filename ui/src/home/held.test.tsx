@@ -213,6 +213,7 @@ describe("kept open", () => {
     const t = await start();
     fireEvent.click(opener("draft:draft-demo-1"), { detail: 1 });
     type("my words");
+    await waitFor(() => expect(option(/Write "send 4"/)).toBeTruthy());
     fireEvent.click(option(/Write "send 4"/));
     expect(box().value).toBe("my words");
     type("");
@@ -223,6 +224,39 @@ describe("kept open", () => {
     fireEvent.click(option(/Write "send 4"/));
     expect(box().value).toBe("send 4");
     expect(t.wrote()).toEqual([]);
+  });
+
+  describe("the whole draft", () => {
+    const text = (o: object) => ({ id: "draft-demo-1", state: "staged", text: "first line\n\nlast line", maskedCount: 0, number: "4", way: "send", cardWhy: null, withheld: null, ...o }) as never;
+    const openDraft = async (draftText: Api["draftText"]) => {
+      await start({ draftText });
+      fireEvent.click(opener("draft:draft-demo-1"), { detail: 1 });
+      await wait(20);
+    };
+    const sends = () => within(view()!).queryByRole("button", { name: /^Write "send/ })?.textContent ?? null;
+
+    test("is shown in full, and send N is the number of the card with this text", async () => {
+      await openDraft(async () => text({ number: "6b", maskedCount: 1 }));
+      expect(view()!.querySelector(".item-words")!.textContent).toBe("first line\n\nlast line");
+      expect(view()!.textContent).toContain("hidden in this text: 1");
+      expect(sends()).toBe('Write "send 6b" in the box'); // the list still says 4
+    });
+    test("no card for this text, a card sent by hand, or a text that is withheld: no send N", async () => {
+      await openDraft(async () => text({ number: null, way: null, cardWhy: "its last card is out of date" }));
+      expect([sends(), view()!.textContent!.includes("Can't be sent yet: its last card is out of date.")]).toEqual([null, true]);
+      cleanup();
+      await openDraft(async () => text({ way: "copy" }));
+      expect([sends(), view()!.textContent!.includes("You send this one by hand")]).toEqual([null, true]);
+      cleanup();
+      const none = { state: null, text: null, maskedCount: null, number: null, way: null };
+      await openDraft(async () => text({ ...none, withheld: { code: "caller", why: "only the person reads it here" } }));
+      expect([sends(), view()!.textContent!.includes("The whole text can't be shown: only the person reads it here")]).toEqual([null, true]);
+    });
+    test("an older hub: the first line and the number of the list", async () => {
+      await openDraft(() => Promise.reject(new ApiError(404, "not_found", "no such route")));
+      expect(view()!.querySelector(".item-words")!.textContent).toBe("the docs page is up, can you read the setup part?");
+      expect(sends()).toBe('Write "send 4" in the box');
+    });
   });
 
   test("text of a call is shown as text", async () => {

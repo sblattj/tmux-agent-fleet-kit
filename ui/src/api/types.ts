@@ -352,8 +352,6 @@ export interface BurnState extends PanelState {
 
 export interface DraftRow {
   id: string;
-  /** the whole text; an older hub does not send it, and then `line` is all there is */
-  text?: string | null;
   /** what to type after "send", "3" or "3b"; null when no card for it is live, and then it can't be sent by number */
   number: string | null;
   topic: string | null;
@@ -384,6 +382,20 @@ export interface DecisionRow {
   summary?: string | null;
   /** #996: the options as they were when the call was answered */
   options?: CallOption[];
+}
+
+/** GET /api/v1/outbox/<id>/text (#997): one draft in full. When `withheld` is set, all else but `id` is null. */
+export interface DraftText {
+  id: string;
+  state: string | null;
+  text: string | null;
+  maskedCount: number | null;
+  /** the live card's number, only when that card shows exactly this text */
+  number: string | null;
+  /** "copy": the person sends it by hand, "send N" is refused */
+  way: "send" | "copy" | null;
+  cardWhy: string | null;
+  withheld: { code: string; why: string } | null;
 }
 
 /** GET /api/v1/decisions/recent?limit=N */

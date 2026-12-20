@@ -18,6 +18,7 @@ import {
   type RefreshState,
   type RelayState,
   type DesksState,
+  type DraftText,
   type RetryResult,
   type Screen,
   type SnoozeResult,
@@ -50,6 +51,7 @@ export interface Api {
   decisionsRecent(limit?: number): Promise<DecisionsState>;
   relayMessages(limit?: number): Promise<RelayState>;
   desks(): Promise<DesksState>;
+  draftText(id: string): Promise<DraftText>;
   decideChat(q?: ChatQuery): Promise<DecideChatPage>;
 }
 
@@ -151,6 +153,7 @@ export function createApi(base: string, token: string, fetchFn: FetchLike = (i, 
     decisionsRecent: (limit) => get("/decisions/recent" + qs({ limit })),
     relayMessages: (limit) => get("/relay/messages" + qs({ limit })),
     desks: () => get("/desks"),
+    draftText: (id) => get(`/outbox/${encodeURIComponent(id)}/text`),
     decideChat: (q = {}) => get("/decide/chat" + qs({ after: q.after, before: q.before, limit: q.limit })),
   };
 }

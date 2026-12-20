@@ -51,7 +51,9 @@ export async function sendOnce(desk: string, text: string, onSend: (t: string) =
     put(desk, {
       sending: false,
       unsure: sure ? null : text,
-      note: sure ? errorNote(e) + (where && ". " + where.trim()) : `${errorNote(e)}. It may have arrived: check the chat first.`,
+      note: sure
+        ? `${errorNote(e)}. Your text is still in the box.${where}`
+        : `${errorNote(e)}. Your text is still in the box. It may have arrived: check the chat first.`,
     });
   }
 }

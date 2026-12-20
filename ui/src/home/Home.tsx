@@ -273,6 +273,7 @@ export function Home(p: HomeProps): JSX.Element {
               onClose={close}
               post={post}
               onSnooze={snooze}
+              readDraft={(id) => api.draftText(id)}
               onAddress={(name) => put(addressTo(p.text, name))}
               onFill={(t) => put(fillDraft(p.text, t))}
             />

@@ -10,6 +10,7 @@ import type {
   DecideChatPage,
   DecisionsState,
   DesksState,
+  DraftText,
   Health,
   InputResult,
   LanesState,
@@ -29,6 +30,7 @@ import burnJson from "../../../test/fixtures/ui/api/burn.json";
 import outboxJson from "../../../test/fixtures/ui/api/outbox.json";
 import decisionsJson from "../../../test/fixtures/ui/api/decisions-recent.json";
 import relayJson from "../../../test/fixtures/ui/api/relay-messages.json";
+import outboxTextJson from "../../../test/fixtures/ui/api/outbox-text.json";
 import desksJson from "../../../test/fixtures/ui/api/desks.json";
 import decideChatJson from "../../../test/fixtures/ui/api/decide-chat.json";
 
@@ -44,11 +46,12 @@ const burn = burnJson as unknown as BurnState;
 const outbox = outboxJson as unknown as OutboxState;
 const decisions = decisionsJson as unknown as DecisionsState;
 const relay = relayJson as unknown as RelayState;
+const draftText = outboxTextJson as unknown as DraftText;
 const desks = desksJson as unknown as DesksState;
 const decideChat = decideChatJson as unknown as DecideChatPage;
 
 /** #989: features health.json does not list until every module is merged; the mock serves them all. */
-export const HOME_FEATURES = ["burn", "outbox", "decisions-recent", "relay-messages", "desks", "decide-chat", "answer-version"];
+export const HOME_FEATURES = ["burn", "outbox", "decisions-recent", "relay-messages", "desks", "outbox-text", "decide-chat", "answer-version"];
 
 /** The panels' ages count from `at`, so the mock's data is always a few seconds old. */
 function fresh<T extends { at: string | null }>(v: T): T {
@@ -115,6 +118,12 @@ export function createMockApi(): Api {
     decisionsRecent: async () => fresh(decisions),
     relayMessages: async () => fresh(relay),
     desks: async () => fresh(desks),
+    draftText: async (id) => {
+      const row = outbox.drafts?.find((d) => d.id === id);
+      return id === draftText.id
+        ? copy(draftText)
+        : { ...draftText, id, text: row?.line ?? "", number: row?.number ?? null, way: row?.number ? "send" : null, cardWhy: row?.number ? null : "its card hasn't been shown yet" };
+    },
     decideChat: async (q) => {
       const page = copy(decideChat);
       if (q?.after || q?.before) page.cards = []; // nothing newer and nothing older

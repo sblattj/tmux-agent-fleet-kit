@@ -46,14 +46,14 @@ def decide_desk(ctx):
 
 
 def _options(row):
-    """(stem, [{letter, text, rec, downside}]): the stored options, else the ones written inline in the question."""
+    """(stem, [{letter, text, rec, downside, impact}]): the stored options, else the ones written inline in the question."""
     import fleet_decisions
     import fleet_mesh
     question, raw = fleet_decisions.question_options(row)
     opts = []
     for o in fleet_mesh.option_list({"options": list(raw)}):
         opts.append({"letter": o["letter"], "text": o["text"], "rec": bool(o.get("rec")),
-                     "downside": o.get("downside") or None})
+                     "downside": o.get("downside") or None, "impact": o.get("impact") or None})
     return question, opts
 
 

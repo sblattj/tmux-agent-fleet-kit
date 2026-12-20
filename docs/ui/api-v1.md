@@ -163,6 +163,7 @@ Right PageUp PageDown Home End C-c C-d C-l C-u C-r Space`. A literal is at most 
   {"id": "Q340", "question": "Keep the old name?", "verbatim": "340a", "relayedTo": ["demo-api"], "badge": "failed"}]}
 ```
 
+`impact` on an option (#947): one sentence on what picking it does, or null.
 `summary` (#996): the asker's one plain sentence, up to 90 characters; null when the call has none.
 Issue #140: `openedAt`, `refreshedAt` (null until the asker refreshes), `ageText` (`asked 3h ago, not refreshed`, or
 `STALE: asked 5h ago, not refreshed, ttl 2h` past the TTL), `stale`, `ttl` (2h external, 24h local, or the asker's),
@@ -336,9 +337,23 @@ its total is not known, which is not the same as 0. Feature: `burn`.
 
 Feature: `outbox`.
 
+### `GET /api/v1/outbox/<id>/text`
+
+`{"id", "state", "text", "maskedCount", "number", "way", "cardWhy", "withheld"}`, one draft in full (`fleet outbox text ID
+--json`, #997), read anew for each request and not kept by the hub. It has none of the fields in the table above.
+
+- `text` is the whole draft with credentials masked; `maskedCount` says how many.
+- `number` and `way` (`send`, or `copy` when the person sends it by hand) belong to the live card, and only when that
+  card shows exactly this text. Else both are `null` and `cardWhy` says why.
+- `withheld` is `null`, or `{"code", "why"}` with every other field but `id` `null`: `caller` (a hub that a lane started
+  may not read it), `unknown`, `changed` or `unreadable`.
+
+Reading a draft never counts as showing its card, and nothing here sends. Feature: `outbox-text`.
+
 ### `GET /api/v1/decisions/recent?limit=<n>`
 
-`{"decisions": [{"id", "at", "date", "pick", "kind", "question", "answer", "asker"}]}`, newest first, 20 by default.
+`{"decisions": [{"id", "at", "date", "pick", "kind", "question", "answer", "asker", "summary", "options"}]}`, newest first, 20
+by default. `summary` and `options` (#996) are as on a call, the options as they were when it was answered.
 Feature: `decisions-recent`.
 
 ### `GET /api/v1/relay/messages?limit=<n>`

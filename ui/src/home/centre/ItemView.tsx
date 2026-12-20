@@ -3,7 +3,8 @@
 // option answers with the version on screen, so the hub refuses a call that changed since, and one version is answered
 // once (answers.ts). A draft has no way to be sent from here: its button only writes "send N" in the box.
 import { useEffect, useRef, useState, type JSX, type ReactNode, type Ref } from "react";
-import type { Call, CallOption, DecisionRow, DraftRow } from "../../api/types";
+import { isUnsupported } from "../../api/client";
+import type { Call, CallOption, DecisionRow, DraftRow, DraftText } from "../../api/types";
 import { errorNote } from "../../compose/errorNote";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
 import { addressed, callSummary, draftSummary, type Item } from "../item";
@@ -25,6 +26,7 @@ export interface ItemViewProps {
   onClose(): void;
   post: Post;
   onSnooze(id: string): Promise<{ snoozedUntil: string }>;
+  readDraft(id: string): Promise<DraftText>;
   /** put "Q901:" in front of the box's text; false when it already names something else */
   onAddress(name: string): boolean;
   /** put "send 3" in the box; false when the human's own words are there */
@@ -260,13 +262,43 @@ function Answered(p: { row: DecisionRow; view: ItemViewProps }): JSX.Element {
   );
 }
 
+type Read = { text: DraftText | null; note: string | null; old: boolean };
+
+/** The whole draft, read when it is shown, when it is kept open and when its card changes. */
+function useDraftText(d: DraftRow, v: ItemViewProps): Read {
+  const [st, setSt] = useState<Read>({ text: null, note: null, old: false });
+  const read = useRef(v.readDraft);
+  read.current = v.readDraft;
+  useEffect(() => {
+    let gone = false;
+    read.current(d.id).then(
+      (text) => !gone && setSt({ text, note: text.withheld ? text.withheld.why : null, old: false }),
+      (e: unknown) => !gone && setSt({ text: null, note: isUnsupported(e) ? null : errorNote(e), old: isUnsupported(e) }),
+    );
+    return () => {
+      gone = true;
+    };
+  }, [d.id, d.number, d.line, d.state, v.kept]);
+  return st;
+}
+
 function Draft(p: { draft: DraftRow; gone: boolean; view: ItemViewProps }): JSX.Element {
   const { draft: d, view: v } = p;
   const [left, setLeft] = useState(false);
-  const fill = p.gone ? null : sendText(d.number);
+  const whole = useDraftText(d, v);
+  const t = whole.text?.withheld ? null : whole.text;
+  // Only the number of the card that shows this very text may be typed from here. An older hub knows just the row's.
+  const byHand = t?.way === "copy";
+  const fill = p.gone || byHand ? null : sendText(whole.old ? d.number : t?.number);
   const full = (
     <>
-      <p className="item-words">{d.text || d.line || "This hub does not show the text of this draft, only what is below."}</p>
+      {whole.note && (
+        <p className="item-warn" role="status">
+          The whole text can't be shown: {whole.note}
+        </p>
+      )}
+      <p className="item-words">{t?.text || d.line || (t || whole.note ? "" : whole.old ? "This hub does not show the text of a draft, only what is below." : "Loading the text...")}</p>
+      {!!t?.maskedCount && <p className="item-dim">Passwords or keys hidden in this text: {t.maskedCount}</p>}
       <dl className="item-facts">
         {(
           [
@@ -303,6 +335,9 @@ function Draft(p: { draft: DraftRow; gone: boolean; view: ItemViewProps }): JSX.
           <Address name={`draft ${d.id}`} label="Write about this draft" view={v} />
           {left && <span className="item-warn">Your own words are in the box, so it was left alone.</span>}
         </div>
+      )}
+      {!p.gone && t && !fill && (
+        <p className="item-dim">{byHand ? `You send this one by hand: its card is ${t.number} in DECIDE.` : `Can't be sent yet: ${t.cardWhy ?? "it has no card"}.`}</p>
       )}
       {fill && <p className="item-dim">Nothing here sends it. It goes out only when you type {fill} and press Enter.</p>}
     </Frame>

@@ -14,7 +14,8 @@
   .home-left, .home-right { grid-column: 1; max-width: none; border-left: 0; border-right: 1px solid var(--border-column); }
   .home-right { border-top: 1px solid var(--border-column); }
   .home-centre { grid-column: 2; grid-row: 1 / span 2; }
-  .home-old-chat { margin: 12px 32px 0; }
+}
+.home-old-chat { margin: 12px 32px 0; }
 
 .panel { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .panel-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 8px; }

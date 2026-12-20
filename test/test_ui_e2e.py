@@ -48,7 +48,8 @@ import fleet_ui  # noqa: E402
 BROWSER = os.environ.get("FLEET_UI_E2E_BROWSER", "")
 SHOTS = os.environ.get("FLEET_UI_E2E_SHOTS", "")
 FEATURES = ["lanes", "transcript", "screen", "input", "keys", "calls", "answer", "auth", "tell", "auto",
-            "answer-version", "decide-chat", "burn", "outbox", "decisions-recent", "relay-messages", "desks"]
+            "answer-version", "decide-chat", "burn", "outbox", "decisions-recent", "relay-messages", "desks",
+            "outbox-text"]
 
 
 def dist_built():
@@ -667,6 +668,8 @@ class TestBrowser(Base):
                 time.sleep(0.4)
                 lines = b.cdp.eval("[...document.querySelectorAll('[data-item] .two-lines')].map(e => "
                                    "e.getBoundingClientRect().height / parseFloat(getComputedStyle(e).lineHeight))")
+                self.assertTrue(b.cdp.eval("getComputedStyle(document.documentElement).getPropertyValue('--bg')"),
+                                "the theme is off at " + size)
                 self.assertGreaterEqual(len(lines), 3 + EXTRA_CALLS)
                 self.assertLessEqual(max(lines), 2.05, size)
                 for sel, kind in ((call, "call"), (draft, "draft")):
