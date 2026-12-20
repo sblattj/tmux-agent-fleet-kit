@@ -68,7 +68,8 @@ class TestRecent(Base):
         self.assertEqual(q1["answer"], "retry once, then quarantine if it flakes again")
         self.assertEqual(q2["answer"], "a: alone")
         self.assertEqual(q1["asker"], "lane-b")
-        self.assertEqual(set(q1), {"id", "at", "date", "pick", "kind", "question", "answer", "asker"})
+        self.assertEqual(set(q1), {"id", "at", "date", "pick", "kind", "question", "answer", "asker",
+                                   "summary", "options"})
 
     def test_text_one_line_per_call(self):
         self.answer_both()

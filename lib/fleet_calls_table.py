@@ -169,7 +169,8 @@ def display_rows(warnings, rows=None):
         latest[row["id"]] = row, "%s (%s)" % (row["id"], label)
     for row, label in latest.values():
         warning = "Ignored malformed fields in decision row " + label
-        clean_fields(row, warning, warnings, texts=("status", "from", "question", "source", "overtakenReason", "topic"),
+        clean_fields(row, warning, warnings, texts=("status", "from", "question", "source", "overtakenReason", "topic",
+                                              "summary"),
                      lists=("aliases",))
         if row.get("status") != "open":
             continue
@@ -252,6 +253,7 @@ def call_entry(row, now=None, roster=None):
     table = row.get("table") or {}
     rec = next((o["letter"] for o in opts if o["rec"]), None)
     return {"id": row.get("id"), "at": row.get("at"), "asker": row.get("from"), "sourceTag": mesh.source_tag(row),
+            "summary": mesh.call_summary(row),  # issue #996: null when the asker gave none
             "question": re.sub(r"\s+", " ", question).strip(), "rev": row.get("rev") or 1,
             "pickVersion": mesh.decision_version(row),
             "options": [dict(o, tradeoff=o.get("downside") or None) for o in opts], "rec": rec,
@@ -402,6 +404,8 @@ def _option_text(o):
 def _block(e, width):
     out = _header(e, width)
     out += _wrap("Version: " + e["pickVersion"], width, INDENT)
+    if e.get("summary"):  # issue #996
+        out += _wrap("In short: " + e["summary"], width, INDENT)
     out += _wrap(e["question"], width, INDENT)
     table = e.get("returnedFromTable")
     if table:
@@ -502,7 +506,8 @@ def lc_entry(e, row=None, now=None):
     rec_posts = bool(rec and (stale.option_irreversible(raw or dict(rec), row or None) or (
         raw and raw.get("impact") and not isinstance(raw.get("irreversible"), bool)
         and stale.option_irreversible({"text": raw["impact"]}))))  # the impact saying it posts holds it too
-    return {"id": e["id"], "age": e["age"], "stale": e["stale"], "question": e["question"], "rec": e["rec"],
+    return {"id": e["id"], "age": e["age"], "stale": e["stale"], "summary": e.get("summary"),
+            "question": e["question"], "rec": e["rec"],
             "recText": rec_text, "recImpact": (raw or {}).get("impact"), "recPosts": rec_posts, "asker": e.get("asker"), "askers": mesh.decision_askers(row) if row else [],
             "options": [{"letter": o["letter"], "text": o["text"], "downside": o.get("downside") or None}
                         for o in e["options"]],
@@ -687,8 +692,8 @@ def lr_entry(e, row=None):
         mine = pol.get("askerRec")
         asker = mine if mine in by else None
         desk = card if card != asker else None
-    return {"id": e["id"], "age": e["age"], "stale": e["stale"], "question": e["question"],
-            "options": len(e["options"]), "rec": asker, "recText": text(asker) if asker else None,
+    return {"id": e["id"], "age": e["age"], "stale": e["stale"], "summary": e.get("summary"),
+            "question": e["question"], "options": len(e["options"]), "rec": asker, "recText": text(asker) if asker else None,
             "deskRec": desk, "deskRecText": text(desk) if desk else None, "cardRec": card,
             "policyRow": pol.get("row") if desk else None, "pickVersion": e.get("pickVersion"),
             "topic": e.get("topic"), "topicFrom": e.get("topicFrom"), "joinedWith": e.get("joinedWith") or []}
@@ -714,6 +719,8 @@ def _lr_line(r, id_w, age_w, width):
         parts = [["no options", None]]
     else:
         parts = [["rec %s: " % plain(r["rec"]), plain(r["recText"])] if r["rec"] else ["no rec", None]]
+    if r.get("summary"):  # issue #996: what is asked, before what is recommended
+        parts.insert(0, ["", plain(r["summary"])])
     if r["deskRec"]:
         parts.append(["DECIDE %s: " % plain(r["deskRec"]), plain(r["deskRecText"])])
     if r.get("joinedWith"):

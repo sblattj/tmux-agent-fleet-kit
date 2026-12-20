@@ -125,6 +125,8 @@ export interface Call {
   from: string;
   at: string;
   question: string;
+  /** #996: the asker's one plain sentence, up to 90 characters; null when the call has none, absent from an older hub */
+  summary?: string | null;
   options: CallOption[];
   /** Q385: where the call came from ("from probe", "from listen"); null for old rows and lane-opened calls */
   sourceTag?: string | null;
