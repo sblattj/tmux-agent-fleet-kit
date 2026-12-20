@@ -59,7 +59,8 @@ def assert_shape(test, actual, example, nullable=()):
 NULLABLE = {
     "outbox": ("at", "ageSec", "error", "drafts", "drafts[].number", "drafts[].rec"),
     "burn": ("at", "ageSec", "error", "h1", "h24", "d3", "d7"),
-    "decisions-recent": ("at", "ageSec", "error", "decisions", "decisions[].pick"),
+    "decisions-recent": ("at", "ageSec", "error", "decisions", "decisions[].pick", "decisions[].summary",
+                         "decisions[].options[].downside"),
     "relay-messages": ("at", "ageSec", "error", "messages", "messages[].from_lane", "messages[].to_lane"),
     "desks": ("at", "ageSec", "error", "desks", "desks[].activity", "desks[].healthy", "desks[].reason", "desks[].nextAction",
               "desks[].live", "desks[].unreadAge", "desks[].cli", "desks[].model", "desks[].done", "desks[].openCalls"),

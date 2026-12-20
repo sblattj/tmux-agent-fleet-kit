@@ -6,7 +6,7 @@ import { useEffect, useRef, useState, type JSX, type ReactNode, type Ref } from 
 import type { Call, CallOption, DecisionRow, DraftRow } from "../../api/types";
 import { errorNote } from "../../compose/errorNote";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
-import { addressed, draftSummary, summaryOf, type Item } from "../item";
+import { addressed, callSummary, draftSummary, type Item } from "../item";
 import { oneLine, sendText } from "../right/format";
 import "./item.css";
 
@@ -143,7 +143,7 @@ function OpenCall(p: { call: Call; view: ItemViewProps }): JSX.Element {
   const rec = c.options.find((o) => o.rec);
   return (
     <Frame name={c.id} from={c.from} view={v} full={<FullCall call={c} />}>
-      <p className="item-sum two-lines" title={oneLine(c.question)}>{summaryOf(c.question) || c.id}</p>
+      <p className="item-sum two-lines" title={oneLine(c.question)}>{callSummary(c)}</p>
       <div className="item-options">
         {firstRec(c.options).map((o) => {
           const words = (
@@ -214,7 +214,7 @@ function Address(p: { name: string; label: string; view: ItemViewProps }): JSX.E
 function Closed(p: { call: Call; view: ItemViewProps }): JSX.Element {
   return (
     <Frame name={p.call.id} from={p.call.from} view={p.view} full={<FullCall call={p.call} />}>
-      <p className="item-sum two-lines">{summaryOf(p.call.question) || p.call.id}</p>
+      <p className="item-sum two-lines">{callSummary(p.call)}</p>
       <p className="item-warn" role="status">
         {p.call.id} is no longer open, so it can't be answered here.
       </p>
@@ -224,9 +224,22 @@ function Closed(p: { call: Call; view: ItemViewProps }): JSX.Element {
 
 function Answered(p: { row: DecisionRow; view: ItemViewProps }): JSX.Element {
   const d = p.row;
+  const picked = d.options?.find((o) => o.letter === d.pick);
   const full = (
     <>
       <p className="item-words">{d.question}</p>
+      {!!d.options?.length && (
+        <ul className="item-options-full">
+          {d.options.map((o) => (
+            <li key={o.letter}>
+              <b>{o.letter})</b> {o.text}
+              {o.letter === d.pick && <span className="item-rec"> (your pick)</span>}
+              {o.rec && <span className="item-dim"> (recommended)</span>}
+              {o.downside && <div className="item-dim">Downside: {o.downside}</div>}
+            </li>
+          ))}
+        </ul>
+      )}
       <p>
         <span className="item-dim">Your answer:</span> <span className="item-words">{d.answer || d.pick || d.kind}</span>
       </p>
@@ -234,9 +247,9 @@ function Answered(p: { row: DecisionRow; view: ItemViewProps }): JSX.Element {
   );
   return (
     <Frame name={d.id} from={d.asker} view={p.view} full={full}>
-      <p className="item-sum two-lines">{summaryOf(d.question) || d.id}</p>
+      <p className="item-sum two-lines">{callSummary(d)}</p>
       <p className="item-dim two-lines">
-        Answered{d.pick ? `: ${d.pick}` : ""}. {d.kind === "pick" || !d.answer ? "" : oneLine(d.answer)}
+        Answered{d.pick ? `: ${d.pick}${picked ? `) ${oneLine(picked.text)}` : ""}` : ""}. {d.kind === "pick" || !d.answer ? "" : oneLine(d.answer)}
       </p>
       {p.view.kept && (
         <div className="item-foot">

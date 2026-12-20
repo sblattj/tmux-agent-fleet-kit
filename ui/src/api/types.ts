@@ -380,6 +380,10 @@ export interface DecisionRow {
   question: string;
   answer: string;
   asker: string | null;
+  /** #996: as on a call; both absent from an older hub */
+  summary?: string | null;
+  /** #996: the options as they were when the call was answered */
+  options?: CallOption[];
 }
 
 /** GET /api/v1/decisions/recent?limit=N */

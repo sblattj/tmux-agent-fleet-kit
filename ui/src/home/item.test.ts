@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { DraftRow } from "../api/types";
 import { addressTo, fillDraft } from "./centre/fill";
-import { addressed, draftSummary, summaryOf } from "./item";
+import { addressed, callSummary, draftSummary, summaryOf } from "./item";
 
 test("a call's summary is the sentence that asks, word for word", () => {
   const q = "The docs build is green. The old theme is gone. Should the docs page ship before the review? It can be undone.";
@@ -34,4 +34,10 @@ test("a button never wipes the human's words", () => {
   expect(addressTo("not yet", "Q901")).toBe("Q901: not yet");
   expect(addressTo("Q901: not yet", "Q901")).toBe("Q901: not yet");
   expect(addressTo("Q902: not yet", "Q901")).toBeNull();
+});
+test("the asker's own summary wins; none, or an older hub, falls back to the question", () => {
+  const c = { id: "Q1", question: "Long story. Ship it to all customers now?" };
+  expect([callSummary({ ...c, summary: "Ship the docs?" }), callSummary({ ...c, summary: null }), callSummary(c), callSummary({ id: "Q1", question: "" })]).toEqual([
+    "Ship the docs?", "Ship it to all customers now?", "Ship it to all customers now?", "Q1",
+  ]);
 });

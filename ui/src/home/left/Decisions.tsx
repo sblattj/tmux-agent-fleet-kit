@@ -7,7 +7,7 @@ import { useLayoutEffect, useRef, useState, type JSX } from "react";
 import { ApiError, STALE_VERSION, type Call, type CallOption, type CallsState, type DecisionsState, type PanelProps } from "../../api/types";
 import { errorNote } from "../../compose/errorNote";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
-import { callKey, summaryOf } from "../item";
+import { callKey, callSummary } from "../item";
 import { Panel } from "../Panel";
 import { oneLine } from "../right/format";
 import { stateLine, useShort } from "../right/RightPanel";
@@ -132,7 +132,7 @@ export function Decisions(p: DecisionsProps): JSX.Element {
                 aria-current={p.held === callKey(c.id) ? "true" : undefined}
                 onClick={(e) => open(e.detail === 0)}
               >
-                <span className="two-lines">{summaryOf(c.question) || c.id}</span>
+                <span className="two-lines">{callSummary(c)}</span>
               </button>
               <div className="wait-foot">
                 <span className="wait-id">{c.id}</span>
@@ -184,7 +184,7 @@ export function Decisions(p: DecisionsProps): JSX.Element {
                 aria-current={p.held === callKey(d.id) ? "true" : undefined}
                 onClick={(e) => p.onOpen(callKey(d.id), e.detail === 0)}
               >
-                <span className="two-lines">{summaryOf(d.question) || d.id}</span>
+                <span className="two-lines">{callSummary(d)}</span>
                 <span className="done-pick">{oneLine(d.pick ? `picked ${d.pick}` : d.answer || d.kind)}</span>
               </button>
             </li>

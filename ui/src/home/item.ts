@@ -29,6 +29,11 @@ export function summaryOf(question: string | null | undefined): string {
   return ask.length < SHORT && i > 0 ? `${parts[i - 1]} ${ask}` : ask;
 }
 
+/** What a list shows for a call: the asker's own summary (#996), else the asking sentence of its question. */
+export function callSummary(c: { id: string; question: string; summary?: string | null }): string {
+  return oneLine(c.summary) || summaryOf(c.question) || c.id;
+}
+
 /** A draft in one line: its topic, then its first line when the hub knows it. */
 export function draftSummary(d: DraftRow): string {
   return [oneLine(d.topic), oneLine(d.line)].filter(Boolean).join(": ") || d.id;

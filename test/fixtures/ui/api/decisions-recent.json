@@ -14,7 +14,22 @@
    "kind": "pick",
    "question": "Name the new setting?",
    "answer": "call it page-size",
-   "asker": "demo-api"
+   "asker": "demo-api",
+   "summary": null,
+   "options": [
+    {
+     "letter": "a",
+     "text": "page-size",
+     "rec": true,
+     "downside": null
+    },
+    {
+     "letter": "b",
+     "text": "rows",
+     "rec": false,
+     "downside": "says less about pages"
+    }
+   ]
   },
   {
    "id": "Q899",
@@ -24,7 +39,9 @@
    "kind": "own",
    "question": "Where do the examples live?",
    "answer": "keep them next to the docs",
-   "asker": "demo-docs"
+   "asker": "demo-docs",
+   "summary": null,
+   "options": []
   },
   {
    "id": "Q898",
@@ -34,7 +51,22 @@
    "kind": "pick",
    "question": "Drop the old theme?",
    "answer": "not yet",
-   "asker": "demo-docs"
+   "asker": "demo-docs",
+   "summary": "Remove the old theme from the docs?",
+   "options": [
+    {
+     "letter": "a",
+     "text": "drop it now",
+     "rec": true,
+     "downside": null
+    },
+    {
+     "letter": "b",
+     "text": "keep it one more release",
+     "rec": false,
+     "downside": "two themes to test"
+    }
+   ]
   }
  ]
 }
