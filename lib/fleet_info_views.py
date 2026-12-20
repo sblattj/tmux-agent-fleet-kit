@@ -1463,7 +1463,7 @@ def relay_lines(m, width, narrow=False):
         ("  " + t, s) for t, s in rp.lines(rows, narrow)]
 
 
-DESK_EVERY = 30  # seconds one read of the desks serves: it runs fleet desks status (about a second)
+DESK_EVERY = 120  # seconds one read of the desks serves: it runs fleet desks status, about 1 CPU second each
 _desks_read = {}
 
 
