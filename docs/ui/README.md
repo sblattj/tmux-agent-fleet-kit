@@ -86,7 +86,10 @@ The composer under a lane's chat types into its tmux pane, as you would. Enter s
 
 - The text is typed only when the lane's input box is empty. If you (or a mesh wake) already have text in that box,
   the UI says the lane is busy, keeps your text, and types nothing.
-- Enter is pressed only after the box reads back exactly your text.
+- Enter is pressed only after the box reads back exactly your text. Long messages and blank lines are fine: up to 32,768
+  characters arrive as one message, as you typed them.
+- A message that was not sent stays in the composer, and the line above it says why. Your text is taken back out of the
+  lane's own input box, so you can send again. If the line says part of it may still be there, clear that box first.
 
 ## Call cards (DECIDE)
 
@@ -149,7 +152,7 @@ ROUTE, or `fleet decisions snooze`, `refresh` and `retry`.
 | `FAIL role <role> can't open the fleet UI` (exit 4) | You ran it inside a lane. Run it in your own shell. |
 | "Hub too old", or a control is missing | The hub is older than the app. Update the kit (`fleet update`) and restart `fleet ui`. |
 | The hub will not start | Read `$FLEET_STATE/ui-serve.log`. Another process may hold port 7343: pick one with `fleet ui serve --port N`. |
-| A lane says busy | Its input box holds text. Clear it in the pane, or switch to Terminal and type there. |
+| "Not sent. ... input box is not empty" | Its input box holds text. Clear it in the pane, or switch to Terminal and type there. |
 
 ## Tests
 

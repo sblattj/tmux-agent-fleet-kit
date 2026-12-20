@@ -106,8 +106,8 @@ T3 Code patterns used as reference only (no code or assets copied):
 - The timeline follows the bottom while the lane works. Scrolling up releases it, and a "jump to latest" chip
   brings it back.
 - Diffs show inline in the tool row (unified, with +/- counts in the collapsed row). The full view is a click away.
-- Composer at the bottom. Enter sends, Shift+Enter adds a new line. A 409 busy reply shows as a line above the box,
-  and the text stays in the box.
+- Composer at the bottom. Enter sends, Shift+Enter adds a new line. After a failed send a line above the
+  box says in plain words that it was not sent and why, and the text stays in the box.
 - Status dots: green pulsing = working, grey = idle, amber = waiting on you, dim outline = parked or gone. The unread
   count is a pill on the tab.
 - Tabs: at least 44 px tall, large type, a keyboard shortcut per tab (Cmd/Ctrl+1..9), the CMD/MTR/LRN tabs (MTR and LRN

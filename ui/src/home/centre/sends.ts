@@ -2,7 +2,7 @@
 // still on its way can't be sent a second time from a fresh composer.
 import { useSyncExternalStore } from "react";
 import { ApiError, type InputResult } from "../../api/types";
-import { errorNote } from "../../compose/errorNote";
+import { errorNote, unsentNote } from "../../compose/errorNote";
 
 export interface SendState {
   sending: boolean;
@@ -35,8 +35,10 @@ export function resetSends(): void {
   listeners.forEach((f) => f());
 }
 
-/** The hub answered and typed nothing (4xx). Anything else may have reached the desk. */
-export const surelyFailed = (e: unknown): boolean => e instanceof ApiError && e.status >= 400 && e.status < 500;
+/** The hub pressed Enter and the desk did not react (#998): a 4xx, and still it may have been sent. */
+export const isUnsure = (e: unknown): boolean => e instanceof ApiError && e.error === "unsure";
+/** The hub answered and sent nothing (any other 4xx). Anything else may have reached the desk. */
+export const surelyFailed = (e: unknown): boolean => e instanceof ApiError && e.status >= 400 && e.status < 500 && !isUnsure(e);
 
 export async function sendOnce(desk: string, text: string, onSend: (t: string) => Promise<InputResult>, again = false): Promise<void> {
   const s = states.get(desk) ?? IDLE;
@@ -52,8 +54,8 @@ export async function sendOnce(desk: string, text: string, onSend: (t: string) =
       sending: false,
       unsure: sure ? null : text,
       note: sure
-        ? `${errorNote(e)}. Your text is still in the box.${where}`
-        : `${errorNote(e)}. Your text is still in the box. It may have arrived: check the chat first.`,
+        ? unsentNote(e) + where
+        : unsentNote(isUnsure(e) ? e : new Error(errorNote(e))), // a 5xx gives no clear answer either
     });
   }
 }

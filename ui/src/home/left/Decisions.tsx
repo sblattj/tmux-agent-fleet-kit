@@ -7,6 +7,7 @@ import { useLayoutEffect, useRef, useState, type JSX } from "react";
 import { ApiError, STALE_VERSION, type Call, type CallOption, type CallsState, type DecisionRow, type DecisionsState, type PanelProps } from "../../api/types";
 import { errorNote } from "../../compose/errorNote";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
+import { isUnsure } from "../centre/sends";
 import { callKey, callSummary, optionText } from "../item";
 import { Panel } from "../Panel";
 import { oneLine } from "../right/format";
@@ -75,7 +76,12 @@ export function Decisions(p: DecisionsProps): JSX.Element {
     if (r.kind === "sent") {
       setNote({ text: `${call.id}: sent ${r.typed} (${rec.text}) to DECIDE.`, error: false });
     } else if (r.kind === "unsure") {
-      setNote({ text: `${call.id}: the hub did not reply, so ${typed} may or may not have been sent. Check DECIDE.`, error: true });
+      setNote({
+        text: isUnsure(r.error)
+          ? `${call.id}: ${errorNote(r.error)}`
+          : `${call.id}: the hub did not reply, so ${typed} may or may not have been sent. Check DECIDE.`,
+        error: true,
+      });
     } else {
       const code = r.error instanceof ApiError ? r.error.error : "";
       const why = typeof r.error === "string" ? r.error : errorNote(r.error);

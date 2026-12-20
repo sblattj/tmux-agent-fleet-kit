@@ -16,6 +16,14 @@
 - Fleet UI main screen, after the first feedback on it (refs #989). **Decisions** is now at the top left: open calls first, answered ones below with what was picked, no dates; the right-hand Decisions panel is gone. **Lanes** lists lanes only, and **Desks** above it lists every desk from `fleet desk-view`, the ones with a problem first. A call or a draft is at most two lines in its list: the asker's own summary, else the sentence that asks something. Hovering one shows all of it in the middle column, with a short version and the options above the box; a click or Enter keeps it open, and then an option answers with one click. The box is never covered and keeps what you typed. A draft shows its whole text, and still nothing on the screen sends one.
 - `GET /api/v1/desks` and `GET /api/v1/outbox/<id>/text` (features `desks` and `outbox-text`) serve `fleet desk-view --json` and `fleet outbox text --json`; a call's options carry `impact` (refs #989).
 
+### Fixed
+
+- A long or many-line message from the Fleet UI to a Claude lane arrives whole and once, word for word, and so does a long answer to a call (its line breaks still become spaces) (fixes #998). Before, a message over 800 characters, of 4 or more lines, with a blank line, or that wrapped over more than 9 rows was refused, and it stayed in the lane's input box, which blocked the next one too. The text now goes in as small pieces, each checked in the box, because Claude Code turns a big paste into `[Pasted text]` and hands the model that text as pasted, not typed.
+  - Enter still goes only when the box was empty before and holds your text alone. A key someone types at the same moment stops the send.
+  - A send that fails takes its text back out of the lane's box and leaves other people's keys. When it can't tell them apart it deletes nothing and says so.
+  - Text that starts with `!` (a shell command in Claude Code) was refused too, and now goes through.
+  - The message box keeps your text after a failed send and says in plain words that it was not sent and why. After a dropped connection, or when the lane does not react to Enter, it says the message may or may not have been sent.
+
 ## v1.0.38 (2026-12-19)
 
 ### Added

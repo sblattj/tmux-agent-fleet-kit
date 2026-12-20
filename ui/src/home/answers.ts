@@ -3,7 +3,7 @@
 import { useSyncExternalStore } from "react";
 import type { AnswerBody, InputResult } from "../api/types";
 import { errorNote } from "../compose/errorNote";
-import { surelyFailed } from "./centre/sends";
+import { isUnsure, surelyFailed } from "./centre/sends";
 
 /** A call as it is on screen. `version` is what the hub checks, so a call that changed since is refused. */
 export interface ShownCall {
@@ -78,7 +78,7 @@ export async function answerOnce(call: ShownCall, letter: string, post: Post): P
       put(key, { ...FREE, note: errorNote(error), error: true });
       return { kind: "refused", error };
     }
-    const note = `${errorNote(error)}. The answer may have been typed: check the chat, or answer in the box below.`;
+    const note = isUnsure(error) ? errorNote(error) : `${errorNote(error)}. The answer may have been typed: check the chat, or answer in the box below.`;
     put(key, { phase: "unsure", typed, note, error: true });
     return { kind: "unsure", typed, error };
   }

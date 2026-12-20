@@ -37,7 +37,7 @@ describe("Composer", () => {
     expect(seen).toEqual([]);
   });
 
-  test("a 409 busy shows the detail and the text stays", async () => {
+  test("a 409 busy says it was not sent and why, and the text stays", async () => {
     const { api } = recordingApi({
       input: () => Promise.reject(new ApiError(409, "busy", "the input box holds text")),
     });
@@ -45,8 +45,42 @@ describe("Composer", () => {
     fireEvent.change(box(), { target: { value: "please stop" } });
     fireEvent.keyDown(box(), { key: "Enter" });
     const note = await screen.findByRole("status");
-    expect(note.textContent).toBe("busy: the input box holds text");
+    expect(note.textContent).toBe("Not sent. the input box holds text. Your text is still here.");
     expect(box().value).toBe("please stop");
+  });
+
+  test("a failed long message stays whole, and a second try sends the same text", async () => {
+    const long = ("The \u201cnorth\u201d bed needs water twice a day; it\u2019s the driest one. ".repeat(20) + "\n\n- hose\n- rake\n\n").repeat(2);
+    let fail = true;
+    const { api, seen } = recordingApi({
+      input: () =>
+        fail
+          ? Promise.reject(new ApiError(409, "unsure", "ROUTE did not react to Enter, so this may or may not have been sent."))
+          : Promise.resolve({ ok: true, detail: "typed" }),
+    });
+    render(<Composer lane="ROUTE" api={api} />);
+    fireEvent.change(box(), { target: { value: long } });
+    fireEvent.keyDown(box(), { key: "Enter" });
+    expect((await screen.findByRole("status")).textContent).toBe(
+      "ROUTE did not react to Enter, so this may or may not have been sent. Your text is still here.",
+    );
+    expect(box().value).toBe(long);
+    fail = false;
+    fireEvent.keyDown(box(), { key: "Enter" });
+    await waitFor(() => expect(box().value).toBe(""));
+    expect(seen.map((s) => s.args[1])).toEqual([long, long]);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  test("a dropped connection keeps the text and does not claim it was not sent", async () => {
+    const { api } = recordingApi({ input: () => Promise.reject(new TypeError("Failed to fetch")) });
+    render(<Composer lane="ROUTE" api={api} />);
+    fireEvent.change(box(), { target: { value: "status?" } });
+    fireEvent.keyDown(box(), { key: "Enter" });
+    const note = await screen.findByRole("status");
+    expect(note.textContent).toContain("may or may not have been sent");
+    expect(note.textContent).toContain("Your text is still here.");
+    expect(box().value).toBe("status?");
   });
 
   test("blank text and a disabled box send nothing", () => {

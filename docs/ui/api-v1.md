@@ -130,14 +130,26 @@ cursor. A missing pane gives `404 {"error":"no_pane"}`.
 ### `POST /api/v1/lanes/<name>/input` with body `{"text": "...", "submit": true}`
 
 - `200 {"ok": true, "detail": "typed"}`
-- `409 {"error": "busy", "detail": "..."}` when the pane's input box holds text or another write holds the pane
-  lock. The text is never queued and never typed over the human's keys.
+- `409 {"error": "busy", "detail": "..."}` when nothing was sent: the pane's input box holds text, another write holds
+  the pane lock, a person's key landed at the same moment, or the box did not take the text. `detail` is plain words
+  to show the person. The text is never queued and never typed over the human's keys, so keep it.
+- `409 {"error": "unsure", "detail": "..."}` when Enter was pressed on a Claude pane and the box did not react in time:
+  the text may or may not have been sent, so look at the lane before sending it again.
 - `404 {"error": "no_lane"}`, `404 {"error": "no_pane"}`, `422 {"error": "not_live"}`, `400 {"error": "empty"}`.
 
 How: take `fleet_mesh._PaneLock(pane)`. Refuse when the box at the cursor is not empty (`fleet_mesh._box`). Deliver
 with a bracketed paste for Claude panes and `send-keys -l` otherwise. Press Enter only after the box reads exactly
 the text (whitespace squashed), and only when `submit` is true. This path is the human's own input, so it is not
 subject to `FLEET_NO_TYPE_ROLES`: it may type into DECIDE's pane (Q339).
+
+A Claude pane gets the text in pieces of at most 300 characters and 3 lines (issue #998, `lib/fleet_claude_box.py`).
+Claude Code shows a bigger paste (over 800 characters, or 4 or more lines) as `[Pasted text #N]` and gives the model
+that text inside a `<pasted_content>` tag, so it would not arrive as typed. After every piece the box must hold the text
+so far and nothing else; blank lines, wrapped rows and a box that scrolls are read too. After Enter the box must let go
+of the text. A send that fails takes its own text out again and leaves a person's keys: 4 to 9 s in most cases,
+up to 14 s for the limit. When it can't tell the two apart, or the person goes on typing meanwhile, it deletes nothing
+more, and `detail` says that part of the text may still be there. Control characters are dropped, blank lines around the text
+too, and a tab becomes 4 spaces, as Claude Code makes it. A long text takes a moment: about 0.4 s for 1,200 characters and 5 s for the limit, 32,768. A client needs no shorter timeout.
 
 ### `POST /api/v1/lanes/<name>/keys` with body `{"keys": ["Enter", "C-c", {"literal": "y"}]}`
 
@@ -200,7 +212,7 @@ checks, so both pages leave the same state. Errors are `{"error": "<sentence>"}`
 ### `POST /api/v1/calls/<id>/answer` with body `{"letter": "a"}` or `{"text": "free form"}`, plus `"version"`
 
 This types the answer into the pane of the `decide` desk, through the same path as `/input` with `submit: true`. A
-letter types `<num><letter>` (`342a`). Text types `<id>: <text>` (`Q342: free form`). The response is `/input`'s, plus
+letter types `<num><letter>` (`342a`). Text types `<id>: <text>` (`Q342: free form`), with line breaks as spaces. The response is `/input`'s, plus
 `{"typed": "<what was typed>"}`. This route never writes the decisions log; DECIDE records the answer as it does for any
 answer the human types (Q339). `404 {"error":"no_call"}` when the id is not open. `400 {"error":"bad_letter"}` when the
 letter is not one of the call's options.

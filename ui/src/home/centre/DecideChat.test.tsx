@@ -163,6 +163,17 @@ describe("the answer card", () => {
     expect(rec().disabled).toBe(true);
   });
 
+  test("a desk that did not react to Enter keeps the buttons locked too (#998)", async () => {
+    let n = 0;
+    const said = "DECIDE did not react to Enter, so this may or may not have been sent.";
+    render(ui({ onAnswer: () => (n++, Promise.reject(new ApiError(409, "unsure", said))) }));
+    fireEvent.click(rec());
+    await screen.findByText(said);
+    expect(rec().disabled).toBe(true);
+    fireEvent.click(rec());
+    expect(n).toBe(1);
+  });
+
   test("a call with no version is never answered from here: the hub could not refuse a stale click", () => {
     for (const version of [undefined, null, ""]) {
       const sent: string[] = [];

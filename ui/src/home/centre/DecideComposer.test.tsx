@@ -65,7 +65,7 @@ describe("DecideComposer", () => {
     const { sent } = setup(() => (fail ? Promise.reject(new ApiError(409, "busy", "the input box holds text")) : Promise.resolve({ ok: true })));
     type("hello");
     enter();
-    await screen.findByText("busy: the input box holds text. Your text is still in the box.");
+    await screen.findByText("Not sent. the input box holds text. Your text is still here.");
     expect(box().value).toBe("hello");
     fail = false;
     enter();
@@ -118,14 +118,15 @@ describe("DecideComposer", () => {
     expect(box().value).toBe("first");
   });
 
-  for (const [name, err] of [["no reply", new TypeError("Load failed")], ["a 502", new ApiError(502, "tmux_failed", "typed, but Enter failed")]] as const) {
+  for (const [name, err] of [["no reply", new TypeError("Load failed")], ["a 502", new ApiError(502, "tmux_failed", "typed, but Enter failed")],
+    ["no reaction to Enter", new ApiError(409, "unsure", "DECIDE did not react to Enter, so this may or may not have been sent.")]] as const) {
     test(`after ${name} the message may have arrived, so only Send again repeats it`, async () => {
       let fail = true;
       const { sent } = setup(() => (fail ? Promise.reject(err) : Promise.resolve({ ok: true })));
       type("deploy note");
       enter();
       const again = await screen.findByRole("button", { name: "Send again" });
-      expect(screen.getByRole("status").textContent).toContain("may have arrived");
+      expect(screen.getByRole("status").textContent).toContain("may or may not have been sent");
       enter();
       enter();
       expect(sent.length).toBe(1);

@@ -114,7 +114,7 @@ describe("CallCards on the contract fixture", () => {
     const box = within(card("Q901")).getByRole("textbox") as HTMLInputElement;
     fireEvent.change(box, { target: { value: "late" } });
     fireEvent.submit(box.form!);
-    expect((await within(card("Q901")).findByRole("status")).textContent).toBe("Q901 is not open");
+    expect((await within(card("Q901")).findByRole("status")).textContent).toBe("Not sent. Q901 is not open. Your text is still here.");
     expect(box.value).toBe("late");
   });
 
