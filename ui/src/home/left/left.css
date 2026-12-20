@@ -1,4 +1,4 @@
-/* Left column of the three-column home (#989): calls waiting and sessions. Colours come from styles/tokens.css. */
+/* Left column of the three-column home (#989): decisions, desks and lanes. Colours come from styles/tokens.css. */
 .left-list { list-style: none; margin: 0 -8px; padding: 0; } /* row text lines up with the label; the hover fill reaches past it */
 .left-list button, .sess-fold { font: inherit; color: inherit; background: none; border: 0; text-align: left; cursor: pointer; }
 .home .left-list button:focus-visible { outline-offset: -2px; }
@@ -7,23 +7,30 @@
 .left-note:empty { margin-top: -6px; }
 .left-note-error { color: var(--err); }
 
-.wait-row { display: flex; align-items: stretch; min-height: 32px; margin-bottom: 4px; border-radius: 6px; }
-.wait-row:hover, .wait-row:focus-within, .wait-row:has([aria-current]) { background: var(--bg-raised); }
-.wait-q { flex: 1 1 auto; min-width: 0; padding: 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-radius: 6px; }
-.wait-rec { flex: 0 0 auto; box-sizing: border-box; display: flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 64px; max-width: 48%;
+.left-sub { margin: 10px 0 0; font-size: var(--text-sm); font-weight: 500; color: var(--fg-muted); }
+/* A call is something to read, so its words are the size of the chat's and the brightest thing in the row. */
+.wait-row, .done-row { border-radius: 6px; }
+.wait-row { padding: 4px 0 2px; margin-bottom: 4px; }
+.wait-row:hover, .wait-row:focus-within, .wait-row:has([aria-current]),
+.done-row:hover, .done-row:focus-within, .done-row:has([aria-current]) { background: var(--bg-raised); }
+.wait-row:has([aria-current]), .done-row:has([aria-current]) { box-shadow: inset 2px 0 var(--accent); }
+.left-list .wait-q { display: block; width: 100%; padding: 2px 8px; color: var(--fg); font-size: var(--text-chat); line-height: 1.4; border-radius: 6px; }
+.wait-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-left: 8px; }
+.wait-id { flex: 0 0 auto; font: var(--text-xs) var(--font-mono); color: var(--fg-muted); }
+.wait-rec { flex: 0 1 auto; box-sizing: border-box; display: flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 64px; min-height: 28px;
             padding: 0 8px; border-radius: 6px; }
 .left-list .wait-rec { color: var(--fg-muted); }
 .left-list .wait-rec-live { color: var(--accent); font-weight: 500; }
 .wait-rec-live:hover { text-decoration: underline; }
 .wait-rec-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.wait-tip { position: fixed; z-index: 50; box-sizing: border-box; max-height: 50vh; overflow: hidden; padding: 10px 12px;
-            display: grid; gap: 6px; background: var(--bg-raised); color: var(--fg); border: 1px solid var(--border);
-            border-radius: var(--radius); font-size: var(--text-sm); line-height: 1.5; overflow-wrap: anywhere; pointer-events: none; }
-.wait-tip-q { white-space: pre-wrap; }
+.done-row button { display: block; width: 100%; padding: 4px 8px; border-radius: 6px; }
+.done-pick { display: block; overflow: hidden; color: var(--fg-muted); text-overflow: ellipsis; white-space: nowrap; }
 
-.sess-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 30px; padding: 0 8px; border-radius: 6px; white-space: nowrap; }
-.sess-row:hover, .sess-row[aria-current] { background: var(--bg-raised); }
+.sess-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 30px; padding: 0 8px; border-radius: 6px; white-space: nowrap; box-sizing: border-box; }
+button.sess-row:hover, .sess-row[aria-current] { background: var(--bg-raised); }
 .sess-dot { flex: 0 0 auto; box-sizing: border-box; width: 7px; height: 7px; border-radius: 50%; }
+.sess-row[data-state="bad"] .sess-dot { background: var(--err); }
+.sess-row[data-state="bad"] .sess-text { color: var(--err); }
 .sess-row[data-state="working"] .sess-dot { background: var(--working); }
 .sess-row[data-state="waiting"] .sess-dot { background: var(--warn); }
 .sess-row[data-state="idle"] .sess-dot { border: 1.5px solid var(--idle); }

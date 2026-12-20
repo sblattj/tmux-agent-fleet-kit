@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { Call, CallsState, Lane, LanesState } from "../../api/types";
-import { Sessions, idleFor } from "./Sessions";
+import { Lanes, idleFor } from "./Lanes";
 
 afterEach(cleanup);
 
@@ -19,13 +19,13 @@ const asks = (...pairs: [string, string][]): CallsState => ({
 });
 const show = (l: LanesState | null, c: CallsState | null = null, active: string | null = null) => {
   const opened: string[] = [];
-  render(<Sessions lanes={l} calls={c} active={active} now={() => NOW} onOpenLane={(n) => opened.push(n)} />);
+  render(<Lanes lanes={l} calls={c} active={active} now={() => NOW} onOpenLane={(n) => opened.push(n)} />);
   return opened;
 };
 const rows = () => [...document.querySelectorAll<HTMLElement>(".sess-row")].map((r) => [r.dataset.lane, r.dataset.state]);
 const parked = (n: number) => Array.from({ length: n }, (_, i) => lane(`old-${i}`, { status: "parked", activity: "unknown" }));
 
-describe("Sessions", () => {
+describe("Lanes", () => {
   test("all four states, waiting first and parked last, each with its words", () => {
     show(lanes(
       lane("demo-old", { status: "parked", activity: "unknown" }),
@@ -34,7 +34,7 @@ describe("Sessions", () => {
       lane("demo-qa", { activity: "waiting" }),
     ));
     expect(rows()).toEqual([["demo-qa", "waiting"], ["demo-api", "working"], ["demo-writer", "idle"], ["demo-old", "parked"]]);
-    expect(screen.getByRole("heading", { name: "Sessions · 4" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Lanes · 4" })).toBeTruthy();
     expect(screen.getByText("fleet lane-view")).toBeTruthy();
     for (const name of ["demo-qa, waiting on you", "demo-api, working", "demo-writer, idle 22m", "demo-old, parked"])
       expect(screen.getByRole("button", { name: `Open ${name}` })).toBeTruthy();
@@ -82,6 +82,12 @@ describe("Sessions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open old-0, parked" }));
     expect(opened).toEqual(["demo-api", "old-0"]);
     expect(screen.getByRole("button", { name: "Open demo-api, working" }).getAttribute("aria-current")).toBe("true");
+  });
+
+  test("a desk is not a lane, live or not", () => {
+    show(lanes(lane("DECIDE", { role: "decide" }), lane("AUTH", { role: "auth", status: "gone" }), lane("demo-api")));
+    expect(rows()).toEqual([["demo-api", "working"]]);
+    expect(screen.getByRole("heading", { name: "Lanes · 1" })).toBeTruthy();
   });
 
   test("loading and empty each have one quiet line", () => {

@@ -1,51 +1,10 @@
 // The answer card in the DECIDE chat: the rec filled, the other options beside it. The click hands over the card as it
-// is on screen, so the hub can refuse an answer to a call that changed since. The lock on a clicked card lives outside
-// the component: a tab change must not allow a second answer.
-import { useSyncExternalStore, type JSX } from "react";
+// is on screen, so the hub can refuse an answer to a call that changed since. ../answers.ts keeps it to one answer.
+import type { JSX } from "react";
 import type { AnswerBody, CallCard, InputResult } from "../../api/types";
-import { errorNote } from "../../compose/errorNote";
-import { surelyFailed } from "./sends";
+import { answerOnce, answerState, useAnswers } from "../answers";
 
 export type OnAnswer = (card: CallCard, body: AnswerBody) => Promise<InputResult>;
-
-interface AnswerState {
-  locked: boolean;
-  note: string | null;
-  error: boolean;
-}
-const FREE: AnswerState = { locked: false, note: null, error: false };
-const states = new Map<string, AnswerState>();
-const listeners = new Set<() => void>();
-const put = (key: string, s: AnswerState) => {
-  states.set(key, s);
-  listeners.forEach((f) => f());
-};
-const subscribe = (f: () => void) => {
-  listeners.add(f);
-  return () => void listeners.delete(f);
-};
-/** One version of one call: a changed call starts free again. */
-const keyOf = (c: CallCard) => JSON.stringify([c.call, c.version]);
-
-/** For tests: forget every answer. */
-export function resetAnswers(): void {
-  states.clear();
-  listeners.forEach((f) => f());
-}
-
-async function answerOnce(card: CallCard, letter: string, onAnswer: OnAnswer): Promise<void> {
-  const key = keyOf(card);
-  if (states.get(key)?.locked) return;
-  put(key, { locked: true, note: null, error: false });
-  try {
-    const r = await onAnswer(card, { letter });
-    put(key, { locked: true, note: r.typed ? `typed ${r.typed}` : (r.detail ?? "sent"), error: false });
-  } catch (e) {
-    const sure = surelyFailed(e);
-    const note = sure ? errorNote(e) : `${errorNote(e)}. The answer may have been typed: check the chat, or answer in the box below.`;
-    put(key, { locked: !sure, note, error: true });
-  }
-}
 
 function answered(c: CallCard): string {
   const letter = c.answer?.trim().toLowerCase().replace(/^\d+/, "");
@@ -56,7 +15,9 @@ function answered(c: CallCard): string {
 
 export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer }): JSX.Element {
   const c = p.card;
-  const s = useSyncExternalStore(subscribe, () => states.get(keyOf(c)) ?? FREE);
+  useAnswers();
+  const shown = { id: c.call, num: c.num, version: c.version };
+  const s = answerState(shown);
   const options = [...c.options.filter((o) => o.rec), ...c.options.filter((o) => !o.rec)];
   const closed = c.allow !== undefined && !c.allow.includes("pick");
   // Without a version the hub can't refuse an answer to a call that changed since, so nothing is sent from here.
@@ -80,8 +41,8 @@ export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer }): JSX.Eleme
               key={o.letter}
               type="button"
               className={o.rec ? "dc-option dc-rec" : "dc-option"}
-              disabled={s.locked || closed || unchecked}
-              onClick={() => void answerOnce(c, o.letter, p.onAnswer)}
+              disabled={s.phase !== "free" || closed || unchecked}
+              onClick={() => void answerOnce(shown, o.letter, (_, body) => p.onAnswer(c, body))}
             >
               {o.text}
               {o.rec ? " · recommended" : ""}

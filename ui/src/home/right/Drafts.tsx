@@ -1,47 +1,50 @@
-// Unsent drafts by topic (`fleet outbox ll`). This panel cannot send: it has no client, and a click only hands
-// "send N" to onFill, which puts it in the composer for the human to read and press Enter on. The rec word is text.
+// Unsent drafts (`fleet outbox ll`), each in at most two lines: the topic first, then its words and who it is for. This
+// panel cannot send: it has no client, and a click opens the draft in the middle column. The rec word is text.
 import type { JSX } from "react";
 import type { DraftRow, OutboxState, PanelProps } from "../../api/types";
+import { draftKey, draftSummary } from "../item";
 import { oneLine, recWord, sendText } from "./format";
 import { RightPanel, useShort } from "./RightPanel";
 
 export interface DraftsProps extends PanelProps<OutboxState> {
-  /** put "send N" in the text box. It sends nothing: the human presses Enter there. */
-  onFill(text: string): void;
+  /** the item kept open in the middle */
+  held?: string | null;
+  /** show it in the middle column. `byKey`: opened with the keyboard, so the focus goes along */
+  onOpen(key: string, byKey: boolean): void;
 }
 
 const FIRST = 6;
 const TONE: Record<string, string> = { ready: "right-ok", send: "right-ok", copy: "right-warn", edit: "right-warn" };
 
-function groups(rows: readonly DraftRow[]): [string, DraftRow[]][] {
+/** Drafts about the same thing stay next to each other, in the order the topics first come. */
+function byTopic(rows: readonly DraftRow[]): DraftRow[] {
   const by = new Map<string, DraftRow[]>();
-  for (const d of rows) {
-    const topic = oneLine(d.topic) || "No topic";
-    const g = by.get(topic);
-    if (g) g.push(d);
-    else by.set(topic, [d]);
-  }
-  return [...by];
+  for (const d of rows) by.set(oneLine(d.topic), [...(by.get(oneLine(d.topic)) ?? []), d]);
+  return [...by.values()].flat();
 }
 
-function Draft(p: { d: DraftRow; onFill: (text: string) => void }): JSX.Element {
-  const chat = oneLine(p.d.chat);
-  const body = oneLine(p.d.line);
-  const text = [chat && `→ ${chat}`, body].filter(Boolean).join(": ") || p.d.id;
-  const rec = oneLine(p.d.rec);
+function Draft(p: { d: DraftRow; held: boolean; onOpen: DraftsProps["onOpen"] }): JSX.Element {
+  const { d } = p;
+  const [topic, line, chat] = [oneLine(d.topic), oneLine(d.line), oneLine(d.chat)];
+  const rec = oneLine(d.rec);
   const word = recWord(rec);
-  const fill = sendText(p.d.number);
+  const key = draftKey(d.id);
   return (
-    <li className="one">
-      {fill ? (
-        <button type="button" className="right-fill grow" title={text} aria-label={`${text}. Put "${fill}" in the message box`} onClick={() => p.onFill(fill)}>
-          {text}
-        </button>
-      ) : (
-        <span className="grow" title={text}>
-          {text}
+    <li className="right-draft" data-item={key}>
+      <button
+        type="button"
+        data-open=""
+        tabIndex={0}
+        aria-label={`Open draft ${d.number ?? d.id}: ${draftSummary(d)}${chat && `, to ${chat}`}`}
+        aria-current={p.held ? "true" : undefined}
+        onClick={(e) => p.onOpen(key, e.detail === 0)}
+      >
+        <span className="two-lines">
+          <b>{topic || line || d.id}</b>
+          {topic && line && `: ${line}`}
+          {chat && <span className="right-dim"> → {chat}</span>}
         </span>
-      )}
+      </button>
       {word && (
         <span className={TONE[word] ?? "right-dim"} title={rec}>
           {word}
@@ -54,22 +57,15 @@ function Draft(p: { d: DraftRow; onFill: (text: string) => void }): JSX.Element 
 
 export function Drafts(p: DraftsProps): JSX.Element {
   const drafts = p.data?.drafts ?? null;
-  const all = groups(drafts ?? []).flatMap(([, g]) => g); // topic order first, so a cut list keeps topics whole
+  const all = byTopic(drafts ?? []);
   const { rows, more } = useShort(all, FIRST, "drafts");
   return (
     <RightPanel label="Drafts" cmd="fleet outbox ll" state={p} has={drafts !== null} count={all.length} empty={all.length ? null : "No drafts waiting"}>
-      {groups(rows).map(([topic, g]) => (
-        <div key={topic} role="group" aria-label={topic}>
-          <h3 className="right-topic" title={topic}>
-            {topic}
-          </h3>
-          <ul className="right-list">
-            {g.map((d) => (
-              <Draft key={d.id} d={d} onFill={p.onFill} />
-            ))}
-          </ul>
-        </div>
-      ))}
+      <ul className="right-list right-drafts">
+        {rows.map((d) => (
+          <Draft key={d.id} d={d} held={p.held === draftKey(d.id)} onOpen={p.onOpen} />
+        ))}
+      </ul>
       {more}
       {all.some((d) => sendText(d.number)) && <span className="right-hint">type send N to send</span>}
     </RightPanel>

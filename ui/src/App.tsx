@@ -6,6 +6,7 @@ import { type Api } from "./api/client";
 import type { AuthState, CallsState, DeskSlot, Health, LanesState, TabSpec } from "./api/types";
 import { FeaturesContext, HEALTH_MS, HubTooOld, featureSet } from "./api/features";
 import { Home } from "./home/Home";
+import { callKey } from "./home/item";
 import { useRoute } from "./home/useRoute";
 import { useCallNotifications } from "./calls/notify";
 import { AuthBanner } from "./shell/AuthBanner";
@@ -46,7 +47,7 @@ export function App(p: { api: Api }): JSX.Element {
   // The handshake: a restarted hub may bring other features, so keep asking.
   const { data: health } = useRoute<Health>(() => p.api.health(), HEALTH_MS);
   const [active, setActive] = useState("home");
-  const [openCall, setOpenCall] = useState<string | null>(null); // the call whose full card is open on HOME
+  const [held, setHeld] = useState<string | null>(null); // the call or draft kept open on HOME, by its item key
   const [text, setText] = useState(""); // HOME's text box, kept through a tab change
 
   const tabs = useMemo(() => buildTabs(lanes), [lanes]);
@@ -67,7 +68,7 @@ export function App(p: { api: Api }): JSX.Element {
 
   useCallNotifications(calls, (id) => {
     setActive("home");
-    setOpenCall(id);
+    setHeld(callKey(id));
   });
 
   return (
@@ -83,8 +84,8 @@ export function App(p: { api: Api }): JSX.Element {
           calls={calls}
           text={text}
           onText={setText}
-          selectedCall={openCall}
-          onOpenCall={setOpenCall}
+          held={held}
+          onHold={setHeld}
           onOpenTab={setActive}
           onReloadCalls={reloadCalls}
         />

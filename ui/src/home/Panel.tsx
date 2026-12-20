@@ -3,8 +3,8 @@ import type { JSX, ReactNode } from "react";
 
 export function Panel(p: {
   label: string;
-  /** shown after the name: "Waiting on you · 5" */
-  count?: number | null;
+  /** shown after the name: "Lanes · 5" */
+  count?: number | string | null;
   /** the real verb, "fleet decisions lr" */
   cmd: string;
   /** one muted line: loading, the age of old data, or why there is nothing */

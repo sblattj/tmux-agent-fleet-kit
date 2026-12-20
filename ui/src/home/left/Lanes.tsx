@@ -1,4 +1,5 @@
-// Left column, below the calls: every lane with a dot for its state, what it waits on, and a click that opens it (#989).
+// Left column, under the desks: every lane, and only lanes, with a dot for its state, what it waits on, and a click
+// that opens it (#989).
 // Waiting lanes first, then working, idle and parked; a long tail of parked lanes folds behind its count. Owner: left.
 import { useEffect, useId, useState, type JSX } from "react";
 import type { CallsState, Lane, LanesState } from "../../api/types";
@@ -11,7 +12,7 @@ const PARKED_SHOWN = 3;
 const TICK_MS = 30_000;
 const ORDER: DotState[] = ["waiting", "working", "idle", "parked"];
 
-export interface SessionsProps {
+export interface LanesProps {
   lanes: LanesState | null;
   calls: CallsState | null;
   /** the lane open now */
@@ -53,7 +54,7 @@ function toRow(lane: Lane, ids: string[], now: number): Row {
   return { lane, state, text, asks: ids.length > 0 };
 }
 
-export function Sessions(p: SessionsProps): JSX.Element {
+export function Lanes(p: LanesProps): JSX.Element {
   const uid = useId();
   const [open, setOpen] = useState(false);
   // An unchanged poll does not render, so idle times need their own slow tick. It reads nothing from the hub.
@@ -66,7 +67,8 @@ export function Sessions(p: SessionsProps): JSX.Element {
   const now = (p.now ?? Date.now)();
   const asks = new Map<string, string[]>();
   for (const c of p.calls?.calls ?? []) asks.set(c.from, [...(asks.get(c.from) ?? []), c.id]);
-  const all = (p.lanes?.lanes ?? []).map((l) => toRow(l, asks.get(l.name) ?? [], now));
+  const desks = new Set(Object.keys(p.lanes?.desks ?? {})); // by role, as App.buildTabs does
+  const all = (p.lanes?.lanes ?? []).filter((l) => !desks.has(l.role)).map((l) => toRow(l, asks.get(l.name) ?? [], now));
   const rows = ORDER.flatMap((s) => all.filter((r) => r.state === s));
   const parked = rows.filter((r) => r.state === "parked");
   const kept = parked.length <= PARKED_SHOWN ? parked : parked.filter((r) => r.asks || r.lane.name === p.active);
@@ -93,7 +95,7 @@ export function Sessions(p: SessionsProps): JSX.Element {
 
   return (
     <Panel
-      label="Sessions"
+      label="Lanes"
       count={p.lanes ? rows.length : null}
       cmd="fleet lane-view"
       note={!p.lanes ? "Loading lanes..." : rows.length === 0 ? "No lanes are running." : null}
