@@ -1147,7 +1147,8 @@ class PtyKeys(Base):
              % (log, focus))
         sock = os.path.join(self.dir, "own-sock")
         t = Pty(self, ("--watch", "60"), 60, rows=30, PATH=bin_dir + os.pathsep + os.environ["PATH"],
-                TMUX=sock + ",1,0", TMUX_PANE="%99", FLEET_TMUX_SOCKET="some-other-server")
+                TMUX=sock + ",1,0", TMUX_PANE="%99", FLEET_TMUX_SOCKET="some-other-server",
+                FLEET_INFO_PIECES_OFF="oneglance,deskdown")  # #995: the desks read asks the fleet's own server
         self.wait_for(t, lambda f: "FOCUSED" in f[0], 60)  # #717: the top row
         with open(focus, "w") as f:
             f.write("0 1 1\n")  # another pane is active now
@@ -1176,7 +1177,8 @@ class PtyKeys(Base):
         os.makedirs(bin_dir)
         log = os.path.join(self.dir, "tmux.log")
         stub(os.path.join(bin_dir, "tmux"), 'echo "$*" >> "%s"\n' % log)
-        t = Pty(self, ("--watch", "60"), 60, rows=30, PATH=bin_dir + os.pathsep + os.environ["PATH"])
+        t = Pty(self, ("--watch", "60"), 60, rows=30, PATH=bin_dir + os.pathsep + os.environ["PATH"],
+                FLEET_INFO_PIECES_OFF="oneglance,deskdown")  # #995: the desks read asks the fleet's own server
         first = self.wait_for(t, lambda f: sep_name(f), 60)
         self.assertFalse(first[0].strip())  # unknown focus: calm, the bar row blank (#717)
         self.press(t, b"\x1b[I")  # a terminal that reports focus

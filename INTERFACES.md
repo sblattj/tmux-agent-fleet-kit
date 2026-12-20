@@ -3128,7 +3128,7 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   - `healthy`: false when a desk should be up and working and is not (always with a `reason`), null when it can't be told, else true (off and parked by design included).
   - `unread` counts messages, `unreadAge` is the seconds the oldest has waited, null with none.
 - A read that fails exits non-zero with the reason, never an empty list.
-- Readers: the info pane's `deskdown` line (`fleet_info_views.desks_down`, cached 30 s) and the `fleet ui tmux` lanes pane.
+- Readers: the info pane's `deskdown` line (`fleet_info_views.desks_down`, cached 120 s) and the `fleet ui tmux` lanes pane.
 
 ### Lifecycle (bin/fleet-lifecycle; bin/fleet dispatches `tick|park|reopen|cleanup` to it)
 - Roster additions: `status` (`live|parked|done|archived`, default live), `parkedAt`, `goalState`
