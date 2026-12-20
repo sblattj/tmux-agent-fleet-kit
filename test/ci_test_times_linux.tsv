@@ -4302,7 +4302,7 @@ test.test_ui_e2e.TestWritesThroughTheStub.test_type_into_a_lane	0.61
 test.test_ui_input.TestFeatures.test_health_lists_the_four_features	0.46
 test.test_ui_input.TestInput.test_box_reading_other_text_after_typing_gets_no_enter	2.28
 test.test_ui_input.TestInput.test_box_with_the_humans_text_is_409_and_nothing_is_sent	0.50
-test.test_ui_input.TestInput.test_codex_pane_gets_send_keys_literal	0.69
+test.test_ui_input.TestInput.test_codex_pane_gets_a_bracketed_paste	0.69
 test.test_ui_input.TestInput.test_decide_is_typed_with_the_default_no_type_roles	0.67
 test.test_ui_input.TestInput.test_gone_parked_unknown_and_empty	0.54
 test.test_ui_input.TestInput.test_held_pane_lock_is_409	0.26
