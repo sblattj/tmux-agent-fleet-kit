@@ -131,6 +131,27 @@ class TestMessages(TranscriptCase):
         self.assertEqual(kinds["m-2"], "text")
         self.assertEqual(kinds["m-3"], "notice")
 
+    def test_what_a_person_typed_is_never_a_notice(self):
+        """The CLI marks a typed record with origin.kind "human": such text shows even when it starts like machine text."""
+        path, human = self.api_file(), {"kind": "human"}
+        for uuid, text, want in (
+                ("h-1", "<local-command-stdout> shows up in the chat, why?", "text"),
+                ("h-2", "Stop hook keeps firing, turn it off", "text"),
+                ("h-3", "<command-name> is a tag I saw", "text"),
+                ("h-4", "[fleet] message from demo-docs: run peer_inbox to read it", "notice"),
+                ("h-5", "<command-message>tidy</command-message>\n<command-name>/tidy</command-name>", "notice")):
+            self.append(path, self.rec("user", uuid, text, origin=human))
+            got = [m for m in self.get("demo-api")[1]["messages"] if m["id"] == uuid]
+            self.assertEqual([(m["kind"], m["text"]) for m in got], [(want, text)], uuid)
+
+    def test_a_typed_shell_command_comes_without_its_tag(self):
+        path = self.api_file()
+        self.append(path, self.rec("user", "b-1", "<bash-input>ls garden</bash-input>"))
+        self.append(path, self.rec("user", "b-2", "<bash-input>x</bash-input>", origin={"kind": "human"}))
+        got = {m["id"]: (m["kind"], m.get("text")) for m in self.get("demo-api")[1]["messages"]}
+        self.assertEqual(got["b-1"], ("text", "! ls garden"))
+        self.assertEqual(got["b-2"], ("text", "<bash-input>x</bash-input>"))
+
 
 class TestPaging(TranscriptCase):
     def test_cursor_is_end_of_file(self):

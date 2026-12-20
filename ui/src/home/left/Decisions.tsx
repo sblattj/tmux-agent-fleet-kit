@@ -1,9 +1,9 @@
-// Left column, top: the open calls, each as a summary of at most two lines with the asker's rec as a button, and the
-// answered ones below (#989). The whole call opens in the middle column. A rec click answers with the version on
+// Left column, top: the open calls, each as a summary of at most two lines with the asker's rec (letter and words) as a
+// button, and the answered ones folded to one line below (#989). The whole call opens in the middle column. A rec click answers with the version on
 // screen; the hub refuses a stale one. It types into DECIDE's pane, so this panel says "sent", never "answered".
 // Anything that makes a one-click answer unsafe (no rec, no version, past its TTL, not open to a pick) turns the rec
 // into a way to open the call. Every open call is always listed: only answered ones fold.
-import { useLayoutEffect, useRef, useState, type JSX } from "react";
+import { useId, useLayoutEffect, useRef, useState, type JSX } from "react";
 import { ApiError, STALE_VERSION, type Call, type CallOption, type CallsState, type DecisionRow, type DecisionsState, type PanelProps } from "../../api/types";
 import { errorNote } from "../../compose/errorNote";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
@@ -11,13 +11,11 @@ import { isUnsure } from "../centre/sends";
 import { callKey, callSummary, optionText } from "../item";
 import { Panel } from "../Panel";
 import { oneLine } from "../right/format";
-import { stateLine, useShort } from "../right/RightPanel";
+import { stateLine } from "../right/RightPanel";
 import "./left.css";
 
 /** A mouse click this soon after the rows moved was aimed at what stood there before, so it sends nothing. */
 export const MOVED_MS = 600;
-/** Few, so the desks and the lanes stay on screen under them. */
-const ANSWERED_SHOWN = 2;
 
 export interface DecisionsProps {
   calls: CallsState | null;
@@ -99,7 +97,8 @@ export function Decisions(p: DecisionsProps): JSX.Element {
   const done = p.answered.data?.decisions ?? null;
   // Just answered and still listed as open: one row is enough, and the open one is the one that matters.
   const closed = (done ?? []).filter((d) => !calls.some((c) => c.id === d.id));
-  const short = useShort(closed, ANSWERED_SHOWN, "answered calls");
+  const [openDone, setOpenDone] = useState(false);
+  const doneList = useId();
   const answeredNote = stateLine(p.answered, done !== null, closed.length ? null : "No answered calls yet");
 
   return (
@@ -107,7 +106,7 @@ export function Decisions(p: DecisionsProps): JSX.Element {
       label="Decisions"
       count={p.calls ? `${calls.length} open` : null}
       cmd="fleet decisions lr"
-      className="left-decisions"
+      className={calls.length ? "left-decisions" : "left-decisions left-no-calls"}
     >
       {!p.calls && <p className="panel-note">Loading calls...</p>}
       {p.calls && calls.length === 0 && <p className="panel-note">Nothing is waiting on you.</p>}
@@ -151,7 +150,6 @@ export function Decisions(p: DecisionsProps): JSX.Element {
                 <span className="two-lines">{callSummary(c)}</span>
               </button>
               <div className="wait-foot">
-                <span className="wait-id">{c.id}</span>
                 <button
                   type="button"
                   className={live ? "wait-rec wait-rec-live" : "wait-rec"}
@@ -171,23 +169,30 @@ export function Decisions(p: DecisionsProps): JSX.Element {
                     void send(c, rec);
                   }}
                 >
+                  {rec && !sent && <span className="wait-letter">{rec.letter}</span>}
                   <span className="wait-rec-text">
-                    {sent ? `${was.phase === "unsure" ? "sent?" : was.phase} ${was.typed}` : (rec?.text ?? "no rec")}
+                    {sent ? `${was.phase === "unsure" ? "sent?" : was.phase} ${was.typed}` : rec ? optionText(rec) : "no rec"}
                   </span>
                   {live && <span aria-hidden="true">→</span>}
                 </button>
+                <span className="wait-id">{c.id}</span>
               </div>
             </li>
           );
         })}
       </ul>
-      <div className="panel-head">
-        <h3 className="left-sub">Answered</h3>
-        <code className="panel-cmd">fleet decisions recent</code>
-      </div>
       {closed.length > 0 && (
-        <ul className="left-list" aria-label="Answered">
-          {short.rows.map((d) => (
+        <div className="panel-head done-fold">
+          <button type="button" className="done-toggle" aria-expanded={openDone} aria-controls={doneList} onClick={() => setOpenDone(!openDone)}>
+            <span>Answered · {closed.length}</span>
+            <span>{openDone ? "Hide" : "Show"}</span>
+          </button>
+          <code className="panel-cmd">fleet decisions recent</code>
+        </div>
+      )}
+      {closed.length > 0 && openDone && (
+        <ul className="left-list" aria-label="Answered" id={doneList}>
+          {closed.map((d) => (
             <li key={d.id} className="done-row" data-item={callKey(d.id)}>
               <button
                 type="button"
@@ -204,7 +209,6 @@ export function Decisions(p: DecisionsProps): JSX.Element {
           ))}
         </ul>
       )}
-      {short.more}
       {answeredNote && <p className="panel-note">{answeredNote}</p>}
       </div>
       {/* outside the list, so what happened to an answer never scrolls away */}

@@ -52,6 +52,7 @@ function setup(calls: CallsState | null, over: Partial<Api> = {}, done = answere
 }
 const rec = (n: number) => document.querySelector<HTMLButtonElement>(`[data-waiting="Q${n}"] .wait-rec`)!;
 const question = (n: number) => document.querySelector<HTMLButtonElement>(`[data-waiting="Q${n}"] .wait-q`)!;
+const unfold = () => fireEvent.click(screen.getByRole("button", { name: /^Answered/ }));
 const note = () => screen.getByRole("status").textContent;
 
 describe("Decisions", () => {
@@ -60,7 +61,7 @@ describe("Decisions", () => {
     expect(screen.getByRole("heading", { name: "Decisions · 2 open" })).toBeTruthy();
     expect(screen.getByText("fleet decisions lr")).toBeTruthy();
     expect(question(1).textContent).toBe("Ship page 1 now?");
-    expect(rec(1).textContent).toBe("yes, today→");
+    expect(rec(1).textContent).toBe("byes, today→");
     expect(rec(1).getAttribute("aria-label")).toBe("Answer Q1 with b: yes, today (recommended)");
     expect(question(1).getAttribute("aria-label")).toBe("Open Q1: Ship page 1 now?");
   });
@@ -122,7 +123,7 @@ describe("Decisions", () => {
     const t = setup(state(call(1)), { answer: () => Promise.reject(new ApiError(409, "busy", "the human is typing")) });
     fireEvent.click(rec(1));
     await waitFor(() => expect(note()).toBe("Q1 was not sent. busy: the human is typing"));
-    expect(rec(1).textContent).toBe("yes, today→");
+    expect(rec(1).textContent).toBe("byes, today→");
     fireEvent.click(rec(1));
     await waitFor(() => expect(t.seen.length).toBe(2));
   });
@@ -148,7 +149,7 @@ describe("Decisions", () => {
     ["from a hub that sends no version", { version: undefined }, "needs a look"],
   ] as const)("a call %s is not answered in one click: the rec opens its card", (_n, over, why) => {
     const t = setup(state(call(1, over as Partial<Call>)));
-    expect(rec(1).textContent).toBe("yes, today");
+    expect(rec(1).textContent).toBe("byes, today");
     expect(rec(1).getAttribute("aria-label")).toBe(`Open Q1 to answer it, ${why}. Recommended b: yes, today`);
     fireEvent.click(rec(1));
     expect(t.seen).toEqual([]);
@@ -198,21 +199,27 @@ describe("Decisions", () => {
   test("an answered call says what was picked, not only its letter", () => {
     const opt = (letter: string, text: string) => ({ letter, text, rec: false, downside: null });
     setup(state(), {}, answered([{ ...past(20), options: [opt("a", "the blue one"), opt("b", "the red one")] }]));
+    unfold();
     expect(document.querySelector(".done-pick")!.textContent).toBe("a) the blue one");
     cleanup();
     setup(state(), {}, answered([{ ...past(20), options: [opt("a", "a: the blue one")] }])); // an older call's own letter
+    unfold();
     expect(document.querySelector(".done-pick")!.textContent).toBe("a) the blue one");
   });
 
-  test("answered calls come below, without a date, and fold after two", () => {
+  test("answered calls are one line below, with their count; it opens and closes the list, without dates", () => {
     setup(state(call(1)), {}, answered([past(1), ...Array.from({ length: 7 }, (_, i) => past(i + 20))]));
     const rows = () => [...document.querySelectorAll<HTMLElement>(".done-row")];
-    expect(rows().map((r) => r.dataset.item)).toEqual([20, 21].map((n) => `call:Q${n}`)); // Q1 is open: listed once
+    const fold = screen.getByRole("button", { name: "Answered · 7 Show" }); // Q1 is open: listed once
+    expect([rows().length, fold.getAttribute("aria-expanded")]).toEqual([0, "false"]);
+    fireEvent.click(fold);
+    expect(rows().map((r) => r.dataset.item)).toEqual(Array.from({ length: 7 }, (_, i) => `call:Q${i + 20}`));
+    expect(fold.getAttribute("aria-expanded")).toBe("true");
     expect(rows()[0]!.textContent).toBe("Use the blue door 20?picked a");
     expect(document.body.textContent).not.toMatch(/Nov|2026/);
-    fireEvent.click(screen.getByRole("button", { name: "Show all 7 answered calls" }));
-    expect(rows().length).toBe(7);
     expect(screen.getByText("fleet decisions recent")).toBeTruthy();
+    fireEvent.click(fold);
+    expect(rows().length).toBe(0);
   });
 
   test("question text is shown as text, never as HTML", () => {

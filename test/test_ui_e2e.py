@@ -23,6 +23,7 @@ Browser tier (local only, skipped unless FLEET_UI_E2E_BROWSER names a Chromium-f
 Run: python3 -m unittest test.test_ui_e2e -v"""
 import atexit
 import base64
+import glob
 import html.parser
 import json
 import os
@@ -479,8 +480,8 @@ class TestBrowser(Base):
 
     def leave_home(self):
         """From the first screen (#989), which has no tab bar, to CMD, the way a person goes: the Desks button."""
-        self.browser.cdp.wait("!!document.querySelector('.home .home-quiet')")
-        self.browser.click(".home .home-quiet")
+        self.browser.cdp.wait("!!document.querySelector('.home .home-desks')")
+        self.browser.click(".home .home-desks")
         self.browser.cdp.wait("document.querySelectorAll('[role=tab]').length >= 6")
 
     def open_desks(self, h):
@@ -724,6 +725,83 @@ class TestBrowser(Base):
             self.assertEqual(b.cdp.eval("document.querySelector('.home textarea').value"), text)
             self.assertEqual(b.errors(), [])
 
+    def test_three_columns_down_to_1000_px_with_long_names_cut_where_it_does_not_hurt(self):
+        """#1005: the side columns get narrower before they stack; a lane name is cut in the middle, a draft's words go
+        before its recipient does, the card's command is there on hover only, and the top chat line fades."""
+        b = self.browser
+        long = "demo-seed-catalogue-cleanup-for-the-spring-q1291"
+        path = os.path.join(self.state, "roster.json")
+        with open(path, encoding="utf-8") as f:
+            roster = json.load(f)
+        roster[long] = dict(roster.pop("demo-gone"), name=long)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        self.edit_call("Q901", at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 1500)))
+        os.makedirs(os.path.join(self.projects, "-demo"), exist_ok=True)
+        sid = "00000003-0000-4000-8000-000000000003"
+        with open(os.path.join(self.projects, "-demo", sid + ".jsonl"), "w", encoding="utf-8") as f:
+            for i in range(40):
+                f.write(json.dumps({"type": "user", "uuid": "u%d" % i, "timestamp": "2026-11-30T18:%02d:00Z" % i,
+                                    "sessionId": sid, "isSidechain": False,
+                                    "message": {"role": "user", "content": "made-up line %d" % i}}) + "\n")
+        body = os.path.join(self.tmp, "draft.md")
+        with open(body, "w") as f:
+            f.write("made-up words for the garden plan " * 8 + "\n")
+        subprocess.run([os.path.join(os.path.dirname(LIB), "bin", "fleet"), "outbox", "add", "draft-long", "--app", "teams",
+                        "--thread", "t-demo", "--chat", "Robin and the allotment group", "--topic",
+                        "Who waters the tomatoes and the beans while the greenhouse is closed", "--text-file", body,
+                        "--from", "demo-api"], env=self.env, check=True, stdout=subprocess.DEVNULL, timeout=60)
+        measure = """(() => {
+            const at = (s) => document.querySelector(s).getBoundingClientRect();
+            const [l, c, r] = ['.home-left', '.home-centre', '.home-right'].map(at);
+            const draft = document.querySelector('[data-item="draft:draft-long"] .two-lines'), text = draft.textContent;
+            const walk = document.createTreeWalker(draft, NodeFilter.SHOW_TEXT);
+            let who = null;
+            for (let n; (n = walk.nextNode());) if (n.data.includes('Robin and the allotment group')) who = n;
+            const range = document.createRange();
+            if (who) range.selectNodeContents(who);
+            const name = document.querySelector('[data-lane="%s"] .sess-name'), [head, tail] = [...name.children].map(
+                (e) => e.getBoundingClientRect());
+            return {three: l.right <= c.left + 1 && c.right <= r.left + 1, middle: c.width, wide: innerWidth,
+                    overflow: document.documentElement.scrollWidth - innerWidth,
+                    sides: ['.home-left', '.home-right'].map((s) => { const e = document.querySelector(s); return e.scrollWidth - e.clientWidth; }),
+                    who: !!who && range.getBoundingClientRect().bottom <= draft.getBoundingClientRect().bottom + 1, text,
+                    cut: name.children[0].scrollWidth > name.children[0].clientWidth, end: name.children[1].textContent,
+                    gap: tail.left - head.right, tailIn: tail.right <= name.parentElement.getBoundingClientRect().right + 1,
+                    faded: getComputedStyle(document.querySelector('[data-testid=decide-scroll]')).maskImage !== 'none'};
+        })()""" % long
+        shown = "getComputedStyle(document.querySelector('[aria-label=\"Call Q901\"] .dc-cmd')).opacity"
+        with self.hub() as h:
+            b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+            for sel in ('[data-item="draft:draft-long"]', '[data-lane="%s"]' % long, '[aria-label="Call Q901"]'):
+                b.cdp.wait("!!document.querySelector(%s)" % json.dumps(sel))
+            for width, height, three in ((1600, 900, True), (1400, 900, True), (1176, 800, True), (1000, 800, True),
+                                         (999, 800, False), (900, 800, False), (1176, 560, True)):
+                b.cdp.call("Emulation.setDeviceMetricsOverride",
+                           {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+                b.cdp.wait("innerWidth === %d" % width)
+                time.sleep(0.4)  # the rows measure themselves again
+                b.shot(os.path.join(self.shots, "fleet-ui-home-%dx%d.png" % (width, height)))
+                m = b.cdp.eval(measure)
+                where = "%dx%d: %s" % (width, height, m)
+                self.assertEqual(m["three"], three, where)
+                self.assertGreaterEqual(m["middle"], 0.5 * width, where)
+                self.assertEqual((m["overflow"], m["sides"]), (0, [0, 0]), where)
+                self.assertTrue(m["who"], where)
+                self.assertTrue(m["tailIn"] and m["faded"], where)
+                self.assertEqual(m["end"], "-q1291", where)
+                if width <= 1176:
+                    self.assertTrue(m["cut"], where)
+                self.assertLess(m["gap"], 2, where)
+            b.mouse(".home textarea")
+            b.cdp.wait(shown + " === '0'")
+            at = b.cdp.eval("(() => { const e = document.querySelector('[aria-label=\"Call Q901\"] .dc-head'); "
+                            "e.scrollIntoView({block: 'center'}); const r = e.getBoundingClientRect(); "
+                            "return [r.x + 20, r.y + r.height / 2]; })()")
+            b.cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": at[0], "y": at[1]})
+            b.cdp.wait(shown + " === '1'")
+            self.assertEqual(b.errors(), [])
+
     def test_decisions_desks_and_lanes_are_on_screen_together(self):
         """Desks sit above lanes and both show without scrolling, with many open calls, in a usual window and in the
         app's smallest one (minWidth and minHeight in tauri.conf.json). No open call or unhealthy desk is dropped."""
@@ -771,6 +849,67 @@ class TestBrowser(Base):
                 self.assertTrue(m["callsScroll"], where)
             self.assertEqual(b.errors(), [])
 
+    def test_with_no_open_calls_the_desks_move_up_and_a_new_call_takes_its_place(self):
+        """#1005: no empty box over the desks when nothing waits. A call that comes in is on screen above them at once, and
+        opening the answered calls still leaves room for the desks and lanes."""
+        path = os.path.join(self.state, "decisions.jsonl")
+        with open(path, encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f if x.strip()]
+        call = next(r for r in rows if r.get("status") == "open")
+        with open(path, "w", encoding="utf-8") as f:
+            for r in rows:
+                if r.get("status") == "open":
+                    r = dict(r, status="answered", answer="a", answeredAt="2026-11-30T20:40:00Z")
+                f.write(json.dumps(r) + "\n")
+        measure = """(() => {
+            const box = (s) => document.querySelector(s).getBoundingClientRect();
+            const calls = box('.left-decisions'), last = [...document.querySelectorAll('.left-decisions .left-scroll > *')].pop();
+            const row = document.querySelector('.wait-row .wait-q'), r = row && row.getBoundingClientRect();
+            return {gap: Math.round(box('.home-left [aria-label=Desks]').top - last.getBoundingClientRect().bottom),
+                    calls: Math.round(calls.height), lanes: Math.round(box('.left-lanes').height),
+                    call: !!r && r.top >= calls.top && r.bottom <= box('.home-left [aria-label=Desks]').top &&
+                          row.contains(document.elementFromPoint(r.x + 20, r.y + 3))};
+        })()"""
+        room = """(() => {
+            const seen = (e) => { const r = e.getBoundingClientRect(), x = r.x + 10;
+                return e.contains(document.elementFromPoint(x, r.y + 3)) && e.contains(document.elementFromPoint(x, r.bottom - 3)); };
+            const first = (e) => { const r = e.getBoundingClientRect();  // the rest of it scrolls in a low window
+                return [4, 16].every((y) => e.contains(document.elementFromPoint(r.x + 20, r.y + y))); };
+            const left = document.querySelector('.home-left');
+            return {column: left.scrollHeight - left.clientHeight, done: first(document.querySelector('.done-row')),
+                    desks: [...document.querySelectorAll('.home-left [data-desk]')].map(seen),
+                    lane: seen(document.querySelector('[data-lane]'))};
+        })()"""
+        b = self.browser
+        with self.hub() as h:
+            b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+            b.cdp.wait("!!document.querySelector('[data-desk]') && !!document.querySelector('[data-lane]') && "
+                       "!!document.querySelector('.left-decisions .left-scroll') && "
+                       "!document.querySelector('.wait-row')", 30)
+            for width, height in ((1400, 900), (1176, 800), (900, 560)):
+                b.cdp.call("Emulation.setDeviceMetricsOverride",
+                           {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+                b.cdp.wait("innerWidth === %d" % width)
+                time.sleep(0.3)
+                b.shot(os.path.join(self.shots, "fleet-ui-no-open-calls-%d.png" % width))
+                m = b.cdp.eval(measure)
+                self.assertLessEqual(m["gap"], 40, "%d: %s" % (width, m))
+                self.assertGreater(m["lanes"], 40, "%d: %s" % (width, m))
+                b.click(".done-toggle")
+                b.cdp.wait("!!document.querySelector('.done-row')")
+                b.shot(os.path.join(self.shots, "fleet-ui-answered-calls-open-%d.png" % width))
+                m = b.cdp.eval(room)
+                self.assertTrue(m["column"] <= 1 and m["done"] and m["lane"] and m["desks"] and all(m["desks"]),
+                                "%d: %s" % (width, m))
+                b.click(".done-toggle")
+                b.cdp.wait("!document.querySelector('.done-row')")
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(dict(call, id="Q990", at="2026-11-30T20:41:00Z")) + "\n")
+            b.cdp.wait("!!document.querySelector('.wait-row')", 30)
+            m = b.cdp.eval(measure)
+            self.assertTrue(m["call"], m)
+            self.assertEqual(b.errors(), [])
+
     def test_a_failed_send_keeps_the_text_and_says_so(self):
         """Issue #998. demo-docs' own input box already holds a person's text, so the hub refuses."""
         b, text = self.browser, "a longer note for the docs lane"
@@ -786,6 +925,73 @@ class TestBrowser(Base):
             self.assertEqual(b.cdp.eval("document.querySelector(%s).value" % json.dumps(docs)), text)
             self.assertEqual(self.panes()["%8"]["lines"], before)
             b.shot(os.path.join(self.shots, "fleet-ui-failed-send.png"))
+
+    def test_a_lane_with_long_names_beside_it_and_goal_text_in_its_chat(self):
+        """#1005: tab names stay inside their tabs at every width, and text the CLI wrote by itself folds to one line, so
+        the chat opens on what a person last wrote."""
+        b = self.browser
+        names = ["demo-seed-catalogue-cleanup-for-the-spring-q%d" % n for n in range(1291, 1299)]
+        path = os.path.join(self.state, "roster.json")
+        with open(path, encoding="utf-8") as f:
+            roster = json.load(f)
+        gone = roster.pop("demo-gone")
+        roster.update({n: dict(gone, name=n) for n in names})
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        goal = "Goal set: water the beans every morning.\n" + "Made-up goal line about the garden.\n" * 60
+        sid = roster["demo-api"]["session_id"]
+        [chat] = glob.glob(os.path.join(self.projects, "*", sid + ".jsonl"))
+        with open(chat, "a", encoding="utf-8") as f:
+            for uuid, text, more in (
+                    ("g-1", "Did <local-command-stdout> show up for you too?", {"origin": {"kind": "human"}}),
+                    ("g-2", "<command-name>/goal</command-name>\n<command-args>%s</command-args>" % goal, {}),
+                    ("g-3", "<local-command-stdout>%s</local-command-stdout>" % goal, {}),
+                    ("g-4", "A made-up stop hook is now active.\n" + goal, {"isMeta": True})):
+                f.write(json.dumps(dict({"type": "user", "uuid": uuid, "timestamp": "2026-11-30T20:30:00Z",
+                                         "sessionId": sid, "isSidechain": False,
+                                         "message": {"role": "user", "content": text}}, **more)) + "\n")
+        tabs = """(() => {
+            const bar = document.querySelector('[role=tablist]'), room = bar.getBoundingClientRect();
+            const all = [...bar.querySelectorAll('[role=tab]')].map((t) => ({t, r: t.getBoundingClientRect()}));
+            const open = bar.querySelector('[aria-selected=true]').getBoundingClientRect();
+            return {out: all.filter(({t, r}) => [...t.querySelectorAll('span')].some((s) => {
+                        const q = s.getBoundingClientRect(); return q.right > r.right + 1 || q.left < r.left - 1; })
+                        || t.scrollWidth > t.clientWidth + 1).map(({t}) => t.dataset.tab),
+                    over: all.filter(({r}, i) => i && r.left < all[i - 1].r.right - 1).length,
+                    narrow: all.filter(({t, r}) => t.classList.contains('tab-long') && r.width < 219).length,
+                    ends: [...bar.querySelectorAll('.sess-mid > :last-child')].map((s) => s.textContent),
+                    seen: open.left >= room.left - 1 && open.right <= room.right + 1,
+                    page: document.documentElement.scrollWidth - innerWidth};
+        })()"""
+        with self.hub() as h:
+            self.open_desks(h)
+            for width in (1600, 1400, 1176, 1000, 900):
+                b.cdp.call("Emulation.setDeviceMetricsOverride",
+                           {"width": width, "height": 800, "deviceScaleFactor": 1, "mobile": False})
+                b.cdp.wait("innerWidth === %d" % width)
+                for name in (names[-1], "demo-api"):
+                    self.pick("lane:" + name)
+                    time.sleep(0.3)  # the names measure themselves again
+                    m = b.cdp.eval(tabs)
+                    where = "%d, %s: %s" % (width, name, m)
+                    self.assertEqual((m["out"], m["over"], m["narrow"], m["page"]), ([], 0, 0, 0), where)
+                    self.assertEqual(m["ends"], ["-q%d" % n for n in range(1291, 1299)], where)
+                    self.assertTrue(m["seen"], where)
+                b.cdp.wait("!!document.querySelector('[data-id=\"g-4\"]')")
+                b.shot(os.path.join(self.shots, "fleet-ui-lane-%d.png" % width))
+                self.assertTrue(b.cdp.eval("""(() => {
+                    const box = document.querySelector('[data-testid=chat-scroll]').getBoundingClientRect();
+                    return ['g-1', 'g-2', 'g-3', 'g-4'].every((id) => {
+                        const r = document.querySelector(`[data-id="${id}"]`).getBoundingClientRect();
+                        return r.height > 0 && r.top >= box.top - 1 && r.bottom <= box.bottom + 1; }); })()"""), width)
+            text = "document.querySelector('[data-testid=chat-scroll]').innerText"
+            self.assertEqual(b.cdp.eval(text + ".match(/<[^>]*>/g)"), ["<local-command-stdout>"])
+            self.assertEqual(b.cdp.eval("[...document.querySelectorAll('.msg-user')].filter("
+                                        "(e) => e.innerText.includes('Goal set')).length"), 0)
+            self.assertNotIn("goal line", b.cdp.eval(text))
+            b.mouse('[data-id="g-3"] button')
+            b.cdp.wait(text + ".includes('goal line')")
+            self.assertEqual(b.errors(), [])
 
     def test_half_typed_text_stays_with_its_lane_and_its_call(self):
         """Issue #992, with a real mouse and real keys."""

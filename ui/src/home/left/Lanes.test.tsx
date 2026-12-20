@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { Call, CallsState, Lane, LanesState } from "../../api/types";
+import { TAIL } from "../../shell/MiddleCut";
 import { Lanes, idleFor } from "./Lanes";
 
 afterEach(cleanup);
@@ -38,6 +39,15 @@ describe("Lanes", () => {
     expect(screen.getByText("fleet lane-view")).toBeTruthy();
     for (const name of ["demo-qa, waiting on you", "demo-api, working", "demo-writer, idle 22m", "demo-old, parked"])
       expect(screen.getByRole("button", { name: `Open ${name}` })).toBeTruthy();
+  });
+
+  test("a long name keeps its end outside the part that is cut, and is still whole for a screen reader", () => {
+    const long = "demo-seed-catalogue-cleanup-q1291";
+    show(lanes(lane(long), lane("demo-api")));
+    const parts = [...document.querySelectorAll(`[data-lane="${long}"] .sess-name > span`)].map((s) => s.textContent);
+    expect(parts).toEqual([long.slice(0, -TAIL), "-q1291"]);
+    expect(screen.getByRole("button", { name: `Open ${long}, working` })).toBeTruthy();
+    expect(document.querySelector('[data-lane="demo-api"] .sess-name')!.children.length).toBe(0);
   });
 
   test("an idle lane with an open call waits on you and names the call", () => {

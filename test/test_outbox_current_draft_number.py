@@ -67,6 +67,31 @@ class CurrentNumber(LivingBase):
                          "--words", "send %s" % first["number"], desk="decide", rc=1)
         self.assertIn("the current number is %s" % number, out)
 
+    def test_the_number_of_the_list_is_the_one_that_sends(self):
+        """The app shows `number` of the list in front of a draft (#1005): letter included, it is what the human types."""
+        def listed():
+            p = subprocess.run([sys.executable, str(HERE / "fleet_as.py"), "human", "--", FLEET, "outbox", "ll", "--json"],
+                               env=self.env, stdout=subprocess.PIPE, encoding="utf-8", timeout=60, check=True)
+            return {d["id"]: d["number"] for d in json.loads(p.stdout)}
+        self.moved()
+        self.ready("no-card", thread="t-2", chat="Robin")
+        numbers = listed()
+        self.assertEqual(numbers, {"d": "1b", "no-card": None})
+        card = [numbers["d"], "d", self.row("d")["sendPreview"]["version"]]
+
+        def types(words, rc):  # DECIDE hands the card it shows along with what was typed
+            argv = self.argv(desk="decide")[:-1] + ["decisions", "queue", "input", "--send-card", *card, "--", words]
+            p = subprocess.run(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+                               timeout=90)
+            self.assertEqual(p.returncode, rc, p.stdout)
+            return p.stdout
+        types("send 1", 1)  # the number without its letter is an older card's
+        go = json.loads(types("send %s" % numbers["d"], 0))
+        self.assertEqual((go["id"], go["version"]), (card[1], card[2]))
+        self.fleet("approve", go["id"], "--version", go["version"], "--words", "send %s" % numbers["d"], desk="decide")
+        rows = [json.loads(x) for x in (self.odir / "approvals.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["id"], r["version"]) for r in rows], [(card[1], card[2])])
+
     def test_outbox_cannot_tell_decide_an_old_number(self):
         first, number = self.moved()
         old = "Draft %s is verified; the human can type send %s." % (first["number"], first["number"])

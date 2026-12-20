@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Changed
+
+- Fleet UI: the approved look of the main screen (refs #1005).
+  - Open calls are filled cards with the recommended answer in colour, answered ones fold into one line with their count, and desks have one row each in a fixed order. The three columns stay down to a window 1000 px wide; before, they stacked under 1180.
+  - Each draft shows the number `send N` takes, in front of its title. One without a number can't be sent yet, and says why on hover. A `copy` draft goes out by hand, so it says where to paste it (`Copied. Paste it into an email to send it.`) and, when it has a number, to type `sent N` after. When a draft is too long for its two lines, its words go first and the recipient's name last.
+  - Less noise: a word that several messages from other fleets start with is left out of the rows, `refused` is grey, a long lane name is cut in the middle so its end stays, the command of an answer card shows on hover, and the chat's top line fades.
+
+### Fixed
+
+- Fleet UI, a lane's tab (refs #1005): a long name stays inside its tab, cut in the middle, with the whole name on hover. Tabs no longer shrink until they can't be read; the row scrolls, and the open tab is brought into view.
+- Fleet UI, a lane's chat (refs #1005): text Claude Code adds by itself (a slash command and its output, hook and system text, the summary after a compaction) is one folded line that opens on click, with no raw tag, and no longer stands in your bubble. Another lane's message shows whole under that lane's name. What you typed always shows, also when it contains or starts with such a tag; before, a message that started with one was taken for machine text.
+- Fleet UI, the main screen (refs #1005).
+  - A `copy` draft no longer says it can't be sent or waits for a card; it needs neither.
+  - An open draft's short part no longer repeats the start of the message shown in full above it.
+  - A refused message from another fleet reads in plain words (`9 calendar events`), or `no details recorded` when nothing in it can be read. The full line and the reason show on hover; `fleet relay messages --json` carries the reason as `detail`.
+  - With no open calls the desks and lanes move up, with no empty box over them. A call that comes in takes its place on top, and a mouse click on a lane in the first moment after that opens nothing, since the row under the mouse just moved.
+
 ## v1.0.39 (2026-12-19)
 
 ### Added

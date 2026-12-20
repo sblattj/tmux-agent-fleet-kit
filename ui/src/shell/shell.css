@@ -4,6 +4,13 @@
 .tab { display: inline-flex; align-items: center; gap: 10px; min-height: max(44px, var(--tab-height)); min-width: 88px;
        padding: 0 18px; font-size: var(--text-lg); color: var(--fg); background: var(--bg-raised);
        border: 1px solid var(--border); border-radius: var(--radius); cursor: pointer; white-space: nowrap; }
+/* A long lane name gets a fixed room that gives way down to 220px, cut in the middle; after that the row scrolls. */
+.tab { flex: 0 0 auto; }
+.tab.tab-long { flex: 0 1 300px; min-width: 220px; }
+.tab-long .tab-label { flex: 1 1 auto; min-width: 0; }
+.sess-mid { display: flex; }
+.sess-head { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.sess-mid > :last-child { flex: 0 0 auto; }
 .tab:hover { border-color: var(--fg-muted); }
 .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .tab-fixed { font-weight: 700; letter-spacing: 0.06em; background: var(--bg-pane); }

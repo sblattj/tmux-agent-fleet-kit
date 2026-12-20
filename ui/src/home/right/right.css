@@ -3,7 +3,6 @@
 .right-dim { color: var(--fg-muted); }
 .right-ok { color: var(--ok); }
 .right-warn { color: var(--warn); }
-.right-err { color: var(--err); }
 .right-out { color: var(--accent); }
 .right-more { align-self: flex-start; min-height: 24px; padding: 0; background: none; border: 0; color: var(--accent); cursor: pointer; }
 .right-more:hover { color: var(--accent-hover); }
@@ -25,6 +24,7 @@
 .right-draft button { flex: 1; min-width: 0; padding: 5px 8px; background: none; border: 0; border-radius: 6px; color: var(--fg-body);
                       font-size: var(--text-chat); line-height: 1.4; text-align: left; cursor: pointer; }
 .right-draft b { color: var(--fg); font-weight: 500; }
+.right-num { margin-right: .375em; color: var(--fg-muted); font-size: var(--text-xs); line-height: 1; font-variant-numeric: tabular-nums; }
 .right-arrow { flex: 0 0 14px; }
 .right-peer { flex: 0 0 5.4em; overflow: hidden; color: var(--fg-muted); text-overflow: ellipsis; white-space: nowrap; }
 .right-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

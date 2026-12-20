@@ -15,7 +15,8 @@
    "from_lane": "ROUTE",
    "to_lane": "ROUTE",
    "status": "delivered",
-   "line": "the sample data is ready"
+   "line": "the sample data is ready",
+   "detail": null
   },
   {
    "id": "m2",
@@ -26,7 +27,8 @@
    "from_lane": "ROUTE",
    "to_lane": "ROUTE",
    "status": "delivered",
-   "line": "please send the sample data"
+   "line": "please send the sample data",
+   "detail": null
   },
   {
    "id": "m1",
@@ -37,7 +39,8 @@
    "from_lane": "ROUTE",
    "to_lane": "ROUTE",
    "status": "delivered",
-   "line": "hello from the other side"
+   "line": "hello from the other side",
+   "detail": null
   }
  ]
 }

@@ -7,7 +7,7 @@ import { isUnsupported } from "../../api/client";
 import type { Call, CallOption, DecisionRow, DraftRow, DraftText } from "../../api/types";
 import { errorNote } from "../../compose/errorNote";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
-import { addressed, callSummary, draftSummary, optionText, type Item } from "../item";
+import { addressed, byHand, callSummary, copyWords, optionText, type Item } from "../item";
 import { oneLine, sendText } from "../right/format";
 import "./item.css";
 
@@ -288,8 +288,8 @@ function Draft(p: { draft: DraftRow; gone: boolean; view: ItemViewProps }): JSX.
   const whole = useDraftText(d, v);
   const t = whole.text?.withheld ? null : whole.text;
   // Only the number of the card that shows this very text may be typed from here. An older hub knows just the row's.
-  const byHand = t?.way === "copy";
-  const fill = p.gone || byHand ? null : sendText(whole.old ? d.number : t?.number);
+  const copy = byHand(d) || t?.way === "copy";
+  const fill = p.gone || copy ? null : sendText(whole.old ? d.number : t?.number);
   const full = (
     <>
       {whole.note && (
@@ -305,7 +305,7 @@ function Draft(p: { draft: DraftRow; gone: boolean; view: ItemViewProps }): JSX.
             ["To", d.chat],
             ["Topic", d.topic],
             ["State", d.state],
-            ["Next", d.rec],
+            ["Next", copy ? null : d.rec],
             ["Age", d.age],
             ["Notes", d.flags?.join(", ")],
           ] as const
@@ -315,10 +315,10 @@ function Draft(p: { draft: DraftRow; gone: boolean; view: ItemViewProps }): JSX.
   );
   return (
     <Frame name={d.number ? `Draft ${d.number}` : "Draft"} view={v} full={full}>
-      <p className="item-sum two-lines">{draftSummary(d)}</p>
+      {/* no summary: the words of a draft stand in full right above */}
       <p className="item-dim two-lines">
         {d.chat ? `To ${oneLine(d.chat)}. ` : ""}
-        {oneLine(d.rec)}
+        {p.gone ? "" : copy ? copyWords(d, whole.old ? d.number : t?.number) : oneLine(d.rec)}
       </p>
       {p.gone && (
         <p className="item-warn" role="status">
@@ -336,9 +336,7 @@ function Draft(p: { draft: DraftRow; gone: boolean; view: ItemViewProps }): JSX.
           {left && <span className="item-warn">Your own words are in the box, so it was left alone.</span>}
         </div>
       )}
-      {!p.gone && t && !fill && (
-        <p className="item-dim">{byHand ? `You send this one by hand: its card is ${t.number} in DECIDE.` : `Can't be sent yet: ${t.cardWhy ?? "it has no card"}.`}</p>
-      )}
+      {!p.gone && t && !fill && !copy && <p className="item-dim">Can't be sent yet: {t.cardWhy ?? "it has no card"}.</p>}
       {fill && <p className="item-dim">Nothing here sends it. It goes out only when you type {fill} and press Enter.</p>}
     </Frame>
   );

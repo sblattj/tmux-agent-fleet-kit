@@ -3,6 +3,7 @@
 // Waiting lanes first, then working, idle and parked; a long tail of parked lanes folds behind its count. Owner: left.
 import { useEffect, useId, useState, type JSX } from "react";
 import type { CallsState, Lane, LanesState } from "../../api/types";
+import { MiddleCut } from "../../shell/MiddleCut";
 import { dotState, type DotState } from "../../shell/status";
 import { Panel } from "../Panel";
 import "./left.css";
@@ -87,7 +88,7 @@ export function Lanes(p: LanesProps): JSX.Element {
         onClick={() => p.onOpenLane(r.lane.name)}
       >
         <span className="sess-dot" aria-hidden="true" />
-        <span className="sess-name">{r.lane.name}</span>
+        <MiddleCut text={r.lane.name} />
         <span className="sess-text">{r.text}</span>
       </button>
     </li>

@@ -1,7 +1,7 @@
 // The main screen (#989): decisions, desks and lanes on the left, the chat with DECIDE in the centre, tokens, drafts and
 // the wire on the right. Resting on a call or a draft shows it over the chat, and a click keeps it there; the message
 // box under it never moves. Only this file polls the new routes; the panels get props.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type JSX } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type JSX, type MouseEvent } from "react";
 import type { Api } from "../api/client";
 import {
   ApiError,
@@ -21,7 +21,7 @@ import { addressTo, fillDraft } from "./centre/fill";
 import { ItemView } from "./centre/ItemView";
 import type { Post } from "./answers";
 import { callKey, draftKey, type Item } from "./item";
-import { Decisions } from "./left/Decisions";
+import { Decisions, MOVED_MS } from "./left/Decisions";
 import { Desks } from "./left/Desks";
 import { Lanes } from "./left/Lanes";
 import { mergePage } from "./mergePage";
@@ -217,6 +217,22 @@ export function Home(p: HomeProps): JSX.Element {
     return r;
   };
 
+  // The desks and lanes stand right under the calls, so a call that comes or goes moves them. A click that soon after was
+  // aimed at what stood there before: it opens nothing.
+  const ids = p.calls?.calls.map((c) => c.id).join(" ");
+  const before = useRef(ids);
+  const movedAt = useRef(-Infinity);
+  useLayoutEffect(() => {
+    if (before.current !== undefined && before.current !== ids) movedAt.current = performance.now();
+    before.current = ids;
+  }, [ids]);
+  const onLeftClick = (e: MouseEvent) => {
+    if (e.detail === 0 || performance.now() - movedAt.current >= MOVED_MS) return;
+    if (!(e.target as Element).closest(".sess-row, .sess-fold")) return;
+    e.preventDefault();
+    e.stopPropagation();
+  };
+
   const deskLane = p.lanes?.lanes.find((l) => l.name === desk);
   // A desk lane has no tab of its own: it is on CMD.
   const openLane = (name: string) => {
@@ -226,7 +242,7 @@ export function Home(p: HomeProps): JSX.Element {
 
   return (
     <div className="home" data-layout="home" ref={root} {...peek.handlers}>
-      <aside className="home-left" aria-label="Decisions, desks and lanes">
+      <aside className="home-left" aria-label="Decisions, desks and lanes" onClickCapture={onLeftClick}>
         <header className="home-brand">
           <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
             <rect x="1" y="2" width="4" height="14" rx="1.5" fill="currentColor" opacity="0.55" />
@@ -234,7 +250,7 @@ export function Home(p: HomeProps): JSX.Element {
             <rect x="13" y="2" width="4" height="14" rx="1.5" fill="currentColor" opacity="0.55" />
           </svg>
           <h1>Fleet</h1>
-          <button type="button" className="home-quiet" title="AUTH, ROUTE and DECIDE as chats or terminals (Cmd/Ctrl+2)" onClick={() => p.onOpenTab("cmd")}>
+          <button type="button" className="home-desks" title="AUTH, ROUTE and DECIDE as chats or terminals (Cmd/Ctrl+2)" onClick={() => p.onOpenTab("cmd")}>
             Desks
           </button>
         </header>

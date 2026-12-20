@@ -1,4 +1,5 @@
-// One panel of the main screen (#989): its name, the `fleet` verb that prints the same thing, and its rows.
+// One panel of the main screen (#989): its name and its rows. The `fleet` verb that prints the same thing shows when the
+// mouse or the keyboard focus is on the header. It lies over the header, so nothing moves when it comes.
 import type { JSX, ReactNode } from "react";
 
 export function Panel(p: {
@@ -14,7 +15,7 @@ export function Panel(p: {
 }): JSX.Element {
   return (
     <section className={p.className ? `panel ${p.className}` : "panel"} aria-label={p.label}>
-      <header className="panel-head">
+      <header className="panel-head" tabIndex={0}>
         <h2 className="panel-label">
           {p.label}
           {p.count == null ? null : <span className="panel-count"> · {p.count}</span>}

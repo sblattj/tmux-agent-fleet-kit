@@ -11,6 +11,7 @@ Python 3.9+ stdlib only. Reads state only through ctx (ctx.state, ctx.projects):
 import glob
 import json
 import os
+import re
 import time
 
 from fleet_ui_api import ApiError
@@ -29,6 +30,11 @@ NOTICE_PREFIXES = ("[fleet]", "<system-reminder>", "<command-name>", "<command-m
                    "<user-prompt-submit-hook>", "<task-notification>", "<bash-stdout>", "<bash-stderr>",
                    "Caveat: The messages below", "[Request interrupted", "PreToolUse:", "PostToolUse:",
                    "Stop hook", "SessionStart:")
+
+# The same, in a record the CLI marks as typed by a person (origin.kind "human"): only the mesh's pointer, which goes in
+# through the keyboard, and a slash command's echo. Anything else in such a record is the person's own text, tags too.
+TYPED_NOTICE = re.compile(r"\s*(?:\[fleet\]|<command-(?:name|message)>[^<]*</command-(?:name|message)>)")
+BASH_INPUT = re.compile(r"\s*<bash-input>(.*)</bash-input>\s*", re.S)
 
 # The input key that best names what a tool call does, in order of preference.
 SUMMARY_KEYS = ("file_path", "notebook_path", "path", "command", "pattern", "url", "query", "description", "prompt",
@@ -238,10 +244,23 @@ def result_text(content):
     return "" if content is None else json.dumps(content)
 
 
+def _typed(rec):
+    origin = rec.get("origin")
+    return isinstance(origin, dict) and origin.get("kind") == "human"
+
+
 def is_notice(rec, text):
     if rec.get("isMeta") or rec.get("isCompactSummary"):
         return True
+    if _typed(rec):
+        return bool(TYPED_NOTICE.match(text))
     return text.lstrip().startswith(NOTICE_PREFIXES)
+
+
+def user_text(rec, text):
+    """A `! command` typed into the CLI is saved inside a <bash-input> tag: give back what the person typed."""
+    m = None if _typed(rec) else BASH_INPUT.fullmatch(text)
+    return "! " + m.group(1).strip() if m else text
 
 
 def _text_msg(mid, at, role, kind, text):
@@ -266,6 +285,8 @@ def record_messages(rec):
         if not content.strip():
             return [], []
         kind = "notice" if rtype == "user" and is_notice(rec, content) else "text"
+        if rtype == "user" and kind == "text":
+            content = user_text(rec, content)
         return [_text_msg(uuid, at, rtype, kind, content)], []
     if not isinstance(content, list):
         return [], []

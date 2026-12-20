@@ -102,8 +102,12 @@ is not 1, and hides any control whose feature is missing.
 - Records kept: `type: "user"` and `type: "assistant"` with `isSidechain` false. Everything else (attachment,
   api-request, mode, file-history-snapshot, ...) is skipped.
 - One message per content block. `id` is the block's `tool_use` id for tools, else `<record uuid>` plus `:<block index>`
-  when a record has more than one block. `kind`: `text`, `thinking`, `tool`, or `notice` (a user text that the fleet
-  mesh typed, such as `[fleet] message from ...`, or a hook or system reminder).
+  when a record has more than one block. `kind`: `text`, `thinking`, `tool`, or `notice` (a user text that no
+  person wrote: the fleet mesh's typed pointer such as `[fleet] message from ...`, a hook or system reminder, a slash
+  command and its output, the summary after a compaction, another session's message). It follows the record's own marks
+  (`isMeta`, `isCompactSummary`, `origin`); the first words decide only when there is no mark. A record with
+  `origin.kind: "human"` is `text` whatever it contains, except the mesh's pointer and a slash command's echo. A typed
+  `! command` comes as `! command`, without its `<bash-input>` tag.
 - A `tool_result` never becomes its own message. It sets `status` (`ok`, or `error` when `is_error`) and `result` on
   its `tool_use`. When the `tool_use` is in an earlier page, the result goes in `patches` instead. A tool with no result
   yet has `status: "running"`.
@@ -340,7 +344,7 @@ its total is not known, which is not the same as 0. Feature: `burn`.
 
 ### `GET /api/v1/outbox`
 
-`{"drafts": [{"id", "number", "topic", "line", "rec", "state", "chat", "age", "flags"}]}`, the open drafts.
+`{"drafts": [{"id", "number", "topic", "line", "rec", "state", "chat", "app", "age", "flags"}]}`, the open drafts.
 
 - `number` is what the human types in DECIDE after `send` or `sent`, as a string (`"3"`, `"3b"`), or `null` when the
   draft has no live card. It is text to show or to put in an input box. There is no route that sends a draft.
@@ -370,8 +374,8 @@ Feature: `decisions-recent`.
 
 ### `GET /api/v1/relay/messages?limit=<n>`
 
-`{"messages": [{"id", "at", "dir", "peer", "relay", "from_lane", "to_lane", "status", "line"}]}`, in and out over every
-relay, newest first, 50 by default. `from_lane` and `to_lane` are `null` when the relay did not record them. Feature: `relay-messages`.
+`{"messages": [{"id", "at", "dir", "peer", "relay", "from_lane", "to_lane", "status", "line", "detail"}]}`, in and out over
+every relay, newest first, 50 by default. `detail` is what the delivery said, such as why a message was refused, or `null`. `from_lane` and `to_lane` are `null` when the relay did not record them. Feature: `relay-messages`.
 
 ### `GET /api/v1/desks`
 

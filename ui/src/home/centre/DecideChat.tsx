@@ -13,6 +13,9 @@ export const PAGE = 80;
 /** Within this many pixels of the bottom counts as "at the bottom". */
 const STICK_PX = 24;
 
+/** Text above the top edge makes the top line fade (centre.css); at the very start nothing is cut, so nothing fades. */
+const markCut = (el: HTMLElement) => el.toggleAttribute("data-cut", el.scrollTop > 2);
+
 export interface DecideChatProps {
   cards: DecideCard[];
   working: boolean | null;
@@ -165,6 +168,7 @@ export function DecideChat(p: DecideChatProps): JSX.Element {
       if (r && r.offsetTop - el.scrollTop !== y) el.scrollTop = r.offsetTop - y;
     }
     lastTop.current = el.scrollTop;
+    markCut(el);
   }, []);
 
   useLayoutEffect(() => {
@@ -191,6 +195,7 @@ export function DecideChat(p: DecideChatProps): JSX.Element {
     else if (el.scrollTop < lastTop.current) follow.current = false;
     lastTop.current = el.scrollTop;
     mark();
+    markCut(el);
     setFollowing(follow.current);
   };
 
