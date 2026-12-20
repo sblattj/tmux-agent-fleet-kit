@@ -16,6 +16,11 @@
 
 - A worker lane with a goal file and no session on this computer (one moved here from another computer) starts fresh on its goal, by `fleet reopen NAME` or by a message to it (fixes #1011). Before, both stopped at `has no session id`. Its first note names the goal file and its inbox, and the message stays there unread until the lane reads it. Nothing starts, and the reason is plain, while the fleet is on hold (`fleet schedule start` ends that), when the lane's folder is not on this computer, or when its goal file is not usable. A first start that fails leaves the lane parked, to be tried again. A lane that did run here and lost its session id is still refused, so it never starts over silently.
 
+- The Fleet UI app, from 0.3.1 on, runs one copy at a time (fixes #1013). Opening it while it runs brings the running window back, also from minimized; before, a second copy opened, as every fresh Windows setup ended.
+  - If the window shows an error, or its hub is gone or was restarted, opening the app again, also with a click in the Dock, opens the hub again too. While the hub starts or the page is being built, it only brings the window to the front.
+  - `FLEET_UI_BACKGROUND=1` stays quiet: such a start leaves the running window as it is.
+  - A copy with `FLEET_UI_HUB_URL` set shows another hub, so it still runs beside the app, one per start. A build with its own bundle id is an app of its own.
+
 ## v1.0.40 (2026-12-19)
 
 ### Added

@@ -95,6 +95,7 @@ The arguments ride as `"$@"`, never as shell text.
 | Page | When `fleet ui url --json` says `"client": false`, the app runs `fleet ui build --client` once (bun install + vite build, no Tauri build in Linux), then opens the hub. `"clientOld": true` (a page from an older kit) runs the same build, and the old page opens if it fails. `bootstrap.sh` runs the same build on Linux |
 | Menus | The Desks menu and the 20 s notify poll start only after the hub answers, so a missing or cold WSL never holds up the window |
 | Shortcuts | Ctrl+0, Ctrl+1..9 and Ctrl+Shift+<desk key>. While the page has focus WebView2 gets the keys and the menu never sees them, so the app asks WebView2 for them (`AcceleratorKeyPressed`, #983). Ctrl+Alt is not used: it is AltGr. Built and type-checked for Windows, not yet pressed on a real one |
+| Opening it again | One copy runs at a time (#1013, from app 0.3.1): opening Fleet UI again brings the running window back from minimized. If it shows an error, or its hub is gone, it opens the hub again. After a change to `FLEET_WSL_DISTRO`, close the app first: the running copy does not see it |
 | Closing | The app never kills the `wsl.exe` child that started the hub, so the hub stays up after the window closes (seen on WSL 1) |
 
 The hub listens on 127.0.0.1 inside Linux. WSL 2 forwards a Linux localhost port to Windows' localhost by default
@@ -102,7 +103,8 @@ The hub listens on 127.0.0.1 inside Linux. WSL 2 forwards a Linux localhost port
 
 `FLEET_UI_HUB_URL` (any OS): a hub URL with its `?t=` token, for example the far end of an ssh tunnel to a fleet on
 another machine (`fleet ui url` there prints it). The app opens it as given and starts no hub; the Desks menu and
-notifications still come from the local kit (in WSL on Windows), so with no kit there they stay empty.
+notifications still come from the local kit (in WSL on Windows), so with no kit there they stay empty. Such a copy
+runs beside the app, and each start opens one more: the one-copy rule leaves it out.
 
 ## Claude's first-run screens
 
@@ -140,7 +142,7 @@ Before it: this branch, the Ubuntu bootstrap (#916) and the Windows starter (#91
 5. Before step 1 on a PC with no WSL (or after `wsl --unregister Ubuntu` on a spare PC): open the app. Within a few
    seconds it says "Set up WSL to run the fleet." with the PowerShell line, and does not wait 60 s.
 6. With Ubuntu set up but the kit absent (a second distro: `wsl --install -d Debian`, `FLEET_WSL_DISTRO=Debian` in
-   the Windows user environment, then reopen the app): it says "The fleet kit is not set up in WSL." and names
+   the Windows user environment, then close and reopen the app): it says "The fleet kit is not set up in WSL." and names
    Debian. Remove the variable afterwards.
 7. Delete the page (`rm -r ~/.local/share/tmux-agent-fleet-kit/ui/dist`, the starter's kit clone), stop the hub, open the app: it
    shows "Building the fleet page..." and then the hub page, never "client is not built".

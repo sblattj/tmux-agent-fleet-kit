@@ -22,6 +22,7 @@
   // never answers, or (Windows) WSL is not set up.
   window.fleetUiStatus = function (text) {
     document.getElementById("msg").textContent = text;
+    document.getElementById("err").style.display = "none"; // a new try after an error
   };
   window.fleetUiError = function (text, title) {
     document.getElementById("msg").textContent = title || "The fleet hub did not answer.";
