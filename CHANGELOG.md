@@ -1,15 +1,5 @@
 # Changelog
 
-## Unreleased (v1.0.39)
-
-### Fixed
-
-- A long or many-line message from the Fleet UI to a Claude lane arrives whole and once, word for word, and so does a long answer to a call (its line breaks still become spaces) (fixes #998). Before, a message over 800 characters, of 4 or more lines, with a blank line, or that wrapped over more than 9 rows was refused, and it stayed in the lane's input box, which blocked the next one too. The text now goes in as small pieces, each checked in the box, because Claude Code turns a big paste into `[Pasted text]` and hands the model that text as pasted, not typed.
-  - Enter still goes only when the box was empty before and holds your text alone. A key someone types at the same moment stops the send.
-  - A send that fails takes its text back out of the lane's box and leaves other people's keys. When it can't tell them apart it deletes nothing and says so.
-  - Text that starts with `!` (a shell command in Claude Code) was refused too, and now goes through.
-  - The message box keeps your text after a failed send and says in plain words that it was not sent and why. After a dropped connection, or when the lane does not react to Enter, it says the message may or may not have been sent.
-
 ## Unreleased
 
 ### Added
@@ -38,6 +28,11 @@
   - The traceback goes to `$FLEET_STATE/info-pane-errors.log`, size limited, with no message, value or path in it.
 - The info pane no longer reads every transcript whole again at each 30 s refresh (fixes #1002). Figures already read stay in the pane's process and only new lines are parsed, with the same numbers. On a fleet with 9 live and 84 parked lanes a refresh went from about 6.9 to 0.8 CPU seconds, for about 60 MB more memory.
 - A lane can no longer read another lane's draft through the other `fleet outbox` verbs (fixes #999). `ll --json` kept the text back (#777), but `show` gave a lane the first line and the card's version, and `show --body` with that version the whole text; plain `ll`, `merge`, `copy` (the clipboard), `refresh claims --show` and a refused `verify` gave all or part of it too, as did the warnings of an `add` with no new text and whatever a failing adapter command printed. Now they all ask the check `ll --json` has: `show` gives a lane the same short row, the table leaves TEXT empty, and the rest refuse. A lane still reads its own drafts in full, and nothing changes for the human, OUTBOX or DECIDE.
+- A long or many-line message from the Fleet UI to a Claude lane arrives whole and once, word for word, and so does a long answer to a call (its line breaks still become spaces) (fixes #998). Before, a message over 800 characters, of 4 or more lines, with a blank line, or that wrapped over more than 9 rows was refused, and it stayed in the lane's input box, which blocked the next one too. The text now goes in as small pieces, each checked in the box, because Claude Code turns a big paste into `[Pasted text]` and hands the model that text as pasted, not typed.
+  - Enter still goes only when the box was empty before and holds your text alone. A key someone types at the same moment stops the send.
+  - A send that fails takes its text back out of the lane's box and leaves other people's keys. When it can't tell them apart it deletes nothing and says so.
+  - Text that starts with `!` (a shell command in Claude Code) was refused too, and now goes through.
+  - The message box keeps your text after a failed send and says in plain words that it was not sent and why. After a dropped connection, or when the lane does not react to Enter, it says the message may or may not have been sent.
 
 ## v1.0.38 (2026-12-19)
 
