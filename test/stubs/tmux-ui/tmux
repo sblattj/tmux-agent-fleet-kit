@@ -6,7 +6,8 @@ rewrites it as text lands in a pane. Every call is appended to $FLEET_UI_TMUX_LO
 Handled: capture-pane, display-message -p, list-panes -a, list-clients, send-keys [-l], set-buffer, paste-buffer, and
 commands joined by a lone ";" argument (run in order, each logged as its own call).
 Text typed or pasted is appended to the cursor row (the input box); Enter submits it: the row is moved up into the
-screen as "> <text>" and the box is emptied. A pane missing from the fixture answers like tmux: exit 1."""
+screen as "> <text>" and the box is emptied. A pane missing from the fixture answers like tmux: exit 1.
+A pane with a "box" key is a Claude Code input box (2.1.353, issue #998): see claude()."""
 import json
 import os
 import sys
@@ -32,10 +33,83 @@ def opt(args, flag):
     return args[args.index(flag) + 1] if flag in args else None
 
 
-def type_text(pane, text):
+def type_text(pane, text, paste=False):
+    if "box" in pane:
+        return claude(pane, text, paste)
     x, y = pane["cursor"]
     pane["lines"][y] = pane["lines"][y] + text
     pane["cursor"] = [x + len(text), y]
+
+
+def claude(pane, text=None, paste=False, key=None, n=1):
+    """One event in a Claude Code box, then the screen it draws. pane["box"]: {"items": one string per thing Backspace
+    deletes, "at": the caret, "sent": what Enter handed over, "pastes": count}. A paste of more than 800 characters or of
+    4 or more lines is one `[Pasted text #N +L lines]` item, handed over inside a pasted_content tag. Text wraps at
+    the pane's width, and a box taller than the pane scrolls under a `N more` rule.
+    Test knobs: "human": [k, text] types text as a person right after paste k (0: right before paste 1), "eat": [k, ...]
+    loses those pastes, "deaf": true ignores Enter."""
+    b = pane["box"]
+    items, at = b["items"], b["at"]
+    human = b.get("human")
+    if paste:
+        if human and human[0] == 0 and b["pastes"] == 0:
+            items[at:at] = list(human[1])
+            at += len(human[1])
+        b["pastes"] += 1
+        new = list(text)
+        if len(text) > 800 or text.count("\n") >= 3:
+            b["chips"] = b.get("chips", 0) + 1
+            lines = " +%d lines" % text.count("\n") if "\n" in text else ""
+            new = ["[Pasted text #%d%s]" % (b["chips"], lines)]
+            b.setdefault("hidden", {})[new[0]] = text
+        if b["pastes"] not in b.get("eat", []):
+            items[at:at] = new
+            at += len(new)
+        if human and human[0] == b["pastes"]:
+            items[at:at] = list(human[1])
+            at += len(human[1])
+    elif text is not None:
+        items[at:at] = list(text)
+        at += len(text)
+    elif key == "BSpace":
+        n = min(n, at)
+        del items[at - n:at]
+        at -= n
+    elif key == "Left":
+        at = max(0, at - n)
+    elif key == "Right":
+        at = min(len(items), at + n)
+    elif key == "Enter" and items and not b.get("deaf"):
+        hidden = b.get("hidden", {})
+        b["sent"].append("".join("<pasted_content>%s</pasted_content>" % hidden[i] if i in hidden else i
+                                 for i in items).strip())
+        items, at = [], 0
+    b["items"], b["at"] = items, at
+    draw(pane)
+
+
+def draw(pane):
+    b, cols, high = pane["box"], pane.get("cols", 100), pane.get("rows", 40)
+    rows, cur, wide, text = [""], (0, 0), cols - 4, "".join(b["items"])
+    caret = len("".join(b["items"][:b["at"]]))
+    for i, ch in enumerate(text + " "):
+        if i == caret:
+            cur = (len(rows[-1]), len(rows) - 1)
+        if ch == "\n":
+            rows.append("")
+            continue
+        if len(rows[-1]) == wide:
+            rows.append("")
+            if i == caret:
+                cur = (0, len(rows) - 1)
+        rows[-1] += ch
+    room = max(3, high - 6)
+    skip = max(0, len(rows) - room)
+    rule = "\u2500" * cols
+    top = ("\u2500\u2500\u2500 \u2191 %d more " % skip).ljust(cols, "\u2500") if skip else rule
+    body = [("  " if skip or i else "\u276f\u00a0") + r for i, r in enumerate(rows[skip:])]
+    pane["lines"] = ["idle", "", top] + [r.rstrip(" ") for r in body] + [rule, "  ? for shortcuts"]
+    pane["cursor"] = [cur[0] + 2, cur[1] - skip + 3]
 
 
 def enter(pane):
@@ -129,13 +203,14 @@ def run(argv):
         name = opt(args, "-b") or "default"
         p = os.path.join(bufdir(), name)
         with open(p, encoding="utf-8") as f:
-            type_text(pane, f.read())
+            type_text(pane, f.read(), paste=True)
         if "-d" in args:
             os.remove(p)
         save(d)
         return 0
     if cmd == "send-keys":
         rest, skip, literal, opts = [], False, "-l" in args, True
+        times = int(opt(args, "-N") or 1) if not literal else 1
         for i, a in enumerate(args):
             if skip:
                 skip = False
@@ -143,7 +218,7 @@ def run(argv):
             if opts and a == "--":  # tmux ends its options here
                 opts = False
                 continue
-            if opts and a == "-t":
+            if opts and (a == "-t" or a == "-N" and not literal):
                 skip = True
                 continue
             if opts and a in ("-l",):
@@ -152,6 +227,8 @@ def run(argv):
         for k in rest:
             if literal:
                 type_text(pane, k)
+            elif "box" in pane:
+                claude(pane, key=k, n=times)
             elif k == "Enter":
                 enter(pane)
             elif k in ("C-a", "C-k", "C-u"):

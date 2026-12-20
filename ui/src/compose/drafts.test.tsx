@@ -92,10 +92,10 @@ describe("a lane's box", () => {
     expect(box("demo-docs").getAttribute("aria-busy")).toBe("false");
     type(box("demo-docs"), "mine");
     await h.fail(new ApiError(409, "busy", "the input box holds text"));
-    expect(screen.queryByText(/busy:/)).toBeNull();
+    expect(screen.queryByText(/Not sent/)).toBeNull();
     expect(box("demo-docs").value).toBe("mine");
     p.show({ tab: laneTab("demo-api") });
-    expect(screen.getByText("busy: the input box holds text")).toBeTruthy();
+    expect(screen.getByText("Not sent. the input box holds text. Your text is still here.")).toBeTruthy();
     expect(box("demo-api").value).toBe("stop");
   });
 
@@ -191,7 +191,7 @@ describe("a call's answer box", () => {
     p.show({ tab: CMD });
     expect(button("a) yes, today (rec)").disabled).toBe(true);
     await h.fail(new ApiError(404, "no_call", "Q901 is not open"));
-    expect(screen.getByText("Q901 is not open")).toBeTruthy();
+    expect(screen.getByText("Not sent. Q901 is not open. Your text is still here.")).toBeTruthy();
     expect(answerBox("Q901").value).toBe("late");
   });
 

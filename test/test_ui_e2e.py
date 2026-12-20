@@ -497,6 +497,23 @@ class TestBrowser(Base):
         self.assertEqual(errs, [], "console errors or CSP violations in the page")
         self.assertEqual(self.frozen(), before)
 
+    def test_a_failed_send_keeps_the_text_and_says_so(self):
+        """Issue #998. demo-docs' own input box already holds a person's text, so the hub refuses."""
+        b, text = self.browser, "a longer note for the docs lane"
+        docs = 'textarea[aria-label="message to demo-docs"]'
+        with self.hub() as h:
+            b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+            b.cdp.wait("document.querySelectorAll('[role=tab]').length >= 6")
+            self.pick("lane:demo-docs")
+            b.cdp.wait("!!document.querySelector(%s)" % json.dumps(docs))
+            before = self.panes()["%8"]["lines"]
+            b.type_into(docs, text, enter=True)
+            b.cdp.wait("document.body.innerText.includes('Not sent.')")
+            self.assertIn("Your text is still here.", b.cdp.eval("document.body.innerText"))
+            self.assertEqual(b.cdp.eval("document.querySelector(%s).value" % json.dumps(docs)), text)
+            self.assertEqual(self.panes()["%8"]["lines"], before)
+            b.shot(os.path.join(self.shots, "fleet-ui-failed-send.png"))
+
     def test_half_typed_text_stays_with_its_lane_and_its_call(self):
         """Issue #992, with a real mouse and real keys."""
         b = self.browser

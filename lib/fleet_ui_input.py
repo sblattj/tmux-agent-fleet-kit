@@ -8,13 +8,15 @@
 
 /input is the human's own input, so FLEET_NO_TYPE_ROLES does not apply (it types into DECIDE's pane, Q339), but it
 never types over the human's keys: it takes the pane lock, refuses a pane whose input box is not empty, and presses
-Enter only once the box reads back exactly the text. Python 3.9+ stdlib only. Lanes come from ctx's roster."""
+Enter only once the box reads back exactly the text. A Claude pane gets the text in small checked pieces and a failed
+send takes them out again (fleet_claude_box.py, issue #998). Python 3.9+ stdlib only. Lanes come from ctx's roster."""
 import hashlib
 import json
 import os
 import threading
 import time
 
+import fleet_claude_box
 import fleet_names
 import fleet_pane_owner
 from fleet_ui_api import ApiError
@@ -161,6 +163,22 @@ def _readback(ctx, pane, want):
         time.sleep(0.05)
 
 
+def _type_claude(ctx, name, pane, text, submit):
+    """type_input for a Claude pane, under its lock: the text in small checked pieces (issue #998)."""
+    busy, why = ctx.mesh.pane_busy(pane, guard=False)  # the human's own keys: no sign-in guard (#691)
+    if busy:
+        raise ApiError(409, "busy", "%s's input box is not empty or not ready (%s). Nothing was typed." % (name, why))
+    info = _pane_info(ctx, pane)
+    if info is None:
+        raise ApiError(404, "no_pane", "pane %s of %s is gone" % (pane, name))
+    try:
+        fleet_claude_box.send(lambda *a: _tmux(ctx, *a), ctx.mesh, pane, name, text, submit, info[:2],
+                              lambda part: _send_text(ctx, pane, part, True))
+    except fleet_claude_box.NotSent as e:
+        raise ApiError(409, "busy", str(e))
+    return 200, {"ok": True, "detail": "typed"}
+
+
 def type_input(ctx, name, text, submit):
     """(200, {"ok": True, "detail": "typed"}) or ApiError 409 busy / 404 no_lane|no_pane / 422 not_live / 400 empty,
     per api-v1.md "Input". fleet_ui_calls.answer calls this with the decide desk's name."""
@@ -170,16 +188,17 @@ def type_input(ctx, name, text, submit):
         raise ApiError(400, "too_long", "text over %d characters" % MAX_TEXT)
     e, pane = _live_pane(ctx, name)
     m = ctx.mesh
-    paste = e.get("cli") == "claude"
     want = m._squash(text)
     with m._PaneLock(pane, wait=LOCK_WAIT) as got_lock:
         if not got_lock:
-            raise ApiError(409, "busy", "another write is typing into %s's pane; try again" % name)
+            raise ApiError(409, "busy", "Something else is typing into %s's input box right now. Try again in a moment." % name)
+        if e.get("cli") == "claude":
+            return _type_claude(ctx, name, pane, text, submit)
         for attempt in range(1, TRIES + 1):
             busy, why = m.pane_busy(pane, guard=False)  # the human's own keys: no sign-in guard (#691)
             if busy:
-                raise ApiError(409, "busy", "%s's input is not empty (%s); nothing typed" % (name, why))
-            ok, detail = _send_text(ctx, pane, text, paste)
+                raise ApiError(409, "busy", "%s's input box is not empty or not ready (%s). Nothing was typed." % (name, why))
+            ok, detail = _send_text(ctx, pane, text, False)
             if not ok:
                 raise ApiError(502, "tmux_failed", "could not type into %s: %s" % (pane, detail))
             got = _readback(ctx, pane, want)
@@ -227,7 +246,7 @@ def keys(ctx, name, keys):
     _, pane = _live_pane(ctx, name)
     with ctx.mesh._PaneLock(pane, wait=LOCK_WAIT) as got_lock:
         if not got_lock:
-            raise ApiError(409, "busy", "another write is typing into %s's pane; try again" % name)
+            raise ApiError(409, "busy", "Something else is typing into %s's input box right now. Try again in a moment." % name)
         i = 0
         while i < len(items):
             kind, val = items[i]
