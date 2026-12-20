@@ -37,7 +37,7 @@ if LIB not in sys.path:
 # for the names the kit uses and fails on one that gets through.
 HOST_PREFIXES = ("FLEET_", "TMUX", "CLAUDE", "CODEX", "OPENCODE", "KIRO", "AGY_", "GEMINI_", "ANTHROPIC_", "OPENAI_",
                  "XDG_", "CDP_", "WHOSAID_", "RELAY_", "MACSUB_", "APINJ_", "FERRY_", "AGENTIC_CODING_HARNESS_", "GH_",
-                 "GITHUB_", "AZURE_", "NPM_CONFIG_")
+                 "GITHUB_", "AZURE_", "NPM_CONFIG_", "BUN_INSTALL")
 
 
 def clean_env(extra=None):

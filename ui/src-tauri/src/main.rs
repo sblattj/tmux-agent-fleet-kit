@@ -503,15 +503,23 @@ fn build_client() -> Result<(), String> {
     if out.status.success() {
         return Ok(());
     }
-    let err = String::from_utf8_lossy(&out.stderr);
-    let tail: Vec<&str> = err.lines().rev().take(6).collect();
-    let at = if cfg!(windows) { "in Ubuntu (WSL)" } else { "in a terminal" };
-    Err(format!(
-        "`fleet ui build --client` failed ({}); run it {} to see why.\n{}",
-        out.status,
-        at,
-        tail.into_iter().rev().collect::<Vec<_>>().join("\n")
-    ))
+    Err(build_error(cfg!(windows), &out.status.to_string(), &String::from_utf8_lossy(&out.stderr)))
+}
+
+/// What the window says about a failed page build. The kit looks for bun itself (find_bun in lib/fleet_ui.py); when
+/// there is none its line already says what to run (NO_BUN there), so only that is shown (#1020).
+fn build_error(windows: bool, status: &str, stderr: &str) -> String {
+    let at = if windows { "in Ubuntu (WSL)" } else { "in a terminal" };
+    if let Some(no_bun) = stderr.lines().find(|l| l.starts_with("FAIL bun was not found")) {
+        return format!(
+            "{}\n\nThen open Fleet UI again.\n\nIf you already have bun, run this {} instead:\nfleet ui build --client",
+            no_bun.trim_start_matches("FAIL ").replace("in a terminal: ", &format!("{}:\n", at)), // a command on its own line
+            at
+        );
+    }
+    let tail: Vec<&str> = stderr.lines().rev().take(6).collect();
+    let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+    format!("`fleet ui build --client` failed ({}); run it {} to see why.\n{}", status, at, tail)
 }
 
 /// The loader page's one status line ("Starting the fleet hub..." until then).
@@ -584,10 +592,11 @@ fn load_page(app: &AppHandle) -> Result<Url, (&'static str, String)> {
         show_status(app, "Starting the fleet hub...");
     }
     let hub = || {
-        let hub = find_or_start()?;
+        let no_hub = |e| ("The fleet hub did not answer.", e);
+        let hub = find_or_start().map_err(no_hub)?;
         if !hub.client {
             show_status(app, "Building the fleet page (first run, can take a few minutes)...");
-            build_client()?;
+            build_client().map_err(|e| ("The fleet page could not be built.", e))?;
         } else if hub.client_old {
             show_status(app, "Updating the fleet page (can take a few minutes)...");
             if let Err(e) = build_client() {
@@ -596,9 +605,9 @@ fn load_page(app: &AppHandle) -> Result<Url, (&'static str, String)> {
                 std::thread::sleep(Duration::from_secs(4));
             }
         }
-        app_url(&hub.url)
+        app_url(&hub.url).and_then(show).map_err(no_hub)
     };
-    hub().and_then(show).map_err(|e| ("The fleet hub did not answer.", e))
+    hub()
 }
 
 /// The app was opened while this copy runs (#1013): the plugin has ended the other one.
@@ -990,7 +999,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        app_url, desk_accel, desk_target, hub_wait, in_background, parse_wsl_list, pick_distro, resolve_kit_root, same_page,
+        app_url, build_error, desk_accel, desk_target, hub_wait, in_background, parse_wsl_list, pick_distro, resolve_kit_root, same_page,
         shortcut_id, start_plan,
         tab_key_js, wsl_args,
         wsl_probe_args, wsl_setup_text, wsl_state, Desk, HubUrl, Note, Start, Url, WslState, NO_KIT, STARTER_DISTRO,
@@ -1304,6 +1313,27 @@ mod tests {
         let h: HubUrl =
             serde_json::from_str(r#"{"url":"http://127.0.0.1:7343/?t=a","client":true,"clientOld":true}"#).unwrap();
         assert!(h.client && h.client_old);
+    }
+
+    #[test]
+    fn a_missing_bun_says_what_to_do_and_nothing_else() {
+        let err = "noise\nFAIL bun was not found. It builds the Fleet UI page. To install it, run in a terminal: X\n";
+        let mac = build_error(false, "exit status: 1", err);
+        assert!(mac.starts_with("bun was not found. It builds the Fleet UI page. To install it, run in a terminal:\nX\n"));
+        assert!(mac.contains("Then open Fleet UI again."));
+        assert!(!mac.contains("failed") && !mac.contains("FAIL") && !mac.contains("noise"), "{}", mac);
+        let windows = build_error(true, "exit code: 1", err);
+        assert!(windows.contains("run in Ubuntu (WSL):\nX\n") && !windows.contains("terminal"), "{}", windows);
+        // the words the app looks for are the kit's own
+        let kit = include_str!("../../../lib/fleet_ui.py");
+        assert!(kit.contains("NO_BUN = (\"bun was not found. "));
+    }
+
+    #[test]
+    fn any_other_failed_build_shows_its_last_lines() {
+        let text = build_error(false, "exit status: 7", "1\n2\n3\n4\n5\n6\nFAIL fleet ui build --client: run build exited 7");
+        assert!(text.starts_with("`fleet ui build --client` failed (exit status: 7); run it in a terminal"), "{}", text);
+        assert!(text.ends_with("6\nFAIL fleet ui build --client: run build exited 7") && !text.contains("\n1\n"));
     }
 
     #[test]

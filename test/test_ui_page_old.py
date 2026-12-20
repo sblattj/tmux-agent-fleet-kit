@@ -177,7 +177,7 @@ class TestOpenAndBuild(Case):
                 "    sys.exit(fleet_ui.main(['open', '--browser']))")
         p = self.py(code)
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("bun is not on PATH", p.stderr)
+        self.assertIn("bun was not found", p.stderr)
         self.assertIn("Opening the old one", p.stderr)
         self.assertIn("old page", self.body())
 
@@ -248,6 +248,26 @@ class TestAfterUpdate(Case):
         self.assertIn(BUILD, self.update(), "said again until the page is built")
         self.assertEqual(self.ui("build", "--client").returncode, 0)
         self.assertNotIn("Fleet UI:", self.update())
+
+    def test_after_an_update_the_dock_build_works_with_an_old_and_with_no_page(self):
+        # the app's environment for a click in the Dock (#1020): bun is only in the home directory
+        home = os.path.join(self.tmp, "dock-home")
+        os.makedirs(os.path.join(home, ".bun", "bin"))
+        shutil.move(os.path.join(self.bin, "bun"), os.path.join(home, ".bun", "bin", "bun"))
+        dock = dict(HOME=home, PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+        if shutil.which("bun", path=dock["PATH"]):
+            self.skipTest("this computer has bun in a system folder")
+        self.page(self.current())
+        self.update()
+        self.assertTrue(self.old())
+        for what in ("old", "none"):
+            with self.subTest(page=what):
+                if what == "none":
+                    shutil.rmtree(self.dist)
+                p = self.py("sys.exit(fleet_ui.main(['build', '--client']))", **dock)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn("new page", self.body())
+                self.assertFalse(self.old())
 
     def test_no_page_and_your_own_page_say_nothing(self):
         self.assertNotIn("Fleet UI:", self.update())

@@ -465,6 +465,8 @@ fleet ui [open] [--browser]   rebuild a page from an older kit (a failed rebuild
     stdout "OK fleet ui: app <path>" or "OK fleet ui: browser on the hub's /app/ page"
 fleet ui build                bun install --frozen-lockfile, bun run build, bun run tauri build in ui/; "OK fleet ui build: ..."
     exit 4 for any FLEET_ROLE (human only), 1 on a failure ("FAIL <reason>" on stderr)
+    bun is looked for on PATH, then in $BUN_INSTALL/bin, ~/.bun/bin and ~/.local/bin (an app opened from the Dock has
+    no home folders on PATH); none: "FAIL bun was not found. ..." with the install command
     the page is built beside ui/dist and swapped in when whole; ui/dist/built-from.txt holds the id of its source
 fleet ui url --json           {"url", "tabs", "client": ui/dist holds a page, "clientOld": it came from another kit's source}
 ```

@@ -21,7 +21,8 @@ fleet ui url          # the hub URL (token included) while the hub answers, else
   token opens every tab, DECIDE's answers included.
 - The hub starts detached and logs to `$FLEET_STATE/ui-serve.log`. It binds loopback only, on port 7343 unless
   `--port` or `$FLEET_STATE/app.json` `{"ports": {"ui": N}}` says otherwise.
-- `fleet ui build` needs [bun](https://bun.sh) on `PATH`, and Rust for the Tauri step. The web client lands in
+- `fleet ui build` needs [bun](https://bun.sh), and Rust for the Tauri step. It looks for bun on `PATH`, then in
+  `$BUN_INSTALL/bin`, `~/.bun/bin` and `~/.local/bin`, so the app finds it when opened from the Dock too (#1020). The web client lands in
   `ui/dist` (the hub serves it at `/app/`). The app lands outside the repo in `~/.cache/fleet-ui/target`
   (`CARGO_TARGET_DIR` overrides it). Without a build, `/app/` answers 503 with "run `fleet ui build`".
 - After `fleet update`, the page is still the one you built before. The update prints the command when it is old or
@@ -157,6 +158,7 @@ ROUTE, or `fleet decisions snooze`, `refresh` and `retry`.
 |---|---|
 | The page still has the old look after an update | `fleet ui build --client`, then reload it |
 | `/app/` says the client is not built | `fleet ui build --client` (the page only), or `fleet ui build` (the page and the app) |
+| "The fleet page could not be built." | With "bun was not found": run the install line it shows, then open Fleet UI again. Anything else: run `fleet ui build --client` in a terminal and read its last lines |
 | Windows: "Set up WSL to run the fleet." or "The fleet kit is not set up in WSL." | Follow the steps it shows; how the app finds the fleet in WSL, and why Windows is still unproven: [windows.md](windows.md) |
 | `FAIL role <role> can't open the fleet UI` (exit 4) | You ran it inside a lane. Run it in your own shell. |
 | "Hub too old", or a control is missing | The hub is older than the app. Update the kit (`fleet update`) and restart `fleet ui`. |
