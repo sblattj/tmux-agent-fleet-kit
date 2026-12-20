@@ -64,6 +64,15 @@ impl Page {
         };
         Answer { front: true, hub }
     }
+
+    /// macOS starts no second copy for a click in the Dock or a plain `open`: it tells the running one. The window
+    /// comes back either way; this says what to do about the hub. A copy with its own hub address has no other hub.
+    pub fn reopened(&mut self, has_address: bool) -> Hub {
+        if has_address && matches!(self, Page::Open(_)) {
+            return Hub::Leave;
+        }
+        self.second_start(&[]).hub
+    }
 }
 
 #[cfg(test)]
@@ -128,5 +137,20 @@ mod tests {
     fn a_given_hub_address_runs_beside_the_app() {
         assert!(one_copy(false));
         assert!(!one_copy(true));
+    }
+
+    #[test]
+    fn a_click_in_the_dock_counts_as_a_second_start() {
+        assert_eq!(Page::Open(URL.into()).reopened(false), Hub::Check(URL.into()));
+        assert_eq!(Page::Failed.reopened(false), Hub::Open);
+        assert_eq!(Page::Opening.reopened(false), Hub::Leave);
+    }
+
+    #[test]
+    fn a_click_in_the_dock_keeps_a_copy_on_its_own_hub_address() {
+        let mut page = Page::Open(URL.into());
+        assert_eq!(page.reopened(true), Hub::Leave);
+        assert_eq!(page, Page::Open(URL.into()));
+        assert_eq!(Page::Failed.reopened(true), Hub::Open);
     }
 }

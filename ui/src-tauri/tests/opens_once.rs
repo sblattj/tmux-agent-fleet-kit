@@ -143,6 +143,52 @@ fn opening_it_again_brings_the_window_back() {
 
     quiet_start_changes_nothing(pid);
     other_hub_runs_beside(&mut first);
+    drop(first);
+    opening_the_bundle_again(&kit);
+}
+
+/// What the Dock and the Finder do: macOS starts no second process, it tells the running app.
+#[cfg(target_os = "macos")]
+fn opening_the_bundle_again(kit: &kit::Kit) {
+    wait_for("the first app is gone", || screen::processes() == 0);
+    let bundle = kit.dir.join("Opens Once.app");
+    std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_fleet-ui"), bundle.join("Contents/MacOS/fleet-ui")).unwrap();
+    std::fs::write(
+        bundle.join("Contents/Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleExecutable</key><string>fleet-ui</string><key>CFBundleIdentifier</key>
+<string>dev.fleetkit.ui.opensonce</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>"#,
+    )
+    .unwrap();
+    let open = |more: &[&str]| {
+        let mut c = Command::new("open");
+        c.args(more).args(["--env", &format!("FLEET_KIT_ROOT={}", kit.dir.display()), "--env", "FLEET_UI_NOTIFY=0"]);
+        assert!(c.arg(&bundle).status().expect("open").success(), "open");
+    };
+    open(&[]);
+    wait_for("the bundle runs", || screen::processes() == 1);
+    let _ended = screen::EndAll;
+    let pid = screen::only_pid();
+    wait_for("its window shows", || screen::windows(pid) == 1);
+    wait_for("it opened the hub's page", || kit.opened("two") == 2);
+
+    minimize(pid);
+    open(&[]);
+    brought_back(pid);
+    assert_eq!(screen::only_pid(), pid, "the same process");
+
+    // `open -g`: the window may come back, the focus stays where it is
+    minimize(pid);
+    screen::finder_in_front();
+    wait_for("another app has the focus", || !screen::in_front(pid));
+    open(&["-g"]);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        assert!(!screen::in_front(pid), "open -g took the focus");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    println!("ok: open -g leaves the focus alone");
 }
 
 /// A made-up kit, and a hub that answers every request with an empty page.
@@ -242,9 +288,34 @@ mod screen {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    pub fn processes() -> usize {
+    fn pids() -> Vec<u32> {
         let out = Command::new("pgrep").args(["-x", "fleet-ui"]).output().expect("pgrep");
-        String::from_utf8_lossy(&out.stdout).lines().count()
+        String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect()
+    }
+
+    pub fn processes() -> usize {
+        pids().len()
+    }
+
+    pub fn only_pid() -> u32 {
+        let all = pids();
+        assert_eq!(all.len(), 1, "one process");
+        all[0]
+    }
+
+    /// Ends every copy when the test ends either way: `open` gives no child to end.
+    pub struct EndAll;
+
+    impl Drop for EndAll {
+        fn drop(&mut self) {
+            for pid in pids() {
+                let _ = Command::new("kill").arg(pid.to_string()).status();
+            }
+        }
+    }
+
+    pub fn finder_in_front() {
+        ask(0, "set frontmost of process \"Finder\" to true");
     }
 
     pub fn windows(pid: u32) -> usize {

@@ -5,9 +5,9 @@
 ### Fixed
 
 - The Fleet UI app, from 0.3.0 on, opens fully inside the free part of the screen, so the typing box shows on small and scaled screens too (fixes #1010). Before, it always opened 1400x900, with its bottom edge and the typing box below a shorter screen. It still opens 1400x900 when there is room, now in the middle of the screen.
-- The Fleet UI app, from 0.3.1 on, runs one copy at a time (fixes #1013). Opening it while it runs brings the running window back, also from minimized; before, a second copy opened, as every fresh Windows setup ended.
+- The Fleet UI app, from 0.3.1 on, runs one copy at a time (fixes #1013). Opening it while it runs brings the running window back, also from minimized; before, a second copy opened, as every fresh Windows setup ended. On a Mac, a click in the Dock now also brings back a minimized window.
   - If the window shows an error, or its hub is gone or was restarted, opening the app again also opens the hub again. While the hub starts or the page is being built, it only brings the window to the front.
-  - `FLEET_UI_BACKGROUND=1` stays quiet: such a start leaves the running window as it is.
+  - `FLEET_UI_BACKGROUND=1` stays quiet: such a start leaves the running window as it is. On a Mac, `open -g` on the running app may bring a minimized window back, without the focus.
   - A copy with `FLEET_UI_HUB_URL` set shows another hub, so it still runs beside the app, one per start. A build with its own bundle id is an app of its own.
 
 ## v1.0.40 (2026-12-19)

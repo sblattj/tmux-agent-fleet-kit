@@ -605,14 +605,31 @@ fn load_page(app: &AppHandle) -> Result<Url, (&'static str, String)> {
 fn on_second_start(app: &AppHandle, args: &[String]) {
     let answer = page().second_start(args);
     if answer.front {
-        // No window yet: this copy is about to show it. In this order: on Windows a minimized window takes no focus.
-        if let Some(w) = app.get_webview_window("main") {
-            if let Err(e) = w.unminimize().and_then(|()| w.show()).and_then(|()| w.set_focus()) {
-                eprintln!("fleet ui: could not bring the window to the front: {}", e);
-            }
-        }
+        bring_back(app, true);
     }
-    match answer.hub {
+    again(app, answer.hub);
+}
+
+/// macOS: the app was opened from the Dock, the Finder or with `open` while it runs. No second copy starts, and tao
+/// turns off what macOS does by itself about a minimized window.
+#[cfg(target_os = "macos")]
+fn on_reopen(app: &AppHandle) {
+    let hub = page().reopened(matches!(plan(), Start::Address(_)));
+    bring_back(app, false); // macOS gives the app the focus itself, and leaves it out for `open -g`
+    again(app, hub);
+}
+
+fn bring_back(app: &AppHandle, focus: bool) {
+    // No window yet: this copy is about to show it. In this order: on Windows a minimized window takes no focus.
+    let Some(w) = app.get_webview_window("main") else { return };
+    let done = w.unminimize().and_then(|()| w.show()).and_then(|()| if focus { w.set_focus() } else { Ok(()) });
+    if let Err(e) = done {
+        eprintln!("fleet ui: could not bring the window to the front: {}", e);
+    }
+}
+
+fn again(app: &AppHandle, hub: Hub) {
+    match hub {
         Hub::Leave => {}
         Hub::Open => open_hub(app.clone()),
         Hub::Check(shown) => {
@@ -962,8 +979,14 @@ fn main() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Fleet UI");
+        .build(tauri::generate_context!())
+        .expect("error while running Fleet UI")
+        .run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                on_reopen(_app);
+            }
+        });
 }
 
 #[cfg(test)]
