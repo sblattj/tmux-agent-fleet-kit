@@ -1,15 +1,5 @@
 # Changelog
 
-## Unreleased (v1.0.39)
-
-### Added
-
-- `fleet outbox text ID [--json]` gives the person at the screen one draft in full, so the Fleet UI can open a draft on a click (fixes #997). Before, `ll --json` had only its first line, and every way to the whole text needed a card first. It also gives the number and version of the live card, only when a typed send would mean exactly that text, and a reason when there is none. Read only: no lock, no new number, nothing marked as shown, approved or sent. Every lane and desk is refused, and what a lane sees in `ll` (#777) stays as it was.
-
-### Fixed
-
-- A lane can no longer read another lane's draft through the other `fleet outbox` verbs (fixes #999). `ll --json` kept the text back (#777), but `show` gave a lane the first line and the card's version, and `show --body` with that version the whole text; plain `ll`, `merge`, `copy` (the clipboard), `refresh claims --show` and a refused `verify` gave all or part of it too. Now they all ask the check `ll --json` has: `show` gives a lane the same short row, the table leaves TEXT empty, and the rest refuse. A lane still reads its own drafts in full, and nothing changes for the human, OUTBOX or DECIDE.
-
 ## Unreleased
 
 ### Added
@@ -20,6 +10,7 @@
 - `fleet decisions recent --json` gives each answered call's options as they were when it was answered, with the rec and the downsides (refs #996).
 - `fleet desk-view [--full|--json] [--width N]` shows every standing desk the box has set up, healthy or not: live, parked, stopped, stuck, off or unknown (fixes #995). A desk that should be up and is not comes first, with the reason. It uses the rules of `fleet desks status`, so the two agree.
 - A desk that is down now shows where a person looks (refs #995): one red `DESK DOWN` line in the info pane, in both modes (piece `deskdown`), and a DESKS block over the lanes in `fleet ui tmux`. Before this, the info pane showed nothing when ROUTE's pane was gone.
+- `fleet outbox text ID [--json]` gives the person at the screen one draft in full, so the Fleet UI can open a draft on a click (fixes #997). Before, `ll --json` had only its first line, and every way to the whole text needed a card first. It also gives the number and version of the live card, only when a typed send would mean exactly that text, and a reason when there is none. Read only: no lock, no new number, nothing marked as shown, approved or sent. Every lane and desk is refused, and what a lane sees in `ll` (#777) stays as it was.
 
 ### Changed
 
@@ -36,6 +27,7 @@
   - A pane whose reads keep failing restarts itself into a newer kit, once per kit. Before, it needed a good read first, so the kit with the fix never reached it.
   - The traceback goes to `$FLEET_STATE/info-pane-errors.log`, size limited, with no message, value or path in it.
 - The info pane no longer reads every transcript whole again at each 30 s refresh (fixes #1002). Figures already read stay in the pane's process and only new lines are parsed, with the same numbers. On a fleet with 9 live and 84 parked lanes a refresh went from about 6.9 to 0.8 CPU seconds, for about 60 MB more memory.
+- A lane can no longer read another lane's draft through the other `fleet outbox` verbs (fixes #999). `ll --json` kept the text back (#777), but `show` gave a lane the first line and the card's version, and `show --body` with that version the whole text; plain `ll`, `merge`, `copy` (the clipboard), `refresh claims --show` and a refused `verify` gave all or part of it too. Now they all ask the check `ll --json` has: `show` gives a lane the same short row, the table leaves TEXT empty, and the rest refuse. A lane still reads its own drafts in full, and nothing changes for the human, OUTBOX or DECIDE.
 
 ## v1.0.38 (2026-12-19)
 
