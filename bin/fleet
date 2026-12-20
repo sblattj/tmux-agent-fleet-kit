@@ -18,6 +18,9 @@
 #                                                       items=N BUNDLED-NO-REASON (issue #152); a worker whose CLI is not
 #                                                       roles.toml [cli] worker adds cli-default=C source=S [reason="R"] (#754)
 #   fleet lane-view [--full|--json] [--width N]         live lane tasks, waits and desk failures
+#   fleet desk-view [--full|--json] [--width N]         every standing desk: live, parked, stopped, stuck or off, the
+#                                                       unhealthy first with the reason, what it does, unread mail
+#                                                       (fleet desks status: one plain word per desk from the same rules)
 #   fleet attach [NAME] [--only-me|--detach-others]    tmux attach to the fleet session; NAME (a desk or lane, e.g.
 #                                                       ROUTE in its hidden-route window, #644) selects its window first;
 #                                                       --only-me (alias --detach-others) first detaches every other
@@ -3886,6 +3889,7 @@ case $sub in
     stop_lane_pane "$1" "$2" ;;
   ls) cmd_ls; migration_line ;;  # the lanes never wait for it
   lane-view) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_lane_view.py" "$@" ;;
+  desk-view) exec env FLEET_STATE="$STATE" FLEET_TMUX_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_desk_view.py" "$@" ;;  # issue #995
   attach) cmd_attach "$@" ;;
   detach-others) detach_others "$@"; exit ;;  # issue #791
   layout) cmd_layout ;;
