@@ -395,6 +395,18 @@ launch_rollback() {
     flog "$LAUNCH_ROLLBACK_NAME launch failed with pane $pane still up: roster row kept"
     return 0
   fi
+  if [ "$(jq -r '.startFromGoal // false' <<< "$patch")" = true ]; then  # issue #1011: the first start of a lane with a
+    # goal and no session. A claude session that set the goal is kept and resumes; else the next start is from the goal again
+    local sid f; sid=$(roster_get "$LAUNCH_ROLLBACK_NAME" session_id 2>/dev/null || true)
+    f=$([ -z "$sid" ] || compgen -G "$(claude_home)/projects/*/$sid.jsonl" | head -1 || true)
+    if [ -n "$f" ] && grep -qF 'Goal set:' "$f" 2>/dev/null; then
+      patch=$(jq -c 'del(.session_id, .startFromGoal, .goalState)' <<< "$patch")
+    fi
+    roster_merge "$LAUNCH_ROLLBACK_NAME" "$patch" 2>/dev/null || return 0
+    flog "$LAUNCH_ROLLBACK_NAME first start from its goal failed: parked again"
+    printf 'NOTE %s is parked again (fleet reopen %s tries again)\n' "$LAUNCH_ROLLBACK_NAME" "$LAUNCH_ROLLBACK_NAME" >&2
+    return 0
+  fi
   if roster_merge "$LAUNCH_ROLLBACK_NAME" "$patch" 2>/dev/null; then
     flog "$LAUNCH_ROLLBACK_NAME launch failed: roster row back to cli=$(jq -r '.cli // "?"' <<< "$patch") session=$(jq -r '.session_id // "none"' <<< "$patch")"
     printf 'NOTE %s keeps cli=%s session=%s from before this launch (fleet reopen %s resumes it)\n' "$LAUNCH_ROLLBACK_NAME" \
@@ -1123,7 +1135,7 @@ publish_lane_launch() {
   payload=$(jq -c --arg id "$identity" --arg legacy "$legacy" --argjson continuation "$relaunch" --argjson goalLaunchAt "${goal_launch_at:-null}" '
     {parkLeft:null, sidSince:null} + . + {laneId:$id, legacyLaneSession:(if $legacy=="" then null else $legacy end),
          launchPending:true, launchWasContinuation:($continuation == 1),
-         browseStopped:false, goalState:null, goalStoppedAt:null, goalSnapshot:false,
+         browseStopped:false, startFromGoal:null, goalState:null, goalStoppedAt:null, goalSnapshot:false,
          goalSnapshotRetry:null, goalLaunchAt:$goalLaunchAt}
   ' <<< "$payload")
   roster_merge "$lane" "$payload"
@@ -1137,7 +1149,14 @@ launch_rollback_arm() { # name move-stage -> before the launch's row write: reme
   LAUNCH_ROLLBACK=
   [ -z "$2" ] && [ -s "$ROSTER" ] || return 0
   row=$(jq -c --arg n "$name" '.[$n] // {} | if type=="object" then . else {} end' "$ROSTER" 2>/dev/null) || return 0
-  [ -n "$(jq -r '.session_id // empty' <<< "$row")" ] || return 0
+  if [ -z "$(jq -r '.session_id // empty' <<< "$row")" ]; then
+    # issue #1011: no session yet, only a goal to start from (fleet reopen): a failed start leaves the lane as it was
+    [ "$(jq -r '.startFromGoal // false' <<< "$row")" = true ] || return 0
+    LAUNCH_ROLLBACK=$(jq -c --arg at "$(now)" '{status:"parked", parkedAt:(.parkedAt // $at), pane:null, pid:null, session_id:null,
+      startFromGoal:true, goalFile:.goalFile, goalState:"active", launchPending:false}' <<< "$row")
+    LAUNCH_ROLLBACK_NAME=$name LAUNCH_ROLLBACK_PID=${BASHPID:-$$}
+    return 0
+  fi
   LAUNCH_ROLLBACK=$(jq -c --argjson k "$SETTINGS_KEYS" '. as $r | reduce $k[] as $f ({}; . + {($f): ($r[$f] // null)})' <<< "$row")
   LAUNCH_ROLLBACK_NAME=$name LAUNCH_ROLLBACK_PID=${BASHPID:-$$}
   if [ "$(jq -r '(.lastWorking // {}) | has(.cli // "claude") | not' <<< "$row" 2>/dev/null)" = true ]; then

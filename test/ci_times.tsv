@@ -612,3 +612,4 @@ test_start.sh	1.2
 test_ui_decide_chat.py	1.7
 test_info_pane_bad_read.py	70.0
 test_decide_chat_cards.py	3.0
+test_start_lane_from_goal.sh	46.9
