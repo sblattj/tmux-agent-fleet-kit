@@ -93,6 +93,7 @@ test_call_probes_restart.py	255.0
 test_call_snooze_topic.py	9.0
 test_call_source.py	2.6
 test_decide_chat_cards.py	3.0
+test_desk_view.py	50.0
 test_fresh_handoff_account_change.sh	20.0
 test_lane_name_rule.py	1.0
 test_call_summary.py	7.0
