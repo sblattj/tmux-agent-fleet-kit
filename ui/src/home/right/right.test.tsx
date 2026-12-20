@@ -169,6 +169,14 @@ describe("Drafts", () => {
     for (const rec of [null, "ready: the human's send N"])
       expect(why({ number: null, rec })).toBe('No number to type after "send" yet: DECIDE has not shown a card for this text');
   });
+  test("a copy draft goes out by hand: its hover says sent N, and the list does not ask for send N", () => {
+    const copy = draft(1, { number: "5c", rec: "copy: the human pastes it, then sent 5 in DECIDE" });
+    const r = render(<Drafts {...ok(outbox([copy]))} onOpen={noOpen} />);
+    expect(screen.getByRole("button").getAttribute("title")).toBe('You send this one by hand, then type "sent 5c"');
+    expect(document.querySelector(".right-hint")).toBeNull();
+    r.rerender(<Drafts {...ok(outbox([copy, draft(2, { number: "6", rec: "ready: the human's send N" })]))} onOpen={noOpen} />);
+    expect(document.querySelector(".right-hint")?.textContent).toBe("type send N to send");
+  });
   test("a click opens the draft, with or without a live card", () => {
     const got: string[] = [];
     render(<Drafts {...ok(outbox([draft(1), draft(2, { number: null })]))} onOpen={(k) => got.push(k)} />);

@@ -34,7 +34,7 @@ fleet ui url          # the hub URL (token included) while the hub answers, else
 |---|---|
 | Left | **Decisions**: the open calls first, each in two lines at most with its recommended answer, which one click picks. The answered ones fold into one line with their count. **Desks**: one row per desk, always in the same order, with its unread messages; one with a problem gives the whole reason in its row. With many calls or lanes, each list scrolls inside itself, so all three stay on screen. **Lanes**: one row per lane, a long name cut in the middle; a click opens its chat or terminal. **Call tools**, closed at the foot: Refresh all, Results, Notify and Retry. Its line says so when an answer was not delivered. |
 | Centre | The chat with DECIDE: your words, its text, tables and bar charts, and an answer card per call. The box below types into DECIDE. Enter sends, Shift+Enter adds a line. |
-| Right | **Tokens** used, **Drafts** by topic, each in two lines at most, with the number to type after `send` in front (`5`, or `5b` once its text changed; one without a number can't be sent yet, and says why on hover), and the **Wire**: messages with other fleets. |
+| Right | **Tokens** used, **Drafts** by topic, each in two lines at most, with the number to type after `send` in front (`5`, or `5b` once its text changed; one without a number can't be sent yet, and says why on hover; a `copy` one you send by hand, and then type `sent 5`), and the **Wire**: messages with other fleets. |
 
 - **Hover** a call or a draft to see all of it in the middle column, with a short version and its options just above the
   box. Move away and the chat is back. **Click** it, or press Enter on it, and it stays until you close it (the Close

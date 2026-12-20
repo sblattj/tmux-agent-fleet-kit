@@ -51,6 +51,9 @@ function useMeasure() {
   return { list, at: `${width} ${fonts}` };
 }
 
+/** A "copy" draft is sent by hand: DECIDE refuses send N for it, and sent N says it went out. */
+const byHand = (d: DraftRow): boolean => recWord(d.rec) === "copy";
+
 /** Why a row has no number: the list's own reason, or that its card is not there. Without a number nothing sends it. */
 function noNumber(rec: string): string {
   const why = /^(?:hold|wait): *(.+)$/.exec(rec)?.[1];
@@ -82,7 +85,7 @@ function Draft(p: { d: DraftRow; at: string; held: boolean; onOpen: DraftsProps[
         type="button"
         data-open=""
         tabIndex={0}
-        title={n ? undefined : noNumber(rec)}
+        title={!n ? noNumber(rec) : byHand(d) ? `You send this one by hand, then type "sent ${n}"` : undefined}
         aria-label={`Open draft ${d.number ?? d.id}: ${draftSummary(d)}${chat && `, to ${chat}`}`}
         aria-current={p.held ? "true" : undefined}
         onClick={(e) => p.onOpen(key, e.detail === 0)}
@@ -120,7 +123,7 @@ export function Drafts(p: DraftsProps): JSX.Element {
         ))}
       </ul>
       {more}
-      {all.some((d) => sendText(d.number)) && <span className="right-hint">type send N to send</span>}
+      {all.some((d) => sendText(d.number) && !byHand(d)) && <span className="right-hint">type send N to send</span>}
     </RightPanel>
   );
 }
