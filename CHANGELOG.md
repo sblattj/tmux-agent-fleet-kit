@@ -1,26 +1,27 @@
 # Changelog
 
-## Unreleased (v1.0.39)
+## Unreleased
 
 ### Added
 
 - A personal fleet can take a company peer's calendar and nothing else: `fleet relay peer FLEET --auto-forward calendar` (fixes #993). Before, the only choice was `on`, which also let in live call transcripts, mail and chat, and the calendar needed INBOX on that peer's allow list, which opened INBOX to every message from it. With `calendar`, one file named `cal-events.jsonl` whose every line passes the calendar record check on the receiving box, and its `CAL-EVENT` notice, reach INBOX whether or not INBOX is on the list. All the rest is treated as with `off`. An older kit ignores the setting and refuses the calendar too.
 - `fleet inbox calendar forward status` says `REFUSED by primary P:` with that fleet's reason, as soon as the refusal is back and until a transfer is delivered (refs #993). The refusal also names the new command.
-
-### Changed
-
-- An auto-forward value in relay.json that the kit doesn't know reads as off, with a `NOTE` in `fleet relay check` and `fleet relay peer FLEET`, and is no longer a config error (refs #993). With the error, a running relay agent kept its last good settings, which could be `on`.
-
-## Unreleased
-
-### Added
-
 - A call can carry a `summary`: what is asked, in one plain sentence of up to 90 characters (fixes #996). `decision_open`, `decision_revise`, `fleet decisions ask|revise --summary` and `desk.sh revise` take it; a longer one is refused with both numbers, never cut. `ll` and `lr` show it, and it is in the JSON of `ll`, `lc`, `lr`, `state`, `recent` and `/api/v1/calls` (null when a call has none). A revise that changes the question or the options drops the old summary unless it brings a new one, and says so. The tool description, the fleet rules, DECIDE's role and the desk skill ask for one.
 - `fleet decisions recent --json` gives each answered call's options as they were when it was answered, with the rec and the downsides (refs #996).
 
 ### Changed
 
+- An auto-forward value in relay.json that the kit doesn't know reads as off, with a `NOTE` in `fleet relay check` and `fleet relay peer FLEET`, and is no longer a config error (refs #993). With the error, a running relay agent kept its last good settings, which could be `on`.
 - `fleet decisions revise` prints its note ("rev 2, changed: ...") as `revSummary`, the name cards already use; `summary` there is now the call's own (refs #996).
+
+### Fixed
+
+- A working Claude lane no longer reads as idle when it has a status line, and chat that quotes "esc to interrupt" no longer reads as working (fixes #990). Claude Code 2.1.353 with a status line mostly leaves those words out of its footer, and the kit looked for them anywhere on the screen. `GET /api/v1/lanes` and `fleet lane-view` now read the spinner row or the footer, with one shared check (`lib/fleet_pane_turn.py`). `fleet desks restart` uses it too: a desk that no Claude session file names could be taken for idle in the middle of a turn. Codex and the other CLIs are read as before.
+- The info pane survives a failed read (fixes #991). One exception in a read or a draw used to replace the whole screen with `read failed (KeyError)`, with no key name and nothing logged.
+  - The last good screen stays, with one line: `stale since HH:MM: KeyError 'name_w' (12m old, read failed)`. The next good read clears it. A read that hangs says so the same way.
+  - One bad lane, desk or waiting lane shows its error in its own row, and the fleet totals turn into lower bounds. One bad section is named, and the rest stays current. `--json` lists them in `errors`.
+  - A pane whose reads keep failing restarts itself into a newer kit, once per kit. Before, it needed a good read first, so the kit with the fix never reached it.
+  - The traceback goes to `$FLEET_STATE/info-pane-errors.log`, size limited, with no message, value or path in it.
 
 ## v1.0.38 (2026-12-19)
 
@@ -44,7 +45,6 @@
 
 ### Fixed
 
-- A working Claude lane no longer reads as idle when it has a status line, and chat that quotes "esc to interrupt" no longer reads as working (fixes #990). Claude Code 2.1.353 with a status line mostly leaves those words out of its footer, and the kit looked for them anywhere on the screen. `GET /api/v1/lanes` and `fleet lane-view` now read the spinner row or the footer, with one shared check (`lib/fleet_pane_turn.py`). `fleet desks restart` uses it too: a desk that no Claude session file names could be taken for idle in the middle of a turn. Codex and the other CLIs are read as before.
 - With lessons off, the default, LEARN no longer syncs or notifies by itself (fixes #977). The schedule's `learn` job ran `fleet learn sync` every 30 minutes on every box, since no `learn` entry in auto.json counted as on: it polled each configured source and wrote lesson rows and cards nobody had asked for, and the Mac app announced "lesson waiting". Now LEARN auto follows the lessons switch when you made no choice of your own, on a fresh install and after an update; `fleet auto status`, `fleet cost-mode status` and the pages say `auto: off (lessons are off)`. ROUTE sends its one line per finished lane to LEARN only while LEARN auto is on.
   - After the update: a box with lessons on (`fleet decisions lessons on`) keeps syncing. A box with lessons off stops; `fleet decisions lessons on` starts it again, `fleet auto on learn` starts only the syncing, and `fleet learn sync --force` runs one. An earlier `fleet auto on learn` left no entry to read, so type it again. Saved lessons are not touched. A sync after a long pause reads on from its cursor, but GitHub's events feed only holds the last 300, so older ones may be missed.
   - `fleet auto on learn` is now stored, so it lasts through cost mode, night mode and an `off --for`. A plain `fleet auto on` undoes an off; it never turns LEARN on against the lessons switch.
@@ -59,11 +59,6 @@
 - The Fleet UI lists only desks the fleet has (fixes #984). On a 1.x fleet the Desks menu drops Learn, Lesson and Watch, the MTR and LRN tabs are gone (lane tabs start at Cmd/Ctrl+2), and the tab strip of the older pages drops LEARN and WATCH. A fleet that still runs those desks keeps them. `GET /api/v1/lanes` has a new `retired` list, read from `desks-off.json` and the roster.
 - An OpenCode lane's `/goal` sent over the command route runs as the lane's role agent again, not as `build` (fixes #981). The box's `goal` command names `build` and beats the request's agent, so the lane's own config now names the role agent, probes included.
 - A failed or stalled relay file transfer no longer takes the info pane down (refs #991). In dev mode's lanes view such a row was colored as a parked lane's, which needs a column it does not have: the whole pane showed `read failed (KeyError)` on every read for as long as the row was listed, 30 minutes after a refused transfer. The row now draws in its own color.
-- The info pane survives a failed read (fixes #991). One exception in a read or a draw used to replace the whole screen with `read failed (KeyError)`, with no key name and nothing logged.
-  - The last good screen stays, with one line: `stale since HH:MM: KeyError 'name_w' (12m old, read failed)`. The next good read clears it. A read that hangs says so the same way.
-  - One bad lane, desk or waiting lane shows its error in its own row, and the fleet totals turn into lower bounds. One bad section is named, and the rest stays current. `--json` lists them in `errors`.
-  - A pane whose reads keep failing restarts itself into a newer kit, once per kit. Before, it needed a good read first, so the kit with the fix never reached it.
-  - The traceback goes to `$FLEET_STATE/info-pane-errors.log`, size limited, with no message, value or path in it.
 
 ## v1.0.37 (2026-12-19)
 
