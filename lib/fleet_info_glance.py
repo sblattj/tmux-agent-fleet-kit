@@ -2,7 +2,7 @@
 mode on d.
 
   one-glance   (the default) NEEDS YOU counts (open calls, outbox drafts to send, open sign-in asks, the oldest
-               call), working / waiting / parked counts, RECS (#947: what taking each open call's rec does, STALE
+               call), working / waiting / parked counts, DESKS DOWN (#995: the desks that should be up and are not), RECS (#947: what taking each open call's rec does, STALE
                calls, Net, Take all: the cheap calls, never a rec that acts outside the fleet), WORKING rows (doing text, 1h out), WAITING ON YOU rows (the
                lanes in a goal wait on a call that is open on the desk and their own (#887): id, question, age),
                THIS WEEK (left per account with its reset, Kiro's credit plan under them with its reset
@@ -864,6 +864,10 @@ def _glance(m, width, st, gl, caps):
     counts = ("* %d work  * %s wait  o %s parked" if narrow else "* %d working  * %s waiting on you  o %s parked") % (
         len(working), "?" if unknown else len(pinned), n(parked_n))
     out += [Line(cut(counts, width)), Line("")]
+    import fleet_info_views as views
+    down = views.desk_down_line(m)
+    if down:
+        out += [Line(cut(down, width), "bad"), Line("")]
     sel = (st or {}).get("gsel")
     name_w = min(28, max([len(r["name"]) for r in working + pinned] + [8]))
     rl = recs_lines(m, width, caps.get("recs"))  # issue #947: above WORKING and WAITING ON YOU

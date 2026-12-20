@@ -4,11 +4,14 @@
 
 ### Added
 
+- `fleet desk-view [--full|--json] [--width N]` shows every standing desk the box has set up, healthy or not: live, parked, stopped, stuck, off or unknown (fixes #995). A desk that should be up and is not comes first, with the reason. It uses the rules of `fleet desks status`, so the two agree.
+- A desk that is down now shows where a person looks (refs #995): one red `DESK DOWN` line in the info pane, in both modes (piece `deskdown`), and a DESKS block over the lanes in `fleet ui tmux`. Before this, the info pane showed nothing when ROUTE's pane was gone.
 - A call can carry a `summary`: what is asked, in one plain sentence of up to 90 characters (fixes #996). `decision_open`, `decision_revise`, `fleet decisions ask|revise --summary` and `desk.sh revise` take it; a longer one is refused with both numbers, never cut. `ll` and `lr` show it, and it is in the JSON of `ll`, `lc`, `lr`, `state`, `recent` and `/api/v1/calls` (null when a call has none). A revise that changes the question or the options drops the old summary unless it brings a new one, and says so. The tool description, the fleet rules, DECIDE's role and the desk skill ask for one.
 - `fleet decisions recent --json` gives each answered call's options as they were when it was answered, with the rec and the downsides (refs #996).
 
 ### Changed
 
+- `fleet lane-view` lists lanes only (refs #995). It used to list live desks, and a stuck ROUTE or OUTBOX even with no pane; none shows now, in text, `--full` or `--json`. The JSON field `attention`, set only for those two, is gone. Scripts that looked for a desk there should read `fleet desk-view --json`.
 - `fleet decisions revise` prints its note ("rev 2, changed: ...") as `revSummary`, the name cards already use; `summary` there is now the call's own (refs #996).
 - Fleet UI main screen, after the first feedback on it (refs #989). **Decisions** is now at the top left: open calls first, answered ones below with what was picked, no dates; the right-hand Decisions panel is gone. **Lanes** lists lanes only, and **Desks** above it lists every desk from `fleet desk-view`, the ones with a problem first. A call or a draft is at most two lines in its list: the asker's own summary, else the sentence that asks something. Hovering one shows all of it in the middle column, with a short version and the options above the box; a click or Enter keeps it open, and then an option answers with one click. The box is never covered and keeps what you typed. A draft shows its whole text, and still nothing on the screen sends one.
 - `GET /api/v1/desks` and `GET /api/v1/outbox/<id>/text` (features `desks` and `outbox-text`) serve `fleet desk-view --json` and `fleet outbox text --json`; a call's options carry `impact` (refs #989).

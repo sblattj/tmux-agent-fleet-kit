@@ -1,4 +1,4 @@
-"""Read-only lane overview for ROUTE and desk attention records for DECIDE."""
+"""Read-only view of the live lanes. Never a standing desk, healthy or not: those are in `fleet desk-view` (issue #995)."""
 
 import argparse
 import calendar
@@ -34,7 +34,6 @@ DESK_TASKS = {
     "ROUTE": "Route work",
     "WATCH": "Watch pull requests",
 }
-ATTENTION_DESKS = {"ROUTE", "OUTBOX"}
 OPEN = {"open", "waiting", "pending"}
 LANE_NAME = re.compile(r"[A-Za-z0-9_.-]+\Z")
 
@@ -431,7 +430,7 @@ def lane_record(name, row, snapshot, root):
                 state, reason = "stuck", clean(row["stalled"].get("why")) or "compacting with no progress"
     except RECORD_ERRORS:
         pass
-    if live is False and name not in ATTENTION_DESKS:
+    if live is False:
         return None
     try:
         if not valid_row(row, ("mode", "goalFile", "goal", "cli", "model")):
@@ -447,7 +446,6 @@ def lane_record(name, row, snapshot, root):
     return {
         "name": "".join(c for c in name if unicodedata.category(c) != "Cc"), "state": state, "task": task, "nextAction": action or None,
         "reason": reason, "live": live,
-        "attention": name in ATTENTION_DESKS and state == "stuck",
         "cli": clean(row.get("cli")) or None if isinstance(row, dict) else None,
         "model": clean(row.get("model")) or None if isinstance(row, dict) else None,
         "done": done, "openCalls": calls,
@@ -469,7 +467,7 @@ def pane_snapshot():
 def records(roster, root):
     candidates = {}
     for name, row in sorted(roster.items()):
-        if not LANE_NAME.fullmatch(name):
+        if name in DESK_TASKS or not LANE_NAME.fullmatch(name):
             continue
         if isinstance(row, dict):
             status = row.get("status")
@@ -505,7 +503,7 @@ def clip(text, width, ellipsis="…"):
 
 
 def compact(row, width, arrow="→", ellipsis="…"):
-    state = ("!" if row["attention"] else "") + row["state"]
+    state = ("!" if row.get("attention") else "") + row["state"]
     fields = [row["task"]]
     separators = []
     if row["nextAction"]:
@@ -536,7 +534,7 @@ def compact(row, width, arrow="→", ellipsis="…"):
 
 
 def full(row):
-    line = f'{row["name"]} {"!" if row["attention"] else ""}{row["state"]}  {row["task"]}'
+    line = f'{row["name"]} {"!" if row.get("attention") else ""}{row["state"]}  {row["task"]}'
     if row["reason"]:
         line += f' | {row["reason"]}'
     if row["nextAction"]:

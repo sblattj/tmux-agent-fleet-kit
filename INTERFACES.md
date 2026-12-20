@@ -2489,6 +2489,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   a line like every desk since issue #230; INBOX, issue #345, `not launched (opt-in: name it in desks, or desks up --only INBOX)`); WATCH, LEARN and LISTEN add
   `auto: on` or `auto: off (since HH:MM[, back on at HH:MM])` from `fleet auto`.
 
+- `fleet desks status --keys` (internal, for desk-view, #995): one tab-separated row per desk, `NAME KEY yes|no TEXT`:
+  the rule that matched, whether the box has the desk set up, and the text the plain line prints.
+
 ### fleet desks layout (lib/fleet_desk_layout.py, issue #446)
 - `fleet desks layout enable` (roles `route` and a shell with no role, inside or outside tmux) turns it on for the fleet's
   tmux session under the desks lock: it saves the status options, sets `@fleet-desk-layout` to 1 and lays the live desks
@@ -3119,10 +3122,23 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
 
 ### fleet lane-view (lib/fleet_lane_view.py, issue #430)
 
+- Lanes only (#995): a desk (`DESK_TASKS` names, retired ones included) is never listed, whatever its state. Desks: `fleet desk-view`.
 - `fleet lane-view [--full | --json] [--width N]`: read-only, writes no file. `--width` applies to the compact view. States: `working`, `waiting`, `stuck`, `idle`, `starting`, `unknown`, from the pane or the ACP host's `status` verb. A live tmux lane on OpenCode, Kiro or agy is `unknown` unless its goal is waiting.
 - Compact: task beside next action. A lane started from a prompt, with no goal, shows the first line of its saved prompt (at most 160 characters). `--full`: task, next action, reason, goal progress and side runs.
-- `--json`: an array of `{name, state, task, nextAction, reason, live, attention, cli, model, done, openCalls}`, no side runs. `attention` is true only for a stuck ROUTE or OUTBOX. Either one stays in the list when its pane is gone, with `live: false`; any other dead lane is left out.
+- `--json`: an array of `{name, state, task, nextAction, reason, live, cli, model, done, openCalls}`, no side runs. A lane whose pane or host is gone is left out. `attention` (a stuck ROUTE or OUTBOX) is gone since #995.
 - Text is cut to 16 KiB, then credentials are masked.
+
+### fleet desk-view (lib/fleet_desk_view.py, issue #995)
+
+- `fleet desk-view [--full | --json] [--width N]`: read-only, writes no file, confirms no delivery. Options and look as lane-view's.
+- Lists each desk this box has set up, and one that runs though it is not set up. A desk 1.0 retired (`fleet_desks_retired.gone`) is never listed, even while its old session runs. Up, down, off and parked come from `fleet desks status --keys`, the one rule set. Order: `healthy` false, null, true.
+- `--json`: an array of `{name, state, activity, healthy, reason, task, nextAction, live, unread, unreadAge, cli, model, done, openCalls}`.
+  - `state`: `live`, `parked`, `stopped`, `stuck`, `off` or `unknown`.
+  - `activity`: only when `live` (else null): `working`, `waiting`, `idle`, `starting` or `unknown`.
+  - `healthy`: false when a desk should be up and working and is not (always with a `reason`), null when it can't be told, else true (off and parked by design included).
+  - `unread` counts messages, `unreadAge` is the seconds the oldest has waited, null with none.
+- A read that fails exits non-zero with the reason, never an empty list.
+- Readers: the info pane's `deskdown` line (`fleet_info_views.desks_down`, cached 30 s) and the `fleet ui tmux` lanes pane.
 
 ### Lifecycle (bin/fleet-lifecycle; bin/fleet dispatches `tick|park|reopen|cleanup` to it)
 - Roster additions: `status` (`live|parked|done|archived`, default live), `parkedAt`, `goalState`

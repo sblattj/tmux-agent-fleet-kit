@@ -17,7 +17,7 @@
 #                                                       2+ issue/PR refs adds items=N bundle="<reason>" or
 #                                                       items=N BUNDLED-NO-REASON (issue #152); a worker whose CLI is not
 #                                                       roles.toml [cli] worker adds cli-default=C source=S [reason="R"] (#754)
-#   fleet lane-view [--full|--json] [--width N]         live lane tasks, waits and desk failures
+#   fleet lane-view [--full|--json] [--width N]         live lane tasks and waits, never a desk (see desk-view)
 #   fleet desk-view [--full|--json] [--width N]         every standing desk: live, parked, stopped, stuck or off, the
 #                                                       unhealthy first with the reason, what it does, unread mail
 #                                                       (fleet desks status: one plain word per desk from the same rules)
