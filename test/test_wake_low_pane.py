@@ -96,6 +96,8 @@ class Base(unittest.TestCase):
                               "port": None, "status": "running"}}, f)
         if client:
             self.attach(cols, high)
+        if rows:
+            self.assertEqual(self.rows(), rows, "the pane under test is not low: " + self.layout())
         self.assertTrue(_wait(lambda: self.rows() in self.sizes()[-1:] if rows else self.sizes()), "stub never drew")
         self.assertTrue(_wait(lambda: self.tm("capture-pane", "-p", "-t", self.pane).strip()), "stub drew nothing")
         self.before = self.layout()
@@ -114,8 +116,9 @@ class Base(unittest.TestCase):
         if pid == 0:
             os.environ["TERM"] = "xterm-256color"
             os.environ.pop("TMUX", None)
+            # before tmux starts: a client that comes in at 80x24 first leaves the low pane with a share of the new rows
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", high, cols, 0, 0))
             os.execvp("tmux", ["tmux", "-L", self.sock, "attach", "-t", "w"])
-        fcntl.ioctl(self.tty, termios.TIOCSWINSZ, struct.pack("HHHH", high, cols, 0, 0))
 
         def drain():
             while True:
