@@ -23,6 +23,7 @@ Browser tier (local only, skipped unless FLEET_UI_E2E_BROWSER names a Chromium-f
 Run: python3 -m unittest test.test_ui_e2e -v"""
 import atexit
 import base64
+import glob
 import html.parser
 import json
 import os
@@ -863,6 +864,73 @@ class TestBrowser(Base):
             self.assertEqual(b.cdp.eval("document.querySelector(%s).value" % json.dumps(docs)), text)
             self.assertEqual(self.panes()["%8"]["lines"], before)
             b.shot(os.path.join(self.shots, "fleet-ui-failed-send.png"))
+
+    def test_a_lane_with_long_names_beside_it_and_goal_text_in_its_chat(self):
+        """#1005: tab names stay inside their tabs at every width, and text the CLI wrote by itself folds to one line, so
+        the chat opens on what a person last wrote."""
+        b = self.browser
+        names = ["demo-seed-catalogue-cleanup-for-the-spring-q%d" % n for n in range(1291, 1299)]
+        path = os.path.join(self.state, "roster.json")
+        with open(path, encoding="utf-8") as f:
+            roster = json.load(f)
+        gone = roster.pop("demo-gone")
+        roster.update({n: dict(gone, name=n) for n in names})
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        goal = "Goal set: water the beans every morning.\n" + "Made-up goal line about the garden.\n" * 60
+        sid = roster["demo-api"]["session_id"]
+        [chat] = glob.glob(os.path.join(self.projects, "*", sid + ".jsonl"))
+        with open(chat, "a", encoding="utf-8") as f:
+            for uuid, text, more in (
+                    ("g-1", "Did <local-command-stdout> show up for you too?", {"origin": {"kind": "human"}}),
+                    ("g-2", "<command-name>/goal</command-name>\n<command-args>%s</command-args>" % goal, {}),
+                    ("g-3", "<local-command-stdout>%s</local-command-stdout>" % goal, {}),
+                    ("g-4", "A made-up stop hook is now active.\n" + goal, {"isMeta": True})):
+                f.write(json.dumps(dict({"type": "user", "uuid": uuid, "timestamp": "2026-11-30T20:30:00Z",
+                                         "sessionId": sid, "isSidechain": False,
+                                         "message": {"role": "user", "content": text}}, **more)) + "\n")
+        tabs = """(() => {
+            const bar = document.querySelector('[role=tablist]'), room = bar.getBoundingClientRect();
+            const all = [...bar.querySelectorAll('[role=tab]')].map((t) => ({t, r: t.getBoundingClientRect()}));
+            const open = bar.querySelector('[aria-selected=true]').getBoundingClientRect();
+            return {out: all.filter(({t, r}) => [...t.querySelectorAll('span')].some((s) => {
+                        const q = s.getBoundingClientRect(); return q.right > r.right + 1 || q.left < r.left - 1; })
+                        || t.scrollWidth > t.clientWidth + 1).map(({t}) => t.dataset.tab),
+                    over: all.filter(({r}, i) => i && r.left < all[i - 1].r.right - 1).length,
+                    narrow: all.filter(({t, r}) => t.classList.contains('tab-long') && r.width < 219).length,
+                    ends: [...bar.querySelectorAll('.sess-mid > :last-child')].map((s) => s.textContent),
+                    seen: open.left >= room.left - 1 && open.right <= room.right + 1,
+                    page: document.documentElement.scrollWidth - innerWidth};
+        })()"""
+        with self.hub() as h:
+            self.open_desks(h)
+            for width in (1600, 1400, 1176, 1000, 900):
+                b.cdp.call("Emulation.setDeviceMetricsOverride",
+                           {"width": width, "height": 800, "deviceScaleFactor": 1, "mobile": False})
+                b.cdp.wait("innerWidth === %d" % width)
+                for name in (names[-1], "demo-api"):
+                    self.pick("lane:" + name)
+                    time.sleep(0.3)  # the names measure themselves again
+                    m = b.cdp.eval(tabs)
+                    where = "%d, %s: %s" % (width, name, m)
+                    self.assertEqual((m["out"], m["over"], m["narrow"], m["page"]), ([], 0, 0, 0), where)
+                    self.assertEqual(m["ends"], ["-q%d" % n for n in range(1291, 1299)], where)
+                    self.assertTrue(m["seen"], where)
+                b.cdp.wait("!!document.querySelector('[data-id=\"g-4\"]')")
+                b.shot(os.path.join(self.shots, "fleet-ui-lane-%d.png" % width))
+                self.assertTrue(b.cdp.eval("""(() => {
+                    const box = document.querySelector('[data-testid=chat-scroll]').getBoundingClientRect();
+                    return ['g-1', 'g-2', 'g-3', 'g-4'].every((id) => {
+                        const r = document.querySelector(`[data-id="${id}"]`).getBoundingClientRect();
+                        return r.height > 0 && r.top >= box.top - 1 && r.bottom <= box.bottom + 1; }); })()"""), width)
+            text = "document.querySelector('[data-testid=chat-scroll]').innerText"
+            self.assertEqual(b.cdp.eval(text + ".match(/<[^>]*>/g)"), ["<local-command-stdout>"])
+            self.assertEqual(b.cdp.eval("[...document.querySelectorAll('.msg-user')].filter("
+                                        "(e) => e.innerText.includes('Goal set')).length"), 0)
+            self.assertNotIn("goal line", b.cdp.eval(text))
+            b.mouse('[data-id="g-3"] button')
+            b.cdp.wait(text + ".includes('goal line')")
+            self.assertEqual(b.errors(), [])
 
     def test_half_typed_text_stays_with_its_lane_and_its_call(self):
         """Issue #992, with a real mouse and real keys."""

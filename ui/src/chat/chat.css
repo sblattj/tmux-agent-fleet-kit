@@ -7,6 +7,12 @@
                        align-self: flex-end; max-width: 85%; border: 1px solid var(--border); }
 .chat-view .msg-notice { color: var(--fg-muted); font-size: var(--text-sm); }
 .notice-text { white-space: pre-wrap; }
+.notice-head { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 28px; padding: 0; background: none;
+               border: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.notice-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.notice-head:hover .notice-title { color: var(--fg); }
+.notice-body { padding: 4px 0 4px 16px; border-left: 2px solid var(--border); }
+.msg-from { color: var(--fg-muted); font-size: var(--text-sm); }
 .chat-empty { color: var(--fg-muted); padding: 12px 0; }
 .chat-error { color: var(--warn); font-size: var(--text-sm); padding: 4px 0; }
 .truncated { color: var(--fg-muted); font-size: var(--text-sm); font-style: italic; }
