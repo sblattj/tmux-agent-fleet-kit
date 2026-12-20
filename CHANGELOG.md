@@ -22,6 +22,11 @@
   - An open draft's short part no longer repeats the start of the message shown in full above it.
   - A refused message from another fleet reads in plain words (`9 calendar events`), or `no details recorded` when nothing in it can be read. The full line and the reason show on hover; `fleet relay messages --json` carries the reason as `detail`.
   - With no open calls the desks and lanes move up, with no empty box over them. A call that comes in takes its place on top, and a mouse click on a lane in the first moment after that opens nothing, since the row under the mouse just moved.
+- Fleet UI after `fleet update` (fixes #1009): before, the page built earlier stayed in place, or was gone on an install without git, and nothing said so.
+  - The page carries a stamp of the source it was built from (`ui/dist/built-from.txt`). `fleet ui url --json` adds `clientOld`.
+  - `fleet update` prints the command for an old or missing page, `fleet ui build --client`, and how to restart a hub that still runs the kit from before. The new kit prints it, so it also shows when an older updater runs the update.
+  - `fleet ui`, and the Fleet UI app from 0.3.0 on, rebuild an old page before they open it. If that fails they say so and open the old page.
+  - `fleet ui build` swaps the new page in only when it is whole, so a failed build never breaks a working page.
 - Tests: `test_desks_layout_burn.sh` counts burn panes by the script's full path, so a random temp folder named `burn.sh...` no longer fails it (fixes #1006).
 - Tests: `test_bootstrap_windows.sh` gets an 1800 s per-file limit instead of 900 s (fixes #1007). It took 882 s unsplit on a busy Mac.
 

@@ -1816,11 +1816,19 @@ def main(argv):
     ap.add_argument("--restart", action="store_true",
                     help="respawn every info pane (tagged @fleet-desk-burn-pane) with its own command (issue #813)")
     ap.add_argument("--after-update", action="store_true",
-                    help="what fleet update runs: respawn info panes that can't restart themselves (issue #813)")
+                    help="what fleet update runs: respawn info panes that can't restart themselves (issue #813), and say "
+                         "when the Fleet UI page or hub is from the kit before (#1009)")
     a = ap.parse_args(argv)
     if a.restart or a.after_update:
         import fleet_info_pane_reexec as reexec
-        return 1 if reexec.after_update(force=a.restart) else 0
+        left = reexec.after_update(force=a.restart)
+        if a.after_update:
+            try:
+                import fleet_ui
+                fleet_ui.update_notes()
+            except Exception as e:  # a note never fails an update
+                print("Fleet UI: could not check the page (%s)" % e)
+        return 1 if left else 0
     if a.width is not None and a.width < MIN_WIDTH:
         ap.error("--width must be at least %d" % MIN_WIDTH)
     if a.watch is not None and (not math.isfinite(a.watch) or a.watch < 1):

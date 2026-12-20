@@ -59,6 +59,9 @@ struct HubUrl {
     /// `fleet ui url --json` says whether ui/dist holds the page; an older kit says nothing: assume it is built.
     #[serde(default = "built")]
     client: bool,
+    /// The page works but was built from an older kit (#1009); an older kit says nothing.
+    #[serde(default, rename = "clientOld")]
+    client_old: bool,
 }
 
 fn built() -> bool {
@@ -543,6 +546,13 @@ fn open_hub(app: AppHandle) {
             if !hub.client {
                 show_status(&app, "Building the fleet page (first run, can take a few minutes)...");
                 build_client()?;
+            } else if hub.client_old {
+                show_status(&app, "Updating the fleet page (can take a few minutes)...");
+                if let Err(e) = build_client() {
+                    eprintln!("fleet ui: {}", e);
+                    show_status(&app, "Could not update the fleet page, so the old one opens. To try again: fleet ui build --client");
+                    std::thread::sleep(Duration::from_secs(4));
+                }
             }
             app_url(&hub.url)
         });
@@ -1149,6 +1159,10 @@ mod tests {
         assert!(h.client, "an older kit without the field: assume the page is built");
         let h: HubUrl = serde_json::from_str(r#"{"url":"http://127.0.0.1:7343/?t=a","client":false}"#).unwrap();
         assert!(!h.client);
+        assert!(!h.client_old, "an older kit without the field: nothing to rebuild");
+        let h: HubUrl =
+            serde_json::from_str(r#"{"url":"http://127.0.0.1:7343/?t=a","client":true,"clientOld":true}"#).unwrap();
+        assert!(h.client && h.client_old);
     }
 
     #[test]

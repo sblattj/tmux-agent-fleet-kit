@@ -24,6 +24,10 @@ fleet ui url          # the hub URL (token included) while the hub answers, else
 - `fleet ui build` needs [bun](https://bun.sh) on `PATH`, and Rust for the Tauri step. The web client lands in
   `ui/dist` (the hub serves it at `/app/`). The app lands outside the repo in `~/.cache/fleet-ui/target`
   (`CARGO_TARGET_DIR` overrides it). Without a build, `/app/` answers 503 with "run `fleet ui build`".
+- After `fleet update`, the page is still the one you built before. The update prints the command when it is old or
+  missing (`fleet ui build --client`); `fleet ui` and the app from 0.3.0 on also rebuild an old page before they open it.
+  A failed build keeps the old page. A hub that was already running keeps its old code until you restart it: stop it
+  (Ctrl-C where it runs, or `kill $(lsof -tiTCP:7343 -sTCP:LISTEN)`), then `fleet ui`.
 - Only the browser client: `cd ui && bun install && bun run build`, then `fleet ui --browser`.
 - Prebuilt apps for macOS, Windows and Linux come from the `ui-v*` GitHub Releases (unsigned, see
   [release.md](release.md)). The app finds or starts the hub on the machine running tmux.
@@ -147,6 +151,7 @@ ROUTE, or `fleet decisions snooze`, `refresh` and `retry`.
 
 | You see | Do |
 |---|---|
+| The page still has the old look after an update | `fleet ui build --client`, then reload it |
 | `/app/` says the client is not built | `fleet ui build --client` (the page only), or `fleet ui build` (the page and the app) |
 | Windows: "Set up WSL to run the fleet." or "The fleet kit is not set up in WSL." | Follow the steps it shows; how the app finds the fleet in WSL, and why Windows is still unproven: [windows.md](windows.md) |
 | `FAIL role <role> can't open the fleet UI` (exit 4) | You ran it inside a lane. Run it in your own shell. |

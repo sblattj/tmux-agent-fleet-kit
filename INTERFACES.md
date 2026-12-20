@@ -456,11 +456,14 @@ fleet decisions serve | fleet learn serve | fleet watch serve [args]    aliases 
 ```
 
 ```
-fleet ui [open] [--browser]   start the hub when it is not answering (detached, log $FLEET_STATE/ui-serve.log), then open
+fleet ui [open] [--browser]   rebuild a page from an older kit (a failed rebuild says so and keeps the old page), start the
+    hub when it is not answering (detached, log $FLEET_STATE/ui-serve.log), then open
     the built app (~/.cache/fleet-ui/target or $CARGO_TARGET_DIR), else <hub>/app/?t=TOKEN in the browser;
     stdout "OK fleet ui: app <path>" or "OK fleet ui: browser on the hub's /app/ page"
 fleet ui build                bun install --frozen-lockfile, bun run build, bun run tauri build in ui/; "OK fleet ui build: ..."
     exit 4 for any FLEET_ROLE (human only), 1 on a failure ("FAIL <reason>" on stderr)
+    the page is built beside ui/dist and swapped in when whole; ui/dist/built-from.txt holds the id of its source
+fleet ui url --json           {"url", "tabs", "client": ui/dist holds a page, "clientOld": it came from another kit's source}
 ```
 
 - `/app/` serves `ui/dist/index.html` with the token as `<meta name="fleet-token">` (403 without `?t=`, 503 when not

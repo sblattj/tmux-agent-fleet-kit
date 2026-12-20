@@ -4,19 +4,19 @@
 Inside Linux (WSL on Windows, a new Ubuntu box) the hub only needs the web page in ui/dist: `fleet ui build --client`
 runs bun install + bun run build and never the Tauri build (that needs Rust and webkit). `fleet ui url --json` says
 whether the page is built, so the Windows app can build it once instead of showing "client is not built".
-A stub bun on PATH records its argv; nothing here runs the real bun or writes ui/dist.
+A stub bun on PATH records its argv and writes a one-line page; the kit under test is a copy, so nothing here runs the
+real bun or touches this checkout's ui/dist.
 Run: python3 -m unittest test.test_ui_build_client -v"""
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ui_harness import LIB, ROOT, UiCase  # noqa: E402
-
-FLEET = os.path.join(ROOT, "bin", "fleet")
+from ui_harness import ROOT, UiCase  # noqa: E402
 
 
 class TestBuildClient(UiCase):
@@ -27,13 +27,20 @@ class TestBuildClient(UiCase):
         self.bun_log = os.path.join(self.tmp, "bun.log")
         bun = os.path.join(self.bin, "bun")
         with open(bun, "w") as f:
-            f.write('#!/bin/sh\nprintf "%%s|%%s\\n" "$PWD" "$*" >> "%s"\nexit "${BUN_STUB_RC:-0}"\n' % self.bun_log)
+            f.write('#!/bin/sh\nprintf "%%s|%%s\\n" "$PWD" "$*" >> "%s"\n'
+                    '[ "$3" != --outDir ] || { mkdir -p "$4"; echo new > "$4/index.html"; }\n'
+                    'exit "${BUN_STUB_RC:-0}"\n' % self.bun_log)
         os.chmod(bun, os.stat(bun).st_mode | stat.S_IEXEC)
         self.env["PATH"] = self.bin + os.pathsep + self.env["PATH"]
+        self.kit = os.path.join(self.tmp, "kit")
+        for d in ("bin", "lib"):
+            shutil.copytree(os.path.join(ROOT, d), os.path.join(self.kit, d), symlinks=True,
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        os.makedirs(os.path.join(self.kit, "ui"))
 
     def run_ui(self, *args, **extra):
         env = dict(self.env, **extra)
-        return subprocess.run([sys.executable, os.path.join(LIB, "fleet_ui.py")] + list(args), env=env,
+        return subprocess.run([sys.executable, os.path.join(self.kit, "lib", "fleet_ui.py")] + list(args), env=env,
                               capture_output=True, text=True, timeout=60)
 
     def bun_calls(self):
@@ -47,12 +54,12 @@ class TestBuildClient(UiCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("OK fleet ui build --client", p.stdout)
         calls = self.bun_calls()
-        self.assertEqual([c[1] for c in calls], ["install --frozen-lockfile", "run build"])
+        self.assertEqual([c[1].split(" --outDir ")[0] for c in calls], ["install --frozen-lockfile", "run build"])
         for cwd, _ in calls:
-            self.assertEqual(os.path.realpath(cwd), os.path.realpath(os.path.join(ROOT, "ui")))
+            self.assertEqual(os.path.realpath(cwd), os.path.realpath(os.path.join(self.kit, "ui")))
 
     def test_client_build_through_bin_fleet(self):
-        p = subprocess.run([FLEET, "ui", "build", "--client"], env=self.env, capture_output=True, text=True,
+        p = subprocess.run([os.path.join(self.kit, "bin", "fleet"), "ui", "build", "--client"], env=self.env, capture_output=True, text=True,
                            timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertNotIn("tauri", " ".join(c[1] for c in self.bun_calls()))

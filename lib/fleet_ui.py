@@ -3,8 +3,10 @@
 
   fleet ui serve [--port P] [--bind 127.0.0.1|::1] [--open] [--tab decide|learn|watch|route] [--url-file PATH]
   fleet ui url [--json] [--tab T]     the hub URL (token included) when the hub answers, else exit 3; --json
-                                      adds "client": whether ui/dist holds the built page
-  fleet ui [open] [--browser]         the fleet UI (#124): start the hub when it is not answering, then open the built
+                                      adds "client": whether ui/dist holds the built page,
+                                      and "clientOld": whether that page was built from another kit's source (#1009)
+  fleet ui [open] [--browser]         the fleet UI (#124): start the hub when it is not answering, rebuild a page from
+                                      an older kit (a failed rebuild keeps the old page), then open the built
                                       app (fleet ui build), else <hub>/app/ in the browser
   fleet ui build                      bun install + bun run build in ui/, then the Tauri app (target dir outside the repo)
   fleet ui build --client             the web page only (bun install + bun run build): what the hub serves at /app/,
@@ -36,6 +38,7 @@ Port: --port, else $FLEET_STATE/app.json {"ports": {"ui": N}}, else 7343 (the st
 Python 3.9+ stdlib only.
 """
 import argparse
+import hashlib
 import hmac
 import html
 import http.server
@@ -43,6 +46,7 @@ import json
 import os
 import secrets
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -539,6 +543,15 @@ def native_app_env():
 def open_ui(browser=False):
     """`fleet ui` / `fleet ui open`: the app when built (unless --browser), else <hub>/app/ in the browser."""
     human_only("open the fleet UI")
+    if client_old():
+        print("The Fleet UI page is from an older kit; building the new one...", flush=True)
+        try:
+            why = "see above" if build_ui(client_only=True) else ""
+        except (ValueError, OSError) as e:
+            why = str(e)
+        if why:
+            sys.stderr.write("Could not build the new Fleet UI page (%s). Opening the old one. To try again: "
+                             "fleet ui build --client\n" % why)
     url = ensure_hub()
     app = None if browser else app_path()
     opener = os.environ.get("FLEET_OPEN_CMD") or ("open -g" if sys.platform == "darwin" else "xdg-open")
@@ -565,24 +578,109 @@ def client_built():
     return os.path.isfile(os.path.join(UI_DIST, "index.html"))
 
 
+STAMP = "built-from.txt"  # ui/page-stamp.ts writes it into ui/dist; the two lists and hashes must stay the same
+PAGE_INPUTS = ("bun.lock", "index.html", "package.json", "page-stamp.ts", "public", "src", "tsconfig.json",
+               "vite.config.ts")
+
+
+def page_inputs(ui=None):
+    """The id of the source a page built now would come from, or None when it can't be read (pageInputs in
+    ui/page-stamp.ts)."""
+    ui = ui or UI_DIR
+
+    def files(rel):
+        if not os.path.isdir(os.path.join(ui, rel)):
+            return [rel]
+        return [f for n in os.listdir(os.path.join(ui, rel)) if not n.startswith(".") for f in files(rel + "/" + n)]
+
+    lines = []
+    try:
+        for rel in (f for top in PAGE_INPUTS for f in files(top)):
+            with open(os.path.join(ui, rel), "rb") as f:
+                lines.append(("%s %s\n" % (rel, hashlib.sha256(f.read()).hexdigest())).encode())
+    except OSError:
+        return None
+    return hashlib.sha256(b"".join(sorted(lines))).hexdigest()
+
+
+def client_old():
+    """The page in ui/dist was built from other source than this kit's: no stamp, or a different one (#1009). A page
+    named by $FLEET_UI_DIST is someone's own, never old."""
+    if os.environ.get("FLEET_UI_DIST") or not client_built():
+        return False
+    want = page_inputs()
+    try:
+        with open(os.path.join(UI_DIST, STAMP), encoding="utf-8") as f:
+            return want is not None and f.read().strip() != want
+    except (OSError, ValueError):
+        return want is not None
+
+
+def update_notes(say=print):
+    """`fleet update` runs this from the new tree (fleet info-pane --after-update), so an older updater says it too
+    (#1009): the command for an old or missing page, and the restart of a hub that still runs the kit from before."""
+    import glob
+    if not os.environ.get("FLEET_UI_DIST"):
+        if client_old():
+            say("Fleet UI: the page is from an older kit. To get the new one, run: fleet ui build --client")
+        elif not client_built() and glob.glob(glob.escape(KIT) + ".prev-*/ui/dist/index.html"):
+            say("Fleet UI: this update left the page unbuilt. To build it, run: fleet ui build --client")
+    try:
+        started = os.path.getmtime(_state(URL_FILE))
+        installed = os.stat(os.path.join(KIT, "VERSION")).st_ctime  # a tarball's mtime is its commit's
+    except OSError:
+        return
+    url = read_url()
+    if started < installed and alive(url):
+        say("Fleet UI: the hub still runs the kit from before. Stop it (Ctrl-C where it runs, or: kill "
+            "$(lsof -tiTCP:%d -sTCP:LISTEN)), then run: fleet ui" % urllib.parse.urlsplit(url).port)
+
+
+def _swap_page(new, dist):
+    """Put the finished build NEW in place of DIST with two renames; the old page comes back if the second fails."""
+    if not os.path.isfile(os.path.join(new, "index.html")):
+        raise ValueError("the build wrote no index.html")
+    old = new + ".old"
+    had = os.path.lexists(dist)
+    if had:
+        os.rename(dist, old)
+    try:
+        os.rename(new, dist)
+    except OSError:
+        if had:
+            os.rename(old, dist)
+        raise
+    shutil.rmtree(old, ignore_errors=True)
+
+
 def build_ui(client_only=False):
-    """bun install + bun run build in ui/, then the Tauri app unless client_only. Unsigned, local."""
+    """bun install + bun run build in ui/, then the Tauri app unless client_only. Unsigned, local. The page is built
+    beside the one in use and swapped in when it is whole, so a failed build leaves the old page working (#1009)."""
     human_only("build the fleet UI")
-    import shutil
     bun = shutil.which("bun")
     if not bun:
         raise ValueError("bun is not on PATH (https://bun.sh)")
     env = dict(os.environ)
     env.setdefault("CARGO_TARGET_DIR", os.path.join(os.path.expanduser("~"), ".cache", "fleet-ui", "target"))
-    steps = [[bun, "install", "--frozen-lockfile"], [bun, "run", "build"]]
+    dist = os.path.join(UI_DIR, "dist")
+    new = os.path.join(UI_DIR, "node_modules", ".fleet-page-%d" % os.getpid())  # ignored by git, the same disk as dist
+    build = [bun, "run", "build", "--outDir", new]
+    steps = [[bun, "install", "--frozen-lockfile"], build]
     if not client_only:
         steps.append([bun, "run", "tauri", "build"])
     what = "fleet ui build --client" if client_only else "fleet ui build"
     for argv in steps:
         rc = subprocess.call(argv, cwd=UI_DIR, env=env)
         if rc:
+            shutil.rmtree(new, ignore_errors=True)
             sys.stderr.write("FAIL %s: %s exited %d\n" % (what, " ".join(argv[1:]), rc))
             return rc
+        if argv is build:
+            try:
+                _swap_page(new, dist)
+            except (OSError, ValueError) as e:
+                shutil.rmtree(new, ignore_errors=True)
+                raise ValueError("can't put the new page in %s (%s); the old one is unchanged" % (dist, e))
     if client_only:
         print("OK %s: %s" % (what, os.path.join(UI_DIST, "index.html")))
     else:
@@ -642,7 +740,8 @@ def main(argv=None):
             sys.stderr.write("fleet ui: the hub is not running (fleet ui serve)\n")
             return 3
         if a.json:
-            print(json.dumps({"url": url, "tabs": {t: tab_url(url, t) for t in TABS}, "client": client_built()}))
+            print(json.dumps({"url": url, "tabs": {t: tab_url(url, t) for t in TABS}, "client": client_built(),
+                              "clientOld": client_old()}))
         else:
             print(tab_url(url, a.tab) if a.tab else url)
         return 0

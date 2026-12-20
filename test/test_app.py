@@ -377,10 +377,14 @@ class TestBuildAndOpen(unittest.TestCase):
             calls.append((argv[1:], cwd, env.get("CARGO_TARGET_DIR")))
             return 0
         with mock.patch("shutil.which", return_value="/bin/bun"), \
+                mock.patch.object(fa.fleet_ui, "_swap_page") as swap, \
                 mock.patch.object(fa.fleet_ui.subprocess, "call", side_effect=fake_call):
             self.assertEqual(fa.main(["build"]), 0)
+        new, dist = swap.call_args.args  # built beside the page in use, then swapped in (#1009)
+        self.assertEqual(dist, os.path.join(ROOT, "ui", "dist"))
         self.assertEqual([c[0] for c in calls],
-                         [["install", "--frozen-lockfile"], ["run", "build"], ["run", "tauri", "build"]])
+                         [["install", "--frozen-lockfile"], ["run", "build", "--outDir", new],
+                          ["run", "tauri", "build"]])
         self.assertEqual({c[1] for c in calls}, {os.path.join(ROOT, "ui")})
         self.assertEqual({c[2] for c in calls}, {self.tmp})  # the target dir stays outside the repo
 
@@ -407,6 +411,10 @@ class TestBuildAndOpen(unittest.TestCase):
 
 
 class TestOpenCallerGuard(Base):
+    def setUp(self):
+        Base.setUp(self)
+        self.env["FLEET_UI_DIST"] = os.path.join(self.state, "dist")  # never this checkout's own page (#1009)
+
     def test_open_checks_caller_before_starting_a_hub_or_app(self):
         ui = fa.fleet_ui
         routes = ((ui, []), (ui, ["open", "--browser"]), (fa, ["open"]))

@@ -92,7 +92,7 @@ The arguments ride as `"$@"`, never as shell text.
 | No Linux | `wsl.exe` fails or lists no distro: the window says to run the PowerShell starter (`irm .../install/windows/bootstrap.ps1 \| iex`), or `wsl --install -d Ubuntu` and `bootstrap.sh` by hand. No 60 s wait |
 | No kit | The distro answers but has no `fleet`: the window names the distro, the starter and the `bootstrap.sh` line, and `FLEET_WSL_DISTRO` |
 | Hub | `fleet ui url --json`; when the hub is not answering, `fleet ui serve` through `wsl.exe`, up to 60 s (10 s on macOS and Linux) |
-| Page | When `fleet ui url --json` says `"client": false`, the app runs `fleet ui build --client` once (bun install + vite build, no Tauri build in Linux), then opens the hub. `bootstrap.sh` runs the same build on Linux |
+| Page | When `fleet ui url --json` says `"client": false`, the app runs `fleet ui build --client` once (bun install + vite build, no Tauri build in Linux), then opens the hub. `"clientOld": true` (a page from an older kit) runs the same build, and the old page opens if it fails. `bootstrap.sh` runs the same build on Linux |
 | Menus | The Desks menu and the 20 s notify poll start only after the hub answers, so a missing or cold WSL never holds up the window |
 | Shortcuts | Ctrl+0, Ctrl+1..9 and Ctrl+Shift+<desk key>. While the page has focus WebView2 gets the keys and the menu never sees them, so the app asks WebView2 for them (`AcceleratorKeyPressed`, #983). Ctrl+Alt is not used: it is AltGr. Built and type-checked for Windows, not yet pressed on a real one |
 | Closing | The app never kills the `wsl.exe` child that started the hub, so the hub stays up after the window closes (seen on WSL 1) |

@@ -632,5 +632,6 @@ test_park_unmet_goal.py	15.7
 test_repeat_loop.py	17.9
 test_start.sh	1.2
 test_ui_decide_chat.py	1.7
+test_ui_page_old.py	24.0
 test_ui_panels.py	7.9
 test_info_pane_bad_read.py	70.0
