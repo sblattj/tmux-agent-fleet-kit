@@ -1636,7 +1636,8 @@ cmd_launch() {
     rm -f "$derr"
     [ "$(jq -r '.decisionIds | length' <<< "$decisionsjson" 2>/dev/null)" != 0 ] || decisionsjson=
   fi
-  # Keep recorded effort even when unset. Keep the model unless cost mode owns the Claude default.
+  # Keep recorded effort even when unset. Keep the model unless cost mode owns the Claude default or roles.toml names
+  # this desk (issue #1008); a saved --model stays.
   local mrow= msrc= mrc=0 modelsrc=kit effortsrc=kit saved=0 erow= saved_model= saved_model_source= saved_effort_source= cost_model=
   if [ -n "$previous" ]; then
     saved_model=$(jq -r '.model // empty' <<< "$previous")
@@ -1681,6 +1682,11 @@ cmd_launch() {
   fi
   if [ "$modelflag" = 0 ] && [ "$saved" = 1 ] && [ -n "$saved_model_source" ] && [ -z "$cost_model" ]; then
     mrow="$saved_model"$'\t'"$saved_model_source"
+    if [ "$role" != worker ] && [ "$saved_model_source" != flag ]; then
+      local desk_line=
+      desk_line=$(python3 "$ROOT/lib/fleet_roles.py" get model "$role" --cli "$cli" --skip-file-model --source) || desk_line=
+      case $desk_line in *$'\t'file) mrow=$desk_line ;; esac
+    fi
   elif [ "$modelflag" = 0 ]; then
     mrow=$(python3 "$ROOT/lib/fleet_roles.py" get model "$role" --cli "$cli" ${mgoal:+--goal "$mgoal"} ${cost_model:+"$cost_model"} --source) || mrc=$?
   elif [ "$relaunch" = 1 ] && [ "$saved" = 0 ]; then # identify a relayed legacy model

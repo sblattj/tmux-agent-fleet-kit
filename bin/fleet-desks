@@ -102,7 +102,9 @@
 # roles.toml (issue #143, `fleet roles`; the file is $FLEET_ROLES_FILE, else $FLEET_CONFIG_DIR/roles.toml):
 #   cli     [cli] desks selects the CLI for new desks (claude by default); --cli overrides it.
 #   model, effort  New desks use [model] and [effort] for the chosen CLI. Claude also uses its per-role model.
-#                  --model and --effort override the defaults. A resumed desk keeps recorded settings; Claude kit models follow cost mode.
+#                  --model and --effort override the defaults. A resumed desk keeps its CLI, effort and
+#                  a model given with --model. Else it takes the [model] (or [model.CLI]) line that names it (#1008);
+#                  with no such line it keeps its model, and Claude kit models follow cost mode.
 #   desks   `desks = [...]` restricts the desks this run may start, the same set as --only ('<D> not in roles.toml
 #           desks: left down'); --only beats it. Missing desks leave their pair's window with the desks that are there
 #           (deskA with AUTH ROUTE DECIDE keeps its layout; deskB with WATCH alone gets its status pane, no tidy); the
