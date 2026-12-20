@@ -2365,6 +2365,9 @@ def _type_long(pane, note, size, still):
     except fcb.MaybeSent as e:
         log("type_wake %s: %s" % (pane, e))
         return False, str(e)
+    except fcb.Undrawn as e:  # "in flight" as for a short text: fleet_stopped counts it, so it is not pasted twice
+        log("type_wake %s: in flight: %s" % (pane, e))
+        return None, "in flight: %s" % e
     except fcb.NotSent as e:  # no Enter, so nothing went out: None, the callers try again and don't count it as a wake
         log("type_wake %s: %s" % (pane, e))
         return None, str(e)

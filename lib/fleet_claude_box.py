@@ -44,6 +44,10 @@ class Skipped(NotSent):
     """The caller's still() said the text is no longer wanted, so Enter was not pressed."""
 
 
+class Undrawn(NotSent):
+    """A piece went out and the box did not show it, or would not give it back: it may still be on its way."""
+
+
 class MaybeSent(NotSent):
     """Enter was pressed and the box did not show that the CLI took it: it may still have gone, just late."""
 
@@ -434,7 +438,7 @@ def send(tmux, mesh, pane, name, text, submit, size, send_piece, vim=False, stil
             raise NotSent("Something else was typed into %s's input box at the same moment, so Enter was not pressed.%s"
                           % (name, _left(taken)))
         if why == "slow" or why.startswith("tmux") or not taken:
-            raise NotSent("%s's input box did not take the whole text, so Enter was not pressed.%s"
+            raise Undrawn("%s's input box did not take the whole text, so Enter was not pressed.%s"
                           % (name, _left(taken)))
     else:
         raise NotSent("%s's input box lost part of the text %d times, so Enter was not pressed." % (name, TRIES))
