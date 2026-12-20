@@ -9,8 +9,20 @@ supported platform until the [real PC check](#real-pc-check) below passes on a W
 Open PowerShell from the Start menu (a normal window, not "as administrator"), paste this and press Enter:
 
 ```powershell
+irm https://sblattj.github.io/win | iex
+```
+
+That address holds a few lines of PowerShell that download `install/windows/bootstrap.ps1` from this repo's `main` and
+run it, so it is always the current one. If it does not answer, the long form does the same:
+
+```powershell
 irm https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/install/windows/bootstrap.ps1 | iex
 ```
+
+Keep the `https://`. Without it Windows PowerShell asks over plain http first, where someone on the same network could
+answer with a script of their own.
+
+With options: `& ([scriptblock]::Create((irm https://sblattj.github.io/win))) -DryRun`.
 
 What the person sees:
 
@@ -114,7 +126,7 @@ Before it: this branch, the Ubuntu bootstrap (#916) and the Windows starter (#91
 
 ### A. Must pass
 
-1. In a normal PowerShell, `irm https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/install/windows/bootstrap.ps1 | iex`
+1. In a normal PowerShell, `irm https://sblattj.github.io/win | iex`
    finishes with "done", across the restart it asks for. `wsl -l -v` shows `Ubuntu` at VERSION 2.
 2. In Ubuntu, from PowerShell: `wsl -d Ubuntu --exec bash -lc 'command -v fleet bun node uv; node --version'` prints
    four paths and node 22 or newer. `wsl -d Ubuntu --exec bash -lc 'ls $(dirname $(readlink -f $(command -v fleet)))/../ui/dist/index.html'`
