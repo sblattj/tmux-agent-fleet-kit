@@ -134,7 +134,8 @@ class Base(unittest.TestCase):
             os.waitpid(pid, 0)
         self.addCleanup(gone)
         self.assertTrue(_wait(lambda: self.tm("list-clients", "-F", "#{client_name}").strip()), "no client attached")
-        self.assertTrue(_wait(lambda: self.layout().split(",")[1] == "%dx%d" % (cols, high)), self.layout())
+        self.assertTrue(_wait(lambda: self.tm("display-message", "-p", "-t", self.pane, "#{window_width}x#{window_height}")
+                              .strip() == "%dx%d" % (cols, high)), self.layout())
 
     def tm(self, *args):
         return subprocess.run(["tmux", "-u", "-L", self.sock] + list(args), stdout=subprocess.PIPE,
