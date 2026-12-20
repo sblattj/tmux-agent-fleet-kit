@@ -3160,6 +3160,19 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
 - A read that fails exits non-zero with the reason, never an empty list.
 - Readers: the info pane's `deskdown` line (`fleet_info_views.desks_down`, cached 120 s) and the `fleet ui tmux` lanes pane.
 
+### fleet export, fleet import (lib/fleet_export.py, lib/fleet_import.py, issue #1012)
+
+- `fleet export [--to FILE] [--all-parked]`: without `--to` a preview that writes nothing. `--to` makes FILE, mode 600; a path that exists, a link included, is refused. Exit 1 and no file when the roster, the call list or a settings file can't be read.
+- The file, format 1: `{format, kind: "fleet-export", kitVersion, createdAt, highestCall, contents, settings, lanes, calls, reminders}`. `contents` has a sha256 for the header and one for each item. Damage is found, a forger is not.
+- A field travels only when the lists in `lib/fleet_export.py` (`ROW`, `GOAL`, `CALL`, `WORK`) name it and its value fits; any other field is left out and named. **A new roster, goal, call or saved-work field has to be added there to travel.** `key_in` holds an item back; the place is printed, never the text.
+- The home folder is written as `@{home}`, and a literal `@{` in a text as `@{esc}`. Import stops at any other mark.
+- `fleet import FILE [--apply]`: without `--apply` a preview that writes nothing. `--apply` is for the human or ROUTE. Import runs every field through the same lists and each goal through `fleet-goal check`. A field it doesn't know is skipped and named; a newer `format` is refused.
+- Refused with nothing changed: a roster row that is no desk, any call or used call number, saved work, a goal file of the same name, a schedule that runs, a linked state folder.
+- An imported lane is a roster row with `status` parked, `goalState` active, `startFromGoal` true and no session id, plus `handoff/peers/NAME.goal.json`. There is no `NAME.goal.txt`.
+- `--apply` also writes `schedule/hold`, and a `{"kind": "import", "aliases": ["Q<highest>"]}` row in `decisions-log.jsonl`, so the next call number is above every old one (no `id`, so no view takes it for an answered call). Saved work and tabled calls get new tokens.
+- Folders of Claude lanes with no `hasTrustDialogAccepted` (on the folder or one above it) in the config file Claude reads are printed with `install/claude.sh --trust DIR --trust-only`. Import only reads that file.
+- Order: `import-journal.json`, the hold, files, calls, roster rows last, journal removed. A failure takes everything back; after a crash the next `--apply` does, or only removes the journal when the roster rows are there.
+
 ### Lifecycle (bin/fleet-lifecycle; bin/fleet dispatches `tick|park|reopen|cleanup` to it)
 - Roster additions: `status` (`live|parked|done|archived`, default live), `parkedAt`, `goalState`
   (`active|stopped|achieved|none`, read from the lane's CLI at park time; `mode` stays the launch mode and is kept
