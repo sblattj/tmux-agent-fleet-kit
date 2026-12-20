@@ -19,6 +19,15 @@ const SHORT = 25;
 /** "ask-1219-own-thing " at the front of a question is a name for machines. */
 const MACHINE_ID = /^(?=[\w-]*\d)\w+(?:-\w+){3,}:?\s+/;
 
+/** The name at the front of a question that only machines use, and the question without it: "ask-1219-own-thing Ship it?"
+ * or "bread#12 (box-7f3a): Ship it?", where the ticket stays. */
+export function splitId(question: string): { id: string | null; text: string } {
+  const front = MACHINE_ID.exec(question);
+  if (front) return { id: front[0].trim().replace(/:$/, ""), text: question.slice(front[0].length) };
+  const inside = /^(\S+#\d+) \(([\w.-]*\d[\w.-]*)\):\s+(?=\S)/.exec(question);
+  return inside ? { id: inside[2]!, text: `${inside[1]}: ${question.slice(inside[0].length)}` } : { id: null, text: question };
+}
+
 /** The sentence of a question that asks something; without one, the first sentence. Always text of the question. */
 export function summaryOf(question: string | null | undefined): string {
   const q = oneLine(question).replace(/\*\*|`/g, "").replace(MACHINE_ID, "");

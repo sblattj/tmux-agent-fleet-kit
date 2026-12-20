@@ -7,7 +7,7 @@ import { oneLine, recWord, sendText, shortDate, span, tokens } from "./format";
 import { OLD_S } from "./RightPanel";
 import { Drafts } from "./Drafts";
 import { Tokens } from "./Tokens";
-import { Wire } from "./Wire";
+import { Wire, repeated } from "./Wire";
 
 afterEach(cleanup);
 
@@ -126,7 +126,7 @@ describe("Drafts", () => {
       />,
     );
     expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual([
-      "Garden shed → Robin: paint order 1", "Garden shed → Robin: paint order 3", "Bike club → Robin: paint order 2",
+      "1Garden shed → Robin: paint order 1", "3Garden shed → Robin: paint order 3", "2Bike club → Robin: paint order 2",
     ]);
     const hold = screen.getByTitle("hold: the route moved");
     expect(hold.firstChild!.textContent).toBe("hold");
@@ -140,9 +140,34 @@ describe("Drafts", () => {
       cleanup();
       return text;
     };
-    expect(row({ rec: null, topic: null, chat: null })).toBe("paint order 1");
-    expect(row({ rec: null, line: "" })).toBe("Garden shed → Robin");
-    expect(row({ rec: null, line: "", topic: "", chat: null })).toBe("demo-1");
+    expect(row({ rec: null, topic: null, chat: null })).toBe("1paint order 1");
+    expect(row({ rec: null, line: "" })).toBe("1Garden shed → Robin");
+    expect(row({ rec: null, line: "", topic: "", chat: null })).toBe("1demo-1");
+    expect(row({ rec: null, number: null, line: "" })).toBe("Garden shed → Robin"); // no number, so no send N
+  });
+  test("the number in front of a title is the hub's own for that draft, whatever its place, also after the list changes", () => {
+    const el = (rows: DraftRow[]) => <Drafts {...ok(outbox(rows))} onOpen={noOpen} />;
+    const shown = () => Object.fromEntries([...document.querySelectorAll<HTMLElement>(".right-draft")].map((r) => [r.dataset.item, r.querySelector(".right-num")?.textContent ?? null]));
+    const [a, b, c, d] = [draft(1, { number: "7" }), draft(2, { number: "3b", topic: "Bike club" }), draft(3, { number: null }), draft(4, { number: "12", topic: "Pond" })] as const;
+    const r = render(el([a, b, c, d]));
+    expect(shown()).toEqual({ "draft:demo-1": "7", "draft:demo-2": "3b", "draft:demo-3": null, "draft:demo-4": "12" });
+    r.rerender(el([d, c, { ...b, number: "3b2" }])); // one gone, the others moved, one with a new card
+    expect(shown()).toEqual({ "draft:demo-4": "12", "draft:demo-3": null, "draft:demo-2": "3b2" });
+    expect(sendText("3b2")).toBe("send 3b2");
+    r.rerender(el([{ ...b, number: "not one" }])); // nothing the human could type
+    expect(shown()).toEqual({ "draft:demo-2": null });
+  });
+  test("a draft without a number says why on hover; one with a number does not", () => {
+    const why = (o: Partial<DraftRow>) => {
+      render(<Drafts {...ok(outbox([draft(1, o)]))} onOpen={noOpen} />);
+      const title = screen.getByRole("button").getAttribute("title");
+      cleanup();
+      return title;
+    };
+    expect(why({ number: "5b" })).toBeNull();
+    expect(why({ number: null, rec: "hold: waits on DECIDE's card number" })).toBe(`No number to type after "send" yet: waits on DECIDE's card number`);
+    for (const rec of [null, "ready: the human's send N"])
+      expect(why({ number: null, rec })).toBe('No number to type after "send" yet: DECIDE has not shown a card for this text');
   });
   test("a click opens the draft, with or without a live card", () => {
     const got: string[] = [];
@@ -187,6 +212,20 @@ describe("Drafts", () => {
 });
 
 describe("Wire", () => {
+  test("a word that two or more rows start with is left out of the rows and kept for hover; a word of one row stays", () => {
+    const lines = ["PEER-NOTE: seeds are in", "PEER-NOTE: the pump is fixed", "POND-PLAN: a first try", "PLAIN words"];
+    expect([...repeated(lines)]).toHaveLength(1);
+    render(<Wire {...ok(relay(lines.map((line, i) => msg(i, { line }))))} />);
+    const rows = screen.getAllByRole("listitem");
+    expect(rows.map((r) => /PEER-NOTE/.test(r.textContent!))).toEqual([false, false, false, false]);
+    expect(rows[0]!.textContent).toContain("seeds are in");
+    expect(rows[2]!.textContent).toContain("POND-PLAN: a first try");
+    expect(rows[0]!.querySelector('[title*="PEER-NOTE: seeds are in"]') ?? rows[0]!.closest('[title*="PEER-NOTE: seeds are in"]')).toBeTruthy();
+  });
+  test("refused is grey, like the other states that need nothing from you", () => {
+    render(<Wire {...ok(relay([msg(1, { status: "refused" })]))} />);
+    expect(screen.getByText("refused").className).toBe("right-dim");
+  });
   test("arrow, peer, line and state; missing fields read as unknown", () => {
     render(<Wire {...ok(relay([msg(1), msg(2, { dir: "out", status: "pending" }), msg(3, { id: null, peer: "", at: "", from_lane: null, line: "", status: "odd" })]))} />);
     expect(screen.getAllByRole("listitem").map((r) => r.textContent)).toEqual([

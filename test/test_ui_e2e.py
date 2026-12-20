@@ -479,8 +479,8 @@ class TestBrowser(Base):
 
     def leave_home(self):
         """From the first screen (#989), which has no tab bar, to CMD, the way a person goes: the Desks button."""
-        self.browser.cdp.wait("!!document.querySelector('.home .home-quiet')")
-        self.browser.click(".home .home-quiet")
+        self.browser.cdp.wait("!!document.querySelector('.home .home-desks')")
+        self.browser.click(".home .home-desks")
         self.browser.cdp.wait("document.querySelectorAll('[role=tab]').length >= 6")
 
     def open_desks(self, h):
@@ -722,6 +722,83 @@ class TestBrowser(Base):
             self.wait_for(lambda: any("901a" in ln for ln in self.panes()["%3"]["lines"]), "901a typed into DECIDE's pane")
             self.assertEqual(len(b.posts("/calls/Q901/answer")), 1)
             self.assertEqual(b.cdp.eval("document.querySelector('.home textarea').value"), text)
+            self.assertEqual(b.errors(), [])
+
+    def test_three_columns_down_to_1000_px_with_long_names_cut_where_it_does_not_hurt(self):
+        """#1005: the side columns get narrower before they stack; a lane name is cut in the middle, a draft's words go
+        before its recipient does, the card's command is there on hover only, and the top chat line fades."""
+        b = self.browser
+        long = "demo-seed-catalogue-cleanup-for-the-spring-q1291"
+        path = os.path.join(self.state, "roster.json")
+        with open(path, encoding="utf-8") as f:
+            roster = json.load(f)
+        roster[long] = dict(roster.pop("demo-gone"), name=long)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        self.edit_call("Q901", at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 1500)))
+        os.makedirs(os.path.join(self.projects, "-demo"), exist_ok=True)
+        sid = "00000003-0000-4000-8000-000000000003"
+        with open(os.path.join(self.projects, "-demo", sid + ".jsonl"), "w", encoding="utf-8") as f:
+            for i in range(40):
+                f.write(json.dumps({"type": "user", "uuid": "u%d" % i, "timestamp": "2026-11-30T18:%02d:00Z" % i,
+                                    "sessionId": sid, "isSidechain": False,
+                                    "message": {"role": "user", "content": "made-up line %d" % i}}) + "\n")
+        body = os.path.join(self.tmp, "draft.md")
+        with open(body, "w") as f:
+            f.write("made-up words for the garden plan " * 8 + "\n")
+        subprocess.run([os.path.join(os.path.dirname(LIB), "bin", "fleet"), "outbox", "add", "draft-long", "--app", "teams",
+                        "--thread", "t-demo", "--chat", "Robin and the allotment group", "--topic",
+                        "Who waters the tomatoes and the beans while the greenhouse is closed", "--text-file", body,
+                        "--from", "demo-api"], env=self.env, check=True, stdout=subprocess.DEVNULL, timeout=60)
+        measure = """(() => {
+            const at = (s) => document.querySelector(s).getBoundingClientRect();
+            const [l, c, r] = ['.home-left', '.home-centre', '.home-right'].map(at);
+            const draft = document.querySelector('[data-item="draft:draft-long"] .two-lines'), text = draft.textContent;
+            const walk = document.createTreeWalker(draft, NodeFilter.SHOW_TEXT);
+            let who = null;
+            for (let n; (n = walk.nextNode());) if (n.data.includes('Robin and the allotment group')) who = n;
+            const range = document.createRange();
+            if (who) range.selectNodeContents(who);
+            const name = document.querySelector('[data-lane="%s"] .sess-name'), [head, tail] = [...name.children].map(
+                (e) => e.getBoundingClientRect());
+            return {three: l.right <= c.left + 1 && c.right <= r.left + 1, middle: c.width, wide: innerWidth,
+                    overflow: document.documentElement.scrollWidth - innerWidth,
+                    sides: ['.home-left', '.home-right'].map((s) => { const e = document.querySelector(s); return e.scrollWidth - e.clientWidth; }),
+                    who: !!who && range.getBoundingClientRect().bottom <= draft.getBoundingClientRect().bottom + 1, text,
+                    cut: name.children[0].scrollWidth > name.children[0].clientWidth, end: name.children[1].textContent,
+                    gap: tail.left - head.right, tailIn: tail.right <= name.parentElement.getBoundingClientRect().right + 1,
+                    faded: getComputedStyle(document.querySelector('[data-testid=decide-scroll]')).maskImage !== 'none'};
+        })()""" % long
+        shown = "getComputedStyle(document.querySelector('[aria-label=\"Call Q901\"] .dc-cmd')).opacity"
+        with self.hub() as h:
+            b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+            for sel in ('[data-item="draft:draft-long"]', '[data-lane="%s"]' % long, '[aria-label="Call Q901"]'):
+                b.cdp.wait("!!document.querySelector(%s)" % json.dumps(sel))
+            for width, height, three in ((1600, 900, True), (1400, 900, True), (1176, 800, True), (1000, 800, True),
+                                         (999, 800, False), (900, 800, False), (1176, 560, True)):
+                b.cdp.call("Emulation.setDeviceMetricsOverride",
+                           {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+                b.cdp.wait("innerWidth === %d" % width)
+                time.sleep(0.4)  # the rows measure themselves again
+                b.shot(os.path.join(self.shots, "fleet-ui-home-%dx%d.png" % (width, height)))
+                m = b.cdp.eval(measure)
+                where = "%dx%d: %s" % (width, height, m)
+                self.assertEqual(m["three"], three, where)
+                self.assertGreaterEqual(m["middle"], 0.5 * width, where)
+                self.assertEqual((m["overflow"], m["sides"]), (0, [0, 0]), where)
+                self.assertTrue(m["who"], where)
+                self.assertTrue(m["tailIn"] and m["faded"], where)
+                self.assertEqual(m["end"], "-q1291", where)
+                if width <= 1176:
+                    self.assertTrue(m["cut"], where)
+                self.assertLess(m["gap"], 2, where)
+            b.mouse(".home textarea")
+            b.cdp.wait(shown + " === '0'")
+            at = b.cdp.eval("(() => { const e = document.querySelector('[aria-label=\"Call Q901\"] .dc-head'); "
+                            "e.scrollIntoView({block: 'center'}); const r = e.getBoundingClientRect(); "
+                            "return [r.x + 20, r.y + r.height / 2]; })()")
+            b.cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": at[0], "y": at[1]})
+            b.cdp.wait(shown + " === '1'")
             self.assertEqual(b.errors(), [])
 
     def test_decisions_desks_and_lanes_are_on_screen_together(self):

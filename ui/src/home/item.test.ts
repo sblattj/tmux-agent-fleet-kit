@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { DraftRow } from "../api/types";
 import { addressTo, fillDraft } from "./centre/fill";
-import { addressed, callSummary, draftSummary, summaryOf } from "./item";
+import { addressed, callSummary, draftSummary, splitId, summaryOf } from "./item";
 
 test("a call's summary is the sentence that asks, word for word", () => {
   const q = "The docs build is green. The old theme is gone. Should the docs page ship before the review? It can be undone.";
@@ -17,6 +17,12 @@ test("no question: the first sentence; nothing: empty", () => {
 test("a machine's name in front is left out; a version or a file name does not end a sentence", () => {
   expect(summaryOf("ask-1219-demo-thing Should v1.0.39 change api.md too?")).toBe("Should v1.0.39 change api.md too?");
   expect(summaryOf("Re-run the demo checks now?")).toBe("Re-run the demo checks now?");
+});
+test("only a machine's name is taken out of a question, and it is not lost", () => {
+  const same = (q: string) => expect(splitId(q)).toEqual({ id: null, text: q });
+  expect(splitId("ask-1219-demo-thing Ship it?")).toEqual({ id: "ask-1219-demo-thing", text: "Ship it?" });
+  expect(splitId("bread#12 (box-7f3a): Ship it?")).toEqual({ id: "box-7f3a", text: "bread#12: Ship it?" });
+  for (const q of ["Ship it (today)?", "bread#12 (the timer): Ship it?", "bread#12: Ship it?", "Re-run the 12 checks?", ""]) same(q);
 });
 test("a draft's summary: topic and first line, what there is of them", () => {
   const d = (o: Partial<DraftRow>) => ({ id: "demo-1", number: null, topic: "Shed", line: "paint it", rec: null, state: "", ...o }) as DraftRow;

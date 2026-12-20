@@ -1,39 +1,41 @@
-/* The main screen's columns and what every panel shares (#989). Each part keeps its own css next to its files. */
-.home { flex: 1; min-height: 0; display: flex; flex-wrap: wrap; overflow: auto; background: var(--bg); color: var(--fg-body);
+/* The main screen's columns and what every panel shares (#989). Each part keeps its own css next to its files.
+   Three columns from 1000 px up: the side ones give up width first. Under that (max-width: 999px, here and in left.css)
+   they share one column. */
+.home { flex: 1; min-height: 0; display: grid; overflow: hidden;
+        grid-template-columns: clamp(250px, 24vw, 340px) minmax(0, 1fr) clamp(250px, 24vw, 340px); grid-template-rows: minmax(0, 1fr); background: var(--bg); color: var(--fg-body);
         font: var(--text-sm)/1.45 var(--font-ui); }
 .home-left, .home-right { box-sizing: border-box; display: flex; flex-direction: column; padding: 20px 18px; min-width: 0;
-                          max-height: 100%; overflow-y: auto; }
-.home-left { flex: 1 1 300px; max-width: 340px; gap: 22px; border-right: 1px solid var(--border-column); }
-.home-right { flex: 1 1 300px; max-width: 340px; gap: 26px; border-left: 1px solid var(--border-column); }
-.home-centre { flex: 999 1 560px; display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
+                          min-height: 0; overflow-y: auto; }
+.home-left { gap: 22px; border-right: 1px solid var(--border-column); }
+.home-right { gap: 26px; border-left: 1px solid var(--border-column); }
+.home-centre { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
 
 /* A narrow window: the chat keeps its full height, and both sides share one column beside it. */
-@media (max-width: 1180px) {
-  .home { display: grid; grid-template-columns: minmax(240px, 300px) minmax(0, 1fr); grid-template-rows: minmax(0, 2fr) minmax(0, 1fr);
-          overflow: hidden; }
-  .home-left, .home-right { grid-column: 1; max-width: none; border-left: 0; border-right: 1px solid var(--border-column); }
+@media (max-width: 999px) {
+  .home { grid-template-columns: minmax(240px, 300px) minmax(0, 1fr); grid-template-rows: minmax(0, 2fr) minmax(0, 1fr); }
+  .home-left, .home-right { grid-column: 1; border-left: 0; border-right: 1px solid var(--border-column); }
   .home-right { border-top: 1px solid var(--border-column); }
   .home-centre { grid-column: 2; grid-row: 1 / span 2; }
 }
 /* Less air before anything leaves the screen. */
-@media (max-width: 1180px), (max-height: 700px) {
+@media (max-width: 999px), (max-height: 700px) {
   .home-left { gap: 12px; padding-block: 10px; }
 }
 /* Narrow and short, down to the app's smallest window (640x480): decisions, desks and lanes come first, and of the rest
    the drafts, which wait on the human too. */
-@media (max-width: 1180px) and (max-height: 620px) {
+@media (max-width: 999px) and (max-height: 620px) {
   .home { grid-template-rows: minmax(0, 1fr) 100px; }
-  .home-left { gap: 6px; padding-block: 4px; }
-  .home button.home-quiet, .home-tools summary { min-height: 24px; }
+  .home-left { gap: 4px; padding-block: 4px; }
+  .home button.home-desks, .home-tools summary { min-height: 24px; }
   .home-right { gap: 12px; padding-block: 8px; }
   .home-right > [aria-label="Drafts"] { order: -1; }
 }
 
 .home-brand { display: flex; align-items: center; gap: 8px; color: var(--accent); }
 .home-brand h1 { margin: 0; flex: 1; font-size: var(--text-md); font-weight: 600; color: var(--fg); }
-.home button.home-quiet { min-height: 28px; padding: 0 8px; background: none; border: 0; border-radius: 6px; color: var(--fg-muted);
-                          cursor: pointer; }
-.home button.home-quiet:hover { background: var(--bg-raised); color: var(--fg); }
+.home button.home-desks { min-height: 26px; padding: 0 10px; background: none; border: 1px solid var(--border-button); border-radius: 6px;
+                          color: var(--fg-body); cursor: pointer; }
+.home button.home-desks:hover { border-color: var(--accent); color: var(--fg); }
 .home-tools { margin-top: auto; color: var(--fg-muted); }
 .home-tools summary { min-height: 28px; display: flex; align-items: center; cursor: pointer; }
 .home-tools summary:hover { color: var(--fg); }
@@ -41,10 +43,13 @@
 .home-old-chat { margin: 12px 32px 0; }
 
 .panel { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.panel-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 8px; }
+.panel-head { position: relative; display: flex; align-items: baseline; gap: 8px; }
 .panel-label { margin: 0; font-size: var(--text-xs); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase;
                color: var(--fg-muted); }
 .panel-cmd { font: var(--text-xs)/1.45 var(--font-mono); color: var(--fg-label); }
+/* Shown on hover and on keyboard focus, over the header: nothing under the pointer moves. */
+.panel-head .panel-cmd { position: absolute; inset: 0 0 auto auto; padding-left: 12px; background: var(--bg); opacity: 0; pointer-events: none; }
+.panel-head:hover .panel-cmd, .panel-head:focus-visible .panel-cmd, .panel-head:has(:focus-visible) .panel-cmd { opacity: 1; }
 .panel-note { margin: 0; color: var(--fg-muted); font-size: var(--text-sm); }
 
 /* A summary: two lines, then an ellipsis. The whole text is one hover away. */

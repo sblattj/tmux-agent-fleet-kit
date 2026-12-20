@@ -3,6 +3,7 @@
 import type { JSX } from "react";
 import type { AnswerBody, CallCard, InputResult } from "../../api/types";
 import { answerOnce, answerState, useAnswers } from "../answers";
+import { splitId } from "../item";
 
 export type OnAnswer = (card: CallCard, body: AnswerBody) => Promise<InputResult>;
 
@@ -22,14 +23,16 @@ export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer }): JSX.Eleme
   const closed = c.allow !== undefined && !c.allow.includes("pick");
   // Without a version the hub can't refuse an answer to a call that changed since, so nothing is sent from here.
   const unchecked = !c.version;
+  const { id, text } = splitId(c.question);
   const downsides = options.filter((o) => o.downside);
   return (
     <section className={c.live ? "dc-call" : "dc-call dc-call-done"} aria-label={`Call ${c.call}`}>
-      <div className="dc-head">
+      <div className="dc-head" tabIndex={0}>
         <span className="dc-label">Answer card</span>
-        <span className="dc-cmd">fleet decisions pick {c.call}</span>
+        <span className="dc-id">{c.call}</span>
+        <span className="dc-cmd">{id && `${id} · `}fleet decisions pick {c.call}</span>
       </div>
-      <div className="dc-question">{c.question}</div>
+      <div className="dc-question">{text}</div>
       <div className={c.stale ? "dc-meta dc-warn" : "dc-meta"}>
         {[`from ${c.from}`, c.live ? c.ageText : null, c.subject].filter(Boolean).join(" · ")}
       </div>

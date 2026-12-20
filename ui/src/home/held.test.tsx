@@ -41,7 +41,9 @@ async function start(more: Partial<Api> = {}) {
   let calls: CallsState = await createMockApi().calls();
   const { api, seen } = recordingApi({ calls: async () => calls, ...more });
   render(<App api={api} />);
-  await waitFor(() => expect(row("call:Q901") && row("draft:draft-demo-1") && row("call:Q900")).toBeTruthy());
+  await waitFor(() => expect(row("call:Q901") && row("draft:draft-demo-1") && document.querySelector(".done-toggle")).toBeTruthy());
+  fireEvent.click(document.querySelector(".done-toggle")!);
+  expect(row("call:Q900")).toBeTruthy();
   const wrote = () => seen.filter((s) => ["answer", "input", "keys", "tell", "snooze"].includes(s.fn));
   return { wrote, calls: () => calls, setCalls: (c: CallsState) => void (calls = c) };
 }

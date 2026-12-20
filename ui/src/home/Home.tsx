@@ -234,7 +234,7 @@ export function Home(p: HomeProps): JSX.Element {
             <rect x="13" y="2" width="4" height="14" rx="1.5" fill="currentColor" opacity="0.55" />
           </svg>
           <h1>Fleet</h1>
-          <button type="button" className="home-quiet" title="AUTH, ROUTE and DECIDE as chats or terminals (Cmd/Ctrl+2)" onClick={() => p.onOpenTab("cmd")}>
+          <button type="button" className="home-desks" title="AUTH, ROUTE and DECIDE as chats or terminals (Cmd/Ctrl+2)" onClick={() => p.onOpenTab("cmd")}>
             Desks
           </button>
         </header>

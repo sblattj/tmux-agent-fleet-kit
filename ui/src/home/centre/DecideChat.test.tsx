@@ -211,9 +211,17 @@ describe("the answer card", () => {
     expect(row("card-118").textContent).toContain("Answered: b) Monday");
   });
 
-  test("the label is the real verb", () => {
+  test("the command is in the card for hover and focus, and the call's number is always there", () => {
     render(ui());
-    expect(row("card-118").textContent).toContain("fleet decisions pick Q118");
+    expect(row("card-118").querySelector(".dc-cmd")!.textContent).toBe("fleet decisions pick Q118");
+    expect(row("card-118").querySelector(".dc-id")!.textContent).toBe("Q118");
+    expect(row("card-118").querySelector<HTMLElement>(".dc-head")!.tabIndex).toBe(0);
+  });
+
+  test("a name only machines use is not in the question; it stands next to the command", () => {
+    render(ui({ cards: [call({ question: "bread#12 (box-7f3a): Keep the old timer sound?", status: "answered", live: false, answer: "b" })] }));
+    expect(row("card-118").querySelector(".dc-question")!.textContent).toBe("bread#12: Keep the old timer sound?");
+    expect(row("card-118").querySelector(".dc-cmd")!.textContent).toBe("box-7f3a · fleet decisions pick Q118");
   });
 });
 
@@ -302,4 +310,13 @@ describe("scrolling", () => {
     await waitFor(() => expect(shown()[0]).toBe("m90"));
     expect(n).toBe(1);
   });
+});
+
+test("the top line fades only while there is chat above it", () => {
+  render(ui({ cards: many(20) }));
+  const l = layout();
+  l.scrollTo(400);
+  expect(l.box.hasAttribute("data-cut")).toBe(true);
+  l.scrollTo(0);
+  expect(l.box.hasAttribute("data-cut")).toBe(false);
 });

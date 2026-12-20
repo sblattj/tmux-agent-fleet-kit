@@ -42,7 +42,7 @@
               color: var(--fg-body); font: inherit; font-size: var(--text-sm); cursor: pointer; }
 .item .item-quiet:hover:enabled { color: var(--fg); border-color: var(--accent); }
 .item kbd { font: var(--text-xs) var(--font-mono); color: var(--fg-label); }
-@media (max-width: 1000px) {
+@media (max-width: 999px) {
   .item-top, .item-full { padding-inline: 1rem; }
   .item-short { margin-inline: 1rem; }
 }
