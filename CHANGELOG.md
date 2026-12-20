@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.40 (2026-12-19)
+
 ### Added
 
 - The Windows setup line is short: `irm https://sblattj.github.io/win | iex` (refs #917). It runs the same `install/windows/bootstrap.ps1` from `main`; the long line still works.
