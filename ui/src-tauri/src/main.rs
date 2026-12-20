@@ -11,6 +11,8 @@
 //   - native notifications from `fleet app notify --json` every 20 s (deduped in the fleet state dir, so a restart
 //     or a second front end never fires the same call or lesson twice). FLEET_UI_NOTIFY=0 turns the loop off.
 //   - FLEET_UI_BACKGROUND=1 (macOS, with `open -g`) opens the app without taking the focus.
+//   - one copy at a time (#1013): opening the app again brings the running window back and opens the hub again if it
+//     is gone or never came up (second.rs). A copy with $FLEET_UI_HUB_URL set runs beside it.
 //   - the View menu: Cmd/Ctrl+0 opens <hub>/app/ with a fresh token, Cmd/Ctrl+1..9 forward to the web client's own
 //     tab shortcuts (a native accelerator takes the keystroke before the page sees it, see tab_key_js), Cmd+R
 //     reloads.
@@ -35,11 +37,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod fit;
+mod second;
 
+use second::{Hub, Page};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, Url, WebviewWindow};
@@ -186,7 +190,7 @@ fn wsl_setup_text(state: &WslState) -> Option<(&'static str, String)> {
                      Set it up from PowerShell with:\n\n    {}\n\n\
                      or inside Linux with:\n\n    {}\n\n\
                      If the kit lives in another distribution, set FLEET_WSL_DISTRO to its name (a Windows user \
-                     environment variable), then open Fleet UI again.",
+                     environment variable), then close Fleet UI and open it again.",
                     which, STARTER_CMD, LINUX_BOOTSTRAP_CMD
                 ),
             ))
@@ -351,22 +355,35 @@ fn login_shell_fleet() -> Option<PathBuf> {
     Some(PathBuf::from(line)).filter(|p| p.is_absolute())
 }
 
-/// The kit root, looked up once per run (step 3 starts a shell).
+/// The kit root once it was looked up; Some(None) is a miss, forgotten when the hub is opened again.
+static KIT_ROOT: Mutex<Option<Option<&'static Path>>> = Mutex::new(None);
+
+/// Look for the kit again if it was not there: the error page says to set it up and open Fleet UI again.
+fn forget_missing_kit() {
+    let mut root = KIT_ROOT.lock().unwrap_or_else(|e| e.into_inner());
+    if *root == Some(None) {
+        *root = None;
+    }
+}
+
+/// The kit root, looked up once (step 3 starts a shell).
 fn kit_root() -> Result<&'static Path, String> {
     if cfg!(windows) {
         return Ok(Path::new("")); // the kit is in WSL: `fleet` finds its own root there
     }
-    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
-    ROOT.get_or_init(|| {
-        resolve_kit_root(
-            std::env::var("FLEET_KIT_ROOT").ok(),
-            Path::new(env!("FLEET_KIT_ROOT_BUILD")),
-            &login_shell_fleet,
-            home().map(|h| h.join(".config").join("fleet").join("kit-root")),
-        )
-    })
-    .as_deref()
-    .ok_or_else(|| NO_KIT.to_string())
+    KIT_ROOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(|| {
+            resolve_kit_root(
+                std::env::var("FLEET_KIT_ROOT").ok(),
+                Path::new(env!("FLEET_KIT_ROOT_BUILD")),
+                &login_shell_fleet,
+                home().map(|h| h.join(".config").join("fleet").join("kit-root")),
+            )
+            .map(|p| &*Box::leak(p.into_boxed_path()))
+        })
+        .ok_or_else(|| NO_KIT.to_string())
 }
 
 fn script(name: &str) -> PathBuf {
@@ -519,53 +536,126 @@ fn navigate(app: &AppHandle, url: Url) -> Result<(), String> {
     Ok(())
 }
 
+/// What the window shows now, for a second start (#1013).
+static PAGE: Mutex<Page> = Mutex::new(Page::Opening);
+
+fn page() -> std::sync::MutexGuard<'static, Page> {
+    PAGE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Point the window at <hub>/app/, read fresh each time (a restarted hub has a new token). Off the main thread:
 /// starting the hub can take seconds.
 fn open_hub(app: AppHandle) {
-    std::thread::spawn(move || {
-        if let Start::Address(a) = plan() {
-            if let Err(e) = app_url(a).and_then(|url| navigate(&app, url)) {
-                show_error(&app, "FLEET_UI_HUB_URL is not a hub URL.", &e);
-            }
-            return;
+    std::thread::spawn(move || load_hub(&app));
+}
+
+fn load_hub(app: &AppHandle) {
+    *page() = Page::Opening;
+    show_status(app, "Starting the fleet hub...");
+    let shown = match load_page(app) {
+        Ok(url) => Page::Open(url.into()),
+        Err((title, text)) => {
+            eprintln!("fleet ui: {} {}", title, text);
+            show_error(app, title, &text);
+            Page::Failed
         }
-        if let Err(e) = kit_root() {
-            eprintln!("fleet ui: {}", e);
-            let text = format!("{} (or write the kit path into ~/.config/fleet/kit-root)", NO_KIT);
-            show_error(&app, "Can't find the fleet kit.", &text);
-            return;
-        }
-        if *plan() == Start::Wsl {
-            show_status(&app, "Looking for the fleet in WSL...");
-            if let Err((title, text)) = wsl_ready() {
-                eprintln!("fleet ui: {}", title);
-                show_error(&app, title, &text);
-                return;
-            }
-            show_status(&app, "Starting the fleet hub...");
-        }
-        let res = find_or_start().and_then(|hub| {
-            if !hub.client {
-                show_status(&app, "Building the fleet page (first run, can take a few minutes)...");
-                build_client()?;
-            } else if hub.client_old {
-                show_status(&app, "Updating the fleet page (can take a few minutes)...");
-                if let Err(e) = build_client() {
-                    eprintln!("fleet ui: {}", e);
-                    show_status(&app, "Could not update the fleet page, so the old one opens. To try again: fleet ui build --client");
-                    std::thread::sleep(Duration::from_secs(4));
-                }
-            }
-            app_url(&hub.url)
-        });
-        match res.and_then(|url| navigate(&app, url)) {
-            Ok(()) => after_hub(&app),
-            Err(e) => {
+    };
+    let local = shown != Page::Failed && !matches!(plan(), Start::Address(_));
+    *page() = shown;
+    if local {
+        after_hub(app);
+    }
+}
+
+/// Find, start and show the hub; on failure the error page's title and text.
+fn load_page(app: &AppHandle) -> Result<Url, (&'static str, String)> {
+    let show = |url: Url| navigate(app, url.clone()).map(|()| url);
+    if let Start::Address(a) = plan() {
+        return app_url(a).and_then(show).map_err(|e| ("FLEET_UI_HUB_URL is not a hub URL.", e));
+    }
+    forget_missing_kit();
+    if kit_root().is_err() {
+        let text = format!("{} (or write the kit path into ~/.config/fleet/kit-root)", NO_KIT);
+        return Err(("Can't find the fleet kit.", text));
+    }
+    if *plan() == Start::Wsl {
+        show_status(app, "Looking for the fleet in WSL...");
+        wsl_ready()?;
+        show_status(app, "Starting the fleet hub...");
+    }
+    let hub = || {
+        let hub = find_or_start()?;
+        if !hub.client {
+            show_status(app, "Building the fleet page (first run, can take a few minutes)...");
+            build_client()?;
+        } else if hub.client_old {
+            show_status(app, "Updating the fleet page (can take a few minutes)...");
+            if let Err(e) = build_client() {
                 eprintln!("fleet ui: {}", e);
-                show_error(&app, "The fleet hub did not answer.", &e);
+                show_status(app, "Could not update the fleet page, so the old one opens. To try again: fleet ui build --client");
+                std::thread::sleep(Duration::from_secs(4));
             }
         }
-    });
+        app_url(&hub.url)
+    };
+    hub().and_then(show).map_err(|e| ("The fleet hub did not answer.", e))
+}
+
+/// The app was opened while this copy runs (#1013): the plugin has ended the other one.
+fn on_second_start(app: &AppHandle, args: &[String]) {
+    let answer = page().second_start(args);
+    if answer.front {
+        // No window yet: this copy is about to show it. In this order: on Windows a minimized window takes no focus.
+        if let Some(w) = app.get_webview_window("main") {
+            if let Err(e) = w.unminimize().and_then(|()| w.show()).and_then(|()| w.set_focus()) {
+                eprintln!("fleet ui: could not bring the window to the front: {}", e);
+            }
+        }
+    }
+    match answer.hub {
+        Hub::Leave => {}
+        Hub::Open => open_hub(app.clone()),
+        Hub::Check(shown) => {
+            let app = app.clone();
+            std::thread::spawn(move || check_hub(&app, shown));
+        }
+    }
+}
+
+/// The window shows the hub that was at `shown`. Open it again when that hub is gone (a closed WSL, a restart: its
+/// token is new then); else leave the page alone, with what is half typed in it.
+fn check_hub(app: &AppHandle, shown: String) {
+    let now = find_or_start().and_then(|hub| app_url(&hub.url));
+    if matches!(&now, Ok(url) if url.as_str() != shown) {
+        return load_hub(app);
+    }
+    if let Err(e) = now {
+        eprintln!("fleet ui: {}", e); // the page itself says the hub is away; the next start tries again
+    }
+    let mut page = page();
+    if *page == Page::Opening {
+        *page = Page::Open(shown);
+    }
+}
+
+/// FLEET_UI_BACKGROUND=1 stays in this process, and a running copy sees only the arguments: start again with the
+/// argument that says it. Returns when that is not needed or did not work.
+fn say_quiet() {
+    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    if !second::must_say_quiet(in_background(std::env::var("FLEET_UI_BACKGROUND").ok().as_deref()), &args) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut again = Command::new(exe);
+    again.args(std::env::args_os().skip(1)).arg(second::QUIET_ARG);
+    #[cfg(unix)]
+    let failed = std::os::unix::process::CommandExt::exec(&mut again); // the same process goes on
+    #[cfg(not(unix))]
+    let failed = match again.spawn() {
+        Ok(_) => std::process::exit(0),
+        Err(e) => e,
+    };
+    eprintln!("fleet ui: FLEET_UI_BACKGROUND=1 could not be passed on: {}", failed);
 }
 
 /// Windows: the Desks menu and the notify loop wait for the hub, so a missing or cold WSL never holds up the
@@ -805,7 +895,6 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
 /// FLEET_UI_BACKGROUND=1 with `open -g`: the app opens behind what you are doing (macOS). Without it the app comes to
 /// the front by itself, whatever `open -g` asked for.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn in_background(v: Option<&str>) -> bool {
     v == Some("1")
 }
@@ -845,7 +934,12 @@ fn fit_window(w: &WebviewWindow) -> tauri::Result<()> {
 }
 
 fn main() {
-    let builder = tauri::Builder::default();
+    say_quiet();
+    let mut builder = tauri::Builder::default();
+    if second::one_copy(matches!(plan(), Start::Address(_))) {
+        // The first plugin, so a second copy ends before it does anything.
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _| on_second_start(app, &args)));
+    }
     #[cfg(target_os = "macos")]
     let builder = builder.activate_ignoring_other_apps(!in_background(std::env::var("FLEET_UI_BACKGROUND").ok().as_deref()));
     builder
