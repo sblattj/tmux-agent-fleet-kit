@@ -8,8 +8,8 @@
 
 /input is the human's own input, so FLEET_NO_TYPE_ROLES does not apply (it types into DECIDE's pane, Q339), but it
 never types over the human's keys: it takes the pane lock, refuses a pane whose input box is not empty, and presses
-Enter only once the box reads back exactly the text. A Claude pane gets the text in small checked pieces and a failed
-send takes them out again (fleet_claude_box.py, issue #998). Python 3.9+ stdlib only. Lanes come from ctx's roster."""
+Enter only once the box reads back exactly the text. A Claude or Codex pane gets the text in small checked pieces and a
+failed send takes them out again (fleet_claude_box.py, issues #998, #1001). Python 3.9+ stdlib only. Lanes come from ctx's roster."""
 import hashlib
 import json
 import os
@@ -138,7 +138,7 @@ def _buffer_name():
 
 
 def _send_text(ctx, pane, text, paste):
-    """A bracketed paste (Claude panes) or send-keys -l (every other CLI). (ok, detail)."""
+    """A bracketed paste (Claude and Codex panes) or send-keys -l (every other CLI). (ok, detail)."""
     if paste:
         buf = _buffer_name()
         ok, out = _tmux(ctx, "set-buffer", "-b", buf, "--", ctx.mesh.tmux_literal(text))
@@ -163,8 +163,8 @@ def _readback(ctx, pane, want):
         time.sleep(0.05)
 
 
-def _type_claude(ctx, name, pane, text, submit):
-    """type_input for a Claude pane, under its lock: the text in small checked pieces (issue #998)."""
+def _type_pieces(ctx, name, pane, text, submit, cli):
+    """type_input for a Claude or Codex pane, under its lock: the text in small checked pieces (#998, #1001)."""
     busy, why = ctx.mesh.pane_busy(pane, guard=False)  # the human's own keys: no sign-in guard (#691)
     if busy:
         raise ApiError(409, "busy", "%s's input box is not empty or not ready (%s). Nothing was typed." % (name, why))
@@ -173,7 +173,7 @@ def _type_claude(ctx, name, pane, text, submit):
         raise ApiError(404, "no_pane", "pane %s of %s is gone" % (pane, name))
     try:
         fleet_claude_box.send(lambda *a: _tmux(ctx, *a), ctx.mesh, pane, name, text, submit, info[:2],
-                              lambda part: _send_text(ctx, pane, part, True))
+                              lambda part: _send_text(ctx, pane, part, True), vim=cli == "claude")
     except fleet_claude_box.MaybeSent as e:
         raise ApiError(409, "unsure", str(e))
     except fleet_claude_box.NotSent as e:
@@ -194,8 +194,8 @@ def type_input(ctx, name, text, submit):
     with m._PaneLock(pane, wait=LOCK_WAIT) as got_lock:
         if not got_lock:
             raise ApiError(409, "busy", "Something else is typing into %s's input box right now. Try again in a moment." % name)
-        if e.get("cli") == "claude":
-            return _type_claude(ctx, name, pane, text, submit)
+        if e.get("cli") in ("claude", "codex"):
+            return _type_pieces(ctx, name, pane, text, submit, e["cli"])
         for attempt in range(1, TRIES + 1):
             busy, why = m.pane_busy(pane, guard=False)  # the human's own keys: no sign-in guard (#691)
             if busy:

@@ -2336,6 +2336,38 @@ def _skip(pane, want, why):
     return True, "skipped (%s)%s" % (why, "; cleared an unsent pointer" if cleared else "; nothing typed")
 
 
+def _wraps(pane, note):
+    """(cols, rows) of the pane when `note` needs more than one row of its input box, else None."""
+    out = (_tmux_out("display-message", "-p", "-t", pane, "#{pane_width}\t#{pane_height}") or "").strip().split("\t")
+    if len(out) != 2 or not (out[0].isdigit() and out[1].isdigit()):
+        return None
+    cols, rows = int(out[0]), int(out[1])
+    return (cols, rows) if "\n" in note or sum(c[2] for c in screen_cells(note)) > cols - 6 else None
+
+
+def _type_long(pane, note, size, still):
+    """Issue #1001: a wake of more than one row into an empty Claude box, under the pane lock. input_text reads at
+    most 9 rows and stops at a blank one, so such a text read as empty, got no Enter and stayed in the box. It goes the
+    fleet ui's way (fleet_claude_box, #998): small pieces, the whole box read back, our text taken out on a failure."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import types
+    import fleet_claude_box as fcb
+    me = types.SimpleNamespace(**globals())  # this module, under whatever name it was loaded
+    late = max(_env_float("FLEET_WAKE_ECHO_WAIT", ECHO_WAIT), _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX))
+    try:
+        fcb.send(lambda *a: _run(_tmux_argv(*a)), me, pane, pane, note, True, size,
+                 lambda part: _deliver_text(pane, part, True), vim=True, still=still, late=late)
+    except fcb.Skipped as e:
+        log("type_wake %s: skipped before Enter (%s)" % (pane, e))
+        return True, "skipped (no longer needed before Enter): %s" % e
+    except fcb.NotSent as e:
+        log("type_wake %s: %s" % (pane, e))
+        return False, str(e)
+    return True, "ok"
+
+
 def _type_wake_locked(pane, note, cli=None, still=None, lane=None):
     want = _squash(note)
     is_ptr = bool(_POINTER.match(want))
@@ -2377,6 +2409,9 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None):
         return None, "an earlier pointer paste into %s is still in flight" % pane
     if still is not None and not still():
         return _skip(pane, want, "0 unread at fire time")
+    size = _wraps(pane, note) if cli == "claude" and not is_ptr else None
+    if size:
+        return _type_long(pane, note, size, still)
     paste = cli == "claude"
     if cli is None:
         s = _read_screen(pane)

@@ -7,10 +7,12 @@ Handled: capture-pane, display-message -p, list-panes -a, list-clients, send-key
 commands joined by a lone ";" argument (run in order, each logged as its own call).
 Text typed or pasted is appended to the cursor row (the input box); Enter submits it: the row is moved up into the
 screen as "> <text>" and the box is emptied. A pane missing from the fixture answers like tmux: exit 1.
-A pane with a "box" key is a Claude Code input box (2.1.353, issue #998): see claude()."""
+A pane with a "box" key is a real CLI's input box: Claude Code (2.1.353, issue #998), or Codex (0.177.4, issue #1001)
+when the box says "cli": "codex". See claude()."""
 import json
 import os
 import sys
+import time
 
 
 def load():
@@ -35,10 +37,31 @@ def opt(args, flag):
 
 def type_text(pane, text, paste=False):
     if "box" in pane:
-        return claude(pane, text, paste)
+        return event(pane, text=text, paste=paste)
     x, y = pane["cursor"]
     pane["lines"][y] = pane["lines"][y] + text
     pane["cursor"] = [x + len(text), y]
+
+
+def event(pane, **ev):
+    """Hand one event to the box, or queue it when the box is slow ("late": seconds until it draws an event)."""
+    late = pane["box"].get("late")
+    if late:
+        pane["box"].setdefault("queue", []).append([time.time() + late, ev])
+    else:
+        claude(pane, **ev)
+
+
+def catch_up(d):
+    """Draw the queued events whose time has come, in order."""
+    drawn = False
+    for pane in d.values():
+        q = pane.get("box", {}).get("queue") or []
+        while q and q[0][0] <= time.time():
+            claude(pane, **q.pop(0)[1])
+            drawn = True
+    if drawn:
+        save(d)
 
 
 def claude(pane, text=None, paste=False, key=None, n=1):
@@ -46,18 +69,38 @@ def claude(pane, text=None, paste=False, key=None, n=1):
     deletes, "at": the caret, "sent": what Enter handed over, "pastes": count}. A paste of more than 800 characters or of
     4 or more lines is one `[Pasted text #N +L lines]` item, handed over inside a pasted_content tag. Text wraps at
     the pane's width, and a box taller than the pane scrolls under a `N more` rule.
+    Codex: the limit is 1000 characters, by keys too, the item reads `[Pasted Content N chars]`, and an Enter right after
+    typed keys is a new line (it takes fast keys for a paste; measured, 0 of 12 sent).
+    "vim": "normal" | "insert" is Claude Code's vim mode: in NORMAL a paste still lands, Backspace only moves.
     Test knobs: "human": [k, text] types text as a person right after paste k (0: right before paste 1), "eat": [k, ...]
     loses those pastes, "deaf": true ignores Enter."""
     b = pane["box"]
     items, at = b["items"], b["at"]
-    human = b.get("human")
+    human, codex, vim = b.get("human"), b.get("cli") == "codex", b.get("vim")
+    if key is not None and vim == "normal":
+        if key == "A":
+            b["vim"], at = "insert", len(items)
+        elif key == "D":
+            end = next((i for i in range(at, len(items)) if items[i] == "\n"), len(items))
+            del items[at:end]
+        key = {"BSpace": "Left", "Left": "Left", "Right": "Right", "Enter": "Enter"}.get(key)
+    elif key == "Escape" and vim:
+        b["vim"] = "normal"
+    elif key == "A":
+        text, key = "A", None
+    burst, b["burst"] = b.get("burst"), codex and text is not None and not paste
+    if key == "Enter" and burst:
+        text, key = "\n", None
     if paste:
         if human and human[0] == 0 and b["pastes"] == 0:
             items[at:at] = list(human[1])
             at += len(human[1])
         b["pastes"] += 1
         new = list(text)
-        if len(text) > 800 or text.count("\n") >= 3:
+        if codex and len(text) > 1000:
+            new = ["[Pasted Content %d chars]" % len(text)]
+            b.setdefault("hidden", {})[new[0]] = text
+        elif not codex and (len(text) > 800 or text.count("\n") >= 3):
             b["chips"] = b.get("chips", 0) + 1
             lines = " +%d lines" % text.count("\n") if "\n" in text else ""
             new = ["[Pasted text #%d%s]" % (b["chips"], lines)]
@@ -69,12 +112,18 @@ def claude(pane, text=None, paste=False, key=None, n=1):
             items[at:at] = list(human[1])
             at += len(human[1])
     elif text is not None:
-        items[at:at] = list(text)
-        at += len(text)
+        new = ["[Pasted Content %d chars]" % len(text)] if codex and len(text) > 1000 else list(text)
+        items[at:at] = new
+        at += len(new)
     elif key == "BSpace":
         n = min(n, at)
         del items[at - n:at]
         at -= n
+    elif key in ("C-a", "C-k"):  # one line only
+        if key == "C-a":
+            at = max((i + 1 for i in range(at) if items[i] == "\n"), default=0)
+        else:
+            del items[at:next((i for i in range(at, len(items)) if items[i] == "\n"), len(items))]
     elif key == "Left":
         at = max(0, at - n)
     elif key == "Right":
@@ -103,12 +152,19 @@ def draw(pane):
             if i == caret:
                 cur = (0, len(rows) - 1)
         rows[-1] += ch
-    room = max(3, high - 6)
+    room = max(3, high - 8 if b.get("cli") == "codex" else high // 2 - 5)  # Claude Code: 3 of 14, 4 of 18, 7 of 24
     skip = max(0, len(rows) - room)
     rule = "\u2500" * cols
-    top = ("\u2500\u2500\u2500 \u2191 %d more " % skip).ljust(cols, "\u2500") if skip else rule
-    body = [("  " if skip or i else "\u276f\u00a0") + r for i, r in enumerate(rows[skip:])]
-    pane["lines"] = ["idle", "", top] + [r.rstrip(" ") for r in body] + [rule, "  ? for shortcuts"]
+    codex = b.get("cli") == "codex"
+    top = ("\u2500\u2500\u2500 \u2191 %d more " % skip).ljust(cols, "\u2500") if skip and not codex else rule
+    glyph = "\u203a " if codex else "  " if skip else "\u276f\u00a0"
+    body = [("  " if i else glyph) + r for i, r in enumerate(rows[skip:])]
+    if codex and skip:  # Codex keeps its glyph on the first row that shows and puts a dim arrow at that row's end
+        body[0] = body[0].ljust(cols - 1) + "\x1b[2m\u2191\x1b[0m"
+    elif codex and not text:
+        body[0] += "\x1b[2mAsk Codex to do anything\x1b[0m"
+    foot = "  -- INSERT -- ? for shortcuts" if b.get("vim") == "insert" else "  ? for shortcuts"
+    pane["lines"] = ["idle", "", top] + [r.rstrip(" ") for r in body] + [rule, foot]
     pane["cursor"] = [cur[0] + 2, max(0, cur[1] - skip) + 3]  # a cursor above the pane shows in its first row
 
 
@@ -175,6 +231,7 @@ def run(argv):
         return 1
     cmd, args = argv[0], argv[1:]
     d = load()
+    catch_up(d)
     if cmd in ("list-panes",):
         f = args[args.index("-F") + 1] if "-F" in args else "#{pane_id}"
         sys.stdout.write("".join(fmt(f, pid, p) + "\n" for pid, p in d.items()))
@@ -228,7 +285,7 @@ def run(argv):
             if literal:
                 type_text(pane, k)
             elif "box" in pane:
-                claude(pane, key=k, n=times)
+                event(pane, key=k, n=times)
             elif k == "Enter":
                 enter(pane)
             elif k in ("C-a", "C-k", "C-u"):

@@ -86,13 +86,14 @@ class TestInput(Base):
         self.assertEqual(code, 200, body)
         self.assertIn("> 901a", self.panes()["%3"]["lines"])
 
-    def test_codex_pane_gets_send_keys_literal(self):
+    def test_codex_pane_gets_a_bracketed_paste(self):
         with self.hub() as h:
             code, body, _ = h.post("/api/v1/lanes/demo-codex/input", {"text": "-run tests", "submit": True})
         self.assertEqual(code, 200, body)
         w = self.writes()
-        self.assertEqual(w[0], ["send-keys", "-t", "%9", "-l", "--", "-run tests"])
-        self.assertFalse(any(a[0] in ("set-buffer", "paste-buffer") for a in w))
+        # #1001: Codex takes typed keys for a paste still going on, and an Enter right behind them for a new line
+        self.assertEqual([a[0] for a in w], ["set-buffer", "paste-buffer", "send-keys"])
+        self.assertEqual((w[0][-2:], "-p" in w[1]), (["--", "-run tests"], True))
         self.assertIn("> -run tests", self.panes()["%9"]["lines"])
 
     def test_held_pane_lock_is_409(self):

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Type a text of any length into a Claude Code input box, whole and once (issue #998).
+"""Type a text of any length into a Claude Code or Codex input box, whole and once (issues #998, #1001).
 
-  send(tmux, mesh, pane, name, text, submit, size, send_piece)   raises NotSent(why) when the text was not sent
+  send(tmux, mesh, pane, name, text, submit, size, send_piece, ...)   raises NotSent(why) when the text was not sent
 
 Claude Code (2.1.353, measured) shows a paste of more than 800 characters, or of 4 or more lines, as
 `[Pasted text #N +L lines]`, and hands the model that text inside a <pasted_content> tag: not what the person typed. So
@@ -12,11 +12,16 @@ plus some of the one before. Every piece is checked, so a key typed by a person 
 
 Enter goes only after the last check, and the box must empty after it. A send that stops takes our own text back out
 with counted Backspaces: they queue behind the pastes in the pane's input, so a paste drawn late is removed too. A
-person's key that landed before or after a piece stays in the box. Python 3.9+ stdlib only."""
+person's key that landed before or after a piece stays in the box.
+
+Codex (0.177.4, measured) draws the same kind of box between two rules, and Backspace and the arrow keys count the same.
+Its placeholder is `[Pasted Content N chars]`, over 1000 characters. It takes fast typed keys for a paste, and an Enter
+right behind them for a new line (0 of 12 sent); behind a bracketed paste the Enter sends (12 of 12). When its box is
+taller than the pane allows, the first row on screen keeps the `\u203a` and ends in a dim arrow. Python 3.9+ stdlib only."""
 import re
 import time
 
-PIECE_CHARS = 300  # well under Claude Code's 800
+PIECE_CHARS = 300  # well under Claude Code's 800 and Codex's 1000
 PIECE_NEWLINES = 2  # 3 lines; the 4th makes it a placeholder
 ECHO_SEC = 3.0  # seconds for a piece to show in the box
 SUBMIT_SEC = 8.0  # seconds after Enter for the box to let go of our text
@@ -27,7 +32,7 @@ STILL_SEC = 0.4  # the box must read the same for this long before our text is t
 TRIES = 3  # attempts when keys are eaten and the box was emptied again
 POLL = 0.03
 MIN_OVERLAP = 8  # characters of the earlier text that must show above a new piece in a scrolled box
-_CHIP = re.compile(r"\[Pastedtext#\d+(?:\+\d+lines?)?\]")
+_CHIP = re.compile(r"\[Pasted(?:text#\d+(?:\+\d+lines?)?|Content\d+chars)\]")
 _CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # an ESC could end the bracketed paste early
 
 
@@ -35,8 +40,12 @@ class NotSent(Exception):
     """The text was not sent. str() is one plain sentence or two for the person who typed it."""
 
 
+class Skipped(NotSent):
+    """The caller's still() said the text is no longer wanted, so Enter was not pressed."""
+
+
 class MaybeSent(NotSent):
-    """Enter was pressed and the box did not show that Claude took it: it may still have gone, just late."""
+    """Enter was pressed and the box did not show that the CLI took it: it may still have gone, just late."""
 
 
 def clean(text):
@@ -50,16 +59,22 @@ def clean(text):
 
 def pieces(text, cols, rows):
     """text cut into pastes that stay under Claude Code's placeholder limits and fit in a part of the pane."""
-    most = max(40, min(PIECE_CHARS, (cols - 6) * max(2, rows // 5)))
+    # Claude Code shows about rows / 2 - 5 rows of a long box (measured: 3 of 14, 4 of 18, 7 of 24): a piece has to show
+    # whole, with some of the text before it, or it can't be checked
+    fit = max(1, min(rows // 5, rows // 2 - 7))
+    most = max(20, min(PIECE_CHARS, (cols - 6) * fit))
+    low = fit < 4  # a few short lines fill such a box: each line and each line break goes on its own (see holds)
     out, i = [], 0
     while i < len(text):
         j, seen = i, 0
         while j < len(text) and j - i < most:
             if text[j] == "\n":
-                if seen == PIECE_NEWLINES:
+                if seen == PIECE_NEWLINES or (low and j > i):
                     break
                 seen += 1
             j += 1
+            if low and text[j - 1] == "\n":
+                break
         # never cut inside one drawn character
         while j < len(text) and (_joins(text[j]) or text[j - 1] == "\u200d") and j - i > 1:
             j -= 1
@@ -140,6 +155,11 @@ def parse(mesh, screen, cx, cy):
         if cut:
             return None
         end = len(lines)
+    for r, arrow in ((first, "\u2191"), (end - 1, "\u2193")):  # Codex's dim "more rows" arrows at the end of a row
+        at = next((i for i in range(len(rows[r]) - 1, -1, -1) if not rows[r][i][0].isspace()), None)
+        if at is not None and rows[r][at][0] == arrow and rows[r][at][1]:
+            rows[r] = rows[r][:at]
+            cut = cut or r == first
     solid, every = [], []
     for r in range(first, end):
         col, glyph = 0, prompt and r == first
@@ -162,11 +182,18 @@ def _text(cells):
 def holds(box, before, piece, squash):
     """True when the box holds before + piece and nothing else (as far as it shows, and it shows enough)."""
     want, new = squash(before + piece), squash(piece)
+    # A piece that starts a row: a person's keys before it would be on that same row, in sight with the piece. Else some
+    # of the text before it has to show: 8 characters, or 3 that don't repeat (a person's "e" after "eee" looks like ours).
+    starts_row = before.endswith("\n")
     for cells in box.views():
         b = _text(cells)
         if b == want:
             return True
-        if box.cut and b and want.endswith(b) and len(b) >= min(len(want), len(new) + MIN_OVERLAP):
+        if not box.cut or not want.endswith(b) or len(b) < len(new):
+            continue
+        over = b[:len(b) - len(new)]
+        if starts_row or len(over) >= MIN_OVERLAP or (
+                len(over) >= 3 and all(over[p:] != over[:-p] for p in range(1, len(over)))):
             return True
     return False
 
@@ -180,7 +207,7 @@ def foreign(box, before, piece, squash):
         b, hits = _text(cells), []
         for where, head, tail in (("after", old + new, ""), ("between", old, new)):
             stop = len(b) - len(tail)
-            if not b.endswith(tail):
+            if not b.endswith(tail) or (where == "between" and not new):  # a piece of blanks has no two sides to tell
                 continue
             if not box.cut:
                 if b.startswith(head) and stop > len(head):
@@ -197,8 +224,9 @@ def foreign(box, before, piece, squash):
 
 
 class Typing(object):
-    def __init__(self, tmux, mesh, pane, send_piece):
+    def __init__(self, tmux, mesh, pane, send_piece, vim=False, late=0):
         self.tmux, self.mesh, self.pane, self.send_piece = tmux, mesh, pane, send_piece
+        self.vim, self.late = vim, late
         self.before = self.piece = ""
 
     def read(self):
@@ -219,7 +247,7 @@ class Typing(object):
         return box is not None and holds(box, self.before, self.piece, self.mesh._squash)
 
     def type(self, parts):
-        """None once the box holds all of it alone, else why not: "tmux: ..", "lost" or "other"."""
+        """None once the box holds all of it alone, else why not: "tmux: ..", "lost", "slow" or "other"."""
         self.before = self.piece = ""
         for part in parts:
             self.before, self.piece = self.before + self.piece, part
@@ -227,9 +255,26 @@ class Typing(object):
             if not ok:
                 return "tmux: %s" % detail
             ok, box = self.wait(self.ours, ECHO_SEC)
+            if not ok and self.late > ECHO_SEC and self.undrawn(box):  # a busy screen: wait for it, don't type again
+                if not self.wait(lambda b: not self.undrawn(b), self.late - ECHO_SEC)[0]:
+                    return "slow"
+                ok, box = self.wait(self.ours, ECHO_SEC)
             if not ok:
                 return self.judge(box)
         return None
+
+    def undrawn(self, box):
+        """True while the box still reads as it did before the last piece."""
+        sq = self.mesh._squash
+        if box is None:
+            return False
+        want = sq(self.before)
+        return any(_text(v) == want or (box.cut and want.endswith(_text(v))) for v in box.views())
+
+    def normal(self):
+        """True when the pane is a Claude Code box in vim NORMAL mode."""
+        got = self.mesh._read_screen(self.pane) if self.vim else None
+        return bool(got) and got[0] is not None and self.mesh._vim_normal(got[0], got[2])
 
     def judge(self, box):
         """Why the box is not our text alone: "lost" when nothing but pieces of our text is in it."""
@@ -257,10 +302,17 @@ class Typing(object):
         box = self.settled()
         if box is None:
             return False
-        sq, text = self.mesh._squash, self.before + self.piece
+        sq, text, normal = self.mesh._squash, self.before + self.piece, self.normal()
         if self.ours(box) or self.judge(box) == "lost":
+            if normal:  # there Backspace only moves; a pasted text leaves the cursor in its last row
+                self.tmux("send-keys", "-t", self.pane, "A")
             self.delete(len(text))
-            return self.wait(self.empty, CLEAR_SEC + len(text) / 2000.0)[0]
+            taken = self.wait(self.empty, CLEAR_SEC + len(text) / 2000.0)[0]
+            if normal and taken and not self.normal():
+                self.tmux("send-keys", "-t", self.pane, "Escape")  # INSERT shows in the footer: back to NORMAL
+            return taken
+        if normal:
+            return False
         hit, last = foreign(box, self.before, self.piece, sq), steps(self.piece)
         if hit is None:
             return False
@@ -360,38 +412,46 @@ def _left(taken):
     return "" if taken else " Part of your text may still be in its input box; clear it there before you send again."
 
 
-def send(tmux, mesh, pane, name, text, submit, size, send_piece):
-    """Type text into the empty Claude box of `pane` and press Enter when submit is true. The caller holds the pane
-    lock and has seen the box empty. tmux(*args) -> (ok, detail); send_piece(text) -> (ok, detail);
-    size (cols, rows)."""
+def send(tmux, mesh, pane, name, text, submit, size, send_piece, vim=False, still=None, late=0):
+    """Type text into the empty Claude or Codex box of `pane` and press Enter when submit is true. The caller holds the
+    pane lock and has seen the box empty. tmux(*args) -> (ok, detail); send_piece(text) -> (ok, detail), a bracketed
+    paste; size (cols, rows); vim: a Claude pane, whose box may be in vim mode; still(): asked before Enter, False
+    takes the text back (Skipped); late: seconds a box that draws nothing at all is waited for."""
     text = clean(text)
     if not text.strip():
         raise NotSent("There is nothing to type once control characters are taken out.")
     parts = pieces(text, *size)
-    run = Typing(tmux, mesh, pane, send_piece)
+    run = Typing(tmux, mesh, pane, send_piece, vim, late)
     for attempt in range(1, TRIES + 1):
         why = run.type(parts)
         if why is None:
             break
         taken = run.take_back()
-        mesh.log("ui input %s: attempt %d stopped after %d of %d characters (%s); %s" % (
+        mesh.log("typing into %s: attempt %d stopped after %d of %d characters (%s); %s" % (
             pane, attempt, len(run.before + run.piece), len(text), why,
             "our text taken back" if taken else "our text could not be taken back"))
         if why == "other":
             raise NotSent("Something else was typed into %s's input box at the same moment, so Enter was not pressed.%s"
                           % (name, _left(taken)))
-        if why.startswith("tmux") or not taken:
+        if why == "slow" or why.startswith("tmux") or not taken:
             raise NotSent("%s's input box did not take the whole text, so Enter was not pressed.%s"
                           % (name, _left(taken)))
     else:
         raise NotSent("%s's input box lost part of the text %d times, so Enter was not pressed." % (name, TRIES))
     if not submit:
         return
+    if still is not None and not still():
+        taken = run.take_back()
+        raise Skipped("The text is no longer needed, so Enter was not pressed.%s" % _left(taken))
+    if still is not None and not run.ours(run.read()):  # still() may take a moment: a person's key since the last look
+        taken = run.take_back()
+        raise NotSent("Something else was typed into %s's input box at the same moment, so Enter was not pressed.%s"
+                      % (name, _left(taken)))
     ok, detail = tmux("send-keys", "-t", pane, "Enter")
     if ok and run.wait(run.let_go, SUBMIT_SEC)[0]:
         return
     taken = run.take_back()
-    mesh.log("ui input %s: Enter did not send %d characters (%s); %s" % (
+    mesh.log("typing into %s: Enter did not send %d characters (%s); %s" % (
         pane, len(text), detail, "taken back" if taken else "could not be taken back"))
     raise MaybeSent("%s did not react to Enter, so this may or may not have been sent. "
                     "Check the lane before you send it again.%s"
