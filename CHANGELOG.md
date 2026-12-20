@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.42 (2026-12-20)
+
 ### Added
 
 - Pictures in messages to a lane (fixes #1018). In the Fleet UI, paste one into the box to DECIDE or into a lane's box: it shows small above the box with a button to remove it, and goes out with your text or alone. Up to 5 at once, PNG, JPEG, GIF or WebP, 10 MB each. A message that was not sent keeps its text and its pictures.
