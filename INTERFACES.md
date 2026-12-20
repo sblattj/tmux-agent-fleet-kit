@@ -1445,7 +1445,11 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   stage; `stagedSurface: tab` is replaced in its tab. A `stage-file` stage with no tab never carries `--replace`.
   `teams.stageTarget` other than `app` or `agent-tab` is a config error, `drop ID [--reason R] [--with-merged]` (needed while texts wait to be combined; drops them all),
   `show ID [--json | --body --version V]` (`--body` prints the full text of that
-  preview version).
+  preview version). One viewer check, `ll_viewer`, covers every verb that prints a draft's text (#999): a lane, or a caller
+  that can't be identified, gets another lane's draft from `show` only as its `ll --json` row, read only, and is refused
+  with `--body` or `--version`; plain `ll` leaves its TEXT column empty; `merge ID` (unless all the texts are the lane's),
+  `copy ID` and `refresh claims ID --show` are refused; a refused `verify` doesn't quote its text. A lane reads its own
+  drafts in full. OUTBOX, DECIDE and the human see all of it.
 - `text ID [--json]` (#997, `lib/fleet_outbox_text.py`): one draft in full, for the person only: a caller with no lane,
   desk, fleet launch env or fleet tmux pane above it, and no `FLEET_ROLE` but `human`. Any other caller, or one that
   can't be identified, gets a reason and no text. It takes no lock, writes nothing and allocates no number, so it never

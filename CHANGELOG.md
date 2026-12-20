@@ -6,6 +6,10 @@
 
 - `fleet outbox text ID [--json]` gives the person at the screen one draft in full, so the Fleet UI can open a draft on a click (fixes #997). Before, `ll --json` had only its first line, and every way to the whole text needed a card first. It also gives the number and version of the live card, only when a typed send would mean exactly that text, and a reason when there is none. Read only: no lock, no new number, nothing marked as shown, approved or sent. Every lane and desk is refused, and what a lane sees in `ll` (#777) stays as it was.
 
+### Fixed
+
+- A lane can no longer read another lane's draft through the other `fleet outbox` verbs (fixes #999). `ll --json` kept the text back (#777), but `show` gave a lane the first line and the card's version, and `show --body` with that version the whole text; plain `ll`, `merge`, `copy` (the clipboard), `refresh claims --show` and a refused `verify` gave all or part of it too. Now they all ask the check `ll --json` has: `show` gives a lane the same short row, the table leaves TEXT empty, and the rest refuse. A lane still reads its own drafts in full, and nothing changes for the human, OUTBOX or DECIDE.
+
 ## Unreleased
 
 ### Added
