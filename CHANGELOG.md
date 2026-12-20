@@ -29,6 +29,8 @@
 - The info pane no longer reads every transcript whole again at each 30 s refresh (fixes #1002). Figures already read stay in the pane's process and only new lines are parsed, with the same numbers. On a fleet with 9 live and 84 parked lanes a refresh went from about 6.9 to 0.8 CPU seconds, for about 60 MB more memory.
 - A lane can no longer read another lane's draft through the other `fleet outbox` verbs (fixes #999). `ll --json` kept the text back (#777), but `show` gave a lane the first line and the card's version, and `show --body` with that version the whole text; plain `ll`, `merge`, `copy` (the clipboard), `refresh claims --show` and a refused `verify` gave all or part of it too. Now they all ask the check `ll --json` has: `show` gives a lane the same short row, the table leaves TEXT empty, and the rest refuse. A lane still reads its own drafts in full, and nothing changes for the human, OUTBOX or DECIDE.
 
+- A lane can no longer read another lane's draft through the other `fleet outbox` verbs (fixes #999). `ll --json` kept the text back (#777), but `show` gave a lane the first line and the card's version, and `show --body` with that version the whole text; plain `ll`, `merge`, `copy` (the clipboard), `refresh claims --show` and a refused `verify` gave all or part of it too, as did the warnings of an `add` with no new text and whatever a failing adapter command printed. Now they all ask the check `ll --json` has: `show` gives a lane the same short row, the table leaves TEXT empty, and the rest refuse. A lane still reads its own drafts in full, and nothing changes for the human, OUTBOX or DECIDE.
+
 ## v1.0.38 (2026-12-19)
 
 ### Added

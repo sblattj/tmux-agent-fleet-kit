@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -35,7 +36,9 @@ def tree(path):
             for p in sorted(Path(path).rglob("*")) if p.name != "roster.json"}
 
 
-class OwnTextOnly(unittest.TestCase):
+class World(unittest.TestCase):
+    CONFIG = {}
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix="outbox-own-text-")
@@ -47,7 +50,8 @@ class OwnTextOnly(unittest.TestCase):
         (t / "state").mkdir()
         (t / "config").mkdir()
         cls.clip = t / "clipboard"
-        (t / "config" / "outbox.json").write_text(json.dumps({"copy": {"command": ["cp", "{body_file}", str(cls.clip)]}}))
+        (t / "config" / "outbox.json").write_text(json.dumps(
+            {"copy": {"command": ["cp", "{body_file}", str(cls.clip)]}, **cls.CONFIG}))
         cls.add("d1", BODY, "LRO1")
         cls.ok("verify", "d1")
         cls.version = json.loads(cls.ok("preview", "d1", mode=DECIDE))["version"]
@@ -89,6 +93,9 @@ class OwnTextOnly(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("FAIL", p.stdout)
 
+
+
+class OwnTextOnly(World):
     def body(self):
         return ("show", "d1", "--body", "--version", self.version)
 
@@ -185,6 +192,70 @@ class OwnTextOnly(unittest.TestCase):
         for mode in (DECIDE, "human", OUTBOX, OWNER):
             self.assertIn("ghp_", self.ok(*argv, mode=mode))
         self.assertNotIn("ghp_", self.run_(*argv, mode=OTHER).stdout)
+
+    def test_add_without_a_text_quotes_the_old_one_to_its_owner_only(self):
+        again = ("add", "bad", "--chat", "chat-bad")
+        for mode, env in STRANGERS:
+            with self.subTest(mode=mode, env=env):
+                out = self.ok(*again, mode=mode, env=env)
+                self.assertIn("OK bad", out)
+                self.assertNotIn("SECRETWORD", out)
+        for mode in (OWNER, *FULL):
+            self.assertIn("example.com/SECRETWORD", self.ok(*again, mode=mode))
+
+
+class EveryVerb(World):
+    """Each verb the parser has, run by a lane on another lane's drafts, with adapter commands that print a text and fail."""
+    LEAKY = ["sh", "-c", "echo SECRET''WORD from the adapter >&2; exit 1"]  # split: `config` prints this command
+    CONFIG = {"adapter": {"list": LEAKY, "stage": LEAKY}}
+
+    def calls(self):
+        f, v = str(self.t / "new.md"), self.version
+        Path(f).write_text("a new text")
+        return {
+            "ll": [("ll",), ("ll", "--all"), ("ll", "--json"), ("ll", "--all", "--json")],
+            "show": [("show", "d1"), ("show", "d1", "--json"), ("show", "d1", "--body", "--version", v), ("show", "m1"), ("show", "m2")],
+            "text": [("text", "d1"), ("text", "d1", "--json")],
+            "merge": [("merge", "m1"), ("merge", "m1", "--json"), ("merge", "m2"), ("merge", "m1", "--token", "0" * 12, "--text-file", f)],
+            "log": [("log",), ("log", "--json")], "status": [("status",), ("status", "--json")],
+            "config": [("config",)], "switches": [("switches",), ("switches", "--json")],
+            "cards": [("cards",), ("cards", "--json")], "preview": [("preview", "d1")],
+            "approve": [("approve", "d1", "--version", v, "--words", "send 1")], "send": [("send", "d1")],
+            "hand-sent": [("hand-sent", "d1")], "answer": [("answer", "d1", "not-sent", "--attempt", "a1")],
+            "delivery-answer": [("delivery-answer", "d1", "landed")], "check-delivery": [("check-delivery", "d1")],
+            "jira-body": [("jira-body", "d1", "--attempt", "a1")],
+            "jira-posted": [("jira-posted", "d1", "--attempt", "a1", "--comment", "c1")],
+            "read-check": [("read-check", "--thread", "thread-d1")], "tell": [("tell", "d1")], "copy": [("copy", "d1")],
+            "recheck": [("recheck", "d1")], "repair-approvals": [("repair-approvals",)],
+            "sync": [("sync",), ("sync", "--json")], "tick": [("tick",)], "refresh-dispatch": [("refresh-dispatch",)],
+            "refresh": [("refresh", "claims", "d1", "--show"), ("refresh", "plan"), ("refresh", "check"),
+                        ("refresh", "event", "pr-push", "1"), ("refresh", "override", "d1", "--ttl", "60")],
+            "stage": [("stage", "d1"), ("stage", "d1", "--replace")],
+            "mark-staged": [("mark-staged", "d1", "--tab", "t", "--sha", "0" * 64)],
+            "verify": [("verify", "d1"), ("verify", "bad"), ("verify", "m1")],
+            "add": [("add", "bad", "--chat", "chat-bad"), ("add", "m1", "--app", "teams", "--chat", "chat-m1", "--thread", "thread-m1"),
+                    ("add", "n1", "--app", "teams", "--chat", "chat-d1", "--thread", "thread-d1", "--text-file", f),
+                    ("add", "n1", "--app", "teams", "--chat", "chat-d1", "--thread", "thread-d1", "--text-file", f, "--join", "d1"),
+                    ("merge", "d1"), ("merge", "n1", "--json")],
+            "mark-unsent": [("mark-unsent", "d1", "--reason", "r")], "mark-sent": [("mark-sent", "own1"), ("mark-sent", "bad")],
+            "drop-ask": [("drop-ask", "bad", "--reason", "r")],
+            "drop": [("drop", "m1"), ("drop", "m1", "--with-merged"), ("drop", "bad")]}
+
+    def test_no_verb_prints_another_lanes_text_to_a_lane(self):
+        self.assertIn("SECRETWORD from the adapter", self.run_("stage", "d1").stderr + self.run_("stage", "d1").stdout)
+        self.assertIn("SECRETWORD from the adapter", self.run_("sync").stdout)
+        calls = self.calls()
+        verbs = re.search(r"\{([a-z,-]+)\}", self.ok("--help")).group(1).split(",")
+        self.assertEqual(sorted(calls), sorted(verbs))  # a new verb must be tried here too
+        for argv in (c for group in calls.values() for c in group):
+            with self.subTest(argv=argv):
+                p = self.run_(*argv, mode="lane:worker:LRO9")
+                out = p.stdout + p.stderr
+                self.assertNotIn("SECRETWORD", out)
+                self.assertNotIn("Traceback", out)
+                self.assertNotIn("unrecognized arguments", out)
+                self.assertNotEqual(p.returncode, 2, out)  # argparse: the call never ran
+                self.assertFalse(self.clip.exists())
 
 
 if __name__ == "__main__":
