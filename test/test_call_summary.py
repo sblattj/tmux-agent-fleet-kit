@@ -164,6 +164,29 @@ class TestStore(td.Base):
         self.assertNotIn("summary", self.row())
         self.assertIsNone(self.lists()["lr"]["summary"])
 
+    def test_lr_fits_a_narrow_pane_and_keeps_the_rec(self):
+        ct = tr._load("fleet_calls_table", os.path.join(tr.LIB, "fleet_calls_table.py"))
+        r = {"id": "Q910", "age": "1h", "stale": True, "options": 2, "rec": "a", "recText": "approve the change " * 4,
+             "deskRec": "b", "deskRecText": "comment only and wait " * 4, "summary": "word " * 18}
+        for width in (60, 80, 120):
+            line = ct._lr_line(r, 4, 3, width)
+            self.assertLessEqual(len(line), width)
+            for part in ("Q910", "STALE", "word", "rec a: a", "DECIDE b: c"):
+                self.assertIn(part, line, width)
+
+    def test_a_new_summary_does_not_make_a_stale_call_fresh(self):
+        self.opened()
+        td.mesh.update_decision("Q1", lambda row: row.update(at="2026-01-01T00:00:00Z",
+                                                                  recheckAfter="2026-01-02T00:00:00Z"))
+        self.assertTrue(self.lists()["ll"]["stale"])
+        err, text = self.tool("decision_revise", {"id": "Q1", "summary": SHORT, "why": "short line"})
+        self.assertFalse(err, text)
+        call = self.lists()["ll"]
+        self.assertEqual((call["summary"], call["stale"]), (SHORT, True))
+        self.assertEqual(self.row()["recheckAfter"], "2026-01-02T00:00:00Z")
+        self.tool("decision_revise", {"id": "Q1", "question": tr.Q_REWORD, "why": "jitter"})
+        self.assertFalse(self.lists()["ll"]["stale"], "control: a revised question restarts the TTL")
+
     def recent(self):
         return json.loads(self.ok(self.cli("recent", "--json")))
 
@@ -199,6 +222,16 @@ class TestStore(td.Base):
         self.assertEqual((got["Q2"]["options"], got["Q3"]["options"]), ([], []))
         self.assertIsNone(got["Q1"]["summary"])
 
+    def test_recent_reads_a_call_only_the_desk_holds(self):
+        with open(self.goal, "w") as f:
+            json.dump({"openCalls": [{"id": "Q7", "from": "lane-a", "status": "answered", "question": "Ship it?",
+                                      "options": ["yes", "no"], "answer": "a", "answeredAt": "2026-01-01T00:00:00Z"},
+                                     {"id": "Q8", "from": "lane-a", "status": "answered", "question": "Why?",
+                                      "answer": "fine", "answeredAt": "2026-01-01T00:00:00Z"}]}, f)
+        got = {r["id"]: r for r in self.recent()}
+        self.assertEqual([o["text"] for o in got["Q7"]["options"]], ["yes", "no"])
+        self.assertEqual((got["Q7"]["summary"], got["Q8"]["summary"], got["Q8"]["options"]), (None, None, []))
+
 
 class TestDeskCopy(unittest.TestCase):
     """The desk's goal file keeps a copy of a call; a dropped summary must not live on there."""
@@ -208,10 +241,15 @@ class TestDeskCopy(unittest.TestCase):
     def test_dropped_summary_shows_nowhere(self):
         self.tool("decision_revise", {"from": "lane-a", "id": "Q1", "summary": SHORT, "why": "short line"})
         self.assertIn(SHORT, self.run_ok([tr.FLEET, "decisions", "state", "--json"]).stdout)
-        self.run_ok([tr.DESK, "revise", "Q1", tr.Q_REWORD, "jitter"])
+        p = self.run_ok([tr.DESK, "revise", "Q1", tr.Q_REWORD, "jitter"])
+        self.assertIn("NOTE the old summary was dropped", p.stdout)
         self.assertNotIn("summary", self.goal_item()[0])
         cards = json.loads(self.run_ok([tr.FLEET, "decisions", "state", "--json"]).stdout)["open"]
         self.assertIsNone([c for c in cards if c["id"] == "Q1"][0]["summary"])
+        p = self.run_ok([tr.DESK, "revise", "Q1", tr.Q, "no jitter after all", SHORT])
+        self.assertEqual(p.stdout.strip(), "OK")
+        with open(os.path.join(self.state, "decisions.jsonl")) as f:
+            self.assertEqual(json.loads(f.readline())["summary"], SHORT)
 
 
 if __name__ == "__main__":

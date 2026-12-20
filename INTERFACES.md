@@ -644,7 +644,9 @@ fleet decisions recent [--json] [--limit N] [--width N]   read-only, any role (#
                                          one option, else the kind the log line records (own, refuse, desks-off, auto; own when an old
                                          line has none). Same answer time: the higher id first.
                                          None answered: "no answered decisions", exit 0. --json: [{id, at, date, pick, kind
-                                         (pick or that log kind), question, answer (the current verbatim), asker}]. --limit and
+                                         (pick or that log kind), question, answer (the current verbatim), asker,
+                                         summary (null when none), options [{letter, text, rec, downside}]}]: question, summary
+                                         and options as they were at the answered rev (#996), [] when it had none. --limit and
                                          --width take a positive integer; anything else is refused (exit 1).
 fleet decisions refresh-call <id> [--note N] [--host H] [--ttl D] [--recheck-after T] [--by NAME]   the asker's shell route to
                                          decision_refresh (#140), for a lane whose session predates the tool; --host (#471) reads the
@@ -884,6 +886,10 @@ MCP tools: `peer_list {}`, `peer_send {to, text, from?, passive?}`, `peer_inbox 
 digits and `. _ / # -`, stored as the row's `topic`; when unset, readers infer it from the subject ref's repo, then the
 asker lane's roster dir repo, then the asker. `ll/lc/lr --json` give `topic` and `topicFrom`: asker|repo|lane. The `ll` text shows `topic NAME`, except for `lane` (it would repeat `by`). `topic`
 is left out of the pick version and the queue receipt, so a topic change never voids a pick).
+`decision_open` and `decision_revise` take `summary?: str` (#996; CLI: `fleet decisions ask|revise --summary S`, `desk.sh revise ID Q WHY SUMMARY`): what is asked, in one plain
+sentence. Spaces and newlines collapse to one line; over 90 characters (`fleet_mesh.SUMMARY_MAX`) is refused with both numbers, never cut. Stored on the `decisions.jsonl` row only
+(not on the desk's copy). `summary` is a string or null in `ll/lc/lr/state/recent --json` and `/api/v1/calls`; the `ll` text prints `In short: ...` above the question and `lr` puts it
+before the rec. A repeat that joins an open call keeps that call's summary.
 `outbox_verify {id}` (#778, `lib/fleet_outbox_delivered.py`) runs `fleet outbox check-delivery ID --json` and returns
 its JSON line `{id, verified, message_id, server_time, source, reason, checkedAt, thisCheck}`: the delivery read-back
 again for a Teams draft OUTBOX sent. It never sends; a verified record is never downgraded. A draft that wasn't sent
@@ -893,7 +899,11 @@ Revisions (issue #60, `lib/fleet_revisions.py`):
   `revisions[] {rev, at, by, why, source?, old, new, changed}` to the row and bumps `rev` (absent = 1); `old`/`new` hold only
   the changed fields, `changed` names them for display (`question`, `option a`, `claim 1`). Never overwrites, never a new line.
   `desk.sh revise`, `fleet decisions revise` and the UI take the same path (`fleet_decisions.revise`), which mirrors the result
-  onto the desk's copy and tells the other side (`[revised Q<n> rev N by <who>] changed: ...; why: ...; now: ...`).
+  (no summary there) onto the desk's copy and tells the other side (`[revised Q<n> rev N by <who>] changed: ...; why: ...; now: ...`).
+- Summary rule (#996): a revision that changes the question's words, or an option's letter or text or their number, drops the old `summary` unless it brings one (the same text again keeps it).
+  The reply says so (`summaryDropped`) and `revisions[].old` keeps it. A moved rec, a downside, claims or PR facts leave it. A revision of the summary alone bumps `rev` (a pick of the older rev is refused, as for any revision), does not split a joined call
+  and does not restart the TTL: a STALE call stays STALE.
+  `fleet decisions revise` prints `revSummary` (the note "rev 2, changed: ...", as on cards; it was `summary` before #996) and `summary` (the call's).
 - Refused: no `why`, nothing changed, a call no longer open, and a new question sharing too few content words with the rev 1
   question (a different topic is a new call). Options-only revisions skip the topic check. `desk.sh amend` refuses an open call.
 - `decision_answer` takes `rev?` and `version?` (the rev and the `pickVersion` the answer was given against) and records
