@@ -653,14 +653,30 @@ def _swap_page(new, dist):
     shutil.rmtree(old, ignore_errors=True)
 
 
+NO_BUN = ("bun was not found. It builds the Fleet UI page. To install it, run in a terminal: "
+          "curl -fsSL https://bun.sh/install | bash")  # the app looks for the first four words (build_error in main.rs)
+
+
+def find_bun():
+    """bun on PATH, else where its own installer or bootstrap.sh puts it, else None. An app opened from the Dock or the
+    Finder gets a PATH without the home directory's folders (#1020)."""
+    own = os.environ.get("BUN_INSTALL")
+    home = os.path.expanduser("~")
+    dirs = ([os.path.join(own, "bin")] if own else []) + [os.path.join(home, ".bun", "bin"),
+                                                          os.path.join(home, ".local", "bin")]
+    return shutil.which("bun") or shutil.which("bun", path=os.pathsep.join(dirs))
+
+
 def build_ui(client_only=False):
     """bun install + bun run build in ui/, then the Tauri app unless client_only. Unsigned, local. The page is built
     beside the one in use and swapped in when it is whole, so a failed build leaves the old page working (#1009)."""
     human_only("build the fleet UI")
-    bun = shutil.which("bun")
+    bun = find_bun()
     if not bun:
-        raise ValueError("bun is not on PATH (https://bun.sh)")
+        raise ValueError(NO_BUN)
     env = dict(os.environ)
+    if not shutil.which("bun"):  # a build script that calls bun finds the same one
+        env["PATH"] = os.path.dirname(bun) + os.pathsep + env.get("PATH", os.defpath)
     env.setdefault("CARGO_TARGET_DIR", os.path.join(os.path.expanduser("~"), ".cache", "fleet-ui", "target"))
     dist = os.path.join(UI_DIR, "dist")
     new = os.path.join(UI_DIR, "node_modules", ".fleet-page-%d" % os.getpid())  # ignored by git, the same disk as dist

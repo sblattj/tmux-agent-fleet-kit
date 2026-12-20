@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- Fleet UI opened from the Dock or the Finder builds its page when bun is only in your home directory (fixes #1020). Before, the window said `FAIL bun is not on PATH`, because an app opened that way doesn't get a terminal's `PATH`. The kit now looks on `PATH` first, as before, then in `$BUN_INSTALL/bin`, `~/.bun/bin` and `~/.local/bin`. The kit update alone fixes it; the app needs no new version for this.
+  - With no bun at all, the message gives the command that installs it. The next app release shows only that, under "The fleet page could not be built." instead of "The fleet hub did not answer."
+
 ## v1.0.41 (2026-12-20)
 
 ### Added

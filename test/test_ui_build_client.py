@@ -25,18 +25,38 @@ class TestBuildClient(UiCase):
         self.bin = os.path.join(self.tmp, "stub-bin")
         os.makedirs(self.bin)
         self.bun_log = os.path.join(self.tmp, "bun.log")
-        bun = os.path.join(self.bin, "bun")
-        with open(bun, "w") as f:
-            f.write('#!/bin/sh\nprintf "%%s|%%s\\n" "$PWD" "$*" >> "%s"\n'
-                    '[ "$3" != --outDir ] || { mkdir -p "$4"; echo new > "$4/index.html"; }\n'
-                    'exit "${BUN_STUB_RC:-0}"\n' % self.bun_log)
-        os.chmod(bun, os.stat(bun).st_mode | stat.S_IEXEC)
+        self.stub_bun(self.bin)
         self.env["PATH"] = self.bin + os.pathsep + self.env["PATH"]
         self.kit = os.path.join(self.tmp, "kit")
         for d in ("bin", "lib"):
             shutil.copytree(os.path.join(ROOT, d), os.path.join(self.kit, d), symlinks=True,
                             ignore=shutil.ignore_patterns("__pycache__"))
         os.makedirs(os.path.join(self.kit, "ui"))
+
+    def stub_bun(self, where, name=""):
+        """A bun in WHERE that logs "<dir>|<argv>"; NAME also logs which bun a script in the build would find."""
+        os.makedirs(where, exist_ok=True)
+        bun = os.path.join(where, "bun")
+        with open(bun, "w") as f:
+            f.write('#!/bin/sh\nprintf "%%s|%%s\\n" "$PWD" "$*" >> "%s"\n'
+                    '[ "$3" != --outDir ] || { mkdir -p "$4"; echo new > "$4/index.html"; }\n'
+                    '%sexit "${BUN_STUB_RC:-0}"\n' % (
+                        self.bun_log, 'echo "%s $(command -v bun)" >> "%s.who"\n' % (name, self.bun_log) if name else ""))
+        os.chmod(bun, os.stat(bun).st_mode | stat.S_IEXEC)
+        return bun
+
+    def dock(self, **extra):
+        """`fleet ui build --client` as an app opened from the Dock runs it (#1020): a home, and system folders only."""
+        self.home = os.path.join(self.tmp, "home")
+        path = "/usr/bin:/bin:/usr/sbin:/sbin"
+        if shutil.which("bun", path=path):
+            self.skipTest("this computer has bun in a system folder")
+        return self.run_ui("build", "--client", **dict({"HOME": self.home, "PATH": path}, **extra))
+
+    def who(self):
+        """The bun that ran each step and the one a script in it would find."""
+        with open(self.bun_log + ".who") as f:
+            return sorted(set(f.read().splitlines()))
 
     def run_ui(self, *args, **extra):
         env = dict(self.env, **extra)
@@ -68,6 +88,40 @@ class TestBuildClient(UiCase):
         p = self.run_ui("build", "--client", BUN_STUB_RC="7")
         self.assertEqual(p.returncode, 7)
         self.assertIn("FAIL fleet ui build --client: install --frozen-lockfile exited 7", p.stderr)
+
+    def test_bun_only_in_the_home_directory(self):
+        for rel in (".bun/bin", ".local/bin"):
+            with self.subTest(rel):
+                bun = self.stub_bun(os.path.join(self.tmp, "home", rel), "home")
+                p = self.dock()
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(self.who(), ["home " + bun])
+                os.remove(bun)
+                os.remove(self.bun_log + ".who")
+
+    def test_bun_install_is_looked_at_before_the_home_directory(self):
+        own = os.path.join(self.tmp, "own")
+        bun = self.stub_bun(os.path.join(own, "bin"), "own")
+        self.stub_bun(os.path.join(self.tmp, "home", ".bun", "bin"), "home")
+        p = self.dock(BUN_INSTALL=own)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.who(), ["own " + bun])
+
+    def test_bun_on_path_wins(self):
+        own, path = os.path.join(self.tmp, "own"), os.path.join(self.tmp, "on-path")
+        bun = self.stub_bun(path, "path")
+        self.stub_bun(os.path.join(own, "bin"), "own")
+        self.stub_bun(os.path.join(self.tmp, "home", ".bun", "bin"), "home")
+        p = self.dock(BUN_INSTALL=own, PATH=path + ":/usr/bin:/bin")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.who(), ["path " + bun])
+
+    def test_no_bun_anywhere_says_what_to_run(self):
+        p = self.dock()
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(p.stderr, "FAIL bun was not found. It builds the Fleet UI page. To install it, run in a "
+                                   "terminal: curl -fsSL https://bun.sh/install | bash\n")
+        self.assertEqual(self.bun_calls(), [])
 
     def test_client_build_refuses_lane_roles(self):
         p = self.run_ui("build", "--client", FLEET_ROLE="worker")
