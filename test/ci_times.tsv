@@ -92,6 +92,7 @@ test_call_snooze_topic.py	12.0
 test_call_source.py	2.8
 test_fresh_handoff_account_change.sh	20.0
 test_lane_name_rule.py	1.0
+test_call_summary.py	7.0
 test_call_ttl.py	57.1
 test_call_upkeep.py	148.9
 test_caller_out_survives.sh	16.0

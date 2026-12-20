@@ -152,6 +152,7 @@ Right PageUp PageDown Home End C-c C-d C-l C-u C-r Space`. A literal is at most 
 ```json
 {"rev": "77ab", "decide": "DECIDE", "calls": [
   {"id": "Q342", "num": "342", "from": "DECIDE", "at": "2026-12-01T03:31:22Z", "question": "fleet UI plan Q7, cross-platform.",
+   "summary": "Use one UI codebase on every platform?",
    "options": [{"letter": "a", "text": "build on that split", "rec": true, "downside": null},
                {"letter": "b", "text": "Tauri calls tmux directly", "rec": false, "downside": null}],
    "openedAt": "2026-12-01T03:31:22Z", "refreshedAt": null, "ageText": "asked 3h ago, not refreshed", "stale": false,
@@ -161,6 +162,7 @@ Right PageUp PageDown Home End C-c C-d C-l C-u C-r Space`. A literal is at most 
   {"id": "Q340", "question": "Keep the old name?", "verbatim": "340a", "relayedTo": ["demo-api"], "badge": "failed"}]}
 ```
 
+`summary` (#996): the asker's one plain sentence, up to 90 characters; null when the call has none.
 Issue #140: `openedAt`, `refreshedAt` (null until the asker refreshes), `ageText` (`asked 3h ago, not refreshed`, or
 `STALE: asked 5h ago, not refreshed, ttl 2h` past the TTL), `stale`, `ttl` (2h external, 24h local, or the asker's),
 `dueAt`, and `subject` (`acme/widget#12 @ abc1234 (open)`, the PR an irreversible pick re-checks, else null).

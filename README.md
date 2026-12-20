@@ -1582,17 +1582,18 @@ fleet decisions serve --open          # the hub's DECIDE tab, http://127.0.0.1:7
 fleet decisions tui                   # terminal fallback; j/k move, a/b/c pick, o own answer, r refresh all, v called list, ? help
 fleet decisions pick Q12 --version <token> a   # the token is the call's pickVersion from `ll`; or --text "own words" | --edit "changed rec" | --refuse "why"
 fleet decisions overtaken Q12 --reason "the PR was closed"   # DECIDE or you: close a call events overtook, without an answer
-fleet decisions ask "Ship it?" --options "yes (rec),no" --wait --timeout 30m   # from a lane: exit 0 picked, 1 refused or own answer, 2 no answer, 3 closed as overtaken
+fleet decisions ask "Ship it?" --summary "Ship the fix today?" --options "yes (rec),no" --wait --timeout 30m   # from a lane: exit 0 picked, 1 refused or own answer, 2 no answer, 3 closed as overtaken
 fleet decisions queue                 # DECIDE pane: up to two stable pending calls and a remaining count
 fleet decisions queue mode quiet      # switch to the quiet pane (classic | toggle; bare mode shows the view)
 fleet decisions queue release on      # release push: the release's calls go first in the pane (ends by itself after 6h); off | status
 fleet decisions ll                    # every open call, one block each: age (STALE, ttl, last refresh), rec, asker, full question, options with their downsides, and the call's version to answer against; --json
 fleet decisions lc                    # the same open calls, one line each, grouped by PR, ticket or lane with a batch line for the cheap ones (STALE, due 30m, posts, [rec]); --json
-fleet decisions lr                    # the same open calls, one line each, with what each recommends: rec letter and the rec option's text, plus the policy-prefilled rec where it differs (DECIDE x); --json
+fleet decisions lr                    # the same open calls, one line each, with what each recommends: rec letter and the rec option's text, plus the policy-prefilled rec where it differs (DECIDE x), after the asker's one-sentence summary when there is one; --json
 fleet decisions chat                  # the DECIDE chat as cards a UI renders: text, table, chart (a fleet-chart JSON block, tokens only) and live call cards with a pick command per option; --json, --after CURSOR, --follow (NDJSON)
 fleet decisions lc --tui              # a standing pane: the calls grouped by PR, issue or lane, a cursor (j/k, PgUp/PgDn, g/G), the selected call or group in full below, a letter answers it through pick with its version; ? keys, q asks quit y/n
 fleet decisions find "ship it"        # past answers; an exact repeat of an answered call is answered from the log with its quote
-fleet decisions recent               # answered calls, newest first: id, date, pick (the letter, else own/refuse), the question on one line; --limit N, --json
+fleet decisions recent               # answered calls, newest first: id, date, pick (the letter, else own/refuse), the question on one line; --limit N, --json (with each call's summary and its options as answered)
+fleet decisions revise Q12 --summary "Ship the fix today or wait?" --why "short line"   # one plain sentence, up to 90 characters; new question or option text without one drops the old
 fleet decisions report Q12 ok "merged"   # the asker says whether it acted on the answer
 ```
 
@@ -2261,6 +2262,7 @@ python3 -m unittest test/test_call_ttl.py   # call TTL, age on every surface, PR
 python3 -m unittest test/test_pr_policy.py   # PR action policy (#552): prefilled rec, matched row on every card, dry run, #140 refusals kept
 python3 -m unittest test/test_overtaken.py   # close a call events overtook: no answer, no wake, every reader agrees (#384)
 python3 -m unittest test/test_calls_ll.py   # `fleet decisions ll`: every open call, one block each, fits 60 and 160 columns (#141, #283); `lc`: one line each, the same ids (#612); `lr`: one line each with the rec's text and the desk's differing rec (#758)
+python3 -m unittest test/test_call_summary.py   # a call's one-sentence summary: shown, length-checked, dropped when the question changes; answered calls keep their options (#996)
 python3 -m unittest test/test_auto.py test/test_auto_watch.py test/test_auto_learn.py test/test_ui_auto.py   # `fleet auto`: WATCH/LEARN/LISTEN automation on|off, --for, gates, page toggle (#142)
 python3 -m unittest test/test_burn_cache_waste.py   # `fleet burn` cache-expiry waste (5m vs 1h, compaction apart) and `--compare` for an A/B (#851)
 python3 -m unittest test/test_compact_loop.py       # compaction loop (#975): stopped, marked and told once; a healthy long lane, two compactions, a reopen and a desk never trip; the early first-request check; the other CLIs

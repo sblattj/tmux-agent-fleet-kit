@@ -13,9 +13,10 @@
 #   desk.sh amend <id> <addendum> [relayTo...]         the human added to an answer already given (refuses an open call);
 #                                                      also appends a decisions-log.jsonl line with amend:true, the whole
 #                                                      amended answer as verbatim and the addendum as amended (issue #207)
-#   desk.sh revise <id> <new question text> [why]      facts changed the call: a new rev, old text kept (issue #60);
+#   desk.sh revise <id> <new question> [why] [summary] facts changed the call: a new rev, old text kept (issue #60);
 #                                                      runs `fleet decisions revise`, so decisions.jsonl and this file
 #                                                      get the same revisions[] entry. A different topic is refused.
+#                                                      Without a summary the old one is dropped (issue #996).
 #   desk.sh overtaken <id> <reason>                    events overtook the call: close it without an answer (issue #384);
 #                                                      runs `fleet decisions overtaken`. No decision, no log line, no
 #                                                      lane woken; works on a stale call or one whose subject moved.
@@ -206,8 +207,8 @@ case $cmd in
           "(.[\$k][]|select(.id==\$id)) |= (.status=\$st|.answer=\$a|.answeredAt=\$at) | (.decisions[]|select(.item==\$id)) |= (.decision=\$a) $log" || exit $? ;;
   revise) id=$(need_gid "$1") q=$2 w=${3:-desk revise: new facts or the call moved the pick}
         kit_fleet
-        out=$(FLEET_DESK_GOAL=$f FLEET_GOAL_BIN=$v "$fb" decisions revise "$id" --question "$q" --why "$w" 2>&1) || { echo "$out" >&2; exit 1; }
-        echo OK; jq -rR 'fromjson? | objects | .subjectUnread // empty | "NOTE " + .' <<<"$out" ;;  # issue #471
+        out=$(FLEET_DESK_GOAL=$f FLEET_GOAL_BIN=$v "$fb" decisions revise "$id" --question "$q" --why "$w" ${4:+--summary "$4"} 2>&1) || { echo "$out" >&2; exit 1; }
+        echo OK; jq -rR 'fromjson? | objects | (.subjectUnread, .summaryDropped) // empty | "NOTE " + .' <<<"$out" ;;  # issues #471, #996
   _revised) id=$1 fields=$2  # internal: `fleet decisions revise` mirrors its committed result here
         mesh check-store "$id" || exit $?
         row=$(mesh get "$id") || exit $?
@@ -236,5 +237,5 @@ case $cmd in
         case $mode in add) expr='.relayTo=((.relayTo//[])+$rt|unique)';; set) expr='.relayTo=$rt';; *) echo "mode must be add|set"; exit 2;; esac
         apply --arg id "$id" --argjson rt "$rt" --arg chg "Relay targets for $id: $mode $*" --arg why "duplicate asker or stopped session" \
           "(.[\$k][]|select(.id==\$id)) |= ($expr) $log" ;;
-  *) sed -n '2,31p' "$0"; exit 2 ;;
+  *) sed -n '2,32p' "$0"; exit 2 ;;
 esac

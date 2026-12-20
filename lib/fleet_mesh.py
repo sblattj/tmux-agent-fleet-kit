@@ -6346,6 +6346,9 @@ def _open_fields(args, rec):
     rec["source"] = _clean_source(args.get("source")) or rec.get("from")
     if args.get("topic") not in (None, ""):  # issue #859: the asker's parent topic; unset is inferred on read
         rec["topic"] = clean_topic(args.get("topic"))
+    summary = clean_summary(args.get("summary"))  # issue #996
+    if summary:
+        rec["summary"] = summary
     send_approval = args.get("sendApproval")
     if send_approval is not None and not isinstance(send_approval, bool):
         raise ValueError("`sendApproval` must be true or false")
@@ -6366,6 +6369,29 @@ def _open_fields(args, rec):
 
 
 _TOPIC = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/#-]{0,79}")
+
+
+SUMMARY_MAX = 90  # issue #996: characters in a call's one-sentence summary
+
+
+def clean_summary(v):
+    """Issue #996: a call's plain one-sentence summary on one line, None when left out or blank. Too long is refused
+    with both numbers, never cut."""
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError("`summary` must be a string: one plain sentence, up to %d characters" % SUMMARY_MAX)
+    v = " ".join(v.split())
+    if len(v) > SUMMARY_MAX:
+        raise ValueError("`summary` is %d characters and the limit is %d: say it in one shorter plain sentence "
+                         "(nothing was written)" % (len(v), SUMMARY_MAX))
+    return v or None
+
+
+def call_summary(row):
+    """The stored summary of a call as one line, or None: an older call has none (issue #996)."""
+    v = (row or {}).get("summary")
+    return (" ".join(v.split()) or None) if isinstance(v, str) else None
 
 
 def clean_topic(v):
@@ -7127,7 +7153,8 @@ def t_decision_open(args):
     q = args.get("question")
     check_question(q)
     asker = _sender(args)
-    outbox_numbers(asker, q, json.dumps([args.get("options"), args.get("claims")], ensure_ascii=False))
+    outbox_numbers(asker, q, json.dumps([args.get("options"), args.get("claims")], ensure_ascii=False),
+                   str(args.get("summary") or ""))
     allow = args.get("allow")
     if allow is not None:
         if not isinstance(allow, list) or not set(allow) <= set(ALLOW_TYPES):
@@ -8371,6 +8398,8 @@ def _split_revised_call(rows, damaged, prior, current):
     revisions = current.get("revisions") or []
     if len(askers) < 2 or not revisions or current.get("rev") == prior.get("rev"):
         return None
+    if revisions[-1].get("changed") == ["summary"]:  # issue #996: a new summary asks nothing new
+        return None
     by = revisions[-1]["by"]
     # A PR's new owner speaks for the past owner that asked. A past owner's words count for that PR, never for another
     # asker. The desk and the operator revise the first asker's part.
@@ -8424,13 +8453,14 @@ def t_decision_revise(args):
     if row is not None and by not in askers and by != desk_name():
         raise revise_refusal(row, askers)
     outbox_numbers(by, str(args.get("question") or ""), why,
-                   json.dumps([args.get("options"), args.get("claims")], ensure_ascii=False))
+                   json.dumps([args.get("options"), args.get("claims")], ensure_ascii=False),
+                   str(args.get("summary") or ""))
     res = fleet_decisions.revise(did, question=args.get("question"), options=args.get("options"),
                                  claims=args.get("claims"), why=why, source=args.get("source"), by=by,
-                                 pr=args.get("pr"))
-    unread = res.get("subjectUnread")
+                                 pr=args.get("pr"), summary=args.get("summary"))
+    notes = [n for n in (res.get("subjectUnread"), res.get("summaryDropped")) if n]
     return "revised %s to rev %d (changed: %s); %s%s" % (res["id"], res["rev"], ", ".join(res["changed"]),
-                                                         (unread + "; ") if unread else "",
+                                                         "".join(n + "; " for n in notes),
                                                          res.get("delivery") or "no one to tell")
 
 
@@ -8587,7 +8617,9 @@ TOOLS = [
     ("peer_inbox", "Read unread (advances cursor); all=true reads all.",
      _schema({"name": _S, "all": {"type": "boolean"}}), t_peer_inbox),
     ("decision_open", "Open a decision for the decisions desk.",
-     _schema({"question": _S, "options": OPTIONS_SCHEMA, "from": _S,
+     _schema({"question": _S, "summary": {"type": "string", "description": "one short plain sentence saying what you "
+                                          "ask, up to %d characters, no jargon or ids; always give it" % SUMMARY_MAX},
+              "options": OPTIONS_SCHEMA, "from": _S,
               "pr": PR_FACTS_SCHEMA,
               "allow": {"type": "array", "items": {"type": "string", "enum": list(ALLOW_TYPES)}},
               "recheckAfter": {"type": "string", "description": "re-check after an ISO 8601 time or duration "
@@ -8644,7 +8676,9 @@ TOOLS = [
      t_decision_answer),
     ("decision_revise", "Revise your open call: new question and/or options, with a reason; old text kept as a "
      "revision; a different topic is refused (open a new call).",
-     _schema({"id": _S, "question": _S, "options": OPTIONS_SCHEMA, "pr": PR_FACTS_SCHEMA, "why": _S,
+     _schema({"id": _S, "question": _S, "summary": {"type": "string", "description": "as in decision_open; a new "
+                                                    "question or new options drop the old one"},
+              "options": OPTIONS_SCHEMA, "pr": PR_FACTS_SCHEMA, "why": _S,
               "source": {"type": "string", "description": "what changed the facts: command, file:line, URL or "
                          "quote id"}, "from": _S}, ["id", "why"]), t_decision_revise),
     ("decision_report", "Report whether you acted on an answer (ok=true acted, false act failed).",

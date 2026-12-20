@@ -70,6 +70,7 @@ def _card(row):
     question, opts = _options(row)
     info = fleet_stale.age_info(dict(row, status=row.get("status") or "open"))
     return {"id": cid, "num": _num(cid), "from": row.get("from"), "at": row.get("at"), "question": question,
+            "summary": fleet_mesh.call_summary(row),  # issue #996: null when the asker gave none
             "options": opts, "openedAt": info["openedAt"], "refreshedAt": info["refreshedAt"],
             "ageText": info["text"], "stale": info["stale"], "ttl": info["ttl"], "dueAt": info["dueAt"],
             "subject": fleet_mesh.subject_text(row.get("subject")) or None,

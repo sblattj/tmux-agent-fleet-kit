@@ -10,8 +10,9 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
   fleet decisions pick <id> [--version TOKEN] <letter|--text "..."|--edit "..."|--refuse ["why"]>
   fleet decisions retry <id>                                      re-wake the targets whose relay failed or queued
   fleet decisions upkeep                                          run one call upkeep and answer recovery pass
-  fleet decisions revise <id> [--question Q] [--options-json JSON] --why W [--source S] [--by NAME]
-                                                                  new rev of an open call (old text kept, same topic)
+  fleet decisions revise <id> [--question Q] [--summary S] [--options-json JSON] --why W [--source S] [--by NAME]
+                                                                  new rev of an open call (old text kept, same topic);
+                                                                  a new question or options drop the old summary (#996)
   fleet decisions overtaken <id> --reason "<why>"                 DECIDE: close a call events have overtaken (#384);
                                                                   not an answer: nothing logged or forwarded, no
                                                                   lane woken; works on a stale or moved call
@@ -52,14 +53,15 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
       [--host H]                                                  #140); restarts its TTL, re-pins its subject (read
                                                                   on host H: bitbucket, gitlab, ado, github, #471)
   fleet decisions ask "<q>" [--options a,b] [--allow pick,own] [--wait] [--timeout 30m] [--new]
-                     [--source S] [--send-approval true|false]
+                     [--source S] [--send-approval true|false] [--summary "one plain sentence, up to 90 characters"]
                                                                   exit 0 picked, 1 refused / own answer, 2 no answer yet,
                                                                   3 closed as overtaken (nobody answered)
   fleet decisions find "<text>"                                   past answered calls matching the text
   fleet decisions recent [--json] [--limit N] [--width N]         answered calls, newest answer first (default 20): id,
                                                                   date, pick (the option letter, else the log's kind:
                                                                   own, refuse, ...),
-                                                                  the question on one line clipped to the width (#953)
+                                                                  the question on one line clipped to the width (#953);
+                                                                  --json adds the summary and the options as answered
   fleet decisions learn [<id>]                                    learn this: one LEARN row with the human's words
   fleet decisions intake ["<WATCH lines>"|-]                      DECIDE: FYI lines to ROUTE alone; TASK-CANDIDATE
                                                                   lines become calls (ROUTE hears only after a yes);
@@ -376,6 +378,7 @@ def open_cards(include_snoozed=False):
         card["pickVersion"] = pick_version(card, rows.get(cid) or {})
         card.update(card_claims(prim["id"], card["options"]))
         card["unchecked"] = card_unchecked(prim["id"])  # issue #62
+        card["summary"] = mesh.call_summary(rows.get(cid))  # issue #996
         card["topic"], card["topicFrom"] = mesh.call_topic(rows.get(cid) or prim, roster)  # issue #859
         if prim["id"] in snoozed and not include_snoozed:
             n_snoozed += 1
@@ -932,7 +935,8 @@ def _goal_item(cid):
     return mesh.decision_desk_item(cid, goal_path())
 
 
-def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, source=None, by=None, pr=None):
+def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, source=None, by=None, pr=None,
+           summary=None):
     """Issue #60: the one revise path (decision_revise, desk.sh revise, the UI, refresh). Appends a revisions[] entry
     {rev, at, by, why, source, old, new, changed} and bumps rev on the decisions.jsonl row, mirrors the result onto
     the desk's copy (desk.sh _revised), then tells the other side (the desk when the asker revised, else the asker).
@@ -947,6 +951,9 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
         changes["options"] = mesh._clean_options(options)
     if claims is not None:
         changes["claims"] = mesh._clean_claims(claims, {}) or []
+    summary = mesh.clean_summary(summary)  # issue #996
+    if summary:
+        changes["summary"] = summary
     by = by or sender()
     gi = _goal_item(cid)
     current = mesh.decision_write_target(cid, gi, require_row=True)
@@ -989,7 +996,7 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
             r.pop("policy", None)
             if prefilled is not None and prefilled.get("policy"):
                 r["policy"] = prefilled["policy"]
-        if unread:
+        if unread or got["e"]["changed"] == ["summary"]:  # issue #996: a new summary is no recheck of the facts
             return
         stale.record_refresh(r, got["e"].get("at") or mesh.now(), by, checked_claims=by in askers)
         r.pop("subjectChangedAt", None)
@@ -1020,8 +1027,11 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
     mesh.log("decisions revise %s rev=%d by=%s changed=%s" % (row.get("id") or cid, entry["rev"], by,
                                                                ",".join(entry["changed"])))
     return {"ok": True, "id": row.get("id") or cid, "question": row.get("question"), "rev": entry["rev"],
-            "changed": entry["changed"], "why": entry["why"], "summary": rv.summary(row), "delivery": delivery,
-            **({"subjectUnread": unread} if unread else {})}
+            "changed": entry["changed"], "why": entry["why"], "revSummary": rv.summary(row),
+            "summary": mesh.call_summary(row), "delivery": delivery, **({"subjectUnread": unread} if unread else {}),
+            **({"summaryDropped": "the old summary was dropped because the call now asks something else: revise again "
+                                  "with a new one"} if "summary" in entry["new"] and not entry["new"]["summary"]
+               else {})}
 
 
 def overtaken(cid, reason):
@@ -1136,19 +1146,25 @@ def _answer_pick(row, verbatim, kind):
 
 
 def recent(limit=20):
-    """issue #953: answered calls, newest answer first: [{id, at, date, pick, kind, question, answer, asker}].
+    """issue #953: answered calls, newest answer first: [{id, at, date, pick, kind, question, answer, asker,
+    summary, options}], the options as they were when answered (issue #996).
     The same sources as find: the store joined with the answer log (amendments applied), then desk-only answered
     items."""
+    import fleet_calls_table  # lazy: it imports this module
     logs = latest_log()
     entries = mesh.answer_log()
     out, seen = [], set()
 
     def add(row, lg):
         verbatim = lg.get("verbatim") or row.get("answer") or ""
+        row = mesh._revisions().as_of_rev(row, row.get("answeredRev") or lg.get("answeredRev"))  # issue #996
         pick, kind = _answer_pick(row, verbatim, lg.get("kind") or row.get("answerKind") or "")
         at = lg.get("at") or row.get("answeredAt") or ""
         out.append({"id": row.get("id"), "at": at, "date": at[:10], "pick": pick, "kind": kind,
-                    "question": row.get("question") or "", "answer": verbatim, "asker": row.get("from") or ""})
+                    "question": row.get("question") or "", "answer": verbatim, "asker": row.get("from") or "",
+                    "summary": mesh.call_summary(row),
+                    "options": [{k: o[k] for k in ("letter", "text", "rec", "downside")}
+                                for o in fleet_calls_table._options(row)[1]]})
         seen.add(row.get("id"))
 
     for d in mesh.decisions():
@@ -1242,7 +1258,8 @@ def parse_duration(s):
     return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
 
 
-def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, source=None, send_approval=None):
+def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, source=None, send_approval=None,
+        summary=None):
     mesh.side_refuse("open")  # a side run asks through its parent lane, never the desk (issue #12)
     if not force_new and send_approval is None:
         try:
@@ -1269,6 +1286,8 @@ def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, sour
         args["sendApproval"] = send_approval
     if allow:
         args["allow"] = allow
+    if summary:
+        args["summary"] = summary
     res = mesh.t_decision_open(args)
     out.write(res + "\n")
     out.flush()
@@ -2791,6 +2810,8 @@ class Tui:
         if c.get("joinedWith"):  # issue #925
             lines.append("    joined with %s: one answer answers each asker under its own id"
                          % ", ".join(c["joinedWith"]))
+        if c.get("summary"):  # issue #996
+            lines.append("    In short: " + c["summary"])
         lines.append("    " + c["question"])
         if c.get("revSummary"):  # issue #60
             r = c.get("revision") or {}
@@ -3274,10 +3295,10 @@ def main(argv):
         if cmd == "revise":  # issue #60: the one revise path; desk.sh revise calls this
             need_id(cmd, rest)
             if not rest:
-                raise ValueError("usage: revise <id> [--question Q] [--options-json JSON] --why W [--source S] [--by NAME]")
+                raise ValueError("usage: revise <id> [--question Q] [--summary S] [--options-json JSON] --why W [--source S] [--by NAME]")
             cid, kw, i = rest[0], {}, 1
             flags = {"--question": "question", "--options-json": "options", "--claims-json": "claims", "--why": "why",
-                     "--source": "source", "--by": "by"}
+                     "--source": "source", "--by": "by", "--summary": "summary"}
             while i < len(rest):
                 if rest[i] not in flags or i + 1 >= len(rest):
                     raise ValueError("revise: unknown or empty flag %s" % rest[i])
@@ -3376,12 +3397,12 @@ def main(argv):
                                                 h.get("question"), h.get("verbatim")))
             return 0
         if cmd == "ask":
-            usage = "usage: ask \"<question>\" [--options a,b] [--wait] [--timeout 30m] [--source S] [--send-approval true|false]"
+            usage = "usage: ask \"<question>\" [--options a,b] [--wait] [--timeout 30m] [--source S] [--send-approval true|false] [--summary S]"
             if not rest:
                 raise ValueError(usage)
             mesh.check_question(rest[0])  # issue #610: refuse an empty or flag-only question before anything runs
             q, opts, allow, wait, timeout, new, src = rest[0], [], None, False, 1800.0, False, None
-            send_approval = None
+            send_approval, summary = None, None
             i = 1
             while i < len(rest):
                 f = rest[i]
@@ -3403,12 +3424,15 @@ def main(argv):
                 elif f == "--source" and i + 1 < len(rest):
                     src = rest[i + 1]
                     i += 2
+                elif f == "--summary" and i + 1 < len(rest):
+                    summary = mesh.clean_summary(rest[i + 1])
+                    i += 2
                 elif f == "--send-approval" and i + 1 < len(rest) and rest[i + 1] in ("true", "false"):
                     send_approval = rest[i + 1] == "true"
                     i += 2
                 else:
                     raise ValueError("unknown or invalid ask flag %s" % f)
-            return ask(q, opts, allow, wait, timeout, new, source=src, send_approval=send_approval)
+            return ask(q, opts, allow, wait, timeout, new, source=src, send_approval=send_approval, summary=summary)
         if cmd == "report":
             need_id(cmd, rest)
             if len(rest) < 2 or rest[1] not in ("ok", "fail"):

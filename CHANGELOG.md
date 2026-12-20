@@ -13,6 +13,15 @@
 
 ## Unreleased
 
+### Added
+
+- A call can carry a `summary`: what is asked, in one plain sentence of up to 90 characters (fixes #996). `decision_open`, `decision_revise`, `fleet decisions ask|revise --summary` and `desk.sh revise` take it; a longer one is refused with both numbers, never cut. `ll` and `lr` show it, and it is in the JSON of `ll`, `lc`, `lr`, `state`, `recent` and `/api/v1/calls` (null when a call has none). A revise that changes the question or the options drops the old summary unless it brings a new one, and says so. The tool description, the fleet rules, DECIDE's role and the desk skill ask for one.
+- `fleet decisions recent --json` gives each answered call's options as they were when it was answered, with the rec and the downsides (refs #996).
+
+### Changed
+
+- `fleet decisions revise` prints its note ("rev 2, changed: ...") as `revSummary`, the name cards already use; `summary` there is now the call's own (refs #996).
+
 ## v1.0.38 (2026-12-19)
 
 ### Added
