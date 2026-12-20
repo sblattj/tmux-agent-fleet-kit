@@ -1842,6 +1842,8 @@ class TestDecideQueue(Base):
                 self.assertIn("lane-a", result.stderr)
         with patch.object(fleet_ui, "ensure_hub", return_value="http://127.0.0.1:9/?t=fake"), \
              patch.object(fleet_ui.subprocess, "Popen") as launch, \
+             patch.object(fleet_ui, "client_built", return_value=True), \
+             patch.object(fleet_ui, "client_old", return_value=False), \
              patch.object(fleet_app, "alive", return_value=True), \
              patch.object(fleet_app, "desks", return_value=[]), \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
