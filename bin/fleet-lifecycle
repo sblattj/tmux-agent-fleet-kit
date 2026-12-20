@@ -24,6 +24,10 @@
 #   fleet reopen NAME [--fresh] [--yes] [--no-proof]   parked/done lane back: resume the same id, or --fresh from
 #                                     handoff/NAME.md; --no-proof is passed to fleet launch (tests with stub CLIs).
 #                                     A desk that is off is refused: fleet desks on NAME brings it back (#268).
+#                                     A worker with a goal file and no session on this computer (moved here: its row
+#                                     has startFromGoal) starts fresh on its goal, with or without --fresh, and so
+#                                     does a message to it. Not while the fleet is on hold, its folder is missing or
+#                                     its goal file fails fleet-goal check; one that lost its session id is refused (#1011)
 #                                     A reopen keeps the CLI, effort and file/flag model. Claude kit models follow cost mode.
 #                                     Cost mode on: a claude lane (not a worker whose goal is active)
 #                                     whose last turn's context (input + cache read + cache creation tokens, after the
@@ -3046,6 +3050,53 @@ desk_fallback() { # desk role dir noproof fleet-bin -> 0 when the desk came back
   return 0
 }
 
+never_ran_here() { # name -> 0 when nothing says this lane ever had a session on this computer (issue #1011): a lane that
+  # lost its session id still has its launch record, lane id or last working session, and must not start over silently
+  [ ! -e "$STATE/launch/$1.launch.json" ] || return 1
+  jq -e --arg n "$1" '.[$n] | [.session_id, .laneId, .legacyLaneSession, .resumedAt, .pane, (.lastWorking // {} | keys[0])]
+    | all(. == null or . == "")' "$ROSTER" >/dev/null 2>&1
+}
+
+starts_from_goal() { # name -> 0 for a worker with a goal file and no session: its row says startFromGoal (a lane moved
+  # here from another computer), or it never ran here
+  jq -e --arg n "$1" '.[$n] | (.session_id // "") == "" and (.role // "worker") == "worker" and (.goalFile // "") != ""' \
+    "$ROSTER" >/dev/null 2>&1 || return 1
+  [ "$(roster_get "$1" startFromGoal)" = true ] || never_ran_here "$1"
+}
+
+prepare_goal_start() { # name dir -> handoff/NAME.md (the first note) and handoff/NAME.goal.txt (the /goal line); dies with
+  # a plain reason, nothing written, when the lane can't start. Reasons are short: a message's sender sees 200 characters
+  local name=$1 dir=$2 goal cond= out more note=$STATE/handoff/$1.md
+  if [ -e "$STATE/schedule/hold" ] && [ "$(roster_get "$name" startFromGoal)" = true ]; then
+    die "lane $name not started: the fleet is on hold; fleet schedule start ends the hold"
+  fi
+  [ -d "$dir" ] || die "lane $name not started: its folder $dir is not on this computer"
+  goal=$(roster_get "$name" goalFile)
+  if ! out=$("$HERE/fleet-goal" check "$goal" 2>&1) || ! cond=$("$HERE/fleet-goal" condition "$goal" 2>&1); then
+    [ -z "$cond" ] || out=$cond
+    out=$(head -1 <<< "$out"); out=${out#FAIL }; out=${out#"$goal: "}
+    die "lane $name not started: its goal file is not usable: $out ($goal)"
+  fi
+  more=" Your first note is $note: read it, then your inbox with peer_inbox."
+  [ $((${#cond} + ${#more})) -gt 3980 ] || cond=$cond$more  # /goal takes 4000; kiro adds --max N
+  mkdir -p "$STATE/handoff"
+  [ ! -s "$note" ] || cp -p "$note" "$STATE/handoff/$name.prev.md"
+  cat > "$note" <<EOF
+You are lane $name, started fresh on this computer. You have no earlier session here, so nothing is remembered: your goal
+file says what is done and what is next. Check the state of the work folder before you rely on it.
+
+## Goal file
+$goal
+
+## Work folder
+$dir
+
+## Inbox
+$STATE/inbox/$name.jsonl (read it with peer_inbox: messages may be waiting)
+EOF
+  printf '%s\n' "$cond" > "$STATE/handoff/$name.goal.txt"
+}
+
 cmd_reopen() {
   local original_argv=("$@")
   local name= fresh=0 withgoal=0 cli role dir sid status fb file model msrc keep formsg=0 noproof= yes= grc gout why natv=0 v rp
@@ -3224,7 +3275,12 @@ cmd_reopen() {
     flog "$name reopened fresh=$fresh (fleet desks up, its desk window)"
     return 0
   fi
-  if [ "$fresh" = 1 ]; then
+  if [ "$rebuild" = 0 ] && starts_from_goal "$name"; then  # issue #1011
+    prepare_goal_start "$name" "$dir"
+    fresh=goal
+    roster_merge "$name" '{"startFromGoal":true}'  # fleet launch clears it, and puts it back when the start fails
+    FLEET_ROLE= "$fb" launch "$@" "$name" goal "$STATE/handoff/$name.goal.txt"
+  elif [ "$fresh" = 1 ]; then
     file=$STATE/handoff/$name.md
     # issue #799: after an account change a quoting handoff on disk is rewritten to the pointer-only one
     { [ -s "$file" ] && ! pyh acctstale "$name" 2>/dev/null; } || cmd_handoff "$name" >/dev/null

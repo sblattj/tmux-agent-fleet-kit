@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- A worker lane with a goal file and no session on this computer (one moved here from another computer) starts fresh on its goal, by `fleet reopen NAME` or by a message to it (fixes #1011). Before, both stopped at `has no session id`. Its first note names the goal file and its inbox, and the message stays there unread until the lane reads it. Nothing starts, and the reason is plain, while the fleet is on hold (`fleet schedule start` ends that), when the lane's folder is not on this computer, or when its goal file is not usable. A first start that fails leaves the lane parked, to be tried again. A lane that did run here and lost its session id is still refused, so it never starts over silently.
+
+### Fixed
+
+- Two messages at once to a parked lane no longer tell the second sender `reopen FAILED: ... has a lifecycle command in progress`: that sender waits for the first start and wakes the lane (refs #1011).
+
 ## v1.0.39 (2026-12-19)
 
 ### Added

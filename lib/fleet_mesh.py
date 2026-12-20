@@ -3199,7 +3199,9 @@ def reopen(to):
         lines = out.splitlines()
         at = next((i for i, l in enumerate(lines) if l.startswith("FAIL ")), 0)
         out = "\n".join(lines[at:] + lines[:at])
-        tag = ALREADY_LIVE + ": " if (" is already live " in out or " is already live (" in out) else ""
+        live = (" is already live " in out or " is already live (" in out
+                or "lane %s is live (its " % to in out)  # issue #1011: fleet reopen's own words for it
+        tag = ALREADY_LIVE + ": " if live else ""
         return False, "%sexit %d: %s" % (tag, p.returncode, out[:200])
     return True, "ok"
 
@@ -3294,6 +3296,27 @@ def heal_live(to):
     return True
 
 
+LANE_BUSY = "has a lifecycle command in progress"  # lib/fleet_move.py lane_lock's refusal
+
+
+def wait_lane_free(to, end, poll=0.5):
+    """Issue #1011: wait until no lifecycle command holds <to>'s lane lock, or the monotonic time `end`. True when it
+    is free. Never waits inside the command that holds it."""
+    if os.environ.get("FLEET_LIFECYCLE_LOCK", "").rpartition(":")[0] == to:
+        return False
+    path = os.path.join(state_dir(), "move-locks", _check_name(to) + ".lock")
+    while time.monotonic() < end:
+        try:
+            with open(path, "a") as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            time.sleep(poll)
+        except OSError:
+            return False
+    return False
+
+
 def reopen_or_heal(frm, to, entry):
     """Bring a parked, done or stopped lane back for a message: (prefix, entry, None) to wake it, or (None, entry,
     detail) when it could not be brought back. Issue #337: a row that only says parked over a live lane is healed and
@@ -3313,6 +3336,17 @@ def reopen_or_heal(frm, to, entry):
         return None, entry, held
     ok, detail = reopen(to)
     log("deliver %s -> %s reopen ok=%s %s" % (frm, to, ok, detail))
+    # issue #1011: another message (or ROUTE) is already bringing the lane back. Wait for that, then wake the lane; if
+    # it did not come back, try once more ourselves
+    end = time.monotonic() + reopen_wait()
+    while not ok and LANE_BUSY in detail and not move_pending(to) and wait_lane_free(to, end):
+        fresh = load_roster().get(to) or entry
+        if live_despite_status(to, fresh):
+            heal_live(to)
+            log("deliver %s -> %s: another command brought it back" % (frm, to))
+            return "", load_roster().get(to) or fresh, None
+        ok, detail = reopen(to)
+        log("deliver %s -> %s reopen again ok=%s %s" % (frm, to, ok, detail))
     if ok:
         return "reopened %s; " % to, load_roster().get(to) or entry, None
     fresh = load_roster().get(to) or entry
