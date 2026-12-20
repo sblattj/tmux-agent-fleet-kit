@@ -208,6 +208,7 @@ import fleet_outbox_tab as tabs  # noqa: E402  the agent's own tab: stage there,
 import fleet_outbox_delivered as delivered  # noqa: E402  did the Teams message land: whosaid drafts delivered (#778)
 import fleet_outbox_numbers as numbers  # noqa: E402  the current draft number in what OUTBOX writes (issue #891)
 import fleet_outbox_replies as replies  # noqa: E402  a reply since the card stops the send (issue #890)
+import fleet_outbox_text as fulltext  # noqa: E402  one draft in full, for the person only (issue #997)
 import fleet_outbox_surface as surface  # noqa: E402  the Teams app first, the agent's tab as the fallback (#843)
 import fleet_outbox_lint as lint  # noqa: E402  a bare link in parentheses breaks in a chat app (issue #949)
 import fleet_desk_adopt as adoption  # noqa: E402  a desk session the kit lost track of, and its repair (issue #824)
@@ -4055,6 +4056,7 @@ def main(argv=None):
     more.update(refresh.add_parsers(sp))
     more.update(dispatch.add_parsers(sp))
     more.update(delivered.add_parsers(sp))
+    more.update(fulltext.add_parsers(sp))
     a = p.parse_args(argv)
     for out in (sys.stdout, sys.stderr):
         if hasattr(out, "reconfigure"):
@@ -4085,6 +4087,7 @@ delivered.bind(globals())
 replies.bind(globals())
 refresh.bind(globals())
 dispatch.bind(globals())
+fulltext.bind(globals())
 
 if __name__ == "__main__":
     sys.exit(main())
