@@ -39,6 +39,8 @@
   - A send that fails takes its text back out of the lane's box and leaves other people's keys. When it can't tell them apart it deletes nothing and says so.
   - Text that starts with `!` (a shell command in Claude Code) was refused too, and now goes through.
   - The message box keeps your text after a failed send and says in plain words that it was not sent and why. After a dropped connection, or when the lane does not react to Enter, it says the message may or may not have been sent.
+- The Windows starter no longer stops when Windows refuses to start a program (fixes #1004). A blocked, cancelled or unreadable app installer, an app that will not start, or a browser that will not start now gets one line saying what happened and what to do, and the rest of the setup and its checks go on, with the failure named in the report. Before, the whole setup ended with "something went wrong that this setup did not expect".
+- A Windows setup that stops for a restart now leaves a short `fleet-setup-report.txt` on the Desktop saying so, and whether the setup reopens by itself afterwards (refs #1004). The finished run replaces it.
 
 ## v1.0.38 (2026-12-19)
 
