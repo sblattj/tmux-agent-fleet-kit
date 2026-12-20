@@ -661,7 +661,7 @@ class TestBrowser(Base):
             for sel in (call, draft, box):
                 b.cdp.wait("!!document.querySelector(%s)" % json.dumps(sel))
             text = ""
-            for width, height in ((1440, 900), (1000, 560), (760, 420)):
+            for width, height in ((1440, 900), (1000, 560), (760, 420), (640, 480)):  # the last: the app's smallest
                 size = "%dx%d" % (width, height)
                 b.cdp.call("Emulation.setDeviceMetricsOverride",
                            {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
@@ -702,6 +702,18 @@ class TestBrowser(Base):
                     b.mouse(".item-top button")
                     b.cdp.wait("!document.querySelector('.item')")
                     check(None, False, text, "closed %s %s" % (kind, size))
+                # from one kept open straight to the other, and back, with words in the box
+                names = []
+                for sel in (call, draft, call):
+                    b.mouse(sel)
+                    b.cdp.wait("document.querySelector('.item')?.dataset.kept === 'true' && "
+                               "!!document.querySelector('%s[aria-current]')" % sel.replace("'", "\\'"))
+                    names.append(b.cdp.eval("document.querySelector('.item h2').textContent"))
+                    check(names[-1], True, text, "switched to %s %s" % (sel, size))
+                self.assertEqual((names[0], names[2]), ("Q901", "Q901"), size)
+                self.assertNotEqual(names[1], "Q901", size)
+                b.mouse(".item-top button")
+                b.cdp.wait("!document.querySelector('.item')")
             self.assertEqual(b.posts("/calls/Q901/answer"), [])
             self.assertEqual(b.posts("/input"), [])
             b.mouse(call)
