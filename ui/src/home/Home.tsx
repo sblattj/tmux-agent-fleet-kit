@@ -11,6 +11,7 @@ import {
   type DecideCard,
   type DecisionsState,
   type OutboxState,
+  type InputImage,
   type InputResult,
   type LanesState,
   withVersion,
@@ -148,9 +149,9 @@ export function Home(p: HomeProps): JSX.Element {
   const answer = (card: { call: string; num: string; version?: string | null }, body: AnswerBody) =>
     post({ id: card.call, num: card.num, version: card.version }, body);
 
-  const send = async (text: string): Promise<InputResult> => {
+  const send = async (text: string, images?: InputImage[]): Promise<InputResult> => {
     if (!desk) throw new ApiError(409, "no_desk", "No DECIDE desk is running.");
-    const r = await api.input(desk, text, true);
+    const r = await (images ? api.input(desk, text, true, images) : api.input(desk, text, true));
     chat.reload();
     return r;
   };

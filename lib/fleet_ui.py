@@ -415,6 +415,8 @@ def serve(port, bind, open_page, tab=None, out=sys.stdout, url_file=None):
         base = "http://%s:%d/?t=%s" % (host, holder["port"], token)
         return (tab_url(base, t) if t else base) + ("#" + cid if cid else "")
 
+    import fleet_images
+    fleet_images.sweep(mesh.state_dir())  # pictures past their age (#1018)
     allowed = set()  # filled once the port is known
     mounts, dhub = build_mounts(token, allowed, url_for)
     try:

@@ -51,7 +51,7 @@ const desks = desksJson as unknown as DesksState;
 const decideChat = decideChatJson as unknown as DecideChatPage;
 
 /** #989: features health.json does not list until every module is merged; the mock serves them all. */
-export const HOME_FEATURES = ["burn", "outbox", "decisions-recent", "relay-messages", "desks", "outbox-text", "decide-chat", "answer-version"];
+export const HOME_FEATURES = ["burn", "outbox", "decisions-recent", "relay-messages", "desks", "outbox-text", "decide-chat", "answer-version", "input-images"];
 
 /** The panels' ages count from `at`, so the mock's data is always a few seconds old. */
 function fresh<T extends { at: string | null }>(v: T): T {

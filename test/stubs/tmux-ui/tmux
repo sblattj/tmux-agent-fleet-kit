@@ -11,6 +11,7 @@ A pane with a "box" key is a real CLI's input box: Claude Code (2.1.353, issue #
 when the box says "cli": "codex". See claude()."""
 import json
 import os
+import re
 import sys
 import time
 
@@ -73,7 +74,9 @@ def claude(pane, text=None, paste=False, key=None, n=1):
     typed keys is a new line (it takes fast keys for a paste; measured, 0 of 12 sent).
     "vim": "normal" | "insert" is Claude Code's vim mode: in NORMAL a paste still lands, Backspace only moves.
     Test knobs: "human": [k, text] types text as a person right after paste k (0: right before paste 1), "eat": [k, ...]
-    loses those pastes, "deaf": true ignores Enter."""
+    loses those pastes, "deaf": true ignores Enter, "plain": true leaves a pasted picture path as text.
+    A paste that is only the path of a picture is one `[Image #N]` item and a blank (issue #1018, both CLIs; "images" is
+    the count so far). Codex takes a blank in the path only behind a backslash."""
     b = pane["box"]
     items, at = b["items"], b["at"]
     human, codex, vim = b.get("human"), b.get("cli") == "codex", b.get("vim")
@@ -105,6 +108,9 @@ def claude(pane, text=None, paste=False, key=None, n=1):
             lines = " +%d lines" % text.count("\n") if "\n" in text else ""
             new = ["[Pasted text #%d%s]" % (b["chips"], lines)]
             b.setdefault("hidden", {})[new[0]] = text
+        if not b.get("plain") and picture(text, codex):
+            b["images"] = b.get("images", 0) + 1
+            new = ["[Image #%d]" % b["images"], " "]
         if b["pastes"] not in b.get("eat", []):
             items[at:at] = new
             at += len(new)
@@ -135,6 +141,17 @@ def claude(pane, text=None, paste=False, key=None, n=1):
         items, at = [], 0
     b["items"], b["at"] = items, at
     draw(pane)
+
+
+def picture(text, codex):
+    """True when the pasted text is the path of a picture file, as both CLIs read it."""
+    if codex and re.search(r"(?<!\\) ", text):
+        return False
+    try:
+        with open(re.sub(r"\\(.)", r"\1", text), "rb") as f:
+            return f.read(4) in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"GIF8", b"RIFF")
+    except (OSError, ValueError):
+        return False
 
 
 def draw(pane):

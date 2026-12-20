@@ -49,7 +49,7 @@ import fleet_ui  # noqa: E402
 BROWSER = os.environ.get("FLEET_UI_E2E_BROWSER", "")
 SHOTS = os.environ.get("FLEET_UI_E2E_SHOTS", "")
 FEATURES = ["lanes", "transcript", "screen", "input", "keys", "calls", "answer", "auth", "tell", "auto",
-            "answer-version", "decide-chat", "burn", "outbox", "decisions-recent", "relay-messages", "desks",
+            "answer-version", "input-images", "decide-chat", "burn", "outbox", "decisions-recent", "relay-messages", "desks",
             "outbox-text"]
 
 
@@ -454,6 +454,18 @@ HOLD_READS = """(() => {
         try { return await real(url, init); } finally { held.running--; }
     };
 })()"""
+# A paste of a made-up picture: drawn on a canvas, handed to the box as the browser hands over a copied picture.
+PASTE_PICTURE = """((selector, name, back, front) => new Promise((done) => {
+    const c = Object.assign(document.createElement('canvas'), {width: 320, height: 200}), g = c.getContext('2d');
+    g.fillStyle = back; g.fillRect(0, 0, 320, 200);
+    g.fillStyle = front; g.beginPath(); g.arc(160, 100, 70, 0, 7); g.fill();
+    c.toBlob((b) => {
+        const d = new DataTransfer();
+        d.items.add(new File([b], name, {type: 'image/png'}));
+        done(document.querySelector(selector).dispatchEvent(
+            new ClipboardEvent('paste', {clipboardData: d, bubbles: true, cancelable: true})));
+    });
+}))(%s)"""
 EXTRA_CALLS = 5  # open calls added to the temp decisions store, so the cards overflow their box
 
 
@@ -925,6 +937,49 @@ class TestBrowser(Base):
             self.assertEqual(b.cdp.eval("document.querySelector(%s).value" % json.dumps(docs)), text)
             self.assertEqual(self.panes()["%8"]["lines"], before)
             b.shot(os.path.join(self.shots, "fleet-ui-failed-send.png"))
+
+    def test_a_pasted_picture_shows_and_is_sent_from_both_boxes(self):
+        """Issue #1018. Both panes are the stub's Claude Code box, which turns a pasted picture path into [Image #N]."""
+        b, d = self.browser, self.panes()
+        for pane in ("%3", "%7"):
+            d[pane] = {"lines": ["idle", "", "\u2500" * 100, "\u276f\u00a0", "\u2500" * 100], "cols": 100, "rows": 40,
+                       "cursor": [2, 3], "box": {"items": [], "at": 0, "sent": [], "pastes": 0}}
+        with open(self.panes_file, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        strip = "document.querySelectorAll('.picture img').length === %d"
+
+        def paste(box, *picture):
+            b.cdp.call("Runtime.evaluate", {"expression": PASTE_PICTURE % json.dumps([box, *picture])[1:-1],
+                                            "awaitPromise": True})
+        with self.hub() as h:
+            for where, pane, box in (("decide", "%3", '.dc-box textarea'),
+                                     ("lane", "%7", 'textarea[aria-label="message to demo-api"]')):
+                if where == "lane":
+                    self.open_desks(h)
+                    self.pick("lane:demo-api")
+                else:
+                    b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+                b.cdp.wait("!!document.querySelector(%s)" % json.dumps(box))
+                end = time.time() + 15
+                while not b.cdp.eval(strip % 1) and time.time() < end:  # the box takes none before /health has answered
+                    paste(box, "one.png", "navy", "gold")
+                    time.sleep(0.3)
+                paste(box, "two.png", "seagreen", "tomato")
+                b.cdp.wait(strip % 2)
+                b.type_into(box, "which of these two?")
+                drawn = b.cdp.eval("[...document.querySelectorAll('.picture img')].every(i => i.naturalWidth === 320 "
+                                   "&& i.getBoundingClientRect().height > 40)")
+                self.assertTrue(drawn)
+                b.shot(os.path.join(self.shots, "paste-%s.png" % where))
+                b.mouse('button[aria-label="Remove picture 1"]')
+                b.cdp.wait(strip % 1)
+                self.assertTrue(b.cdp.eval("document.activeElement === document.querySelector(%s)" % json.dumps(box)))
+                b.shot(os.path.join(self.shots, "paste-%s-one-removed.png" % where))
+                b.type_into(box, "", enter=True)
+                b.cdp.wait(strip % 0)
+                b.cdp.wait("document.querySelector(%s).value === ''" % json.dumps(box))
+                self.assertEqual(self.panes()[pane]["box"]["sent"], ["[Image #1] which of these two?"])
+            self.assertEqual(b.errors(), [])
 
     def test_a_lane_with_long_names_beside_it_and_goal_text_in_its_chat(self):
         """#1005: tab names stay inside their tabs at every width, and text the CLI wrote by itself folds to one line, so

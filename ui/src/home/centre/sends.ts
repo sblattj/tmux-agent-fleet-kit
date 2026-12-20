@@ -1,13 +1,14 @@
 // One message at a time to each desk. This lives outside the composer, which goes away on a tab change, so a message
 // still on its way can't be sent a second time from a fresh composer.
 import { useSyncExternalStore } from "react";
-import { ApiError, type InputResult } from "../../api/types";
-import { errorNote, unsentNote } from "../../compose/errorNote";
+import { ApiError, type InputImage, type InputResult } from "../../api/types";
+import { errorNote, keptNote, unsentNote } from "../../compose/errorNote";
+import { dropPictures, toImages, type Picture } from "../../compose/pictures";
 
 export interface SendState {
   sending: boolean;
   note: string | null;
-  /** the text whose send got no clear answer: it may have arrived, so Enter alone does not repeat it */
+  /** the message (messageKey) whose send got no clear answer: it may have arrived, so Enter alone does not repeat it */
   unsure: string | null;
   /** a text that arrived and still has to be cleared from the box */
   arrived: string | null;
@@ -40,22 +41,36 @@ export const isUnsure = (e: unknown): boolean => e instanceof ApiError && e.erro
 /** The hub answered and sent nothing (any other 4xx). Anything else may have reached the desk. */
 export const surelyFailed = (e: unknown): boolean => e instanceof ApiError && e.status >= 400 && e.status < 500 && !isUnsure(e);
 
-export async function sendOnce(desk: string, text: string, onSend: (t: string) => Promise<InputResult>, again = false): Promise<void> {
+/** The text, and which pictures are with it: the same words with another picture are another message. */
+export const messageKey = (text: string, pics: Picture[]): string =>
+  pics.length ? `${text}\0${pics.map((p) => p.id).join()}` : text;
+
+export async function sendOnce(
+  desk: string,
+  text: string,
+  onSend: (t: string, images?: InputImage[]) => Promise<InputResult>,
+  again = false,
+  box: { key: string; pics: Picture[] } = { key: "", pics: [] },
+): Promise<void> {
+  const { pics } = box;
+  const message = messageKey(text, pics);
   const s = states.get(desk) ?? IDLE;
-  if (!text.trim() || s.sending || (s.unsure === text && !again)) return;
+  if ((!text.trim() && !pics.length) || s.sending || (s.unsure === message && !again)) return;
   put(desk, { sending: true, note: null, unsure: null, arrived: null });
   try {
-    await onSend(text);
+    await onSend(text, toImages(pics));
+    if (pics.length) dropPictures(box.key, pics);
     put(desk, { sending: false, arrived: text });
   } catch (e) {
     const sure = surelyFailed(e);
+    const kept = keptNote(text, pics.length);
     const where = /^\s*send\b/i.test(text) ? ` Type it in the ${desk} pane itself.` : "";
     put(desk, {
       sending: false,
-      unsure: sure ? null : text,
+      unsure: sure ? null : message,
       note: sure
-        ? unsentNote(e) + where
-        : unsentNote(isUnsure(e) ? e : new Error(errorNote(e))), // a 5xx gives no clear answer either
+        ? unsentNote(e, kept) + where
+        : unsentNote(isUnsure(e) ? e : new Error(errorNote(e)), kept), // a 5xx gives no clear answer either
     });
   }
 }

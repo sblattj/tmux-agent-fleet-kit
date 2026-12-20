@@ -50,6 +50,7 @@
 #   fleet stop <name> [--keep-sides]                    kill that lane's pane; its running side runs are killed first
 #                                                       (or kept as status=orphan with --keep-sides)
 #   fleet send <to> <text>|--file PATH|-                 message a lane (reopens it if parked); - reads stdin
+#   fleet send <to> --image PATH [--image PATH] [<text>] with pictures for the lane to open (#1018)
 #   fleet account-dialog status|check [NAME|--all]|answer (NAME|--all) [--mode copy|continue|fresh]|ensure|run
 #   fleet watchers status|restart [--dry-run] [account-dialog|desk-layout]   restart the two background watchers (#923)
 #   fleet account-rollover status|plan [--at N] [--usage-file F] [--json]|run [--once]   move the fleet to the next Claude

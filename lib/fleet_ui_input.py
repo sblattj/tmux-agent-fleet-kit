@@ -2,7 +2,7 @@
 """screen, input, keys and tell (docs/ui/api-v1.md, refs #124). Owner: build lane api-input.
 
   screen(ctx, name, lines)          GET  /api/v1/lanes/<name>/screen   capture-pane -e -J plus the size and cursor
-  type_input(ctx, name, text, submit) POST /api/v1/lanes/<name>/input  typed into the pane as the human
+  type_input(ctx, name, text, submit, images) POST /api/v1/lanes/<name>/input  typed into the pane as the human
   keys(ctx, name, keys)             POST /api/v1/lanes/<name>/keys     raw-terminal keystrokes from an allowlist
   tell(ctx, lane, text)             POST /api/v1/tell                  a mesh message from the human to ROUTE
 
@@ -10,6 +10,8 @@
 never types over the human's keys: it takes the pane lock, refuses a pane whose input box is not empty, and presses
 Enter only once the box reads back exactly the text. A Claude or Codex pane gets the text in small checked pieces and a
 failed send takes them out again (fleet_claude_box.py, issues #998, #1001). Python 3.9+ stdlib only. Lanes come from ctx's roster."""
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -17,6 +19,7 @@ import threading
 import time
 
 import fleet_claude_box
+import fleet_images
 import fleet_names
 import fleet_pane_owner
 from fleet_ui_api import ApiError
@@ -163,39 +166,76 @@ def _readback(ctx, pane, want):
         time.sleep(0.05)
 
 
-def _type_pieces(ctx, name, pane, text, submit, cli):
-    """type_input for a Claude or Codex pane, under its lock: the text in small checked pieces (#998, #1001)."""
+def _type_pieces(ctx, name, pane, text, submit, cli, blobs=()):
+    """type_input for a Claude or Codex pane, under its lock: the text in small checked pieces (#998, #1001), after the
+    pictures (#1018), whose files go away again when the message surely was not sent."""
     busy, why = ctx.mesh.pane_busy(pane, guard=False)  # the human's own keys: no sign-in guard (#691)
     if busy:
         raise ApiError(409, "busy", "%s's input box is not empty or not ready (%s). Nothing was typed." % (name, why))
     info = _pane_info(ctx, pane)
     if info is None:
         raise ApiError(404, "no_pane", "pane %s of %s is gone" % (pane, name))
+    paths = _store(ctx, blobs)
+    gone = False
     try:
         fleet_claude_box.send(lambda *a: _tmux(ctx, *a), ctx.mesh, pane, name, text, submit, info[:2],
-                              lambda part: _send_text(ctx, pane, part, True), vim=cli == "claude")
+                              lambda part: _send_text(ctx, pane, part, True), vim=cli == "claude",
+                              pictures=[fleet_images.typed(p) for p in paths])
+        gone = True
     except fleet_claude_box.MaybeSent as e:
+        gone = True
         raise ApiError(409, "unsure", str(e))
     except fleet_claude_box.NotSent as e:
         raise ApiError(409, "busy", str(e))
+    finally:
+        if not gone:
+            fleet_images.drop(paths)
     return 200, {"ok": True, "detail": "typed"}
 
 
-def type_input(ctx, name, text, submit):
+def _blobs(images):
+    """The bytes of each picture in a request body, [{"data": base64}], or ApiError 400."""
+    if images is None:
+        return []
+    if not isinstance(images, list) or not all(isinstance(i, dict) and isinstance(i.get("data"), str) for i in images):
+        raise ApiError(400, "bad_body", 'images must be a list of {"data": "<base64>"}')
+    try:
+        out = [base64.b64decode(i["data"].encode("ascii"), validate=True) for i in images]
+    except (binascii.Error, ValueError):
+        raise ApiError(400, "bad_body", "images: data must be base64")
+    try:
+        fleet_images.check(out)
+    except fleet_images.Refused as e:
+        raise ApiError(400, e.code, str(e))
+    return out
+
+
+def _store(ctx, blobs):
+    try:
+        return fleet_images.store(ctx.state, blobs) if blobs else []
+    except OSError as e:
+        raise ApiError(500, "not_stored", "The picture could not be saved (%s)." % (e.strerror or e))
+
+
+def type_input(ctx, name, text, submit, images=None):
     """(200, {"ok": True, "detail": "typed"}) or ApiError 409 busy / 404 no_lane|no_pane / 422 not_live / 400 empty,
     per api-v1.md "Input". fleet_ui_calls.answer calls this with the decide desk's name."""
-    if text is None or not text.strip():
+    blobs, text = _blobs(images), text or ""
+    if not text.strip() and not blobs:
         raise ApiError(400, "empty", "nothing to type")
     if len(text) > MAX_TEXT:
         raise ApiError(400, "too_long", "text over %d characters" % MAX_TEXT)
     e, pane = _live_pane(ctx, name)
+    if blobs and e.get("cli") not in ("claude", "codex"):
+        raise ApiError(422, "no_images", "%s takes no pictures from this box. In a terminal, "
+                       "fleet send %s --image FILE works." % (name, name))
     m = ctx.mesh
     want = m._squash(text)
     with m._PaneLock(pane, wait=LOCK_WAIT) as got_lock:
         if not got_lock:
             raise ApiError(409, "busy", "Something else is typing into %s's input box right now. Try again in a moment." % name)
         if e.get("cli") in ("claude", "codex"):
-            return _type_pieces(ctx, name, pane, text, submit, e["cli"])
+            return _type_pieces(ctx, name, pane, text, submit, e["cli"], blobs)
         for attempt in range(1, TRIES + 1):
             busy, why = m.pane_busy(pane, guard=False)  # the human's own keys: no sign-in guard (#691)
             if busy:
