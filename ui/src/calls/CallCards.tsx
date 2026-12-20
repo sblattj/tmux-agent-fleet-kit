@@ -5,7 +5,7 @@ import { useState, type JSX } from "react";
 import type { Api } from "../api/client";
 import type { AnswerBody, Call, CallTools } from "../api/types";
 import { callVersion, useDraft } from "../compose/drafts";
-import { errorNote } from "../compose/errorNote";
+import { errorNote, unsentNote } from "../compose/errorNote";
 import { CallToolbar } from "./CallToolbar";
 import "./calls.css";
 
@@ -40,7 +40,7 @@ function Card(p: { call: Call; api: Api }): JSX.Element {
       patch({ note: { text: r.typed ? `typed ${r.typed}` : (r.detail ?? "sent"), error: false } });
       if ("text" in body) draft.clear(body.text);
     } catch (e) {
-      patch({ note: { text: errorNote(e), error: true } });
+      patch({ note: { text: "text" in body ? unsentNote(e) : errorNote(e), error: true } });
     } finally {
       patch({ sending: false });
     }

@@ -23,6 +23,10 @@ class Base(UiCase):
         p = self.panes()[pane]
         return p["lines"][p["cursor"][1] if i is None else i]
 
+    def set_panes(self, d):
+        with open(self.panes_file, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+
     def inbox(self, name):
         path = os.path.join(self.state, "inbox", name + ".jsonl")
         with open(path, encoding="utf-8") as f:
@@ -106,7 +110,11 @@ class TestInput(Base):
         self.assertEqual(self.writes(), [])
 
     def test_box_reading_other_text_after_typing_gets_no_enter(self):
+        import fleet_claude_box
         import fleet_ui_input
+        for k in ("ECHO_SEC", "CLEAR_SEC"):
+            self.addCleanup(setattr, fleet_claude_box, k, getattr(fleet_claude_box, k))
+            setattr(fleet_claude_box, k, 0.6)
         real = fleet_ui_input._send_text
 
         def human_too(ctx, pane, text, paste):  # the human's key lands in the same moment as ours
@@ -121,7 +129,178 @@ class TestInput(Base):
             fleet_ui_input._send_text = real
         self.assertEqual((cm.exception.status, cm.exception.code), (409, "busy"))
         self.assertNotIn(["send-keys", "-t", "%2", "Enter"], self.writes())
-        self.assertEqual(self.row("%2"), " ❯ hiZ")  # left as it is, nothing deleted
+        self.assertIn("Z", self.row("%2"))  # the person's key is never deleted
+
+
+# Made-up text in the shape of a real long message: over 1,000 characters, curly quotes, blank lines.
+GARDEN = ("Water the \u201cnorth\u201d bed twice a day while it\u2019s hot; the tomatoes by the wall dry out first and the "
+          "beans cope. " * 5).strip() + "\n\n" + (
+          "Order more twine before Friday, the shop\u2019s closed at weekends (ask for the green one).  Two blanks, a "
+          "C:\\path and a $HOME stay as typed. " * 4).strip() + "\n\n\n- hose\n- rake\n  - the small one\n\nSee you \u201csoon\u201d"
+
+
+class TestLongTextIntoClaude(Base):
+    """Issue #998, on the stub's Claude Code box: a big paste becomes a placeholder, long text wraps and scrolls."""
+
+    def setUp(self):
+        super().setUp()
+        import fleet_claude_box
+        for k, v in (("ECHO_SEC", 1.0), ("STILL_SEC", 0.15)):
+            self.addCleanup(setattr, fleet_claude_box, k, getattr(fleet_claude_box, k))
+            setattr(fleet_claude_box, k, v)
+
+    def box(self, cols=100, rows=40, pane="%2", **knobs):
+        d = self.panes()
+        d[pane] = {"lines": ["idle", "", "\u2500" * cols, "\u276f\u00a0", "\u2500" * cols], "cols": cols, "rows": rows,
+                   "cursor": [2, 3], "box": dict({"items": [], "at": 0, "sent": [], "pastes": 0}, **knobs)}
+        self.set_panes(d)
+
+    def now(self, pane="%2"):
+        b = self.panes()[pane]["box"]
+        return b["sent"], "".join(b["items"])
+
+    def post(self, text, lane="ROUTE"):
+        with self.hub() as h:
+            code, body, _ = h.post("/api/v1/lanes/%s/input" % lane, {"text": text, "submit": True})
+        return code, body
+
+    def test_a_long_many_line_text_arrives_once_word_for_word(self):
+        self.assertGreater(len(GARDEN), 1000)
+        for cols, rows in ((120, 50), (60, 40), (40, 30), (80, 12)):
+            self.box(cols, rows)
+            self.assertEqual(self.post(GARDEN), (200, {"ok": True, "detail": "typed"}), (cols, rows))
+            self.assertEqual(self.now(), ([GARDEN], ""), (cols, rows))
+
+    def test_a_blank_line_and_a_narrow_pane_were_refused_too(self):
+        for cols, text in ((120, "one\n\ntwo"), (60, ("plain words that wrap " * 30).strip()[:700].strip())):
+            self.box(cols)
+            self.assertEqual(self.post(text)[0], 200, text[:20])
+            self.assertEqual(self.now(), ([text], ""))
+
+    def test_a_text_many_times_the_panes_height_arrives(self):
+        import fleet_ui_input
+        self.box(120, 50)
+        text = "".join("%d, " % i + ("\n\n" if i % 50 == 0 else "") for i in range(1, 2000))[:6000]
+        text = text.strip()
+        self.assertEqual(fleet_ui_input.type_input(self.ctx(), "ROUTE", text, True)[0], 200)
+        self.assertEqual(self.now(), ([text], ""))
+
+    def test_a_long_answer_to_a_call_arrives_once(self):
+        import fleet_ui_calls
+        self.box(pane="%3")
+        answer = " ".join(GARDEN.split())
+        code, body = fleet_ui_calls.answer(self.ctx(), "Q901", None, GARDEN)
+        self.assertEqual((code, body["typed"]), (200, "Q901: " + answer))
+        self.assertEqual(self.now("%3"), (["Q901: " + answer], ""))
+
+    def test_line_ends_control_characters_and_a_last_backslash(self):
+        self.box()
+        self.assertEqual(self.post("a\r\nb\x1b[201~c \\")[0], 200)
+        self.assertEqual(self.now(), (["a\nb[201~c \\"], ""))
+
+    def test_a_persons_key_at_the_same_moment_stops_the_send_and_stays(self):
+        for cols, rows, ks in ((120, 50, (0, 2)), (80, 12, (1, 3))):
+            for k in ks:
+                for keys in ("Z", "hey"):
+                    self.box(cols, rows, human=[k, keys])
+                    code, body = self.post(GARDEN)
+                    self.assertEqual((code, body.get("error")), (409, "busy"), (cols, k, keys))
+                    self.assertIn("Something else was typed", body["detail"])
+                    self.assertEqual(self.now(), ([], keys), (cols, k))  # nothing sent, ours gone, theirs kept
+        self.assertNotIn("Enter", [a[-1] for a in self.writes()])
+
+    def test_a_persons_key_inside_text_that_repeats_itself_is_still_found(self):
+        import fleet_claude_box as fcb
+        unit = "twenty letters here."
+        cells = [(ch, 0, i) for i, ch in enumerate(unit * 2 + "a" + unit)]  # the rows on screen of unit * 3, "a", unit
+        box = fcb.Box(cells, cells, True, (0, 0))
+        hit = fcb.foreign(box, unit * 3, unit, lambda t: t)
+        self.assertEqual(hit, ("a", "between"))
+
+    def test_shell_mode_reads_the_exclamation_mark_as_text(self):
+        import fleet_claude_box as fcb
+        import fleet_mesh
+        rule = "\u2500" * 40
+        box = fcb.parse(fleet_mesh, "\n".join(["idle", rule, "!\u00a0echo one", "  echo two", rule]), 10, 3)
+        self.assertTrue(fcb.holds(box, "", "!echo one\necho two", fleet_mesh._squash))
+        self.assertFalse(fcb.holds(box, "", "echo one\necho two", fleet_mesh._squash))  # a person's own "!" stops the send
+
+    def test_a_persons_words_that_wrap_over_rows_stay_and_ours_go(self):
+        for k, keys in ((1, "wait"), (2, "a whole sentence that runs over more than one row"), (9, "no wait")):
+            for cols, rows in ((80, 12), (40, 30)):
+                self.box(cols, rows, human=[k, keys])
+                code, body = self.post(GARDEN)
+                self.assertEqual(code, 409)
+                self.assertNotIn("may still", body["detail"])
+                self.assertEqual(self.now(), ([], keys), (cols, k))
+
+    def test_cursor_steps_count_drawn_characters(self):
+        import fleet_claude_box as fcb
+        for text, n in (("ab\ncd", 5), ("\U0001f44d\U0001f3fd!", 2), ("\U0001f468\u200d\U0001f469\u200d\U0001f467", 1),
+                        ("\U0001f1fa\U0001f1f8\U0001f1fa\U0001f1f8", 2), ("e\u0301\u732b", 2), ("\u2764\ufe0f", 1),
+                        ("\u0928\u093f", None)):
+            self.assertEqual(fcb.steps(text), n, ascii(text))
+
+    def test_a_persons_key_after_the_last_piece_stops_the_send(self):
+        import fleet_claude_box
+        n = len(fleet_claude_box.pieces(GARDEN, 120, 50))
+        self.box(120, 50, human=[n, "x"])
+        self.assertEqual(self.post(GARDEN)[0], 409)
+        self.assertEqual(self.now(), ([], "x"))
+
+    def test_keys_that_cannot_be_told_apart_are_left_and_the_reply_says_so(self):
+        text = "\u0928\u093f " + GARDEN  # marks whose cursor steps are not known: no delete on a guess
+        self.box(120, 50, human=[0, "mine"])
+        code, body = self.post(text)
+        self.assertEqual(code, 409)
+        self.assertIn("may still be in its input box", body["detail"])
+        sent, left = self.now()
+        self.assertEqual(sent, [])
+        self.assertIn("mine", left)
+
+    def test_a_lost_piece_is_taken_back_and_typed_again_once(self):
+        self.box(eat=[2])
+        self.assertEqual(self.post(GARDEN)[0], 200)
+        self.assertEqual(self.now(), ([GARDEN], ""))
+
+    def test_a_box_that_keeps_losing_text_is_left_empty(self):
+        self.box(eat=list(range(2, 60)))
+        code, body = self.post(GARDEN)
+        self.assertEqual((code, body["error"]), (409, "busy"))
+        self.assertEqual(self.now(), ([], ""))
+
+    def test_a_placeholder_is_never_sent_and_is_taken_back(self):
+        import fleet_claude_box
+        import fleet_ui_input
+        self.addCleanup(setattr, fleet_claude_box, "PIECE_NEWLINES", fleet_claude_box.PIECE_NEWLINES)
+        fleet_claude_box.PIECE_NEWLINES = 9  # as if a newer Claude Code used a lower limit
+        self.box()
+        with self.assertRaises(fleet_ui_input.ApiError) as cm:
+            fleet_ui_input.type_input(self.ctx(), "ROUTE", "a\nb\nc\nd\ne", True)
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(self.now(), ([], ""))
+
+    def test_an_enter_that_does_not_send_leaves_nothing_behind(self):
+        import fleet_claude_box
+        import fleet_ui_input
+        self.addCleanup(setattr, fleet_claude_box, "SUBMIT_SEC", fleet_claude_box.SUBMIT_SEC)
+        fleet_claude_box.SUBMIT_SEC = 0.3
+        self.box(deaf=True)
+        with self.assertRaises(fleet_ui_input.ApiError) as cm:
+            fleet_ui_input.type_input(self.ctx(), "ROUTE", GARDEN, True)
+        self.assertEqual((cm.exception.status, cm.exception.code), (409, "unsure"))  # Enter may still land
+        self.assertIn("did not react to Enter", cm.exception.detail)
+        self.assertEqual(self.now(), ([], ""))
+
+    def test_text_already_in_the_box_stays_and_nothing_is_typed(self):
+        self.box(items=list("half a line"), at=11)
+        d = self.panes()
+        d["%2"]["lines"][3] = "\u276f\u00a0half a line"
+        d["%2"]["cursor"] = [13, 3]
+        self.set_panes(d)
+        code, body = self.post(GARDEN)
+        self.assertEqual((code, self.now()), (409, ([], "half a line")))
+        self.assertEqual(self.writes(), [])
 
 
 class TestKeys(Base):

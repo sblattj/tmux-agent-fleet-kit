@@ -1,9 +1,9 @@
-// The input box under a lane: POST /lanes/<n>/input. Enter sends, Shift+Enter adds a new line. A 409 busy reply
-// shows above the box and the text stays, with its lane (drafts.ts). Owner: fe-compose.
+// The input box under a lane: POST /lanes/<n>/input. Enter sends, Shift+Enter adds a new line. After a
+// failed send the text stays, with its lane (drafts.ts), and the line above the box says why in plain words (#998). Owner: fe-compose.
 import type { JSX } from "react";
 import type { Api } from "../api/client";
 import { useDraft } from "./drafts";
-import { errorNote } from "./errorNote";
+import { unsentNote } from "./errorNote";
 import "./compose.css";
 
 export function Composer(p: { lane: string; draftKey?: string; api: Api; disabled?: boolean }): JSX.Element {
@@ -17,7 +17,7 @@ export function Composer(p: { lane: string; draftKey?: string; api: Api; disable
       patch({ note: null });
     } catch (e) {
       // The text stays in the box: the hub never queues it and never types over the human's keys.
-      patch({ note: { text: errorNote(e), error: true } });
+      patch({ note: { text: unsentNote(e), error: true } });
     } finally {
       patch({ sending: false });
     }
