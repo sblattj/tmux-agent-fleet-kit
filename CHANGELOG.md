@@ -15,6 +15,8 @@
 
 ## Unreleased
 
+## v1.0.38 (2026-12-19)
+
 ### Added
 
 - Fleet UI: the main screen is three columns (refs #989). Left: the calls that wait on you, answered or opened in full with one click, your sessions, and Refresh all, Notify and Retry. Centre: the chat with DECIDE, with tables, bar charts and answer cards, and one box to type in. Right: tokens, unsent drafts, recent decisions and messages with other fleets. Every panel shows its CLI command. An answer to a call that changed since you saw it is refused and the new call is shown. Nothing on the screen sends a draft: a click only puts `send N` in the box. AUTH, ROUTE and the terminals are on the CMD tab, Cmd/Ctrl+2, so lane tabs moved up by one. New read-only routes under `/api/v1`: `burn`, `outbox`, `decisions/recent`, `relay/messages`, `decide/chat`.
