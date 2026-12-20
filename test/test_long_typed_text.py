@@ -78,10 +78,6 @@ class Base(UiCase):
         b = self.panes()[pane]["box"]
         return b["sent"], "".join(b["items"])
 
-    def tmux_calls_now(self):
-        import fleet_mesh
-        return fleet_mesh._read_screen(self.P)
-
     def entered(self):
         return [a for a in self.tmux_calls() if a[:1] == ["send-keys"] and a[-1] == "Enter"]
 
@@ -203,7 +199,7 @@ class ClaudeWake(Base):
                     self.box(self.P, 60, 14, human=[k, keys])
                     ok, why = self.wake(text)
                     sent, left = self.now(self.P)
-                    self.assertIs(ok, False)
+                    self.assertIsNone(ok)
                     self.assertEqual(sent, [])
                     self.assertTrue(left == keys or ("may still be in its input box" in why and keys in left), left)
         self.assertEqual(self.entered(), [])
@@ -212,7 +208,7 @@ class ClaudeWake(Base):
         for k in (0, 1, 2, 4):
             with self.subTest(k):
                 self.box(self.P, 60, 40, human=[k, "wait a bit"])
-                self.assertIs(self.wake(BOTH)[0], False)
+                self.assertIsNone(self.wake(BOTH)[0])  # nothing went out: the callers try again
                 self.assertEqual(self.now(self.P), ([], "wait a bit"))
         self.assertEqual(self.entered(), [])
 
@@ -256,7 +252,7 @@ class ClaudeWake(Base):
         self.vim_settings()
         self.box(self.P, 60, 40, vim="normal", human=[2, "wait a bit"])
         ok, why = self.wake(BOTH)
-        self.assertIs(ok, False)
+        self.assertIsNone(ok)
         self.assertIn("may still be in its input box", why)
         sent, left = self.now(self.P)
         self.assertEqual(sent, [])
@@ -273,13 +269,35 @@ class ClaudeWake(Base):
 
     def test_a_box_that_never_draws_is_not_typed_into_again(self):
         import fleet_claude_box
+        import fleet_mesh
         fleet_claude_box.ECHO_SEC = 0.2
         self.box(self.P, 60, 40, late=3)
-        self.assertIs(self.wake(BLANK)[0], False)
+        self.assertIsNone(self.wake(BLANK)[0])
         self.assertEqual(len([a for a in self.tmux_calls() if a[:1] == ["paste-buffer"]]), 1)
-        time.sleep(3.1)  # the stub's own delay: what it draws late is the paste, then our Backspaces
-        self.tmux_calls_now()
+        end = time.time() + 20  # what the box draws late is the paste, then our Backspaces
+        while self.panes()[self.P]["box"]["queue"] and time.time() < end:
+            fleet_mesh._read_screen(self.P)
+            time.sleep(0.05)
+        self.assertEqual(self.panes()[self.P]["box"]["queue"], [])
         self.assertEqual(self.now(self.P), ([], ""))
+
+    def test_a_persons_key_does_not_use_up_the_usage_limit_wake(self):
+        """lib/fleet_stopped.py's callers count a False as a wake (after a login change: the only one), a None not."""
+        import fleet_limit_resume
+        import fleet_stopped
+        for obj, k, v in ((fleet_stopped, "stop", lambda sid, error, *a: {"uuid": "row-1"}),
+                          (fleet_stopped.mesh, "not_own_pane", lambda name, entry: None)):
+            self.addCleanup(setattr, obj, k, getattr(obj, k))
+            setattr(obj, k, v)
+        entry = {"cli": "claude", "pane": self.P, "status": "live"}
+        text = fleet_limit_resume.message("demo-api")
+        self.box(self.P, 40, 40, human=[1, "wait a bit"])
+        args = ("X", "demo-api", entry, "sid", self.P, fleet_stopped.LIMIT, fleet_stopped.row_id({"uuid": "row-1"}), text)
+        self.assertIsNone(fleet_stopped.wake(*args)[0])
+        self.assertEqual(self.now(self.P), ([], "wait a bit"))
+        self.box(self.P, 40, 40)  # the next round, with the box empty again
+        self.assertEqual(fleet_stopped.wake(*args), (True, "ok"))
+        self.assertEqual(self.now(self.P), ([text], ""))
 
 
 if __name__ == "__main__":

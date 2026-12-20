@@ -153,11 +153,13 @@ that text inside a `<pasted_content>` tag, so it would not arrive as typed. Afte
 so far and nothing else; blank lines, wrapped rows and a box that scrolls are read too. After Enter the box must let go
 of the text. A send that fails takes its own text out again and leaves a person's keys: 4 to 9 s in most cases,
 up to 14 s for the limit. When it can't tell the two apart, or the person goes on typing meanwhile, it deletes nothing
-more, and `detail` says that part of the text may still be there. Control characters are dropped, blank lines around the text
+more, and `detail` says that part of the text may still be there. In a pane of about 14 rows that is more common.
+A key that lands in the last moment before Enter (under 10 ms when measured) can't be seen yet and goes out at the end of the text. Control characters are dropped, blank lines around the text
 too, and a tab becomes 4 spaces, as Claude Code makes it. A long text takes a moment: about 0.4 s for 1,200 characters and 5 s for the limit, 32,768. A client needs no shorter timeout.
 
-Measured on Claude Code 2.1.353 and Codex 0.177.4. Kiro and agy (not measured) and OpenCode get the text by
-`send-keys -l` in one go, and the box is read at most 9 rows up and to the first blank row.
+Measured on Claude Code 2.1.353 and Codex 0.177.4. Kiro and agy were not measured: they get the
+text by `send-keys -l` in one go, and the box is read at most 9 rows up and to the first blank row. OpenCode 1.19.0 was:
+its empty box is not recognised yet, so `/input` answers 409 `busy` there and types nothing.
 
 ### `POST /api/v1/lanes/<name>/keys` with body `{"keys": ["Enter", "C-c", {"literal": "y"}]}`
 

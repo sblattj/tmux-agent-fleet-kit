@@ -2362,9 +2362,12 @@ def _type_long(pane, note, size, still):
     except fcb.Skipped as e:
         log("type_wake %s: skipped before Enter (%s)" % (pane, e))
         return True, "skipped (no longer needed before Enter): %s" % e
-    except fcb.NotSent as e:
+    except fcb.MaybeSent as e:
         log("type_wake %s: %s" % (pane, e))
         return False, str(e)
+    except fcb.NotSent as e:  # no Enter, so nothing went out: None, the callers try again and don't count it as a wake
+        log("type_wake %s: %s" % (pane, e))
+        return None, str(e)
     return True, "ok"
 
 
