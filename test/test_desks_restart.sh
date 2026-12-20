@@ -347,6 +347,21 @@ t "#204: the log says a background task ran and stops with it" grep -q "DECIDE i
 t "#204: the stop reaped the background child" until_ok 20 bash -c '! kill -0 "$1"' _ "$BG"
 t "#204: DECIDE's outcome line says re-arm" bash -c 'grep "desk restart of DECIDE done" "$1" | tail -1 | grep -q "re-arm any standing Monitor or watch"' _ "$FLEET_STATE/inbox/DECIDE.jsonl"
 t "#204: ROUTE's outcome line says re-arm" bash -c 'grep "desk restart of DECIDE done" "$1" | tail -1 | grep -q "re-arm any standing Monitor or watch"' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
+# ---- (3e) issue #990: no session file names the session, so the screen is the only sign of a turn. Claude with a status
+# line shows its spinner and no "esc to interrupt" footer. `_idle` is one read: 0 when idle; nothing is stopped.
+idle_read() { FLEET_ROLE=route FLEET_NAME=ROUTE bash "$HERE/../bin/fleet-desks-restart" _idle DECIDE 2>&1; }
+draw() { # ROW: DECIDE's screen becomes ROW above an empty prompt
+  printf "printf '\\033[2J\\033[H%%s\\n\\n> ' %q\n" "$1" | put_cmd DECIDE
+  until_ok 40 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -qF -- "$3"' _ "$FLEET_TMUX_SOCKET" "$(pane DECIDE)" "$1"
+}
+rm -f "$FLEET_CLAUDE_HOME/sessions/DECIDE.json"
+t "setup (3e): DECIDE shows a spinner row" draw '✻ Thinking… (12s · ↓ 1.2k tokens)'
+out=$(idle_read); rc=$?
+t "#990: a spinner with no session file is not idle" test $rc -ne 0
+t "#990: it says a turn is on the screen" has "$out" "a turn is running on screen"
+t "setup (3e): DECIDE shows a finished turn that quotes the words" draw '✻ Baked "esc to interrupt"'
+out=$(idle_read); rc=$?
+t "#990 control: a finished turn that quotes the words is idle" test $rc -eq 0 || printf '    %s\n' "$out"
 # control: a plain idle restart carries no re-arm clause
 status DECIDE idle; p8=$(pane DECIDE)
 t "setup (3d): the new pane shows its prompt" until_ok 20 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "^>"' _ "$FLEET_TMUX_SOCKET" "$p8"

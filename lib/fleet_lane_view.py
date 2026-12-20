@@ -20,7 +20,7 @@ import unicodedata
 import fleet_mesh as mesh
 import fleet_pane_owner as panes
 from fleet_items import condition_goal
-from fleet_ui_lanes import busy
+from fleet_pane_turn import WORDS, in_turn
 
 
 DESK_TASKS = {
@@ -78,8 +78,6 @@ CODE = re.compile(
 )
 PURSUING_GOAL = re.compile(r'\bPursuing goal\b', re.I)
 CODEX_TURN = re.compile(r'^(?:[•◦]\s+)?(?:Working|Pursuing goal)\s*\([^)]*esc to interrupt\)\s*$', re.I)
-CLAUDE_TURN = re.compile(r'^[✢✳✶✻✽·✺✹✸]\s+\S+.*(?:…|\.\.\.)')
-CLAUDE_FOOTER = re.compile(r'^(?:[⏵⏸]+\s+.*? · )?esc to interrupt(?: · |$)')
 
 
 @contextmanager
@@ -377,22 +375,13 @@ def pane_activity(pane, cli):
         return "unknown"
     if mode or cli not in (None, "", "claude", "codex"):
         return "unknown"
-    lines = [mesh._plain(mesh.screen_cells(line)).strip() for line in screen.splitlines()]
+    rows = [mesh._plain(mesh.screen_cells(line)) for line in screen.splitlines()]
+    lines = [row.strip() for row in rows]
     if cli == "codex" and any(CODEX_TURN.fullmatch(line) for line in lines[:cy]):
         return "working"
-    if cli == "claude":
-        # During streaming Claude can keep only its footer indicator, below
-        # the prompt and its bottom rule.
-        footer = 0 <= cy < len(lines) and lines[cy].startswith("❯") and any(
-            CLAUDE_FOOTER.match(line) and lines[i - 1].startswith("──")
-            for i, line in enumerate(lines) if i > cy
-        )
-        spinner = any(CLAUDE_TURN.match(line) and busy(line) for line in lines[:cy])
-        if footer or spinner:
-            return "working"
-    if not cli and any(line == "esc to interrupt" for line in lines):
+    if cli != "codex" and in_turn("\n".join(rows)):  # a row without a cli is Claude
         return "working"
-    if any(busy(line) or PURSUING_GOAL.search(line) for line in lines):
+    if any(WORDS in line.lower() or PURSUING_GOAL.search(line) for line in lines):
         return "unknown"
     if cli in ("claude", "codex") and mesh.input_state(screen, cx, cy)[0] == "empty":
         return "idle"

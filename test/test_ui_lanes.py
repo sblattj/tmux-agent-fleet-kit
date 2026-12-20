@@ -189,6 +189,17 @@ class LanesCtx(UiCase):
         self.assertEqual(lanes["ROUTE"]["activity"], "working")
         self.assertEqual((lanes["demo-codex"]["status"], lanes["demo-codex"]["activity"]), ("gone", "unknown"))
 
+    def test_activity_reads_the_spinner_not_words_in_the_chat(self):
+        rule = "─" * 40
+        box = ["", rule, "❯ ", rule, "  ~/code/kit on main", "  ctx 48%", "  ⏵⏵ auto mode on (shift+tab to cycle)"]
+        for first, want in (("✻ Thinking… (12s · ↓ 1.2k tokens)", "working"), ("✻ Baked for 7m 12s", "idle"),
+                            ('⏺ The footer said "esc to interrupt".', "idle")):
+            panes = self.panes()
+            panes["%2"]["lines"] = [first] + box
+            with open(self.panes_file, "w") as f:
+                json.dump(panes, f)
+            self.assertEqual(by_name(self.call())["ROUTE"]["activity"], want, first)
+
     def test_no_tmux_server_marks_live_lanes_gone(self):
         os.environ["PATH"] = os.path.join(self.tmp, "nothing")
         lanes = by_name(self.call())
