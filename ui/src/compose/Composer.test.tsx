@@ -50,19 +50,19 @@ describe("Composer", () => {
   });
 
   test("a failed long message stays whole, and a second try sends the same text", async () => {
-    const long = ("I\u2019d hide the \u201carchive\u201d rows from the garden list. ".repeat(20) + "\n\n- beds\n- sheds\n\n").repeat(2);
+    const long = ("The \u201cnorth\u201d bed needs water twice a day; it\u2019s the driest one. ".repeat(20) + "\n\n- hose\n- rake\n\n").repeat(2);
     let fail = true;
     const { api, seen } = recordingApi({
       input: () =>
         fail
-          ? Promise.reject(new ApiError(409, "busy", "ROUTE did not accept Enter."))
+          ? Promise.reject(new ApiError(409, "unsure", "ROUTE did not react to Enter, so this may or may not have been sent."))
           : Promise.resolve({ ok: true, detail: "typed" }),
     });
     render(<Composer lane="ROUTE" api={api} />);
     fireEvent.change(box(), { target: { value: long } });
     fireEvent.keyDown(box(), { key: "Enter" });
     expect((await screen.findByRole("status")).textContent).toBe(
-      "Not sent. ROUTE did not accept Enter. Your text is still here.",
+      "ROUTE did not react to Enter, so this may or may not have been sent. Your text is still here.",
     );
     expect(box().value).toBe(long);
     fail = false;

@@ -13,7 +13,8 @@ const sentence = (s: string): string => (/[.!?]$/.test(s) ? s : s + ".");
 
 /** A failed send of typed text (#998), in plain words: not sent and why, or no clear answer, and where the text is. */
 export function unsentNote(e: unknown): string {
-  // A named hub error means nothing was sent. A dropped connection or a bare HTTP error can come after the send.
+  if (e instanceof ApiError && e.error === "unsure" && e.detail) return `${sentence(e.detail)} Your text is still here.`;
+  // Any other named hub error means nothing was sent. A dropped connection or a bare HTTP error can come after the send.
   if (e instanceof ApiError && !e.error.startsWith("http_")) {
     const why = e.detail || (e.error === "busy" ? "Something else is using the lane's input box. Try again in a moment" : e.error);
     return `Not sent. ${sentence(why)} Your text is still here.`;

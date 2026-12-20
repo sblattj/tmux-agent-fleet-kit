@@ -109,7 +109,7 @@ def draw(pane):
     top = ("\u2500\u2500\u2500 \u2191 %d more " % skip).ljust(cols, "\u2500") if skip else rule
     body = [("  " if skip or i else "\u276f\u00a0") + r for i, r in enumerate(rows[skip:])]
     pane["lines"] = ["idle", "", top] + [r.rstrip(" ") for r in body] + [rule, "  ? for shortcuts"]
-    pane["cursor"] = [cur[0] + 2, cur[1] - skip + 3]
+    pane["cursor"] = [cur[0] + 2, max(0, cur[1] - skip) + 3]  # a cursor above the pane shows in its first row
 
 
 def enter(pane):

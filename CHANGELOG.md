@@ -8,7 +8,7 @@
   - Enter still goes only when the box was empty before and holds your text alone. A key someone types at the same moment stops the send.
   - A send that fails takes its text back out of the lane's box and leaves other people's keys. When it can't tell them apart it deletes nothing and says so.
   - Text that starts with `!` (a shell command in Claude Code) was refused too, and now goes through.
-  - The message box keeps your text after a failed send and says in plain words that it was not sent and why. After a dropped connection it says the message may or may not have been sent.
+  - The message box keeps your text after a failed send and says in plain words that it was not sent and why. After a dropped connection, or when the lane does not react to Enter, it says the message may or may not have been sent.
 
 ## Unreleased
 

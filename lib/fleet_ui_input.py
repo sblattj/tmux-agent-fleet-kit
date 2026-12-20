@@ -174,6 +174,8 @@ def _type_claude(ctx, name, pane, text, submit):
     try:
         fleet_claude_box.send(lambda *a: _tmux(ctx, *a), ctx.mesh, pane, name, text, submit, info[:2],
                               lambda part: _send_text(ctx, pane, part, True))
+    except fleet_claude_box.MaybeSent as e:
+        raise ApiError(409, "unsure", str(e))
     except fleet_claude_box.NotSent as e:
         raise ApiError(409, "busy", str(e))
     return 200, {"ok": True, "detail": "typed"}

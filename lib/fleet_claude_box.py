@@ -21,6 +21,8 @@ PIECE_NEWLINES = 2  # 3 lines; the 4th makes it a placeholder
 ECHO_SEC = 3.0  # seconds for a piece to show in the box
 SUBMIT_SEC = 8.0  # seconds after Enter for the box to let go of our text
 CLEAR_SEC = 4.0  # seconds for the Backspaces to show
+ARROWS = (150, 61, 7)  # arrow keys per batch (3 bytes each); the odd sizes tell the end from a chance same column
+MOVE_SEC = 0.5  # seconds for a batch of arrow keys to show
 STILL_SEC = 0.4  # the box must read the same for this long before our text is taken out from around a person's keys
 TRIES = 3  # attempts when keys are eaten and the box was emptied again
 POLL = 0.03
@@ -33,10 +35,16 @@ class NotSent(Exception):
     """The text was not sent. str() is one plain sentence or two for the person who typed it."""
 
 
+class MaybeSent(NotSent):
+    """Enter was pressed and the box did not show that Claude took it: it may still have gone, just late."""
+
+
 def clean(text):
     """The text as it can be typed: one kind of line end, no control characters, no blank lines around it (Claude
-    Code drops those itself). A last backslash gets a space after it: before Enter it would mean "new line"."""
-    text = _CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n")).strip("\n").rstrip()
+    Code drops those itself), a tab as the 4 spaces Claude Code makes of it. A last backslash
+    gets a space after it: before Enter it would mean "new line"."""
+    text = _CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+    text = text.replace("\t", "    ").strip("\n").rstrip()
     return text + " " if text.endswith("\\") else text
 
 
@@ -52,7 +60,8 @@ def pieces(text, cols, rows):
                     break
                 seen += 1
             j += 1
-        while j < len(text) and _joins(text[j]) and j - i > 1:  # never cut inside one drawn character
+        # never cut inside one drawn character
+        while j < len(text) and (_joins(text[j]) or text[j - 1] == "\u200d") and j - i > 1:
             j -= 1
         out.append(text[i:j])
         i = j
@@ -62,6 +71,28 @@ def pieces(text, cols, rows):
 def _joins(ch):
     import unicodedata
     return bool(unicodedata.combining(ch)) or ch in "\u200d\ufe0e\ufe0f" or 0x1F3FB <= ord(ch) <= 0x1F3FF
+
+
+def steps(text):
+    """How many cursor steps Claude Code takes over text: one per drawn character (measured: skin tones, joined emoji,
+    flags, accents). None when it holds marks whose steps were not measured."""
+    import unicodedata
+    n, flag, joined = 0, False, False
+    for ch in text:
+        o = ord(ch)
+        if _joins(ch):
+            if unicodedata.combining(ch) and not 0x300 <= o <= 0x36F:
+                return None
+            joined = ch == "\u200d"
+            continue
+        if unicodedata.category(ch)[0] == "M" or 0x1100 <= o <= 0x11FF or 0xE0000 <= o <= 0xE007F:
+            return None
+        if joined or (flag and 0x1F1E6 <= o <= 0x1F1FF):  # the second half of a joined emoji or of a flag
+            flag = joined = False
+            continue
+        flag = 0x1F1E6 <= o <= 0x1F1FF
+        n += 1
+    return n
 
 
 class Box(object):
@@ -141,7 +172,7 @@ def holds(box, before, piece, squash):
 
 
 def foreign(box, before, piece, squash):
-    """(start, end, where): the cells a person typed at the edge of our text, or None when they can't be told apart.
+    """(text, where): what a person typed at the edge of our text, or None when the two can't be told apart.
     where: "after" our text, or "between" `before` and the piece. Text that repeats itself can match in both places,
     so the reading with the fewest keys that are not ours wins, and a tie is None."""
     old, new = squash(before), squash(piece)
@@ -155,13 +186,13 @@ def foreign(box, before, piece, squash):
                 if b.startswith(head) and stop > len(head):
                     hits.append((stop - len(head), stop, where))
                 continue
-            n = next((n for n in range(1, stop - MIN_OVERLAP + 1) if head.endswith(b[:stop - n])), None)
+            n = next((n for n in range(1, min(stop - MIN_OVERLAP, stop // 2) + 1) if head.endswith(b[:stop - n])), None)
             if n:
                 hits.append((n, stop, where))
         hits.sort()
         if hits and (len(hits) == 1 or hits[0][0] < hits[1][0]):
             n, stop, where = hits[0]
-            return cells[stop - n], cells[stop - 1], where
+            return b[stop - n:stop], where
     return None
 
 
@@ -221,10 +252,6 @@ class Typing(object):
         left = _text(box.every)  # Claude draws a typed /command in colour, like its placeholder: ours is not "empty"
         return not left or left not in self.mesh._squash(self.before + self.piece)
 
-    def backspaces(self, text):
-        # a tab is drawn as up to 8 blanks; more Backspaces than needed do nothing once the box is empty
-        return len(text) + 8 * text.count("\t")
-
     def take_back(self):
         """Take our text out of the box, leaving a person's keys. True once nothing of ours is in it."""
         box = self.settled()
@@ -232,34 +259,71 @@ class Typing(object):
             return False
         sq, text = self.mesh._squash, self.before + self.piece
         if self.ours(box) or self.judge(box) == "lost":
-            n = self.backspaces(text)
+            n = len(text)  # more Backspaces than needed do nothing once the box is empty
             while n > 0:
                 self.tmux("send-keys", "-t", self.pane, "-N", str(min(n, 2000)), "BSpace")
                 n -= 2000
             return self.wait(self.empty, CLEAR_SEC + len(text) / 2000.0)[0]
-        hit = foreign(box, self.before, self.piece, sq)
-        if hit is None or "\t" in text:
+        hit, mine, last = foreign(box, self.before, self.piece, sq), steps(text), steps(self.piece)
+        if hit is None or mine is None or last is None:
             return False
-        start, end, where = hit
-        if start[1] != end[1]:
+        # Where the person's keys wrap or the cursor stands does not matter: go to the very start, step over our own
+        # text, look that the cursor stands right behind it, and delete exactly that many.
+        keep, where = hit
+        between = where == "between"
+        first, head = (mine - last, sq(self.before)) if between else (mine, sq(text))
+        full = head + keep + (sq(self.piece) if between else "")
+        if first:
+            if not (self.walk("Left", None, full) and self.walk("Right", first, full) and self.behind(head)):
+                return False
+            self.tmux("send-keys", "-t", self.pane, "-N", str(first), "BSpace")
+            full = full[len(head):]
+            if not self.wait(lambda b: b is not None and not b.cut and _text(b.every) == full,
+                             CLEAR_SEC + len(text) / 1000.0)[0]:
+                return False
+        if not self.walk("Right", None, full):
             return False
-        theirs = [c for c in box.every if c[1] == start[1] and start[2] <= c[2] <= end[2]]
-        cmds, t = [], ["send-keys", "-t", self.pane]
-        if where == "after":
-            if box.cursor[1] != start[1] or box.cursor[0] <= end[2]:
-                return False  # the person moved the cursor, or their keys wrapped
-            left, mine = box.cursor[0] - start[2], len(text)
-        else:
-            left, mine = end[2] - start[2] + 1, len(self.before)
-            cmds.append(t + ["-N", str(len(self.piece)), "BSpace"])
-        if mine:
-            cmds += [t + ["-N", str(left), "Left"], t + ["-N", str(mine), "BSpace"], t + ["-N", str(left), "Right"]]
-        argv = []
-        for c in cmds:
-            argv += ([";"] if argv else []) + c
-        self.tmux(*argv)  # one tmux call: no key can get in between its commands
-        keep = _text(theirs)
-        return self.wait(lambda b: b is not None and not b.cut and _text(b.every) in (keep, sq(keep)), CLEAR_SEC)[0]
+        if between:
+            if not self.behind(full):
+                return False
+            self.tmux("send-keys", "-t", self.pane, "-N", str(last), "BSpace")
+        return self.wait(lambda b: b is not None and not b.cut and _text(b.every) == keep, CLEAR_SEC)[0]
+
+    def walk(self, key, steps_, full):
+        """Move the cursor by steps_, or to the end of the box when None. False when the box stops reading as `full`.
+
+        An arrow key is 3 bytes. Hundreds at once reach Claude Code cut in the middle of one, which then lands in the
+        box as text (seen live), so each batch fits one read and the next waits until the box has drawn it. Above the
+        top of the pane only the cursor's column shows, and a batch can end on the column it began at."""
+        def look(b):
+            return None if b is None else (_text(b.every), b.cut, b.cursor)
+        box, left, same = self.read(), steps_, 0
+        while same < len(ARROWS) if left is None else left > 0:
+            n = ARROWS[same] if left is None else min(left, ARROWS[0])
+            was = look(box)
+            self.tmux("send-keys", "-t", self.pane, "-N", str(n), key)
+            moved, box = self.wait(lambda b: look(b) != was, MOVE_SEC)
+            while moved:  # drawn to the end: two reads alike
+                time.sleep(POLL)
+                now = self.read()
+                if look(now) == look(box):
+                    break
+                box = now
+            if box is None or _text(box.every) not in full:
+                return False
+            same = 0 if moved else same + 1
+            if left is not None:
+                left -= n
+        return True
+
+    def behind(self, head):
+        """True when the cursor stands right behind `head` (as far as the box shows)."""
+        box = self.read()
+        if box is None:
+            return False
+        x, y = box.cursor
+        seen = "".join(ch for ch, r, c in box.every if (r, c) < (y, x))
+        return head.endswith(seen) and len(seen) >= MIN_OVERLAP if box.cut else seen == head
 
     def settled(self):
         """The box once it has read the same for STILL_SEC (nobody is typing in it), or None."""
@@ -286,7 +350,8 @@ def _left(taken):
 
 def send(tmux, mesh, pane, name, text, submit, size, send_piece):
     """Type text into the empty Claude box of `pane` and press Enter when submit is true. The caller holds the pane
-    lock and has seen the box empty. tmux(*args) -> (ok, detail); send_piece(text) -> (ok, detail); size (cols, rows)."""
+    lock and has seen the box empty. tmux(*args) -> (ok, detail); send_piece(text) -> (ok, detail);
+    size (cols, rows)."""
     text = clean(text)
     if not text.strip():
         raise NotSent("There is nothing to type once control characters are taken out.")
@@ -316,4 +381,6 @@ def send(tmux, mesh, pane, name, text, submit, size, send_piece):
     taken = run.take_back()
     mesh.log("ui input %s: Enter did not send %d characters (%s); %s" % (
         pane, len(text), detail, "taken back" if taken else "could not be taken back"))
-    raise NotSent("%s did not accept Enter.%s" % (name, _left(taken)))
+    raise MaybeSent("%s did not react to Enter, so this may or may not have been sent. "
+                    "Check the lane before you send it again.%s"
+                    % (name, _left(taken)))

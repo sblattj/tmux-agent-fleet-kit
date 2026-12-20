@@ -133,10 +133,10 @@ class TestInput(Base):
 
 
 # Made-up text in the shape of a real long message: over 1,000 characters, curly quotes, blank lines.
-GARDEN = ("I\u2019d hide the \u201carchive\u201d rows from the garden list entirely, because that list is for plants only, "
-          "not plants and broken pots. " * 4).strip() + "\n\n" + (
-          "There should be a page for \u201cpots\u201d in general; the weather box can go (the seeds move there).  Two "
-          "blanks, a C:\\\\path and a $HOME stay as typed. " * 4).strip() + "\n\n\n- beds\n- sheds\n  - the small one\n\nThat\u2019s all"
+GARDEN = ("Water the \u201cnorth\u201d bed twice a day while it\u2019s hot; the tomatoes by the wall dry out first and the "
+          "beans cope. " * 5).strip() + "\n\n" + (
+          "Order more twine before Friday, the shop\u2019s closed at weekends (ask for the green one).  Two blanks, a "
+          "C:\\path and a $HOME stay as typed. " * 4).strip() + "\n\n\n- hose\n- rake\n  - the small one\n\nSee you \u201csoon\u201d"
 
 
 class TestLongTextIntoClaude(Base):
@@ -215,7 +215,7 @@ class TestLongTextIntoClaude(Base):
         cells = [(ch, 0, i) for i, ch in enumerate(unit * 2 + "a" + unit)]  # the rows on screen of unit * 3, "a", unit
         box = fcb.Box(cells, cells, True, (0, 0))
         hit = fcb.foreign(box, unit * 3, unit, lambda t: t)
-        self.assertEqual(hit, (cells[40], cells[40], "between"))
+        self.assertEqual(hit, ("a", "between"))
 
     def test_shell_mode_reads_the_exclamation_mark_as_text(self):
         import fleet_claude_box as fcb
@@ -225,14 +225,21 @@ class TestLongTextIntoClaude(Base):
         self.assertTrue(fcb.holds(box, "", "!echo one\necho two", fleet_mesh._squash))
         self.assertFalse(fcb.holds(box, "", "echo one\necho two", fleet_mesh._squash))  # a person's own "!" stops the send
 
-    def test_a_persons_keys_that_end_at_the_row_edge_are_left_with_ours_and_the_reply_says_so(self):
-        self.box(80, 12, human=[1, "wait"])  # fills the row, so the cursor wraps: was there a blank after it or not?
-        code, body = self.post(GARDEN)
-        self.assertEqual(code, 409)
-        self.assertIn("may still be in its input box", body["detail"])
-        sent, left = self.now()
-        self.assertEqual(sent, [])
-        self.assertTrue(left.endswith("wait"), left)
+    def test_a_persons_words_that_wrap_over_rows_stay_and_ours_go(self):
+        for k, keys in ((1, "wait"), (2, "a whole sentence that runs over more than one row"), (9, "no wait")):
+            for cols, rows in ((80, 12), (40, 30)):
+                self.box(cols, rows, human=[k, keys])
+                code, body = self.post(GARDEN)
+                self.assertEqual(code, 409)
+                self.assertNotIn("may still", body["detail"])
+                self.assertEqual(self.now(), ([], keys), (cols, k))
+
+    def test_cursor_steps_count_drawn_characters(self):
+        import fleet_claude_box as fcb
+        for text, n in (("ab\ncd", 5), ("\U0001f44d\U0001f3fd!", 2), ("\U0001f468\u200d\U0001f469\u200d\U0001f467", 1),
+                        ("\U0001f1fa\U0001f1f8\U0001f1fa\U0001f1f8", 2), ("e\u0301\u732b", 2), ("\u2764\ufe0f", 1),
+                        ("\u0928\u093f", None)):
+            self.assertEqual(fcb.steps(text), n, ascii(text))
 
     def test_a_persons_key_after_the_last_piece_stops_the_send(self):
         import fleet_claude_box
@@ -242,13 +249,14 @@ class TestLongTextIntoClaude(Base):
         self.assertEqual(self.now(), ([], "x"))
 
     def test_keys_that_cannot_be_told_apart_are_left_and_the_reply_says_so(self):
-        self.box(40, 30, human=[2, "a whole sentence that runs over more than one row"])
-        code, body = self.post(GARDEN)
+        text = "\u0928\u093f " + GARDEN  # marks whose cursor steps are not known: no delete on a guess
+        self.box(120, 50, human=[2, "mine"])
+        code, body = self.post(text)
         self.assertEqual(code, 409)
         self.assertIn("may still be in its input box", body["detail"])
         sent, left = self.now()
         self.assertEqual(sent, [])
-        self.assertIn("a whole sentence that runs over more than one row", left)
+        self.assertIn("mine", left)
 
     def test_a_lost_piece_is_taken_back_and_typed_again_once(self):
         self.box(eat=[2])
@@ -280,7 +288,8 @@ class TestLongTextIntoClaude(Base):
         self.box(deaf=True)
         with self.assertRaises(fleet_ui_input.ApiError) as cm:
             fleet_ui_input.type_input(self.ctx(), "ROUTE", GARDEN, True)
-        self.assertIn("did not accept Enter", cm.exception.detail)
+        self.assertEqual((cm.exception.status, cm.exception.code), (409, "unsure"))  # Enter may still land
+        self.assertIn("did not react to Enter", cm.exception.detail)
         self.assertEqual(self.now(), ([], ""))
 
     def test_text_already_in_the_box_stays_and_nothing_is_typed(self):
