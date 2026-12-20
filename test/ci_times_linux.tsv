@@ -301,7 +301,7 @@ test_outbox_failed_send_keeps_approval.py	11.4
 test_outbox_full_text.py	28.0
 test_outbox_hand_sent_after_approval.py	10.0
 test_outbox_jira_issue_and_proof.py	60.0
-test_outbox_lane_reads_own_text.py	34.0
+test_outbox_lane_reads_own_text.py	50.0
 test_outbox_ll_lane_view.py	4.0
 test_outbox_ll_rec.py	3.0
 test_outbox_local_draft_sends_via_whosaid.sh	5.0

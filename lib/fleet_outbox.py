@@ -1192,6 +1192,8 @@ def cmd_add(a):
             return 0
         living.kept_apart(d, m)
     print("OK %s %s (chat %s, sha %s)" % (a.id, m["state"], m["chat"], (m.get("sha") or "-")[:12]))
+    if text is None and hides(ll_viewer(), m.get("from")):
+        return 0  # issue #999: the warnings quote a text this lane neither wrote nor may read
     warn_unlisted_mentions(m)
     for why in lint_problems(m):
         print("WARN %s: %s; verify refuses it until then" % (m["id"], why))
@@ -1745,6 +1747,14 @@ def hides(viewer, *owners):
     """The viewer is a lane, and a draft (or a text merged into one) belongs to someone else (issue #999)."""
     kind, name = viewer
     return kind == "lane" and not (name and all(owner == name for owner in owners))
+
+
+def detail_owner(a):
+    """Whose draft the verb ran on, or None: no one draft (sync), or one that can't be read."""
+    try:
+        return load_ledger()[a.id].get("from")
+    except (AttributeError, KeyError, Fail):
+        return None
 
 
 def own_text_only(verb, mid, *owners):
@@ -4107,6 +4117,8 @@ def main(argv=None):
         return fn(a)
     except Fail as e:
         detail = getattr(e, "detail", "") if a.verb != "tick" else ""
+        if detail and hides(ll_viewer(), detail_owner(a)):  # issue #999: it can hold any draft's text
+            detail = "what it printed can hold another lane's draft text, so run it as OUTBOX, DECIDE or the human to see it"
         print("FAIL %s%s" % (e, ": " + detail if detail else ""), file=sys.stderr)
         return e.code
     except OSError as e:

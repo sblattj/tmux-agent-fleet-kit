@@ -12,6 +12,7 @@ does what outbox_common.sh does.
 """
 import os
 from pathlib import Path
+import re
 import sys
 
 HERE = Path(__file__).resolve().parent
@@ -37,11 +38,11 @@ def under_lane():
 
 
 def run_as_person():
-    """Start this test run (`python3 test_x.py` or `python3 -m unittest test/test_x.py`) again with no lane above it
+    """Start this test run (`python3 test_x.py` or `python3 -m unittest`, by path or dotted id) again with no lane above it
     (fleet_as.py), if a lane started it. Does nothing in CI, nor in a `python3 -c` that imports a test module."""
     argv = getattr(sys, "orig_argv", [])[1:]  # python 3.10 and later
     if (os.environ.get("FLEET_TEST_AS_PERSON") or "-c" in argv
-            or not any(Path(x).name.startswith("test_") for x in argv) or not under_lane()):
+            or not any(re.search(r"(^|[/.])test_", x) for x in argv) or not under_lane()):
         return
     sys.stdout.flush()
     os.execve(sys.executable, [sys.executable, str(HERE / "fleet_as.py"), "human", "--", sys.executable, *argv],

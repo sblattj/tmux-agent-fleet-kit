@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- A lane can no longer read another lane's draft through the other `fleet outbox` verbs (fixes #999). `ll --json` kept the text back (#777), but `show` gave a lane the first line and the card's version, and `show --body` with that version the whole text; plain `ll`, `merge`, `copy` (the clipboard), `refresh claims --show` and a refused `verify` gave all or part of it too. Now they all ask the check `ll --json` has: `show` gives a lane the same short row, the table leaves TEXT empty, and the rest refuse. A lane still reads its own drafts in full, and nothing changes for the human, OUTBOX or DECIDE.
+- A lane can no longer read another lane's draft through the other `fleet outbox` verbs (fixes #999). `ll --json` kept the text back (#777), but `show` gave a lane the first line and the card's version, and `show --body` with that version the whole text; plain `ll`, `merge`, `copy` (the clipboard), `refresh claims --show` and a refused `verify` gave all or part of it too, as did the warnings of an `add` with no new text and whatever a failing adapter command printed. Now they all ask the check `ll --json` has: `show` gives a lane the same short row, the table leaves TEXT empty, and the rest refuse. A lane still reads its own drafts in full, and nothing changes for the human, OUTBOX or DECIDE.
 
 ## Unreleased
 

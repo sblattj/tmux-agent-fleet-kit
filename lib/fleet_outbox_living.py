@@ -1027,8 +1027,10 @@ def copy_text(text, command):
 def cmd_copy(a):
     end_on_signal()  # the draft's text is in a temp folder while the copy runs
     cfg = ob.load_config()
+    with ob.Locked():
+        owner = ob.get(ob.load_ledger(), a.id).get("from")  # set once, when the draft is added
+    ob.own_text_only("copy", a.id, owner)  # a lane can read the clipboard
     with ob.checked_payload(a.id, cfg, "copy") as (d, m, (binding, text, files, _)):
-        ob.own_text_only("copy", a.id, m.get("from"))  # a lane can read the clipboard
         # Once it is on the clipboard the human may send it by hand, so an approval that wasn't used is void first.
         new_revision(m)
         m.update(copiedAt=ob.iso(), copiedWhat=ob.desk.what(m))
