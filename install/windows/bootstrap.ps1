@@ -830,7 +830,7 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
       try { Install-FleetApp }
       catch {
         # a refused, cancelled or removed installer throws: it must not take the checks and the rest with it
-        Fail "Fleet UI was not installed: Windows would not run or read its installer ($(($_.Exception.Message -replace '\s+', ' ').Trim())). Everything else goes on; paste the same line again later, and if it fails again send the report."
+        Fail "Fleet UI was not installed: Windows would not run or read its installer ($(($_.Exception.Message -replace '\s+', ' ').Trim(' .'))). Everything else goes on; paste the same line again later, and if it fails again send the report."
         $script:AppWhy = 'the installer failed to start'
       }
     }
@@ -871,7 +871,7 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
         if ($start) { Start-Process -FilePath $start -ArgumentList (ConvertTo-ArgLine @($launcher)) -Wait } else { Start-Process -FilePath $launcher -WindowStyle Hidden }
       } catch {
         $refused = $true
-        $script:Log.Add("    the browser did not start: $(($_.Exception.Message -replace '\s+', ' ').Trim())")
+        $script:Log.Add("    the browser did not start: $(($_.Exception.Message -replace '\s+', ' ').Trim(' .'))")
       }
     }
     for ($i = 0; $i -lt 15 -and -not $okp -and -not $refused; $i++) {
@@ -1091,7 +1091,7 @@ function Invoke-App([string]$what) {
     if (Get-Seam 'FLEET_WIN_APP_EXE' '') { $sp.ArgumentList = '/S' }
     try { Start-Process @sp }
     catch {
-      Say "    Windows did not let Fleet UI start ($(($_.Exception.Message -replace '\s+', ' ').Trim())). Open it from the Start menu later; the rest of the checks go on."
+      Say "    Windows did not let Fleet UI start ($(($_.Exception.Message -replace '\s+', ' ').Trim(' .'))). Open it from the Start menu later; the rest of the checks go on."
       return $false
     }
     for ($i = 0; $i -lt 60; $i++) {
