@@ -22,6 +22,7 @@
   - One bad lane, desk or waiting lane shows its error in its own row, and the fleet totals turn into lower bounds. One bad section is named, and the rest stays current. `--json` lists them in `errors`.
   - A pane whose reads keep failing restarts itself into a newer kit, once per kit. Before, it needed a good read first, so the kit with the fix never reached it.
   - The traceback goes to `$FLEET_STATE/info-pane-errors.log`, size limited, with no message, value or path in it.
+- The info pane no longer reads every transcript whole again at each 30 s refresh (fixes #1002). Figures already read stay in the pane's process and only new lines are parsed, with the same numbers. On a fleet with 9 live and 84 parked lanes a refresh went from about 6.9 to 0.8 CPU seconds, for about 60 MB more memory.
 
 ## v1.0.38 (2026-12-19)
 
