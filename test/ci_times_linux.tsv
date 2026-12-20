@@ -487,7 +487,7 @@ test_update_plugin_doctor.sh	10.6
 test_update_refreshes_copies.sh	20.0
 test_update_socket_note.py	0.9
 test_update_to.sh	24.0
-test_wake_low_pane.py	117.0
+test_wake_low_pane.py	92.8
 test_wake_pointer_pileup.py	16.0
 test_wake_splice.py	38.8
 test_watch.py	17.8
@@ -640,4 +640,4 @@ test_info_pane_bad_read.py	70.0
 test_start_lane_from_goal.sh	46.9
 test_desk_model_line.sh	28.6
 test_long_typed_text.py	250.0
-test_send_pictures.py	42.0
+test_send_pictures.py	45.7
