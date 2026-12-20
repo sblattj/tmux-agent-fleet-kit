@@ -34,13 +34,15 @@
 // app runs `fleet ui build --client` once before it opens the hub.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod fit;
+
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::{AppHandle, Manager, Url};
+use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, Url, WebviewWindow};
 use tauri_plugin_notification::NotificationExt;
 
 #[cfg_attr(windows, allow(dead_code))] // Windows runs the kit through wsl.exe
@@ -824,6 +826,24 @@ fn on_menu(app: &AppHandle, id: &str) {
     }
 }
 
+/// Sizes and places the window for the screen it is on (#1010). It is still hidden (`visible` in tauri.conf.json), so
+/// nobody sees it change. Call it once the menu is set: on Windows the menu bar is part of the frame.
+fn fit_window(w: &WebviewWindow) -> tauri::Result<()> {
+    let Some(screen) = w.current_monitor()?.or(w.primary_monitor()?) else { return Ok(()) };
+    let Some(conf) = w.config().app.windows.iter().find(|c| c.label == w.label()) else { return Ok(()) };
+    let (outer, inner, free) = (w.outer_size()?, w.inner_size()?, screen.work_area());
+    let f = fit::fit(
+        fit::Area { x: free.position.x, y: free.position.y, width: free.size.width, height: free.size.height },
+        screen.scale_factor(),
+        (conf.width, conf.height),
+        (conf.min_width.unwrap_or(0.0), conf.min_height.unwrap_or(0.0)),
+        (outer.width.saturating_sub(inner.width), outer.height.saturating_sub(inner.height)),
+    );
+    w.set_min_size(Some(PhysicalSize::new(f.min.0, f.min.1)))?; // first, or it would hold the size up
+    w.set_size(PhysicalSize::new(f.inner.0, f.inner.1))?;
+    w.set_position(PhysicalPosition::new(f.x, f.y))
+}
+
 fn main() {
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
@@ -834,6 +854,12 @@ fn main() {
             let h = app.handle().clone();
             app.set_menu(menu(&h)?)?;
             app.on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()));
+            if let Some(w) = app.get_webview_window("main") {
+                if let Err(e) = fit_window(&w) {
+                    eprintln!("fleet-ui: could not fit the window to the screen: {}", e);
+                }
+                w.show()?; // also when the fit failed
+            }
             #[cfg(windows)]
             hook_shortcuts(&h);
             open_hub(h.clone());

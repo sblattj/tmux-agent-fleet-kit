@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- The Fleet UI app, from 0.3.0 on, opens fully inside the free part of the screen, so the typing box shows on small and scaled screens too (fixes #1010). Before, it always opened 1400x900, with its bottom edge and the typing box below a shorter screen. It still opens 1400x900 when there is room, now in the middle of the screen.
+
 ## v1.0.40 (2026-12-19)
 
 ### Added
