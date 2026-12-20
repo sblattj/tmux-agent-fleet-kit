@@ -259,35 +259,47 @@ class Typing(object):
             return False
         sq, text = self.mesh._squash, self.before + self.piece
         if self.ours(box) or self.judge(box) == "lost":
-            n = len(text)  # more Backspaces than needed do nothing once the box is empty
-            while n > 0:
-                self.tmux("send-keys", "-t", self.pane, "-N", str(min(n, 2000)), "BSpace")
-                n -= 2000
+            self.delete(len(text))
             return self.wait(self.empty, CLEAR_SEC + len(text) / 2000.0)[0]
-        hit, mine, last = foreign(box, self.before, self.piece, sq), steps(text), steps(self.piece)
-        if hit is None or mine is None or last is None:
+        hit, last = foreign(box, self.before, self.piece, sq), steps(self.piece)
+        if hit is None:
             return False
-        # Where the person's keys wrap or the cursor stands does not matter: go to the very start, step over our own
-        # text, look that the cursor stands right behind it, and delete exactly that many.
         keep, where = hit
         between = where == "between"
-        first, head = (mine - last, sq(self.before)) if between else (mine, sq(text))
-        full = head + keep + (sq(self.piece) if between else "")
-        if first:
-            if not (self.walk("Left", None, full) and self.walk("Right", first, full) and self.behind(head)):
+        if between and last is None:
+            return False
+        head, tail = (sq(self.before), sq(self.piece)) if between else (sq(text), "")
+        full = head + keep + tail
+        if head:
+            # Step left over the person's keys only (blanks and wrapped rows make their number unsure, so the last steps
+            # go one by one) until all that stands before the cursor is ours, then delete that in one go.
+            n = (last if between else 0) + (steps(keep) or 0)
+            if not self.walk("Right", None, full) or not self.walk("Left", n, full):
                 return False
-            self.tmux("send-keys", "-t", self.pane, "-N", str(first), "BSpace")
-            full = full[len(head):]
+            for _ in range(len(keep) + 20):
+                if self.behind(head):
+                    break
+                if not self.walk("Left", 1, full):
+                    return False
+            else:
+                return False
+            self.delete(len(text))
+            full = keep + tail
             if not self.wait(lambda b: b is not None and not b.cut and _text(b.every) == full,
-                             CLEAR_SEC + len(text) / 1000.0)[0]:
+                             CLEAR_SEC + len(text) / 2000.0)[0]:
                 return False
         if not self.walk("Right", None, full):
             return False
         if between:
             if not self.behind(full):
                 return False
-            self.tmux("send-keys", "-t", self.pane, "-N", str(last), "BSpace")
+            self.delete(last, 0)
         return self.wait(lambda b: b is not None and not b.cut and _text(b.every) == keep, CLEAR_SEC)[0]
+
+    def delete(self, n, spare=50):
+        """n Backspaces, and some spare ones (they do nothing at the start of the box), in one tmux call: a key typed
+        meanwhile comes after all of them."""
+        self.tmux("send-keys", "-t", self.pane, "-N", str(n + spare), "BSpace")
 
     def walk(self, key, steps_, full):
         """Move the cursor by steps_, or to the end of the box when None. False when the box stops reading as `full`.

@@ -146,10 +146,10 @@ A Claude pane gets the text in pieces of at most 300 characters and 3 lines (iss
 Claude Code shows a bigger paste (over 800 characters, or 4 or more lines) as `[Pasted text #N]` and gives the model
 that text inside a `<pasted_content>` tag, so it would not arrive as typed. After every piece the box must hold the text
 so far and nothing else; blank lines, wrapped rows and a box that scrolls are read too. After Enter the box must let go
-of the text. A send that fails takes its own text out again and leaves a person's keys, which can take several seconds
-for a long text. When it can't tell the two apart, or can't be sure where the cursor stands, it deletes nothing more,
-and `detail` says that part of the text may still be there. Control characters are dropped, blank lines around the text too, and Claude Code turns a tab into 4 spaces. A long text
-takes a moment: about 0.4 s for 1,200 characters and 5 s for the limit, 32,768. A client needs no shorter timeout.
+of the text. A send that fails takes its own text out again and leaves a person's keys: 4 to 9 s in most cases,
+up to 14 s for the limit. When it can't tell the two apart, or the person goes on typing meanwhile, it deletes nothing
+more, and `detail` says that part of the text may still be there. Control characters are dropped, blank lines around the text
+too, and a tab becomes 4 spaces, as Claude Code makes it. A long text takes a moment: about 0.4 s for 1,200 characters and 5 s for the limit, 32,768. A client needs no shorter timeout.
 
 ### `POST /api/v1/lanes/<name>/keys` with body `{"keys": ["Enter", "C-c", {"literal": "y"}]}`
 

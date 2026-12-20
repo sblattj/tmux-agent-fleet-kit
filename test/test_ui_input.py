@@ -250,7 +250,7 @@ class TestLongTextIntoClaude(Base):
 
     def test_keys_that_cannot_be_told_apart_are_left_and_the_reply_says_so(self):
         text = "\u0928\u093f " + GARDEN  # marks whose cursor steps are not known: no delete on a guess
-        self.box(120, 50, human=[2, "mine"])
+        self.box(120, 50, human=[0, "mine"])
         code, body = self.post(text)
         self.assertEqual(code, 409)
         self.assertIn("may still be in its input box", body["detail"])
