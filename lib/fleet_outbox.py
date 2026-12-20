@@ -208,6 +208,7 @@ import fleet_outbox_tab as tabs  # noqa: E402  the agent's own tab: stage there,
 import fleet_outbox_delivered as delivered  # noqa: E402  did the Teams message land: whosaid drafts delivered (#778)
 import fleet_outbox_numbers as numbers  # noqa: E402  the current draft number in what OUTBOX writes (issue #891)
 import fleet_outbox_replies as replies  # noqa: E402  a reply since the card stops the send (issue #890)
+import fleet_outbox_text as fulltext  # noqa: E402  one draft in full, for the person only (issue #997)
 import fleet_outbox_surface as surface  # noqa: E402  the Teams app first, the agent's tab as the fallback (#843)
 import fleet_outbox_lint as lint  # noqa: E402  a bare link in parentheses breaks in a chat app (issue #949)
 import fleet_desk_adopt as adoption  # noqa: E402  a desk session the kit lost track of, and its repair (issue #824)
@@ -1336,6 +1337,7 @@ def cmd_verify(a):
         m = get(load_ledger(), a.id)
     held = lint_problems(m)
     if held:
+        own_text_only("verify: its text breaks in its app, so nothing was verified", a.id, m.get("from"))  # it quotes the text
         raise Fail("verify: %s; nothing was verified. Add the text again with the fix" % "; ".join(held))
     return _transition(a, "verify", "verified", seen=dispatch.before_verify, verifiedSha=m.get("sha"))
 
@@ -1710,8 +1712,8 @@ LANE_FIELDS = ("id", "state", "app", "chat", "topic", "createdAt", "updatedAt", 
 
 
 def ll_viewer():
-    """Who reads `ll --json`: (None, None) for DECIDE, OUTBOX and the human's own shell, which see whole rows;
-    ("lane", NAME or None) for any other caller. NAME comes from the roster lane above the caller, never from
+    """Who reads a draft (`ll`, and every verb that prints its text, #999): (None, None) for DECIDE, OUTBOX and the
+    human's own shell, which see whole rows; ("lane", NAME or None) for any other caller. NAME comes from the roster lane above the caller, never from
     FLEET_NAME. A FLEET_ROLE other than decide or outbox in the env, or a caller that can't be resolved, is a lane."""
     role = caller_role()
     try:
@@ -1737,6 +1739,18 @@ def lane_row(m, x, viewer):
         except (OSError, ValueError):
             pass
     return row
+
+
+def hides(viewer, *owners):
+    """The viewer is a lane, and a draft (or a text merged into one) belongs to someone else (issue #999)."""
+    kind, name = viewer
+    return kind == "lane" and not (name and all(owner == name for owner in owners))
+
+
+def own_text_only(verb, mid, *owners):
+    if hides(ll_viewer(), *owners):
+        raise Fail("%s: %s holds text of another lane's draft, and a lane reads only its own; fleet outbox show %s gives "
+                   "what it may see. OUTBOX, DECIDE and the human read it in full" % (verb, mid, mid))
 
 
 # issue #952: one line per draft saying what comes next, for `ll` and its --json. Derived from the status entry
@@ -1809,8 +1823,8 @@ def add_recs(rs, more):
 
 
 def cmd_ll(a):
+    kind, viewer = ll_viewer()
     if a.json:
-        kind, viewer = ll_viewer()
         if kind == "lane":
             # read-only: no lock (the ledger is replaced whole, so a read sees one version) and no snapshot cleanup
             d = load_ledger()
@@ -1821,12 +1835,18 @@ def cmd_ll(a):
                              + [{"id": mid, "state": "damaged", "flags": ["damaged"], "mine": False, "line": "",
                                  "text": None, "rec": DAMAGED_REC} for mid in sorted(d.damaged)], indent=1))
             return 0
-    with Locked():
-        clean_snapshots()
+    if kind == "lane":
         d = load_ledger()
+    else:
+        with Locked():
+            clean_snapshots()
+            d = load_ledger()
     rs = rows(d, a.all)
     more = [living.listed(m, d) for m in rs]
     add_recs(rs, more)
+    for m, x in zip(rs, more):
+        if hides((kind, viewer), m.get("from")):
+            x["line"] = ""
     if a.json:
         print(json.dumps([dict(m, **x) for m, x in zip(rs, more)]
                          + [{"id": mid, "chat": None, "state": "damaged", "flags": ["damaged"], "line": "", "age": "?",
@@ -1851,6 +1871,16 @@ def cmd_ll(a):
 
 
 def cmd_show(a):
+    viewer = ll_viewer()
+    if viewer[0] == "lane":
+        d = load_ledger()
+        m = get(d, a.id)
+        if hides(viewer, m.get("from")):  # issue #999: the short row of `ll --json`, whatever was asked; writes nothing
+            if a.body or a.version:
+                own_text_only("show", a.id, m.get("from"))
+            x = living.listed(m, d)
+            add_recs([m], [x])
+            return print_row(lane_row(m, x, viewer[1]), a.json)
     if a.body:
         if not a.version:
             raise Fail("show --body requires the preview --version")
@@ -1884,11 +1914,15 @@ def cmd_show(a):
             out["nextStage"] = surface.next_stage(load_config(), m)
         except Fail as e:
             out["nextStage"] = {"surface": "unknown", "why": str(e)}
-    if a.json:
-        print(json.dumps(out, indent=1))
+    return print_row(out, a.json)
+
+
+def print_row(row, as_json):
+    if as_json:
+        print(json.dumps(row, indent=1))
     else:
-        for k in sorted(out):
-            print("%-14s %s" % (k, out[k]))
+        for k in sorted(row):
+            print("%-14s %s" % (k, row[k]))
     return 0
 
 
@@ -4055,6 +4089,7 @@ def main(argv=None):
     more.update(refresh.add_parsers(sp))
     more.update(dispatch.add_parsers(sp))
     more.update(delivered.add_parsers(sp))
+    more.update(fulltext.add_parsers(sp))
     a = p.parse_args(argv)
     for out in (sys.stdout, sys.stderr):
         if hasattr(out, "reconfigure"):
@@ -4085,6 +4120,7 @@ delivered.bind(globals())
 replies.bind(globals())
 refresh.bind(globals())
 dispatch.bind(globals())
+fulltext.bind(globals())
 
 if __name__ == "__main__":
     sys.exit(main())

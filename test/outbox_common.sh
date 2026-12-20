@@ -5,6 +5,10 @@
 # send adapter each part uses. Sourced, never run on its own; the parts run side by side. Exit 1 on any FAIL (per part).
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
+# issue #999: bare fleet calls here play the human, so a lane that runs this file starts it again with no lane above it
+if [ -z "${FLEET_TEST_AS_PERSON:-}" ] && python3 "$HERE/lane_env.py"; then
+  FLEET_TEST_AS_PERSON=1 exec python3 "$HERE/fleet_as.py" human -- bash "$HERE/$(basename "$0")" "$@"
+fi
 FLEET=${OUTBOX_TEST_FLEET:-$HERE/../bin/fleet}
 T=$(mktemp -d "${TMPDIR:-/tmp}/obtest.XXXXXX")
 export FLEET_TMUX_SOCKET=obtest-$$

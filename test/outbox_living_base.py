@@ -12,7 +12,10 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from lane_env import run_as_person  # noqa: E402
 from no_host_tick import no_host_tick  # noqa: E402
+
+run_as_person()  # issue #999: bare fleet calls in these tests play the human
 
 FLEET = str(HERE.parent / "bin" / "fleet")
 HOUR = 3600

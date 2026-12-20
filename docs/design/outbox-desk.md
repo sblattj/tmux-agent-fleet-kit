@@ -22,6 +22,11 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
   app, recipient chat, topic, owner, created, updated, staged and sent times, message id, age, flags and `mine`, and
   `line` and the full `text` only on drafts the lane owns (owner read from the roster lane above the caller, never
   `FLEET_NAME`). It takes no lock and writes nothing. DECIDE, OUTBOX and the human get the whole ledger rows.
+  `show`, the plain `ll` table, `merge`, `copy`, `refresh claims --show` and a refused `verify` follow the same rule (#999):
+  a lane gets no text of another lane's draft from any of them.
+  The human reads one draft in full with `fleet outbox text ID [--json]` (#997), which the Fleet UI can call: the text,
+  masked as on the card, and the number and version of the live card when a typed send would mean exactly that text.
+  It is refused to every lane and desk, takes no lock and writes nothing: reading a draft never shows its card.
   Every row also carries `rec` (#952), one line on what comes next (`ready: the human's send 7 in DECIDE`,
   `hold: not verified yet`), derived from the `fleet outbox status` entry and the flags; the table shows it as REC.
 - **Lanes hand drafts to OUTBOX, not DECIDE**: `fleet outbox add ID --chat C --topic T --text-file F` plus a

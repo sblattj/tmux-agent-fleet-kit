@@ -509,6 +509,7 @@ def cmd_merge(a):
             m = ob.get(ob.load_ledger(), a.id)
             if not m.get("merge"):
                 raise ob.Fail("%s has no texts to combine" % a.id)
+            ob.own_text_only("merge", a.id, *(p.get("from") for p in m["merge"]["parts"]))
             parts = [dict(p, text=read_part(p)) for p in m["merge"]["parts"]]
         out = {"id": a.id, "app": m.get("app"), "chat": m.get("chat"), "threadId": thread_of(m),
                "token": m["merge"]["token"], "parts": parts, "attachments": all_attachments(m), "sentOutside": m.get("sentOutside") or {}}
@@ -1027,6 +1028,7 @@ def cmd_copy(a):
     end_on_signal()  # the draft's text is in a temp folder while the copy runs
     cfg = ob.load_config()
     with ob.checked_payload(a.id, cfg, "copy") as (d, m, (binding, text, files, _)):
+        ob.own_text_only("copy", a.id, m.get("from"))  # a lane can read the clipboard
         # Once it is on the clipboard the human may send it by hand, so an approval that wasn't used is void first.
         new_revision(m)
         m.update(copiedAt=ob.iso(), copiedWhat=ob.desk.what(m))
