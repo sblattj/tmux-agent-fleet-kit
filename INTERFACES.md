@@ -1446,6 +1446,16 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   `teams.stageTarget` other than `app` or `agent-tab` is a config error, `drop ID [--reason R] [--with-merged]` (needed while texts wait to be combined; drops them all),
   `show ID [--json | --body --version V]` (`--body` prints the full text of that
   preview version).
+- `text ID [--json]` (#997, `lib/fleet_outbox_text.py`): one draft in full, for the person only: a caller with no lane,
+  desk, fleet launch env or fleet tmux pane above it, and no `FLEET_ROLE` but `human`. Any other caller, or one that
+  can't be identified, gets a reason and no text. It takes no lock, writes nothing and allocates no number, so it never
+  counts as showing a card. `--json` always has the keys `id`, `state`, `text` (credentials masked as on the card), `sha` (of
+  the unmasked text), `maskedCount`, `number` (the card's label, `3b`), `version`, `way` (`send` or `copy`), `cardWhy`,
+  `withheld`. `number`, `version` and `way` are those of the live card, only when it fits exactly this text by the checks
+  `approve` makes; else all three are null and `cardWhy` says why. `withheld` is null, or `{code, why}` with every other
+  key but `id` null: `caller`, `unknown` (no such draft), `changed` (the text and the ledger differ, or it changed while
+  read), `unreadable`. A withheld answer with `--json` is exit 0; without it, `FAIL` and exit 1. Without `--json`: the
+  text on stdout, the state and card on stderr. A draft whosaid holds is read with `adapter.show`.
 - `ll [--all] [--json]`: header `ID CHAT STATE AGE FLAGS TEXT`, unsent rows (`--all`: sent and dropped too), last line
   `N unsent; ...`. Flags: dup-chat, orphan-compose, changed-since-staged, replied-since-staged,
   merge-pending, earlier-text-sent, copied.

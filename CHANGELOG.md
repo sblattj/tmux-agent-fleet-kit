@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased (v1.0.39)
+
+### Added
+
+- `fleet outbox text ID [--json]` gives the person at the screen one draft in full, so the Fleet UI can open a draft on a click (fixes #997). Before, `ll --json` had only its first line, and every way to the whole text needed a card first. It also gives the number and version of the live card, only when a typed send would mean exactly that text, and a reason when there is none. Read only: no lock, no new number, nothing marked as shown, approved or sent. Every lane and desk is refused, and what a lane sees in `ll` (#777) stays as it was.
+
 ## Unreleased
 
 ### Added
