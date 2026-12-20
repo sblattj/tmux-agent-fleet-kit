@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.39 (2026-12-19)
+
 ### Added
 
 - A personal fleet can take a company peer's calendar and nothing else: `fleet relay peer FLEET --auto-forward calendar` (fixes #993). Before, the only choice was `on`, which also let in live call transcripts, mail and chat, and the calendar needed INBOX on that peer's allow list, which opened INBOX to every message from it. With `calendar`, one file named `cal-events.jsonl` whose every line passes the calendar record check on the receiving box, and its `CAL-EVENT` notice, reach INBOX whether or not INBOX is on the list. All the rest is treated as with `off`. An older kit ignores the setting and refuses the calendar too.
