@@ -8,6 +8,7 @@
 # The live acceptance runs against real kiro-cli are test/test_acp_kiro_live.sh (ACP_LIVE=1). Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+export FLEET_UI_PAGES=off  # never fetch the Fleet UI page from GitHub (#1021)
 . "$(dirname "$0")/no_host_roles.sh"
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 FLEET=$HERE/../bin/fleet

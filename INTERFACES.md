@@ -40,6 +40,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_BROWSE_IDLE_SECS | `1800` | seconds after which `fleet browse tabs sweep` tries to park an idle reserved tab: it closes it only when cdp-toolkit 3.15.0 or later shows nothing in it can be lost, else records why it stays open (#451) |
 | FLEET_UPDATE_REPO | `sblattj/tmux-agent-fleet-kit` | the GitHub repo a copied tree updates from |
 | FLEET_UPDATE_API / FLEET_UPDATE_TARBALLS | `https://api.github.com/repos/$FLEET_UPDATE_REPO` / `https://github.com/$FLEET_UPDATE_REPO/archive/refs/tags` | a copied tree's release lookup (`$API/releases/latest`, `tag_name`) and tarball base (`$TARBALLS/vX.Y.Z.tar.gz`); tests use `file://` |
+| FLEET_UI_PAGES | `https://github.com/$FLEET_UPDATE_REPO/releases/download` | where the ready built Fleet UI pages are (#1021): `$FLEET_UI_PAGES/vX.Y.Z/fleet-page-X.Y.Z.{json,tar.gz}`; `off` fetches nothing; tests use `off` or `file://` |
 | FLEET_DIR | `$PWD` | working dir for a launched lane (`--dir` overrides) |
 | FLEET_HUMAN | `the human` | who answers DECIDE calls |
 | FLEET_DECIDE / FLEET_ROUTE | `DECIDE` / `ROUTE` | desk lane names; a send to the retired `DECISIONS` / `ORCHESTRATOR` goes to `DECIDE` / `ROUTE` when the roster has the new desk and no lane under the old name |
@@ -459,12 +460,18 @@ fleet decisions serve | fleet learn serve | fleet watch serve [args]    aliases 
 ```
 
 ```
-fleet ui [open] [--browser]   rebuild a page from an older kit (a failed rebuild says so and keeps the old page), start the
+fleet ui [open] [--browser]   get a missing page or one from an older kit, as `build --client` does (a failure says so and
+    keeps the old page; no page at all: exit 1 with the reason), start the
     hub when it is not answering (detached, log $FLEET_STATE/ui-serve.log), then open
     the built app (~/.cache/fleet-ui/target or $CARGO_TARGET_DIR), else <hub>/app/?t=TOKEN in the browser;
     stdout "OK fleet ui: app <path>" or "OK fleet ui: browser on the hub's /app/ page"
 fleet ui build                bun install --frozen-lockfile, bun run build, bun run tauri build in ui/; "OK fleet ui build: ..."
     exit 4 for any FLEET_ROLE (human only), 1 on a failure ("FAIL <reason>" on stderr)
+fleet ui build --client [--from-source]   the page only: the ready page of this kit's release when it fits (#1021), else
+    bun install and bun run build. It fits when its record names this VERSION and this ui/ (page_inputs), and the archive,
+    each file and built-from.txt match the record. At most 4 s to connect and 33 s in all. --from-source always builds
+fleet ui page                 only the ready page: "OK fleet ui page: ..." or exit 1 with the reason. Any role; never builds
+python3 lib/fleet_ui_page.py check   download and check this version's page, install nothing (the release step); exit 0 or 1
     bun is looked for on PATH, then in $BUN_INSTALL/bin, ~/.bun/bin and ~/.local/bin (an app opened from the Dock has
     no home folders on PATH); none: "FAIL bun was not found. ..." with the install command
     the page is built beside ui/dist and swapped in when whole; ui/dist/built-from.txt holds the id of its source

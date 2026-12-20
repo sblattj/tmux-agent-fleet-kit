@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Fleet UI opens without bun (fixes #1021). Every kit release now carries its page ready built, about 0.5 MB, built on GitHub Actions from the release's own commit. The installers, `fleet bootstrap` and `fleet update` fetch it, and Fleet UI fetches it when it opens and has no page for this version.
+  - The kit uses it only when it is for this version, made from this kit's own `ui/`, and whole. A damaged or wrong one is refused and named. If you changed `ui/`, Fleet UI builds the page with bun, as before. With neither, it shows the command that installs bun.
+  - With no network, an old page still opens. Once the page is in place, opening Fleet UI needs no network.
+  - `fleet ui page` fetches it by hand. `fleet ui build --client` uses it too; add `--from-source` to always build.
+  - `fleet ui` without any page used to open an error page in the browser. It now gets the page first, or says why it can't.
+
 ## v1.0.42 (2026-12-20)
 
 ### Added

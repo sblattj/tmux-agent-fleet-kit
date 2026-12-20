@@ -56,5 +56,6 @@ fc_install_codex_roles
 fc_install_codex_outbox_rules
 
 fc_mark_installed codex
+fc_ui_page
 fc_desks_up codex
 fc_say "done: Codex install (rules in $CXH/AGENTS.md)"

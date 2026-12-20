@@ -49,5 +49,6 @@ if [ -f "$KH/steering/fleet-rules.md" ] && grep -q 'fleet-rules:begin' "$KH/stee
 fi
 
 fc_mark_installed kiro
+fc_ui_page
 fc_desks_up kiro
 fc_say "done: Kiro install (config in $KH)"

@@ -9,6 +9,7 @@
 # real HOME, the live fleet or the network. One PASS/FAIL line per assertion; exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+export FLEET_UI_PAGES=off  # never fetch the Fleet UI page from GitHub (#1021)
 . "$(dirname "$0")/no_host_roles.sh"
 unset CODEX_HOME KIRO_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME CDP_BROWSER_APP CDP_PORT CDP_BASE
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)

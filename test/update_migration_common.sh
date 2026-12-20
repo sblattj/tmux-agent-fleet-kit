@@ -154,7 +154,7 @@ case_env() {
   env -i PATH="${case_path:-$PATH}" HOME="$case_dir/home" TMPDIR="$case_dir/tmp" GIT_CONFIG_NOSYSTEM=1 TMUX_TMPDIR="$tmux_dir" \
     FLEET_PREFIX="$case_dir/prefix" FLEET_STATE="$case_dir/state" FLEET_CONFIG_DIR="$case_dir/config" \
     FLEET_UPDATE_API="file://$case_dir/api" FLEET_UPDATE_TARBALLS="file://$tmp/tarballs" \
-    FLEET_UPDATE_TIMEOUT="${case_timeout:-20}" LC_ALL=C \
+    FLEET_UPDATE_TIMEOUT="${case_timeout:-20}" LC_ALL=C FLEET_UI_PAGES=off \
     ${case_allow_protocol:+GIT_ALLOW_PROTOCOL="$case_allow_protocol"} \
     ${case_git_trace:+GIT_TRACE="$case_git_trace"} \
     FLEET_TEST_REAL_TAR="$(command -v tar)" \

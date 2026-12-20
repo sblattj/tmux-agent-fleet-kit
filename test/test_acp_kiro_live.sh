@@ -15,6 +15,7 @@
 #   4  ~/.kiro unchanged
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do case $v in FLEET_KIRO_BIN) ;; *) unset "$v" ;; esac; done
+export FLEET_UI_PAGES=off  # never fetch the Fleet UI page from GitHub (#1021)
 . "$(dirname "$0")/no_host_roles.sh"
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 FLEET=$HERE/../bin/fleet

@@ -261,6 +261,9 @@ def clean_env():
     env["FLEET_OC_COMPACT_PLUGIN_DIR"] = os.path.join(HERE, "stubs", "opencode-compact-plugin")
     # issue #704: a Claude launch reads the box's managed settings; a test that wants one sets these dirs itself
     env["FLEET_CLAUDE_MANAGED_DIRS"] = ""
+    # issue #1021: the installers, `fleet update` and `fleet ui` fetch the ready Fleet UI page from the GitHub release;
+    # no test does that. test_ui_ready_page.py, which is about it, names a file:// place of its own.
+    env["FLEET_UI_PAGES"] = "off"
     return env
 
 

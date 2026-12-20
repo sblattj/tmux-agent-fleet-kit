@@ -226,5 +226,6 @@ if [ -n "$FC_TRUST" ]; then
 fi
 
 fc_mark_installed claude
+fc_ui_page
 fc_desks_up claude
 fc_say "done: Claude Code install (rules in ~/.claude/CLAUDE.md, skills from the fleet plugin as fleet:<name>)"

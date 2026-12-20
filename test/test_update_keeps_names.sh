@@ -12,6 +12,7 @@
 set -u
 . "$(dirname "$0")/scrub_secret_env.sh"  # issue #321: no secret-shaped caller vars, umask 077
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+export FLEET_UI_PAGES=off  # never fetch the Fleet UI page from GitHub (#1021)
 . "$(dirname "$0")/no_host_roles.sh"  # issue #255
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-keepnames.XXXXXX")
@@ -58,7 +59,7 @@ h=$tmp/home; mkdir -p "$h/.config/fleet" "$h/state" "$h/.local/bin"
 env -i HOME="$h" PATH="$PATH" TERM=xterm-256color LANG="${LANG:-en_US.UTF-8}" TMPDIR="$tmp" \
   ${TMUX_TMPDIR:+TMUX_TMPDIR="$TMUX_TMPDIR"} \
   FLEET_STATE="$h/state" FLEET_CONFIG_DIR="$h/.config/fleet" FLEET_PREFIX="$h/.local" FLEET_NO_DESKS=1 \
-  FLEET_TMUX_SOCKET="$SOCK" FLEET_TMUX_SESSION=keepsess FLEET_ROLES_FILE="$FLEET_ROLES_FILE" FLEET_CDP_INSTALL=0 \
+  FLEET_TMUX_SOCKET="$SOCK" FLEET_TMUX_SESSION=keepsess FLEET_ROLES_FILE="$FLEET_ROLES_FILE" FLEET_CDP_INSTALL=0 FLEET_UI_PAGES=off \
   tmux -L "$SOCK" -f /dev/null new-session -d -s keepsess -x 120 -y 30 || { echo "FAIL could not start tmux -L $SOCK"; exit 1; }
 
 # in_pane CASE CMD...: run CMD in a new window of the private server, wait (bounded) for it to finish
