@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.43 (2026-12-20)
+
 ### Added
 
 - Fleet UI opens without bun (fixes #1021). Every kit release now carries its page ready built, about 0.5 MB, built on GitHub Actions from the release's own commit. The installers, `fleet bootstrap` and `fleet update` fetch it, and Fleet UI fetches it when it opens and has no page for this version.
