@@ -997,7 +997,7 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
             r.pop("policy", None)
             if prefilled is not None and prefilled.get("policy"):
                 r["policy"] = prefilled["policy"]
-        if unread:
+        if unread or got["e"]["changed"] == ["summary"]:  # issue #996: a new summary is no recheck of the facts
             return
         stale.record_refresh(r, got["e"].get("at") or mesh.now(), by, checked_claims=by in askers)
         r.pop("subjectChangedAt", None)
@@ -1028,8 +1028,8 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
     mesh.log("decisions revise %s rev=%d by=%s changed=%s" % (row.get("id") or cid, entry["rev"], by,
                                                                ",".join(entry["changed"])))
     return {"ok": True, "id": row.get("id") or cid, "question": row.get("question"), "rev": entry["rev"],
-            "changed": entry["changed"], "why": entry["why"], "revSummary": rv.summary(row), "summary": mesh.call_summary(row),
-            "delivery": delivery, **({"subjectUnread": unread} if unread else {}),
+            "changed": entry["changed"], "why": entry["why"], "revSummary": rv.summary(row),
+            "summary": mesh.call_summary(row), "delivery": delivery, **({"subjectUnread": unread} if unread else {}),
             **({"summaryDropped": "the old summary was dropped because the call now asks something else: revise again "
                                   "with a new one"} if "summary" in entry["new"] and not entry["new"]["summary"]
                else {})}

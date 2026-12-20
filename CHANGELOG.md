@@ -2,8 +2,14 @@
 
 ## Unreleased (v1.0.39)
 
+### Added
+
+- A call can carry a `summary`: what is asked, in one plain sentence of up to 90 characters (fixes #996). `decision_open`, `decision_revise`, `fleet decisions ask|revise --summary` and `desk.sh revise` take it; a longer one is refused with both numbers, never cut. `ll` and `lr` show it, and it is in the JSON of `ll`, `lc`, `lr`, `state`, `recent` and `/api/v1/calls` (null when a call has none). A revise that changes the question or the options drops the old summary unless it brings a new one, and says so. The tool description, the fleet rules, DECIDE's role and the desk skill ask for one.
+- `fleet decisions recent --json` gives each answered call's options as they were when it was answered, with the rec and the downsides (refs #996).
+
 ### Changed
 
+- `fleet decisions revise` prints its note ("rev 2, changed: ...") as `revSummary`, the name cards already use; `summary` there is now the call's own (refs #996).
 - Fleet UI main screen, after the first feedback on it (refs #989). **Decisions** is now at the top left: open calls first, answered ones below with what was picked, no dates; the right-hand Decisions panel is gone. **Lanes** lists lanes only, and **Desks** above it lists every desk from `fleet desk-view`, the ones with a problem first. A call or a draft is at most two lines in its list: the asker's own summary, else the sentence that asks something. Hovering one shows all of it in the middle column, with a short version and the options above the box; a click or Enter keeps it open, and then an option answers with one click. The box is never covered and keeps what you typed. A draft shows its whole text, and still nothing on the screen sends one.
 - `GET /api/v1/desks` and `GET /api/v1/outbox/<id>/text` (features `desks` and `outbox-text`) serve `fleet desk-view --json` and `fleet outbox text --json`; a call's options carry `impact` (refs #989).
 
