@@ -34,6 +34,12 @@ export function callSummary(c: { id: string; question: string; summary?: string 
   return oneLine(c.summary) || summaryOf(c.question) || c.id;
 }
 
+/** An option's words without its letter. Some older answered calls have it in the text too: "a: yes" under "a". */
+export function optionText(o: { letter: string; text: string }): string {
+  const text = oneLine(o.text);
+  return text.toLowerCase().startsWith(o.letter.toLowerCase() + ": ") ? text.slice(o.letter.length + 2) : text;
+}
+
 /** `fleet outbox ll` cuts a draft's first line at this many characters, without a mark. */
 const LINE_CUT = 80;
 

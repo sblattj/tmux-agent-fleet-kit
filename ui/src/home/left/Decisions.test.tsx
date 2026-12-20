@@ -199,6 +199,9 @@ describe("Decisions", () => {
     const opt = (letter: string, text: string) => ({ letter, text, rec: false, downside: null });
     setup(state(), {}, answered([{ ...past(20), options: [opt("a", "the blue one"), opt("b", "the red one")] }]));
     expect(document.querySelector(".done-pick")!.textContent).toBe("a) the blue one");
+    cleanup();
+    setup(state(), {}, answered([{ ...past(20), options: [opt("a", "a: the blue one")] }])); // an older call's own letter
+    expect(document.querySelector(".done-pick")!.textContent).toBe("a) the blue one");
   });
 
   test("answered calls come below, without a date, and fold after five", () => {

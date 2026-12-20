@@ -7,7 +7,7 @@ import { isUnsupported } from "../../api/client";
 import type { Call, CallOption, DecisionRow, DraftRow, DraftText } from "../../api/types";
 import { errorNote } from "../../compose/errorNote";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
-import { addressed, callSummary, draftSummary, type Item } from "../item";
+import { addressed, callSummary, draftSummary, optionText, type Item } from "../item";
 import { oneLine, sendText } from "../right/format";
 import "./item.css";
 
@@ -234,7 +234,7 @@ function Answered(p: { row: DecisionRow; view: ItemViewProps }): JSX.Element {
         <ul className="item-options-full">
           {d.options.map((o) => (
             <li key={o.letter}>
-              <b>{o.letter})</b> {o.text}
+              <b>{o.letter})</b> {optionText(o)}
               {o.letter === d.pick && <span className="item-rec"> (your pick)</span>}
               {o.rec && <span className="item-dim"> (recommended)</span>}
               {o.downside && <div className="item-dim">Downside: {o.downside}</div>}
@@ -251,7 +251,7 @@ function Answered(p: { row: DecisionRow; view: ItemViewProps }): JSX.Element {
     <Frame name={d.id} from={d.asker} view={p.view} full={full}>
       <p className="item-sum two-lines">{callSummary(d)}</p>
       <p className="item-dim two-lines">
-        Answered{d.pick ? `: ${d.pick}${picked ? `) ${oneLine(picked.text)}` : ""}` : ""}. {d.kind === "pick" || !d.answer ? "" : oneLine(d.answer)}
+        Answered{d.pick ? `: ${d.pick}${picked ? `) ${optionText(picked)}` : ""}` : ""}. {d.kind === "pick" || !d.answer ? "" : oneLine(d.answer)}
       </p>
       {p.view.kept && (
         <div className="item-foot">

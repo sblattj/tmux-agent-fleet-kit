@@ -7,7 +7,7 @@ import { useLayoutEffect, useRef, useState, type JSX } from "react";
 import { ApiError, STALE_VERSION, type Call, type CallOption, type CallsState, type DecisionRow, type DecisionsState, type PanelProps } from "../../api/types";
 import { errorNote } from "../../compose/errorNote";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
-import { callKey, callSummary } from "../item";
+import { callKey, callSummary, optionText } from "../item";
 import { Panel } from "../Panel";
 import { oneLine } from "../right/format";
 import { stateLine, useShort } from "../right/RightPanel";
@@ -39,8 +39,8 @@ function holdReason(call: Call): string | null {
 /** What was answered, in words: the picked option's own text when the log has it, else its letter, else what was typed. */
 function answerWords(d: DecisionRow): string {
   if (!d.pick) return oneLine(d.answer || d.kind);
-  const text = d.options?.find((o) => o.letter === d.pick)?.text;
-  return oneLine(text ? `${d.pick}) ${text}` : `picked ${d.pick}`);
+  const option = d.options?.find((o) => o.letter === d.pick);
+  return option ? `${d.pick}) ${optionText(option)}` : `picked ${d.pick}`;
 }
 
 export function Decisions(p: DecisionsProps): JSX.Element {
