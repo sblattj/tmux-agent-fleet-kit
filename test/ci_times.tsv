@@ -326,6 +326,7 @@ test_pane_owner.py	0.2
 test_pane_ownership.sh	108.0
 test_pane_ownership_desks.sh	108.0
 test_pane_retry.sh	17.8
+test_pane_turn.py	0.5
 test_paneless_desk_live.py	12.0
 test_park_process_tree.sh	110.3
 test_parked_desk_cron_wake.py	0.8
