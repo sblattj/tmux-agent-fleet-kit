@@ -32,10 +32,16 @@ fleet ui url          # the hub URL (token included) while the hub answers, else
 
 | Column | Panels, each with its CLI command |
 |---|---|
-| Left | **Waiting on you**: the open calls. A click on the recommended answer picks it; a click on the call opens it in full over the chat, with every option, the free-form box and Snooze (Escape closes it). **Sessions**: one row per lane; a click opens its chat or terminal. **Call tools**, closed at the foot: Refresh all, Results, Notify and Retry. Its line says so when an answer was not delivered. |
+| Left | **Decisions**: the open calls first, each in two lines at most with its recommended answer, which one click picks; the answered ones below, with what was picked. **Desks**: every standing desk, the ones with a problem first. **Lanes**: one row per lane; a click opens its chat or terminal. **Call tools**, closed at the foot: Refresh all, Results, Notify and Retry. Its line says so when an answer was not delivered. |
 | Centre | The chat with DECIDE: your words, its text, tables and bar charts, and an answer card per call. The box below types into DECIDE. Enter sends, Shift+Enter adds a line. |
-| Right | **Tokens** used, **Drafts** by topic, recent **Decisions**, and the **Wire**: messages with other fleets. |
+| Right | **Tokens** used, **Drafts** by topic, each in two lines at most, and the **Wire**: messages with other fleets. |
 
+- **Hover** a call or a draft to see all of it in the middle column, with a short version and its options just above the
+  box. Move away and the chat is back. **Click** it, or press Enter on it, and it stays until you close it (the Close
+  button or Escape) or open another; now its options are buttons. The box is never covered, and what you typed stays in
+  it. The box goes to DECIDE as you typed it; "Answer Q12 in my own words" puts the call's number in front.
+- The short version is the asker's own summary (`decision_open` `summary`). Without one it is the sentence of the call
+  that asks something. For a draft it is the topic and the first line.
 - An answer carries the version of the call you saw. If the call changed in the meantime, nothing is typed and the new
   call is shown.
 - Nothing on this screen sends a draft. A click on one only puts `send N` in the box, for you to read and press Enter on.

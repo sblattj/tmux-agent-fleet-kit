@@ -34,9 +34,18 @@ export function callSummary(c: { id: string; question: string; summary?: string 
   return oneLine(c.summary) || summaryOf(c.question) || c.id;
 }
 
+/** `fleet outbox ll` cuts a draft's first line at this many characters, without a mark. */
+const LINE_CUT = 80;
+
+/** A draft's first line. One that was cut ends on a whole word and an ellipsis. */
+export function draftLine(d: DraftRow): string {
+  const line = oneLine(d.line);
+  return line.length < LINE_CUT ? line : line.replace(/\s+\S*$/, "") + "…";
+}
+
 /** A draft in one line: its topic, then its first line when the hub knows it. */
 export function draftSummary(d: DraftRow): string {
-  return [oneLine(d.topic), oneLine(d.line)].filter(Boolean).join(": ") || d.id;
+  return [oneLine(d.topic), draftLine(d)].filter(Boolean).join(": ") || d.id;
 }
 
 /** The number at the front of "901: my words" or "901a": the call such a message answers. */

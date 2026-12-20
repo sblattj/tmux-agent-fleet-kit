@@ -21,6 +21,8 @@ test("a machine's name in front is left out; a version or a file name does not e
 test("a draft's summary: topic and first line, what there is of them", () => {
   const d = (o: Partial<DraftRow>) => ({ id: "demo-1", number: null, topic: "Shed", line: "paint it", rec: null, state: "", ...o }) as DraftRow;
   expect([d({}), d({ line: "" }), d({ topic: null }), d({ topic: "", line: "" })].map(draftSummary)).toEqual(["Shed: paint it", "Shed", "paint it", "demo-1"]);
+    const cut = "the beds by the fence get sun from eleven so tomatoes there and the herbs by the kitchen".slice(0, 80);
+    expect(draftSummary(d({ line: cut }))).toBe("Shed: the beds by the fence get sun from eleven so tomatoes there and the herbs by…");
 });
 test("which call a message answers", () => {
   expect(["Q901: yes", "901a", " 901 : no", "901 boxes", "yes: 901", "send 4"].map(addressed)).toEqual(["901", "901", "901", null, null, null]);

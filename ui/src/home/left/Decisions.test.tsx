@@ -195,6 +195,12 @@ describe("Decisions", () => {
     expect(screen.getByText("Can't read it: the demo file is damaged")).toBeTruthy();
   });
 
+  test("an answered call says what was picked, not only its letter", () => {
+    const opt = (letter: string, text: string) => ({ letter, text, rec: false, downside: null });
+    setup(state(), {}, answered([{ ...past(20), options: [opt("a", "the blue one"), opt("b", "the red one")] }]));
+    expect(document.querySelector(".done-pick")!.textContent).toBe("a) the blue one");
+  });
+
   test("answered calls come below, without a date, and fold after five", () => {
     setup(state(call(1)), {}, answered([past(1), ...Array.from({ length: 7 }, (_, i) => past(i + 20))]));
     const rows = () => [...document.querySelectorAll<HTMLElement>(".done-row")];

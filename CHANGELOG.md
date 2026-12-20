@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (v1.0.39)
+
+### Changed
+
+- Fleet UI main screen, after the first feedback on it (refs #989). **Decisions** is now at the top left: open calls first, answered ones below with what was picked, no dates; the right-hand Decisions panel is gone. **Lanes** lists lanes only, and **Desks** above it lists every desk from `fleet desk-view`, the ones with a problem first. A call or a draft is at most two lines in its list: the asker's own summary, else the sentence that asks something. Hovering one shows all of it in the middle column, with a short version and the options above the box; a click or Enter keeps it open, and then an option answers with one click. The box is never covered and keeps what you typed. A draft shows its whole text, and still nothing on the screen sends one.
+- `GET /api/v1/desks` and `GET /api/v1/outbox/<id>/text` (features `desks` and `outbox-text`) serve `fleet desk-view --json` and `fleet outbox text --json`; a call's options carry `impact` (refs #989).
+
 ## Unreleased
 
 ### Added

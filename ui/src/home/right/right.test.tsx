@@ -126,7 +126,7 @@ describe("Drafts", () => {
       />,
     );
     expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual([
-      "Garden shed: paint order 1 → Robin", "Garden shed: paint order 3 → Robin", "Bike club: paint order 2 → Robin",
+      "Garden shed → Robin: paint order 1", "Garden shed → Robin: paint order 3", "Bike club → Robin: paint order 2",
     ]);
     const hold = screen.getByTitle("hold: the route moved");
     expect(hold.firstChild!.textContent).toBe("hold");

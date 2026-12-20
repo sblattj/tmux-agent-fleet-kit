@@ -4,7 +4,7 @@
 // Anything that makes a one-click answer unsafe (no rec, no version, past its TTL, not open to a pick) turns the rec
 // into a way to open the call. Every open call is always listed: only answered ones fold.
 import { useLayoutEffect, useRef, useState, type JSX } from "react";
-import { ApiError, STALE_VERSION, type Call, type CallOption, type CallsState, type DecisionsState, type PanelProps } from "../../api/types";
+import { ApiError, STALE_VERSION, type Call, type CallOption, type CallsState, type DecisionRow, type DecisionsState, type PanelProps } from "../../api/types";
 import { errorNote } from "../../compose/errorNote";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
 import { callKey, callSummary } from "../item";
@@ -34,6 +34,13 @@ function holdReason(call: Call): string | null {
   if (call.stale) return "out of date";
   if (!call.version || (call.allow && !call.allow.includes("pick"))) return "needs a look";
   return null;
+}
+
+/** What was answered, in words: the picked option's own text when the log has it, else its letter, else what was typed. */
+function answerWords(d: DecisionRow): string {
+  if (!d.pick) return oneLine(d.answer || d.kind);
+  const text = d.options?.find((o) => o.letter === d.pick)?.text;
+  return oneLine(text ? `${d.pick}) ${text}` : `picked ${d.pick}`);
 }
 
 export function Decisions(p: DecisionsProps): JSX.Element {
@@ -185,7 +192,7 @@ export function Decisions(p: DecisionsProps): JSX.Element {
                 onClick={(e) => p.onOpen(callKey(d.id), e.detail === 0)}
               >
                 <span className="two-lines">{callSummary(d)}</span>
-                <span className="done-pick">{oneLine(d.pick ? `picked ${d.pick}` : d.answer || d.kind)}</span>
+                <span className="done-pick">{answerWords(d)}</span>
               </button>
             </li>
           ))}

@@ -1,8 +1,8 @@
-// Unsent drafts (`fleet outbox ll`), each in at most two lines: the topic first, then its words and who it is for. This
+// Unsent drafts (`fleet outbox ll`), each in at most two lines: the topic and who it is for, then its words. This
 // panel cannot send: it has no client, and a click opens the draft in the middle column. The rec word is text.
 import type { JSX } from "react";
 import type { DraftRow, OutboxState, PanelProps } from "../../api/types";
-import { draftKey, draftSummary } from "../item";
+import { draftKey, draftLine, draftSummary } from "../item";
 import { oneLine, recWord, sendText } from "./format";
 import { RightPanel, useShort } from "./RightPanel";
 
@@ -25,7 +25,7 @@ function byTopic(rows: readonly DraftRow[]): DraftRow[] {
 
 function Draft(p: { d: DraftRow; held: boolean; onOpen: DraftsProps["onOpen"] }): JSX.Element {
   const { d } = p;
-  const [topic, line, chat] = [oneLine(d.topic), oneLine(d.line), oneLine(d.chat)];
+  const [topic, line, chat] = [oneLine(d.topic), draftLine(d), oneLine(d.chat)];
   const rec = oneLine(d.rec);
   const word = recWord(rec);
   const key = draftKey(d.id);
@@ -41,8 +41,8 @@ function Draft(p: { d: DraftRow; held: boolean; onOpen: DraftsProps["onOpen"] })
       >
         <span className="two-lines">
           <b>{topic || line || d.id}</b>
-          {topic && line && `: ${line}`}
           {chat && <span className="right-dim"> → {chat}</span>}
+          {topic && line && `: ${line}`}
         </span>
       </button>
       {word && (
