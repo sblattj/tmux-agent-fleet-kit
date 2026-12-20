@@ -85,6 +85,7 @@ if HERE not in sys.path:
 
 import fleet_agy_quota as agy_quota  # noqa: E402
 import fleet_burn_prices as prices  # noqa: E402
+import fleet_burn_tail as tail  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_side_usage as side_usage  # noqa: E402
 from fleet_probe import to_epoch  # noqa: E402
@@ -180,24 +181,42 @@ class Claude:
                     pass
 
     def _file(self, path, sid, helper):
-        with open(path, "rb") as f:
-            for ln in f:
-                if b'"usage"' in ln and b'"assistant"' in ln:
-                    self._usage(ln, sid, helper, path)
-                elif b'"compact_boundary"' in ln:
-                    r = self._rec(ln)
-                    ts = to_epoch(r.get("timestamp"))
-                    if r.get("subtype") == "compact_boundary" and ts:
-                        self.compacts.setdefault((path, bool(r.get("isSidechain"))), []).append(ts)
-                elif helper:
-                    continue
-                elif b'"agent-name"' in ln or b'"custom-title"' in ln:
-                    r = self._rec(ln)
-                    n = {"agent-name": r.get("agentName"), "custom-title": r.get("customTitle")}.get(r.get("type"))
-                    if isinstance(n, str) and n:
-                        self.names[sid] = n
-                elif b'"user"' in ln and b'"tool_result"' not in ln:
-                    self._wake(ln, sid)
+        """Take the file's rows in. They are parsed once per process: a later read parses only new lines (#1002)."""
+        for what, *r in tail.rows(path, "helper" if helper else "session", self._helper_rows if helper else self._rows):
+            if what == "usage":
+                self._usage(path, sid, helper, *r)
+            elif what == "compact":
+                self.compacts.setdefault((path, r[1]), []).append(r[0])
+            elif what == "name":
+                self.names[sid] = r[0]
+            elif r[1] > self.now - self.wake_span:
+                self.wakes.setdefault(sid, {})[r[0]] = tuple(r[1:])
+
+    @classmethod
+    def _helper_rows(cls, ln, carry):
+        return cls._rows(ln, carry, True)
+
+    @classmethod
+    def _rows(cls, ln, carry, helper=False):
+        """One transcript line as rows for _file, and the carry (none). Filtered on bytes before any parse."""
+        got = None
+        if b'"usage"' in ln and b'"assistant"' in ln:
+            got = cls._usage_row(ln)
+        elif b'"compact_boundary"' in ln:
+            r = cls._rec(ln)
+            ts = to_epoch(r.get("timestamp"))
+            if r.get("subtype") == "compact_boundary" and ts:
+                got = ("compact", ts, bool(r.get("isSidechain")))
+        elif helper:
+            pass
+        elif b'"agent-name"' in ln or b'"custom-title"' in ln:
+            r = cls._rec(ln)
+            n = {"agent-name": r.get("agentName"), "custom-title": r.get("customTitle")}.get(r.get("type"))
+            if isinstance(n, str) and n:
+                got = ("name", n)
+        elif b'"user"' in ln and b'"tool_result"' not in ln:
+            got = cls._wake_row(ln)
+        return (got,) if got else (), carry
 
     @staticmethod
     def _rec(ln):
@@ -207,11 +226,12 @@ class Claude:
             return {}
         return r if isinstance(r, dict) else {}
 
-    def _usage(self, ln, sid, helper, path=None):
-        r = self._rec(ln)
+    @classmethod
+    def _usage_row(cls, ln):
+        r = cls._rec(ln)
         m = r.get("message")
         if r.get("type") != "assistant" or not isinstance(m, dict) or not isinstance(m.get("usage"), dict):
-            return
+            return None
         ts, key = to_epoch(r.get("timestamp")), m.get("id") or r.get("uuid")
         v = [_num(m["usage"].get(k)) for k in CLAUDE_KEYS]
         cc = m["usage"].get("cache_creation")
@@ -222,23 +242,26 @@ class Claude:
             if isinstance(it, dict) and it.get("type") not in (None, "message"):
                 v = [a + _num(it.get(k)) for a, k in zip(v, CLAUDE_KEYS)]
         if not ts or not key or not any(v):
-            return
+            return None
+        mdl = m.get("model")
+        return ("usage", key, ts, tuple(v), w5, w1h, bool(r.get("isSidechain")), mdl if isinstance(mdl, str) else None)
+
+    def _usage(self, path, sid, helper, key, ts, v, w5, w1h, side, model):
         e = self.msgs.get(key)
         if e is None:
-            mdl = m.get("model")
-            self.msgs[key] = Event(ts, v, sid, helper, w5, w1h, (path, bool(r.get("isSidechain"))),
-                                   mdl if isinstance(mdl, str) else None)
+            self.msgs[key] = Event(ts, list(v), sid, helper, w5, w1h, (path, side), model)
         else:
             e.v = [max(a, b) for a, b in zip(e.v, v)]
             e.ts = min(e.ts, ts)
             e.w5, e.w1h = max(e.w5, w5), max(e.w1h, w1h)
 
-    def _wake(self, ln, sid):
-        """Remember what started a turn: (ts, kind, sender of a [fleet] pointer). The text itself is dropped here."""
-        r = self._rec(ln)
+    @classmethod
+    def _wake_row(cls, ln):
+        """What started a turn: ("wake", uuid, ts, kind, sender of a [fleet] pointer). The text itself is dropped here."""
+        r = cls._rec(ln)
         ts = to_epoch(r.get("timestamp"))
-        if r.get("type") != "user" or r.get("isSidechain") or ts <= self.now - self.wake_span or not r.get("uuid"):
-            return
+        if r.get("type") != "user" or r.get("isSidechain") or not r.get("uuid"):
+            return None
         o = r.get("origin")
         kind = o.get("kind") if isinstance(o, dict) else None
         m = r.get("message")
@@ -258,15 +281,18 @@ class Claude:
         elif kind == "human":
             w = "human"
         else:
-            return  # a hook, a local command's output, a compaction summary: no wake
-        self.wakes.setdefault(sid, {})[r["uuid"]] = (ts, w, frm)
+            return None  # a hook, a local command's output, a compaction summary: no wake
+        return "wake", r["uuid"], ts, w, frm
 
     def head_name(self, path):
         try:
-            with open(path, "rb") as f:
-                head = f.read(HEAD_BYTES)
+            return tail.whole(path, "head", self._head_name)
         except OSError:
             return None
+
+    def _head_name(self, path):
+        with open(path, "rb") as f:
+            head = f.read(HEAD_BYTES)
         n = None
         if b'"agent-name"' in head or b'"custom-title"' in head:
             for ln in head.split(b"\n"):
@@ -332,42 +358,48 @@ def codex_read(sids, now, *, since=None, include_archive=False, usage=True):
 
 
 def _rollout(path, me, top, events, states, limits, usage):
-    prev = [0, 0, 0, 0]
-    with open(path, "rb") as f:
-        for ln in f:
-            if not any(b in ln for b in (b'"token_count"', b'"task_', b'"turn_')):
-                continue
-            r = Claude._rec(ln)
-            p = r.get("payload")
-            if not isinstance(p, dict):
-                continue
-            ts, t = to_epoch(r.get("timestamp")), p.get("type")
-            if t in ("task_started", "turn_started"):
-                states[me] = "working"
-            elif t in ("task_complete", "turn_complete", "turn_aborted"):
-                states[me] = "idle"
-            if t != "token_count":
-                continue
-            lim = p.get("rate_limits")
-            for w in (lim.get("primary"), lim.get("secondary")) if isinstance(lim, dict) else ():
-                if isinstance(w, dict) and w.get("window_minutes") == WEEK // 60:
-                    sample = limit_sample(ts, w.get("used_percent"), w.get("resets_at"))
-                    if sample:
-                        limits.append(sample)
-            if not usage:
-                continue
-            info = p.get("info")
-            tot = info.get("total_token_usage") if isinstance(info, dict) else None
-            if not isinstance(tot, dict) or not ts:
-                continue
-            cw, cr = _num(tot.get("cache_write_input_tokens")), _num(tot.get("cached_input_tokens"))
-            cur = [max(0, _num(tot.get("input_tokens")) - cr - cw), cw, cr, _num(tot.get("output_tokens"))]
-            if cur[3] < prev[3] or cur[2] < prev[2]:
-                prev = [0, 0, 0, 0]  # the running total started over
-            d = [max(0, a - b) for a, b in zip(cur, prev)]
-            prev = cur
-            if any(d):
-                events.append(Event(ts, d, top or "codex:" + me, top is not None and me != top))
+    for what, *r in tail.rows(path, "rollout", _rollout_rows, (0, 0, 0, 0)):  # only new lines are parsed (#1002)
+        if what == "state":
+            states[me] = r[0]
+        elif what == "limit":
+            limits.append(r[0])
+        elif usage:
+            events.append(Event(r[0], list(r[1]), top or "codex:" + me, top is not None and me != top))
+
+
+def _rollout_rows(ln, prev):
+    """One rollout line as rows for _rollout, and the running totals the next line is counted from."""
+    if not any(b in ln for b in (b'"token_count"', b'"task_', b'"turn_')):
+        return (), prev
+    r = Claude._rec(ln)
+    p = r.get("payload")
+    if not isinstance(p, dict):
+        return (), prev
+    ts, t, got = to_epoch(r.get("timestamp")), p.get("type"), []
+    if t in ("task_started", "turn_started"):
+        got.append(("state", "working"))
+    elif t in ("task_complete", "turn_complete", "turn_aborted"):
+        got.append(("state", "idle"))
+    if t != "token_count":
+        return got, prev
+    lim = p.get("rate_limits")
+    for w in (lim.get("primary"), lim.get("secondary")) if isinstance(lim, dict) else ():
+        if isinstance(w, dict) and w.get("window_minutes") == WEEK // 60:
+            sample = limit_sample(ts, w.get("used_percent"), w.get("resets_at"))
+            if sample:
+                got.append(("limit", sample))
+    info = p.get("info")
+    tot = info.get("total_token_usage") if isinstance(info, dict) else None
+    if not isinstance(tot, dict) or not ts:
+        return got, prev
+    cw, cr = _num(tot.get("cache_write_input_tokens")), _num(tot.get("cached_input_tokens"))
+    cur = (max(0, _num(tot.get("input_tokens")) - cr - cw), cw, cr, _num(tot.get("output_tokens")))
+    if cur[3] < prev[3] or cur[2] < prev[2]:
+        prev = (0, 0, 0, 0)  # the running total started over
+    d = tuple(max(0, a - b) for a, b in zip(cur, prev))
+    if any(d):
+        got.append(("use", ts, d))
+    return got, cur
 
 
 # ---------------------------------------------------------------- OpenCode and Kiro stores (issue #658)
