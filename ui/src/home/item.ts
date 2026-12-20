@@ -2,7 +2,7 @@
 // Also the short summaries of the lists, which use only fields the call or the draft already has. Nothing here asks a
 // model anything.
 import type { Call, DecisionRow, DraftRow } from "../api/types";
-import { oneLine } from "./right/format";
+import { oneLine, recWord, sendText } from "./right/format";
 
 export const callKey = (id: string): string => "call:" + id;
 export const draftKey = (id: string): string => "draft:" + id;
@@ -66,4 +66,19 @@ export function draftSummary(d: DraftRow): string {
 /** The number at the front of "901: my words" or "901a": the call such a message answers. */
 export function addressed(text: string): string | null {
   return /^\s*Q?(\d+)(?:\s*[a-z])?\s*(?::|$)/i.exec(text)?.[1] ?? null;
+}
+
+const PLACE: Record<string, string> = {
+  teams: "a Teams chat", messages: "a text message", slack: "a Slack message", jira: "a comment on the ticket",
+  outlook: "an email", email: "an email", gmail: "an email",
+};
+
+/** A "copy" draft goes out by hand: DECIDE refuses send N for it, and sent N says it went out. */
+export const byHand = (d: DraftRow): boolean => recWord(d.rec) === "copy";
+
+/** What to do with a copy draft now. No app can send it, so it never says that it waits for something. */
+export function copyWords(d: DraftRow, number: string | null | undefined): string {
+  const paste = `into ${PLACE[oneLine(d.app).toLowerCase()] ?? "a message"} to send it.`;
+  const then = sendText(number) ? ` Then type "sent ${number}" in DECIDE.` : "";
+  return (d.flags?.includes("copied") ? `Copied. Paste it ${paste}` : `Copy it, then paste it ${paste}`) + then;
 }

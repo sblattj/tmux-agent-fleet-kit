@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Changed
+
+- Fleet UI: the approved look of the main screen (refs #1005).
+  - Open calls are filled cards with the recommended answer in colour, answered ones fold into one line with their count, and desks have one row each in a fixed order. The three columns stay down to a window 1000 px wide; before, they stacked under 1180.
+  - Each draft shows the number `send N` takes, in front of its title. One without a number can't be sent yet, and says why on hover. A `copy` draft goes out by hand, so it says where to paste it (`Copied. Paste it into an email to send it.`) and, when it has a number, to type `sent N` after. When a draft is too long for its two lines, its words go first and the recipient's name last.
+  - Less noise: a word that several messages from other fleets start with is left out of the rows, `refused` is grey, a long lane name is cut in the middle so its end stays, the command of an answer card shows on hover, and the chat's top line fades.
+
+### Fixed
+
+- Fleet UI, a lane's tab (refs #1005): a long name stays inside its tab, cut in the middle, with the whole name on hover. Tabs no longer shrink until they can't be read; the row scrolls, and the open tab is brought into view.
+- Fleet UI, a lane's chat (refs #1005): text Claude Code adds by itself (a slash command and its output, hook and system text, the summary after a compaction) is one folded line that opens on click, with no raw tag, and no longer stands in your bubble. Another lane's message shows whole under that lane's name. What you typed always shows, also when it contains or starts with such a tag; before, a message that started with one was taken for machine text.
+- Fleet UI, the main screen (refs #1005).
+  - A `copy` draft no longer says it can't be sent or waits for a card; it needs neither.
+  - An open draft's short part no longer repeats the start of the message shown in full above it.
+  - A refused message from another fleet reads in plain words (`9 calendar events`), or `no details recorded` when nothing in it can be read. The full line and the reason show on hover; `fleet relay messages --json` carries the reason as `detail`.
+  - With no open calls the desks and lanes move up, with no empty box over them. A call that comes in takes its place on top, and a mouse click on a lane in the first moment after that opens nothing, since the row under the mouse just moved.
+
 ## v1.0.39 (2026-12-19)
 
 ### Added
@@ -13,14 +30,9 @@
 - `fleet desk-view [--full|--json] [--width N]` shows every standing desk the box has set up, healthy or not: live, parked, stopped, stuck, off or unknown (fixes #995). A desk that should be up and is not comes first, with the reason. It uses the rules of `fleet desks status`, so the two agree.
 - A desk that is down now shows where a person looks (refs #995): one red `DESK DOWN` line in the info pane, in both modes (piece `deskdown`), and a DESKS block over the lanes in `fleet ui tmux`. Before this, the info pane showed nothing when ROUTE's pane was gone.
 - `fleet outbox text ID [--json]` gives the person at the screen one draft in full, so the Fleet UI can open a draft on a click (fixes #997). Before, `ll --json` had only its first line, and every way to the whole text needed a card first. It also gives the number and version of the live card, only when a typed send would mean exactly that text, and a reason when there is none. Read only: no lock, no new number, nothing marked as shown, approved or sent. Every lane and desk is refused, and what a lane sees in `ll` (#777) stays as it was.
-- Fleet UI: the main screen is three columns (refs #989), and the app's version is 0.3.0. Left: **Decisions**, open calls first and answered ones below with what was picked; **Desks**, every desk from `fleet desk-view`, one with a problem with its reason; **Lanes**, lanes only. Centre: the chat with DECIDE, with tables, bar charts and answer cards, and one box to type in. Right: tokens, unsent drafts and messages with other fleets. Every panel shows its CLI command.
+- Fleet UI: the main screen is three columns (refs #989), and the app's version is 0.3.0. Left: **Decisions**, open calls first and answered ones below with what was picked; **Desks**, every desk from `fleet desk-view`, the ones with a problem first; **Lanes**, lanes only. Centre: the chat with DECIDE, with tables, bar charts and answer cards, and one box to type in. Right: tokens, unsent drafts and messages with other fleets. Every panel shows its CLI command.
   - A call or a draft is at most two lines in its list: the asker's own summary, else the sentence that asks something. Hovering one shows all of it in the middle column, with a short version and the options above the box. A click or Enter keeps it open, and then an option answers with one click. The box is never covered and keeps what you typed.
   - An answer to a call that changed since you saw it is refused and the new call is shown. A click on a draft opens its whole text. Nothing on the screen sends one: a button writes `send N` in the box, and you press Enter.
-  - The look (refs #1005): open calls are filled cards with the recommended answer in colour, answered ones fold into one line with their count, and desks have one row each in a fixed order. The three columns stay down to a window 1000 px wide; before, they stacked under 1180.
-  - Each draft shows the number `send N` takes, in front of its title. One without a number can't be sent yet, and says why on hover. A `copy` draft goes out by hand, so its hover says `sent N`. When a draft is too long for its two lines, its words go first and the recipient's name last.
-  - Less noise: a word that several messages from other fleets start with is left out of the rows, `refused` is grey, a long lane name is cut in the middle so its end stays, the command of an answer card shows on hover, and the chat's top line fades.
-  - A lane's tab (refs #1005): a long name stays inside its tab, cut in the middle, with the whole name on hover. Tabs no longer shrink until they can't be read; the row scrolls, and the open tab is brought into view.
-  - A lane's chat (refs #1005): text Claude Code adds by itself (a slash command and its output, hook and system text, the summary after a compaction) is one folded line that opens on click, with no raw tag, and no longer stands in your bubble. Another lane's message shows whole under that lane's name. What you typed always shows, also when it contains or starts with such a tag; before, a message that started with one was taken for machine text.
   - AUTH, ROUTE and the terminals are on the CMD tab, Cmd/Ctrl+2, so lane tabs moved up by one.
   - New read-only routes under `/api/v1`: `burn`, `outbox`, `outbox/<id>/text`, `decisions/recent`, `relay/messages`, `desks`, `decide/chat`. A call's options carry `impact`.
 - `fleet ui serve --url-file PATH` runs a second hub beside the running one, such as a build under test: its URL goes to PATH, and `fleet ui url` and the installed app keep finding the first (refs #989). On macOS `FLEET_UI_BACKGROUND=1` with `open -g` opens the Fleet UI app without taking the focus.

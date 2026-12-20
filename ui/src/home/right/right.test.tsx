@@ -169,13 +169,28 @@ describe("Drafts", () => {
     for (const rec of [null, "ready: the human's send N"])
       expect(why({ number: null, rec })).toBe('No number to type after "send" yet: DECIDE has not shown a card for this text');
   });
-  test("a copy draft goes out by hand: its hover says sent N, and the list does not ask for send N", () => {
+  test("a copy draft goes out by hand: its hover says what to do, and the list does not ask for send N", () => {
     const copy = draft(1, { number: "5c", rec: "copy: the human pastes it, then sent 5 in DECIDE" });
     const r = render(<Drafts {...ok(outbox([copy]))} onOpen={noOpen} />);
-    expect(screen.getByRole("button").getAttribute("title")).toBe('You send this one by hand, then type "sent 5c"');
+    expect(screen.getByRole("button").getAttribute("title")).toBe('Copy it, then paste it into a message to send it. Then type "sent 5c" in DECIDE.');
+    expect(screen.getByText("copy").textContent).toBe("copy"); // and nothing about a card, not even for a screen reader
     expect(document.querySelector(".right-hint")).toBeNull();
     r.rerender(<Drafts {...ok(outbox([copy, draft(2, { number: "6", rec: "ready: the human's send N" })]))} onOpen={noOpen} />);
     expect(document.querySelector(".right-hint")?.textContent).toBe("type send N to send");
+  });
+  test("a copy draft without a number says where to paste it, never that it waits for a card", () => {
+    const words = (o: Partial<DraftRow>) => {
+      const { container } = render(<Drafts {...ok(outbox([draft(1, { number: null, rec: "copy: waits on DECIDE's card", ...o })]))} onOpen={noOpen} />);
+      const said = container.querySelector("button")!.getAttribute("title");
+      expect(container.innerHTML).not.toContain("waits on");
+      cleanup();
+      return said;
+    };
+    expect(words({ app: "email", flags: ["copied"] })).toBe("Copied. Paste it into an email to send it.");
+    expect(words({ app: "outlook", flags: [] })).toBe("Copy it, then paste it into an email to send it.");
+    expect(words({ app: "teams", flags: ["copied"] })).toBe("Copied. Paste it into a Teams chat to send it.");
+    expect(words({ app: "messages" })).toBe("Copy it, then paste it into a text message to send it.");
+    expect(words({ app: null })).toBe("Copy it, then paste it into a message to send it.");
   });
   test("a click opens the draft, with or without a live card", () => {
     const got: string[] = [];
@@ -229,6 +244,27 @@ describe("Wire", () => {
     expect(rows[0]!.textContent).toContain("seeds are in");
     expect(rows[2]!.textContent).toContain("POND-PLAN: a first try");
     expect(rows[0]!.querySelector('[title*="PEER-NOTE: seeds are in"]') ?? rows[0]!.closest('[title*="PEER-NOTE: seeds are in"]')).toBeTruthy();
+  });
+  test("a refused row says what was refused in plain words; the code and the reason are on hover", () => {
+    const id = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    const why = "INBOX is not on fleet demo-home's allowlist for fleet demo-box";
+    const of = (line: string, o: Partial<RelayRow> = {}) => {
+      render(<Wire {...ok(relay([msg(1, { status: "refused", detail: why, line, ...o })]))} />);
+      const li = screen.getByRole("listitem");
+      const got = [li.querySelector(".grow")!.textContent, li.querySelector(".grow")!.getAttribute("title")!];
+      expect(li.textContent).not.toContain(id);
+      cleanup();
+      return got as [string, string];
+    };
+    const line = `CAL-EVENT ${id} cal-events.jsonl from demo-box: 9 records (8 upsert, 1 cancel)`;
+    const [words, hover] = of(line);
+    expect(words).toBe("9 calendar events");
+    expect(hover).toContain(line);
+    expect(hover).toContain(`refused: ${why}`);
+    expect(of(`CAL-EVENT ${id} cal-events.jsonl from demo-box: 1 records (1 upsert, 0 cancel)`)[0]).toBe("1 calendar event");
+    for (const bare of [id, `SEED-FILE ${id}`, ""]) expect(of(bare)[0]).toBe("no details recorded");
+    expect(of(`the seed list ${id} is too long`)[0]).toBe("the seed list is too long");
+    expect(of(why)).toEqual([why, expect.not.stringContaining("refused:") as never]); // an old record has only the reason
   });
   test("refused is grey, like the other states that need nothing from you", () => {
     render(<Wire {...ok(relay([msg(1, { status: "refused" })]))} />);

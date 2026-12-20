@@ -1169,7 +1169,8 @@ def _iso_ok(value):
 def messages(since=None):
     """`fleet relay messages` on the current relay (#954): the messages this fleet sent (relay/outbox.jsonl, status from
     relay/acked.jsonl, `pending` until an ack) and received (relay/seen/<fleet>.jsonl), newest first. Each row:
-    {at, dir: in|out, peer, relay, from_lane, to_lane, status, line, id}. since: an epoch; older rows are left out.
+    {at, dir: in|out, peer, relay, from_lane, to_lane, status, line, detail, id}. detail: what the delivery said, such as why
+    a message was refused; null on a sent one. since: an epoch; older rows are left out.
     Read-only: no lock, and a damaged row is skipped, never preserved or rewritten."""
     status = {}
     for row in _plain_rows(relay_dir("acked.jsonl")):
@@ -1186,7 +1187,7 @@ def messages(since=None):
             time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(item["ts"])) if type(item.get("ts")) is int else None)
         rows.append({"at": at, "dir": "out", "peer": item.get("to"), "relay": label, "from_lane": item.get("from_lane"),
                      "to_lane": item.get("to_lane"), "status": status.get(item["id"], "pending"),
-                     "line": one_line(item.get("text")), "id": item["id"], "_n": n})
+                     "line": one_line(item.get("text")), "detail": None, "id": item["id"], "_n": n})
     try:
         names = sorted(os.listdir(relay_dir("seen")))
     except OSError:
@@ -1203,7 +1204,9 @@ def messages(since=None):
                          "from_lane": row.get("from_lane") if isinstance(row.get("from_lane"), str) else None,
                          "to_lane": row.get("to_lane") if isinstance(row.get("to_lane"), str) else None,
                          "status": row.get("status") if row.get("status") in STATUSES else "unknown",
-                         "line": one_line(line), "id": row["id"], "_n": n})
+                         "line": one_line(line),
+                         "detail": one_line(row["detail"]) if isinstance(row.get("detail"), str) else None,
+                         "id": row["id"], "_n": n})
     if since is not None:
         rows = [r for r in rows if r["at"] and mesh._parse_ts(r["at"]) >= since]
     rows.sort(key=lambda r: (r["at"] or "", r["_n"]), reverse=True)

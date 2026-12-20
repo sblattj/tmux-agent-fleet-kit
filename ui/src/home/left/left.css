@@ -6,11 +6,15 @@
    desks never do. The lanes give up all they can before the open calls lose a row. The padding keeps a row's hover fill and focus ring from being cut. */
 .home-left > * { flex: 0 0 auto; }
 .home-left > .left-decisions { flex: 0 1 auto; min-height: 160px; }
+/* The 160 px are for the open calls. Without one the panel is as tall as what is in it, so the desks stand right under it. */
+.home-left > .left-decisions.left-no-calls { flex-shrink: 0; min-height: 0; }
+.home-left > .left-decisions.left-no-calls:has(.done-row) { flex-shrink: 1; min-height: 96px; }
 .home-left > .left-lanes { flex: 0 1000 auto; min-height: 120px; }
 .left-scroll { display: flex; flex-direction: column; gap: 6px; flex: 0 1 auto; min-height: 0; margin: 0 -8px; padding: 0 8px; overflow: hidden auto; }
-/* A line at an edge that hides more rows: the covers move with the rows, the lines stay, so it goes away at the end. */
-.left-scroll { background: linear-gradient(var(--bg), var(--bg)) top / 100% 2px local, linear-gradient(var(--bg), var(--bg)) bottom / 100% 2px local,
-                           linear-gradient(var(--idle), var(--idle)) top / 100% 1px scroll, linear-gradient(var(--idle), var(--idle)) bottom / 100% 1px scroll;
+/* A line at an edge that hides more rows: the covers move with the rows, the lines stay, so it goes away at the end. The
+   lines stand 1px inside the edge: on it, a box of a fractional height let one show from under its cover. */
+.left-scroll { background: linear-gradient(var(--bg), var(--bg)) top / 100% 3px local, linear-gradient(var(--bg), var(--bg)) bottom / 100% 3px local,
+                           linear-gradient(var(--idle), var(--idle)) 0 1px / 100% 1px scroll, linear-gradient(var(--idle), var(--idle)) 0 calc(100% - 1px) / 100% 1px scroll;
                background-repeat: no-repeat; }
 .left-scroll > * { flex: 0 0 auto; }
 .left-decisions > .panel-head, .left-lanes > .panel-head { flex: 0 0 auto; }

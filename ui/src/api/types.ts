@@ -360,6 +360,8 @@ export interface DraftRow {
   rec: string | null;
   state: string;
   chat?: string | null;
+  /** "teams", "messages", "email"...; null when the draft does not name one */
+  app?: string | null;
   age?: string | null;
   flags?: string[];
 }
@@ -413,6 +415,8 @@ export interface RelayRow {
   to_lane?: string | null;
   status?: string | null;
   line: string;
+  /** what the delivery said, such as why it was refused; an older hub does not say */
+  detail?: string | null;
 }
 
 export interface DeskViewRow {

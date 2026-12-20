@@ -184,6 +184,7 @@ class TestSameAsTheCli(PanelCase):
         self.assertEqual(got["drafts"], [{k: r[k] for k in panels.DRAFT_FIELDS} for r in want])
         assert_shape(self, got, example("outbox"), NULLABLE["outbox"])
         rows = {r["id"]: r for r in got["drafts"]}
+        self.assertEqual({r["app"] for r in got["drafts"]}, {"teams"})  # so the page can say where to paste a copy draft
         self.assertEqual(rows["draft-live"]["number"], "7b")
         self.assertIsNone(rows["draft-old-card"]["number"], "a card that shows older text has no live number")
         self.assertIsNone(rows["draft-no-card"]["number"])

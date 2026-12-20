@@ -9,6 +9,7 @@ import { recordingApi } from "../compose/fakeApi";
 import { resetAnswers } from "./answers";
 import { CHANGED_MS } from "./centre/ItemView";
 import { resetSends } from "./centre/sends";
+import { MOVED_MS } from "./left/Decisions";
 import { LEAVE_MS, REST_MS } from "./usePeek";
 
 beforeEach(() => {
@@ -248,11 +249,26 @@ describe("kept open", () => {
       expect([sends(), view()!.textContent!.includes("Can't be sent yet: its last card is out of date.")]).toEqual([null, true]);
       cleanup();
       await openDraft(async () => text({ way: "copy" }));
-      expect([sends(), view()!.textContent!.includes("You send this one by hand")]).toEqual([null, true]);
+      expect([sends(), view()!.textContent!.includes('paste it into a Teams chat to send it. Then type "sent 4" in DECIDE.')]).toEqual([null, true]);
+      cleanup();
+      const outbox = { ...(await createMockApi().outbox()) };
+      outbox.drafts = [{ ...outbox.drafts![0]!, number: null, app: "email", rec: "copy: waits on DECIDE's card", flags: ["copied"] }];
+      await start({ outbox: async () => outbox, draftText: async () => text({ number: null, way: null, cardWhy: "its card hasn't been shown yet" }) });
+      fireEvent.click(opener("draft:draft-demo-1"), { detail: 1 });
+      await wait(20);
+      expect(view()!.textContent).toContain("Copied. Paste it into an email to send it.");
+      expect(view()!.textContent).not.toMatch(/Can't be sent yet|waits on|card hasn't/);
       cleanup();
       const none = { state: null, text: null, maskedCount: null, number: null, way: null };
       await openDraft(async () => text({ ...none, withheld: { code: "caller", why: "only the person reads it here" } }));
       expect([sends(), view()!.textContent!.includes("The whole text can't be shown: only the person reads it here")]).toEqual([null, true]);
+    });
+    test("the part next to the box does not repeat the message shown in full above it", async () => {
+      await openDraft(async () => text({ text: "the docs page is up, can you read the setup part? It is the one with the long list." }));
+      const short = view()!.querySelector(".item-short")!;
+      expect(view()!.querySelector(".item-full")!.textContent).toContain("the docs page is up");
+      expect(short.textContent).not.toContain("the docs page is up");
+      expect(short.textContent).toMatch(/To .*Write about this draft/);
     });
     test("an older hub: the first line and the number of the list", async () => {
       await openDraft(() => Promise.reject(new ApiError(404, "not_found", "no such route")));
@@ -270,4 +286,20 @@ describe("kept open", () => {
     expect(view()!.textContent).toContain(bad);
     expect(document.querySelector("img")).toBeNull();
   });
+});
+
+test("a mouse click on a desk or a lane right after the calls changed opens nothing: the rows just moved", async () => {
+  const t = await start();
+  const lane = () => document.querySelector<HTMLElement>("[data-lane]")!;
+  const left = () => document.querySelector(".home-left") !== null && document.querySelector('[data-layout="home"]') !== null;
+  const tab = () => document.querySelector("[role=tab][aria-selected=true]")?.getAttribute("data-tab");
+  const was = tab();
+  t.setCalls({ ...t.calls(), rev: "m1", calls: t.calls().calls.slice(1) });
+  await waitFor(() => expect(row("call:Q901") === null).toBe(true), { timeout: 4000, interval: 20 });
+  fireEvent.click(document.querySelector("button[data-desk]")!, { detail: 1 });
+  fireEvent.click(lane(), { detail: 1 });
+  expect([left(), tab()]).toEqual([true, was]);
+  await wait(MOVED_MS + 50);
+  fireEvent.click(lane(), { detail: 1 });
+  await waitFor(() => expect(tab()).not.toBe(was));
 });

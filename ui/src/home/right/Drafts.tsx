@@ -3,7 +3,7 @@
 // panel cannot send: it has no client, and a click opens the draft in the middle column. The rec word is text.
 import { useLayoutEffect, useRef, useState, type JSX } from "react";
 import type { DraftRow, OutboxState, PanelProps } from "../../api/types";
-import { draftKey, draftLine, draftSummary } from "../item";
+import { byHand, copyWords, draftKey, draftLine, draftSummary } from "../item";
 import { oneLine, recWord, sendText } from "./format";
 import { RightPanel, useShort } from "./RightPanel";
 
@@ -51,9 +51,6 @@ function useMeasure() {
   return { list, at: `${width} ${fonts}` };
 }
 
-/** A "copy" draft is sent by hand: DECIDE refuses send N for it, and sent N says it went out. */
-const byHand = (d: DraftRow): boolean => recWord(d.rec) === "copy";
-
 /** Why a row has no number: the list's own reason, or that its card is not there. Without a number nothing sends it. */
 function noNumber(rec: string): string {
   const why = /^(?:hold|wait): *(.+)$/.exec(rec)?.[1];
@@ -85,7 +82,7 @@ function Draft(p: { d: DraftRow; at: string; held: boolean; onOpen: DraftsProps[
         type="button"
         data-open=""
         tabIndex={0}
-        title={!n ? noNumber(rec) : byHand(d) ? `You send this one by hand, then type "sent ${n}"` : undefined}
+        title={byHand(d) ? copyWords(d, n) : n ? undefined : noNumber(rec)}
         aria-label={`Open draft ${d.number ?? d.id}: ${draftSummary(d)}${chat && `, to ${chat}`}`}
         aria-current={p.held ? "true" : undefined}
         onClick={(e) => p.onOpen(key, e.detail === 0)}
@@ -101,9 +98,9 @@ function Draft(p: { d: DraftRow; at: string; held: boolean; onOpen: DraftsProps[
         </span>
       </button>
       {word && (
-        <span className={TONE[word] ?? "right-dim"} title={rec}>
+        <span className={TONE[word] ?? "right-dim"} title={byHand(d) ? copyWords(d, n) : rec}>
           {word}
-          {rec !== word && <span className="right-sr">{rec.slice(word.length)}</span>}
+          {rec !== word && !byHand(d) && <span className="right-sr">{rec.slice(word.length)}</span>}
         </span>
       )}
     </li>

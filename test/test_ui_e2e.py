@@ -849,6 +849,67 @@ class TestBrowser(Base):
                 self.assertTrue(m["callsScroll"], where)
             self.assertEqual(b.errors(), [])
 
+    def test_with_no_open_calls_the_desks_move_up_and_a_new_call_takes_its_place(self):
+        """#1005: no empty box over the desks when nothing waits. A call that comes in is on screen above them at once, and
+        opening the answered calls still leaves room for the desks and lanes."""
+        path = os.path.join(self.state, "decisions.jsonl")
+        with open(path, encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f if x.strip()]
+        call = next(r for r in rows if r.get("status") == "open")
+        with open(path, "w", encoding="utf-8") as f:
+            for r in rows:
+                if r.get("status") == "open":
+                    r = dict(r, status="answered", answer="a", answeredAt="2026-11-30T20:40:00Z")
+                f.write(json.dumps(r) + "\n")
+        measure = """(() => {
+            const box = (s) => document.querySelector(s).getBoundingClientRect();
+            const calls = box('.left-decisions'), last = [...document.querySelectorAll('.left-decisions .left-scroll > *')].pop();
+            const row = document.querySelector('.wait-row .wait-q'), r = row && row.getBoundingClientRect();
+            return {gap: Math.round(box('.home-left [aria-label=Desks]').top - last.getBoundingClientRect().bottom),
+                    calls: Math.round(calls.height), lanes: Math.round(box('.left-lanes').height),
+                    call: !!r && r.top >= calls.top && r.bottom <= box('.home-left [aria-label=Desks]').top &&
+                          row.contains(document.elementFromPoint(r.x + 20, r.y + 3))};
+        })()"""
+        room = """(() => {
+            const seen = (e) => { const r = e.getBoundingClientRect(), x = r.x + 10;
+                return e.contains(document.elementFromPoint(x, r.y + 3)) && e.contains(document.elementFromPoint(x, r.bottom - 3)); };
+            const first = (e) => { const r = e.getBoundingClientRect();  // the rest of it scrolls in a low window
+                return [4, 16].every((y) => e.contains(document.elementFromPoint(r.x + 20, r.y + y))); };
+            const left = document.querySelector('.home-left');
+            return {column: left.scrollHeight - left.clientHeight, done: first(document.querySelector('.done-row')),
+                    desks: [...document.querySelectorAll('.home-left [data-desk]')].map(seen),
+                    lane: seen(document.querySelector('[data-lane]'))};
+        })()"""
+        b = self.browser
+        with self.hub() as h:
+            b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+            b.cdp.wait("!!document.querySelector('[data-desk]') && !!document.querySelector('[data-lane]') && "
+                       "!!document.querySelector('.left-decisions .left-scroll') && "
+                       "!document.querySelector('.wait-row')", 30)
+            for width, height in ((1400, 900), (1176, 800), (900, 560)):
+                b.cdp.call("Emulation.setDeviceMetricsOverride",
+                           {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+                b.cdp.wait("innerWidth === %d" % width)
+                time.sleep(0.3)
+                b.shot(os.path.join(self.shots, "fleet-ui-no-open-calls-%d.png" % width))
+                m = b.cdp.eval(measure)
+                self.assertLessEqual(m["gap"], 40, "%d: %s" % (width, m))
+                self.assertGreater(m["lanes"], 40, "%d: %s" % (width, m))
+                b.click(".done-toggle")
+                b.cdp.wait("!!document.querySelector('.done-row')")
+                b.shot(os.path.join(self.shots, "fleet-ui-answered-calls-open-%d.png" % width))
+                m = b.cdp.eval(room)
+                self.assertTrue(m["column"] <= 1 and m["done"] and m["lane"] and m["desks"] and all(m["desks"]),
+                                "%d: %s" % (width, m))
+                b.click(".done-toggle")
+                b.cdp.wait("!document.querySelector('.done-row')")
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(dict(call, id="Q990", at="2026-11-30T20:41:00Z")) + "\n")
+            b.cdp.wait("!!document.querySelector('.wait-row')", 30)
+            m = b.cdp.eval(measure)
+            self.assertTrue(m["call"], m)
+            self.assertEqual(b.errors(), [])
+
     def test_a_failed_send_keeps_the_text_and_says_so(self):
         """Issue #998. demo-docs' own input box already holds a person's text, so the hub refuses."""
         b, text = self.browser, "a longer note for the docs lane"

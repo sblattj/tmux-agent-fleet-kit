@@ -344,7 +344,7 @@ its total is not known, which is not the same as 0. Feature: `burn`.
 
 ### `GET /api/v1/outbox`
 
-`{"drafts": [{"id", "number", "topic", "line", "rec", "state", "chat", "age", "flags"}]}`, the open drafts.
+`{"drafts": [{"id", "number", "topic", "line", "rec", "state", "chat", "app", "age", "flags"}]}`, the open drafts.
 
 - `number` is what the human types in DECIDE after `send` or `sent`, as a string (`"3"`, `"3b"`), or `null` when the
   draft has no live card. It is text to show or to put in an input box. There is no route that sends a draft.
@@ -374,8 +374,8 @@ Feature: `decisions-recent`.
 
 ### `GET /api/v1/relay/messages?limit=<n>`
 
-`{"messages": [{"id", "at", "dir", "peer", "relay", "from_lane", "to_lane", "status", "line"}]}`, in and out over every
-relay, newest first, 50 by default. `from_lane` and `to_lane` are `null` when the relay did not record them. Feature: `relay-messages`.
+`{"messages": [{"id", "at", "dir", "peer", "relay", "from_lane", "to_lane", "status", "line", "detail"}]}`, in and out over
+every relay, newest first, 50 by default. `detail` is what the delivery said, such as why a message was refused, or `null`. `from_lane` and `to_lane` are `null` when the relay did not record them. Feature: `relay-messages`.
 
 ### `GET /api/v1/desks`
 

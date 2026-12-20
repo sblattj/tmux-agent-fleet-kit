@@ -206,7 +206,7 @@ def _burn_shape(d):
     return {k: _total(d["totals"].get(k)) for k in ("h1", "h24", "d3", "d7")}
 
 
-DRAFT_FIELDS = ("id", "number", "topic", "line", "rec", "state", "chat", "age", "flags")
+DRAFT_FIELDS = ("id", "number", "topic", "line", "rec", "state", "chat", "app", "age", "flags")
 
 
 def _outbox_shape(rows):

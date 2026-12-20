@@ -63,6 +63,14 @@ class TestMessages(MessagesBase):
         self.assertEqual((rows_b["in"]["from_lane"], rows_b["in"]["line"]), ("alice", "hello from alpha second line"))
         self.assertEqual((rows_b["out"]["to_lane"], rows_b["out"]["peer"]), ("cx", "alpha"))
 
+    def test_a_refused_message_lists_with_the_reason(self):
+        self.send(self.a, "alice", "bob@bravo", "seeds for the shed")  # bob is not on bravo's list
+        self.round_trip()
+        [row] = self.listed(self.b)
+        self.assertEqual((row["dir"], row["status"], row["line"]), ("in", "refused", "seeds for the shed"))
+        self.assertIn("allowlist", row["detail"])
+        self.assertIsNone(self.listed(self.a)[0]["detail"], "a sent one has none")
+
     def test_text_output_has_one_row_per_message(self):
         self.exchange()
         p = self.run_fleet(self.a)

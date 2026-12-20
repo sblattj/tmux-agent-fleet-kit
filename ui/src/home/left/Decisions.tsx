@@ -106,7 +106,7 @@ export function Decisions(p: DecisionsProps): JSX.Element {
       label="Decisions"
       count={p.calls ? `${calls.length} open` : null}
       cmd="fleet decisions lr"
-      className="left-decisions"
+      className={calls.length ? "left-decisions" : "left-decisions left-no-calls"}
     >
       {!p.calls && <p className="panel-note">Loading calls...</p>}
       {p.calls && calls.length === 0 && <p className="panel-note">Nothing is waiting on you.</p>}

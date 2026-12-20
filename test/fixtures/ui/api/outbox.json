@@ -14,6 +14,7 @@
    "rec": "ready: checked against the page",
    "state": "staged",
    "chat": "Demo Docs",
+   "app": "teams",
    "age": "12m",
    "flags": []
   },
@@ -25,6 +26,7 @@
    "rec": "hold: wait for the new theme",
    "state": "staged",
    "chat": "Demo Docs",
+   "app": "teams",
    "age": "9m",
    "flags": []
   },
@@ -36,6 +38,7 @@
    "rec": null,
    "state": "draft",
    "chat": "Demo API",
+   "app": "teams",
    "age": "2m",
    "flags": []
   }
