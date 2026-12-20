@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# test_mcp_env_argv.sh: issue #1024. A direct MCP server's env values from mcp.json never go on a command line.
+# A made-up canary goes in a server's "env" in mcp.json. Claude and codex lanes start on a private tmux server with a
+# stub CLI that starts the servers it was given the way the real CLI does (claude: --mcp-config, inline JSON or a file;
+# codex: -c mcp_servers.<name>.* overrides, env and env_vars). The stub server records whether it got the canary.
+# Then no process's `ps -ww` args may hold the canary, as it is or in base64 at any offset, no file under the lane's
+# launch dir that holds it may be readable by others, a stop removes it, and a resume start gets the value again.
+# Nothing here prints the canary or a ps row: matches are counted and named by pid only. Exit 1 on any FAIL.
+set -u
+for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+. "$(dirname "$0")/no_host_roles.sh"
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+SRC=$(cd "$HERE/.." && pwd -P)
+F=$SRC/bin/fleet
+T=$(mktemp -d "${TMPDIR:-/tmp}/fleetmcpenv.XXXXXX"); T=$(cd "$T" && pwd -P)
+export HOME=$T/home XDG_CONFIG_HOME=$T/home/.config CODEX_HOME=$T/codex
+export FLEET_STATE=$T/state FLEET_DIR=$T FLEET_NO_DESKS=1 FLEET_STOP_WAIT=1
+export FLEET_TMUX_SOCKET=fleetmcpenv-$$ FLEET_TMUX_SESSION=mcpenvsess
+export FLEET_CLAUDE_HOME=$T/claude-home FLEET_CODEX_SYSTEM_CONFIG=$T/etc-codex-config.toml
+mkdir -p "$HOME/bin" "$FLEET_STATE" "$XDG_CONFIG_HOME/fleet" "$CODEX_HOME" "$T/work" "$T/out"
+. "$HERE/reap_run_procs.sh"
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
+  reap_run_procs "$T"; rm -rf "${T:?}"
+  exit "$rc"
+}
+trap cleanup EXIT
+fails=0
+pass() { printf 'PASS %s\n' "$1"; }
+fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
+t() { local d=$1; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
+command -v jq >/dev/null 2>&1 || { echo "FAIL jq is required"; exit 1; }
+python3 -c 'import tomllib' 2>/dev/null || { echo "FAIL python3 with tomllib (3.11+) is required"; exit 1; }
+printf 'Do the thing.\n' > "$T/prompt.txt"
+
+# The canary: made up per run, kept in a 600 file and in mcp.json only; never echoed.
+( umask 077; python3 -c 'import secrets; print("cnry" + secrets.token_hex(16))' > "$T/canary" )
+CANARY_SHA=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1]).read().strip().encode()).hexdigest())' "$T/canary")
+
+# The fake MCP server: writes whether its CNRY_KEY env matches the canary (by sha256), then idles like a stdio server.
+cat > "$HOME/bin/fake-srv" <<'PY'
+#!/usr/bin/env python3
+import hashlib, json, os, sys, time
+out, want = sys.argv[1], sys.argv[2]
+got = hashlib.sha256(os.environ.get("CNRY_KEY", "").encode()).hexdigest()
+with open(out + ".tmp", "w") as f:
+    json.dump({"pid": os.getpid(), "ok": got == want}, f)
+os.replace(out + ".tmp", out)
+end = time.time() + 120
+while time.time() < end:
+    time.sleep(0.2)
+PY
+chmod +x "$HOME/bin/fake-srv"
+
+# The stub CLI (claude and codex): records nothing secret; starts each server it was handed, as the real CLI would.
+cat > "$HOME/bin/stub-cli" <<'PY'
+#!/usr/bin/env python3
+import json, os, subprocess, sys, time, tomllib
+argv = sys.argv[1:]
+if argv[:1] and argv[0] in ("sandbox", "features", "mcp"):
+    sys.exit(64)
+if argv[:1] and argv[0] in ("--version", "debug"):
+    sys.exit(0)
+servers = {}
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a == "--mcp-config" and i + 1 < len(argv):
+        v = argv[i + 1]
+        doc = json.loads(v) if v.lstrip().startswith("{") else json.load(open(v))
+        for n, s in (doc.get("mcpServers") or {}).items():
+            servers[n] = {"command": s["command"], "args": s.get("args", []), "env": s.get("env", {})}
+        i += 2
+        continue
+    if a == "-c" and i + 1 < len(argv) and argv[i + 1].startswith("mcp_servers."):
+        key, _, val = argv[i + 1].partition("=")
+        _, n, field = key.split(".", 2)
+        servers.setdefault(n, {"command": None, "args": [], "env": {}})[field] = tomllib.loads("v = " + val)["v"]
+        i += 2
+        continue
+    i += 1
+kids = []
+for n, s in servers.items():
+    if n == "fleet" or not s.get("command"):
+        continue
+    env = dict(os.environ)
+    env.update(s.get("env") or {})
+    for e in s.get("env_vars") or []:  # codex: pass these names through from the CLI's own environment
+        name = e if isinstance(e, str) else e.get("name")
+        if name in os.environ:
+            env[name] = os.environ[name]
+    kids.append(subprocess.Popen([s["command"]] + list(s.get("args") or []), env=env,
+                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+end = time.time() + 120
+while time.time() < end:
+    time.sleep(0.2)
+PY
+chmod +x "$HOME/bin/stub-cli"
+export FLEET_CLAUDE_BIN=$HOME/bin/stub-cli FLEET_CODEX_BIN=$HOME/bin/stub-cli
+
+# mcp.json: one server with the canary in env, one without env (the CLI still starts it)
+python3 - "$XDG_CONFIG_HOME/fleet/mcp.json" "$T/canary" "$HOME/bin/fake-srv" "$T/out" "$CANARY_SHA" <<'PY'
+import json, os, sys
+path, canary, srv, out, sha = sys.argv[1:]
+c = open(canary).read().strip()
+cfg = {"servers": {"cnry": {"command": srv, "args": [out + "/srv.json", sha], "env": {"CNRY_KEY": c}},
+                   "plain": {"command": srv, "args": [out + "/plain.json", "x"]}},
+       "roles": {"worker": ["cnry", "plain"]}}
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(cfg, f)
+PY
+
+# scan: counts processes whose args hold the canary (plain or base64 at any offset), and launch-dir files holding it
+# that others can read. Prints "args=<n> pids=<list> files=<n> names=<basenames>", never a value or a ps row.
+scan() {
+  python3 - "$T/canary" "$FLEET_STATE" <<'PY'
+import base64, os, stat, subprocess, sys
+c = open(sys.argv[1]).read().strip()
+raw = c.encode()
+forms = [c] + [base64.b64encode(b" " * n + raw).decode()[4 if n else 0:-4] for n in range(3)]
+p = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,args="], capture_output=True, text=True, timeout=30)
+me = os.getpid()
+pids = []
+for line in p.stdout.splitlines():
+    pid, _, args = line.strip().partition(" ")
+    if pid.isdigit() and int(pid) != me and any(f in args for f in forms):
+        pids.append(pid)
+files = []
+for root, _, names in os.walk(sys.argv[2]):
+    for n in names:
+        fp = os.path.join(root, n)
+        try:
+            with open(fp, "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        if any(f.encode() in data for f in forms) and stat.S_IMODE(os.stat(fp).st_mode) & 0o077:
+            files.append(n)
+print("args=%d pids=%s files=%d names=%s" % (len(pids), ",".join(pids) or "-", len(files), ",".join(sorted(files)) or "-"))
+PY
+}
+srv_ok() { [ -s "$T/out/srv.json" ] && [ "$(jq -r .ok "$T/out/srv.json")" = true ]; }
+wait_srv() { # bounded poll for both servers' result files
+  local i=0
+  while [ $i -lt 200 ]; do
+    [ -s "$T/out/srv.json" ] && [ -s "$T/out/plain.json" ] && return 0
+    sleep 0.1; i=$((i + 1))
+  done
+  return 1
+}
+
+lane() { # cli name: launch, check the server got the value and nothing shows it, stop, check the file is gone, resume
+  local cli=$1 n=$2 out sid s
+  rm -f "$T/out/srv.json" "$T/out/plain.json"
+  out=$("$F" launch --no-proof --cli "$cli" --dir "$T/work" "$n" prompt "$T/prompt.txt" 2>&1) || { fail "$cli: launch exits 0"; printf '%s\n' "$out" | grep -v -F -f "$T/canary" | tail -5; return; }
+  pass "$cli: launch exits 0"
+  t "$cli: both stub servers started" wait_srv
+  t "$cli: the server got the env value" srv_ok
+  s=$(scan)
+  case $s in "args=0 "*) pass "$cli: no process's args show the value ($s)" ;; *) fail "$cli: a process's args show the value ($s)" ;; esac
+  case $s in *" files=0 "*) pass "$cli: no launch file others can read holds the value" ;; *) fail "$cli: a launch file others can read holds the value ($s)" ;; esac
+  sid=$(jq -r --arg n "$n" '.[$n].session_id // empty' "$FLEET_STATE/roster.json" 2>/dev/null)
+  "$F" stop "$n" >/dev/null 2>&1 || true
+  t "$cli: stop leaves no launch file holding the value" sh -c "! grep -rlF -f '$T/canary' '$FLEET_STATE/launch' >/dev/null 2>&1"
+  [ "$cli" = claude ] || return 0  # a codex resume needs a rollout; the claude resume runs the same render
+  rm -f "$T/out/srv.json" "$T/out/plain.json"
+  out=$("$F" launch --no-proof --cli "$cli" --dir "$T/work" "$n" resume "$sid" 2>&1) || { fail "$cli: resume exits 0"; return; }
+  pass "$cli: resume exits 0"
+  wait_srv; t "$cli resume: the server got the env value" srv_ok
+  s=$(scan)
+  case $s in "args=0 "*) pass "$cli resume: no process's args show the value ($s)" ;; *) fail "$cli resume: a process's args show the value ($s)" ;; esac
+  "$F" stop "$n" >/dev/null 2>&1 || true
+}
+
+# Dry runs print the launch; they must not print the value either. ACP: the claude SDK gets the servers through its
+# initialize request (stdin), not --mcp-config JSON on the claude child's argv; the host config is written 0600.
+for c in claude codex; do
+  for tr in tmux acp; do
+    out=$("$F" launch --dry-run --cli "$c" --transport "$tr" --dir "$T/work" DryM prompt "$T/prompt.txt" 2>&1)
+    if printf '%s' "$out" | grep -qF -f "$T/canary"; then fail "$c $tr dry run: the value is not printed"; else pass "$c $tr dry run: the value is not printed"; fi
+  done
+done
+out=$("$F" launch --dry-run --cli claude --transport acp --dir "$T/work" DryM prompt "$T/prompt.txt" 2>/dev/null)
+cfg=$(printf '%s\n' "$out" | awk '/^## acp config /{f=1; next} f && /^## /{exit} f')
+t "claude acp: the SDK delivers the servers in initialize, not on argv" \
+  test "$(printf '%s' "$cfg" | jq -r '.meta.claudeCode.options.mcpServersDelivery')" = initialize
+grep -q 'private_write "$adir/$name.config.json"' "$SRC/bin/fleet" && pass "acp: the host config is written 0600" || fail "acp: the host config is written 0600"
+
+lane claude EnvC1
+lane codex EnvX1
+
+printf '%s\n' "---"
+if [ "$fails" = 0 ]; then echo "ALL PASS test_mcp_env_argv"; else echo "$fails FAIL test_mcp_env_argv"; exit 1; fi

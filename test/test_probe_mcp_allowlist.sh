@@ -161,13 +161,17 @@ for line in text.splitlines():
     except ValueError: continue
     if flag in w: print(w[w.index(flag) + 1]); break' "$1" "$2"
 }
+mcpcfg() { # dry-output -> the claude MCP config: inline after --mcp-config, or the "## mcp config <file>" section (#1024)
+  local a; a=$(argafter --mcp-config "$1")
+  case $a in '') ;; '{'*) printf '%s' "$a" ;; *) printf '%s\n' "$1" | awk -v p="## mcp config $a " 'f {print; exit} index($0, p) == 1 {f = 1}' ;; esac
+}
 PROBE_ID=$(FLEET_ROLE=decide "$SRC/bin/fleet-probe" start acme/widget --what "allowlist test" 2>/dev/null | awk '/^PROBE-REQUEST/{print $2}')
 [ -n "$PROBE_ID" ] && pass "registered a probe ($PROBE_ID)" || fail "fleet probe start registered nothing"
 printf 'Look.\n' > "$T/prompt.txt"
 out=$(dry --cli claude --role probe "$PROBE_ID" prompt "$T/prompt.txt")
 has "claude probe keeps --strict-mcp-config" "$out" "--strict-mcp-config"
 has "claude probe keeps read-only built-ins" "$out" "--tools Read,Grep,Glob,WebFetch"
-mj=$(argafter --mcp-config "$out")
+mj=$(mcpcfg "$out")
 eq "claude probe --mcp-config: fleet, fleet-probe, ws" "$(printf '%s' "$mj" | jq -c '.mcpServers|keys')" '["fleet","fleet-probe","ws"]'
 eq "claude probe ws goes through the proxy" "$(printf '%s' "$mj" | jq -r '.mcpServers.ws.args[0]')" "$SRC/lib/fleet_mcp_filter.py"
 hasnt "claude probe never gets the * server" "$(printf '%s' "$mj" | jq -c '.mcpServers|keys')" "open"
@@ -177,7 +181,7 @@ eq "claude probe with an unfiltered server fails the launch" "$r" 1
 has "and says why" "$out" "no tools allowlist"
 cp "$T/good.json" "$CFG"
 out=$(dry --cli claude --role probe --no-mcp "$PROBE_ID" prompt "$T/prompt.txt")
-eq "--no-mcp: probe back to fleet and fleet-probe" "$(argafter --mcp-config "$out" | jq -c '.mcpServers|keys')" '["fleet","fleet-probe"]'
+eq "--no-mcp: probe back to fleet and fleet-probe" "$(mcpcfg "$out" | jq -c '.mcpServers|keys')" '["fleet","fleet-probe"]'
 
 mkdir -p "$XDG_CONFIG_HOME/opencode" "$HOME/.kiro/agents"
 printf '{"agent": {"fleet-probe": {}}}\n' > "$XDG_CONFIG_HOME/opencode/opencode.json"

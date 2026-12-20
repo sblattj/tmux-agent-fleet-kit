@@ -287,6 +287,12 @@ def has_mesh(name, entry):
                 return True
         except OSError:
             pass
+        try:  # issue #1024: with direct servers the --mcp-config is this 0600 file, not inline JSON
+            with open(os.path.join(state_dir(), "launch", "%s.mcp.json" % name)) as f:
+                if "fleet_mesh.py" in f.read():
+                    return True
+        except OSError:
+            pass
         doc = _read_json(os.environ.get("FLEET_CLAUDE_JSON") or os.path.join(home, ".claude.json"))
         d = entry.get("dir") or ""
         proj = (doc.get("projects") or {}).get(d) if isinstance(doc.get("projects"), dict) else None

@@ -42,8 +42,12 @@ for line in text.splitlines():
     except ValueError: continue
     if flag in w: print(w[w.index(flag) + 1]); break' "$1" "$2"
 }
+mcpcfg() { # dry-output -> the claude MCP config: inline after --mcp-config, or the "## mcp config <file>" section (#1024)
+  local a; a=$(argafter --mcp-config "$1")
+  case $a in '') ;; '{'*) printf '%s' "$a" ;; *) printf '%s\n' "$1" | awk -v p="## mcp config $a " 'f {print; exit} index($0, p) == 1 {f = 1}' ;; esac
+}
 dry() { "$F" launch --dry-run --dir "$T/lane" "$@" 2>&1; }
-servers() { local j; j=$(argafter --mcp-config "$1"); [ -n "$j" ] && printf '%s' "$j" | jq -c '.mcpServers|keys_unsorted' || printf 'none'; }
+servers() { local j; j=$(mcpcfg "$1"); [ -n "$j" ] && printf '%s' "$j" | jq -c '.mcpServers|keys_unsorted' || printf 'none'; }
 US=$HOME/.claude/settings.json
 entry() { python3 "$M" launcher-entry --dir "$T/lane" "$@"; }
 
@@ -120,17 +124,19 @@ printf 'exec claude --settings s.json --mcp-config %s --plugin-dir %s\n' "$(prin
 printf 'exec claude --settings s.json --plugin-dir %s\n' "$SRC" > "$FLEET_STATE/launch/new.sh"
 printf 'exec claude --tools Read --strict-mcp-config --mcp-config %s\n' "$(printf '%q' "$mj")" > "$FLEET_STATE/launch/prb.sh"
 jq -n --arg m "$SRC/lib/fleet_mesh.py" --arg d "$SRC" '{cli:"claude", mcpServers:[{name:"fleet",command:"python3",args:[$m,"serve"]}], meta:{claudeCode:{options:{extraArgs:{"plugin-dir":$d}}}}}' > "$FLEET_STATE/acp/oldacp.config.json"
+printf '%s\n' "$mj" > "$FLEET_STATE/launch/filed.mcp.json"  # #1024: the --mcp-config is a file path
+printf 'exec claude --settings s.json --mcp-config %s --plugin-dir %s\n' "$(printf '%q' "$FLEET_STATE/launch/filed.mcp.json")" "$SRC" > "$FLEET_STATE/launch/filed.sh"
 cp "$FLEET_STATE/launch/old.sh" "$FLEET_STATE/launch/nap.sh"   # a parked lane: its reopen rewrites the record
 cp "$FLEET_STATE/launch/old.sh" "$FLEET_STATE/launch/gone.sh"  # no roster row (a forgotten lane): nothing to fix
 rost=$FLEET_STATE/roster.json; [ -s "$rost" ] || echo '{}' > "$rost"
 jq '. + {old:{cli:"claude",status:"live",role:"worker"}, oldacp:{cli:"claude",status:"live",role:"decide"},
          nap:{cli:"claude",status:"parked",role:"worker"}}' "$rost" > "$rost.tmp" && mv "$rost.tmp" "$rost"
-eq "twice: the old tmux and ACP records, not the new or the probe" "$(python3 "$M" twice --state "$FLEET_STATE" | awk '{print $1}' | tr '\n' ' ')" "gone nap old oldacp "
+eq "twice: the old tmux and ACP records, not the new or the probe" "$(python3 "$M" twice --state "$FLEET_STATE" | awk '{print $1}' | tr '\n' ' ')" "filed gone nap old oldacp "
 dj=$(FLEET_CLIS=claude "$F" doctor install --json 2>/dev/null)
 eq "doctor: one mesh-twice finding per live lane, none for the parked or forgotten record" "$(jq -c '[.items[] | select(.kind == "mesh" and .finding) | .name] | sort' <<< "$dj")" '["lane old","lane oldacp"]'
 eq "doctor: a worker lane's fix parks and reopens it" "$(jq -r '.items[] | select(.kind == "mesh" and .name == "lane old") | .fix' <<< "$dj")" "fleet park old && fleet reopen old"
 eq "doctor: a standing desk's fix is a desks restart" "$(jq -r '.items[] | select(.kind == "mesh" and .name == "lane oldacp") | .fix' <<< "$dj")" "fleet desks restart oldacp"
-rm -f "$FLEET_STATE/launch/old.sh" "$FLEET_STATE/launch/nap.sh" "$FLEET_STATE/launch/gone.sh" "$FLEET_STATE/acp/oldacp.config.json"
+rm -f "$FLEET_STATE/launch/filed.sh" "$FLEET_STATE/launch/filed.mcp.json" "$FLEET_STATE/launch/old.sh" "$FLEET_STATE/launch/nap.sh" "$FLEET_STATE/launch/gone.sh" "$FLEET_STATE/acp/oldacp.config.json"
 jq -n --arg m "$SRC/lib/fleet_mesh.py" '{mcpServers:{fleet:{command:"python3",args:[$m,"serve"]}}}' > "$HOME/.claude.json"
 printf '{"enabledPlugins":{"fleet@fleet-kit":true}}\n' > "$US"
 dj=$(FLEET_CLIS=claude "$F" doctor install --json 2>/dev/null)
