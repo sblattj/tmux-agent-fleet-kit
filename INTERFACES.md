@@ -1898,6 +1898,17 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
   latest version of each event (UID before the last `@`, a `#RECURRENCE-ID` kept), not cancelled, not free. Stdout:
   `calendar busy: N source(s), M busy block(s), F failed`. Exit 1 when every source failed. No source: an existing
   file is rewritten empty, `calendar busy: no calendar source is on`, exit 0. `fleet schedule` job `calendar`, 300 s.
+- Last failure (#1036): busy.json and `calendar/forward-state.json` may hold `"lastErrors": {NAME: {"error", "at"}}`,
+  written when a source's run fails and kept until a newer failure of that source (a clean run, a source that is off,
+  missing or not accepted leave it). `error` is the kind of fault (`cannot run` carries no path). `ok` and `error` under
+  `sources` stay about the latest run. `fleet schedule status` prints `calendar source NAME: last failed AGE ago (AT):
+  ERROR` under the `calendar` and `calendar-forward` jobs (`--json`: `jobs.JOB.lastErrors`); `calendar forward status`
+  prints the forward's. The relay refuses such a line or map as text.
+- forward-state.json may also hold `"lastRunError": {"error", "at"}`, the forward's own last failure: `inbox config
+  unreadable`, `no such relay`, `relay config unreadable`, `primary is not a relay peer`, `sources unreadable`, `send
+  failed`, `notice not sent`, `transfer failed` or `crashed (TYPE)`. A dry run records nothing, and an unreadable state
+  file is left as it is. `schedule/calendar.json` and `calendar-forward.json` may hold `"lastStop"` of the same shape,
+  `stopped at the time limit of N s`. Both show as `calendar forward: last failed ...` / `calendar read job: ...`.
 - `fleet inbox calendar now [--json]`: `{"at", "busy", "until", "next", "covered"}`; covered is true when now is in a
   source's window (to + 86400 s) that is not changes-only. Text: `calendar busy until T`, `calendar free now`, `calendar
   unknown at T: no source covers now`.

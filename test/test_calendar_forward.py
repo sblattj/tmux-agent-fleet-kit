@@ -407,7 +407,154 @@ class ResendTest(Base):
         self.now += 60
         r = self.forward()
         self.assertIn("6 record(s) (5 upsert, 1 cancel)", r.stdout)  # all of it, the cancel too
+        self.assertEqual(self.state().get("lastRunError", {}).get("error"), "transfer failed")
         self.assertNotIn(xfer, self.state()["pending"])
+
+
+class KeptErrorTest(Base):
+    """#1036: the forward keeps a source's last failure, with its time, after later clean runs."""
+
+    def fail(self, on=True):
+        p = os.path.join(self.src, "whosaid.fail")
+        if on:
+            open(p, "w").close()
+        else:
+            os.unlink(p)
+
+    def test_kept_after_a_clean_run_shown_with_its_age_and_replaced_by_a_newer_one(self):
+        self.fail()
+        self.forward(code=1)
+        self.fail(False)
+        self.now += 300
+        self.forward()
+        first = {"error": "exit 1", "at": "2030-01-10T12:00:00Z"}
+        self.assertEqual(self.state().get("lastErrors"), {"teams-calendar": first})
+        self.assertEqual(self.state()["last"]["failed"], 0)
+        self.now = NOW + 7200
+        before = self.state()
+        out = self.forward("status").stdout
+        line = "calendar source teams-calendar: last failed 2h ago (2030-01-10T12:00:00Z): exit 1"
+        self.assertIn(line, out)
+        r = subprocess.run([FLEET, "schedule", "status"], env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertIn(line, r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.state(), before)
+        self.fail()
+        self.forward("--dry-run")
+        self.assertEqual(self.state(), before)
+        self.forward(code=1)
+        self.assertEqual(self.state()["lastErrors"]["teams-calendar"]["at"], "2030-01-10T14:00:00Z")
+
+    def test_kept_when_the_send_fails_and_while_the_source_is_off(self):
+        self.toml('[sources.broken]\ncmd = ["false"]\nkind = "calendar"\n'
+                  '[calendar_forward]\nenabled = true\nprimary = "bravo"\n')
+        r = self.forward(code=1, FLEET_RELAY_FILE_MAX="10")  # the good source's file is too big to send
+        self.assertIn("not sent", r.stderr)
+        self.assertEqual(sorted(self.state().get("lastErrors", {})), ["broken"])
+        self.toml('[calendar_forward]\nenabled = true\nprimary = "bravo"\n')
+        self.now += 300
+        self.forward()
+        self.assertEqual(sorted(self.state().get("lastErrors", {})), ["broken"])
+
+
+class KeptRunErrorTest(Base):
+    """#1036: the forward's own failure, and a job stopped at the schedule's time limit, stay after clean runs."""
+
+    def kept(self):
+        return self.state().get("lastRunError", {}).get("error")
+
+    def cli(self, *args, **kw):
+        r = subprocess.run([FLEET] + list(args), env=self.env(**kw), capture_output=True, text=True, timeout=90)
+        return r.stdout
+
+    def test_a_failed_send_stays_is_shown_and_no_peer_gets_it(self):
+        self.forward(code=1, FLEET_RELAY_FILE_MAX="10")
+        self.now += 300
+        self.forward()
+        self.assertEqual(self.state().get("lastRunError"), {"error": "send failed", "at": "2030-01-10T12:00:00Z"})
+        self.now = NOW + 7200
+        line = "calendar forward: last failed 2h ago (2030-01-10T12:00:00Z): send failed"
+        self.assertIn(line, self.forward("status").stdout)
+        self.assertIn(line, self.cli("schedule", "status"))
+        got = json.loads(self.cli("schedule", "status", "--json"))["jobs"]["calendar-forward"]
+        self.assertEqual(got["lastRunError"]["error"], "send failed")
+        out = self.py("import fleet_calendar as C\nprint(bool(C.refuses_text(%r)), bool(C.refuses_text(%r)))"
+                      % (line, json.dumps({"lastRunError": got["lastRunError"]})))
+        self.assertEqual(out.split(), ["True", "True"])
+
+    def test_failures_before_the_sources_keep_what_was_there(self):
+        fail = os.path.join(self.src, "whosaid.fail")
+        open(fail, "w").close()
+        self.forward(code=1)
+        os.unlink(fail)
+        sources = self.state()["lastErrors"]
+        good = '[calendar_forward]\nenabled = true\nprimary = "bravo"\n'
+        relay_json = os.path.join(self.a.state, "relay.json")
+        with open(relay_json) as f:
+            relay_text = f.read()
+
+        def check(what, code=1):
+            before = self.state().get("lastRunError")
+            self.now += 60
+            self.forward("--dry-run", code=code)
+            self.assertEqual(self.state().get("lastRunError"), before, what)
+            self.forward(code=code)
+            self.assertEqual((self.kept(), self.state()["lastErrors"]), (what, sources))
+
+        self.toml(good.replace('"bravo"', '"zulu"'))
+        check("primary is not a relay peer")
+        self.toml(good.replace('"bravo"', '"bravo:nowhere"'))
+        check("no such relay")
+        self.toml("[calendar_forward\n")
+        check("inbox config unreadable", code=2)
+        self.toml(good)
+        with open(relay_json, "w") as f:
+            f.write("{bad")
+        check("relay config unreadable")
+        with open(relay_json, "w") as f:
+            f.write(relay_text)
+        self.py("import fleet_calendar_forward as F\n"
+                "def boom(*a): raise OSError('SENTINEL-PATH')\n"
+                "F.read_sources = boom\nassert F.run() == 1")
+        self.assertEqual(self.kept(), "sources unreadable")
+        self.py("import fleet_calendar_forward as F\n"
+                "def boom(*a, **k): raise KeyError('SENTINEL-KEY')\n"
+                "F.plan = boom\n"
+                "try: F.run()\nexcept KeyError: pass\nelse: raise SystemExit('swallowed')")
+        self.assertEqual(self.kept(), "crashed (KeyError)")
+        self.assertNotIn("SENTINEL", json.dumps(self.state()))
+
+    def test_a_broken_config_on_a_fleet_that_never_forwarded_writes_nothing(self):
+        self.toml("[calendar_forward\n")
+        self.forward(code=2)
+        self.assertFalse(os.path.exists(os.path.join(self.a.state, "calendar", "forward-state.json")))
+
+    def test_an_unreadable_state_file_is_left_alone(self):
+        self.forward()
+        path = os.path.join(self.a.state, "calendar", "forward-state.json")
+        with open(path, "w") as f:
+            f.write("{bad")
+        self.toml('[calendar_forward]\nenabled = true\nprimary = "zulu"\n')
+        self.forward(code=1)
+        with open(path) as f:
+            self.assertEqual(f.read(), "{bad")
+
+    def test_a_job_stopped_at_the_time_limit_stays_after_a_clean_one(self):
+        stub = os.path.join(self.src, "stub-fleet")
+        for body in ("exec sleep 30", "exit 0"):
+            with open(stub, "w") as f:
+                f.write("#!/bin/sh\n%s\n" % body)
+            os.chmod(stub, 0o755)
+            for job in ("calendar", "calendar-forward"):
+                self.cli("schedule", "job", job, FLEET_BIN=stub, FLEET_SCHEDULE_SCALE="0.002")
+        out = self.cli("schedule", "status")
+        tail = r": last failed \d+[smhd] ago \(\S+\): stopped at the time limit of 1 s"
+        self.assertRegex(out, "calendar read job" + tail)
+        self.assertRegex(out, "calendar forward" + tail)
+        self.assertRegex(self.forward("status").stdout, "calendar forward" + tail)
+        jobs = json.loads(self.cli("schedule", "status", "--json"))["jobs"]
+        self.assertEqual([jobs[j]["result"] for j in ("calendar", "calendar-forward")], ["ok", "ok"])
+        line = [x.strip() for x in out.splitlines() if "calendar read job" in x][0]
+        self.assertEqual(self.py("import fleet_calendar as C\nprint(bool(C.refuses_text(%r)))" % line).strip(), "True")
 
 
 class HoldTest(Base):

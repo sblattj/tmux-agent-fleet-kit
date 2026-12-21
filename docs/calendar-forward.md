@@ -31,7 +31,7 @@ blocklist = ["Project Falcon"]  # optional: words cut out of every title (client
 ```
 
 5. Check what would go, with nothing sent: `fleet inbox calendar forward --dry-run`. It prints the records. Read the titles; add blocklist words until nothing private is left.
-6. The `calendar-forward` timer job (`fleet schedule`, every 300 s) sends from then on. `fleet inbox calendar forward status` shows on or off, how many events it knows and the last run's counts. When the primary fleet refuses, it says `REFUSED by primary PRIMARY:` with that fleet's own reason and the command that changes it, until a transfer is delivered. Or run `fleet inbox calendar forward` once by hand.
+6. The `calendar-forward` timer job (`fleet schedule`, every 300 s) sends from then on. `fleet inbox calendar forward status` shows on or off, how many events it knows and the last run's counts. When the primary fleet refuses, it says `REFUSED by primary PRIMARY:` with that fleet's own reason and the command that changes it, until a transfer is delivered. It also shows each source's last failure, the forward's own (a send, the relay config) and its last stop at the schedule's time limit, each with its age, kept after later clean runs. Or run `fleet inbox calendar forward` once by hand.
 
 To turn it off, set `enabled = false` or remove the table. Nothing is sent after that. The primary fleet keeps what it already has until its own ingest drops it.
 

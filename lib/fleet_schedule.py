@@ -77,6 +77,9 @@ JOBS = {
     "tick-hooks": ("tick", "--hooks-only"),
 }
 TICK_HOOKS_EVERY = 120  # #787: a cron:15m wake lands at most 2 minutes late with nobody ticking
+# calendar job -> (its state file under calendar/, what a status line calls its runs). #1036
+CALENDAR_JOBS = {"calendar": ("busy.json", "calendar read job"),
+                 "calendar-forward": ("forward-state.json", "calendar forward")}
 PR_JOBS = ("pr-lanes", "pr-poll", "pr-new")
 PASS_ENV = ("HOME", "PATH", "FLEET_TMUX_SOCKET", "FLEET_TMUX_SESSION", "FLEET_ROLES_FILE", "FLEET_CONFIG_DIR",
             "XDG_CONFIG_HOME", "XDG_STATE_HOME", "CLAUDE_CONFIG_DIR", "FLEET_CLAUDE_HOME", "FLEET_CLAUDE_JSON",
@@ -370,6 +373,8 @@ def run_job(job):
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 end_group(p.pid, scaled(GRACE))
                 why = "no end after %d s, so it was stopped" % most
+                if job in CALENDAR_JOBS:  # kept after a later clean run, unlike `result` (#1036)
+                    rec["lastStop"] = {"error": "stopped at the time limit of %d s" % most, "at": stamp(time.time())}
             except Stopped:
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 if p:
@@ -587,6 +592,14 @@ def status():
         jobs[job] = {"running": holder(job + ".lock") is not None, "startedAt": rec.get("startedAt"),
                      "endedAt": rec.get("endedAt"), "okAt": rec.get("okAt"), "result": rec.get("result"),
                      "fails": int(rec.get("fails") or 0), "everySec": interval(job), "limitSec": limit(job)}
+    import fleet_calendar  # kept failures (#1036), history that `ok` does not read
+    for job, (filename, _) in CALENDAR_JOBS.items():
+        doc = fleet_calendar.read_state(filename)
+        for key, got in (("lastErrors", fleet_calendar.kept_errors(doc)),
+                         ("lastRunError", fleet_calendar.kept_entry(doc.get("lastRunError"))),
+                         ("lastStop", fleet_calendar.kept_entry(read(job + ".json").get("lastStop")))):
+            if got:
+                jobs[job][key] = got
     ok = up and not any(j["fails"] for j in jobs.values())
     return {"ok": ok, "running": up, "why": why, "at": stamp(now), "jobs": jobs}
 
@@ -631,6 +644,13 @@ def main(argv):
                 "off: no watch.json" if n == "pr-poll" and not poll_is_set_up() else
                 "idle, LEARN %s" % learn["text"] if n == "learn" and not learn["on"] else "idle",
                 stamp(j["okAt"]), j["result"] or "none", ", %d failed in a row" % j["fails"] if j["fails"] else ""))
+            if n in CALENDAR_JOBS:
+                import fleet_calendar
+                lines = fleet_calendar.failure_lines(j.get("lastErrors") or {})
+                lines += [fleet_calendar.failure_line(CALENDAR_JOBS[n][1], j[k])
+                          for k in ("lastRunError", "lastStop") if k in j]
+                for line in lines:
+                    print("          " + line)
         return 0 if st["ok"] else 1
     ap.print_help()
     return 2

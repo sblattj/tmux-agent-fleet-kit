@@ -317,6 +317,51 @@ def short_error(e):
     return str(e).split(":", 1)[0][:60]  # an exporter's own stderr line may hold a title: keep the kind of fault only
 
 
+# A source's last failure (#1036): the `lastErrors` map {source: {"error", "at"}} of busy.json and forward-state.json.
+# It is history only: whether a source works now is its latest run's `ok`.
+
+def kept_error(err, at):
+    what = short_error(err)
+    if what.startswith("cannot run "):  # short_error leaves the command's path in that one
+        what = "cannot run"
+    return {"error": what, "at": iso(at)}
+
+
+def kept_entry(e):
+    """A well-formed {"error", "at"} of a kept failure, or None."""
+    if isinstance(e, dict) and isinstance(e.get("error"), str) and parse_time(e.get("at")) is not None:
+        return {"error": e["error"], "at": e["at"]}
+    return None
+
+
+def kept_errors(doc):
+    """The well-formed lastErrors of a busy.json or forward-state.json document; {} for an older file."""
+    got = doc.get("lastErrors") if isinstance(doc, dict) else None
+    return {n: kept_entry(e) for n, e in (got.items() if isinstance(got, dict) else ()) if kept_entry(e)}
+
+
+def read_state(filename):
+    """calendar/FILENAME as a dict; {} when it is missing or unreadable."""
+    try:
+        with open(os.path.join(busy_dir(), filename), encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def failure_line(label, e, at=None):
+    """`LABEL: last failed AGE ago (AT): ERROR` for a kept_entry."""
+    s = max(0, int((now() if at is None else at) - parse_time(e["at"])))
+    age = "%ds" % s if s < 60 else "%dm" % (s // 60) if s < 3600 else \
+        "%dh" % (s // 3600) if s < 86400 else "%dd" % (s // 86400)
+    return "%s: last failed %s ago (%s): %s" % (label, age, e["at"], e["error"])
+
+
+def failure_lines(errors):
+    return [failure_line("calendar source %s" % n, e) for n, e in sorted(errors.items())]
+
+
 def event_key(item_id):
     """The event an item id is a version of: UID@VERSION gives UID, and UID@VERSION#RECURRENCE-ID keeps the
     occurrence (one changed occurrence of a series is its own event)."""
@@ -350,10 +395,12 @@ def cmd_busy(argv):
     cfg, switches = I.load_config(I.config_path())
     names = calendar_sources(cfg, switches)
     path = busy_path()
+    last = kept_errors(read_state("busy.json"))
     if not names:
         if os.path.exists(path):  # a source went away: say unknown, never leave an old answer standing
             os.makedirs(busy_dir(), mode=0o700, exist_ok=True)
-            _write_private(path, {"version": BUSY_VERSION, "generatedAt": iso(now()), "sources": {}, "busy": []})
+            _write_private(path, dict({"version": BUSY_VERSION, "generatedAt": iso(now()), "sources": {}, "busy": []},
+                                      **({"lastErrors": last} if last else {})))
         print("calendar busy: no calendar source is on")
         return 0
     try:
@@ -371,6 +418,7 @@ def cmd_busy(argv):
             text, err = I.run_source(src["cmd"], src["timeout"], env)
         if err:
             failed += 1
+            last[n] = kept_error(err, now())
             sources[n] = {"ok": False, "error": short_error(err), "covers": None}
             continue
         items, _ = I.parse_items(text)
@@ -385,6 +433,8 @@ def cmd_busy(argv):
                       "changesOnly": (cov or {}).get("changesOnly") is True, "events": len(kept)}
     os.makedirs(busy_dir(), mode=0o700, exist_ok=True)
     out = {"version": BUSY_VERSION, "generatedAt": iso(now()), "sources": sources, "busy": blocks(every)}
+    if last:
+        out["lastErrors"] = last
     _write_private(path, out)
     print("calendar busy: %d source(s), %d busy block(s), %d failed" % (len(names), len(out["busy"]), failed))
     return 1 if failed and failed == len(names) else 0
@@ -474,6 +524,8 @@ def refuses_file(path):
 _TEXT_MARKS = (re.compile(r'"kind"\s*:\s*"calendar"'),
                re.compile(r"\bcalendar (?:\d{4}-\d{2}-\d{2} |busy until |free now|unknown at )"),
                re.compile(r'"busy"\s*:\s*\[.*"generatedAt"|"generatedAt".*"busy"\s*:\s*\[', re.S),
+               re.compile(r"\bcalendar (?:source \S+|forward|read job): last failed "),
+               re.compile(r'"(?:lastErrors|lastRunError|lastStop)"\s*:\s*\{\s*"'),
                re.compile(r"\bCAL-CONFLICT(?:-CLEAR)? cc-[0-9a-f]{12}\b"))
 
 
