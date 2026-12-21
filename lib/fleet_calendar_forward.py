@@ -551,7 +551,8 @@ def _start(dry_run, failed):
         cfg = I.forward_config(I.config_path())
     except I.ConfigError as e:
         print("calendar forward: inbox config unreadable: %s" % e, file=sys.stderr)
-        failed("inbox config unreadable")
+        if os.path.exists(os.path.join(C.busy_dir(), "forward-state.json")):  # the forward has run here before
+            failed("inbox config unreadable")
         return 2
     if not cfg["enabled"]:
         return skipped("off ([calendar_forward] enabled = true in inbox.toml turns it on)")

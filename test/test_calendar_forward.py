@@ -523,6 +523,11 @@ class KeptRunErrorTest(Base):
         self.assertEqual(self.kept(), "crashed (KeyError)")
         self.assertNotIn("SENTINEL", json.dumps(self.state()))
 
+    def test_a_broken_config_on_a_fleet_that_never_forwarded_writes_nothing(self):
+        self.toml("[calendar_forward\n")
+        self.forward(code=2)
+        self.assertFalse(os.path.exists(os.path.join(self.a.state, "calendar", "forward-state.json")))
+
     def test_an_unreadable_state_file_is_left_alone(self):
         self.forward()
         path = os.path.join(self.a.state, "calendar", "forward-state.json")
@@ -540,9 +545,9 @@ class KeptRunErrorTest(Base):
                 f.write("#!/bin/sh\n%s\n" % body)
             os.chmod(stub, 0o755)
             for job in ("calendar", "calendar-forward"):
-                self.cli("schedule", "job", job, FLEET_BIN=stub, FLEET_SCHEDULE_SCALE="0.005")
+                self.cli("schedule", "job", job, FLEET_BIN=stub, FLEET_SCHEDULE_SCALE="0.002")
         out = self.cli("schedule", "status")
-        tail = r": last failed \d+[smhd] ago \(\S+\): stopped at the time limit of 3 s"
+        tail = r": last failed \d+[smhd] ago \(\S+\): stopped at the time limit of 1 s"
         self.assertRegex(out, "calendar read job" + tail)
         self.assertRegex(out, "calendar forward" + tail)
         self.assertRegex(self.forward("status").stdout, "calendar forward" + tail)
