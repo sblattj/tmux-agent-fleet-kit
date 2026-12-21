@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A task call answered in the old desk pane or page, before the box moved to 1.0, is now settled once instead of being reported on every `fleet decisions intake` and `forward` (fixes #1044). Nothing is sent or started for it. An answer in free words is not guessed at: its note gives a line that prints just that call, and the call is recorded as not acted on. It is marked settled only after the note has printed. That takes a log line with no sender and an answer from before the move. Anything else still shows, in plainer words that no longer say to ask again.
+
 ## v1.0.45 (2026-12-21)
 
 ### Fixed
