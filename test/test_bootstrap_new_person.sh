@@ -74,6 +74,8 @@ B() {
   ( export HOME=$H PATH=${BPATH:-$BASEPATH} SHELL=/bin/zsh FLEET_BIN=$STUBS/fleet FLEET_REMOTE_SANDBOX=$SB FLEET_REMOTE_OS=Darwin \
       FLEET_REMOTE_SSH_SHELL=/bin/zsh FLEET_REMOTE_SSH_BASEPATH=$T/sshbase FLEET_BOOTSTRAP_OS=Darwin \
       FLEET_TMUX_SOCKET=bnptest-$$ FLEET_TMUX_SESSION=bnpsess FLEET_CDP_INSTALL=0 FLEET_BOOTSTRAP_APPS=$T/apps \
+      FLEET_BOOTSTRAP_BREW_DIRS=${BREWDIRS:-$T/no-brew-here} FLEET_BOOTSTRAP_ARCH=arm64 \
+      FLEET_DARWIN_TOOLCHAIN=$T/pins.json FLEET_CLAUDE_INSTALL_URL=file://$T/claude-install.sh \
       FLEET_BOOTSTRAP_TOOLS=$STUBS/tools.sh FLEET_BOOTSTRAP_TTY=${TTYFILE:-/dev/null} LANG=en_US.UTF-8
     "$@" )
 }
@@ -213,6 +215,83 @@ out=$(B env FLEET_KIT_REPO="$REPO" /bin/bash -s -- --dry-run --yes < "$ROOT/boot
 t "curl|bash --dry-run names the newest release tag (v1.2.0, not an rc or main)" has "$out" "at v1.2.0"
 out=$(B env FLEET_KIT_REPO="$REPO" /bin/bash -s -- --no-desks --yes < "$ROOT/bootstrap.sh" 2>&1); rc=$?
 t "curl|bash clones the release tag (no later commit)" test -f "$H/.local/share/tmux-agent-fleet-kit/bootstrap.sh" -a ! -e "$H/.local/share/tmux-agent-fleet-kit/later.txt"
+
+# ============================================== (9) Homebrew that belongs to another account: used read-only
+# A real unwritable prefix (chmod 555) with its own brew, which refuses to install as the real one does.
+if [ "$(id -u)" = 0 ]; then echo "SKIP shared Homebrew: root can write anywhere"
+else
+SH=$T/shared; mkdir -p "$SH/bin" "$SH/Cellar"
+cat > "$SH/bin/brew" <<EOS
+#!/bin/sh
+echo "brew \$*" >> "\$STUBLOG"
+case \$1 in --prefix) echo "$SH" ;; install) echo "Error: The following directories are not writable by your user" >&2; exit 1 ;; esac
+EOS
+for b in tmux mosh-server gh; do printf '#!/bin/sh\necho "%s 9.9"\n' "$b" > "$SH/bin/$b"; done
+chmod +x "$SH/bin"/*; chmod 555 "$SH/bin" "$SH/Cellar"
+trap 'chmod -R u+w "$SH" 2>/dev/null; [ -n "${KEEP:-}" ] || rm -rf "${T:?}"' EXIT
+cat > "$T/claude-install.sh" <<'EOS'
+#!/bin/bash
+echo "claude-installer" >> "$STUBLOG"; mkdir -p "$HOME/.local/bin"
+printf '#!/bin/sh\necho "claude $*" >> "$STUBLOG"\nexit 0\n' > "$HOME/.local/bin/claude"; chmod +x "$HOME/.local/bin/claude"
+EOS
+AR=$T/archives; mkdir -p "$AR/node-d/bin" "$AR/bun-d" "$AR/uv-d"
+printf '#!/bin/sh\necho v24.22.3\n' > "$AR/node-d/bin/node"
+printf '#!/bin/sh\necho "npm $*" >> "$STUBLOG"\n' > "$AR/node-d/bin/npm"; cp "$AR/node-d/bin/npm" "$AR/node-d/bin/npx"
+for b in bun-d/bun uv-d/uv uv-d/uvx; do printf '#!/bin/sh\necho 1.0\n' > "$AR/$b"; done
+chmod +x "$AR"/node-d/bin/* "$AR/bun-d/bun" "$AR"/uv-d/*
+for d in node bun uv; do tar -czf "$AR/$d.tar.gz" -C "$AR" "$d-d"; done
+sum() { python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
+jq -n --arg a "file://$AR" --arg n "$(sum "$AR/node.tar.gz")" --arg b "$(sum "$AR/bun.tar.gz")" --arg u "$(sum "$AR/uv.tar.gz")" '
+  {node:{version:"24.22.3",assets:{arm64:{url:($a+"/node.tar.gz"),sha256:$n,dir:"node-d"}}},
+   bun:{version:"1.4.5",assets:{arm64:{url:($a+"/bun.tar.gz"),sha256:$b,dir:"bun-d"}}},
+   uv:{version:"0.13.14",assets:{arm64:{url:($a+"/uv.tar.gz"),sha256:$u,dir:"uv-d"}}}}' > "$T/pins.json"
+NOBREW=$T/nobrewstubs; mkdir -p "$NOBREW"; for f in sudo ssh; do cp "$STUBS/$f" "$NOBREW/$f"; done
+SHPATH=$NOBREW:$TOOLS:$SYS
+SHB() { BPATH=$SHPATH BREWDIRS=$SH/bin BS "$@"; }
+
+newhome shdry; : > "$LOG"
+out=$(SHB --dry-run --yes --codex); rc=$?
+t "shared Homebrew, dry run: exit 0" test "$rc" = 0
+t "shared Homebrew, dry run: nothing written" test -z "$(ls -A "$H")"
+t "shared Homebrew, dry run: plans the pinned node, not brew" bash -c 'printf "%s" "$1" | grep -q "would install node 24.22.3" && ! printf "%s" "$1" | grep -q "would run: brew install"' _ "$out"
+
+newhome shared; : > "$LOG"
+out=$(SHB --yes --human "Alex Example" --codex); rc=$?
+[ -z "${DEBUG:-}" ] || printf '%s\n' "$out" > "$T/shared.out"
+t "shared Homebrew off PATH: found, exit 0" test "$rc" = 0
+t "shared Homebrew: the run says it is another account's" has "$out" "belongs to another account"
+t "shared Homebrew: brew install is never run" bash -c '! grep -q "^brew install" "$1"' _ "$LOG"
+for b in node npm bun bunx uv claude; do t "shared Homebrew: $b is in ~/.local/bin" test -x "$H/.local/bin/$b"; done
+t "shared Homebrew: Codex goes to ~/.local with npm" grep -qx "npm install -g @openai/codex --prefix $H/.local" "$LOG"
+t "shared Homebrew: tmux is the shared one" has "$out" "tmux: $SH/bin/tmux"
+t "shared Homebrew: its bin goes last on PATH in ~/.zshenv" grep -qxF "export PATH=\"\$PATH:$SH/bin\"" "$H/.zshenv"
+: > "$LOG"; z1=$(cksum < "$H/.zshenv"); c1=$(tree_sum "$H/.local/lib")
+out=$(SHB --yes); rc=$?
+t "shared Homebrew rerun: exit 0" test "$rc" = 0
+t "shared Homebrew rerun: ~/.zshenv and the toolchain unchanged" test "$z1$c1" = "$(cksum < "$H/.zshenv")$(tree_sum "$H/.local/lib")"
+t "shared Homebrew rerun: no installer runs again" bash -c '! grep -Eq "^(brew install|claude-installer)" "$1"' _ "$LOG"
+
+newhome shold; chmod 755 "$SH/bin"; printf '#!/bin/sh\necho v20.1.0\n' > "$SH/bin/node"; chmod +x "$SH/bin/node"; chmod 555 "$SH/bin"
+out=$(SHB --yes); rc=$?
+t "shared Homebrew with node 20: the pinned node is used instead" test "$rc" = 0 -a -x "$H/.local/bin/node"
+
+newhome shmiss; : > "$LOG"; chmod 755 "$SH/bin"; rm -f "$SH/bin/tmux" "$SH/bin/mosh-server"; chmod 555 "$SH/bin"
+out=$(SHB --yes); rc=$?
+t "shared Homebrew without tmux and mosh: exit 3" test "$rc" = 3
+t "...with the one line for its owner" has "$out" "brew install tmux mosh"
+t "...before anything is written" test -z "$(ls -A "$H")"
+
+newhome ownoff; clear_brew; : > "$LOG"; mkdir -p "$T/ownbrew"; cp "$STUBS/brew" "$BREW/bin/brew"
+out=$(BPATH=$SHPATH BREWDIRS=$BREW/bin BS --yes); rc=$?
+t "own Homebrew off PATH: used, exit 0" test "$rc" = 0
+t "own Homebrew off PATH: brew installs as before" grep -qx 'brew install tmux mosh uv bun node gh' "$LOG"
+fi
+P=$ROOT/deps/darwin/toolchain.json
+for tool in node bun uv; do for a in x64 arm64; do
+  t "darwin pins: $tool $a has an https URL and a sha256" jq -e --arg t "$tool" --arg a "$a" \
+    '.[$t].assets[$a] | (.url|startswith("https://")) and (.sha256|test("^[0-9a-f]{64}$")) and (.dir|length>0)' "$P"
+  t "darwin pins: $tool is the Linux pin's version" test "$(jq -r ".$tool.version" "$P" 2>/dev/null)" = "$(jq -r ".$tool.version" "$ROOT/deps/linux/toolchain.json")"
+done; done
 
 t "tripwire: sudo never called" test ! -s "$TRIP"
 echo

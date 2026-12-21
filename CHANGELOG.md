@@ -31,6 +31,12 @@
 - The calendar jobs keep why a source failed (fixes #1036). A later clean run used to erase it. Each source now keeps its last failure and its time, as do the forward's own failures (a send, the relay config) and a calendar job stopped at its time limit, and `fleet schedule status` and `fleet inbox calendar forward status` show it with its age. The source's current state is still its latest run's.
 - `fleet inbox poll` keeps why a source failed (fixes #1039). Each mail, chat or other source keeps the kind of its last failure and the time, never the exporter's own words, and `fleet inbox sources accepted` shows it with its age. The relay refuses these lines and the file.
 - A read of `$FLEET_STATE/sides.jsonl` never finds it empty during a rewrite (fixes #1035). The new rows are renamed over the store, and writers lock `sides.jsonl.lock`. The two-relay test's leak check no longer fails by chance when random ciphertext spells `hub` (fixes #1037).
+### Fixed
+
+- `fleet bootstrap` sets up a second user on a Mac whose Homebrew belongs to another account (fixes #1038). Before, it said Homebrew was missing when it was only off PATH, or stopped at `brew install`.
+  - It uses that Homebrew's programs and never installs into it. A missing node, bun or uv comes from pinned, checksummed archives under `~/.local`, and Claude Code from its own installer.
+  - When tmux, mosh, jq, git or gh is missing, it exits 3 before it writes anything and prints the `brew install` line for the account that owns Homebrew.
+  - Your own Homebrew is now found when it is not on PATH yet.
 
 ## v1.0.43 (2026-12-20)
 

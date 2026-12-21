@@ -1969,6 +1969,12 @@ On a brand-new Mac:
    ```
 3. Sign in to Claude Code once (`claude`), then rerun the same line: a rerun changes nothing that is already set up, and finishes what a first run could not.
 
+On a Mac where Homebrew belongs to another account (#1038), such as a second, standard user, skip step 1. Bootstrap finds that Homebrew in `/opt/homebrew` or `/usr/local`, even when it is not on PATH, uses its programs, and never installs into it:
+
+- A missing node (22 or newer), bun or uv comes from the vendors' own archives pinned in `deps/darwin/toolchain.json`, each checked against its sha256, under `~/.local/lib/fleet-toolchain` with links in `~/.local/bin`. Claude Code comes from its own installer, and `--codex` from npm with `--prefix ~/.local`.
+- When `tmux`, `mosh`, `jq`, `git` or `gh` is missing, bootstrap exits 3 before it writes anything and prints the `brew install` line for the account that owns Homebrew.
+- Homebrew's bin dir goes last on PATH in `~/.zshenv`, so the person's own `~/.local/bin` wins.
+
 On Ubuntu, or Ubuntu in WSL 2 on a Windows PC (#916), the same bootstrap runs with no Homebrew:
 
 1. The root half first, once, as root. `install/linux-root.sh` installs the apt packages (`tmux mosh jq git curl unzip xz-utils python3 ca-certificates`, and `gh` from GitHub's own apt repo) and skips any that are already there:

@@ -22,6 +22,9 @@
 #   8. pubkey      --pubkey appends a phone key to ~/.ssh/authorized_keys (fleet remote add-key)
 #   9. desks       fleet desks up --cli <first CLI found>; --no-desks skips it
 #  10. doctor      fleet doctor install, read-only: exit 1 when it has findings
+# A Mac whose Homebrew belongs to another account (#1038): its programs are used, nothing is installed into it. node 22+, bun
+#   and uv come from deps/darwin/toolchain.json (sha256 checked) and Claude Code from its own installer, all under
+#   ~/.local; a missing tmux, mosh, jq, git or gh makes step 2 exit 3 and print the line for that account.
 # Sudo half (never run here): Homebrew's own installer (printed when brew is missing; it asks for your password
 #   itself), and the remote-access root steps (key-only sshd drop-in, Remote Login, mosh-server firewall allow),
 #   written to $FLEET_STATE/bootstrap-root.sh by `fleet remote root-script`. Afterwards `fleet bootstrap --verify`.
@@ -168,6 +171,7 @@ fleet_bootstrap() {
 
   if [ "$verify" = 0 ]; then
     # A fresh Mac has no Command Line Tools, so python3 and git are only stubs until Homebrew's installer adds them.
+    [ "$os" != Darwin ] || fb_find_brew
     if [ "$os" = Darwin ] && ! command -v brew >/dev/null 2>&1; then
       fb_fail "Homebrew is missing; install it first (it asks for your password itself and adds git and python3), then rerun:"
       echo '        /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
@@ -250,21 +254,34 @@ fleet_bootstrap() {
   [ -z "$tty" ] || exec 3<&-
 
   # ---- 2. packages
-  local wsl=0
+  local wsl=0 shared=   # shared: the Homebrew prefix when this user can't write to it (#1038)
   if [ "$os" = Linux ]; then
     if [ "${FLEET_BOOTSTRAP_WSL:-}" = 1 ] || grep -qi microsoft /proc/version 2>/dev/null; then wsl=1; fi
     fb_step "2/10 packages: tmux mosh jq git curl unzip xz python3 gh (root, apt), node bun uv (yours, pinned)"
     [ "$wsl" = 0 ] || fb_ok "WSL: Windows programs on PATH (under /mnt/) never count as installed"
     fb_linux_root "$kit" || return $?
-    fb_linux_toolchain "$kit" "$dry" || return 1
+    fb_toolchain "${FLEET_LINUX_TOOLCHAIN:-$kit/deps/linux/toolchain.json}" "$dry" || return 1
   else
   fb_step "2/10 packages: tmux mosh jq git uv bun node gh"
-  local missing=() t b
-  for t in tmux mosh jq git uv bun node gh; do
+  local missing=() t b pkgs="tmux mosh jq git uv bun node gh"
+  shared=$(fb_shared_brew)
+  if [ -n "$shared" ]; then
+    fb_ok "Homebrew at $shared belongs to another account: its programs are used, nothing is installed into it"
+    pkgs="tmux mosh jq git gh"
+  fi
+  for t in $pkgs; do
     b=$t; [ "$t" != mosh ] || b=mosh-server
     if fb_which "$b" >/dev/null; then fb_ok "$t: $(fb_which "$b")"; else missing+=("$t"); fi
   done
-  if [ ${#missing[@]} = 0 ]; then
+  if [ -n "$shared" ]; then
+    if [ ${#missing[@]} -gt 0 ]; then
+      fb_fail "missing ${missing[*]}, and this user can't install into the Homebrew at $shared."
+      echo "    Ask the account that owns it to run this once, then rerun this bootstrap:"
+      echo "        brew install ${missing[*]}"
+      return 3
+    fi
+    fb_toolchain "${FLEET_DARWIN_TOOLCHAIN:-$kit/deps/darwin/toolchain.json}" "$dry" || return 1
+  elif [ ${#missing[@]} = 0 ]; then
     fb_ok "nothing to install"
   elif command -v brew >/dev/null 2>&1; then
     fb_brew "${missing[@]}" || return 1
@@ -279,15 +296,17 @@ fleet_bootstrap() {
 
   # ---- 3. Claude Code (and the opt-in casks)
   fb_step "3/10 Claude Code"
-  if [ "$os" = Linux ]; then
-    fb_linux_claude "$dry" || bad=1
+  if [ "$os" = Linux ] || [ -n "$shared" ]; then
+    fb_claude_native "$dry" || bad=1
     if [ "$codex" = 1 ]; then
       if fb_which "${FLEET_CODEX_BIN:-codex}" >/dev/null; then fb_ok "codex: $(fb_which "${FLEET_CODEX_BIN:-codex}")"
       elif [ "$dry" = 1 ]; then fb_plan "would run: npm install -g @openai/codex --prefix ~/.local"
       else echo "    running: npm install -g @openai/codex --prefix ~/.local"
         npm install -g @openai/codex --prefix "$HOME/.local" || { fb_warn "npm install of codex failed"; bad=1; }; hash -r; fi
     else fb_ok "Codex: not asked for (--codex adds it)"; fi
-    [ "$orbstack" = 0 ] || fb_ok "OrbStack is macOS only; skipped (no Docker needed)"
+    if [ "$orbstack" = 1 ] && [ "$os" = Linux ]; then fb_ok "OrbStack is macOS only; skipped (no Docker needed)"
+    elif [ "$orbstack" = 1 ] && [ -d "${FLEET_BOOTSTRAP_APPS:-/Applications}/OrbStack.app" ]; then fb_ok "orbstack: ${FLEET_BOOTSTRAP_APPS:-/Applications}/OrbStack.app"
+    elif [ "$orbstack" = 1 ]; then fb_warn "OrbStack is missing; ask the account that owns Homebrew to run: brew install --cask orbstack"; bad=1; fi
   else
   fb_cask claude-code "${FLEET_CLAUDE_BIN:-claude}" "" || bad=1
   if [ "$codex" = 1 ]; then fb_cask codex "${FLEET_CODEX_BIN:-codex}" "" || bad=1; else fb_ok "Codex: not asked for (--codex adds it)"; fi
@@ -459,6 +478,20 @@ fb_brew() { # formulae...: brew install, or the plan in a dry run
   hash -r
 }
 
+fb_find_brew() { # Homebrew off PATH (a new user has no shellenv line): add its bin dir, last, for this run (#1038)
+  local d IFS=:
+  ! command -v brew >/dev/null 2>&1 || return 0
+  for d in ${FLEET_BOOTSTRAP_BREW_DIRS:-/opt/homebrew/bin:/usr/local/bin}; do
+    if [ -x "$d/brew" ]; then export PATH="$PATH:$d"; hash -r; return 0; fi
+  done
+}
+
+fb_shared_brew() { # prints the Homebrew prefix when this user can't write to it, else nothing
+  local p; command -v brew >/dev/null 2>&1 || return 0
+  p=$(brew --prefix 2>/dev/null) && [ -d "$p/bin" ] || return 0
+  if [ ! -w "$p/bin" ] || { [ -e "$p/Cellar" ] && [ ! -w "$p/Cellar" ]; }; then printf '%s' "$p"; fi
+}
+
 fb_cask() { # cask bin app: brew install --cask <cask> unless <bin> is on PATH (or <app> exists)
   local cask=$1 bin=$2 app=$3
   if command -v "$bin" >/dev/null 2>&1; then fb_ok "$cask: $(command -v "$bin")"; return 0; fi
@@ -519,6 +552,8 @@ fb_ssh_path() { # fleet dry: tmux and mosh-server on the ssh PATH, via ~/.zshenv
   bin=$("$fleet" remote ssh-path --brew-bin 2>/dev/null)
   [ -n "$bin" ] || bin=/opt/homebrew/bin
   line="export PATH=\"$bin:\$PATH\""
+  # another account's Homebrew goes last, so this user's own ~/.local/bin wins over it
+  [ -z "${shared:-}" ] || line="export PATH=\"\$PATH:$bin\""
   sh=$(basename "${FLEET_REMOTE_SSH_SHELL:-${SHELL:-/bin/zsh}}")
   if [ "$sh" != zsh ]; then
     fb_warn "login shell is $sh, not zsh: add this where $sh reads it for ssh host cmd (bootstrap only edits ~/.zshenv):"
@@ -572,14 +607,14 @@ fb_linux_root() { # kit: the apt half (install/linux-root.sh, run as root); exit
   return 3
 }
 
-fb_linux_arch() {
+fb_arch() {
   local m=${FLEET_BOOTSTRAP_ARCH:-$(uname -m)}
   case $m in x86_64|amd64|x64) echo x64 ;; aarch64|arm64) echo arm64 ;; *) echo "$m" ;; esac
 }
 
-fb_linux_toolchain() { # kit dry: node 22+, bun and uv from deps/linux/toolchain.json into ~/.local/lib/fleet-toolchain
-  local kit=$1 dry=$2 pins=${FLEET_LINUX_TOOLCHAIN:-$1/deps/linux/toolchain.json} arch tool nv have rc=0
-  arch=$(fb_linux_arch)
+fb_toolchain() { # pins dry: node 22+, bun and uv from deps/<linux|darwin>/toolchain.json into ~/.local/lib/fleet-toolchain
+  local pins=$1 dry=$2 arch tool nv have rc=0
+  arch=$(fb_arch)
   [ -f "$pins" ] || { fb_fail "no toolchain pins at $pins"; return 1; }
   for tool in node bun uv; do
     have=
@@ -590,13 +625,13 @@ fb_linux_toolchain() { # kit dry: node 22+, bun and uv from deps/linux/toolchain
     esac
     case $have in "$HOME/.local/bin/"*) have= ;; esac   # ours: re-checked against the pin below
     if [ -n "$have" ]; then fb_ok "$tool: $have"; continue; fi
-    fb_linux_tool "$pins" "$tool" "$arch" "$dry" || rc=1
+    fb_tool "$pins" "$tool" "$arch" "$dry" || rc=1
   done
   export PATH="$HOME/.local/bin:$PATH"; hash -r
   return $rc
 }
 
-fb_linux_tool() { # pins tool arch dry: one pinned archive, sha256-checked, unpacked under the toolchain dir and linked
+fb_tool() { # pins tool arch dry: one pinned archive, sha256-checked, unpacked under the toolchain dir and linked
   local pins=$1 tool=$2 arch=$3 dry=$4 ver url sum dir key=$3 tc=$HOME/.local/lib/fleet-toolchain lb=$HOME/.local/bin
   if [ "$tool" = bun ] && [ "$arch" = x64 ] && [ -r /proc/cpuinfo ] && ! grep -qw avx2 /proc/cpuinfo \
      && jq -e '.bun.assets["x64-baseline"]' "$pins" >/dev/null 2>&1; then key=x64-baseline; fi
@@ -604,7 +639,7 @@ fb_linux_tool() { # pins tool arch dry: one pinned archive, sha256-checked, unpa
   url=$(jq -r --arg t "$tool" --arg a "$key" '.[$t].assets[$a].url // empty' "$pins")
   sum=$(jq -r --arg t "$tool" --arg a "$key" '.[$t].assets[$a].sha256 // empty' "$pins")
   dir=$(jq -r --arg t "$tool" --arg a "$key" '.[$t].assets[$a].dir // empty' "$pins")
-  [ -n "$ver" ] && [ -n "$url" ] && [ -n "$sum" ] && [ -n "$dir" ] || { fb_fail "$tool: no pin for linux $arch in $pins"; return 1; }
+  [ -n "$ver" ] && [ -n "$url" ] && [ -n "$sum" ] && [ -n "$dir" ] || { fb_fail "$tool: no pin for $arch in $pins"; return 1; }
   local dest=$tc/$tool-$ver sub bins=() b
   case $tool in node) sub=bin; bins=(node npm npx) ;; bun) sub=; bins=(bun) ;; uv) sub=; bins=(uv uvx) ;; esac
   if [ ! -x "$dest/${sub:+$sub/}${bins[0]}" ]; then
@@ -676,7 +711,7 @@ fb_untar() { # archive dir url: prints the extractor that worked (tar, else pyth
   echo "python3 tarfile (tar failed: $err)"
 }
 
-fb_linux_claude() { # dry: Claude Code from its own installer (into ~/.local/bin), unless a Linux claude is on PATH
+fb_claude_native() { # dry: Claude Code from its own installer (into ~/.local/bin), unless one is on PATH (Linux, or a Mac whose Homebrew is another account's)
   local bin=${FLEET_CLAUDE_BIN:-claude} url=${FLEET_CLAUDE_INSTALL_URL:-https://claude.ai/install.sh}
   if fb_which "$bin" >/dev/null; then fb_ok "claude: $(fb_which "$bin")"; return 0; fi
   if [ "$dry" = 1 ]; then fb_plan "would run the Claude Code installer: curl -fsSL $url | bash (installs ~/.local/bin/claude)"; return 0; fi
