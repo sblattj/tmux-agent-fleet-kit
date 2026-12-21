@@ -5,6 +5,7 @@
 # codex: -c mcp_servers.<name>.* overrides, env and env_vars). The stub server records whether it got the canary.
 # Then no process's `ps -ww` args may hold the canary, as it is or in base64 at any offset, no file under the lane's
 # launch dir that holds it may be readable by others, stop and park remove it, and a resume and a reopen get the value again.
+# --env values are held to the same rule, except on the command line the caller typed.
 # Nothing here prints the canary or a ps row: matches are counted and named by pid only. Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
@@ -114,6 +115,28 @@ PY
 
 # scan: counts processes whose args hold the canary (plain or base64 at any offset), and launch-dir files holding it
 # that others can read. Prints "args=<n> pids=<list> files=<n> names=<basenames>", never a value or a ps row.
+# A short-lived helper is gone before ps looks, so shims in front of PATH check their own args (argseen) and exec the
+# real tool. They note only the tool's name in $T/argleak, never the args.
+cat > "$HOME/bin/argseen" <<'SH'
+#!/bin/bash
+c=$(< "$ARGSEEN_CANARY"); tool=${0##*/}
+case "$*" in
+  *"/bin/fleet launch "*"$c"*) printf . >> "$ARGSEEN_LOG.typed" ;;  # the lane lock re-running the caller's own command
+  *"$c"*) printf '%s\n' "$tool" >> "$ARGSEEN_LOG" ;;
+esac
+printf . >> "$ARGSEEN_LOG.calls"
+IFS=: read -r -a dirs <<< "$PATH"
+for d in "${dirs[@]}"; do [ "$d" = "$ARGSEEN_DIR" ] || [ ! -x "$d/$tool" ] || exec "$d/$tool" "$@"; done
+exit 127
+SH
+chmod +x "$HOME/bin/argseen"
+mkdir -p "$T/shims"
+for tool in jq python3 env sed grep awk cat tmux ps bash; do cp "$HOME/bin/argseen" "$T/shims/$tool"; done
+printf '#!/bin/bash\ncase "$*" in *"$(< "$ARGSEEN_CANARY")"*) echo fleet >> "$ARGSEEN_LOG" ;; esac\nexec "%s" "$@"\n' "$F" > "$T/shims/fleet-bin"
+chmod +x "$T/shims/fleet-bin"
+export ARGSEEN_CANARY=$T/canary ARGSEEN_LOG=$T/argleak ARGSEEN_DIR=$T/shims
+leaks() { [ ! -s "$T/argleak" ] || sort "$T/argleak" | uniq -c | tr -s ' \n' ' '; }
+
 scan() {
   python3 - "$T/canary" "$FLEET_STATE" <<'PY'
 import base64, os, stat, subprocess, sys
@@ -217,6 +240,48 @@ rm -f "$wf"; out=$(wrap s); refused "a missing file" "$out" $?
 
 lane claude EnvC1
 lane codex EnvX1
+
+# --env values (issue #1024): the launch hands them to its helpers on stdin and a reopen reads them from the lane's
+# launch record. The canary has to be on the first launch's own command line, so only its helpers are checked there.
+# (the lane lock runs that same command again, counted apart in argleak.typed: none may be there on a reopen).
+envlane() { # cli name key
+  local cli=$1 n=$2 key=$3 out c s; c=$(< "$T/canary")
+  local val=$c; [ "$key" != CODEX_CONFIG ] || val="{\"x\":\"$c\"}"
+  rm -f "$T/argleak" "$T/argleak.calls"
+  out=$(PATH=$T/shims:$PATH /bin/bash "$F" launch --no-proof --cli "$cli" --dir "$T/work" --env "$key=$val" "$n" prompt "$T/prompt.txt" 2>&1) \
+    && pass "$cli --env $key: launch exits 0" || { fail "$cli --env $key: launch exits 0"; printf '%s\n' "$out" | grep -v -F -f "$T/canary" | tail -5; return; }
+  t "$cli --env $key: control, the shims saw the launch's helpers" test -s "$T/argleak.calls"
+  t "$cli --env $key: no helper of the launch has the value in its args ($(leaks))" test ! -s "$T/argleak"
+  t "$cli --env $key: the launch record holds the value" sh -c "jq -e --arg k '$key' --rawfile c '$T/canary' '.env[\$k] | contains(\$c | rtrimstr(\"\\n\"))' '$FLEET_STATE/launch/$n.launch.json' >/dev/null"
+  s=$(scan); case $s in *" files=0 "*) pass "$cli --env $key: no file others can read holds the value" ;; *) fail "$cli --env $key: a file others can read holds the value ($s)" ;; esac
+  "$F" park "$n" --no-compact >/dev/null 2>&1 || { fail "$cli --env $key: park"; return; }
+  [ "$cli" = claude ] || python3 "$SRC/lib/fleet_roster.py" merge "$n" "{\"session_id\":\"$CODEX_SID\"}"  # as in lane
+  rm -f "$T/argleak" "$T/argleak.typed"
+  out=$(PATH=$T/shims:$PATH FLEET_BIN=$T/shims/fleet-bin /bin/bash "$F" reopen "$n" --no-proof 2>&1) \
+    && pass "$cli --env $key: reopen exits 0" || { fail "$cli --env $key: reopen exits 0"; printf '%s\n' "$out" | grep -v -F -f "$T/canary" | tail -5; return; }
+  t "$cli --env $key: nor any command of the reopen, fleet launch included ($(leaks))" test ! -s "$T/argleak" -a ! -s "$T/argleak.typed"
+  t "$cli --env $key: the reopened lane still has the value" sh -c "grep -F -f '$T/canary' '$FLEET_STATE/launch/$n.sh' | grep -q '^export $key='"
+  "$F" stop "$n" >/dev/null 2>&1 || true
+  # a fresh start (reopen --fresh) takes the stored set only through --saved-env
+  out=$("$F" launch --dry-run --cli "$cli" --dir "$T/work" --saved-env "$n" prompt "$T/prompt.txt" 2>/dev/null)
+  if grep -F -f "$T/canary" <<< "$out" | grep -q "^export $key="; then pass "$cli --env $key: a fresh start with --saved-env has it"; else fail "$cli --env $key: a fresh start with --saved-env has it"; fi
+  out=$("$F" launch --dry-run --cli "$cli" --dir "$T/work" "$n" prompt "$T/prompt.txt" 2>/dev/null)
+  if grep -qF -f "$T/canary" <<< "$out"; then fail "control: without the flag a fresh start has no stored value"; else pass "control: without the flag a fresh start has no stored value"; fi
+}
+# control: a shim does see a value in args (the canary is on this one command line of the test only)
+rm -f "$T/argleak"; PATH=$T/shims:$PATH jq -n --arg x "$(< "$T/canary")" '1' >/dev/null
+t "control: a shim notes a helper with the value in its args" test "$(cat "$T/argleak" 2>/dev/null)" = jq
+envlane claude EnvE1 CNRY_LANE
+envlane codex EnvE2 CNRY_LANE
+# dry runs reach the other places a value passed through: ACP meta, a merged CODEX_CONFIG and the compaction check
+for spec in "claude acp CNRY_LANE" "codex acp CODEX_CONFIG" "claude tmux CLAUDE_CODE_AUTO_COMPACT_WINDOW"; do
+  read -r c tr key <<< "$spec"
+  val=$(< "$T/canary"); [ "$key" != CODEX_CONFIG ] || val="{\"x\":\"$val\"}"
+  rm -f "$T/argleak"
+  PATH=$T/shims:$PATH /bin/bash "$F" launch --dry-run --cli "$c" --transport "$tr" --dir "$T/work" --env "$key=$val" DryE prompt "$T/prompt.txt" >/dev/null 2>&1
+  t "$c $tr --env $key dry run exits 0" test $? = 0
+  t "$c $tr --env $key: no helper has the value in its args ($(leaks))" test ! -s "$T/argleak"
+done
 
 printf '%s\n' "---"
 if [ "$fails" = 0 ]; then echo "ALL PASS test_mcp_env_argv"; else echo "$fails FAIL test_mcp_env_argv"; exit 1; fi

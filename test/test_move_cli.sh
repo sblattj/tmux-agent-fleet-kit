@@ -55,6 +55,18 @@ poll_file() {
 }
 export FLEET_PARK_CC_GAP=0 FLEET_PARK_WAIT=1 FLEET_WAKE_DEFER_MAX=12 FLEET_WAKE_BACKOFF=0.1
 export FLEET_CLAUDE_BIN=$T/claude
+# issue #1024: the lane has a direct MCP server with an env value, made up per run and never printed
+( umask 077
+  python3 -c 'import secrets; print("cnry" + secrets.token_hex(16))' > "$T/canary"
+  jq -n --rawfile c "$T/canary" '{servers:{cnry:{command:"/bin/cat",args:[],env:{CNRY_KEY:($c|rtrimstr("\n"))}}},roles:{worker:["cnry"]}}' > "$FLEET_CONFIG_DIR/mcp.json" )
+mcp_moved() { # the lane's MCP file is private and holds the value, its script names the file, and nothing shows the value
+  local f=$FLEET_STATE/launch/MV419.mcp.json
+  [ "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$f" 2>/dev/null)" = 0o600 ] || { echo "no private $1 file"; return 1; }
+  jq -e --rawfile c "$T/canary" '.mcpServers.cnry.env.CNRY_KEY == ($c|rtrimstr("\n"))' "$f" >/dev/null || { echo "$1 file lacks the value"; return 1; }
+  grep -qF "$f" "$FLEET_STATE/launch/MV419.sh" || { echo "$1 script does not name the file"; return 1; }
+  ! grep -qF -f "$T/canary" "$FLEET_STATE/launch/MV419.sh" || { echo "$1 script holds the value"; return 1; }
+  [ "$(ps -A -ww -o args= | grep -cF -f "$T/canary")" = 0 ] || { echo "$1 a process shows the value"; return 1; }
+}
 cat > "$FLEET_CLAUDE_BIN" <<'STUB'
 #!/usr/bin/env bash
 set -eu
@@ -114,6 +126,8 @@ touch "$FLEET_STATE/MV419.release"
 verdict 'running move exits successfully' wait "$move_pid"
 out=$(cat "$T/move.out")
 verdict 'move starts a proven active Codex goal' grep -q '^OK moved .*goal=active' <<< "$out"
+verdict 'the moved lane (Codex) keeps its MCP env value, on no command line (#1024)' mcp_moved codex
+verdict 'the moved lane (Codex) reads it through the wrapper (#1024)' grep -q 'fleet_mcp_env.py' "$FLEET_STATE/launch/MV419.sh"
 verdict 'move starts Codex with its update check off (no update menu)' test ! -e "$FLEET_STATE/MV419.menu"
 verdict 'Codex gets the same goal file' test "$(row MV419 '.[$name].goalFile')" = "$goal"
 verdict 'Codex gets its kit default model and effort' test "$(row MV419 '.[$name] | [.model,.effort] | join(" ")')" = 'gpt-6.2-sol medium'
@@ -148,6 +162,8 @@ rm "$FLEET_STATE/no-claude-goal"
 out=$("$FLEET" move MV419 --back 2>&1) || true
 printf '%s\n' "$out"
 verdict 'return activates a goal in the original Claude session' grep -q "^OK moved .*to=claude session=$sid goal=active" <<< "$out"
+verdict 'the lane moved back (Claude) keeps its MCP env value, on no command line (#1024)' mcp_moved claude
+verdict 'the lane moved back (Claude) reads it with --mcp-config (#1024)' grep -q -- '--mcp-config [^ ]*MV419.mcp.json' "$FLEET_STATE/launch/MV419.sh"
 verdict 'a lane that kept the Artifact tool has it after the round trip (#976)' test "$(cat "$FLEET_STATE/MV419.artifact")" = 0
 verdict 'return handoff contains the intervening Codex work' grep -q 'Finished the intervening Codex work' "$FLEET_STATE/handoff/MV419.md"
 verdict 'Codex session remains available for another return' test "$(row MV419 '.[$name].cliMoves[-1].session_id')" = "$codex_sid"
