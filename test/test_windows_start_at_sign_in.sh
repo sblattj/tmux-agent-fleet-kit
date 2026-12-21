@@ -16,7 +16,7 @@ t() { local l=$1; shift; if "$@"; then echo "PASS $l"; else echo "FAIL $l"; fail
 has() { case $1 in *"$2"*) return 0 ;; esac; return 1; }
 no() { ! "$@"; }
 
-FB=$T/fakebin; mkdir -p "$FB"
+FB=$T/fakebin; mkdir -p "$FB" "$T/home"
 cat > "$FB/wsl" <<'EOS'
 #!/usr/bin/env bash
 # a PC with WSL, Ubuntu and the Linux user sam; answers the starter's probes by their first line
@@ -80,7 +80,7 @@ SID=S-1-5-21-1-2-3-1001
 pc() { W=$T/$1; mkdir -p "$W/home" "$W/local" "$W/desk"; : > "$W/wsl.log"; : > "$W/schtasks.log"
   printf 'FW fleet=/home/sam/.local/bin/fleet\nFW atsignin=1\n' > "$W/kit"; }
 run() { # ARGS...: the starter on the current PC: $out, $rc
-  out=$(cd "$T" && env W="$W" FLEET_WIN_WSL="$FB/wsl" FLEET_WIN_SCHTASKS="${SCHTASKS:-$FB/schtasks}" FLEET_WIN_SID=$SID \
+  out=$(cd "$T" && env HOME="$T/home" W="$W" FLEET_WIN_WSL="$FB/wsl" FLEET_WIN_SCHTASKS="${SCHTASKS:-$FB/schtasks}" FLEET_WIN_SID=$SID \
     FLEET_WIN_ELEVATE="$FB/elevate" FLEET_WIN_RUNONCE="$W/runonce" FLEET_WIN_RUNONCE_WAIT=0.2 FLEET_WIN_RESTART_PENDING="$W/pending" \
     FLEET_WIN_HOME="$W/home" FLEET_WIN_LOCALAPPDATA="$W/local" FLEET_WIN_BUILD=26100 FLEET_KIT_RAW=https://kit.invalid/raw \
     FLEET_WIN_DESKTOP="$W/desk" FLEET_WIN_CURL="$FB/curl" FLEET_WIN_LISTEN="$FB/listen" FLEET_WIN_WINDOWS=/usr/bin/true \
