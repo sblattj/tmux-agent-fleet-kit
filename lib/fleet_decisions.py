@@ -2092,7 +2092,8 @@ def _old_answer_entry(cid, row, choice):
     day = row["answeredAt"][:10]
     if choice in ("own", "refuse"):  # what it meant is not guessed
         how = "old-desk-own-words-not-acted"
-        read = "python3 %s decision get %s" % (shlex.quote(os.path.abspath(mesh.__file__)), shlex.quote(cid))
+        read = "FLEET_STATE=%s python3 %s decision get %s" % (  # as is, from a shell that never set the state dir
+            shlex.quote(os.path.abspath(mesh.state_dir())), shlex.quote(os.path.abspath(mesh.__file__)), shlex.quote(cid))
         note = ("%s was answered on %s, in free words rather than a pick, in the old desk pane or page: marked "
                 "settled, nothing was sent or started. If that work is still wanted, open a new call. To read the "
                 "question and answer, run: %s" % (cid, day, read))

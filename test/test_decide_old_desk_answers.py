@@ -100,8 +100,14 @@ class OldDeskAnswers(DeskBase):
         """The reported rows: the store row says via=desk with no answerKind, the log line has five keys and no more,
         the call's metadata only its kind, task and watch, and the move's time is written with +00:00."""
         self.moved("2026-10-02T14:48:06+00:00")
-        cid = self.open_call(1)
-        self.answer(cid, YES, at="2026-10-01T20:42:48Z")
+        long = "well " + "we could look at this once the other thing is finished and then see " * 4
+        for n, (verbatim, choice) in enumerate(((YES, "yes"), (long, "own")), 1):
+            with self.subTest(choice=choice):
+                self.check_reported_shape(n, verbatim, choice)
+
+    def check_reported_shape(self, n, verbatim, choice):
+        cid = self.open_call(n)
+        self.answer(cid, verbatim, at="2026-10-01T20:42:48Z")
         path = os.path.join(self.state, "decisions.jsonl")
         with open(path) as f:
             rows = [json.loads(x) for x in f if x.strip()]
@@ -119,7 +125,7 @@ class OldDeskAnswers(DeskBase):
         before = self.outside()
         first = self.run_intake()
         self.assertIn("marked settled", " ".join(first[cid]["notes"]))
-        self.assertEqual(self.meta()[cid]["choice"], "yes")
+        self.assertEqual(self.meta()[cid]["choice"], choice)
         self.assertEqual(self.run_intake(), {}, "the second run says nothing")
         self.assertEqual(self.outside(), before)
 
@@ -145,7 +151,7 @@ class OldDeskAnswers(DeskBase):
         self.assertEqual(self.outside(), before)
         self.assertEqual(self.task_msgs(), [])
         line = " ".join(first[calls[0]]["notes"]).split("run: ", 1)[1]  # the printed line, run as is
-        read = self.sh(["/bin/sh", "-c", line])
+        read = self.sh(["/bin/sh", "-c", line], env={"FLEET_STATE": os.path.join(self.state, "elsewhere")})
         self.assertEqual(read.returncode, 0, read.stderr)
         shown = json.loads(read.stdout)  # one row, not a list
         self.assertEqual((shown["id"], shown["answer"]), (calls[0], long))
