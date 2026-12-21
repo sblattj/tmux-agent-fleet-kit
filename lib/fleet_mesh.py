@@ -4196,7 +4196,12 @@ def rearm_reason(frm, text, marker):
             return "wake %s" % key
     holds = marker.get("holds") if isinstance(marker.get("holds"), dict) else {}
     calls = [q for q in (marker.get("calls") or []) if isinstance(q, str) and q]
+    pl = marker.get("prLoop")
+    woke = pl and re.match(r"PR-LOOP WAKE %s(?![0-9])" % re.escape(pl), text or "")  # issue #272: whoever sends the wake
     if holds and calls and all(q in holds for q in calls):
+        # issue #1029: the loop's own wake is the news an outside hold waits for; a ROUTE hold still needs ROUTE
+        if woke and all(holds[q] == "outside" for q in calls):
+            return "wake %s" % pl
         # issue #368: a wait on ROUTE holds alone (fleet-goal wait --on ROUTE) re-arms only on a message from ROUTE
         # issue #962: an outside hold (a PR push, a person's reply) is re-armed by ROUTE relaying it, as a ROUTE hold
         owners = set(orch_name() if o in ("ROUTE", "outside") else o for o in holds.values())
@@ -4204,8 +4209,7 @@ def rearm_reason(frm, text, marker):
         return "from %s" % frm if sender in owners or frm in owners else None
     if frm in (desk_name(), orch_name()) or frm in RETIRED_DESKS:
         return "from %s" % frm
-    pl = marker.get("prLoop")
-    if pl and re.match(r"PR-LOOP WAKE %s(?![0-9])" % re.escape(pl), text or ""):  # issue #272: whoever sends the wake
+    if woke:
         return "wake %s" % pl
     m = re.match(r"\[answer ([^\]\s]+)\]", text or "")
     if m:  # a decision answer relayed to its asker (decision_answer, the desk UI), whoever sent it

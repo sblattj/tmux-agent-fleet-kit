@@ -101,6 +101,25 @@ class TestFleetSend(unittest.TestCase):
         self.assertIsNone(fleet_mesh.rearm_reason("plain-shell", "go", {"calls": ["Q1"]}))
         print("PASS fleet send: a plain shell does not re-arm a wait as ROUTE would")
 
+    def test_what_a_message_text_still_rearms(self):
+        # the name alone re-arms nothing, but a call id or a relayed answer does, whoever sent it
+        marker = {"calls": ["Q1"]}
+        self.assertEqual(fleet_mesh.rearm_reason("plain-shell", "[answer Q1] a", marker), "answer Q1")
+        self.assertEqual(fleet_mesh.rearm_reason("plain-shell", "Q1 is in", marker), "names Q1")
+
+    def test_scheduled_wake_still_rearms_a_loop_lane(self):
+        # the scheduled wake used to arrive as ROUTE, which re-armed a hold on someone outside the fleet
+        wake = "PR-LOOP WAKE acme/widget#5 (new commit): run one loop pass"
+        loop = {"calls": ["R1"], "prLoop": "acme/widget#5"}
+        for label, holds, expected in (("no hold", {}, "wake acme/widget#5"),
+                                       ("outside hold", {"R1": "outside"}, "wake acme/widget#5"),
+                                       ("ROUTE hold", {"R1": "ROUTE"}, None)):
+            with self.subTest(label):
+                self.assertEqual(fleet_mesh.rearm_reason("pr-loop", wake, dict(loop, holds=holds)), expected)
+        other = dict(loop, holds={"R1": "outside"}, prLoop="acme/widget#50")
+        self.assertIsNone(fleet_mesh.rearm_reason("pr-loop", wake, other))
+        self.assertIsNone(fleet_mesh.rearm_reason("pr-loop", "look at this", dict(loop, holds={"R1": "outside"})))
+
 
 if __name__ == "__main__":
     unittest.main()
