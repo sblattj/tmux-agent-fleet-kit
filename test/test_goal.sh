@@ -2,6 +2,10 @@
 # test_goal.sh: fleet-goal new/check/condition and the decisions desk helper. One PASS/FAIL line per assertion.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
+# issue #1034: these tests answer as the human or DECIDE, so a lane that runs this file starts it again with no lane above
+if [ -z "${FLEET_TEST_AS_PERSON:-}" ] && python3 "$ROOT/test/lane_env.py"; then
+  FLEET_TEST_AS_PERSON=1 exec env -u FLEET_ROLE -u FLEET_NAME python3 "$ROOT/test/fleet_as.py" human -- bash "$ROOT/test/$(basename "$0")" "$@"
+fi
 GOAL=$ROOT/bin/fleet-goal
 DESK=$ROOT/skills/running-the-decisions-desk/desk.sh
 export FLEET_GOAL_BIN=$GOAL

@@ -18,6 +18,10 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "test"))
+from lane_env import run_as_person  # noqa: E402
+
+run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 FLEET = str(ROOT / "bin" / "fleet")
 GOAL_TOOL = str(ROOT / "bin" / "fleet-goal")
 AT = "2026-01-02T03:04:05Z"

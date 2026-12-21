@@ -25,6 +25,9 @@ MAIN_RS = os.path.join(TAURI, "src", "main.rs")
 CONF = os.path.join(TAURI, "tauri.conf.json")
 LOADER = os.path.join(TAURI, "loader", "index.html")
 sys.path[:0] = [LIB, os.path.join(ROOT, "test")]
+from lane_env import run_as_person  # noqa: E402
+
+run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 import drop_lane_env  # noqa: E402,F401  (first: a lane's FLEET_NAME makes the human-only verbs refuse)
 import fleet_app as fa  # noqa: E402
 
