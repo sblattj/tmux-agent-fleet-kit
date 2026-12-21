@@ -8645,6 +8645,19 @@ def _answer_decision_locked(args, row, answer, caller):
     return "answered %s; %s" % (target["id"], "; ".join(delivery.values()) or "no asker to deliver to")
 
 
+def _follow_task_amendments():
+    """An amended task call tells ROUTE (or DECIDE) at once. The amendment is saved by now, so a failure here is only
+    a warning: the next `decisions intake` or `forward` sends it."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        import fleet_decisions
+        fleet_decisions.follow_amendments()
+    except (OSError, ValueError) as exc:
+        print("WARN amendment saved; the task notice is still owed: %s" % exc, file=sys.stderr)
+
+
 def _revisions():
     here = os.path.dirname(os.path.abspath(__file__))
     if here not in sys.path:
@@ -9395,6 +9408,7 @@ def decision_cli(args):
             if not isinstance(recipients, list) or not all(isinstance(lane, str) for lane in recipients):
                 raise ValueError("desk relay recipients must be a JSON list of lane names")
             amend_decision(args[1], args[2], recipients, desk_script=args[4], caller=caller)
+            _follow_task_amendments()
             return 0
         if verb == "append-log" and len(args) == 1:
             caller = answer_fence()
@@ -9405,6 +9419,7 @@ def decision_cli(args):
             row = decision_write_target(rec["id"])
             if rec.get("amend") and isinstance(rec.get("amended"), str):
                 amend_decision(rec["id"], rec["amended"], rec.get("relayedTo"), legacy=rec, caller=caller)
+                _follow_task_amendments()
             else:
                 cid = row["id"] if row else rec["id"]
                 with decision_delivery_lock(cid):

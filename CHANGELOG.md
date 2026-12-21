@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A yes on a task call that was reworded forwards the text that was answered, not the text the call opened with (fixes #1048). When the new task text can't be told apart from the rest of the question, or the picked option was reworded, nothing is forwarded and DECIDE is told why. An answer amended before the forward still forwards nothing, now with a line to DECIDE; one amended after it sends ROUTE the human's added words, once per amendment.
+
 ## v1.0.45 (2026-12-21)
 
 ### Fixed
