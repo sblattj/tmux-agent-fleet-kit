@@ -7,10 +7,9 @@ and AS_OF together when list prices change.
 """
 import re
 
-AS_OF = "2026-12-16"
+AS_OF = "2026-12-21"
 SOURCE = ("Anthropic list prices (platform.claude.com/docs/en/about-claude/pricing: 5m cache write 1.25x input, "
-          "1h cache write 2x input, cache read per model) as published in the LiteLLM model price table "
-          "(github.com/BerriAI/litellm, model_prices_and_context_window.json)")
+          "1h cache write 2x input, cache read per model)")
 
 ONE_HOUR_WRITE = 2.0  # x the input price
 
@@ -20,9 +19,12 @@ PRICES = {
     "claude-fable-5-2-fast": (16.0, 20.0, 0.4, 80.0),
     "claude-fable-5-1": (10.0, 12.5, 0.25, 50.0),
     "claude-fable-5": (10.0, 12.5, 1.0, 50.0),
+    "claude-opus-5-6": (4.0, 5.0, 0.2, 20.0),
+    "claude-opus-5-6-fast": (8.0, 10.0, 0.4, 40.0),
     "claude-opus-5-5": (4.0, 5.0, 0.2, 20.0),
     "claude-opus-5-5-fast": (8.0, 10.0, 0.4, 40.0),
     "claude-opus-5": (5.0, 6.25, 0.5, 25.0),
+    "claude-sonnet-5-6": (2.0, 2.5, 0.1, 10.0),
     "claude-sonnet-5-5": (2.0, 2.5, 0.1, 10.0),
     "claude-sonnet-5": (2.0, 2.5, 0.2, 10.0),
     "claude-haiku-5-5": (0.1, 0.125, 0.01, 0.5),

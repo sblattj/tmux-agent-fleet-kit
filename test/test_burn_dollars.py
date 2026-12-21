@@ -213,6 +213,16 @@ class Dollars(Base):
         self.assertIsNone(p.price("claude-x"))
         self.assertEqual(p.price(OPUS + "-20261101"), p.price(OPUS))
 
+    def test_opus_and_sonnet_5_6_have_their_list_prices(self):
+        import fleet_burn_prices as p
+        # platform.claude.com/docs/en/about-claude/pricing, 2026-12-21: in, 5m write, 1h write, read, out per million
+        for model, want in (("claude-opus-5-6", (4, 5, 8, 0.2, 20)), ("claude-opus-5-6-fast", (8, 10, 16, 0.4, 40)),
+                            ("claude-sonnet-5-6", (2, 2.5, 4, 0.1, 10)), ("claude-opus-5-6[1m]", (4, 5, 8, 0.2, 20))):
+            got = p.price(model)
+            self.assertIsNotNone(got, model)
+            for g, w in zip(got, want):
+                self.assertAlmostEqual(g * 1e6, w, places=9, msg=model)
+
     # ---- roles.toml
 
     def roles_check(self):
