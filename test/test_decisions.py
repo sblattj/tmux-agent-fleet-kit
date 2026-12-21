@@ -16,6 +16,10 @@ import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "test"))
+from lane_env import run_as_person  # noqa: E402
+
+run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 FLEET = os.path.join(ROOT, "bin", "fleet")
 # `fleet decisions serve` is an alias of the `fleet ui serve` hub (Q700, test/test_ui.py); the server tests here run
 # the standalone DECISIONS page the hub mounts at /decide/.

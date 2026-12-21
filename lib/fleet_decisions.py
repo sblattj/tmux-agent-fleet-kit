@@ -595,6 +595,7 @@ def mark_checked_pick(card, checked, verbatim, fields, note):
 def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=None, frontend="web",
          rev=None, version=None):
     """Validate the displayed call, commit the checked row, then relay its answer."""
+    caller = mesh.answer_fence()
     cfg = load_config()
     pre = find_open(cid)
     if ((rev is not None and str(rev) != str(pre["rev"])) or
@@ -633,7 +634,8 @@ def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=N
         card = find_open(cid)
         if pre["pickVersion"] != card["pickVersion"] or (kind != "refuse" and card.get("factsChanged")):
             raise PickChanged(card)
-        fields = {"answerKind": kind, "via": via, "answeredRev": card["rev"], "answerFrontend": frontend}
+        fields = {"answerKind": kind, "via": via, "answeredRev": card["rev"], "answerFrontend": frontend,
+                  "answerCaller": caller}
         if version:
             fields["shownVersion"] = version
         if note.startswith("subject ") and note.endswith("re-checked: unchanged"):
@@ -719,9 +721,9 @@ def _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_m
         copied.append(orch)
     rec_extra = {"via": via, "frontend": frontend, "kind": kind, "copiedTo": copied,
                  "delivery": delivery, "answeredRev": arev}
-    for field in ("shownVersion", "subjectCheck"):
+    for field, key in (("shownVersion", "shownVersion"), ("subjectCheck", "subjectCheck"), ("answerCaller", "caller")):
         if field in fields:
-            rec_extra[field] = fields[field]
+            rec_extra[key] = fields[field]
     if stale:
         rec_extra.update(answeredRev=arev, warning=stale)
     if forwarded:
@@ -2796,6 +2798,7 @@ def make_handler(token, hub, allowed_hosts):
 
 def serve(port, bind, open_page):
     human_only("serve the DECISIONS UI")
+    mesh.caller_fence("this command can't serve the DECISIONS UI")  # every answer on the page is its own (#1034)
     if bind not in LOOPBACK:
         raise ValueError("--bind %s refused: the DECISIONS UI binds loopback only (127.0.0.1 or ::1)" % bind)
     cfg = load_config()

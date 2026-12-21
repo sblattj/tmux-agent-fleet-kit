@@ -3391,6 +3391,21 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   that keep the last row per id see the amended answer (#207). If the decisions store can't be updated, the amendment is saved
   only in this log, with `WARN <id> amendment saved only in the decisions log. Store: <why>` on stderr. If the log can't be
   written either, it refuses: `<id>: nothing was saved and the old answer can still go out. ...` (#470).
+- Who may record an answer (#1034, `lib/fleet_caller.py` `answer_caller()`): the caller's own `FLEET_*` settings are checked
+  first and can only refuse. Then the processes above the command are read, together with the live roster and the tmux pane
+  (the outbox's check, #165, uses the same code). Refused: a live lane above that isn't DECIDE, a schedule job, `fleet tick`
+  and its hooks, a side run, a process launched with another role, and an ancestry that can't be read (`the processes above
+  this command can't be read (...)`). This covers `decision_answer`, `fleet_mesh.py decision mark|amend|append-log`,
+  desk.sh `answer|elsewhere|amend`, `fleet decisions pick` and the picker, the info pane, the two-card queue, and every answer
+  on the page. `fleet ui serve` and `fleet decisions serve` don't start under a caller that is refused.
+  - Each new answer keeps how its caller was identified: `answerCaller` on the call, `caller` on its log line and on an
+    addendum's line. Values: `decide`, `decide-unverified` (a DECIDE session the roster can't vouch for), `info-pane`, `page`,
+    `fleet-pane` (a pane or popup on the fleet's tmux server that is no lane), `terminal`, `no-terminal` (no lane above it,
+    no terminal either). A call answered through a join takes the label of the answer it followed. Older rows have none.
+  - What it can't stop: a program that runs as the same user can still write these files directly.
+    The check catches mistakes and lanes that overstep; it is no wall between programs of one user.
+  - Only the settings are checked, as before, for the desk's other commands (`forward`, `snooze`, `topic`, `intake`,
+    `overtaken`, `revise`) and for LEARN.
 - Installers: codex.sh writes `$CODEX_HOME/fleet-<role>.config.toml` from roles/*.codex.toml and
   `$CODEX_HOME/rules/fleet-outbox.rules` from roles/codex-outbox-deny.rules plus `host_executable()` lines for the kit's
   `bin/fleet` and `bin/tafk` (checkout and prefix links): codex execpolicy `forbidden` for `fleet|tafk outbox send`

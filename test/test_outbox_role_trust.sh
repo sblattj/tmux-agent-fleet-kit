@@ -207,9 +207,9 @@ eq "the same pane with no live lane still cannot approve (exit 1)" 1 "${out%% *}
 
 # ---- (8) if ps fails the answer is no (fail closed); unit-level, no env seam in the command
 out=$(cd "$HERE/.." && python3 -c '
-import sys; sys.path.insert(0, "lib"); import fleet_outbox as o
+import sys; sys.path.insert(0, "lib"); import fleet_outbox as o, fleet_caller
 def boom(args): raise OSError("ps is gone")
-o._ps = boom
+fleet_caller._ps = boom
 try:
     o.require_sender("approve"); print("ALLOWED")
 except o.Fail as e:

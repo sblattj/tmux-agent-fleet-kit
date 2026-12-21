@@ -7394,6 +7394,7 @@ def _ago_iso(at):
 _ANSWER_FIELDS = (
     "shownVersion", "subjectCheck", "answerDelivery", "answerAmendment", "answerAmendmentLogged",
     "via", "answerFrontend", "answerKind", "answeredRev", "answerLogDamageBefore", "joinedAnswerOf",
+    "answerCaller",
 )
 
 
@@ -7788,7 +7789,8 @@ def _flush_amendment(line):
     update_decision(line["id"], mark_logged)
 
 
-def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=None, joined=True):
+def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=None, joined=True,
+                   caller=None):
     """Commit the replacement and cancel the old receipt before returning to the desk. Issue #925: the calls one
     join answered with this answer get the same addendum, each for its own askers."""
     row = _amendment_target(did)
@@ -7830,6 +7832,8 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
         unsafe = {"shownVersion", "subjectCheck", "answeredRev", "deliveryId", "frontend", "delivery", "action",
                   "amendsIdentity"}
         line.update({k: v for k, v in extra.items() if k not in unsafe})
+        if caller:
+            line["caller"] = caller
         if row.get("laneCall"):
             recipients = current_askers(row)
         line.update(id=cid, at=now(), asker=row.get("from") or "", amend=True, amended=addendum,
@@ -7884,7 +7888,7 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
     if joined:
         for partner in _joined_answer_partners(row):
             try:
-                amend_decision(partner, addendum, desk_script=desk_script, legacy=legacy, joined=False)
+                amend_decision(partner, addendum, desk_script=desk_script, legacy=legacy, joined=False, caller=caller)
             except (OSError, ValueError) as exc:
                 print("WARN %s amended; its joined call %s was not: %s" % (cid, partner, exc), file=sys.stderr)
 
@@ -7912,6 +7916,8 @@ def _answer_log_line(row, delivery, results):
         line["shownVersion"] = row["shownVersion"]
     if row.get("answerFrontend"):
         line["frontend"] = row["answerFrontend"]
+    if row.get("answerCaller"):
+        line["caller"] = row["answerCaller"]
     if row.get("subjectCheck"):
         line["subjectCheck"] = row["subjectCheck"]
     elif delivery.get("note"):
@@ -8324,6 +8330,8 @@ def _settle_joins(rows):
             fields = {"via": "join", "joinedAnswerOf": source["id"], "answeredRev": row.get("rev") or 1}
             if kind:
                 fields["answerKind"] = kind
+            if source.get("answerCaller"):
+                fields["answerCaller"] = source["answerCaller"]
             set_decision_answer(row, source["answer"], fields, recorded=True)
             delivery = source.get("answerDelivery") or {}
             queue_decision_delivery(row, delivery.get("from") or desk_name(), delivery.get("note") or "")
@@ -8444,10 +8452,28 @@ def _check_desk_closed(row):
             raise Refused("%s is already %s in the desk record" % (row["id"], status))
 
 
+ANSWER_REFUSED = "only DECIDE or the human can record a decision answer"
+
+
+def caller_fence(refused):
+    """Issue #1034: who really started this command, from its process ancestry (lib/fleet_caller.py answer_caller),
+    whatever its settings say. Returns the caller's label; raises PermissionError with `refused` and the reason."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fleet_caller
+    try:
+        return fleet_caller.answer_caller()
+    except fleet_caller.NotAllowed as e:
+        raise PermissionError("%s: %s" % (refused, e)) from None
+
+
 def answer_fence(*, roster_fallback=False):
+    """Every path that records an answer calls this first and keeps what it returns as the answer's `answerCaller`."""
     side_refuse("answer")
     if not human_caller(allow_decide=True, roster_fallback=roster_fallback):
-        raise PermissionError("only DECIDE or the human can record a decision answer")
+        raise PermissionError(ANSWER_REFUSED)
+    return caller_fence(ANSWER_REFUSED)
 
 
 def check_no_quiz():
@@ -8481,7 +8507,7 @@ def check_explicit_answer(row, answer, rev=None, version=None, kind="pick"):
 
 def t_decision_answer(args):
     # Older Codex MCP configs forward the lane name alone.
-    answer_fence(roster_fallback=True)
+    caller = answer_fence(roster_fallback=True)
     check_no_quiz()
     did, answer = args.get("id"), args.get("answer")
     if not did or not answer:
@@ -8491,10 +8517,10 @@ def t_decision_answer(args):
         raise ValueError("no such decision: %s" % did)
     with decision_delivery_lock(row["id"]):
         row = decision_write_target(row["id"], require_row=True)
-        return _answer_decision_locked(args, row, answer)
+        return _answer_decision_locked(args, row, answer, caller)
 
 
-def _answer_decision_locked(args, row, answer):
+def _answer_decision_locked(args, row, answer, caller):
     _check_desk_closed(row)
     answer = answer_with_text(row, answer)
     frm = os.environ.get("FLEET_NAME") or desk_name()
@@ -8531,7 +8557,8 @@ def _answer_decision_locked(args, row, answer):
     version = args.get("version")
     note = check_explicit_answer(row, answer, args.get("rev"), version)
     kind = "pick" if _picked_option(row, answer) else "own"
-    fields = {"answeredRev": row.get("rev") or 1, "answerKind": kind, "via": "desk", "answerFrontend": "mcp"}
+    fields = {"answeredRev": row.get("rev") or 1, "answerKind": kind, "via": "desk", "answerFrontend": "mcp",
+              "answerCaller": caller}
     if version:
         fields["shownVersion"] = version
     if note.startswith("subject ") and note.endswith("re-checked: unchanged"):
@@ -9288,21 +9315,22 @@ def decision_cli(args):
                 raise Refused("%s is %s: amend adds to an answer already given" % (args[1], r.get("status")))
             return 0
         if verb == "amend" and len(args) == 5:
-            answer_fence()
+            caller = answer_fence()
             check_no_quiz()
             recipients = decode_json(args[3])
             if not isinstance(recipients, list) or not all(isinstance(lane, str) for lane in recipients):
                 raise ValueError("desk relay recipients must be a JSON list of lane names")
-            amend_decision(args[1], args[2], recipients, desk_script=args[4])
+            amend_decision(args[1], args[2], recipients, desk_script=args[4], caller=caller)
             return 0
         if verb == "append-log" and len(args) == 1:
-            answer_fence()
+            caller = answer_fence()
             rec = decode_json(sys.stdin.read())
             if not isinstance(rec, dict) or not rec.get("id") or not isinstance(rec.get("verbatim"), str):
                 raise ValueError("append-log requires an answer record")
+            rec["caller"] = caller
             row = decision_write_target(rec["id"])
             if rec.get("amend") and isinstance(rec.get("amended"), str):
-                amend_decision(rec["id"], rec["amended"], rec.get("relayedTo"), legacy=rec)
+                amend_decision(rec["id"], rec["amended"], rec.get("relayedTo"), legacy=rec, caller=caller)
             else:
                 cid = row["id"] if row else rec["id"]
                 with decision_delivery_lock(cid):
@@ -9315,7 +9343,7 @@ def decision_cli(args):
             print(json.dumps(latest_decision_answers().get(args[1], {})))
             return 0
         if verb in ("mark", "check") and len(args) >= 3:
-            answer_fence()
+            caller = answer_fence()
             if verb == "mark" and not os.environ.get("FLEET_DECISION_EXTRA"):  # set by the page and the TUI
                 check_no_quiz()
             did, answer = args[1:3]
@@ -9366,7 +9394,7 @@ def decision_cli(args):
             if verb == "check":
                 print("ok%s" % ((": " + note) if note else ""))
                 return 0
-            fields = {"via": "desk", "answeredRev": row.get("rev") or 1}
+            fields = {"via": "desk", "answeredRev": row.get("rev") or 1, "answerCaller": caller}
             delivery = None
             if parsed.status == "answered":
                 fields.update(answerKind="pick", answerFrontend="desk")
@@ -9398,6 +9426,13 @@ def decision_cli(args):
             return 0
         if verb == "may-answer" and len(args) == 1:
             answer_fence()
+            return 0
+        if verb == "may-mirror" and len(args) == 1:
+            # desk.sh _record-*: they copy an answer the store already holds to the desk, word for word, and refuse
+            # any other, so upkeep may run them from the schedule too.
+            side_refuse("answer")
+            if not human_caller(allow_decide=True):
+                raise PermissionError(ANSWER_REFUSED)
             return 0
         if verb == "no-quiz" and len(args) == 1:
             check_no_quiz()

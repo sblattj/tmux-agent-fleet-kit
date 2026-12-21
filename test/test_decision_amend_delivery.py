@@ -10,6 +10,10 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "test"))
+from lane_env import run_as_person  # noqa: E402
+
+run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 FLEET = ROOT / "bin/fleet"
 DESK = ROOT / "skills/running-the-decisions-desk/desk.sh"
 QUESTION = "Choose a widget colour?"

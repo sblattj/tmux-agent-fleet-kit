@@ -661,6 +661,7 @@ def choices_for(shown, letter, target=None):
 
 
 def answer(letter, shown, target=None, targets=None):
+    caller = mesh.answer_fence()
     if quiet_setting(set()).get("quietQueue") is False:
         raise ValueError(CLASSIC)
     prepared, direct = [], []
@@ -700,7 +701,7 @@ def answer(letter, shown, target=None, targets=None):
             mesh.ask_refresh(row, str(exc), decisions.sender())
             raise Changed(str(exc)) from exc
         fields = {"answerKind": kind, "via": "quiet-queue", "answeredRev": row.get("rev") or 1,
-                  "answerFrontend": "cli", "shownVersion": mesh.decision_version(row)}
+                  "answerFrontend": "cli", "shownVersion": mesh.decision_version(row), "answerCaller": caller}
         if note.startswith("subject ") and note.endswith("re-checked: unchanged"):
             fields["subjectCheck"] = note
         prepared.append((card, verbatim, fields, note))

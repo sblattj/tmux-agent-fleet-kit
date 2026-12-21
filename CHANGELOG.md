@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Recording an answer to a call now checks which program really started the command, not only its settings (fixes #1034). A lane, a schedule job or a tick hook is refused, and so is a caller whose parent processes can't be read. Answering in DECIDE, a terminal, a pane, the info pane, the page and Fleet UI works as before.
+  - Each new answer keeps how its caller was identified: `answerCaller` on the call and `caller` in the decisions log. INTERFACES.md lists the values.
+  - It can't stop a program that runs as you from writing the files directly.
+
 ## v1.0.43 (2026-12-20)
 
 ### Added
