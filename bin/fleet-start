@@ -60,7 +60,8 @@ bring_back_desks() {
     rdir=${dir:-$(jq -r '.ROUTE.dir // ""' "$STATE/roster.json")}
     [ -d "$rdir" ] || { rdir=${FLEET_DIR:-$HOME/fleet}; mkdir -p "$rdir"; }
     say "bringing back $only (try $try)"
-    if fl desks up --resume --only "$only" --dir "$rdir" ${rest[@]+"${rest[@]}"}; then say "the desks are up"; return; fi
+    mkdir -p "$STATE/handoff"
+    if fl desks up --resume --handoff "$STATE/handoff" --only "$only" --dir "$rdir" ${rest[@]+"${rest[@]}"}; then say "the desks are up"; return; fi
     say "not every desk started"
     [ "$try" = 3 ] || sleep "${FLEET_SIGN_IN_RETRY:-20}"
   done

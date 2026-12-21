@@ -369,7 +369,7 @@ if "$f" start --help 2>/dev/null | grep -q -- --at-sign-in; then echo "FW atsign
       Ok "you removed the start at sign-in: left that way. To have it back, run this setup with -StartAtSignIn"
       return
     }
-    if ($there -and $had -and [IO.File]::ReadAllText($kept) -eq $xml) { $script:SignInStart = $true; Ok "the desks and the relay start by themselves when you sign in to Windows"; return }
+    if ($there -and $had -and [IO.File]::ReadAllText($kept) -ceq $xml) { $script:SignInStart = $true; Ok "the desks and the relay start by themselves when you sign in to Windows"; return }
   }
   New-Item -ItemType Directory -Force -Path $script:StateDir | Out-Null
   $new = "$kept.new"
@@ -872,7 +872,7 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
       $k = Invoke-WslBash -User $user -Script $kit -Login
       if ($k -ne 0) { Add-LinuxLog $user 'kit' }
       if ($k -eq 3) { Fail "bootstrap.sh in $Distro says Linux packages are missing (above); run this again (it runs install/linux-root.sh as root first)" }
-      elseif ($k -ne 0) { Fail "bootstrap.sh in $Distro exited $k (above)" } else { Ok "bootstrap.sh finished"; Register-SignInStart }
+      elseif ($k -ne 0) { Fail "bootstrap.sh in $Distro exited $k (above)" } else { Ok "bootstrap.sh finished"; if (-not $script:Dry) { Register-SignInStart } }
     }
     if ($script:Dry) { Plan "register a start at sign-in for your Windows user (Task Scheduler, no window): fleet start --at-sign-in in $Distro" }
   }

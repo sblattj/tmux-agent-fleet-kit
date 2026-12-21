@@ -12,7 +12,8 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/sgnin.XXXXXX")
 export FLEET_TMUX_SOCKET=sgnin-$$ FLEET_TMUX_SESSION=sgn FLEET_STATE=$T/state FLEET_CLAUDE_HOME=$T/claude CODEX_HOME=$T/codex
 export KIRO_HOME=$T/kiro FLEET_AGY_HOME=$T/agy FLEET_CONFIG_DIR=$T/cfg FLEET_SIDE_WATCH_SPAWN=0 FLEET_STOP_WAIT=1
 export FLEET_SIGN_IN_POLL=0.2 FLEET_SIGN_IN_RETRY=0.2 FLEET_SIGN_IN_NET_URL=file:///dev/null
-unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN FLEET_NO_DESKS FLEET_DIR
+export HOME=$T/home  # it writes a Claude settings file there
+unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN FLEET_NO_DESKS FLEET_DIR CLAUDE_CONFIG_DIR
 W=$T/work; mkdir -p "$FLEET_CLAUDE_HOME/projects/slug" "$CODEX_HOME" "$W" "$T/bin" "$FLEET_CONFIG_DIR" "$HOME/.claude"
 . "$HERE/reap_run_procs.sh"
 PIDS=

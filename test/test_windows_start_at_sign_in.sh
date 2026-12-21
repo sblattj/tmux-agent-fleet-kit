@@ -134,6 +134,9 @@ t "-StartAtSignIn registers it again" test "$(creates):$(xml t:Actions/t:Exec/t:
 printf 'FW fleet=/home/sam/.local/bin/fleet\nFW atsignin=1\n' > "$W/kit"; run
 t "a changed command replaces the task" has "$(xml t:Actions/t:Exec/t:Arguments)" "/home/sam/.local/bin/fleet start"
 
+printf 'FW fleet=/home/sam/.local/bin/Fleet\nFW atsignin=1\n' > "$W/kit"; run
+t "also when only upper and lower case differ" has "$(xml t:Actions/t:Exec/t:Arguments)" "/home/sam/.local/bin/Fleet start"
+
 # ---- Windows says no, or cannot be asked
 pc b; touch "$W/deny"; run
 t "refused by Windows: a warning, the setup still finishes" bash -c '[ "$1" = 0 ] && case $2 in *"Windows did not accept"*) ;; *) exit 1 ;; esac' _ "$rc" "$out"
@@ -150,5 +153,7 @@ t "-NoKit registers nothing" test "$(creates)" = 0
 pc f; touch "$W/fresh"; run -DryRun
 t "a dry run plans it" has "$out" "would register a start at sign-in"
 t "a dry run asks Windows and Linux nothing for it" test ! -s "$W/schtasks.log" -a -z "$(grep -v -E '^wsl (--status|-l -v)$' "$W/wsl.log")"
+pc g; run -DryRun
+t "a dry run on a PC that has Ubuntu registers nothing either" test "$rc:$(cat "$W/schtasks.log"):$(grep -c . "$W/kit.log")" = "0::1"
 
 [ "$fails" = 0 ] && echo "ALL PASS" || { echo "$fails FAILED"; exit 1; }

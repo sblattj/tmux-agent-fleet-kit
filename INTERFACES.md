@@ -288,7 +288,7 @@ fleet start [--dir D] [desks up options]   the first start for a person (bin/fle
                               The kit never writes that key. Human or ROUTE only. Test: test/test_start.sh
 fleet start --at-sign-in      what Windows' start at sign-in runs (issue #1028): no terminal needed, asks nothing. Rows of
                               `fleet restore --dry-run --json` with action desk and stopped false go to `fleet desks up
-                              --resume --only` (3 tries), then `fleet schedule ensure` and `fleet relay tick`. Stays while
+                              --resume --handoff DIR --only` (3 tries), then `fleet schedule ensure` and `fleet relay tick`. Stays while
                               the fleet's tmux session or a relay agent lives. Log: log/start-at-sign-in.log in the
                               state dir. Tests: test/test_start_at_sign_in.sh, test/test_start_at_sign_in_relay.py
 fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41): mode kitty, symbols or text, then one
