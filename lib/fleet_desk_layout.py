@@ -13,6 +13,7 @@ import time
 import fleet_cred_env as cred_env
 import fleet_pane_owner as owner
 from fleet_tmux_keys import table_key
+from fleet_tmux_layout import checksum, plain_layout
 
 
 BROWSER_JOBS = "BROWSER-JOBS"
@@ -184,13 +185,6 @@ def plan(width, height, desks, requested, left_pane=None):
         if len(right_cells) > 1:
             right_body = group(right, height, x, 0, right_cells, vertical=True)
     return order, group(width, height, 0, 0, [left_body, right_body])
-
-
-def checksum(body):
-    value = 0
-    for char in body:
-        value = ((value >> 1) + ((value & 1) << 15) + ord(char)) & 0xffff
-    return f"{value:04x},{body}"
 
 
 STATUS_OPTIONS = {
@@ -685,6 +679,7 @@ def reconcile(target, action, desk):
                 shown = option(target, ROUTE_SHOWN) == "1"
                 tm("set-option", "-t", target, ROUTE_SHOWN, "0" if shown else "1")
                 anchor = route if not shown else burn
+        previous = plain_layout(previous)
         current = panes_in(window)
         wanted, body = plan(int(width), int(height), desks, set(requested) & desks.keys(), anchor)
         unrelated = set(current) - {desks[n] for n in ("ROUTE", "DECIDE", *OPTIONAL) if n in desks} - {burn_known}
@@ -939,7 +934,7 @@ def restore_deska(target, desks):
     else:
         left_body = cell(left, h, 0, 0, route)
     layout = checksum(group(w, h, 0, 0, [left_body, cell(right, h, left + 1, 0, decide)]))
-    if previous == layout and current == wanted:
+    if plain_layout(previous) == layout and current == wanted:
         return
     snapshot, _, _ = focus_snapshot(target)
     selected = fmt(window, "#{pane_id}")

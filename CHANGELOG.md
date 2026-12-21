@@ -17,6 +17,7 @@
   - `--env` values: the launch no longer passes them to its short-lived helpers as arguments, and `fleet reopen` no longer puts them on the new launch's command line. The launch script and `launch/<name>.launch.json`, which hold them, are now readable only by you. That stays so after a move, a reopen and an account dialog. What you type yourself in `fleet launch --env KEY=VALUE` still shows in `ps` while that launch runs, so give a key to a lane from `FLEET_PRELAUNCH_HOOK` instead.
   - Lanes already running keep the old command line until they are reopened.
 - The snooze weekday test no longer fails early on a Monday: its clock is pinned, and the rule it checks (a weekday is the next one after today, never today) is in the README and tested at the Monday edge and across daylight saving. Behavior is unchanged. (fixes #1027)
+- On tmux 3.8 the desk layout is set only when it differs, and putting a layout back no longer moves your focus (fixes #1032). tmux 3.8 prints a window's layout as JSON, which includes the active pane. So every desk layout pass set the layout again, and the two places that save a layout and put it back (a low pane grown for a wake, a small pane grown to answer the account dialog) also jumped back to the pane that was active before. The kit now turns it into the older form before it compares or replays it.
 
 ## v1.0.43 (2026-12-20)
 

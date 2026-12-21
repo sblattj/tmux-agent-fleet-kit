@@ -9,3 +9,4 @@ test_messages_send.py
 test_outbox_living_unclear.py
 test_outbox_trailing_newline.py
 test_side_run.py
+test_tmux_layout_formats.py
