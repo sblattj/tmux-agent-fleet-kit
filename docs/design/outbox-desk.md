@@ -206,6 +206,24 @@ edit time. `whosaid` also needs `status`, whose `written_at` says how fresh whos
 messages, so a newer copy never vouches for an older list. `max_age` (seconds,
 default 120, for whosaid 600, at most 3600) is how old a read may be. `fleet doctor` names the line when it is missing,
 and runs each `status` command once and names one that fails (#904).
+**Jira through the kit's own reader.** With `jira.sender` `mcp` or a command the kit has no read of the issue of its own.
+`fleet outbox jira-replies ISSUE [SINCE]` (`lib/fleet_jira_replies.py`) is one: it makes the rest sender's GETs (`/myself`, then
+the issue's comments newest first, paged, every one since `SINCE` and at least the newest 50) and prints the `fleet` format,
+each message with `id`, `at` (UTC), `own` (the token's own account), `text` (ADF on Cloud, wiki markup on Server), `author`
+and `updated`. Set
+
+```json
+"replies": {"jira": {"command": ["fleet", "outbox", "jira-replies", "{thread}", "{since}"]}}
+```
+
+and give the `jira` block an `auth` (`type` basic with `user`, or bearer; `token` a `keychain:` or `cmd:` reference AUTH
+fills), which the read needs whatever `jira.sender` says. A card shown before the line was added read no chat, so it
+can't be approved; show a new one. It never writes; an error exits 3 with a fixed reason on stderr (a token that doesn't resolve or a
+401 names `fleet auth ask`). A scoped Cloud API token answers only on the Atlassian API gateway,
+`https://api.atlassian.com/ex/jira/<cloud id>`, an address with a path that `jira.api` (an origin) can't hold: put
+`"--api", "<that address>"` in front of `"{thread}"`. The reader uses it for its reads only; `jira.api` stays the site the
+card names and the sender posts to. `fleet outbox read-check --app jira --thread KEY` tries it.
+
 `fleet outbox read-check --app teams --thread ID` proves one chat can be read: it sends, stages and records nothing and
 prints counts and times only.
 

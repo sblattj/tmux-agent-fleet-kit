@@ -1716,6 +1716,17 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   (`mentions-mcp`, copy on the card): the desk hands the MCP Markdown, and nothing proves the tool makes a real mention. Every
   sender refuses an `@Name` no mention covers (#945).
   Add-only is enforced, not just asked: OUTBOX's role guard runs on the Atlassian comment tool and denies `addOrEditJiraIssueComment` whenever its input names a comment id, at any depth. The read-back goes to `jira-posted` through a file or stdin, never in the command text. Caveats: the live MCP round trip is unproven until the first real send (the tests stand in for the desk, and the comment id and read-back are what the desk reports); a Codex OUTBOX loads no Atlassian MCP and is not allowed the two new verbs, so it uses the command form; and only OUTBOX may run `jira-body` and `jira-posted` (the send-role check refuses every other desk; the other roles' guard files don't list them).
+- `jira-replies [--api BASE] ISSUE [SINCE]` (`lib/fleet_jira_replies.py`, dispatched by `bin/fleet` before `fleet_outbox.py`, any role,
+  read only): the kit's own `replies.jira` command. Reads outbox.json's `jira` block (`api`, `deployment`, and `auth`, which it
+  needs whatever `jira.sender` says; `keychain:` or `cmd:` token resolved in-process, Authorization header only), then
+  `GET /rest/api/2/myself` and `GET /rest/api/{3 Cloud|2 Server}/issue/ISSUE/comment?orderBy=-created&startAt=N&maxResults=50`
+  until every comment since SINCE and at least the newest 50 are read (at most 1000; an order Jira didn't keep is read
+  whole, up to 4000, and sorted). Prints `{"chat": ISSUE, "as_of": UTC before the first GET, "messages": [{"id", "at" UTC,
+  "own", "text", "author", "updated"}]}` and exits 0; 2 on usage (a key like ABC-12, SINCE with its zone); 3 when it can't
+  read, with one stderr line `fleet outbox jira-replies: CODE: reason` (CODE from `fleet_jira_send.REASONS` or `settings`,
+  `partial`, `malformed`; `no-token` and `http-401` add the `fleet auth ask` line). `--api BASE`: an https base that may
+  carry a path, such as the Atlassian gateway's `/ex/jira/<cloud id>` (the only address a scoped Cloud token answers on),
+  used for these reads instead of `jira.api`; a bad one exits 2. `replies.fix` suggests it for jira.
 - `mark-sent ID [--version V] [--message MID] [--confirmed]`: the live DECIDE desk, which must pass the shown version, or the
   human's own shell. `--by` is accepted and ignored. Exit 4: the draft changed since the card. From DECIDE it records only on
   one post of the human's own in the chat (`sentProof: chat`; for a Jira draft one comment by the human's own account on its issue,
