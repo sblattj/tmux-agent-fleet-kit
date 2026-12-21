@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 import urllib.request
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.environ.get("ANSWER_CALLER_ROOT") or os.path.dirname(HERE))
@@ -25,6 +26,8 @@ MESH = [sys.executable, os.path.join(LIB, "fleet_mesh.py"), "decision"]
 PICK = [sys.executable, os.path.join(LIB, "fleet_decisions.py"), "pick", "Q1", "a"]
 sys.path.insert(0, HERE)
 from lane_env import without_lane  # noqa: E402
+from no_host_tick import no_host_tick  # noqa: E402
+from own_tmux import kill_own_tmux  # noqa: E402
 
 
 class Base(unittest.TestCase):
@@ -35,6 +38,7 @@ class Base(unittest.TestCase):
         os.makedirs(self.state)
         self.sock = "anscaller-%d-%s" % (os.getpid(), os.path.basename(self.t)[-6:])
         self.env = {k: v for k, v in without_lane(os.environ).items() if not k.startswith("FLEET_")}
+        no_host_tick(self.env, self.t)
         self.env.update(FLEET_STATE=self.state, FLEET_DESK_GOAL=os.path.join(self.state, "desk.goal.json"),
                         FLEET_CONFIG_DIR=os.path.join(self.t, "config"), FLEET_TMUX_SOCKET=self.sock,
                         FLEET_TMUX_SESSION="anscaller", FLEET_ROLES_FILE=os.path.join(self.t, "none.toml"),
@@ -254,9 +258,13 @@ class Panes(Base):
         r = self.tmux("new-session", "-d", "-s", "anscaller", "-x", "80", "-y", "24", "sleep 300",
                       env=dict(self.env, FLEET_ROLE="worker", FLEET_NAME="W9"))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.addCleanup(lambda: self.tmux("kill-server", env=self.env))
+        self.addCleanup(self.stop_tmux)
         pid = self.tmux("list-panes", "-t", "anscaller", "-F", "#{pane_pid} #{pane_id}", env=self.env).stdout.split()
         self.lane(pid[0], pid[1])
+
+    def stop_tmux(self):
+        with mock.patch.dict(os.environ, TMUX_TMPDIR=self.env["TMUX_TMPDIR"]):
+            kill_own_tmux(self.sock)
 
     def lane(self, pid, pane):
         with open(os.path.join(self.state, "roster.json"), "w") as f:
