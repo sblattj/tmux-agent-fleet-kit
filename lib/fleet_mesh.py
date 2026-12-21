@@ -94,6 +94,39 @@ def sender_name():
     return PLAIN_SHELL
 
 
+def acting_name():
+    """Issue #1033: who changes a call or writes to its asker from a command line: $FLEET_NAME when it isn't the
+    desk's, else what the processes above say (lib/fleet_caller.py): the desk, the lane it runs under, or
+    sender_name(). Relayed answers keep the desk's name (fleet_decisions.sender)."""
+    name, desk = os.environ.get("FLEET_NAME"), desk_name()
+    if name and name != desk:
+        return name
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fleet_caller
+    try:
+        if fleet_caller.answer_caller() in ("decide", "decide-unverified"):
+            return desk
+    except fleet_caller.NotAllowed:
+        try:
+            lane = fleet_caller.resolve_caller_lane()[2]
+        except (OSError, subprocess.SubprocessError):
+            lane = None
+        if lane and lane != desk:
+            return lane
+    who = sender_name()
+    return PLAIN_SHELL if who == desk else who
+
+
+def refuse_desk_claim(by, verb):
+    """Issue #1033: only the desk itself acts under the desk's name."""
+    if by == desk_name():
+        who = acting_name()
+        if who != by:
+            raise PermissionError("%s can't %s as %s: only %s itself uses that name" % (who, verb, by, by))
+
+
 # Desk names from before the four-desk rename. A lane launched before it still has FLEET_DECIDE=DECISIONS and
 # FLEET_ROUTE=ORCHESTRATOR in its env, so its decision_open and peer_send name a desk nobody reads. deliver() maps
 # them to the live desk: only when the roster has the successor and no lane under the old name (a fleet that still
@@ -7240,7 +7273,7 @@ def ask_refresh(row, why, frm=None):
     text = ("[refresh %s] %s. Re-check the subject: decision_refresh %s if the call still holds (no such "
             "tool yet? run `fleet decisions refresh-call %s --note ...`), decision_revise %s if anything "
             "moved; the human sees the updated call." % (did, why, did, did, did))
-    sender = frm or os.environ.get("FLEET_NAME") or desk_name()
+    sender = frm or acting_name()
     results = []
     for asker in current_askers(row or {}):
         try:
@@ -7262,8 +7295,10 @@ def t_decision_refresh(args):
     if row is None:
         raise ValueError("no such decision: %s" % did)
     askers = current_askers(row)
-    if by not in askers and by != desk_name():
+    human = by == PLAIN_SHELL and not _MCP_CALL[0] and human_caller()  # issue #1033: the human's own shell, by its name
+    if by not in askers and by != desk_name() and not human:
         raise ValueError("%s is %s's call: only its asker or the desk refreshes it" % (row.get("id"), ", ".join(askers)))
+    refuse_desk_claim(by, "refresh a call")
     if row.get("status") != "open":
         raise closed_error(row)
     st = _stale()
@@ -7288,7 +7323,7 @@ def t_decision_refresh(args):
         if any(r.get(k) != row.get(k) for k in ("question", "options", "claims", "subject", "refreshedAt")):
             raise ValueError("%s changed while it was being re-checked; retry the refresh" % r["id"])
         askers = current_askers(r)
-        if by not in askers and by != desk_name():
+        if by not in askers and by != desk_name() and not human:
             raise Refused("%s moved to %s while it was being re-checked" % (r["id"], ", ".join(askers)))
         if pin and len(askers) > 1:
             prior = r.get("subject") or {}
@@ -8663,6 +8698,7 @@ def t_decision_revise(args):
     askers = current_askers(row) if row is not None else []
     if row is not None and by not in askers and by != desk_name():
         raise revise_refusal(row, askers)
+    refuse_desk_claim(by, "revise a call")
     outbox_numbers(by, str(args.get("question") or ""), why,
                    json.dumps([args.get("options"), args.get("claims")], ensure_ascii=False),
                    str(args.get("summary") or ""))

@@ -622,3 +622,4 @@ test_long_typed_text.py	250.0
 test_send_pictures.py	42.0
 test_fleet_as_argv.py	0.4
 test_answer_caller.py	11.0
+test_real_caller_name.py	8.0

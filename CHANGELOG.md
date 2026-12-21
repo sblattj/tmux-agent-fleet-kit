@@ -7,6 +7,7 @@
 - Recording an answer to a call now checks which program really started the command, not only its settings (fixes #1034). A lane, a schedule job or a tick hook is refused, and so is a caller whose parent processes can't be read. Answering in DECIDE, a terminal, a pane, the info pane, the page and Fleet UI works as before.
   - Each new answer keeps how its caller was identified: `answerCaller` on the call and `caller` in the decisions log. INTERFACES.md lists the values.
   - It can't stop a program that runs as you from writing the files directly.
+- Closing, refreshing or revising a call from a shell no longer goes down as DECIDE's doing (fixes #1033). The call keeps the real caller, `plain-shell` for your own terminal, and the note to the asker is signed the same. `refresh-call --by` and `revise --by` take DECIDE's name only from DECIDE. DECIDE is now told when someone else revises a call. An answer still reaches its asker from DECIDE; `caller` in the decisions log says who gave it.
 - `fleet send` and `fleet relay send` from a shell that is not a lane now sign as `plain-shell`, not ROUTE, so such a message no longer restarts a lane waiting on ROUTE; the PR loop's wake signs as `pr-loop` (#1029).
 
 ## v1.0.43 (2026-12-20)

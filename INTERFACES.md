@@ -1026,12 +1026,19 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
   `overtakenReason`, `overtakenBy` and `overtakenAt`; `answer` and `answeredAt` stay empty, no `decisions[]` entry and no
   `decisions-log.jsonl` row is written, nothing is forwarded. No pick gate and no subject read. Open duplicates of the
   question close with it, as for a pick. Each asker and relay target gets one inbox line `[overtaken Qn by X] closed, not
-  an answer and not an approval: <why>` through `fleet_mesh.inbox_note`, which never reopens, wakes or re-arms a lane (a
+  an answer and not an approval: <why>`, signed by X (the real caller, below), through `fleet_mesh.inbox_note`, which never reopens, wakes or re-arms a lane (a
   `NAME@FLEET` target is not told). `decision_answer`, `pick`, `desk.sh answer|elsewhere|amend|take|check`, `decision mark`,
   `decision_refresh` and `decision_revise` refuse the call afterwards; `ask --wait` exits 3. `decision_list` takes
   `status: "overtaken"`. `fleet-goal wait` reads the store and prints `NOT WAITING: Qn was closed as overtaken, not
   answered: <why>` (exit 1, no marker); `fleet tick` prints `OVERTAKEN <lane>: ...` for a lane whose wait marker names
   one, with what it still waits on.
+- The real caller (issue #1033, `fleet_mesh.acting_name`): `overtakenBy`, `refreshedBy` and a revision's `by`, and the
+  sender of `[overtaken Qn]`, `[revised Qn]`, `[refresh Qn]`, the join note and the note that a call was answered elsewhere,
+  are whoever ran the command: `$FLEET_NAME`, `$FLEET_DECIDE` only when the processes above are really the desk, else the
+  lane found above, else `plain-shell`. `refresh-call --by`, `revise --by` and `from` refuse the desk's name from anyone
+  else. The human in their own shell may refresh or revise any call, stored as `plain-shell`; the desk is told of a
+  revision it didn't make. A relayed answer and its log row's `by` keep the desk's name, which `pr_grant`, the TASK
+  forward and `watch_repos` match on; `caller` on the log row says who gave it. Rows written before this keep their names.
 - `decision_refresh {id, note?, ttl?, recheckAfter?, subject?}`: the asker (or the desk) says the open call still holds.
   It re-pins the subject (a failed read refuses), sets `refreshedAt`/`refreshedBy`, drops `recheckAfter` unless given,
   appends `refreshes[]` and tells the other side `[refreshed Qn by X] still holds ...`. `decision_revise` also sets

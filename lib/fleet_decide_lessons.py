@@ -172,7 +172,7 @@ def tell_route(exc):
     key = "decide-lessons-" + hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
     try:
         mesh.append_once(mesh._inbox_path(to), {
-            "id": key, "at": mesh.now(), "from": os.environ.get("FLEET_NAME") or mesh.desk_name(), "to": to,
+            "id": key, "at": mesh.now(), "from": mesh.sender_name(), "to": to,
             "text": text}, "id")
     except OSError:
         pass
