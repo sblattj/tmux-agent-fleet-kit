@@ -261,7 +261,7 @@ test_live_intake.py	97.3
 test_live_nudge.py	22.7
 test_local_model_opencode.sh	6.8
 test_local_model_remote.sh	4.9
-test_login_env_drift.sh	14.2
+test_login_env_drift.sh	22.0
 test_loopback_httpd.py	2.1
 test_ls_one_pass.sh	3.6
 test_mcp_direct.sh	10.6

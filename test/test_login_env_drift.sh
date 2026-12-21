@@ -42,7 +42,7 @@ ZSH=$(command -v zsh || true)
 if [ -z "$ZSH" ]; then echo "SKIP test_login_env_drift: no zsh on this box"; exit 0; fi
 # the decoy shell: its HOME, its account shell, and only these files
 export HOME=$T/home SHELL=$ZSH FLEET_ACCOUNT_SHELL=$ZSH
-unset ZDOTDIR BASH_ENV
+unset ZDOTDIR BASH_ENV CDP_BROWSER_APP  # #1031: the cases below start with no browser named anywhere
 export FLEET_LOGIN_ENV=TAFK_DRIFT_VAR
 rc() { printf 'export TAFK_DRIFT_VAR=%s\n' "$1" > "$HOME/.zshrc"; }
 
@@ -113,5 +113,36 @@ rc new
 lane LENV7 TAFK_DRIFT_VAR=old "FLEET_LOGIN_ENV_FOUND=ok
 TAFK_DRIFT_VAR=handed"
 t "#845: a handed-down answer (desks up asks once) is used as is" test "$GOT" = TAFK_DRIFT_VAR=handed
+
+# ---- #1031: the default list (CDP_BROWSER_APP), as a box runs it. No browser set up: nothing on screen about it
+D=(-u FLEET_LOGIN_ENV)
+FAILED="FLEET_LOGIN_ENV_FOUND=fail no shell answered within 1 s"  # what desks up hands each desk after a slow shell
+NONE="CDP_BROWSER_APP is not set for this lane"
+printf 'true\n' > "$HOME/.zshrc"
+lane NB1 "${D[@]}"
+t "#1031: no browser set up, shell answers: silent" hasnt "$ERR" "CDP_BROWSER_APP"
+printf 'sleep 60\n' > "$HOME/.zshrc"
+lane NB2 "${D[@]}" FLEET_LOGIN_ENV_TIMEOUT=1
+t "#1031: no browser set up, hung shell: silent" hasnt "$ERR" "CDP_BROWSER_APP"
+t "#1031: the failed read still lands in the fleet log" grep -q "WARN NB2: could not read CDP_BROWSER_APP" "$FLEET_STATE/log/fleet.log"
+lane NB3 "${D[@]}" "$FAILED"
+t "#1031: no browser set up, the failed answer desks up hands down: silent" hasnt "$ERR" "CDP_BROWSER_APP"
+lane NB4 "${D[@]}" "$FAILED" -- --needs browser
+t "#1031: --needs browser with no browser named warns" has "$ERR" "WARN NB4: --needs browser, but $NONE"
+printf 'true\n' > "$HOME/.zshrc"
+lane NB5 "${D[@]}" -- --needs browser
+t "#1031: --needs browser warns when the shell answers without it too" has "$ERR" "WARN NB5: --needs browser, but $NONE"
+lane NB6 "${D[@]}" -- --needs browser --env CDP_BROWSER_APP=edge
+t "control: --env names the browser: no warning" hasnt "$ERR" "$NONE"
+printf 'export CDP_BROWSER_APP=edge\n' > "$HOME/.zshrc"
+lane NB7 "${D[@]}" -- --needs browser
+t "control: the shell names the browser: no warning" hasnt "$ERR" "$NONE"
+tmux -L "$FLEET_TMUX_SOCKET" set-environment -g CDP_BROWSER_APP vivaldi
+lane NB8 "${D[@]}"
+t "#1031: a real shell and server mismatch still warns" has "$ERR" "CDP_BROWSER_APP is 'vivaldi' in the fleet tmux server but 'edge' in your shell"
+lane NB9 "${D[@]}" "$FAILED" -- --needs browser
+t "#1031: a browser in use and a failed read still warns" has "$ERR" "could not read CDP_BROWSER_APP from your shell"
+t "control: the server names the browser: no missing-name warning" hasnt "$ERR" "$NONE"
+tmux -L "$FLEET_TMUX_SOCKET" set-environment -gu CDP_BROWSER_APP
 
 [ "$FAILS" = 0 ] && echo "ALL PASS test_login_env_drift" || { echo "$FAILS FAIL(S) test_login_env_drift"; exit 1; }

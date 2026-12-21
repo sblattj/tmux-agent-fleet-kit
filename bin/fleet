@@ -2405,7 +2405,9 @@ export GH_BROWSER=$q_bg"
   # export what it sets here, before the --env lines, so an --env still wins. When the server holds another value, say
   # so with the fix for the panes the kit does not start. The kit never changes the server's env for these (it only
   # clears a static credential, server_cred_clear, issue #875). A shell that
-  # does not answer leaves the lane on the server's value, with a warning.
+  # does not answer leaves the lane on the server's value, with a warning; with the default list and no value anywhere
+  # no browser is set up here, so that one goes to the fleet log only (#1031).
+  local lbrowser=
   if [ "$transport" = tmux ]; then
     [ -n "$login_found" ] || login_found=$(python3 "$ROOT/lib/fleet_login_env.py" probe) || true
     local lline lk lv lserver lmsg lset
@@ -2416,6 +2418,7 @@ export GH_BROWSER=$q_bg"
           lk=${lline%%=*} lv=${lline#*=} lset=0
           for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != "$lk" ] || lset=1; done
           [ "$lset" = 0 ] || continue
+          [ "$lk" != CDP_BROWSER_APP ] || lbrowser=$lv
           userexp="$userexp
 export $lk=$(printf '%q' "$lv")"
           lserver=$(launch_config_env "$lk")
@@ -2427,9 +2430,15 @@ export $lk=$(printf '%q' "$lv")"
         done <<< "$login_found" ;;
       *)
         lmsg="WARN $name: could not read ${FLEET_LOGIN_ENV:-CDP_BROWSER_APP} from your shell (${login_found#fail }); the lane keeps the fleet tmux server's values"
-        printf '%s\n' "$lmsg" >&2
+        [ -z "${FLEET_LOGIN_ENV+x}" ] && [ -z "$(launch_config_env CDP_BROWSER_APP)" ] || printf '%s\n' "$lmsg" >&2
         [ "$dry" = 1 ] || flog "$lmsg" ;;
     esac
+  fi
+  # issue #1031: a browser lane is where a missing name matters. The shell's answer, else what the pane gets (--env too).
+  if [ "$browser_needed" = 1 ] && [ -z "${lbrowser:-$(launch_config_env CDP_BROWSER_APP)}" ]; then
+    lmsg="WARN $name: --needs browser, but CDP_BROWSER_APP is not set for this lane, so nothing names the browser to start (set it in your shell files, or pass --env CDP_BROWSER_APP=NAME)"
+    printf '%s\n' "$lmsg" >&2
+    [ "$dry" = 1 ] || flog "$lmsg"
   fi
   for i in ${CAK[@]+"${!CAK[@]}"}; do userexp="$userexp
 export ${CAK[$i]}=$(printf '%q' "${CAV[$i]}")"; done
