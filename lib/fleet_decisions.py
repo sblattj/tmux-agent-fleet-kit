@@ -2062,16 +2062,21 @@ def _settle_task(cid, tmeta, verbatim, kind, options):
     return res, notes
 
 
-OLD_PANE_AGE = datetime.timedelta(days=7)  # younger than this, an answer with no sender may still be waiting on us
+def _moved_to_1_0():
+    """When this box's old desks saved their work on the move to 1.0 (UTC), or None when no move is recorded."""
+    saved = _read_json(os.path.join(mesh.state_dir(), "migration-1.0", "saved-work.json"), {})
+    return mesh._stale().parse_iso(saved.get("savedAt")) if isinstance(saved, dict) else None
 
 
 def _old_pane_choice(row, line):
-    """Issue #1044: the choice of an answer the old desk pane or page recorded long ago, or None when that can't be
-    told. Its log line has no sender (`by`, `deliveryId`) and says what the call says."""
+    """Issue #1044: the choice of an answer the old desk pane or page recorded, or None when that can't be told. Old
+    means answered before this box's move to 1.0: a later answer with no sender is never settled here. The log line
+    has no sender (`by`, `deliveryId`) and says what the call says."""
     if not line or line.get("by") or line.get("deliveryId") or line.get("verbatim") != row.get("answer"):
         return None
     at = mesh._stale().parse_iso(row.get("answeredAt"))
-    if not at or datetime.datetime.now(datetime.timezone.utc) - at < OLD_PANE_AGE:
+    moved = _moved_to_1_0()
+    if not at or not moved or at >= moved:
         return None
     kind = row.get("answerKind") or line.get("kind") or "desk"
     choice = choice_of(row.get("answer"), build_options(row.get("options") or []), kind)

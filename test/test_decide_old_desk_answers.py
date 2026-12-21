@@ -1,6 +1,6 @@
 """Issue #1044: a task call answered long ago in the old desk pane is settled once by intake, with nothing sent or
 started. The old pane's answers-log line has no `by`, so intake refused it on every run and said to ask again. An
-answer that is unclear, recent, from someone else or not in the log keeps showing. Every test runs on a temp
+answer that is unclear, newer than the move, from someone else or not in the log keeps showing. Every test runs on a temp
 FLEET_STATE with stub binaries (the test_decisions harness). Run: python3 -m unittest test/test_decide_old_desk_answers.py
 """
 import json
@@ -12,10 +12,22 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_decisions import DeskBase, mesh  # noqa: E402
 
 LONG_AGO = "2026-09-01T10:00:00Z"
+MOVED = "2026-10-01T10:00:00Z"  # this box's move to 1.0
+SINCE = "2026-11-01T10:00:00Z"  # weeks old, but after the move
 YES = "a: yes: start a writing lane"
 
 
 class OldDeskAnswers(DeskBase):
+    def setUp(self):
+        super().setUp()
+        self.moved(MOVED)
+
+    def moved(self, at):
+        d = os.path.join(self.state, "migration-1.0")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "saved-work.json"), "w") as f:
+            json.dump({"savedAt": at}, f)
+
     def open_call(self, n):
         line = 'TASK-CANDIDATE mail:thread-%d:msg-%d acme/widget#%d "add widget number %d" -' % (n, n, n, n)
         p = self.intake(line)
@@ -83,7 +95,9 @@ class OldDeskAnswers(DeskBase):
     def test_an_unclear_or_unproven_answer_keeps_showing(self):
         cases = {
             "own words": dict(verbatim="maybe, after the release"),
-            "answered just now": dict(verbatim=YES, at=mesh.now()),
+            "new, no sender": dict(verbatim=YES, at=mesh.now()),
+            "no sender, after the move": dict(verbatim=YES, at=SINCE),
+            "no sender from the page, after the move": dict(verbatim=YES, at=SINCE, via="ui", kind="pick"),
             "a named lane": dict(verbatim=YES, by="other-lane"),
             "own words from the old page": dict(verbatim="yes but not this week", via="ui", kind="own"),
             "not in the log": dict(verbatim=YES, log=False),
@@ -102,6 +116,14 @@ class OldDeskAnswers(DeskBase):
                     self.assertFalse(shown[cid]["forwarded"])
                     self.assertNotIn("settledAt", self.meta()[cid])
         self.assertEqual(self.task_msgs(), [])
+
+    def test_without_a_recorded_move_nothing_counts_as_old(self):
+        os.remove(os.path.join(self.state, "migration-1.0", "saved-work.json"))
+        cid = self.open_call(1)
+        self.answer(cid, YES)
+        for _ in (1, 2):
+            self.assertTrue(self.run_intake()[cid]["notes"])
+            self.assertNotIn("settledAt", self.meta()[cid])
 
     def test_a_call_never_answered_stays_open(self):
         cid = self.open_call(1)
