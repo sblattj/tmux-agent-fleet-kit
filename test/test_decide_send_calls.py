@@ -9,6 +9,9 @@ import urllib.error
 import urllib.request
 
 import test.test_decide_send as desk
+from test.lane_env import run_as_person
+
+run_as_person()  # issue #1034: a lane can't start the page or answer on it, so no lane may be above these tests
 
 ROOT, FLEET = desk.ROOT, desk.FLEET
 
