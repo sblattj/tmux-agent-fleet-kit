@@ -4,6 +4,7 @@
 Every check goes through the real entry point (bin/fleet side ...). Stub children are `sleep` processes.
 """
 import concurrent.futures
+import fcntl
 import json
 import os
 import shutil
@@ -161,7 +162,7 @@ class SideTest(unittest.TestCase):
                 os.environ["FLEET_STATE"] = old
 
     def test_reads_never_lose_rows_while_a_writer_rewrites_the_store(self):
-        # Writers truncate and rewrite sides.jsonl in place under LOCK_EX; an unlocked read in between saw no rows,
+        # Writers truncated and rewrote sides.jsonl in place; an unlocked read in between saw no rows,
         # and a watcher took its run for gone and never told the parent. Before the fix about 1 read in 3 lost it.
         old = os.environ.get("FLEET_STATE")
         os.environ["FLEET_STATE"] = self.state
@@ -190,6 +191,68 @@ class SideTest(unittest.TestCase):
                 os.environ.pop("FLEET_STATE", None)
             else:
                 os.environ["FLEET_STATE"] = old
+
+    def _side(self):
+        old = os.environ.get("FLEET_STATE")
+        os.environ["FLEET_STATE"] = self.state
+        self.addCleanup(lambda: os.environ.pop("FLEET_STATE") if old is None
+                        else os.environ.__setitem__("FLEET_STATE", old))
+        import fleet_side as side
+        return side
+
+    def writer(self, code, *args):
+        p = subprocess.Popen([sys.executable, "-c", "import sys\nsys.path.insert(0, sys.argv[1])\n"
+                              "import fleet_side as side\n" + code, os.path.join(ROOT, "lib")] + list(args),
+                             env=self.env, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (p.kill(), p.wait(), p.stdout.close()))
+        return p
+
+    def test_a_reader_without_the_lock_never_finds_the_store_short(self):
+        # jq in bin/fleet-desks-restart, lib/fleet_lane_view.py and others read with no lock: they must see the old
+        # rows or the new rows (#1035). Truncate-then-write showed them an empty file in about 1 read in 3.
+        side = self._side()
+        for _ in range(20):
+            side.start(parent="L", host="codex", pid=self.child.pid, bound="5m")
+        w = self.writer("for i in range(3000):\n"
+                        "    side.update('S%d' % (i % 20 + 1), lambda r: dict(r, n=r.get('n', 0) + 1))\n")
+        reads = 0
+        while w.poll() is None:
+            with open(side.path()) as f:
+                text = f.read()
+            reads += 1
+            self.assertEqual(text.count("\n"), 20, "read %d found %d rows" % (reads, text.count("\n")))
+        self.assertEqual(w.wait(timeout=60), 0)
+        self.assertGreater(reads, 100)
+        self.assertEqual(sum(r.get("n", 0) for r in side.rows()), 3000)
+
+    def test_two_writers_at_once_lose_no_row(self):
+        side = self._side()
+        code = ("for i in range(150):\n    side._flock_rw(lambda rows: (rows + [{'id': sys.argv[2] + str(i)}], None))\n")
+        ws = [self.writer(code, n) for n in ("a", "b", "c")]
+        for w in ws:
+            self.assertEqual(w.wait(timeout=60), 0)
+        self.assertEqual(len({r["id"] for r in side.rows()}), 450)
+
+    def test_a_rewrite_keeps_the_file_mode(self):
+        side = self._side()
+        row = side.start(parent="L", host="codex", pid=self.child.pid, bound="5m")
+        for mode in (0o640, 0o600, 0o664):
+            os.chmod(side.path(), mode)
+            side.update(row["id"], lambda r: dict(r, n=mode))
+            self.assertEqual(os.stat(side.path()).st_mode & 0o777, mode)
+
+    def test_a_writer_from_older_code_still_excludes_this_one(self):
+        # An agent or watcher started before an update locks sides.jsonl itself, not the lock file.
+        side = self._side()
+        side.start(parent="L", host="codex", pid=self.child.pid, bound="5m")
+        with open(side.path(), "a+") as old:
+            fcntl.flock(old.fileno(), fcntl.LOCK_EX)
+            w = self.writer("print('ready', flush=True)\nside.update('S1', lambda r: dict(r, n=1))\n")
+            self.assertEqual(w.stdout.readline(), "ready\n")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                w.wait(timeout=1)
+        self.assertEqual(w.wait(timeout=30), 0)
+        self.assertEqual(side.get("S1")["n"], 1)
 
 
 if __name__ == "__main__":

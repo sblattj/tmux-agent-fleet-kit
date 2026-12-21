@@ -8,8 +8,8 @@ Python 3.9+ stdlib only. See INTERFACES.md ("Side runs") for the contract.
               | ls [--parent NAME] [--json]
               | show ID
 
-Store: $FLEET_STATE/sides.jsonl, one row per run, rewritten under an exclusive flock (fleet_probe._flock_rw
-pattern). Not roster.json: that file has its own lock (lib/fleet_roster.sh and lib/fleet_roster.py, issue #224).
+Store: $FLEET_STATE/sides.jsonl, one row per run, replaced whole by a rename under an exclusive flock on
+sides.jsonl.lock (#1035). Not roster.json: that file has its own lock (lib/fleet_roster.sh and lib/fleet_roster.py, issue #224).
 Later side-run modules (fleet_side_watch.py, fleet_side_run.py, fleet_side_ach.py) import the API below and add a
 subcommand with one COMMANDS line.
 """
@@ -44,13 +44,18 @@ def path():
 
 
 def _flock_rw(fn):
-    """Run fn(rows) -> (rows|None, result) under an exclusive lock on sides.jsonl; rewrite it when rows is not None.
-    Same pattern as lib/fleet_probe.py _flock_rw."""
+    """Run fn(rows) -> (rows|None, result) under an exclusive lock; replace sides.jsonl when rows is not None.
+
+    The new rows go to a temporary file that is renamed over the store, so a reader with no lock (jq, the lane view)
+    sees the old rows or the new rows, never none (#1035). The writers' lock is sides.jsonl.lock, which is never
+    replaced; the store is opened only once that is held, so it is the current file. The store is locked too, for
+    a process started before an update that still locks it alone and rewrites it in place."""
     p = path()
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "a+") as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        try:
+    with open(p + ".lock", "a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)  # both locks drop when the files close
+        with open(p, "a+") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
             f.seek(0)
             rows = []
             for ln in f.read().split("\n"):
@@ -61,13 +66,25 @@ def _flock_rw(fn):
                         pass
             out, res = fn(rows)
             if out is not None:
-                f.seek(0)
-                f.truncate()
-                f.write("".join(json.dumps(r) + "\n" for r in out))
-                f.flush()
+                _replace(p, "".join(json.dumps(r) + "\n" for r in out), os.fstat(f.fileno()).st_mode & 0o7777)
             return res
-        finally:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+def _replace(p, text, mode):
+    """Put `text` at `p` in one step, keeping `mode`. Only the holder of the writers' lock calls it."""
+    tmp = p + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(f.fileno(), mode)  # the umask, or a temp file left by a crash, must not set the mode
+            f.write(text)
+        os.replace(tmp, p)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _now():
@@ -220,7 +237,7 @@ def end(id, status="done", exit=None):
 
 
 def rows(parent=None):
-    out = mesh._parse_lines_locked(path())  # the writer rewrites in place; see _parse_lines_locked
+    out = mesh._parse_lines(path())
     return [r for r in out if parent is None or r.get("parent") == parent]
 
 

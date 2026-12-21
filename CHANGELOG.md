@@ -30,6 +30,7 @@
 
 - The calendar jobs keep why a source failed (fixes #1036). A later clean run used to erase it. Each source now keeps its last failure and its time, as do the forward's own failures (a send, the relay config) and a calendar job stopped at its time limit, and `fleet schedule status` and `fleet inbox calendar forward status` show it with its age. The source's current state is still its latest run's.
 - `fleet inbox poll` keeps why a source failed (fixes #1039). Each mail, chat or other source keeps the kind of its last failure and the time, never the exporter's own words, and `fleet inbox sources accepted` shows it with its age. The relay refuses these lines and the file.
+- A read of `$FLEET_STATE/sides.jsonl` never finds it empty during a rewrite (fixes #1035). The new rows are renamed over the store, and writers lock `sides.jsonl.lock`. The two-relay test's leak check no longer fails by chance when random ciphertext spells `hub` (fixes #1037).
 
 ## v1.0.43 (2026-12-20)
 
