@@ -2873,6 +2873,7 @@ $(printf '%s\n' "$procs" | awk -F '\t' '{ print "  pid " $1 ": " substr($3, 1, 1
     '{status:"parked",launchPending:false,parkedAt:$at,resume:$r,goalState:$gs,lastActive:$last} + $capture + (if $c then {compactedAt:$c} else {} end) + (if $idp then {idleParked:true} else {} end) + (if $night then {nightParked:true} else {} end)')"
   [ -z "$(roster_get "$name" parkLeft)" ] || roster_merge "$name" '{"parkLeft":null}'
   rm -f "${STATE:?}/parking/${name:?}"
+  rm -f "${STATE:?}/launch/${name:?}.mcp.json"  # issue #1024: a reopen writes it again
   flog "$name parked pane=$pane goal=$gs${ended:+ leftover=${ended# }}"
   echo "OK parked $name goal=$gs resume=${res:-none}${ended:+ (ended leftover pid ${ended# })}"
   park_unmet_notice "$name" "$gs" "$night"
@@ -3236,9 +3237,8 @@ cmd_reopen() {
   local rneeds; rneeds=$(roster_get "$name" needs)
   [ -z "$rneeds" ] || set -- "$@" --needs "$rneeds"
   # issue #4: the lane's --env set from its last launch record, reapplied on both resume and --fresh
-  local kv
   if [ -s "$STATE/launch/$name.launch.json" ]; then
-    while IFS= read -r -d '' kv; do set -- "$@" --env "$kv"; done < <(jq -j '(.env // {}) | del(.FLEET_GOAL_FILE) | to_entries[] | "\(.key)=\(.value)\u0000"' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
+    set -- "$@" --saved-env  # issue #1024: the launch reads the values itself; as --env they would be on its command line
     # issue #87: the lane's direct MCP choice (--mcp / --mcp-only), reapplied on --fresh too
     local madd monly
     madd=$(jq -r '.mcp.add // ""' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
@@ -3495,6 +3495,7 @@ cmd_retire() { # issue #710: close a parked or stopped worker's dead wait; it st
   mkdir -p "$d" || die "could not make $d"
   jq --arg n "$name" '.[$n]' "$ROSTER" > "$d/roster-entry-before.json" || die "could not archive $name's roster row"
   rm -f "${STATE:?}/goal-wait/.${name:?}.owed"  # issue #902: nothing is owed to a retired lane
+  rm -f "${STATE:?}/launch/${name:?}.mcp.json"  # issue #1024: the direct servers' env values go with the lane
   [ ! -e "$marker" ] || mv "$marker" "$d/goal-wait.json" || die "could not archive $marker"
   [ ! -e "$landing" ] || mv "$landing" "$d/landing-screen.txt" || die "could not archive $landing"
   before=$status

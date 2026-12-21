@@ -20,6 +20,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import sys
 
 PLUGIN_SERVER = "plugin:fleet:fleet"
@@ -96,6 +97,16 @@ def twice_tmux(path):
     for line in text.splitlines():
         if "--plugin-dir" in line and "--mcp-config" in line and "--strict-mcp-config" not in line:
             cfg = line.split("--mcp-config", 1)[1].split(" --", 1)[0]
+            try:
+                words = shlex.split(cfg)
+            except ValueError:
+                words = []
+            if len(words) == 1 and not words[0].lstrip().startswith("{"):  # issue #1024: a 0600 file path
+                try:
+                    with open(words[0], errors="replace") as fh:
+                        cfg = fh.read()
+                except OSError:
+                    cfg = ""
             if MESH.search(cfg):
                 return True
     return False

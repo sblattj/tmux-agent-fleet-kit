@@ -9,6 +9,13 @@
   - It can't stop a program that runs as you from writing the files directly.
 - Closing, refreshing or revising a call from a shell no longer goes down as DECIDE's doing (fixes #1033). The call keeps the real caller, `plain-shell` for your own terminal, and the note to the asker is signed the same. `refresh-call --by` and `revise --by` take DECIDE's name only from DECIDE. DECIDE is now told when someone else revises a call. An answer still reaches its asker from DECIDE; `caller` in the decisions log says who gave it.
 - `fleet send` and `fleet relay send` from a shell that is not a lane now sign as `plain-shell`, not ROUTE, so the name alone no longer restarts a waiting lane (a call id or `[answer ID]` in the text still does). The PR loop's scheduled wake signs as `pr-loop`: it still restarts a loop lane held on something outside the fleet, but no longer one held on ROUTE (#1029).
+- A direct MCP server's `env` values from `mcp.json` no longer show on a lane's command line (fixes #1024). Claude lanes got them inside `--mcp-config` and codex lanes inside `-c mcp_servers.<name>.env`, so any local `ps` could read a key held there for as long as the lane ran.
+  - They now sit in `launch/<name>.mcp.json`, a file only you can read. Claude is given its path. A codex lane's server starts through the new `lib/fleet_mcp_env.py`, which reads the values and then becomes the server. Stop, park and forget delete the file.
+  - Claude lanes over ACP get their servers on stdin, and the ACP host's config file is readable only by you.
+  - `--dry-run` shows `<hidden>` in place of each value.
+  - Checked with the real claude and codex in tmux lanes: the server got the value and no command line showed it. Not checked with a live ACP lane; its config is covered by tests only.
+  - `--env` values: the launch no longer passes them to its short-lived helpers as arguments, and `fleet reopen` no longer puts them on the new launch's command line. The launch script and `launch/<name>.launch.json`, which hold them, are now readable only by you. That stays so after a move, a reopen and an account dialog. What you type yourself in `fleet launch --env KEY=VALUE` still shows in `ps` while that launch runs, so give a key to a lane from `FLEET_PRELAUNCH_HOOK` instead.
+  - Lanes already running keep the old command line until they are reopened.
 
 ## v1.0.43 (2026-12-20)
 

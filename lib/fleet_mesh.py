@@ -232,12 +232,15 @@ def _append_line(path, line):
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
-def _atomic_write(path, text):
+def _atomic_write(path, text, private=False):
+    """Replace `path` with `text`. private: 0600 from the first byte (issue #1024), else the umask's mode."""
     d = os.path.dirname(path)
     _ensure_write_dir(path)
     tmp = os.path.join(d, ".%s.%d.tmp" % (os.path.basename(path), os.getpid()))
     try:
-        with open(tmp, "w") as f:
+        with open(tmp, "w", opener=lambda p, fl: os.open(p, fl, 0o600 if private else 0o666)) as f:
+            if private:
+                os.fchmod(f.fileno(), 0o600)  # a leftover temp file keeps its old mode
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
@@ -343,6 +346,12 @@ def has_mesh(name, entry):
                 rec = f.read()
             if "fleet_mesh.py" in rec or "--plugin-dir" in rec:
                 return True
+        except OSError:
+            pass
+        try:  # issue #1024: with direct servers the --mcp-config is this 0600 file, not inline JSON
+            with open(os.path.join(state_dir(), "launch", "%s.mcp.json" % name)) as f:
+                if "fleet_mesh.py" in f.read():
+                    return True
         except OSError:
             pass
         doc = _read_json(os.environ.get("FLEET_CLAUDE_JSON") or os.path.join(home, ".claude.json"))

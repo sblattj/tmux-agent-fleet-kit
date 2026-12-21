@@ -32,7 +32,8 @@ switches compaction off or sets a window above the cap can't be overridden for t
       CLAUDE_CODE_AUTO_COMPACT_WINDOW or autoCompactWindow above 200000 + 33000; else exit 0. An MDM profile,
       registry policy or server-managed policy is not read.
 
-  fleet_compact_cap.py env KEY VALUE [--agy-default N] [--cli C]
+  fleet_compact_cap.py env KEY [VALUE] [--agy-default N] [--cli C]
+      VALUE is read from stdin when it is left out; the launch does that, so no value is on a command line (#1024).
       prints the value the lane gets (VALUE itself when it is under the cap or KEY is another variable); a lowered
       value prints a `fleet compact:` warning on stderr (the launch log). Exit 0, or 3 for a refused value.
 """
@@ -202,6 +203,8 @@ def main(argv):
                 cli = v
             else:
                 agy_default = v
+    if len(a) == 2 and a[0] == "env":  # issue #1024: the launch pipes the value in, so it is not on a command line
+        a.append(sys.stdin.read())
     if len(a) != 3 or a[0] != "env":
         sys.stderr.write(__doc__)
         return 2

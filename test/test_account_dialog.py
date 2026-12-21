@@ -206,6 +206,7 @@ class CopyModeUnit(unittest.TestCase):
             self.assertEqual(row["legacyLaneSession"], "old-sid")
             with open(os.path.join(td, "launch", "w1.launch.json")) as f:
                 self.assertEqual(json.load(f)["sessionId"], "new-sid")
+                self.assertEqual(os.fstat(f.fileno()).st_mode & 0o777, 0o600, "it holds --env values (#1024)")
             self.assertEqual(rearmed, [("DECIDE", "w1", "new-sid")])
 
     def test_pane_claude_session_finds_child_process_under_wrapper_pid(self):

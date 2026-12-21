@@ -302,6 +302,8 @@
 #                                 Artifact keeps the Artifact tool, which every claude lane and desk starts without
 #                                 (about 8k tokens, fleet artifact-tool, #976); "all" does not cover it. A desk keeps
 #                                 it with --env CLAUDE_CODE_DISABLE_ARTIFACT=0
+#   --saved-env                   take the --env set stored by the lane's last launch (fleet reopen passes this, so no value
+#                                 is on a command line); an --env on the same call replaces the whole set
 #   --env KEY=VALUE               repeatable: an export line in the window script (VALUE shell-quoted, KEY an env
 #                                 name, not one fleet sets itself). Stored in launch/<name>.launch.json; a resume
 #                                 with no --env reapplies the stored set, and fleet reopen passes it again. The
@@ -789,14 +791,38 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
   extra="$extra FLEET_TRANSPORT=acp"
   # issue #498: the prompt goes in as JSON on stdin. Not jq -Rs: it breaks a multi-byte character at a buffer's edge
   acpcfg=$(printf '%s' "$prompt" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8", "replace")))' \
-    | jq --argjson argv "$argv" --arg cwd "$dir" --argjson mcp "$mcp" --argjson cfg "$acfg" --arg mode "$amode" \
+    | jq --argjson argv "$argv" --arg cwd "$dir" --slurpfile mcp <(printf '%s' "$mcp") --argjson cfg "$acfg" --arg mode "$amode" \
     --arg sid "$([ "$resume" = 1 ] && printf '%s' "$sid")" --arg cli "$cli" --arg name "$name" \
-    --arg role "$role" --argjson meta "$meta" --argjson req "$req" '. as $prompt | {name:$name, cli:$cli, role:$role, meta:$meta, argv:$argv, cwd:$cwd, mcpServers:$mcp, config:$cfg, requireConfig:$req, mode:(if $mode=="" then null else $mode end),
+    --arg role "$role" --slurpfile meta <(printf '%s' "$meta") --argjson req "$req" '. as $prompt | {name:$name, cli:$cli, role:$role, meta:$meta[0], argv:$argv, cwd:$cwd, mcpServers:$mcp[0], config:$cfg, requireConfig:$req, mode:(if $mode=="" then null else $mode end),
       sessionId:(if $sid=="" then null else $sid end), loadMethod:"session/load", prompt:(if $prompt=="" then null else $prompt end)}')
   [ "$cli" != kiro ] || acp_kiro_config
   if [ "$cli" = codex ]; then acp_codex_config; fi
   [ "$cli" != agy ] || acp_agy_config
   cmd="python3 $(printf '%q' "$ROOT/lib/fleet_acp_host.py") serve $name"
+}
+
+env_json() { # KEY VALUE ... : one JSON object, a later KEY wins. The values go in on stdin (printf is a builtin), so
+  # none is on a command line (issue #1024). Pass the object on with --slurpfile env <(printf '%s' "$envj"), never --argjson.
+  # Not jq -Rs: it breaks a multi-byte character at a buffer's edge (#498)
+  [ $# -gt 0 ] || { printf '{}\n'; return 0; }
+  printf '%s\0' "$@" | python3 -c 'import json, sys
+a = sys.stdin.buffer.read().decode("utf-8", "replace").split("\0")
+print(json.dumps(dict(zip(a[0:-1:2], a[1::2]))))'
+}
+
+lane_env_json() { # the lane's ENVK/ENVV (cmd_launch's) as one JSON object, after any KEY VALUE pairs given
+  local i a=()
+  for i in ${ENVK[@]+"${!ENVK[@]}"}; do a+=("${ENVK[$i]}" "${ENVV[$i]}"); done
+  env_json "$@" ${a[@]+"${a[@]}"}
+}
+
+private_file() { # path: make sure it exists with mode 0600 before anything is written to it; its text stays (issue #1024)
+  ( umask 077; : >> "$1" ) && chmod 600 "$1"
+}
+
+private_write() { # path text: write text to a 0600 file (issue #1024, the #321 idiom). A leftover file keeps its mode on >,
+  # so it is created empty under umask 077 and chmodded before the text goes in.
+  ( umask 077; : > "$1" && chmod 600 "$1" && printf '%s\n' "$2" > "$1" )
 }
 
 acp_claude_meta() { # issue #296: the kit's claude flags as _meta.claudeCode.options, sent on session/new AND session/load
@@ -805,14 +831,17 @@ acp_claude_meta() { # issue #296: the kit's claude flags as _meta.claudeCode.opt
   # --name. The mesh is mcpServers (the host's mcp), the model a set_config_option, the mode a session/set_mode.
   # A probe (issue #318, proven in #301 Q2) gets the tmux probe's --tools Read,Grep,Glob,WebFetch --strict-mcp-config
   # as options tools + strictMcpConfig, and no plugin-dir; its fleet and fleet-probe servers are mcpServers.
-  local envj='{}' kv
-  for kv in ${cenv[@]+"${cenv[@]}"}; do envj=$(jq -c --arg k "${kv%%=*}" --arg v "${kv#*=}" '. + {($k): $v}' <<< "$envj"); done
-  for kv in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$kv]}" --arg v "${ENVV[$kv]}" '. + {($k): $v}' <<< "$envj"); done  # --env wins
+  local envj kv ca=()
+  for kv in ${cenv[@]+"${cenv[@]}"}; do ca+=("${kv%%=*}" "${kv#*=}"); done
+  envj=$(lane_env_json ${ca[@]+"${ca[@]}"})  # --env wins
+  # issue #1024: with direct servers the SDK sends mcpServers in its initialize request (stdin), not as --mcp-config JSON
+  # on the claude child's argv; CLAUDE_CODE_EXECUTABLE otherwise picks argv delivery. Options come after the adapter's own.
   jq -cn --arg s "${rset:-$rdir/$role.claude.json}" --arg p "$rprompt" --arg d "$ROOT" --arg n "$name" --arg deny "$deny" \
-    --argjson env "$envj" --arg role "$role" --arg effort "$effort" '{claudeCode:{options:({
+    --slurpfile env <(printf '%s' "$envj") --arg role "$role" --arg effort "$effort" --arg direct "$mcpnames" '$env[0] as $env | {claudeCode:{options:({
       extraArgs:({settings:$s, "append-system-prompt-file":$p, name:$n} + (if $effort == "" then {} else {effort:$effort} end) + (if $role == "probe" then {} else {"plugin-dir":$d} end)),
       disallowedTools:($deny|split(",")|map(select(.!=""))), env:$env}
-      + (if $role == "probe" then {tools:["Read","Grep","Glob","WebFetch"], strictMcpConfig:true} else {} end))}}'
+      + (if $role == "probe" then {tools:["Read","Grep","Glob","WebFetch"], strictMcpConfig:true} else {} end)
+      + (if $direct == "" then {} else {mcpServersDelivery:"initialize"} end))}}'
 }
 
 proof_claude_acp() { proof_acp "$1"; }  # issue #296's claude entry point; the check itself is #299's (lib/fleet_acp_check.py)
@@ -909,14 +938,14 @@ acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The ro
   if [ -n "$ucc" ]; then
     jq -e 'type == "object"' <<< "$ucc" >/dev/null 2>&1 \
       || die "CODEX_CONFIG: launch refused, --env CODEX_CONFIG is not a JSON object, so its compaction limit can't be checked against the 200000 cap (#704)"
-    ccfg=$(jq -c --argjson u "$ucc" '. * $u' <<< "$ccfg") || die "CODEX_CONFIG: could not merge --env CODEX_CONFIG"
+    ccfg=$(jq -c --slurpfile u <(printf '%s' "$ucc") '. * $u[0]' <<< "$ccfg") || die "CODEX_CONFIG: could not merge --env CODEX_CONFIG"
     printf 'fleet compact: --env CODEX_CONFIG merged over the kit'"'"'s CODEX_CONFIG; its model_auto_compact_token_limit is capped at 200000 (#704)\n' >&2
   fi
   # Q844, #700: the compaction threshold rides in CODEX_CONFIG too (no -c passthrough here): always set, with scope
   # "total"; the user's codex config (or the role profile already in CODEX_CONFIG) ranks as theirs, capped at 200000
   ccfg=$(python3 "$ROOT/lib/fleet_compact_codex.py" merge-json --codex-home "$codex_home" --profile "fleet-$role" <<< "$ccfg") \
     || die "--transport acp --cli codex: compact threshold"
-  acpcfg=$(jq -c --arg cc "$ccfg" --arg cp "$bin" '. + {env: ((.env // {}) + {CODEX_CONFIG: $cc, CODEX_PATH: $cp,
+  acpcfg=$(jq -c --rawfile cc <(printf '%s' "$ccfg") --arg cp "$bin" '. + {env: ((.env // {}) + {CODEX_CONFIG: $cc, CODEX_PATH: $cp,
       INITIAL_AGENT_MODE: "agent-full-access"}), requireMode: "agent-full-access",
       requireModeWhy: "codex keeps no mode with the session: INITIAL_AGENT_MODE must be set on every start and reopen"}' <<< "$acpcfg")
 }
@@ -935,8 +964,8 @@ acp_start() { # write the script and config, start the host detached (no pane), 
     esac
   fi
   if [ -n "$text" ]; then printf '%s\n' "$text" > "$txt"; fi
-  printf '%s\n' "$body" > "$sh"; chmod +x "$sh"
-  printf '%s\n' "$acpcfg" > "$adir/$name.config.json"
+  private_file "$sh"; printf '%s\n' "$body" > "$sh"; chmod 700 "$sh"  # issue #1024: it exports the lane's --env values
+  private_write "$adir/$name.config.json" "$acpcfg" || die "could not write $adir/$name.config.json"  # issue #1024: env values
   rm -f "$adir/$name.status.json" "$adir/$name.agent"
   local hlog=$adir/$name.host.log hloff=0
   [ ! -f "$hlog" ] || hloff=$(wc -c < "$hlog" 2>/dev/null | tr -d '[:space:]')
@@ -987,11 +1016,11 @@ acp_start() { # write the script and config, start the host detached (no pane), 
     else die "agy goal for $name not started: no /goal slash-command turn in $AGY_HOME/antigravity-cli/brain/$sid after ${PROOF_T}s; see $adir/$name.host.log"; fi
   fi
   flog "$name launched cli=$cli mode=$mode transport=acp host=$hpid session=$sid"
-  local envj='{}' i
-  for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
+  local envj; envj=$(lane_env_json)
+  private_file "$ldir/$name.launch.json"  # issue #1024: it stores the --env values
   jq -n --arg name "$name" --arg mode "$mode" --arg cli "$cli" --arg sid "$sid" --arg script "$sh" --arg at "$at" \
-    --argjson env "$envj" --arg ctag "$costtag" --arg cttl "$([ "$cachettlsrc" != flag ] || printf %s "$cachettl")" --argjson clirec "$clirec" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
-    '{name:$name,cli:$cli,mode:$mode,pane:null,transport:"acp",sessionId:$sid,script:$script,at:$at,env:$env,
+    --slurpfile env <(printf '%s' "$envj") --arg ctag "$costtag" --arg cttl "$([ "$cachettlsrc" != flag ] || printf %s "$cachettl")" --argjson clirec "$clirec" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
+    '{name:$name,cli:$cli,mode:$mode,pane:null,transport:"acp",sessionId:$sid,script:$script,at:$at,env:$env[0],
       mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}} + (if $ctag=="" then {} else {costTag:$ctag} end) + (if $cttl=="" then {} else {cacheTtl:$cttl} end) + $clirec' > "$ldir/$name.launch.json"
   # issue #293: an opencode goal lane's goal plugin puts ▶ on the session title, read over the same HTTP port as the
   # tmux proof and fleet-lifecycle's opencode_goal, so goal=active is observed, not assumed (#794: or its state file)
@@ -1309,7 +1338,7 @@ cmd_launch() {
   local original_argv=("$@")
   local cli= needs= model= effort= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
   local clisrcflag= clireason=
-  local mcpadd= mcponly= mcpset=0 costtag= cachettl= cachettlsrc= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 decisionflag= decisionset=0 rpin= transport= reuse_settings=0
+  local mcpadd= mcponly= mcpset=0 costtag= cachettl= cachettlsrc= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 decisionflag= decisionset=0 rpin= transport= reuse_settings=0 savedenv=0
   while [ $# -gt 0 ]; do
     case $1 in
       --cli) [ $# -ge 2 ] && [ -n "$2" ] || die "--cli needs a value"; cli=$2; shift 2 ;;
@@ -1336,6 +1365,7 @@ cmd_launch() {
       --dry-run) dry=1; shift ;;
       --no-proof) noproof=1; shift ;;
       --no-desks) nodesks=1; shift ;;
+      --saved-env) savedenv=1; shift ;;  # fleet reopen: take the lane's stored --env set, off the command line (#1024)
       --reuse-settings) reuse_settings=1; shift ;;  # desks up replacing an existing desk session
       --resume-prompt) [ $# -ge 2 ] || usage; rpin=$2; shift 2 ;;  # issue #246
       --transport) [ $# -ge 2 ] || usage; transport=$2; shift 2 ;;  # issue #291
@@ -1796,10 +1826,10 @@ cmd_launch() {
   fi
 
   # issue #4: per-lane env. Stored in launch/<name>.launch.json; a resume with no --env reapplies the stored set
-  # (fleet reopen passes it as --env). FLEET_PRELAUNCH_HOOK prints more KEY=VALUE lines; --env wins on a clash.
+  # (fleet reopen asks for it with --saved-env). FLEET_PRELAUNCH_HOOK prints more KEY=VALUE lines; --env wins on a clash.
   # A desk that starts over in a new session (--reuse-settings) reapplies it too (issue #875).
   local ENVK=() ENVV=() e k
-  if { [ "$resume" = 1 ] || [ "$reuse_settings" = 1 ] || [ -n "$move_stage" ]; } && [ "${#envs[@]}" = 0 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
+  if { [ "$resume" = 1 ] || [ "$reuse_settings" = 1 ] || [ "$savedenv" = 1 ] || [ -n "$move_stage" ]; } && [ "${#envs[@]}" = 0 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
     while IFS= read -r -d '' e; do envs+=("$e"); done < <(jq -j '(.env // {}) | del(.FLEET_GOAL_FILE) | to_entries[] | "\(.key)=\(.value)\u0000"' "$STATE/launch/$name.launch.json" 2>/dev/null)
   fi
   if [ -n "${FLEET_PRELAUNCH_HOOK:-}" ]; then
@@ -1827,7 +1857,7 @@ cmd_launch() {
       [ -z "$localm" ] || [ "${ENVK[$cci]}" != OPENCODE_CONFIG_CONTENT ] \
         || die "OPENCODE_CONFIG_CONTENT: launch refused, it would replace the config that keeps a local lane on its model; take it out of --env, the saved launch env or FLEET_PRELAUNCH_HOOK, and put those settings in your own OpenCode config (#894)"
       ccrc=0
-      ENVV[$cci]=$(python3 "$ROOT/lib/fleet_compact_cap.py" env "${ENVK[$cci]}" "${ENVV[$cci]}" --cli "$cli") || ccrc=$?
+      ENVV[$cci]=$(printf '%s' "${ENVV[$cci]}" | python3 "$ROOT/lib/fleet_compact_cap.py" env "${ENVK[$cci]}" --cli "$cli") || ccrc=$?
       [ "$ccrc" != 3 ] || die "${ENVK[$cci]}: launch refused, it would lift this lane's 200000-token compaction cap (the line above says why, #704)"
       [ "$ccrc" = 0 ] || die "${ENVK[$cci]}: could not check it against the 200000 compaction cap" ;;
     esac
@@ -1989,7 +2019,7 @@ cmd_launch() {
   fi
 
   local ldir=$STATE/launch
-  local sh=$ldir/$name.sh txt=$ldir/$name.txt
+  local sh=$ldir/$name.sh txt=$ldir/$name.txt mcpfile=$ldir/$name.mcp.json mcpfilejson=
   local q_dir q_txt q_bin q_state q_session q_log q_logdir
   q_dir=$(printf '%q' "$dir"); q_txt=$(printf '%q' "$txt"); q_bin=$(printf '%q' "$bin")
   q_state=$(printf '%q' "$STATE"); q_session=$(printf '%q' "$SESSION")
@@ -2069,6 +2099,7 @@ cmd_launch() {
         pmcp=$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" --arg p "$ROOT/lib/fleet_probe.py" '{mcpServers:{fleet:{command:"python3",args:[$m,"serve"]},"fleet-probe":{command:"python3",args:[$p,"serve"]}}}')
         if [ -n "$mcpnames" ]; then
           pmcp=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli claude "${mcpargs[@]}" --base "$pmcp" 2>&1) || die "direct MCP: ${pmcp#FAIL }"
+          mcpfilejson=$pmcp pmcp=$mcpfile  # issue #1024: direct servers' env values go in a 0600 file, never on argv
         fi
         rflags="$rflags --tools Read,Grep,Glob,WebFetch --strict-mcp-config --mcp-config $(printf '%q' "$pmcp")"
       else
@@ -2086,8 +2117,9 @@ cmd_launch() {
         fi
         if [ -n "$mcpnames" ]; then # issue #87: the role's direct servers go in the one --mcp-config
           mcpj=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli claude "${mcpargs[@]}" --base "$mcpj" 2>&1) || die "direct MCP: ${mcpj#FAIL }"
-        fi
-        if [ "$(jq '.mcpServers | length' <<< "$mcpj")" != 0 ]; then rflags="$rflags --mcp-config $(printf '%q' "$mcpj")"; fi
+          mcpfilejson=$mcpj  # issue #1024: direct servers' env values go in a 0600 file, never on argv or in the script
+          rflags="$rflags --mcp-config $(printf '%q' "$mcpfile")"
+        elif [ "$(jq '.mcpServers | length' <<< "$mcpj")" != 0 ]; then rflags="$rflags --mcp-config $(printf '%q' "$mcpj")"; fi
         rflags="$rflags --plugin-dir $(printf '%q' "$ROOT")"
       fi ;;
     codex)
@@ -2095,8 +2127,9 @@ cmd_launch() {
       elif [ "$role" = probe ]; then die "codex profile fleet-probe not installed (run install/codex.sh); a probe lane never launches without its allowlist"
       elif [ "$transport" != acp ]; then printf 'warn: codex profile fleet-%s not installed (%s/fleet-%s.config.toml); launching without role %s (run install/codex.sh)\n' "$role" "$codex_home" "$role" "$role" >&2; fi  # acp: lib/fleet_acp_codex.py falls back to the kit profile and warns
       if [ -n "$mcpnames" ]; then # issue #87: -c mcp_servers.<name>.* overrides, one per key
-        local citem
-        while IFS= read -r -d '' citem; do rflags="$rflags $(printf '%q' "$citem")"; done < <(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli codex "${mcpargs[@]}"; printf '\0')
+        local citem  # issue #1024: env values go in the 0600 file, read by lib/fleet_mcp_env.py, never on argv
+        mcpfilejson=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli codex-env "${mcpargs[@]}" 2>&1) || die "direct MCP: ${mcpfilejson#FAIL }"
+        while IFS= read -r -d '' citem; do rflags="$rflags $(printf '%q' "$citem")"; done < <(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli codex --env-file "$mcpfile" "${mcpargs[@]}"; printf '\0')
       fi ;;
     opencode)
       local oc_home=${XDG_CONFIG_HOME:-$HOME/.config}
@@ -2572,7 +2605,10 @@ EOF
     printf '## cli %s source=%s%s\n' "$cli" "$clirecsrc" "${clireason:+ reason=$clireason}"  # issue #754
     [ -z "$decisionsjson" ] || jq -r '"## decisions \(.decisionIds | join(",")) source=\(.decisionSource)"' <<< "$decisionsjson"  # issue #854
     printf '## script %s\n%s\n' "$sh" "$body"
-    [ "$transport" != acp ] || printf '## acp config %s\n%s\n' "$STATE/acp/$name.config.json" "$acpcfg"
+    # issue #1024: the file is 0600; the dry run hides the direct servers' env values
+    local jqc=-c; [ "$acpcfg" = "${acpcfg%%$'\n'*}" ] || jqc=-M  # -c, or (no-op) -M: keep the config's own layout
+    [ "$transport" != acp ] || printf '## acp config %s\n%s\n' "$STATE/acp/$name.config.json" \
+      "$(jq "$jqc" '.mcpServers |= (if type == "array" then map(if has("env") then .env |= map(.value = "<hidden>") else . end) else . end)' <<< "$acpcfg")"
     if [ -n "$text" ]; then printf '## prompt %s (%s chars)\n%s\n' "$txt" "${#text}" "$text"; fi
     [ -z "$longfile" ] || printf '## long prompt %s (the lane gets a short prompt that names this file%s)\n' "$longfile" \
       "$([ "$cli" != opencode ] || echo ', unless the system takes the whole text as an argument')"
@@ -2580,6 +2616,8 @@ EOF
     if [ "$cli" = agy ] && [ "$transport" != acp ]; then printf '## settings %s\n' "$agyset"; agy_settings "$rdir/$role.agy.json" "$dir" "$agyadir"; fi
     [ -z "$agyadir" ] || printf '## agy agent %s\n%s\n' "$agyadir/.agents/agents/$agyagent.md" "$agytext"
     [ "$cli" != claude ] || printf '## settings %s\n%s\n' "$rset" "$rsetjson"
+    [ -z "$mcpfilejson" ] || [ "$transport" = acp ] || printf '## mcp config %s (0600; env values hidden here)\n%s\n' "$mcpfile" \
+      "$(jq -c '.mcpServers |= map_values(if has("env") then .env |= map_values("<hidden>") else . end)' <<< "$mcpfilejson")"
     printf '## tmux %s\n' "$tmcmd"
     desktop_lock_release
     return 0
@@ -2606,7 +2644,9 @@ EOF
   if [ -n "$text" ]; then printf '%s\n' "$text" > "$txt"; fi
   [ -z "$rpin" ] || printf '%s\n' "$resume_text" > "$ldir/$name.resume.txt" || die "could not write $ldir/$name.resume.txt"
   [ "$cli" != agy ] || agy_settings "$rdir/$role.agy.json" "$dir" "$agyadir" > "$agyset" || die "could not write $agyset"
-  printf '%s\n' "$body" > "$sh"; chmod +x "$sh"
+  if [ -n "$mcpfilejson" ]; then private_write "$mcpfile" "$mcpfilejson" || die "could not write $mcpfile"
+  else rm -f "$mcpfile"; fi  # issue #1024: no stale copy of an earlier launch's env values
+  private_file "$sh"; printf '%s\n' "$body" > "$sh"; chmod 700 "$sh"  # issue #1024: it exports the lane's --env values
 
   if ! tm has-session -t "=$SESSION" 2>/dev/null; then
     tm_new_pane new-session -d -s "$SESSION" -n home -c "$dir" \
@@ -2669,11 +2709,11 @@ EOF
   # issue #389: which HTTP API the lane's server speaks (null: v1), for goal state, wakes, handoff and the compaction count
   [ "$cli" != opencode ] || roster_merge "$name" "$(jq -nc --arg g "$ocgen" '{opencodeApi:(if $g=="v2" then $g else null end)}')"
   flog "$name launched cli=$cli mode=$mode pane=$pane"
-  local envj='{}'
-  for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
+  local envj; envj=$(lane_env_json)
+  private_file "$ldir/$name.launch.json"  # issue #1024: it stores the --env values
   jq -n --arg name "$name" --arg mode "$mode" --arg cli "$cli" --arg sid "$sid" --arg script "$sh" --arg pane "$pane" --arg at "$at" \
-    --argjson env "$envj" --arg ctag "$costtag" --arg cttl "$([ "$cachettlsrc" != flag ] || printf %s "$cachettl")" --argjson clirec "$clirec" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
-    '{name:$name,cli:$cli,mode:$mode,pane:$pane,sessionId:$sid,script:$script,at:$at,env:$env,
+    --slurpfile env <(printf '%s' "$envj") --arg ctag "$costtag" --arg cttl "$([ "$cachettlsrc" != flag ] || printf %s "$cachettl")" --argjson clirec "$clirec" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
+    '{name:$name,cli:$cli,mode:$mode,pane:$pane,sessionId:$sid,script:$script,at:$at,env:$env[0],
       mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}} + (if $ctag=="" then {} else {costTag:$ctag} end) + (if $cttl=="" then {} else {cacheTtl:$cttl} end) + $clirec' > "$ldir/$name.launch.json"
 
   if [ -n "$needs" ]; then
@@ -3715,6 +3755,7 @@ cmd_stop() {
     # A CLI can outlive the pane's SIGHUP. Stop only the captured process tree.
     left=$(stop_lane_pane "$name" "$pane" $keep) || die "could not kill pane $pane"
   fi
+  rm -f "${STATE:?}/launch/${name:?}.mcp.json"  # issue #1024: the direct servers' env values live no longer than the lane
   flog "$name stopped pane=$pane${left:+ leftover=$left}"
   echo "OK stopped $name pane=$pane${left:+ (ended leftover pid $left)}"
   # Reap unreserved tabs as before. Keep reservations so this lane can continue on the same tabs.
@@ -3732,6 +3773,7 @@ acp_stop() { # issue #291: name [--keep-sides] -> the host's stop verb (cancel, 
   python3 "$ROOT/lib/fleet_side.py" stop-parent "$name" $keep || echo "WARN could not stop side runs of $name" >&2
   left=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" end "$name" --tree $keep) || rc=$?
   case $rc in 0|3) ;; *) die "$name not stopped: $left" ;; esac
+  rm -f "${STATE:?}/launch/${name:?}.mcp.json"  # issue #1024; the host config keeps them (0600) for a reopen
   flog "$name stopped transport=acp host=$hpid${left:+ leftover=$left}"
   echo "OK stopped $name transport=acp host=$hpid${left:+ (ended leftover pid $left)}"
   roster_merge "$name" '{"browseStopped":true,"launchPending":false}'

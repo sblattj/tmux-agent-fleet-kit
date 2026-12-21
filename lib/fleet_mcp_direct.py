@@ -37,9 +37,13 @@ Config: ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/mcp.json ("//" 
 Usage:
   fleet_mcp_direct.py path
   fleet_mcp_direct.py resolve --role R [--add a,b] [--only a,b|none]          JSON {name: spec} for the lane
-  fleet_mcp_direct.py render --cli claude|codex|opencode|agy --role R [--add ..] [--only ..] [--base JSON]
-        claude:   the --mcp-config JSON ({"mcpServers": base + attached})
-        codex:    NUL-separated argv items (-c, key=value, ...) for the codex command line
+  fleet_mcp_direct.py render --cli claude|codex|codex-env|opencode|agy --role R [--add ..] [--only ..] [--base JSON]
+                       [--env-file FILE]
+        claude:   the --mcp-config JSON ({"mcpServers": base + attached}); the launcher writes it to a 0600 file
+                  (launch/<lane>.mcp.json) and passes the path, since any local ps reads a command line (issue #1024)
+        codex:    NUL-separated argv items (-c, key=value, ...) for the codex command line; a server with env starts
+                  through lib/fleet_mcp_env.py, which reads the values from --env-file, so they are not in the items
+        codex-env: the JSON for that --env-file, empty when no attached server has env
         opencode: the OPENCODE_CONFIG_CONTENT JSON ({"mcp": {...}}), empty when nothing is attached
         agy:      the agent frontmatter `mcpServers:` list, empty when nothing is attached
   fleet_mcp_direct.py agy-agent --name NAME --src FILE [--src FILE ..] [--mesh PATH] --role R [--add ..] [--only ..]
@@ -147,6 +151,7 @@ def expand_spec(spec):
 
 
 FILTER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet_mcp_filter.py")
+ENVWRAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet_mcp_env.py")
 
 
 def wrap_filter(name, spec, tools):
@@ -209,7 +214,7 @@ def _toml_str(s):
     return json.dumps(s)  # a JSON string is a valid TOML basic string (escapes \" \\ \n \uXXXX)
 
 
-def render(cli, servers, base=None):
+def render(cli, servers, base=None, env_file=None):
     if cli == "claude":
         m = dict((base or {}).get("mcpServers", {}))
         for n, s in servers.items():
@@ -218,12 +223,19 @@ def render(cli, servers, base=None):
     if cli == "codex":
         items = []
         for n, s in servers.items():
-            items += ["-c", "mcp_servers.%s.command=%s" % (n, _toml_str(s["command"]))]
-            items += ["-c", "mcp_servers.%s.args=[%s]" % (n, ",".join(_toml_str(a) for a in s["args"]))]
-            if s.get("env"):
-                items += ["-c", "mcp_servers.%s.env={%s}" % (
-                    n, ",".join("%s=%s" % (k, _toml_str(v)) for k, v in s["env"].items()))]
+            cmd, args = s["command"], s["args"]
+            if s.get("env"):  # issue #1024: argv is public, so the values stay in env_file and the wrapper reads them
+                if not env_file:
+                    raise ConfigError("render --cli codex: server %s has env, so --env-file is needed" % n)
+                cmd, args = "python3", [ENVWRAP, "--file", env_file, "--server", n, "--", cmd] + args
+            items += ["-c", "mcp_servers.%s.command=%s" % (n, _toml_str(cmd))]
+            items += ["-c", "mcp_servers.%s.args=[%s]" % (n, ",".join(_toml_str(a) for a in args))]
+            if s.get("env"):  # as before, a same-named server's env in config.toml does not mix in
+                items += ["-c", "mcp_servers.%s.env={}" % n]
         return "\0".join(items)
+    if cli == "codex-env":
+        envs = {n: {"env": s["env"]} for n, s in servers.items() if s.get("env")}
+        return json.dumps({"mcpServers": envs}, separators=(",", ":")) if envs else ""
     if cli == "opencode":
         if not servers:
             return ""
@@ -236,7 +248,7 @@ def render(cli, servers, base=None):
         return json.dumps({"mcp": mcp}, separators=(",", ":"))
     if cli == "agy":
         return agy_block(servers, None)
-    raise ConfigError("render: no direct MCP form for --cli %s (claude|codex|opencode|agy)" % cli)
+    raise ConfigError("render: no direct MCP form for --cli %s (claude|codex|codex-env|opencode|agy)" % cli)
 
 
 def agy_block(servers, mesh=None):
@@ -410,6 +422,7 @@ def main(argv):
             only = _opt(argv, "--only", None)
             cli = _opt(argv, "--cli", None)
             base = _opt(argv, "--base", None)
+            env_file = _opt(argv, "--env-file", None)
             servers = resolve(cfg, role, add, only)
             if verb == "resolve":
                 print(json.dumps(servers, indent=2))
@@ -418,7 +431,7 @@ def main(argv):
             else:
                 if not cli:
                     raise ConfigError("render needs --cli")
-                sys.stdout.write(render(cli, servers, json.loads(base) if base else None))
+                sys.stdout.write(render(cli, servers, json.loads(base) if base else None, env_file))
             return 0
         if verb == "ls":
             as_json = "--json" in argv
