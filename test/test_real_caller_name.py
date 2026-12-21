@@ -5,6 +5,7 @@ Closing, revising and refreshing a call store the real caller, and the notes to 
 sits beside DECIDE doing the same under its own name. Relayed answers keep DECIDE's name: the log's `caller` differs.
 Run: python3 -m unittest test/test_real_caller_name.py
 """
+import json
 import os
 import sys
 import unittest
@@ -56,6 +57,22 @@ class RealCaller(base.Base):
         self.ok("lane:decide:DECIDE", "revise", "Q1", "--question", "Which colour now?", "--why", "clearer", **DECIDE)
         self.assertEqual(self.call()["revisions"][-1]["by"], "DECIDE")
         self.assertEqual(self.signed("[revised"), ["DECIDE"])
+
+    def test_decides_own_mcp_server_uses_its_name_and_a_lanes_cant(self):
+        calls = (("decision_refresh", {"id": "Q1", "note": "still holds", "from": "DECIDE"}),
+                 ("decision_revise", {"id": "Q1", "question": "Which colour now?", "why": "clearer", "from": "DECIDE"}))
+        for mode, env, refused in (("lane:worker:W1", {"FLEET_NAME": "W1", "FLEET_ROLE": "worker"}, True),
+                                   ("lane:decide:DECIDE", DECIDE, False)):
+            for tool, args in calls:
+                with self.subTest(mode=mode, tool=tool):
+                    ask = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                      "params": {"name": tool, "arguments": args}})
+                    rc, out = self.as_(mode, ["sh", "-c", 'printf "%s\\n" "$1" | "$2" "$3" serve', "_", ask,
+                                              sys.executable, os.path.join(base.LIB, "fleet_mesh.py")], **env)
+                    reply = json.loads([x for x in out.splitlines() if x.startswith("{")][-1])["result"]
+                    self.assertEqual(bool(reply["isError"]), refused, out)
+        self.assertEqual(self.call()["refreshedBy"], "DECIDE")
+        self.assertEqual([r["by"] for r in self.call()["revisions"]], ["DECIDE"])
 
     def test_the_asker_revises_and_refreshes_under_its_own_name(self):
         self.ok("lane:worker:asker", "revise", "Q1", "--question", "Which colour now?", "--why", "clearer",

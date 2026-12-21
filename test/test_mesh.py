@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lane_env import run_as_person  # noqa: E402
@@ -681,7 +682,8 @@ class TestReopen(MeshBase):
         r = mesh.call_tool("decision_open", {"question": "land it?", "options": ["ff", "pr"], "from": "cx"})
         self.assertFalse(r["isError"], r)
         self._as(mesh.desk_name())
-        res = mesh.call_tool("decision_refresh", {"id": "Q1", "note": "still holds"})
+        with mock.patch.object(mesh, "acting_name", mesh.desk_name):  # as in a process DECIDE started
+            res = mesh.call_tool("decision_refresh", {"id": "Q1", "note": "still holds"})
         self.assertFalse(res["isError"], res)
         self.assertFalse(os.path.exists(self.fleet + ".argv"), "a refresh note must not reopen the parked asker")
         self.assertFalse(os.path.exists(self.codex + ".argv"), "nor wake it")
@@ -698,7 +700,8 @@ class TestReopen(MeshBase):
         r = mesh.call_tool("decision_open", {"question": "land it?", "options": ["ff", "pr"], "from": "cx"})
         self.assertFalse(r["isError"], r)
         self._as(mesh.desk_name())
-        res = mesh.call_tool("decision_revise", {"id": "Q1", "question": "land it now?", "why": "wording"})
+        with mock.patch.object(mesh, "acting_name", mesh.desk_name):  # as in a process DECIDE started
+            res = mesh.call_tool("decision_revise", {"id": "Q1", "question": "land it now?", "why": "wording"})
         self.assertFalse(res["isError"], res)
         self.assertFalse(os.path.exists(self.fleet + ".argv"), "a revise note must not reopen the parked asker")
         self.assertTrue(self.inbox_lines("cx")[-1]["text"].startswith("[revised Q1 rev 2 by "))

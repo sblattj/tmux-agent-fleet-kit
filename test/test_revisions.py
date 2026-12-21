@@ -349,7 +349,8 @@ class Wired(unittest.TestCase):
 
     # ---- desk.sh revise / amend: the same path
     def test_desk_revise_same_path_and_tells_the_asker(self):
-        p = self.run_ok([DESK, "revise", "Q1", Q_REWORD, "the lane's test shows jitter"])
+        p = self.run_ok([DESK, "revise", "Q1", Q_REWORD, "the lane's test shows jitter"],
+                        env={"FLEET_NAME": "DECISIONS", "FLEET_ROLE": "decide"})
         self.assertEqual(p.stdout.strip(), "OK")
         r = self.rows()[0]
         gi, g = self.goal_item()

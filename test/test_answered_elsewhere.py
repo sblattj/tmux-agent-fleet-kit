@@ -57,7 +57,7 @@ class AnsweredElsewhere(TD.Base):
         told = re.search(r'"DECISIONS \(answered elsewhere\)": "([^"]*)"', out)
         self.assertTrue(told, out)
         self.assertNotIn("no wake", told.group(1))
-        self.assertIn("DECISIONS -> DECISIONS", told.group(1))
+        self.assertIn("plain-shell -> DECISIONS", told.group(1))  # issue #1033: signed by the shell that picked
         self.assertEqual(self.log_row("Q2")["frontend"], "info-pane")
         self.assertEqual(self.rows()["Q2"]["answerFrontend"], "info-pane")
 
