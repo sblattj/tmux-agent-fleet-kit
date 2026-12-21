@@ -105,6 +105,17 @@ class TestRelayTickRestart(TickRestartBase):
         self.assertIn("relayed worker-1@b", self.a.send("ROUTE", "worker-1@b", "after restart").stdout)
         self.assertTrue(ra.wait_for(lambda: self.delivered(self.b, "worker-1", "after restart"), 40), self.b.log())
 
+    def test_start_after_the_tick_started_it_first_is_success(self):
+        """#1030: the schedule's tick brings the agent back just before a setup script runs start."""
+        self.assert_started(self.b, self.b.start())
+        _kill(self.b)
+        self.assertIn("RELAY restarted", _tick(self.b))
+        side = self.b.fleet("relay", "ls").stdout.split()[0]
+        p = self.b.start()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("already running (b %s pid=" % side, p.stdout)
+        self.assertEqual(self.b.fleet("relay", "ls").stdout.split()[0], side)
+
     def test_stop_holds_it_down_until_the_next_start(self):
         self.assert_started(self.b, self.b.start())
         self.assertIn("OK stopped", self.b.stop().stdout)

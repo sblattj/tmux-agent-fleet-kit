@@ -4494,8 +4494,8 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   with `OK the relay agent is already running (<fleet> <S#> pid=<pid>)` when the side run is alive, `relay/agent/hold`
   is absent, the pid is confirmed as the agent's, the self (but `self.type`) and relay settings it started with
   (`settings` in `side.json`, a digest; not compared when an older kit recorded none) are those of relay.json now, it
-  holds the lock and its status is `ok` or not written yet. It waits up to `FLEET_RELAY_START_WAIT_S` (15) s for the
-  lock and a status. Anything else exits 1 with its own reason (never the phrase `already running`): held by a `stop`,
+  holds the lock and its status is `ok` or not written yet. It waits up to `FLEET_RELAY_START_WAIT_S` (15) s for a
+  status, then looks at the lock once. Anything else exits 1 with its own reason (never the phrase `already running`): held by a `stop`,
   no side run, pid not confirmed, other settings, no agent in the side run, ended while looked at, or another status.
   Two starts at once leave one agent. The check does not see a changed key or token file at the same path. `ls` prints `<S#> alive|dead <status>` (or `no relay agent`); `status` prints the
   status, plus `, OLD CODE` and a WARN line naming both codes, that ROUTE's next `fleet tick` restarts it or a later one (back-off,
