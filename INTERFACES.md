@@ -4272,7 +4272,8 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   PEER (a fleet name, no lane) goes to `ROUTE@PEER`; the sender fills in `ROUTE` as `to_lane`, so a receiver from
   before #340 takes it too. The receiver delivers a `ROUTE` message to its own ROUTE desk (`$FLEET_ROUTE`, else
   ROUTE). `NAME@PEER` goes to that lane, never to the door. `TEXT -` reads stdin; the sender is `--from`, else
-  `$FLEET_NAME`, else ROUTE (acks land in that lane's inbox). `peer_send` keeps its grammar: a bare NAME there is
+  `fleet_mesh.sender_name()` (`$FLEET_NAME`, else the adopted desk's
+  name, else `plain-shell`, never a desk by default, #1029; `fleet send` uses the same; acks land in that sender's inbox). `peer_send` keeps its grammar: a bare NAME there is
   always a local lane.
 - **relay.json** (`$FLEET_STATE/relay.json`):
   `{"self":{"name":"alpha","key_file":PATH},"relay":{"kind":"http","endpoint":URL,"token_file":PATH[,"trust_ca_file":PATH]},
