@@ -104,6 +104,7 @@ import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import fleet_call_shown  # noqa: E402
 import fleet_desks_retired  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_owed  # noqa: E402
@@ -390,7 +391,17 @@ def open_cards(include_snoozed=False):
         card.update(stale_fields(prim))
         cards.append(card)
     cards.sort(key=lambda c: (c.get("at") or "", _idnum(c["id"])), reverse=True)
+    labels = fleet_call_shown.labels([rows[c["id"]] for c in cards if c["id"] in rows], list(rows.values()))
+    for card in cards:  # issue #1052: after pickVersion, which a label must never move
+        card["callLabel"] = labels.get(card["id"])
     return cards, n_snoozed
+
+
+def shown_rows(versions):
+    """Issue #1052: the store rows of `versions` ({id: the version drawn}) that are still open at that version."""
+    rows = _rev_rows()
+    return [rows[c["id"]] for c in open_cards(include_snoozed=True)[0]
+            if c["id"] in rows and versions.get(c["id"]) in (c["pickVersion"], mesh.decision_version(rows[c["id"]]))]
 
 
 def _rev_rows():
@@ -2742,6 +2753,11 @@ def make_handler(token, hub, allowed_hosts):
                     if getattr(self.server, "closing", False):  # the server is stopping: let server_close join us
                         return
                     if v != seen:
+                        if seen == -1:  # issue #1052: labels move with time too: start from a read, not the last push
+                            try:
+                                payload = json.dumps(snapshot())
+                            except Exception as e:  # a half-written file: the last push will do
+                                mesh.log("decisions-ui snapshot error: %s" % e)
                         self.wfile.write(("event: state\ndata: %s\n\n" % payload).encode("utf-8"))
                         seen = v
                     else:
@@ -2763,6 +2779,8 @@ def make_handler(token, hub, allowed_hosts):
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
             path = urllib.parse.urlsplit(self.path).path
+            if path == "/api/shown":  # issue #1052: no hub.tick(), so a count never redraws the page that sent it
+                return self._send(200, {"ok": True, "counted": fleet_call_shown.count(body.get("calls"))})
             try:
                 if path == "/api/pick":
                     res = pick(body.get("id"), option=body.get("option"), text=body.get("text"),
