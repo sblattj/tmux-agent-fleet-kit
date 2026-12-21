@@ -2105,8 +2105,9 @@ cmd_launch() {
       elif [ "$role" = probe ]; then die "codex profile fleet-probe not installed (run install/codex.sh); a probe lane never launches without its allowlist"
       elif [ "$transport" != acp ]; then printf 'warn: codex profile fleet-%s not installed (%s/fleet-%s.config.toml); launching without role %s (run install/codex.sh)\n' "$role" "$codex_home" "$role" "$role" >&2; fi  # acp: lib/fleet_acp_codex.py falls back to the kit profile and warns
       if [ -n "$mcpnames" ]; then # issue #87: -c mcp_servers.<name>.* overrides, one per key
-        local citem
-        while IFS= read -r -d '' citem; do rflags="$rflags $(printf '%q' "$citem")"; done < <(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli codex "${mcpargs[@]}"; printf '\0')
+        local citem  # issue #1024: env values go in the 0600 file, read by lib/fleet_mcp_env.py, never on argv
+        mcpfilejson=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli codex-env "${mcpargs[@]}" 2>&1) || die "direct MCP: ${mcpfilejson#FAIL }"
+        while IFS= read -r -d '' citem; do rflags="$rflags $(printf '%q' "$citem")"; done < <(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli codex --env-file "$mcpfile" "${mcpargs[@]}"; printf '\0')
       fi ;;
     opencode)
       local oc_home=${XDG_CONFIG_HOME:-$HOME/.config}

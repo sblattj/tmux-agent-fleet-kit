@@ -188,6 +188,21 @@ t "claude acp: the SDK delivers the servers in initialize, not on argv" \
   test "$(printf '%s' "$cfg" | jq -r '.meta.claudeCode.options.mcpServersDelivery')" = initialize
 grep -q 'private_write "$adir/$name.config.json"' "$SRC/bin/fleet" && pass "acp: the host config is written 0600" || fail "acp: the host config is written 0600"
 
+# The codex env wrapper: it hands the server its values and keeps its args, and refuses a file others can read, a
+# missing file and an unknown server, never showing a value.
+W=$SRC/lib/fleet_mcp_env.py
+wf=$T/wrap.json
+( umask 077; python3 -c 'import json,sys; print(json.dumps({"mcpServers": {"s": {"env": {"CNRY_KEY": open(sys.argv[1]).read().strip()}}}}))' "$T/canary" > "$wf" )
+wrap() { python3 "$W" --file "$wf" --server "$1" -- python3 -c 'import hashlib,os,sys; print(hashlib.sha256(os.environ["CNRY_KEY"].encode()).hexdigest(), sys.argv[1:])' "a b" -- c 2>&1; }
+t "wrapper: the server gets the value and its own args" test "$(wrap s)" = "$CANARY_SHA ['a b', '--', 'c']"
+refused() { # what out rc
+  case $3:$2 in "2:FAIL fleet_mcp_env: "*) ;; *) fail "wrapper: $1 is refused"; return ;; esac
+  if printf '%s' "$2" | grep -qF -f "$T/canary"; then fail "wrapper: $1 is refused without the value"; else pass "wrapper: $1 is refused without the value"; fi
+}
+out=$(wrap other); refused "an unknown server" "$out" $?
+chmod 644 "$wf"; out=$(wrap s); refused "a file others can read" "$out" $?
+rm -f "$wf"; out=$(wrap s); refused "a missing file" "$out" $?
+
 lane claude EnvC1
 lane codex EnvX1
 

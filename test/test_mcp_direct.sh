@@ -152,10 +152,16 @@ try: import tomllib
 except ImportError: print("SKIP"); sys.exit(0)
 d = tomllib.loads(sys.stdin.read()); print(json.dumps(d["mcp_servers"], sort_keys=True))')
 if [ "$parsed" = SKIP ]; then pass "codex: TOML parse (skipped: no tomllib)"; else
-  eq "codex: inj command parses" "$(printf '%s' "$parsed" | jq -r .inj.command)" "$HOME/bin/fake-mcp"
-  eq "codex: inj env parses" "$(printf '%s' "$parsed" | jq -r .inj.env.FAKE_TAG)" "inj"
-  eq "codex: gws args parse" "$(printf '%s' "$parsed" | jq -c .gws.args)" "[]"
+  # issue #1024: a server with env starts through the wrapper; its values are in the 0600 file, not in the overrides
+  eq "codex: inj starts through the env wrapper" "$(printf '%s' "$parsed" | jq -r '.inj | .command + " " + (.args[:7] | join(" "))')" \
+    "python3 $(cd "$HERE/.." && pwd -P)/lib/fleet_mcp_env.py --file $FLEET_STATE/launch/W1.mcp.json --server inj -- $HOME/bin/fake-mcp"
+  eq "codex: inj env is empty in the overrides" "$(printf '%s' "$parsed" | jq -c .inj.env)" "{}"
+  has "codex: the dry run names the file and hides its values" "$out" '"inj":{"env":{"FAKE_TAG":"<hidden>","BASE":"<hidden>"'
+  eq "codex: gws (no args) ends at its command" "$(printf '%s' "$parsed" | jq -r '.gws.args[-1]')" "$HOME/bin/fake-mcp"
 fi
+out=$(PATH=$HOME/bin:$PATH dry --cli codex --mcp-only extra W1 prompt "$T/prompt.txt")
+has "codex: a server without env is attached" "$out" "mcp_servers.extra.command="
+hasnt "codex: a server without env needs no wrapper and no file" "$out" "mcp.json"
 out=$(dry --cli codex --role route R1 prompt "$T/prompt.txt")
 hasnt "codex route: no overrides" "$out" "mcp_servers."
 

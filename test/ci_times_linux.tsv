@@ -269,6 +269,7 @@ test_login_env_drift.sh	24.0
 test_loopback_httpd.py	2.1
 test_ls_one_pass.sh	2.1
 test_mcp_direct.sh	9.3
+test_mcp_env_argv.sh	10.0
 test_mesh.py	7.4
 test_mesh_stale.py	5.8
 test_messages_send.py	1.2

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed
+
+- A direct MCP server's `env` values from `mcp.json` no longer show on a lane's command line (fixes #1024). Claude lanes got them inside `--mcp-config` and codex lanes inside `-c mcp_servers.<name>.env`, so any local `ps` could read a key held there for as long as the lane ran.
+  - They now sit in `launch/<name>.mcp.json`, a file only you can read. Claude is given its path. A codex lane's server starts through the new `lib/fleet_mcp_env.py`, which reads the values and then becomes the server. Stop, park and forget delete the file.
+  - Claude lanes over ACP get their servers on stdin, and the ACP host's config file is readable only by you.
+  - `--dry-run` shows `<hidden>` in place of each value.
+  - Lanes already running keep the old command line until they are reopened.
+
 ## v1.0.43 (2026-12-20)
 
 ### Added
