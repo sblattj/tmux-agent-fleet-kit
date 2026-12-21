@@ -93,7 +93,7 @@ DECIDE = {"FLEET_NAME": "DECIDE", "FLEET_ROLE": "decide"}
 
 
 class UnderALane(Base):
-    def test_a_worker_lane_is_refused_whatever_its_settings_say(self):
+    def test_a_worker_lane_is_refused(self):
         for env in ({}, DECIDE):
             with self.subTest(env=env):
                 self.refused(self.as_("lane:worker:W1", PICK, **env), "under lane W1")

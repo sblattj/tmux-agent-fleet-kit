@@ -8529,8 +8529,8 @@ ANSWER_REFUSED = "only DECIDE or the human can record a decision answer"
 
 
 def caller_fence(refused):
-    """Issue #1034: who really started this command, from its process ancestry (lib/fleet_caller.py answer_caller),
-    whatever its settings say. Returns the caller's label; raises PermissionError with `refused` and the reason."""
+    """Issue #1034: who really started this command, from its process ancestry (lib/fleet_caller.py answer_caller).
+    Returns the caller's label; raises PermissionError with `refused` and the reason."""
     here = os.path.dirname(os.path.abspath(__file__))
     if here not in sys.path:
         sys.path.insert(0, here)

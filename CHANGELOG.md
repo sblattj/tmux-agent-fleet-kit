@@ -2,9 +2,15 @@
 
 ## Unreleased
 
+## v1.0.44 (2026-12-21)
+
+### Added
+
+- On Windows the desks and the relay start by themselves after a restart (fixes #1028). The setup registers one task for your Windows user that runs `fleet start --at-sign-in` in Ubuntu when you sign in, with no admin rights and no window. What you stopped or switched off stays that way, and a task you remove or disable stays off. A PC that is already set up gets it when you paste the setup line again. Not yet tried on a real PC; see docs/ui/windows.md.
+
 ### Fixed
 
-- Recording an answer to a call now checks which program really started the command, not only its settings (fixes #1034). A lane, a schedule job or a tick hook is refused, and so is a caller whose parent processes can't be read. Answering in DECIDE, a terminal, a pane, the info pane, the page and Fleet UI works as before.
+- Recording an answer to a call now checks which program started it (fixes #1034). A lane, a schedule job or a tick hook is refused, and so is a caller whose parent processes can't be read. Answering in DECIDE, a terminal, a pane, the info pane, the page and Fleet UI works as before.
   - Each new answer keeps how its caller was identified: `answerCaller` on the call and `caller` in the decisions log. INTERFACES.md lists the values.
   - It can't stop a program that runs as you from writing the files directly.
 - Closing, refreshing or revising a call from a shell no longer goes down as DECIDE's doing (fixes #1033). The call keeps the real caller, `plain-shell` for your own terminal, and the note to the asker is signed the same. `refresh-call --by` and `revise --by` take DECIDE's name only from DECIDE. DECIDE is now told when someone else revises a call. An answer still reaches its asker from DECIDE; `caller` in the decisions log says who gave it.
@@ -20,9 +26,6 @@
 - On tmux 3.8 the desk layout is set only when it differs, and putting a layout back no longer moves your focus (fixes #1032). tmux 3.8 prints a window's layout as JSON, which includes the active pane. So every desk layout pass set the layout again, and the two places that save a layout and put it back (a low pane grown for a wake, a small pane grown to answer the account dialog) also jumped back to the pane that was active before. The kit now turns it into the older form before it compares or replays it.
 - `fleet relay start` succeeds when the relay agent is already running and healthy (fixes #1030), for example because the schedule's `tick-hooks` job started it first. It prints `OK the relay agent is already running (...)` and exits 0, so a setup script no longer reads that as a failure. It still exits 1, with the reason, when the agent there is dead, was started with other self or relay settings than relay.json has now, has a failing status such as `stalled`, or is held down by `fleet relay stop`.
 - `fleet desks up` no longer warns about `CDP_BROWSER_APP` on a box with no CDP browser set up when your shell is too slow to answer; the fleet log still records it. A `--needs browser` lane with no browser named now warns (fixes #1031).
-### Added
-
-- On Windows the desks and the relay start by themselves after a restart (fixes #1028). The setup registers one task for your Windows user that runs `fleet start --at-sign-in` in Ubuntu when you sign in, with no admin rights and no window. What you stopped or switched off stays that way, and a task you remove or disable stays off. A PC that is already set up gets it when you paste the setup line again. Not yet tried on a real PC; see docs/ui/windows.md.
 
 ## v1.0.43 (2026-12-20)
 
