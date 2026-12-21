@@ -52,7 +52,7 @@ t "and starts nothing" test "$(starts):$(tm list-sessions 2>/dev/null)" = 0:
 for n in ROUTE DECIDE AUTH OUTBOX; do
   printf '{"type":"user","timestamp":"2026-11-30T10:00:00Z","message":{"role":"user","content":"desk work"}}\n' > "$FLEET_CLAUDE_HOME/projects/slug/$(rget "$n" session_id).jsonl"
 done
-"$FLEET" stop OUTBOX > "$T/stop" 2>&1; "$FLEET" desks off AUTH > "$T/off" 2>&1
+"$FLEET" stop OUTBOX > "$T/stop" 2>&1; "$FLEET" desks off AUTH --no-compact > "$T/off" 2>&1
 t "control: ROUTE and DECIDE run before the restart" bash -c "$(declare -f up rget tm); R=$R; up ROUTE && up DECIDE"
 t "control: OUTBOX and AUTH do not" bash -c "$(declare -f up rget tm); R=$R; ! up OUTBOX && ! up AUTH"
 "$FLEET" schedule stop > "$T/sched" 2>&1
