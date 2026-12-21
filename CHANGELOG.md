@@ -4,7 +4,8 @@
 
 ### Fixed
 
-- `fleet burn`'s dollar estimate (off by default) now has prices for Opus 5.6, its fast mode and Sonnet 5.6 (fixes #1040). Before, their tokens showed as `unknown` and were left out of the daily total and the `daily_cap_usd` check. The 5.5 prices stay, since earlier calls ran on them. The whole table was checked against Anthropic's pricing page on 2026-12-21. Still not covered: Haiku 5.5 costs more for a prompt over 100,000 tokens, and the estimate uses the lower price for every Haiku call.
+- `fleet burn`'s dollar estimate (off by default) now has prices for Opus 5.6, its fast mode and Sonnet 5.6 (fixes #1040). Before, their tokens showed as `unknown` and were left out of the daily total and the `daily_cap_usd` check. The 5.5 prices stay, since earlier calls ran on them. The whole table was checked against Anthropic's pricing page on 2026-12-21.
+- `fleet burn`'s dollar estimate now uses Haiku 5.5's higher prices for a request whose prompt is over 100,000 tokens, cache reads and writes included (fixes #1042). Before, every Haiku call got the lower price. A transcript message that sums several requests is priced request by request. Anthropic's pages don't say what happens at exactly 100,000; the estimate keeps the lower price there.
 
 ## v1.0.44 (2026-12-21)
 
