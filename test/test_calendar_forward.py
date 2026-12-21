@@ -414,7 +414,7 @@ class ResendTest(Base):
 class KeptErrorTest(Base):
     """#1036: the forward keeps a source's last failure, with its time, after later clean runs."""
 
-    def fail(self, on=True):
+    def set_fail(self, on=True):
         p = os.path.join(self.src, "whosaid.fail")
         if on:
             open(p, "w").close()
@@ -422,9 +422,9 @@ class KeptErrorTest(Base):
             os.unlink(p)
 
     def test_kept_after_a_clean_run_shown_with_its_age_and_replaced_by_a_newer_one(self):
-        self.fail()
+        self.set_fail()
         self.forward(code=1)
-        self.fail(False)
+        self.set_fail(False)
         self.now += 300
         self.forward()
         first = {"error": "exit 1", "at": "2030-01-10T12:00:00Z"}
@@ -438,7 +438,7 @@ class KeptErrorTest(Base):
         r = subprocess.run([FLEET, "schedule", "status"], env=self.env(), capture_output=True, text=True, timeout=60)
         self.assertIn(line, r.stdout, r.stdout + r.stderr)
         self.assertEqual(self.state(), before)
-        self.fail()
+        self.set_fail()
         self.forward("--dry-run")
         self.assertEqual(self.state(), before)
         self.forward(code=1)
@@ -454,6 +454,18 @@ class KeptErrorTest(Base):
         self.now += 300
         self.forward()
         self.assertEqual(sorted(self.state().get("lastErrors", {})), ["broken"])
+
+
+class KeptTimeoutTest(Base):
+    """The forward keeps and shows a time-out's own text, not only a kind (#1036)."""
+
+    def test_a_timeout_is_shown(self):
+        self.toml('[sources.slow]\ncmd = ["sleep", "30"]\nkind = "calendar"\ntimeout = 1\n'
+                  '[calendar_forward]\nenabled = true\nprimary = "bravo"\n')
+        self.forward()
+        self.now += 300
+        self.assertIn("calendar source slow: last failed 5m ago (2030-01-10T12:00:00Z): timed out after 1s",
+                      self.forward("status").stdout)
 
 
 class KeptRunErrorTest(Base):
@@ -581,7 +593,7 @@ class HoldTest(Base):
                 meta = rfile.transfer_state(names[-1]) or {}
             if meta.get("state") in ("delivered", "failed"):
                 return meta
-        self.fail("transfer %s never settled" % names[-1])
+        self.set_fail("transfer %s never settled" % names[-1])
 
     def transfers(self):
         with self.at(self.a):

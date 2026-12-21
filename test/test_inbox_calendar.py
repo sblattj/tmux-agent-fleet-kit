@@ -466,7 +466,7 @@ class KeptErrorTest(Base):
     def run_busy(self, minutes):
         return self.fleet("inbox", "calendar", "busy", FLEET_NOW=str(NOW + 60 * minutes))
 
-    def fail(self, on=True):
+    def set_fail(self, on=True):
         if on:
             open(self.src("whosaid.fail"), "w").close()
         else:
@@ -482,25 +482,25 @@ class KeptErrorTest(Base):
         return r.stdout
 
     def test_kept_across_clean_runs_until_a_newer_failure(self):
-        self.fail()
+        self.set_fail()
         self.run_busy(0)
-        self.fail(False)
+        self.set_fail(False)
         self.run_busy(5)
         self.assertEqual(self.kept(), {"error": "exit 1", "at": "2030-01-10T12:00:00Z"})
         now = self.busy()["sources"]["teams-calendar"]
         self.assertTrue(now["ok"])
         self.assertNotIn("error", now)
-        self.fail()
+        self.set_fail()
         self.run_busy(10)
-        self.fail(False)
+        self.set_fail(False)
         self.run_busy(15)
         self.assertEqual(self.kept()["at"], "2030-01-10T12:10:00Z")
         self.assertEqual(self.leaks(), [])
 
     def test_kept_while_the_source_is_off_gone_or_not_accepted(self):
-        self.fail()
+        self.set_fail()
         self.run_busy(0)
-        self.fail(False)
+        self.set_fail(False)
         first = {"error": "exit 1", "at": "2030-01-10T12:00:00Z"}
         self.config("")  # no calendar source at all
         self.run_busy(5)
@@ -527,6 +527,9 @@ class KeptErrorTest(Base):
         self.config()
         self.run_busy(5)
         self.assertEqual(self.kept(), {"error": "timed out after 1s", "at": "2030-01-10T12:00:00Z"})
+        r = self.fleet("schedule", "status", FLEET_NOW=str(NOW + 600))  # exit 1: no schedule running
+        self.assertIn("calendar source teams-calendar: last failed 10m ago (2030-01-10T12:00:00Z): "
+                      "timed out after 1s", r.stdout)
 
     def test_an_old_or_broken_busy_json_still_works(self):
         os.makedirs(os.path.join(self.state, "calendar"))
@@ -542,9 +545,9 @@ class KeptErrorTest(Base):
             self.assertIn("calendar", self.fleet("schedule", "status").stdout, text)
 
     def test_schedule_status_shows_the_age_and_no_peer_gets_it(self):
-        self.fail()
+        self.set_fail()
         self.run_busy(0)
-        self.fail(False)
+        self.set_fail(False)
         self.run_busy(5)
         r = self.fleet("schedule", "status", FLEET_NOW=str(NOW + 7200))
         line = "calendar source teams-calendar: last failed 2h ago (2030-01-10T12:00:00Z): exit 1"
@@ -556,6 +559,122 @@ class KeptErrorTest(Base):
                                "bool(C.refuses_file(C.busy_path())))" % (line, json.dumps(got, indent=2)), NOW)
         self.assertEqual(refused.split(), ["True", "True", "True"])
         self.ok("inbox", "calendar", "now")
+
+
+class InboxKeptErrorTest(Base):
+    """#1039: `fleet inbox poll` keeps each source's last failure, with its time, after later clean polls."""
+
+    AT = "2030-01-10T12:00:00Z"
+
+    def setUp(self):
+        super().setUp()
+        for n in ("mail", "chat"):
+            with open(self.src(n), "w") as f:
+                f.write('#!/bin/sh\nif [ -e "$0.fail" ]; then echo "SENTINEL-SUBJECT from sentinel@x.test: '
+                        'SENTINEL-TOKEN" >&2; exit 1; fi\n'
+                        'echo \'{"id": "%s-1", "from": "A", "subject": "can you review the plan"}\'\n' % n)
+            os.chmod(self.src(n), 0o755)
+        self.both()
+
+    def both(self, extra=""):
+        self.config("".join('[sources.%s]\ncmd = ["%s"]\n' % (n, self.src(n)) for n in ("mail", "chat")) + extra)
+
+    def set_fail(self, n, on=True):
+        if on:
+            open(self.src(n + ".fail"), "w").close()
+        else:
+            os.unlink(self.src(n + ".fail"))
+
+    def run_poll(self, minutes, *args):
+        return self.poll(*args, FLEET_NOW=str(NOW + 60 * minutes))
+
+    def record(self):
+        return os.path.join(self.state, "inbox-poll", "last-errors.json")
+
+    def kept(self):
+        if not os.path.exists(self.record()):
+            return {}
+        with open(self.record()) as f:
+            return json.load(f)["lastErrors"]
+
+    def shown(self, minutes, *args):
+        return self.ok("inbox", "sources", "accepted", *args, FLEET_NOW=str(NOW + 60 * minutes)).stdout
+
+    def test_kept_across_clean_polls_shown_with_its_age_and_nothing_private(self):
+        self.set_fail("mail")
+        self.run_poll(0)
+        self.set_fail("mail", False)
+        self.run_poll(5)
+        self.assertEqual(self.kept(), {"mail": {"error": "exit 1", "at": self.AT}})
+        self.assertEqual(os.stat(self.record()).st_mode & 0o777, 0o600)
+        line = "inbox source mail: last failed 2h ago (%s): exit 1" % self.AT
+        out, as_json = self.shown(120), self.shown(120, "--json")
+        self.assertIn(line, out.splitlines())
+        self.assertEqual(json.loads(as_json)["lastErrors"], self.kept())
+        self.assertEqual(self.leaks(out, as_json), [])
+
+    def test_a_newer_failure_replaces_and_another_source_keeps_its_own(self):
+        self.set_fail("mail")
+        self.set_fail("chat")
+        self.run_poll(0)
+        self.run_poll(10, "--source", "mail")
+        self.assertEqual({n: e["at"] for n, e in self.kept().items()},
+                         {"mail": "2030-01-10T12:10:00Z", "chat": self.AT})
+
+    def test_kept_while_the_source_is_off_gone_or_not_accepted(self):
+        self.set_fail("mail")
+        self.run_poll(0)
+        first = {"mail": {"error": "exit 1", "at": self.AT}}
+        self.assertEqual(self.kept(), first)
+        self.both("[switches]\nmail = false\n")
+        self.run_poll(5)
+        self.config("")
+        self.run_poll(10)
+        self.both()
+        self.ok("inbox", "sources", "drop", "mail")
+        self.run_poll(15)
+        self.assertEqual(self.kept(), first)
+        self.assertIn("inbox source mail: last failed 15m ago", self.shown(15))
+
+    def test_a_preview_writes_nothing(self):
+        self.set_fail("mail")
+        self.run_poll(0, "--no-mark")
+        self.assertFalse(os.path.exists(self.record()))
+
+    def test_a_record_that_cannot_be_written_never_fails_a_poll(self):
+        os.makedirs(os.path.join(self.record(), "in-the-way"))
+        self.set_fail("chat")
+        r = self.run_poll(0)
+        self.assertIn("INBOX mail mail-1 ", r.stdout)
+        self.assertIn("INBOX-ERR chat exit 1", r.stdout)
+        self.assertEqual([x for x in os.listdir(os.path.dirname(self.record())) if ".tmp." in x], [])
+        self.assertNotIn("last failed", self.shown(0))
+
+    def test_a_timeout_is_kept_with_its_text(self):
+        self.config('[sources.mail]\ncmd = ["sleep", "30"]\ntimeout = 1\n')
+        self.run_poll(0)
+        self.assertIn("inbox source mail: last failed 1m ago (%s): timed out after 1s" % self.AT, self.shown(1))
+
+    def test_no_peer_gets_it(self):
+        self.fail_mail()
+        line = "inbox source mail: last failed 2h ago (%s): exit 1" % self.AT
+        self.assertTrue(os.path.exists(self.record()))
+        r = subprocess.run([sys.executable, "-c",
+                            "import sys; sys.path.insert(0, %r)\n"
+                            "import fleet_calendar as C, fleet_relay_file as F\n"
+                            "print(C.refuses_text(%r))\n"
+                            "for p in %r:\n"
+                            "    try:\n        F.collect([p]); print('sent')\n"
+                            "    except ValueError as e: print(e)\n" % (LIB, line, [self.record(), self.src("plain")])],
+                           env=self.env, capture_output=True, text=True, timeout=60)
+        text, record, control = r.stdout.splitlines()
+        self.assertIn("never leave this fleet", text)
+        self.assertIn("calendar data never leaves this fleet", record)
+        self.assertEqual(control, "sent", r.stderr)
+
+    def fail_mail(self):
+        self.set_fail("mail")
+        self.run_poll(0)
 
 
 class ScheduleTest(Base):

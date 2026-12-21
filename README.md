@@ -2773,6 +2773,8 @@ cmd = ["fleet", "inbox", "calendar", "whosaid"]   # whosaid's offline Teams cale
 
 **Last failure (#1036).** Each source keeps its last failure across later clean runs, and while it is off, missing or not accepted, until a newer failure replaces it. It is a `lastErrors` map in `busy.json` and in the forward's `forward-state.json`: the kind of fault and the time, never the exporter's own words or its command line. `fleet schedule status` shows it with its age (`calendar source NAME: last failed 2h ago (...): timed out after 120s`), as does `fleet inbox calendar forward status` for the forward. The forward also keeps its own last failure (`calendar forward: last failed ... : send failed`; fixed words such as `relay config unreadable` or `primary is not a relay peer`), and `fleet schedule status` keeps a calendar job's last stop at its time limit. It is history: whether a source works now is its latest run's `ok`. The relay refuses these lines and files.
 
+The INBOX poll does the same for every source it runs (#1039): `fleet inbox sources accepted` ends with `inbox source NAME: last failed 2h ago (...): exit 1`. Only the kind of fault is stored (`timed out after 60s`, `exit 1`, `cannot run`), never what the exporter printed. The `INBOX-ERR` line of the poll itself is unchanged, `--no-mark` stores nothing, and a record that cannot be written never fails a poll. Faults of the kit's own seen, backlog or routing files are not kept.
+
 **busy.json.** `fleet schedule` runs `fleet inbox calendar busy` every 300 s, with no model. It runs each enabled, accepted calendar source once, marks nothing seen, and writes `$FLEET_STATE/calendar/busy.json` (mode 600): busy blocks as start and end (`tentative` when so), cancelled and free events left out, and per source the window it covers. No event id, title or person is in it, nor in the job's output, which is counts only. A source may print one line `{"id": "coverage@...", "coverage": {"from", "to", "syncedAt", "changesOnly"}}`; the whosaid adapter's window is the cache's synced range. A source of changes only (invites) covers no window.
 
 ```bash
@@ -2842,7 +2844,7 @@ INBOX has two lists, like WATCH's repos. The suggested list is what it could rea
 
 ```bash
 fleet inbox sources suggested           # what INBOX could read, * = accepted; --refresh runs the list commands now
-fleet inbox sources accepted            # what it does read, and the open call
+fleet inbox sources accepted            # what it does read, the open call, each source's last failure
 fleet inbox sources accept texts t-1    # your own shell only: accept a conversation (--all: every listed one)
 fleet inbox sources accept forum        # ... or a whole source that has no list_cmd
 fleet inbox sources drop texts t-1      # stops at the next poll; without an id the whole source stops

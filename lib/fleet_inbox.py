@@ -790,6 +790,31 @@ def report_error(source, message, as_json, out):
         print("INBOX-ERR %s %s" % (source, message), file=out)
 
 
+def last_errors_path():
+    return os.path.join(state_dir(), "last-errors.json")
+
+
+def last_errors():
+    """{source: {"error", "at"}}: each source's last failed run (#1039); {} when there is none or it is unreadable."""
+    try:
+        with open(last_errors_path(), encoding="utf-8") as f:
+            return _calendar().kept_errors(json.load(f))
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def keep_failure(source, error):
+    """Under the inbox lock. Only the kind of fault is stored: an exporter's stderr may hold anything. It is history
+    only, so a write that fails is dropped and never fails the poll."""
+    C = _calendar()
+    path = last_errors_path()
+    try:
+        _write_private(path, {"lastErrors": dict(last_errors(), **{source: C.kept_error(error, C.now())})})
+    except OSError:
+        with suppress(OSError):
+            os.unlink("%s.tmp.%d" % (path, os.getpid()))
+
+
 def report_queue_outage(source, error, as_json, out):
     """Report before saving the receipt. The shared inbox lock is already held."""
     marker = backlog_path(source) + ".outage"
@@ -979,6 +1004,9 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                 if current[n]["kind"] == "calendar":
                     e = _calendar().short_error(e)  # a calendar exporter's stderr may hold a meeting title (#596)
                 report_error(n, e, as_json, out)
+                if mark:
+                    out.flush()
+                    keep_failure(n, results[n][1])
                 continue
             items, bad = parse_items(text)
             if bad:

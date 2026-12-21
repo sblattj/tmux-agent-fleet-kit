@@ -473,6 +473,7 @@ test_ui_ready_page.py	52.0
 test_ui_tmux.py	1.5
 test_ui_transcript.py	0.8
 test_ui_version.sh	1.9
+test_unittest_hidden_methods.py	2.0
 test_unlisted_sender.py	2.3
 test_unregistered_desk.py	3.0
 test_update.sh	23.4

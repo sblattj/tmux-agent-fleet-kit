@@ -679,10 +679,15 @@ def main(argv):
             print("\n".join(said) or "nothing to ask")
             return rc
         doc, _ = load(cfg)
+        failed = I.last_errors() if a.cmd == "accepted" else {}  # #1039
         if a.json:
-            print(json.dumps(_load_suggested() if a.cmd == "suggested" else doc, sort_keys=True))
+            out = _load_suggested() if a.cmd == "suggested" else doc
+            print(json.dumps(dict(out, lastErrors=failed) if failed else out, sort_keys=True))
         else:
+            C = I._calendar()
             print("\n".join((render_suggested if a.cmd == "suggested" else render_accepted)(cfg, doc)))
+            for n, e in sorted(failed.items()):
+                print(C.failure_line("inbox source %s" % n, e))
         return rc
     except PermissionError as e:
         sys.stderr.write("fleet inbox sources: %s\n" % e)
