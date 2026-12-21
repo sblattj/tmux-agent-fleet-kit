@@ -7,18 +7,33 @@ Run: python3 -m unittest test/test_call_snooze_topic.py
 """
 import datetime
 import json
+import os
 from pathlib import Path
 import sys
+import time
 import unittest
+from unittest import mock
 
 import test.test_decide_queue as tdq
 from test.test_decisions import Base, FLEET, ROOT
 
 sys.path.insert(0, str(Path(ROOT, "lib")))
 import fleet_lc_tui as lc_tui  # noqa: E402
+import fleet_table  # noqa: E402
 
 TQ = tdq.TestDecideQueue
 UTC = datetime.timezone.utc
+
+# Loaded at startup by the CLI subprocess (PYTHONPATH): only parse_when's clock is pinned, so the call's own
+# timestamps stay real. The year is far ahead because a snooze refuses a return time that has passed.
+PINNED = """
+import datetime, sys
+sys.path.insert(0, %r)
+import fleet_table
+_real = fleet_table.parse_when
+_now = datetime.datetime.fromisoformat(%r)
+fleet_table.parse_when = lambda text, now=None, **kw: _real(text, now or _now, **kw)
+"""
 
 
 def parse(ref):
@@ -47,6 +62,13 @@ class TestCallSnoozeTopic(Base):
 
     def assertNear(self, got, want, slack=datetime.timedelta(minutes=2)):
         self.assertLessEqual(abs(got - want), slack, "%s is not near %s" % (got, want))
+
+    def pinned(self, now):
+        """-> env for operator_input under which parse_when reads `now` (an ISO time), in UTC."""
+        site = Path(self.tmp, "site")
+        site.mkdir(exist_ok=True)
+        (site / "sitecustomize.py").write_text(PINNED % (str(Path(ROOT, "lib")), now))
+        return {"PYTHONPATH": str(site), "PYTHONDONTWRITEBYTECODE": "1", "TZ": "UTC"}
 
     def two_calls(self, **fields):
         self.opened("Q10", **fields)
@@ -79,21 +101,16 @@ class TestCallSnoozeTopic(Base):
 
     def test_snooze_to_a_weekday_and_time(self):
         shown = self.two_calls()
-        out = self.operator_input("snooze 10 mon 9am", shown)
+        # A Monday before 09:00, where the next Monday is more than seven days away.
+        out = self.operator_input("snooze 10 mon 9am", shown, env=self.pinned("2099-01-05T00:20:00+00:00"))
         self.assertEqual(out.returncode, 0, out.stderr + out.stdout)
-        local = self.due("Q10").astimezone()
-        today = datetime.datetime.now().astimezone()
-        self.assertEqual((local.weekday(), local.hour, local.minute), (0, 9, 0))
-        self.assertGreater(local, today)
-        self.assertLessEqual(local - today, datetime.timedelta(days=7))
+        self.assertEqual(self.due("Q10"), parse("2099-01-12T09:00:00Z"))
 
     def test_snooze_to_a_clock_time(self):
         shown = self.two_calls()
-        out = self.operator_input("snooze 10 5:30pm", shown)
+        out = self.operator_input("snooze 10 5:30pm", shown, env=self.pinned("2099-01-05T18:00:00+00:00"))
         self.assertEqual(out.returncode, 0, out.stderr + out.stdout)
-        local = self.due("Q10").astimezone()
-        self.assertEqual((local.hour, local.minute), (17, 30))
-        self.assertLessEqual(local - datetime.datetime.now().astimezone(), datetime.timedelta(days=1))
+        self.assertEqual(self.due("Q10"), parse("2099-01-06T17:30:00Z"))
 
     def test_snooze_a_bad_time_is_refused_and_changes_nothing(self):
         shown = self.two_calls()
@@ -260,6 +277,50 @@ class TestCallSnoozeTopic(Base):
 
 
 del TQ  # keep unittest from collecting the borrowed class
+
+
+class TestParseWhenWeekday(unittest.TestCase):
+    """A weekday means the next one after today, on the local wall clock: never today, even before the time."""
+
+    ZONES = ("UTC", "America/Los_Angeles", "Europe/London", "Asia/Kolkata", "Australia/Lord_Howe", "Pacific/Kiritimati")
+
+    def in_zone(self, zone):
+        patch = mock.patch.dict(os.environ, {"TZ": zone})
+        patch.start()
+        time.tzset()
+        self.addCleanup(time.tzset)
+        self.addCleanup(patch.stop)
+
+    def check(self, words, now, want):
+        """`now` and `want` are local wall times."""
+        at = datetime.datetime.fromisoformat(now).astimezone()
+        got = fleet_table.parse_when(words, now=at).astimezone()
+        self.assertEqual(got.strftime("%a %Y-%m-%d %H:%M"), want, "%s said at %s" % (words, now))
+
+    def test_monday_edges_in_several_zones(self):
+        for zone in self.ZONES:
+            with self.subTest(zone=zone):
+                self.in_zone(zone)
+                for now in ("00:20", "07:00", "08:59", "09:00", "09:30"):
+                    self.check("mon 9am", "2026-12-21T" + now, "Mon 2026-12-28 09:00")
+                self.check("mon 9am", "2026-12-20T23:30", "Mon 2026-12-21 09:00")  # Sunday night
+                self.check("9am", "2026-12-21T07:00", "Mon 2026-12-21 09:00")  # today is the clock time's job
+
+    def test_daylight_saving_weeks(self):
+        # The wall clock stays 9am; the gap in real time is an hour short or long of the calendar days.
+        for zone, now, want, hours in (
+                ("America/Los_Angeles", "2027-03-08T07:00", "Mon 2027-03-15 09:00", 7 * 24 + 1),
+                ("America/Los_Angeles", "2027-11-01T07:00", "Mon 2027-11-08 09:00", 7 * 24 + 3),
+                ("America/Los_Angeles", "2027-03-13T09:00", "Mon 2027-03-15 09:00", 47),
+                ("America/Los_Angeles", "2027-11-06T09:00", "Mon 2027-11-08 09:00", 49),
+                ("Europe/London", "2027-03-27T09:00", "Mon 2027-03-29 09:00", 47),
+                ("Australia/Lord_Howe", "2027-04-03T09:00", "Mon 2027-04-05 09:00", 48.5)):
+            with self.subTest(zone=zone, now=now):
+                self.in_zone(zone)
+                self.check("mon 9am", now, want)
+                at = datetime.datetime.fromisoformat(now).astimezone()
+                gap = fleet_table.parse_when("mon 9am", now=at) - at
+                self.assertEqual(gap, datetime.timedelta(hours=hours))
 
 
 if __name__ == "__main__":

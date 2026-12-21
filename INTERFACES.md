@@ -516,6 +516,8 @@ fleet decisions snooze --topic NAME [WHEN]   (#859) tables every open call in th
                                          a call without `snooze` in allow and names it. Exit 1 when no open call has it
 fleet decisions topic <id> NAME|-        (#859) sets, changes or clears (`-`) a call's topic; human or DECIDE only
                                          WHEN: 45m, 3h, 2d, 17:30, 9am, 5:30pm, mon 9am, tomorrow [TIME], ISO with zone.
+                                         A weekday is the next one after today, never today (`mon 9am` on a Monday
+                                         is a week later, even before 09:00); times are the local wall clock
                                          A snooze tables the call (`fleet table`, reason `Snoozed in DECIDE`), never clamped
                                          to its TTL; snoozing a snoozed call moves its time
 fleet decisions upkeep                   one pass without WATCH: stale and recheck notices to DECIDE, then answers still owed (#445).
