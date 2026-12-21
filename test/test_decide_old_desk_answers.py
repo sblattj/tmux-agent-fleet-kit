@@ -70,11 +70,13 @@ class OldDeskAnswers(DeskBase):
 
     def test_an_old_answer_is_settled_once_and_starts_nothing(self):
         picks = {"yes": YES, "hold": "b", "probe": "d"}
+        # every call is opened before any answer: opening one runs intake, which would settle an earlier answer
+        ids = [self.open_call(n) for n in (1, 2, 3, 4)]
         calls = {}
-        for n, (choice, verbatim) in enumerate(sorted(picks.items()), 1):
-            calls[self.open_call(n)] = choice
-            self.answer(list(calls)[-1], verbatim)
-        page = self.open_call(4)  # the old page added how the answer came in, but still no sender
+        for cid, (choice, verbatim) in zip(ids, sorted(picks.items())):
+            self.answer(cid, verbatim)
+            calls[cid] = choice
+        page = ids[3]  # the old page added how the answer came in, but still no sender
         self.answer(page, YES, via="ui", kind="pick")
         calls[page] = "yes"
         before = self.outside()
