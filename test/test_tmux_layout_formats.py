@@ -12,7 +12,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -22,12 +21,37 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 import fleet_account_dialog as dialog  # noqa: E402
 import fleet_desk_layout as layout  # noqa: E402
+from fleet_tmux_layout import plain_layout  # noqa: E402
 import fleet_wake_box as wake  # noqa: E402
 
 _N = [0]
 
 
 @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+def setUpModule():
+    """The log says which tmux the run used."""
+    print(subprocess.run(["tmux", "-V"], stdout=subprocess.PIPE, universal_newlines=True).stdout.strip(), flush=True)
+
+
+# One window of three panes as tmux 3.8a and 3.6b each print it.
+JSON_38 = ('{"V":2,"L":{"t":"h","w":170,"h":38,"x":0,"y":0,"c":[{"t":"v","w":85,"h":38,"x":0,"y":0,"c":['
+           '{"t":"p","w":85,"h":19,"x":0,"y":0,"a":true,"i":0,"I":"%0"},'
+           '{"t":"p","w":85,"h":18,"x":0,"y":20,"i":1,"I":"%2"}]},'
+           '{"t":"p","w":84,"h":38,"x":86,"y":0,"i":2,"I":"%1"}]}}')
+OLD_36 = "baed,170x38,0,0{85x38,0,0[85x19,0,0,0,85x18,0,20,2],84x38,86,0,1}"
+
+
+class Convert(unittest.TestCase):
+    """The converter, on any tmux."""
+
+    def test_json_becomes_what_the_older_tmux_prints(self):
+        self.assertEqual(plain_layout(JSON_38), OLD_36)
+
+    def test_the_older_form_and_broken_json_pass_through(self):
+        for text in (OLD_36, "", '{"V":2', '{"V":2}'):
+            self.assertEqual(plain_layout(text), text)
+
+
 class Layout(unittest.TestCase):
     def setUp(self):
         _N[0] += 1
@@ -127,5 +151,4 @@ class Layout(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    print(subprocess.run(["tmux", "-V"], stdout=subprocess.PIPE, universal_newlines=True).stdout.strip(), flush=True)
     unittest.main()
