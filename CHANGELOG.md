@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The snooze weekday test no longer fails early on a Monday: its clock is pinned, and the rule it checks (a weekday is the next one after today, never today) is in the README and tested at the Monday edge and across daylight saving. Behavior is unchanged. (fixes #1027)
+
 ## v1.0.43 (2026-12-20)
 
 ### Added
