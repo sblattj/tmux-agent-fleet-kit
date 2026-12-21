@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -490,7 +491,8 @@ class TestWatchRechecksPinnedPr(TtlBase):
         self.assertIn("changed facts", self.text(self.answer(cid, "a")))
         self.assertEqual(self.rows()[cid]["status"], "open")
         for who, answerable in (("DECISIONS", False), ("pr-acme-widget-12", True)):
-            result = mesh.call_tool("decision_refresh", {"id": cid, "from": who})
+            with mock.patch.object(mesh, "acting_name", lambda: who):  # as in a process that lane started
+                result = mesh.call_tool("decision_refresh", {"id": cid, "from": who})
             self.assertFalse(result["isError"], result)
             result = self.answer(cid, "a")
             self.assertEqual(not result["isError"], answerable, result)
@@ -515,7 +517,8 @@ class TestWatchRechecksPinnedPr(TtlBase):
                         args = {"id": cid, "from": asker}
                         if verb == "revise":
                             args.update(question=question + " after checking the new commit.", why="Checked the new commit")
-                        checked = mesh.call_tool("decision_" + verb, args)
+                        with mock.patch.object(mesh, "acting_name", lambda: asker):  # as in a process that lane started
+                            checked = mesh.call_tool("decision_" + verb, args)
                         self.assertFalse(checked["isError"], checked)
                         row = self.rows()[cid]
                         self.assertFalse(stale.current_fact_changes(row))

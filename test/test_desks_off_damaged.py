@@ -130,7 +130,8 @@ class Damaged(base.Box):
         self.break_file()
         row, = mesh.decisions()
         mesh.ask_refresh(row, "demo reason")
-        with mock.patch.dict(os.environ, FLEET_NAME="DECIDE", FLEET_ROLE="decide"):
+        with mock.patch.dict(os.environ, FLEET_NAME="DECIDE", FLEET_ROLE="decide"), \
+                mock.patch.object(mesh, "acting_name", mesh.desk_name):  # as in a process DECIDE started
             mesh.t_decision_refresh({"id": row["id"], "note": "demo note"})
             base.decisions.revise(row["id"], question="Which colour for the new demo?", why="demo", by="DECIDE")
         self.repair("WATCH")

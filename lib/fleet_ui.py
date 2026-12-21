@@ -401,6 +401,7 @@ def banner(url, tab=None):
 
 def serve(port, bind, open_page, tab=None, out=sys.stdout, url_file=None):
     human_only("serve the fleet UI hub")
+    mesh.caller_fence("this command can't serve the fleet UI hub")  # every answer on the page is the hub's (#1034)
     if url_file is not None and os.path.lexists(url_file):  # the hub deletes it on exit, so never someone's file
         raise ValueError("--url-file %s refused: it exists already; name a new file" % url_file)
     if bind not in LOOPBACK:

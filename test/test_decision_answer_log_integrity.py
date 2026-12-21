@@ -11,6 +11,10 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "test"))
+from lane_env import run_as_person  # noqa: E402
+
+run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 sys.path.insert(0, str(ROOT / "lib"))
 import fleet_decisions as desk  # noqa: E402
 import fleet_decisions_doctor as doctor  # noqa: E402

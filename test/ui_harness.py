@@ -30,6 +30,10 @@ FIX = os.path.join(ROOT, "test", "fixtures", "ui")
 STUB = os.path.join(ROOT, "test", "stubs", "tmux-ui")
 if LIB not in sys.path:
     sys.path.insert(0, LIB)
+sys.path.insert(0, os.path.join(ROOT, "test"))
+from lane_env import run_as_person  # noqa: E402
+
+run_as_person()  # issue #1034: a lane can't start the page or answer on it, so no lane may be above these tests
 
 
 # Variables that can point a hub, or a verb it runs, at the host's real data or sign-ins: the fleet's own, the agent CLIs'

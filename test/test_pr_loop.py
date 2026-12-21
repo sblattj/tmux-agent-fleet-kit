@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -1104,6 +1105,29 @@ class TestSweepSkipsIdleLoop(StateCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertRegex(r.stdout, r"(?m)^SKIP acme/widget#12 idle lane=prl-widget-12 .*waiting=Q12")
         self.assertEqual(sends, [])
+
+    def test_wake_names_its_sender(self):
+        # the schedule runs the sweep with no lane name; a wake must not rely on `fleet send`'s default
+        log = os.path.join(self.state, "sender.log")
+        fake = os.path.join(self.state, "senderfleet")
+        with open(fake, "w") as f:
+            f.write('#!/bin/sh\necho "$1 ${FLEET_NAME:-none}" >> "%s"\n' % log)
+        os.chmod(fake, 0o755)
+        saved = {k: os.environ.get(k) for k in ("FLEET_STATE", "FLEET_BIN", "FLEET_NAME")}
+
+        def restore():
+            for k, v in saved.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+        self.addCleanup(restore)
+        os.environ.update(FLEET_STATE=self.state, FLEET_BIN=fake)
+        with mock.patch.object(P, "allow_gate"):
+            os.environ.pop("FLEET_NAME", None)
+            P.wake(self.KEY)
+            os.environ["FLEET_NAME"] = "ROUTE"
+            P.wake(self.KEY)
+        with open(log) as f:
+            self.assertEqual(f.read().splitlines(), ["send pr-loop", "send ROUTE"])
 
     def test_new_head_wakes(self):
         snap = copy.deepcopy(self.snap)

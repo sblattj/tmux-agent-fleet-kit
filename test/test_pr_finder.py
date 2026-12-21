@@ -11,6 +11,9 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lane_env import run_as_person  # noqa: E402
+
+run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 import test_pr_sweep as S  # noqa: E402
 from pr_lanes_box import AUTHORED, Box, ONE, snapshot  # noqa: E402
 

@@ -140,7 +140,8 @@ case $cmd in
           ".[\$k] += [{id:\$id,at:\$now,from:\$from,status:\"open\",question:\$q,relayTo:\$rt}] $log" >/dev/null
         if [ "$given" = "-" ]; then echo "$id"; else echo OK; fi ;;  # add - prints the id it got
   answer|_record-answer)
-        mesh may-answer || exit $?
+        # a _record- verb only copies the store's own answer to the desk (issue #1034)
+        if [ "$cmd" = _record-answer ]; then mesh may-mirror || exit $?; else mesh may-answer || exit $?; fi
         # The page and the TUI set FLEET_DECISION_EXTRA. Their answers aren't typed at a quiz (issue #502).
         [ "$cmd" = _record-answer ] || [ -n "${FLEET_DECISION_EXTRA:-}" ] || mesh no-quiz || exit $?
         id=$(need_gid "$1") a=$2; shift 2; proof=()
@@ -182,7 +183,7 @@ case $cmd in
           echo OK; exit 0
         fi
         record_elsewhere "$id" "$a" ;;
-  _record-elsewhere) mesh may-answer || exit $?
+  _record-elsewhere) mesh may-mirror || exit $?
         id=$1 a=$2
         row=$(mesh get "$id") || exit $?
         jq -e --arg a "$a" '.status=="answered-elsewhere" and .answer==$a' <<<"$row" >/dev/null || exit 4
@@ -199,7 +200,7 @@ case $cmd in
         fi
         shift 2
         mesh amend "$id" "$a" "$(to_json "$@")" "$here/desk.sh" ;;
-  _record-amend) mesh may-answer || exit $?
+  _record-amend) mesh may-mirror || exit $?
         id=$1 a=$2 st=$3 at=$4
         row=$(mesh get "$id") || exit $?
         jq -e --arg a "$a" '.answerAmendment.verbatim==$a' <<<"$row" >/dev/null || exit 4

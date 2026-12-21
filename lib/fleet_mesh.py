@@ -71,6 +71,64 @@ def orch_name():
     return os.environ.get("FLEET_ROUTE") or "ROUTE"
 
 
+# Issue #1029: what `fleet send` and `fleet relay send` sign with where there is no lane name. Never a desk's: lanes act
+# on a message from ROUTE or DECIDE (rearm_reason), and anything can run a plain shell.
+PLAIN_SHELL = "plain-shell"
+
+
+def sender_name():
+    """The sender of a send from a command line: $FLEET_NAME, else the adopted desk it runs under (issue #824), else
+    PLAIN_SHELL."""
+    name = os.environ.get("FLEET_NAME")
+    if name:
+        return name
+    if not os.environ.get("FLEET_SIDE"):
+        try:
+            import fleet_desk_adopt
+            ident = fleet_desk_adopt.identity()
+        except Exception as e:  # a failed lookup never blocks the send
+            log("adopted identity lookup failed: %s" % type(e).__name__)
+            ident = None
+        if ident:
+            return ident[0]
+    return PLAIN_SHELL
+
+
+def acting_name():
+    """Issue #1033: who changes a call or writes to its asker from a command line: $FLEET_NAME when it isn't the
+    desk's, else what the processes above say (lib/fleet_caller.py): the desk, the lane it runs under, or
+    sender_name(). Relayed answers keep the desk's name (fleet_decisions.sender)."""
+    name, desk = os.environ.get("FLEET_NAME"), desk_name()
+    if name and name != desk:
+        return name
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fleet_caller
+    try:
+        if fleet_caller.answer_caller() in ("decide", "decide-unverified"):
+            return desk
+    except fleet_caller.NotAllowed:
+        try:
+            lane = fleet_caller.resolve_caller_lane()[2]
+        except (OSError, subprocess.SubprocessError):
+            lane = None
+        if lane and lane != desk:
+            return lane
+    who = sender_name()
+    return PLAIN_SHELL if who == desk else who
+
+
+def refuse_name_claim(by, verb):
+    """Issue #1033: only the desk itself acts under the desk's name, and only a shell that is no lane (or the desk, for
+    the human) under PLAIN_SHELL."""
+    if by in (desk_name(), PLAIN_SHELL):
+        who = acting_name()
+        if who not in (by, desk_name()):
+            raise PermissionError("%s can't %s as %s: only %s itself uses that name" % (
+                who, verb, by, by if by != PLAIN_SHELL else "a shell that is no lane"))
+
+
 # Desk names from before the four-desk rename. A lane launched before it still has FLEET_DECIDE=DECISIONS and
 # FLEET_ROUTE=ORCHESTRATOR in its env, so its decision_open and peer_send name a desk nobody reads. deliver() maps
 # them to the live desk: only when the roster has the successor and no lane under the old name (a fleet that still
@@ -4138,7 +4196,12 @@ def rearm_reason(frm, text, marker):
             return "wake %s" % key
     holds = marker.get("holds") if isinstance(marker.get("holds"), dict) else {}
     calls = [q for q in (marker.get("calls") or []) if isinstance(q, str) and q]
+    pl = marker.get("prLoop")
+    woke = pl and re.match(r"PR-LOOP WAKE %s(?![0-9])" % re.escape(pl), text or "")  # issue #272: whoever sends the wake
     if holds and calls and all(q in holds for q in calls):
+        # issue #1029: the loop's own wake is the news an outside hold waits for; a ROUTE hold still needs ROUTE
+        if woke and all(holds[q] == "outside" for q in calls):
+            return "wake %s" % pl
         # issue #368: a wait on ROUTE holds alone (fleet-goal wait --on ROUTE) re-arms only on a message from ROUTE
         # issue #962: an outside hold (a PR push, a person's reply) is re-armed by ROUTE relaying it, as a ROUTE hold
         owners = set(orch_name() if o in ("ROUTE", "outside") else o for o in holds.values())
@@ -4146,8 +4209,7 @@ def rearm_reason(frm, text, marker):
         return "from %s" % frm if sender in owners or frm in owners else None
     if frm in (desk_name(), orch_name()) or frm in RETIRED_DESKS:
         return "from %s" % frm
-    pl = marker.get("prLoop")
-    if pl and re.match(r"PR-LOOP WAKE %s(?![0-9])" % re.escape(pl), text or ""):  # issue #272: whoever sends the wake
+    if woke:
         return "wake %s" % pl
     m = re.match(r"\[answer ([^\]\s]+)\]", text or "")
     if m:  # a decision answer relayed to its asker (decision_answer, the desk UI), whoever sent it
@@ -7217,7 +7279,7 @@ def ask_refresh(row, why, frm=None):
     text = ("[refresh %s] %s. Re-check the subject: decision_refresh %s if the call still holds (no such "
             "tool yet? run `fleet decisions refresh-call %s --note ...`), decision_revise %s if anything "
             "moved; the human sees the updated call." % (did, why, did, did, did))
-    sender = frm or os.environ.get("FLEET_NAME") or desk_name()
+    sender = frm or acting_name()
     results = []
     for asker in current_askers(row or {}):
         try:
@@ -7239,7 +7301,9 @@ def t_decision_refresh(args):
     if row is None:
         raise ValueError("no such decision: %s" % did)
     askers = current_askers(row)
-    if by not in askers and by != desk_name():
+    refuse_name_claim(by, "refresh a call")
+    human = by == PLAIN_SHELL and not _MCP_CALL[0] and human_caller()  # issue #1033: the human's own shell, by its name
+    if by not in askers and by != desk_name() and not human:
         raise ValueError("%s is %s's call: only its asker or the desk refreshes it" % (row.get("id"), ", ".join(askers)))
     if row.get("status") != "open":
         raise closed_error(row)
@@ -7265,7 +7329,7 @@ def t_decision_refresh(args):
         if any(r.get(k) != row.get(k) for k in ("question", "options", "claims", "subject", "refreshedAt")):
             raise ValueError("%s changed while it was being re-checked; retry the refresh" % r["id"])
         askers = current_askers(r)
-        if by not in askers and by != desk_name():
+        if by not in askers and by != desk_name() and not human:
             raise Refused("%s moved to %s while it was being re-checked" % (r["id"], ", ".join(askers)))
         if pin and len(askers) > 1:
             prior = r.get("subject") or {}
@@ -7394,6 +7458,7 @@ def _ago_iso(at):
 _ANSWER_FIELDS = (
     "shownVersion", "subjectCheck", "answerDelivery", "answerAmendment", "answerAmendmentLogged",
     "via", "answerFrontend", "answerKind", "answeredRev", "answerLogDamageBefore", "joinedAnswerOf",
+    "answerCaller",
 )
 
 
@@ -7788,7 +7853,8 @@ def _flush_amendment(line):
     update_decision(line["id"], mark_logged)
 
 
-def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=None, joined=True):
+def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=None, joined=True,
+                   caller=None):
     """Commit the replacement and cancel the old receipt before returning to the desk. Issue #925: the calls one
     join answered with this answer get the same addendum, each for its own askers."""
     row = _amendment_target(did)
@@ -7830,6 +7896,8 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
         unsafe = {"shownVersion", "subjectCheck", "answeredRev", "deliveryId", "frontend", "delivery", "action",
                   "amendsIdentity"}
         line.update({k: v for k, v in extra.items() if k not in unsafe})
+        if caller:
+            line["caller"] = caller
         if row.get("laneCall"):
             recipients = current_askers(row)
         line.update(id=cid, at=now(), asker=row.get("from") or "", amend=True, amended=addendum,
@@ -7884,7 +7952,7 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
     if joined:
         for partner in _joined_answer_partners(row):
             try:
-                amend_decision(partner, addendum, desk_script=desk_script, legacy=legacy, joined=False)
+                amend_decision(partner, addendum, desk_script=desk_script, legacy=legacy, joined=False, caller=caller)
             except (OSError, ValueError) as exc:
                 print("WARN %s amended; its joined call %s was not: %s" % (cid, partner, exc), file=sys.stderr)
 
@@ -7912,6 +7980,8 @@ def _answer_log_line(row, delivery, results):
         line["shownVersion"] = row["shownVersion"]
     if row.get("answerFrontend"):
         line["frontend"] = row["answerFrontend"]
+    if row.get("answerCaller"):
+        line["caller"] = row["answerCaller"]
     if row.get("subjectCheck"):
         line["subjectCheck"] = row["subjectCheck"]
     elif delivery.get("note"):
@@ -8324,6 +8394,8 @@ def _settle_joins(rows):
             fields = {"via": "join", "joinedAnswerOf": source["id"], "answeredRev": row.get("rev") or 1}
             if kind:
                 fields["answerKind"] = kind
+            if source.get("answerCaller"):
+                fields["answerCaller"] = source["answerCaller"]
             set_decision_answer(row, source["answer"], fields, recorded=True)
             delivery = source.get("answerDelivery") or {}
             queue_decision_delivery(row, delivery.get("from") or desk_name(), delivery.get("note") or "")
@@ -8444,10 +8516,28 @@ def _check_desk_closed(row):
             raise Refused("%s is already %s in the desk record" % (row["id"], status))
 
 
+ANSWER_REFUSED = "only DECIDE or the human can record a decision answer"
+
+
+def caller_fence(refused):
+    """Issue #1034: who really started this command, from its process ancestry (lib/fleet_caller.py answer_caller),
+    whatever its settings say. Returns the caller's label; raises PermissionError with `refused` and the reason."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fleet_caller
+    try:
+        return fleet_caller.answer_caller()
+    except fleet_caller.NotAllowed as e:
+        raise PermissionError("%s: %s" % (refused, e)) from None
+
+
 def answer_fence(*, roster_fallback=False):
+    """Every path that records an answer calls this first and keeps what it returns as the answer's `answerCaller`."""
     side_refuse("answer")
     if not human_caller(allow_decide=True, roster_fallback=roster_fallback):
-        raise PermissionError("only DECIDE or the human can record a decision answer")
+        raise PermissionError(ANSWER_REFUSED)
+    return caller_fence(ANSWER_REFUSED)
 
 
 def check_no_quiz():
@@ -8481,7 +8571,7 @@ def check_explicit_answer(row, answer, rev=None, version=None, kind="pick"):
 
 def t_decision_answer(args):
     # Older Codex MCP configs forward the lane name alone.
-    answer_fence(roster_fallback=True)
+    caller = answer_fence(roster_fallback=True)
     check_no_quiz()
     did, answer = args.get("id"), args.get("answer")
     if not did or not answer:
@@ -8491,10 +8581,10 @@ def t_decision_answer(args):
         raise ValueError("no such decision: %s" % did)
     with decision_delivery_lock(row["id"]):
         row = decision_write_target(row["id"], require_row=True)
-        return _answer_decision_locked(args, row, answer)
+        return _answer_decision_locked(args, row, answer, caller)
 
 
-def _answer_decision_locked(args, row, answer):
+def _answer_decision_locked(args, row, answer, caller):
     _check_desk_closed(row)
     answer = answer_with_text(row, answer)
     frm = os.environ.get("FLEET_NAME") or desk_name()
@@ -8531,7 +8621,8 @@ def _answer_decision_locked(args, row, answer):
     version = args.get("version")
     note = check_explicit_answer(row, answer, args.get("rev"), version)
     kind = "pick" if _picked_option(row, answer) else "own"
-    fields = {"answeredRev": row.get("rev") or 1, "answerKind": kind, "via": "desk", "answerFrontend": "mcp"}
+    fields = {"answeredRev": row.get("rev") or 1, "answerKind": kind, "via": "desk", "answerFrontend": "mcp",
+              "answerCaller": caller}
     if version:
         fields["shownVersion"] = version
     if note.startswith("subject ") and note.endswith("re-checked: unchanged"):
@@ -8613,6 +8704,7 @@ def t_decision_revise(args):
     askers = current_askers(row) if row is not None else []
     if row is not None and by not in askers and by != desk_name():
         raise revise_refusal(row, askers)
+    refuse_name_claim(by, "revise a call")
     outbox_numbers(by, str(args.get("question") or ""), why,
                    json.dumps([args.get("options"), args.get("claims")], ensure_ascii=False),
                    str(args.get("summary") or ""))
@@ -9288,21 +9380,22 @@ def decision_cli(args):
                 raise Refused("%s is %s: amend adds to an answer already given" % (args[1], r.get("status")))
             return 0
         if verb == "amend" and len(args) == 5:
-            answer_fence()
+            caller = answer_fence()
             check_no_quiz()
             recipients = decode_json(args[3])
             if not isinstance(recipients, list) or not all(isinstance(lane, str) for lane in recipients):
                 raise ValueError("desk relay recipients must be a JSON list of lane names")
-            amend_decision(args[1], args[2], recipients, desk_script=args[4])
+            amend_decision(args[1], args[2], recipients, desk_script=args[4], caller=caller)
             return 0
         if verb == "append-log" and len(args) == 1:
-            answer_fence()
+            caller = answer_fence()
             rec = decode_json(sys.stdin.read())
             if not isinstance(rec, dict) or not rec.get("id") or not isinstance(rec.get("verbatim"), str):
                 raise ValueError("append-log requires an answer record")
+            rec["caller"] = caller
             row = decision_write_target(rec["id"])
             if rec.get("amend") and isinstance(rec.get("amended"), str):
-                amend_decision(rec["id"], rec["amended"], rec.get("relayedTo"), legacy=rec)
+                amend_decision(rec["id"], rec["amended"], rec.get("relayedTo"), legacy=rec, caller=caller)
             else:
                 cid = row["id"] if row else rec["id"]
                 with decision_delivery_lock(cid):
@@ -9315,7 +9408,7 @@ def decision_cli(args):
             print(json.dumps(latest_decision_answers().get(args[1], {})))
             return 0
         if verb in ("mark", "check") and len(args) >= 3:
-            answer_fence()
+            caller = answer_fence()
             if verb == "mark" and not os.environ.get("FLEET_DECISION_EXTRA"):  # set by the page and the TUI
                 check_no_quiz()
             did, answer = args[1:3]
@@ -9366,7 +9459,7 @@ def decision_cli(args):
             if verb == "check":
                 print("ok%s" % ((": " + note) if note else ""))
                 return 0
-            fields = {"via": "desk", "answeredRev": row.get("rev") or 1}
+            fields = {"via": "desk", "answeredRev": row.get("rev") or 1, "answerCaller": caller}
             delivery = None
             if parsed.status == "answered":
                 fields.update(answerKind="pick", answerFrontend="desk")
@@ -9398,6 +9491,13 @@ def decision_cli(args):
             return 0
         if verb == "may-answer" and len(args) == 1:
             answer_fence()
+            return 0
+        if verb == "may-mirror" and len(args) == 1:
+            # desk.sh _record-*: they copy an answer the store already holds to the desk, word for word, and refuse
+            # any other, so upkeep may run them from the schedule too.
+            side_refuse("answer")
+            if not human_caller(allow_decide=True):
+                raise PermissionError(ANSWER_REFUSED)
             return 0
         if verb == "no-quiz" and len(args) == 1:
             check_no_quiz()

@@ -248,6 +248,12 @@ class AdoptBackgroundJob(LivingBase):
         self.assertEqual(self.row()["pid"], self.job)
 
         # 5. the job previews and peer_sends; the other job is still no desk
+        # issue #1033: the adopted desk, which has no FLEET_NAME, still acts under its own name
+        rc, out = self.in_job([sys.executable, "-c", "import sys; sys.path.insert(0, %r); import fleet_mesh, fleet_caller; "
+                               "print(fleet_mesh.acting_name(), fleet_caller.answer_caller())"
+                               % os.path.dirname(MESH)])
+        print("verdict the adopted desk's own name: rc=%d %r" % (rc, out))
+        self.assertEqual((rc, out.split()[0]), (0, "DECIDE"), out)
         rc, out = self.preview()
         print("verdict preview after adopt: rc=%d %r" % (rc, out))
         self.assertEqual(rc, 0, out)

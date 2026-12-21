@@ -10,10 +10,15 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "test"))
+from lane_env import run_as_person  # noqa: E402
+
+run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 LIB = os.path.join(ROOT, "lib")
 FLEET = os.path.join(ROOT, "bin", "fleet")
 DESK = os.path.join(ROOT, "skills", "running-the-decisions-desk", "desk.sh")
@@ -344,7 +349,8 @@ class Wired(unittest.TestCase):
 
     # ---- desk.sh revise / amend: the same path
     def test_desk_revise_same_path_and_tells_the_asker(self):
-        p = self.run_ok([DESK, "revise", "Q1", Q_REWORD, "the lane's test shows jitter"])
+        p = self.run_ok([DESK, "revise", "Q1", Q_REWORD, "the lane's test shows jitter"],
+                        env={"FLEET_NAME": "DECISIONS", "FLEET_ROLE": "decide"})
         self.assertEqual(p.stdout.strip(), "OK")
         r = self.rows()[0]
         gi, g = self.goal_item()

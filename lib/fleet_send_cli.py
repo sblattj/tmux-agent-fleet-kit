@@ -1,11 +1,10 @@
 """Read fleet send input before handing it to the mesh."""
 
-import os
 import sys
 from pathlib import Path
 
 import fleet_images
-from fleet_mesh import deliver, outbox_numbers, state_dir
+from fleet_mesh import deliver, outbox_numbers, sender_name, state_dir
 
 USAGE = "usage: fleet send <to> <text> | fleet send <to> --file PATH | fleet send <to> -\n"\
         "       fleet send <to> --image PATH [--image PATH ...] [<text> | --file PATH | -]"
@@ -41,7 +40,7 @@ def main(args):
         print(f"fleet send: cannot read UTF-8 message: {error}", file=sys.stderr)
         return 1
 
-    sender = os.environ.get("FLEET_NAME") or os.environ.get("FLEET_ROUTE") or "ROUTE"
+    sender = sender_name()
     try:
         outbox_numbers(sender, text)
     except ValueError as e:

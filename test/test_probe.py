@@ -26,6 +26,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import loopback_httpd  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "test"))
+from lane_env import run_as_person  # noqa: E402
+
+run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 LIB = os.path.join(ROOT, "lib")
 sys.path.insert(0, LIB)
 
@@ -150,6 +154,7 @@ class Base(unittest.TestCase):
 
     def as_role(self, role, name=None):
         os.environ["FLEET_ROLE"] = role
+        name = name or (mesh.desk_name() if role == "decide" else None)  # a real desk always has its name
         if name:
             os.environ["FLEET_NAME"] = name
         else:

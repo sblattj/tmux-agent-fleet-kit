@@ -162,6 +162,8 @@ def _read_json(path, default):
 
 
 def sender():
+    """The name a relayed answer carries: the desk's, whoever gave it (the log's `caller` says who, #1034). Everything
+    else that is sent or stored takes mesh.acting_name() (#1033)."""
     return os.environ.get("FLEET_NAME") or mesh.desk_name()
 
 
@@ -559,7 +561,7 @@ def tell_decide_answered_elsewhere(cid, option, kind, frontend):
         return None
     what = option if kind == "pick" and option else kind
     desk = mesh.desk_name()
-    return mesh.deliver(sender(), desk, "ANSWERED-ELSEWHERE %s %s (%s)" % (cid, what, frontend), wake_self=True)
+    return mesh.deliver(mesh.acting_name(), desk, "ANSWERED-ELSEWHERE %s %s (%s)" % (cid, what, frontend), wake_self=True)
 
 
 class PickChanged(ValueError):
@@ -595,6 +597,7 @@ def mark_checked_pick(card, checked, verbatim, fields, note):
 def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=None, frontend="web",
          rev=None, version=None):
     """Validate the displayed call, commit the checked row, then relay its answer."""
+    caller = mesh.answer_fence()
     cfg = load_config()
     pre = find_open(cid)
     if ((rev is not None and str(rev) != str(pre["rev"])) or
@@ -620,20 +623,21 @@ def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=N
         mesh.check_answer_facts(proposition, kind)
     except mesh.Refused as exc:
         if irreversible and row is not None:
-            mesh.ask_refresh(row, str(exc), sender())
+            mesh.ask_refresh(row, str(exc))
         raise
     if row is not None:
         try:
             note = mesh.pick_check(row, verbatim, kind)
         except mesh.Refused as e:
-            mesh.ask_refresh(row, str(e), sender())
+            mesh.ask_refresh(row, str(e))
             mesh.log("decisions-ui pick %s refused: %s" % (pre["id"], e))
             raise
     with _lock():
         card = find_open(cid)
         if pre["pickVersion"] != card["pickVersion"] or (kind != "refuse" and card.get("factsChanged")):
             raise PickChanged(card)
-        fields = {"answerKind": kind, "via": via, "answeredRev": card["rev"], "answerFrontend": frontend}
+        fields = {"answerKind": kind, "via": via, "answeredRev": card["rev"], "answerFrontend": frontend,
+                  "answerCaller": caller}
         if version:
             fields["shownVersion"] = version
         if note.startswith("subject ") and note.endswith("re-checked: unchanged"):
@@ -719,9 +723,9 @@ def _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_m
         copied.append(orch)
     rec_extra = {"via": via, "frontend": frontend, "kind": kind, "copiedTo": copied,
                  "delivery": delivery, "answeredRev": arev}
-    for field in ("shownVersion", "subjectCheck"):
+    for field, key in (("shownVersion", "shownVersion"), ("subjectCheck", "subjectCheck"), ("answerCaller", "caller")):
         if field in fields:
-            rec_extra[field] = fields[field]
+            rec_extra[key] = fields[field]
     if stale:
         rec_extra.update(answeredRev=arev, warning=stale)
     if forwarded:
@@ -955,7 +959,7 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
     summary = mesh.clean_summary(summary)  # issue #996
     if summary:
         changes["summary"] = summary
-    by = by or sender()
+    by = by or mesh.acting_name()
     gi = _goal_item(cid)
     current = mesh.decision_write_target(cid, gi, require_row=True)
     if current.get("status") != "open":
@@ -1015,7 +1019,7 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
             raise ValueError("desk.sh _revised %s failed: %s" % (gi["id"], out))
     askers = mesh.current_askers(row)
     desk = mesh.desk_name()
-    recipients = _uniq(askers + ([desk] if by in askers else []))
+    recipients = _uniq(askers + ([desk] if by != desk else []))
     text = "[revised %s rev %d by %s] changed: %s; why: %s%s; now: %s" % (
         row.get("id") or cid, entry["rev"], by, ", ".join(entry["changed"]), entry["why"],
         ("; source: " + entry["source"]) if entry.get("source") else "", row.get("question"))
@@ -1044,7 +1048,7 @@ def overtaken(cid, reason):
     reason = " ".join(str(reason or "").split())
     if not reason:
         raise ValueError("a reason is required: fleet decisions overtaken <id> --reason \"<why>\"")
-    by = sender()
+    by = mesh.acting_name()
     lk = _lock()
     try:
         card = find_open(_row_id(cid))
@@ -1376,7 +1380,7 @@ def cli_refresh_origin():
 def refresh_all(cfg=None, origin=None):
     cfg = cfg or load_config()
     cards, _ = open_cards(include_snoozed=True)
-    frm = sender()
+    frm = mesh.acting_name()
     ids = ", ".join(c["id"] for c in cards) or "none"
     request = mesh.deliver(frm, mesh.orch_name(), (
         "[DECISIONS UI] refresh all (started by: %s): please ask every live lane to re-sync (git, CI, tracker, "
@@ -1621,7 +1625,7 @@ def ask_revise(cid, b):
     asker = next(iter(mesh.current_askers(row, [row.get("from")])), None)
     if not asker:
         raise ValueError("%s has no asker to ping" % cid)
-    res = mesh.deliver(sender(), asker, b["text"])
+    res = mesh.deliver(mesh.acting_name(), asker, b["text"])
     return {"ok": True, "id": cid, "asked": asker, "result": res}
 
 
@@ -2796,6 +2800,7 @@ def make_handler(token, hub, allowed_hosts):
 
 def serve(port, bind, open_page):
     human_only("serve the DECISIONS UI")
+    mesh.caller_fence("this command can't serve the DECISIONS UI")  # every answer on the page is its own (#1034)
     if bind not in LOOPBACK:
         raise ValueError("--bind %s refused: the DECISIONS UI binds loopback only (127.0.0.1 or ::1)" % bind)
     cfg = load_config()
@@ -3367,6 +3372,7 @@ def main(argv):
                 if not isinstance(subj, dict) or not subj.get("ref"):
                     raise ValueError("refresh-call --host: %s has no subject to read" % rest[0])
                 args["subject"] = {"ref": subj["ref"], "host": host}
+            args.setdefault("from", mesh.acting_name())
             print(mesh.t_decision_refresh(args))
             return 0
         if cmd == "revise":  # issue #60: the one revise path; desk.sh revise calls this
@@ -3382,9 +3388,12 @@ def main(argv):
                 k, v = flags[rest[i]], rest[i + 1]
                 kw[k] = json.loads(v) if k in ("options", "claims") else v
                 i += 2
-            if kw.get("by", sender()) != sender() and not mesh.human_caller(allow_decide=True):
+            me = mesh.acting_name()
+            if kw.get("by", me) != me and not (me in (mesh.desk_name(), mesh.PLAIN_SHELL)
+                                               and mesh.human_caller(allow_decide=True)):
                 raise PermissionError("%s can't revise as %s: only %s or the human passes --by for someone else"
-                                      % (sender(), kw["by"], mesh.desk_name()))
+                                      % (me, kw["by"], mesh.desk_name()))
+            mesh.refuse_name_claim(kw.get("by"), "revise a call")
             _print(revise(cid, **kw))
             return 0
         if cmd == "join":  # issue #925; desk.sh join calls this
@@ -3402,7 +3411,7 @@ def main(argv):
                      in TASK_KINDS]
             if tasks:  # its yes forwards one TASK to ROUTE; a join would hide which call carried it
                 raise mesh.Refused("%s forwards a task on a yes: answer each one on its own" % " ".join(tasks))
-            rows = mesh.join_decisions(rest, sender())
+            rows = mesh.join_decisions(rest, mesh.acting_name())
             print("joined %s: one answer to any of them answers each asker under its own id"
                   % " ".join(r["id"] for r in rows))
             return 0

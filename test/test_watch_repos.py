@@ -30,6 +30,9 @@ LIB = os.path.join(ROOT, "lib")
 FLEET = os.path.join(ROOT, "bin", "fleet")
 sys.path.insert(0, LIB)
 sys.path.insert(0, os.path.join(ROOT, "test"))
+from lane_env import run_as_person  # noqa: E402
+
+run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 
 import fleet_watch_active as A  # noqa: E402
 import fleet_watch_contract as C  # noqa: E402
