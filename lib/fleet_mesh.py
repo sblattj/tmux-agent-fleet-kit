@@ -83,24 +83,32 @@ DOUBTFUL_CALLERS = ("fleet-pane", "no-terminal")  # accepted, and DECIDE asks th
 
 
 def canonical_name(name):
-    """HUMAN for its old name, whatever the case; every other name as it is."""
-    return HUMAN if isinstance(name, str) and name.lower() in (HUMAN, OLD_HUMAN) else name
+    """The name without spaces around it. A reserved name and the desk's in their one spelling, whatever the case, and
+    HUMAN for its old name."""
+    if not isinstance(name, str):
+        return name
+    name = name.strip()
+    if name.lower() in RESERVED_SENDERS:
+        return UNNAMED if name.lower() == UNNAMED else HUMAN
+    return desk_name() if name.lower() == desk_name().lower() else name
 
 
 def _own_name():
     """$FLEET_NAME, but never a reserved sender name: those are only given by _name_from_ancestry."""
-    name = os.environ.get("FLEET_NAME")
-    return None if name and name.lower() in RESERVED_SENDERS else name
+    name = canonical_name(os.environ.get("FLEET_NAME"))
+    return None if name in RESERVED_SENDERS else name
 
 
-def _name_from_ancestry():
-    """The desk, the lane this runs under, HUMAN when neither is above it, else UNNAMED (lib/fleet_caller.py)."""
+def _name_from_ancestry(sure=False):
+    """The desk, the lane this runs under, HUMAN when neither is above it, else UNNAMED (lib/fleet_caller.py). sure: a
+    desk session the roster can't vouch for is UNNAMED too."""
     here = os.path.dirname(os.path.abspath(__file__))
     if here not in sys.path:
         sys.path.insert(0, here)
     import fleet_caller
     try:
-        return answer_sender(fleet_caller.answer_caller())
+        caller = fleet_caller.answer_caller()
+        return UNNAMED if sure and caller == "decide-unverified" else answer_sender(caller)
     except fleet_caller.NotAllowed:
         try:
             lane = fleet_caller.resolve_caller_lane()[2]
@@ -125,7 +133,7 @@ def _adopted_name():
 def sender_name():
     """The sender of a send from a command line: $FLEET_NAME, else the adopted desk it runs under (issue #824), else
     what the processes above say, so a lane without its settings can't sign as HUMAN (issue #1045)."""
-    return _own_name() or _adopted_name() or _name_from_ancestry()
+    return _own_name() or _adopted_name() or _name_from_ancestry(sure=True)
 
 
 def acting_name():
@@ -8055,7 +8063,7 @@ def tell_was_it_you(line, answer, kind):
     text = was_it_you(line["id"], line["caller"], answer, line.get("at") or now(), line.get("via") or "desk", kind)
     try:
         return deliver(HUMAN, desk_name(), text, message_key="was-it-you-" + hashlib.sha256(text.encode()).hexdigest()[:32])
-    except (OSError, ValueError) as e:
+    except Exception as e:  # the answer is already recorded
         log("was-it-you notice: %s" % type(e).__name__)
         return None
 
@@ -9508,7 +9516,8 @@ def decision_cli(args):
                     if current and current_answer_amendment(current):
                         raise Refused("%s has an amended answer" % cid)
                     _append_line(decisions_log_path(), json.dumps(rec))
-                if not rec.get("frontend"):  # a pick (it names its frontend) tells DECIDE itself
+                asked = current and current.get("answer") == rec["verbatim"] and current.get("answerCaller") in DOUBTFUL_CALLERS
+                if not rec.get("frontend") and not asked:  # a pick (it names its frontend) or the stored answer did it
                     tell_was_it_you(rec, rec["verbatim"], "pick")
             return 0
         if verb == "latest-log" and len(args) == 2:
@@ -9600,6 +9609,9 @@ def decision_cli(args):
         if verb == "may-answer" and len(args) == 1:
             answer_fence()
             return 0
+        if verb == "tell-elsewhere" and len(args) == 3:  # desk.sh elsewhere, for a desk item with no store row
+            tell_was_it_you({"id": args[1], "caller": answer_fence()}, args[2], "own")
+            return 0
         if verb == "may-mirror" and len(args) == 1:
             # desk.sh _record-*: they copy an answer the store already holds to the desk, word for word, and refuse
             # any other, so upkeep may run them from the schedule too.
@@ -9658,7 +9670,11 @@ def main(argv):
     if cmd == "send" and len(argv) >= 5:
         import fleet_desks_retired
         try:
-            print(deliver(argv[2], argv[3], " ".join(argv[4:])))
+            refuse_name_claim(argv[2], "send")
+            print(deliver(canonical_name(argv[2]), argv[3], " ".join(argv[4:])))
+        except PermissionError as e:
+            sys.stderr.write("FAIL not sent: %s\n" % e)
+            return 4
         except fleet_desks_retired.Unreadable as e:
             sys.stderr.write("FAIL not sent: %s\n" % e)
             return 1

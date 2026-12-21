@@ -182,7 +182,8 @@ case $cmd in
           FLEET_DECISION_DESK_SCRIPT=$here/desk.sh mesh mark "$id" "$a" answered-elsewhere >/dev/null || exit $?
           echo OK; exit 0
         fi
-        record_elsewhere "$id" "$a" ;;
+        record_elsewhere "$id" "$a"
+        mesh tell-elsewhere "$id" "$a" || true ;;  # the item is recorded; asking "was this you?" never fails it
   _record-elsewhere) mesh may-mirror || exit $?
         id=$1 a=$2
         row=$(mesh get "$id") || exit $?

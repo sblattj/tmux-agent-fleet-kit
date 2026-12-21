@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_answer_caller as base  # noqa: E402
@@ -78,10 +79,43 @@ class Signed(base.Base):
         self.assertEqual((line["by"], line["caller"]), ("human", "no-terminal"))
         self.assertEqual(len(self.asked()), 1)
 
+    def test_a_stored_answer_logged_again_asks_no_second_time(self):
+        rc, out = self.as_("human", base.MESH + ["mark", "Q1", "a: red"])
+        self.assertEqual(rc, 0, out)
+        self.py("m = __import__('fleet_mesh'); m.flush_decision_notices()")
+        rec = json.dumps({"id": "Q1", "verbatim": "a: red", "relayedTo": []})
+        argv = ["bash", "-c", 'printf "%s" "$1" | "${@:2}"', "_", rec] + base.MESH + ["append-log"]
+        rc, out = self.as_("human", argv)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.asked()), 1, self.inbox("DECIDE"))
+
+    def test_a_desk_item_answered_elsewhere_asks_once(self):
+        for mode, env, want in (("human", {}, 1), ("lane:decide:DECIDE", DECIDE, 0)):
+            with self.subTest(mode):
+                self.doCleanups()
+                self.setUp()
+                path = self.env["FLEET_DESK_GOAL"]
+                with open(path) as f:
+                    goal = json.load(f)
+                key = "openCalls" if "openCalls" in goal else "openQuestions"
+                goal.setdefault(key, []).append({"id": "D1", "at": "2026-01-01T00:00:00Z", "from": "asker",
+                                                 "status": "open", "question": "Which size?", "relayTo": ["asker"]})
+                with open(path, "w") as f:
+                    json.dump(goal, f)
+                rc, out = self.as_(mode, ["bash", base.DESK, "elsewhere", "D1", "large"], **env)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(len(self.asked()), want, out)
+
+    def test_a_notice_that_cant_be_sent_never_fails_the_answer(self):
+        with mock.patch.object(mesh, "deliver", side_effect=RuntimeError("no desk")), mock.patch.object(mesh, "log"):
+            self.assertIsNone(mesh.tell_was_it_you({"id": "Q9", "caller": "no-terminal"}, "yes", "pick"))
+
     def test_an_addendum_is_signed_by_who_added_it(self):
         self.recorded(self.as_("lane:decide:DECIDE", base.PICK, **DECIDE), "decide")
+        before = self.inbox("asker")
         rc, out = self.as_("human", ["bash", base.DESK, "amend", "Q1", "the dark one", "asker"])
         self.assertEqual(rc, 0, out)
+        self.assertEqual(self.inbox("asker"), before, "an addendum is only recorded: rare-cases.md has DECIDE send it")
         self.assertEqual([(r["by"], r["caller"]) for r in self.log()], [("DECIDE", "decide"), ("human", "no-terminal")])
         self.assertEqual(len(self.asked()), 1)
         self.assertIn("the dark one", self.asked()[0]["text"])
@@ -116,7 +150,31 @@ class Name(base.Base):
         self.assertEqual(self.sent("human"), "human")
         self.assertEqual(self.sent("lane:worker:W1"), "W1")
         self.assertEqual(self.sent("lane:worker:W1", FLEET_NAME="human"), "W1")
+        self.assertEqual(self.sent("lane:worker:W1", FLEET_NAME=" human "), "W1")
         self.assertEqual(self.sent("env:worker"), "unnamed")
+
+    def test_only_the_registered_desk_signs_a_message_as_the_desk(self):
+        self.assertEqual(self.sent("lane:decide:DECIDE"), "DECIDE")
+        self.assertEqual(self.sent("env:decide"), "unnamed")
+
+    def test_a_tick_wake_goes_out_whatever_name_it_inherited(self):
+        argv = code("import fleet_tick_hooks as t\nassert t._send(t._sender(), 'receiver', 'hi')[0]")
+        for name, want in ((None, "fleet-tick"), ("DECIDE", "fleet-tick"), ("human", "fleet-tick"), ("ROUTE", "ROUTE")):
+            with self.subTest(name):
+                self.assertEqual(self.sent("human", argv, **({"FLEET_NAME": name} if name else {})), want)
+
+    def test_the_internal_send_checks_a_reserved_sender(self):
+        def argv(frm):
+            return [sys.executable, os.path.join(base.LIB, "fleet_mesh.py"), "send", frm, "receiver", "hi"]
+        for frm in ("DECIDE", "human", "plain-shell", "human ", "DECIDE ", "decide", "Unnamed"):
+            with self.subTest(frm):
+                rc, out = self.as_("lane:worker:W1", argv(frm))
+                self.assertEqual(rc, 4, out)
+        self.assertEqual(self.rows("inbox/receiver.jsonl"), [])
+        self.assertEqual(self.sent("lane:decide:DECIDE", argv("DECIDE")), "DECIDE")
+        self.assertEqual(self.sent("human", argv("plain-shell")), "human")
+        for frm in ("desk-restart", "fleet-tick", "account-rollover"):
+            self.assertEqual(self.sent("lane:worker:W1", argv(frm)), frm)
 
     def test_a_lane_cant_revise_or_refresh_as_the_human(self):
         cli = [sys.executable, os.path.join(base.LIB, "fleet_decisions.py")]

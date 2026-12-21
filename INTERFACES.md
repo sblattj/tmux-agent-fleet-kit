@@ -1052,11 +1052,12 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
   with a `caller` that is not DECIDE's and equals the store row's `answerCaller`. The name `human` alone is no proof: it
   re-arms no goal (an `[answer Qn]` line does, from any sender) and never stands in for an answer already relayed.
   `human`, `plain-shell` and `unnamed`, in any case, are refused as lane names (`fleet_names.py lane` exits 3).
+  `fleet_mesh.py send FROM TO TEXT` takes the desk's name or `human` only from whoever really is that (exit 4).
 - Was this you (issue #1045): an answer or amendment whose caller is `fleet-pane` or `no-terminal` is recorded and
   relayed as any other, and DECIDE gets one woken line in place of the plain notice: `ANSWERED-ELSEWHERE <id> <letter|
   own|edit|refuse|amend> (<frontend>). Ask the human once, was this you? Answer: "...". Caller: <caller> (<meaning>). At:
   <time>`. It is queued in the call's `pendingNotices` with the answer, so a failed send is retried and never repeated;
-  a joined call adds none. An answer with no store row sends it at once.
+  a joined call adds none. An answer with no store row (`desk.sh elsewhere` on a desk item included) sends it at once.
 - `decision_refresh {id, note?, ttl?, recheckAfter?, subject?}`: the asker (or the desk) says the open call still holds.
   It re-pins the subject (a failed read refuses), sets `refreshedAt`/`refreshedBy`, drops `recheckAfter` unless given,
   appends `refreshes[]` and tells the other side `[refreshed Qn by X] still holds ...`. `decision_revise` also sets
