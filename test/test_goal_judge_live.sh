@@ -11,7 +11,7 @@
 # login, every case dir pre-trusted), and the session files are read from there, so no transcript or trust entry reaches
 # the real ~/.claude or ~/.claude.json; the real homes are fingerprinted at start and checked at the end (a change adds
 # a failure). The guard below only READS ~/.local/state/fleet (grep -c, read-only) to prove no probe leaked into it.
-# Env: FLEET_LIVE_TIMEOUT (seconds per case, default 300)  FLEET_LIVE_MODEL (default claude-haiku-5-5)
+# Env: FLEET_LIVE_TIMEOUT (seconds per case, default 300)  FLEET_LIVE_MODEL (default haiku)
 #      FLEET_LIVE_CASES (comma list, default same-command,text-after,separate-echo,check-fails,done-report-first,
 #      done-check-first,done-no-report,wait-command,wait-gate-withheld,wait-self-typed,wait-replay-chained,wait-replay-bare,wait-echoed,wait-route-hold; the
 #      done-* cases (#395) have a report desk and a stub `fleet send`; the wait cases (#259) run on
@@ -25,7 +25,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 GOAL=$ROOT/bin/fleet-goal
 COND_BIN=${FLEET_GOAL_JUDGE_BIN:-$GOAL}
 TO=${FLEET_LIVE_TIMEOUT:-300}
-MODEL=${FLEET_LIVE_MODEL:-claude-haiku-5-5}
+MODEL=${FLEET_LIVE_MODEL:-haiku}
 CASES=${FLEET_LIVE_CASES:-same-command,text-after,separate-echo,check-fails,done-report-first,done-check-first,done-no-report,wait-command,wait-gate-withheld,wait-self-typed,wait-replay-chained,wait-replay-bare,wait-echoed,wait-route-hold}
 CLAUDE_BIN=$(command -v claude)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-goal-judge.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
