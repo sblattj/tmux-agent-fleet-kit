@@ -21,6 +21,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fleet_claude_box as fcb  # noqa: E402
+from fleet_tmux_layout import plain_layout  # noqa: E402
 
 MIN_ROWS = fcb.MIN_ROWS
 ROOM_ROWS = 14  # rows a low pane is given at least: from 12 on the footer with the vim mode shows
@@ -67,7 +68,8 @@ def _look(argv, pane):
                  "#{pane_height}\t#{window_zoomed_flag}\t#{window_layout}") or "").split("\t")
     if len(out) != 5 or not out[2].isdigit():
         return None
-    return {"window": out[0], "size": out[1], "rows": int(out[2]), "zoomed": out[3] == "1", "layout": out[4]}
+    return {"window": out[0], "size": out[1], "rows": int(out[2]), "zoomed": out[3] == "1",
+            "layout": plain_layout(out[4])}
 
 
 def put_back(argv, pane, was):

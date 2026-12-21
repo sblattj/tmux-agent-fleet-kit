@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- On tmux 3.8 the desk layout is set only when it differs, and putting a layout back no longer moves your focus (fixes #1032). tmux 3.8 prints a window's layout as JSON, which includes the active pane. So every desk layout pass set the layout again, and the two places that save a layout and put it back (a low pane grown for a wake, a small pane grown to answer the account dialog) also jumped back to the pane that was active before. The kit now turns it into the older form before it compares or replays it.
+
 ## v1.0.43 (2026-12-20)
 
 ### Added

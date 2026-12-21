@@ -457,6 +457,7 @@ test_tick_hooks_schedule_unit.py	0.7
 test_tmux_guard_login_shell.sh	3.0
 test_tmux_guard.sh	2.0
 test_tmux_guard_private_socket.sh	1.2
+test_tmux_layout_formats.py	6.0
 test_tmux_literal.py	0.8
 test_tmux_prefix2.py	6.0
 test_tmux_locale.py	7.0

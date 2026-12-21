@@ -1185,7 +1185,7 @@ a no-type role (DECIDE): its pane still gets no keys at all, and Claude to Claud
 **A Claude pane too low to show its box (issue #1019, `lib/fleet_wake_box.py`).** Claude Code 2.1.353 draws no input box in a
 pane under 6 rows, only an empty prompt row, so a paste there can't be read back (an echo that never draws used to leave the
 pointer unsent, and a later wake added one behind it). `type_wake` no longer types there. Under the pane lock it makes the
-pane taller, types, confirms, presses Enter and puts the exact `window_layout` back, checked by comparing the two strings. It
+pane taller, types, confirms, presses Enter and puts the exact `window_layout` back, checked by comparing the two strings (in the old form, see *Window layout strings*). It
 does so only when no client typed in any pane of that window in the last `FLEET_WAKE_QUIET` seconds, and at most once per
 `FLEET_WAKE_GROW_EVERY` (stamp `wake/pane-<id>.grown`). It holds `desk-layout.lock` meanwhile, so the desk layout watcher
 stays out. A detached guard process restores the layout if the waker dies or `FLEET_WAKE_GROW_MAX` passes. When the window
@@ -2544,6 +2544,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   the rule that matched, whether the box has the desk set up, and the text the plain line prints.
 
 ### fleet desks layout (lib/fleet_desk_layout.py, issue #446)
+- **Window layout strings** (#1032, `lib/fleet_tmux_layout.py` `plain_layout`): tmux 3.8 prints `#{window_layout}` as JSON
+  with the active pane and last-pane order in it. Every kit compare or replay of one (desk layout, wake box, account dialog)
+  turns it into the `csum,WxH,x,y...` form first, which 3.8 still takes and which sets geometry only.
 - `fleet desks layout enable` (roles `route` and a shell with no role, inside or outside tmux) turns it on for the fleet's
   tmux session under the desks lock: it saves the status options, sets `@fleet-desk-layout` to 1 and lays the live desks
   out with `break-pane`/`join-pane` (same pane ids and processes). It starts no desk; running it again changes nothing.

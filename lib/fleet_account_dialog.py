@@ -75,6 +75,7 @@ import fleet_limit_resume as limit  # noqa: E402
 import fleet_resume_dialog as resume_dialog  # noqa: E402
 import fleet_table  # noqa: E402
 import fleet_cred_env as cred_env  # noqa: E402
+from fleet_tmux_layout import plain_layout  # noqa: E402
 
 FROM = "account-dialog"
 POLL = 10
@@ -221,7 +222,7 @@ def _room(pane):
         yield
     finally:
         if _pane_there(pane):  # an exited lane's pane is gone, and the saved layout with it
-            mesh._run(mesh._tmux_argv("select-layout", "-t", f[6], f[7]))
+            mesh._run(mesh._tmux_argv("select-layout", "-t", f[6], plain_layout(f[7])))
 
 
 def _key(pane, key):
