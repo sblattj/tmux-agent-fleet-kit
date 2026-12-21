@@ -282,6 +282,18 @@ for spec in "claude acp CNRY_LANE" "codex acp CODEX_CONFIG" "claude tmux CLAUDE_
   t "$c $tr --env $key dry run exits 0" test $? = 0
   t "$c $tr --env $key: no helper has the value in its args ($(leaks))" test ! -s "$T/argleak"
 done
+# a value from FLEET_PRELAUNCH_HOOK, the way the docs give for a key, is on no command line at all
+printf '#!/bin/bash\nread -r v < %q\nprintf "CNRY_HOOK=%%s\\n" "$v"\n' "$T/canary" > "$T/hook"; chmod 700 "$T/hook"
+for c in claude codex; do
+  rm -f "$T/argleak" "$T/argleak.typed" "$T/argleak.calls"
+  out=$(PATH=$T/shims:$PATH FLEET_PRELAUNCH_HOOK=$T/hook /bin/bash "$F" launch --no-proof --cli "$c" --dir "$T/work" "Hook$c" prompt "$T/prompt.txt" 2>&1) \
+    && pass "$c hook value: launch exits 0" || { fail "$c hook value: launch exits 0"; printf '%s\n' "$out" | grep -v -F -f "$T/canary" | tail -5; }
+  t "$c hook value: control, the shims saw the launch's helpers" test -s "$T/argleak.calls"
+  t "$c hook value: the lane has it" sh -c "grep -F -f '$T/canary' '$FLEET_STATE/launch/Hook$c.sh' | grep -q '^export CNRY_HOOK='"
+  t "$c hook value: no command has it in its args ($(leaks))" test ! -s "$T/argleak" -a ! -s "$T/argleak.typed"
+  s=$(scan); case $s in "args=0 "*" files=0 "*) pass "$c hook value: no process and no file others can read shows it" ;; *) fail "$c hook value: a process or a file others can read shows it ($s)" ;; esac
+  "$F" stop "Hook$c" >/dev/null 2>&1 || true
+done
 
 printf '%s\n' "---"
 if [ "$fails" = 0 ]; then echo "ALL PASS test_mcp_env_argv"; else echo "$fails FAIL test_mcp_env_argv"; exit 1; fi

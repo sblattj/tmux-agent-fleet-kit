@@ -470,7 +470,7 @@ def _adopt_copied_session(name, pane, roster_sid, old_sid, new_sid, cpid):
                 ld = json.load(f)
             if isinstance(ld, dict) and ld.get("sessionId") in (roster_sid, old_sid):
                 ld["sessionId"] = new_sid
-                mesh._atomic_write(lp, json.dumps(ld, indent=2) + "\n")
+                mesh._atomic_write(lp, json.dumps(ld, indent=2) + "\n", private=True)  # it holds --env values (#1024)
     except (OSError, ValueError):
         pass
     _rearm_if_unblocked(name)

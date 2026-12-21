@@ -58,7 +58,18 @@ export FLEET_CLAUDE_BIN=$T/claude
 # issue #1024: the lane has a direct MCP server with an env value, made up per run and never printed
 ( umask 077
   python3 -c 'import secrets; print("cnry" + secrets.token_hex(16))' > "$T/canary"
-  jq -n --rawfile c "$T/canary" '{servers:{cnry:{command:"/bin/cat",args:[],env:{CNRY_KEY:($c|rtrimstr("\n"))}}},roles:{worker:["cnry"]}}' > "$FLEET_CONFIG_DIR/mcp.json" )
+  jq -n --rawfile c "$T/canary" '{servers:{cnry:{command:"/bin/cat",args:[],env:{CNRY_KEY:($c|rtrimstr("\n"))}}},roles:{worker:["cnry"]}}' > "$FLEET_CONFIG_DIR/mcp.json"
+  python3 -c 'import secrets; print("cnre" + secrets.token_hex(16))' > "$T/canary-env" )
+# and an --env value in its launch record, which an older kit left readable by others
+mkdir -p "$FLEET_STATE/launch"
+jq -n --rawfile c "$T/canary-env" '{name:"MV419",cli:"claude",env:{CNRY_LANE:($c|rtrimstr("\n"))}}' > "$FLEET_STATE/launch/MV419.launch.json"; chmod 644 "$FLEET_STATE/launch/MV419.launch.json"
+env_moved() { # the lane keeps its --env value, in files only the user can read, and nothing shows it
+  local l=$FLEET_STATE/launch/MV419
+  [ "$(python3 -c 'import os,sys; print(*(oct(os.stat(p).st_mode & 0o777) for p in sys.argv[1:]))' "$l.launch.json" "$l.sh")" = "0o600 0o700" ] || { echo "$1 launch files are not private"; return 1; }
+  jq -e --rawfile c "$T/canary-env" '.env.CNRY_LANE == ($c|rtrimstr("\n"))' "$l.launch.json" >/dev/null || { echo "$1 record lacks the value"; return 1; }
+  grep -F -f "$T/canary-env" "$l.sh" | grep -q '^export CNRY_LANE=' || { echo "$1 script lacks the value"; return 1; }
+  [ "$(ps -A -ww -o args= | grep -cF -f "$T/canary-env")" = 0 ] || { echo "$1 a process shows the value"; return 1; }
+}
 mcp_moved() { # the lane's MCP file is private and holds the value, its script names the file, and nothing shows the value
   local f=$FLEET_STATE/launch/MV419.mcp.json
   [ "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$f" 2>/dev/null)" = 0o600 ] || { echo "no private $1 file"; return 1; }
@@ -127,6 +138,7 @@ verdict 'running move exits successfully' wait "$move_pid"
 out=$(cat "$T/move.out")
 verdict 'move starts a proven active Codex goal' grep -q '^OK moved .*goal=active' <<< "$out"
 verdict 'the moved lane (Codex) keeps its MCP env value, on no command line (#1024)' mcp_moved codex
+verdict 'the moved lane (Codex) keeps its --env value, private (#1024)' env_moved codex
 verdict 'the moved lane (Codex) reads it through the wrapper (#1024)' grep -q 'fleet_mcp_env.py' "$FLEET_STATE/launch/MV419.sh"
 verdict 'move starts Codex with its update check off (no update menu)' test ! -e "$FLEET_STATE/MV419.menu"
 verdict 'Codex gets the same goal file' test "$(row MV419 '.[$name].goalFile')" = "$goal"
@@ -163,6 +175,7 @@ out=$("$FLEET" move MV419 --back 2>&1) || true
 printf '%s\n' "$out"
 verdict 'return activates a goal in the original Claude session' grep -q "^OK moved .*to=claude session=$sid goal=active" <<< "$out"
 verdict 'the lane moved back (Claude) keeps its MCP env value, on no command line (#1024)' mcp_moved claude
+verdict 'the lane moved back (Claude) keeps its --env value, private (#1024)' env_moved claude
 verdict 'the lane moved back (Claude) reads it with --mcp-config (#1024)' grep -q -- '--mcp-config [^ ]*MV419.mcp.json' "$FLEET_STATE/launch/MV419.sh"
 verdict 'a lane that kept the Artifact tool has it after the round trip (#976)' test "$(cat "$FLEET_STATE/MV419.artifact")" = 0
 verdict 'return handoff contains the intervening Codex work' grep -q 'Finished the intervening Codex work' "$FLEET_STATE/handoff/MV419.md"

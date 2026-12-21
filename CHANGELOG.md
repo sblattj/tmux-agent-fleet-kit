@@ -9,7 +9,7 @@
   - Claude lanes over ACP get their servers on stdin, and the ACP host's config file is readable only by you.
   - `--dry-run` shows `<hidden>` in place of each value.
   - Checked with the real claude and codex in tmux lanes: the server got the value and no command line showed it. Not checked with a live ACP lane; its config is covered by tests only.
-  - `--env` values: the launch no longer passes them to its short-lived helpers as arguments, and `fleet reopen` no longer puts them on the new launch's command line. The launch script and `launch/<name>.launch.json`, which hold them, are now readable only by you. What you type yourself in `fleet launch --env KEY=VALUE` still shows in `ps` while that launch runs, so give a key to a lane from `FLEET_PRELAUNCH_HOOK` instead.
+  - `--env` values: the launch no longer passes them to its short-lived helpers as arguments, and `fleet reopen` no longer puts them on the new launch's command line. The launch script and `launch/<name>.launch.json`, which hold them, are now readable only by you. That stays so after a move, a reopen and an account dialog. What you type yourself in `fleet launch --env KEY=VALUE` still shows in `ps` while that launch runs, so give a key to a lane from `FLEET_PRELAUNCH_HOOK` instead.
   - Lanes already running keep the old command line until they are reopened.
 
 ## v1.0.43 (2026-12-20)
