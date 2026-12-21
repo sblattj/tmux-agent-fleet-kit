@@ -92,6 +92,33 @@ class OldDeskAnswers(DeskBase):
         self.assertEqual(self.outside(), before)
         self.assertEqual(self.task_msgs(), [])
 
+    def test_the_reported_shape_is_settled_once(self):
+        """The reported rows: the store row says via=desk with no answerKind, the log line has five keys and no more,
+        the call's metadata only its kind, task and watch, and the move's time is written with +00:00."""
+        self.moved("2026-10-02T14:48:06+00:00")
+        cid = self.open_call(1)
+        self.answer(cid, YES, at="2026-10-01T20:42:48Z")
+        path = os.path.join(self.state, "decisions.jsonl")
+        with open(path) as f:
+            rows = [json.loads(x) for x in f if x.strip()]
+        for r in rows:
+            if r["id"] == cid:
+                r["via"] = "desk"
+                self.assertNotIn("answerKind", r)
+        with open(path, "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+        meta_path = os.path.join(self.state, "decide", "calls.json")
+        meta = self.meta()
+        meta[cid] = {k: v for k, v in meta[cid].items() if k in ("kind", "task", "watch")}
+        with open(meta_path, "w") as f:
+            json.dump(meta, f)
+        before = self.outside()
+        first = self.run_intake()
+        self.assertIn("marked settled", " ".join(first[cid]["notes"]))
+        self.assertEqual(self.meta()[cid]["choice"], "yes")
+        self.assertEqual(self.run_intake(), {}, "the second run says nothing")
+        self.assertEqual(self.outside(), before)
+
     def test_an_unclear_or_unproven_answer_keeps_showing(self):
         cases = {
             "own words": dict(verbatim="maybe, after the release"),
