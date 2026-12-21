@@ -35,7 +35,8 @@ What the person sees:
    pass. Fleet UI and the browser may open and close by themselves; the setup then minimizes what it opened.
 5. `done`, and one step left for the person: open Ubuntu and type `fleet start`. The first time it opens Claude for
    them to sign in and to accept Bypass Permissions mode (see [Claude's first-run screens](#claudes-first-run-screens)),
-   then it starts the desks. Later, the same command just starts the desks.
+   then it starts the desks. Later, the same command just starts the desks. After a restart of Windows they come back
+   by themselves (see [Start at sign-in](#start-at-sign-in)).
 
 If PowerShell only says "Unable to connect to the remote server", the PC is offline and nothing has started: connect,
 then paste the line again. If anything stops it, paste the same line again: what is already done is kept. Nothing running is stopped on a rerun,
@@ -65,14 +66,34 @@ dry run and a wrong option write none.
 |---|---|
 | Ubuntu runs on WSL 2 | 1 |
 | The fleet and its tools are in Ubuntu; The fleet page is built | 2 |
-| Fleet UI is installed; Fleet UI opens the fleet (with the seconds it took; from a cold start when the run installed Ubuntu) | 3, 15 |
+| Fleet UI is installed; Fleet UI opens the fleet (with the seconds it took; from a cold start when the run installed Ubuntu) | 3, 16 |
 | The fleet stays up after Fleet UI closes (2 minutes); Fleet UI comes back to the same fleet | 4, without its 10 minutes |
 | Only this PC can reach the fleet; The fleet refuses a visitor without its key | 9 |
-| Ubuntu reaches the browser | 14 |
+| Ubuntu reaches the browser | 15 |
 
-Lines 5 to 8 and 10 to 13 need a person: they take something away from the PC, change its network mode, or need
+Lines 5 to 8 and 10 to 14 need a person: they take something away from the PC, change its network mode, or need
 Claude signed in. "Fleet UI opens the fleet" means its window opened and the hub answered; what the window shows
 still needs a look.
+
+## Start at sign-in
+
+Once the kit is in Ubuntu, the setup registers one task in Windows' Task Scheduler, `FleetStartAtSignIn-<Windows user>`
+(#1028). When that person signs in, it runs `fleet start --at-sign-in` in Ubuntu. That brings back the desks that
+should run, each on its own session, the schedule and the relay agent.
+
+- A desk you stopped (`fleet stop`) or switched off (`fleet desks off`), a relay you stopped (`fleet relay stop`) and a
+  schedule you stopped (`fleet schedule stop`) stay stopped. Worker lanes are not reopened: `fleet restore` does that.
+- Nothing starts on a fleet that never ran, and no desk starts while Claude is signed out or Bypass Permissions mode is
+  not accepted. Type `fleet start` for those.
+- It starts at sign-in, not when the PC turns on: a PC that waits at the sign-in screen runs no fleet.
+- It runs as you, without admin rights and with no window of its own. It stays in the background while a lane, a desk
+  or the relay agent runs, because WSL 2 can shut Linux down once nothing started from Windows is left in it.
+- Its log, in Ubuntu: `~/.local/state/fleet/log/start-at-sign-in.log`.
+
+To turn it off, in PowerShell: `schtasks /Delete /TN "FleetStartAtSignIn-$env:USERNAME" /F`, or disable the task in
+Task Scheduler. A later run of the setup leaves it off; run the setup with `-StartAtSignIn` to have it back. If Windows
+refuses the task, the setup says so and carries on. A PC set up before this existed gets it the next time the setup
+line is pasted.
 
 ## How it works
 
@@ -152,17 +173,21 @@ Before it: this branch, the Ubuntu bootstrap (#916) and the Windows starter (#91
 9. On the hub, `netstat -ano | findstr 7343` in PowerShell shows it on 127.0.0.1 (or ::1) only, never 0.0.0.0, and
    `curl http://127.0.0.1:7343/api/v1/health` without the token gets 403.
 
+10. After step 8, restart Windows and sign in. No window opens and nothing takes the focus. Within two minutes
+    `wsl -d Ubuntu --exec bash -lc 'fleet ls'` shows the desks live, and they still are after 15 minutes with no
+    Ubuntu window and no app open. The setup asked for no admin rights to register it.
+
 ### B. Worth recording
 
-10. Mirrored mode on and off (`networkingMode` in `%USERPROFILE%\.wslconfig`, then `wsl --shutdown`): the app finds
+11. Mirrored mode on and off (`networkingMode` in `%USERPROFILE%\.wslconfig`, then `wsl --shutdown`): the app finds
     the hub both ways.
-11. The chat box and a call card: launch one worker lane with a goal, open a DECIDE call; answer it from the app.
-12. The Desks menu lists the desks once the hub is up; a 1.0 fleet has Decisions and Route only.
+12. The chat box and a call card: launch one worker lane with a goal, open a DECIDE call; answer it from the app.
+13. The Desks menu lists the desks once the hub is up; a 1.0 fleet has Decisions and Route only.
     Click into the page first, then press Ctrl+Shift+1 (Decisions: the main screen), Ctrl+Shift+5 (Route), Ctrl+0 (back to the app
     page) and Ctrl+2 (the second tab): each does what clicking the menu item does, once per press. Repeat with a
     lane's Terminal view focused. Then open the Desks menu with the mouse, press Esc twice and try the keys again: after
     one Esc Windows is still in menu mode and the keys do nothing. On a German or French layout AltGr+2 and AltGr+3 still type their character.
-13. A notification for a new call shows as a Windows toast.
-14. cdp-toolkit in Ubuntu reaches the Windows browser the starter set up (`curl -fsS 127.0.0.1:9222/json/version`
+14. A notification for a new call shows as a Windows toast.
+15. cdp-toolkit in Ubuntu reaches the Windows browser the starter set up (`curl -fsS 127.0.0.1:9222/json/version`
     in Ubuntu).
-15. Cold-start timing: seconds from opening the app to the hub page after `wsl --shutdown`.
+16. Cold-start timing: seconds from opening the app to the hub page after `wsl --shutdown`.

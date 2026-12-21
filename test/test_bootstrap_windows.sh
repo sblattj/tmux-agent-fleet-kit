@@ -205,7 +205,7 @@ run() { pw -File "$PS1F" "$@"; }
 # runc 'ARGS': the same, as PowerShell reads a typed command line (a list stays a list, as -File cannot)
 runc() { pw -Command "& '$PS1F' $1; exit \$LASTEXITCODE"; }
 pw() {
-  out=$(cd "$T" && env W="$W" FLEET_WIN_WSL="$FB/wsl" FLEET_WIN_ELEVATE="$FB/elevate" FLEET_WIN_START="${WSTART:-$FB/start}" \
+  out=$(cd "$T" && env W="$W" FLEET_WIN_WSL="$FB/wsl" FLEET_WIN_ELEVATE="$FB/elevate" FLEET_WIN_SCHTASKS="$FB/no-schtasks" FLEET_WIN_START="${WSTART:-$FB/start}" \
     FLEET_WIN_CLAUDE_INSTALL="$FB/claude-install" FLEET_WIN_WINGET="$FB/winget" FLEET_WIN_RUNONCE="${RUNONCE:-$W/runonce}" FLEET_WIN_RUNONCE_WAIT="${RUNONCEWAIT:-0.2}" FLEET_WIN_USERPATH="$W/userpath" FLEET_WIN_RESTART_PENDING="$W/pending" \
     FLEET_WIN_HOME="$WH" FLEET_WIN_LOCALAPPDATA="$WL" FLEET_WIN_BROWSER_ROOTS="$WB" FLEET_WIN_BUILD="${BUILD:-26100}" \
     FLEET_WIN_CLAUDE_CMD=fleet-test-no-claude FLEET_WIN_GIT_CMD="${GITCMD:-bash}" FLEET_KIT_RAW=https://kit.invalid/raw \

@@ -286,6 +286,11 @@ fleet start [--dir D] [desks up options]   the first start for a person (bin/fle
                               `claude auth status` passes and settings.json has skipDangerousModePermissionPrompt, then
                               `fleet desks up --dir D`. Exit 1 and no desk while either is missing; needs a terminal then.
                               The kit never writes that key. Human or ROUTE only. Test: test/test_start.sh
+fleet start --at-sign-in      what Windows' start at sign-in runs (issue #1028): no terminal needed, asks nothing. Rows of
+                              `fleet restore --dry-run --json` with action desk and stopped false go to `fleet desks up
+                              --resume --handoff DIR --only` (3 tries), then `fleet schedule ensure` and `fleet relay tick`. Stays while
+                              the fleet's tmux session or a relay agent lives. Log: log/start-at-sign-in.log in the
+                              state dir. Tests: test/test_start_at_sign_in.sh, test/test_start_at_sign_in_relay.py
 fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41): mode kitty, symbols or text, then one
                               text line; `fleet-show: mode=<m> (<why>)` on stderr; never sets a tmux option
 ```
@@ -2424,9 +2429,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `FLEET_ROLE` is set and is not `route` (also `fleet desks`; `orchestrator` is refused like any other role). Unset `FLEET_ROLE` (the human's own shell) is allowed.
 
 ### fleet restore (bin/fleet-lifecycle)
-- `fleet restore [--dry-run] [--no-proof]`, role-guarded like park. Plan (one line per roster row, `NAME  ACTION  WHY`,
+- `fleet restore [--dry-run [--json]] [--no-proof]`, role-guarded like park. Plan (one line per roster row, `NAME  ACTION  WHY`,
   plus `[last log: ...]` for rows it acts on), from `fleet-lifecycle restoreplan` (one JSON object per row:
-  name, role, status, cli, model, dir, pane, alive, goalState, session_id, action, reason, handoff, lastLog).
+  name, role, status, cli, model, dir, pane, alive, goalState, session_id, action, reason, handoff, stopped, lastLog); `--dry-run --json` prints those rows and nothing else.
   Actions: `desk` (desk pane dead), `restore` (worker, status live, goal active, pane dead: park --no-compact then
   reopen on its own session id; also any lane, status live, named in FLEET_RESTORE_WAS_LIVE, which `fleet tmux-socket
   restart` sets to the lanes that had a live pane before its kill, #790), `reopen` (status parked/done with `restorePending`), `clear` (live again, marker
