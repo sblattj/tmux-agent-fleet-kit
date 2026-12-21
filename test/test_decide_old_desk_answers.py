@@ -1,0 +1,112 @@
+"""Issue #1044: a task call answered long ago in the old desk pane is settled once by intake, with nothing sent or
+started. The old pane's answers-log line has no `by`, so intake refused it on every run and said to ask again. An
+answer that is unclear, recent, from someone else or not in the log keeps showing. Every test runs on a temp
+FLEET_STATE with stub binaries (the test_decisions harness). Run: python3 -m unittest test/test_decide_old_desk_answers.py
+"""
+import json
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_decisions import DeskBase, mesh  # noqa: E402
+
+LONG_AGO = "2026-09-01T10:00:00Z"
+YES = "a: yes: start a writing lane"
+
+
+class OldDeskAnswers(DeskBase):
+    def open_call(self, n):
+        line = 'TASK-CANDIDATE mail:thread-%d:msg-%d acme/widget#%d "add widget number %d" -' % (n, n, n, n)
+        p = self.intake(line)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return json.loads(p.stdout)["calls"][0]
+
+    def answer(self, cid, verbatim, at=LONG_AGO, log=True, logged=None, **extra):
+        """Mark `cid` answered the way the old desk pane did: the store row, then a log line with no `by`."""
+        path = os.path.join(self.state, "decisions.jsonl")
+        with open(path) as f:
+            rows = [json.loads(x) for x in f if x.strip()]
+        row = next(r for r in rows if r["id"] == cid)
+        row.update(status="answered", answer=verbatim, answeredAt=at)
+        with open(path, "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+        if log:
+            line = {"id": cid, "at": at, "asker": row.get("from"), "verbatim": logged or verbatim,
+                    "relayedTo": ["DECIDE"]}
+            line.update(extra)
+            with open(os.path.join(self.state, "decisions-log.jsonl"), "a") as f:
+                f.write(json.dumps(line) + "\n")
+
+    def run_intake(self):
+        p = self.intake("")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return {r["id"]: r for r in json.loads(p.stdout)["settled"]}
+
+    def outside(self):
+        """Everything settling an answer could send or start."""
+        def lines(*parts):
+            path = os.path.join(self.state, *parts)
+            if not os.path.exists(path):
+                return []
+            with open(path) as f:
+                return f.read().splitlines()
+        return (self.inbox("ORCHESTRATOR"), lines("probes.jsonl"), lines("learn", "ledger.jsonl"),
+                lines("decisions-log.jsonl"))
+
+    def test_an_old_answer_is_settled_once_and_starts_nothing(self):
+        picks = {"yes": YES, "hold": "b", "probe": "d"}
+        calls = {}
+        for n, (choice, verbatim) in enumerate(sorted(picks.items()), 1):
+            calls[self.open_call(n)] = choice
+            self.answer(list(calls)[-1], verbatim)
+        before = self.outside()
+        first = self.run_intake()
+        self.assertEqual(set(first), set(calls))
+        for cid, choice in calls.items():
+            note = " ".join(first[cid]["notes"])
+            self.assertIn("marked settled", note)
+            self.assertIn("nothing was sent or started", note)
+            self.assertNotIn("ask again", note)
+            self.assertFalse(first[cid]["forwarded"])
+            meta = self.meta()[cid]
+            self.assertEqual(meta["choice"], choice)
+            self.assertTrue(meta["settledAt"])
+            self.assertNotIn("forwardedAt", meta)
+        self.assertEqual(self.run_intake(), {}, "the second run says nothing")
+        self.assertEqual(self.outside(), before)
+        self.assertEqual(self.task_msgs(), [])
+
+    def test_an_unclear_or_unproven_answer_keeps_showing(self):
+        cases = {
+            "own words": dict(verbatim="maybe, after the release"),
+            "answered just now": dict(verbatim=YES, at=mesh.now()),
+            "a named lane": dict(verbatim=YES, by="other-lane"),
+            "the old page, not the desk pane": dict(verbatim=YES, via="ui", kind="pick"),
+            "not in the log": dict(verbatim=YES, log=False),
+            "the log says something else": dict(verbatim=YES, logged="c: no: drop"),
+        }
+        calls = {}
+        for n, (name, how) in enumerate(cases.items(), 1):
+            calls[name] = self.open_call(n)
+            self.answer(calls[name], **how)
+        for run in (1, 2):
+            shown = self.run_intake()
+            for name, cid in calls.items():
+                with self.subTest(run=run, case=name):
+                    self.assertIn(cid, shown)
+                    self.assertTrue(shown[cid]["notes"])
+                    self.assertFalse(shown[cid]["forwarded"])
+                    self.assertNotIn("settledAt", self.meta()[cid])
+        self.assertEqual(self.task_msgs(), [])
+
+    def test_a_call_never_answered_stays_open(self):
+        cid = self.open_call(1)
+        self.assertEqual(self.run_intake(), {})
+        self.assertEqual(self.run_intake(), {})
+        self.assertIsNotNone(self.card(cid))
+        self.assertNotIn("settledAt", self.meta()[cid])
+
+
+if __name__ == "__main__":
+    unittest.main()
