@@ -60,6 +60,9 @@ class OldDeskAnswers(DeskBase):
         for n, (choice, verbatim) in enumerate(sorted(picks.items()), 1):
             calls[self.open_call(n)] = choice
             self.answer(list(calls)[-1], verbatim)
+        page = self.open_call(4)  # the old page added how the answer came in, but still no sender
+        self.answer(page, YES, via="ui", kind="pick")
+        calls[page] = "yes"
         before = self.outside()
         first = self.run_intake()
         self.assertEqual(set(first), set(calls))
@@ -82,7 +85,7 @@ class OldDeskAnswers(DeskBase):
             "own words": dict(verbatim="maybe, after the release"),
             "answered just now": dict(verbatim=YES, at=mesh.now()),
             "a named lane": dict(verbatim=YES, by="other-lane"),
-            "the old page, not the desk pane": dict(verbatim=YES, via="ui", kind="pick"),
+            "own words from the old page": dict(verbatim="yes but not this week", via="ui", kind="own"),
             "not in the log": dict(verbatim=YES, log=False),
             "the log says something else": dict(verbatim=YES, logged="c: no: drop"),
         }

@@ -2066,22 +2066,21 @@ OLD_PANE_AGE = datetime.timedelta(days=7)  # younger than this, an answer with n
 
 
 def _old_pane_choice(row, line):
-    """Issue #1044: the choice of an answer the old desk pane recorded long ago, or None when that can't be told. Its
-    log line has no sender and no way in (`by`, `via`, `kind`, `deliveryId`) and says what the call says."""
-    if not line or line.get("verbatim") != row.get("answer"):
-        return None
-    if any(line.get(k) is not None for k in ("by", "via", "kind", "deliveryId")):
+    """Issue #1044: the choice of an answer the old desk pane or page recorded long ago, or None when that can't be
+    told. Its log line has no sender (`by`, `deliveryId`) and says what the call says."""
+    if not line or line.get("by") or line.get("deliveryId") or line.get("verbatim") != row.get("answer"):
         return None
     at = mesh._stale().parse_iso(row.get("answeredAt"))
     if not at or datetime.datetime.now(datetime.timezone.utc) - at < OLD_PANE_AGE:
         return None
-    choice = choice_of(row.get("answer"), build_options(row.get("options") or []), row.get("answerKind") or "desk")
-    return None if choice == "own" else choice
+    kind = row.get("answerKind") or line.get("kind") or "desk"
+    choice = choice_of(row.get("answer"), build_options(row.get("options") or []), kind)
+    return None if choice in ("own", "refuse") else choice
 
 
 def forward_answered():
     """Settle desk task answers once. Require a readable log and the desk's recorded provenance; a clear answer from
-    the old desk pane is only marked settled (issue #1044)."""
+    the old desk pane or page is only marked settled (issue #1044)."""
     lk = _lock()
     try:
         rows = {d["id"]: d for d in mesh.decisions()}
@@ -2112,7 +2111,7 @@ def forward_answered():
                 if choice:  # not _settle_task: nothing is sent, probed or noted for an answer this old
                     _update_meta(cid, {"settledAt": mesh.now(), "choice": choice, "settledHow": "old-desk-pane"})
                     out.append({"id": cid, "forwarded": False, "result": None,
-                                "notes": ["%s was answered \"%s\" on %s in the old desk pane: marked settled, "
+                                "notes": ["%s was answered \"%s\" on %s in the old desk pane or page: marked settled, "
                                           "nothing was sent or started. If that still needs doing, tell ROUTE."
                                           % (cid, d.get("answer"), d["answeredAt"][:10])]})
                     continue
