@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `fleet send` and `fleet relay send` from a shell that is not a lane now sign as `plain-shell`, not ROUTE, so such a message no longer restarts a lane waiting on ROUTE; the PR loop's wake signs as `pr-loop` (#1029).
+- `fleet send` and `fleet relay send` from a shell that is not a lane now sign as `plain-shell`, not ROUTE, so the name alone no longer restarts a waiting lane (a call id or `[answer ID]` in the text still does). The PR loop's scheduled wake signs as `pr-loop`: it still restarts a loop lane held on something outside the fleet, but no longer one held on ROUTE (#1029).
 
 ## v1.0.43 (2026-12-20)
 
