@@ -435,7 +435,8 @@ class TestEachOnItsOwn(TwoRelays):
         a, b = self.side(self.hub.state), self.side(self.home_b)
         for label in ((), ("--relay", LABEL)):
             r = self.hub.fleet("relay", "start", *label, check=False)
-            self.assertNotEqual(r.returncode, 0)  # both run already
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # both run already: nothing to do (#1030)
+            self.assertIn("already running", r.stdout)
         for text, to, f in ((self.say(self.hub, "ROUTE", "ROUTE@alpha"), "alpha", self.alpha),
                             (self.say(self.hub, "ROUTE", "ROUTE@bravo"), "bravo", self.bravo)):
             self.assertTrue(wait_for(lambda: self.got(f, "ROUTE", text)), to)

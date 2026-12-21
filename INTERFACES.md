@@ -4519,7 +4519,15 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   lib/fleet_relay_agent.py _run --wait <wait>` and records `{"id","nonce","code"}` of that row in `relay/agent/side.json`
   (`code`: `fleet_kit_code.kit_fingerprint()`, `v<VERSION> <hash>` over VERSION and every lib .py, taken before the launch).
   Prints `OK relay agent <fleet> <S#> pid=<pid> via <scheme://host[:port]/path>` and `log=<path>`. Refuses `--wait`
-  outside 0..25 and a running agent. `ls` prints `<S#> alive|dead <status>` (or `no relay agent`); `status` prints the
+  outside 0..25.
+  With an agent already there (#1030: the agent lock held, or the side run alive) `start` launches nothing and exits 0
+  with `OK the relay agent is already running (<fleet> <S#> pid=<pid>)` when the side run is alive, `relay/agent/hold`
+  is absent, the pid is confirmed as the agent's, the self (but `self.type`) and relay settings it started with
+  (`settings` in `side.json`, a digest; not compared when an older kit recorded none) are those of relay.json now, it
+  holds the lock and its status is `ok` or not written yet. It waits up to `FLEET_RELAY_START_WAIT_S` (15) s for a
+  status, then looks at the lock once. Anything else exits 1 with its own reason (never the phrase `already running`): held by a `stop`,
+  no side run, pid not confirmed, other settings, no agent in the side run, ended while looked at, or another status.
+  Two starts at once leave one agent. The check does not see a changed key or token file at the same path. `ls` prints `<S#> alive|dead <status>` (or `no relay agent`); `status` prints the
   status, plus `, OLD CODE` and a WARN line naming both codes, that ROUTE's next `fleet tick` restarts it or a later one (back-off,
   a round still running; a tick that can't load the new code or confirm the pid says so; `--no-hooks` skips it) and the
   stop-then-start commands, when a live agent's `code` is missing or not the installed kit's (#381, #654); `stop` sends SIGTERM to the agent's process group and waits up to 10 s. `--bound` is the side-run bound (at most 12h,

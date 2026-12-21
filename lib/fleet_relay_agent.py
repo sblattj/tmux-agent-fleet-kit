@@ -675,12 +675,69 @@ def cmd_start(argv):
     d = agent_dir()
     os.makedirs(d, mode=0o700, exist_ok=True)
     with _change(d):
+        if _alive(_row(d)) or _lock_busy(d):  # row first: see _check_running on probing the lock
+            _check_running(d)  # #1030: a healthy one is what was asked for; anything else raises
+            return
         _start(a.wait, a.bound, a.parent)
         for n in (HOLD, RESTARTS):  # a start by hand lifts the stop hold and the tick's give-up (#339)
             try:
                 os.unlink(os.path.join(d, n))
             except OSError:
                 pass
+
+
+def _settings(cfg):
+    """A digest of what an agent takes at its start and never rereads (see reload_config): self but its type, and
+    relay."""
+    used = [{k: v for k, v in cfg["self"].items() if k != "type"}, cfg["relay"]]
+    return hashlib.sha256(json.dumps(used, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _start_wait():
+    """Seconds `start` waits for an agent it did not launch to take its lock and write a status."""
+    try:
+        return float(os.environ.get("FLEET_RELAY_START_WAIT_S") or 15)
+    except ValueError:
+        return 15.0
+
+
+def _check_running(d):
+    """`start` found an agent (#1030): print OK when it is healthy, else raise. No reason here may say "already
+    running": _aside and fleet-desks-restart read that phrase as nothing to do."""
+    r = _row(d)
+    if os.path.exists(os.path.join(d, HOLD)):
+        raise AgentError("the relay agent is being held down (fleet relay stop) but has not ended; run fleet relay "
+                         "stop again, then fleet relay start")
+    if not _alive(r):
+        raise AgentError("a process holds the relay agent's lock but it has no side run; end it (ps shows "
+                         "fleet_relay_agent.py _run), then run fleet relay start")
+    name = "%s pid=%s" % (r["id"], r["pid"])
+    if _side().whose(r) is not True:
+        raise AgentError("can't confirm that %s is the relay agent; look at it with ps" % name)
+    had = (_read_json(os.path.join(d, "side.json"), {}) or {}).get("settings")
+    if had and had != _settings(_load()):  # none recorded: an older kit's agent, which tick replaces (#381)
+        raise AgentError("the relay agent (%s) was started with other self or relay settings than relay.json has "
+                         "now; run fleet relay restart" % name)
+    ended = "the relay agent (%s) ended while this start looked at it; see %s" % (name, os.path.join(d, "log"))
+    end = time.monotonic() + _start_wait()
+    # a start just before this one may still be coming up. Wait on its status file, not its lock: _lock_busy takes
+    # the lock for a moment, and an agent that reaches for it just then gives up (run_main)
+    while True:
+        status = _status_of(d)
+        if status != "-" or time.monotonic() >= end:
+            break
+        if not _alive(_row(d)):
+            raise AgentError(ended)
+        time.sleep(0.1)
+    if not _lock_busy(d):
+        if not _alive(_row(d)):
+            raise AgentError(ended)
+        raise AgentError("side run %s is up but no agent in it took the lock; run fleet relay stop, then fleet relay "
+                         "start" % name)
+    if status not in ("ok", "-"):
+        raise AgentError("the relay agent (%s) is up but its status is %s; see %s"
+                         % (name, status, os.path.join(d, "log")))
+    print("OK the relay agent is already running (%s %s)" % (_core().ref(_load()["self"]["name"]), name))
 
 
 def _start(wait, bound, parent):
@@ -703,6 +760,7 @@ def _start(wait, bound, parent):
     if parent:
         side_cmd += ["--parent", parent]
     code = kit_fingerprint()  # before the launch: never newer than what the agent loads
+    settings = _settings(cfg)
     r = subprocess.run(side_cmd + ["--"] + cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if r.returncode != 0:
         raise AgentError((r.stderr.strip() or r.stdout.strip() or "fleet side run failed").replace("FAIL ", "", 1))
@@ -711,7 +769,8 @@ def _start(wait, bound, parent):
     kv = dict(p.split("=", 1) for p in parts[1:] if "=" in p)
     row = _side().get(sid) or {}
     _write_atomic(os.path.join(d, "side.json"), json.dumps({"id": sid, "nonce": row.get("nonce"),
-                                                                "code": code, "wait": wait}) + "\n")
+                                                                "code": code, "wait": wait,
+                                                                "settings": settings}) + "\n")
     print("OK relay agent %s %s pid=%s via %s" % (name, sid, kv.get("pid", "?"),
                                                   safe_url(cfg["relay"]["endpoint"])))
     print("log=%s" % os.path.join(d, "log"))
