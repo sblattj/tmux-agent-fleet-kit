@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A read of `$FLEET_STATE/sides.jsonl` never finds it empty during a rewrite (fixes #1035). The new rows are renamed over the store, and writers lock `sides.jsonl.lock`. The two-relay test's leak check no longer fails by chance when random ciphertext spells `hub` (fixes #1037).
+
 ## v1.0.43 (2026-12-20)
 
 ### Added

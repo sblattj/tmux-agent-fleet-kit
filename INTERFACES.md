@@ -4871,8 +4871,9 @@ Stale open calls (issue #63, lib/fleet_stale.py):
 A side run is a process a lane (the parent) starts outside the fleet's tmux panes: codex, agy, gemini, an `ach run`,
 any CLI. The kit tracks only its pid, log path and result path, so it stays host-agnostic.
 
-- Store: `$FLEET_STATE/sides.jsonl`, one JSON row per run, rewritten whole under an exclusive flock on the file
-  (the `fleet_probe._flock_rw` pattern). Never in `roster.json` (jq rewrites it with no lock).
+- Store: `$FLEET_STATE/sides.jsonl`, one JSON row per run, replaced whole: a writer holds an exclusive flock on
+  `sides.jsonl.lock`, writes a temporary file and renames it over the store, keeping its mode, so a reader with no
+  lock sees the old rows or the new rows, never none (#1035). Never in `roster.json` (jq rewrites it with no lock).
 - Row: `{"id": "S<n>", "parent", "host", "model", "pid", "log", "result", "boundSec", "startedAt", "status",
   "endedAt", "exit", "tokensIn", "tokensOut", "children", "notifiedAt", "source", "sessionId"}`. `id` is the highest `S<n>` + 1,
   allocated under the lock. `log`/`result` are absolute (or null). Times are UTC `...Z`. `status`: `running | done |

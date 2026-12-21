@@ -10,6 +10,7 @@ A, holds a name, token, endpoint or label of relay B, and the other way round.
 
 Run: env -u FLEET_ROLE python3 -m unittest test/test_two_relays.py
 """
+import base64
 import contextlib
 import hashlib
 import http.client
@@ -36,6 +37,9 @@ from loopback_httpd import ThreadingServer  # noqa: E402
 from no_host_tick import no_host_tick  # noqa: E402
 
 ROOT, LIB, wait_for = base.ROOT, base.LIB, base.wait_for
+sys.path.insert(0, LIB)
+import fleet_relay  # noqa: E402
+import fleet_seal  # noqa: E402
 LABEL = "workside"
 
 
@@ -118,6 +122,89 @@ def tree(path):
                     yield os.path.relpath(p, path), f.read()
 
 
+def _json_values(data):
+    """The JSON documents in a recorded request or reply, or in a state file (one document, or one per line)."""
+    for text in [data, data.split(b"\n\n", 1)[-1], *data.split(b"\n")]:
+        try:
+            yield json.loads(text)
+        except ValueError:
+            pass
+
+
+def _envelopes(value):
+    if isinstance(value, dict):
+        if {"eph", "nonce", "ct"} <= set(value):
+            yield value
+        value = list(value.values())
+    if isinstance(value, list):
+        for v in value:
+            yield from _envelopes(v)
+
+
+class Holder:
+    """What one side may hold: its fleets' X25519 keys, to open what was sealed for them, and its own random strings."""
+
+    def __init__(self, private, pubs, own):
+        self.private, self.pubs, self.own = private, pubs, own  # name -> raw key, name -> raw pub, [str]
+        self.opened = {}
+
+    def opens(self, envelope):
+        key = (envelope.get("to"), envelope.get("from"), envelope.get("id"), envelope.get("ts"), envelope["eph"],
+               envelope["nonce"], envelope["ct"])
+        if key not in self.opened:
+            try:
+                fleet_seal.open_item(self.private[envelope["to"]], envelope["to"], self.pubs, envelope,
+                                     now=envelope["ts"])
+                self.opened[key] = True
+            except (KeyError, TypeError, ValueError):
+                self.opened[key] = False
+        return self.opened[key]
+
+
+def leak(data, foreign, holder):
+    """(the first thing in `data` that names the other side or None, how many sealed envelopes did not open).
+
+    Random base64 spells a short name now and then (`+hub/`), so two kinds of random bytes are taken out before the
+    search, each only when proven: the eph, nonce and ct of an envelope that opens with this side's keys, and this
+    side's own pubs and tokens. Everything else is searched as it is, and any base64 in it that decodes to text is
+    searched decoded too."""
+    random, closed = set(holder.own), set()
+    for value in _json_values(data):
+        for envelope in _envelopes(value):
+            if holder.opens(envelope):
+                random.update(envelope[k] for k in ("eph", "nonce", "ct"))
+            else:
+                closed.add(json.dumps(envelope, sort_keys=True))
+    unopened = len(closed)
+    rest = data
+    for text in sorted(random, key=len, reverse=True):
+        rest = rest.replace(text.encode(), b" ")
+    hit = foreign.search(rest)
+    if hit:
+        return shown(rest, hit, holder), unopened
+    for run in re.finditer(rb"[A-Za-z0-9+/_-]{4,}={0,2}", rest):
+        word = run.group().rstrip(b"=")
+        try:
+            word = word.translate(bytes.maketrans(b"-_", b"+/"))
+            text = base64.b64decode(word + b"=" * (-len(word) % 4)).decode("utf-8").encode()
+        except ValueError:
+            continue
+        hit = foreign.search(text)
+        if hit:
+            return "base64 at %d, decoded: %s" % (run.start(), shown(text, hit, holder)), unopened
+    return None, unopened
+
+
+def shown(data, hit, holder):
+    """Where a hit is, for the failure message: the field it is in and the bytes around it, this side's tokens masked."""
+    for text in holder.own:
+        data = data.replace(text.encode(), b"*" * len(text))
+    data = re.sub(rb"(Bearer |tok-|admin-)[A-Za-z0-9_-]+", lambda m: m.group(1) + b"*" * (len(m[0]) - len(m[1])), data)
+    fields = re.findall(rb'"([\w-]+)"\s*:|\n([A-Za-z-]+): ', data[:hit.start()])
+    return "%r at %d, field %s: %r" % (hit.group(), hit.start(), (b"".join(fields[-1]).decode() if fields else "none"),
+                                       data[max(0, hit.start() - 60):hit.end() + 40])
+
+
 class TwoRelays(BoundedCase):
     """hub on both relays, its first relay.json written by hand as before #888, the second one joined with the CLI."""
     START = True
@@ -175,19 +262,33 @@ class TwoRelays(BoundedCase):
             words += [re.escape(self.token_b), re.escape(self.annex.pub)]
         return re.compile("|".join(words).encode())
 
+    def holder(self, side):
+        fleets = (self.hub, self.alpha, self.twin_a) if side is self.A else (self.bravo, self.twin_b)
+        private, pubs, own = {}, {}, [side.server.admin]
+        for f in fleets:
+            with open(f.key_file) as k:
+                private[f.name] = base64.b64decode(k.read())
+            pubs[f.name] = base64.b64decode(f.pub)
+            own += [f.pub, f.token]
+        if side is self.B:
+            cfg = fleet_relay.load_config(os.path.join(self.home_b, "relay.json"))
+            private["annex"] = fleet_relay.relay_key(cfg)
+            pubs["annex"] = base64.b64decode(self.annex.pub)
+            own += [self.annex.pub, self.token_b]
+        return Holder(private, pubs, own)
+
     def apart(self):
         for side, other, fleets in ((self.A, self.B, (self.alpha, self.twin_a)),
                                     (self.B, self.A, (self.bravo, self.twin_b))):
             own = self.words(side)  # the label is this box's own word: no relay and no peer sees one, `default` included
             foreign = re.compile(self.words(other).pattern + (r"|\b%s\b|:default\b" % re.escape(LABEL)).encode())
-            wire = b"\n".join(side.proxy.seen)
-            self.assertRegex(wire, own)  # the check can see names: this side's own are there
-            self.assertIsNone(foreign.search(wire), "on the wire: %r" % foreign.search(wire))
-            for f in fleets:
-                for name, data in tree(f.state):
-                    hit = foreign.search(data)
-                    self.assertIsNone(hit, "%s of %s holds %r" % (name, f.name, hit and data[max(0, hit.start() - 80):
-                                                                                            hit.end() + 40]))
+            holder, seen = self.holder(side), list(side.proxy.seen)
+            self.assertRegex(b"\n".join(seen), own)  # the check can see names: this side's own are there
+            for where, data in [("on the wire", m) for m in seen] + [
+                    ("%s of %s" % (name, f.name), data) for f in fleets for name, data in tree(f.state)]:
+                hit, unopened = leak(data, foreign, holder)
+                self.assertIsNone(hit, "%s: %s" % (where, hit))
+                self.assertEqual(unopened, 0, "%s: a sealed envelope no fleet on this side can open" % where)
         self.assertEqual(self.A.roster(), ["alpha", "hub", "twin"])
         self.assertEqual(self.B.roster(), ["annex", "bravo", "twin"])
         self.assertEqual(digest(self.first), self.before, "relay.json was rewritten")
@@ -200,6 +301,62 @@ class TwoRelays(BoundedCase):
         r = frm.send(lane, to, text)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return text
+
+
+class TestLeakCheck(unittest.TestCase):
+    """leak() itself, on crafted captures: chance bytes pass, a planted name does not."""
+
+    FOREIGN = re.compile(rb"\bhub\b|\balpha\b|\bannex\b|\bbravo\b|\b%s\b|:default\b" % LABEL.encode())
+    NONCE = base64.b64decode("AAAA+hub/AAAAAAA")  # 12 random bytes can be these
+
+    def setUp(self):
+        keys = {name: os.urandom(32) for name in ("carol", "twin")}
+        self.pubs = {n: fleet_seal.x25519(k, fleet_seal.BASE_POINT) for n, k in keys.items()}
+        self.holder = Holder(keys, self.pubs, ["tok-own-" + "a" * 32])
+
+    def sealed(self, to="twin", pubs=None, header=()):
+        draw = fleet_seal.secrets.token_bytes
+        with mock.patch.object(fleet_seal.secrets, "token_bytes", lambda n: self.NONCE if n == 12 else draw(n)):
+            envelope = fleet_seal.seal_item(self.holder.private["carol"], (pubs or self.pubs)[to],
+                                            {"v": 1, "id": "0a" * 16, "from": "carol", "to": to, "ts": int(time.time())},
+                                            {"text": "hello"})
+        return dict(envelope, **dict(header))
+
+    def check(self, value):
+        data = value if isinstance(value, bytes) else b"POST /v1/send\nHost: x\n\n" + json.dumps(value).encode()
+        return leak(data, self.FOREIGN, self.holder)
+
+    def test_a_name_spelled_by_random_bytes_of_an_envelope_that_opens_is_not_a_leak(self):
+        envelope = self.sealed()
+        self.assertEqual(envelope["nonce"], "AAAA+hub/AAAAAAA")
+        self.assertIsNotNone(self.FOREIGN.search(json.dumps(envelope).encode()), "the plain word search trips on it")
+        for capture in (envelope, {"envelopes": [envelope]}, b"%s\n" % json.dumps(envelope).encode()):
+            self.assertEqual(self.check(capture), (None, 0))
+
+    def test_the_same_bytes_are_searched_when_the_envelope_does_not_open(self):
+        envelope = self.sealed()
+        stranger = {"twin": fleet_seal.x25519(os.urandom(32), fleet_seal.BASE_POINT)}
+        for bad in (dict(envelope, ct=envelope["ct"][::-1].lstrip("=")), self.sealed(pubs=stranger)):
+            hit, unopened = self.check(bad)
+            self.assertIn("b'hub'", hit)
+            self.assertIn("field nonce", hit)
+            self.assertEqual(unopened, 1)
+
+    def test_a_planted_name_is_found(self):
+        coded = base64.b64encode(b'{"from": "hub"}').decode()
+        url = base64.urlsafe_b64encode(b"ROUTE@alpha>>>?").decode().rstrip("=")
+        for name in ("hub", "alpha", "annex", "bravo", LABEL, "twin:default"):
+            self.assertIsNotNone(self.check({"lane": "ROUTE@" + name})[0], name)
+        for planted in (self.sealed(header={"note": "ROUTE@hub"}), dict(self.sealed(), ct=coded),
+                        {"eph": coded, "nonce": coded, "ct": coded}, {"detail": coded}, {"detail": url},
+                        {"queue": "relays/hub/inbox"}, b"GET /v1/poll?as=hub\n\n", b"Authorization: Bearer x-hub-y"):
+            self.assertIsNotNone(self.check(planted)[0], planted)
+        self.assertEqual(self.check({"detail": "nothing to see"}), (None, 0))
+
+    def test_the_message_masks_tokens(self):
+        hit = self.check(b"Authorization: Bearer %s\nX: hub" % self.holder.own[0].encode())[0]
+        self.assertNotIn("a" * 8, hit)
+        self.assertIn("field X", hit)
 
 
 class TestIsolation(TwoRelays):
