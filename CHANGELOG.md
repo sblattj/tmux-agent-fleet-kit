@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## v1.0.45 (2026-12-21)
+
+### Fixed
+
+- The calendar jobs keep why a source failed (fixes #1036). A later clean run used to erase it. Each source now keeps its last failure and its time, as do the forward's own failures (a send, the relay config) and a calendar job stopped at its time limit, and `fleet schedule status` and `fleet inbox calendar forward status` show it with its age. The source's current state is still its latest run's.
+- `fleet inbox poll` keeps why a source failed (fixes #1039). Each mail, chat or other source keeps the kind of its last failure and the time, never the exporter's own words, and `fleet inbox sources accepted` shows it with its age. The relay refuses these lines and the file.
+- A read of `$FLEET_STATE/sides.jsonl` never finds it empty during a rewrite (fixes #1035). The new rows are renamed over the store, and writers lock `sides.jsonl.lock`. The two-relay test's leak check no longer fails by chance when random ciphertext spells `hub` (fixes #1037).
+- `fleet bootstrap` sets up a second user on a Mac whose Homebrew belongs to another account (fixes #1038). Before, it said Homebrew was missing when it was only off PATH, or stopped at `brew install`.
+  - It uses that Homebrew's programs and never installs into it. A missing node, bun or uv comes from pinned, checksummed archives under `~/.local`, and Claude Code from its own installer.
+  - When tmux, mosh, jq, git or gh is missing, it exits 3 before it writes anything and prints the `brew install` line for the account that owns Homebrew.
+  - Your own Homebrew is now found when it is not on PATH yet.
+
 ## v1.0.44 (2026-12-21)
 
 ### Added
@@ -26,17 +38,6 @@
 - On tmux 3.8 the desk layout is set only when it differs, and putting a layout back no longer moves your focus (fixes #1032). tmux 3.8 prints a window's layout as JSON, which includes the active pane. So every desk layout pass set the layout again, and the two places that save a layout and put it back (a low pane grown for a wake, a small pane grown to answer the account dialog) also jumped back to the pane that was active before. The kit now turns it into the older form before it compares or replays it.
 - `fleet relay start` succeeds when the relay agent is already running and healthy (fixes #1030), for example because the schedule's `tick-hooks` job started it first. It prints `OK the relay agent is already running (...)` and exits 0, so a setup script no longer reads that as a failure. It still exits 1, with the reason, when the agent there is dead, was started with other self or relay settings than relay.json has now, has a failing status such as `stalled`, or is held down by `fleet relay stop`.
 - `fleet desks up` no longer warns about `CDP_BROWSER_APP` on a box with no CDP browser set up when your shell is too slow to answer; the fleet log still records it. A `--needs browser` lane with no browser named now warns (fixes #1031).
-### Fixed
-
-- The calendar jobs keep why a source failed (fixes #1036). A later clean run used to erase it. Each source now keeps its last failure and its time, as do the forward's own failures (a send, the relay config) and a calendar job stopped at its time limit, and `fleet schedule status` and `fleet inbox calendar forward status` show it with its age. The source's current state is still its latest run's.
-- `fleet inbox poll` keeps why a source failed (fixes #1039). Each mail, chat or other source keeps the kind of its last failure and the time, never the exporter's own words, and `fleet inbox sources accepted` shows it with its age. The relay refuses these lines and the file.
-- A read of `$FLEET_STATE/sides.jsonl` never finds it empty during a rewrite (fixes #1035). The new rows are renamed over the store, and writers lock `sides.jsonl.lock`. The two-relay test's leak check no longer fails by chance when random ciphertext spells `hub` (fixes #1037).
-### Fixed
-
-- `fleet bootstrap` sets up a second user on a Mac whose Homebrew belongs to another account (fixes #1038). Before, it said Homebrew was missing when it was only off PATH, or stopped at `brew install`.
-  - It uses that Homebrew's programs and never installs into it. A missing node, bun or uv comes from pinned, checksummed archives under `~/.local`, and Claude Code from its own installer.
-  - When tmux, mosh, jq, git or gh is missing, it exits 3 before it writes anything and prints the `brew install` line for the account that owns Homebrew.
-  - Your own Homebrew is now found when it is not on PATH yet.
 
 ## v1.0.43 (2026-12-20)
 
