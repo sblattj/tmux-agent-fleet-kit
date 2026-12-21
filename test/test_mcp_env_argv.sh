@@ -4,7 +4,7 @@
 # stub CLI that starts the servers it was given the way the real CLI does (claude: --mcp-config, inline JSON or a file;
 # codex: -c mcp_servers.<name>.* overrides, env and env_vars). The stub server records whether it got the canary.
 # Then no process's `ps -ww` args may hold the canary, as it is or in base64 at any offset, no file under the lane's
-# launch dir that holds it may be readable by others, a stop removes it, and a resume start gets the value again.
+# launch dir that holds it may be readable by others, stop and park remove it, and a resume and a reopen get the value again.
 # Nothing here prints the canary or a ps row: matches are counted and named by pid only. Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
@@ -164,21 +164,33 @@ lane() { # cli name: launch, check the server got the value and nothing shows it
   sid=$(jq -r --arg n "$n" '.[$n].session_id // empty' "$FLEET_STATE/roster.json" 2>/dev/null)
   "$F" stop "$n" >/dev/null 2>&1 || true
   t "$cli: stop leaves no launch file holding the value" sh -c "! grep -rlF -f '$T/canary' '$FLEET_STATE/launch' >/dev/null 2>&1"
-  [ "$cli" = claude ] || return 0  # a codex resume needs a rollout; the claude resume runs the same render
+  [ "$cli" = claude ] || sid=$CODEX_SID  # the stub writes no rollout; the test made one
   rm -f "$T/out/srv.json" "$T/out/plain.json"
   out=$("$F" launch --no-proof --cli "$cli" --dir "$T/work" "$n" resume "$sid" 2>&1) || { fail "$cli: resume exits 0"; return; }
   pass "$cli: resume exits 0"
   wait_srv; t "$cli resume: the server got the env value" srv_ok
   s=$(scan)
   case $s in "args=0 "*) pass "$cli resume: no process's args show the value ($s)" ;; *) fail "$cli resume: a process's args show the value ($s)" ;; esac
+  out=$("$F" park "$n" --no-compact 2>&1) && pass "$cli: park exits 0" || { fail "$cli: park exits 0"; return; }
+  t "$cli: park leaves no launch file holding the value" sh -c "! grep -rlF -f '$T/canary' '$FLEET_STATE/launch' >/dev/null 2>&1"
+  rm -f "$T/out/srv.json" "$T/out/plain.json"
+  out=$("$F" reopen "$n" --no-proof 2>&1) && pass "$cli: reopen exits 0" || { fail "$cli: reopen exits 0"; return; }
+  wait_srv; t "$cli reopen: the server got the env value" srv_ok
+  s=$(scan)
+  case $s in "args=0 "*" files=0 "*) pass "$cli reopen: nothing shows the value ($s)" ;; *) fail "$cli reopen: something shows the value ($s)" ;; esac
   "$F" stop "$n" >/dev/null 2>&1 || true
 }
+CODEX_SID=01900000-1024-7000-8000-000000001024
+mkdir -p "$CODEX_HOME/sessions/2026/12/20"
+printf '{"timestamp":"2026-12-20T00:00:00.000Z","type":"session_meta","payload":{"id":"%s","timestamp":"2026-12-20T00:00:00.000Z","cwd":"%s","originator":"codex_cli_rs","cli_version":"0.177.4","source":"cli"}}\n' \
+  "$CODEX_SID" "$T/work" > "$CODEX_HOME/sessions/2026/12/20/rollout-2026-12-20T00-00-00-$CODEX_SID.jsonl"
 
 # Dry runs print the launch; they must not print the value either. ACP: the claude SDK gets the servers through its
 # initialize request (stdin), not --mcp-config JSON on the claude child's argv; the host config is written 0600.
 for c in claude codex; do
   for tr in tmux acp; do
     out=$("$F" launch --dry-run --cli "$c" --transport "$tr" --dir "$T/work" DryM prompt "$T/prompt.txt" 2>&1)
+    [ "$tr" = tmux ] || case $out in *"## mcp config"*) fail "$c acp dry run: names no launch file (the host config carries the servers)" ;; *) pass "$c acp dry run: names no launch file (the host config carries the servers)" ;; esac
     if printf '%s' "$out" | grep -qF -f "$T/canary"; then fail "$c $tr dry run: the value is not printed"; else pass "$c $tr dry run: the value is not printed"; fi
   done
 done

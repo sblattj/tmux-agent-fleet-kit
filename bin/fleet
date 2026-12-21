@@ -2594,7 +2594,7 @@ EOF
     if [ "$cli" = agy ] && [ "$transport" != acp ]; then printf '## settings %s\n' "$agyset"; agy_settings "$rdir/$role.agy.json" "$dir" "$agyadir"; fi
     [ -z "$agyadir" ] || printf '## agy agent %s\n%s\n' "$agyadir/.agents/agents/$agyagent.md" "$agytext"
     [ "$cli" != claude ] || printf '## settings %s\n%s\n' "$rset" "$rsetjson"
-    [ -z "$mcpfilejson" ] || printf '## mcp config %s (0600; env values hidden here)\n%s\n' "$mcpfile" \
+    [ -z "$mcpfilejson" ] || [ "$transport" = acp ] || printf '## mcp config %s (0600; env values hidden here)\n%s\n' "$mcpfile" \
       "$(jq -c '.mcpServers |= map_values(if has("env") then .env |= map_values("<hidden>") else . end)' <<< "$mcpfilejson")"
     printf '## tmux %s\n' "$tmcmd"
     desktop_lock_release
