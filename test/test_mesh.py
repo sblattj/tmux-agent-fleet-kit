@@ -11,6 +11,9 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lane_env import run_as_person  # noqa: E402
+
+run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 import loopback_httpd  # noqa: E402
 from fake_panes import LIST_PANES, SPLIT_JOINED  # noqa: E402
 
@@ -1017,7 +1020,7 @@ class TestDecisions(MeshBase):
         self.assertEqual(rows[0]["verbatim"], "exactly this, verbatim")
         self.assertEqual(rows[0]["relayedTo"], ["oc"])
         self.assertEqual(rows[0]["by"], mesh.desk_name())
-        self.assertEqual(sorted(rows[0]), ["answeredRev", "asker", "at", "by", "delivery", "deliveryId",
+        self.assertEqual(sorted(rows[0]), ["answeredRev", "asker", "at", "by", "caller", "delivery", "deliveryId",
                                           "frontend", "id", "kind", "relayedTo", "verbatim", "via"])
         self.assertEqual({field: rows[0][field] for field in ("answeredRev", "frontend", "kind", "via")},
                          {"answeredRev": 1, "frontend": "mcp", "kind": "own", "via": "desk"})

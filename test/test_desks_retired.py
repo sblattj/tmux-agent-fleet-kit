@@ -11,6 +11,10 @@ import unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from lane_env import run_as_person  # noqa: E402
+
+run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 sys.path.insert(0, os.path.join(HERE, "..", "lib"))
 import fleet_decisions as decisions  # noqa: E402
 import fleet_desks_off as desks_off  # noqa: E402

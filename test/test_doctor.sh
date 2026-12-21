@@ -4,6 +4,10 @@
 # real HOME. Also checks the one-desk.sh entry point (`fleet decisions desk`, `desk-path`).
 set -u
 SRC=$(cd "$(dirname "$0")/.." && pwd -P)
+# issue #1034: these tests answer as the human or DECIDE, so a lane that runs this file starts it again with no lane above
+if [ -z "${FLEET_TEST_AS_PERSON:-}" ] && python3 "$SRC/test/lane_env.py"; then
+  FLEET_TEST_AS_PERSON=1 exec env -u FLEET_ROLE -u FLEET_NAME python3 "$SRC/test/fleet_as.py" human -- bash "$SRC/test/$(basename "$0")" "$@"
+fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-doctor.XXXXXX" | sed 's#//#/#g')
 tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT

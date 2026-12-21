@@ -9,6 +9,9 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lane_env import run_as_person  # noqa: E402
+
+run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 import test_live_intake as live  # noqa: E402
 from test_relay import FakeClient, relay  # noqa: E402
 import fleet_accounts  # noqa: E402
