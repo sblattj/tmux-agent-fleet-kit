@@ -1,15 +1,17 @@
 """Issue #1044: a task call answered long ago in the old desk pane is settled once by intake, with nothing sent or
 started. The old pane's answers-log line has no `by`, so intake refused it on every run and said to ask again. An
-answer that is unclear, newer than the move, from someone else or not in the log keeps showing. Every test runs on a temp
+answer in free words is settled the same way, as not acted on; one newer than the move, from someone else or not in
+the log keeps showing. Every test runs on a temp
 FLEET_STATE with stub binaries (the test_decisions harness). Run: python3 -m unittest test/test_decide_old_desk_answers.py
 """
 import json
 import os
+import subprocess
 import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_decisions import DeskBase, mesh  # noqa: E402
+from test_decisions import FLEET, DeskBase, mesh, scrubbed_env  # noqa: E402
 
 LONG_AGO = "2026-09-01T10:00:00Z"
 MOVED = "2026-10-01T10:00:00Z"  # this box's move to 1.0
@@ -119,14 +121,56 @@ class OldDeskAnswers(DeskBase):
         self.assertEqual(self.run_intake(), {}, "the second run says nothing")
         self.assertEqual(self.outside(), before)
 
-    def test_an_unclear_or_unproven_answer_keeps_showing(self):
+    def test_an_old_answer_in_free_words_is_settled_once_without_guessing(self):
+        long = "well " + "we could look at this once the other thing is finished and then see " * 4
+        calls = [self.open_call(n) for n in (1, 2, 3)]
+        self.answer(calls[0], long)
+        self.answer(calls[1], "yes but not this week", via="ui", kind="own")
+        self.answer(calls[2], "not doing that", via="ui", kind="refuse")
+        before = self.outside()
+        first = self.run_intake()
+        self.assertEqual(set(first), set(calls))
+        for cid, choice in zip(calls, ("own", "own", "refuse")):
+            note = " ".join(first[cid]["notes"])
+            self.assertIn(cid, note)
+            self.assertIn("free words", note)
+            self.assertIn("nothing was sent or started", note)
+            self.assertNotIn("other thing", note)
+            meta = self.meta()[cid]
+            self.assertEqual((meta["choice"], meta["settledHow"]), (choice, "old-desk-own-words-not-acted"))
+            self.assertTrue(meta["settledAt"])
+        self.assertEqual(self.run_intake(), {}, "the second run says nothing")
+        self.assertEqual(self.outside(), before)
+        self.assertEqual(self.task_msgs(), [])
+        read = self.fleet("recent", "--json", "--limit", "100000")  # the command the note names
+        self.assertEqual(read.returncode, 0, read.stderr)
+        answers = {r["id"]: r["answer"] for r in json.loads(read.stdout)}
+        self.assertEqual(answers[calls[0]], long)
+
+    def test_a_note_that_never_got_printed_is_shown_again(self):
+        clear, free = self.open_call(1), self.open_call(2)
+        self.answer(clear, YES)
+        self.answer(free, "maybe, after the release")
+        for verb in ("intake", "forward"):
+            r, w = os.pipe()
+            os.close(r)  # nobody reads: the print fails
+            try:
+                p = subprocess.run([FLEET, "decisions", verb], env=scrubbed_env(self.env), stdin=subprocess.DEVNULL,
+                                   stdout=w, stderr=subprocess.PIPE, timeout=60)
+            finally:
+                os.close(w)
+            self.assertNotEqual(p.returncode, 0, verb)
+            for cid in (clear, free):
+                self.assertNotIn("settledAt", self.meta()[cid], verb)
+        self.assertEqual(set(self.run_intake()), {clear, free})
+        self.assertEqual(self.run_intake(), {})
+
+    def test_an_unproven_answer_keeps_showing(self):
         cases = {
-            "own words": dict(verbatim="maybe, after the release"),
             "new, no sender": dict(verbatim=YES, at=mesh.now()),
             "no sender, after the move": dict(verbatim=YES, at=SINCE),
             "no sender from the page, after the move": dict(verbatim=YES, at=SINCE, via="ui", kind="pick"),
             "a named lane": dict(verbatim=YES, by="other-lane"),
-            "own words from the old page": dict(verbatim="yes but not this week", via="ui", kind="own"),
             "not in the log": dict(verbatim=YES, log=False),
             "the log says something else": dict(verbatim=YES, logged="c: no: drop"),
         }
@@ -143,6 +187,17 @@ class OldDeskAnswers(DeskBase):
                     self.assertFalse(shown[cid]["forwarded"])
                     self.assertNotIn("settledAt", self.meta()[cid])
         self.assertEqual(self.task_msgs(), [])
+
+    def test_new_or_named_free_words_keep_showing(self):
+        cases = [dict(verbatim="maybe later", at=SINCE), dict(verbatim="maybe later", by="other-lane")]
+        calls = []
+        for n, how in enumerate(cases, 1):
+            calls.append(self.open_call(n))
+            self.answer(calls[-1], **how)
+        for _ in (1, 2):
+            self.assertEqual(set(self.run_intake()), set(calls))
+        for cid in calls:
+            self.assertNotIn("settledAt", self.meta()[cid])
 
     def test_without_a_recorded_move_nothing_counts_as_old(self):
         os.remove(os.path.join(self.state, "migration-1.0", "saved-work.json"))
