@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet bootstrap` sets up a second user on a Mac whose Homebrew belongs to another account (fixes #1038). Before, it said Homebrew was missing when it was only off PATH, or stopped at `brew install`.
+  - It uses that Homebrew's programs and never installs into it. A missing node, bun or uv comes from pinned, checksummed archives under `~/.local`, and Claude Code from its own installer.
+  - When tmux, mosh, jq, git or gh is missing, it exits 3 before it writes anything and prints the `brew install` line for the account that owns Homebrew.
+  - Your own Homebrew is now found when it is not on PATH yet.
+
 ## v1.0.43 (2026-12-20)
 
 ### Added
