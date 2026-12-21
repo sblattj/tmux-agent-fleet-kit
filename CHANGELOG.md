@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- A repeated hold reminder no longer wakes ROUTE (fixes #1041). The first reminder of a hold wakes it; repeats go to its inbox with no wake for 6 hours. A new hold still wakes it, and a wake that failed does not count.
+
 ## v1.0.44 (2026-12-21)
 
 ### Added
