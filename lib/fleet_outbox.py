@@ -1337,12 +1337,13 @@ def ask_sent(a):
         desk.as_shown(a.version)(m)
         check(m, "mark-sent")
         number = (m.get("sendPreview") or {}).get("number")
+        offered = (m.get("sendPreview") or {}).get("way") == "send"  # a copy card has no send N
         m["sentAsk"] = {"version": a.version, "number": number, "at": iso()}
         save_ledger(d)
         log("sent-ask", m, number=number)
     n = number if type(number) is int else "N"
     print("ASK sent %s: confirm you pasted and sent it yourself. Type confirm sent %s if you did, or not sent %s if you "
-          "didn't (send %s sends it). Nothing was recorded." % (n, n, n, n))
+          "didn't%s. Nothing was recorded." % (n, n, n, " (send %s sends it)" % n if offered else ""))
     return 3
 
 
@@ -1524,6 +1525,8 @@ def rec_line(m, entry, fl):
         return "hold: old approval; waits on a new card in DECIDE"
     if entry.get("stopped"):
         return "hold: not sent, %s; it needs a new card" % entry["stopped"]
+    if n and entry.get("unread"):  # issue #1047: approve refuses this card
+        return "hold: chat not read; needs a new card"
     if n:
         return "ready: the human's send %d in DECIDE" % n
     return "hold: waits on DECIDE's card number"
@@ -2797,7 +2800,7 @@ def approval_row(a, m, binding, fingerprint, cfg, pane):
     if any(r["used"] or r.get("voided") or (needs_turn and not r.get("turn")) for r in earlier):
         raise Fail("approve: this version already has an approval that can't be used again")
     base, checked = shown.get("replies"), replies.source(living.for_app(cfg, binding["app"]), binding["app"])[0]
-    if checked is not None and not replies.usable(base):  # issue #890: nothing to compare the chat with before the send
+    if desk.unread(cfg, binding["app"], shown):  # issue #890: nothing to compare the chat with before the send
         raise Fail("approve: the chat wasn't read when card %s was shown, so a reply can't be ruled out; show a new "
                    "card in DECIDE (it says why the chat can't be read)" % desk.label(shown))
     if earlier:
@@ -3565,7 +3568,11 @@ def cmd_tell(a):
         old = numbers.wrong(a.id + " " + note, os.path.dirname(ODIR))
         if old:
             raise Fail("tell: %s; leave the number out of --note" % old)
-        text = numbers.line(a.id, m, note, numbers.approvals(os.path.dirname(ODIR)))
+        try:
+            unread = desk.unread(load_config(), living.app_of(m), m.get("sendPreview") or {})
+        except Fail:
+            unread = False
+        text = numbers.line(a.id, m, note, numbers.approvals(os.path.dirname(ODIR)), unread=unread)
     key = hashlib.sha256(("%s %s" % (a.id, text)).encode()).hexdigest()[:16]
     print("%s\nDECIDE: %s" % (text, desk.tell("OUTBOX", None, text, "outbox-ready-%s-%s" % (a.id, key))))
     return 0
@@ -3630,6 +3637,12 @@ def cmd_hand_sent(a):
         shown = m.get("sendPreview")
         if not shown:
             raise Fail("hand-sent: %s has no card the human saw; %s" % (a.id, after))
+        how, why = desk.way(cfg, binding["app"], m)
+        if how != "send":  # issue #1047: no send N to spend, and "copy it" would invite a second post
+            label = desk.label(shown)
+            raise Fail("hand-sent: this draft goes by copy (%s), so there is no send N to spend and nothing was "
+                       "recorded. If it is already posted, don't post it again: tell DECIDE, and the human types sent "
+                       "%s, then confirm sent %s" % (why, label, label))
         try:
             desk.require_way(cfg, binding["app"], m, shown, "send")
         except Fail as e:

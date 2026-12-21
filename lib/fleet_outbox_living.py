@@ -869,11 +869,35 @@ def missing_settings(cfg):
     return out
 
 
+#: The Teams ids whosaid's sender takes, and any id Teams itself writes (a number, a colon). #1047
+TEAMS_CHAT = re.compile(r"(?:19:[^\s@]+@(?:thread\.(?:v2|skype|tacv2)|unq\.gbl\.spaces)|48:notes)")
+TEAMS_ID = re.compile(r"[0-9]+:")
+
+
+def is_channel(app, thread):
+    """Whether this is a Teams channel, by its id: only a channel's says @thread.tacv2, also with the ;messageid= of a
+    link to one post. An old @thread.skype id can be a chat or a channel, and the id alone can't tell, so it is not
+    called a channel here."""
+    return app == "teams" and isinstance(thread, str) and "@thread.tacv2" in thread.casefold()
+
+
+def no_sender(app, thread):
+    """Issue #1047: why no send can go to this thread, whatever the switches say, or None."""
+    if is_channel(app, thread):
+        return "it goes to a Teams channel, and the fleet can't post to a channel"
+    if app == "teams" and isinstance(thread, str) and TEAMS_ID.match(thread) and not TEAMS_CHAT.fullmatch(thread):
+        return "its thread isn't a Teams chat the fleet can send to"
+    return None
+
+
 def way(cfg, app, m=None):
     """("send" | "copy", why). A send needs the app's switch, send.enabled and an adapter that is ready."""
     path = cfg["path"]
     if app not in SWITCHED_APPS:
         return "copy", "the fleet doesn't send %s" % (app or "a draft with no --app")
+    why = no_sender(app, m.get("threadId")) if m is not None else None
+    if why:  # before the switches: turning one on would not help
+        return "copy", why
     own = app in cfg["sendBuiltin"]
     if not own and app not in cfg["sendApps"]:
         return "copy", "no send adapter for %s (send.apps in %s)" % (app, path)

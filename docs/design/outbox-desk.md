@@ -376,7 +376,12 @@ Every Teams draft goes out one of two ways, and `fleet outbox switches` says whi
 
 - **Copy** (the default): DECIDE shows the draft, the human runs `fleet outbox copy ID` (rich text on the
   clipboard), pastes it in Teams, presses send, and types `sent NUMBER` in DECIDE. Nothing in the fleet presses
-  send. A draft stays on copy while any of these is true, and `switches` names the first one:
+  send. A draft for a Teams channel (a thread id with `@thread.tacv2`) always goes this way, whatever the settings
+  below say, and so does a Teams thread that is no chat (#1047): the first card says so and why, and `send N` is never
+  offered. An old `@thread.skype` id can be a chat or a channel, and the kit treats it as a chat. If the human already
+  posted it by hand, `sent N` and then `confirm sent N` record it, with or without `fleet outbox copy`;
+  `fleet outbox hand-sent` can't, since there is no `send N` to spend.
+  A chat draft stays on copy while any of these is true, and `switches` names the first one:
   1. `send.apps` doesn't list `teams` (it does by default);
   2. `switches.teams` isn't `true`;
   3. `send.enabled` isn't `true`;
@@ -386,7 +391,8 @@ Every Teams draft goes out one of two ways, and `fleet outbox switches` says whi
   5. with `format: whosaid`, the draft isn't in whosaid and OUTBOX can't stage it there: it isn't a Teams draft
      with a thread, `adapter.show` isn't whosaid's `drafts show`, or `send.command` isn't whosaid's `drafts send`.
 - **Send**: DECIDE shows the draft as a numbered card, the human types `send NUMBER` for that card, and OUTBOX
-  sends that exact version once. A letter, a "yes" or a message from a lane never approves a send.
+  sends that exact version once. A letter, a "yes" or a message from a lane never approves a send. While the card's
+  chat couldn't be read, `ll`, `status`, `tell` and the info pane say it needs a new card, never `send N` (#1047).
 
 Use whosaid 1.68.0 or later: both examples ship `adapter.posted` (`whosaid drafts posted`, first in 1.66.0) and
 `adapter.arrived` (`whosaid drafts arrived`, first in 1.68.0), and

@@ -21,11 +21,18 @@ AS = str(HERE / "fleet_as.py")
 sys.path.insert(0, str(HERE))
 from lane_env import LANE_ENV  # noqa: E402
 
+# what a send card keeps of the chat it read (#890); approve refuses a send card without one
+READ = {"source": "command", "chat": "thread-llrec-ready", "since": 1767225600, "asOf": "2026-01-02T04:00:00Z",
+        "at": "2026-01-02T04:00:00Z", "ids": [["m1", "h1", 1767323000, False]], "all": [1, "h"]}
+
 # id: (chat, ledger fields set after add, the rec it should get)
 DRAFTS = {
     "llrec-drafted": ("chat-a", {}, "hold: not verified yet"),
-    "llrec-ready": ("chat-b", {"state": "verified", "sendPreview": {"version": "v-1", "number": 7, "way": "send"}},
+    "llrec-ready": ("chat-b", {"state": "verified", "sendPreview": {"version": "v-1", "number": 7, "way": "send",
+                                                                    "replies": READ}},
                     "ready: the human's send 7 in DECIDE"),
+    "llrec-unread": ("chat-h", {"state": "verified", "sendPreview": {"version": "v-2", "number": 8, "way": "send"}},
+                     "hold: chat not read; needs a new card"),
     "llrec-nocard": ("chat-c", {"state": "verified"}, "hold: waits on DECIDE's card number"),
     "llrec-stale": ("chat-d", {"state": "stale"}, "hold: stale; its owner re-checks it"),
     "llrec-unclear": ("chat-e", {"state": "delivery-unclear"},
@@ -36,7 +43,8 @@ DRAFTS = {
 
 
 # what the two send-way drafts get when sending is off on the machine (no outbox.json): the card is a copy
-COPY = {"llrec-ready": "copy: the human pastes it, then sent 7 in DECIDE", "llrec-nocard": "copy: waits on DECIDE's card"}
+COPY = {"llrec-ready": "copy: the human pastes it, then sent 7 in DECIDE",
+        "llrec-unread": "copy: the human pastes it, then sent 8 in DECIDE", "llrec-nocard": "copy: waits on DECIDE's card"}
 
 
 class LlRec(unittest.TestCase):

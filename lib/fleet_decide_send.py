@@ -111,6 +111,13 @@ def require_way(cfg, app, m, shown, verb):
         raise ob.Fail("%s: this draft isn't sent from here (%s); %s" % (verb, why, copy_hint(m, label(shown))))
 
 
+def unread(cfg, app, shown):
+    """Issue #1047: whether the card shown is a send card whose chat could not be read. approve refuses its send N, so
+    nothing may offer it: the list, the status and the pane ask here too."""
+    return (shown.get("way") == "send" and not ob.replies.usable(shown.get("replies"))
+            and ob.replies.source(ob.living.for_app(cfg, app), app)[0] is not None)
+
+
 def require_shown(mid, version):
     """Say early, and with the changed exit code, that the card the human answered is gone. approve checks it all
     again under the lock it records in."""
@@ -212,6 +219,8 @@ def card(result, m, how, why, unclear=None):
             lines.append("If you already pasted and sent it, type sent %s instead." % number)
     else:
         lines.append("It isn't sent from here: %s. To deliver it, %s." % (plain(why)[0], copy_hint(m, number)))
+        if ob.living.is_channel(result["app"], result["threadId"]):
+            lines.append("If it is already posted, only type sent %s." % number)
     lines.append("Send card: %s %s %s" % (number, result["id"], result["version"]))
     return "\n".join(lines)
 
@@ -464,6 +473,8 @@ def describe(mid, m, approvals, blocked, cfg):
     stopped = (later_piece("stopped") or (lambda *_: None))(m, rows)
     if stopped:
         entry["stopped"] = ob.replies.told(stopped.get("stop"))
+    if cfg and unread(cfg, app, shown):
+        entry["unread"] = True
     return {**entry, "state": "waiting"}
 
 
@@ -505,7 +516,8 @@ def waits_on(entries, warnings):
     unnumbered = [e for e in entries if e.get("state") == "waiting" and type(e.get("number")) is not int]
     for e in entries:
         if e.get("state") == "waiting" and type(e.get("number")) is int:
-            e["waitsOn"] = "the human's send %s in %s" % (tag(e), name)
+            e["waitsOn"] = ("a new card by %s: the chat couldn't be read for card %s" if e.get("unread") else
+                            "the human's send %s in %s") % ((name, tag(e)) if e.get("unread") else (tag(e), name))
     if not unnumbered:
         return
     why = "preview by %s, which numbers its card" % name
@@ -571,7 +583,7 @@ def need(entry):
     verified)."""
     state = entry.get("state")
     if state == "waiting":
-        return "to send" if type(entry.get("number")) is int else "needs a card"
+        return "to send" if type(entry.get("number")) is int and not entry.get("unread") else "needs a card"
     if state in ("expired", OLD):
         return "expired"
     return {"copy": "to copy", "unclear": "unclear", "unreadable": "unreadable"}.get(state)
@@ -657,7 +669,7 @@ def sent_route(words, state_dir, call_showing):
     # answers a card that asked, and nothing asked about this one. Recording it closes the draft, so OUTBOX's send of it
     # is refused; a send already under way shows as sending or unclear, never as approved.
     # Issue #619: a card whose send N was refused or never typed ("waiting") too; the kit asks before it records.
-    hand = [d for d in found["drafts"] if d["state"] in ("approved", "expired", "waiting") and type(d.get("number")) is int
+    hand = [d for d in found["drafts"] if d["state"] in ("approved", "expired", "waiting", "copy") and type(d.get("number")) is int
             and d.get("version") and d not in asked]
     if number is None:
         if not asked:
