@@ -24,10 +24,10 @@ Nothing Jira answers on an error is printed; only a fixed reason.
   exit 3  not read: one line `fleet outbox jira-replies: CODE: reason` on stderr; no-token and http-401 are AUTH's
           (`fleet auth ask`)
 
---api BASE reads through another base than jira.api, for its reads only: an https address that may carry a path, such
-as the Atlassian API gateway's https://api.atlassian.com/ex/jira/<cloud id>, which is the only address a scoped Cloud API
-token answers on. jira.api stays the site the card names; the sender never uses BASE. BASE gets the token, so it is
-taken only when outbox.json itself names it: jira.api, or the --api of replies.jira.command.
+--api BASE reads through the Atlassian API gateway, https://api.atlassian.com/ex/jira/<cloud id>, the only address a
+scoped Cloud API token answers on; for these reads only, jira.api stays the site the card names. BASE gets the token, so
+it is taken only when outbox.json itself names it (jira.api, or the --api of replies.jira.command) and, for the gateway,
+when its cloud id is the one jira.api says it has (fleet_jira_send.authorize).
 
 usage: fleet outbox jira-replies [--api BASE] ISSUE [SINCE]
 """
@@ -37,7 +37,6 @@ import os
 import re
 import sys
 import time
-import urllib.parse
 
 _LIB = os.path.dirname(os.path.abspath(__file__))
 if _LIB not in sys.path:
@@ -57,10 +56,15 @@ class Unread(Exception):
     """args[0] is a jira.REASONS code, or one of READ's."""
 
 
-READ = {"settings": "the jira block of outbox.json can't be used for a read (api, and auth with type basic or bearer "
-                    "and token keychain: or cmd:)",
+READ_SETTINGS = ("the jira block of outbox.json can't be used for a read (api, and auth with type basic or bearer "
+                 "and token keychain: or cmd:)")
+READ = {
         "partial": "Jira named only some of the issue's comments, so the newest can't be known",
         "malformed": "Jira named a comment without an id or a time with its zone",
+        "settings": READ_SETTINGS,
+        "no-gateway": "--api is not the Atlassian gateway, https://api.atlassian.com/ex/jira/<cloud id>",
+        "site-unread": "the cloud id of jira.api can't be read, so the gateway wasn't used",
+        "wrong-site": "the gateway names another site than jira.api",
         "base": "--api is neither jira.api nor the --api of replies.jira.command in outbox.json, so no token was sent there",
         # a read's own words for what jira.REASONS says about posting a comment
         "http-400": "Jira refused the read as malformed (400)",
@@ -90,57 +94,35 @@ def iso(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
 
-def base_of(value):
-    """(origin, path prefix) of a --api BASE: https only (plain http only to this machine), no user, query or fragment."""
-    try:
-        u = urllib.parse.urlsplit(value.strip())
-        u.port
-    except (AttributeError, ValueError):
-        return None
-    prefix = u.path.rstrip("/")
-    if u.query or u.fragment or (prefix and not re.fullmatch(r"(/[A-Za-z0-9._~-]+)+", prefix)):
-        return None
-    origin = jira.api_of(urllib.parse.urlunsplit((u.scheme, u.netloc, "", "", "")))
-    return (origin, prefix) if origin else None
-
-
 def named_base():
-    """The base_of the --api in outbox.json's replies.jira.command, else None."""
+    """The --api in outbox.json's replies.jira.command, else None."""
     try:
         with open(jira.config_path(), encoding="utf-8") as f:
             command = json.load(f)["replies"]["jira"]["command"]
-        return base_of(command[command.index("--api") + 1])
-    except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+        value = command[command.index("--api") + 1]
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
         return None
+    return value if isinstance(value, str) else None
 
 
-def settings(block, base=None):
-    """(api origin, path prefix, auth) for a read, or Unread. Unlike the sender, a read needs auth whatever jira.sender
-    says."""
-    if not isinstance(block, dict) or not jira.api_of(block.get("api")) or not jira.auth_ok(block.get("auth")):
-        raise Unread("settings")
-    own = (jira.api_of(block["api"]), "")
-    if base and base != own and base != named_base():
+def gateway_for(block, base):
+    """What jira.authorize is to go through: None for jira.api itself, else the --api outbox.json names. Unread("base")
+    for any other address, before a request is made or the token is resolved."""
+    own = jira.api_of(block.get("api")) if isinstance(block, dict) else None
+    if base is None or (own and jira.api_of(base) == own):
+        return None
+    named = named_base()
+    if named is None or base.rstrip("/") != named.rstrip("/"):
         raise Unread("base")
-    api, prefix = base or own
-    return api, prefix, block["auth"]
-
-
-def whoami(api, prefix, authorization):
-    """(field, value) naming the token's own account in a comment's author, as fleet_jira_send.whoami, under prefix."""
-    got = jira.get_json(api, prefix + "/rest/api/2/myself", authorization)
-    for field in ("accountId", "key", "name"):
-        if isinstance(got, dict) and isinstance(got.get(field), str) and got[field].strip():
-            return field, got[field]
-    raise jira.NotSent("read-failed")
+    return base
 
 
 def fetch(api, prefix, key, authorization, version, since):
     """Comment rows newest first: every one since `since` (all when None), at least the newest KEEP, at most MOST."""
     rows, start = [], 0
     while True:
-        got = jira.get_json(api, prefix + "/rest/api/%d/issue/%s/comment?orderBy=-created&startAt=%d&maxResults=%d"
-                            % (version, key, start, PAGE), authorization)
+        got = jira.get_json(api, "/rest/api/%d/issue/%s/comment?orderBy=-created&startAt=%d&maxResults=%d"
+                            % (version, key, start, PAGE), authorization, prefix=prefix)
         page, total = (got.get("comments"), got.get("total")) if isinstance(got, dict) else (None, None)
         if type(total) is not int or not (isinstance(page, list) and all(isinstance(x, dict) for x in page)):
             raise jira.NotSent("no-answer")
@@ -163,11 +145,12 @@ def fetch(api, prefix, key, authorization, version, since):
 
 def read(block, key, since=None, base=None, now=time.time):
     """The fleet-format object for issue `key`. Raises Unread or jira.NotSent."""
-    api, prefix, auth = settings(block, base)
-    authorization = jira.header(auth, jira.token_of(auth))
+    if not (isinstance(block, dict) and jira.api_of(block.get("api")) and jira.auth_ok(block.get("auth"))):
+        raise Unread("settings")  # unlike the sender, a read needs auth whatever jira.sender says
+    api, prefix, authorization = jira.authorize(block, gateway_for(block, base))
     as_of = int(now())
     version = 3 if jira.cloud(block) else 2
-    field, me = whoami(api, prefix, authorization)
+    field, me = jira.whoami(api, authorization, prefix=prefix)
     out, seen = [], set()
     for x in fetch(api, prefix, key, authorization, version, since):
         at = epoch(x.get("created"))
@@ -195,11 +178,10 @@ def fail(code):
 def main(argv):
     base = None
     if argv[:1] == ["--api"]:
-        base = base_of(argv[1]) if len(argv) > 1 else None
-        if not base:
-            print("usage: %s --api BASE: an https address, which may carry a path, with no query" % PROG, file=sys.stderr)
+        if len(argv) < 2 or not argv[1].strip():
+            print("usage: %s --api BASE ISSUE [SINCE]" % PROG, file=sys.stderr)
             return USAGE
-        argv = argv[2:]
+        base, argv = argv[1], argv[2:]
     if not argv or len(argv) > 2 or not jira.KEY.fullmatch(argv[0]) or (len(argv) == 2 and epoch(argv[1]) is None):
         print("usage: %s ISSUE [SINCE]  (ISSUE like ABC-12, SINCE an ISO time with its zone)" % PROG, file=sys.stderr)
         return USAGE

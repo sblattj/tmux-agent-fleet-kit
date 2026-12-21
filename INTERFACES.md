@@ -1724,9 +1724,12 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   whole, up to 4000, and sorted). Prints `{"chat": ISSUE, "as_of": UTC before the first GET, "messages": [{"id", "at" UTC,
   "own", "text", "author", "updated"}]}` and exits 0; 2 on usage (a key like ABC-12, SINCE with its zone); 3 when it can't
   read, with one stderr line `fleet outbox jira-replies: CODE: reason` (CODE from `fleet_jira_send.REASONS` or `settings`,
-  `partial`, `malformed`; `no-token` and `http-401` add the `fleet auth ask` line). `--api BASE`: an https base that may
-  carry a path, such as the Atlassian gateway's `/ex/jira/<cloud id>` (the only address a scoped Cloud token answers on),
-  used for these reads instead of `jira.api`; a bad one exits 2, and one that is neither `jira.api` nor the `--api` of\n  `replies.jira.command` exits 3 (`base`) with nothing sent. `replies.fix` suggests it for jira.
+  `partial`, `malformed`; `no-token` and `http-401` add the `fleet auth ask` line). `--api BASE`: the Atlassian gateway,
+  `https://api.atlassian.com/ex/jira/<cloud id>` (the only address a scoped Cloud token answers on),
+  used for these reads instead of `jira.api`; one that is neither `jira.api` nor the `--api` of
+  `replies.jira.command` exits 3 (`base`) with nothing sent. The gateway goes through `fleet_jira_send.authorize`: one
+  `GET <jira.api>/_edge/tenant_info` with no token, whose `cloudId` must be the gateway's, before the token is resolved
+  (`no-gateway`, `site-unread`, `wrong-site`). `replies.fix` suggests it for jira.
 - `mark-sent ID [--version V] [--message MID] [--confirmed]`: the live DECIDE desk, which must pass the shown version, or the
   human's own shell. `--by` is accepted and ignored. Exit 4: the draft changed since the card. From DECIDE it records only on
   one post of the human's own in the chat (`sentProof: chat`; for a Jira draft one comment by the human's own account on its issue,

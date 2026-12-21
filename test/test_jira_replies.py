@@ -19,6 +19,7 @@ import urllib.parse
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "lib")]
+import fleet_jira_send as jira  # noqa: E402
 import fleet_outbox_replies as replies  # noqa: E402
 import http.server  # noqa: E402
 from loopback_httpd import ThreadingServer  # noqa: E402
@@ -28,6 +29,8 @@ import test_outbox_jira_issue_and_proof as proof  # noqa: E402
 READER = HERE.parent / "lib" / "fleet_jira_replies.py"
 FLEET = HERE.parent / "bin" / "fleet"
 KEY = "ABC-7"
+SITE = "0a1b2c3d-1111-2222-3333-444455556666"
+OTHER_SITE = "0a1b2c3d-9999-2222-3333-444455556666"
 ME = {"accountId": "acct-example-0009", "displayName": "Sam Example"}
 OTHER = {"accountId": "acct-example-0002", "displayName": "Lee Example"}
 NO_TESTS = {n: None for c in (rest.JiraSend,) for n in dir(c) if n.startswith("test_")}
@@ -62,6 +65,8 @@ class Pages(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", srv.redirect[2] + self.path)
             self.send_header("Content-Length", "0")
             return self.end_headers()
+        if u.path == "/_edge/tenant_info":
+            return self.answer(200, {"cloudId": srv.site})
         if srv.status == 401:  # a server that says the header back
             return self.answer(401, {"errorMessages": [self.headers.get("Authorization")]})
         if u.path.endswith("/myself"):
@@ -98,7 +103,7 @@ class Reader(unittest.TestCase):
         srv.daemon_threads = True
         srv.rows, srv.me, srv.status, srv.ordered = [], ME, 200, True
         srv.paths, srv.auths, srv.pages, srv.posts = [], set(), 0, 0
-        srv.sent, srv.redirect, srv.arriving = [], None, None
+        srv.sent, srv.redirect, srv.arriving, srv.site = [], None, None, SITE
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
@@ -210,27 +215,49 @@ class Reader(unittest.TestCase):
     def test_a_gateway_base_with_a_path_is_used_for_every_read(self):
         """A scoped Cloud token answers only on the API gateway, whose base carries a path; jira.api stays the site."""
         self.comment(31, 10)
-        self.write(named_base=self.api + "/ex/jira/site-0001", deployment="cloud")
-        got, _ = self.run_reader("--api", self.api + "/ex/jira/site-0001/", KEY)
+        self.write(named_base=self.api + "/ex/jira/" + SITE + "", deployment="cloud")
+        got, _ = self.run_reader("--api", self.api + "/ex/jira/" + SITE + "/", KEY)
         self.assertEqual([m["id"] for m in got["messages"]], ["31"])
-        self.assertEqual(sorted(set(self.srv.paths)), ["/ex/jira/site-0001/rest/api/2/myself",
-                                                       "/ex/jira/site-0001/rest/api/3/issue/%s/comment" % KEY])
-        for bad in ("ftp://example.com/x", "http://example.com/ex", self.api + "/x?y=1", self.api + "/a b", ""):
-            with self.subTest(bad=bad):
-                self.run_reader("--api", bad, KEY, rc=2)
+        self.assertEqual(sorted(set(self.srv.paths)), ["/_edge/tenant_info", "/ex/jira/" + SITE + "/rest/api/2/myself",
+                                                       "/ex/jira/" + SITE + "/rest/api/3/issue/%s/comment" % KEY])
         self.run_reader("--api", rc=2)
+        self.run_reader("--api", "", KEY, rc=2)
 
     def test_a_base_outbox_json_does_not_name_gets_no_request(self):
         """Only jira.api, or the --api of replies.jira.command, is ever sent the token."""
         other = self.serve()
         elsewhere = "http://127.0.0.1:%d" % other.server_address[1]
-        self.write(named_base=self.api + "/ex/jira/site-0001", deployment="cloud")
-        for bad in (elsewhere, elsewhere + "/ex/jira/site-0001", self.api + "/ex/jira/site-0002",
-                    "https://jira.example.com/ex"):
+        self.write(named_base=self.api + "/ex/jira/" + SITE + "", deployment="cloud")
+        for bad in (elsewhere, elsewhere + "/ex/jira/" + SITE + "", self.api + "/ex/jira/" + OTHER_SITE + "",
+                    "https://jira.example.com/ex", "ftp://example.com/x", self.api + "/x?y=1"):
             with self.subTest(bad=bad):
                 self.assertIn(": base: ", self.run_reader("--api", bad, KEY, rc=3)[1])
         self.assertEqual((self.srv.sent, other.sent), ([], []))
         self.run_reader("--api", self.api + "/", KEY)  # jira.api itself needs no naming
+
+    def test_the_gateway_must_be_the_configured_sites_before_the_token_is_resolved(self):
+        base = self.api + "/ex/jira/" + SITE
+        self.auth = dict(self.auth, token="cmd:/bin/false")  # resolving it would say no-token
+        for site, code in ((OTHER_SITE, "wrong-site"), ("not-an-id", "site-unread"), (None, "site-unread")):
+            with self.subTest(site=site):
+                self.write(named_base=base, deployment="cloud")
+                self.srv.site = site
+                self.assertIn(": %s: " % code, self.run_reader("--api", base, KEY, rc=3)[1])
+        self.write(named_base=self.api + "/proxy", deployment="cloud")
+        self.assertIn(": no-gateway: ", self.run_reader("--api", self.api + "/proxy", KEY, rc=3)[1])
+        self.assertEqual({line.split()[1] for line, _ in self.srv.sent}, {"/_edge/tenant_info"})
+        self.assertNotIn("Authorization", [h for _, headers in self.srv.sent for h, _ in headers])
+
+    def test_only_the_atlassian_gateway_is_a_gateway(self):
+        good = "https://api.atlassian.com/ex/jira/" + SITE
+        for value in (good, good + "/", "https://API.ATLASSIAN.COM/ex/jira/" + SITE.upper()):
+            self.assertEqual(jira.gateway_of(value)[0], "https://api.atlassian.com", value)
+            self.assertEqual(jira.gateway_of(value)[2], SITE, value)
+        for bad in (None, "", good.replace("https", "http"), good + "/x", good + "?a=1", good + "#a",
+                    good.replace(".com", ".com:443"), good.replace("//", "//u@"), good.replace(".com", ".com.example.com"),
+                    "https://jira.example.com/ex/jira/" + SITE, "https://api.atlassian.com/ex/jira/..",
+                    "https://api.atlassian.com/ex/jira/site-0001", "https://[::1/ex/jira/" + SITE):
+            self.assertIsNone(jira.gateway_of(bad), bad)
 
     def test_the_token_is_in_the_authorization_header_and_nowhere_else(self):
         self.comment(41, 10)
@@ -273,7 +300,8 @@ class Reader(unittest.TestCase):
             self.comment(3000 + n, 100 + 10 * (70 - n))
         t = jira_time(time.time())
         self.srv.arriving = {"id": "3999", "author": OTHER, "created": t, "updated": t, "body": "late"}
-        got, _ = self.run_reader(KEY)
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))  # so it reads the second page
+        got, _ = self.run_reader(KEY, since)
         ids = [m["id"] for m in got["messages"]]
         self.assertEqual(len(ids), len(set(ids)))
         self.assertEqual(len(ids), 70)
