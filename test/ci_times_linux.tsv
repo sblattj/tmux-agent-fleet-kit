@@ -394,6 +394,7 @@ test_relay_rename.py	2.2
 test_relay_rename_agents.py	54.9
 test_relay_rename_server.py	2.3
 test_relay_stale_agent.py	90.9
+test_relay_start_running.py	12.0
 test_relay_tick_restart.py	32.1
 test_relay_trust_ca.py	5.8
 test_release_gate.py	9.0

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet relay start` succeeds when the relay agent is already running and healthy (fixes #1030), for example because the schedule's `tick-hooks` job started it first. It prints `OK the relay agent is already running (...)` and exits 0, so a setup script no longer reads that as a failure. It still exits 1, with the reason, when the agent there is dead, was started with other self or relay settings than relay.json has now, has a failing status such as `stalled`, or is held down by `fleet relay stop`.
+
 ## v1.0.43 (2026-12-20)
 
 ### Added
