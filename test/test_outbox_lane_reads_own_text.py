@@ -226,6 +226,7 @@ class EveryVerb(World):
             "delivery-answer": [("delivery-answer", "d1", "landed")], "check-delivery": [("check-delivery", "d1")],
             "jira-body": [("jira-body", "d1", "--attempt", "a1")],
             "jira-posted": [("jira-posted", "d1", "--attempt", "a1", "--comment", "c1")],
+            "jira-check": [("jira-check", "d1"), ("jira-check", "d1", "--json"), ("jira-check", "d1", "--probe")],
             "read-check": [("read-check", "--thread", "thread-d1")], "tell": [("tell", "d1")], "copy": [("copy", "d1")],
             "recheck": [("recheck", "d1")], "repair-approvals": [("repair-approvals",)],
             "sync": [("sync",), ("sync", "--json")], "tick": [("tick",)], "refresh-dispatch": [("refresh-dispatch",)],

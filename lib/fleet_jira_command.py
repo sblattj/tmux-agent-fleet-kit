@@ -88,7 +88,7 @@ def main(argv):
         block = jira.read_block()
         why = jira.settings_error(block)
         if why or jira.sender_of(block) != "command":
-            raise jira.NotSent("no-host" if why == jira.REASONS["no-host"] else "no-auth" if why else "sender-changed")
+            raise jira.NotSent(jira.settings_code(why) if why else "sender-changed")
         if jira.target(block["api"], key) != chat:
             raise jira.NotSent("host-changed")
         code = jira.mentions_refusal(block, mentions) or jira.mention_problem(text, mentions)

@@ -213,6 +213,7 @@ test_items.py	0.5
 test_jira_mcp_send.py	50.0
 test_jira_send.py	61.1
 test_jira_replies.py	9.7
+test_jira_send_gateway.py	9.0
 test_jira_tickets.py	1.0
 test_jsonl_read_lock.py	3.0
 test_kiro_compact.sh	14.0

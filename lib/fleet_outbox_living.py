@@ -696,8 +696,11 @@ def bound_chat(cfg, app, m):
         return {"chatId": outlook.chat_id(cfg["outlook"], m.get("threadId")),
                 "tab": m.get("stagedTab") if m.get("stagedSurface") == "tab" else None}
     if app == "jira":  # the issue on the configured host: another host needs a new card (issue #709)
-        return {"chatId": jira.target((cfg["jira"] or {}).get("api") if isinstance(cfg["jira"], dict) else None,
-                                      thread_of(m))}
+        out = {"chatId": jira.target((cfg["jira"] or {}).get("api") if isinstance(cfg["jira"], dict) else None,
+                                     thread_of(m))}
+        if jira.via(cfg["jira"]):  # requests through jira.gateway: another gateway needs a new card too
+            out["via"] = jira.via(cfg["jira"])
+        return out
     if sys.platform != "darwin":
         return {}
     return {"chatId": messages.chat_of(m.get("threadId"))}
@@ -885,6 +888,8 @@ def way(cfg, app, m=None):
         why = jira.refusal(cfg["jira"], m)
         if why:
             return "copy", "%s (jira in %s)" % (why, path) if m is None or why == jira.settings_error(cfg["jira"]) else why
+        if cfg.get("jiraGateway"):  # what checked_gateway found
+            return "copy", jira.REASONS[cfg["jiraGateway"]]
         by = {"rest": "the kit posts it", "mcp": "OUTBOX posts it through the Atlassian MCP, add only, and reads it back,",
               "command": "the jira.sender command posts it, and the kit reads it back,"}[jira.sender_of(cfg["jira"])]
         return "send", "the switch is on and %s as one Jira comment%s" % (
@@ -914,6 +919,19 @@ def way(cfg, app, m=None):
         # #619: whosaid closed it when it was recorded sent, and nothing reopens it there, so whosaid can't send it.
         return "copy", "whosaid closed this draft when it was recorded sent, and nothing reopens it there"
     return "send", "the switch is on and the adapter is set"
+
+
+def checked_gateway(cfg, *ids):
+    """cfg, with what is wrong with jira.gateway for way() to say, when one of these drafts would go out through it
+    (#1046). It asks the site for its cloud id, so call it outside the ledger lock. The sender checks again itself."""
+    if "jira" not in cfg["sendBuiltin"] or jira.sender_of(cfg["jira"]) != "rest":
+        return cfg
+    with ob.Locked():
+        d = ob.load_ledger()
+    if not any(mid in d and app_of(d[mid]) == "jira" and way(cfg, "jira", d[mid])[0] == "send" for mid in ids):
+        return cfg
+    code = jira.site_problem(cfg["jira"], jira.own_gateway(cfg["jira"]))
+    return {**cfg, "jiraGateway": code} if code else cfg
 
 
 def cmd_switches(a):
@@ -2243,8 +2261,97 @@ def add_parsers(sp):
     x.add_argument("--comment-id")
     x.add_argument("--readback-file")
     x.add_argument("--no-comment", action="store_true")
+    x = sp.add_parser("jira-check", help="the Jira sender's dry run for one draft: what it would post, posting nothing")
+    x.add_argument("id")
+    x.add_argument("--probe", action="store_true", help="also one read-only GET of /rest/api/2/myself with the token")
+    x.add_argument("--json", action="store_true")
     return {"merge": cmd_merge, "recheck": cmd_recheck, "copy": cmd_copy, "answer": cmd_answer,
-            "switches": cmd_switches, "tick": cmd_tick, "jira-body": cmd_jira_body, "jira-posted": cmd_jira_posted}
+            "switches": cmd_switches, "tick": cmd_tick, "jira-body": cmd_jira_body, "jira-posted": cmd_jira_posted,
+            "jira-check": cmd_jira_check}
+
+
+def cmd_jira_check(a):
+    """The dry run of the kit's Jira REST sender for one draft: the same settings, refusal and mention checks the send
+    runs, the endpoint and the mention nodes of the body it would post. It posts nothing and prints no draft text; the
+    token is resolved only with --probe, for one GET of /rest/api/2/myself, and is never shown. Exit 0 would post, 3
+    would refuse (or the probe failed). A lane checks its own draft only, and only OUTBOX probes."""
+    if a.probe:
+        ob.require_sender("jira-check")
+    with ob.Locked():
+        m = ob.get(ob.load_ledger(), a.id)
+    ob.own_text_only("jira-check", a.id, m.get("from"))
+    cfg = ob.load_config()
+    block = cfg.get("jira")
+    if m.get("app") != "jira":
+        raise ob.Fail("jira-check: %s is not a Jira draft" % a.id)
+    try:
+        with open(ob.body_path(a.id), encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeError):
+        raise ob.Fail("jira-check: cannot read the draft body of %s" % a.id)
+    out = {"id": a.id, "state": m.get("state"), "sender": jira.sender_of(block), "way": way(cfg, "jira", m)[0]}
+    why = jira.refusal(block, m)
+    if not why and jira.sender_of(block) != "rest":
+        why = "jira.sender is %s, not rest: the kit's REST sender would not run" % jira.sender_of(block)
+    mentions = m.get("mentions") or []
+    if not why:
+        code = jira.mention_problem(text, mentions)
+        why = jira.REASONS[code] if code else None
+    if not why:
+        key = jira.issue_of(m)
+        base = jira.via(block) or jira.api_of(block["api"])
+        version = 3 if jira.cloud(block) else 2
+        out.update(issue=key, card=jira.target(block["api"], key), via=jira.via(block),
+                   endpoint="%s/rest/api/%d/issue/%s/comment" % (base, version, key))
+        if version == 3:
+            body = jira.to_adf(text, jira.jira_mentions(mentions))
+            out["mentionNodes"] = [n.get("attrs") for n in walk_nodes(body) if n.get("type") == "mention"]
+            size = len(text)
+        else:
+            size = len(jira.to_jira(text))
+        out["chars"] = size
+        if size > jira.MAX_BODY:
+            why = jira.REASONS["too-long"]
+    if not why:
+        code = jira.site_problem(block, jira.own_gateway(block))
+        if code:
+            why = jira.REASONS[code]
+            out["way"] = way({**cfg, "jiraGateway": code}, "jira", m)[0]
+    out["verdict"] = "would-refuse" if why else "would-post"
+    if why:
+        out["reason"] = why
+    if a.probe:
+        out["probe"] = probe_myself(block)
+    if a.json:
+        print(json.dumps(out, indent=1))
+    else:
+        for k, v in out.items():
+            print("%-12s %s" % (k, json.dumps(v) if isinstance(v, (list, dict)) else v))
+        print("nothing was posted")
+    return 3 if why or (a.probe and out["probe"] != "ok") else 0
+
+
+def walk_nodes(doc):
+    if isinstance(doc, dict):
+        yield doc
+        for v in doc.values():
+            yield from walk_nodes(v)
+    elif isinstance(doc, list):
+        for v in doc:
+            yield from walk_nodes(v)
+
+
+def probe_myself(block):
+    """ok, or the sender's reason code, for one read-only GET of /rest/api/2/myself through the sender's base."""
+    why = jira.settings_error(block)
+    if why or not jira.auth_ok(block.get("auth")):
+        return jira.settings_code(why)
+    try:
+        api, prefix, authorization = jira.authorize(block, jira.own_gateway(block))
+        jira.whoami(api, authorization, prefix=prefix)
+    except jira.NotSent as e:
+        return e.args[0]
+    return "ok"
 
 
 # ---- Jira through the Atlassian MCP, and a Jira command of the box's own (issue #724) -------------------------------
