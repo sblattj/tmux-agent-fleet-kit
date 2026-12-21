@@ -2068,11 +2068,16 @@ def _moved_to_1_0():
     return mesh._stale().parse_iso(saved.get("savedAt")) if isinstance(saved, dict) else None
 
 
+def _same_words(a, b):
+    """Equal once spaces and line breaks are evened out."""
+    return str(a or "").split() == str(b or "").split()
+
+
 def _old_pane_choice(row, line):
     """Issue #1044: how an answer given before this box moved to 1.0 reads: the option picked, or "own" / "refuse"
     for free words. None when it is not such an answer. The old desks logged no sender; a named sender, a relayed
     line, a log line that says something else or no recorded move is not one, and neither is a later answer."""
-    if not line or line.get("by") or line.get("deliveryId") or line.get("verbatim") != row.get("answer"):
+    if not line or line.get("by") or line.get("deliveryId") or not _same_words(line.get("verbatim"), row.get("answer")):
         return None
     at = mesh._stale().parse_iso(row.get("answeredAt"))
     moved = _moved_to_1_0()
@@ -2087,9 +2092,10 @@ def _old_answer_entry(cid, row, choice):
     day = row["answeredAt"][:10]
     if choice in ("own", "refuse"):  # what it meant is not guessed
         how = "old-desk-own-words-not-acted"
+        read = "python3 %s decision get %s" % (shlex.quote(os.path.abspath(mesh.__file__)), shlex.quote(cid))
         note = ("%s was answered on %s, in free words rather than a pick, in the old desk pane or page: marked "
-                "settled, nothing was sent or started. To read the answer: fleet decisions recent --json --limit "
-                "100000. If that work is still wanted, open a new call." % (cid, day))
+                "settled, nothing was sent or started. If that work is still wanted, open a new call. To read the "
+                "question and answer, run: %s" % (cid, day, read))
     else:
         how = "old-desk-pane"
         note = ('%s was answered "%s" on %s in the old desk pane or page: marked settled, nothing was sent or '
@@ -2141,10 +2147,13 @@ def forward_answered():
                 if choice:  # not _settle_task: nothing is sent, probed or noted for an answer this old
                     out.append(_old_answer_entry(cid, d, choice))
                     continue
+                line = logs.get(cid)
+                why = (" It keeps showing because the answers log has different words than the call."
+                       if line and not by and not _same_words(line.get("verbatim"), d.get("answer")) else "")
                 out.append({"id": cid, "forwarded": False, "result": None, "unverified": True,
                             "notes": ["%s has an answer%s that isn't recorded as the desk's: nothing was sent or "
-                                      "started. Read it, and tell ROUTE if it needs doing."
-                                      % (cid, " from %s" % by if by else "")]})
+                                      "started. Read it, and tell ROUTE if it needs doing.%s"
+                                      % (cid, " from %s" % by if by else "", why)]})
                 continue
             kind = d.get("answerKind") or "desk"
             res, notes = _settle_task(cid, m, d.get("answer"), kind, build_options(d.get("options") or []))

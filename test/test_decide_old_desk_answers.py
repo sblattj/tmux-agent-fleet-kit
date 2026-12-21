@@ -142,10 +142,14 @@ class OldDeskAnswers(DeskBase):
         self.assertEqual(self.run_intake(), {}, "the second run says nothing")
         self.assertEqual(self.outside(), before)
         self.assertEqual(self.task_msgs(), [])
-        read = self.fleet("recent", "--json", "--limit", "100000")  # the command the note names
+        line = " ".join(first[calls[0]]["notes"]).split("run: ", 1)[1]  # the printed line, run as is
+        read = self.sh(["/bin/sh", "-c", line])
         self.assertEqual(read.returncode, 0, read.stderr)
-        answers = {r["id"]: r["answer"] for r in json.loads(read.stdout)}
-        self.assertEqual(answers[calls[0]], long)
+        shown = json.loads(read.stdout)  # one row, not a list
+        self.assertEqual((shown["id"], shown["answer"]), (calls[0], long))
+        self.assertIn("add widget number 1", shown["question"])
+        for other in ("add widget number 2", "add widget number 3"):
+            self.assertNotIn(other, read.stdout)
 
     def test_a_note_that_never_got_printed_is_shown_again(self):
         clear, free = self.open_call(1), self.open_call(2)
@@ -187,6 +191,16 @@ class OldDeskAnswers(DeskBase):
                     self.assertFalse(shown[cid]["forwarded"])
                     self.assertNotIn("settledAt", self.meta()[cid])
         self.assertEqual(self.task_msgs(), [])
+
+    def test_only_spaces_and_line_breaks_may_differ_from_the_log(self):
+        spaced, other = self.open_call(1), self.open_call(2)
+        self.answer(spaced, "maybe,  after the\nrelease", logged="maybe, after the release ")
+        self.answer(other, "maybe, after the release", logged="maybe, before the release")
+        first = self.run_intake()
+        self.assertEqual(self.meta()[spaced]["choice"], "own")
+        self.assertIn("different words", " ".join(first[other]["notes"]))
+        self.assertEqual(set(self.run_intake()), {other})
+        self.assertNotIn("settledAt", self.meta()[other])
 
     def test_new_or_named_free_words_keep_showing(self):
         cases = [dict(verbatim="maybe later", at=SINCE), dict(verbatim="maybe later", by="other-lane")]
