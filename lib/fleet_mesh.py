@@ -119,12 +119,14 @@ def acting_name():
     return PLAIN_SHELL if who == desk else who
 
 
-def refuse_desk_claim(by, verb):
-    """Issue #1033: only the desk itself acts under the desk's name."""
-    if by == desk_name():
+def refuse_name_claim(by, verb):
+    """Issue #1033: only the desk itself acts under the desk's name, and only a shell that is no lane (or the desk, for
+    the human) under PLAIN_SHELL."""
+    if by in (desk_name(), PLAIN_SHELL):
         who = acting_name()
-        if who != by:
-            raise PermissionError("%s can't %s as %s: only %s itself uses that name" % (who, verb, by, by))
+        if who not in (by, desk_name()):
+            raise PermissionError("%s can't %s as %s: only %s itself uses that name" % (
+                who, verb, by, by if by != PLAIN_SHELL else "a shell that is no lane"))
 
 
 # Desk names from before the four-desk rename. A lane launched before it still has FLEET_DECIDE=DECISIONS and
@@ -7295,10 +7297,10 @@ def t_decision_refresh(args):
     if row is None:
         raise ValueError("no such decision: %s" % did)
     askers = current_askers(row)
+    refuse_name_claim(by, "refresh a call")
     human = by == PLAIN_SHELL and not _MCP_CALL[0] and human_caller()  # issue #1033: the human's own shell, by its name
     if by not in askers and by != desk_name() and not human:
         raise ValueError("%s is %s's call: only its asker or the desk refreshes it" % (row.get("id"), ", ".join(askers)))
-    refuse_desk_claim(by, "refresh a call")
     if row.get("status") != "open":
         raise closed_error(row)
     st = _stale()
@@ -8698,7 +8700,7 @@ def t_decision_revise(args):
     askers = current_askers(row) if row is not None else []
     if row is not None and by not in askers and by != desk_name():
         raise revise_refusal(row, askers)
-    refuse_desk_claim(by, "revise a call")
+    refuse_name_claim(by, "revise a call")
     outbox_numbers(by, str(args.get("question") or ""), why,
                    json.dumps([args.get("options"), args.get("claims")], ensure_ascii=False),
                    str(args.get("summary") or ""))

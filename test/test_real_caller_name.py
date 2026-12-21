@@ -41,9 +41,10 @@ class RealCaller(base.Base):
         self.assertEqual(self.signed("[overtaken"), ["DECIDE"])
 
     def test_a_lane_that_closes_a_call_is_named(self):
-        self.as_("lane:worker:W1", CLI + ["overtaken", "Q1", "--reason", "it landed"])
-        self.assertIn(self.call().get("overtakenBy"), (None, "W1"))
-        self.assertNotIn("DECIDE", self.signed("[overtaken"))
+        """The close itself is let through on the settings alone, as INTERFACES.md says; the record names the lane."""
+        self.ok("lane:worker:W1", "overtaken", "Q1", "--reason", "it landed")
+        self.assertEqual(self.call()["overtakenBy"], "W1")
+        self.assertEqual(self.signed("[overtaken"), ["W1"])
 
     def test_revising_from_a_shell_stores_the_shell_and_tells_decide(self):
         self.ok("human", "revise", "Q1", "--question", "Which colour now?", "--why", "clearer")
@@ -73,6 +74,28 @@ class RealCaller(base.Base):
                     self.assertIn("as DECIDE", out)
         self.assertNotIn("refreshedBy", self.call())
         self.assertFalse(self.call().get("revisions"))
+
+    def test_a_lane_is_not_taken_for_the_humans_shell(self):
+        for verb, more in (("refresh-call", []), ("revise", ["--question", "Which colour now?", "--why", "clearer"])):
+            for env in ({}, {"FLEET_NAME": "W1", "FLEET_ROLE": "worker"}):
+                with self.subTest(verb=verb, env=env):
+                    rc, out = self.as_("lane:worker:W1", CLI + [verb, "Q1", "--by", SHELL] + more, **env)
+                    self.assertNotEqual(rc, 0, out)
+                    self.assertIn("W1 can't", out)
+        self.assertNotIn("refreshedBy", self.call())
+        self.assertFalse(self.call().get("revisions"))
+        self.ok("human", "refresh-call", "Q1", "--by", SHELL)
+        self.assertEqual(self.call()["refreshedBy"], SHELL)
+
+    def test_a_refresh_asked_from_a_shell_counts_as_asked(self):
+        ask = [sys.executable, "-c", "import sys; sys.path.insert(0, %r); import fleet_mesh as m, fleet_stale as s; "
+               "m.ask_refresh(m.get_decision('Q1'), 'it moved'); "
+               "print('ASKED', sorted(s.asks_in_inbox(m._inbox_path('asker'), m.desk_name())))" % base.LIB]
+        self.assertIn("ASKED ['Q1']", self.as_("human", ask)[1])
+
+    def test_a_decide_session_the_roster_cant_vouch_for_keeps_its_name(self):
+        self.ok("human", "refresh-call", "Q1", **DECIDE)
+        self.assertEqual(self.call()["refreshedBy"], "DECIDE")
 
     def test_refreshing_a_call_in_decide_and_from_a_shell(self):
         self.ok("lane:decide:DECIDE", "refresh-call", "Q1", "--by", "DECIDE", **DECIDE)

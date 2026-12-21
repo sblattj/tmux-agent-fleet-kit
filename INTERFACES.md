@@ -1036,7 +1036,7 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
   sender of `[overtaken Qn]`, `[revised Qn]`, `[refresh Qn]`, the join note and the note that a call was answered elsewhere,
   are whoever ran the command: `$FLEET_NAME`, `$FLEET_DECIDE` only when the processes above are really the desk, else the
   lane found above, else `plain-shell`. `refresh-call --by`, `revise --by` and `from` refuse the desk's name from anyone
-  else. The human in their own shell may refresh or revise any call, stored as `plain-shell`; the desk is told of a
+  else, and `plain-shell` from a lane. The human in their own shell may refresh or revise any call, stored as `plain-shell`; the desk is told of a
   revision it didn't make. A relayed answer and its log row's `by` keep the desk's name, which `pr_grant`, the TASK
   forward and `watch_repos` match on; `caller` on the log row says who gave it. Rows written before this keep their names.
 - `decision_refresh {id, note?, ttl?, recheckAfter?, subject?}`: the asker (or the desk) says the open call still holds.

@@ -3389,10 +3389,11 @@ def main(argv):
                 kw[k] = json.loads(v) if k in ("options", "claims") else v
                 i += 2
             me = mesh.acting_name()
-            if kw.get("by", me) != me and not mesh.human_caller(allow_decide=True):
+            if kw.get("by", me) != me and not (me in (mesh.desk_name(), mesh.PLAIN_SHELL)
+                                               and mesh.human_caller(allow_decide=True)):
                 raise PermissionError("%s can't revise as %s: only %s or the human passes --by for someone else"
                                       % (me, kw["by"], mesh.desk_name()))
-            mesh.refuse_desk_claim(kw.get("by"), "revise a call")
+            mesh.refuse_name_claim(kw.get("by"), "revise a call")
             _print(revise(cid, **kw))
             return 0
         if cmd == "join":  # issue #925; desk.sh join calls this
