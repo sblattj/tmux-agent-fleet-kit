@@ -222,7 +222,8 @@ can't be approved; show a new one. It never writes; an error exits 3 with a fixe
 401 names `fleet auth ask`). A scoped Cloud API token answers only on the Atlassian API gateway,
 `https://api.atlassian.com/ex/jira/<cloud id>`, an address with a path that `jira.api` (an origin) can't hold: put
 `"--api", "<that address>"` in front of `"{thread}"`. The reader uses it for its reads only; `jira.api` stays the site the
-card names and the sender posts to. `fleet outbox read-check --app jira --thread KEY` tries it.
+card names and the sender posts to. The token goes to that address, so the reader takes only `jira.api` or the `--api`
+written in `replies.jira.command`. `fleet outbox read-check --app jira --thread KEY` tries it.
 
 `fleet outbox read-check --app teams --thread ID` proves one chat can be read: it sends, stages and records nothing and
 prints counts and times only.

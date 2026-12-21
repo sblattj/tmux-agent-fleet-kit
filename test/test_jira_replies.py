@@ -56,12 +56,22 @@ class Pages(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlsplit(self.path)
         srv.paths.append(u.path)
         srv.auths.add(self.headers.get("Authorization"))
+        srv.sent.append((self.requestline, list(self.headers.items())))
+        if srv.redirect and srv.redirect[1] in u.path:  # (status, part of the path, where to)
+            self.send_response(srv.redirect[0])
+            self.send_header("Location", srv.redirect[2] + self.path)
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
+        if srv.status == 401:  # a server that says the header back
+            return self.answer(401, {"errorMessages": [self.headers.get("Authorization")]})
         if u.path.endswith("/myself"):
             return self.answer(srv.status, srv.me)
         q = dict(urllib.parse.parse_qsl(u.query))
         rows = sorted(srv.rows, key=lambda x: x["created"], reverse=True) if srv.ordered else list(srv.rows)
         start, most = int(q.get("startAt", 0)), int(q.get("maxResults", 50))
         srv.pages += 1
+        if srv.arriving and srv.pages == 2:  # a comment posted between two pages pushes every row down by one
+            rows = [srv.arriving] + rows
         self.answer(srv.status, {"total": len(rows), "startAt": start, "comments": rows[start:start + most]})
 
     def do_POST(self):  # a reader never writes
@@ -73,13 +83,7 @@ class Reader(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="jira-replies-"))
         self.addCleanup(shutil.rmtree, str(self.root), True)
-        self.srv = ThreadingServer(("127.0.0.1", 0), Pages)
-        self.srv.daemon_threads = True
-        self.srv.rows, self.srv.me, self.srv.status, self.srv.ordered = [], ME, 200, True
-        self.srv.paths, self.srv.auths, self.srv.pages, self.srv.posts = [], set(), 0, 0
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
-        self.addCleanup(self.srv.server_close)
-        self.addCleanup(self.srv.shutdown)
+        self.srv = self.serve()
         self.api = "http://127.0.0.1:%d" % self.srv.server_address[1]
         (self.root / "secret").write_text(rest.TOKEN + "\n")
         printer = self.root / "token-printer"
@@ -89,8 +93,23 @@ class Reader(unittest.TestCase):
         self.config = self.root / "outbox.json"
         self.write(deployment="cloud")
 
-    def write(self, **block):
-        self.config.write_text(json.dumps({"jira": {"api": self.api, "sender": "mcp", "auth": self.auth, **block}}))
+    def serve(self):
+        srv = ThreadingServer(("127.0.0.1", 0), Pages)
+        srv.daemon_threads = True
+        srv.rows, srv.me, srv.status, srv.ordered = [], ME, 200, True
+        srv.paths, srv.auths, srv.pages, srv.posts = [], set(), 0, 0
+        srv.sent, srv.redirect, srv.arriving = [], None, None
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv
+
+    def write(self, named_base=None, **block):
+        cfg = {"jira": {"api": self.api, "sender": "mcp", "auth": self.auth, **block}}
+        if named_base:
+            cfg["replies"] = {"jira": {"command": ["fleet", "outbox", "jira-replies", "--api", named_base, "{thread}",
+                                                   "{since}"]}}
+        self.config.write_text(json.dumps(cfg))
 
     def comment(self, cid, ago, author=ME, body="words"):
         t = time.time() - ago
@@ -191,6 +210,7 @@ class Reader(unittest.TestCase):
     def test_a_gateway_base_with_a_path_is_used_for_every_read(self):
         """A scoped Cloud token answers only on the API gateway, whose base carries a path; jira.api stays the site."""
         self.comment(31, 10)
+        self.write(named_base=self.api + "/ex/jira/site-0001", deployment="cloud")
         got, _ = self.run_reader("--api", self.api + "/ex/jira/site-0001/", KEY)
         self.assertEqual([m["id"] for m in got["messages"]], ["31"])
         self.assertEqual(sorted(set(self.srv.paths)), ["/ex/jira/site-0001/rest/api/2/myself",
@@ -199,6 +219,72 @@ class Reader(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.run_reader("--api", bad, KEY, rc=2)
         self.run_reader("--api", rc=2)
+
+    def test_a_base_outbox_json_does_not_name_gets_no_request(self):
+        """Only jira.api, or the --api of replies.jira.command, is ever sent the token."""
+        other = self.serve()
+        elsewhere = "http://127.0.0.1:%d" % other.server_address[1]
+        self.write(named_base=self.api + "/ex/jira/site-0001", deployment="cloud")
+        for bad in (elsewhere, elsewhere + "/ex/jira/site-0001", self.api + "/ex/jira/site-0002",
+                    "https://jira.example.com/ex"):
+            with self.subTest(bad=bad):
+                self.assertIn(": base: ", self.run_reader("--api", bad, KEY, rc=3)[1])
+        self.assertEqual((self.srv.sent, other.sent), ([], []))
+        self.run_reader("--api", self.api + "/", KEY)  # jira.api itself needs no naming
+
+    def test_the_token_is_in_the_authorization_header_and_nowhere_else(self):
+        self.comment(41, 10)
+        self.run_reader(KEY)
+        self.assertEqual(len(self.srv.sent), 2)
+        for line, headers in self.srv.sent:
+            self.assertTrue(line.startswith("GET "), line)
+            self.assertEqual(dict(headers)["Authorization"], "Basic " + rest.BASIC)
+            rest_of_it = line + repr([h for h in headers if h[0] != "Authorization"])
+            for secret in (rest.TOKEN, rest.BASIC):
+                self.assertNotIn(secret, rest_of_it)
+        self.srv.status = 401  # the answer says the header back; run_reader checks that neither stream does
+        self.assertIn("http-401", self.run_reader(KEY, rc=3)[1])
+
+    def test_a_redirect_is_not_followed(self):
+        other = self.serve()
+        where = "http://127.0.0.1:%d" % other.server_address[1]
+        self.comment(51, 10)
+        for status in (301, 302, 303, 307, 308):
+            for part in ("/myself", "/comment"):
+                with self.subTest(status=status, part=part):
+                    self.srv.redirect = (status, part, where)
+                    self.assertIn(": read-failed: ", self.run_reader(KEY, rc=3)[1])
+        self.assertEqual(other.sent, [])
+
+    def test_a_date_that_does_not_exist_is_usage(self):
+        _, err = self.run_reader(KEY, "2026-13-01T00:00:00Z", rc=2)
+        self.assertNotIn("Traceback", err)
+        self.comment(61, 10)
+        self.srv.rows[0]["created"] = "2026-02-30T00:00:00.000-0600"
+        self.assertIn(": malformed: ", self.run_reader(KEY, rc=3)[1])
+
+    def test_a_lone_surrogate_in_a_comment_still_prints(self):
+        self.comment(71, 10, body="half \ud800 pair")
+        got, _ = self.run_reader(KEY)
+        self.assertEqual(got["messages"][0]["text"], "half \ud800 pair")
+
+    def test_a_comment_posted_between_two_pages_is_not_named_twice(self):
+        for n in range(70):
+            self.comment(3000 + n, 100 + 10 * (70 - n))
+        t = jira_time(time.time())
+        self.srv.arriving = {"id": "3999", "author": OTHER, "created": t, "updated": t, "body": "late"}
+        got, _ = self.run_reader(KEY)
+        ids = [m["id"] for m in got["messages"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(len(ids), 70)
+
+    def test_reasons_speak_of_a_read(self):
+        for status in (400, 401, 403, 404, 413, 418, 429, 500):
+            with self.subTest(status=status):
+                self.srv.status = status
+                err = self.run_reader(KEY, rc=3)[1]
+                for word in ("may not comment", "refused the comment", "posted", "sent", "jira jira-replies"):
+                    self.assertNotIn(word, err)
 
     def test_the_doctor_line_for_jira_names_the_reader(self):
         line = replies.fix({"path": "outbox.json"}, "jira")

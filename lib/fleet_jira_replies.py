@@ -26,7 +26,8 @@ Nothing Jira answers on an error is printed; only a fixed reason.
 
 --api BASE reads through another base than jira.api, for its reads only: an https address that may carry a path, such
 as the Atlassian API gateway's https://api.atlassian.com/ex/jira/<cloud id>, which is the only address a scoped Cloud API
-token answers on. jira.api stays the site the card names; the sender never uses BASE.
+token answers on. jira.api stays the site the card names; the sender never uses BASE. BASE gets the token, so it is
+taken only when outbox.json itself names it: jira.api, or the --api of replies.jira.command.
 
 usage: fleet outbox jira-replies [--api BASE] ISSUE [SINCE]
 """
@@ -59,7 +60,17 @@ class Unread(Exception):
 READ = {"settings": "the jira block of outbox.json can't be used for a read (api, and auth with type basic or bearer "
                     "and token keychain: or cmd:)",
         "partial": "Jira named only some of the issue's comments, so the newest can't be known",
-        "malformed": "Jira named a comment without an id or a time with its zone"}
+        "malformed": "Jira named a comment without an id or a time with its zone",
+        "base": "--api is neither jira.api nor the --api of replies.jira.command in outbox.json, so no token was sent there",
+        # a read's own words for what jira.REASONS says about posting a comment
+        "http-400": "Jira refused the read as malformed (400)",
+        "http-403": "Jira says this account may not read that issue (403)",
+        "http-413": "Jira refused the read as too large (413)",
+        "http-429": "Jira is rate limiting this account (429)",
+        "http-4xx": "Jira refused the read with a 4xx answer",
+        "read-failed": "the Jira server answered the read with an error",
+        "no-answer": "the Jira server couldn't be reached or didn't answer with comments",
+        "failed": "the read failed"}
 
 
 def epoch(at):
@@ -68,7 +79,11 @@ def epoch(at):
     if not got:
         return None
     off = (int(got[3]) * 60 + int(got[4])) * 60 if got[2] else 0
-    return calendar.timegm(time.strptime(got[1], "%Y-%m-%dT%H:%M:%S")) - (-off if got[2] == "-" else off)
+    try:
+        local = time.strptime(got[1], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:  # the shape of a time, but no such date
+        return None
+    return calendar.timegm(local) - (-off if got[2] == "-" else off)
 
 
 def iso(t):
@@ -89,12 +104,25 @@ def base_of(value):
     return (origin, prefix) if origin else None
 
 
+def named_base():
+    """The base_of the --api in outbox.json's replies.jira.command, else None."""
+    try:
+        with open(jira.config_path(), encoding="utf-8") as f:
+            command = json.load(f)["replies"]["jira"]["command"]
+        return base_of(command[command.index("--api") + 1])
+    except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+        return None
+
+
 def settings(block, base=None):
     """(api origin, path prefix, auth) for a read, or Unread. Unlike the sender, a read needs auth whatever jira.sender
     says."""
     if not isinstance(block, dict) or not jira.api_of(block.get("api")) or not jira.auth_ok(block.get("auth")):
         raise Unread("settings")
-    api, prefix = base or (jira.api_of(block["api"]), "")
+    own = (jira.api_of(block["api"]), "")
+    if base and base != own and base != named_base():
+        raise Unread("base")
+    api, prefix = base or own
     return api, prefix, block["auth"]
 
 
@@ -140,14 +168,15 @@ def read(block, key, since=None, base=None, now=time.time):
     as_of = int(now())
     version = 3 if jira.cloud(block) else 2
     field, me = whoami(api, prefix, authorization)
-    out = []
+    out, seen = [], set()
     for x in fetch(api, prefix, key, authorization, version, since):
         at = epoch(x.get("created"))
         cid = str(x.get("id")) if isinstance(x.get("id"), (str, int)) and not isinstance(x.get("id"), bool) else ""
         if not jira.COMMENT_ID.fullmatch(cid) or at is None:
             raise Unread("malformed")
-        if since is not None and at < since and len(out) >= KEEP:
+        if cid in seen or (since is not None and at < since and len(out) >= KEEP):
             continue
+        seen.add(cid)
         author = x.get("author") if isinstance(x.get("author"), dict) else {}
         out.append({"id": cid, "at": iso(at), "own": author.get(field) == me, "text": x.get("body"),
                     "author": author.get("displayName") if isinstance(author.get("displayName"), str) else None,
@@ -156,10 +185,10 @@ def read(block, key, since=None, base=None, now=time.time):
 
 
 def fail(code):
-    why = jira.REASONS.get(code) or READ.get(code) or "the read failed"
-    hint = "; ask AUTH: fleet auth ask --what \"%s\"" % jira.AUTH_ASK[code].replace("send", "jira-replies", 1) \
+    why = READ.get(code) or jira.REASONS.get(code) or "the read failed"
+    hint = "; ask AUTH: fleet auth ask --what \"%s\"" % jira.AUTH_ASK[code].replace("jira send", "jira-replies", 1) \
         if code in jira.AUTH_ASK else ""
-    print("%s: %s: %s%s" % (PROG, code, why.split(";")[0].replace(", so nothing was sent", ""), hint), file=sys.stderr)
+    print("%s: %s: %s%s" % (PROG, code, why.split(";")[0], hint), file=sys.stderr)
     return NOT_READ
 
 
@@ -177,11 +206,11 @@ def main(argv):
     try:
         block = jira.read_block()
         got = read(block, argv[0], epoch(argv[1]) if len(argv) == 2 else None, base)
+        print(json.dumps(got))
     except (Unread, jira.NotSent) as e:
         return fail(e.args[0])
     except Exception:  # never a traceback: it could carry a header or an answer
         return fail("failed")
-    print(json.dumps(got, ensure_ascii=False))
     return 0
 
 
