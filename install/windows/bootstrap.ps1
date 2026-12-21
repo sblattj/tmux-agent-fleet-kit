@@ -27,7 +27,10 @@ Steps:
   6. cdp env   CDP_PORT and CDP_BROWSER_APP in Linux (~/.bashrc, and ~/.zshenv when the login shell is zsh):
                the port and the browser picked here. How Linux reaches the Windows browser is cdp-toolkit's job
   7. kit       as root in Linux: install/linux-root.sh (the apt packages); then as your Linux user: bootstrap.sh
-               (curl ... | bash -s -- --no-desks --yes <-BootstrapArgs>), both from the kit's newest release tag
+               (curl ... | bash -s -- --no-desks --yes <-BootstrapArgs>), both from the kit's newest release tag. Then
+               one scheduled task for your Windows user, FleetStartAtSignIn-<user>: at sign-in, without a window, it
+               runs `fleet start --at-sign-in` in Linux, so the desks and the relay come back after a restart. Remove
+               it with: schtasks /Delete /TN FleetStartAtSignIn-<user> /F   A later run leaves it removed
   8. claude    Claude Code for PowerShell (Anthropic's install.ps1), and Git for Windows (winget) when git is missing
   9. app       the Fleet UI app: the newest ui-v* GitHub release with a Windows installer, no sign-in, checked against
                the release's SHA256SUMS, installed quietly for this Windows user. None published: says so, carries on
@@ -51,6 +54,7 @@ Options:
   -NoClaude        skip step 8
   -NoKit           skip step 7 and the checks of the fleet
   -NoApp           skip step 9 and the checks of the app
+  -StartAtSignIn   put the start at sign-in back after you removed or disabled it
   -BootstrapArgs   arguments handed to bootstrap.sh, e.g. -BootstrapArgs '--human','Sam','--github-user','sam'
                    (a list: from cmd.exe use powershell -Command "& .\bootstrap.ps1 -BootstrapArgs '--human','Sam'";
                    powershell -File would hand the list over as one string)
@@ -70,6 +74,7 @@ param(
   [switch]$NoClaude,
   [switch]$NoKit,
   [switch]$NoApp,
+  [switch]$StartAtSignIn,
   [string[]]$BootstrapArgs = @()
 )
 
@@ -79,6 +84,7 @@ param(
 #   FLEET_WIN_ELEVATE       a command run as `<cmd> <exe> <args...>` instead of the Windows admin prompt
 #   FLEET_WIN_RUNONCE       a file the resume command is written to instead of HKCU RunOnce
 #   FLEET_WIN_RUNONCE_WAIT  seconds the resume command must stay registered before it counts (5)
+#   FLEET_WIN_SCHTASKS      instead of schtasks.exe; FLEET_WIN_SID the Windows user's id
 #   FLEET_WIN_USERPATH      a file holding the user's PATH instead of HKCU\Environment
 #   FLEET_WIN_RESTART_PENDING a file whose presence means "Windows has a restart pending" instead of the CBS key
 #   FLEET_WIN_HOME          instead of %USERPROFILE%; FLEET_WIN_LOCALAPPDATA instead of %LOCALAPPDATA%
@@ -280,6 +286,104 @@ function Invoke-WslBash {
   $a = Get-WslBashArgs -User $User -Script $Script -Login:$Login
   $c = Invoke-Console $script:Wsl $a
   return [int]$c
+}
+
+function Invoke-Schtasks([string[]]$TaskArgs) {
+  # @{ Code; Out }, like Invoke-Wsl. Only the exit code is read: the messages are in the PC's own language.
+  $out = ''
+  $code = 1
+  try {
+    $out = (& (Get-Seam 'FLEET_WIN_SCHTASKS' 'schtasks.exe') @TaskArgs 2>&1 | Out-String)
+    $code = $LASTEXITCODE
+  } catch { $out = $_.Exception.Message }
+  if ($null -eq $code) { $code = 1 }
+  return @{ Code = [int]$code; Out = $out.Trim() }
+}
+
+$script:SignInStart = $false
+function Register-SignInStart {
+  # Issue #1028: after a restart nothing in Linux runs until something in Windows starts it. One task for this user, at
+  # their own sign-in, as a normal user: Windows lets a person without admin rights register exactly that. A trigger
+  # that names nobody (schtasks /SC ONLOGON) needs admin, so the task is given as a file that names the user by id.
+  # The file is kept: it tells a PC that never had the task from one whose owner removed it.
+  $name = "FleetStartAtSignIn-$env:USERNAME"
+  $remove = "schtasks /Delete /TN $(ConvertTo-ArgLine @($name)) /F"
+  $v = Get-FwValues (Invoke-WslRead $script:User @'
+# fleet-probe sign-in
+f=$(command -v fleet)
+echo "FW fleet=$f"
+if "$f" start --help 2>/dev/null | grep -q -- --at-sign-in; then echo "FW atsignin=1"; fi
+'@).Out
+  if (-not $v.ContainsKey('atsignin') -or $v['atsignin'] -ne '1' -or -not $v['fleet']) {
+    Warn "the fleet in $Distro cannot start by itself at sign-in yet (no fleet command there, or its kit is older than this setup). Paste the same line again after a kit update"
+    return
+  }
+  $sid = Get-Seam 'FLEET_WIN_SID' ''
+  if (-not $sid) { $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+  $wslExe = $script:Wsl
+  if ($wslExe -eq 'wsl.exe') { $wslExe = Join-Path $env:SystemRoot 'System32\wsl.exe' }
+  # conhost --headless: a console program started by Task Scheduler would open a window otherwise
+  $line = '--headless ' + (ConvertTo-ArgLine @($wslExe, '-d', $Distro, '-u', $script:User, '-e', 'bash', '-l', $v['fleet'], 'start', '--at-sign-in'))
+  $xml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Starts the fleet's desks and relay in $([Security.SecurityElement]::Escape($Distro)) when you sign in. Made by the fleet's Windows setup.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <UserId>$sid</UserId>
+      <Delay>PT15S</Delay>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>$sid</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>%SystemRoot%\System32\conhost.exe</Command>
+      <Arguments>$([Security.SecurityElement]::Escape($line))</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"@
+  $xml = ($xml -replace "`r`n", "`n") -replace "`n", "`r`n"
+  $kept = Join-Path $script:StateDir 'start-at-sign-in.xml'
+  $had = Test-Path -LiteralPath $kept
+  $q = Invoke-Schtasks @('/Query', '/TN', $name, '/XML')
+  $there = $q.Code -eq 0
+  if (-not $StartAtSignIn) {
+    if ($there -and $q.Out -match '<Enabled>\s*false\s*</Enabled>') { Ok "the start at sign-in is disabled in Task Scheduler: left that way"; return }
+    if (-not $there -and $had) {
+      Ok "you removed the start at sign-in: left that way. To have it back, run this setup with -StartAtSignIn"
+      return
+    }
+    if ($there -and $had -and [IO.File]::ReadAllText($kept) -eq $xml) { $script:SignInStart = $true; Ok "the desks and the relay start by themselves when you sign in to Windows"; return }
+  }
+  New-Item -ItemType Directory -Force -Path $script:StateDir | Out-Null
+  $new = "$kept.new"
+  [IO.File]::WriteAllText($new, $xml, (New-Object Text.UnicodeEncoding($false, $true)))  # Task Scheduler wants UTF-16
+  $c = Invoke-Schtasks @('/Create', '/F', '/TN', $name, '/XML', $new)
+  if ($c.Code -ne 0) {
+    Remove-Item -Force -LiteralPath $new
+    Warn "Windows did not accept the start at sign-in, so after a restart type fleet start in $Distro yourself. It said: $($c.Out)"
+    return
+  }
+  Move-Item -Force -LiteralPath $new -Destination $kept
+  $script:SignInStart = $true
+  Ok "from now on the desks and the relay start by themselves when you sign in to Windows"
+  Say "    To turn that off: $remove"
 }
 
 function Get-WindowsBuild {
@@ -768,8 +872,9 @@ bash "`$f" $q; r=`$?; rm -f "`$f"; exit `$r
       $k = Invoke-WslBash -User $user -Script $kit -Login
       if ($k -ne 0) { Add-LinuxLog $user 'kit' }
       if ($k -eq 3) { Fail "bootstrap.sh in $Distro says Linux packages are missing (above); run this again (it runs install/linux-root.sh as root first)" }
-      elseif ($k -ne 0) { Fail "bootstrap.sh in $Distro exited $k (above)" } else { Ok "bootstrap.sh finished" }
+      elseif ($k -ne 0) { Fail "bootstrap.sh in $Distro exited $k (above)" } else { Ok "bootstrap.sh finished"; Register-SignInStart }
     }
+    if ($script:Dry) { Plan "register a start at sign-in for your Windows user (Task Scheduler, no window): fleet start --at-sign-in in $Distro" }
   }
 
   # ---- 8. Claude Code for PowerShell
@@ -1427,6 +1532,7 @@ function Invoke-Main([hashtable]$bound) {
     Say ""
     Say "    The first time, it opens Claude for you to sign in with your own account and to say yes to how the fleet"
     Say "    works. It tells you which keys to press. After that the fleet starts."
+    if ($script:SignInStart) { Say "    From then on it starts by itself when you sign in to Windows." }
   } else {
     Say "==> done with failures: the lines marked FAIL above say what did not work."
     Say "    Try once more: paste the same line again. What is already done is kept."

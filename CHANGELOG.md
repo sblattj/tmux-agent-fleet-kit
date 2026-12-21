@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- On Windows the desks and the relay start by themselves after a restart (fixes #1028). The setup registers one task for your Windows user that runs `fleet start --at-sign-in` in Ubuntu when you sign in, with no admin rights and no window. What you stopped or switched off stays that way, and a task you remove or disable stays off. A PC that is already set up gets it when you paste the setup line again. Not yet tried on a real PC; see docs/ui/windows.md.
+
 ## v1.0.43 (2026-12-20)
 
 ### Added

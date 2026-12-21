@@ -12,7 +12,8 @@
 #                                                       that picked --cli for the user passes --cli-source S [--cli-reason R]
 #   fleet start [--dir D]                               the first start, made for a person: opens Claude once for their sign-in
 #                                                       and their yes to Bypass Permissions, then fleet desks up in
-#                                                       ~/fleet; safe to run again (bin/fleet-start, issue #917)
+#                                                       ~/fleet; safe to run again (bin/fleet-start, issue #917).
+#                                                       --at-sign-in: after a restart, asking nothing (issue #1028)
 #   fleet ls                                            roster and liveness, one line per lane; a lane whose goal names
 #                                                       2+ issue/PR refs adds items=N bundle="<reason>" or
 #                                                       items=N BUNDLED-NO-REASON (issue #152); a worker whose CLI is not
@@ -118,7 +119,7 @@
 #                                                       the standing desks: windows deskA (AUTH/ROUTE|DECIDE), deskB (WATCH|LEARN/BROWSE) (bin/fleet-desks)
 #   fleet move NAME (--cli CLI | --back | --recover) [--dry-run]  continue a parked worker on another CLI
 #   fleet tick|park|reopen|cleanup|handoff|forget|retire|restore ...   lifecycle, handled by bin/fleet-lifecycle
-#                                                       (fleet restore [--dry-run]: a fleet back after a mass death)
+#                                                       (fleet restore [--dry-run [--json]]: a fleet back after a mass death)
 #   fleet watch run|check|status|stats|serve|webhook ...  WATCH engine: poll sources, route events to DECIDE/LEARN (bin/fleet-watch)
 #   fleet ui [open|build] [--browser]                  the fleet UI app (#124): starts the hub, opens the app or /app/
 #   fleet ui tmux [--socket S] [--no-attach] [--dry-run] | --stop   try layout A (three columns) in tmux on its own

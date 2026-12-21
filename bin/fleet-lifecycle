@@ -50,7 +50,7 @@
 #                                     (the account dialog's fresh start under another Claude account, issue #792)
 #   fleet handoff NAME --if-account-changed   rewrite it (pointers only) only when NAME's Claude session ran under
 #                                     another account than the signed-in one and the file still quotes it (issue #799)
-#   fleet restore [--dry-run] [--no-proof]   bring a fleet back after a mass death (every lane SIGTERMed at once): write the
+#   fleet restore [--dry-run [--json]] [--no-proof]   bring a fleet back after a mass death (every lane SIGTERMed at once): write the
 #                                     missing or stale handoffs of dead desks, fleet desks up --resume --handoff (each
 #                                     desk resumes its own session id; one with no session starts fresh on its
 #                                     handoff), then each live worker whose goal is active and whose pane is
@@ -2528,7 +2528,7 @@ def cmd_restoreplan(args):
         print(json.dumps({"name": name, "role": role, "status": status, "cli": e.get("cli"),
                           "model": e.get("model") or "", "dir": e.get("dir") or "", "pane": pane,
                           "alive": alive, "goalState": gs, "session_id": e.get("session_id"),
-                          "action": action, "reason": why, "handoff": need_handoff,
+                          "action": action, "reason": why, "handoff": need_handoff, "stopped": e.get("browseStopped") is True,
                           "lastLog": ends.get(name, "")}))
 
 
@@ -3298,21 +3298,24 @@ cmd_reopen() {
 }
 
 cmd_restore() {
-  local dry=0 np= plan fb n failed= desks ref ddir rc
+  local dry=0 json= np= plan fb n failed= desks ref ddir rc
   while [ $# -gt 0 ]; do
     case $1 in
       --dry-run) dry=1; shift ;;
+      --json) json=1; shift ;;  # issue #1028: with --dry-run, the plan's rows as JSON, one per line, and nothing else
       --no-proof) np=--no-proof; shift ;;  # passed to desks up and reopen (tests with stub CLIs)
-      *) die "unknown argument $1 (usage: fleet restore [--dry-run] [--no-proof])" ;;
+      *) die "unknown argument $1 (usage: fleet restore [--dry-run [--json]] [--no-proof])" ;;
     esac
   done
+  [ -z "$json" ] || [ "$dry" = 1 ] || die "--json only shows the plan: fleet restore --dry-run --json"
   role_guard restore
   # park, reopen and handoff run as their own processes: inside an if, bash turns errexit off, so a failed
   # launch inside an in-process cmd_reopen would still mark the lane live
   need jq; need python3
   fb=${FLEET_BIN:-$HERE/fleet}
-  [ -s "$ROSTER" ] || { echo "(no lanes) nothing to restore"; return 0; }
+  [ -s "$ROSTER" ] || { [ -n "$json" ] || echo "(no lanes) nothing to restore"; return 0; }
   plan=$(pyh restoreplan) || die "could not read $ROSTER to plan a restore"
+  [ -z "$json" ] || { printf '%s\n' "$plan"; return 0; }
   [ "$dry" = 1 ] && echo "DRY RUN: nothing below is run or written"
   echo "== plan (one line per roster row: name, action, why)"
   printf '%s\n' "$plan" | jq -r '"\(.name)  \(.action)  \(.reason)" + (if .action != "skip" then "  [last log: \(if .lastLog == "" then "none" else .lastLog end)]" else "" end)'
