@@ -1909,6 +1909,11 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
   failed`, `notice not sent`, `transfer failed` or `crashed (TYPE)`. A dry run records nothing, and an unreadable state
   file is left as it is. `schedule/calendar.json` and `calendar-forward.json` may hold `"lastStop"` of the same shape,
   `stopped at the time limit of N s`. Both show as `calendar forward: last failed ...` / `calendar read job: ...`.
+- `inbox-poll/last-errors.json` (#1039, mode 600, under the inbox lock): `{"lastErrors": {NAME: {"error", "at"}}}`,
+  written by `fleet inbox poll` (never with `--no-mark`) when a source's command run fails; `error` is the kind of fault,
+  never the exporter's stderr. A failed write is dropped. `fleet inbox sources accepted` prints `inbox source NAME: last
+  failed AGE ago (AT): ERROR` per source (`--json`: `lastErrors`, only when there is one). The relay refuses the line
+  and the file.
 - `fleet inbox calendar now [--json]`: `{"at", "busy", "until", "next", "covered"}`; covered is true when now is in a
   source's window (to + 86400 s) that is not changes-only. Text: `calendar busy until T`, `calendar free now`, `calendar
   unknown at T: no source covers now`.

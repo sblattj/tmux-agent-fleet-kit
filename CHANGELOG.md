@@ -29,6 +29,7 @@
 ### Fixed
 
 - The calendar jobs keep why a source failed (fixes #1036). A later clean run used to erase it. Each source now keeps its last failure and its time, as do the forward's own failures (a send, the relay config) and a calendar job stopped at its time limit, and `fleet schedule status` and `fleet inbox calendar forward status` show it with its age. The source's current state is still its latest run's.
+- `fleet inbox poll` keeps why a source failed (fixes #1039). Each mail, chat or other source keeps the kind of its last failure and the time, never the exporter's own words, and `fleet inbox sources accepted` shows it with its age. The relay refuses these lines and the file.
 
 ## v1.0.43 (2026-12-20)
 

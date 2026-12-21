@@ -496,6 +496,7 @@ def private_paths():
     out = [busy_dir()]
     try:
         out.append(mail_refs_path())
+        out.append(I.last_errors_path())  # may name a calendar source's fault (#1039)
         cfg, _ = I.load_config(I.config_path())
     except Exception:  # an unreadable config must not open the gate: block every INBOX state file then
         return out + [I.state_dir()]
@@ -540,6 +541,8 @@ def refuses_text(text):
         names = [n for n, src in cfg.items() if src["kind"] == KIND]
     except Exception:
         pass
+    if re.search(r"\binbox source [a-z0-9_-]+: last failed ", text):
+        return "an inbox source's failures never leave this fleet (#1039)"
     if any(m.search(text) for m in _TEXT_MARKS) or any(
             re.search(r"(?m)^\s*INBOX %s " % re.escape(n), text) or '"source": "%s"' % n in text for n in names):
         return "calendar data never leaves this fleet (#596)"
