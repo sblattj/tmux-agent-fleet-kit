@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet desks up` no longer warns about `CDP_BROWSER_APP` on a box with no CDP browser set up when your shell is too slow to answer; the fleet log still records it. A `--needs browser` lane with no browser named now warns (fixes #1031).
+
 ## v1.0.43 (2026-12-20)
 
 ### Added
