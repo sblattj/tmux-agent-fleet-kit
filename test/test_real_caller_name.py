@@ -2,7 +2,7 @@
 """Issue #1033: what isn't DECIDE's doing no longer carries DECIDE's name.
 
 Closing, revising and refreshing a call store the real caller, and the notes to its asker are signed by it; each case
-sits beside DECIDE doing the same under its own name. Relayed answers keep DECIDE's name: the log's `caller` differs.
+sits beside DECIDE doing the same under its own name. An answer given outside DECIDE is signed `human` (#1045).
 Run: python3 -m unittest test/test_real_caller_name.py
 """
 import json
@@ -16,7 +16,7 @@ import test_answer_caller as base  # noqa: E402
 
 CLI = [sys.executable, os.path.join(base.LIB, "fleet_decisions.py")]
 DECIDE = base.DECIDE
-SHELL = "plain-shell"
+SHELL = "human"
 
 
 class RealCaller(base.Base):
@@ -140,7 +140,7 @@ class RealCaller(base.Base):
         self.assertEqual(self.as_("lane:decide:DECIDE", pick, **DECIDE)[0], 0)
         rows = self.rows("decisions-log.jsonl")
         self.assertEqual([(r["id"], r["by"], r["caller"]) for r in rows],
-                         [("Q1", "DECIDE", "no-terminal"), ("Q2", "DECIDE", "decide")])
+                         [("Q1", SHELL, "no-terminal"), ("Q2", "DECIDE", "decide")])
 
 
 if __name__ == "__main__":

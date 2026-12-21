@@ -311,7 +311,7 @@ out=$("$DESK" relayto Q2 add lane-c 2>&1)
 expect "desk relayto stored the target" jq -e '.openCalls[1].relayTo == ["lane-c"]' "$d"
 out=$("$DESK" revise Q2 "Second call, revised" 2>&1)
 [ "$out" = "OK" ] && expect "desk revise changed the question" jq -e '.openCalls[1].question == "Second call, revised"' "$d" || fail "desk revise (out=$out)"
-out=$("$DESK" answer Q1 "yes, ship it" lane-a ORCHESTRATOR 2>&1)
+out=$("$DESK" answer Q1 "yes, ship it" lane-a ORCHESTRATOR 2>"$tmp/desk.err")
 [ "$out" = "OK" ] && pass "desk answer prints OK" || fail "desk answer prints OK (out=$out)"
 expect "desk answer closed Q1" jq -e '.openCalls[0].status == "answered" and .openCalls[0].answer == "yes, ship it"' "$d"
 expect "desk answer appended decision D1" jq -e '.decisions | length == 1 and .[0].id == "D1" and .[0].decision == "yes, ship it"' "$d"
@@ -332,7 +332,7 @@ expect "desk amend appends a decisions-log line marked amend" jq -es 'length == 
 expect "desk amend leaves the answer line as it was" jq -es '.[0].verbatim == "yes, ship it" and (.[0].amend | not)' "$dlog"
 "$DESK" amend Q3 "but only for a day" ROUTE >/dev/null 2>&1
 expect "desk amend with relay targets logs them" jq -es 'length == 4 and .[3].id == "Q3" and .[3].relayedTo == ["ROUTE"] and .[3].verbatim == "no, hold | amended: but only for a day"' "$dlog"
-out=$("$DESK" elsewhere Q2 "no (typed in ORCHESTRATOR)" 2>&1)
+out=$("$DESK" elsewhere Q2 "no (typed in ORCHESTRATOR)" 2>"$tmp/desk.err")
 [ "$out" = "OK" ] && expect "desk elsewhere closes Q2" jq -e '.openCalls[1].status == "answered-elsewhere"' "$d" || fail "desk elsewhere (out=$out)"
 out=$("$GOAL" check "$d" 2>&1)
 [ "$out" = "OK" ] && pass "desk goal file still validates after all edits" || fail "desk goal file validates (out=$out)"

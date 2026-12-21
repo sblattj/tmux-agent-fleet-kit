@@ -63,8 +63,8 @@ class TestDefaultDoor(DoorBase):
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.round_trip()
-        self.assertEqual(self.b.inbox("ROUTE")[0]["from"], "plain-shell@alpha")
-        self.assertEqual(len(self.acks(self.a, "plain-shell")), 1)
+        self.assertEqual(self.b.inbox("ROUTE")[0]["from"], "human@alpha")
+        self.assertEqual(len(self.acks(self.a, "human")), 1)
 
     def test_cli_relay_send_named_lane(self):
         env = dict(os.environ, **self.a.env())

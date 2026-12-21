@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Your answers are signed `human`, and DECIDE asks when it isn't sure it was you.** An answer from the page, the info pane or a terminal used to carry DECIDE's name; it now carries `human`, as does anything sent from a shell that is no lane (it said `plain-shell`). DECIDE's own answers keep its name. When the kit can't tell who answered, the answer still counts, and DECIDE gets one line to ask you "was this you?". The name alone approves nothing, and no lane can be called `human`. (#1045)
+
 ## v1.0.45 (2026-12-21)
 
 ### Fixed

@@ -161,12 +161,6 @@ def _read_json(path, default):
         return default
 
 
-def sender():
-    """The name a relayed answer carries: the desk's, whoever gave it (the log's `caller` says who, #1034). Everything
-    else that is sent or stored takes mesh.acting_name() (#1033)."""
-    return os.environ.get("FLEET_NAME") or mesh.desk_name()
-
-
 def _parse_at(at):
     try:
         return datetime.datetime.strptime(at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
@@ -552,11 +546,22 @@ def picked_by_decide():
     return os.environ.get("FLEET_NAME") == mesh.desk_name() and os.environ.get("FLEET_ROLE") == "decide"
 
 
-def tell_decide_answered_elsewhere(cid, option, kind, frontend):
+def tell_decide_answered_elsewhere(cid, option, kind, frontend, caller=None, verbatim=None, stored=False):
     """Issue #741: a call answered outside the DECIDE pane (the info pane, the lc TUI, the page, the human's shell)
     sends DECIDE one `ANSWERED-ELSEWHERE Qn <letter> (<frontend>)` line with a wake, so it stops showing the call.
     The pick may run under DECIDE's own name (no FLEET_NAME), so the wake is wake_self. No dedup key: a reopened call
-    answered again keeps its rev, and each answer is news to DECIDE."""
+    answered again keeps its rev, and each answer is news to DECIDE. Issue #1045: when the caller is one the kit can't be
+    sure of, the line also has DECIDE ask the human once; a stored answer queued that line with its own write."""
+    if caller in mesh.DOUBTFUL_CALLERS:
+        if stored:
+            sent = mesh.flush_was_it_you(caller).get((cid, mesh.HUMAN))
+            if sent:
+                return sent
+            waiting = any(n["from"] == mesh.HUMAN and not n.get("sent")
+                          for n in (mesh.get_decision(cid) or {}).get("pendingNotices") or [])
+            return "%s %s -> %s%s" % ("queued" if waiting else "delivered", mesh.HUMAN, mesh.desk_name(),
+                                      " (kept with the call, sent by the next upkeep)" if waiting else "")
+        return mesh.tell_was_it_you({"id": cid, "caller": caller, "via": frontend}, verbatim, kind)
     if frontend == "cli" and picked_by_decide():
         return None
     what = option if kind == "pick" and option else kind
@@ -583,13 +588,14 @@ def pick_version(card, row):
 
 
 def queue_pick_delivery(row, note, relay_to=()):
-    mesh.queue_decision_delivery(row, sender(), note, askers=relay_to)
+    mesh.queue_decision_delivery(row, mesh.answer_sender(row.get("answerCaller")), note, askers=relay_to)
 
 
 def mark_checked_pick(card, checked, verbatim, fields, note):
     try:
         return mesh.mark_decision(card["id"], verbatim, fields, only_open=True, checked=checked,
-                                  answer_delivery=(sender(), note), askers=card["relayTo"])
+                                  answer_delivery=(mesh.answer_sender(fields.get("answerCaller")), note),
+                                  askers=card["relayTo"])
     except mesh.AnswerVersionChanged:
         raise PickChanged(card) from None
 
@@ -659,7 +665,8 @@ def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=N
         res = relay_pick(card, [card["id"]], verbatim, fields, frontend, warning, cfg, extra, marked=marked)
     if res.get("status") != "superseded":
         try:
-            told = tell_decide_answered_elsewhere(card["id"], option, kind, frontend)
+            told = tell_decide_answered_elsewhere(card["id"], option, kind, frontend, caller, verbatim,
+                                                   stored=marked is not None)
             if told:
                 res["delivery"]["%s (answered elsewhere)" % mesh.desk_name()] = told
         except (ValueError, OSError) as exc:  # the answer is committed and relayed; a lost notice is only a note
@@ -694,7 +701,7 @@ def relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra=None, ta
 def _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_meta, marked):
     """Deliver and log answers already committed by a pick."""
     kind, via, arev = fields["answerKind"], fields["via"], fields["answeredRev"]
-    frm = sender()
+    frm = mesh.answer_sender(fields.get("answerCaller"))
     delivery = {}
     for i in ids:
         if marked is not None and marked.get("answerDelivery"):
@@ -841,7 +848,7 @@ def _retry_legacy(cid, row):
             or current.get("answer") != ln["verbatim"]):
         raise NotFound("no UI relay recorded for %s" % cid)
     delivery = dict(ln["delivery"])
-    frm = sender()
+    frm = mesh.answer_sender(ln.get("caller"))
     askers = _uniq(decision_askers(row or {}) + (ln.get("relayedTo") or []))
     answer = mesh.decision_answer_line(cid, ln.get("verbatim"), ln.get("warning"), ln.get("kind"))
     if any(to in fleet_desks_retired.RETIRED for to in askers + list(delivery)):
@@ -2088,8 +2095,9 @@ def forward_answered():
                 out.append({"id": cid, "forwarded": False, "result": None,
                             "notes": ["answer amended: no task forwarded"]})
                 continue
-            by = (logs.get(cid) or {}).get("by")
-            if by != mesh.desk_name():
+            log_line = logs.get(cid) or {}
+            by = log_line.get("by")
+            if not mesh.answer_signed(log_line, d):
                 out.append({"id": cid, "forwarded": False, "result": None, "unverified": True,
                             "notes": ["answered outside a pick by %s, not the desk: not forwarded; ask again with "
                                       "`fleet decisions pick`" % (by or "an unrecorded sender")]})
@@ -3388,8 +3396,10 @@ def main(argv):
                 k, v = flags[rest[i]], rest[i + 1]
                 kw[k] = json.loads(v) if k in ("options", "claims") else v
                 i += 2
+            if "by" in kw:
+                kw["by"] = mesh.canonical_name(kw["by"])
             me = mesh.acting_name()
-            if kw.get("by", me) != me and not (me in (mesh.desk_name(), mesh.PLAIN_SHELL)
+            if kw.get("by", me) != me and not (me in (mesh.desk_name(), mesh.HUMAN)
                                                and mesh.human_caller(allow_decide=True)):
                 raise PermissionError("%s can't revise as %s: only %s or the human passes --by for someone else"
                                       % (me, kw["by"], mesh.desk_name()))

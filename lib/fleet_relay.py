@@ -2138,10 +2138,12 @@ def _send_main(argv):
     ap = argparse.ArgumentParser(prog="fleet relay send")
     ap.add_argument("target", help="PEER (its ROUTE desk) or NAME@PEER, with :RELAY added to name the relay")
     ap.add_argument("text", help="the message, or - to read it from stdin")
-    ap.add_argument("--from", dest="frm", help="sending lane (default $FLEET_NAME, else %s)" % mesh.PLAIN_SHELL)
+    ap.add_argument("--from", dest="frm", help="sending lane (default $FLEET_NAME, else %s)" % mesh.HUMAN)
     a = ap.parse_args(argv)
     text = sys.stdin.read() if a.text == "-" else a.text
-    frm = a.frm or mesh.sender_name()
+    frm = mesh.canonical_name(a.frm) or mesh.sender_name()
+    if frm.lower() in mesh.RESERVED_SENDERS:
+        mesh.refuse_name_claim(frm, "send")
     print(send_to_peer(frm, a.target, text))
     return 0
 

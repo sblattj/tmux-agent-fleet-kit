@@ -974,12 +974,12 @@ class TestDecisions(MeshBase):
         rows = self.decision_rows()
         self.assertEqual((rows[0]["status"], rows[0]["answer"]), ("answered", "yes"))
         with open(os.path.join(self.state, "decisions-log.jsonl")) as f:
-            self.assertEqual(json.loads(f.read().splitlines()[-1])["by"], "DECISIONS", "the log row names who answered")
+            self.assertEqual(json.loads(f.read().splitlines()[-1])["by"], mesh.HUMAN, "the log row names who answered")
         self.assertTrue(rows[0]["answeredAt"])
         self.assertEqual(rows[1]["status"], "open")
         # codex asker was woken
         # Q994 (#698): the codex wake is the inbox pointer; the answer itself is in the inbox row
-        self.assertTrue(any(c[-1].startswith("[fleet] message from DECISIONS: run peer_inbox") for c in calls(self.codex)),
+        self.assertTrue(any(c[-1].startswith("[fleet] message from human: run peer_inbox") for c in calls(self.codex)),
                         calls(self.codex))
         self.assertNotIn("[answer Q1] yes", " ".join(c[-1] for c in calls(self.codex)), "no raw text in a codex wake")
         listed = mesh.call_tool("decision_list", {"status": "open"})["content"][0]["text"]
@@ -1022,7 +1022,7 @@ class TestDecisions(MeshBase):
         self.assertEqual(rows[0]["asker"], "oc")
         self.assertEqual(rows[0]["verbatim"], "exactly this, verbatim")
         self.assertEqual(rows[0]["relayedTo"], ["oc"])
-        self.assertEqual(rows[0]["by"], mesh.desk_name())
+        self.assertEqual(rows[0]["by"], mesh.HUMAN, "issue #1045: a person's shell, whatever name it claims")
         self.assertEqual(sorted(rows[0]), ["answeredRev", "asker", "at", "by", "caller", "delivery", "deliveryId",
                                           "frontend", "id", "kind", "relayedTo", "verbatim", "via"])
         self.assertEqual({field: rows[0][field] for field in ("answeredRev", "frontend", "kind", "via")},

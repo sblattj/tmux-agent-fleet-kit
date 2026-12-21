@@ -39,6 +39,13 @@ class AnsweredElsewhere(TD.Base):
     def notices(self):
         return [m for m in self.inbox("DECISIONS") if m["text"].startswith("ANSWERED-ELSEWHERE")]
 
+    def told(self):
+        """The start of each notice. The rest asks whether it was the human (issue #1045): these run with no terminal."""
+        texts = [m["text"] for m in self.notices()]
+        for text in texts:
+            self.assertRegex(text, r"^[^)]*\)\. Ask the human once, was this you\? .* Caller: no-terminal ")
+        return [text.split(". Ask the human", 1)[0] for text in texts]
+
     def log_row(self, cid):
         rows = [r for r in self.log_lines() if r.get("id") == cid]
         self.assertEqual(len(rows), 1, rows)
@@ -52,12 +59,12 @@ class AnsweredElsewhere(TD.Base):
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(self.answers_in("lane-a"), ["[answer Q2] a: alone"])
         notes = self.notices()
-        self.assertEqual([m["text"] for m in notes], ["ANSWERED-ELSEWHERE Q2 a (info-pane)"])
+        self.assertEqual(self.told(), ["ANSWERED-ELSEWHERE Q2 a (info-pane)"])
         self.assertFalse(notes[0].get("quiet"), "the notice must wake DECIDE, not sit quiet: %r" % notes[0])
         told = re.search(r'"DECISIONS \(answered elsewhere\)": "([^"]*)"', out)
         self.assertTrue(told, out)
         self.assertNotIn("no wake", told.group(1))
-        self.assertIn("plain-shell -> DECISIONS", told.group(1))  # issue #1033: signed by the shell that picked
+        self.assertIn("human -> DECISIONS", told.group(1))  # issues #1033, #1045: signed by the shell that picked
         self.assertEqual(self.log_row("Q2")["frontend"], "info-pane")
         self.assertEqual(self.rows()["Q2"]["answerFrontend"], "info-pane")
 
@@ -67,26 +74,26 @@ class AnsweredElsewhere(TD.Base):
         TD.mesh.update_decision("Q1", TD.mesh.reopen_decision)
         rc, out, err = self.info_pane_pick("Q1", "b")
         self.assertEqual(rc, 0, out + err)
-        self.assertEqual([m["text"] for m in self.notices()],
+        self.assertEqual(self.told(),
                          ["ANSWERED-ELSEWHERE Q1 a (info-pane)", "ANSWERED-ELSEWHERE Q1 b (info-pane)"])
 
     def test_lc_tui_pick_logs_lc_tui(self):
         card = {"id": "Q2", "pickVersion": self.version("Q2")}
         rc, out, err = lt.run_fleet(lt.answer_args(card, "a"))
         self.assertEqual(rc, 0, out + err)
-        self.assertEqual([m["text"] for m in self.notices()], ["ANSWERED-ELSEWHERE Q2 a (lc-tui)"])
+        self.assertEqual(self.told(), ["ANSWERED-ELSEWHERE Q2 a (lc-tui)"])
         self.assertEqual(self.log_row("Q2")["frontend"], "lc-tui")
 
     def test_shell_pick_tells_decide(self):
         p = self.fleet("pick", "Q2", "a")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual([m["text"] for m in self.notices()], ["ANSWERED-ELSEWHERE Q2 a (cli)"])
+        self.assertEqual(self.told(), ["ANSWERED-ELSEWHERE Q2 a (cli)"])
         self.assertEqual(self.log_row("Q2")["frontend"], "cli")
 
     def test_own_words_from_the_info_pane_name_the_kind(self):
         rc, out, err = self.info_pane_pick("Q2", "--text", "ship it alone, today")
         self.assertEqual(rc, 0, out + err)
-        self.assertEqual([m["text"] for m in self.notices()], ["ANSWERED-ELSEWHERE Q2 own (info-pane)"])
+        self.assertEqual(self.told(), ["ANSWERED-ELSEWHERE Q2 own (info-pane)"])
 
     def test_decides_own_pick_sends_no_notice(self):
         p = self.fleet("pick", "Q2", "a", env=DECIDE_ENV)
@@ -99,7 +106,7 @@ class AnsweredElsewhere(TD.Base):
             os.environ.pop("FLEET_NAME", None)
             res = decisions.pick("Q2", option="a", via="ui", frontend="web")
         self.assertEqual(res["status"], "relayed", res)
-        self.assertEqual([m["text"] for m in self.notices()], ["ANSWERED-ELSEWHERE Q2 a (web)"])
+        self.assertEqual(self.told(), ["ANSWERED-ELSEWHERE Q2 a (web)"])
 
     def test_repick_names_the_earlier_answer_and_frontend(self):
         rc, out, err = self.info_pane_pick("Q2", "a")

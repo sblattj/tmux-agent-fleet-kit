@@ -708,6 +708,7 @@ def answer(letter, shown, target=None, targets=None):
 
     if prepared:
         commit_on_screen(prepared, shown)
+        mesh.flush_was_it_you(caller)
     for cid, choice in direct:
         res = decisions.pick(cid, option=choice, via="quiet-queue", frontend="cli")
         print("%s %s: %s" % (res["id"], res["status"], json.dumps(res["delivery"])))
