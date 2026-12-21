@@ -358,6 +358,7 @@ def load_state():
             "pending": d.get("pending") if isinstance(d.get("pending"), dict) else {},
             "fullAt": d.get("fullAt"), "last": d.get("last"),
             **({"held": d["held"]} if isinstance(d.get("held"), dict) else {}),
+            **({"lastErrors": C.kept_errors(d)} if C.kept_errors(d) else {}),
             **({"refused": d["refused"]} if isinstance(d.get("refused"), str) else {})}
 
 
@@ -438,7 +439,7 @@ def read_sources(icfg, switches):
         with S.handed(doc, n, src) as env:
             text, err = I.run_source(src["cmd"], src["timeout"], dict(env, FLEET_CALENDAR_FORWARD="1"))
         if err:
-            out[n] = {"ok": False, "covers": None, "items": []}
+            out[n] = {"ok": False, "covers": None, "items": [], "failure": C.kept_error(err, C.now())}
             continue
         items, _ = I.parse_items(text)
         cov = next((o["coverage"] for o in items if C.is_coverage(o)), None)
@@ -565,6 +566,10 @@ def _run(cfg, primary, dry_run):
             print("calendar forward: cannot read the sources: %s" % type(e).__name__, file=sys.stderr)
             return 1
         failed = sum(1 for s in sources.values() if not s["ok"])
+        new = {n: s["failure"] for n, s in sources.items() if "failure" in s}
+        if new and not dry_run:
+            st["lastErrors"] = dict(st.get("lastErrors") or {}, **new)
+            save_state(st)  # now: a send that fails below returns without saving
         send, changes = plan(st, sources, fleet=me, salt_v=salt(), blocklist=cfg["blocklist"], full=full,
                              updated=C.iso(at), at=at, attendees=cfg["attendees"])
         ups = sum(1 for r in send if r["op"] == "upsert")
@@ -634,6 +639,8 @@ def status():
     print("calendar forward: %s%s; %d event(s) known, %d transfer(s) in flight%s" % (
         "on" if cfg["enabled"] else "off", ", primary %s" % cfg["primary"] if cfg["primary"] else "", len(st["events"]),
         len(st["pending"]), "; last run %s sent %s" % (last.get("at"), last.get("sent")) if last else ""))
+    for line in C.failure_lines(st.get("lastErrors") or {}):
+        print(line)
     st = json.loads(json.dumps(st))  # what the next run will find, worked out on a copy: status writes nothing
     held = st.get("held")
     try:

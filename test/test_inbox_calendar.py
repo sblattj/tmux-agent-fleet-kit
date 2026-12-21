@@ -460,6 +460,104 @@ class InviteTwiceTest(Base):
         self.assertFalse(os.path.exists(refs))
 
 
+class KeptErrorTest(Base):
+    """#1036: a source's last failure stays, with its time, after later clean runs."""
+
+    def run_busy(self, minutes):
+        return self.fleet("inbox", "calendar", "busy", FLEET_NOW=str(NOW + 60 * minutes))
+
+    def fail(self, on=True):
+        if on:
+            open(self.src("whosaid.fail"), "w").close()
+        else:
+            os.unlink(self.src("whosaid.fail"))
+
+    def kept(self):
+        return self.busy().get("lastErrors", {}).get("teams-calendar")
+
+    def py_eval(self, code, at):
+        r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r)\n" % LIB + code],
+                           env=dict(self.env, FLEET_NOW=str(at)), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def test_kept_across_clean_runs_until_a_newer_failure(self):
+        self.fail()
+        self.run_busy(0)
+        self.fail(False)
+        self.run_busy(5)
+        self.assertEqual(self.kept(), {"error": "exit 1", "at": "2030-01-10T12:00:00Z"})
+        now = self.busy()["sources"]["teams-calendar"]
+        self.assertTrue(now["ok"])
+        self.assertNotIn("error", now)
+        self.fail()
+        self.run_busy(10)
+        self.fail(False)
+        self.run_busy(15)
+        self.assertEqual(self.kept()["at"], "2030-01-10T12:10:00Z")
+        self.assertEqual(self.leaks(), [])
+
+    def test_kept_while_the_source_is_off_gone_or_not_accepted(self):
+        self.fail()
+        self.run_busy(0)
+        self.fail(False)
+        first = {"error": "exit 1", "at": "2030-01-10T12:00:00Z"}
+        self.config("")  # no calendar source at all
+        self.run_busy(5)
+        self.assertEqual((self.kept(), self.busy()["sources"]), (first, {}))
+        self.config('[sources.other]\ncmd = ["%s", "%s"]\nkind = "calendar"\n'
+                    % (self.src("plain"), self.src("calendar.json")))
+        self.run_busy(10)
+        self.assertEqual(self.kept(), first)
+        self.config()
+        self.py_eval("import fleet_inbox_sources as S\nS.is_read = lambda *a: False\n"
+                     "import fleet_calendar as C\nC.cmd_busy([])", NOW + 900)
+        self.assertEqual(self.busy()["sources"]["teams-calendar"]["error"], "not accepted")
+        self.assertEqual(self.kept(), first)
+
+    def test_a_command_that_cannot_run_keeps_no_path_or_argument(self):
+        self.config('[sources.teams-calendar]\ncmd = ["%s", "--token=SENTINEL-ARG"]\nkind = "calendar"\n'
+                    % self.src("SENTINEL-CMD-missing"))
+        self.run_busy(0)
+        self.assertEqual(self.busy()["lastErrors"]["teams-calendar"]["error"], "cannot run")
+
+    def test_a_timeout_is_kept(self):
+        self.config('[sources.teams-calendar]\ncmd = ["sleep", "30"]\nkind = "calendar"\ntimeout = 1\n')
+        self.run_busy(0)
+        self.config()
+        self.run_busy(5)
+        self.assertEqual(self.kept(), {"error": "timed out after 1s", "at": "2030-01-10T12:00:00Z"})
+
+    def test_an_old_or_broken_busy_json_still_works(self):
+        os.makedirs(os.path.join(self.state, "calendar"))
+        for text in ('{"version": 1, "sources": {}, "busy": []}', "not json", "[]",
+                     '{"lastErrors": {"teams-calendar": "x", "b": {"error": 3, "at": "nope"}}}',
+                     '{"lastErrors": {"a": {"error": "x", "at": 1}, "b": {"error": "x", "at": [1]}, "c": {"error": "x"}}}',
+                     '{"lastErrors": []}'):
+            with open(os.path.join(self.state, "calendar", "busy.json"), "w") as f:
+                f.write(text)
+            self.assertEqual(self.run_busy(0).returncode, 0, text)
+            self.assertNotIn("lastErrors", self.busy(), text)
+            self.ok("inbox", "calendar", "now")
+            self.assertIn("calendar", self.fleet("schedule", "status").stdout, text)
+
+    def test_schedule_status_shows_the_age_and_no_peer_gets_it(self):
+        self.fail()
+        self.run_busy(0)
+        self.fail(False)
+        self.run_busy(5)
+        r = self.fleet("schedule", "status", FLEET_NOW=str(NOW + 7200))
+        line = "calendar source teams-calendar: last failed 2h ago (2030-01-10T12:00:00Z): exit 1"
+        self.assertIn(line, r.stdout, r.stdout + r.stderr)
+        got = json.loads(self.fleet("schedule", "status", "--json").stdout)["jobs"]["calendar"]
+        self.assertEqual((got["lastErrors"]["teams-calendar"]["error"], got["fails"]), ("exit 1", 0))
+        refused = self.py_eval("import json, fleet_calendar as C\n"
+                               "print(bool(C.refuses_text(%r)), bool(C.refuses_text(%r)), "
+                               "bool(C.refuses_file(C.busy_path())))" % (line, json.dumps(got, indent=2)), NOW)
+        self.assertEqual(refused.split(), ["True", "True", "True"])
+        self.ok("inbox", "calendar", "now")
+
+
 class ScheduleTest(Base):
     def test_job_writes_busy_and_prints_counts_only(self):
         r = self.ok("schedule", "job", "calendar", FLEET_BIN=FLEET)

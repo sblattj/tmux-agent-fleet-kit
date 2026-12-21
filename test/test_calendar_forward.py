@@ -410,6 +410,51 @@ class ResendTest(Base):
         self.assertNotIn(xfer, self.state()["pending"])
 
 
+class KeptErrorTest(Base):
+    """#1036: the forward keeps a source's last failure, with its time, after later clean runs."""
+
+    def fail(self, on=True):
+        p = os.path.join(self.src, "whosaid.fail")
+        if on:
+            open(p, "w").close()
+        else:
+            os.unlink(p)
+
+    def test_kept_after_a_clean_run_shown_with_its_age_and_replaced_by_a_newer_one(self):
+        self.fail()
+        self.forward(code=1)
+        self.fail(False)
+        self.now += 300
+        self.forward()
+        first = {"error": "exit 1", "at": "2030-01-10T12:00:00Z"}
+        self.assertEqual(self.state().get("lastErrors"), {"teams-calendar": first})
+        self.assertEqual(self.state()["last"]["failed"], 0)
+        self.now = NOW + 7200
+        before = self.state()
+        out = self.forward("status").stdout
+        line = "calendar source teams-calendar: last failed 2h ago (2030-01-10T12:00:00Z): exit 1"
+        self.assertIn(line, out)
+        r = subprocess.run([FLEET, "schedule", "status"], env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertIn(line, r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.state(), before)
+        self.fail()
+        self.forward("--dry-run")
+        self.assertEqual(self.state(), before)
+        self.forward(code=1)
+        self.assertEqual(self.state()["lastErrors"]["teams-calendar"]["at"], "2030-01-10T14:00:00Z")
+
+    def test_kept_when_the_send_fails_and_while_the_source_is_off(self):
+        self.toml('[sources.broken]\ncmd = ["false"]\nkind = "calendar"\n'
+                  '[calendar_forward]\nenabled = true\nprimary = "bravo"\n')
+        r = self.forward(code=1, FLEET_RELAY_FILE_MAX="10")  # the good source's file is too big to send
+        self.assertIn("not sent", r.stderr)
+        self.assertEqual(sorted(self.state().get("lastErrors", {})), ["broken"])
+        self.toml('[calendar_forward]\nenabled = true\nprimary = "bravo"\n')
+        self.now += 300
+        self.forward()
+        self.assertEqual(sorted(self.state().get("lastErrors", {})), ["broken"])
+
+
 class HoldTest(Base):
     """#577, Q1101 a: the primary is a personal fleet and this (unset, so company) fleet is not turned on there."""
     GATE = "takes no automatic forwarding"

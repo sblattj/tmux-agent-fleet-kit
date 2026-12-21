@@ -587,6 +587,11 @@ def status():
         jobs[job] = {"running": holder(job + ".lock") is not None, "startedAt": rec.get("startedAt"),
                      "endedAt": rec.get("endedAt"), "okAt": rec.get("okAt"), "result": rec.get("result"),
                      "fails": int(rec.get("fails") or 0), "everySec": interval(job), "limitSec": limit(job)}
+    import fleet_calendar  # each source's last failure (#1036), history that `ok` does not read
+    for job, filename in (("calendar", "busy.json"), ("calendar-forward", "forward-state.json")):
+        last = fleet_calendar.last_errors(filename) if job in jobs else {}
+        if last:
+            jobs[job]["lastErrors"] = last
     ok = up and not any(j["fails"] for j in jobs.values())
     return {"ok": ok, "running": up, "why": why, "at": stamp(now), "jobs": jobs}
 
@@ -631,6 +636,10 @@ def main(argv):
                 "off: no watch.json" if n == "pr-poll" and not poll_is_set_up() else
                 "idle, LEARN %s" % learn["text"] if n == "learn" and not learn["on"] else "idle",
                 stamp(j["okAt"]), j["result"] or "none", ", %d failed in a row" % j["fails"] if j["fails"] else ""))
+            if j.get("lastErrors"):
+                import fleet_calendar
+                for line in fleet_calendar.failure_lines(j["lastErrors"]):
+                    print("          " + line)
         return 0 if st["ok"] else 1
     ap.print_help()
     return 2
