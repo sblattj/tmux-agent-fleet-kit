@@ -27,6 +27,9 @@ import fleet_pr_grant as pr_grant
 from fleet_pr_grant import GitHub, HostError
 from fleet_revisions import apply_revision
 from loopback_httpd import Server
+from lane_env import run_as_person
+
+run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 
 
 PR = "example-lab/fixture#12"
