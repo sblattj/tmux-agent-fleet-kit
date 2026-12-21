@@ -7,6 +7,7 @@ Run: python3 -m unittest test/test_real_caller_name.py
 """
 import json
 import os
+import shutil
 import sys
 import unittest
 
@@ -104,11 +105,15 @@ class RealCaller(base.Base):
         self.ok("human", "refresh-call", "Q1", "--by", SHELL)
         self.assertEqual(self.call()["refreshedBy"], SHELL)
 
-    def test_a_refresh_asked_from_a_shell_counts_as_asked(self):
+    def test_a_refresh_counts_as_asked_whoever_sent_it(self):
         ask = [sys.executable, "-c", "import sys; sys.path.insert(0, %r); import fleet_mesh as m, fleet_stale as s; "
                "m.ask_refresh(m.get_decision('Q1'), 'it moved'); "
                "print('ASKED', sorted(s.asks_in_inbox(m._inbox_path('asker'), m.desk_name())))" % base.LIB]
-        self.assertIn("ASKED ['Q1']", self.as_("human", ask)[1])
+        for mode, env in (("human", {}), ("lane:worker:W1", {"FLEET_NAME": "W1", "FLEET_ROLE": "worker"})):
+            with self.subTest(mode=mode):
+                shutil.rmtree(os.path.join(self.state, "inbox"), ignore_errors=True)
+                self.assertIn("ASKED ['Q1']", self.as_(mode, ask, **env)[1])
+                self.assertEqual(len(self.inbox()), 1)
 
     def test_a_decide_session_the_roster_cant_vouch_for_keeps_its_name(self):
         self.ok("human", "refresh-call", "Q1", **DECIDE)

@@ -776,12 +776,15 @@ _CALL_IDS = re.compile(r"\bQ[1-9][0-9]*\b")
 
 def asks_in_inbox(path, desk):
     """{call id: when DESK last asked for it} from an asker's inbox: a message that woke the lane, names the call and
-    asks to refresh, re-check or revise. The desk also asks in its own words, and the inbox is the only record of that."""
+    asks to refresh, re-check or revise, or the kit's own request from anyone. The desk also asks in its own words, and
+    the inbox is the only record of that."""
     out = {}
-    senders = (desk, _mesh().PLAIN_SHELL)  # issue #1033: the same request sent from the human's shell or a timer counts too
     for row in read_jsonl(path):
         text, at = row.get("text"), parse_iso(row.get("at"))
-        if row.get("from") not in senders or row.get("quiet") or not at or not isinstance(text, str):
+        if row.get("quiet") or not at or not isinstance(text, str):
+            continue
+        # issue #1033: the kit's own request (fleet_mesh.ask_refresh) carries its real caller's name, so any sender counts
+        if row.get("from") != desk and not text.startswith("[refresh Q"):
             continue
         if _ASKS_REFRESH.search(text):
             for cid in _CALL_IDS.findall(text):
