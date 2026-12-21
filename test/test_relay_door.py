@@ -55,6 +55,17 @@ class TestDefaultDoor(DoorBase):
         self.round_trip()
         self.assertEqual(self.texts(self.b, "ROUTE"), ["via the cli"])
 
+    def test_cli_relay_send_from_a_plain_shell_is_not_route(self):
+        env = dict(os.environ, **self.a.env())
+        for key in ("FLEET_NAME", "FLEET_ROLE"):
+            env.pop(key, None)
+        p = subprocess.run([os.path.join(ROOT, "bin", "fleet"), "relay", "send", "bravo", "from a shell"], env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.round_trip()
+        self.assertEqual(self.b.inbox("ROUTE")[0]["from"], "plain-shell@alpha")
+        self.assertEqual(len(self.acks(self.a, "plain-shell")), 1)
+
     def test_cli_relay_send_named_lane(self):
         env = dict(os.environ, **self.a.env())
         env["FLEET_NAME"] = "alice"

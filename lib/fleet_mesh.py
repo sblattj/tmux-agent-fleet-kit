@@ -71,6 +71,29 @@ def orch_name():
     return os.environ.get("FLEET_ROUTE") or "ROUTE"
 
 
+# Issue #1029: what `fleet send` and `fleet relay send` sign with where there is no lane name. Never a desk's: lanes act
+# on a message from ROUTE or DECIDE (rearm_reason), and anything can run a plain shell.
+PLAIN_SHELL = "plain-shell"
+
+
+def sender_name():
+    """The sender of a send from a command line: $FLEET_NAME, else the adopted desk it runs under (issue #824), else
+    PLAIN_SHELL."""
+    name = os.environ.get("FLEET_NAME")
+    if name:
+        return name
+    if not os.environ.get("FLEET_SIDE"):
+        try:
+            import fleet_desk_adopt
+            ident = fleet_desk_adopt.identity()
+        except Exception as e:  # a failed lookup never blocks the send
+            log("adopted identity lookup failed: %s" % type(e).__name__)
+            ident = None
+        if ident:
+            return ident[0]
+    return PLAIN_SHELL
+
+
 # Desk names from before the four-desk rename. A lane launched before it still has FLEET_DECIDE=DECISIONS and
 # FLEET_ROUTE=ORCHESTRATOR in its env, so its decision_open and peer_send name a desk nobody reads. deliver() maps
 # them to the live desk: only when the roster has the successor and no lane under the old name (a fleet that still

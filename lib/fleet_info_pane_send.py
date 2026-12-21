@@ -517,7 +517,7 @@ def alert_text(code, draft=None):
 
 def notify_decide(text, key):
     """The line to DECIDE through the mesh, from INFO (a fixed sender: the pane runs with FLEET_NAME empty, and
-    `fleet send` would sign it ROUTE). Any failure is swallowed: an alert never blocks the pane or a refusal."""
+    `fleet send` would sign it by the pane's environment). Any failure is swallowed: an alert never blocks the pane or a refusal."""
     try:
         import fleet_mesh as mesh
         mesh.deliver("INFO", "DECIDE", text)

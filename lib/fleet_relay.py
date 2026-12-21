@@ -2133,15 +2133,15 @@ def keygen():
 
 def _send_main(argv):
     """fleet relay send PEER|NAME@PEER TEXT|- [--from NAME]: TEXT - reads stdin. The sender is --from, else
-    $FLEET_NAME, else this fleet's ROUTE desk; acks land in that lane's inbox."""
+    mesh.sender_name(): $FLEET_NAME, never a desk's name by default (issue #1029); acks land in that sender's inbox."""
     import argparse
     ap = argparse.ArgumentParser(prog="fleet relay send")
     ap.add_argument("target", help="PEER (its ROUTE desk) or NAME@PEER, with :RELAY added to name the relay")
     ap.add_argument("text", help="the message, or - to read it from stdin")
-    ap.add_argument("--from", dest="frm", help="sending lane (default $FLEET_NAME, else ROUTE)")
+    ap.add_argument("--from", dest="frm", help="sending lane (default $FLEET_NAME, else %s)" % mesh.PLAIN_SHELL)
     a = ap.parse_args(argv)
     text = sys.stdin.read() if a.text == "-" else a.text
-    frm = a.frm or os.environ.get("FLEET_NAME") or mesh.orch_name()
+    frm = a.frm or mesh.sender_name()
     print(send_to_peer(frm, a.target, text))
     return 0
 

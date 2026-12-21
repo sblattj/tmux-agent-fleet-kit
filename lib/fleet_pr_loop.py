@@ -1493,7 +1493,9 @@ def wake(key, why="", cfg=None):
         raise KeyError("no pr-loop for %s (fleet pr-loop ls)" % key)
     text = "PR-LOOP WAKE %s%s: refresh the snapshot and run one loop pass (fleet pr-loop eval / update)." % (
         key, " (%s)" % why if why else "")
-    r = _run([fleet_bin(), "send", e["lane"], text], stdin=subprocess.DEVNULL, timeout=300)
+    # the schedule runs the sweep with no lane name, so the wake names itself (issue #1029)
+    env = dict(os.environ, FLEET_NAME=os.environ.get("FLEET_NAME") or "pr-loop")
+    r = _run([fleet_bin(), "send", e["lane"], text], stdin=subprocess.DEVNULL, timeout=300, env=env)
     if r.returncode != 0:
         raise RuntimeError("fleet send %s: %s" % (e["lane"], (r.stderr.strip() or r.stdout.strip())[-300:]))
     return e["lane"], (r.stdout.strip() or "sent")

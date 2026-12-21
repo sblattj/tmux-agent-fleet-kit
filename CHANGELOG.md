@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet send` and `fleet relay send` from a shell that is not a lane now sign as `plain-shell`, not ROUTE, so such a message no longer restarts a lane waiting on ROUTE; the PR loop's wake signs as `pr-loop` (#1029).
+
 ## v1.0.43 (2026-12-20)
 
 ### Added
