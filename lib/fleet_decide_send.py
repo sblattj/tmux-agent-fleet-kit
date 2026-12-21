@@ -56,6 +56,8 @@ def what(m):
     """Hash of what the human saw. It leaves out sendRevision, which a copy changes without changing the message."""
     seen = [m.get("app"), m.get("chat"), m.get("threadId"), m.get("sha"),
             [Path(path).name for path in m.get("attachments") or []]]
+    if m.get("channelTarget"):  # issue #1047; only then, so what was copied before the upgrade still counts
+        seen.append(m["channelTarget"])
     return hashlib.sha256(json.dumps(seen).encode()).hexdigest()
 
 
@@ -171,7 +173,12 @@ def card(result, m, how, why, unclear=None):
                                    % (odd, "" if odd == 1 else "s") if odd else ""))
     field("App", result["app"])
     field("To", result["destination"])
-    field("Thread", result["threadId"] or "none")
+    target = result.get("channelTarget")
+    if target:  # issue #1047: a new post and a reply never look alike
+        field("Goes to", ob.channel.goes_to(target))
+        field("Channel", target["channelId"])
+    else:
+        field("Thread", result["threadId"] or "none")
     if result.get("members"):  # issue #948: the exact members, as bound to the approval
         field("Members", ", ".join(result["members"]))
     if "subject" in result:  # issue #944: an email's subject, part of what send N approves
@@ -219,7 +226,7 @@ def card(result, m, how, why, unclear=None):
             lines.append("If you already pasted and sent it, type sent %s instead." % number)
     else:
         lines.append("It isn't sent from here: %s. To deliver it, %s." % (plain(why)[0], copy_hint(m, number)))
-        if ob.living.is_channel(result["app"], result["threadId"]):
+        if target or ob.living.is_channel(result["app"], result["threadId"]):
             lines.append("If it is already posted, only type sent %s." % number)
     lines.append("Send card: %s %s %s" % (number, result["id"], result["version"]))
     return "\n".join(lines)
@@ -251,7 +258,8 @@ def unclear_card(a, cfg):
     result = {"id": a.id, "number": number, "label": tag(row) if row.get("number") else label(shown), "version": version,
               "app": row.get("app") or m.get("app") or "unknown",
               "destination": row.get("destination") or m.get("chat") or "unknown",
-              "threadId": row.get("threadId") or m.get("threadId"), "chatId": row.get("chatId"), "mentions": row.get("mentions"),
+              "threadId": row.get("threadId") or m.get("threadId"),
+              "channelTarget": row.get("channelTarget") or m.get("channelTarget"), "chatId": row.get("chatId"), "mentions": row.get("mentions"),
               "attachments": [x["name"] for x in row["attachments"]] if row.get("attachments") is not None
               else [Path(path).name for path in m.get("attachments") or []],
               "text": text, "maskedCount": masked}

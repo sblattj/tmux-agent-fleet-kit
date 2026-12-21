@@ -2,11 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- `send N` can approve a new post in a Teams channel, or a reply in one of its threads, once the installed whosaid says it can send there (`whosaid drafts targets`) (refs #1047). Until then such a draft goes by copy, and its card says why.
+  - Add it with `fleet outbox add ID --app teams --channel-id ID --team T --channel C --chat "T > C"` and either `--new-post` or `--reply-to ROOT-ID`. A post never turns into a reply or the other way round.
+  - The card names the team, the channel, and a new post or the one thread. A change of any of them needs a new card.
+  - The card and the send read the channel, or only the reply's thread. A new message stops the send, as in a chat. When it can't be read, the draft goes by copy.
+
 ### Fixed
 
 - A draft for a Teams channel says on its first card that it goes by copy, and why (refs #1047). Before, the card tried to read the channel as a chat, said it couldn't be sent yet and asked for another card. `send N` is no longer offered for it. A Teams thread that is no chat gets the same.
   - A post you made by hand is recorded with `sent N`, then `confirm sent N`; you don't have to run `fleet outbox copy` first. `fleet outbox hand-sent` now says so, instead of "no live send N for the card shown".
 - The draft list no longer says "ready: the human's send N" when the card says it can't be sent yet, for example a chat with no message in the last 30 days (refs #1047). `fleet outbox status`, `tell`, the draft counts and the info pane agree with the card.
+- A message whosaid says it posted two or more times is recorded as sent and never sent again (refs #1047). The kit did not know whosaid's real wording for it, so such a draft waited as delivery unclear.
 
 ## v1.0.45 (2026-12-21)
 

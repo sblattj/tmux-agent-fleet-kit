@@ -771,7 +771,8 @@ class FleetTests(unittest.TestCase):
         (self.root / "send-rc").write_text("3")
         cases = ((None, None, "sent"), ("sent", False, "delivery-unclear"), ("error", "posted 1 copies", "delivery-unclear"),
                  ("error", "box not emptied", "delivery-unclear"), ("id", "other-draft", "delivery-unclear"), ("exit", 0, "delivery-unclear"),
-                 ("mid", "1765400000040", "delivery-unclear"))
+                 ("mid", "1765400000040", "delivery-unclear"), ("retry", False, "sent"), ("retry", True, "delivery-unclear"),
+                 ("error", "Send posted 2 copies of the message. Check the chat before taking any further action", "sent"))
         for index, (field, value, state) in enumerate(cases):
             with self.subTest(field=field, value=value):
                 draft = "copies-%d" % index

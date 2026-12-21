@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A draft for a Teams channel says on its first card that it goes by copy, and send N is not offered (#1047).
 
-A channel's thread id ends in @thread.tacv2; a chat's never does. The kit has no way to post to a channel, so the card,
+A channel's thread id ends in @thread.tacv2; a chat's never does. A bare channel id doesn't say post or reply, so the card,
 the list and status all say copy with the reason, and the channel is never read. Chats keep their send card.
 A stub `whosaid` (the only one on PATH) reads any thread it is asked for, so nothing here passes just because a read
 failed; no real Teams is read, staged or sent to.
@@ -70,7 +70,8 @@ class ChannelBase(LivingBase):
 class CardSaysCopy(ChannelBase):
     def assert_copy_card(self, card):
         self.assertRegex(card, r"^Draft 1: copy\n")
-        self.assertIn("It isn't sent from here: it goes to a Teams channel, and the fleet can't post to a channel.", card)
+        self.assertIn("It isn't sent from here: it goes to a Teams channel, and the draft doesn't say whether it is "
+                      "a new post or a reply.", card)
         self.assertIn("type sent 1", card)
         self.assertNotRegex(card, r"type send \d|can't be sent yet|show this card again|Chat (NOT )?read|Chat NOT READ")
 

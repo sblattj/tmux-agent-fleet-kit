@@ -201,6 +201,7 @@ if __name__ == "__main__":
     sys.modules.setdefault("fleet_outbox", sys.modules[__name__])
 import fleet_decide_send as desk  # noqa: E402  the card, status and who records a send (issue #503)
 import fleet_outbox_living as living  # noqa: E402  merging, reminders, unclear deliveries, switches (issue #492)
+import fleet_outbox_channel as channel  # noqa: E402  a Teams channel as the place a draft goes to (issue #1047)
 import fleet_outbox_refresh as refresh  # noqa: E402  claims, TTLs, the cheap ref check, events (issue #557)
 import fleet_outbox_dispatch as dispatch  # noqa: E402  who re-checks a draft whose facts moved, the stale hold (#557)
 import fleet_info_pane_send as ips  # noqa: E402  send N typed in the info pane's view 3 (issue #683)
@@ -816,6 +817,9 @@ def cmd_add(a):
         metadata["threadId"] = a.thread
     if a.member is not None:
         metadata["members"] = check_members(a.member, a.thread)
+    target = channel.from_add(a)
+    if target is not None:
+        metadata["channelTarget"] = target
     if a.attachment is not None or a.clear_attachments:
         metadata["attachments"] = [os.path.abspath(path) for path in (a.attachment or [])]
         for path in metadata["attachments"]:
@@ -835,6 +839,7 @@ def cmd_add(a):
             return living.add_part(d, a, cur, text, sha, metadata)
         if cur and not allowed(cur, "add"):
             raise Fail("%s is already %s; use a new id" % (a.id, cur["state"]))
+        channel.check_add(cur, metadata, a)
         new_chat_metadata(cur, metadata, a)
         app, thread = (metadata.get(k, (cur or {}).get(k)) for k in ("app", "threadId"))
         if app == "jira":  # issue #978: the To can name the issue, and then the thread can't name another
@@ -842,6 +847,9 @@ def cmd_add(a):
             if living.jira.two_issues(place):
                 raise Fail("%s: %s; nothing was written" % (a.id, living.jira.two_issues(place)))
             thread = living.thread_of(place)
+        to_channel = metadata.get("channelTarget") or (cur or {}).get("channelTarget")
+        if to_channel:  # issue #1047
+            thread = channel.key(to_channel)
         has_text = text is not None or (cur and living.local(cur) and os.path.isfile(body_path(a.id)))
         twins = [x["id"] for x in living.twins(d, a.id, app, thread)] if has_text else []
         if text is not None:
@@ -1115,7 +1123,8 @@ def stage_file(m):
             "mentions": list(m.get("mentions") or []),
             # issue #948: a chat that doesn't exist yet is staged by its members (whosaid 1.77.0 opens New message to
             # exactly them); a draft with a thread, one whose chat was found by its members included, goes to that thread
-            **({"members": list(m["members"])} if m.get("members") and not m.get("threadId") else {})}))
+            **({"members": list(m["members"])} if m.get("members") and not m.get("threadId") else {}),
+            **({"channelTarget": dict(m["channelTarget"])} if m.get("channelTarget") else {})}))
         yield str(path)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
@@ -1843,7 +1852,7 @@ def read_attachment(path):
         return f.read()
 
 
-def content(app, chat, thread, digest, files, mentions=None, members=None, subject=None):
+def content(app, chat, thread, digest, files, mentions=None, members=None, subject=None, target=None):
     """What the human approves, apart from the draft's id and version. The fingerprint is made of it, and `add`
     compares it to see whether anything changed (living.facts). A new field in here counts in both.
     Issue #731: who gets @mentioned is part of what send N approves, so a draft's mentions are in here, in order, and
@@ -1856,6 +1865,8 @@ def content(app, chat, thread, digest, files, mentions=None, members=None, subje
         out["mentions"] = list(mentions)
     if members:  # issue #948: who a new chat is made with is part of what send N approves; none keeps the old fingerprint
         out["members"] = list(members)
+    if target:  # issue #1047: the team, the channel, and a new post or the one thread; only then, as for members
+        out["channelTarget"] = dict(target)
     if app == "outlook":  # issue #944: an email's subject is part of what send N approves; only there, so others keep theirs
         out["subject"] = subject
     return out
@@ -1877,10 +1888,14 @@ def send_payload(m, cfg, verb):
             body = text.encode("utf-8")
         else:
             app, chat, thread = m.get("app"), m.get("chat"), living.thread_of(m)  # issue #978: a Jira To names the issue
+            if m.get("channelTarget"):  # issue #1047: its own field says where, and no thread id ever does
+                thread = None
+                if verb != "copy" and not spent_view:
+                    channel.refusal(cfg, m)  # asks whosaid here, so the checks under the ledger lock find the answer
             if app == "jira" and not spent_view and living.jira.two_issues(m):
                 raise Fail("%s: %s" % (m["id"], living.jira.two_issues(m)))
             # whosaid only knows Teams chats, and a copy needs no thread.
-            if adapter["format"] == "whosaid" and app == "teams" and verb != "copy" and (not isinstance(thread, str) or not thread.strip()):
+            if adapter["format"] == "whosaid" and app == "teams" and verb != "copy" and not m.get("channelTarget") and (not isinstance(thread, str) or not thread.strip()):
                 if m.get("members") and not living.stages_on_send(cfg, m):  # issue #948
                     raise Fail("whosaid makes a new chat only when OUTBOX stages the draft with drafts stage-file and "
                                "sends it with drafts send --snapshot (whosaid 1.77.0 or later): set adapter.show to "
@@ -1913,7 +1928,8 @@ def send_payload(m, cfg, verb):
     binding = {
         "id": m["id"], "revision": m.get("sendRevision"), "hash": extra.get("adapterHash", digest),
         **content(app, chat, thread, digest, files, m.get("mentions") if not extra else None,
-                  m.get("members") if not extra else None, subject=m.get("topic")), **extra,
+                  m.get("members") if not extra else None, subject=m.get("topic"),
+                  target=m.get("channelTarget") if not extra else None), **extra,
         **(living.bound_chat(cfg, app, m) if verb != "copy" and not spent_view else {}),
     }
     encoded = json.dumps([binding, living.for_app(cfg, app)["send"], adapter["show"]], sort_keys=True, separators=(",", ":")).encode()
@@ -2126,7 +2142,7 @@ def mask_preview(value):
 # Recheck the ledger version after slow reads. Preview metadata and the latest
 # approval history are read only after reacquiring the lock.
 PAYLOAD_FIELDS = ("state", "source", "whosaidCollision", "orphan", "app", "chat", "threadId",
-                  "sha", "attachments", "mentions", "sendRevision", "topic")
+                  "sha", "attachments", "mentions", "sendRevision", "topic", "channelTarget")
 
 
 @contextmanager
@@ -2241,7 +2257,7 @@ def cmd_preview(a):
 
 
 def chat_key(binding):
-    return [binding.get("app"), binding.get("threadId"), binding.get("chatId")]
+    return [binding.get("app"), binding.get("threadId"), binding.get("chatId"), binding.get("channelTarget")]
 
 
 def read_chat(mid, cfg):
@@ -2254,7 +2270,7 @@ def read_chat(mid, cfg):
         return None
     binding = send_payload(m, cfg, "preview")[0]
     own = living.for_app(cfg, binding["app"])
-    if desk.way(cfg, binding["app"], m)[0] != "send":
+    if desk.way(cfg, binding["app"], channel.unshown(m))[0] != "send":
         return None
     how, why = replies.source(own, binding["app"])
     if how is None:
@@ -2351,7 +2367,12 @@ def preview_card(mid, cfg, card, caller):
         approved = next((r for r in reversed(approvals)
                          if r.get("id") == mid and r.get("version") == shown.get("version")), None)
         needs_turn = cfg["send"]["require_typed_turn"]
-        way, reason = desk.way(cfg, binding["app"], m)
+        way, reason = desk.way(cfg, binding["app"], channel.unshown(m))
+        target = binding.get("channelTarget")
+        blind = channel.unread(target, chat if seen is not None or (chat or {}).get("why") else None) \
+            if way == "send" else None
+        if blind:  # issue #1047: a channel that can't be read goes by copy, never on a send N that checks nothing
+            way, reason = "copy", channel.cannot_read(target, blind)
         new_version = (shown.get("fingerprint") != fingerprint or shown.get("way") != way
                        or not fresh((approved or shown).get("at"))
                        or shown.get("maskedCount") != masked
@@ -2371,10 +2392,13 @@ def preview_card(mid, cfg, card, caller):
             if seen is not None:
                 shown["replies"] = seen
             m["sendPreview"] = shown
+        was_blind = shown.pop("channelUnread", None)
+        if blind:  # the list, the status and approve say the same until a new card reads it again
+            shown["channelUnread"] = blind
         if card:
             shown.update(card=way, cardCopied=desk.copied(m))
         stamp = numbers.stamp(m)
-        moved = shown.get("stamp") != stamp
+        moved = shown.get("stamp") != stamp or was_blind != blind
         shown["stamp"] = stamp
         if new_version or card or moved:
             save_ledger(ledger)
@@ -2392,6 +2416,8 @@ def preview_card(mid, cfg, card, caller):
         result["mentions"] = binding["mentions"]
     if binding.get("members"):
         result["members"] = binding["members"]
+    if target:
+        result["channelTarget"] = target
     if "subject" in binding:
         result["subject"] = binding["subject"]
     result["delivery"] = {"way": way, "reason": reason}
@@ -2399,11 +2425,14 @@ def preview_card(mid, cfg, card, caller):
         result["chatRead"] = {**(chat or {"why": "the draft changed while its chat was read"}), "base": shown.get("replies")}
         for key in ("now", "of"):
             result["chatRead"].pop(key, None)
+        if target:
+            result["chatRead"]["in"] = channel.word(target)
     if m.get("copiedAt"):
         result["copiedAt"] = m["copiedAt"]
     if m.get("sentOutside"):
         result["earlierTextSent"] = sorted(m["sentOutside"])
-    same = open_in_chat(ledger, binding["app"], binding["threadId"], binding["destination"], but=mid)
+    same = open_in_chat(ledger, binding["app"], channel.key(target) if target else binding["threadId"],
+                        binding["destination"], but=mid)
     if same:
         result["sameChat"] = [o["id"] for o in same]
     return [], (result, m, way, reason)
@@ -2769,7 +2798,8 @@ def approve_line(a, cards):
     chats = {}
     for _, row, new in done:
         approval_done(row, new)
-        first = chats.setdefault((row["app"], row.get("threadId") or row["destination"]), row)
+        first = chats.setdefault((row["app"], channel.key(row["channelTarget"]) if row.get("channelTarget")
+                                  else row.get("threadId") or row["destination"]), row)
         if first is not row and "replies" in row:  # issue #890: the first one to land is a new message in that chat
             print("NOTE send %s goes to the same chat as send %s: once one of them is sent, the chat has a new message, "
                   "so the other stops and needs a new card" % (desk.tag(row), desk.tag(first)))
@@ -2930,7 +2960,8 @@ def prepare_snapshot(stack, ap, text, files):
         receipt = snapshot / "approval.json"
         # the read behind the card (#890) and the rest of a typed line (#896) are no sender's business
         kept = {k: v for k, v in ap.items() if k not in ("replies", "typedLine")}
-        if new_chat(ap):  # issue #948: so the receipt echoes the members (whosaid drafts_sender.snapshot_approval)
+        # issues #948, #1047: so the receipt echoes the members or the channel (whosaid drafts_sender.snapshot_approval)
+        if new_chat(ap) or ap.get("channelTarget"):
             kept.setdefault("mentions", [])
         receipt.write_text(json.dumps({**kept, "body_file": str(body), "attachments": attachments}))
     except (OSError, UnicodeError):
@@ -3004,7 +3035,10 @@ def whosaid_thread(value):
 
 
 def whosaid_confirmed(result, approval, approval_file):
-    if set(result) != WHOSAID_RECEIPT_FIELDS:
+    target = approval.get("channelTarget")  # issue #1047: the result names the very place that was approved
+    if set(result) != WHOSAID_RECEIPT_FIELDS | ({"channelTarget"} if target else set()):
+        return False
+    if target and result["channelTarget"] != target:
         return False
     made = new_chat(approval)  # issue #948: the approved thread is null and the receipt names the chat the send made
     if made and not whosaid_thread(result["thread_id"]):
@@ -3014,7 +3048,8 @@ def whosaid_confirmed(result, approval, approval_file):
             and (result["mid"] is None or isinstance(result["mid"], str) and receipt_message_id(result["mid"]) is not None)
             and all(result[key] is True for key in ("ok", "sent", "box_emptied", "message_shown"))
             and result["id"] == approval["id"] and result["chat"] == approval["destination"]
-            and (made or result["thread_id"] == approval["threadId"]) and result["hash"] == approval["hash"]
+            and (made or result["thread_id"] == (target["channelId"] if target else approval["threadId"]))
+            and result["hash"] == approval["hash"]
             and isinstance(result["target"], str) and result["target"]
             and isinstance(result["title"], str)
             and isinstance(result["attempt_at"], str) and parse_iso(result["attempt_at"]) is not None):
@@ -3022,9 +3057,10 @@ def whosaid_confirmed(result, approval, approval_file):
     echoed = result["approval"]
     if not isinstance(echoed, dict):
         return False
-    if made:
-        # A new chat takes only the whole echo: the chat binding with a null thread and exactly the approved members,
-        # as whosaid 1.77.0 echoes a receipt with members and mentions (prepare_snapshot always writes mentions for it)
+    if made or target:
+        # A new chat or a channel takes only the whole echo: the chat binding with a null thread and exactly the approved
+        # members, as whosaid 1.77.0 echoes a receipt with members and mentions (prepare_snapshot always writes mentions for it);
+        # for a channel the approved channelTarget in their place
         session = echoed.get("session")
         if "session" not in echoed or session is not None and not (isinstance(session, str) and session):
             return False
@@ -3032,7 +3068,7 @@ def whosaid_confirmed(result, approval, approval_file):
         expected.update(file=os.path.abspath(approval_file), session=session, threadId=None, app=approval["app"],
                         destination=approval["destination"], bodyHash=approval["bodyHash"],
                         mentions=list(approval.get("mentions") or []), attachments=approval["attachments"],
-                        members=list(approval["members"]))
+                        **({"channelTarget": target} if target else {"members": list(approval["members"])}))
         return echoed == expected
     # Some wrappers forward only the original three approval fields. The
     # outer receipt still has to bind draft, destination, thread and hash.
@@ -3053,17 +3089,24 @@ def whosaid_confirmed(result, approval, approval_file):
     return echoed == expected
 
 
+COPIES_POSTED = re.compile(r"(?:(?:Send|Post|Reply) )?posted ([1-9]\d*) copies(?: of the message\..*)?")
+
+
 def whosaid_copies(out, approval, approval_file):
     """N when whosaid (1.66.0) says this approved send posted N >= 2 copies: exit 3, result unconfirmed, ok false, sent
-    true, mid null, error "posted N copies", bound to this approval like a confirmed receipt. Else None. The message went
+    true, mid null, error "posted N copies" or "Send posted N copies of the message. ..." (Post or Reply for a channel),
+    retry false when it is there, bound to this approval like a confirmed receipt. Else None. The message went
     out, so the draft is sent and never sent again; the extra copies are the human's to clean up."""
     try:
         result = json.loads(out, object_pairs_hook=unique_receipt)
     except (ValueError, RecursionError):
         return None
-    if not (isinstance(result, dict) and set(result) == WHOSAID_RECEIPT_FIELDS | {"error"}):
+    fields = WHOSAID_RECEIPT_FIELDS | {"error"} | ({"channelTarget"} if approval.get("channelTarget") else set())
+    if isinstance(result, dict) and result.get("retry") is False:
+        del result["retry"]
+    if not (isinstance(result, dict) and set(result) == fields):
         return None
-    copies = re.fullmatch(r"posted ([1-9]\d*) copies", result["error"]) if isinstance(result["error"], str) else None
+    copies = isinstance(result["error"], str) and COPIES_POSTED.fullmatch(result["error"])
     if not (copies and int(copies[1]) >= 2 and type(result["exit"]) is int and result["exit"] == 3
             and result["result"] == "unconfirmed" and result["ok"] is False and result["sent"] is True
             and result["mid"] is None):
@@ -3085,6 +3128,8 @@ def confirmed_message(out, adapter_format, approval, approval_file):
         if whosaid_confirmed(result, approval, approval_file):
             # From whosaid 1.66.0 mid names the one posted copy (issue #595); before, it is null.
             return receipt_message_id(result["mid"])
+        if approval.get("channelTarget"):  # issue #1047: only the receipt that names the approved place counts
+            raise Fail("send adapter did not confirm delivery to the approved channel")
         ids = set()
         confirmed = False
         threads = [v for k, v in result.items() if k in RECEIPT_THREAD]
@@ -3296,6 +3341,8 @@ def check_replies(a, cfg, staged=False):
             stop = {"unread": str(e)}
     if stop is None:
         return ap["approval"], time.time()
+    if ap.get("channelTarget"):
+        stop["in"] = channel.word(ap["channelTarget"])
     with checked_payload(a.id, cfg, "send") as (d, m, (_binding, _text, _files, fingerprint)):
         # Another send may have spent it meanwhile: then its own message is what looks new here, and this raises.
         shown = m.get("sendPreview") or {}
@@ -3405,7 +3452,8 @@ def cmd_send(a):
                            "approval still counts, so run it again")
             receipt, lease_fd = prepare_snapshot(snapshot, ap, text, files)
             # issue #778: the sent text for the read-back, written before the approval is spent
-            check = delivered.plan(cfg, binding["app"], a.id, text, binding.get("mentions"), now())
+            check = None if binding.get("channelTarget") else delivered.plan(  # #1047: it reads chats only
+                cfg, binding["app"], a.id, text, binding.get("mentions"), now())
             if check is not None:
                 check["thread"] = binding.get("threadId")
             record_approval({**ap, "used": True})
@@ -3743,6 +3791,13 @@ def main(argv=None):
     x.add_argument("--member", action="append",
                    help="a Teams chat that doesn't exist yet: each member but the human, by the id the chat lists; "
                         "repeat for each, and leave out --thread (#948)")
+    x.add_argument("--channel-id", help="a Teams channel instead of a chat (#1047): the channel's id (19:...@thread.tacv2), "
+                                        "with --team, --channel, --chat \"TEAM > CHANNEL\", and --new-post or --reply-to")
+    x.add_argument("--team", help="the channel's team, as Teams shows it")
+    x.add_argument("--channel", help="the channel's name, as Teams shows it")
+    where = x.add_mutually_exclusive_group()
+    where.add_argument("--new-post", action="store_true", help="start a new post in the channel")
+    where.add_argument("--reply-to", metavar="ROOT-ID", help="reply in the thread under this post: the root post's message id")
     attachments = x.add_mutually_exclusive_group()
     attachments.add_argument("--attachment", action="append")
     attachments.add_argument("--clear-attachments", action="store_true")
@@ -3865,6 +3920,7 @@ def main(argv=None):
 
 
 living.bind(globals())
+channel.bind(globals())
 ips.bind(globals())
 delivered.bind(globals())
 replies.bind(globals())
