@@ -12,6 +12,9 @@ import unittest
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lane_env import run_as_person
+
+run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
 from no_host_tick import no_host_tick
 from own_tmux import guard_own_tmux, kill_own_tmux, reap_dead_owners
 

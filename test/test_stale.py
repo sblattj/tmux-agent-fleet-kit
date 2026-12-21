@@ -12,6 +12,11 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lane_env import run_as_person  # noqa: E402
+
+run_as_person()  # issue #1034: these tests answer as the human or DECIDE, so no lane may be above them
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
