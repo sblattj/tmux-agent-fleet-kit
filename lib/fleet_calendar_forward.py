@@ -359,6 +359,7 @@ def load_state():
             "fullAt": d.get("fullAt"), "last": d.get("last"),
             **({"held": d["held"]} if isinstance(d.get("held"), dict) else {}),
             **({"lastErrors": C.kept_errors(d)} if C.kept_errors(d) else {}),
+            **({"lastRunError": C.kept_entry(d.get("lastRunError"))} if C.kept_entry(d.get("lastRunError")) else {}),
             **({"refused": d["refused"]} if isinstance(d.get("refused"), str) else {})}
 
 
@@ -377,6 +378,25 @@ def locked():
             yield False
             return
         yield True
+
+
+def note_failure(st, what, at=None):
+    """The run's own last failure (#1036). WHAT is one of the kit's fixed words: never a peer's text, a path or an
+    exception's message."""
+    st["lastRunError"] = {"error": what, "at": C.iso(C.now() if at is None else at)}
+
+
+def keep_failure(what):
+    """note_failure for a run that ended before it read its state. An unreadable state file is left as it is: a new one
+    would lose what it holds."""
+    try:
+        with locked() as got:
+            if got:
+                st = load_state()
+                note_failure(st, what)
+                save_state(st)
+    except (OSError, ValueError):
+        pass
 
 
 HOLD_FIRST_S, HOLD_MAX_S = 600, 3600
@@ -412,6 +432,8 @@ def settle_pending(st, at=None):
             tries = (st.get("held") or {}).get("tries", 0) + 1
             st["held"] = {"until": C.iso(at + min(HOLD_MAX_S, HOLD_FIRST_S * 2 ** (tries - 1))), "tries": tries,
                           "reason": plain(meta["detail"])}
+        if state == "failed":
+            note_failure(st, "transfer failed", at)
         if state != "delivered":
             for u in uids if isinstance(uids, list) else []:
                 ev = st["events"].get(u)
@@ -511,12 +533,25 @@ def skipped(why):
 
 
 def run(dry_run=False):
+    def failed(what):
+        if not dry_run:
+            keep_failure(what)
+
+    try:
+        return _start(dry_run, failed)
+    except Exception as e:
+        failed("crashed (%s)" % type(e).__name__)
+        raise
+
+
+def _start(dry_run, failed):
     import fleet_inbox as I
     import fleet_relay as R
     try:
         cfg = I.forward_config(I.config_path())
     except I.ConfigError as e:
         print("calendar forward: inbox config unreadable: %s" % e, file=sys.stderr)
+        failed("inbox config unreadable")
         return 2
     if not cfg["enabled"]:
         return skipped("off ([calendar_forward] enabled = true in inbox.toml turns it on)")
@@ -524,12 +559,13 @@ def run(dry_run=False):
     primary, label = R.split_ref(cfg["primary"])
     if label and label not in R.relays():
         print("calendar forward: primary %s: this fleet is on no relay %s" % (cfg["primary"], label), file=sys.stderr)
+        failed("no such relay")
         return 1
     with R.on_relay(label):
-        return _run(cfg, primary, dry_run)
+        return _run(cfg, primary, dry_run, failed)
 
 
-def _run(cfg, primary, dry_run):
+def _run(cfg, primary, dry_run, failed_run):
     import fleet_inbox as I
     import fleet_relay as R
     if not os.path.exists(R.config_path()):
@@ -538,12 +574,14 @@ def _run(cfg, primary, dry_run):
         rcfg = R.load_config()
     except R.RelayError as e:
         print("calendar forward: relay.json: %s" % C.short_error(e), file=sys.stderr)
+        failed_run("relay config unreadable")
         return 1
     me = rcfg["self"]["name"]
     if primary == me:
         return skipped("this fleet is the primary fleet")
     if primary not in rcfg["peers"]:
         print("calendar forward: primary fleet %s is not a relay peer (fleet relay peer ...)" % primary, file=sys.stderr)
+        failed_run("primary is not a relay peer")
         return 1
     with locked() as got:
         if not got:
@@ -564,6 +602,9 @@ def _run(cfg, primary, dry_run):
             sources = read_sources(icfg, switches)
         except Exception as e:  # the accepted list unreadable: send nothing
             print("calendar forward: cannot read the sources: %s" % type(e).__name__, file=sys.stderr)
+            if not dry_run:
+                note_failure(st, "sources unreadable")
+                save_state(st)
             return 1
         failed = sum(1 for s in sources.values() if not s["ok"])
         new = {n: s["failure"] for n, s in sources.items() if "failure" in s}
@@ -598,6 +639,8 @@ def _run(cfg, primary, dry_run):
                     meta = RF.send_file(lane, "INBOX@%s" % R.exact(R.ref(primary)), [fp])
                 except ValueError as e:
                     print("calendar forward: not sent: %s" % C.short_error(e), file=sys.stderr)
+                    note_failure(st, "send failed")
+                    save_state(st)
                     return 1
                 xfer = meta["xfer"]
             finally:
@@ -608,6 +651,7 @@ def _run(cfg, primary, dry_run):
                 R.send(lane, "INBOX@%s" % R.exact(R.ref(primary)), notice)
             except ValueError as e:
                 print("calendar forward: file queued, notice not sent: %s" % C.short_error(e), file=sys.stderr)
+                note_failure(st, "notice not sent")
         for uid, ch in changes.items():
             if ch is None:
                 st["events"].pop(uid, None)
@@ -641,6 +685,15 @@ def status():
         len(st["pending"]), "; last run %s sent %s" % (last.get("at"), last.get("sent")) if last else ""))
     for line in C.failure_lines(st.get("lastErrors") or {}):
         print(line)
+    import fleet_mesh as mesh
+    try:  # read directly: the schedule's own reader makes its directory, and status writes nothing
+        with open(os.path.join(mesh.state_dir(), "schedule", "calendar-forward.json"), encoding="utf-8") as f:
+            stop = C.kept_entry(json.load(f).get("lastStop"))
+    except (OSError, ValueError, AttributeError, RecursionError):
+        stop = None
+    for e in (C.kept_entry(st.get("lastRunError")), stop):
+        if e:
+            print(C.failure_line("calendar forward", e))
     st = json.loads(json.dumps(st))  # what the next run will find, worked out on a copy: status writes nothing
     held = st.get("held")
     try:

@@ -327,31 +327,39 @@ def kept_error(err, at):
     return {"error": what, "at": iso(at)}
 
 
+def kept_entry(e):
+    """A well-formed {"error", "at"} of a kept failure, or None."""
+    if isinstance(e, dict) and isinstance(e.get("error"), str) and parse_time(e.get("at")) is not None:
+        return {"error": e["error"], "at": e["at"]}
+    return None
+
+
 def kept_errors(doc):
     """The well-formed lastErrors of a busy.json or forward-state.json document; {} for an older file."""
     got = doc.get("lastErrors") if isinstance(doc, dict) else None
-    return {n: {"error": e["error"], "at": e["at"]} for n, e in (got.items() if isinstance(got, dict) else ())
-            if isinstance(e, dict) and isinstance(e.get("error"), str) and parse_time(e.get("at")) is not None}
+    return {n: kept_entry(e) for n, e in (got.items() if isinstance(got, dict) else ()) if kept_entry(e)}
 
 
-def last_errors(filename):
-    """kept_errors of calendar/FILENAME; {} when it is missing or unreadable."""
+def read_state(filename):
+    """calendar/FILENAME as a dict; {} when it is missing or unreadable."""
     try:
         with open(os.path.join(busy_dir(), filename), encoding="utf-8") as f:
-            return kept_errors(json.load(f))
+            doc = json.load(f)
     except (OSError, ValueError, RecursionError):
         return {}
+    return doc if isinstance(doc, dict) else {}
 
 
-def failure_lines(errors, at=None):
-    at = now() if at is None else at
-    out = []
-    for n, e in sorted(errors.items()):
-        s = max(0, int(at - parse_time(e["at"])))
-        age = "%ds" % s if s < 60 else "%dm" % (s // 60) if s < 3600 else \
-            "%dh" % (s // 3600) if s < 86400 else "%dd" % (s // 86400)
-        out.append("calendar source %s: last failed %s ago (%s): %s" % (n, age, e["at"], e["error"]))
-    return out
+def failure_line(label, e, at=None):
+    """`LABEL: last failed AGE ago (AT): ERROR` for a kept_entry."""
+    s = max(0, int((now() if at is None else at) - parse_time(e["at"])))
+    age = "%ds" % s if s < 60 else "%dm" % (s // 60) if s < 3600 else \
+        "%dh" % (s // 3600) if s < 86400 else "%dd" % (s // 86400)
+    return "%s: last failed %s ago (%s): %s" % (label, age, e["at"], e["error"])
+
+
+def failure_lines(errors):
+    return [failure_line("calendar source %s" % n, e) for n, e in sorted(errors.items())]
 
 
 def event_key(item_id):
@@ -387,7 +395,7 @@ def cmd_busy(argv):
     cfg, switches = I.load_config(I.config_path())
     names = calendar_sources(cfg, switches)
     path = busy_path()
-    last = last_errors("busy.json")
+    last = kept_errors(read_state("busy.json"))
     if not names:
         if os.path.exists(path):  # a source went away: say unknown, never leave an old answer standing
             os.makedirs(busy_dir(), mode=0o700, exist_ok=True)
@@ -516,8 +524,8 @@ def refuses_file(path):
 _TEXT_MARKS = (re.compile(r'"kind"\s*:\s*"calendar"'),
                re.compile(r"\bcalendar (?:\d{4}-\d{2}-\d{2} |busy until |free now|unknown at )"),
                re.compile(r'"busy"\s*:\s*\[.*"generatedAt"|"generatedAt".*"busy"\s*:\s*\[', re.S),
-               re.compile(r"\bcalendar source \S+: last failed "),
-               re.compile(r'"lastErrors"\s*:\s*\{\s*"'),
+               re.compile(r"\bcalendar (?:source \S+|forward|read job): last failed "),
+               re.compile(r'"(?:lastErrors|lastRunError|lastStop)"\s*:\s*\{\s*"'),
                re.compile(r"\bCAL-CONFLICT(?:-CLEAR)? cc-[0-9a-f]{12}\b"))
 
 
