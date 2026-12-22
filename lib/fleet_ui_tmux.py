@@ -190,7 +190,9 @@ class ChatView:
 
 def run_fleet(args):
     try:
-        p = subprocess.run([fleet_bin()] + args, capture_output=True, text=True, timeout=120)
+        # issue #1052: a panel redraws on a timer, so what it lists is never counted as shown to the human
+        p = subprocess.run([fleet_bin()] + args, capture_output=True, text=True, timeout=120,
+                           env=dict(os.environ, FLEET_NOT_SHOWN="1"))
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, "ERROR: %s" % e
     text = check_output_text(p.stdout)

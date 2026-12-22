@@ -6245,7 +6245,7 @@ def decision_equivalence(row):
             {k: v for k, v in subject.items() if k not in ("pinnedAt", "updatedAt", "kind")},
             row.get("claims") or [], row.get("verified") or [], row.get("allow"),
             row.get("watch"), row.get("external"), row.get("ttl"), row.get("recheckAfter"),
-            source if source != row.get("from") else None, bool(row.get("sendApproval")),
+            row.get("followUpTo"), source if source != row.get("from") else None, bool(row.get("sendApproval")),
             is_send_call(row), row.get("outboxDraftId"), row.get("urgent") is True)
 
 
@@ -6327,6 +6327,18 @@ def _same_lane_open(rows, rec):
     return None
 
 
+def _answered_parent(rows, did):
+    """Issue #1052: the ID of the answered call a follow-up grew out of. The store decides, not the asker's words."""
+    parent = _find_row(rows, did)
+    if parent is None:
+        raise Refused("followUpTo: there is no call %s; nothing was written. Leave it out for a call that stands alone"
+                      % did)
+    if parent.get("status") not in ("answered", "answered-elsewhere") or not parent.get("answer"):
+        raise Refused("followUpTo: %s is %s, not answered, so nothing can follow from its answer yet; nothing was "
+                      "written" % (parent["id"], parent.get("status") or "open"))
+    return parent["id"]
+
+
 def append_decision(rec, *, desk_item=None, join=False, notice=False):
     """Append a row under the lock. Tabling may restore an existing desk item under its own id."""
     identified = join and not rec.get("id") and _decision_identified(rec)
@@ -6342,6 +6354,8 @@ def append_decision(rec, *, desk_item=None, join=False, notice=False):
 
     def go(rows, damaged):
         want = rec.get("id")
+        if rec.get("followUpTo") and not want:
+            rec["followUpTo"] = _answered_parent(rows, rec["followUpTo"])
         if want:
             logged, damaged_log = _decision_log()
             desk = decision_desk_items()
@@ -6396,7 +6410,10 @@ def append_decision(rec, *, desk_item=None, join=False, notice=False):
         rec.clear()
         rec.update(out)
         return out
-    return _with_decisions(go, with_damage=True)
+    saved = _with_decisions(go, with_damage=True)
+    import fleet_call_labels  # issue #1052: lazy, it imports this module
+    fleet_call_labels.start(saved.get("at"))
+    return saved
 
 
 class NotALane(ValueError):
@@ -6581,6 +6598,11 @@ def _open_fields(args, rec):
     summary = clean_summary(args.get("summary"))  # issue #996
     if summary:
         rec["summary"] = summary
+    parent = args.get("followUpTo")
+    if parent not in (None, ""):  # issue #1052: checked against the store when the row is written
+        if not isinstance(parent, str) or not re.fullmatch(r"\s*[Qq]?\d+\s*", parent):
+            raise ValueError("`followUpTo` must be the ID of one answered call, e.g. Q12 (got %r)" % (parent,))
+        rec["followUpTo"] = "Q" + parent.strip().lstrip("Qq")
     send_approval = args.get("sendApproval")
     if send_approval is not None and not isinstance(send_approval, bool):
         raise ValueError("`sendApproval` must be true or false")
@@ -7502,11 +7524,20 @@ def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=No
                 row["answerLogDamageBefore"] = damage
 
 
-def reopen_decision(row, stamp=None):
-    """Reopen a locked row, retaining the answer history and clearing active proof."""
+def reopen_decision(row, stamp=None, why=None):
+    """Reopen a locked row, retaining the answer history and clearing active proof. The history keeps how the call was
+    closed and why it is asked again (issue #1052), for the BACK label."""
     if row.get("answer") is not None or row.get("answeredAt") is not None:
-        row.setdefault("earlierAnswers", []).append(
-            {"answer": row.get("answer"), "answeredAt": row.get("answeredAt"), "reopenedAt": stamp or now()})
+        earlier = {"answer": row.get("answer"), "answeredAt": row.get("answeredAt"), "reopenedAt": stamp or now()}
+        try:  # an amendment may be in the log only
+            earlier["answer"] = (effective_answer_row(row) or row).get("answer")
+        except (OSError, ValueError):
+            pass
+        if row.get("status"):
+            earlier["status"] = row["status"]
+        if why:
+            earlier["why"] = why
+        row.setdefault("earlierAnswers", []).append(earlier)
     clear_decision_answer_fields(row)
     row.update(status="open", answer=None, answeredAt=None)
 
@@ -8914,6 +8945,8 @@ TOOLS = [
                              "NUMBER on the draft card); else false, OUTBOX wording or recipient questions "
                              "included"},
               "outboxDraftId": {"type": "string", "description": "OUTBOX draft of this send call"},
+              "followUpTo": {"type": "string", "description": "ID of the answered call this one grew out of (Q12); "
+                             "refused unless that call is answered"},
               "claims": CLAIMS_SCHEMA,
               "verified": {"type": "array", "description": "Your refute pass over the claims, before opening: "
                            "claim is an id (c1) or its text, how the command or quote that checked it. Any refuted "

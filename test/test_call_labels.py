@@ -46,12 +46,12 @@ class Shown:
     def __init__(self, since=T0 - HOUR):
         self.shown = {"since": iso(since), "calls": {}}
 
-    def draw(self, row, hours, on_screen=()):
-        self.shown = labels.add_showings(self.shown, [row], T0 + hours * HOUR, on_screen)
+    def draw(self, row, hours):
+        self.shown = labels.add_showings(self.shown, [row], T0 + hours * HOUR)
         return self
 
-    def label(self, row, hours, *others, on_screen=()):
-        return labels.call_label(row, labels.index([row, *others]), self.shown, T0 + hours * HOUR, on_screen)
+    def label(self, row, hours, *others):
+        return labels.call_label(row, labels.index([row, *others]), self.shown, T0 + hours * HOUR)
 
 
 class LabelRule(unittest.TestCase):
@@ -70,15 +70,24 @@ class LabelRule(unittest.TestCase):
         record.draw(row, 0.2)
         self.assertEqual(json.dumps(record.shown), once)
         self.assertEqual(record.label(row, 0.2)["kind"], "new")
-        self.assertEqual(json.dumps(record.draw(row, 5, on_screen=["Q10"]).shown), once)
-        self.assertEqual(record.label(row, 5, on_screen=["Q10"])["kind"], "new")
-        self.assertEqual(record.label(row, 5)["kind"], "seen")
+        self.assertEqual(record.label(row, 0.6)["kind"], "seen")
 
     def test_draws_every_twenty_minutes_do_not_stay_one_showing(self):
         row, record = call(), Shown()
         for step in range(7):
             record.draw(row, step / 3)
         self.assertEqual(record.shown["calls"]["Q10"]["n"], 4)
+
+    def test_a_view_that_redraws_itself_counts_once_until_the_human_types(self):
+        row, shown = call(), {"since": iso(T0 - HOUR), "calls": {}}
+        for step in range(20):
+            shown = labels.add_showings(shown, [row], T0 + step * HOUR / 2, redraw=True)
+        self.assertEqual(shown["calls"]["Q10"]["n"], 1)
+        typed = dict(shown, typed=iso(T0 + 11 * HOUR))
+        self.assertEqual(labels.add_showings(typed, [row], T0 + 11.1 * HOUR, redraw=True)["calls"]["Q10"]["n"], 2)
+        self.assertEqual(labels.add_showings(typed, [row], T0 + 12 * HOUR, redraw=True)["calls"]["Q10"]["n"], 1)
+        changed = labels.add_showings(shown, [revised(row, question="Which shade?")], T0 + 12 * HOUR, redraw=True)
+        self.assertEqual((changed["calls"]["Q10"]["n"], changed["calls"]["Q10"]["rev"]), (1, 2))
 
     def test_changed_says_what_changed_since_the_last_showing(self):
         row, record = call(), Shown()
@@ -119,7 +128,7 @@ class LabelRule(unittest.TestCase):
         row, record = call(earlierAnswers=[entry]), Shown()
         got = record.label(row, 1)
         self.assertEqual(got["label"], "BACK")
-        self.assertEqual(got["line"], 'you answered "a: red" on 2030-01-02 09:00 UTC; asked again: red is sold out')
+        self.assertEqual(got["line"], 'you answered this: "a: red" on 2030-01-02 09:00 UTC; asked again: red is sold out')
         record.draw(row, 1)
         self.assertEqual(record.label(row, 5)["label"], "BACK")
         self.assertIn('; since you last saw it: the question said',

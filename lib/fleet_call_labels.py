@@ -14,11 +14,13 @@ A drawer calls labels(rows) for its open rows, draws, and then, only when reache
 The showings are in $FLEET_STATE/decisions-shown.json, never in the row: decision_version, the view receipts and the
 page's file watch read the row and must not move because a call was drawn.
 
-  {"since": ISO, "calls": {"Q12": {"n", "rev", "at", "before": {"n", "rev"}}}}
+  {"since": ISO, "typed": ISO, "calls": {"Q12": {"n", "rev", "at", "before": {"n", "rev"}}}}
 
 n: showings of this version. at: the newest counted one. before: n and rev as they were before it. The same version
-drawn again within WINDOW of `at`, or on a card that never left the pane, is a redraw: it adds nothing and keeps the
-label of that showing, so NEW doesn't turn into SEEN BEFORE under the human's eyes.
+drawn again within WINDOW of `at` is a redraw: it adds nothing and keeps the label of that showing, so NEW doesn't turn
+into SEEN BEFORE under the human's eyes. typed: when the human last typed something at the desk. The desk also redraws
+its cards when a lane or a timer wakes it, with nobody looking, so a card counts there the first time its version is
+drawn, and after that only within TYPED of the human's own input.
 """
 import datetime
 import fcntl
@@ -38,7 +40,9 @@ import fleet_stale as stale  # noqa: E402
 
 SHOWN_FILE = "decisions-shown.json"
 WINDOW = datetime.timedelta(minutes=30)
+TYPED = datetime.timedelta(minutes=10)
 KEEP = datetime.timedelta(days=90)  # a call not shown for this long loses its record
+NOT_SHOWN = "FLEET_NOT_SHOWN"  # set by a caller that redraws on a timer; it can only refuse a count
 ANSWERED = ("answered", "answered-elsewhere")
 CLIP = 100  # characters of an answer or an option quoted in a line
 NOT_COUNTED = "earlier showings weren't counted"
@@ -46,31 +50,33 @@ NOT_COUNTED = "earlier showings weren't counted"
 
 # ---------------------------------------------------------------- the label
 
-def call_label(row, store=None, shown=None, now=None, on_screen=()):
+def call_label(row, store=None, shown=None, now=None):
     """The label of one call: {"kind", "label", "short", "line"}. `store` is index(rows), `shown` is load(). `label` goes
-    in front of the call, `line` (or None) under it, `short` is the label for a one-line list. on_screen: ids that never left the pane. Writes nothing."""
+    in front of the call, `line` (or None) under it, `short` is the label for a one-line list. Writes nothing."""
     store, shown, now = store or index(()), shown or {}, now or stale.utcnow()
-    seen = _seen(row, shown, now, on_screen)
+    seen = _seen(row, shown, now)
     change = _changes(row, seen["rev"]) if seen else ""
     follow = _follow_up(row, store)
     back = _back(row, store)
     if back:
         return _out("back", "BACK", "; ".join(filter(None, [
-            back, change and "since you last saw it: " + change, follow and follow[0] + ", " + follow[1]])))
+            back, change and "since you last saw it: " + change, follow and not re.search(r"\b%s\b" % re.escape(follow[2]), back)
+            and follow[0] + ", " + follow[1]])))
     tail = "; follow-up to %s, %s" % (follow[2], follow[1]) if follow else ""
     if change:
         return _out("changed", "CHANGED (%s version)" % _nth(revisions.current_rev(row)),
-                    "since you last saw it: " + change + tail)
+                    "since you last saw it: " + change + tail, "CHANGED v%d" % revisions.current_rev(row))
     if seen:
         n, least = seen["n"], _uncounted(row, shown)
         return _out("seen", "SEEN BEFORE", "same question (shown %s%d time%s, not answered yet)%s" % (
             "at least " if least else "", n, "" if n == 1 else "s", tail),
             "SEEN BEFORE %dx%s" % (n, "+" if least else ""))
     if follow:
-        return _out("follow-up", follow[0], follow[1])
+        return _out("follow-up", follow[0], follow[1], "FOLLOW-UP " + follow[2])
     if _uncounted(row, shown):
         at = stale.parse_iso(row.get("at"))
-        return _out("unknown", "OPEN SINCE " + at.strftime("%Y-%m-%d") if at else "OPEN, date unknown", NOT_COUNTED)
+        return _out("unknown", "OPEN SINCE " + at.strftime("%Y-%m-%d") if at else "OPEN, date unknown", NOT_COUNTED,
+                    "OPEN SINCE " + at.strftime("%m-%d") if at else "OPEN")
     return _out("new", "NEW")
 
 
@@ -99,6 +105,11 @@ def _uncounted(row, shown):
     return bool(since and (at is None or at < since))
 
 
+def text(label):
+    """`LABEL: line`, or the label alone. What a card and `ll` print above the call."""
+    return label["label"] + (": " + label["line"] if label["line"] else "")
+
+
 class index:
     """The store rows a label may refer to. answer(row) is the current answer text of a closed call; None when it has
     none or it can't be verified."""
@@ -111,7 +122,7 @@ class index:
                 continue
             self.by_id[row["id"]] = row
         for row in self.by_id.values():
-            for alias in row.get("aliases") or []:
+            for alias in row["aliases"] if isinstance(row.get("aliases"), list) else ():
                 if isinstance(alias, str):
                     self.by_id.setdefault(alias, row)
         for row in list(self.by_id.values()):
@@ -142,7 +153,7 @@ def _back(row, store):
             continue
         # A row reopened before #1052 has no status: the words are kept, but not whose they were.
         return "%s %s%s; asked again: %s" % (
-            "you answered" if status else "answered before:", _quote(entry["answer"]), _when(entry.get("answeredAt")),
+            "you answered this:" if status else "answered before:", _quote(entry["answer"]), _when(entry.get("answeredAt")),
             _plain(entry.get("why")) or "no reason was kept")
     at = stale.parse_iso(row.get("at"))
     if row.get("splitFrom") or not at or not _question(row):
@@ -250,22 +261,24 @@ def _count(entry):
     return all(type(entry.get(key)) is int and entry[key] > 0 for key in ("n", "rev"))
 
 
-def _redraw(row, entry, now, on_screen):
+def _redraw(row, entry, now):
     """Whether drawing the call now repeats its last counted showing."""
     at = stale.parse_iso(entry.get("at"))
-    return bool((row["id"] in on_screen or at and now - at < WINDOW) and not _changes(row, entry["rev"]))
+    return bool(at and now - at < WINDOW and not _changes(row, entry["rev"]))
 
 
-def _seen(row, shown, now, on_screen=()):
+def _seen(row, shown, now):
     """{"n", "rev"} as of the last showing before the current one, or None."""
     entry = _record_of(row, shown)
-    if entry and _redraw(row, entry, now, on_screen):
+    if entry and _redraw(row, entry, now):
         entry = entry.get("before")
     return entry if isinstance(entry, dict) and _count(entry) else None
 
 
-def add_showings(shown, rows, now, on_screen=()):
-    """`shown` with one draw of `rows` added. Pure."""
+def add_showings(shown, rows, now, redraw=False):
+    """`shown` with one draw of `rows` added. Pure. redraw: the view may be drawn again without the human asking."""
+    typed = stale.parse_iso(shown.get("typed"))
+    asked = not redraw or bool(typed and now - typed < TYPED)
     stamp, calls = stale.iso(now), {}
     for cid, entry in (shown.get("calls") or {}).items():
         at = stale.parse_iso(entry.get("at")) if isinstance(entry, dict) else None
@@ -273,12 +286,14 @@ def add_showings(shown, rows, now, on_screen=()):
             calls[cid] = entry
     for row in rows:
         entry = _record_of(row, dict(shown, calls=calls))
-        if entry and _redraw(row, entry, now, on_screen):
+        if entry and _redraw(row, entry, now):
             continue
         same = entry and not _changes(row, entry["rev"])
+        if same and not asked:
+            continue
         calls[row["id"]] = {"n": entry["n"] + 1 if same else 1, "rev": revisions.current_rev(row), "at": stamp,
                             **({"before": {"n": entry["n"], "rev": entry["rev"]}} if entry else {})}
-    return {"since": shown.get("since") or stamp, "calls": calls}
+    return dict(shown, since=shown.get("since") or stamp, calls=calls)
 
 
 def shown_path():
@@ -297,7 +312,7 @@ def load(now=None):
     return {"since": stale.iso(now or stale.utcnow()), "calls": {}}
 
 
-def labels(rows, store_rows, now=None, on_screen=()):
+def labels(rows, store_rows, now=None):
     """{id: call_label} for `rows`. store_rows: every store row, for earlier and parent calls. Reads, never writes."""
     now, amendments = now or stale.utcnow(), []
 
@@ -311,7 +326,7 @@ def labels(rows, store_rows, now=None, on_screen=()):
     shown, store, out = load(now), index(store_rows, answer), {}
     for row in rows:
         try:
-            out[row["id"]] = call_label(row, store, shown, now, on_screen)
+            out[row["id"]] = call_label(row, store, shown, now)
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError):  # a damaged row still draws
             out[row["id"]] = _out("unknown", "OPEN", "its history can't be read")
     return out
@@ -319,7 +334,9 @@ def labels(rows, store_rows, now=None, on_screen=()):
 
 def reached_human():
     """Whether what this process prints is put in front of the human: DECIDE's own commands, or a shell with no lane name
-    that prints to a terminal. A lane, a side run, a pipe and a polled panel are not."""
+    that prints to a terminal. A lane, a side run, a pipe and a polled panel (it sets NOT_SHOWN) are not."""
+    if os.environ.get(NOT_SHOWN):
+        return False
     if not mesh.human_caller(allow_decide=True):
         return False
     try:
@@ -328,10 +345,12 @@ def reached_human():
         return False
 
 
-def record(rows, now=None, on_screen=()):
-    """Count one draw of `rows`. Call it after the draw, and only when the human saw it. Never raises and never waits
-    long: a showing that can't be saved is not counted. Returns whether it was saved."""
-    if not rows:
+def record(rows, now=None, redraw=False, typed=False):
+    """Count one draw of `rows`. Call it after the draw, and only when the human saw it. redraw: this view also draws
+    itself again when nobody asked (the desk's cards). typed: the human typed this command; with no rows it only notes
+    that. Never raises and never waits long: a showing that can't be saved is not counted. Returns whether it was
+    saved."""
+    if not rows and not typed:
         return False
     try:
         now = now or stale.utcnow()
@@ -339,7 +358,7 @@ def record(rows, now=None, on_screen=()):
             if not held:
                 return False
             shown = load(now)
-            after = add_showings(shown, rows, now, on_screen)
+            after = add_showings(dict(shown, typed=stale.iso(now)) if typed else shown, rows, now, redraw)
             if after != shown or not os.path.exists(shown_path()):
                 mesh._atomic_write(shown_path(), json.dumps(after) + "\n")
         return True

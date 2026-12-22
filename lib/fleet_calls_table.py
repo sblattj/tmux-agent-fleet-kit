@@ -44,6 +44,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import fleet_call_labels as call_labels  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_stale as stale  # noqa: E402
 
@@ -305,12 +306,28 @@ def desk_closed_reason(cid, goal_path):
     return None
 
 
-def calls(warnings=None):
-    warnings = warnings if warnings is not None else set()
+def _listing(warnings, drawn, entry):
+    """What ll, lc and lr list: entry(row, now, roster) per open call with its label (issue #1052), and the hidden ids.
+    `drawn` collects the listed rows by id, for count_showing."""
     rows = display_rows(warnings)
     hide = set(closed_on_desk(rows, warnings))
-    roster = _roster()
-    return [call_entry(r, roster=roster) for r in open_rows(rows) if r.get("id") not in hide], sorted(hide)
+    listed = [r for r in open_rows(rows) if r.get("id") not in hide]
+    now, roster, labels = stale.utcnow(), _roster(), call_labels.labels(listed, rows)
+    if drawn is not None:
+        drawn.update({r["id"]: r for r in listed})
+    return [dict(entry(r, now, roster), callLabel=labels[r["id"]]) for r in listed], sorted(hide)
+
+
+def count_showing(entries, drawn):
+    """Issue #1052: count a printed list as shown, when it was printed for the human. A list on a timer or --json never
+    gets here."""
+    if call_labels.reached_human():
+        sys.stdout.flush()
+        call_labels.record([drawn[e["id"]] for e in entries], typed=True)
+
+
+def calls(warnings=None, drawn=None):
+    return _listing(warnings if warnings is not None else set(), drawn, call_entry)
 
 
 def _roster():
@@ -402,7 +419,8 @@ def _option_text(o):
 
 
 def _block(e, width):
-    out = _header(e, width)
+    out = _wrap(call_labels.text(e["callLabel"]), width, "", INDENT) if e.get("callLabel") else []
+    out += _header(e, width)
     out += _wrap("Version: " + e["pickVersion"], width, INDENT)
     if e.get("summary"):  # issue #996
         out += _wrap("In short: " + e["summary"], width, INDENT)
@@ -566,6 +584,23 @@ def _lc_rec_mark(r):
     return "[--]" if r["options"] else "[??]"
 
 
+LABEL_ROOM = 60  # issue #1052: columns a one-line list keeps for the call; with less, the label gets its own line
+
+
+def _label_width(rows, width):
+    """The label column of a one-line list, or 0 when the labels go on their own lines above the calls."""
+    size = max((len(r["callLabel"]["short"]) for r in rows if r.get("callLabel")), default=0)
+    return size if width - size >= LABEL_ROOM else 0
+
+
+def _labelled(line, r, label_w, id_end, indent=""):
+    """`line` with the call's label right after its ID (which ends at id_end), or on a line above it."""
+    label = (r.get("callLabel") or {}).get("short")
+    if not label:
+        return [line]
+    return [line[:id_end] + "  " + label.ljust(label_w) + line[id_end:]] if label_w else [indent + label, line]
+
+
 def _lc_line(r, id_w, age_w, width):
     """`  Q1490   1h due 30m  <question…>  1 unchecked URGENT posts [a]`; id, age, STALE/due and the rec stay whole."""
     from fleet_decide_queue import clip, columns, plain
@@ -611,10 +646,13 @@ def render_lc(entries, width, hidden=(), by="subject"):
     id_w = max(columns(plain(r["id"])) for r in rows)
     age_w = max(columns(r["age"] or "?") for r in rows)
     groups = lc_groups(rows, by)
+    label_w = _label_width(rows, width)
+    room = width - (label_w + 2 if label_w else 0)
     out = []
     for g in groups:
         out += _lc_header(g, width)
-        out += [_lc_line(r, id_w, age_w, width) for r in g["calls"]]
+        for r in g["calls"]:
+            out += _labelled(_lc_line(r, id_w, age_w, room), r, label_w, 2 + id_w, "  ")
         if g["batch"]:
             out += _wrap("batch %d cheap: %s = %s" % (len(g["cheap"]), g["batch"], g["batchExpands"]), width,
                          indent="  ", sub="    ")
@@ -631,15 +669,10 @@ def render_lc(entries, width, hidden=(), by="subject"):
     return "\n".join(out)
 
 
-def lc_calls(warnings=None):
+def lc_calls(warnings=None, drawn=None):
     """`calls()` for lc: the same entries and order, each with its store row's lc fields (issue #655)."""
-    warnings = warnings if warnings is not None else set()
-    rows = display_rows(warnings)
-    hide = set(closed_on_desk(rows, warnings))
-    now = stale.utcnow()
-    roster = _roster()
-    return [lc_entry(call_entry(r, now, roster), r, now) for r in open_rows(rows) if r.get("id") not in hide], \
-        sorted(hide)
+    return _listing(warnings if warnings is not None else set(), drawn,
+                    lambda r, now, roster: lc_entry(call_entry(r, now, roster), r, now))
 
 
 def lc_json(entries=None, hidden=None, warnings=None, by="subject"):
@@ -664,7 +697,8 @@ def main_lc(args):
         return fleet_lc_tui.main([a for a in args if a != "--tui"])
     as_json, width, topic, by = list_args("lc", args, by=True)
     warnings = set()
-    entries, hidden = lc_calls(warnings)
+    drawn = {}
+    entries, hidden = lc_calls(warnings, drawn)
     if topic:
         entries = same_topic(entries, topic)
     if as_json:
@@ -674,6 +708,7 @@ def main_lc(args):
         print(render_lc(entries, width, hidden, by))
         for warning in sorted(warnings):
             print("\n".join(_wrap(warning, width)))
+        count_showing(entries, drawn)
     return 0
 
 
@@ -699,14 +734,10 @@ def lr_entry(e, row=None):
             "topic": e.get("topic"), "topicFrom": e.get("topicFrom"), "joinedWith": e.get("joinedWith") or []}
 
 
-def lr_calls(warnings=None):
+def lr_calls(warnings=None, drawn=None):
     """`calls()` for lr: the same entries and order as ll (issue #758)."""
-    warnings = warnings if warnings is not None else set()
-    rows = display_rows(warnings)
-    hide = set(closed_on_desk(rows, warnings))
-    now = stale.utcnow()
-    roster = _roster()
-    return [lr_entry(call_entry(r, now, roster), r) for r in open_rows(rows) if r.get("id") not in hide], sorted(hide)
+    return _listing(warnings if warnings is not None else set(), drawn,
+                    lambda r, now, roster: lr_entry(call_entry(r, now, roster), r))
 
 
 def _lr_line(r, id_w, age_w, width):
@@ -754,7 +785,9 @@ def render_lr(entries, width, hidden=()):
         return "\n".join(_wrap("No open calls." + (" " + tail if tail else ""), width))
     id_w = max(columns(plain(r["id"])) for r in entries)
     age_w = max(columns(r["age"] or "?") for r in entries)
-    out = [_lr_line(r, id_w, age_w, width) for r in entries]
+    label_w = _label_width(entries, width)
+    room = width - (label_w + 2 if label_w else 0)
+    out = [line for r in entries for line in _labelled(_lr_line(r, id_w, age_w, room), r, label_w, id_w)]
     stale_n = sum(1 for r in entries if r["stale"])
     desk = any(r["deskRec"] for r in entries)
     out += _wrap("%d open call%s, oldest first%s. rec = the asker's rec%s. Type ll for the full text."
@@ -769,7 +802,8 @@ def main_lr(args):
     """lr [--json] [--width N] [--topic NAME] (issues #758, #859)"""
     as_json, width, topic, _ = list_args("lr", args)
     warnings = set()
-    entries, hidden = lr_calls(warnings)
+    drawn = {}
+    entries, hidden = lr_calls(warnings, drawn)
     if topic:
         entries = same_topic(entries, topic)
     if as_json:
@@ -782,6 +816,7 @@ def main_lr(args):
         print(render_lr(entries, width, hidden))
         for warning in sorted(warnings):
             print("\n".join(_wrap(warning, width)))
+        count_showing(entries, drawn)
     return 0
 
 
@@ -814,7 +849,8 @@ def main(args):
         return 1
     as_json, width, topic, _ = list_args("ll", args)
     warnings = set()
-    entries, hidden = calls(warnings)
+    drawn = {}
+    entries, hidden = calls(warnings, drawn)
     if topic:
         entries = same_topic(entries, topic)
     if as_json:
@@ -827,6 +863,7 @@ def main(args):
         print(render(entries, width, hidden))
         for warning in sorted(warnings):
             print("\n".join(_wrap(warning, width)))
+        count_showing(entries, drawn)
     return 0
 
 

@@ -8,12 +8,14 @@ import json
 import os
 import re
 import shutil
+import sys
 import unicodedata
 import uuid
 from contextlib import contextmanager
 from difflib import SequenceMatcher
 from itertools import combinations
 
+import fleet_call_labels
 import fleet_calls_table as table
 import fleet_decide_send
 import fleet_outbox_numbers
@@ -24,6 +26,7 @@ import fleet_mesh as mesh
 import fleet_stale as stale
 
 SLOTS = 2
+LABEL_LINES = 3
 LAST = datetime.datetime.max.replace(tzinfo=datetime.timezone.utc)
 STATE_FILE = "decisions-queue.json"
 CLASSIC = "Classic DECIDE view is enabled."
@@ -320,6 +323,15 @@ def overflow(cards, shown, now):
     return count + ". Type ll for the full list."
 
 
+def label_lines(card, width):
+    """The call's label above its card (issue #1052). On top of the card's own height and outside its receipt, so a
+    label never folds a card the human could answer and never voids a receipt."""
+    label = card.get("callLabel")
+    lines = wrap(fleet_call_labels.text(label), width, "", "  ") if label else []
+    return lines if len(lines) <= LABEL_LINES else lines[:LABEL_LINES - 1] + [
+        clip(lines[LABEL_LINES - 1] + "…", width)]
+
+
 def render_view(slots, cards, rows, legacy_open, warnings, width, hidden=(), height=18, now=None, displayed=None):
     shown = {cid for cid in slots if cid}
     count = overflow(cards, shown, now or stale.utcnow())
@@ -361,7 +373,7 @@ def render_view(slots, cards, rows, legacy_open, warnings, width, hidden=(), hei
         if displayed is not None:
             displayed[cid] = {"lines": rendered, "complete": complete}
         omitted |= downside_omitted
-        lines += rendered
+        lines += label_lines(cards[cid], width) + rendered
         budget -= allowance
     if omitted or any("…" in line for line in lines):
         footer.insert(0, clip("Type ll for the full text.", width))
@@ -470,6 +482,9 @@ def view(store, saved, warnings=None, failed_checks=None, fill=True, push=None):
                 cards[cid].pop("heldUntil", None)
         for cid in held - set(slots):
             cards[cid]["heldUntil"] = stale.iso(until)
+    shown = [cid for cid in slots if cid]
+    for cid, label in fleet_call_labels.labels([rows[cid] for cid in shown], store, now).items():
+        cards[cid]["callLabel"] = label
     return slots, rows, cards, legacy_open, warnings, hidden, now
 
 
@@ -575,6 +590,9 @@ def show(width=None, receipt=False):
             print("View receipt: " + receipt_for(slots, rows, cards, state))
         if lesson and lesson["receipt"]:
             print("Card receipt: " + lesson["receipt"])
+    if receipt and fleet_call_labels.reached_human():
+        sys.stdout.flush()
+        fleet_call_labels.record([rows[cid] for cid in slots if cid], redraw=True)
     return 0
 
 
@@ -782,6 +800,7 @@ def background(cid):
             card = decisions.find_open(row["id"])
         except (decisions.AlreadyAnswered, decisions.NotFound):
             pass
+        entry["callLabel"] = fleet_call_labels.labels([row], table.display_rows(set()))[row["id"]]
         if card:
             options = [dict(opt, tradeoff=opt.get("downside")) for opt in card["options"]]
             entry = dict(entry, question=card["question"], options=options, pickVersion=card["pickVersion"],
@@ -809,6 +828,8 @@ def background(cid):
     for item in (row.get("revisions") or [])[-1:]:
         if item.get("why"):
             print("Revision reason: " + item["why"])
+    if row.get("status") == "open" and fleet_call_labels.reached_human():
+        fleet_call_labels.record([row], typed=True)
     return 0
 
 
@@ -1034,6 +1055,8 @@ def sends_route(words, numbers, cards):
 
 def route_input(words, context, shown, send_cards=None, card=None):
     decisions.human_only("handle DECIDE input")
+    if fleet_call_labels.reached_human():
+        fleet_call_labels.record([], typed=True)  # he is at the desk: what it draws next, he sees (issue #1052)
     handled = fleet_decide_lessons.handle(words, card)
     if handled is not None:
         return handled

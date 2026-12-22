@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- Every call now starts with one label that says whether it is new or came back (refs #1052), on the desk's cards and in `ll`, `lc` and `lr`.
+  - `NEW`: you haven't been shown it. `SEEN BEFORE`: the same question, with how many times it was shown. `CHANGED (3rd version)`: with what changed since you last saw it. `BACK`: you answered it before, with your answer, when, and why it is asked again. `FOLLOW-UP to Q12`: it grew out of a call you answered, with what you picked.
+  - The label comes from the store, never from the asker's words. A recheck that changed nothing gets no label of its own.
+  - Only a real showing counts: a list or card the desk or your own terminal printed for you. `--json`, a lane's read, a pipe and a panel on a timer don't count. A card the desk redraws by itself counts once per version, until you type something there.
+  - A call from before this release that hasn't been shown since says `OPEN SINCE <date>` and that earlier showings weren't counted. It never claims to be new.
+  - `decision_open` takes `followUpTo` (`fleet decisions ask --follow-up-to Q12`). It is refused when that call doesn't exist or isn't answered.
+  - `ll`, `lc` and `lr --json` carry the label as `callLabel`.
+
 ## v1.0.45 (2026-12-21)
 
 ### Fixed

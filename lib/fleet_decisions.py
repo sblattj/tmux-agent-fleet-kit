@@ -1264,7 +1264,7 @@ def parse_duration(s):
 
 
 def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, source=None, send_approval=None,
-        summary=None):
+        summary=None, follow_up_to=None):
     mesh.side_refuse("open")  # a side run asks through its parent lane, never the desk (issue #12)
     if not force_new and send_approval is None:
         try:
@@ -1293,6 +1293,8 @@ def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, sour
         args["allow"] = allow
     if summary:
         args["summary"] = summary
+    if follow_up_to:
+        args["followUpTo"] = follow_up_to
     res = mesh.t_decision_open(args)
     out.write(res + "\n")
     out.flush()
@@ -3257,6 +3259,9 @@ def main(argv):
             return tui_curses(one="--one" in rest)
         if cmd == "pick":
             human_only("answer calls")
+            import fleet_call_labels
+            if fleet_call_labels.reached_human():
+                fleet_call_labels.record([], typed=True)
             mesh.check_no_quiz()
             need_id(cmd, rest)
             if not rest:
@@ -3483,12 +3488,12 @@ def main(argv):
                                                 h.get("question"), h.get("verbatim")))
             return 0
         if cmd == "ask":
-            usage = "usage: ask \"<question>\" [--options a,b] [--wait] [--timeout 30m] [--source S] [--send-approval true|false] [--summary S]"
+            usage = "usage: ask \"<question>\" [--options a,b] [--wait] [--timeout 30m] [--source S] [--send-approval true|false] [--summary S] [--follow-up-to Q12]"
             if not rest:
                 raise ValueError(usage)
             mesh.check_question(rest[0])  # issue #610: refuse an empty or flag-only question before anything runs
             q, opts, allow, wait, timeout, new, src = rest[0], [], None, False, 1800.0, False, None
-            send_approval, summary = None, None
+            send_approval, summary, parent = None, None, None
             i = 1
             while i < len(rest):
                 f = rest[i]
@@ -3513,12 +3518,16 @@ def main(argv):
                 elif f == "--summary" and i + 1 < len(rest):
                     summary = mesh.clean_summary(rest[i + 1])
                     i += 2
+                elif f == "--follow-up-to" and i + 1 < len(rest):
+                    parent = rest[i + 1]
+                    i += 2
                 elif f == "--send-approval" and i + 1 < len(rest) and rest[i + 1] in ("true", "false"):
                     send_approval = rest[i + 1] == "true"
                     i += 2
                 else:
                     raise ValueError("unknown or invalid ask flag %s" % f)
-            return ask(q, opts, allow, wait, timeout, new, source=src, send_approval=send_approval, summary=summary)
+            return ask(q, opts, allow, wait, timeout, new, source=src, send_approval=send_approval, summary=summary,
+                       follow_up_to=parent)
         if cmd == "report":
             need_id(cmd, rest)
             if len(rest) < 2 or rest[1] not in ("ok", "fail"):
