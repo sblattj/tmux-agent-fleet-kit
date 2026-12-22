@@ -49,6 +49,9 @@ if a[:2] == ["auth", "status"]:
     with open(T + "/auth.log", "a") as f:
         f.write("auth status\n")
     rc = open(T + "/auth-rc").read().strip()
+    if rc == "late":
+        os.rename(T + "/delayed", open(T + "/destination").read().strip())
+        rc = "0"
     if rc == "hang":
         time.sleep(300)
     if rc == "old":  # a claude with no `auth status`
@@ -189,6 +192,16 @@ t "starting: a desk whose launch still runs is not called stuck" hasi "$(ls_line
 kill "$lp" 2>/dev/null; wait "$lp" 2>/dev/null
 edit ".[\$n].session_id = \"$sid\" | .[\$n].launchPending = false"
 
+# The prompt arrives while the sign-in check is running. The stop must recheck under the lock.
+transcript="$HOME/.claude/projects/stub/$sid.jsonl"
+echo "$transcript" > "$T/destination"
+mv "$transcript" "$T/delayed"
+edit '.[$n].launchPending = true'
+auth late
+up 40 --only ROUTE
+t "late during auth: the original desk survives" test "$rc:$(pane ROUTE)" = "0:$p2" || show "$out"
+t "late during auth: the check delivered its transcript" test -f "$transcript"
+
 # ---- a desk resumed on its own session (a new working desk first, so these cases stand alone)
 drop ROUTE; auth 0; screen work; up 40 --only ROUTE; sid=$(row ROUTE session_id)
 t "resume setup: a working desk has a session" test "$rc" = 0 -a -n "$sid"
@@ -196,6 +209,7 @@ drop ROUTE; auth 1; screen signin
 a=$(date +%s); up 40 --resume --only ROUTE; took=$(( $(date +%s) - a ))
 t "resume, signed out: desks up fails before the proof time" test "$rc" -ne 0 -a "$took" -lt 25 || echo "    rc $rc, ${took}s"
 t "resume, signed out: it names the screen and leaves no pane" bash -c 'printf "%s" "$1" | grep -qF "sign-in screen in pane" && [ "$2" = no ]' _ "$out" "$(live ROUTE && echo yes || echo no)" || show "$out"
+t "resume, signed out: the next command resumes the same desk" has "$out" "fleet desks up --resume --only ROUTE --cli claude --dir $(printf '%q' "$W")" || show "$out"
 live ROUTE && drop ROUTE
 auth 0; screen history
 up 40 --resume --only ROUTE
@@ -205,6 +219,8 @@ drop ROUTE; screen blank
 up 3 --resume --only ROUTE
 t "resume, stuck: fleet ls says stuck" hasi "$(ls_line ROUTE)" " stuck( |$)" || show "$(ls_line ROUTE)"
 screen work; p3=$(pane ROUTE)
+out=$("$FLEET" desks up --cli codex --resume --dir "$W" --only ROUTE 2>&1); rc=$?
+t "resume conflict: refuses before stopping the original pane" bash -c '[ "$1" != 0 ] && [ "$2" = yes ] && printf "%s" "$3" | grep -qF "keeps its saved CLI claude"' _ "$rc" "$(live ROUTE && echo yes || echo no)" "$out" || show "$out"
 up 40 --only ROUTE
 t "resume, stuck: desks up starts it again on its own session" test "$rc:$(row ROUTE session_id)" = "0:$sid" || show "$out"
 t "resume, stuck: in a new pane" bash -c '[ "$1" != "$2" ]' _ "$(pane ROUTE)" "$p3"
@@ -231,4 +247,11 @@ out=$("$FLEET" desks up --cli claude --dir "$W" --only ROUTE --dry-run 2>&1); rc
 t "signed out, dry run: the command to run next has no --dry-run" bash -c 'printf "%s" "$1" | grep "Next: run claude" | grep -vq -- "--dry-run"' _ "$out" || show "$out"
 
 echo
+# A CLI name outside PATH resolves in the same per-user directory as a launch.
+mkdir -p "$HOME/.local/bin"
+ln -s "$T/bin/claude" "$HOME/.local/bin/fss-test-claude"
+auth 0
+FLEET_CLAUDE_BIN=fss-test-claude up 40 --dry-run --only ROUTE
+t "CLI resolver: the per-user binary answers the sign-in check" has "$out" "Claude Code is signed in, so it starts again" || show "$out"
+
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; exit 1; fi

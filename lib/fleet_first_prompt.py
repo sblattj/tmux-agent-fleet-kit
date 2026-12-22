@@ -151,6 +151,14 @@ def signed_in(binary=None):
 
 
 def main(argv):
+    if argv[:1] == ["still-stuck"] and len(argv) == 4:
+        # cmd_stop owns the lock. A different pane or session never inherits a stop.
+        _, name, pane, sid = argv
+        roster = panes._roster()
+        row = roster.get(name) or {}
+        if row.get("pane") != pane or row.get("session_id") != sid:
+            return 3
+        return 0 if name in stuck(roster, panes.snapshot(), [name]) else 3
     if argv[:1] == ["stuck"]:
         for name in stuck_now(argv[1:] or None):
             print(name)

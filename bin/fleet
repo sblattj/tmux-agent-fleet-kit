@@ -3754,7 +3754,7 @@ trust_dialog_die() { # name pid pane suffix -> stop the half-started lane, then 
   die "pid $pid is waiting at Claude's workspace-trust dialog in pane $pane$sfx; $how run: bash $(printf '%q' "$ROOT/install/claude.sh") --trust $(printf '%q' "$dir") --trust-only and launch $name again"
 }
 
-signed_in() { python3 "$ROOT/lib/fleet_first_prompt.py" signed-in "${FLEET_CLAUDE_BIN:-claude}"; } # 0 yes, 1 no, 2 can't tell
+signed_in() { local binary; binary=$(fleet_cli_bin claude) || return 2; python3 "$ROOT/lib/fleet_first_prompt.py" signed-in "$binary"; } # 0 yes, 1 no, 2 can't tell
 sign_in_die() { # name pid pane suffix -> stop the half-started lane, then FAIL naming the screen (issue #1049)
   local name=$1 pid=$2 pane=$3 sfx=${4:-} left how again
   if left=$(stop_lane_pane "$name" "$pane" 2>/dev/null); then
@@ -3764,15 +3764,20 @@ sign_in_die() { # name pid pane suffix -> stop the half-started lane, then FAIL 
   else
     how="could not stop the half-started lane (fleet stop $name first)."
   fi
-  again="launch $name again"; [ "$(roster_get "$name" mode)" != desk ] || again="run fleet desks up again"
+  again="launch $name again"
+  if [ "$(roster_get "$name" mode)" = desk ]; then
+    again="run fleet desks up${sfx:+ --resume} --only $name --cli claude --dir $(printf '%q' "$(roster_get "$name" dir)")"
+  fi
   die "pid $pid is at Claude Code's first-start or sign-in screen in pane $pane$sfx, so $name never got its first prompt; $how Next: run claude, sign in, finish its first questions, then $again"
 }
 
 cmd_stop() {
+  local expected_pane= expected_sid= check=0
   local name= keep= pane pane_state left= original_argv=("$@")
   while [ $# -gt 0 ]; do
     case $1 in
       --keep-sides) keep=--keep-sides; shift ;;
+      --if-stuck) [ -n "${2:-}" ] && [ -n "${3:-}" ] || usage; expected_pane=$2; expected_sid=$3; shift 3 ;;
       -*) die "unknown flag $1" ;;
       *) [ -z "$name" ] || usage; name=$1; shift ;;
     esac
@@ -3780,6 +3785,14 @@ cmd_stop() {
   [ -n "$name" ] || usage
   role_guard stop
   lock_lane_command "$name" "$SELF" stop "${original_argv[@]}"
+  if [ -n "$expected_pane" ]; then
+    FLEET_STATE="$STATE" FLEET_TMUX_SOCKET="${SOCKET:-}" python3 "$ROOT/lib/fleet_first_prompt.py" still-stuck "$name" "$expected_pane" "$expected_sid" || check=$?
+    case $check in
+      0) ;;
+      3) echo "$name changed or is no longer stuck, left alone"; return 0 ;;
+      *) die "could not recheck $name, left alone" ;;
+    esac
+  fi
   if [ "$(roster_get "$name" transport)" = acp ]; then acp_stop "$name" "$keep"; return; fi
   pane=$(roster_get "$name" pane)
   if [ -z "$pane" ] && lane_paneless "$name"; then  # issue #836

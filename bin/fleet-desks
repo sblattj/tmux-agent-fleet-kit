@@ -502,22 +502,59 @@ resumable() { # desk -> its roster session id when it can be resumed (claude: th
 # it like a desk that is down (a resumed one on its own session). Not signed in: leave it, start what can start, then
 # fail naming it. A desk this run puts on another CLI needs no Claude sign-in. Not with --reopen: that run belongs to fleet reopen or desks restart, which judge the desk themselves
 stuck_left= stuck_resume=
+[ -n "$reopen" ] || find_stuck
+
+# Validate every selected launch before stopping a stuck desk or starting a new one. Healthy or parked desks
+# do not get this invocation's flags.
+for d in ROUTE DECIDE AUTH WATCH LEARN INBOX LISTEN BROWSE OUTBOX; do
+  up_ok "$d" || continue
+  if stuck "$d"; then
+    if [ -n "$(roster_get "$d" resumedAt)" ] && [ "${requested_cli:-claude}" = claude ]; then
+      stuck_resume="$stuck_resume $d "
+    fi
+  elif running "$d"; then continue
+  fi
+  dcli=$(desk_cli "$d")
+  saved_cli=
+  if { { [ "$resume" = 1 ] || case $stuck_resume in *" $d "*) true ;; *) false ;; esac; } && [ -n "$(resumable "$d")" ]; } ||
+     { { [ "$resume" = 1 ] || [ "$reopen" = "$d" ]; } && [ -n "$(roster_get "$d" effortSource)" ]; }; then
+    saved_cli=$(roster_get "$d" cli)
+  fi
+  if [ -n "$saved_cli" ]; then
+    [ -z "$requested_cli" ] || [ "$requested_cli" = "$saved_cli" ] ||
+      die "$d keeps its saved CLI $saved_cli; omit --cli $requested_cli to resume it"
+    dcli=$saved_cli
+  fi
+  # issue #671: a codex OUTBOX is started sandboxed, and fleet launch refuses it unless the sandbox self-test passes
+  printf -v "planned_cli_$d" '%s' "$dcli"
+  if [ "$d:$dcli" = AUTH:agy ]; then  # issue #664: agy gets no mcp.json servers, so say when fill_totp is out of reach
+    totp=$(python3 "$BINDIR/../lib/fleet_auth_totp.py" check --dir "$dir" --lane AUTH 2>/dev/null) ||
+      echo "WARN AUTH on agy can't reach fill_totp (${totp#missing }): its stored-TOTP sign-ins will fail; list the password injector in agy's MCP config, or start AUTH on another CLI (fleet doctor shows it too)"
+  fi
+done
+
 if [ -z "$reopen" ]; then
-  find_stuck
   signed=
   for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX INBOX; do
     stuck "$d" && up_ok "$d" || continue
-    # a desk that was resuming its session keeps that session and its CLI, unless --cli names another one
-    keep=0; [ -z "$(roster_get "$d" resumedAt)" ] || [ "${requested_cli:-claude}" != claude ] || keep=1
-    want=claude; [ "$keep" = 1 ] || want=$(desk_cli "$d")
-    if [ "$resume" = 1 ] && [ "$want" != claude ] && [ -n "$(resumable "$d")" ]; then want=claude; fi  # refused or resumed below
-    [ "$want" != claude ] || [ -n "$signed" ] || { signed=0; python3 "$BINDIR/../lib/fleet_first_prompt.py" signed-in "${FLEET_CLAUDE_BIN:-claude}" || signed=$?; }
-    why="$d is stuck (pane $(roster_get "$d" pane)): its first prompt was never submitted"
+    stuck_pane=$(roster_get "$d" pane)
+    stuck_sid=$(roster_get "$d" session_id)
+    cli_key=planned_cli_$d
+    want=${!cli_key}
+    if [ "$want" = claude ] && [ -z "$signed" ]; then
+      signed=2
+      if binary=$(fleet_cli_bin claude); then
+        signed=0; python3 "$BINDIR/../lib/fleet_first_prompt.py" signed-in "$binary" || signed=$?
+      fi
+    fi
+    why="$d is stuck (pane $stuck_pane): its first prompt was never submitted"
     if [ "$signed" = 0 ] || [ "$want" != claude ]; then
       if [ "$want" = claude ]; then echo "$why. Claude Code is signed in, so it starts again"
       else echo "$why. It starts again on $want"; fi
-      if run "$FLEET" stop "$d"; then [ "$keep" = 0 ] || stuck_resume="$stuck_resume $d "
-      else echo "$d could not be stopped, so it is left as it is"; stuck_left="$stuck_left${stuck_left:+, }$d"; fi
+      if ! run "$FLEET" stop "$d" --if-stuck "$stuck_pane" "$stuck_sid"; then
+        echo "$d could not be stopped, so it is left as it is"
+        stuck_left="$stuck_left${stuck_left:+, }$d"
+      fi
     else
       if [ "$signed" = 1 ]; then why="$why, and Claude Code is not signed in"; else why="$why, and whether Claude Code is signed in can't be told"; fi
       echo "$why. Next: run claude, sign in, then: $up_again"
@@ -1014,29 +1051,6 @@ rgb_desks() { # issue #855: roles.toml tmux_rgb (default off): terminal-features
   FLEET_TMUX_SOCKET=$SOCKET FLEET_TMUX_SESSION=$SESSION python3 "$BINDIR/../lib/fleet_tmux_rgb.py" "${a[@]}" \
     || echo "WARN tmux RGB not applied (python3 lib/fleet_tmux_rgb.py apply)"
 }
-
-# Validate every selected launch before bringing up the first desk. Existing live or parked desks
-# do not get this invocation's flags.
-for d in ROUTE DECIDE AUTH WATCH LEARN INBOX LISTEN BROWSE OUTBOX; do
-  up_ok "$d" && ! running "$d" || continue
-  dcli=$(desk_cli "$d")
-  saved_cli=
-  if { { [ "$resume" = 1 ] || case $stuck_resume in *" $d "*) true ;; *) false ;; esac; } && [ -n "$(resumable "$d")" ]; } ||
-     { { [ "$resume" = 1 ] || [ "$reopen" = "$d" ]; } && [ -n "$(roster_get "$d" effortSource)" ]; }; then
-    saved_cli=$(roster_get "$d" cli)
-  fi
-  if [ -n "$saved_cli" ]; then
-    [ -z "$requested_cli" ] || [ "$requested_cli" = "$saved_cli" ] ||
-      die "$d keeps its saved CLI $saved_cli; omit --cli $requested_cli to resume it"
-    dcli=$saved_cli
-  fi
-  # issue #671: a codex OUTBOX is started sandboxed, and fleet launch refuses it unless the sandbox self-test passes
-  printf -v "planned_cli_$d" '%s' "$dcli"
-  if [ "$d:$dcli" = AUTH:agy ]; then  # issue #664: agy gets no mcp.json servers, so say when fill_totp is out of reach
-    totp=$(python3 "$BINDIR/../lib/fleet_auth_totp.py" check --dir "$dir" --lane AUTH 2>/dev/null) ||
-      echo "WARN AUTH on agy can't reach fill_totp (${totp#missing }): its stored-TOTP sign-ins will fail; list the password injector in agy's MCP config, or start AUTH on another CLI (fleet doctor shows it too)"
-  fi
-done
 
 # issue #669: once, before any desk starts, ask the codex binary's catalog (codex debug models: no turn) for each
 # model a codex desk of this run will get (--model, else roles.toml). A warning, never a refusal; it fails open. A dry
