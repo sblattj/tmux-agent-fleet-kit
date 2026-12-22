@@ -84,6 +84,12 @@ def prompt_seen(row, pids):
     if homes is None:
         return True
     for home in homes:
+        if not os.path.isabs(home):
+            # The launcher changes directory before the hook sets CLAUDE_CONFIG_DIR.
+            base = row.get("dir")
+            if not isinstance(base, str) or not os.path.isabs(base):
+                return True
+            home = os.path.join(base, home)
         if not row.get("resumedAt"):
             # glob hides permission and I/O errors. Only a confirmed absence can justify stopping a desk.
             try:

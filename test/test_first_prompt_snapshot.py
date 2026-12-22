@@ -13,6 +13,17 @@ import fleet_first_prompt as prompt
 
 
 class SnapshotTest(unittest.TestCase):
+    def test_relative_config_uses_lane_directory(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(prompt, "claude_homes", return_value={"cfg"}):
+            row = dict(session_id="sid", dir=work)
+            project = Path(work) / "cfg" / "projects" / "probe"
+            project.mkdir(parents=True)
+            self.assertFalse(prompt.prompt_seen(row, {111}))
+            (project / "sid.jsonl").touch()
+            self.assertTrue(prompt.prompt_seen(row, {111}))
+            del row["dir"]
+            self.assertTrue(prompt.prompt_seen(row, {111}))
+
     def test_missing_vs_unreadable(self):
         fresh = dict(session_id="sid")
         resumed = dict(fresh, resumedAt="now")
