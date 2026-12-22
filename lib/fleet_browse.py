@@ -31,6 +31,12 @@
         run a foreground job (activate, print, window capture) one at a time; the front tab from before the job
         is activated again afterwards. The front tab is the one whose page is visible (focused first), not the
         first entry of /json/list, which lists a tab an agent just opened in the background first (#111)
+  fleet browse wake-tab --target ID (-- CMD [ARGS...] | --hold SECS)
+        a hidden tab this lane opened works by itself: quiet first (focus emulation, held while CMD runs, nothing
+        moves on the screen), and only when the page still says hidden the front, for at most 5 s, with the human's tab and app
+        put back. CMD runs once at most, and not at all when no way worked: exit 75 and the failed step. A tab that is
+        not this lane's is refused (77). --hold is the quiet way only, for work through MCP tools: run it in the background,
+        wait for its OK line, work, then stop it. More: lib/fleet_cdp_wake.py
   fleet browse topics [--dry-run]    sort the human's own ungrouped tabs into tab groups by topic (#392). Only when someone
                                      runs it, and it never closes a tab. Topics: tab-topics.json (docs/tab-topics.example.json),
                                      first match on title or URL wins. Tabs that are grouped, pinned, an agent's or leased stay
@@ -41,7 +47,7 @@
 Env: FLEET_STATE, FLEET_CDP_URL (default: cdp-toolkit's default endpoint from CDP_ENDPOINTS_FILE, CDP_ENDPOINTS or
 CDP_BASE, else http://127.0.0.1:9222), CDP_ARTIFACT_DIR (/tmp/cdp-toolkit, cdp-toolkit's lease and
 origin records), FLEET_CDP_CLI (a command that stands in for `fleet-cdp-toolkit cli`; tests), FLEET_BROWSER_RELAUNCH,
-FLEET_BROWSE_IDLE_SECS (1800 s), FLEET_BROWSE_LOCK_TTL (120 s), FLEET_BROWSE_WAIT (60 s), FLEET_BROWSE_FRONT_PROBE (probe only the first N tabs for the front one; default all), FLEET_NOW (a fixed clock for the sweep), FLEET_TMUX_SOCKET,
+FLEET_BROWSE_IDLE_SECS (1800 s), FLEET_BROWSE_LOCK_TTL (120 s), FLEET_BROWSE_WAIT (60 s), FLEET_BROWSE_WAKE_SECS (wake-tab's time in front; default and most 5), FLEET_BROWSE_FRONT_PROBE (probe only the first N tabs for the front one; default all), FLEET_NOW (a fixed clock for the sweep), FLEET_TMUX_SOCKET,
 FLEET_CONFIG_DIR (${XDG_CONFIG_HOME:-~/.config}/fleet, where tab-topics.json lives).
 """
 import base64
@@ -370,49 +376,73 @@ def pages():
     return None if d is None else [t for t in d.values() if t.get("type") == "page"]
 
 
-def page_eval(ws_url, expr, timeout=1.5):
-    """One Runtime.evaluate over a page's own websocket (just enough RFC 6455 for CDP), value or an exception."""
-    u = urllib.parse.urlsplit(ws_url)
-    s = socket.create_connection((u.hostname, u.port or 80), timeout=timeout)
-    try:
-        s.settimeout(timeout)
-        key = base64.b64encode(os.urandom(16)).decode()
-        s.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                   "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"
-                   % (u.path + ("?" + u.query if u.query else ""), u.netloc, key)).encode())
-        head = b""
-        while b"\r\n\r\n" not in head:
-            c = s.recv(1)
-            if not c:
-                raise OSError("websocket closed during handshake")
-            head += c
-        if b" 101 " not in head.split(b"\r\n", 1)[0]:
-            raise OSError("websocket refused")
+class CdpError(OSError):
+    """The browser answered a CDP call with an error."""
 
-        def recv(n):
-            b = b""
-            while len(b) < n:
-                c = s.recv(n - len(b))
+
+class Cdp:
+    """One CDP websocket (just enough RFC 6455, stdlib only). Not thread safe: one connection, one user."""
+
+    def __init__(self, ws_url, timeout=1.5):
+        u = urllib.parse.urlsplit(ws_url)
+        self.timeout, self.n = timeout, 0
+        self.s = socket.create_connection((u.hostname, u.port or 80), timeout=timeout)
+        try:
+            self.s.settimeout(timeout)
+            key = base64.b64encode(os.urandom(16)).decode()
+            self.s.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                            "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                            % (u.path + ("?" + u.query if u.query else ""), u.netloc, key)).encode())
+            head = b""
+            while b"\r\n\r\n" not in head:
+                c = self.s.recv(1)
                 if not c:
-                    raise OSError("websocket closed")
-                b += c
-            return b
-        data = json.dumps({"id": 1, "method": "Runtime.evaluate",
-                           "params": {"expression": expr, "returnByValue": True}}).encode()
+                    raise OSError("websocket closed during handshake")
+                head += c
+            if b" 101 " not in head.split(b"\r\n", 1)[0]:
+                raise OSError("websocket refused")
+        except BaseException:
+            self.s.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        self.s.close()
+
+    def _recv(self, n):
+        b = b""
+        while len(b) < n:
+            c = self.s.recv(n - len(b))
+            if not c:
+                raise OSError("websocket closed")
+            b += c
+        return b
+
+    def call(self, method, params=None, timeout=None):
+        """The call's result object. CdpError when the browser refuses it, OSError when the connection is gone."""
+        self.s.settimeout(timeout or self.timeout)
+        self.n += 1
+        data = json.dumps({"id": self.n, "method": method, "params": params or {}}).encode()
         n = len(data)
-        hdr = bytes([0x81]) + (bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + struct.pack(">H", n))
+        hdr = bytes([0x81]) + (bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + struct.pack(">H", n)
+                               if n < 65536 else bytes([0x80 | 127]) + struct.pack(">Q", n))
         mask = os.urandom(4)
-        s.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+        self.s.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
         msg = b""
         while True:
-            b0, b1 = recv(2)
+            b0, b1 = self._recv(2)
             n = b1 & 0x7F
             if n == 126:
-                n = struct.unpack(">H", recv(2))[0]
+                n = struct.unpack(">H", self._recv(2))[0]
             elif n == 127:
-                n = struct.unpack(">Q", recv(8))[0]
-            m = recv(4) if b1 & 0x80 else None
-            payload = recv(n)
+                n = struct.unpack(">Q", self._recv(8))[0]
+            m = self._recv(4) if b1 & 0x80 else None
+            payload = self._recv(n)
             if m:
                 payload = bytes(b ^ m[i % 4] for i, b in enumerate(payload))
             if b0 & 0x0F == 8:
@@ -423,10 +453,34 @@ def page_eval(ws_url, expr, timeout=1.5):
             if b0 & 0x80:
                 r = json.loads(msg.decode("utf-8", "replace"))
                 msg = b""
-                if r.get("id") == 1:
-                    return ((r.get("result") or {}).get("result") or {}).get("value")
-    finally:
-        s.close()
+                if r.get("id") == self.n:
+                    if r.get("error"):
+                        raise CdpError("%s: %s" % (method, (r["error"] or {}).get("message") or "refused"))
+                    return r.get("result") or {}
+
+
+def page_eval(ws_url, expr, timeout=1.5):
+    """One Runtime.evaluate over a page's own websocket, value or an exception (None when the browser refuses it)."""
+    with Cdp(ws_url, timeout) as c:
+        try:
+            return (c.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}).get("result")
+                    or {}).get("value")
+        except CdpError:
+            return None
+
+
+def awake_marker(target):
+    return os.path.join(BDIR, "awake", safe_id(target) + ".json")
+
+
+def held_awake(target):
+    """True while `fleet browse wake-tab` holds this tab awake: it reads visible and focused, and the human does not
+    see it, so it is never the front tab. A marker whose holder died counts for nothing."""
+    try:
+        with open(awake_marker(target)) as f:
+            return pid_alive(json.load(f)["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def front_tab(pg):
@@ -434,7 +488,9 @@ def front_tab(pg):
     background FIRST, so pages()[0] is not the front tab, and any number of them can be ahead of it (#387). Ask every
     page (FLEET_BROWSE_FRONT_PROBE=N: the first N) whether its document is visible and focused: in list order the first
     focused visible page wins, else the first visible one (another window, or the browser is not frontmost), else
-    pages()[0] as before. 16 at a time, and none is asked after 10 s: a page that does not answer costs 1.5 s."""
+    pages()[0] as before. 16 at a time, and none is asked after 10 s: a page that does not answer costs 1.5 s.
+    A tab that wake-tab holds awake is left out."""
+    pg = [t for t in pg if not held_awake(t.get("id") or "")]
     try:
         pg_asked = pg[:max(int(os.environ.get("FLEET_BROWSE_FRONT_PROBE") or len(pg)), 0)]
     except ValueError:
@@ -1565,6 +1621,33 @@ def reserve_tab(rows, lane, entry, target):
     return key
 
 
+def own_tab(lane, target):
+    """Refuse (ValueError) unless an agent opened this tab and it is this lane's: reserve_tab's rule. The cdp-toolkit
+    record says a server or the CLI opened it and it was not shown to the human; its label is the lane, or the lane
+    holds a live lease on it (claim_page with label: the lane), or the lane reserved it. A live lease, a reservation or
+    a claim of another lane always refuses."""
+    lease = tab_lease(target)
+    if lease and lease_stale(lease):
+        lease = None
+    if lease and lease["label"] != lane:
+        raise ValueError("it is leased by %s" % lease["label"])
+    reserved = False
+    for row in tab_records(strict=False).values():
+        if isinstance(row, dict) and row.get("target") == target:
+            if row.get("lane") != lane:
+                raise ValueError("it is reserved by another lane")
+            reserved = valid_tab_record(row) and reservation_origin(row, allow_released=True) is not None
+    for other, claims in load_json(LEDGER, {}).items():
+        if other != lane and any(c.get("backend") == "chrome" and c.get("target") == target for c in claims):
+            raise ValueError("it is recorded as claimed by %s" % other)
+    org = tab_origin(target)
+    if not org and not reserved:
+        raise ValueError("cdp-toolkit has no record that an agent opened it (or it was shown to the human)")
+    if not reserved and org["label"] != lane and not lease:
+        raise ValueError("its label is %r, not this lane; if you opened it, run cdp-toolkit's claim_page on it with "
+                         "label %s and try again" % (org["label"], lane))
+
+
 def hand_over_tab(token, holder, lane, asked, job):
     """Issue #483: the tab that `holder` opened for a browser job becomes a reservation of `lane`, and its lease is given
     back with the tab left open. Returns the reservation id. asked: {"laneId", "session"} of the lane at request time.
@@ -1952,6 +2035,11 @@ def cmd_fg(a):
     sys.exit(rc)
 
 
+def cmd_wake_tab(a):
+    import fleet_cdp_wake  # it imports this module; bound late
+    sys.exit(fleet_cdp_wake.main(a))
+
+
 def cmd_port(a):
     if port_up():
         say("OK port up at %s" % cdp_url())
@@ -1966,10 +2054,10 @@ def main(argv):
         return 0 if argv else 2
     cmds = {"claim": cmd_claim, "release": cmd_release, "leases": cmd_leases, "sweep": cmd_sweep,
             "reap": cmd_reap, "relaunch": cmd_relaunch, "fg": cmd_fg, "topics": cmd_topics,
-            "port": cmd_port, "tabs": cmd_tabs}
+            "port": cmd_port, "tabs": cmd_tabs, "wake-tab": cmd_wake_tab}
     f = cmds.get(argv[0])
     if not f:
-        die("unknown verb %s (claim|release|leases|sweep|reap|relaunch|fg|topics|port|tabs)" % argv[0], 2)
+        die("unknown verb %s (claim|release|leases|sweep|reap|relaunch|fg|wake-tab|topics|port|tabs)" % argv[0], 2)
     f(list(argv[1:]))
     return 0
 
