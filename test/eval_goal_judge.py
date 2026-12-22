@@ -15,7 +15,7 @@ Short live probes (test_goal_judge_live.sh) don't show what long lanes get, so t
   eval_goal_judge.py judge DIR --runs N [--jobs N] [--cases a,b] [--out FILE]
 
 --kit takes the fleet-goal of a full kit tree (bin/ and lib/); its condition, check and wait are what the session gets.
-FLEET_CLAUDE_BIN picks another Claude Code: 2.1.353 and older refuse most finished lanes, 2.1.354 does not (#908).
+FLEET_CLAUDE_BIN picks another Claude Code: 2.1.353 refuses most finished lanes, 2.1.354 does not (#908).
 Limits: the goal is set again after the work is done, and Claude Code's cut of very long transcripts is not reached.
 """
 import argparse
@@ -36,7 +36,7 @@ import uuid
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL = os.environ.get("FLEET_LIVE_MODEL", "claude-haiku-5-5")
 CLAUDE = os.environ.get("FLEET_CLAUDE_BIN") or shutil.which("claude") or "claude"
-LANE_MODEL = os.environ.get("FLEET_LIVE_LANE_MODEL", "claude-sonnet-5-6")
+LANE_MODEL = os.environ.get("FLEET_LIVE_LANE_MODEL", "claude-haiku-5-5")  # it keeps to SAY
 CALL_TIMEOUT = 240
 TRIES = 8  # a lane that talks is tried again
 SAY = "Ending the turn here."
@@ -418,27 +418,21 @@ def case_files(root, cases):
 
 def cmd_build(a):
     kits = [k.split("=", 1) for k in a.kit]
+    if any(len(k) != 2 or not k[0] or "." in k[0] for k in kits):
+        sys.exit("--kit takes NAME=FLEET_GOAL_BIN, with no dot in NAME (case files are STORY.NAME.CASE)")
     jobs = [(a.dir, a.story, n, os.path.abspath(b), c) for n, b in kits for c in CASES if not a.cases or c in a.cases.split(",")]
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
         for line in ex.map(lambda j: build_one(*j), jobs):
             print(line, flush=True)
 
 
-def cmd_judge(a):
-    if os.environ.get("FLEET_LIVE_GOAL") != "1":
-        print("SKIP eval_goal_judge.py judge: set FLEET_LIVE_GOAL=1 to run (live model calls)")
-        return 0
-    scratch = tempfile.mkdtemp(prefix="goal-judge-live.")
-    lh = os.path.join(HERE, "live_home.py")
-    env = dict(os.environ, LIVE_HOME_SNAPDIR=scratch)
-    snap, home = scratch + "/live-home.snap.json", scratch + "/home"
-    sh([sys.executable, lh, "snapshot", snap, scratch], env=env)
+def judge_all(a, lh, env, home):
     files = case_files(a.dir, a.cases and a.cases.split(","))
     r = subprocess.run([sys.executable, lh, "claude-home", home] + [json.load(open(f))["cwd"] for f in files], env=env,
                        capture_output=True, text=True)
     if r.returncode:
         print("SKIP eval_goal_judge.py judge: " + r.stdout.strip())
-        return 0
+        return
     out = open(a.out or os.path.join(a.dir, "results.jsonl"), "a")
     lock, tokens, tally = threading.Lock(), collections.Counter(), collections.defaultdict(collections.Counter)
 
@@ -472,8 +466,24 @@ def cmd_judge(a):
         print("%-40s want %-7s met %d refused %d not counted %d" % (
             c, CASES[c.split(".", 2)[2]], n["met"], n["refused"], n["none"]))
     print("tokens: " + ", ".join("%s %d" % x for x in sorted(tokens.items())))
-    rc = subprocess.run([sys.executable, lh, "check", snap], env=env).returncode
-    shutil.rmtree(scratch)
+
+
+def cmd_judge(a):
+    if os.environ.get("FLEET_LIVE_GOAL") != "1":
+        print("SKIP eval_goal_judge.py judge: set FLEET_LIVE_GOAL=1 to run (live model calls)")
+        return 0
+    # Under DIR, which is also the home guard's marker: a session of these cases that lands in the real home names it.
+    root = os.path.realpath(a.dir)
+    scratch = tempfile.mkdtemp(prefix="goal-judge-live.", dir=root)
+    lh, snap = os.path.join(HERE, "live_home.py"), scratch + "/live-home.snap.json"
+    env, rc = dict(os.environ, LIVE_HOME_SNAPDIR=scratch), 1
+    try:
+        sh([sys.executable, lh, "snapshot", snap, root], env=env)
+        judge_all(a, lh, env, scratch + "/home")
+    finally:  # check also deletes the login copy, so it runs on Ctrl-C and errors too
+        if os.path.exists(snap):
+            rc = subprocess.run([sys.executable, lh, "check", snap], env=env).returncode
+        shutil.rmtree(scratch)
     return rc
 
 
