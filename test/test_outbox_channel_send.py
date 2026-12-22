@@ -485,6 +485,25 @@ class ChannelSend(LivingBase):
         self.send("d", rc=None)
         self.assertEqual(len(self.rows("presses")), 1)
 
+    def test_a_refusal_keeps_the_approval_only_when_whosaid_says_retry(self):
+        """retry false can mean the text is already there, posted by hand: it is not offered again."""
+        for n, (retry, again) in enumerate(((False, False), (None, False), (True, True))):
+            with self.subTest(retry=retry):
+                mid = "r%d" % n
+                self.put(mid, text="Refusal %d.\n" % n)
+                self.approve(mid)
+                self.mode("send-rc", 1)
+                self.mode("result-says", {"ok": False, "result": "not_sent", "sent": False, "mid": None, "error":
+                                          "refused for the test", "retry": retry})
+                said = self.send(mid, rc=None)
+                self.assertEqual("still counts for one retry" in said, again, said)
+                self.assertEqual("may already be in the channel" in said, not again, said)
+                before = len(self.rows("presses"))
+                self.mode("send-rc", 0)
+                self.mode("result-says", {})
+                self.send(mid, rc=None)
+                self.assertEqual(len(self.rows("presses")) - before, 1 if again else 0)
+
     def test_an_unconfirmed_press_is_unclear_and_never_pressed_again(self):
         self.put()
         self.approve("d")

@@ -3509,8 +3509,8 @@ def cmd_send(a):
                        + (double and " " + double))
         if undelivered:
             why = living.why_not_sent(settings["command"], out, text, err)
-            kept = living.record_not_delivered(a.id, ap["approval"], noted, reason=why,
-                                               retry=not living.refused_every_time(why))
+            again = not living.refused_every_time(why) and (not ap.get("channelTarget") or channel.may_retry(out))
+            kept = living.record_not_delivered(a.id, ap["approval"], noted, reason=why, retry=again)
             living.ask_auth(settings["command"], out)  # issue #709: a Jira token that didn't resolve or was refused
             if kept:
                 desk.tell_decide(ap, "not sent", "Not sent, nothing typed: %s. The approval still counts for one retry, "
@@ -3518,9 +3518,10 @@ def cmd_send(a):
                 raise Fail("%s: not sent, nothing typed (%s). The approval still counts for one retry: send it again "
                            "(fleet outbox send %s)" % (a.id, why, a.id))
             if kept is not None:
-                desk.tell_decide(ap, "not sent", "Not sent, nothing typed: %s. It needs a new card and a new send"
-                                 % why)
-                raise Fail("%s: not sent, nothing typed (%s). It needs a new preview and a new send" % (a.id, why))
+                look = " It may already be in the channel, so look there first." if ap.get("channelTarget") else ""
+                desk.tell_decide(ap, "not sent", "Not sent, nothing typed: %s.%s It needs a new card and a new send"
+                                 % (why, look))
+                raise Fail("%s: not sent, nothing typed (%s).%s It needs a new preview and a new send" % (a.id, why, look))
             desk.tell_decide(ap, "not sent", "That is what the adapter says, but the draft was settled meanwhile")
             raise Fail("the adapter says %s wasn't sent, but it was settled meanwhile; see fleet outbox show %s"
                        % (a.id, a.id))

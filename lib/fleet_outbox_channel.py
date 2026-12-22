@@ -198,6 +198,17 @@ def unread(target, chat):
     return (chat or {}).get("why") or "the draft changed while it was read"
 
 
+def may_retry(out):
+    """Whether a refused channel send may run again on the same approval: only when whosaid's last line says retry true.
+    retry false can mean the text is already there, posted by hand."""
+    lines = [x for x in (out or "").splitlines() if x.strip()]
+    try:
+        said = json.loads(lines[-1]) if lines else None
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(said, dict) and said.get("retry") is True
+
+
 def unshown(m):
     """The draft as if its last card had not been shown: a new card reads the channel again."""
     if m.get("channelTarget") is None:

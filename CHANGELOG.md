@@ -8,6 +8,7 @@
   - Add it with `fleet outbox add ID --app teams --channel-id ID --team T --channel C --chat "T > C"` and either `--new-post` or `--reply-to ROOT-ID`. A post never turns into a reply or the other way round.
   - The card names the team, the channel, and a new post or the one thread. A change of any of them needs a new card.
   - The card and the send read the channel, or only the reply's thread. A new message stops the send, as in a chat. When it can't be read, the draft goes by copy.
+  - When whosaid refuses before it posts, the approval is kept for one more try only if whosaid says to retry. Else the text may already be in the channel: look there, then ask for a new card.
 
 ### Fixed
 
