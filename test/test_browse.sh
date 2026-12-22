@@ -528,8 +528,8 @@ t "browse.md: do a desk's task and send the result back to that desk" grep -q "s
 t "browse.md: lanes drive cdp-toolkit themselves, never through BROWSE" grep -q "Lanes drive cdp-toolkit themselves" "$ROOT/roles/browse.md"
 MS=$T/mesh; mkdir -p "$MS"
 printf '{"BROWSE":{"name":"BROWSE","role":"browse"}}\n' > "$MS/roster.json"  # without a row, 1.x sends this to ROUTE
-FLEET_STATE=$MS python3 "$ROOT/lib/fleet_mesh.py" send DECIDE BROWSE "screenshot the PR page" >/dev/null 2>&1
-t "handoff: DECIDE's task lands in BROWSE's inbox" bash -c 'jq -e "select(.from==\"DECIDE\" and .text==\"screenshot the PR page\")" "$1/inbox/BROWSE.jsonl"' _ "$MS"
+FLEET_STATE=$MS python3 "$ROOT/lib/fleet_mesh.py" send ROUTE BROWSE "screenshot the PR page" >/dev/null 2>&1
+t "handoff: ROUTE's task lands in BROWSE's inbox" bash -c 'jq -e "select(.from==\"ROUTE\" and .text==\"screenshot the PR page\")" "$1/inbox/BROWSE.jsonl"' _ "$MS"
 FLEET_STATE=$MS python3 "$ROOT/lib/fleet_mesh.py" send BROWSE DECIDE "done: /tmp/shot.png" >/dev/null 2>&1
 t "handoff: BROWSE's result lands in DECIDE's inbox" bash -c 'jq -e "select(.from==\"BROWSE\" and (.text|startswith(\"done:\")))" "$1/inbox/DECIDE.jsonl"' _ "$MS"
 

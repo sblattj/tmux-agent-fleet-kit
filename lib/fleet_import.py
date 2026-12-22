@@ -53,7 +53,7 @@ from fleet_export import Fail, show, tilde  # noqa: E402
 MAX_BYTES = 64 * 1024 * 1024
 JOURNAL = "import-journal.json"
 HEADER = {"format", "kind", "kitVersion", "createdAt", "highestCall", "contents", "settings", "lanes", "calls", "reminders"}
-RESERVED = {d.casefold() for d in desks_off.DESKS + tuple(desks_retired.RETIRED)} | {"live-intake", "browser-jobs"}
+RESERVED = {d.casefold() for d in desks_off.DESKS + tuple(desks_retired.RETIRED)} | {"live-intake", "browser-jobs"} | names.RESERVED
 
 
 def damaged(why):

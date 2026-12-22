@@ -200,7 +200,8 @@ class AskTest(Base):
         self.assertEqual(sorted(self.accepted()), ["lab/shared", "octo-dev/kit", "octo-dev/tool"])
         self.assertEqual(len(self.calls_from_watch()), 1, "no new call once the lists match")
         log = [json.loads(l) for l in open(os.path.join(self.st, "watch", "repos-log.jsonl"))]
-        self.assertEqual((log[-1]["by"], log[-1]["callId"]), (mesh.desk_name(), rows[0]["id"]))
+        self.assertEqual((log[-1]["by"], log[-1]["callId"]), (mesh.HUMAN, rows[0]["id"]),
+                         "issue #1045: a caller that is not DECIDE's own session signs `human`, whatever name it uses")
         calls = self.poll()  # the next poll uses the accepted list
         self.assertTrue(any("/repos/octo-dev/tool/" in u for u in calls))
 

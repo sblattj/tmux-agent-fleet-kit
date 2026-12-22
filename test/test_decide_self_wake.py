@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lane_env import run_as_person  # noqa: E402
@@ -59,6 +60,9 @@ class SelfWakeBase(unittest.TestCase):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        # issue #1045: the desk's env alone no longer signs as the desk, so the caller check says these answers are DECIDE's
+        self.fence = patch.object(mesh, "answer_fence", return_value="decide")
+        self.fence.start()
         port = self.srv.server_address[1]
         desk = {"name": DESK, "cli": self.desk_cli, "role": "decide", "mode": "desk", "pane": "%9",
                 "session_id": "thr-desk" if self.desk_cli == "codex" else "u-desk", "port": None}
@@ -77,6 +81,7 @@ class SelfWakeBase(unittest.TestCase):
             json.dump(self.roster, f)
 
     def tearDown(self):
+        self.fence.stop()
         self.srv.shutdown()
         self.srv.server_close()
         for k, v in self._saved.items():

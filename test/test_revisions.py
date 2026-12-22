@@ -409,7 +409,7 @@ class Wired(unittest.TestCase):
         self.assertIs(am["amend"], True)
         self.assertEqual(am["amended"], "and tag the release")
         self.assertEqual(am["verbatim"], "a | amended: and tag the release")
-        self.assertEqual((am["by"], am["kind"], am["via"]), ("DECISIONS", "pick", "desk"), "answer row fields carry over")
+        self.assertEqual((am["by"], am["kind"], am["via"]), ("human", "pick", "desk"), "answer row fields carry over")
         self.assertNotIn("amend", lines[0])
         # readers that keep the last row per id see the whole amended answer, not the addendum alone
         self.assertEqual(self.dec.latest_log()["Q1"]["verbatim"], "a | amended: and tag the release")
@@ -421,7 +421,8 @@ class Wired(unittest.TestCase):
         self.assertEqual([r["verbatim"] for r in ui.route_state()["log"] if r["id"] == "Q1"],
                          ["a | amended: and tag the release", "a"])
         wr = _load("fleet_watch_repos", os.path.join(LIB, "fleet_watch_repos.py"))
-        self.assertEqual(wr._authentic({"id": "Q1"}), (True, "DECISIONS"), "WATCH still sees the desk's answer")
+        self.assertEqual(wr._authentic(self.mesh.get_decision("Q1")), (True, "human"), "WATCH still sees the answer")
+        self.assertEqual(wr._authentic({"id": "Q1"}), (False, "human"), "the name alone proves nothing (#1045)")
 
     # ---- UI cards and pick
     def test_card_shows_rev_and_diff(self):

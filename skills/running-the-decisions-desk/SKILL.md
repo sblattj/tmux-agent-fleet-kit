@@ -19,7 +19,7 @@ One session (the desk, `$FLEET_DECIDE`, default DECIDE) is the only place the hu
 - the desk vanished from the roster
 - a task call closed with a hold has to come back for a real pick (`fleet decisions pick` says `already answered`)
 - waking a lane that `peer_send` just reopened (`SendMessage` says `Failed to send to <lane>`)
-- which frontends an `ANSWERED-ELSEWHERE` line names
+- `ANSWERED-ELSEWHERE`: its frontends, `was this you?`
 - a lesson kept with `l` in the TUI or "Learn this" on the page
 - `fleet outbox mark-unsent`, a send that says `unverified (REASON)`, an `[outbox-delivery ID ...]` call
 - a draft stopped by a new reply (#890), or a card that says the chat was NOT READ

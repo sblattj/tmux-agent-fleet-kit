@@ -187,6 +187,14 @@ def _run(argv_or_cmd, timeout, shell=False, stdin_text=None, out_file=None, env=
             sink.close()
 
 
+def _sender():
+    """$FLEET_NAME of the lane that ran the tick, else fleet-tick. A name the mesh keeps for the desk or the human
+    (#1045) is fleet-tick too: a wake is neither's message, and the send would be refused."""
+    import fleet_mesh as mesh
+    name = mesh.canonical_name(os.environ.get("FLEET_NAME"))
+    return "fleet-tick" if not name or name in (mesh.desk_name(),) + mesh.RESERVED_SENDERS else name
+
+
 def _send(frm, to, text, timeout=SEND_TIMEOUT):
     """(ok, detail): the mesh send, so the line lands in the inbox and wakes the pane (lib/fleet_mesh.py deliver)."""
     seam = os.environ.get("FLEET_TICK_HOOKS_SEND")
@@ -364,7 +372,7 @@ def _cron_send(f, v, src, d, now, wake, emit, tell_route, text, why=""):
         # issue #782: a reopen that failed waits one interval before the next try, so a desk that can't come back
         # doesn't hold every tick for the reopen bound; the overdue WARN still says it is behind
         return False
-    ok, detail = _send(os.environ.get("FLEET_NAME") or "fleet-tick", name, text,
+    ok, detail = _send(_sender(), name, text,
                        REOPEN_SEND_TIMEOUT if parked else SEND_TIMEOUT)
     if ok:
         wake[name] = _iso(now)
@@ -564,7 +572,7 @@ def _overdue(f, v, d, last, idle, now, emit, wake=None, waited=None):
     route = _route_name()
     if not route or route == f["name"]:
         return
-    ok, detail = _send(os.environ.get("FLEET_NAME") or "fleet-tick", route, line + " (from the schedule's tick-hooks job; told once until a wake fires)")
+    ok, detail = _send(_sender(), route, line + " (from the schedule's tick-hooks job; told once until a wake fires)")
     if not ok:
         emit("WARN wake %s: could not tell %s (%s); the next run tries again" % (f["name"], route, detail))
         return
@@ -633,7 +641,7 @@ def _expiry_wake(lanes, settings, now, wake, emit):
     name = auth[0]["name"]
     timeout = REOPEN_SEND_TIMEOUT if auth[0].get("status") == "parked" else SEND_TIMEOUT
     what = _expiry_what(len(refs) - len(key_refs) - len(sso_refs), len(key_refs), len(sso_refs))
-    ok, detail = _send(os.environ.get("FLEET_NAME") or "fleet-tick", name, EXPIRY_TEXT % (_src_word(src), what), timeout)
+    ok, detail = _send(_sender(), name, EXPIRY_TEXT % (_src_word(src), what), timeout)
     if ok:
         wake["_expiry_set"] = refs
         _write_json(os.path.join(_state(), "wake.json"), wake)

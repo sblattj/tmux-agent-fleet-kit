@@ -320,6 +320,7 @@ class CallUpkeep(TtlBase):
         self.assertEqual([args.args[1] for args in wake.call_args_list], ["lane-b"])
         self.assertEqual(len(self.answers_in("lane-b")), 1)
 
+    @patch.object(mesh, "answer_fence", lambda **_: "decide")  # DECIDE answers: no #1045 ask, so no wake of its own
     def test_oserror_before_wake_is_still_owed_on_repeat_answer(self):
         cid = self.pin_ask("lane-b")
         with patch.object(mesh, "wake", side_effect=OSError("wake interrupted")):
@@ -1044,6 +1045,7 @@ m.retry_decision_delivery({cid!r})
         self.assertEqual(sum(m["text"].startswith(f"RECHECK {due} ") for m in self.inbox("DECISIONS")), 1)
         self.assertEqual(self.answers_in("lane-b"), [f"[answer {answered}] a: round"])
 
+    @patch.object(mesh, "answer_fence", lambda **_: "decide")  # DECIDE answers: no #1045 ask, so no wake of its own
     def test_watch_wake_backoff_survives_each_pass_and_warns_once(self):
         cid = self.ask("Which icon?", "lane-a", "round,line")
         outcomes = [("stub", False, "failed"), ("stub", True, "deferred (busy)"),
@@ -1081,6 +1083,7 @@ m.retry_decision_delivery({cid!r})
         self.assertTrue(self.rows()[cid]["answerDelivery"]["lanes"]["lane-a"]["wake"])
         self.assertEqual(len(self.answers_in("lane-a")), 1)
 
+    @patch.object(mesh, "answer_fence", lambda **_: "decide")  # DECIDE answers: no #1045 ask, so no wake of its own
     def test_watch_finishes_skipped_missing_and_night_wakes(self):
         for case, lane in (("skipped", "lane-a"), ("missing", "lane-b"), ("night", "lane-c")):
             with self.subTest(case=case):

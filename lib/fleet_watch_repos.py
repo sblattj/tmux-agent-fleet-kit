@@ -235,16 +235,17 @@ def _load_ask(state):
 
 def _authentic(row):
     """(ok, by): the human gave this answer: a `fleet decisions pick` or the UI (human_only-gated; its row carries
-    `via` such as "ui"), or the desk's own decision_answer (its log row's `by` is the desk). `via: "desk"` alone
-    proves nothing: `fleet mesh mark` stamps it for any caller, so that case needs the desk's log row."""
+    `via` such as "ui"), or the desk's own decision_answer (its log row's `by` is the desk, or `human`
+    with the caller label the call holds). `via: "desk"` alone proves nothing: `fleet mesh mark` stamps it for any
+    caller, so that case needs the log row."""
     import fleet_mesh as mesh
     if row.get("via") and row.get("via") != "desk" and row.get("answerKind"):
         return True, "human via %s" % row["via"]
-    by = None
+    by, signed = None, False
     for rec in mesh.decision_log_rows():
         if rec.get("id") == row.get("id") and not rec.get("action"):
-            by = rec.get("by")
-    if by and by == mesh.desk_name():
+            by, signed = rec.get("by"), mesh.answer_signed(rec, row)
+    if signed:
         return True, by
     return False, by
 

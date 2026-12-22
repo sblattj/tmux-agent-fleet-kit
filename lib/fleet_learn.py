@@ -2599,7 +2599,7 @@ OUTCOME_SUMMARY_TIMEOUT = 20
 OUTCOME_SUMMARY_MAX = 10
 OUTCOME_SUMMARY_LINES = 2
 _ITEM_LANE_TYPES = ("route-done", "goal", "decisions-log")
-_NOT_LANES = {"questions-desk", "human", "manual"}
+_NOT_LANES = {"questions-desk", "human", "plain-shell", "unnamed", "manual"}
 
 
 def _human_names():

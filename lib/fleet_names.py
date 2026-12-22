@@ -5,7 +5,7 @@ routes and its tell body all check names here, so every one of them takes every 
 A lane name is `[A-Za-z0-9._-]`, 1 to MAX_LANE characters, and not only dots (`.` and `..` are path steps: the name
 becomes a file name under $FLEET_STATE). A relayed sender is `NAME@FLEET`, FLEET the relay's fleet-name rule.
 
-usage: fleet_names.py lane NAME   exit 0 when NAME is a lane name the launcher takes, else 1 (prints nothing)
+usage: fleet_names.py lane NAME   exit 0 when NAME is a lane name the launcher takes, 3 when it is reserved, else 1 (prints nothing)
 """
 import re
 import sys
@@ -19,6 +19,9 @@ MAX_LANE = 200
 LANE_NAME_RX = r"(?=[A-Za-z0-9._-]*[A-Za-z0-9_-])[A-Za-z0-9._-]{1,%d}" % MAX_LANE
 LANE_NAME = re.compile(LANE_NAME_RX)
 FLEET_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")  # a peer fleet's name, as lib/fleet_relay_server.py NAME
+
+
+RESERVED = frozenset(("human", "plain-shell", "unnamed"))  # senders that are no lane (#1045), in any case
 
 
 def is_lane_name(s):
@@ -41,7 +44,7 @@ def main(argv):
     if len(argv) != 3 or argv[1] != "lane":
         sys.stderr.write(__doc__.split("usage: ", 1)[1])
         return 2
-    return 0 if is_lane_name(argv[2]) else 1
+    return 1 if not is_lane_name(argv[2]) else 3 if argv[2].lower() in RESERVED else 0
 
 
 if __name__ == "__main__":

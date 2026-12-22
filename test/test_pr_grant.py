@@ -557,6 +557,14 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                 self.assertEqual(written["shownVersion"], token)
                 expected = ("quiet-queue", "cli") if frontend == "quiet-queue" else ("ui", frontend)
                 self.assertEqual((written["via"], written["frontend"]), expected)
+                if frontend != "quiet-queue":  # issue #1045: signed `human`, which counts only beside the stored caller
+                    self.assertEqual((written["by"], written["caller"]), ("human", calls["Q1"]["answerCaller"]))
+                    kept = log.read_text()
+                    for caller in ("page", "decide", None):
+                        log.write_text(kept.replace('"caller": "%s"' % written["caller"], '"caller": %s' % json.dumps(caller)))
+                        self.assertNotEqual(log.read_text(), kept)
+                        self.cli("grant", PR, "--call", "Q1", error="missing an explicit current grant answer")
+                    log.write_text(kept)
                 self.cli("grant", PR, "--call", "Q1", error="must have a role", env={"FLEET_NAME": "roleless"})
                 self.cli("grant", PR, "--call", "Q1", env={"FLEET_NAME": "fixture-lane", "FLEET_ROLE": "worker"})
                 self.assertEqual(self.cli("status", PR)["words"], "a")

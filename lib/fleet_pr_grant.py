@@ -240,7 +240,9 @@ def verify_amendments(call, pick, amendments):
         delivery = (pick["deliveryId"],) if number == 0 else (None, pick["deliveryId"])
         if (line.get("amend") is not True or line.get("id") != cid or not isinstance(addendum, str)
                 or not isinstance(line.get("amendmentId"), str) or line.get("amendsDeliveryId") not in delivery
-                or "amendsIdentity" in line or line.get("by") != mesh.desk_name() or line.get("verbatim") != verbatim
+                or "amendsIdentity" in line or line.get("verbatim") != verbatim
+                # The store holds the last amendment only, so an earlier one shows its caller label in the log alone.
+                or not mesh.answer_signed(line, call if number == len(amendments) - 1 else None)
                 or any(field in line for field in ("shownVersion", "answeredRev", "deliveryId", "frontend"))
                 or not restates_pick(addendum, picked)):
             raise refused
@@ -251,6 +253,7 @@ def verify_amendments(call, pick, amendments):
     # The store dropped the pick's binding when the amendment replaced the answer; bind against the logged pick.
     return dict(call, answer=words, shownVersion=pick.get("shownVersion"), answeredRev=pick.get("answeredRev"),
                 answerKind=pick.get("kind"), via=pick.get("via"), answerFrontend=pick.get("frontend"),
+                answerCaller=pick.get("caller"),
                 answerDelivery={"key": pick["deliveryId"], "from": pick.get("by")})
 
 
@@ -301,7 +304,7 @@ def decision(key, cid):
     if (frontend not in allowed_frontends.get(via, ()) or via != call.get("via")
             or frontend != call.get("answerFrontend") or not isinstance(delivery, dict)
             or not delivery.get("key") or row.get("deliveryId") != delivery["key"]
-            or row.get("by") != delivery.get("from") or row.get("by") != mesh.desk_name()
+            or row.get("by") != delivery.get("from") or not mesh.answer_signed(row, call)
             or row.get("human") is False or not answered or words != call.get("answer")
             or expanded.strip().lower() not in ({"yes", YES.lower()} | picks.keys())):
         raise Refused("missing an explicit current grant answer from DECIDE; open a fresh call")

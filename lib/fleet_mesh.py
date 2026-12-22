@@ -71,62 +71,113 @@ def orch_name():
     return os.environ.get("FLEET_ROUTE") or "ROUTE"
 
 
-# Issue #1029: what `fleet send` and `fleet relay send` sign with where there is no lane name. Never a desk's: lanes act
-# on a message from ROUTE or DECIDE (rearm_reason), and anything can run a plain shell.
-PLAIN_SHELL = "plain-shell"
+# Issue #1029, #1045: what a send, a change to a call and an answer are signed with when no lane and no desk is above
+# them. Never a desk's name: lanes act on a message from ROUTE or DECIDE (rearm_reason), and any script with no lane above
+# it gets this one. So the name proves nothing by itself; what the human decided is the recorded answer and its caller.
+HUMAN = "human"
+OLD_HUMAN = "plain-shell"  # the same label in rows and commands from before #1045
+UNNAMED = "unnamed"  # neither a lane nor the human could be shown: a schedule job, a tick hook, an unreadable ancestry
+RESERVED_SENDERS = (HUMAN, OLD_HUMAN, UNNAMED)  # lib/fleet_names.py refuses them as lane names
+DECIDE_CALLERS = ("decide", "decide-unverified")  # lib/fleet_caller.py CALLERS
+DOUBTFUL_CALLERS = ("fleet-pane", "no-terminal")  # accepted, and DECIDE asks the human once whether it was them
 
 
-def sender_name():
-    """The sender of a send from a command line: $FLEET_NAME, else the adopted desk it runs under (issue #824), else
-    PLAIN_SHELL."""
-    name = os.environ.get("FLEET_NAME")
-    if name:
+def canonical_name(name):
+    """The name without spaces around it. A reserved name and the desk's in their one spelling, whatever the case, and
+    HUMAN for its old name."""
+    if not isinstance(name, str):
         return name
-    if not os.environ.get("FLEET_SIDE"):
-        try:
-            import fleet_desk_adopt
-            ident = fleet_desk_adopt.identity()
-        except Exception as e:  # a failed lookup never blocks the send
-            log("adopted identity lookup failed: %s" % type(e).__name__)
-            ident = None
-        if ident:
-            return ident[0]
-    return PLAIN_SHELL
+    name = name.strip()
+    if name.lower() in RESERVED_SENDERS:
+        return UNNAMED if name.lower() == UNNAMED else HUMAN
+    return desk_name() if name.lower() == desk_name().lower() else name
 
 
-def acting_name():
-    """Issue #1033: who changes a call or writes to its asker from a command line: $FLEET_NAME when it isn't the
-    desk's, else what the processes above say (lib/fleet_caller.py): the desk, the lane it runs under, or
-    sender_name(). Relayed answers keep the desk's name (fleet_decisions.sender)."""
-    name, desk = os.environ.get("FLEET_NAME"), desk_name()
-    if name and name != desk:
-        return name
+def _own_name():
+    """$FLEET_NAME, but never a reserved sender name: those are only given by _name_from_ancestry."""
+    name = canonical_name(os.environ.get("FLEET_NAME"))
+    return None if name in RESERVED_SENDERS else name
+
+
+def _name_from_ancestry(sure=False):
+    """The desk, the lane this runs under, HUMAN when neither is above it, else UNNAMED (lib/fleet_caller.py). sure: a
+    desk session the roster can't vouch for is UNNAMED too."""
     here = os.path.dirname(os.path.abspath(__file__))
     if here not in sys.path:
         sys.path.insert(0, here)
     import fleet_caller
     try:
-        if fleet_caller.answer_caller() in ("decide", "decide-unverified"):
-            return desk
+        caller = fleet_caller.answer_caller()
+        return UNNAMED if sure and caller == "decide-unverified" else answer_sender(caller)
     except fleet_caller.NotAllowed:
         try:
             lane = fleet_caller.resolve_caller_lane()[2]
         except (OSError, subprocess.SubprocessError):
             lane = None
-        if lane and lane != desk:
-            return lane
-    who = sender_name()
-    return PLAIN_SHELL if who == desk else who
+        return lane if lane and lane != desk_name() else UNNAMED
+
+
+def _adopted_name():
+    """The adopted desk this runs under (issue #824), or None."""
+    if os.environ.get("FLEET_SIDE"):
+        return None
+    try:
+        import fleet_desk_adopt
+        ident = fleet_desk_adopt.identity()
+    except Exception as e:  # a failed lookup never blocks the send
+        log("adopted identity lookup failed: %s" % type(e).__name__)
+        return None
+    return ident[0] if ident else None
+
+
+def sender_name():
+    """The sender of a send from a command line: $FLEET_NAME, else the adopted desk it runs under (issue #824), else
+    what the processes above say, so a lane without its settings can't sign as HUMAN (issue #1045)."""
+    return _own_name() or _adopted_name() or _name_from_ancestry(sure=True)
+
+
+def acting_name():
+    """Issue #1033: who changes a call or writes to its asker from a command line: $FLEET_NAME when it isn't the
+    desk's, else what the processes above say: the desk, the lane it runs under, an adopted desk, HUMAN or UNNAMED."""
+    name = _own_name()
+    if name and name != desk_name():
+        return name
+    who = _name_from_ancestry()
+    if who in RESERVED_SENDERS and not name:
+        return _adopted_name() or who
+    return who
+
+
+def answer_sender(caller):
+    """Who signs an answer, from the caller label recorded with it (answer_fence): the desk for DECIDE's own, HUMAN for
+    any other. An answer from before the label (#1034) went out as the desk's."""
+    return HUMAN if caller and caller not in DECIDE_CALLERS else desk_name()
+
+
+def answer_signed(line, row=None):
+    """True when a decisions-log line carries a real answer's signature: the desk's, or HUMAN's with the caller label
+    beside it, the same one the store's row holds. The name HUMAN alone is never enough."""
+    by, caller = line.get("by"), line.get("caller")
+    if by and by == desk_name():
+        return True
+    if by != HUMAN or not caller or answer_sender(caller) != HUMAN:
+        return False
+    if row is None:
+        return True
+    amendment = row.get("answerAmendment")
+    held = amendment.get("caller") if line.get("amend") and isinstance(amendment, dict) else row.get("answerCaller")
+    return held == caller
 
 
 def refuse_name_claim(by, verb):
     """Issue #1033: only the desk itself acts under the desk's name, and only a shell that is no lane (or the desk, for
-    the human) under PLAIN_SHELL."""
-    if by in (desk_name(), PLAIN_SHELL):
+    the human) under HUMAN."""
+    by = canonical_name(by)
+    if by in (desk_name(),) + RESERVED_SENDERS:
         who = acting_name()
         if who not in (by, desk_name()):
             raise PermissionError("%s can't %s as %s: only %s itself uses that name" % (
-                who, verb, by, by if by != PLAIN_SHELL else "a shell that is no lane"))
+                who, verb, by, by if by == desk_name() else "a shell that is no lane"))
 
 
 # Desk names from before the four-desk rename. A lane launched before it still has FLEET_DECIDE=DECISIONS and
@@ -6437,7 +6488,9 @@ def _sender(args):
     if not _MCP_CALL[0]:
         if not s:
             raise ValueError("no sender: pass `from` or set FLEET_NAME")
-        return s
+        return canonical_name(s)
+    if s and s.lower() in RESERVED_SENDERS:
+        raise NotALane("refused: %r is not a lane's name, so nothing was written. Use your own lane name" % s)
     if not s:
         raise NotALane("refused: this session is not a fleet lane (its fleet server has no lane name), so it can't "
                        "send messages or open or answer calls; nothing was written. Do not retry under a made-up name. "
@@ -7321,7 +7374,7 @@ def t_decision_refresh(args):
         raise ValueError("no such decision: %s" % did)
     askers = current_askers(row)
     refuse_name_claim(by, "refresh a call")
-    human = by == PLAIN_SHELL and not _MCP_CALL[0] and human_caller()  # issue #1033: the human's own shell, by its name
+    human = by == HUMAN and not _MCP_CALL[0] and human_caller()  # issue #1033: the human's own shell, by its name
     if by not in askers and by != desk_name() and not human:
         raise ValueError("%s is %s's call: only its asker or the desk refreshes it" % (row.get("id"), ", ".join(askers)))
     if row.get("status") != "open":
@@ -7502,6 +7555,8 @@ def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=No
     clear_decision_answer_fields(row)
     row.update(status=status, answer=answer, answeredAt=stamp or now())
     row.update(fields or {})
+    if row.get("answerCaller") in DOUBTFUL_CALLERS and not row.get("joinedAnswerOf"):
+        queue_was_it_you(row, row, answer)
     if explicit:
         try:
             damage = answer_log().unresolved_damage(row)
@@ -7510,6 +7565,36 @@ def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=No
         else:
             if damage:
                 row["answerLogDamageBefore"] = damage
+
+
+def was_it_you(did, caller, answer, at, frontend, kind="pick"):
+    """The one line DECIDE gets for an answer whose caller is in DOUBTFUL_CALLERS (issue #1045). The answer stands; DECIDE
+    asks the human once. It takes the place of the plain ANSWERED-ELSEWHERE line, so an answer never sends both."""
+    import fleet_caller
+    text = " ".join(str(answer).split())
+    letter = re.match(r"([a-z]):", text)
+    what = letter.group(1) if letter and kind == "pick" else kind
+    return 'ANSWERED-ELSEWHERE %s %s (%s). Ask the human once, was this you? Answer: "%s". Caller: %s (%s). At: %s' % (
+        did, what, frontend, text if len(text) <= 300 else text[:297] + "...", caller, fleet_caller.CALLERS[caller], at)
+
+
+def queue_was_it_you(row, source, answer, kind=None):
+    """Queue that line with the answer, in the same store write; flush_decision_notices sends it once."""
+    caller = source.get("answerCaller") or source.get("caller")
+    _queue_decision_notice(row, HUMAN, desk_name(), was_it_you(
+        row["id"], caller, answer, source.get("answeredAt") or source.get("at"),
+        source.get("answerFrontend") or source.get("via") or "desk", kind or source.get("answerKind") or "pick"))
+
+
+def flush_was_it_you(caller):
+    """Send what queue_was_it_you left. A failure stays queued for upkeep and never fails the answer."""
+    if caller not in DOUBTFUL_CALLERS:
+        return {}
+    try:
+        return flush_decision_notices(recover_answers=False)
+    except Exception as e:
+        log("was-it-you notice: %s" % type(e).__name__)
+        return {}
 
 
 def reopen_decision(row, stamp=None):
@@ -7550,8 +7635,8 @@ def _answer_text_matches(text, choices):
     return False
 
 
-def _desk_answer_lines(row, sender, askers, relayed_to=()):
-    """Find inbox evidence for the same answer in this generation."""
+def _desk_answer_lines(row, askers, relayed_to=()):
+    """Find inbox evidence for the same answer in this generation: lines the desk sent. HUMAN's prove nothing (#1045)."""
     answer = answer_with_text(row, row["answer"])
     choices = {answer}
     if re.match(r"^[a-z]:", answer) and answer_with_text(row, answer[0]) == answer:
@@ -7570,7 +7655,7 @@ def _desk_answer_lines(row, sender, askers, relayed_to=()):
             continue
         for item in reversed(items):
             text = item.get("text")
-            if (item.get("from") != sender or str(item.get("at") or "") < since or not isinstance(text, str)
+            if (item.get("from") != desk_name() or str(item.get("at") or "") < since or not isinstance(text, str)
                     or str(item.get("id") or "").startswith("decision-answer-")):
                 continue
             prefix = next((prefix for prefix in prefixes if text.startswith(prefix)), None)
@@ -7589,7 +7674,7 @@ def queue_decision_delivery(row, sender, note="", *, desk_relay=False, relayed_t
     recipients = _delivery_askers(row, askers)
     if _current_delivery(row):
         return
-    known = set(_desk_answer_lines(row, sender, recipients, relayed_to)) if desk_relay else set()
+    known = set(_desk_answer_lines(row, recipients, relayed_to)) if desk_relay else set()
     row["answerDelivery"] = {
         "key": uuid.uuid4().hex, "identity": answer_delivery_identity(row), "from": sender, "note": note,
         "text": decision_answer_line(row["id"], answer_with_text(row, row["answer"]), note, row.get("answerKind")),
@@ -7926,6 +8011,8 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
                     or ([row["from"]] if row.get("from") else []))
         if legacy is not None:
             line.update({k: legacy[k] for k in ("by", "kind", "via") if k in legacy})
+        if caller:  # issue #1045: signed by who added it, not by who gave the answer
+            line["by"] = answer_sender(caller)
 
         def check_target(target):
             if (answer_delivery_identity(target) != answer_delivery_identity(row)
@@ -7936,6 +8023,8 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
         def commit(target):
             check_target(target)
             _save_amendment(target, line)
+            if joined and caller in DOUBTFUL_CALLERS:
+                queue_was_it_you(target, line, addendum, kind="amend")
             if damaged_before:
                 target["answerLogDamageBefore"] = damaged_before
 
@@ -7959,6 +8048,7 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
                               "Store: %s. Amendment log: %s" % (cid, store_error, log_error)) from log_error
             print("WARN %s amendment saved only in the decisions log. Store: %s" % (cid, store_error),
                   file=sys.stderr)
+            tell_was_it_you(line, addendum, "amend")
             return
         try:
             _flush_amendment(line)
@@ -7974,6 +8064,18 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
                 amend_decision(partner, addendum, desk_script=desk_script, legacy=legacy, joined=False, caller=caller)
             except (OSError, ValueError) as exc:
                 print("WARN %s amended; its joined call %s was not: %s" % (cid, partner, exc), file=sys.stderr)
+
+
+def tell_was_it_you(line, answer, kind):
+    """was_it_you for an answer no store row could hold, so nothing is queued: sent at once."""
+    if line.get("caller") not in DOUBTFUL_CALLERS:
+        return None
+    text = was_it_you(line["id"], line["caller"], answer, line.get("at") or now(), line.get("via") or "desk", kind)
+    try:
+        return deliver(HUMAN, desk_name(), text, message_key="was-it-you-" + hashlib.sha256(text.encode()).hexdigest()[:32])
+    except Exception as e:  # the answer is already recorded
+        log("was-it-you notice: %s" % type(e).__name__)
+        return None
 
 
 def _joined_answer_partners(row):
@@ -8606,7 +8708,6 @@ def t_decision_answer(args):
 def _answer_decision_locked(args, row, answer, caller):
     _check_desk_closed(row)
     answer = answer_with_text(row, answer)
-    frm = os.environ.get("FLEET_NAME") or desk_name()
     if row.get("status") == "answered":
         if answer != answer_with_text(row, row.get("answer")) or current_answer_amendment(row):
             raise closed_error(row)
@@ -8631,7 +8732,7 @@ def _answer_decision_locked(args, row, answer, caller):
                     raise AnswerVersionChanged("%s changed while recovering delivery" % current["id"])
                 if current_answer_amendment(current):
                     raise closed_error(current)
-                queue_decision_delivery(current, frm, note, desk_relay=True)
+                queue_decision_delivery(current, answer_sender(current.get("answerCaller")), note, desk_relay=True)
             update_decision(row["id"], adopt)
             delivery = retry_decision_delivery(row["id"], record_log=True, locked=True) or {}
             return "answered %s; %s" % (row["id"], "; ".join(delivery.values()) or "no asker to deliver to")
@@ -8646,12 +8747,13 @@ def _answer_decision_locked(args, row, answer, caller):
         fields["shownVersion"] = version
     if note.startswith("subject ") and note.endswith("re-checked: unchanged"):
         fields["subjectCheck"] = note
-    frm = os.environ.get("FLEET_NAME") or desk_name()
+    frm = answer_sender(caller)
     targets = [row.get("from"), *(row.get("askers") or [])]
     target = mark_decision(row["id"], answer, extra=fields, only_open=True, checked=row,
                            answer_delivery=(frm, note), askers=targets)
     delivery = retry_decision_delivery(target["id"], record_log=True,
                                        expected_key=target["answerDelivery"]["key"], locked=True) or {}
+    flush_was_it_you(caller)
     return "answered %s; %s" % (target["id"], "; ".join(delivery.values()) or "no asker to deliver to")
 
 
@@ -9419,17 +9521,19 @@ def decision_cli(args):
                 raise ValueError("desk relay recipients must be a JSON list of lane names")
             amend_decision(args[1], args[2], recipients, desk_script=args[4], caller=caller)
             _follow_task_amendments()
+            flush_was_it_you(caller)
             return 0
         if verb == "append-log" and len(args) == 1:
             caller = answer_fence()
             rec = decode_json(sys.stdin.read())
             if not isinstance(rec, dict) or not rec.get("id") or not isinstance(rec.get("verbatim"), str):
                 raise ValueError("append-log requires an answer record")
-            rec["caller"] = caller
+            rec.update(caller=caller, by=answer_sender(caller))
             row = decision_write_target(rec["id"])
             if rec.get("amend") and isinstance(rec.get("amended"), str):
                 amend_decision(rec["id"], rec["amended"], rec.get("relayedTo"), legacy=rec, caller=caller)
                 _follow_task_amendments()
+                flush_was_it_you(caller)
             else:
                 cid = row["id"] if row else rec["id"]
                 with decision_delivery_lock(cid):
@@ -9437,6 +9541,9 @@ def decision_cli(args):
                     if current and current_answer_amendment(current):
                         raise Refused("%s has an amended answer" % cid)
                     _append_line(decisions_log_path(), json.dumps(rec))
+                asked = current and current.get("answer") == rec["verbatim"] and current.get("answerCaller") in DOUBTFUL_CALLERS
+                if not rec.get("frontend") and not asked:  # a pick (it names its frontend) or the stored answer did it
+                    tell_was_it_you(rec, rec["verbatim"], "pick")
             return 0
         if verb == "latest-log" and len(args) == 2:
             print(json.dumps(latest_decision_answers().get(args[1], {})))
@@ -9465,14 +9572,14 @@ def decision_cli(args):
             if row.get("status") != "open":
                 raise closed_error(row)
             note, relayed_to, already_relayed = "", [], False
-            sender = os.environ.get("FLEET_NAME") or desk_name()
+            sender = answer_sender(caller)
             normalized = answer_with_text(row, answer)
             if verb == "mark" and parsed.status == "answered":
                 relayed_to = json.loads(os.environ.get("FLEET_DECISION_RELAYED_TO") or "[]")
                 if not isinstance(relayed_to, list) or not all(isinstance(x, str) for x in relayed_to):
                     raise ValueError("desk relay recipients must be a JSON list of lane names")
                 recipients = _delivery_askers(row, relayed_to)
-                confirmed = set(_desk_answer_lines(dict(row, answer=normalized), sender, recipients, relayed_to))
+                confirmed = set(_desk_answer_lines(dict(row, answer=normalized), recipients, relayed_to))
                 already_relayed = bool(recipients) and confirmed == set(recipients)
             if verb == "check" or parsed.status == "answered":
                 kind = getattr(parsed, "kind", "pick")
@@ -9521,10 +9628,14 @@ def decision_cli(args):
                     except (OSError, subprocess.SubprocessError) as exc:
                         raise Refused("%s answer saved in the store, but the desk copy failed: %s" %
                                       (row["id"], exc)) from exc
+            flush_was_it_you(caller)
             print(marked["id"])
             return 0
         if verb == "may-answer" and len(args) == 1:
             answer_fence()
+            return 0
+        if verb == "tell-elsewhere" and len(args) == 3:  # desk.sh elsewhere, for a desk item with no store row
+            tell_was_it_you({"id": args[1], "caller": answer_fence()}, args[2], "own")
             return 0
         if verb == "may-mirror" and len(args) == 1:
             # desk.sh _record-*: they copy an answer the store already holds to the desk, word for word, and refuse
@@ -9584,7 +9695,11 @@ def main(argv):
     if cmd == "send" and len(argv) >= 5:
         import fleet_desks_retired
         try:
-            print(deliver(argv[2], argv[3], " ".join(argv[4:])))
+            refuse_name_claim(argv[2], "send")
+            print(deliver(canonical_name(argv[2]), argv[3], " ".join(argv[4:])))
+        except PermissionError as e:
+            sys.stderr.write("FAIL not sent: %s\n" % e)
+            return 4
         except fleet_desks_retired.Unreadable as e:
             sys.stderr.write("FAIL not sent: %s\n" % e)
             return 1

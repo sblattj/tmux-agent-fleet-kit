@@ -1049,10 +1049,22 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
 - The real caller (issue #1033, `fleet_mesh.acting_name`): `overtakenBy`, `refreshedBy` and a revision's `by`, and the
   sender of `[overtaken Qn]`, `[revised Qn]`, `[refresh Qn]`, the join note and the note that a call was answered elsewhere,
   are whoever ran the command: `$FLEET_NAME`, `$FLEET_DECIDE` only when the processes above are really the desk, else the
-  lane found above, else `plain-shell`. `refresh-call --by`, `revise --by` and `from` refuse the desk's name from anyone
-  else, and `plain-shell` from a lane. The human in their own shell may refresh or revise any call, stored as `plain-shell`; the desk is told of a
-  revision it didn't make. A relayed answer and its log row's `by` keep the desk's name, which `pr_grant`, the TASK
-  forward and `watch_repos` match on; `caller` on the log row says who gave it. Rows written before this keep their names.
+  lane found above, else `human` (`plain-shell` before #1045; `unnamed` when no lane is named but a job, a hook or an
+  unreadable ancestry is above it). `refresh-call --by`, `revise --by` and `from` refuse the desk's name from anyone
+  else, and `human` (or its old name) from a lane. The human in their own shell may refresh or revise any call, stored as `human`; the desk is told of a
+  revision it didn't make. Rows written before this keep their names.
+- Who signs an answer (issue #1045, `fleet_mesh.answer_sender`): the relay and its log row's `by` are the desk's name for
+  the callers `decide` and `decide-unverified`, `human` for every other. An amendment is signed by who added it.
+  `pr_grant`, the TASK forward and `watch_repos` ask `fleet_mesh.answer_signed(line, row)`: the desk's name, or `human`
+  with a `caller` that is not DECIDE's and equals the store row's `answerCaller`. The name `human` alone is no proof: it
+  re-arms no goal (an `[answer Qn]` line does, from any sender) and never stands in for an answer already relayed.
+  `human`, `plain-shell` and `unnamed`, in any case, are refused as lane names (`fleet_names.py lane` exits 3).
+  `fleet_mesh.py send FROM TO TEXT` takes the desk's name or `human` only from whoever really is that (exit 4).
+- Was this you (issue #1045): an answer or amendment whose caller is `fleet-pane` or `no-terminal` is recorded and
+  relayed as any other, and DECIDE gets one woken line in place of the plain notice: `ANSWERED-ELSEWHERE <id> <letter|
+  own|edit|refuse|amend> (<frontend>). Ask the human once, was this you? Answer: "...". Caller: <caller> (<meaning>). At:
+  <time>`. It is queued in the call's `pendingNotices` with the answer, so a failed send is retried and never repeated;
+  a joined call adds none. An answer with no store row (`desk.sh elsewhere` on a desk item included) sends it at once.
 - `decision_refresh {id, note?, ttl?, recheckAfter?, subject?}`: the asker (or the desk) says the open call still holds.
   It re-pins the subject (a failed read refuses), sets `refreshedAt`/`refreshedBy`, drops `recheckAfter` unless given,
   appends `refreshes[]` and tells the other side `[refreshed Qn by X] still holds ...`. `decision_revise` also sets
@@ -4337,7 +4349,7 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   before #340 takes it too. The receiver delivers a `ROUTE` message to its own ROUTE desk (`$FLEET_ROUTE`, else
   ROUTE). `NAME@PEER` goes to that lane, never to the door. `TEXT -` reads stdin; the sender is `--from`, else
   `fleet_mesh.sender_name()` (`$FLEET_NAME`, else the adopted desk's
-  name, else `plain-shell`, never a desk by default, #1029; `fleet send` uses the same; acks land in that sender's inbox). `peer_send` keeps its grammar: a bare NAME there is
+  name, else `human`, never a desk by default, #1029, #1045; `fleet send` uses the same; acks land in that sender's inbox). `peer_send` keeps its grammar: a bare NAME there is
   always a local lane.
 - **relay.json** (`$FLEET_STATE/relay.json`):
   `{"self":{"name":"alpha","key_file":PATH},"relay":{"kind":"http","endpoint":URL,"token_file":PATH[,"trust_ca_file":PATH]},

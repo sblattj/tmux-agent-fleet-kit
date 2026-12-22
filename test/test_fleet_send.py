@@ -14,6 +14,10 @@ sys.path.insert(0, str(LIB))
 
 import fleet_mesh  # noqa: E402
 import fleet_send_cli  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lane_env import run_as_person  # noqa: E402
+
+run_as_person()  # issue #1045: a send with no lane name is signed by the processes above it
 
 
 class TestFleetSend(unittest.TestCase):
@@ -67,8 +71,8 @@ class TestFleetSend(unittest.TestCase):
 
     def test_sender_name(self):
         cases = [
-            ("plain shell", {}, "plain-shell"),
-            ("plain shell that knows the desk's name", {"FLEET_ROUTE": "ROUTE"}, "plain-shell"),
+            ("plain shell", {}, "human"),
+            ("plain shell that knows the desk's name", {"FLEET_ROUTE": "ROUTE"}, "human"),
             ("ROUTE", {"FLEET_NAME": "ROUTE", "FLEET_ROLE": "route"}, "ROUTE"),
             ("desk", {"FLEET_NAME": "DECIDE", "FLEET_ROLE": "decide"}, "DECIDE"),
             ("lane", {"FLEET_NAME": "lane-a", "FLEET_ROLE": "worker"}, "lane-a"),
@@ -97,15 +101,15 @@ class TestFleetSend(unittest.TestCase):
     def test_plain_shell_does_not_answer_a_route_hold(self):
         marker = {"calls": ["R1"], "holds": {"R1": "ROUTE"}}
         self.assertEqual(fleet_mesh.rearm_reason("ROUTE", "go", marker), "from ROUTE")
-        self.assertIsNone(fleet_mesh.rearm_reason("plain-shell", "go", marker))
-        self.assertIsNone(fleet_mesh.rearm_reason("plain-shell", "go", {"calls": ["Q1"]}))
+        self.assertIsNone(fleet_mesh.rearm_reason("human", "go", marker))
+        self.assertIsNone(fleet_mesh.rearm_reason("human", "go", {"calls": ["Q1"]}))
         print("PASS fleet send: a plain shell does not re-arm a wait as ROUTE would")
 
     def test_what_a_message_text_still_rearms(self):
         # the name alone re-arms nothing, but a call id or a relayed answer does, whoever sent it
         marker = {"calls": ["Q1"]}
-        self.assertEqual(fleet_mesh.rearm_reason("plain-shell", "[answer Q1] a", marker), "answer Q1")
-        self.assertEqual(fleet_mesh.rearm_reason("plain-shell", "Q1 is in", marker), "names Q1")
+        self.assertEqual(fleet_mesh.rearm_reason("human", "[answer Q1] a", marker), "answer Q1")
+        self.assertEqual(fleet_mesh.rearm_reason("human", "Q1 is in", marker), "names Q1")
 
     def test_scheduled_wake_still_rearms_a_loop_lane(self):
         # the scheduled wake used to arrive as ROUTE, which re-armed a hold on someone outside the fleet

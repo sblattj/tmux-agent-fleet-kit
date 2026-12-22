@@ -1394,7 +1394,9 @@ cmd_launch() {
   fi
   local name=$1 mode=$2 arg=${3:-}
   [ "$reuse_settings" = 0 ] || [ "$mode" = desk ] || die "--reuse-settings is for desk replacements"
-  python3 "$ROOT/lib/fleet_names.py" lane "$name" || die "name must match [A-Za-z0-9._-], 1 to 200 characters, not only dots: $name"  # one rule, lib/fleet_names.py (#737)
+  local named=0; python3 "$ROOT/lib/fleet_names.py" lane "$name" || named=$?  # one rule, lib/fleet_names.py (#737)
+  [ "$named" != 3 ] || die "lane name $name is reserved: it is how the kit signs what no lane sent (#1045)"
+  [ "$named" = 0 ] || die "name must match [A-Za-z0-9._-], 1 to 200 characters, not only dots: $name"
   case "$name" in
     [Ll][Ii][Vv][Ee]-[Ii][Nn][Tt][Aa][Kk][Ee]) die "lane name $name is reserved for live transcript intake" ;;
   esac
