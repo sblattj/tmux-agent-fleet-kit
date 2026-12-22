@@ -177,6 +177,13 @@ that can't be read, is cut short, is too old, is older than the card's own read 
 messages of the last 30 days are compared one by one. Behind those, the number of messages and one hash over the list are
 compared, so a message that came in late with an old date stops the send too.
 
+**A quiet chat.** `whosaid teams live` answers the same empty list for a chat with nothing in 30 days and for a chat it
+doesn't hold, so an empty list proves nothing. When a card finds nothing, it looks once more without the 30 days, only to
+find the newest message whosaid holds. The card and the send then read from just before that message, and never from
+later than 30 days ago. A message dated
+from then on counts like any other, and an edit or removal of that newest message does too; older history that Teams
+loads later doesn't. A chat with no message at all stays refused, and so does a read that fails or times out.
+
 **Which sends are checked.**
 
 | App | How the kit sends | Read again before the send |
