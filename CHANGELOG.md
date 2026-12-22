@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet-goal check` says when a lane is not done (fixes #908). After `OK` it prints a `NOT DONE` line for each open call that blocks a phase or gate; mark an answered call `answered` to clear it. Before, Claude's `/goal` judge sometimes accepted a lane that said it was done with such a call open. The exit code is still 0, so `fleet-goal check && fleet-goal wait` works as before, and the goal condition's text did not change.
+  - The refusals in #908, where the `/goal` judge sent a finished lane back until it ran a wait, came from Claude Code: 2.1.353 refused 19 of 20 tries on real finished sessions and 2.1.354 refused none. So the condition was not reworded. Run 2.1.354 or later.
+  - The worker role and the fleet rules now say what a lane does if it is refused anyway: tell ROUTE and quote the refusal, never fake a wait.
+
 ## v1.0.45 (2026-12-21)
 
 ### Fixed

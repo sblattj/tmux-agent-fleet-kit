@@ -51,5 +51,5 @@ These rules extend your home instructions (your AGENTS.md and its imports) the w
 
 ### Reporting
 - At each phase exit send {{ROUTE}} a short status with deliverable paths and gate lines.
-- A lane whose goal is met closes in this order: last edit to the goal file, one full report to {{ROUTE}} (deliverable paths, gate lines, openCalls), `fleet-goal check <goal.json> && echo "GATE <id> PASS"` (one echo per gate) as the last command, then the turn ends with a line saying so. No GOAL WAIT or GOAL HALT line is needed.
+- A lane whose goal is met closes in this order: last edit to the goal file, one full report to {{ROUTE}} (deliverable paths, gate lines, openCalls), `fleet-goal check <goal.json> && echo "GATE <id> PASS"` (one echo per gate) as the last command, then the turn ends with a line saying so. No GOAL WAIT or GOAL HALT line is needed; if the goal check refuses that ending, the lane tells {{ROUTE}} and quotes the refusal, never fakes a wait.
 - Before relaying a go-ahead, check the work is not already done (`checking-a-peer-before-relaying` skill, `fleet:checking-a-peer-before-relaying` in Claude Code).

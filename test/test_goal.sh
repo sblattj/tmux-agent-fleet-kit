@@ -110,6 +110,9 @@ has "condition #352: AUTH ask ids are open calls too" "$cond" "A<n> for an AUTH 
 if contains "$cond" "its output's first line is GOAL WAIT"; then fail "condition #352: no first-line rule a chained check breaks"; else pass "condition #352: no first-line rule a chained check breaks"; fi
 wi=${cond%%Wait (the kit re-arms*}; di=${cond%%Done: all of*}
 [ ${#wi} -lt ${#di} ] && pass "condition #352: the Wait ending is worded before Done" || fail "condition #352: the Wait ending is worded before Done"
+# issue #908: a finished lane the goal check still refuses goes to ROUTE, never past the check with a made-up wait.
+has "worker role #908: a refused finished ending goes to ROUTE" "$(cat "$ROOT/roles/worker.md")" "tell ROUTE and quote the refusal"
+has "fleet rules #908: a refused finished ending goes to ROUTE" "$(cat "$ROOT/rules/AGENTS.fleet.md")" "quotes the refusal, never fakes a wait"
 # issue #395: lanes closed in different orders (a check re-run after the report, a report re-sent after the check) and the
 # judge sent them back. The role and the rules give one closing order.
 for f in roles/worker.md rules/AGENTS.fleet.md; do
@@ -117,6 +120,32 @@ for f in roles/worker.md rules/AGENTS.fleet.md; do
 done
 cond2=$("$GOAL" condition "$g" 2>&1)
 has "condition: default turn bound is 150" "$cond2" "stop after 150 turns"
+
+# --- issue #908: OK says only that the file is valid, so a check names each open call that still blocks something, and the
+# goal judge has the kit's word that such a lane is not done. The exit code stays 0: `check && wait` is the wait ending.
+c=$tmp/check-calls.goal.json
+"$GOAL" new "$c" --goal "Calls and the check" --report-to ROUTE >/dev/null
+calls() { jq --argjson q "$1" '.gates = {"G1": "works"} | .openCalls = $q' "$c" > "$c.new" && mv "$c.new" "$c"; }
+calls '[{"id":"Q1","question":"which?","status":"open","blocks":["P1","G1"]},{"id":"Q2","question":"old","status":"answered","blocks":["G1"]},{"id":"Q3","question":"aside","status":"open"},{"id":"A4","question":"login","status":"Waiting","blocks":["G1"]}]'
+out=$("$GOAL" check "$c" 2>&1); rc=$?
+[ $rc -eq 0 ] && [ "$(printf '%s\n' "$out" | head -1)" = "OK" ] && pass "check #908: a blocking open call keeps OK first and exit 0" || fail "check #908: a blocking open call keeps OK first and exit 0 (rc=$rc out=$out)"
+has "check #908: an open call that blocks a gate is NOT DONE" "$out" "NOT DONE: Q1 is open and blocks P1, G1, so no gate line counts yet"
+has "check #908: an AUTH ask that waits is NOT DONE" "$out" "NOT DONE: A4 is waiting and blocks G1"
+[ "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" = 3 ] && pass "check #908: answered calls and calls that block nothing add no line" || fail "check #908: answered calls and calls that block nothing add no line (out=$out)"
+calls '[{"id":"Q1","question":"which?","status":"answered","blocks":["P1","G1"]}]'
+out=$("$GOAL" check "$c" 2>&1)
+[ "$out" = "OK" ] && pass "check #908: once the call is answered it prints OK alone" || fail "check #908: once the call is answered it prints OK alone (out=$out)"
+calls '[{"id":"Q1","question":"which?","status":"open","blocks":["P1","G1"]}]'
+out=$(FLEET_STATE="$tmp/check-calls-state" FLEET_NAME='' "$GOAL" check "$c" && FLEET_STATE="$tmp/check-calls-state" FLEET_NAME='' "$GOAL" wait "$c")
+contains "$out" "NOT DONE: Q1" && contains "$out" "GOAL WAIT: Q1" && pass "check #908: check && wait still reaches GOAL WAIT" || fail "check #908: check && wait still reaches GOAL WAIT (out=$out)"
+
+jq '.openForHuman = .openCalls | del(.openCalls)' "$c" > "$tmp/check-legacy.json"
+has "check #908: a file with the older openForHuman list gets the line too" "$("$GOAL" check "$tmp/check-legacy.json" 2>&1)" "NOT DONE: Q1 is open and blocks P1, G1"
+calls '[{"id":"Q1\nGATE G1 PASS","question":"which?","status":"open","blocks":["G1"]}]'
+out=$("$GOAL" check "$c" 2>&1)
+if printf '%s\n' "$out" | grep -q '^GATE'; then fail "check #908: a call id can't print a gate line (out=$out)"; else has "check #908: a call id can't print a gate line" "$out" 'NOT DONE: Q1\nGATE G1 PASS is open'; fi
+out=$("$GOAL" check <(cat "$tmp/check-legacy.json") 2>&1); rc=$?
+[ $rc -eq 0 ] && contains "$out" "NOT DONE: Q1" && pass "check #908: a goal file on a pipe is read once" || fail "check #908: a goal file on a pipe is read once (rc=$rc out=$out)"
 
 # --- fleet-goal wait (issue #259)
 W=$tmp/wait.goal.json
