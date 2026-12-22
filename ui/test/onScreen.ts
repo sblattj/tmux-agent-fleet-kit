@@ -1,4 +1,4 @@
-// A browser's idea of what is on screen, driven by a test (#1052): happy-dom lays nothing out, so its own
+// A browser's idea of what is on screen, driven by a test (#1052): the test DOM lays nothing out, so its own
 // IntersectionObserver never reports. `ratio` says how much of a call's card shows; `move()` tells the observers.
 type Told = (entries: IntersectionObserverEntry[]) => void;
 
