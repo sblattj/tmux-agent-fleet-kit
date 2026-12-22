@@ -2062,8 +2062,62 @@ def _settle_task(cid, tmeta, verbatim, kind, options):
     return res, notes
 
 
+def _moved_to_1_0():
+    """When this box's old desks saved their work on the move to 1.0 (UTC), or None when no move is recorded."""
+    saved = _read_json(os.path.join(mesh.state_dir(), "migration-1.0", "saved-work.json"), {})
+    return mesh._stale().parse_iso(saved.get("savedAt")) if isinstance(saved, dict) else None
+
+
+def _same_words(a, b):
+    """Equal once spaces and line breaks are evened out."""
+    return str(a or "").split() == str(b or "").split()
+
+
+def _old_pane_choice(row, line):
+    """Issue #1044: how an answer given before this box moved to 1.0 reads: the option picked, or "own" / "refuse"
+    for free words. None when it is not such an answer. The old desks logged no sender; a named sender, a relayed
+    line, a log line that says something else or no recorded move is not one, and neither is a later answer."""
+    if not line or line.get("by") or line.get("deliveryId") or not _same_words(line.get("verbatim"), row.get("answer")):
+        return None
+    at = mesh._stale().parse_iso(row.get("answeredAt"))
+    moved = _moved_to_1_0()
+    if not at or not moved or at >= moved:
+        return None
+    kind = row.get("answerKind") or line.get("kind") or "desk"
+    return choice_of(row.get("answer"), build_options(row.get("options") or []), kind)
+
+
+def _old_answer_entry(cid, row, choice):
+    """The one note about an old answer. "settle" is recorded by record_printed() once the note is out."""
+    day = row["answeredAt"][:10]
+    if choice in ("own", "refuse"):  # what it meant is not guessed
+        how = "old-desk-own-words-not-acted"
+        read = "FLEET_STATE=%s python3 %s decision get %s" % (  # as is, from a shell that never set the state dir
+            shlex.quote(os.path.abspath(mesh.state_dir())), shlex.quote(os.path.abspath(mesh.__file__)), shlex.quote(cid))
+        note = ("%s was answered on %s, in free words rather than a pick, in the old desk pane or page: marked "
+                "settled, nothing was sent or started. If that work is still wanted, open a new call. To read the "
+                "question and answer, run: %s" % (cid, day, read))
+    else:
+        how = "old-desk-pane"
+        note = ('%s was answered "%s" on %s in the old desk pane or page: marked settled, nothing was sent or '
+                'started. If that still needs doing, tell ROUTE.' % (cid, row.get("answer"), day))
+    return {"id": cid, "forwarded": False, "result": None, "notes": [note],
+            "settle": {"choice": choice, "settledHow": how}}
+
+
+def record_printed(entries, show):
+    """Print through show(), then mark the old answers it told about as settled. A print that fails marks nothing,
+    so the next run says it again (issue #1044)."""
+    pending = [(e["id"], e.pop("settle")) for e in entries if "settle" in e]
+    show()
+    sys.stdout.flush()
+    for cid, fields in pending:
+        _update_meta(cid, dict(fields, settledAt=mesh.now()))
+
+
 def forward_answered():
-    """Settle desk task answers once. Require a readable log and the desk's recorded provenance."""
+    """Settle desk task answers once. Require a readable log and the desk's recorded provenance; an answer from
+    the old desk pane or page is returned with a "settle" for record_printed() and nothing else (issue #1044)."""
     lk = _lock()
     try:
         rows = {d["id"]: d for d in mesh.decisions()}
@@ -2090,9 +2144,17 @@ def forward_answered():
                 continue
             by = (logs.get(cid) or {}).get("by")
             if by != mesh.desk_name():
+                choice = _old_pane_choice(d, logs.get(cid))
+                if choice:  # not _settle_task: nothing is sent, probed or noted for an answer this old
+                    out.append(_old_answer_entry(cid, d, choice))
+                    continue
+                line = logs.get(cid)
+                why = (" It keeps showing because the answers log has different words than the call."
+                       if line and not by and not _same_words(line.get("verbatim"), d.get("answer")) else "")
                 out.append({"id": cid, "forwarded": False, "result": None, "unverified": True,
-                            "notes": ["answered outside a pick by %s, not the desk: not forwarded; ask again with "
-                                      "`fleet decisions pick`" % (by or "an unrecorded sender")]})
+                            "notes": ["%s has an answer%s that isn't recorded as the desk's: nothing was sent or "
+                                      "started. Read it, and tell ROUTE if it needs doing.%s"
+                                      % (cid, " from %s" % by if by else "", why)]})
                 continue
             kind = d.get("answerKind") or "desk"
             res, notes = _settle_task(cid, m, d.get("answer"), kind, build_options(d.get("options") or []))
@@ -3299,7 +3361,7 @@ def main(argv):
             refuse_flags(cmd, rest)
             text = sys.stdin.read() if (not rest or rest == ["-"]) else " ".join(rest)
             res = intake(text)
-            _print(res, as_json=True)
+            record_printed(res["settled"], lambda: _print(res, as_json=True))
             for h in res.get("why") or []:  # issue #193: never a silent skip
                 exp = h.get("expected")
                 exp = (" | ".join(exp) if isinstance(exp, list) else exp) if exp else ""
@@ -3315,7 +3377,8 @@ def main(argv):
             if rest:
                 raise ValueError("forward: unknown argument %s; fleet decisions forward -h" % rest[0])
             human_only("forward answered task calls")
-            _print(forward_answered(), as_json=True)
+            done = forward_answered()
+            record_printed(done, lambda: _print(done, as_json=True))
             return 0
         if cmd == "upkeep":
             if rest:
