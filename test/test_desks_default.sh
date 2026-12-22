@@ -76,6 +76,9 @@ done
 printf '#!/bin/sh\n[ "$1 $2" != "auth status" ] || { echo "{\\"loggedIn\\": false}"; exit 1; }\nexec %q "$@"\n' "$ROOT/test/stubs/claude-plugin" > "$T/claude-signed-out"; chmod +x "$T/claude-signed-out"
 : > "$FLOG"; out=$(INST_CLAUDE=$T/claude-signed-out inst claude.sh); rc=$?
 t "install/claude.sh, not signed in: exits 0, starts no desk, ends with the next step" bash -c 'test "$1" = 0 && ! grep -q "^desks up" "$2" && printf "%s\n" "$3" | tail -1 | grep -q "next: run claude, sign in, then: fleet desks up --cli claude"' _ "$rc" "$FLOG" "$out"
+ln -s "$T/claude-signed-out" "$IH/.local/bin/fixture-claude"
+: > "$FLOG"; out=$(INST_CLAUDE=fixture-claude inst claude.sh); rc=$?
+t "install/claude.sh: signed-out per-user CLI outside PATH skips desks" bash -c 'test "$1" = 0 && ! grep -q "^desks up" "$2" && printf "%s" "$3" | grep -q "next: run claude, sign in"' _ "$rc" "$FLOG" "$out"
 : > "$FLOG"; out=$(FAKE_RC=1 inst claude.sh); rc=$?
 t "install/claude.sh: a failed desks up FAILs with the rerun hint" bash -c 'test "$1" != 0 && printf "%s" "$2" | grep -q "^FAIL fleet desks up failed .*--no-desks"' _ "$rc" "$out"
 : > "$FLOG"; out=$(inst claude.sh --trust "$T" --trust-only); rc=$?
