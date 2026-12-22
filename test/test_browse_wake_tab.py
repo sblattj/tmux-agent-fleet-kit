@@ -66,6 +66,7 @@ def real_focus(ws, expr, *a):
         return ["hidden", False]  # headless has no covered windows: in one, the selected tab reads hidden until it is raised
     if slow and ws.endswith("/" + slow) and not os.path.exists(os.environ["SLOW_LOOK_DONE"]):
         open(os.environ["SLOW_LOOK_DONE"], "w").close()
+        time.sleep(0.5)  # the other tabs have answered by then
         b.http("/json/activate/" + os.environ["SLOW_LOOK_TO"])  # the human goes to another tab, then it takes long
         time.sleep(3)
     return v
@@ -568,7 +569,11 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         theirs, tid = self.open_tab(label="lane-b"), self.open_tab()
         self.env["COVERED"] = self.human
         ws = self.emulate(theirs)
-        self.failed(self.wake(["--target", tid] + self.job(tid), self.NO_QUIET), "front")
+        for focus in ("", self.human):  # the awake tab can lose its focus to another connection and stay visible
+            self.env["ONLY_FOCUS"] = focus
+            with self.subTest(focus=focus):
+                self.failed(self.wake(["--target", tid] + self.job(tid), self.NO_QUIET), "front")
+        self.assertEqual(self.read(theirs), ["visible", True])
         ws.call(self.NO_QUIET, {"enabled": False})
         time.sleep(0.3)
         self.human_back(0)
@@ -626,7 +631,7 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         import fleet_cdp_wake as w
         up, on, no = ["visible", False], ["visible", True], ["hidden", False]
         cases = [  # {tab: (its window, what it answers)} in the browser's order; tabs named a* are an agent's
-            ({"h": (1, on), "x": (1, no)}, "h"), ({"a": (1, up), "x": (1, no)}, "a"), ({"h": (1, no)}, None),
+            ({"h": (1, on), "x": (1, no)}, "h"), ({"a": (1, up), "x": (1, no)}, "?"), ({"a": (1, up)}, "a"), ({"h": (1, up), "h2": (1, up)}, "?"), ({"h": (1, no)}, None),
             ({"a": (1, on), "h": (1, up)}, "h"), ({"a": (1, on), "x": (1, None)}, "?"), ({"a": (1, on), "a2": (1, on)}, "?"),
             ({"h": (1, up), "h2": (2, on)}, "h2"), ({"a": (1, on), "h": (2, on)}, "h"), ({"a": (1, on), "h": (2, up)}, "?"),
             ({"h": (1, up), "a": (2, up)}, "h"), ({"a": (1, up), "h": (2, up)}, "?"), ({"h": (1, on), "h2": (2, on)}, "?"),
@@ -647,10 +652,10 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
 
     def test_the_tab_taken_for_the_humans_is_never_a_wrong_one(self):
         """Every mix of up to three tabs next to the caller's (t, in window 1) in two windows: whose they are, awake by
-        focus emulation, silent, which one each window has selected, which windows are covered, which has the focus."""
+        focus emulation (2: another connection took its focus), silent, which one each window has selected, which windows are covered, which has the focus."""
         sys.path.insert(0, LIB)
         import fleet_cdp_wake as w
-        kinds = [("h", 0, 0), ("h", 0, 1), ("a", 0, 0), ("a", 1, 0), ("a", 0, 1), ("a", 1, 1)]  # whose, awake, silent
+        kinds = [("h", 0, 0), ("h", 0, 1), ("a", 0, 0), ("a", 1, 0), ("a", 2, 0), ("a", 0, 1), ("a", 1, 1)]  # whose, awake, silent
         right, wrong = 0, []
         with unittest.mock.patch.object(w, "driven", lambda i: i.startswith("a")):
             for ks in (ks for n in (1, 2, 3) for ks in itertools.product(kinds, repeat=n)):
@@ -669,7 +674,7 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
                             for i, (_, awake, silent) in zip(names, ks):
                                 n = window[i]
                                 up = chosen[n] == i and not covered[n]
-                                seen[i] = (None if silent else ["visible", True] if awake else
+                                seen[i] = (None if silent else ["visible", awake == 1 or (up and focus == n)] if awake else
                                            ["visible", focus == n] if up else ["hidden", False])
                             try:
                                 shown, front = w.on_screen(seen, window)

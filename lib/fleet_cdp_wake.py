@@ -231,9 +231,10 @@ def on_screen(seen, window):
         up = [i for i in tabs if (seen[i] or [None])[0] == "visible"]
         own = [i for i in up if not driven(i)]
         up = own or up
-        # focus emulation reads visible and focused, and in a covered window the tab the human selected reads hidden
-        awake = up and not own and seen[up[0]][1] and list(window.values()).count(w) > 1
-        if len(up) > 1 or awake or (up and not own and any(seen[i] is None for i in tabs)):
+        if len(own) > 1:
+            raise unsure("two tabs in one window say they are visible")
+        # focus emulation reads visible, and in a covered window the tab the human selected reads hidden
+        if up and not own and list(window.values()).count(w) > 1:
             raise unsure()
         if up:
             shown[w] = up[0]

@@ -109,7 +109,8 @@ macOS only; elsewhere it says so and does not wait), for at most 30 s, and looks
 the line names the failed step (exit 75; 77 for a tab that isn't the lane's). CMD never runs twice.
 `--hold SECS` is the quiet way alone. The front way refuses what it could not undo:
 no visible tab of the human's, a minimized or covered window, or no way to tell which tab the human sees (another agent's
-focus emulation, or a page that does not answer). Its own lines start with `wake-tab: `, since CMD writes to stderr too.
+focus emulation, or a page that does not answer). So it also refuses when the only visible tab in a window is one an agent
+opened and the window has other tabs: in a covered window that looks the same. Its own lines start with `wake-tab: `, since CMD writes to stderr too.
 
 ## Lane tab reservations
 
