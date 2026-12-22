@@ -53,15 +53,16 @@ def tree(top, table):
     return out
 
 
-def claude_homes(pids):
+def claude_homes(pids, cli_pid):
     """Every Claude config dir the lane's session can use: this process's, the default one, and those its own processes
-    name. None when no process of the lane shows its environment (macOS hides that of /bin/bash, not of Claude)."""
+    name. None if the recorded CLI cannot show its environment. A wrapper may use another account."""
     homes = {os.environ.get("FLEET_CLAUDE_HOME") or os.environ.get("CLAUDE_CONFIG_DIR"), os.path.expanduser("~/.claude")}
     known = False
     for pid in pids:
         env = dict(kv.split("=", 1) for kv in (procs.procargs(pid) or ((), ()))[1] if "=" in kv)
         if env.get("HOME"):
-            known = True
+            if not cli_pid or pid == cli_pid:
+                known = True
             homes |= {env.get("CLAUDE_CONFIG_DIR"), os.path.join(env["HOME"], ".claude")}
     return {h for h in homes if h} if known else None
 
@@ -80,7 +81,7 @@ def lifecycle_running(name):
 
 def prompt_seen(row, pids):
     """Claude's own files show that the session got past its start screens. True too when that can't be told."""
-    homes = claude_homes(pids)
+    homes = claude_homes(pids, row.get("pid"))
     if homes is None:
         return True
     for home in homes:

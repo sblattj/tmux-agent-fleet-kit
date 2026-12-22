@@ -2833,13 +2833,17 @@ claude_dialog_text() { # captured pane text -> the codes above
      && grep -Eq "${opt}(Claude account with|Anthropic Console account|3rd-party platform)" <<< "$1"; then return 8; fi
   return 1
 }
-resume_dialog() { # pane -> claude_dialog, for a resumed session. Its drawn history can quote the first-start or sign-in
-  # screen (8, issue #1049), so 8 counts only when Claude itself says it is not signed in; asked once, kept in $sout
+launch_dialog() { # pane name sid mode: a prompt or its history can quote the entire sign-in screen (#1049)
   local code=0
   claude_dialog "$1" || code=$?
   [ "$code" = 8 ] || return "$code"
-  [ -n "${sout:-}" ] || { sout=0; signed_in || sout=$?; }
-  [ "$sout" = 1 ] && return 8
+  if [ "$4" = resume ]; then
+    # History may be drawn before registration. Ask Claude once, keeping the result in the caller's sout.
+    [ -n "${sout:-}" ] || { sout=0; signed_in || sout=$?; }
+    [ "$sout" = 1 ] || return 1
+  fi
+  # The lane can have its own config and account. Check its transcript or registration before an automatic stop.
+  FLEET_STATE="$STATE" FLEET_TMUX_SOCKET="${SOCKET:-}" python3 "$ROOT/lib/fleet_first_prompt.py" still-stuck "$2" "$1" "$3" && return 8
   return 1
 }
 claude_dialog_why() { # code [lane] -> what the pane is waiting at, and the key that stops it
@@ -2890,7 +2894,7 @@ proof_claude() { # name sid pane mode pane_pid
   roster_merge "$name" "$(jq -n --argjson p "$pid" --arg at "$(now)" '{pid:$p,at:$at}')"
   # The first prompt is only submitted past the workspace-trust dialog, and the transcript appears then.
   if [ "$mode" != resume ]; then
-    poll 'f=$(ls "$transcript_home"/projects/*/"$sid".jsonl 2>/dev/null | head -1 || true); [ -n "$f" ] || { claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6|8) return $cdlg ;; esac; false; }' "$PROOF_T" || rc=$?
+    poll 'f=$(ls "$transcript_home"/projects/*/"$sid".jsonl 2>/dev/null | head -1 || true); [ -n "$f" ] || { launch_dialog "$pane" "$name" "$sid" "$mode"; cdlg=$?; case $cdlg in 2|3|4|5|6|8) return $cdlg ;; esac; false; }' "$PROOF_T" || rc=$?
     case ${rc:-0} in
       0) ;;
       2) trust_dialog_die "$name" "$pid" "$pane" ;;
@@ -2907,8 +2911,8 @@ proof_claude() { # name sid pane mode pane_pid
     # issue #807: the account dialog (6) shows while the session registers, so a pane captured before the dialog was
     # drawn and a registration read just after it was written passed as OK. The registration only counts once a capture
     # taken after it was seen still shows no dialog.
-    local rpoll='resume_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6|7|8) return $cdlg ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1 \
-      && { resume_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6|7|8) return $cdlg ;; esac; true; }'
+    local rpoll='launch_dialog "$pane" "$name" "$sid" "$mode"; cdlg=$?; case $cdlg in 2|3|4|5|6|7|8) return $cdlg ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1 \
+      && { launch_dialog "$pane" "$name" "$sid" "$mode"; cdlg=$?; case $cdlg in 2|3|4|5|6|7|8) return $cdlg ;; esac; true; }'
     local seen= rdout= sout=
     while :; do
       rc=0; poll "$rpoll" "$PROOF_T" || rc=$?

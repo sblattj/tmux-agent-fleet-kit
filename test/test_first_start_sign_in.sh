@@ -75,7 +75,7 @@ if screen in ("work", "history") and "--resume" in a:  # a resumed session regis
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "%d.json" % os.getpid()), "w") as f:
         f.write('{"pid": %d}' % os.getpid())
-elif screen == "work":
+elif screen in ("work", "history"):
     sid = a[a.index("--session-id") + 1]
     d = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.environ["HOME"], ".claude"), "projects", "stub")
     os.makedirs(d, exist_ok=True)
@@ -221,7 +221,10 @@ auth 0; screen history
 up 40 --resume --only ROUTE
 t "resume, signed in: a session whose history quotes the sign-in screen starts as before" test "$rc" -eq 0 || show "$out"
 t "resume, signed in: it is alive on its own session" bash -c '[ "$1" = "$2" ] && printf "%s" "$3" | grep -q " alive "' _ "$sid" "$(row ROUTE session_id)" "$(ls_line ROUTE)"
-drop ROUTE; screen blank
+drop ROUTE; auth 1; screen history
+up 40 --resume --only ROUTE
+t "resume: the registered desk survives a quoted login screen even with the launcher signed out" test "$rc:$(row ROUTE session_id)" = "0:$sid" || show "$out"
+drop ROUTE; auth 0; screen blank
 up 3 --resume --only ROUTE
 t "resume, stuck: fleet ls says stuck" hasi "$(ls_line ROUTE)" " stuck( |$)" || show "$(ls_line ROUTE)"
 screen work; p3=$(pane ROUTE)
@@ -237,7 +240,8 @@ p4=$(pane ROUTE)
 t "cut short: a working resumed desk whose row has another pid is alive" hasi "$(ls_line ROUTE)" " alive( |$)" || show "$(ls_line ROUTE)"
 up 40 --only ROUTE
 t "cut short: desks up leaves it alone" test "$rc:$(pane ROUTE)" = "0:$p4" || show "$out"
-drop ROUTE; screen work
+# A fresh prompt can quote the entire sign-in screen in a non-default config directory.
+drop ROUTE; screen history
 export FLEET_PRELAUNCH_HOOK="echo CLAUDE_CONFIG_DIR=$T/cfg"; up 3 --only ROUTE; unset FLEET_PRELAUNCH_HOOK
 p5=$(pane ROUTE)
 t "own config dir, setup: the transcript is there and the row still says pending" bash -c 'ls "$1"/cfg/projects/stub/*.jsonl && [ "$2" = true ]' _ "$T" "$(row ROUTE launchPending)"

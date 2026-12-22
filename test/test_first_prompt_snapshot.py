@@ -13,6 +13,16 @@ import fleet_first_prompt as prompt
 
 
 class SnapshotTest(unittest.TestCase):
+    def test_wrapper_cannot_vouch_for_an_unreadable_cli(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home, "FLEET_CLAUDE_HOME": home}):
+            row = dict(pid=222, resumedAt="now", session_id="sid")
+            env = {111: ([], ["HOME=" + home]), 222: ([], ["HOME=" + home])}
+            with patch.object(prompt.procs, "procargs", side_effect=env.get):
+                self.assertFalse(prompt.prompt_seen(row, {111, 222}))
+                env[222] = ([], [])
+                self.assertTrue(prompt.prompt_seen(row, {111, 222}))
+                self.assertTrue(prompt.prompt_seen(row, {111}))
+
     def test_relative_config_uses_lane_directory(self):
         with tempfile.TemporaryDirectory() as work, patch.object(prompt, "claude_homes", return_value={"cfg"}):
             row = dict(session_id="sid", dir=work)
