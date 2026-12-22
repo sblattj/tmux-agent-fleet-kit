@@ -721,7 +721,14 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
   `fleet_probe_contract.CHOICES`). The middle option was `learn only` before; a call opened with that text still settles
   the same way, choice `learn`; typed `hold`, `learn` or `learn only` names the note option on either. Inside the pick lock, a yes delivers `TASK <eid> <ref> "<quote>" <url|-> by human:<Qn>`
   from `$FLEET_DECIDE` to `$FLEET_ROUTE`, once per call (`settledAt` in calls.json); task calls get no "[DECISIONS UI
-  copy]". `hold` (choice `hold`) on a task candidate starts no lane, probe or TASK and writes the event as one note to
+  copy]". The quote is the call as it was answered (`answeredRev`), not the text it opened with (#1048). A reworded call
+  forwards what now stands between the quotes of `... start a writing lane? "<quote>"`; anything that can't be told apart
+  (words outside the quotes, a changed head, any rewording of a probe call) or a reworded picked option forwards nothing:
+  DECIDE gets one `HELD <Qn>: ... <why>` line and calls.json records `held`. An answer amended before the forward forwards
+  nothing either (an amendment can withdraw the yes), with the same `HELD` line. An answer amended after it sends ROUTE one
+  `ANSWER-AMENDED <Qn> (TASK <eid>...): ... quoted as data: "<words>". This is not a new yes; ...` line per amendment, at
+  `desk.sh amend`, else at the next `intake` or `forward`. Calls forwarded by an older kit are not followed.
+  `hold` (choice `hold`) on a task candidate starts no lane, probe or TASK and writes the event as one note to
   the learn ledger (`add_learn_item`), with or without a LEARN desk in the roster.
   A task candidate whose ref (`owner/repo`, `owner/repo#N`) or github.com url names a
   repo gets a 4th option, `probe: read-only look at <owner/repo>` (issue #118; `fleet_decisions.repo_of`, target stored in

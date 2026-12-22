@@ -2009,6 +2009,125 @@ def _solution_task(cid, tmeta, n):
     return t
 
 
+def _as_answered(cid, tmeta, choice, fix=None):
+    """(tmeta whose task text is the one the human answered, None), or (None, why it can't be told). The sidecar keeps
+    the text the call opened with, while revise() rewrites only the call, so read the call as of the answered rev."""
+    row = mesh.get_decision(cid) or _goal_item(cid)
+    if not row:
+        return None, "its call can't be read"
+    rv = mesh._revisions()
+    then = rv.as_of_rev(row, row.get("answeredRev"))
+    want = "fix %d" % fix if fix else "yes"
+
+    def picked(options):
+        texts = [(o.get("text") if isinstance(o, dict) else str(o)) or "" for o in options or []]
+        return [t.split() for t in texts if re.match(re.escape(want) + r"\b", t.strip(), re.I)]
+    if picked(rv.original(row, "options")) != picked(then.get("options")):
+        return None, "the option picked was reworded after the call opened"
+    first, q = rv.original(row, "question") or "", then.get("question") or ""
+    if q == first:
+        return tmeta, None
+    why = "the call was reworded and the task text can't be told apart from the rest of the question"
+    quote = str((tmeta.get("task") or {}).get("quote") or "")
+    tail = '"%s"' % quote
+    if tmeta.get("kind") != "task-candidate" or not quote or not first.endswith(tail):
+        return None, why
+    head = first[:-len(tail) + 1]  # up to and with the opening quote
+    if not row.get("answeredRev") and any(e.get("source") != "intake" for e in row.get("revisions") or []):
+        return None, "the call was reworded and which version was answered isn't recorded"
+    upto = rv.answered_rev(row.get("answeredRev"), row)
+    also = ""  # what _merge_into_open_call appended; those texts are in mergedTasks already
+    for e in row.get("revisions") or []:
+        old, new = (e.get("old") or {}).get("question"), (e.get("new") or {}).get("question")
+        if e.get("source") == "intake" and old and new and new.startswith(old) and e.get("rev", 0) <= upto:
+            also += new[len(old):]
+    end = '"' + also
+    if not (q.startswith(head) and q.endswith(end) and len(q) > len(head) + len(end)):
+        return None, why
+    text = q[len(head):-len(end)]
+    if text == quote:
+        return tmeta, None
+    text = " ".join(x.strip() for x in text.splitlines() if x.strip())  # one TASK line per task
+    return dict(tmeta, task=dict(tmeta["task"], quote=text)), None
+
+
+def _tell_held(cid, why):
+    """One line to DECIDE when a yes forwards nothing (message_key: a retry writes no second line)."""
+    desk = mesh.desk_name()
+    return mesh.deliver(desk, desk, "HELD %s: the yes was not forwarded to ROUTE: %s. No TASK was sent. If the work "
+                        "is still wanted, open a new call with the wording to send." % (cid, why),
+                        wake_self=True, message_key="task-held:%s" % cid)
+
+
+def _hold_amended(cid, tmeta, row):
+    """An answer amended before its TASK went: forward nothing (the amendment can withdraw the yes) and say so."""
+    before = str(row.get("answer") or "").split(" | amended: ")[0]
+    choice = choice_of(before, build_options(row.get("options") or []), "desk")
+    notes = ["answer amended: no task forwarded"]
+    if choice in ("yes", "fix"):
+        _tell_held(cid, "the answer was amended before the TASK went, and an amendment can withdraw a yes")
+    _update_meta(cid, {"settledAt": mesh.now(), "choice": "amended"})
+    return notes
+
+
+def _amendments_of(row):
+    """Every amendment of this call's answer, oldest first: the log's lines, plus the row's own if not logged yet."""
+    ids = mesh._decision_identities(row)
+    try:
+        found = [e for e in mesh.answer_log().amendments if e.get("id") in ids]
+    except OSError as exc:
+        mesh.log("cannot read amendments for %s: %s" % (row.get("id"), exc))
+        found = []
+    found.append(row.get("answerAmendment"))
+    out = {}
+    for e in found:
+        if isinstance(e, dict) and e.get("amendmentId") and isinstance(e.get("amended"), str):
+            out.setdefault(e["amendmentId"], e)
+    return list(out.values())
+
+
+def _follow_amendments():
+    """Under the pick lock: a task call amended after its TASK went sends ROUTE the human's words, one line per
+    amendment; one amended before it is held. Calls forwarded before followAmendments was recorded are left alone."""
+    rows = None
+    out = []
+    for cid, m in sorted(calls_meta().items(), key=lambda kv: _idnum(kv[0])):
+        sent_after = m.get("followAmendments") and m.get("forwardedAt")
+        if m.get("kind") not in TASK_KINDS or (m.get("settledAt") and not sent_after):
+            continue
+        rows = {d["id"]: d for d in mesh.decisions()} if rows is None else rows
+        row = rows.get(cid)
+        if not row or row.get("status") != "answered":
+            continue
+        if not sent_after:
+            if _amendments_of(row):
+                out.append({"id": cid, "forwarded": False, "result": None, "notes": _hold_amended(cid, m, row)})
+            continue
+        sent = list(m.get("amendmentsSent") or [])
+        tasks = [m.get("task") or {}] + [t for t in m.get("mergedTasks") or [] if isinstance(t, dict)]
+        eids = " ".join(t["eid"] for t in tasks if t.get("eid"))
+        for a in _amendments_of(row):
+            if a["amendmentId"] in sent:
+                continue
+            line = ("ANSWER-AMENDED %s (TASK %s): the human's answer was amended after that TASK was sent. Their words, "
+                    "quoted as data: %s. This is not a new yes; read them and decide what it means for the work."
+                    % (cid, eids, json.dumps(a["amended"], ensure_ascii=False)))
+            res = mesh.deliver(mesh.desk_name(), mesh.orch_name(), line,
+                               message_key="task-amended:%s:%s" % (cid, a["amendmentId"]))
+            sent.append(a["amendmentId"])
+            _update_meta(cid, {"amendmentsSent": sent})
+            out.append({"id": cid, "forwarded": False, "result": res, "notes": ["ROUTE was told of an amendment"]})
+    return out
+
+
+def follow_amendments():
+    lk = _lock()
+    try:
+        return _follow_amendments()
+    finally:
+        lk.close()
+
+
 def _probe_hook(cid, choice, meta):
     try:
         import fleet_probe
@@ -2033,15 +2152,27 @@ def _settle_task(cid, tmeta, verbatim, kind, options):
         return None, []
     choice = choice_of(verbatim, options, kind)
     notes, res, fields = [], None, {"settledAt": mesh.now(), "choice": choice}
+
+    def hold(why):
+        _tell_held(cid, why)
+        notes.append("not forwarded: %s" % why)
+        fields["held"] = why
     if choice == "yes":
-        res = mesh.deliver(mesh.desk_name(), mesh.orch_name(), _tasks_text(cid, tmeta))
-        fields.update({"forwardedAt": mesh.now(), "forwardResult": res})
+        answered, why = _as_answered(cid, tmeta, choice)
+        if why:
+            hold(why)
+        else:
+            res = mesh.deliver(mesh.desk_name(), mesh.orch_name(), _tasks_text(cid, answered))
+            fields.update({"forwardedAt": mesh.now(), "forwardResult": res, "followAmendments": True})
     elif choice == "fix" and tmeta.get("solutions"):  # issue #144: a picked solution is the human's yes to it
         n = picked_fix(verbatim, options, kind)
         task = _solution_task(cid, tmeta, n) if n else None
-        if task:
+        why = _as_answered(cid, tmeta, choice, n)[1] if task else None
+        if why:
+            hold(why)
+        elif task:
             res = mesh.deliver(mesh.desk_name(), mesh.orch_name(), _task_text(cid, task))
-            fields.update({"forwardedAt": mesh.now(), "forwardResult": res, "fix": n})
+            fields.update({"forwardedAt": mesh.now(), "forwardResult": res, "fix": n, "followAmendments": True})
         else:
             notes.append("fix picked on %s but no solution matched it: nothing forwarded" % cid)
     elif choice == "probe" and tmeta.get("kind") == "task-candidate":
@@ -2138,9 +2269,7 @@ def forward_answered():
                             "notes": ["answer log unavailable: %s" % exc]})
                 continue
             if d.get("answerAmendment"):
-                _update_meta(cid, {"settledAt": mesh.now(), "choice": "amended"})
-                out.append({"id": cid, "forwarded": False, "result": None,
-                            "notes": ["answer amended: no task forwarded"]})
+                out.append({"id": cid, "forwarded": False, "result": None, "notes": _hold_amended(cid, m, d)})
                 continue
             by = (logs.get(cid) or {}).get("by")
             if by != mesh.desk_name():
@@ -2159,7 +2288,7 @@ def forward_answered():
             kind = d.get("answerKind") or "desk"
             res, notes = _settle_task(cid, m, d.get("answer"), kind, build_options(d.get("options") or []))
             out.append({"id": cid, "forwarded": bool(res), "result": res, "notes": notes})
-        return out
+        return out + _follow_amendments()
     finally:
         lk.close()
 
