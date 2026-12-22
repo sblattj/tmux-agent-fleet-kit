@@ -70,6 +70,7 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
                   % (self.app, self.app))
         with open(self.app, "w") as f:
             f.write("4242")
+        self.idle(3600)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "CDP_"))}
         self.env.update(FLEET_STATE=os.path.join(self.t, "state"), FLEET_CDP_URL=self.browser.base,
                         CDP_BASE=self.browser.base, CDP_ARTIFACT_DIR=self.art, FLEET_NAME="lane-a",
@@ -81,6 +82,16 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         with open(p, "w") as f:
             f.write("#!/bin/sh\n" + body + "\n")
         os.chmod(p, 0o755)
+
+    def idle(self, *secs):
+        """What the stub ioreg answers as the seconds since the last key or mouse input: one per call, then the last."""
+        with open(os.path.join(self.t, "idle"), "w") as f:
+            f.write("".join("%d\n" % (s * 1e9) for s in secs))
+        self.stub("ioreg", 'f="%s/idle"; echo "      \\"HIDIdleTime\\" = $(head -1 "$f")"; echo x >> "$f.asked"\n'
+                  '[ "$(wc -l < "$f")" -gt 1 ] && sed 1d "$f" > "$f.new" && mv "$f.new" "$f"; exit 0' % self.t)
+
+    def activate(self, tid):  # answers with plain text, so not through cdp_http
+        self.browser_ws().call("Target.activateTarget", {"targetId": tid})
 
     def browser_ws(self):
         ws = F.G.WS(F.G.cdp_http(self.browser.base, "/json/version")["webSocketDebuggerUrl"])
@@ -241,6 +252,36 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
             p.stderr.close()
         self.human_back(0)
 
+    def hold(self, tid, secs=20):
+        p = subprocess.Popen(self.argv(["--target", tid, "--hold", str(secs)], ""), env=self.env, stderr=subprocess.PIPE,
+                             text=True)
+        self.addCleanup(p.stderr.close)
+        self.addCleanup(p.wait, 10)
+        self.addCleanup(p.terminate)
+        self.assertIn("quiet", p.stderr.readline())
+        return p
+
+    def fg(self):
+        return subprocess.run([os.path.join(ROOT, "bin", "fleet"), "browse", "fg", "--", "true"], env=self.env,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_a_second_wake_does_not_end_the_first_ones_hold(self):
+        tid = self.open_tab()
+        self.hold(tid)
+        self.assertEqual(self.wake(["--target", tid, "--", "true"]).returncode, 0)
+        self.assertEqual(len(os.listdir(os.path.join(self.t, "state", "browse", "awake", tid))), 1)
+        r = self.fg()
+        self.assertIn("front tab %s restored" % self.human, r.stdout)
+        self.human_back(0)
+
+    def test_fg_gives_a_held_tab_back_to_a_human_who_looks_at_it(self):
+        tid = self.open_tab()
+        self.hold(tid)
+        self.activate(tid)
+        time.sleep(0.5)
+        self.assertEqual(self.human_state()[0], "hidden")
+        self.assertIn("front tab %s restored" % tid, self.fg().stdout)
+
     # ---- the front, when quiet does not work
     NO_QUIET = "Emulation.setFocusEmulationEnabled"
 
@@ -322,18 +363,171 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         self.assertEqual(r.returncode, 0, r)
         self.assertFalse(os.path.exists(self.app + ".set"))
 
-    def test_a_minimized_window_is_minimized_again(self):
+    def test_a_minimized_window_never_comes_forward(self):
         tid = self.minimized()
-        # Headless activates a minimized window's tab without restoring the window; a browser with a screen restores it,
-        # so the command does that here.
-        code = ("import sys, json; sys.path.insert(0, sys.argv[1]); import fleet_cdp_wake as w; c = w.browser_call(); "
-                "i = c.call('Browser.getWindowForTarget', {'targetId': sys.argv[2]})['windowId']; "
-                "c.call('Browser.setWindowBounds', {'windowId': i, 'bounds': {'windowState': 'normal'}}); "
-                "print(c.call('Browser.getWindowBounds', {'windowId': i})['bounds']['windowState'])")
-        r = self.wake(["--target", tid, "--", sys.executable, "-c", code, LIB, tid], self.NO_QUIET)
-        self.assertEqual((r.returncode, r.stdout.strip()), (0, "normal"), r)
+        r = self.wake(["--target", tid] + self.job(tid), self.NO_QUIET)
+        self.failed(r, "front")
+        self.assertIn("minimized", r.stderr)
         self.assertEqual(self.window(tid)["windowState"], "minimized")
+        self.human_back(0)
+
+    def busy(self, tid, secs):
+        """A command that leaves the tab's page busy, so it answers nobody for `secs`."""
+        return ["--", sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fleet_browse as b; "
+                "b.page_eval(b.targets()[sys.argv[2]]['webSocketDebuggerUrl'], sys.argv[3]); import time; time.sleep(0.5)", LIB, tid,
+                "setTimeout(() => { const e = Date.now() + %d; while (Date.now() < e); }, 100)" % (secs * 1000)]
+
+    def test_human_tab_is_back_when_the_page_is_busy(self):
+        tid = self.open_tab()
+        r = self.wake(["--target", tid] + self.busy(tid, 6), self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        self.assertNotIn("put-back", r.stderr)
+        self.human_back(1)
+
+    def test_a_page_that_does_not_answer_is_not_brought_forward(self):
+        tid = self.open_tab()
+        self.read(tid, "document.addEventListener('visibilitychange', () => { const e = Date.now() + 9000; "
+                       "while (Date.now() < e); }), 1")
+        r = self.wake(["--target", tid] + self.job(tid))
+        self.failed(r, "quiet")
+        self.assertIn("does not answer", r.stderr)
+        self.human_back(0)
+        self.lock_free()
+
+    def click_link(self, tid):
+        """A command that clicks a link which opens a new tab in front."""
+        return ["--", sys.executable, "-c", "import sys, time; sys.path.insert(0, sys.argv[1]); import fleet_browse as b\n"
+                "with b.Cdp(b.targets()[sys.argv[2]]['webSocketDebuggerUrl']) as c: c.call('Runtime.evaluate', "
+                "{'expression': sys.argv[3], 'userGesture': True})\ntime.sleep(1)", LIB, tid,
+                "(() => { const a = document.createElement('a'); a.href = '/human?child'; a.target = '_blank'; "
+                "document.body.append(a); a.click(); })()"]
+
+    def children(self):
+        ids = [t["id"] for t in self.browser.pages() if t["url"].endswith("?child")]
+        for i in ids:
+            self.addCleanup(self.browser.close_tab, i)
+        return ids
+
+    def test_human_tab_is_back_when_the_work_opened_a_tab_in_front(self):
+        for idle in ("3600", "0.1", "unread"):  # nobody at the keyboard; someone; can't tell
+            with self.subTest(idle=idle):
+                before = self.human_state()[1]
+                tid = self.open_tab()
+                if idle == "unread":
+                    self.stub("ioreg", "exit 1")
+                else:
+                    self.idle(3600, 3600, float(idle))  # the wait, the look before the front, the put-back
+                r = self.wake(["--target", tid] + self.click_link(tid), self.NO_QUIET)
+                self.assertEqual(r.returncode, 0, r)
+                self.assertTrue(self.children(), "the link opened a tab")
+                self.human_back(before + 1)
+
+    def test_nobody_at_the_keyboard_means_nobody_went_to_another_tab(self):
+        tid = self.open_tab()
+        code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import fleet_cdp_wake as w; "
+                "w.browser_call().call('Target.createTarget', {'url': sys.argv[2]}); time.sleep(1)")
+        r = self.wake(["--target", tid, "--", sys.executable, "-c", code, LIB, self.web + "/human?child"], self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        self.assertTrue(self.children())
+        self.human_back(1)
+
+    def test_a_human_who_went_to_another_tab_stays_there(self):
+        other = self.browser.open_front(self.web + "/human?other")
+        self.addCleanup(self.browser.close_tab, other)
+        self.activate(self.human)
+        time.sleep(0.5)
         self.assertEqual(self.human_state()[0], "visible")
+        go = ["--", sys.executable, "-c", "import sys, time; sys.path.insert(0, sys.argv[1]); import fleet_browse as b; "
+              "b.http('/json/activate/' + sys.argv[2]); time.sleep(0.5)", LIB, other]
+        for idle in ("0.1", "unread"):
+            with self.subTest(idle=idle):
+                self.activate(self.human)
+                time.sleep(0.5)
+                tid = self.open_tab()
+                self.idle(3600, 3600, 0.1)
+                if idle == "unread":
+                    self.stub("ioreg", "exit 1")
+                r = self.wake(["--target", tid] + go, self.NO_QUIET)
+                self.assertEqual(r.returncode, 0, r)
+                self.assertEqual((self.read(other)[0], self.human_state()[0]), ("visible", "hidden"), r)
+
+    def two_windows(self):
+        """The human's front tab, and a second window that shows a tab of the human's with the lane's tab behind it."""
+        ws = self.browser_ws()
+        shown = ws.call("Target.createTarget", {"url": self.web + "/human?second", "newWindow": True})["targetId"]
+        self.addCleanup(self.browser.close_tab, shown)
+        time.sleep(1)
+        tid = self.open_tab()
+        for t in self.browser.pages():  # the human's tab is shown last, so it is the front one
+            if t["url"] == "about:blank":
+                self.activate(t["id"])
+                time.sleep(0.5)
+        self.activate(self.human)
+        time.sleep(0.5)
+        wid = [ws.call("Browser.getWindowForTarget", {"targetId": i})["windowId"] for i in (shown, tid, self.human)]
+        if wid[0] != wid[1] or wid[1] == wid[2]:
+            self.skipTest("this browser puts a new background tab in another window")
+        self.assertEqual((self.read(shown)[0], self.human_state()[0]), ("visible", "visible"))
+        return shown, tid
+
+    def test_the_tab_shown_in_the_other_window_is_back_too(self):
+        shown, tid = self.two_windows()
+        r = self.wake(["--target", tid] + self.job(tid), self.NO_QUIET)
+        self.assertEqual((r.returncode, self.seen(r)[0]), (0, "visible"), r)
+        self.assertEqual((self.read(shown), self.read(tid)[0], self.human_state()[0]),
+                         (["visible", True], "hidden", "visible"))
+
+    # ---- keys typed while the tab is in front would land in it
+    @unittest.skipUnless(sys.platform == "darwin", "the idle time is read on macOS only")
+    def test_the_front_waits_for_a_pause_in_typing(self):
+        tid = self.open_tab()
+        self.idle(0.1, 0.3, 0.2, 5)
+        r = self.wake(["--target", tid] + self.job(tid), self.NO_QUIET)
+        self.assertEqual((r.returncode, self.seen(r)[0]), (0, "visible"), r)
+        with open(os.path.join(self.t, "idle.asked")) as f:
+            self.assertGreaterEqual(len(f.readlines()), 5, "asked until idle, and once more right before the front")
+        self.assertNotIn("could not be read", r.stderr)
+        self.human_back(1)
+
+    @unittest.skipUnless(sys.platform == "darwin", "the idle time is read on macOS only")
+    def test_typing_that_starts_again_before_the_front_waits_again(self):
+        tid = self.open_tab()
+        self.idle(5, 0.1, 0.1, 5)  # idle, then a key right before the tab would come forward
+        r = self.wake(["--target", tid] + self.job(tid), self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        with open(os.path.join(self.t, "idle.asked")) as f:
+            self.assertGreaterEqual(len(f.readlines()), 5)
+        self.human_back(1)
+        self.lock_free()
+
+    @unittest.skipUnless(sys.platform == "darwin", "the idle time is read on macOS only")
+    def test_a_human_who_keeps_typing_is_never_interrupted(self):
+        self.env["FLEET_BROWSE_WAKE_IDLE_WAIT"] = "2"
+        for idle in ((0.1,), (5, 0.1)):
+            with self.subTest(idle=idle):
+                tid = self.open_tab()
+                self.idle(*idle)
+                r = self.wake(["--target", tid] + self.job(tid), self.NO_QUIET)
+                self.failed(r, "front")
+                self.assertIn("not brought forward, the keyboard or mouse was in use", r.stderr)
+                self.human_back(0)
+                self.lock_free()
+
+    def test_an_idle_time_that_can_not_be_read_is_said_and_not_waited_for(self):
+        tid = self.open_tab()
+        self.stub("ioreg", "exit 1")
+        r = self.wake(["--target", tid] + self.job(tid), self.NO_QUIET)
+        self.assertEqual((r.returncode, self.seen(r)[0]), (0, "visible"), r)
+        self.assertIn("the idle time could not be read, so it did not wait for a pause in typing", r.stderr)
+        self.human_back(1)
+
+    @unittest.skipUnless(sys.platform == "darwin", "the idle time is read on macOS only")
+    def test_the_quiet_way_never_waits_for_typing(self):
+        tid = self.open_tab()
+        self.idle(0.1)
+        r = self.wake(["--target", tid] + self.job(tid))
+        self.assertEqual(r.returncode, 0, r)
+        self.assertFalse(os.path.exists(os.path.join(self.t, "idle.asked")))
 
     # ---- both fail
     def failed(self, r, step):
@@ -405,6 +599,31 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         tid = self.open_tab()
         self.lease(tid, "lane-b")
         self.refused(tid, "lane-b")
+
+    def test_the_unnamed_lease_of_the_server_that_opened_it_is_the_lanes(self):
+        tid = self.open_tab()  # new_page with label lane-a, under CDP_REQUIRE_LEASE
+        self.lease(tid, "pid-%d" % os.getpid())
+        self.assertEqual(self.wake(["--target", tid] + self.job(tid)).returncode, 0)
+        self.lease(tid, "pid-1")
+        self.times_run() and os.unlink(self.ran)
+        self.refused(tid, "leased by pid-1")
+
+    def test_a_reservation_or_a_claim_of_another_lane_refuses(self):
+        tid = self.open_tab()
+        state = os.path.join(self.t, "state", "browse")
+        os.makedirs(state, exist_ok=True)
+        sys.path.insert(0, LIB)
+        import fleet_browse as b
+        for path, rows, say in ((b.RESERVATIONS, {"k": {"target": tid, "lane": "lane-b"}}, "reserved by another lane"),
+                                (b.RESERVATIONS, {"k": {"target": tid, "lane": "lane-a", "laneId": "an earlier lane-a"}},
+                                 "reserved by another lane"),
+                                (b.LEDGER, {"lane-b": [{"backend": "chrome", "target": tid}]}, "claimed by lane-b")):
+            with self.subTest(say=say):
+                path = os.path.join(self.t, "state", os.path.relpath(path, b.STATE))
+                with open(path, "w") as f:
+                    json.dump(rows, f)
+                self.refused(tid, say)
+                os.unlink(path)
 
     def test_a_tab_with_a_free_label_counts_once_the_lane_claimed_it(self):
         tid = self.open_tab(label="orders page")

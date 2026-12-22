@@ -5,6 +5,7 @@
 ### Added
 
 - A lane or desk gets its own hidden browser tab to work by itself, and never asks you to click it first. `fleet browse wake-tab --target ID -- CMD` first wakes the page quietly. Only if the page still says hidden does the tab come to the front, for at most 5 seconds, and then your tab and app are put back, also after a crash.
+  - It comes forward only once you have not typed or moved the mouse for 2 seconds. If you keep going for 30 seconds it stays where it is and says so. A minimized window is never brought forward.
   - It works only on a tab the caller opened. When no way works, it runs nothing and names the step that failed.
   - `--hold SECS` keeps the quiet way on while a lane makes its own cdp-toolkit calls.
 - `fleet outbox send` shows which step failed when whosaid could not wake its Teams tab, or could not put yours back. This needs a whosaid that reports the step; an older one works as before. An unclear send stays unclear and is never repeated.

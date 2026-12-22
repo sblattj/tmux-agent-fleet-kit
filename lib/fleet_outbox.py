@@ -3086,18 +3086,25 @@ def take_tab_step(out):
     if not (isinstance(result, dict) and "tab_step" in result):
         return out, None
     step = result.pop("tab_step")
-    known = (isinstance(step, dict) and set(step) == {"way", "failed"} and isinstance(step["way"], str)
-             and step["way"] in TAB_WAYS and (step["failed"] is None or isinstance(step["failed"], str))
-             and step["failed"] in TAB_FAILED)
+    known = (isinstance(step, dict) and set(step) - {"idle"} == {"way", "failed"}
+             and step.get("idle", "unread") == "unread" and isinstance(step["way"], str) and step["way"] in TAB_WAYS
+             and (step["failed"] is None or isinstance(step["failed"], str)) and step["failed"] in TAB_FAILED)
     return json.dumps(result), step if known else None
 
 
-def tab_note(step):
-    """One sentence for the step that failed, or ''. A way that failed and was made up for by the next one is no news."""
-    failed = step and step["failed"]
+def tab_note(step, refused=False):
+    """What to tell about the tab step: the one that failed, an idle time it could not read; else ''. A way that failed
+    and was made up for by the next one is no news. refused: the refusal itself names the step that kept it hidden."""
+    if not step:
+        return ""
+    failed, notes = step["failed"], []
+    if "idle" in step:
+        notes.append("Before the tab came forward the idle time could not be read, so it did not wait for a pause in typing")
     if failed == "put-back":
-        return "The human's tab or app did not come back to the front (failed step: put-back)"
-    return "The tab stayed hidden (failed step: %s)" % failed if failed and step["way"] == "none" else ""
+        notes.append("The human's tab or app did not come back to the front (failed step: put-back)")
+    elif failed and step["way"] == "none" and not refused:
+        notes.append("The tab stayed hidden (failed step: %s)" % failed)
+    return ". ".join(notes)
 
 
 def confirmed_message(out, adapter_format, approval, approval_file):
@@ -3491,8 +3498,11 @@ def cmd_send(a):
                        + (tabbed and " %s." % tabbed) + (double and " " + double))
         if undelivered:
             why = living.why_not_sent(settings["command"], out, text, err)
-            if step and step["failed"] and "failed step: " + step["failed"] not in why:
+            if step and step["failed"] in ("quiet", "front") and step["way"] in ("none", step["failed"]) and (
+                    "failed step: " + step["failed"] not in why):
                 why += " (failed step: %s)" % step["failed"]
+            if tab_note(step, refused=True):
+                why += ". " + tab_note(step, refused=True)
             kept = living.record_not_delivered(a.id, ap["approval"], noted, reason=why,
                                                retry=not living.refused_every_time(why))
             living.ask_auth(settings["command"], out)  # issue #709: a Jira token that didn't resolve or was refused

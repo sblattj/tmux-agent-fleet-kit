@@ -100,10 +100,14 @@ against a stub that lists a new background tab first.
 `fleet browse wake-tab --target ID -- CMD` makes a hidden tab work without a click from the human. It takes only a tab
 an agent opened that this lane holds: a cdp-toolkit lease or label with the lane's name, or the lane's reservation.
 First the quiet way: focus emulation, held on one connection while CMD runs and turned off after. Only when the page
-still says hidden is the tab activated, under `fg.lock`, for at most 5 s. A second process then puts the human's tab, a
-minimized window and the front app back, so a crash or a kill can't skip that. When no way works CMD does not run and
+still says hidden is the tab activated, under `fg.lock`, for at most 5 s. A second process then puts the human's tab
+and the front app back, so a crash or a kill can't skip that. It leaves things as they are only on proof that the human
+went to another tab or app; a page that does not answer, or a tab the work itself opened, is no proof. Keys typed while
+the tab is in front would land in it, so it waits, outside the lock, for 2 s without keyboard or mouse input (`ioreg`,
+macOS only; elsewhere it says so and does not wait), for at most 30 s, and looks once more right before it activates. When no way works CMD does not run and
 the line names the failed step (exit 75; 77 for a tab that isn't the lane's). CMD never runs twice.
-`--hold SECS` is the quiet way alone. The front way refuses when the human has no visible tab to give the front back to.
+`--hold SECS` is the quiet way alone. The front way refuses what it could not undo:
+no visible tab of the human's, or a minimized or covered window.
 
 ## Lane tab reservations
 

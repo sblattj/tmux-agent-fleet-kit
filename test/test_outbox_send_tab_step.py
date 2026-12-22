@@ -82,6 +82,13 @@ class SendTabStep(LivingBase):
         self.send("d1", rc=1)
         self.assertEqual(len(self.sent()), 1)
 
+    def test_a_front_step_that_could_not_read_the_idle_time_says_so(self):
+        out = self.go({"way": "front", "failed": None, "idle": "unread"})
+        self.assertIn("OK sent d1", out)
+        for text in (out, self.told()):
+            self.assertIn("the idle time could not be read, so it did not wait for a pause in typing", text)
+        self.assertNotIn("failed step", out + self.told())
+
     def test_a_refusal_names_the_failed_step_once(self):
         out = self.go({"way": "none", "failed": "front"}, rc=None, error=HIDDEN, **REFUSED)
         self.assertIn("not sent, nothing typed", out)
@@ -94,6 +101,19 @@ class SendTabStep(LivingBase):
         out = self.go({"way": "none", "failed": "quiet"}, rc=None, error="no agent opened this tab", **REFUSED)
         self.assertIn("no agent opened this tab (failed step: quiet)", out)
         self.assertIn("no agent opened this tab (failed step: quiet)", self.told())
+
+    def test_a_refusal_for_another_reason_gets_no_failed_step(self):
+        out = self.go({"way": "front", "failed": "quiet"}, rc=None, error="the chat header does not match", **REFUSED)
+        self.assertIn("the chat header does not match", out)
+        self.assertNotIn("failed step", out + self.told())
+
+    def test_a_refusal_while_the_tab_was_in_front_names_front_and_the_put_back(self):
+        out = self.go({"way": "front", "failed": "front"}, rc=None, error="not sent, you were typing", **REFUSED)
+        self.assertIn("not sent, you were typing (failed step: front)", out)
+        self.ready("d2", thread="t-d2", chat="Chat d2")
+        self.approve("d2")
+        (self.root / "step").write_text(json.dumps({"way": "front", "failed": "put-back"}))
+        self.assertIn("(failed step: put-back)", self.send("d2", rc=None))
 
     def test_an_unclear_send_stays_unclear_and_is_never_sent_again(self):
         for step in ({"way": "front", "failed": "put-back"}, {"way": "none", "failed": "front"}):

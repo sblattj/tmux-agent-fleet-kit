@@ -156,11 +156,11 @@ def with_replace(argv):
 def send_env():
     """What whosaid is told for a send: name the tab step in the receipt, and front its tab only under the one
     foreground lock of `fleet browse fg` (fleet_browse.Lock's directory protocol), so two jobs never fight for it."""
-    lock = os.path.join(_browse().BDIR, "fg.lock")
     told = {"WHOSAID_SEND_REPORT_TAB": "1"}
     try:
+        lock = os.path.join(_browse().BDIR, "fg.lock")
         os.makedirs(os.path.dirname(lock), exist_ok=True)
-    except OSError:  # the approval is spent by now: whosaid then takes its own lock
+    except (OSError, ValueError):  # ValueError: a bad FLEET_BROWSE_* number. The approval is spent by now: whosaid then takes its own lock
         return told
     return dict(told, WHOSAID_FRONT_LOCK=lock)
 

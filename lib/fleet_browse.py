@@ -33,10 +33,11 @@
         first entry of /json/list, which lists a tab an agent just opened in the background first (#111)
   fleet browse wake-tab --target ID (-- CMD [ARGS...] | --hold SECS)
         a hidden tab this lane opened works by itself: quiet first (focus emulation, held while CMD runs, nothing
-        moves on the screen), and only when the page still says hidden the front, for at most 5 s, with the human's tab and app
-        put back. CMD runs once at most, and not at all when no way worked: exit 75 and the failed step. A tab that is
-        not this lane's is refused (77). --hold is the quiet way only, for work through MCP tools: run it in the background,
-        wait for its OK line, work, then stop it. More: lib/fleet_cdp_wake.py
+        moves on the screen). Only when the page still says hidden it comes to the front, after a pause in typing and for
+        at most 5 s, and then the human's tab and app are put back. CMD runs once at most, and not at all when no way
+        worked: exit 75 and the failed step. A tab that is not this lane's is refused (77). --hold is the quiet way only,
+        for work through MCP tools: run it in the background, wait for its OK line, work, then stop it.
+        More: lib/fleet_cdp_wake.py
   fleet browse topics [--dry-run]    sort the human's own ungrouped tabs into tab groups by topic (#392). Only when someone
                                      runs it, and it never closes a tab. Topics: tab-topics.json (docs/tab-topics.example.json),
                                      first match on title or URL wins. Tabs that are grouped, pinned, an agent's or leased stay
@@ -469,18 +470,36 @@ def page_eval(ws_url, expr, timeout=1.5):
             return None
 
 
-def awake_marker(target):
-    return os.path.join(BDIR, "awake", safe_id(target) + ".json")
+def pid_start(pid):
+    """When this process started, so a reused pid is not taken for it. None when it can't be read."""
+    import fleet_acp_host
+    try:
+        return fleet_acp_host.proc_start(pid)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def awake_marker(target, pid):
+    return os.path.join(BDIR, "awake", safe_id(target), "%d.json" % pid)
 
 
 def held_awake(target):
-    """True while `fleet browse wake-tab` holds this tab awake: it reads visible and focused, and the human does not
-    see it, so it is never the front tab. A marker whose holder died counts for nothing."""
+    """True while a `fleet browse wake-tab` holds this tab awake: it reads visible and focused, also when the human does
+    not see it. A marker whose holder died counts for nothing."""
+    d = os.path.dirname(awake_marker(target, 0))
     try:
-        with open(awake_marker(target)) as f:
-            return pid_alive(json.load(f)["pid"])
-    except (OSError, ValueError, KeyError, TypeError):
+        names = os.listdir(d)
+    except OSError:
         return False
+    for name in names:
+        try:
+            with open(os.path.join(d, name)) as f:
+                row = json.load(f)
+            if pid_alive(row["pid"]) and row.get("start") in (None, pid_start(row["pid"])):
+                return True
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return False
 
 
 def front_tab(pg):
@@ -489,8 +508,9 @@ def front_tab(pg):
     page (FLEET_BROWSE_FRONT_PROBE=N: the first N) whether its document is visible and focused: in list order the first
     focused visible page wins, else the first visible one (another window, or the browser is not frontmost), else
     pages()[0] as before. 16 at a time, and none is asked after 10 s: a page that does not answer costs 1.5 s.
-    A tab that wake-tab holds awake is left out."""
-    pg = [t for t in pg if not held_awake(t.get("id") or "")]
+    A tab that wake-tab holds awake always reads visible, so it counts only when no other tab is visible."""
+    held = [t for t in pg if held_awake(t.get("id") or "")]
+    pg = [t for t in pg if t not in held]
     try:
         pg_asked = pg[:max(int(os.environ.get("FLEET_BROWSE_FRONT_PROBE") or len(pg)), 0)]
     except ValueError:
@@ -513,7 +533,7 @@ def front_tab(pg):
             if len(v) > 1 and v[1] is True:
                 return t.get("id")
             visible = visible or t.get("id")
-    return visible or (pg[0].get("id") if pg else None)
+    return visible or next((t.get("id") for t in held + pg), None)
 
 
 # ------------------------------------------------------------------ claim / release / leases
@@ -1625,22 +1645,27 @@ def own_tab(lane, target):
     """Refuse (ValueError) unless an agent opened this tab and it is this lane's: reserve_tab's rule. The cdp-toolkit
     record says a server or the CLI opened it and it was not shown to the human; its label is the lane, or the lane
     holds a live lease on it (claim_page with label: the lane), or the lane reserved it. A live lease, a reservation or
-    a claim of another lane always refuses."""
-    lease = tab_lease(target)
+    a claim of another lane always refuses. The lease a server takes by itself (CDP_REQUIRE_LEASE) carries no name, only
+    pid-N: on a tab that same server opened with this lane's label it is the lane's."""
+    org, lease = tab_origin(target), tab_lease(target)
     if lease and lease_stale(lease):
         lease = None
     if lease and lease["label"] != lane:
-        raise ValueError("it is leased by %s" % lease["label"])
-    reserved = False
+        own_server = org and org["label"] == lane and lease["label"] == "pid-%s" % org.get("pid")
+        if not own_server:
+            raise ValueError("it is leased by %s; if that is your own cdp-toolkit, open the tab with new_page and label %s"
+                             % (lease["label"], lane) if lease["label"].startswith("pid-") else
+                             "it is leased by %s" % lease["label"])
+    reserved, entry = False, roster().get(lane)
+    entry = entry if isinstance(entry, dict) else {}
     for row in tab_records(strict=False).values():
         if isinstance(row, dict) and row.get("target") == target:
-            if row.get("lane") != lane:
+            if row.get("lane") != lane or not owns_lane(row, entry):
                 raise ValueError("it is reserved by another lane")
             reserved = valid_tab_record(row) and reservation_origin(row, allow_released=True) is not None
     for other, claims in load_json(LEDGER, {}).items():
         if other != lane and any(c.get("backend") == "chrome" and c.get("target") == target for c in claims):
             raise ValueError("it is recorded as claimed by %s" % other)
-    org = tab_origin(target)
     if not org and not reserved:
         raise ValueError("cdp-toolkit has no record that an agent opened it (or it was shown to the human)")
     if not reserved and org["label"] != lane and not lease:
