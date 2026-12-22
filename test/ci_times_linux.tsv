@@ -653,3 +653,4 @@ test_real_caller_name.py	8.0
 test_windows_start_at_sign_in.sh	25.0
 test_start_at_sign_in.sh	25.0
 test_start_at_sign_in_relay.py	6.0
+test_decide_task_revised.py	44.00
