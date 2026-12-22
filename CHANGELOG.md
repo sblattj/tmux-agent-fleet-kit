@@ -31,6 +31,7 @@
 
 ### Tests
 
+- The test helper that lists tmux processes reads the process list even when another program has a byte that is not UTF-8 in its arguments (fixes #1017). Before, tests that use it could fail for that alone.
 - A lettered outbox card (`1b`) goes through the real kit and the real `whosaid` package, pinned in `test/whosaid_pin.txt`, up to the step that needs a browser, so a card the kit makes is not refused by the sender in `docs/outbox.whosaid-ledger.example.json`. CI now installs `uv` for it.
 
 ## v1.0.45 (2026-12-21)

@@ -258,7 +258,7 @@ def _tmux_servers():
     """[(pid, command line)] of this user's tmux processes (ps; on Linux a server's title names its socket path)."""
     try:
         out = subprocess.run(["ps", "-U", str(os.getuid()), "-ww", "-o", "pid=,command="], capture_output=True,
-                             text=True, timeout=30).stdout
+                             text=True, errors="replace", timeout=30).stdout
     except (OSError, subprocess.SubprocessError):
         return []
     rows = []

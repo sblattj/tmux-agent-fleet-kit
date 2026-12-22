@@ -10,6 +10,7 @@ test_info_pane_send.py left `tmux -L ipsend-<pid>` running for days, `fleet info
                     and the child still ends by that signal; a plain exit does the same through atexit
   ReapDeadOwners    own_tmux.reap_dead_owners removes a dead owner's server and dir (also a server whose dir is gone)
                     and never touches a live owner's (the control)
+  ProcessListBytes  a process with a byte that is not UTF-8 in its arguments does not break the ps read (#1017)
   InfoPaneSendKill  the real test_info_pane_send.py, started directly, killed mid-run with TERM: no server, no dir;
                     killed with KILL: its next run reaps both before it starts its own server
 
@@ -71,6 +72,18 @@ def dead_pid():
     p = subprocess.Popen([sys.executable, "-c", "pass"])
     p.wait()
     return p.pid
+
+
+class ProcessListBytes(unittest.TestCase):
+    def test_an_argument_that_is_not_utf8_does_not_stop_the_read(self):
+        """#1017: any process of this user with such a byte in its arguments made _tmux_servers() raise."""
+        p = subprocess.Popen([sys.executable.encode(), b"-c", b"import time; time.sleep(60)", b"caf\xe9"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.assertTrue(wait(lambda: b"caf\xe9" in subprocess.run(
+            ["ps", "-p", str(p.pid), "-ww", "-o", "command="], capture_output=True, timeout=30).stdout),
+            "ps never showed the raw byte, so this test proves nothing")
+        self.assertIsInstance(own_tmux._tmux_servers(), list)
 
 
 @unittest.skipUnless(shutil.which("tmux"), "no tmux")
