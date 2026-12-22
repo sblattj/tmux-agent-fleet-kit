@@ -24,6 +24,7 @@ the fallback, and the whole rule under teams.stageTarget agent-tab or a whosaid 
 Nothing here sends, types or opens anything: it reads origin records and the browser's tab list, and builds argv.
 """
 import json
+import os
 import re
 import sys
 
@@ -150,6 +151,18 @@ def with_tab(argv, tab, fmt, what):
 
 def with_replace(argv):
     return list(argv) if "--replace" in argv else list(argv) + ["--replace"]
+
+
+def send_env():
+    """What whosaid is told for a send: name the tab step in the receipt, and front its tab only under the one
+    foreground lock of `fleet browse fg` (fleet_browse.Lock's directory protocol), so two jobs never fight for it."""
+    lock = os.path.join(_browse().BDIR, "fg.lock")
+    told = {"WHOSAID_SEND_REPORT_TAB": "1"}
+    try:
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+    except OSError:  # the approval is spent by now: whosaid then takes its own lock
+        return told
+    return dict(told, WHOSAID_FRONT_LOCK=lock)
 
 
 def is_whosaid_send(command):

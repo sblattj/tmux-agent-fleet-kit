@@ -691,7 +691,7 @@ def run_group(argv, timeout, input=None, keep=False, **kw):
 
 
 def run_adapter(name, argv, mid=None, approval=None, approval_file=None, ok=(0,), with_rc=False, pass_fds=(), timeout=None,
-                stage_file=None, fields=None):
+                stage_file=None, fields=None, env=None):
     what = "adapter command %s (%s)" % (name, argv[0])
     timeout = adapter_timeout() if timeout is None else timeout
     if fields:
@@ -699,7 +699,8 @@ def run_adapter(name, argv, mid=None, approval=None, approval_file=None, ok=(0,)
     argv = [a.replace("{id}", mid or "").replace("{approval_file}", approval_file or "")
             .replace("{stage_file}", stage_file or "").replace("{approval}", approval or "") for a in argv]
     try:
-        p = run_group(argv, timeout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds)
+        p = run_group(argv, timeout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds,
+                      env=dict(os.environ, **env) if env else None)
     except subprocess.TimeoutExpired:
         raise AdapterFail("%s took more than %g s and was stopped" % (what, timeout))
     except UnicodeDecodeError:
@@ -3070,6 +3071,35 @@ def whosaid_copies(out, approval, approval_file):
     return int(copies[1]) if whosaid_confirmed(rest, approval, approval_file) else None
 
 
+TAB_WAYS = ("visible", "quiet", "front", "none")
+TAB_FAILED = (None, "quiet", "front", "put-back")
+
+
+def take_tab_step(out):
+    """(The adapter's stdout without "tab_step", the step or None). A whosaid asked by tabs.send_env() says how the
+    hidden tab got to work ("way") and which step failed. The key goes before any check of the receipt, so it can't
+    change what counts as sent, not sent or unclear. An older whosaid has no such key: its stdout stays as it came."""
+    try:
+        result = json.loads(out, object_pairs_hook=unique_receipt)
+    except (TypeError, ValueError, RecursionError):
+        return out, None
+    if not (isinstance(result, dict) and "tab_step" in result):
+        return out, None
+    step = result.pop("tab_step")
+    known = (isinstance(step, dict) and set(step) == {"way", "failed"} and isinstance(step["way"], str)
+             and step["way"] in TAB_WAYS and (step["failed"] is None or isinstance(step["failed"], str))
+             and step["failed"] in TAB_FAILED)
+    return json.dumps(result), step if known else None
+
+
+def tab_note(step):
+    """One sentence for the step that failed, or ''. A way that failed and was made up for by the next one is no news."""
+    failed = step and step["failed"]
+    if failed == "put-back":
+        return "The human's tab or app did not come back to the front (failed step: put-back)"
+    return "The tab stayed hidden (failed step: %s)" % failed if failed and step["way"] == "none" else ""
+
+
 def confirmed_message(out, adapter_format, approval, approval_file):
     try:
         result = json.loads(out, object_pairs_hook=unique_receipt)
@@ -3412,15 +3442,17 @@ def cmd_send(a):
             m["sendSnapshot"] = receipt.parent.name
             save_ledger(d)
             log("send-start", m, approval=ap["approval"], words=ap["words"])
-        rc = err = None
+        rc = err = step = None
         try:
             try:
                 rc, out, err = run_adapter("send", living.sender_argv(command), mid=a.id,
                                            approval=ap["approval"], approval_file=str(receipt), with_rc=True,
                                            ok=(0,) + unconfirmed + tuple(cfg["notDeliveredExit"])
                                            + living.handoff_exit(settings["command"]), pass_fds=(lease_fd,),
-                                           timeout=timeout)
+                                           timeout=timeout, env=tabs.send_env())
+                out, step = take_tab_step(out)
             except AdapterFail as e:  # issue #630: no send.not_delivered_exit, but the receipt itself may prove it
+                e.stdout, step = take_tab_step(getattr(e, "stdout", ""))
                 if not living.confirmed_not_delivered(e.rc, getattr(e, "stdout", ""), cfg):
                     raise
                 rc, out, err = e.rc, e.stdout, e.stderr
@@ -3443,21 +3475,24 @@ def cmd_send(a):
         except Fail as e:
             if isinstance(e, AdapterFail):
                 rc, err = e.rc, e.stderr
-            tail = stderr_tail(err, text)
+            tail, tabbed = stderr_tail(err, text), tab_note(step)
             why = "%s (%s%s)" % (e, "no exit code" if rc is None else "exit %d" % rc,
                                  ", stderr: " + tail if tail else ", no stderr")
             with Locked():
                 m = get(load_ledger(), a.id)
-                log("send-failed", m, approval=ap["approval"], reason=str(e), exit=rc, stderr=tail)
+                log("send-failed", m, approval=ap["approval"], reason=str(e), exit=rc, stderr=tail,
+                    **({"tabStep": step} if step else {}))
                 late = living.late_ids(m, noted)
                 for message in late:
                     log("maybe-sent-twice", m, approval=ap["approval"], messageId=message)
             double = "It may have gone out twice: message %s was found meanwhile" % ", ".join(late) if late else ""
-            desk.tell_decide(ap, "unclear", double)
+            desk.tell_decide(ap, "unclear", ". ".join(x for x in (tabbed, double) if x))
             raise Fail("send adapter failed; approval is spent. Check whether the message arrived. Why: %s." % why
-                       + (double and " " + double))
+                       + (tabbed and " %s." % tabbed) + (double and " " + double))
         if undelivered:
             why = living.why_not_sent(settings["command"], out, text, err)
+            if step and step["failed"] and "failed step: " + step["failed"] not in why:
+                why += " (failed step: %s)" % step["failed"]
             kept = living.record_not_delivered(a.id, ap["approval"], noted, reason=why,
                                                retry=not living.refused_every_time(why))
             living.ask_auth(settings["command"], out)  # issue #709: a Jira token that didn't resolve or was refused
@@ -3509,9 +3544,9 @@ def cmd_send(a):
                     save_ledger(d)
                     log("sent", m, approval=ap["approval"], words=ap["words"], messageId=m.get("messageId"),
                         **({"createdChat": made} if made else {}),
-                        **({"copies": copies} if copies else {}))
+                        **({"copies": copies} if copies else {}), **({"tabStep": step} if step else {}))
                 else:
-                    log("send-unconfirmed", m, approval=ap["approval"])
+                    log("send-unconfirmed", m, approval=ap["approval"], **({"tabStep": step} if step else {}))
                 for message in twice:
                     log("sent-twice" if mid else "maybe-sent-twice", m, approval=ap["approval"], messageId=message)
         except OSError as e:
@@ -3520,10 +3555,14 @@ def cmd_send(a):
                           a.id, a.id))
     if rc == 0 or copies:
         living.close_in_whosaid(a.id, mid)
+    tabbed = tab_note(step)
+    if tabbed:
+        print("WARN %s: %s" % (a.id, tabbed))
     if copies:
         print("WARN sent %s, but it went out %d times; it is not sent again, so delete the extra copies in the chat"
               % (a.id, copies))
-        desk.tell_decide(ap, "sent", "It went out %d times; delete the extra copies in the chat" % copies)
+        desk.tell_decide(ap, "sent", ". ".join(
+            ["It went out %d times; delete the extra copies in the chat" % copies] + ([tabbed] if tabbed else [])))
         return 0
     landed = None
     if rc == 0 and check is not None:  # issue #778: ask the chat app whether it really landed
@@ -3546,7 +3585,7 @@ def cmd_send(a):
     double = "%s: message %s of an earlier attempt or text was found while this one was being sent" % (
         "went out twice" if mid else "may have gone out twice", ", ".join(twice)) if twice else ""
     notes = (["Sent unverified: %s; check it, it is never sent again" % unverified] if rc == 0 and unverified else []) \
-        + ([note] if landed is not None else []) + (["It " + double] if double else [])
+        + ([note] if landed is not None else []) + (["It " + double] if double else []) + ([tabbed] if tabbed else [])
     desk.tell_decide(ap, "sent" if rc == 0 else "unclear", ". ".join(notes))
     if twice:
         print("WARN %s %s" % (a.id, double))
