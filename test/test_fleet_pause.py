@@ -420,7 +420,7 @@ class Wakers(Base):
     def test_no_new_pane_or_server(self):
         self.pause()
         self.assertIn("paused", mesh.server_hold() or "")
-        self.assertIn("paused", " ".join(mesh.scoped_tmux_argv(["tmux", "new-session", "-d"])))
+        self.assertIn("paused", " ".join(mesh.scoped_tmux_argv(["tmux", "-L", os.environ["FLEET_TMUX_SOCKET"], "new-session", "-d"])))
 
     def test_goal_rearm_types_nothing_and_stays_owed(self):
         self.put("goal-wait/W1.json", {"at": "2026-12-21T09:00:00Z", "goal": "/x/g.json"})
