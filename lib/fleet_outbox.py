@@ -3079,17 +3079,27 @@ def take_tab_step(out):
     """(The adapter's stdout without "tab_step", the step or None). A whosaid asked by tabs.send_env() says how the
     hidden tab got to work ("way") and which step failed. The key goes before any check of the receipt, so it can't
     change what counts as sent, not sent or unclear. An older whosaid has no such key: its stdout stays as it came."""
+    class Twice(dict):
+        """An object with a key twice: an unknown step, but never allowed in the receipt itself."""
+
+    def twice(v):
+        return isinstance(v, Twice) or any(map(twice, v.values() if isinstance(v, dict) else v if isinstance(v, list) else ()))
     try:
-        result = json.loads(out, object_pairs_hook=unique_receipt)
+        result = json.loads(out, object_pairs_hook=lambda p: (dict if len(dict(p)) == len(p) else Twice)(p))
+        if not (isinstance(result, dict) and "tab_step" in result):
+            return out, None
+        step = result.pop("tab_step")
+        if twice(result):
+            return out, None
+        step = None if twice(step) else step
     except (TypeError, ValueError, RecursionError):
         return out, None
-    if not (isinstance(result, dict) and "tab_step" in result):
-        return out, None
-    step = result.pop("tab_step")
     known = (isinstance(step, dict) and set(step) - {"idle"} == {"way", "failed"}
              and step.get("idle", "unread") == "unread" and isinstance(step["way"], str) and step["way"] in TAB_WAYS
              and (step["failed"] is None or isinstance(step["failed"], str)) and step["failed"] in TAB_FAILED)
-    return json.dumps(result), step if known else None
+    # one line stays one line, more stay more: the check for "not delivered" reads the last line only
+    lines = [x for x in out.splitlines() if x.strip()]
+    return json.dumps(result, indent=2 if len(lines) > 1 else None), step if known else None
 
 
 def tab_note(step, refused=False):
@@ -3102,8 +3112,9 @@ def tab_note(step, refused=False):
         notes.append("Before the tab came forward the idle time could not be read, so it did not wait for a pause in typing")
     if failed == "put-back":
         notes.append("The human's tab or app did not come back to the front (failed step: put-back)")
-    elif failed and step["way"] == "none" and not refused:
-        notes.append("The tab stayed hidden (failed step: %s)" % failed)
+    elif failed and step["way"] in ("none", failed) and not refused:
+        notes.append("%s (failed step: %s)" % (
+            "The tab stayed hidden" if step["way"] == "none" else "It stopped while the tab was awake", failed))
     return ". ".join(notes)
 
 

@@ -116,9 +116,10 @@ class SendTabStep(LivingBase):
         self.assertIn("(failed step: put-back)", self.send("d2", rc=None))
 
     def test_an_unclear_send_stays_unclear_and_is_never_sent_again(self):
-        for step in ({"way": "front", "failed": "put-back"}, {"way": "none", "failed": "front"}):
+        for step in ({"way": "front", "failed": "put-back"}, {"way": "none", "failed": "front"},
+                     {"way": "front", "failed": "front"}):
             with self.subTest(step=step):
-                mid = "u" + step["way"]
+                mid = "u%s%s" % (step["way"], step["failed"])
                 self.ready(mid, thread="t-" + mid, chat="Chat " + mid)
                 self.approve(mid)
                 (self.root / "how").write_text(json.dumps({"receipt": UNCLEAR}))
@@ -129,6 +130,28 @@ class SendTabStep(LivingBase):
                 self.assertIn("failed step: " + step["failed"], self.told())
                 self.send(mid, rc=1)
                 self.assertEqual(len(self.sent()), before + 1)
+
+    def test_the_receipts_layout_stays_so_the_verdict_does(self):
+        # over several lines, no last line says "not delivered": unclear, with the step and without it
+        path = self.root / "sender.py"
+        path.write_text(SENDER.replace("print(json.dumps(r))", "print(json.dumps(r, indent=2))"))
+        for n, step in enumerate((None, {"way": "none", "failed": "front"})):
+            with self.subTest(step=step):
+                mid = "l%d" % n
+                self.ready(mid, thread="t-" + mid, chat="Chat " + mid)
+                self.approve(mid)
+                (self.root / "how").write_text(json.dumps({"receipt": REFUSED}))
+                if step:
+                    (self.root / "step").write_text(json.dumps(step))
+                self.send(mid, rc=None)
+                self.assertEqual(self.row(mid)["state"], "delivery-unclear")
+
+    def test_a_key_twice_inside_the_step_does_not_undo_a_sent(self):
+        path = self.root / "sender.py"
+        path.write_text(SENDER.replace("print(json.dumps(r))", "print(json.dumps(r)[:-1] + "
+                                       "', \"tab_step\": {\"way\": \"quiet\", \"way\": \"quiet\", \"failed\": null}}')"))
+        self.assertIn("OK sent d1", self.go())
+        self.assertNotIn("tabStep", self.logged("sent"))
 
     def test_an_older_whosaid_reads_as_before(self):
         out = self.go()

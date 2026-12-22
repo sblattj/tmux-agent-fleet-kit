@@ -48,7 +48,7 @@
 Env: FLEET_STATE, FLEET_CDP_URL (default: cdp-toolkit's default endpoint from CDP_ENDPOINTS_FILE, CDP_ENDPOINTS or
 CDP_BASE, else http://127.0.0.1:9222), CDP_ARTIFACT_DIR (/tmp/cdp-toolkit, cdp-toolkit's lease and
 origin records), FLEET_CDP_CLI (a command that stands in for `fleet-cdp-toolkit cli`; tests), FLEET_BROWSER_RELAUNCH,
-FLEET_BROWSE_IDLE_SECS (1800 s), FLEET_BROWSE_LOCK_TTL (120 s), FLEET_BROWSE_WAIT (60 s), FLEET_BROWSE_WAKE_SECS (wake-tab's time in front; default and most 5), FLEET_BROWSE_FRONT_PROBE (probe only the first N tabs for the front one; default all), FLEET_NOW (a fixed clock for the sweep), FLEET_TMUX_SOCKET,
+FLEET_BROWSE_IDLE_SECS (1800 s), FLEET_BROWSE_LOCK_TTL (120 s), FLEET_BROWSE_WAIT (60 s), FLEET_BROWSE_WAKE_SECS (wake-tab's time in front; default and most 5), FLEET_BROWSE_WAKE_IDLE_WAIT (how long it waits for a pause in typing; default and most 30), FLEET_BROWSE_FRONT_PROBE (probe only the first N tabs for the front one; default all), FLEET_NOW (a fixed clock for the sweep), FLEET_TMUX_SOCKET,
 FLEET_CONFIG_DIR (${XDG_CONFIG_HOME:-~/.config}/fleet, where tab-topics.json lives).
 """
 import base64

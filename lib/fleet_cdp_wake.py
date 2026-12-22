@@ -13,14 +13,15 @@ The order, always:
      `fleet browse fg`. Keys typed meanwhile would land in it, so it first waits for 2 s without keyboard or mouse input,
      at most 30 s (FLEET_BROWSE_WAKE_IDLE_WAIT can only shorten it), and gives up when the human keeps typing. Where the
      idle time can't be read (not macOS) it says so and does not wait. A second process puts the human's tab and app
-     back: after CMD, after 5 s when CMD still runs, or when this process dies. Only a human who went on to another tab
-     or app meanwhile is left there.
+     back: after CMD, after 5 s when CMD still runs (the last second is for the check whether the human went on to
+     another tab or app: then they stay there), or when this process dies.
   3. neither worked: exit 75 and one line that names the failed step. CMD did not run.
 
 CMD runs at most once. What CMD itself does or returns never leads to another try: an unclear send stays unclear.
-Exit: CMD's own code; 2 usage; 75 no way worked; 77 not this lane's tab (fleet_browse.own_tab). Lines go to stderr.
-Limits: the front way refuses when it could not put things back: the human sees no tab now, or this tab is in a minimized
-or covered window (which tab was selected there can't be read). Typing that starts while the tab is already in front is
+Exit: CMD's own code; 2 usage; 75 no way worked; 77 not this lane's tab (fleet_browse.own_tab). Lines go to
+stderr and start with "wake-tab: ".
+Limits: the front way refuses when it could not put things back: the human sees no tab now, this tab is in a minimized or
+covered window (which tab was selected there can't be read), or another agent's focus emulation hides which one they see. Typing that starts while the tab is already in front is
 not seen. A hidden target (Target.createTarget hidden: true) can only be woken quietly."""
 import concurrent.futures
 import json
@@ -29,6 +30,7 @@ import os
 import re
 import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -41,6 +43,7 @@ import fleet_browse as fb  # noqa: E402
 
 USAGE = "usage: fleet browse wake-tab --target ID (-- CMD [ARGS...] | --hold SECS)"
 CAP_SECS = 5.0  # the most the human's tab is ever out of the front
+CHECK_SECS = 1.0  # the part of that kept for asking, before the put-back, whether the human went elsewhere
 QUIET_SECS = 2.0  # how long the page may take to read visible once emulation is on
 AGAIN_SECS = 0.5
 IDLE_SECS = 2.0  # no keyboard or mouse input for this long before the front is taken
@@ -57,7 +60,7 @@ class Failed(Exception):
 
 
 def note(line):
-    print(line, file=sys.stderr, flush=True)
+    print("wake-tab: " + line, file=sys.stderr, flush=True)  # CMD writes to stderr too, so ours say whose they are
 
 
 def shorter(name, most):
@@ -102,7 +105,7 @@ class Quiet:
     """Focus emulation, held on one connection by a thread. `with` turns it off again, whatever happens inside."""
 
     def __init__(self, target):
-        self.target, self.why, self.lost = target, "", False
+        self.target, self.why, self.lost, self.dropped = target, "", False, False
         self.on, self.stop = threading.Event(), threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
 
@@ -113,7 +116,12 @@ class Quiet:
         with fb.Cdp(t["webSocketDebuggerUrl"]) as c:
             try:
                 while not self.stop.is_set():
-                    c.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
+                    try:
+                        c.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
+                    except socket.timeout:
+                        if not self.on.is_set():
+                            raise
+                        continue  # the page is busy; closing this connection would end the emulation it still holds
                     self.lost = False
                     self.on.set()
                     self.stop.wait(AGAIN_SECS)
@@ -132,13 +140,17 @@ class Quiet:
                 if not self.on.is_set():
                     self.on.set()
                     return
+                self.dropped = True
                 self.stop.wait(AGAIN_SECS)  # it worked before: connect again while CMD still runs
 
     def __enter__(self):
         path = fb.awake_marker(self.target, os.getpid())  # one per holder: two may hold the same tab
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as f:
-            json.dump({"pid": os.getpid(), "start": fb.pid_start(os.getpid())}, f)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                json.dump({"pid": os.getpid(), "start": fb.pid_start(os.getpid())}, f)
+        except OSError as e:
+            raise Failed("quiet", "its marker can't be written: %s" % e) from e
         self.thread.start()
         return self
 
@@ -201,6 +213,36 @@ def browser_call():
     return fb.Cdp(json.loads(fb.http("/json/version"))["webSocketDebuggerUrl"], 3)
 
 
+def driven(tab):
+    """True when an agent may work in this tab: held awake, or cdp-toolkit has an origin or lease record for it. An agent
+    can turn focus emulation on there, so "visible" from such a tab does not prove that the human sees it."""
+    return bool(fb.held_awake(tab) or fb.read_record("origin", "chrome", tab) or fb.read_record("lease", "chrome", tab))
+
+
+def on_screen(seen, window):
+    """({window: the tab the human sees in it}, the tab in front). Failed when an agent's focus emulation leaves more than
+    one answer: a guess would give the front to the wrong tab. window: {tab: its window}."""
+    def unsure():
+        return Failed("front", "which tab the human sees can't be told: an agent keeps another tab awake")
+    shown = {}
+    for w in set(window.values()):
+        tabs = [i for i in seen if window.get(i) == w]
+        up = [i for i in tabs if (seen[i] or [None])[0] == "visible" and not fb.held_awake(i)]
+        own = [i for i in up if not driven(i)]
+        up = own or up
+        if len(up) > 1 or (up and not own and any(seen[i] is None for i in tabs)):
+            raise unsure()
+        if up:
+            shown[w] = up[0]
+    each = sorted(shown.values(), key=list(seen).index)  # the browser lists the tab used last first
+    own = [i for i in each if not driven(i)]
+    focused = [i for i in each if seen[i][1]]
+    best = [i for i in focused if i in own]
+    if (not best and focused and len(shown) > 1) or (not own and len(shown) > 1):
+        raise unsure()
+    return shown, (best or own or each or [None])[0]
+
+
 def look(target):
     """What the human has in front now, enough to put it back. Failed when it could not be put back."""
     at = time.time()
@@ -208,21 +250,24 @@ def look(target):
     if (tabs.get(target) or {}).get("type") != "page":
         raise Failed("front", "it is a hidden target, which can't come to the front")
     others = [i for i, t in tabs.items() if t.get("type") == "page" and i != target]
-    front = fb.front_tab([tabs[i] for i in others])
-    seen = states(others)
-    if not front or fb.held_awake(front) or (seen[front] or [None])[0] != "visible":
-        raise Failed("front", "the human has no visible tab to give the front back to")
+    seen = states(tabs, others)
     with browser_call() as c:
-        def window(tab):
-            return c.call("Browser.getWindowForTarget", {"targetId": tab})
-        mine = window(target)
+        mine = c.call("Browser.getWindowForTarget", {"targetId": target})
         if mine["bounds"].get("windowState") == "minimized":
             raise Failed("front", "its window is minimized, and that stays so")
+        window = {}
+        for i in others:
+            try:
+                window[i] = c.call("Browser.getWindowForTarget", {"targetId": i})["windowId"]
+            except fb.CdpError:
+                pass  # closed meanwhile, or a hidden target: it is in no window
+        shown, front = on_screen(seen, window)
+        if not front:
+            raise Failed("front", "the human has no visible tab to give the front back to")
         beside = None  # the tab the human sees in this tab's own window, when that is not the front window
-        if window(front)["windowId"] != mine["windowId"]:
-            near = [i for i in others if window(i)["windowId"] == mine["windowId"]]
-            beside = next((i for i in near if (seen[i] or [None])[0] == "visible" and not fb.held_awake(i)), None)
-            if near and not beside:
+        if window[front] != mine["windowId"]:
+            beside = shown.get(mine["windowId"])
+            if not beside and mine["windowId"] in window.values():
                 raise Failed("front", "its window is covered, and which tab was selected there can't be read")
         app = front_app()
         browser = next((p["id"] for p in c.call("SystemInfo.getProcessInfo").get("processInfo") or []
@@ -230,59 +275,79 @@ def look(target):
     return {"target": target, "front": front, "beside": beside, "app": app, "browser": browser, "seen": seen, "at": at}
 
 
-def states(ids):
+def states(tabs, ids, timeout=1.5):
+    def ask(i):
+        try:
+            v = fb.page_eval(tabs[i]["webSocketDebuggerUrl"], STATE_JS, timeout)
+        except (OSError, ValueError, KeyError):
+            return None
+        return v if isinstance(v, list) and len(v) == 2 else None
     with concurrent.futures.ThreadPoolExecutor(16) as ex:
-        return dict(zip(ids, ex.map(state, ids)))
+        return dict(zip(ids, ex.map(ask, ids)))
 
 
 def moved_on(was):
-    """True only on proof that the human went to another tab after `look`: a tab that is visible now and was not, or has
-    the focus now and had not. Never proof: no keyboard or mouse input since then, a page that did not answer, and a tab
-    this tab's page or an agent opened."""
+    """True only on proof that the human went to another tab after `look`: this tab went out of sight (or lost the focus
+    to another window), and a tab that is visible now was not, or has the focus now and had not. Never proof: no keyboard
+    or mouse input since then, this tab closed (the browser picks the next one), a page that did not answer, a tab an
+    agent drives (`driven`), and a tab this tab's page opened."""
     idle = idle_secs()
     if idle is not None and idle >= time.time() - was["at"]:
         return False
     tabs = fb.targets() or {}
-    if idle is None and was["target"] not in tabs:
-        return False  # it closed, and the browser picked the next tab
-    now = states([i for i, t in tabs.items() if t.get("type") == "page" and i not in (was["target"], was["front"])])
+    if was["target"] not in tabs:
+        return False
+    now = states(tabs, [i for i, t in tabs.items() if t.get("type") == "page"], 0.6)
+    mine = now.pop(was["target"], None)
+    if not mine or mine == ["visible", True]:
+        return False
+    now.pop(was["front"], None)
     with browser_call() as c:
         opener = {t["targetId"]: t.get("openerId") for t in c.call("Target.getTargets")["targetInfos"]}
     for i, s in now.items():
-        if not s or s[0] != "visible" or fb.held_awake(i):
+        if not s or s[0] != "visible" or (mine[0] == "visible" and not s[1]) or driven(i):
             continue
         if i in was["seen"]:
             before = was["seen"][i]
             if before and (before[0] != "visible" or (s[1] and not before[1])):
                 return True
-        elif idle is not None and opener.get(i) != was["target"] and not fb.tab_origin(i):
+        elif idle is not None and opener.get(i) != was["target"]:
             return True
     return False
 
 
-def put_back(was):
+def put_back(was, deadline):
     """The human's tab and app as `look` found them. '' when all is back, else what is not. A human who went on to
-    another tab or another app meanwhile stays there."""
+    another tab or another app meanwhile stays there. Whether they did is asked until `deadline` (monotonic) at most; no
+    answer by then is no proof."""
+    found = {}
+
+    def check():
+        found["app"] = front_app() if was["app"] else None
+        try:
+            found["stay"] = moved_on(was)
+        except (OSError, ValueError, KeyError):
+            pass
+    t = threading.Thread(target=check, daemon=True)
+    t.start()
+    t.join(max(deadline - time.monotonic(), 0))
+    if found.get("stay"):
+        return ""
     bad = []
-    app = front_app() if was["app"] else None
+    app = found.get("app")
     if app in (None, was["browser"]):
         app = was["app"]
-    try:
-        stay = moved_on(was)
-    except (OSError, ValueError, KeyError):
-        stay = False
-    if not stay:
-        for _ in range(2):
-            for tab in (was["beside"], was["front"]):  # the front tab last, and also when the other one is gone
-                try:
-                    if tab:
-                        fb.http("/json/activate/" + tab)
-                except (OSError, ValueError):
-                    pass
-            if wait_visible(was["front"], 1.0):
-                break
-        else:
-            bad.append("tab")
+    for _ in range(2):
+        for tab in (was["beside"], was["front"]):  # the front tab last, and also when the other one is gone
+            try:
+                if tab:
+                    fb.http("/json/activate/" + tab)
+            except (OSError, ValueError):
+                pass
+        if wait_visible(was["front"], 1.0):
+            break
+    else:
+        bad.append("tab")
     if app and was["browser"] and app != was["browser"]:
         for _ in range(3):  # the browser may take the front a moment after the tab did
             if front_app() == was["browser"]:
@@ -303,11 +368,11 @@ def guard():
     try:
         try:
             print("ready", flush=True)
-            select.select([sys.stdin.buffer.raw], [], [], job["secs"])
+            select.select([sys.stdin.buffer.raw], [], [], job["secs"])  # CMD's part; the check has the rest
         except OSError:
             pass  # the caller is gone already
         try:
-            bad = put_back(job["was"])
+            bad = put_back(job["was"], time.monotonic() + job["check"])
         except Exception as e:  # noqa: BLE001 - say it, and still free the lock
             bad = "tab (%s)" % type(e).__name__
     finally:
@@ -316,17 +381,19 @@ def guard():
         print(json.dumps(bad), flush=True)
     except OSError:
         pass
+    os._exit(0)  # a page that is still being asked must not keep the caller waiting
 
 
 class Front:
     """The tab in front for at most cap_secs(), then the human's things back, also after an error inside `with`."""
 
     def __init__(self, target):
-        self.target, self.secs, self.proc, self.end = target, cap_secs(), None, 0.0
+        self.target, self.secs, self.proc, self.end = target, cap_secs(), None, None
+        self.check = min(CHECK_SECS, self.secs / 4)
 
     def _take(self):
         """(the lock, held, and what `look` found), at a moment when the human is not typing. The wait for that pause
-        is outside the lock, so other foreground jobs go on."""
+        is outside the lock, so other foreground jobs go on. None when the tab is visible by now: the human opened it."""
         lock = fb.Lock("fg", fb.env_secs("FLEET_BROWSE_LOCK_TTL", 120))
         give_up = time.monotonic() + shorter("FLEET_BROWSE_WAKE_IDLE_WAIT", IDLE_WAIT)
         while True:
@@ -340,8 +407,11 @@ class Front:
                     raise Failed("front", "another foreground job holds the browser (%s)" % lock.holder())
                 time.sleep(0.2)
             try:
-                was = look(self.target)
+                was = None if self._up() else look(self.target)
                 idle = idle_secs()  # once more: a key may have come while it looked
+                if was is None or self._up():
+                    lock.release()
+                    return None
             except BaseException:
                 lock.release()
                 raise
@@ -351,16 +421,28 @@ class Front:
                 return lock, was
             lock.release()
 
+    def _up(self):
+        now = state(self.target)
+        if now is None:
+            raise Failed("front", "the page does not answer any more, so it was not brought forward")
+        return now[0] == "visible"
+
     def __enter__(self):
+        """Its `end` is None when nothing had to come forward."""
         try:
-            lock, was = self._take()
+            got = self._take()
         except (OSError, ValueError, KeyError) as e:
             raise Failed("front", str(e) or type(e).__name__) from e
+        if not got:
+            return self
+        lock, was = got
+        if sys.platform == "darwin" and not (was["app"] and was["browser"]):
+            note("WARN the app in front could not be read, so only the tab is put back")
         try:
             self.proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--guard"],
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                          start_new_session=True)
-            self.proc.stdin.write((json.dumps({"was": was, "secs": self.secs}) + "\n").encode())
+            self.proc.stdin.write((json.dumps({"was": was, "secs": self.secs - self.check, "check": self.check}) + "\n").encode())
             self.proc.stdin.flush()
             if self.proc.stdout.readline().strip() != b"ready":
                 raise Failed("front", "the process that puts the human's tab back did not start")
@@ -372,7 +454,7 @@ class Front:
             if isinstance(e, (OSError, ValueError, KeyError)):
                 raise Failed("front", str(e) or type(e).__name__) from e
             raise
-        self.end = time.monotonic() + self.secs  # from here the guard owns the put-back and the lock
+        self.end = time.monotonic() + self.secs - self.check  # from here the guard owns the put-back and the lock
         try:
             try:
                 fb.http("/json/activate/" + self.target)
@@ -386,6 +468,8 @@ class Front:
         return self
 
     def __exit__(self, *exc):
+        if not self.proc:
+            return
         out, _ = self.proc.communicate()  # closes its stdin: put back now
         try:
             bad = json.loads(out.decode().strip() or '"tab"')
@@ -452,7 +536,7 @@ def wake(target, hold, cmd):
                 rc = 0
             else:
                 rc = run(cmd)
-            if quiet and q.lost:
+            if quiet and q.dropped:
                 note("WARN the quiet way was lost while the command ran: %s" % q.why)
             return rc
     if now is None:
@@ -461,8 +545,8 @@ def wake(target, hold, cmd):
         raise Failed("quiet", "%s; --hold never takes the front, `-- CMD` may" % q.why)
     note("the quiet way failed (%s); trying the front for at most %gs" % (q.why, cap_secs()))
     with Front(target) as f:
-        note("OK the tab is awake (way: front)")
-        return run(cmd, f.end - time.monotonic())
+        note("OK the tab is awake (way: %s)" % ("visible" if f.end is None else "front"))
+        return run(cmd, None if f.end is None else f.end - time.monotonic())
 
 
 def main(a):

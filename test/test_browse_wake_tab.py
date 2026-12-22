@@ -477,6 +477,128 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         self.assertEqual((self.read(shown), self.read(tid)[0], self.human_state()[0]),
                          (["visible", True], "hidden", "visible"))
 
+    # ---- another agent's focus emulation makes its tab read visible and focused, but the human does not see it
+    def emulate(self, tid):
+        ws = F.G.WS(next(t for t in self.browser.pages() if t["id"] == tid)["webSocketDebuggerUrl"])
+        self.addCleanup(ws.close)
+        ws.call(self.NO_QUIET, {"enabled": True})
+        self.assertEqual(self.read(tid), ["visible", True])
+        return ws
+
+    def work(self, code, *args):
+        """A command: `code` with fleet_browse as b, a = args."""
+        return ["--", sys.executable, "-c", "import subprocess, sys, time; sys.path.insert(0, sys.argv[1]); "
+                "import fleet_browse as b; a = sys.argv[2:]\n" + code, LIB] + list(args)
+
+    def other_tab(self):
+        other = self.browser.open_front(self.web + "/human?other")
+        self.addCleanup(self.browser.close_tab, other)
+        self.activate(self.human)
+        time.sleep(0.5)
+        return other
+
+    def test_another_agents_awake_tab_is_not_taken_for_the_humans(self):
+        theirs, tid = self.open_tab(label="lane-b"), self.open_tab()
+        ws = self.emulate(theirs)
+        r = self.wake(["--target", tid] + self.job(tid), self.NO_QUIET)
+        self.assertEqual((r.returncode, self.seen(r)[0]), (0, "visible"), r)
+        ws.call(self.NO_QUIET, {"enabled": False})
+        time.sleep(0.3)
+        self.human_back(1)
+        self.assertEqual(self.read(theirs)[0], "hidden")
+
+    def test_no_guess_when_an_agents_tab_and_the_humans_can_not_be_told_apart(self):
+        theirs, tid = self.open_tab(label="lane-b"), self.open_tab()
+        self.origin(self.human, "lane-c")  # the human looks at a tab an agent opened
+        self.emulate(theirs)
+        self.failed(self.wake(["--target", tid] + self.job(tid), self.NO_QUIET), "front")
+        self.human_back(0)
+        self.lock_free()
+
+    def test_a_tab_another_agent_wakes_meanwhile_is_no_proof_that_the_human_left(self):
+        for idle in ("0.1", "unread"):
+            with self.subTest(idle=idle):
+                before = self.human_state()[1]
+                theirs, tid = self.open_tab(label="lane-b"), self.open_tab()
+                self.idle(3600, 3600, 0.1)
+                if idle == "unread":
+                    self.stub("ioreg", "exit 1")
+                hold = ("import sys, time; sys.path.insert(0, sys.argv[1]); import fleet_browse as b\n"
+                        "with b.Cdp(b.targets()[sys.argv[2]]['webSocketDebuggerUrl']) as c: "
+                        "c.call('Emulation.setFocusEmulationEnabled', {'enabled': True}); time.sleep(4)")
+                r = self.wake(["--target", tid] + self.work(
+                    "subprocess.Popen([sys.executable, '-c', a[0], sys.argv[1], a[1]], stdin=-3, stdout=-3, stderr=-3)\n"
+                    "time.sleep(1.2)", hold, theirs), self.NO_QUIET)
+                self.assertEqual(r.returncode, 0, r)
+                self.assertEqual(self.read(tid)[0], "hidden")
+                self.human_back(before + 1)
+
+    def test_human_tab_is_back_when_the_work_closed_its_own_tab(self):
+        self.other_tab()
+        tid, hid = self.open_tab(), self.human_state()[1]
+        self.idle(3600, 3600, 0.1)
+        r = self.wake(["--target", tid] + self.work("b.http('/json/close/' + a[0]); time.sleep(0.7)", tid), self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        self.human_back(hid + 1)
+
+    def test_the_old_app_is_not_raised_over_a_human_who_went_to_another_tab(self):
+        other, tid = self.other_tab(), self.open_tab()
+        hid = self.human_state()[1]
+        self.idle(3600, 3600, 0.1)
+        pid = next(p["id"] for p in self.browser_ws().call("SystemInfo.getProcessInfo")["processInfo"]
+                   if p["type"] == "browser")
+        r = self.wake(["--target", tid] + self.work("b.http('/json/activate/' + a[0]); open(a[1], 'w').write(a[2]); "
+                                                    "time.sleep(0.5)", other, self.app, str(pid)), self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        self.assertEqual((self.read(other)[0], self.human_state()), ("visible", ["hidden", hid + 1]))
+        self.assertFalse(os.path.exists(self.app + ".set"))
+
+    def test_busy_pages_do_not_keep_the_tab_in_front_longer(self):
+        busy = [self.open_tab(label="lane-b") for _ in range(18)]
+        tid = self.open_tab()
+        self.idle(3600, 3600, 0.1)
+        self.read(self.human, "window.T = [], document.addEventListener('visibilitychange', () => T.push(Date.now())), 1")
+        r = self.wake(["--target", tid] + self.work(
+            "t = b.targets()\nfor i in a: b.page_eval(t[i]['webSocketDebuggerUrl'], "
+            "'setTimeout(() => { const e = Date.now() + 9000; while (Date.now() < e); }, 1500), 1')\ntime.sleep(6)", *busy),
+            self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        out, back = self.read(self.human, "T")
+        self.assertLess(back - out, 5400)
+
+    @unittest.skipUnless(sys.platform == "darwin", "the idle time is read on macOS only")
+    def test_a_tab_the_human_opened_during_the_wait_just_works_and_stays(self):
+        tid = self.open_tab()
+        self.idle(0.1)
+        p = subprocess.Popen(self.argv(["--target", tid] + self.job(tid), self.NO_QUIET), env=self.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(3)
+        self.activate(tid)
+        time.sleep(0.5)
+        self.idle(5)
+        out, err = p.communicate(timeout=40)
+        self.assertEqual((p.returncode, self.times_run()), (0, 1), err)
+        self.assertIn("way: visible", err)
+        self.assertEqual((self.read(tid)[0], self.human_state()), ("visible", ["hidden", 1]))
+        self.lock_free()
+
+    def test_the_quiet_way_holds_on_while_the_page_is_busy(self):
+        tid = self.open_tab()
+        self.read(tid, "window.V = [], document.addEventListener('visibilitychange', () => V.push(document.visibilityState)), 1")
+        r = self.wake(["--target", tid] + self.work(
+            "u = b.targets()[a[0]]['webSocketDebuggerUrl']\n"
+            "b.page_eval(u, 'setTimeout(() => { const e = Date.now() + 4000; while (Date.now() < e); }, 50), 1')\n"
+            "time.sleep(6); print(b.page_eval(u, 'V'))", tid))
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "['visible']"), r)
+        self.assertNotIn("WARN", r.stderr)
+
+    def test_a_marker_that_can_not_be_written_names_the_step(self):
+        tid = self.open_tab()
+        os.makedirs(os.path.join(self.t, "state", "browse"), exist_ok=True)
+        with open(os.path.join(self.t, "state", "browse", "awake"), "w"):
+            pass
+        self.failed(self.wake(["--target", tid] + self.job(tid)), "quiet")
+
     # ---- keys typed while the tab is in front would land in it
     @unittest.skipUnless(sys.platform == "darwin", "the idle time is read on macOS only")
     def test_the_front_waits_for_a_pause_in_typing(self):
@@ -532,7 +654,7 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
     # ---- both fail
     def failed(self, r, step):
         self.assertEqual(r.returncode, 75, r)
-        self.assertIn("failed step: " + step, r.stderr)
+        self.assertRegex(r.stderr, "(?m)^wake-tab: FAIL .*failed step: " + step)
         self.assertEqual(self.times_run(), 0, "nothing was done in the tab")
 
     def test_no_focus_possible_names_the_step_and_runs_nothing(self):
