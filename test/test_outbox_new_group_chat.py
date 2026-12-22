@@ -233,7 +233,9 @@ class NewGroupChat(LivingBase):
         self.answer_with('{"sent":true,"mid":"m-2"}')
         (self.root / "find-lags").touch()  # the lookup can't see a chat the unclear send may have made
         self.new("e", "ann@example.com", "bo@example.com", more=["--separate"])  # same label: the kit asks first
-        out = self.fleet("preview", "e", "--card", desk="decide")
+        self.assertIn("this text is held for this place by draft", self.fleet("preview", "e", "--card", desk="decide", rc=1))
+        self.new("f", "ann@example.com", "bo@example.com", text="Another thing.\n", more=["--separate"])  # another text isn't held
+        out = self.fleet("preview", "f", "--card", desk="decide")
         self.assertIn("NOT READ", out)
         self.assertIn("unclear", out)
         self.assertEqual(self.created(), [])

@@ -222,6 +222,8 @@ class EveryVerb(World):
             "config": [("config",)], "switches": [("switches",), ("switches", "--json")],
             "cards": [("cards",), ("cards", "--json")], "preview": [("preview", "d1")],
             "approve": [("approve", "d1", "--version", v, "--words", "send 1")], "send": [("send", "d1")],
+            "hand-begin": [("hand-begin", "d1", "--tab", "t")], "hand-cancel": [("hand-cancel", "d1"), ("hand-cancel", "d1", "--tab", "t")],
+            "hold-answer": [("hold-answer", "d1", "not-sent", "--hold", "k1"), ("hold-answer", "m1", "sent", "--hold", "k1")],
             "hand-sent": [("hand-sent", "d1")], "answer": [("answer", "d1", "not-sent", "--attempt", "a1")],
             "delivery-answer": [("delivery-answer", "d1", "landed")], "check-delivery": [("check-delivery", "d1")],
             "jira-body": [("jira-body", "d1", "--attempt", "a1")],
