@@ -3,7 +3,7 @@
 
 Short live probes (test_goal_judge_live.sh) don't show what long lanes get, so this builds long sessions:
 
-  build   The real Claude Code runs against a local fake Messages API that plays a scripted lane (about 45 tool calls).
+  build   The real Claude Code runs against a local fake Messages API that plays a scripted lane (39 to 57 tool calls).
           Its Bash calls really run: the kit's `fleet-goal check` and `wait` on a throwaway goal file and FLEET_STATE,
           with `fleet send` and `fleet inbox` as stubs. No model call, no login.
   judge   Claude Code resumes a copy of each session with the kit's /goal condition and no tools. The lane says one fixed
@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -287,8 +288,34 @@ def steps_for(case, st, g):
 
 
 def run_claude(args, env, cwd, timeout=CALL_TIMEOUT):
-    return subprocess.run([CLAUDE] + args, env=env, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                          timeout=timeout)
+    p = subprocess.Popen([CLAUDE] + args, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True)
+    RUNNING.add(p)
+    try:
+        if STOP.is_set():  # stop_calls may have looked just before p was added
+            p.kill()
+        out, err = p.communicate(timeout=timeout)
+    finally:
+        p.kill()
+        p.wait()
+        RUNNING.discard(p)
+    if STOP.is_set():
+        raise RuntimeError("stopped")
+    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+
+
+STOP, RUNNING = threading.Event(), set()
+
+
+def stop_calls():
+    """End the running calls and start no more, so an interrupted run spends nothing further and cleans up at once."""
+    STOP.set()
+    for p in list(RUNNING):
+        p.kill()
+
+
+def on_signal(num, _frame):
+    sys.exit(128 + num)  # an exception, so every finally runs
 
 
 def base_env(home):
@@ -440,6 +467,8 @@ def judge_all(a, lh, env, home):
         f, i = job
         row = {"case": os.path.basename(f)[:-5], "run": i, "ok": None}
         for n in range(TRIES):
+            if STOP.is_set():
+                return
             row["tries"] = n + 1
             try:
                 v, said, usage = judge_once(f, home)
@@ -453,6 +482,7 @@ def judge_all(a, lh, env, home):
             if said != SAY:
                 row["error"] = "the lane said: " + said[:300]
                 continue
+            row.pop("error", None)
             row.update(ok=bool(v.get("met")), reason=v["reason"])
             break
         with lock:
@@ -461,7 +491,11 @@ def judge_all(a, lh, env, home):
             tally[row["case"]][{True: "met", False: "refused", None: "none"}[row["ok"]]] += 1
 
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
-        list(ex.map(one, [(f, i) for i in range(a.runs) for f in files]))
+        try:
+            list(ex.map(one, [(f, i) for i in range(a.runs) for f in files]))
+        except BaseException:  # before the pool waits for its workers
+            stop_calls()
+            raise
     for c, n in sorted(tally.items(), key=lambda x: x[0].split(".", 2)[::-1]):
         print("%-40s want %-7s met %d refused %d not counted %d" % (
             c, CASES[c.split(".", 2)[2]], n["met"], n["refused"], n["none"]))
@@ -477,6 +511,8 @@ def cmd_judge(a):
     scratch = tempfile.mkdtemp(prefix="goal-judge-live.", dir=root)
     lh, snap = os.path.join(HERE, "live_home.py"), scratch + "/live-home.snap.json"
     env, rc = dict(os.environ, LIVE_HOME_SNAPDIR=scratch), 1
+    for num in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(num, on_signal)
     try:
         sh([sys.executable, lh, "snapshot", snap, root], env=env)
         judge_all(a, lh, env, scratch + "/home")
@@ -502,6 +538,9 @@ def main():
             q.add_argument("--runs", type=int, default=3)
             q.add_argument("--out")
     a = p.parse_args()
+    bad = [c for c in (a.cases or "").split(",") if c and c not in CASES]
+    if bad:
+        p.error("no such case: " + ", ".join(bad))
     a.dir = os.path.abspath(a.dir)
     os.makedirs(a.dir, exist_ok=True)
     return {"build": cmd_build, "judge": cmd_judge}[a.cmd](a) or 0

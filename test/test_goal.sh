@@ -110,7 +110,7 @@ has "condition #352: AUTH ask ids are open calls too" "$cond" "A<n> for an AUTH 
 if contains "$cond" "its output's first line is GOAL WAIT"; then fail "condition #352: no first-line rule a chained check breaks"; else pass "condition #352: no first-line rule a chained check breaks"; fi
 wi=${cond%%Wait (the kit re-arms*}; di=${cond%%Done: all of*}
 [ ${#wi} -lt ${#di} ] && pass "condition #352: the Wait ending is worded before Done" || fail "condition #352: the Wait ending is worded before Done"
-# issue #908: a finished lane the goal check still refuses goes to ROUTE, never past the check with a made-up wait.
+# issue #908: a finished lane the /goal judge still refuses goes to ROUTE, never past the judge with a made-up wait.
 has "worker role #908: a refused finished ending goes to ROUTE" "$(cat "$ROOT/roles/worker.md")" "tell ROUTE and quote the refusal"
 has "fleet rules #908: a refused finished ending goes to ROUTE" "$(cat "$ROOT/rules/AGENTS.fleet.md")" "quotes the refusal, never fakes a wait"
 # issue #395: lanes closed in different orders (a check re-run after the report, a report re-sent after the check) and the

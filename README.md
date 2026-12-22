@@ -2372,7 +2372,7 @@ FLEET_PROBE_ACH=1 test/test_probe_ach.sh                  # the same bar through
 bash test/test_probe_opencode_tools.sh                     # OpenCode offers the fleet-probe verbs to fleet-probe only (FLEET_PROBE_OC_LIVE=1: live)
 bash test/test_goal.sh        # fleet-goal and the desk helper (incl. decisions log), with a broken-file control
 FLEET_LIVE_GOAL=1 bash test/test_goal_judge_live.sh   # the real /goal judge on the condition: accepted gate-line forms, finished lanes with a report (#395) and waits pass on the first verdict; a failing check, a missing report and an invented wait are rejected
-python3 test/eval_goal_judge.py build DIR --story a --kit new=bin/fleet-goal && FLEET_LIVE_GOAL=1 python3 test/eval_goal_judge.py judge DIR --runs 5   # opt-in A/B of two kit versions on the real /goal judge, over made-up sessions of about 45 tool calls (#908)
+python3 test/eval_goal_judge.py build DIR --story a --kit old=OLD_TREE/bin/fleet-goal --kit new=bin/fleet-goal && FLEET_LIVE_GOAL=1 python3 test/eval_goal_judge.py judge DIR --runs 5   # opt-in A/B of two kit versions on the real /goal judge, over made-up sessions of 39 to 57 tool calls (#908)
 bash test/test_installs.sh    # installers against a throwaway HOME with stubbed CLIs
 bash test/test_rules_scope.sh # rules scope lanes: no home config loads the rules; Claude worker and desk launches, Codex profiles, OpenCode, Kiro and agy agents carry them; refresh back and forth; doctor; uninstall
 bash test/test_link.sh        # install --link (Antigravity), the git-tracked skills-dir guard (--allow-git-dir, --gitignore), backups outside the repo, fleet update moving linked skills
