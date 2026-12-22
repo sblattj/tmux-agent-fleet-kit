@@ -4336,8 +4336,15 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   `[]`, reach nothing, plus a `NOTE` line), `--allow-default` deletes the key (the live default list). The three are
   mutually exclusive (exit 2). Each name must pass `fleet_mesh._check_name`; `--allow` on a peer with no `allow` key is
   refused. Refusals exit 1 with relay.json byte-identical. A no-op writes nothing.
+  `fleet relay peer FLEET --remove` (alone; `FLEET_ROLE` unset or `route`) drops `peers.FLEET` and every `renamed_peers`
+  name that leads to it, its held, retry, partial incoming, capability and account-claim state, fails its unfinished
+  outgoing transfers and takes routed calls and items back (`fleet_account_routing.keep_here`). `relay/removed.json`
+  (0600) `{NAME: {"of", "at", "done", "items": [outbox ids]}}` holds what was queued: the agent answers those with a
+  refused ack, also after NAME is added again, and a round that began with the old relay.json stops sending to and
+  taking mail from NAME. A removed.json that can't be read stops the round. `seen`, `seq`, received files, `index.jsonl`
+  and inboxes stay. A removal that stopped half way (`done` false) is finished by the same command.
   Every relay.json writer (`init`, `join`, `peer` with `--allow`/`--disallow`/`--allow-default`/`--files`/`--type`/
-  `--auto-forward`/`--renamed-to`, `type`, `rename`) holds `relay/lock/config` (`fleet_relay.config_lock()`) from its
+  `--auto-forward`/`--renamed-to`/`--remove`, `type`, `rename`) holds `relay/lock/config` (`fleet_relay.config_lock()`) from its
   read to its write and writes through `fleet_relay.replace_config`: `relay.json.tmp` (fchmod 0600, fsync), checked
   with `load_config`, then `os.replace`; a check that fails removes the temp file and leaves relay.json as it was. Two
   writers at once never lose a change (#519).
@@ -4495,6 +4502,11 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   stops that relay only.
 - A rename notice refused because `relay.json` can't be used is acked with a fixed text; the reason is only in this box's log.
 - A token report (`fleet burn hourly|top|weekly`) stays on this box and carries the first relay's fleet name.
+- A peer new to a further relay is written with `"files": false` and `"allow"` as named at `join` (`[]` with none), and
+  `join` prints a `STEP reach ok` line with the commands that open more. The first relay's defaults are unchanged.
+- `send-file` (typed, routed or live) refuses a file that is, by device and inode, one under another relay's drop dir or
+  `relay/incoming/`, or whose sha256 is on record there (`index.jsonl`, a `.relay-manifest.json`, an incoming
+  `meta.json`; empty files excepted). Records that can't be read refuse every file. Changed content is not caught.
 - One agent process per relay, each with its own `agent/` files. Without `--relay`, `start`, `stop`, `restart` and `tick`
   run once per relay, side by side (exit 1 if one failed); `status`, `ls`, `check` and `type` print each relay in turn;
   `rename`, `pub`, `admit` and `revoke` exit non-zero until one is named. With one relay the output is as before.

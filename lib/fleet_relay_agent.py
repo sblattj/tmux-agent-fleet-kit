@@ -25,6 +25,8 @@
   fleet relay peer FLEET --allow LANE,LANE | --disallow LANE,LANE | --allow-default
                                                      (add lanes to or drop lanes from the local lanes a peer may reach, or
                                                      go back to the default list; checked, atomic, ROUTE or the human; #519)
+  fleet relay peer FLEET --remove                   (take a peer away: key, lanes, account claims, what is queued for
+                                                     it; received files and history stay; ROUTE or the human)
   fleet relay type [personal|company]               (show or record whether this fleet is personal or company; unset
                                                      counts as company; #577)
 
@@ -810,9 +812,24 @@ def cmd_status(argv):
               "new code or confirm the pid says so; --no-hooks skips it), or run fleet relay stop, then fleet relay start" % old)
     print("side run %s pid=%s" % ((r or {}).get("id") or "-", (r or {}).get("pid") or "-"))
     print(where)
+    for ln in _reach_lines():
+        print(ln)
     for ln in rename_status_lines():  # a pending or finished rename of this fleet, and peers that renamed (#722)
         print(ln)
     print("log %s" % os.path.join(d, "log"))
+
+
+def _reach_lines():
+    """One status line per peer: whether it can send files here and which local lanes it reaches."""
+    core = _core()
+    try:
+        peers = core.load_config()["peers"]
+    except core.RelayError:
+        return []
+    return ["peer %s: files=%s allow=%s" % (
+        name, "on" if p["files"] else "off", "every desk and lane (the default)"
+        if isinstance(p["allow"], core.DefaultAllow) else ",".join(p["allow"]) or "none")
+        for name, p in sorted(peers.items())]
 
 
 _SINCE = re.compile(r"^(\d+)([smhd])$")
@@ -1000,7 +1017,7 @@ def cmd_init(argv):
     ap.add_argument("--endpoint", required=True, help="relay URL (https; http only on loopback)")
     _trust_arg(ap)
     a = ap.parse_args(argv)
-    if not core.FLEET_NAME.match(a.name):
+    if not core.FLEET_NAME.fullmatch(a.name):
         raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % a.name)
     check_endpoint(a.endpoint)
     trust = _checked_trust(a.trust_ca_file)
@@ -1292,7 +1309,9 @@ def cmd_join(argv):
     ap.add_argument("--name", required=True, help="this fleet's name ([a-z0-9][a-z0-9-]{0,31})")
     ap.add_argument("--endpoint", required=True, help="the relay URL the relay admin gave you")
     ap.add_argument("--peer", action="append", default=[], metavar="FLEET=PUB[:LANE,LANE]",
-                    help="a peer fleet and its public key (and the local lanes it may reach; default every desk plus every roster lane)")
+                    help="a peer fleet and its public key (and the local lanes it may reach). A new peer with no lanes: "
+                         "every desk plus every roster lane on the first relay; none on a further one, where its files "
+                         "are off too")
     ap.add_argument("--admin-token-file", help="the relay admin token file, if you are the admin: admit right away")
     ap.add_argument("--no-tools", action="store_true", help="do not check or install cloudflared and wrangler")
     ap.add_argument("--cloudflare", action="store_true",
@@ -1303,7 +1322,7 @@ def cmd_join(argv):
                     help="only with --start: the agent's long-poll seconds per recv, 0..25, as fleet relay start --wait")
     _trust_arg(ap)
     a = ap.parse_args(argv)
-    if not core.FLEET_NAME.match(a.name):
+    if not core.FLEET_NAME.fullmatch(a.name):
         raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % a.name)
     if not 0 <= a.wait <= 25:  # before any step writes a file, as relay start checks it
         raise AgentError("--wait must be 0..25")
@@ -1354,11 +1373,15 @@ def cmd_join(argv):
                 doc = json.load(f)
             if not isinstance(doc.get("peers"), dict):
                 doc["peers"] = {}  # a list, null or other non-object counts as empty, as load_config reads it (#336)
-            joined = {}
+            joined, closed = {}, []
             for fleet, peer in peers.items():
-                prev = doc["peers"].get(fleet, {})
+                prev = doc["peers"].get(fleet)
                 if not isinstance(prev, dict):
                     prev = {}
+                    if core.relay_label():  # a further relay may hold someone else's fleet: only what was named opens
+                        peer["files"] = False
+                        peer.setdefault("allow", [])
+                        closed.append(fleet)
                 # set by `fleet relay peer`; a join rerun keeps them (#362, #577, #993)
                 for kept in ("files", "type", "auto_forward", "auto_forward_only"):
                     if kept in prev:
@@ -1384,6 +1407,11 @@ def cmd_join(argv):
                 doc["peers"][fleet] = peer
             _replace_config(cfg_path, doc)
         _step(results, "peers", "done", "set %s" % ", ".join(sorted(peers)))
+        for fleet in closed:
+            lanes, change = peers[fleet]["allow"], "fleet relay peer %s --relay %s" % (fleet, core.shown())
+            _step(results, "reach", "ok", "new peer %s reaches %s and can't send files; %s with %s --allow LANE,LANE, "
+                  "turn its files on with %s --files on" % (fleet, ", ".join(lanes) or "no local lane yet",
+                                                            "add more" if lanes else "add lanes", change, change))
     cfg = core.load_config()
     _step(results, "check", "ok", "relay.json OK: peers %s" % (", ".join(cfg["peers"]) or "none yet"))
 
@@ -1458,9 +1486,16 @@ def cmd_peer(argv):
                       "must be on it. The last one out leaves an empty list: the peer reaches no lane (#519)")
     edit.add_argument("--allow-default", action="store_true", dest="allow_default",
                       help="go back to the default allow list: every desk plus every roster lane, read live (#519)")
+    ap.add_argument("--remove", action="store_true", help="take this peer away: its key, lanes, account claims and "
+                    "what is still queued for it. Received files and history stay. Asks nothing; ROUTE or the human")
     a = ap.parse_args(argv)
-    if not core.FLEET_NAME.match(a.fleet):
+    if not core.FLEET_NAME.fullmatch(a.fleet):
         raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % a.fleet)
+    if a.remove:
+        _role_guard("remove a peer")
+        if any(v is not None and v is not False for k, v in vars(a).items() if k not in ("fleet", "remove")):
+            raise AgentError("--remove can't be combined with another setting; nothing was changed")
+        return _remove_peer(a.fleet)
     allow_edit = a.allow is not None or a.disallow is not None or a.allow_default
     if allow_edit:
         _role_guard("change a peer's allow list")
@@ -1471,7 +1506,7 @@ def cmd_peer(argv):
     names = _lane_list(listed) if listed is not None else None  # checked before anything is read or written
     cfg = core.load_config()  # refuses a broken relay.json before anything is written
     if a.renamed_to is not None:
-        if not core.FLEET_NAME.match(a.renamed_to):
+        if not core.FLEET_NAME.fullmatch(a.renamed_to):
             raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % a.renamed_to)
         print("OK %s" % core.rename_peer(a.fleet, a.renamed_to, via="fleet relay peer --renamed-to"))
         a.fleet = a.renamed_to
@@ -1529,6 +1564,32 @@ def cmd_peer(argv):
     if allow_edit and not p["allow"]:
         print("NOTE peer %s now reaches no local lane; fleet relay peer %s --allow LANE or --allow-default opens it "
               "again" % (a.fleet, a.fleet))
+    return 0
+
+
+def _remove_peer(fleet):
+    core = _core()
+    got = core.remove_peer(fleet)
+
+    def some(n, what):
+        return "%d %s%s" % (n, what, "" if n == 1 else "s")
+
+    print("OK removed peer %s%s: its key, lanes, settings and account claims are gone" % (
+        fleet, " (and its older names %s)" % ", ".join(got["names"]) if got["names"] else ""))
+    print("not sent any more: %s, %s; each sender is told" % (some(got["messages"], "message"),
+                                                              some(got["transfers"], "file transfer")))
+    if got["held"]:
+        print("dropped: %s from it that still waited for an earlier one or for storage" % some(got["held"], "item"))
+    if got["calls"] or got["items"]:
+        print("back with this fleet's INBOX: %s, %s that waited for it" % (some(got["calls"], "live call"),
+                                                                           some(got["items"], "mail or chat item")))
+    if got["left"]:
+        print("WARN %s could not be taken back now; run the same command again" % some(got["left"], "waiting item"))
+    print("kept: the files it sent, inbox lines and message history. Anything it sends from now on is dropped")
+    print("STILL TO DO by the relay's admin: %s is on the relay until it is revoked there, which ends its access for "
+          "every fleet on it: fleet relay revoke %s%s --admin-token-file F" % (
+              fleet, fleet, " --relay %s" % core.shown() if _many() else ""))
+    print("to add it again, its key must be given again: fleet relay join --peer %s=PUB:LANE,LANE" % fleet)
     return 0
 
 
@@ -1709,7 +1770,7 @@ def cmd_rename(argv):
     a = ap.parse_args(argv)
     old, new = a.old, a.new
     for n in (old, new):
-        if not core.FLEET_NAME.match(n):
+        if not core.FLEET_NAME.fullmatch(n):
             raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % n)
     if old == new:
         raise AgentError("OLD and NEW are the same name")
@@ -1836,9 +1897,9 @@ def rename_status_lines():
     except core.RelayError as e:
         return ["WARN %s" % e]
     if j:
-        peers = sorted(j["notices"])
+        peers = sorted(p for p in j["notices"] if p not in core.removed_peers())
         acked = [p for p in peers if (j["acked"].get(p) or {}).get("status") == "delivered"]
-        refused = ["%s (%s)" % (p, j["acked"][p].get("detail") or "refused") for p in peers
+        refused = ["%s (%s)" % (p, core.one_line(j["acked"][p].get("detail") or "refused", core.DETAIL_CAP)) for p in peers
                    if (j["acked"].get(p) or {}).get("status") == "refused"]
         if _rename_pending(j):
             left = [k for k in ("server", "config", "notices") if not j["steps"].get(k)]
@@ -2031,7 +2092,7 @@ def _many():
     return _labels() not in ([], [""])
 
 
-_HINT = re.compile(r"\bfleet relay (join|start|stop|status|restart|peer|rename|type|tick)(?![\w-])(?! --relay)")
+_HINT = re.compile(r"\bfleet relay (join|start|stop|status|restart|peer|rename|type|tick)(?![\w-])(?!(?: [a-z0-9-]+)? --relay)")
 
 
 def hint(text):
@@ -2128,6 +2189,7 @@ def _peer_relay(argv):
     for o in ("--files", "--renamed-to", "--type", "--auto-forward", "--allow", "--disallow"):
         ap.add_argument(o)
     ap.add_argument("--allow-default", action="store_true")
+    ap.add_argument("--remove", action="store_true")
     target = ap.parse_known_args(argv)[0].fleet
     if not target:
         return None, argv
@@ -2177,7 +2239,7 @@ USAGE = ("usage: fleet relay COMMAND [--relay LABEL] ...   (LABEL: a further rel
          "[--no-tools] [--start] [--trust-ca-file PEM] | init --name N --endpoint URL [--trust-ca-file PEM] | start [--wait S] [--bound 12h] | restart [--dry-run] [--wait S] | ls | status | stop | tick | "
          "messages [--json] [--limit N] [--since DUR] | "
          "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] [--trust-ca-file PEM] | "
-         "revoke NAME --admin-token-file F [--trust-ca-file PEM] | peer FLEET [--files on|off] [--renamed-to NEW] [--type personal|company] [--auto-forward on|off|calendar] [--allow LANE,LANE | --disallow LANE,LANE | --allow-default] | "
+         "revoke NAME --admin-token-file F [--trust-ca-file PEM] | peer FLEET [--files on|off] [--renamed-to NEW] [--type personal|company] [--auto-forward on|off|calendar] [--allow LANE,LANE | --disallow LANE,LANE | --allow-default | --remove] | "
          "type [personal|company] | rename OLD NEW [--apply] [--grace S] | send PEER[:LABEL]|NAME@PEER[:LABEL] TEXT|- [--from NAME] |\n"
          "  send-file [LANE@]FLEET[:LABEL] PATH... [--from LANE] [--wait S] | pub | check | account-owner < ACCOUNT\n")
 

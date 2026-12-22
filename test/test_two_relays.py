@@ -236,6 +236,8 @@ class TwoRelays(BoundedCase):
                            "--admin-token-file", self.B.admin_file, "--peer", "bravo=%s:ROUTE" % self.bravo.pub,
                            "--peer", "twin=%s:DECIDE" % self.twin_b.pub)
         self.assertIn("OK joined annex", r.stdout, r.stdout + r.stderr)
+        for name in ("bravo", "twin"):  # a new peer on a further relay starts with its files off
+            self.hub.fleet("relay", "peer", "%s:%s" % (name, LABEL), "--files", "on")
         self.annex = type("Annex", (), {"name": "annex", "pub": re.search(r"^pub=(\S+)", r.stdout, re.M).group(1)})
         with open(os.path.join(self.home_b, "relay", "secrets", "token")) as f:
             self.token_b = f.read().strip()

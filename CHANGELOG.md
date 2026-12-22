@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- Relay peers are easier to limit and to remove.
+  - `fleet relay peer NAME --remove` takes a peer away: its key, lanes, account claims and what is still queued for it. Received files and history stay, and it prints what the relay's admin still has to revoke.
+  - A new peer on a further relay starts with only the lanes named at `join` and with its files off; `join` prints how to open more. The first relay and peers already set up keep what they have, and `fleet relay status` shows each peer's lanes and files setting.
+  - `fleet relay send-file` refuses a file that came in on another relay, also through a link or as an exact copy while its hash is on record. Changed or retyped content is not caught.
+  - Messages of several lines show their later lines indented in `peer_inbox`. The stored text is unchanged.
+
 ## v1.0.45 (2026-12-21)
 
 ### Fixed
