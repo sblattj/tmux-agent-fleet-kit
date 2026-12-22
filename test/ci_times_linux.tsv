@@ -72,6 +72,7 @@ test_bounded_case.py	6.4
 test_browse.sh	31.9
 test_browse_tabs.py	502.0
 test_browse_topics.py	2.3
+test_browse_wake_tab.py	30.0
 test_browser_job.py	241.1
 test_browser_launch_flags.py	0.2
 test_bundle_launch.sh	13.6
@@ -311,6 +312,7 @@ test_outbox_ll_lane_view.py	4.0
 test_outbox_ll_rec.py	3.0
 test_outbox_local_draft_sends_via_whosaid.sh	5.0
 test_outbox_send_delivered.py	60.0
+test_outbox_send_tab_step.py	13.0
 test_outbox_sent_needs_proof.py	25.0
 test_outbox_living.py	273.5
 test_outbox_living_faults.py	139.6
