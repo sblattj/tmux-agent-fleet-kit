@@ -163,6 +163,15 @@ class TestRender(unittest.TestCase):
         self.assertIn("3d", out)
         self.assertIn("-", out)
 
+    def test_outbox_counts_snoozed_before_grouping(self):
+        away = {"id": "later", "chat": "hidden chat", "topic": "hidden topic", "snoozedUntil": "2099-01-01T00:00:00Z"}
+        for visible in ([], [{"id": "now", "chat": "visible chat", "rec": "send"}]):
+            with self.subTest(mixed=bool(visible)):
+                lines = self.m.render_outbox(visible + [away], 44)
+                self.assertIn("1 snoozed", lines[0])
+                self.assertNotIn("hidden", str(lines))
+                self.assertEqual("visible chat" in str(lines), bool(visible))
+
     def test_outbox_by_topic_with_rec_and_typed_send(self):
         rows = [{"id": "d1", "chat": "email: one", "topic": "Billing", "rec": "ready: the human's send 3 in DECIDE",
                  "line": "cutover Monday"},

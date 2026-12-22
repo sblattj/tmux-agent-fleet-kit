@@ -133,9 +133,13 @@ def desk_lines(width):
 
 def render_outbox(rows, width):
     groups = {}
+    snoozed = 0
     for r in rows or []:
+        if r.get("snoozedUntil"):
+            snoozed += 1
+            continue
         groups.setdefault(r.get("topic") or "(no topic)", []).append(r)
-    out = []
+    out = [clip("%d snoozed" % snoozed, width)] if snoozed else []
     for topic, items in groups.items():
         out.append(clip(topic, width))
         for r in items:
