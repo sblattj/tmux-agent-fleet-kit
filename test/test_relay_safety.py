@@ -155,6 +155,12 @@ class TestPeerTextIsOneMessage(SafetyBase):
                 self.assertIn(forged, part)
 
     def test_an_opencode_prompt_of_several_lines_is_known_as_delivered(self):
+        self.check_opencode_delivery(False)
+
+    def test_opencode_delivery_before_upgrade(self):
+        self.check_opencode_delivery(True)
+
+    def check_opencode_delivery(self, legacy):
         text = "one\ntwo\x1b[2K\rthree"
         rec = {"id": "m1", "at": mesh.now(), "from": "bob@bravo", "to": "cx", "text": text}
         with self.at(self.a):
@@ -164,10 +170,11 @@ class TestPeerTextIsOneMessage(SafetyBase):
                 json.dump(roster, f)
             mesh._append_line(mesh._inbox_path("cx"), json.dumps(rec))
             sent = mesh.opencode_parts(rec["from"], "cx", text, roster["cx"])[0]["text"]
+            if legacy:
+                sent = "[fleet message from bob@bravo] " + text
             prompt = {"at": time.time() + 1, "text": sent, "texts": [sent], "state": "seen"}
             with patch.object(mesh, "_opencode_log", lambda *a, **k: [{}]), \
-                    patch.object(mesh, "_opencode_prompts", lambda log: [prompt]), \
-                    patch.object(mesh, "_prompt_has", lambda q, want: want in q["texts"]):
+                    patch.object(mesh, "_opencode_prompts", lambda log: [prompt]):
                 self.assertEqual(mesh.unread_count("cx"), 0)
 
     def test_a_refusal_from_the_peer(self):

@@ -732,6 +732,12 @@ def _opencode_confirm(name):
             break
         want = fleet_inbox_text.prompt(rec.get("from"), rec.get("text"))
         hit = next((q for q in reversed(free) if _prompt_has(q, want) and q["at"] >= at), None)
+        # An upgrade can leave a prompt sent by the previous version awaiting confirmation.
+        # Match the old spelling only in the saved log. New wakes always use the marked form.
+        if not hit:
+            legacy = "[fleet message from %s] %s" % (rec.get("from"), rec.get("text"))
+            if legacy != want:
+                hit = next((q for q in reversed(free) if _prompt_has(q, legacy) and q["at"] >= at), None)
         if hit:
             free.remove(hit)
         state[i] = hit["state"] if hit else "unseen"
