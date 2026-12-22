@@ -631,3 +631,4 @@ test_windows_start_at_sign_in.sh	25.0
 test_start_at_sign_in.sh	25.0
 test_start_at_sign_in_relay.py	6.0
 test_first_start_sign_in.sh	150.0
+test_first_prompt_snapshot.py	1.0

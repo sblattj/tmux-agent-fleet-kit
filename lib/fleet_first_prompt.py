@@ -113,8 +113,12 @@ def stuck(roster, snap, names):
         if panes.state(name, row["pane"], snap, no_dead=True) != panes.OWN:
             continue
         if table is None:
-            table = procs.ppid_table(timeout=10)
-        if not prompt_seen(row, tree(snap[row["pane"]].pid, table)):
+            table = procs.ppid_table(timeout=10, require_success=True)
+        # A failed ps or a vanished wrapper can hide a registered child. Never authorize a stop on that evidence.
+        root = snap[row["pane"]].pid
+        if root not in table:
+            continue
+        if not prompt_seen(row, tree(root, table)):
             out.append(name)
     return out
 
