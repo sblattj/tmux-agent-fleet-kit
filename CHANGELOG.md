@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A second `fleet bootstrap` or install no longer rewrites a file, or leaves a backup of it, when no setting changed (fixes #1051). Claude Code saves `~/.claude.json` without the last newline, so the rerun after it added an MCP server reported `wrote:`. A JSON file is now left alone when its JSON is the same in the same key order, and other config files and your own `CLAUDE.md` or `AGENTS.md` when only the last newline differs. The Markdown the kit renders is still compared byte for byte.
+
 ## v1.0.45 (2026-12-21)
 
 ### Fixed

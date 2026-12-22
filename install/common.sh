@@ -59,11 +59,25 @@ fc_need() {
 
 fc_mktemp() { FC_TMP=$(mktemp "${TMPDIR:-/tmp}/fleet-install.XXXXXX"); }
 
-# Write $1 (temp file) to $2 (target) when different; backs up an existing target first.
+# fc_same <new> <target>: the same bytes, or (issue #1051: the CLI or editor that saved the target dropped it) the same
+# but for one newline that one of them lacks at its end. An empty file is only the same as an empty file. Markdown the
+# kit renders stays byte-exact, since fleet doctor compares it so; the user's CLAUDE.md and AGENTS.md do not.
+fc_same() {
+  cmp -s "$1" "$2" && return 0
+  case $2 in */CLAUDE.md|*/AGENTS.md) ;; *.md) return 1 ;; esac
+  [ -s "$1" ] && [ -s "$2" ] || return 1
+  fc_same_plus_newline "$1" "$2" || fc_same_plus_newline "$2" "$1"
+}
+# true when $1 does not end in a newline and $1 plus one newline is $2
+fc_same_plus_newline() {
+  [ "$(tail -c 1 "$1" | wc -l)" -eq 0 ] && { cat "$1" && printf '\n'; } 2>/dev/null | cmp -s - "$2"
+}
+
+# Write $1 (temp file) to $2 (target) when different (fc_same); backs up an existing target first.
 # Uses cat > target so a symlinked target (dotfiles) stays a symlink and keeps its mode.
 fc_commit() {
   local tmp=$1 target=$2 label=$3
-  if [ -f "$target" ] && cmp -s "$tmp" "$target"; then
+  if [ -f "$target" ] && fc_same "$tmp" "$target"; then
     fc_say "unchanged: $label ($target)"; rm -f "$tmp"; return 0
   fi
   if [ "$FC_DRY" = 1 ]; then
@@ -390,6 +404,11 @@ fc_jq_edit() {
   if ! jq "$@" "$in" > "$out"; then
     [ "$in" = "$target" ] || rm -f "$in"
     rm -f "$out"; fc_die "jq edit failed for $target ($label)"
+  fi
+  # issue #1051: the same JSON in the same key order is no change, however the file is spaced or ends. Both sides go
+  # through jq, so a number it respells (1e-7) does not count either.
+  if [ "$in" = "$target" ] && [ "$(jq -c . "$target")" = "$(jq -c . "$out")" ]; then
+    fc_say "unchanged: $label ($target)"; rm -f "$out"; return 0
   fi
   [ "$in" = "$target" ] || rm -f "$in"
   fc_commit "$out" "$target" "$label"
