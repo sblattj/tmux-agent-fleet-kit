@@ -739,6 +739,23 @@ class Ends(Hand):
                 self.answer(n, words)
                 self.is_free("b")
 
+    def test_08_both_texts_held_after_a_different_readback(self):
+        for begin in (True, False):
+            with self.subTest(begin=begin):
+                self.tearDown(), self.doCleanups(), self.setUp()
+                n = self.approved()
+                if begin:
+                    self.box()
+                    self.begin()
+                self.press("a", "Different words.")
+                self.draft("b", "Different  words.")
+                self.is_held(n, "preview", "b")
+                self.draft("c")
+                self.is_held(n, "preview", "c")
+                self.answer(n, "sent")
+                self.is_free("b")
+                self.is_free("c")
+
     def test_08_another_text_was_posted(self):
         for then in ("unclear", "dropped"):
             with self.subTest(then):

@@ -3829,8 +3829,9 @@ def cmd_hand_sent(a):
         matched, why = readback_matches(said, approved_text)
         # a post with other words was read back: a later look that misses the approved text proves nothing then
         other = {"readback": "differs"} if not matched and (said or "").strip() else {}
-        if not opened:
-            hand.put(d, m, "send", binding, binding["bodyHash"], attempt=ap["approval"], since=ap["at"])
+        hold = opened or hand.put(d, m, "send", binding, binding["bodyHash"], attempt=ap["approval"], since=ap["at"])
+        if other:
+            hand.keep_readback(d, hold["key"], said)
         record_approval({**ap, "used": True, "handSent": True, **other})
         if opened:
             hand.close(d, a.id, opened["key"])

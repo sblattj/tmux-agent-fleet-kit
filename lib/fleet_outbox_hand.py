@@ -380,6 +380,14 @@ def not_open(d, mid, verb):
                       "Nothing changed" % (verb, mid, mid, mid))
 
 
+def keep_readback(d, key, said):
+    """A post with different words holds both texts, even if the reporter dies before closing the press."""
+    rows = load()
+    r = next(r for r in rows if r["key"] == key)
+    r.update(keys=sorted(set(r["keys"]) | set(text_keys(said))), differs=True)
+    save(rows, d, journal_rows())
+
+
 def close(d, mid, key):
     journal, rows = journal_rows(), load()
     for r in rows:
