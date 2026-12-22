@@ -98,6 +98,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import urllib.parse
@@ -399,9 +400,13 @@ def open_cards(include_snoozed=False):
 
 def shown_rows(versions):
     """Issue #1052: the store rows of `versions` ({id: the version drawn}) that are still open at that version."""
-    rows = _rev_rows()
-    return [rows[c["id"]] for c in open_cards(include_snoozed=True)[0]
-            if c["id"] in rows and versions.get(c["id"]) in (c["pickVersion"], mesh.decision_version(rows[c["id"]]))]
+    rows, calls = _rev_rows(), all_calls()
+    wanted = {cid: v for cid, v in versions.items() if cid in rows and calls.get(cid, {}).get("open")}
+    found = [cid for cid, v in wanted.items() if mesh.decision_version(rows[cid]) == v]
+    if len(found) < len(wanted):  # a card's own version; building every card is slow, and a list's row never needs it
+        found += [c["id"] for c in open_cards(include_snoozed=True)[0]
+                  if c["id"] not in found and wanted.get(c["id"]) == c["pickVersion"]]
+    return [rows[cid] for cid in found]
 
 
 def _rev_rows():
@@ -2896,12 +2901,15 @@ class Tui:
     def __init__(self, out):
         self.out, self.cursor = out, 0
         self.shown = []
+        self.width, self.moved = 78, None  # moved: the call the human's last key moved to (issue #1052)
 
     def cards(self):
         return open_cards()[0]
 
     def render_card(self, c, sel):
-        lines = ["%s %s  from %s%s  %s%s" % (">" if sel else " ", c["id"], c["from"],
+        label = textwrap.wrap(_queue_plain(fleet_call_shown.full(c)), max(20, getattr(self, "width", 78)),
+                              initial_indent="> " if sel else "  ", subsequent_indent="    ")
+        lines = label + ["%s %s  from %s%s  %s%s" % (">" if sel and not label else " ", c["id"], c["from"],
                                             ("  [%s]" % c["sourceTag"]) if c.get("sourceTag") else "", c["ago"],
                                             ("   also asked by: " + ", ".join(c["alsoAskedBy"])) if c["alsoAskedBy"]
                                             else "")]
@@ -2959,6 +2967,17 @@ class Tui:
                 ("  learned %s" % r["learned"]) if r.get("learned") else ""))
         return lines
 
+    def moved_to(self, lines):
+        """Issue #1052: the card to count, once: the human's key moved to it and `lines`, what fits on the screen, show
+        it down to its question. The screen draws every card each second; drawing one counts nothing."""
+        moved, self.moved = self.moved, None
+        c = self.current()
+        if not moved or not c or c["id"] != moved:
+            return None
+        card = self.render_card(c, True)
+        head = card[:card.index("    " + c["question"]) + 1]
+        return c if any(lines[i:i + len(head)] == head for i in range(len(lines))) else None
+
     def current(self):
         cards = self.shown
         if not cards:
@@ -2978,12 +2997,12 @@ class Tui:
         try:
             if key in ("q", "quit"):
                 return None
-            if key in ("j", "down"):
-                self.cursor += 1
-                return self.screen()
-            if key in ("k", "up"):
-                self.cursor = max(0, self.cursor - 1)
-                return self.screen()
+            if key in ("j", "down", "k", "up"):
+                self.cursor = max(0, self.cursor + (1 if key in ("j", "down") else -1))
+                lines = self.screen()
+                now = self.current()
+                self.moved = now["id"] if now and (not c or now["id"] != c["id"]) else None
+                return lines
             if key == "?":
                 return HELP.split("\n")
             if key == "v":
@@ -3022,6 +3041,11 @@ class Tui:
         except (ValueError, PermissionError) as e:  # AlreadyAnswered and NotFound are ValueErrors too
             return ["error: %s" % e]
         return ["unknown key %r; ? for help" % key]
+
+
+def _queue_plain(text):
+    from fleet_decide_queue import plain
+    return plain(text)
 
 
 def tui_plain(stdin, out):
@@ -3100,6 +3124,7 @@ def tui_curses(one=False):
         t = Tui(None)
         msg, view = ["? for help"], "open"
         while True:
+            t.width = max(20, scr.getmaxyx()[1] - 1)
             lines = t.called_lines() if view == "called" else t.screen()
             if one and view == "open":  # popup mode: the newest call only
                 cards = t.shown
@@ -3114,6 +3139,9 @@ def tui_curses(one=False):
                 except curses.error:
                     pass
             scr.refresh()
+            on_screen = t.moved_to([] if one or view != "open" else (lines + [""] + msg)[:h - 1])
+            if on_screen:
+                fleet_call_shown.count_moved(on_screen)
             ch = scr.getch()
             if ch == -1:
                 continue

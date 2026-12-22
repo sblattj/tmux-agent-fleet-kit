@@ -62,6 +62,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import fleet_burn as burn  # noqa: E402
+import fleet_call_shown  # noqa: E402
 import fleet_info_pane_errors as errors  # noqa: E402
 import fleet_lane_view as lane_view  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
@@ -184,7 +185,7 @@ class CallStore:
     file's openCalls only say what the lane wrote there, so a wait is the human's only when the store agrees."""
 
     def __init__(self, root):
-        self.rows, self.damaged, self.why, self.asked = [], 0, None, False
+        self.rows, self.damaged, self.why, self.asked, self.shorts = [], 0, None, False, None
         path = root / "decisions.jsonl"
         self.missing = not os.path.lexists(path)
         try:
@@ -210,11 +211,18 @@ class CallStore:
         return {"open": self.open_ids(), "damaged": self.damaged,
                 "why": self.why or ("no decisions.jsonl" if self.missing and self.asked else None)}
 
+    def label(self, cid):
+        """The short label an open desk call starts with (issue #1052), "" when it can't be made."""
+        if self.shorts is None:
+            opened = [r for r in self.rows if str(r.get("status") or "open").lower() in lane_view.OPEN]
+            self.shorts = fleet_call_shown.label_shorts(opened, self.rows)
+        return self.shorts.get(cid, "")
+
     def call(self, name, c):
-        """One open call of lane name's goal file as {id, question, on, human, note}. human: it is open in the store
+        """One open call of lane name's goal file as {id, label, question, on, human, note}. human: it is open in the store
         and the lane asked or joined it. note: why an id that looks like a desk call is not one to answer."""
         out = {"id": lane_view.clean(c.get("id")), "question": lane_view.clean(c.get("question")), "on": call_on(c),
-               "human": False, "note": None}
+               "human": False, "note": None, "label": ""}
         if not re.fullmatch(r"Q[0-9]+", out["id"]):
             return out
         self.asked = True
@@ -230,7 +238,7 @@ class CallStore:
         if out["on"] != "DECIDE":  # the lane says who it waits on, and it is not the human
             return out
         if out["note"] is None:
-            out.update(human=True, id=lane_view.clean(row["id"]),
+            out.update(human=True, id=lane_view.clean(row["id"]), label=self.label(row["id"]),
                        question=lane_view.clean(row.get("question")) or out["question"])
         else:
             out["on"] = "DECIDE?" if out["note"] == "unchecked" else "?"
@@ -238,8 +246,9 @@ class CallStore:
 
 
 def call_text(c):
-    """"Q12 which color?", and "Q12 (answered) which color?" for an id that is no open desk call of the lane."""
-    return " ".join(x for x in (c["id"], "(%s)" % c["note"] if c.get("note") else "", c["question"]) if x)
+    """"Q12 BACK which color?", and "Q12 (answered) which color?" for an id that is no open desk call of the lane."""
+    return " ".join(x for x in (c["id"], "(%s)" % c["note"] if c.get("note") else "", c.get("label"),
+                            c["question"]) if x)
 
 
 def lane_row(r, entry, root, extra, tabled=None, store=None):
@@ -1724,6 +1733,11 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None, pane=None):
                 out.write("\x1b[H" + "".join(ln + "\x1b[K\n" for ln in lines) + "\x1b[J")
                 out.flush()
                 dirty = False
+                if hasattr(ui, "drawn"):
+                    try:
+                        ui.drawn(st, keep.model)
+                    except Exception:  # a showing that can't be counted never ends the pane
+                        pass
             wait = min(due, slow_at if job is not None else math.inf) - time.monotonic()
             if in_tmux:
                 wait = min(wait, poll_at - time.monotonic())

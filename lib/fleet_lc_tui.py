@@ -39,11 +39,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import fleet_call_shown  # noqa: E402
 from fleet_decide_queue import clip, columns, plain  # noqa: E402
 
 RESET = "\x1b[0m"
 STYLE = {"title": "\x1b[1m", "group": "\x1b[1;36m", "stale": "\x1b[31m", "posts": "\x1b[33m", "rec": "\x1b[32m",
-         "dim": "\x1b[2m", "keys": "\x1b[1;37;42m", "prompt": "\x1b[1;33m", "sep": "\x1b[2m", "head": "\x1b[1m"}
+         "dim": "\x1b[2m", "keys": "\x1b[1;37;42m", "prompt": "\x1b[1;33m", "sep": "\x1b[2m", "head": "\x1b[1m",
+         "label": "\x1b[1;36m"}
 RULE = {True: "─", False: "-"}
 
 # One table drives the key handler and the legend: (action, keys as typed, what it does).
@@ -270,10 +272,27 @@ def rec_of(c):
     return next((o.get("letter") for o in c.get("options") or [] if o.get("rec")), None)
 
 
-def call_line(c, id_w, age_w, width):
-    """`  1491   1h due 30m Reply to the reviewer thread...  posts [a]`: id, age, STALE or due, the rec letter and the
-    posts / unchecked marks always stay whole; the question gets the rest."""
-    head = "  " + short_id(c["id"]).rjust(id_w) + "  " + age_text(c).ljust(age_w) + " "
+LABEL_ROOM = 60  # issue #1052: columns a list keeps for the call; with less, the label gets its own line above it
+
+
+def label_width(calls, width):
+    """The label column of the list, or 0 when the labels go on their own lines."""
+    size = max([columns(plain(fleet_call_shown.short(c))) for c in calls] or [0])
+    return size if width - size >= LABEL_ROOM else 0
+
+
+def label_line(c, width):
+    """The label's own line above a call, for a pane too narrow for the column."""
+    name = plain(fleet_call_shown.short(c))
+    return [Line(fit("  " + name, width), "label", "c:" + str(c["id"]))] if name else []
+
+
+def call_line(c, id_w, age_w, width, label_w=0):
+    """`  1491  BACK   1h due 30m Reply to the reviewer thread...  posts [a]`: id, label, age, STALE or due, the rec
+    letter and the posts / unchecked marks always stay whole; the question gets the rest."""
+    lead = "  " + short_id(c["id"]).rjust(id_w) + "  "
+    name = plain(fleet_call_shown.short(c)) if label_w else ""
+    head = lead + (pad(name, label_w) + "  " if label_w else "") + age_text(c).ljust(age_w) + " "
     rec = rec_of(c)
     tail = "[%s]" % rec if rec else ("[--]" if c.get("options") else "[??]")
     marks = []
@@ -288,9 +307,9 @@ def call_line(c, id_w, age_w, width):
     room = width - columns(head) - columns(tail) - 1
     question = plain(c.get("question")) or "(no question)"
     body = (pad(question, room) + " ") if room >= 4 else ""
-    spans = []
+    spans = [(len(lead), len(lead) + len(name), "label")] if name else []
     if c.get("stale"):
-        at = head.find("STALE")
+        at = head.rfind("STALE")
         spans.append((at, at + 5, "stale"))
     text = head + body + tail
     if c.get("posts"):
@@ -340,10 +359,12 @@ def list_lines(m, width):
     calls = all_calls(m)
     id_w = max([columns(short_id(c["id"])) for c in calls] or [1])
     age_w = max([columns(age_text(c)) for c in calls] or [1])
+    label_w = label_width(calls, width)
     out = []
     for g in m["groups"]:
         out.append(group_head(g, width))
-        out += [call_line(c, id_w, age_w, width) for c in g["calls"]]
+        for c in g["calls"]:
+            out += ([] if label_w else label_line(c, width)) + [call_line(c, id_w, age_w, width, label_w)]
         b = batch_text(g)
         if b:
             out.append(Line(fit("    " + b, width), "dim"))
@@ -357,7 +378,7 @@ def option_text(o, rec=None):
 
 
 def detail_lines(m, sel, width):
-    """The selected call as ll prints it (id, age, STALE, by, the version, the full question, every option with its
+    """The selected call as ll prints it (its label and line, id, age, STALE, by, the version, the full question, every option with its
     downside), or the selected group (title, askers, calls, its batch line)."""
     if not sel:
         return [Line(fit("  no open calls", width), "dim")]
@@ -376,7 +397,8 @@ def detail_lines(m, sel, width):
         for c in g["calls"]:
             why = need_reading(c)
             out += [Line(ln, "dim" if why == "cheap" else None) for ln in
-                    wrap("%s  %s  (%s)" % (c["id"], plain(c.get("question")), why), width, "    ", "      ")]
+                    wrap("%s  %s%s  (%s)" % (c["id"], fleet_call_shown.lead(c), plain(c.get("question")), why), width,
+                         "    ", "      ")]
         b = batch_text(g)
         out += [Line(ln, "rec" if b else "dim") for ln in
                 wrap(b or "no batch line: fewer than 2 cheap calls (a posting call is never in one)", width, "  ",
@@ -386,6 +408,8 @@ def detail_lines(m, sel, width):
                                                    "    ")]
         return out
     c = x
+    if fleet_call_shown.full(c):  # issue #1052: why you see this call, before the call
+        out += [Line(ln, "label") for ln in wrap(fleet_call_shown.full(c), width, "  ", "    ")]
     head = [str(c["id"]), age_text(c)]
     rec = rec_of(c)
     head.append(("rec " + rec) if rec else "no rec")
@@ -419,7 +443,9 @@ def legend_lines(width):
         out.extend(Line(ln) for ln in wrap(text, width, "  ", "    "))
     out.append(Line(fit("ROWS", width), "head"))
     item("gN  a group: the PR, issue or lane its calls are about, how many, how many STALE, who asked")
-    item("id  age  STALE (past its TTL) or due 30m (its TTL runs out soon)  the question  marks  [rec]")
+    item("id  label  age  STALE (past its TTL) or due 30m (its TTL runs out soon)  the question  marks  [rec]")
+    item("label  NEW, SEEN BEFORE, BACK...: whether you saw this call before; the detail says when and what you said."
+         " A narrow pane has it on the line above the call. Moving to a call counts as seeing it")
     item("[a] the rec letter   [--] no rec   [??] no options: answer it in DECIDE in your own words")
     item("posts  answering acts outside the fleet (a review, a reply, a send): asks y/n first")
     item("N unchecked  claims in the call nobody checked yet")
@@ -473,7 +499,8 @@ def title_line(m, width, failed):
 
 def new_state():
     return {"sel": None, "top": 0, "legend": False, "ltop": 0, "prompt": None, "msg": None, "focus": None,
-            "focusEvents": False, "page": 10, "pending": None, "confirmText": "", "dtop": 0, "dpage": 4, "shown": {}}
+            "focusEvents": False, "page": 10, "pending": None, "confirmText": "", "dtop": 0, "dpage": 4, "shown": {},
+            "moved": None}
 
 
 def screen(m, width, rows, st, failed=None, glyph=True):
@@ -655,7 +682,10 @@ def apply(token, st, m, run=run_fleet):
         page = max(1, st["page"] // 2)
         at = {"down": at + 1, "up": at - 1, "pgdn": at + page, "pgup": at - page, "top": 0,
               "bottom": len(rows) - 1}[act]
-        st["sel"], st["dtop"] = rows[max(0, min(len(rows) - 1, at))], 0
+        sel = rows[max(0, min(len(rows) - 1, at))]
+        if sel != st["sel"]:
+            st["moved"] = sel
+        st["sel"], st["dtop"] = sel, 0
     elif act in ("dpgdn", "dpgup"):
         st["dtop"] = max(0, st["dtop"] + (st["dpage"] if act == "dpgdn" else -st["dpage"]))
     elif act == "rec" and m:
@@ -670,6 +700,7 @@ def apply(token, st, m, run=run_fleet):
             b = batch_text(g)
             st["msg"] = ("type %s in DECIDE: %s" % (g["batch"], b)) if b else "g%d has no batch line" % g["n"]
         elif kind == "c":
+            st["moved"] = st["sel"]
             st["msg"] = "a letter answers: fleet " + " ".join(answer_args(x, rec_of(x) or "<letter>"))
     elif act == "snooze" and m:  # issue #859: one day, through the same CLI verb DECIDE's snooze runs
         kind, c, _ = find(m, st["sel"]) if st["sel"] else (None, None, None)
@@ -685,6 +716,17 @@ def apply(token, st, m, run=run_fleet):
     elif len(token) == 1 and token.isalpha() and token not in MOVE_LETTERS and m:
         start_answer(st, m, token, run)
     return None
+
+
+def count_moved(st, m):
+    """Issue #1052: call it after a frame is on the screen. Counts the call the human's own key moved to or opened,
+    once; a call the pane selected by itself, a poll and a redraw count nothing."""
+    moved, st["moved"] = st.get("moved"), None
+    if not moved or not m or st["legend"] or moved != st["sel"]:
+        return
+    kind, c, _ = find(m, moved)
+    if kind == "c":
+        fleet_call_shown.count_moved(c)
 
 
 # ---------------------------------------------------------------- the pane
@@ -835,11 +877,13 @@ def run(interval, width_arg):
                     if lines:
                         body += paint(lines[-1], width, False, st["focus"], color) + "\x1b[K"
                 except Exception as e:  # noqa: BLE001 - one bad row must not end the standing pane
+                    st["moved"] = None  # nothing of it was drawn
                     body = fit("fleet decisions lc: draw failed (%s: %s), retrying" % (type(e).__name__, e),
                                width) + "\x1b[K"
                 out.write("\x1b[H" + body + "\x1b[J")
                 out.flush()
                 dirty = False
+                count_moved(st, m)
             wait = max(0.0, min(due, focus_due if not st["focusEvents"] else due) - time.monotonic())
             ready, _, _ = select.select([fd, wake_r], [], [], wait)
             if wake_r in ready:

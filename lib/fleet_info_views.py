@@ -1167,6 +1167,14 @@ class CallsView(PlainView):
             st["reload"] = True  # a pick changed the store: read the calls again now
         return out
 
+    def drawn(self, st, m):
+        """The frame is on the screen: count the call the human moved to (issue #1052)."""
+        import fleet_lc_tui as lt
+        cm = self.model(m)
+        if cm is None or not {"callrows", "calldetail"} & set(m.get("on", pieces.ALL)):
+            self.sub(st)["moved"] = None
+        lt.count_moved(self.sub(st), cm)
+
 
 def calls_model():
     """(the calls renderer's model, None) or (None, why): `fleet decisions lc --json` read through lib/fleet_lc_tui.py."""
@@ -1399,6 +1407,16 @@ class UI:
         if st.pop("reload", False) and m is not None:
             m["callsView"], m["callsError"] = calls_model()
         return out
+
+    def drawn(self, st, m):
+        """watch_keys calls it once a frame of m is written and flushed."""
+        if st.get("calls") is None or not isinstance(m, dict):
+            return
+        v = view_of(self.views, st["view"])
+        if st.get("mode") != "simple" and not st.get("legend") and hasattr(v, "drawn"):
+            v.drawn(st, m)
+        else:
+            st["calls"]["moved"] = None
 
     def run(self, args):
         if args[:2] == ["decisions", "pick"]:

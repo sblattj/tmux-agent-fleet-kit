@@ -5,7 +5,9 @@ never cost it a card, and a count of the calls the human had in front of them. D
 call once it was on screen in a visible tab; a TUI reports the call the human moved to or opened, after drawing it.
 """
 import os
+import re
 import sys
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -30,6 +32,55 @@ def short(call):
     """The label for a one-line list, "" for a call without one (an older hub or `lc --json`)."""
     label = call.get("callLabel")
     return str(label.get("short") or "") if isinstance(label, dict) else ""
+
+
+def label_shorts(rows, store_rows):
+    """{id: short label} of the open `rows`, for a pane that draws a call on another subject's line."""
+    return {cid: _plain(short({"callLabel": label})) for cid, label in labels(rows, store_rows).items()}
+
+
+class DeskLabels:
+    """The short labels of the open desk calls, for lane-view and desk-view: decisions.jsonl is read once, read-only,
+    and only when a lane waits on a desk call. Asked from several threads."""
+
+    def __init__(self, root):
+        self.path, self.lock, self.by_id = os.path.join(str(root), "decisions.jsonl"), threading.Lock(), None
+
+    def of(self, name, cid):
+        """The label of lane `name`'s open call `cid`; "" when it is no open call of the lane or can't be read."""
+        if not re.fullmatch(r"Q[0-9]+", str(cid)):
+            return ""
+        with self.lock:
+            if self.by_id is None:
+                self.by_id = {}
+                try:
+                    self._read()
+                except Exception as exc:
+                    mesh.log("call labels: %s" % type(exc).__name__)
+        askers, label = self.by_id.get(cid, ((), ""))
+        return label if name in askers else ""
+
+    def _read(self):
+        if not os.path.lexists(self.path):
+            return
+        rows = mesh.decisions(path=self.path, repair=False)
+        opened = [r for r in rows if str(r.get("status") or "open").lower() == "open"]
+        shorts = label_shorts(opened, rows)
+        for r in opened:
+            entry = (set(mesh.decision_askers(r)) | set(mesh.current_askers(r)), shorts.get(r["id"], ""))
+            for cid in [r["id"]] + list(r.get("aliases") or []):
+                self.by_id[cid] = entry
+
+
+def lead(call):
+    """The label and two spaces, to put in front of a call's question; "" without a label."""
+    name = _plain(short(call))
+    return name + "  " if name else ""
+
+
+def _plain(text):
+    from fleet_decide_queue import plain
+    return plain(text)
 
 
 def full(call):

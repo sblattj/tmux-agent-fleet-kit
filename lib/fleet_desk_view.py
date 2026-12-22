@@ -89,7 +89,7 @@ def observe(name, key, text, row, snapshot, root):
     return "live", activity, True, reason, True
 
 
-def desk_record(name, key, text, row, snapshot, root):
+def desk_record(name, key, text, row, snapshot, root, labels=None):
     task, action, wait, done, calls = lanes.DESK_TASKS[name], "", "", None, None
     readable = lanes.valid_row(row, ("pane", "status", "transport"))
     try:
@@ -101,7 +101,7 @@ def desk_record(name, key, text, row, snapshot, root):
     try:
         if not lanes.valid_row(row, ("mode", "goalFile", "goal", "cli", "model")):
             raise ValueError("invalid desk details")
-        task, action, wait, done, calls = lanes.goal_details(name, row, root)
+        task, action, wait, done, calls = lanes.goal_details(name, row, root, labels)
     except lanes.RECORD_ERRORS:
         reason = reason or "goal details unreadable"
     if wait and state == "live":
@@ -124,8 +124,9 @@ def records(roster, root):
              if name in lanes.DESK_TASKS and (setup or key in ("live", "paneless", "off", "parked"))
              and not retired.gone(name, roster, off)]
     snapshot = lanes.pane_snapshot()
+    labels = lanes.fleet_call_shown.DeskLabels(root)
     with ThreadPoolExecutor(max_workers=9) as pool:
-        rows = list(pool.map(lambda d: desk_record(*d, roster.get(d[0], {}), snapshot, root), shown))
+        rows = list(pool.map(lambda d: desk_record(*d, roster.get(d[0], {}), snapshot, root, labels), shown))
     rows.sort(key=lambda r: (RANK[r["healthy"]], STATE_RANK.get(r["state"], 0)))  # stable: else in desks status order
     return {row["name"]: row for row in rows}
 
