@@ -320,6 +320,7 @@ test_outbox_full_text.py	28.0
 test_outbox_hand_press.py	240.0
 test_outbox_hand_press_open_question.py	115.2
 test_outbox_hand_press_paused.py	44.3
+test_outbox_hand_press_snoozed.py	59.3
 test_outbox_hand_sent_after_approval.py	10.0
 test_outbox_jira_issue_and_proof.py	60.0
 test_outbox_lane_reads_own_text.py	50.0
