@@ -1458,7 +1458,8 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   token, by, number, letter, replies}`; its state stays. Under the ledger lock it drops `sendPreview`, gives a new
   `sendRevision`, then marks unused approvals `voided`. Exit 1 while a send runs or is unclear, with a sent question open, or with
   damaged approvals. Until the time, `stage`, `copy`, `preview`, `approve`, `send`, `hand-sent` and `tell` refuse it;
-  `ll --json` and `status --json` carry `snoozedUntil` (state `snoozed` in status), and the text lists only count it.
+  `ll --json` and `status --json` carry `snoozedUntil` (state `snoozed` in status), and the ready lists count it separately.
+  Text `status` includes snoozed IDs and return times. When other cards are present, `cards` also lists the snoozed IDs.
   `fleet outbox tick` sends DECIDE one `[outbox snooze ID]` line when the time is past, then removes the field.
 - `fleet outbox tell ID [--note TEXT]` (#891, OUTBOX or the human): writes DECIDE the `[outbox ready]` line for a verified or
   staged draft, with the number its card has now, or that it has no current card. `peer_send`, `fleet send`, `decision_open`,

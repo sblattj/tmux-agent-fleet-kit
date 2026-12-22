@@ -225,13 +225,16 @@ def cmd_unsnooze(a):
 def since(m, cfg):
     """What happened in the chat since the card, or since the snooze when there was none. Counts and times only."""
     app, base = ob.living.app_of(m), m["snooze"].get("replies")
-    if m.get("members") and not ob.living.thread_of(m):
-        return "its chat doesn't exist yet and is looked for again for its card"
     own = ob.living.for_app(cfg, app)
     if not app or ob.replies.source(own, app)[0] in (None, "missing"):
         return "the kit has no way to read its chat, so look there for new messages"
     binding = {"app": app, "chat": m.get("chat"), "threadId": None if m.get("channelTarget") else ob.living.thread_of(m),
                "channelTarget": m.get("channelTarget"), **ob.living.bound_chat(cfg, app, m)}
+    if m.get("members") and not binding["threadId"]:
+        binding["members"] = m["members"]
+        binding["threadId"] = ob.new_chat_thread(own, binding, m["id"])
+        if not binding["threadId"]:
+            return "no chat with exactly these members was found yet. Its new card will check again"
     known = ob.replies.usable(base) and base.get("source") != ob.replies.NEW_CHAT
     began = ob.parse_iso(m["snooze"].get("at")) or 0
     # A long sleep can put the start outside a new card's normal read window.
