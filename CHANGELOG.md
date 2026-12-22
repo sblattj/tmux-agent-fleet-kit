@@ -23,6 +23,10 @@
 - A task call answered in the old desk pane or page, before the box moved to 1.0, is now settled once instead of being reported on every `fleet decisions intake` and `forward` (fixes #1044). Nothing is sent or started for it. An answer in free words is not guessed at: its note gives a line that prints just that call, and the call is recorded as not acted on. It is marked settled only after the note has printed. That takes a log line with no sender and an answer from before the move. Anything else still shows, in plainer words that no longer say to ask again.
 - A yes on a task call that was reworded forwards the text that was answered, not the text the call opened with (fixes #1048). When the new task text can't be told apart from the rest of the question, or the picked option was reworded, nothing is forwarded and DECIDE is told why. An answer amended before the forward still forwards nothing, now with a line to DECIDE; one amended after it sends ROUTE the human's added words, once per amendment.
 
+### Tests
+
+- A lettered outbox card (`1b`) goes through the real kit and the real `whosaid` package, pinned in `test/whosaid_pin.txt`, up to the step that needs a browser, so a card the kit makes is not refused by the sender in `docs/outbox.whosaid-ledger.example.json`. CI now installs `uv` for it.
+
 ## v1.0.45 (2026-12-21)
 
 ### Fixed
