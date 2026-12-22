@@ -2,6 +2,7 @@
 """Issue #1053: fleet pause and fleet resume, the parts that need no tmux: lib/fleet_pause.py and what asks it
 (fleet_mesh, fleet_schedule, fleet_limit_resume). The commands on a real tmux server are in test_fleet_pause.sh.
 PAUSE_TEST_KIT=DIR runs it against another kit (a red run)."""
+# own-tmux: new-session is an argv fixture inspected by scoped_tmux_argv, never executed.
 import contextlib
 import fcntl
 import io
@@ -21,13 +22,20 @@ LIB = os.path.join(KIT, "lib")
 sys.path.insert(0, HERE)
 from no_host_tick import no_host_tick  # noqa: E402
 
-for _k in [k for k in os.environ if k.startswith(("FLEET_", "TMUX"))]:
-    del os.environ[_k]
-ROOT_DIR = os.path.realpath(tempfile.mkdtemp(prefix="pause-"))
-no_host_tick(os.environ, ROOT_DIR)
-os.environ.update(FLEET_STATE=os.path.join(ROOT_DIR, "state"), FLEET_WAKE_SPAWN="0", FLEET_GOAL_REARM_SPAWN="0",
-                  FLEET_RESUME_WAVE_WAIT="0", FLEET_RESUME_LOAD_WAIT="0", FLEET_PAUSE_GAP="0", FLEET_PAUSE_POLL="0.05", FLEET_TMUX_SOCKET="pause-none-%d" % os.getpid(),
-                  TMUX_TMPDIR=ROOT_DIR, FLEET_WAKE_BACKOFF="0.05")
+
+def isolated_environment():
+    for _k in [k for k in os.environ if k.startswith(("FLEET_", "TMUX"))]:
+        del os.environ[_k]
+    root = os.path.realpath(tempfile.mkdtemp(prefix="pause-"))
+    no_host_tick(os.environ, root)
+    os.environ.update(FLEET_STATE=os.path.join(root, "state"), FLEET_WAKE_SPAWN="0", FLEET_GOAL_REARM_SPAWN="0",
+                      FLEET_RESUME_WAVE_WAIT="0", FLEET_RESUME_LOAD_WAIT="0", FLEET_PAUSE_GAP="0",
+                      FLEET_PAUSE_POLL="0.05", FLEET_TMUX_SOCKET="pause-none-%d" % os.getpid(),
+                      TMUX_TMPDIR=root, FLEET_WAKE_BACKOFF="0.05")
+    return root
+
+
+ROOT_DIR = isolated_environment()
 sys.path.insert(0, LIB)
 import fleet_mesh as mesh  # noqa: E402
 import fleet_pause as fp  # noqa: E402
