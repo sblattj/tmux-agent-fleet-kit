@@ -516,10 +516,14 @@ def cmd_judge(a):
     try:
         sh([sys.executable, lh, "snapshot", snap, root], env=env)
         judge_all(a, lh, env, scratch + "/home")
-    finally:  # check also deletes the login copy, so it runs on Ctrl-C and errors too
-        if os.path.exists(snap):
-            rc = subprocess.run([sys.executable, lh, "check", snap], env=env).returncode
-        shutil.rmtree(scratch)
+    finally:  # scratch holds a login copy: a second Ctrl-C must not cut this short (check inherits the ignored signals)
+        for num in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(num, signal.SIG_IGN)
+        try:
+            if os.path.exists(snap):
+                rc = subprocess.run([sys.executable, lh, "check", snap], env=env).returncode
+        finally:
+            shutil.rmtree(scratch)
     return rc
 
 
