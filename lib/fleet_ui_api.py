@@ -196,6 +196,13 @@ def handle(req, method):
     import urllib.parse
     u = urllib.parse.urlsplit(req.path)
     path = u.path[len(PREFIX):] or "/"
+    # The UI encodes each draft id as one path part. Decode once before the route validates it.
+    draft = re.fullmatch(r"/outbox/([^/]+)/(text|snooze)/?", path)
+    if draft:
+        mid = urllib.parse.unquote(draft[1])
+        if "/" in mid:
+            return req._send(404, {"error": "not_found", "detail": path})
+        path = "/outbox/%s/%s" % (mid, draft[2])
     query = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items() if k != "t"}
     body = {}
     if method == "POST":

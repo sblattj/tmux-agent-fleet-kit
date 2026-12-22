@@ -212,9 +212,7 @@ def cmd_unsnooze(a):
         if not pending(m):
             raise ob.Fail("unsnooze: %s isn't snoozed" % m["id"])
     chat = news(m)
-    if not until(m) and not announce(m, chat):
-        raise ob.Fail("unsnooze: DECIDE could not be told. The next tick will retry.")
-    row = end(m)
+    row = end(m, chat)
     if not row:
         raise ob.Fail("unsnooze: %s changed meanwhile; look at fleet outbox status" % m["id"])
     text = line(row, chat)
@@ -235,9 +233,11 @@ def since(m, cfg):
     binding = {"app": app, "chat": m.get("chat"), "threadId": None if m.get("channelTarget") else ob.living.thread_of(m),
                "channelTarget": m.get("channelTarget"), **ob.living.bound_chat(cfg, app, m)}
     known = ob.replies.usable(base) and base.get("source") != ob.replies.NEW_CHAT
-    now_ = ob.replies.read(own, app, binding, m["id"], base["since"] if known else None)
+    began = ob.parse_iso(m["snooze"].get("at")) or 0
+    # A long sleep can put the start outside a new card's normal read window.
+    start = base["since"] if known else (int(began) if began < ob.now() - ob.replies.SPAN else None)
+    now_ = ob.replies.read(own, app, binding, m["id"], start)
     if not known:  # no card before the snooze: what was there when it began is what the human knew
-        began = ob.parse_iso(m["snooze"].get("at")) or 0
         base = {**now_, "ids": [x for x in now_["ids"] if x[2] < began]}
     elif ob.replies.went_back(base, now_):
         raise ob.replies.Unread("what was read is older than what the card saw")
@@ -265,13 +265,21 @@ def line(m, chat):
         "its texts combined, then " if m.get("merge") else "", "" if m["state"] in ob.READY else "its text checked, then ")
 
 
-def end(m):
+def end(m, chat, *, tick=False):
     """Take this very snooze off the draft and return its row. None when it moved, ended or closed meanwhile."""
-    with ob.Locked():
+    with ob.Locked(ob.living.TICK_LOCK_WAIT if tick else None):
         d = ob.load_ledger()
         row = d.get(m["id"])
         if not row or not pending(row) or row["snooze"].get("token") != m["snooze"].get("token"):
             return None
+        # Keep the token check, inbox line and removal together. A reschedule can win during the chat read.
+        if until(row):
+            if tick:
+                return None
+        elif not announce(row, chat):
+            if tick:
+                return None
+            raise ob.Fail("unsnooze: DECIDE could not be told. The next tick will retry.")
         row.pop("snooze")
         row["waitingSince"] = ob.iso()  # the reminders start again, or the return would be told twice
         ob.save_ledger(d)
@@ -315,12 +323,7 @@ def tick_job(d):
             return
         with short_reads():
             chat = news(m)
-        with ob.Locked(ob.living.TICK_LOCK_WAIT):
-            row = ob.load_ledger().get(m["id"])
-            if not row or not pending(row) or row["snooze"].get("token") != m["snooze"].get("token"):
-                continue  # snoozed again, brought back or closed while the chat was read
-        if announce(row, chat):
-            end(m)
+        end(m, chat, tick=True)
 
 
 def add_parsers(sp):

@@ -277,6 +277,33 @@ class Snooze(LivingBase):
                 self.assertNotIn("secret", line)
                 self.fleet("drop", mid)
 
+    def test_chat_read_covers_a_long_snooze_without_a_card(self):
+        self.ready("d1")
+        self.fleet("snooze", "d1")
+        day = 24 * HOUR
+        self.edit("d1", snooze=dict(self.row("d1")["snooze"], at=iso(time.time() - 45 * day)))
+        self.says("during", ago=35 * day)
+        adapter = self.root / "adapter.py"
+        adapter.write_text(adapter.read_text().replace('    if (root / "read-says").exists():',
+            '    answer["messages"] = [m for m in answer["messages"] if m["at"] >= sys.argv[3]]\n'
+            '    if (root / "read-says").exists():'))
+        self.due("d1")
+        self.tick()
+        self.assertIn("1 new message", self.back()[0])
+
+    def test_reschedule_during_manual_return_suppresses_the_old_notice(self):
+        self.ready("d1")
+        self.fleet("snooze", "d1")
+        self.due("d1")
+        (self.root / "read-hold").touch()
+        p = self.start("unsnooze", "d1", desk="human", signal="reading")
+        self.fleet("snooze", "d1", "2d")
+        (self.root / "read-hold").unlink()
+        out, _ = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 1, out)
+        self.assertEqual(self.back(), [])
+        self.near(self.until("d1"), 48 * HOUR)
+
     def test_a_chat_that_cant_be_read_is_said_and_doesnt_hold_it_back(self):
         self.ready("d1")
         self.card("d1")

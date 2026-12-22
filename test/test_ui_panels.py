@@ -215,6 +215,21 @@ class TestSameAsTheCli(PanelCase):
         self.assertEqual((lane["withheld"]["code"], lane["text"]), ("caller", None))
         self.assertNotIn("made-up", json.dumps(lane))
 
+    def test_encoded_draft_id_through_http(self):
+        for method, verb, fn in (("GET", "text", "draft_text"), ("POST", "snooze", "snooze_draft")):
+            with mock.patch.object(panels, fn, return_value=(200, {})) as action:
+                for part, mid in (("a-b", "a-b"), ("a%3Ab", "a:b"), ("a%40b", "a@b"),
+                                  ("a%252Fb", None), ("a%2Fb", None), ("a%253Ab", None), ("a%0Ab", None)):
+                    with self.subTest(method=method, part=part):
+                        action.reset_mock()
+                        req = mock.Mock(path="/api/v1/outbox/%s/%s" % (part, verb), headers={})
+                        fleet_ui_api.handle(req, method)
+                        self.assertEqual(req._send.call_args.args[0], 200 if mid else 404)
+                        if mid:
+                            self.assertEqual(action.call_args.args[1], mid)
+                        else:
+                            action.assert_not_called()
+
     def test_a_snooze_leaves_the_drafts_as_a_count_and_a_refusal_has_its_reason(self):
         """Issue #1054, through the hub's own dispatch: the button's route, the list right after it, and a refusal."""
         body = os.path.join(self.tmp, "body.md")
