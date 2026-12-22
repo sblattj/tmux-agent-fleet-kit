@@ -3758,6 +3758,7 @@ signed_in() { local binary; binary=$(fleet_cli_bin claude) || return 2; python3 
 sign_in_die() { # name pid pane suffix -> stop the half-started lane, then FAIL naming the screen (issue #1049)
   local name=$1 pid=$2 pane=$3 sfx=${4:-} left how again
   if left=$(stop_lane_pane "$name" "$pane" 2>/dev/null); then
+    rm -f "${STATE:?}/launch/${name:?}.mcp.json"  # same lifetime as cmd_stop (#1024)
     flog "$name stopped at Claude Code's first-start or sign-in screen pane=$pane${left:+ leftover=$left}"
     roster_merge "$name" '{"launchPending":false}'
     how="the half-started lane was stopped."

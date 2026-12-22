@@ -100,6 +100,9 @@ desk_start() { jq -r --arg n "$1" '[.items[]? | select(.kind == "desk-start" and
 drop() { "$FLEET" stop "$1" >/dev/null 2>&1; }
 
 # ---- #1049: a launch on either screen ends at once, names it, and leaves nothing half started
+cat > "$FLEET_CONFIG_DIR/mcp.json" <<'EOF'
+{"servers":{"stub":{"command":"python3","env":{"FAKE_TAG":"fixture"}}},"roles":{"route":["stub"]}}
+EOF
 for s in firststart signin; do
   screen "$s"; auth 1
   a=$(date +%s); up 40 --only ROUTE; took=$(( $(date +%s) - a ))
@@ -108,6 +111,7 @@ for s in firststart signin; do
   t "1049 $s: it names the screen" hasi "$out" "first-start|sign-in" || show "$out"
   t "1049 $s: it says to run claude and sign in" has "$out" "run claude, sign in" || show "$out"
   t "1049 $s: no half-started desk is left" not live ROUTE
+  t "1049 $s: the stopped desk leaves no direct server file" test ! -e "$FLEET_STATE/launch/ROUTE.mcp.json"
   live ROUTE && drop ROUTE
 done
 screen quote
@@ -117,6 +121,8 @@ t "1049 control: that start fails" test "$rc" -ne 0
 
 # ---- #1050: that pane is still up, its first prompt never sent
 p1=$(pane ROUTE)
+t "1050 control: a pending desk has its direct server file" test -s "$FLEET_STATE/launch/ROUTE.mcp.json"
+rm -f "$FLEET_CONFIG_DIR/mcp.json"
 t "1050 setup: the failed start left its pane up" live ROUTE
 t "1050: fleet ls says stuck" hasi "$(ls_line ROUTE)" " stuck( |$)" || show "$(ls_line ROUTE)"
 t "1050: fleet ls does not say alive" not hasi "$(ls_line ROUTE)" " alive( |$)"
