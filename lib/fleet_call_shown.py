@@ -91,10 +91,10 @@ def full(call):
     return str(label["label"]) + (": " + str(label["line"]) if label.get("line") else "")
 
 
-def count(calls):
+def count(calls, typed=False):
     """Count a showing of each {"id", "version"}: the version that was drawn. A call that was closed or changed since,
     or an entry that is neither, is skipped: what was on screen is no longer what is asked. Returns how many were
-    counted; 0 also when the record can't be written. Never raises."""
+    counted; 0 also when the record can't be written. typed: the human's own key brought them here. Never raises."""
     try:
         import fleet_call_labels
         import fleet_decisions
@@ -103,7 +103,7 @@ def count(calls):
         if not wanted:
             return 0
         rows = fleet_decisions.shown_rows(wanted)
-        return len(rows) if rows and fleet_call_labels.record(rows) else 0
+        return len(rows) if rows and fleet_call_labels.record(rows, typed=typed) else 0
     except Exception as exc:
         mesh.log("showing not counted: %s" % type(exc).__name__)
         return 0
@@ -118,4 +118,4 @@ def count_moved(call):
     except Exception as exc:
         mesh.log("showing not counted: %s" % type(exc).__name__)
         return 0
-    return count([{"id": str(call.get("id")), "version": call.get("pickVersion")}])
+    return count([{"id": str(call.get("id")), "version": call.get("pickVersion")}], typed=True)
