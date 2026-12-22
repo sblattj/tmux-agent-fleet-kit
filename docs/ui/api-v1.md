@@ -200,6 +200,8 @@ Right PageUp PageDown Home End C-c C-d C-l C-u C-r Space`. A literal is at most 
    "openedAt": "2026-12-01T03:31:22Z", "refreshedAt": null, "ageText": "asked 3h ago, not refreshed", "stale": false,
    "ttl": "24h", "dueAt": "2026-12-02T03:31:22Z", "subject": null, "sourceTag": null,
    "version": "64542408d9c16b9c0d8baaf6c5d37ebd", "policy": null,
+   "callLabel": {"kind": "seen", "label": "SEEN BEFORE", "short": "SEEN BEFORE 2x",
+                 "line": "same question (shown 2 times, not answered yet)"},
    "allow": ["pick", "edit", "own", "snooze", "refuse"]}],
  "snoozed": 1, "notify": true, "retries": [
   {"id": "Q340", "question": "Keep the old name?", "verbatim": "340a", "relayedTo": ["demo-api"], "badge": "failed"}]}
@@ -217,6 +219,10 @@ Issue #140: `openedAt`, `refreshedAt` (null until the asker refreshes), `ageText
 rec; nothing posts until the human picks.
 `version` (#989): the same value `fleet decisions pick --version` checks. Send it back with the answer, so a click on a
 card that changed since it was drawn is refused. An older hub sends none.
+`callLabel` (#1052): what the human already did with the call, `{kind, label, short, line}` in the shared words of
+`lib/fleet_call_labels.py`. `kind` is `back`, `changed`, `seen`, `follow-up`, `unknown` or `new`; `short` is for a list
+with one line per call; `line` says why and may be null. Null when the label can't be made. Draw it as text, before the
+call. Reading this route counts no showing: post `/decide/api/shown` for a call that was on screen in a visible tab.
 
 The open rows of `decisions.jsonl` (`status: "open"`), oldest first. `options` comes from the stored `options`, or
 from the question text when it is empty (`fleet_decisions.split_inline`, then `fleet_mesh.parse_option`). In that
@@ -234,6 +240,7 @@ checks, so both pages leave the same state. Errors are `{"error": "<sentence>"}`
 | Route | Body | Answer |
 |---|---|---|
 | `POST /decide/api/snooze` | `{"id": "Q342", "when": "1d"}` | `{"ok", "id", "snoozedUntil"}` |
+| `POST /decide/api/shown`, calls that were on screen (#1052) | `{"calls": [{"id": "Q342", "version": "6454..."}]}` | `{"ok", "counted"}`; a call closed or changed since is not counted |
 | `POST /decide/api/retry` | `{"id": "Q340"}` | `{"ok", "id", "delivery", "status"}` |
 | `POST /decide/api/refresh`; `GET` reads the last one | `{}` | `{"at", "request", "rows", "ungrounded", "errors"}` |
 | `POST /decide/api/refresh/choose` | `{"id": "Q342", "choice": "B"}` | `{"ok", "id", "choice"}` |

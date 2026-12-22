@@ -3,8 +3,10 @@
 // screen; the hub refuses a stale one. It types into DECIDE's pane, so this panel says "sent", never "answered".
 // Anything that makes a one-click answer unsafe (no rec, no version, past its TTL, not open to a pick) turns the rec
 // into a way to open the call. Every open call is always listed: only answered ones fold.
-import { useId, useLayoutEffect, useRef, useState, type JSX } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ComponentProps, type JSX } from "react";
 import { ApiError, STALE_VERSION, type Call, type CallOption, type CallsState, type DecisionRow, type DecisionsState, type PanelProps } from "../../api/types";
+import { LabelTag } from "../../calls/CallLabel";
+import { useOnScreen } from "../../calls/onScreen";
 import { errorNote } from "../../compose/errorNote";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
 import { isUnsure } from "../centre/sends";
@@ -41,6 +43,11 @@ function answerWords(d: DecisionRow): string {
   if (!d.pick) return oneLine(d.answer || d.kind);
   const option = d.options?.find((o) => o.letter === d.pick);
   return option ? `${d.pick}) ${optionText(option)}` : `picked ${d.pick}`;
+}
+
+/** The list item of one open call. */
+function WaitRow({ call, ...rest }: { call: Call } & ComponentProps<"li">): JSX.Element {
+  return <li ref={useOnScreen<HTMLLIElement>(call.id, call.version)} className="wait-row" {...rest} />;
 }
 
 export function Decisions(p: DecisionsProps): JSX.Element {
@@ -128,9 +135,9 @@ export function Decisions(p: DecisionsProps): JSX.Element {
                 : `Answer ${c.id} with ${rec.letter}: ${rec.text} (recommended)`;
           const open = (byKey: boolean) => p.onOpen(callKey(c.id), byKey);
           return (
-            <li
+            <WaitRow
               key={c.id}
-              className="wait-row"
+              call={c}
               data-waiting={c.id}
               data-item={callKey(c.id)}
               onFocus={() => (focused.current = { id: c.id, index })}
@@ -143,11 +150,19 @@ export function Decisions(p: DecisionsProps): JSX.Element {
                 className="wait-q"
                 data-open=""
                 tabIndex={0}
-                aria-label={`Open ${c.id}: ${oneLine(c.question)}`}
+                aria-label={`Open ${c.id}${c.callLabel ? `, ${c.callLabel.label}` : ""}: ${oneLine(c.question)}`}
+                title={c.callLabel?.line ?? undefined}
                 aria-current={p.held === callKey(c.id) ? "true" : undefined}
                 onClick={(e) => open(e.detail === 0)}
               >
-                <span className="two-lines">{callSummary(c)}</span>
+                <span className="two-lines">
+                  {c.callLabel && (
+                    <>
+                      <LabelTag label={c.callLabel} short />{" "}
+                    </>
+                  )}
+                  {callSummary(c)}
+                </span>
               </button>
               <div className="wait-foot">
                 <button
@@ -177,7 +192,7 @@ export function Decisions(p: DecisionsProps): JSX.Element {
                 </button>
                 <span className="wait-id">{c.id}</span>
               </div>
-            </li>
+            </WaitRow>
           );
         })}
       </ul>

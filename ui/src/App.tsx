@@ -8,6 +8,7 @@ import { FeaturesContext, HEALTH_MS, HubTooOld, featureSet } from "./api/feature
 import { Home } from "./home/Home";
 import { callKey } from "./home/item";
 import { useRoute } from "./home/useRoute";
+import { CountShown } from "./calls/onScreen";
 import { useCallNotifications } from "./calls/notify";
 import { AuthBanner } from "./shell/AuthBanner";
 import { TabBar } from "./shell/TabBar";
@@ -73,6 +74,7 @@ export function App(p: { api: Api }): JSX.Element {
 
   return (
     <FeaturesContext.Provider value={features}>
+    <CountShown report={(shown) => p.api.shown(shown)}>
     <div className="app">
       <HubTooOld health={health} />
       <AuthBanner auth={auth} />
@@ -95,6 +97,7 @@ export function App(p: { api: Api }): JSX.Element {
         <div className="ws muted">Loading lanes...</div>
       )}
     </div>
+    </CountShown>
     </FeaturesContext.Provider>
   );
 }

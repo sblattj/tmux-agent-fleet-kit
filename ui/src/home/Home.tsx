@@ -20,6 +20,7 @@ import { DecideChat } from "./centre/DecideChat";
 import { DecideComposer } from "./centre/DecideComposer";
 import { addressTo, fillDraft } from "./centre/fill";
 import { ItemView } from "./centre/ItemView";
+import { Covered } from "../calls/onScreen";
 import type { Post } from "./answers";
 import { callKey, draftKey, type Item } from "./item";
 import { Decisions, MOVED_MS } from "./left/Decisions";
@@ -87,12 +88,13 @@ function useDecideChat(api: Api) {
   return { ...route, cards, hasOlder: older !== null, loadOlder };
 }
 
-/** The chat's live call cards with `allow` from the calls list. */
+/** The chat's live call cards with `allow` and the label (#1052) from the calls list. */
 export function withAllow(cards: DecideCard[], calls: CallsState | null): DecideCard[] {
-  const by = new Map(calls?.calls.map((c) => [c.id, c.allow]));
+  const by = new Map(calls?.calls.map((c) => [c.id, c]));
   return cards.map((c) => {
-    const allow = c.type === "call" && c.live ? by.get(c.call) : undefined;
-    return c.type === "call" && allow ? { ...c, allow } : c;
+    const row = c.type === "call" && c.live ? by.get(c.call) : undefined;
+    if (c.type !== "call" || !row) return c;
+    return { ...c, ...(row.allow && { allow: row.allow }), ...(row.callLabel && { callLabel: row.callLabel }) };
   });
 }
 
@@ -263,6 +265,7 @@ export function Home(p: HomeProps): JSX.Element {
       <main className="home-centre">
         <div className="home-stage">
           {/* it stays mounted and keeps its size, so the chat is where the human left it */}
+          <Covered.Provider value={shown}>
           <div className="home-chat" data-under={shown} inert={shown}>
             {chat.unsupported ? (
               // an older hub: DECIDE's plain chat, with its own chat/terminal toggle
@@ -279,6 +282,7 @@ export function Home(p: HomeProps): JSX.Element {
               />
             )}
           </div>
+          </Covered.Provider>
           {key !== null && item !== null && (
             <ItemView
               key={key}

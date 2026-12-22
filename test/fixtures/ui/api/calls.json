@@ -35,6 +35,12 @@
    "sourceTag": null,
    "version": "64542408d9c16b9c0d8baaf6c5d37ebd",
    "policy": null,
+   "callLabel": {
+    "kind": "unknown",
+    "label": "OPEN SINCE 2026-11-30",
+    "short": "OPEN SINCE 11-30",
+    "line": "earlier showings weren't counted"
+   },
    "allow": [
     "pick",
     "edit",
@@ -83,6 +89,12 @@
    "sourceTag": null,
    "version": "7a4f9b80c2974e998981dc2286714467",
    "policy": null,
+   "callLabel": {
+    "kind": "unknown",
+    "label": "OPEN SINCE 2026-11-30",
+    "short": "OPEN SINCE 11-30",
+    "line": "earlier showings weren't counted"
+   },
    "allow": [
     "pick",
     "edit",
