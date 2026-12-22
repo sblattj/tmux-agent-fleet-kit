@@ -341,9 +341,9 @@ class TestLc(TD.Base):
 
     def test_stale_call_shows_age_and_stale(self):
         got = self.lines(self.run_cmd("lc", "--width", "100"))
-        self.assertRegex(got["Q364"], r"^\s+Q364\s+5h STALE ")
+        self.assertRegex(got["Q364"], r"^\s+Q364\s+OPEN SINCE \d\d-\d\d\s+5h STALE ")
         self.assertNotIn("STALE", got["Q367"])
-        self.assertRegex(got["Q367"], r"^\s+Q367\s+1h ")
+        self.assertRegex(got["Q367"], r"^\s+Q367\s+OPEN SINCE \d\d-\d\d\s+1h ")
 
     def test_rec_letter_and_text_or_no_rec(self):
         got = self.lines(self.run_cmd("lc", "--width", "120"))
@@ -379,7 +379,7 @@ class TestLc(TD.Base):
         self.assertEqual(sorted(d), ["calls", "closedOnDesk", "groups"])
         self.assertEqual(d["closedOnDesk"], [])
         for c in d["calls"]:  # issue #655 added the grouping fields, #947 recImpact and recPosts
-            self.assertEqual(sorted(c), ["age", "asker", "askers", "cheap", "dueAt", "dueIn", "dueSoon", "group",
+            self.assertEqual(sorted(c), ["age", "asker", "askers", "callLabel", "cheap", "dueAt", "dueIn", "dueSoon", "group",
                                          "groupTitle", "id", "joinedWith", "options", "pickVersion", "posts",
                                          "question", "rec", "recImpact", "recPosts", "recText", "stale", "summary",
                                          "topic", "topicFrom", "unchecked", "urgent"])
@@ -468,8 +468,8 @@ class TestLr(TD.Base):
 
     def test_each_line_has_age_stale_and_the_rec_with_its_text(self):
         got = self.lines(self.run_cmd("lr", "--width", "120"))
-        self.assertRegex(got["Q364"], r"^Q364 +5h +STALE +rec a: post needs work$")
-        self.assertRegex(got["Q365"], r"^Q365 +3h +rec b: mint, the calm one$")
+        self.assertRegex(got["Q364"], r"^Q364 +OPEN SINCE \d\d-\d\d +5h +STALE +rec a: post needs work$")
+        self.assertRegex(got["Q365"], r"^Q365 +OPEN SINCE \d\d-\d\d +3h +rec b: mint, the calm one$")
         self.assertNotIn("STALE", got["Q365"])
 
     def test_no_rec_and_no_options(self):
@@ -518,7 +518,7 @@ class TestLr(TD.Base):
         self.assertEqual(d["closedOnDesk"], [])
         by = {c["id"]: c for c in d["calls"]}
         for c in d["calls"]:
-            self.assertEqual(sorted(c), ["age", "cardRec", "deskRec", "deskRecText", "id", "joinedWith", "options",
+            self.assertEqual(sorted(c), ["age", "callLabel", "cardRec", "deskRec", "deskRecText", "id", "joinedWith", "options",
                                          "pickVersion", "policyRow", "question", "rec", "recText", "stale",
                                          "summary", "topic", "topicFrom"])
         self.assertEqual({k: by["Q910"][k] for k in ("rec", "recText", "deskRec", "deskRecText", "cardRec",

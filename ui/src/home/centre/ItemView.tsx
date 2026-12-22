@@ -2,9 +2,11 @@
 // version with the options and the recommended one. A quick look (`kept` false) has no button at all. Once kept open, an
 // option answers with the version on screen, so the hub refuses a call that changed since, and one version is answered
 // once (answers.ts). A draft has no way to be sent from here: its button only writes "send N" in the box.
-import { useEffect, useRef, useState, type JSX, type ReactNode, type Ref } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, type JSX, type ReactNode, type Ref } from "react";
 import { isUnsupported } from "../../api/client";
 import type { Call, CallOption, DecisionRow, DraftRow, DraftText } from "../../api/types";
+import { LabelLine, LabelTag } from "../../calls/CallLabel";
+import { useOnScreen } from "../../calls/onScreen";
 import { errorNote } from "../../compose/errorNote";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
 import { addressed, byHand, callSummary, copyWords, optionText, type Item } from "../item";
@@ -39,13 +41,18 @@ function Frame(p: {
   name: string;
   from?: string | null;
   view: ItemViewProps;
+  /** the open call it draws; none for a closed or answered one */
+  open?: Call;
   full: ReactNode;
   children: ReactNode;
 }): JSX.Element {
   const { kept, onClose, boxRef } = p.view;
+  const box = useOnScreen<HTMLElement>(p.open?.id ?? null, p.open?.version);
+  useImperativeHandle(boxRef, () => box.current!, [box]);
   return (
-    <section ref={boxRef} className="item" tabIndex={-1} data-kept={kept} aria-label={kept ? `${p.name} in full` : `${p.name}, quick look`}>
+    <section ref={box} className="item" tabIndex={-1} data-kept={kept} aria-label={kept ? `${p.name} in full` : `${p.name}, quick look`}>
       <header className="item-top">
+        <LabelTag label={p.open?.callLabel} />
         <h2>{p.name}</h2>
         {p.from && <span className="item-dim">from {p.from}</span>}
         <span className="item-grow" />
@@ -59,6 +66,7 @@ function Frame(p: {
       </header>
       {/* both parts can scroll, so both can be reached with the keyboard */}
       <div className="item-full" tabIndex={kept ? 0 : -1} role="group" aria-label="Full text">
+        <LabelLine label={p.open?.callLabel} />
         {p.full}
       </div>
       <div className="item-short" tabIndex={kept ? 0 : -1} role="group" aria-label="In short">
@@ -144,7 +152,7 @@ function OpenCall(p: { call: Call; view: ItemViewProps }): JSX.Element {
   const said = note ?? (s.note ? { text: s.note, error: s.error } : null);
   const rec = c.options.find((o) => o.rec);
   return (
-    <Frame name={c.id} from={c.from} view={v} full={<FullCall call={c} />}>
+    <Frame name={c.id} from={c.from} view={v} open={c} full={<FullCall call={c} />}>
       <p className="item-sum two-lines" title={oneLine(c.question)}>{callSummary(c)}</p>
       <div className="item-options">
         {firstRec(c.options).map((o) => {

@@ -21,6 +21,7 @@ import {
   type DesksState,
   type DraftText,
   type RetryResult,
+  type ShownCall,
   type Screen,
   type SnoozeResult,
   type TranscriptPage,
@@ -38,6 +39,8 @@ export interface Api {
   answer(id: string, body: AnswerBody): Promise<InputResult>;
   /** #985: the older decisions page's own routes, so both pages leave the same state */
   snooze(id: string, when: string): Promise<SnoozeResult>;
+  /** #1052: these calls were on screen, in a visible tab */
+  shown(calls: ShownCall[]): Promise<{ ok: boolean; counted: number }>;
   retryRelay(id: string): Promise<RetryResult>;
   refreshAll(): Promise<RefreshState>;
   refreshResults(): Promise<RefreshState>;
@@ -141,6 +144,7 @@ export function createApi(base: string, token: string, fetchFn: FetchLike = (i, 
     calls: () => get("/calls"),
     answer: (id, body) => post(`/calls/${enc(id)}/answer`, body),
     snooze: (id, when) => post("/snooze", { id, when }, desk),
+    shown: (calls) => post("/shown", { calls }, desk),
     retryRelay: (id) => post("/retry", { id }, desk),
     refreshAll: () => post("/refresh", {}, desk),
     refreshResults: () => get("/refresh", desk),

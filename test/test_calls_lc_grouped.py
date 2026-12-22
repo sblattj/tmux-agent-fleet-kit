@@ -207,8 +207,8 @@ class TestLcGrouped(TD.Base):
         self.assertFalse(by["Q987"]["dueSoon"], "stale, not due")
         lines = {m.group(1): ln for ln in self.run_cmd("--width", "120").splitlines()
                  for m in [re.match(r"^\s+(Q\d+) ", ln)] if m}
-        self.assertRegex(lines["Q987"], r"^\s+Q987\s+31h STALE ")
-        self.assertRegex(lines["Q1491"], r"^\s+Q1491\s+1h due (19|20)m ")
+        self.assertRegex(lines["Q987"], r"^\s+Q987\s+OPEN SINCE \d\d-\d\d\s+31h STALE ")
+        self.assertRegex(lines["Q1491"], r"^\s+Q1491\s+OPEN SINCE \d\d-\d\d\s+1h due (19|20)m ")
         self.assertNotIn("due", lines["Q1490"].split("Rebuild")[0])
         self.assertNotIn("STALE", lines["Q1490"])
 

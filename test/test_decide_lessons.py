@@ -214,7 +214,7 @@ class TestDecideLessons(Base):
         self.lessons_on()
         self.answer_calls(*range(10, 15))
         screen = self.draw()
-        self.assertTrue(screen.startswith("Q15"), screen)
+        self.assertRegex(screen, r"\A(OPEN SINCE|NEW)[^\n]*\nQ15 ")
         self.assertIn("Since the last one: 0.", self.fleet("decisions", "lessons", "status"))
         self.assertIn("Nothing to learn right now.", self.type("learn"))
 

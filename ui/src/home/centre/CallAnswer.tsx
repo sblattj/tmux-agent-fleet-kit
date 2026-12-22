@@ -2,6 +2,8 @@
 // is on screen, so the hub can refuse an answer to a call that changed since. ../answers.ts keeps it to one answer.
 import type { JSX } from "react";
 import type { AnswerBody, CallCard, InputResult } from "../../api/types";
+import { LabelLine, LabelTag } from "../../calls/CallLabel";
+import { useOnScreen } from "../../calls/onScreen";
 import { answerOnce, answerState, useAnswers } from "../answers";
 import { splitId } from "../item";
 
@@ -17,6 +19,8 @@ function answered(c: CallCard): string {
 export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer }): JSX.Element {
   const c = p.card;
   useAnswers();
+  const seen = useOnScreen<HTMLElement>(c.live ? c.call : null, c.version);
+  const label = c.live ? c.callLabel : null;
   const shown = { id: c.call, num: c.num, version: c.version };
   const s = answerState(shown);
   const options = [...c.options.filter((o) => o.rec), ...c.options.filter((o) => !o.rec)];
@@ -26,12 +30,14 @@ export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer }): JSX.Eleme
   const { id, text } = splitId(c.question);
   const downsides = options.filter((o) => o.downside);
   return (
-    <section className={c.live ? "dc-call" : "dc-call dc-call-done"} aria-label={`Call ${c.call}`}>
+    <section ref={seen} className={c.live ? "dc-call" : "dc-call dc-call-done"} aria-label={`Call ${c.call}`}>
       <div className="dc-head" tabIndex={0}>
+        <LabelTag label={label} />
         <span className="dc-label">Answer card</span>
         <span className="dc-id">{c.call}</span>
         <span className="dc-cmd">{id && `${id} · `}fleet decisions pick {c.call}</span>
       </div>
+      <LabelLine label={label} />
       <div className="dc-question">{text}</div>
       <div className={c.stale ? "dc-meta dc-warn" : "dc-meta"}>
         {[`from ${c.from}`, c.live ? c.ageText : null, c.subject].filter(Boolean).join(" · ")}

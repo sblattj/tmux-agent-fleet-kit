@@ -234,14 +234,14 @@ class Text(Base):
     def test_waiting_lanes_pinned_on_top(self):
         head = self.out[:self.out.index("sofar+rest")]
         self.assertIn("WAITING ON SOMEONE (2)", head)
-        self.assertRegex(head, r"(?m)pr-review-118\s+Q12 approve or needs work\?\s+DECIDE (\?|\d+[mh])$")
+        self.assertRegex(head, r"(?m)pr-review-118\s+Q12 OPEN SINCE 12-01 approve or n\S*…\s+DECIDE (\?|\d+[mh])$")  # its label first (#1052)
         self.assertRegex(head, r"(?m)release-prep\s+R1 PUBLISH GO\s+ROUTE (\?|\d+[mh])$")
         # the human's calls (DECIDE) before ROUTE's
         self.assertLess(head.index("pr-review-118"), head.index("release-prep"))
         # Q731: a parked lane's wait does not pin; it shows under the parked count, with its wait
         self.assertNotIn("parked-waiter", head)
         tail = self.out[self.out.index("2 parked lanes, 1 still waiting (shown), 1 hidden"):]
-        self.assertRegex(tail, r"(?m)^parked-waiter\s+park Q20 ship it now\?\s+DECIDE$")
+        self.assertRegex(tail, r"(?m)^parked-waiter\s+park Q20 OPEN SINCE 12-01 ship it now\?\s+DECIDE$")
         self.assertIn(" WAIT ", self.line("pr-review-118 "))
         self.assertNotIn("WAIT", self.line("cache-bench "))
 
@@ -285,10 +285,11 @@ class Json(Base):
         self.assertEqual([p["name"] for p in d["pinned"]], ["pr-review-118", "release-prep"])
         self.assertEqual([p["parked"] for p in d["pinned"]], [False, False])
         self.assertEqual(d["pinned"][0]["calls"], [{"id": "Q12", "question": "approve or needs work?", "on": "DECIDE",
-                                                    "human": True, "note": None}])
+                                                    "human": True, "note": None, "label": "OPEN SINCE 12-01"}])
         w = d["parked"]["waits"]
         self.assertEqual([(x["name"], x["state"], x["tabled"]) for x in w], [("parked-waiter", "park", False)])
-        self.assertEqual(w[0]["calls"], [{"id": "Q20", "question": "ship it now?", "on": "DECIDE", "human": True, "note": None}])
+        self.assertEqual(w[0]["calls"], [{"id": "Q20", "question": "ship it now?", "on": "DECIDE", "human": True, "note": None,
+                                          "label": "OPEN SINCE 12-01"}])
         self.assertEqual((d["parked"]["count"], d["parked"]["stopped"]), (2, 0))
         self.assertEqual((d["parked"].get("shown"), d["parked"].get("hidden")), (1, 1))  # #710
         self.assertEqual(d["scale"], 160000)
@@ -433,7 +434,7 @@ class Extra(Base):
         # used 61k = 8 cells, rest 40k: 101k = 13 cells so 5, high 56k: 117k = 15 cells so 2 band cells
         self.assertIn("█" * 8 + "▓" * 5 + "░" * 2 + "·" * 5 + " 61k+~40k", text)
         self.assertIn("[phases 2/4 32k-56k]", text)
-        self.assertRegex(text, r"pr-review-118\s+Q12 approve or needs work\?\s+DECIDE 12m")
+        self.assertRegex(text, r"pr-review-118\s+Q12 OPEN SINCE 12-01 approve or n\S*…\s+DECIDE 12m")
         self.assertRegex(text, r"release-prep\s+R1 PUBLISH GO\s+ROUTE 41m")
         # no fleet figure from the module: the known lanes' sum, 61k+33k+88k+12k+6k; ui-sketch's is unknown
         self.assertIn("so far 200k (lower bound)", text)
@@ -928,7 +929,7 @@ class Keys(Extra):
         st = self.pane.new_state()
         st["sel"] = "lane:parked-waiter"
         text = "\n".join(self.screen(st, rows=49))
-        self.assertIn("Q20 ship it now? (DECIDE)", text)
+        self.assertIn("Q20 OPEN SINCE 12-01 ship it now? (DECIDE)", text)
         self.assertIn("phase 1 of 2 done, parked", text)
         self.assertIn("no live process: no rest projection", text)
         self.assertNotRegex(text, r"(?m)^  rest ")

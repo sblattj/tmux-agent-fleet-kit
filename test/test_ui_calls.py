@@ -314,6 +314,31 @@ class TestCallButtons(UiCase):
                            ({"allow": every, "factsChanged": ["head moved"], "conflict": True}, ["snooze"]), ({}, [])):
             self.assertEqual(fleet_ui_calls._allow(card), want, card)
 
+    def test_every_call_has_the_shared_label_and_reading_counts_nothing(self):
+        """Issue #1052. The label also stays when the buttons can't be read."""
+        import fleet_call_labels
+        shown = os.path.join(self.state, "decisions-shown.json")
+        with open(shown, "w") as f:
+            json.dump({"since": "2020-01-01T00:00:00Z", "calls": {"Q902": {"n": 2, "rev": 1, "at": "2026-11-30T19:20:00Z"}}}, f)
+        with open(shown, "rb") as f:
+            before = f.read()
+        rows = self.ctx().mesh.decisions(path=os.path.join(self.state, "decisions.jsonl"))
+        want = fleet_call_labels.labels([r for r in rows if r["status"] == "open"], rows)
+        self.assertEqual([want[i]["kind"] for i in ("Q901", "Q902")], ["new", "seen"])
+        read = lambda: {c["id"]: c["callLabel"] for c in fleet_ui_calls.calls(self.ctx())[1]["calls"]}
+        self.assertEqual(read(), want)
+        with mock.patch("fleet_decisions.called_list", side_effect=ValueError("bad row")):
+            self.assertEqual(read(), want)
+        with mock.patch("fleet_call_labels.labels", side_effect=RuntimeError("damaged")):
+            self.assertEqual(read(), {"Q901": None, "Q902": None})
+        with open(shown, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_the_version_on_a_card_is_the_one_a_showing_is_reported_with(self):
+        import fleet_call_shown
+        cards = fleet_ui_calls.calls(self.ctx())[1]["calls"]
+        self.assertEqual(fleet_call_shown.count([{"id": c["id"], "version": c["version"]} for c in cards]), 2)
+
     def test_a_broken_store_costs_the_buttons_not_the_cards(self):
         with mock.patch("fleet_decisions.called_list", side_effect=ValueError("bad row")):
             status, body, _ = fleet_ui_api.dispatch("GET", "/calls", {}, None, self.ctx())

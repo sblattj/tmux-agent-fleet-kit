@@ -95,6 +95,7 @@ export function createMockApi(): Api {
       return ok("typed", { typed });
     },
     snooze: async (id) => ({ ok: true, id, snoozedUntil: "2026-12-02T14:02:00Z" }),
+    shown: async (calls) => ({ ok: true, counted: calls.length }),
     retryRelay: async (id) => ({ ok: true, id, delivery: {}, status: "relayed" }),
     refreshAll: async () => ({ at: "2026-12-01T14:02:00Z", rows: [], ungrounded: 0, errors: [] }),
     refreshResults: async () => ({ rows: [] }),

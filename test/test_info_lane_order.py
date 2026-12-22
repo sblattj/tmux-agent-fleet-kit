@@ -131,7 +131,7 @@ class LaneOrder(tb.Base):
         lines = self.frame()
         row = {n: next(ln for ln in lines if ln.startswith(n)) for n in PARKED}
         self.assertRegex(row["zz-hold-331h"], r"park R1 PUBLISH GO .*ROUTE 331h$")
-        self.assertRegex(row["zz-pr-80h"], r"park Q3 approve the PR\? .*DECIDE 80h$")
+        self.assertRegex(row["zz-pr-80h"], r"park Q3 OPEN SINCE \d\d-\d\d approve the PR\? .*DECIDE 80h$")
         self.assertIn("WAITING ON SOMEONE (1)", "\n".join(lines))  # the live one; the count names the rest
         count = next(i for i, ln in enumerate(lines) if ln.startswith("4 parked lanes, 4 still waiting (shown)"))
         self.assertTrue(all(lines.index(r) > count for r in row.values()), lines)

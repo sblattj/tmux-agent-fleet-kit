@@ -17,6 +17,7 @@ import sys
 import time
 import unicodedata
 
+import fleet_call_shown
 import fleet_mesh as mesh
 import fleet_pane_owner as panes
 from fleet_items import condition_goal
@@ -198,7 +199,8 @@ def prompt_task(launch):
     return ""
 
 
-def wait_reason(marker, path, calls, root):
+def wait_reason(marker, path, calls, root, label=None):
+    """label: gives the short label (issue #1052) of an open desk call by its id, "" for any other call."""
     if not path or not isinstance(marker.get("goal"), str):
         return ""
     try:
@@ -223,12 +225,13 @@ def wait_reason(marker, path, calls, root):
         return "PR " + state.replace("-", " ")
     ids = marker.get("calls")
     return ", ".join(
-        f"{clean(call.get('id'))} {clean(call.get('question'))}".strip()
+        " ".join(x for x in (clean(call.get("id")), clean(label(str(call.get("id")))) if label else "",
+                             clean(call.get("question"))) if x)
         for call in calls if isinstance(ids, list) and str(call.get("id")) in ids
     )
 
 
-def goal_details(name, row, root):
+def goal_details(name, row, root, labels=None):
     try:
         marker = read_object(root / "goal-wait" / (name + ".json"))
     except FileNotFoundError:
@@ -256,7 +259,8 @@ def goal_details(name, row, root):
         call for call in calls
         if isinstance(call, dict) and str(call.get("status", "")).lower() in OPEN
     ] if isinstance(calls, list) else []
-    return (task, clean(goal.get("nextAction")), wait_reason(marker, path, calls, root),
+    label = (lambda cid: labels.of(name, cid)) if labels else None
+    return (task, clean(goal.get("nextAction")), wait_reason(marker, path, calls, root, label),
             len(done) if isinstance(done, list) else None, len(calls) if goal else None)
 
 
@@ -415,7 +419,7 @@ def valid_row(row, fields):
     return isinstance(row, dict) and all(row.get(key) is None or isinstance(row[key], str) for key in fields)
 
 
-def lane_record(name, row, snapshot, root):
+def lane_record(name, row, snapshot, root, labels=None):
     live, state, reason = None, "unknown", "record unreadable"
     task, action, wait, done, calls = DESK_TASKS.get(name, "Task unavailable"), "", "", None, None
     try:
@@ -435,7 +439,7 @@ def lane_record(name, row, snapshot, root):
     try:
         if not valid_row(row, ("mode", "goalFile", "goal", "cli", "model")):
             raise ValueError("invalid lane details")
-        task, action, wait, done, calls = goal_details(name, row, root)
+        task, action, wait, done, calls = goal_details(name, row, root, labels)
         if wait and live is True and state != "stuck":
             state, reason = "waiting", wait
     except RECORD_ERRORS:
@@ -479,8 +483,9 @@ def records(roster, root):
     snapshot = pane_snapshot() if any(
         valid_row(row, ("pane", "status", "transport")) and row.get("transport") != "acp" for row in candidates.values()
     ) else {}
+    labels = fleet_call_shown.DeskLabels(root)
     with ThreadPoolExecutor(max_workers=16) as pool:
-        pending = {name: pool.submit(lane_record, name, row, snapshot, root)
+        pending = {name: pool.submit(lane_record, name, row, snapshot, root, labels)
                    for name, row in candidates.items()}
         return {name: row for name, work in pending.items() if (row := work.result()) is not None}
 

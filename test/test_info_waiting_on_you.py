@@ -193,7 +193,7 @@ class WaitingOnYou(tb.Base):
         self.call("Q8", "demo-two", "first")
         self.call("Q9", "demo-two", "second")
         self.model()
-        self.assertIn("Q8 +1  first", next(ln for ln in self.you() if "demo-two" in ln))
+        self.assertRegex(next(ln for ln in self.you() if "demo-two" in ln), r"Q8 \+1  [A-Z][A-Z0-9 -]+  first")  # its label first (#1052)
 
     def test_an_open_call_of_a_lane_still_at_work_is_counted(self):
         self.call("Q11", "demo-busy", "asked while working on")

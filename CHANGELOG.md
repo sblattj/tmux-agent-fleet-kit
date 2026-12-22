@@ -10,6 +10,16 @@
   - The card binds the gateway: setting or changing it needs a new card. Without `jira.gateway` nothing changes.
   - The token goes only to `jira.api` or to a gateway of exactly that form. Before the token is resolved, the site on the card is asked for its own cloud id (`<jira.api>/_edge/tenant_info`, no sign-in). When the gateway has another id, or the id can't be read, the draft goes by copy and the card says why. `fleet outbox jira-replies` follows the same rule.
 - `fleet outbox jira-check ID [--probe] [--json]`, the Jira sender's dry run. It runs the sender's own checks on one draft and prints where it would post, the mention nodes, and `would-post` or `would-refuse` with the reason (exit 0 or 3). It posts nothing and prints no draft text. `--probe` also makes one read-only GET of `/rest/api/2/myself` with the token, through the same base, and prints `ok` or the reason code; the token is never shown. A lane checks its own drafts, and only OUTBOX runs `--probe`.
+- Every call now starts with one label that says whether it is new or came back (refs #1052), on the desk's cards and in `ll`, `lc` and `lr`.
+  - `NEW`: you haven't been shown it. `SEEN BEFORE`: the same question, with how many times it was shown. `CHANGED (3rd version)`: with what changed since you last saw it. `BACK`: you answered it before, with your answer, when, and why it is asked again. `FOLLOW-UP to Q12`: it grew out of a call you answered, with what you picked.
+  - The label comes from the store, never from the asker's words. A recheck that changed nothing gets no label of its own.
+  - Only a real showing counts: a list or card the desk or your own terminal printed for you. `--json`, a lane's read, a pipe and a panel on a timer don't count. A card the desk redraws by itself counts once per version, until you type something there.
+  - A call from before this release that hasn't been shown since says `OPEN SINCE <date>` and that earlier showings weren't counted. It never claims to be new.
+  - `decision_open` takes `followUpTo` (`fleet decisions ask --follow-up-to Q12`). It is refused when that call doesn't exist or isn't answered.
+  - `ll`, `lc` and `lr --json` carry the label as `callLabel`.
+- The decisions page and every pane that lists calls start each one with that label too (refs #1052): the page's cards, waiting list, item view and DECIDE chat, `lc --tui`, `fleet decisions tui`, the info pane, and what a lane waits on in the burn, lane and desk panes. One-line lists use the short form (`BACK`, `CHANGED v3`, `OPEN SINCE 11-30`); a narrow `lc --tui` puts it on its own line.
+  - The page counts a call as shown once it has been on screen for a moment in a visible tab, once per version for as long as it stays there. A pane counts the call you moved to or opened. Polls, redraws, a hidden tab and a call behind another view count nothing, and a page that can't save the count still shows the call.
+  - The page's calls API carries `callLabel`, and `POST /decide/api/shown` reports the calls that were on screen.
 
 ### Changed
 

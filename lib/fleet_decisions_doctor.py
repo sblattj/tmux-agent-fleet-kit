@@ -252,7 +252,7 @@ def apply():
                 actions.append("stale %s closed on the desk with the answer of its join %s"
                                % (sl["id"], row["joinedAnswerOf"]))
                 continue
-            mesh.reopen_decision(row, stamp)
+            mesh.reopen_decision(row, stamp, why="the desk still had it open, so your answer was not recorded there")
             actions.append("stale %s reopened in decisions.jsonl (the desk still has it open)" % sl["id"])
         if goal is not None:
             for dr in refind["dropped"]:

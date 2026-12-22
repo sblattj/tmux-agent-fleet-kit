@@ -30,6 +30,10 @@
   .top { display:flex; gap:10px; align-items:baseline; flex-wrap:wrap; color:var(--dim); font-size:13px; }
   .top .id { color:var(--fg); font-weight:700; font-size:14px; }
   .also { color:var(--warn); }
+  .lab { font-size:12px; font-weight:700; letter-spacing:.04em; padding:1px 7px; border-radius:6px; border:1px solid;
+         color:var(--info); }
+  .lab-new { color:var(--rec); } .lab-back, .lab-changed { color:var(--warn); } .lab-unknown { color:var(--dim); }
+  .labline { margin:4px 0 0; font-size:13px; white-space:pre-wrap; overflow-wrap:anywhere; }
   .q { margin:6px 0 10px; font-size:16px; white-space:pre-wrap; }
   .opt { display:flex; width:100%; text-align:left; gap:10px; align-items:baseline; margin:6px 0; padding:9px 12px; }
   .opt .l { font-weight:700; min-width:1.2em; }
@@ -127,6 +131,42 @@ function badgeText(c) {
            failed: "relay FAILED" }[c.badge] || c.badge;
 }
 
+// Issue #1052: what the human already did with a call, worded by the hub (lib/fleet_call_labels.py). An older hub sends none.
+function label(l) { return l && l.label ? el("span", { class: "lab lab-" + l.kind, text: l.label }) : null; }
+function labelLine(l) { return l && l.line ? el("div", { class: "labline", text: l.line }) : null; }
+
+// Issue #1052: a call counts as shown when it was on screen, in a visible tab, for a second. It is reported once until
+// it leaves the screen, however often render() rebuilds its card. ui/src/calls/onScreen.ts is the same rule in React.
+const SHOWN_MS = 1000;
+const stay = new Map();  // "id version" on screen now -> its timer, or null once reported
+let inView = null;
+function leave(key) { clearTimeout(stay.get(key)); stay.delete(key); }
+function watchCards() {
+  if (inView) inView.disconnect();
+  inView = null;
+  const cards = new Map(), seen = new Set();
+  if (document.visibilityState === "visible" && window.IntersectionObserver)
+    for (const c of state ? state.open : []) { const n = $(c.id); if (n && c.pickVersion) cards.set(n, { id: c.id, version: c.pickVersion }); }
+  const keyOf = (c) => c.id + " " + c.version;
+  const drawn = new Set([...cards.values()].map(keyOf));
+  for (const key of [...stay.keys()]) if (!drawn.has(key)) leave(key);
+  if (!cards.size) return;
+  inView = new IntersectionObserver((entries) => {
+    for (const e of entries) {  // half of the card, or half of the window for a card taller than that
+      if (e.isIntersecting && (e.intersectionRatio >= .5 || e.intersectionRect.height >= innerHeight / 2)) seen.add(e.target);
+      else seen.delete(e.target);
+    }
+    for (const [n, c] of cards) {
+      const key = keyOf(c);
+      if (!seen.has(n)) leave(key);
+      else if (!stay.has(key)) stay.set(key, setTimeout(() => { stay.set(key, null);
+        api("/api/shown", { calls: [c] }).catch(() => {}); }, SHOWN_MS));
+    }
+  }, { threshold: Array.from({ length: 21 }, (_, i) => i / 20) });
+  for (const n of cards.keys()) inView.observe(n);
+}
+document.addEventListener("visibilitychange", watchCards);
+
 // The WATCH source badge and link (2.4, phase 7). A url is a link only when it is http(s); WATCH text is data.
 function safeUrl(u) { return (typeof u === "string" && /^https?:\/\//i.test(u)) ? u : null; }
 function srcBadge(w) {
@@ -181,6 +221,8 @@ function card(c) {
         const updated = card(e.current);
         updated.appendChild(el("div", { class: "err", text: e.message }));
         node.replaceWith(updated);
+        state.open = state.open.map((o) => o.id === c.id ? e.current : o);
+        watchCards();
         return;
       }
       clear(status); status.appendChild(el("span", { class: "err", text: String(e.message) }));
@@ -188,13 +230,14 @@ function card(c) {
         node.classList.remove("done"); }
     }
   };
-  node.appendChild(el("div", { class: "top" },
+  node.appendChild(el("div", { class: "top" }, label(c.callLabel),
     el("span", { class: "id", text: c.id }), srcBadge(c.watch), el("span", { text: "from " + c.from }), fromBadge(c), el("span", { text: c.ago }),
     c.task ? el("span", { class: "badge b-task", text: "task: a yes forwards it to ROUTE" }) : null,
     c.alsoAskedBy.length ? el("span", { class: "also", text: "also asked by " + c.alsoAskedBy.join(", ") }) : null,
     (c.joinedWith || []).length
       ? el("span", { class: "also", text: "joined with " + c.joinedWith.join(", ") + ": one answer answers each" }) : null,
     c.dupIds.length ? el("span", { text: "(dups: " + c.dupIds.join(", ") + ")" }) : null));
+  const said = labelLine(c.callLabel); if (said) node.appendChild(said);
   if (c.watch && c.watch.ref) node.appendChild(el("div", { class: "src" }, srcLink(c.watch)));
   node.appendChild(el("div", { class: "q", text: c.question }));
   if (c.revSummary) node.appendChild(revBlock(c));
@@ -306,6 +349,7 @@ function render(s) {
   $("meta").textContent = s.openCount + " open, " + s.calledCount + " called, desk " + s.desk;
   for (const c of fresh) notify(c);
   first = false;
+  watchCards();
   if (location.hash && !pending._scrolled) { const t = document.querySelector(location.hash.replace(/[^#\w-]/g, ""));
     if (t) { t.scrollIntoView({ block: "center" }); pending._scrolled = true; } }
 }
@@ -332,7 +376,8 @@ async function loadRefresh() {
     const choose = (x) => async () => { try { await api("/api/refresh/choose", { id: r.id, choice: x }); loadRefresh(); } catch (e) { status.textContent = e.message; } };
     const conf = el("button", { text: "Confirm B", disabled: done || r.choice !== "B", onclick: async (ev) => {
       ev.target.disabled = true; try { await api("/api/refresh/confirm", { id: r.id }); loadRefresh(); } catch (e) { status.textContent = e.message; } } });
-    box.appendChild(el("div", { class: "card" }, el("div", { class: "top" }, el("span", { class: "id", text: r.id }), el("span", { text: "from " + r.from })),
+    const l = ((state ? state.open : []).find((c) => c.id === r.id) || {}).callLabel;
+    box.appendChild(el("div", { class: "card" }, el("div", { class: "top" }, label(l), el("span", { class: "id", text: r.id }), el("span", { text: "from " + r.from })), labelLine(l),
       el("div", { class: "ab" }, a, b),
       el("div", { class: "row" }, el("button", { text: "Keep A", disabled: done, onclick: choose("A") }),
         el("button", { text: "Use B", disabled: done, onclick: choose("B") }), conf), status));

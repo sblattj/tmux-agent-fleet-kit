@@ -114,10 +114,18 @@ def tools(ctx):
              "notify": bool(fleet_decisions.load_config().get("notify", True)), "retries": retries})
 
 
+def _labelled(ctx, rows):
+    """The cards of the open `rows`, each with its label (#1052): the shared one, null when it can't be made. Listing
+    them counts no showing; the client reports what was on screen (POST /decide/api/shown)."""
+    import fleet_call_shown
+    labels = fleet_call_shown.labels(rows, ctx.mesh.decisions(path=ctx.path("decisions.jsonl")))
+    return [dict(_card(r), callLabel=labels.get(r["id"])) for r in rows]
+
+
 def calls(ctx):
     """(200, {"decide", "calls": [...], "snoozed", "notify", "retries"}) per api-v1.md "Calls (DECIDE)". A store that
     tools() can't read costs the buttons, never the cards."""
-    out = {"decide": decide_desk(ctx), "calls": [_card(r) for r in open_rows(ctx)]}
+    out = {"decide": decide_desk(ctx), "calls": _labelled(ctx, open_rows(ctx))}
     try:
         cards, extra = tools(ctx)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:

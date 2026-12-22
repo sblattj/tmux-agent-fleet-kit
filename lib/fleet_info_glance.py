@@ -37,6 +37,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import fleet_call_shown  # noqa: E402
 import fleet_info_pane_errors as errors  # noqa: E402
 
 COST_EVERY = 900        # seconds between cost doctor runs
@@ -222,7 +223,7 @@ def recs(m):
         posts = bool(rec and c.get("recPosts", True))
         # Q1330: Take all takes only what the kit's own batch would (lc's cheap flag: no unchecked claims, not urgent,
         # no option that posts), and never a rec whose own words or impact post (recPosts)
-        rows.append({"id": cid, "rec": rec, "text": text, "posts": posts, "impact": bool(impact),
+        rows.append({"id": cid, "label": fleet_call_shown.lead(c), "rec": rec, "text": text, "posts": posts, "impact": bool(impact),
                      "take": bool(rec and not posts and c.get("cheap") is True)})
     take = ["%d%s" % (_num(r["id"]), r["rec"]) for r in rows if r["take"]]
     return {"rows": rows, "stale": stale_ids, "take": take, "held": [r["id"] for r in rows if r["rec"] and not r["take"]],
@@ -246,7 +247,7 @@ def recs_lines(m, width, cap=None):
     for x in rows:
         pre = ("! " if x["posts"] else "  ") + x["id"].ljust(id_w) + "  "
         kind = "bad" if x["posts"] else "dim" if not x["rec"] else None
-        out += [Line(ln, kind) for ln in wrap(x["text"], width, len(pre), pre)]
+        out += [Line(ln, kind) for ln in wrap(x["label"] + x["text"], width, len(pre), pre)]
     if more:
         out.append(Line("  +%d more recs (c: the calls)" % more, "dim"))
     elif r["stale"]:
@@ -899,6 +900,7 @@ def _glance(m, width, st, gl, caps):
             left = "%s %s  %s" % (">" if sel == "lane:" + p["name"] else "*", p["name"].ljust(name_w), c["id"])
             if len(p["calls"]) > 1:
                 left += " +%d" % (len(p["calls"]) - 1)
+            left += "  " + c["label"] if c.get("label") else ""
             if not narrow:
                 left += "  " + (c.get("question") or "").replace("\n", " ")
             out.append(Line(lr(left, age(p.get("ageSecs")), width), "wait", "lane:" + p["name"]))

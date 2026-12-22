@@ -7,13 +7,16 @@ import type { AnswerBody, Call, CallTools } from "../api/types";
 import { withVersion } from "../api/types";
 import { callVersion, useDraft } from "../compose/drafts";
 import { errorNote, unsentNote } from "../compose/errorNote";
+import { LabelLine, LabelTag } from "./CallLabel";
 import { CallToolbar } from "./CallToolbar";
+import { useOnScreen } from "./onScreen";
 import "./calls.css";
 
 export function Card(p: { call: Call; api: Api }): JSX.Element {
   // The half-typed answer, its send and its note outlive the card (#992). A snooze does not: the card comes back unlocked.
   const draft = useDraft(p.api, "call:" + p.call.id);
   const { text, patch } = draft;
+  const seen = useOnScreen<HTMLElement>(p.call.id, p.call.version);
   const [snoozing, setSnoozing] = useState(false);
   const [snoozeNote, setSnoozeNote] = useState<typeof draft.note>(null);
   const note = snoozeNote ?? draft.note;
@@ -47,8 +50,9 @@ export function Card(p: { call: Call; api: Api }): JSX.Element {
     }
   };
   return (
-    <article className="call-card" data-call={p.call.id} aria-label={`call ${p.call.id}`}>
+    <article ref={seen} className="call-card" data-call={p.call.id} aria-label={`call ${p.call.id}`}>
       <header>
+        <LabelTag label={p.call.callLabel} />{" "}
         <strong>{p.call.id}</strong> <span className="muted">from {p.call.from}</span>
         {p.call.sourceTag && <span className="call-source"> [{p.call.sourceTag}]</span>}
         {p.call.ageText && (
@@ -59,6 +63,7 @@ export function Card(p: { call: Call; api: Api }): JSX.Element {
           </span>
         )}
       </header>
+      <LabelLine label={p.call.callLabel} />
       {p.call.subject && <div className="call-subject muted">subject: {p.call.subject}</div>}
       {p.call.policy && (
         // #552: the policy row only prefilled the rec; the human still picks

@@ -98,12 +98,14 @@ import shutil
 import signal
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import fleet_call_shown  # noqa: E402
 import fleet_desks_retired  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_owed  # noqa: E402
@@ -384,7 +386,21 @@ def open_cards(include_snoozed=False):
         card.update(stale_fields(prim))
         cards.append(card)
     cards.sort(key=lambda c: (c.get("at") or "", _idnum(c["id"])), reverse=True)
+    labels = fleet_call_shown.labels([rows[c["id"]] for c in cards if c["id"] in rows], list(rows.values()))
+    for card in cards:  # issue #1052: after pickVersion, which a label must never move
+        card["callLabel"] = labels.get(card["id"])
     return cards, n_snoozed
+
+
+def shown_rows(versions):
+    """Issue #1052: the store rows of `versions` ({id: the version drawn}) that are still open at that version."""
+    rows, calls = _rev_rows(), all_calls()
+    wanted = {cid: v for cid, v in versions.items() if cid in rows and calls.get(cid, {}).get("open")}
+    found = [cid for cid, v in wanted.items() if mesh.decision_version(rows[cid]) == v]
+    if len(found) < len(wanted):  # a card's own version; building every card is slow, and a list's row never needs it
+        found += [c["id"] for c in open_cards(include_snoozed=True)[0]
+                  if c["id"] not in found and wanted.get(c["id"]) == c["pickVersion"]]
+    return [rows[cid] for cid in found]
 
 
 def _rev_rows():
@@ -1271,7 +1287,7 @@ def parse_duration(s):
 
 
 def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, source=None, send_approval=None,
-        summary=None):
+        summary=None, follow_up_to=None):
     mesh.side_refuse("open")  # a side run asks through its parent lane, never the desk (issue #12)
     if not force_new and send_approval is None:
         try:
@@ -1300,6 +1316,8 @@ def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, sour
         args["allow"] = allow
     if summary:
         args["summary"] = summary
+    if follow_up_to:
+        args["followUpTo"] = follow_up_to
     res = mesh.t_decision_open(args)
     out.write(res + "\n")
     out.flush()
@@ -2938,6 +2956,11 @@ def make_handler(token, hub, allowed_hosts):
                     if getattr(self.server, "closing", False):  # the server is stopping: let server_close join us
                         return
                     if v != seen:
+                        if seen == -1:  # issue #1052: labels move with time too: start from a read, not the last push
+                            try:
+                                payload = json.dumps(snapshot())
+                            except Exception as e:  # a half-written file: the last push will do
+                                mesh.log("decisions-ui snapshot error: %s" % e)
                         self.wfile.write(("event: state\ndata: %s\n\n" % payload).encode("utf-8"))
                         seen = v
                     else:
@@ -2959,6 +2982,8 @@ def make_handler(token, hub, allowed_hosts):
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
             path = urllib.parse.urlsplit(self.path).path
+            if path == "/api/shown":  # issue #1052: no hub.tick(), so a count never redraws the page that sent it
+                return self._send(200, {"ok": True, "counted": fleet_call_shown.count(body.get("calls"))})
             try:
                 if path == "/api/pick":
                     res = pick(body.get("id"), option=body.get("option"), text=body.get("text"),
@@ -3074,12 +3099,15 @@ class Tui:
     def __init__(self, out):
         self.out, self.cursor = out, 0
         self.shown = []
+        self.width, self.moved = 78, None  # moved: the call the human's last key moved to (issue #1052)
 
     def cards(self):
         return open_cards()[0]
 
     def render_card(self, c, sel):
-        lines = ["%s %s  from %s%s  %s%s" % (">" if sel else " ", c["id"], c["from"],
+        label = textwrap.wrap(_queue_plain(fleet_call_shown.full(c)), max(20, getattr(self, "width", 78)),
+                              initial_indent="> " if sel else "  ", subsequent_indent="    ")
+        lines = label + ["%s %s  from %s%s  %s%s" % (">" if sel and not label else " ", c["id"], c["from"],
                                             ("  [%s]" % c["sourceTag"]) if c.get("sourceTag") else "", c["ago"],
                                             ("   also asked by: " + ", ".join(c["alsoAskedBy"])) if c["alsoAskedBy"]
                                             else "")]
@@ -3137,6 +3165,17 @@ class Tui:
                 ("  learned %s" % r["learned"]) if r.get("learned") else ""))
         return lines
 
+    def moved_to(self, lines):
+        """Issue #1052: the card to count, once: the human's key moved to it and `lines`, what fits on the screen, show
+        it down to its question. The screen draws every card each second; drawing one counts nothing."""
+        moved, self.moved = self.moved, None
+        c = self.current()
+        if not moved or not c or c["id"] != moved:
+            return None
+        card = self.render_card(c, True)
+        head = card[:card.index("    " + c["question"]) + 1]
+        return c if any(lines[i:i + len(head)] == head for i in range(len(lines))) else None
+
     def current(self):
         cards = self.shown
         if not cards:
@@ -3156,12 +3195,12 @@ class Tui:
         try:
             if key in ("q", "quit"):
                 return None
-            if key in ("j", "down"):
-                self.cursor += 1
-                return self.screen()
-            if key in ("k", "up"):
-                self.cursor = max(0, self.cursor - 1)
-                return self.screen()
+            if key in ("j", "down", "k", "up"):
+                self.cursor = max(0, self.cursor + (1 if key in ("j", "down") else -1))
+                lines = self.screen()
+                now = self.current()
+                self.moved = now["id"] if now and (not c or now["id"] != c["id"]) else None
+                return lines
             if key == "?":
                 return HELP.split("\n")
             if key == "v":
@@ -3200,6 +3239,11 @@ class Tui:
         except (ValueError, PermissionError) as e:  # AlreadyAnswered and NotFound are ValueErrors too
             return ["error: %s" % e]
         return ["unknown key %r; ? for help" % key]
+
+
+def _queue_plain(text):
+    from fleet_decide_queue import plain
+    return plain(text)
 
 
 def tui_plain(stdin, out):
@@ -3278,6 +3322,7 @@ def tui_curses(one=False):
         t = Tui(None)
         msg, view = ["? for help"], "open"
         while True:
+            t.width = max(20, scr.getmaxyx()[1] - 1)
             lines = t.called_lines() if view == "called" else t.screen()
             if one and view == "open":  # popup mode: the newest call only
                 cards = t.shown
@@ -3292,6 +3337,9 @@ def tui_curses(one=False):
                 except curses.error:
                     pass
             scr.refresh()
+            on_screen = t.moved_to([] if one or view != "open" else (lines + [""] + msg)[:h - 1])
+            if on_screen:
+                fleet_call_shown.count_moved(on_screen)
             ch = scr.getch()
             if ch == -1:
                 continue
@@ -3455,6 +3503,9 @@ def main(argv):
             return tui_curses(one="--one" in rest)
         if cmd == "pick":
             human_only("answer calls")
+            import fleet_call_labels
+            if fleet_call_labels.reached_human():
+                fleet_call_labels.record([], typed=True)
             mesh.check_no_quiz()
             need_id(cmd, rest)
             if not rest:
@@ -3684,12 +3735,12 @@ def main(argv):
                                                 h.get("question"), h.get("verbatim")))
             return 0
         if cmd == "ask":
-            usage = "usage: ask \"<question>\" [--options a,b] [--wait] [--timeout 30m] [--source S] [--send-approval true|false] [--summary S]"
+            usage = "usage: ask \"<question>\" [--options a,b] [--wait] [--timeout 30m] [--source S] [--send-approval true|false] [--summary S] [--follow-up-to Q12]"
             if not rest:
                 raise ValueError(usage)
             mesh.check_question(rest[0])  # issue #610: refuse an empty or flag-only question before anything runs
             q, opts, allow, wait, timeout, new, src = rest[0], [], None, False, 1800.0, False, None
-            send_approval, summary = None, None
+            send_approval, summary, parent = None, None, None
             i = 1
             while i < len(rest):
                 f = rest[i]
@@ -3714,12 +3765,16 @@ def main(argv):
                 elif f == "--summary" and i + 1 < len(rest):
                     summary = mesh.clean_summary(rest[i + 1])
                     i += 2
+                elif f == "--follow-up-to" and i + 1 < len(rest):
+                    parent = rest[i + 1]
+                    i += 2
                 elif f == "--send-approval" and i + 1 < len(rest) and rest[i + 1] in ("true", "false"):
                     send_approval = rest[i + 1] == "true"
                     i += 2
                 else:
                     raise ValueError("unknown or invalid ask flag %s" % f)
-            return ask(q, opts, allow, wait, timeout, new, source=src, send_approval=send_approval, summary=summary)
+            return ask(q, opts, allow, wait, timeout, new, source=src, send_approval=send_approval, summary=summary,
+                       follow_up_to=parent)
         if cmd == "report":
             need_id(cmd, rest)
             if len(rest) < 2 or rest[1] not in ("ok", "fail"):

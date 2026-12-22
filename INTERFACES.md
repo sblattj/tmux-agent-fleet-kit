@@ -776,7 +776,7 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
   labelled `mesh Q<n>` with the same asker, under another id), unrowed (desk item with no row) and dupid; `--apply`
   copies both stores and the log to `$FLEET_STATE/archive/doctor-<ts>/`, re-keys twins (old id into `aliases` of both,
   old text into `short`), writes rows for unrowed items under their own ids, closes ghosts from the desk answer,
-  reopens stale rows (answer kept in `earlierAnswers[]`; a row with status `overtaken` closes the desk item instead), takes dropped rows onto the desk, then runs `fleet-goal check`.
+  reopens stale rows (answer kept in `earlierAnswers[]` as `{answer, answeredAt, reopenedAt, status, why}`, #1052; a row with status `overtaken` closes the desk item instead), takes dropped rows onto the desk, then runs `fleet-goal check`.
 - A call = a `decisions.jsonl` row and/or a desk goal `openCalls[]` item (or legacy `openForHuman[]`) with the same id
   (or one of the row's `aliases`); open only while every store
   that has it says `open`. Open calls with the same normalized question (`fleet_mesh._norm`) form one card: the oldest id
@@ -833,11 +833,20 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
   question, b:{kind, quote, text, at, source}, choice, state}], ungrounded, errors}`.
 - `decisions-queue.json`: `{slots: [id|null, id|null]}` records the quiet pane's two positions. Calls remain in
   `decisions.jsonl`; the renderer resolves each position against the current open rows.
+- `decisions-shown.json` (#1052): `{since, typed, calls: {id: {n, rev, at, before: {n, rev}}}}`, which calls were really
+  shown to the human. `n` counts the showings of version `rev`, `at` is the newest counted one, `before` is the state
+  before it, `since` is when counting began and `typed` when the human last typed at the desk or ran a list. Drawing the
+  same version again within 30 minutes adds nothing. The desk's cards, which also redraw on a wake, add a showing only
+  for a new version or within 10 minutes of `typed`. A record not shown for 90 days is dropped. It is never in the row,
+  so a showing changes no version or receipt. `lib/fleet_call_labels.py` is the only reader and writer:
+  `labels(rows, store_rows)` gives each call's `{kind: new|seen|changed|back|follow-up|unknown, label, short, line}`,
+  `record(rows, redraw=, typed=)` counts a draw. `FLEET_NOT_SHOWN=1` keeps a caller that polls from being counted.
 - `decisions-ui.json` (config): `{port: 7340, notify, notifyCommand: [argv with {title} {body} {url} {id}],
   copyOrchestrator: false, quietQueue: true, refreshSources: [{kind: jsonl|file|command|candidates, path|run, label}],
   intakeNotOurs: mark|fyi|drop (default mark, #821), intakeIdentities: [extra logins that are the human]}`.
 - HTTP: `GET /`, `/refresh`, `/api/state`, `/api/refresh`, `/events` (SSE, `event: state`) need `?t=` or `X-Fleet-Token`;
-  `POST /api/pick {id, option|text, kind?, refuse?}`, `/api/retry {id}`, `/api/snooze {id, when?|minutes?}` (default 1d, #859), `/api/refresh`,
+  `POST /api/pick {id, option|text, kind?, refuse?}`, `/api/retry {id}`, `/api/snooze {id, when?|minutes?}` (default 1d, #859),
+  `/api/shown {calls: [{id, version}]}` (the calls that were on screen, #1052), `/api/refresh`,
   `/api/refresh/choose {id, choice}`, `/api/refresh/confirm {id}` need the `X-Fleet-Token` header (a `?t=` query is not
   enough). Wrong or missing token, a Host other than `127.0.0.1:P` / `localhost:P` / `[::1]:P`, or a foreign `Origin` ->
   403. Already answered -> 409.
@@ -967,6 +976,8 @@ Kept rows are stored as the row's `verified`. `fleet_mesh.unchecked_claims(row)`
 anything else refuses the call (issue #63).
 
 Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
+- `decision_open` also takes `followUpTo?: ID` (#1052; CLI: `fleet decisions ask --follow-up-to ID`): the answered call
+  this one grew out of. Refused, with nothing written, when no such call exists or it isn't answered.
 - Joined calls (#445, `fleet_mesh._joinable`): a lane's `decision_open` with the same question, options, claims and rev as an
   open lane call adds the lane to that call's `askers` instead of making a row, unless the text points at the asker's own
   context (I, my, this branch, ...). `askers` and `pendingNotices` are not part of `pickVersion`. The answer goes to every

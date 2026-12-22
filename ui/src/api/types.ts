@@ -148,6 +148,24 @@ export interface Call {
   allow?: string[];
   /** #989: send it back with the answer; the hub refuses (409 stale_version) if the call changed. Missing on an older hub. */
   version?: string | null;
+  /** #1052: what the human already did with this call; null when it can't be made, absent from an older hub */
+  callLabel?: CallLabel | null;
+}
+
+/** #1052: the hub's own words (lib/fleet_call_labels.py), drawn as they are */
+export interface CallLabel {
+  kind: "back" | "changed" | "seen" | "follow-up" | "unknown" | "new";
+  label: string;
+  /** for a list with one line per call */
+  short: string;
+  /** why, in one line; null for a new call */
+  line: string | null;
+}
+
+/** #1052: a call that was on screen, and the version that was drawn */
+export interface ShownCall {
+  id: string;
+  version: string;
 }
 
 /** #552: a pr-policy.json row matched at open. It only moved the rec; nothing posts until the human picks. */
