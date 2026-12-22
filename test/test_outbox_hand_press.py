@@ -875,6 +875,24 @@ class Ends(Hand):
                 self.answer(n, "not sent")
                 self.is_free("b")
 
+    def test_08_refused_adapter_report_uses_the_verified_text(self):
+        for posted, answer in (("Different words.", "sent"), (TEXT, "not sent")):
+            with self.subTest(answer):
+                self.tearDown(), self.doCleanups(), self.setUp()
+                self.whosaid({"id": "a", "thread_id": THREAD, "text": TEXT})
+                n = self.approve_shown("a")
+                self.expire("a")
+                out = self.press("a", posted, rc=1)
+                self.assertIn("expired", out)
+                self.draft("b", posted)
+                self.is_held(n, "preview", "b")
+                if answer == "sent":
+                    self.assertNotIn("or not sent", out)
+                    self.assertNotEqual(self.say("not sent %s" % n)[0], 0)
+                    self.is_held(n, "preview", "b")
+                self.answer(n, answer)
+                self.shown("b")
+
     def test_08_repeated_refusal_keeps_readback(self):
         n = self.approved()
         self.expire("a")

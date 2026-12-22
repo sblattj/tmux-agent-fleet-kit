@@ -403,11 +403,11 @@ def close(d, mid, key):
 
 # ---- a press reported without hand-begin ----------------------------------------------------------------------
 
-def report(d, m, said):
+def report(d, m, said, verified_text=None):
     """hand-sent was refused but the press was made: hold the text. The label to answer, and whether `not sent` answers."""
     journal = journal_rows()
     ap = next((r for r in reversed(journal) if r["id"] == m["id"] and r.get("version")), None)
-    text = local_text(m)
+    text = verified_text if verified_text is not None else local_text(m)
     keys, other = set(text_keys(text)) if text is not None else set(), {}
     if (said or "").strip():
         keys.update(text_keys(said))

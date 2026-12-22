@@ -3737,14 +3737,16 @@ def press_not_recorded(mid, said=None):
     """OUTBOX reports a press it already made, so every refusal says what that means: the message is out. Its text is held
     (fleet_outbox_hand) until the human answers or the post is found, whatever made the refusal; while the approval still
     counts, the sent N question is opened too, which holds OUTBOX's send."""
+    checked = {}
     try:
-        yield
+        yield checked
     except Fail as e:
-        e.args = ("%s. The message is already posted, so do not send it again%s" % (e, hold_after_press(mid, said)),)
+        held = hold_after_press(mid, said, checked.get("text"))
+        e.args = ("%s. The message is already posted, so do not send it again%s" % (e, held),)
         raise
 
 
-def hold_after_press(mid, said=None):
+def hold_after_press(mid, said=None, verified_text=None):
     """Hold the text of a press that couldn't be recorded, and say how the hold ends; "" when nothing needs or takes one."""
     try:
         with Locked():
@@ -3752,7 +3754,7 @@ def hold_after_press(mid, said=None):
             m = d.get(mid) or {}
             if not m or m.get("state") in ("sent", UNCLEAR):
                 return ""  # sent, or already held by its own spent approval
-            label, both = hand.report(d, m, said)
+            label, both = hand.report(d, m, said, verified_text)
             live = m.get("state") in READY and living.live_approval(m, read_send_approvals(mid))
             if live and fresh(live.get("at")):
                 if not sent_ask(m, ageless=True):
@@ -3820,8 +3822,9 @@ def cmd_hand_sent(a):
             opened = hand.open_row(d, a.id)
     after = ("it isn't recorded as sent. A send no live send N covers is the human's to record: tell DECIDE, and the "
              "human types sent N for its card")
-    with press_not_recorded(a.id, said), checked_payload(a.id, cfg, "show" if opened else "hand-sent") as (
+    with press_not_recorded(a.id, said) as checked, checked_payload(a.id, cfg, "show" if opened else "hand-sent") as (
             d, m, (binding, approved_text, _files, fingerprint)):
+        checked["text"] = approved_text  # adapter drafts have no local body when the approval is refused
         if opened:  # hand-begin made the checks and spent the approval before the press
             opened, ap = hand.begun(d, a.id)
         else:
