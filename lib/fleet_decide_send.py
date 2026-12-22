@@ -446,6 +446,8 @@ def describe(mid, m, approvals, blocked, cfg):
         entry["cardCopied"] = True
     if m["state"] == "sent":
         # A send recorded on a person's word can be undone with not sent N (#619); say whose word it was.
+        if ob.posted_copies(m):
+            entry.update(copiesPosted=ob.posted_copies(m), where=ob.where(m))
         return {**entry, "state": "sent", "sentBy": m.get("sentBy")} if ob.fresh(m.get("sentAt")) else None
     if ob.sent_ask(m, ageless=True):
         entry["sentAsk"] = True
@@ -550,6 +552,8 @@ def cmd_status(a):
         return 0
     for entry in entries:
         state = entry["state"] + (", until " + entry["until"] if entry.get("until") else "")
+        if entry.get("copiesPosted"):
+            state += " %d times; delete the extra copies in the %s" % (entry["copiesPosted"], entry["where"])
         if entry.get("notSent"):
             state += "; not sent, nothing typed" + (": one retry left" if entry["state"] == "approved" else "")
         if entry.get("stopped"):

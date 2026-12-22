@@ -798,6 +798,8 @@ class FleetTests(unittest.TestCase):
                 if state == "sent":
                     self.assertIn("went out 2 times", out)
                     self.assertEqual(row["flag"], "posted 2 copies")
+                    self.assertIn("sent 2 times: delete the extra copies", self.run_fleet("ll", "--all"))
+                    self.assertIn("sent 2 times; delete the extra copies in the chat", self.run_fleet("status"))
                     self.assertIsNone(row.get("messageId"))
                 self.run_fleet("send", draft, desk="outbox", rc=1)
                 self.assertEqual((self.root / "dispatches").read_text().splitlines().count(draft), 1)

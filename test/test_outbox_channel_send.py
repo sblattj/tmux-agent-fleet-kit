@@ -482,6 +482,9 @@ class ChannelSend(LivingBase):
             "of the message. Check the channel before taking any further action"})
         self.send("d", rc=None)
         self.assertEqual(self.row("d")["state"], "sent")
+        self.assertIn("sent 2 times: delete the extra copies", self.fleet("ll", "--all"))
+        self.assertIn("sent 2 times; delete the extra copies in the channel", self.fleet("status"))
+        self.assertIn("It went out 2 times; delete the extra copies in the channel", self.inbox("DECIDE", "result")[-1])
         self.send("d", rc=None)
         self.assertEqual(len(self.rows("presses")), 1)
 

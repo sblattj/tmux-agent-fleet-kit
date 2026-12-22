@@ -1499,8 +1499,20 @@ RESTAGE = (("changed-since-staged", "hold: changed since staged; stage it again"
 DAMAGED_REC = "hold: damaged row; fleet outbox show ID says where"
 
 
+def posted_copies(m):
+    """N >= 2 when whosaid said this sent draft is there N times, else None. The flag goes with that very send."""
+    n = m.get("copiesPosted")
+    return n if type(n) is int and n > 1 and m.get("state") == "sent" and m.get("flag") == "posted %d copies" % n else None
+
+
+def where(m):
+    return "channel" if m.get("channelTarget") else "chat"
+
+
 def rec_line(m, entry, fl):
     st = m.get("state")
+    if posted_copies(m):  # a plain "sent" would hide a double post
+        return "sent %d times: delete the extra copies" % posted_copies(m)
     if st == "sent":
         return "none: sent"
     if st == "dropped":
@@ -3573,9 +3585,9 @@ def cmd_send(a):
     if rc == 0 or copies:
         living.close_in_whosaid(a.id, mid)
     if copies:
-        print("WARN sent %s, but it went out %d times; it is not sent again, so delete the extra copies in the chat"
-              % (a.id, copies))
-        desk.tell_decide(ap, "sent", "It went out %d times; delete the extra copies in the chat" % copies)
+        print("WARN sent %s, but it went out %d times; it is not sent again, so delete the extra copies in the %s"
+              % (a.id, copies, where(m)))
+        desk.tell_decide(ap, "sent", "It went out %d times; delete the extra copies in the %s" % (copies, where(m)))
         return 0
     landed = None
     if rc == 0 and check is not None:  # issue #778: ask the chat app whether it really landed
