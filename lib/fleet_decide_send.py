@@ -721,6 +721,12 @@ def sent_route(words, state_dir, call_showing):
                 "version": d["version"], "run": ["fleet", "outbox", "mark-sent", d["id"], "--version", d["version"],
                                                  "--confirmed"], "note": ""}
     if number is not None:
+        # Numbers are never reused, so two drafts with one number mean a damaged list, whatever state the other is in.
+        digits = int(re.match(r"[0-9]+", number)[0])
+        same = [d["id"] for d in found["drafts"] if type(d.get("number")) is int and d["number"] == digits]
+        if len(same) > 1:
+            raise ValueError("The draft list is damaged: %s have the same card number %d, so nothing was recorded."
+                             % (" and ".join(same), digits))
         kept = hold_route(words, found, number, arrived)
         if isinstance(kept, dict):
             return kept
@@ -768,12 +774,6 @@ def sent_route(words, state_dir, call_showing):
         if not asked:
             raise ValueError("No copied, unclear or approved draft is shown as %s, so nothing was recorded. Run fleet "
                              "outbox status, then show its card." % number)
-        # Numbers are never reused, so two drafts with one number mean a damaged list, whatever state the other is in.
-        digits = int(re.match(r"[0-9]+", number)[0])
-        same = [d["id"] for d in found["drafts"] if type(d.get("number")) is int and d["number"] == digits]
-        if len(same) > 1:
-            raise ValueError("The draft list is damaged: %s have the same card number %d, so nothing was recorded."
-                             % (" and ".join(same), digits))
     draft = asked[0]
     canonical = "%s %s" % ("sent" if arrived else "not sent", tag(draft))
     if draft["state"] == "unclear" and draft.get("attempt"):

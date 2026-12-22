@@ -588,6 +588,9 @@ def cmd_hold_answer(a):
             ob.set_state(m, "sent")
             m.update(sentAt=ob.iso(), sentBy=by, sentProof="confirmed")
             m.pop("sentAsk", None)
+        elif changed and r["reason"] == "copied":
+            # The copy card can still answer sent N. The old send approval cannot be reused.
+            ob.living.new_revision(m)
         elif changed:
             fresh_start(m)
         if changed:

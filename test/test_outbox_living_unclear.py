@@ -516,7 +516,11 @@ class Living(LivingBase):
                     out, _ = self.card(mid)
                     number = self.label
                     self.assertIn("If you already pasted and sent it, type sent %s instead" % number, out)
-                self.assertIsNone(self.typed("not sent %s" % number)["run"])
+                hold, = [r for r in json.loads((self.odir / "holds.json").read_text()) if r["id"] == mid]
+                answer = self.typed("not sent %s" % number)
+                self.assertEqual((answer["label"], answer["run"]), (str(number), [
+                    "fleet", "outbox", "hold-answer", mid, "not-sent", "--hold", hold["key"]]))
+                self.assertEqual((self.sent(), self.row(mid).get("sentAt")), ([], None))
                 self.assertEqual(self.row(mid)["state"], "verified")
                 self.typed("sent %s" % number, run_rc=3)  # #619: the kit asks first, and records on the confirm
                 self.assertEqual(self.row(mid)["state"], "verified")
