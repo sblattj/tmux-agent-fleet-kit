@@ -1,7 +1,7 @@
 // One call or draft over the chat, above the message box (#989). At the top the whole text; next to the box a short
 // version with the options and the recommended one. A quick look (`kept` false) has no button at all. Once kept open, an
 // option answers with the version on screen, so the hub refuses a call that changed since, and one version is answered
-// once (answers.ts). A draft has no way to be sent from here: its button only writes "send N" in the box.
+// once (answers.ts). A draft has no way to be sent from here: one button only writes "send N" in the box, the other puts the draft away for a day.
 import { useEffect, useRef, useState, type JSX, type ReactNode, type Ref } from "react";
 import { isUnsupported } from "../../api/client";
 import type { Call, CallOption, DecisionRow, DraftRow, DraftText } from "../../api/types";
@@ -26,6 +26,8 @@ export interface ItemViewProps {
   onClose(): void;
   post: Post;
   onSnooze(id: string): Promise<{ snoozedUntil: string }>;
+  /** missing on a hub that can't snooze a draft */
+  onSnoozeDraft?(id: string): Promise<{ snoozedUntil: string }>;
   readDraft(id: string): Promise<DraftText>;
   /** put "Q901:" in front of the box's text; false when it already names something else */
   onAddress(name: string): boolean;
@@ -285,6 +287,15 @@ function useDraftText(d: DraftRow, v: ItemViewProps): Read {
 function Draft(p: { draft: DraftRow; gone: boolean; view: ItemViewProps }): JSX.Element {
   const { draft: d, view: v } = p;
   const [left, setLeft] = useState(false);
+  const [snooze, setSnooze] = useState<{ busy: boolean; failed: string | null }>({ busy: false, failed: null });
+  const putAway = async (run: NonNullable<ItemViewProps["onSnoozeDraft"]>) => {
+    setSnooze({ busy: true, failed: null });
+    try {
+      await run(d.id); // it closes this view
+    } catch (e) {
+      setSnooze({ busy: false, failed: errorNote(e) });
+    }
+  };
   const whole = useDraftText(d, v);
   const t = whole.text?.withheld ? null : whole.text;
   // Only the number of the card that shows this very text may be typed from here. An older hub knows just the row's.
@@ -333,8 +344,18 @@ function Draft(p: { draft: DraftRow; gone: boolean; view: ItemViewProps }): JSX.
             </button>
           )}
           <Address name={`draft ${d.id}`} label="Write about this draft" view={v} />
+          {v.onSnoozeDraft && (
+            <button type="button" className="item-quiet" disabled={snooze.busy} onClick={() => void putAway(v.onSnoozeDraft!)}>
+              Snooze 1d
+            </button>
+          )}
           {left && <span className="item-warn">Your own words are in the box, so it was left alone.</span>}
         </div>
+      )}
+      {snooze.failed && (
+        <p className="item-warn" role="status">
+          {snooze.failed}
+        </p>
       )}
       {!p.gone && t && !fill && !copy && <p className="item-dim">Can't be sent yet: {t.cardWhy ?? "it has no card"}.</p>}
       {fill && <p className="item-dim">Nothing here sends it. It goes out only when you type {fill} and press Enter.</p>}

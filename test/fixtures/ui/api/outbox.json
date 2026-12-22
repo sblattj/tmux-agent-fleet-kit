@@ -5,6 +5,7 @@
  "loading": false,
  "stale": false,
  "error": null,
+ "snoozed": 1,
  "drafts": [
   {
    "id": "draft-demo-1",

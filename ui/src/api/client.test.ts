@@ -59,6 +59,14 @@ describe("createApi", () => {
     expect(f.seen.every((s) => header(s, "X-Fleet-Token") === "tok123")).toBe(true);
   });
 
+  test("#1054: a draft's snooze posts to its own route, the id as one path part", async () => {
+    const f = fakeFetch([json({ ok: true, id: "a:b", snoozedUntil: "2026-12-02T14:02:00Z" })]);
+    await createApi("http://127.0.0.1:7343/", "tok123", f.fetch).snoozeDraft("a:b", "1d");
+    expect(f.seen.map((s) => [s.init?.method, s.url, JSON.parse(String(s.init?.body))])).toEqual([
+      ["POST", "http://127.0.0.1:7343/api/v1/outbox/a%3Ab/snooze", { when: "1d" }],
+    ]);
+  });
+
   test("a 304 returns the cached body and sends If-None-Match", async () => {
     const body = { rev: "r1", desks: {}, lanes: [] };
     const f = fakeFetch([json(body, 200, { ETag: '"r1"' }), new Response(null, { status: 304 })]);

@@ -1452,6 +1452,14 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   `hold: old approval; waits on a new card in DECIDE`; `ready: the human's send N in DECIDE`; `hold: waits on DECIDE's
   card number`; `hold: can't be read; fleet outbox show ID`. A send word is named only with DECIDE, since the table prints
   in OUTBOX's pane (#590). Reading the recs loads `approvals.jsonl` and `outbox.json` once and writes nothing.
+- `fleet outbox snooze ID [WHEN] [--json]`, `fleet outbox unsnooze ID [--json]` (#1054, lib/fleet_outbox_snooze.py; the human
+  or DECIDE): WHEN as for `fleet decisions snooze`, default 1d, a bare number is minutes. `--typed` (DECIDE's `snooze draft N`)
+  reads ID as a card label first. JSON: `{ok, id, snoozedUntil}`, `{ok, id, line}`. The ledger row gets `snooze: {until, at,
+  token, by, number, letter, replies}`; its state stays. Under the ledger lock it marks unused approvals `voided`, drops
+  `sendPreview` and gives a new `sendRevision`. Exit 1 while a send runs or is unclear, with a sent question open, or with
+  damaged approvals. Until the time, `stage`, `copy`, `preview`, `approve`, `send`, `hand-sent` and `tell` refuse it;
+  `ll --json` and `status --json` carry `snoozedUntil` (state `snoozed` in status), and the text lists only count it.
+  `fleet outbox tick` sends DECIDE one `[outbox snooze ID]` line when the time is past, then removes the field.
 - `fleet outbox tell ID [--note TEXT]` (#891, OUTBOX or the human): writes DECIDE the `[outbox ready]` line for a verified or
   staged draft, with the number its card has now, or that it has no current card. `peer_send`, `fleet send`, `decision_open`,
   `decision_revise` and `decision_refresh` from OUTBOX are refused when their text names a draft number that isn't current or is

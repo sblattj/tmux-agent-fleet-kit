@@ -186,7 +186,7 @@ export interface RetryRow {
   badge: "failed" | "queued";
 }
 
-/** POST /decide/api/snooze (the older page's route) */
+/** POST /decide/api/snooze (the older page's route) and POST /api/v1/outbox/<id>/snooze (#1054) */
 export interface SnoozeResult {
   ok: boolean;
   id: string;
@@ -374,6 +374,8 @@ export interface DraftRow {
 /** GET /api/v1/outbox */
 export interface OutboxState extends PanelState {
   drafts: DraftRow[] | null;
+  /** #1054: how many more are snoozed. Missing on an older hub, which can't snooze one, so its button hides. */
+  snoozed?: number;
 }
 
 export interface DecisionRow {

@@ -1,0 +1,280 @@
+"""fleet outbox, the snooze of a draft (issue #1054): `fleet outbox snooze ID [WHEN]`, `snooze draft N [WHEN]` in DECIDE.
+
+The same times and the same one-day default as a call's snooze (#859). The ledger row holds it: `snooze` = {until, at,
+token, by, number, letter, replies}. It is no draft state: a draft is out of the lists while `until` is ahead, so it is back
+on time without any tick, and `fleet tick` then writes the one line to DECIDE and takes the field away.
+
+Snoozing sends and approves nothing. Under the ledger lock, the one a send spends its approval under, it voids an approval
+nobody used, drops the card and gives the draft a new revision, so nothing shown or typed before counts afterwards. A send
+that already began is refused here, and check() in fleet_outbox.py refuses every step towards a send while it is snoozed.
+"""
+import contextlib
+import datetime
+import json
+import os
+import re
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+ob = None  # fleet_outbox, bound by it
+TOWARDS_A_SEND = ("stage", "copy", "preview", "approve", "send", "hand-sent", "tell")
+TICK_BUDGET = 10  # seconds: after this a tick starts no further chat read; the next one goes on
+
+
+def bind(names):
+    global ob
+    ob = names["living"].Core(names)
+
+
+# ---- what the other parts ask ----------------------------------------------------------------------------------
+
+def pending(m):
+    """Snoozed, or due and not yet announced."""
+    return isinstance(m.get("snooze"), dict) and m.get("state") in ob.OPEN
+
+
+def until(m):
+    """The return time (ISO) while the draft is snoozed, else None. Wall time, so a machine that slept is right too."""
+    t = ob.parse_iso(m["snooze"].get("until")) if pending(m) else None
+    return ob.iso(t) if t is not None and t > ob.now() else None
+
+
+def local(at):
+    """An ISO time as DECIDE prints a call's snooze."""
+    return time.strftime("%a %Y-%m-%d %H:%M %Z", time.localtime(ob.parse_iso(at)))
+
+
+def refuse(m, verb):
+    if verb in TOWARDS_A_SEND and until(m):
+        raise ob.Fail("%s: %s is snoozed until %s; fleet outbox unsnooze %s brings it back now"
+                      % (verb, m["id"], local(until(m)), m["id"]))
+
+
+# ---- snooze and unsnooze ---------------------------------------------------------------------------------------
+
+def human_only(verb):
+    if not ob.living.mesh().human_caller(allow_decide=True):
+        raise ob.Fail("%s: only the human or DECIDE snoozes a draft or brings it back" % verb)
+
+
+def name(m):
+    """The draft for a line the human reads: its id, with the card label they last saw."""
+    shown = m.get("sendPreview") or m.get("snooze") or {}
+    label = ob.desk.label(shown)
+    return "Draft %s (%s)" % (label, m["id"]) if label else "Draft %s" % m["id"]
+
+
+def find(d, a):
+    """The draft a.id names. --typed: the words typed in DECIDE, so a card label (3, 3b) comes before an id."""
+    if not a.typed:
+        return ob.get(d, a.id)
+    ref, hits = a.id.lower(), []
+    for m in d.values():
+        shown = m.get("sendPreview") or m.get("snooze") or {}
+        label = ob.desk.label(shown) if m.get("state") in ob.OPEN + (ob.UNCLEAR,) and isinstance(shown, dict) else None
+        if label and ref in (label, str(shown["number"])):
+            hits.append(m)
+    if len(hits) == 1:
+        return hits[0]
+    if not hits and a.id in d:
+        return d[a.id]
+    raise ob.Fail("no open draft is shown as %s, so nothing was changed; use its id (fleet outbox status)" % a.id
+                  if not hits else "the draft list is damaged: %d drafts are shown as %s; use an id" % (len(hits), a.id))
+
+
+def requested(words):
+    import fleet_table
+    text = " ".join(words)
+    try:
+        if re.fullmatch(r"\d+(\.\d+)?", text):  # a bare number is minutes, as in fleet decisions snooze
+            at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=float(text))
+        else:
+            at = fleet_table.parse_when(text)
+    except (ValueError, OverflowError) as e:
+        raise ob.Fail("snooze: %s" % (e if isinstance(e, ValueError) else "that time is too far away"))
+    if at <= datetime.datetime.now(datetime.timezone.utc):
+        raise ob.Fail("snooze: Give a return time in the future.")
+    return ob.iso(at.timestamp())
+
+
+def refuse_begun(m, rows, damaged):
+    mid = m["id"]
+    if ob.living.unsettled(rows, mid):
+        raise ob.Fail("snooze: a send of %s began and nobody has said whether it arrived; settle that first" % mid)
+    if {owner for _, owner in damaged} & {None, mid}:
+        raise ob.Fail("snooze: the approval list has damaged lines, so an approval of %s can't be voided; run fleet outbox "
+                      "repair-approvals first" % mid)
+    if ob.sent_ask(m, ageless=True):
+        raise ob.Fail("snooze: %s has an open question whether you sent it by hand; answer it first (confirm sent N or "
+                      "not sent N)" % mid)
+    if m.get("orphan"):
+        raise ob.Fail("snooze: %s is gone from the place it came from, so there is nothing to snooze" % mid)
+
+
+def void_unused(mid, rows):
+    """Mark every approval of this draft that nobody used as voided, in place. Damaged lines of others stay as they are.
+    One that a crash leaves voided without the snooze only costs a new send N."""
+    used = {r["approval"] for r in rows if r["used"]}
+    if not any(r["id"] == mid and r["approval"] not in used and not r.get("voided") for r in rows):
+        return
+    out = []
+    with open(ob.APPROVALS, "rb") as f:
+        for raw in f:
+            try:
+                row = json.loads(raw)
+                if row["id"] == mid and row["approval"] not in used:
+                    raw = ob.approval_record({**row, "voided": True})
+            except (ValueError, KeyError, TypeError, RecursionError):
+                pass
+            out.append(raw)
+    with tempfile.NamedTemporaryFile(dir=ob.ODIR, prefix=".approval-snooze-", delete=False) as tmp:
+        try:
+            tmp.writelines(out)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, ob.APPROVALS)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def cmd_snooze(a):
+    human_only("snooze")
+    at = requested(a.when)
+    with ob.Locked():
+        d = ob.load_ledger()
+        m = find(d, a)
+        if ob.snapshot_active(m):
+            raise ob.Fail("snooze: %s is being sent right now; wait for the result" % m["id"])
+        ob.check(m, "snooze")
+        rows, damaged = ob.approval_history()
+        refuse_begun(m, rows, damaged)
+        label, shown = name(m), m.get("sendPreview") or {}
+        old = m["snooze"] if pending(m) else {}
+        ob.save_preview_sequence(d, rows, allocate=False)  # the card goes, and its number never comes back
+        void_unused(m["id"], rows)
+        ob.living.new_revision(m)
+        m.pop("sendPreview", None)
+        keep = shown or old
+        m["snooze"] = {"until": at, "at": ob.iso() if shown or not old.get("at") else old["at"], "token": uuid.uuid4().hex,
+                       "by": ob.who(), "number": keep.get("number"), "letter": keep.get("letter"),
+                       "replies": keep.get("replies")}
+        ob.save_ledger(d)
+        ob.log("snooze", m, until=at)
+    if a.json:
+        print(json.dumps({"ok": True, "id": m["id"], "snoozedUntil": at}))
+    else:
+        print("%s snoozed until %s." % (label, local(at)))
+    return 0
+
+
+def cmd_unsnooze(a):
+    human_only("unsnooze")
+    with ob.Locked():
+        m = find(ob.load_ledger(), a)
+        if not pending(m):
+            raise ob.Fail("unsnooze: %s isn't snoozed" % m["id"])
+    text = line(m)
+    if not end(m):
+        raise ob.Fail("unsnooze: %s changed meanwhile; look at fleet outbox status" % m["id"])
+    print(json.dumps({"ok": True, "id": m["id"], "line": text}) if a.json else text)
+    return 0
+
+
+# ---- the return ------------------------------------------------------------------------------------------------
+
+def since(m, cfg):
+    """What happened in the chat since the card, or since the snooze when there was none. Counts and times only."""
+    app, base = ob.living.app_of(m), m["snooze"].get("replies")
+    if m.get("members") and not ob.living.thread_of(m):
+        return "its chat doesn't exist yet and is looked for again for its card"
+    own = ob.living.for_app(cfg, app)
+    if not app or ob.replies.source(own, app)[0] in (None, "missing"):
+        return "the kit has no way to read its chat, so look there for new messages"
+    binding = {"app": app, "chat": m.get("chat"), "threadId": None if m.get("channelTarget") else ob.living.thread_of(m),
+               "channelTarget": m.get("channelTarget"), **ob.living.bound_chat(cfg, app, m)}
+    known = ob.replies.usable(base) and base.get("source") != ob.replies.NEW_CHAT
+    now_ = ob.replies.read(own, app, binding, m["id"], base["since"] if known else None)
+    if not known:  # no card before the snooze: what was there when it began is what the human knew
+        began = ob.parse_iso(m["snooze"].get("at")) or 0
+        base = {**now_, "ids": [x for x in now_["ids"] if x[2] < began]}
+    elif ob.replies.went_back(base, now_):
+        raise ob.replies.Unread("what was read is older than what the card saw")
+    found = ob.replies.changes(base, now_)
+    text = ob.replies.told(found) if found else "no new message in the chat since the card"
+    return text if known else text.replace("since the card", "since the snooze")
+
+
+def line(m):
+    """The one line about a draft that is back. It reads the chat, so it runs outside the ledger lock."""
+    try:
+        chat = since(m, ob.load_config())
+    except ob.replies.Unread as e:
+        chat = "the chat couldn't be read (%s), so look there for new messages" % e
+    except Exception:  # whatever is wrong with the draft or the config, it still comes back
+        chat = "the chat couldn't be read, so look there for new messages"
+    return "Draft %s is back from its snooze: %s. Nothing is approved: it needs %sa new card and a new send" % (
+        m["id"], chat, "" if m["state"] in ob.READY else "its text checked, then ")
+
+
+def end(m):
+    """Take this very snooze off the draft. False when it moved, ended or closed meanwhile."""
+    with ob.Locked():
+        d = ob.load_ledger()
+        row = d.get(m["id"])
+        if not row or not pending(row) or row["snooze"].get("token") != m["snooze"].get("token"):
+            return False
+        row.pop("snooze")
+        row["waitingSince"] = ob.iso()  # the reminders start again, or the return would be told twice
+        ob.save_ledger(d)
+        ob.log("snooze-ended", row)
+    return True
+
+
+@contextlib.contextmanager
+def short_reads():
+    """Inside a tick one read may not take a tick's whole time."""
+    old = os.environ.get("FLEET_OUTBOX_TIMEOUT")
+    os.environ["FLEET_OUTBOX_TIMEOUT"] = str(min(ob.adapter_timeout(), ob.living.TICK_ADAPTER_TIMEOUT))
+    try:
+        yield
+    finally:
+        if old is None:
+            del os.environ["FLEET_OUTBOX_TIMEOUT"]
+        else:
+            os.environ["FLEET_OUTBOX_TIMEOUT"] = old
+
+
+def tick_job(d):
+    """One line to DECIDE per draft whose time came. The line first, then the ledger: its inbox id is the snooze's own, so a
+    tick that died in between doesn't write it twice."""
+    began = time.monotonic()
+    for m in d.values():
+        if not pending(m) or until(m):
+            continue
+        if time.monotonic() - began > TICK_BUDGET:
+            return
+        with short_reads():
+            text = line(m)
+        with ob.Locked(ob.living.TICK_LOCK_WAIT):
+            row = ob.load_ledger().get(m["id"])
+            if not row or not pending(row) or row["snooze"].get("token") != m["snooze"].get("token"):
+                continue  # snoozed again, brought back or closed while the chat was read
+        told = ob.desk.tell("OUTBOX", None, "[outbox snooze %s] %s" % (m["id"], text),
+                            "outbox-snooze-%s-%s" % (m["id"], m["snooze"].get("token")), again=False)
+        if told.startswith("not told"):
+            print("WARN DECIDE was %s; tried again next time" % told)
+            continue
+        end(m)
+
+
+def add_parsers(sp):
+    for verb in ("snooze", "unsnooze"):
+        x = sp.add_parser(verb)
+        x.add_argument("id")
+        if verb == "snooze":
+            x.add_argument("when", nargs="*", help="3h, 2d, 17:30, 9am, mon 9am, tomorrow (default 1 day)")
+        x.add_argument("--typed", action="store_true", help="ID is what the human typed in DECIDE: a card number first")
+        x.add_argument("--json", action="store_true")
+    return {"snooze": cmd_snooze, "unsnooze": cmd_unsnooze}

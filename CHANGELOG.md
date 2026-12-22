@@ -9,6 +9,11 @@
   - The card names the team, the channel, and a new post or the one thread. A change of any of them needs a new card.
   - The card and the send read the channel, or only the reply's thread. A new message stops the send, as in a chat. When it can't be read, the draft goes by copy.
   - When whosaid refuses before it posts, the approval is kept for one more try only if whosaid says to retry. Else the text may already be in the channel: look there, then ask for a new card.
+- A draft can be snoozed like a call: `snooze draft N [WHEN]` in DECIDE or `fleet outbox snooze ID [WHEN]`, one day by default (fixes #1054). A bare `snooze N` still means the call.
+  - It leaves the draft list, the `Drafts:` line, the info pane and the Fleet UI, which show how many are snoozed. It comes back on time with one line to DECIDE, which says whether new messages came in the chat.
+  - A second snooze moves the time. `unsnooze draft N` or `fleet outbox unsnooze ID` brings it back now.
+  - It approves nothing. An unused approval is void, and the draft needs a new card and a new `send N`. A send that already began can't be snoozed.
+  - The key is `Z` in the info pane's outbox view, and `Snooze 1d` is the button on an open draft in the Fleet UI.
 
 ### Fixed
 

@@ -1009,7 +1009,7 @@ The weekly share is unknown without a reading from the current reset cycle in th
 
 ### The info pane (`fleet info-pane`)
 
-Send from the info pane (#683): in view 3 (outbox), `enter` on a draft shows its whole card, the one `fleet outbox preview ID --card` prints for DECIDE, with its number and version, long lines wrapped to the pane (`w` cuts them at the edge instead, and back; #708). Type `:` then `send N` and Enter to approve that one version: it records what `send N` in DECIDE records, plus `frontend: "info-pane"`, and OUTBOX sends it once. A changed draft is refused and its new card shown. A copy draft takes `sent N`, then `confirm sent N`. Keys put in by `tmux send-keys`, `paste-buffer` or `pipe-pane`, a pane a lane runs, and a lane's own attached terminal are all refused (docs/design/outbox-desk.md, "Approving in the info pane"). Each row carries a state word (`READY`, `STAGED`, `APPROVED`, `SENDING`, `SENT`, `COPY`, `UNCLEAR`, `FAILED`, `EXPIRED`, `DRAFT`, `MERGE`) colored by state, and the channel is colored by app; with `NO_COLOR` the words alone carry the state. Sent drafts stay in the list, dimmed, for 24 hours.
+In view 3 (outbox), `Z` snoozes the selected draft for a day (#1054). Send from the info pane (#683): in view 3 (outbox), `enter` on a draft shows its whole card, the one `fleet outbox preview ID --card` prints for DECIDE, with its number and version, long lines wrapped to the pane (`w` cuts them at the edge instead, and back; #708). Type `:` then `send N` and Enter to approve that one version: it records what `send N` in DECIDE records, plus `frontend: "info-pane"`, and OUTBOX sends it once. A changed draft is refused and its new card shown. A copy draft takes `sent N`, then `confirm sent N`. Keys put in by `tmux send-keys`, `paste-buffer` or `pipe-pane`, a pane a lane runs, and a lane's own attached terminal are all refused (docs/design/outbox-desk.md, "Approving in the info pane"). Each row carries a state word (`READY`, `STAGED`, `APPROVED`, `SENDING`, `SENT`, `COPY`, `UNCLEAR`, `FAILED`, `EXPIRED`, `DRAFT`, `MERGE`) colored by state, and the channel is colored by app; with `NO_COLOR` the words alone carry the state. Sent drafts stay in the list, dimmed, for 24 hours.
 
 The burn pane grew into the info pane (#659): one full-height pane with five views, so the token numbers, your calls, the outbox, the desks and the usage limits sit in one place. `fleet burn-pane` still works as its old name, and roles.toml `deska_burn_pane` still works as the old name of `deska_info_pane` (when both are set, `deska_info_pane` wins).
 
@@ -1560,7 +1560,7 @@ fleet ui build        # bun install + bun run build in ui/, then the Tauri app (
 ```
 
 - **No bun needed** (#1021): each kit release carries the page ready built. It is used only when it matches this version and this `ui/` exactly. If you changed `ui/`, or run a checkout between two releases that changed it, the page is built with bun. What is checked: [docs/ui/release.md](docs/ui/release.md#the-page-on-every-kit-release).
-- **Main screen** (#989): three columns. Left: the calls that wait on you, your sessions, and the call tools. Centre: the chat with DECIDE, with answer cards. Right: tokens, drafts with the number `send N` takes, and messages with other fleets. Nothing on it sends a draft. The tab bar is on every other screen.
+- **Main screen** (#989): three columns. Left: the calls that wait on you, your sessions, and the call tools. Centre: the chat with DECIDE, with answer cards. Right: tokens, drafts with the number `send N` takes (`Snooze 1d` puts one away for a day, #1054), and messages with other fleets. Nothing on it sends a draft. The tab bar is on every other screen.
 - **Tabs**: HOME (the main screen), CMD (AUTH short over ROUTE, DECIDE as the full right column with the call cards above its chat), MTR (on 0.x WATCH and BROWSE) and LRN (on 0.x LEARN), which stay in the bar as fixed tabs (`ui/src/App.tsx:17-19`) though 1.0 retires those desks, then one tab per live worker lane with a status dot and an unread pill. Cmd/Ctrl+1..9 switch tabs.
 - **Chat or Terminal**: every pane has the toggle. Claude lanes open in Chat; Codex and OpenCode lanes open in Terminal.
 - **Writes are the human's own keys**: the composer types into the lane's pane only when its input box is empty, a call card types the short answer (`901a`) into DECIDE's pane, and "tell ROUTE" sends ROUTE a mesh message. Half-typed text stays with its lane or its call, in memory only (#992). The cards' Snooze 1d, Refresh all, Retry and Notify buttons do what the older decisions page's do, through its routes (#985). The UI never launches, parks or stops a lane (Q341) and never writes the auth log; an answer you click is recorded by DECIDE, not by the UI (Q339).
@@ -1730,6 +1730,24 @@ fleet decisions lc --by topic                  # lc groups by topic instead of b
 ```
 
 A weekday means the next one after today, never today: `mon 9am` said on a Monday, even before 09:00, is a week later (for today, say `9am`). A snooze of a snoozed call moves its time. The page's button is `Snooze 1d`, the lc pane's key is `Z`. A call's topic is one word (letters, digits, `. _ / # -`): the asker sets it with `decision_open {topic}`, DECIDE or the human sets or changes it, and when it is unset the lists infer it from the subject's repo, then the asker lane's repo, then the asker's name. A topic change never voids a pick the human is typing.
+
+### Snooze a draft
+
+A draft of a message can be put away the same way, with the same times and the same one day default (#1054).
+
+```sh
+snooze draft 3 [WHEN]          # in DECIDE: the draft whose card shows number 3 (its id works too)
+unsnooze draft 3               # back now
+fleet outbox snooze ID [WHEN]  # the same from your shell
+fleet outbox unsnooze ID
+```
+
+- `snooze 3` always means call 3, also when a draft has the number 3.
+- A snoozed draft leaves the draft list, DECIDE's `Drafts:` line, the info pane and the Fleet UI. Each shows how many are snoozed. `fleet outbox ll --json` still has the row, with `snoozedUntil`.
+- It comes back on time with one line to DECIDE, also after the computer slept or the fleet was down. The line says whether new messages came in the chat meanwhile, when the kit can read that chat. With the fleet down the line comes at the next `fleet tick`.
+- A second snooze moves the time.
+- Snoozing approves nothing. An approval that was not used yet is void, and the old card no longer counts: the draft needs a new card and a new `send N`. A draft whose send already began can't be snoozed.
+- In the info pane's outbox view the key is `Z`, in the Fleet UI the button `Snooze 1d` on the open draft. Both snooze for one day.
 - Lanes can table, resume and drop their own work. The human and ROUTE can also use `--owner LANE` to assign work to a recipient. The fleet stores the reason, note, next step and file paths in its local state.
 - The background watcher checks tabled items while the fleet is running. It checks overdue entries on restart and writes one inbox message per return. A parked, stopped, held or absent work owner gets the message in `peer_inbox` when it next opens. ROUTE also gets one notice that the work is due and can decide how to route it. Returning an item leaves lane lifecycle and approval decisions with their owners.
 

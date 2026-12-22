@@ -2130,7 +2130,8 @@ def check_draft(st, m, t, roster, ask, due):
 
 
 def remind(st, d, t):
-    drafts = {m["id"]: m for m in d.values() if m["state"] in ob.OPEN and not m.get("orphan")}
+    drafts = {m["id"]: m for m in d.values() if m["state"] in ob.OPEN and not m.get("orphan")
+              and not ob.snooze.pending(m)}  # issue #1054: a snoozed one comes back with its own line
     for mid in [x for x in st["drafts"] if x not in drafts]:
         del st["drafts"][mid]
     roster = mesh().load_roster()
@@ -2217,6 +2218,7 @@ def cmd_tick(a):
             return 0
         # Each job on its own: a fault in one is tried again at the next tick and doesn't stop the others.
         for job in (lambda: damage(st, d),
+                    lambda: ob.snooze.tick_job(d),
                     lambda: unclear_jobs(st, d, t),
                     lambda: remind(st, read_ledger(), t),
                     lambda: refresh_job(),

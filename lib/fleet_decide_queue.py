@@ -867,13 +867,14 @@ def later(cid, when, shown):
 
 
 SNOOZE_USAGE = ("Use snooze N [when] (default 1 day; 3h, 2d, 17:30, 9am, mon 9am, tomorrow), "
-                "snooze topic NAME [when], or topic N NAME.")
+                "snooze topic NAME [when], snooze draft N [when] for an outbox draft, unsnooze draft N, "
+                "or topic N NAME.")
 
 
 def snooze_or_topic(text, shown):
     """Issue #859: `snooze [N] [when]` hides a call until a time (default one day) on the table, `snooze topic NAME
-    [when]` every open call in a topic, `topic N NAME|-` sets or clears a call's topic. Without N, the one call
-    on screen."""
+    [when]` every open call in a topic, `snooze draft N [when]` an outbox draft (#1054), `topic N NAME|-` sets or clears
+    a call's topic. Without N, the one call on screen."""
     words = text.split()
     verb = words[0].lower()
     if verb == "topic":
@@ -882,6 +883,11 @@ def snooze_or_topic(text, shown):
             raise ValueError(SNOOZE_USAGE)
         res = decisions.set_topic("Q" + m[1], m[2])
         print("%s topic: %s" % (res["id"], res["topic"] or "(inferred)"))
+        return show(receipt=True)
+    if len(words) > 1 and words[1].lower() == "draft":  # issue #1054: a bare number always means a call
+        if len(words) < 3 or verb == "unsnooze" and len(words) > 3:
+            raise ValueError(SNOOZE_USAGE)
+        print(fleet_decide_send.snooze_typed(verb, words[2], " ".join(words[3:])))
         return show(receipt=True)
     if len(words) > 1 and words[1].lower() == "topic":
         if len(words) < 3:
@@ -1061,7 +1067,8 @@ def route_input(words, context, shown, send_cards=None, card=None):
     match = re.fullmatch(r"Q?([1-9]\d*)\??", text, re.I)
     if match:
         return background("Q" + match[1])
-    if re.match(r"(?:snooze|topic)(?:\s|$)", text, re.I):  # issue #859: claimed verbs, a bad form is refused
+    if re.match(r"(?:(?:snooze|topic)(?:\s|$)|unsnooze\s+draft(?:\s|$))", text, re.I):
+        # issue #859: claimed verbs, a bad form is refused
         try:
             return snooze_or_topic(text, shown)
         except Changed as exc:

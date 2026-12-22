@@ -50,7 +50,7 @@ BROWSER = os.environ.get("FLEET_UI_E2E_BROWSER", "")
 SHOTS = os.environ.get("FLEET_UI_E2E_SHOTS", "")
 FEATURES = ["lanes", "transcript", "screen", "input", "keys", "calls", "answer", "auth", "tell", "auto",
             "answer-version", "input-images", "decide-chat", "burn", "outbox", "decisions-recent", "relay-messages", "desks",
-            "outbox-text"]
+            "outbox-text", "outbox-snooze"]
 
 
 def dist_built():

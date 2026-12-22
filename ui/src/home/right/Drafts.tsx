@@ -110,16 +110,18 @@ function Draft(p: { d: DraftRow; at: string; held: boolean; onOpen: DraftsProps[
 export function Drafts(p: DraftsProps): JSX.Element {
   const drafts = p.data?.drafts ?? null;
   const all = byTopic(drafts ?? []);
+  const away = p.data?.snoozed ? `${p.data.snoozed} snoozed` : "";
   const { list, at } = useMeasure();
   const { rows, more } = useShort(all, FIRST, "drafts");
   return (
-    <RightPanel label="Drafts" cmd="fleet outbox ll" state={p} has={drafts !== null} count={all.length} empty={all.length ? null : "No drafts waiting"}>
+    <RightPanel label="Drafts" cmd="fleet outbox ll" state={p} has={drafts !== null} count={all.length} empty={all.length ? null : ["No drafts waiting", away].filter(Boolean).join(", ")}>
       <ul className="right-list right-drafts" ref={list}>
         {rows.map((d) => (
           <Draft key={d.id} d={d} at={at} held={p.held === draftKey(d.id)} onOpen={p.onOpen} />
         ))}
       </ul>
       {more}
+      {away && <span className="right-hint">{away}</span>}
       {all.some((d) => sendText(d.number) && !byHand(d)) && <span className="right-hint">type send N to send</span>}
     </RightPanel>
   );

@@ -126,6 +126,9 @@ A row of small buttons sits above the cards, and stays when no call is open:
 - **N to retry** shows only when an answer did not reach its lane. It lists those answers, each with **Retry**.
 - `+N snoozed` counts the calls that are hidden for now.
 
+An open draft on the main screen has **Snooze 1d** too (#1054). It puts the draft away for a day and sends nothing; the
+Drafts list counts the snoozed ones. Afterwards the draft needs a new card and a new `send N`.
+
 These are the buttons of the older decisions page, on the same hub routes. That page stays at `/decide/`.
 
 ## Tell ROUTE
