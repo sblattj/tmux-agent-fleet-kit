@@ -140,12 +140,13 @@ class Event:
     """One API call: when, the four kinds, its session, and whether a helper made it. A Claude call also keeps its cache
     writes split by time to live (w5 = 5-minute, w1h = 1-hour; issue #851) and the stream it belongs to (its transcript
     file and chain), so a long gap between two calls of one stream can be judged."""
-    __slots__ = ("ts", "v", "sid", "helper", "w5", "w1h", "stream", "model")
+    __slots__ = ("ts", "v", "sid", "helper", "w5", "w1h", "stream", "model", "parts")
 
-    def __init__(self, ts, v, sid, helper, w5=0, w1h=0, stream=None, model=None):
+    def __init__(self, ts, v, sid, helper, w5=0, w1h=0, stream=None, model=None, parts=None):
         self.ts, self.v, self.sid, self.helper = ts, v, sid, helper
         self.w5, self.w1h, self.stream = w5, w1h, stream
         self.model = model  # the call's model id (fleet cost doctor C5/C6, issue #853); None when not read
+        self.parts = parts  # when v sums several requests, each one's (v, w1h); else None (issue #1042)
 
 
 # ---------------------------------------------------------------- Claude transcripts
@@ -238,22 +239,38 @@ class Claude:
         cc = cc if isinstance(cc, dict) else {}
         w5, w1h = _num(cc.get("ephemeral_5m_input_tokens")), _num(cc.get("ephemeral_1h_input_tokens"))
         its = m["usage"].get("iterations")
-        for it in its if isinstance(its, list) else ():  # the top level sums only the `message` ones, not an advisor call
-            if isinstance(it, dict) and it.get("type") not in (None, "message"):
-                v = [a + _num(it.get(k)) for a, k in zip(v, CLAUDE_KEYS)]
+        its = [it for it in its if isinstance(it, dict)] if isinstance(its, list) else []
+        own = [it for it in its if it.get("type") in (None, "message")]
+        more = [it for it in its if it.get("type") not in (None, "message")]
+        parts = None  # several requests in one message: each one's own tokens, for a price step by prompt length (#1042)
+        if more or len(own) > 1:
+            parts = tuple([cls._part(it) for it in own] or [(tuple(v), w1h)]) + tuple(cls._part(it) for it in more)
+        for it in more:  # the top level sums only the `message` ones, not an advisor call
+            v = [a + _num(it.get(k)) for a, k in zip(v, CLAUDE_KEYS)]
         if not ts or not key or not any(v):
             return None
         mdl = m.get("model")
-        return ("usage", key, ts, tuple(v), w5, w1h, bool(r.get("isSidechain")), mdl if isinstance(mdl, str) else None)
+        return ("usage", key, ts, tuple(v), w5, w1h, bool(r.get("isSidechain")), mdl if isinstance(mdl, str) else None,
+                parts)
 
-    def _usage(self, path, sid, helper, key, ts, v, w5, w1h, side, model):
+    @staticmethod
+    def _part(it):
+        """One entry of usage.iterations as (v, w1h)."""
+        cc = it.get("cache_creation")
+        cc = cc if isinstance(cc, dict) else {}
+        return tuple(_num(it.get(k)) for k in CLAUDE_KEYS), _num(cc.get("ephemeral_1h_input_tokens"))
+
+    def _usage(self, path, sid, helper, key, ts, v, w5, w1h, side, model, parts):
         e = self.msgs.get(key)
         if e is None:
-            self.msgs[key] = Event(ts, list(v), sid, helper, w5, w1h, (path, side), model)
+            self.msgs[key] = Event(ts, list(v), sid, helper, w5, w1h, (path, side), model, parts)
         else:
             e.v = [max(a, b) for a, b in zip(e.v, v)]
             e.ts = min(e.ts, ts)
             e.w5, e.w1h = max(e.w5, w5), max(e.w1h, w1h)
+            size = lambda ps: sum(sum(pv) for pv, _ in ps)
+            if parts and (not e.parts or size(parts) >= size(e.parts)):
+                e.parts = parts  # the fullest row of the message
 
     @classmethod
     def _wake_row(cls, ln):
@@ -973,7 +990,7 @@ def dollars(evs, since, mult):
     for e in evs or ():
         if e.ts <= since:
             continue
-        c = prices.cost(e.model, e.v, e.w1h)
+        c = prices.cost(e.model, e.v, e.w1h, getattr(e, "parts", None))
         if c is None:
             unpriced += sum(e.v)
             if e.model and sum(e.v):  # a zero-token row (Claude's <synthetic>) costs nothing

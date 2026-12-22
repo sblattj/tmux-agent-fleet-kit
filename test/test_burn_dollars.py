@@ -251,5 +251,70 @@ class Dollars(Base):
         self.assertEqual(json.loads(p.stdout)["dollars"]["multiplier"], 1.0)
 
 
+class HaikuSteps(Base):
+    """Haiku 5.5 has two price steps: a request whose prompt (input + cache writes + cache reads) is over 100,000
+    tokens pays the higher one on all its tokens. platform.claude.com/docs/en/about-claude/pricing, 2026-12-21,
+    per million: in, 5m write, 1h write, read, out = 0.1, 0.125, 0.2, 0.01, 0.5 then 0.5, 0.625, 1, 0.05, 2.5."""
+    HAIKU = "claude-haiku-5-5"
+    call, roles, run_raw, both, on = Dollars.call, Dollars.roles, Dollars.run_raw, Dollars.both, Dollars.on
+
+    def usd(self, *recs):
+        self.lane("acme", "s1")
+        self.claude_file("s1", list(recs))
+        self.on()
+        return self.rows["acme"]["estimateUsd24"]["usd"]
+
+    def parts(self, mid, model, *its):
+        """A message of several requests, (type, in, cache read, out) each: the top level sums the `message` ones."""
+        top = [sum(x[k] for x in its if x[0] == "message") for k in (1, 2, 3)]
+        m = self.call(mid, 600, model, top[0], 0, top[1], top[2])
+        m["message"]["usage"]["iterations"] = [
+            {"type": t, "input_tokens": i, "cache_creation_input_tokens": 0, "cache_read_input_tokens": r,
+             "output_tokens": o} for t, i, r, o in its]
+        return m
+
+    def test_exactly_100000_is_the_low_step(self):
+        got = self.usd(self.call("m1", 600, self.HAIKU, 1000, 9000, 90000, 2000, w5=4000, w1h=5000))
+        self.assertAlmostEqual(got, 0.0035, places=9)
+
+    def test_100001_is_the_high_step_for_every_kind_with_output(self):
+        got = self.usd(self.call("m1", 600, self.HAIKU, 1001, 9000, 90000, 2000, w5=4000, w1h=5000))
+        self.assertAlmostEqual(got, 0.0175005, places=9)
+
+    def test_cache_reads_alone_push_a_dated_id_over(self):
+        got = self.usd(self.call("m1", 600, self.HAIKU + "-20261001", 1, 0, 100000, 1000))
+        self.assertAlmostEqual(got, 0.0075005, places=9)
+
+    def test_cache_writes_push_a_context_tagged_id_over(self):
+        got = self.usd(self.call("m1", 600, self.HAIKU + "[1m]", 1, 100000, 0, 0, w5=60000, w1h=40000))
+        self.assertAlmostEqual(got, (0.5 + 60000 * 0.625 + 40000 * 1.0) / 1e6, places=9)
+
+    def test_each_call_takes_its_own_step(self):
+        got = self.usd(self.call("m1", 600, self.HAIKU, 0, 0, 100000, 0), self.call("m2", 500, self.HAIKU, 0, 0, 100001, 0))
+        self.assertAlmostEqual(got, (100000 * 0.01 + 100001 * 0.05) / 1e6, places=9)
+
+    def test_two_short_requests_in_one_message_are_not_one_long_one(self):
+        got = self.usd(self.parts("m1", self.HAIKU, ("message", 0, 60000, 100), ("message", 0, 60000, 100)))
+        self.assertAlmostEqual(got, 0.0013, places=9)
+
+    def test_one_message_with_a_request_on_each_side(self):
+        got = self.usd(self.parts("m1", self.HAIKU, ("message", 0, 50000, 100), ("message", 0, 150000, 100)))
+        self.assertAlmostEqual(got, 0.0083, places=9)
+
+    def test_an_advisor_request_is_not_added_to_the_prompt(self):
+        got = self.usd(self.parts("m1", self.HAIKU, ("message", 0, 60000, 100), ("advisor_message", 50000, 0, 100)))
+        self.assertAlmostEqual(got, 0.0057, places=9)
+
+    def test_a_partial_row_then_the_whole_one(self):
+        partial = self.call("m1", 600, self.HAIKU, 0, 0, 60000, 1)
+        got = self.usd(partial, self.parts("m1", self.HAIKU, ("message", 0, 60000, 100), ("message", 0, 60000, 100)))
+        self.assertAlmostEqual(got, 0.0013, places=9)
+
+    def test_other_models_keep_one_price_at_any_length(self):
+        got = self.usd(self.call("m1", 600, OPUS, 0, 0, 500000, 0),
+                       self.parts("m2", OPUS, ("message", 0, 150000, 0), ("advisor_message", 1000, 0, 0)))
+        self.assertAlmostEqual(got, (650000 * 0.2 + 1000 * 4) / 1e6, places=9)
+
+
 if __name__ == "__main__":
     unittest.main()
