@@ -10,7 +10,11 @@ outbox_reader.py, the made-up chat the kit reads for replies. The browser port i
 on DevTools port N" is whosaid saying every check before the browser passed. All state, drafts and HOME are throwaway;
 nothing is staged, typed or sent.
 
-Without uv or a network the test skips and says so; on GitHub Actions that is a failure.
+whosaid's sender gets websockets through `uv run --with`, so the test fetches it first, under a 7 day age limit and into
+its own uv cache, and the sends then run offline.
+
+Without uv or a network the test skips and says so; in the tests workflow (TAFK_REQUIRE_WHOSAID=1) and wherever
+GITHUB_ACTIONS is set that is a failure.
 WHOSAID_PIN=<file> runs it against another pin (a red run against an older whosaid).
 usage: test_outbox_lettered_card_whosaid.py [unittest args]
 """
@@ -48,12 +52,33 @@ sys.exit(p.returncode)
 
 
 def unavailable(why):
-    """Skip loudly; on GitHub Actions fail, so that a green run always means the test ran."""
+    """Skip loudly; in CI fail, so that a green run always means the test ran."""
     message = "the lettered card was NOT checked against the real whosaid: " + why
-    if os.environ.get("GITHUB_ACTIONS") == "true":
+    if os.environ.get("TAFK_REQUIRE_WHOSAID") == "1" or os.environ.get("GITHUB_ACTIONS") == "true":
         raise RuntimeError(message)
     print("SKIP " + message, file=sys.stderr, flush=True)
     raise unittest.SkipTest(message)
+
+
+def uv(argv, **env):
+    """Run a uv command. -> None when it passed, else its error; a command that fails for no missing network raises."""
+    try:
+        p = subprocess.run(["uv", *argv], capture_output=True, text=True, timeout=180, env=dict(os.environ, **env))
+    except subprocess.TimeoutExpired:
+        return "uv %s took more than 180 s" % argv[0]
+    if not p.returncode:
+        return None
+    # only a missing network is a skip; a wrong pin, hash or flag is a failure
+    if any(x in p.stderr.lower() for x in ("dns error", "network", "connect", "timed out", "offline")):
+        return p.stderr.strip()[-400:]
+    raise RuntimeError("uv %s failed: %s" % (argv[0], p.stderr.strip()[-800:]))
+
+
+def works(command):
+    try:
+        return subprocess.run([str(command), "--version"], capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def install():
@@ -62,40 +87,49 @@ def install():
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "tafk-test"
     venv = cache / ("whosaid-" + hashlib.sha256(pin).hexdigest()[:16])
     command = venv / "bin" / "whosaid"
-    if command.exists():
-        return command
     if not shutil.which("uv"):
         unavailable("uv is not installed")
+    if works(command):
+        return command
+    shutil.rmtree(venv, ignore_errors=True)  # half removed, or its Python is gone
     cache.mkdir(parents=True, exist_ok=True)
     build = Path(tempfile.mkdtemp(prefix="building-", dir=cache))
     try:
-        for argv in (["uv", "venv", "--quiet", "--relocatable", "--python", ">=3.11", str(build)],
+        for argv in (["venv", "--quiet", "--relocatable", "--python", ">=3.11", str(build)],
                      # whosaid only is let past a uv age limit: it is pinned to a version and its hashes
-                     ["uv", "pip", "install", "--quiet", "--python", str(build / "bin" / "python"), "--no-deps",
+                     ["pip", "install", "--quiet", "--python", str(build / "bin" / "python"), "--no-deps",
                       "--require-hashes", "--exclude-newer-package", "whosaid=false", "-r", str(PIN)]):
-            try:
-                p = subprocess.run(argv, capture_output=True, text=True, timeout=180)
-            except subprocess.TimeoutExpired:
-                unavailable("%s took more than 180 s" % " ".join(argv[:3]))
-            if p.returncode:
-                # only a missing network is a skip; a wrong pin, hash or flag is a failure
-                if any(x in p.stderr.lower() for x in ("dns error", "network", "connect", "timed out", "offline")):
-                    unavailable(p.stderr.strip()[-400:])
-                raise RuntimeError("%s failed: %s" % (" ".join(argv[:3]), p.stderr.strip()[-800:]))
+            error = uv(argv)
+            if error:
+                unavailable(error)
         try:
             build.rename(venv)
         except OSError:
-            if not command.exists():  # not a run beside this one that got there first
+            if not works(command):  # not a run beside this one that got there first
                 raise
     finally:
         shutil.rmtree(build, ignore_errors=True)
     return command
 
 
+def fetch_sender_packages(whosaid):
+    """What whosaid's sender asks uv for (websockets), fetched into a cache of the test's own under a 7 day age limit.
+    -> the environment in which that `uv run` uses them, offline."""
+    venv = whosaid.parent.parent
+    env = {"UV_CACHE_DIR": str(venv.parent / "uv-cache"), "UV_EXCLUDE_NEWER": "7 days",
+           "UV_PYTHON": str(venv / "bin" / "python"), "UV_PYTHON_DOWNLOADS": "never"}
+    argv = ["run", "--quiet", "--no-project", "--with", "websockets", "python", "-c", "import websockets"]
+    error = uv(argv, **env)
+    if error and uv(argv, **env, UV_OFFLINE="1"):  # an earlier run's cache serves without a network
+        unavailable(error)
+    return dict(env, UV_OFFLINE="1")
+
+
 class LetteredCard(LivingBase):
     @classmethod
     def setUpClass(cls):
         cls.whosaid = install()
+        cls.uv_env = fetch_sender_packages(cls.whosaid)
         cls.version = subprocess.run([str(cls.whosaid), "--version"], capture_output=True, text=True, check=True,
                                      timeout=60).stdout.strip()
         print("real whosaid: %s (%s)" % (cls.whosaid, cls.version), file=sys.stderr, flush=True)
@@ -124,7 +158,7 @@ class LetteredCard(LivingBase):
                         FLEET_CDP_URL="http://127.0.0.1:" + self.port, WHOSAID_DRAFTS_DIR=str(self.root / "drafts"),
                         WHOSAID_SESSIONS_DIR=str(self.root / "sessions"), WHOSAID_TEAMS_CACHE="off",
                         WHOSAID_TEAMS_RELAUNCH="0", WHOSAID_TEAMS_CDP_PORT=self.port,
-                        WHOSAID_BROWSER_CDP_PORT=self.port)
+                        WHOSAID_BROWSER_CDP_PORT=self.port, FLEET_OUTBOX_TIMEOUT="60", **self.uv_env)
 
     # ---- helpers
 
@@ -140,6 +174,7 @@ class LetteredCard(LivingBase):
         kit = self.fleet("send", mid, desk="outbox", rc=None)
         path = self.root / "kept" / (mid + ".out.json")
         self.assertTrue(path.exists(), "the kit never ran the send command: " + kit)
+        self.assertNotEqual(self.row(mid)["state"], "sent", kit)
         got = json.loads(path.read_text())
         answer = json.loads(got["out"].strip().splitlines()[-1])
         print("%s: whosaid exit %d: %s" % (mid, got["rc"], answer.get("error")), file=sys.stderr, flush=True)

@@ -206,6 +206,9 @@ jobs:
           # -j: a manual run's input, else 4 on both systems (macOS has 3 CPUs, but its parts finished about 12% sooner
           # at 4 than at 3 in December 2026; Linux has 4). One -j for every part: the split depends on it.
           JOBS: ${{ inputs.jobs || '4' }}
+          # test_outbox_lettered_card_whosaid.py fails instead of skipping. Named on the env line below too: the
+          # Linux runner's sudo drops --preserve-env.
+          TAFK_REQUIRE_WHOSAID: '1'
         # On Linux the step also prints how idle the CPUs were while the tests ran (from /proc/stat), the number
         # that says whether a higher -j would fit.
         run: |
@@ -218,7 +221,7 @@ jobs:
           # make a system scope here). Run the suite the way a login shell would: as this same user, in its own scope.
           run=()
           if [ "$RUNNER_OS" = Linux ]; then
-            run=(sudo --preserve-env systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" -- env PATH="$PATH")
+            run=(sudo --preserve-env systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" -- env PATH="$PATH" TAFK_REQUIRE_WHOSAID="$TAFK_REQUIRE_WHOSAID")
           fi
           ${run[@]+"${run[@]}"} bash -c 'echo "test cgroup: $(sed -n "s/^0:://p" /proc/self/cgroup 2>/dev/null) uid: $(id -u)"; exec "$@"' _ \
             python3 test/run_all.py ${JOBS:+-j "$JOBS"} --retry-failed ${SET:+--set "$SET"} --part "$PART" -o "$OUT" || rc=$?
