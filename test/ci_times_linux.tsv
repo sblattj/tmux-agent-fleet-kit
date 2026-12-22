@@ -310,6 +310,7 @@ test_outbox_lane_reads_own_text.py	50.0
 test_outbox_ll_lane_view.py	4.0
 test_outbox_ll_rec.py	3.0
 test_outbox_local_draft_sends_via_whosaid.sh	5.0
+test_outbox_quiet_chat.py	35.2
 test_outbox_send_delivered.py	60.0
 test_outbox_sent_needs_proof.py	25.0
 test_outbox_living.py	273.5
