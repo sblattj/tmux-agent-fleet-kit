@@ -3518,21 +3518,21 @@ def readback(mid, cfg, tab, ap=None, sent=False, command=None, verb="copy"):
     log("readback", m, stagedTab=tab)
 
 
-def not_while_paused():
+def not_while_paused(verb="send"):
     """Issue #1053: a send that has not started waits for the resume. Nothing sends it then: OUTBOX runs it again, and
     the approval's age and the chat's newer messages are checked as for any send."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import fleet_mesh
     if fleet_mesh.paused():
-        raise Fail("send: %s; nothing was sent and the approval still counts, so run it again after fleet resume (ROUTE or "
-                   "the human runs it)" % fleet_mesh.PAUSED)
+        raise Fail("%s: %s; nothing was sent and the approval still counts, so run it again after fleet resume (ROUTE or "
+                   "the human runs it)" % (verb, fleet_mesh.PAUSED))
 
 
-def sendable(a, m, binding, fingerprint, cfg, checked, read_at):
+def sendable(a, m, binding, fingerprint, cfg, checked, read_at, verb="send"):
     """The checks right before a send or a hand press spends the approval, under the lock. (card shown, approval)."""
     # Read again under the lock: a switch turned off since the approval stops a send that hasn't started.
     current = load_config()
-    not_while_paused()
+    not_while_paused(verb)
     shown = m.get("sendPreview")
     if not shown:
         raise Fail("send: show the current preview in DECIDE first")

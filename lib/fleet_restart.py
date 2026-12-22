@@ -8,6 +8,7 @@
       what to do next. Work that still runs after the wait is NOT SAFE: exit 3, nothing is stopped, the fleet stays paused.
       --cut names what may be cut all the same, by the name the LEFT lines show. A lane that can't come back by itself (a
       desktop lane, one with no session id) counts as work left too. A send of OUTBOX is never cut: it ends by itself.
+      Nor is a hand press OUTBOX began: it closes that with hand-sent or hand-cancel.
       Run it again after an interruption: it goes on with what is not stopped yet.
       Run by a lane (ROUTE), it goes on by itself in the background, with a log, and stops that lane last.
   fleet restore [--dry-run] [--without NAME[,NAME...]] [--no-proof] | fleet restore --drop-record
@@ -41,7 +42,8 @@ if HERE not in sys.path:
 import fleet_pause as fp  # noqa: E402
 
 DESKS = ("DECIDE", "AUTH", "OUTBOX", "INBOX", "WATCH", "LEARN", "BROWSE", "LISTEN", "ROUTE")  # the order they stop in
-NEVER_CUT = {"send": "a send ends by itself within minutes and must be recorded"}
+NEVER_CUT = {"send": "a send ends by itself within minutes and must be recorded",
+             "hand-press": "OUTBOX must say whether it pressed Send, or the text could go out twice"}
 CUT = {  # kind of work -> what the lane hears after the restore
     "turn": "your turn was cut in the middle: check what it had done before you go on",
     "background": "your background command was ended: run it again if you still need it",

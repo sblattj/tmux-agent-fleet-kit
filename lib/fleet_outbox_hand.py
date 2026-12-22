@@ -361,6 +361,12 @@ def open_row(d, mid, journal=None):
                  and status(r, m, journal) == HELD), None)
 
 
+def open_presses(d):
+    """The drafts whose hand press began and was never closed (issue #1053: fleet pause names them)."""
+    journal = journal_rows()
+    return [mid for mid in sorted({r["id"] for r in load() if r.get("open")}) if open_row(d, mid, journal)]
+
+
 def press_state(d, mid):
     """What an unclear card says about a hand press (fleet_decide_send.card), or None."""
     rows, journal = everything(d)
@@ -441,6 +447,7 @@ def cmd_hand_begin(a):
             cfg = ob.living.for_app(cfg, row.get("app"))
     done = "; nothing was spent, so don't press"
     try:
+        ob.not_while_paused("hand-begin")  # issue #1053; hand-sent and hand-cancel of an open press go on
         ap = ob.send_readback_approval(a, cfg)
         if row.get("stagedSurface") == "app" and row.get("stagedTab") == a.tab:
             tab = ob.tabs.valid(a.tab)
@@ -452,7 +459,7 @@ def cmd_hand_begin(a):
             raise ob.Fail("hand-begin: %s, so the card is out of date; show a new card in DECIDE" % ob.replies.told(stop))
         with ob.checked_payload(a.id, cfg, "hand-begin") as (d, m, (binding, _text, _files, fingerprint)):
             ob.clean_snapshots()
-            shown, ap = ob.sendable(a, m, binding, fingerprint, cfg, ap["approval"], read_at)
+            shown, ap = ob.sendable(a, m, binding, fingerprint, cfg, ap["approval"], read_at, "hand-begin")
             refuse(d, m, binding, "hand-begin")
             # The hold first, then the spend, then the ledger: a run that dies in between leaves the text held or nothing
             # spent, never a spent approval nobody knows about.

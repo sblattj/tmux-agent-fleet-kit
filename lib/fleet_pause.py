@@ -570,9 +570,14 @@ def scan_outbox():
     if not os.path.isdir(ob.ODIR):
         return out
     with ob.Locked(10):
-        for mid, m in sorted(ob.load_ledger().items()):
+        d = ob.load_ledger()
+        for mid, m in sorted(d.items()):
             if isinstance(m, dict) and m.get("sendSnapshot") and ob.snapshot_active(m):
                 out.append(item("send", mid, "outbox draft %s is being sent right now" % mid))
+        for mid in ob.hand.open_presses(d):
+            out.append(item("hand-press", mid, "OUTBOX began a hand press of draft %s and has not said how it ended: it runs "
+                            "fleet outbox hand-sent %s, or hand-cancel %s if it didn't press; both work while paused"
+                            % (mid, mid, mid)))
     return out
 
 
