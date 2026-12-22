@@ -34,6 +34,8 @@ import tempfile
 import threading
 import uuid
 
+from loopback_httpd import ThreadingServer  # this file's dir is on sys.path; no reverse DNS lookup at bind (#367)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL = os.environ.get("FLEET_LIVE_MODEL", "claude-haiku-5-5")
 CLAUDE = os.environ.get("FLEET_CLAUDE_BIN") or shutil.which("claude") or "claude"
@@ -66,9 +68,8 @@ STORIES = {
 }
 
 
-class Fake(http.server.ThreadingHTTPServer):
+class Fake(ThreadingServer):
     """A Messages API that plays `steps` to the lane and `verdicts` to the judge, and keeps every judge request."""
-    daemon_threads = True
 
     def __init__(self, steps, verdicts):
         self.steps, self.verdicts = list(steps), list(verdicts)
