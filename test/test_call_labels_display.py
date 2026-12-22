@@ -10,7 +10,7 @@ import subprocess
 import sys
 import unittest
 
-from test.test_decisions import Base, FLEET, ROOT, scrubbed_env
+from test.test_decisions import Base, FLEET, GOAL, ROOT, scrubbed_env
 
 DESK = {"FLEET_NAME": "DECISIONS", "FLEET_ROLE": "decide"}
 NOW = datetime.datetime.now(datetime.timezone.utc)
@@ -140,7 +140,38 @@ class Layout(LabelBase):
         self.assertEqual(self.log_lines()[-1]["id"], "Q10")
 
 
+    def test_two_long_labels_stay_within_the_card_height(self):
+        back = [{"answer": "b: " + LONG, "answeredAt": ago(4), "reopenedAt": ago(3), "status": "answered", "why": LONG}]
+        long = [dict(o, downside="a downside " * 30) for o in self.call()["options"]]
+        self.write(self.call("Q10", earlierAnswers=back, options=long), self.call("Q11", earlierAnswers=back,
+                                                                                question="Which bell?", options=long))
+        for lines in (9, 18, 60):
+            out = self.show("cards", 60, LINES=str(lines))
+            self.assertEqual(len(re.findall(r"(?m)^BACK: ", out)), 2, out)
+            self.assertLessEqual(len(out.splitlines()), min(18, lines), out)
+
+    def test_a_label_never_folds_a_card_that_fits(self):
+        self.write(self.call(earlierAnswers=[{"answer": "b: " + LONG, "answeredAt": ago(4), "reopenedAt": ago(3),
+                                              "status": "answered", "why": LONG}]))
+        out = self.show("cards", 80, LINES="9")
+        self.assertIn("  b: blue", out)
+        self.assertLessEqual(len(out.splitlines()), 9, out)
+
+
 class Reopened(LabelBase):
+    def test_an_amended_answer_is_the_one_shown(self):
+        self.write(self.call("Q9", question="Paint the door?"))
+        self.run_ok([GOAL, "new", self.goal, "--goal", "Run the desk"])
+        self.run_ok([FLEET, "decisions", "pick", "Q9", "a"], env=DESK)
+        self.run_ok([FLEET, "decisions", "desk", "amend", "Q9", "make it green instead"], env=DESK)
+        rows = [json.loads(line) for line in self.store.read_text().splitlines()]
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.write(*rows, self.call(followUpTo="Q9"), self.call("Q12", question="Paint the door?", at=0)
+                   | {"at": now, "from": "lane-b"})
+        out = self.show("ll")
+        self.assertRegex(out, r"FOLLOW-UP to Q9: you \w+ [^\n]*make it green instead")
+        self.assertRegex(out, r"BACK: you answered this as Q9: [^\n]*make it green instead")
+
     def test_a_reopened_call_keeps_the_amended_answer_and_the_reason(self):
         code = ("import sys; sys.path.insert(0, %r); import fleet_mesh as m, json; row = json.loads(sys.argv[1])\n"
                 "m.effective_answer_row = lambda r: dict(r, answer='a: red')\n"
@@ -211,6 +242,30 @@ class FollowUpReference(LabelBase):
             self.assertNotEqual(got.returncode, 0, got.stdout)
             self.assertIn(why, got.stdout + got.stderr)
         self.assertEqual(len(self.store.read_text().splitlines()), 2)
+
+    def test_a_row_that_names_no_answered_call_draws_no_follow_up(self):
+        self.write(self.call("Q8", question="Open?"), self.call(followUpTo="Q99"),
+                   self.call("Q11", question="Which bell?", followUpTo="Q8"))
+        for view in ("cards", "ll", "lc", "lr"):
+            self.assertNotIn("FOLLOW-UP", self.show(view))
+
+    def test_the_id_a_row_brings_does_not_skip_the_check(self):
+        self.write(self.answered())
+        code = ("import sys; sys.path.insert(0, %r); import fleet_mesh as m\n"
+                "try: m.append_decision({'id': 'Q50', 'from': 'x', 'question': 'q', 'followUpTo': 'Q99'})\n"
+                "except m.Refused as e: print(e)" % os.path.join(ROOT, "lib"))
+        self.assertIn("no call Q99", self.run_ok([sys.executable, "-c", code]).stdout)
+
+    def test_a_broken_record_never_stops_a_new_call(self):
+        self.write(self.answered())
+        self.shown.write_text("{garbage")
+        self.assertEqual(self.ask().returncode, 0)
+        self.shown.unlink()
+        self.shown.with_suffix(".json.lock").unlink(missing_ok=True)
+        self.shown.with_suffix(".json.lock").mkdir()
+        got = self.run_fleet("decisions", "ask", "Which hinge?", "--options", "x,y")
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(len(self.store.read_text().splitlines()), 3)
 
     def test_a_good_reference_is_stored_and_drawn(self):
         self.write(self.answered(), self.call())

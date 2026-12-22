@@ -323,13 +323,11 @@ def overflow(cards, shown, now):
     return count + ". Type ll for the full list."
 
 
-def label_lines(card, width):
-    """The call's label above its card (issue #1052). On top of the card's own height and outside its receipt, so a
-    label never folds a card the human could answer and never voids a receipt."""
+def label_lines(card, width, most=LABEL_LINES):
+    """The call's label above its card (issue #1052), outside the card's receipt, so a new label never voids one."""
     label = card.get("callLabel")
     lines = wrap(fleet_call_labels.text(label), width, "", "  ") if label else []
-    return lines if len(lines) <= LABEL_LINES else lines[:LABEL_LINES - 1] + [
-        clip(lines[LABEL_LINES - 1] + "…", width)]
+    return lines if len(lines) <= most else lines[:most - 1] + [clip(lines[most - 1], width - 1) + "…"]
 
 
 def render_view(slots, cards, rows, legacy_open, warnings, width, hidden=(), height=18, now=None, displayed=None):
@@ -364,6 +362,12 @@ def render_view(slots, cards, rows, legacy_open, warnings, width, hidden=(), hei
     separator = len(shown) - 1
     budget = max(len(shown) * 2, height - len(footer) - separator - len(prefix) - 1)
     full = [sum(map(len, card_lines(cards[cid], rows[cid], width))) for cid in slots if cid]
+    labels = {cid: label_lines(cards[cid], width) for cid in slots if cid}
+    if sum(map(len, labels.values())) > budget - sum(full):
+        # One line each. They never fold a card that fits, since only a whole card takes an answer.
+        labels = {cid: label_lines(cards[cid], width, 1) for cid in labels}
+        if sum(full) > budget:
+            budget = max(len(shown) * 2, budget - sum(map(len, labels.values())))
     lines, omitted = prefix, False
     for index, cid in enumerate(cid for cid in slots if cid):
         if index:
@@ -373,7 +377,7 @@ def render_view(slots, cards, rows, legacy_open, warnings, width, hidden=(), hei
         if displayed is not None:
             displayed[cid] = {"lines": rendered, "complete": complete}
         omitted |= downside_omitted
-        lines += label_lines(cards[cid], width) + rendered
+        lines += labels[cid] + rendered
         budget -= allowance
     if omitted or any("…" in line for line in lines):
         footer.insert(0, clip("Type ll for the full text.", width))

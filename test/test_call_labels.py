@@ -155,7 +155,7 @@ class LabelRule(unittest.TestCase):
         got = record.label(row, 1, answered())
         self.assertEqual((got["label"], got["line"]), ("FOLLOW-UP to Q9", 'you picked "a: red"'))
         self.assertEqual(record.label(row, 1, answered(answer="neither"))["line"], 'you answered "neither"')
-        self.assertEqual(record.label(row, 1)["line"], "its answer can't be read")
+        self.assertEqual(record.label(row, 1)["kind"], "new")
         self.assertEqual(record.draw(row, 1).label(row, 2, answered())["line"],
                          'same question (shown 1 time, not answered yet); follow-up to Q9, you picked "a: red"')
 

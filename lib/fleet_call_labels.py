@@ -182,11 +182,15 @@ def _follow_up(row, store):
     if not isinstance(parent, str) or not parent:
         return None
     old, answer = store.by_id.get(parent), None
-    if old and old.get("status") in ANSWERED:
+    if not old:  # the store has no such call, so the row's word for it is worth nothing
+        return None
+    if old.get("status") in ANSWERED:
         answer = store.answer(old)
-    elif old:  # reopened since
+    else:  # reopened since
         answer = next((e.get("answer") for e in reversed(old.get("earlierAnswers") or [])
                        if isinstance(e, dict) and e.get("status") in ANSWERED), None)
+        if not answer:
+            return None
     picked = "its answer can't be read"
     if answer:
         picked = ("you picked " if re.match(r"[a-z]:", str(answer)) else "you answered ") + _quote(answer)

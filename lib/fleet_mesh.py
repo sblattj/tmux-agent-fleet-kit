@@ -6354,7 +6354,7 @@ def append_decision(rec, *, desk_item=None, join=False, notice=False):
 
     def go(rows, damaged):
         want = rec.get("id")
-        if rec.get("followUpTo") and not want:
+        if rec.get("followUpTo"):
             rec["followUpTo"] = _answered_parent(rows, rec["followUpTo"])
         if want:
             logged, damaged_log = _decision_log()
