@@ -761,6 +761,14 @@ def lift():
 
 
 def cmd_resume(a):
+    # A restart takes this lock before draining, well before its record exists.
+    # Otherwise resume could wake a lane after its handoff but before its stop.
+    import fleet_restart
+    with contextlib.nullcontext() if a.dry_run else fleet_restart.only_one():
+        return _resume(a)
+
+
+def _resume(a):
     if os.path.lexists(record_path()):  # one way back from a restart
         print("a restart record is open (%s): fleet restore brings back what it lists and ends the pause" % record_path())
         sys.stdout.flush()

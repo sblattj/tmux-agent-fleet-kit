@@ -691,6 +691,18 @@ class Commands(Base):
         self.assertEqual((0, first, "one"), (rc, fp.read()["since"], fp.read()["reason"]))
         self.assertIn("already", out)
 
+    def test_resume_cannot_lift_the_pause_while_handoffs_are_written(self):
+        import fleet_restart as restart
+        self.pause()
+        mesh.deliver("ROUTE", "W1", "held during handoff")
+        with restart.only_one():
+            rc, out = self.run_cmd("resume")
+            self.assertNotEqual(0, rc, out)
+            self.assertTrue(fp.on())
+            self.assertEqual([], self.wakes)
+        self.assertEqual(0, self.run_cmd("resume")[0])
+        self.assertEqual(["W1"], self.wakes)
+
     def test_resume_twice(self):
         self.run_cmd("pause", "--wait", "0")
         self.assertEqual(0, self.run_cmd("resume")[0])
