@@ -228,6 +228,7 @@ class EveryVerb(World):
             "jira-posted": [("jira-posted", "d1", "--attempt", "a1", "--comment", "c1")],
             "read-check": [("read-check", "--thread", "thread-d1")], "tell": [("tell", "d1")], "copy": [("copy", "d1")],
             "recheck": [("recheck", "d1")], "repair-approvals": [("repair-approvals",)],
+            "snooze": [("snooze", "d1", "2d"), ("snooze", "m1", "--json")], "unsnooze": [("unsnooze", "d1")],  # issue #1054
             "sync": [("sync",), ("sync", "--json")], "tick": [("tick",)], "refresh-dispatch": [("refresh-dispatch",)],
             "refresh": [("refresh", "claims", "d1", "--show"), ("refresh", "plan"), ("refresh", "check"),
                         ("refresh", "event", "pr-push", "1"), ("refresh", "override", "d1", "--ttl", "60")],

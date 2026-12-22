@@ -449,6 +449,16 @@ class Snooze(LivingBase):
                 self.assertTrue(all(r["voided"] for r in self.approvals(mid)))
         self.assertEqual(self.sent(), [])
 
+    def test_an_approval_left_unmarked_by_a_crash_cant_send_after_the_time_without_a_tick(self):
+        self.ready("d1")
+        self.approve("d1")
+        self.fleet("snooze", "d1", rc=None, CRASH="before:approvals.jsonl", PYTHONPATH=str(self.root / "site"))
+        self.assertEqual([bool(r.get("voided")) for r in self.approvals("d1")], [False])  # the dropped card and the new revision guard it now
+        self.due("d1")
+        self.send("d1", rc=1)
+        self.assertNotEqual(self.entry("d1")["state"], "approved")
+        self.assertEqual(self.sent(), [])
+
     def test_a_lane_cant_snooze(self):
         self.ready("d1")
         for verb in ("snooze", "unsnooze"):
