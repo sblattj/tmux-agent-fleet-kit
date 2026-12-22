@@ -14,7 +14,8 @@
 
 - A draft for a Teams channel says on its first card that it goes by copy, and why (refs #1047). Before, the card tried to read the channel as a chat, said it couldn't be sent yet and asked for another card. `send N` is no longer offered for it. A Teams thread that is no chat gets the same.
   - A post you made by hand is recorded with `sent N`, then `confirm sent N`; you don't have to run `fleet outbox copy` first. `fleet outbox hand-sent` now says so, instead of "no live send N for the card shown".
-- The draft list no longer says "ready: the human's send N" when the card says it can't be sent yet, for example a chat with no message in the last 30 days (refs #1047). `fleet outbox status`, `tell`, the draft counts and the info pane agree with the card.
+- The draft list no longer says "ready: the human's send N" when the card says it can't be sent yet, for example a chat that can't be read (refs #1047). `fleet outbox status`, `tell`, the draft counts and the info pane agree with the card.
+- A Teams chat with no message in the last 30 days can be approved for `send N`. Before, its card said the chat couldn't be read, every time. The card now reads from just before the newest message whosaid holds for it, and a new, edited or removed message still stops the send. A chat whosaid holds no message of stays refused.
 - A message whosaid says it posted two or more times is recorded as sent and never sent again (refs #1047). The kit did not know whosaid's real wording for it, so such a draft waited as delivery unclear. The draft list, `fleet outbox status` and DECIDE's line all say how many times it went out and to delete the extra copies.
 
 ## v1.0.45 (2026-12-21)
