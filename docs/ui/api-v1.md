@@ -400,7 +400,9 @@ Reading a draft never counts as showing its card, and nothing here sends. Featur
 `{"when": "1d"}` puts one draft away until that time (`fleet outbox snooze ID [WHEN]`, #1054); the times are those of a call's
 snooze, and without `when` it is one day. Answers `{"ok": true, "id", "snoozedUntil"}`. It sends and approves nothing: an
 approval nobody used is void, and the draft needs a new card and a new `send N` when it is back. A refusal (being sent, unknown
-id, a time that can't be read) is `409 refused` with the reason in `detail`. Feature: `outbox-snooze`.
+id, a time that can't be read) is `409 refused` with the reason in `detail`; a
+failure or a timeout is `503 source_failed`, and then the draft may be snoozed all the same: read `/outbox` again. Feature:
+`outbox-snooze`.
 
 ### `GET /api/v1/decisions/recent?limit=<n>`
 

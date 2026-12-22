@@ -248,6 +248,16 @@ class TestSameAsTheCli(PanelCase):
             self.assertEqual(got[:2], [409, "refused"])
             self.assertIn(why, got[2])
 
+    def test_a_snooze_that_failed_is_no_refusal_and_the_list_is_read_anew(self):
+        ask = ("import json,fleet_ui_api as a,fleet_ui_panels as p\nc=a.Ctx()\nout=[]\n"
+               "def late(src,state): raise p.SourceError('too slow')\n"
+               "p.run=late\np._entries[(c.state,'outbox')]=p.Entry()\n"
+               "try: p.snooze_draft(c,'d1',None)\n"
+               "except a.ApiError as e: out=[e.status,e.code,(c.state,'outbox') in p._entries]\n"
+               "print(json.dumps(out))")
+        got = subprocess.check_output([sys.executable, "-c", ask], env=dict(self.env, PYTHONPATH=LIB), timeout=BOUND)
+        self.assertEqual(json.loads(got.decode()), [503, "source_failed", False])
+
     def test_outbox_read_takes_no_lock(self):
         import fcntl
         os.makedirs(os.path.join(self.state, "outbox"), exist_ok=True)

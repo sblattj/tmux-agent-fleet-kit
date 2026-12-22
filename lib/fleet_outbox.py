@@ -264,7 +264,7 @@ VERBS = {
     "answer": ((UNCLEAR,), (UNCLEAR,)),
     "repair-approvals": (OPEN, OPEN),
     "tell": (READY, ()),
-    "snooze": (OPEN, ()),
+    "snooze": (OPEN, OPEN),
 }
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 SEND_ROLES = {"preview": "decide", "approve": "decide", "send": "outbox", "hand-sent": "outbox", "answer": "decide",

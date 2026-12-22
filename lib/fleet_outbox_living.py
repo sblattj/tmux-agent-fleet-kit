@@ -487,6 +487,8 @@ def add_part(d, a, cur, text, sha, metadata):
 def say_merged(mid, host):
     print("MERGE %s into %s: %d texts wait for OUTBOX to combine them (fleet outbox merge %s); nothing can be approved "
           "or sent until then" % (mid, host["id"], len(host["merge"]["parts"]), host["id"]))
+    if ob.snooze.until(host):  # issue #1054
+        print("NOTE %s is %s" % (host["id"], ob.snooze.told(host)))
 
 
 def kept_apart(d, m):

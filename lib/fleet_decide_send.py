@@ -464,7 +464,7 @@ def describe(mid, m, approvals, blocked, cfg):
         return {**entry, "state": "sending" if sending(m) else "unclear"}
     away = ob.snooze.until(m)
     if away:  # issue #1054: out of every list, only counted
-        return {**entry, "state": "snoozed", "snoozedUntil": away}
+        return {**entry, "state": "snoozed", "snoozedUntil": away, "snoozedText": ob.snooze.told(m)}
     if m.get("merge"):
         return {**entry, "state": COMBINE}
     if m["state"] not in READY:
@@ -570,8 +570,8 @@ def cmd_status(a):
         number = entry["number"] if type(entry["number"]) is int else "-"
         print("%4s  %-30s %s" % (number, plain(entry["id"])[0], state))
     if away:
-        print("%d snoozed: %s" % (len(away), "; ".join("%s until %s" % (
-            plain(e["id"])[0], ob.snooze.local(e["snoozedUntil"])) for e in away)))
+        print("%d snoozed: %s" % (len(away), "; ".join("%s %s" % (
+            plain(e["id"])[0], e["snoozedText"][len("snoozed "):]) for e in away)))
     for warning in warnings:
         print("WARN " + warning)
     if not entries and not warnings:

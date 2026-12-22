@@ -61,6 +61,10 @@ class SourceError(Exception):
     pass
 
 
+class Refused(SourceError):
+    """The verb ran and said no."""
+
+
 class Entry(object):
     """What is known of one source. All fields are guarded by _lock."""
 
@@ -129,7 +133,7 @@ def run(src, state):
         with _lock:
             _children.discard(proc)
     if proc.returncode:
-        raise SourceError("%s failed (exit %d): %s" % (
+        raise (Refused if proc.returncode > 0 else SourceError)("%s failed (exit %d): %s" % (
             src.verb, proc.returncode, _why(err.decode("utf-8", "replace")) or "no reason given"))
     try:
         return json.loads(out.decode("utf-8"))
@@ -258,14 +262,16 @@ def snooze_draft(ctx, mid, when=None):
     argv = ["fleet_outbox.py", "snooze", "--json", "--", mid] + (when or "").split()
     try:
         done = run(Source("fleet outbox snooze", argv, 0, 60), ctx.state)
-        body = {k: done[k] for k in ("ok", "id", "snoozedUntil")}
-    except SourceError as e:
+        return 200, {k: done[k] for k in ("ok", "id", "snoozedUntil")}
+    except Refused as e:
         raise fleet_ui_api.ApiError(409, "refused", str(e))
+    except SourceError as e:
+        raise fleet_ui_api.ApiError(503, "source_failed", str(e))
     except (KeyError, TypeError):
         raise fleet_ui_api.ApiError(503, "source_failed", "fleet outbox snooze gave data this hub can't read")
-    with _lock:
-        _entries.pop((ctx.state, "outbox"), None)  # the next read of the list is a new one
-    return 200, body
+    finally:
+        with _lock:
+            _entries.pop((ctx.state, "outbox"), None)  # the next read of the list is a new one, also after a timeout
 
 
 TEXT_FIELDS = ("id", "state", "text", "maskedCount", "number", "way", "cardWhy", "withheld")

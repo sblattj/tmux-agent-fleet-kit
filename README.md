@@ -1730,6 +1730,8 @@ fleet decisions lc --by topic                  # lc groups by topic instead of b
 ```
 
 A weekday means the next one after today, never today: `mon 9am` said on a Monday, even before 09:00, is a week later (for today, say `9am`). A snooze of a snoozed call moves its time. The page's button is `Snooze 1d`, the lc pane's key is `Z`. A call's topic is one word (letters, digits, `. _ / # -`): the asker sets it with `decision_open {topic}`, DECIDE or the human sets or changes it, and when it is unset the lists infer it from the subject's repo, then the asker lane's repo, then the asker's name. A topic change never voids a pick the human is typing.
+- Lanes can table, resume and drop their own work. The human and ROUTE can also use `--owner LANE` to assign work to a recipient. The fleet stores the reason, note, next step and file paths in its local state.
+- The background watcher checks tabled items while the fleet is running. It checks overdue entries on restart and writes one inbox message per return. A parked, stopped, held or absent work owner gets the message in `peer_inbox` when it next opens. ROUTE also gets one notice that the work is due and can decide how to route it. Returning an item leaves lane lifecycle and approval decisions with their owners.
 
 ### Snooze a draft
 
@@ -1746,10 +1748,9 @@ fleet outbox unsnooze ID
 - A snoozed draft leaves the draft list, DECIDE's `Drafts:` line, the info pane and the Fleet UI. Each shows how many are snoozed. `fleet outbox ll --json` still has the row, with `snoozedUntil`.
 - It comes back on time with one line to DECIDE, also after the computer slept or the fleet was down. The line says whether new messages came in the chat meanwhile, when the kit can read that chat. With the fleet down the line comes at the next `fleet tick`.
 - A second snooze moves the time.
+- A text added or joined to a snoozed draft waits with it, and `fleet outbox status` says when texts wait to be combined. A snoozed draft that is joined into one that is not snoozed is back in the list with it.
 - Snoozing approves nothing. An approval that was not used yet is void, and the old card no longer counts: the draft needs a new card and a new `send N`. A draft whose send already began can't be snoozed.
 - In the info pane's outbox view the key is `Z`, in the Fleet UI the button `Snooze 1d` on the open draft. Both snooze for one day.
-- Lanes can table, resume and drop their own work. The human and ROUTE can also use `--owner LANE` to assign work to a recipient. The fleet stores the reason, note, next step and file paths in its local state.
-- The background watcher checks tabled items while the fleet is running. It checks overdue entries on restart and writes one inbox message per return. A parked, stopped, held or absent work owner gets the message in `peer_inbox` when it next opens. ROUTE also gets one notice that the work is due and can decide how to route it. Returning an item leaves lane lifecycle and approval decisions with their owners.
 
 ## LEARN page
 

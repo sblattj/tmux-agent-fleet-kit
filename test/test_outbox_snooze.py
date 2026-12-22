@@ -342,6 +342,49 @@ class Snooze(LivingBase):
         self.fleet("drop", "d1")
         self.due_none("d1")
 
+    def test_a_text_joined_to_a_snoozed_draft_is_said_and_the_time_still_moves(self):
+        self.ready("d1")
+        self.fleet("snooze", "d1", "9d")
+        self.assertIn("snoozed until", self.add("d2", "A second text.\n", "--join", "d1"))
+        self.assertIn("2 texts to combine", self.fleet("status"))
+        self.fleet("snooze", "d1", "3h")
+        self.near(self.until("d1"), 3 * HOUR)
+        self.due("d1")
+        self.tick()
+        self.assertRegex(self.back()[-1], "its texts combined.*its text checked.*a new card and a new send")
+
+    def test_a_card_approved_before_the_tick_is_not_called_unapproved(self):
+        self.ready("d1")
+        self.fleet("snooze", "d1", "1h")
+        self.due("d1")
+        self.approve("d1")
+        self.tick()
+        self.assertEqual(len(self.back()), 1)
+        self.assertNotIn("Nothing is approved", self.back()[0])
+        self.assertIn("fleet outbox status", self.back()[0])
+        self.send("d1")
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_a_full_disk_leaves_the_draft_as_it_was(self):
+        site = {"PYTHONPATH": str(self.root / "site"), "FULL": "ledger.json"}
+        self.ready("d1")
+        card, _ = self.approve("d1")
+        was = self.row("d1"), self.approvals("d1")
+        self.fleet("snooze", "d1", rc=1, **site)
+        self.assertEqual((self.row("d1"), self.approvals("d1")), was)
+        self.assertEqual(self.entry("d1")["state"], "approved")
+        self.send("d1")
+
+    def test_the_approvals_file_stays_a_link(self):
+        self.ready("d1")
+        self.approve("d1")
+        path, real = self.odir / "approvals.jsonl", self.root / "elsewhere.jsonl"
+        path.rename(real)
+        path.symlink_to(real)
+        self.fleet("snooze", "d1")
+        self.assertTrue(path.is_symlink())
+        self.assertTrue(self.approvals("d1")[0]["voided"])
+
     def due_none(self, mid):
         self.assertNotIn("snooze", self.row(mid))
         self.tick()
@@ -395,11 +438,15 @@ class Snooze(LivingBase):
                 self.approve(mid)
                 self.fleet("snooze", mid, rc=None, CRASH=crash, PYTHONPATH=str(self.root / "site"))
                 snoozed = "snooze" in self.row(mid)
-                live = [r for r in self.approvals(mid) if not r.get("voided")]
-                self.assertEqual(snoozed, crash == "after:ledger.json")
-                self.assertFalse(snoozed and live)
-                self.fleet("snooze", mid)
+                self.assertEqual(snoozed, crash != "before:ledger.json")
+                if not snoozed:  # nothing was changed, so the approval is as good as before
+                    self.assertEqual(self.entry(mid)["state"], "approved")
+                    self.fleet("snooze", mid)
                 self.send(mid, rc=1)
+                self.fleet("unsnooze", mid)
+                self.assertNotEqual(self.entry(mid)["state"], "approved")
+                self.send(mid, rc=1)
+                self.assertTrue(all(r["voided"] for r in self.approvals(mid)))
         self.assertEqual(self.sent(), [])
 
     def test_a_lane_cant_snooze(self):
