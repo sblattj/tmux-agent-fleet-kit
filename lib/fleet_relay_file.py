@@ -213,7 +213,7 @@ def check_name(name):
     if not isinstance(name, str) or not name or len(name) > 1024 or name.startswith("/"):
         raise ValueError("bad file name %r" % (name,))
     for part in name.split("/"):
-        if not NAME_PART.fullmatch(part) or part.startswith(".") or fleet_inbox_text.UNSAFE.search(part):
+        if not NAME_PART.fullmatch(part) or part.startswith(".") or "\t" in part or fleet_inbox_text.UNSAFE.search(part):
             raise ValueError("bad file name %r" % (name,))
     return name
 
@@ -309,6 +309,13 @@ def send_file(frm, to, paths, *, xfer=None):
         return dict(meta, ref=core.ref(meta["to"]))
 
 
+def _receipt_lock():
+    """The same lock on every relay. Order publishing a receipt against the final check and enqueue of a send."""
+    core = _core()
+    with core.on_relay(""):
+        return core._Lock("file-receipts")
+
+
 class _FromOtherRelays:
     """What this fleet received on its other relays (none with one relay): a file from there never goes out here. It is
     known by the file itself, so a path, a linked folder or a hard link makes no difference, and by its hash on record,
@@ -388,12 +395,8 @@ class _FromOtherRelays:
                 except FileNotFoundError:
                     pass
 
-    def refuse(self, name, stream=None, sha256=None):
-        came = None
-        if stream is not None and self.files:
-            st = os.fstat(stream.fileno())
-            came = self.files.get((st.st_dev, st.st_ino))
-        came = came or self.hashes.get(sha256)
+    def refuse(self, name, identity, sha256):
+        came = self.files.get(identity) or self.hashes.get(sha256)
         if came:
             raise ValueError("refused: %s came in on relay %s, and a file received on one relay does not go out on "
                              "another relay; nothing was sent" % (name, came))
@@ -418,7 +421,7 @@ def _send_file_here(frm, lane, fleet, paths, xfer):
         if xfer is None:
             raise ValueError("refused: %s takes mail and chat from account routing only" % INBOX_INTAKE)
         lane = INBOX_WIRE
-    received = _FromOtherRelays()
+    identities = []
     xfer = xfer or secrets.token_hex(16)
     tmp = sending_dir(".new-%s-%s" % (xfer, secrets.token_hex(8)))
     os.makedirs(tmp, mode=0o700)
@@ -430,13 +433,13 @@ def _send_file_here(frm, lane, fleet, paths, xfer):
             for name, full in files:
                 h, n = hashlib.sha256(), 0
                 with open(full, "rb") as f:
-                    received.refuse(name, stream=f)
+                    st = os.fstat(f.fileno())
+                    identities.append((st.st_dev, st.st_ino))
                     for block in iter(lambda: f.read(BLOCK), b""):
                         out.write(block)
                         h.update(block)
                         whole.update(block)
                         n += len(block)
-                received.refuse(name, sha256=h.hexdigest())
                 entries.append({"name": name, "size": n, "sha256": h.hexdigest()})
                 size += n
             out.flush()
@@ -449,8 +452,12 @@ def _send_file_here(frm, lane, fleet, paths, xfer):
                 "state": "sending", "manifest_sent": False, "next": 0, "pending": [], "got": 0, "rounds": 0,
                 "created": now, "last": now, "wires": []}
         _write_json(os.path.join(tmp, "meta.json"), meta)
-        with core.publishing(cfg, fleet, before):
-            os.rename(tmp, sending_dir(xfer))
+        with _receipt_lock():
+            received = _FromOtherRelays()
+            for entry, identity in zip(entries, identities):
+                received.refuse(entry["name"], identity, entry["sha256"])
+            with core.publishing(cfg, fleet, before):
+                os.rename(tmp, sending_dir(xfer))
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
@@ -1282,7 +1289,8 @@ def _complete(cfg, fleet, x):
     if os.path.exists(final):
         shutil.rmtree(stage, ignore_errors=True)
     else:
-        os.rename(stage, final)
+        with _receipt_lock():
+            os.rename(stage, final)
     for folder in replaced:
         finish_live_drop(cfg, fleet, os.path.basename(folder), False, "superseded by a newer live transcript")
         shutil.rmtree(folder)
@@ -1379,7 +1387,8 @@ def _on_manifest(cfg, fleet, inner):
         if calendar:
             rec["calendar_only"] = True  # checked line by line in _complete, whatever the setting says by then
         _make_private_incoming(fleet, x)
-        _write_json(path, rec)
+        with _receipt_lock():
+            _write_json(path, rec)
         try:
             os.unlink(incoming_dir(fleet, x, "asked"))
         except FileNotFoundError:

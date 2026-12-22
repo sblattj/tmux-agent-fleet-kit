@@ -249,7 +249,7 @@ class TestPeerTextIsOneMessage(SafetyBase):
         """A received file's name can't hold a break, an escape or a direction change; such a transfer is refused."""
         data = b"x"
         sha = hashlib.sha256(data).hexdigest()
-        for name, brk in dict(BREAKS, **ESCAPES).items():
+        for name, brk in dict(BREAKS, tab="\t", **ESCAPES).items():
             for fn in ("a" + brk + "b.txt", "a.txt" + brk):
                 x = secrets.token_hex(16)
                 self.from_bravo({"kind": "file-manifest", "xfer": x, "from_lane": "bob", "to_lane": "cx",
@@ -450,6 +450,20 @@ class TestReceivedFilesStayOnTheirRelay(TwoSides):
     def test_default_drop_without_its_config(self):
         os.rename(os.path.join(self.a.state, "relay.json"), os.path.join(self.a.state, "old-config"))
         self.assertStays(self.got)
+
+    def test_receipt_between_copy_and_publication(self):
+        path = os.path.join(self.src, "report.md")
+        write(path, "late receipt")
+        digest = hashlib.sha256(b"late receipt").hexdigest()
+        real = rfile.check_manifest
+
+        def receive_then_check(manifest):
+            index = os.path.join(self.a.state, "relay", "files", "index.jsonl")
+            mesh._append_line(index, json.dumps({"files": [{"name": "report.md", "size": 12, "sha256": digest}]}))
+            return real(manifest)
+
+        with patch.object(rfile, "check_manifest", receive_then_check):
+            self.assertStays(path)
 
     def test_by_a_relative_path(self):
         old = os.getcwd()
@@ -771,6 +785,24 @@ class TestRemoveAPeer(TwoSides):
             with self.assertRaises(relay.RelayError):
                 relay._send_item(old, item, FakeClient(self.relay, TOKEN_A), relay.relay_key(old))
         self.assertEqual(self.relay.sent, [])
+
+    def test_same_key_rejoin_uses_new_permissions_during_receive(self):
+        self.from_bravo(self.msg("late", 1), pump=False)
+        test = self
+
+        class Slow(FakeClient):
+            def recv(self, after, wait):
+                got = super().recv(after, wait)
+                doc = test.config()
+                test.gone()
+                doc["peers"]["bravo"].update(allow=[], files=False)
+                with open(relay.config_path(), "w") as f:
+                    json.dump(doc, f)
+                return got
+
+        with self.at(self.a):
+            relay.pump_once(relay.load_config(), Slow(self.relay, TOKEN_A))
+        self.assertEqual(self.a.inbox("cx"), [])
 
     def test_mail_pulled_before_the_removal_is_not_taken_after_it(self):
         """The peer goes away while the agent waits on the relay with the old relay.json in hand."""

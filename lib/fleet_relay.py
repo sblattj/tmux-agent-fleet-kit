@@ -2048,9 +2048,11 @@ def without_removed(cfg):
     except RelayError as exc:
         raise LocalStateError("cannot tell from relay.json whether a removed peer is back") from exc
     lost = {n for n, p in cfg["peers"].items() if n in gone and (n not in now or now[n]["pub"] != p["pub"])}
-    if not lost:
+    # A same-key rejoin may have narrower permissions than the round began with.
+    peers = {n: now[n] if n in gone else p for n, p in cfg["peers"].items() if n not in lost}
+    if peers == cfg["peers"]:
         return cfg
-    return dict(cfg, peers={n: p for n, p in cfg["peers"].items() if n not in lost},
+    return dict(cfg, peers=peers,
                 renamed_peers={old: rec for old, rec in (cfg.get("renamed_peers") or {}).items()
                                if resolve_peer(cfg, old) not in lost})
 
