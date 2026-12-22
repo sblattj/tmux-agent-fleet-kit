@@ -26,7 +26,6 @@ CLI:
 Env: FLEET_STATE, FLEET_TMUX_SOCKET, FLEET_CLAUDE_HOME, CLAUDE_CONFIG_DIR, FLEET_SIGNED_IN_TIMEOUT (seconds, 20).
 Python 3.9+, stdlib only."""
 import fcntl
-import glob
 import json
 import os
 import subprocess
@@ -86,7 +85,20 @@ def prompt_seen(row, pids):
         return True
     for home in homes:
         if not row.get("resumedAt"):
-            if glob.glob(os.path.join(glob.escape(home), "projects", "*", glob.escape(str(row["session_id"])) + ".jsonl")):
+            # glob hides permission and I/O errors. Only a confirmed absence can justify stopping a desk.
+            try:
+                with os.scandir(os.path.join(home, "projects")) as projects:
+                    for project in projects:
+                        if not project.is_dir():
+                            continue
+                        try:
+                            os.stat(os.path.join(project.path, str(row["session_id"]) + ".jsonl"))
+                        except FileNotFoundError:
+                            continue
+                        return True
+            except FileNotFoundError:
+                pass
+            except OSError:
                 return True
             continue
         # a resumed session has its transcript already, so that proves nothing (#8): Claude's registration does. By any
@@ -96,8 +108,10 @@ def prompt_seen(row, pids):
                 with open(os.path.join(home, "sessions", "%d.json" % pid)) as f:
                     if json.load(f).get("pid") == pid:
                         return True
+            except FileNotFoundError:
+                continue
             except (OSError, ValueError, AttributeError):
-                pass
+                return True  # unreadable or still being written
     return False
 
 

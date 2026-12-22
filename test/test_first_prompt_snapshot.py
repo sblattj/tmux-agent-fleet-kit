@@ -13,6 +13,21 @@ import fleet_first_prompt as prompt
 
 
 class SnapshotTest(unittest.TestCase):
+    def test_missing_vs_unreadable(self):
+        fresh = dict(session_id="sid")
+        resumed = dict(fresh, resumedAt="now")
+        with tempfile.TemporaryDirectory() as home, patch.object(prompt, "claude_homes", return_value={home}):
+            self.assertFalse(prompt.prompt_seen(fresh, {111}))
+            self.assertFalse(prompt.prompt_seen(resumed, {111}))
+            for error in [PermissionError(), OSError("I/O error")]:
+                with self.subTest(error=error, mode="fresh"), patch("os.scandir", side_effect=error):
+                    self.assertTrue(prompt.prompt_seen(fresh, {111}))
+                with self.subTest(error=error, mode="resume"), patch("builtins.open", side_effect=error):
+                    self.assertTrue(prompt.prompt_seen(resumed, {111}))
+            (Path(home) / "sessions").mkdir()
+            (Path(home) / "sessions" / "111.json").write_text("{")
+            self.assertTrue(prompt.prompt_seen(resumed, {111}))
+
     def test_recheck_before_stop(self):
         row = dict(launchPending=True, cli="claude", pane="%1", session_id="sid", resumedAt="now")
         with tempfile.TemporaryDirectory() as home:
