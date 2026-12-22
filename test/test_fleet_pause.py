@@ -707,6 +707,30 @@ class Pushes(Base):
 
 
 class RestartSafety(Base):
+    def excluded_restore(self, name, running):
+        import fleet_restart as restart
+        self.fake_lanes()
+        self.pause()
+        mesh.deliver("ROUTE", name, "unread")
+        row = dict(name=name, live=running, status="live" if running else "parked", paneAlive=running)
+        self.put("restart/record.json", dict(id="r", at="now", lanes=[row]))
+        self.patch(fp, "_facts", lambda: [row])
+        self.patch(restart, "snapshot", lambda: {name: row})
+        self.patch(restart, "fleet", lambda *args: 0)
+        with mock.patch.dict(os.environ, FLEET_RESTART_SETTLE="0"):
+            return restart.main(["restore", "--without", name])
+
+    def test_excluded_parked_lane_keeps_message_and_stays_parked(self):
+        self.assertEqual(0, self.excluded_restore("P1", False))
+        self.assertEqual([], self.reopens)
+        self.assertEqual(1, mesh.unread_count("P1"))
+
+    def test_excluding_already_restored_lane_keeps_record(self):
+        self.assertEqual(1, self.excluded_restore("W1", True))
+        self.assertTrue(fp.on())
+        self.assertTrue(os.path.exists(fp.record_path()))
+        self.assertEqual([], self.wakes)
+
     def test_excluded_lane_gets_no_wake_even_if_told(self):
         self.fake_lanes()
         self.pause(told=["W1"])

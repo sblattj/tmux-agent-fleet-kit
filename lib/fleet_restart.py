@@ -449,8 +449,8 @@ def compare(rec, snap, without=()):
         if y.get("inboxLines", 0) < x.get("inboxLines", 0):
             out.append("%s has %d inbox lines, it had %d" % (n, y.get("inboxLines", 0), x["inboxLines"]))
         if n not in want:
-            if y["live"] and not x["live"]:
-                out.append("%s runs, and it did not run before" % n)
+            if y["live"]:
+                out.append("%s runs but was excluded" % n if x["live"] else "%s runs, and it did not run before" % n)
             elif not x["live"] and y["status"] != x["status"]:
                 out.append("%s is %s, it was %s" % (n, y["status"], x["status"]))
             continue
@@ -545,6 +545,10 @@ def cmd_restore(a):
         fp.update(phase="restoring", runner=me)
         want = expected(rec, without)
         live = {f["name"] for f in fp._facts() if f.get("paneAlive")}
+        if live & without:
+            fp.update(runner=None)
+            print("FAIL cannot exclude running lanes: %s. The record stays open." % ", ".join(sorted(live & without)))
+            return 1
         todo = [x for x in want if x["name"] not in live]
         print("== bringing back %d of %d (the record of %s%s)" % (len(todo), len(want), rec["at"], "" if boot_id() != rec.get(
             "bootId") else "; the computer was not restarted since"))
@@ -579,11 +583,12 @@ def cmd_restore(a):
             print("WARN could not tell a lane what was cut: %s: %s" % (type(e).__name__, e))
         since = (fp.read() or {}).get("since")
         os.replace(fp.record_path(), "%s/done-%s-%s.json" % (restart_dir(), time.strftime("%Y%m%dT%H%M%S"), rec["id"]))
-        fp.lift(exclude=gone)
+        excluded = set(gone) | without
+        fp.lift(exclude=excluded)
         fp._log("restore", record=rec["id"], since=since)
         print("resumed: the pause is over")
         sys.stdout.flush()
-        for ln in fp.finish(exclude=gone):
+        for ln in fp.finish(exclude=excluded):
             print("  " + ln)
         fleet("relay", "tick")
     print("OK restore done")
