@@ -499,6 +499,26 @@ class TestReceivedFilesStayOnTheirRelay(TwoSides):
         write(stray, "no transfer names this")
         self.assertStays(stray)
 
+    def test_only_verified_bytes_count_as_a_received_copy(self):
+        path = os.path.join(self.src, "mine.txt")
+        write(path, "abc")
+        x = secrets.token_hex(16)
+        digest = hashlib.sha256(b"abc").hexdigest()
+        manifest = {"files": [{"name": "file.txt", "size": 3, "sha256": digest}],
+                    "size": 3, "sha256": digest, "chunk": rfile.CHUNK, "chunks": 1}
+        self.from_bravo({"kind": "file-manifest", "xfer": x, "from_lane": "bob",
+                         "to_lane": "cx", "manifest": manifest})
+        with self.at(self.a):
+            self.assertTrue(rfile._incoming_meta("bravo", x))
+        try:
+            self.assertTrue(self.try_send(path)["xfer"])
+        except ValueError as exc:
+            self.fail("an unverified manifest blocked a local file: %s" % exc)
+        self.from_bravo({"kind": "file-chunk", "xfer": x, "i": 0, "n": 1, "data": "YWJj"})
+        self.assertTrue(os.path.isfile(os.path.join(self.a.state, "relay", "files", "bravo", x, "file.txt")))
+        with self.assertRaisesRegex(ValueError, "another relay"):
+            self.try_send(path)
+
     def test_a_part_of_a_transfer_still_coming_in(self):
         part = os.path.join(self.a.state, "relay", "incoming", "bravo", "2" * 32, "000000")
         os.makedirs(os.path.dirname(part))

@@ -381,10 +381,12 @@ class _FromOtherRelays:
                     try:
                         st = os.stat(path)
                         self.files[st.st_dev, st.st_ino] = name
-                        if n == ".relay-manifest.json" or (n == "meta.json" and top == incoming):
+                        # A partial transfer protects its files by identity. Only verified bytes
+                        # count toward the copy check, never a peer's proposed digest.
+                        if n == ".relay-manifest.json" and top != incoming:
                             with open(path, "rb") as f:
                                 row = json.load(f)
-                            record(row["manifest"] if top == incoming else row)
+                            record(row)
                     except FileNotFoundError:
                         continue
             if top != incoming:
@@ -1272,7 +1274,8 @@ def _complete(cfg, fleet, x):
     info = {"xfer": x, "from": fleet, "from_lane": rec["from_lane"], "to_lane": rec["to_lane"],
             "files": m["files"], "size": m["size"], "sha256": m["sha256"], "at": mesh.now()}
     manifest_path = os.path.join(stage, ".relay-manifest.json")
-    _write_bytes(manifest_path, json.dumps(info, sort_keys=True).encode("utf-8"))
+    with _receipt_lock():
+        _write_bytes(manifest_path, json.dumps(info, sort_keys=True).encode("utf-8"))
     if private:
         os.makedirs(os.path.dirname(target_dir), mode=0o700, exist_ok=True)
     os.makedirs(target_dir, mode=0o700, exist_ok=True)
@@ -1387,8 +1390,7 @@ def _on_manifest(cfg, fleet, inner):
         if calendar:
             rec["calendar_only"] = True  # checked line by line in _complete, whatever the setting says by then
         _make_private_incoming(fleet, x)
-        with _receipt_lock():
-            _write_json(path, rec)
+        _write_json(path, rec)
         try:
             os.unlink(incoming_dir(fleet, x, "asked"))
         except FileNotFoundError:

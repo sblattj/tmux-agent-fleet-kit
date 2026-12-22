@@ -4505,8 +4505,8 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
 - A peer new to a further relay is written with `"files": false` and `"allow"` as named at `join` (`[]` with none), and
   `join` prints a `STEP reach ok` line with the commands that open more. The first relay's defaults are unchanged.
 - `send-file` (typed, routed or live) refuses a file that is, by device and inode, one under another relay's drop dir or
-  `relay/incoming/`, or whose sha256 is on record there (`index.jsonl`, a `.relay-manifest.json`, an incoming
-  `meta.json`, including empty files). Custom receive directories stay listed in `relay/drop-roots.json`. Records that can't be read refuse every file. Changed content is not caught.
+  `relay/incoming/`, or whose verified sha256 is on record there (`index.jsonl` or `.relay-manifest.json`,
+  including empty files). An incoming manifest alone does not establish a copy. Custom receive directories stay listed in `relay/drop-roots.json`. Records that can't be read refuse every file. Changed content is not caught.
 - One agent process per relay, each with its own `agent/` files. Without `--relay`, `start`, `stop`, `restart` and `tick`
   run once per relay, side by side (exit 1 if one failed); `status`, `ls`, `check` and `type` print each relay in turn;
   `rename`, `pub`, `admit` and `revoke` exit non-zero until one is named. With one relay the output is as before.
