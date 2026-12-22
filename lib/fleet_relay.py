@@ -34,6 +34,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import stat
 import sys
 import time
@@ -44,6 +45,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import fleet_desks_retired  # noqa: E402
+import fleet_inbox_text  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_seal  # noqa: E402
 
@@ -199,7 +201,8 @@ def on_ref(stored):
 
 
 def log(text):
-    """mesh.log, with the relay named when it isn't the first one."""
+    """mesh.log on one line, with the relay named when it isn't the first one."""
+    text = fleet_inbox_text.name(text)
     label = relay_label()
     if label and text.startswith("relay"):
         head, sep, rest = text.partition(":")
@@ -463,7 +466,7 @@ def _load_config(path):
         raise RelayError("relay config %s must be a JSON object" % path)
     me = doc.get("self") if isinstance(doc.get("self"), dict) else {}
     name = me.get("name")
-    if not isinstance(name, str) or not FLEET_NAME.match(name):
+    if not isinstance(name, str) or not FLEET_NAME.fullmatch(name):
         raise RelayError("relay.json self.name must match %s" % FLEET_NAME.pattern)
     if not isinstance(me.get("key_file"), str) or not me.get("key_file"):
         raise RelayError("relay.json self.key_file is required (a file path)")
@@ -473,7 +476,7 @@ def _load_config(path):
     peers = {}
     raw = doc.get("peers") if isinstance(doc.get("peers"), dict) else {}
     for fleet, p in sorted(raw.items()):
-        if not FLEET_NAME.match(fleet) or fleet == name:
+        if not FLEET_NAME.fullmatch(fleet) or fleet == name:
             raise RelayError("relay.json peers: bad fleet name %r" % fleet)
         if not isinstance(p, dict):
             raise RelayError("relay.json peers.%s must be an object" % fleet)
@@ -513,7 +516,7 @@ def _load_config(path):
         raise RelayError("relay.json self.account_claims must be true or false")
     previous = []
     for rec in me.get("previous_names") or []:  # names this fleet had before a rename (#722)
-        if (not isinstance(rec, dict) or not isinstance(rec.get("name"), str) or not FLEET_NAME.match(rec["name"])
+        if (not isinstance(rec, dict) or not isinstance(rec.get("name"), str) or not FLEET_NAME.fullmatch(rec["name"])
                 or rec["name"] == name or not _opt_int(rec.get("until"))):
             raise RelayError("relay.json self.previous_names must be a list of {name, until}")
         previous.append({"name": rec["name"], "until": rec.get("until")})
@@ -522,8 +525,8 @@ def _load_config(path):
     if not isinstance(raw_renamed, dict):
         raise RelayError("relay.json renamed_peers must be an object")
     for old, rec in sorted(raw_renamed.items()):  # peers that renamed themselves: OLD -> NEW (#722)
-        if (not FLEET_NAME.match(old) or old in peers or old == name or not isinstance(rec, dict)
-                or not isinstance(rec.get("new"), str) or not FLEET_NAME.match(rec["new"]) or rec["new"] == old
+        if (not FLEET_NAME.fullmatch(old) or old in peers or old == name or not isinstance(rec, dict)
+                or not isinstance(rec.get("new"), str) or not FLEET_NAME.fullmatch(rec["new"]) or rec["new"] == old
                 or not _opt_int(rec.get("until")) or not _opt_int(rec.get("at"))):
             raise RelayError("relay.json renamed_peers.%s must be {new, at, until} for a name no peer has" % old)
         renamed[old] = {"new": rec["new"], "at": rec.get("at"), "until": rec.get("until")}
@@ -722,7 +725,7 @@ def split_address(to):
         raise ValueError("invalid address %r: use NAME or NAME@FLEET" % (to,))
     lane, fleet = to.split("@")
     mesh._check_name(lane)
-    if not FLEET_NAME.match(fleet):
+    if not FLEET_NAME.fullmatch(fleet):
         raise ValueError("invalid fleet name %r in %r" % (fleet, to))
     return lane, fleet
 
@@ -830,6 +833,17 @@ def config_ref(value):
     return fleet
 
 
+@contextlib.contextmanager
+def publishing(cfg, fleet, before=None):
+    """Serialize the last enqueue step with removal. Never hold this lock while copying files or waiting on a peer."""
+    with _Lock("publish"):
+        # Compare removal records as well as keys. Even a rejoin with the same key starts a new membership.
+        if ((before is not None and before.get(fleet) != removed_peers().get(fleet))
+                or (fleet in cfg["peers"] and fleet not in without_removed(cfg)["peers"])):
+            raise RelayError("fleet %s was removed while queuing" % fleet)
+        yield
+
+
 def _append_item(item):
     mesh._append_line(outbox_path(), json.dumps(item, sort_keys=True))
 
@@ -903,6 +917,7 @@ def send(frm, to, text, *, stable_id=None):
 
 def _send_here(frm, lane, fleet, text, stable_id):
     """send() on the current relay."""
+    before = removed_peers()
     try:
         cfg = load_config()
     except RelayError as e:
@@ -925,7 +940,8 @@ def _send_here(frm, lane, fleet, text, stable_id):
             item = {"kind": "msg", "id": stable_id or secrets.token_hex(16), "from": cfg["self"]["name"], "to": fleet,
                     "from_lane": frm, "to_lane": lane, "seq": seq, "ts": int(time.time()), "sentAt": mesh.now(),
                     "text": text}  # sentAt (#776): `ts` is a header field, so seal() drops it from the body
-            _append_item(item)
+            with publishing(cfg, fleet, before):
+                _append_item(item)
         else:
             fields = ("kind", "from", "to", "from_lane", "to_lane", "text")
             if tuple(existing.get(k) for k in fields) != ("msg", cfg["self"]["name"], fleet, frm, lane, text):
@@ -946,7 +962,7 @@ def send_to_peer(frm, target, text):
     if not isinstance(target, str) or not target:
         raise ValueError("refused: a target is required (PEER or NAME@PEER); nothing was written")
     if "@" not in target:
-        if not FLEET_NAME.match(target.partition(":")[0]):
+        if not FLEET_NAME.fullmatch(target.partition(":")[0]):
             raise ValueError("invalid fleet name %r: use PEER or NAME@PEER" % (target,))
         target = "%s@%s" % (DOOR, target)
     return send(frm, target, text)
@@ -966,9 +982,10 @@ def seal(cfg, item, key=None):
 # ---------------------------------------------------------------- receive
 
 def _ack(cfg, fleet, of, status, detail, to_lane=None):
-    _append_item({"kind": "ack", "id": secrets.token_hex(16), "of": of, "from": cfg["self"]["name"], "to": fleet,
-                  "to_lane": to_lane, "status": status, "detail": (detail or "")[:DETAIL_CAP],
-                  "ts": int(time.time())})
+    with publishing(cfg, fleet):
+        _append_item({"kind": "ack", "id": secrets.token_hex(16), "of": of, "from": cfg["self"]["name"], "to": fleet,
+                      "to_lane": to_lane, "status": status, "detail": (detail or "")[:DETAIL_CAP],
+                      "ts": int(time.time())})
 
 
 def preserve_damage(path, raw, location=""):
@@ -1136,8 +1153,9 @@ LINE_CAP = 120  # one line of a message in `fleet relay messages` and in a relay
 
 
 def one_line(text, cap=LINE_CAP):
-    """A message as one line: every run of whitespace is one space, clipped to cap characters with "..."."""
-    line = " ".join(str(text or "").split())
+    """A message as one line: every run of whitespace is one space, control characters are shown as escapes, clipped to
+    cap characters with "..."."""
+    line = fleet_inbox_text.name(" ".join(str(text or "").split()))
     return line if len(line) <= cap else line[:cap - 3].rstrip() + "..."
 
 
@@ -1645,12 +1663,17 @@ def receive(cfg, wire, key=None):
     kind = inner.get("kind")
     if kind == RENAME_KIND:
         return _on_rename_notice(cfg, fleet, sealed_as, wid, inner, key)
-    import fleet_accounts
-    if kind in _files().KINDS or kind in ("ack", fleet_accounts.KIND):
-        try:
-            st, detail = _handle_control(cfg, fleet, wid, inner, key)
-        except OSError as exc:
-            with _Lock("peer-%s" % fleet):
+    # Removal takes this same lock during cleanup. Recheck after opening the envelope
+    # so neither delivery nor a deferred control can recreate state after cleanup.
+    with _Lock("peer-%s" % fleet):
+        cfg = without_removed(cfg)
+        if fleet not in cfg["peers"]:
+            return {"id": wid, "status": "dropped", "detail": "peer removed"}
+        import fleet_accounts
+        if kind in _files().KINDS or kind in ("ack", fleet_accounts.KIND):
+            try:
+                st, detail = _handle_control(cfg, fleet, wid, inner, key)
+            except OSError as exc:
                 receipt = kind in ("ack", "file-ack")
                 if not receipt and permanent_storage_error(exc):
                     detail = "local storage cannot accept item (%s)" % exc.strerror
@@ -1662,13 +1685,11 @@ def receive(cfg, wire, key=None):
                     raise
                 else:
                     st, detail = _refuse_control(cfg, fleet, wid, inner, "local storage retry queue is full", storage=True)
-        return {"id": wid, "status": st, "detail": detail}
-    if kind != "msg" or not _valid_msg(inner):
-        detail = "refused by fleet %s: malformed message" % me
-        with _Lock("peer-%s" % fleet):
+            return {"id": wid, "status": st, "detail": detail}
+        if kind != "msg" or not _valid_msg(inner):
+            detail = "refused by fleet %s: malformed message" % me
             _ack(cfg, fleet, wid, "refused", detail)
-        return {"id": wid, "status": "refused", "detail": detail}
-    with _Lock("peer-%s" % fleet):
+            return {"id": wid, "status": "refused", "detail": detail}
         seen = _seen(fleet).get(wid)
         if seen:
             _ack(cfg, fleet, wid, seen["status"], seen.get("detail"), inner["from_lane"])
@@ -1725,7 +1746,7 @@ def read_rename_journal():
         return None
     except (OSError, ValueError) as e:
         raise RelayError("relay/rename.json is unreadable: %s" % e)
-    if not isinstance(doc, dict) or not FLEET_NAME.match(str(doc.get("old"))) or not FLEET_NAME.match(
+    if not isinstance(doc, dict) or not FLEET_NAME.fullmatch(str(doc.get("old"))) or not FLEET_NAME.fullmatch(
             str(doc.get("new"))):
         raise RelayError("relay/rename.json is damaged: want {old, new, ...}")
     for k in ("steps", "notices", "acked"):
@@ -1807,7 +1828,7 @@ def queue_rename_notice(cfg, peer, old, new, grace_until, pub):
     """Append one rename notice for `peer` to the outbox; returns its id. Caller records it in the journal."""
     item = {"kind": RENAME_KIND, "id": secrets.token_hex(16), "from": new, "to": peer, "old": old, "new": new,
             "pub": pub, "grace_until": grace_until, "ts": int(time.time())}
-    with _Lock("outbox"):
+    with _Lock("outbox"), publishing(cfg, peer):
         _append_item(item)
     log("relay: queued rename notice %s -> %s for %s id %s" % (old, new, peer, item["id"]))
     return item["id"]
@@ -1822,7 +1843,7 @@ def _from_renamed(cfg, wire, key, me):
     notice re-keys the peer; anything else it sent as its new name waits in relay/held-rename until the notice comes.
     None when no peer key opens it (the caller drops it, as before)."""
     sender, wid, ts = wire.get("from"), wire.get("id"), wire.get("ts")
-    if not isinstance(sender, str) or not FLEET_NAME.match(sender) or not isinstance(wid, str) or not \
+    if not isinstance(sender, str) or not FLEET_NAME.fullmatch(sender) or not isinstance(wid, str) or not \
             fleet_seal.MESSAGE_ID.fullmatch(wid):
         return None
     key = key or relay_key(cfg)
@@ -1844,8 +1865,11 @@ def _from_renamed(cfg, wire, key, me):
             log("relay: dropped %s from %s (signed by peer %s): too many waiting for its rename notice" % (
                 wid, sender, name))
             return {"id": wid, "status": "dropped", "detail": "too many held for a rename notice"}
-        mesh._atomic_write(_held_rename_dir(sender, wid + ".json"), json.dumps({"wire": wire, "peer": name,
-                                                                                 "at": mesh.now()}))
+        with _Lock("peer-%s" % name):
+            if name not in without_removed(cfg)["peers"]:
+                return {"id": wid, "status": "dropped", "detail": "peer removed"}
+            row = {"wire": wire, "peer": name, "at": mesh.now()}
+            mesh._atomic_write(_held_rename_dir(sender, wid + ".json"), json.dumps(row))
         log("relay: held %s from %s, signed by peer %s: waiting for its rename notice" % (wid, sender, name))
         return {"id": wid, "status": "held", "detail": "signed by peer %s under the unknown name %s; waiting for "
                 "its rename notice" % (name, sender)}
@@ -1856,7 +1880,7 @@ def _on_rename_notice(cfg, owner, sealed_as, wid, inner, key):
     """A rename notice authenticated with peer `owner`'s key and sealed as `sealed_as`. Accepted only when it renames
     `owner` itself; re-keys the peer, acks to the new name and replays what waited for it."""
     old, new, until = inner.get("old"), inner.get("new"), inner.get("grace_until")
-    if not (isinstance(old, str) and isinstance(new, str) and FLEET_NAME.match(old) and FLEET_NAME.match(new)
+    if not (isinstance(old, str) and isinstance(new, str) and FLEET_NAME.fullmatch(old) and FLEET_NAME.fullmatch(new)
             and old != new and _opt_int(until)):
         return _refuse_rename(cfg, owner, wid, "malformed rename notice")
     if new == owner and resolve_peer(cfg, old) == owner:
@@ -1869,8 +1893,11 @@ def _on_rename_notice(cfg, owner, sealed_as, wid, inner, key):
     if isinstance(inner.get("pub"), str) and inner["pub"] != fleet_seal.b64_encode(cfg["peers"][owner]["pub"]):
         return _refuse_rename(cfg, owner, wid, "the rename notice names another public key")
     try:
-        detail = rename_peer(old, new, until=until, via="rename notice %s" % wid)
+        detail = rename_peer(old, new, until=until, via="rename notice %s" % wid,
+                             expected_pub=cfg["peers"][owner]["pub"])
         cfg2 = dict(load_config(), **{k: v for k, v in cfg.items() if k.startswith("_")})
+    except _PeerChanged:
+        return {"id": wid, "status": "dropped", "detail": "peer changed before rename"}
     except RelayConfigError as e:  # its text can name local paths and another relay: for this box only (#888)
         log("relay: relay.json can't be used for rename notice %s: %s" % (wid, e))
         return _refuse_rename(cfg, owner, wid, "its relay settings can't be used right now, so nothing was "
@@ -1951,7 +1978,11 @@ def _move_peer_state(cfg, old, new):
     return moved
 
 
-def rename_peer(old, new, *, until=None, via="hand"):
+class _PeerChanged(RelayError):
+    """A rename notice was opened before the sender was removed or replaced."""
+
+
+def rename_peer(old, new, *, until=None, via="hand", expected_pub=None):
     """Re-key peer OLD as NEW in relay.json: the entry keeps every field it had (allow, files, account_claims, pub),
     OLD goes to renamed_peers (so OLD@... addresses and mail sealed as OLD still reach it), and the per-peer state
     moves. Returns a one-line detail; raises RelayError. Re-runnable: a done rename returns "already"."""
@@ -1960,6 +1991,8 @@ def rename_peer(old, new, *, until=None, via="hand"):
         path = config_path()
         with open(path) as f:
             doc = json.load(f)
+        if expected_pub is not None and cfg["peers"].get(old, {}).get("pub") != expected_pub:
+            raise _PeerChanged("peer changed before rename")
         peers = doc.setdefault("peers", {})
         renamed = doc.get("renamed_peers") if isinstance(doc.get("renamed_peers"), dict) else {}
         if new == cfg["self"]["name"]:
@@ -1993,6 +2026,165 @@ def rename_peer(old, new, *, until=None, via="hand"):
     except Exception as e:  # noqa: BLE001 - the rename is done; the note is a courtesy
         log("relay: rename note for the door not written (%s)" % type(e).__name__)
     return detail
+
+
+# ---------------------------------------------------------------- taking a peer away
+#
+# relay/removed.json: {NAME: {"at", "done", "items": [outbox ids]}} for a removed peer and each older name it had. It
+# keeps what was queued before from going out after a new peer takes the name, and tells a round that began with the
+# old relay.json to stop. The outbox itself is never edited: an ack still finds the message it is for.
+
+def removed_path():
+    return relay_dir("removed.json")
+
+
+def removed_peers():
+    """The names in removed.json, {} without one. A file that can't be read stops the caller: nothing may go out."""
+    try:
+        with open(removed_path(), encoding="utf-8") as f:
+            doc = json.load(f)
+        if not isinstance(doc, dict) or not all(isinstance(r, dict) and isinstance(r.get("items"), list)
+                                                for r in doc.values()):
+            raise ValueError("not an object of names")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        raise LocalStateError("cannot read %s, which names removed peers" % removed_path()) from exc
+    return doc
+
+
+def without_removed(cfg):
+    """Drop removed peers and refresh the permissions of peers rejoined with the same key."""
+    gone = removed_peers()
+    if not any(name in cfg["peers"] for name in gone):
+        return cfg
+    try:
+        now = load_config()["peers"]
+    except RelayError as exc:
+        raise LocalStateError("cannot tell from relay.json whether a removed peer is back") from exc
+    lost = {n for n, p in cfg["peers"].items() if n in gone and (n not in now or now[n]["pub"] != p["pub"])}
+    # A same-key rejoin may have narrower permissions than the round began with.
+    peers = {n: now[n] if n in gone else p for n, p in cfg["peers"].items() if n not in lost}
+    # DefaultAllow compares equal to a fixed desk list even when it grants extra live lanes.
+    return dict(cfg, peers=peers,
+                renamed_peers={old: rec for old, rec in (cfg.get("renamed_peers") or {}).items()
+                               if resolve_peer(cfg, old) not in lost})
+
+
+def _send_item(cfg, item, client, key):
+    """Seal and send one outbox item, unless its peer was removed after it was queued."""
+    if item["id"] in (removed_peers().get(item["to"]) or {}).get("items", ()):
+        raise RelayError("fleet %s was removed after this was queued" % item["to"])
+    client.send(seal(without_removed(cfg), item, key))
+
+
+def _unlink_all(folder, keep=()):
+    """Empty a folder of per-peer state; how many entries went."""
+    try:
+        names = [n for n in os.listdir(folder) if n not in keep]
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    for n in names:
+        at = os.path.join(folder, n)
+        if os.path.isdir(at) and not os.path.islink(at):
+            shutil.rmtree(at)
+        else:
+            os.unlink(at)
+    if not keep:
+        os.rmdir(folder)
+    return len(names)
+
+
+def remove_peer(fleet):
+    """Take peer `fleet` off the current relay: its key, lanes and settings, its older names, its account claims and
+    what is still to go to it. Received files, the seen lists and inbox history stay. Returns counts for the human;
+    raises RelayError. A removal that stopped half way is finished by running it again."""
+    import fleet_accounts
+    with config_lock():
+        cfg = load_config()
+        path = config_path()
+        with open(path) as f:
+            doc = json.load(f)
+        gone = removed_peers()
+        if fleet in cfg["peers"]:
+            names = [fleet] + sorted(old for old in cfg.get("renamed_peers") or {} if resolve_peer(cfg, old) == fleet)
+            try:
+                fleet_accounts.exclusions(cfg)  # a peer kept out of account claims stays out if it is added again
+            except (OSError, ValueError, RecursionError) as exc:
+                raise RelayError("cannot save account claim exclusions; check private state; nothing was removed") from exc
+        elif fleet in gone and not gone[fleet].get("done"):
+            names = sorted(n for n, rec in gone.items() if rec.get("of") == fleet)
+        else:
+            raise RelayError("no peer %s in relay.json (peers: %s); nothing was removed"
+                             % (fleet, ", ".join(sorted(cfg["peers"])) or "none"))
+
+        removal = secrets.token_hex(16)
+        notices = {}
+        with contextlib.suppress(RelayError):
+            notices = (read_rename_journal() or {}).get("notices", {})
+
+        def record(done):
+            waiting = [it for _, it in read_items(checkpoint=relay_dir("outbox.offset")) if it["to"] in names]
+            for name in names:
+                old = (gone.get(name) or {}).get("items", [])
+                gone[name] = {"of": fleet, "notice": notices.get(name), "removal": removal, "at": int(time.time()), "done": done,
+                              "items": sorted({*old, *(it["id"] for it in waiting if it["to"] == name)})}
+            _write_private(removed_path(), json.dumps(gone, sort_keys=True) + "\n")
+            return sum(it["kind"] == "msg" for it in waiting)
+
+        with _Lock("publish"):
+            messages = record(False)  # before relay.json changes: a round under way reads it
+            if fleet in cfg["peers"]:
+                doc["peers"].pop(fleet)
+                for name in names[1:]:
+                    doc["renamed_peers"].pop(name, None)
+                replace_config(doc, path)
+                messages = record(False)  # and what was queued up to that moment
+        held = 0
+        for name in names:
+            with _Lock("peer-%s" % name), _Lock("account-claims-%s" % name):
+                held += _unlink_all(relay_dir("held", name)) + _unlink_all(relay_dir("retry", name))
+                _unlink_all(relay_dir("incoming", name), keep=("done.jsonl",))
+                _unlink_all(relay_dir("account-claims", name))
+                _unlink_all(os.path.join(_files().drop_dir(cfg), ".staging", name))
+                for one in ("live-capabilities", "live-advertised"):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(relay_dir(one, name))
+        held += _drop_held_renames(names)
+        waited = [0, 0, 0]  # calls, mail and chat items, what could not be taken back now
+        import fleet_account_routing
+        if fleet_account_routing.root().is_dir() or fleet_account_routing._calls_folder().is_dir():
+            for name in names:
+                calls, items, _, left = fleet_account_routing.keep_here(ref(name))
+                waited = [waited[0] + len(calls), waited[1] + items, waited[2] + left]
+        transfers = _files().stop_transfers_to(names, "fleet %s was removed from this fleet's peers" % fleet)
+        record(not waited[2])
+    log("relay: peer fleet %s removed: %d message(s) and %d file transfer(s) will not go out" % (
+        fleet, messages, transfers))
+    return {"names": names[1:], "messages": messages, "transfers": transfers, "held": held, "calls": waited[0],
+            "items": waited[1], "left": waited[2]}
+
+
+def _drop_held_renames(names):
+    """What a peer sent under a name this fleet does not know yet, waiting for its rename notice."""
+    dropped = 0
+    try:
+        senders = os.listdir(_held_rename_dir(""))
+    except FileNotFoundError:
+        return 0
+    for sender in senders:
+        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+            for n in os.listdir(_held_rename_dir(sender)):
+                path = _held_rename_dir(sender, n)
+                try:
+                    with open(path) as f:
+                        rec = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                if isinstance(rec, dict) and rec.get("peer") in names:
+                    os.unlink(path)
+                    dropped += 1
+    return dropped
 
 
 # ---------------------------------------------------------------- one push + pull round
@@ -2051,7 +2243,7 @@ def pump_once(cfg, client, wait=0, *, sender_retries=None, reload=None):
     off_path = relay_dir("outbox.offset")
     for end, item in read_items(checkpoint=off_path):
         try:
-            client.send(seal(cfg, item, key))
+            _send_item(cfg, item, client, key)
             stats["pushed"] += 1
         except RelayHTTPError as e:
             if e.status not in (401, 403, 404, 413, 400):
@@ -2087,6 +2279,7 @@ def pump_once(cfg, client, wait=0, *, sender_retries=None, reload=None):
     try:
         for w in got.get("messages") or []:
             body = {k: v for k, v in w.items() if k != "cursor"}
+            cfg = without_removed(cfg)
             res = receive(cfg, body, key)
             if res.get("cfg") is not None:  # a peer renamed itself (#722): the rest of the batch knows its new name
                 cfg = dict(res.pop("cfg"), _live_enabled=None)
@@ -2094,6 +2287,7 @@ def pump_once(cfg, client, wait=0, *, sender_retries=None, reload=None):
             cursor = w.get("cursor")
             mesh._atomic_write(cur_path, "%s\n" % cursor)
             last = cursor
+        cfg = without_removed(cfg)
         flush_gaps(cfg)
         _flush_retries(cfg, key)
         files.tick(cfg, sender_retries)
@@ -2105,7 +2299,7 @@ def pump_once(cfg, client, wait=0, *, sender_retries=None, reload=None):
     # acks written while receiving go out on this same round
     for end, item in read_items(checkpoint=off_path):
         try:
-            client.send(seal(cfg, item, key))
+            _send_item(cfg, item, client, key)
             stats["pushed"] += 1
         except RelayHTTPError as e:
             if e.status not in (401, 403, 404, 413, 400):

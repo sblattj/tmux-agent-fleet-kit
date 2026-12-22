@@ -51,6 +51,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import fleet_desks_retired  # noqa: E402
+import fleet_inbox_text  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 
 BLOCK = 1 << 20               # read size when copying a file into the spool
@@ -71,7 +72,7 @@ INBOX_MAX_BYTES = 4 * 1024 * 1024
 PRIVATE_LANES = (LIVE_INTAKE, INBOX_WIRE)  # no notice in any lane's inbox, on either side
 XFER = re.compile(r"^[0-9a-f]{32}$")
 SHA = re.compile(r"^[0-9a-f]{64}$")
-NAME_PART = re.compile(r"^[^\x00-\x1f\x7f/\\]{1,255}$")
+NAME_PART = re.compile(r"[^/\\]{1,255}")
 DETAIL_CAP = 300
 KINDS = ("file-manifest", "file-chunk", "file-nack", "file-ack", "file-progress", "live-intake-capability")
 LIVE_CAPABILITY = 1
@@ -207,11 +208,12 @@ def _sha(data):
 
 
 def check_name(name):
-    """A transfer file name: relative, '/'-separated parts, none empty, '.', '..' or dot-leading, no control chars."""
+    """A transfer file name: relative, '/'-separated parts, none empty, '.', '..' or dot-leading, nothing
+    that breaks, moves or reorders a line (fleet_inbox_text.UNSAFE)."""
     if not isinstance(name, str) or not name or len(name) > 1024 or name.startswith("/"):
         raise ValueError("bad file name %r" % (name,))
     for part in name.split("/"):
-        if not NAME_PART.match(part) or part.startswith("."):
+        if not NAME_PART.fullmatch(part) or part.startswith(".") or "\t" in part or fleet_inbox_text.UNSAFE.search(part):
             raise ValueError("bad file name %r" % (name,))
     return name
 
@@ -226,7 +228,7 @@ def check_manifest(m):
     total, names, dirs = 0, set(), set()
     for f in files:
         if not isinstance(f, dict) or type(f.get("size")) is not int or f["size"] < 0 \
-                or not isinstance(f.get("sha256"), str) or not SHA.match(f["sha256"]):
+                or not isinstance(f.get("sha256"), str) or not SHA.fullmatch(f["sha256"]):
             raise ValueError("manifest file entry is malformed")
         name = check_name(f.get("name"))
         low = name.lower()
@@ -241,7 +243,7 @@ def check_manifest(m):
         raise ValueError("manifest size does not match its files")
     if total > max_bytes():
         raise ValueError("transfer of %d bytes is over this fleet's cap of %d bytes" % (total, max_bytes()))
-    if not isinstance(m.get("sha256"), str) or not SHA.match(m["sha256"]):
+    if not isinstance(m.get("sha256"), str) or not SHA.fullmatch(m["sha256"]):
         raise ValueError("manifest sha256 is malformed")
     if type(m.get("chunk")) is not int or not 1 <= m["chunk"] <= CHUNK:
         raise ValueError("manifest chunk size is out of range")
@@ -298,7 +300,7 @@ def send_file(frm, to, paths, *, xfer=None):
     with its relay, for a caller that follows the transfer later (on_ref)."""
     core = _core()
     if isinstance(to, str) and "@" not in to:
-        if not core.FLEET_NAME.match(to.partition(":")[0]):
+        if not core.FLEET_NAME.fullmatch(to.partition(":")[0]):
             raise ValueError("invalid fleet name %r: use FLEET or LANE@FLEET" % (to,))
         to = "%s@%s" % (core.DOOR, to)
     lane, fleet, label = core.parse_address(to)
@@ -307,10 +309,106 @@ def send_file(frm, to, paths, *, xfer=None):
         return dict(meta, ref=core.ref(meta["to"]))
 
 
+def _receipt_lock():
+    """The same lock on every relay. Order publishing a receipt against the final check and enqueue of a send."""
+    core = _core()
+    with core.on_relay(""):
+        return core._Lock("file-receipts")
+
+
+class _FromOtherRelays:
+    """What this fleet received on its other relays (none with one relay): a file from there never goes out here. It is
+    known by the file itself, so a path, a linked folder or a hard link makes no difference, and by its hash on record,
+    so a plain copy is known too. Changed, packed or retyped content is not."""
+
+    def __init__(self):
+        core, here = _core(), _core().relay_label()
+        self.files, self.hashes = {}, {}
+        # A config may have been retired while its receipts are still on disk.
+        labels = {""}
+        try:
+            labels.update(n for n in os.listdir(core.relays_root())
+                          if core.FLEET_NAME.fullmatch(n) and n != core.DEFAULT_RELAY)
+        except FileNotFoundError:
+            pass
+        for label in sorted(labels):
+            if label == here:
+                continue
+            with core.on_relay(label):
+                try:
+                    self._read(core, core.shown(label))
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+                    raise ValueError("refused: what came in on relay %s can't be read (%s), so a file from there could "
+                                     "go out on another relay; nothing was sent" % (
+                                         core.shown(label), type(exc).__name__)) from exc
+
+    def _read(self, core, name):
+        roots = {core.relay_dir("files"), core.drop_root(None)}
+        try:
+            with open(core.config_path(), encoding="utf-8") as f:
+                doc = json.load(f)
+            roots.add(core.drop_root(doc["self"].get("files_dir")))
+        except FileNotFoundError:
+            pass
+        try:
+            with open(core.relay_dir("drop-roots.json")) as f:
+                previous = json.load(f)
+            if not isinstance(previous, list) or not all(isinstance(r, str) and os.path.isabs(r) for r in previous):
+                raise ValueError("invalid drop roots")
+            roots.update(previous)
+        except FileNotFoundError:
+            pass
+
+        def fail(exc):
+            if not isinstance(exc, FileNotFoundError):
+                raise exc
+
+        def record(row):
+            files = row.get("files") if isinstance(row, dict) else None
+            if not isinstance(files, list) or not files:
+                raise ValueError("invalid file receipt")
+            for f in files:
+                digest = f.get("sha256") if isinstance(f, dict) else None
+                if not isinstance(digest, str) or not SHA.fullmatch(digest):
+                    raise ValueError("invalid file digest")
+                self.hashes[digest] = name
+
+        incoming = core.relay_dir("incoming")
+        for top in roots | {incoming}:
+            for folder, _, names in os.walk(top, onerror=fail):
+                for n in names:
+                    path = os.path.join(folder, n)
+                    try:
+                        st = os.stat(path)
+                        self.files[st.st_dev, st.st_ino] = name
+                        # A partial transfer protects its files by identity. Only verified bytes
+                        # count toward the copy check, never a peer's proposed digest.
+                        if n == ".relay-manifest.json" and top != incoming:
+                            with open(path, "rb") as f:
+                                row = json.load(f)
+                            record(row)
+                    except FileNotFoundError:
+                        continue
+            if top != incoming:
+                try:
+                    with open(os.path.join(top, "index.jsonl"), "rb") as f:
+                        for line in f:
+                            record(json.loads(line))
+                except FileNotFoundError:
+                    pass
+
+    def refuse(self, name, identity, sha256):
+        came = self.files.get(identity) or self.hashes.get(sha256)
+        if came:
+            raise ValueError("refused: %s came in on relay %s, and a file received on one relay does not go out on "
+                             "another relay; nothing was sent" % (name, came))
+
+
 def _send_file_here(frm, lane, fleet, paths, xfer):
     """send_file on the current relay."""
     core = _core()
     mesh._check_name(frm)
+    before = core.removed_peers()
     cfg = core.load_config()
     fleet = core.resolve_peer(cfg, fleet)  # a peer's old name reaches it after its rename (#722)
     if fleet not in cfg["peers"]:
@@ -325,6 +423,7 @@ def _send_file_here(frm, lane, fleet, paths, xfer):
         if xfer is None:
             raise ValueError("refused: %s takes mail and chat from account routing only" % INBOX_INTAKE)
         lane = INBOX_WIRE
+    identities = []
     xfer = xfer or secrets.token_hex(16)
     tmp = sending_dir(".new-%s-%s" % (xfer, secrets.token_hex(8)))
     os.makedirs(tmp, mode=0o700)
@@ -336,6 +435,8 @@ def _send_file_here(frm, lane, fleet, paths, xfer):
             for name, full in files:
                 h, n = hashlib.sha256(), 0
                 with open(full, "rb") as f:
+                    st = os.fstat(f.fileno())
+                    identities.append((st.st_dev, st.st_ino))
                     for block in iter(lambda: f.read(BLOCK), b""):
                         out.write(block)
                         h.update(block)
@@ -353,7 +454,12 @@ def _send_file_here(frm, lane, fleet, paths, xfer):
                 "state": "sending", "manifest_sent": False, "next": 0, "pending": [], "got": 0, "rounds": 0,
                 "created": now, "last": now, "wires": []}
         _write_json(os.path.join(tmp, "meta.json"), meta)
-        os.rename(tmp, sending_dir(xfer))
+        with _receipt_lock():
+            received = _FromOtherRelays()
+            for entry, identity in zip(entries, identities):
+                received.refuse(entry["name"], identity, entry["sha256"])
+            with core.publishing(cfg, fleet, before):
+                os.rename(tmp, sending_dir(xfer))
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
@@ -367,7 +473,7 @@ def _sending():
         names = sorted(os.listdir(sending_dir()))
     except FileNotFoundError:
         return []
-    return [n for n in names if XFER.match(n)]
+    return [n for n in names if XFER.fullmatch(n)]
 
 
 def _meta(xfer):
@@ -421,7 +527,7 @@ def pending(retries):
 def _seal(cfg, key, fleet, inner):
     core = _core()
     item = dict(inner, id=secrets.token_hex(16), to=fleet)
-    return item["id"], core.seal(cfg, item, key)
+    return item["id"], core.seal(core.without_removed(cfg), item, key)
 
 
 def _chunk_inner(meta, i, f):
@@ -611,7 +717,7 @@ def _tick_sender_transfer(meta, now):
 def on_nack(cfg, fleet, inner):
     core = _core()
     x = inner.get("xfer")
-    if not isinstance(x, str) or not XFER.match(x):
+    if not isinstance(x, str) or not XFER.fullmatch(x):
         return "dropped", "malformed nack"
     with core._Lock("files-out"):
         meta = _meta(x)
@@ -650,7 +756,7 @@ def on_progress(cfg, fleet, inner):
     """file-progress {xfer, got}: the receiver holds `got` distinct chunks. Opens the window; never a resend round."""
     core = _core()
     x, got = inner.get("xfer"), inner.get("got")
-    if not isinstance(x, str) or not XFER.match(x) or type(got) is not int:
+    if not isinstance(x, str) or not XFER.fullmatch(x) or type(got) is not int:
         return "dropped", "malformed progress"
     with core._Lock("files-out"):
         meta = _meta(x)
@@ -669,7 +775,7 @@ def on_progress(cfg, fleet, inner):
 def on_file_ack(cfg, fleet, inner):
     core = _core()
     x, status = inner.get("xfer"), inner.get("status")
-    if not isinstance(x, str) or not XFER.match(x) or status not in ("delivered", "refused"):
+    if not isinstance(x, str) or not XFER.fullmatch(x) or status not in ("delivered", "refused"):
         return "dropped", "malformed file ack"
     with core._Lock("files-out"):
         meta = _meta(x)
@@ -703,6 +809,17 @@ def stop_transfer(xfer, detail):
             _finish_sender(meta, "failed", detail)
 
 
+def stop_transfers_to(names, detail):
+    """stop_transfer for each unfinished transfer to one of these fleets; how many there were."""
+    stopped = 0
+    for x in _sending():
+        meta = _meta(x)
+        if meta and meta["to"] in names and meta["state"] in ("sending", "sent"):
+            stop_transfer(x, detail)
+            stopped += 1
+    return stopped
+
+
 def on_refused_wire(fleet, of, detail, cfg=None):
     """A plain RELAY ack refusing one of our manifest envelopes (an older kit, or a stale envelope): fail it."""
     core = _core()
@@ -730,8 +847,9 @@ def _queue(cfg, fleet, inner, *, item_id=None):
     core = _core()
     if item_id and any(item.get("id") == item_id for _, item in core.read_items()):
         return
-    core._append_item(dict(inner, id=item_id or secrets.token_hex(16), **{
-        "from": cfg["self"]["name"], "to": fleet, "ts": int(time.time())}))
+    with core.publishing(cfg, fleet):
+        core._append_item(dict(inner, id=item_id or secrets.token_hex(16), **{
+            "from": cfg["self"]["name"], "to": fleet, "ts": int(time.time())}))
 
 
 def _ack_file(cfg, fleet, x, status, detail, *, once=False):
@@ -759,7 +877,7 @@ def _record_done(fleet, x, status, detail):
 
 def _partials(fleet):
     try:
-        return [n for n in os.listdir(incoming_dir(fleet)) if XFER.match(n)]
+        return [n for n in os.listdir(incoming_dir(fleet)) if XFER.fullmatch(n)]
     except FileNotFoundError:
         return []
 
@@ -1048,6 +1166,23 @@ def _try_complete(cfg, fleet, x):
         raise
 
 
+def _remember_drop(root):
+    """Keep custom receive paths available to senders with a different environment or a later config."""
+    core = _core()
+    root = os.path.abspath(root)
+    if root == os.path.abspath(core.relay_dir("files")):
+        return
+    path = core.relay_dir("drop-roots.json")
+    with core._Lock("drop-roots"):
+        try:
+            with open(path) as f:
+                roots = json.load(f)
+        except FileNotFoundError:
+            roots = []
+        if root not in roots:
+            _write_json(path, roots + [root])
+
+
 def _complete(cfg, fleet, x):
     """Assemble, verify and drop a transfer whose manifest and chunks are all here. Caller holds the lock."""
     rec = _incoming_meta(fleet, x)
@@ -1055,6 +1190,7 @@ def _complete(cfg, fleet, x):
         return None
     m = rec["manifest"]
     root = drop_dir(cfg)
+    _remember_drop(root)
     stage = os.path.join(root, ".staging", fleet, x)
     inbox = rec["to_lane"] == INBOX_WIRE
     private = rec["to_lane"] == LIVE_INTAKE
@@ -1138,7 +1274,8 @@ def _complete(cfg, fleet, x):
     info = {"xfer": x, "from": fleet, "from_lane": rec["from_lane"], "to_lane": rec["to_lane"],
             "files": m["files"], "size": m["size"], "sha256": m["sha256"], "at": mesh.now()}
     manifest_path = os.path.join(stage, ".relay-manifest.json")
-    _write_bytes(manifest_path, json.dumps(info, sort_keys=True).encode("utf-8"))
+    with _receipt_lock():
+        _write_bytes(manifest_path, json.dumps(info, sort_keys=True).encode("utf-8"))
     if private:
         os.makedirs(os.path.dirname(target_dir), mode=0o700, exist_ok=True)
     os.makedirs(target_dir, mode=0o700, exist_ok=True)
@@ -1155,7 +1292,8 @@ def _complete(cfg, fleet, x):
     if os.path.exists(final):
         shutil.rmtree(stage, ignore_errors=True)
     else:
-        os.rename(stage, final)
+        with _receipt_lock():
+            os.rename(stage, final)
     for folder in replaced:
         finish_live_drop(cfg, fleet, os.path.basename(folder), False, "superseded by a newer live transcript")
         shutil.rmtree(folder)
@@ -1364,7 +1502,7 @@ def on_item(cfg, fleet, wid, inner):
     if kind == "file-progress":
         return on_progress(cfg, fleet, inner)
     x = inner.get("xfer")
-    if not isinstance(x, str) or not XFER.match(x):
+    if not isinstance(x, str) or not XFER.fullmatch(x):
         return "dropped", "malformed transfer id"
     with core._Lock("files-in-%s" % fleet):
         # An early storage error is held by the relay; completion has its own timer.
@@ -1505,10 +1643,10 @@ def _follow(meta, wait):
     while True:
         st = transfer_state(meta["xfer"]) or {}
         if st.get("state") == "delivered":
-            print("DELIVERED %s: %s" % (meta["xfer"], st.get("detail", "")))
+            print("DELIVERED %s: %s" % (meta["xfer"], fleet_inbox_text.body(st.get("detail", ""))))
             return 0
         if st.get("state") == "failed":
-            print("FAILED %s: %s" % (meta["xfer"], st.get("detail", "")))
+            print("FAILED %s: %s" % (meta["xfer"], fleet_inbox_text.body(st.get("detail", ""))))
             return 1
         if time.monotonic() >= deadline:
             print("WAITING %s: still %s after %ds (the relay agent carries it: fleet relay status)" % (

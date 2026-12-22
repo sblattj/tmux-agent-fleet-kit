@@ -188,7 +188,7 @@ def _incoming(label, home, now):
         if not os.path.isdir(fdir):
             continue
         try:
-            xfers = sorted(n for n in os.listdir(fdir) if XFER.match(n))
+            xfers = sorted(n for n in os.listdir(fdir) if XFER.fullmatch(n))
         except OSError:
             xfers = []
         for x in xfers:
@@ -208,7 +208,7 @@ def _incoming(label, home, now):
         index = None
         for d in _rows(os.path.join(fdir, "done.jsonl"), DONE_TAIL):
             x, status, at = d.get("xfer"), d.get("status"), _epoch(d.get("at"))
-            if not (isinstance(x, str) and XFER.match(x)) or status not in ("delivered", "refused") or at is None:
+            if not (isinstance(x, str) and XFER.fullmatch(x)) or status not in ("delivered", "refused") or at is None:
                 continue
             if now - at > AGE_OUT or any(r["xfer"] == x and r["peer"] == _peer(fleet, label)
                                            and r["state"] not in ("done", "failed") for r in out):
@@ -238,7 +238,7 @@ def _outgoing(label, home, now):
     out = []
     base = os.path.join(home, "sending")
     try:
-        xfers = sorted(n for n in os.listdir(base) if XFER.match(n))
+        xfers = sorted(n for n in os.listdir(base) if XFER.fullmatch(n))
     except OSError:
         return out
     for x in xfers:

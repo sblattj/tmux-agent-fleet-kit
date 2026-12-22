@@ -9,7 +9,7 @@ It is off on every fleet until that fleet's own human turns it on.
 ## Before you start
 
 1. The two fleets are relay peers (`fleet relay join ...`, README "Fleet-to-fleet relay"). On the work fleet, `python3 lib/fleet_relay.py check` passes and the primary fleet is in its peers.
-2. On the primary fleet, the work fleet's peer entry lets it reach INBOX: no `allow` key (every desk is allowed), or an `allow` list that names `INBOX`. File transfers are on for that peer (`fleet relay peer WORKFLEET` prints `files=on`).
+2. On the primary fleet, the work fleet's peer entry lets it reach INBOX: no `allow` key (every desk is allowed), or an `allow` list that names `INBOX`. File transfers are on for that peer (`fleet relay peer WORKFLEET` prints `files=on`). On a further relay a new peer starts with files off and only the lanes named at `join`: turn them on with `fleet relay peer WORKFLEET --files on`.
    A primary fleet marked `personal` also refuses a work fleet's calendar until its own human says yes there (a DECIDE call on that fleet), then: `fleet relay peer WORKFLEET --auto-forward calendar`. That takes this calendar forward and nothing else a work fleet sends by itself (no calls, mail or chat), and INBOX doesn't have to be on the `allow` list for it. `--auto-forward on` takes every kind and still needs INBOX on that list. `calendar` needs v1.0.39 or later on the primary fleet; an older kit there ignores the setting and refuses the calendar.
 3. The work fleet has a calendar source that INBOX already reads (`[sources.teams-calendar]` in inbox.toml, accepted, `fleet inbox calendar busy` reports it).
 
