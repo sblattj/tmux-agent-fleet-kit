@@ -61,7 +61,11 @@ can_start() { # the network answers (waited for on the first try), and Claude wo
 bring_back_record() { # issue #1053: what fleet prepare-restart wrote down; it also ends the pause
   local try
   for try in 1 2 3; do
-    can_start "$try" "fleet start, then fleet restore" || return
+    # A Codex-only fleet may not even have Claude installed.
+    if ! jq -e '[.cut[]? | select(.kind == "no-return") | .name] as $skip |
+        [.lanes[] | select(.live and .cli == "claude") | .name] - $skip | length == 0' "$STATE/restart/record.json" >/dev/null; then
+      can_start "$try" "fleet start, then fleet restore" || return
+    fi
     say "bringing back what fleet prepare-restart stopped (try $try)"
     if fl restore ${rest[@]+"${rest[@]}"}; then say "the fleet is back"; return; fi
     say "the fleet is not all back"

@@ -281,8 +281,10 @@ def end_helpers():
     end = time.monotonic() + fp._float("FLEET_RESTART_HELPER_WAIT", 20.0)
     while time.monotonic() < end and any(fp._alive(p) for p in pids):
         time.sleep(0.2)
+    remaining = [what for pid, what in pids.items() if fp._alive(pid)]
     for pid, what in pids.items():
         print("%s %s %s" % (("WARN", what, "still runs (pid %d)" % pid) if fp._alive(pid) else ("OK stopped", what, "")))
+    return remaining
 
 
 def login_on():
@@ -305,7 +307,9 @@ def stop_all(rec, me, items, cut):
         if die_after and k == die_after:
             os._exit(9)
         if not helpers and is_desk(x) and (n == "ROUTE" or n == me):
-            end_helpers()  # before ROUTE: stopping ROUTE ends its side runs, and the relay agent is one
+            if end_helpers():  # before ROUTE: stopping ROUTE ends its side runs, including the relay
+                print("NOT SAFE: helpers still running. Retry prepare-restart.")
+                return fp.NOT_SAFE
             helpers = True
         if n in now_live:
             if n == me:
@@ -322,16 +326,29 @@ def stop_all(rec, me, items, cut):
                 continue
         x["stopped"] = fp.stamp()
         write_record(rec)
-    if not helpers:
-        end_helpers()
+    if not helpers and end_helpers():
+        print("NOT SAFE: helpers still running. Retry prepare-restart.")
+        return fp.NOT_SAFE
     still = sorted(f["name"] for f in fp._facts() if f.get("paneAlive"))
     if bad or still:
         print("FAIL still running: %s. Look at it, then run fleet prepare-restart again; fleet restore goes back." % ", ".join(sorted(set(bad + still))))
         return 1
+    if not final_check(rec, cut):
+        return fp.NOT_SAFE
     fp.update(phase="stopped")
     fp._log("prepare-restart", record=rec["id"])
     ready(rec)
     return 0
+
+
+def final_check(rec, cut):
+    # Work named on a previous pass can still be draining on an idempotent retry.
+    named = cut | {i["name"] for i in rec.get("cut", [])}
+    left = [i for i in fp.left(fp.scan()) if not may_cut(i, named)]
+    if left:
+        print_items(left, named)
+        print("NOT SAFE: work remains. Retry prepare-restart or run fleet restore.")
+    return not left
 
 
 def ready(rec):
@@ -379,6 +396,8 @@ def cmd_prepare(a, argv):
         print("%s%s" % (fp.describe(d), "" if new else " (it was paused already)"))
         fp.update(runner=None)
         if rec and not stop_order(rec["lanes"], me) and d.get("phase") == "stopped":
+            if not final_check(rec, cut):
+                return fp.NOT_SAFE
             ready(rec)
             return 0
         if rec:  # a run before this one got as far as the record: what it lists is the truth, some of it is stopped
@@ -560,11 +579,11 @@ def cmd_restore(a):
             print("WARN could not tell a lane what was cut: %s: %s" % (type(e).__name__, e))
         since = (fp.read() or {}).get("since")
         os.replace(fp.record_path(), "%s/done-%s-%s.json" % (restart_dir(), time.strftime("%Y%m%dT%H%M%S"), rec["id"]))
-        fp.lift()
+        fp.lift(exclude=gone)
         fp._log("restore", record=rec["id"], since=since)
         print("resumed: the pause is over")
         sys.stdout.flush()
-        for ln in fp.finish():
+        for ln in fp.finish(exclude=gone):
             print("  " + ln)
         fleet("relay", "tick")
     print("OK restore done")

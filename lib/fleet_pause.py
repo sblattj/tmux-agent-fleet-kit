@@ -745,7 +745,7 @@ def cmd_status(a):
     return 0
 
 
-def finish():
+def finish(exclude=()):
     """What a resume does once pause.json is gone. Every step may run twice."""
     out = flush()
     env = dict(os.environ, FLEET_STATE=state_dir())
@@ -755,7 +755,7 @@ def finish():
         out.append("WARN schedule: %s; the next fleet tick starts it" % e)
     try:
         import fleet_mesh as mesh
-        out += mesh.rearm_tick_lines()
+        out += mesh.rearm_tick_lines(exclude=exclude) if exclude else mesh.rearm_tick_lines()
     except Exception as e:  # noqa: BLE001
         out.append("WARN goal re-arm: %s; the next fleet tick starts it" % e)
     return out
@@ -766,7 +766,7 @@ def _aside():
     os.replace(path(), "%s.damaged-%s-%s" % (path(), time.strftime("%Y%m%dT%H%M%S"), uuid.uuid4().hex[:6]))
 
 
-def lift():
+def lift(exclude=()):
     """Remove pause.json (one that can't be read is moved aside). Returns what was there."""
     with held_lock():
         d = read()
@@ -776,6 +776,11 @@ def lift():
             _mark_told(d)
         except Exception as e:  # noqa: BLE001  never in the way of a resume
             print("WARN could not note the lanes that were told to stop: %s" % e, file=sys.stderr)
+        # Keep excluded lanes' inboxes intact, but don't let an old wake undo --without.
+        for name in exclude:
+            if os.path.basename(name) == name:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(held_dir(), name + ".json"))
         if d.get("damaged"):
             _aside()
         else:

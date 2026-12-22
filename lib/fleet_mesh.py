@@ -4373,7 +4373,7 @@ def _at_empty_prompt(to, entry):
     return not pane_busy(pane, route=False)[0]
 
 
-def rearm_tick_lines(now_s=None):
+def rearm_tick_lines(now_s=None, exclude=()):
     """Issue #902 (fleet tick, fleet tick --hooks-only): start the owed re-arm of each lane that is at an empty prompt
     now, and one WARN line per lane owed one for longer than FLEET_GOAL_REARM_OWED_WARN s (7200)."""
     now_s = time.time() if now_s is None else now_s
@@ -4384,6 +4384,8 @@ def rearm_tick_lines(now_s=None):
         return []
     roster, out = load_roster(), []
     for to in names:
+        if to in exclude:
+            continue
         entry = roster.get(to)
         if not isinstance(entry, dict):
             continue

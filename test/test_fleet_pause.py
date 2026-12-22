@@ -706,6 +706,53 @@ class Pushes(Base):
             self.assertFalse(fp.PUSHES.search(t), t)
 
 
+class RestartSafety(Base):
+    def test_excluded_lane_gets_no_wake_even_if_told(self):
+        self.fake_lanes()
+        self.pause(told=["W1"])
+        mesh.deliver("ROUTE", "W1", "for later")
+        fp.lift(exclude={"W1"})
+        fp.flush()
+        self.assertEqual([], self.wakes)
+        self.assertEqual([], fp.held())
+        self.assertEqual(1, mesh.unread_count("W1"))
+
+    def test_paused_slot_cannot_start_work(self):
+        self.pause()
+        tool = os.path.join(KIT, "bin", "fleet-test-slot")
+        for args in (["take"], ["lock", "release"], ["run", "--no-slot", "--", "true"]):
+            with self.subTest(args=args):
+                r = subprocess.run([tool] + args, capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(0, r.returncode)
+                self.assertIn("paused", r.stdout + r.stderr)
+
+    def test_paused_release_gate_stops_before_worktree_creation(self):
+        self.pause()
+        gate = os.path.join(KIT, "bin", "fleet-release-gate")
+        r = subprocess.run([sys.executable, gate, "run", "--repo", self.st], capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(0, r.returncode)
+        self.assertIn("paused", r.stdout + r.stderr)
+
+    def test_sign_in_for_codex_does_not_require_claude(self):
+        self.put("restart/record.json", {"lanes": [{"live": True, "name": "W1", "cli": "codex"},
+                                                   {"live": False, "name": "P1", "cli": "claude"}]})
+        shutil.copy(os.path.join(KIT, "bin", "fleet-start"), self.st)
+        self.put("fleet", '#!/bin/sh\necho "$1" >> "$FLEET_STATE/calls"\n')
+        env = dict(os.environ, FLEET_CLAUDE_BIN="/missing", FLEET_SIGN_IN_NET_URL="file:///dev/null")
+        subprocess.run(["bash", os.path.join(self.st, "fleet-start"), "--at-sign-in", "--once"], env=env, timeout=20)
+        with open(os.path.join(self.st, "calls")) as f:
+            self.assertIn("restore", f.read().splitlines())
+
+    def test_new_global_work_prevents_ready(self):
+        import fleet_restart as restart
+        self.pause()
+        self.patch(restart, "end_helpers", lambda: [])
+        self.patch(fp, "_facts", lambda: [])
+        self.patch(fp, "scan", lambda: [fp.item("test-slot", "release", "release active")])
+        self.patch(restart, "ready", lambda rec: self.fail("premature READY"))
+        self.assertEqual(fp.NOT_SAFE, restart.stop_all({"lanes": [], "cut": [], "id": "id"}, "", [], set()))
+
+
 class Commands(Base):
     def setUp(self):
         super().setUp()

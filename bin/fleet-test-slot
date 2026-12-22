@@ -284,10 +284,18 @@ def open_slot(held, n, ahead):
     return free[0] if free and free[0] <= n else None
 
 
+def check_pause(d):
+    if os.path.lexists(os.path.join(os.path.dirname(d), "pause.json")):
+        sys.exit("test-slot: the fleet is paused. Retry after fleet resume.")
+
+
 def try_take(d, n, holder, pid, ttl, note, ticket=None):
     """-> (k, rec) for the slot taken (or already held by holder), or (None, holders) when all n are held or go to the
     waiters ahead: every live one, or with a ticket (this process waits) those before it."""
     with mutex(d):
+        # Admission and the pause scanner use the same mutex. An existing waiter keeps its place.
+        if ticket is None or ticket.seq is None:
+            check_pause(d)
         held = held_slots(d)
         for k, rec in sorted(held.items()):
             if rec.get("holder") == holder and (pid is None or rec.get("pid") == pid) and not stale_reason(rec):
@@ -311,6 +319,7 @@ def try_take(d, n, holder, pid, ttl, note, ticket=None):
 def try_lock(d, name, holder, pid, ttl, note):
     """-> (True, rec) when taken (or already held by holder), else (False, the holder's rec)."""
     with mutex(d):
+        check_pause(d)
         p = lock_path(d, name)
         rec = read(p)
         if rec and rec.get("holder") == holder and (pid is None or rec.get("pid") == pid) and not stale_reason(rec):
@@ -517,6 +526,7 @@ def cmd_run(a):
     for name in a.lock:
         check_lock_name(name)
     d, me = state_dir(), os.getpid()
+    check_pause(d)
     got_slot, got_locks = None, []
     seen = []
 

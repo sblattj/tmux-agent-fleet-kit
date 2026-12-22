@@ -244,7 +244,12 @@ t "ROUTE is down now" down ROUTE
 # ---- a lane that never comes back, and a record nobody can read
 jq --arg d "$T/nodir" '.NEW1.dir = $d' "$R" > "$R.t" && mv "$R.t" "$R"
 run "$FLEET" restore --no-proof; eq "NEW1 can't start" 1 "$rc"; has "it says how to go on without it" "$out" "--without NEW1"
+run "$FLEET" send NEW1 "keep this unread"
+t "excluded worker has a wake pending" test -f "$FLEET_STATE/pause-held/NEW1.json"
+jq --arg d "$W" '.NEW1.dir = $d' "$R" > "$R.t" && mv "$R.t" "$R"
 run "$FLEET" restore --no-proof --without NEW1; eq "restore goes on without it" 0 "$rc" || printf '    %s\n' "$out"
+t "the held wake did not restart the excluded worker" down NEW1
+eq "its message stays in the inbox" 1 "$(lines NEW1 'keep this unread')"
 t "the pause is over then" test ! -e "$FLEET_STATE/pause.json"
 run "$FLEET" pause --wait 0 --no-tell; printf '{"lanes": [' > "$REC"
 run "$FLEET" restore --no-proof; eq "a damaged record is not guessed at" 1 "$rc"; has "it says what to do" "$out" "--drop-record"
