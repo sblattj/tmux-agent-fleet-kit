@@ -162,10 +162,10 @@ class Base(unittest.TestCase):
         os.chmod(path, 0o755)
         return path
 
-    def codex(self, first=""):
+    def codex(self, first="", name="desk"):
         """A codex lane whose `codex queue` runs `first`, then writes one line to the returned log per queued message."""
-        self.lane("desk")
-        self.row("desk", cli="codex")
+        self.lane(name)
+        self.row(name, cli="codex")
         log = os.path.join(self.tmp, "codex.log")
         self.job["FLEET_CODEX_BIN"] = self.stub("codex", "%s\necho queued >> %s\n" % (first, log))
 
@@ -624,6 +624,16 @@ print('ok')
         flag = self.break_tmux()
         self.send("desk", "m")
         self.assertEqual("0", self.in_process("""
+import fcntl
+def running():
+    with open(m._waker_lock_path("desk"), "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+end = m.time.time() + 10
+while not running() and m.time.time() < end:  # its waker takes the lock a moment after the sender ends
+    m.time.sleep(0.05)
 spawned = []
 m.spawn_waker = lambda to: spawned.append(to)
 m.deferred_wake_tick()
@@ -721,6 +731,81 @@ m.type_wake = lambda *a, **k: typed.append(1) or (True, 'ok')
 m.deliver('job', 'desk', 'a')
 m.wake_later('desk')
 print('typed', len(typed))
+"""))
+
+    def test_a_repeat_of_a_line_its_waker_woke_for_queues_nothing(self):
+        def fail():
+            return "if [ ! -e %s/once ]; then touch %s/once; echo busy >&2; exit 1; fi" % (self.tmp, self.tmp)
+        with self.subTest("an answer sent again"):
+            queued = self.codex(fail())
+            self.send("desk", "answer")
+            self.ended()
+            self.assertIn("its wake has landed", self.call("__import__('fleet_decisions').rewake('job', 'desk', 'answer')"))
+            self.assertEqual(["queued"], queued())
+        with self.subTest("the live-call notice"):
+            self.kill()
+            self.setUp()
+            queued = self.codex(fail(), "INBOX")
+            src = os.path.join(self.tmp, "call.jsonl")
+            with open(src, "w") as f:
+                f.write(json.dumps({"meta": {"started": int(time.time()) - 5, "updated": time.time(), "ended": False,
+                                             "stale": False}}) + "\n")
+            poll = ("[__import__('listen_sources.live_intake', fromlist=['x']).Intake(lambda t: True)"
+                    ".ingest(__import__('pathlib').Path(%r)), len(m._read_lines(m._inbox_path('INBOX')))][1]" % src)
+            self.assertEqual("1", self.call(poll).strip().splitlines()[-1])
+            self.ended()
+            self.assertEqual("1", self.call(poll).strip().splitlines()[-1])
+            self.assertEqual(["queued"], queued())
+
+    def test_a_sender_and_the_waker_never_queue_at_the_same_time(self):
+        def job(code, *argv):
+            p = subprocess.Popen([sys.executable, "-c", code] + list(argv), env=self.env(FLEET_WAKE_SPAWN="0"),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.addCleanup(p.stdout.close)
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+            return p
+        waker = CALL % "m.wake_later('desk')"
+        for who, first, second, says in (
+                ("a newer line's sender is at it", (SEND, "job", "desk", "L2"), (waker,), "nothing to wake"),
+                ("the waker is at it", (waker,), (CALL % "m.wake('job', 'desk', 'L1', m.load_roster()['desk'])",), "skipped")):
+            with self.subTest(who):
+                if says == "skipped":
+                    self.kill()
+                    self.setUp()
+                tries, go = os.path.join(self.tmp, "n"), os.path.join(self.tmp, "go")
+                queued = self.codex("echo x >> %s\n[ $(($(wc -l < %s))) != 1 ] || { echo busy >&2; exit 1; }\n"
+                                    "while [ ! -e %s ]; do sleep 0.05; done" % (tries, tries, go))
+
+                def tried():
+                    with open(tries) as f:
+                        return f.read().count("x")
+                self.send("desk", "L1", FLEET_WAKE_SPAWN="0")
+                one = job(*first)
+                self.assertTrue(wait(lambda: tried() == 2))
+                two = job(*second)
+                self.assertFalse(wait(lambda: tried() > 2, timeout=2), "both at once")
+                open(go, "w").close()
+                one.wait(20)
+                self.assertIn(says, two.communicate(timeout=20)[0])
+                self.assertEqual(["queued"], queued())
+
+    def test_what_a_maybe_sent_wake_covers_never_shrinks(self):
+        self.lane("desk")
+        self.assertEqual("True True 2 False", self.in_process("""
+import json
+path, entry = m._inbox_path("desk"), m.load_roster()["desk"]
+def line(**kv):
+    m._append_line(path, json.dumps(dict({"id": m.uuid.uuid4().hex, "at": m.now(), "from": "job", "to": "desk", "text": "x"}, **kv)))
+line(); line()
+m.note_deferred("desk", m.MAYBE_SENT, refused=True, entry=entry, upto=2)
+was = m.maybe_sent("desk", entry)
+line(native="pending")  # its own SendMessage may still land
+grace = m.maybe_sent("desk", entry)
+m.note_deferred("desk", m.MAYBE_SENT, refused=True, entry=entry, upto=1)
+lines = m._deferred("desk")["maybe"]["lines"]
+m.os.environ["FLEET_NATIVE_GRACE"] = "0"
+print(was, grace, lines, m.maybe_sent("desk", entry))
 """))
 
     def test_a_failed_codex_queue_is_tried_again_and_queued_once(self):

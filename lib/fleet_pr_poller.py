@@ -281,7 +281,7 @@ def signal(lane, entry, event, key):
     if ok:
         mesh._atomic_write(str(receipt), lane)
         return True, None
-    return False, "%s: %s" % (transport, detail)
+    return False, "%s: %s" % (transport, detail.split(mesh.RETRYING)[0])
 
 
 def registry_version(entry):
