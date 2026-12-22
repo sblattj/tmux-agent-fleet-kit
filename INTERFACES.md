@@ -14,7 +14,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | Var | Default | Meaning |
 |---|---|---|
 | FLEET_TMUX_SESSION | `fleet` | tmux session every window is created in (created detached if missing) |
-| FLEET_TMUX_SOCKET | resolved | every tmux call gets `-L $FLEET_TMUX_SOCKET` (tests use a private server). Unset: `lib/fleet_tmux_socket.sh` (and `.py`) picks a live `-L fleet` server holding the session, else a live default-socket one (empty: an older fleet), else `fleet`; both live: refused (#680). `default` names the default socket |
+| FLEET_TMUX_SOCKET | resolved | every tmux call gets `-L $FLEET_TMUX_SOCKET` (tests use a private server). Unset: `lib/fleet_tmux_socket.sh` (and `.py`) picks a live `-L fleet` server holding the session, else a live default-socket one (empty: an older fleet), else `fleet`; both live: refused (#680). When the server picked this way runs none of the roster's lanes in their recorded panes and one other does (those two, or a socket a live lane's `launch/<NAME>.sh` names), that one is used; two others that do: refused (#1060). `default` names the default socket |
 | FLEET_TMUX_SCOPE | auto | `off`: a kit command that starts the fleet's tmux server inside a systemd `.service` unit starts it in place, not in its own transient scope (issue #725; use it when the unit outlives the fleet, such as one run with `-p KillMode=process`). `FLEET_TMUX_SOCKET_MOVE_SCOPE=off` does the same |
 | FLEET_TMUX_SOCKET_NAME | fleet | the socket name the resolver tries and a new fleet starts on (#680) |
 | FLEET_TMUX_SOCKET_LEGACY | empty | `1`: the fleet is on the default socket, skip the lookup. Set by the resolver and in each lane of such a fleet (#680) |
@@ -59,6 +59,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_AGY_BIN | `agy` | Antigravity CLI binary (tests point it at a stub) |
 | FLEET_WAKE_DEFER_MAX | `900` | seconds a deferred typed wake keeps retrying before it leaves a notice instead (see Typed wakes) |
 | FLEET_WAKE_BACKOFF | `2` | first retry gap of a deferred wake, in seconds; doubles, capped at 30 |
+| FLEET_WAKE_TRIES | `40` | refused or failed tries of one wake before its waker gives up, if `FLEET_WAKE_DEFER_MAX` has not ended it first (#1060) |
 | FLEET_WAKE_ECHO_WAIT | `2` | seconds a typed wake waits for its text to show in the box; still empty after that means in flight, and the text is never typed again (issue #150) |
 | FLEET_WAKE_INFLIGHT_MAX | `30` | seconds an unseen paste blocks another paste into that pane when its lane is unknown; a lane's pointer is held until the lane reads its inbox, the pane runs another process or the lane gets another session, and is dropped after this long only when nothing is unread (issues #150, #618) |
 | FLEET_WAKE_SUBMIT_WAIT | `3` | seconds after Enter for the box to stop holding the pointer; after that the kit clears it, so no unsent text stays behind (issue #150) |
@@ -1171,6 +1172,12 @@ lane, flock on `wake/<to>.lock`) retries with backoff (`FLEET_WAKE_BACKOFF`, dou
 the lane reads its inbox, or `FLEET_WAKE_DEFER_MAX` passes. Then it leaves a notice that types nothing:
 `display-message -d 15000` on every attached client and the pane option `@fleet_unread` ("N from X", cleared by
 `peer_inbox`; show it with `#{@fleet_unread}` in a status format).
+A wake that ended refused or failed for a live lane (the pane not shown to be the lane's, a codex or OpenCode queue
+that failed) goes the same way (#1060): `wake/<to>.deferred` gets `refused: true`, and the one waker looks the server up
+again on each try. It also ends when the lane is parked, done or held, or after `FLEET_WAKE_TRIES` tries. At the limit
+ROUTE gets one `WAKE-DEFERRED` line naming the lane and the message id (never about ROUTE itself). `fleet tick` starts
+a waker again for a `refused` marker whose waker died with its job. A desk that never gets typed keys gets no waker.
+Once Enter was pressed but not seen to land, the same messages are never typed again.
 Check, type, verify and Enter run under a per-pane flock (`wake/pane-<id>.lock`, waits up to 8 s, else counts as
 busy), so two senders never type into one box at once. After typing, Enter is sent only once the input row reads
 exactly the pointer (whitespace ignored, wrapped rows joined). When the box instead holds only a piece of what was

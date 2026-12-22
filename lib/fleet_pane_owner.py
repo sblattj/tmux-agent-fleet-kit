@@ -43,6 +43,8 @@ FORMAT = "#{pane_id}\t#{pane_dead}\t#{pane_pid}\t#{window_activity}\t#{pane_star
 # a socket that can't be opened for another reason (permission denied, a sandbox) is no answer, not "no server"
 NO_SERVER = ("no server running", "no sessions", "(No such file or directory)", "(Connection refused)")
 
+WHY = [""]  # why the last snapshot() is None, for a refusal's text (issue #1060)
+
 # start is None when tmux gave no start-command field at all; "" is a pane opened with no command (a shell)
 Pane = collections.namedtuple("Pane", "dead pid activity start")
 
@@ -69,6 +71,14 @@ def tmux_argv(*args):
     """tmux on the fleet's socket. -u: outside tmux and without a UTF-8 locale, tmux prints "_" for each tab, and no pane
     can be read. No locale name exists on every system, so the flag and not LC_ALL."""
     sock = os.environ.get("FLEET_TMUX_SOCKET")
+    if not sock and os.environ.get("FLEET_TMUX_SOCKET_LEGACY") != "1":
+        # issue #1060: a scheduled job or a CLI's MCP server has no fleet variables. Unset used to mean the default
+        # server here while fleet_mesh looked the fleet's up, so a live lane's pane read as gone
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import fleet_tmux_socket  # lazy: it imports this module
+        sock = fleet_tmux_socket.ensure()
     return ["tmux"] + (["-uL", sock] if sock else ["-u"]) + list(args)
 
 
@@ -83,7 +93,8 @@ def _tmux(*args):
         # stdin off the caller's tty: tmux checks TERM on a tty stdin and fails under TERM=unknown (#833)
         p = subprocess.run(tmux_argv(*args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=15)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as e:
+        WHY[0] = "tmux could not be run: %s" % type(e).__name__
         return None
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
 
@@ -98,12 +109,17 @@ def no_session():
 def snapshot():
     """Every pane of the fleet's tmux server in one call: {} when there is no server or it has no session, None when
     tmux can't answer."""
+    WHY[0] = ""
     r = _tmux("list-panes", "-a", "-F", FORMAT)
     if r is None:
         return None
     rc, out, err = r
     if rc != 0:
-        return {} if any(s in err for s in NO_SERVER) or no_session() else None
+        if any(s in err for s in NO_SERVER) or no_session():
+            return {}
+        WHY[0] = "tmux exit %d: %s" % (rc, " ".join(err.split())[:120])
+        return None
+    WHY[0] = "" if parse(out) else "tmux listed no pane that can be read"
     # a server with a session always has a pane: no row read means the output can't be read, unless the sessions
     # ended between the two calls
     return parse(out) or ({} if no_session() else None)

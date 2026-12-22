@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- A message from a background job wakes the desk it is for (fixes #1060). A launchd or cron job, or the MCP server Codex starts, doesn't have the fleet's variables, so the check before typing looked for the desk's pane on tmux's default server and refused. It now finds the server that runs this fleet's lanes, also when that server has another name. The check itself is as strict as before.
+  - A wake that was refused or failed for a live lane is tried again with growing waits, by one waker per lane, until it lands, the message is read, or the lane is parked or held. After `FLEET_WAKE_DEFER_MAX` seconds or `FLEET_WAKE_TRIES` tries (new, 40), ROUTE gets one `WAKE-DEFERRED` line with the lane and the message id. If the waker died with its job, `fleet tick` starts it again.
+  - A wake whose Enter was pressed but not seen to land is no longer typed again for the same messages.
+  - The refusal now says why tmux couldn't answer.
+
 ## v1.0.45 (2026-12-21)
 
 ### Fixed

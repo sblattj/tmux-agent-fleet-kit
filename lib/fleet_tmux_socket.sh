@@ -16,11 +16,15 @@
 # FLEET_TMUX_SOCKET_NAME overrides the name `fleet`. The lookups run tmux with TMUX unset, so a decoy or another
 # server's TMUX never decides it.
 #
+# - the server that rule names holds no pane of this fleet and one other does: that other one (issue #1060).
+#
 # Also (issue #673): inside a lane of a default-socket fleet TMUX_TMPDIR is the lane's private dir; the kit's own tmux
 # calls use the fleet's again. A TMUX_TMPDIR the caller set itself (a test's sandbox) is kept.
 if [ -n "${FLEET_LANE_TMUX_TMPDIR:-}" ] && [ "${TMUX_TMPDIR:-}" = "$FLEET_LANE_TMUX_TMPDIR" ]; then
   if [ -n "${FLEET_SERVER_TMUX_TMPDIR:-}" ]; then export TMUX_TMPDIR=$FLEET_SERVER_TMUX_TMPDIR; else unset TMUX_TMPDIR; fi
 fi
+
+FLEET_TMUX_SOCKET_LIB=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd -P)
 
 # fleet_tmux_socket_pick: prints the socket name (empty = the default socket); exit 1 with a FAIL line on stderr when
 # both servers hold the session.
@@ -38,7 +42,20 @@ fleet_tmux_socket_pick() {
       "$sess" "$own" "$own" >&2
     return 1
   fi
-  [ "$d" = 1 ] && [ "$o" = 0 ] && return 0
+  [ "$d" = 0 ] || own=
+  # issue #1060: a name is weak evidence (the default server can hold a session called `fleet` too, and a fleet started
+  # with FLEET_TMUX_SOCKET=<name> is on neither). A server that runs one of this fleet's launch scripts is the fleet's;
+  # when the one picked by name runs none, the python twin looks for the server that holds the roster's panes.
+  local st=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet} got
+  if [ -s "$st/roster.json" ] &&
+    ! env -u TMUX tmux -uL "${own:-default}" list-panes -a -F '#{pane_start_command}' 2>/dev/null | grep -qF "$st/launch/"; then
+    got=$(python3 "$FLEET_TMUX_SOCKET_LIB/fleet_tmux_socket.py" pick) || {
+      [ $? != 3 ] || return 1  # 3: refused, with its FAIL line. No python: the pick by name, as before
+      got=${own:-default}
+    }
+    [ "$got" = default ] || printf '%s' "$got"
+    return 0
+  fi
   printf '%s' "$own"
 }
 
