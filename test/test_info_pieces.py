@@ -380,6 +380,21 @@ class Frame(Base):
         self.assertEqual(plain, self.V.screen(self.m, 90, 24, st, self.views, self.h, color=False))
         print("PASS color: outbox markers by state, channels by channel, sent dimmed; same text as NO_COLOR")
 
+    def test_a_message_that_went_out_twice_is_not_a_plain_dimmed_sent(self):
+        import fleet_burn_pane as bp
+        self.m["outbox"] = self.outbox_model()
+        self.m["outbox"][4].update(copies=2, where="chat")
+        st = self.V.new_state(self.views)
+        self.V.apply("3", st, self.m, self.views)
+        out = self.V.screen(self.m, 90, 24, st, self.views, self.h, color=True)
+        row = next(x for x in out if "d4 " in x)
+        self.assertIn(bp.SGR["hot"] + "SENT x2" + bp.RESET, row)
+        self.assertFalse(row.startswith(bp.SGR["dim"]), row)
+        view = next(v for v in self.views if v.name == "outbox")
+        detail = "\n".join(view.detail_lines(self.m, "d4", 90))
+        self.assertIn("it went out 2 times: delete the extra copies in the chat", detail)
+        self.assertNotIn("sends it, once", detail)
+
     def test_outbox_view_without_a_ledger_reads_nothing_and_writes_nothing(self):
         before = sorted(os.walk(os.environ["FLEET_STATE"]))
         rows = self.V.outbox_rows()

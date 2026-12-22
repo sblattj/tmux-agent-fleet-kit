@@ -505,7 +505,8 @@ def outbox_rows(now=None):
                      "from": msg.get("from") or msg.get("source") or "", "at": at, "age": age, "text": text,
                      "trail": trail.get(mid, [])[-4:], "status": (found.get(mid) or {}).get("state"),
                      "number": (found.get(mid) or {}).get("number"), "label": (found.get(mid) or {}).get("label"),
-                     "unread": (found.get(mid) or {}).get("unread")})
+                     "unread": (found.get(mid) or {}).get("unread"),
+                     "copies": ob.posted_copies(msg), "where": ob.where(msg)})
     rows.sort(key=lambda r: str(r.get("at") or ""), reverse=True)
     return rows
 
@@ -532,6 +533,8 @@ SEND_WORDS = re.compile(r"send\s+([1-9][0-9]*(?:[b-z](?:[1-9][0-9]*)?)?)", re.I)
 def mark_of(r):
     """(marker, palette class) of one outbox row."""
     state = r.get("status") or ""
+    if r.get("copies"):  # it is there more than once: the human deletes the extra ones, so never a dimmed SENT
+        return "SENT x%d" % r["copies"], "hot"
     if state == "waiting" and r.get("unread"):  # issue #1047: its card can't be approved
         return "NEW CARD", "idle"
     if r.get("state") == "staged" and state in ("waiting", "expired", "old approval, not used"):
@@ -670,6 +673,8 @@ class OutboxView(PlainView):
         out += ["  | " + ln for ln in r["text"]] or ["  | ? (no draft text kept)"]
         if r["trail"]:
             out.append("  trail  " + ", ".join(r["trail"]))
+        if r.get("copies"):
+            return out + ["  it went out %d times: delete the extra copies in the %s" % (r["copies"], r["where"])]
         out.append("  send: enter shows its card; the human's send N here or in DECIDE sends it, once")
         return out
 

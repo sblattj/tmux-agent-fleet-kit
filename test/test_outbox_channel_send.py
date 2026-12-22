@@ -11,6 +11,7 @@ snapshot_approval on the kit's files, and refuse when they refuse or echo otherw
 usage: test_outbox_channel_send.py [unittest args]
 """
 import json
+import subprocess
 import sys
 import time
 import unittest
@@ -485,6 +486,12 @@ class ChannelSend(LivingBase):
         self.assertIn("sent 2 times: delete the extra copies", self.fleet("ll", "--all"))
         self.assertIn("sent 2 times; delete the extra copies in the channel", self.fleet("status"))
         self.assertIn("It went out 2 times; delete the extra copies in the channel", self.inbox("DECIDE", "result")[-1])
+        pane = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fleet_info_views as v; "
+                               "r = v.outbox_rows(); print(v.mark_of(r[0])[0]); "
+                               "print('\\n'.join(v.OutboxView().detail_lines({'outbox': r}, 'd', 90)))",
+                               str(HERE.parent / "lib")], env=self.env, stdout=subprocess.PIPE, text=True, timeout=60).stdout
+        self.assertEqual(pane.splitlines()[0], "SENT x2")
+        self.assertIn("it went out 2 times: delete the extra copies in the channel", pane)
         self.send("d", rc=None)
         self.assertEqual(len(self.rows("presses")), 1)
 
