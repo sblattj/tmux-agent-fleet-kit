@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -113,6 +114,22 @@ class TestLcFrame(unittest.TestCase):
         text = "\n".join(str(ln) for w in (120, 46) for ln in tui.list_lines(m, w) + tui.detail_lines(m, "c:Q1", w))
         self.assertIn("BACK", text)
         self.assertNotRegex(text, "[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e]")
+
+    def test_only_the_humans_own_move_counts_and_once(self):
+        """Not the call that is merely selected: a poll may bring a new version of it under the cursor."""
+        m, st, got = model(), tui.new_state(), []
+        with mock.patch.object(tui.fleet_call_shown, "count_moved", lambda c: got.append(c["id"])):
+            st["sel"] = "c:Q2"
+            tui.count_moved(st, m)
+            self.assertEqual(got, [], "selected, no key")
+            tui.apply("down", st, m, tl.Recorder())
+            tui.count_moved(st, m)
+            tui.count_moved(st, model())
+            self.assertEqual(got, ["Q3"], "one key, then a poll")
+            st["sel"] = "c:Q6"
+            tui.apply("down", st, m, tl.Recorder())
+            tui.count_moved(st, m)
+            self.assertEqual(got, ["Q3"], "j on the last row moves nowhere")
 
     def test_a_call_without_a_label_is_drawn_as_before(self):
         """An older `lc --json`, or labels that could not be made."""
