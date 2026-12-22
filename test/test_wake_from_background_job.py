@@ -309,6 +309,7 @@ class RetryTest(Base):
         def held():
             with open(os.path.join(self.state, "desks-off.json"), "w") as f:
                 json.dump({"DESK": {"at": "2026-01-01T00:00:00Z"}}, f)
+        # parked or held: it waits for the lane until its limit, and says nothing to ROUTE
         for n, (why, act) in enumerate((("read", read), ("parked", lambda: self.row("desk", status="parked")),
                                         ("held", held))):
             with self.subTest(why):
@@ -317,7 +318,7 @@ class RetryTest(Base):
                     self.setUp()
                 self.lane("desk")
                 flag = self.break_tmux()
-                self.send("desk", "m")
+                self.send("desk", "m", FLEET_WAKE_DEFER_MAX="4")
                 self.assertTrue(self.marker("desk"))
                 act()
                 self.ended(1)
@@ -326,6 +327,7 @@ class RetryTest(Base):
                 self.call("m.deferred_wake_tick()")
                 self.assertEqual(len(self.ends()), 1, self.ends())
                 self.assertEqual(self.logged("desk", "PASTE"), [])
+                self.assertFalse(os.path.exists(os.path.join(self.state, "inbox", "ROUTE.jsonl")))
 
     def test_the_desk_that_never_gets_typed_keys_still_does_not(self):
         self.lane("DECIDE", role="decide")
@@ -538,6 +540,73 @@ print(len(spawned))
         os.unlink(flag)
         self.assertFalse(wait(lambda: self.ends() or self.logged("desk", "PASTE"), timeout=1.5))
         shutil.rmtree(moving)
+        self.one_wake("desk")
+
+    def test_a_lane_parked_for_a_moment_is_woken_when_it_is_back(self):
+        pane = self.lane("desk")
+        flag = self.break_tmux()
+        self.send("desk", "m", FLEET_WAKE_BACKOFF="0.2")
+        self.row("desk", status="parked")
+        os.unlink(flag)
+        self.call("m.deferred_wake_tick()")
+        self.assertTrue(self.marker("desk"), "tick dropped what the waker still works from")
+        self.assertFalse(wait(lambda: self.ends() or self.logged("desk", "PASTE"), timeout=1.5))
+        self.row("desk", status="live", pane=pane)
+        self.one_wake("desk")
+
+    def test_a_newer_line_gets_the_full_time_and_route_still_hears_of_the_first(self):
+        self.lane("desk")
+        self.assertEqual("notice True 1 1", self.in_process("""
+import json, time
+m.type_wake = lambda *a, **k: (False, 'down')
+m.not_own_pane = lambda *a, **k: None
+def add(i, **more):
+    m._append_line(m._inbox_path('desk'), json.dumps(dict({'id': i, 'from': 'job', 'text': i}, **more)))
+add('a')
+m.note_deferred('desk', 'refused', refused=True)
+tell, told, begin, sleep = m.deliver, [], time.time(), time.sleep
+m.deliver = lambda frm, to, text, **k: told.append(time.time() - begin)
+added = []
+def pause(s):
+    sleep(s)
+    if not added and time.time() - begin > 2:
+        added.append(1)
+        add('b')
+    if len(added) == 1 and time.time() - begin > 4:
+        added.append(1)
+        add('c', quiet='record-only')  # asks for no wake, so it buys no time
+m.time.sleep = pause
+got = m.wake_later('desk')
+took = time.time() - begin
+print(got, 5 <= took < 6.8, len(told), int(3 <= told[0] < 4.5))
+""", FLEET_WAKE_DEFER_MAX="3", FLEET_WAKE_BACKOFF="0.2"))
+
+    def test_a_waker_that_waited_for_the_pane_sees_the_wake_may_have_landed(self):
+        self.lane("desk")
+        self.assertEqual("typed 1 None", self.in_process("""
+import json
+typed = []
+m._type_wake_locked = lambda pane, note, cli, still, *a, **k: (
+    (typed.append(1) or (False, 'it ' + m.MAYBE_SENT)) if still() else (True, 'skipped (0 unread at fire time)'))
+m._append_line(m._inbox_path('desk'), json.dumps({'id': 'a', 'from': 'job', 'text': 'a'}))
+entry = m.load_roster()['desk']
+real = m._PaneLock
+class Lock(real):  # the first one through is another sender, right before this one gets the lock
+    def __enter__(self):
+        if m._PaneLock is Lock:
+            m._PaneLock = real
+            m.type_pointer('job', 'desk', entry, m._wake_needed)
+        return super().__enter__()
+m._PaneLock = Lock
+ok, why = m.type_pointer('job', 'desk', entry, m._wake_needed)
+print('typed', len(typed), ok)
+"""))
+
+    def test_a_cli_move_wakes_for_what_the_old_session_did_not_read(self):
+        self.codex()
+        self.send("desk", "a")
+        self.row("desk", cli="claude")
+        self.call("__import__('fleet_move').mesh_wake('desk', False)", FLEET_TMUX_SOCKET=OWN)
         self.one_wake("desk")
 
     def test_an_agy_dialog_is_never_typed_into_by_the_waker(self):

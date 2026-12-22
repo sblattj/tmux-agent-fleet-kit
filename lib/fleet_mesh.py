@@ -1221,6 +1221,21 @@ def agy_refusal(to, pane):
     return None
 
 
+def type_pointer(frm, to, entry, needed):
+    """type_wake() of the inbox pointer. Asked and recorded under the pane lock, so whoever waited for that lock sees what
+    the one before it did: the lines are woken for, or their wake MAYBE_SENT and is not typed again."""
+    if maybe_sent(to, entry):
+        return None, "Enter was pressed and " + MAYBE_SENT
+    upto = len(_read_lines(_inbox_path(to)))
+    ok, why = type_wake(entry["pane"], wake_note(frm, to, entry), entry.get("cli"),
+                        still=lambda: needed(to)[0] > 0 and not maybe_sent(to, entry), lane=to,
+                        landed=lambda: maybe_sent(to, entry) or mark_woken(to),  # a skipped one comes here too
+                        unsure=lambda why: note_deferred(to, why, refused=True, entry=entry, upto=upto))
+    if ok and why.startswith("skipped") and maybe_sent(to, entry):
+        return None, "Enter was pressed and " + MAYBE_SENT
+    return ok, why
+
+
 def entry_typed(entry):
     return entry.get("transport") != "acp" and entry.get("cli") in ("claude", "kiro", "agy")
 
@@ -1337,8 +1352,7 @@ def _wake(frm, to, text, entry):
             notice(to, entry, frm, unread_count(to), why)
             return "tmux send-keys", True, "deferred (%s); not typed, tmux notice left" % why
         needed = _rewake_lines if doorbell else _wake_needed
-        ok, detail = type_wake(pane, wake_note(frm, to, entry), cli, still=lambda: needed(to)[0] > 0, lane=to,
-                               landed=lambda: mark_woken(to))
+        ok, detail = type_pointer(frm, to, entry, needed)
         if ok is None:  # the pane is busy: never type into it now; a detached waker retries, then leaves a notice
             note_deferred(to, detail)
             if spawn_waker(to):
@@ -2212,7 +2226,7 @@ INFLIGHT_MAX = 30  # seconds an unseen paste blocks another paste when its lane 
 SUBMIT_WAIT = 3.0  # seconds after Enter for the box to empty before our text is cleared (issue #150)
 
 
-def type_wake(pane, note, cli=None, still=None, lane=None, landed=None):
+def type_wake(pane, note, cli=None, still=None, lane=None, landed=None, unsure=None):
     """Type `note` + Enter only into an empty, quiet prompt. Returns (True|False, detail), or (None, why) if busy.
     cli: the lane's CLI when known; "claude" (or an unknown CLI on a `❯` prompt row) gets a bracketed paste.
     still: for a wake pointer, a callable that says whether the lane still has unread lines; it is asked under the
@@ -2221,13 +2235,16 @@ def type_wake(pane, note, cli=None, still=None, lane=None, landed=None):
     (issue #618), so a busy box gets one pointer, not one per retry.
     landed: called on success while the pane lock is still held (the caller's mark_woken). Issue #852: marked after
     the lock dropped, a second sender got the lock, read the lines as still unwoken, pasted its pointer, then saw them
-    woken before Enter and had to clear its own pointer from the box again."""
+    woken before Enter and had to clear its own pointer from the box again.
+    unsure: called with the detail, also under the lock, when Enter was pressed and not seen to submit (issue #1060)."""
     with _PaneLock(pane) as got:
         if not got:
             return None, "another wake is typing into %s" % pane
         res = _type_wake_roomy(pane, note, cli, still, lane)
         if res[0] is True and landed is not None:
             landed()
+        elif res[0] is False and unsure is not None and MAYBE_SENT in res[1]:
+            unsure(res[1])
     if res[0] is True and (cli or "claude") == "claude" and os.environ.get("FLEET_RESUME_DIALOG_AFTER") != "0":
         try:  # issue #784: the message can bring up Claude's resume-size dialog in an old idle session
             import fleet_resume_dialog
@@ -2788,9 +2805,9 @@ def note_deferred(to, why, refused=False, entry=None, upto=None):
     rec.setdefault("since", now())  # ISO UTC like the rest of the state (a state copy shifts it; an epoch it would not)
     rec["lines"] = lines
     rec["why"] = str(why)[:200]
-    rec["refused"] = refused
-    if MAYBE_SENT in str(why):
-        rec["maybe"] = {"lines": lines if upto is None else upto, "at": _wake_target(entry or {})}
+    rec["refused"] = refused or bool(rec.get("refused"))  # a busy box later on does not end that waker's job
+    if entry and MAYBE_SENT in str(why):
+        rec["maybe"] = {"lines": lines if upto is None else upto, "at": _wake_target(entry)}
     try:
         _ensure_write_dir(path)
         _atomic_write(path, json.dumps(rec) + "\n")
@@ -2842,6 +2859,19 @@ def _waiting(to, upto=None):
     return out
 
 
+def _newest_waiting(to):
+    """The number of the newest inbox line that still needs a wake; 0 for none."""
+    done, lines = _native_confirmed(to), _read_lines(_inbox_path(to))
+    for n in range(len(lines), max(read_cursor(to), _woken(to)), -1):
+        try:
+            rec = json.loads(lines[n - 1])
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and not _delivered(rec, done) and not _quiet_row(rec):
+            return n
+    return 0
+
+
 def _first_waiting(to):
     """The oldest line that still needs a wake and can be read, {} for none."""
     return next((rec for rec in _waiting(to) if rec), {})
@@ -2886,7 +2916,7 @@ REFUSED_ADVICE = ("Check that its pane is up (fleet ls) and that the sender can 
 def deferred_wake_tick():
     """fleet tick: `WARN wake: ...` per lane whose typed wake has been deferred past FLEET_WAKE_DEFER_WARN_MIN with
     lines still unread, and one WAKE-DEFERRED line to ROUTE per deferral. A marker with nothing left to wake for, or
-    on a parked or finished lane, is dropped."""
+    on a parked or finished lane with no waker running, is dropped."""
     out, limit = [], _env_float("FLEET_WAKE_DEFER_WARN_MIN", DEFER_WARN_MIN) * 60
     d = os.path.join(state_dir(), "wake")
     try:
@@ -2907,7 +2937,8 @@ def deferred_wake_tick():
             continue
         entry = roster.get(to)
         if not isinstance(entry, dict) or entry.get("status") in ("parked", "done"):
-            clear_deferred(to)
+            if not _waker_running(to):  # one that runs waits for the lane to come back
+                clear_deferred(to)
             continue
         need, _, frm = (_rewake_lines if typed_doorbell(entry) else _wake_needed)(to)
         if not need:
@@ -2946,6 +2977,14 @@ def mark_woken(to, upto=None):
         log("mark_woken %s: %s" % (to, e))
     if not _waiting(to):
         clear_deferred(to)
+
+
+def forget_woken(to):
+    """The lane runs in a new session (a CLI move): a pointer the old one got says nothing about its unread lines."""
+    try:
+        os.remove(_woken_path(to))
+    except OSError:
+        pass
 
 
 def _woken(to):
@@ -3049,9 +3088,10 @@ def wake_later(to):
         why, frm, need = "input busy", None, 0
         rec = _deferred(to) or {}
         refused, tries = bool(rec.get("refused")), 0  # issue #1060: started for a wake that was refused or failed
+        seen, first = _newest_waiting(to), time.time()
         if refused:
             why = rec.get("why") or why
-            start = time.time()
+            start = first = time.time()
             time.sleep(step)  # the sender tried a moment ago
         while True:
             entry = load_roster().get(to) or {}
@@ -3059,13 +3099,24 @@ def wake_later(to):
                 start = start or time.time()  # the lane comes back in another pane: look again then
                 time.sleep(min(step, 5))
                 continue
-            if entry.get("status") in ("parked", "done") or hold_reason(to, entry):
-                clear_deferred(to)  # the message waits in the inbox for the lane to come back; nothing is typed
-                log("wake-later %s: parked, done or held; no wake" % to)
-                return "not live"
             doorbell = typed_doorbell(entry)  # issue #663: never count a line the desk sent itself
             needed = _rewake_lines if doorbell else _wake_needed
             need, wait, frm = needed(to)
+            newest = _newest_waiting(to)
+            if newest > seen and need and start is not None:
+                # a newer line's own waker left it to this one, so it gets the full time and tries
+                start, step, tries = time.time(), _env_float("FLEET_WAKE_BACKOFF", 2), 0
+            seen = max(seen, newest)
+            if entry.get("status") in ("parked", "done") or hold_reason(to, entry):
+                # nothing is typed. The lane may be back in a moment (a restore, a restart): look again until the limit
+                start = start or time.time()
+                if (need or wait) and time.time() - start <= bound:
+                    time.sleep(min(step, 5))
+                    continue
+                clear_deferred(to)  # the message waits in the inbox for the lane to come back
+                _wake_after_repair(to, hold_reason(to, entry) if need else None, False)
+                log("wake-later %s: parked, done or held; no wake" % to)
+                return "not live"
             if not need and not wait:
                 # issue #150: a paste drawn late must not sit unsent once the lane has read its inbox
                 if settle_box(to, entry):
@@ -3096,11 +3147,8 @@ def wake_later(to):
                     why = agy_refusal(to, entry["pane"])
                 refusal = bool(why)
                 upto = len(_read_lines(_inbox_path(to)))
-                if not why and maybe_sent(to, entry):
-                    ok, why = None, "Enter was pressed and " + MAYBE_SENT
-                elif not why:
-                    ok, why = type_wake(entry["pane"], wake_note(frm or "?", to, entry), entry.get("cli"),
-                                        still=lambda: needed(to)[0] > 0, lane=to, landed=lambda: mark_woken(to))
+                if not why:
+                    ok, why = type_pointer(frm or "?", to, entry, needed)
                 if ok:
                     if why.startswith("skipped"):
                         log("wake-later %s: %s" % (to, why))
@@ -3137,14 +3185,22 @@ def wake_later(to):
                 tries += 1
             if start is not None and (time.time() - start > bound
                                       or tries >= max(1, int(_env_float("FLEET_WAKE_TRIES", WAKE_TRIES)))):
+                if _newest_waiting(to) > seen:
+                    continue
                 settle_box(to, entry)  # never leave a pointer of ours unsent in the box (issue #150)
                 if need:
                     notice(to, entry, frm, need, why)
                     if refused and warn_deferred(to, "%s has %d unread and could not be woken in %ds and %d tries (%s)" % (
                             to, need, time.time() - start, tries, why), REFUSED_ADVICE):
                         log("wake-later %s: gave up, ROUTE told" % to)
+                    if _newest_waiting(to) > seen:
+                        continue  # a line that came while ROUTE was told: its own waker found this one running
                     return "notice"
                 return "gave up"
+            if refused and need and time.time() - first > bound:
+                # newer lines keep starting the time over: ROUTE hears of the first one at its own limit
+                warn_deferred(to, "%s has %d unread and could not be woken in %ds (%s)" % (
+                    to, need, time.time() - first, why), REFUSED_ADVICE)
             time.sleep(step)
             step = min(step * 2, 30)
     finally:

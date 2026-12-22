@@ -1174,7 +1174,8 @@ the lane reads its inbox, or `FLEET_WAKE_DEFER_MAX` passes. Then it leaves a not
 `peer_inbox`; show it with `#{@fleet_unread}` in a status format).
 A wake that ended refused or failed for a live lane (the pane not shown to be the lane's, a codex or OpenCode queue
 that failed) goes the same way (#1060): `wake/<to>.deferred` gets `refused: true`, and the one waker looks the server up
-again on each try. It also ends when the lane is parked, done or held, or after `FLEET_WAKE_TRIES` tries. At the limit
+again on each try. While the lane is parked, done or held it types nothing and looks again until the limit. It also ends
+after `FLEET_WAKE_TRIES` tries. A newer line that needs a wake starts the time and the tries over. At the first limit
 ROUTE gets one `WAKE-DEFERRED` line naming the lane and the message id (never about ROUTE itself). `fleet tick` starts
 a waker again for a `refused` marker whose waker died with its job. A desk that never gets typed keys gets no waker.
 A wake that may have landed (Enter pressed but not seen to submit, or a codex, OpenCode or ACP request that timed out)

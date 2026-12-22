@@ -64,7 +64,7 @@ fleet_tmux_socket_pick() {
 }
 
 fleet_tmux_socket_holds() { # STATE PANES: does a pane run STATE's launch script of a lane, with its id in the roster?
-  local ln id name ros real=
+  local ln id name ros row real=
   case $2 in
     *"$1/launch/"*) ;;
     *) real=$(cd "$1" 2>/dev/null && pwd -P) || return 1  # the lanes may have been started with the other spelling
@@ -75,8 +75,12 @@ fleet_tmux_socket_holds() { # STATE PANES: does a pane run STATE's launch script
     case $ln in *"${real:-$1}/launch/"*) ;; *) continue ;; esac
     id=${ln%% *} name=${ln#*"${real:-$1}/launch/"}
     name=${name%%.sh*}
-    case $ros in *"\"$name\""*) ;; *) continue ;; esac
-    case $ros in *"\"pane\": \"$id\""* | *"\"pane\":\"$id\""*) return 0 ;; esac
+    # that lane's own row, up to its first closing brace; one this can't read costs only the python look
+    case $ros in *"\"$name\": {"*) ;; *) continue ;; esac
+    row=${ros#*"\"$name\": {"}
+    row=${row%%\}*}
+    case $row in *'"status": "parked"'* | *'"status": "done"'*) continue ;; esac
+    case $row in *"\"pane\": \"$id\""* | *"\"pane\":\"$id\""*) return 0 ;; esac
   done <<< "$2"
   return 1
 }

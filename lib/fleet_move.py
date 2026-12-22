@@ -116,6 +116,7 @@ def mesh_wake(name, resuming):
     import fleet_mesh as mesh
 
     entry = mesh.load_roster().get(name, {})
+    mesh.forget_woken(name)
     need, _, sender = mesh._wake_needed(name)
     returning_codex = resuming and entry.get("cli") == "codex"
     if entry.get("status") == "live" and (need or returning_codex):
