@@ -1083,6 +1083,8 @@ def cmd_verify(a):
 
 def _already_staged(a, ran=False):
     def seen(m):
+        if ran and snooze.until(m):
+            raise Fail("%s was snoozed while staging. Text may be in the compose box. Check before continuing." % a.id)
         if m["state"] != "staged" or a.replace:
             return
         if ran:  # another run staged it while this one's adapter ran
@@ -3647,9 +3649,7 @@ def cmd_tell(a):
     note = " ".join((a.note or "").split())
     with Locked():
         m = get(load_ledger(), a.id)
-        snooze.refuse(m, "tell")
-        if m["state"] not in READY:
-            raise Fail("tell: %s is %s, and only a verified or staged draft is ready" % (a.id, m["state"]))
+        check(m, "tell")
         old = numbers.wrong(a.id + " " + note, os.path.dirname(ODIR))
         if old:
             raise Fail("tell: %s; leave the number out of --note" % old)

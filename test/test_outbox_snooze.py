@@ -25,6 +25,11 @@ def iso(t):
 class Snooze(LivingBase):
     # ---- helpers
 
+    def argv(self, *args, desk=None):
+        if not desk and args[:1] in (("snooze",), ("unsnooze",)):
+            desk = "human"
+        return super().argv(*args, desk=desk)
+
     def say(self, words, rc=0):
         """What the human types in DECIDE, for words the queue acts on itself."""
         argv = self.argv(desk="decide")[:-1] + ["decisions", "queue", "input", "--", words]
@@ -113,7 +118,9 @@ class Snooze(LivingBase):
         for words in ("snooze draft", "snooze draft 9", "snooze draft 1 someday", "unsnooze draft", "unsnooze draft 9"):
             with self.subTest(words=words):
                 was = self.ledger()
-                self.assertNotIn("Traceback", self.say(words, rc=1))
+                out = self.say(words, rc=1)
+                self.assertNotIn("Traceback", out)
+                self.assertNotIn("FAIL FAIL", out)
                 self.assertEqual(self.ledger(), was)
 
     # ---- the lists
@@ -158,14 +165,17 @@ class Snooze(LivingBase):
         self.fleet("snooze", "d1")
         out = json.loads(self.python(
             "import json, fleet_info_views as v, fleet_info_glance as g\n"
-            "rows = v.outbox_rows()\n"
-            "m = {'outbox': [r for r in rows if not r.get('snoozedUntil')], 'outboxSnoozed': [r for r in rows if r.get('snoozedUntil')]}\n"
+            "import time\nv.pieces.enabled = lambda: ['outboxrows']\n"
+            "m = v.info({}, time.time())\nm['glance'] = {'needs': g.needs(m)}\n"
+            "needs = [str(g.glance_lines(m, w, {}, {})[2]) for w in (55, 110)]\n"
             "o = v.OutboxView()\n"
-            "print(json.dumps([o.items(m), [str(x) for x in o.list_lines(m, 100, None)], g.drafts_of(m)]))"))
+            "print(json.dumps([o.items(m), [str(x) for x in o.list_lines(m, 100, None)], g.drafts_of(m), needs]))"))
         self.assertEqual(out[0], ["d2"])
         self.assertNotIn("Pat", "\n".join(out[1]))
         self.assertIn("1 snoozed", "\n".join(out[1]))
         self.assertEqual(out[2], 1)
+        for line in out[3]:
+            self.assertIn("1 snoozed", line)
 
     def test_z_in_the_info_pane_snoozes_the_selected_draft(self):
         out = json.loads(self.python(
@@ -251,14 +261,14 @@ class Snooze(LivingBase):
         self.assertEqual(self.entry("d1")["state"], "waiting")
 
     def test_the_chat_is_checked_on_return(self):
-        self.says("m1", "before")
         for mid, card in (("d1", True), ("d2", False)):  # d2 never had a card: what came since the snooze counts
             with self.subTest(card=card):
+                (self.root / "chat.json").write_text("[]")
+                self.says("m1", "before", ago=60)
                 self.ready(mid, chat=mid, thread="t-1")
                 if card:
                     self.card(mid)
                 self.fleet("snooze", mid)
-                time.sleep(1.1)  # message times have whole seconds
                 self.says("new-" + mid, "secret words")
                 self.due(mid)
                 self.tick()
@@ -309,13 +319,15 @@ class Snooze(LivingBase):
         self.ready("d1")
         old = self.preview("d1")
         self.fleet("snooze", "d1")
+        self.assertNotIn("sendPreview", self.row("d1"))
         words = "send %s" % old["label"]
         self.fleet("approve", "d1", "--version", old["version"], "--words", words, desk="decide", rc=None)
         self.fleet("unsnooze", "d1")
         self.fleet("approve", "d1", "--version", old["version"], "--words", words, desk="decide", rc=None)
         self.assertEqual(self.approvals("d1"), [])
         new, _ = self.approve("d1")
-        self.assertNotEqual((new["label"], new["version"]), (old["label"], old["version"]))
+        self.assertNotEqual(new["label"], old["label"])
+        self.assertNotEqual(new["version"], old["version"])
         self.send("d1")
         self.assertEqual(len(self.sent()), 1)
 
@@ -390,6 +402,26 @@ class Snooze(LivingBase):
         self.tick()
         self.assertEqual(self.back(), [])
 
+    def test_snooze_preserves_the_number_even_without_a_sequence_file(self):
+        self.ready("d1")
+        old = self.preview("d1")
+        (self.odir / "preview-sequence").unlink()
+        self.fleet("snooze", "d1")
+        self.fleet("unsnooze", "d1")
+        self.assertGreater(self.preview("d1")["number"], old["number"])
+
+    def test_snooze_waits_for_the_send_lock_and_rechecks_delivery(self):
+        self.ready("d1")
+        self.approve("d1")
+        (self.root / "pause").touch()
+        p = self.start("snooze", "d1", desk="human", signal="paused", PAUSE="snooze", PYTHONPATH=str(self.root / "site"))
+        self.send("d1")
+        (self.root / "pause").unlink()
+        out, _ = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 1, out)
+        self.assertEqual(self.row("d1")["state"], "sent")
+        self.assertNotIn("snooze", self.row("d1"))
+
     def test_a_snooze_between_the_reply_check_and_the_spend_stops_the_send(self):
         self.ready("d1")
         self.approve("d1")
@@ -452,12 +484,75 @@ class Snooze(LivingBase):
     def test_an_approval_left_unmarked_by_a_crash_cant_send_after_the_time_without_a_tick(self):
         self.ready("d1")
         self.approve("d1")
+        before = self.row("d1").get("sendRevision")
         self.fleet("snooze", "d1", rc=None, CRASH="before:approvals.jsonl", PYTHONPATH=str(self.root / "site"))
+        self.assertNotEqual(before, self.row("d1")["sendRevision"])
         self.assertEqual([bool(r.get("voided")) for r in self.approvals("d1")], [False])  # the dropped card and the new revision guard it now
         self.due("d1")
         self.send("d1", rc=1)
         self.assertNotEqual(self.entry("d1")["state"], "approved")
         self.assertEqual(self.sent(), [])
+
+    def test_snooze_during_stage_warns_about_the_compose_box(self):
+        self.ready("d1")
+        self.configure(adapter={"stage": [sys.executable, str(self.root / "adapter.py"), "read", "t-1"]})
+        (self.root / "read-hold").touch()
+        p = self.start("stage", "d1", desk=None, signal="reading")
+        self.fleet("snooze", "d1")
+        (self.root / "read-hold").unlink()
+        out, _ = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 1, out)
+        self.assertIn("compose box", out)
+
+    def test_lane_without_environment_names(self):
+        self.ready("d1")
+        for verb in ("snooze", "unsnooze"):
+            if verb == "unsnooze":
+                self.fleet("snooze", "d1")
+            cmd = self.argv(verb, "d1", desk="worker")
+            cmd[4:4] = ["env", "-u", "FLEET_NAME", "-u", "FLEET_ROLE", "-u", "FLEET_SIDE"]
+            result = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("only the human", result.stdout + result.stderr)
+
+    def test_record_of_an_earlier_press_warns_against_resending(self):
+        self.ready("d1")
+        self.approve("d1")
+        self.fleet("snooze", "d1")
+        self.assertIn("tell DECIDE", self.fleet("hand-sent", "d1", desk="outbox", rc=1))
+
+    def test_after_save_log_failure_is_a_warning(self):
+        self.ready("d1")
+        log = self.odir / "log.jsonl"
+        log.chmod(0o444)
+        try:
+            for verb in ("snooze", "unsnooze"):
+                self.assertIn("WARN", self.fleet(verb, "d1", "--json"))
+                self.assertEqual("snooze" in self.row("d1"), verb == "snooze")
+        finally:
+            log.chmod(0o644)
+
+    def test_after_save_unreadable_approvals_warn(self):
+        self.ready("d1")
+        self.fleet("snooze", "d1")
+        path = self.odir / "approvals.jsonl"
+        path.unlink(missing_ok=True)
+        path.mkdir()
+        self.assertIn("WARN", self.fleet("unsnooze", "d1"))
+        self.assertNotIn("snooze", self.row("d1"))
+
+    def test_due_manual_return_tells_once(self):
+        self.ready("d1")
+        self.fleet("snooze", "d1")
+        self.due("d1")
+        self.fleet("unsnooze", "d1")
+        self.tick()
+        self.assertEqual(len(self.back()), 1)
+
+    def test_reground_marks_snoozed_drafts(self):
+        self.ready("d1")
+        self.fleet("snooze", "d1")
+        self.assertIn(self.until("d1"), self.python("import fleet_reground as r; print(r.outbox_drafts())"))
 
     def test_a_lane_cant_snooze(self):
         self.ready("d1")

@@ -55,6 +55,9 @@ def told(m):
 
 def refuse(m, verb):
     if verb in TOWARDS_A_SEND and until(m):
+        if verb == "hand-sent":
+            raise ob.Fail("hand-sent: %s is snoozed until %s. If it was already posted, tell DECIDE now to reconcile "
+                          "delivery before a new send. Do not post it again." % (m["id"], local(until(m))))
         raise ob.Fail("%s: %s is snoozed until %s; fleet outbox unsnooze %s brings it back now"
                       % (verb, m["id"], local(until(m)), m["id"]))
 
@@ -62,6 +65,11 @@ def refuse(m, verb):
 # ---- snooze and unsnooze ---------------------------------------------------------------------------------------
 
 def human_only(verb):
+    import fleet_caller
+    try:
+        fleet_caller.answer_caller()
+    except fleet_caller.NotAllowed as e:
+        raise ob.Fail("%s: only the human or DECIDE snoozes a draft or brings it back (%s)" % (verb, e))
     if not ob.living.mesh().human_caller(allow_decide=True):
         raise ob.Fail("%s: only the human or DECIDE snoozes a draft or brings it back" % verb)
 
@@ -122,7 +130,7 @@ def refuse_begun(m, rows, damaged):
 
 def void_unused(mid, rows):
     """Mark every approval of this draft that nobody used as voided, in place. Damaged lines of others stay as they are. It
-    runs after the ledger is saved: the draft's new revision alone already makes them worthless, so one that a crash or a full
+    runs after the ledger is saved: the card is gone and the revision changed, so one that a crash or a full
     disk leaves unmarked can't send, and the return marks it."""
     used = {r["approval"] for r in rows if r["used"]}
     if not any(r["id"] == mid and r["approval"] not in used and not r.get("voided") for r in rows):
@@ -155,9 +163,16 @@ def void_unused(mid, rows):
 def mark_void(mid):
     try:
         void_unused(mid, ob.approval_history()[0])
-    except OSError as e:
+    except (OSError, ob.Fail) as e:
         print("WARN the old approval of %s can't send any more, but the approval list couldn't be written (%s)"
-              % (mid, e.strerror or type(e).__name__), file=sys.stderr)
+              % (mid, getattr(e, "strerror", None) or type(e).__name__), file=sys.stderr)
+
+
+def log_saved(event, row, **details):
+    try:
+        ob.log(event, row, **details)
+    except (OSError, ob.Fail) as e:
+        print("WARN %s saved for %s but the log failed (%s)" % (event, row["id"], type(e).__name__), file=sys.stderr)
 
 
 def cmd_snooze(a):
@@ -182,7 +197,7 @@ def cmd_snooze(a):
                        "replies": keep.get("replies")}
         ob.save_ledger(d)
         mark_void(m["id"])
-        ob.log("snooze", m, until=at)
+        log_saved("snooze", m, until=at)
     if a.json:
         print(json.dumps({"ok": True, "id": m["id"], "snoozedUntil": at}))
     else:
@@ -197,6 +212,8 @@ def cmd_unsnooze(a):
         if not pending(m):
             raise ob.Fail("unsnooze: %s isn't snoozed" % m["id"])
     chat = news(m)
+    if not until(m) and not announce(m, chat):
+        raise ob.Fail("unsnooze: DECIDE could not be told. The next tick will retry.")
     row = end(m)
     if not row:
         raise ob.Fail("unsnooze: %s changed meanwhile; look at fleet outbox status" % m["id"])
@@ -260,7 +277,7 @@ def end(m):
         ob.save_ledger(d)
         if not row.get("sendPreview"):  # with a new card an approval can be a new one
             mark_void(m["id"])
-        ob.log("snooze-ended", row)
+        log_saved("snooze-ended", row)
     return row
 
 
@@ -278,6 +295,15 @@ def short_reads():
             os.environ["FLEET_OUTBOX_TIMEOUT"] = old
 
 
+def announce(m, chat):
+    said = ob.desk.tell("OUTBOX", None, "[outbox snooze %s] %s" % (m["id"], line(m, chat)),
+                        "outbox-snooze-%s-%s" % (m["id"], m["snooze"].get("token")), again=False)
+    if said.startswith("not told"):
+        print("WARN DECIDE was %s; tried again next time" % said, file=sys.stderr)
+        return False
+    return True
+
+
 def tick_job(d):
     """One line to DECIDE per draft whose time came. The line first, then the ledger: its inbox id is the snooze's own, so a
     tick that died in between doesn't write it twice."""
@@ -293,12 +319,8 @@ def tick_job(d):
             row = ob.load_ledger().get(m["id"])
             if not row or not pending(row) or row["snooze"].get("token") != m["snooze"].get("token"):
                 continue  # snoozed again, brought back or closed while the chat was read
-        said = ob.desk.tell("OUTBOX", None, "[outbox snooze %s] %s" % (m["id"], line(row, chat)),
-                            "outbox-snooze-%s-%s" % (m["id"], m["snooze"].get("token")), again=False)
-        if said.startswith("not told"):
-            print("WARN DECIDE was %s; tried again next time" % said)
-            continue
-        end(m)
+        if announce(row, chat):
+            end(m)
 
 
 def add_parsers(sp):

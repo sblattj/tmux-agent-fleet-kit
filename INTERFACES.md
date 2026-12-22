@@ -1456,7 +1456,7 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   or DECIDE): WHEN as for `fleet decisions snooze`, default 1d, a bare number is minutes. `--typed` (DECIDE's `snooze draft N`)
   reads ID as a card label first. JSON: `{ok, id, snoozedUntil}`, `{ok, id, line}`. The ledger row gets `snooze: {until, at,
   token, by, number, letter, replies}`; its state stays. Under the ledger lock it drops `sendPreview`, gives a new
-  `sendRevision` (which alone makes an old approval worthless), then marks unused approvals `voided`. Exit 1 while a send runs or is unclear, with a sent question open, or with
+  `sendRevision`, then marks unused approvals `voided`. Exit 1 while a send runs or is unclear, with a sent question open, or with
   damaged approvals. Until the time, `stage`, `copy`, `preview`, `approve`, `send`, `hand-sent` and `tell` refuse it;
   `ll --json` and `status --json` carry `snoozedUntil` (state `snoozed` in status), and the text lists only count it.
   `fleet outbox tick` sends DECIDE one `[outbox snooze ID]` line when the time is past, then removes the field.

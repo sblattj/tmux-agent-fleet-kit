@@ -417,7 +417,7 @@ class Living(LivingBase):
                  "verify": ["drafted", "stale", "verified"], "stage": ["verified", "staged"], "copy": ["verified", "staged"],
                  "preview": ["verified", "staged"], "approve": ["verified", "staged"], "send": ["verified", "staged"],
                  # #731: OUTBOX records its own hand press of an approved card; the approval is made below
-                 "hand-sent": ["verified", "staged"],
+                 "hand-sent": ["verified", "staged"], "tell": ["verified", "staged"],
                  "mark-sent": every + unclear, "drop": every + unclear + ["drafted+"], "answer": unclear + ["unclear+"],
                  # #619: only a send recorded on a person's word, or an open sent N question, is undone; none here
                  "mark-unsent": [], "repair-approvals": None}
@@ -443,7 +443,7 @@ class Living(LivingBase):
         # unsnooze (#1054) acts only on a snoozed draft and checks that itself (test_outbox_snooze covers it)
         self.assertEqual(commands - set(table),
                          reads | {"sync", "tick", "refresh", "refresh-dispatch", "mark-staged", "jira-body", "jira-posted",
-                                  "check-delivery", "delivery-answer", "tell", "read-check", "unsnooze"})
+                                  "check-delivery", "delivery-answer", "read-check", "unsnooze"})
         self.assertEqual({n.rstrip("+").split("-")[0] for n in names}, set(states) | {"unclear"})
         self.assertEqual(len(names), len(set(names)))  # the generated method of each state is in the class
         self.assertEqual(sorted(x for x in dir(self) if x.startswith("test_each_verb_against_state_")),

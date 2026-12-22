@@ -641,7 +641,7 @@ def snooze_typed(verb, ref, when=None):
     except (OSError, subprocess.SubprocessError) as e:
         raise ValueError("The draft couldn't be changed (%s). Look at fleet outbox status." % type(e).__name__)
     if done.returncode:
-        raise ValueError((done.stderr.strip().splitlines() or ["fleet outbox %s failed" % verb])[-1])
+        raise ValueError((done.stderr.strip().splitlines() or ["fleet outbox %s failed" % verb])[-1].removeprefix("FAIL "))
     return done.stdout.strip()
 
 
