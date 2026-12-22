@@ -119,7 +119,8 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    same words and links. It only reads. Nobody else's comment, an older one, two that match, one another draft already
    has or a failed read settles anything. With no
    such post it records nothing, saves an open question on the draft (`sentAsk`, 30 minutes, for that card's
-   version) and prints `ASK sent N: confirm you pasted and sent it yourself`, exit 3. Only `confirm sent N`
+   version) and prints `ASK sent N: is this message in the chat now?` (after a copy of this text: `confirm you pasted
+   and sent it yourself`), exit 3. N is the card's whole label (`3b`). Only `confirm sent N`
    (`mark-sent ID --version V --confirmed`) records it then (`sentProof: confirmed`). While the question is open
    OUTBOX's `send` refuses the draft; `send N` (an approval) or `not sent N` withdraws it. This covers every card
    that is not an unclear delivery: copy-only, copied, approved, expired, and one whose `send N` was refused or
@@ -366,7 +367,12 @@ tab is confirmed by that read-back too, with sending on. When OUTBOX pressed Sen
 spends that approval and records delivery-unclear (so the card says unclear, never expired), then looks at the chat once;
 only a matching post records it sent, and a miss never reopens it. With `--readback-file F` (#949), OUTBOX's own read
 of the post after the press records it sent when it says what the approved text says (as `jira-posted` checks a Jira
-comment), so a verified hand send needs no `sent N` from the human; a readback that differs takes the unclear path. The look passes the mentions to `drafts arrived`,
+comment), so a verified hand send needs no `sent N` from the human; a readback that differs takes the unclear path. An open
+`sent N` question doesn't stop the record: it is closed with it, so `not sent N` can't bring the spent approval back. When
+the report is refused, it says the message is already posted and must not be sent again; while the approval still counts it
+also opens that question, so OUTBOX's `send` waits for the human or for a later report that is recorded. A `sent N` opens it
+before the chat is read, not after. Once OUTBOX read a post back with other words, a later look that misses the approved
+text never settles the draft as not sent; the human answers. The look passes the mentions to `drafts arrived`,
 and to `drafts posted` when `whosaid --version` says 1.70.0 or later (#736), so the Teams cache settles a mention post
 without the open chat; an older whosaid keeps posted's argv and the open chat settles it. OUTBOX never records a send on its bare word: only on a readback of the post that matches the approved text, or the chat's own proof. With no Teams page in the browser (the Teams desktop app) none of this runs
 and the stager picks its window as before.

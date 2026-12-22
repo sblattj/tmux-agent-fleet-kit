@@ -164,10 +164,13 @@ if (fx / "copies").exists():
     result = {"ok": False, "result": "unconfirmed", "sent": True, "error": "posted 2 copies", "exit": 3,
               "box_emptied": True, "message_shown": True, "mid": None}
     code = 3
+    if (fx / "copies").read_text():  # whosaid's own words, and its retry field
+        result.update(error=(fx / "copies").read_text(), retry=False)
 receipt = {"id": mid, "chat": rec["destination"], "thread_id": thread, "hash": rec["hash"], "target": "T" * 32,
            "title": "Ann and Bo", "attempt_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "approval": appr,
            "exit": code, **result}
-receipt.pop("retry", None)
+if receipt.get("sent") is not True:
+    receipt.pop("retry", None)
 print(json.dumps(receipt))
 sys.exit(code)
 '''
@@ -340,6 +343,15 @@ class NewChatWhosaid(LivingBase):
         self.assertEqual(row["state"], "sent", row)
         made = self.chats()[0]["thread"]
         self.assertEqual((row.get("threadId"), row.get("createdChat")), (made, made))
+
+    def test_two_copies_in_whosaids_own_words_are_sent_and_never_pressed_again(self):
+        self.new("d", ANN, BO)
+        self.approve("d")
+        self.mode("copies", "Send posted 2 copies of the message. Check the chat before taking any further action")
+        out = self.fleet("send", "d", desk="outbox", rc=None)
+        self.assertEqual(self.row("d")["state"], "sent", out)
+        self.fleet("send", "d", desk="outbox", rc=1)
+        self.assertEqual(len(self.rows("presses")), 1)
 
     # ---- the approval guard
 

@@ -66,8 +66,9 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     the human says it was sent (sync does this too when the adapter says so). Only for
                                     DECIDE, with the version it showed, and for the human's own shell. From DECIDE a word
                                     alone records nothing (#619): one post of the human's own in the chat records it
-                                    (adapter.posted, else adapter.arrived), else it asks `sent N: confirm you pasted
-                                    and sent it yourself`, exit 3, and records only with --confirmed after the human
+                                    (adapter.posted, else adapter.arrived), else it asks whether the message is in the
+                                    chat (`confirm you pasted and sent it yourself` after a copy of this text), exit 3, and
+                                    records only with --confirmed after the human
                                     typed confirm sent N
   fleet outbox mark-unsent ID --reason R
                                     undo a send recorded on a person's word (DECIDE's sent N or the human's shell): the
@@ -121,7 +122,9 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     --readback-file F|- [--message-id M] (#949): the post as read back from the chat
                                     (never the compose box) after the press; when it says
                                     what the approved text says, it is recorded sent (proof readback), no sent N or
-                                    confirm sent N needed. A readback that differs or is empty: delivery-unclear
+                                    confirm sent N needed. A readback that differs or is empty: delivery-unclear.
+                                    An open sent N question doesn't stop the record; it is closed with it. A refused
+                                    report opens it while the approval still counts, so the send waits
   fleet outbox check-delivery ID [--json]
                                     run the delivery check again for a Teams draft OUTBOX sent (#778): whosaid drafts
                                     delivered reads the chat back, read-only. A verified read upgrades sent-unverified
@@ -1303,6 +1306,11 @@ def sent_ask(m, version=None, ageless=False):
     return ask if version is None or ask.get("version") == version else None
 
 
+def asked_label(m):
+    """The label of the card a sent N question is about, as the human must type it (3, 3b)."""
+    return desk.label(m.get("sendPreview") or {}) or "N"
+
+
 def cmd_mark_sent(a):
     by = desk.recorder(a)
     proof = "human" if by == "human" else None
@@ -1313,6 +1321,13 @@ def cmd_mark_sent(a):
                            "again and answer its question")
         proof = "confirmed"
     elif by in ("decide", "info-pane"):
+        # The human said it's out: OUTBOX's send waits from here on, also while the chat is read below.
+        with Locked():
+            d = load_ledger()
+            m = d.get(a.id) or {}
+            if (m.get("sendPreview") or {}).get("version") == a.version and allowed(m, "mark-sent"):
+                open_ask(m)
+                save_ledger(d)
         matched = living.posted_once(load_config(), only=a.id, version=a.version, relook=living.relook(),
                                      deadline=time.monotonic() + living.RELOOK_BOUND)
         with Locked():
@@ -1338,6 +1353,12 @@ def cmd_mark_sent(a):
     return rc
 
 
+def open_ask(m):
+    """Open the sent N question for the card shown. The caller holds the lock and saves."""
+    shown = m["sendPreview"]
+    m["sentAsk"] = {"version": shown["version"], "number": shown.get("number"), "at": iso()}
+
+
 def ask_sent(a):
     """Record the open question and print it. Nothing is recorded as sent, and OUTBOX's send waits while it is open."""
     with Locked():
@@ -1345,14 +1366,18 @@ def ask_sent(a):
         m = get(d, a.id)
         desk.as_shown(a.version)(m)
         check(m, "mark-sent")
-        number = (m.get("sendPreview") or {}).get("number")
-        offered = (m.get("sendPreview") or {}).get("way") == "send"  # a copy card has no send N
-        m["sentAsk"] = {"version": a.version, "number": number, "at": iso()}
+        shown = m.get("sendPreview") or {}
+        # a copy card has no send N, and nor has a draft whose send is spent
+        offered = shown.get("way") == "send" and m["state"] in READY
+        pasted = desk.copied(m)
+        open_ask(m)
         save_ledger(d)
-        log("sent-ask", m, number=number)
-    n = number if type(number) is int else "N"
-    print("ASK sent %s: confirm you pasted and sent it yourself. Type confirm sent %s if you did, or not sent %s if you "
-          "didn't%s. Nothing was recorded." % (n, n, n, " (send %s sends it)" % n if offered else ""))
+        log("sent-ask", m, number=shown.get("number"))
+    n = asked_label(m)
+    print("ASK sent %s: %s Type confirm sent %s if %s, or not sent %s if %s%s. Nothing was recorded." % (
+        n, "confirm you pasted and sent it yourself." if pasted else "is this message in the chat now?",
+        n, "you did" if pasted else "it is", n, "you didn't" if pasted else "it isn't",
+        " (send %s sends it)" % n if offered else ""))
     return 3
 
 
@@ -1520,7 +1545,7 @@ def rec_line(m, entry, fl):
     if not entry:
         return "none: nothing to send"
     es = entry.get("state")
-    n = entry.get("number") if type(entry.get("number")) is int else None
+    n = desk.tag(entry)  # what the human types: 3, or 3b for a later version (#950)
     if es == "unreadable":
         return "hold: can't be read; fleet outbox show ID"
     if es == "sending":
@@ -1537,11 +1562,11 @@ def rec_line(m, entry, fl):
         if flag in fl:
             return text
     if es == "copy":
-        return "copy: the human pastes it, then sent %d in DECIDE" % n if n else "copy: waits on DECIDE's card"
+        return "copy: the human pastes it, then sent %s in DECIDE" % n if n else "copy: waits on DECIDE's card"
     if es == "approved":
         return "wait: approved; OUTBOX sends it"
     if es == "expired":
-        return "ready: approval expired; the human's send %d in DECIDE again" % n if n else "hold: approval expired"
+        return "ready: approval expired; the human's send %s in DECIDE again" % n if n else "hold: approval expired"
     if es == desk.OLD:
         return "hold: old approval; waits on a new card in DECIDE"
     if entry.get("stopped"):
@@ -1549,7 +1574,7 @@ def rec_line(m, entry, fl):
     if n and entry.get("unread"):  # issue #1047: approve refuses this card
         return "hold: chat not read; needs a new card"
     if n:
-        return "ready: the human's send %d in DECIDE" % n
+        return "ready: the human's send %s in DECIDE" % n
     return "hold: waits on DECIDE's card number"
 
 
@@ -3223,7 +3248,7 @@ def stage_for_send(a, cfg):
         desk.require_way(cfg, binding["app"], m, shown, "send")
         if sent_ask(m, ageless=True):
             raise Fail("send: the human was asked whether they sent %s by hand (sent %s); it waits for confirm sent "
-                       "or not sent in DECIDE" % (a.id, m["sentAsk"].get("number")))
+                       "or not sent in DECIDE" % (a.id, asked_label(m)))
         if shown["fingerprint"] != fingerprint:
             raise Fail("send: draft changed; show a fresh preview in DECIDE")
         live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"])
@@ -3308,7 +3333,7 @@ def _record_stage(mid, m, tab, where, why):
 
 def asked_by_hand(mid, m):
     return ("send: the human was asked whether they sent %s by hand (sent %s); it waits for confirm sent or not sent in "
-            "DECIDE" % (mid, m["sentAsk"].get("number")))
+            "DECIDE" % (mid, asked_label(m)))
 
 
 def send_readback_approval(a, cfg):
@@ -3669,6 +3694,38 @@ def messages_chat(thread):
     return living.messages.chat_of(thread)
 
 
+@contextmanager
+def press_not_recorded(mid):
+    """OUTBOX reports a press it already made, so every refusal says what that means: the message is out. The refusal may
+    be about something that passes (a full disk, a switch, a missing file) while the approval still counts, so the sent N
+    question is opened: it holds OUTBOX's send until the human answers or a later report is recorded."""
+    try:
+        yield
+    except Fail as e:
+        held = hold_after_press(mid)
+        e.args = ("%s. The message is already posted, so do not send it again%s" % (
+            e, held and "; its send waits until the human types sent %s or not sent %s in DECIDE" % (held, held)),)
+        raise
+
+
+def hold_after_press(mid):
+    """The card label the open question is about, or "" when no approval is left to hold or it can't be written."""
+    try:
+        with Locked():
+            d = load_ledger()
+            m = d.get(mid) or {}
+            live = m.get("state") in READY and living.live_approval(m, read_send_approvals(mid))
+            if not live or not fresh(live.get("at")):
+                return ""
+            if not sent_ask(m, ageless=True):
+                open_ask(m)
+                save_ledger(d)
+                log("sent-ask", m, number=m["sentAsk"]["number"], reason="a hand press wasn't recorded")
+            return asked_label(m)
+    except (Fail, OSError):
+        return ""
+
+
 def cmd_hand_sent(a):
     """Issue #731: OUTBOX pressed Send by hand, in its own tab, for the card the human approved with send N. Never a
     way to send: it records a press already made, and only one the human's live send N for the shown card covers,
@@ -3680,7 +3737,10 @@ def cmd_hand_sent(a):
     Issue #949: --readback-file F (- for stdin) is the post as OUTBOX read it back from the chat after the press, never
     the compose box. When it says what the approved text says (the words and links in order, as jira-posted compares),
     the send is recorded sent on that readback (--message-id names the post when the chat shows one), with no sent N or confirm sent N from the human. A readback that differs or is empty changes
-    nothing above: the draft goes to delivery-unclear and the chat look runs."""
+    nothing above: the draft goes to delivery-unclear and the chat look runs.
+    An open sent N question doesn't stop any of this: the press is recorded and the question is closed with it, so
+    not sent N can't leave the approval live for a second post. A report that is refused while the approval still
+    counts opens that question (press_not_recorded), so the send waits for the human."""
     require_sender("hand-sent")
     said = None
     if a.readback_file:
@@ -3688,13 +3748,15 @@ def cmd_hand_sent(a):
             said = sys.stdin.read() if a.readback_file == "-" else Path(a.readback_file).read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             said = ""
-    cfg = load_config()
-    if cfg["sendBuiltin"]:
-        with Locked():
-            cfg = living.for_app(cfg, get(load_ledger(), a.id).get("app"))
+    with press_not_recorded(a.id):
+        cfg = load_config()
+        if cfg["sendBuiltin"]:
+            with Locked():
+                cfg = living.for_app(cfg, get(load_ledger(), a.id).get("app"))
     after = ("nothing was recorded. A send no live send N covers is the human's to record: tell DECIDE, and the "
              "human types sent N for its card")
-    with checked_payload(a.id, cfg, "hand-sent") as (d, m, (binding, approved_text, _files, fingerprint)):
+    with press_not_recorded(a.id), checked_payload(a.id, cfg, "hand-sent") as (
+            d, m, (binding, approved_text, _files, fingerprint)):
         shown = m.get("sendPreview")
         if not shown:
             raise Fail("hand-sent: %s has no card the human saw; %s" % (a.id, after))
@@ -3708,9 +3770,6 @@ def cmd_hand_sent(a):
             desk.require_way(cfg, binding["app"], m, shown, "send")
         except Fail as e:
             raise Fail("hand-sent: %s; %s" % (e, after))
-        if sent_ask(m, ageless=True):
-            raise Fail("hand-sent: the human was asked whether they sent %s by hand (sent %s); their answer in DECIDE "
-                       "records it, so nothing was recorded" % (a.id, m["sentAsk"].get("number")))
         if shown["fingerprint"] != fingerprint:
             raise Fail("hand-sent: %s changed after its card was shown, so that send N doesn't cover it; %s"
                        % (a.id, after))
@@ -3719,9 +3778,12 @@ def cmd_hand_sent(a):
         except Fail as e:
             raise Fail("hand-sent: no live send N for the card shown (%s); %s" % (e, after))
         matched, why = readback_matches(said, approved_text)
-        record_approval({**ap, "used": True, "handSent": True})
+        # a post with other words was read back: a later look that misses the approved text proves nothing then
+        other = {"readback": "differs"} if not matched and (said or "").strip() else {}
+        record_approval({**ap, "used": True, "handSent": True, **other})
         m["approval"] = ap["approval"]
         m["handSentAt"] = iso()
+        m.pop("sentAsk", None)
         if matched:
             set_state(m, "sent")
             m.update(sentAt=iso(), sentBy="outbox", sentProof="readback",

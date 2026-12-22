@@ -1863,6 +1863,8 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None,
             if (not m or m["state"] != ob.UNCLEAR or m.get("sha") != c["sha"] or m.get("merge")
                     or attempt(m, ob.read_send_approvals(m["id"])) != c["attempt"] or ob.snapshot_active(m)):
                 continue
+            if any(r.get("readback") == "differs" for r in unsettled(ob.read_send_approvals(m["id"]), m["id"])):
+                continue  # OUTBOX read its hand press back with other words: the human answers this one
             not_sent(d, m, "chat")
             if reopened is not None:
                 reopened.append(m)

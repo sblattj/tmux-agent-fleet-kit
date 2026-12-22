@@ -664,7 +664,8 @@ def sent_route(words, state_dir, call_showing):
         # Undo a send recorded on a person's word, or withdraw an open question about it.
         recorded = [d for d in found["drafts"] if tag(d) == number
                     and (d["state"] == "sent" and d.get("sentBy") in ("decide", "human", "info-pane")
-                         or d.get("sentAsk"))]
+                         # an unclear delivery is answered on its own card, below
+                         or d.get("sentAsk") and d["state"] not in ("sending", "unclear"))]
         if not recorded:
             recorded = sent_on_a_word(state_dir, number)
         if len(recorded) == 1:

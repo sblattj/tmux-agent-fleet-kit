@@ -16,6 +16,11 @@
   - A post you made by hand is recorded with `sent N`, then `confirm sent N`; you don't have to run `fleet outbox copy` first. `fleet outbox hand-sent` now says so, instead of "no live send N for the card shown".
 - The draft list no longer says "ready: the human's send N" when the card says it can't be sent yet, for example a chat with no message in the last 30 days (refs #1047). `fleet outbox status`, `tell`, the draft counts and the info pane agree with the card.
 - A message whosaid says it posted two or more times is recorded as sent and never sent again (refs #1047). The kit did not know whosaid's real wording for it, so such a draft waited as delivery unclear. The draft list, `fleet outbox status`, the info pane (`SENT x2`) and DECIDE's line all say how many times it went out and to delete the extra copies.
+- A hand-posted message is recorded while a `sent N` question is open. `fleet outbox hand-sent` used to refuse it and record nothing. Now it records the post and closes the question. When it does refuse, it says the message is already posted and must not be sent again, and a `send N` that still counts waits until the human answers `sent N` or `not sent N`, or a later report is recorded.
+  - `sent N` holds OUTBOX's `send` from the start, also while the kit still reads the chat.
+  - When OUTBOX reads its post back with other words, the kit no longer calls the draft not sent because the approved text isn't in the chat. The human answers.
+  - `sent N` asks whether the message is in the chat. It says "you pasted and sent it yourself" only after a copy of that text.
+  - The question and the draft list name the card's whole label, for example `sent 3b` instead of `sent 3`.
 
 ## v1.0.45 (2026-12-21)
 
