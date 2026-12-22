@@ -1,5 +1,5 @@
 """Issue #1052, the decisions page: every card starts with the shared label, and only a call the human had on screen
-counts as shown. The server half runs here; the page's own rule for "on screen" runs in ui/src/calls/shown.test.ts, and
+counts as shown. The server half runs here; the page's own rule for "on screen" runs in ui/src/calls/shown.test.tsx, and
 the older page's in ui/src/calls/oldPage.test.ts. Run: python3 -m unittest test/test_call_labels_page.py
 """
 import http.client

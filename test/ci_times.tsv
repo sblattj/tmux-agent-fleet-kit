@@ -87,6 +87,8 @@ test_calendar_conflicts.py	3.0
 test_calendar_trigger.py	8.0
 test_call_labels.py	2.0
 test_call_labels_display.py	20.0
+test_call_labels_page.py	3.3
+test_call_labels_tui.py	48.4
 test_call_probes.py	116.8
 test_call_probes_damage.py	155.6
 test_call_probes_repos.py	85.2

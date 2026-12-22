@@ -838,7 +838,8 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
   copyOrchestrator: false, quietQueue: true, refreshSources: [{kind: jsonl|file|command|candidates, path|run, label}],
   intakeNotOurs: mark|fyi|drop (default mark, #821), intakeIdentities: [extra logins that are the human]}`.
 - HTTP: `GET /`, `/refresh`, `/api/state`, `/api/refresh`, `/events` (SSE, `event: state`) need `?t=` or `X-Fleet-Token`;
-  `POST /api/pick {id, option|text, kind?, refuse?}`, `/api/retry {id}`, `/api/snooze {id, when?|minutes?}` (default 1d, #859), `/api/refresh`,
+  `POST /api/pick {id, option|text, kind?, refuse?}`, `/api/retry {id}`, `/api/snooze {id, when?|minutes?}` (default 1d, #859),
+  `/api/shown {calls: [{id, version}]}` (the calls that were on screen, #1052), `/api/refresh`,
   `/api/refresh/choose {id, choice}`, `/api/refresh/confirm {id}` need the `X-Fleet-Token` header (a `?t=` query is not
   enough). Wrong or missing token, a Host other than `127.0.0.1:P` / `localhost:P` / `[::1]:P`, or a foreign `Origin` ->
   403. Already answered -> 409.

@@ -11,6 +11,9 @@
   - A call from before this release that hasn't been shown since says `OPEN SINCE <date>` and that earlier showings weren't counted. It never claims to be new.
   - `decision_open` takes `followUpTo` (`fleet decisions ask --follow-up-to Q12`). It is refused when that call doesn't exist or isn't answered.
   - `ll`, `lc` and `lr --json` carry the label as `callLabel`.
+- The decisions page and every pane that lists calls start each one with that label too (refs #1052): the page's cards, waiting list, item view and DECIDE chat, `lc --tui`, `fleet decisions tui`, the info pane, and what a lane waits on in the burn, lane and desk panes. One-line lists use the short form (`BACK`, `CHANGED v3`, `OPEN SINCE 11-30`); a narrow `lc --tui` puts it on its own line.
+  - The page counts a call as shown once it has been on screen for a moment in a visible tab, once per version for as long as it stays there. A pane counts the call you moved to or opened. Polls, redraws, a hidden tab and a call behind another view count nothing, and a page that can't save the count still shows the call.
+  - The page's calls API carries `callLabel`, and `POST /decide/api/shown` reports the calls that were on screen.
 
 ## v1.0.45 (2026-12-21)
 

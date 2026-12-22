@@ -380,6 +380,10 @@ class PtyMixin:
         os.chmod(self.stub, 0o755)
         self.read_calls()
 
+    def tearDown(self):
+        self.doCleanups()  # stop the panes before their folder goes: a counted call is written after its frame (#1052)
+        super().tearDown()
+
     def read_calls(self, **per_call):
         ll = json.loads(self.run_ok([FLEET, "decisions", "ll", "--json"]).stdout)
         self.calls = {c["id"]: c for c in ll["calls"]}

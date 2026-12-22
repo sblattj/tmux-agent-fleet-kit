@@ -111,9 +111,9 @@ class TestCallSource(TP.Base):
     def test_tui(self):
         cards = {c["id"]: c for c in D.open_cards()[0]}
         t = D.Tui(io.StringIO())
-        self.assertIn("[from probe]", t.render_card(cards[self.probe_id], False)[0])
-        self.assertIn("[from listen]", t.render_card(cards[self.listen_id], False)[0])
-        old = t.render_card(cards["Q1"], False)[0]
+        self.assertIn("[from probe]", t.render_card(cards[self.probe_id], False)[1])  # 0 is its label (#1052)
+        self.assertIn("[from listen]", t.render_card(cards[self.listen_id], False)[1])
+        old = t.render_card(cards["Q1"], False)[1]
         self.assertEqual(old.split()[:3], ["Q1", "from", "lane-old"], old)
         self.assertNotIn("[", old)
         self.assertNotIn("None", old)
