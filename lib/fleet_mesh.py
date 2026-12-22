@@ -2841,13 +2841,14 @@ def maybe_sent(to, entry):
     and so is a lane that has another pane or session since."""
     rec = (_deferred(to) or {}).get("maybe")
     return (isinstance(rec, dict) and type(rec.get("lines")) is int and rec.get("at") == _wake_target(entry)
-            and len(_read_lines(_inbox_path(to))) <= rec["lines"])
+            and _newest_waiting(to, entry) <= rec["lines"])
 
 
-def _waiting(to, upto=None):
-    """The lines (of the first `upto`) that still need a wake, oldest first; {} for one that can't be read."""
+def _waiting(to, upto=None, after=0):
+    """The lines (of the first `upto`, past the first `after`) that still need a wake, oldest first; {} for one that can't
+    be read."""
     done, out = _native_confirmed(to), []
-    for ln in _read_lines(_inbox_path(to))[:upto][max(read_cursor(to), _woken(to)):]:
+    for ln in _read_lines(_inbox_path(to))[:upto][max(read_cursor(to), _woken(to), after):]:
         try:
             rec = json.loads(ln)
         except ValueError:
@@ -2859,22 +2860,30 @@ def _waiting(to, upto=None):
     return out
 
 
-def _newest_waiting(to):
-    """The number of the newest inbox line that still needs a wake; 0 for none."""
+def _newest_waiting(to, entry):
+    """The number of the newest inbox line that still needs a wake; 0 for none. A quiet line, one that got there natively
+    and one a desk sent itself ask for none."""
+    own = typed_doorbell(entry)
     done, lines = _native_confirmed(to), _read_lines(_inbox_path(to))
     for n in range(len(lines), max(read_cursor(to), _woken(to)), -1):
         try:
             rec = json.loads(lines[n - 1])
         except ValueError:
-            continue
-        if isinstance(rec, dict) and not _delivered(rec, done) and not _quiet_row(rec):
+            rec = {}
+        if not isinstance(rec, dict):
+            rec = {}
+        if not _delivered(rec, done) and not _quiet_row(rec) and not (own and rec.get("from") == to):
             return n
     return 0
 
 
-def _first_waiting(to):
-    """The oldest line that still needs a wake and can be read, {} for none."""
-    return next((rec for rec in _waiting(to) if rec), {})
+def _first_waiting(to, entry=None):
+    """The oldest line that still needs a wake and can be read, {} for none. With `entry`, past the lines whose wake
+    MAYBE_SENT: a wake that carries a line's text carries one that was never sent."""
+    rec = (_deferred(to) or {}).get("maybe")
+    sent = (rec["lines"] if entry and isinstance(rec, dict) and type(rec.get("lines")) is int
+            and rec.get("at") == _wake_target(entry) else 0)
+    return next((rec for rec in _waiting(to, after=sent) if rec), {})
 
 
 def warn_deferred(to, what, advice):
@@ -2916,7 +2925,7 @@ REFUSED_ADVICE = ("Check that its pane is up (fleet ls) and that the sender can 
 def deferred_wake_tick():
     """fleet tick: `WARN wake: ...` per lane whose typed wake has been deferred past FLEET_WAKE_DEFER_WARN_MIN with
     lines still unread, and one WAKE-DEFERRED line to ROUTE per deferral. A marker with nothing left to wake for, or
-    on a parked or finished lane with no waker running, is dropped."""
+    on a parked or finished lane with no waker at work, is dropped."""
     out, limit = [], _env_float("FLEET_WAKE_DEFER_WARN_MIN", DEFER_WARN_MIN) * 60
     d = os.path.join(state_dir(), "wake")
     try:
@@ -2937,7 +2946,9 @@ def deferred_wake_tick():
             continue
         entry = roster.get(to)
         if not isinstance(entry, dict) or entry.get("status") in ("parked", "done"):
-            if not _waker_running(to):  # one that runs waits for the lane to come back
+            # a waker waits for the lane to come back; one that was just started may not hold its lock yet
+            young = rec.get("refused") and time.time() - since < _env_float("FLEET_WAKE_DEFER_MAX", DEFER_MAX)
+            if not young and not _waker_running(to):
                 clear_deferred(to)
             continue
         need, _, frm = (_rewake_lines if typed_doorbell(entry) else _wake_needed)(to)
@@ -2990,9 +3001,10 @@ def forget_woken(to):
 def _woken(to):
     try:
         with open(_woken_path(to)) as f:
-            return int(f.read().strip() or 0)
+            n = int(f.read().strip() or 0)
     except (OSError, ValueError):
         return 0
+    return n if n <= len(_read_lines(_inbox_path(to))) else 0  # more than there are: an earlier inbox of this name
 
 
 def _wake_needed(to):
@@ -3088,7 +3100,7 @@ def wake_later(to):
         why, frm, need = "input busy", None, 0
         rec = _deferred(to) or {}
         refused, tries = bool(rec.get("refused")), 0  # issue #1060: started for a wake that was refused or failed
-        seen, first = _newest_waiting(to), time.time()
+        seen, first = _newest_waiting(to, load_roster().get(to) or {}), time.time()
         if refused:
             why = rec.get("why") or why
             start = first = time.time()
@@ -3102,7 +3114,7 @@ def wake_later(to):
             doorbell = typed_doorbell(entry)  # issue #663: never count a line the desk sent itself
             needed = _rewake_lines if doorbell else _wake_needed
             need, wait, frm = needed(to)
-            newest = _newest_waiting(to)
+            newest = _newest_waiting(to, entry)
             if newest > seen and need and start is not None:
                 # a newer line's own waker left it to this one, so it gets the full time and tries
                 start, step, tries = time.time(), _env_float("FLEET_WAKE_BACKOFF", 2), 0
@@ -3120,6 +3132,9 @@ def wake_later(to):
             if not need and not wait:
                 # issue #150: a paste drawn late must not sit unsent once the lane has read its inbox
                 if settle_box(to, entry):
+                    if needed(to)[0]:  # it came during that look, and its own waker found this one running
+                        refused = refused or bool((_deferred(to) or {}).get("refused"))
+                        continue
                     clear_deferred(to)
                     log("wake-later %s: nothing left to wake for" % to)
                     return "nothing to wake"
@@ -3167,13 +3182,13 @@ def wake_later(to):
                 upto, how, ok = len(_read_lines(_inbox_path(to))), "opencode", bool(carries and opencode_confirm(to))
                 if not needed(to)[0]:
                     continue  # that look showed the last one was read
-                row = _first_waiting(to)
+                row = _first_waiting(to, entry)
                 if ok:
                     why = "a prompt is already queued"
-                elif carries and not row:
-                    why = "the waiting inbox line can't be read"
                 elif maybe_sent(to, entry):
                     why = "the last wake " + MAYBE_SENT
+                elif carries and not row:
+                    why = "the waiting inbox line can't be read"
                 else:
                     how, ok, why = _wake(row.get("from") or frm or "?", to, row.get("text") or "", entry)
                     if not ok:
@@ -3185,7 +3200,7 @@ def wake_later(to):
                 tries += 1
             if start is not None and (time.time() - start > bound
                                       or tries >= max(1, int(_env_float("FLEET_WAKE_TRIES", WAKE_TRIES)))):
-                if _newest_waiting(to) > seen:
+                if _newest_waiting(to, entry) > seen:
                     continue
                 settle_box(to, entry)  # never leave a pointer of ours unsent in the box (issue #150)
                 if need:
@@ -3193,7 +3208,7 @@ def wake_later(to):
                     if refused and warn_deferred(to, "%s has %d unread and could not be woken in %ds and %d tries (%s)" % (
                             to, need, time.time() - start, tries, why), REFUSED_ADVICE):
                         log("wake-later %s: gave up, ROUTE told" % to)
-                    if _newest_waiting(to) > seen:
+                    if _newest_waiting(to, entry) > seen:
                         continue  # a line that came while ROUTE was told: its own waker found this one running
                     return "notice"
                 return "gave up"

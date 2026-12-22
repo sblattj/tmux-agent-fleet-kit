@@ -359,6 +359,108 @@ m.wake_later('desk')
 print('typed', same, again, len(typed))
 """))
 
+    def test_a_quiet_line_is_no_reason_to_send_a_maybe_sent_wake_again(self):
+        self.lane("desk")
+        for cli in ("claude", "codex"):
+            with self.subTest(cli):
+                self.row("desk", cli=cli)
+                shutil.rmtree(os.path.join(self.state, "inbox"), True)
+                shutil.rmtree(os.path.join(self.state, "wake"), True)
+                self.assertEqual("1 1 2", self.in_process("""
+import json
+sent = []
+def unseen(*a, **k):
+    sent.append(1)
+    return False, 'it ' + m.MAYBE_SENT
+m.type_wake = unseen
+run = m._run
+m._run = lambda argv, *a, **k: unseen() if 'queue' in argv else run(argv, *a, **k)
+m.deliver('job', 'desk', 'a')
+m.deliver('job', 'desk', 'note', record_only=True)
+m.wake_later('desk')
+got = [len(sent)]
+m._append_line(m._inbox_path('desk'), json.dumps({'id': 'n', 'from': 'x', 'text': 'n', 'via': 'native'}))
+m.wake_later('desk')
+got.append(len(sent))
+m._append_line(m._inbox_path('desk'), json.dumps({'id': 'b', 'from': 'x', 'text': 'b'}))
+m.wake_later('desk')
+print(*got, len(sent))
+"""))
+
+    def test_a_new_lane_with_an_old_name_is_woken_from_its_first_message(self):
+        self.lane("desk")
+        os.makedirs(os.path.join(self.state, "wake"), exist_ok=True)
+        with open(os.path.join(self.state, "wake", "desk.woken"), "w") as f:
+            f.write("3")
+        self.assertEqual("4", self.in_process("""
+typed = []
+def one(pane, note, cli=None, still=None, lane=None, landed=None, **k):
+    if not still():
+        return True, 'skipped (0 unread at fire time)'
+    typed.append(1)
+    landed()
+    return True, 'typed'
+m.type_wake = one
+for n in range(4):
+    m.deliver('job', 'desk', str(n))
+print(len(typed))
+"""))
+
+    def test_opencode_goes_on_with_the_line_that_was_never_sent(self):
+        self.lane("desk")
+        self.row("desk", cli="opencode", port=1)
+        self.assertEqual("a b b", self.in_process("""
+import contextlib, json, urllib.error
+posts = []
+class Answer:
+    getcode = staticmethod(lambda: 204)
+def post(req, timeout=None):
+    posts.append(json.loads(req.data)['parts'][0]['text'][-1])
+    if len(posts) == 1:
+        raise TimeoutError('timed out')
+    if len(posts) == 2:
+        raise urllib.error.URLError('refused')
+    return contextlib.nullcontext(Answer)
+m.urllib.request.urlopen = post
+m.opencode_confirm = lambda name: set()
+m.deliver('job', 'desk', 'a')
+m.deliver('job', 'desk', 'b')
+m.wake_later('desk')
+print(*posts)
+"""))
+
+    def test_a_line_refused_while_a_waker_was_ending_keeps_its_retry(self):
+        self.lane("desk")
+        self.assertEqual("woke 1", self.in_process("""
+import json
+typed, settle, late = [], m.settle_box, []
+m.type_wake = lambda *a, **k: typed.append(1) or (True, 'typed')
+def look(to, entry):
+    if not late:
+        late.append(1)
+        m._append_line(m._inbox_path('desk'), json.dumps({'id': 'a', 'from': 'job', 'text': 'a'}))
+        m.note_deferred('desk', 'refused', refused=True, entry=entry)
+    return settle(to, entry)
+m.settle_box = look
+print(m.wake_later('desk'), len(typed))
+""", FLEET_WAKE_BACKOFF="0.1"))
+
+    def test_tick_leaves_a_refused_wake_of_a_parked_lane_until_its_limit(self):
+        # its waker may have been started a moment ago and hold no lock yet
+        self.lane("desk")
+        self.row("desk", status="parked")
+        self.assertEqual("True False", self.in_process("""
+import json
+m._append_line(m._inbox_path('desk'), json.dumps({'id': 'a', 'from': 'job', 'text': 'a'}))
+m.note_deferred('desk', 'refused', refused=True)
+m.deferred_wake_tick()
+young = bool(m._deferred('desk'))
+import os
+os.environ['FLEET_WAKE_DEFER_MAX'] = '0'
+m.deferred_wake_tick()
+print(young, bool(m._deferred('desk')))
+""", FLEET_WAKE_DEFER_MAX="60"))
+
     def test_an_enter_taken_late_is_not_typed_again(self):
         self.lane("desk")
         self.assertEqual("typed 1", self.in_process("""
