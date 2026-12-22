@@ -79,7 +79,10 @@ class TestShownRoute(Labels):
     def setUp(self):
         super().setUp()
         self.s = TD.Server(self)
-        self.addCleanup(self.s.stop)
+
+    def tearDown(self):  # before the state folder goes: the server may still write in it
+        self.s.stop()
+        super().tearDown()
 
     def state_cards(self):
         return {c["id"]: c for c in json.loads(self.s.req("GET", "/api/state")[1])["open"]}
@@ -115,7 +118,10 @@ class TestShownRoute(Labels):
 
     def test_a_record_that_cannot_be_written_is_said_and_the_page_still_draws(self):
         version = self.state_cards()["Q1"]["pickVersion"]
-        os.mkdir(os.path.join(self.state, "decisions-shown.json"))
+        shown = os.path.join(self.state, "decisions-shown.json")
+        if os.path.exists(shown):
+            os.remove(shown)
+        os.mkdir(shown)
         self.assertEqual(self.post(("Q1", version)), (200, {"ok": True, "counted": 0}))
         self.assertEqual(sorted(self.state_cards()), ["Q1", "Q2"])
 
