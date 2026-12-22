@@ -1187,13 +1187,16 @@ def opencode_parts(frm, to, text, entry, at=None):
     return [{"type": "text", "text": "[fleet message from %s] %s" % (frm, text)}, {"type": "text", "text": hint}]
 
 
-def wake(frm, to, text, entry):
+def wake(frm, to, text, entry, line=""):
     """Wake lane `to` for a line already in its inbox: (transport, ok, detail). One refused or failed for a lane that is
-    live is tried again by a detached waker, and ROUTE hears when it never lands (issue #1060)."""
+    live is tried again by a detached waker, and ROUTE hears when it never lands (issue #1060).
+    line: the id of that inbox line, "" when the caller doesn't know it, None to send again even if it was woken for."""
     if entry_typed(entry):  # the pane has its own lock
         return _wake_once(frm, to, text, entry)
-    with _ChannelLock(to, shared=True) as lock:
-        if lock.waited and not _waiting(to):
+    with _ChannelLock(to, shared=True):
+        # a waker may have woken for it since the caller wrote it: while the lane came back, or other lanes were woken
+        if line is not None and (woken_for(to, line) if line else
+                                 _read_lines(_inbox_path(to)) and not any(_wake_needed(to)[:2])):
             return "none", True, "skipped (its waker got there first); nothing sent"
         return _wake_once(frm, to, text, entry)
 
@@ -2155,12 +2158,12 @@ class _PaneLock(object):
 class _ChannelLock(object):
     """flock on wake/<to>.channel.lock around a wake that types nothing (codex queue, an OpenCode or ACP prompt). Senders
     share it, so they never wait for each other; a waker needs it alone, so it never sends for a line whose sender is at
-    it (issue #1060). `with` gives the lock for a sender (.waited: a waker had it), and whether it got it for a waker."""
+    it (issue #1060). `with` gives whether the lock was got."""
     WAIT = 20.0  # longer than one request may take; after it a sender goes ahead
 
     def __init__(self, to, shared=False):
         self.path = os.path.join(state_dir(), "wake", "%s.channel.lock" % to)
-        self.shared, self.waited, self.f = shared, False, None
+        self.shared, self.f = shared, None
 
     def __enter__(self):
         _ensure_write_dir(self.path)
@@ -2169,11 +2172,10 @@ class _ChannelLock(object):
         while True:
             try:
                 fcntl.flock(self.f, (fcntl.LOCK_SH if self.shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
-                return self if self.shared else True
+                return True
             except OSError:
-                self.waited = True
                 if time.time() >= end:
-                    return self if self.shared else False
+                    return False
                 time.sleep(0.05)
 
     def __exit__(self, *exc):
@@ -3259,10 +3261,12 @@ def wake_later(to):
                     if refused and warn_deferred(to, "%s has %d unread and could not be woken in %ds and %d tries (%s)" % (
                             to, need, time.time() - start, tries, why), REFUSED_ADVICE):
                         log("wake-later %s: gave up, ROUTE told" % to)
-                    if _newest_waiting(to, entry) > seen:
-                        continue  # a line that came while ROUTE was told: its own waker found this one running
-                    return "notice"
-                return "gave up"
+                # a line that came while ROUTE was told, or whose native grace still runs: its own waker left it to this one
+                while needed(to)[1] and _newest_waiting(to, entry) <= seen:
+                    time.sleep(min(step, 1.0))
+                if _newest_waiting(to, entry) > seen:
+                    continue
+                return "notice" if need else "gave up"
             if refused and need and time.time() - first > bound:
                 # newer lines keep starting the time over: ROUTE hears of the first one at its own limit
                 warn_deferred(to, "%s has %d unread and could not be woken in %ds (%s)" % (
@@ -4257,7 +4261,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     if not entry:
         log("deliver %s -> %s queued (no live lane)" % (frm, to))
         return "queued (no live lane): %s -> %s" % (frm, to)
-    prefix = ""
+    prefix, line = "", None if again and woken_for(to, msg_id) else msg_id  # None: a new session is told again
     if entry.get("status") in ("parked", "done") or is_stopped:
         if quiet:
             why = "stopped" if is_stopped else entry.get("status")
@@ -4287,7 +4291,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
         if steps is not None:
             steps["wake"] = True
         return "delivered %s -> %s (inbox already written; its wake has landed)" % (frm, to)
-    how, ok, detail = wake(frm, to, text, entry)
+    how, ok, detail = wake(frm, to, text, entry, line)
     if steps is not None:
         steps["wake"] = bool(ok and not detail.startswith("deferred"))
     log("deliver %s -> %s wake=%s ok=%s %s" % (frm, to, how, ok, detail))

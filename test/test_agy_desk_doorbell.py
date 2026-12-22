@@ -72,7 +72,7 @@ class Base(unittest.TestCase):
         self.busy = False
         self.own = None
 
-        def fake_type_wake(pane, note, cli=None, still=None, lane=None, landed=None):
+        def fake_type_wake(pane, note, cli=None, still=None, lane=None, landed=None, unsure=None):
             if still is not None:
                 self.stills.append(still())
                 if not self.stills[-1]:

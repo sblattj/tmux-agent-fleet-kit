@@ -277,7 +277,7 @@ def signal(lane, entry, event, key):
         if prefix is None:
             return False, "reopen: %s" % detail
     mesh.maybe_rearm(SENDER, lane, text, entry)
-    transport, ok, detail = mesh.wake(SENDER, lane, text, entry)
+    transport, ok, detail = mesh.wake(SENDER, lane, text, entry, eid)
     if ok:
         mesh._atomic_write(str(receipt), lane)
         return True, None

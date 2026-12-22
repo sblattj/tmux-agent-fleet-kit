@@ -772,6 +772,10 @@ def rewake(frm, to, text):
         return "queued (no live lane): %s -> %s" % (frm, to)
     if mesh.move_pending(to):
         return "delivered %s -> %s (inbox written; CLI move in progress)" % (frm, to)
+    rows = [r for r in mesh._parse_lines(mesh._inbox_path(to))
+            if isinstance(r, dict) and r.get("from") == frm and r.get("text") == text]
+    line = rows[-1].get("id") if rows else ""
+    woken = mesh.woken_for(to, line)
     prefix = ""
     if entry.get("status") in ("parked", "done"):
         prefix, entry, detail = mesh.reopen_or_heal(frm, to, entry)  # issue #337: a live lane's stale row is healed
@@ -779,11 +783,9 @@ def rewake(frm, to, text):
             return "delivered %s -> %s (inbox written; %s)" % (frm, to, detail)
         if prefix is None:
             return "delivered %s -> %s (inbox written; reopen FAILED: %s)" % (frm, to, detail)
-    rows = [r for r in mesh._parse_lines(mesh._inbox_path(to))
-            if isinstance(r, dict) and r.get("from") == frm and r.get("text") == text]
-    if not prefix and rows and mesh.woken_for(to, rows[-1].get("id")):  # issue #1060: its waker got there first
+    if not prefix and mesh.woken_for(to, line):  # issue #1060: its waker got there first
         return "%sdelivered %s -> %s (inbox already written; its wake has landed)" % (prefix, frm, to)
-    how, ok, detail = mesh.wake(frm, to, text, entry)
+    how, ok, detail = mesh.wake(frm, to, text, entry, None if woken else line or "")  # None: a new session is told again
     return mesh.wake_result(prefix, frm, to, how, ok, detail)
 
 

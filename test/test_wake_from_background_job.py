@@ -790,6 +790,58 @@ print('typed', len(typed))
                 self.assertIn(says, two.communicate(timeout=20)[0])
                 self.assertEqual(["queued"], queued())
 
+    def test_a_sender_that_comes_after_the_waker_queues_nothing(self):
+        queued = self.codex()
+        self.row("desk", status="parked")
+        self.assertEqual("1 1 1", self.in_process("""
+def back(frm, to, entry):  # the row is live as soon as the pane is there; the launcher itself ends later
+    roster = m.load_roster()
+    roster["desk"]["status"] = "live"
+    with open(m.os.path.join(m.state_dir(), "roster.json"), "w") as f:
+        m.json.dump(roster, f)
+    m.note_deferred("desk", "refused", refused=True)
+    m.wake_later("desk")
+    return "reopened desk; ", roster["desk"], ""
+m.reopen_or_heal = back
+def queued():
+    return len(open(%r).read().split())
+m.deliver("job", "desk", "a", message_id="k")
+got = [queued()]
+m.deliver("job", "desk", "a", message_id="k", wake_duplicate=True)
+got.append(queued())
+m.wake("job", "desk", "a", m.load_roster()["desk"])  # a caller that does not know the id
+print(*got, queued())
+""" % os.path.join(self.tmp, "codex.log")))
+        self.assertEqual(["queued"], queued())
+
+    def test_a_native_line_near_the_end_of_an_older_retry_is_still_woken_for(self):
+        for read in (False, True):
+            with self.subTest(read=read):
+                if read:
+                    self.kill()
+                    self.setUp()
+                self.lane("desk")
+                self.assertEqual("woke 1", self.in_process("""
+typed = []
+broken = True
+own, m.not_own_pane = m.not_own_pane, lambda to, entry: "tmux is busy" if broken else own(to, entry)
+m.type_wake = lambda *a, **k: typed.append(1) or k["landed"]() or (True, "typed")
+m.deliver("job", "desk", "L1")
+m._append_line(m._inbox_path("desk"), m.json.dumps({"id": "b", "at": m.now(), "from": "x", "text": "L2", "native": "pending"}))
+if %r:
+    with open(m._cursor_path("desk"), "w") as f:
+        f.write("1")
+start = m.time.time()
+sleep = m.time.sleep
+def nap(s):
+    global broken
+    if m.time.time() - start > 2:  # past the older line's limit, inside the newer one's grace
+        broken = False
+    sleep(s)
+m.time.sleep = nap
+print(m.wake_later("desk"), len(typed))
+""" % read, FLEET_NATIVE_GRACE="4"))
+
     def test_what_a_maybe_sent_wake_covers_never_shrinks(self):
         self.lane("desk")
         self.assertEqual("True True 2 False", self.in_process("""
