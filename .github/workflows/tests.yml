@@ -179,15 +179,21 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
+      # test_outbox_lettered_card_whosaid.py installs the whosaid version pinned in test/whosaid_pin.txt with uv; on
+      # GitHub Actions it fails without it. No uv cache: every part would save under one key, and only one fetches.
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
       - name: Check tools
         run: |
           set -euo pipefail
-          for t in bash python3 tmux jq zsh git perl node bun; do
+          for t in bash python3 tmux jq zsh git perl node bun uv; do
             command -v "$t" >/dev/null || { echo "::error::$t is not installed"; exit 1; }
           done
           if [ "$(uname)" = Darwin ]; then echo "runner: $(uname -m), $(sysctl -n hw.ncpu) CPUs, $(sysctl -n machdep.cpu.brand_string)"; fi
           bash --version | head -1; python3 --version; tmux -V; jq --version; zsh --version
-          node --version; bun --version; git --version
+          node --version; bun --version; git --version; uv --version
           git config --global user.name "tafk ci"
           git config --global user.email "ci@example.invalid"
           git config --global init.defaultBranch main

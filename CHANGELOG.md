@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Tests
+
+- A lettered outbox card (`1b`) goes through the real kit and the real `whosaid` package, pinned in `test/whosaid_pin.txt`, up to the step that needs a browser, so a card the kit makes is not refused by the sender in `docs/outbox.whosaid-ledger.example.json`. CI now installs `uv` for it.
+
 ## v1.0.45 (2026-12-21)
 
 ### Fixed

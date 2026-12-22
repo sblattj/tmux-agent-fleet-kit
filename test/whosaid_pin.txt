@@ -1,0 +1,5 @@
+# The one place the whosaid version that test_outbox_lettered_card_whosaid.py runs is named: the real
+# package from PyPI, hash-checked, installed with no dependencies (the send path up to the browser needs none).
+whosaid==1.78.0 \
+    --hash=sha256:6ed5466c83c48e4aea62f7625064cc266fa63c8ecd9924648edfd25260cf61d9 \
+    --hash=sha256:2a0c6da0a41d295eb66b408acaf30bb070352ac39f47782c3ab2378cef89bbd8
