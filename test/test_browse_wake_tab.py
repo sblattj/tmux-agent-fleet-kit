@@ -571,6 +571,33 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         self.assertNotIn("WARN", r.stderr)
         self.human_back(1)
 
+    def test_the_humans_tab_is_activated_again_only_when_the_first_time_did_not_work(self):
+        sys.path.insert(0, LIB)
+        import fleet_cdp_wake as w
+        up, no = ["visible", False], ["hidden", False]
+        cases = [  # how long the human's page is busy, what it answers then, what the agent's tab answers, does activate work
+            (0, up, no, True, 1, ""), (1.15, up, no, True, 1, ""), (9, up, no, True, 1, ""),
+            (0.3, no, no, True, 1, ""), (1.15, no, no, True, 1, ""),  # the human chose another tab meanwhile
+            (0, no, up, True, 2, "tab"), (0, no, no, False, 2, "tab"), (9, None, no, False, 2, "tab")]
+        for busy, says, agent, works, times, bad in cases:
+            asked = []
+
+            def http(path):
+                asked.append(time.monotonic())
+                if not works:
+                    raise OSError("no such tab")
+
+            def state(tab, timeout=1.5):
+                if tab == "agent":
+                    return agent
+                left = asked[0] + busy - time.monotonic()
+                time.sleep(max(0, min(left, timeout)))
+                return None if left > timeout else says
+            was = {"target": "agent", "front": "human", "beside": None, "app": None, "browser": None, "seen": {}, "at": 0}
+            with self.subTest(busy=busy, says=says, agent=agent, works=works), unittest.mock.patch.multiple(
+                    w, state=state, moved_on=lambda *a: False), unittest.mock.patch.object(w.fb, "http", http):
+                self.assertEqual((w.put_back(was, time.monotonic() + 1), len(asked)), (bad, times))
+
     def silence(self, tid):
         """The tab's page answers nobody for 8 s from now."""
         self.read(tid, "setTimeout(() => { const e = Date.now() + 8000; while (Date.now() < e); }, 100), 1")
@@ -642,7 +669,7 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         import fleet_cdp_wake as w
         up, on, no = ["visible", False], ["visible", True], ["hidden", False]
         cases = [  # {tab: (its window, what it answers)} in the browser's order; tabs named a* are an agent's
-            ({"h": (1, on), "x": (1, no)}, "h"), ({"a": (1, up), "x": (1, no)}, "?"), ({"a": (1, up)}, "a"), ({"h": (1, up), "h2": (1, up)}, "?"), ({"h": (1, no)}, None),
+            ({"h": (1, on), "x": (1, no)}, "h"), ({"a": (1, up), "x": (1, no)}, "?"), ({"a": (1, up)}, "?"), ({"h": (1, up), "h2": (1, up)}, "?"), ({"h": (1, no)}, None),
             ({"a": (1, on), "h": (1, up)}, "h"), ({"a": (1, on), "x": (1, None)}, "?"), ({"a": (1, on), "a2": (1, on)}, "?"),
             ({"h": (1, up), "h2": (2, on)}, "h2"), ({"a": (1, on), "h": (2, on)}, "h"), ({"a": (1, on), "h": (2, up)}, "?"),
             ({"h": (1, up), "a": (2, up)}, "h"), ({"a": (1, up), "h": (2, up)}, "?"), ({"h": (1, on), "h2": (2, on)}, "?"),

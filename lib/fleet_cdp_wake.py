@@ -243,8 +243,8 @@ def on_screen(seen, window):
             silent = True  # the human may be looking at that one
     each = sorted(shown.values(), key=list(seen).index)  # the browser lists the tab used last first
     own = [i for i in each if not driven(i)]
-    if each and not own and len(set(window.values())) > len(shown):
-        raise unsure()  # the windows may all be covered, with the human's tab in one of them
+    if each and not own:  # the windows may all be covered, with the human's tab in one of them
+        raise unsure("only agents' tabs say they are visible")
     focused = [i for i in each if seen[i][1]]
     best = [i for i in focused if i in own]
     if len(best) > 1 or (not best and len(each) > 1 and (focused or each[0] not in own)):
@@ -357,8 +357,14 @@ def put_back(was, deadline):
                     done = tab == was["front"]
             except (OSError, ValueError):
                 pass
-        # a page that is busy once it is shown is back too: a second try could pull the human off a tab chosen since
-        if wait_visible(was["front"], 1.0) or (done and state(was["front"], 0.3) is None):
+        end = time.monotonic() + 1.0
+        while (now := state(was["front"], max(0.2, end - time.monotonic()))) is None or now[0] != "visible":
+            if time.monotonic() >= end:
+                break
+            time.sleep(0.1)
+        # Again only when it did not work. A page that is busy once it is shown is back, and when neither tab is visible
+        # the human chose another one since: a second try would pull them off it.
+        if done and not (now and now[0] == "hidden" and visible(was["target"], 0.3)):
             break
     else:
         bad.append("tab")
