@@ -158,7 +158,8 @@ class LetteredCard(LivingBase):
                         FLEET_CDP_URL="http://127.0.0.1:" + self.port, WHOSAID_DRAFTS_DIR=str(self.root / "drafts"),
                         WHOSAID_SESSIONS_DIR=str(self.root / "sessions"), WHOSAID_TEAMS_CACHE="off",
                         WHOSAID_TEAMS_RELAUNCH="0", WHOSAID_TEAMS_CDP_PORT=self.port,
-                        WHOSAID_BROWSER_CDP_PORT=self.port, FLEET_OUTBOX_TIMEOUT="60", **self.uv_env)
+                        WHOSAID_BROWSER_CDP_PORT=self.port, WHOSAID_CDP_PORT=self.port,
+                        CDP_BASE="http://127.0.0.1:" + self.port, FLEET_OUTBOX_TIMEOUT="60", **self.uv_env)
 
     # ---- helpers
 
