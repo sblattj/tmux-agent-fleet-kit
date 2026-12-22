@@ -3642,7 +3642,7 @@ cmd_ls() {
   local wcli; wcli=$(python3 "$ROOT/lib/fleet_roles.py" get cli worker 2>/dev/null) || wcli=
   lanes=$(lanes_alive)  # one tmux call: the lanes whose recorded pane is still theirs
   # issue #1050: a live pane whose lane never got its first prompt is stuck, not alive (no tmux call when none is pending)
-  local stuck; stuck=$(FLEET_STATE=$STATE FLEET_TMUX_SOCKET=${SOCKET:-} python3 "$ROOT/lib/fleet_first_prompt.py" stuck 2>/dev/null || true)
+  local stuck; stuck=$(FLEET_STATE=$STATE FLEET_TMUX_SOCKET=${SOCKET:-} python3 "$ROOT/lib/fleet_first_prompt.py" stuck 2>/dev/null) || stuck=  # discard partial output on failure
   # issue #152: items=N bundle="<reason>" (or BUNDLED-NO-REASON) for a lane whose goal names 2+ issue/PR refs
   itags=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_items.py" ls 2>/dev/null || true)
   # issue #854: decisions=Q1,Q2, the decision-desk calls that authorized the lane
