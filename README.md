@@ -1095,6 +1095,30 @@ While the fleet is paused:
 
 Running either command twice is fine. When one dies halfway, `fleet resume` clears what is left, and the next tick sends the pointers it still owed. If `pause.json` is damaged, the fleet counts as paused: sends, starts and wakes stay held, reading works, `fleet pause status` says so, and `fleet resume` clears it. While a pause is on, `fleet ls`, `fleet tick` and the info pane show a PAUSED line. Only ROUTE or you can pause or resume (issue #1053).
 
+### Restart the computer (`fleet prepare-restart`, `fleet restore`)
+
+```
+fleet prepare-restart --dry-run   # what still runs, and what it would stop
+fleet prepare-restart             # pause, wait up to 15 min for running work (--wait 30m), write it all down, stop the fleet
+# now restart the computer yourself, sign in, open a terminal
+fleet restore                     # exactly what ran comes back, and the pause ends
+```
+
+`fleet prepare-restart` never restarts the computer. It pauses the fleet first. Work that still runs after the wait is `NOT SAFE` (exit 3): nothing is stopped and the fleet stays paused. Then wait and run it again, run `fleet resume` to go on working, or name what may be cut: `--cut NAME,NAME`, with the names the `LEFT` lines show. A lane that can't come back by itself (a desktop lane, one with no session id yet) has to be named too. An outbox send can't be cut: it ends by itself within minutes.
+
+When it is safe, it writes a handoff for each lane and desk that runs and a record of the whole fleet (`$FLEET_STATE/restart/record.json`: session, goal, parked or live, window, inbox count), then stops the workers, the desks, the schedule and the relay agent, ROUTE last. Run by ROUTE it goes on in the background, with a log at `$FLEET_STATE/log/prepare-restart.log`. If it dies halfway, run it again, or run `fleet restore`: the record is complete before the first lane stops.
+
+`fleet restore` with a record open starts the lanes and desks that ran, each on its own session with its goal. Parked lanes stay parked and stopped ones stay stopped. Then it compares the fleet with the record:
+
+- Equal: the pause ends and messages that waited go out, one pointer per lane. A lane whose work you cut is told what was cut, for example that its place in the kit test queue is gone.
+- Not equal: exit 1 with a line per difference. The record and the pause stay. Fix the cause and run it again; it starts only what is missing. `--without NAME` goes on without a lane. `--drop-record` puts the record aside (the fleet stays paused until `fleet resume`).
+
+A lane that never had a turn has no conversation to bring back, so it starts on its first message again. Text in an input box that was not sent is lost; the lane is named as `LEFT typed` before that.
+
+### Start the fleet when you sign in (`fleet login-start`)
+
+Off by default. On macOS `fleet login-start on` writes a LaunchAgent that runs `fleet start --at-sign-in --once` at each sign-in; `off` removes it, `status` says which. After `fleet prepare-restart` it runs `fleet restore` for you. A paused fleet stays paused and gets nothing started. Otherwise the desks that ran come back, then the schedule and the relay agent; workers stay down until you run `fleet restore`. Its log is `$FLEET_STATE/log/start-at-sign-in.log`. On Windows the setup does this already (#1028). On Linux let your init system run `fleet start --at-sign-in`.
+
 ## Desks off and night mode (`fleet desks off`, `fleet night`)
 
 Turn one desk off until you turn it back on (issue #268):

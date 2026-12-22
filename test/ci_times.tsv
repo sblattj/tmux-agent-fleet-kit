@@ -92,6 +92,9 @@ test_call_probes_restart.py	426.2
 test_call_snooze_topic.py	12.0
 test_call_source.py	2.8
 test_desk_view.py	50.0
+test_fleet_pause.py	20.0
+test_fleet_pause.sh	150.0
+test_fleet_restart.sh	240.0
 test_fresh_handoff_account_change.sh	20.0
 test_lane_name_rule.py	1.0
 test_call_summary.py	7.0
@@ -262,6 +265,7 @@ test_live_nudge.py	22.7
 test_local_model_opencode.sh	6.8
 test_local_model_remote.sh	4.9
 test_login_env_drift.sh	22.0
+test_login_start.py	5.0
 test_loopback_httpd.py	2.1
 test_ls_one_pass.sh	3.6
 test_mcp_direct.sh	10.6
@@ -305,6 +309,7 @@ test_outbox_jira_issue_and_proof.py	60.0
 test_outbox_lane_reads_own_text.py	50.0
 test_outbox_ll_lane_view.py	4.0
 test_outbox_local_draft_sends_via_whosaid.sh	5.0
+test_outbox_paused.sh	10.0
 test_outbox_send_delivered.py	60.0
 test_outbox_sent_needs_proof.py	25.0
 test_outbox_living.py	164.3

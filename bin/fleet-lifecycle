@@ -3256,14 +3256,15 @@ cmd_reopen() {
   # issue #496: a shared PR lane starts a fresh session on its goal once enough of its PRs closed or moved away
   local rebuild=0
   case $name in prs-authored|prs-reviewed)
-    if [ "$fresh" = 0 ] && [ "$natv" = 0 ] && FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_pr_lanes.py" prepare-rebuild "$name"; then
+    if [ -z "${FLEET_REOPEN_SAME_SESSION:-}" ] && [ "$fresh" = 0 ] && [ "$natv" = 0 ] && FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_pr_lanes.py" prepare-rebuild "$name"; then
       fresh=1 withgoal=1 rebuild=1
     fi ;;
   esac
   # issue #147 lever (d): with the cost mode on, a plain reopen of a claude lane past cost_fresh_context_tokens
   # starts fresh from its handoff instead of resuming the whole transcript; any failure here resumes as before.
   # A worker whose goal is active resumes: a fresh start is a plain prompt and would drop its /goal
-  if [ "$fresh" = 0 ] && [ "$natv" = 0 ] && [ "$cli" = claude ] && ! { [ "$role" = worker ] && goal_active "$name"; }; then
+  # issue #1053: nor after a computer restart (FLEET_REOPEN_SAME_SESSION): every lane comes back on the session it had
+  if [ -z "${FLEET_REOPEN_SAME_SESSION:-}" ] && [ "$fresh" = 0 ] && [ "$natv" = 0 ] && [ "$cli" = claude ] && ! { [ "$role" = worker ] && goal_active "$name"; }; then
     reopen_fresh_past_threshold "$name" "$sid" && fresh=1
   fi
   set -- --cli "$cli"
@@ -3345,6 +3346,14 @@ cmd_reopen() {
 }
 
 cmd_restore() {
+  # issue #1053: a record that fleet prepare-restart left is brought back exactly, and that ends the pause. The JSON plan
+  # stays the roster's own
+  case " $* " in *" --json "*) ;; *)
+    if [ -e "$STATE/restart/record.json" ] || [ -L "$STATE/restart/record.json" ] || [ "${1:-}" = --drop-record ]; then
+      role_guard restore
+      FLEET_STATE="$STATE" exec python3 "$HERE/../lib/fleet_restart.py" restore "$@"
+    fi ;;
+  esac
   local dry=0 json= np= plan fb n failed= desks ref ddir rc
   while [ $# -gt 0 ]; do
     case $1 in

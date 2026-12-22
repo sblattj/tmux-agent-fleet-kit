@@ -174,6 +174,8 @@ def reason(for_message=False):
         return None
     if for_message:
         return "%s: the message waits in the inbox, and fleet resume wakes the lane" % describe(d)
+    if os.path.lexists(record_path()):
+        return "%s: the fleet is stopped for a computer restart, and fleet restore brings it back (ROUTE or the human runs it)" % describe(d)
     return "%s: nothing new starts until fleet resume (ROUTE or the human runs it)" % describe(d)
 
 
@@ -188,10 +190,40 @@ def hold(to, why="message"):
         d = read()
         if d is None:
             return None
-        p = os.path.join(held_dir(), "%s.json" % to)
-        if not os.path.exists(p):
-            _write_json(p, {"id": "pause-%s-%s" % (to, uuid.uuid4().hex[:12]), "lane": to, "at": stamp(), "why": why})
+        _mark(to, why)
     return "%s: held, no wake and no reopen now; fleet resume wakes %s, so send nothing more for it" % (describe(d), to)
+
+
+def _mark(to, why, **more):
+    """The lane's marker, under held_lock(). One that is there keeps its id."""
+    p = os.path.join(held_dir(), "%s.json" % to)
+    try:
+        with open(p, encoding="utf-8") as f:
+            old = json.load(f)
+        if not isinstance(old, dict) or not isinstance(old.get("id"), str):
+            raise ValueError("expected an object with id")
+    except (OSError, ValueError, RecursionError):
+        old = {"id": "pause-%s-%s" % (to, uuid.uuid4().hex[:12]), "lane": to, "at": stamp(), "why": why}
+    else:
+        if all(old.get(k) == v for k, v in more.items()):
+            return
+    _write_json(p, dict(old, **more))
+
+
+def _mark_told(d):
+    """Resume: a marker for each lane that was told to stop, and for each whose goal waits for the resume, so it hears
+    that it can go on even with no message held. Before pause.json goes, so a resume that dies keeps them."""
+    import fleet_mesh as mesh
+    names = {n for n in d.get("told") or [] if isinstance(n, str)}
+    try:
+        names |= {n[:-5] for n in os.listdir(os.path.join(state_dir(), "goal-wait")) if n.endswith(".json") and not n.startswith(".")
+                  and (mesh.read_goal_wait(n[:-5]) or {}).get("resume")}
+    except (OSError, ValueError):
+        pass
+    r = mesh.load_roster()
+    for n in sorted(names):
+        if (r.get(n) or {}).get("status", "live") in ("live", "parked") and n in r:
+            _mark(n, "told", told=True)
 
 
 def held():
@@ -229,12 +261,15 @@ def flush():
                 rec = {"id": "pause-%s-%d" % (to, int(os.lstat(p).st_mtime)), "lane": to}
             try:
                 n = mesh.unread_count(to)
-                if not n:
+                if not n and not rec.get("told"):
                     os.unlink(p)
                     out.append("%s: read its messages already" % to)
                     continue
-                res = mesh.deliver("fleet", to, "%d message(s) waited in your inbox while the fleet was paused: run "
-                                                "peer_inbox" % n, message_id=rec["id"], wake_duplicate=True)
+                text = "%d message(s) waited in your inbox while the fleet was paused: run peer_inbox" % n if n else ""
+                if rec.get("told"):
+                    text = "%s: carry on where you stopped, and mark the hold in your goal file answered if you made one.%s" % (
+                        mesh.RESUMED, " " + text if n else "")
+                res = mesh.deliver("fleet", to, text, message_id=rec["id"], wake_duplicate=True)
             except Exception as e:  # noqa: BLE001  one lane never holds up the others
                 res = "FAILED: %s: %s" % (type(e).__name__, e)
             if PAUSED in res:
@@ -252,8 +287,9 @@ def flush():
 
 # ---------------------------------------------------------------- what still runs
 
-def item(kind, name, what, block=True):
-    return {"kind": kind, "name": str(name), "what": what, "block": block}
+def item(kind, name, what, block=True, lane=None):
+    """name is what --cut takes; lane is who hears of it when that is another name."""
+    return dict({"kind": kind, "name": str(name), "what": what, "block": block}, **({"lane": lane} if lane else {}))
 
 
 def _lines(argv, timeout=60, env=None):
@@ -295,9 +331,14 @@ def _alive(pid):
 
 
 def scan_lanes(caller):
-    out = []
     import fleet_mesh as mesh
     fs = [f for f in _facts() if f.get("paneAlive")]
+    return lane_items(mesh, fs, caller) + _pushes(mesh, fs)
+
+
+def lane_items(mesh, fs, caller):
+    """What runs in these lanes (facts of lanes with a live pane)."""
+    out = []
     for f in fs:
         n, turn, mine = f["name"], f.get("turn"), f["name"] == caller
         if mine:
@@ -313,7 +354,7 @@ def scan_lanes(caller):
         why = _typed(mesh, f)
         if why:
             out.append(item("typed", n, "%s has %s" % (n, why)))
-    return out + _pushes(mesh, fs)
+    return out
 
 
 def _background(f):
@@ -351,9 +392,7 @@ def _pushes(mesh, fs):
     panes = {f["pane"]: f["name"] for f in fs if f.get("pane")}
     if not panes:
         return []
-    ok, text = mesh._run(mesh._tmux_argv("list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"))
-    if not ok:
-        raise OSError("tmux list-panes: %s" % text)
+    text = _lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"), timeout=15)
     roots = {}
     for ln in text.splitlines():
         a = ln.split()
@@ -403,7 +442,7 @@ def scan_auth():
             out.append(item("sign-in", "AUTH", "a sign-in slot that can't be read (auth/slot.json)"))
         elif au._age(s.get("at")) < au.slot_secs():
             out.append(item("sign-in", s.get("id") or "AUTH", "sign-in %s is in progress (%s, for %s)" % (
-                s.get("id") or "?", s.get("by") or "?", s.get("for") or "?")))
+                s.get("id") or "?", s.get("by") or "?", s.get("for") or "?"), lane=s.get("for")))
         else:
             out.append(item("sign-in", s.get("id") or "AUTH", "sign-in %s was left open and has expired" % (s.get("id") or "?"), False))
     if _flocked(os.path.join(au.auth_dir(), ".lock")):
@@ -439,7 +478,10 @@ def scan_sides():
     out = []
     for r in fleet_side.rows():
         if r.get("status") == "running" and fleet_side.whose(r) is not False:
-            out.append(item("side", r.get("id"), "side run %s of %s is running" % (r.get("id"), r.get("parent") or "?")))
+            if r.get("host") == "relay":  # it never ends by itself, and only writes what comes in to an inbox
+                out.append(item("relay", r.get("id"), "the relay agent runs and keeps receiving", False))
+                continue
+            out.append(item("side", r.get("id"), "side run %s of %s is running" % (r.get("id"), r.get("parent") or "?"), lane=r.get("parent")))
     return out
 
 
@@ -450,7 +492,7 @@ def scan_browser():
             jobs = json.load(f)["jobs"]
     except FileNotFoundError:
         return []
-    return [item("browser-job", j.get("id"), "browser job %s from %s is running" % (j.get("id"), j.get("from") or "?"))
+    return [item("browser-job", j.get("id"), "browser job %s from %s is running" % (j.get("id"), j.get("from") or "?"), lane=j.get("from"))
             for j in jobs if j.get("state") == "running"]
 
 
@@ -601,7 +643,7 @@ def report(d, items, as_json):
     rest, notes = left(items), [i for i in items if not i["block"]]
     if as_json:
         print(json.dumps({"paused": d is not None, "safe": not rest, "left": rest, "notes": notes, "held": held(),
-                          "pause": d, "record": os.path.exists(record_path())}, indent=1, sort_keys=True))
+                          "pause": d, "record": os.path.lexists(record_path())}, indent=1, sort_keys=True))
         return
     for i in rest:
         print("  LEFT %s: %s" % (i["kind"], i["what"]))
@@ -611,36 +653,45 @@ def report(d, items, as_json):
         print("  messages held for: %s" % ", ".join(held()))
 
 
-def cmd_pause(a):
-    d, new = begin(a.reason, a.wait)
-    if d.get("phase") in ("stopping", "stopped", "restoring") or os.path.exists(record_path()):
-        print("FAIL pause: a restart record is open (%s): fleet restore brings that fleet back first" % record_path(), file=sys.stderr)
-        return 1
-    say = (lambda s: print(s, file=sys.stderr)) if a.json else print
-    say("%s%s" % (describe(d), "" if new else " (it was paused already; looking again)"))
-    sys.stdout.flush()
-    since, end, told, last = d.get("since"), time.monotonic() + a.wait, False, None
+def settle(wait, tell_lanes, say, cut=lambda i: False, more=lambda: []):
+    """Look until nothing that blocks is left (or all of it may be cut), at most `wait` seconds. Returns the last look, or
+    None when a resume ended the pause meanwhile."""
+    since, end, told, last = (read() or {}).get("since"), time.monotonic() + wait, False, None
     while True:
-        items = look()
+        items = look() + more()
         now_d = read()
         if now_d is None or now_d.get("since") != since:
             print("FAIL pause: fleet resume ended this pause while it waited; the fleet is not held", file=sys.stderr)
-            return 1
-        rest = left(items)
-        if rest and not a.no_tell and not told:
+            return None
+        rest = [i for i in left(items) if not cut(i)]
+        if rest and tell_lanes and not told:
             told = True
-            names = tell(items)
+            names = tell(rest)
             if names:
                 say("told in their inbox to reach a safe point: %s (they read it at their next peer_inbox; a SendMessage "
                     "gets there sooner)" % ", ".join(names))
         if not rest or time.monotonic() >= end:
-            break
+            return items
         shown = [i["what"] for i in rest]
         if shown != last:
             say("waiting for %d: %s" % (len(shown), "; ".join(shown)))
             sys.stdout.flush()
             last = shown
         time.sleep(min(_float("FLEET_PAUSE_POLL", 5.0), max(0.0, end - time.monotonic())))
+
+
+def cmd_pause(a):
+    d, new = begin(a.reason, a.wait)
+    if d.get("phase") in ("stopping", "stopped", "restoring") or os.path.lexists(record_path()):
+        print("FAIL pause: a restart record is open (%s): fleet restore brings that fleet back first" % record_path(), file=sys.stderr)
+        return 1
+    say = (lambda s: print(s, file=sys.stderr)) if a.json else print
+    say("%s%s" % (describe(d), "" if new else " (it was paused already; looking again)"))
+    sys.stdout.flush()
+    items = settle(a.wait, not a.no_tell, say)
+    if items is None:
+        return 1
+    rest = left(items)
     update(phase="draining" if rest else "paused", lastLook={"at": stamp(), "left": rest})
     report(read(), items, a.json)
     if rest:
@@ -698,6 +749,10 @@ def lift():
         d = read()
         if d is None:
             return None
+        try:
+            _mark_told(d)
+        except Exception as e:  # noqa: BLE001  never in the way of a resume
+            print("WARN could not note the lanes that were told to stop: %s" % e, file=sys.stderr)
         if d.get("damaged"):
             _aside()
         else:
@@ -706,7 +761,7 @@ def lift():
 
 
 def cmd_resume(a):
-    if os.path.exists(record_path()):  # one way back from a restart
+    if os.path.lexists(record_path()):  # one way back from a restart
         print("a restart record is open (%s): fleet restore brings back what it lists and ends the pause" % record_path())
         sys.stdout.flush()
         argv = [os.path.join(ROOT, "bin", "fleet"), "restore"] + (["--dry-run"] if a.dry_run else [])
@@ -738,7 +793,7 @@ def line():
     n = len(held())
     look_ = d.get("lastLook") if isinstance(d.get("lastLook"), dict) else None
     rest = len((look_ or {}).get("left") or [])
-    tail = "restart record open: fleet restore brings the fleet back" if os.path.exists(record_path()) else "fleet resume ends it"
+    tail = "restart record open: fleet restore brings the fleet back" if os.path.lexists(record_path()) else "fleet resume ends it"
     return "PAUSED %s (%s): %s%s%s; %s" % (age(d.get("since")), d.get("phase") or "unknown", describe(d),
                                            "; %d still ran at the last look" % rest if rest else "",
                                            "; messages held for %d lane(s)" % n if n else "", tail)

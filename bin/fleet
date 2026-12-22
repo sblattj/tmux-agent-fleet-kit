@@ -107,6 +107,12 @@
 #                                                       NOT SAFE (exit 3) with what is left; kills nothing (lib/fleet_pause.py, #1053)
 #   fleet pause status [--json]                         paused or not, what still runs, whose messages wait; any role
 #   fleet resume [--dry-run]                            ends the pause; each lane that had a message gets one pointer to it
+#   fleet prepare-restart [--wait 15m] [--cut NAME[,NAME]] [--reason TEXT] [--dry-run]
+#                                                       before you restart the computer: pause, write down what runs, stop it all;
+#                                                       NOT SAFE (exit 3) stops nothing, --cut names work that may be cut; never
+#                                                       restarts anything itself (lib/fleet_restart.py, #1053)
+#   fleet restore [--without NAME[,NAME]] | --drop-record   after it: brings back exactly what ran, then ends the pause
+#   fleet login-start on|off|status                     macOS: start the fleet at sign-in; off by default (lib/fleet_login_start.py)
 #   fleet night on|off|status [--json]                  night mode: night desks off, idle pr-loop lanes parked, auto off,
 #                                                       every model kept; off brings back what on took (lib/fleet_night.py, #269)
 #   fleet overnight [--until TIME] [--json]             what works before --until (next 08:00): desks, lanes, table, timers,
@@ -3953,7 +3959,7 @@ esac
 # issue #680: which tmux server is the fleet's (its own -L socket, or an old fleet's default one). Refused when both hold
 # the fleet session, except for the commands that diagnose it.
 case $sub in
-  doctor|tmux-socket|pause|resume|help|-h|--help) fleet_tmux_socket_resolve || { SOCKET=; export FLEET_TMUX_SOCKET_SPLIT=1; } ;;
+  doctor|tmux-socket|pause|resume|login-start|help|-h|--help) fleet_tmux_socket_resolve || { SOCKET=; export FLEET_TMUX_SOCKET_SPLIT=1; } ;;
   *) fleet_tmux_socket_resolve || exit 1 ;;
 esac
 # issue #790: while fleet tmux-socket restart holds lane starts, only its own restore starts lanes or desks; a dry run
@@ -3982,6 +3988,11 @@ if is_paused; then
     import:*) case " $* " in *" --apply "*) pause_verb="import --apply" ;; esac ;;
   esac
   case " $* " in *" --dry-run "*|*" --help "*|*" -h "*|*" --check "*|*" --native-script "*) pause_verb= ;; esac
+  # the way back from fleet prepare-restart; the start at sign-in looks at the pause itself (bin/fleet-start)
+  case "$sub:${1:-}" in
+    restore:*) if [ -e "$STATE/restart/record.json" ] || [ -L "$STATE/restart/record.json" ]; then pause_verb=; fi ;;
+    start:--at-sign-in) pause_verb= ;;
+  esac
   if [ -n "$pause_verb" ]; then
     hold_msg=; case " $* " in *" --for-message "*) hold_msg=--for-message ;; esac
     hold_why=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_pause.py" check $hold_msg) \
@@ -4062,6 +4073,10 @@ case $sub in
     exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_pause.py" pause "$@" ;;
   resume) case ${1:-} in -h|--help|help) ;; *) pause_role resume ;; esac
     exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_pause.py" resume "$@" ;;
+  prepare-restart) case ${1:-} in -h|--help|help) ;; *) pause_role "prepare a restart of" ;; esac  # issue #1053
+    exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_restart.py" prepare-restart "$@" ;;
+  login-start) case ${1:-} in on|off) role_guard "login-start $1" ;; esac  # issue #1053
+    exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_login_start.py" "$@" ;;
   cost-mode) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_cost_mode.py" "$@" ;;  # issue #147: cost saving preset on|off|status
   artifact-tool) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_artifact_tool.py" "$@" ;;  # issue #976: the Artifact tool in Claude lanes on|off|status
   cost) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_cost_doctor.py" "$@" ;;  # issue #853: fleet cost doctor, read-only

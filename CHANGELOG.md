@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet pause` holds the whole fleet still, and `fleet resume` ends it (fixes #1053). Nothing new starts, no timer fires, and messages wait in their inbox. It waits up to 15 minutes for running work (`--wait`), then says SAFE, or NOT SAFE with each thing that still runs. It stops nothing. After the resume each lane that got a message gets one pointer to it. An approved outbox send that had not started is refused and never goes out late by itself.
+- `fleet prepare-restart` gets the fleet ready for a computer restart, and `fleet restore` then brings back exactly what ran (#1053). It pauses, writes a handoff for each lane and a record of the whole fleet, and stops the workers, the desks and the helpers. Work that still runs stops it, unless you name it with `--cut`. After the restart `fleet restore` starts each recorded lane on its own session, leaves parked ones parked, compares the fleet with the record and ends the pause. A lane whose work was cut is told so. It never restarts the computer itself.
+- `fleet login-start on|off|status`: on macOS the fleet can start when you sign in (#1053). Off by default.
+
 ## v1.0.45 (2026-12-21)
 
 ### Fixed

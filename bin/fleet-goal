@@ -601,6 +601,8 @@ def cmd_wait(args):
                  'reportTo': d.get('reportTo') or '', 'goalMtime': os.path.getmtime(path)}
             if ids and any(i in holds for i in ids):  # issue #368: holds-only waits re-arm only on their owner
                 m['holds'] = dict((i, holds[i]) for i in ids if i in holds)
+                if all(i in holds and str(reasons.get(i)).strip().lower() == 'fleet resume' for i in ids):
+                    m['resume'] = True  # issue #1053: fleet resume itself re-arms it
             if loop_key:  # issues #272, #273: a wake for this loop re-arms; tick parks while the loop still waits
                 m.update({'prLoop': loop_key, 'prLoopState': loop_state})
             if shared:  # issue #496

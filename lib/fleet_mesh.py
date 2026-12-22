@@ -4247,6 +4247,9 @@ def _still_busy(to, wait):
     return "deferred: still busy after %ds; re-armed at its next idle prompt" % int(wait)
 
 
+RESUMED = "FLEET RESUMED"  # issue #1053: how the line of fleet resume to a lane that was told to stop begins
+
+
 def rearm_reason(frm, text, marker):
     """Why a message from `frm` can unblock this wait, or None (peer chatter: no re-arm). A sender in another fleet
     (NAME@FLEET, issue #93) never re-arms: calls and answers are local, whatever its text names."""
@@ -4257,6 +4260,8 @@ def rearm_reason(frm, text, marker):
         key = fleet_pr_lanes.owns_wake(marker["prLanes"], text)
         if key:
             return "wake %s" % key
+    if marker.get("resume") and frm == "fleet" and (text or "").startswith(RESUMED):
+        return "the pause is over"
     holds = marker.get("holds") if isinstance(marker.get("holds"), dict) else {}
     calls = [q for q in (marker.get("calls") or []) if isinstance(q, str) and q]
     pl = marker.get("prLoop")

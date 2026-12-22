@@ -547,6 +547,15 @@ class Scan(Base):
         self.patch(fleet_side, "whose", lambda r, t=None: False if r["id"] == "S3" else None)
         self.assertEqual([("side", "S1")], self.kinds())
 
+    def test_the_relay_agent_is_a_note(self):
+        """It is a side run of ROUTE that never ends by itself, and it only writes what comes in to an inbox."""
+        import fleet_side
+        self.patch(fleet_side, "rows", lambda parent=None: [{"id": "S1", "status": "running", "pid": os.getpid(),
+                                                             "parent": "ROUTE", "host": "relay"}])
+        self.patch(fleet_side, "whose", lambda r, t=None: True)
+        self.assertEqual([], self.kinds())
+        self.assertIn(("relay", "S1"), [(i["kind"], i["name"]) for i in fp.scan("")])
+
     def test_lifecycle_commands_and_gates(self):
         self.put("moves/W1/transaction.json", {})
         self.put("release-gate/abc123.lock", "%d\n" % os.getpid())
@@ -586,8 +595,7 @@ class Pushes(Base):
         ps = "\n".join(["10 1 claude --resume s1 how do I git push this", "11 10 /bin/zsh -c cd x && git push origin b",
                         "12 11 git push origin b", "20 1 claude", "21 20 python3 train.py", "30 1 git push elsewhere",
                         "40 1 claude", "41 40 git -C /r status", "50 1 claude", "51 50 gh release create v1"])
-        self.patch(mesh, "_run", lambda argv, *a, **k: (True, "%1 10\n%2 20\n%4 40\n%5 50"))
-        self.patch(fp, "_lines", lambda *a, **k: ps)
+        self.patch(fp, "_lines", lambda argv, **k: ps if argv[0] == "ps" else "%1 10\n%2 20\n%4 40\n%5 50")
         fs = [{"name": n, "pane": p} for n, p in (("A", "%1"), ("B", "%2"), ("D", "%4"), ("E", "%5"))]
         out = fp._pushes(mesh, fs)
         self.assertEqual([("publish", "A"), ("publish", "E")], [(i["kind"], i["name"]) for i in out])
@@ -695,6 +703,44 @@ class Commands(Base):
         self.assertEqual(["W1"], self.wakes)
         self.assertIn("schedule: started", out)
         self.assertEqual("ensure", got[0][-1])
+
+    def test_a_lane_told_to_stop_hears_that_the_pause_is_over(self):
+        self.busy()
+        self.run_cmd("pause", "--wait", "0")
+        self.assertEqual(["W1"], fp.read()["told"])
+        self.run_cmd("resume")
+        self.run_cmd("resume")
+        got = [r["text"] for r in self.rows("W1")]
+        self.assertEqual(2, len(got), got)
+        self.assertTrue(got[1].startswith(mesh.RESUMED), got)
+        self.assertEqual(["W1"], self.wakes)
+
+    def test_a_goal_that_waits_for_the_resume_is_typed_back(self):
+        """Also in a lane that nobody told, and only there."""
+        for n, resume in (("W1", True), ("W2", False)):
+            self.put("goal-wait/%s.json" % n, {"lane": n, "goal": "/g/%s.json" % n, "calls": ["R1"], "at": "t1",
+                                               "holds": {"R1": "ROUTE"}, "resume": resume})
+        self.roster({n: {"cli": "claude", "role": "worker", "status": "live", "pane": "%1", "session_id": n} for n in ("W1", "W2")})
+        self.patch(mesh, "_drop_foreign_marker", lambda *a, **k: None)
+        armed = []
+        self.patch(mesh, "_spawn_rearm", lambda to, why, *a: armed.append(to))
+        self.run_cmd("pause", "--wait", "0")
+        self.run_cmd("resume")
+        self.assertEqual((["W1"], []), (armed, self.rows("W2")))
+
+    def test_the_wait_command_marks_a_wait_for_the_resume(self):
+        g = self.put("g.json", "")
+        os.unlink(g)
+        tool = [os.path.join(KIT, "bin", "fleet-goal")]
+        env = dict(os.environ, FLEET_NAME="W1")
+        self.roster({"W1": {"cli": "claude", "role": "worker", "status": "live", "session_id": "s1", "goalFile": g}})
+        for why, want in (("fleet resume", True), ("PUBLISH GO", None)):
+            subprocess.run(tool + ["new", g, "--goal", "do it"], env=env, check=True, capture_output=True)
+            p = subprocess.run(tool + ["wait", g, "--on", "ROUTE", "--reason", why], env=env, capture_output=True, text=True)
+            self.assertEqual(0, p.returncode, p.stdout + p.stderr)
+            with open(os.path.join(self.st, "goal-wait", "W1.json")) as f:
+                self.assertEqual(want, json.load(f).get("resume"))
+            os.unlink(g)
 
     def test_a_resume_during_the_wait_ends_the_pause_command(self):
         def scan(me=None):
