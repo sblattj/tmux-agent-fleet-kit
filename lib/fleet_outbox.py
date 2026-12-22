@@ -214,6 +214,7 @@ import fleet_outbox_numbers as numbers  # noqa: E402  the current draft number i
 import fleet_outbox_replies as replies  # noqa: E402  a reply since the card stops the send (issue #890)
 import fleet_outbox_text as fulltext  # noqa: E402  one draft in full, for the person only (issue #997)
 import fleet_outbox_surface as surface  # noqa: E402  the Teams app first, the agent's tab as the fallback (#843)
+import fleet_outbox_hand as hand  # noqa: E402  a press by hand, and the hold on a text that may be posted
 import fleet_outbox_lint as lint  # noqa: E402  a bare link in parentheses breaks in a chat app (issue #949)
 import fleet_desk_adopt as adoption  # noqa: E402  a desk session the kit lost track of, and its repair (issue #824)
 from fleet_caller import (  # noqa: E402,F401  who really started this command, shared with decision answers (#165, #1034)
@@ -254,6 +255,7 @@ VERBS = {
     "approve": (READY, ()),
     "send": (READY, ()),
     "hand-sent": (READY, ()),
+    "hand-begin": (READY, ()),
     "mark-sent": (OPEN + (UNCLEAR,), ()),
     "mark-unsent": (OPEN + ("sent",), ()),
     "drop": (OPEN + (UNCLEAR,), OPEN),
@@ -261,7 +263,7 @@ VERBS = {
     "repair-approvals": (OPEN, OPEN),
 }
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
-SEND_ROLES = {"preview": "decide", "approve": "decide", "send": "outbox", "hand-sent": "outbox", "answer": "decide",
+SEND_ROLES = {"preview": "decide", "approve": "decide", "send": "outbox", "hand-sent": "outbox", "hand-begin": "outbox", "hand-cancel": "outbox", "answer": "decide",
               "jira-body": "outbox", "jira-posted": "outbox"}  # issue #724: the two steps of a Jira MCP post
 
 
@@ -1281,7 +1283,10 @@ def cmd_mark_staged(a):
 
 
 def cmd_drop(a):
-    rc = _transition(a, "drop", "dropped", droppedReason=a.reason or "dropped", reason=a.reason or "dropped")
+    def seen(m):
+        if m.get("state") == UNCLEAR:
+            hand.not_open({a.id: m}, a.id, "drop")
+    rc = _transition(a, "drop", "dropped", seen=seen, droppedReason=a.reason or "dropped", reason=a.reason or "dropped")
     surface.forget(a.id)  # #843: the kept copy of its app stage
     return rc
 
@@ -1394,6 +1399,8 @@ def cmd_mark_unsent(a):
             if not m.get("sentAsk"):
                 raise Fail("%s is %s and has no open sent N question; nothing to undo" % (a.id, m["state"]))
             m.pop("sentAsk")
+            if m["state"] != UNCLEAR:
+                hand.withdrawn(d, m, by)
             save_ledger(d)
             log("sent-ask-withdrawn", m, reason=reason, by=by)
             print("OK %s: the sent question is withdrawn; it stays %s" % (a.id, m["state"]))
@@ -1417,6 +1424,8 @@ def cmd_mark_unsent(a):
             living.new_revision(m)
         m.setdefault("unsent", []).append({"at": iso(), "by": by, "reason": reason[:200], "sentBy": was.get("sentBy"),
                                            "sentAt": was.get("sentAt")})
+        if prior != UNCLEAR:
+            hand.withdrawn(d, m, by)
         save_ledger(d)
         log("unsent", m, reason=reason, by=by, was=was.get("sentBy"))
     print("OK %s %s (the send recorded on %s's word is undone%s)" % (
@@ -2201,12 +2210,13 @@ def checked_payloads(mids, cfg, verb, blame=lambda mid: contextlib.nullcontext()
                 if verb != "show" and before.get("merge"):
                     check(before, verb)
                 read_send_approvals(mid)
-                if verb in ("send", "hand-sent") and before["state"] == UNCLEAR:
+                if verb in ("send", "hand-sent", "hand-begin") and before["state"] == UNCLEAR:
                     raise Fail("%s: a previous attempt is spent; reconcile delivery before any further send" % verb)
             befores.append(before)
     for mid, before in zip(mids, befores):
         with blame(mid):
             payload = send_payload(before, cfg, verb)
+        hand.remember(payload[0], payload[1])
         if verb == "preview":
             binding, text, files, fingerprint = payload
             payload = binding, mask_preview(text), files, fingerprint
@@ -2394,9 +2404,12 @@ def preview_card(mid, cfg, card, caller):
                 print("WARN %s: %s" % (mid, why), file=sys.stderr)
         elif held:
             return held, None
+    hand.watch(mid, cfg)
     chat = read_chat(mid, cfg)
     with checked_payload(mid, cfg, "preview") as (ledger, m, (binding, (text, masked), _, fingerprint)):
         caller()
+        hand.refuse(ledger, m, binding, "preview")
+        waits = hand.own(ledger, m, binding)
         approvals = read_send_approvals(mid)
         shown = m.get("sendPreview") or {}
         base = shown.get("replies")
@@ -2419,11 +2432,15 @@ def preview_card(mid, cfg, card, caller):
         # issue #950: a draft keeps its number across new versions, so the number the human remembers still names it.
         # Each new version adds a letter (Q1331: 3, 3b, 3c), so the words typed for one card never approve another.
         kept = shown.get("number") if type(shown.get("number")) is int and shown["number"] > 0 else None
+        if waits and not kept and desk.label(waits["card"]):  # its card was voided: the hold is still named by that number
+            kept, shown = waits["card"]["number"], {**shown, **{k: waits["card"].get(k) for k in ("number", "letter")}}
         # called either way: it writes the high-water mark when only the ledger holds it, so a lost ledger reuses none
         reserved = save_preview_sequence(ledger, approvals, allocate=new_version and not kept)
         number = kept or reserved
         if new_version:
             letter = desk.next_letter(shown.get("letter") if desk.label(shown) else "") if kept else ""
+            if waits and kept and desk.label(shown):  # no send N counts for a held text: the label its hold was named by stays
+                letter = shown.get("letter") or ""
             shown = {"number": number, "letter": letter, "fingerprint": fingerprint, "version": uuid.uuid4().hex,
                      "at": iso(), "maskedCount": masked, "way": way, "what": desk.what(m)}
             if seen is not None:
@@ -2445,6 +2462,8 @@ def preview_card(mid, cfg, card, caller):
         "text": text, "maskedCount": masked,
         "attachments": [item["name"] for item in binding["attachments"]],
     }
+    if waits:
+        result["held"] = {"reason": waits["reason"], "differs": hand.differs(waits, approvals)}
     if masked:
         result["fullTextCommand"], result["maskNotice"] = mask_notice(mid, shown["version"], masked)
     if binding.get("chatId"):
@@ -2781,7 +2800,8 @@ def cmd_approve(a):
         require_sender("approve")
     cfg = load_config()
     desk.require_shown(a.id, a.version)
-    with checked_payload(a.id, cfg, "approve") as (_, m, (binding, _, _, fingerprint)):
+    with checked_payload(a.id, cfg, "approve") as (d, m, (binding, _, _, fingerprint)):
+        hand.refuse(d, m, binding, "approve")
         row, new = approval_row(a, m, binding, fingerprint, cfg, pane)
         if new:
             record_approval(row)
@@ -2820,10 +2840,11 @@ def approve_line(a, cards):
         with blame(mid):
             desk.require_shown(mid, version)
     done = []
-    with checked_payloads([mid for _, mid, _ in cards], cfg, "approve", blame) as (_, drafts):
+    with checked_payloads([mid for _, mid, _ in cards], cfg, "approve", blame) as (d, drafts):
         for (number, mid, version), (m, (binding, _, _, fingerprint)) in zip(cards, drafts):
             one = argparse.Namespace(id=mid, version=version, words="send " + number, decision=a.decision, turn=a.turn)
             with blame(mid):
+                hand.refuse(d, m, binding, "approve")
                 row, new = approval_row(one, m, binding, fingerprint, cfg, None)
             if new and len(cards) > 1:
                 row["typedLine"] = line
@@ -3356,30 +3377,9 @@ def check_replies(a, cfg, staged=False):
     read, uses up the approval and sends nothing. staged: this run put the text in the compose box. Returns (approval id,
     when the read ended); raises after a stop."""
     ap = send_readback_approval(a, cfg)
-    if replies.source(cfg, ap["app"])[0] is None:
-        return ap["approval"], time.time()
-    how, missing = replies.source(cfg, ap["app"])
-    if how == "missing":
-        stop = {"unread": missing}
-    elif not replies.usable(ap.get("replies")):
-        stop = {"unread": "its card was shown without a read of the chat"}
-    elif ap["replies"].get("source") == replies.NEW_CHAT:  # issue #948: look again for a chat with exactly them
-        try:
-            stop = None if not ap.get("threadId") and new_chat_thread(cfg, ap, a.id) is None else {"exists": True}
-        except replies.Unread as e:
-            stop = {"unread": str(e)}
-    else:
-        try:
-            seen = replies.read(cfg, ap["app"], ap, a.id, ap["replies"]["since"])
-            stop = ({"unread": "what was read is older than what the card saw"} if replies.went_back(ap["replies"], seen)
-                    else replies.changes(ap["replies"], seen))
-        except replies.Unread as e:
-            ask_auth_once(e)
-            stop = {"unread": str(e)}
+    stop = reply_stop(ap, cfg, a.id)
     if stop is None:
         return ap["approval"], time.time()
-    if ap.get("channelTarget"):
-        stop["in"] = channel.word(ap["channelTarget"])
     with checked_payload(a.id, cfg, "send") as (d, m, (_binding, _text, _files, fingerprint)):
         # Another send may have spent it meanwhile: then its own message is what looks new here, and this raises.
         shown = m.get("sendPreview") or {}
@@ -3394,13 +3394,41 @@ def check_replies(a, cfg, staged=False):
     raise Fail("STOPPED %s: not sent, %s. The approval is used up: it needs a new card and a new send" % (a.id, why))
 
 
-def readback(mid, cfg, tab, ap=None, sent=False, command=None):
+def reply_stop(ap, cfg, mid):
+    """What changed in the chat since the card behind approval ap, or why it can't be told; None when nothing did, or when
+    no reader is set for the app. It only reads."""
+    how, missing = replies.source(cfg, ap["app"])
+    if how is None:
+        return None
+    if how == "missing":
+        stop = {"unread": missing}
+    elif not replies.usable(ap.get("replies")):
+        stop = {"unread": "its card was shown without a read of the chat"}
+    elif ap["replies"].get("source") == replies.NEW_CHAT:  # issue #948: look again for a chat with exactly them
+        try:
+            stop = None if not ap.get("threadId") and new_chat_thread(cfg, ap, mid) is None else {"exists": True}
+        except replies.Unread as e:
+            stop = {"unread": str(e)}
+    else:
+        try:
+            seen = replies.read(cfg, ap["app"], ap, mid, ap["replies"]["since"])
+            stop = ({"unread": "what was read is older than what the card saw"} if replies.went_back(ap["replies"], seen)
+                    else replies.changes(ap["replies"], seen))
+        except replies.Unread as e:
+            ask_auth_once(e)
+            stop = {"unread": str(e)}
+    if stop is not None and ap.get("channelTarget"):
+        stop["in"] = channel.word(ap["channelTarget"])
+    return stop
+
+
+def readback(mid, cfg, tab, ap=None, sent=False, command=None, verb="copy"):
     """Issue #711: whosaid reads the compose box in tab back (`drafts send ... --dry-run --tab TAB`: every check the real
     send makes, no input, nothing written, the decision id stays unused) and must find exactly the text of the
     ledger's sha. With no approval yet (mark-staged) the receipt it reads is one that approves nothing: words "send",
     by "readback", a fresh decision id, and a dry run never presses. A failure raises before anything is spent."""
     after = "nothing was sent and the approval still counts" if sent else "nothing was recorded"
-    with checked_payload(mid, cfg, "copy") as (_, m, (binding, text, files, _fingerprint)):
+    with checked_payload(mid, cfg, verb) as (_, m, (binding, text, files, _fingerprint)):
         sha = m.get("sha")
     if command is None:  # the command send N would run: a draft staged from a stage file is sent with --snapshot
         command = cfg["send"]["command"] or []
@@ -3427,6 +3455,28 @@ def readback(mid, cfg, tab, ap=None, sent=False, command=None):
         raise Fail("%s: the compose box in tab %s is not its staged text (%s); %s. Stage it again there "
                    "(fleet outbox stage %s --replace --tab %s)" % (mid, tab, why, after, mid, tab))
     log("readback", m, stagedTab=tab)
+
+
+def sendable(a, m, binding, fingerprint, cfg, checked, read_at):
+    """The checks right before a send or a hand press spends the approval, under the lock. (card shown, approval)."""
+    # Read again under the lock: a switch turned off since the approval stops a send that hasn't started.
+    current = load_config()
+    shown = m.get("sendPreview")
+    if not shown:
+        raise Fail("send: show the current preview in DECIDE first")
+    desk.require_way(current, binding["app"], m, shown, "send")  # first, so the refusal names the setting
+    if sent_ask(m, ageless=True):  # issue #619: the human may have sent it by hand; one answer in DECIDE settles which
+        raise Fail(asked_by_hand(a.id, m))
+    if living.for_app(current, binding["app"]) != cfg:
+        raise Fail("send: %s changed just now; run it again" % cfg["path"])
+    if shown["fingerprint"] != fingerprint:
+        raise Fail("send: draft changed; show a fresh preview in DECIDE")
+    ap = live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"])
+    # issue #890; wall time, since the monotonic clock stands still while a Mac sleeps
+    if ap["approval"] != checked or not 0 <= time.time() - read_at <= replies.STALE_CHECK:
+        raise Fail("send: the chat was read too long ago or for another approval; nothing was sent and the "
+                   "approval still counts, so run it again")
+    return shown, ap
 
 
 def cmd_send(a):
@@ -3469,30 +3519,16 @@ def cmd_send(a):
     checked, read_at = check_replies(a, cfg, bool(staged_now))
     with ExitStack() as snapshot:
         with checked_payload(a.id, cfg, "send") as (d, m, (binding, text, files, fingerprint)):
-            # Read again under the lock: a switch turned off since the approval stops a send that hasn't started.
-            current = load_config()
             clean_snapshots()
-            shown = m.get("sendPreview")
-            if not shown:
-                raise Fail("send: show the current preview in DECIDE first")
-            desk.require_way(current, binding["app"], m, shown, "send")  # first, so the refusal names the setting
-            if sent_ask(m, ageless=True):  # issue #619: the human may have sent it by hand; one answer in DECIDE settles which
-                raise Fail(asked_by_hand(a.id, m))
-            if living.for_app(current, binding["app"]) != cfg:
-                raise Fail("send: %s changed just now; run it again" % cfg["path"])
-            if shown["fingerprint"] != fingerprint:
-                raise Fail("send: draft changed; show a fresh preview in DECIDE")
-            ap = live_approval(a.id, shown, fingerprint, settings["require_typed_turn"])
-            # issue #890; wall time, since the monotonic clock stands still while a Mac sleeps
-            if ap["approval"] != checked or not 0 <= time.time() - read_at <= replies.STALE_CHECK:
-                raise Fail("send: the chat was read too long ago or for another approval; nothing was sent and the "
-                           "approval still counts, so run it again")
+            shown, ap = sendable(a, m, binding, fingerprint, cfg, checked, read_at)
+            hand.refuse(d, m, binding, "send")
             receipt, lease_fd = prepare_snapshot(snapshot, ap, text, files)
             # issue #778: the sent text for the read-back, written before the approval is spent
             check = None if binding.get("channelTarget") else delivered.plan(  # #1047: it reads chats only
                 cfg, binding["app"], a.id, text, binding.get("mentions"), now())
             if check is not None:
                 check["thread"] = binding.get("threadId")
+            hand.put(d, m, "send", binding, binding["bodyHash"], attempt=ap["approval"], since=ap["at"])  # before the spend
             record_approval({**ap, "used": True})
             set_state(m, UNCLEAR)
             m["approval"] = ap["approval"]
@@ -3695,35 +3731,60 @@ def messages_chat(thread):
 
 
 @contextmanager
-def press_not_recorded(mid):
-    """OUTBOX reports a press it already made, so every refusal says what that means: the message is out. The refusal may
-    be about something that passes (a full disk, a switch, a missing file) while the approval still counts, so the sent N
-    question is opened: it holds OUTBOX's send until the human answers or a later report is recorded."""
+def press_not_recorded(mid, said=None):
+    """OUTBOX reports a press it already made, so every refusal says what that means: the message is out. Its text is held
+    (fleet_outbox_hand) until the human answers or the post is found, whatever made the refusal; while the approval still
+    counts, the sent N question is opened too, which holds OUTBOX's send."""
     try:
         yield
     except Fail as e:
-        held = hold_after_press(mid)
-        e.args = ("%s. The message is already posted, so do not send it again%s" % (
-            e, held and "; its send waits until the human types sent %s or not sent %s in DECIDE" % (held, held)),)
+        e.args = ("%s. The message is already posted, so do not send it again%s" % (e, hold_after_press(mid, said)),)
         raise
 
 
-def hold_after_press(mid):
-    """The card label the open question is about, or "" when no approval is left to hold or it can't be written."""
+def hold_after_press(mid, said=None):
+    """Hold the text of a press that couldn't be recorded, and say how the hold ends; "" when nothing needs or takes one."""
     try:
         with Locked():
             d = load_ledger()
             m = d.get(mid) or {}
+            if not m or m.get("state") in ("sent", UNCLEAR):
+                return ""  # sent, or already held by its own spent approval
+            label, both = hand.report(d, m, said)
             live = m.get("state") in READY and living.live_approval(m, read_send_approvals(mid))
-            if not live or not fresh(live.get("at")):
-                return ""
-            if not sent_ask(m, ageless=True):
-                open_ask(m)
-                save_ledger(d)
-                log("sent-ask", m, number=m["sentAsk"]["number"], reason="a hand press wasn't recorded")
-            return asked_label(m)
+            if live and fresh(live.get("at")):
+                if not sent_ask(m, ageless=True):
+                    open_ask(m)
+                    save_ledger(d)
+                    log("sent-ask", m, number=m["sentAsk"]["number"], reason="a hand press wasn't recorded")
+            return "; its text is held and its send waits until the human types sent %s%s in DECIDE" % (
+                label, " or not sent %s" % label if both else "")
     except (Fail, OSError):
         return ""
+
+
+def pressed_approval(a, m, binding, fingerprint, cfg, after):
+    """The live approval a press reported without hand-begin is covered by, checked under the lock."""
+    shown = m.get("sendPreview")
+    if not shown:
+        raise Fail("hand-sent: %s has no card the human saw; %s" % (a.id, after))
+    how, why = desk.way(cfg, binding["app"], m)
+    if how != "send":  # issue #1047: no send N to spend, and "copy it" would invite a second post
+        label = desk.label(shown)
+        raise Fail("hand-sent: this draft goes by copy (%s), so there is no send N to spend and it isn't "
+                   "recorded as sent. If it is already posted, don't post it again: tell DECIDE, and the human types sent "
+                   "%s, then confirm sent %s" % (why, label, label))
+    try:
+        desk.require_way(cfg, binding["app"], m, shown, "send")
+    except Fail as e:
+        raise Fail("hand-sent: %s; %s" % (e, after))
+    if shown["fingerprint"] != fingerprint:
+        raise Fail("hand-sent: %s changed after its card was shown, so that send N doesn't cover it; %s"
+                   % (a.id, after))
+    try:
+        return live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"])
+    except Fail as e:
+        raise Fail("hand-sent: no live send N for the card shown (%s); %s" % (e, after))
 
 
 def cmd_hand_sent(a):
@@ -3748,39 +3809,29 @@ def cmd_hand_sent(a):
             said = sys.stdin.read() if a.readback_file == "-" else Path(a.readback_file).read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             said = ""
-    with press_not_recorded(a.id):
+    with press_not_recorded(a.id, said):
         cfg = load_config()
-        if cfg["sendBuiltin"]:
-            with Locked():
-                cfg = living.for_app(cfg, get(load_ledger(), a.id).get("app"))
-    after = ("nothing was recorded. A send no live send N covers is the human's to record: tell DECIDE, and the "
+        with Locked():
+            d = load_ledger()
+            if cfg["sendBuiltin"]:
+                cfg = living.for_app(cfg, get(d, a.id).get("app"))
+            opened = hand.open_row(d, a.id)
+    after = ("it isn't recorded as sent. A send no live send N covers is the human's to record: tell DECIDE, and the "
              "human types sent N for its card")
-    with press_not_recorded(a.id), checked_payload(a.id, cfg, "hand-sent") as (
+    with press_not_recorded(a.id, said), checked_payload(a.id, cfg, "show" if opened else "hand-sent") as (
             d, m, (binding, approved_text, _files, fingerprint)):
-        shown = m.get("sendPreview")
-        if not shown:
-            raise Fail("hand-sent: %s has no card the human saw; %s" % (a.id, after))
-        how, why = desk.way(cfg, binding["app"], m)
-        if how != "send":  # issue #1047: no send N to spend, and "copy it" would invite a second post
-            label = desk.label(shown)
-            raise Fail("hand-sent: this draft goes by copy (%s), so there is no send N to spend and nothing was "
-                       "recorded. If it is already posted, don't post it again: tell DECIDE, and the human types sent "
-                       "%s, then confirm sent %s" % (why, label, label))
-        try:
-            desk.require_way(cfg, binding["app"], m, shown, "send")
-        except Fail as e:
-            raise Fail("hand-sent: %s; %s" % (e, after))
-        if shown["fingerprint"] != fingerprint:
-            raise Fail("hand-sent: %s changed after its card was shown, so that send N doesn't cover it; %s"
-                       % (a.id, after))
-        try:
-            ap = live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"])
-        except Fail as e:
-            raise Fail("hand-sent: no live send N for the card shown (%s); %s" % (e, after))
+        if opened:  # hand-begin made the checks and spent the approval before the press
+            opened, ap = hand.begun(d, a.id)
+        else:
+            ap = pressed_approval(a, m, binding, fingerprint, cfg, after)
         matched, why = readback_matches(said, approved_text)
         # a post with other words was read back: a later look that misses the approved text proves nothing then
         other = {"readback": "differs"} if not matched and (said or "").strip() else {}
+        if not opened:
+            hand.put(d, m, "send", binding, binding["bodyHash"], attempt=ap["approval"], since=ap["at"])
         record_approval({**ap, "used": True, "handSent": True, **other})
+        if opened:
+            hand.close(d, a.id, opened["key"])
         m["approval"] = ap["approval"]
         m["handSentAt"] = iso()
         m.pop("sentAsk", None)
@@ -3968,6 +4019,7 @@ def main(argv=None):
     more.update(dispatch.add_parsers(sp))
     more.update(delivered.add_parsers(sp))
     more.update(fulltext.add_parsers(sp))
+    more.update(hand.add_parsers(sp))
     a = p.parse_args(argv)
     for out in (sys.stdout, sys.stderr):
         if hasattr(out, "reconfigure"):
@@ -4002,6 +4054,7 @@ replies.bind(globals())
 refresh.bind(globals())
 dispatch.bind(globals())
 fulltext.bind(globals())
+hand.bind(globals())
 
 if __name__ == "__main__":
     sys.exit(main())

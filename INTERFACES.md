@@ -1589,9 +1589,25 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   `tamper`, `client`, `turn`, `caller`, `read`; `why` a fixed cause token such as `read-hooks` or `hook-foreign`, #811) and sends DECIDE one line from `INFO` (a fixed reason and the draft id, at most one
   per reason in 60 seconds); the info pane shows a red banner for each new row. The approval row adds `frontend: "info-pane"`;
   `mark-sent` records `sentBy: "info-pane"` and asks first, exactly as from DECIDE.
+- `hand-begin ID --tab T`: the live OUTBOX desk only, right before it presses Send by hand. It makes the checks of `send`
+  (send on, a live unused approval of the card shown, a fresh chat read, the tab), and the read-back compares the compose box
+  in tab T with the card. Then, under the lock: a hold row with `open`, the approval row `used` with `handBegin`, the draft
+  `delivery-unclear`, log event `hand-begin`. Refused: exit 1, nothing spent, don't press. While the press is open, no chat
+  look, `not sent N`, drop or new card settles it; `hand-sent` reports it, `sent N` or the found post ends it.
+- `hand-cancel ID [--tab T]`: the live OUTBOX desk only, when the press of `hand-begin` was not made. It reads the box again.
+  Box still holds the whole card text: exit 0, `verified` or its earlier state, the approval stays spent, a new card is next.
+  Anything else: exit 3, the draft stays `delivery-unclear` and DECIDE asks the human. No open press: exit 1.
+- Holds, `outbox/holds.json` (`fleet_outbox_hand`): one per text and place (thread, channel target, or the exact members of a
+  new chat; places that can't be compared count as the same). A text is held while a draft with it is unclear, in an open
+  press, copied and not answered, or reported as pressed and refused. `preview`, `approve`, `copy`, `hand-begin` and `send`
+  then refuse any other draft with that text for that place, and name the card to answer. Spaces, `@` and link markup don't
+  count. `sent N`, `not sent N` or the found post ends it, also when that draft was copied, changed or dropped. After
+  `not sent N` a post with that text found later opens it again. A copied draft's own card keeps its `send N`.
+- `hold-answer ID sent|not-sent --hold KEY`: DECIDE only; what a typed `sent N` or `not sent N` runs when the draft itself
+  can't take the answer (dropped or changed). `status --json` lists what is held in `holds`, only when something is.
 - `hand-sent ID` (#731): the live OUTBOX desk only, for a Send OUTBOX pressed by hand in its own tab. Needs the card shown
-  (`sendPreview`) and a live, unused approval for it with the current fingerprint and the send way, else `FAIL hand-sent: ...;
-  nothing was recorded ...`, exit 1. Then, under the lock: the approval row is recorded `used` with `handSent: true`, the
+  (`sendPreview`) and a live, unused approval for it with the current fingerprint and the send way, or a press opened by
+  `hand-begin`; else `FAIL hand-sent: ...; it isn't recorded as sent ...`, exit 1, and the text is held (above). Then, under the lock: the approval row is recorded `used` with `handSent: true`, the
   draft goes to `delivery-unclear` (`approval`, `handSentAt`), log event `hand-sent`, and DECIDE gets `[outbox result ...]
   ... unclear`. Without a matching readback (below) it never records sent: one chat look follows (`adapter.posted`, then `adapter.arrived`, with `--mention NAME`
   per mention for whosaid's `drafts arrived`, and for whosaid's `drafts posted` when `whosaid --version` says 1.70.0 or

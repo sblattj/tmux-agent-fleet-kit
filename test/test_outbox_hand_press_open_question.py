@@ -255,25 +255,33 @@ class SendWaits(Base):
 
 class RefusedReport(Base):
     def test_a_refusal_says_the_message_is_posted(self):
-        def no_send_n():
-            self.preview("d1")
+        def no_send_n(mid):
+            self.preview(mid)
 
-        def expired():
-            self.approve("d1")
+        def expired(mid):
+            self.approve(mid)
             path = self.odir / "approvals.jsonl"
             rows = [dict(r, at="2026-12-01T00:00:00Z") for r in map(json.loads, path.read_text().splitlines())]
             path.write_text("".join(json.dumps(r) + "\n" for r in rows))
 
-        for name, setup in (("no card", lambda: None), ("no send N", no_send_n), ("expired", expired)):
+        # a text and a chat for each, since a refused report holds its text for its place
+        for name, setup in (("no card", lambda mid: None), ("no send N", no_send_n), ("expired", expired)):
             with self.subTest(name):
-                if not (self.odir / "ledger.json").exists():
-                    self.ready("d1", TEXT)
-                setup()
+                mid = "r-" + name.replace(" ", "-")
+                text = "The %s report is done.\n" % name
+                self.ready(mid, text, thread="19:%s@thread.v2" % mid)
+                setup(mid)
                 before = self.ledger()
-                out = self.press(readback=TEXT, rc=1)
+                out = self.press(mid, text, rc=1)
                 self.assertIn(POSTED, out)
-                self.assertIn("nothing was recorded", out)
+                self.assertIn("it isn't recorded as sent", out)
+                self.assertIn("its text is held", out)
                 self.assertEqual(self.ledger(), before)
+                card = self.preview(mid)
+                out = self.fleet("approve", mid, "--version", card["version"], "--words", "send %s" % card["label"],
+                                 desk="decide", rc=1)
+                self.assertIn("this text is held for this place by draft %s %s" % (card["label"], mid), out)
+                self.assertIn("type sent %s or not sent %s" % (card["label"], card["label"]), out)
 
     def test_another_role_gets_no_such_line(self):
         self.approved()

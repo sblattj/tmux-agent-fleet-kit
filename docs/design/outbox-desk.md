@@ -363,7 +363,9 @@ SHA`, which runs the same read-back first. A text that starts with an @mention (
 `fleet outbox add ID ... --mention "Full Name"` (repeat, in order): the stage file passes it to the stager, which picks it
 from the chat's @ list; the card shows it, send N approves it, and the read-back checks the box holds that mention and the
 text, so a box with the wrong person, or none, is refused before the approval is spent. A `stage-file` stage into an agent
-tab is confirmed by that read-back too, with sending on. When OUTBOX pressed Send by hand for an approved card, `fleet outbox hand-sent ID`
+tab is confirmed by that read-back too, with sending on. Before OUTBOX presses Send by hand, `fleet outbox hand-begin ID --tab T`
+makes a send's checks, compares the box with the card and spends the approval; `hand-cancel` takes back a press that was not
+made. After the press, `fleet outbox hand-sent ID`
 spends that approval and records delivery-unclear (so the card says unclear, never expired), then looks at the chat once;
 only a matching post records it sent, and a miss never reopens it. With `--readback-file F` (#949), OUTBOX's own read
 of the post after the press records it sent when it says what the approved text says (as `jira-posted` checks a Jira

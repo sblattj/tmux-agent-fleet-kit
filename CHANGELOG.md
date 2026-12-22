@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- `fleet outbox hand-begin ID --tab T` records a press by hand before it is made: it checks the draft as a send does and spends the approval. `hand-cancel` takes back a press that was not made. A text whose delivery isn't settled is held for its chat until the post is found or the human types `sent N` or `not sent N`.
 - A draft for a Teams channel says on its first card that it goes by copy, and why (refs #1047). Before, the card tried to read the channel as a chat, said it couldn't be sent yet and asked for another card. `send N` is no longer offered for it. A Teams thread that is no chat gets the same.
   - A post you made by hand is recorded with `sent N`, then `confirm sent N`; you don't have to run `fleet outbox copy` first. `fleet outbox hand-sent` now says so, instead of "no live send N for the card shown".
 - The draft list no longer says "ready: the human's send N" when the card says it can't be sent yet, for example a chat with no message in the last 30 days (refs #1047). `fleet outbox status`, `tell`, the draft counts and the info pane agree with the card.
