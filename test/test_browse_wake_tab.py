@@ -560,6 +560,17 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         self.failed(self.wake(["--target", tid] + self.job(tid), self.NO_QUIET), "front")
         self.assertEqual((self.read(tid)[0], self.human_state()[0]), ("visible", "visible"), "both windows show what they did")
 
+    def test_the_humans_page_that_is_slow_once_it_is_shown_is_back(self):
+        """It is activated once: a second time could take the front from a tab the human chose meanwhile."""
+        tid = self.open_tab()
+        self.read(self.human, "window.slow = () => { if (document.visibilityState === 'visible') { const e = Date.now() + 3000; "
+                  "while (Date.now() < e); } }, document.addEventListener('visibilitychange', slow), 1")
+        self.addCleanup(self.read, self.human, "document.removeEventListener('visibilitychange', slow), 1")
+        r = self.wake(["--target", tid] + self.job(tid), self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        self.assertNotIn("WARN", r.stderr)
+        self.human_back(1)
+
     def silence(self, tid):
         """The tab's page answers nobody for 8 s from now."""
         self.read(tid, "setTimeout(() => { const e = Date.now() + 8000; while (Date.now() < e); }, 100), 1")
@@ -637,7 +648,7 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
             ({"h": (1, up), "a": (2, up)}, "h"), ({"a": (1, up), "h": (2, up)}, "?"), ({"h": (1, on), "h2": (2, on)}, "?"),
             ({"h": (1, up), "h2": (2, up)}, "h"), ({"a": (1, up), "a2": (2, up)}, "?"),
             # focus emulation in a covered window, where the selected tab reads hidden; t is the caller's own tab
-            ({"a": (1, on), "x": (1, no)}, "?"), ({"a": (1, on), "t": (1, no)}, "?"), ({"a": (1, on), "t": (2, no)}, "a"),
+            ({"a": (1, on), "x": (1, no)}, "?"), ({"a": (1, on), "t": (1, no)}, "?"), ({"a": (1, on), "t": (2, no)}, "?"), ({"a": (1, up), "h": (2, no)}, "?"),
             ({"h": (1, on), "a": (2, on), "x": (2, no)}, "?"),
             ({"x": (1, None), "h": (2, up)}, "?"), ({"h": (1, up), "x": (2, None)}, "?"),
             ({"x": (1, None), "h": (2, on)}, "h"), ({"x": (1, None), "a": (2, on)}, "?"), ({"x": (1, None)}, None)]
@@ -683,7 +694,7 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
                             if not front:
                                 continue
                             n = window[front]
-                            if (chosen[n] != front or (focus and n != focus) or (bare and covered[n])
+                            if (not bare or chosen[n] != front or (focus and n != focus) or covered[n]
                                     or (n != 1 and shown.get(1, chosen[1]) != chosen[1])):
                                 wrong.append((seen, window, chosen, covered, focus, front))
                             right += 1

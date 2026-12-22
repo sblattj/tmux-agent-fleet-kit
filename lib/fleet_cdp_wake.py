@@ -22,7 +22,8 @@ Exit: CMD's own code; 2 usage; 75 no way worked; 77 not this lane's tab (fleet_b
 stderr and start with "wake-tab: ".
 Limits: the front way refuses when it could not put things back: the human sees no tab now, this tab is in a minimized or
 covered window (which tab was selected there can't be read), or another agent's focus emulation or a page that does not
-answer hides which one they see. Typing that starts while the tab is already in front is not seen. A hidden target (Target.createTarget hidden: true) can only be woken quietly."""
+answer hides which one they see. A human who goes to another window while the tab is in front finds it still selected in
+the window they left. Typing that starts while the tab is already in front is not seen. A hidden target (Target.createTarget hidden: true) can only be woken quietly."""
 import concurrent.futures
 import json
 import math
@@ -242,6 +243,8 @@ def on_screen(seen, window):
             silent = True  # the human may be looking at that one
     each = sorted(shown.values(), key=list(seen).index)  # the browser lists the tab used last first
     own = [i for i in each if not driven(i)]
+    if each and not own and len(set(window.values())) > len(shown):
+        raise unsure()  # the windows may all be covered, with the human's tab in one of them
     focused = [i for i in each if seen[i][1]]
     best = [i for i in focused if i in own]
     if len(best) > 1 or (not best and len(each) > 1 and (focused or each[0] not in own)):
@@ -346,13 +349,16 @@ def put_back(was, deadline):
     if app in (None, was["browser"]):
         app = was["app"]
     for _ in range(2):
+        done = False
         for tab in (was["beside"], was["front"]):  # the front tab last, and also when the other one is gone
             try:
                 if tab:
                     fb.http("/json/activate/" + tab)
+                    done = tab == was["front"]
             except (OSError, ValueError):
                 pass
-        if wait_visible(was["front"], 1.0):
+        # a page that is busy once it is shown is back too: a second try could pull the human off a tab chosen since
+        if wait_visible(was["front"], 1.0) or (done and state(was["front"], 0.3) is None):
             break
     else:
         bad.append("tab")

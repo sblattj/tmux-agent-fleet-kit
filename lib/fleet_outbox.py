@@ -3078,7 +3078,8 @@ TAB_FAILED = (None, "quiet", "front", "put-back")
 def take_tab_step(out):
     """(The adapter's stdout without "tab_step", the step or None). A whosaid asked by tabs.send_env() says how the
     hidden tab got to work ("way") and which step failed. The key goes before any check of the receipt, so it can't
-    change what counts as sent, not sent or unclear. An older whosaid has no such key: its stdout stays as it came."""
+    change what counts as sent, not sent or unclear. An older whosaid has no such key: its stdout stays as it came.
+    A receipt with the key twice stays as it came too, so it reads unclear."""
     class Twice(dict):
         """An object with a key twice: an unknown step, but never allowed in the receipt itself."""
 
