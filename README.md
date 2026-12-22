@@ -2381,6 +2381,7 @@ bash test/test_agy_direct_mcp.sh  # agy direct MCP (issue #666): the per-lane ag
 bash test/test_cdp_pin.sh     # the one cdp-toolkit pin (deps/cdp-toolkit.json) and bin/fleet-cdp-toolkit (FLEET_LIVE_CDP_PIN=1: checks the registry, installs it into a scratch dir and runs it)
 bash test/test_cdp_runtime.sh # fleet-cdp-toolkit picks bun >=1.1 or node >=22 (PATH, fnm, nvm, Homebrew), else one FAIL line
 bash test/test_backup_once.sh # one backup per file per install run, whatever the clock does (stub date)
+bash test/test_installs_rerun_newline.sh # a rerun leaves a file that differs only by its last newline alone
 bash test/test_claude_md.sh   # a symlinked or git-tracked ~/.claude/CLAUDE.md: no write, no backup, the line to add (install, refresh, uninstall, doctor)
 bash test/test_acp_adapters.sh # fleet doctor adapters (#300): pinned vs newest vs gate dates against a stub registry, bundled-CLI warning, gate sources, live read of the real pins (skips offline)
 bash test/test_acp_attach.sh  # fleet acp attach (#297): typed pane line -> prompt + reply in pane and frame log, two panes queue never interleave, /now /cancel /status /quit, stop ends the mirror (stub agent); test_acp_attach_live.sh: the same on real claude, kiro, codex, opencode (ACP_LIVE=1)
