@@ -580,7 +580,9 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
             (0.3, no, no, True, 1, ""), (1.15, no, no, True, 1, ""),  # the human chose another tab meanwhile
             (0, no, up, True, 2, "tab"), (0, no, no, False, 2, "tab"), (9, None, no, False, 2, "tab"),
             (0, up, no, False, 1, ""),  # activate gave no answer, but it worked
-            (0, no, None, True, 1, "tab")]  # the agent's tab is silent: no proof that the human chose another one
+            (0, no, None, True, 1, "tab"),  # the agent's tab is silent: no proof that the human chose another one
+            (0, no, "closed", True, 1, ""),
+            (0, up, "apart", False, 2, "tab"), (0, up, "apart", True, 1, "")]  # in two windows both read visible all along
         for busy, says, agent, works, times, bad in cases:
             asked = []
 
@@ -591,14 +593,44 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
 
             def state(tab, timeout=1.5):
                 if tab == "agent":
-                    return agent
+                    return {"closed": None, "apart": up}.get(agent, agent) if isinstance(agent, str) else agent
                 left = asked[0] + busy - time.monotonic()
                 time.sleep(max(0, min(left, timeout)))
                 return None if left > timeout else says
-            was = {"target": "agent", "front": "human", "beside": None, "app": None, "browser": None, "seen": {}, "at": 0}
+            was = {"target": "agent", "front": "human", "beside": None, "app": None, "browser": None, "seen": {}, "at": 0,
+                   "apart": agent == "apart"}
+            tabs = {"human": {}} if agent == "closed" else {"human": {}, "agent": {}}
             with self.subTest(busy=busy, says=says, agent=agent, works=works), unittest.mock.patch.multiple(
-                    w, state=state, moved_on=lambda *a: False), unittest.mock.patch.object(w.fb, "http", http):
+                    w, state=state, moved_on=lambda *a: False), unittest.mock.patch.multiple(
+                    w.fb, http=http, targets=lambda: tabs):
                 self.assertEqual((w.put_back(was, time.monotonic() + 1), len(asked)), (bad, times))
+
+    def test_which_app_is_put_back(self):
+        sys.path.insert(0, LIB)
+        import fleet_cdp_wake as w
+        b = 1  # the browser; 2 and 3 are other apps
+        for was, during, last, want in [
+                (2, b, b, 2), (2, 2, 2, 2), (2, None, None, 2), (b, b, b, b), (b, None, None, b),
+                (2, 3, 3, 3), (2, b, 3, 3), (2, 3, None, 3), (b, 3, None, 3), (b, b, 3, 3), (b, None, 3, 3),
+                (2, 3, b, 3),  # the browser took the front, or they came back to it: can't be told, so their last app
+                (b, 3, b, b),  # they were in the browser and are there again
+                (None, None, None, None)]:
+            with self.subTest(was=was, during=during, last=last):
+                self.assertEqual(w.app_back({"app": was, "browser": b}, during, last), want)
+
+    def test_a_slow_answer_about_the_app_in_front_is_waited_for(self):
+        tid, flag = self.open_tab(), os.path.join(self.t, "slow")
+        pid = next(p["id"] for p in self.browser_ws().call("SystemInfo.getProcessInfo")["processInfo"]
+                   if p["type"] == "browser")
+        self.stub("lsappinfo", '[ -e "%s" ] && sleep 0.2; if [ "$1" = front ]; then echo ASN:0x0-0x1:; '
+                  'else echo "\\"pid\\"=$(cat "%s")"; fi' % (flag, self.app))
+        self.idle(3600, 3600, 0.1)
+        r = self.wake(["--target", tid, "--", "sh", "-c", 'echo 777 > "$0"; touch "$1"; (sleep 0.8; echo "$2" > "$0") >/dev/null 2>&1 &',
+                       self.app, flag, str(pid)], self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        time.sleep(1)
+        with open(self.app) as f:
+            self.assertEqual(f.read().strip(), "777", "the app the human went to, not the one from before")
 
     def silence(self, tid):
         """The tab's page answers nobody for 8 s from now."""

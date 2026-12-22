@@ -285,7 +285,8 @@ def look(target):
         app = front_app()
         browser = next((p["id"] for p in c.call("SystemInfo.getProcessInfo").get("processInfo") or []
                         if p.get("type") == "browser"), None) if app else None
-    return {"target": target, "front": front, "beside": beside, "app": app, "browser": browser, "seen": seen, "at": at}
+    return {"target": target, "front": front, "beside": beside, "app": app, "browser": browser, "seen": seen, "at": at,
+            "apart": window[front] != mine["windowId"]}
 
 
 def states(tabs, ids, timeout=1.5):
@@ -327,6 +328,14 @@ def moved_on(was, timeout=0.6):
     return False
 
 
+def app_back(was, during, last):
+    """The app that belongs in front: the one the human went to, by the last answer that names another one than the
+    browser, else the one from before. during, last: the app in front during the check and right after it, or None."""
+    if last == was["browser"] == was["app"]:
+        return last  # they were in the browser and are there again
+    return next((a for a in (last, during) if a not in (None, was["browser"])), was["app"])
+
+
 def put_back(was, deadline):
     """The human's tab and app as `look` found them. '' when all is back, else what is not. A human who went on to
     another tab or another app meanwhile stays there. Whether they did is asked until `deadline` (monotonic) at most; no
@@ -341,15 +350,17 @@ def put_back(was, deadline):
             found["stay"] = moved_on(was, min(0.6, 0.4 * left))
         except (OSError, ValueError, KeyError):
             pass
-    threading.Thread(target=app_now, daemon=True).start()  # on its own: a slow answer must not use up the time of the check
-    t = threading.Thread(target=check, daemon=True)
-    t.start()
-    t.join(left - min(0.3, 0.3 * left))  # the rest is for the put-back itself
-    if found.get("stay"):
-        return ""
+    until = time.monotonic() + left - min(0.3, 0.3 * left)  # the rest is for the put-back itself
+    # each on its own: a slow answer about the app must not use up the time of the check
+    asks = [threading.Thread(target=f, daemon=True) for f in (check, app_now)]
+    for t in asks:
+        t.start()
+    for t in asks:
+        t.join(max(0, until - time.monotonic()))
+        if found.get("stay"):
+            return ""
     bad = []
-    # the app they went to during the check, by the last answer that names another one than the browser
-    app = next((a for a in (front_app(0.15) if was["app"] else None, found.get("app")) if a not in (None, was["browser"])), was["app"])
+    app = app_back(was, found.get("app"), front_app(0.15)) if was["app"] else None
     for _ in range(2):
         done = False
         for tab in (was["beside"], was["front"]):  # the front tab last, and also when the other one is gone
@@ -366,12 +377,13 @@ def put_back(was, deadline):
             time.sleep(0.1)
         # Again only when it did not work. A page that is busy once it is shown is back, and when neither tab is visible
         # the human chose another one since: a second try would pull them off it.
-        if now and now[0] == "visible" or done and not now:
+        # In a window of its own the human's tab reads visible all along, so there only the answer to the call counts.
+        if now and now[0] == "visible" and (done or not was["apart"]) or done and not now:
             break
         agents = state(was["target"], 0.3) if done else None
         if done and (not agents or agents[0] != "visible"):
-            if not agents:
-                bad.append("tab")  # no proof of either, so say it
+            if not agents and was["target"] in (fb.targets() or [was["target"]]):
+                bad.append("tab")  # it is open and silent: no proof of either, so say it
             break
     else:
         bad.append("tab")
