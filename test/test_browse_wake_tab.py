@@ -6,6 +6,7 @@ harness of test_auth_idp_front.py: own profile and port, mock keychain, killed a
 cdp-toolkit record folder; the human's browser and front app are never touched (lsappinfo and osascript are stubs).
 Real Chromium always takes focus emulation, so the front cases run the same command with that one CDP call refused.
 Skipped when no Chromium-family browser is found (FLEET_TEST_BROWSER names one)."""
+import itertools
 import json
 import os
 import shutil
@@ -40,12 +41,15 @@ import os, sys, time
 sys.path.insert(0, sys.argv[1])
 import fleet_browse as b, fleet_cdp_wake as w
 no = os.environ["REFUSE"].split(",")
+covered, fronted = os.environ.get("COVERED", "").split(","), []
 call, http = b.Cdp.call, b.http
 def refuse_call(self, method, params=None, timeout=None):
     if method in no and (params or {}).get("enabled") is not False:
         raise OSError("refused by the test")
     return call(self, method, params, timeout)
 def refuse_http(path, *a, **k):
+    if path.startswith("/json/activate/"):
+        fronted.append(path)
     if "activate" in no and path.startswith("/json/activate/"):
         return ""  # answers, and nothing comes forward
     r = http(path, *a, **k)
@@ -58,6 +62,8 @@ def real_focus(ws, expr, *a):
     v = page_eval(ws, expr, *a)  # a headless browser gives every window the focus; a real one gives it to one tab
     if expr == w.STATE_JS and only and v and not ws.endswith("/" + only):
         v[1] = False
+    if expr == w.STATE_JS and v and ws.split("/")[-1] in covered and not fronted:
+        return ["hidden", False]  # headless has no covered windows: in one, the selected tab reads hidden until it is raised
     if slow and ws.endswith("/" + slow) and not os.path.exists(os.environ["SLOW_LOOK_DONE"]):
         open(os.environ["SLOW_LOOK_DONE"], "w").close()
         b.http("/json/activate/" + os.environ["SLOW_LOOK_TO"])  # the human goes to another tab, then it takes long
@@ -536,10 +542,49 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         self.failed(self.wake(["--target", tid] + self.job(tid), self.NO_QUIET), "front")
         self.assertEqual((self.read(shown)[0], self.human_state()[0], self.read(tid)[0]), ("visible", "visible", "hidden"))
 
+    def test_no_guess_when_this_tab_is_the_selected_one_in_the_covered_window(self):
+        ws = self.browser_ws()
+        tid = ws.call("Target.createTarget", {"url": self.web + "/human?own", "newWindow": True})["targetId"]
+        self.addCleanup(self.browser.close_tab, tid)
+        self.origin(tid)
+        time.sleep(1)
+        theirs = self.open_tab(label="lane-b")
+        wid = [ws.call("Browser.getWindowForTarget", {"targetId": i})["windowId"] for i in (tid, theirs)]
+        if wid[0] != wid[1]:
+            self.skipTest("this browser puts a new background tab in another window")
+        self.activate(self.human)
+        time.sleep(0.5)
+        self.env["COVERED"] = tid
+        self.emulate(theirs)
+        self.failed(self.wake(["--target", tid] + self.job(tid), self.NO_QUIET), "front")
+        self.assertEqual((self.read(tid)[0], self.human_state()[0]), ("visible", "visible"), "both windows show what they did")
+
     def silence(self, tid):
         """The tab's page answers nobody for 8 s from now."""
         self.read(tid, "setTimeout(() => { const e = Date.now() + 8000; while (Date.now() < e); }, 100), 1")
         time.sleep(1.3)  # a hidden page runs its timers once a second
+
+    def test_no_guess_when_an_agents_tab_is_awake_in_a_covered_window(self):
+        theirs, tid = self.open_tab(label="lane-b"), self.open_tab()
+        self.env["COVERED"] = self.human
+        ws = self.emulate(theirs)
+        self.failed(self.wake(["--target", tid] + self.job(tid), self.NO_QUIET), "front")
+        ws.call(self.NO_QUIET, {"enabled": False})
+        time.sleep(0.3)
+        self.human_back(0)
+
+    def test_no_guess_when_an_agents_tab_is_awake_in_this_tabs_covered_window(self):
+        shown, tid = self.two_windows()
+        theirs = self.open_tab(label="lane-b")
+        self.env["COVERED"] = shown
+        ws = self.emulate(theirs)
+        if self.browser_ws().call("Browser.getWindowForTarget", {"targetId": theirs})["windowId"] != \
+                self.browser_ws().call("Browser.getWindowForTarget", {"targetId": tid})["windowId"]:
+            self.skipTest("this browser puts a new background tab in another window")
+        self.failed(self.wake(["--target", tid] + self.job(tid), self.NO_QUIET), "front")
+        ws.call(self.NO_QUIET, {"enabled": False})
+        time.sleep(0.3)
+        self.assertEqual((self.read(shown)[0], self.read(theirs)[0], self.human_state()[0]), ("visible", "hidden", "visible"))
 
     def test_no_guess_when_the_humans_own_page_does_not_answer(self):
         shown, tid = self.two_windows()
@@ -558,7 +603,7 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
 
     def test_a_human_who_went_on_stays_there_also_when_the_time_is_cut_short(self):
         other, tid = self.other_tab(), self.open_tab()
-        self.env["FLEET_BROWSE_WAKE_SECS"] = "1"
+        self.env["FLEET_BROWSE_WAKE_SECS"] = "1.6"
         self.idle(3600, 3600, 0.1)
         r = self.wake(["--target", tid] + self.work("b.http('/json/activate/' + a[0]); time.sleep(0.3)", other), self.NO_QUIET)
         self.assertEqual(r.returncode, 0, r)
@@ -581,21 +626,64 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         import fleet_cdp_wake as w
         up, on, no = ["visible", False], ["visible", True], ["hidden", False]
         cases = [  # {tab: (its window, what it answers)} in the browser's order; tabs named a* are an agent's
-            ({"h": (1, on), "x": (1, no)}, "h"), ({"a": (1, on), "x": (1, no)}, "a"), ({"h": (1, no)}, None),
+            ({"h": (1, on), "x": (1, no)}, "h"), ({"a": (1, up), "x": (1, no)}, "a"), ({"h": (1, no)}, None),
             ({"a": (1, on), "h": (1, up)}, "h"), ({"a": (1, on), "x": (1, None)}, "?"), ({"a": (1, on), "a2": (1, on)}, "?"),
             ({"h": (1, up), "h2": (2, on)}, "h2"), ({"a": (1, on), "h": (2, on)}, "h"), ({"a": (1, on), "h": (2, up)}, "?"),
             ({"h": (1, up), "a": (2, up)}, "h"), ({"a": (1, up), "h": (2, up)}, "?"), ({"h": (1, on), "h2": (2, on)}, "?"),
             ({"h": (1, up), "h2": (2, up)}, "h"), ({"a": (1, up), "a2": (2, up)}, "?"),
+            # focus emulation in a covered window, where the selected tab reads hidden; t is the caller's own tab
+            ({"a": (1, on), "x": (1, no)}, "?"), ({"a": (1, on), "t": (1, no)}, "?"), ({"a": (1, on), "t": (2, no)}, "a"),
+            ({"h": (1, on), "a": (2, on), "x": (2, no)}, "?"),
             ({"x": (1, None), "h": (2, up)}, "?"), ({"h": (1, up), "x": (2, None)}, "?"),
             ({"x": (1, None), "h": (2, on)}, "h"), ({"x": (1, None), "a": (2, on)}, "?"), ({"x": (1, None)}, None)]
         with unittest.mock.patch.object(w, "driven", lambda i: i.startswith("a")):
             for tabs, want in cases:
                 with self.subTest(tabs=tabs):
                     try:
-                        got = w.on_screen({i: t[1] for i, t in tabs.items()}, {i: t[0] for i, t in tabs.items()})[1]
+                        got = w.on_screen({i: t[1] for i, t in tabs.items() if i != "t"}, {i: t[0] for i, t in tabs.items()})[1]
                     except w.Failed:
                         got = "?"
                     self.assertEqual(got, want)
+
+    def test_the_tab_taken_for_the_humans_is_never_a_wrong_one(self):
+        """Every mix of up to three tabs next to the caller's (t, in window 1) in two windows: whose they are, awake by
+        focus emulation, silent, which one each window has selected, which windows are covered, which has the focus."""
+        sys.path.insert(0, LIB)
+        import fleet_cdp_wake as w
+        kinds = [("h", 0, 0), ("h", 0, 1), ("a", 0, 0), ("a", 1, 0), ("a", 0, 1), ("a", 1, 1)]  # whose, awake, silent
+        right, wrong = 0, []
+        with unittest.mock.patch.object(w, "driven", lambda i: i.startswith("a")):
+            for ks in (ks for n in (1, 2, 3) for ks in itertools.product(kinds, repeat=n)):
+                names = ["%s%d" % (k[0], i) for i, k in enumerate(ks)]
+                for where in itertools.product((1, 2), repeat=len(ks)):
+                    window = dict(zip(names, where), t=1)
+                    wins = sorted(set(window.values()))
+                    picks = itertools.product(*[[i for i in window if window[i] == n] for n in wins])
+                    for pick, cov in itertools.product(picks, itertools.product((0, 1), repeat=len(wins))):
+                        chosen, covered = dict(zip(wins, pick)), dict(zip(wins, cov))
+                        if chosen[1] == "t" and not covered[1]:
+                            continue  # it is visible: nothing to bring forward
+                        bare = [n for n in wins if not covered[n]]
+                        for focus in [None] + bare:
+                            seen = {}
+                            for i, (_, awake, silent) in zip(names, ks):
+                                n = window[i]
+                                up = chosen[n] == i and not covered[n]
+                                seen[i] = (None if silent else ["visible", True] if awake else
+                                           ["visible", focus == n] if up else ["hidden", False])
+                            try:
+                                shown, front = w.on_screen(seen, window)
+                            except w.Failed:
+                                continue
+                            if not front:
+                                continue
+                            n = window[front]
+                            if (chosen[n] != front or (focus and n != focus) or (bare and covered[n])
+                                    or (n != 1 and shown.get(1, chosen[1]) != chosen[1])):
+                                wrong.append((seen, window, chosen, covered, focus, front))
+                            right += 1
+        self.assertEqual(wrong[:3], [])
+        self.assertGreater(right, 500, "it does find the human's tab when it can be told")
 
     def test_another_agents_tab_in_front_is_no_proof_that_the_human_left(self):
         theirs, tid = self.open_tab(label="lane-b"), self.open_tab()

@@ -108,8 +108,8 @@ the tab is in front would land in it, so it waits, outside the lock, for 2 s wit
 macOS only; elsewhere it says so and does not wait), for at most 30 s, and looks once more right before it activates. When no way works CMD does not run and
 the line names the failed step (exit 75; 77 for a tab that isn't the lane's). CMD never runs twice.
 `--hold SECS` is the quiet way alone. The front way refuses what it could not undo:
-no visible tab of the human's, a minimized or covered window, or another agent's focus emulation or a page that does not answer that leaves open which
-tab the human sees. Its own lines start with `wake-tab: `, since CMD writes to stderr too.
+no visible tab of the human's, a minimized or covered window, or no way to tell which tab the human sees (another agent's
+focus emulation, or a page that does not answer). Its own lines start with `wake-tab: `, since CMD writes to stderr too.
 
 ## Lane tab reservations
 

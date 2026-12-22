@@ -21,8 +21,8 @@ CMD runs at most once. What CMD itself does or returns never leads to another tr
 Exit: CMD's own code; 2 usage; 75 no way worked; 77 not this lane's tab (fleet_browse.own_tab). Lines go to
 stderr and start with "wake-tab: ".
 Limits: the front way refuses when it could not put things back: the human sees no tab now, this tab is in a minimized or
-covered window (which tab was selected there can't be read), or another agent's focus emulation hides which one they see. Typing that starts while the tab is already in front is
-not seen. A hidden target (Target.createTarget hidden: true) can only be woken quietly."""
+covered window (which tab was selected there can't be read), or another agent's focus emulation or a page that does not
+answer hides which one they see. Typing that starts while the tab is already in front is not seen. A hidden target (Target.createTarget hidden: true) can only be woken quietly."""
 import concurrent.futures
 import json
 import math
@@ -221,7 +221,8 @@ def driven(tab):
 
 def on_screen(seen, window):
     """({window: the tab the human sees in it}, the tab in front). Failed when an agent's focus emulation or a page that
-    does not answer leaves more than one answer: a guess would give the front to the wrong tab. window: {tab: its window}."""
+    does not answer leaves more than one answer: a guess would give the front to the wrong tab. window: {tab: its window},
+    the caller's own tab too."""
     def unsure(why="an agent keeps another tab awake"):
         return Failed("front", "which tab the human sees can't be told: " + why)
     shown, silent = {}, False
@@ -230,7 +231,9 @@ def on_screen(seen, window):
         up = [i for i in tabs if (seen[i] or [None])[0] == "visible"]
         own = [i for i in up if not driven(i)]
         up = own or up
-        if len(up) > 1 or (up and not own and any(seen[i] is None for i in tabs)):
+        # focus emulation reads visible and focused, and in a covered window the tab the human selected reads hidden
+        awake = up and not own and seen[up[0]][1] and list(window.values()).count(w) > 1
+        if len(up) > 1 or awake or (up and not own and any(seen[i] is None for i in tabs)):
             raise unsure()
         if up:
             shown[w] = up[0]
@@ -267,7 +270,7 @@ def look(target):
                 continue  # closed meanwhile, or a hidden target: it is in no window
             if w["bounds"].get("windowState") != "minimized":  # nobody sees a tab in there
                 window[i] = w["windowId"]
-        shown, front = on_screen(seen, window)
+        shown, front = on_screen(seen, dict(window, **{target: mine["windowId"]}))
         if not front:
             raise Failed("front", "the human has no visible tab to give the front back to")
         beside = None  # the tab the human sees in this tab's own window, when that is not the front window
@@ -393,7 +396,7 @@ class Front:
 
     def __init__(self, target):
         self.target, self.secs, self.proc, self.end = target, cap_secs(), None, None
-        self.check = min(CHECK_SECS, self.secs / 4)
+        self.check = min(CHECK_SECS, max(0.5, self.secs / 4), self.secs / 2)
 
     def _take(self):
         """(the lock, held, and what `look` found), at a moment when the human is not typing. The wait for that pause
