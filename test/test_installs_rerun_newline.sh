@@ -157,5 +157,35 @@ for bad in '{"a": 1,}' '// c\n{}' ''; do
   eq "not plain JSON [$bad]: bytes kept, no backup" "$(hex "$t")/$(baks "$t")" "$before/0"
 done
 
+# fc_gitignore_add: its header must not be glued onto a last line that has no newline
+command -v git >/dev/null 2>&1 || { echo "FAIL git is required for this test"; exit 1; }
+printf '.fleet/\nfleet-skills/\n' > "$d/lines"
+# gi <label> <printf format, or - for no file>
+gi() {
+  local r=$d/repo f before
+  rm -rf "${d:?}/repo"; git init -q "$r"; f=$r/.gitignore
+  [ "$2" = - ] || printf "$2" > "$f"
+  fc fc_gitignore_add "$r" "$d/lines" >/dev/null
+  eq "gitignore, $1: header on its own line" "$(tr -d '\r' < "$f" | grep -c -x '# tmux-agent-fleet-kit (fleet install)')" 1
+  eq "gitignore, $1: kit paths ignored" "$(git -C "$r" -c core.excludesFile=/dev/null check-ignore --no-index .fleet/x fleet-skills/x | wc -l | tr -d ' ')" 2
+  if [ "$2" != - ] && [ -n "$2" ]; then
+    eq "gitignore, $1: the last rule still works" "$(git -C "$r" -c core.excludesFile=/dev/null check-ignore --no-index last.log)" last.log
+  fi
+  before=$(hex "$f")
+  has "gitignore, $1: second run unchanged" "$(fc fc_gitignore_add "$r" "$d/lines")" "unchanged:"
+  eq "gitignore, $1: second run keeps the bytes" "$(hex "$f")" "$before"
+}
+gi "no final newline" 'build/\nlast.log'
+gi "final newline" 'build/\nlast.log\n'
+gi "empty file" ''
+gi "no file" -
+gi "CRLF" 'build/\r\nlast.log\r\n'
+gi "CRLF, no final newline" 'build/\r\nlast.log'
+eq "gitignore, no file: starts at the header" "$(rm -rf "${d:?}/repo"; git init -q "$d/repo"; fc fc_gitignore_add "$d/repo" "$d/lines" >/dev/null; head -1 "$d/repo/.gitignore")" "# tmux-agent-fleet-kit (fleet install)"
+# a CRLF file that already has the paths is left alone
+printf '.fleet/\r\nfleet-skills/\r\n' > "$d/repo/.gitignore"; before=$(hex "$d/repo/.gitignore")
+has "gitignore, CRLF with the paths: unchanged" "$(fc fc_gitignore_add "$d/repo" "$d/lines")" "unchanged:"
+eq "gitignore, CRLF with the paths: bytes kept" "$(hex "$d/repo/.gitignore")" "$before"
+
 [ "$fails" = 0 ] || { printf '%s failed\n' "$fails"; exit 1; }
 echo "all passed"
