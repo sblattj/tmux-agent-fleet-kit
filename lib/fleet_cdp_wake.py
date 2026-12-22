@@ -236,7 +236,7 @@ def on_screen(seen, window):
             raise unsure("two tabs in one window say they are visible")
         # focus emulation reads visible, and in a covered window the tab the human selected reads hidden
         if up and not own and list(window.values()).count(w) > 1:
-            raise unsure()
+            raise unsure("the visible tab in a window is an agent's")
         if up:
             shown[w] = up[0]
         elif any(seen[i] is None for i in tabs):
@@ -333,21 +333,23 @@ def put_back(was, deadline):
     answer by then is no proof."""
     found, left = {}, max(deadline - time.monotonic(), 0)
 
-    def check():
+    def app_now():
         found["app"] = front_app() if was["app"] else None
+
+    def check():
         try:
             found["stay"] = moved_on(was, min(0.6, 0.4 * left))
         except (OSError, ValueError, KeyError):
             pass
+    threading.Thread(target=app_now, daemon=True).start()  # on its own: a slow answer must not use up the time of the check
     t = threading.Thread(target=check, daemon=True)
     t.start()
     t.join(left - min(0.3, 0.3 * left))  # the rest is for the put-back itself
     if found.get("stay"):
         return ""
     bad = []
-    app = (front_app(0.15) if was["app"] else None) or found.get("app")  # they may have gone there during the check
-    if app in (None, was["browser"]):
-        app = was["app"]
+    # the app they went to during the check, by the last answer that names another one than the browser
+    app = next((a for a in (front_app(0.15) if was["app"] else None, found.get("app")) if a not in (None, was["browser"])), was["app"])
     for _ in range(2):
         done = False
         for tab in (was["beside"], was["front"]):  # the front tab last, and also when the other one is gone
@@ -364,7 +366,12 @@ def put_back(was, deadline):
             time.sleep(0.1)
         # Again only when it did not work. A page that is busy once it is shown is back, and when neither tab is visible
         # the human chose another one since: a second try would pull them off it.
-        if done and not (now and now[0] == "hidden" and visible(was["target"], 0.3)):
+        if now and now[0] == "visible" or done and not now:
+            break
+        agents = state(was["target"], 0.3) if done else None
+        if done and (not agents or agents[0] != "visible"):
+            if not agents:
+                bad.append("tab")  # no proof of either, so say it
             break
     else:
         bad.append("tab")

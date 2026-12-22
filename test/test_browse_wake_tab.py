@@ -578,7 +578,9 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         cases = [  # how long the human's page is busy, what it answers then, what the agent's tab answers, does activate work
             (0, up, no, True, 1, ""), (1.15, up, no, True, 1, ""), (9, up, no, True, 1, ""),
             (0.3, no, no, True, 1, ""), (1.15, no, no, True, 1, ""),  # the human chose another tab meanwhile
-            (0, no, up, True, 2, "tab"), (0, no, no, False, 2, "tab"), (9, None, no, False, 2, "tab")]
+            (0, no, up, True, 2, "tab"), (0, no, no, False, 2, "tab"), (9, None, no, False, 2, "tab"),
+            (0, up, no, False, 1, ""),  # activate gave no answer, but it worked
+            (0, no, None, True, 1, "tab")]  # the agent's tab is silent: no proof that the human chose another one
         for busy, says, agent, works, times, bad in cases:
             asked = []
 
@@ -810,6 +812,16 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         self.assertEqual(r.returncode, 0, r)
         self.assertEqual((self.read(other)[0], self.human_state()), ("visible", ["hidden", hid + 1]))
         self.assertFalse(os.path.exists(self.app + ".set"))
+
+    def test_a_slow_answer_about_the_app_in_front_does_not_hide_that_the_human_went_to_another_tab(self):
+        other, tid, flag = self.other_tab(), self.open_tab(), os.path.join(self.t, "slow")
+        self.stub("lsappinfo", '[ -e "%s" ] && sleep 0.5; if [ "$1" = front ]; then echo ASN:0x0-0x1:; '
+                  'else echo "\\"pid\\"=4242"; fi' % flag)
+        self.idle(3600, 3600, 0.1)
+        r = self.wake(["--target", tid] + self.work("b.http('/json/activate/' + a[0]); open(a[1], 'w'); time.sleep(0.5)",
+                                                    other, flag), self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        self.assertEqual((self.read(other)[0], self.human_state()[0]), ("visible", "hidden"))
 
     def test_busy_pages_do_not_keep_the_tab_in_front_longer(self):
         busy = [self.open_tab(label="lane-b") for _ in range(18)]
