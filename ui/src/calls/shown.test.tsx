@@ -118,7 +118,7 @@ describe("labels", () => {
       await start();
       fireEvent.click(screen.getByRole("button", { name: "Desks" }));
       const card = await screen.findByRole("article", { name: "call Q1" });
-      expect(card.textContent!.startsWith(label + "Q1")).toBe(true);
+      expect(card.textContent!.startsWith(label + " Q1")).toBe(true);
       under(card.querySelector("header")!);
       expect(card.querySelector("img")).toBeNull();
     });

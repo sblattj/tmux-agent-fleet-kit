@@ -52,7 +52,7 @@ export function Card(p: { call: Call; api: Api }): JSX.Element {
   return (
     <article ref={seen} className="call-card" data-call={p.call.id} aria-label={`call ${p.call.id}`}>
       <header>
-        <LabelTag label={p.call.callLabel} />
+        <LabelTag label={p.call.callLabel} />{" "}
         <strong>{p.call.id}</strong> <span className="muted">from {p.call.from}</span>
         {p.call.sourceTag && <span className="call-source"> [{p.call.sourceTag}]</span>}
         {p.call.ageText && (
