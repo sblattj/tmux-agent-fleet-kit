@@ -81,6 +81,9 @@ REASONS = {
     "failed": "the Jira sender failed before it posted",
     "sender-changed": "jira.sender in outbox.json changed since the card was shown",
     "command-refused": "the jira.sender command says it posted nothing",
+    "no-gateway": "the gateway address can't be used (only https://api.atlassian.com/ex/jira/<cloud id>), so nothing was sent",
+    "site-unread": "the cloud id of jira.api can't be read, so nothing was sent",
+    "wrong-site": "the gateway address names another site than jira.api, so nothing was sent",
     # issue #945: an @mention is a real one by Jira accountId, or the draft isn't sent; never a plain-text @Name
     "mentions": "a --mention of this Jira draft isn't \"Full Name=accountid:ID\", or two of them share a first name",
     "mention-loose": "the text has an @Name that no --mention covers, so it would post as plain text and ping nobody",
@@ -124,6 +127,70 @@ def api_of(value):
         return None
     host = "[%s]" % u.hostname if ":" in u.hostname else u.hostname
     return "%s://%s%s" % (u.scheme, host, ":%d" % port if port else "")
+
+
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+GATEWAY_HOST = "api.atlassian.com"  # where a scoped Cloud API token answers
+
+
+def gateway_of(value):
+    """(origin, path prefix, cloud id) of https://api.atlassian.com/ex/jira/<cloud id>, or of that path on this machine
+    (tests), else None. No other host is a gateway."""
+    if not isinstance(value, str):
+        return None
+    try:
+        u = urllib.parse.urlsplit(value.strip())
+        u.port
+    except ValueError:
+        return None
+    path = u.path[:-1] if u.path.endswith("/") else u.path
+    got = re.fullmatch(r"/ex/jira/([^/]+)", path)
+    if not got or not UUID.fullmatch(got[1]) or u.query or u.fragment:
+        return None
+    if u.netloc.lower() == GATEWAY_HOST and u.scheme == "https":
+        return "https://" + GATEWAY_HOST, path, got[1].lower()
+    origin = api_of("%s://%s" % (u.scheme, u.netloc))
+    return (origin, path, got[1].lower()) if origin and loopback(u.hostname) else None
+
+
+def site_cloud_id(api):
+    """The cloud id the configured site says it has, or None: one GET with no token, no redirect and no proxy."""
+    conn = connection(api, 4)
+    try:
+        conn.connect()
+        conn.sock.settimeout(min(4, answer_timeout()))
+        conn.request("GET", "/_edge/tenant_info", headers={"Accept": "application/json", "User-Agent": USER_AGENT})
+        r = conn.getresponse()
+        raw = r.read((64 << 10) + 1)
+        got = json.loads(raw.decode("utf-8")) if r.status == 200 and len(raw) <= 64 << 10 else None
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        return None
+    finally:
+        conn.close()
+    cid = got.get("cloudId") if isinstance(got, dict) else None
+    return cid.lower() if isinstance(cid, str) and UUID.fullmatch(cid) else None
+
+
+def authorize(block, gateway=None):
+    """(origin, path prefix, Authorization value) for the configured Jira, through `gateway` when given. The token is
+    resolved only once the address is known to be the configured site's. NotSent with a REASONS code."""
+    block = block if isinstance(block, dict) else {}
+    api, prefix = api_of(block.get("api")), ""
+    if not api:
+        raise NotSent("no-host")
+    if not auth_ok(block.get("auth")):
+        raise NotSent("no-auth")
+    if gateway is not None:
+        got = gateway_of(gateway)
+        if not got:
+            raise NotSent("no-gateway")
+        site = site_cloud_id(api)
+        if site is None:
+            raise NotSent("site-unread")
+        if site != got[2]:
+            raise NotSent("wrong-site")
+        api, prefix = got[0], got[1]
+    return api, prefix, header(block["auth"], token_of(block["auth"]))
 
 
 def auth_ok(auth):
@@ -1083,14 +1150,14 @@ def post(api, key, body, authorization, after=None):
         conn.close()
 
 
-def get_json(api, path, authorization, connect=CONNECT_TIMEOUT, answer=ANSWER_TIMEOUT):
+def get_json(api, path, authorization, connect=CONNECT_TIMEOUT, answer=ANSWER_TIMEOUT, prefix=""):
     """The JSON of one GET on the configured origin. NotSent with a REASONS code when it can't be read."""
     conn = connection(api, connect)
     try:
         try:
             conn.connect()
             conn.sock.settimeout(min(answer, answer_timeout()))
-            conn.request("GET", path, headers={
+            conn.request("GET", prefix + path, headers={
                 "Authorization": authorization, "Accept": "application/json", "User-Agent": USER_AGENT})
             r = conn.getresponse()
             raw = r.read((8 << 20) + 1)

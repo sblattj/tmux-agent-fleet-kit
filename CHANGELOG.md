@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet outbox jira-replies ISSUE [SINCE]`, the kit's own `replies.jira` reader. With `jira.sender` `mcp` or a box command the kit had no read of an issue, so `sent N` couldn't find a comment the human posted by hand and asked `confirm sent N`, and the card said nothing checked for a new reply. Point `replies.jira` at it (`{"command": ["fleet", "outbox", "jira-replies", "{thread}", "{since}"]}`) and give the `jira` block an `auth` (the same `keychain:` or `cmd:` reference as the rest sender): it prints the issue's comments in the `fleet` format, newest first, each with its id, time, `own` (the token's own account, from `/myself`) and `text` (ADF on Cloud, wiki markup on Server). A scoped Cloud API token answers only on the Atlassian API gateway, whose address carries a path that `jira.api` can't: put `"--api", "https://api.atlassian.com/ex/jira/<cloud id>"` in front of `{thread}`, which the reader uses for its reads only (and takes only from that command or `jira.api`, since the token goes there; the gateway's cloud id must also be the one `jira.api` says it has). It only reads; the token stays in its Authorization header, and an error prints a fixed reason (exit 3; a token problem names `fleet auth ask`). `fleet doctor` suggests that line for a Jira box with none.
+
 ### Changed
 
 - A repeated hold reminder no longer wakes ROUTE (fixes #1041). The first reminder of a hold wakes it; repeats go to its inbox with no wake for 6 hours. A new hold still wakes it, and a wake that failed does not count.
