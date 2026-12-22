@@ -804,6 +804,58 @@ class TestRemoveAPeer(TwoSides):
             relay.pump_once(relay.load_config(), Slow(self.relay, TOKEN_A))
         self.assertEqual(self.a.inbox("cx"), [])
 
+    def test_removed_after_open_before_delivery(self):
+        original = fleet_seal.open_item
+
+        def remove_after_open(*a, **kw):
+            item = original(*a, **kw)
+            self.gone()
+            return item
+
+        wire = self.seal(self.msg("late", 1))
+        with self.at(self.a), patch.object(fleet_seal, "open_item", remove_after_open):
+            try:
+                result = relay.receive(relay.load_config(), wire)
+            finally:
+                self.assertEqual(self.a.inbox("cx"), [])
+        self.assertEqual(result["status"], "dropped")
+
+    def test_removed_peer_cannot_leave_a_held_rename(self):
+        with self.at(self.a):
+            old = relay.load_config()
+            wire = self.seal(self.msg("late", 1), frm="newname")
+            self.gone()
+            result = relay.receive(old, wire)
+            self.assertEqual(result["status"], "dropped")
+            self.assertFalse(os.path.exists(relay._held_rename_dir("newname", wire["id"])))
+
+    def test_removed_peer_cannot_rename_its_replacement(self):
+        with self.at(self.a):
+            old = relay.load_config()
+            wire = self.seal({"kind": relay.RENAME_KIND, "old": "bravo", "new": "newname"})
+            self.gone()
+            doc = self.config()
+            doc["peers"]["bravo"] = {"pub": self.c.pub(), "allow": []}
+            with open(relay.config_path(), "w") as f:
+                json.dump(doc, f)
+            result = relay.receive(old, wire)
+            self.assertEqual(self.config()["peers"], doc["peers"])
+            self.assertEqual(result["status"], "dropped")
+
+    def test_new_rename_after_rejoin(self):
+        doc = self.config()
+        with self.at(self.a):
+            journal = {"old": "before", "new": "alpha", "steps": {"done": True},
+                       "notices": {"bravo": "1" * 32}, "acked": {}}
+            relay.write_rename_journal(journal)
+            self.gone()
+            self.assertNotIn("waiting: bravo", " ".join(agent.rename_status_lines()))
+            with open(relay.config_path(), "w") as f:
+                json.dump(doc, f)
+            journal["notices"]["bravo"] = "2" * 32
+            relay.write_rename_journal(journal)
+            self.assertIn("waiting: bravo", " ".join(agent.rename_status_lines()))
+
     def test_mail_pulled_before_the_removal_is_not_taken_after_it(self):
         """The peer goes away while the agent waits on the relay with the old relay.json in hand."""
         self.from_bravo(self.msg("late", 1), pump=False)

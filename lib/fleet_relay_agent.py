@@ -1897,7 +1897,8 @@ def rename_status_lines():
     except core.RelayError as e:
         return ["WARN %s" % e]
     if j:
-        peers = sorted(p for p in j["notices"] if p not in core.removed_peers())
+        removed = core.removed_peers()
+        peers = sorted(p for p, notice in j["notices"].items() if removed.get(p, {}).get("notice") != notice)
         acked = [p for p in peers if (j["acked"].get(p) or {}).get("status") == "delivered"]
         refused = ["%s (%s)" % (p, core.one_line(j["acked"][p].get("detail") or "refused", core.DETAIL_CAP)) for p in peers
                    if (j["acked"].get(p) or {}).get("status") == "refused"]
