@@ -348,6 +348,7 @@ test_park_process_tree.sh	110.6
 test_parked_desk_cron_wake.py	0.8
 test_parked_desk_cron_wake_e2e.sh	20.0
 test_parked_row_live_pane.sh	11.9
+test_pause_notice.py	0.6
 test_peer_send_time.py	0.5
 test_plugin.sh	10.5
 test_plugin_hot_enable.sh	1.3

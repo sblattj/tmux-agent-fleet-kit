@@ -26,7 +26,7 @@ for _k in [k for k in os.environ if k.startswith(("FLEET_", "TMUX"))]:
 ROOT_DIR = os.path.realpath(tempfile.mkdtemp(prefix="pause-"))
 no_host_tick(os.environ, ROOT_DIR)
 os.environ.update(FLEET_STATE=os.path.join(ROOT_DIR, "state"), FLEET_WAKE_SPAWN="0", FLEET_GOAL_REARM_SPAWN="0",
-                  FLEET_PAUSE_GAP="0", FLEET_PAUSE_POLL="0.05", FLEET_TMUX_SOCKET="pause-none-%d" % os.getpid(),
+                  FLEET_RESUME_WAVE_WAIT="0", FLEET_RESUME_LOAD_WAIT="0", FLEET_PAUSE_GAP="0", FLEET_PAUSE_POLL="0.05", FLEET_TMUX_SOCKET="pause-none-%d" % os.getpid(),
                   TMUX_TMPDIR=ROOT_DIR, FLEET_WAKE_BACKOFF="0.05")
 sys.path.insert(0, LIB)
 import fleet_mesh as mesh  # noqa: E402
@@ -706,6 +706,119 @@ class Pushes(Base):
             self.assertFalse(fp.PUSHES.search(t), t)
 
 
+class Waves(Base):
+    def setUp(self):
+        super().setUp()
+        os.environ.update(FLEET_RESUME_WAVE_WAIT="0", FLEET_RESUME_LOAD_WAIT="0")
+
+    def test_restore_order_and_barrier(self):
+        import fleet_restart as restart
+        events = []
+        self.patch(restart, "fleet", lambda *a, **k: events.append("desk"))
+        self.patch(restart, "lifecycle", lambda op, name, *a, **k: events.append(name))
+        self.patch(fp, "_facts", lambda: events.append("check") or [
+            dict(name=n, paneAlive=True) for n in ("ROUTE", "A", "B", "C")])
+        os.environ["FLEET_RESUME_WAVE_SIZE"] = "2"
+        restart.start_lanes([dict(name=n, role="route" if n == "ROUTE" else "worker")
+                             for n in ("C", "A", "ROUTE", "B")], [])
+        self.assertEqual(events, ["desk", "check", "A", "B", "check", "C", "check"])
+
+    def test_overload_has_deadline(self):
+        os.environ["FLEET_RESUME_LOAD_WAIT"] = "2"
+        self.patch(os, "getloadavg", lambda: (1e6, 0, 0))
+        clock = [0]
+        self.patch(time, "monotonic", lambda: clock[0])
+        self.patch(time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+        out = []
+        fp.wait_load(out)
+        self.assertEqual(clock, [2])
+        self.assertIn("load", str(out))
+
+    def test_resume_desks_first(self):
+        self.fake_lanes()
+        self.roster({n: dict(cli="claude", pane="%9", role=r) for n, r in [("A", "worker"), ("ROUTE", "route")]})
+        self.pause(told=["A", "ROUTE"])
+        self.patch(fp, "_facts", lambda: [dict(name=n, paneAlive=True) for n in ("A", "ROUTE")])
+        fp.lift()
+        fp.flush()
+        self.assertEqual(["ROUTE", "A"], self.wakes)
+
+    def test_missing_goal_retry_only_empty(self):
+        self.patch(fp, "_facts", lambda: [dict(name="W1", paneAlive=True, goalState="stopped", turn="idle")])
+        retry = mock.Mock()
+        self.patch(mesh, "_spawn_rearm", retry)
+        self.patch(mesh, "owed_now", lambda *a: ({"at": "then"}, None))
+        for empty in (False, True):
+            self.patch(mesh, "_at_empty_prompt", lambda *a: empty)
+            out = []
+            fp.confirm_wave(["W1"], {"W1"}, out, retry=True)
+            self.assertIn("fleet goal-rearm W1", str(out))
+            self.assertEqual(retry.call_count, int(empty))
+
+
+    def test_restore_retries_only_lost_active_goal(self):
+        self.pause(phase="restoring", runner={"pid": os.getpid(), "start": fp.start_of(os.getpid())})
+        self.patch(fp, "_facts", lambda: [dict(name="W1", paneAlive=True, goalState="stopped", turn="idle", session_id="s1")])
+        self.patch(mesh, "_at_empty_prompt", lambda *a: True)
+        attempt = mock.Mock(return_value=(1, "SKIP"))
+        self.patch(mesh, "goal_rearm_now", attempt)
+        for waiting in (True, False):
+            self.patch(mesh, "read_goal_wait", lambda n: {"calls": ["R1"]} if waiting else None)
+            fp.confirm_wave(["W1"], {"W1"}, [], restoring={"W1": {"session_id": "s1"}})
+            self.assertEqual(attempt.call_count, int(not waiting))
+
+
+    def test_live_missing_goal_checked_without_relaunch(self):
+        import fleet_restart as restart
+        start = mock.Mock()
+        check = mock.Mock()
+        self.patch(restart, "lifecycle", start)
+        self.patch(fp, "confirm_wave", check)
+        row = dict(name="W1", role="worker", goalState="active")
+        restart.start_lanes([row], [], live={"W1"})
+        start.assert_not_called()
+        self.assertEqual((["W1"], {"W1"}), check.call_args.args[:2])
+
+
+    def test_tick_cannot_overtake_resume(self):
+        import fleet_restart as restart
+        self.put("goal-wait/.W1.owed", {"since": 1})
+        self.patch(mesh, "owed_now", lambda *a: ({"at": "then"}, None))
+        self.patch(mesh, "_at_empty_prompt", lambda *a: True)
+        self.patch(fp, "_facts", lambda: [dict(name="W1", paneAlive=True, goalState="active")])
+        spawn = mock.Mock(return_value="started")
+        self.patch(mesh, "_spawn_rearm", spawn)
+        with restart.only_one():
+            self.assertEqual(mesh.rearm_tick_lines(), [])
+        self.run_cmd("resume")
+        spawn.assert_called_once()
+
+
+    def test_consumed_manual_attempt_checks_session_goal_again(self):
+        self.pause(phase="restoring", runner={"pid": os.getpid(), "start": fp.start_of(os.getpid())})
+        self.patch(fp, "_facts", lambda: [dict(name="W1", paneAlive=True, goalState="stopped", turn="idle", session_id="s1")])
+        self.patch(mesh, "_at_empty_prompt", lambda *a: True)
+        self.put("goal-wait/W1.json", {"manual": True, "at": "then"})
+        attempt = mock.Mock(return_value="re-armed")
+        self.patch(mesh, "goal_rearm", attempt)
+        for state in ("active", None, "stopped"):
+            self.patch(mesh, "_goal_mark", lambda *a: (state, "old"))
+            fp.confirm_wave(["W1"], {"W1"}, [], restoring={"W1": {"session_id": "s1"}})
+            self.assertEqual(attempt.call_count, int(state == "stopped"))
+
+    def test_retry_consumed_resume_attempt_only_for_unchanged_wait(self):
+        self.patch(fp, "_facts", lambda: [dict(name="W1", paneAlive=True, goalState="stopped", turn="idle")])
+        self.patch(mesh, "_at_empty_prompt", lambda *a: True)
+        self.patch(mesh, "_goal_mark", lambda *a: ("stopped", "old"))
+        attempt = mock.Mock()
+        self.patch(mesh, "_spawn_rearm", attempt)
+        marker = {"at": "then", "resume": True}
+        for current in ({"at": "later"}, marker):
+            self.put("goal-wait/W1.json", current)
+            fp.confirm_wave(["W1"], {"W1"}, [], retry={"W1": (marker, ("stopped", "old"))})
+            self.assertEqual(attempt.call_count, int(current == marker))
+
+
 class RestartSafety(Base):
     def excluded_restore(self, name, running):
         import fleet_restart as restart
@@ -884,7 +997,7 @@ class Commands(Base):
         rc, out = self.run_cmd("resume")
         self.assertEqual(["W1"], self.wakes)
         self.assertIn("schedule: started", out)
-        self.assertEqual("ensure", got[0][-1])
+        self.assertEqual(["all-facts", "ensure"], [a[-1] for a in got])
 
     def test_a_lane_told_to_stop_hears_that_the_pause_is_over(self):
         self.busy()

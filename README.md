@@ -1095,6 +1095,10 @@ While the fleet is paused:
 
 Running either command twice is fine. When one dies halfway, `fleet resume` clears what is left, and the next tick sends the pointers it still owed. If `pause.json` is damaged, the fleet counts as paused: sends, starts and wakes stay held, reading works, `fleet pause status` says so, and `fleet resume` clears it. While a pause is on, `fleet ls`, `fleet tick` and the info pane show a PAUSED line. Only ROUTE or you can pause or resume (issue #1053).
 
+Resume and restore start desks first, then workers in groups of four. Set `FLEET_RESUME_WAVE_SIZE` to change the group size. Before each group the kit waits up to 30 seconds for one-minute load to fall to twice the CPU count or lower (`FLEET_RESUME_LOAD_WAIT`). It checks for live panes and expected active goals for up to 15 seconds per group (`FLEET_RESUME_WAVE_WAIT`). A missing goal gets one retry at an idle, empty prompt and another check. Check warnings before using the printed recovery command. Existing waits still need their own answer.
+
+A CLI can still start a turn when its own background command finishes. Pause provides no quota or per-turn audit. To resume early, use ROUTE or your own shell.
+
 ### Restart the computer (`fleet prepare-restart`, `fleet restore`)
 
 ```
@@ -1105,6 +1109,8 @@ fleet restore                     # exactly what ran comes back, and the pause e
 ```
 
 `fleet prepare-restart` never restarts the computer. It pauses the fleet first. If the initial wait ends with work still running, the command prints `NOT SAFE` (exit 3) and leaves everything paused and running. A later safety check can stop the shutdown partway through. Wait for `READY` before rebooting. Then wait and run it again, run `fleet resume` to go on working, or name what may be cut: `--cut NAME,NAME`, with the names the `LEFT` lines show. A lane that can't come back by itself (a desktop lane, one with no session id yet) has to be named too. An outbox send can't be cut: it ends by itself within minutes.
+
+A plain pause keeps the relay up. Restart preparation tells connected peer fleets this fleet will be away. Add `--until 2027-01-02T03:04:05Z` for an expected return time. Restore sends a return notice. Neither notice includes the pause reason or worker names. A relay failure produces a warning and work continues. Queued notices may arrive together after an outage.
 
 When it is safe, it writes a handoff for each lane and desk that runs and a record of the whole fleet (`$FLEET_STATE/restart/record.json`: session, goal, parked or live, window name, order and layout, inbox count), then stops the workers, the desks, the schedule and the relay agent, ROUTE last. If a handoff fails, the fleet stays paused and nothing stops. The pause refuses new release gates, test slot requests and locks. Existing test waiters keep their place. Run by ROUTE it goes on in the background, with a log at `$FLEET_STATE/log/prepare-restart.log`. If it dies halfway, run it again, or run `fleet restore`: the record is complete before the first lane stops.
 

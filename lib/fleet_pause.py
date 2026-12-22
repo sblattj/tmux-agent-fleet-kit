@@ -248,20 +248,134 @@ def _finish_marker(path, rec, tries=None):
             _write_json(path, dict(rec, tries=tries))
 
 
-def flush(automatic=False):
+def waves(names, desks):
+    size = max(1, int(min(1000, _float("FLEET_RESUME_WAVE_SIZE", 4))))
+    for group in ([n for n in names if n in desks], [n for n in names if n not in desks]):
+        for i in range(0, len(group), size):
+            yield group[i:i + size]
+
+
+def wait_load(out):
+    limit = 2 * (os.cpu_count() or 1)
+    end = time.monotonic() + min(300, _float("FLEET_RESUME_LOAD_WAIT", 30))
+    try:
+        while os.getloadavg()[0] > limit:
+            left = end - time.monotonic()
+            if left <= 0:
+                out.append("WARN load still above %d, continuing after the load wait" % limit)
+                return
+            time.sleep(min(1, left))
+    except (OSError, AttributeError):
+        return
+
+
+def confirm_wave(names, goals, out, retry=False, restoring=None):
+    """A live owned pane confirms startup. Only goals expected to run have to be active."""
+    import fleet_mesh as mesh
+    repair = "fleet restore" if restoring else None
+    delay = min(300, _float("FLEET_RESUME_WAVE_WAIT", 15))
+    end = time.monotonic() + delay
+    while True:
+        try:
+            rows = {f["name"]: f for f in _facts()}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            rows = {}
+        pending = [n for n in names if not rows.get(n, {}).get("paneAlive") or
+                   (n in goals and rows[n].get("goalState") not in ("active", "achieved"))]
+        if not pending:
+            return
+        left = end - time.monotonic()
+        if left > 0:
+            time.sleep(min(1, left))
+            continue
+        if restoring or (retry and not on()):
+            previous = retry if isinstance(retry, dict) else {}
+            retry = False
+            started = False
+            for n in pending:
+                f = rows.get(n, {})
+                if n not in goals or not f.get("paneAlive") or f.get("turn") != "idle":
+                    continue
+                entry = mesh.load_roster().get(n) or {}
+                if restoring:
+                    sid = restoring[n].get("session_id")
+                    if (sid and sid == f.get("session_id") == entry.get("session_id") and
+                            mesh._at_empty_prompt(n, entry) and not mesh._rearm_pause()):
+                        marker = mesh.read_goal_wait(n)
+                        if marker and marker.get("manual"):
+                            state, _ = mesh._goal_mark(n, entry)
+                            if not state or state in ("active", "achieved", "complete", "completed"):
+                                continue
+                            out.append(mesh.goal_rearm(n, force=True, wait=1, alert=False, queued_wait=0))
+                        elif not marker and not mesh.read_owed(n):
+                            out.append(mesh.goal_rearm_now(n)[1])
+                        else:
+                            continue
+                        started = True
+                elif mesh._at_empty_prompt(n, entry):
+                    if not mesh.owed_now(n, entry)[0]:
+                        # The first key consumes the debt, even when the CLI drops that key.
+                        # Require the very same wait and unchanged inactive session goal.
+                        marker, mark = previous.get(n, (None, None))
+                        if (not marker or not mark[0] or mark[0] in ("active", "achieved", "complete", "completed")
+                                or marker != mesh.read_goal_wait(n) or mesh._goal_mark(n, entry) != mark
+                                or _flocked(os.path.join(state_dir(), "goal-wait", ".%s.lock" % n))
+                                or not mesh.write_owed(n, entry, marker)):
+                            continue
+                    mesh._spawn_rearm(n, "resume retry", "--owed")
+                    started = True
+            restoring = None
+            if started:
+                end = time.monotonic() + delay
+                continue
+        for n in pending:
+            out.append("WARN %s: goal not confirmed active. Check the lane and run %s" % (n, repair or "fleet goal-rearm " + n)
+                       if n in goals else "WARN %s: no live pane confirmed. Check fleet ls" % n)
+        return
+
+
+def wake_order(names, out, owed):
+    import fleet_mesh as mesh
+    import fleet_restart
+    for group in waves(names, fleet_restart.DESKS):
+        wait_load(out)
+        if on():
+            return
+        goals = {n for n in group if n in owed or (mesh.read_goal_wait(n) or {}).get("resume")}
+        roster = mesh.load_roster()
+        previous = {n: (mesh.read_goal_wait(n), mesh._goal_mark(n, roster.get(n) or {})) for n in goals}
+        yield from group
+        if on():
+            return
+        if owed.intersection(group):
+            out.extend(mesh.rearm_tick_lines(only=owed.intersection(group)))
+        confirm_wave(group, goals, out, retry=previous)
+
+
+def waves_busy():
+    return (_flocked(os.path.join(state_dir(), "restart", ".lock")) or
+            _flocked(os.path.join(held_dir(), ".flush")))
+
+
+def flush(automatic=False, exclude=(), resume=False):
     """Point every lane with a marker at its inbox, once. Returns the lines to print. A marker goes away only after its
     pointer is out, and the pointer's inbox line has the marker's id, so a run that died in between is finished by the
     next one without a second line."""
     out = []
-    if not held() or on():
+    owed = set()
+    if resume:
+        import glob
+        owed = {os.path.basename(p)[1:-5] for p in glob.glob(os.path.join(state_dir(), "goal-wait", ".*.owed"))} - set(exclude)
+    if (not held() and not owed) or on() or (automatic and waves_busy()):
         return out
     import fleet_mesh as mesh
+    os.makedirs(held_dir(), exist_ok=True)
     with open(os.path.join(held_dir(), ".flush"), "a") as lk:
         try:
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return ["held messages: another command is sending the pointers now"]
-        for to in held():
+        for to in wake_order(sorted(set(held()) | owed), out, owed):
             if on():  # paused again: the rest waits for the next resume
                 break
             p = os.path.join(held_dir(), "%s.json" % to)
@@ -747,17 +861,12 @@ def cmd_status(a):
 
 def finish(exclude=()):
     """What a resume does once pause.json is gone. Every step may run twice."""
-    out = flush()
+    out = flush(exclude=exclude, resume=True)
     env = dict(os.environ, FLEET_STATE=state_dir())
     try:
         out += _lines([sys.executable, os.path.join(HERE, "fleet_schedule.py"), "ensure"], env=env).splitlines()
     except (OSError, subprocess.SubprocessError) as e:
         out.append("WARN schedule: %s; the next fleet tick starts it" % e)
-    try:
-        import fleet_mesh as mesh
-        out += mesh.rearm_tick_lines(exclude=exclude) if exclude else mesh.rearm_tick_lines()
-    except Exception as e:  # noqa: BLE001
-        out.append("WARN goal re-arm: %s; the next fleet tick starts it" % e)
     return out
 
 
@@ -811,7 +920,7 @@ def _resume(a):
     d = lift()
     if d is None:
         print("not paused")
-        for ln in flush():
+        for ln in flush(resume=True):
             print("  " + ln)
         return 0
     _log("resume", since=d.get("since"))

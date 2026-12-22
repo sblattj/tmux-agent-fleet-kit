@@ -4373,7 +4373,7 @@ def _at_empty_prompt(to, entry):
     return not pane_busy(pane, route=False)[0]
 
 
-def rearm_tick_lines(now_s=None, exclude=()):
+def rearm_tick_lines(now_s=None, exclude=(), only=None):
     """Issue #902 (fleet tick, fleet tick --hooks-only): start the owed re-arm of each lane that is at an empty prompt
     now, and one WARN line per lane owed one for longer than FLEET_GOAL_REARM_OWED_WARN s (7200)."""
     now_s = time.time() if now_s is None else now_s
@@ -4382,9 +4382,13 @@ def rearm_tick_lines(now_s=None, exclude=()):
                                             os.listdir(os.path.join(state_dir(), "goal-wait"))) if m)
     except OSError:
         return []
+    if names and only is None:
+        import fleet_pause
+        if fleet_pause.waves_busy():
+            return []
     roster, out = load_roster(), []
     for to in names:
-        if to in exclude:
+        if to in exclude or (only is not None and to not in only):
             continue
         entry = roster.get(to)
         if not isinstance(entry, dict):
@@ -5018,6 +5022,19 @@ def swapped_session(entry):
     return now
 
 
+def _rearm_pause():
+    # Only the restore process itself can repair an active goal before comparison.
+    # Its descendants (including ordinary message wakes) still wait.
+    if paused():
+        import fleet_pause
+        d = fleet_pause.read() or {}
+        if (d.get("phase") == "restoring" and (d.get("runner") or {}).get("pid") == os.getpid()
+                and fleet_pause.is_runner(d)):
+            return None
+        return paused()
+    return None
+
+
 def goal_rearm(to, force=False, wait=None, alert=True, queued_wait=None, owed=False, recorded=False):
     """Detached: wait for the lane to be idle with an empty box, type its /goal back, confirm Goal set. One per lane.
     wait: seconds to wait for idle (default FLEET_GOAL_REARM_WAIT); alert=False: no GOAL-REARM FAILED to ROUTE.
@@ -5033,7 +5050,7 @@ def goal_rearm(to, force=False, wait=None, alert=True, queued_wait=None, owed=Fa
             fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return "skipped: another re-arm for %s is running" % to
-        pause = paused()  # issue #1053: the marker and the owed record stay; fleet resume starts it again
+        pause = _rearm_pause()  # issue #1053: the marker and the owed record stay; fleet resume starts it again
         if pause:
             return "skipped: %s; still owed" % pause
         _NEEDS_RECORD.discard(to)
@@ -5061,7 +5078,7 @@ def _goal_rearm_codex(to, marker, wait, alert, owed=False):
     start = time.time()
     deadline = time.monotonic() + wait
     while True:
-        pause = paused()  # issue #1053
+        pause = _rearm_pause()  # issue #1053
         if pause:
             return "skipped: %s; still owed" % pause
         roster = load_roster()
@@ -5097,7 +5114,7 @@ def _goal_rearm_codex(to, marker, wait, alert, owed=False):
 
     def typing():
         if not typed:
-            pause = paused()  # issue #1053: the last look before the first key; the record is not spent
+            pause = _rearm_pause()  # issue #1053: the last look before the first key; the record is not spent
             if pause:
                 raise RearmPaused(pause)
             why = _spend_owed(to, load_roster().get(to) or {}, marker)
@@ -5197,7 +5214,7 @@ def _goal_rearm_kiro(to, marker, wait, alert, queued_wait=None, owed=False):
     poll = _env_float("FLEET_GOAL_REARM_POLL", 1.0)
     running_since, why = None, None
     while True:
-        pause = paused()  # issue #1053
+        pause = _rearm_pause()  # issue #1053
         if pause:
             return "skipped: %s; still owed" % pause
         roster = load_roster()
@@ -5254,8 +5271,8 @@ def _goal_rearm_kiro(to, marker, wait, alert, queued_wait=None, owed=False):
         busy, why = pane_busy(pane)
         if not busy and lane_parking(to):
             busy, why = True, "the lane is being parked"
-        if not busy and paused():  # issue #1053: the last look before the first key
-            busy, why = True, paused()
+        if not busy and _rearm_pause():  # issue #1053: the last look before the first key
+            busy, why = True, _rearm_pause()
         if busy:
             log("goal-rearm %s: pane turned busy (%s); marker kept" % (to, why))
             return "skipped: pane busy (%s); marker kept" % why
@@ -5345,7 +5362,7 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None, owed=
     poll = _env_float("FLEET_GOAL_REARM_POLL", 1.0)
     why = None
     while True:
-        pause = paused()  # issue #1053
+        pause = _rearm_pause()  # issue #1053
         if pause:
             return "skipped: %s; still owed" % pause
         roster = load_roster()
@@ -5448,8 +5465,8 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None, owed=
         busy, why = pane_busy(pane)
         if not busy and lane_parking(to):
             busy, why = True, "the lane is being parked"
-        if not busy and paused():  # issue #1053: the last look before the first key
-            busy, why = True, paused()
+        if not busy and _rearm_pause():  # issue #1053: the last look before the first key
+            busy, why = True, _rearm_pause()
         if not busy:
             why = not_own_pane(to, dict(entry, pane=pane)) or compaction_busy(sid)
             busy = bool(why)

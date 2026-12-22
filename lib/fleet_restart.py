@@ -294,8 +294,23 @@ def login_on():
     return False
 
 
+def notify_peers(away, until=None):
+    try:
+        from fleet_pause_notice import notice
+        lines = notice(away, until)
+        for line in lines:
+            print(line, flush=True)
+        return bool(lines)
+    except Exception:
+        print("WARN could not notify peer fleets. Continuing.", flush=True)
+        return False
+
+
 def stop_all(rec, me, items, cut):
     if add_cut(rec, items, cut):
+        write_record(rec)
+    if not rec.get("awayNotice") and notify_peers(True, rec.get("until")):
+        rec["awayNotice"] = True
         write_record(rec)
     fp.update(phase="stopping")
     print("== stopping")
@@ -426,6 +441,8 @@ def cmd_prepare(a, argv):
             except HandoffError as exc:
                 print("FAIL %s. Nothing stopped. Check pause status and retry prepare-restart or run fleet resume." % exc)
                 return 1
+        if a.until:
+            rec["until"] = a.until
         return stop_all(rec, me, items, cut)
 
 
@@ -480,7 +497,25 @@ def tell_cut(rec, without):
                      message_id="restart-cut-%s-%s" % (rec["id"], n))
 
 
-def start_lanes(todo, np):
+def start_lanes(todo, np, live=()):
+    rows = {x["name"]: x for x in sorted(todo, key=lambda x: (x.get("index") or 0, x["name"]))}
+    desks = {n for n, x in rows.items() if is_desk(x)}
+    failed = []
+    for group in fp.waves(rows, desks):
+        out = []
+        fp.wait_load(out)
+        bad = start_group([rows[n] for n in group if n not in live], np)
+        failed.extend(bad)
+        goals = {n for n in group if rows[n].get("goalState") == "active" and not rows[n].get("goalWait")}
+        fp.confirm_wave([n for n in group if n not in bad], goals, out, restoring=rows)
+        for line in out:
+            print(line)
+        if bad and desks.intersection(group):
+            return failed
+    return failed
+
+
+def start_group(todo, np):
     """Start them; returns the names that failed."""
     failed = []
     desks = [x for x in todo if is_desk(x)]
@@ -552,7 +587,7 @@ def cmd_restore(a):
         todo = [x for x in want if x["name"] not in live]
         print("== bringing back %d of %d (the record of %s%s)" % (len(todo), len(want), rec["at"], "" if boot_id() != rec.get(
             "bootId") else "; the computer was not restarted since"))
-        failed = start_lanes(todo, np)
+        failed = start_lanes(want, np, live=live)
         end = time.monotonic() + (0 if failed else fp._float("FLEET_RESTART_SETTLE", 30.0))
         while True:
             diff = compare(rec, snapshot(), without)
@@ -591,6 +626,8 @@ def cmd_restore(a):
         for ln in fp.finish(exclude=excluded):
             print("  " + ln)
         fleet("relay", "tick")
+        if rec.get("awayNotice"):
+            notify_peers(False)
     print("OK restore done")
     return 0
 
@@ -602,6 +639,7 @@ def main(argv):
     p.add_argument("--wait", type=fp.secs, default=fp.secs(fp.DEFAULT_WAIT), help="how long to wait for running work (default 15m)")
     p.add_argument("--cut", default="", metavar="NAME[,NAME]", help="work that may be cut, by the name the LEFT lines show")
     p.add_argument("--reason", default="")
+    p.add_argument("--until", help="expected return for peer notices (ISO timestamp with time zone)")
     p.add_argument("--dry-run", action="store_true")
     r = sub.add_parser("restore", prog="fleet restore", help="bring back what the restart record lists")
     r.add_argument("--dry-run", action="store_true")
