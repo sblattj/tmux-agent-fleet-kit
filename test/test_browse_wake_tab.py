@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -35,7 +36,7 @@ time.sleep(float(sys.argv[4])); sys.exit(int(sys.argv[5]))
 """
 # The same command in a browser where some CDP calls do not work: REFUSE is a comma list of methods and paths.
 REFUSING = r"""
-import os, sys
+import os, sys, time
 sys.path.insert(0, sys.argv[1])
 import fleet_browse as b, fleet_cdp_wake as w
 no = os.environ["REFUSE"].split(",")
@@ -52,6 +53,17 @@ def refuse_http(path, *a, **k):
         raise MemoryError("the step crashes right after it took the front")
     return r
 b.Cdp.call, b.http = refuse_call, refuse_http
+page_eval, only, slow = b.page_eval, os.environ.get("ONLY_FOCUS"), os.environ.get("SLOW_LOOK")
+def real_focus(ws, expr, *a):
+    v = page_eval(ws, expr, *a)  # a headless browser gives every window the focus; a real one gives it to one tab
+    if expr == w.STATE_JS and only and v and not ws.endswith("/" + only):
+        v[1] = False
+    if slow and ws.endswith("/" + slow) and not os.path.exists(os.environ["SLOW_LOOK_DONE"]):
+        open(os.environ["SLOW_LOOK_DONE"], "w").close()
+        b.http("/json/activate/" + os.environ["SLOW_LOOK_TO"])  # the human goes to another tab, then it takes long
+        time.sleep(3)
+    return v
+b.page_eval = real_focus
 sys.exit(w.main(sys.argv[2:]))
 """
 
@@ -472,6 +484,7 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
 
     def test_the_tab_shown_in_the_other_window_is_back_too(self):
         shown, tid = self.two_windows()
+        self.env["ONLY_FOCUS"] = self.human
         r = self.wake(["--target", tid] + self.job(tid), self.NO_QUIET)
         self.assertEqual((r.returncode, self.seen(r)[0]), (0, "visible"), r)
         self.assertEqual((self.read(shown), self.read(tid)[0], self.human_state()[0]),
@@ -514,6 +527,78 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         self.failed(self.wake(["--target", tid] + self.job(tid), self.NO_QUIET), "front")
         self.human_back(0)
         self.lock_free()
+
+    def test_no_guess_when_the_human_watches_a_tab_that_is_held_awake(self):
+        shown, tid = self.two_windows()
+        self.origin(self.human)
+        self.hold(self.human)
+        self.env["ONLY_FOCUS"] = self.human
+        self.failed(self.wake(["--target", tid] + self.job(tid), self.NO_QUIET), "front")
+        self.assertEqual((self.read(shown)[0], self.human_state()[0], self.read(tid)[0]), ("visible", "visible", "hidden"))
+
+    def test_which_tab_the_human_sees(self):
+        sys.path.insert(0, LIB)
+        import fleet_cdp_wake as w
+        up, on, no = ["visible", False], ["visible", True], ["hidden", False]
+        cases = [  # {tab: (its window, what it answers)} in the browser's order; tabs named a* are an agent's
+            ({"h": (1, on), "x": (1, no)}, "h"), ({"a": (1, on), "x": (1, no)}, "a"), ({"h": (1, no)}, None),
+            ({"a": (1, on), "h": (1, up)}, "h"), ({"a": (1, on), "x": (1, None)}, "?"), ({"a": (1, on), "a2": (1, on)}, "?"),
+            ({"h": (1, up), "h2": (2, on)}, "h2"), ({"a": (1, on), "h": (2, on)}, "h"), ({"a": (1, on), "h": (2, up)}, "?"),
+            ({"h": (1, up), "a": (2, up)}, "h"), ({"a": (1, up), "h": (2, up)}, "?"), ({"h": (1, on), "h2": (2, on)}, "?"),
+            ({"h": (1, up), "h2": (2, up)}, "h"), ({"a": (1, up), "a2": (2, up)}, "?")]
+        with unittest.mock.patch.object(w, "driven", lambda i: i.startswith("a")):
+            for tabs, want in cases:
+                with self.subTest(tabs=tabs):
+                    try:
+                        got = w.on_screen({i: t[1] for i, t in tabs.items()}, {i: t[0] for i, t in tabs.items()})[1]
+                    except w.Failed:
+                        got = "?"
+                    self.assertEqual(got, want)
+
+    def test_another_agents_tab_in_front_is_no_proof_that_the_human_left(self):
+        theirs, tid = self.open_tab(label="lane-b"), self.open_tab()
+        self.idle(3600, 3600, 0.1)
+        r = self.wake(["--target", tid] + self.work("b.http('/json/activate/' + a[0]); time.sleep(0.5)", theirs), self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        self.human_back(1)
+
+    @unittest.skipUnless(sys.platform == "darwin", "the idle time is read on macOS only")
+    def test_a_tab_switch_while_it_looks_is_seen(self):
+        other, tid = self.other_tab(), self.open_tab()
+        self.idle(3600, 2.5, 3600, 3600, 0.1)
+        self.env.update(SLOW_LOOK=self.human, SLOW_LOOK_TO=other, SLOW_LOOK_DONE=os.path.join(self.t, "slow"))
+        r = self.wake(["--target", tid] + self.job(tid), self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        self.assertEqual((self.read(other)[0], self.human_state()[0]), ("visible", "hidden"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "the front app is read on macOS only")
+    def test_a_slow_check_does_not_keep_the_tab_in_front_longer(self):
+        tid = self.open_tab()
+        flag = os.path.join(self.t, "slow")
+        self.stub("ioreg", '[ -e "%s" ] && sleep 1.9; echo "\\"HIDIdleTime\\" = 3600000000000"' % flag)
+        self.stub("lsappinfo", '[ -e "%s" ] && sleep 1.9; if [ "$1" = front ]; then echo ASN:0x0-0x1:; else echo "\\"pid\\"=4242"; fi'
+                  % flag)
+        self.read(self.human, "window.T = [], document.addEventListener('visibilitychange', () => T.push(Date.now())), 1")
+        r = self.wake(["--target", tid] + self.work("open(a[0], 'w'); time.sleep(6)", flag), self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        out, back = self.read(self.human, "T")
+        self.assertLess(back - out, 5700)
+
+    @unittest.skipUnless(sys.platform == "darwin", "the front app is read on macOS only")
+    def test_an_app_the_human_went_to_during_the_check_stays_in_front(self):
+        tid = self.open_tab()
+        pid = next(p["id"] for p in self.browser_ws().call("SystemInfo.getProcessInfo")["processInfo"]
+                   if p["type"] == "browser")
+        flag = os.path.join(self.t, "flag")
+        # the human goes to app 777 while the check runs, and the browser takes the front once its tab is activated
+        self.stub("ioreg", '[ -e "%s" ] && touch "%s.went"; echo "\\"HIDIdleTime\\" = 3600000000000"' % (flag, flag))
+        self.stub("lsappinfo", 'if [ "$1" = front ]; then echo ASN:0x0-0x1:; elif [ -e "%s.went" ]; then rm "%s.went"; '
+                  'echo "\\"pid\\"=777"; else echo "\\"pid\\"=$(cat "%s")"; fi' % (flag, flag, self.app))
+        r = self.wake(["--target", tid] + self.work("open(a[0], 'w').write(a[1]); open(a[2], 'w')", self.app, str(pid), flag),
+                      self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        with open(self.app) as f:
+            self.assertEqual(f.read().strip(), "777")
 
     def test_a_tab_another_agent_wakes_meanwhile_is_no_proof_that_the_human_left(self):
         for idle in ("0.1", "unread"):

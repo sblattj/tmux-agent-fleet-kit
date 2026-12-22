@@ -174,14 +174,14 @@ class Quiet:
 
 
 # ------------------------------------------------------------------ 2. front
-def front_app():
+def front_app(timeout=2):
     """The pid of the app in front (macOS), else None. lsappinfo asks for no permission."""
     if sys.platform != "darwin":
         return None
     try:
-        asn = subprocess.run(["lsappinfo", "front"], capture_output=True, text=True, timeout=2).stdout.strip()
+        asn = subprocess.run(["lsappinfo", "front"], capture_output=True, text=True, timeout=timeout).stdout.strip()
         got = subprocess.run(["lsappinfo", "info", "-only", "pid", asn], capture_output=True, text=True,
-                             timeout=2).stdout if asn else ""
+                             timeout=timeout).stdout if asn else ""
     except (OSError, subprocess.SubprocessError):
         return None
     m = re.search(r'"?pid"?\s*=\s*(\d+)', got)
@@ -227,7 +227,7 @@ def on_screen(seen, window):
     shown = {}
     for w in set(window.values()):
         tabs = [i for i in seen if window.get(i) == w]
-        up = [i for i in tabs if (seen[i] or [None])[0] == "visible" and not fb.held_awake(i)]
+        up = [i for i in tabs if (seen[i] or [None])[0] == "visible"]
         own = [i for i in up if not driven(i)]
         up = own or up
         if len(up) > 1 or (up and not own and any(seen[i] is None for i in tabs)):
@@ -238,9 +238,9 @@ def on_screen(seen, window):
     own = [i for i in each if not driven(i)]
     focused = [i for i in each if seen[i][1]]
     best = [i for i in focused if i in own]
-    if (not best and focused and len(shown) > 1) or (not own and len(shown) > 1):
-        raise unsure()
-    return shown, (best or own or each or [None])[0]
+    if len(best) > 1 or (not best and len(each) > 1 and (focused or each[0] not in own)):
+        raise unsure()  # only one tab can really have the focus
+    return shown, (best or each or [None])[0]
 
 
 def look(target):
@@ -295,8 +295,6 @@ def moved_on(was):
     if idle is not None and idle >= time.time() - was["at"]:
         return False
     tabs = fb.targets() or {}
-    if was["target"] not in tabs:
-        return False
     now = states(tabs, [i for i, t in tabs.items() if t.get("type") == "page"], 0.6)
     mine = now.pop(was["target"], None)
     if not mine or mine == ["visible", True]:
@@ -330,11 +328,11 @@ def put_back(was, deadline):
             pass
     t = threading.Thread(target=check, daemon=True)
     t.start()
-    t.join(max(deadline - time.monotonic(), 0))
+    t.join(max(deadline - 0.3 - time.monotonic(), 0))
     if found.get("stay"):
         return ""
     bad = []
-    app = found.get("app")
+    app = (front_app(0.15) if was["app"] else None) or found.get("app")  # they may have gone there during the check
     if app in (None, was["browser"]):
         app = was["app"]
     for _ in range(2):
@@ -417,7 +415,7 @@ class Front:
                 raise
             if idle is None:
                 note("WARN the idle time could not be read, so it did not wait for a pause in typing")
-            if idle is None or idle >= IDLE_SECS:
+            if idle is None or idle >= max(IDLE_SECS, time.time() - was["at"]):  # no input since `look` began
                 return lock, was
             lock.release()
 
