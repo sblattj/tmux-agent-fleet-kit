@@ -186,16 +186,21 @@ def differs(r, journal):
         x.get("approval") == r["attempt"] and x.get("readback") == "differs" for x in journal)
 
 
-def body_keys(m):
+def local_text(m):
     try:
         if ob.living.local(m):
             with open(ob.body_path(m["id"]), encoding="utf-8") as f:
                 text = f.read()
             if hashlib.sha256(text.encode("utf-8")).hexdigest() == m.get("sha"):
-                return text_keys(text)
+                return text
     except (OSError, ValueError):
         pass
-    return []
+    return None
+
+
+def body_keys(m):
+    text = local_text(m)
+    return text_keys(text) if text is not None else []
 
 
 def card_of(m):
@@ -402,10 +407,12 @@ def report(d, m, said):
     """hand-sent was refused but the press was made: hold the text. The label to answer, and whether `not sent` answers."""
     journal = journal_rows()
     ap = next((r for r in reversed(journal) if r["id"] == m["id"] and r.get("version")), None)
-    keys, other = set(body_keys(m)), {}
+    text = local_text(m)
+    keys, other = set(text_keys(text)) if text is not None else set(), {}
     if (said or "").strip():
-        keys |= set(text_keys(said))
-        if not set(text_keys(said)) & set(body_keys(m) or text_keys(said)):
+        keys.update(text_keys(said))
+        # Use the same comparison as an approved hand-sent, including rendered links.
+        if text is not None and not ob.readback_matches(said, text)[0]:
             other = {"differs": True}
     row = put(d, m, "reported", ap or m, m.get("sha"), since=(ap or {}).get("at") or (m.get("sendPreview") or {}).get("at")
               or m.get("createdAt"), hashes=[(ap or {}).get("bodyHash")], keys=keys, **other)

@@ -890,8 +890,15 @@ class FleetTests(unittest.TestCase):
         self.assertEqual([json.loads(line)["decision_id"] for line in self.history.read_text().splitlines()],
                          ["fixture decision", "fixture decision"])
 
+    def distinct_whosaid(self, draft):
+        # These tests isolate a shared message ID. Identical texts would be held before the second send.
+        row = self.whosaid(draft)
+        row.update(text=draft, content_hash=hashlib.sha256(draft.encode()).hexdigest())
+        (self.root / (draft + ".json")).write_text(json.dumps(row))
+        return row
+
     def test_sync_cannot_confirm_two_unclear_drafts_with_one_message_id(self):
-        first, second = self.whosaid("first-unclear"), self.whosaid("second-unclear")
+        first, second = self.distinct_whosaid("first-unclear"), self.distinct_whosaid("second-unclear")
         self.list_rows(first, second)
         (self.root / "receipt-output").write_text('{"result":"unconfirmed"}')
         for row in (first, second):
@@ -933,14 +940,14 @@ class FleetTests(unittest.TestCase):
                         replacement = "replacement-" + first
                         mid = "shared-" + first
                         if adapter_format == "whosaid":
-                            first_row = self.whosaid(first)
-                            replacement_row = self.whosaid(replacement)
+                            first_row = self.distinct_whosaid(first)
+                            replacement_row = self.distinct_whosaid(replacement)
                             self.list_rows(first_row, replacement_row)
                             rows = [{**r, "state": "sent", "sent_message": {"mid": mid}}
                                     for r in (first_row, replacement_row)]
                         else:
                             for draft in (first, replacement):
-                                self.draft(draft, "chat", "--separate")
+                                self.draft(draft, "chat", "--separate", text=draft)
                             rows = [{"id": draft, "chat": "chat", "state": "sent", "messageId": mid}
                                     for draft in (first, replacement)]
 
