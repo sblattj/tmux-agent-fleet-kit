@@ -53,6 +53,10 @@ for a in "\$@"; do case \$prev in -n) n=\$a ;; --session-id|--resume) s=\$a ;; e
 mkdir -p "$T/typed"
 printf '{"sessionId":"%s","pid":%s,"status":"idle","statusUpdatedAt":%s000}\n' "\$s" "\$\$" "\$(date +%s)" > "$FLEET_CLAUDE_HOME/sessions/\$\$.json"
 printf %s "\$\$" > "$T/typed/\$n.pid"
+if [ "\$n" = LIVE1 ]; then
+  ( exec -a 'git push origin x' sleep 600 ) &
+  echo "\$!" > "$T/typed/push.pid"
+fi
 echo start >> "$T/typed/\$n.starts"
 while printf '\n\xe2\x9d\xaf ' && IFS= read -r l; do printf '%s\n' "\$l" >> "$T/typed/\$n"; done
 STUB
@@ -85,6 +89,16 @@ done
 t "a refused pause writes nothing" test ! -e "$FLEET_STATE/pause.json"
 run env FLEET_ROLE=worker "$FLEET" pause status
 eq "any role reads the status" "0 not paused" "$rc $out"
+
+# A real child in the pane tree, even though the stub reports an idle turn.
+push_pid=$(cat "$T/typed/push.pid")
+t "stub push is visible to ps" ps -p "$push_pid"
+run "$FLEET" pause --wait 0 --no-tell
+eq "a push makes the fleet NOT SAFE" 3 "$rc"
+has "the push is named" "$out" "LIVE1 runs a push or publish (git push)"
+kill "$push_pid"
+run "$FLEET" resume
+eq "resume after the push" 0 "$rc"
 
 # ---- a lane in a turn: NOT SAFE by name, and it keeps running
 turn LIVE1 busy

@@ -126,14 +126,14 @@ def boot_id():
 # ---------------------------------------------------------------- what the fleet is
 
 def _panes(mesh):
-    """pane id -> (window index, window name). Empty with no tmux server."""
+    """pane id -> (window index, window name, layout). Empty with no tmux server."""
     out, text = {}, ""
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        text = fp._lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{pane_id}\t#{window_index}\t#{window_name}"), timeout=15)
+        text = fp._lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{pane_id}\t#{window_index}\t#{window_layout}\t#{window_name}"), timeout=15)
     for ln in text.splitlines():
-        a = ln.split("\t")
-        if len(a) == 3 and a[1].isdigit():
-            out[a[0]] = (int(a[1]), a[2])
+        a = ln.split("\t", 3)
+        if len(a) == 4 and a[1].isdigit():
+            out[a[0]] = (int(a[1]), a[3], a[2])
     return out
 
 
@@ -158,7 +158,7 @@ def snapshot():
                   "status": f.get("status") or "live", "live": bool(f.get("paneAlive")), "goalState": f.get("goalState"),
                   "goalWait": any(os.path.exists(os.path.join(wait, x % n)) for x in ("%s.json", ".%s.owed")),
                   "index": win[0] if win else None, "window": win[1] if win else None, "unread": f.get("unread") or 0,
-                  "inboxLines": len(mesh._read_lines(mesh._inbox_path(n))), "talked": _talked(f),
+                  "layout": win[2] if win else None, "inboxLines": len(mesh._read_lines(mesh._inbox_path(n))), "talked": _talked(f),
                   "dir": (roster.get(n) or {}).get("dir") or ""}
     return out
 
@@ -215,6 +215,10 @@ def write_record(rec):
     fp._write_json(fp.record_path(), rec)
 
 
+class HandoffError(RuntimeError):
+    pass
+
+
 def make_record(me, items, cut):
     snap = snapshot()
     print("== handoffs")
@@ -222,7 +226,7 @@ def make_record(me, items, cut):
         rc = lifecycle("handoff", x["name"])
         x["handoff"] = rc == 0
         if rc:
-            print("WARN no handoff for %s; it comes back on its own session all the same" % x["name"])
+            raise HandoffError("could not save the handoff for %s" % x["name"])
     d = fp.read() or {}
     rec = {"id": uuid.uuid4().hex[:12], "at": fp.stamp(), "by": fp.who(), "caller": me, "pausedSince": d.get("since"),
            "bootId": boot_id(), "cut": [], "lanes": sorted(snap.values(), key=lambda x: x["name"])}
@@ -244,7 +248,7 @@ def _busy(name, me):
     """What runs in one lane right now, looked at again right before it is stopped."""
     import fleet_mesh as mesh
     fs = [f for f in fp._facts() if f.get("paneAlive") and f["name"] == name]
-    return fp.lane_items(mesh, fs, me) + fp._pushes(mesh, [f for f in fs if f["name"] != me]) if fs else []
+    return fp.lane_items(mesh, fs, me) + fp._pushes(mesh, fs) if fs else []
 
 
 def _caller_done(me):
@@ -393,7 +397,11 @@ def cmd_prepare(a, argv):
                 "restore" if rec else "resume", ",".join(sorted({i["name"] for i in rest if i["kind"] not in NEVER_CUT} | cut)) or "NAME"))
             return fp.NOT_SAFE
         if rec is None:
-            rec = make_record(me, items, cut)
+            try:
+                rec = make_record(me, items, cut)
+            except HandoffError as exc:
+                print("FAIL %s. Nothing stopped. The fleet stays paused. Retry prepare-restart or run fleet resume." % exc)
+                return 1
         return stop_all(rec, me, items, cut)
 
 

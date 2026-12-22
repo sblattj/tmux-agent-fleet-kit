@@ -591,6 +591,22 @@ class Scan(Base):
 
 
 class Pushes(Base):
+    def test_a_publish_started_by_the_caller_is_checked_again_before_stop(self):
+        import fleet_restart as restart
+        self.patch(fp, "_facts", lambda: [dict(name="ROUTE", pane="%1", paneAlive=True, turn="open")])
+        self.patch(fp, "_typed", lambda *args: None)
+        self.patch(fp, "_lines", lambda argv, **k: "11 10 gh release create v1" if argv[0] == "ps" else "%1 10")
+        self.assertEqual(["publish"], [i["kind"] for i in fp.left(restart._busy("ROUTE", "ROUTE"))])
+
+    def test_a_failed_handoff_prevents_the_first_stop(self):
+        import fleet_restart as restart
+        self.patch(restart, "snapshot", lambda: {"W1": dict(name="W1", live=True, index=1, role="worker")})
+        self.patch(restart, "lifecycle", lambda *args: 1)
+        with self.assertRaises(RuntimeError):
+            restart.make_record("", [], set())
+        self.assertFalse(os.path.exists(fp.record_path()))
+
+
     def test_a_push_in_a_lanes_process_tree(self):
         ps = "\n".join(["10 1 claude --resume s1 how do I git push this", "11 10 /bin/zsh -c cd x && git push origin b",
                         "12 11 git push origin b", "20 1 claude", "21 20 python3 train.py", "30 1 git push elsewhere",

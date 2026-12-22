@@ -103,6 +103,7 @@ jq '.DESKT.needs = "desktop"' "$R" > "$R.t" && mv "$R.t" "$R"
 mkdir -p "$FLEET_STATE/goal-wait"
 printf '{"lane":"WAITG","goal":"%s","calls":["R1"],"at":"2026-12-01T10:00:00Z","holds":{"R1":"PUBLISH GO"}}\n' "$T/g.json" > "$FLEET_STATE/goal-wait/WAITG.json"
 before_order=$(order)
+before_layout=$(tm display-message -p -t "$(field ROUTE pane)" '#{window_layout}')
 before=$(fleet_now)
 
 # ---- who may
@@ -151,6 +152,8 @@ t "the record is there" jq -e '.lanes | length == 13' "$REC"
 eq "the record says who ran" "ACT AUTH BG1 DECIDE DESKT INBOX OUTBOX QUEUE ROUTE WAITG ZED" "$(jq -r '[.lanes[] | select(.live) | .name] | sort | join(" ")' "$REC")"
 eq "every one of them is marked stopped" 0 "$(jq '[.lanes[] | select(.live and (.stopped | not))] | length' "$REC")"
 eq "it has the goal states" active "$(jq -r '.lanes[] | select(.name == "ACT") | .goalState' "$REC")"
+t "each live pane has a layout" jq -e 'all(.lanes[] | select(.live); (.layout | length)>0)' "$REC"
+eq "the desk layout matches tmux" "$before_layout" "$(jq -r '.lanes[] | select(.name == "ROUTE") | .layout' "$REC")"
 eq "it has the windows in their order" "$before_order" "$(jq -r '[.lanes[] | select(.live and (.window | startswith("desk") | not))] | sort_by(.index) | .[].window' "$REC" | tr '\n' ' ')"
 t "and the goal that waits" jq -e '.lanes[] | select(.name == "WAITG") | .goalWait' "$REC"
 for n in $DESKS ZED ACT; do t "$n has a handoff" test -s "$FLEET_STATE/handoff/$n.md"; done
