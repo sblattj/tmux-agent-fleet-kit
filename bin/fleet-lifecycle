@@ -197,6 +197,8 @@ maybe_off_why() { # name -> the WARN text when desks-off.json can't be read and 
   FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_desks_retired.py" start | sed -n '2s/^WARN //p'
 }
 
+is_paused() { [ -e "$STATE/pause.json" ] || [ -L "$STATE/pause.json" ]; }  # issue #1053: lib/fleet_pause.py
+
 role_guard() { # verb
   if [ -n "${FLEET_ROLE:-}" ] && [ "$FLEET_ROLE" != route ]; then die "role $FLEET_ROLE can't $1"; fi
 }
@@ -1267,7 +1269,8 @@ def facts(name, e, act):
     return {"name": name, "cli": e.get("cli"), "role": role, "tier": e.get("model") or "-", "status": status,
             "pane": pane, "paneAlive": alive, "goalState": gs, "goalStoppedAt": int(since) if gs == "stopped" else 0,
             "lastActive": int(last), "unread": un, "unreadYoung": young, "action": action, "bgShell": shell,
-            "turnOpen": bool(turn), "launchedAt": int(launched), "goalCompletedAt": completed,
+            "turnOpen": bool(turn), "turn": {True: "open", False: "idle", "waiting": "dialog"}.get(turn, "unknown"),  # #1053
+            "launchedAt": int(launched), "goalCompletedAt": completed,
             "session_id": e.get("session_id"), "sides": sides_by_parent().get(name, []),
             "idleParked": e.get("idleParked"), "nightParked": bool(e.get("nightParked"))}  # #782: the cron wake reads them
 
@@ -1292,6 +1295,31 @@ def all_facts():
     act = pane_activity()
     read_opencode_turns(r)
     return [facts(n, r[n], act) for n in sorted(r) if isinstance(r[n], dict)]
+
+
+def cmd_all_facts(args):
+    """Issue #1053: every lane's facts() as JSON for fleet pause, writing nothing. `shell` counts a desk's too: a Monitor
+    or a background command that ends with its session."""
+    fs = all_facts()
+    for f in fs:
+        f["shell"] = bool(f["paneAlive"] and f["cli"] == "claude" and claude_bg_shell(f.get("session_id")))
+    print(json.dumps(fs))
+
+
+def is_paused():
+    return os.path.lexists(os.path.join(STATE, "pause.json"))
+
+
+def pause_lines():
+    """Issue #1053: the PAUSED line. Never fails tick."""
+    if not is_paused():
+        return []
+    try:
+        got = subprocess.run([sys.executable, os.path.join(os.environ["FLEET_KIT_LIB"], "fleet_pause.py"), "ls-line"],
+                             capture_output=True, text=True, timeout=30, env=dict(os.environ, FLEET_STATE=STATE)).stdout.splitlines()
+    except Exception as e:  # bookkeeping: never breaks the tick
+        got = ["WARN pause line: %s" % e]
+    return got or ["PAUSED (fleet pause status says more)"]
 
 
 def lane_facts(names):
@@ -1339,7 +1367,7 @@ def browse_lib():
 def browse_sweep():
     """Issue #84: a parked, stopped or forgotten lane loses its tab leases at the next tick (a line for each)."""
     fb = browse_lib()
-    if not fb:
+    if not fb or is_paused():  # issue #1053: a paused tick only shows
         return
     try:
         fb.sweep(tick=True, goal_state=lambda entry: goal_state(entry, preserve_resume_state=True))
@@ -1442,13 +1470,14 @@ def bundle_lines(fs):
 def tmux_restart_lines():
     """Issue #790: a `fleet tmux-socket restart` holding lane starts, or a lock its gone runner left. Never fails tick."""
     lib = os.environ.get("FLEET_KIT_LIB")
+    out = pause_lines()
     if not lib or not os.path.isdir(os.path.join(STATE, "locks", "tmux-restart")):
-        return []
+        return out
     try:
-        return subprocess.run([sys.executable, os.path.join(lib, "fleet_tmux_restart_hold.py"), "tick"], capture_output=True,
+        return out + subprocess.run([sys.executable, os.path.join(lib, "fleet_tmux_restart_hold.py"), "tick"], capture_output=True,
                               text=True, timeout=30, env=dict(os.environ, FLEET_STATE=STATE)).stdout.splitlines()
     except Exception as e:  # bookkeeping: never breaks the tick
-        return ["WARN tmux restart lines: %s" % e]
+        return out + ["WARN tmux restart lines: %s" % e]
 
 
 def acp_perm_lines():
@@ -1689,6 +1718,8 @@ def compact_loop_tick(args):
 
 def cmd_tick(args):
     cmd_tick_table(args)
+    if is_paused():  # issue #1053: it shows, and acts on nothing
+        return
     compact_loop_tick(args)
     rearm_tick(args)
     tick_hooks(args)
@@ -2537,7 +2568,7 @@ if __name__ == "__main__":
         with open(os.environ["FLEET_MOVE_STAGE"]) as f:
             print(goal_state(json.load(f)[sys.argv[2]])[0])
         sys.exit()
-    {"tick": cmd_tick, "tick-hooks": cmd_tick_hooks, "facts": cmd_facts, "scan": cmd_scan, "handoff": cmd_handoff,
+    {"tick": cmd_tick, "tick-hooks": cmd_tick_hooks, "facts": cmd_facts, "all-facts": cmd_all_facts, "scan": cmd_scan, "handoff": cmd_handoff,
      "compactcount": cmd_compactcount, "compactfails": cmd_compactfails, "restoreplan": cmd_restoreplan, "ctxtokens": cmd_ctxtokens, "goalwait": cmd_goalwait,
      "swapped": cmd_swapped, "acctstale": cmd_acctstale}[sys.argv[1]](sys.argv[2:])
 PY
@@ -2551,6 +2582,14 @@ cmd_tick() {
   need python3
   local a adopt= hooks_only= rest=()
   for a in "$@"; do case $a in --adopt) adopt=--apply ;; --hooks-only) hooks_only=1 ;; *) rest+=("$a") ;; esac; done
+  # issue #1053: a paused fleet's tick only shows (no healing, no wake, no hook, no adoption); pyh tick stops after its
+  # table too. The first tick after a resume that died sends the pointers it still owed; on stderr, so --json stays JSON
+  if is_paused; then
+    [ -z "$hooks_only" ] || { FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_pause.py" tick; return 0; }
+    local FLEET_TICK_READONLY=1 FLEET_TICK_NO_UNREAD=1; export FLEET_TICK_READONLY FLEET_TICK_NO_UNREAD; adopt=
+  elif [ "${FLEET_TICK_READONLY:-}" != 1 ] && ls "$STATE"/pause-held/*.json >/dev/null 2>&1; then
+    FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_pause.py" tick >&2 || true
+  fi
   if [ -n "$hooks_only" ]; then
     # issue #787: the schedule's tick-hooks job (lib/fleet_schedule.py, every 120 s). Only the clock work: the RECHECK of
     # holds on ROUTE, then the tick hooks, the approval-dialog alert and the relay restart (pyh tick-hooks). No table, no park, no roster pass;
@@ -3144,6 +3183,14 @@ cmd_reopen() {
       die "$name: ${srh:-fleet tmux-socket restart in progress}"
     fi
   fi
+  # issue #1053: nor any lane, for a message or by hand, while the fleet is paused; fleet resume wakes it
+  if [ "$natv" = 0 ] && is_paused; then
+    local pwhy= pmsg=; [ "$formsg" = 0 ] || pmsg=--for-message
+    if ! pwhy=$(FLEET_STATE="$STATE" python3 "$HERE/../lib/fleet_pause.py" check $pmsg); then
+      flog "$name reopen refused: ${pwhy:-the fleet is paused}"
+      die "$name: ${pwhy:-the fleet is paused: nothing new starts until fleet resume}"
+    fi
+  fi
   # issue #827: nor a desk while a fleet desks up holds the desks layout lock (#228). This reopen would hold the desk's
   # lane lock while its own desks up waits on the layout lock, and the running desks up needs that lane lock to start
   # the desk: it fails. The message waits in the inbox; that desks up, or the next wake, brings the desk back.
@@ -3604,6 +3651,7 @@ case $sub in
   forget) cmd_forget "$@" ;;
   retire) cmd_retire "$@" ;;
   restore) cmd_restore "$@" ;;
+  all-facts) need python3; pyh all-facts ;;  # issue #1053: internal to fleet pause, read-only
   -h|--help|help) usage ;;
   *) usage ;;
 esac

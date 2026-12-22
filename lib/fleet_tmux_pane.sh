@@ -18,13 +18,20 @@
 #
 # Issue #790: while `fleet tmux-socket restart` holds lane starts ($STATE/locks/tmux-restart), tm_exec refuses a
 # new-session and tm_new_pane refuses every pane (TMERR is the hold's reason, return 1), except in the restart's own
-# restore (lib/fleet_tmux_restart_hold.py). No lock dir costs one stat.
+# restore (lib/fleet_tmux_restart_hold.py). No lock dir costs one stat. Issue #1053: the same while the fleet is paused
+# ($STATE/pause.json, lib/fleet_pause.py), except in the restore that brings the recorded fleet back.
 FLEET_TMUX_SCOPE_SH=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/fleet_tmux_scope.sh
 tm_restart_hold() { # prints the hold's reason and returns 0 while held for this process
   local why
-  [ -d "${STATE:-}/locks/tmux-restart" ] || return 1
-  why=$(FLEET_STATE=$STATE python3 "${FLEET_TMUX_SCOPE_SH%/*}/fleet_tmux_restart_hold.py" check) && return 1
-  printf '%s\n' "${why:-fleet tmux-socket restart in progress}"
+  if [ -d "${STATE:-}/locks/tmux-restart" ]; then
+    why=$(FLEET_STATE=$STATE python3 "${FLEET_TMUX_SCOPE_SH%/*}/fleet_tmux_restart_hold.py" check) \
+      || { printf '%s\n' "${why:-fleet tmux-socket restart in progress}"; return 0; }
+  fi
+  if [ -e "${STATE:-}/pause.json" ] || [ -L "${STATE:-}/pause.json" ]; then  # issue #1053: fleet pause
+    why=$(FLEET_STATE=$STATE python3 "${FLEET_TMUX_SCOPE_SH%/*}/fleet_pause.py" check) \
+      || { printf '%s\n' "${why:-the fleet is paused: nothing new starts until fleet resume}"; return 0; }
+  fi
+  return 1
 }
 tm_exec() {
   local why

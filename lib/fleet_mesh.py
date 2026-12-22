@@ -1088,9 +1088,38 @@ def _tmux_argv(*args):
 TMUX_SCOPE_SH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet_tmux_scope.sh")
 
 
+# issue #1053: while $FLEET_STATE/pause.json is there no lane is woken, reopened or typed into. The inbox line is written
+# as always and pause_hold leaves a marker, which `fleet resume` turns into one pointer per lane (lib/fleet_pause.py).
+PAUSED = "the fleet is paused"  # fleet_pause.PAUSED
+
+
+def paused(starting=False):
+    """Why nothing may be typed or woken now, or None. starting: a new pane or server, which the runner that brings a
+    recorded fleet back may make. One lstat while there is no pause."""
+    if not os.path.lexists(os.path.join(state_dir(), "pause.json")):
+        return None
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import fleet_pause
+    return fleet_pause.reason(for_message=not starting)
+
+
+def pause_hold(to):
+    """Hold the wake or reopen of <to>: the text for the sender, or None when the fleet is not paused (any more), and then
+    the caller wakes the lane itself. Only after the inbox line is written."""
+    if not os.path.lexists(os.path.join(state_dir(), "pause.json")):
+        return None
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import fleet_pause
+    return fleet_pause.hold(to)
+
+
 def server_hold():
     """Issue #790: why this process must not start a tmux server, session or pane now (`fleet tmux-socket restart`
-    holds lane starts and this is not its own restore), else None. A cheap stat first: no lock dir, no hold."""
+    holds lane starts and this is not its own restore), else None. A cheap stat first: no lock dir, no hold.
+    Issue #1053: nor while the fleet is paused (this process is not the restore that brings it back)."""
+    why = paused(starting=True)
+    if why:
+        return why
     if not os.path.isdir(os.path.join(state_dir(), "locks", "tmux-restart")):
         return None
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1185,6 +1214,9 @@ def opencode_parts(frm, to, text, entry, at=None):
 
 
 def wake(frm, to, text, entry):
+    held = pause_hold(to)  # issue #1053
+    if held:
+        return "fleet pause", True, "deferred (%s)" % held
     cli = entry.get("cli")
     if entry.get("transport") == "acp":
         return acp_wake(frm, to, text, entry)
@@ -2169,6 +2201,9 @@ def type_wake(pane, note, cli=None, still=None, lane=None, landed=None):
     with _PaneLock(pane) as got:
         if not got:
             return None, "another wake is typing into %s" % pane
+        why = paused()  # issue #1053: busy, so the caller's waker comes round again and leaves the marker
+        if why:
+            return None, why
         res = _type_wake_roomy(pane, note, cli, still, lane)
         if res[0] is True and landed is not None:
             landed()
@@ -2890,6 +2925,10 @@ def wake_later(to):
         start, step = None, _env_float("FLEET_WAKE_BACKOFF", 2)
         why, frm, need = "input busy", None, 0
         while True:
+            held = pause_hold(to)  # issue #1053: fleet resume wakes the lane; no notice, nothing failed
+            if held:
+                log("wake-later %s: %s" % (to, held))
+                return "held: %s" % held
             entry = load_roster().get(to) or {}
             doorbell = typed_doorbell(entry)  # issue #663: never count a line the desk sent itself
             needed = _rewake_lines if doorbell else _wake_needed
@@ -3135,7 +3174,7 @@ def rewake(to, payload=None):
         if _rewake_owner(to) != me:
             return 0, ""  # a newer waiter took over
         need, _wait, frm = _rewake_lines(to)
-        if need:
+        if need and not paused():  # issue #1053: it keeps looking, and rings after the resume
             mark_woken(to)
             try:
                 carried = _carry_text(to, need, frm)
@@ -3206,6 +3245,10 @@ def codex_desk_retry(to, sleep=time.sleep):
         tries = int(_env_float("FLEET_CODEX_DESK_RETRY_MAX", CODEX_DESK_RETRY_MAX))
         for n in range(tries + 1):
             sleep(wait)
+            held = pause_hold(to)  # issue #1053
+            if held:
+                log("codex-desk-retry %s: %s" % (to, held))
+                return "held: %s" % held
             entry = load_roster().get(to) or {}
             if entry.get("cli") != "codex" or entry.get("transport") == "acp" or not no_type(entry):
                 return "not a codex desk"
@@ -3528,6 +3571,10 @@ def reopen_or_heal(frm, to, entry):
         spawn_restart_follow(to)
         log("deliver %s -> %s held: %s" % (frm, to, held))
         return None, entry, held
+    held = pause_hold(to)  # issue #1053
+    if held:
+        log("deliver %s -> %s held: %s" % (frm, to, held))
+        return None, entry, held
     ok, detail = reopen(to)
     log("deliver %s -> %s reopen ok=%s %s" % (frm, to, ok, detail))
     # issue #1011: another message (or ROUTE) is already bringing the lane back. Wait for that, then wake the lane; if
@@ -3577,8 +3624,8 @@ RESTART_PID_GRACE = 30  # seconds a lock dir with no pid file yet counts as a re
 
 
 def held_by_restart(detail):
-    """Is reopen_or_heal's detail a restart's hold (the message waits in the inbox, nothing failed)?"""
-    return bool(detail) and (RESTART_HELD in detail or SERVER_RESTART_HELD in detail)
+    """Is reopen_or_heal's detail a restart's or a pause's hold (the message waits in the inbox, nothing failed)?"""
+    return bool(detail) and (RESTART_HELD in detail or SERVER_RESTART_HELD in detail or PAUSED in detail)
 
 
 def server_restart_pending():
@@ -3860,7 +3907,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     if quiet:
         rec["quiet"] = quiet  # issue #698: no wake now, and none later from a waker, the doorbell or the unread watch
     native_requested = ((native_ok or (steps is None and _MCP_CALL[0])) and not is_stopped and not held
-                        and not quiet and native_route(frm, to, entry, roster))
+                        and not quiet and not paused() and native_route(frm, to, entry, roster))
     native = False
     if native_requested:
         rec["native"] = "pending"
@@ -3902,6 +3949,13 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
         _wake_after_repair(to, held, bool(quiet))
         log("deliver %s -> %s held: %s" % (frm, to, held))
         return "delivered %s -> %s (inbox written; %s)" % (frm, to, held)
+    if entry and not quiet and (reopen or not (is_stopped or entry.get("status") in ("parked", "done"))):
+        pause = pause_hold(to)  # issue #1053: before any waker, native request, reopen or typed key
+        if pause:
+            if steps is not None:
+                steps["wakeStopped"] = True
+            log("deliver %s -> %s held: %s" % (frm, to, pause))
+            return "delivered %s -> %s (inbox written; %s)" % (frm, to, pause)
     if no_type(entry) and not quiet:  # issue #119: ROUTE hears when this ask sits unread past the limit
         spawn_unread_watch(to)
     if native:
@@ -4964,6 +5018,9 @@ def goal_rearm(to, force=False, wait=None, alert=True, queued_wait=None, owed=Fa
             fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return "skipped: another re-arm for %s is running" % to
+        pause = paused()  # issue #1053: the marker and the owed record stay; fleet resume starts it again
+        if pause:
+            return "skipped: %s; still owed" % pause
         _NEEDS_RECORD.discard(to)
         if recorded and not read_owed(to):
             return _no_longer_owed(to, "nothing is owed any more")
@@ -4978,6 +5035,10 @@ def goal_rearm(to, force=False, wait=None, alert=True, queued_wait=None, owed=Fa
         lf.close()
 
 
+class RearmPaused(RuntimeError):
+    """Issue #1053: the fleet was paused before the first key of a /goal; it stays owed."""
+
+
 def _goal_rearm_codex(to, marker, wait, alert, owed=False):
     from fleet_codex_goal import goal_row, set_goal, turn_running
 
@@ -4985,6 +5046,9 @@ def _goal_rearm_codex(to, marker, wait, alert, owed=False):
     start = time.time()
     deadline = time.monotonic() + wait
     while True:
+        pause = paused()  # issue #1053
+        if pause:
+            return "skipped: %s; still owed" % pause
         roster = load_roster()
         foreign = _drop_foreign_marker(to, marker, roster)
         if foreign:
@@ -5018,6 +5082,9 @@ def _goal_rearm_codex(to, marker, wait, alert, owed=False):
 
     def typing():
         if not typed:
+            pause = paused()  # issue #1053: the last look before the first key; the record is not spent
+            if pause:
+                raise RearmPaused(pause)
             why = _spend_owed(to, load_roster().get(to) or {}, marker)
             if why:
                 over.append(why)
@@ -5031,6 +5098,8 @@ def _goal_rearm_codex(to, marker, wait, alert, owed=False):
                  _env_float("FLEET_GOAL_REARM_CONFIRM", 30), permitted, expected_sid=sid,
                  before_typing=typing)
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        if isinstance(e, RearmPaused):
+            return "skipped: %s; still owed" % e
         if lane_parking(to) or _parked_since(load_roster().get(to), start):
             return "skipped: %s is parking or parked; marker kept" % to
         if over:
@@ -5113,6 +5182,9 @@ def _goal_rearm_kiro(to, marker, wait, alert, queued_wait=None, owed=False):
     poll = _env_float("FLEET_GOAL_REARM_POLL", 1.0)
     running_since, why = None, None
     while True:
+        pause = paused()  # issue #1053
+        if pause:
+            return "skipped: %s; still owed" % pause
         roster = load_roster()
         foreign = _drop_foreign_marker(to, marker, roster)
         if foreign:
@@ -5167,6 +5239,8 @@ def _goal_rearm_kiro(to, marker, wait, alert, queued_wait=None, owed=False):
         busy, why = pane_busy(pane)
         if not busy and lane_parking(to):
             busy, why = True, "the lane is being parked"
+        if not busy and paused():  # issue #1053: the last look before the first key
+            busy, why = True, paused()
         if busy:
             log("goal-rearm %s: pane turned busy (%s); marker kept" % (to, why))
             return "skipped: pane busy (%s); marker kept" % why
@@ -5256,6 +5330,9 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None, owed=
     poll = _env_float("FLEET_GOAL_REARM_POLL", 1.0)
     why = None
     while True:
+        pause = paused()  # issue #1053
+        if pause:
+            return "skipped: %s; still owed" % pause
         roster = load_roster()
         entry = roster.get(to) or {}
         foreign = _drop_foreign_marker(to, marker, roster)  # issue #386: each round, the goal may move while we wait
@@ -5356,6 +5433,8 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None, owed=
         busy, why = pane_busy(pane)
         if not busy and lane_parking(to):
             busy, why = True, "the lane is being parked"
+        if not busy and paused():  # issue #1053: the last look before the first key
+            busy, why = True, paused()
         if not busy:
             why = not_own_pane(to, dict(entry, pane=pane)) or compaction_busy(sid)
             busy = bool(why)
@@ -9611,7 +9690,7 @@ def main(argv):
             print("%s DECIDE on %s: %s" % ("WARN" if kind == "none" else "NOTE", argv[2], line))
         return 0
     if cmd == "approval-tick":  # issue #370 (fleet tick): a WARN line per lane on Claude's approval dialog
-        for ln in approval_tick_lines():
+        for ln in approval_tick_lines(alert=not os.path.lexists(os.path.join(state_dir(), "pause.json"))):  # #1053
             print(ln)
         return 0
     if cmd == "approval-decline" and len(argv) == 3:  # issue #370: Escape only, never Yes

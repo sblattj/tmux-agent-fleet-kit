@@ -1074,6 +1074,27 @@ fleet burn-pane --json          # the data the frame is drawn from; null is unkn
 
 Any other key does nothing; Ctrl-Z, Ctrl-\\ and Ctrl-S come in as plain bytes, so they can't suspend, kill or freeze the pane. The terminal mode is put back however the pane ends (quit, SIGTERM, SIGHUP). Output to a pipe takes no keys and is cut to the pane's height as before.
 
+## Pause the whole fleet (`fleet pause`, `fleet resume`)
+
+Hold everything still, for example before you update something every lane uses:
+
+```
+fleet pause --reason "updating tmux"  # wait up to 15 min for running work (--wait 30m), then SAFE or NOT SAFE
+fleet pause status                    # is it on, since when, what still runs, whose messages wait; any role, --json too
+fleet resume                          # undo it (--dry-run shows what would happen)
+```
+
+While the fleet is paused:
+
+- Nothing new starts: launch, reopen, restore, start, move, update, `desks up|on|restart`, `night off`, PR loops, side runs and browser jobs are refused with `the fleet is paused`. Their `--dry-run` still works.
+- No timer fires: schedule jobs, tick hooks, `wake` clocks, goal re-arms and limit resumes wait. `fleet tick` shows its table and does nothing else.
+- Messages are taken as always and wait in the inbox. Nothing is typed into a lane and no parked lane reopens. After the resume each lane that got a message gets one pointer to its inbox, however many arrived. A job whose time passed runs once, not once per missed time.
+- An approved outbox send that has not started is refused, and nothing sends it later by itself: OUTBOX runs it again after the resume, with the usual checks on the approval's age and the chat's newer messages.
+
+`fleet pause` never stops anything. It waits for work that already runs, then prints `SAFE` (exit 0) or `NOT SAFE` (exit 3) with each thing by name: an open turn, a dialog on screen, a background command, a kit test slot and its queue, a schedule job, an outbox send, a sign-in or a held auth lock, a lane that is just starting. When the time limit ends the waiting, the pause stays on. A lane whose state can't be read counts as still running.
+
+Running either command twice is fine. When one dies halfway, `fleet resume` clears what is left, and the next tick sends the pointers it still owed. If `pause.json` is damaged, the fleet counts as paused: sends, starts and wakes stay held, reading works, `fleet pause status` says so, and `fleet resume` clears it. While a pause is on, `fleet ls`, `fleet tick` and the info pane show a PAUSED line. Only ROUTE or you can pause or resume (issue #1053).
+
 ## Desks off and night mode (`fleet desks off`, `fleet night`)
 
 Turn one desk off until you turn it back on (issue #268):

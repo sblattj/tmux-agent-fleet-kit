@@ -1,0 +1,791 @@
+#!/usr/bin/env python3
+"""Issue #1053: fleet pause and fleet resume, the parts that need no tmux: lib/fleet_pause.py and what asks it
+(fleet_mesh, fleet_schedule, fleet_limit_resume). The commands on a real tmux server are in test_fleet_pause.sh.
+PAUSE_TEST_KIT=DIR runs it against another kit (a red run)."""
+import contextlib
+import fcntl
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+KIT = os.environ.get("PAUSE_TEST_KIT") or os.path.dirname(HERE)
+LIB = os.path.join(KIT, "lib")
+sys.path.insert(0, HERE)
+from no_host_tick import no_host_tick  # noqa: E402
+
+for _k in [k for k in os.environ if k.startswith(("FLEET_", "TMUX"))]:
+    del os.environ[_k]
+ROOT_DIR = os.path.realpath(tempfile.mkdtemp(prefix="pause-"))
+no_host_tick(os.environ, ROOT_DIR)
+os.environ.update(FLEET_STATE=os.path.join(ROOT_DIR, "state"), FLEET_WAKE_SPAWN="0", FLEET_GOAL_REARM_SPAWN="0",
+                  FLEET_PAUSE_GAP="0", FLEET_PAUSE_POLL="0.05", FLEET_TMUX_SOCKET="pause-none-%d" % os.getpid(),
+                  TMUX_TMPDIR=ROOT_DIR, FLEET_WAKE_BACKOFF="0.05")
+sys.path.insert(0, LIB)
+import fleet_mesh as mesh  # noqa: E402
+import fleet_pause as fp  # noqa: E402
+import fleet_schedule as sch  # noqa: E402
+
+
+def tearDownModule():
+    shutil.rmtree(ROOT_DIR, ignore_errors=True)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.st = tempfile.mkdtemp(prefix="st-", dir=ROOT_DIR)
+        env = mock.patch.dict(os.environ, {"FLEET_STATE": self.st})
+        env.start()
+        self.addCleanup(env.stop)
+        self.wakes, self.reopens = [], []
+        self.roster({"W1": {"cli": "claude", "role": "worker", "status": "live", "pane": "%1", "session_id": "s1"},
+                     "P1": {"cli": "claude", "role": "worker", "status": "parked", "session_id": "s2"}})
+
+    def roster(self, r):
+        with open(os.path.join(self.st, "roster.json"), "w") as f:
+            json.dump(r, f)
+
+    def put(self, rel, doc):
+        p = os.path.join(self.st, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(doc if isinstance(doc, str) else json.dumps(doc))
+        return p
+
+    def patch(self, obj, name, new):
+        p = mock.patch.object(obj, name, new)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def pause(self, **more):
+        fp.write(dict({"on": True, "since": "2026-12-21T10:00:00Z", "by": "human", "reason": "test", "phase": "paused",
+                       "told": []}, **more))
+
+    def fake_lanes(self):
+        """A wake and a reopen that only count. Everything before them in deliver() is the real thing."""
+        real = mesh.wake
+
+        def wake(frm, to, text, entry):
+            if fp.on():  # the real one must turn itself off
+                return real(frm, to, text, entry)
+            self.wakes.append(to)
+            return "typed", True, "ok"
+
+        def reopen(to):
+            self.reopens.append(to)
+            r = mesh.load_roster()
+            r[to]["status"] = "live"
+            r[to]["pane"] = "%9"
+            self.roster(r)
+            return True, "reopened"
+        self.patch(mesh, "wake", wake)
+        self.patch(mesh, "reopen", reopen)
+        self.patch(mesh, "stopped", lambda entry, to: False)
+        self.patch(mesh, "live_despite_status", lambda to, entry: False)
+
+    def rows(self, to):
+        return [json.loads(x) for x in mesh._read_lines(mesh._inbox_path(to))]
+
+    def run_cmd(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                rc = fp.main(list(argv))
+            except SystemExit as e:
+                rc = e.code
+        return rc, out.getvalue()
+
+
+class Reason(Base):
+    def test_not_paused(self):
+        self.assertIsNone(fp.reason())
+        self.assertIsNone(fp.reason(for_message=True))
+
+    def test_paused_names_who_and_how_to_end_it(self):
+        self.pause()
+        for w in ("the fleet is paused", "2026-12-21T10:00:00Z", "human", "test", "fleet resume"):
+            self.assertIn(w, fp.reason())
+
+    def test_damaged_file_counts_as_paused(self):
+        for text in ("", "[]", "{", '{"on": true}'):
+            self.put("pause.json", text)
+            self.assertIn("can't be read", fp.reason() or "", text)
+
+    def test_only_the_runner_may_start_lanes_and_never_for_a_message(self):
+        me = {"pid": os.getpid(), "start": fp.start_of(os.getpid())}
+        self.pause(runner=me)
+        self.assertIsNone(fp.reason())
+        self.assertIn("inbox", fp.reason(for_message=True))
+        code = "import sys; sys.path.insert(0, %r); import fleet_pause as f; sys.exit(0 if f.reason() is None else 1)" % LIB
+        self.assertEqual(0, subprocess.call([sys.executable, "-c", code]))
+
+    def test_a_reused_pid_is_not_the_runner(self):
+        self.pause(runner={"pid": os.getpid(), "start": "Mon Jan 1 00:00:00 2001"})
+        self.assertIsNotNone(fp.reason())
+
+    def test_a_stranger_is_not_the_runner(self):
+        p = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.stdin.close)
+        self.pause(runner={"pid": p.pid, "start": fp.start_of(p.pid)})
+        self.assertIsNotNone(fp.reason())
+
+
+class Messages(Base):
+    def setUp(self):
+        super().setUp()
+        self.fake_lanes()
+
+    def test_live_lane_gets_one_pointer_after_resume(self):
+        self.pause()
+        for i in range(3):
+            res = mesh.deliver("ROUTE", "W1", "m%d" % i)
+            self.assertIn("the fleet is paused", res)
+            self.assertNotIn("FAILED", res)
+        self.assertEqual(3, len(self.rows("W1")))
+        self.assertEqual([], self.wakes)
+        self.assertEqual(["W1"], fp.held())
+        fp.lift()
+        fp.flush()
+        self.assertEqual(["W1"], self.wakes)
+        self.assertEqual(["m0", "m1", "m2"], [r["text"] for r in self.rows("W1")][:3])
+        self.assertEqual(4, len(self.rows("W1")))
+        self.assertEqual([], fp.held())
+        fp.flush()
+        self.assertEqual(["W1"], self.wakes)
+
+    def test_parked_lane_reopens_once_after_resume(self):
+        self.pause()
+        mesh.deliver("ROUTE", "P1", "a")
+        mesh.deliver("DECIDE", "P1", "b")
+        self.assertEqual([], self.reopens)
+        self.assertEqual("parked", mesh.load_roster()["P1"]["status"])
+        fp.lift()
+        fp.flush()
+        self.assertEqual((["P1"], ["P1"]), (self.reopens, self.wakes))
+
+    def test_no_marker_for_a_message_that_never_wakes(self):
+        self.pause()
+        mesh.deliver("ROUTE", "W1", "note", record_only=True)
+        mesh.deliver("ROUTE", "P1", "quiet", reopen=False)
+        self.assertEqual([], fp.held())
+        self.assertEqual((1, 1), (len(self.rows("W1")), len(self.rows("P1"))))
+
+    def test_sender_is_not_asked_for_a_native_wake(self):
+        self.patch(mesh, "native_route", lambda *a: True)
+        self.pause()
+        res = mesh.deliver("ROUTE", "W1", "m", native_ok=True)
+        self.assertIn("send nothing more", res)
+        self.assertNotIn("native", self.rows("W1")[0])
+
+    def test_answer_steps_say_it_waits(self):
+        self.pause()
+        steps = {"commit_inbox": lambda w: w()}
+        mesh.deliver("DECIDE", "W1", "1a", steps=steps)
+        self.assertTrue(steps.get("wakeStopped"))
+        self.assertEqual(["W1"], fp.held())
+
+    def test_sender_racing_a_resume_wakes_the_lane_itself(self):
+        self.pause()
+        real = fp.hold
+
+        def late(to, *a):
+            fp.lift()  # the resume wins between the inbox line and the marker
+            fp.flush()
+            return real(to, *a)
+        self.patch(fp, "hold", late)
+        res = mesh.deliver("ROUTE", "W1", "m")
+        self.assertEqual(["W1"], self.wakes, res)
+        self.assertEqual([], fp.held())
+
+    def test_many_senders_against_one_resume_lose_nothing(self):
+        self.pause()
+        code = ("import sys, os; sys.path.insert(0, %r); import fleet_pause as f\n"
+                "for i in range(40): print(1 if f.hold('L%%d' %% i) else 0, flush=True)" % LIB)
+        ps = [subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True) for _ in range(4)]
+        ps[0].stdout.readline()
+        fp.lift()
+        marked = set(fp.held())  # what the resume sees: no marker may appear after it
+        outs = [p.communicate()[0] for p in ps]
+        self.assertEqual(marked, set(fp.held()))
+        self.assertTrue(all(p.returncode == 0 for p in ps), outs)
+
+    def test_a_lane_that_read_its_messages_gets_nothing(self):
+        self.pause()
+        mesh.deliver("ROUTE", "W1", "m")
+        with open(mesh._inbox_path("W1")[:-len(".jsonl")] + ".cursor", "w") as f:
+            f.write("1")
+        fp.lift()
+        fp.flush()
+        self.assertEqual(([], []), (self.wakes, fp.held()))
+        self.assertEqual(1, len(self.rows("W1")))
+
+    def test_a_resume_that_died_before_the_marker_went_is_finished_once(self):
+        self.pause()
+        mesh.deliver("ROUTE", "W1", "m")
+        fp.lift()
+        with mock.patch.object(fp.os, "unlink", side_effect=RuntimeError("died")):
+            with self.assertRaises(RuntimeError):
+                fp.flush()
+        self.assertEqual(["W1"], fp.held())
+        fp.flush()
+        self.assertEqual([], fp.held())
+        self.assertEqual(2, len(self.rows("W1")))  # the message and one pointer line, not two
+
+    def test_one_broken_lane_does_not_hold_up_the_rest(self):
+        self.pause()
+        mesh.deliver("ROUTE", "P1", "a")
+        mesh.deliver("ROUTE", "W1", "b")
+        fp.lift()
+        real = mesh.deliver
+        self.patch(mesh, "deliver", lambda frm, to, *a, **k: 1 / 0 if to == "P1" else real(frm, to, *a, **k))
+        out = fp.flush()
+        self.assertEqual(["W1"], self.wakes)
+        self.assertEqual(["P1"], fp.held())
+        self.assertTrue(any(x.startswith("WARN P1") for x in out), out)
+
+    def test_pausing_again_during_the_flush_keeps_the_rest(self):
+        self.pause()
+        mesh.deliver("ROUTE", "P1", "a")
+        mesh.deliver("ROUTE", "W1", "b")
+        fp.lift()
+        real = mesh.deliver
+
+        def deliver(frm, to, *a, **k):
+            r = real(frm, to, *a, **k)
+            self.pause()
+            return r
+        self.patch(mesh, "deliver", deliver)
+        fp.flush()
+        self.assertEqual(["W1"], fp.held())
+        self.assertEqual(["P1"], self.wakes)
+
+    def test_a_damaged_marker_still_wakes(self):
+        self.pause()
+        mesh.deliver("ROUTE", "W1", "b")
+        self.put("pause-held/W1.json", "{")
+        fp.lift()
+        fp.flush()
+        self.assertEqual((["W1"], []), (self.wakes, fp.held()))
+
+
+class Wakers(Base):
+    """What was already waiting to wake a lane when the pause began."""
+
+    def entry(self):
+        return mesh.load_roster()["W1"]
+
+    def unread(self):
+        self.put("inbox/W1.jsonl", json.dumps({"id": "x1", "at": "2026-12-21T09:00:00Z", "from": "ROUTE", "to": "W1",
+                                               "text": "m"}) + "\n")
+
+    def test_wake_defers(self):
+        self.pause()
+        self.patch(mesh, "_run", lambda *a, **k: self.fail("ran something"))
+        for cli in ("claude", "codex", "opencode", "kiro", "agy"):
+            how, ok, detail = mesh.wake("ROUTE", "W1", "m", dict(self.entry(), cli=cli))
+            self.assertTrue(ok and detail.startswith("deferred"), (cli, how, detail))
+        self.assertEqual(["W1"], fp.held())
+        fp.lift()
+
+    def test_acp_wake_defers(self):
+        self.pause()
+        how, ok, detail = mesh.wake("ROUTE", "W1", "m", dict(self.entry(), transport="acp"))
+        self.assertTrue(ok and detail.startswith("deferred"), (how, detail))
+
+    def test_type_wake_types_nothing(self):
+        self.pause()
+        self.patch(mesh, "_type_wake_roomy", lambda *a, **k: self.fail("typed"))
+        res = mesh.type_wake("%1", "note", "claude", lane="W1")
+        self.assertIsNone(res[0])
+        self.assertIn("paused", res[1])
+
+    def test_wake_later_ends_and_leaves_the_marker(self):
+        self.unread()
+        self.pause()
+        self.patch(mesh, "type_wake", lambda *a, **k: self.fail("typed"))
+        with mock.patch.dict(os.environ, {"FLEET_WAKE_DEFER_MAX": "0.2"}):
+            self.assertIn("paused", mesh.wake_later("W1"))
+        self.assertEqual(["W1"], fp.held())
+
+    def test_codex_desk_retry_ends_and_leaves_the_marker(self):
+        self.roster({"W1": {"cli": "codex", "role": "decide", "status": "live", "pane": "%1", "session_id": "s1"}})
+        self.unread()
+        self.pause()
+        self.patch(mesh, "_run", lambda *a, **k: self.fail("queued a prompt"))
+        self.assertIn("paused", mesh.codex_desk_retry("W1", sleep=lambda s: None))
+        self.assertEqual(["W1"], fp.held())
+
+    def test_doorbell_keeps_still_until_resume(self):
+        self.unread()
+        self.pause()
+        woken = mesh._woken("W1")
+        with mock.patch.dict(os.environ, {"FLEET_REWAKE_MAX": "0.3", "FLEET_REWAKE_POLL": "0.05"}):
+            self.assertNotIn("unread", mesh.rewake("W1")[1])
+        self.assertEqual(woken, mesh._woken("W1"))
+        fp.lift()
+        with mock.patch.dict(os.environ, {"FLEET_REWAKE_MAX": "0.3", "FLEET_REWAKE_POLL": "0.05"}):
+            self.assertIn("1 unread", mesh.rewake("W1")[1])
+
+    def test_reopen_or_heal_is_held_not_failed(self):
+        self.pause()
+        self.patch(mesh, "reopen", lambda to: self.fail("reopened"))
+        self.patch(mesh, "live_despite_status", lambda to, entry: False)
+        prefix, _, detail = mesh.reopen_or_heal("ROUTE", "P1", mesh.load_roster()["P1"])
+        self.assertIsNone(prefix)
+        self.assertTrue(mesh.held_by_restart(detail), detail)
+        self.assertEqual(["P1"], fp.held())
+
+    def test_no_new_pane_or_server(self):
+        self.pause()
+        self.assertIn("paused", mesh.server_hold() or "")
+        self.assertIn("paused", " ".join(mesh.scoped_tmux_argv(["tmux", "new-session", "-d"])))
+
+    def test_goal_rearm_types_nothing_and_stays_owed(self):
+        self.put("goal-wait/W1.json", {"at": "2026-12-21T09:00:00Z", "goal": "/x/g.json"})
+        owed = self.put("goal-wait/.W1.owed", {"lane": "W1", "at": "2026-12-21T09:00:00Z", "sid": "s1", "since": time.time()})
+        self.pause()
+        self.patch(mesh, "_goal_rearm_locked", lambda *a, **k: self.fail("went on"))
+        for owed_flag in (True, False):
+            self.assertIn("paused", mesh.goal_rearm("W1", owed=owed_flag, wait=0))
+        self.assertTrue(os.path.exists(owed))
+        self.assertTrue(os.path.exists(os.path.join(self.st, "goal-wait", "W1.json")))
+
+    def test_a_goal_rearm_that_was_waiting_stops(self):
+        for cli in ("claude", "codex", "kiro"):
+            self.roster({"W1": {"cli": cli, "role": "worker", "status": "live", "session_id": "s1"}})
+            self.put("goal-wait/W1.json", {"at": "2026-12-21T09:00:00Z", "goal": "/x/g.json"})
+            self.patch(mesh, "_drop_foreign_marker", lambda *a: None)
+            self.patch(mesh, "_rearm_wait_now", lambda to, e, m: (m, None))
+            self.patch(mesh, "_rearm_alert", lambda *a, **k: self.fail("told ROUTE it failed"))
+            real, n = time.sleep, []
+
+            def nap(s):
+                n.append(s)
+                self.pause()
+                real(0.01)
+            with mock.patch.object(mesh.time, "sleep", nap):
+                res = mesh._goal_rearm_locked("W1", False, wait=5, alert=True)
+            self.assertIn("paused", res, cli)
+            self.assertTrue(os.path.exists(os.path.join(self.st, "goal-wait", "W1.json")), cli)
+            fp.lift()
+
+    def test_limit_resume_types_nothing(self):
+        import fleet_account_dialog as ad
+        import fleet_limit_resume as lr
+        self.pause()
+        self.patch(ad, "entry_of", lambda name: self.fail("went on"))
+        self.assertEqual("none", lr.step("W1"))
+
+
+class Timers(Base):
+    def setUp(self):
+        super().setUp()
+        self.patch(sch, "version", lambda: 1)
+
+    def test_schedule_waits_and_names_the_pause(self):
+        self.assertNotIn("paused", str(sch.blocked()))
+        self.pause()
+        self.assertIn("paused", sch.blocked())
+        self.assertIn("paused", sch.ensure())
+
+    def test_a_job_that_was_just_picked_does_not_start(self):
+        self.pause()
+        job = sorted(sch.JOBS)[0]
+        code = ("import sys; sys.path.insert(0, %r); import fleet_schedule as s\n"
+                "s.command = lambda j: sys.exit('started')\nsys.exit(s.run_job(%r))" % (LIB, job))
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual((0, ""), (r.returncode, r.stderr))
+        self.assertFalse(sch.read(job + ".json").get("startedAt"))
+
+    def test_a_persons_hold_stays(self):
+        hold = sch.path("hold")
+        os.makedirs(os.path.dirname(hold), exist_ok=True)
+        open(hold, "w").close()
+        self.patch(fp, "scan", lambda me=None: [])
+        self.assertEqual(0, self.run_cmd("pause", "--wait", "0")[0])
+        self.assertEqual(0, self.run_cmd("resume")[0])
+        self.assertTrue(os.path.exists(hold))
+
+    def test_pause_does_not_make_a_hold(self):
+        self.patch(fp, "scan", lambda me=None: [])
+        self.run_cmd("pause", "--wait", "0")
+        self.assertFalse(os.path.exists(sch.path("hold")))
+
+
+class Scan(Base):
+    def setUp(self):
+        super().setUp()
+        self.facts = []
+        self.patch(fp, "_facts", lambda: self.facts)
+        self.patch(fp, "_pushes", lambda mesh_, fs: [])
+        self.patch(mesh, "_read_screen", lambda pane: ("", 0, 0, False))
+
+    def lane(self, name="W1", **kw):
+        self.facts.append(dict({"name": name, "cli": "claude", "role": "worker", "paneAlive": True, "pane": "%1",
+                                "turn": "idle", "shell": False, "session_id": "s1", "launchedAt": 0}, **kw))
+
+    def kinds(self, me=""):
+        return [(i["kind"], i["name"]) for i in fp.left(fp.scan(me))]
+
+    def test_nothing_runs(self):
+        self.lane()
+        self.assertEqual([], fp.scan(""))
+
+    def test_turns(self):
+        self.lane("A", turn="open")
+        self.lane("B", turn="dialog")
+        self.lane("C", turn="unknown", cli="agy")
+        self.lane("D")
+        self.lane("E", paneAlive=False, turn="open")
+        self.assertEqual([("turn", "A"), ("dialog", "B"), ("unknown", "C")], self.kinds())
+
+    def test_a_turn_nobody_reports_is_not_idle(self):
+        self.lane("A", turn=None)
+        self.assertEqual([("unknown", "A")], self.kinds())
+
+    def test_the_callers_own_turn_does_not_count(self):
+        self.lane("ROUTE", role="route", turn="open", shell=True)
+        self.lane("A", turn="open")
+        self.assertEqual([("turn", "A")], self.kinds("ROUTE"))
+
+    def test_background_command_of_a_lane_whose_turn_ended(self):
+        self.lane("A", shell=True)
+        self.assertEqual([("background", "A")], self.kinds())
+
+    def test_a_desk_that_only_watches_is_a_note(self):
+        import fleet_bg_tasks
+        d = os.path.join(self.st, "ch", "projects", "p")
+        os.makedirs(d)
+        open(os.path.join(d, "s1.jsonl"), "w").close()
+        self.lane("INBOX", role="inbox", shell=True)
+        with mock.patch.dict(os.environ, {"FLEET_CLAUDE_HOME": os.path.join(self.st, "ch")}):
+            with mock.patch.object(fleet_bg_tasks, "live", lambda *a, **k: [{"tool": "Monitor"}]):
+                self.assertEqual(([], ["monitor"]), (self.kinds(), [i["kind"] for i in fp.scan("")]))
+            with mock.patch.object(fleet_bg_tasks, "live", lambda *a, **k: [{"tool": "Monitor"}, {"tool": "Bash"}]):
+                self.assertEqual([("background", "INBOX")], self.kinds())
+            with mock.patch.object(fleet_bg_tasks, "live", lambda *a, **k: []):
+                self.assertEqual([("background", "INBOX")], self.kinds())
+
+    def test_typed_text_is_named_never_shown(self):
+        self.patch(mesh, "draft_reason", lambda s, x, y: "typed text in the input")
+        self.patch(mesh, "_read_screen", lambda pane: ("> my secret words", 3, 0, False))
+        self.lane("A")
+        out = fp.scan("")
+        self.assertEqual([("typed", "A")], [(i["kind"], i["name"]) for i in out])
+        self.assertNotIn("secret", json.dumps(out))
+
+    def test_a_source_that_cannot_be_read_is_not_safe(self):
+        self.patch(fp, "_facts", lambda: 1 / 0)
+        self.assertEqual([("unreadable", "the lanes")], self.kinds())
+        self.put("browser-jobs/jobs.json", "{")
+        self.assertIn(("unreadable", "browser jobs"), self.kinds())
+
+    def test_open_sign_in_and_held_auth_lock(self):
+        import fleet_auth as au
+        self.put("auth/slot.json", {"id": "SI-7", "at": au.now_iso(), "by": "AUTH", "for": "W1"})
+        self.assertEqual([("sign-in", "SI-7")], self.kinds())
+        os.unlink(os.path.join(self.st, "auth", "slot.json"))
+        with open(os.path.join(self.st, "auth", ".lock"), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assertEqual([("auth-lock", "auth-lock")], self.kinds())
+        self.assertEqual([], self.kinds())
+
+    def test_a_sign_in_slot_that_cannot_be_read(self):
+        self.put("auth/slot.json", "{")
+        self.assertEqual("sign-in", self.kinds()[0][0])
+
+    def test_an_expired_sign_in_is_a_note(self):
+        self.put("auth/slot.json", {"id": "SI-7", "at": "2020-01-01T00:00:00Z"})
+        self.assertEqual([], self.kinds())
+
+    def test_test_slot_and_its_queue(self):
+        tool = [sys.executable, os.path.join(KIT, "bin", "fleet-test-slot")]
+        ps = []
+
+        def stop():
+            for p in ps:
+                p.terminate()
+                p.wait()
+        self.addCleanup(stop)
+        for h in ("lane-a", "lane-b"):
+            ps.append(subprocess.Popen(tool + ["run", "--slots", "1", "--holder", h, "--", "sleep", "60"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            end = time.time() + 20
+            while time.time() < end and ("lane-" + h[-1]) not in str(self.kinds()):
+                time.sleep(0.05)
+        self.assertEqual([("test-slot", "lane-a"), ("test-queue", "lane-b")], self.kinds())
+
+    def test_running_schedule_job(self):
+        job = sorted(sch.JOBS)[0]
+        p = self.put("schedule/x", "")
+        os.unlink(p)
+        with open(sch.path(job + ".lock"), "a+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assertEqual([("job", job)], self.kinds())
+
+    def test_browser_job(self):
+        self.put("browser-jobs/jobs.json", {"jobs": [{"id": "B1", "state": "running", "from": "W1"},
+                                                     {"id": "B2", "state": "waiting"}]})
+        self.assertEqual([("browser-job", "B1")], self.kinds())
+
+    def test_side_run(self):
+        import fleet_side
+        me = os.getpid()
+        with open(self.put("side.jsonl", ""), "w"):
+            pass
+        self.patch(fleet_side, "rows", lambda parent=None: [{"id": "S1", "status": "running", "pid": me, "parent": "W1"},
+                                                            {"id": "S2", "status": "done"},
+                                                            {"id": "S3", "status": "running", "pid": 1}])
+        self.patch(fleet_side, "whose", lambda r, t=None: False if r["id"] == "S3" else None)
+        self.assertEqual([("side", "S1")], self.kinds())
+
+    def test_lifecycle_commands_and_gates(self):
+        self.put("moves/W1/transaction.json", {})
+        self.put("release-gate/abc123.lock", "%d\n" % os.getpid())
+        self.put("release-gate/dead.lock", "99999999\n")
+        lock = self.put("move-locks/P1.lock", "")
+        os.makedirs(os.path.join(self.st, "locks"), exist_ok=True)
+        os.symlink(str(os.getpid()), os.path.join(self.st, "locks", "desks-layout"))
+        with open(lock) as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assertEqual({("command", "P1"), ("move", "W1"), ("command", "desks"), ("release-gate", "abc123.lock")},
+                             set(self.kinds()))
+        self.assertNotIn(("command", "P1"), self.kinds())
+
+    def test_keys_being_typed_into_a_lane(self):
+        self.put("wake/x", "")
+        with mesh._PaneLock("%1"):
+            self.assertEqual("typing", self.kinds()[0][0])
+        lock = self.put("goal-wait/.W1.lock", "")
+        with open(lock) as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assertEqual([("goal-rearm", "W1")], self.kinds())
+        self.assertEqual([], self.kinds())
+
+    def test_a_send_under_way(self):
+        import fleet_outbox as ob
+        od = os.path.join(self.st, "outbox")
+        os.makedirs(od)
+        self.patch(ob, "ODIR", od)
+        self.patch(ob, "load_ledger", lambda: {"O1": {"sendSnapshot": "x"}, "O2": {"state": "staged"}, "O3": {"sendSnapshot": "old"}})
+        self.patch(ob, "snapshot_active", lambda m: m["sendSnapshot"] == "x")
+        self.patch(ob, "Locked", lambda *a: contextlib.nullcontext())
+        self.assertEqual([("send", "O1")], self.kinds())
+
+
+class Pushes(Base):
+    def test_a_push_in_a_lanes_process_tree(self):
+        ps = "\n".join(["10 1 claude --resume s1 how do I git push this", "11 10 /bin/zsh -c cd x && git push origin b",
+                        "12 11 git push origin b", "20 1 claude", "21 20 python3 train.py", "30 1 git push elsewhere",
+                        "40 1 claude", "41 40 git -C /r status", "50 1 claude", "51 50 gh release create v1"])
+        self.patch(mesh, "_run", lambda argv, *a, **k: (True, "%1 10\n%2 20\n%4 40\n%5 50"))
+        self.patch(fp, "_lines", lambda *a, **k: ps)
+        fs = [{"name": n, "pane": p} for n, p in (("A", "%1"), ("B", "%2"), ("D", "%4"), ("E", "%5"))]
+        out = fp._pushes(mesh, fs)
+        self.assertEqual([("publish", "A"), ("publish", "E")], [(i["kind"], i["name"]) for i in out])
+
+    def test_forms(self):
+        for t in ("git push", "git -C /r push -u o b", "npm publish --provenance", "sh -c 'gh release upload v1 a'"):
+            self.assertTrue(fp.PUSHES.search(t), t)
+        for t in ("git pull", "git log --grep=push", "git stash list", "gh release view v1", "npm run publish-docs"):
+            self.assertFalse(fp.PUSHES.search(t), t)
+
+
+class Commands(Base):
+    def setUp(self):
+        super().setUp()
+        self.items = []
+        self.patch(fp, "scan", lambda me=None: list(self.items))
+        self.fake_lanes()
+
+    def busy(self, name="W1", kind="turn"):
+        self.items = [fp.item(kind, name, "%s is in the middle of a turn" % name)]
+
+    def test_safe(self):
+        rc, out = self.run_cmd("pause", "--reason", "new RAM")
+        self.assertEqual(0, rc, out)
+        self.assertRegex(out, r"(?m)^SAFE: ")
+        self.assertEqual(("paused", "new RAM"), (fp.read()["phase"], fp.read()["reason"]))
+
+    def test_not_safe_names_what_is_left_and_stays_paused(self):
+        self.busy()
+        t = time.time()
+        rc, out = self.run_cmd("pause", "--wait", "1s")
+        self.assertEqual(3, rc)
+        self.assertGreaterEqual(time.time() - t, 1)
+        self.assertRegex(out, r"(?m)^NOT SAFE: ")
+        self.assertNotRegex(out, r"(?m)^SAFE: ")
+        self.assertIn("LEFT turn: W1", out)
+        self.assertEqual("draining", fp.read()["phase"])
+
+    def test_the_gate_is_shut_before_it_looks(self):
+        seen = []
+        self.patch(fp, "scan", lambda me=None: seen.append(fp.reason()) or [])
+        self.run_cmd("pause", "--wait", "0")
+        self.assertTrue(seen and all(seen))
+
+    def test_it_waits_for_work_to_end(self):
+        self.busy()
+        n = []
+
+        def scan(me=None):
+            n.append(1)
+            return self.items if len(n) < 4 else []
+        self.patch(fp, "scan", scan)
+        self.assertEqual(0, self.run_cmd("pause", "--wait", "20s")[0])
+
+    def test_one_clean_look_is_not_enough(self):
+        got = [[], [fp.item("turn", "W1", "x")]]
+        self.patch(fp, "scan", lambda me=None: got.pop(0) if got else [fp.item("turn", "W1", "x")])
+        self.assertEqual(3, self.run_cmd("pause", "--wait", "0")[0])
+
+    def test_working_lanes_are_told_once_and_not_woken(self):
+        self.busy()
+        self.run_cmd("pause", "--wait", "0")
+        self.run_cmd("pause", "--wait", "0")
+        self.assertEqual(1, len(self.rows("W1")))
+        self.assertIn("fleet-goal wait", self.rows("W1")[0]["text"])
+        self.assertEqual(([], []), (self.wakes, fp.held()))
+
+    def test_no_tell(self):
+        self.busy()
+        self.run_cmd("pause", "--wait", "0", "--no-tell")
+        self.assertEqual([], self.rows("W1"))
+
+    def test_twice_keeps_the_first(self):
+        self.run_cmd("pause", "--wait", "0", "--reason", "one")
+        first = fp.read()["since"]
+        rc, out = self.run_cmd("pause", "--wait", "0", "--reason", "two")
+        self.assertEqual((0, first, "one"), (rc, fp.read()["since"], fp.read()["reason"]))
+        self.assertIn("already", out)
+
+    def test_resume_twice(self):
+        self.run_cmd("pause", "--wait", "0")
+        self.assertEqual(0, self.run_cmd("resume")[0])
+        rc, out = self.run_cmd("resume")
+        self.assertEqual(0, rc)
+        self.assertIn("not paused", out)
+
+    def test_resume_after_a_pause_that_died_halfway(self):
+        self.pause(phase="draining")
+        self.put("pause.json.tmp.1", "{")
+        self.assertEqual(0, self.run_cmd("resume")[0])
+        self.assertIsNone(fp.read())
+
+    def test_resume_of_a_damaged_pause_keeps_the_file_aside(self):
+        self.put("pause.json", "{oops")
+        rc, out = self.run_cmd("resume")
+        self.assertEqual((0, None), (rc, fp.read()), out)
+        self.assertTrue([n for n in os.listdir(self.st) if n.startswith("pause.json.damaged-")])
+
+    def test_resume_delivers_what_waited_and_starts_the_schedule(self):
+        self.run_cmd("pause", "--wait", "0")
+        mesh.deliver("ROUTE", "W1", "m")
+        got = []
+        self.patch(fp, "_lines", lambda argv, **k: got.append(argv) or "schedule: started")
+        rc, out = self.run_cmd("resume")
+        self.assertEqual(["W1"], self.wakes)
+        self.assertIn("schedule: started", out)
+        self.assertEqual("ensure", got[0][-1])
+
+    def test_a_resume_during_the_wait_ends_the_pause_command(self):
+        def scan(me=None):
+            fp.lift()
+            return [fp.item("turn", "W1", "x")]
+        self.patch(fp, "scan", scan)
+        rc, out = self.run_cmd("pause", "--wait", "30s")
+        self.assertEqual(1, rc)
+        self.assertFalse(fp.on())
+        self.assertNotRegex(out, r"(?m)^SAFE")
+
+    def test_dry_run_changes_nothing(self):
+        self.run_cmd("pause", "--wait", "0")
+        self.assertIn("would", self.run_cmd("resume", "--dry-run")[1])
+        self.assertTrue(fp.on())
+
+    def test_json(self):
+        self.busy()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = fp.main(["pause", "--wait", "0", "--json"])
+        d = json.loads(out.getvalue())
+        self.assertEqual((3, False, "W1"), (rc, d["safe"], d["left"][0]["name"]))
+
+    def test_status(self):
+        self.assertIn("not paused", self.run_cmd("pause", "status")[1])
+        self.busy()
+        self.pause()
+        rc, out = self.run_cmd("pause", "status")
+        self.assertEqual(0, rc)
+        self.assertIn("PAUSED", out)
+        self.assertIn("NOT SAFE", out)
+
+    def test_ls_line_and_leftover_markers_on_a_tick(self):
+        self.assertEqual("", self.run_cmd("ls-line")[1])
+        self.pause()
+        mesh.deliver("ROUTE", "W1", "m")
+        self.assertIn("PAUSED", self.run_cmd("ls-line")[1])
+        self.assertIn("1 lane", self.run_cmd("tick")[1])
+        self.assertEqual([], self.wakes)
+        os.unlink(fp.path())  # a resume that died right after this
+        self.run_cmd("tick")
+        self.assertEqual((["W1"], []), (self.wakes, fp.held()))
+
+
+class Pane(Base):
+    def test_both_views_show_it(self):
+        import fleet_info_views as v
+        self.assertIsNone(v.paused_line())
+        self.pause()
+        self.assertIn("PAUSED", v.paused_line())
+        m = {"lanes": [], "glance": {}, "pausedLine": v.paused_line()}
+        import fleet_info_glance as gl
+        self.assertIn("PAUSED", "\n".join(str(getattr(x, "text", x)) for x in gl.lines(m, 100)) if hasattr(gl, "lines")
+                      else "\n".join(getattr(x, "text", str(x)) for x in gl._glance(m, 100, {}, None, {"work": 5, "wait": 5})))
+
+
+class Damaged(Base):
+    """A half-written pause.json holds everything back, and no reader breaks on it."""
+    TEXTS = ("", "{", "[]", "null", '{"on": true}', '{"since": 5}', "\x00", "[" * 100000)
+
+    def test_every_part(self):
+        self.fake_lanes()
+        for i, text in enumerate(self.TEXTS):
+            self.put("pause.json", text)
+            label = text[:12]
+            self.assertIn("can't be read", fp.line(), label)
+            self.assertIn("held", mesh.deliver("a", "W1", "note %d" % i), label)
+            self.assertIn("paused", sch.blocked(), label)
+            code, out = self.run_cmd("pause", "status")[:2]
+            self.assertEqual(0, code, label)
+            self.assertIn("The pause file is damaged, so the fleet counts as paused", out, label)
+        self.assertEqual([], self.wakes + self.reopens)
+
+    def test_a_link_to_nowhere_and_a_directory(self):
+        p = os.path.join(self.st, "pause.json")
+        os.symlink(os.path.join(self.st, "nowhere"), p)
+        self.assertIn("can't be read", fp.reason())
+        self.assertEqual(0, self.run_cmd("resume")[0])
+        self.assertIsNone(fp.reason())
+        os.mkdir(p)
+        self.assertIn("can't be read", fp.reason())
+        self.assertEqual(0, self.run_cmd("resume")[0])
+        self.assertIsNone(fp.reason())
+
+    def test_pause_on_top_writes_a_good_one(self):
+        self.put("pause.json", "{")
+        self.patch(fp, "scan", lambda me=None: [])
+        self.assertEqual(0, self.run_cmd("pause", "--wait", "0")[0])
+        self.assertTrue(fp.read()["since"])
+
+
+if __name__ == "__main__":
+    unittest.main()

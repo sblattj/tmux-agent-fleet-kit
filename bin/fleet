@@ -101,6 +101,12 @@
 #                                                       #644, #652, #659); --watch on a terminal takes keys: 1-5/tab, j/k, enter, ?
 #                                                       and re-execs itself on a new kit (#813); --restart respawns the info panes,
 #                                                       --after-update (run by fleet update) only those on an older kit
+#   fleet pause [--wait 15m] [--reason TEXT] [--no-tell] [--json]
+#                                                       hold the whole fleet still: nothing new starts, no timer fires, messages
+#                                                       wait in their inbox; waits for running work, then says SAFE (exit 0) or
+#                                                       NOT SAFE (exit 3) with what is left; kills nothing (lib/fleet_pause.py, #1053)
+#   fleet pause status [--json]                         paused or not, what still runs, whose messages wait; any role
+#   fleet resume [--dry-run]                            ends the pause; each lane that had a message gets one pointer to it
 #   fleet night on|off|status [--json]                  night mode: night desks off, idle pr-loop lanes parked, auto off,
 #                                                       every model kept; off brings back what on took (lib/fleet_night.py, #269)
 #   fleet overnight [--until TIME] [--json]             what works before --until (next 08:00): desks, lanes, table, timers,
@@ -456,6 +462,10 @@ lane_index() { # the first window index from LANE_MIN_INDEX that no window in $S
     awk -v m="$LANE_MIN_INDEX" '{u[$1]=1} END {i=m; while (i in u) i++; print i}'
 }
 flog() { mkdir -p "$STATE/log"; printf '%s %s\n' "$(now)" "$*" >> "$STATE/log/fleet.log"; }
+is_paused() { [ -e "$STATE/pause.json" ] || [ -L "$STATE/pause.json" ]; }  # issue #1053: lib/fleet_pause.py
+pause_role() { # verb : role_guard, and who to ask (issue #1053)
+  case "${FLEET_ROLE:-}" in ""|route) ;; *) die "role $FLEET_ROLE can't $1 the fleet: ROUTE runs it, so pass the request to ROUTE (fleet pause status is open to every role)" ;; esac
+}
 role_guard() { # verb : only an unset FLEET_ROLE (the human) or ROUTE may do lane lifecycle
   case "${FLEET_ROLE:-}" in ""|route) ;; *) die "role $FLEET_ROLE can't $1" ;; esac
 }
@@ -3669,6 +3679,7 @@ cmd_ls() {
   cost_ls_line
 }
 cost_ls_line() { # issue #147: the cost-mode footer of fleet ls (`cost mode: on (...)`); the mode off prints nothing
+  ! is_paused || FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_pause.py" ls-line 2>/dev/null || echo "PAUSED (fleet pause status says more)"  # issue #1053
   FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_cost_mode.py" ls-line 2>/dev/null || true
   FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_night.py" ls-line 2>/dev/null || true  # issue #269: `night mode: on (...)`
 }
@@ -3942,7 +3953,7 @@ esac
 # issue #680: which tmux server is the fleet's (its own -L socket, or an old fleet's default one). Refused when both hold
 # the fleet session, except for the commands that diagnose it.
 case $sub in
-  doctor|tmux-socket|help|-h|--help) fleet_tmux_socket_resolve || { SOCKET=; export FLEET_TMUX_SOCKET_SPLIT=1; } ;;
+  doctor|tmux-socket|pause|resume|help|-h|--help) fleet_tmux_socket_resolve || { SOCKET=; export FLEET_TMUX_SOCKET_SPLIT=1; } ;;
   *) fleet_tmux_socket_resolve || exit 1 ;;
 esac
 # issue #790: while fleet tmux-socket restart holds lane starts, only its own restore starts lanes or desks; a dry run
@@ -3957,6 +3968,25 @@ if [ -d "$STATE/locks/tmux-restart" ]; then
              || { printf 'FAIL %s: %s\n' "$sub" "$hold_why" >&2; exit 1; } ;;
       esac ;;
   esac
+fi
+# issue #1053: while the fleet is paused nothing that starts an agent, or gives one a turn, runs. Not even for ROUTE:
+# fleet resume first. A dry run and a help text pass; a reopen for a message is held (the message waits in the inbox)
+if is_paused; then
+  pause_verb=
+  case "$sub:${1:-}" in
+    launch:*|reopen:*|restore:*|start:*|move:*|update:*|bootstrap:*) pause_verb=$sub ;;
+    desks:up|desks:on|desks:restart|desks:move|night:off|pr-loop:start|pr-loop:sweep|account-rollover:run|side:start|side:run|browser-job:request|tmux-socket:move|tmux-socket:restart)
+      pause_verb="$sub $1" ;;
+    acp:*) case ${2:-} in prompt|handoff) pause_verb="acp $2" ;; esac; [ "${1:-}" != handoff ] || pause_verb="acp handoff" ;;
+    goal-rearm:*|resume-dialog:answer) pause_verb=$sub ;;
+    import:*) case " $* " in *" --apply "*) pause_verb="import --apply" ;; esac ;;
+  esac
+  case " $* " in *" --dry-run "*|*" --help "*|*" -h "*|*" --check "*|*" --native-script "*) pause_verb= ;; esac
+  if [ -n "$pause_verb" ]; then
+    hold_msg=; case " $* " in *" --for-message "*) hold_msg=--for-message ;; esac
+    hold_why=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_pause.py" check $hold_msg) \
+      || { printf 'FAIL %s: %s\n' "$pause_verb" "${hold_why:-the fleet is paused: nothing new starts until fleet resume}" >&2; exit 1; }
+  fi
 fi
 case $sub in
   launch) cmd_launch "$@" ;;
@@ -4028,6 +4058,10 @@ case $sub in
   roles) exec python3 "$ROOT/lib/fleet_roles.py" "$@" ;;  # issue #143: the box's per-role settings file (roles.toml): path|show|get|check|claude-window|mcp-deny
   night) case ${1:-} in status|ls-line|''|-h|--help|help) ;; *) role_guard "night ${1:-}" ;; esac  # issue #269
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_night.py" "$@" ;;
+  pause) case ${1:-} in status|-h|--help|help) ;; *) pause_role pause ;; esac  # issue #1053
+    exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_pause.py" pause "$@" ;;
+  resume) case ${1:-} in -h|--help|help) ;; *) pause_role resume ;; esac
+    exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_pause.py" resume "$@" ;;
   cost-mode) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_cost_mode.py" "$@" ;;  # issue #147: cost saving preset on|off|status
   artifact-tool) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_artifact_tool.py" "$@" ;;  # issue #976: the Artifact tool in Claude lanes on|off|status
   cost) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_cost_doctor.py" "$@" ;;  # issue #853: fleet cost doctor, read-only

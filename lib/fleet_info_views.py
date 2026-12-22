@@ -994,10 +994,10 @@ class LanesView(BurnView):
             at = next((i for i, ln in enumerate(out) if getattr(ln, "kind", "") in ("park", "park-wait", "park-old")),
                       len(out))
             out = out[:at] + block + out[at:]
-        down = desk_down_line(m)
-        if down:  # issue #995: on top, no item, so the selection never lands on it
-            import fleet_burn_pane as bp
-            out = [bp.tag("file-bad", fit(down, width))] + out
+        for top in (desk_down_line(m), m.get("pausedLine")):  # issue #1053: the pause above everything else
+            if top:  # issue #995: on top, no item, so the selection never lands on it
+                import fleet_burn_pane as bp
+                out = [bp.tag("file-bad", fit(top, width))] + out
         return out or [Row("  no lanes (or lane rows switched off: info_pieces_off)")]
 
     def detail_lines(self, m, sel, width):
@@ -1486,6 +1486,12 @@ def desks_down(now):
     return down
 
 
+def paused_line():
+    """Issue #1053: the PAUSED line of a paused fleet (lib/fleet_pause.py), else None. Never switched off."""
+    import fleet_pause
+    return fleet_pause.line() if fleet_pause.on() else None
+
+
 def desk_down_line(m):
     """The DESKS DOWN line, "" while no desk is down: the reason when it is one desk, every name when more. One line,
     so a short pane keeps its lanes and totals."""
@@ -1506,6 +1512,7 @@ def info(m, now):
     that fails is named in m["errors"], and the rest still reads (issue #991)."""
     on, parts = pieces.enabled(), errors.Parts(m.setdefault("errors", []))
     m["on"] = on
+    m["pausedLine"] = parts.run("pause", paused_line, "PAUSED ?  fleet pause status could not be read")
     m["laneOrder"] = parts.run("lane order", pieces.lane_order)
     m["outbox"] = parts.run("outbox", lambda: outbox_rows(now)) if {"outboxrows", "outboxdetail"} & set(on) else []
     m["callsView"], m["callsError"] = calls_model() if {"callrows", "calldetail", "header2"} & set(on) else (

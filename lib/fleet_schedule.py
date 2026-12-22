@@ -346,7 +346,7 @@ def run_job(job):
             return 1
         # A job interpreter can reach this point after stop already returned.
         # Once we pass this check, stop must wait for our lock.
-        if stopping or os.path.exists(hold):
+        if stopping or os.path.exists(hold) or mesh.paused():  # issue #1053: not started, so it is still due after a pause
             return 0
         rec = read(job + ".json")
         most, began = limit(job), time.time()
@@ -443,7 +443,8 @@ def blocked():
         return "waits: fleet update has not retired %s yet" % ", ".join(left)
     if os.path.exists(path("hold")):
         return "stopped: fleet schedule start brings it back"
-    return None
+    why = mesh.paused()  # issue #1053; the supervisor ends on it, fleet resume starts it again
+    return "waits: %s" % mesh.PAUSED if why else None
 
 
 def poll_is_set_up():
