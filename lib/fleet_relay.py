@@ -2054,7 +2054,7 @@ def removed_peers():
 
 
 def without_removed(cfg):
-    """cfg without a peer that was removed after cfg was read; cfg itself when there is none."""
+    """Drop removed peers and refresh the permissions of peers rejoined with the same key."""
     gone = removed_peers()
     if not any(name in cfg["peers"] for name in gone):
         return cfg
@@ -2065,8 +2065,7 @@ def without_removed(cfg):
     lost = {n for n, p in cfg["peers"].items() if n in gone and (n not in now or now[n]["pub"] != p["pub"])}
     # A same-key rejoin may have narrower permissions than the round began with.
     peers = {n: now[n] if n in gone else p for n, p in cfg["peers"].items() if n not in lost}
-    if peers == cfg["peers"]:
-        return cfg
+    # DefaultAllow compares equal to a fixed desk list even when it grants extra live lanes.
     return dict(cfg, peers=peers,
                 renamed_peers={old: rec for old, rec in (cfg.get("renamed_peers") or {}).items()
                                if resolve_peer(cfg, old) not in lost})

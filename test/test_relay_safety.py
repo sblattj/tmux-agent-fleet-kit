@@ -773,7 +773,7 @@ class TestRemoveAPeer(TwoSides):
                 json.dump(doc, f)
             self.assertNotIn("bravo", relay.without_removed(old)["peers"])
             now = relay.load_config()
-            self.assertIs(relay.without_removed(now), now)
+            self.assertEqual(relay.without_removed(now), now)
 
     def test_a_message_queued_for_the_name_that_came_back_is_never_sealed_for_the_old_key(self):
         with self.at(self.a):
@@ -785,6 +785,21 @@ class TestRemoveAPeer(TwoSides):
             with self.assertRaises(relay.RelayError):
                 relay._send_item(old, item, FakeClient(self.relay, TOKEN_A), relay.relay_key(old))
         self.assertEqual(self.relay.sent, [])
+
+    def test_default_to_explicit_desks_after_rejoin(self):
+        doc = self.config()
+        del doc["peers"]["bravo"]["allow"]
+        with self.at(self.a):
+            with open(relay.config_path(), "w") as f:
+                json.dump(doc, f)
+            old = relay.load_config()
+            self.assertIn("cx", old["peers"]["bravo"]["allow"])
+            self.gone()
+            doc["peers"]["bravo"]["allow"] = relay._desk_names()
+            with open(relay.config_path(), "w") as f:
+                json.dump(doc, f)
+            self.assertNotIn("cx", relay.load_config()["peers"]["bravo"]["allow"])
+            self.assertNotIn("cx", relay.without_removed(old)["peers"]["bravo"]["allow"])
 
     def test_same_key_rejoin_uses_new_permissions_during_receive(self):
         self.from_bravo(self.msg("late", 1), pump=False)
