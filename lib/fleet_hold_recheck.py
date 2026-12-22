@@ -10,11 +10,13 @@ in its goal file and parks. If ROUTE misses the message that should answer it, t
                                 "RECHECK R<n> <lane>: <reason> (<age>)" line per due hold, and DECIDE at most one
                                 "HOLDS-DUE <n> ..." digest line naming them (issue #781: one line per hold to
                                 DECIDE flooded its inbox). Both are plain lines that wake a live desk and reopen
-                                nothing. A hold whose wait is dead is never sent: a retired lane (status done, archived
+                                nothing. Only a hold's first reminder wakes ROUTE: repeats are written to its
+                                inbox with no wake until 6h after the last one that woke it (issue #1041); a message
+                                with any hold due a wake wakes it, and a wake that failed does not count. A hold whose wait is dead is never sent: a retired lane (status done, archived
                                 or retired), a hold whose own blocks are all in done[], or a pr-loop goal
                                 (prLoop.key) whose loop is done (its PR merged or closed). At most once per hold per
-                                2h; the last send of each hold is kept in $FLEET_STATE/hold-recheck.json. Prints one
-                                line per send.
+                                2h; $FLEET_STATE/hold-recheck.json keeps each hold's last send and the last one that
+                                woke ROUTE. Prints one line per send.
                                 A hold on someone outside the fleet (`fleet-goal wait --on outside`, issue #962: a PR
                                 author's push, a person's reply) is never sent: ROUTE cannot answer it.
   fleet_hold_recheck.py queue   who waits on each resource (--resource KEY), oldest first, one line per resource, then
@@ -32,6 +34,7 @@ import fleet_mesh as mesh  # noqa: E402
 from fleet_probe import to_epoch  # noqa: E402
 
 RECHECK_AFTER = 2 * 3600  # a hold this old is rechecked, and again at most every RECHECK_AFTER
+WAKE_AFTER = 6 * 3600  # repeats of a hold that woke ROUTE stay quiet this long (issue #1041)
 OPEN = ("open", "waiting", "pending")
 HOLD_ON = ("ROUTE", "outside")  # bin/fleet-goal HOLD_ON; outside holds are listed, never sent (issue #962)
 DESK_ROLES = ("route", "decide", "watch", "learn", "auth", "browse", "listen", "outbox", "inbox")
@@ -126,6 +129,17 @@ def dead_wait(g, hold, loops):
     return None
 
 
+def _stamps(v):
+    """(last send, last send that woke ROUTE) of a hold-recheck.json value, None when unknown. A bare number is from a
+    kit that woke ROUTE on every send (before #1041)."""
+    num = (int, float)
+    if isinstance(v, num):
+        return v, v
+    if isinstance(v, list) and len(v) == 2:
+        return tuple(x if isinstance(x, num) else None for x in v)
+    return None, None
+
+
 def queues(hs):
     """resource -> its holds, oldest first (FIFO)."""
     q = {}
@@ -185,27 +199,30 @@ def _send_locked(state, now):
         if h.get("on") == "outside":  # issue #962: ROUTE cannot answer it; never sent, never kept in the throttle file
             continue
         key = "%s:%s:%s" % (h["lane"], h["id"], int(h["at"]) if h["at"] is not None else "?")
-        last = seen.get(key)
-        if isinstance(last, (int, float)):
-            keep[key] = last
+        last, woke = _stamps(seen.get(key))
+        if key in seen:
+            keep[key] = seen[key]
         if h.get("dead") or h["age"] is None or h["age"] < RECHECK_AFTER:
             continue
-        if isinstance(last, (int, float)) and now - last < RECHECK_AFTER:
+        if last is not None and now - last < RECHECK_AFTER:
             continue
-        due.append((key, h, line(h, qs)))
+        due.append((key, h, line(h, qs), woke))
     sent = []
     if due:  # issue #781: one message to ROUTE, one digest line to DECIDE, however many holds are due
-        text = "\n".join(t for _, _, t in due)
+        text = "\n".join(t for _, _, t, _ in due)
+        # issue #1041: one hold never woken, or not for WAKE_AFTER, wakes ROUTE; the repeats beside it ride that wake
+        loud = any(woke is None or now - woke >= WAKE_AFTER for _, _, _, woke in due)
         try:
-            mesh.deliver("fleet", mesh.orch_name(), text, reopen=False)
+            result = mesh.deliver("fleet", mesh.orch_name(), text, reopen=False, record_only=not loud)
         except Exception as e:  # noqa: BLE001 a failed send is retried at the next tick (no throttle stamp)
             mesh.log("hold recheck to %s not written: %s (%s)" % (mesh.orch_name(), text.replace("\n", " | "), e))
         else:
-            for key, _, t in due:
-                keep[key] = now
+            woken = loud and mesh.wake_landed(result)
+            for key, _, t, woke in due:
+                keep[key] = [now, now if woken else woke]
                 sent.append(t)
                 mesh.log("tick: " + t)
-            dg = digest([h for _, h, _ in due])
+            dg = digest([h for _, h, _, _ in due])
             try:
                 # #920 (Q1345): passive, an inbox row with no wake; DECIDE has nothing to act on (ROUTE has the holds)
                 mesh.deliver("fleet", mesh.desk_name(), dg, record_only=True)

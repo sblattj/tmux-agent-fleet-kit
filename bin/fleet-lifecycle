@@ -2587,9 +2587,9 @@ PYH
     *) FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_desk_adopt.py" warn || true ;;
   esac
   # issue #713: a hold on ROUTE (fleet-goal wait --on ROUTE) 2h old, parked lane or not, goes to ROUTE as
-  # RECHECK R<n> <lane>: <reason> (<age>), at most once per hold per 2h, all due holds in one message; DECIDE gets one
-  # HOLDS-DUE digest line; dead waits (retired, PR merged or closed, blocks all done) are skipped (#781); on stderr, so
-  # --json stays JSON
+  # RECHECK R<n> <lane>: <reason> (<age>), at most once per hold per 2h (a repeat wakes only every 6h, #1041), all due
+  # holds in one message; DECIDE gets one HOLDS-DUE digest line; dead waits (retired, PR merged or closed, blocks all
+  # done) are skipped (#781); on stderr, so --json stays JSON
   FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_hold_recheck.py" send >&2 || flog "tick: hold recheck failed"
   fi
   pyh tick ${rest[@]+"${rest[@]}"}

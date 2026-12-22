@@ -1306,6 +1306,16 @@ def wake_result(prefix, frm, to, how, ok, detail):
     return "%sdelivered %s -> %s (inbox written; wake via %s FAILED: %s)" % (prefix, frm, to, how, detail)
 
 
+def wake_landed(result):
+    """Issue #1041: True when a deliver() result says the lane was woken: the wake went through, or a typed one is left
+    to a running waker (or was skipped as already read). False for a failed or held wake, or none at all."""
+    if result.endswith(" ok)"):
+        return "(inbox + wake via " in result
+    if "(inbox written; typed wake skipped" in result:
+        return True
+    return "(inbox written; typed wake deferred" in result and "retrying" in result
+
+
 # ---------------------------------------------------------------- typed wakes that never splice
 #
 # A typed wake (`tmux send-keys`) must never land in text a human is typing. Before typing, the pane must show an
