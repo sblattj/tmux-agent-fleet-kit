@@ -660,6 +660,50 @@ class Ends(Hand):
             rc, out = self.say("confirm sent %s" % n)
         self.assertEqual(rc, 0, out)
 
+    def test_08_not_sent_immediately_after_copy(self):
+        self.draft("a")
+        n = self.shown("a")[0]
+        self.fleet("copy", "a", desk="decide")
+        self.answer(n, "not sent")
+        self.draft("b")
+        self.is_free("b")
+
+    def test_08_same_text_copied_to_two_threads(self):
+        for answer in ("sent", "not sent"):
+            with self.subTest(answer):
+                self.tearDown(), self.doCleanups(), self.setUp()
+                self.draft("a")
+                first = self.shown("a")[0]
+                self.fleet("copy", "a", desk="decide")
+                other = "19:other@thread.v2"
+                self.draft("a", thread=other)
+                second = self.shown("a")[0]
+                self.fleet("copy", "a", desk="decide")
+                self.draft("b")
+                self.is_held(first, "preview", "b")
+                self.answer(second, answer)
+                self.is_held(first, "preview", "b")
+                self.draft("c", thread=other)
+                self.is_free("c")
+                self.answer(first, "not sent")
+                self.is_free("b")
+
+    def test_08_copy_after_move_without_a_new_card(self):
+        self.draft("a")
+        first = self.shown("a")[0]
+        self.fleet("copy", "a", desk="decide")
+        other = "19:other@thread.v2"
+        self.draft("a", thread=other)
+        self.fleet("copy", "a", desk="decide")
+        self.draft("b", thread=other)
+        out = self.is_held("", "preview", "b")
+        second = out.split(" or not sent ")[0].split()[-1]
+        self.assertNotEqual(first, second)
+        self.answer(first, "not sent")
+        self.is_held(second, "preview", "b")
+        self.answer(second, "not sent")
+        self.is_free("b")
+
     def test_08_copied_dropped_or_edited(self):
         """A copy of a draft with a card, and of one that never had a card: the refusal gives the number to answer."""
         for card in (True, False):

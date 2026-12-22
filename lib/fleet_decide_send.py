@@ -690,7 +690,7 @@ def hold_route(words, found, number, arrived):
         return route("answer", h["id"], "sent" if arrived else "not-sent", "--attempt", h.get("attempt") or d["attempt"])
     if d and h["state"] in ("drafted", "stale", *READY) and type(d.get("number")) is int and d.get("version"):
         if arrived and d["state"] in ("approved", "expired", "waiting", "copy") or not arrived and (
-                d.get("sentAsk") or not any(x["own"] or x["asked"] for x in holds)):
+                d.get("sentAsk") or not any(x["own"] or x["asked"] or x["reason"] == "copied" for x in holds)):
             return tag(d)
     return route("hold-answer", h["id"], "sent" if arrived else "not-sent", "--hold", h["hold"])
 

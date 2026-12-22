@@ -89,6 +89,19 @@ def same_place(a, b):
     return True
 
 
+def same_target(a, b):
+    """Settling a hold needs a known match. Incomparable destinations block sends but cannot answer one another."""
+    for field in ("channel", "thread", "members"):
+        if a.get(field) or b.get(field):
+            return bool(a.get(field) and b.get(field)) and same_place(a, b)
+    return same_place(a, b)
+
+
+def current(r, m):
+    """The same draft ID can be reused for unchanged text in a different chat."""
+    return m.get("sha") == r.get("sha") and any(same_target(x, place(m)) for x in r["places"])
+
+
 def matches(row, digest, keys, where):
     return ((digest in row["hashes"] or bool(set(keys) & set(row["keys"])))
             and any(same_place(x, where) for x in row["places"]))
@@ -107,7 +120,7 @@ def path():
 def row_ok(r):
     return (isinstance(r, dict) and isinstance(r.get("key"), str) and isinstance(r.get("id"), str)
             and all(isinstance(r.get(k), list) for k in ("hashes", "keys", "places"))
-            and all(isinstance(x, dict) for x in r["places"]) and isinstance(r.get("card"), dict))
+            and bool(r["places"]) and all(isinstance(x, dict) for x in r["places"]) and isinstance(r.get("card"), dict))
 
 
 def load():
@@ -151,7 +164,7 @@ def status(r, m, journal):
     m = m or {}
     if r.get("answer") == SENT:
         return ENDED
-    if m.get("state") == "sent" and (m.get("sha") == r.get("sha") or r.get("attempt") and m.get("approval") == r["attempt"]):
+    if m.get("state") == "sent" and (current(r, m) or r.get("attempt") and m.get("approval") == r["attempt"]):
         return ENDED
     if r.get("answer") == NOT_SENT:
         return WATCH
@@ -162,7 +175,7 @@ def status(r, m, journal):
             if ends[-1]["outcome"] == ob.living.EARLIER_TEXT:
                 return ENDED
             return ENDED if ends[-1].get("outcomeBy") in ("adapter", ob.replies.STOPPED) else WATCH
-        if not any(x.get("used") for x in tries) and not (m.get("state") == ob.UNCLEAR and m.get("sha") == r.get("sha")):
+        if not any(x.get("used") for x in tries) and not (m.get("state") == ob.UNCLEAR and current(r, m)):
             return INACTIVE
     return HELD
 
@@ -187,6 +200,8 @@ def body_keys(m):
 
 def card_of(m):
     shown = m.get("sendPreview") or {}
+    if shown.get("what") and shown["what"] != ob.desk.what(m):
+        return {}  # the previous card named a different text or destination
     return {k: shown.get(k) for k in ("number", "letter", "version", "at")} if ob.desk.label(shown) else {}
 
 
@@ -196,7 +211,7 @@ def derived(d, rows, journal):
     for m in d.values():
         if m.get("orphan") or not m.get("sha"):
             continue
-        own = [r for r in rows if r["id"] == m["id"] and r.get("sha") == m["sha"]]
+        own = [r for r in rows if r["id"] == m["id"] and current(r, m)]
         if m.get("state") == ob.UNCLEAR:
             if any(status(r, m, journal) == HELD for r in own):
                 continue
@@ -224,7 +239,7 @@ def everything(d, journal=None):
 
 def labels(r, m):
     """The card labels that answer this hold; the first is the one to type. A draft shown again keeps the older ones."""
-    now = ob.desk.label((m or {}).get("sendPreview")) if m and m.get("sha") == r.get("sha") else None
+    now = ob.desk.label(card_of(m)) if m and current(r, m) else None
     return list(dict.fromkeys(x for x in (now, ob.desk.label(r["card"])) if x))
 
 
@@ -234,7 +249,7 @@ def put(d, m, reason, src, digest, attempt=None, since=None, hashes=(), keys=(),
     rows = load() if rows is None else rows
     old = [r for r in rows if r["id"] == m["id"] and (
         r.get("attempt") == attempt if attempt else
-        r["reason"] == reason and r.get("sha") == m.get("sha") and not r.get("attempt"))]
+        r["reason"] == reason and current(r, m) and not r.get("attempt"))]
     starts = [r["since"] for r in old if r.get("since") and status(r, m, journal) in (HELD, WATCH)]
     row = {"key": uuid.uuid4().hex, "id": m["id"], "sha": m.get("sha"), "hashes": sorted({digest, *hashes} - {None}),
            "keys": sorted({*_KEYS.get(digest, ()), *keys}), "places": [place(src)], "card": card_of(m),
@@ -278,9 +293,9 @@ def own(d, m, binding=None, journal=None):
     the human copied never blocks the draft it was copied from."""
     rows, journal = everything(d, journal)
     for r in rows:
-        if r["id"] != m["id"] or status(r, m, journal) != HELD or r["reason"] == "copied" and ob.desk.copied(m):
+        if r["id"] != m["id"] or status(r, m, journal) != HELD or r["reason"] == "copied" and current(r, m) and ob.desk.copied(m):
             continue
-        if covers(r, binding) if binding else r.get("sha") == m.get("sha"):
+        if covers(r, binding) if binding else current(r, m):
             return r
     return None
 
@@ -291,7 +306,7 @@ def refuse(d, m, binding, verb):
     rows, journal = everything(d)
     for r in rows:
         mine = r["id"] == m["id"]
-        if mine and (verb == "preview" or r["reason"] == "copied" and ob.desk.copied(m)):
+        if mine and (verb == "preview" or r["reason"] == "copied" and current(r, m) and ob.desk.copied(m)):
             continue
         if status(r, d.get(r["id"]), journal) != HELD or not covers(r, binding):
             continue
@@ -314,7 +329,7 @@ def press_state(d, mid):
     rows, journal = everything(d)
     m = d.get(mid) or {}
     for r in rows:
-        if r["id"] == mid and r.get("sha") == m.get("sha") and status(r, m, journal) == HELD and (
+        if r["id"] == mid and current(r, m) and status(r, m, journal) == HELD and (
                 r.get("open") or differs(r, journal)):
             return {"reason": r["reason"], "open": bool(r.get("open")), "differs": differs(r, journal)}
     return None
@@ -473,7 +488,7 @@ def answer_check(d, m, verb="answer"):
     not_open(d, m["id"], verb)
     rows, journal = everything(d)
     for r in rows:
-        if r["id"] == m["id"] and status(r, m, journal) == HELD and r.get("sha") == m.get("sha") and differs(r, journal):
+        if r["id"] == m["id"] and status(r, m, journal) == HELD and current(r, m) and differs(r, journal):
             label = labels(r, m)[0] if labels(r, m) else "N"
             e = ob.Fail("%s: OUTBOX read the press of %s back with other words, so something was posted; type sent %s, or "
                         "drop the draft and write a new text. Nothing changed" % (verb, m["id"], label))
@@ -486,7 +501,7 @@ def answered(d, m, by):
     rows, journal = everything(d)
     hit = False
     for r in rows:
-        if r["id"] != m["id"] or r.get("sha") != m.get("sha") or not (
+        if r["id"] != m["id"] or not current(r, m) or not (
                 status(r, m if m["state"] == ob.UNCLEAR else {}, journal) in (HELD, WATCH) or r.get("answer") == SENT):
             continue
         if r.get("open") or differs(r, journal):
@@ -515,7 +530,7 @@ def cmd_hold_answer(a):
         r = next((x for x in rows if x["key"] == a.hold and x["id"] == a.id), None)
         if not r or status(r, m, journal) != HELD:
             raise ob.Fail("hold-answer: that hold of %s is over; nothing changed" % a.id)
-        same = bool(m) and m.get("sha") == r.get("sha")
+        same = bool(m) and current(r, m)
         if same and m["state"] == ob.UNCLEAR:
             raise ob.Fail("hold-answer: %s is unclear; its own card takes the answer (fleet outbox answer)" % a.id)
         label = name(r, d)
@@ -523,8 +538,8 @@ def cmd_hold_answer(a):
             raise ob.Fail("hold-answer: OUTBOX read the press of %s back with other words, so something was posted; type sent "
                           "%s, or change the text. Nothing changed" % (a.id, label))
         for x in rows:  # one answer for everything this draft's text is held for
-            if x["id"] == a.id and x.get("sha") == r.get("sha") and status(x, m, journal) == HELD \
-                    and not (a.answer == NOT_SENT and differs(x, journal)):
+            if (x["id"] == a.id and x.get("sha") == r.get("sha") and same_target(x["places"][0], r["places"][0])
+                    and status(x, m, journal) == HELD and not (a.answer == NOT_SENT and differs(x, journal))):
                 mark(x, a.answer, by)
                 x.pop("derived", None)
         changed = same and m["state"] in ob.OPEN
@@ -567,7 +582,7 @@ def listed(d, journal):
         m = d.get(r["id"])
         if status(r, m, journal) != HELD:
             continue
-        same = bool(m) and m.get("sha") == r.get("sha")
+        same = bool(m) and current(r, m)
         entry = {"hold": r["key"], "id": r["id"], "labels": labels(r, m), "reason": r["reason"], "asked": bool(r.get("asked")),
                  "state": m["state"] if m else "gone", "same": same, "open": bool(r.get("open")), "differs": differs(r, journal),
                  "own": same and m["state"] in ob.OPEN and not (r["reason"] == "copied" and ob.desk.copied(m)),
@@ -657,7 +672,7 @@ def again(key, post):
         r.update(reason="found", found={"mid": post["mid"], "at": post.get("at")}, answer=None, attempt=None, open=None)
         label = name(r, d)
         m = d.get(r["id"])
-        if m and m["state"] in ob.READY and m.get("sha") == r.get("sha") and not m.get("merge"):
+        if m and m["state"] in ob.READY and current(r, m) and not m.get("merge"):
             ob.set_state(m, ob.UNCLEAR)
             shown = m.get("sendPreview") or {}
             if not ob.desk.label(shown):
@@ -685,7 +700,7 @@ def candidates(d, cfg):
     whosaid = cfg["adapter"].get("format") == "whosaid"
     for r in sorted(rows, key=lambda x: str(x.get("since"))):
         m = d.get(r["id"])
-        if (not m or m["id"] in seen or m.get("sha") != r.get("sha") or m.get("merge") or m.get("orphan")
+        if (not m or m["id"] in seen or not current(r, m) or m.get("merge") or m.get("orphan")
                 or status(r, m, journal) != HELD or m["state"] not in ob.READY + ("dropped",)
                 or m["state"] in ob.READY and r["reason"] == "copied" and ob.desk.copied(m)
                 or ob.living.app_of(m) != "teams" or "teams" in cfg["sendBuiltin"]):
@@ -714,7 +729,7 @@ def found(d, c, mid):
     if m["state"] != "dropped":
         return False
     for x in rows:
-        if x["id"] == m["id"] and x.get("sha") == m.get("sha") and status(x, m, journal) == HELD:
+        if x["id"] == m["id"] and current(x, m) and status(x, m, journal) == HELD:
             mark(x, SENT, "sync")
             x["messageId"] = mid
             x.pop("derived", None)
