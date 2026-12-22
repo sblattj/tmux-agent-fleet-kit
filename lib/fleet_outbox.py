@@ -61,6 +61,11 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
   fleet outbox jira-posted ID --attempt A (--comment-id CID [--readback-file F|-] | --no-comment)
                                     OUTBOX only: record that post from the comment read back (sent, or sent and flagged
                                     sent-unverified), or that the MCP call failed (stays unclear for DECIDE)
+  fleet outbox jira-check ID [--probe] [--json]
+                                    the Jira REST sender's dry run for one draft: settings, refusal and mention checks,
+                                    the endpoint (through jira.gateway when set) and the mention nodes; posts nothing and
+                                    prints no draft text. A lane checks its own drafts. --probe (OUTBOX only): one
+                                    read-only GET of /rest/api/2/myself with the token
   fleet outbox drop ID [--reason R] [--with-merged]
   fleet outbox mark-sent ID [--version V] [--message MID] [--confirmed]
                                     the human says it was sent (sync does this too when the adapter says so). Only for
@@ -258,7 +263,8 @@ VERBS = {
 }
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 SEND_ROLES = {"preview": "decide", "approve": "decide", "send": "outbox", "hand-sent": "outbox", "answer": "decide",
-              "jira-body": "outbox", "jira-posted": "outbox"}  # issue #724: the two steps of a Jira MCP post
+              "jira-body": "outbox", "jira-posted": "outbox",  # issue #724: the two steps of a Jira MCP post
+              "jira-check": "outbox"}  # issue #1046: with --probe only
 
 
 class Fail(Exception):
@@ -2338,6 +2344,7 @@ def preview_card(mid, cfg, card, caller):
                 print("WARN %s: %s" % (mid, why), file=sys.stderr)
         elif held:
             return held, None
+    cfg = living.checked_gateway(cfg, mid)
     chat = read_chat(mid, cfg)
     with checked_payload(mid, cfg, "preview") as (ledger, m, (binding, (text, masked), _, fingerprint)):
         caller()
@@ -2712,6 +2719,7 @@ def cmd_approve(a):
         require_sender("approve")
     cfg = load_config()
     desk.require_shown(a.id, a.version)
+    cfg = living.checked_gateway(cfg, a.id)
     with checked_payload(a.id, cfg, "approve") as (_, m, (binding, _, _, fingerprint)):
         row, new = approval_row(a, m, binding, fingerprint, cfg, pane)
         if new:
@@ -2751,6 +2759,7 @@ def approve_line(a, cards):
         with blame(mid):
             desk.require_shown(mid, version)
     done = []
+    cfg = living.checked_gateway(cfg, *(mid for _, mid, _ in cards))
     with checked_payloads([mid for _, mid, _ in cards], cfg, "approve", blame) as (_, drafts):
         for (number, mid, version), (m, (binding, _, _, fingerprint)) in zip(cards, drafts):
             one = argparse.Namespace(id=mid, version=version, words="send " + number, decision=a.decision, turn=a.turn)
@@ -3379,6 +3388,9 @@ def cmd_send(a):
             raise Fail("send: %s; the approval still counts" % e)
         readback(a.id, cfg, tab, send_readback_approval(a, cfg), sent=True, command=command)
         command = pressing
+    gateway = living.checked_gateway(cfg, a.id).get("jiraGateway")
+    if gateway:  # before the approval is spent; the sender checks once more by itself
+        raise Changed("send: this draft now goes out by copy (%s); show a new card in DECIDE" % living.jira.REASONS[gateway])
     checked, read_at = check_replies(a, cfg, bool(staged_now))
     with ExitStack() as snapshot:
         with checked_payload(a.id, cfg, "send") as (d, m, (binding, text, files, fingerprint)):

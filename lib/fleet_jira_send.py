@@ -16,6 +16,13 @@ the approved text (compared, a mention by its accountId) and written next to the
 of READBACK), so the send verb records a difference or a failed read as sent with `sent-unverified`. A read-back never makes
 a posted comment exit 3 or 4, and nothing is posted twice.
 
+Gateway (#1046): jira.gateway, when set, is the base every request with the token goes through instead of jira.api. It is
+https://api.atlassian.com/ex/jira/<cloud id>, the only address a scoped Cloud API token answers on, and nothing else (that
+path on this machine, for tests). jira.api stays the site the card names. Before the token is resolved, that site is asked
+for its own cloud id, with no token (site_cloud_id); a gateway for another id, or an id that can't be read, sends nothing
+and the draft goes by copy. The gateway is part of what a card binds, so another one needs a new card. `fleet outbox
+jira-check ID [--probe]` is the dry run: what this sender would do with a draft, posting nothing.
+
 The token is a credential reference in outbox.json (jira.auth.token: `keychain:NAME` or `cmd:ARGV`, never `env:` and never
 a value). It is resolved here, in this process only, from the reference's stdout, and goes in the Authorization header
 and nowhere else: not in argv, the environment, a log, a file or what this prints. What the server answers is never
@@ -67,6 +74,7 @@ REASONS = {
     "attachments": "the Jira sender can't send attachments",
     "no-host": "outbox.json has no usable jira.api (an https:// address; plain http only to this machine)",
     "host-changed": "jira.api in outbox.json changed since the card was shown",
+    "gateway-changed": "jira.gateway in outbox.json changed since the card was shown",
     "no-auth": "outbox.json has no usable jira.auth (type basic or bearer, token keychain: or cmd:)",
     "no-token": "the Jira token didn't resolve; AUTH was asked for it",
     "no-answer": "the Jira server couldn't be reached, so nothing was sent",
@@ -171,25 +179,45 @@ def site_cloud_id(api):
     return cid.lower() if isinstance(cid, str) and UUID.fullmatch(cid) else None
 
 
+def own_gateway(block):
+    """jira.gateway of the block, for site_problem and authorize: None when it isn't set. A null is a gateway that can't
+    be used, not a missing one."""
+    return (block["gateway"] or "") if isinstance(block, dict) and "gateway" in block else None
+
+
+def via(block):
+    """What a card binds of jira.gateway, or None when requests go to jira.api."""
+    got = gateway_of(own_gateway(block))
+    return got[0] + got[1] if got else None
+
+
+def site_problem(block, gateway=None):
+    """The REASONS code that keeps the token from the configured Jira, through `gateway` when given, or None. It never
+    resolves the token, and without a gateway it makes no request."""
+    api = api_of(block.get("api")) if isinstance(block, dict) else None
+    if not api:
+        return "no-host"
+    if gateway is None:
+        return None
+    got = gateway_of(gateway)
+    if not got:
+        return "no-gateway"
+    site = site_cloud_id(api)
+    if site is None:
+        return "site-unread"
+    return None if site == got[2] else "wrong-site"
+
+
 def authorize(block, gateway=None):
     """(origin, path prefix, Authorization value) for the configured Jira, through `gateway` when given. The token is
     resolved only once the address is known to be the configured site's. NotSent with a REASONS code."""
     block = block if isinstance(block, dict) else {}
-    api, prefix = api_of(block.get("api")), ""
-    if not api:
-        raise NotSent("no-host")
-    if not auth_ok(block.get("auth")):
+    if api_of(block.get("api")) and not auth_ok(block.get("auth")):
         raise NotSent("no-auth")
-    if gateway is not None:
-        got = gateway_of(gateway)
-        if not got:
-            raise NotSent("no-gateway")
-        site = site_cloud_id(api)
-        if site is None:
-            raise NotSent("site-unread")
-        if site != got[2]:
-            raise NotSent("wrong-site")
-        api, prefix = got[0], got[1]
+    code = site_problem(block, gateway)
+    if code:
+        raise NotSent(code)
+    api, prefix = gateway_of(gateway)[:2] if gateway is not None else (api_of(block["api"]), "")
     return api, prefix, header(block["auth"], token_of(block["auth"]))
 
 
@@ -243,10 +271,12 @@ def settings_error(block):
     """Why outbox.json's jira block can't be used, or None. The text names keys only, never a value."""
     if not isinstance(block, dict):
         return "jira must be an object with api and auth"
-    if set(block) - {"api", "auth", "sender", "deployment"}:
-        return "jira takes only api, auth, sender and deployment"
+    if set(block) - {"api", "auth", "sender", "deployment", "gateway"}:
+        return "jira takes only api, auth, sender, deployment and gateway"
     if not api_of(block.get("api")):
         return REASONS["no-host"]
+    if "gateway" in block and not gateway_of(block["gateway"]):
+        return REASONS["no-gateway"]
     if "deployment" in block and block["deployment"] not in DEPLOYMENTS:
         return "jira.deployment must be cloud or server"
     sender = block.get("sender", "rest")
@@ -259,6 +289,11 @@ def settings_error(block):
     if sender == "rest" and not auth_ok(block.get("auth")):
         return REASONS["no-auth"]
     return None
+
+
+def settings_code(why):
+    """The REASONS code of a settings_error text."""
+    return next((c for c in ("no-host", "no-gateway") if why == REASONS[c]), "no-auth")
 
 
 def cloud(block):
@@ -992,6 +1027,7 @@ def load(path, with_mentions=False):
                 and last.get("fingerprint") == ap["fingerprint"] and ap["app"] == "jira"
                 and last.get("threadId") == ap["threadId"] and last.get("chatId") == ap["chatId"]
                 and last.get("bodyHash") == ap["bodyHash"] and last.get("mentions") == ap.get("mentions")
+                and last.get("via") == ap.get("via")
                 and hashlib.sha256(body).hexdigest() == ap["bodyHash"]):
             raise NotSent("not-approved")
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
@@ -1012,6 +1048,16 @@ def load(path, with_mentions=False):
     if not (isinstance(mentions, list) and all(isinstance(x, str) for x in mentions)):
         raise NotSent("mentions")
     return folder, text, ap["threadId"], ap["chatId"], mentions
+
+
+def bound_via(path):
+    """The gateway the approval receipt binds (what via() gave when the card was shown), or None."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            got = json.load(f).get("via")
+    except (OSError, ValueError, AttributeError, RecursionError):
+        raise NotSent("not-approved")
+    return got if isinstance(got, str) else None
 
 
 def token_of(auth):
@@ -1055,7 +1101,7 @@ def connection(api, connect_timeout):
     return kind_(u.hostname, u.port, timeout=connect_timeout)
 
 
-def read_back(api, version, key, cid, authorization):
+def read_back(api, version, key, cid, authorization, prefix=""):
     """The comment's body as Jira stored it (#945): one GET of .../comment/<id> on the same origin, the token in the
     Authorization header only. None for anything but a 200 that names this very comment; it never raises."""
     conn = None
@@ -1063,7 +1109,7 @@ def read_back(api, version, key, cid, authorization):
         conn = connection(api, READBACK_CONNECT)
         conn.connect()
         conn.sock.settimeout(min(READBACK_ANSWER, answer_timeout()))
-        conn.request("GET", "/rest/api/%d/issue/%s/comment/%s" % (version, key, cid), headers={
+        conn.request("GET", prefix + "/rest/api/%d/issue/%s/comment/%s" % (version, key, cid), headers={
             "Authorization": authorization, "Accept": "application/json", "User-Agent": USER_AGENT})
         r = conn.getresponse()
         raw = r.read((1 << 20) + 1)
@@ -1105,7 +1151,7 @@ def verdict_of(receipt):
     return got if got == "match" or got in READBACK else "failed"
 
 
-def post(api, key, body, authorization, after=None):
+def post(api, key, body, authorization, after=None, prefix=""):
     """One POST. Everything up to the connect is proven not sent; from the first byte written, only the answer counts.
     body is wiki markup (REST v2) or an ADF doc (REST v3, #945). after(cid) runs once the comment is proven posted
     (the read-back); whatever it does, the send is exit 0."""
@@ -1119,7 +1165,7 @@ def post(api, key, body, authorization, after=None):
         conn.sock.settimeout(answer_timeout())
         payload = json.dumps({"body": body}).encode("utf-8")
         try:
-            conn.request("POST", "/rest/api/%d/issue/%s/comment" % (version, key), body=payload, headers={
+            conn.request("POST", prefix + "/rest/api/%d/issue/%s/comment" % (version, key), body=payload, headers={
                 "Authorization": authorization, "Content-Type": "application/json", "Accept": "application/json",
                 "User-Agent": USER_AGENT})
             r = conn.getresponse()
@@ -1176,22 +1222,22 @@ def get_json(api, path, authorization, connect=CONNECT_TIMEOUT, answer=ANSWER_TI
         conn.close()
 
 
-def comments(api, key, authorization, most, version=2, **timeouts):
+def comments(api, key, authorization, most, version=2, prefix="", **timeouts):
     """The issue's newest comments and how many it has (#890, the reply check). One GET; NotSent when it can't be read.
     The check stays on REST v2 for Cloud too (#945): Cloud serves it, and the check compares only what this same read
     gave. sent N (#979) asks Cloud for v3, whose bodies are ADF."""
     got = get_json(api, "/rest/api/%d/issue/%s/comment?orderBy=-created&maxResults=%d" % (version, key, most),
-                   authorization, **timeouts)
+                   authorization, prefix=prefix, **timeouts)
     rows, total = (got.get("comments"), got.get("total")) if isinstance(got, dict) else (None, None)
     if type(total) is not int or not (isinstance(rows, list) and all(isinstance(x, dict) for x in rows)):
         raise NotSent("no-answer")
     return rows, total
 
 
-def whoami(api, authorization, **timeouts):
+def whoami(api, authorization, prefix="", **timeouts):
     """(field, value) that names the token's own account in a comment's author (#979): the accountId on Cloud, the key or
     the name on Server. One GET; NotSent when the answer names nobody."""
-    got = get_json(api, "/rest/api/2/myself", authorization, **timeouts)
+    got = get_json(api, "/rest/api/2/myself", authorization, prefix=prefix, **timeouts)
     for field in ("accountId", "key", "name"):
         if isinstance(got, dict) and isinstance(got.get(field), str) and got[field].strip():
             return field, got[field]
@@ -1206,9 +1252,11 @@ def main(argv):
         block = read_block()
         why = settings_error(block)
         if why or sender_of(block) != "rest":  # issue #724: another sender was set after the card; nothing goes out
-            raise NotSent("no-host" if why == REASONS["no-host"] else "no-auth" if why else "sender-changed")
+            raise NotSent(settings_code(why) if why else "sender-changed")
         if target(block["api"], key) != chat:
             raise NotSent("host-changed")  # the card named another host; the outbox checks this too
+        if bound_via(argv[0]) != via(block):
+            raise NotSent("gateway-changed")  # the card was shown for requests through another base
         code = mentions_refusal(block, mentions) or mention_problem(text, mentions)
         if code:
             raise NotSent(code)  # issue #945: a real @mention by accountId, or nothing goes out
@@ -1220,17 +1268,16 @@ def main(argv):
             body = to_jira(text)
             if len(body) > MAX_BODY:
                 raise NotSent("too-long")
-        authorization = header(block["auth"], token_of(block["auth"]))
-        api = api_of(block["api"])
+        api, prefix, authorization = authorize(block, own_gateway(block))
 
         def check(cid):  # one read-back by the comment's id; its verdict is what the send verb records (#945)
-            verdict(folder, text, read_back(api, 3 if isinstance(body, dict) else 2, key, cid, authorization),
+            verdict(folder, text, read_back(api, 3 if isinstance(body, dict) else 2, key, cid, authorization, prefix),
                     mentions, body)
         try:
             write(folder, "started", "")
         except FileExistsError:
             return UNCLEAR  # another run of this very snapshot may have posted; only the human can say what came of it
-        return post(api, key, body, authorization, after=check)
+        return post(api, key, body, authorization, after=check, prefix=prefix)
     except NotSent as e:
         code = str(e)
     except Exception:  # post() lets nothing out once the request may have been written

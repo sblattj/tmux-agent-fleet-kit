@@ -24,10 +24,11 @@ Nothing Jira answers on an error is printed; only a fixed reason.
   exit 3  not read: one line `fleet outbox jira-replies: CODE: reason` on stderr; no-token and http-401 are AUTH's
           (`fleet auth ask`)
 
---api BASE reads through the Atlassian API gateway, https://api.atlassian.com/ex/jira/<cloud id>, the only address a
-scoped Cloud API token answers on; for these reads only, jira.api stays the site the card names. BASE gets the token, so
-it is taken only when outbox.json itself names it (jira.api, or the --api of replies.jira.command) and, for the gateway,
-when its cloud id is the one jira.api says it has (fleet_jira_send.authorize).
+With jira.gateway in outbox.json, or --api BASE for these reads only, it reads through the Atlassian API gateway,
+https://api.atlassian.com/ex/jira/<cloud id>, the only address a scoped Cloud API token answers on; jira.api stays the
+site the card names. BASE gets the token, so it is taken only when outbox.json itself names it (jira.api, jira.gateway,
+or the --api of replies.jira.command) and, for the gateway, when its cloud id is the one jira.api says it has
+(fleet_jira_send.authorize).
 
 usage: fleet outbox jira-replies [--api BASE] ISSUE [SINCE]
 """
@@ -62,10 +63,11 @@ READ = {
         "partial": "Jira named only some of the issue's comments, so the newest can't be known",
         "malformed": "Jira named a comment without an id or a time with its zone",
         "settings": READ_SETTINGS,
-        "no-gateway": "--api is not the Atlassian gateway, https://api.atlassian.com/ex/jira/<cloud id>",
+        "no-gateway": "--api (or jira.gateway) is not the Atlassian gateway, https://api.atlassian.com/ex/jira/<cloud id>",
         "site-unread": "the cloud id of jira.api can't be read, so the gateway wasn't used",
         "wrong-site": "the gateway names another site than jira.api",
-        "base": "--api is neither jira.api nor the --api of replies.jira.command in outbox.json, so no token was sent there",
+        "base": "--api is not jira.api, jira.gateway or the --api of replies.jira.command in outbox.json, so no token was sent "
+                "there",
         # a read's own words for what jira.REASONS says about posting a comment
         "http-400": "Jira refused the read as malformed (400)",
         "http-403": "Jira says this account may not read that issue (403)",
@@ -106,13 +108,15 @@ def named_base():
 
 
 def gateway_for(block, base):
-    """What jira.authorize is to go through: None for jira.api itself, else the --api outbox.json names. Unread("base")
-    for any other address, before a request is made or the token is resolved."""
+    """What jira.authorize is to go through: jira.gateway (None when not set) with no --api, None for jira.api
+    itself, else the --api outbox.json names. Unread("base") for any other address, before a request is made or the token
+    is resolved."""
     own = jira.api_of(block.get("api")) if isinstance(block, dict) else None
-    if base is None or (own and jira.api_of(base) == own):
+    if base is None:
+        return jira.own_gateway(block)
+    if own and jira.api_of(base) == own:
         return None
-    named = named_base()
-    if named is None or base.rstrip("/") != named.rstrip("/"):
+    if not any(isinstance(x, str) and base.rstrip("/") == x.rstrip("/") for x in (jira.own_gateway(block), named_base())):
         raise Unread("base")
     return base
 

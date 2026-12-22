@@ -220,11 +220,17 @@ class Reader(unittest.TestCase):
         self.assertEqual([m["id"] for m in got["messages"]], ["31"])
         self.assertEqual(sorted(set(self.srv.paths)), ["/_edge/tenant_info", "/ex/jira/" + SITE + "/rest/api/2/myself",
                                                        "/ex/jira/" + SITE + "/rest/api/3/issue/%s/comment" % KEY])
+        for args in ((), ("--api", self.api + "/ex/jira/" + SITE)):  # jira.gateway needs no --api, and names one (#1046)
+            with self.subTest(args=args):
+                del self.srv.paths[:]
+                self.write(deployment="cloud", gateway=self.api + "/ex/jira/" + SITE)
+                self.assertEqual([m["id"] for m in self.run_reader(*args, KEY)[0]["messages"]], ["31"])
+                self.assertEqual({p for p in self.srv.paths if not p.startswith("/ex/jira/" + SITE + "/")}, {"/_edge/tenant_info"})
         self.run_reader("--api", rc=2)
         self.run_reader("--api", "", KEY, rc=2)
 
     def test_a_base_outbox_json_does_not_name_gets_no_request(self):
-        """Only jira.api, or the --api of replies.jira.command, is ever sent the token."""
+        """Only jira.api, jira.gateway or the --api of replies.jira.command is ever sent the token."""
         other = self.serve()
         elsewhere = "http://127.0.0.1:%d" % other.server_address[1]
         self.write(named_base=self.api + "/ex/jira/" + SITE + "", deployment="cloud")

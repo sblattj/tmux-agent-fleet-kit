@@ -314,9 +314,10 @@ def own_comments(cfg, key, since, mid):
         raise Unread("the jira block of outbox.json can't be used: %s" % jira.settings_error(block))
     limits = {"connect": 4, "answer": 6}  # sent N answers while the human waits
     try:
-        api, authorization = jira.api_of(block["api"]), jira.header(block["auth"], jira.token_of(block["auth"]))
-        field, me = jira.whoami(api, authorization, **limits)
-        rows, total = jira.comments(api, key, authorization, KEEP, 3 if jira.cloud(block) else 2, **limits)
+        api, prefix, authorization = jira.authorize(block, jira.own_gateway(block))
+        field, me = jira.whoami(api, authorization, prefix=prefix, **limits)
+        rows, total = jira.comments(api, key, authorization, KEEP, 3 if jira.cloud(block) else 2, prefix=prefix,
+                                    **limits)
     except jira.NotSent as e:
         raise Unread(jira.REASONS[e.args[0]].split(";")[0].split(", so ")[0])
     times = [when(x.get("created")) for x in rows]
@@ -343,8 +344,8 @@ def from_jira(cfg, key):
     block = cfg["jira"]
     as_of = ob.iso()
     try:
-        rows, total = jira.comments(jira.api_of(block["api"]), key, jira.header(block["auth"], jira.token_of(block["auth"])),
-                                    KEEP)
+        api, prefix, authorization = jira.authorize(block, jira.own_gateway(block))
+        rows, total = jira.comments(api, key, authorization, KEEP, prefix=prefix)
     except jira.NotSent as e:
         code = e.args[0]
         fail = Unread("the issue's comments can't be read: %s" % jira.REASONS[code].split(";")[0].split(", so ")[0])

@@ -222,9 +222,10 @@ can't be approved; show a new one. It never writes; an error exits 3 with a fixe
 401 names `fleet auth ask`). A scoped Cloud API token answers only on the Atlassian API gateway,
 `https://api.atlassian.com/ex/jira/<cloud id>`, an address with a path that `jira.api` (an origin) can't hold: put
 `"--api", "<that address>"` in front of `"{thread}"`. The reader uses it for its reads only; `jira.api` stays the site the
-card names and the sender posts to. The token goes to that address, so the reader takes only `jira.api` or the `--api`
-written in `replies.jira.command`, and a gateway only when `GET <jira.api>/_edge/tenant_info` (no token) names its
-cloud id. `fleet outbox read-check --app jira --thread KEY` tries it.
+card names. With `jira.gateway` set (below) the reader uses that and needs no `--api`. The token goes to that address, so
+the reader takes only `jira.api`, `jira.gateway` or the `--api` written in `replies.jira.command`, and a gateway only when
+`GET <jira.api>/_edge/tenant_info` (no token) names its cloud id. `fleet outbox read-check --app jira --thread KEY` tries
+it.
 
 `fleet outbox read-check --app teams --thread ID` proves one chat can be read: it sends, stages and records nothing and
 prints counts and times only.
@@ -665,6 +666,21 @@ jira:ABC-12` and no thread, #978) goes out as one comment on issue ABC-12, on th
 
 - **Host per fleet.** `jira.api` is the origin (no path): https, or plain http to this machine only. The card binds
   `<api>/browse/<KEY>` and says `Goes to: Jira issue KEY on HOST`; another host needs a new card.
+- **Gateway for scoped tokens.** A scoped Cloud API token answers only on the Atlassian API gateway
+  (`https://api.atlassian.com/ex/jira/<cloud id>`), never on the site, so the site's own address gets a 401. Set
+  `jira.gateway` to exactly that base (the same path on this machine works too, for tests): every request of the sender
+  (the post, its read-back, the reply check, `sent N`'s read) goes there with the path prefix, while `jira.api` stays the
+  site the card names. The card binds the gateway too (`via`), so setting or changing it needs a new card. With no
+  `jira.gateway` nothing changes.
+- **The gateway is the card's site.** The gateway's address holds a cloud id, not a site name, so the sender first asks the
+  site itself: `<jira.api>/_edge/tenant_info`, Atlassian's documented lookup, with no token. Only when that id is the
+  gateway's is the token resolved. Another id, or no answer, sends nothing: the draft goes by copy and the card says why.
+  The check runs at the card, at the approval, at `send N` and in the sender, and every read with the token has it too.
+- **Dry run.** `fleet outbox jira-check ID [--probe] [--json]` runs the sender's own settings, refusal and mention checks
+  on one draft and prints the endpoint, the card's address, the gateway and the mention nodes it would post, and
+  `would-post` or `would-refuse` with the reason (exit 0 or 3). It posts nothing and prints no draft text. A lane checks
+  its own drafts only, like the other reads. Only `--probe`, which only OUTBOX may run, resolves the token, for one
+  read-only GET of `/rest/api/2/myself` through the same base (`ok`, or the reason code).
 - **Token from AUTH.** `jira.auth.token` is a `keychain:` or `cmd:` reference, which AUTH fills; `env:` is refused, so the
   token is never in an environment. `lib/fleet_jira_send.py` resolves it in its own process from the reference's stdout and
   puts it only in the Authorization header (`basic` with `user`, for Jira Cloud's API tokens; `bearer` for a personal access
