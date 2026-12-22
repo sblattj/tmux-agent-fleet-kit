@@ -205,7 +205,10 @@ def _mark(to, why, **more):
     except (OSError, ValueError, RecursionError):
         old = {"id": "pause-%s-%s" % (to, uuid.uuid4().hex[:12]), "lane": to, "at": stamp(), "why": why}
     else:
-        if all(old.get(k) == v for k, v in more.items()):
+        if old.pop("flushing", False):
+            # A later pause needs its own pointer even if the old one is still being sent.
+            old = {"id": "pause-%s-%s" % (to, uuid.uuid4().hex[:12]), "lane": to, "at": stamp(), "why": why}
+        elif all(old.get(k) == v for k, v in more.items()):
             return
     _write_json(p, dict(old, **more))
 
@@ -233,7 +236,19 @@ def held():
         return []
 
 
-def flush():
+def _finish_marker(path, rec, tries=None):
+    """A new pause may have marked this same lane while deliver ran outside the lock."""
+    with held_lock(), contextlib.suppress(FileNotFoundError):
+        with open(path, encoding="utf-8") as f:
+            if json.load(f).get("id") != rec["id"]:
+                return
+        if tries is None:
+            os.unlink(path)
+        else:
+            _write_json(path, dict(rec, tries=tries))
+
+
+def flush(automatic=False):
     """Point every lane with a marker at its inbox, once. Returns the lines to print. A marker goes away only after its
     pointer is out, and the pointer's inbox line has the marker's id, so a run that died in between is finished by the
     next one without a second line."""
@@ -250,19 +265,27 @@ def flush():
             if on():  # paused again: the rest waits for the next resume
                 break
             p = os.path.join(held_dir(), "%s.json" % to)
-            try:
-                with open(p, encoding="utf-8") as f:
-                    rec = json.load(f)
-                if not isinstance(rec, dict) or not isinstance(rec.get("id"), str):
-                    raise ValueError("expected an object with id")
-            except FileNotFoundError:
-                continue
-            except (OSError, ValueError, RecursionError):
-                rec = {"id": "pause-%s-%d" % (to, int(os.lstat(p).st_mtime)), "lane": to}
+            with held_lock():
+                if on():
+                    break
+                try:
+                    with open(p, encoding="utf-8") as f:
+                        rec = json.load(f)
+                    if not isinstance(rec, dict) or not isinstance(rec.get("id"), str):
+                        raise ValueError("expected an object with id")
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError, RecursionError):
+                    rec = {"id": "pause-%s-%d" % (to, int(os.lstat(p).st_mtime)), "lane": to}
+                if automatic and (rec.get("tries") or 0) >= FLUSH_TRIES:
+                    out.append("WARN %s: wake still pending. Check the lane and retry with fleet resume" % to)
+                    continue
+                rec["flushing"] = True
+                _write_json(p, rec)
             try:
                 n = mesh.unread_count(to)
                 if not n and not rec.get("told"):
-                    os.unlink(p)
+                    _finish_marker(p, rec)
                     out.append("%s: read its messages already" % to)
                     continue
                 text = "%d message(s) waited in your inbox while the fleet was paused: run peer_inbox" % n if n else ""
@@ -275,12 +298,12 @@ def flush():
             if PAUSED in res:
                 break  # a new pause; its marker is this one
             tries = int(rec.get("tries") or 0) + 1
-            if "FAILED" in res and tries < FLUSH_TRIES:
-                _write_json(p, dict(rec, tries=tries))
-                out.append("WARN %s: %s; the next fleet tick tries again" % (to, res))
+            if "FAILED" in res:
+                _finish_marker(p, rec, tries)
+                retry = "the next fleet tick tries again" if tries < FLUSH_TRIES else "check the lane and retry with fleet resume"
+                out.append("WARN %s: %s; %s" % (to, res, retry))
                 continue
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(p)
+            _finish_marker(p, rec)
             out.append("%s%s: %s" % ("WARN " if "FAILED" in res else "", to, res))
     return out
 
@@ -609,7 +632,7 @@ def begin(why="", wait=0):
             return d, False
         if d is not None:  # it held the fleet all the same; now it has a time and a name again
             _aside()
-        d = {"on": True, "since": stamp(), "by": who(), "reason": " ".join(str(why or "").split())[:300],
+        d = {"on": True, "id": uuid.uuid4().hex, "since": stamp(), "by": who(), "reason": " ".join(str(why or "").split())[:300],
              "waitSecs": wait, "phase": "draining", "told": []}
         write(d)
     _log("pause", reason=d["reason"])
@@ -707,7 +730,7 @@ def cmd_status(a):
     if d is None and not a.json:
         print("not paused")
         for n in held():
-            print("  %s still has a pointer to get from the last pause: fleet resume (or the next fleet tick) sends it" % n)
+            print("  %s still has a pending pointer from the last pause: run fleet resume to retry" % n)
         return 0
     items = scan() if d is not None else []
     if not a.json:
@@ -818,7 +841,7 @@ def main(argv):
         if ln:
             print(ln)
         elif argv == ["tick"]:
-            for x in flush():
+            for x in flush(automatic=True):
                 print("resume: " + x)
         return 0
     ap = argparse.ArgumentParser(prog="fleet", add_help=True, description="fleet pause | fleet pause status | fleet resume")

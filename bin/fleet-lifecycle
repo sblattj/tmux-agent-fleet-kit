@@ -248,12 +248,16 @@ def tm(*a):
         return 1, ""
 
 
-def load_roster():
+def load_roster(strict=False):
     try:
         with open(ROSTER) as f:
             d = json.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        if strict and (not isinstance(exc, FileNotFoundError) or os.path.lexists(ROSTER)):
+            raise SystemExit("FAIL cannot read roster: %s" % exc)
         return {}
+    if strict and (not isinstance(d, dict) or any(not isinstance(e, dict) for e in d.values())):
+        raise SystemExit("FAIL invalid fleet roster")
     if not isinstance(d, dict):
         return {}
     for e in d.values():
@@ -1300,8 +1304,17 @@ def all_facts():
 def cmd_all_facts(args):
     """Issue #1053: every lane's facts() as JSON for fleet pause, writing nothing. `shell` counts a desk's too: a Monitor
     or a background command that ends with its session."""
-    fs = all_facts()
-    for f in fs:
+    roster, act, po = load_roster(strict=True), pane_activity(), pane_owner()
+    read_opencode_turns(roster)
+    fs = []
+    for name, entry in sorted(roster.items()):
+        f = facts(name, entry, act)
+        if entry.get("transport") != "acp":
+            state = po.state(name, entry.get("pane"), act, STATE, no_dead=True, entry=entry)
+            if state == po.UNKNOWN:
+                raise SystemExit("FAIL cannot verify pane ownership for %s" % name)
+            f["paneAlive"] = state in (po.OWN, po.PANELESS)
+        fs.append(f)
         f["shell"] = bool(f["paneAlive"] and f["cli"] == "claude" and claude_bg_shell(f.get("session_id")))
     print(json.dumps(fs))
 

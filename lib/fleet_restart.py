@@ -220,6 +220,7 @@ class HandoffError(RuntimeError):
 
 
 def make_record(me, items, cut):
+    pause = fp.read() or {}
     snap = snapshot()
     print("== handoffs")
     for x in stop_order(snap.values(), me):
@@ -231,7 +232,11 @@ def make_record(me, items, cut):
     rec = {"id": uuid.uuid4().hex[:12], "at": fp.stamp(), "by": fp.who(), "caller": me, "pausedSince": d.get("since"),
            "bootId": boot_id(), "cut": [], "lanes": sorted(snap.values(), key=lambda x: x["name"])}
     add_cut(rec, items, cut)
-    write_record(rec)
+    with fp.held_lock():
+        current = fp.read() or {}
+        if not current.get("since") or any(current.get(k) != pause.get(k) for k in ("id", "since")):
+            raise HandoffError("the pause changed during handoff")
+        write_record(rec)
     print("OK written down: %d lanes and desks run, %d more are parked or stopped (%s)" % (
         sum(x["live"] for x in rec["lanes"]), sum(not x["live"] for x in rec["lanes"]), fp.record_path()))
     return rec
@@ -400,7 +405,7 @@ def cmd_prepare(a, argv):
             try:
                 rec = make_record(me, items, cut)
             except HandoffError as exc:
-                print("FAIL %s. Nothing stopped. The fleet stays paused. Retry prepare-restart or run fleet resume." % exc)
+                print("FAIL %s. Nothing stopped. Check pause status and retry prepare-restart or run fleet resume." % exc)
                 return 1
         return stop_all(rec, me, items, cut)
 
@@ -582,6 +587,9 @@ def main(argv):
     a = ap.parse_args(argv)
     try:
         return cmd_prepare(a, argv[1:]) if a.cmd == "prepare-restart" else cmd_restore(a)
+    except (OSError, subprocess.SubprocessError) as e:
+        print("FAIL restart checks could not finish: %s. Check the fleet and retry." % e, file=sys.stderr)
+        return 1
     except Damaged as e:
         print("FAIL %s. Nothing was changed. fleet restore --drop-record puts it aside; then fleet resume ends the pause, "
               "and fleet restore starts the lanes with an active goal." % e, file=sys.stderr)

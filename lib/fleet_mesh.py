@@ -3588,6 +3588,14 @@ def reopen_or_heal(frm, to, entry):
             return "", load_roster().get(to) or fresh, None
         ok, detail = reopen(to)
         log("deliver %s -> %s reopen again ok=%s %s" % (frm, to, ok, detail))
+    if not ok and PAUSED in detail:
+        # The pause can start between the last check and the subprocess.
+        held = pause_hold(to)
+        if held:
+            return None, entry, held
+        ok, detail = reopen(to)  # the pause ended while the refusal travelled back
+        if not ok and PAUSED in detail:
+            return None, entry, pause_hold(to) or "reopen interrupted by repeated pauses"
     if ok:
         return "reopened %s; " % to, load_roster().get(to) or entry, None
     fresh = load_roster().get(to) or entry

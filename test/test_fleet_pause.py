@@ -143,6 +143,67 @@ class Messages(Base):
         super().setUp()
         self.fake_lanes()
 
+    def test_pause_during_reopen_preserves_the_wake(self):
+        def race(to):
+            self.pause()
+            return False, "exit 1: the fleet is paused"
+        with mock.patch.object(mesh, "reopen", race):
+            mesh.deliver("ROUTE", "P1", "before the pause")
+        self.assertEqual(["P1"], fp.held())
+        fp.lift()
+        fp.flush()
+        self.assertEqual(["P1"], self.wakes)
+
+    def test_a_pause_over_before_reopen_returns_is_retried(self):
+        real = mesh.reopen
+        attempts = []
+        def retry(to):
+            attempts.append(to)
+            return (False, "the fleet is paused") if len(attempts) == 1 else real(to)
+        with mock.patch.object(mesh, "reopen", retry):
+            mesh.deliver("ROUTE", "P1", "before the pause")
+        self.assertEqual(["P1"], self.wakes)
+
+    def test_new_pause_during_flush_same_lane(self):
+        self.pause()
+        mesh.deliver("ROUTE", "W1", "first")
+        fp.lift()
+        real = mesh.deliver
+        def again(*args, **kwargs):
+            result = real(*args, **kwargs)
+            self.pause()
+            real("ROUTE", "W1", "second")
+            return result
+        with mock.patch.object(mesh, "deliver", again):
+            fp.flush()
+        self.assertEqual(["W1"], fp.held())
+        fp.lift()
+        fp.flush()
+        self.assertEqual(["W1", "W1"], self.wakes)
+        self.assertEqual(4, len(self.rows("W1")))
+
+    def test_bad_roster_is_not_an_empty_fleet(self):
+        self.put("roster.json", "{")
+        with self.assertRaises(OSError):
+            fp._facts()
+        os.unlink(os.path.join(self.st, "roster.json"))
+        self.assertEqual([], fp._facts())
+
+    def test_only_owned_running_panes_count(self):
+        with mock.patch.dict(os.environ, PATH=self.st + os.pathsep + os.environ["PATH"]):
+            def pane(dead):
+                p = self.put("tmux", "#!/bin/sh\nprintf '%%%%1\\t%d\\t200\\t1\\tbash %s/launch/W1.sh\\n'\n" % (dead, self.st))
+                os.chmod(p, 0o755)
+                return next(f["paneAlive"] for f in fp._facts() if f["name"] == "W1")
+            self.assertTrue(pane(0))
+            self.assertFalse(pane(1))
+
+    def test_no_answer_from_tmux_is_not_a_live_lane(self):
+        os.chmod(self.put("tmux", "#!/bin/sh\nexit 1\n"), 0o755)
+        with mock.patch.dict(os.environ, PATH=self.st + os.pathsep + os.environ["PATH"]):
+            with self.assertRaises(OSError):
+                fp._facts()
+
     def test_live_lane_gets_one_pointer_after_resume(self):
         self.pause()
         for i in range(3):
@@ -238,6 +299,19 @@ class Messages(Base):
         fp.flush()
         self.assertEqual([], fp.held())
         self.assertEqual(2, len(self.rows("W1")))  # the message and one pointer line, not two
+
+    def test_failed_wakes_still_have_a_manual_retry(self):
+        self.pause()
+        mesh.deliver("ROUTE", "W1", "retry me")
+        fp.lift()
+        with mock.patch.object(mesh, "deliver", return_value="FAILED") as send:
+            for _ in range(fp.FLUSH_TRIES):
+                fp.flush()
+            self.assertEqual(["W1"], fp.held())
+            fp.main(["tick"])
+            self.assertEqual(fp.FLUSH_TRIES, send.call_count)
+        fp.flush()
+        self.assertEqual(["W1"], self.wakes)
 
     def test_one_broken_lane_does_not_hold_up_the_rest(self):
         self.pause()
@@ -597,6 +671,15 @@ class Pushes(Base):
         self.patch(fp, "_typed", lambda *args: None)
         self.patch(fp, "_lines", lambda argv, **k: "11 10 gh release create v1" if argv[0] == "ps" else "%1 10")
         self.assertEqual(["publish"], [i["kind"] for i in fp.left(restart._busy("ROUTE", "ROUTE"))])
+
+    def test_pause_removed_during_handoff_aborts_restart(self):
+        import fleet_restart as restart
+        self.pause()
+        self.patch(restart, "snapshot", lambda: {"W1": dict(name="W1", live=True, index=1, role="worker")})
+        self.patch(restart, "lifecycle", lambda *args: os.unlink(fp.path()) or 0)
+        with self.assertRaises(RuntimeError):
+            restart.make_record("", [], set())
+        self.assertFalse(os.path.exists(fp.record_path()))
 
     def test_a_failed_handoff_prevents_the_first_stop(self):
         import fleet_restart as restart
