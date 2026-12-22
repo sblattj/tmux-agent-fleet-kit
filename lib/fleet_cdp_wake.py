@@ -220,11 +220,11 @@ def driven(tab):
 
 
 def on_screen(seen, window):
-    """({window: the tab the human sees in it}, the tab in front). Failed when an agent's focus emulation leaves more than
-    one answer: a guess would give the front to the wrong tab. window: {tab: its window}."""
-    def unsure():
-        return Failed("front", "which tab the human sees can't be told: an agent keeps another tab awake")
-    shown = {}
+    """({window: the tab the human sees in it}, the tab in front). Failed when an agent's focus emulation or a page that
+    does not answer leaves more than one answer: a guess would give the front to the wrong tab. window: {tab: its window}."""
+    def unsure(why="an agent keeps another tab awake"):
+        return Failed("front", "which tab the human sees can't be told: " + why)
+    shown, silent = {}, False
     for w in set(window.values()):
         tabs = [i for i in seen if window.get(i) == w]
         up = [i for i in tabs if (seen[i] or [None])[0] == "visible"]
@@ -234,12 +234,16 @@ def on_screen(seen, window):
             raise unsure()
         if up:
             shown[w] = up[0]
+        elif any(seen[i] is None for i in tabs):
+            silent = True  # the human may be looking at that one
     each = sorted(shown.values(), key=list(seen).index)  # the browser lists the tab used last first
     own = [i for i in each if not driven(i)]
     focused = [i for i in each if seen[i][1]]
     best = [i for i in focused if i in own]
     if len(best) > 1 or (not best and len(each) > 1 and (focused or each[0] not in own)):
         raise unsure()  # only one tab can really have the focus
+    if silent and each and not best:
+        raise unsure("a page in another window does not answer")
     return shown, (best or each or [None])[0]
 
 
@@ -258,9 +262,11 @@ def look(target):
         window = {}
         for i in others:
             try:
-                window[i] = c.call("Browser.getWindowForTarget", {"targetId": i})["windowId"]
+                w = c.call("Browser.getWindowForTarget", {"targetId": i})
             except fb.CdpError:
-                pass  # closed meanwhile, or a hidden target: it is in no window
+                continue  # closed meanwhile, or a hidden target: it is in no window
+            if w["bounds"].get("windowState") != "minimized":  # nobody sees a tab in there
+                window[i] = w["windowId"]
         shown, front = on_screen(seen, window)
         if not front:
             raise Failed("front", "the human has no visible tab to give the front back to")
@@ -286,7 +292,7 @@ def states(tabs, ids, timeout=1.5):
         return dict(zip(ids, ex.map(ask, ids)))
 
 
-def moved_on(was):
+def moved_on(was, timeout=0.6):
     """True only on proof that the human went to another tab after `look`: this tab went out of sight (or lost the focus
     to another window), and a tab that is visible now was not, or has the focus now and had not. Never proof: no keyboard
     or mouse input since then, this tab closed (the browser picks the next one), a page that did not answer, a tab an
@@ -295,7 +301,7 @@ def moved_on(was):
     if idle is not None and idle >= time.time() - was["at"]:
         return False
     tabs = fb.targets() or {}
-    now = states(tabs, [i for i, t in tabs.items() if t.get("type") == "page"], 0.6)
+    now = states(tabs, [i for i, t in tabs.items() if t.get("type") == "page"], timeout)
     mine = now.pop(was["target"], None)
     if not mine or mine == ["visible", True]:
         return False
@@ -318,17 +324,17 @@ def put_back(was, deadline):
     """The human's tab and app as `look` found them. '' when all is back, else what is not. A human who went on to
     another tab or another app meanwhile stays there. Whether they did is asked until `deadline` (monotonic) at most; no
     answer by then is no proof."""
-    found = {}
+    found, left = {}, max(deadline - time.monotonic(), 0)
 
     def check():
         found["app"] = front_app() if was["app"] else None
         try:
-            found["stay"] = moved_on(was)
+            found["stay"] = moved_on(was, min(0.6, 0.4 * left))
         except (OSError, ValueError, KeyError):
             pass
     t = threading.Thread(target=check, daemon=True)
     t.start()
-    t.join(max(deadline - 0.3 - time.monotonic(), 0))
+    t.join(left - min(0.3, 0.3 * left))  # the rest is for the put-back itself
     if found.get("stay"):
         return ""
     bad = []
@@ -394,7 +400,11 @@ class Front:
         is outside the lock, so other foreground jobs go on. None when the tab is visible by now: the human opened it."""
         lock = fb.Lock("fg", fb.env_secs("FLEET_BROWSE_LOCK_TTL", 120))
         give_up = time.monotonic() + shorter("FLEET_BROWSE_WAKE_IDLE_WAIT", IDLE_WAIT)
+        tries = 0
         while True:
+            tries += 1
+            if tries > 1 and time.monotonic() >= give_up:
+                raise Failed("front", "not brought forward, the keyboard or mouse was in use")
             while (idle := idle_secs()) is not None and idle < IDLE_SECS:
                 if time.monotonic() >= give_up:
                     raise Failed("front", "not brought forward, the keyboard or mouse was in use")

@@ -536,6 +536,46 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         self.failed(self.wake(["--target", tid] + self.job(tid), self.NO_QUIET), "front")
         self.assertEqual((self.read(shown)[0], self.human_state()[0], self.read(tid)[0]), ("visible", "visible", "hidden"))
 
+    def silence(self, tid):
+        """The tab's page answers nobody for 8 s from now."""
+        self.read(tid, "setTimeout(() => { const e = Date.now() + 8000; while (Date.now() < e); }, 100), 1")
+        time.sleep(1.3)  # a hidden page runs its timers once a second
+
+    def test_no_guess_when_the_humans_own_page_does_not_answer(self):
+        shown, tid = self.two_windows()
+        self.env["ONLY_FOCUS"] = self.human
+        self.silence(self.human)
+        self.failed(self.wake(["--target", tid] + self.job(tid), self.NO_QUIET), "front")
+        self.assertEqual((self.read(shown)[0], self.human_state()[0], self.read(tid)[0]), ("visible", "visible", "hidden"))
+
+    def test_a_silent_tab_in_a_minimized_window_is_no_reason_to_refuse(self):
+        asleep, tid = self.minimized(), self.open_tab()
+        self.env["ONLY_FOCUS"] = tid  # the human is in another app: no tab of theirs has the focus
+        self.silence(asleep)
+        r = self.wake(["--target", tid] + self.job(tid), self.NO_QUIET)
+        self.assertEqual((r.returncode, self.seen(r)[0]), (0, "visible"), r)
+        self.human_back(1)
+
+    def test_a_human_who_went_on_stays_there_also_when_the_time_is_cut_short(self):
+        other, tid = self.other_tab(), self.open_tab()
+        self.env["FLEET_BROWSE_WAKE_SECS"] = "1"
+        self.idle(3600, 3600, 0.1)
+        r = self.wake(["--target", tid] + self.work("b.http('/json/activate/' + a[0]); time.sleep(0.3)", other), self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        self.assertEqual((self.read(other)[0], self.human_state()[0]), ("visible", "hidden"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "the idle time is read on macOS only")
+    def test_looking_again_and_again_ends_with_the_wait(self):
+        tid = self.open_tab()
+        self.env["FLEET_BROWSE_WAKE_IDLE_WAIT"] = "1"
+        self.idle(*[5, 0.1, 2.5, 0.1, 2.5, 0.1, 2.5, 0.1, 3600])  # a key during each look, then a pause
+        self.stub("ioreg", 'sleep 0.4\n' + open(os.path.join(self.bin, "ioreg")).read().split("\n", 1)[1])
+        r = self.wake(["--target", tid] + self.job(tid), self.NO_QUIET)
+        self.failed(r, "front")
+        self.assertIn("the keyboard or mouse was in use", r.stderr)
+        self.human_back(0)
+        self.lock_free()
+
     def test_which_tab_the_human_sees(self):
         sys.path.insert(0, LIB)
         import fleet_cdp_wake as w
@@ -545,7 +585,9 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
             ({"a": (1, on), "h": (1, up)}, "h"), ({"a": (1, on), "x": (1, None)}, "?"), ({"a": (1, on), "a2": (1, on)}, "?"),
             ({"h": (1, up), "h2": (2, on)}, "h2"), ({"a": (1, on), "h": (2, on)}, "h"), ({"a": (1, on), "h": (2, up)}, "?"),
             ({"h": (1, up), "a": (2, up)}, "h"), ({"a": (1, up), "h": (2, up)}, "?"), ({"h": (1, on), "h2": (2, on)}, "?"),
-            ({"h": (1, up), "h2": (2, up)}, "h"), ({"a": (1, up), "a2": (2, up)}, "?")]
+            ({"h": (1, up), "h2": (2, up)}, "h"), ({"a": (1, up), "a2": (2, up)}, "?"),
+            ({"x": (1, None), "h": (2, up)}, "?"), ({"h": (1, up), "x": (2, None)}, "?"),
+            ({"x": (1, None), "h": (2, on)}, "h"), ({"x": (1, None), "a": (2, on)}, "?"), ({"x": (1, None)}, None)]
         with unittest.mock.patch.object(w, "driven", lambda i: i.startswith("a")):
             for tabs, want in cases:
                 with self.subTest(tabs=tabs):
