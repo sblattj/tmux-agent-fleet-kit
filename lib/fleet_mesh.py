@@ -503,7 +503,7 @@ def _newest_unread_time(frm, to):
 def wake_note(frm, to, entry):
     """The pointer line typed into a pane. A lane with no fleet MCP (not started by `fleet launch`) has no
     peer_inbox tool, so its line also names the inbox file to read by hand."""
-    note = "[fleet] message from %s: run peer_inbox to read it" % frm
+    note = "[fleet] message from %s: run peer_inbox to read it" % fleet_inbox_text.name(frm)
     ts = _newest_unread_time(frm, to)  # issue #776: after the colon, so fleet_burn still reads the sender whole
     if ts:
         note += " (sent %s)" % ts
@@ -3154,7 +3154,7 @@ def rewake(to, payload=None):
             _drop_carry(to)
             log("rewake %s: %d unread, woke the session (no keys typed)" % (to, need))
             return 2, ("[fleet] %s has %d unread inbox message(s), latest from %s. Run peer_inbox and handle them"
-                       " (TASK-CANDIDATE / FYI lines: `fleet decisions intake`)." % (to, need, frm or "?"))
+                       " (TASK-CANDIDATE / FYI lines: `fleet decisions intake`)." % (to, need, fleet_inbox_text.name(frm or "?")))
         if time.time() - start > bound:
             log("rewake %s: re-arm after %ds" % (to, bound))
             return 2, ("[fleet] inbox doorbell re-arm for %s: nothing new. No action needed; end the turn." % to)

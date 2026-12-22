@@ -833,6 +833,17 @@ def config_ref(value):
     return fleet
 
 
+@contextlib.contextmanager
+def publishing(cfg, fleet, before=None):
+    """Serialize the last enqueue step with removal. Never hold this lock while copying files or waiting on a peer."""
+    with _Lock("publish"):
+        # Compare removal records as well as keys. Even a rejoin with the same key starts a new membership.
+        if ((before is not None and before.get(fleet) != removed_peers().get(fleet))
+                or (fleet in cfg["peers"] and fleet not in without_removed(cfg)["peers"])):
+            raise RelayError("fleet %s was removed while queuing" % fleet)
+        yield
+
+
 def _append_item(item):
     mesh._append_line(outbox_path(), json.dumps(item, sort_keys=True))
 
@@ -906,6 +917,7 @@ def send(frm, to, text, *, stable_id=None):
 
 def _send_here(frm, lane, fleet, text, stable_id):
     """send() on the current relay."""
+    before = removed_peers()
     try:
         cfg = load_config()
     except RelayError as e:
@@ -928,7 +940,8 @@ def _send_here(frm, lane, fleet, text, stable_id):
             item = {"kind": "msg", "id": stable_id or secrets.token_hex(16), "from": cfg["self"]["name"], "to": fleet,
                     "from_lane": frm, "to_lane": lane, "seq": seq, "ts": int(time.time()), "sentAt": mesh.now(),
                     "text": text}  # sentAt (#776): `ts` is a header field, so seal() drops it from the body
-            _append_item(item)
+            with publishing(cfg, fleet, before):
+                _append_item(item)
         else:
             fields = ("kind", "from", "to", "from_lane", "to_lane", "text")
             if tuple(existing.get(k) for k in fields) != ("msg", cfg["self"]["name"], fleet, frm, lane, text):
@@ -969,9 +982,10 @@ def seal(cfg, item, key=None):
 # ---------------------------------------------------------------- receive
 
 def _ack(cfg, fleet, of, status, detail, to_lane=None):
-    _append_item({"kind": "ack", "id": secrets.token_hex(16), "of": of, "from": cfg["self"]["name"], "to": fleet,
-                  "to_lane": to_lane, "status": status, "detail": (detail or "")[:DETAIL_CAP],
-                  "ts": int(time.time())})
+    with publishing(cfg, fleet):
+        _append_item({"kind": "ack", "id": secrets.token_hex(16), "of": of, "from": cfg["self"]["name"], "to": fleet,
+                      "to_lane": to_lane, "status": status, "detail": (detail or "")[:DETAIL_CAP],
+                      "ts": int(time.time())})
 
 
 def preserve_damage(path, raw, location=""):
@@ -1811,7 +1825,7 @@ def queue_rename_notice(cfg, peer, old, new, grace_until, pub):
     """Append one rename notice for `peer` to the outbox; returns its id. Caller records it in the journal."""
     item = {"kind": RENAME_KIND, "id": secrets.token_hex(16), "from": new, "to": peer, "old": old, "new": new,
             "pub": pub, "grace_until": grace_until, "ts": int(time.time())}
-    with _Lock("outbox"):
+    with _Lock("outbox"), publishing(cfg, peer):
         _append_item(item)
     log("relay: queued rename notice %s -> %s for %s id %s" % (old, new, peer, item["id"]))
     return item["id"]
@@ -2088,22 +2102,25 @@ def remove_peer(fleet):
             raise RelayError("no peer %s in relay.json (peers: %s); nothing was removed"
                              % (fleet, ", ".join(sorted(cfg["peers"])) or "none"))
 
+        removal = secrets.token_hex(16)
+
         def record(done):
             waiting = [it for _, it in read_items(checkpoint=relay_dir("outbox.offset")) if it["to"] in names]
             for name in names:
                 old = (gone.get(name) or {}).get("items", [])
-                gone[name] = {"of": fleet, "at": int(time.time()), "done": done,
+                gone[name] = {"of": fleet, "removal": removal, "at": int(time.time()), "done": done,
                               "items": sorted({*old, *(it["id"] for it in waiting if it["to"] == name)})}
             _write_private(removed_path(), json.dumps(gone, sort_keys=True) + "\n")
             return sum(it["kind"] == "msg" for it in waiting)
 
-        messages = record(False)  # before relay.json changes: a round under way reads it
-        if fleet in cfg["peers"]:
-            doc["peers"].pop(fleet)
-            for name in names[1:]:
-                doc["renamed_peers"].pop(name, None)
-            replace_config(doc, path)
-            messages = record(False)  # and what was queued up to that moment
+        with _Lock("publish"):
+            messages = record(False)  # before relay.json changes: a round under way reads it
+            if fleet in cfg["peers"]:
+                doc["peers"].pop(fleet)
+                for name in names[1:]:
+                    doc["renamed_peers"].pop(name, None)
+                replace_config(doc, path)
+                messages = record(False)  # and what was queued up to that moment
         held = 0
         for name in names:
             with _Lock("peer-%s" % name), _Lock("account-claims-%s" % name):

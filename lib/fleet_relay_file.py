@@ -317,51 +317,76 @@ class _FromOtherRelays:
     def __init__(self):
         core, here = _core(), _core().relay_label()
         self.files, self.hashes = {}, {}
-        for label in core.relays():
+        # A config may have been retired while its receipts are still on disk.
+        labels = {""}
+        try:
+            labels.update(n for n in os.listdir(core.relays_root())
+                          if core.FLEET_NAME.fullmatch(n) and n != core.DEFAULT_RELAY)
+        except FileNotFoundError:
+            pass
+        for label in sorted(labels):
             if label == here:
                 continue
             with core.on_relay(label):
                 try:
                     self._read(core, core.shown(label))
-                except (OSError, ValueError, RecursionError, core.RelayError) as exc:
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
                     raise ValueError("refused: what came in on relay %s can't be read (%s), so a file from there could "
                                      "go out on another relay; nothing was sent" % (
                                          core.shown(label), type(exc).__name__)) from exc
 
     def _read(self, core, name):
-        with open(core.config_path(), encoding="utf-8") as f:
-            doc = json.load(f)
-        me = doc.get("self") if isinstance(doc, dict) else None
-        root = core.drop_root(me.get("files_dir") if isinstance(me, dict) else None)
+        roots = {core.relay_dir("files"), core.drop_root(None)}
+        try:
+            with open(core.config_path(), encoding="utf-8") as f:
+                doc = json.load(f)
+            roots.add(core.drop_root(doc["self"].get("files_dir")))
+        except FileNotFoundError:
+            pass
+        try:
+            with open(core.relay_dir("drop-roots.json")) as f:
+                previous = json.load(f)
+            if not isinstance(previous, list) or not all(isinstance(r, str) and os.path.isabs(r) for r in previous):
+                raise ValueError("invalid drop roots")
+            roots.update(previous)
+        except FileNotFoundError:
+            pass
 
         def fail(exc):
             if not isinstance(exc, FileNotFoundError):
                 raise exc
 
-        def record(files):
-            for f in files if isinstance(files, list) else ():
-                if isinstance(f, dict) and f.get("size") and isinstance(f.get("sha256"), str):  # empty files are all alike
-                    self.hashes[f["sha256"]] = name
+        def record(row):
+            files = row.get("files") if isinstance(row, dict) else None
+            if not isinstance(files, list) or not files:
+                raise ValueError("invalid file receipt")
+            for f in files:
+                digest = f.get("sha256") if isinstance(f, dict) else None
+                if not isinstance(digest, str) or not SHA.fullmatch(digest):
+                    raise ValueError("invalid file digest")
+                self.hashes[digest] = name
 
-        for top in (root, core.relay_dir("incoming")):
+        incoming = core.relay_dir("incoming")
+        for top in roots | {incoming}:
             for folder, _, names in os.walk(top, onerror=fail):
                 for n in names:
                     path = os.path.join(folder, n)
                     try:
                         st = os.stat(path)
-                    except FileNotFoundError:  # cleaned up just now, or a link to nothing
+                        self.files[st.st_dev, st.st_ino] = name
+                        if n == ".relay-manifest.json" or (n == "meta.json" and top == incoming):
+                            with open(path, "rb") as f:
+                                row = json.load(f)
+                            record(row["manifest"] if top == incoming else row)
+                    except FileNotFoundError:
                         continue
-                    self.files[st.st_dev, st.st_ino] = name
-                    if n == ".relay-manifest.json":
-                        record((_read_json(path, required_object=True) or {}).get("files"))
-                    elif n == "meta.json" and top != root:
-                        record(((_read_json(path, required_object=True) or {}).get("manifest") or {}).get("files"))
-        index = os.path.join(root, "index.jsonl")
-        if os.path.lexists(index):
-            with open(index, "rb"):  # a folder or an unreadable file is an error here, not an empty list
-                pass
-            for row in core.state_rows(index):
-                record(row.get("files"))
+            if top != incoming:
+                try:
+                    with open(os.path.join(top, "index.jsonl"), "rb") as f:
+                        for line in f:
+                            record(json.loads(line))
+                except FileNotFoundError:
+                    pass
 
     def refuse(self, name, stream=None, sha256=None):
         came = None
@@ -378,6 +403,7 @@ def _send_file_here(frm, lane, fleet, paths, xfer):
     """send_file on the current relay."""
     core = _core()
     mesh._check_name(frm)
+    before = core.removed_peers()
     cfg = core.load_config()
     fleet = core.resolve_peer(cfg, fleet)  # a peer's old name reaches it after its rename (#722)
     if fleet not in cfg["peers"]:
@@ -423,7 +449,8 @@ def _send_file_here(frm, lane, fleet, paths, xfer):
                 "state": "sending", "manifest_sent": False, "next": 0, "pending": [], "got": 0, "rounds": 0,
                 "created": now, "last": now, "wires": []}
         _write_json(os.path.join(tmp, "meta.json"), meta)
-        os.rename(tmp, sending_dir(xfer))
+        with core.publishing(cfg, fleet, before):
+            os.rename(tmp, sending_dir(xfer))
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
@@ -811,8 +838,9 @@ def _queue(cfg, fleet, inner, *, item_id=None):
     core = _core()
     if item_id and any(item.get("id") == item_id for _, item in core.read_items()):
         return
-    core._append_item(dict(inner, id=item_id or secrets.token_hex(16), **{
-        "from": cfg["self"]["name"], "to": fleet, "ts": int(time.time())}))
+    with core.publishing(cfg, fleet):
+        core._append_item(dict(inner, id=item_id or secrets.token_hex(16), **{
+            "from": cfg["self"]["name"], "to": fleet, "ts": int(time.time())}))
 
 
 def _ack_file(cfg, fleet, x, status, detail, *, once=False):
@@ -1129,6 +1157,23 @@ def _try_complete(cfg, fleet, x):
         raise
 
 
+def _remember_drop(root):
+    """Keep custom receive paths available to senders with a different environment or a later config."""
+    core = _core()
+    root = os.path.abspath(root)
+    if root == os.path.abspath(core.relay_dir("files")):
+        return
+    path = core.relay_dir("drop-roots.json")
+    with core._Lock("drop-roots"):
+        try:
+            with open(path) as f:
+                roots = json.load(f)
+        except FileNotFoundError:
+            roots = []
+        if root not in roots:
+            _write_json(path, roots + [root])
+
+
 def _complete(cfg, fleet, x):
     """Assemble, verify and drop a transfer whose manifest and chunks are all here. Caller holds the lock."""
     rec = _incoming_meta(fleet, x)
@@ -1136,6 +1181,7 @@ def _complete(cfg, fleet, x):
         return None
     m = rec["manifest"]
     root = drop_dir(cfg)
+    _remember_drop(root)
     stage = os.path.join(root, ".staging", fleet, x)
     inbox = rec["to_lane"] == INBOX_WIRE
     private = rec["to_lane"] == LIVE_INTAKE
@@ -1586,10 +1632,10 @@ def _follow(meta, wait):
     while True:
         st = transfer_state(meta["xfer"]) or {}
         if st.get("state") == "delivered":
-            print("DELIVERED %s: %s" % (meta["xfer"], st.get("detail", "")))
+            print("DELIVERED %s: %s" % (meta["xfer"], fleet_inbox_text.body(st.get("detail", ""))))
             return 0
         if st.get("state") == "failed":
-            print("FAILED %s: %s" % (meta["xfer"], st.get("detail", "")))
+            print("FAILED %s: %s" % (meta["xfer"], fleet_inbox_text.body(st.get("detail", ""))))
             return 1
         if time.monotonic() >= deadline:
             print("WAITING %s: still %s after %ds (the relay agent carries it: fleet relay status)" % (

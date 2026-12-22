@@ -189,6 +189,22 @@ class TestPeerTextIsOneMessage(SafetyBase):
             shown = mesh.t_peer_inbox({"name": "alice"})
         self.assertOneEach(shown, want, FORGED)
 
+    def test_pointer_wakes(self):
+        with self.at(self.a), patch.object(mesh, "_carry_text", return_value=None):
+            for name, sender, parts in self.bad_texts():
+                with self.subTest(name=name), patch.object(mesh, "_rewake_lines", return_value=(1, 0, sender)):
+                    self.assertOneEach(mesh.wake_note(sender, "cx", {}), 0, *parts)
+                    self.assertOneEach(mesh.rewake("cx")[1], 0, *parts)
+
+    def test_transfer_result(self):
+        for state in ("failed", "delivered"):
+            for name, text, parts in self.bad_texts():
+                out = io.StringIO()
+                with self.subTest(state=state, name=name), contextlib.redirect_stdout(out), patch.object(
+                        rfile, "transfer_state", return_value={"state": state, "detail": text}):
+                    rfile._follow({"xfer": "0" * 32}, 0)
+                    self.assertOneEach(out.getvalue(), 0, *parts)
+
     def test_relay_messages(self):
         for seq, (name, text, _) in enumerate(self.bad_texts(), 1):
             self.from_bravo(self.msg(text, seq))
@@ -417,6 +433,24 @@ class TestReceivedFilesStayOnTheirRelay(TwoSides):
     def test_by_its_path(self):
         self.assertStays(self.got)
 
+    def test_drop_override_is_remembered_after_receiver_exits(self):
+        root = os.path.join(self.tmp, "custom-drop")
+        with patch.dict(os.environ, FLEET_RELAY_DROP=root):
+            with self.at(self.b):
+                x = rfile.send_file("bob", "cx@alpha", [self.got])["xfer"]
+            for _ in range(6):
+                self.pump(self.b)
+                self.pump(self.a)
+        landed = os.path.join(root, "bravo", x, "report.md")
+        self.assertTrue(os.path.isfile(landed))
+        # Change the file in place to exercise the folder check independently of its hash.
+        write(landed, "edited")
+        self.assertStays(landed)
+
+    def test_default_drop_without_its_config(self):
+        os.rename(os.path.join(self.a.state, "relay.json"), os.path.join(self.a.state, "old-config"))
+        self.assertStays(self.got)
+
     def test_by_a_relative_path(self):
         old = os.getcwd()
         self.addCleanup(os.chdir, old)
@@ -502,16 +536,32 @@ class TestReceivedFilesStayOnTheirRelay(TwoSides):
         os.makedirs(index)
         self.assertStays(mine)
 
+    def test_damaged_records(self):
+        mine = os.path.join(self.src, "mine.md")
+        write(mine, "mine")
+        for path in (os.path.join(self.a.state, "relay", "files", "index.jsonl"),
+                     os.path.join(os.path.dirname(self.got), ".relay-manifest.json")):
+            with self.subTest(path=path):
+                with open(path) as f:
+                    saved = f.read()
+                try:
+                    write(path, "{")
+                    self.assertStays(mine)
+                finally:
+                    write(path, saved)
+
     def test_what_may_still_go(self):
-        """The same relay, a file of one's own, and an empty file (every empty file has the same hash)."""
+        """The same relay, a file of one's own, and an empty file until its hash is on record."""
         self.assertTrue(self.try_send(self.got, to="cx@bravo")["xfer"])
         mine, empty = os.path.join(self.src, "mine.md"), os.path.join(self.src, "empty")
         write(mine, "mine")
         write(empty, "")
+        self.assertTrue(self.try_send(mine, empty)["xfer"])
         with open(os.path.join(self.a.state, "relay", "files", "index.jsonl"), "a") as f:
             f.write(json.dumps({"xfer": "0" * 32, "from": "bravo", "path": "/gone", "files": [
                 {"name": "e", "size": 0, "sha256": hashlib.sha256(b"").hexdigest()}]}) + "\n")
-        self.assertTrue(self.try_send(mine, empty)["xfer"])
+        with self.assertRaisesRegex(ValueError, "another relay"):
+            self.try_send(empty)
 
     def test_with_one_relay_nothing_is_looked_up(self):
         shutil.rmtree(self.home_b)
@@ -531,6 +581,44 @@ class TestRemoveAPeer(TwoSides):
         self.assertNotIn("bravo", self.config()["peers"], "no command removes a peer: %s" % shown.strip()[-200:])
         self.assertEqual(code, 0, shown)
         return shown
+
+    def test_removal_before_message_append(self):
+        real = relay._next_seq
+
+        def remove_then_number(fleet):
+            self.gone()
+            return real(fleet)
+
+        with self.at(self.a), patch.object(relay, "_next_seq", remove_then_number):
+            with self.assertRaisesRegex(ValueError, "removed"):
+                relay.send("alice", "cx@bravo", "outgoing")
+
+    def test_same_key_readded_during_enqueue(self):
+        real = relay._next_seq
+
+        def rejoin_then_number(fleet):
+            doc = self.config()
+            self.gone()
+            with open(relay.config_path(), "w") as f:
+                json.dump(doc, f)
+            return real(fleet)
+
+        with self.at(self.a), patch.object(relay, "_next_seq", rejoin_then_number):
+            with self.assertRaisesRegex(ValueError, "removed"):
+                relay.send("alice", "cx@bravo", "outgoing")
+
+    def test_removal_before_spool_publish(self):
+        path = os.path.join(self.src, "file.txt")
+        write(path, "contents")
+        real = rfile.check_manifest
+
+        def remove_then_check(m):
+            self.gone()
+            return real(m)
+
+        with patch.object(rfile, "check_manifest", remove_then_check):
+            with self.assertRaisesRegex(ValueError, "removed"):
+                self.send_file([path])
 
     def test_its_entry_names_and_claims_go_and_the_answer_says_what_is_left(self):
         doc = self.config()
