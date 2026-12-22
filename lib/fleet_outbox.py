@@ -481,10 +481,12 @@ def load_ledger():
         if m and m.get("state") in OPEN:
             m.update(state=UNCLEAR, approval=row.get("approval"))
     living.finish_not_sent(d, approvals)
+    d.inherited = hand.inherited(d, approvals)
     return d
 
 
 def save_ledger(d):
+    hand.preserve(d)
     tmp = LEDGER + ".tmp.%d" % os.getpid()
     try:
         with open(tmp, "w") as f:

@@ -230,6 +230,25 @@ def derived(d, rows, journal):
     return out
 
 
+def inherited(d, journal):
+    """Remember older holds before an edit can overwrite even the text file. Reading a ledger never writes a hold."""
+    candidates = {k: m for k, m in d.items() if m.get("state") == ob.UNCLEAR or m.get("copiedAt")}
+    return derived(candidates, load(), journal) if candidates else []
+
+
+def preserve(d):
+    """Persist inherited evidence before a drop, merge or edit makes it impossible to reconstruct."""
+    lost = []
+    for r in getattr(d, "inherited", ()):
+        m = d.get(r["id"])
+        if not m or m.get("state") == "dropped" or m.get("merge") or not current(r, m):
+            lost.append(r)
+    if lost:
+        rows = load()
+        known = {x["key"] for x in rows}
+        save(rows + [r for r in lost if r["key"] not in known], d, journal_rows())
+
+
 def everything(d, journal=None):
     """(rows, journal): the record and what the ledger alone says."""
     journal = journal_rows() if journal is None else journal
@@ -255,6 +274,19 @@ def put(d, m, reason, src, digest, attempt=None, since=None, hashes=(), keys=(),
            "keys": sorted({*_KEYS.get(digest, ()), *keys}), "places": [place(src)], "card": card_of(m),
            "since": min([since or ob.iso(), *starts]), "reason": reason, "attempt": attempt, "open": None, "answer": None,
            "ignored": sorted({x for r in old for x in r.get("ignored") or []}), **more}
+    if reason == "reported":
+        for prior in old:
+            if status(prior, m, journal) != HELD:
+                continue
+            for field in ("keys", "hashes"):
+                row[field] = sorted(set(row[field]) | set(prior[field]))
+            if differs(prior, journal):
+                row["differs"] = True
+            if prior.get("card"):
+                row["card"] = prior["card"]
+            for target in prior["places"]:
+                if target not in row["places"]:
+                    row["places"].append(target)
     save([r for r in rows if r not in old] + [row], d, journal)
     return row
 
@@ -378,7 +410,7 @@ def report(d, m, said):
     if not labels(row, m):
         name(row, d)
     save(rows, d, journal)
-    return labels(row, m)[0], not other
+    return labels(row, m)[0], not differs(row, journal)
 
 
 # ---- hand-begin, hand-cancel ----------------------------------------------------------------------------------

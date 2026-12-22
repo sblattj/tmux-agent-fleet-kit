@@ -839,6 +839,37 @@ class Ends(Hand):
         self.post("p-1")
         self.is_free("a")
 
+    def test_08_inherited_hold_survives_first_change(self):
+        for change in ("drop copied", "drop unclear", "edit copied"):
+            with self.subTest(change):
+                self.tearDown(), self.doCleanups(), self.setUp()
+                n = self.approved()
+                if change == "drop unclear":
+                    self.unclear_()
+                else:
+                    self.fleet("copy", "a", desk="decide")
+                (self.odir / "holds.json").unlink()
+                if change.startswith("drop"):
+                    self.fleet("drop", "a", "--reason", "done")
+                else:
+                    self.add("a", "New text.", "--separate", thread=THREAD)
+                self.draft("b")
+                self.is_held(n, "preview", "b")
+                self.answer(n, "not sent")
+                self.is_free("b")
+
+    def test_08_repeated_refusal_keeps_readback(self):
+        n = self.approved()
+        self.expire("a")
+        self.press("a", "Different words.", rc=1)
+        out = self.press(rc=1)
+        self.assertNotIn("or not sent", out)
+        self.draft("b", "Different words.")
+        self.is_held(n, "preview", "b")
+        self.assertNotEqual(self.say("not sent %s" % n)[0], 0)
+        self.answer(n, "sent")
+        self.is_free("b")
+
     def test_08_a_draft_from_before_the_record(self):
         """Unclear or copied by a kit that wrote no holds.json: the ledger alone holds the text."""
         for name in ("unclear", "copied"):
