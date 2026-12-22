@@ -58,7 +58,7 @@ printf '#!/usr/bin/env bash\necho "$*" >> %q\nexit ${FAKE_RC:-0}\n' "$FLOG" > "$
 inst() { # script args... : scratch HOME, scratch socket and state, fake fleet; FLEET_NO_DESKS dropped
   local s=$1; shift
   ( unset CODEX_HOME KIRO_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME FLEET_NO_DESKS
-    export HOME=$IH FLEET_BIN=$FAKE FLEET_CLAUDE_BIN=$ROOT/test/stubs/claude-plugin FLEET_CDP_INSTALL=0 FLEET_TMUX_SOCKET=$(sock inst-$$) FLEET_TMUX_SESSION=isess FLEET_STATE=$T/istate
+    export HOME=$IH FLEET_BIN=$FAKE FLEET_CLAUDE_BIN=${INST_CLAUDE:-$ROOT/test/stubs/claude-plugin} FLEET_CDP_INSTALL=0 FLEET_TMUX_SOCKET=$(sock inst-$$) FLEET_TMUX_SESSION=isess FLEET_STATE=$T/istate
     bash "$ROOT/install/$s" --prefix "$IH/.local" "$@" ) 2>&1
 }
 : > "$FLOG"; out=$(inst claude.sh); rc=$?
@@ -72,6 +72,10 @@ for s in codex kiro opencode agy; do
   : > "$FLOG"; out=$(inst $s.sh --dry-run); rc=$?
   t "install/$s.sh --dry-run prints fleet desks up --cli $s" bash -c 'test "$1" = 0 && printf "%s" "$2" | grep -q "would run: .* desks up --cli $3$"' _ "$rc" "$out" "$s"
 done
+# issue #1049: a claude that says it is not signed in; everything else goes to the usual stub
+printf '#!/bin/sh\n[ "$1 $2" != "auth status" ] || { echo "{\\"loggedIn\\": false}"; exit 1; }\nexec %q "$@"\n' "$ROOT/test/stubs/claude-plugin" > "$T/claude-signed-out"; chmod +x "$T/claude-signed-out"
+: > "$FLOG"; out=$(INST_CLAUDE=$T/claude-signed-out inst claude.sh); rc=$?
+t "install/claude.sh, not signed in: exits 0, starts no desk, ends with the next step" bash -c 'test "$1" = 0 && ! grep -q "^desks up" "$2" && printf "%s\n" "$3" | tail -1 | grep -q "next: run claude, sign in, then: fleet desks up --cli claude"' _ "$rc" "$FLOG" "$out"
 : > "$FLOG"; out=$(FAKE_RC=1 inst claude.sh); rc=$?
 t "install/claude.sh: a failed desks up FAILs with the rerun hint" bash -c 'test "$1" != 0 && printf "%s" "$2" | grep -q "^FAIL fleet desks up failed .*--no-desks"' _ "$rc" "$out"
 : > "$FLOG"; out=$(inst claude.sh --trust "$T" --trust-only); rc=$?

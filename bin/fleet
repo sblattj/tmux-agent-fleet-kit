@@ -105,7 +105,7 @@
 #                                                       every model kept; off brings back what on took (lib/fleet_night.py, #269)
 #   fleet overnight [--until TIME] [--json]             what works before --until (next 08:00): desks, lanes, table, timers,
 #                                                       tokens, box agents, a night on dry run; read-only (lib/fleet_overnight.py, #642)
-#   fleet desks status   each desk live/down/off + WATCH/LEARN auto (any role)
+#   fleet desks status   each desk live/stuck/down/off + WATCH/LEARN auto (any role)
 #   fleet desks off DESK [--why T] [--yes] | on DESK | off-list   turn one desk off until `on` (lib/fleet_desks_off.py, #268)
 #   fleet desks adopt DESK [--pane %N | --pid N] [--dry-run]   register a DECIDE or OUTBOX session the roster lost, or one that takes over a dead desk (ROUTE or human, #824, #895)
 #   fleet desks restart DESK [--timeout S] [--no-proof] [--wait] [--dry-run]
@@ -2824,6 +2824,22 @@ claude_dialog_text() { # captured pane text -> the codes above
   # resume_size_dialog_parse is the exact rule; lib/fleet_resume_dialog.py answers it with Resume full session as-is)
   if grep -Eq "${pre}Resume from summary \(instant, recommended\)${post}" <<< "$1" \
      && grep -Eq "${pre}Resume full session as-is${post}" <<< "$1"; then return 7; fi
+  # 8 (issue #1049): Claude Code's first-start screen (theme) or its sign-in screen, by the title row plus an option row.
+  # Row starts only, since a narrow pane wraps the rest; 2.1.354 shows the theme options without numbers
+  local opt='^(│|❯|>|✔|[[:space:]])*([0-9]+\.[[:space:]]+)?'
+  if grep -Eq "${pre}Choose the text style that" <<< "$1" \
+     && grep -Eq "${opt}(Auto \(match|Dark mode|Light mode)" <<< "$1"; then return 8; fi
+  if grep -Eq "${pre}Select login method:${post}" <<< "$1" \
+     && grep -Eq "${opt}(Claude account with|Anthropic Console account|3rd-party platform)" <<< "$1"; then return 8; fi
+  return 1
+}
+resume_dialog() { # pane -> claude_dialog, for a resumed session. Its drawn history can quote the first-start or sign-in
+  # screen (8, issue #1049), so 8 counts only when Claude itself says it is not signed in; asked once, kept in $sout
+  local code=0
+  claude_dialog "$1" || code=$?
+  [ "$code" = 8 ] || return "$code"
+  [ -n "${sout:-}" ] || { sout=0; signed_in || sout=$?; }
+  [ "$sout" = 1 ] && return 8
   return 1
 }
 claude_dialog_why() { # code [lane] -> what the pane is waiting at, and the key that stops it
@@ -2874,10 +2890,11 @@ proof_claude() { # name sid pane mode pane_pid
   roster_merge "$name" "$(jq -n --argjson p "$pid" --arg at "$(now)" '{pid:$p,at:$at}')"
   # The first prompt is only submitted past the workspace-trust dialog, and the transcript appears then.
   if [ "$mode" != resume ]; then
-    poll 'f=$(ls "$transcript_home"/projects/*/"$sid".jsonl 2>/dev/null | head -1 || true); [ -n "$f" ] || { claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6) return $cdlg ;; esac; false; }' "$PROOF_T" || rc=$?
+    poll 'f=$(ls "$transcript_home"/projects/*/"$sid".jsonl 2>/dev/null | head -1 || true); [ -n "$f" ] || { claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6|8) return $cdlg ;; esac; false; }' "$PROOF_T" || rc=$?
     case ${rc:-0} in
       0) ;;
       2) trust_dialog_die "$name" "$pid" "$pane" ;;
+      8) sign_in_die "$name" "$pid" "$pane" ;;
       3) die "pid $pid is waiting at Claude's Bypass Permissions accept dialog in pane $pane (seen intermittently even with skipDangerousModePermissionPrompt set); accept it in the pane (fleet attach) or fleet stop $name and relaunch" ;;
       4|5|6) die "pid $pid is waiting at $(claude_dialog_why "$rc" "$name") in pane $pane" ;;
       *) die "pid $pid started but its transcript never appeared after ${PROOF_T}s (first prompt not submitted); look at pane $pane" ;;
@@ -2890,9 +2907,9 @@ proof_claude() { # name sid pane mode pane_pid
     # issue #807: the account dialog (6) shows while the session registers, so a pane captured before the dialog was
     # drawn and a registration read just after it was written passed as OK. The registration only counts once a capture
     # taken after it was seen still shows no dialog.
-    local rpoll='claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6|7) return $cdlg ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1 \
-      && { claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6|7) return $cdlg ;; esac; true; }'
-    local seen= rdout=
+    local rpoll='resume_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6|7|8) return $cdlg ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1 \
+      && { resume_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6|7|8) return $cdlg ;; esac; true; }'
+    local seen= rdout= sout=
     while :; do
       rc=0; poll "$rpoll" "$PROOF_T" || rc=$?
       case ${rc:-0}:$seen in
@@ -2908,6 +2925,7 @@ proof_claude() { # name sid pane mode pane_pid
       0) ;;
       7) die "pid $pid is waiting at Claude's resume-size dialog in pane $pane (resume): ${rdout:-not answered}; pick 2 (Resume full session as-is) in the pane (fleet attach $name), never Resume from summary" ;;
       2) trust_dialog_die "$name" "$pid" "$pane" " (resume)" ;;
+      8) sign_in_die "$name" "$pid" "$pane" " (resume)" ;;
       3) die "pid $pid is waiting at Claude's Bypass Permissions accept dialog in pane $pane (resume); accept it in the pane (fleet attach) or fleet stop $name and relaunch" ;;
       4|5|6) die "pid $pid is waiting at $(claude_dialog_why "$rc" "$name") in pane $pane (resume)" ;;
       *) die "pid $pid resumed but never registered $reg after ${PROOF_T}s; look at pane $pane" ;;
@@ -3623,6 +3641,8 @@ cmd_ls() {
   # issue #754: a worker whose CLI is not the configured worker default gets cli-default=C source=S [reason="..."]
   local wcli; wcli=$(python3 "$ROOT/lib/fleet_roles.py" get cli worker 2>/dev/null) || wcli=
   lanes=$(lanes_alive)  # one tmux call: the lanes whose recorded pane is still theirs
+  # issue #1050: a live pane whose lane never got its first prompt is stuck, not alive (no tmux call when none is pending)
+  local stuck; stuck=$(FLEET_STATE=$STATE FLEET_TMUX_SOCKET=${SOCKET:-} python3 "$ROOT/lib/fleet_first_prompt.py" stuck 2>/dev/null || true)
   # issue #152: items=N bundle="<reason>" (or BUNDLED-NO-REASON) for a lane whose goal names 2+ issue/PR refs
   itags=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_items.py" ls 2>/dev/null || true)
   # issue #854: decisions=Q1,Q2, the decision-desk calls that authorized the lane
@@ -3635,10 +3655,11 @@ cmd_ls() {
   for n in $(printf '%s\n' "$rows" | awk -F '\037' '$5 == "acp" {print $1}'); do
     if FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" alive "$n"; then acp_alive="$acp_alive$n"$'\n'; fi
   done
-  [ -z "$rows" ] || printf '%s\n' "$rows" | LS_LANES=$lanes LS_ACP=$acp_alive LS_MESH=$meshes LS_ITAGS=$itags LS_DTAGS=$dtags LS_SIDES=$sides LS_WCLI=$wcli \
+  [ -z "$rows" ] || printf '%s\n' "$rows" | LS_LANES=$lanes LS_STUCK=$stuck LS_ACP=$acp_alive LS_MESH=$meshes LS_ITAGS=$itags LS_DTAGS=$dtags LS_SIDES=$sides LS_WCLI=$wcli \
     awk -F '\037' '
     BEGIN {
       n = split(ENVIRON["LS_LANES"], a, "\n"); for (i = 1; i <= n; i++) live[a[i]] = 1
+      n = split(ENVIRON["LS_STUCK"], a, "\n"); for (i = 1; i <= n; i++) stuck[a[i]] = 1
       n = split(ENVIRON["LS_ACP"], a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") acp[a[i]] = 1
       n = split(ENVIRON["LS_MESH"], a, "\n")  # first match wins; fields split on blanks like awk does by default
       for (i = 1; i <= n; i++) { split(a[i], w, " "); if (w[1] != "" && !(w[1] in mesh)) mesh[w[1]] = w[2] }
@@ -3652,7 +3673,7 @@ cmd_ls() {
     {
       name = $1; pane = $4
       if ($5 == "acp") { pane = "acp"; alive = (name in acp) ? "alive" : "dead" }
-      else alive = (name in live) ? "alive" : "dead"
+      else alive = !(name in live) ? "dead" : (name in stuck) ? "stuck" : "alive"
       if (pane == "") pane = "-"
       m = (name in mesh) ? mesh[name] : ""; if (m == "") m = "?"
       t = (name in itag) ? itag[name] : ""
@@ -3731,6 +3752,20 @@ trust_dialog_die() { # name pid pane suffix -> stop the half-started lane, then 
     how="could not stop the half-started lane (fleet stop $name first), then"
   fi
   die "pid $pid is waiting at Claude's workspace-trust dialog in pane $pane$sfx; $how run: bash $(printf '%q' "$ROOT/install/claude.sh") --trust $(printf '%q' "$dir") --trust-only and launch $name again"
+}
+
+signed_in() { python3 "$ROOT/lib/fleet_first_prompt.py" signed-in "${FLEET_CLAUDE_BIN:-claude}"; } # 0 yes, 1 no, 2 can't tell
+sign_in_die() { # name pid pane suffix -> stop the half-started lane, then FAIL naming the screen (issue #1049)
+  local name=$1 pid=$2 pane=$3 sfx=${4:-} left how again
+  if left=$(stop_lane_pane "$name" "$pane" 2>/dev/null); then
+    flog "$name stopped at Claude Code's first-start or sign-in screen pane=$pane${left:+ leftover=$left}"
+    roster_merge "$name" '{"launchPending":false}'
+    how="the half-started lane was stopped."
+  else
+    how="could not stop the half-started lane (fleet stop $name first)."
+  fi
+  again="launch $name again"; [ "$(roster_get "$name" mode)" != desk ] || again="run fleet desks up again"
+  die "pid $pid is at Claude Code's first-start or sign-in screen in pane $pane$sfx, so $name never got its first prompt; $how Next: run claude, sign in, finish its first questions, then $again"
 }
 
 cmd_stop() {

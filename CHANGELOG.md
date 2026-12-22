@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- Setup on a new computer says to sign in to Claude Code (fixes #1049). When it is not signed in, `fleet bootstrap` and `install/claude.sh` skip the desks instead of waiting 90 seconds for one that can't start, and end with the next step: run `claude`, sign in, then `fleet desks up --cli claude`. A missing sign-in alone exits 0. A lane that starts on Claude Code's first-start or sign-in screen is stopped at once with an error that names the screen.
+- A desk stuck on Claude Code's first-start screen no longer counts as running (fixes #1050). `fleet ls`, `fleet desks status` and `fleet desk-view` say `stuck`, and `fleet doctor install` has a finding for it. `fleet desks up` names the desk and starts it again once Claude Code is signed in; until then it exits 1 with the command to run.
+
 ## v1.0.45 (2026-12-21)
 
 ### Fixed

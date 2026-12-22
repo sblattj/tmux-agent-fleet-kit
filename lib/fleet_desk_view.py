@@ -66,6 +66,8 @@ def observe(name, key, text, row, snapshot, root):
         return "unknown", None, None, text, None
     if key == "paneless":
         return "live", "unknown", True, None, True
+    if key == "stuck":  # issue #1050
+        return "stuck", None, False, text, True
     acp = row.get("transport") == "acp" and row.get("status") not in ("parked", "done", "archived")
     if key != "live" and not acp:
         if row.get("status") == "parked":
@@ -121,7 +123,7 @@ def records(roster, root):
     runs, is off or is parked. A desk 1.0 retired is never listed, not even while its old session still runs."""
     off = {} if retired.damage() else None  # unreadable: only the desks gone without a record, as desks status does
     shown = [(name, key, text) for name, key, setup, text in status_keys()
-             if name in lanes.DESK_TASKS and (setup or key in ("live", "paneless", "off", "parked"))
+             if name in lanes.DESK_TASKS and (setup or key in ("live", "stuck", "paneless", "off", "parked"))
              and not retired.gone(name, roster, off)]
     snapshot = lanes.pane_snapshot()
     with ThreadPoolExecutor(max_workers=9) as pool:

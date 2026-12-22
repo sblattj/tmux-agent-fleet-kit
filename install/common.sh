@@ -823,6 +823,14 @@ fc_desks_up() { # cli
   local cli=$1 fb=${FLEET_BIN:-$FC_REPO/bin/fleet}
   if [ "$FC_DESKS" = 0 ]; then fc_say "skipped: fleet desks up (--no-desks)"; return 0; fi
   if [ "$FC_DRY" = 1 ]; then fc_say "would run: $fb desks up --cli $cli"; return 0; fi
+  # issue #1049: a desk can't start on a Claude Code that is not signed in. Only a plain "no" skips the step
+  local signed=0
+  [ "$cli" != claude ] || python3 "$FC_REPO/lib/fleet_first_prompt.py" signed-in "${FLEET_CLAUDE_BIN:-claude}" || signed=$?
+  if [ "$signed" = 1 ]; then
+    fc_say "skipped: fleet desks up (Claude Code is not signed in yet)"
+    FC_NEXT="next: run claude, sign in, then: fleet desks up --cli $cli"  # the installer prints it as its last line
+    return 0
+  fi
   fc_say "running: $fb desks up --cli $cli"
   "$fb" desks up --cli "$cli" || fc_die "fleet desks up failed (install itself is done); rerun it by hand: fleet desks up --cli $cli, or install with --no-desks"
 }

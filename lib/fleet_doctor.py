@@ -1441,6 +1441,19 @@ def starts_with_file(text, path):
     return text.startswith(want)
 
 
+def check_desk_start():
+    """Issue #1050: a desk on Claude Code's first-start or sign-in screen has a live pane but never got its first
+    prompt. The one rule is lib/fleet_first_prompt.py."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import fleet_first_prompt
+    roster = fleet_first_prompt.panes._roster()
+    return [item("desk-start", name, "pane %s" % roster[name].get("pane"), "stale",
+                 "run claude and sign in if you have not, then fleet desks up",
+                 "its first prompt was never submitted, so the desk is stuck, not running")
+            for name in fleet_first_prompt.stuck_now() if roster.get(name, {}).get("mode") == "desk"]
+
+
 def check_desk_roles():
     """Issue #590: a live desk keeps the role text it was launched with, while its guard (roles/<role>.guard.json) is
     read live from the kit on every tool call. After a kit update the two can disagree until the desk restarts, so each
@@ -1695,7 +1708,7 @@ def doctor():
         items += check_agy_settings() + check_agy_auth_totp() + check_agy_quota() + check_agy_mesh()
     if cli_in_use("codex")[0]:
         items += check_codex_limit()
-    return items + check_tmux_guard_login() + check_tmux_socket() + check_info_pane() + check_desk_goal() + check_roles() + check_codex_model() + check_desk_roles() + check_desk_registration() + check_desk_doorbell() + check_whosaid() + check_outbox_replies()
+    return items + check_tmux_guard_login() + check_tmux_socket() + check_info_pane() + check_desk_goal() + check_roles() + check_codex_model() + check_desk_roles() + check_desk_start() + check_desk_registration() + check_desk_doorbell() + check_whosaid() + check_outbox_replies()
 
 
 def roles_main(rest):
