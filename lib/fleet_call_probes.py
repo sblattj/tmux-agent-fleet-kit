@@ -192,7 +192,8 @@ def send(to, text, message_id):
         res = mesh.deliver(SENDER, to, text, message_id=message_id)
         if "inbox already written" in res:
             entry = mesh.load_roster().get(to)
-            if entry and entry.get("status") == "live" and not mesh.hold_reason(to, entry):
+            if entry and entry.get("status") == "live" and not mesh.hold_reason(to, entry) \
+                    and not mesh.woken_for(to, message_id):
                 mesh.wake(SENDER, to, text, entry)
         return res
     except Exception as e:  # the lines are ours and clean, so this is the mailbox, and that can clear

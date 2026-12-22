@@ -1177,7 +1177,11 @@ that failed) goes the same way (#1060): `wake/<to>.deferred` gets `refused: true
 again on each try. It also ends when the lane is parked, done or held, or after `FLEET_WAKE_TRIES` tries. At the limit
 ROUTE gets one `WAKE-DEFERRED` line naming the lane and the message id (never about ROUTE itself). `fleet tick` starts
 a waker again for a `refused` marker whose waker died with its job. A desk that never gets typed keys gets no waker.
-Once Enter was pressed but not seen to land, the same messages are never typed again.
+A wake that may have landed (Enter pressed but not seen to submit, or a codex, OpenCode or ACP request that timed out)
+is never repeated for the same lines while the lane keeps its pane and session: the marker's `maybe` holds how many
+inbox lines it covered (`lines`) and that pane and session (`at`). It stays until the lane reads its inbox, and ROUTE
+hears at the limit; a later line is woken for as usual. The marker's own `lines` is the inbox length at the last
+refusal: once those lines are read or woken for, a new refusal starts a new record with its own time and warning.
 Check, type, verify and Enter run under a per-pane flock (`wake/pane-<id>.lock`, waits up to 8 s, else counts as
 busy), so two senders never type into one box at once. After typing, Enter is sent only once the input row reads
 exactly the pointer (whitespace ignored, wrapped rows joined). When the box instead holds only a piece of what was

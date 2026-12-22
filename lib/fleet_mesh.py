@@ -30,6 +30,7 @@ import time
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from functools import lru_cache
 import unicodedata
+import urllib.error
 import urllib.request
 import uuid
 
@@ -1121,8 +1122,10 @@ def acp_wake(frm, to, text, entry):
         # Q994 (#698): the pointer, never the message text: the lane reads the row with peer_inbox, so a raw text
         # queued as a prompt can never be taken for the human's words or run twice
         ans = fleet_acp_host.request(to, {"verb": "prompt", "text": wake_note(frm, to, entry)}, 10.0)
-    except (OSError, ValueError) as e:
+    except (ConnectionRefusedError, FileNotFoundError, PermissionError) as e:
         return "acp socket", False, "no ACP host for %s: %s" % (to, e)
+    except (OSError, ValueError) as e:  # it was asked and gave no answer in time
+        return "acp socket", False, "no ACP host answer for %s: %s; the prompt %s" % (to, e, MAYBE_SENT)
     if ans.get("ok"):
         mark_woken(to)
         return "acp socket", True, "queued %s" % ans.get("queued")
@@ -1187,11 +1190,18 @@ def opencode_parts(frm, to, text, entry, at=None):
 def wake(frm, to, text, entry):
     """Wake lane `to` for a line already in its inbox: (transport, ok, detail). One refused or failed for a lane that is
     live is tried again by a detached waker, and ROUTE hears when it never lands (issue #1060)."""
+    if maybe_sent(to, entry):  # a caller's own retry (a decision, a PR event) of a line that may have landed
+        return "none", False, "not sent again: the last wake " + MAYBE_SENT
+    upto = len(_read_lines(_inbox_path(to)))  # before the try: a line that comes during it has its own sender's wake
     how, ok, detail = _wake(frm, to, text, entry)
     if not ok:
-        detail += retry_refused(to, entry, detail)
+        detail += retry_refused(to, entry, detail, upto)
     elif not entry_typed(entry) and not detail.startswith(("not posted", "deferred")):
-        clear_deferred(to)  # nothing else marks these: a waker still at it must not send a second one
+        # the pointer, or the hint in an OpenCode prompt, covers every line so far: a waker still at it sends no second one
+        if no_type(entry):
+            clear_deferred(to)  # its own retry goes by the unread lines (#663)
+        else:
+            mark_woken(to, upto)
     return how, ok, detail
 
 
@@ -1215,13 +1225,21 @@ def entry_typed(entry):
     return entry.get("transport") != "acp" and entry.get("cli") in ("claude", "kiro", "agy")
 
 
-def retry_refused(to, entry, why):
+def post_failure(e):
+    """The detail of a failed HTTP wake. Only a refused connection or an HTTP error says the prompt never got in; a timeout
+    or a dropped answer after the request was sent does not (issue #1060)."""
+    if isinstance(e, urllib.error.URLError) or not isinstance(e, (OSError, http.client.HTTPException, ValueError)):
+        return str(e)
+    return "%s; the prompt %s" % (e or type(e).__name__, MAYBE_SENT)
+
+
+def retry_refused(to, entry, why, upto=None):
     """Issue #1060: a wake that was refused or failed was only logged, so the message waited for the next sender. Leave the
     deferral marker first (fleet tick starts the waker again when this process's child died with its job), then start
     the waker. Returns the text to add to the result. No-type desks have their own doorbell, retry and alarm."""
     if (no_type(entry) and not typed_doorbell(entry)) or hold_reason(to, entry) or entry.get("status") in ("parked", "done"):
         return ""
-    note_deferred(to, why, refused=True)
+    note_deferred(to, why, refused=True, entry=entry, upto=upto)
     if spawn_waker(to):
         return "; retrying for up to %ds, then ROUTE is told" % int(_env_float("FLEET_WAKE_DEFER_MAX", DEFER_MAX))
     return ""
@@ -1238,6 +1256,8 @@ def _wake(frm, to, text, entry):
         argv = [binary, "queue", "--thread", thread, "--message", wake_note(frm, to, entry)]
         hit = _wake_signin(to, entry, cli)  # issue #691: `codex queue` types nothing; the sign-in still goes to AUTH
         ok, detail = _run(argv)
+        if not ok and detail.startswith("timeout"):
+            detail += "; the message " + MAYBE_SENT
         if hit:
             detail = "%s; the pane shows a sign-in screen (%s), routed to AUTH" % (detail, hit)
         if no_type(entry) and spawn_codex_desk_retry(to):  # issue #663: nothing else retries a lost wake
@@ -1260,7 +1280,7 @@ def _wake(frm, to, text, entry):
                 fleet_opencode.send_prompt(to, port, sid, "\n\n".join(x["text"] for x in parts))
                 return "opencode prompt", True, "sent"
             except Exception as e:
-                return "opencode prompt", False, str(e)
+                return "opencode prompt", False, post_failure(e)
         url = "http://127.0.0.1:%s/session/%s/prompt_async" % (port, sid)
         # issue #554: without `agent` the turn runs as OpenCode's default build agent, with neither the role's prompt
         # nor its deny rules, and nothing in it says to read the inbox. A second part asks for that; the first stays the
@@ -1277,7 +1297,7 @@ def _wake(frm, to, text, entry):
                 code = r.getcode()
             return "opencode prompt_async", 200 <= code < 300, "http %s" % code
         except Exception as e:
-            return "opencode prompt_async", False, str(e)
+            return "opencode prompt_async", False, post_failure(e)
     if cli in ("claude", "kiro", "agy"):  # kiro, agy: typed text + a separate Enter starts a turn on an idle lane (PROVEN)
         pane = entry.get("pane")
         if not pane and paneless_live(entry):
@@ -2454,7 +2474,7 @@ def _submit(pane, want, cli=None):
     SUBMIT_WAIT is cleared, so an idle prompt is never left holding unsent text (issue #150). (ok, detail)."""
     ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "Enter"))
     if not ok:
-        return ok, detail
+        return ok, detail + ("; Enter " + MAYBE_SENT if detail.startswith("timeout") else "")
     end = time.time() + _env_float("FLEET_WAKE_SUBMIT_WAIT", SUBMIT_WAIT)
     while True:
         got, _, _ = _box(pane, want)
@@ -2467,7 +2487,9 @@ def _submit(pane, want, cli=None):
         return True, "ok (Enter sent; the box could not be read back)"
     log("type_wake %s: Enter left %r in the input; clearing it" % (pane, got))
     cleared = _clear_pointer(pane, got, cli)
-    return False, ("Enter did not submit; the input %s" % ("was cleared" if cleared else "could not be cleared"))
+    # a slow screen takes the Enter first and the clearing keys after it, so an empty box is no proof it did not go out
+    return False, "Enter was not seen to submit in time, so it %s; the input %s" % (
+        MAYBE_SENT, "was cleared" if cleared else "could not be cleared")
 
 
 def _clear_pointer(pane, got, cli):
@@ -2744,21 +2766,31 @@ def _deferred_path(to):
 DEFER_WARN_MIN = 5.0  # minutes a typed wake may stay deferred before fleet tick warns (FLEET_WAKE_DEFER_WARN_MIN)
 
 
-def note_deferred(to, why, refused=False):
+def note_deferred(to, why, refused=False, entry=None, upto=None):
     """Issue #785: record when a typed wake to `to` was first deferred (kept until it lands or the lane reads its
     inbox), so fleet tick can warn after the waker has given up. The latest reason replaces the old one.
     refused (issue #1060): the wake was refused or failed. A waker is at it until FLEET_WAKE_DEFER_MAX, so the
-    warning waits for that long."""
+    warning waits for that long. A reason that says MAYBE_SENT also records which lines that wake was for (the first
+    `upto` of the inbox) and for which pane and session: see maybe_sent().
+    When every line the marker was about has been read or woken for, this is a new deferral with its own time and its
+    own warning."""
     path = _deferred_path(to)
+    lines = len(_read_lines(_inbox_path(to)))
     try:
         with open(path) as f:
             rec = json.load(f)
     except (OSError, ValueError):
         rec = {}
     if not isinstance(rec, dict) or _iso_epoch(rec.get("since")) is None:
-        rec = {"since": now()}  # ISO UTC like the rest of the state (a state copy shifts it; an epoch it would not)
+        rec = {}
+    elif type(rec.get("lines")) is int and not _waiting(to, rec["lines"]):
+        rec = {}
+    rec.setdefault("since", now())  # ISO UTC like the rest of the state (a state copy shifts it; an epoch it would not)
+    rec["lines"] = lines
     rec["why"] = str(why)[:200]
     rec["refused"] = refused
+    if MAYBE_SENT in str(why):
+        rec["maybe"] = {"lines": lines if upto is None else upto, "at": _wake_target(entry or {})}
     try:
         _ensure_write_dir(path)
         _atomic_write(path, json.dumps(rec) + "\n")
@@ -2782,17 +2814,37 @@ def _deferred(to):
         return None
 
 
-def _first_waiting(to):
-    """The oldest line that still needs a wake, {} for none."""
-    done = _native_confirmed(to)
-    for ln in _read_lines(_inbox_path(to))[max(read_cursor(to), _woken(to)):]:
+def _wake_target(entry):
+    return "%s %s" % (entry.get("pane"), entry.get("session_id"))
+
+
+def maybe_sent(to, entry):
+    """Did a wake for the newest inbox line go out with nobody seeing it land? It is never sent a second time on a guess:
+    the marker stays until the lane reads its inbox, and ROUTE hears at the limit. A later line is woken for as usual,
+    and so is a lane that has another pane or session since."""
+    rec = (_deferred(to) or {}).get("maybe")
+    return (isinstance(rec, dict) and type(rec.get("lines")) is int and rec.get("at") == _wake_target(entry)
+            and len(_read_lines(_inbox_path(to))) <= rec["lines"])
+
+
+def _waiting(to, upto=None):
+    """The lines (of the first `upto`) that still need a wake, oldest first; {} for one that can't be read."""
+    done, out = _native_confirmed(to), []
+    for ln in _read_lines(_inbox_path(to))[:upto][max(read_cursor(to), _woken(to)):]:
         try:
             rec = json.loads(ln)
         except ValueError:
-            continue
-        if isinstance(rec, dict) and not _delivered(rec, done) and not _quiet_row(rec):
-            return rec
-    return {}
+            rec = {}
+        if not isinstance(rec, dict):
+            rec = {}
+        if not _delivered(rec, done) and not _quiet_row(rec):
+            out.append(rec)
+    return out
+
+
+def _first_waiting(to):
+    """The oldest line that still needs a wake and can be read, {} for none."""
+    return next((rec for rec in _waiting(to) if rec), {})
 
 
 def warn_deferred(to, what, advice):
@@ -2878,17 +2930,22 @@ def deferred_wake_tick():
     return out
 
 
-def mark_woken(to):
-    """Record that a typed pointer reached `to` covering every inbox line so far (no second pointer for them)."""
-    clear_deferred(to)
+def mark_woken(to, upto=None):
+    """Record that a typed pointer reached `to` covering every inbox line so far (no second pointer for them), or the
+    first `upto` lines. The deferral of a line after those stays."""
+    if upto is None:
+        clear_deferred(to)
+        upto = len(_read_lines(_inbox_path(to)))
     try:
         path = _woken_path(to)
         _ensure_write_dir(path)
         with open(path + ".tmp", "w") as f:
-            f.write(str(len(_read_lines(_inbox_path(to)))))
+            f.write(str(max(upto, _woken(to))))
         os.replace(path + ".tmp", path)
     except OSError as e:
         log("mark_woken %s: %s" % (to, e))
+    if not _waiting(to):
+        clear_deferred(to)
 
 
 def _woken(to):
@@ -2992,9 +3049,6 @@ def wake_later(to):
         why, frm, need = "input busy", None, 0
         rec = _deferred(to) or {}
         refused, tries = bool(rec.get("refused")), 0  # issue #1060: started for a wake that was refused or failed
-        # Enter was pressed for the lines up to here and nobody saw it land: never typed a second time on a guess. A line
-        # that comes later is typed for as usual
-        maybe = len(_read_lines(_inbox_path(to))) if MAYBE_SENT in str(rec.get("why")) else 0
         if refused:
             why = rec.get("why") or why
             start = time.time()
@@ -3041,7 +3095,8 @@ def wake_later(to):
                 if not why and entry.get("cli") == "agy":
                     why = agy_refusal(to, entry["pane"])
                 refusal = bool(why)
-                if not why and maybe and len(_read_lines(_inbox_path(to))) <= maybe:
+                upto = len(_read_lines(_inbox_path(to)))
+                if not why and maybe_sent(to, entry):
                     ok, why = None, "Enter was pressed and " + MAYBE_SENT
                 elif not why:
                     ok, why = type_wake(entry["pane"], wake_note(frm or "?", to, entry), entry.get("cli"),
@@ -3053,23 +3108,30 @@ def wake_later(to):
                     log("wake-later %s: typed wake landed after %ds" % (to, time.time() - start))
                     return "woke"
                 if ok is False:
-                    if MAYBE_SENT in why:
-                        maybe = len(_read_lines(_inbox_path(to)))
                     if not refusal:
                         why = "typing failed: %s" % why
                     refused, tries = True, tries + 1
-                    note_deferred(to, why, refused=True)
+                    note_deferred(to, why, refused=True, entry=entry, upto=upto)
             elif need and refused and entry and not entry_typed(entry):
-                if not _deferred(to):
-                    log("wake-later %s: a later message's wake got through" % to)
-                    return "nothing to wake"
-                opencode_confirm(to)  # its wake carries the text: never the text of a line the session already has
+                # an OpenCode wake carries one line's text and a hint to run peer_inbox for all the others: one prompt still
+                # queued in a running turn is enough, and a line the session's log shows is read
+                carries = entry.get("cli") == "opencode" and entry.get("transport") != "acp"
+                upto, how, ok = len(_read_lines(_inbox_path(to))), "opencode", bool(carries and opencode_confirm(to))
+                if not needed(to)[0]:
+                    continue  # that look showed the last one was read
                 row = _first_waiting(to)
-                if not row:
-                    continue
-                how, ok, why = _wake(row.get("from") or frm or "?", to, row.get("text") or "", entry)
+                if ok:
+                    why = "a prompt is already queued"
+                elif carries and not row:
+                    why = "the waiting inbox line can't be read"
+                elif maybe_sent(to, entry):
+                    why = "the last wake " + MAYBE_SENT
+                else:
+                    how, ok, why = _wake(row.get("from") or frm or "?", to, row.get("text") or "", entry)
+                    if not ok:
+                        note_deferred(to, why, refused=True, entry=entry, upto=upto)
                 if ok and not why.startswith(("not posted", "deferred")):
-                    mark_woken(to)
+                    mark_woken(to, upto)
                     log("wake-later %s: wake via %s ok after %ds" % (to, how, time.time() - start))
                     return "woke"
                 tries += 1
@@ -3922,6 +3984,17 @@ def _inbox_message_read(to, message_key):
     return cursor > 0 and any(row.get("id") == message_key for row in _decision_inbox_rows(to, cursor))
 
 
+def woken_for(to, message_id):
+    """Has the line `message_id` been read, or has a wake that covers it landed? For a caller that repeats a wake."""
+    for ln in _read_lines(_inbox_path(to))[:max(read_cursor(to), _woken(to))]:
+        try:
+            if json.loads(ln).get("id") == message_id:
+                return True
+        except (ValueError, AttributeError):
+            continue
+    return False
+
+
 def native_reply(frm, to, ts, typed):
     """deliver()'s result when a Claude -> Claude send rides SendMessage. The receiving lane sees only the SendMessage
     text, so it asks for the row's own send time up front (#776). typed: the target's pane may get a typed pointer."""
@@ -4010,7 +4083,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
         rec["quiet"] = quiet  # issue #698: no wake now, and none later from a waker, the doorbell or the unread watch
     native_requested = ((native_ok or (steps is None and _MCP_CALL[0])) and not is_stopped and not held
                         and not quiet and native_route(frm, to, entry, roster))
-    native = False
+    native, again = False, wake_existing
     if native_requested:
         rec["native"] = "pending"
     path = _inbox_path(to)
@@ -4086,6 +4159,10 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
         log("deliver %s -> %s inbox only (%s): no wake" % (frm, to, quiet))
         return "delivered %s -> %s (inbox written; no wake: %s)" % (
             frm, to, "a record-only note" if quiet == "record-only" else "sent to itself")
+    if again and not prefix and woken_for(to, msg_id):  # issue #1060: its waker got there first
+        if steps is not None:
+            steps["wake"] = True
+        return "delivered %s -> %s (inbox already written; its wake has landed)" % (frm, to)
     how, ok, detail = wake(frm, to, text, entry)
     if steps is not None:
         steps["wake"] = bool(ok and not detail.startswith("deferred"))

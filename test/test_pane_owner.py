@@ -23,6 +23,7 @@ class Base(unittest.TestCase):
         self.addCleanup(self.restore)
         os.environ["FLEET_STATE"] = self.state
         os.environ.pop("FLEET_TMUX_SOCKET", None)
+        os.environ["FLEET_TMUX_SOCKET_LEGACY"] = "1"  # a fleet on the default socket: no lookup (#1060) in the fake tmux
 
     def restore(self):
         os.environ.clear()

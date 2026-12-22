@@ -24,7 +24,9 @@ if [ -n "${FLEET_LANE_TMUX_TMPDIR:-}" ] && [ "${TMUX_TMPDIR:-}" = "$FLEET_LANE_T
   if [ -n "${FLEET_SERVER_TMUX_TMPDIR:-}" ]; then export TMUX_TMPDIR=$FLEET_SERVER_TMUX_TMPDIR; else unset TMUX_TMPDIR; fi
 fi
 
-FLEET_TMUX_SOCKET_LIB=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd -P)
+FLEET_TMUX_SOCKET_LIB=${BASH_SOURCE[0]:-$0}
+case $FLEET_TMUX_SOCKET_LIB in */*) FLEET_TMUX_SOCKET_LIB=${FLEET_TMUX_SOCKET_LIB%/*} ;; *) FLEET_TMUX_SOCKET_LIB=. ;; esac
+FLEET_TMUX_SOCKET_LIB=$(cd "$FLEET_TMUX_SOCKET_LIB" && pwd -P)
 
 # fleet_tmux_socket_pick: prints the socket name (empty = the default socket); exit 1 with a FAIL line on stderr when
 # both servers hold the session.
@@ -34,21 +36,23 @@ fleet_tmux_socket_pick() {
     ?*) printf '%s' "$FLEET_TMUX_SOCKET"; return 0 ;;
   esac
   [ "${FLEET_TMUX_SOCKET_LEGACY:-}" != 1 ] || return 0
-  local sess=${FLEET_TMUX_SESSION:-fleet} own=${FLEET_TMUX_SOCKET_NAME:-fleet} o=0 d=0
-  env -u TMUX tmux -L "$own" has-session -t "=$sess" 2>/dev/null && o=1
-  env -u TMUX tmux -L default has-session -t "=$sess" 2>/dev/null && d=1
+  local sess=${FLEET_TMUX_SESSION:-fleet} own=${FLEET_TMUX_SOCKET_NAME:-fleet} o=0 d=0 op= dp=
+  # one call per server: is the session there, and every pane's id and start command (for #1060 below)
+  op=$(env -u TMUX tmux -uL "$own" has-session -t "=$sess" ';' list-panes -a -F '#{pane_id} #{pane_start_command}' 2>/dev/null) && o=1
+  dp=$(env -u TMUX tmux -uL default has-session -t "=$sess" ';' list-panes -a -F '#{pane_id} #{pane_start_command}' 2>/dev/null) && d=1
   if [ "$o" = 1 ] && [ "$d" = 1 ]; then
     printf 'FAIL tmux socket: the fleet session %s is on two servers, tmux -L %s and the default socket (a move half done?). Pick one: FLEET_TMUX_SOCKET=%s for the new one, FLEET_TMUX_SOCKET=default for the old one, or stop the one you do not want (issue #680)\n' \
       "$sess" "$own" "$own" >&2
     return 1
   fi
-  [ "$d" = 0 ] || own=
+  [ "$d" = 0 ] || { own=; op=$dp; }
   # issue #1060: a name is weak evidence (the default server can hold a session called `fleet` too, and a fleet started
-  # with FLEET_TMUX_SOCKET=<name> is on neither). A server that runs one of this fleet's launch scripts is the fleet's;
-  # when the one picked by name runs none, the python twin looks for the server that holds the roster's panes.
+  # with FLEET_TMUX_SOCKET=<name> is on neither). A server that runs one of this fleet's launch scripts in
+  # a pane the roster records is the fleet's; when the one picked by name runs none, the python twin looks for the server
+  # that holds the roster's panes.
   local st=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet} got
-  if [ -s "$st/roster.json" ] &&
-    ! env -u TMUX tmux -uL "${own:-default}" list-panes -a -F '#{pane_start_command}' 2>/dev/null | grep -qF "$st/launch/"; then
+  st=${st%/}
+  if [ -s "$st/roster.json" ] && ! fleet_tmux_socket_holds "$st" "$op"; then
     got=$(python3 "$FLEET_TMUX_SOCKET_LIB/fleet_tmux_socket.py" pick) || {
       [ $? != 3 ] || return 1  # 3: refused, with its FAIL line. No python: the pick by name, as before
       got=${own:-default}
@@ -57,6 +61,24 @@ fleet_tmux_socket_pick() {
     return 0
   fi
   printf '%s' "$own"
+}
+
+fleet_tmux_socket_holds() { # STATE PANES: does a pane run STATE's launch script of a lane, with its id in the roster?
+  local ln id name ros real=
+  case $2 in
+    *"$1/launch/"*) ;;
+    *) real=$(cd "$1" 2>/dev/null && pwd -P) || return 1  # the lanes may have been started with the other spelling
+       case $2 in *"$real/launch/"*) ;; *) return 1 ;; esac ;;
+  esac
+  ros=$(<"$1/roster.json")
+  while IFS= read -r ln; do
+    case $ln in *"${real:-$1}/launch/"*) ;; *) continue ;; esac
+    id=${ln%% *} name=${ln#*"${real:-$1}/launch/"}
+    name=${name%%.sh*}
+    case $ros in *"\"$name\""*) ;; *) continue ;; esac
+    case $ros in *"\"pane\": \"$id\""* | *"\"pane\":\"$id\""*) return 0 ;; esac
+  done <<< "$2"
+  return 1
 }
 
 fleet_tmux_socket_resolve() { # sets SOCKET, exports FLEET_TMUX_SOCKET (empty = the default socket); 1 on refusal

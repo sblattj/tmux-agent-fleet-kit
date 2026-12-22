@@ -57,7 +57,7 @@ class Base(unittest.TestCase):
         self.job = {"HOME": os.path.join(self.tmp, "home"), "TMUX_TMPDIR": self.tmux_dir, "FLEET_STATE": self.state,
                     "PATH": self.bin + ":" + os.environ["PATH"], "FLEET_TMUX_SOCKET_NAME": OWN,
                     "PYTHONDONTWRITEBYTECODE": "1", "FLEET_WAKE_QUIET": "0", "FLEET_WAKE_BACKOFF": "0.2",
-                    "FLEET_WAKE_DEFER_MAX": "15", "FLEET_WAKE_ECHO_WAIT": "2", "FLEET_WAKE_SUBMIT_WAIT": "2",
+                    "FLEET_WAKE_DEFER_MAX": "15", "FLEET_WAKE_ECHO_WAIT": "2", "FLEET_WAKE_SUBMIT_WAIT": "10",
                     "FLEET_RESUME_DIALOG_AFTER": "0"}
 
     def kill(self):
@@ -96,7 +96,7 @@ class Base(unittest.TestCase):
     def lane(self, name, sock=OWN, cmd=None, **row):
         run = self.script(name, sock)
         pane = self.pane(sock, cmd or run)
-        self.row(name, name=name, cli="claude", pane=pane, session_id="s-" + name, status="running", **row)
+        self.row(name, name=name, cli="claude", pane=pane, session_id="s-" + name, status="live", **row)
         if not cmd:
             self.assertTrue(wait(lambda: self.logged(name, "SIZE") and self.tm(sock, "capture-pane", "-p", "-t", pane)))
         return pane
@@ -151,18 +151,39 @@ class Base(unittest.TestCase):
     def one_wake(self, name, out=""):
         self.assertTrue(wait(lambda: self.logged(name)), "%s was never woken; the sender said: %s" % (name, out))
         self.assertTrue(wait(lambda: self.marker(name) is None))
+        self.assertFalse(wait(lambda: len(self.logged(name, "PASTE")) > 1, timeout=2), "woken twice")
         self.assertEqual(len(self.logged(name)), 1, self.logged(name))
         self.assertEqual(len(self.logged(name, "PASTE")), 1)
+
+    def stub(self, name, body):
+        path = os.path.join(self.bin, name)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n" + body)
+        os.chmod(path, 0o755)
+        return path
+
+    def codex(self, first=""):
+        """A codex lane whose `codex queue` runs `first`, then writes one line to the returned log per queued message."""
+        self.lane("desk")
+        self.row("desk", cli="codex")
+        log = os.path.join(self.tmp, "codex.log")
+        self.job["FLEET_CODEX_BIN"] = self.stub("codex", "%s\necho queued >> %s\n" % (first, log))
+
+
+        def queued():
+            try:
+                with open(log) as f:
+                    return f.read().split()
+            except OSError:
+                return []
+        return queued
 
     def break_tmux(self):
         """tmux as the job sees it fails to list panes until the returned file is removed."""
         flag = os.path.join(self.tmp, "broken")
         open(flag, "w").close()
-        path = os.path.join(self.bin, "tmux")
-        with open(path, "w") as f:
-            f.write("#!/bin/sh\nif [ -e %s ]; then case \" $* \" in *' list-panes '*) echo 'server busy' >&2; exit 1 ;; esac; fi\n"
-                    "exec %s \"$@\"\n" % (flag, TMUX))
-        os.chmod(path, 0o755)
+        self.stub("tmux", "if [ -e %s ]; then case \" $* \" in *' list-panes '*) echo 'server busy' >&2; exit 1 ;; esac; fi\n"
+                  "exec %s \"$@\"\n" % (flag, TMUX))
         return flag
 
 
@@ -210,9 +231,10 @@ class FindsTheServerTest(Base):
         shutil.copy(run.split(" ", 1)[1], theirs)
         pane = self.pane("default", "bash " + theirs)
         self.assertTrue(wait(lambda: self.logged("AUTH", "SIZE")))
-        self.row("AUTH", name="AUTH", cli="claude", role="auth", pane=pane, session_id="s", status="running")
-        self.send("AUTH", "hello", FLEET_WAKE_DEFER_MAX="1", FLEET_NO_REOPEN="1")
-        self.ended(1)
+        self.row("AUTH", name="AUTH", cli="claude", role="auth", pane=pane, session_id="s", status="live")
+        self.assertIn("reopen FAILED", self.send("AUTH", "hello", FLEET_NO_REOPEN="1"))
+        self.assertIn("notice", self.call("m.note_deferred('AUTH', 'refused', refused=True) or m.wake_later('AUTH')",
+                                          FLEET_WAKE_DEFER_MAX="1"))
         self.assertEqual(self.logged("AUTH", "PASTE"), [])
 
     def test_two_servers_with_this_fleets_panes_are_an_error_not_a_guess(self):
@@ -220,7 +242,7 @@ class FindsTheServerTest(Base):
         self.assertEqual(self.pane("alpha", run, session="x"), self.pane("beta", run, session="x"))
         self.script("b", "beta")
         for name in "ab":
-            self.row(name, name=name, cli="claude", pane="%0", session_id=name, status="running")
+            self.row(name, name=name, cli="claude", pane="%0", session_id=name, status="live")
         self.row("b", pane="%7")
         out = self.run_job([sys.executable, os.path.join(LIB, "fleet_tmux_socket.py"), "pick"])
         self.assertIn("more than one tmux server (alpha, beta)", out)
@@ -315,36 +337,230 @@ class RetryTest(Base):
         self.assertEqual(self.ends(), [])
         self.assertEqual(self.logged("DECIDE", "PASTE"), [])
 
+    def in_process(self, body, **more):
+        out = self.run_job([sys.executable, "-c", "import sys; sys.path.insert(0, %r)\nimport fleet_mesh as m\n" % LIB + body],
+                           **dict({"FLEET_WAKE_SPAWN": "0", "FLEET_WAKE_DEFER_MAX": "1", "FLEET_TMUX_SOCKET": OWN}, **more))
+        return out.strip().splitlines()[-1]
+
     def test_enter_pressed_but_not_seen_is_never_typed_again_for_the_same_lines(self):
         self.lane("desk")
-        got = self.run_job([sys.executable, "-c", "import sys; sys.path.insert(0, %r)" % LIB + """
-import fleet_mesh as m
+        self.assertEqual("typed 1 1 2", self.in_process("""
 typed = []
 m.type_wake = lambda *a, **k: typed.append(1) or (False, 'it may or may not have been sent')
-m.deliver('job', 'desk', 'a')
+m.deliver('job', 'desk', 'a', message_key='k')
 m.wake_later('desk')
 same = len(typed)
-m._append_line(m._inbox_path('desk'), '{"id": "b", "from": "job", "text": "b"}')
+m.deliver('job', 'desk', 'a', message_key='k', wake_existing=True)  # a decision's own retry of the same line
+again = len(typed)
+m._append_line(m._inbox_path('desk'), '{"id": "b", "from": "job", "text": "b"}')  # its sender died before the wake
 m.wake_later('desk')
-print('typed', same, len(typed))
-"""], FLEET_WAKE_SPAWN="0", FLEET_WAKE_DEFER_MAX="1", FLEET_TMUX_SOCKET=OWN)
-        self.assertIn("typed 1 1", got)  # the second waker starts with both lines there and still does not guess
+print('typed', same, again, len(typed))
+"""))
+
+    def test_an_enter_taken_late_is_not_typed_again(self):
+        self.lane("desk")
+        self.assertEqual("typed 1", self.in_process("""
+typed = []
+real = m._deliver_text
+m._deliver_text = lambda *a, **k: typed.append(1) or real(*a, **k)
+run = m._run  # Enter goes nowhere in time, and the clearing keys then find the box as they left it: empty
+m._run = lambda argv: (True, 'ok') if argv[-1] == 'Enter' else run(argv)
+m.deliver('job', 'desk', 'a')
+m.wake_later('desk')
+print('typed', len(typed))
+""", FLEET_WAKE_SUBMIT_WAIT="0.3"))
+
+    def test_a_line_that_cannot_be_read_does_not_spin(self):
+        self.lane("desk")
+        self.row("desk", cli="opencode", port=1)
+        self.assertEqual("notice True", self.in_process("""
+import time
+m._append_line(m._inbox_path('desk'), '{"id": "a", "fro')
+m.note_deferred('desk', 'refused', refused=True)
+looks = []
+real = m.load_roster
+m.load_roster = lambda *a, **k: looks.append(1) or real(*a, **k)
+got = m.wake_later('desk')
+print(got, len(looks) < 40)
+"""))
+
+    def test_opencode_queued_or_unanswered_prompts_are_not_posted_again(self):
+        self.lane("desk")
+        self.row("desk", cli="opencode", port=1)
+        for name, first, held, want in (("refused, then sent", "urllib.error.URLError('refused')", False, 2),
+                                        ("no answer in time", "TimeoutError('timed out')", False, 1),
+                                        ("queued in a running turn", "urllib.error.URLError('refused')", True, 1)):
+            with self.subTest(name):
+                shutil.rmtree(os.path.join(self.state, "inbox"), True)
+                shutil.rmtree(os.path.join(self.state, "wake"), True)
+                self.assertEqual("posts %d" % want, self.in_process("""
+import contextlib, urllib.error
+posts = []
+class Answer:
+    getcode = staticmethod(lambda: 204)
+def post(req, timeout=None):
+    posts.append(1)
+    if len(posts) == 1:
+        raise %s
+    return contextlib.nullcontext(Answer)
+m.urllib.request.urlopen = post
+m.opencode_confirm = lambda name: {0} if %r else set()
+m.deliver('job', 'desk', 'a')
+m.wake_later('desk')
+m.wake_later('desk')
+print('posts', len(posts))
+""" % (first, held)))
+
+    def test_opencode_posts_the_refused_line_not_the_one_that_got_through(self):
+        self.lane("desk")
+        self.row("desk", cli="opencode", port=1)
+        self.assertEqual("a b b", self.in_process("""
+import contextlib, json, urllib.error
+posts = []
+class Answer:
+    getcode = staticmethod(lambda: 204)
+def post(req, timeout=None):
+    posts.append(json.loads(req.data)['parts'][0]['text'][-1])
+    if len(posts) == 2:
+        raise urllib.error.URLError('refused')
+    return contextlib.nullcontext(Answer)
+m.urllib.request.urlopen = post
+m.opencode_confirm = lambda name: set()
+m.deliver('job', 'desk', 'a')
+m.deliver('job', 'desk', 'b')
+m.wake_later('desk')
+print(*posts)
+"""))
+
+    def test_a_repeated_wake_stops_once_the_waker_got_there(self):
+        queued = self.codex()
+        self.in_process("""
+real, m._run = m._run, lambda argv: (False, 'exit 1: down')
+m.deliver('job', 'desk', 'a', message_key='k')
+m._run = real
+m.wake_later('desk')
+m.deliver('job', 'desk', 'a', message_key='k', wake_existing=True)
+import fleet_call_probes
+fleet_call_probes.send('desk', 'a', 'k')
+print('ok')
+""")
+        self.assertEqual(queued(), ["queued"])
+
+    def test_a_codex_queue_that_timed_out_is_not_queued_again(self):
+        queued = self.codex()
+        self.in_process("""
+real = m._run
+def slow(argv):
+    real(argv)
+    return False, 'timeout after 15s'
+m._run = slow
+m.deliver('job', 'desk', 'a')
+m.wake_later('desk')
+print('ok')
+""")
+        self.assertEqual(queued(), ["queued"])
+
+    def test_a_later_message_that_gets_through_ends_the_retry(self):
+        flag = os.path.join(self.tmp, "down")
+        open(flag, "w").close()
+        queued = self.codex("[ ! -e %s ] || exit 1" % flag)
+        self.send("desk", "a", FLEET_WAKE_BACKOFF="3")
+        self.assertTrue(self.marker("desk"))
+        os.unlink(flag)
+        self.send("desk", "b")
+        self.assertIsNone(self.marker("desk"))
+        self.ended(1)
+        self.assertEqual(self.ends(), ["nothing to wake"])
+        self.assertEqual(queued(), ["queued"])
+
+    def test_a_new_refusal_after_everything_was_read_is_a_new_deferral(self):
+        self.lane("desk")
+        self.assertEqual("True True False", self.in_process("""
+import json
+def note():
+    m.note_deferred('desk', 'refused', refused=True)
+    return m._deferred('desk')
+def add(i):
+    m._append_line(m._inbox_path('desk'), json.dumps({'id': i, 'from': 'job', 'text': i}))
+add('a')
+rec = note()
+rec.update(since='2026-01-01T00:00:00Z', alerted='2026-01-01T00:00:00Z')
+m._atomic_write(m._deferred_path('desk'), json.dumps(rec))
+add('b')
+kept = note()['since'] == '2026-01-01T00:00:00Z'
+m._move_cursor('desk', 2)
+add('c')
+new = note()
+print(kept, new['since'] > '2026-01-01T00:00:00Z', 'alerted' in new)
+"""))
+
+    def test_a_live_lane_the_reopen_could_not_see_is_tried_again(self):
+        self.lane("desk")
+        self.in_process("""
+m.stopped = lambda *a: True
+m.reopen_or_heal = lambda f, t, e: (None, e, m.ALREADY_LIVE + ': exit 1')
+m.deliver('job', 'desk', 'a')
+print('ok')
+""")
+        self.assertTrue((self.marker("desk") or {}).get("refused"))
+
+    def test_a_guess_made_while_tmux_was_down_is_dropped_on_the_next_try(self):
+        self.lane("desk", sock="alpha")
+        self.pane("default", "sleep 999", session="plain")
+        flag = self.break_tmux()
+        self.send("desk", "m")
+        path = os.path.join(self.state, "wake", "desk.deferred")
+        first = os.stat(path).st_mtime_ns
+        self.assertTrue(wait(lambda: os.stat(path).st_mtime_ns != first), "the waker never tried")  # and it guessed
+        os.unlink(flag)
+        self.one_wake("desk")
+
+    def test_tick_leaves_a_running_waker_alone(self):
+        self.lane("desk")
+        flag = self.break_tmux()
+        self.send("desk", "m")
+        self.assertEqual("0", self.in_process("""
+spawned = []
+m.spawn_waker = lambda to: spawned.append(to)
+m.deferred_wake_tick()
+print(len(spawned))
+""", FLEET_WAKE_DEFER_MAX="15"))
+        os.unlink(flag)
+        self.one_wake("desk")
+
+    def test_a_lane_on_the_move_is_woken_when_it_is_back(self):
+        self.lane("desk")
+        flag = self.break_tmux()
+        self.send("desk", "m", FLEET_WAKE_BACKOFF="0.2")
+        moving = os.path.join(self.state, "moves", "desk")
+        os.makedirs(moving)
+        open(os.path.join(moving, "transaction.json"), "w").close()
+        os.unlink(flag)
+        self.assertFalse(wait(lambda: self.ends() or self.logged("desk", "PASTE"), timeout=1.5))
+        shutil.rmtree(moving)
+        self.one_wake("desk")
+
+    def test_an_agy_dialog_is_never_typed_into_by_the_waker(self):
+        self.lane("desk", cmd="printf 'Terms of Service\\n'; sleep 999")
+        self.row("desk", cli="agy")
+        self.assertEqual("typed 0", self.in_process("""
+typed = []
+m.not_own_pane = lambda *a, **k: None
+m.type_wake = lambda *a, **k: typed.append(1) or (True, 'ok')
+m.deliver('job', 'desk', 'a')
+m.wake_later('desk')
+print('typed', len(typed))
+"""))
 
     def test_a_failed_codex_queue_is_tried_again_and_queued_once(self):
-        self.lane("desk")
-        self.row("desk", cli="codex")
-        codex, log = os.path.join(self.bin, "codex"), os.path.join(self.tmp, "codex.log")
-        with open(codex, "w") as f:
-            f.write("#!/bin/sh\necho x >> %s.n\n[ $(wc -l < %s.n) -gt 2 ] || { echo down >&2; exit 1; }\necho queued >> %s\n"
-                    % (log, log, log))
-        os.chmod(codex, 0o755)
-        self.send("desk", "m", FLEET_CODEX_BIN=codex)
-        self.assertTrue(wait(lambda: os.path.exists(log)), "never tried again")
+        n = os.path.join(self.tmp, "n")
+        queued = self.codex("echo x >> %s; [ $(wc -l < %s) -gt 2 ] || { echo down >&2; exit 1; }" % (n, n))
+        self.send("desk", "m")
+        self.assertTrue(wait(queued), "never tried again")
         self.ended(1)
         self.call("m.deferred_wake_tick()")
         self.assertEqual(self.ends(), ["woke"])
-        with open(log) as f:
-            self.assertEqual(f.read().split(), ["queued"])
+        self.assertEqual(queued(), ["queued"])
 
 
 if __name__ == "__main__":
