@@ -28,6 +28,7 @@ it once it is back, or at once when it was not stopped after all.
 Python 3.8+ stdlib only.
 """
 import argparse
+import calendar
 import contextlib
 import json
 import os
@@ -46,6 +47,7 @@ import fleet_pause as fp  # noqa: E402
 import fleet_restart as fr  # noqa: E402
 
 GO_ON = 7200  # seconds: a run that died is gone on with this long; after that only its stopped lanes are carried over
+SETTLED = 60  # seconds after its start in which a lane may not show its goal yet
 DESK_WAIT = 300  # seconds a desk gets at least: the desks before it wake it with their own news
 STATES = ("back", "failed", "skipped", "pending", "down")
 UNREADABLE = (OSError, ValueError, subprocess.SubprocessError)
@@ -290,7 +292,7 @@ def work(mesh, rows, cut=(), touch=True):
         x, tree = rows[n], below.get(n, [])
         items = fp.lane_items(mesh, [f], "") + [i for i in pushes if i["name"] == n]
         items += [i for i in extra if i.get("lane") in (n, None)] + commands(n, x["cli"], tree, x["acp"])
-        if x["cli"] == "kiro" and f.get("turn") != "running" and mesh.kiro_goal_running(roster.get(n) or {}):
+        if x["cli"] == "kiro" and f.get("turn") != "open" and mesh.kiro_goal_running(roster.get(n) or {}):
             items.append(fp.item("turn", n, "%s works on its goal (Kiro does that in a child session)" % n))  # its own one looks idle
         if gate.intersection(p[0] for p in tree):
             items.append(fp.item("release-gate", n, "%s runs a release gate" % n))
@@ -392,16 +394,24 @@ def roster_row(n):
 
 
 def launched(n, x):
-    """When its new process was started: its launch script is written once the old one is gone. An ACP lane has none."""
+    """When its new process was started: its launch script is written once the old one is gone. An ACP lane has none, but a
+    row that says when."""
     with contextlib.suppress(OSError):
         at = os.stat(os.path.join(fp.state_dir(), "launch", "%s.sh" % n)).st_mtime
         if at >= x.get("stoppedAt", 0):
             return at
+    with contextlib.suppress(TypeError, ValueError):
+        at = calendar.timegm(time.strptime(roster_row(n).get("resumedAt"), "%Y-%m-%dT%H:%M:%SZ"))
+        if at >= int(x.get("stoppedAt", 0)):
+            return at
     return time.time()
 
 
-def settle(rec, n, why):
+def settle(rec, n, why, other=False):
+    """other: this run did not start it. Somebody did, or a message, so its goal may have been ended by hand since."""
     x = rec["lanes"][n]
+    x.pop("goalSeen", None)
+    x["other"] = other
     x.update(begun=begun(roster_row(n)), upAt=launched(n, x))
     if why != "it does not run":  # what after() still does: `all` its goal, what was cut and its messages. A lane that is
         x["owe"] = "all" if why is None or why.startswith(("it runs", "its launch")) else "wake"  # not itself: only a wake
@@ -493,7 +503,8 @@ def confirm(rec, names):
             if f.get("goalState") == "active":
                 rows[n]["goalSeen"] = True
             if (f.get("goalState") == "stopped" and (f.get("goalStoppedAt") or 0) > rows[n].get("upAt", float("inf"))
-                    or f.get("goalState") == "none" and rows[n].get("goalSeen")):  # cleared by hand: Codex keeps no time of it
+                    or f.get("goalState") == "none" and (rows[n].get("goalSeen") or rows[n].get("other") and
+                                                         time.time() - rows[n].get("upAt", 0) > SETTLED)):  # Codex keeps no time of it
                 ended.add(n)
                 f["goalState"] = "achieved"  # for confirm_wave: nothing to arm
         return list(got.values())
@@ -505,18 +516,20 @@ def confirm(rec, names):
             warn(rec, ln)
         else:
             say(ln)
-    for n in sorted(goals):
-        if rows[n]["cli"] == "kiro" and "turn" in (rows[n].get("cut") or []):  # Kiro wrote no end of it
-            warn(rec, "WARN %s: its Kiro goal was cut, and Kiro's record says it runs whether it does or not. Look at the lane, "
-                      "and start the goal again if it stands still" % n)
+    for n, x in sorted(rows.items()):
+        if x["cli"] == "kiro" and x.get("goalState") == "active" and "turn" in (x.get("cut") or []):  # Kiro wrote no end of it
+            warn(rec, "WARN %s: its Kiro goal was cut, and Kiro's record says it runs whether it does or not, so messages may not "
+                      "wake it. Look at the lane, and start the goal again if it stands still" % n)
     for n in sorted(ended):
-        warn(rec, "WARN %s: its goal ran again and then stopped short of its end; it was not armed once more" % n)
+        warn(rec, "WARN %s: its goal was ended or stopped after the lane ran again; it was not armed once more" % n)
     save(rec)
 
 
-def not_woken(res):
+def not_woken(res, x):
     """deliver() raises nothing when only its wake failed: the message is in the inbox, and the lane does not know. A tmux
-    notice is how a desk that is never typed into hears of it, and a Kiro goal reads the inbox itself: only a stale one fails."""
+    notice is how a desk that is never typed into hears of it, and a Kiro goal reads the inbox itself, unless it was cut."""
+    if "Kiro goal workflow" in str(res) and "turn" in (x.get("cut") or []):
+        return True
     return any(s in str(res) for s in ("FAILED", "no retry started", "deferred (stale: ", "not typed, the message waits", "not posted ("))
 
 
@@ -526,7 +539,7 @@ def tell_cut(mesh, rec, n):
     what = sorted({fr.CUT[k] for k in x.get("cut") or [] if k in fr.CUT})
     return bool(what) and x["owe"] == "all" and not not_woken(  # the id is that of this stop: a run can cut a lane twice
         mesh.deliver("fleet", n, "You were restarted in place, in this same conversation. %s." % "; ".join(what), wake_duplicate=True,
-                     message_id="restart-all-cut-%s-%d-%s" % (rec["id"], x.get("stoppedAt") or 0, n)))
+                     message_id="restart-all-cut-%s-%d-%s" % (rec["id"], x.get("stoppedAt") or 0, n)), x)
 
 
 def waits(mesh, n):
@@ -542,7 +555,7 @@ def nudge(mesh, rec, n, again=False):
         if waits(mesh, n):
             res = mesh.deliver("fleet", n, "Messages wait in your inbox: run peer_inbox", wake_duplicate=True,
                                message_id="restart-all-unread-%s-%s" % (rec["id"], n))
-            if not_woken(res):
+            if not_woken(res, rec["lanes"][n]):
                 line = "WARN %s: messages wait in its inbox and it could not be woken: %s" % (n, " ".join(str(res).split())[:200])
                 say(line) if again else warn(rec, line)
                 return False
@@ -582,7 +595,9 @@ def after(mesh, rec, names):
             todo.remove(n)
             x = rec["lanes"][n]
             x.pop("owe")
-            x.update(state="failed", why="it ran again after its restart, and does not run now; it was not started or woken")
+            lost = str(x.get("why") or "").startswith("it came back ")  # begin() carries that over, with its own session
+            x.update(state="failed", why=x["why"] + "; it does not run now" if lost else
+                     "it ran again after its restart, and does not run now; it was not started or woken")
             warn(rec, "WARN %s: %s" % (n, x["why"]))
         confirm(rec, todo)
     except UNREADABLE as e:
@@ -749,9 +764,10 @@ def bring_up(mesh, rec, np):
         if x["desk"]:
             with fp.held_lock():
                 go_on()
-                if came_back(mesh, n, x) == "it does not run":
+                ours = came_back(mesh, n, x) == "it does not run"
+                if ours:
                     call(["fleet", "desks", "up", "--only", n, "--resume", "--reopen", n] + np, os.environ)
-                settle(rec, n, came_back(mesh, n, x))
+                settle(rec, n, came_back(mesh, n, x), other=not ours)
             after(mesh, rec, [n])
             continue
         end = time.monotonic() + fp._float("FLEET_RESTART_LOCK_WAIT", 90)
@@ -764,7 +780,7 @@ def bring_up(mesh, rec, np):
                         if now == "it does not run":
                             start(mesh, rec, n, np, fd)
                         else:  # a message brought it back, or that start did
-                            settle(rec, n, now)
+                            settle(rec, n, now, other=True)
             if not why:
                 break
             if time.monotonic() >= end:
@@ -788,10 +804,11 @@ def begin(mesh, a, me):
     if old:  # what that run still owed, before the look at what each lane has now
         had = len(old.get("warnings") or [])
         for n, x in old["lanes"].items():  # one that was reopened since, as it was, still has to hear what was cut
-            if x["state"] == "down" and time.time() - (x.get("stoppedAt") or 0) < GO_ON:
+            # not one whose run died: its start may still be going, and bring_up waits for that
+            if x["state"] == "down" and x.get("givenUp") and time.time() - (x.get("stoppedAt") or 0) < GO_ON:
                 with contextlib.suppress(*UNREADABLE):
                     if came_back(mesh, n, x) is None:
-                        settle(old, n, None)
+                        settle(old, n, None, other=True)
         after(mesh, old, list(old["lanes"]))
         news = (old.get("warnings") or [])[had:]
         if any(x.get("owe") for x in old["lanes"].values()):
@@ -872,16 +889,21 @@ def late(mesh, rec):
                 save(rec)
                 nudge(mesh, rec, n)
             elif now != "it does not run":
-                settle(rec, n, now)
+                settle(rec, n, now, other=True)
         except UNREADABLE as e:
             warn(rec, "WARN %s: %s" % (n, cant_check(e)))
     after(mesh, rec, list(rec["lanes"]))  # with them those whose wake failed: once more
 
 
 def finish(mesh, rec, me, halted):
-    late(mesh, rec)
-    # a wake that failed does not keep the run open: the next one tries it too, and restarts every lane as asked
-    rec["done"], rec["ended"] = not halted and not any(x.get("owe") == "all" for x in rec["lanes"].values()), fp.stamp()
+    try:
+        late(mesh, rec)
+    except (Exception, SystemExit) as e:  # noqa: BLE001  # the summary below must come
+        warn(rec, "WARN the last look failed: %s: %s" % (type(e).__name__, " ".join(str(e).split())[:200]))
+    # a wake that failed does not keep the run open: the next one tries it too, and restarts every lane as asked. Nor does
+    # a pause reopen a run that was over
+    rec["done"] = rec.get("done") or not halted and not any(x.get("owe") == "all" for x in rec["lanes"].values())
+    rec["ended"] = fp.stamp()
     rec.pop("runner", None)
     save(rec)
     lines, rc = summary(rec)

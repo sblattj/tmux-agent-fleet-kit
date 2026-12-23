@@ -241,11 +241,11 @@ class Run(unittest.TestCase):
             for i, k in enumerate(({"via": "native"}, {"via": "native"}, {})):
                 f.write(json.dumps(dict(k, id=str(i), **{"from": "A", "text": "t"})) + "\n")
         told = self.on(mock.patch.object(mesh, "deliver"))
-        ra.nudge(mesh, {"id": "i"}, "X")
+        ra.nudge(mesh, {"id": "i", "lanes": {"X": lane()}}, "X")
         self.assertEqual(told.call_count, 1)
         with open(os.path.join(self.dir, "inbox", "X.cursor"), "w") as f:
             f.write("3")
-        ra.nudge(mesh, {"id": "i"}, "X")
+        ra.nudge(mesh, {"id": "i", "lanes": {"X": lane()}}, "X")
         self.assertEqual(told.call_count, 1)
 
     def test_one_lane_that_cannot_be_read_does_not_hold_up_the_others(self):
@@ -387,8 +387,10 @@ class Run(unittest.TestCase):
             self.assertEqual((len(told), rec["lanes"]["X"]["state"]), (sent, "pending"), (ago, wrong))
 
     def test_a_notice_is_the_doorbell_of_a_desk_that_is_never_typed_into(self):
-        self.assertFalse(ra.not_woken("deferred (role decide never gets typed keys (FLEET_NO_TYPE_ROLES)); not typed, tmux notice left"))
-        self.assertTrue(ra.not_woken("deferred (stale: old code); not typed, tmux notice left"))
+        self.assertFalse(ra.not_woken("deferred (role decide never gets typed keys (FLEET_NO_TYPE_ROLES)); not typed, tmux notice left", lane()))
+        self.assertTrue(ra.not_woken("deferred (stale: old code); not typed, tmux notice left", lane()))
+        kiro = "deferred (the Kiro goal workflow w1 works this lane's goal; its next step reads the inbox); not typed, tmux notice left"
+        self.assertEqual([ra.not_woken(kiro, lane(cut=c)) for c in ([], ["turn"])], [False, True])
 
     def test_a_goal_cleared_after_it_ran_again_is_not_armed(self):
         for reads, armed in ((["active", "none"], False), (["none"], True)):
@@ -401,6 +403,62 @@ class Run(unittest.TestCase):
             with mock.patch.object(ra.fp, "confirm_wave", side_effect=wave):
                 ra.confirm(rec, ["X"])
             self.assertEqual((got[0]["goalState"] == "none", bool(rec.get("warnings"))), (armed, not armed))
+
+    def test_a_goal_somebody_cleared_after_their_own_reopen_is_not_armed(self):
+        now = ra.time.time()
+        for other, up, armed in ((True, now - 300, False), (True, now - 5, True), (False, now - 300, True)):
+            rec, got = {"lanes": {"X": lane(cli="codex", state="back", owe="all", goalState="active", upAt=up, other=other)}}, []
+            with mock.patch.object(ra, "facts", return_value={"X": {"name": "X", "paneAlive": True, "goalState": "none"}}), \
+                    mock.patch.object(ra.fp, "confirm_wave", side_effect=lambda *a, **k: got.extend(k["facts"]())):
+                ra.confirm(rec, ["X"])
+            self.assertEqual((got[0]["goalState"] == "none", bool(rec.get("warnings"))), (armed, not armed), (other, up))
+
+    def test_begin_and_late_know_that_somebody_else_started_it(self):
+        now = ra.time.time()
+        for call in ("begin", "late"):
+            mesh, seen = self.fake({"X": {"at": "b"}}), []
+            old = {"id": "i", "at": "t", "started": now, "done": True, "lanes": {"X": lane(givenUp=True, stoppedAt=now - 60)}}
+            with mock.patch.object(ra, "came_back", return_value=None), \
+                    mock.patch.object(ra, "after", side_effect=lambda m, rec, names: seen.append(dict(rec["lanes"]["X"]))):
+                self.begin(mesh, old, {}) if call == "begin" else ra.late(mesh, old)
+            self.assertEqual((seen[0]["state"], seen[0]["other"], seen[0]["owe"]), ("back", True, "all"), call)
+
+    def test_a_lost_conversation_stays_named_when_the_lane_dies(self):
+        mesh = self.fake({"X": {"at": "a"}})
+        self.on(mock.patch.object(ra, "facts", return_value={"X": {"name": "X", "paneAlive": False}}))
+        old = {"id": "i", "at": "t", "started": 1, "done": True, "lanes": {"X": lane(
+            state="failed", owe="wake", why="it came back in another conversation; its own is session s1")}}
+        self.on(mock.patch.object(ra, "survey", return_value=({}, {"X": "not running"})))
+        os.makedirs(os.path.join(self.dir, "restart"), exist_ok=True)
+        with open(ra.record_path(), "w") as f:
+            json.dump(old, f)
+        rec = ra.begin(mesh, None, "")
+        self.assertIn("its own is session s1", rec["lanes"]["X"]["why"])
+        self.assertEqual(ra.summary(rec)[1], 1)
+
+    def test_a_pause_does_not_reopen_a_run_that_was_over(self):
+        mesh = self.fake({"X": {"at": "a"}}, unread=1)
+        old = {"id": "i", "at": "t", "started": 1, "done": True, "lanes": {"X": lane(state="back", owe="wake")}}
+        self.on(mock.patch.object(ra.fp, "_log"))
+        self.on(mock.patch.object(ra.fp, "hold", return_value="held"))
+        with mock.patch.object(ra.fp, "on", return_value=True):
+            self.assertEqual(self.begin(mesh, old, {}), 3)
+        self.assertTrue(ra.read_rolling()["done"])
+
+    def test_a_last_look_that_breaks_still_ends_with_a_summary(self):
+        mesh = self.fake({"X": {"at": "a"}})
+        os.makedirs(os.path.join(self.dir, "restart"), exist_ok=True)
+        self.on(mock.patch.object(ra.fp, "_log"))
+        rec = {"id": "i", "at": "t", "started": 1, "done": False, "lanes": {"X": lane(state="back")}}
+        with mock.patch.object(ra, "late", side_effect=SystemExit("boom")):
+            self.assertEqual(ra.finish(mesh, rec, "", None), 3)
+        self.assertIn("boom", rec["warnings"][0])
+
+    def test_when_a_lane_without_a_launch_script_was_started(self):
+        self.fake({"X": {"resumedAt": "2026-01-01T00:10:00Z"}})
+        ten = 1767226200
+        self.assertEqual(ra.launched("X", lane(stoppedAt=ten - 60)), ten)
+        self.assertGreater(ra.launched("X", lane(stoppedAt=ten + 60)), ten + 60)  # that was an earlier start
 
     def test_a_kiro_goal_in_its_child_session_is_work(self):
         mesh = self.fake({"K": {"cli": "kiro"}, "C": {}})
