@@ -16,6 +16,7 @@ The fleet operating rules every lane loads at start (`rules/AGENTS.fleet.md`) ar
 | AUTH: account dialog setting, browser guard, sign-in order | `auth.md` |
 | OUTBOX: where a send is typed, what turns sending on | `outbox.md` |
 | INBOX: live calls while INBOX is off | `inbox.md` |
+| worker: outside holds, how a Codex lane is re-armed | `worker.md` |
 
 ## Retired desks
 - WATCH, LEARN, LISTEN and BROWSE are retired in 1.0. PRs went to pr-loop worker lanes (PR lanes on: the timer's `fleet pr-loop find-new` sends DECIDE a `PR-SWEEP` line, DECIDE forwards it, ROUTE runs the sweep); live calls to INBOX (DECIDE while INBOX is off); lessons of answered calls to DECIDE; browser work to worker lanes (`--needs browser`, `fleet browser-job request`).

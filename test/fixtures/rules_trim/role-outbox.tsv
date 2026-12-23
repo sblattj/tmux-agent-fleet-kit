@@ -1,5 +1,5 @@
 old_line	old_phrase	to_file	phrase
-8	Drafts for one app and exact thread stay apart (`NOTE 	roles/outbox.md	Drafts for one app and exact thread stay apart unless the add has `--join OLD`
+8	Drafts for one app and exact thread stay apart (`NOTE	roles/outbox.md	Drafts for one app and exact thread stay apart unless the add has `--join OLD`
 8	stays apart`)	skills/fleet-rules-detail/outbox.md	An add without it prints `NOTE ... stays apart`
 8	unless the add has `--join OLD`, used only when the lane or human asked for one message: it prints `MERGE NEW into OLD`	roles/outbox.md	used only when the lane or human asked for one message
 8	unless the add has `--join OLD`, used only when the lane or human asked for one message: it prints `MERGE NEW into OLD`	skills/fleet-rules-detail/outbox.md	`add --join OLD` prints `MERGE NEW into OLD`
@@ -23,7 +23,7 @@ old_line	old_phrase	to_file	phrase
 10	Then press once and report it with `hand-sent`.	roles/outbox.md	Then press once and report it with `hand-sent`
 10	If you don't press, run `fleet outbox hand-cancel ID`; unless the box still holds the whole text, the human is asked.	roles/outbox.md	If you don't press, run `fleet outbox hand-cancel ID`; unless the box still holds the whole text, the human is asked
 10	`fleet outbox hand-sent ID` never sends: it only records a Send already pressed.	roles/outbox.md	`fleet outbox hand-sent ID` never sends: it only records a Send already pressed
-10	A press made without `hand-begin` is reported the same way; if that is refused, don't press again: the text is held until the human answers. 	roles/outbox.md	A press made without `hand-begin` is reported the same way; if that is refused, don't press again: the text is held until the human answers. 
+10	A press made without `hand-begin` is reported the same way; if that is refused, don't press again: the text is held until the human answers.	roles/outbox.md	A press made without `hand-begin` is reported the same way; if that is refused, don't press again: the text is held until the human answers.
 10	After a hand press, read the post back from the chat (never the compose box)	roles/outbox.md	After a hand press, read the post back from the chat (never the compose box)
 10	`fleet outbox hand-sent ID --readback-file F [--message-id M]` records it sent when it says what the approved text says, so the human types no `sent NUMBER`	roles/outbox.md	`fleet outbox hand-sent ID --readback-file F [--message-id M]` records it sent when it says what the approved text says, so the human types no `sent NUMBER`
 10	with no readback, or one that differs, it records delivery-unclear until the chat shows the post	roles/outbox.md	with no readback, or one that differs, it records delivery-unclear until the chat shows the post
