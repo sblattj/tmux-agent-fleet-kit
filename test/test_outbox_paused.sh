@@ -18,6 +18,7 @@ before=$(sum); ledger=$(cksum < "$L")
 eq "pausing changed no approval" "$before" "$(sum)"
 refused "a send is refused while paused" send fresh
 t "it says why and what to do" grep -qF "the fleet is paused; nothing was sent and the approval still counts" "$T/refusal"
+t "it says who ends the pause" grep -qF "after fleet resume (ROUTE or the human runs it)" "$T/refusal"
 eq "the adapter never ran" 0 "$(invocations)"
 eq "the draft is unchanged" "$ledger" "$(cksum < "$L")"
 printf '{' > "$FLEET_STATE/pause.json"

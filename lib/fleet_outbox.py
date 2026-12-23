@@ -3419,8 +3419,8 @@ def not_while_paused():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import fleet_mesh
     if fleet_mesh.paused():
-        raise Fail("send: %s; nothing was sent and the approval still counts, so run it again after fleet resume"
-                   % fleet_mesh.PAUSED)
+        raise Fail("send: %s; nothing was sent and the approval still counts, so run it again after fleet resume (ROUTE or "
+                   "the human runs it)" % fleet_mesh.PAUSED)
 
 
 def cmd_send(a):
