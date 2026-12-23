@@ -817,7 +817,7 @@ class Ends(Hand):
                 with self.subTest(verb=args[0]):
                     out = self.fleet(*args, desk=desk, rc=1)
                     self.assertIn("already sent", out)
-                    self.assertIn("add the other text", out)
+                    self.assertIn("add every text that hasn't gone out yet", out)
                     self.assertIn("drop", out)
             self.fleet("drop", host, "--with-merged")
             self.draft("other", "The second report is ready.")

@@ -390,7 +390,8 @@ def own(d, m, binding=None, journal=None):
 
 def already_sent(verb, mid):
     raise ob.Fail("%s: this combination includes draft %s, already sent. Editing the words does not remove the join. "
-                  "Please drop the combination and add the other text as its own draft" % (verb, mid))
+                  "Please drop the combination and add every text that hasn't gone out yet as its own draft, "
+                  "a rewritten text of %s included" % (verb, mid, mid))
 
 
 def check_combination(d, m, verb):

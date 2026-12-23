@@ -4,7 +4,10 @@
 A press reported late: the human approves a card, OUTBOX presses Send by hand, and the draft is edited before the report.
 The hold then keeps the pressed text next to the edited one. When the draft says the pressed text again, `sent N` closes
 the draft as sent. The whole draft has to be what was pressed: text, chat, files and mentions. The hold has to be named
-by the approved card, and a read-back has to say the approved text. Anything else leaves the draft open."""
+by the approved card, and a read-back has to say the approved text. Anything else leaves the draft open.
+
+A combined draft: once a joined draft was answered `sent N`, before or after the join, the combination is refused, also
+after a rewrite. The refusal names the draft and says to add every text that hasn't gone out yet as its own draft."""
 import hashlib
 import json
 import subprocess
@@ -14,9 +17,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from test_outbox_hand_press import TEXT, THREAD, Hand  # noqa: E402
+from test_outbox_hand_press import TAB, TEXT, THREAD, Hand  # noqa: E402
 
 FRESH = "A new report.\n"
+OTHER = "Second report.\n"
 
 
 class Answered(Hand):
@@ -37,6 +41,16 @@ class Answered(Hand):
 
     def texts(self):
         return [x["text"].strip() for x in self.sent()]
+
+    def refused(self, host="b"):
+        """The way out is in the refusal, a rewritten text included."""
+        for args, desk in ((("verify", host), None), (("preview", host), "decide")):
+            out = self.fleet(*args, desk=desk, rc=1)
+            self.assertIn("includes draft a, already sent", out)
+            self.assertIn("drop the combination", out)
+            self.assertIn("add every text that hasn't gone out yet as its own draft", out)
+            self.assertIn("a rewritten text of a included", out)
+        self.assertEqual(self.sent(), [])
 
 
 class LateReport(Answered):
@@ -362,6 +376,120 @@ class LateReport(Answered):
                 self.answer(n, "sent")
                 self.assertEqual(self.row("a")["state"], "sent" if back == TEXT else "staged")
                 self.again()
+
+
+class Joined(Answered):
+    def join(self, text, reverse=True):
+        """a, now with this text, in one draft with OTHER. Reverse: a joins b; else b joins a. The combination's id."""
+        host = "b" if reverse else "a"
+        if reverse:
+            self.draft("b", OTHER)
+            self.edit("b", createdAt="2025-01-01T00:00:00Z")
+            self.add("a", text, "--join", "b", thread=THREAD)
+        else:
+            self.add("b", OTHER, "--join", "a", thread=THREAD)
+        self.combine(host, OTHER + text)
+        return host
+
+    def reported(self):
+        n = self.approved()
+        self.expire("a")
+        self.press("a", TEXT, rc=1)
+        return n
+
+    def answered_first(self, text, reverse=True, sha=True):
+        n = self.reported()
+        self.change(FRESH)
+        self.fleet("preview", "a", desk="decide")
+        self.answer(n, "sent")
+        self.assertNotEqual(self.row("a")["state"], "sent")
+        if text != FRESH:
+            self.change(text)
+        if not sha:
+            path = self.odir / "holds.json"
+            rows = json.loads(path.read_text())
+            for row in rows:
+                row.pop("sha", None)
+            path.write_text(json.dumps(rows))
+        self.refused(self.join(text, reverse))
+
+    def test_rewritten_then_joined(self):
+        self.answered_first(FRESH)
+        self.fleet("drop", "b", "--with-merged")  # the way out: the rewritten text goes on its own
+        self.answer_with('{"sent":true,"mid":"m-1"}')
+        self.approved("c", FRESH)
+        self.send("c")
+        self.assertEqual(self.texts(), [FRESH.strip()])
+
+    def test_rewritten_then_joined_by_another(self):
+        self.answered_first(FRESH, reverse=False)
+
+    def test_back_at_the_sent_text_then_joined(self):
+        self.answered_first(TEXT)
+
+    def test_back_at_the_sent_text_then_joined_by_another(self):
+        self.answered_first(TEXT, reverse=False)
+
+    def test_a_hold_without_a_version(self):
+        self.answered_first(FRESH, sha=False)
+
+    def after_the_join(self, reverse):
+        n = self.reported()
+        self.change(FRESH)
+        host = self.join(FRESH, reverse)
+        self.fleet("verify", host)
+        self.is_held(n, "preview", host)
+        self.answer(n, "sent")
+        self.refused(host)
+
+    def test_answered_after_the_join(self):
+        self.after_the_join(True)
+
+    def test_answered_after_another_joined(self):
+        self.after_the_join(False)
+
+    def test_late_report_answered_before_the_text_is_back(self):
+        """The hold keeps the edited version's hash; the joined part has the pressed text."""
+        n = self.approved()
+        self.change(FRESH)
+        self.press("a", rc=1)
+        self.change("Third words.\n")
+        self.answer(n, "sent")
+        self.change(TEXT)
+        self.refused(self.join(TEXT))
+
+    def test_the_hold_knows_no_thread(self):
+        self.add("a", TEXT, "--separate", thread=None)
+        self.fleet("verify", "a")
+        n = self.shown("a")[0]
+        self.fleet("copy", "a", desk="decide")
+        text = TEXT + FRESH
+        self.change(text)
+        host = self.join(text)
+        self.fleet("verify", host)
+        self.is_held(n, "preview", host)
+        self.answer(n, "sent")
+        self.refused(host)
+
+    def test_answered_while_the_combination_is_pressed(self):
+        n = self.reported()
+        self.change(FRESH)
+        self.fleet("preview", "a", "--card", desk="decide")
+        self.answer(n, "not sent")
+        text = TEXT + FRESH
+        self.join(text)
+        self.fleet("verify", "b")
+        self.approve_shown("b")
+        self.box(OTHER + text)
+        self.fleet("hand-begin", "b", "--tab", TAB, desk="outbox")
+        self.setup_config(look=True)
+        self.post("p1", TEXT)
+        self.draft("c", TEXT)
+        self.is_held(n, "preview", "c", "--card")
+        self.answer(n, "sent")
+        self.setup_config()
+        self.fleet("hand-cancel", "b", desk="outbox")
+        self.refused("b")
 
 
 del Hand, Answered
