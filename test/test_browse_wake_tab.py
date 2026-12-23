@@ -202,11 +202,19 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         self.human_back(0)
         self.assertEqual(self.window(tid)["windowState"], "minimized")
 
+    def close_window(self, tid):
+        """Close the only tab of a second window and wait until it is gone: until then the next test's tab can open there.
+        Only here: right after a busy page closes, a tab that waited for that can land in its still busy process."""
+        self.browser.close_tab(tid)
+        end = time.time() + 5
+        while time.time() < end and any(t["id"] == tid for t in self.browser.pages()):
+            time.sleep(0.05)
+
     def minimized(self):
         ws = self.browser_ws()
         tid = ws.call("Target.createTarget", {"url": self.web + "/human?min", "newWindow": True, "background": True})[
             "targetId"]
-        self.addCleanup(self.browser.close_tab, tid)
+        self.addCleanup(self.close_window, tid)
         time.sleep(0.7)
         ws.call("Browser.setWindowBounds", {"windowId": ws.call("Browser.getWindowForTarget", {"targetId": tid})[
             "windowId"], "bounds": {"windowState": "minimized"}})
@@ -475,7 +483,7 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         """The human's front tab, and a second window that shows a tab of the human's with the lane's tab behind it."""
         ws = self.browser_ws()
         shown = ws.call("Target.createTarget", {"url": self.web + "/human?second", "newWindow": True})["targetId"]
-        self.addCleanup(self.browser.close_tab, shown)
+        self.addCleanup(self.close_window, shown)
         time.sleep(1)
         tid = self.open_tab()
         for t in self.browser.pages():  # the human's tab is shown last, so it is the front one
@@ -547,7 +555,7 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
     def test_no_guess_when_this_tab_is_the_selected_one_in_the_covered_window(self):
         ws = self.browser_ws()
         tid = ws.call("Target.createTarget", {"url": self.web + "/human?own", "newWindow": True})["targetId"]
-        self.addCleanup(self.browser.close_tab, tid)
+        self.addCleanup(self.close_window, tid)
         self.origin(tid)
         time.sleep(1)
         theirs = self.open_tab(label="lane-b")
@@ -569,7 +577,10 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         self.addCleanup(self.read, self.human, "document.removeEventListener('visibilitychange', slow), 1")
         r = self.wake(["--target", tid] + self.job(tid), self.NO_QUIET)
         self.assertEqual(r.returncode, 0, r)
-        self.assertNotIn("WARN", r.stderr)
+        said = r.stderr
+        if sys.platform != "darwin":  # the idle time is read on macOS only, and that one line says so
+            said = said.replace("WARN the idle time could not be read, so it did not wait for a pause in typing\n", "", 1)
+        self.assertNotIn("WARN", said)
         self.human_back(1)
 
     def test_the_humans_tab_is_activated_again_only_when_the_first_time_did_not_work(self):
@@ -646,6 +657,7 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
                 self.assertEqual(w.put_back(was, time.monotonic() + 1), "")
                 self.assertEqual((len(asked), raised), (0, []) if stays else (1, [3]))
 
+    @unittest.skipUnless(sys.platform == "darwin", "the front app is read on macOS only")
     def test_a_slow_answer_about_the_app_in_front_is_waited_for(self):
         tid, flag = self.open_tab(), os.path.join(self.t, "slow")
         pid = next(p["id"] for p in self.browser_ws().call("SystemInfo.getProcessInfo")["processInfo"]

@@ -145,7 +145,7 @@ printf '/goal Work the living goal file %s; the file wins, or stop after 5 turns
 for n in $WORKERS; do
   if [ "$n" = NIGOAL ]; then run "$FLEET" launch --no-proof --dir "$W" "$n" goal "$T/cond.txt"
   elif [ "$n" = NITIMER ]; then  # started on a saved session, never a goal: a helper that keeps timers
-    sid=$(uuidgen | tr 'A-Z' 'a-z'); mkdir -p "$FLEET_CLAUDE_HOME/projects/slug"
+    sid=$(python3 -c 'import uuid; print(uuid.uuid4())'); mkdir -p "$FLEET_CLAUDE_HOME/projects/slug"
     printf '{"type":"user","timestamp":"2026-12-01T10:00:00Z","message":{"role":"user","content":"x"}}\n' > "$FLEET_CLAUDE_HOME/projects/slug/$sid.jsonl"
     run "$FLEET" launch --no-proof --dir "$W" "$n" resume "$sid"
   else run "$FLEET" launch --no-proof --dir "$W" "$n" prompt "$T/prompt.txt"; fi
