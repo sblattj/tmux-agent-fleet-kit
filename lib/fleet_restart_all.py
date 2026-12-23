@@ -553,12 +553,19 @@ def waits(mesh, n):
     return need or soon
 
 
+def nudge_id(mesh, rec, n):
+    """One line for what waits now, also when it is tried again. A later message gets a new one: the mesh sends no second
+    wake for a line that was read or woken for (issue #1060), and a run can stop a lane twice."""
+    own = "restart-all-unread-%s-%s-" % (rec["id"], n)
+    return own + str(sum(own not in ln for ln in mesh._read_lines(mesh._inbox_path(n))))
+
+
 def nudge(mesh, rec, n, again=False):
     """False when it could not be done; that is said, and never ends the run. again: `owe` keeps it for one more try."""
     try:
         if waits(mesh, n):
             res = mesh.deliver("fleet", n, "Messages wait in your inbox: run peer_inbox", wake_duplicate=True, reopen=False,
-                               message_id="restart-all-unread-%s-%s" % (rec["id"], n))
+                               message_id=nudge_id(mesh, rec, n))
             if not_woken(res, rec["lanes"][n]):
                 line = "WARN %s: messages wait in its inbox and it could not be woken: %s" % (n, " ".join(str(res).split())[:200])
                 say(line) if again else warn(rec, line)
@@ -604,7 +611,7 @@ def after(mesh, rec, names):
                 x.pop("owe")
             else:
                 todo.append(n)
-                if x["owe"] == "all":
+                if x["owe"] == "all" or x["state"] == "failed":  # its old process is gone too when it came back as another
                     forget_wakes(mesh, n)
     if not todo or fp.on() and held_for_resume(mesh, rec, todo):
         return save(rec)
@@ -1053,6 +1060,7 @@ def main(argv):
     ap.add_argument("--no-proof", action="store_true")
     ap.add_argument("--left-of", metavar="DESK", help=argparse.SUPPRESS)
     a, me = ap.parse_args(argv), fp.caller()
+    detached = os.environ.pop("FLEET_RESTART_DETACHED", None)  # no child may keep it, a waker or a lane it opens neither
     try:
         if a.status:
             return status()
@@ -1071,14 +1079,14 @@ def main(argv):
             print("FAIL %s: fleet resume first, then restart" % fp.describe(fp.read() or {"damaged": "it is being written"}), file=sys.stderr)
             return 1
         read_rolling()  # a damaged one is said here, not in the log
-        if me and not os.environ.get("FLEET_RESTART_DETACHED"):
+        if me and not detached:
             with fr.only_one():
                 pass
             return detach(argv, me)
         return run(a, me)
     except UNREADABLE as e:
         print("FAIL fleet restart could not finish: %s. fleet restart --status says what is down; run it again to go on." % e, file=sys.stderr)
-        if me and os.environ.get("FLEET_RESTART_DETACHED"):  # it was promised to hear how this ended
+        if me and detached:  # it was promised to hear how this ended
             import fleet_mesh as mesh
             mesh.deliver("fleet", me, "fleet restart --all could not finish: %s. fleet restart --status says where it stands" % str(e)[:300],
                          reopen=False)

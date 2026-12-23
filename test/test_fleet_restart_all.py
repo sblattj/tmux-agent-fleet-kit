@@ -111,6 +111,12 @@ class Fake:
     def _wake_needed(self, _):
         return self.unread, False, None
 
+    def _inbox_path(self, n):
+        return n
+
+    def _read_lines(self, _):
+        return []
+
     def deliver(self, _, to, text, **k):
         self.sent.append((to, text))
         self.ids.append(k.get("message_id"))
@@ -273,6 +279,65 @@ class Run(unittest.TestCase):
         ra.after(mesh, rec, list(rows))  # T: its pane lock was held, so a pointer typed before the stop showed as a turn
         self.assertEqual(sorted(c[0][1] for c in told.call_args_list), ["A", "C", "O"])
         self.assertFalse([n for n, x in rec["lanes"].items() if x.get("owe")])
+        told.reset_mock()  # also when it came back as another: its old process is gone as well
+        mesh.mark_woken("C")
+        x = rec["lanes"]["C"]
+        x.update(state="failed", why="it came back in another conversation", owe="wake")
+        ra.after(mesh, rec, ["C"])
+        self.assertEqual(told.call_count, 1)
+
+    def test_a_message_after_the_first_wake_of_a_run_gets_its_own(self):
+        """The real deliver(): it sends nothing for the id of a line that was read, or that a wake landed for."""
+        import fleet_mesh as mesh
+        for k in [k for k in os.environ if k.startswith(("FLEET_", "TMUX")) and k != "FLEET_STATE"]:
+            os.environ.pop(k)  # put back by setUp's patch
+        self.on(mock.patch.object(ra, "say"))
+        self.on(mock.patch.object(ra, "confirm"))
+        self.on(mock.patch.object(ra, "facts", side_effect=lambda names: {n: {"name": n, "paneAlive": True} for n in names}))
+        row = {"cli": "codex", "status": "live", "session_id": "s1", "at": "a", "pane": ""}
+        with open(os.path.join(self.dir, "roster.json"), "w") as f:
+            json.dump({"C": row}, f)
+        os.makedirs(os.path.join(self.dir, "inbox"))
+        inbox = os.path.join(self.dir, "inbox", "C.jsonl")
+
+        def message(i):
+            with open(inbox, "a") as f:
+                f.write(json.dumps({"id": i, "at": mesh.now(), "from": "B", "to": "C", "text": i}) + "\n")
+        for read in (True, False):  # the first wake was read, or only landed
+            for f in (inbox, mesh._woken_path("C"), os.path.join(self.dir, "inbox", "C.cursor")):
+                if os.path.exists(f):
+                    os.remove(f)
+            with mock.patch.object(mesh, "_wake", return_value=("queue", True, "sent")) as wake:
+                rec = {"id": "i", "lanes": {"C": lane(state="pending", cli="codex", pane="")}}
+                message("m1")
+                self.assertTrue(ra.nudge(mesh, rec, "C"))
+                self.assertEqual(wake.call_count, 1)
+                self.assertTrue(ra.nudge(mesh, rec, "C"))
+                self.assertEqual(wake.call_count, 1, "control: nothing new waits")
+                if read:
+                    with open(os.path.join(self.dir, "inbox", "C.cursor"), "w") as f:
+                        f.write(str(len(mesh._read_lines(inbox))))
+                message("m2")
+                self.assertTrue(ra.nudge(mesh, rec, "C"))
+                self.assertEqual(wake.call_count, 2)
+                self.assertFalse(ra.waits(mesh, "C"))
+
+    def test_a_wake_tried_again_leaves_one_line(self):
+        mesh = self.fake({"X": {"at": "a"}}, unread=1)
+        lines = ["m1"]
+        mesh._read_lines = lambda _: lines
+        rec = {"id": "i", "lanes": {"X": lane()}}
+        ra.nudge(mesh, rec, "X")
+        lines.append(json.dumps({"id": mesh.ids[0]}))
+        ra.nudge(mesh, rec, "X")
+        self.assertEqual(len(set(mesh.ids)), 1)
+
+    def test_no_child_of_the_run_keeps_the_switch_of_a_detached_one(self):
+        self.on(mock.patch.dict(os.environ, {"FLEET_RESTART_DETACHED": "1"}))
+        self.on(mock.patch.object(ra.fp, "caller", return_value="X"))
+        seen = []
+        self.on(mock.patch.object(ra, "run", side_effect=lambda a, me: seen.append("FLEET_RESTART_DETACHED" in os.environ) or 0))
+        self.assertEqual((ra.main(["--all"]), seen), (0, [False]))
 
     def test_one_lane_that_cannot_be_read_does_not_hold_up_the_others(self):
         def look(_, rows, cut, touch):
