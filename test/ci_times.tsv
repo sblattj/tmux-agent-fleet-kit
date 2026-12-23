@@ -71,7 +71,7 @@ test_bounded_case.py	7.0
 test_browse.sh	32.3
 test_browse_tabs.py	1283.2
 test_browse_topics.py	2.6
-test_browse_wake_tab.py	190.0
+test_browse_wake_tab.py	205.0
 test_browser_job.py	266.1
 test_browser_launch_flags.py	0.2
 test_bundle_launch.sh	21.1

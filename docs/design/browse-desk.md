@@ -103,7 +103,8 @@ First the quiet way: focus emulation, held on one connection while CMD runs and 
 still says hidden is the tab activated, under `fg.lock`, for at most 5 s. A second process then puts the human's tab
 and the front app back, so a crash or a kill can't skip that. It leaves things as they are only on proof that the human
 went to another tab or app, and it looks for that proof inside the 5 s; a page that does not answer, a tab an agent
-drives or a tab the work itself opened is no proof. If the human opens the tab during the wait, CMD just runs. Keys typed while
+drives or a tab the work itself opened is no proof. When it can't be told yet (a busy Mac, a page that is busy just
+then), it asks again until the 5 s are over, and only then puts the tab back. If the human opens the tab during the wait, CMD just runs. Keys typed while
 the tab is in front would land in it, so it waits, outside the lock, for 2 s without keyboard or mouse input (`ioreg`,
 macOS only; elsewhere it says so and does not wait), for at most 30 s, and looks once more right before it activates. When no way works CMD does not run and
 the line names the failed step (exit 75; 77 for a tab that isn't the lane's). CMD never runs twice.

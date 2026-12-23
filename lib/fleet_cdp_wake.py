@@ -14,7 +14,8 @@ The order, always:
      at most 30 s (FLEET_BROWSE_WAKE_IDLE_WAIT can only shorten it), and gives up when the human keeps typing. Where the
      idle time can't be read (not macOS) it says so and does not wait. A second process puts the human's tab and app
      back: after CMD, after 5 s when CMD still runs (the last second is for the check whether the human went on to
-     another tab or app: then they stay there), or when this process dies.
+     another tab or app: then they stay there), or when this process dies. When CMD ends early and that check gets no
+     answer, it is asked again in the time that is left of the 5 s.
   3. neither worked: exit 75 and one line that names the failed step. CMD did not run.
 
 CMD runs at most once. What CMD itself does or returns never leads to another try: an unclear send stays unclear.
@@ -44,7 +45,8 @@ import fleet_browse as fb  # noqa: E402
 
 USAGE = "usage: fleet browse wake-tab --target ID (-- CMD [ARGS...] | --hold SECS)"
 CAP_SECS = 5.0  # the most the human's tab is ever out of the front
-CHECK_SECS = 1.0  # the part of that kept for asking, before the put-back, whether the human went elsewhere
+CHECK_SECS = 1.0  # the part of that kept for asking, before the put-back, whether the human went elsewhere; when CMD
+# ends early and no answer comes, it is asked again in the time CMD left
 QUIET_SECS = 2.0  # how long the page may take to read visible once emulation is on
 AGAIN_SECS = 0.5
 IDLE_SECS = 2.0  # no keyboard or mouse input for this long before the front is taken
@@ -301,31 +303,39 @@ def states(tabs, ids, timeout=1.5):
 
 
 def moved_on(was, timeout=0.6):
-    """True only on proof that the human went to another tab after `look`: this tab went out of sight (or lost the focus
+    """True on proof that the human went to another tab after `look`, None when that can't be told yet: the browser, a
+    page that answered before, or this tab's page beside a tab that became visible did not answer. Proof is: this tab went out of sight (or lost the focus
     to another window), and a tab that is visible now was not, or has the focus now and had not. Never proof: no keyboard
     or mouse input since then, this tab closed (the browser picks the next one), a page that did not answer, a tab an
     agent drives (`driven`), and a tab this tab's page opened."""
     idle = idle_secs()
     if idle is not None and idle >= time.time() - was["at"]:
         return False
-    tabs = fb.targets() or {}
+    tabs = fb.targets()
+    if tabs is None:
+        return None
+    if was["target"] not in tabs:
+        return False
     now = states(tabs, [i for i, t in tabs.items() if t.get("type") == "page"], timeout)
     mine = now.pop(was["target"], None)
-    if not mine or mine == ["visible", True]:
+    if mine == ["visible", True]:
         return False
     now.pop(was["front"], None)
     with browser_call() as c:
         opener = {t["targetId"]: t.get("openerId") for t in c.call("Target.getTargets")["targetInfos"]}
+    unsure = False
     for i, s in now.items():
-        if not s or s[0] != "visible" or (mine[0] == "visible" and not s[1]) or driven(i):
+        if (s and (s[0] != "visible" or (mine and mine[0] == "visible" and not s[1]))) or driven(i):
             continue
         if i in was["seen"]:
             before = was["seen"][i]
-            if before and (before[0] != "visible" or (s[1] and not before[1])):
-                return True
-        elif idle is not None and opener.get(i) != was["target"]:
+            went = before and (not s or before[0] != "visible" or (s[1] and not before[1]))
+        else:
+            went = idle is not None and opener.get(i) != was["target"]
+        if went and s and mine:
             return True
-    return False
+        unsure = unsure or bool(went)
+    return None if unsure else False
 
 
 def app_back(was, during, last):
@@ -338,25 +348,30 @@ def app_back(was, during, last):
 
 def put_back(was, deadline):
     """The human's tab and app as `look` found them. '' when all is back, else what is not. A human who went on to
-    another tab or another app meanwhile stays there. Whether they did is asked until `deadline` (monotonic) at most; no
-    answer by then is no proof."""
-    found, left = {}, max(deadline - time.monotonic(), 0)
+    another tab or another app meanwhile stays there. Whether they did is asked again until `deadline` (monotonic) while
+    it can't be told; no answer by then is no proof."""
+    found, start = {}, time.monotonic()
+    left = max(deadline - start, 0)
+    until = start + left - min(0.3, 0.3 * left)  # the rest is for the put-back itself
 
     def app_now():
         found["app"] = front_app() if was["app"] else None
 
     def check():
-        try:
-            found["stay"] = moved_on(was, min(0.6, 0.4 * left))
-        except (OSError, ValueError, KeyError):
-            pass
-    until = time.monotonic() + left - min(0.3, 0.3 * left)  # the rest is for the put-back itself
+        while True:
+            try:
+                found["stay"] = moved_on(was, min(0.6, max(0.1, 0.4 * (deadline - time.monotonic()))))
+            except (OSError, ValueError, KeyError):
+                found["stay"] = None
+            if found["stay"] is not None or time.monotonic() >= until:
+                return
+            time.sleep(0.1)
     # each on its own: a slow answer about the app must not use up the time of the check
     asks = [threading.Thread(target=f, daemon=True) for f in (check, app_now)]
     for t in asks:
         t.start()
-    for t in asks:
-        t.join(max(0, until - time.monotonic()))
+    for t, end in zip(asks, (until, min(until, start + CHECK_SECS - 0.3))):  # the app alone is not worth more time
+        t.join(max(0, end - time.monotonic()))
         if found.get("stay"):
             return ""
     bad = []
@@ -408,13 +423,14 @@ def guard():
     job = json.loads(sys.stdin.buffer.raw.readline())
     lock = fb.Lock("fg", 0)
     try:
+        end = time.monotonic() + job["secs"] + job["check"]
         try:
             print("ready", flush=True)
             select.select([sys.stdin.buffer.raw], [], [], job["secs"])  # CMD's part; the check has the rest
         except OSError:
             pass  # the caller is gone already
         try:
-            bad = put_back(job["was"], time.monotonic() + job["check"])
+            bad = put_back(job["was"], max(end, time.monotonic() + job["check"]))
         except Exception as e:  # noqa: BLE001 - say it, and still free the lock
             bad = "tab (%s)" % type(e).__name__
     finally:

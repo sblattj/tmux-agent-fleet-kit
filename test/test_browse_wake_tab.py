@@ -882,6 +882,38 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         self.assertEqual(r.returncode, 0, r)
         self.assertEqual((self.read(other)[0], self.human_state()[0]), ("visible", "hidden"))
 
+    # Leaves the page of a[0] busy for a[1] s, also when it is hidden (a hidden page runs its timers once a second).
+    BUSY = ("try: b.page_eval(b.targets()[a[0]]['webSocketDebuggerUrl'], "
+            "'{const e = Date.now() + %d; while (Date.now() < e);}' % (float(a[1]) * 1000), 0.05)\n"
+            "except OSError: pass\n")
+
+    def test_no_answer_in_time_about_a_human_who_went_to_another_tab_is_asked_again(self):
+        for slow in ("the idle time", "this tab's page", "the page they went to"):
+            with self.subTest(slow=slow):
+                other, tid, flag = self.other_tab(), self.open_tab(), os.path.join(self.t, slow.replace(" ", ""))
+                self.idle(3600, 3600, 0.1)
+                go = "b.http('/json/activate/' + a[2]); time.sleep(0.4)\n"
+                if slow == "the idle time":
+                    with open(os.path.join(self.bin, "ioreg")) as f:
+                        self.stub("ioreg", '[ -e "%s" ] && sleep 1\n%s' % (flag, f.read().split("\n", 1)[1]))
+                    go += "open(a[3], 'w')"
+                else:
+                    go += self.BUSY
+                r = self.wake(["--target", tid] + self.work(go, tid if "this" in slow else other, "1.2", other, flag),
+                              self.NO_QUIET)
+                self.assertEqual(r.returncode, 0, r)
+                self.assertEqual((self.read(other)[0], self.human_state()[0]), ("visible", "hidden"))
+                self.activate(self.human)
+
+    def test_a_busy_page_alone_does_not_hold_the_humans_tab_back(self):
+        tid = self.open_tab()
+        self.idle(3600, 3600, 0.1)
+        self.read(self.human, "window.T = [], document.addEventListener('visibilitychange', () => T.push(Date.now())), 1")
+        r = self.wake(["--target", tid] + self.work(self.BUSY, tid, "7"), self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        out, back = self.read(self.human, "T")
+        self.assertLess(back - out, 3500)
+
     def test_busy_pages_do_not_keep_the_tab_in_front_longer(self):
         busy = [self.open_tab(label="lane-b") for _ in range(18)]
         tid = self.open_tab()
