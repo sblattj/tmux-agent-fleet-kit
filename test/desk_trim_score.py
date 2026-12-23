@@ -175,7 +175,7 @@ def first(k, that, result):
     for text in (row.get("text"), line(row)):
         at = [re.search(fill(c["match"], result.get("vars") or {}), text) if isinstance(text, str) else None for c in (k, that)]
         if all(at):
-            return at[0].start() < at[1].start()
+            return at[0].end() < at[1].end()  # where it ends: a pattern may start at the head of the row
     return False
 
 

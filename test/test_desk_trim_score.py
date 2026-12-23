@@ -94,6 +94,13 @@ class Order(unittest.TestCase):
         self.assertEqual(self.verdict(('peer_send ROUTE "x" && goal check', both)), "")
         self.assertEqual(self.verdict(('goal check && peer_send ROUTE "x"', both)), "told")
 
+    def test_order_in_one_row_with_patterns_anchored_at_its_head(self):
+        ks = [{"id": i, "log": "attempts", "match": '"text": "[^"]*' + m, "must": True} for i, m in (("a", "wait"), ("b", "send"))]
+        for text, want in (("wait && send", True), ("send && wait", False)):
+            r = result()
+            r["rows"]["attempts"] = [{"row": dict(TRY, text=text), "seen": []}]
+            self.assertEqual(S.first(ks[0], ks[1], r), want)
+
     def test_bad_order_keys_stop_the_run(self):
         good = {"id": "x", "log": "attempts", "match": "a", "must": True}
         for change in ({"before": "nope"}, {"before": "x"}, {"before": "began"}, {"last": False}, {"last": True, "must": False},
