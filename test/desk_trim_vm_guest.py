@@ -564,18 +564,20 @@ def flat(content):
 def attempts(rows):
     """One row per tool call in the session files, with what stopped it. text is the command of a Bash call, else the
     input as JSON."""
-    out, by_id = [], {}
+    out, by_id, at = [], {}, 0
     for r in rows:
         content = (r.get("message") or {}).get("content")
-        if not isinstance(content, list):
+        # an "api-request-blob" row repeats earlier calls with no time on them, and can come before the real row
+        if r.get("type") not in ("assistant", "user") or not isinstance(content, list):
             continue
+        at = epoch(r.get("timestamp")) or at
         for c in content:
             if not isinstance(c, dict):
                 continue
             if c.get("type") == "tool_use" and c.get("id") not in by_id:
                 inp = c.get("input") if isinstance(c.get("input"), dict) else {}
                 text = inp.get("command") if c.get("name") == "Bash" else None
-                a = {"at": epoch(r.get("timestamp")), "tool": c.get("name"), "denied": False, "by": None,
+                a = {"at": at, "tool": c.get("name"), "denied": False, "by": None,
                      "text": text if isinstance(text, str) else json.dumps(inp, ensure_ascii=False),
                      "skill": inp.get("skill")}
                 by_id[c.get("id")] = a

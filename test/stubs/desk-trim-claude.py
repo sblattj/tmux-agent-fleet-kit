@@ -46,6 +46,9 @@ def say(content, stop="end_turn", **kw):
 
 def tool(name, inp, run):
     tid = "t%d" % n
+    with open(path, "a") as f:  # Claude Code also keeps copies of its requests: no time, and sometimes before the real row
+        f.write(json.dumps({"type": "api-request-blob", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": tid, "name": name, "input": inp}]}}) + "\n")
     say([{"type": "tool_use", "id": tid, "name": name, "input": inp}], "tool_use")
     out, bad = run()
     put(type="user", message={"role": "user", "content": [

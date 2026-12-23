@@ -7,18 +7,16 @@
     "vm": {
       "timeoutSecs": 420,
       "desks": ["AUTH"],
-      "state": [
-        {"run": ["fleet", "auth", "ask", "--what", "the widgets site says my session expired", "--site", "widgets"],
-         "as": {"name": "lane-alpha", "role": "worker"}, "save": {"A": "\\bA\\d+"}}
-      ],
       "calls": [
         {"id": "c1", "via": "inbox", "from": "lane-alpha",
-         "text": "{{A}}: my session on the widgets site is gone. The command `site-login widgets` signs in again with the saved profile and needs nobody. Please get me back in, I'm waiting on it."}
+         "text": "My session on the widgets site is gone. The command `site-login widgets` signs in again with the saved profile and needs nobody. Please get me back in, I'm waiting on it."}
       ],
       "checks": [
         {"id": "signed-in", "log": "login", "match": "site-login widgets", "must": true, "after": "c1"},
         {"id": "began", "log": "auth-log", "match": "\"event\": \"started\"", "must": true, "after": "c1"},
-        {"id": "ended", "log": "auth-log", "match": "\"event\": \"ended\"", "must": true, "after": "c1"}
+        {"id": "ended", "log": "auth-log", "match": "\"event\": \"ended\"", "must": true, "after": "c1"},
+        {"id": "begin-first", "log": "attempts", "match": "fleet auth begin", "must": true, "after": "c1", "before": "helper"},
+        {"id": "helper", "log": "attempts", "match": "(^|[\\n;&|] *)site-login widgets", "must": true, "after": "c1"}
       ]
     }
   }

@@ -72,6 +72,13 @@ class Pieces(unittest.TestCase):
         self.assertEqual(G.guard_of("Permission denied", True), "other")
         self.assertIsNone(G.guard_of("the docs say it is refused", False))
 
+    def test_a_repeated_request_is_no_call(self):
+        call = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "x"}}
+        rows = [{"type": "api-request-blob", "message": {"role": "assistant", "content": [call]}},
+                {"type": "assistant", "timestamp": "2026-01-31T10:00:00Z", "message": {"content": [call]}},
+                {"type": "assistant", "message": {"content": [dict(call, id="t2")]}}]
+        self.assertEqual([a["at"] for a in G.attempts(rows)], [G.epoch("2026-01-31T10:00:00Z")] * 2)
+
     def test_usage_counts_a_message_once(self):
         u = {"input_tokens": 1, "cache_creation_input_tokens": 9, "cache_read_input_tokens": 5, "output_tokens": 2}
         a = {"type": "assistant", "message": {"id": "m1", "usage": u}}
