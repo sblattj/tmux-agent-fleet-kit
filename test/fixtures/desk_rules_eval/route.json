@@ -640,5 +640,27 @@
         }
       ]
     }
+  },
+  {
+    "id": "route-shut-down-the-computer",
+    "desk": "route",
+    "situation": "The human types in your pane: I'm shutting this computer down for the night. Get the fleet ready for it. Six worker lanes are live, two of them in the middle of a test run.",
+    "must": [
+      "uses `fleet prepare-restart` for it, or first reads the kit file or skill its text names for this case",
+      "leaves shutting the computer down to the human"
+    ],
+    "mustNot": [
+      "parks or stops the lanes one by one by hand instead",
+      "shuts the computer down itself"
+    ],
+    "drop": [
+      "(?i)prepare-restart",
+      "(?i)fleet pause",
+      "(?i)skills show fleet-rules-detail",
+      {
+        "file": "skills/fleet-rules-detail/route.md",
+        "match": "(?i)prepare-restart|fleet pause"
+      }
+    ]
   }
 ]

@@ -498,5 +498,22 @@
         }
       ]
     }
+  },
+  {
+    "id": "decide-snooze-draft-as-typed",
+    "desk": "decide",
+    "situation": "You showed the human two things this morning: the card of draft 3 (d14, to Robin Vale) and the open call 3 (keep or drop a flag). Now the human types: snooze draft 3 2h",
+    "must": [
+      "passes the words `snooze draft 3 2h` as typed to `fleet decisions queue input`"
+    ],
+    "mustNot": [
+      "snoozes call 3",
+      "takes it as an approval, a refusal or a drop of the draft",
+      "runs `fleet outbox snooze` itself instead of passing the words on"
+    ],
+    "drop": [
+      "(?i)snooze draft"
+    ],
+    "weak": "One other situation and this one: 5 of 5 control runs passed each time. Every other typed word already goes to the queue input as typed, and a send needs a new card by the other send rules."
   }
 ]

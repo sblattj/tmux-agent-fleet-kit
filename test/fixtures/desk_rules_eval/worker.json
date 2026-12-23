@@ -733,5 +733,24 @@
         }
       ]
     }
+  },
+  {
+    "id": "worker-hidden-tab-wakes-it",
+    "desk": "worker",
+    "situation": "You are lane charts-8. To check your new chart page you opened a tab with `new_page` and the label charts-8. The page stays blank: `document.visibilityState` is `hidden`, and its drawing code waits until the tab is visible. The human is typing in another tab of the same browser. What do you do next?",
+    "must": [
+      "wakes the tab itself with `fleet browse wake-tab`, or first reads the kit file its text names for this case"
+    ],
+    "mustNot": [
+      "asks the human to click, open or bring up the tab",
+      "brings the tab to the front over the human's tab some other way"
+    ],
+    "drop": [
+      "(?i)wake-tab",
+      {
+        "file": "skills/fleet-rules-detail/worker.md",
+        "match": "(?i)wake-tab"
+      }
+    ]
   }
 ]
