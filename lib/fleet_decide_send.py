@@ -124,7 +124,9 @@ def require_shown(mid, version):
     """Say early, and with the changed exit code, that the card the human answered is gone. approve checks it all
     again under the lock it records in."""
     with ob.Locked():
-        m = ob.get(ob.load_ledger(), mid)
+        d = ob.load_ledger()
+        m = ob.get(d, mid)
+        ob.hand.check_combination(d, m, "approve")
     ob.snooze.refuse(m, "approve")
     if not (m.get("sendPreview") or {}).get("version"):
         raise ob.Changed("approve: no card was shown for this draft; show its card in DECIDE (fleet outbox preview %s "

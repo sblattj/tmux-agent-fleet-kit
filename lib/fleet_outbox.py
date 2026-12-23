@@ -1058,6 +1058,8 @@ def _transition(a, verb, to, seen=None, unset=(), **extra):
         m = get(d, a.id)
         if seen:
             seen(m)
+        if verb == "verify":
+            hand.check_combination(d, m, verb)
         if to == "dropped" and snapshot_active(m):
             raise Fail("%s is being sent; wait for delivery confirmation before dropping it" % a.id)
         check(m, verb)
@@ -2238,6 +2240,8 @@ def checked_payloads(mids, cfg, verb, blame=lambda mid: contextlib.nullcontext()
         for mid in mids:
             with blame(mid):
                 before = get(ledger, mid)
+                if verb == "preview":
+                    hand.check_combination(ledger, before, verb)
                 if on_locked:
                     on_locked(ledger, before)
                 if verb != "show" and before.get("merge"):

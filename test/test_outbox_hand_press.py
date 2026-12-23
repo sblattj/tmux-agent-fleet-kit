@@ -711,6 +711,108 @@ class Ends(Hand):
     def test_host_receives_another_message_id(self):
         self.host_result(True)
 
+    def combined_held(self, words, own):
+        n = self.combined_host(include=True, own=own)
+        host = "a" if own else "b"
+        out = self.fleet("preview", host, desk="decide", rc=1)
+        self.assertIn("sent " + n, out)
+        self.assertIn("held", out)
+        self.answer(n, words)
+        if words == "sent":
+            for args, desk in [(("verify", host), None), (("preview", host), "decide"),
+                               (("approve", host, "--version", "old", "--words", "send 1"), "decide")]:
+                with self.subTest(verb=args[0]):
+                    out = self.fleet(*args, desk=desk, rc=1)
+                    self.assertIn("already sent", out)
+                    self.assertIn("combine", out)
+                    self.assertIn("drop", out)
+            self.fleet("drop", host, "--with-merged")
+            self.draft("other", "The second report is ready.")
+            host = "other"
+        self.approve_shown(host)
+
+    def test_confirmed_part_before_combining(self):
+        n = self.approved()
+        self.expire("a")
+        self.press("a", TEXT, rc=1)
+        self.add("b", "More words", "--join", "a", thread=THREAD)
+        self.answer(n, "sent")
+        self.combine("a", TEXT.replace(" ", "  \n") + "More words")
+        self.assertIn("already sent", self.fleet("verify", "a", rc=1))
+        self.assertIn("already sent", self.fleet("preview", "a", desk="decide", rc=1))
+
+    def test_short_part_can_be_split(self):
+        n = self.approved(text="ok")
+        self.expire("a")
+        self.press("a", "ok", rc=1)
+        self.add("b", "The book is ready", "--join", "a", thread=THREAD)
+        self.combine("a", "ok. The book is ready")
+        self.fleet("verify", "a")
+        self.assertIn("held", self.fleet("preview", "a", desk="decide", rc=1))
+        self.fleet("drop", "a", "--with-merged")
+        self.draft("other", "The book is ready")
+        self.approve_shown("other")
+        self.answer(n, "sent")
+
+    def test_combination_after_sent(self):
+        self.combined_held("sent", False)
+
+    def test_combination_after_not_sent(self):
+        self.combined_held("not sent", True)
+
+    def test_drop_held_combination(self):
+        n = self.combined_host(include=True)
+        self.fleet("drop", "b", "--with-merged")
+        self.assertEqual(self.state_of("b"), "dropped")
+        self.answer(n, "sent")
+        self.assertEqual(self.state_of("b"), "dropped")
+
+    def test_combination_approval_checks_again(self):
+        self.draft("b", "Another report.")
+        self.edit("b", createdAt="2025-01-01T00:00:00Z")
+        self.approved()
+        self.add("a", TEXT, "--join", "b", thread=THREAD)
+        self.combine("b", "Another report.\n" + TEXT)
+        self.fleet("verify", "b")
+        card = self.shown("b")
+        self.press("a", TEXT, rc=1)
+        rc, out = self.say("send " + card[0], card)
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("held", out)
+        self.assertIn("sent 1", out)
+
+    def test_combination_matches_the_rendered_part(self):
+        self.rendered_part("not sent")
+
+    def test_combination_matches_a_separate_confirmed_part(self):
+        self.rendered_part("sent")
+
+    def test_combination_matches_a_recent_answer_to_an_old_hold(self):
+        self.rendered_part("sent", old=True)
+
+    def rendered_part(self, answer, old=False):
+        self.approved()
+        self.expire("a")
+        self.press("a", TEXT, rc=1)
+        self.draft("b", "Another report.")
+        part = TEXT.replace("The report", "The  report")
+        self.add("c", part, "--join", "b", thread=THREAD)
+        self.combine("b", "Another report.\n" + part)
+        self.fleet("verify", "b")
+        self.assertIn("sent 1", self.fleet("preview", "b", desk="decide", rc=1))
+        if old:
+            self.fleet("drop", "a")
+            path = self.odir / "holds.json"
+            rows = json.loads(path.read_text())
+            for row in rows:
+                row["since"] = "2020-01-01T00:00:00Z"
+            path.write_text(json.dumps(rows))
+        self.answer("1", answer)
+        if answer == "sent":
+            self.assertIn("already sent", self.fleet("preview", "b", desk="decide", rc=1))
+        else:
+            self.approve_shown("b")
+
     def joined_answer(self, *, before=False, copied=False, reverse=False, words="sent", live=False):
         other = "The second report is ready."
         if reverse:

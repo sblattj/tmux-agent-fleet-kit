@@ -177,6 +177,18 @@ if os.getenv("STOP_SHOW"):
         self.assertTrue(self.typed("sent 1").get("run"))
         self.assertEqual(self.row("a")["state"], "sent")
 
+    def test_synced_receipt_keeps_the_report(self):
+        p = self.begin("unknown", 3)
+        self.report("Other words")
+        self.finish(p)
+        (self.root / "list.json").write_text(json.dumps([{"id": "a", "state": "sent", "messageId": "earlier"}]))
+        self.fleet("sync")
+        self.assertEqual(self.row("a")["messageId"], "earlier")
+        self.held()
+        self.typed("not sent 1", run_rc=1)
+        self.assertTrue(self.typed("sent 1").get("run"))
+        self.preview("b")
+
     def test_no_report(self):
         self.assertIn("one retry", self.finish(self.begin()))
         self.answer_with(YES)

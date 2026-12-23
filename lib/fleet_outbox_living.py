@@ -562,7 +562,7 @@ def cmd_merge(a):
         write_private(ob.body_path(a.id), text.encode())
         files = all_attachments(m)
         m["mergedFrom"] = m.get("mergedFrom", []) + [
-            {k: p[k] for k in ("id", "from", "sha", "chat", "attachments", "combined") if k in p} for p in merge["parts"]]
+            {k: p[k] for k in ("id", "from", "sha", "chat", "attachments", "combined", "posted") if k in p} for p in merge["parts"]]
         m.update(sha=hashlib.sha256(text.encode()).hexdigest(), attachments=files)
         del m["merge"]
         new_revision(m)
