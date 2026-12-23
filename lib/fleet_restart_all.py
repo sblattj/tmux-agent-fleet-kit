@@ -169,11 +169,11 @@ def trees(mesh, rows):
             a = ln.split()
             if len(a) == 2 and a[0] in panes:
                 roots[panes[a[0]]] = int(a[1])
-    for ln in fp._lines(["ps", "-axww", "-o", "pid=,ppid=,etime=,command="]).splitlines():
-        a = ln.split(None, 3)
-        if len(a) == 4 and a[0].isdigit() and a[1].isdigit():
+    for ln in fp._lines(["ps", "-axww", "-o", "pid=,ppid=,stat=,etime=,command="]).splitlines():
+        a = ln.split(None, 4)
+        if len(a) == 5 and a[0].isdigit() and a[1].isdigit() and not a[2].startswith("Z"):  # a zombie runs nothing
             kids.setdefault(int(a[1]), []).append(int(a[0]))
-            ps[int(a[0])] = (_elapsed(a[2]), a[3])
+            ps[int(a[0])] = (_elapsed(a[3]), a[4])
     out = {}
     for n, root in roots.items():
         todo, found = [root], []

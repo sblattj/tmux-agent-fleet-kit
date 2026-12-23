@@ -282,6 +282,18 @@ fleet ls                      roster + liveness (pane alive?) + mesh=yes|no, one
 fleet attach [NAME]           tmux attach -t $FLEET_TMUX_SESSION; NAME selects that desk or lane's window and pane first (#644)
 fleet layout                  print the tmux window/pane map
 fleet stop <name>             kill that pane (asks nothing; used by tests and retire)
+fleet restart --all [--wait 15m] [--batch 4] [--cut NAME[,NAME]] [--dry-run] | --status   (issue #1063)
+                              restart every live desk and lane in place, each on its own session; lib/fleet_restart_all.py.
+                              Exit 0 all back, 3 some left alone, 1 some not back, 2 usage. State:
+                              restart/rolling.json {id, at, started, by, caller, done, ended?, runner?: {pid, start}, untouched:
+                              {NAME: why}, lanes: {NAME: {state: pending|down|back|skipped|failed, cli, session_id, pane, pid, acp,
+                              desk, goalState, goalWait, why?}}}. `down` is written before the lane is stopped; `fleet reopen` of a
+                              live row that is `down` there resumes that session whatever the cost mode says. One run at a
+                              time: restart/.lock, shared with the two commands for a computer restart. Per lane it holds
+                              the lane lock, the pane's typing lock and pause-held/.lock from the last look to the relaunch.
+                              Env: FLEET_RESTART_BATCH, FLEET_RESTART_DESK_WAIT (300 s per desk at least),
+                              FLEET_RESTART_LATE (60 s: a program that starts later than this under a CLI other than
+                              Claude counts as its background command). Test: test/test_fleet_restart_all.sh
 fleet start [--dir D] [desks up options]   the first start for a person (bin/fleet-start, issue #917): desks in ~/fleet
                               (made and trusted by the kit; a named D is not), Claude opened once by hand until
                               `claude auth status` passes and settings.json has skipDangerousModePermissionPrompt, then

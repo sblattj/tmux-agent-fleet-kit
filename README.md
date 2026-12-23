@@ -1099,6 +1099,25 @@ Resume and restore start desks first, then workers in groups of four. Set `FLEET
 
 A CLI can still start a turn when its own background command finishes. Pause provides no quota or per-turn audit. To resume early, use ROUTE or your own shell.
 
+### Restart every desk and lane in place (`fleet restart --all`)
+
+```
+fleet restart --all --dry-run          # what would restart now, what it would wait for, what it leaves alone
+fleet restart --all                    # waits up to 15 min for each lane to be idle (--wait 30m)
+fleet restart --all --cut NAME,NAME    # these workers may be cut in the middle of their work
+fleet restart --status                 # where the run stands, or how the last one ended
+```
+
+Every live desk and lane stops and starts again in its same conversation, on whatever CLI it runs, on the version installed now. Use it after an update of a CLI or the kit, or after a change of settings. Nothing runs it by itself, not even after an update. Only ROUTE or you can run it; any lane can look at the status (issue #1063).
+
+- The workers go first, a few at a time (`--batch 4`): the kit waits for the load to fall and for the goals to run again before the next few. Then the desks, one by one, ROUTE last. When a lane runs the command it goes on in the background, that lane comes last of all, and it should end its turn. The log is `$FLEET_STATE/log/restart-all.log`.
+- A lane is restarted only when it is idle. What still works when the wait ends is left alone and named: a turn, an open question, text in the input box, a background command, a side run, a push, an outbox send, a sign-in, a test slot, a browser job. `--cut` allows cutting a worker's work, never an outbox send, and never a desk.
+- A lane whose goal ran goes on with it. One whose goal waits, or that has none, comes back at an empty prompt and takes no turn. Parked and stopped lanes stay as they are. The schedule, the watchers and the relay agent go on.
+- Left alone too, each with its reason: a desktop lane, a lane with no session id or no saved conversation yet, one with an open CLI move, and one whose CLI runs another session than the roster has.
+- A lane that does not come back is tried once more, then named with its CLI and session id, and the rest goes on. Its conversation is kept: `fleet reopen NAME`, a message to it, or the next run starts it there.
+
+It exits 0 when every one is back, 3 when some were left alone, 1 when one did not come back. If the run is interrupted or dies halfway, run it again: it starts what is down first and does not restart again what is back. It refuses while the fleet is paused or while a computer restart is open. One desk: `fleet desks restart DESK`.
+
 ### Restart the computer, or shut it down for the night (`fleet prepare-restart`, `fleet restore`)
 
 ```

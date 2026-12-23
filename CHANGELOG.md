@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `fleet restart --all` restarts every live desk and lane in place, on any CLI, each in its same conversation and on the version installed now (fixes #1063). It waits until a lane is idle, takes a few at a time, and does ROUTE and the lane that runs it last. Goals that ran go on; parked lanes stay parked. Lanes that still work are left alone and named, and so is any lane that did not come back. `--dry-run` shows the plan, `--status` where a run stands, `--cut NAME` allows cutting a worker's work. Nothing runs it by itself.
+
 ## v1.0.46 (2026-12-23)
 
 ### Added

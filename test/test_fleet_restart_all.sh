@@ -102,6 +102,10 @@ edit '.DESKT.needs = "desktop"'
 mkdir -p "$FLEET_STATE/goal-wait"
 printf '{"lane":"WAITG","goal":"%s","calls":["R1"],"at":"2026-12-01T10:00:00Z","holds":{"R1":"PUBLISH GO"}}\n' "$T/g.json" > "$FLEET_STATE/goal-wait/WAITG.json"
 
+tm new-session -d -s "$FLEET_TMUX_SESSION-bg" 'exec sleep 3000'  # where fleet schedule lives
+bg0=$(tm list-panes -s -t "=$FLEET_TMUX_SESSION-bg" -F '#{pane_pid} #{pane_dead}')
+has "control: the schedule's session runs" "$bg0" " 0"
+
 # ---- who may, and the refusals
 run "$FLEET" restart; eq "bare restart is usage" 2 "$rc"; has "it names --all" "$out" "--all"
 for r in decide worker outbox auth; do
@@ -205,7 +209,17 @@ jq '.lanes.ONE.state = "down"' "$ROLL" > "$ROLL.t" && mv "$ROLL.t" "$ROLL"
 run "$FLEET" reopen ONE --no-proof; eq "ONE reopens" 0 "$rc" || said
 t "ONE runs" waitfor up ONE; one_session ONE
 
-# ---- ROUTE runs it: it goes on without ROUTE, and ROUTE is the last
+# ---- ROUTE runs it: it goes on without ROUTE, and ROUTE is the last. The relay agent, a side run of ROUTE, runs again
+mkdir -p "$T/sec"; chmod 700 "$T/sec"
+( umask 077; head -c 32 /dev/urandom | base64 > "$T/sec/key"; printf 'tok-made-up-%s\n' "$$" > "$T/sec/token" )
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+jq -n --arg k "$T/sec/key" --arg tk "$T/sec/token" --arg e "http://127.0.0.1:$port" \
+  '{self:{name:"alpha",key_file:$k},relay:{kind:"http",endpoint:$e,token_file:$tk},peers:{}}' > "$FLEET_STATE/relay.json"
+relay_id() { jq -r '.id // ""' "$FLEET_STATE/relay/agent/side.json" 2>/dev/null; }
+relay_up() { "$FLEET" relay ls | grep -q alive; }
+run "$FLEET" relay start --wait 1 --bound 30m --parent ROUTE; eq "control: the relay agent starts" 0 "$rc" || said
+t "control: it is alive" waitfor relay_up
+relay0=$(relay_id)
 for n in $DESKS $OK $LEFT FAILR; do talk "$n" none; done
 turn ROUTE busy
 r0=$(starts ROUTE) id0=$(jq -r .id "$ROLL")
@@ -219,6 +233,10 @@ ended() { jq -e --arg id "$id0" '.done == true and .id != $id' "$ROLL"; }
 t "it ends" waitfor ended || cat "$FLEET_STATE/log/restart-all.log"
 eq "ROUTE was restarted" "$((r0 + 1))" "$(starts ROUTE)"; one_session ROUTE
 eq "ROUTE was the last" ROUTE "$(tail -1 "$T/typed/order")"
+t "the relay agent is alive again" waitfor relay_up
+t "as a new side run, since ROUTE's stop ended the old one" test -n "$relay0" -a "$(relay_id)" != "$relay0"
+"$FLEET" relay stop >/dev/null 2>&1
+eq "the session of the schedule was never touched" "$bg0" "$(tm list-panes -s -t "=$FLEET_TMUX_SESSION-bg" -F '#{pane_pid} #{pane_dead}')"
 
 one_session ACT; one_session DECIDE
 [ "$FAILS" = 0 ] && echo "OK all" || echo "$FAILS FAILED"
