@@ -936,6 +936,8 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
                 ({"down": off}, {"agent": blur, "down": None}, False),
                 ({"same": off}, {"agent": [up, off], "same": None}, None),  # they went there while it was asked
                 ({"same": off}, {"agent": [blur, off], "same": None}, None),
+                ({"same": off}, {"agent": [up, up, off], "same": None}, None),  # they went during the second round
+                ({"same": off}, {"agent": [blur, blur, off], "same": None}, None),
                 ({"same": off, "apart": off}, {"agent": None, "same": [off, up], "apart": off}, None),
                 ({"same": off, "apart": off}, {"agent": None, "same": off, "apart": off}, False),
                 ({"same": off}, {"agent": off, "same": [off, up]}, None),  # they were asked just before the switch

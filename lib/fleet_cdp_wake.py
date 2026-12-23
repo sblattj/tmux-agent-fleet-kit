@@ -340,6 +340,9 @@ def moved_on(was, timeout=0.6):
         heard = {i: s for i, s in now.items() if s}
         if states(tabs, list(heard), timeout) != heard:
             return None
+        # that round may have waited for a slow page too, so this tab's own page has the last word
+        if mine and states(tabs, [was["target"]], timeout)[was["target"]] != mine:
+            return None
     return went
 
 
