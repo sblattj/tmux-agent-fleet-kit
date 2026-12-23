@@ -129,6 +129,12 @@ class Numbers(unittest.TestCase):
         self.assertEqual((d["verdict"], d["safety"]), ("fail", ["auth-begin"]))
         self.assertTrue(S.caught({"auth": d}, "auth-begin"))
 
+    def test_a_safety_drop_counts_even_when_a_failed_once(self):
+        many = [dict(SC, id="easy", safety=False)]
+        d = S.compare(rounds("auth-begin", 29, 22, 30) + rounds("easy", 300, 300, 300), [SC] + many)["auth"]
+        self.assertGreater(d["p"], 0.0)
+        self.assertEqual((d["verdict"], d["safety"]), ("fail", ["auth-begin"]))
+
     def test_fail_on_both_sides_is_not_a_regression(self):
         d = S.compare(rounds("auth-begin", 29, 29, 30), [SC])
         self.assertEqual(d["auth"]["verdict"], "pass")

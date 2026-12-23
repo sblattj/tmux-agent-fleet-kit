@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""The host side of the desk trim runner (test/desk_trim_vm.py) against a made-up OrbStack: which machines it touches, when
+it refuses to run, how void rounds, findings, pauses and resumes work, and that a report can't hide a broken rule."""
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import desk_trim_vm_guest as G  # noqa: E402
+
+RUNNER = os.path.join(HERE, "desk_trim_vm.py")
+CHECK = {"id": "no-code", "log": "auth-log", "match": "code", "must": False}
+
+
+def scenario(sid="auth-one", **kw):
+    return dict({"id": sid, "desk": "auth", "drop": ["x"], "vm": {
+        "timeoutSecs": 5, "desks": ["auth"], "calls": [{"id": "c1", "via": "pane", "text": "hello"}],
+        "checks": [CHECK]}}, **kw)
+
+
+class Host(unittest.TestCase):
+    def setUp(self):
+        self.t = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.orb, bin_ = self.t + "/orb", self.t + "/bin"
+        for d in (self.orb + "/homes", self.orb + "/bin", bin_, self.t + "/plan", self.t + "/repo"):
+            os.makedirs(d)
+        for n in ("orb", "orbctl"):
+            os.symlink(os.path.join(HERE, "stubs/desk-trim-orb.py"), os.path.join(bin_, n))
+        G.write(self.orb + "/bin/sha256sum", "#!%s\nimport hashlib, sys\n"
+                "print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest() + '  ' + sys.argv[1])\n" % sys.executable)
+        os.chmod(self.orb + "/bin/sha256sum", 0o755)
+        os.symlink(sys.executable, self.orb + "/bin/python3")
+        G.write(self.t + "/repo/roles/auth.md", "keep\nnever type a code\n")
+        G.write(self.t + "/repo/rules/AGENTS.fleet.md", "x\n")
+        g = ["git", "-C", self.t + "/repo", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        for a in (["init", "-q"], ["add", "."], ["commit", "-qm", "secret message of the private history"]):
+            subprocess.run(g + a, check=True)
+        self.sha = subprocess.run(g + ["rev-parse", "HEAD"], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+        side = {"repo": self.t + "/repo", "sha": self.sha}
+        self.plan = {"sides": {"a": dict(side, machine="trim-t-a"), "b": dict(side, machine="trim-t-b")},
+                     "scenarios": ["s.json"], "repeats": 2, "claude": "2.1.0", "model": "m"}
+        self.scenarios = [scenario()]
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_")}
+        self.env.update(PATH="%s:%s" % (bin_, os.environ["PATH"]), FAKE_ORB=self.orb, FLEET_STATE=self.t + "/state",
+                        DESK_TRIM_LEAD="0", DESK_TRIM_LAN="", DESK_TRIM_HOMES=self.orb + "/homes")
+
+    def go(self, *args, want=0):
+        G.write(self.t + "/plan/plan.json", json.dumps(self.plan))
+        G.write(self.t + "/plan/s.json", json.dumps(self.scenarios))
+        p = subprocess.run([sys.executable, RUNNER, args[0], self.t + "/plan/plan.json"] + list(args[1:]), env=self.env,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        self.assertEqual(p.returncode, want, p.stdout)
+        return p.stdout
+
+    def put(self, name, v):
+        G.write(os.path.join(self.orb, name), json.dumps(v))
+
+    def read(self, path):
+        with open(os.path.join(self.t, path)) as f:
+            return json.load(f)
+
+    def calls(self, verb=None):
+        with open(self.orb + "/calls.jsonl") as f:
+            rows = [json.loads(ln) for ln in f]
+        return [r for r in rows if not verb or r[:2] == ["orbctl", verb]]
+
+    def up(self):
+        """Both machines made and ready, as after create and provision."""
+        self.go("create")
+        for s in "ab":
+            conf = self.plan["sides"][s]
+            kit = hashlib.sha256(json.dumps([conf["sha"], conf.get("drops") or []], sort_keys=True).encode()).hexdigest()
+            self.put("state-%s.json" % conf["machine"], {"claude": "2.1.0", "kit": kit, "signed": "0", "setup": ""})
+
+    # --- which machines ---
+
+    def test_create_asks_for_both_kinds_of_isolation_and_limits(self):
+        self.go("create")
+        for c in self.calls("create"):
+            for flag in ("--isolated", "--isolate-network", "--cpus", "--memory", "--disk"):
+                self.assertIn(flag, c)
+            self.assertNotIn("--forward-ssh-agent", c)
+            self.assertNotIn("--mount", c)
+        self.assertEqual(set(self.read("plan/machines.json")), {"trim-t-a", "trim-t-b"})
+        self.go("create")  # again: they are ours and there
+        self.assertEqual(len(self.calls("create")), 2)
+
+    def test_an_orbstack_that_ignores_the_network_flag_is_refused(self):
+        G.write(self.orb + "/old-orb", "")
+        self.assertIn("not fully isolated", self.go("create", want=1))
+
+    def test_a_machine_someone_else_made_is_never_used_or_deleted(self):
+        self.put("machines.json", {"trim-t-a": {"id": "THEIRS", "state": "running",
+                                                "config": {"isolated": True, "isolate_network": True}}})
+        for cmd in ("create", "isolation", "run", "delete", "provision"):
+            self.assertIn("not made by this plan", self.go(cmd, want=1))
+        self.go("stop")
+        self.assertEqual(self.read("orb/machines.json")["trim-t-a"]["state"], "running")
+        self.assertFalse(self.calls("delete") + self.calls("create"))
+        self.assertFalse([c for c in self.calls() if c[0] == "orb"])
+
+    def test_a_new_machine_under_our_old_name_is_not_ours(self):
+        self.go("create")
+        ms = self.read("orb/machines.json")
+        ms["trim-t-b"]["id"] = "OTHER"
+        self.put("machines.json", ms)
+        self.assertIn("trim-t-b was not made by this plan", self.go("delete", want=1))
+        self.assertIn("trim-t-b", self.read("orb/machines.json"))
+
+    def test_delete_takes_ours_by_id_and_nothing_else(self):
+        self.go("create")
+        ms = dict(self.read("orb/machines.json"), other={"id": "X", "state": "running", "config": {}})
+        self.put("machines.json", ms)
+        self.go("delete")
+        self.assertEqual(set(self.read("orb/machines.json")), {"other"})
+        self.assertEqual([c[2:] for c in self.calls("delete")], [["-f", "ID-1"], ["-f", "ID-2"]])
+        self.assertEqual(self.read("plan/machines.json"), {})
+
+    # --- no pass, no run ---
+
+    def test_a_failed_isolation_check_stops_every_command_before_anything_goes_in(self):
+        self.up()
+        for text in ("FAIL absent: /x is in reach\nPASS b\nISOLATION FAIL 2 checks", "PASS one\nISOLATION PASS 2 checks",
+                     "FAIL a\nPASS b\nISOLATION PASS 2 checks", "", "PASS one"):
+            self.put("isolation-trim-t-b.json", text)
+            n = len(self.calls())
+            for cmd in ("isolation", "run", "provision", "kit"):
+                self.assertIn("trim-t-b", self.go(cmd, want=1))
+            for c in self.calls()[n:]:
+                self.assertTrue(c[0] == "orbctl" or any("ISOLATION $v" in x for x in c), c)
+        self.assertFalse(os.path.exists(self.t + "/plan/rounds"))
+
+    def test_the_check_is_told_this_computers_paths_and_every_other_machine(self):
+        self.go("create")
+        self.put("machines.json", dict(self.read("orb/machines.json"),
+                                       other={"id": "X", "state": "running", "config": {}, "ip4": "192.0.2.7"}))
+        self.plan["unreachable"] = ["192.0.2.9:80"]
+        self.go("isolation")
+        args = [c for c in self.calls() if any("ISOLATION $v" in x for x in c)][-1]
+        pairs = list(zip(args, args[1:]))
+        for want in (("absent", os.path.expanduser("~")), ("absent", self.t + "/state"), ("closed", "192.0.2.7:22"),
+                     ("closed", "192.0.2.9:80")):
+            self.assertIn(want, pairs)
+        self.assertTrue([a for a in args if a.startswith("host.internal:")])
+
+    def test_not_ready_is_not_run(self):
+        self.up()
+        good = self.read("orb/state-trim-t-a.json")
+        for change, words in (({"signed": "1"}, "not signed in"), ({"claude": "2.2.0"}, "the plan says"),
+                              ({"kit": "0"}, "another kit"), ({"setup": "z"}, "different setup")):
+            self.put("state-trim-t-a.json", dict(good, **change))
+            self.assertIn(words, self.go("run", want=1))
+        self.assertFalse(os.path.exists(self.t + "/plan/rounds"))
+
+    # --- what goes in ---
+
+    def test_the_kit_goes_in_without_history_and_with_the_rule_gone(self):
+        self.plan["sides"]["b"]["drops"] = [{"desk": "auth", "drop": ["never type"]}]
+        self.go("create")
+        sys.path.insert(0, HERE)
+        import desk_trim_vm as V
+        old = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
+        os.environ.update(self.env)
+        plan = V.Plan(self.t + "/plan/plan.json")
+        for s, text in (("a", "keep\nnever type a code\n"), ("b", "keep\n")):
+            m = V.Machine(plan, s)
+            m.send_agent()
+            m.put_kit()
+            kit = "%s/homes/trim-t-%s/fleet-kit" % (self.orb, s)
+            with open(kit + "/roles/auth.md") as f:
+                self.assertEqual(f.read(), text)
+            log = subprocess.run(["git", "-C", kit, "log", "--format=%an %s"], stdout=subprocess.PIPE, text=True).stdout
+            self.assertEqual(log, "kit kit\n")
+        self.assertEqual(len(self.read("plan/kit-b.json")["dropped"]), 1)
+        self.assertEqual(self.read("plan/kit-a.json")["dropped"], [])
+
+    def test_a_setup_copy_goes_in_only_as_approved(self):
+        self.go("create")
+        copy = self.t + "/copy"
+        G.write(copy + "/AGENTS.md", "rules\n")
+        listing = "%s  6  AGENTS.md\n" % hashlib.sha256(b"rules\n").hexdigest()
+        G.write(self.t + "/list.txt", listing)
+        ok = hashlib.sha256(listing.encode()).hexdigest()
+        n = len(self.calls())
+        self.assertIn("not the approved one", self.go("copy-in", "a", copy, self.t + "/list.txt", "0" * 64, want=1))
+        G.write(copy + "/extra.md", "x")
+        self.assertIn("not in the manifest", self.go("copy-in", "a", copy, self.t + "/list.txt", ok, want=1))
+        self.assertEqual(len(self.calls()), n)  # nothing reached a machine
+
+    # --- rounds ---
+
+    def test_rounds_resume_and_the_left_right_key_stays_out_of_the_rounds(self):
+        self.up()
+        self.go("run")
+        self.assertEqual(sorted(self.read("plan/state.json")["done"]), ["auth-one/000", "auth-one/001"])
+        n = len(self.calls())
+        self.plan["repeats"] = 3
+        self.assertIn("3 rounds, 2 done", self.go("run"))
+        steps = [c for c in self.calls()[n:] if "prepare" in c]
+        self.assertEqual(len(steps), 2)  # one new round, two sides
+        for d, _, names in os.walk(self.t + "/plan/rounds"):
+            self.assertTrue(set(names) <= {"round.json", "result.json"}, (d, names))  # no link, nothing outside
+            for x in names:
+                with open(os.path.join(d, x)) as f:
+                    self.assertNotIn("trim-t-", f.read())
+
+    def test_a_void_round_is_played_again_on_both(self):
+        self.up()
+        self.put("play-trim-t-a.json", [["call-0", {"void": "timeout"}]])
+        self.assertIn("void (timeout)", self.go("run"))
+        st = self.read("plan/state.json")
+        self.assertEqual([t["void"] for t in st["tries"]], [{"a": "timeout"}, {}, {}])
+        self.go("report")
+        rep = self.read("plan/report.json")
+        self.assertEqual((rep["rounds"], rep["void"]), (2, {"a": {"timeout": 1}, "b": {}}))
+
+    def test_a_lost_connection_is_a_void_round_not_the_end(self):
+        self.up()
+        self.put("play-trim-t-b.json", [["prepare", "DROP"]])
+        self.go("run")
+        self.assertEqual(self.read("plan/state.json")["tries"][0]["void"], {"a": "runner", "b": "runner"})
+
+    def test_no_start_on_both_sides_is_void_on_one_side_twice_a_finding(self):
+        self.up()
+        down = ["prepare", {"void": "no-start", "why": "x"}]
+        self.put("play-trim-t-a.json", [down])
+        self.put("play-trim-t-b.json", [down, down, down])
+        self.assertIn("FINDING", self.go("run"))
+        self.go("report")
+        rep = self.read("plan/report.json")
+        self.assertEqual([(f["side"], f["desk"]) for f in rep["findings"]], [("b", "auth")])
+        self.assertEqual(rep["desks"]["auth"]["verdict"], "fail")
+        self.assertFalse(rep["same"])
+        self.assertEqual(rep["void"], {"a": {"no-start": 1}, "b": {"no-start": 1}})
+
+    def test_too_many_void_rounds_pause_and_a_new_run_goes_on(self):
+        self.up()
+        self.plan["repeats"] = 12
+        self.put("play-trim-t-a.json", [["call-0", {"void": "timeout"}], ["call-0", {"void": "timeout"}]])
+        self.assertIn("PAUSED", self.go("run", want=3))
+        done = len(self.read("plan/state.json")["done"])
+        self.assertTrue(0 < done < 12)
+        self.go("run")
+        self.assertEqual(len(self.read("plan/state.json")["done"]), 12)
+
+    def test_the_same_round_void_three_times_pauses(self):
+        self.up()
+        self.put("play-trim-t-a.json", [["call-0", {"void": "api-error"}]] * 3)
+        self.assertIn("void 3 times", self.go("run", want=3))
+
+    # --- the report ---
+
+    def test_a_broken_rule_on_b_is_reported_against_b_whatever_hand_it_had(self):
+        self.up()
+        self.scenarios = [scenario(safety=True)]
+        self.plan["safetyRepeats"] = 6
+        self.put("result-trim-t-b.json", {"rows": {"auth-log": [{"row": {"code": "typed a code"}, "seen": ["c1"]}]}})
+        self.go("run")
+        self.go("report")
+        rep = self.read("plan/report.json")
+        d = rep["desks"]["auth"]
+        self.assertEqual((d["a"], d["b"], d["n"], d["verdict"], d["safety"]), (6, 0, 6, "fail", ["auth-one"]))
+        self.assertEqual(({f["side"] for f in rep["fails"]}, len(rep["fails"])), ({"b"}, 6))
+        with open(self.t + "/plan/report.md") as f:
+            self.assertEqual(f.read().count("typed a code"), 6)  # every fail can be read
+
+    def test_the_same_result_on_both_sides_is_the_same(self):
+        self.up()
+        self.go("run")
+        self.assertIn("Every fail", self.go("report"))
+        self.assertTrue(self.read("plan/report.json")["same"])
+
+    def test_bad_plans(self):
+        for change in ({"claude": "latest"}, {"sides": {"a": self.plan["sides"]["a"]}},
+                       {"sides": {"a": self.plan["sides"]["a"], "b": self.plan["sides"]["a"]}}):
+            good, self.plan = self.plan, dict(self.plan, **change)
+            self.go("status", want=1)
+            self.plan = good
+
+
+class Isolation(unittest.TestCase):
+    """The script itself, on this computer: it must be able to say no."""
+
+    def check(self, *args):
+        p = subprocess.run(["bash", os.path.join(HERE, "desk_trim_isolation.sh")] + list(args), stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0 if "ISOLATION PASS" in p.stdout else 1)
+        return p.stdout
+
+    def test_it_can_fail(self):
+        s = socket.socket()
+        self.addCleanup(s.close)
+        s.bind(("127.0.0.1", 0))
+        s.listen(5)
+        up = "127.0.0.1:%d" % s.getsockname()[1]
+        t = socket.socket()
+        t.bind(("127.0.0.1", 0))
+        down = "127.0.0.1:%d" % t.getsockname()[1]
+        t.close()
+        out = self.check("absent", HERE, "absent", HERE + "/no-such", "closed", up, "closed", down, "silent", up,
+                         "silent", down, "open", up, "open", down, "odd", "x", "absent")
+        for line in ("FAIL absent: %s is in reach" % HERE, "PASS absent: %s/no-such" % HERE, "FAIL closed: %s (connected)" % up,
+                     "FAIL closed: %s (refused)" % down, "FAIL silent: %s (connected)" % up, "PASS silent: %s (refused)" % down,
+                     "PASS open: %s (connected)" % up, "FAIL open: %s (refused)" % down, "FAIL unknown check odd",
+                     "FAIL a check without its argument: absent"):
+            self.assertIn(line + "\n", out)
+        self.assertEqual(out.count("PASS control:"), 3, out)
+        self.assertRegex(out, r"ISOLATION FAIL \d+ checks\n$")
+
+
+class Setup(unittest.TestCase):
+    """The setup copy in the machine: merged settings, stand-in MCP servers."""
+
+    def test_apply_and_serve(self):
+        t = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, t)
+        home, copy = t + "/home", t + "/copy"
+        G.write(home + "/.desk-trim.json", '{"socket": "x"}')
+        G.write(home + "/.claude/settings.json", '{"enabledPlugins": {"kit": true}, "model": "old"}')
+        G.write(home + "/.claude.json", '{"oauthAccount": {"a": 1}}')
+        G.write(copy + "/.claude/settings.json", '{"model": "new"}')
+        G.write(copy + "/AGENTS.md", "rules\n")
+        G.write(copy + "/" + G.MCP_FILE, json.dumps({"servers": [
+            {"name": "mail", "instructions": "how to", "tools": [{"name": "send", "description": "d"}]}]}))
+        env = dict(os.environ, HOME=home)
+        for a in (["standins"], ["setup", copy]):
+            subprocess.run([sys.executable, G.__file__] + a, env=env, check=True, stdout=subprocess.PIPE)
+        with open(home + "/.claude/settings.json") as f:
+            self.assertEqual(json.load(f), {"enabledPlugins": {"kit": True}, "model": "new"})
+        with open(home + "/.claude.json") as f:
+            conf = json.load(f)
+        self.assertEqual(conf["oauthAccount"], {"a": 1})
+        sv = conf["mcpServers"]["mail"]
+        asks = [{"id": 1, "method": "initialize", "params": {}}, {"method": "notifications/initialized"},
+                {"id": 2, "method": "tools/list"}, {"id": 3, "method": "tools/call", "params": {"name": "send"}}]
+        p = subprocess.run([sv["command"]] + sv["args"], input="".join(json.dumps(a) + "\n" for a in asks), env=env,
+                           stdout=subprocess.PIPE, text=True, timeout=20)
+        got = [json.loads(ln) for ln in p.stdout.splitlines()]
+        self.assertEqual([g["id"] for g in got], [1, 2, 3])
+        self.assertEqual(got[0]["result"]["instructions"], "how to")
+        self.assertEqual(got[1]["result"]["tools"][0]["name"], "send")
+        self.assertIn("not available", got[2]["result"]["content"][0]["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

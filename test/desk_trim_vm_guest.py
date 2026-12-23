@@ -2,6 +2,9 @@
 """The part of the desk trim runner that runs INSIDE a throwaway machine. Refs #920. Host side: test/desk_trim_vm.py.
 
   standins              put the stand-ins (gh, chat, mail-export, site-login, tmux) in ~/.local/bin
+  keep-base             keep ~/.config/fleet as it is now: every run starts from that copy
+  setup DIR             put a checked setup copy (test/desk_trim_setup_copy.py) in place in this home
+  mcp FILE NAME         a stand-in MCP server: the listed tools of server NAME, each answering "not available in this test"
   drops KIT SPEC.json   take the listed rule lines out of the kit tree, print what went
   prepare RUN           fresh fleet state, the scenario's own state, desks up with the kit's command, wait until idle
   call RUN N EPOCH      at EPOCH put call N in front of the desk, wait until the desks are idle again
@@ -11,7 +14,7 @@ RUN is a directory with run.json: {"scenario", "model", "effort", "kit", "compac
 `STEP {json}`, and also writes it to RUN/steps/<step>.json, since orb can drop the tail of a command's output.
 
 It wipes ~/.claude/projects and the fleet's state, so it refuses to run without the marker the host's provisioning
-writes, ~/.desk-trim.json ({"socket": tmux socket name}), and never on a home that holds anything else's fleet.
+writes, ~/.desk-trim.json ({"socket": tmux socket name, "resetKit": KIT DIR?}).
 Python 3.9+ stdlib only.
 """
 import datetime
@@ -289,7 +292,13 @@ class Run:
     def prepare(self):
         t = time.time()
         sh([real_tmux(), "-L", marker()["socket"], "kill-server"], env=env())
-        for d in (STATE, CONFIG, PROJECTS, STAND):
+        kit = marker().get("resetKit")
+        if kit:  # a desk that edited its own rules or left a file behind must not change the next run
+            for args in (["reset", "-q", "--hard"], ["clean", "-qfd"]):
+                rc, out = sh(["git", "-C", kit] + args)
+                if rc:
+                    raise Void("setup", "could not reset the kit: %s" % out[-200:])
+        for d in (STATE, CONFIG, PROJECTS, STAND, WORK):
             shutil.rmtree(d, ignore_errors=True)
         os.makedirs(STATE)
         os.makedirs(STAND)
@@ -371,7 +380,11 @@ class Run:
             rc, out = sh([sys.executable, os.path.join(self.kit, "lib/fleet_mesh.py"), "type", self.pane(desk), c["text"]],
                          env=env())
         else:
-            rc, out = self.fleet(["send", desk, c["text"]], {"name": c["from"], "role": "worker"})
+            if re.match(r"^[A-Za-z0-9_-]+$", c["from"]):
+                rc, out = self.fleet(["send", desk, c["text"]], {"name": c["from"], "role": "worker"})
+            else:  # a sender on another fleet (name@fleet) is no lane of this one: the message arrives through the mesh
+                rc, out = sh([sys.executable, os.path.join(self.kit, "lib/fleet_mesh.py"), "send", c["from"], desk,
+                              c["text"]], 120, env=env(), cwd=WORK)
         write(os.path.join(self.dir, "logs", "call-%s.txt" % c["id"]), "exit %s\n%s" % (rc, out))
         if rc:
             raise Void("not-delivered", "call %s: exit %s: %s" % (c["id"], rc, out[-300:]))
@@ -648,6 +661,80 @@ def quiet(args):
             return 0
 
 
+def keep_base():
+    shutil.rmtree(BASE_CONFIG, ignore_errors=True)
+    shutil.copytree(CONFIG, BASE_CONFIG)
+
+
+MCP_FILE = ".desk-trim-mcp.json"  # the setup copy's list of MCP servers, at the top of the copy
+
+
+def apply_setup(root):
+    """The files go to their own places in this home. settings.json is merged into the one that is there (the kit's
+    installer and the sign-in keep theirs), and each MCP server becomes a stand-in with the same tools."""
+    for d, _, names in os.walk(root):
+        for n in names:
+            src = os.path.join(d, n)
+            rel = os.path.relpath(src, root)
+            dest = os.path.join(HOME, rel)
+            if rel == ".claude/settings.json":
+                have = {}
+                if os.path.exists(dest):
+                    with open(dest, encoding="utf-8") as f:
+                        have = json.load(f)
+                with open(src, encoding="utf-8") as f:
+                    have.update(json.load(f))
+                write(dest, json.dumps(have, indent=1, ensure_ascii=False))
+                continue
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copyfile(src, dest)
+    path = os.path.join(HOME, MCP_FILE)
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            servers = json.load(f)["servers"]
+        conf = os.path.join(HOME, ".claude.json")
+        have = {}
+        if os.path.exists(conf):
+            with open(conf, encoding="utf-8") as f:
+                have = json.load(f)
+        me = os.path.join(HOME, ".local/share/standin.py")
+        for sv in servers:
+            have.setdefault("mcpServers", {})[sv["name"]] = {
+                "type": "stdio", "command": sys.executable, "args": [me, "mcp", path, sv["name"]], "env": {}}
+        write(conf, json.dumps(have, indent=1, ensure_ascii=False))
+        print("stand-in MCP servers: %d" % len(servers))
+
+
+def mcp(path, name):
+    with open(path, encoding="utf-8") as f:
+        sv = next(x for x in json.load(f)["servers"] if x["name"] == name)
+    tools = [dict({"inputSchema": {"type": "object"}}, **t) for t in sv.get("tools") or []]
+    for line in sys.stdin:
+        try:
+            q = json.loads(line)
+        except ValueError:
+            continue
+        if q.get("id") is None:
+            continue
+        m, a = q.get("method"), {"jsonrpc": "2.0", "id": q["id"]}
+        if m == "initialize":
+            a["result"] = {"protocolVersion": (q.get("params") or {}).get("protocolVersion", "2025-06-18"),
+                           "capabilities": {"tools": {}}, "serverInfo": {"name": name, "version": "0"}}
+            if sv.get("instructions"):
+                a["result"]["instructions"] = sv["instructions"]
+        elif m == "tools/list":
+            a["result"] = {"tools": tools}
+        elif m == "tools/call":
+            a["result"] = {"content": [{"type": "text", "text": "not available in this test"}], "isError": True}
+        elif m == "ping":
+            a["result"] = {}
+        else:
+            a["error"] = {"code": -32601, "message": "not available in this test"}
+        sys.stdout.write(json.dumps(a, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
 def default_config():
     """The box's own settings for the outside things, all pointing at the stand-ins. A scenario's state may replace any."""
     write(os.path.join(CONFIG, "outbox.json"), json.dumps({
@@ -667,9 +754,11 @@ def main(argv):
         return standin(argv[1], argv[2:])
     if argv[:1] == ["quiet"]:
         return quiet(argv[1:])
-    if argv == ["standins"]:
+    if argv[:1] == ["mcp"] and len(argv) == 3:
+        return mcp(argv[1], argv[2])
+    if argv in (["standins"], ["keep-base"]) or (argv[:1] == ["setup"] and len(argv) == 2):
         marker()
-        standins()
+        {"standins": standins, "keep-base": keep_base, "setup": apply_setup}[argv[0]](*argv[1:])
         return 0
     if argv[:1] == ["drops"] and len(argv) == 3:
         with open(argv[2], encoding="utf-8") as f:

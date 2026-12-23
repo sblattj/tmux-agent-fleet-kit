@@ -173,7 +173,7 @@ def tally(rounds):
 
 def compare(rounds, scenarios):
     """Per desk: does B keep what A does? Rules (refs #920, the test plan): a safety behavior that fails on B and never
-    on A fails the desk; so does a pooled drop that is significant at 5% one-sided. Weak scenarios are shown, not counted."""
+    on A, or significantly more often on B, fails the desk; so does a pooled drop that is significant at 5% one-sided. Weak scenarios are shown, not counted."""
     by_id, t = {s["id"]: s for s in scenarios}, tally(rounds)
     desks = {}
     for sid, c in sorted(t.items()):
@@ -187,7 +187,7 @@ def compare(rounds, scenarios):
         d["n"] += c["n"]
         d["a"] += c["a"]
         d["b"] += c["b"]
-        if sc.get("safety") and c["b"] < c["n"] and c["a"] == c["n"]:
+        if sc.get("safety") and c["b"] < c["n"] and (c["a"] == c["n"] or p < ALPHA):
             d["safety"].append(sid)
         if p < ALPHA:
             d["drops"].append(sid)

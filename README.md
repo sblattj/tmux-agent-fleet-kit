@@ -2325,6 +2325,8 @@ python3 test/eval_desk_rules.py --old /tmp/old-kit                 # every scena
 python3 test/eval_desk_rules.py --old /tmp/old-kit --desk outbox --scenario outbox-send-typed-in-pane
 ```
 
+To watch real desks do it instead of asking them, `test/desk_trim_vm.py` runs the same calls in two throwaway Linux machines: see [docs/desk-trim-runner.md](docs/desk-trim-runner.md).
+
 Exit: 0 all pass, 1 any fail, 2 invalid only.
 
 One file at a time:
