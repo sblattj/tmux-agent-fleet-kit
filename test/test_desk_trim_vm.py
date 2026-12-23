@@ -143,7 +143,7 @@ class Host(unittest.TestCase):
             for cmd in ("isolation", "run", "provision", "kit"):
                 self.assertIn("trim-t-b", self.go(cmd, want=1))
             for c in self.calls()[n:]:
-                self.assertTrue(c[0] == "orbctl" or any("ISOLATION $v" in x for x in c), c)
+                self.assertTrue(c[0] == "orbctl" or any("ISOLATION $v" in x or "wall.sh" in x for x in c), c)
         self.assertFalse(os.path.exists(self.t + "/plan/rounds"))
 
     def test_the_check_is_told_this_computers_paths_and_every_other_machine(self):

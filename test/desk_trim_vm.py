@@ -265,6 +265,7 @@ class Machine:
         return out
 
     def isolation(self):
+        self.wall()  # every time: OrbStack puts its user back into some groups at each start
         with probes(self.plan) as (args, reached, notes):
             args += self.neighbors() + ["rootless", USER]
             rc, out = self.sh(read_text("desk_trim_isolation.sh"), args, secs=60 + 5 * len(args), check=False,
@@ -850,7 +851,6 @@ def main(argv):
             if cmd == "create":
                 for m in ms.values():  # one at a time: the ledger is one file
                     m.create()
-                both(lambda m: m.wall(), ms)
                 both(lambda m: m.isolation(), ms)
             elif cmd == "delete":
                 delete(plan)
