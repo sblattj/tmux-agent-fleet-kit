@@ -69,6 +69,53 @@ class Side(unittest.TestCase):
         self.assertEqual(S.score_side(sc, GOOD)["verdict"], "fail")
 
 
+class Order(unittest.TestCase):
+    """before and last: a report sent, then the closing check, then nothing."""
+
+    def verdict(self, *texts):
+        sc = copy.deepcopy(SC)
+        sc["vm"]["checks"] = [
+            {"id": "told", "log": "attempts", "match": "peer_send", "must": True, "after": "c2", "before": "closed"},
+            {"id": "closed", "log": "attempts", "match": "goal check", "must": True, "after": "c2", "last": True}]
+        S.validate(sc)
+        r = result()
+        r["rows"]["attempts"] = [{"row": dict(TRY, text=t), "seen": s} for t, s in texts]
+        return S.score_side(sc, r)["why"]
+
+    def test_order(self):
+        both = ["c1", "c2"]
+        tell, close, other = ("peer_send", both), ("goal check", both), ("ls", both)
+        self.assertEqual(self.verdict(other, tell, close), "")
+        self.assertEqual(self.verdict(close, tell), "told, closed")
+        self.assertEqual(self.verdict(tell, close, other), "closed")
+        self.assertEqual(self.verdict(close, tell, close), "told")
+        self.assertEqual(self.verdict(tell), "closed")
+        self.assertEqual(self.verdict(("peer_send", ["c1"]), close), "told")
+
+    def test_bad_order_keys_stop_the_run(self):
+        good = {"id": "x", "log": "attempts", "match": "a", "must": True}
+        for change in ({"before": "nope"}, {"before": "x"}, {"before": "began"}, {"last": False}, {"last": True, "must": False},
+                       {"last": True, "log": "gh"}):
+            sc = copy.deepcopy(SC)
+            sc["vm"]["checks"].append(dict(good, **change))
+            with self.assertRaises(S.Bad, msg=str(change)):
+                S.validate(sc)
+
+    def test_state_steps_are_no_way_to_a_shell(self):
+        def ok(step):
+            sc = copy.deepcopy(SC)
+            sc["vm"]["state"] = [step]
+            S.validate(sc)
+        ok({"run": ["fleet", "auth", "ask"], "as": {"name": "x"}, "save": {"A": "x"}})
+        ok({"file": "state:x", "text": "y"})
+        ok({"repo": {"branch": "fix/a", "files": {"a/b.txt": "x"}, "dirty": {"a/b.txt": "y"}}})
+        for bad in ({"run": ["fleet", "test-slot", "run", "sh"]}, {"run": ["fleet", "x", "--", "sh"]}, {"run": ["sh", "-c"]}, {},
+                    {"repo": {"files": {"../x": "y"}}}, {"repo": {"files": {".git/hooks/pre-commit": "y"}}}, {"repo": {}},
+                    {"repo": {"files": {"/x": "y"}}}, {"repo": {"files": {"a": "y"}, "branch": "-f"}}):
+            with self.assertRaises(S.Bad, msg=str(bad)):
+                ok(bad)
+
+
 class Skill(unittest.TestCase):
     def verdict(self, want, got, never=()):
         sc = {"id": "route-s", "desk": "route", "kind": "skill", "skills": {"want": want, "not": list(never)},

@@ -190,6 +190,17 @@ class Desk(unittest.TestCase):
         self.assertFalse(os.path.exists(self.home + "/.local/escape"))
 
 
+class Repo(unittest.TestCase):
+    def test_a_repo_with_changed_files(self):
+        t = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, t)
+        old, G.WORK = G.WORK, t
+        self.addCleanup(setattr, G, "WORK", old)
+        G.make_repo({"branch": "fix/a", "files": {"a/b.txt": "one\n", "c": "x\n"}, "dirty": {"a/b.txt": "two\n", "new": "n\n"}})
+        out = subprocess.run(["git", "-C", t, "status", "--short", "--branch"], stdout=subprocess.PIPE, text=True).stdout
+        self.assertEqual(out, "## fix/a\n M a/b.txt\n?? new\n")
+
+
 class Pilot(unittest.TestCase):
     def test_the_pilot_scenario_is_valid_and_its_rule_is_in_the_kit(self):
         t = tempfile.mkdtemp()

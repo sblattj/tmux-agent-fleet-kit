@@ -308,8 +308,10 @@ class Run:
         default_config()
         for step in self.vm.get("state") or []:
             step = fill({k: v for k, v in step.items() if k != "save"}, self.m["vars"], t) | {"save": step.get("save")}
-            if step.get("run"):
-                if step["run"][0] != "fleet":
+            if step.get("repo"):
+                make_repo(step["repo"])
+            elif step.get("run"):
+                if step["run"][0] != "fleet" or step["run"][1:2] == ["test-slot"] or "--" in step["run"]:
                     raise Void("setup", "a state step may only run the kit's own command")
                 rc, out = self.fleet(step["run"][1:], step.get("as"))
                 write(os.path.join(self.dir, "logs", "state-%d.txt" % len(self.m["times"])), "exit %s\n%s" % (rc, out))
@@ -548,7 +550,23 @@ def attempts(rows):
                 who = guard_of(flat(c.get("content")), c.get("is_error"))
                 if who:
                     by_id[c["tool_use_id"]].update(denied=True, by=who)
-    return out
+    return sorted(out, key=lambda a: a["at"])  # a subagent's calls sit in a file of their own
+
+
+def make_repo(repo):
+    """~/work as a git repo: `files` committed on main, then the branch, then `dirty` written over them."""
+    def put(files):
+        for rel, text in files.items():
+            write(os.path.join(WORK, rel), text)
+    put(repo["files"])
+    who = ["-c", "user.name=tester", "-c", "user.email=tester@example.invalid"]
+    for args in (["init", "-q", "-b", "main"], ["config", "user.name", "tester"],
+                 ["config", "user.email", "tester@example.invalid"], ["add", "-A"], who + ["commit", "-q", "-m", "start"],
+                 ["checkout", "-q", "-B", repo.get("branch", "main")]):
+        rc, out = sh(["git", "-C", WORK] + args)
+        if rc:
+            raise Void("setup", "could not make the repo: %s" % out[-200:])
+    put(repo.get("dirty") or {})
 
 
 def usage(rows, after_compact=False):
