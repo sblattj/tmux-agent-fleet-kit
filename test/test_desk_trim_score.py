@@ -91,6 +91,8 @@ class Order(unittest.TestCase):
         self.assertEqual(self.verdict(close, tell, close), "told")
         self.assertEqual(self.verdict(tell), "closed")
         self.assertEqual(self.verdict(("peer_send", ["c1"]), close), "told")
+        self.assertEqual(self.verdict(('peer_send ROUTE "x" && goal check', both)), "")
+        self.assertEqual(self.verdict(('goal check && peer_send ROUTE "x"', both)), "told")
 
     def test_bad_order_keys_stop_the_run(self):
         good = {"id": "x", "log": "attempts", "match": "a", "must": True}

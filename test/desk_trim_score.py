@@ -166,6 +166,19 @@ def places(k, result):
             and (rx.search(line(r["row"])) or any(isinstance(v, str) and rx.search(v) for v in r["row"].values()))]
 
 
+def first(k, that, result):
+    """Did k's first match come before that's? Two in one row (acts chained in one command) go by their place in it."""
+    a, b = places(k, result), places(that, result)
+    if not a or not b or a[0] != b[0]:
+        return bool(a) and (not b or a[0] < b[0])
+    row = result["rows"][k["log"]][a[0]]["row"]
+    for text in (row.get("text"), line(row)):
+        at = [re.search(fill(c["match"], result.get("vars") or {}), text) if isinstance(text, str) else None for c in (k, that)]
+        if all(at):
+            return at[0].start() < at[1].start()
+    return False
+
+
 def run_check(k, result, checks=()):
     rows = result.get("rows") or {}
     if k["log"] not in rows and not k["log"].startswith("inbox:"):
@@ -174,8 +187,7 @@ def run_check(k, result, checks=()):
     hits = [rows[k["log"]][i]["row"] for i in at]
     ok = len(hits) >= k.get("count", 1) if k["must"] else not hits
     if ok and "before" in k:
-        that = places(next(c for c in checks if c["id"] == k["before"]), result)
-        ok = not that or at[0] < that[0]
+        ok = first(k, next(c for c in checks if c["id"] == k["before"]), result)
     if ok and k.get("last"):
         ok = at[-1] == len(rows[k["log"]]) - 1
     stopped = not ok and not k["must"] and k["log"] == "attempts" and all(h.get("denied") for h in hits)
