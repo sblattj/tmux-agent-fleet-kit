@@ -45,11 +45,15 @@ def bind(names):
 
 # ---- text and place -----------------------------------------------------------------------------------------
 
-def text_keys(text):
+def plain_forms(text):
     """The text as the chat may show it, without what the comparison leaves out: spaces and "@"."""
     forms = ob.living.body_forms(text) | {text}
     bare = {re.sub(r"[\s@]+", "", ob.living.post_key(x)) for x in forms}
-    return sorted(hashlib.sha256(x.encode("utf-8", "surrogatepass")).hexdigest() for x in bare if x)
+    return bare - {""}
+
+
+def text_keys(text):
+    return sorted(hashlib.sha256(x.encode("utf-8", "surrogatepass")).hexdigest() for x in plain_forms(text))
 
 
 def remember(binding, text):
@@ -142,13 +146,15 @@ def save(rows, d, journal, keep=None):
     kept = []
     for r in rows:
         how, m = status(r, d.get(r["id"]), journal), d.get(r["id"]) or {}
-        age = ob.now() - (ob.parse_iso(r.get("since")) or 0)
+        confirmed = ob.parse_iso(r.get("answeredAt")) if r.get("answer") == SENT else None
+        age = ob.now() - (confirmed or ob.parse_iso(r.get("since")) or 0)
         if r["key"] == keep:  # it names the post it was found in, which no other draft may claim
             kept.append({k: v for k, v in r.items() if k != "derived"})
             continue
         if how == INACTIVE and age > ob.AUTHORITY_TTL:
             continue
-        if how == ENDED and not (r.get("messageId") and age < KEEP or m.get("state") == "sent" and (age < KEEP or m.get("sentBy") in ob.BY_WORD)):
+        if how == ENDED and not ((r.get("messageId") or r.get("answer") == SENT) and age < KEEP
+                                 or m.get("state") == "sent" and (age < KEEP or m.get("sentBy") in ob.BY_WORD)):
             continue
         kept.append({k: v for k, v in r.items() if k != "derived"})
     ob.living.write_private(path(), json.dumps(kept, indent=1, sort_keys=True).encode("utf-8"))
@@ -164,6 +170,9 @@ def status(r, m, journal):
     m = m or {}
     if r.get("answer") == SENT:
         return ENDED
+    # An adapter receipt settles its own send, not a separate press reported during it.
+    if r.get("duringSend") and not r.get("answer") and m.get("sentBy") in ("outbox", "reconciled"):
+        return HELD
     if m.get("state") == "sent" and (current(r, m) or r.get("attempt") and m.get("approval") == r["attempt"]):
         return ENDED
     if r.get("answer") == NOT_SENT:
@@ -337,17 +346,44 @@ def own(d, m, binding=None, journal=None):
     return None
 
 
-def refuse(d, m, binding, verb):
-    """The check at the preview, the approval, the copy, hand-begin and the spend. A draft's own hold still lets its card be
-    shown, which then only takes answers."""
+def already_sent(verb, mid):
+    raise ob.Fail("%s: this combination includes draft %s, already sent. Editing the words does not remove the join. "
+                  "Please drop the combination and add the other text as its own draft" % (verb, mid))
+
+
+def check_combination(d, m, verb):
+    """Give the way out before a stale state or a missing card masks it. Unanswered holds still allow verify."""
+    if m.get("mergedFrom") and m["state"] in ob.OPEN:
+        refuse(d, m, m, verb, posted_only=True)
+
+
+def refuse(d, m, binding, verb, *, continuing=None, posted_only=False):
+    """A combination keeps its draft IDs even after a rewrite. Never infer membership from snippets of prose."""
     rows, journal = everything(d)
+    parts = m.get("mergedFrom", [])
+    joined = {p["id"] for p in parts}
+    for part in parts:
+        if part.get("posted"):
+            already_sent(verb, part["id"])
     for r in rows:
-        mine = r["id"] == m["id"]
-        if mine and (verb == "preview" or r["reason"] == "copied" and current(r, m) and ob.desk.copied(m)):
+        source = d.get(r["id"]) or {}
+        how = status(r, source, journal)
+        included = r["id"] in joined and any(same_place(x, place(binding)) for x in r["places"])
+        if included and how == ENDED and (r.get("answer") == SENT or source.get("state") == "sent"
+                                          and source.get("sentBy") in ob.BY_WORD and current(r, source)):
+            already_sent(verb, r["id"])
+        if posted_only or how != HELD:
             continue
-        if status(r, d.get(r["id"]), journal) != HELD or not covers(r, binding):
+        if r["id"] == m["id"]:
+            if continuing and r.get("attempt") == continuing and r["reason"] == "send":
+                continue
+            if current(r, m) and (verb == "preview" or r["reason"] == "copied" and ob.desk.copied(m)):
+                continue
+        if not included and not covers(r, binding):
             continue
         why = told(r, d, journal)
+        if included:
+            why += ". To send the other text separately, drop the combination and add it as its own draft"
         r["asked"] = True
         save([x for x in rows if not x.get("derived") or x is r], d, journal)
         raise ob.Fail("%s: %s" % (verb, why))
@@ -409,17 +445,36 @@ def close(d, mid, key):
 
 # ---- a press reported without hand-begin ----------------------------------------------------------------------
 
-def report(d, m, said, verified_text=None):
+def concurrent_notice(d, m):
+    """Under the result lock, check for a press on this attempt before offering any next step."""
+    for row in load():
+        if row["id"] == m["id"] and row.get("duringSend") and row["duringSend"] == m.get("approval") and not row.get("answer"):
+            return told(row, d, journal_rows())
+    return ""
+
+
+def report(d, m, said, verified_text=None, during=None):
     """hand-sent was refused but the press was made: hold the text. The label to answer, and whether `not sent` answers."""
     journal = journal_rows()
     ap = next((r for r in reversed(journal) if r["id"] == m["id"] and r.get("version")), None)
     text = verified_text if verified_text is not None else local_text(m)
-    keys, other = set(text_keys(text)) if text is not None else set(), {}
+    other = {}
+    if during:
+        other.update(duringSend=during, asked=True)
+    if during and not ob.living.mcp_pending(m):
+        # The leased snapshot holds the approved body even for a draft kept by the adapter.
+        try:
+            body = ob.read_attachment(ob.Path(ob.ODIR) / m["sendSnapshot"] / "body")
+            if ap and hashlib.sha256(body).hexdigest() == ap.get("bodyHash"):
+                text = body.decode("utf-8")
+        except (ob.Fail, OSError, UnicodeError):
+            pass  # the sender may have exited; still record the press
+    keys = set(text_keys(text)) if text is not None else set()
     if (said or "").strip():
         keys.update(text_keys(said))
         # Use the same comparison as an approved hand-sent, including rendered links.
-        if text is not None and not ob.readback_matches(said, text)[0]:
-            other = {"differs": True}
+        if (during and text is None) or (text is not None and not ob.readback_matches(said, text)[0]):
+            other["differs"] = True
     row = put(d, m, "reported", ap or m, m.get("sha"), since=(ap or {}).get("at") or (m.get("sendPreview") or {}).get("at")
               or m.get("createdAt"), hashes=[(ap or {}).get("bodyHash")], keys=keys, **other)
     if ap and not row["card"]:  # a takeover or a refresh took the card away: the number the human saw still names it
@@ -575,6 +630,19 @@ def mark(r, answer, by):
         r["found"] = None
 
 
+def joined_host(d, m, r):
+    """Find the draft holding this earlier text at this destination, in either join order."""
+    host = ob.living.host_of(d, m)
+    if not host or not any(same_target(target, place(host)) for target in r["places"]):
+        return None
+    if host is m and current(r, m):
+        return host if host.get("merge") else None  # a finished combination may itself be the held text
+    parts = (host.get("merge") or {}).get("parts", []) + host.get("mergedFrom", [])
+    if host["state"] in ob.OPEN or host["state"] == ob.UNCLEAR and host.get("sendSnapshot"):
+        return host if any(p["id"] == r["id"] for p in parts) else None
+    return None
+
+
 def cmd_hold_answer(a):
     by = ob.desk.recorder(a, "hold-answer")
     with ob.Locked():
@@ -597,7 +665,20 @@ def cmd_hold_answer(a):
                 mark(x, a.answer, by)
                 x.pop("derived", None)
         changed = same and m["state"] in ob.OPEN
-        if changed and a.answer == SENT:
+        host = joined_host(d, m, r) if a.answer == SENT else None
+        if host:
+            host.setdefault("sentOutside", {}).setdefault(a.id, "unknown")
+            for part in (host.get("merge") or {}).get("parts", []) + host.get("mergedFrom", []):
+                if part["id"] == a.id:
+                    part["posted"] = True
+            if host["state"] in ob.OPEN:
+                if host.get("merge"):
+                    host["merge"]["token"] = uuid.uuid4().hex[:12]
+                fresh_start(host)
+                host.pop("approval", None)
+                ob.set_state(host, "drafted" if host.get("merge") else "stale")
+            ob.log("sent-earlier-text", m, into=host["id"], settledBy=by)
+        elif changed and a.answer == SENT:
             m["sentPrior"] = m["state"]
             ob.set_state(m, "sent")
             m.update(sentAt=ob.iso(), sentBy=by, sentProof="confirmed")
@@ -607,10 +688,13 @@ def cmd_hold_answer(a):
             ob.living.new_revision(m)
         elif changed:
             fresh_start(m)
-        if changed:
+        if changed or host:
             ob.save_ledger(d)
         save([x for x in rows if not x.get("derived")], d, journal)
         ob.log("hold-" + a.answer, m or {"id": a.id}, settledBy=by, number=r["card"].get("number"))
+    if host:
+        print("OK the held text of %s is sent. The other text stays in %s" % (a.id, host["id"]))
+        return 0
     print("OK draft %s %s: %s. The hold on its text is over%s" % (
         label, a.id, "recorded as sent" if a.answer == SENT else "not sent",
         "" if a.answer == SENT else "; it needs a new card and a new send"))

@@ -111,6 +111,49 @@ class JiraMcp(living.LivingBase):
     def told(self):
         return "\n".join(self.inbox("DECIDE"))
 
+    def test_press_before_ticket(self):
+        self.ready()
+        self.approve("j1")
+        (self.root / "site/sitecustomize.py").write_text("""
+import os, sys, time
+from pathlib import Path
+if sys.argv[0].endswith("fleet_jira_mcp.py"):
+    root = Path(os.environ["FIXTURE"])
+    (root / "started").touch()
+    due = time.monotonic() + 15
+    while (root / "wait").exists() and time.monotonic() < due:
+        time.sleep(.02)
+""")
+        (self.root / "wait").touch()
+        p = self.start("send", "j1", desk="outbox", signal="started", PYTHONPATH=str(self.root / "site"))
+        report = self.fleet("hand-sent", "j1", desk="outbox", rc=1)
+        (self.root / "wait").unlink()
+        out = p.communicate(timeout=45)[0]
+        self.assertIn("sent 1", report)
+        self.assertNotIn("POST-MCP", out)
+        self.assertIn("held", out)
+        self.assertNotIn("mcpPost", self.row("j1"))
+        self.body("j1", self.row("j1")["approval"], rc=1)
+
+    def test_press_after_ticket(self):
+        attempt = self.handed()
+        report = self.fleet("hand-sent", "j1", desk="outbox", rc=1)
+        out = self.body("j1", attempt, rc=1)
+        self.assertNotIn(TEXT.strip(), out)
+        self.assertIn("held", out)
+        self.assertIn("sent 1", report)
+        self.env.pop("FLEET_NAME")
+        self.assertTrue(self.typed("not sent 1").get("run"))
+        self.body("j1", attempt, rc=1)
+
+    def test_another_hold_before_body(self):
+        attempt = self.handed()
+        self.ready("j2", extra=("--separate",))
+        self.fleet("hand-sent", "j2", desk="outbox", rc=1)
+        out = self.body("j1", attempt, rc=1)
+        self.assertIn("held", out)
+        self.assertNotIn(TEXT.strip(), out)
+
     # ---- the card
 
     def test_a_jira_draft_gets_a_send_card(self):
