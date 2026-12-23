@@ -4,10 +4,13 @@
 test/fixtures/rules_trim/worker-old.md is the role text before the cut. worker-moved-rules.tsv lists its rules
 (old_line, old_phrase) with the file and the words that hold each one now (to_file, phrase), and why."""
 import csv
+import os
+import sys
 import tomllib
 import unittest
 
-from test_rules_trim_moved import RULES, flat, lands, read
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_rules_trim_moved import RULES, flat, lands, read  # noqa: E402
 
 ROLE = "roles/worker.md"
 DETAIL = "skills/fleet-rules-detail/"
