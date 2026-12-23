@@ -8,9 +8,9 @@
       question, typed text, a background command, a side run, a push, a send, a sign-in, a test slot, a browser job.
       --cut names workers whose work may be cut; a send never is, and neither is a desk.
       A goal that ran is armed again. A lane whose goal waits, or that has none, comes back at an empty prompt and takes
-      no turn. Parked, finished and stopped lanes stay as they are.
+      no turn, unless a message waits for it. Parked, finished and stopped lanes stay as they are.
       A lane that does not come back is named, and the rest goes on. Exit 0 every one is back, 3 some were left alone
-      or a goal was not confirmed, 1 some did not come back. Run it again within two hours of an interruption: it goes on from there.
+      or a goal or a wake was not confirmed, 1 some did not come back. Run it again within two hours of an interruption: it goes on from there.
   fleet restart --status    where the run stands, or how the last one ended
 
 Nothing runs this by itself, not even after an update. It is not for a restart of the computer: fleet prepare-restart.
@@ -284,11 +284,14 @@ def work(mesh, rows, cut=(), touch=True):
     got, extra, out = facts(rows), attributed(), {}
     alive = {n: f for n, f in got.items() if f.get("paneAlive")}
     below, gate = trees(mesh, {n: rows[n] for n in alive}), gates()
+    roster = mesh.load_roster() if any(rows[n]["cli"] == "kiro" for n in alive) else {}
     pushes = fp._pushes(mesh, list(alive.values()), {agent_pid(n): n for n in alive if rows[n]["acp"]})
     for n, f in alive.items():
         x, tree = rows[n], below.get(n, [])
         items = fp.lane_items(mesh, [f], "") + [i for i in pushes if i["name"] == n]
         items += [i for i in extra if i.get("lane") in (n, None)] + commands(n, x["cli"], tree, x["acp"])
+        if x["cli"] == "kiro" and f.get("turn") != "running" and mesh.kiro_goal_running(roster.get(n) or {}):
+            items.append(fp.item("turn", n, "%s works on its goal (Kiro does that in a child session)" % n))  # its own one looks idle
         if gate.intersection(p[0] for p in tree):
             items.append(fp.item("release-gate", n, "%s runs a release gate" % n))
         if fp._flocked(os.path.join(fp.state_dir(), "goal-wait", ".%s.lock" % n)):
@@ -487,7 +490,10 @@ def confirm(rec, names):
     def now():
         got = facts(goals)
         for n, f in got.items():
-            if f.get("goalState") == "stopped" and (f.get("goalStoppedAt") or 0) > rows[n].get("upAt", float("inf")):
+            if f.get("goalState") == "active":
+                rows[n]["goalSeen"] = True
+            if (f.get("goalState") == "stopped" and (f.get("goalStoppedAt") or 0) > rows[n].get("upAt", float("inf"))
+                    or f.get("goalState") == "none" and rows[n].get("goalSeen")):  # cleared by hand: Codex keeps no time of it
                 ended.add(n)
                 f["goalState"] = "achieved"  # for confirm_wave: nothing to arm
         return list(got.values())
@@ -499,14 +505,19 @@ def confirm(rec, names):
             warn(rec, ln)
         else:
             say(ln)
+    for n in sorted(goals):
+        if rows[n]["cli"] == "kiro" and "turn" in (rows[n].get("cut") or []):  # Kiro wrote no end of it
+            warn(rec, "WARN %s: its Kiro goal was cut, and Kiro's record says it runs whether it does or not. Look at the lane, "
+                      "and start the goal again if it stands still" % n)
     for n in sorted(ended):
         warn(rec, "WARN %s: its goal ran again and then stopped short of its end; it was not armed once more" % n)
     save(rec)
 
 
 def not_woken(res):
-    """deliver() raises nothing when only its wake failed: the message is in the inbox, and the lane does not know."""
-    return "FAILED" in str(res) or "no retry started" in str(res)
+    """deliver() raises nothing when only its wake failed: the message is in the inbox, and the lane does not know. A tmux
+    notice is how a desk that is never typed into hears of it, and a Kiro goal reads the inbox itself: only a stale one fails."""
+    return any(s in str(res) for s in ("FAILED", "no retry started", "deferred (stale: ", "not typed, the message waits", "not posted ("))
 
 
 def tell_cut(mesh, rec, n):
@@ -569,8 +580,10 @@ def after(mesh, rec, names):
         now = facts(todo)
         for n in [n for n in todo if not (now.get(n) or {}).get("paneAlive")]:  # a message would start it, also one stopped by hand
             todo.remove(n)
-            rec["lanes"][n].pop("owe")
-            warn(rec, "WARN %s: it ran again after its restart, and does not run now; it was not started or woken" % n)
+            x = rec["lanes"][n]
+            x.pop("owe")
+            x.update(state="failed", why="it ran again after its restart, and does not run now; it was not started or woken")
+            warn(rec, "WARN %s: %s" % (n, x["why"]))
         confirm(rec, todo)
     except UNREADABLE as e:
         return warn(rec, "WARN the goals of %s could not be checked: %s" % (", ".join(todo), " ".join(str(e).split())[:200]))
@@ -774,6 +787,11 @@ def begin(mesh, a, me):
     old, news = read_rolling(), []
     if old:  # what that run still owed, before the look at what each lane has now
         had = len(old.get("warnings") or [])
+        for n, x in old["lanes"].items():  # one that was reopened since, as it was, still has to hear what was cut
+            if x["state"] == "down" and time.time() - (x.get("stoppedAt") or 0) < GO_ON:
+                with contextlib.suppress(*UNREADABLE):
+                    if came_back(mesh, n, x) is None:
+                        settle(old, n, None)
         after(mesh, old, list(old["lanes"]))
         news = (old.get("warnings") or [])[had:]
         if any(x.get("owe") for x in old["lanes"].values()):
@@ -826,9 +844,11 @@ def summary(rec):
         out.append("DID NOT COME BACK %s (%s, session %s): %s%s" % (
             n, x["cli"], x["session_id"], x.get("why") or "the run ended while it was down",
             ". fleet %s starts it in its own conversation" % ("restart --all" if x["desk"] else "reopen %s" % n) if n in by["down"] else ""))
-    owe = [n for n in by["back"] if rec["lanes"][n].get("owe")]
-    if owe:
-        out.append("back, but its goal and messages were not checked or it could not be woken, fleet restart --all does that: %s" % ", ".join(owe))
+    owe = {n: rec["lanes"][n]["owe"] for n in by["back"] + by["failed"] if rec["lanes"][n].get("owe")}
+    for what, text in (("all", "its goal and messages were not checked yet, fleet restart --all does that"),
+                       ("wake", "messages wait in its inbox and it was not woken")):
+        if what in owe.values():
+            out.append("it runs, but %s: %s" % (text, ", ".join(n for n in owe if owe[n] == what)))
     for n in by["skipped"] + by["pending"]:
         out.append("left alone %s: %s" % (n, rec["lanes"][n].get("why") or "the run ended before it"))
     rest = {}
@@ -860,7 +880,8 @@ def late(mesh, rec):
 
 def finish(mesh, rec, me, halted):
     late(mesh, rec)
-    rec["done"], rec["ended"] = not halted and not any(x.get("owe") for x in rec["lanes"].values()), fp.stamp()
+    # a wake that failed does not keep the run open: the next one tries it too, and restarts every lane as asked
+    rec["done"], rec["ended"] = not halted and not any(x.get("owe") == "all" for x in rec["lanes"].values()), fp.stamp()
     rec.pop("runner", None)
     save(rec)
     lines, rc = summary(rec)
@@ -914,7 +935,7 @@ def run(a, me):
                     workers(mesh, rec, [n], stop_at, 1, set(), np)
         except Halt as e:
             halted = str(e)
-        except (UNREADABLE + (fr.Damaged, mv.Refused)) as e:  # the lanes that are down are named, and who waits for the end hears
+        except (Exception, SystemExit) as e:  # noqa: BLE001  # the lanes that are down are named, and who waits for the end hears
             halted = "%s: %s" % (type(e).__name__, " ".join(str(e).split())[:300])
         return finish(mesh, rec, me, halted)
 
