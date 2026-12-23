@@ -655,6 +655,6 @@ test_outbox_teams_channel.py	20.9
 test_first_start_sign_in.sh	150.0
 test_first_prompt_snapshot.py	1.0
 test_desk_trim_score.py	0.2
-test_desk_trim_setup_copy.py	18.0
-test_desk_trim_vm.py	90.0
+test_desk_trim_setup_copy.py	26.0
+test_desk_trim_vm.py	140.0
 test_desk_trim_vm_guest.py	90.0
