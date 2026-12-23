@@ -56,6 +56,8 @@ def what(m):
     """Hash of what the human saw. It leaves out sendRevision, which a copy changes without changing the message."""
     seen = [m.get("app"), m.get("chat"), m.get("threadId"), m.get("sha"),
             [Path(path).name for path in m.get("attachments") or []]]
+    if m.get("channelTarget"):  # issue #1047; only then, so what was copied before the upgrade still counts
+        seen.append(m["channelTarget"])
     return hashlib.sha256(json.dumps(seen).encode()).hexdigest()
 
 
@@ -111,6 +113,13 @@ def require_way(cfg, app, m, shown, verb):
         raise ob.Fail("%s: this draft isn't sent from here (%s); %s" % (verb, why, copy_hint(m, label(shown))))
 
 
+def unread(cfg, app, shown):
+    """Issue #1047: whether the card shown is a send card whose chat could not be read. approve refuses its send N, so
+    nothing may offer it: the list, the status and the pane ask here too."""
+    return (shown.get("way") == "send" and not ob.replies.usable(shown.get("replies"))
+            and ob.replies.source(ob.living.for_app(cfg, app), app)[0] is not None)
+
+
 def require_shown(mid, version):
     """Say early, and with the changed exit code, that the card the human answered is gone. approve checks it all
     again under the lock it records in."""
@@ -164,7 +173,12 @@ def card(result, m, how, why, unclear=None):
                                    % (odd, "" if odd == 1 else "s") if odd else ""))
     field("App", result["app"])
     field("To", result["destination"])
-    field("Thread", result["threadId"] or "none")
+    target = result.get("channelTarget")
+    if target:  # issue #1047: a new post and a reply never look alike
+        field("Goes to", ob.channel.goes_to(target))
+        field("Channel", target["channelId"])
+    else:
+        field("Thread", result["threadId"] or "none")
     if result.get("members"):  # issue #948: the exact members, as bound to the approval
         field("Members", ", ".join(result["members"]))
     if "subject" in result:  # issue #944: an email's subject, part of what send N approves
@@ -212,6 +226,8 @@ def card(result, m, how, why, unclear=None):
             lines.append("If you already pasted and sent it, type sent %s instead." % number)
     else:
         lines.append("It isn't sent from here: %s. To deliver it, %s." % (plain(why)[0], copy_hint(m, number)))
+        if target or ob.living.is_channel(result["app"], result["threadId"]):
+            lines.append("If it is already posted, only type sent %s." % number)
     lines.append("Send card: %s %s %s" % (number, result["id"], result["version"]))
     return "\n".join(lines)
 
@@ -242,7 +258,8 @@ def unclear_card(a, cfg):
     result = {"id": a.id, "number": number, "label": tag(row) if row.get("number") else label(shown), "version": version,
               "app": row.get("app") or m.get("app") or "unknown",
               "destination": row.get("destination") or m.get("chat") or "unknown",
-              "threadId": row.get("threadId") or m.get("threadId"), "chatId": row.get("chatId"), "mentions": row.get("mentions"),
+              "threadId": row.get("threadId") or m.get("threadId"),
+              "channelTarget": row.get("channelTarget") or m.get("channelTarget"), "chatId": row.get("chatId"), "mentions": row.get("mentions"),
               "attachments": [x["name"] for x in row["attachments"]] if row.get("attachments") is not None
               else [Path(path).name for path in m.get("attachments") or []],
               "text": text, "maskedCount": masked}
@@ -429,6 +446,8 @@ def describe(mid, m, approvals, blocked, cfg):
         entry["cardCopied"] = True
     if m["state"] == "sent":
         # A send recorded on a person's word can be undone with not sent N (#619); say whose word it was.
+        if ob.posted_copies(m):
+            entry.update(copiesPosted=ob.posted_copies(m), where=ob.where(m))
         return {**entry, "state": "sent", "sentBy": m.get("sentBy")} if ob.fresh(m.get("sentAt")) else None
     if ob.sent_ask(m, ageless=True):
         entry["sentAsk"] = True
@@ -464,6 +483,8 @@ def describe(mid, m, approvals, blocked, cfg):
     stopped = (later_piece("stopped") or (lambda *_: None))(m, rows)
     if stopped:
         entry["stopped"] = ob.replies.told(stopped.get("stop"))
+    if cfg and unread(cfg, app, shown):
+        entry["unread"] = True
     return {**entry, "state": "waiting"}
 
 
@@ -505,7 +526,8 @@ def waits_on(entries, warnings):
     unnumbered = [e for e in entries if e.get("state") == "waiting" and type(e.get("number")) is not int]
     for e in entries:
         if e.get("state") == "waiting" and type(e.get("number")) is int:
-            e["waitsOn"] = "the human's send %s in %s" % (tag(e), name)
+            e["waitsOn"] = ("a new card by %s: the chat couldn't be read for card %s" if e.get("unread") else
+                            "the human's send %s in %s") % ((name, tag(e)) if e.get("unread") else (tag(e), name))
     if not unnumbered:
         return
     why = "preview by %s, which numbers its card" % name
@@ -530,6 +552,8 @@ def cmd_status(a):
         return 0
     for entry in entries:
         state = entry["state"] + (", until " + entry["until"] if entry.get("until") else "")
+        if entry.get("copiesPosted"):
+            state += " %d times; delete the extra copies in the %s" % (entry["copiesPosted"], entry["where"])
         if entry.get("notSent"):
             state += "; not sent, nothing typed" + (": one retry left" if entry["state"] == "approved" else "")
         if entry.get("stopped"):
@@ -571,7 +595,7 @@ def need(entry):
     verified)."""
     state = entry.get("state")
     if state == "waiting":
-        return "to send" if type(entry.get("number")) is int else "needs a card"
+        return "to send" if type(entry.get("number")) is int and not entry.get("unread") else "needs a card"
     if state in ("expired", OLD):
         return "expired"
     return {"copy": "to copy", "unclear": "unclear", "unreadable": "unreadable"}.get(state)
@@ -657,7 +681,7 @@ def sent_route(words, state_dir, call_showing):
     # answers a card that asked, and nothing asked about this one. Recording it closes the draft, so OUTBOX's send of it
     # is refused; a send already under way shows as sending or unclear, never as approved.
     # Issue #619: a card whose send N was refused or never typed ("waiting") too; the kit asks before it records.
-    hand = [d for d in found["drafts"] if d["state"] in ("approved", "expired", "waiting") and type(d.get("number")) is int
+    hand = [d for d in found["drafts"] if d["state"] in ("approved", "expired", "waiting", "copy") and type(d.get("number")) is int
             and d.get("version") and d not in asked]
     if number is None:
         if not asked:

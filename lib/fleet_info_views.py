@@ -504,7 +504,9 @@ def outbox_rows(now=None):
                      "target": msg.get("chat") or "?", "topic": msg.get("topic") or "",
                      "from": msg.get("from") or msg.get("source") or "", "at": at, "age": age, "text": text,
                      "trail": trail.get(mid, [])[-4:], "status": (found.get(mid) or {}).get("state"),
-                     "number": (found.get(mid) or {}).get("number"), "label": (found.get(mid) or {}).get("label")})
+                     "number": (found.get(mid) or {}).get("number"), "label": (found.get(mid) or {}).get("label"),
+                     "unread": (found.get(mid) or {}).get("unread"),
+                     "copies": ob.posted_copies(msg), "where": ob.where(msg)})
     rows.sort(key=lambda r: str(r.get("at") or ""), reverse=True)
     return rows
 
@@ -531,6 +533,10 @@ SEND_WORDS = re.compile(r"send\s+([1-9][0-9]*(?:[b-z](?:[1-9][0-9]*)?)?)", re.I)
 def mark_of(r):
     """(marker, palette class) of one outbox row."""
     state = r.get("status") or ""
+    if r.get("copies"):  # it is there more than once: the human deletes the extra ones, so never a dimmed SENT
+        return "SENT x%d" % r["copies"], "hot"
+    if state == "waiting" and r.get("unread"):  # issue #1047: its card can't be approved
+        return "NEW CARD", "idle"
     if r.get("state") == "staged" and state in ("waiting", "expired", "old approval, not used"):
         state = "staged"
     return STATE_MARK.get(state, ((state or r.get("state") or "?").upper()[:8], "idle"))
@@ -652,6 +658,8 @@ class OutboxView(PlainView):
             c = sub["card"]
             if c["way"] == "copy":
                 return ["  copy it by hand, then :sent %s here; esc closes the card" % c["number"]]
+            if c["way"] == "hold":  # issue #1047: approve refuses this card
+                return ["  it can't be sent yet: esc closes the card, enter shows a new one"]
             return ["  :send %s sends this exact version once (OUTBOX sends it); esc closes the card" % c["number"],
                     "  j/k scroll the card, w %s" % ("cuts long lines at the edge" if sub.get("wrap", True) else
                                                      "wraps long lines")]
@@ -665,6 +673,8 @@ class OutboxView(PlainView):
         out += ["  | " + ln for ln in r["text"]] or ["  | ? (no draft text kept)"]
         if r["trail"]:
             out.append("  trail  " + ", ".join(r["trail"]))
+        if r.get("copies"):
+            return out + ["  it went out %d times: delete the extra copies in the %s" % (r["copies"], r["where"])]
         out.append("  send: enter shows its card; the human's send N here or in DECIDE sends it, once")
         return out
 
@@ -823,7 +833,8 @@ class OutboxView(PlainView):
             return "card: " + (_last(err) or _last(out) or "exit %d" % rc)
         first = lines[0] if lines else ""
         sub["card"] = {"id": mid, "number": last[1], "version": last[3], "lines": lines,
-                       "way": "copy" if "copy" in first.lower() or "unclear" in first.lower() else "send"}
+                       "way": "copy" if "copy" in first.lower() or "unclear" in first.lower() else
+                       "hold" if any(ln.startswith("It can't be sent yet;") for ln in lines) else "send"}
         st["top"][self.name] = 0
         return "card %s: %s" % (last[1], mid)
 

@@ -377,13 +377,15 @@ def _read(cfg, app, binding, mid, since, allow_old=False):
     since = int(ob.now() - SPAN) if since is None else since
     if how in (None, "missing"):
         raise Unread(why)
-    thread = binding.get("threadId")
+    target = binding.get("channelTarget")
+    thread = binding.get("threadId") if target is None else ob.channel.key(target)
     chat = binding.get("chatId") if how == "messages" else thread
     if not chat:
         raise Unread("the draft names no thread id")
     if how == "command":
         spec = cfg["replies"][app]
-        as_of, rows, total = from_command(spec, thread, since, mid)
+        as_of, rows, total = from_command(spec, thread, since, mid) if target is None else ob.channel.rows(
+            spec, target, mid, ob.channel.ANY_AGE if allow_old else spec["max_age"])
         age = spec["max_age"]
     else:
         as_of, rows, total = from_messages(chat, since) if how == "messages" else from_jira(cfg, thread)
@@ -394,9 +396,12 @@ def _read(cfg, app, binding, mid, since, allow_old=False):
     late = ob.now() - seen > age
     if late and not allow_old:
         raise Unread("what was read is %d minutes old" % max(1, (ob.now() - seen) // 60))
-    ids, names = [], {}
+    ids, names, unsure = [], {}, set()
     for key, at, own, mark, *name in rows:
         t = when(at)
+        if target is not None and own is None:  # issue #1047: nobody can tell whose it is, so it isn't the human's own
+            own = False
+            unsure.add(key)
         if not (isinstance(key, str) and 0 < len(key) <= 200) or t is None or type(own) is not bool:
             raise Unread("the read named a message without an id, a time with its zone, or an owner")
         ids.append([key, mark, t, own])
@@ -405,7 +410,8 @@ def _read(cfg, app, binding, mid, since, allow_old=False):
         raise Unread("the read named one message twice")
     ids.sort(key=lambda x: (-x[2], x[0]))
     # #949: who wrote the newest message, for the read line only; read_chat takes it off before the read is kept
-    by = {"id": ids[0][0], "own": None if how == "jira" else ids[0][3], "name": names.get(ids[0][0])} if ids else None
+    by = {"id": ids[0][0], "own": None if how == "jira" or ids[0][0] in unsure else ids[0][3],
+          "name": names.get(ids[0][0])} if ids else None
     out = {"source": how, "chat": chat, "since": since, "asOf": ob.iso(seen), "at": ob.iso(), "ids": ids[:KEEP],
            "all": [total, digest(sorted(x[:2] for x in ids))], "newestBy": by}
     if late:  # issue #950: only a card's read may be old; the send's read never is
@@ -535,6 +541,9 @@ def told(stop):
     """What DECIDE, the sender and status say about one stop."""
     if not isinstance(stop, dict):
         return "the chat changed since the card"
+    if stop.get("in") in ("channel", "thread"):  # issue #1047
+        said = told({k: v for k, v in stop.items() if k != "in"})
+        return re.sub(r"\b(the|a) chat\b", lambda x: "%s %s" % (x[1], stop["in"]), said)
     if stop.get("exists"):
         return "a chat with exactly these members turned up since the card, so its messages were never read"
     if stop.get("unread"):
@@ -568,6 +577,13 @@ def card_line(result):
         newest = base["ids"][0] if base["ids"] else None
         by = result.get("newestBy")
         same = newest and isinstance(by, dict) and by.get("id") == newest[0]
+        if result.get("in") and newest:  # issue #1047: only what Teams has loaded is known, so say up to when
+            seen = ob.parse_iso(base["asOf"])
+            return "%s read: nothing newer in Teams' cache as of %s than the message of %s%s. A new message before the " \
+                "send stops it.%s" % (result["in"].capitalize(), time.strftime("%Y-%m-%d %H:%M", time.localtime(seen)),
+                                      time.strftime("%Y-%m-%d %H:%M", time.localtime(newest[2])),
+                                      ", " + author(by) if same else "",
+                                      " The send reads it again first." if type(base.get("old")) is int else "")
         return "Chat read at %s%s: %s. A new message before the send stops it.%s" % (
             clock(base["at"]), ", from a copy %d minutes old (the send reads it again first)" % base["old"]
             if type(base.get("old")) is int else "", "newest message %s%s" % (

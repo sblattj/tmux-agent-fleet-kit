@@ -36,6 +36,7 @@ import fleet_jira_command as jira_command
 import fleet_jira_mcp as jira_mcp
 import fleet_jira_send as jira
 import fleet_messages_send as messages
+import fleet_outbox_channel as channel
 import fleet_outlook_web as outlook
 
 # The waiting times, all in seconds. Change them here only.
@@ -137,6 +138,8 @@ def row_ok(mid, m):
         return False
     if not all(optional(m.get(k), str) for k in ("chat", "app", "threadId", "sha", "from", "createdAt", "updatedAt",
                                                  "waitingSince", "mergedInto", "approval", "sendSnapshot", "stagedTab", "stagedBy")):
+        return False
+    if not channel.row_ok(m):
         return False
     shown, merge = m.get("sendPreview"), m.get("merge")
     if not optional(m.get("sendNumber"), int) or not optional(shown, dict) or not strings(m.get("attachments")):
@@ -269,7 +272,10 @@ def local(m):
 
 
 def thread_of(m):
-    """The exact place a draft goes to. Issue #978: a Jira draft with no thread goes to the issue its To names."""
+    """The exact place a draft goes to. Issue #978: a Jira draft with no thread goes to the issue its To names. Issue
+    #1047: a channel's new post and each of its threads are places of their own."""
+    if m.get("channelTarget"):
+        return channel.key(m["channelTarget"])
     return jira.issue_of(m) if m.get("app") == "jira" else m.get("threadId")
 
 
@@ -318,7 +324,7 @@ def facts(m):
     bytes: the same path with new bytes is caught by the fingerprint itself, which reads the files again."""
     return ob.content(m.get("app"), m.get("chat"), m.get("threadId"), m.get("sha"),
                       [(path, None) for path in m.get("attachments") or []], m.get("mentions"), m.get("members"),
-                      subject=m.get("topic"))
+                      subject=m.get("topic"), target=m.get("channelTarget"))
 
 
 def void(m):
@@ -419,7 +425,10 @@ def add_part(d, a, cur, text, sha, metadata):
     if text is None and sha:
         raise ob.Fail("%s is part of %s; a new text needs --text-file, not only --sha" % (a.id, host["id"]))
     app, thread = (metadata.get(k, cur.get(k)) for k in ("app", "threadId"))
-    place = [app, thread_of({"app": app, "threadId": thread, "chat": a.chat or cur.get("chat")})]
+    target = metadata.get("channelTarget", None if {"threadId", "members"} & set(metadata) else cur.get("channelTarget"))
+    place = [app, thread_of({"app": app, "threadId": thread, "chat": a.chat or cur.get("chat"), "channelTarget": target})]
+    if target and a.chat != channel.destination(target):
+        place = None  # issue #1047: the label of a channel is its team and channel, never another place's
     if place != [host.get("app"), thread_of(host)]:
         # The owner says the destination is wrong. A merged draft can't move, but what was approved must not go out.
         void(host)
@@ -511,7 +520,9 @@ def cmd_merge(a):
                 raise ob.Fail("%s has no texts to combine" % a.id)
             ob.own_text_only("merge", a.id, *(p.get("from") for p in m["merge"]["parts"]))
             parts = [dict(p, text=read_part(p)) for p in m["merge"]["parts"]]
-        out = {"id": a.id, "app": m.get("app"), "chat": m.get("chat"), "threadId": thread_of(m),
+        out = {"id": a.id, "app": m.get("app"), "chat": m.get("chat"),
+               "threadId": None if m.get("channelTarget") else thread_of(m),
+               **({"channelTarget": m["channelTarget"]} if m.get("channelTarget") else {}),
                "token": m["merge"]["token"], "parts": parts, "attachments": all_attachments(m), "sentOutside": m.get("sentOutside") or {}}
         if a.json:
             print(json.dumps(out, indent=1))
@@ -850,12 +861,13 @@ def stages_on_send(cfg, m):
     so on send N OUTBOX stages that exact text with `drafts stage-file`, then sends it with `drafts send --snapshot`
     through whosaid's compose-box checks. Only for whosaid's own `drafts send` and a draft with a thread, or (#948,
     whosaid 1.77.0) one for a chat that doesn't exist yet, named by its members: whosaid stages it into New message to
-    exactly them and the send makes the chat."""
+    exactly them and the send makes the chat. Or (#1047) one for a Teams channel, when whosaid says it can post there."""
     command = cfg["send"]["command"] or []
     thread = m.get("threadId") if m is not None else None
     return bool(m is not None and cfg["adapter"]["format"] == "whosaid" and local(m) and m.get("app") == "teams"
                 and m.get("app") not in cfg["sendBuiltin"]
-                and (isinstance(thread, str) and thread.strip() or thread is None and bool(m.get("members")))
+                and (isinstance(thread, str) and thread.strip()
+                     or thread is None and bool(m.get("members") or m.get("channelTarget")))
                 and stage_file_argv(cfg["adapter"])
                 and any(command[i:i + 2] == ["drafts", "send"] for i in range(len(command))))
 
@@ -872,11 +884,36 @@ def missing_settings(cfg):
     return out
 
 
+#: The Teams ids whosaid's sender takes, and any id Teams itself writes (a number, a colon). #1047
+TEAMS_CHAT = re.compile(r"(?:19:[^\s@]+@(?:thread\.(?:v2|skype|tacv2)|unq\.gbl\.spaces)|48:notes)")
+TEAMS_ID = re.compile(r"[0-9]+:")
+
+
+def is_channel(app, thread):
+    """Whether this is a Teams channel, by its id: only a channel's says @thread.tacv2, also with the ;messageid= of a
+    link to one post. An old @thread.skype id can be a chat or a channel, and the id alone can't tell, so it is not
+    called a channel here."""
+    return app == "teams" and isinstance(thread, str) and "@thread.tacv2" in thread.casefold()
+
+
+def no_sender(cfg, app, m):
+    """Issue #1047: why no send can go to this draft's place, whatever the switches say, or None."""
+    thread = m.get("threadId")
+    if is_channel(app, thread):
+        return channel.BARE
+    if app == "teams" and isinstance(thread, str) and TEAMS_ID.match(thread) and not TEAMS_CHAT.fullmatch(thread):
+        return "its thread isn't a Teams chat the fleet can send to"
+    return channel.refusal(cfg, m) if app == "teams" else None
+
+
 def way(cfg, app, m=None):
     """("send" | "copy", why). A send needs the app's switch, send.enabled and an adapter that is ready."""
     path = cfg["path"]
     if app not in SWITCHED_APPS:
         return "copy", "the fleet doesn't send %s" % (app or "a draft with no --app")
+    why = no_sender(cfg, app, m) if m is not None else None
+    if why:  # before the switches: turning one on would not help
+        return "copy", why
     own = app in cfg["sendBuiltin"]
     if not own and app not in cfg["sendApps"]:
         return "copy", "no send adapter for %s (send.apps in %s)" % (app, path)

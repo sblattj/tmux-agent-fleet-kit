@@ -189,11 +189,12 @@ def is_outbox(name, roster):
     return name == "OUTBOX" or (roster.get(name) or {}).get("role") == "outbox"
 
 
-def line(mid, m, note="", rows=None):
+def line(mid, m, note="", rows=None, unread=False):
     number = current_label(m, last_of(mid, m, rows or {}))
     copies = (m.get("sendPreview") or {}).get("way") != "send"
     return "[outbox ready] %s is %s. %s%s" % (
         mid, m["state"], "It has no current card: fleet outbox preview %s --card shows it and gives its number." % mid
-        if not number else "Its card is number %s: the human copies it, sends it and types sent %s." % (number, number)
+        if not number else "The chat couldn't be read for card %s, so it can't be sent yet: fleet outbox preview %s --card "
+        "makes a new one." % (number, mid) if unread else "Its card is number %s: the human copies it, sends it and types sent %s." % (number, number)
         if copies else "Its card is number %s: the human types send %s for exactly that text." % (number, number),
         " " + note if note else "")

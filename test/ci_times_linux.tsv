@@ -666,3 +666,5 @@ test_windows_start_at_sign_in.sh	25.0
 test_start_at_sign_in.sh	25.0
 test_start_at_sign_in_relay.py	6.0
 test_decide_task_revised.py	44.00
+test_outbox_channel_send.py	91.5
+test_outbox_teams_channel.py	20.9

@@ -347,6 +347,20 @@ and any run of 8 or more characters, or an @mention, that also occurs in the mes
   runs) to put that exact text in the chat's compose box, then sends it once with `send.command` plus `--snapshot`,
   whose compose-box checks must match the receipt. A failed stage presses nothing and spends nothing, so the same
   `send NUMBER` still counts. The draft never enters whosaid's store, so nothing closes it there.
+- A Teams channel (#1047). `fleet outbox add ID --app teams --channel-id 19:...@thread.tacv2 --team T --channel C
+  --chat "T > C"` with `--new-post`, or `--reply-to ROOT-ID` (the root post's message id) for a reply in that thread.
+  The ledger row, the approval, the stage file and the receipt carry `threadId: null` and `channelTarget: {kind:
+  channel-post|channel-reply, team, channel, channelId, rootId}` (`rootId` on a reply only), so a change of any part
+  needs a new card, and a post never becomes a reply. It goes by `send NUMBER` only when all of this holds, else by
+  copy, and the card says which one failed:
+  1. the send goes through whosaid's own `drafts stage-file` and `drafts send`, as in this example;
+  2. `whosaid drafts targets --json` (contract 1) lists that kind;
+  3. `whosaid teams channel-newest` can read the channel, or for a reply the one thread. This reads what Teams has
+     cached, so the card says "nothing newer in Teams' cache as of" a time.
+
+  The send reads it again: a new message stops it, as in a chat. For a new post any message in the channel counts,
+  replies in its threads included; for a reply only that thread. The send counts as sent only when the result names
+  the approved `channelTarget` and echoes the whole approval; anything else is delivery-unclear and never pressed again.
 - `docs/outbox.whosaid-ledger.example.json` (`format: fleet`): drafts added with `fleet outbox add --thread`.
   `adapter.stage` gets `{stage_file}`, a JSON file `{id, app, destination, threadId, body_file, bodyHash,
   attachments: [original paths], mentions}` that exists only while the stage command runs; `whosaid drafts
@@ -397,7 +411,14 @@ Every Teams draft goes out one of two ways, and `fleet outbox switches` says whi
 
 - **Copy** (the default): DECIDE shows the draft, the human runs `fleet outbox copy ID` (rich text on the
   clipboard), pastes it in Teams, presses send, and types `sent NUMBER` in DECIDE. Nothing in the fleet presses
-  send. A draft stays on copy while any of these is true, and `switches` names the first one:
+  send. A draft whose `--thread` is a Teams channel (`@thread.tacv2`) always goes this way, whatever the settings
+  below say, and so does a Teams thread that is no chat (#1047): the first card says so and why, and `send N` is never
+  offered. So does a channel draft whosaid can't send yet (see "A Teams channel" below). An old `@thread.skype` id can
+  be a chat or a channel: the kit asks `whosaid teams target-kind`, and treats it as a chat when that whosaid has no
+  such command. If the human already
+  posted it by hand, `sent N` and then `confirm sent N` record it, with or without `fleet outbox copy`;
+  `fleet outbox hand-sent` can't, since there is no `send N` to spend.
+  A chat draft stays on copy while any of these is true, and `switches` names the first one:
   1. `send.apps` doesn't list `teams` (it does by default);
   2. `switches.teams` isn't `true`;
   3. `send.enabled` isn't `true`;
@@ -407,7 +428,8 @@ Every Teams draft goes out one of two ways, and `fleet outbox switches` says whi
   5. with `format: whosaid`, the draft isn't in whosaid and OUTBOX can't stage it there: it isn't a Teams draft
      with a thread, `adapter.show` isn't whosaid's `drafts show`, or `send.command` isn't whosaid's `drafts send`.
 - **Send**: DECIDE shows the draft as a numbered card, the human types `send NUMBER` for that card, and OUTBOX
-  sends that exact version once. A letter, a "yes" or a message from a lane never approves a send.
+  sends that exact version once. A letter, a "yes" or a message from a lane never approves a send. While the card's
+  chat couldn't be read, `ll`, `status`, `tell` and the info pane say it needs a new card, never `send N` (#1047).
 
 Use whosaid 1.68.0 or later: both examples ship `adapter.posted` (`whosaid drafts posted`, first in 1.66.0) and
 `adapter.arrived` (`whosaid drafts arrived`, first in 1.68.0), and
