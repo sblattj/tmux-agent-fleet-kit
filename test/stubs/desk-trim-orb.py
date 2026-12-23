@@ -38,7 +38,7 @@ def ctl(args):
         m = ms[args[1]]
         print(json.dumps({"record": dict(m, name=args[1]), "ip4": m.get("ip4", ""), "ip6": m.get("ip6", "")}))
     elif args[0] == "create":
-        ms[args[-1]] = {"id": "ID-%d" % (len(ms) + 1), "state": "running",
+        ms[args[-1]] = {"id": "ID-%d" % (len(ms) + 1), "state": "running", "ip4": "192.0.2.%d" % (len(ms) + 1),
                         "config": {"isolated": "--isolated" in args, "isolate_network": "--isolate-network" in args
                                    and not os.path.exists(os.path.join(D, "old-orb"))}}
         b = os.path.join(D, "homes", args[-1], ".local/bin")
@@ -49,7 +49,7 @@ def ctl(args):
             os.chmod(os.path.join(b, name), 0o755)
         save("machines.json", ms)
     elif args[0] in ("start", "stop"):
-        ms[args[1]]["state"] = "running" if args[0] == "start" else "stopped"
+        next(m for n, m in ms.items() if args[1] in (n, m["id"]))["state"] = "running" if args[0] == "start" else "stopped"
         save("machines.json", ms)
     elif args[0] == "delete":
         save("machines.json", {n: m for n, m in ms.items() if m["id"] != args[-1]})
@@ -65,9 +65,10 @@ def agent(machine, args):
         if os.path.exists(void):
             with open(void) as f:
                 res["status"], res["why"] = json.load(f)
+        res.update(load("result-force-%s.json" % machine, {}))
         text = json.dumps(res).encode()
         with tarfile.open(os.path.join(args[1], "files.tar"), "w") as t:
-            for name, link in (("result.json", None), ("../escape", None), ("link", "/etc/passwd")):
+            for name, link in (("result.json", None), ("../escape", None), ("odd.sh", None), ("link", "/etc/passwd")):
                 i = tarfile.TarInfo(name)
                 i.size = 0 if link else len(text)
                 if link:

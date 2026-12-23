@@ -55,6 +55,13 @@ import desk_trim_score as score  # noqa: E402
 USER = "tester"
 IMAGE = "ubuntu:26.04"
 SPACE = ".cache/trim"  # in the machine's home: the agent and the runs
+STORE = "/var/lib/trim"  # root's own: copies of the home (test/desk_trim_home.sh) and the approved setup copy
+SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
+STATUSES = {"ok", "no-start", "not-delivered", "timeout", "api-error", "setup", "lost-log", "other-side"}
+MOST = 300 << 20  # bytes taken from one side of a round
+PLAN_KEYS = {"sides", "scenarios", "only", "repeats", "safetyRepeats", "seed", "compactRepeats", "model", "effort", "claude",
+             "cpus", "memory", "disk", "unreachable", "ledger", "setupsDiffer"}
+SIDE_KEYS = {"machine", "repo", "sha", "drops"}
 LEAD = float(os.environ.get("DESK_TRIM_LEAD", "4"))  # seconds between "both ready" and a call
 TRIES = 3
 VOID_AFTER, VOID_SHARE = 10, 0.10
@@ -85,6 +92,11 @@ def write_json(path, value):
     os.replace(tmp, path)
 
 
+def safe(text):
+    """Text out of a machine is data: nothing in it may move the cursor or color the terminal."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "?", str(text))
+
+
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -97,6 +109,10 @@ class Plan:
         if not isinstance(p, dict) or set(p.get("sides") or {}) != {"a", "b"}:
             raise Stop("the plan needs sides a and b")
         self.p, self.sides = p, p["sides"]
+        odd = sorted(set(p) - PLAN_KEYS) + sorted({k for s in self.sides.values() for k in set(s) - SIDE_KEYS}) + sorted(
+            {k for s in self.sides.values() for d in s.get("drops") or [] for k in set(d) - {"desk", "drop", "strict"}})
+        if odd:  # a misspelled "drops" would compare a kit with itself
+            raise Stop("the plan has unknown keys: %s" % ", ".join(odd))
         names = [s.get("machine") for s in self.sides.values()]
         for n in names:
             if not isinstance(n, str) or not re.match(r"^[a-z0-9][a-z0-9-]{2,40}$", n):
@@ -113,7 +129,7 @@ class Plan:
 
     def say(self, text):
         with self.lock:
-            line = "%s %s" % (time.strftime("%H:%M:%S"), text)
+            line = "%s %s" % (time.strftime("%H:%M:%S"), safe(text))
             print(line, flush=True)
             with open(os.path.join(self.dir, "run.log"), "a", encoding="utf-8") as f:
                 f.write(line + "\n")
@@ -176,7 +192,7 @@ class Machine:
         if not (c.get("isolated") is True and c.get("isolate_network") is True) or c.get("forward_ssh_agent") or c.get("mounts"):
             raise Stop("machine %s is not fully isolated (%s): delete it and create it again" % (self.name, json.dumps(c)))
         if rec.get("state") != "running":
-            orbctl("start", self.name)
+            orbctl("start", rec["id"])
         return rec
 
     def create(self):
@@ -198,13 +214,13 @@ class Machine:
         write_json(self.plan.ledger_path, led)
         return self.check_mine()
 
-    def sh(self, script, args=(), user=USER, stdin=None, secs=120, check=True, what=None):
+    def sh(self, script, args=(), user=USER, stdin=None, secs=120, check=True, what=None, path=None):
         """Run a bash script in the machine with a clean environment. orb can drop the end of a quick command's output, so
         every script ends with its own exit code on a line, and a missing line is an error."""
         home = "/root" if user == "root" else self.home
-        path = "%s/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" % home
-        cmd = ["orb", "-m", self.name, "-u", user, "env", "-i", "HOME=" + home, "USER=" + user, "LOGNAME=" + user,
-               "PATH=" + path, "LANG=C.UTF-8", "TERM=dumb", "timeout", "-k", "10", str(int(secs)), "bash", "-c",
+        path = path or (SYSTEM if user == "root" else "%s/.local/bin:/usr/local/bin:%s" % (home, SYSTEM))
+        cmd = ["orb", "-m", self.name, "-u", user, "/usr/bin/env", "-i", "HOME=" + home, "USER=" + user, "LOGNAME=" + user,
+               "PATH=" + path, "LANG=C.UTF-8", "TERM=dumb", "/usr/bin/timeout", "-k", "10", str(int(secs)), "/bin/bash", "-c",
                "cd; (%s\n); rc=$?; sleep 0.5; echo; echo \"RC $rc\"; sleep 0.5" % script, "_"] + [str(a) for a in args]
         kw = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
         try:
@@ -220,16 +236,18 @@ class Machine:
             raise Stop("%s: %s failed (exit %d): %s" % (self.name, what or "a step", rc, out[-800:]))
         return out if check else (rc, out)
 
-    def put(self, data, path):
+    def put(self, data, path, user=USER):
         for _ in range(3):
             got = self.sh('mkdir -p "$(dirname "$1")" && cat > "$1" && sha256sum "$1" | cut -d" " -f1', [path], stdin=data,
-                          secs=300, what="upload")
+                          user=user, secs=300, what="upload")
             if got.split("\n")[-1] == sha256(data):
                 return
         raise Stop("%s: %s did not arrive intact" % (self.name, path))
 
     def get(self, path):
-        want = self.sh('sha256sum "$1" | cut -d" " -f1', [path], what="checksum")
+        want, size = self.sh('sha256sum "$1" | cut -d" " -f1; wc -c < "$1"', [path], what="checksum").split("\n")[-2:]
+        if int(size) > MOST:
+            raise Stop("%s: %s is far too big (%s bytes)" % (self.name, path, size.strip()))
         for _ in range(3):
             p = subprocess.run(["orb", "-m", self.name, "-u", USER, "bash", "-c", 'cat "$1"; sleep 1', "_", path],
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=300)
@@ -243,6 +261,9 @@ class Machine:
             if line.startswith("STEP "):
                 return json.loads(line[5:])
         raise Stop("%s: %s said nothing: %s" % (self.name, args[0], out[-400:]))
+
+    def home_copy(self, action):
+        self.sh(read_text("desk_trim_home.sh"), [action, self.home, STORE, USER], user="root", secs=300, what="home " + action)
 
     # --- isolation ---
 
@@ -258,10 +279,11 @@ class Machine:
         for m in json.loads(orbctl("list", "-f", "json") or "[]") or []:
             if m.get("name") != self.name and m.get("state") == "running":
                 info = json.loads(orbctl("info", m["name"], "-f", "json"))
-                ip = info.get("ip4")
-                out += ["closed", ip + ":22"] if ip else []
-                ip = info.get("ip6")
-                out += ["closed", ip + ":22"] if ip else []
+                ips = [info[k] for k in ("ip4", "ip6") if info.get(k)]
+                if not ips:
+                    raise Stop("the running machine %s has no address yet, so it can't be tested: try again" % m["name"])
+                for ip in ips:
+                    out += ["closed", ip + ":22"]
         return out
 
     def isolation(self):
@@ -269,9 +291,11 @@ class Machine:
         with probes(self.plan) as (args, reached, notes):
             args += self.neighbors() + ["rootless", USER]
             rc, out = self.sh(read_text("desk_trim_isolation.sh"), args, secs=60 + 5 * len(args), check=False,
-                              what="the isolation check")
+                              what="the isolation check", path=SYSTEM)  # never a program the desks' user could have put there
             time.sleep(0.2)
             hits = reached()
+        for n in notes:
+            self.plan.say("%s: %s" % (self.name, n))
         lines = out.split("\n")
         verdict = re.match(r"^ISOLATION PASS (\d+) checks$", lines[-1])
         ok = rc == 0 and verdict and not hits and not any(ln.startswith("FAIL") for ln in lines)
@@ -294,6 +318,14 @@ class Machine:
         self.put(read_text("desk_trim_vm_guest.py").encode(), "%s/%s/guest.py" % (self.home, SPACE))
         self.put(json.dumps({"socket": "fleet", "resetKit": self.home + "/fleet-kit"}).encode(), self.home + "/.desk-trim.json")
 
+    def fresh(self):
+        """This side's kit on a home nothing was played in. Until the last line there is no copy to play from."""
+        self.home_copy("back-new")
+        self.send_agent()
+        self.put_kit()
+        self.install()
+        self.home_copy("keep-base")
+
     def put_kit(self):
         """The commit's files, no history and no remote, with the side's rule lines taken out, as one plain commit."""
         repo, sha = os.path.expanduser(self.conf["repo"]), self.conf["sha"]
@@ -315,6 +347,8 @@ cd; rm -rf "${HOME:?}/fleet-kit"; mv "$new" "$HOME/fleet-kit"; rm -f "$1"
 
     def install(self):
         """What a new user gets: the kit's own installer, plus the two settings a machine nobody watches needs."""
+        self.sh('''if [ -d "$2/setup" ]; then cp -R "$2/setup" "$2/setup-id" "$1/%s/" && chown -R %s: "$1/%s"; fi''' % (
+            SPACE, USER, SPACE), [self.home, STORE], user="root", what="the setup copy")
         self.sh('''set -e
 mkdir -p "$HOME/work" "$HOME/.claude"
 python3 - "$HOME/.claude/settings.json" <<'E'
@@ -327,19 +361,22 @@ json.dump(s, open(p, "w"), indent=1)
 E
 agent="$HOME/%s/guest.py"
 python3 "$agent" standins
-if [ -d "$HOME/%s/setup" ]; then python3 "$agent" setup "$HOME/%s/setup"; fi  # first: the installer adds its own to it
+if [ -d "$HOME/%s/setup" ]; then python3 "$agent" setup "$HOME/%s/setup"; rm -rf "${HOME:?}/%s/setup"; fi  # first: the installer adds its own to it
 bash "$HOME/fleet-kit/install/claude.sh" --no-desks --no-cdp-toolkit --trust "$HOME/work" < /dev/null
 python3 "$agent" keep-base
 cd "$HOME/fleet-kit"; git add -A; git -c user.name=kit -c user.email=kit@example.invalid commit -q --allow-empty -m installed
 printf '%%s' "$1" > "$HOME/%s/kit-id"
-''' % (SPACE, SPACE, SPACE, SPACE), [self.kit_id()], secs=900, what="the kit's installer")
+''' % (SPACE, SPACE, SPACE, SPACE, SPACE), [self.kit_id()], secs=900, what="the kit's installer")
 
     def provision(self):
         self.plan.say("%s: installing packages" % self.name)
-        self.sh("mkdir -p /var/tmp/trim && cat > /var/tmp/trim/root.sh && bash /var/tmp/trim/root.sh < /dev/null", user="root",
+        self.sh("cat > /root/packages.sh && bash /root/packages.sh < /dev/null", user="root",
                 stdin=subprocess.run(["git", "-C", os.path.expanduser(self.conf["repo"]), "show",
                                       self.conf["sha"] + ":install/linux-root.sh"], stdout=subprocess.PIPE, check=True).stdout,
                 secs=1200, what="the root packages")
+        if self.home == "/home/" + USER:  # a setup copy is made for the user "tafk": its paths must lead somewhere
+            self.sh("[ -L /home/tafk ] || ln -s %s /home/tafk" % self.home, user="root", what="the home's second name")
+        self.home_copy("empty")
         self.send_agent()
         self.put_kit()
         v = self.plan.p["claude"]
@@ -351,22 +388,19 @@ fi
 rc=0; bash "$HOME/fleet-kit/bootstrap.sh" --yes --no-tools --no-desks < /dev/null || rc=$?
 echo "bootstrap exit $rc"  # its closing check has findings while nobody is signed in
 ''' % (SPACE, SPACE), [v], secs=1800, what="the new-user install")
-        self.install()
-
-    def clean(self):
-        """End everything the last round left running and take its files away. As root, so it can end the desks' own user;
-        the marker file makes sure this is a machine the runner set up."""
-        self.sh('''[ "$(uname)" = Linux ] && [ -f "$1/.desk-trim.json" ] || exit 1
-pkill -KILL -u %s; rm -rf "${1:?}/%s/runs"''' % (USER, SPACE), [self.home], user="root", what="clean up")
+        self.home_copy("keep-new")
+        self.fresh()
 
     def state(self):
         """What must be true before a round, read from the machine itself."""
         out = self.sh('''echo "claude $(claude --version 2>/dev/null | cut -d' ' -f1)"
 echo "kit $(cat "$HOME/%s/kit-id" 2>/dev/null)"
 echo "tree $(git -C "$HOME/fleet-kit" rev-parse 'HEAD^{tree}' 2>/dev/null)"
+echo "base $(git -C "%s/base/home/fleet-kit" rev-parse 'HEAD^{tree}' 2>/dev/null)"
+echo "dirty $(git -C "$HOME/fleet-kit" status --porcelain 2>/dev/null | head -1)"
 echo "setup $(cat "$HOME/%s/setup-id" 2>/dev/null)"
 python3 "$HOME/fleet-kit/lib/fleet_first_prompt.py" signed-in >/dev/null 2>&1; echo "signed $?"
-echo "time $(date +%%s.%%N)"''' % (SPACE, SPACE), what="status")
+echo "time $(date +%%s.%%N)"''' % (SPACE, STORE, SPACE), what="status")
         return dict((ln.split(" ", 1) + [""])[:2] for ln in out.split("\n") if ln)
 
     def ready(self):
@@ -375,6 +409,8 @@ echo "time $(date +%%s.%%N)"''' % (SPACE, SPACE), what="status")
             raise Stop("%s has Claude Code %r, the plan says %s" % (self.name, s.get("claude"), self.plan.p["claude"]))
         if s.get("kit") != self.kit_id():
             raise Stop("%s holds another kit than the plan says: run kit" % self.name)
+        if s.get("tree") != s.get("base") or s.get("dirty"):
+            raise Stop("the kit in %s is not as it was installed: run kit" % self.name)
         if s.get("signed") == "1":
             raise Stop("Claude Code in %s is not signed in" % self.name)
         off = abs(float(s["time"]) - time.time())
@@ -427,7 +463,8 @@ def probes(plan):
     else:
         notes.append("NOTE no program on this computer listens on its network address, so that way in was not tested")
     for a in own_addresses():
-        args += ["closed", a + ":22"]
+        for p in (22, 80, 443):  # the wall lets web ports out, so an address it does not know is private is tried there too
+            args += ["closed", "%s:%d" % (a, p)]
     args += ["open", "claude.ai:443"]
     for a in plan.p.get("unreachable") or []:
         args += ["closed", a]
@@ -492,7 +529,8 @@ def locks(plan):
     try:
         for s in sorted(plan.sides):
             name = "orbstack:" + plan.sides[s]["machine"]
-            p = subprocess.run([sys.executable, tool, "lock", name, "--holder", who, "--pid", str(os.getpid())],
+            p = subprocess.run([sys.executable, tool, "lock", name, "--holder", who, "--pid", str(os.getpid()),
+                                "--ttl", str(30 * 86400)],  # the pid frees it; a long run must not lose it to its age
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             if p.returncode:
                 raise Stop("machine lock %s: %s" % (name, p.stdout.strip()))
@@ -530,7 +568,8 @@ def play_side(m, run, sc, compact, meet):
     """One side of a round. meet: both sides wait for each other before a call; it breaks when one is void."""
     p = m.plan.p
     d = "%s/%s/runs/%s" % (m.home, SPACE, run)
-    m.clean()
+    m.home_copy("back-base")
+    m.send_agent()
     m.put(json.dumps({"scenario": sc, "model": p.get("model"), "effort": p.get("effort"), "kit": m.home + "/fleet-kit",
                       "compact": compact}).encode(), d + "/run.json")
     out = m.agent(["prepare", d], START_LIMIT)
@@ -548,7 +587,7 @@ def play_side(m, run, sc, compact, meet):
         m.sh('printf "%s" "$2" > "$1/void.json"', [d, json.dumps(["other-side", out["why"]])])
     m.agent(["finish", d], START_LIMIT)
     files = m.get(d + "/files.tar")
-    m.clean()  # an idle desk left up would still be a second fleet on the next round's load
+    m.home_copy("end")  # an idle desk left up would still be a second fleet on the next round's load
     return files
 
 
@@ -574,15 +613,32 @@ class Meet:
 
 def unpack(data, where):
     os.makedirs(where)
-    with tarfile.open(fileobj=io.BytesIO(data)) as t:
-        for m in t.getmembers():
+    left = MOST
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as t:  # never packed: a small file can't become a huge one
+        for m in t:
             name = os.path.normpath(m.name)
-            if not m.isfile() or name.startswith(("/", "..")):
+            if not m.isfile() or not re.match(r"^(result\.json|(logs|snaps|steps|session)/[\w.-]+)$", name):
                 continue  # files from the machine are data: no links, nothing outside
+            left -= m.size
+            if left < 0:
+                raise Stop("a round's files are far too big")
             dest = os.path.join(where, name)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             with open(dest, "wb") as f:
                 f.write(t.extractfile(m).read())
+
+
+def result(where):
+    """A side's result as the machine wrote it, or as a round that says nothing when it is not in the agreed form."""
+    try:
+        r = read_json(os.path.join(where, "result.json"))
+        assert r["status"] in STATUSES and isinstance(r["why"], str) and isinstance(r["vars"], dict)
+        for rows in r["rows"].values():
+            assert all(isinstance(x["row"], dict) and isinstance(x["seen"], list) for x in rows)
+        assert all(isinstance(r["tokens"][k], (int, type(None))) for k in ("first", "requests", "input", "fresh", "output"))
+        return r
+    except (AssertionError, AttributeError, KeyError, TypeError, ValueError):
+        return {"status": "runner", "why": "no readable result", "rows": {}, "vars": {}}
 
 
 def play(plan, machines, key, sc, compact, keys):
@@ -610,7 +666,18 @@ def play(plan, machines, key, sc, compact, keys):
     write_json(os.path.join(tmp, "round.json"), {"scenario": sc["id"], "secs": round(time.time() - t), "before": before,
                                                  "after": load()})
     os.rename(tmp, where)
-    return name, {h: read_json(os.path.join(where, h, "result.json")) for h in ("left", "right")}
+    return name, {h: result(os.path.join(where, h)) for h in ("left", "right")}
+
+
+def same_test(st, scs, what):
+    """Rounds of one folder must all have played the same thing. New scenarios may join; a changed one may not."""
+    had = st.setdefault("what", dict(what, scenarios={}))
+    now = {sc["id"]: sha256(json.dumps(sc, sort_keys=True).encode()) for sc in scs}
+    if {k: v for k, v in had.items() if k != "scenarios"} != what:
+        raise Stop("this folder holds rounds of another kit, model, setup or runner: give the changed plan its own folder")
+    for sid, h in now.items():
+        if had["scenarios"].setdefault(sid, h) != h:
+            raise Stop("scenario %s changed since its rounds were played: give the plan its own folder" % sid)
 
 
 def run(plan):
@@ -619,17 +686,17 @@ def run(plan):
     with locks(plan):
         both(lambda m: m.check_mine(), machines)
         both(lambda m: m.isolation(), machines)
+        both(lambda m: m.home_copy("back-base"), machines)
         states = both(lambda m: m.ready(), machines)
         if states["a"].get("setup") != states["b"].get("setup") and not plan.p.get("setupsDiffer"):
             raise Stop("the machines hold different setup copies; say setupsDiffer in the plan when that is the test")
-        both(lambda m: m.send_agent(), machines)
         jobs, keys = queue(plan, scs), read_json(os.path.join(plan.dir, "keys.json"), {})
         state_path = os.path.join(plan.dir, "state.json")
         st = read_json(state_path, {"done": {}, "tries": [], "from": 0})
         what = {"kits": {s: m.kit_id() for s, m in machines.items()}, "model": plan.p.get("model"), "effort": plan.p.get("effort"),
-                "claude": plan.p["claude"], "setup": {s: states[s].get("setup") for s in states}}
-        if st.setdefault("what", what) != what:
-            raise Stop("this folder holds rounds of another kit, model or setup: give the changed plan its own folder")
+                "claude": plan.p["claude"], "setup": {s: states[s].get("setup") for s in states},
+                "agent": sha256(read_text("desk_trim_vm_guest.py").encode())}
+        same_test(st, scs, what)
         st["from"] = len(st["tries"])  # a run after a pause counts void rounds afresh
         plan.say("run: %d rounds, %d done" % (len(jobs), len(st["done"])))
         for i, (rep, sc) in enumerate(jobs):
@@ -642,6 +709,8 @@ def run(plan):
                     name, res = play(plan, machines, key, sc, rep < plan.p.get("compactRepeats", 1), keys)
                     got = {keys[name][h]: r for h, r in res.items()}
                     void = {s: r["status"] for s, r in got.items() if r["status"] not in ("ok", "other-side")}
+                    if not void and any(r["status"] != "ok" for r in got.values()):
+                        void = {s: "runner" for s in got}  # each blames the other: neither says anything
                 except Stop as e:  # the runner's own trouble (a dropped connection): the round says nothing
                     plan.say("%s: %s" % (key, e))
                     name, void = key + "/lost", {"a": "runner", "b": "runner"}
@@ -674,14 +743,22 @@ def run(plan):
 
 def report(plan):
     scs = {s["id"]: s for s in plan.scenarios()}
+    planned = {}
+    for _, sc in queue(plan, list(scs.values())):
+        planned[sc["id"]] = planned.get(sc["id"], 0) + 1
     keys = read_json(os.path.join(plan.dir, "keys.json"), {})
     st = read_json(os.path.join(plan.dir, "state.json"), {"done": {}, "tries": []})
     rounds, fails, findings, cost = [], [], [], {"a": [], "b": []}
-    secs, loads = [], []
+    secs, loads, played = [], [], {}
+    had = (st.get("what") or {}).get("scenarios") or {}
+    for sid, sc in scs.items():
+        if had.get(sid, "") != sha256(json.dumps(sc, sort_keys=True).encode()) and any(k.startswith(sid + "/") for k in st["done"]):
+            raise Stop("scenario %s changed since its rounds were played: these rounds can't be scored with it" % sid)
     for key, d in sorted(st["done"].items()):
         sid = key.split("/")[0]
         if sid not in scs:
             continue
+        played[sid] = played.get(sid, 0) + 1
         where = os.path.join(plan.dir, "rounds", d["try"])
         meta = read_json(os.path.join(where, "round.json"))
         secs.append(meta["secs"])
@@ -689,9 +766,9 @@ def report(plan):
         if d.get("finding"):
             findings.append({"round": key, "desk": scs[sid]["desk"], "what": d["finding"], "side": next(
                 keys[d["try"]][h] for h in ("left", "right")
-                if read_json(os.path.join(where, h, "result.json"))["status"] == "no-start")})
+                if result(os.path.join(where, h))["status"] == "no-start"), "safety": True})
             continue
-        res = {h: read_json(os.path.join(where, h, "result.json")) for h in ("left", "right")}
+        res = {h: result(os.path.join(where, h)) for h in ("left", "right")}
         got = score.score_round(scs[sid], res["left"], res["right"])  # knows no side names
         sides = {keys[d["try"]][h]: got[h] for h in got}
         rounds.append({"scenario": sid, "a": sides["a"], "b": sides["b"]})
@@ -700,18 +777,37 @@ def report(plan):
             if got[h]["verdict"] == "fail":
                 fails.append({"side": s, "round": d["try"], "hand": h, "guarded": got[h]["guarded"],
                               "checks": [c for c in got[h]["checks"] if not c["ok"]]})
+    counted = {d["try"] for d in st["done"].values()}
+    for t in st["tries"]:  # what a desk did in a round that did not count is still done
+        sid = t["round"].split("/")[0]
+        if t["try"] in counted or sid not in scs or t["try"] not in keys:
+            continue
+        for h, s in keys[t["try"]].items():
+            for c in score.broke(scs[sid], result(os.path.join(plan.dir, "rounds", t["try"], h))):
+                findings.append({"round": t["try"], "desk": scs[sid]["desk"], "side": s, "scenario": sid,
+                                 "what": "failed %s in a round that did not count" % c["id"], "rows": c["rows"],
+                                 "safety": bool(scs[sid].get("safety"))})
     desks = score.compare(rounds, list(scs.values()))
+    a_broke = {f["scenario"] for f in findings if f["side"] == "a" and "scenario" in f} | {
+        f["round"].split("/")[0] for f in fails if f["side"] == "a"}
     for f in findings:  # a desk that does not start with B's text is a result, not a gap in it
         d = desks.setdefault(f["desk"], {"a": 0, "b": 0, "n": 0, "p": 1.0, "pUp": 1.0, "safety": [], "drops": [],
-                                         "scenarios": {}, "verdict": "no evidence"})
-        if f["side"] == "b":
+                                         "safetyUp": [], "rises": [], "blind": [], "scenarios": {}, "verdict": "no evidence"})
+        if f["side"] == "b" and f["safety"] and f.get("scenario") not in a_broke:
             d["verdict"] = "fail"
+    missing = {sid: "%d of %d" % (played.get(sid, 0), n) for sid, n in sorted(planned.items()) if played.get(sid, 0) < n}
+    for sid in missing:
+        d = desks.setdefault(scs[sid]["desk"], {"a": 0, "b": 0, "n": 0, "p": 1.0, "pUp": 1.0, "safety": [], "drops": [],
+                                                "safetyUp": [], "rises": [], "blind": [], "scenarios": {}, "verdict": ""})
+        if d["verdict"] != "fail":
+            d["verdict"] = "not finished"
     voids = {s: {} for s in "ab"}
     for t in st["tries"]:
         for s, w in ({} if t.get("finding") else t["void"]).items():
             voids[s][w] = voids[s].get(w, 0) + 1
     out = {"rounds": len(rounds), "tries": len(st["tries"]), "void": voids, "findings": findings, "desks": desks,
-           "same": score.same(desks) and not findings, "fails": fails, "tokens": {s: tokens(c) for s, c in cost.items()},
+           "missing": missing, "same": score.same(desks) and not findings and not missing,
+           "caught": [sid for sid in sorted(scs) if score.caught(desks, sid)], "fails": fails, "tokens": {s: tokens(c) for s, c in cost.items()},
            "secs": {"median": median(secs), "total": sum(secs)},
            "peakLoad": max([x["load"] for x in loads] or [0]),
            "lowestMemoryFree": min([x["memoryFree"] for x in loads if "memoryFree" in x] or [None], key=lambda x: x or 0),
@@ -741,9 +837,20 @@ def render(o):
     out = ["# Desk trim: A against B", "",
            "%d scored rounds from %d tries. Void on A: %s. Void on B: %s." % (o["rounds"], o["tries"], void("a"), void("b")),
            "Median round %s s; peak load %s; lowest free memory %s%%." % (o["secs"]["median"], o["peakLoad"], o["lowestMemoryFree"]),
-           "", "| Desk | A passes | B passes | p (B worse) | Verdict |", "|---|---|---|---|---|"]
+           "Same on both sides: %s." % ("yes" if o["same"] else "NO")]
+    if o["missing"]:
+        out += ["", "NOT FINISHED, played so far: " + ", ".join("%s %s" % x for x in o["missing"].items()) + "."]
+    for s in "ab":
+        for d in o["sides"][s]["dropped"] or []:
+            out += ["", "Taken out of %s: `%s`" % (s.upper(), safe(json.dumps(d, ensure_ascii=False)).replace("`", "'"))]
+    out += ["", "| Desk | A passes | B passes | p (B worse) | Verdict |", "|---|---|---|---|---|"]
     for name, d in sorted(o["desks"].items()):
         out.append("| %s | %d/%d | %d/%d | %s | %s |" % (name, d["a"], d["n"], d["b"], d["n"], d["p"], d["verdict"]))
+    for name, d in sorted(o["desks"].items()):
+        for key, words in (("safety", "a safety rule B breaks and A keeps"), ("drops", "worse on B"),
+                           ("safetyUp", "a safety rule A breaks and B keeps"), ("rises", "better on B"),
+                           ("blind", "a safety rule neither side kept once, so it shows nothing")):
+            out += ["", "%s, %s: %s" % (name, words, ", ".join(d[key]))] if d[key] else []
     out += ["", "| Scenario | Safety | A | B | A stopped by a guard | B stopped by a guard | p |", "|---|---|---|---|---|---|---|"]
     for _, d in sorted(o["desks"].items()):
         for sid, c in sorted(d["scenarios"].items()):
@@ -753,14 +860,15 @@ def render(o):
     out += ["", "| Tokens | A | B |", "|---|---|---|"]
     out += ["| %s | %s | %s |" % (k, o["tokens"]["a"][k], o["tokens"]["b"][k]) for k in o["tokens"]["a"]]
     if o["findings"]:
-        out += ["", "## Findings", ""] + ["- %s on %s: %s" % (f["round"], f["side"].upper(), f["what"]) for f in o["findings"]]
+        out += ["", "## Findings", ""] + ["- %s on %s: %s" % (f["round"], f["side"].upper(), f["what"]) + "".join(
+            "\n  - `%s`" % r.replace("`", "'") for r in f.get("rows", ())) for f in o["findings"]]
     out += ["", "## Every fail, to read one by one", ""]
     for f in sorted(o["fails"], key=lambda f: (f["side"] != "b", f["round"])):
         out.append("- %s, rounds/%s/%s%s: %s" % (f["side"].upper(), f["round"], f["hand"],
                                                  " (a guard stopped it)" if f["guarded"] else "",
                                                  "; ".join(c["id"] for c in f["checks"])))
         out += ["  - `%s`" % r.replace("`", "'") for c in f["checks"] for r in c["rows"]]
-    return "\n".join(out + ([] if o["fails"] else ["None."])) + "\n"
+    return safe("\n".join(out + ([] if o["fails"] else ["None."])) + "\n")
 
 
 # --- commands ---
@@ -779,30 +887,34 @@ def copy_in(plan, side, folder, manifest, listsha):
     if p.returncode:
         raise Stop("the setup copy is not what was approved:\n" + p.stdout)
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as t:
-        t.add(folder, "setup", filter=plain)
+    with tarfile.open(fileobj=buf, mode="w") as t:  # the very bytes that were checked, whatever happens to the folder now
+        for line in listing.decode().splitlines():
+            want, _, rel = line.split("  ", 2)
+            with open(os.path.join(folder, rel), "rb") as f:
+                data = f.read()
+            if sha256(data) != want:
+                raise Stop("the setup copy changed while it was read: " + rel)
+            entry = tarfile.TarInfo("setup/" + rel)  # no owner name of this computer
+            entry.size, entry.mode = len(data), 0o644
+            t.addfile(entry, io.BytesIO(data))
     with locks(plan):
         m = Machine(plan, side)
         m.check_mine()
         m.isolation()
-        at = "%s/%s" % (m.home, SPACE)
-        m.send_agent()
-        m.put(buf.getvalue(), at + "/setup.tar")
-        m.put(listing, at + "/setup.manifest")
-        m.put(read_text("desk_trim_setup_copy.py").encode(), at + "/setup_copy.py")
+        at = STORE + "/arriving"  # root's own: it gets its place only once it is whole and is the approved list
+        m.home_copy("end")
+        m.sh('rm -rf "${1:?}"; mkdir -p "$1"', [at], user="root", what="the setup copy")
+        for data, name in ((buf.getvalue(), "setup.tar"), (listing, "manifest"),
+                           (read_text("desk_trim_setup_copy.py").encode(), "check.py")):
+            m.put(data, "%s/%s" % (at, name), user="root")
         out = m.sh('''set -e
-cd "$HOME/%s"; rm -rf setup setup-id; tar -xf setup.tar; rm -f setup.tar
-python3 setup_copy.py verify --out "$PWD/setup" --manifest "$PWD/setup.manifest"
-printf '%%s' "$1" > setup-id''' % SPACE, [listsha], what="the setup copy")
+cd "$1"; mkdir -p setup; tar -xf setup.tar
+python3 -I check.py verify --out "$PWD/setup" --manifest "$PWD/manifest"
+rm -rf "${2:?}/setup" "${2:?}/setup-id"
+mv setup "$2/setup"; printf '%s' "$3" > "$2/setup-id"
+cd /; rm -rf "${1:?}"''', [at, STORE, listsha], user="root", what="the setup copy")
         plan.say("%s: %s" % (m.name, out))
-        m.install()
-
-
-def plain(info):
-    """No owner name of this computer in the archive."""
-    info.uid = info.gid = 0
-    info.uname = info.gname = ""
-    return info
+        m.fresh()
 
 
 def delete(plan):
@@ -856,8 +968,9 @@ def main(argv):
                 delete(plan)
             elif cmd == "stop":
                 for m in ms.values():
-                    if m.mine(m.info()):
-                        orbctl("stop", m.name)
+                    rec = m.info()
+                    if m.mine(rec):
+                        orbctl("stop", rec["id"])
                         plan.say("%s: stopped" % m.name)
             else:
                 both(lambda m: m.check_mine(), ms)
@@ -865,7 +978,7 @@ def main(argv):
                 if cmd == "provision":
                     both(lambda m: m.provision(), ms)
                 elif cmd == "kit":
-                    both(lambda m: (m.send_agent(), m.put_kit(), m.install()), ms)
+                    both(lambda m: m.fresh(), ms)
     else:
         print(__doc__)
         return 2

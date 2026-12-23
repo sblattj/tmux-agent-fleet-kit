@@ -47,8 +47,9 @@ if [ -r /proc/mounts ]; then
   shared=$(awk '$3 ~ /^(virtiofs|9p|nfs|nfs4|cifs|smb3|fuse\.sshfs|fuse\.portal)$/ && $2 !~ /^\/opt\/orbstack-guest(\/|$)/ { print $2 " (" $3 ")" }' /proc/mounts)
   [ -z "$shared" ]; say $? "no folder of the host is mounted${shared:+: $(echo "$shared" | tr '\n' ' ')}"
 else say 1 "cannot read /proc/mounts"; fi
-if command -v mac >/dev/null 2>&1 && [ "$(timeout 10 mac uname -s 2>/dev/null)" = Darwin ]; then say 1 "the mac command runs programs on the host"
-else say 0 "no working mac command"; fi
+mac=0
+for m in mac /opt/orbstack-guest/bin/mac; do [ "$(timeout 10 "$m" uname -s 2>/dev/null)" != Darwin ] || [ "$(uname -s)" = Darwin ] || mac=1; done
+[ $mac = 0 ]; say $? "no working mac command"
 if [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "${SSH_AUTH_SOCK:-}" ]; then say 1 "an ssh agent is forwarded"; else say 0 "no ssh agent"; fi
 
 # the controls: each test above can also say the opposite
