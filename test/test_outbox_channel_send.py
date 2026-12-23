@@ -234,6 +234,19 @@ class ChannelSend(LivingBase):
         self.new_message(ROOT, own=True)
         self.assertIn("by the human", self.card("r")[0])
 
+    def test_a_quiet_channel_and_a_quiet_thread_send(self):
+        """A channel read has no 30 days, so a place with only old messages was never refused."""
+        for root in (None, ROOT):
+            with self.subTest(root=root):
+                for name in ("staged.jsonl", "presses"):
+                    (self.root / name).unlink(missing_ok=True)
+                mid = "d%d" % bool(root)
+                self.put(mid, reply=root, text="Text %s\n" % root)
+                self.assertLess(int(ROOT2) / 1000, time.time() - 30 * 24 * 3600)
+                self.approve(mid)
+                self.send(mid)
+                self.assertEqual(len(self.rows("presses")), 1)
+
     # ---- a new message
 
     def test_a_new_message_stops_a_post(self):

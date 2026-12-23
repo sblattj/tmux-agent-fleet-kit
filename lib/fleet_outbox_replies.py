@@ -12,7 +12,9 @@ Where a chat can be read:
 
 What such a command prints ({thread} and {since} are filled in): one JSON object
   {"chat": "<the thread id>", "as_of": "<UTC time up to which it is complete>", "messages": [{"id", "at", "own", ...}]}
-with the chat's newest messages since {since}, at least the newest 50 when there are more. A message may name its
+with the chat's newest messages since {since}, at least the newest 50 when there are more. A read goes back 30 days; a
+card that finds nothing there with "format": "whosaid" looks once without that limit and reads from just before the
+newest message it holds. A message may name its
 "author" (a display name, as whosaid's "author" does): the card's chat line names the newest message's author (#949),
 and the name is never kept. For a Jira issue a message may also name its "text", whole (a string, or the comment's ADF
 doc): `sent N` (#979) and the read-back of a comment the desk posted through the MCP (#980) compare it with the draft.
@@ -222,6 +224,10 @@ def when(at):
     return calendar.timegm(time.strptime(got[1], "%Y-%m-%dT%H:%M:%S")) - (-off if got[2] == "-" else off)
 
 
+class Empty(Unread):
+    """A read in whosaid's format that found nothing: a quiet chat, or one whosaid doesn't hold."""
+
+
 def from_command(spec, thread, since, mid):
     """(complete up to, messages, how many there are)"""
     fields = {"thread": thread, "since": ob.iso(since)}
@@ -239,7 +245,7 @@ def from_command(spec, thread, since, mid):
             len(rows)
     # whosaid teams live exits 0 with nothing to show for a chat it doesn't hold, so an empty list proves nothing
     if not rows:
-        raise Unread("the read found no message of this chat in the last %d days" % (SPAN // 86400))
+        raise (Empty if got.get("total") == 0 else Unread)("the read found no message of this chat")
     if any(x.get("chat_id") != thread for x in rows):
         raise Unread("the read was of another chat")
     total = got.get("total")
@@ -253,6 +259,17 @@ def from_command(spec, thread, since, mid):
     except (KeyError, TypeError, ValueError, OverflowError, OSError):
         raise Unread("the read named a message without a time")
     return status.get("written_at") if isinstance(status, dict) else None, parsed, total
+
+
+def from_newest_held(spec, thread, mid):
+    """(since, complete up to, messages, how many) of a chat with nothing in SPAN: from just before the newest message
+    whosaid holds, which proves that it holds the chat. Empty again when it holds none. Older history that Teams loads
+    later is before that start, so it doesn't look like a change. The start is never later than SPAN ago: replies that
+    arrived between the two reads must not narrow what the send reads."""
+    as_of, rows, _total = from_command(spec, thread, 0, mid)
+    since = min(int(max(when(x[1]) for x in rows)) - 1, int(ob.now() - SPAN))
+    rows = [x for x in rows if when(x[1]) >= since]
+    return since, as_of, rows, len(rows)
 
 
 def from_messages(chat, since):
@@ -374,7 +391,8 @@ def read(cfg, app, binding, mid, since=None, allow_old=False):
 
 def _read(cfg, app, binding, mid, since, allow_old=False):
     how, why = source(cfg, app)
-    since = int(ob.now() - SPAN) if since is None else since
+    first = since is None  # a card's read; the send names the time its card read from
+    since = int(ob.now() - SPAN) if first else since
     if how in (None, "missing"):
         raise Unread(why)
     target = binding.get("channelTarget")
@@ -384,8 +402,15 @@ def _read(cfg, app, binding, mid, since, allow_old=False):
         raise Unread("the draft names no thread id")
     if how == "command":
         spec = cfg["replies"][app]
-        as_of, rows, total = from_command(spec, thread, since, mid) if target is None else ob.channel.rows(
-            spec, target, mid, ob.channel.ANY_AGE if allow_old else spec["max_age"])
+        if target is not None:
+            as_of, rows, total = ob.channel.rows(spec, target, mid, ob.channel.ANY_AGE if allow_old else spec["max_age"])
+        else:
+            try:
+                as_of, rows, total = from_command(spec, thread, since, mid)
+            except Empty:
+                if not first:
+                    raise
+                since, as_of, rows, total = from_newest_held(spec, thread, mid)
         age = spec["max_age"]
     else:
         as_of, rows, total = from_messages(chat, since) if how == "messages" else from_jira(cfg, thread)
