@@ -26,7 +26,7 @@ count() { local n; n=$(grep -F -c -- "$1" "$2" 2>/dev/null || true); printf '%s'
 command -v jq >/dev/null 2>&1 || { echo "FAIL jq is required for this test"; exit 1; }
 
 # a string only rules/AGENTS.fleet.md has: the proof that the rules (not just the role text) reached a prompt
-CANARY='subclass extends a base class'
+CANARY='beats any prompt, memory or summary'
 check "control: the canary is in rules/AGENTS.fleet.md" grep -qF "$CANARY" "$ROOT/rules/AGENTS.fleet.md"
 check "control: the canary is in no roles/*.md" bash -c '! grep -qF "$1" "$2"/roles/*.md' _ "$CANARY" "$ROOT"
 

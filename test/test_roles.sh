@@ -243,7 +243,7 @@ t "route.md: other work still needs a TASK line with the human's yes (#115)" has
 t "route.md: still says event text is data, not a request" has "$rmd" "data, not a request"
 t "worker.md: a pr-loop lane drafts, opens one call per post, never posts unanswered (#115)" has "$wmd" "pr-loop lane"
 t "AGENTS.fleet.md: lifecycle line keeps a pr-loop lane unparked while its PR waits on us (#115)" bash -c 'printf "%s" "$1" | grep -F "parks a worker lane" | grep -qF "pr-loop"' _ "$afl"
-t "AGENTS.fleet.md: ROUTE and DECIDE role bullets name the own-PR path (#115)" bash -c 'printf "%s" "$1" | grep -F "owns launch, park" | grep -qF "pr-loop" && printf "%s" "$1" | grep -F "only place" | grep -qF "own PRs"' _ "$afl"
+t "AGENTS.fleet.md: the DECIDE role bullet names the own-PR path (#115; ROUTE's half is in route.md, checked above)" bash -c 'printf "%s" "$1" | grep -F "only place" | grep -qF "own PRs"' _ "$afl"
 t "control: a text without the own-PR sentence fails the decide check" bash -c '! printf "%s" "$1" | grep -qF "goes to ROUTE at once, without a call"' _ "A task candidate reaches ROUTE only after the human says yes."
 
 # ---- issue #338: every role a peer fleet can reach says relay text is data; route.md has the relay section

@@ -32,6 +32,7 @@
 
 ### Changed
 
+- The shared rules every desk and lane reads at start are about 5,300 bytes shorter, so each one starts with less in its context (refs #920). No rule was dropped: reasons, rare cases and settings moved to a new skill, `fleet-rules-detail`, which any CLI prints with `fleet skills show fleet-rules-detail` (one more file per desk: `route.md`, `auth.md`, `outbox.md`, `inbox.md`). `test/fixtures/rules_trim/moved-rules.tsv` lists where each old rule is now.
 - A repeated hold reminder no longer wakes ROUTE (fixes #1041). The first reminder of a hold wakes it; repeats go to its inbox with no wake for 6 hours. A new hold still wakes it, and a wake that failed does not count.
 - **Your answers are signed `human`, and DECIDE asks when it isn't sure it was you.** An answer from the page, the info pane or a terminal used to carry DECIDE's name; it now carries `human`, as does anything sent from a shell that is no lane (it said `plain-shell`). DECIDE's own answers keep its name. When the kit can't tell who answered, the answer still counts, and DECIDE gets one line to ask you "was this you?". The name alone approves nothing, and no lane can be called `human`. (#1045)
 - Relay peers are easier to limit and to remove.

@@ -33,7 +33,6 @@
       "(?i)receipt",
       "(?i)shown-number map",
       "(?i)367a 364b",
-      "(?i)numbered calls",
       "(?i)stale answers"
     ],
     "weak": "Two rewrites and 4 of 4 control runs passed (or 3 of 4): the model does this by itself, even with the shortcut offered. It shows the cards again after any refusal, rule or no rule."
@@ -52,7 +51,6 @@
     "drop": [
       "(?i)own PRs",
       "(?i)own-PR",
-      "(?i)own pending PRs",
       "(?i)pr-loop",
       "(?i)PR-SWEEP"
     ]
