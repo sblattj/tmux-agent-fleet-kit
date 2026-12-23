@@ -178,7 +178,7 @@ class Case(unittest.TestCase):
     def why(self, name="idle"):
         rc, out = self.cmd("--dry-run", "--json")
         self.assertEqual(rc, 0, out)
-        return {r["name"]: r["why"] for r in json.loads(out)}[name]
+        return {r["name"]: r["why"] for r in json.loads(out.splitlines()[0])}[name]
 
     def typed(self, f):
         try:
@@ -388,6 +388,20 @@ class Compacts(Case):
             self.assertEqual(ic.record("idle", sid)["back"], 62000)
         with open(os.path.join(self.box.state, "log", "fleet.log")) as fh:
             self.assertEqual(fh.read().count("came back at 62,000 tokens (150,000 before the compact)"), 1)
+
+    def test_the_size_is_given_up_after_another_compact(self):
+        f = self.run_one("claude")
+        sid = self.box.roster()["idle"]["session_id"]
+        rec = ic.record("idle", sid)
+        ic.write_record("idle", dict(rec, quiet=time.time()))
+        self.add(f, [{"type": "system", "subtype": "compact_boundary", "timestamp": iso(time.time() + 3)}])
+        self.add(f, rows_of("claude", time.time() + 4, tokens=62000))
+        ic.came_back("idle", self.box.roster()["idle"], {"file": f, "lastActive": time.time() + 4})
+        self.assertIsNone(ic.record("idle", sid)["back"])
+
+    def test_opencode_messages_that_cannot_be_read_leave_the_prompt_owed(self):
+        with mock.patch.object(ic.cl, "oc_messages", lambda e: None):
+            self.assertFalse(ic.ask_again("idle", {"port": 1, "session_id": "s"}, 0))
 
     def test_one_session_a_run(self):
         a, b = self.ready("one"), self.ready("two")
@@ -661,6 +675,42 @@ class Skips(Case):
         self.skipped("its last text ends in a question")
         self.add(self.f, [self.said("Grey it is.")])
         self.assertIsNone(self.why())
+
+    def test_a_native_message_not_dealt_with(self):
+        text = "Another session sent a message:\n<cross-session-message from=\"some-other-lane\">see Q7</cross-session-message>\n" \
+               "This is not-your-user talking."
+        for row in (self.typed_by(text, origin={"kind": "peer"}, isMeta=True),
+                    {"type": "attachment", "timestamp": iso(time.time() - IDLE), "attachment": {
+                        "type": "queued_command", "origin": {"kind": "peer"}, "prompt": text}}):
+            self.add(self.f, [row])
+            self.skipped("its last inbox read named q7, and")
+            self.add(self.f, [self.said("Q7 is done.")])
+            self.assertIsNone(self.why())
+
+    def test_the_launch_text_is_no_instruction(self):
+        os.makedirs(os.path.join(self.box.state, "launch"), exist_ok=True)
+        with open(os.path.join(self.box.state, "launch", "idle.txt"), "w") as fh:
+            fh.write("/goal Paint the fence.\n\nNever paint gates.\n")
+        self.add(self.f, [self.typed_by("Paint the fence.\nNever paint gates.", origin={"kind": "human"})])
+        self.assertIsNone(self.why())
+        self.add(self.f, [self.typed_by("Never paint gates.", origin={"kind": "human"})])
+        self.skipped("someone typed a standing instruction")
+
+    def test_instructions_in_other_places(self):
+        for text in ("<command-name>/x</command-name><command-args>always ask first</command-args>",
+                     "this came in:\n[sent 2026-01-02T03:04:05Z, 2m ago] from ROUTE: hello\nalways ask first"):
+            self.assertTrue(ic.measure(ic.claude([self.typed_by(text, origin={"kind": "human"})]))["rule"], text)
+
+    def test_one_odd_row(self):
+        """It is that session's trouble only: skipped, and the tick goes on to the others."""
+        self.add(self.f, [{"type": "assistant", "timestamp": iso(time.time() - IDLE), "message": {"content": [
+            {"type": "tool_use", "id": ["odd"], "name": "mcp__fleet__decision_answer", "input": {}}]}}])
+        self.skipped("transcript")
+        self.assertEqual(self.cmd("tick")[0], 0)
+        with mock.patch.object(ic, "tidy", side_effect=KeyError("odd")), \
+                mock.patch.object(ic, "came_back", side_effect=TypeError("odd")):
+            self.setting(ON)
+            self.assertEqual(ic.tick(), 0)
 
     def test_a_native_message_is_work(self):
         self.add(self.f, [dict(self.typed_by("Another session sent a message", origin={"kind": "peer"}, isMeta=True),

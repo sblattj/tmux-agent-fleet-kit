@@ -61,14 +61,15 @@ DESK_WRITE_TOOL = re.compile(r"(?:^|__|[_.])decision_(?:answer|open|revise)$")
 DESK_READ_TOOL = re.compile(r"(?:^|__|[_.])decision_(?:list|find)$")
 OWN_TEXT = re.compile(r"^\s*(?:<local-command-|/compact\b|Caveat: The messages below)")
 OWN_COMMAND = re.compile(r"<command-name>\s*/?(?:compact|goal)\s*</command-name>")
-WROTE = re.compile(r"^\s*(?:OK|GATE)\b", re.M)  # what a desk command that wrote prints
-FAILED = re.compile(r"^\s*(?:FAIL|ERROR|Exit code|usage)\b", re.M | re.I)
+WROTE = re.compile(r"^[ \t]*(?:OK|GATE)\b", re.M)  # what a desk command that wrote prints
+FAILED = re.compile(r"^[ \t]*(?:FAIL|ERROR|Exit code|usage)\b", re.M | re.I)
 UNFINISHED = "did not finish"
 INBOX = re.compile(r"\[sent \S+Z\b[^\]\n]*\] from |^\s*\[fleet message from ")  # a message as peer_inbox prints or OpenCode gets it
-KIT_TEXT = re.compile(r"^\s*(?:\[fleet\b|\(fleet:|/goal\b|<(?:command-|local-command-|task-notification|codex_internal))")
+PEER = re.compile(r"<cross-session-message\b[^>]*>(.*)</cross-session-message", re.S)
+KIT_TEXT = re.compile(r"^\s*(?:\[(?:fleet|sent)\b|\(fleet:|/goal\b|<(?:local-command-|task-notification|codex_internal))")
 STANDING = re.compile(r"\b(?:from now on|going forward|always|never|every time|whenever|stop (?:asking|sending|doing|showing)"
                       r"|don.t ever|by default|in (?:the )?future)\b", re.I)
-REF = re.compile(r"\bq\d{2,4}\b|#\d{2,5}\b|\br\d{1,3}\b|\b[a-z][a-z0-9]+(?:-[a-z0-9]+){2,}\b")  # an id or a lane's name
+REF = re.compile(r"\bq\d{1,5}\b|#\d{2,5}\b|\br\d{1,3}\b|\b[a-z][a-z0-9]+(?:-[a-z0-9]+){2,}\b")  # an id or a lane's name
 
 
 # ---------------------------------------------------------------- what a transcript says
@@ -93,9 +94,17 @@ def own(text):
 
 def words(text, human=True):
     """[("inbox", text)] for a message of another session, [("human", text)] for what a person typed, else []."""
-    if INBOX.search(text):
-        return [("inbox", text)]
-    return [("human", text)] if human and not own(text) and not KIT_TEXT.match(text) else []
+    out = [("inbox", text)] if INBOX.search(text) else []
+    return out + ([("human", text)] if human and not own(text) and not KIT_TEXT.match(text) else [])
+
+
+def claude_words(text, origin):
+    """words() of a prompt Claude names the ORIGIN of. Another session's message has no inbox stamp; the note around it
+    is Claude's own."""
+    if origin == "peer":
+        said = PEER.search(text)
+        return [("inbox", said.group(1) if said else text)]
+    return words(text, origin == "human")
 
 
 def claude(rows):
@@ -116,7 +125,7 @@ def claude(rows):
         if r.get("type") == "attachment":  # typed or sent while a turn ran
             a = table(r.get("attachment"))
             if a.get("type") == "queued_command":
-                yield from words(text_of(a.get("prompt")), table(a.get("origin")).get("kind") == "human")
+                yield from claude_words(text_of(a.get("prompt")), table(a.get("origin")).get("kind"))
             continue
         if r.get("isMeta") is True and origin != "peer":
             continue
@@ -142,7 +151,7 @@ def claude(rows):
                 yield from words(said, False)
             if not results and not own(text_of(body)):
                 yield "in", at
-                yield from words(text_of(body), origin == "human")
+                yield from claude_words(text_of(body), origin)
 
 
 def came_in(at, text):
@@ -347,7 +356,22 @@ def unnamed(refs, text):
     return {r for r in refs if not re.search(r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(r), text)}
 
 
-def measure(events):
+def flat(text):
+    return " ".join(text.split())
+
+
+def launch_text(name):
+    """What the kit launched NAME with, as its first prompt may read: with and without the /goal in front. A brief full
+    of "never" is no instruction that someone typed, and it stays on disk."""
+    try:
+        with open(os.path.join(mesh.state_dir(), "launch", mesh._check_name(name) + ".txt"), errors="replace") as fh:
+            text = flat(fh.read())
+    except (OSError, ValueError):
+        return ()
+    return text, re.sub(r"^/\S+ ", "", text)
+
+
+def measure(events, launched=()):
     """Epochs of the last work, of the last thing DECIDE has to write down (`owed`: work that is no desk command), of its
     last desk command that writes, and of the last compact; the tokens in the context: 0 right after a compact, None when
     nothing said it. A desk command counts as one that wrote once its result says so. `called` is the last model call;
@@ -366,7 +390,7 @@ def measure(events):
             out["refs"] = set(REF.findall(e[1].lower()))
             continue
         if e[0] == "human":
-            out["rule"] = out["rule"] or bool(STANDING.search(e[1]))
+            out["rule"] = out["rule"] or bool(STANDING.search(e[1])) and flat(e[1]) not in launched
             continue
         if e[0] == "text":
             if e[1].strip():
@@ -395,12 +419,14 @@ def measure(events):
 
 def read_session(entry, f):
     """measure() of a session, or None: it can't be read."""
+    launched = launch_text(entry.get("name") or "")
     try:
         if entry.get("cli") == "opencode":
             got = cl.oc_messages({k: entry.get(k) for k in ("name", "port", "session_id", "opencodeApi")})
-            return None if got is None else measure(opencode(got))
-        return measure(READERS[entry["cli"]](cl.rows(f["file"]))) if f.get("file") else None
-    except (OSError, ValueError):
+            return None if got is None else measure(opencode(got), launched)
+        return measure(READERS[entry["cli"]](cl.rows(f["file"])), launched) if f.get("file") else None
+    except Exception as e:  # noqa: BLE001  one odd row must not end the tick for every other session
+        mesh.log("idle-compact %s: can't read its transcript (%s: %s)" % (entry.get("name"), type(e).__name__, str(e)[:200]))
         return None
 
 
@@ -668,7 +694,10 @@ def ask_again(name, entry, began):
     """Send a prompt that our compact cut off once more. False: it could not be sent, so the next run tries again."""
     try:
         lane = {k: entry.get(k) for k in ("port", "session_id", "opencodeApi")}
-        text = cut_prompt(cl.oc_messages(dict(lane, name=name)) or [], began)
+        got = cl.oc_messages(dict(lane, name=name))
+        if got is None:
+            raise ValueError("its messages can't be read")
+        text = cut_prompt(got, began)
         if text is None:
             return True
         if mesh.pause_hold(name):
@@ -719,7 +748,9 @@ def came_back(name, entry, f):
     if rec.get("result") != "compacted" or "back" in rec or (f.get("lastActive") or 0) <= rec["quiet"]:
         return
     got = read_session(entry, f)
-    if got and got["back"] and got["compact"] <= rec["quiet"]:
+    if got and got["compact"] > rec["quiet"]:
+        write_record(name, dict(rec, back=None))  # it compacted again before we looked: nobody knows any more
+    elif got and got["back"]:
         write_record(name, dict(rec, back=got["back"]))
         mesh.log("idle-compact %s: came back at %s tokens (%s before the compact)" % (
             name, cl.tokens(got["back"]), cl.tokens(rec["context"])))
@@ -835,16 +866,24 @@ def sessions():
             if isinstance(e, dict) and (e.get("status") or "live") == "live"]
 
 
+def alone(step, name, *rest):
+    """One session's trouble is not the others'."""
+    try:
+        step(name, *rest)
+    except Exception as e:  # noqa: BLE001
+        mesh.log("idle-compact %s: %s: %s" % (name, type(e).__name__, str(e)[:200]))
+
+
 def tick():
     """At most one session. Prints one line when it did something."""
     rows = [r for r in sessions() if r[2]]
     if not rows or mesh.paused() or fleet_wide():
         return 0
     for name, entry, _ in rows:
-        tidy(name, entry)
+        alone(tidy, name, entry)
     seen = facts()
-    for name, entry, limits in rows:
-        came_back(name, entry, seen.get(name) or {})
+    for name, entry, _ in rows:
+        alone(came_back, name, entry, seen.get(name) or {})
     for name, entry, limits in rows:
         if why_not(name, entry, seen.get(name) or {}, limits)[0]:
             continue
