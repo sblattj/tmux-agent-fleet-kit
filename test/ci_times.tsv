@@ -435,6 +435,7 @@ test_roles_settings.py	5.3
 test_roles_tick_hooks.py	8.7
 test_roster_lock.sh	32.5
 test_roster_lock_frozen_taker.sh	23.6
+test_roster_lock_reused_pid.sh	25.1
 test_roster_lock_takeover.sh	33.6
 test_rules_env.py	5.2
 test_rules_live.sh	0.0

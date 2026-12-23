@@ -18,6 +18,7 @@ import fcntl
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -80,9 +81,56 @@ def _read_pid(d):
         return ""
 
 
+BOOT_ID = re.compile(r"[0-9A-Fa-f-]{36}")
+_boot = None
+
+
+def _boot_id():
+    """This boot of the computer, or "" when it can't be told. The same text as roster_boot in lib/fleet_roster.sh."""
+    global _boot
+    if _boot is None:
+        got = ""
+        try:
+            with open("/proc/sys/kernel/random/boot_id") as f:
+                got = f.read().strip()
+        except OSError:
+            for cmd in ("sysctl", "/usr/sbin/sysctl"):
+                try:
+                    got = subprocess.run([cmd, "-n", "kern.bootsessionuuid"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, timeout=10, check=False).stdout.decode("utf-8", "replace").strip()
+                except (OSError, subprocess.SubprocessError):
+                    continue
+                if got:
+                    break
+        _boot = got if BOOT_ID.fullmatch(got) else ""
+    return _boot
+
+
+def _holds(d, pid):
+    """Does pid, which lock dir d names, still hold it? Every owner leaves an empty file d/boot.<pid>.<boot id>. Notes
+    for this pid that all name other boots mean the pid is a later program's, as after a power cut (#1053). No note
+    (an older kit's lock), one that names no whole boot id, or an unknown boot of our own means it holds."""
+    if not _pid_alive(pid):
+        return False
+    pre = "boot.%s." % pid
+    try:
+        notes = [n[len(pre):] for n in os.listdir(d) if n.startswith(pre)]
+    except OSError:
+        return True
+    return not notes or not _boot_id() or _boot_id() in notes or not all(BOOT_ID.fullmatch(n) for n in notes)
+
+
 def _install_pid(d):
     """Make this process the owner of lock dir d: link a complete pid file to d/pid in one exclusive step.
-    False when d/pid already exists (someone else owns d) or d is gone."""
+    False when d/pid already exists (someone else owns d) or d is gone. The boot note goes in first, so no reader
+    sees the pid without it; one an earlier boot left for this pid goes out."""
+    pre = "boot.%d." % os.getpid()
+    with contextlib.suppress(OSError):
+        for n in os.listdir(d):
+            if n.startswith(pre):
+                os.unlink(os.path.join(d, n))
+        if _boot_id():
+            open(os.path.join(d, pre + _boot_id()), "w").close()
     try:
         fd, tmp = tempfile.mkstemp(prefix="own.", dir=d)
     except OSError:
@@ -117,7 +165,7 @@ def _live_claim(d):
                 owner = f.read().strip()
         except OSError:
             continue
-        if _pid_alive(owner):
+        if _holds(d, owner):
             try:
                 os.link(c, os.path.join(d, "pid"))
             except OSError:
@@ -146,7 +194,7 @@ def _mkdir_acquire(state, timeout):
         pid = _read_pid(d)
         if pid:
             nopid_since = None
-            if not _pid_alive(pid):
+            if not _holds(d, pid):
                 claim = os.path.join(d, "claim.%d.%d" % (os.getpid(), random.randint(0, 1 << 30)))
                 try:
                     os.rename(os.path.join(d, "pid"), claim)  # only one claimer can take this pid file
