@@ -814,6 +814,75 @@ print(*got, queued())
 """ % os.path.join(self.tmp, "codex.log")))
         self.assertEqual(["queued"], queued())
 
+    def test_a_repeat_after_a_reopen_wakes_the_new_session(self):
+        for says in ("m.deliver('job', 'desk', 'a', message_id='k', wake_duplicate=True)",
+                     "m.deliver('job', 'desk', 'a', message_key='k', wake_existing=True)",
+                     "__import__('fleet_decisions').rewake('job', 'desk', 'a')",
+                     "__import__('fleet_decisions').rewake('job', 'desk', 'words no line has')"):
+            with self.subTest(says):
+                self.kill()
+                self.setUp()
+                queued = self.codex()
+                self.call("m.deliver('job', 'desk', 'a', %s='k')" % ("message_key" if "message_key" in says else "message_id"))
+                self.assertEqual(["queued"], queued())
+                self.row("desk", status="parked")
+                self.in_process("""
+m.reopen_or_heal = lambda frm, to, entry: ("reopened desk; ", dict(entry, status="live", session_id="new"), None)
+print(%s)
+""" % says)
+                self.assertEqual(["queued"] * 2, queued())
+
+    def test_a_late_acp_answer_covers_only_the_lines_before_it(self):
+        self.codex()
+        self.row("desk", transport="acp")
+        self.assertEqual("1 1", self.in_process("""
+import fleet_acp_host
+def request(to, msg, timeout):  # the host queued it; its answer comes after the agent read, and after one more line
+    with open(m._cursor_path("desk"), "w") as f:
+        f.write("1")
+    m._append_line(m._inbox_path("desk"), m.json.dumps({"id": "b", "at": m.now(), "from": "x", "text": "L2"}))
+    return {"ok": True, "queued": 1}
+fleet_acp_host.request = request
+m.acp_alive = lambda name: True
+m.deliver("job", "desk", "L1")
+print(m._woken("desk"), m._wake_needed("desk")[0])
+"""))
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes anywhere")
+    def test_a_wake_folder_it_cannot_write_to_costs_no_wake(self):
+        queued = self.codex()
+        folder = os.path.join(self.state, "wake")
+        os.makedirs(folder, exist_ok=True)
+        os.chmod(folder, 0o555)
+        try:
+            self.send("desk", "L1")
+        finally:
+            os.chmod(folder, 0o755)
+        self.assertEqual(["queued"], queued())
+
+    def test_senders_that_mark_at_the_same_time_keep_the_highest_count(self):
+        self.codex()
+        self.assertEqual("40", self.in_process("""
+import threading
+for n in range(40):
+    m._append_line(m._inbox_path("desk"), m.json.dumps({"id": str(n), "at": m.now(), "from": "x", "text": "t"}))
+read, other, real = threading.Event(), threading.Event(), m._woken
+def woken(to):
+    got = real(to)
+    if threading.current_thread() is older and not read.is_set():
+        read.set()
+        other.wait(1)  # the newer mark lands here when nothing keeps the two apart
+    return got
+m._woken = woken
+older = threading.Thread(target=lambda: m.mark_woken("desk", 1))
+older.start()
+read.wait(20)
+m.mark_woken("desk", 40)
+other.set()
+older.join(20)
+print(real("desk"))
+"""))
+
     def test_a_native_line_near_the_end_of_an_older_retry_is_still_woken_for(self):
         for read in (False, True):
             with self.subTest(read=read):

@@ -1126,8 +1126,7 @@ def acp_wake(frm, to, text, entry):
         return "acp socket", False, "no ACP host for %s: %s" % (to, e)
     except (OSError, ValueError) as e:  # it was asked and gave no answer in time
         return "acp socket", False, "no ACP host answer for %s: %s; the prompt %s" % (to, e, MAYBE_SENT)
-    if ans.get("ok"):
-        mark_woken(to)
+    if ans.get("ok"):  # the caller marks what it covers: a line may have come while the host was slow to answer
         return "acp socket", True, "queued %s" % ans.get("queued")
     return "acp socket", False, ans.get("error") or "host refused"
 
@@ -1195,8 +1194,7 @@ def wake(frm, to, text, entry, line=""):
         return _wake_once(frm, to, text, entry)
     with _ChannelLock(to, shared=True):
         # a waker may have woken for it since the caller wrote it: while the lane came back, or other lanes were woken
-        if line is not None and (woken_for(to, line) if line else
-                                 _read_lines(_inbox_path(to)) and not any(_wake_needed(to)[:2])):
+        if line is not None and wake_landed(to, line):
             return "none", True, "skipped (its waker got there first); nothing sent"
         return _wake_once(frm, to, text, entry)
 
@@ -2166,8 +2164,12 @@ class _ChannelLock(object):
         self.shared, self.f = shared, None
 
     def __enter__(self):
-        _ensure_write_dir(self.path)
-        self.f = open(self.path, "a")
+        try:
+            _ensure_write_dir(self.path)
+            self.f = open(self.path, "a")
+        except OSError as e:  # a folder it can't write to must not cost the lane its wake
+            log("wake lock %s: %s; going on without it" % (self.path, e))
+            return self.shared
         end = time.time() + (self.WAIT if self.shared else 0)
         while True:
             try:
@@ -2179,7 +2181,8 @@ class _ChannelLock(object):
                 time.sleep(0.05)
 
     def __exit__(self, *exc):
-        self.f.close()
+        if self.f:
+            self.f.close()
         return False
 
 
@@ -3029,9 +3032,9 @@ def mark_woken(to, upto=None):
     try:
         path = _woken_path(to)
         _ensure_write_dir(path)
-        with open(path + ".tmp", "w") as f:
-            f.write(str(max(upto, _woken(to))))
-        os.replace(path + ".tmp", path)
+        with open(path + ".lock", "a") as lk:  # senders that share a lane's channel mark at the same time
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            _atomic_write(path, str(max(upto, _woken(to))))
     except OSError as e:
         log("mark_woken %s: %s" % (to, e))
     if not _waiting(to):
@@ -4123,6 +4126,13 @@ def woken_for(to, message_id):
     return False
 
 
+def wake_landed(to, line):
+    """woken_for() for a caller that may not know the line's id (""): then, does no line in the inbox wait for a wake?"""
+    if line:
+        return woken_for(to, line)
+    return bool(_read_lines(_inbox_path(to))) and not any(_wake_needed(to)[:2])
+
+
 def native_reply(frm, to, ts, typed):
     """deliver()'s result when a Claude -> Claude send rides SendMessage. The receiving lane sees only the SendMessage
     text, so it asks for the row's own send time up front (#776). typed: the target's pane may get a typed pointer."""
@@ -4261,7 +4271,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     if not entry:
         log("deliver %s -> %s queued (no live lane)" % (frm, to))
         return "queued (no live lane): %s -> %s" % (frm, to)
-    prefix, line = "", None if again and woken_for(to, msg_id) else msg_id  # None: a new session is told again
+    prefix, woken = "", woken_for(to, msg_id)  # before a reopen, whose new session never saw that wake
     if entry.get("status") in ("parked", "done") or is_stopped:
         if quiet:
             why = "stopped" if is_stopped else entry.get("status")
@@ -4291,7 +4301,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
         if steps is not None:
             steps["wake"] = True
         return "delivered %s -> %s (inbox already written; its wake has landed)" % (frm, to)
-    how, ok, detail = wake(frm, to, text, entry, line)
+    how, ok, detail = wake(frm, to, text, entry, None if woken and prefix else msg_id)
     if steps is not None:
         steps["wake"] = bool(ok and not detail.startswith("deferred"))
     log("deliver %s -> %s wake=%s ok=%s %s" % (frm, to, how, ok, detail))
