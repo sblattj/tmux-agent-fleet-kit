@@ -1972,7 +1972,7 @@ On a brand-new Mac:
    ```bash
    curl -fsSL .../bootstrap.sh | bash -s -- --human "Alex Lee" --github-user alexlee --yes
    ```
-3. Sign in to Claude Code once (`claude`), then rerun the same line: a rerun changes nothing that is already set up, and finishes what a first run could not.
+3. In a new terminal window, sign in to Claude Code once (`claude`), then start the desks: `fleet desks up --cli claude`. Bootstrap's last lines say so when Claude Code is not signed in yet: it skips the desks and exits 0 when nothing else needs fixing. Rerunning the same curl line works too: it changes nothing that is already set up, and finishes what a first run could not.
 
 On a Mac where Homebrew belongs to another account (#1038), such as a second, standard user, skip step 1. Bootstrap finds that Homebrew in `/opt/homebrew` or `/usr/local`, even when it is not on PATH, uses its programs, and never installs into it:
 
@@ -2015,8 +2015,8 @@ Bootstrap requires a working Python 3.9 or newer as `python3` on PATH before it 
    A second run finds the blocks and adds nothing. If `~/.zshenv` is a symlink, or looks managed by a dotfiles tool (chezmoi, yadm, stow, home-manager, nix-darwin, "managed by", "do not edit"), it prints the line for you to add and leaves the file alone. With a non-zsh login shell it prints the line too.
 7. Tools: `install/tools.sh`, the public companion tools from their public releases (`FLEET_BOOTSTRAP_TOOLS` names another module, `--no-tools` skips it; `--browser` and `--whosaid-full` are handed to it). Without the module it warns and goes on.
 8. With `--pubkey`, appends the phone's key to `~/.ssh/authorized_keys` (`fleet remote add-key`).
-9. Brings the desks up once, the same way every installer ends: `fleet desks up --cli <first CLI found>` (`--no-desks` or `FLEET_NO_DESKS=1` skips it).
-10. `fleet doctor install`, read-only, last (in a dry run too). Bootstrap exits 1 when the doctor, the tools module or an installer reports a problem; each finding names its fix.
+9. Brings the desks up once, the same way every installer ends: `fleet desks up --cli <first CLI found>` (`--no-desks` or `FLEET_NO_DESKS=1` skips it). When Claude Code is not signed in, it skips the desks and the last lines name the next step.
+10. `fleet doctor install`, read-only, last (in a dry run too). Bootstrap exits 1 when the doctor, the tools module or an installer reports a problem; each finding names its fix. A missing Claude Code sign-in alone exits 0.
 
 **The sudo half** never runs here, and a new person who only works at the Mac needs none of it: it is for phone access. Bootstrap writes `~/.local/state/fleet/bootstrap-root.sh` (`fleet remote root-script FILE`) and prints the line to run it:
 
@@ -2534,7 +2534,7 @@ fleet auto off [watch|learn|listen|all] [--for 2h] [--why TEXT]   stop the autom
 fleet auto on [watch|learn|listen|all]                            back on now
 fleet auto status [--json]                                 WATCH auto: off (since 14:02, back on at 16:02)
 fleet auto off kiro-usage                                  stop the schedule's Kiro /usage reading (not part of `all`)
-fleet desks status                                         each desk live or down, plus WATCH/LEARN/LISTEN auto
+fleet desks status                                         each desk live, stuck or down, plus WATCH/LEARN/LISTEN auto
 ```
 
 WATCH and LISTEN are on by default. LEARN follows the lessons switch, which is off by default: it mines sources only after

@@ -165,6 +165,27 @@ out=$(BS --yes --github-user 'bad user!'); rc=$?
 t "an invalid GitHub user is refused with exit 2" test "$rc" = 2
 t "...before anything is written" test ! -e "$H/.config/fleet/rules.env"
 
+# ============================================== (5b) Claude Code not signed in yet (issue #1049)
+# claude_says LOGGED-IN RC: the installed fake claude answers `claude auth status` like the real one
+claude_says() { printf '#!/bin/sh\necho "claude $*" >> "$STUBLOG"\ncase "$1 $2" in "auth status") echo "{\\"loggedIn\\": %s}"; exit %s ;; esac\nexit 0\n' "$1" "$2" > "$BREW/bin/claude"; }
+DS() { B /bin/bash "$ROOT/bootstrap.sh" --yes "$@" 2>&1; }  # with the desks step
+newhome signin; clear_brew; out=$(BS --yes); claude_says false 1; : > "$LOG"
+out=$(DS); rc=$?
+t "signed out: bootstrap exits 0" test "$rc" = 0
+t "signed out: no desk is started" bash -c '! grep -q "^fleet desks up" "$1"' _ "$LOG"
+printf '%s\n' "$out" | tail -3 > "$T/last3"
+t "signed out: the last three lines are the next step" bash -c 'sed -n 1p "$1" | grep -q "^==> next: sign in to Claude Code" && sed -n 2p "$1" | grep -q "1. open a new terminal window .* run: claude " && sed -n 3p "$1" | grep -q "2. .* run: fleet desks up --cli claude$"' _ "$T/last3"
+t "signed out: the doctor still runs" grep -qx 'fleet doctor install' "$LOG"
+out=$(DOCTOR_RC=1 DS); rc=$?
+t "signed out and a doctor finding: exit 1, the next step still last" bash -c '[ "$1" = 1 ] && printf "%s\n" "$2" | tail -1 | grep -qF "fleet desks up --cli claude"' _ "$rc" "$out"
+: > "$LOG"; out=$(DS --cli codex); rc=$?
+t "signed out, desks on codex: started as before" grep -qx 'fleet desks up --cli codex' "$LOG"
+claude_says true 0; : > "$LOG"; out=$(DS); rc=$?
+t "signed in: the desks start as before, exit 0" bash -c '[ "$1" = 0 ] && grep -qx "fleet desks up --cli claude" "$2"' _ "$rc" "$LOG"
+t "signed in: no sign-in line" bash -c '! printf "%s" "$1" | grep -q "sign in to Claude Code"' _ "$out"
+printf '#!/bin/sh\nexit 1\n' > "$BREW/bin/claude"; : > "$LOG"; out=$(DS)
+t "can't tell: the desks are tried as before" grep -qx 'fleet desks up --cli claude' "$LOG"
+
 # ============================================== (6) dry run writes nothing
 newhome dry; clear_brew; : > "$LOG"; before=$(tree_sum "$H"); bb=$(tree_sum "$BREW")
 out=$(BS --dry-run --yes --human "Alex Example" --github-user alex-example --codex --orbstack); rc=$?

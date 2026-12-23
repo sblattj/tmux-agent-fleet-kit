@@ -2620,7 +2620,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
 
 ### fleet desks status (bin/fleet-desks, issue #142)
 - `fleet desks status`: read-only, any role (bin/fleet skips the role guard for it). One line per desk, ROUTE DECIDE
-  AUTH WATCH LEARN BROWSE LISTEN: `live (pane %N)`, `down` (roster pane gone), `not in roles.toml desks` or `not launched` (OUTBOX gets
+  AUTH WATCH LEARN BROWSE LISTEN: `live (pane %N)`, `stuck (pane %N): ...`
+  (its first prompt was never submitted, #1050: lib/fleet_first_prompt.py), `down` (roster pane gone), `not in roles.toml desks` or `not launched` (OUTBOX gets
   a line like every desk since issue #230; INBOX, issue #345, `not launched (opt-in: name it in desks, or desks up --only INBOX)`); WATCH, LEARN and LISTEN add
   `auto: on` or `auto: off (since HH:MM[, back on at HH:MM])` from `fleet auto`.
 

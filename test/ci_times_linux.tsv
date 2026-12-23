@@ -669,3 +669,5 @@ test_start_at_sign_in_relay.py	6.0
 test_decide_task_revised.py	44.00
 test_outbox_channel_send.py	91.5
 test_outbox_teams_channel.py	20.9
+test_first_start_sign_in.sh	150.0
+test_first_prompt_snapshot.py	1.0

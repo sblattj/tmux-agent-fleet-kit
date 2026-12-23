@@ -45,6 +45,8 @@
 #                not just its MCP package from PyPI (the default). Also FLEET_WHOSAID_FULL=1
 # --no-desks     skip step 9 (also FLEET_NO_DESKS=1)
 # --cli C        the CLI the desks run on (default: the first one found, in the order above)
+# Claude Code not signed in yet (issue #1049): step 9 is skipped, the last lines say to sign in and which command starts
+#   the desks, and the exit code stays 0 when nothing else needs fixing.
 # --pubkey K     an ssh public key (or a file holding one) to authorize for the phone
 # Piped from curl there is no checkout: the kit is cloned to $FLEET_KIT_DIR (default ~/.local/share/tmux-agent-fleet-kit)
 # from $FLEET_KIT_REPO at its newest vX.Y.Z release tag ($FLEET_KIT_REF picks another), and that clone's bootstrap.sh
@@ -385,10 +387,13 @@ fleet_bootstrap() {
 
   # ---- 9. desks (install/common.sh fc_desks_up runs the same command at the end of every installer)
   fb_step "9/10 desks"
+  local signed=0 signin=0
   [ -n "$cli" ] || cli=${found[0]:-}
   if [ "$nodesks" = 1 ]; then fb_ok "skipped (--no-desks)"
   elif [ -z "$cli" ]; then fb_warn "no agent CLI found, so no desks; rerun once one is installed"
   elif [ "$dry" = 1 ]; then fb_plan "would run: $fleet desks up --cli $cli"
+  elif [ "$cli" = claude ] && { signed=0; python3 "$kit/lib/fleet_first_prompt.py" signed-in "${FLEET_CLAUDE_BIN:-claude}" || signed=$?; [ "$signed" = 1 ]; }; then
+    signin=1; fb_ok "skipped: Claude Code is not signed in yet, and a desk can't start before that (the last lines say what to do)"
   else
     echo "    running: $fleet desks up --cli $cli"
     "$fleet" desks up --cli "$cli" || { fb_warn "fleet desks up failed; rerun: fleet desks up --cli $cli"; bad=1; }
@@ -418,6 +423,11 @@ fleet_bootstrap() {
   if "$fleet" doctor install 2>&1 | sed 's/^/    /'; [ "${PIPESTATUS[0]}" = 0 ]; then fb_ok "doctor: nothing to fix"
   else fb_warn "doctor has findings (above); each names its fix"; bad=1; fi
   if [ "$dry" = 1 ]; then fb_step "dry run: nothing changed"; elif [ "$bad" = 0 ]; then fb_step "done"; else fb_step "done, with warnings above"; fi
+  if [ "$signin" = 1 ]; then  # issue #1049: the last thing on the screen
+    fb_step "next: sign in to Claude Code, then start the desks"
+    echo "    1. open a new terminal window (this one can't find fleet yet) and run: claude   (sign in, answer its first questions, then /exit)"
+    echo "    2. in that window run: fleet desks up --cli $cli"
+  fi
   return $bad
 }
 

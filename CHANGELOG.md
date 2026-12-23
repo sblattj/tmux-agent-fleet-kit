@@ -48,6 +48,8 @@
 - A message whosaid says it posted two or more times is recorded as sent and never sent again (refs #1047). The kit did not know whosaid's real wording for it, so such a draft waited as delivery unclear. The draft list, `fleet outbox status`, the info pane (`SENT x2`) and DECIDE's line all say how many times it went out and to delete the extra copies.
 - The draft list no longer says "ready: the human's send N" when the card says it can't be sent yet, for example a chat that can't be read (refs #1047). `fleet outbox status`, `tell`, the draft counts and the info pane agree with the card.
 - A Teams chat with no message in the last 30 days can be approved for `send N`. Before, its card said the chat couldn't be read, every time. The card now reads from just before the newest message whosaid holds for it, and a new, edited or removed message still stops the send. A chat whosaid holds no message of stays refused.
+- Setup on a new computer says to sign in to Claude Code (fixes #1049). When it is not signed in, `fleet bootstrap` and `install/claude.sh` skip the desks instead of waiting 90 seconds for one that can't start, and end with the next step: run `claude`, sign in, then `fleet desks up --cli claude`. A missing sign-in alone exits 0. A lane that starts on Claude Code's first-start or sign-in screen is stopped at once with an error that names the screen.
+- A desk stuck on Claude Code's first-start screen no longer counts as running (fixes #1050). `fleet ls`, `fleet desks status` and `fleet desk-view` say `stuck`, and `fleet doctor install` has a finding for it. `fleet desks up` names the desk and starts it again once Claude Code is signed in; until then it exits 1 with the command to run.
 
 ### Tests
 

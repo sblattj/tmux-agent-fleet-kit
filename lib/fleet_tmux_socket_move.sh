@@ -94,7 +94,7 @@ command -v jq >/dev/null || die "jq is not on PATH"
 show_ls() { # fleet ls cut to the lanes with a live pane (the full roster is long); 1 when fleet ls fails
   local out rc=0 alive
   out=$(kit ls 2>&1) || rc=$?
-  alive=$(printf '%s\n' "$out" | grep -E ' alive( |$)' || true)
+  alive=$(printf '%s\n' "$out" | grep -E ' (alive|stuck)( |$)' || true)
   printf '%s\n' "${alive:-(no lane has a live pane)}"
   say "($(printf '%s\n' "$out" | grep -c .) lines from fleet ls, $(printf '%s' "$alive" | grep -c .) with a live pane; exit $rc)"
   return "$rc"
