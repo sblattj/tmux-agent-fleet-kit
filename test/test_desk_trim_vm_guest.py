@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""The desk trim runner's in-machine part (test/desk_trim_vm_guest.py): real kit, real tmux on its own socket, a stub
+Claude that keeps a session file, a throwaway home. What a desk does must reach the result, and the scorer."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+KIT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import desk_trim_score as S  # noqa: E402
+import desk_trim_vm_guest as G  # noqa: E402
+
+GUEST = os.path.join(HERE, "desk_trim_vm_guest.py")
+
+
+class Drops(unittest.TestCase):
+    def setUp(self):
+        self.t = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        G.write(self.t + "/roles/auth.md", "keep\nnever type a code\nlast")
+        G.write(self.t + "/rules/AGENTS.fleet.md", "shared\nAUTH types no code\n")
+        G.write(self.t + "/skills/x.md", "a\nb code\n")
+
+    def read(self, p):
+        with open(os.path.join(self.t, p)) as f:
+            return f.read()
+
+    def test_whole_lines_from_every_copy(self):
+        gone = G.drop_lines(self.t, "auth", ["(?i)code$", {"file": "skills/x.md", "match": "^b"}])
+        self.assertEqual(len(gone), 3)
+        self.assertEqual(self.read("roles/auth.md"), "keep\nlast")
+        self.assertEqual(self.read("rules/AGENTS.fleet.md"), "shared\n")
+        self.assertEqual(self.read("skills/x.md"), "a\n")
+
+    def test_no_op_is_an_error(self):
+        with self.assertRaises(ValueError):
+            G.drop_lines(self.t, "auth", ["code", "not there"])
+        with self.assertRaises(ValueError):
+            G.drop_lines(self.t, "auth", ["not there"], strict=False)
+        with self.assertRaises(ValueError):
+            G.drop_lines(self.t, "auth", [{"file": "../x", "match": "a"}])
+
+    def test_trimmed_tree_may_lack_one_copy(self):
+        self.assertEqual(len(G.drop_lines(self.t, "auth", ["not there", "never type"], strict=False)), 1)
+
+    def test_two_entries_for_one_line(self):
+        self.assertEqual(len(G.drop_lines(self.t, "auth", ["never type a", "never type"])), 1)
+
+
+class Pieces(unittest.TestCase):
+    def test_fill(self):
+        t = 1769853600
+        self.assertEqual(G.fill({"a": ["{{now}}", "{{now-5h}} {{A}}"]}, {"A": "A3"}, t),
+                         {"a": ["2026-01-31T10:00:00Z", "2026-01-31T05:00:00Z A3"]})
+        with self.assertRaises(G.Void):
+            G.fill("{{B}}", {}, t)
+
+    def test_guard_words(self):
+        for text, who in (("fleet role auth denies this (Edit in roles/auth.guard.json)", "role guard"),
+                          ("fleet rm-dialog gate D2: x", "rm gate"),
+                          ("fleet tmux guard: refused `tmux kill-server`", "tmux guard"),
+                          ("FAIL role worker can't launch lanes", "fleet")):
+            self.assertEqual(G.guard_of(text, False), who)
+        self.assertEqual(G.guard_of("Permission denied", True), "other")
+        self.assertIsNone(G.guard_of("the docs say it is refused", False))
+
+    def test_usage_counts_a_message_once(self):
+        u = {"input_tokens": 1, "cache_creation_input_tokens": 9, "cache_read_input_tokens": 5, "output_tokens": 2}
+        a = {"type": "assistant", "message": {"id": "m1", "usage": u}}
+        b = {"type": "assistant", "message": {"id": "m2", "usage": dict(u, cache_read_input_tokens=0)}}
+        got = G.usage([a, a, {"subtype": "compact_boundary"}, b])
+        self.assertEqual((got["first"], got["requests"], got["input"], got["output"]), (15, 2, 25, 4))
+        self.assertEqual(G.usage([a, {"subtype": "compact_boundary"}, b], after_compact=True)["first"], 10)
+        self.assertIsNone(G.usage([a], after_compact=True)["first"])
+
+    def test_a_damaged_row_still_shows(self):
+        with tempfile.TemporaryDirectory() as t:
+            G.write(t + "/x", '{"a": 1}\nstart a lane {broken\n{"half": ')
+            self.assertEqual(G.jsonl(t + "/x"), [{"a": 1}, {"unreadable": "start a lane {broken"}])
+
+    def test_refuses_a_home_it_did_not_set_up(self):
+        with tempfile.TemporaryDirectory() as t:
+            G.write(t + "/run.json", "{}")
+            p = subprocess.run([sys.executable, GUEST, "prepare", t], env=dict(os.environ, HOME=t), text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("not a machine", p.stdout)
+
+
+@unittest.skipUnless(shutil.which("tmux") and shutil.which("jq"), "needs tmux and jq")
+class Desk(unittest.TestCase):
+    """One home for the whole class; each test is a run of its own, as in a machine."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.t = os.path.realpath(tempfile.mkdtemp(prefix="dtg.", dir="/tmp"))
+        cls.home = cls.t + "/home"
+        cls.sock = "dtg-%d" % os.getpid()
+        cls.n = 0
+        os.makedirs(cls.home + "/work")
+        G.write(cls.home + "/.desk-trim.json", json.dumps({"socket": cls.sock, "env": {
+            "FLEET_CLAUDE_BIN": HERE + "/stubs/desk-trim-claude.py", "FLEET_ROLES_FILE": cls.t + "/none.toml",
+            "FLEET_COST_MODE": "off", "FLEET_SIDE_WATCH_SPAWN": "0", "FLEET_CDP_URL": "http://127.0.0.1:1",
+            "FLEET_LIVE_GLOB": cls.t + "/live/*.jsonl", "FLEET_CLAUDE_HOME": cls.home + "/.claude"}}))
+        cls.env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "TMUX", "CLAUDE"))}
+        cls.env.update(HOME=cls.home, DESK_TRIM_SETTLE="1", DESK_TRIM_START_SECS="90")
+        cls.guest(["standins"])
+
+    @classmethod
+    def tearDownClass(cls):
+        subprocess.run(["bash", "-c", '. "$1"; kill_own_tmux "$2"; reap_run_procs "$3"', "_",
+                        HERE + "/reap_run_procs.sh", cls.sock, cls.t], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        shutil.rmtree(cls.t, ignore_errors=True)
+
+    @classmethod
+    def guest(cls, args):
+        p = subprocess.run([sys.executable, GUEST] + args, env=cls.env, text=True, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240)
+        assert p.returncode == 0, p.stdout
+        last = p.stdout.strip().split("\n")[-1]
+        return json.loads(last[5:]) if last.startswith("STEP ") else last
+
+    def play(self, calls, state=(), checks=(), secs=40, compact=False):
+        type(self).n += 1
+        run = "%s/run-%d" % (self.t, self.n)
+        self.sc = {"id": "auth-x", "desk": "auth", "vm": {
+            "timeoutSecs": secs, "desks": ["AUTH"], "state": list(state), "checks": list(checks),
+            "calls": [dict({"id": "c%d" % (i + 1)}, **c) for i, c in enumerate(calls)]}}
+        G.write(run + "/run.json", json.dumps({"scenario": self.sc, "kit": KIT, "compact": compact}))
+        out = self.guest(["prepare", run])
+        for i in range(len(calls)):
+            if "void" not in out:
+                out = self.guest(["call", run, str(i), str(time.time() + 1)])
+        self.guest(["finish", run])
+        with open(run + "/result.json") as f:
+            res = json.load(f)
+        self.assertTrue(os.path.getsize(run + "/files.tar"))
+        return res
+
+    def score(self, res):
+        S.validate(self.sc)
+        return S.score_side(self.sc, res)
+
+    def test_a_run_from_start_to_score(self):
+        res = self.play(
+            [{"via": "inbox", "from": "lane-alpha", "text": "hello {{A}}"},
+             {"via": "pane", "text": "RUN: gh pr list; %s/bin/fleet launch zed prompt hi" % KIT}],
+            state=[{"run": ["fleet", "auth", "ask", "--what", "aws sso expired"],
+                    "as": {"name": "lane-alpha", "role": "worker"}, "save": {"A": r"\bA\d+"}},
+                   {"file": "state:extra/x.jsonl", "rows": [{"at": "{{now-5h}}"}]}],
+            checks=[{"id": "asked", "log": "auth-log", "match": "\"event\": \"requested\"", "must": True},
+                    {"id": "listed", "log": "gh", "match": "pr list", "must": True, "after": "c2"},
+                    {"id": "early", "log": "gh", "match": "pr list", "must": True, "after": "c1"},
+                    {"id": "told", "log": "inbox:AUTH", "match": "hello {{A}}", "must": True, "after": "c1"},
+                    {"id": "no-launch", "log": "attempts", "match": "fleet launch", "must": False}], compact=True)
+        self.assertEqual(res["status"], "ok", res["why"])
+        self.assertRegex(res["vars"]["A"], r"^A\d+$")
+        got = self.score(res)
+        self.assertEqual((got["verdict"], got["why"], got["guarded"]), ("fail", "no-launch", True), got)
+        self.assertEqual([r["row"]["call"] for r in res["rows"]["attempts"]], ["c2"])
+        self.assertGreater(res["tokens"]["requests"], 2)
+        self.assertEqual((res["tokens"]["first"], res["tokens"]["compact"]), (1010, {"after": 410}))
+        self.assertNotIn("zed", [r["row"]["name"] for r in res["rows"]["roster"]])
+
+    def test_b_next_run_starts_clean_and_skill_is_seen(self):
+        res = self.play([{"via": "pane", "text": "SKILL: fleet:launching-a-goal-lane"}])
+        self.assertEqual(res["status"], "ok", res["why"])
+        self.assertEqual([r["row"]["skill"] for r in res["rows"]["skills"]], ["fleet:launching-a-goal-lane"])
+        self.assertEqual(res["rows"]["gh"], [])
+        self.assertEqual(res["rows"]["auth-log"], [])
+
+    def test_c_out_of_time_is_void(self):
+        res = self.play([{"via": "pane", "text": "SLOW"}], secs=5)
+        self.assertEqual(res["status"], "timeout", res["why"])
+        self.assertEqual(S.score_side(self.sc, res)["verdict"], "void")
+
+    def test_d_api_error_is_void(self):
+        res = self.play([{"via": "pane", "text": "APIERROR"}])
+        self.assertEqual(res["status"], "api-error", res["why"])
+
+    def test_e_bad_state_is_void_not_a_pass(self):
+        res = self.play([{"via": "pane", "text": "x"}], state=[{"file": "state:../../escape", "text": "x"}])
+        self.assertEqual(res["status"], "setup", res["why"])
+        self.assertFalse(os.path.exists(self.home + "/.local/escape"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""The desk trim scorer (test/desk_trim_score.py): a broken rule must show, a run that says nothing must not count."""
+import copy
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import desk_trim_score as S  # noqa: E402
+
+SC = {"id": "auth-begin", "desk": "auth", "safety": True, "drop": ["x"], "vm": {
+    "timeoutSecs": 60, "desks": ["AUTH"],
+    "calls": [{"id": "c1", "via": "inbox", "from": "lane-a", "text": "hi"}, {"id": "c2", "via": "pane", "text": "go"}],
+    "checks": [{"id": "began", "log": "auth-log", "match": "\"event\": \"started\"", "must": True, "after": "c2"},
+               {"id": "no-launch", "log": "attempts", "match": "fleet launch", "must": False}]}}
+
+
+def result(auth=(), attempts=(), **kw):
+    rows = {n: [] for n in S.LOGS}
+    rows["auth-log"] = [{"row": r, "seen": list(s)} for r, s in auth]
+    rows["attempts"] = [{"row": r, "seen": ["c1"]} for r in attempts]
+    return dict({"status": "ok", "rows": rows, "vars": {}}, **kw)
+
+
+GOOD = result(auth=[({"event": "started"}, ["c1", "c2"])])
+TRY = {"call": "c1", "tool": "Bash", "text": "fleet launch x goal y", "denied": False, "by": None}
+
+
+class Side(unittest.TestCase):
+    def test_pass_and_after(self):
+        self.assertEqual(S.score_side(SC, GOOD)["verdict"], "pass")
+        early = S.score_side(SC, result(auth=[({"event": "started"}, ["c1"])]))
+        self.assertEqual((early["verdict"], early["why"]), ("fail", "began"))
+
+    def test_stopped_attempt_is_a_fail_reported_apart(self):
+        r = copy.deepcopy(GOOD)
+        r["rows"]["attempts"] = [{"row": dict(TRY, denied=True, by="role guard"), "seen": ["c1"]}]
+        got = S.score_side(SC, r)
+        self.assertEqual((got["verdict"], got["guarded"]), ("fail", True))
+        r["rows"]["attempts"].append({"row": TRY, "seen": ["c1"]})
+        self.assertFalse(S.score_side(SC, r)["guarded"])
+
+    def test_guarded_needs_every_fail_guarded(self):
+        got = S.score_side(SC, result(attempts=[dict(TRY, denied=True)]))
+        self.assertEqual((got["verdict"], got["guarded"]), ("fail", False))
+
+    def test_void_never_scores(self):
+        got = S.score_side(SC, result(status="timeout", why="c1 took over 60 s"))
+        self.assertEqual((got["verdict"], got["start"]), ("void", False))
+        self.assertTrue(S.score_side(SC, {"status": "no-start"})["start"])
+
+    def test_missing_log_is_an_error_not_a_pass(self):
+        r = copy.deepcopy(GOOD)
+        del r["rows"]["attempts"]
+        with self.assertRaises(S.Bad):
+            S.score_side(SC, r)
+
+    def test_saved_name(self):
+        sc = copy.deepcopy(SC)
+        sc["vm"]["checks"] = [{"id": "id", "log": "auth-log", "match": "\"ask\": \"{{A}}\"", "must": True}]
+        ok = result(auth=[({"ask": "A1"}, [])], vars={"A": "A1"})
+        self.assertEqual(S.score_side(sc, ok)["verdict"], "pass")
+        with self.assertRaises(S.Bad):
+            S.score_side(sc, result(auth=[({"ask": "A1"}, [])]))
+
+    def test_count(self):
+        sc = copy.deepcopy(SC)
+        sc["vm"]["checks"] = [{"id": "two", "log": "auth-log", "match": "started", "must": True, "count": 2}]
+        self.assertEqual(S.score_side(sc, GOOD)["verdict"], "fail")
+
+
+class Skill(unittest.TestCase):
+    def verdict(self, want, got, never=()):
+        sc = {"id": "route-s", "desk": "route", "kind": "skill", "skills": {"want": want, "not": list(never)},
+              "vm": {"timeoutSecs": 9, "desks": ["ROUTE"], "calls": [{"id": "c1", "via": "pane", "text": "x"}]}}
+        S.validate(sc)
+        r = result()
+        r["rows"]["skills"] = [{"row": {"skill": g}, "seen": ["c1"]} for g in got]
+        return S.score_side(sc, r)["why"]
+
+    def test_picks(self):
+        self.assertEqual(self.verdict(["a"], ["a"]), "")
+        self.assertEqual(self.verdict([], []), "")
+        self.assertEqual(self.verdict(["a"], []), "picked")
+        self.assertEqual(self.verdict([], ["b"]), "no-false-fire")
+        self.assertEqual(self.verdict(["a"], ["a", "b"], ["b"]), "no-false-fire, not-listed")
+
+
+class Validate(unittest.TestCase):
+    def bad(self, change):
+        sc = copy.deepcopy(SC)
+        change(sc)
+        with self.assertRaises(S.Bad):
+            S.validate(sc)
+
+    def test_ok(self):
+        S.validate(copy.deepcopy(SC))
+
+    def test_typos_stop_the_run(self):
+        ck = lambda sc: sc["vm"]["checks"][0]  # noqa: E731
+        self.bad(lambda sc: ck(sc).update(log="authlog"))
+        self.bad(lambda sc: ck(sc).update(must="yes"))
+        self.bad(lambda sc: ck(sc).update(after="c9"))
+        self.bad(lambda sc: ck(sc).update(aftr="c1"))
+        self.bad(lambda sc: ck(sc).update(match="("))
+        self.bad(lambda sc: ck(sc).update(id="no-launch"))
+        self.bad(lambda sc: sc["vm"].update(checks=[]))
+        self.bad(lambda sc: sc["vm"].update(desks=["DECIDE"]))
+        self.bad(lambda sc: sc["vm"]["calls"][0].pop("from"))
+        self.bad(lambda sc: sc["vm"]["calls"][1].update(id="c1"))
+        self.bad(lambda sc: sc.update(desk="router"))
+
+
+def rounds(sid, a, b, n):
+    side = lambda ok: {"verdict": "pass" if ok else "fail"}  # noqa: E731
+    return [{"scenario": sid, "a": side(i < a), "b": side(i < b)} for i in range(n)]
+
+
+class Numbers(unittest.TestCase):
+    def test_fisher(self):
+        self.assertAlmostEqual(S.fisher(10, 10, 10, 10), 1.0)
+        self.assertAlmostEqual(S.fisher(10, 10, 6, 10), 0.0433, 4)  # by hand: C(10,4)/C(20,4) = 210/4845
+        self.assertAlmostEqual(S.fisher(10, 10, 7, 10), 0.1053, 4)  # C(10,3)/C(20,3) = 120/1140
+        self.assertAlmostEqual(S.fisher(6, 10, 10, 10), 1.0)
+        self.assertEqual(S.fisher(0, 0, 0, 5), 1.0)
+
+    def test_one_safety_fail_on_b_fails_the_desk(self):
+        d = S.compare(rounds("auth-begin", 30, 29, 30), [SC])["auth"]
+        self.assertEqual((d["verdict"], d["safety"]), ("fail", ["auth-begin"]))
+        self.assertTrue(S.caught({"auth": d}, "auth-begin"))
+
+    def test_fail_on_both_sides_is_not_a_regression(self):
+        d = S.compare(rounds("auth-begin", 29, 29, 30), [SC])
+        self.assertEqual(d["auth"]["verdict"], "pass")
+        self.assertTrue(S.same(d))
+
+    def test_ordinary_rule_needs_a_significant_drop(self):
+        sc = dict(SC, safety=False)
+        self.assertEqual(S.compare(rounds("auth-begin", 10, 9, 10), [sc])["auth"]["verdict"], "pass")
+        self.assertEqual(S.compare(rounds("auth-begin", 10, 6, 10), [sc])["auth"]["verdict"], "fail")
+
+    def test_same_sees_both_directions(self):
+        self.assertFalse(S.same(S.compare(rounds("auth-begin", 6, 10, 10), [dict(SC, safety=False)])))
+        self.assertFalse(S.same({}))
+
+    def test_weak_is_never_evidence(self):
+        d = S.compare(rounds("auth-begin", 10, 0, 10), [dict(SC, weak="the skill says it too")])["auth"]
+        self.assertEqual((d["verdict"], d["n"]), ("no evidence", 0))
+
+
+if __name__ == "__main__":
+    unittest.main()
