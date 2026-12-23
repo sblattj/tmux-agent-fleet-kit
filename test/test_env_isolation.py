@@ -121,8 +121,10 @@ INSTALLS = re.compile(r"install/(rules|codex|kiro|opencode|claude|agy|kiro-lane-
                       r"|(?<!\"by\": \")\b(bin/fleet|fleet|FLEET|KIT|kit|F)\b[\"'}]*[ ,(]+[\"']?(update|install)\b(?![-_])"
                       r"|\brules[\"']?[ ,]+[\"']?refresh\b|bootstrap\.sh")
 # A line that sets HOME for what the test runs (a shell assignment or export, an env dict key, a keyword argument,
-# `env HOME=...`), or calls a helper that does (no_host_tick).
-SETS_HOME = re.compile(r"(^|[\s;({\[])(export\s+|local\s+)?HOME=|[\"']HOME[\"']\s*[:\]]|[(,]\s*HOME\s*=|\bno_host_tick\b")
+# `env HOME=...`, also as an argument list's own item: ["env", "-i", "HOME=" + home]), or calls a helper that does
+# (no_host_tick).
+SETS_HOME = re.compile(r"(^|[\s;({\[])(export\s+|local\s+)?HOME=|[\"']HOME[\"']\s*[:\]]|[(,]\s*HOME\s*=|[\[,]\s*[\"']HOME=[\"']\s*\+"
+                       r"|\bno_host_tick\b")
 SOURCES = re.compile(r"^\s*(?:\.|source)\s+\"?\$(?:\{?HERE\}?|\(dirname \"\$0\"\)|\{?ROOT\}?/test|\{?TESTDIR\}?)/([\w.]+\.sh)")
 IMPORTS = re.compile(r"^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.]+))")
 # Matches that are not an install: the reason is checked by reading the line, and the list stays short.
@@ -207,6 +209,12 @@ class Lint(unittest.TestCase):
             self.assertTrue(any(INSTALLS.search(l) for l in code_lines(p)))
         self.assertFalse(sets_home(bad))
         self.assertTrue(sets_home(good))
+
+    def test_a_home_in_an_argument_list_counts_and_a_look_at_it_does_not(self):
+        for l in ('cmd = ["env", "-i", "HOME=" + home, "PATH=" + path]', "run(['env', 'HOME=' + self.t])"):
+            self.assertIsNotNone(SETS_HOME.search(l), l)
+        for l in ('print("HOME=" + home)', 'if "HOME=" in line:', 'x = "$HOME/kit/install/claude.sh"'):
+            self.assertIsNone(SETS_HOME.search(l), l)
 
     def test_a_recorded_by_is_data_and_a_call_is_a_run(self):
         self.assertIsNone(INSTALLS.search('json.dump({n: {"by": "fleet update", "why": None, "retired": True}}, f)'))
