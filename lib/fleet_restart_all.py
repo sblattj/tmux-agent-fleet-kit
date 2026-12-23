@@ -151,9 +151,16 @@ def begun(e):
     return [e.get("at"), e.get("resumedAt")]
 
 
+def server(mesh):
+    """The tmux server that runs now. It ends with its last pane, and the next one hands out the same pane numbers again:
+    a pane is the same one only on the same server."""
+    return fp._lines(mesh._tmux_argv("display-message", "-p", "#{pid}:#{start_time}"), timeout=15).strip()
+
+
 def row(mesh, n, e, f):
     waits = bool(mesh.read_goal_wait(n) or mesh.read_owed(n))
     return {"state": "pending", "cli": f.get("cli") or "claude", "session_id": f.get("session_id"), "pane": f.get("pane") or "",
+            "server": server(mesh) if f.get("pane") else "",
             "pid": e.get("pid"), "acp": e.get("transport") == "acp", "desk": is_desk(n, e), "goalState": f.get("goalState"),
             "goalWait": waits, "begun": begun(e)}
 
@@ -361,7 +368,7 @@ def came_back(mesh, n, x):
     f, e = facts([n]).get(n) or {}, mesh.load_roster().get(n) or {}
     if not f.get("paneAlive"):
         return "it does not run"
-    if (e.get("pid") == x.get("pid") and x.get("pid")) if x["acp"] else f.get("pane") == x["pane"]:
+    if (e.get("pid") == x.get("pid") and x.get("pid")) if x["acp"] else f.get("pane") == x["pane"] and server(mesh) == x["server"]:
         return "it still runs in its old process"
     if (f.get("cli") or "claude") != x["cli"]:
         return "it came back on %s, it was on %s" % (f.get("cli"), x["cli"])
@@ -859,7 +866,7 @@ def begin(mesh, a, me):
         # back stays back only while it is the very lane that run brought up
         targets.update({n: x for n, x in old["lanes"].items() if x["state"] == "back" and n in targets
                         and targets[n]["session_id"] == x["session_id"]
-                        and (targets[n]["pid"] != x.get("pid") if x["acp"] else targets[n]["pane"] != x["pane"])})
+                        and (targets[n]["pid"] != x.get("pid") if x["acp"] else any(targets[n][k] != x[k] for k in ("pane", "server")))})
     else:  # one that runs again since then, in its own conversation, is restarted like any other
         down = {n: x for n, x in down.items() if (targets.get(n) or {}).get("session_id") != x["session_id"]}
     # one that somebody started anew since then, and that runs, is that lane now

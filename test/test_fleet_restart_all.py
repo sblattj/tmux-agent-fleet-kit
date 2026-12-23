@@ -90,7 +90,7 @@ class Unreadable(unittest.TestCase):
 
 
 def lane(**k):
-    return dict({"state": "down", "cli": "claude", "session_id": "s1", "pane": "%1", "pid": 11, "acp": False, "desk": False,
+    return dict({"state": "down", "cli": "claude", "session_id": "s1", "pane": "%1", "server": "7:100", "pid": 11, "acp": False, "desk": False,
                  "goalState": "none", "goalWait": False, "begun": ["a", None], "stoppedAt": 1}, **k)
 
 
@@ -122,6 +122,23 @@ class Fake:
         self.ids.append(k.get("message_id"))
         self.reopens.append(k.get("reopen", True))
         return self.results.pop(0) if self.results else "delivered"
+
+
+class SamePane(unittest.TestCase):
+    def test_a_pane_is_the_old_one_only_on_the_same_tmux_server(self):
+        """A server ends with its last pane, and the next one hands out the same numbers."""
+        mesh, f = mock.Mock(), {"L": {"paneAlive": True, "pane": "%1", "cli": "claude", "session_id": "s1"}}
+        mesh.load_roster.return_value, mesh.swapped_session.return_value = {"L": {}}, False
+        old = "it still runs in its old process"
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"FLEET_STATE": d}), \
+                mock.patch.object(ra, "facts", return_value=f):
+            os.makedirs(os.path.join(d, "launch"))
+            open(os.path.join(d, "launch", "L.sh"), "w").close()
+            for server, want in (("7:100", old), ("8:100", None), ("7:200", None)):
+                with mock.patch.object(ra, "server", return_value=server):
+                    self.assertEqual(ra.came_back(mesh, "L", lane()), want, server)
+            with mock.patch.object(ra, "server", side_effect=OSError("no answer")), self.assertRaises(OSError):
+                ra.came_back(mesh, "L", lane())  # can't tell is not "it is back"
 
 
 class Run(unittest.TestCase):
