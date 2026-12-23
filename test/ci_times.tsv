@@ -97,6 +97,10 @@ test_call_probes_restart.py	426.2
 test_call_snooze_topic.py	12.0
 test_call_source.py	2.8
 test_desk_rules_scenarios.py	2.5
+test_desk_trim_score.py	0.2
+test_desk_trim_setup_copy.py	26.0
+test_desk_trim_vm.py	140.0
+test_desk_trim_vm_guest.py	90.0
 test_desk_view.py	50.0
 test_fleet_pause.py	20.0
 test_fleet_pause.sh	150.0

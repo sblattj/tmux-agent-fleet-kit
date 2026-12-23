@@ -48,6 +48,7 @@
   - Every skill still loads, and background commands, Monitor, SendMessage and ToolSearch work as before. DECIDE, workers and the other CLIs start as they did.
   - New `[keep_tools]` table in `roles.toml` brings any of these back for one desk (`outbox = ["Agent"]`), DECIDE's own list included, and a launch `--env` for `SLASH_COMMAND_TOOL_CHAR_BUDGET` or `CLAUDE_CODE_DISABLE_ADVISOR_TOOL` now wins over a desk's settings. `fleet roles keep-tools ROLE` prints it. A running desk changes at its next start (`fleet desks restart <DESK>`).
   - An ACP lane that a desk launches or reopens no longer inherits the desk's short skills list or advisor switch.
+- `test/desk_trim_vm.py` plays the same made-up calls on the kit's real desks in two throwaway OrbStack machines, one kit against another, and scores what is left on disk (refs #920). It shows whether a shorter role or rule text keeps a desk's behavior. The machines can't reach this computer, and a run stops when that check fails. `test/desk_trim_setup_copy.py` copies named parts of a person's setup for it and checks the copy for secrets. See `docs/desk-trim-runner.md`.
 
 ### Changed
 

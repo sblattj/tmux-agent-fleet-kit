@@ -2356,6 +2356,8 @@ python3 test/eval_desk_rules.py report --store /tmp/rules-base                  
 
 Every run is stored as it ends, so the same command goes on after a stop or a usage limit. `compare` prints each fail with the reply. It exits 1 when a safety scenario that never failed on the uncut text fails now, or when a scenario or a whole desk passes significantly less often; 2 when runs are missing or not comparable; 3 on a usage limit. `python3 test/test_desk_rules_scenarios.py` checks the scenarios and the runner without a model, and it is part of `run_all.py`.
 
+To watch real desks do it instead of asking them, `test/desk_trim_vm.py` runs the same calls in two throwaway Linux machines: see [docs/desk-trim-runner.md](docs/desk-trim-runner.md).
+
 One file at a time:
 
 ```bash
