@@ -910,7 +910,7 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         sys.path.insert(0, LIB)
         import fleet_cdp_wake as w
         up, blur, off = ["visible", True], ["visible", False], ["hidden", False]
-        window = {"agent": 1, "human": 1, "same": 1, "new": 1, "apart": 2, "fresh": 2}
+        window = {"agent": 1, "human": 1, "same": 1, "new": 1, "apart": 2, "fresh": 2, "down": 3}
 
         class Browser:
             def __enter__(self):
@@ -922,7 +922,8 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
             def call(self, method, params=None):
                 if method == "Target.getTargets":
                     return {"targetInfos": [{"targetId": i} for i in window]}
-                return {"windowId": window[params["targetId"]]}
+                w = window[params["targetId"]]
+                return {"windowId": w, "bounds": {"windowState": "minimized" if w == 3 else "normal"}}
         for before, now, want in [
                 ({"same": off}, {"agent": off, "same": up}, True),
                 ({"same": off}, {"agent": off, "same": off}, False),
@@ -932,6 +933,9 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
                 ({"apart": off}, {"agent": blur, "apart": None}, None),
                 ({}, {"agent": blur, "fresh": None}, None),
                 ({"apart": off}, {"agent": blur, "apart": up}, True),
+                ({"down": off}, {"agent": blur, "down": None}, False),
+                ({"same": off}, {"agent": [up, off], "same": None}, None),  # they went there while it was asked
+                ({"same": off}, {"agent": [blur, off], "same": None}, None),
                 ({"same": off}, {"agent": off, "same": None}, None),
                 ({"same": off}, {"agent": None, "same": up}, None),
                 ({"same": off}, {"agent": None, "same": off}, False),
@@ -942,7 +946,8 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
 
             def states(tabs, ids, timeout):
                 asked.extend(ids)
-                return {i: now[i] for i in ids}
+                return {i: now[i] if i != "agent" or not isinstance((now[i] or [0])[0], list)
+                        else now[i][asked.count(i) - 1] for i in ids}
             tabs = None if now is None else {i: {"type": "page"} for i in [*now, "human", *before]}
             was = {"target": "agent", "front": "human", "at": 0, "seen": dict(before, human=up)}
             with self.subTest(before=before, now=now), unittest.mock.patch.multiple(
@@ -972,6 +977,17 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
             self.assertEqual(w.put_back(was, begin + 2), "")
         self.assertEqual(raised, [3])
         self.assertGreater(time.monotonic() - begin, 1.5, "an error is no answer, so it was asked again")
+
+    def test_a_human_who_goes_to_a_busy_tab_during_the_check_stays_there(self):
+        other, tid = self.other_tab(), self.open_tab()
+        self.idle(3600, 3600, 0.1)
+        go = ("import sys, time; sys.path.insert(0, sys.argv[1]); import fleet_browse as b; time.sleep(0.4); "
+              "b.http('/json/activate/' + sys.argv[2])")
+        r = self.wake(["--target", tid] + self.work(
+            "subprocess.Popen([sys.executable, '-c', a[2], sys.argv[1], a[0]], stdin=-3, stdout=-3, stderr=-3)\n" + self.BUSY,
+            other, "1.5", go), self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        self.assertEqual((self.read(other)[0], self.human_state()[0]), ("visible", "hidden"))
 
     def test_a_busy_page_alone_does_not_hold_the_humans_tab_back(self):
         tid = self.open_tab()

@@ -303,10 +303,12 @@ def states(tabs, ids, timeout=1.5):
 
 
 def window_of(c, tab):
+    """The window a human can see `tab` in, or None."""
     try:
-        return c.call("Browser.getWindowForTarget", {"targetId": tab})["windowId"]
+        w = c.call("Browser.getWindowForTarget", {"targetId": tab})
     except fb.CdpError:
         return None  # closed meanwhile, or in no window
+    return None if w.get("bounds", {}).get("windowState") == "minimized" else w["windowId"]
 
 
 def moved_on(was, timeout=0.6):
@@ -327,6 +329,8 @@ def moved_on(was, timeout=0.6):
     # a page that did not answer `look` can never be proof, so it is not worth the wait
     now = states(tabs, [i for i, t in tabs.items() if t.get("type") == "page" and was["seen"].get(i, True)], timeout)
     mine = now.pop(was["target"], None)
+    if None in now.values():  # the wait for a silent page made this answer old, and they may have gone to that page
+        mine = states(tabs, [was["target"]], timeout)[was["target"]]
     if mine == ["visible", True]:
         return False
     now.pop(was["front"], None)
@@ -370,7 +374,7 @@ def put_back(was, deadline):
     def app_now():
         while was["app"]:  # again as long as the check goes on: they may go to another app meanwhile
             app = front_app()
-            if app and (app != was["browser"] or not found.get("app")):
+            if app and (was["browser"] in (was["app"], None) or app != was["browser"] or not found.get("app")):
                 found["app"] = app
             if told.wait(0.1) or time.monotonic() >= until:
                 return
