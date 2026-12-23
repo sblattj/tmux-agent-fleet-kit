@@ -93,9 +93,13 @@ def pid_alive(pid):
 
 
 def handoff_live(name):
-    """A handoff TUI holds the lane now: its pane-side process lives and its state is starting or tui."""
+    """A handoff TUI holds the lane now: its pane-side process lives and its state is starting or tui. A process that
+    started at another time than the one recorded only has its number, as after a power cut (#1053)."""
     d = read_handoff(name)
-    return d.get("state") in ("starting", "tui") and pid_alive(d.get("pid"))
+    if d.get("state") not in ("starting", "tui") or not pid_alive(d.get("pid")):
+        return False
+    start = H.proc_start(d["pid"]) if d.get("pidStart") else None
+    return start is None or start == d["pidStart"]
 
 
 def session_of(name, e):

@@ -218,6 +218,22 @@ t "  once the child is gone the lock frees" until_ok 10 take_lock "$KSID"
 out=$("$FLEET" reopen K1 --no-proof 2>&1); rc=$?
 t "  and fleet reopen brings the host back" bash -c '[ "$2" = 0 ] && FLEET_STATE=$3 python3 "$4" alive K1' _ "$out" "$rc" "$FLEET_STATE" "$HERE/../lib/fleet_acp_host.py"
 
+# after a power cut the record of a handoff can name a pid that a later program has: it doesn't keep the lane down (#1053)
+"$FLEET" stop K1 >/dev/null 2>&1
+t "control: K1's host is down" not env FLEET_STATE="$FLEET_STATE" python3 "$HERE/../lib/fleet_acp_host.py" alive K1
+sleep 300 & other=$!
+start=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import fleet_acp_host as h; print(h.proc_start(int(sys.argv[2])))' "$HERE/../lib" "$other")
+left() { jq -n --argjson p "$other" --argjson s "$1" '{state:"tui",pid:$p,pidStart:$s,cli:"kiro"}' > "$A/K1.handoff.json"; }
+for s in "$start" null; do
+left "$s"
+out=$("$FLEET" reopen K1 --no-proof 2>&1); rc=$?
+t "control: the handoff's process still runs (recorded start: $s): reopen refused" bash -c '[ "$2" != 0 ] && printf "%s" "$1" | grep -q "handed off to its native TUI"' _ "$out" "$rc"
+done
+left $((start - 1))
+out=$("$FLEET" reopen K1 --no-proof 2>&1); rc=$?
+t "another program has the handoff's pid: the lane reopens" bash -c '[ "$2" = 0 ] && FLEET_STATE=$3 python3 "$4" alive K1' _ "$out" "$rc" "$FLEET_STATE" "$HERE/../lib/fleet_acp_host.py" || printf '%s\n' "$out" >&2
+{ kill "$other"; wait "$other"; } 2>/dev/null
+
 # ---- (7) a lane that is not ACP: refused (its pane already is the native TUI)
 out=$("$FLEET" launch --no-proof --cli claude --dir "$T" P1 prompt "$T/first.txt" 2>&1)
 out=$("$FLEET" acp handoff P1 2>&1); rc=$?

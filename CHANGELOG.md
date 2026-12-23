@@ -68,6 +68,7 @@
   - A lane that gets the name of a forgotten one is woken from its first message. `fleet forget` left the old count of woken messages behind, so the first ones to the new lane typed nothing.
   - The refusal now says why tmux couldn't answer.
 - After a power cut in the middle of `fleet desks up`, its lock could block the desks for good once another program got the same process id. A lock from before the computer started again no longer counts. (#1053)
+- The same goes for the lock on the fleet's list of lanes (macOS), which could make every launch, reopen and `fleet restore` fail, and for the record of `fleet acp handoff`, which could keep its lane down. (#1053)
 
 ### Tests
 

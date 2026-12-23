@@ -16,8 +16,10 @@
 # the pid) is taken by that same exclusive link, unless a claim in it holds a live pid: then a taker renamed a live
 # owner's pid file (the lock changed hands after it judged the old owner dead) and hasn't put it back yet, maybe
 # because it is frozen, so a waiter links that claim back as the pid instead (issue #248).
+# After a power cut a leftover lock can name a pid that a later program has: see roster_holds (#1053).
 
 ROSTER_LOCK_FD=9
+unset ROSTER_BOOT
 
 roster_lock_kind() {
   case ${FLEET_ROSTER_LOCK:-} in
@@ -33,10 +35,40 @@ roster_write_owner() { # file: write this (sub)shell's own pid. $$ is the parent
 
 roster_pid_alive() { [ -n "${1:-}" ] && ps -p "$1" >/dev/null 2>&1; }
 
-roster_install_pid() { # dir -> 0 when this (sub)shell now owns dir: its pid linked to dir/pid in one exclusive step
-  local tmp rc=1
+roster_boot() { # -> ROSTER_BOOT: this boot of the computer, or empty. The same text as _boot_id in lib/fleet_roster.py
+  [ -z "${ROSTER_BOOT+x}" ] || return 0
+  ROSTER_BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.bootsessionuuid 2>/dev/null \
+    || /usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null || true)
+  roster_is_boot "$ROSTER_BOOT" || ROSTER_BOOT=
+}
+
+roster_is_boot() { case $1 in *[!0-9A-Fa-f-]*) return 1 ;; esac; [ "${#1}" = 36 ]; } # a whole boot id
+
+roster_holds() { # dir pid -> 0 when that pid, which the lock names, still holds it. Every owner leaves an empty file
+  # dir/boot.<pid>.<boot id>. Notes for this pid that all name other boots mean the pid is a later program's, as after a
+  # power cut (#1053). No note (an older kit's lock), one that names no whole boot id, or an unknown boot of our own
+  # means it holds.
+  local n seen=
+  roster_pid_alive "$2" || return 1
+  for n in "$1/boot.$2."*; do
+    [ -e "$n" ] || continue
+    roster_boot
+    [ -n "$ROSTER_BOOT" ] && [ "${n##*.}" != "$ROSTER_BOOT" ] && roster_is_boot "${n##*.}" || return 0
+    seen=1
+  done
+  [ -z "$seen" ]
+}
+
+roster_install_pid() { # dir -> 0 when this (sub)shell now owns dir: its pid linked to dir/pid in one exclusive step.
+  # The boot note goes in first, so no reader sees the pid without it; one an earlier boot left for this pid goes out.
+  local tmp me rc=1
   tmp=$(mktemp "$1/own.XXXXXX" 2>/dev/null) || return 1
-  roster_write_owner "$tmp" && ln "$tmp" "$1/pid" 2>/dev/null && rc=0
+  roster_boot
+  if roster_write_owner "$tmp" && me=$(cat "$tmp") && [ -n "$me" ]; then
+    rm -f "$1/boot.$me."*
+    [ -z "$ROSTER_BOOT" ] || { : > "$1/boot.$me.$ROSTER_BOOT"; } 2>/dev/null || true
+  fi
+  [ -s "$tmp" ] && ln "$tmp" "$1/pid" 2>/dev/null && rc=0
   rm -f "$tmp"
   return "$rc"
 }
@@ -47,7 +79,7 @@ roster_live_claim() { # dir -> 0 when a pid-less dir is still held: a taker that
   for c in "$1"/claim.*; do
     [ -f "$c" ] || continue
     o=$(cat "$c" 2>/dev/null || true)
-    if roster_pid_alive "$o"; then ln "$c" "$1/pid" 2>/dev/null; return 0; fi
+    if roster_holds "$1" "$o"; then ln "$c" "$1/pid" 2>/dev/null; return 0; fi
   done
   return 1
 }
@@ -75,7 +107,7 @@ roster_lock() { # -> 0 holding the lock, 1 timed out (nothing held)
     pid=$(cat "$d/pid" 2>/dev/null || true)
     if [ -n "$pid" ]; then
       nopid=0
-      if ! roster_pid_alive "$pid"; then
+      if ! roster_holds "$d" "$pid"; then
         claim=$d/claim.$$.$RANDOM$RANDOM
         if mv "$d/pid" "$claim" 2>/dev/null; then # only one claimer can take this pid file
           if [ "$(cat "$claim" 2>/dev/null || true)" = "$pid" ] && roster_install_pid "$d"; then
