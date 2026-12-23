@@ -276,6 +276,37 @@ class Compacts(Case):
     def test_agy(self):
         self.run_one("agy")
 
+    def unclear(self, press):
+        """The typer pressed Enter and did not see it go: a slow screen may take it all the same."""
+        def typer(pane, note, cli, still):
+            self.assertTrue(still() and still())
+            press(pane)
+            return False, "Enter was not seen to submit in time, so it %s; the input was cleared" % mesh.MAYBE_SENT
+        return mock.patch.object(mesh, "type_wake", typer)
+
+    def test_an_enter_that_was_not_seen_but_went(self):
+        f = self.ready()
+
+        def press(pane):
+            self.box.tmux("send-keys", "-t", pane, "-l", "/compact")
+            self.box.tmux("send-keys", "-t", pane, "Enter")
+        with self.unclear(press):
+            self.assertEqual(ic.compact("idle", (2700, 100000)),
+                             (True, "idle: compacted (context was 150,000 tokens)"))
+        self.assertEqual(self.typed(f), ["/compact"])
+
+    def test_an_enter_that_was_not_seen_and_did_not_go(self):
+        f = self.ready(stub="edit")
+        with self.unclear(lambda pane: self.box.tmux("send-keys", "-t", pane, "-l", "/compact")), \
+                mock.patch.dict(os.environ, {"FLEET_IDLE_COMPACT_WAIT": "1"}):
+            tried, line = ic.compact("idle", (2700, 100000))
+        self.assertTrue(tried)
+        self.assertIn("not confirmed: Enter was not seen", line)
+        self.assertNotIn("/compact", self.box.tmux("capture-pane", "-p", "-t", self.box.roster()["idle"]["pane"]))
+        self.assertIn("already tried since its last work", self.why())
+        self.assertEqual(self.cmd("tick"), (0, ""))
+        self.assertEqual(self.typed(f), [])
+
     def test_opencode(self):
         self.opencode()
         self.assertIsNone(self.why())
@@ -609,7 +640,7 @@ class Skips(Case):
                                  "busy with %s" % kind)
 
     def test_send_or_sign_in(self):
-        for scan, kind in (("scan_outbox", "send"), ("scan_auth", "sign-in"), ("scan_auth", "auth-lock"),
+        for scan, kind in (("scan_outbox", "send"), ("scan_outbox", "hand-press"), ("scan_auth", "sign-in"), ("scan_auth", "auth-lock"),
                            ("scan_commands", "update"), ("scan_commands", "tmux-restart")):
             with mock.patch.object(fleet_pause, scan,
                                    lambda k=kind: [{"kind": k, "name": "x", "what": "a " + k, "block": True}]):
