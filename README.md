@@ -1296,7 +1296,9 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   fleet's: `FLEET_TMUX_SOCKET` when set (`default` names the default socket); else a live `tmux -L fleet` server with
   the fleet session; else a live default-socket server with it (an older fleet, which keeps working as it is); else
   `fleet`. When both hold the session (a move half done) every `fleet` command but `doctor` and `tmux-socket` refuses
-  with a line naming the two, rather than guess. An older fleet moves on its next server restart: `fleet
+  with a line naming the two, rather than guess. If the server picked by
+  name runs none of the roster's lanes in their recorded panes and one other server does, that one is used (#1060), so a
+  job without the fleet's variables still finds it. An older fleet moves on its next server restart: `fleet
   tmux-socket` says where the fleet is, and `fleet tmux-socket move --dry-run` prints the steps. `fleet tmux-socket
   move --apply` runs them in one command (issue #697), from a plain terminal outside tmux: stopping the old server ends
   every pane, so it refuses inside tmux or a lane (`TMUX`, `TMUX_PANE`, `FLEET_ROLE`, `FLEET_NAME`, or a tmux process

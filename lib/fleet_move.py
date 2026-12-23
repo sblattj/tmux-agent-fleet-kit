@@ -116,6 +116,7 @@ def mesh_wake(name, resuming):
     import fleet_mesh as mesh
 
     entry = mesh.load_roster().get(name, {})
+    mesh.forget_woken(name)
     need, _, sender = mesh._wake_needed(name)
     returning_codex = resuming and entry.get("cli") == "codex"
     if entry.get("status") == "live" and (need or returning_codex):
@@ -126,7 +127,7 @@ def mesh_wake(name, resuming):
             # issue #705: a Codex wake carries only the inbox pointer (#698), so the handoff line goes in the inbox,
             # with no wake of its own; the pointer wake below leads the lane to it
             mesh.deliver(sender or "ROUTE", name, handoff, record_only=True)
-        how, ok, detail = mesh.wake(sender or "ROUTE", name, note, entry)
+        how, ok, detail = mesh.wake(sender or "ROUTE", name, note, entry, "" if need else None)
         mesh.log(f"CLI move {name} wake={how} ok={ok} {detail}")
         if not ok:
             print(f"WARN {name} wake failed; messages remain in the inbox ({how})", file=sys.stderr)

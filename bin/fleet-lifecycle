@@ -3494,6 +3494,7 @@ cmd_forget() {
   for f in "$STATE/inbox/$name.jsonl" "$STATE/inbox/$name.cursor"; do
     [ ! -e "$f" ] || mv "$f" "$d/" || die "could not archive $f"
   done
+  rm -f "$STATE/wake/$name.woken" "$STATE/wake/$name.deferred"  # they count that inbox's lines (issue #1060)
   # issue #498: the lane's long prompts stay until here, since a parked lane's session can still read them
   [ ! -d "$STATE/prompts/$name" ] || mv "$STATE/prompts/$name" "$d/prompts" || die "could not archive $STATE/prompts/$name"
   roster_del "$name"

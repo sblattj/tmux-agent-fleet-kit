@@ -713,8 +713,10 @@ class Intake:
         for message in mesh._parse_lines(mesh._inbox_path(TARGET)):
             if (isinstance(message, dict) and message.get("from") == SENDER
                     and str(message.get("text", "")).startswith(prefix)):
+                if mesh.woken_for(TARGET, message.get("id")):  # issue #1060: its waker got there first
+                    break
                 roster = mesh.load_roster().get(TARGET) or {}
-                _, woke, _ = mesh.wake(SENDER, TARGET, notice, roster)
+                _, woke, _ = mesh.wake(SENDER, TARGET, notice, roster, message.get("id") or "")
                 if not woke:
                     return
                 break

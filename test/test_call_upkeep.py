@@ -1150,7 +1150,7 @@ m.retry_decision_delivery({cid!r})
                 "options": options, "claims": [{"id": "c1", "refs": ["acme/widget#12"]}],
             }, join=True)["id"]
 
-        def record_wake(sender, lane, text, entry):
+        def record_wake(sender, lane, text, entry, *_):
             if text.startswith("[answer "):
                 wakes.append((lane, text))
             return "stub", True, "ok"

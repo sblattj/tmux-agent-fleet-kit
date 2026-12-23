@@ -192,8 +192,9 @@ def send(to, text, message_id):
         res = mesh.deliver(SENDER, to, text, message_id=message_id)
         if "inbox already written" in res:
             entry = mesh.load_roster().get(to)
-            if entry and entry.get("status") == "live" and not mesh.hold_reason(to, entry):
-                mesh.wake(SENDER, to, text, entry)
+            if entry and entry.get("status") == "live" and not mesh.hold_reason(to, entry) \
+                    and not mesh.woken_for(to, message_id):
+                mesh.wake(SENDER, to, text, entry, message_id)
         return res
     except Exception as e:  # the lines are ours and clean, so this is the mailbox, and that can clear
         raise Held("%s can't be told now (%s)" % (to, fault(e))) from None
