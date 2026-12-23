@@ -284,6 +284,12 @@ class FindsTheServerTest(Base):
         self.assertEqual("yes\n", self.shell(ask % "%7", LC_ALL="en_US.UTF-8").stdout)
         self.assertLess(time.time() - begin, 8)
         self.assertEqual("no\n", self.shell(ask % "%8").stdout)
+        # a hundred lanes whose recorded ids are all others: python is asked after a few, not after all of them
+        ask = ('P=; for i in $(seq 100 199); do P="$P%8 bash $FLEET_STATE/launch/L$i.sh"$\'\\n\'; done; '
+               'fleet_tmux_socket_holds "$FLEET_STATE" "$P" && echo yes || echo no')
+        begin = time.time()
+        self.assertEqual("no\n", self.shell(ask, LC_ALL="en_US.UTF-8").stdout)
+        self.assertLess(time.time() - begin, 8)
 
 
 class RetryTest(Base):
@@ -1025,6 +1031,24 @@ lines = m._deferred("desk")["maybe"]["lines"]
 m.os.environ["FLEET_NATIVE_GRACE"] = "0"
 print(was, grace, lines, m.maybe_sent("desk", entry))
 """))
+
+    def test_a_waker_that_waits_for_a_busy_box_takes_on_the_wake_refused_meanwhile(self):
+        """The lane moves to Codex while it waits, and the first queue there fails: that sender's waker found this one."""
+        pane = self.lane("desk")
+        self.job.update(FLEET_WAKE_BACKOFF="0.3")
+        self.tm(OWN, "send-keys", "-t", pane, "-l", "human text")
+        self.assertTrue(wait(lambda: "human text" in self.tm(OWN, "capture-pane", "-p", "-t", pane)))
+        self.assertIn("deferred", self.send("desk", "m"))
+        self.assertTrue(wait(lambda: self.marker("desk")))
+        self.assertFalse(self.marker("desk").get("refused"))
+        calls = os.path.join(self.tmp, "calls")
+        self.job["FLEET_CODEX_BIN"] = self.stub("codex", 'echo x >> %s\n[ $(wc -l < %s) -gt 1 ]\n' % (calls, calls))
+        self.row("desk", cli="codex", session_id="new")
+        self.assertIn("retrying", self.send("desk", "n"))
+        self.ended()
+        self.assertEqual(["woke"], self.ends())
+        with open(calls) as f:
+            self.assertEqual(2, len(f.readlines()))
 
     def test_a_failed_codex_queue_is_tried_again_and_queued_once(self):
         n = os.path.join(self.tmp, "n")

@@ -3191,6 +3191,8 @@ def wake_later(to):
                 start = start or time.time()  # the lane comes back in another pane: look again then
                 time.sleep(min(step, 5))
                 continue
+            # a sender whose wake was refused while this waker waited for a busy box left it to this one
+            refused = refused or bool((_deferred(to) or {}).get("refused"))
             doorbell = typed_doorbell(entry)  # issue #663: never count a line the desk sent itself
             needed = _rewake_lines if doorbell else _wake_needed
             need, wait, frm = needed(to)
@@ -3213,7 +3215,6 @@ def wake_later(to):
                 # issue #150: a paste drawn late must not sit unsent once the lane has read its inbox
                 if settle_box(to, entry):
                     if needed(to)[0]:  # it came during that look, and its own waker found this one running
-                        refused = refused or bool((_deferred(to) or {}).get("refused"))
                         continue
                     clear_deferred(to)
                     log("wake-later %s: nothing left to wake for" % to)

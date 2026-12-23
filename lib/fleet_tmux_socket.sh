@@ -65,7 +65,7 @@ fleet_tmux_socket_pick() {
 }
 
 fleet_tmux_socket_holds() { # STATE PANES: does a pane run STATE's launch script of a lane, with its id in the roster?
-  local LC_ALL=C ln id name ros row pre real=  # C: bash 3.2 cuts a long string much faster by bytes
+  local LC_ALL=C ln id name ros row pre real= miss=0  # C: bash 3.2 cuts a long string much faster by bytes
   case $2 in
     *"$1/launch/"*) ;;
     *) real=$(cd "$1" 2>/dev/null && pwd -P) || return 1  # the lanes may have been started with the other spelling
@@ -78,6 +78,8 @@ fleet_tmux_socket_holds() { # STATE PANES: does a pane run STATE's launch script
     name=${name%%.sh*}
     # that lane's own row, up to its first closing brace; one this can't read costs only the python look
     case $ros in *"\"$name\": {"*) ;; *) continue ;; esac
+    # bash 3.2 is slow at each look into a long roster: after three that are not it, python looks at them all at once
+    miss=$((miss + 1)); [ "$miss" -le 3 ] || return 1
     pre=${ros%%"\"$name\": {"*}  # not ${ros#*...}: bash 3.2 takes seconds for that on a long roster
     row=${ros:$((${#pre} + ${#name} + 5))}
     row=${row%%\}*}
