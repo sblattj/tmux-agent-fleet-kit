@@ -56,7 +56,7 @@ def _holds(sock, rows):
     import fleet_pane_owner as po
     env = {k: v for k, v in os.environ.items() if k != "TMUX"}
     try:
-        p = subprocess.run(["tmux", "-u", "-L", sock or "default", "list-panes", "-a", "-F", po.FORMAT], env=env, timeout=10,
+        p = subprocess.run(["tmux", "-uL", sock or "default", "list-panes", "-a", "-F", po.FORMAT], env=env, timeout=10,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return False
