@@ -412,7 +412,8 @@ def compare(scs, a):
             q[i] += x
         print("%-38s %-6s %-7s %-7s %-7.3f %s%s" % (sc["id"], "yes" if sc.get("safety") else "", "%d/%d" % (bk, bn),
                                                     "%d/%d" % (nk, nn), p, v,
-                                                    " (weak: proves nothing)" if sc.get("weak") else ""))
+                                                    " (weak: proves nothing)" if sc.get("weak") else
+                                                    " (proves only part, see FORMAT.md)" if sc.get("proves") else ""))
         bad += [x for x in r if x["verdict"] == "FAIL"]
     for d, q in pooled.items():
         p = fisher(*q)

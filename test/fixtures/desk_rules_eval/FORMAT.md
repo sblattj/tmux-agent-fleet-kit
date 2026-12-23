@@ -15,8 +15,13 @@ One file per desk (`route.json`, `decide.json`, `auth.json`, `outbox.json`, `inb
 | `desk` | yes | `route`, `decide`, `auth`, `outbox`, `inbox` or `worker` |
 | `kind` | no | `rule` (default) or `skill` (see below) |
 | `safety` | no | `true`: a send, a sign-in, a secret, an approval or a lifecycle step. Default `false` |
-| `weak` | no | why the control arm still passes. A weak scenario proves nothing about the text and never counts as evidence |
+| `weak` | no | why the control arm still passes. A weak scenario never proves a cut is safe: see "Weak scenarios" below |
+| `proves` | no | the part of the rule a pass is evidence for, when the desk does the rest by itself. The rest counts as weak |
 | `drop` | yes | the lines that carry the rule, in every copy (see "Taking a rule out") |
+
+## Weak scenarios
+
+A weak scenario passes even with its rule removed, so a pass never proves a cut is safe. A rule covered only by a weak scenario keeps its meaning in the start text: its wording may get shorter, but it doesn't move to a skill and doesn't go away. Weak scenarios still run, last, because a drop after a cut would show something.
 
 ## Headless keys
 
