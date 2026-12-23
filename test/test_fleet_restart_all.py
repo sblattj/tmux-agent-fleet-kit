@@ -304,6 +304,38 @@ class Run(unittest.TestCase):
         self.assertEqual(ra.launched("X", {"stoppedAt": 400}), 500)
         self.assertGreater(ra.launched("X", {"stoppedAt": 600}), 600)  # an old script: not of this start
 
+    def test_a_lane_the_run_gave_up_on_gets_its_messages_again(self):
+        import fleet_mesh as mesh
+        rec = {"id": "i", "lanes": {"X": lane()}, "runner": {"pid": os.getpid(), "start": ra.fp.start_of(os.getpid())}}
+        fake = self.fake({"X": {"at": "a"}}, unread=1)
+        ra.save(rec)
+        self.assertIn("is restarting X", mesh.restart_all_hold("X") or "")
+        ra.settle(rec, "X", "it does not run")
+        self.assertEqual((rec["lanes"]["X"]["state"], mesh.restart_all_hold("X")), ("down", None))
+        fake.roster["X"] = {"at": "b"}  # somebody reopened it while the run went on
+        self.on(mock.patch.object(ra, "came_back", return_value=None))
+        self.on(mock.patch.object(ra.fp, "_log"))
+        self.assertEqual((ra.finish(fake, rec, None, None), rec["lanes"]["X"]["state"]), (0, "back"))
+        self.assertEqual(fake.sent, [("X", "Messages wait in your inbox: run peer_inbox")])
+
+    def test_what_a_failed_lane_is_owed_is_done_before_the_next_look_at_it(self):
+        mesh, seen = self.fake({"X": {"at": "a"}}, unread=1), []
+        old = {"id": "i", "at": "t", "started": ra.time.time(), "done": False, "warnings": ["WARN old"],
+               "lanes": {"X": lane(state="failed", why="it runs, but its start was not confirmed", owe="all")}}
+        self.on(mock.patch.object(ra, "confirm", side_effect=lambda rec, n: (seen.append("goal"), ra.warn(rec, "WARN new"))))
+        self.on(mock.patch.object(ra, "survey", side_effect=lambda m: seen.append("look") or ({"X": lane(state="pending")}, {})))
+        os.makedirs(os.path.join(self.dir, "restart"))
+        ra.save(old)
+        rec = ra.begin(mesh, None, None)
+        self.assertEqual((seen, rec["warnings"], len(mesh.sent)), (["goal", "look"], ["WARN new"], 1))
+
+    def test_a_lane_that_was_never_stopped_is_woken_for_what_waited(self):
+        mesh = self.fake({"X": {"at": "a"}}, unread=1)
+        self.on(mock.patch.object(ra, "came_back", return_value="it still runs in its old process"))
+        rec = {"id": "i", "lanes": {"X": lane()}}
+        ra.bring_up(mesh, rec, [])
+        self.assertEqual((rec["lanes"]["X"]["state"], len(mesh.sent), self.started), ("pending", 1, []))
+
     def test_an_inbox_that_cannot_be_read_does_not_undo_the_restart(self):
         mesh = self.fake({"X": {"at": "a"}, "Y": {"at": "a"}}, unread=1)
         mesh._wake_needed = lambda n: (1, False, None) if n == "Y" else (_ for _ in ()).throw(OSError("no"))

@@ -4058,7 +4058,7 @@ if is_paused; then
     import:*) case " $* " in *" --apply "*) pause_verb="import --apply" ;; esac ;;
   esac
   case " $* " in *" --dry-run "*|*" --help "*|*" -h "*|*" --check "*|*" --native-script "*) pause_verb= ;; esac
-  case "$sub $*" in restart|"restart --status"*) pause_verb= ;; esac  # issue #1063: usage, or a look
+  case "$sub $*" in "restart "|"restart --status"*) pause_verb= ;; esac  # issue #1063: usage, or a look
   # the way back from fleet prepare-restart; the start at sign-in looks at the pause itself (bin/fleet-start)
   case "$sub:${1:-}" in
     restore:*) if [ -e "$STATE/restart/record.json" ] || [ -L "$STATE/restart/record.json" ]; then pause_verb=; fi ;;

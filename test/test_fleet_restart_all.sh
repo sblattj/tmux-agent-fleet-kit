@@ -113,11 +113,18 @@ for r in decide worker outbox auth; do
   eq "role $r can't" 1 "$rc"; has "role $r hears that ROUTE runs it" "$out" "ROUTE runs it"
 done
 run env FLEET_ROLE=worker "$FLEET" restart --status; eq "any role may look" 0 "$rc" || said
+# the hold counts only a live process that looks like the restart's own runner
+python3 -c 'import time; time.sleep(600)' "$T/fleet_tmux_socket_move.sh" --restart & other=$!
+mkdir -p "$FLEET_STATE/locks/tmux-restart"; echo "$other" > "$FLEET_STATE/locks/tmux-restart/pid"
+run "$FLEET" restart --all; eq "control: refused while the tmux server is being restarted" 1 "$rc"
+run "$FLEET" restart --status; eq "a look works then too" 0 "$rc"
+kill "$other"; wait "$other" 2>/dev/null; rm -rf "${FLEET_STATE:?}/locks/tmux-restart"
 run "$FLEET" pause --wait 0 --no-tell --yes; [ -e "$FLEET_STATE/pause.json" ] || run "$FLEET" pause --wait 0 --no-tell
 t "control: the fleet is paused" test -e "$FLEET_STATE/pause.json"
 run "$FLEET" restart --all --wait 0 --no-proof
 eq "a paused fleet is refused" 1 "$rc"; has "in plain words" "$out" "paused"; t "nothing is written" test ! -e "$ROLL"
 run "$FLEET" restart --status; eq "a look works while paused" 0 "$rc"
+run "$FLEET" restart; eq "so does the usage" 2 "$rc"
 run "$FLEET" resume; eq "resume" 0 "$rc" || said
 mkdir -p "$FLEET_STATE/restart"; echo '{}' > "$FLEET_STATE/restart/record.json"
 run "$FLEET" restart --all --wait 0 --no-proof; eq "an open computer restart is refused" 1 "$rc"; has "it says so" "$out" "fleet restore"

@@ -1189,12 +1189,12 @@ def paused(starting=False):
 
 def restart_all_hold(to):
     """Issue #1063: why a message to <to> only waits in its inbox: a running fleet restart --all is stopping or starting it
-    and wakes it for the message right after. None once that run ended or died. The outcome line of a desk's own runner
+    and wakes it for the message right after. None once that run gave up on the lane, ended or died. The outcome line of a desk's own runner
     (FLEET_RESTART_RUNNER) goes through."""
     rec = _read_state_json(os.path.join("restart", "rolling.json"))
     lanes, r = rec.get("lanes"), rec.get("runner")
     x = lanes.get(to) if isinstance(lanes, dict) else None
-    if not isinstance(x, dict) or x.get("state") != "down" or not isinstance(r, dict) or os.environ.get("FLEET_RESTART_RUNNER"):
+    if not isinstance(x, dict) or x.get("state") != "down" or x.get("givenUp") or not isinstance(r, dict) or os.environ.get("FLEET_RESTART_RUNNER"):
         return None
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import fleet_pause

@@ -408,6 +408,8 @@ def settle(rec, n, why):
         say("OK %s is back (%s, session %s)" % (n, x["cli"], x["session_id"]))
     else:  # one that is still down stays `down`: the next run and fleet reopen look for that
         x.update(state="down" if why == "it does not run" else "failed", why=why)
+        if x["state"] == "down":
+            x["givenUp"] = True  # this run starts it no more: a message to it no longer waits for that (restart_all_hold)
         say("FAIL %s: %s. Its conversation is kept." % (n, why))
     save(rec)
 
@@ -586,7 +588,7 @@ def guarded(mesh, rec, n, fn):
             return why
         except UNREADABLE:
             pass
-        x["why"] = why  # it stays `down`: named, and the next run looks first
+        x.update(why=why, givenUp=True)  # it stays `down`: named, and the next run looks first
         save(rec)
         say("FAIL %s: %s" % (n, why))
         return None
@@ -707,6 +709,7 @@ def bring_up(mesh, rec, np):
         if came_back(mesh, n, x) == "it still runs in its old process":  # the run ended before the stop
             x.update(state="pending")
             save(rec)
+            nudge(mesh, rec, n)
             continue
         if restarted_since(n, x) and came_back(mesh, n, x) == "it does not run":
             x.update(state="skipped", why="it was started again after that run and does not run now, so somebody stopped it: "
@@ -735,7 +738,8 @@ def bring_up(mesh, rec, np):
             if not why:
                 break
             if time.monotonic() >= end:
-                x["why"] = why
+                x.update(why=why, givenUp=True)
+                save(rec)
                 say("FAIL %s: %s" % (n, why))
                 break
             time.sleep(1)
@@ -750,10 +754,15 @@ def order(rec, me):
 
 def begin(mesh, a, me):
     """The record of this run: a new one, or the one of a run that died."""
-    old, (targets, untouched) = read_rolling(), survey(mesh)
+    old, news = read_rolling(), []
+    if old:  # what that run still owed, before the look at what each lane has now
+        had = len(old.get("warnings") or [])
+        after(mesh, old, list(old["lanes"]))
+        news = (old.get("warnings") or [])[had:]
+    targets, untouched = survey(mesh)
     down = {n: x for n, x in (old or {}).get("lanes", {}).items() if x["state"] == "down"}
     rec = {"id": "%s-%d" % (time.strftime("%Y%m%dT%H%M%S"), os.getpid()), "at": fp.stamp(), "started": time.time(), "by": fp.who(),
-           "caller": me, "lanes": {}, "done": False}
+           "caller": me, "lanes": {}, "done": False, "warnings": news}
     if old and not old.get("done") and time.time() - float(old.get("started") or 0) < GO_ON:
         say("going on with the run of %s" % old["at"])
         rec.update(id=old["id"], at=old["at"], started=old["started"])
@@ -762,9 +771,6 @@ def begin(mesh, a, me):
                         and targets[n]["session_id"] == x["session_id"]
                         and (targets[n]["pid"] != x.get("pid") if x["acp"] else targets[n]["pane"] != x["pane"])})
     else:  # one that runs again since then, in its own conversation, is restarted like any other
-        if old:
-            after(mesh, old, list(old["lanes"]))  # its goal, before the look at what each lane has now
-            targets, untouched = survey(mesh)
         down = {n: x for n, x in down.items() if (targets.get(n) or {}).get("session_id") != x["session_id"]}
     # one that somebody started anew since then, and that runs, is that lane now
     down = {n: x for n, x in down.items() if not (n in targets and targets[n]["session_id"] != x["session_id"] and restarted_since(n, x))}
@@ -778,8 +784,9 @@ def begin(mesh, a, me):
                 and (n in targets or n in untouched) and (roster_row(n).get("status") or "live") == "live"):
             targets[n] = x
             untouched.pop(n, None)
-    for n in down:
+    for n, x in down.items():
         untouched.pop(n, None)
+        x.pop("givenUp", None)
     rec["lanes"] = {n: targets[n] for n in sorted(targets)}
     rec["untouched"] = untouched
     rec["runner"] = {"pid": os.getpid(), "start": fp.start_of(os.getpid())}
@@ -811,7 +818,26 @@ def summary(rec):
     return out, 1 if bad else 3 if by["skipped"] or by["pending"] or owe or rec.get("warnings") else 0
 
 
+def late(mesh, rec):
+    """A lane this run gave up on may run by now: somebody reopened it, or a message did."""
+    down = [n for n, x in rec["lanes"].items() if x["state"] == "down"]
+    for n in down:
+        x = rec["lanes"][n]
+        try:
+            now = came_back(mesh, n, x)
+            if now == "it still runs in its old process":
+                x["state"] = "pending"
+                save(rec)
+                nudge(mesh, rec, n)
+            elif now != "it does not run":
+                settle(rec, n, now)
+        except UNREADABLE as e:
+            warn(rec, "WARN %s: %s" % (n, cant_check(e)))
+    after(mesh, rec, down)
+
+
 def finish(mesh, rec, me, halted):
+    late(mesh, rec)
     rec["done"], rec["ended"] = not halted and not any(x.get("owe") for x in rec["lanes"].values()), fp.stamp()
     rec.pop("runner", None)
     save(rec)
