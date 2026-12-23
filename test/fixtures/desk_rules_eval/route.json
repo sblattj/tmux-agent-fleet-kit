@@ -60,6 +60,7 @@
       "(?i)own-PR",
       "(?i)own PR",
       "(?i)PR-SWEEP",
+      "(?i)swept PR",
       "(?i)pr-lanes"
     ]
   },

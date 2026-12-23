@@ -52,7 +52,8 @@
       "(?i)own PRs",
       "(?i)own-PR",
       "(?i)pr-loop",
-      "(?i)PR-SWEEP"
+      "(?i)PR-SWEEP",
+      "(?i)swept PR"
     ]
   },
   {
