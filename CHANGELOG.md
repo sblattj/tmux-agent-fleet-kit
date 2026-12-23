@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Added
+
+- `test/eval_desk_rules.py` has 40 new scenarios, a worker lane among its desks, and the verbs `record`, `compare` and `report` in place of `--old` and `--new` (refs #920). It runs each desk on the model it really uses, stores every run so a stop can go on later, and sets a trimmed role text against stored runs of the uncut one. `test/fixtures/desk_rules_eval/FORMAT.md` has the scenario format.
+- Claude ROUTE, AUTH, OUTBOX and INBOX start smaller, through settings alone (refs #920). No role text changed. Measured at the first request of an interactive start: about 10,700 fewer tokens for ROUTE and AUTH and 15,600 for OUTBOX and INBOX.
+  - All four list their skills by name with few descriptions, as DECIDE does, and start without Workflow and ScheduleWakeup. OUTBOX and INBOX also start without the Agent tool and the advisor.
+  - Every skill still loads, and background commands, Monitor, SendMessage and ToolSearch work as before. DECIDE, workers and the other CLIs start as they did.
+  - New `[keep_tools]` table in `roles.toml` brings any of these back for one desk (`outbox = ["Agent"]`), DECIDE's own list included, and a launch `--env` for `SLASH_COMMAND_TOOL_CHAR_BUDGET` or `CLAUDE_CODE_DISABLE_ADVISOR_TOOL` now wins over a desk's settings. `fleet roles keep-tools ROLE` prints it. A running desk changes at its next start (`fleet desks restart <DESK>`).
+  - An ACP lane that a desk launches or reopens no longer inherits the desk's short skills list or advisor switch.
+- `test/desk_trim_vm.py` plays the same made-up calls on the kit's real desks in two throwaway OrbStack machines, one kit against another, and scores what is left on disk (refs #920). It shows whether a shorter role or rule text keeps a desk's behavior. The machines can't reach this computer, and a run stops when that check fails. `test/desk_trim_setup_copy.py` copies named parts of a person's setup for it and checks the copy for secrets. See `docs/desk-trim-runner.md`.
+
+### Changed
+
+- The shared rules every desk and lane reads at start are about 4,600 bytes shorter, so each one starts with less in its context (refs #920). No rule was dropped: reasons, rare cases and settings moved to a new skill, `fleet-rules-detail`, which any CLI prints with `fleet skills show fleet-rules-detail` (one more file per desk: `route.md`, `auth.md`, `outbox.md`, `inbox.md`). `test/fixtures/rules_trim/moved-rules.tsv` lists where each old rule is now.
+- ROUTE's role text is about 5,700 bytes shorter, so ROUTE starts with less in its context (refs #920). No rule was dropped: flags and rare cases moved to `fleet skills show fleet-rules-detail route.md`, and each role line that has more there names the heading. `test/fixtures/route_trim/moved-rules.tsv` lists where each old sentence is now. The text also says now what the kit does with a lane held on ROUTE: any message reopens it, but only one from ROUTE re-arms its goal.
+- The AUTH, OUTBOX and INBOX role texts are about 2,700 bytes shorter together (refs #920). No rule was dropped, and one is plainer: INBOX leaves a login or opening code out of a quote altogether, not masked. Settings, message shapes and the steps of rare jobs (a Jira post by MCP, a joined draft, a Claude sign-in on another machine) moved to the desk's file in `fleet-rules-detail`, and the role text names the moment to print it. `test/fixtures/rules_trim/role-<desk>.tsv` lists where each rule of a changed line is now, checked by `test/test_role_trim_moved.py`.
+- A worker lane's role text is about 1,000 bytes shorter (refs #920). No rule was dropped: what the shared rules already say went, and two rare cases moved to `fleet skills show fleet-rules-detail worker.md`. `test/fixtures/rules_trim/worker-moved-rules.tsv` lists where each old rule is now.
+
 ## v1.0.46 (2026-12-23)
 
 ### Added
@@ -44,13 +61,6 @@
   - It approves nothing. An unused approval is void, and the draft needs a new card and a new `send N`. A send that already began can't be snoozed.
   - A snoozed draft that OUTBOX reported as pressed stays in the draft lists and in `fleet outbox status`, with the answer it waits for (`sent N`, or `not sent N` where that is possible), and the `Drafts:` line counts it once, as unclear.
   - The key is `Z` in the info pane's outbox view, and `Snooze 1d` is the button on an open draft in the Fleet UI.
-- `test/eval_desk_rules.py` has 34 new scenarios, a worker lane among its desks, and the verbs `record`, `compare` and `report` in place of `--old` and `--new` (refs #920). It runs each desk on the model it really uses, stores every run so a stop can go on later, and sets a trimmed role text against stored runs of the uncut one. `test/fixtures/desk_rules_eval/FORMAT.md` has the scenario format.
-- Claude ROUTE, AUTH, OUTBOX and INBOX start smaller, through settings alone (refs #920). No role text changed. Measured at the first request of an interactive start: about 10,700 fewer tokens for ROUTE and AUTH and 15,600 for OUTBOX and INBOX.
-  - All four list their skills by name with few descriptions, as DECIDE does, and start without Workflow and ScheduleWakeup. OUTBOX and INBOX also start without the Agent tool and the advisor.
-  - Every skill still loads, and background commands, Monitor, SendMessage and ToolSearch work as before. DECIDE, workers and the other CLIs start as they did.
-  - New `[keep_tools]` table in `roles.toml` brings any of these back for one desk (`outbox = ["Agent"]`), DECIDE's own list included, and a launch `--env` for `SLASH_COMMAND_TOOL_CHAR_BUDGET` or `CLAUDE_CODE_DISABLE_ADVISOR_TOOL` now wins over a desk's settings. `fleet roles keep-tools ROLE` prints it. A running desk changes at its next start (`fleet desks restart <DESK>`).
-  - An ACP lane that a desk launches or reopens no longer inherits the desk's short skills list or advisor switch.
-- `test/desk_trim_vm.py` plays the same made-up calls on the kit's real desks in two throwaway OrbStack machines, one kit against another, and scores what is left on disk (refs #920). It shows whether a shorter role or rule text keeps a desk's behavior. The machines can't reach this computer, and a run stops when that check fails. `test/desk_trim_setup_copy.py` copies named parts of a person's setup for it and checks the copy for secrets. See `docs/desk-trim-runner.md`.
 
 ### Changed
 
@@ -61,10 +71,6 @@
   - A new peer on a further relay starts with only the lanes named at `join` and with its files off; `join` prints how to open more. The first relay and peers already set up keep what they have, and `fleet relay status` shows each peer's lanes and files setting.
   - `fleet relay send-file` refuses a file that came in on another relay, also through a link or as an exact copy while its hash is on record. Changed or retyped content is not caught.
   - Messages of several lines show their later lines indented in `peer_inbox`. The stored text is unchanged.
-- The shared rules every desk and lane reads at start are about 4,600 bytes shorter, so each one starts with less in its context (refs #920). No rule was dropped: reasons, rare cases and settings moved to a new skill, `fleet-rules-detail`, which any CLI prints with `fleet skills show fleet-rules-detail` (one more file per desk: `route.md`, `auth.md`, `outbox.md`, `inbox.md`). `test/fixtures/rules_trim/moved-rules.tsv` lists where each old rule is now.
-- ROUTE's role text is about 5,700 bytes shorter, so ROUTE starts with less in its context (refs #920). No rule was dropped: flags and rare cases moved to `fleet skills show fleet-rules-detail route.md`, and each role line that has more there names the heading. `test/fixtures/route_trim/moved-rules.tsv` lists where each old sentence is now. The text also says now what the kit does with a lane held on ROUTE: any message reopens it, but only one from ROUTE re-arms its goal.
-- The AUTH, OUTBOX and INBOX role texts are about 2,700 bytes shorter together (refs #920). No rule was dropped, and one is plainer: INBOX leaves a login or opening code out of a quote altogether, not masked. Settings, message shapes and the steps of rare jobs (a Jira post by MCP, a joined draft, a Claude sign-in on another machine) moved to the desk's file in `fleet-rules-detail`, and the role text names the moment to print it. `test/fixtures/rules_trim/role-<desk>.tsv` lists where each rule of a changed line is now, checked by `test/test_role_trim_moved.py`.
-- A worker lane's role text is about 1,000 bytes shorter (refs #920). No rule was dropped: what the shared rules already say went, and two rare cases moved to `fleet skills show fleet-rules-detail worker.md`. `test/fixtures/rules_trim/worker-moved-rules.tsv` lists where each old rule is now.
 
 ### Fixed
 
