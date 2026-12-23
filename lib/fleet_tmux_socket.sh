@@ -38,8 +38,8 @@ fleet_tmux_socket_pick() {
   [ "${FLEET_TMUX_SOCKET_LEGACY:-}" != 1 ] || return 0
   local sess=${FLEET_TMUX_SESSION:-fleet} own=${FLEET_TMUX_SOCKET_NAME:-fleet} o=0 d=0 op= dp=
   # one call per server: is the session there, and every pane's id and start command (for #1060 below)
-  op=$(env -u TMUX tmux -uL "$own" has-session -t "=$sess" ';' list-panes -a -F '#{pane_id} #{pane_start_command}' 2>/dev/null) && o=1
-  dp=$(env -u TMUX tmux -uL default has-session -t "=$sess" ';' list-panes -a -F '#{pane_id} #{pane_start_command}' 2>/dev/null) && d=1
+  op=$(env -u TMUX tmux -u -L "$own" has-session -t "=$sess" ';' list-panes -a -F '#{pane_id} #{pane_start_command}' 2>/dev/null) && o=1
+  dp=$(env -u TMUX tmux -u -L default has-session -t "=$sess" ';' list-panes -a -F '#{pane_id} #{pane_start_command}' 2>/dev/null) && d=1
   if [ "$o" = 1 ] && [ "$d" = 1 ]; then
     printf 'FAIL tmux socket: the fleet session %s is on two servers, tmux -L %s and the default socket (a move half done?). Pick one: FLEET_TMUX_SOCKET=%s for the new one, FLEET_TMUX_SOCKET=default for the old one, or stop the one you do not want (issue #680)\n' \
       "$sess" "$own" "$own" >&2
@@ -53,8 +53,9 @@ fleet_tmux_socket_pick() {
   local st=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet} got
   st=${st%/}
   if [ -s "$st/roster.json" ] && ! fleet_tmux_socket_holds "$st" "$op"; then
-    got=$(python3 "$FLEET_TMUX_SOCKET_LIB/fleet_tmux_socket.py" pick) || {
-      [ $? != 3 ] || return 1  # 3: refused, with its FAIL line. No python: the pick by name, as before
+    got=$(python3 "$FLEET_TMUX_SOCKET_LIB/fleet_tmux_socket.py" pick 2>/dev/null) || {
+      # 3 and a FAIL line: refused. Python missing or too old: the pick by name, as before, and the command says so itself
+      case $?$got in 3FAIL*) printf '%s\n' "$got" >&2; return 1 ;; esac
       got=${own:-default}
     }
     [ "$got" = default ] || printf '%s' "$got"

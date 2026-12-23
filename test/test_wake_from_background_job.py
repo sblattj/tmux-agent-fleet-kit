@@ -682,15 +682,16 @@ added = []
 def pause(s):
     sleep(s)
     if not added and time.time() - begin > 2:
-        added.append(1)
+        added.append(time.time() - begin)
         add('b')
-    if len(added) == 1 and time.time() - begin > 4:
-        added.append(1)
+    if len(added) == 1 and time.time() - begin > added[0] + 1:
+        added.append(time.time() - begin)
         add('c', quiet='record-only')  # asks for no wake, so it buys no time
 m.time.sleep = pause
 got = m.wake_later('desk')
 took = time.time() - begin
-print(got, 5 <= took < 6.8, len(told), int(3 <= told[0] < 4.5))
+# 3 s from b, and not 3 s from c; ROUTE heard of a at a's own limit, before the end
+print(got, took - added[0] >= 2.9 and took - added[1] < 3, len(told), int(3 <= told[0] < took - 1))
 """, FLEET_WAKE_DEFER_MAX="3", FLEET_WAKE_BACKOFF="0.2"))
 
     def test_a_waker_that_waited_for_the_pane_sees_the_wake_may_have_landed(self):
