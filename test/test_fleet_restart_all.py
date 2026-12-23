@@ -25,7 +25,7 @@ PS = """  100     1 Ss    01:00:00 bash /state/launch/L.sh
 class Mesh:
     @staticmethod
     def _tmux_argv(*a):
-        return ["tmux"] + list(a)
+        return ["tmux", "-S", "/nonexistent/no-server"] + list(a)
 
 
 def left(extra, cli="codex", ps=PS):
