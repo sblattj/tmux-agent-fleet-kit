@@ -46,6 +46,11 @@ SEPARATORS = ("||", "&&", ";", "|", "&", "\n", "(", ")", "{", "}")
 NAIVE_SPLIT = re.compile(r"\|\||&&|[;|&\n]|\$\(|`|\(|\)|\{|\}")
 
 
+# The help and the plan of fleet restore and fleet prepare-restart, readable for every role. Only as the whole command:
+# with nothing before, after or around it there is no other way for a shell to read it.
+READS = re.compile(r"(?:fleet|tafk) (?:(?:restore|prepare-restart) (?:-h|--help|--dry-run)|restore --dry-run --json)")
+
+
 def guard_file(role):
     return os.path.join(ROOT, "roles", "%s.guard.json" % role)
 
@@ -389,6 +394,8 @@ def decide(role, tool, command=None, tool_input=None):
         return BUILTIN_JIRA_EDIT
     if tool == "apply_patch":
         return decide(role, "Edit") or decide(role, "Write")
+    if tool == "Bash" and isinstance(command, str) and READS.fullmatch(command):
+        return None
     for rule in load_rules(role):
         m = RULE.match(rule.strip())
         if not m or m.group(1) != tool:

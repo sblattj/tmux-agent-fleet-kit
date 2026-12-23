@@ -67,7 +67,7 @@ bring_back_record() { # issue #1053: what fleet prepare-restart wrote down; it a
       can_start "$try" "fleet start, then fleet restore" || return
     fi
     say "bringing back what fleet prepare-restart stopped (try $try)"
-    if fl restore ${rest[@]+"${rest[@]}"}; then say "the fleet is back"; return; fi
+    if FLEET_RESTART_LOG=$STATE/log/start-at-sign-in.log fl restore ${rest[@]+"${rest[@]}"}; then say "the fleet is back"; return; fi
     say "the fleet is not all back"
     [ "$try" = 3 ] || sleep "${FLEET_SIGN_IN_RETRY:-20}"
   done

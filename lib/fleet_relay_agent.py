@@ -2263,7 +2263,10 @@ def main(argv=None):
         return fleet_relay_file.cli(argv[1:])
     core = _core()
     if not argv or argv[0] not in COMMANDS and argv[0] not in ("pub", "check"):
-        if argv:  # fleet_relay's own `send`, or its usage line
+        if argv[:1] in (["-h"], ["--help"], ["help"]):
+            sys.stdout.write(USAGE)
+            return 0
+        if argv[:1] == ["send"]:  # fleet_relay's own
             try:
                 return core.main(argv)
             except (core.RelayError, ValueError) as e:

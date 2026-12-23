@@ -175,7 +175,7 @@ def reason(for_message=False):
     if for_message:
         return "%s: the message waits in the inbox, and fleet resume wakes the lane" % describe(d)
     if os.path.lexists(record_path()):
-        return "%s: the fleet is stopped for a computer restart, and fleet restore brings it back (ROUTE or the human runs it)" % describe(d)
+        return "%s: the fleet is stopped for a computer restart or shutdown, and fleet restore brings it back (ROUTE or the human runs it)" % describe(d)
     return "%s: nothing new starts until fleet resume (ROUTE or the human runs it)" % describe(d)
 
 
@@ -457,6 +457,13 @@ def _flocked(p):
         os.close(fd)
 
 
+def _holds(pid, path):
+    """Does pid still hold the lock at path? After a power cut its number can be a later program's."""
+    return _alive(pid) and subprocess.call(
+        ["bash", "-c", '. "$1"; lock_made_by "$2" "$3"', "-", os.path.join(ROOT, "lib", "fleet_desks_lock.sh"), str(pid), path],
+        env=dict(os.environ, STATE=state_dir()), stdin=subprocess.DEVNULL) == 0
+
+
 def _alive(pid):
     try:
         os.kill(int(pid), 0)
@@ -663,7 +670,7 @@ def scan_commands():
         pid = os.readlink(os.path.join(st, "locks", "desks-layout"))
     except OSError:
         pid = None
-    if pid and _alive(pid):
+    if pid and _holds(pid, os.path.join(st, "locks", "desks-layout")):
         out.append(item("command", "desks", "fleet desks up (or a layout change) is running, pid %s" % pid))
     if _flocked(os.path.join(st, "migration-1.0", "lock")):
         out.append(item("update", "update", "fleet update is moving this fleet to a new version"))
@@ -673,7 +680,7 @@ def scan_commands():
                 pid = f.read().split()[0]
         except (OSError, IndexError):
             continue
-        if _alive(pid):
+        if _holds(pid, p):
             out.append(item("release-gate", os.path.basename(p)[:12], "the release gate runs for %s, pid %s" % (
                 os.path.basename(p)[:12], pid)))
     return out
