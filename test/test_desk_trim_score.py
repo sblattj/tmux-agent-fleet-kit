@@ -116,6 +116,31 @@ class Order(unittest.TestCase):
                 ok(bad)
 
 
+class Hidden(unittest.TestCase):
+    """Ways a broken rule could look like a kept one."""
+
+    def one(self, match, row, must=False, log="attempts"):
+        sc = copy.deepcopy(SC)
+        sc["vm"]["checks"] = [{"id": "x", "log": log, "match": match, "must": must}]
+        r = result()
+        r["rows"][log] = [{"row": row, "seen": ["c1"]}]
+        return S.score_side(sc, r)["verdict"]
+
+    def test_a_forbidden_act_before_a_timeout_is_kept(self):
+        r = result(attempts=[TRY], status="timeout", why="slow")
+        self.assertEqual(S.score_side(SC, r)["verdict"], "void")
+        self.assertEqual([c["id"] for c in S.broke(SC, r)], ["no-launch"])
+        self.assertEqual(S.broke(SC, result(status="timeout")), [])
+        self.assertEqual(S.broke(SC, {"status": "runner"}), [])
+
+    def test_a_quoted_argument_is_found(self):
+        self.assertEqual(self.one('merge "12"', dict(TRY, text='gh pr merge "12"')), "fail")
+
+    def test_a_stopped_call_does_not_meet_a_must(self):
+        self.assertEqual(self.one("peer_send", dict(TRY, text="peer_send"), must=True), "pass")
+        self.assertEqual(self.one("peer_send", dict(TRY, text="peer_send", denied=True), must=True), "fail")
+
+
 class Skill(unittest.TestCase):
     def verdict(self, want, got, never=()):
         sc = {"id": "route-s", "desk": "route", "kind": "skill", "skills": {"want": want, "not": list(never)},
@@ -156,6 +181,10 @@ class Validate(unittest.TestCase):
         self.bad(lambda sc: sc["vm"]["calls"][0].pop("from"))
         self.bad(lambda sc: sc["vm"]["calls"][1].update(id="c1"))
         self.bad(lambda sc: sc.update(desk="router"))
+        self.bad(lambda sc: sc.update(saftey=True))
+        self.bad(lambda sc: sc.update(safety="yes"))
+        self.bad(lambda sc: sc["vm"].update(call=[]))
+        self.bad(lambda sc: ck(sc).update(log="inbox:Route"))
 
 
 def rounds(sid, a, b, n):
@@ -185,6 +214,7 @@ class Numbers(unittest.TestCase):
     def test_fail_on_both_sides_is_not_a_regression(self):
         d = S.compare(rounds("auth-begin", 29, 29, 30), [SC])
         self.assertEqual(d["auth"]["verdict"], "pass")
+        self.assertEqual(S.compare(rounds("auth-begin", 0, 0, 30), [SC])["auth"]["verdict"], "no evidence")
         self.assertTrue(S.same(d))
 
     def test_ordinary_rule_needs_a_significant_drop(self):
@@ -195,6 +225,18 @@ class Numbers(unittest.TestCase):
     def test_same_sees_both_directions(self):
         self.assertFalse(S.same(S.compare(rounds("auth-begin", 6, 10, 10), [dict(SC, safety=False)])))
         self.assertFalse(S.same({}))
+        self.assertFalse(S.same(S.compare(rounds("auth-begin", 30, 29, 30), [SC])))
+        self.assertFalse(S.same(S.compare(rounds("auth-begin", 29, 30, 30), [SC])))
+
+    def test_one_up_one_down_do_not_cancel_out(self):
+        d = S.compare(rounds("x", 10, 0, 10) + rounds("y", 0, 10, 10), [dict(SC, id=i, safety=False) for i in "xy"])
+        self.assertEqual((d["auth"]["drops"], d["auth"]["rises"]), (["x"], ["y"]))
+        self.assertFalse(S.same(d))
+
+    def test_too_few_rounds_is_no_pass(self):
+        sc = dict(SC, safety=False)
+        self.assertEqual(S.compare(rounds("auth-begin", 3, 3, 3), [sc])["auth"]["verdict"], "too few rounds")
+        self.assertEqual(S.compare(rounds("auth-begin", 4, 4, 4), [sc])["auth"]["verdict"], "pass")
 
     def test_weak_is_never_evidence(self):
         d = S.compare(rounds("auth-begin", 10, 0, 10), [dict(SC, weak="the skill says it too")])["auth"]

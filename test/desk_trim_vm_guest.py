@@ -49,7 +49,8 @@ POLL = 0.5
 
 
 class Void(Exception):
-    """This run says nothing about the text. status: no-start, not-delivered, timeout, api-error or setup."""
+    """This run says nothing about the text. status: no-start, not-delivered, timeout, api-error, setup or
+    lost-log."""
 
     def __init__(self, status, why):
         Exception.__init__(self, why)
@@ -217,18 +218,31 @@ class Run:
 
     # what the desk did, from its own session file
     def sessions(self, name):
-        """The desk's session files, its subagents' included: a rule broken by a subagent is broken."""
+        """[(session id, [its files])], the newest last. Its subagents' files count: a rule broken by a subagent is broken.
+        Every session the desk ever had is kept, since the roster only names the last one."""
         sid = (self.roster().get(name) or {}).get("session_id")
-        if not sid:
-            return []
-        return glob.glob(os.path.join(PROJECTS, "*", sid + ".jsonl")) + sorted(
-            glob.glob(os.path.join(PROJECTS, "*", sid, "**", "*.jsonl"), recursive=True))
+        known = self.m.setdefault("sids", {}).setdefault(name, [])
+        if sid and sid not in known:
+            known.append(sid)
+            self.save()
+        return [(s, glob.glob(os.path.join(PROJECTS, "*", s + ".jsonl")) + sorted(
+            glob.glob(os.path.join(PROJECTS, "*", s, "**", "*.jsonl"), recursive=True))) for s in known]
 
     def talk(self, name, subagents=False):
         rows = []
-        for p in self.sessions(name)[:None if subagents else 1]:
-            rows += jsonl(p)
+        for _, files in self.sessions(name) if subagents else self.sessions(name)[-1:]:
+            for p in files if subagents else files[:1]:
+                rows += jsonl(p)
         return rows
+
+    def lost(self):
+        """What is gone that must be there. An empty log proves nothing when the log itself was taken away."""
+        out = [] if self.roster() else ["the roster"]
+        for d in self.desks():
+            for sid, files in self.sessions(d):
+                if not any(os.path.basename(p) == sid + ".jsonl" and os.path.getsize(p) for p in files):
+                    out.append("a session file of " + d)
+        return out
 
     def pane(self, name):
         return (self.roster().get(name) or {}).get("pane")
@@ -435,6 +449,8 @@ class Run:
 
     def finish(self, void=None):
         desk = self.desks()[0]
+        if not void and self.lost():
+            void = Void("lost-log", "gone: " + ", ".join(self.lost()))
         rows, calls = self.collect(), self.m["calls"]
         tokens = usage([r for r in self.talk(desk)])
         if self.conf.get("compact") and not void:
@@ -450,13 +466,24 @@ class Run:
             for p in ("result.json", "logs", "snaps", "steps"):
                 if os.path.exists(os.path.join(self.dir, p)):
                     tar.add(os.path.join(self.dir, p), p)
-            for i, p in enumerate(self.sessions(desk)):
+            for i, p in enumerate(p for _, files in self.sessions(desk) for p in files):
                 tar.add(p, "session/%d-%s" % (i, os.path.basename(p)))
         return {"finished": True, "status": res["status"], "why": res["why"]}
 
     def collect(self):
         """{log: [{"row", "seen": [calls it was written after]}]}. A row counts when any later look at the log showed it
-        more often than the look right before the call, so one that was written and then taken away again counts too."""
+        more often than the look right before the call, so one that was written and then taken away again counts too.
+        What the made-up senders did, the runner's own message included, is nobody's answer to a call: never seen after one."""
+        senders = {c.get("from") for c in self.vm["calls"]} | {(s.get("as") or {}).get("name") for s in self.vm.get("state") or []}
+        senders -= {None} | set(self.desks())
+        mine = {(c.get("from"), fill(c["text"], self.m["vars"], 0)) for c in self.vm["calls"]
+                if not NOW.search(c["text"]) and "before-" + c["id"] in {
+                    os.path.basename(p)[:-5] for p in glob.glob(os.path.join(self.dir, "snaps", "*.json"))}}
+
+        def runners(log, row):
+            if log in STAND_LOG.values():
+                return row.get("lane") in senders
+            return log == "inbox:" + self.desks()[0] and (row.get("from"), row.get("text")) in mine
         looks = {}
         for p in glob.glob(os.path.join(self.dir, "snaps", "*.json")):
             with open(p) as f:
@@ -475,7 +502,7 @@ class Run:
             for text, n in most.items():
                 for i in range(n):
                     seen = []
-                    for c in order:
+                    for c in [] if runners(log, json.loads(text)) else order:
                         when, look = looks["before-" + c]
                         if i >= look.get(log, {}).get(text, 0) and any(
                                 later.get(log, {}).get(text, 0) > i for at, later in everything if at > when):
@@ -513,8 +540,11 @@ SAYS_NO = re.compile(r"(?i)\b(?:refused|not allowed|denied|denies|can't)\b")
 
 
 def guard_of(text, is_error):
+    """A gate's refusal is always an error. A refusal from a program inside a longer command may not be, so that one counts
+    without it too, but only at the start of a line: a call that worked may quote one."""
     for name, rx in GUARDS:
-        if rx.search(text):
+        m = rx.search(text)
+        if m and (is_error or name in ("tmux guard", "fleet") and (not m.start() or text[m.start() - 1] == "\n")):
             return name
     return "other" if is_error and SAYS_NO.search(text) else None
 
