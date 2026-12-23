@@ -248,6 +248,43 @@ class FindsTheServerTest(Base):
         self.assertIn("more than one tmux server (alpha, beta)", out)
         self.assertIn("FAIL tmux socket", self.run_job([os.path.join(KIT, "bin", "fleet"), "ls"]))
 
+    def shell(self, script, **more):
+        """SCRIPT in the system's own bash (3.2 on a Mac), after sourcing the shell's socket pick."""
+        env = dict({"PATH": os.environ["PATH"], "HOME": self.tmp, "TMUX_TMPDIR": self.tmp, "FLEET_STATE": self.tmp,
+                    "FLEET_TMUX_SOCKET_NAME": "own"}, **more)
+        return subprocess.run(["/bin/bash", "-c", 'set -euo pipefail; . "$0"; ' + script,
+                               os.path.join(LIB, "fleet_tmux_socket.sh")],
+                              env=env, capture_output=True, text=True, timeout=60)
+
+    def test_the_shell_pick_with_a_python_that_prints_too_much_or_nothing(self):
+        with open(os.path.join(self.tmp, "roster.json"), "w") as f:
+            json.dump({"desk": {"pane": "%0", "status": "live"}}, f)
+        fake = os.path.join(self.tmp, "fake")
+        os.makedirs(fake)
+        for body, want in (("", "own"), ("echo hook on; echo alpha", "alpha"), ("echo default", ""),
+                           ("echo half; exit 1", "own"), ("echo hook on; echo FAIL two; exit 3", None)):
+            with open(os.path.join(fake, "python3"), "w") as f:
+                f.write("#!/bin/sh\n%s\n" % body)
+            os.chmod(os.path.join(fake, "python3"), 0o755)
+            got = self.shell("fleet_tmux_socket_pick", PATH=fake + ":" + os.environ["PATH"])
+            with self.subTest(body=body):
+                if want is None:
+                    self.assertEqual((1, "", "FAIL two\n"), (got.returncode, got.stdout, got.stderr))
+                else:
+                    self.assertEqual((0, want, ""), (got.returncode, got.stdout, got.stderr))
+
+    def test_the_shell_pick_reads_a_long_roster_quickly(self):
+        # bash 3.2 took 25 s for the last of 200 rows; every command without FLEET_TMUX_SOCKET waits for this
+        rows = {"L%03d" % i: {"pane": None, "status": "parked", "why": "é" + "x" * 900} for i in range(200)}
+        rows["L199"].update(pane="%7", status="live")
+        with open(os.path.join(self.tmp, "roster.json"), "w") as f:
+            json.dump(rows, f, indent=2, ensure_ascii=False)
+        ask = 'fleet_tmux_socket_holds "$FLEET_STATE" "%s bash $FLEET_STATE/launch/L199.sh" && echo yes || echo no'
+        begin = time.time()
+        self.assertEqual("yes\n", self.shell(ask % "%7", LC_ALL="en_US.UTF-8").stdout)
+        self.assertLess(time.time() - begin, 8)
+        self.assertEqual("no\n", self.shell(ask % "%8").stdout)
+
 
 class RetryTest(Base):
     def test_a_refused_wake_lands_once_tmux_answers_again(self):

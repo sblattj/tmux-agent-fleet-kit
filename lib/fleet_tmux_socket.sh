@@ -50,14 +50,14 @@ fleet_tmux_socket_pick() {
   # with FLEET_TMUX_SOCKET=<name> is on neither). A server that runs one of this fleet's launch scripts in
   # a pane the roster records is the fleet's; when the one picked by name runs none, the python twin looks for the server
   # that holds the roster's panes.
-  local st=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet} got
+  local st=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet} got rc=0
   st=${st%/}
   if [ -s "$st/roster.json" ] && ! fleet_tmux_socket_holds "$st" "$op"; then
-    got=$(python3 "$FLEET_TMUX_SOCKET_LIB/fleet_tmux_socket.py" pick 2>/dev/null) || {
-      # 3 and a FAIL line: refused. Python missing or too old: the pick by name, as before, and the command says so itself
-      case $?$got in 3FAIL*) printf '%s\n' "$got" >&2; return 1 ;; esac
-      got=${own:-default}
-    }
+    got=$(python3 "$FLEET_TMUX_SOCKET_LIB/fleet_tmux_socket.py" pick 2>/dev/null) || rc=$?
+    got=${got##*$'\n'}  # a python that prints a line of its own at start
+    # 3 and a FAIL line: refused. Python missing, broken or too old: the pick by name, as before, and the command says so
+    case $rc$got in 3FAIL*) printf '%s\n' "$got" >&2; return 1 ;; esac
+    [ "$rc" = 0 ] && [ -n "$got" ] || got=${own:-default}
     [ "$got" = default ] || printf '%s' "$got"
     return 0
   fi
@@ -65,7 +65,7 @@ fleet_tmux_socket_pick() {
 }
 
 fleet_tmux_socket_holds() { # STATE PANES: does a pane run STATE's launch script of a lane, with its id in the roster?
-  local ln id name ros row real=
+  local LC_ALL=C ln id name ros row pre real=  # C: bash 3.2 cuts a long string much faster by bytes
   case $2 in
     *"$1/launch/"*) ;;
     *) real=$(cd "$1" 2>/dev/null && pwd -P) || return 1  # the lanes may have been started with the other spelling
@@ -78,7 +78,8 @@ fleet_tmux_socket_holds() { # STATE PANES: does a pane run STATE's launch script
     name=${name%%.sh*}
     # that lane's own row, up to its first closing brace; one this can't read costs only the python look
     case $ros in *"\"$name\": {"*) ;; *) continue ;; esac
-    row=${ros#*"\"$name\": {"}
+    pre=${ros%%"\"$name\": {"*}  # not ${ros#*...}: bash 3.2 takes seconds for that on a long roster
+    row=${ros:$((${#pre} + ${#name} + 5))}
     row=${row%%\}*}
     case $row in *'"status": "parked"'* | *'"status": "done"'*) continue ;; esac
     case $row in *"\"pane\": \"$id\""* | *"\"pane\":\"$id\""*) return 0 ;; esac
