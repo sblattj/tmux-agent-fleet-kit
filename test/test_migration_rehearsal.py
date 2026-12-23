@@ -27,9 +27,11 @@ class Update(cases.Rehearsal):
         # The schedule's jobs (state/schedule/, new files in learn/, pr-sweep/, watch/) run on the supervisor's own timer, which desks up
         # started, not on the update; their first run can land in this window on a slow runner.
         # #446: the update ends by turning the adaptive desk layout on: desk panes change window, keeping id and process.
+        # #1053: whoever takes the desks lock, the update too, leaves its pid and boot id beside it.
         self.check("fresh 1.0: an update changes nothing but the layout",
                    [c for c in checks.untouched(before, f) if "FETCH_HEAD" not in c and not checks.schedule_runtime(c)
-                    and not c.startswith("changed pane ") and "state/desk-layout." not in c])
+                    and not c.startswith("changed pane ") and "state/desk-layout." not in c
+                    and c != "changed state/locks/desks-layout.boot"])
         layout = f.tmux("show-options", "-qv", "-t", "fleet:", "@fleet-desk-layout", code=None).stdout.strip()
         self.check("fresh 1.0: the update turned the adaptive desk layout on", [] if layout == "1" else [f"option is {layout!r}"])
         self.check("fresh 1.0: the layout kept every pane and process",
