@@ -103,6 +103,8 @@ ROUTES = [
     ("GET", r"/burn", "burn", "fleet_ui_panels", "burn", lambda m, q, b: ()),
     ("GET", r"/outbox", "outbox", "fleet_ui_panels", "outbox", lambda m, q, b: ()),
     ("GET", r"/outbox/([A-Za-z0-9._:@-]{1,128})/text", "outbox-text", "fleet_ui_panels", "draft_text", lambda m, q, b: (m.group(1),)),
+    ("POST", r"/outbox/([A-Za-z0-9._:@-]{1,128})/snooze", "outbox-snooze", "fleet_ui_panels", "snooze_draft",
+     lambda m, q, b: (m.group(1), _str(b, "when"))),
     ("GET", r"/decisions/recent", "decisions-recent", "fleet_ui_panels", "decisions_recent",
      lambda m, q, b: (_int(q.get("limit"), 20, 1, 200),)),
     ("GET", r"/relay/messages", "relay-messages", "fleet_ui_panels", "relay_messages",
@@ -194,6 +196,13 @@ def handle(req, method):
     import urllib.parse
     u = urllib.parse.urlsplit(req.path)
     path = u.path[len(PREFIX):] or "/"
+    # The UI encodes each draft id as one path part. Decode once before the route validates it.
+    draft = re.fullmatch(r"/outbox/([^/]+)/(text|snooze)/?", path)
+    if draft:
+        mid = urllib.parse.unquote(draft[1])
+        if "/" in mid:
+            return req._send(404, {"error": "not_found", "detail": path})
+        path = "/outbox/%s/%s" % (mid, draft[2])
     query = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items() if k != "t"}
     body = {}
     if method == "POST":

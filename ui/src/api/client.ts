@@ -57,6 +57,7 @@ export interface Api {
   relayMessages(limit?: number): Promise<RelayState>;
   desks(): Promise<DesksState>;
   draftText(id: string): Promise<DraftText>;
+  snoozeDraft(id: string, when: string): Promise<SnoozeResult>;
   decideChat(q?: ChatQuery): Promise<DecideChatPage>;
 }
 
@@ -160,6 +161,7 @@ export function createApi(base: string, token: string, fetchFn: FetchLike = (i, 
     relayMessages: (limit) => get("/relay/messages" + qs({ limit })),
     desks: () => get("/desks"),
     draftText: (id) => get(`/outbox/${encodeURIComponent(id)}/text`),
+    snoozeDraft: (id, when) => post(`/outbox/${encodeURIComponent(id)}/snooze`, { when }),
     decideChat: (q = {}) => get("/decide/chat" + qs({ after: q.after, before: q.before, limit: q.limit })),
   };
 }

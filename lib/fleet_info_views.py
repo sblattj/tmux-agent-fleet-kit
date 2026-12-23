@@ -219,7 +219,7 @@ LEGEND = [("1-5, tab", "switch view: lanes, calls, outbox, desks, usage"), ("j k
           ("s", "lanes view: sort by last activity (newest first) or by most out tokens so far"),
           ("enter", "lanes and desks: fleet attach; calls: what a letter would run"),
           ("a-z", "calls view: answer the selected call (y/n first for one that posts)"),
-          ("Z", "calls view: snooze the selected call for a day (fleet decisions snooze)"),
+          ("Z", "calls and outbox views: snooze the selected call or draft for a day"),
           ("enter, :", "outbox view: show the draft's card; then :send N, :sent N, :confirm sent N, :not sent N"),
           ("r", "swap ROUTE in here; tmux prefix R swaps the info pane back"),
           ("?", "this legend (j/k scroll it, Esc closes it)"), ("q", "quit (asks y/n)")]
@@ -506,9 +506,22 @@ def outbox_rows(now=None):
                      "trail": trail.get(mid, [])[-4:], "status": (found.get(mid) or {}).get("state"),
                      "number": (found.get(mid) or {}).get("number"), "label": (found.get(mid) or {}).get("label"),
                      "unread": (found.get(mid) or {}).get("unread"),
-                     "copies": ob.posted_copies(msg), "where": ob.where(msg)})
+                     "copies": ob.posted_copies(msg), "where": ob.where(msg),
+                     "snoozedUntil": (found.get(mid) or {}).get("snoozedUntil")})
     rows.sort(key=lambda r: str(r.get("at") or ""), reverse=True)
     return rows
+
+
+def snoozed_line(rows):
+    """Issue #1054: the outbox view's count of snoozed drafts, with the first one back, or None."""
+    if not rows:
+        return None
+    try:
+        from fleet_probe import to_epoch
+        back = time.strftime("%a %H:%M", time.localtime(min(to_epoch(r["snoozedUntil"]) for r in rows)))
+    except Exception:
+        back = "?"
+    return "  %d snoozed, the next one back %s" % (len(rows), back)
 
 
 def age_text(secs):
@@ -574,7 +587,7 @@ class OutboxView(PlainView):
     commands check themselves that the human typed them here (lib/fleet_info_pane_send.py)."""
     name = "outbox"
     own_keys = True
-    keyhint = "1-5 views  j/k select  enter card  : send N  ? keys  q quit"
+    keyhint = "1-5 views  j/k select  enter card  : send N  Z snooze 1d  ? keys  q quit"
 
     def __init__(self, runner=None, tmux=None, notify=None):
         self.runner = runner  # (args) -> (rc, stdout, stderr); default fleet_lc_tui.run_fleet
@@ -638,7 +651,7 @@ class OutboxView(PlainView):
         if rows is None:
             return ["  outbox: ? (ledger not readable)"]
         if not rows:
-            return ["  no open drafts"]
+            return ["  no open drafts"] + [x for x in [snoozed_line(m.get("outboxSnoozed"))] if x]
         out = []
         for r in rows:
             mark, style = mark_of(r)
@@ -650,7 +663,7 @@ class OutboxView(PlainView):
             row.spans = [(23, 31, CHANNEL_STYLE.get(r["channel"].lower(), "acc")), (66, 66 + len(mark), style)]
             row.dim = mark == "SENT"
             out.append(row)
-        return out
+        return out + [Row(x) for x in [snoozed_line(m.get("outboxSnoozed"))] if x]
 
     def detail_lines(self, m, sel, width):
         sub = getattr(self, "_st", {})
@@ -814,6 +827,11 @@ class OutboxView(PlainView):
             if sel in self.items(m):
                 sub["msg"] = self.open_card(sel, sub, st)
             return None
+        if token == "Z" and not st.get("legend"):  # issue #1054: one day, the calls view's own key; it approves nothing
+            sel = (sub["card"] or {}).get("id") or st["sel"].get(self.name)
+            sub["msg"] = self.snooze(sel) if sub["card"] or sel in self.items(m) else "select a draft: Z snoozes it for a day"
+            sub["card"] = None
+            return None
         sub["msg"] = ""
         return plain_key(token, st, m, self, run)
 
@@ -823,6 +841,10 @@ class OutboxView(PlainView):
             return self.runner(args)
         import fleet_lc_tui as lt
         return lt.run_fleet(args, 30)
+
+    def snooze(self, mid):
+        rc, out, err = self.fleet(["outbox", "snooze", mid])
+        return _last(out) if rc == 0 else "%s not snoozed: %s" % (mid, _last(err) or "exit %d" % rc)
 
     def open_card(self, mid, sub, st):
         rc, out, err = self.fleet(["outbox", "preview", mid, "--card", "--from-info-pane"])
@@ -1544,6 +1566,8 @@ def info(m, now):
     m["pausedLine"] = parts.run("pause", paused_line, "PAUSED ?  fleet pause status could not be read")
     m["laneOrder"] = parts.run("lane order", pieces.lane_order)
     m["outbox"] = parts.run("outbox", lambda: outbox_rows(now)) if {"outboxrows", "outboxdetail"} & set(on) else []
+    m["outboxSnoozed"] = [r for r in m["outbox"] or [] if r.get("snoozedUntil")]  # issue #1054: only counted
+    m["outbox"] = m["outbox"] and [r for r in m["outbox"] if not r.get("snoozedUntil")]
     m["callsView"], m["callsError"] = calls_model() if {"callrows", "calldetail", "header2"} & set(on) else (
         None, "switched off")
     # issue #686: one weekly reader. ach is read once; its 7d row and the kit's own reading merge here, so the WEEK

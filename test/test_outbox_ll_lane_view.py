@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Issue #777: `fleet outbox ll --json` from a lane prints a redacted, read-only view of each draft.
 
-A lane gets an allowlist per draft (full id, state, app, recipient chat, topic, owner, created/updated/staged/sent times,
+A lane gets an allowlist per draft (full id, state, app, recipient chat, topic, owner, created/updated/staged/sent and return times,
 message id, age, flags, mine) and the text (`line`, `text`) only of drafts it owns. Ownership is read from the roster
 lane above the caller (test/fleet_as.py), never from FLEET_NAME. The lane view writes nothing under the outbox dir. The
 human's own shell keeps today's full rows. No tmux: every caller runs under a detached fleet_as.py parent.
@@ -23,7 +23,7 @@ sys.path.insert(0, str(HERE))
 from lane_env import LANE_ENV  # noqa: E402
 
 ALLOWED = {"id", "state", "app", "chat", "topic", "owner", "createdAt", "updatedAt", "stagedAt", "sentAt", "messageId",
-           "age", "flags", "mine", "line", "text", "rec"}  # rec: issue #952
+           "age", "flags", "mine", "line", "text", "rec", "snoozedUntil"}  # rec: #952, return time: #1054
 SECRET = ("sendPreview", "sendSnapshot", "approval", "attachments", "threadId", "sendRevision", "verifiedSha", "stagedSha")
 LONG_ID = "ll-lane-view-a-draft-id-longer-than-twenty-two-characters"
 

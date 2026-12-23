@@ -533,7 +533,7 @@ def outbox_drafts():
                else "staged" if state == "staged" else None)
         out.append({"id": m.get("id"), "state": state, "chat": m.get("chat"), "topic": m.get("topic"),
                     "owner": m.get("from"), "createdAt": m.get("createdAt"), "updatedAt": m.get("updatedAt"),
-                    "handsOff": bool(why), "why": why})
+                    "handsOff": bool(why), "why": why, "snoozedUntil": ob.snooze.until(m)})
     for mid in sorted(getattr(d, "damaged", {}) or {}):
         out.append({"id": mid, "state": "damaged", "chat": None, "topic": None, "owner": None, "createdAt": None,
                     "updatedAt": None, "handsOff": True, "why": "damaged ledger row"})
@@ -864,7 +864,8 @@ def render(rep):
     else:
         out.append("DRAFTS (%d unsent)" % len(rep["drafts"]))
         for d in rep["drafts"]:
-            out.append("  %s %s chat %s from %s%s" % (d["id"], d["state"], d["chat"] or "?", d["owner"] or "?",
+            state = "snoozed until " + d["snoozedUntil"] if d.get("snoozedUntil") else d["state"]
+            out.append("  %s %s chat %s from %s%s" % (d["id"], state, d["chat"] or "?", d["owner"] or "?",
                                                     ("  HANDS-OFF (%s)" % d["why"]) if d["handsOff"] else ""))
     if rep["pullRequests"] is not None:
         ch = next(r for r in rep["sources"] if r["name"] == "code-host")

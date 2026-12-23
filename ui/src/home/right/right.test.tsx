@@ -118,6 +118,15 @@ describe("Tokens", () => {
 });
 
 describe("Drafts", () => {
+  test("#1054: snoozed drafts are only counted, also when nothing else waits", () => {
+    const { rerender } = render(<Drafts {...ok({ ...outbox([draft(1)]), snoozed: 2 })} onOpen={noOpen} />);
+    expect(screen.getByText("2 snoozed")).toBeTruthy();
+    rerender(<Drafts {...ok({ ...outbox([]), snoozed: 1 })} onOpen={noOpen} />);
+    expect(screen.getByText("No drafts waiting, 1 snoozed")).toBeTruthy();
+    rerender(<Drafts {...ok({ ...outbox([draft(1)]), snoozed: 0 })} onOpen={noOpen} />);
+    expect(screen.queryByText(/snoozed/)).toBeNull();
+  });
+
   test("topic, then the words and who it is for; drafts about one thing stay together", () => {
     render(
       <Drafts

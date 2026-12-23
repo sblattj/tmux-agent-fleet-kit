@@ -220,6 +220,13 @@ export function Home(p: HomeProps): JSX.Element {
     return r;
   };
 
+  const snoozeDraft = async (id: string) => {
+    const r = await api.snoozeDraft(id, "1d");
+    outbox.reload();
+    if (heldNow.current === draftKey(id)) close();
+    return r;
+  };
+
   // The desks and lanes stand right under the calls, so a call that comes or goes moves them. A click that soon after was
   // aimed at what stood there before: it opens nothing.
   const ids = p.calls?.calls.map((c) => c.id).join(" ");
@@ -294,6 +301,7 @@ export function Home(p: HomeProps): JSX.Element {
               onClose={close}
               post={post}
               onSnooze={snooze}
+              onSnoozeDraft={outbox.data?.snoozed === undefined ? undefined : snoozeDraft}
               readDraft={(id) => api.draftText(id)}
               onAddress={(name) => put(addressTo(p.text, name))}
               onFill={(t) => put(fillDraft(p.text, t))}

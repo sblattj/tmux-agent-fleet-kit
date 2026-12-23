@@ -412,11 +412,12 @@ class Living(LivingBase):
     def verb_table(self):
         every, unclear = self.EVERY, self.UNCLEAR_STATES
         # verb: the states that allow it. "+" means: other texts wait to be combined.
-        table = {"add": every + ["drafted+"], "recheck": every + ["drafted+"], "drop-ask": every + ["drafted+"], "merge": ["drafted+"],
+        table = {"add": every + ["drafted+"], "recheck": every + ["drafted+"], "drop-ask": every + ["drafted+"],
+                 "snooze": every + ["drafted+"], "merge": ["drafted+"],
                  "verify": ["drafted", "stale", "verified"], "stage": ["verified", "staged"], "copy": ["verified", "staged"],
                  "preview": ["verified", "staged"], "approve": ["verified", "staged"], "send": ["verified", "staged"],
                  # #731: OUTBOX records its own hand press of an approved card; the approval is made below
-                 "hand-sent": ["verified", "staged"],
+                 "hand-sent": ["verified", "staged"], "tell": ["verified", "staged"],
                  "mark-sent": every + unclear, "drop": every + unclear + ["drafted+"], "answer": unclear + ["unclear+"],
                  # #619: only a send recorded on a person's word, or an open sent N question, is undone; none here
                  "mark-unsent": [], "repair-approvals": None,
@@ -440,10 +441,11 @@ class Living(LivingBase):
         # only on an unclear draft whose Jira MCP post ticket matches the attempt, and check that themselves
         # (test_jira_mcp_send covers them). check-delivery and delivery-answer (#778) act only on a draft OUTBOX sent with a
         # delivery check, and check that themselves (test_outbox_send_delivered covers them). tell (#891) and read-check
-        # (#890) change no state (test_outbox_current_draft_number and test_outbox_new_reply_stops_send cover them)
+        # (#890) change no state (test_outbox_current_draft_number and test_outbox_new_reply_stops_send cover them).
+        # unsnooze (#1054) acts only on a snoozed draft and checks that itself (test_outbox_snooze covers it)
         self.assertEqual(commands - set(table),
                          reads | {"sync", "tick", "refresh", "refresh-dispatch", "mark-staged", "jira-body", "jira-posted",
-                                  "check-delivery", "delivery-answer", "tell", "read-check", "hand-cancel", "hold-answer"})
+                                  "check-delivery", "delivery-answer", "read-check", "unsnooze", "hand-cancel", "hold-answer"})
         # hand-cancel and hold-answer end an open press or a hold and check that themselves (test_outbox_hand_press)
         self.assertEqual({n.rstrip("+").split("-")[0] for n in names}, set(states) | {"unclear"})
         self.assertEqual(len(names), len(set(names)))  # the generated method of each state is in the class
@@ -513,7 +515,7 @@ class Living(LivingBase):
                         "drop": ["--with-merged"] if state.endswith("+") else [],
                         # Q793: a staged draft restages only with --replace (test_outbox.sh covers the refusal)
                         "stage": ["--replace"] if word == "staged" else []}.get(verb, [])
-                desk = {"preview": "decide", "approve": "decide", "answer": "decide", "send": "outbox", "hand-sent": "outbox",
+                desk = {"preview": "decide", "approve": "decide", "answer": "decide", "snooze": "decide", "send": "outbox", "hand-sent": "outbox",
                         "mark-sent": "human", "mark-unsent": "human"}.get(verb)
                 if ok and verb == "approve":
                     card = self.preview("d1")

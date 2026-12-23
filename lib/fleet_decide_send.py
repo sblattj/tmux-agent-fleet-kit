@@ -125,6 +125,7 @@ def require_shown(mid, version):
     again under the lock it records in."""
     with ob.Locked():
         m = ob.get(ob.load_ledger(), mid)
+    ob.snooze.refuse(m, "approve")
     if not (m.get("sendPreview") or {}).get("version"):
         raise ob.Changed("approve: no card was shown for this draft; show its card in DECIDE (fleet outbox preview %s "
                          "--card), then answer that card" % mid)
@@ -473,6 +474,9 @@ def describe(mid, m, approvals, blocked, cfg):
         if attempt:
             entry["attempt"] = attempt({**m, "id": mid}, rows)
         return {**entry, "state": "sending" if sending(m) else "unclear"}
+    away = ob.snooze.until(m)
+    if away:  # issue #1054: out of every list, only counted
+        return {**entry, "state": "snoozed", "snoozedUntil": away, "snoozedText": ob.snooze.told(m)}
     if m.get("merge"):
         return {**entry, "state": COMBINE}
     if m["state"] not in READY:
@@ -582,7 +586,10 @@ def cmd_status(a):
     if a.json:
         print(json.dumps({"drafts": entries, "warnings": warnings, **({"holds": holds} if holds else {})}, indent=1))
         return 0
+    away = [e for e in entries if e["state"] == "snoozed"]
     for entry in entries:
+        if entry in away:
+            continue
         state = entry["state"] + (", until " + entry["until"] if entry.get("until") else "")
         if entry.get("copiesPosted"):
             state += " %d times; delete the extra copies in the %s" % (entry["copiesPosted"], entry["where"])
@@ -594,6 +601,9 @@ def cmd_status(a):
             state += ": " + entry["waitsOn"]
         number = entry["number"] if type(entry["number"]) is int else "-"
         print("%4s  %-30s %s" % (number, plain(entry["id"])[0], state))
+    if away:
+        print("%d snoozed: %s" % (len(away), "; ".join("%s %s" % (
+            plain(e["id"])[0], e["snoozedText"][len("snoozed "):]) for e in away)))
     for warning in warnings:
         print("WARN " + warning)
     if not entries and not warnings:
@@ -642,14 +652,31 @@ def tally(entries):
 
 
 def drafts_line(state_dir):
-    """One line for under the calls when a draft needs the human, else ''."""
+    """One line for under the calls when a draft needs the human or is snoozed, else ''."""
     found = ask_status(state_dir)
     if found is None:
         return "Drafts: the list can't be read. Run fleet outbox status."
     parts = ["%d %s" % pair for pair in tally(found["drafts"]) if pair[0]]
+    away = sum(1 for e in found["drafts"] if isinstance(e, dict) and e.get("state") == "snoozed")
+    if away:
+        parts.append("%d snoozed" % away)
     if found["warnings"]:
         parts.append("a problem (run fleet outbox status)")
     return "Drafts: %s." % ", ".join(parts) if parts else ""
+
+
+def snooze_typed(verb, ref, when=None):
+    """Issue #1054: `snooze draft N [WHEN]` and `unsnooze draft N`, as the human typed them. Returns the kit's line; raises
+    ValueError with its reason."""
+    argv = [sys.executable, str(Path(__file__).with_name("fleet_outbox.py")), verb, "--typed", "--", ref] + (when or "").split()
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+                              timeout=100)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ValueError("The draft couldn't be changed (%s). Look at fleet outbox status." % type(e).__name__)
+    if done.returncode:
+        raise ValueError((done.stderr.strip().splitlines() or ["fleet outbox %s failed" % verb])[-1].removeprefix("FAIL "))
+    return done.stdout.strip()
 
 
 def sent_on_a_word(state_dir, ref):

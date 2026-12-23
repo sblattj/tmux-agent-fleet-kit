@@ -36,6 +36,11 @@
   - Limits: what you type while that tab is in front can land in it. When it can't tell which tab you are looking at, it refuses instead of guessing.
   - `--hold SECS` keeps the quiet way on while a lane makes its own cdp-toolkit calls.
 - `fleet outbox send` shows which step failed when whosaid could not wake its Teams tab, or could not put yours back. This needs a whosaid that reports the step; an older one works as before. An unclear send stays unclear and is never repeated.
+- A draft can be snoozed like a call: `snooze draft N [WHEN]` in DECIDE or `fleet outbox snooze ID [WHEN]`, one day by default (fixes #1054). A bare `snooze N` still means the call.
+  - It leaves the draft list, the `Drafts:` line, the info pane and the Fleet UI, which show how many are snoozed. It comes back on time with one line to DECIDE, which says whether new messages came in the chat.
+  - A second snooze moves the time. `unsnooze draft N` or `fleet outbox unsnooze ID` brings it back now.
+  - It approves nothing. An unused approval is void, and the draft needs a new card and a new `send N`. A send that already began can't be snoozed.
+  - The key is `Z` in the info pane's outbox view, and `Snooze 1d` is the button on an open draft in the Fleet UI.
 
 ### Changed
 

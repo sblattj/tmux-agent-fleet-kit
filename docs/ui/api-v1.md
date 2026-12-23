@@ -377,12 +377,15 @@ its total is not known, which is not the same as 0. Feature: `burn`.
 
 ### `GET /api/v1/outbox`
 
-`{"drafts": [{"id", "number", "topic", "line", "rec", "state", "chat", "app", "age", "flags"}]}`, the open drafts.
+`{"drafts": [{"id", "number", "topic", "line", "rec", "state", "chat", "app", "age", "flags"}], "snoozed": 1}`, the open drafts.
 
 - `number` is what the human types in DECIDE after `send` or `sent`, as a string (`"3"`, `"3b"`), or `null` when the
   draft has no live card. It is text to show or to put in an input box. There is no route that sends a draft.
 - When a lane started the hub, not the human, `number` is `null` and `line` is `""` on drafts that lane does not own: a
   lane reads only its own drafts' text (#777). `topic`, `rec` and `chat` may be `null`.
+
+- A snoozed draft is not in `drafts`; `snoozed` counts them (#1054). An older hub does not send the field, and then the
+  app shows no snooze button.
 
 Feature: `outbox`.
 
@@ -398,6 +401,15 @@ Feature: `outbox`.
   may not read it), `unknown`, `changed` or `unreadable`.
 
 Reading a draft never counts as showing its card, and nothing here sends. Feature: `outbox-text`.
+
+### `POST /api/v1/outbox/<id>/snooze`
+
+`{"when": "1d"}` puts one draft away until that time (`fleet outbox snooze ID [WHEN]`, #1054); the times are those of a call's
+snooze, and without `when` it is one day. Answers `{"ok": true, "id", "snoozedUntil"}`. It sends and approves nothing: an
+approval nobody used is void, and the draft needs a new card and a new `send N` when it is back. A refusal (being sent, unknown
+id, a time that can't be read) is `409 refused` with the reason in `detail`; a
+failure or a timeout is `503 source_failed`, and then the draft may be snoozed all the same: read `/outbox` again. Feature:
+`outbox-snooze`.
 
 ### `GET /api/v1/decisions/recent?limit=<n>`
 

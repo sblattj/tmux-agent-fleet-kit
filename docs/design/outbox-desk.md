@@ -467,6 +467,23 @@ To go from copy to send:
 `whosaid drafts send ... --dry-run` runs every check on a receipt without pressing. To go back to copy, set
 `switches.teams` to `false`; drafts already approved for a send then need a new card.
 
+### Snoozing a draft (issue #1054)
+
+`fleet outbox snooze ID [WHEN]`, or `snooze draft N [WHEN]` in DECIDE, puts a draft away as #859 does for a call.
+Verbs and fields: [INTERFACES.md](../../INTERFACES.md). The reasons:
+
+- **A field, not a state.** The row keeps `drafted`, `verified`, `staged` or `stale` and gets `snooze`. Every list compares its time
+  with the clock, so a draft is back on time without a tick. The tick only writes the one line.
+- **It can't race a send.** It takes the ledger lock under which a send spends its approval. Either the send spent it first and
+  the snooze is refused, or the snooze voided it first and the send finds nothing to spend.
+- **Nothing old counts after it.** The approval is void, the card is gone and the draft has a new revision, so a `send N` typed for
+  the old card is refused. The card's number is not given to another draft.
+- **The line first, then the field.** The inbox id of the line is the snooze's own, so a tick that dies in between does not write
+  the line twice.
+- **The chat is read on return** with the reply check (#890), from what the card saw, or from the start of the snooze when there was no
+  card. The line has counts and times only. When the chat can't be read, the line says so and the draft is back all the same. The new card
+  and the send read the chat again.
+
 ### Approving in the info pane (issue #683)
 
 The human can approve a send from the info pane's view 3 (outbox) as well as from DECIDE. It is the same approval,

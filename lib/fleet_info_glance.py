@@ -309,7 +309,7 @@ def needs(m):
         s = secs_of(c.get("age"))
         if s is not None and (oldest is None or s > oldest[0]):
             oldest = (s, str(c.get("id")))
-    return {"calls": None if calls is None else len(calls), "drafts": drafts_of(m), "signins": signin_asks(),
+    return {"calls": None if calls is None else len(calls), "drafts": drafts_of(m), "snoozed": len(m.get("outboxSnoozed") or []), "signins": signin_asks(),
             "oldest": oldest}
 
 
@@ -867,6 +867,13 @@ def _glance(m, width, st, gl, caps):
             n(nd.get("calls")), n(nd.get("drafts")), "" if nd.get("drafts") == 1 else "s", n(nd.get("signins")))
         if nd.get("oldest"):
             need += "    oldest %s (%s)" % (age(nd["oldest"][0]), nd["oldest"][1])
+    if nd.get("snoozed"):
+        aside = "  %s snoozed" % nd["snoozed"]
+        if len(need + aside) > width:
+            out.append(Line(cut(need, width), "title"))
+            need = aside
+        else:
+            need += aside
     out += [Line(cut(need, width), "title"), Line("")]
     counts = ("* %d work  * %s wait  o %s parked" if narrow else "* %d working  * %s waiting on you  o %s parked") % (
         len(working), "?" if unknown else len(pinned), n(parked_n))

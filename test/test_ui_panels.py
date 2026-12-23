@@ -215,6 +215,64 @@ class TestSameAsTheCli(PanelCase):
         self.assertEqual((lane["withheld"]["code"], lane["text"]), ("caller", None))
         self.assertNotIn("made-up", json.dumps(lane))
 
+    def test_encoded_draft_id_through_http(self):
+        for method, verb, fn in (("GET", "text", "draft_text"), ("POST", "snooze", "snooze_draft")):
+            with mock.patch.object(panels, fn, return_value=(200, {})) as action:
+                for part, mid in (("a-b", "a-b"), ("a%3Ab", "a:b"), ("a%40b", "a@b"),
+                                  ("a%252Fb", None), ("a%2Fb", None), ("a%253Ab", None), ("a%0Ab", None)):
+                    with self.subTest(method=method, part=part):
+                        action.reset_mock()
+                        req = mock.Mock(path="/api/v1/outbox/%s/%s" % (part, verb), headers={})
+                        fleet_ui_api.handle(req, method)
+                        self.assertEqual(req._send.call_args.args[0], 200 if mid else 404)
+                        if mid:
+                            self.assertEqual(action.call_args.args[1], mid)
+                        else:
+                            action.assert_not_called()
+
+    def test_a_snooze_leaves_the_drafts_as_a_count_and_a_refusal_has_its_reason(self):
+        """Issue #1054, through the hub's own dispatch: the button's route, the list right after it, and a refusal."""
+        body = os.path.join(self.tmp, "body.md")
+        with open(body, "w") as f:
+            f.write("made-up draft text\n")
+        self.env["FLEET_CONFIG_DIR"] = os.path.join(self.tmp, "config")
+        for mid in ("d1", "d2"):
+            subprocess.run([FLEET, "outbox", "add", mid, "--app", "teams", "--thread", "t-" + mid, "--chat", "c-" + mid,
+                            "--topic", "shed", "--text-file", body, "--from", "demo-api"], env=self.env, check=True, stdout=subprocess.DEVNULL,
+                           timeout=BOUND)
+        ask = ("import json,time,fleet_ui_api as a,fleet_ui_panels as p\nc=a.Ctx()\n"
+               "def drafts():\n"
+               " end=time.time()+50\n"
+               " while True:\n"
+               "  b=p.outbox(c)[1]\n"
+               "  if not b['loading'] or time.time()>end: return b\n"
+               "def snooze(mid,when):\n"
+               " try: return p.snooze_draft(c,mid,when)\n"
+               " except a.ApiError as e: return [e.status,e.code,e.detail]\n"
+               "print(json.dumps([drafts(),snooze('d1','3h'),drafts(),snooze('d1','someday'),snooze('gone',None),snooze('--help',None)]))")
+        p = subprocess.run([sys.executable, AS, "human", "--", sys.executable, "-c", ask], env=dict(self.env, PYTHONPATH=LIB),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=BOUND * 3)
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        before, done, after, bad, gone, flag = json.loads(p.stdout.decode())
+        self.assertEqual(([r["id"] for r in before["drafts"]], before["snoozed"]), (["d1", "d2"], 0))
+        self.assertEqual((done[0], done[1]["ok"], done[1]["id"]), (200, True, "d1"))
+        self.assertRegex(done[1]["snoozedUntil"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(([r["id"] for r in after["drafts"]], after["snoozed"]), (["d2"], 1))
+        assert_shape(self, after, example("outbox"), NULLABLE["outbox"])
+        for got, why in ((bad, "a duration"), (gone, "no message gone"), (flag, "no message --help")):
+            self.assertEqual(got[:2], [409, "refused"])
+            self.assertIn(why, got[2])
+
+    def test_a_snooze_that_failed_is_no_refusal_and_the_list_is_read_anew(self):
+        ask = ("import json,fleet_ui_api as a,fleet_ui_panels as p\nc=a.Ctx()\nout=[]\n"
+               "def late(src,state): raise p.SourceError('too slow')\n"
+               "p.run=late\np._entries[(c.state,'outbox')]=p.Entry()\n"
+               "try: p.snooze_draft(c,'d1',None)\n"
+               "except a.ApiError as e: out=[e.status,e.code,(c.state,'outbox') in p._entries]\n"
+               "print(json.dumps(out))")
+        got = subprocess.check_output([sys.executable, "-c", ask], env=dict(self.env, PYTHONPATH=LIB), timeout=BOUND)
+        self.assertEqual(json.loads(got.decode()), [503, "source_failed", False])
+
     def test_outbox_read_takes_no_lock(self):
         import fcntl
         os.makedirs(os.path.join(self.state, "outbox"), exist_ok=True)

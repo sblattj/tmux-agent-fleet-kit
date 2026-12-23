@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The main screen's read-only data (docs/ui/api-v1.md "Panels", refs #989): token totals, drafts, recent decisions,
-relay messages and the desks.
+"""The main screen's data (docs/ui/api-v1.md "Panels", refs #989): token totals, drafts, recent decisions,
+relay messages and the desks. All of it is read only but the snooze of a draft.
 
   burn(ctx)                     GET /api/v1/burn               fleet burn --json
   outbox(ctx)                   GET /api/v1/outbox             fleet outbox ll --json --read-only
@@ -8,6 +8,7 @@ relay messages and the desks.
   relay_messages(ctx, limit)    GET /api/v1/relay/messages     fleet relay messages --json
   desks(ctx)                    GET /api/v1/desks              fleet desk-view --json
   draft_text(ctx, mid)          GET /api/v1/outbox/<id>/text   fleet outbox text <id> --json
+  snooze_draft(ctx, mid, when)  POST /api/v1/outbox/<id>/snooze  fleet outbox snooze <id> [when] --json (#1054)
 
 Each source runs its CLI verb's own module in a child process, so there is one parser, a long read (burn takes many
 seconds of CPU) never holds the hub's interpreter, and a read that hangs is killed at its timeout. One read per source
@@ -58,6 +59,10 @@ SOURCES = {
 
 class SourceError(Exception):
     pass
+
+
+class Refused(SourceError):
+    """The verb ran and said no."""
 
 
 class Entry(object):
@@ -128,7 +133,7 @@ def run(src, state):
         with _lock:
             _children.discard(proc)
     if proc.returncode:
-        raise SourceError("%s failed (exit %d): %s" % (
+        raise (Refused if proc.returncode > 0 else SourceError)("%s failed (exit %d): %s" % (
             src.verb, proc.returncode, _why(err.decode("utf-8", "replace")) or "no reason given"))
     try:
         return json.loads(out.decode("utf-8"))
@@ -210,7 +215,9 @@ DRAFT_FIELDS = ("id", "number", "topic", "line", "rec", "state", "chat", "app", 
 
 
 def _outbox_shape(rows):
-    return [{k: r.get(k) for k in DRAFT_FIELDS} for r in rows]
+    """The drafts that wait, and how many are snoozed (#1054): those are only counted."""
+    return {"drafts": [{k: r.get(k) for k in DRAFT_FIELDS} for r in rows if not r.get("snoozedUntil")],
+            "snoozed": sum(1 for r in rows if r.get("snoozedUntil"))}
 
 
 def _rows(rows):
@@ -226,7 +233,7 @@ def burn(ctx):
 
 def outbox(ctx):
     data, fields = _get(ctx, "outbox", _outbox_shape)
-    return _answer(fields, drafts=data)
+    return _answer(fields, **(data or {"drafts": None, "snoozed": 0}))
 
 
 def _limit(limit, default):
@@ -247,6 +254,24 @@ def desks(ctx):
     """Every standing desk, healthy or not, in the verb's own order: the ones that should be up and are not come first."""
     data, fields = _get(ctx, "desks", _rows)
     return _answer(fields, desks=data)
+
+
+def snooze_draft(ctx, mid, when=None):
+    """Put one draft away until `when` (default one day). It approves nothing, sends nothing and voids an unused approval."""
+    import fleet_ui_api
+    argv = ["fleet_outbox.py", "snooze", "--json", "--", mid] + (when or "").split()
+    try:
+        done = run(Source("fleet outbox snooze", argv, 0, 60), ctx.state)
+        return 200, {k: done[k] for k in ("ok", "id", "snoozedUntil")}
+    except Refused as e:
+        raise fleet_ui_api.ApiError(409, "refused", str(e))
+    except SourceError as e:
+        raise fleet_ui_api.ApiError(503, "source_failed", str(e))
+    except (KeyError, TypeError):
+        raise fleet_ui_api.ApiError(503, "source_failed", "fleet outbox snooze gave data this hub can't read")
+    finally:
+        with _lock:
+            _entries.pop((ctx.state, "outbox"), None)  # the next read of the list is a new one, also after a timeout
 
 
 TEXT_FIELDS = ("id", "state", "text", "maskedCount", "number", "way", "cardWhy", "withheld")

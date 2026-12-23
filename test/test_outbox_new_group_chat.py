@@ -107,6 +107,28 @@ class NewGroupChat(LivingBase):
         self.fleet("approve", "d", "--version", card["version"], "--words", "send %d" % card["number"], desk="decide")
         self.assertEqual(self.approvals("d")[-1]["members"], ["ann@example.com", "bo@example.com"])
 
+    def test_return_looks_again_for_a_chat_created_during_the_snooze(self):
+        members = ("ann@example.com", "bo@example.com")
+        self.new("d", *members)
+        self.assertIn("nothing to read yet", self.card("d")[0])
+        self.fleet("snooze", "d", desk="human")
+        self.put_chats(("t-new", members))
+        self.says("new")
+        self.edit("d", snooze=dict(self.row("d")["snooze"], until="2020-01-01T00:00:00Z"))
+        self.tick()
+        lines = [x for x in self.inbox("DECIDE") if "back from its snooze" in x]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("1 new message", lines[0])
+        self.assertEqual(self.sent(), [])
+
+    def test_return_reports_an_unavailable_chat_lookup(self):
+        self.new("d", "ann@example.com", "bo@example.com")
+        self.fleet("snooze", "d", desk="human")
+        (self.root / "find-fails").touch()
+        out = self.fleet("unsnooze", "d", desk="human")
+        self.assertIn("couldn't be read", out)
+        self.assertNotIn("doesn't exist", out)
+
     def test_only_the_humans_own_send_n_approves_it(self):
         self.new("d", "ann@example.com", "bo@example.com")
         card = self.preview("d")

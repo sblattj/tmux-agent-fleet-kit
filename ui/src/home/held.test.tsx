@@ -45,7 +45,7 @@ async function start(more: Partial<Api> = {}) {
   await waitFor(() => expect(row("call:Q901") && row("draft:draft-demo-1") && document.querySelector(".done-toggle")).toBeTruthy());
   fireEvent.click(document.querySelector(".done-toggle")!);
   expect(row("call:Q900")).toBeTruthy();
-  const wrote = () => seen.filter((s) => ["answer", "input", "keys", "tell", "snooze"].includes(s.fn));
+  const wrote = () => seen.filter((s) => ["answer", "input", "keys", "tell", "snooze", "snoozeDraft"].includes(s.fn));
   return { wrote, calls: () => calls, setCalls: (c: CallsState) => void (calls = c) };
 }
 
@@ -220,13 +220,41 @@ describe("kept open", () => {
     fireEvent.click(option(/Write "send 4"/));
     expect(box().value).toBe("my words");
     type("");
-    for (const b of within(view()!).getAllByRole("button").filter((e) => !/^Close/.test(e.textContent!))) {
+    for (const b of within(view()!).getAllByRole("button").filter((e) => !/^(Close|Snooze)/.test(e.textContent!))) {
       fireEvent.click(b);
       fireEvent.doubleClick(b);
     }
     fireEvent.click(option(/Write "send 4"/));
     expect(box().value).toBe("send 4");
     expect(t.wrote()).toEqual([]);
+  });
+
+  describe("#1054: Snooze 1d on a draft", () => {
+    const openDraft = async (more: Partial<Api> = {}) => {
+      const t = await start(more);
+      fireEvent.click(opener("draft:draft-demo-1"), { detail: 1 });
+      return t;
+    };
+
+    test("snoozes this draft for a day, closes it and sends nothing", async () => {
+      const t = await openDraft();
+      fireEvent.click(option(/^Snooze 1d$/));
+      await waitFor(() => expect(view()).toBeNull());
+      expect(t.wrote()).toEqual([{ fn: "snoozeDraft", args: ["draft-demo-1", "1d"] }]);
+    });
+
+    test("a refusal is shown and the button works again", async () => {
+      await openDraft({ snoozeDraft: () => Promise.reject(new ApiError(409, "refused", "draft-demo-1 is being sent right now")) });
+      fireEvent.click(option(/^Snooze 1d$/));
+      await waitFor(() => expect(view()!.textContent).toContain("being sent right now"));
+      expect(option(/^Snooze 1d$/).disabled).toBe(false);
+    });
+
+    test("a hub that can't do it shows no button", async () => {
+      const { snoozed: _, ...older } = await createMockApi().outbox();
+      await openDraft({ outbox: async () => older });
+      expect(within(view()!).queryByRole("button", { name: /Snooze/ })).toBeNull();
+    });
   });
 
   describe("the whole draft", () => {

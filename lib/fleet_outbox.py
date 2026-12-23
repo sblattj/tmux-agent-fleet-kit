@@ -144,7 +144,13 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     DECIDE relays the human's answer about an unclear delivery. not-sent sends nothing:
                                     the draft needs a new preview and a new send
   fleet outbox switches [--json]    per app: the switch, the adapter, and whether the way out is send or copy
-  fleet outbox tick                 run by fleet tick: reminders, unclear deliveries, damaged rows, the landed question
+  fleet outbox snooze ID [WHEN]     the human or DECIDE (typed: snooze draft N [WHEN]) puts a draft away until a time, one day
+                                    without one; the times are those of a call's snooze (3h, 2d, 17:30, mon 9am, tomorrow).
+                                    It leaves every list, which count it. An approval nobody used is void and the card is
+                                    gone. A second snooze moves the time. On return DECIDE gets one line that says what is
+                                    new in the chat; it needs a new card and a new send N (#1054)
+  fleet outbox unsnooze ID          the same draft back now (typed: unsnooze draft N)
+  fleet outbox tick                 run by fleet tick: reminders, snoozed drafts whose time came, unclear deliveries, damaged rows, the landed question
                                     for an unverified send and its answer (#778)
   fleet outbox repair-approvals   discard damaged records and revoke affected pending sends
   fleet outbox log [--json]         the append-only log: ids and hashes, never bodies
@@ -220,6 +226,7 @@ import fleet_outbox_replies as replies  # noqa: E402  a reply since the card sto
 import fleet_outbox_text as fulltext  # noqa: E402  one draft in full, for the person only (issue #997)
 import fleet_outbox_surface as surface  # noqa: E402  the Teams app first, the agent's tab as the fallback (#843)
 import fleet_outbox_hand as hand  # noqa: E402  a press by hand, and the hold on a text that may be posted
+import fleet_outbox_snooze as snooze  # noqa: E402  a draft put away until a time (issue #1054)
 import fleet_outbox_lint as lint  # noqa: E402  a bare link in parentheses breaks in a chat app (issue #949)
 import fleet_desk_adopt as adoption  # noqa: E402  a desk session the kit lost track of, and its repair (issue #824)
 from fleet_caller import (  # noqa: E402,F401  who really started this command, shared with decision answers (#165, #1034)
@@ -266,6 +273,8 @@ VERBS = {
     "drop": (OPEN + (UNCLEAR,), OPEN),
     "answer": ((UNCLEAR,), (UNCLEAR,)),
     "repair-approvals": (OPEN, OPEN),
+    "tell": (READY, ()),
+    "snooze": (OPEN, OPEN),
 }
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 SEND_ROLES = {"preview": "decide", "approve": "decide", "send": "outbox", "hand-sent": "outbox",
@@ -571,6 +580,7 @@ def allowed(m, verb):
 
 
 def check(m, verb):
+    snooze.refuse(m, verb)
     if allowed(m, verb):
         return
     if m.get("merge") and m["state"] in OPEN:
@@ -606,6 +616,8 @@ def message_text(text):
 
 def set_state(m, st):
     m["state"] = st
+    if st not in OPEN:
+        m.pop("snooze", None)  # issue #1054: a send, a drop or an unclear end is no snoozed draft any more
     m["updatedAt"] = iso()
 
 
@@ -1086,6 +1098,8 @@ def cmd_verify(a):
 
 def _already_staged(a, ran=False):
     def seen(m):
+        if ran and snooze.until(m):
+            raise Fail("%s was snoozed while staging. Text may be in the compose box. Check before continuing." % a.id)
         if m["state"] != "staged" or a.replace:
             return
         if ran:  # another run staged it while this one's adapter ran
@@ -1504,7 +1518,7 @@ def lane_row(m, x, viewer):
     owner = m.get("from")
     mine = bool(viewer) and owner == viewer
     row.update(owner=owner, age=x["age"], flags=x["flags"], mine=mine, line=x["line"] if mine else "", text=None,
-               rec=x.get("rec", ""))
+               rec=x.get("rec", ""), snoozedUntil=x.get("snoozedUntil"))
     if mine and living.local(m):
         try:
             with open(body_path(m["id"]), encoding="utf-8") as f:
@@ -1567,6 +1581,8 @@ def rec_line(m, entry, fl):
     n = desk.tag(entry)  # what the human types: 3, or 3b for a later version (#950)
     if es == "unreadable":
         return "hold: can't be read; fleet outbox show ID"
+    if es == "snoozed":
+        return "wait: snoozed until %s" % snooze.local(entry["snoozedUntil"])
     if es == "sending":
         return "wait: sending now"
     if es == "unclear":
@@ -1612,6 +1628,7 @@ def add_recs(rs, more):
         cfg = None
     last = {(row["id"], row.get("version")): row for row in approvals}
     for m, x in zip(rs, more):
+        x["snoozedUntil"] = snooze.until(m)
         try:
             entry = desk.describe(m["id"], m, approvals, blocked, cfg)
         except Exception:  # whatever is wrong with this draft, the others still get their rec
@@ -1654,19 +1671,23 @@ def cmd_ll(a):
                          + [{"id": mid, "chat": None, "state": "damaged", "flags": ["damaged"], "line": "", "age": "?",
                              "rec": DAMAGED_REC} for mid in sorted(d.damaged)], indent=1))
         return 0
-    if not rs and not d.damaged:
-        print("outbox: nothing unsent" if not a.all else "outbox: empty")
+    away = [] if a.all else [m for m, x in zip(rs, more) if x["snoozedUntil"]]  # issue #1054: only counted
+    shown = [(m, x) for m, x in zip(rs, more) if a.all or not x["snoozedUntil"]]
+    aside = ", %d snoozed (fleet outbox ll --all lists them)" % len(away) if away else ""
+    if not shown and not d.damaged:
+        print("outbox: nothing unsent" + aside if not a.all else "outbox: empty")
         return 0
     row = "%-22s %-20s %-9s %5s  %-24s %-44s %s"
     print(row % ("ID", "CHAT", "STATE", "AGE", "FLAGS", "REC", "TEXT"))
     cell = living.cell
-    for m, x in zip(rs, more):
+    for m, x in shown:
         print(row % (cell(m["id"], 22), cell(m.get("chat"), 20) or "?", m["state"], x["age"],
                      cell(",".join(x["flags"])) or "-", cell(x["rec"], 44), cell(x["line"], 60)))
     for mid in sorted(d.damaged):
         print(row % (cell(mid, 22), "?", "damaged", "?", "damaged", cell(DAMAGED_REC, 44), "set aside"))
     # issue #590: this prints in OUTBOX's pane, so it names no word for the human to type here
-    print("%d unsent; each is approved or dropped in DECIDE, on its card" % sum(1 for m in rs if m["state"] in OPEN))
+    print("%d unsent; each is approved or dropped in DECIDE, on its card%s"
+          % (sum(1 for m, _ in shown if m["state"] in OPEN), aside))
     if d.damaged:
         print("%d damaged: the ledger row can't be read, so it can't be sent or changed" % len(d.damaged))
     return 0
@@ -2532,6 +2553,8 @@ def cmd_cards(a):
         d = load_ledger()
     ids = sorted(mid for mid, m in d.items()
                  if m.get("state") in READY and not m.get("merge") and not m.get("orphan"))
+    away = [mid for mid in ids if snooze.until(d[mid])]  # issue #1054
+    ids = [mid for mid in ids if mid not in away]
     shown, skipped = [], []
     for mid in ids:
         try:
@@ -2549,10 +2572,10 @@ def cmd_cards(a):
     skipped += damaged
     if a.json:
         print(json.dumps({"cards": [dict(r, card=desk.card(r, m, way, why)) for r, m, way, why in shown],
-                          "held": skipped}, indent=1))
+                          "held": skipped, "snoozed": len(away)}, indent=1))
         return 3 if skipped else 0
     if not shown and not skipped:
-        print("outbox: no verified or staged drafts")
+        print("outbox: no verified or staged drafts" + (", %d snoozed" % len(away) if away else ""))
         return 0
     for i, (r, m, way, why) in enumerate(shown, 1):
         print("=== card %d of %d ===" % (i, len(shown)))
@@ -2561,6 +2584,8 @@ def cmd_cards(a):
     for s in skipped:
         for why in s["why"]:
             print("%s %s: %s" % ("HOLD" if s.get("hold") else "SKIP", s["id"], why))
+    if away:
+        print("%d snoozed, so no card: %s" % (len(away), ", ".join(away)))
     # the kit's own last line: the receipts DECIDE keeps for send N, which no draft's text can forge (#835)
     print("Send cards: " + ("; ".join("%s %s %s" % (r["label"], r["id"], r["version"]) for r, _, _, _ in shown)
                             or "none"))
@@ -3773,8 +3798,7 @@ def cmd_tell(a):
     note = " ".join((a.note or "").split())
     with Locked():
         m = get(load_ledger(), a.id)
-        if m["state"] not in READY:
-            raise Fail("tell: %s is %s, and only a verified or staged draft is ready" % (a.id, m["state"]))
+        check(m, "tell")
         old = numbers.wrong(a.id + " " + note, os.path.dirname(ODIR))
         if old:
             raise Fail("tell: %s; leave the number out of --note" % old)
@@ -4112,6 +4136,7 @@ def main(argv=None):
     more.update(delivered.add_parsers(sp))
     more.update(fulltext.add_parsers(sp))
     more.update(hand.add_parsers(sp))
+    more.update(snooze.add_parsers(sp))
     a = p.parse_args(argv)
     for out in (sys.stdout, sys.stderr):
         if hasattr(out, "reconfigure"):
@@ -4147,6 +4172,7 @@ refresh.bind(globals())
 dispatch.bind(globals())
 fulltext.bind(globals())
 hand.bind(globals())
+snooze.bind(globals())
 
 if __name__ == "__main__":
     sys.exit(main())
