@@ -33,7 +33,8 @@ class TestRouteFollowupCalls(unittest.TestCase):
         hits = followup_lines(read("roles/route.md"))
         self.assertEqual(len(hits), 1, "one follow-up rule line in roles/route.md")
         self.assert_rule(hits[0], "roles/route.md")
-        self.assertIn("send LEARN one line", hits[0], "rule rides in the 'When a lane finishes' bullet")
+        self.assertIn("When a lane finishes", hits[0], "rule rides in the 'When a lane finishes' bullet")
+        self.assertIn("starts only from DECIDE's `TASK` line after the yes", hits[0])
         self.assertIn("(rec)", hits[0])
 
     def test_route_codex_toml_mirrors_route_md(self):
@@ -43,13 +44,13 @@ class TestRouteFollowupCalls(unittest.TestCase):
         self.assertEqual(toml, md, "route.codex.toml carries the same rule line as route.md")
 
     def test_fleet_rules_line_moved_to_route_md(self):
-        """#920: the fleet rules' copy (only ROUTE acts on it) moved verbatim into ROUTE's role text, joined onto the
-        lane-finishes bullet; every lane but ROUTE no longer loads it."""
+        """#920: the fleet rules' copy (only ROUTE acts on it) moved into ROUTE's role text; every lane but ROUTE no
+        longer loads it. The lane-finishes bullet says it once."""
         self.assertEqual(followup_lines(read("rules/AGENTS.fleet.md")), [], "rules/AGENTS.fleet.md")
         hits = followup_lines(read("roles/route.md"))
         self.assertEqual(len(hits), 1, "one follow-up rule line in roles/route.md")
         self.assert_rule(hits[0], "roles/route.md")
-        self.assertIn("ROUTE opens one call on DECIDE per follow-up", hits[0])
+        self.assertIn("open one call on DECIDE (`decision_open`) per follow-up", hits[0])
 
     def test_worker_close_step_unchanged(self):
         for rel in ("roles/worker.md",):
@@ -68,13 +69,18 @@ class TestRouteFollowupCalls(unittest.TestCase):
 
     def test_lesson_note_goes_passive(self):
         """#920 (Q1345): the 'For LEARN' line lands in DECIDE's inbox (LEARN is retired) and asks nothing of it, so
-        ROUTE sends it passive: one inbox row, no wake. Both role copies say how."""
+        ROUTE sends it passive: one inbox row, no wake. The detail file says how; both role copies name the switch and
+        the heading."""
+        rel = "skills/fleet-rules-detail/route.md"
+        hits = [ln for ln in read(rel).splitlines() if "send LEARN one line" in ln]
+        self.assertEqual(len(hits), 1, rel)
+        self.assertIn("`passive: true`", hits[0], rel)
+        self.assertIn("no wake", hits[0], rel)
         instr = tomllib.loads(read("roles/route.codex.toml"))["developer_instructions"]
         for rel, text in (("roles/route.md", read("roles/route.md")), ("roles/route.codex.toml", instr)):
-            hits = [ln for ln in text.splitlines() if "send LEARN one line" in ln]
+            hits = [ln for ln in text.splitlines() if "fleet auto status learn" in ln]
             self.assertEqual(len(hits), 1, rel)
-            self.assertIn("`passive: true`", hits[0], rel)
-            self.assertIn("no wake", hits[0], rel)
+            self.assertIn("(detail: Done line for lessons)", hits[0], rel)
 
 
 if __name__ == "__main__":
