@@ -1,6 +1,6 @@
 old_line	old_phrase	to_file	phrase
 3	These rules extend your home instructions	rules/AGENTS.fleet.md	These rules extend your home instructions
-3	home rules load first and stay in force	rules/AGENTS.fleet.md	on a real conflict the home rule wins
+3	home rules load first and stay in force	rules/AGENTS.fleet.md	home rules load first and stay in force
 5	answers calls, {{DECIDE}} is the decisions desk	rules/AGENTS.fleet.md	answers calls, {{DECIDE}} is the decisions desk
 8	never edits files	rules/AGENTS.fleet.md	owns the lane lifecycle, never edits files and never asks {{HUMAN}} anything
 8	It routes work to live lanes by each lane's name scope, relays replies	rules/AGENTS.fleet.md	It routes work to live lanes by name scope and relays replies
@@ -10,7 +10,7 @@ old_line	old_phrase	to_file	phrase
 8	runs `fleet launch|park|stop|reopen|move|restore|cleanup --apply|pause|resume|prepare-restart`; other roles are refused	rules/AGENTS.fleet.md	runs `fleet launch|park|stop|reopen|move|restore|cleanup --apply|pause|resume|prepare-restart`; other roles are refused
 9	is the only place {{HUMAN}} answers questions	rules/AGENTS.fleet.md	is the only place {{HUMAN}} answers questions
 9	only the irreversible post (approve, reply, resolve) is a call	rules/AGENTS.fleet.md	only the irreversible post (approve, reply, resolve) is a call; everything else (others' work, new features, scope changes) needs {{HUMAN}}'s yes
-9	Numbered calls use the pane queue	roles/decide.md	A terse reply after it maps to ids as above
+9	Numbered calls use the pane queue	roles/decide.md	run `fleet decisions queue --receipt` after intake
 9	each typed answer goes only to the asker (or each asker of a joined call), no copy to {{ROUTE}}	rules/AGENTS.fleet.md	Each typed answer goes only to the asker (each asker of a joined call), no copy to {{ROUTE}}, and into the decisions log (`$FLEET_STATE/decisions-log.jsonl`) and the desk's goal file
 9	show it verbatim in a code block, resume the configured pane view	roles/decide.md	show the output verbatim in a fenced code block, then resume the configured pane view
 9	It never runs `/goal`	rules/AGENTS.fleet.md	Standing desks never hold a `/goal`
@@ -27,7 +27,8 @@ old_line	old_phrase	to_file	phrase
 16	every question for {{HUMAN}} (lanes' and {{ROUTE}}'s) goes to {{DECIDE}}, never straight to {{HUMAN}}	rules/AGENTS.fleet.md	every question for {{HUMAN}} goes to {{DECIDE}} (`decision_open`, or a plain-text `peer_send`), never straight to {{HUMAN}}
 16	one short plain sentence, no jargon or ids	rules/AGENTS.fleet.md	with a `summary` of one short plain sentence, no jargon or ids
 17	The launcher disallows interactive ask-the-user tools in every session	rules/AGENTS.fleet.md	Interactive ask-the-user tools are off in every session
-17	recommended option first, each item standalone; keep working on everything not depending on the answer	rules/AGENTS.fleet.md	Keep working on everything not depending on the answer
+17	recommended option first, each item standalone	rules/AGENTS.fleet.md	recommended option first, each item standalone
+17	keep working on everything not depending on the answer	rules/AGENTS.fleet.md	Keep working on everything not depending on the answer
 18	nothing is "waiting on {{HUMAN}}" or "left for {{HUMAN}}"	rules/AGENTS.fleet.md	nothing is "waiting on {{HUMAN}}" or "left for {{HUMAN}}" (anything needing {{HUMAN}} is already a {{DECIDE}} item); no report says "nothing left for you"
 21	Write a living goal file	skills/fleet-rules-detail/SKILL.md	Write a living goal file (`fleet-goal new <goal.json>
 21	validate it (`fleet-goal check <goal.json>`)	rules/AGENTS.fleet.md	on the condition built from a goal file that `fleet-goal check` passed
