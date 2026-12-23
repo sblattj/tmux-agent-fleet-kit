@@ -2007,9 +2007,13 @@ cmd_launch() {
   local strip="$STRIP FLEET_GOAL_FILE FLEET_LIFECYCLE_LOCK FLEET_MOVE_STAGE FLEET_MOVE_RESUME"
   # issue #920: a desk's settings env (its short skills listing, its advisor switch) is in the env of the commands it runs,
   # and an ACP lane starts from its launcher's env, so a lane a desk launches or reopens would inherit that desk's trim.
-  # FLEET_DESK_TRIM, set in the same settings env, says it came from there (a reopen has cleared FLEET_ROLE by now)
+  # FLEET_DESK_TRIM, in the same settings env, names what came from there (a reopen has cleared FLEET_ROLE by now), so
+  # a box-wide value the desk didn't replace stays
   if [ "$transport" = acp ] && [ -n "${FLEET_DESK_TRIM:-}" ]; then
-    strip="$strip SLASH_COMMAND_TOOL_CHAR_BUDGET CLAUDE_CODE_DISABLE_ADVISOR_TOOL FLEET_DESK_TRIM"
+    for k in $FLEET_DESK_TRIM; do
+      case $k in SLASH_COMMAND_TOOL_CHAR_BUDGET|CLAUDE_CODE_DISABLE_ADVISOR_TOOL) strip="$strip $k" ;; esac
+    done
+    strip="$strip FLEET_DESK_TRIM"
   fi
   [ "$cli" != claude ] || strip="$strip $CLAUDE_CRED_STRIP"  # issue #875
   for k in ${FLEET_STRIP_EXTRA:-}; do
@@ -2127,6 +2131,10 @@ cmd_launch() {
           rsetjson=$(printf '%s' "$rsetjson" | jq --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '.env[$k] = $v') || die "could not apply --env ${ENVK[$i]}" ;;
         esac
       done
+      # what these settings hold of the two, by name, for an ACP lane this desk starts later (the strip list above)
+      rsetjson=$(printf '%s' "$rsetjson" | jq '(.env // {}) as $e
+        | (["SLASH_COMMAND_TOOL_CHAR_BUDGET", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] | map(select(. as $k | $e | has($k)))) as $n
+        | if $n == [] then . else .env.FLEET_DESK_TRIM = ($n | join(" ")) end') || die "could not name the desk's trim"
       # Only Claude Code's managed settings rank above --settings; one that lifts the cap refuses the launch (#704).
       python3 "$ROOT/lib/fleet_compact_cap.py" claude-managed \
         || die "--cli claude: launch refused, managed settings would lift this lane's 200000-token compaction cap (the line above names the file, #704)"

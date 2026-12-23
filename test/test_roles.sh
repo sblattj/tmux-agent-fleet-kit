@@ -22,7 +22,7 @@ for r in $ROLES; do
   case $r in route) w=$want_orch ;; decide|watch|learn|auth|browse|listen|outbox|inbox) w=$want_desk ;; worker) w=$want_work ;; esac
   w=$(jq -cn --argjson w "$w" --arg v "$(ob_denied "$r")" '$w + [$v | split(" ")[] as $x | ("fleet","tafk") | "Bash(\(.) outbox \($x):*)"]')
   [ "$r" != inbox ] || w=$(jq -cn --argjson w "$w" --argjson o "$want_inbox" '$w + $o')  # issue #345
-  t "$r.claude.json parses with only permissions.deny and hooks (the five desks: plus a short skills listing, and advisor off but on route and auth, #920 #930 #937)" jq -e --arg r "$r" '({SLASH_COMMAND_TOOL_CHAR_BUDGET: "3000", FLEET_DESK_TRIM: "1"} as $s | ($s + {CLAUDE_CODE_DISABLE_ADVISOR_TOOL: "1"}) as $a | {route: $s, auth: $s, decide: $a, outbox: $a, inbox: $a}[$r]) as $e | (keys == (if $e then ["env","hooks","permissions"] else ["hooks","permissions"] end)) and (.permissions|keys == ["deny"]) and .env == $e' "$ROOT/roles/$r.claude.json"
+  t "$r.claude.json parses with only permissions.deny and hooks (the five desks: plus a short skills listing, and advisor off but on route and auth, #920 #930 #937)" jq -e --arg r "$r" '({SLASH_COMMAND_TOOL_CHAR_BUDGET: "3000"} as $s | ($s + {CLAUDE_CODE_DISABLE_ADVISOR_TOOL: "1"}) as $a | {route: $s, auth: $s, decide: $a, outbox: $a, inbox: $a}[$r]) as $e | (keys == (if $e then ["env","hooks","permissions"] else ["hooks","permissions"] end)) and (.permissions|keys == ["deny"]) and .env == $e' "$ROOT/roles/$r.claude.json"
   t "$r.claude.json settings deny is only AskUserQuestion (#88; decide, outbox and inbox also deny the Agent tool, Task its -p name)" jq -e --arg r "$r" '.permissions.deny == (if ["decide","outbox","inbox"] | index($r) then ["AskUserQuestion","Agent","Task"] else ["AskUserQuestion"] end)' "$ROOT/roles/$r.claude.json"
   t "$r.claude.json has no rule that turns off the dangerous-rm waiver (#88)" python3 "$G" check "$ROOT/roles/$r.claude.json"
   t "$r.claude.json runs the role guard (PreToolUse, Bash and edit tools, role $r, #88)" jq -e --arg r "$r" '(.hooks.PreToolUse|length == (if $r == "outbox" then 2 else 1 end)) and (.hooks.PreToolUse[0].matcher == "Bash|Edit|Write|NotebookEdit|MultiEdit") and (.hooks.PreToolUse[0].hooks[0].command|test("fleet_role_guard.py\" hook " + $r + "$"))' "$ROOT/roles/$r.claude.json"
@@ -442,12 +442,17 @@ t "#920 --env: the budget given is exported" has "$out" 'export SLASH_COMMAND_TO
 t "#920 --env: the advisor value given is exported" has "$out" 'export CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0'
 t "#920 --env beats DECIDE's advisor switch too" set_ok "$(dry --cli claude --role decide --dir "$T" --env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0 N1 desk)" '.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL == "0"'
 # the settings env reaches the commands a desk runs: an ACP lane it launches starts from that env, so it is unset there. The desk's
-# settings mark that env with FLEET_DESK_TRIM: a reopen clears FLEET_ROLE before it launches, so the role can't tell
+# settings name what they set there in FLEET_DESK_TRIM: a reopen clears FLEET_ROLE before it launches, so the role can't tell
 strips() { printf '%s\n' "$1" | grep '^unset CLAUDE_CODE_CHILD_SESSION ' | grep -q 'SLASH_COMMAND_TOOL_CHAR_BUDGET CLAUDE_CODE_DISABLE_ADVISOR_TOOL FLEET_DESK_TRIM'; }
+both920="SLASH_COMMAND_TOOL_CHAR_BUDGET CLAUDE_CODE_DISABLE_ADVISOR_TOOL"
 acp_dry() { local r=$1 m=$2; shift 2; FLEET_ROLE=$r FLEET_DESK_TRIM=$m dry --cli claude --transport acp --dir "$T" "$@" N1 prompt "$T/prompt.txt"; }
-t "#920 an ACP lane ROUTE launches drops ROUTE's own skills budget and advisor switch" strips "$(acp_dry route 1)"
-t "#920 so does one a desk's message reopens (FLEET_ROLE is cleared there)" strips "$(acp_dry '' 1)"
-t "#920 --env on such a lane is exported after the unset" bash -c 'printf "%s\n" "$1" | awk "/^unset CLAUDE_CODE_CHILD_SESSION .*SLASH_COMMAND_TOOL_CHAR_BUDGET/{u=1} u && /^export SLASH_COMMAND_TOOL_CHAR_BUDGET=9000/{ok=1} END{exit !ok}"' _ "$(acp_dry route 1 --env SLASH_COMMAND_TOOL_CHAR_BUDGET=9000)"
+t "#920 an ACP lane a desk launches drops that desk's own skills budget and advisor switch" strips "$(acp_dry route "$both920")"
+t "#920 so does one a desk's message reopens (FLEET_ROLE is cleared there)" strips "$(acp_dry '' "$both920")"
+t "#920 --env on such a lane is exported after the unset" bash -c 'printf "%s\n" "$1" | awk "/^unset CLAUDE_CODE_CHILD_SESSION .*SLASH_COMMAND_TOOL_CHAR_BUDGET/{u=1} u && /^export SLASH_COMMAND_TOOL_CHAR_BUDGET=9000/{ok=1} END{exit !ok}"' _ "$(acp_dry route "$both920" --env SLASH_COMMAND_TOOL_CHAR_BUDGET=9000)"
+t "#920 an ACP lane drops only what the desk set: a box-wide advisor switch stays" bash -c 'l=$(printf "%s\n" "$1" | grep "^unset CLAUDE_CODE_CHILD_SESSION "); case $l in *SLASH_COMMAND_TOOL_CHAR_BUDGET*) ;; *) exit 1 ;; esac; case $l in *CLAUDE_CODE_DISABLE_ADVISOR_TOOL*) exit 1 ;; esac' _ "$(acp_dry route SLASH_COMMAND_TOOL_CHAR_BUDGET)"
+t "#920 ROUTE's settings name its skills budget only" set_ok "$(desk_dry route)" '.env.FLEET_DESK_TRIM == "SLASH_COMMAND_TOOL_CHAR_BUDGET"'
+t "#920 DECIDE's settings name both" set_ok "$(desk_dry decide)" '.env.FLEET_DESK_TRIM == "SLASH_COMMAND_TOOL_CHAR_BUDGET CLAUDE_CODE_DISABLE_ADVISOR_TOOL"'
+t "#920 control: a worker's settings name nothing" set_ok "$(dry --cli claude --dir "$T" N1 prompt "$T/prompt.txt")" '.env|has("FLEET_DESK_TRIM")|not'
 t "#920 control: an ACP lane launched from a plain shell keeps the box's own values" bash -c 'printf "%s\n" "$1" | grep "^unset CLAUDE_CODE_CHILD_SESSION " | grep -vq SLASH_COMMAND' _ "$(acp_dry '' '')"
 out=$(dry --cli claude --role outbox --dir "$T" --env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0 N1 desk)
 t "#920 control: --env for one leaves the other in the settings" set_ok "$out" '.env.SLASH_COMMAND_TOOL_CHAR_BUDGET == "3000" and .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL == "0"'
@@ -459,6 +464,7 @@ out=$(desk_dry outbox)
 t "#920 [keep_tools] outbox: Workflow is back, ScheduleWakeup stays off" has "$out" '--disallowed-tools=AskUserQuestion,EnterPlanMode,ScheduleWakeup '
 t "#920 [keep_tools] outbox: the Agent tool, the advisor and the full skills listing are back" set_ok "$out" '.permissions.deny == ["AskUserQuestion"] and (.env|has("SLASH_COMMAND_TOOL_CHAR_BUDGET") or has("CLAUDE_CODE_DISABLE_ADVISOR_TOOL")|not) and .env.DISABLE_COMPACT == "0"'
 out=$(dry --cli claude --role outbox --dir "$T" N1 resume 11111111-2222-3333-4444-555555555555)
+t "#920 [keep_tools] outbox: nothing left to name in FLEET_DESK_TRIM" set_ok "$out" '.env|has("FLEET_DESK_TRIM")|not'
 t "#920 [keep_tools] holds on a resume too (it is read from roles.toml at each start)" bash -c 'printf "%s\n" "$1" | grep -- "--resume" | grep -qF -- "--disallowed-tools=AskUserQuestion,EnterPlanMode,ScheduleWakeup "' _ "$out"
 t "#920 [keep_tools] outbox on a resume: the settings bring the Agent tool back" set_ok "$out" '.permissions.deny == ["AskUserQuestion"]'
 for r in inbox decide; do

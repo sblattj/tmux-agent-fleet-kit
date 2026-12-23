@@ -5,7 +5,6 @@
     ]
   },
   "env": {
-    "FLEET_DESK_TRIM": "1",
     "SLASH_COMMAND_TOOL_CHAR_BUDGET": "3000"
   },
   "hooks": {

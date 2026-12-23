@@ -7,7 +7,6 @@
     ]
   },
   "env": {
-    "FLEET_DESK_TRIM": "1",
     "SLASH_COMMAND_TOOL_CHAR_BUDGET": "3000",
     "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"
   },
