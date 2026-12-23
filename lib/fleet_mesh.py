@@ -219,22 +219,32 @@ def _append_record(stream, line):
         stream.seek(-1, os.SEEK_END)
         if stream.read(1) != b"\n":
             prefix = b"\n"
-    else:
-        _new_inbox(stream.name)
+    _drop_old_woken(stream.name)
     stream.write(prefix + (line.rstrip("\n") + "\n").encode("utf-8"))
     stream.flush()
 
 
-def _new_inbox(path):
-    """The first line of an inbox: what an earlier lane of that name was woken for says nothing about it (issue #1060; an
-    older `fleet forget` left those counts). Called under the inbox's lock, so before any wake for that line."""
+def _drop_old_woken(path):
+    """Before a line goes into an inbox, under its lock: a count of woken lines above the lines there are is from an
+    earlier lane of that name (issue #1060; an older `fleet forget` left those), and would cover this line later."""
     name = os.path.splitext(os.path.basename(path))[0]
-    if path == _inbox_path(name):  # not inbox/<name>.native, which has the same folder
-        for old in (_woken_path(name), _deferred_path(name)):
-            try:
-                os.remove(old)
-            except OSError:
-                pass
+    if path != _inbox_path(name):  # inbox/<name>.native has the same folder
+        return
+    count, old = _woken_count(name), []
+    try:
+        with open(path, "rb") as f:  # not _read_lines: it would wait for the lock the caller holds
+            lines = sum(1 for ln in f if ln.strip()) if count else os.fstat(f.fileno()).st_size
+    except OSError:
+        return
+    if count > lines:
+        old.append(_woken_path(name))
+    if not lines:
+        old.append(_deferred_path(name))
+    for p in old:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
 
 
 def _append_line(path, line):
@@ -3064,12 +3074,16 @@ def forget_woken(to):
         pass
 
 
-def _woken(to):
+def _woken_count(to):
     try:
         with open(_woken_path(to)) as f:
-            n = int(f.read().strip() or 0)
+            return int(f.read().strip() or 0)
     except (OSError, ValueError):
         return 0
+
+
+def _woken(to):
+    n = _woken_count(to)
     return n if n <= len(_read_lines(_inbox_path(to))) else 0  # more than there are: an earlier inbox of this name
 
 

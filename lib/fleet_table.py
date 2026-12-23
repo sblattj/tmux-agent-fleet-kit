@@ -348,6 +348,7 @@ def _write_notice(to, items, text, suffix=""):
                        text=text(items) if callable(text) else text)
             if len(items) > 1:
                 row["covers"] = [_key(i) for i in items]
+            mesh._drop_old_woken(str(path))
             f.write(json.dumps(row) + "\n")
             f.flush()
             os.fsync(f.fileno())

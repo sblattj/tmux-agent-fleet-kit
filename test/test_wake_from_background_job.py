@@ -873,6 +873,29 @@ print(len({m.json.loads(line)["id"] for line in m._read_lines(m._inbox_path("des
         self.send("desk", "L3")
         self.assertEqual("3", self.call("m._woken('desk')").strip().splitlines()[-1])
 
+    def old_count(self, n):
+        os.makedirs(os.path.join(self.state, "wake"), exist_ok=True)
+        with open(os.path.join(self.state, "wake", "desk.woken"), "w") as f:
+            f.write(str(n))
+
+    def test_an_old_count_does_not_cover_a_later_line_once_there_are_that_many(self):
+        queued = self.codex()
+        os.makedirs(os.path.join(self.state, "inbox"), exist_ok=True)
+        with open(os.path.join(self.state, "inbox", "desk.jsonl"), "a") as f:  # an older kit wrote these two
+            for n in "12":
+                f.write(json.dumps({"id": n, "at": "2026-01-01T00:00:00Z", "from": "x", "to": "desk", "text": n}) + "\n")
+        self.old_count(3)
+        self.send("desk", "L3")
+        self.assertEqual(["queued"], queued())
+
+    def test_an_old_count_does_not_cover_a_table_notice(self):
+        queued = self.codex()
+        self.old_count(1)
+        self.call("__import__('fleet_table')._write_notice('desk', [{'token': 'abc'}], 'back')")
+        self.assertEqual("0", self.call("m._woken('desk')").strip().splitlines()[-1])
+        self.call("__import__('fleet_table')._wake('desk', 'T1')")
+        self.assertEqual(["queued"], queued())
+
     def test_an_acp_desk_that_takes_its_prompt_counts_as_woken(self):
         self.codex(name="DECIDE")
         self.row("DECIDE", transport="acp", role="decide")
