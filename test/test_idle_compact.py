@@ -725,6 +725,12 @@ class Skips(Case):
             {"type": "tool_use", "id": ["odd"], "name": "mcp__fleet__decision_answer", "input": {}}]}}])
         self.skipped("transcript")
         self.assertEqual(self.cmd("tick")[0], 0)
+        ic.write_record("idle", {"session_id": self.sid, "work": None, "at": "odd"})
+        with mock.patch.object(ic, "why_not", side_effect=TypeError("odd")), mock.patch("builtins.print") as said:
+            self.setting(ON)
+            self.assertEqual(ic.dry_run(), 0)
+        self.assertIn("its record can't be read", said.call_args[0][0])
+        os.unlink(ic.record_path("idle"))
         with mock.patch.object(ic, "tidy", side_effect=KeyError("odd")), \
                 mock.patch.object(ic, "why_not", side_effect=TypeError("odd")), \
                 mock.patch.object(ic, "came_back", side_effect=TypeError("odd")):
@@ -973,6 +979,14 @@ class Chat(unittest.TestCase):
     def test_opencode_message_that_came_as_a_prompt(self):
         got = ic.measure(ic.opencode([in_chat("opencode", "user", "[fleet message from ROUTE] always see Q12")]))
         self.assertEqual((got["refs"], got["rule"]), ({"q12"}, False))
+
+    def test_opencode_later_message_hides_no_open_item(self):
+        rows = [in_chat("opencode", "user", "[fleet message from ROUTE] " + t) for t in ("see Q12", "thanks")]
+        self.assertEqual(ic.measure(ic.opencode(rows))["refs"], {"q12"})
+        rows += [in_chat("opencode", "tool", "[sent 2026-01-02T03:04:05Z, 2m ago] from ROUTE: see Q13")]
+        self.assertEqual(ic.measure(ic.opencode(rows))["refs"], {"q12", "q13"})
+        rows += [in_chat("opencode", "text", "Q12 and Q13 are in")]
+        self.assertEqual(ic.measure(ic.opencode(rows))["refs"], set())
 
     def test_a_compact_starts_over(self):
         rows = [in_chat("claude", "tool", "[sent 2026-01-02T03:04:05Z, 2m ago] from ROUTE: see Q12"),

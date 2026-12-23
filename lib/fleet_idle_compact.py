@@ -65,7 +65,8 @@ OWN_COMMAND = re.compile(r"<command-name>\s*/?(?:compact|goal)\s*</command-name>
 WROTE = re.compile(r"^[ \t]*(?:OK|GATE)\b", re.M)  # what a desk command that wrote prints
 FAILED = re.compile(r"^[ \t]*(?:FAIL|ERROR|Exit code|usage)\b", re.M | re.I)
 UNFINISHED = "did not finish"
-INBOX = re.compile(r"\[sent \S+Z\b[^\]\n]*\] from |^\s*\[fleet message from ")  # a message as peer_inbox prints or OpenCode gets it
+INBOX = re.compile(r"\[sent \S+Z\b[^\]\n]*\] from ")  # a message as peer_inbox prints it
+PROMPTED = re.compile(r"^\s*\[fleet message from ")  # and as OpenCode gets it, each one a prompt
 PEER = re.compile(r"<cross-session-message\b[^>]*>(.*)</cross-session-message", re.S)
 KIT_TEXT = re.compile(r"^\s*(?:\[fleet\b|\(fleet:|/goal\b|<(?:local-command-|task-notification|codex_internal))")
 STANDING = re.compile(r"\b(?:from now on|going forward|always|never|every time|whenever|stop (?:asking|sending|doing|showing)"
@@ -94,7 +95,10 @@ def own(text):
 
 
 def words(text, human=True):
-    """[("inbox", text)] for a message of another session, [("human", text)] for what a person typed, else []."""
+    """("inbox", text) for an inbox read, ("message", text) for one message that came by itself, ("human", text) for
+    what a person typed."""
+    if PROMPTED.match(text):
+        return [("message", text)]
     out = [("inbox", text)] if INBOX.search(text) else []
     return out + ([("human", text)] if human and not own(text) and not KIT_TEXT.match(text) else [])
 
@@ -213,7 +217,7 @@ def agy(rows):
             if content.startswith("# Resuming from a compaction"):
                 yield "compact", at
         elif r.get("type") == "USER_INPUT":
-            yield from came_in(at, re.sub(r"(?s)^\s*<USER_REQUEST>\s*(.*?)\s*(?:</USER_REQUEST>.*)?$", r"\1", content))
+            yield from came_in(at, re.sub(r"^\s*<USER_REQUEST>\s*", "", content.partition("</USER_REQUEST>")[0]))
         elif r.get("type") == "PLANNER_RESPONSE":
             used = cl.num(r.get("input_tokens")) + cl.num(r.get("cache_read_tokens"))
             if used:
@@ -376,38 +380,44 @@ def measure(events, launched=()):
     """Epochs of the last work, of the last thing DECIDE has to write down (`owed`: work that is no desk command), of its
     last desk command that writes, and of the last compact; the tokens in the context: 0 right after a compact, None when
     nothing said it. A desk command counts as one that wrote once its result says so. `called` is the last model call;
-    `back` the context at the first one after the last compact. Since that compact: `refs`, what the last inbox read named
-    and the session did not name after it; `rule`, a person typed a standing instruction; `asks`, its last text asks."""
+    `back` the context at the first one after the last compact. Since that compact: `refs`, what the last inbox read
+    and the messages that came by themselves named and the session did not name since; `rule`, a person typed a
+    standing instruction; `asks`, its last text asks."""
     wrote = {}
+    read, single = set(), set()  # ids still open: of the last inbox read, of messages that came one by one
     out = {"work": 0.0, "owed": 0.0, "desk": 0.0, "compact": 0.0, "context": None, "called": 0.0, "back": None,
-           "refs": set(), "rule": False, "asks": False}
+           "rule": False, "asks": False}
     for e in events:
         if e[0] == "context":
             out["context"], out["called"] = e[1], max(out["called"], e[2])
             if out["back"] is None and out["compact"]:
                 out["back"] = e[1]
             continue
-        if e[0] in ("inbox", "message"):  # one inbox read prints several messages, Claude's own channel brings one each
-            named = set(REF.findall(e[1].lower()))
-            out["refs"] = named if e[0] == "inbox" else out["refs"] | named
+        if e[0] == "inbox":  # one read prints every message that waited
+            read = set(REF.findall(e[1].lower()))
+        if e[0] == "message":
+            single |= set(REF.findall(e[1].lower()))
+        if e[0] in ("inbox", "message"):
             continue
         if e[0] == "human":
             out["rule"] = out["rule"] or bool(STANDING.search(e[1])) and flat(e[1]) not in launched
             continue
         if e[0] == "text":
             if e[1].strip():
-                out["refs"], out["asks"] = unnamed(out["refs"], e[1]), e[1].rstrip(" \t\r\n*_`\"')").endswith("?")
+                read, single = unnamed(read, e[1]), unnamed(single, e[1])
+                out["asks"] = e[1].rstrip(" \t\r\n*_`\"')").endswith("?")
             continue
         if e[0] == "compact":
             out["compact"], out["context"] = max(out["compact"], e[1]), 0
-            out.update(back=None, refs=set(), rule=False, asks=False)
+            read, single = set(), set()
+            out.update(back=None, rule=False, asks=False)
             continue
         if e[0] == "result":
             if e[2] and e[1] in wrote:
                 out["desk"] = max(out["desk"], wrote[e[1]])
             continue
-        if e[0] == "call" and out["refs"]:
-            out["refs"] = unnamed(out["refs"], json.dumps(e[3]))
+        if e[0] == "call" and (read or single):
+            read, single = (unnamed(refs, json.dumps(e[3])) for refs in (read, single))
         kind = "work" if e[0] == "in" else kind_of(e[2], e[3])
         if kind == "report":
             continue
@@ -416,6 +426,7 @@ def measure(events, launched=()):
             out["owed"] = max(out["owed"], e[1])
         elif kind == "desk-write":
             wrote[e[4] if len(e) > 4 else None] = e[1]
+    out["refs"] = read | single
     return out
 
 
@@ -873,10 +884,10 @@ def sessions():
             if isinstance(e, dict) and (e.get("status") or "live") == "live"]
 
 
-def alone(step, name, *rest):
+def alone(step, name, *rest, **named):
     """One session's trouble is not the others'."""
     try:
-        return step(name, *rest)
+        return step(name, *rest, **named)
     except Exception as e:  # noqa: BLE001
         mesh.log("idle-compact %s: %s: %s" % (name, type(e).__name__, str(e)[:200]))
         return None
@@ -911,7 +922,8 @@ def dry_run(as_json=False):
     for name, entry, limits in rows:
         role, info = entry.get("role") or "worker", {}
         if limits:
-            why, info = why_not(name, entry, seen.get(name) or {}, limits, dry=True)
+            why, info = alone(why_not, name, entry, seen.get(name) or {}, limits, dry=True) or (
+                "its record can't be read: %s" % record_path(name), {})
             why = why or wide
         else:
             why = "off: roles.toml [idle_compact] names no time for %s" % role
