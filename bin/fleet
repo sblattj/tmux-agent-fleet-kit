@@ -562,6 +562,15 @@ WORKER_BLOCK="Workflow ScheduleWakeup ReportFindings"
 # issue #920: tools a Claude DECIDE never calls (its role and skill name none of them); their schemas cost tokens at
 # every DECIDE start and after each compaction
 DECIDE_BLOCK="Workflow ScheduleWakeup ListAgents"
+# and the ones a Claude ROUTE, AUTH, OUTBOX or INBOX never calls (ListAgents stays: ROUTE uses it)
+DESK_BLOCK="Workflow ScheduleWakeup"
+desk_block() { # role keep-json: add the desk's block to $deny, minus the tools roles.toml [keep_tools] brings back
+  local t block=$DESK_BLOCK
+  [ "$1" != decide ] || block=$DECIDE_BLOCK
+  for t in $block; do
+    case $2 in *"\"$t\""*) ;; *) deny="$deny,$t" ;; esac
+  done
+}
 worker_block() { # mode condition-text keep-flag
   local mode=$1 text=$2 flag=$3 gfile= gkeep= t k all
   kept= blocked=
@@ -2003,6 +2012,16 @@ cmd_launch() {
   fi
   # Each lane gets its own goal file path, so strip an inherited value before applying the lane environment.
   local strip="$STRIP FLEET_GOAL_FILE FLEET_LIFECYCLE_LOCK FLEET_MOVE_STAGE FLEET_MOVE_RESUME"
+  # issue #920: a desk's settings env (its short skills listing, its advisor switch) is in the env of the commands it runs,
+  # and an ACP lane starts from its launcher's env, so a lane a desk launches or reopens would inherit that desk's trim.
+  # FLEET_DESK_TRIM, in the same settings env, names what came from there (a reopen has cleared FLEET_ROLE by now), so
+  # a box-wide value the desk didn't replace stays
+  if [ "$transport" = acp ] && [ -n "${FLEET_DESK_TRIM:-}" ]; then
+    for k in $FLEET_DESK_TRIM; do
+      case $k in SLASH_COMMAND_TOOL_CHAR_BUDGET|CLAUDE_CODE_DISABLE_ADVISOR_TOOL) strip="$strip $k" ;; esac
+    done
+    strip="$strip FLEET_DESK_TRIM"
+  fi
   [ "$cli" != claude ] || strip="$strip $CLAUDE_CRED_STRIP"  # issue #875
   for k in ${FLEET_STRIP_EXTRA:-}; do
     valid_env_name "$k" || die "FLEET_STRIP_EXTRA: not an env var name: $k"
@@ -2053,7 +2072,7 @@ cmd_launch() {
 
   local rdir=$ROOT/roles
   [ -f "$rdir/$role.md" ] || die "role file missing: $rdir/$role.md"
-  local first= cmd= extra= exports= rflags= pre= cenv=() occ= selected_profile= agyadir= agyagent= agytext=
+  local first= cmd= extra= exports= rflags= pre= cenv=() occ= selected_profile= agyadir= agyagent= agytext= deskkeep='[]'
   case $cli in
     claude)
       [ -f "$rdir/$role.claude.json" ] || die "role file missing: $rdir/$role.claude.json"
@@ -2102,6 +2121,27 @@ cmd_launch() {
           '. + {deniedMcpServers: (((.deniedMcpServers // []) + ($m | map({serverName: .}))) | unique_by(.serverName))}') \
           || die "could not add the [mcp_deny] list to the lane settings"
       fi
+      # issue #920: what roles.toml [keep_tools] brings back for this desk leaves the settings (desk_block does the
+      # rest). Read from the file at every start, so a reopened desk follows it too.
+      deskkeep=$(python3 "$ROOT/lib/fleet_roles.py" keep-tools "$role" 2>/dev/null) || deskkeep='[]'
+      if [ "$deskkeep" != '[]' ]; then
+        rsetjson=$(printf '%s' "$rsetjson" | jq --argjson k "$deskkeep" 'def kept($t): $k | index($t) != null;
+          (if kept("Agent") then .permissions.deny -= ["Agent", "Task"] else . end)
+          | (if kept("advisor") then del(.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL) else . end)
+          | (if kept("skills") then del(.env.SLASH_COMMAND_TOOL_CHAR_BUDGET) else . end)') \
+          || die "could not apply [keep_tools] to the lane settings"
+      fi
+      # issue #920: a lane env value (--env, stored or the prelaunch hook's) for the advisor switch or skills budget wins,
+      # so it goes in the settings env: that beats the process env, and the user's and project's settings files
+      for i in ${ENVK[@]+"${!ENVK[@]}"}; do
+        case ${ENVK[$i]} in CLAUDE_CODE_DISABLE_ADVISOR_TOOL|SLASH_COMMAND_TOOL_CHAR_BUDGET)
+          rsetjson=$(printf '%s' "$rsetjson" | jq --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '.env[$k] = $v') || die "could not apply --env ${ENVK[$i]}" ;;
+        esac
+      done
+      # what these settings hold of the two, by name, for an ACP lane this desk starts later (the strip list above)
+      rsetjson=$(printf '%s' "$rsetjson" | jq '(.env // {}) as $e
+        | (["SLASH_COMMAND_TOOL_CHAR_BUDGET", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] | map(select(. as $k | $e | has($k)))) as $n
+        | if $n == [] then . else .env.FLEET_DESK_TRIM = ($n | join(" ")) end') || die "could not name the desk's trim"
       # Only Claude Code's managed settings rank above --settings; one that lifts the cap refuses the launch (#704).
       python3 "$ROOT/lib/fleet_compact_cap.py" claude-managed \
         || die "--cli claude: launch refused, managed settings would lift this lane's 200000-token compaction cap (the line above names the file, #704)"
@@ -2235,8 +2275,8 @@ cmd_launch() {
   if [ "$cli" = claude ] && [ "$role" = worker ]; then
     worker_block "$mode" "$text" "$keep"
     [ -z "$blocked" ] || deny="$deny,$blocked"
-  elif [ "$cli" = claude ] && [ "$role" = decide ]; then
-    deny="$deny,${DECIDE_BLOCK// /,}"
+  elif [ "$cli" = claude ]; then
+    case $role in route|decide|auth|outbox|inbox) desk_block "$role" "$deskkeep" ;; esac
   fi
   local resume_arg=
   [ -z "$resume_text" ] || resume_arg=" $(printf '%q' "$resume_text")"
@@ -4130,7 +4170,7 @@ case $sub in
   start) case ${1:-} in -h|--help) ;; *) role_guard start ;; esac; exec bash "$BINDIR/fleet-start" "$@" ;;  # first start for a person: Claude's sign-in and consent by hand, then desks up in ~/fleet (issue #917)
   desks) case ${1:-} in status|restart|move|off-list|layout|adopt) ;; *) role_guard "desks ${1:-}" ;; esac; exec bash "$BINDIR/fleet-desks" "$@" ;;  # restart and move guard themselves (issues #161, #660)
   auto) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_auto.py" "$@" ;;  # issue #142: WATCH/LEARN automation on|off|status [--for D]
-  roles) exec python3 "$ROOT/lib/fleet_roles.py" "$@" ;;  # issue #143: the box's per-role settings file (roles.toml): path|show|get|check|claude-window|mcp-deny
+  roles) exec python3 "$ROOT/lib/fleet_roles.py" "$@" ;;  # issue #143: the box's per-role settings file (roles.toml): path|show|get|check|claude-window|mcp-deny|keep-tools
   night) case ${1:-} in status|ls-line|''|-h|--help|help) ;; *) role_guard "night ${1:-}" ;; esac  # issue #269
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_night.py" "$@" ;;
   pause) case ${1:-} in status|-h|--help|help) ;; *) pause_role pause ;; esac  # issue #1053

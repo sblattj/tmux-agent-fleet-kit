@@ -94,7 +94,7 @@ t "worker goal lane blocks Workflow, ScheduleWakeup, ReportFindings" has "$(dry 
 t "goal keepTools [Workflow] keeps Workflow" has "$(dry claude --dir "$T" W2 goal "$T/cw.txt")" '--disallowed-tools=AskUserQuestion,EnterPlanMode,ScheduleWakeup,ReportFindings '
 t "--keep-tools adds to the goal's keepTools" has "$(dry claude --keep-tools ReportFindings --dir "$T" W3 goal "$T/cw.txt")" '--disallowed-tools=AskUserQuestion,EnterPlanMode,ScheduleWakeup '
 t "--keep-tools all restores the old deny list" has "$(dry claude --keep-tools all --dir "$T" W4 prompt "$T/prompt.txt")" '--disallowed-tools=AskUserQuestion,EnterPlanMode '
-t "route role keeps every tool" has "$(dry claude --role route --dir "$T" W5 goal "$T/c0.txt")" '--disallowed-tools=AskUserQuestion,EnterPlanMode '
+t "route role blocks only the tools it never calls (#920)" has "$(dry claude --role route --dir "$T" W5 goal "$T/c0.txt")" '--disallowed-tools=AskUserQuestion,EnterPlanMode,Workflow,ScheduleWakeup '
 t "desk role (DECIDE) blocks only the tools it never calls (#920)" has "$(dry claude --dir "$T" W6 desk)" '--disallowed-tools=AskUserQuestion,EnterPlanMode,Workflow,ScheduleWakeup,ListAgents '
 out=$(dry claude --keep-tools Bogus --dir "$T" W7 prompt "$T/prompt.txt"); rc=$?
 t "--keep-tools with an unknown tool fails loud" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "^FAIL"' _ "$rc" "$out"
