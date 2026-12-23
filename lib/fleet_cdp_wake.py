@@ -313,11 +313,12 @@ def window_of(c, tab):
 
 def moved_on(was, timeout=0.6):
     """True on proof that the human went to another tab after `look`, None when that can't be told yet: the browser, a
-    page that answered before, or this tab's page beside a tab that became visible did not answer. A silent page in the
-    window where this tab is visible is no reason for doubt: nobody sees it. Proof is: this tab went out of sight (or
-    lost the focus to another window), and a tab that is visible now was not, or has the focus now and had not. Never
-    proof: no keyboard or mouse input since then, this tab closed (the browser picks the next one), a page that did not
-    answer, a tab an agent drives (`driven`), and a tab this tab's page opened."""
+    page that answered before, or this tab's page beside a tab that became visible did not answer, or the answers are
+    not from one moment. A silent page in the window where this tab is visible is no reason for doubt: nobody sees it.
+    Proof is: this tab went out of sight (or lost the focus to another window), and a tab that is visible now was not,
+    or has the focus now and had not. Never proof: no keyboard or mouse input since then, this tab closed (the browser
+    picks the next one), a page that did not answer, a tab an agent drives (`driven`), and a tab this tab's page
+    opened."""
     idle = idle_secs()
     if idle is not None and idle >= time.time() - was["at"]:
         return False
@@ -327,19 +328,32 @@ def moved_on(was, timeout=0.6):
     if was["target"] not in tabs:
         return False
     # a page that did not answer `look` can never be proof, so it is not worth the wait
-    now = states(tabs, [i for i, t in tabs.items() if t.get("type") == "page" and was["seen"].get(i, True)], timeout)
+    ids, begin = [i for i, t in tabs.items() if t.get("type") == "page" and was["seen"].get(i, True)], time.monotonic()
+    now = states(tabs, ids, timeout)
+    went = proof(was, now, idle)
+    if went is False and (None in now.values() or time.monotonic() - begin > 0.1):
+        # the wait for a slow page made the other answers old: they count only when they are still the same
+        heard = {i: s for i, s in now.items() if s}
+        if states(tabs, list(heard), timeout) != heard:
+            return None
+    return went
+
+
+def proof(was, now, idle):
+    """What `moved_on` says about the answers in `now`: {tab: its state, None when it is silent}."""
+    now = dict(now)
     mine = now.pop(was["target"], None)
-    if None in now.values():  # the wait for a silent page made this answer old, and they may have gone to that page
-        mine = states(tabs, [was["target"]], timeout)[was["target"]]
     if mine == ["visible", True]:
         return False
-    now.pop(was["front"], None)
+    front = now.pop(was["front"], None)
     with browser_call() as c:
         opener = {t["targetId"]: t.get("openerId") for t in c.call("Target.getTargets")["targetInfos"]}
         if mine and mine[0] == "visible" and None in now.values():
             here = window_of(c, was["target"])
             now = {i: s for i, s in now.items() if s or window_of(c, i) not in (None, here)}
-    unsure = False
+    # this tab is out of sight, but no page says it is the one in sight now: they were asked just before the switch
+    unsure = bool(mine and mine[0] != "visible" and not (front and front[0] == "visible")
+                  and not any(s and s[0] == "visible" and not driven(i) for i, s in now.items()))
     for i, s in now.items():
         if (s and (s[0] != "visible" or (mine and mine[0] == "visible" and not s[1]))) or driven(i):
             continue

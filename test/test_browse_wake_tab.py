@@ -936,6 +936,12 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
                 ({"down": off}, {"agent": blur, "down": None}, False),
                 ({"same": off}, {"agent": [up, off], "same": None}, None),  # they went there while it was asked
                 ({"same": off}, {"agent": [blur, off], "same": None}, None),
+                ({"same": off, "apart": off}, {"agent": None, "same": [off, up], "apart": off}, None),
+                ({"same": off, "apart": off}, {"agent": None, "same": off, "apart": off}, False),
+                ({"same": off}, {"agent": off, "same": off, "human": off}, None),  # one of the two answers is old
+                ({}, {"agent": [blur, off], "human": None}, None),
+                ({}, {"agent": blur, "human": None}, False),
+                ({"same": off, "apart": off}, {"agent": off, "same": up, "apart": None}, True),
                 ({"same": off}, {"agent": off, "same": None}, None),
                 ({"same": off}, {"agent": None, "same": up}, None),
                 ({"same": off}, {"agent": None, "same": off}, False),
@@ -946,15 +952,14 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
 
             def states(tabs, ids, timeout):
                 asked.extend(ids)
-                return {i: now[i] if i != "agent" or not isinstance((now[i] or [0])[0], list)
-                        else now[i][asked.count(i) - 1] for i in ids}
+                return {i: now[i][asked.count(i) - 1] if now[i] and isinstance(now[i][0], list) else now[i] for i in ids}
             tabs = None if now is None else {i: {"type": "page"} for i in [*now, "human", *before]}
             was = {"target": "agent", "front": "human", "at": 0, "seen": dict(before, human=up)}
             with self.subTest(before=before, now=now), unittest.mock.patch.multiple(
                     w, idle_secs=lambda: 0.1, driven=lambda i: False, browser_call=Browser,
                     states=lambda t, ids, s: states(t, ids, s)), unittest.mock.patch.object(w.fb, "targets", lambda: tabs):
                 if now:
-                    now.setdefault("human", off)
+                    now.setdefault("human", up if now.get("agent") in (off, None) else off)
                 self.assertIs(w.moved_on(was), want)
                 self.assertNotIn(None, [before.get(i, off) for i in asked])
 
@@ -978,16 +983,21 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         self.assertEqual(raised, [3])
         self.assertGreater(time.monotonic() - begin, 1.5, "an error is no answer, so it was asked again")
 
-    def test_a_human_who_goes_to_a_busy_tab_during_the_check_stays_there(self):
-        other, tid = self.other_tab(), self.open_tab()
-        self.idle(3600, 3600, 0.1)
+    def test_a_human_who_goes_to_a_tab_while_a_page_is_busy_stays_there(self):
         go = ("import sys, time; sys.path.insert(0, sys.argv[1]); import fleet_browse as b; time.sleep(0.4); "
               "b.http('/json/activate/' + sys.argv[2])")
-        r = self.wake(["--target", tid] + self.work(
-            "subprocess.Popen([sys.executable, '-c', a[2], sys.argv[1], a[0]], stdin=-3, stdout=-3, stderr=-3)\n" + self.BUSY,
-            other, "1.5", go), self.NO_QUIET)
-        self.assertEqual(r.returncode, 0, r)
-        self.assertEqual((self.read(other)[0], self.human_state()[0]), ("visible", "hidden"))
+        for busy in ("the tab they go to", "their old tab", "another agent's tab", "this tab"):
+            with self.subTest(busy=busy):
+                other, theirs, tid = self.other_tab(), self.open_tab(label="lane-b"), self.open_tab()
+                self.idle(3600, 3600, 0.1)
+                slow = {"the tab they go to": other, "their old tab": self.human, "this tab": tid}.get(busy, theirs)
+                r = self.wake(["--target", tid] + self.work(
+                    "subprocess.Popen([sys.executable, '-c', a[2], sys.argv[1], a[3]], stdin=-3, stdout=-3, stderr=-3)\n"
+                    + self.BUSY, slow, "1.5", go, other), self.NO_QUIET)
+                self.assertEqual(r.returncode, 0, r)
+                time.sleep(1)
+                self.assertEqual((self.read(other)[0], self.human_state()[0]), ("visible", "hidden"))
+                self.activate(self.human)
 
     def test_a_busy_page_alone_does_not_hold_the_humans_tab_back(self):
         tid = self.open_tab()
