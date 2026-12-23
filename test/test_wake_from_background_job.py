@@ -1046,7 +1046,8 @@ print(was, grace, lines, m.maybe_sent("desk", entry))
         self.row("desk", cli="codex", session_id="new")
         self.assertIn("retrying", self.send("desk", "n"))
         self.ended()
-        self.assertEqual(["woke"], self.ends())
+        # on a busy machine that sender's own waker starts after this one is done, and finds nothing left to wake for
+        self.assertIn(self.ends(), (["woke"], ["woke", "nothing to wake"]))
         with open(calls) as f:
             self.assertEqual(2, len(f.readlines()))
 
