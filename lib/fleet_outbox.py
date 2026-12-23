@@ -3880,7 +3880,7 @@ def hold_after_press(mid, said=None, verified_text=None):
                 return ""
             if m.get("state") == UNCLEAR:
                 # The payload lookup may have failed while another process started sending.
-                if snapshot_active(m):
+                if snapshot_active(m) or living.mcp_pending(m):
                     hand.report(d, m, said, during=m["approval"])
                     return ". " + hand.concurrent_notice(d, m)
                 return ""  # already held by its own spent approval
@@ -3946,7 +3946,7 @@ def cmd_hand_sent(a):
     def check_running(d, m):
         # The sender can spend its approval while the report reads the payload outside the lock.
         # Record at the first observation, before releasing that same lock to the adapter result.
-        if m["state"] == UNCLEAR and snapshot_active(m):
+        if m["state"] == UNCLEAR and (snapshot_active(m) or living.mcp_pending(m)):
             hand.report(d, m, said, during=m["approval"])
             checked["held"] = True
             raise Fail("hand-sent: a send is running. " + hand.concurrent_notice(d, m))

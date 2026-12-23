@@ -2466,6 +2466,7 @@ def handoff(command, rc, out, mid, ap):
         m = ob.get(d, mid)
         if m["state"] != ob.UNCLEAR or m.get("approval") != ap["approval"] or not issue:
             return False  # settled meanwhile, or a ticket that names nothing: an ordinary unclear delivery
+        ob.hand.refuse(d, m, ap, "Jira handoff", continuing=ap["approval"])
         m["mcpPost"] = {"attempt": ap["approval"], "issue": issue, "at": ob.iso()}
         ob.save_ledger(d)
         ob.log("send-handed-off", m, approval=ap["approval"])
@@ -2523,8 +2524,11 @@ def cmd_jira_body(a):
     """Step 2 of an MCP post: the approved text, once, while the ticket is in its grace and every hash agrees."""
     ob.require_sender(a.verb)
     with ob.Locked():
-        m = ob.get(ob.load_ledger(), a.id)
+        d = ob.load_ledger()
+        m = ob.get(d, a.id)
         folder, ticket, approval, body = ticket_of(m, a.attempt)
+        ob.hand.remember(approval, body.decode("utf-8"))
+        ob.hand.refuse(d, m, approval, "jira-body", continuing=a.attempt)
         if approval.get("takenOver"):  # #895: an approval from before a takeover posts nothing after it
             raise ob.Fail("%s: the DECIDE desk was taken over after attempt %s was approved; post nothing, DECIDE asks "
                           "whether it arrived" % (a.id, a.attempt))

@@ -340,12 +340,14 @@ def own(d, m, binding=None, journal=None):
     return None
 
 
-def refuse(d, m, binding, verb):
+def refuse(d, m, binding, verb, *, continuing=None):
     """The check at the preview, the approval, the copy, hand-begin and the spend. A draft's own hold still lets its card be
     shown, which then only takes answers."""
     rows, journal = everything(d)
     for r in rows:
         mine = r["id"] == m["id"]
+        if mine and continuing and r.get("attempt") == continuing and r["reason"] == "send":
+            continue  # the MCP desk continues this spend, but no other press
         if mine and (verb == "preview" or r["reason"] == "copied" and current(r, m) and ob.desk.copied(m)):
             continue
         if status(r, d.get(r["id"]), journal) != HELD or not covers(r, binding):
@@ -428,6 +430,7 @@ def report(d, m, said, verified_text=None, during=None):
     other = {}
     if during:
         other.update(duringSend=during, asked=True)
+    if during and not ob.living.mcp_pending(m):
         # The leased snapshot holds the approved body even for a draft kept by the adapter.
         try:
             body = ob.read_attachment(ob.Path(ob.ODIR) / m["sendSnapshot"] / "body")
