@@ -41,7 +41,7 @@ ROUTE's role text (`roles/route.md`) and the fleet rules hold the rules. This fi
 ## Probes
 - LISTEN sent a `PROBE-REQUEST` for a problem heard on a live call, with a second line `PROBLEM "<line>" (who, clock)`; INBOX sends one for a live call it follows. `PROBE-REMINDER` repeats one with no lane yet. `CALL-PROBE-FAILED` and `CALL-PROBE-DAMAGED` name what it set aside.
 - A claude probe's dir under `decide/probes/` is pre-trusted: no `install/claude.sh --trust`.
-- `fleet probe repos` lists the `local:` names in `probe-repos.json`. The asker gets `PROBE-ANSWER <id> <target> ...`, you `PROBE-DONE <id> ... answered=<lane>`. Tick marks a probe with no progress for 10 min `park-stalled`; `fleet probe stalled --apply` parks it and touches only probes (`fleet cleanup --apply` parks it too, with every quiet goal-less worker it lists).
+- `fleet probe repos` lists the `local:` names in `probe-repos.json`. The asker gets `PROBE-ANSWER <id> <target> ...`, you `PROBE-DONE <id> ... answered=<lane>`. Tick marks a probe with no progress for 10 min `park-stalled`; `fleet probe stalled --apply` parks it and touches only probes whose record is still open; one that already reported is parked with `fleet park <id> --no-compact` (`fleet cleanup --apply` parks it too, with every quiet goal-less worker it lists).
 
 ## PR loops
 - `PR-SWEEP ... file=<snapshots> -> run fleet pr-loop sweep <snapshots>` (GitHub, Bitbucket) comes from the timer on 1.x, from WATCH on 0.x: run the `fleet pr-loop sweep` it names.
