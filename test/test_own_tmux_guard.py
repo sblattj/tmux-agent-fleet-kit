@@ -26,6 +26,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -76,14 +77,16 @@ def dead_pid():
 
 class ProcessListBytes(unittest.TestCase):
     def test_an_argument_that_is_not_utf8_does_not_stop_the_read(self):
-        """#1017: any process of this user with such a byte in its arguments made _tmux_servers() raise."""
-        p = subprocess.Popen([sys.executable.encode(), b"-c", b"import time; time.sleep(60)", b"caf\xe9"])
-        self.addCleanup(p.wait)
-        self.addCleanup(p.kill)
-        self.assertTrue(wait(lambda: b"caf\xe9" in subprocess.run(
-            ["ps", "-p", str(p.pid), "-ww", "-o", "command="], capture_output=True, timeout=30).stdout),
-            "ps never showed the raw byte, so this test proves nothing")
-        self.assertIsInstance(own_tmux._tmux_servers(), list)
+        """#1017: any process of this user with such a byte in its arguments made _tmux_servers() raise. A stub ps prints
+        the byte: Linux's own ps never shows it."""
+        d = tempfile.mkdtemp(prefix="ogs-ps.")
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "ps"), "w") as f:
+            f.write("#!/bin/sh\nprintf '  41 python3 -c x caf\\351\\n  42 tmux -L own new-session\\n'\n")
+        os.chmod(os.path.join(d, "ps"), 0o755)
+        with unittest.mock.patch.dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"]):
+            self.assertIn(b"caf\xe9", subprocess.run(["ps"], capture_output=True, timeout=30).stdout, "the raw byte is there")
+            self.assertEqual(own_tmux._tmux_servers(), [(42, "tmux -L own new-session")])
 
 
 @unittest.skipUnless(shutil.which("tmux"), "no tmux")
