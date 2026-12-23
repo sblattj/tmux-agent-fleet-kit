@@ -18,7 +18,7 @@ no_host_tick "$T"
 export FLEET_TMUX_SOCKET=rollall-$$ FLEET_TMUX_SESSION=rol FLEET_STATE=$T/state FLEET_CLAUDE_HOME=$T/claude
 export FLEET_CONFIG_DIR=$T/config FLEET_SIDE_WATCH_SPAWN=0 FLEET_STOP_WAIT=1 FLEET_PAUSE_GAP=0.1 FLEET_PAUSE_POLL=0.2
 export FLEET_DESK_PASSTHROUGH=0 FLEET_RESTART_SETTLE=20 FLEET_RESTART_CALLER_WAIT=1 FLEET_RESTART_DESK_WAIT=30
-export FLEET_RESUME_WAVE_WAIT=3 FLEET_WAKE_QUIET=0 FLEET_DESKS_RESTART_POLL=0.3 FLEET_ROLES_FILE=$T/roles.toml
+export FLEET_RESUME_LOAD_WAIT=0 FLEET_RESUME_WAVE_WAIT=3 FLEET_WAKE_QUIET=0 FLEET_DESKS_RESTART_POLL=0.3 FLEET_ROLES_FILE=$T/roles.toml
 printf 'desks = ["ROUTE", "DECIDE", "AUTH"]\n' > "$FLEET_ROLES_FILE"
 case $(cd "$T" && pwd -P):$FLEET_STATE:$HOME in "$T:$T/state:$T/"*) ;; *) echo "FAIL not in the scratch dir: $FLEET_STATE, $HOME"; exit 1 ;; esac
 if [ -e "$FLEET_STATE" ]; then echo "FAIL $FLEET_STATE is there already"; exit 1; fi
@@ -253,7 +253,7 @@ r0=$(starts ROUTE) id0=$(jq -r .id "$ROLL")
 run env FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" restart --all --wait 5 --no-proof
 eq "ROUTE may" 0 "$rc" || said; has "it names its log" "$out" "restart-all.log"
 others() { [ "$(jq -r --arg id "$id0" 'select(.id != $id) | [.lanes[] | select(.state == "back")] | length' "$ROLL")" -ge 10 ]; }
-t "the others come back while ROUTE works" waitfor others
+t "the others come back while ROUTE works" waitfor others || cat "$FLEET_STATE/log/restart-all.log"
 eq "ROUTE was not cut" "$r0" "$(starts ROUTE)"
 turn ROUTE idle
 ended() { jq -e --arg id "$id0" '.done == true and .id != $id' "$ROLL"; }
