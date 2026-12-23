@@ -675,15 +675,16 @@ def type_compact(name, entry, still, late):
 
 
 def take_back(pane):
-    """Our unsent /compact out of the box, also when it is drawn late. A box with anything else in it stays as it is."""
-    end = time.time() + mesh._env_float("FLEET_IDLE_COMPACT_TAKE_BACK", 3)
+    """Our unsent /compact out of the box, also when it is drawn late. A box with anything else in it stays as it is.
+    True: the box was seen without it."""
+    box, end = None, time.time() + mesh._env_float("FLEET_IDLE_COMPACT_TAKE_BACK", 3)
     with mesh._PaneLock(pane) as got:
         while got and time.time() < end:
             box = mesh._box(pane, "/compact")[0]
             if box and mesh._squash(box) == "/compact":
-                mesh._clear_ours(pane, "/compact")
-                return
+                return bool(mesh._clear_ours(pane, "/compact"))
             time.sleep(0.1)
+    return box is not None
 
 
 def cut_prompt(messages, began):
@@ -739,7 +740,7 @@ def tidy(name, entry):
     it cut off is unanswered. Leaves the record saying that this idle spell had its try."""
     import fleet_move
     rec = record(name, entry.get("session_id"))
-    if not (rec.get("result") == UNFINISHED or rec.get("owes")) or mesh.lane_parking(name):
+    if not (rec.get("result") == UNFINISHED or rec.get("owes") or rec.get("left")) or mesh.lane_parking(name):
         return
     try:
         with fleet_move.lane_lock(name):
@@ -755,7 +756,8 @@ def tidy(name, entry):
             elif not entry.get("pane") or mesh.not_own_pane(name, entry) or mesh.human_active(entry["pane"], HUMAN_QUIET):
                 return
             else:
-                take_back(entry["pane"])
+                rec["tries"] = rec.get("tries", 0) + 1
+                rec["left"] = not take_back(entry["pane"]) and rec["tries"] < TRIES
             if rec["result"] == UNFINISHED:
                 rec["result"] = UNFINISHED + ", tidied up"
             write_record(name, rec)
@@ -838,9 +840,8 @@ def _compact(name, limits):
         if not asked or asked[0]:  # refused before a key went: it may be tried again
             write_record(name, old or {"session_id": entry["session_id"]})
             return False, "%s: %s" % (name, why)
-        if entry.get("cli") != "opencode":
-            take_back(entry["pane"])
-        rec.update(result="not sent: %s" % why, compacts=ran)
+        left = entry.get("cli") != "opencode" and not take_back(entry["pane"])
+        rec.update(result="not sent: %s" % why, compacts=ran, left=left)
         write_record(name, rec)
         return True, "%s: %s" % (name, rec["result"])
     poll = mesh._env_float("FLEET_IDLE_COMPACT_POLL", 1)
@@ -862,6 +863,7 @@ def _compact(name, limits):
         rec["result"] = "failed: its server answered HTTP %d" % late[0].code
     else:
         rec["result"] = "not confirmed%s" % (": " + why if why else "")
+        rec["left"] = entry.get("cli") != "opencode"  # the next run looks whether our text still sits in the box
     end = time.time() + SETTLE
     try:
         while time.time() < end and (facts().get(name) or {}).get("turn") == "open":
@@ -870,6 +872,12 @@ def _compact(name, limits):
         pass  # the compact is over; its result still has to be written down
     # quiet: up to here the session's own clock moved because of us, not because it worked
     rec.update(quiet=time.time() + 2, compacts=ran + [[began, time.time() + 2]])
+    try:
+        got = read_session(entry, facts().get(name) or {})
+    except (OSError, ValueError, subprocess.SubprocessError):
+        got = None
+    if got and got["work"] > max(began, got["compact"]):
+        rec["quiet"] = int(got["work"]) - 1  # real work came while we watched: from there on the clock is its own
     if entry.get("cli") == "opencode":
         rec["owes"] = True
         write_record(name, rec)
@@ -967,7 +975,7 @@ def main(argv):
             return 0
         try:
             return tick()
-        except (OSError, ValueError, subprocess.SubprocessError) as e:
+        except Exception as e:  # noqa: BLE001  fleet_outbox has its own error class; any error is one line
             print("FAIL idle-compact: %s" % (str(e) or e.__class__.__name__)[:300])
             return 1
 
