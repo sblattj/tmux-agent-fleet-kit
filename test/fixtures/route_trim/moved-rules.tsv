@@ -132,7 +132,7 @@ old_line	old_phrase	to_file	phrase
 22	on 1.x the timer) is one: run the `fleet pr-loop sweep` it names;	roles/route.md	`fleet pr-loop sweep <snapshots>`
 22	on 1.x the timer) is one: run the `fleet pr-loop sweep` it names;	skills/fleet-rules-detail/route.md	comes from the timer on 1.x, from WATCH on 0.x: run the `fleet pr-loop sweep` it names
 22	on `reported before and still without a lane` find why (the sweep prints FAIL with the reason).	roles/route.md	On `reported before and still without a lane` find why (the sweep prints FAIL with the reason).
-22	With `prSweep.watchBabysits` on (default)	skills/fleet-rules-detail/route.md	With `prSweep.watchBabysits` on (default)
+22	With `prSweep.watchBabysits` on (default)	skills/fleet-rules-detail/route.md	Only on 0.x (on 1.x each swept PR gets a lane): with `prSweep.watchBabysits` on (default) an old WATCH babysits cheap PRs itself
 22	WATCH babysits cheap PRs itself;	skills/fleet-rules-detail/route.md	WATCH babysits cheap PRs itself
 22	the line holds only lane work (our PR with a failing required check or needs-work review, or one a worker lane holds).	skills/fleet-rules-detail/route.md	the line holds only lane work (our PR with a failing required check or needs-work review, or one a worker lane holds)
 22	`fleet pr-loop migrate` (dry run, then `--apply`) moves parked loop lanes with no open calls to WATCH, printing `RETIRE <lane>` hints for you to park.	skills/fleet-rules-detail/route.md	`fleet pr-loop migrate` (dry run, then `--apply`) moves parked loop lanes with no open calls to WATCH, printing `RETIRE <lane>` hints for you to park

@@ -45,7 +45,7 @@ ROUTE's role text (`roles/route.md`) and the fleet rules hold the rules. This fi
 
 ## PR loops
 - `PR-SWEEP ... file=<snapshots> -> run fleet pr-loop sweep <snapshots>` (GitHub, Bitbucket) comes from the timer on 1.x, from WATCH on 0.x: run the `fleet pr-loop sweep` it names.
-- With `prSweep.watchBabysits` on (default) an old WATCH babysits cheap PRs itself; the line holds only lane work (our PR with a failing required check or needs-work review, or one a worker lane holds). `fleet pr-loop migrate` (dry run, then `--apply`) moves parked loop lanes with no open calls to WATCH, printing `RETIRE <lane>` hints for you to park.
+- Only on 0.x (on 1.x each swept PR gets a lane): with `prSweep.watchBabysits` on (default) an old WATCH babysits cheap PRs itself; the line holds only lane work (our PR with a failing required check or needs-work review, or one a worker lane holds). `fleet pr-loop migrate` (dry run, then `--apply`) moves parked loop lanes with no open calls to WATCH, printing `RETIRE <lane>` hints for you to park.
 - `OWNED <key> lane=<name>`: a live lane opened the PR and will land it, or is the one live goal lane naming it.
 - A reviewer loop's one call for review-bot thread replies is a table with `a: take every rec`.
 
