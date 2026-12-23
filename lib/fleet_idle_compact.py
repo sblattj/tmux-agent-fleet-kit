@@ -51,6 +51,7 @@ KIRO_WINDOW = 200000   # Kiro writes only a percentage. Its models have at least
 HUMAN_QUIET = 60       # seconds without a key from someone looking at the pane
 WAIT = 600             # as park's COMPACT_WAIT
 CACHE = 3600           # seconds a prompt cache lives at best
+TRIES = 30             # runs, an hour of them, that try to send a cut prompt again
 SETTLE = 20            # seconds for the session to be back at its prompt after the compact
 # calls that only tell someone, or look: what they carry is on disk or in the other session already
 OUTGOING = re.compile(r"(?:^|__|[_.])(?:SendMessage|peer_send|peer_list|ToolSearch)$")
@@ -66,7 +67,7 @@ FAILED = re.compile(r"^[ \t]*(?:FAIL|ERROR|Exit code|usage)\b", re.M | re.I)
 UNFINISHED = "did not finish"
 INBOX = re.compile(r"\[sent \S+Z\b[^\]\n]*\] from |^\s*\[fleet message from ")  # a message as peer_inbox prints or OpenCode gets it
 PEER = re.compile(r"<cross-session-message\b[^>]*>(.*)</cross-session-message", re.S)
-KIT_TEXT = re.compile(r"^\s*(?:\[(?:fleet|sent)\b|\(fleet:|/goal\b|<(?:local-command-|task-notification|codex_internal))")
+KIT_TEXT = re.compile(r"^\s*(?:\[fleet\b|\(fleet:|/goal\b|<(?:local-command-|task-notification|codex_internal))")
 STANDING = re.compile(r"\b(?:from now on|going forward|always|never|every time|whenever|stop (?:asking|sending|doing|showing)"
                       r"|don.t ever|by default|in (?:the )?future)\b", re.I)
 REF = re.compile(r"\bq\d{1,5}\b|#\d{2,5}\b|\br\d{1,3}\b|\b[a-z][a-z0-9]+(?:-[a-z0-9]+){2,}\b")  # an id or a lane's name
@@ -103,8 +104,8 @@ def claude_words(text, origin):
     is Claude's own."""
     if origin == "peer":
         said = PEER.search(text)
-        return [("inbox", said.group(1) if said else text)]
-    return words(text, origin == "human")
+        return [("message", said.group(1) if said else text)]
+    return words(text, origin == "human" or not origin and text.lstrip().startswith("<command-"))  # typed: /x ARGUMENTS
 
 
 def claude(rows):
@@ -212,7 +213,7 @@ def agy(rows):
             if content.startswith("# Resuming from a compaction"):
                 yield "compact", at
         elif r.get("type") == "USER_INPUT":
-            yield from came_in(at, re.sub(r"^\s*<USER_REQUEST>\s*", "", content))
+            yield from came_in(at, re.sub(r"(?s)^\s*<USER_REQUEST>\s*(.*?)\s*(?:</USER_REQUEST>.*)?$", r"\1", content))
         elif r.get("type") == "PLANNER_RESPONSE":
             used = cl.num(r.get("input_tokens")) + cl.num(r.get("cache_read_tokens"))
             if used:
@@ -386,8 +387,9 @@ def measure(events, launched=()):
             if out["back"] is None and out["compact"]:
                 out["back"] = e[1]
             continue
-        if e[0] == "inbox":
-            out["refs"] = set(REF.findall(e[1].lower()))
+        if e[0] in ("inbox", "message"):  # one inbox read prints several messages, Claude's own channel brings one each
+            named = set(REF.findall(e[1].lower()))
+            out["refs"] = named if e[0] == "inbox" else out["refs"] | named
             continue
         if e[0] == "human":
             out["rule"] = out["rule"] or bool(STANDING.search(e[1])) and flat(e[1]) not in launched
@@ -425,8 +427,7 @@ def read_session(entry, f):
             got = cl.oc_messages({k: entry.get(k) for k in ("name", "port", "session_id", "opencodeApi")})
             return None if got is None else measure(opencode(got), launched)
         return measure(READERS[entry["cli"]](cl.rows(f["file"])), launched) if f.get("file") else None
-    except Exception as e:  # noqa: BLE001  one odd row must not end the tick for every other session
-        mesh.log("idle-compact %s: can't read its transcript (%s: %s)" % (entry.get("name"), type(e).__name__, str(e)[:200]))
+    except Exception:  # noqa: BLE001  one odd row must not end the tick for the others; the dry run names the session
         return None
 
 
@@ -730,7 +731,13 @@ def tidy(name, entry):
         with fleet_move.lane_lock(name):
             rec = record(name, entry.get("session_id"))
             if entry.get("cli") == "opencode":
+                held = mesh.pause_hold(name)
                 rec["owes"] = not ask_again(name, entry, rec["at"])
+                if rec["owes"] and not held:
+                    rec["tries"] = rec.get("tries", 0) + 1
+                    if rec["tries"] >= TRIES:
+                        rec["owes"] = False
+                        mesh.log("idle-compact %s: gave up on the cut prompt after %d tries" % (name, TRIES))
             elif not entry.get("pane") or mesh.not_own_pane(name, entry) or mesh.human_active(entry["pane"], HUMAN_QUIET):
                 return
             else:
@@ -869,9 +876,10 @@ def sessions():
 def alone(step, name, *rest):
     """One session's trouble is not the others'."""
     try:
-        step(name, *rest)
+        return step(name, *rest)
     except Exception as e:  # noqa: BLE001
         mesh.log("idle-compact %s: %s: %s" % (name, type(e).__name__, str(e)[:200]))
+        return None
 
 
 def tick():
@@ -885,7 +893,8 @@ def tick():
     for name, entry, _ in rows:
         alone(came_back, name, entry, seen.get(name) or {})
     for name, entry, limits in rows:
-        if why_not(name, entry, seen.get(name) or {}, limits)[0]:
+        got = alone(why_not, name, entry, seen.get(name) or {}, limits)
+        if got is None or got[0]:
             continue
         tried, line = compact(name, limits)
         mesh.log("idle-compact %s" % line)

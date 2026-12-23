@@ -62,7 +62,7 @@ def rows_of(cli, at, tokens=150000, command="make test", text="do it"):
             {"type": "tool_call", "toolName": "shell", "args": {"command": command}, "toolCallId": "k"},
             {"type": "session_metadata", "key": "contextUsage", "value": {"usagePercentage": tokens / 2000.0}},
             {"type": "turn_end"})]
-    return [{"type": "USER_INPUT", "created_at": t, "status": "DONE", "content": "<USER_REQUEST>\n%s\n</USER_REQUEST>" % text},
+    return [{"type": "USER_INPUT", "created_at": t, "status": "DONE", "content": AGY_PROMPT % text},
             {"type": "PLANNER_RESPONSE", "created_at": t, "status": "DONE", "content": "",
              "tool_calls": [{"name": "run_command", "args": {"CommandLine": command}}]},
             {"type": "PLANNER_RESPONSE", "created_at": t, "status": "DONE", "content": "done", "input_tokens": 1000,
@@ -402,6 +402,16 @@ class Compacts(Case):
     def test_opencode_messages_that_cannot_be_read_leave_the_prompt_owed(self):
         with mock.patch.object(ic.cl, "oc_messages", lambda e: None):
             self.assertFalse(ic.ask_again("idle", {"port": 1, "session_id": "s"}, 0))
+            self.box.lane("idle", "opencode", "ses_idle", port=1)
+            entry = self.box.roster()["idle"]
+            ic.write_record("idle", {"session_id": entry["session_id"], "result": "compacted", "owes": True, "at": 0})
+            with mock.patch.object(ic.mesh, "pause_hold", lambda n: "night"):
+                ic.tidy("idle", entry)
+            self.assertNotIn("tries", ic.record("idle", entry["session_id"]), "a pause is no failed try")
+            for left in range(ic.TRIES, 0, -1):
+                self.assertTrue(ic.record("idle", entry["session_id"])["owes"], left)
+                ic.tidy("idle", entry)
+            self.assertFalse(ic.record("idle", entry["session_id"])["owes"])
 
     def test_one_session_a_run(self):
         a, b = self.ready("one"), self.ready("two")
@@ -687,6 +697,13 @@ class Skips(Case):
             self.add(self.f, [self.said("Q7 is done.")])
             self.assertIsNone(self.why())
 
+    def test_a_later_native_message_hides_no_open_item(self):
+        read = [{"type": "tool_result", "tool_use_id": "t2", "content": "[sent 2026-01-02T03:04:05Z, 2m ago] from ROUTE: see Q12"}]
+        native = '<cross-session-message from="x">%s</cross-session-message>'
+        self.add(self.f, [self.typed_by(read), self.typed_by(native % "see Q13", origin={"kind": "peer"}, isMeta=True),
+                          self.typed_by(native % "thanks", origin={"kind": "peer"}, isMeta=True)])
+        self.skipped("its last inbox read named q12, q13, and")
+
     def test_the_launch_text_is_no_instruction(self):
         os.makedirs(os.path.join(self.box.state, "launch"), exist_ok=True)
         with open(os.path.join(self.box.state, "launch", "idle.txt"), "w") as fh:
@@ -697,9 +714,10 @@ class Skips(Case):
         self.skipped("someone typed a standing instruction")
 
     def test_instructions_in_other_places(self):
-        for text in ("<command-name>/x</command-name><command-args>always ask first</command-args>",
-                     "this came in:\n[sent 2026-01-02T03:04:05Z, 2m ago] from ROUTE: hello\nalways ask first"):
-            self.assertTrue(ic.measure(ic.claude([self.typed_by(text, origin={"kind": "human"})]))["rule"], text)
+        for text, more in (("<command-name>/x</command-name><command-args>always ask first</command-args>", {}),
+                           ("[sent 2026-01-02T03:04:05Z, 2m ago] from ROUTE: hello\nalways ask first",
+                            {"origin": {"kind": "human"}})):
+            self.assertTrue(ic.measure(ic.claude([self.typed_by(text, **more)]))["rule"], text)
 
     def test_one_odd_row(self):
         """It is that session's trouble only: skipped, and the tick goes on to the others."""
@@ -708,6 +726,7 @@ class Skips(Case):
         self.skipped("transcript")
         self.assertEqual(self.cmd("tick")[0], 0)
         with mock.patch.object(ic, "tidy", side_effect=KeyError("odd")), \
+                mock.patch.object(ic, "why_not", side_effect=TypeError("odd")), \
                 mock.patch.object(ic, "came_back", side_effect=TypeError("odd")):
             self.setting(ON)
             self.assertEqual(ic.tick(), 0)
@@ -888,6 +907,9 @@ class LastLook(Case):
         self.assertNotIn("/compact", self.screen())
 
 
+AGY_PROMPT = "<USER_REQUEST>\n%s\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nNever mind the time.\n</ADDITIONAL_METADATA>"
+
+
 def in_chat(cli, who, text):
     """One row per CLI, in its own shape: a tool's output ("tool"), a prompt ("user") or an answer ("text")."""
     if cli == "claude":
@@ -910,7 +932,7 @@ def in_chat(cli, who, text):
             "type": {"tool": "tool_result", "user": "user", "text": "assistant"}[who], "content": text}}
     if cli == "agy":
         kind, body = {"tool": ("GENERIC", "Created At: x\n" + text), "text": ("PLANNER_RESPONSE", text),
-                      "user": ("USER_INPUT", "<USER_REQUEST>\n%s\n</USER_REQUEST>" % text)}[who]
+                      "user": ("USER_INPUT", AGY_PROMPT % text)}[who]
         return {"type": kind, "created_at": iso(100), "content": body}
     part = {"type": "tool", "tool": "x", "state": {"output": text, "input": {}}} if who == "tool" else \
         {"type": "text", "text": text}
@@ -938,6 +960,11 @@ class Chat(unittest.TestCase):
                 self.assertFalse(got(("tool", "always ask first"))["rule"])
                 self.assertTrue(got(("text", "Which one?"))["asks"])
                 self.assertFalse(got(("text", "Which one?"), ("text", "This one."))["asks"])
+
+    def test_agy_puts_its_own_words_behind_a_prompt(self):
+        got = ic.measure(ic.agy([in_chat("agy", "user", "always\n\nask first")]), ("always ask first",))
+        self.assertFalse(got["rule"])
+        self.assertFalse(ic.measure(ic.agy([in_chat("agy", "user", "ask first")]))["rule"])
 
     def test_a_call_names_an_item(self):
         rows = [in_chat("claude", "tool", "[sent 2026-01-02T03:04:05Z, 2m ago] from ROUTE: see Q12")]
