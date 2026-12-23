@@ -540,13 +540,14 @@ def _typed(mesh, f):
     return "text in its input box that was not sent" if why else None
 
 
-def _pushes(mesh, fs):
-    """A push, release or publish in a lane's process tree, whatever its turn says."""
+def _pushes(mesh, fs, roots=None):
+    """A push, release or publish in a lane's process tree, whatever its turn says. roots: pid -> name of lanes that have
+    no pane."""
     panes = {f["pane"]: f["name"] for f in fs if f.get("pane")}
-    if not panes:
+    roots = {pid: n for pid, n in (roots or {}).items() if pid}
+    if not panes and not roots:
         return []
-    text = _lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"), timeout=15)
-    roots = {}
+    text = _lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"), timeout=15) if panes else ""
     for ln in text.splitlines():
         a = ln.split()
         if len(a) == 2 and a[0] in panes:

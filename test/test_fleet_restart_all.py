@@ -89,7 +89,7 @@ class Unreadable(unittest.TestCase):
 
 def lane(**k):
     return dict({"state": "down", "cli": "claude", "session_id": "s1", "pane": "%1", "pid": 11, "acp": False, "desk": False,
-                 "goalState": "none", "goalWait": False, "unread": 0, "begun": ["a", None], "stoppedAt": 1}, **k)
+                 "goalState": "none", "goalWait": False, "begun": ["a", None], "stoppedAt": 1}, **k)
 
 
 class Fake:
@@ -100,8 +100,11 @@ class Fake:
     def load_roster(self):
         return self.roster
 
-    def unread_count(self, _):
-        return self.unread
+    def no_type(self, _):
+        return False
+
+    def _wake_needed(self, _):
+        return self.unread, False, None
 
     def deliver(self, _, to, text, **__):
         self.sent.append((to, text))
@@ -160,7 +163,7 @@ class Run(unittest.TestCase):
 
     def test_what_a_halted_run_owes_is_done_by_the_next(self):
         mesh = self.fake({"X": {"at": "a"}}, unread=2)
-        rec = {"id": "i", "lanes": {"X": lane(state="back", owe=True, cut=["turn"])}}
+        rec = {"id": "i", "lanes": {"X": lane(state="back", owe="all", cut=["turn"])}}
         confirm = self.on(mock.patch.object(ra, "confirm"))
         with mock.patch.object(ra.fp, "on", return_value=True):
             ra.after(mesh, rec, ["X"])
@@ -168,7 +171,7 @@ class Run(unittest.TestCase):
         ra.bring_up(mesh, rec, [])
         confirm.assert_called_once_with(rec, ["X"])
         self.assertEqual([t.split(".")[0] for _, t in mesh.sent],
-                         ["You were restarted in place, in this same conversation", "2 message(s) wait in your inbox: run peer_inbox"])
+                         ["You were restarted in place, in this same conversation", "Messages wait in your inbox: run peer_inbox"])
         self.assertEqual(ra.summary(rec)[1], 0)
 
     def test_a_halt_inside_a_batch_still_finishes_the_lanes_that_are_back(self):
@@ -206,10 +209,79 @@ class Run(unittest.TestCase):
                          ("X is in the middle of a turn", ["pending", "down"], False, "pending"))
 
     def test_a_lane_that_cannot_be_checked_does_not_end_the_run(self):
+        mesh = self.fake({})
+        rec = {"id": "i", "lanes": {"X": lane(state="pending")}}
+        self.assertIn("it can't be checked: OSError", ra.guarded(mesh, rec, "X", mock.Mock(side_effect=OSError("no"))))
+        for now, state in (("it still runs in its old process", "pending"), (None, "back"), ("it does not run", "down"), (OSError("no"), "down")):
+            rec = {"id": "i", "lanes": {"X": lane()}}
+            with mock.patch.object(ra, "came_back", side_effect=[now]):
+                why = ra.guarded(mesh, rec, "X", mock.Mock(side_effect=OSError("no")))
+            self.assertEqual((rec["lanes"]["X"]["state"], bool(why)), (state, state == "pending"), now)
+
+    def test_a_lane_that_runs_but_is_not_as_it_was_still_gets_its_messages(self):
+        for why, state, owe, told in (("it runs, but its start was not confirmed", "failed", "all", 2), ("it came back in another conversation", "failed", "wake", 1),
+                                      ("it does not run", "down", None, 0)):
+            mesh = self.fake({"X": {"at": "a"}}, unread=1)
+            rec = {"id": "i", "lanes": {"X": lane(cut=["turn"])}}
+            ra.settle(rec, "X", why)
+            self.assertEqual((rec["lanes"]["X"]["state"], rec["lanes"]["X"].get("owe")), (state, owe))
+            with mock.patch.object(ra, "confirm"):
+                ra.after(mesh, rec, ["X"])
+            self.assertEqual(len(mesh.sent), told, why)
+
+    def test_any_line_that_nobody_was_woken_for_wakes_the_lane(self):
+        import fleet_mesh as mesh
+        ra.save({"id": "i", "lanes": {"X": lane()}})
+        box = os.path.join(self.dir, "inbox", "X.jsonl")
+        os.makedirs(os.path.dirname(box))
+        with open(box, "w") as f:  # two lines that came natively and one that was held: only that one needs a wake
+            for i, k in enumerate(({"via": "native"}, {"via": "native"}, {})):
+                f.write(json.dumps(dict(k, id=str(i), **{"from": "A", "text": "t"})) + "\n")
+        told = self.on(mock.patch.object(mesh, "deliver"))
+        ra.nudge(mesh, {"id": "i"}, "X")
+        self.assertEqual(told.call_count, 1)
+        with open(os.path.join(self.dir, "inbox", "X.cursor"), "w") as f:
+            f.write("3")
+        ra.nudge(mesh, {"id": "i"}, "X")
+        self.assertEqual(told.call_count, 1)
+
+    def test_one_lane_that_cannot_be_read_does_not_hold_up_the_others(self):
+        def look(_, rows, cut):
+            if "B" in rows:
+                raise OSError("no")
+            return {n: [] for n in rows}
+        with mock.patch.object(ra, "work", side_effect=look):
+            got = ra.looked(None, {"A": lane(), "B": lane()}, set())
+        self.assertEqual((got["A"], got["B"][0]["kind"]), ([], "unreadable"))
+
+    def test_the_session_of_a_lane_that_came_back_wrong_is_not_forgotten(self):
+        for at, want in (("a", ("failed", "s1")), ("b", ("pending", "s2"))):
+            mesh = self.fake({"X": {"at": at}})
+            rec = self.begin(mesh, {"at": "t", "started": 1, "done": True, "lanes": {"X": lane(state="failed", why="w")}},
+                             {"X": lane(state="pending", session_id="s2")})
+            self.assertEqual((rec["lanes"]["X"]["state"], rec["lanes"]["X"]["session_id"]), want)
+
+    def test_an_acp_lane_is_looked_at_below_its_agent(self):
+        os.makedirs(os.path.join(self.dir, "acp"))
+        with open(os.path.join(self.dir, "acp", "X.status.json"), "w") as f:
+            json.dump({"agentPid": 50}, f)
+        rows = {"X": lane(acp=True, pane="")}
+        for ps, want in ((" 50 1 S 10:00 node claude-acp\n 51 50 S 01:00 make all\n", 1), (" 50 1 S 10:00 node claude-acp\n 51 50 S 09:59 claude\n", 0)):
+            with mock.patch.object(ra.fp, "_lines", return_value=ps):
+                self.assertEqual(len(ra.commands("X", "claude", ra.trees(None, rows)["X"], True)), want)
+        with mock.patch.object(ra.fp, "_lines", return_value=" 50 1 node claude-acp\n 51 50 git push origin x\n"):
+            self.assertEqual([i["name"] for i in ra.fp._pushes(None, [], {50: "X", None: "Y"})], ["X"])
+
+    def test_a_goal_that_did_not_come_back_is_not_a_good_end(self):
+        rec = {"id": "i", "lanes": {"upload-x": lane(state="back", owe="all", goalState="active")}}
+
+        def wave(names, goals, out, **_):
+            out += ["WARN load still above 20, continuing after the load wait", "WARN upload-x: goal not confirmed active"]
         self.fake({})
-        rec = {"lanes": {"X": lane(state="pending")}}
-        self.assertIn("it can't be checked: OSError", ra.guarded(rec, "X", mock.Mock(side_effect=OSError("no"))))
-        self.assertIsNone(ra.guarded({"lanes": {"X": lane()}}, "X", mock.Mock(side_effect=OSError("no"))))
+        with mock.patch.object(ra.fp, "confirm_wave", side_effect=wave):
+            ra.confirm(rec, ["upload-x"])
+        rec["lanes"]["upload-x"].pop("owe")
+        self.assertEqual((rec["warnings"], ra.summary(rec)[1]), (["WARN upload-x: goal not confirmed active"], 3))
 
     def test_a_message_waits_only_while_a_live_run_has_the_lane_down(self):
         import fleet_mesh as mesh

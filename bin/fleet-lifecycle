@@ -3213,9 +3213,10 @@ cmd_reopen() {
     fi
   fi
   # issue #1063: a lane that fleet restart --all stopped, and that its run did not bring back, keeps its conversation,
-  # whoever reopens it: a message, or a person
+  # whoever reopens it: a message, or a person. Only until it was started again (begun)
   if [ "$fresh" = 0 ] && [ "$(jq -r --arg n "$name" '.[$n].status // "live"' "$STATE/roster.json")" = live ] \
-      && jq -e --arg n "$name" '.lanes[$n].state == "down"' "$STATE/restart/rolling.json" >/dev/null 2>&1; then
+      && jq -e --arg n "$name" --slurpfile r "$STATE/roster.json" \
+        '.lanes[$n] | .state == "down" and .begun == [$r[0][$n].at, $r[0][$n].resumedAt]' "$STATE/restart/rolling.json" >/dev/null 2>&1; then
     export FLEET_REOPEN_SAME_SESSION=1
   fi
   # issue #827: nor a desk while a fleet desks up holds the desks layout lock (#228). This reopen would hold the desk's

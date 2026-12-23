@@ -9,8 +9,8 @@
       --cut names workers whose work may be cut; a send never is, and neither is a desk.
       A goal that ran is armed again. A lane whose goal waits, or that has none, comes back at an empty prompt and takes
       no turn. Parked, finished and stopped lanes stay as they are.
-      A lane that does not come back is named, and the rest goes on. Exit 0 every one is back, 3 some were left alone,
-      1 some did not come back. Run it again within two hours of an interruption: it goes on from there.
+      A lane that does not come back is named, and the rest goes on. Exit 0 every one is back, 3 some were left alone
+      or a goal was not confirmed, 1 some did not come back. Run it again within two hours of an interruption: it goes on from there.
   fleet restart --status    where the run stands, or how the last one ended
 
 Nothing runs this by itself, not even after an update. It is not for a restart of the computer: fleet prepare-restart.
@@ -48,6 +48,7 @@ import fleet_restart as fr  # noqa: E402
 GO_ON = 7200  # seconds: a run that died is gone on with this long; after that only its stopped lanes are carried over
 DESK_WAIT = 300  # seconds a desk gets at least: the desks before it wake it with their own news
 STATES = ("back", "failed", "skipped", "pending", "down")
+UNREADABLE = (OSError, ValueError, subprocess.SubprocessError)
 STOP = []  # a signal asked the run to end after the lane it is at
 
 
@@ -151,7 +152,16 @@ def row(mesh, n, e, f):
     waits = bool(mesh.read_goal_wait(n) or mesh.read_owed(n))
     return {"state": "pending", "cli": f.get("cli") or "claude", "session_id": f.get("session_id"), "pane": f.get("pane") or "",
             "pid": e.get("pid"), "acp": e.get("transport") == "acp", "desk": is_desk(n, e), "goalState": f.get("goalState"),
-            "goalWait": waits, "unread": f.get("unread") or 0, "begun": begun(e)}
+            "goalWait": waits, "begun": begun(e)}
+
+
+def agent_pid(n):
+    """The CLI's process of an ACP lane: it has no pane of its own to look below."""
+    try:
+        with open(os.path.join(fp.state_dir(), "acp", "%s.status.json" % n)) as f:
+            return int(json.load(f)["agentPid"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
 
 
 # ---------------------------------------------------------------- is it idle
@@ -196,9 +206,9 @@ def helper(cmd):
 
 
 def trees(mesh, rows):
-    """name -> [(pid, seconds, seconds of the CLI, command)] below each lane's pane."""
+    """name -> [(pid, seconds, seconds of the CLI, command)] below each lane's pane, or below its ACP agent."""
     panes = {x["pane"]: n for n, x in rows.items() if x.get("pane")}
-    roots, kids, ps = {}, {}, {}
+    roots, kids, ps = {n: agent_pid(n) for n, x in rows.items() if x.get("acp")}, {}, {}
     if panes:
         for ln in fp._lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"), timeout=15).splitlines():
             a = ln.split()
@@ -221,11 +231,11 @@ def trees(mesh, rows):
     return out
 
 
-def commands(n, cli, tree):
-    """A command a CLI other than Claude left running. Claude says it itself (facts: shell); the others don't, so it is
+def commands(n, cli, tree, acp=False):
+    """A command a CLI left running. Claude in a pane says it itself (facts: shell); the others don't, so it is
     each program that started a minute or more after the lane and is not the CLI, an MCP server or a language server. In
     the first minute the CLI starts its own servers, so then only a shell with a command line of its own (sh -c) is one."""
-    if cli == "claude":
+    if cli == "claude" and not acp:
         return []
     for pid, secs, top, cmd in tree:
         head = cmd.split(None, 1)[0].rsplit("/", 1)[-1].lstrip("-")
@@ -274,17 +284,17 @@ def work(mesh, rows, cut=()):
     got, extra, out = facts(rows), attributed(), {}
     alive = {n: f for n, f in got.items() if f.get("paneAlive")}
     below, gate = trees(mesh, {n: rows[n] for n in alive}), gates()
-    pushes = fp._pushes(mesh, list(alive.values()))
+    pushes = fp._pushes(mesh, list(alive.values()), {agent_pid(n): n for n in alive if rows[n]["acp"]})
     for n, f in alive.items():
         x, tree = rows[n], below.get(n, [])
         items = fp.lane_items(mesh, [f], "") + [i for i in pushes if i["name"] == n]
-        items += [i for i in extra if i.get("lane") in (n, None)] + commands(n, x["cli"], tree)
+        items += [i for i in extra if i.get("lane") in (n, None)] + commands(n, x["cli"], tree, x["acp"])
         if gate.intersection(p[0] for p in tree):
             items.append(fp.item("release-gate", n, "%s runs a release gate" % n))
         if fp._flocked(os.path.join(fp.state_dir(), "goal-wait", ".%s.lock" % n)):
             items.append(fp.item("goal-rearm", n, "the goal of %s is being typed back" % n))
         if f.get("goalUnread"):
-            items.append(fp.item("screen", n, "the goal of %s can't be read now, so it could come back without it" % n))
+            items.append(dict(fp.item("screen", n, "the goal of %s can't be read now, so it could come back without it" % n), keep=True))
         if x["acp"]:
             import fleet_acp_handoff
             if fleet_acp_handoff.handoff_live(n):
@@ -293,8 +303,26 @@ def work(mesh, rows, cut=()):
             idle, why = mesh.restart_idle(f.get("pane"), n)
             if not idle and not fp.left(items):
                 items.append(fp.item("screen", n, "%s: %s" % (n, why)))
-        out[n] = [i for i in fp.left(items) if not (n in cut and i["kind"] not in fr.NEVER_CUT and i.get("lane", n) == n)]
+        out[n] = [i for i in fp.left(items) if not (n in cut and i["kind"] not in fr.NEVER_CUT and i.get("lane", n) == n and not i.get("keep"))]
     return out
+
+
+def looked(mesh, rows, cut):
+    """work(), and when it can't be read, lane by lane: one that can't be checked does not hold up the others."""
+    try:
+        return work(mesh, rows, cut)
+    except UNREADABLE:
+        out = {}
+        for n, x in rows.items():
+            try:
+                out.update(work(mesh, {n: x}, cut))
+            except UNREADABLE as e:
+                out[n] = [fp.item("unreadable", n, cant_check(e))]
+        return out
+
+
+def cant_check(e):
+    return "it can't be checked: %s: %s" % (type(e).__name__, " ".join(str(e).split())[:200])
 
 
 # ---------------------------------------------------------------- one lane
@@ -363,8 +391,10 @@ def roster_row(n):
 def settle(rec, n, why):
     x = rec["lanes"][n]
     x["begun"] = begun(roster_row(n))
+    if why != "it does not run":  # what after() still does: `all` its goal, what was cut and its messages. A lane that is
+        x["owe"] = "all" if why is None or why.startswith(("it runs", "its launch")) else "wake"  # not itself: only a wake
     if why is None:
-        x.update(state="back", at=fp.stamp(), owe=True)  # owe: its goal, what was cut and its messages; see after()
+        x.update(state="back", at=fp.stamp())
         x.pop("why", None)
         say("OK %s is back (%s, session %s)" % (n, x["cli"], x["session_id"]))
     else:  # one that is still down stays `down`: the next run and fleet reopen look for that
@@ -411,7 +441,7 @@ def restart_worker(mesh, rec, n, cut, np):
                 save(rec)
                 return "; ".join(i["what"] for i in left or []) or "it does not run any more"
             if call(["fleet", "stop", n], mv.locked_env(n, fd), (fd,)) and (facts([n]).get(n) or {}).get("paneAlive"):
-                x.update(state="failed", why="it could not be stopped, so it still runs as before")
+                x.update(state="failed", why="it could not be stopped, so it still runs as before", owe="wake")
                 save(rec)
                 say("FAIL %s: %s" % (n, x["why"]))
                 return None
@@ -433,13 +463,13 @@ def survey_one(mesh, n):
 
 def confirm(rec, names):
     """The goals of this batch run again: armed once more where the CLI did not bring one back by itself."""
-    rows = {n: rec["lanes"][n] for n in names if rec["lanes"][n]["state"] == "back"}
+    rows = {n: rec["lanes"][n] for n in names if rec["lanes"][n]["owe"] == "all"}
     goals, out = {n for n, x in rows.items() if x.get("goalState") == "active" and not x.get("goalWait")}, []
     if goals:
         fp.confirm_wave(sorted(goals), goals, out, restoring=rows, facts=lambda: list(facts(goals).values()))
     for ln in out:
         say(ln)
-    rec["warnings"] = rec.get("warnings", []) + [ln for ln in out if ln.startswith("WARN") and "load" not in ln]
+    rec["warnings"] = rec.get("warnings", []) + [ln for ln in out if ln.startswith("WARN") and not ln.startswith("WARN load")]
     save(rec)
 
 
@@ -447,22 +477,24 @@ def tell_cut(mesh, rec, names):
     for n in names:
         x = rec["lanes"][n]
         what = sorted({fr.CUT[k] for k in x.get("cut") or [] if k in fr.CUT})
-        if what and x["state"] == "back":
+        if what and x["owe"] == "all":
             mesh.deliver("fleet", n, "You were restarted in place, in this same conversation. %s." % "; ".join(what),
                          message_id="restart-all-cut-%s-%s" % (rec["id"], n))
 
 
 def nudge(mesh, rec, n):
-    """A message that came while the lane was `down` waits in its inbox and woke nobody."""
-    now = mesh.unread_count(n)
-    if now > rec["lanes"][n].get("unread", 0):
-        mesh.deliver("fleet", n, "%d message(s) wait in your inbox: run peer_inbox" % now, wake_duplicate=True,
+    """A message that came while the lane was `down` waits in its inbox and woke nobody, and neither did a waker that saw
+    `down`. So any line that no wake was typed for counts, however old: a count from before the stop would miss both."""
+    need, soon, _ = (mesh._rewake_lines if mesh.no_type(roster_row(n)) else mesh._wake_needed)(n)
+    if need or soon:
+        mesh.deliver("fleet", n, "Messages wait in your inbox: run peer_inbox", wake_duplicate=True,
                      message_id="restart-all-unread-%s-%s" % (rec["id"], n))
 
 
 def after(mesh, rec, names):
-    """What a lane that is back still needs. A run that ends before this leaves `owe`, and the next one does it."""
-    names = [n for n in names if rec["lanes"][n]["state"] == "back" and rec["lanes"][n].get("owe")]
+    """What a lane that runs again still needs, also one that is not as it was. A run that ends before this leaves `owe`,
+    and the next one does it."""
+    names = [n for n in names if rec["lanes"][n]["state"] in ("back", "failed") and rec["lanes"][n].get("owe")]
     if not names or fp.on():
         return
     confirm(rec, names)
@@ -473,19 +505,29 @@ def after(mesh, rec, names):
     save(rec)
 
 
-def guarded(rec, n, fn):
+def guarded(mesh, rec, n, fn):
     """fn(), and a lane whose state can't be read does not end the run for the others: why it was not restarted."""
     x = rec["lanes"][n]
     try:
         return fn()
-    except (OSError, ValueError, subprocess.SubprocessError) as e:
-        why = "it can't be checked: %s: %s" % (type(e).__name__, " ".join(str(e).split())[:200])
-        if x["state"] == "down":  # stopped, or about to be: named, and the next run looks first
-            x["why"] = why
+    except UNREADABLE as e:
+        why = cant_check(e)
+        if x["state"] != "down":
+            return why
+        try:  # stopped, about to be, or started again: look once more
+            now = came_back(mesh, n, x)
+            if now != "it still runs in its old process":
+                settle(rec, n, now)
+                return None
+            x["state"] = "pending"
             save(rec)
-            say("FAIL %s: %s" % (n, why))
-            return None
-        return why
+            return why
+        except UNREADABLE:
+            pass
+        x["why"] = why  # it stays `down`: named, and the next run looks first
+        save(rec)
+        say("FAIL %s: %s" % (n, why))
+        return None
 
 
 # ---------------------------------------------------------------- the run
@@ -495,7 +537,7 @@ def workers(mesh, rec, pending, end, size, cut, np):
     while pending:
         go_on()
         late = time.monotonic() >= end
-        busy = work(mesh, {n: rec["lanes"][n] for n in pending}, cut)
+        busy = looked(mesh, {n: rec["lanes"][n] for n in pending}, cut)
         for n in pending:
             rec["lanes"][n]["why"] = "; ".join(i["what"] for i in busy.get(n) or [])
         batch = [n for n in pending if not busy.get(n) and n not in tried][:size]
@@ -516,7 +558,7 @@ def workers(mesh, rec, pending, end, size, cut, np):
         time.sleep(fp._float("FLEET_PAUSE_GAP", 2.0))  # idle twice, with a gap: not between two steps of its work
         try:
             for n in batch:
-                why = guarded(rec, n, lambda: restart_worker(mesh, rec, n, cut, np))
+                why = guarded(mesh, rec, n, lambda: restart_worker(mesh, rec, n, cut, np))
                 if why:
                     rec["lanes"][n]["why"] = why
                     nudge(mesh, rec, n)
@@ -664,6 +706,11 @@ def begin(mesh, a, me):
     if down:
         say("a run before this one left lanes down: %s; they come first" % ", ".join(sorted(down)))
     targets.update(down)
+    # one that came back in another conversation: its own session is only in this record, so it is named until somebody
+    # starts it anew
+    for n, x in (old or {}).get("lanes", {}).items():
+        if x["state"] == "failed" and n in targets and targets[n]["session_id"] != x["session_id"] and "begun" in x and not restarted_since(n, x):
+            targets[n] = x
     for n in down:
         untouched.pop(n, None)
     rec["lanes"] = {n: targets[n] for n in sorted(targets)}
@@ -694,7 +741,7 @@ def summary(rec):
     for why, names in sorted(rest.items()):
         out.append("not touched, %s: %s" % (why, ", ".join(sorted(names)) if len(names) <= 12 else "%d lanes" % len(names)))
     out += rec.get("warnings") or []
-    return out, 1 if bad else 3 if by["skipped"] or by["pending"] or owe else 0
+    return out, 1 if bad else 3 if by["skipped"] or by["pending"] or owe or rec.get("warnings") else 0
 
 
 def finish(mesh, rec, me, halted):
@@ -741,14 +788,18 @@ def run(a, me):
                 if n == me:
                     fr._caller_done(me)
                 if rec["lanes"][n]["desk"]:
-                    why = guarded(rec, n, lambda: desk(mesh, rec, n, stop_at, np))
+                    why = guarded(mesh, rec, n, lambda: desk(mesh, rec, n, stop_at, np))
                     if why:
                         rec["lanes"][n]["why"] = why
                         leave(rec, [n])
+                        nudge(mesh, rec, n)
+                    after(mesh, rec, [n])
                 else:
                     workers(mesh, rec, [n], stop_at, 1, set(), np)
         except Halt as e:
             halted = str(e)
+        except (UNREADABLE + (fr.Damaged, mv.Refused)) as e:  # the lanes that are down are named, and who waits for the end hears
+            halted = "%s: %s" % (type(e).__name__, " ".join(str(e).split())[:300])
         return finish(mesh, rec, me, halted)
 
 
@@ -835,8 +886,11 @@ def main(argv):
                 pass
             return detach(argv, me)
         return run(a, me)
-    except (OSError, subprocess.SubprocessError) as e:
+    except UNREADABLE as e:
         print("FAIL fleet restart could not finish: %s. fleet restart --status says what is down; run it again to go on." % e, file=sys.stderr)
+        if me and os.environ.get("FLEET_RESTART_DETACHED"):  # it was promised to hear how this ended
+            import fleet_mesh as mesh
+            mesh.deliver("fleet", me, "fleet restart --all could not finish: %s. fleet restart --status says where it stands" % str(e)[:300])
         return 1
     except fr.Damaged as e:
         print("FAIL %s. Nothing was changed. fleet ls shows what runs; move that file away to start over." % e, file=sys.stderr)

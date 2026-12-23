@@ -1103,7 +1103,7 @@ A CLI can still start a turn when its own background command finishes. Pause pro
 
 ```
 fleet restart --all --dry-run          # what would restart now, what it would wait for, what it leaves alone
-fleet restart --all                    # waits up to 15 min for each lane to be idle (--wait 30m)
+fleet restart --all                    # waits up to 15 min in all for the lanes to be idle (--wait 30m)
 fleet restart --all --cut NAME,NAME    # these workers may be cut in the middle of their work
 fleet restart --status                 # where the run stands, or how the last one ended
 ```
@@ -1112,12 +1112,12 @@ Every live desk and lane stops and starts again in its same conversation, on wha
 
 - The workers go first, a few at a time (`--batch 4`): the kit waits for the load to fall and for the goals to run again before the next few. Then the desks, one by one, ROUTE last. When a lane runs the command it goes on in the background, that lane comes last of all, and it should end its turn. The log is `$FLEET_STATE/log/restart-all.log`.
 - A lane is restarted only when it is idle. What still works when the wait ends is left alone and named: a turn, an open question, text in the input box, a background command, a side run, a push, an outbox send, a sign-in, a test slot, a browser job. `--cut` allows cutting a worker's work, never an outbox send, and never a desk.
-- A lane whose goal ran goes on with it. One whose goal waits, or that has none, comes back at an empty prompt and takes no turn. Parked and stopped lanes stay as they are. The schedule, the watchers and the relay agent go on.
-- Left alone too, each with its reason: a desktop lane, a lane with no session id or no saved conversation yet, one with an open CLI move, and one whose CLI runs another session than the roster has.
-- A lane that does not come back is tried once more, then named with its CLI and session id, and the rest goes on. Its conversation is kept: `fleet reopen NAME`, a message to it, or the next run starts it there.
-- A message to a lane that is being restarted waits in its inbox, and the lane is woken for it once it is back.
+- A lane whose goal ran goes on with it. One whose goal waits, or that has none, comes back at an empty prompt; a worker takes no turn then, a desk reads the news of its restart. Parked and stopped lanes stay as they are. The schedule, the watchers and the relay agent go on.
+- Never restarted, and listed with the reason (this does not change the exit code): a desktop lane, a lane with no session id or no saved conversation yet, one with an open CLI move, and one whose CLI runs another session than the roster has.
+- A worker that does not come back is tried once more, then it is named, like a desk that does not, with its CLI and session id, and the rest goes on. Its conversation is kept: `fleet reopen NAME`, a message to it, or the next run starts it there.
+- A message to a lane that is being restarted waits in its inbox, and the lane is woken for it once it runs again. If the lane does not come back, the message stays in the inbox.
 
-It exits 0 when every one is back, 3 when some were left alone, 1 when one did not come back. If the run is interrupted or dies halfway, run it again: it starts what is down first, and within two hours it does not restart again what is back. A lane that somebody reopened and then stopped in between stays down and is named. It refuses while the fleet is paused or while a computer restart is open. One desk: `fleet desks restart DESK`.
+It exits 0 when every one is back, 3 when some were left alone or a goal was not confirmed, 1 when one did not come back. If the run is interrupted or dies halfway, run it again: it starts what is down first, and within two hours it does not restart again what is back. A lane that somebody reopened and then stopped in between stays down and is named. It refuses while the fleet is paused or while a computer restart is open. One desk: `fleet desks restart DESK`.
 
 ### Restart the computer, or shut it down for the night (`fleet prepare-restart`, `fleet restore`)
 
