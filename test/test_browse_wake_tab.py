@@ -910,7 +910,7 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         sys.path.insert(0, LIB)
         import fleet_cdp_wake as w
         up, blur, off = ["visible", True], ["visible", False], ["hidden", False]
-        window = {"agent": 1, "human": 1, "same": 1, "new": 1, "apart": 2, "fresh": 2, "down": 3}
+        window = {"agent": 1, "human": 1, "same": 1, "new": 1, "apart": 2, "fresh": 2, "down": 3, "theirs": 1}
 
         class Browser:
             def __enter__(self):
@@ -938,9 +938,9 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
                 ({"same": off}, {"agent": [blur, off], "same": None}, None),
                 ({"same": off, "apart": off}, {"agent": None, "same": [off, up], "apart": off}, None),
                 ({"same": off, "apart": off}, {"agent": None, "same": off, "apart": off}, False),
-                ({"same": off}, {"agent": off, "same": off, "human": off}, None),  # one of the two answers is old
-                ({}, {"agent": [blur, off], "human": None}, None),
-                ({}, {"agent": blur, "human": None}, False),
+                ({"same": off}, {"agent": off, "same": [off, up]}, None),  # they were asked just before the switch
+                ({"same": off}, {"agent": off, "same": off, "theirs": up}, False),  # an agent's tab is in front
+                ({}, {"agent": off, "human": None, "theirs": None}, False),  # neither can be proof: not asked
                 ({"same": off, "apart": off}, {"agent": off, "same": up, "apart": None}, True),
                 ({"same": off}, {"agent": off, "same": None}, None),
                 ({"same": off}, {"agent": None, "same": up}, None),
@@ -956,12 +956,13 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
             tabs = None if now is None else {i: {"type": "page"} for i in [*now, "human", *before]}
             was = {"target": "agent", "front": "human", "at": 0, "seen": dict(before, human=up)}
             with self.subTest(before=before, now=now), unittest.mock.patch.multiple(
-                    w, idle_secs=lambda: 0.1, driven=lambda i: False, browser_call=Browser,
+                    w, idle_secs=lambda: 0.1, driven=lambda i: i == "theirs", browser_call=Browser,
                     states=lambda t, ids, s: states(t, ids, s)), unittest.mock.patch.object(w.fb, "targets", lambda: tabs):
                 if now:
                     now.setdefault("human", up if now.get("agent") in (off, None) else off)
                 self.assertIs(w.moved_on(was), want)
                 self.assertNotIn(None, [before.get(i, off) for i in asked])
+                self.assertFalse({"human", "theirs"} & set(asked))
 
     def test_an_app_the_human_goes_to_while_it_asks_again_stays_in_front(self):
         sys.path.insert(0, LIB)
@@ -984,13 +985,14 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
         self.assertGreater(time.monotonic() - begin, 1.5, "an error is no answer, so it was asked again")
 
     def test_a_human_who_goes_to_a_tab_while_a_page_is_busy_stays_there(self):
-        go = ("import sys, time; sys.path.insert(0, sys.argv[1]); import fleet_browse as b; time.sleep(0.4); "
+        # In the middle of the 0.6 s wait for the busy page. The human's old tab and an agent's are not waited for.
+        go = ("import sys, time; sys.path.insert(0, sys.argv[1]); import fleet_browse as b; time.sleep(0.2); "
               "b.http('/json/activate/' + sys.argv[2])")
-        for busy in ("the tab they go to", "their old tab", "another agent's tab", "this tab"):
+        for busy in ("the tab they go to", "this tab"):
             with self.subTest(busy=busy):
-                other, theirs, tid = self.other_tab(), self.open_tab(label="lane-b"), self.open_tab()
+                other, tid = self.other_tab(), self.open_tab()
                 self.idle(3600, 3600, 0.1)
-                slow = {"the tab they go to": other, "their old tab": self.human, "this tab": tid}.get(busy, theirs)
+                slow = tid if busy == "this tab" else other
                 r = self.wake(["--target", tid] + self.work(
                     "subprocess.Popen([sys.executable, '-c', a[2], sys.argv[1], a[3]], stdin=-3, stdout=-3, stderr=-3)\n"
                     + self.BUSY, slow, "1.5", go, other), self.NO_QUIET)
@@ -998,6 +1000,17 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
                 time.sleep(1)
                 self.assertEqual((self.read(other)[0], self.human_state()[0]), ("visible", "hidden"))
                 self.activate(self.human)
+
+    def test_an_agents_tab_left_in_front_does_not_hold_the_humans_tab_back(self):
+        theirs, tid = self.open_tab(label="lane-b"), self.open_tab()
+        self.idle(3600, 3600, 0.1)
+        self.read(self.human, "window.T = [], document.addEventListener('visibilitychange', () => T.push(Date.now())), 1")
+        r = self.wake(["--target", tid] + self.work("b.http('/json/activate/' + a[0]); time.sleep(0.3)", theirs), self.NO_QUIET)
+        self.assertEqual(r.returncode, 0, r)
+        time.sleep(0.3)
+        out, back = self.read(self.human, "T")
+        self.assertLess(back - out, 2500)
+        self.assertEqual(self.human_state()[0], "visible")
 
     def test_a_busy_page_alone_does_not_hold_the_humans_tab_back(self):
         tid = self.open_tab()

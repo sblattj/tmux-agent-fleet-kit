@@ -327,12 +327,16 @@ def moved_on(was, timeout=0.6):
         return None
     if was["target"] not in tabs:
         return False
-    # a page that did not answer `look` can never be proof, so it is not worth the wait
-    ids, begin = [i for i, t in tabs.items() if t.get("type") == "page" and was["seen"].get(i, True)], time.monotonic()
+    # only pages that can be proof are worth the wait: not the human's old tab, one silent in `look` or an agent's
+    ids = [i for i, t in tabs.items() if i == was["target"] or (
+        t.get("type") == "page" and i != was["front"] and was["seen"].get(i, True) and not driven(i))]
+    begin = time.monotonic()
     now = states(tabs, ids, timeout)
+    mine = now[was["target"]]
     went = proof(was, now, idle)
-    if went is False and (None in now.values() or time.monotonic() - begin > 0.1):
-        # the wait for a slow page made the other answers old: they count only when they are still the same
+    if went is False and ((mine and mine[0] != "visible") or None in now.values() or time.monotonic() - begin > 0.1):
+        # They may have switched while the pages were asked: this tab is out of sight and no page says it is in sight,
+        # or the wait for a slow page made the other answers old. "No" counts when they all say the same again.
         heard = {i: s for i, s in now.items() if s}
         if states(tabs, list(heard), timeout) != heard:
             return None
@@ -345,15 +349,12 @@ def proof(was, now, idle):
     mine = now.pop(was["target"], None)
     if mine == ["visible", True]:
         return False
-    front = now.pop(was["front"], None)
     with browser_call() as c:
         opener = {t["targetId"]: t.get("openerId") for t in c.call("Target.getTargets")["targetInfos"]}
         if mine and mine[0] == "visible" and None in now.values():
             here = window_of(c, was["target"])
             now = {i: s for i, s in now.items() if s or window_of(c, i) not in (None, here)}
-    # this tab is out of sight, but no page says it is the one in sight now: they were asked just before the switch
-    unsure = bool(mine and mine[0] != "visible" and not (front and front[0] == "visible")
-                  and not any(s and s[0] == "visible" and not driven(i) for i, s in now.items()))
+    unsure = False
     for i, s in now.items():
         if (s and (s[0] != "visible" or (mine and mine[0] == "visible" and not s[1]))) or driven(i):
             continue
