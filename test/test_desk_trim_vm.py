@@ -77,7 +77,11 @@ class Host(unittest.TestCase):
         self.go("create")
         for s in "ab":
             conf = self.plan["sides"][s]
-            kit = hashlib.sha256(json.dumps([conf["sha"], conf.get("drops") or []], sort_keys=True).encode()).hexdigest()
+            what = [conf["sha"], conf.get("drops") or []]
+            if what[1]:  # a kit cut by an older script is another kit
+                with open(G.__file__, encoding="utf-8") as f:
+                    what.append(f.read())
+            kit = hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()
             self.put("state-%s.json" % conf["machine"], {"claude": "2.1.0", "kit": kit, "signed": "0", "setup": ""})
 
     # --- which machines ---

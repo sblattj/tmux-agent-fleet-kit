@@ -98,9 +98,44 @@ def write(path, text):
 
 # --- taking rules out of the kit's text ---
 
+STARTS = "bin/fleet-desks"  # its brief_<DESK>="..." line is the first thing a desk is told, and it repeats some of the rules
+
+
+def cut_start_line(kit, desk, rx):
+    """Take what matches out of the desk's start line: clauses at the end of a sentence, else the whole sentence, since a
+    clause cut from its front can turn "never send, reply" into "reply". The first sentence, who the desk is, always stays.
+    Returns the pieces taken out."""
+    path = os.path.join(kit, STARTS)
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    m = re.search(r'(?m)^(brief_%s=")(You are .*?\.)( .*)(")$' % re.escape(desk.upper()), text)
+    if not m or not rx.search(m.group(3)):
+        return []
+    gone, kept = [], []
+    for sentence in re.split(r"(?<=[.])\s+", m.group(3).strip()):
+        parts = re.split(r"(?<=[,;:])\s+", sentence)
+        if not rx.search(sentence):
+            kept.append(sentence)
+            continue
+        left = parts[:]
+        while left and rx.search(left[-1]):
+            left.pop()
+        if len(left) == len(parts) or rx.search(" ".join(left)):
+            left = []
+        gone.append(" ".join(parts[len(left):]))
+        if left:
+            kept.append(re.sub(r"[,;:.]$", "", " ".join(left)) + ".")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text[:m.start(3)] + "".join(" " + k for k in kept) + text[m.end(3):])
+    return gone
+
+
 def drop_lines(kit, desk, entries, strict=True):
-    """Delete whole lines that match, from the files as they are in the tree. strict: an entry that matches nothing is an
-    error; otherwise only a list that removes nothing at all is. Returns [{"file", "line"}]."""
+    """Delete whole lines that match, from the files as they are in the tree; an entry that names no file also cuts the desk's
+    start line. strict: an entry that matches nothing is an error; otherwise only a list that removes nothing at all is.
+    Returns [{"file", "line"}]."""
     gone = []
     for e in entries:
         if isinstance(e, dict):
@@ -124,6 +159,10 @@ def drop_lines(kit, desk, entries, strict=True):
                 hits += len(lines) - len(keep)
                 with open(path, "w", encoding="utf-8") as f:
                     f.write("".join(keep))
+        if not isinstance(e, dict):
+            cut = cut_start_line(kit, desk, rx)
+            gone += [{"file": STARTS, "line": c} for c in cut]
+            hits += len(cut)
         if not hits and strict and not any(rx.search(g["line"]) and g["file"] in files for g in gone):
             raise ValueError("drop entry matches nothing: %r" % (e,))
     if not gone:

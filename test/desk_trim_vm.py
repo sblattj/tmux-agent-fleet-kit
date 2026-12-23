@@ -312,7 +312,10 @@ class Machine:
     # --- what goes in ---
 
     def kit_id(self):
-        return sha256(json.dumps([self.conf["sha"], self.conf.get("drops") or []], sort_keys=True).encode())
+        """What this side should hold. With rules taken out, the script that takes them out is part of it."""
+        drops = self.conf.get("drops") or []
+        return sha256(json.dumps([self.conf["sha"], drops] + ([read_text("desk_trim_vm_guest.py")] if drops else []),
+                                 sort_keys=True).encode())
 
     def send_agent(self):
         self.put(read_text("desk_trim_vm_guest.py").encode(), "%s/%s/guest.py" % (self.home, SPACE))
@@ -343,7 +346,7 @@ cd; rm -rf "${HOME:?}/fleet-kit"; mv "$new" "$HOME/fleet-kit"; rm -f "$1"
 ''' % SPACE, [tar, drops], secs=300, what="the kit upload")
         step = [json.loads(ln[5:]) for ln in out.split("\n") if ln.startswith("STEP ")][-1]
         write_json(os.path.join(self.plan.dir, "kit-%s.json" % self.side), {"id": self.kit_id(), "sha": sha, **step})
-        self.plan.say("%s: kit %s, %d rule lines taken out" % (self.name, sha[:8], len(step["dropped"])))
+        self.plan.say("%s: kit %s, %d pieces of rule text taken out" % (self.name, sha[:8], len(step["dropped"])))
 
     def install(self):
         """What a new user gets: the kit's own installer, plus the settings a machine nobody watches needs."""

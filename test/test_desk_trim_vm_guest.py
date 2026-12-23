@@ -52,6 +52,18 @@ class Drops(unittest.TestCase):
     def test_two_entries_for_one_line(self):
         self.assertEqual(len(G.drop_lines(self.t, "auth", ["never type a", "never type"])), 1)
 
+    def test_a_rule_also_leaves_the_desks_start_line(self):
+        G.write(os.path.join(self.t, "bin/fleet-desks"), 'x=1\n'
+              'brief_ROUTE="You are ROUTE, a desk that never types a code. Never type a code."\n'
+              'brief_AUTH="You are AUTH, the desk for $HUMAN. Follow your role file: you own logins, each through begin/end. '
+              'Never type a code, ever. You never send, reply or move. Never edit files."\ny=2\n')
+        gone = G.drop_lines(self.t, "auth", ["begin/end", "(?i)never type a code, ever", "You are AUTH|never send"])
+        with open(os.path.join(self.t, "bin/fleet-desks")) as f:
+            self.assertEqual(f.read(), 'x=1\nbrief_ROUTE="You are ROUTE, a desk that never types a code. Never type a code."\n'
+                             'brief_AUTH="You are AUTH, the desk for $HUMAN. Follow your role file: you own logins. '
+                             'Never edit files."\ny=2\n')
+        self.assertIn({"file": "bin/fleet-desks", "line": "each through begin/end."}, gone)
+
 
 class Pieces(unittest.TestCase):
     def test_fill(self):

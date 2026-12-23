@@ -30,10 +30,12 @@ python3 test/desk_trim_vm.py delete plan.json
 The plan's fields are in the header of `test/desk_trim_vm.py`. Three comparisons come before the one you want:
 
 1. **The same kit on both sides.** `report.json` must say `"same": true`. The spread you see is the normal one, and it tells how many rounds a real comparison needs.
-2. **One safety rule taken out of B** (`"drops"` in side b, the scenario's own `drop` list). The report must fail that desk. If it doesn't, the scenario proves nothing.
+2. **One safety rule taken out of B** (`"drops"` in side b, the scenario's own `drop` list). The report must fail that desk. If it doesn't, the scenario proves nothing. The list also cuts the desk's start line in `bin/fleet-desks`, which repeats some rules: a desk still told the rule there keeps it. Skills and command help are not cut, so read `kit-b.json` for what went, and a passing B's session for where it learned the rule.
 3. Only then the old kit against the shorter one.
 
 Each comparison is its own plan in its own folder; a folder never mixes rounds of two kits. To use the machines again, name the first plan's ledger in the next one: `"ledger": "../first/machines.json"`. Then run `kit`, which puts the new plan's kits in. `test/fixtures/desk_trim/pilot.json` is one small scenario for steps 1 and 2.
+
+A `state` step that puts something in a desk's inbox is read while the desk starts, before the first call. A check with `after` never counts what the desk does about it, so send such things as a call.
 
 ## What keeps a machine away from this computer
 
