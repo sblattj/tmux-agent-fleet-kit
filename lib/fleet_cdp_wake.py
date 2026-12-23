@@ -360,7 +360,10 @@ def put_back(was, deadline):
         if found.get("stay"):
             return ""
     bad = []
-    app = app_back(was, found.get("app"), front_app(0.15)) if was["app"] else None
+    last = front_app(0.15) if was["app"] else None
+    if found.get("stay"):  # it came during that last question, and nothing has changed yet
+        return ""
+    app = app_back(was, found.get("app"), last) if was["app"] else None
     for _ in range(2):
         done = False
         for tab in (was["beside"], was["front"]):  # the front tab last, and also when the other one is gone

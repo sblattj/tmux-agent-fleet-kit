@@ -618,6 +618,33 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
             with self.subTest(was=was, during=during, last=last):
                 self.assertEqual(w.app_back({"app": was, "browser": b}, during, last), want)
 
+    def test_an_answer_that_comes_during_the_last_question_still_counts(self):
+        sys.path.insert(0, LIB)
+        import fleet_cdp_wake as w
+        was = {"target": "agent", "front": "human", "beside": None, "app": 2, "browser": 1, "seen": {}, "at": 0, "apart": False}
+        for stays in (True, False):
+            asked, raised, now = [], [], [1]
+
+            def moved_on(*a):
+                time.sleep(0.8 if stays else 0)
+                return stays
+
+            def front_app(timeout=2):  # the first answer, 3, comes after the wait of 0.7 s and before the last question ends
+                if timeout == 2 and not asked:
+                    time.sleep(0.8)
+                    return 3
+                time.sleep(0.25 if timeout < 2 else 0)
+                return None if timeout < 2 else now[0]
+
+            def raise_app(pid):
+                raised.append(pid)
+                now[0] = pid
+            with self.subTest(stays=stays), unittest.mock.patch.multiple(
+                    w, moved_on=moved_on, front_app=front_app, raise_app=raise_app, state=lambda *a: ["visible", True]), \
+                    unittest.mock.patch.object(w.fb, "http", asked.append):
+                self.assertEqual(w.put_back(was, time.monotonic() + 1), "")
+                self.assertEqual((len(asked), raised), (0, []) if stays else (1, [3]))
+
     def test_a_slow_answer_about_the_app_in_front_is_waited_for(self):
         tid, flag = self.open_tab(), os.path.join(self.t, "slow")
         pid = next(p["id"] for p in self.browser_ws().call("SystemInfo.getProcessInfo")["processInfo"]
