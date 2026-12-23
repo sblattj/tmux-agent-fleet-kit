@@ -12,16 +12,16 @@ The fleet operating rules every lane loads at start (`rules/AGENTS.fleet.md`) ar
 | You want | Read |
 |---|---|
 | retired desks, standing desks and their settings, launch flags, asking in plain text, wake channels per CLI, why a shell command stalls a lane, the tmux decoy | this file |
-| ROUTE: lane cap, when a lane is parked | `route.md` |
-| AUTH: account dialog setting, browser guard, sign-in order | `auth.md` |
-| OUTBOX: where a send is typed, what turns sending on | `outbox.md` |
-| INBOX: live calls while INBOX is off | `inbox.md` |
-| worker: outside holds, how a Codex lane is re-armed | `worker.md` |
+| ROUTE: launch defaults, pause and computer restart, cleanup, moving a lane, desk wakes and restarts, tokens, bundling, probes, pr-loops and PR lanes, holds and goal re-arm, relay peers and agent | `route.md` |
+| AUTH: sign-in order, browser guard, surprise MFA prompts, git host tokens and deploy keys, `claude-login`, the account dialog | `auth.md` |
+| OUTBOX: where a send is typed, what turns sending on, joined drafts, staging in Teams, waking a hidden tab, Jira steps, refresh asks | `outbox.md` |
+| INBOX: live calls (also while INBOX is off), calendar conflicts, other fleets, probes, wakes | `inbox.md` |
+| worker: outside holds, how a Codex lane is re-armed, waking a hidden tab | `worker.md` |
 
 ## Retired desks
 - WATCH, LEARN, LISTEN and BROWSE are retired in 1.0. PRs went to pr-loop worker lanes (PR lanes on: the timer's `fleet pr-loop find-new` sends DECIDE a `PR-SWEEP` line, DECIDE forwards it, ROUTE runs the sweep); live calls to INBOX (DECIDE while INBOX is off); lessons of answered calls to DECIDE; browser work to worker lanes (`--needs browser`, `fleet browser-job request`).
 - Until `fleet update` moves a fleet off 0.x, an old desk still running keeps its 0.x job.
-- On 1.x no desk babysits PRs: each swept PR gets a lane (PR lanes on: its shared or own PR lane). Only while an old WATCH runs (fleet still on 0.x) does `prSweep.watchBabysits` leave cheap PRs to it.
+- On 1.x no desk babysits PRs: each swept PR gets a lane (PR lanes on: its shared or own PR lane). Only while an old WATCH runs (fleet still on 0.x) does `prSweep.watchBabysits` leave cheap PRs to it; a pr-loop lane then starts only for heavy work (a failing required check or a needs-work review on the human's own PR).
 
 ## Standing desks
 - ROUTE, DECIDE, AUTH, OUTBOX and INBOX follow the box's `roles.toml`: ROUTE and DECIDE never park; others follow `idle_park` (no file or `off`: never); each Claude desk follows `model` (no file: Opus); desk CLI is `[cli] desks` (default Claude). `fleet roles show` lists model and effort defaults.
