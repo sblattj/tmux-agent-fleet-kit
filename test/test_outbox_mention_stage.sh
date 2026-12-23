@@ -265,11 +265,22 @@ eq "(3) the card still says approved" approved "$(status_of m30)"
 
 # ---- (4) hand-sent: the press OUTBOX made by hand, for the approved card
 rm -f "$FX/box/"* "$FX/chat"
+draft early "@$NAME can you check the draft?" --mention "$NAME"
+refused "(4) hand-sent with no card shown is refused" as_outbox "$FLEET" outbox hand-sent early
+preview early
+refused "(4) hand-sent before send N is refused" as_outbox "$FLEET" outbox hand-sent early
+t "(4) the refusal says it isn't recorded as sent" grep -q "it isn't recorded as sent" "$T/refusal"
+t "(4) the refusal names the hold and answer" grep -q "its text is held.*not sent $send_label in DECIDE" "$T/refusal"
+eq "(4) early stays verified" verified "$(jq -r '.early.state' "$L")"
+refused "(4) the reported press holds approval" approve early
+t "(4) the refusal names the held text" grep -q "this text is held" "$T/refusal"
+answer=$("$FLEET" decisions queue input -- "not sent $send_label")
+hold=$(jq -er '.run | select(.[2:6] == ["hold-answer","early","not-sent","--hold"]) | .[6]' <<<"$answer")
+t "(4) not sent ends the hold" as_decide hold-answer early not-sent --hold "$hold"
+preview early
+t "(4) a new card can now be approved" approve early
 draft m4 "@$NAME can you check the release notes?" --mention "$NAME"
-refused "(4) hand-sent with no card shown is refused" as_outbox "$FLEET" outbox hand-sent m4
 preview m4
-refused "(4) hand-sent before send N is refused" as_outbox "$FLEET" outbox hand-sent m4
-t "(4) the refusal says nothing was recorded" grep -q "nothing was recorded" "$T/refusal"
 eq "(4) m4 stays verified" verified "$(jq -r '.m4.state' "$L")"
 t "(4) approve m4" approve m4
 refused "(4) DECIDE can't run hand-sent" as_decide hand-sent m4

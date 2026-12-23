@@ -10,7 +10,7 @@
 3. OUTBOX pressed Send by hand for a card the human approved with `send N` and read the post back; the human still had
    to type `sent N` and `confirm sent N`. `hand-sent ID --readback-file F|-` records it sent (proof: readback) when the
    post read back says what the approved text says. A readback that differs or is empty keeps the delivery-unclear path
-   (approval spent, never sent again). With no live `send N` it records nothing, readback or not."""
+   (approval spent, never sent again). With no live `send N` it holds the text without recording a send."""
 import json
 import sys
 import unittest
@@ -158,12 +158,19 @@ class HandSentReadbackRecordsSent(LivingBase):
         out = self.hand_sent("hs-6", "Alex Example can you check the release notes?")
         self.assertEqual(self.row("hs-6")["state"], "sent", out)
 
-    def test_no_live_send_n_records_nothing_even_with_a_matching_readback(self):
+    def test_no_live_send_n_holds_the_text_even_with_a_matching_readback(self):
         self.ready("hs-4", self.TEXT)
-        self.preview("hs-4")
+        card = self.preview("hs-4")
         before = self.ledger()
         out = self.hand_sent("hs-4", "The report is done, see the sheet (https://example.test/sheet)", rc=1)
-        self.assertIn("nothing was recorded", out)
+        self.assertNotIn("nothing was recorded", out)
+        self.assertIn("it isn't recorded as sent", out)
+        self.assertIn("its text is held", out)
+        self.assertIn("sent %s or not sent %s in DECIDE" % (card["label"], card["label"]), out)
+        hold, = json.loads((self.odir / "holds.json").read_text())
+        self.assertEqual((hold["id"], hold["reason"], hold["sha"], hold["answer"]),
+                         ("hs-4", "reported", before["hs-4"]["sha"], None))
+        self.assertEqual((self.row("hs-4")["state"], self.sent()), ("verified", []))
         self.assertEqual(self.ledger(), before)
 
 

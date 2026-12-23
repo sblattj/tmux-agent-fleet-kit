@@ -1087,8 +1087,10 @@ def cmd_copy(a):
     ob.own_text_only("copy", a.id, owner)  # a lane can read the clipboard
     with ob.checked_payload(a.id, cfg, "copy") as (d, m, (binding, text, files, _)):
         # Once it is on the clipboard the human may send it by hand, so an approval that wasn't used is void first.
+        ob.hand.refuse(d, m, binding, "copy")
         new_revision(m)
         m.update(copiedAt=ob.iso(), copiedWhat=ob.desk.what(m))
+        ob.hand.put(d, m, "copied", binding, binding["bodyHash"], since=m["copiedAt"])
         ob.save_ledger(d)
         ob.log("copy", m)
     copy_text(text, cfg["copy"]["command"])
@@ -1267,6 +1269,8 @@ def settle(mid, this, answer, by, wait=None):
             m.update(sentAt=ob.iso(), sentBy=by)
             ob.log("sent", m, attempt=this, settledBy=by)
         else:
+            ob.hand.answer_check(d, m)
+            ob.hand.answered(d, m, by)
             host, _ = not_sent(d, m, by)
         ob.save_ledger(d)
     if more:
@@ -1558,8 +1562,13 @@ def apply_answer(st, waiting, this, q):
         row = mesh().effective_answer_row(row)
         answer = None if row.get("answerAmendment") else plain_answer(row)
         if answer:
-            print("outbox: " + settle(q["id"], this, answer, "human", TICK_LOCK_WAIT))
-            del waiting[this]
+            try:
+                print("outbox: " + settle(q["id"], this, answer, "human", TICK_LOCK_WAIT))
+                del waiting[this]
+            except ob.Fail as e:
+                if not getattr(e, "final", False):
+                    raise
+                print("WARN " + str(e))
         else:
             print("WARN %s was answered with something else than sent or not sent; %s stays unclear"
                   % (row["id"], q["id"]))
@@ -1632,7 +1641,9 @@ def posted_candidates(d, cfg):
             out.append({"id": m["id"], "state": m["state"], "attempt": this, "thread": thread, "since": since,
                         "sha": m.get("sha"), "copiedAt": m.get("copiedAt"), "approval": approval,
                         "whosaid": not mine, "mentions": list(m.get("mentions") or []) if mine else []})
-    return out
+    held = ob.hand.candidates(d, cfg)
+    known = {c["id"] for c in held}
+    return [c for c in out if c["id"] not in known] + held
 
 
 @contextmanager
@@ -1881,12 +1892,16 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None,
             if (not m or m["state"] != ob.UNCLEAR or m.get("sha") != c["sha"] or m.get("merge")
                     or attempt(m, ob.read_send_approvals(m["id"])) != c["attempt"] or ob.snapshot_active(m)):
                 continue
+            if ob.hand.open_row(d, m["id"]):
+                continue  # a hand press is open: hand-sent or hand-cancel says how it went
+            if any(r.get("readback") == "differs" for r in unsettled(ob.read_send_approvals(m["id"]), m["id"])):
+                continue  # OUTBOX read its hand press back with other words: the human answers this one
             not_sent(d, m, "chat")
             if reopened is not None:
                 reopened.append(m)
             changes.append(("state", m["id"], "%s -> %s (the open chat reaches back to the send and the text isn't "
                                               "there; it needs a new card and a new send)" % (ob.UNCLEAR, m["state"])))
-        claimed = {ob.receipt_message_id(m.get("messageId")) for m in d.values()}
+        claimed = ob.hand.claimed(d)
         for mid, cs in found.items():
             if len(cs) > 1 or mid in claimed:
                 for c in cs:
@@ -1898,6 +1913,13 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None,
                 continue
             if c["state"] == ob.UNCLEAR:
                 if attempt(m, ob.read_send_approvals(m["id"])) != c["attempt"] or ob.snapshot_active(m):
+                    continue
+            elif c.get("held"):
+                kept = ob.hand.found(d, c, mid)
+                if kept:
+                    changes.append(("state", m["id"], "stays dropped; its text was posted (message %s is in the chat), so "
+                                                      "the hold on it is over" % mid))
+                if kept is not False:
                     continue
             elif c["approval"]:
                 live = live_approval(m, ob.read_send_approvals(m["id"]))
@@ -2006,7 +2028,7 @@ def look_at_chats(st, t):
     seen, last, looks, reopened = st.setdefault("looked", {}), st.setdefault("lookedAs", {}), {}, []
 
     def pick(c):
-        return ((c["state"] == ob.UNCLEAR or (c["copiedAt"] and not c["approval"]))
+        return ((c["state"] == ob.UNCLEAR or c.get("held") or (c["copiedAt"] and not c["approval"]))
                 and not 0 <= t - seen.get(c["id"], t - LOOK_EVERY) < LOOK_EVERY)
 
     def before(c):  # saved first: a tick killed during the look doesn't look at the same chat again at once
@@ -2066,6 +2088,9 @@ def ask_unclear(st, waiting, t, looks=None):
         if not m:
             q["done"] = True  # the check found the message
             continue
+        press = ob.hand.asked_about(q["id"])
+        if press == "open":
+            continue  # OUTBOX says first how its hand press went (hand.nudge)
         # The adapter doesn't look at these chats, so there is nothing to wait for. send.builtin may have changed since the
         # send, so a Messages draft the adapter didn't list wasn't checked either.
         unchecked = m.get("app") in own or (listed is not None and m.get("app") == "messages" and m["id"] not in listed)
@@ -2077,7 +2102,11 @@ def ask_unclear(st, waiting, t, looks=None):
             if not find_question(m["id"], this):
                 # An ordinary question: a send call would refuse both answers.
                 mesh().t_decision_open({
-                    "from": SENDER, "sendApproval": False, "options": ["sent", "not sent"], "question": plain(
+                    "from": SENDER, "sendApproval": False, "options": ["sent"] if press == "differs" else ["sent", "not sent"],
+                    "question": plain(
+                    "%s OUTBOX pressed Send by hand for draft %s to %s and read the post back with other words, so "
+                    "something was posted. Type `sent` once you see it in the chat. Its text stays held until then."
+                    % (marker(m["id"], this), m["id"], cell(m.get("chat"), 80) or "?") if press == "differs" else
                     "%s Did this message arrive? Draft %s for %s in %s was being sent and nothing confirms it; %s. It is "
                     "never sent again by itself. `not sent` sends nothing: the draft then needs a new preview and a new "
                     "send." % (marker(m["id"], this), m["id"], cell(m.get("chat"), 80) or "?", m.get("app") or "the chat app",
@@ -2269,6 +2298,7 @@ def unclear_jobs(st, d, t):
     if looks:
         waiting, unknown = unclear_rows(read_ledger())
     ask_unclear(st, waiting, t, looks)
+    ob.hand.nudge(read_ledger())
     for this in [x for x, q in st["questions"].items() if q.get("done") and x not in waiting]:
         del st["questions"][this]
 

@@ -1,0 +1,817 @@
+"""fleet outbox, a press by hand and the hold on its text: `hand-begin`, `hand-cancel` and holds.json.
+
+  hand-begin ID --tab T   OUTBOX runs it right before it presses Send by hand. It makes the checks of a send, compares the
+                          compose box in tab T with the card, spends the approval and marks the press open. Refused: nothing
+                          is spent and nobody presses.
+  hand-sent ID            reports the press (fleet_outbox.cmd_hand_sent) and closes it.
+  hand-cancel ID          no press was made. Only a box that still holds the whole card text shows that; otherwise the
+                          draft stays unclear and the human is asked.
+  hold-answer             what DECIDE runs for `sent N` / `not sent N` when the draft itself can't take the answer any more
+                          (it was dropped or edited, or its card is gone).
+
+One hold per text and place, in holds.json: a text that may already be posted (its delivery is unclear, a press is open,
+it was copied, or a press was reported that no approval covers) goes out from no other draft to the same place, until the
+post is found or the human types `sent N` or `not sent N`. A row says what was pressed and where; whether it still holds
+is derived from the row, the ledger and the approval journal (`status`), so a crash between two writes leaves nothing
+half done. Texts are compared as the chat shows them: spaces, "@" and link markup don't count. Two places that can't be
+compared count as the same place.
+
+Every function here that takes the ledger is called under the outbox lock, except the cmd_ ones and `watch`."""
+import hashlib
+import json
+import os
+import re
+import time
+import uuid
+
+ob = None
+HELD, WATCH, ENDED, INACTIVE = "held", "watch", "ended", "inactive"
+SENT, NOT_SENT = "sent", "not-sent"
+KEEP = 30 * 86400        # an ended row of a sent draft: `not sent N` may still undo that send
+NUDGE = 10 * 60          # a press open this long: DECIDE is told that hand-cancel is next
+WATCH_TIMEOUT = 30       # one look at the chat before a card
+_KEYS = {}               # bodyHash -> text keys, of the texts this process read
+
+
+class Core:
+    """fleet_outbox's globals as attributes. It runs as __main__, so importing it here would make a second copy."""
+
+
+def bind(names):
+    global ob
+    ob = Core()
+    ob.__dict__ = names
+
+
+# ---- text and place -----------------------------------------------------------------------------------------
+
+def text_keys(text):
+    """The text as the chat may show it, without what the comparison leaves out: spaces and "@"."""
+    forms = ob.living.body_forms(text) | {text}
+    bare = {re.sub(r"[\s@]+", "", ob.living.post_key(x)) for x in forms}
+    return sorted(hashlib.sha256(x.encode("utf-8", "surrogatepass")).hexdigest() for x in bare if x)
+
+
+def remember(binding, text):
+    """checked_payloads calls it with each text it read: the preview masks the text and the approval drops it."""
+    if binding["bodyHash"] not in _KEYS:
+        _KEYS[binding["bodyHash"]] = text_keys(text)
+
+
+def place(src):
+    """Where a draft goes. src is a binding, an approval row or a ledger row."""
+    app = src.get("app") or ("teams" if src.get("threadId") and src.get("source") == "adapter" else None)
+    name = src.get("destination") or src.get("chat")
+    thread = src.get("threadId")
+    if app == "jira":
+        thread = ob.living.jira.issue_of({**src, "chat": name}) or thread
+    return {"app": app, "thread": thread or src.get("chatId"), "channel": src.get("channelTarget"),
+            "members": list(src.get("members") or []), "name": name}
+
+
+def same_place(a, b):
+    """False only when the two are known to differ."""
+    if a.get("app") and b.get("app") and a["app"] != b["app"]:
+        return False
+    if a.get("channel") and b.get("channel"):
+        return ob.channel.key(a["channel"]) == ob.channel.key(b["channel"])
+    if a.get("channel") or b.get("channel"):
+        target, other = (a["channel"], b) if a.get("channel") else (b["channel"], a)
+        if other.get("thread"):
+            return other["thread"].split(";")[0] == target["channelId"]
+        return True
+    if a.get("thread") and b.get("thread"):
+        return a["thread"] == b["thread"]
+    if a.get("members") and b.get("members"):
+        return ob.replies.member_set(a["members"]) == ob.replies.member_set(b["members"])
+    if not any(x.get("thread") or x.get("members") for x in (a, b)) and a.get("name") and b.get("name"):
+        return a["name"].strip().casefold() == b["name"].strip().casefold()
+    return True
+
+
+def same_target(a, b):
+    """Settling a hold needs a known match. Incomparable destinations block sends but cannot answer one another."""
+    for field in ("channel", "thread", "members"):
+        if a.get(field) or b.get(field):
+            return bool(a.get(field) and b.get(field)) and same_place(a, b)
+    return same_place(a, b)
+
+
+def current(r, m):
+    """The same draft ID can be reused for unchanged text in a different chat."""
+    return m.get("sha") == r.get("sha") and any(same_target(x, place(m)) for x in r["places"])
+
+
+def matches(row, digest, keys, where):
+    return ((digest in row["hashes"] or bool(set(keys) & set(row["keys"])))
+            and any(same_place(x, where) for x in row["places"]))
+
+
+def covers(row, binding):
+    return matches(row, binding["bodyHash"], _KEYS.get(binding["bodyHash"], []), place(binding))
+
+
+# ---- the record ---------------------------------------------------------------------------------------------
+
+def path():
+    return os.path.join(ob.ODIR, "holds.json")
+
+
+def row_ok(r):
+    return (isinstance(r, dict) and isinstance(r.get("key"), str) and isinstance(r.get("id"), str)
+            and all(isinstance(r.get(k), list) for k in ("hashes", "keys", "places"))
+            and bool(r["places"]) and all(isinstance(x, dict) for x in r["places"]) and isinstance(r.get("card"), dict))
+
+
+def load():
+    try:
+        with open(path(), encoding="utf-8") as f:
+            rows = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, RecursionError):
+        rows = None
+    if not isinstance(rows, list) or not all(row_ok(r) for r in rows):
+        raise ob.Fail("cannot read %s, which says what may already be posted; nothing goes out until it is restored or, "
+                      "once the chats were checked, moved away" % path())
+    return rows
+
+
+def save(rows, d, journal, keep=None):
+    """Write the rows, without the ones nothing asks for any more."""
+    kept = []
+    for r in rows:
+        how, m = status(r, d.get(r["id"]), journal), d.get(r["id"]) or {}
+        age = ob.now() - (ob.parse_iso(r.get("since")) or 0)
+        if r["key"] == keep:  # it names the post it was found in, which no other draft may claim
+            kept.append({k: v for k, v in r.items() if k != "derived"})
+            continue
+        if how == INACTIVE and age > ob.AUTHORITY_TTL:
+            continue
+        if how == ENDED and not (r.get("messageId") and age < KEEP or m.get("state") == "sent" and (age < KEEP or m.get("sentBy") in ob.BY_WORD)):
+            continue
+        kept.append({k: v for k, v in r.items() if k != "derived"})
+    ob.living.write_private(path(), json.dumps(kept, indent=1, sort_keys=True).encode("utf-8"))
+
+
+def journal_rows():
+    return ob.approval_history()[0]
+
+
+def status(r, m, journal):
+    """held: no other draft sends this text there. watch: the human said it wasn't sent; the chat is read once more before
+    a card. ended. inactive: the hold was written, then the run died before the approval was spent."""
+    m = m or {}
+    if r.get("answer") == SENT:
+        return ENDED
+    if m.get("state") == "sent" and (current(r, m) or r.get("attempt") and m.get("approval") == r["attempt"]):
+        return ENDED
+    if r.get("answer") == NOT_SENT:
+        return WATCH
+    if r.get("attempt"):
+        tries = [x for x in journal if x.get("approval") == r["attempt"]]
+        ends = [x for x in tries if x.get("outcome")]
+        if ends:
+            if ends[-1]["outcome"] == ob.living.EARLIER_TEXT:
+                return ENDED
+            return ENDED if ends[-1].get("outcomeBy") in ("adapter", ob.replies.STOPPED) else WATCH
+        if not any(x.get("used") for x in tries) and not (m.get("state") == ob.UNCLEAR and current(r, m)):
+            return INACTIVE
+    return HELD
+
+
+def differs(r, journal):
+    """The press was read back with other words: those words are posted, so `not sent N` is no answer."""
+    return bool(r.get("differs")) or bool(r.get("attempt")) and any(
+        x.get("approval") == r["attempt"] and x.get("readback") == "differs" for x in journal)
+
+
+def local_text(m):
+    try:
+        if ob.living.local(m):
+            with open(ob.body_path(m["id"]), encoding="utf-8") as f:
+                text = f.read()
+            if hashlib.sha256(text.encode("utf-8")).hexdigest() == m.get("sha"):
+                return text
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def body_keys(m):
+    text = local_text(m)
+    return text_keys(text) if text is not None else []
+
+
+def card_of(m):
+    shown = m.get("sendPreview") or {}
+    if shown.get("what") and shown["what"] != ob.desk.what(m):
+        return {}  # the previous card named a different text or destination
+    return {k: shown.get(k) for k in ("number", "letter", "version", "at")} if ob.desk.label(shown) else {}
+
+
+def derived(d, rows, journal):
+    """Rows for drafts the record doesn't know: unclear or copied before the record existed, or made unclear by a repair."""
+    out = []
+    for m in d.values():
+        if m.get("orphan") or not m.get("sha"):
+            continue
+        own = [r for r in rows if r["id"] == m["id"] and current(r, m)]
+        if m.get("state") == ob.UNCLEAR:
+            if any(status(r, m, journal) == HELD for r in own):
+                continue
+            tried = [x for x in journal if x["approval"] == m.get("approval")]
+            reason, since, attempt = "unclear", (tried[0].get("at") if tried else None), m.get("approval")
+        elif m.get("state") in ob.OPEN and not m.get("merge") and ob.desk.copied(m):
+            if any(r["reason"] == "copied" and r.get("since") == m["copiedAt"] for r in own):
+                continue
+            reason, since, attempt = "copied", m["copiedAt"], None
+        else:
+            continue
+        out.append({"key": "draft-%s-%s-%s" % (m["id"], reason, hashlib.sha256(
+                        ("%s %s" % (m["sha"], since)).encode()).hexdigest()[:12]),
+                    "id": m["id"], "sha": m["sha"], "hashes": [m["sha"]], "keys": body_keys(m), "places": [place(m)],
+                    "card": card_of(m), "since": since or m.get("createdAt"), "reason": reason, "attempt": attempt, "derived": True})
+    return out
+
+
+def inherited(d, journal):
+    """Remember older holds before an edit can overwrite even the text file. Reading a ledger never writes a hold."""
+    candidates = {k: m for k, m in d.items() if m.get("state") == ob.UNCLEAR or m.get("copiedAt")}
+    return derived(candidates, load(), journal) if candidates else []
+
+
+def preserve(d):
+    """Persist inherited evidence before a drop, merge or edit makes it impossible to reconstruct."""
+    lost = []
+    for r in getattr(d, "inherited", ()):
+        m = d.get(r["id"])
+        if not m or m.get("state") == "dropped" or m.get("merge") or not current(r, m):
+            lost.append(r)
+    if lost:
+        rows = load()
+        known = {x["key"] for x in rows}
+        save(rows + [r for r in lost if r["key"] not in known], d, journal_rows())
+
+
+def everything(d, journal=None):
+    """(rows, journal): the record and what the ledger alone says."""
+    journal = journal_rows() if journal is None else journal
+    rows = load()
+    return rows + derived(d, rows, journal), journal
+
+
+def labels(r, m):
+    """The card labels that answer this hold; the first is the one to type. A draft shown again keeps the older ones."""
+    now = ob.desk.label(card_of(m)) if m and current(r, m) else None
+    return list(dict.fromkeys(x for x in (now, ob.desk.label(r["card"])) if x))
+
+
+def put(d, m, reason, src, digest, attempt=None, since=None, hashes=(), keys=(), rows=None, **more):
+    """Write one hold. src is where it goes (a binding, an approval row or the draft)."""
+    journal = journal_rows()
+    rows = load() if rows is None else rows
+    old = [r for r in rows if r["id"] == m["id"] and (
+        r.get("attempt") == attempt if attempt else
+        r["reason"] == reason and current(r, m) and not r.get("attempt"))]
+    starts = [r["since"] for r in old if r.get("since") and status(r, m, journal) in (HELD, WATCH)]
+    row = {"key": uuid.uuid4().hex, "id": m["id"], "sha": m.get("sha"), "hashes": sorted({digest, *hashes} - {None}),
+           "keys": sorted({*_KEYS.get(digest, ()), *keys}), "places": [place(src)], "card": card_of(m),
+           "since": min([since or ob.iso(), *starts]), "reason": reason, "attempt": attempt, "open": None, "answer": None,
+           "ignored": sorted({x for r in old for x in r.get("ignored") or []}), **more}
+    if reason == "reported":
+        for prior in old:
+            if status(prior, m, journal) != HELD:
+                continue
+            for field in ("keys", "hashes"):
+                row[field] = sorted(set(row[field]) | set(prior[field]))
+            if differs(prior, journal):
+                row["differs"] = True
+            if prior.get("card"):
+                row["card"] = prior["card"]
+            for target in prior["places"]:
+                if target not in row["places"]:
+                    row["places"].append(target)
+    save([r for r in rows if r not in old] + [row], d, journal)
+    return row
+
+
+def name(r, d):
+    """The label to type for a held row; a hold without a card gets a number of its own now."""
+    found = labels(r, d.get(r["id"]))
+    if not found:
+        r["card"] = {**r["card"], "number": ob.save_preview_sequence(d, journal_rows(), allocate=True), "letter": ""}
+        found = labels(r, d.get(r["id"]))
+    return found[0]
+
+
+WHY = {"unclear": "its send may have arrived", "send": "its send may have arrived",
+       "pressed": "OUTBOX pressed Send by hand for it", "reported": "OUTBOX reported a press for it",
+       "copied": "it was copied and may have been pasted", "found": "the chat shows it"}
+
+
+def told(r, d, journal):
+    """What a refusal says about a held row: which draft, why, and how it ends."""
+    label = name(r, d)
+    why = WHY.get(r["reason"], WHY["unclear"])
+    if r.get("found"):
+        why = "the chat shows a post with this text (%s, %s)" % (r["found"].get("mid"), r["found"].get("at"))
+    if r.get("open"):
+        why += "; the press is still open, so OUTBOX runs hand-sent or hand-cancel %s first" % r["id"]
+    if differs(r, journal):
+        end = "type sent %s in DECIDE once you see it in the chat, or change this text" % label
+    else:
+        end = "type sent %s or not sent %s in DECIDE" % (label, label)
+    return "this text is held for this place by draft %s %s: %s. To end the hold, %s" % (label, r["id"], why, end)
+
+
+def own(d, m, binding=None, journal=None):
+    """The held row that keeps this draft itself from going out, or None: a press was reported or found for its text. What
+    the human copied never blocks the draft it was copied from."""
+    rows, journal = everything(d, journal)
+    for r in rows:
+        if r["id"] != m["id"] or status(r, m, journal) != HELD or r["reason"] == "copied" and current(r, m) and ob.desk.copied(m):
+            continue
+        if covers(r, binding) if binding else current(r, m):
+            return r
+    return None
+
+
+def refuse(d, m, binding, verb):
+    """The check at the preview, the approval, the copy, hand-begin and the spend. A draft's own hold still lets its card be
+    shown, which then only takes answers."""
+    rows, journal = everything(d)
+    for r in rows:
+        mine = r["id"] == m["id"]
+        if mine and (verb == "preview" or r["reason"] == "copied" and current(r, m) and ob.desk.copied(m)):
+            continue
+        if status(r, d.get(r["id"]), journal) != HELD or not covers(r, binding):
+            continue
+        why = told(r, d, journal)
+        r["asked"] = True
+        save([x for x in rows if not x.get("derived") or x is r], d, journal)
+        raise ob.Fail("%s: %s" % (verb, why))
+
+
+def open_row(d, mid, journal=None):
+    """The held row of a press that hand-begin started and nothing closed."""
+    journal = journal_rows() if journal is None else journal
+    m = d.get(mid) or {}
+    return next((r for r in load() if r["id"] == mid and r.get("open") and m.get("state") == ob.UNCLEAR
+                 and status(r, m, journal) == HELD), None)
+
+
+def press_state(d, mid):
+    """What an unclear card says about a hand press (fleet_decide_send.card), or None."""
+    rows, journal = everything(d)
+    m = d.get(mid) or {}
+    for r in rows:
+        if r["id"] == mid and current(r, m) and status(r, m, journal) == HELD and (
+                r.get("open") or differs(r, journal)):
+            return {"reason": r["reason"], "open": bool(r.get("open")), "differs": differs(r, journal)}
+    return None
+
+
+def asked_about(mid):
+    """"open" while a hand press is open, "differs" when one was read back with other words, else None. For the tick."""
+    with ob.Locked():
+        got = press_state(ob.load_ledger(), mid) or {}
+    return "open" if got.get("open") else "differs" if got.get("differs") else None
+
+
+def not_open(d, mid, verb):
+    if open_row(d, mid):
+        raise ob.Fail("%s: OUTBOX has a hand press open for %s; it runs hand-sent %s, or hand-cancel %s if it didn't press. "
+                      "Nothing changed" % (verb, mid, mid, mid))
+
+
+def keep_readback(d, key, said):
+    """A post with different words holds both texts, even if the reporter dies before closing the press."""
+    rows = load()
+    r = next(r for r in rows if r["key"] == key)
+    r.update(keys=sorted(set(r["keys"]) | set(text_keys(said))), differs=True)
+    save(rows, d, journal_rows())
+
+
+def close(d, mid, key):
+    journal, rows = journal_rows(), load()
+    for r in rows:
+        if r["key"] == key:
+            r["open"] = None
+    save(rows, d, journal)
+
+
+# ---- a press reported without hand-begin ----------------------------------------------------------------------
+
+def report(d, m, said, verified_text=None):
+    """hand-sent was refused but the press was made: hold the text. The label to answer, and whether `not sent` answers."""
+    journal = journal_rows()
+    ap = next((r for r in reversed(journal) if r["id"] == m["id"] and r.get("version")), None)
+    text = verified_text if verified_text is not None else local_text(m)
+    keys, other = set(text_keys(text)) if text is not None else set(), {}
+    if (said or "").strip():
+        keys.update(text_keys(said))
+        # Use the same comparison as an approved hand-sent, including rendered links.
+        if text is not None and not ob.readback_matches(said, text)[0]:
+            other = {"differs": True}
+    row = put(d, m, "reported", ap or m, m.get("sha"), since=(ap or {}).get("at") or (m.get("sendPreview") or {}).get("at")
+              or m.get("createdAt"), hashes=[(ap or {}).get("bodyHash")], keys=keys, **other)
+    if ap and not row["card"]:  # a takeover or a refresh took the card away: the number the human saw still names it
+        row["card"] = {"number": ap["number"], "letter": ob.desk.tag(ap)[len(str(ap["number"])):],
+                       "version": ap["version"], "at": ap.get("at")}
+    if ap and place(ap) != place(m):
+        row["places"].append(place(m))
+    rows = [row if r["key"] == row["key"] else r for r in load()]
+    if not labels(row, m):
+        name(row, d)
+    save(rows, d, journal)
+    return labels(row, m)[0], not differs(row, journal)
+
+
+# ---- hand-begin, hand-cancel ----------------------------------------------------------------------------------
+
+def cmd_hand_begin(a):
+    ob.require_sender("hand-begin")
+    cfg = ob.load_config()
+    if not cfg["send"]["enabled"]:
+        raise ob.Fail("hand-begin: send is off (send.enabled in %s), so nothing may be pressed" % cfg["path"])
+    with ob.Locked():
+        row = ob.get(ob.load_ledger(), a.id)
+        if cfg["sendBuiltin"]:
+            cfg = ob.living.for_app(cfg, row.get("app"))
+    done = "; nothing was spent, so don't press"
+    try:
+        ap = ob.send_readback_approval(a, cfg)
+        if row.get("stagedSurface") == "app" and row.get("stagedTab") == a.tab:
+            tab = ob.tabs.valid(a.tab)
+        else:
+            tab = ob.tabs.need_agent(a.id, a.tab, "press Send in")
+        ob.readback(a.id, cfg, tab, ap, sent=True)
+        stop, read_at = ob.reply_stop(ap, cfg, a.id), time.time()
+        if stop:
+            raise ob.Fail("hand-begin: %s, so the card is out of date; show a new card in DECIDE" % ob.replies.told(stop))
+        with ob.checked_payload(a.id, cfg, "hand-begin") as (d, m, (binding, _text, _files, fingerprint)):
+            ob.clean_snapshots()
+            shown, ap = ob.sendable(a, m, binding, fingerprint, cfg, ap["approval"], read_at)
+            refuse(d, m, binding, "hand-begin")
+            # The hold first, then the spend, then the ledger: a run that dies in between leaves the text held or nothing
+            # spent, never a spent approval nobody knows about.
+            put(d, m, "pressed", binding, binding["bodyHash"], attempt=ap["approval"], since=ap["at"],
+                open={"tab": tab, "at": ob.iso()})
+            ob.record_approval({**ap, "used": True, "handBegin": ob.iso()})
+            ob.set_state(m, ob.UNCLEAR)
+            m["approval"] = ap["approval"]
+            ob.save_ledger(d)
+            ob.log("hand-begin", m, approval=ap["approval"], words=ap["words"], stagedTab=tab)
+    except ob.Fail as e:
+        e.args = ("%s%s" % (e, done),)
+        raise
+    print("OK hand-begin %s on approval %s: the box in tab %s holds the approved text and the approval is spent. Press Send "
+          "once, then run fleet outbox hand-sent %s. If you don't press, run fleet outbox hand-cancel %s"
+          % (a.id, ap["approval"], tab, a.id, a.id))
+    return 0
+
+
+def begun(d, mid):
+    """(the open row, the approval it spent) for hand-sent on an open press."""
+    journal = journal_rows()
+    r = open_row(d, mid, journal)
+    ap = r and next((x for x in reversed(journal) if x["approval"] == r["attempt"]), None)
+    if not ap:
+        raise ob.Fail("hand-sent: the hand press of %s was closed meanwhile" % mid)
+    return r, ap
+
+
+def cmd_hand_cancel(a):
+    ob.require_sender("hand-cancel")
+    cfg = ob.load_config()
+    with ob.Locked():
+        d = ob.load_ledger()
+        m = ob.get(d, a.id)
+        r = open_row(d, a.id)
+        if not r:
+            raise ob.Fail("hand-cancel: %s has no open hand press (it is %s); nothing changed" % (a.id, m["state"]))
+        ap = begun(d, a.id)[1]
+        if cfg["sendBuiltin"]:
+            cfg = ob.living.for_app(cfg, m.get("app"))
+    tab = r["open"]["tab"]
+    if a.tab and a.tab != tab:
+        raise ob.Fail("hand-cancel: the press of %s was opened in tab %s, not %s; nothing changed" % (a.id, tab, a.tab))
+    try:
+        ob.readback(a.id, cfg, tab, sent=True, verb="show")
+        why = None
+    except ob.Fail as e:
+        why = str(e)
+    with ob.Locked():
+        d = ob.load_ledger()
+        m = ob.get(d, a.id)
+        now = open_row(d, a.id)
+        if not now or now["key"] != r["key"]:
+            raise ob.Fail("hand-cancel: the hand press of %s was closed meanwhile; nothing changed" % a.id)
+        if why is None:
+            ob.living.not_sent(d, m, "hand-cancel")
+            ob.save_ledger(d)
+        close(d, a.id, r["key"])
+        if why is not None:
+            ob.log("hand-cancel-unclear", m, approval=ap["approval"], reason="the box no longer holds the whole text")
+    label = ob.desk.tag(ap)
+    if why is None:
+        ob.desk.tell_decide(ap, "not sent", "OUTBOX didn't press; the compose box still holds the whole text. It needs a new "
+                            "card and a new send")
+        print("OK %s: not pressed, the box still holds the whole text. The approval is spent: it needs a new card and a new "
+              "send" % a.id)
+        return 0
+    ob.desk.tell_decide(ap, "unclear", "OUTBOX took its hand press back, but the compose box can't show that nothing was sent. "
+                        "The human checks the chat and types sent %s or not sent %s" % (label, label))
+    print("UNCLEAR %s: the box can't show that nothing was pressed (%s). It stays held until the human types sent %s or not "
+          "sent %s in DECIDE" % (a.id, why.split(";")[0], label, label))
+    return 3
+
+
+# ---- answers --------------------------------------------------------------------------------------------------
+
+def answer_check(d, m, verb="answer"):
+    """living.settle calls it before a person's `not sent` is recorded."""
+    not_open(d, m["id"], verb)
+    rows, journal = everything(d)
+    for r in rows:
+        if r["id"] == m["id"] and status(r, m, journal) == HELD and current(r, m) and differs(r, journal):
+            label = labels(r, m)[0] if labels(r, m) else "N"
+            e = ob.Fail("%s: OUTBOX read the press of %s back with other words, so something was posted; type sent %s, or "
+                        "drop the draft and write a new text. Nothing changed" % (verb, m["id"], label))
+            e.final = True  # the tick doesn't try this answer again
+            raise e
+
+
+def answered(d, m, by):
+    """A person typed `not sent N` for what is in m now: its rows take the answer. True when a row changed."""
+    rows, journal = everything(d)
+    hit = False
+    for r in rows:
+        if r["id"] != m["id"] or not current(r, m) or not (
+                status(r, m if m["state"] == ob.UNCLEAR else {}, journal) in (HELD, WATCH) or r.get("answer") == SENT):
+            continue
+        if r.get("open") or differs(r, journal):
+            continue
+        mark(r, NOT_SENT, by)
+        r.pop("derived", None)
+        hit = True
+    if hit:
+        save([r for r in rows if not r.get("derived")], d, journal)
+    return hit
+
+
+def mark(r, answer, by):
+    r.update(answer=answer, answeredBy=by, answeredAt=ob.iso(), open=None)
+    if answer == NOT_SENT and r.get("found"):
+        r["ignored"] = sorted({*(r.get("ignored") or []), r["found"]["mid"]})
+        r["found"] = None
+
+
+def cmd_hold_answer(a):
+    by = ob.desk.recorder(a, "hold-answer")
+    with ob.Locked():
+        d = ob.load_ledger()
+        rows, journal = everything(d)
+        m = d.get(a.id)
+        r = next((x for x in rows if x["key"] == a.hold and x["id"] == a.id), None)
+        if not r or status(r, m, journal) != HELD:
+            raise ob.Fail("hold-answer: that hold of %s is over; nothing changed" % a.id)
+        same = bool(m) and current(r, m)
+        if same and m["state"] == ob.UNCLEAR:
+            raise ob.Fail("hold-answer: %s is unclear; its own card takes the answer (fleet outbox answer)" % a.id)
+        label = name(r, d)
+        if a.answer == NOT_SENT and differs(r, journal):
+            raise ob.Fail("hold-answer: OUTBOX read the press of %s back with other words, so something was posted; type sent "
+                          "%s, or change the text. Nothing changed" % (a.id, label))
+        for x in rows:  # one answer for everything this draft's text is held for
+            if (x["id"] == a.id and x.get("sha") == r.get("sha") and same_target(x["places"][0], r["places"][0])
+                    and status(x, m, journal) == HELD and not (a.answer == NOT_SENT and differs(x, journal))):
+                mark(x, a.answer, by)
+                x.pop("derived", None)
+        changed = same and m["state"] in ob.OPEN
+        if changed and a.answer == SENT:
+            m["sentPrior"] = m["state"]
+            ob.set_state(m, "sent")
+            m.update(sentAt=ob.iso(), sentBy=by, sentProof="confirmed")
+            m.pop("sentAsk", None)
+        elif changed and r["reason"] == "copied":
+            # The copy card can still answer sent N. The old send approval cannot be reused.
+            ob.living.new_revision(m)
+        elif changed:
+            fresh_start(m)
+        if changed:
+            ob.save_ledger(d)
+        save([x for x in rows if not x.get("derived")], d, journal)
+        ob.log("hold-" + a.answer, m or {"id": a.id}, settledBy=by, number=r["card"].get("number"))
+    print("OK draft %s %s: %s. The hold on its text is over%s" % (
+        label, a.id, "recorded as sent" if a.answer == SENT else "not sent",
+        "" if a.answer == SENT else "; it needs a new card and a new send"))
+    return 0
+
+
+def fresh_start(m):
+    """An earlier send N doesn't carry over a press: the next step is a new card and a new send."""
+    ob.living.new_revision(m)
+    for key in ("sendPreview", "sentAsk"):
+        m.pop(key, None)
+
+
+def withdrawn(d, m, by):
+    """mark-unsent on a draft with an open sent question, or on a send recorded on a word. The caller saves the ledger."""
+    pressed = own(d, m)
+    if answered(d, m, by) and pressed:
+        fresh_start(m)
+
+
+def listed(d, journal):
+    """The holds for `status --json`, from the ledger as read."""
+    out = []
+    rows, journal = everything(d, journal)
+    for r in rows:
+        m = d.get(r["id"])
+        if status(r, m, journal) != HELD:
+            continue
+        same = bool(m) and current(r, m)
+        entry = {"hold": r["key"], "id": r["id"], "labels": labels(r, m), "reason": r["reason"], "asked": bool(r.get("asked")),
+                 "state": m["state"] if m else "gone", "same": same, "open": bool(r.get("open")), "differs": differs(r, journal),
+                 "own": same and m["state"] in ob.OPEN and not (r["reason"] == "copied" and ob.desk.copied(m)),
+                 "number": r["card"].get("number"), "version": r["card"].get("version")}
+        if same and m["state"] == ob.UNCLEAR:
+            entry["attempt"] = ob.living.attempt(m, journal)
+        out.append(entry)
+    return out
+
+
+# ---- the chat, before a card ------------------------------------------------------------------------------------
+
+def looks_for(rows, d, journal, binding):
+    return [r for r in rows if status(r, d.get(r["id"]), journal) == WATCH and covers(r, binding)]
+
+
+def watch(mid, cfg):
+    """The human said this text wasn't sent, and now a card for it is asked for: read the chat once more. An own post with
+    this text, newer than the first pressed card, holds it again and the human sees the post. A chat that can't be read
+    changes nothing."""
+    if not os.path.exists(path()) or not (cfg["adapter"].get("posted") or cfg["adapter"].get("arrived")):
+        return
+    with ob.Locked():
+        d = ob.load_ledger()
+        journal = journal_rows()
+        if not any(status(r, d.get(r["id"]), journal) == WATCH for r in load()):
+            return
+    with ob.checked_payload(mid, cfg, "preview") as (d, m, (binding, _text, _files, _fp)):
+        rows = looks_for(load(), d, journal_rows(), binding)
+        used = claimed(d)
+        thread = binding.get("threadId") or next((x["thread"] for r in rows for x in r["places"] if x.get("thread")), None)
+    if not rows or not thread:
+        return
+    since = min(r["since"] for r in rows)
+    c = {"id": mid, "thread": thread, "since": since, "whosaid": m.get("source") == "adapter",
+         "mentions": list(binding.get("mentions") or [])}
+    keys = set(_KEYS.get(binding["bodyHash"], ())) | {k for r in rows for k in r["keys"]}
+    try:
+        with ob.living.posted_body(c, cfg) as body:
+            posts = own_posts(c, cfg, body)
+    except ob.Fail:
+        return
+    for post in posts:
+        at = ob.parse_iso(post.get("at"))
+        if not (post.get("matches") is True or keys & set(text_keys(post["text"]))) or at is None:
+            continue
+        hit = [r["key"] for r in rows if at >= ob.parse_iso(r["since"]) and post["mid"] not in (r.get("ignored") or [])]
+        if hit and ob.receipt_message_id(post["mid"]) not in used:
+            again(hit[0], post)
+
+
+def claimed(d):
+    """The posts that belong to a draft or an ended hold already."""
+    return {ob.receipt_message_id(x.get("messageId")) for x in [*d.values(), *load()]} - {None}
+
+
+def own_posts(c, cfg, body):
+    """The human's own posts in the chat since c["since"], from adapter.posted, then adapter.arrived."""
+    found = {}
+    fields = {"thread": c["thread"], "since": c["since"], "body_file": body}
+    for which, ok in (("posted", (0, 1, 3)), ("arrived", (0, 1, 3, 4))):
+        argv = cfg["adapter"].get(which)
+        if not argv:
+            continue
+        if c["mentions"] and (ob.living.posted_takes_mentions(argv) if which == "posted"
+                              else ob.tabs.whosaid_drafts(argv, ("arrived",))):
+            argv = ob.living.with_mentions(argv, c)
+        try:
+            _rc, out, _ = ob.run_adapter(which, argv, mid=c["id"], ok=ok, with_rc=True, timeout=WATCH_TIMEOUT, fields=fields)
+            data = json.loads(out)
+        except (ob.Fail, ValueError, RecursionError):
+            continue
+        for post in (data.get("posts") if isinstance(data, dict) else None) or []:
+            if isinstance(post, dict) and post.get("mine") is True and isinstance(post.get("mid"), str):
+                found.setdefault(post["mid"], {**post, "text": post["text"] if isinstance(post.get("text"), str) else ""})
+    return found.values()
+
+
+def again(key, post):
+    """Hold the first draft again on a post found after `not sent`, and say so instead of showing a card."""
+    with ob.Locked():
+        d = ob.load_ledger()
+        journal, rows = journal_rows(), load()
+        r = next((x for x in rows if x["key"] == key), None)
+        if not r or status(r, d.get(r["id"]), journal) != WATCH:
+            raise ob.Fail("preview: the hold changed while the chat was read; show the card again")
+        r.update(reason="found", found={"mid": post["mid"], "at": post.get("at")}, answer=None, attempt=None, open=None)
+        label = name(r, d)
+        m = d.get(r["id"])
+        if m and m["state"] in ob.READY and current(r, m) and not m.get("merge"):
+            ob.set_state(m, ob.UNCLEAR)
+            shown = m.get("sendPreview") or {}
+            if not ob.desk.label(shown):
+                shown = {**r["card"], "version": r["card"].get("version") or uuid.uuid4().hex, "at": ob.iso()}
+            m["sendPreview"] = {**shown, "what": ob.desk.what(m), "card": "unclear"}
+            m.pop("sentAsk", None)
+        why = told(r, d, journal)
+        r["asked"] = True
+        save(rows, d, journal)
+        ob.save_ledger(d)
+        if m:
+            ob.log("hold-found", m, messageId=post["mid"], number=r["card"].get("number"))
+    text = ob.mask_preview(post["text"])[0]
+    raise ob.Fail("preview: no card for this text, %s. The post (%s): %s\n%s" % (
+        why, post["mid"], ob.desk.plain(text, keep="\n\t")[0][:400], "Draft %s keeps the question" % label))
+
+
+# ---- the tick ---------------------------------------------------------------------------------------------------
+
+def candidates(d, cfg):
+    """Holds that a look at the chat can end and that posted_candidates doesn't know from the draft's state: a press reported
+    for a draft that is still open, and a held text whose draft was dropped."""
+    out, seen = [], set()
+    rows, journal = everything(d)
+    whosaid = cfg["adapter"].get("format") == "whosaid"
+    for r in sorted(rows, key=lambda x: str(x.get("since"))):
+        m = d.get(r["id"])
+        if (not m or m["id"] in seen or not current(r, m) or m.get("merge") or m.get("orphan")
+                or status(r, m, journal) != HELD or m["state"] not in ob.READY + ("dropped",)
+                or m["state"] in ob.READY and r["reason"] == "copied" and ob.desk.copied(m)
+                or ob.living.app_of(m) != "teams" or "teams" in cfg["sendBuiltin"]):
+            continue
+        thread = next((x["thread"] for x in r["places"] if x.get("thread")), None)
+        local = m.get("source") != "adapter" and body_keys(m)
+        if not thread or not (local or whosaid and m.get("source") == "adapter" and m["state"] in ob.READY):
+            continue
+        if ob.parse_iso(r.get("since")) is None:
+            continue
+        seen.add(m["id"])
+        out.append({"id": m["id"], "state": m["state"], "attempt": None, "thread": thread, "since": r["since"],
+                    "sha": m.get("sha"), "copiedAt": m.get("copiedAt"), "approval": None, "held": r["key"],
+                    "whosaid": not local, "mentions": list(m.get("mentions") or []) if local else []})
+    return out
+
+
+def found(d, c, mid):
+    """The post of a held text was found (posted_once, under the lock). True when the draft itself stays as it is: it was
+    dropped, so only its hold ends. None when the hold is over already."""
+    rows, journal = everything(d)
+    m = d.get(c["id"])
+    r = next((x for x in rows if x["key"] == c["held"]), None)
+    if not r or status(r, m, journal) != HELD:
+        return None
+    if m["state"] != "dropped":
+        return False
+    for x in rows:
+        if x["id"] == m["id"] and current(x, m) and status(x, m, journal) == HELD:
+            mark(x, SENT, "sync")
+            x["messageId"] = mid
+            x.pop("derived", None)
+    save([x for x in rows if not x.get("derived")], d, journal, keep=c["held"])
+    ob.log("hold-sent", m, settledBy="sync", messageId=mid)
+    return True
+
+
+def nudge(d):
+    """A press that stays open: DECIDE is told once that hand-cancel is next."""
+    journal = journal_rows()
+    for r in load():
+        m = d.get(r["id"])
+        at = ob.parse_iso((r.get("open") or {}).get("at"))
+        if not at or ob.living.now() - at < NUDGE or (m or {}).get("state") != ob.UNCLEAR or status(r, m, journal) != HELD:
+            continue
+        ap = next((x for x in reversed(journal) if x["approval"] == r["attempt"]), None)
+        if ap:
+            ob.desk.tell_decide(ap, "press open", "OUTBOX started a hand press and never reported it. OUTBOX runs hand-sent %s, "
+                                "or hand-cancel %s if it didn't press" % (r["id"], r["id"]), again=False)
+
+
+def add_parsers(sp):
+    x = sp.add_parser("hand-begin", help="OUTBOX only: record a hand press before it is made. Checks the draft as a send does, "
+                      "compares the box in --tab with the card and spends the approval")
+    x.add_argument("id")
+    x.add_argument("--tab", required=True, metavar="TARGET-ID", help="the tab whose compose box holds the draft")
+    x = sp.add_parser("hand-cancel", help="OUTBOX only: the press that hand-begin recorded was not made")
+    x.add_argument("id")
+    x.add_argument("--tab", metavar="TARGET-ID", help="must be the tab of hand-begin; the default")
+    x = sp.add_parser("hold-answer", help="DECIDE only: sent N or not sent N for a held text whose draft was dropped or changed")
+    x.add_argument("id")
+    x.add_argument("answer", choices=(SENT, NOT_SENT))
+    x.add_argument("--hold", required=True, metavar="KEY")
+    return {"hand-begin": cmd_hand_begin, "hand-cancel": cmd_hand_cancel, "hold-answer": cmd_hold_answer}

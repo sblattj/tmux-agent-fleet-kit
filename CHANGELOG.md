@@ -69,6 +69,12 @@
   - The refusal now says why tmux couldn't answer.
 - After a power cut in the middle of `fleet desks up`, its lock could block the desks for good once another program got the same process id. A lock from before the computer started again no longer counts. (#1053)
 - The same goes for the lock on the fleet's list of lanes (macOS), which could make every launch, reopen and `fleet restore` fail, and for the record of `fleet acp handoff`, which could keep its lane down. (#1053)
+- `fleet outbox hand-begin ID --tab T` records a press by hand before it is made: it checks the draft as a send does and spends the approval. `hand-cancel` takes back a press that was not made. A text whose delivery isn't settled is held for its chat until the post is found or the human types `sent N` or `not sent N`.
+- A hand-posted message is recorded while a `sent N` question is open. `fleet outbox hand-sent` used to refuse it and record nothing. Now it records the post and closes the question. When it does refuse, it says the message is already posted and must not be sent again, and a `send N` that still counts waits until the human answers `sent N` or `not sent N`, or a later report is recorded.
+  - `sent N` holds OUTBOX's `send` from the start, also while the kit still reads the chat.
+  - When OUTBOX reads its post back with other words, the kit no longer calls the draft not sent because the approved text isn't in the chat. The human answers.
+  - `sent N` asks whether the message is in the chat. It says "you pasted and sent it yourself" only after a copy of that text.
+  - The question and the draft list name the card's whole label, for example `sent 3b` instead of `sent 3`.
 
 ### Tests
 

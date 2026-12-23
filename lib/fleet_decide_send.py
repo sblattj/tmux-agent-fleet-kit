@@ -214,7 +214,18 @@ def card(result, m, how, why, unclear=None):
                          % (len(tail), "" if len(tail) == 1 else "s", "".join("\\x20" if c == " " else escaped(c) for c in tail)))
         lines += ["--- text, %d line%s ---" % (count, "" if count == 1 else "s"), text.rstrip("\n"),
                   "--- end of text ---"]
-    if unclear:
+    held = result.get("held") or {}
+    if held.get("open"):
+        lines.append("OUTBOX started a hand press and hasn't said how it went. It runs fleet outbox hand-sent %s, or "
+                     "hand-cancel %s if it didn't press. If you see the post, type sent %s."
+                     % (result["id"], result["id"], number))
+    elif held.get("differs"):
+        lines.append("A hand press was read back with other words, so something was posted and this text can't go out. "
+                     "Check the chat, then type sent %s, or change the text." % number)
+    elif held and not unclear:
+        lines.append("This text may already be posted (%s), so it can't go out now. Check the chat, then type sent %s or "
+                     "not sent %s." % (ob.hand.WHY.get(held["reason"], ob.hand.WHY["unclear"]), number, number))
+    elif unclear:
         lines.append("It may or may not have arrived, and it won't be tried again by itself. Check the chat, then type "
                      "sent %s or not sent %s." % (number, number))
     elif how == "send" and (result.get("chatRead") or {}).get("why") and not (
@@ -243,6 +254,7 @@ def unclear_card(a, cfg):
             raise ob.Fail("preview: %s is being sent right now; wait for the result" % a.id)
         row = next((r for r in reversed(ob.read_send_approvals(a.id)) if r["id"] == a.id and r["used"]
                     and r.get("version") and r["approval"] == m.get("approval")), {})
+        pressed = ob.hand.press_state(ledger, a.id)
     shown = m.get("sendPreview") or {}
     number, version = row.get("number") or shown.get("number"), row.get("version") or shown.get("version")
     if not (number and version):
@@ -262,7 +274,7 @@ def unclear_card(a, cfg):
               "channelTarget": row.get("channelTarget") or m.get("channelTarget"), "chatId": row.get("chatId"), "mentions": row.get("mentions"),
               "attachments": [x["name"] for x in row["attachments"]] if row.get("attachments") is not None
               else [Path(path).name for path in m.get("attachments") or []],
-              "text": text, "maskedCount": masked}
+              "text": text, "maskedCount": masked, **({"held": pressed} if pressed else {})}
     if masked not in ("unknown", 0):
         result["maskNotice"] = ob.mask_notice(a.id, version, masked)[1]
     with ob.Locked():
@@ -489,6 +501,10 @@ def describe(mid, m, approvals, blocked, cfg):
 
 
 def status():
+    return status_and_holds()[:2]
+
+
+def status_and_holds():
     drafts, warnings = read_drafts()
     approvals, blocked, cfg = [], set(), None
     try:
@@ -514,8 +530,21 @@ def status():
             entry = {"id": mid, "number": None, "state": "unreadable"}
         if entry:
             entries.append(entry)
+    holds = []
+    try:
+        if None not in blocked:
+            holds = ob.hand.listed({k: {**m, "id": k} for k, m in drafts.items() if m}, approvals)
+    except ob.Fail as e:
+        warnings.append(str(e))
+    except Exception:  # a damaged draft: the list still comes out
+        warnings.append("the holds on texts that may be posted can't be read")
+    kept = {h["id"]: h for h in holds if h["own"]}
+    for entry in entries:
+        if entry["id"] in kept:
+            entry["held"] = kept[entry["id"]]["reason"]
+            entry["heldDiffers"] = kept[entry["id"]]["differs"]
     waits_on(entries, warnings)
-    return entries, warnings
+    return entries, warnings, holds
 
 
 def waits_on(entries, warnings):
@@ -525,7 +554,10 @@ def waits_on(entries, warnings):
     name = os.environ.get("FLEET_DECIDE") or "DECIDE"
     unnumbered = [e for e in entries if e.get("state") == "waiting" and type(e.get("number")) is not int]
     for e in entries:
-        if e.get("state") == "waiting" and type(e.get("number")) is int:
+        if e.get("held") and type(e.get("number")) is int:
+            e["waitsOn"] = "the human's sent %s%s in %s: its text may already be posted" % (
+                tag(e), "" if e["heldDiffers"] else " or not sent %s" % tag(e), name)
+        elif e.get("state") == "waiting" and type(e.get("number")) is int:
             e["waitsOn"] = ("a new card by %s: the chat couldn't be read for card %s" if e.get("unread") else
                             "the human's send %s in %s") % ((name, tag(e)) if e.get("unread") else (tag(e), name))
     if not unnumbered:
@@ -546,9 +578,9 @@ def waits_on(entries, warnings):
 
 
 def cmd_status(a):
-    entries, warnings = status()
+    entries, warnings, holds = status_and_holds()
     if a.json:
-        print(json.dumps({"drafts": entries, "warnings": warnings}, indent=1))
+        print(json.dumps({"drafts": entries, "warnings": warnings, **({"holds": holds} if holds else {})}, indent=1))
         return 0
     for entry in entries:
         state = entry["state"] + (", until " + entry["until"] if entry.get("until") else "")
@@ -594,6 +626,8 @@ def need(entry):
     """Which of NEEDS one status entry counts in, or None when it needs nobody (approved, sending, sent, not
     verified)."""
     state = entry.get("state")
+    if entry.get("held") and state != "sent":
+        return "unclear"
     if state == "waiting":
         return "to send" if type(entry.get("number")) is int and not entry.get("unread") else "needs a card"
     if state in ("expired", OLD):
@@ -635,6 +669,32 @@ def sent_on_a_word(state_dir, ref):
     return hits if len(hits) == 1 else []
 
 
+def hold_route(words, found, number, arrived):
+    """The route of `sent N` / `not sent N` for a card whose text is held (fleet_outbox_hand); the label to go on with when
+    the draft's own card takes the answer; None when no hold was named by this number."""
+    holds = [h for h in found.get("holds") or [] if number in h["labels"]]
+    if not holds:
+        return None
+    h = next((x for x in holds if x["own"] or x["asked"]), holds[0])
+    d = next((x for x in found["drafts"] if x["id"] == h["id"]), None) if h["same"] else None
+    said = "%s %s" % ("sent" if arrived else "not sent", number)
+
+    def route(*run):
+        return {"route": "sent", "text": words, "words": said, "number": h["number"], "label": number, "id": h["id"],
+                "version": h["version"] or "", "run": ["fleet", "outbox", *run], "note": ""}
+    if d and d["state"] == "sending":
+        return None
+    if d and d["state"] == "unclear":
+        if not (h["asked"] or h["open"] or d.get("card") == "unclear"):
+            return None  # nothing has asked about it yet: its card does
+        return route("answer", h["id"], "sent" if arrived else "not-sent", "--attempt", h.get("attempt") or d["attempt"])
+    if d and h["state"] in ("drafted", "stale", *READY) and type(d.get("number")) is int and d.get("version"):
+        if arrived and d["state"] in ("approved", "expired", "waiting", "copy") or not arrived and (
+                d.get("sentAsk") or not any(x["own"] or x["asked"] or x["reason"] == "copied" for x in holds)):
+            return tag(d)
+    return route("hold-answer", h["id"], "sent" if arrived else "not-sent", "--hold", h["hold"])
+
+
 def sent_route(words, state_dir, call_showing):
     """The route for `sent 3`, `not sent 3`, `confirm sent 3`, or the bare words; None when they're ordinary input. It
     records nothing. Issue #619: `sent N` alone never records a send. Its `run` asks the kit, which records it on one
@@ -660,11 +720,23 @@ def sent_route(words, state_dir, call_showing):
                 "label": number, "id": d["id"],
                 "version": d["version"], "run": ["fleet", "outbox", "mark-sent", d["id"], "--version", d["version"],
                                                  "--confirmed"], "note": ""}
+    if number is not None:
+        # Numbers are never reused, so two drafts with one number mean a damaged list, whatever state the other is in.
+        digits = int(re.match(r"[0-9]+", number)[0])
+        same = [d["id"] for d in found["drafts"] if type(d.get("number")) is int and d["number"] == digits]
+        if len(same) > 1:
+            raise ValueError("The draft list is damaged: %s have the same card number %d, so nothing was recorded."
+                             % (" and ".join(same), digits))
+        kept = hold_route(words, found, number, arrived)
+        if isinstance(kept, dict):
+            return kept
+        number = kept or number
     if number is not None and not arrived:
         # Undo a send recorded on a person's word, or withdraw an open question about it.
         recorded = [d for d in found["drafts"] if tag(d) == number
                     and (d["state"] == "sent" and d.get("sentBy") in ("decide", "human", "info-pane")
-                         or d.get("sentAsk"))]
+                         # an unclear delivery is answered on its own card, below
+                         or d.get("sentAsk") and d["state"] not in ("sending", "unclear"))]
         if not recorded:
             recorded = sent_on_a_word(state_dir, number)
         if len(recorded) == 1:
@@ -702,12 +774,6 @@ def sent_route(words, state_dir, call_showing):
         if not asked:
             raise ValueError("No copied, unclear or approved draft is shown as %s, so nothing was recorded. Run fleet "
                              "outbox status, then show its card." % number)
-        # Numbers are never reused, so two drafts with one number mean a damaged list, whatever state the other is in.
-        digits = int(re.match(r"[0-9]+", number)[0])
-        same = [d["id"] for d in found["drafts"] if type(d.get("number")) is int and d["number"] == digits]
-        if len(same) > 1:
-            raise ValueError("The draft list is damaged: %s have the same card number %d, so nothing was recorded."
-                             % (" and ".join(same), digits))
     draft = asked[0]
     canonical = "%s %s" % ("sent" if arrived else "not sent", tag(draft))
     if draft["state"] == "unclear" and draft.get("attempt"):

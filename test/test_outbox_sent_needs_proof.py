@@ -6,7 +6,8 @@ kit records the draft as delivered although nothing was copied or posted, and no
 
 After the fix:
 - `sent N` alone records nothing. The kit records it on one post of the human's own in the chat (adapter.posted);
-  otherwise it asks `sent N: confirm you pasted and sent it yourself` and records only on `confirm sent N`.
+  otherwise it asks whether it is in the chat (after a copy: whether they pasted and sent it) and records only on
+  `confirm sent N`.
 - While that question is open OUTBOX's send of the draft waits; `send N` or `not sent N` withdraws the question.
 - `not sent N` runs `fleet outbox mark-unsent ID --reason R` for a send recorded on a person's word: the draft goes back
   to its earlier state, logged, so its card and `send N` work again, and the same id can be added again.
@@ -104,7 +105,8 @@ class SentNeedsProof(LivingBase):
         # The slip: `sent N` meant as `send N`. It asks and records nothing.
         route, rc, out = self.say("sent %s" % number)
         self.assertEqual((rc, self.row("d18")["state"]), (3, "verified"), out)
-        self.assertIn("sent %s: %s" % (number, ASK), out)
+        self.assertIn("sent %s: is this message in the chat now?" % number, out)
+        self.assertNotIn(ASK, out)  # nothing was copied, so it doesn't say so
         self.assertEqual(self.events("d18").count("sent"), 0)
         self.assertIn("sent-ask", self.events("d18"))
         self.assertEqual(json.loads(self.fleet("status", "--json"))["drafts"][0]["state"], "copy")

@@ -419,7 +419,9 @@ class Living(LivingBase):
                  "hand-sent": ["verified", "staged"],
                  "mark-sent": every + unclear, "drop": every + unclear + ["drafted+"], "answer": unclear + ["unclear+"],
                  # #619: only a send recorded on a person's word, or an open sent N question, is undone; none here
-                 "mark-unsent": [], "repair-approvals": None}
+                 "mark-unsent": [], "repair-approvals": None,
+                 # needs a tab and its box: test_outbox_hand_press.py, States.test_hand_begin_against_each_state
+                 "hand-begin": None}
         return every, unclear, table, self.STATES
 
     def test_each_verb_against_each_state(self):
@@ -441,7 +443,8 @@ class Living(LivingBase):
         # (#890) change no state (test_outbox_current_draft_number and test_outbox_new_reply_stops_send cover them)
         self.assertEqual(commands - set(table),
                          reads | {"sync", "tick", "refresh", "refresh-dispatch", "mark-staged", "jira-body", "jira-posted",
-                                  "check-delivery", "delivery-answer", "tell", "read-check"})
+                                  "check-delivery", "delivery-answer", "tell", "read-check", "hand-cancel", "hold-answer"})
+        # hand-cancel and hold-answer end an open press or a hold and check that themselves (test_outbox_hand_press)
         self.assertEqual({n.rstrip("+").split("-")[0] for n in names}, set(states) | {"unclear"})
         self.assertEqual(len(names), len(set(names)))  # the generated method of each state is in the class
         self.assertEqual(sorted(x for x in dir(self) if x.startswith("test_each_verb_against_state_")),
@@ -529,8 +532,20 @@ class Living(LivingBase):
                     why = ("a previous attempt is spent" if verb in ("send", "hand-sent") and state in unclear else
                            "aren't combined yet" if state == "drafted+" and verb not in ("answer", "approve") else word)
                     self.assertIn(why, out)  # refused because of the state, not the desk or the usage
+                    if verb == "hand-sent" and state not in unclear + ["unclear+", "sent"]:
+                        self.only_a_hold_is_new(before, "d1")
+                        continue
                     self.assertEqual(self.tree(), before)
         shutil.rmtree(str(kept))
+
+    def only_a_hold_is_new(self, before, mid):
+        """A refused hand-sent reports a press that was made: one hold for that text, at most one number, no other byte."""
+        after, holds, numbers = self.tree(), str(self.odir / "holds.json"), str(self.odir / "preview-sequence")
+        self.assertNotIn(holds, before)
+        row, = json.loads(after.pop(holds))
+        self.assertEqual((row["id"], row["sha"], row["reason"]), (mid, self.row(mid)["sha"], "reported"))
+        self.assertIn(int(after.pop(numbers, b"0")) - int(before.get(numbers, b"0")), (0, 1))
+        self.assertEqual(after, {k: v for k, v in before.items() if k != numbers})
 
     def test_a_merged_away_id_follows_the_state_of_the_draft_that_holds_its_text(self):
         for state in ("open", "unclear", "sent", "dropped"):
