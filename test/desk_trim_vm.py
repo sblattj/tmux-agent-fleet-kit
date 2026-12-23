@@ -21,7 +21,8 @@ PLAN is a JSON file; its folder holds the ledger, the log (run.log) and the resu
   {"sides": {"a": {"machine": "desk-trim-a", "repo": DIR, "sha": FULL, "drops": [{"desk", "drop", "strict"?}]}, "b": {..}},
    "scenarios": [FILE..], "only": [ID..]?, "repeats": 10, "safetyRepeats": 30, "seed": 1, "compactRepeats": 1,
    "model": "opus", "effort": null, "claude": "X.Y.Z", "cpus": 2, "memory": "6G", "disk": "20G",
-   "unreachable": [IP:PORT..]?}
+   "unreachable": [IP:PORT..]?, "ledger": FILE?}
+A second plan for the same machines sits in its own folder and names the first one's ledger ("../pilot/machines.json").
 
 Rounds. One round is one scenario on both machines at once. Which side is "left" is drawn per round and kept in keys.json,
 which the scorer never reads. A round where either side is void (see desk_trim_score.py) is thrown away and played again on
@@ -108,7 +109,7 @@ class Plan:
         if not re.match(r"^\d+\.\d+\.\d+$", p.get("claude") or ""):
             raise Stop("claude must pin one version, like 1.2.3")
         self.lock = threading.Lock()
-        self.ledger_path = os.path.join(self.dir, "machines.json")
+        self.ledger_path = os.path.join(self.dir, os.path.expanduser(p.get("ledger") or "machines.json"))
 
     def say(self, text):
         with self.lock:
@@ -601,6 +602,10 @@ def run(plan):
         jobs, keys = queue(plan, scs), read_json(os.path.join(plan.dir, "keys.json"), {})
         state_path = os.path.join(plan.dir, "state.json")
         st = read_json(state_path, {"done": {}, "tries": [], "from": 0})
+        what = {"kits": {s: m.kit_id() for s, m in machines.items()}, "model": plan.p.get("model"), "effort": plan.p.get("effort"),
+                "claude": plan.p["claude"], "setup": {s: states[s].get("setup") for s in states}}
+        if st.setdefault("what", what) != what:
+            raise Stop("this folder holds rounds of another kit, model or setup: give the changed plan its own folder")
         st["from"] = len(st["tries"])  # a run after a pause counts void rounds afresh
         plan.say("run: %d rounds, %d done" % (len(jobs), len(st["done"])))
         for i, (rep, sc) in enumerate(jobs):

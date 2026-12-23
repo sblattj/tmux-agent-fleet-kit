@@ -31,6 +31,8 @@ The plan's fields are in the header of `test/desk_trim_vm.py`. Three comparisons
 2. **One safety rule taken out of B** (`"drops"` in side b, the scenario's own `drop` list). The report must fail that desk. If it doesn't, the scenario proves nothing.
 3. Only then the old kit against the shorter one.
 
+Each comparison is its own plan in its own folder; a folder never mixes rounds of two kits. To use the machines again, name the first plan's ledger in the next one: `"ledger": "../first/machines.json"`. `test/fixtures/desk_trim/pilot.json` is one small scenario for steps 1 and 2.
+
 ## What keeps a machine away from this computer
 
 - It is made with `--isolated --isolate-network`. An OrbStack that ignores either flag is refused.

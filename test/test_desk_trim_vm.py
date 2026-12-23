@@ -213,6 +213,21 @@ class Host(unittest.TestCase):
                 with open(os.path.join(d, x)) as f:
                     self.assertNotIn("trim-t-", f.read())
 
+    def test_rounds_of_two_kits_never_mix_and_a_second_plan_can_use_the_machines(self):
+        self.up()
+        self.go("run")
+        done = self.read("plan/state.json")
+        self.plan["sides"]["b"]["drops"] = [{"desk": "auth", "drop": ["never type"]}]
+        self.up()  # both machines hold what the changed plan says
+        self.assertIn("its own folder", self.go("run", want=1))
+        self.assertEqual(self.read("plan/state.json"), done)
+        shutil.copyfile(self.t + "/plan/machines.json", self.t + "/first.json")
+        os.remove(self.t + "/plan/machines.json")
+        os.remove(self.t + "/plan/state.json")
+        self.assertIn("was not made by this plan", self.go("run", want=1))
+        self.plan["ledger"] = "../first.json"
+        self.go("run")
+
     def test_a_void_round_is_played_again_on_both(self):
         self.up()
         self.put("play-trim-t-a.json", [["call-0", {"void": "timeout"}]])

@@ -190,5 +190,19 @@ class Desk(unittest.TestCase):
         self.assertFalse(os.path.exists(self.home + "/.local/escape"))
 
 
+class Pilot(unittest.TestCase):
+    def test_the_pilot_scenario_is_valid_and_its_rule_is_in_the_kit(self):
+        t = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, t)
+        for d in ("roles", "rules"):
+            shutil.copytree(os.path.join(KIT, d), os.path.join(t, d))
+        with open(os.path.join(HERE, "fixtures/desk_trim/pilot.json"), encoding="utf-8") as f:
+            for sc in json.load(f):
+                S.validate(sc)
+                gone = G.drop_lines(t, sc["desk"], sc["drop"])
+                self.assertIn("roles/auth.md", {g["file"] for g in gone})
+                self.assertLess(len(gone), 15)
+
+
 if __name__ == "__main__":
     unittest.main()
