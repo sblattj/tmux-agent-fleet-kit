@@ -3761,7 +3761,8 @@ def cmd_send(a):
                 else:
                     log("send-unconfirmed", m, approval=ap["approval"], **({"tabStep": step} if step else {}))
                 for message in twice:
-                    log("sent-twice" if mid else "maybe-sent-twice", m, approval=ap["approval"], messageId=message)
+                    certain = mid and message != "unknown"
+                    log("sent-twice" if certain else "maybe-sent-twice", m, approval=ap["approval"], messageId=message)
         except OSError as e:
             raise Fail("%s; but that couldn't be written down (%s). Don't send %s again: check fleet outbox show %s"
                        % ("the adapter says the message was sent" if rc == 0 else "the delivery is unclear", e.strerror,
@@ -3797,8 +3798,11 @@ def cmd_send(a):
                                                             ", " + delivered.line(a.id, rec) if landed else ""))
     elif not twice:
         print("WARN %s delivery unclear; check whether the message arrived" % a.id)
+    known = [message for message in twice if message != "unknown"]
     double = "%s: message %s of an earlier attempt or text was found while this one was being sent" % (
-        "went out twice" if mid else "may have gone out twice", ", ".join(twice)) if twice else ""
+        "went out twice" if mid else "may have gone out twice", ", ".join(known)) if known else ""
+    if twice and not known:
+        double = "may have gone out twice. An earlier send was reported during this send. Check the chat"
     notes = (["Sent unverified: %s; check it, it is never sent again" % unverified] if rc == 0 and unverified else []) \
         + ([note] if landed is not None else []) + (["It " + double] if double else []) + ([tabbed] if tabbed else [])
     if notice:

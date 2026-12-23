@@ -660,24 +660,116 @@ class Ends(Hand):
             rc, out = self.say("confirm sent %s" % n)
         self.assertEqual(rc, 0, out)
 
-    def combined_host(self, include=False, *, own=False):
+    def combined_host(self, include=False, *, own=False, report=True):
         other = "The second report is ready."
         if not own:
             self.draft("b", other)
             self.edit("b", createdAt="2025-01-01T00:00:00Z")
         n = self.approved()
         self.expire("a")
-        self.press("a", TEXT, rc=1)
+        if report:
+            self.press("a", TEXT, rc=1)
         host = "a" if own else "b"
         self.add("b" if own else "a", other if own else TEXT, "--join", host, thread=THREAD)
         self.combine(host, other + "\n" + TEXT if include else other)
         self.fleet("verify", host)
         return n
 
-    def test_answer_after_host_sent(self):
+    def combination(self, text, part=TEXT):
+        self.add("d", "Another report.", "--separate", thread=THREAD)
+        self.edit("d", createdAt="2025-01-01T00:00:00Z")
+        self.add("c", part, "--join", "d", thread=THREAD)
+        self.combine("d", text)
+
+    def test_running_combination_repeats_part(self):
+        self.configure()
+        self.draft("b", "Another report.")
+        self.edit("b", createdAt="2025-01-01T00:00:00Z")
+        n = self.approved()
+        self.add("a", TEXT, "--join", "b", thread=THREAD)
+        self.combine("b", "Another report.\n" + TEXT)
+        self.fleet("verify", "b")
+        self.approve_shown("b")
+        (self.root / "hold").touch()
+        p = self.start("send", "b", desk="outbox", signal="sending")
+        try:
+            self.fleet("hand-sent", "a", desk="outbox", rc=1)
+            self.answer(n, "sent")
+        finally:
+            (self.root / "hold").unlink()
+            out = p.communicate(timeout=45)[0]
+        self.assertEqual(p.returncode, 0, out)
+        self.assertIn("may have gone out twice", out)
+        self.assertIn("may have gone out twice", self.inbox("DECIDE", "result")[-1])
+        events = [json.loads(line)["event"] for line in (self.odir / "log.jsonl").read_text().splitlines()]
+        self.assertIn("maybe-sent-twice", events)
+        self.assertNotIn("sent-twice", events)
+
+    def test_plain_send_is_not_a_held_part(self):
+        self.approved()
+        self.send("a")
+        self.combination("Another report.\n" + TEXT)
+        self.fleet("verify", "d")
+        self.approve_shown("d")
+
+    def remove_part(self, host, mid):
+        part = next(p for p in self.row(host)["mergedFrom"] if p["id"] == mid)
+        (self.odir / "parts" / (part["sha"] + ".md")).unlink()
+
+    def test_missing_unheld_part(self):
+        self.combination("Another report.\n" + TEXT)
+        self.remove_part("d", "c")
+        self.fleet("verify", "d")
+        self.approve_shown("d")
+
+    def test_missing_held_part(self):
+        n = self.combined_host(include=True)
+        self.remove_part("b", "a")
+        self.assertIn("drop", self.fleet("preview", "b", desk="decide", rc=1))
+        self.answer(n, "sent")
+        self.assertIn("drop", self.fleet("verify", "b", rc=1))
+
+    def test_copy_one_part_twice(self):
+        self.combination("Another report.")
+        self.fleet("verify", "d")
+        self.shown("d")
+        for _ in range(2):
+            self.fleet("copy", "d", desk="decide")
+        self.approve_shown("d")
+
+    def test_show_own_held_part(self):
+        self.combination("Another report.")
+        self.fleet("verify", "d")
+        n = self.approve_shown("d")
+        self.expire("d")
+        self.fleet("hand-sent", "d", desk="outbox", rc=1)
+        self.fleet("preview", "d", "--card", desk="decide")
+        self.answer(n, "not sent")
+
+    def test_omission_does_not_remove_the_join(self):
         n = self.combined_host()
+        self.assertIn("held", self.fleet("preview", "b", desk="decide", rc=1))
+        self.answer(n, "sent")
+        self.assertIn("drop", self.fleet("verify", "b", rc=1))
+        self.fleet("drop", "b", "--with-merged")
+        self.draft("other", "The second report is ready.")
+        self.approve_shown("other")
+
+    def test_unrelated_ids_are_not_joined_by_spacing(self):
+        n = self.approved(text="now here")
+        self.expire("a")
+        self.press("a", "now here", rc=1)
+        self.combination("Another report. nowhere", "nowhere")
+        self.fleet("verify", "d")
+        self.shown("d")
+        self.answer(n, "sent")
+        self.approve_shown("d")
+
+    def test_answer_after_host_sent(self):
+        n = self.combined_host(report=False)
         self.approve_shown("b")
         self.send("b")
+        self.press("a", TEXT, rc=1)
         prior = self.row("b")
         rc, out = self.say("sent " + n)
         self.assertEqual(rc, 0, out)
@@ -685,7 +777,7 @@ class Ends(Hand):
         self.assertEqual(self.row("b"), prior)
 
     def host_result(self, second):
-        n = self.combined_host()
+        n = self.combined_host(report=False)
         self.configure()
         self.approve_shown("b")
         (self.root / "hold").touch()
@@ -694,6 +786,7 @@ class Ends(Hand):
             (self.root / "list.json").write_text(json.dumps([{"id": "a", "state": "sent", "messageId": "earlier"}]))
             self.fleet("sync")
         else:
+            self.press("a", TEXT, rc=1)
             self.answer(n, "sent")
         (self.root / "hold").unlink()
         out = p.communicate(timeout=45)[0]
@@ -702,7 +795,7 @@ class Ends(Hand):
             if second:
                 self.assertIn("went out twice: message earlier", message)
             else:
-                self.assertNotIn("twice", message)
+                self.assertIn("may have gone out twice", message)
         self.assertEqual(len(self.sent()), 1)
 
     def test_answer_while_host_sends(self):
@@ -724,7 +817,7 @@ class Ends(Hand):
                 with self.subTest(verb=args[0]):
                     out = self.fleet(*args, desk=desk, rc=1)
                     self.assertIn("already sent", out)
-                    self.assertIn("combine", out)
+                    self.assertIn("add the other text", out)
                     self.assertIn("drop", out)
             self.fleet("drop", host, "--with-merged")
             self.draft("other", "The second report is ready.")
@@ -781,37 +874,15 @@ class Ends(Hand):
         self.assertIn("held", out)
         self.assertIn("sent 1", out)
 
-    def test_combination_matches_the_rendered_part(self):
-        self.rendered_part("not sent")
-
-    def test_combination_matches_a_separate_confirmed_part(self):
-        self.rendered_part("sent")
-
-    def test_combination_matches_a_recent_answer_to_an_old_hold(self):
-        self.rendered_part("sent", old=True)
-
-    def rendered_part(self, answer, old=False):
-        self.approved()
-        self.expire("a")
-        self.press("a", TEXT, rc=1)
-        self.draft("b", "Another report.")
-        part = TEXT.replace("The report", "The  report")
-        self.add("c", part, "--join", "b", thread=THREAD)
-        self.combine("b", "Another report.\n" + part)
-        self.fleet("verify", "b")
-        self.assertIn("sent 1", self.fleet("preview", "b", desk="decide", rc=1))
-        if old:
-            self.fleet("drop", "a")
-            path = self.odir / "holds.json"
-            rows = json.loads(path.read_text())
-            for row in rows:
-                row["since"] = "2020-01-01T00:00:00Z"
-            path.write_text(json.dumps(rows))
-        self.answer("1", answer)
-        if answer == "sent":
-            self.assertIn("already sent", self.fleet("preview", "b", desk="decide", rc=1))
-        else:
-            self.approve_shown("b")
+    def test_answer_to_an_old_joined_hold(self):
+        n = self.combined_host(include=True)
+        path = self.odir / "holds.json"
+        rows = json.loads(path.read_text())
+        for row in rows:
+            row["since"] = "2020-01-01T00:00:00Z"
+        path.write_text(json.dumps(rows))
+        self.answer(n, "sent")
+        self.assertIn("already sent", self.fleet("verify", "b", rc=1))
 
     def joined_answer(self, *, before=False, copied=False, reverse=False, words="sent", live=False):
         other = "The second report is ready."
@@ -847,6 +918,11 @@ class Ends(Hand):
         else:
             self.assertEqual(kept["sentOutside"], {})
         self.combine(host, other if words == "sent" else TEXT + other)
+        if words == "sent":
+            self.assertIn("already sent", self.fleet("verify", host, rc=1))
+            self.fleet("drop", host, "--with-merged")
+            host = "other"
+            self.add(host, other, "--separate", thread=THREAD)
         self.fleet("verify", host)
         self.send(host, rc=1)
         self.assertEqual(self.sent(), [])

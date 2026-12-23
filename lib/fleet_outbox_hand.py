@@ -346,24 +346,9 @@ def own(d, m, binding=None, journal=None):
     return None
 
 
-def included_parts(m):
-    """Read the parts still present in a combination, allowing for rendering and changes of spacing.
-    A draft added separately has no parts, even if it happens to contain the same short word."""
-    if not m.get("mergedFrom"):
-        return
-    body = local_text(m)
-    if body is None:
-        raise ob.Fail("cannot verify the combined text of %s" % m["id"])
-    full = plain_forms(body)
-    for part in m["mergedFrom"]:
-        text = ob.living.read_part(part)
-        if any(piece in form for piece in plain_forms(text) for form in full):
-            yield part, text_keys(text)
-
-
 def already_sent(verb, mid):
-    raise ob.Fail("%s: the combined draft contains text already sent from %s. Combine the texts again without "
-                  "those words, or drop the combination and add the other text as its own draft" % (verb, mid))
+    raise ob.Fail("%s: this combination includes draft %s, already sent. Editing the words does not remove the join. "
+                  "Please drop the combination and add the other text as its own draft" % (verb, mid))
 
 
 def check_combination(d, m, verb):
@@ -373,31 +358,32 @@ def check_combination(d, m, verb):
 
 
 def refuse(d, m, binding, verb, *, continuing=None, posted_only=False):
-    """The check at the preview, the approval, the copy, hand-begin and the spend. A draft's own hold still lets its card be
-    shown, which then only takes answers."""
+    """A combination keeps its draft IDs even after a rewrite. Never infer membership from snippets of prose."""
     rows, journal = everything(d)
-    parts = list(included_parts(m))
-    for part, _ in parts:
+    parts = m.get("mergedFrom", [])
+    joined = {p["id"] for p in parts}
+    for part in parts:
         if part.get("posted"):
             already_sent(verb, part["id"])
     for r in rows:
-        mine = r["id"] == m["id"]
-        if mine and continuing and r.get("attempt") == continuing and r["reason"] == "send":
-            continue  # the MCP desk continues this spend, but no other press
         source = d.get(r["id"]) or {}
         how = status(r, source, journal)
-        included = any(matches(r, part["sha"], keys, place(binding)) for part, keys in parts)
-        # Another draft may have supplied the same words. Only a positive result counts, not a failed attempt.
-        if included and how == ENDED and (r.get("answer") == SENT or source.get("state") == "sent" and current(r, source)):
+        included = r["id"] in joined and any(same_place(x, place(binding)) for x in r["places"])
+        if included and how == ENDED and (r.get("answer") == SENT or source.get("state") == "sent"
+                                          and source.get("sentBy") in ob.BY_WORD and current(r, source)):
             already_sent(verb, r["id"])
         if posted_only or how != HELD:
             continue
-        if not included:
-            if mine and (verb == "preview" or r["reason"] == "copied" and current(r, m) and ob.desk.copied(m)):
+        if r["id"] == m["id"]:
+            if continuing and r.get("attempt") == continuing and r["reason"] == "send":
                 continue
-            if not covers(r, binding):
+            if current(r, m) and (verb == "preview" or r["reason"] == "copied" and ob.desk.copied(m)):
                 continue
+        if not included and not covers(r, binding):
+            continue
         why = told(r, d, journal)
+        if included:
+            why += ". To send the other text separately, drop the combination and add it as its own draft"
         r["asked"] = True
         save([x for x in rows if not x.get("derived") or x is r], d, journal)
         raise ob.Fail("%s: %s" % (verb, why))
@@ -647,12 +633,14 @@ def mark(r, answer, by):
 def joined_host(d, m, r):
     """Find the draft holding this earlier text at this destination, in either join order."""
     host = ob.living.host_of(d, m)
-    if not host or host["state"] not in ob.OPEN or not any(same_target(target, place(host)) for target in r["places"]):
+    if not host or not any(same_target(target, place(host)) for target in r["places"]):
         return None
     if host is m and current(r, m):
         return host if host.get("merge") else None  # a finished combination may itself be the held text
     parts = (host.get("merge") or {}).get("parts", []) + host.get("mergedFrom", [])
-    return host if any(p["id"] == r["id"] and p.get("sha") == r.get("sha") for p in parts) else None
+    if host["state"] in ob.OPEN or host["state"] == ob.UNCLEAR and host.get("sendSnapshot"):
+        return host if any(p["id"] == r["id"] for p in parts) else None
+    return None
 
 
 def cmd_hold_answer(a):
@@ -681,13 +669,14 @@ def cmd_hold_answer(a):
         if host:
             host.setdefault("sentOutside", {}).setdefault(a.id, "unknown")
             for part in (host.get("merge") or {}).get("parts", []) + host.get("mergedFrom", []):
-                if part["id"] == a.id and part["sha"] == r.get("sha"):
+                if part["id"] == a.id:
                     part["posted"] = True
-            if host.get("merge"):
-                host["merge"]["token"] = uuid.uuid4().hex[:12]
-            fresh_start(host)
-            host.pop("approval", None)
-            ob.set_state(host, "drafted" if host.get("merge") else "stale")
+            if host["state"] in ob.OPEN:
+                if host.get("merge"):
+                    host["merge"]["token"] = uuid.uuid4().hex[:12]
+                fresh_start(host)
+                host.pop("approval", None)
+                ob.set_state(host, "drafted" if host.get("merge") else "stale")
             ob.log("sent-earlier-text", m, into=host["id"], settledBy=by)
         elif changed and a.answer == SENT:
             m["sentPrior"] = m["state"]
