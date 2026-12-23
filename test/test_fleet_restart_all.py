@@ -320,6 +320,9 @@ class Run(unittest.TestCase):
                 message("m2")
                 self.assertTrue(ra.nudge(mesh, rec, "C"))
                 self.assertEqual(wake.call_count, 2)
+                message("what is %s1 about?" % ra.nudge_id(mesh, rec, "C")[:-1])  # one that names such a line is no such line
+                self.assertTrue(ra.nudge(mesh, rec, "C"))
+                self.assertEqual(wake.call_count, 3)
                 self.assertFalse(ra.waits(mesh, "C"))
 
     def test_a_wake_tried_again_leaves_one_line(self):
@@ -338,6 +341,15 @@ class Run(unittest.TestCase):
         seen = []
         self.on(mock.patch.object(ra, "run", side_effect=lambda a, me: seen.append("FLEET_RESTART_DETACHED" in os.environ) or 0))
         self.assertEqual((ra.main(["--all"]), seen), (0, [False]))
+
+    def test_the_caller_of_a_detached_run_hears_that_it_could_not_finish(self):
+        import fleet_mesh as mesh
+        self.on(mock.patch.object(ra.fp, "caller", return_value="X"))
+        self.on(mock.patch.object(ra, "run", side_effect=OSError("no")))
+        told = self.on(mock.patch.object(mesh, "deliver"))
+        with mock.patch.dict(os.environ, {"FLEET_RESTART_DETACHED": "1"}):
+            self.assertEqual(ra.main(["--all"]), 1)
+        self.assertEqual([c[0][1] for c in told.call_args_list], ["X"])
 
     def test_one_lane_that_cannot_be_read_does_not_hold_up_the_others(self):
         def look(_, rows, cut, touch):

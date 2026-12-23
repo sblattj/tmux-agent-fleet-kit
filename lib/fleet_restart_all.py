@@ -557,7 +557,7 @@ def nudge_id(mesh, rec, n):
     """One line for what waits now, also when it is tried again. A later message gets a new one: the mesh sends no second
     wake for a line that was read or woken for (issue #1060), and a run can stop a lane twice."""
     own = "restart-all-unread-%s-%s-" % (rec["id"], n)
-    return own + str(sum(own not in ln for ln in mesh._read_lines(mesh._inbox_path(n))))
+    return own + str(sum('"id": "' + own not in ln for ln in mesh._read_lines(mesh._inbox_path(n))))
 
 
 def nudge(mesh, rec, n, again=False):
@@ -611,7 +611,7 @@ def after(mesh, rec, names):
                 x.pop("owe")
             else:
                 todo.append(n)
-                if x["owe"] == "all" or x["state"] == "failed":  # its old process is gone too when it came back as another
+                if x["owe"] == "all" or x["state"] == "failed":  # one that came back as another lost them too
                     forget_wakes(mesh, n)
     if not todo or fp.on() and held_for_resume(mesh, rec, todo):
         return save(rec)
