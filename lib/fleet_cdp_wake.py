@@ -302,12 +302,20 @@ def states(tabs, ids, timeout=1.5):
         return dict(zip(ids, ex.map(ask, ids)))
 
 
+def window_of(c, tab):
+    try:
+        return c.call("Browser.getWindowForTarget", {"targetId": tab})["windowId"]
+    except fb.CdpError:
+        return None  # closed meanwhile, or in no window
+
+
 def moved_on(was, timeout=0.6):
     """True on proof that the human went to another tab after `look`, None when that can't be told yet: the browser, a
-    page that answered before, or this tab's page beside a tab that became visible did not answer. Proof is: this tab went out of sight (or lost the focus
-    to another window), and a tab that is visible now was not, or has the focus now and had not. Never proof: no keyboard
-    or mouse input since then, this tab closed (the browser picks the next one), a page that did not answer, a tab an
-    agent drives (`driven`), and a tab this tab's page opened."""
+    page that answered before, or this tab's page beside a tab that became visible did not answer. A silent page in the
+    window where this tab is visible is no reason for doubt: nobody sees it. Proof is: this tab went out of sight (or
+    lost the focus to another window), and a tab that is visible now was not, or has the focus now and had not. Never
+    proof: no keyboard or mouse input since then, this tab closed (the browser picks the next one), a page that did not
+    answer, a tab an agent drives (`driven`), and a tab this tab's page opened."""
     idle = idle_secs()
     if idle is not None and idle >= time.time() - was["at"]:
         return False
@@ -316,13 +324,17 @@ def moved_on(was, timeout=0.6):
         return None
     if was["target"] not in tabs:
         return False
-    now = states(tabs, [i for i, t in tabs.items() if t.get("type") == "page"], timeout)
+    # a page that did not answer `look` can never be proof, so it is not worth the wait
+    now = states(tabs, [i for i, t in tabs.items() if t.get("type") == "page" and was["seen"].get(i, True)], timeout)
     mine = now.pop(was["target"], None)
     if mine == ["visible", True]:
         return False
     now.pop(was["front"], None)
     with browser_call() as c:
         opener = {t["targetId"]: t.get("openerId") for t in c.call("Target.getTargets")["targetInfos"]}
+        if mine and mine[0] == "visible" and None in now.values():
+            here = window_of(c, was["target"])
+            now = {i: s for i, s in now.items() if s or window_of(c, i) not in (None, here)}
     unsure = False
     for i, s in now.items():
         if (s and (s[0] != "visible" or (mine and mine[0] == "visible" and not s[1]))) or driven(i):
@@ -353,18 +365,24 @@ def put_back(was, deadline):
     found, start = {}, time.monotonic()
     left = max(deadline - start, 0)
     until = start + left - min(0.3, 0.3 * left)  # the rest is for the put-back itself
+    told = threading.Event()
 
     def app_now():
-        found["app"] = front_app() if was["app"] else None
+        while was["app"]:  # again as long as the check goes on: they may go to another app meanwhile
+            app = front_app()
+            if app and (app != was["browser"] or not found.get("app")):
+                found["app"] = app
+            if told.wait(0.1) or time.monotonic() >= until:
+                return
 
     def check():
         while True:
             try:
                 found["stay"] = moved_on(was, min(0.6, max(0.1, 0.4 * (deadline - time.monotonic()))))
-            except (OSError, ValueError, KeyError):
+            except Exception:  # noqa: BLE001 - whatever went wrong, it is no answer
                 found["stay"] = None
             if found["stay"] is not None or time.monotonic() >= until:
-                return
+                return told.set()
             time.sleep(0.1)
     # each on its own: a slow answer about the app must not use up the time of the check
     asks = [threading.Thread(target=f, daemon=True) for f in (check, app_now)]

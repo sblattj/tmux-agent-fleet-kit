@@ -17,6 +17,7 @@ import tempfile
 import time
 import unittest
 import unittest.mock
+from http.client import HTTPException
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -904,6 +905,73 @@ class WakeTab(F.FrontBrowser, unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r)
                 self.assertEqual((self.read(other)[0], self.human_state()[0]), ("visible", "hidden"))
                 self.activate(self.human)
+
+    def test_which_answers_leave_it_open_whether_the_human_went_to_another_tab(self):
+        sys.path.insert(0, LIB)
+        import fleet_cdp_wake as w
+        up, blur, off = ["visible", True], ["visible", False], ["hidden", False]
+        window = {"agent": 1, "human": 1, "same": 1, "new": 1, "apart": 2, "fresh": 2}
+
+        class Browser:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                pass
+
+            def call(self, method, params=None):
+                if method == "Target.getTargets":
+                    return {"targetInfos": [{"targetId": i} for i in window]}
+                return {"windowId": window[params["targetId"]]}
+        for before, now, want in [
+                ({"same": off}, {"agent": off, "same": up}, True),
+                ({"same": off}, {"agent": off, "same": off}, False),
+                ({"same": off}, {"agent": up, "same": None}, False),
+                ({"same": off}, {"agent": blur, "same": None}, False),  # both in one window: nobody sees that one
+                ({}, {"agent": blur, "new": None}, False),
+                ({"apart": off}, {"agent": blur, "apart": None}, None),
+                ({}, {"agent": blur, "fresh": None}, None),
+                ({"apart": off}, {"agent": blur, "apart": up}, True),
+                ({"same": off}, {"agent": off, "same": None}, None),
+                ({"same": off}, {"agent": None, "same": up}, None),
+                ({"same": off}, {"agent": None, "same": off}, False),
+                ({"same": None}, {"agent": off}, False),  # it never answered, so it is not even asked
+                ({}, {"same": up}, False),  # the agent's tab is closed
+                ({}, None, None)]:
+            asked = []
+
+            def states(tabs, ids, timeout):
+                asked.extend(ids)
+                return {i: now[i] for i in ids}
+            tabs = None if now is None else {i: {"type": "page"} for i in [*now, "human", *before]}
+            was = {"target": "agent", "front": "human", "at": 0, "seen": dict(before, human=up)}
+            with self.subTest(before=before, now=now), unittest.mock.patch.multiple(
+                    w, idle_secs=lambda: 0.1, driven=lambda i: False, browser_call=Browser,
+                    states=lambda t, ids, s: states(t, ids, s)), unittest.mock.patch.object(w.fb, "targets", lambda: tabs):
+                if now:
+                    now.setdefault("human", off)
+                self.assertIs(w.moved_on(was), want)
+                self.assertNotIn(None, [before.get(i, off) for i in asked])
+
+    def test_an_app_the_human_goes_to_while_it_asks_again_stays_in_front(self):
+        sys.path.insert(0, LIB)
+        import fleet_cdp_wake as w
+        was = {"target": "agent", "front": "human", "beside": None, "app": 2, "browser": 1, "seen": {}, "at": 0, "apart": False}
+        begin, raised, http = time.monotonic(), [], []
+
+        def front_app(timeout=2):
+            if http:
+                return raised[-1] if raised else 1  # the browser took the front with the tab
+            return None if timeout < 2 else 3 if time.monotonic() - begin > 0.8 else 2
+
+        def moved_on(*a):
+            raise HTTPException("cut off")
+        with unittest.mock.patch.multiple(w, moved_on=moved_on, front_app=front_app, raise_app=raised.append,
+                                          state=lambda *a: ["visible", True]), \
+                unittest.mock.patch.object(w.fb, "http", http.append):
+            self.assertEqual(w.put_back(was, begin + 2), "")
+        self.assertEqual(raised, [3])
+        self.assertGreater(time.monotonic() - begin, 1.5, "an error is no answer, so it was asked again")
 
     def test_a_busy_page_alone_does_not_hold_the_humans_tab_back(self):
         tid = self.open_tab()
