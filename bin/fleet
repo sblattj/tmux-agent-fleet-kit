@@ -465,6 +465,8 @@ tm() { # -u: see _tmux_argv in lib/fleet_mesh.py. Never attach a client with it.
       fd=${FLEET_LIFECYCLE_LOCK##*:}
       case $fd in ''|*[!0-9]*) ;; *) eval "exec $fd>&-" ;; esac
       unset FLEET_LIFECYCLE_LOCK FLEET_MOVE_STAGE FLEET_MOVE_RESUME
+      # nor may a server it starts keep a restart's own switches: every later lane would inherit them (issue #1063)
+      unset FLEET_NO_DESKS FLEET_RESUME_QUIET FLEET_REOPEN_SAME_SESSION FLEET_REOPEN_NO_SPEND_GUARD
       if [ -n "$SOCKET" ]; then tm_exec tmux -uL "$SOCKET" "$@"; else tm_exec tmux -u "$@"; fi
     )
   elif [ -n "$SOCKET" ]; then tm_exec tmux -uL "$SOCKET" "$@"
