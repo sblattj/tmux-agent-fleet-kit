@@ -40,7 +40,7 @@
   - It leaves the draft list, the `Drafts:` line, the info pane and the Fleet UI, which show how many are snoozed. It comes back on time with one line to DECIDE, which says whether new messages came in the chat.
   - A second snooze moves the time. `unsnooze draft N` or `fleet outbox unsnooze ID` brings it back now.
   - It approves nothing. An unused approval is void, and the draft needs a new card and a new `send N`. A send that already began can't be snoozed.
-  - A snoozed draft whose text may already be posted keeps its line in `fleet outbox status`, with its `sent N` or `not sent N`, and the `Drafts:` line counts it once, as unclear.
+  - A snoozed draft that OUTBOX reported as pressed stays in the draft lists and in `fleet outbox status`, with the answer it waits for (`sent N`, or `not sent N` where that is possible), and the `Drafts:` line counts it once, as unclear.
   - The key is `Z` in the info pane's outbox view, and `Snooze 1d` is the button on an open draft in the Fleet UI.
 
 ### Changed
@@ -54,6 +54,8 @@
   - Messages of several lines show their later lines indented in `peer_inbox`. The stored text is unchanged.
 
 ### Fixed
+
+- `fleet outbox ll`, the info pane and the Fleet UI say `hold: may already be posted; sent N or not sent N in DECIDE` for a draft whose text may already be posted, not `send N` again. A `send N` typed for it is refused with the same question (refs #1041).
 
 - Answering `sent N` for a held text keeps other drafts joined to it open for review.
 

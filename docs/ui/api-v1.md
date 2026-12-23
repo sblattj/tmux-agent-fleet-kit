@@ -384,7 +384,9 @@ its total is not known, which is not the same as 0. Feature: `burn`.
 - When a lane started the hub, not the human, `number` is `null` and `line` is `""` on drafts that lane does not own: a
   lane reads only its own drafts' text (#777). `topic`, `rec` and `chat` may be `null`.
 
-- A snoozed draft is not in `drafts`; `snoozed` counts them (#1054). An older hub does not send the field, and then the
+- A draft whose text may already be posted has `number` `null` and a `rec` that starts `hold: may already be posted` and
+  names the answer to type in DECIDE. It stays in `drafts` while snoozed.
+- Any other snoozed draft is not in `drafts`; `snoozed` counts them (#1054). An older hub does not send the field, and then the
   app shows no snooze button.
 
 Feature: `outbox`.

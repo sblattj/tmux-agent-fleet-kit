@@ -127,6 +127,10 @@ def require_shown(mid, version):
         d = ob.load_ledger()
         m = ob.get(d, mid)
         ob.hand.check_combination(d, m, "approve")
+        gone = (m.get("sendPreview") or {}).get("version") != version or m["state"] not in READY
+        held = ob.hand.own(d, m) if gone else None
+        if held:  # a new card can't answer whether the text was posted
+            raise ob.Fail("approve: " + ob.hand.told(held, d, ob.hand.journal_rows()))
     ob.snooze.refuse(m, "approve")
     if not (m.get("sendPreview") or {}).get("version"):
         raise ob.Changed("approve: no card was shown for this draft; show its card in DECIDE (fleet outbox preview %s "
@@ -544,14 +548,46 @@ def status_and_holds():
         warnings.append(str(e))
     except Exception:  # a damaged draft: the list still comes out
         warnings.append("the holds on texts that may be posted can't be read")
+    put_holds(entries, holds)
+    waits_on(entries, warnings)
+    return entries, warnings, holds
+
+
+def put_holds(entries, holds):
+    """Mark each entry whose own text may already be posted."""
     kept = {h["id"]: h for h in holds if h["own"]}
     for entry in entries:
         if entry["id"] in kept:
             entry["held"] = kept[entry["id"]]["reason"]
             entry["heldDiffers"] = kept[entry["id"]]["differs"]
             entry["heldLabel"] = next(iter(kept[entry["id"]]["labels"]), None)  # a snooze takes the card, not this (#1054)
-    waits_on(entries, warnings)
-    return entries, warnings, holds
+
+
+def held_answer(entry):
+    """What the human types for a held draft: `sent 3 or not sent 3`, or `sent 3` when only that is possible. None for a
+    draft that isn't held or has no number to type."""
+    n = entry.get("held") and (tag(entry) if type(entry.get("number")) is int else entry.get("heldLabel"))
+    return ("sent %s" % n if entry.get("heldDiffers") else "sent %s or not sent %s" % (n, n)) if n else None
+
+
+def held_line(entry):
+    """What the draft list, the info pane and the Fleet UI say about a held draft: never `send N`."""
+    answer = held_answer(entry)
+    return "hold: may already be posted; %s" % ("%s in DECIDE" % answer if answer else "waits on DECIDE's card")
+
+
+def held_send(number, state_dir):
+    """Why a typed `send N` can't be used when N is the card of a held draft or of one whose send is unclear, else None."""
+    for e in (ask_status(state_dir) or {}).get("drafts", []):
+        if not isinstance(e, dict) or number not in (tag(e), e.get("heldLabel")):
+            continue
+        if e.get("state") == "unclear":
+            return "Send %s can't be used: the last send of draft %s is unclear. Check the chat, then type sent %s or not sent %s." % (
+                number, plain(e["id"])[0], number, number)
+        if held_answer(e):
+            return "Send %s can't be used: the text of draft %s may already be posted. Type %s." % (
+                number, plain(e["id"])[0], held_answer(e))
+    return None
 
 
 def waits_on(entries, warnings):
@@ -562,10 +598,8 @@ def waits_on(entries, warnings):
     unnumbered = [e for e in entries if e.get("state") == "waiting" and type(e.get("number")) is not int
                   and not e.get("heldLabel")]
     for e in entries:
-        held = e.get("held") and (tag(e) if type(e.get("number")) is int else e.get("heldLabel"))
-        if held:
-            e["waitsOn"] = "the human's sent %s%s in %s: its text may already be posted" % (
-                held, "" if e["heldDiffers"] else " or not sent %s" % held, name)
+        if held_answer(e):
+            e["waitsOn"] = "the human's %s in %s: its text may already be posted" % (held_answer(e), name)
         elif e.get("state") == "waiting" and type(e.get("number")) is int:
             e["waitsOn"] = ("a new card by %s: the chat couldn't be read for card %s" if e.get("unread") else
                             "the human's send %s in %s") % ((name, tag(e)) if e.get("unread") else (tag(e), name))

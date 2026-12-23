@@ -506,6 +506,8 @@ def outbox_rows(now=None):
                      "trail": trail.get(mid, [])[-4:], "status": (found.get(mid) or {}).get("state"),
                      "number": (found.get(mid) or {}).get("number"), "label": (found.get(mid) or {}).get("label"),
                      "unread": (found.get(mid) or {}).get("unread"),
+                     "held": ob.desk.held_line(found[mid]) if (found.get(mid) or {}).get("held") and msg.get("state") in ob.OPEN
+                     else None,
                      "copies": ob.posted_copies(msg), "where": ob.where(msg),
                      "snoozedUntil": (found.get(mid) or {}).get("snoozedUntil")})
     rows.sort(key=lambda r: str(r.get("at") or ""), reverse=True)
@@ -548,6 +550,8 @@ def mark_of(r):
     state = r.get("status") or ""
     if r.get("copies"):  # it is there more than once: the human deletes the extra ones, so never a dimmed SENT
         return "SENT x%d" % r["copies"], "hot"
+    if r.get("held") and state not in ("sending", "unclear"):
+        return "HOLD", "idle"
     if state == "waiting" and r.get("unread"):  # issue #1047: its card can't be approved
         return "NEW CARD", "idle"
     if r.get("state") == "staged" and state in ("waiting", "expired", "old approval, not used"):
@@ -688,6 +692,8 @@ class OutboxView(PlainView):
             out.append("  trail  " + ", ".join(r["trail"]))
         if r.get("copies"):
             return out + ["  it went out %d times: delete the extra copies in the %s" % (r["copies"], r["where"])]
+        if mark == "HOLD":
+            return out + ["  " + r["held"]]
         out.append("  send: enter shows its card; the human's send N here or in DECIDE sends it, once")
         return out
 
@@ -1566,8 +1572,8 @@ def info(m, now):
     m["pausedLine"] = parts.run("pause", paused_line, "PAUSED ?  fleet pause status could not be read")
     m["laneOrder"] = parts.run("lane order", pieces.lane_order)
     m["outbox"] = parts.run("outbox", lambda: outbox_rows(now)) if {"outboxrows", "outboxdetail"} & set(on) else []
-    m["outboxSnoozed"] = [r for r in m["outbox"] or [] if r.get("snoozedUntil")]  # issue #1054: only counted
-    m["outbox"] = m["outbox"] and [r for r in m["outbox"] if not r.get("snoozedUntil")]
+    m["outboxSnoozed"] = [r for r in m["outbox"] or [] if r.get("snoozedUntil") and not r.get("held")]  # issue #1054: only counted
+    m["outbox"] = m["outbox"] and [r for r in m["outbox"] if r.get("held") or not r.get("snoozedUntil")]
     m["callsView"], m["callsError"] = calls_model() if {"callrows", "calldetail", "header2"} & set(on) else (
         None, "switched off")
     # issue #686: one weekly reader. ach is read once; its 7d row and the kit's own reading merge here, so the WEEK

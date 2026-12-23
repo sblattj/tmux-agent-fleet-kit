@@ -1583,12 +1583,14 @@ def rec_line(m, entry, fl):
     n = desk.tag(entry)  # what the human types: 3, or 3b for a later version (#950)
     if es == "unreadable":
         return "hold: can't be read; fleet outbox show ID"
-    if es == "snoozed":
-        return "wait: snoozed until %s" % snooze.local(entry["snoozedUntil"])
     if es == "sending":
         return "wait: sending now"
     if es == "unclear":
         return "hold: delivery unclear; check the chat, then sent N or not sent N in DECIDE"
+    if entry.get("held"):  # before the snooze and the approval: neither answers whether it was posted
+        return desk.held_line(entry)
+    if es == "snoozed":
+        return "wait: snoozed until %s" % snooze.local(entry["snoozedUntil"])
     if es == desk.COMBINE:
         return "hold: texts waiting to be combined"
     if st == "stale":
@@ -1617,7 +1619,8 @@ def rec_line(m, entry, fl):
 
 def add_recs(rs, more):
     """Put `rec` and `number` on each listed row. `number` is what the human types after send or sent ("3", "3b"), None
-    when no card is live; lane_row leaves it out. Reads only: approvals and outbox.json are loaded once; one that can't
+    when no card is live or the text may already be posted; lane_row leaves it out. `held`: it may be, so it stays in the
+    list while snoozed. Reads only: approvals and outbox.json are loaded once; one that can't
     be read blocks nothing here, it only makes the recs say less, as `fleet outbox status` does."""
     try:
         approvals, damaged = approval_history()
@@ -1629,16 +1632,23 @@ def add_recs(rs, more):
     except (Fail, RecursionError, OSError, ValueError):
         cfg = None
     last = {(row["id"], row.get("version")): row for row in approvals}
+    try:
+        holds = [] if None in blocked else hand.listed({m["id"]: m for m in rs}, approvals)
+    except Exception:
+        holds = []
     for m, x in zip(rs, more):
         x["snoozedUntil"] = snooze.until(m)
         try:
             entry = desk.describe(m["id"], m, approvals, blocked, cfg)
         except Exception:  # whatever is wrong with this draft, the others still get their rec
             entry = {"state": "unreadable"}
+        if entry:
+            desk.put_holds([entry], [h for h in holds if h["id"] == m["id"]] if entry.get("id") else [])
+        x["held"] = bool(entry and entry.get("held")) and m.get("state") in OPEN
         x["rec"] = rec_line(m, entry, x.get("flags") or [])
         try:
             known = None not in blocked and m["id"] not in blocked  # can't tell whether its send was used: no number
-            x["number"] = numbers.current_label(m, numbers.last_of(m["id"], m, last)) if known else None
+            x["number"] = numbers.current_label(m, numbers.last_of(m["id"], m, last)) if known and not x["held"] else None
         except Exception:
             x["number"] = None
 
@@ -1673,8 +1683,8 @@ def cmd_ll(a):
                          + [{"id": mid, "chat": None, "state": "damaged", "flags": ["damaged"], "line": "", "age": "?",
                              "rec": DAMAGED_REC} for mid in sorted(d.damaged)], indent=1))
         return 0
-    away = [] if a.all else [m for m, x in zip(rs, more) if x["snoozedUntil"]]  # issue #1054: only counted
-    shown = [(m, x) for m, x in zip(rs, more) if a.all or not x["snoozedUntil"]]
+    away = [] if a.all else [m for m, x in zip(rs, more) if x["snoozedUntil"] and not x["held"]]  # issue #1054: only counted
+    shown = [(m, x) for m, x in zip(rs, more) if a.all or x["held"] or not x["snoozedUntil"]]
     aside = ", %d snoozed (fleet outbox ll --all lists them)" % len(away) if away else ""
     if not shown and not d.damaged:
         print("outbox: nothing unsent" + aside if not a.all else "outbox: empty")
@@ -1684,7 +1694,7 @@ def cmd_ll(a):
     cell = living.cell
     for m, x in shown:
         print(row % (cell(m["id"], 22), cell(m.get("chat"), 20) or "?", m["state"], x["age"],
-                     cell(",".join(x["flags"])) or "-", cell(x["rec"], 44), cell(x["line"], 60)))
+                     cell(",".join(x["flags"])) or "-", cell(x["rec"], 70 if x["held"] else 44), cell(x["line"], 60)))
     for mid in sorted(d.damaged):
         print(row % (cell(mid, 22), "?", "damaged", "?", "damaged", cell(DAMAGED_REC, 44), "set aside"))
     # issue #590: this prints in OUTBOX's pane, so it names no word for the human to type here

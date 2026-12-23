@@ -83,6 +83,13 @@ def full_text(m, adapter):
 def live_card(m, cfg, text, masked):
     """(card, None) when a typed send would mean exactly this text, else (None, why). The checks are approve's."""
     shown = m.get("sendPreview") or {}
+    try:
+        entry = {"id": m["id"]}
+        ob.desk.put_holds([entry], ob.hand.listed({m["id"]: m}, ob.approval_history()[0]))
+        if entry.get("held"):
+            return None, ob.desk.held_line(entry)[len("hold: "):]
+    except ob.Fail as e:
+        return None, str(e)
     if m["state"] not in ob.desk.READY:
         return None, "the draft is %s, so it has no card to send" % m["state"]
     if not shown:

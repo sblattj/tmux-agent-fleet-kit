@@ -135,7 +135,7 @@ def render_outbox(rows, width):
     groups = {}
     snoozed = 0
     for r in rows or []:
-        if r.get("snoozedUntil"):
+        if r.get("snoozedUntil") and not r.get("held"):
             snoozed += 1
             continue
         groups.setdefault(r.get("topic") or "(no topic)", []).append(r)
