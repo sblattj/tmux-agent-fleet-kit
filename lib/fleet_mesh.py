@@ -219,8 +219,22 @@ def _append_record(stream, line):
         stream.seek(-1, os.SEEK_END)
         if stream.read(1) != b"\n":
             prefix = b"\n"
+    else:
+        _new_inbox(stream.name)
     stream.write(prefix + (line.rstrip("\n") + "\n").encode("utf-8"))
     stream.flush()
+
+
+def _new_inbox(path):
+    """The first line of an inbox: what an earlier lane of that name was woken for says nothing about it (issue #1060; an
+    older `fleet forget` left those counts). Called under the inbox's lock, so before any wake for that line."""
+    name = os.path.splitext(os.path.basename(path))[0]
+    if path == _inbox_path(name):  # not inbox/<name>.native, which has the same folder
+        for old in (_woken_path(name), _deferred_path(name)):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
 
 
 def _append_line(path, line):
@@ -1208,7 +1222,7 @@ def _wake_once(frm, to, text, entry):
         detail += retry_refused(to, entry, detail, upto)
     elif not entry_typed(entry) and not detail.startswith(("not posted", "deferred")):
         # the pointer, or the hint in an OpenCode prompt, covers every line so far: a waker still at it sends no second one
-        if no_type(entry):
+        if no_type(entry) and entry.get("transport") != "acp":
             clear_deferred(to)  # its own retry goes by the unread lines (#663)
         else:
             mark_woken(to, upto)
@@ -3032,7 +3046,8 @@ def mark_woken(to, upto=None):
     try:
         path = _woken_path(to)
         _ensure_write_dir(path)
-        with open(os.path.join(os.path.dirname(path), ".%s.woken.lock" % to), "a") as lk:  # senders that share a lane's channel mark at the same time
+        # senders that share a lane's channel mark at the same time
+        with open(os.path.join(os.path.dirname(path), ".%s.woken.lock" % to), "a") as lk:
             fcntl.flock(lk, fcntl.LOCK_EX)
             _atomic_write(path, str(max(upto, _woken(to))))
     except OSError as e:

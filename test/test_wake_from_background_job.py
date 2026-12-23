@@ -861,6 +861,29 @@ print(len({m.json.loads(line)["id"] for line in m._read_lines(m._inbox_path("des
 """))
         self.assertEqual(["queued"], queued())
 
+    def test_what_an_earlier_lane_of_that_name_was_woken_for_counts_for_nothing(self):
+        queued = self.codex()
+        os.makedirs(os.path.join(self.state, "wake"), exist_ok=True)
+        with open(os.path.join(self.state, "wake", "desk.woken"), "w") as f:
+            f.write("2")
+        self.call("m.deliver('job', 'desk', 'a note', record_only=True)")
+        self.assertEqual([], queued())
+        self.send("desk", "L2")
+        self.assertEqual(["queued"], queued())
+        self.send("desk", "L3")
+        self.assertEqual("3", self.call("m._woken('desk')").strip().splitlines()[-1])
+
+    def test_an_acp_desk_that_takes_its_prompt_counts_as_woken(self):
+        self.codex(name="DECIDE")
+        self.row("DECIDE", transport="acp", role="decide")
+        self.assertEqual("1", self.in_process("""
+import fleet_acp_host
+fleet_acp_host.request = lambda to, msg, timeout: {"ok": True, "queued": 1}
+m.acp_alive = lambda name: True
+m.deliver("job", "DECIDE", "L1")
+print(m._woken("DECIDE"))
+"""))
+
     @unittest.skipIf(os.geteuid() == 0, "root writes anywhere")
     def test_a_wake_folder_it_cannot_write_to_costs_no_wake(self):
         queued = self.codex()
