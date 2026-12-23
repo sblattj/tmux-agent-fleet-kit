@@ -370,7 +370,7 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   (a worker lane: `--disallowed-tools=AskUserQuestion,Workflow,ScheduleWakeup,ReportFindings`, minus any tool in the goal JSON's `keepTools` or `--keep-tools`; roster fields `keepTools` and `blockedTools`; `keepTools` `Artifact` is not in that list, see Artifact tool, #976)
   (a desk: DECIDE adds Workflow, ScheduleWakeup and ListAgents; ROUTE, AUTH, OUTBOX and INBOX add Workflow and ScheduleWakeup. The role's
   settings file also sets the env `SLASH_COMMAND_TOOL_CHAR_BUDGET=3000` on all five, and on DECIDE, OUTBOX and INBOX denies `Agent` and `Task`
-  and sets `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1`. roles.toml `[keep_tools]`, read at every start and reopen, takes the named ones out again, #920)
+  and sets `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1`. roles.toml `[keep_tools]`, read at every start and reopen, takes the named ones out again, and a launch `--env` for either variable wins over the settings file, #920)
   (resume: `--resume <id>` and a first prompt if there is a goal file or an explicit resume prompt). Proof: pid by `pgrep -f -- "-n <name> .*<uuid>"`; env from
   `/proc/<pid>/environ` (Linux) or `ps eww -o command= -p <pid>` (macOS) must contain the skip var and lack
   CLAUDE_CODE_CHILD_SESSION; goal mode waits <= 90 s for `Goal set:` in `~/.claude/projects/*/<uuid>.jsonl`.
@@ -2900,7 +2900,7 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   effort is `[SETTING.CLI]` role, its `default`, then `[SETTING]` CLI (Claude models: `[model]` role, `default`, `claude`). Kit: model `opus` for claude and nothing for other CLIs, desks all six,
   idle_park `off`, wake unset but `inbox` = `cron:15m` (issue #345, source `kit`, kept under the cost-mode preset), cost_tag / register_renew unset. A file that fails the check is ignored whole: one stderr
   line `fleet: PATH: line N: key K: why; using the kit defaults (fleet roles check)`, then the kit values.
-- CLI: `fleet roles path | show [--json] | get SETTING [ROLE] [--cli C] [--source] | check [--json]`. `get` prints the
+- CLI: `fleet roles path | show [--json] | get SETTING [ROLE] [--cli C] [--source] | check [--json] | mcp-deny ROLE | keep-tools ROLE`. `get` prints the
   value (lists space-joined, register_renew as JSON, unset as an empty line); `--source` adds TAB `file|kit`. `check`
   prints `PATH: valid`, `PATH: absent (the kit defaults apply)` or `PATH:LINE: key K: why`, exit 1 on the last.
 - Python: `fleet_roles.resolve(setting, role=None, cli="claude") -> (value, "file"|"kit")`,

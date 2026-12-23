@@ -424,6 +424,7 @@ for r in outbox inbox; do
 done
 for r in route decide auth outbox inbox; do
   out=$(desk_dry $r)
+  t "#920 $r: the dry run shows a tool list and a settings file to check" bash -c 'printf "%s\n" "$1" | grep -q -- "--disallowed-tools=AskUserQuestion," && [ -n "$2" ]' _ "$out" "$(lane_set "$out")"
   t "#920 $r keeps background commands, Monitor, SendMessage, ToolSearch, CronCreate and Skill" bash -c '! { printf "%s\n" "$1" | grep -o -- "--disallowed-tools=[^ ]*"; printf "%s\n" "$2" | jq -r ".permissions.deny[]"; } | tr ",=" "\n\n" | grep -qxE "Bash|BashOutput|TaskStop|Monitor|SendMessage|ToolSearch|CronCreate|Skill"' _ "$out" "$(lane_set "$out")"
 done
 t "#920 control: a worker's settings have no skills budget, advisor switch or Agent deny" set_ok "$(dry --cli claude --dir "$T" N1 prompt "$T/prompt.txt")" '(.env|has("SLASH_COMMAND_TOOL_CHAR_BUDGET") or has("CLAUDE_CODE_DISABLE_ADVISOR_TOOL")|not) and .permissions.deny == ["AskUserQuestion"]'
@@ -434,6 +435,12 @@ t "#920 control: [mcp_deny] decide leaves ROUTE's settings alone" bash -c 'print
 printf '%s\n' '[mcp_deny]' 'decide = ["plugin:fleet:fleet"]' > "$rf920"
 t "#920 [mcp_deny] refuses the fleet's own server (roles check exit 1)" bash -c '! python3 "$1/lib/fleet_roles.py" check' _ "$ROOT"
 t "#920 a refused [mcp_deny] entry is ignored: DECIDE keeps the fleet server" bash -c 'printf "%s\n" "$1" | awk "/^## settings /{f=1; next} f && /^\\{/{p=1} p{print} p && /^\\}/{exit}" | jq -e "has(\"deniedMcpServers\") | not"' _ "$(dry --cli claude --dir "$T" N1 desk)"
+# a settings env block beats the process env, so a launch --env must take the desk's own value out of the settings
+out=$(dry --cli claude --role outbox --dir "$T" --env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0 --env SLASH_COMMAND_TOOL_CHAR_BUDGET=9000 N1 desk)
+t "#920 --env beats the desk's advisor switch and skills budget: out of the settings" set_ok "$out" '.env|has("CLAUDE_CODE_DISABLE_ADVISOR_TOOL") or has("SLASH_COMMAND_TOOL_CHAR_BUDGET")|not'
+t "#920 --env: the value given is exported" has "$out" 'SLASH_COMMAND_TOOL_CHAR_BUDGET=9000'
+out=$(dry --cli claude --role outbox --dir "$T" --env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0 N1 desk)
+t "#920 control: --env for one leaves the other in the settings" set_ok "$out" '.env.SLASH_COMMAND_TOOL_CHAR_BUDGET == "3000" and (.env|has("CLAUDE_CODE_DISABLE_ADVISOR_TOOL")|not)'
 # ---- [keep_tools]: roles.toml brings back what the kit leaves out of one Claude desk
 printf '%s\n' '[keep_tools]' 'outbox = ["Agent", "advisor", "skills", "Workflow"]' > "$rf920"
 t "#920 [keep_tools] is a valid table (roles check exit 0)" python3 "$ROOT/lib/fleet_roles.py" check

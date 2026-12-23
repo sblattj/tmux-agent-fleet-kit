@@ -4,7 +4,7 @@
 
 ### Added
 
-- Claude ROUTE, AUTH, OUTBOX and INBOX start smaller, through settings alone (refs #920). No role text changed. Measured at the first request of an interactive start: about 10,700 fewer tokens for ROUTE, 10,800 for AUTH, 15,700 for OUTBOX and 15,500 for INBOX.
+- Claude ROUTE, AUTH, OUTBOX and INBOX start smaller, through settings alone (refs #920). No role text changed. Measured at the first request of an interactive start: about 10,700 fewer tokens for ROUTE and AUTH and 15,600 for OUTBOX and INBOX.
   - All four list their skills by name with few descriptions, as DECIDE does, and start without Workflow and ScheduleWakeup. OUTBOX and INBOX also start without the Agent tool and the advisor.
   - Every skill still loads, and background commands, Monitor, SendMessage and ToolSearch work as before. DECIDE, workers and the other CLIs start as they did.
   - New `[keep_tools]` table in `roles.toml` brings any of these back for one desk (`outbox = ["Agent"]`), DECIDE's own list included. `fleet roles keep-tools ROLE` prints it. A running desk changes at its next start (`fleet desks restart <DESK>`).

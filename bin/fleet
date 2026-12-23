@@ -2114,6 +2114,12 @@ cmd_launch() {
           | (if kept("skills") then del(.env.SLASH_COMMAND_TOOL_CHAR_BUDGET) else . end)') \
           || die "could not apply [keep_tools] to the lane settings"
       fi
+      # issue #920: an --env value for the desk's advisor switch or skills budget wins: the settings env would beat it
+      for i in ${ENVK[@]+"${!ENVK[@]}"}; do
+        case ${ENVK[$i]} in CLAUDE_CODE_DISABLE_ADVISOR_TOOL|SLASH_COMMAND_TOOL_CHAR_BUDGET)
+          rsetjson=$(printf '%s' "$rsetjson" | jq --arg k "${ENVK[$i]}" 'del(.env[$k])') || die "could not apply --env ${ENVK[$i]}" ;;
+        esac
+      done
       # Only Claude Code's managed settings rank above --settings; one that lifts the cap refuses the launch (#704).
       python3 "$ROOT/lib/fleet_compact_cap.py" claude-managed \
         || die "--cli claude: launch refused, managed settings would lift this lane's 200000-token compaction cap (the line above names the file, #704)"
@@ -4140,7 +4146,7 @@ case $sub in
   start) case ${1:-} in -h|--help) ;; *) role_guard start ;; esac; exec bash "$BINDIR/fleet-start" "$@" ;;  # first start for a person: Claude's sign-in and consent by hand, then desks up in ~/fleet (issue #917)
   desks) case ${1:-} in status|restart|move|off-list|layout|adopt) ;; *) role_guard "desks ${1:-}" ;; esac; exec bash "$BINDIR/fleet-desks" "$@" ;;  # restart and move guard themselves (issues #161, #660)
   auto) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_auto.py" "$@" ;;  # issue #142: WATCH/LEARN automation on|off|status [--for D]
-  roles) exec python3 "$ROOT/lib/fleet_roles.py" "$@" ;;  # issue #143: the box's per-role settings file (roles.toml): path|show|get|check|claude-window|mcp-deny
+  roles) exec python3 "$ROOT/lib/fleet_roles.py" "$@" ;;  # issue #143: the box's per-role settings file (roles.toml): path|show|get|check|claude-window|mcp-deny|keep-tools
   night) case ${1:-} in status|ls-line|''|-h|--help|help) ;; *) role_guard "night ${1:-}" ;; esac  # issue #269
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_night.py" "$@" ;;
   pause) case ${1:-} in status|-h|--help|help) ;; *) pause_role pause ;; esac  # issue #1053
