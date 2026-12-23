@@ -36,12 +36,17 @@ def ctl(args):
         print(json.dumps([{"name": n, "state": m["state"]} for n, m in ms.items()]))
     elif args[0] == "info":
         m = ms[args[1]]
-        print(json.dumps({"record": dict(m, name=args[1]), "ip4": m.get("ip4", "")}))
+        print(json.dumps({"record": dict(m, name=args[1]), "ip4": m.get("ip4", ""), "ip6": m.get("ip6", "")}))
     elif args[0] == "create":
         ms[args[-1]] = {"id": "ID-%d" % (len(ms) + 1), "state": "running",
                         "config": {"isolated": "--isolated" in args, "isolate_network": "--isolate-network" in args
                                    and not os.path.exists(os.path.join(D, "old-orb"))}}
-        os.makedirs(os.path.join(D, "homes", args[-1]), exist_ok=True)
+        b = os.path.join(D, "homes", args[-1], ".local/bin")
+        os.makedirs(b, exist_ok=True)
+        for name, does in (("id", "echo tester"), ("sudo", "exit 1")):  # the machine's user, who has no way to root
+            with open(os.path.join(b, name), "w") as f:
+                f.write("#!/bin/sh\n%s\n" % does)
+            os.chmod(os.path.join(b, name), 0o755)
         save("machines.json", ms)
     elif args[0] in ("start", "stop"):
         ms[args[1]]["state"] = "running" if args[0] == "start" else "stopped"

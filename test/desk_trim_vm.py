@@ -246,18 +246,27 @@ class Machine:
 
     # --- isolation ---
 
+    def wall(self):
+        """OrbStack's network isolation leaves this computer's network address and the other machines in reach, so the machine
+        gets a firewall of its own that its user can't change."""
+        self.sh("cat > /root/wall.sh && bash /root/wall.sh %s < /dev/null" % USER, user="root",
+                stdin=read_text("desk_trim_wall.sh").encode(), secs=600, what="the wall")
+
     def neighbors(self):
         """Every other running machine on this computer, by address: a refusal from one would already show it is in reach."""
         out = []
         for m in json.loads(orbctl("list", "-f", "json") or "[]") or []:
             if m.get("name") != self.name and m.get("state") == "running":
-                ip = json.loads(orbctl("info", m["name"], "-f", "json")).get("ip4")
+                info = json.loads(orbctl("info", m["name"], "-f", "json"))
+                ip = info.get("ip4")
+                out += ["closed", ip + ":22"] if ip else []
+                ip = info.get("ip6")
                 out += ["closed", ip + ":22"] if ip else []
         return out
 
     def isolation(self):
         with probes(self.plan) as (args, reached, notes):
-            args += self.neighbors()
+            args += self.neighbors() + ["rootless", USER]
             rc, out = self.sh(read_text("desk_trim_isolation.sh"), args, secs=60 + 5 * len(args), check=False,
                               what="the isolation check")
             time.sleep(0.2)
@@ -416,6 +425,8 @@ def probes(plan):
         args += ["closed", lan]
     else:
         notes.append("NOTE no program on this computer listens on its network address, so that way in was not tested")
+    for a in own_addresses():
+        args += ["closed", a + ":22"]
     args += ["open", "claude.ai:443"]
     for a in plan.p.get("unreachable") or []:
         args += ["closed", a]
@@ -423,6 +434,18 @@ def probes(plan):
         yield args, lambda: len(hits) - base, notes
     finally:
         srv.close()
+
+
+def own_addresses():
+    """Every address this computer has on any network. A refusal from one is as bad as an answer."""
+    if os.environ.get("DESK_TRIM_LAN") is not None:
+        return []
+    text = subprocess.run(["ifconfig"], stdout=subprocess.PIPE, text=True, check=True).stdout
+    found = re.findall(r"^\s+inet6? ([0-9a-fA-F:.]+)(?=[\s/])", text, re.M)
+    out = sorted({a for a in found if not a.startswith("127.") and a != "::1"})
+    if not out:
+        raise Stop("could not read this computer's own addresses")
+    return out
 
 
 def lan_target():
@@ -827,6 +850,7 @@ def main(argv):
             if cmd == "create":
                 for m in ms.values():  # one at a time: the ledger is one file
                     m.create()
+                both(lambda m: m.wall(), ms)
                 both(lambda m: m.isolation(), ms)
             elif cmd == "delete":
                 delete(plan)

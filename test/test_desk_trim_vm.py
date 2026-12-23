@@ -93,6 +93,14 @@ class Host(unittest.TestCase):
         self.go("create")  # again: they are ours and there
         self.assertEqual(len(self.calls("create")), 2)
 
+    def test_the_wall_goes_up_as_root_before_the_check_and_before_anything_else(self):
+        self.go("create")
+        for name in ("trim-t-a", "trim-t-b"):
+            mine = [c for c in self.calls() if c[0] == "orb" and name in c]
+            self.assertIn("/root/wall.sh tester", " ".join(mine[0]))
+            self.assertEqual(mine[0][mine[0].index("-u") + 1], "root")
+            self.assertIn("ISOLATION $v", " ".join(mine[1]))
+
     def test_an_orbstack_that_ignores_the_network_flag_is_refused(self):
         G.write(self.orb + "/old-orb", "")
         self.assertIn("not fully isolated", self.go("create", want=1))
@@ -141,12 +149,14 @@ class Host(unittest.TestCase):
     def test_the_check_is_told_this_computers_paths_and_every_other_machine(self):
         self.go("create")
         self.put("machines.json", dict(self.read("orb/machines.json"),
-                                       other={"id": "X", "state": "running", "config": {}, "ip4": "192.0.2.7"}))
+                                       other={"id": "X", "state": "running", "config": {}, "ip4": "192.0.2.7",
+                                              "ip6": "2001:db8::7"}))
         self.plan["unreachable"] = ["192.0.2.9:80"]
         self.go("isolation")
         args = [c for c in self.calls() if any("ISOLATION $v" in x for x in c)][-1]
         pairs = list(zip(args, args[1:]))
         for want in (("absent", os.path.expanduser("~")), ("absent", self.t + "/state"), ("closed", "192.0.2.7:22"),
+                     ("closed", "2001:db8::7:22"), ("rootless", "tester"),
                      ("closed", "192.0.2.9:80")):
             self.assertIn(want, pairs)
         self.assertTrue([a for a in args if a.startswith("host.internal:")])
@@ -322,10 +332,12 @@ class Isolation(unittest.TestCase):
         down = "127.0.0.1:%d" % t.getsockname()[1]
         t.close()
         out = self.check("absent", HERE, "absent", HERE + "/no-such", "closed", up, "closed", down, "silent", up,
-                         "silent", down, "open", up, "open", down, "odd", "x", "absent")
+                         "silent", down, "open", up, "open", down, "odd", "x",
+                         "rootless", "no-such-user", "absent")
         for line in ("FAIL absent: %s is in reach" % HERE, "PASS absent: %s/no-such" % HERE, "FAIL closed: %s (connected)" % up,
                      "FAIL closed: %s (refused)" % down, "FAIL silent: %s (connected)" % up, "PASS silent: %s (refused)" % down,
                      "PASS open: %s (connected)" % up, "FAIL open: %s (refused)" % down, "FAIL unknown check odd",
+                     "FAIL rootless: no-such-user",
                      "FAIL a check without its argument: absent"):
             self.assertIn(line + "\n", out)
         self.assertEqual(out.count("PASS control:"), 3, out)

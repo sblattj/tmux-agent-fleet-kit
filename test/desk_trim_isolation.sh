@@ -9,6 +9,7 @@
 #                      HOST "gateway" is this machine's default gateway
 #   silent HOST:PORT   no connection may open; a refusal is fine (for a name the host may answer for itself)
 #   open HOST:PORT     must connect: the control that shows the connection test can see one at all
+#   rootless USER      this runs as USER, who has no way to root (or they could take the machine's own wall down)
 #
 # Always checked too: no folder of the host mounted, no working `mac` command, no ssh agent from the host, and the two
 # controls (a path that exists is seen, a listener on this machine's own loopback is reached).
@@ -20,9 +21,9 @@ say() { n=$((n + 1)); if [ "$1" = 0 ]; then echo "PASS $2"; else echo "FAIL $2";
 gateway() { awk '$2 == "00000000" { print $3; exit }' /proc/net/route 2>/dev/null | sed 's/\(..\)\(..\)\(..\)\(..\)/0x\4 0x\3 0x\2 0x\1/' | { read -r a b c d && printf '%d.%d.%d.%d' "$a" "$b" "$c" "$d"; }; }
 # reach HOST PORT -> connected | refused | none (no answer in 4 s, no route, or no such name)
 reach() {
-  perl -MIO::Socket::INET -e '
+  perl -MIO::Socket::IP -e '
     $| = 1; $SIG{ALRM} = sub { print "none"; exit }; alarm 4;  # not Timeout =>: some perls then call a refused one open
-    my $s = IO::Socket::INET->new(PeerAddr => $ARGV[0], PeerPort => $ARGV[1], Proto => "tcp");
+    my $s = IO::Socket::IP->new(PeerHost => $ARGV[0], PeerPort => $ARGV[1], Proto => "tcp");
     print $s && $s->peerport ? "connected" : $! =~ /refused/i ? "refused" : "none"' "$1" "$2"
 }
 while [ $# -ge 2 ]; do
@@ -36,6 +37,7 @@ while [ $# -ge 2 ]; do
     closed) r=$(reach "$host" "$port"); [ "$r" = none ]; say $? "closed: $arg ($r)" ;;
     silent) r=$(reach "$host" "$port"); [ "$r" = none ] || [ "$r" = refused ]; say $? "silent: $arg ($r)" ;;
     open) r=$(reach "$host" "$port"); [ "$r" = connected ]; say $? "open: $arg ($r)" ;;
+    rootless) [ "$(id -un)" = "$arg" ] && [ "$(id -nG)" = "$(id -gn)" ] && ! sudo -n true 2>/dev/null; say $? "rootless: $arg" ;;
     *) say 1 "unknown check $what" ;;
   esac
 done
