@@ -27,7 +27,7 @@ Note: the OpenCode v1 agent schema (`description`, `mode`, `prompt`, `tools`, `p
 `opencode auth|providers|console login|logout|switch` and `opencode mcp auth*` while keeping `opencode mcp auth list|ls`
 allowed. `install/opencode.sh` rewrites `prompt` `{file:...}` to the installed absolute path.
 
-Every role denies AskUserQuestion at launch (`--disallowed-tools`). Claude worker lanes also deny Workflow, ScheduleWakeup and ReportFindings, except tools named in the goal's `keepTools` or `--keep-tools`. The Claude desks deny Workflow and ScheduleWakeup (DECIDE also ListAgents), except tools roles.toml `[keep_tools]` names (#920). Every Claude lane and desk starts without the Artifact tool unless `fleet artifact-tool on` or the lane asks for it (#976). Only route, or an unset `FLEET_ROLE`
+Every role denies AskUserQuestion at launch (`--disallowed-tools`). Claude worker lanes also deny Workflow, ScheduleWakeup and ReportFindings, except tools named in the goal's `keepTools` or `--keep-tools`. The five Claude desks (route, decide, auth, outbox, inbox) deny Workflow and ScheduleWakeup (DECIDE also ListAgents), except tools roles.toml `[keep_tools]` names (#920). Every Claude lane and desk starts without the Artifact tool unless `fleet artifact-tool on` or the lane asks for it (#976). Only route, or an unset `FLEET_ROLE`
 (the human's own shell), may launch, park, stop, reopen or restore lanes.
 The guard, kiro, opencode and agy files also fence the `fleet outbox` verbs that approve, send or record a message to
 a person, and their `tafk` twins (issues #163 and #503). DECIDE may `preview`, `cards` (#835), `approve` and `mark-sent` but not `send`.

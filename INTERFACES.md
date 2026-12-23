@@ -370,7 +370,7 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   (a worker lane: `--disallowed-tools=AskUserQuestion,Workflow,ScheduleWakeup,ReportFindings`, minus any tool in the goal JSON's `keepTools` or `--keep-tools`; roster fields `keepTools` and `blockedTools`; `keepTools` `Artifact` is not in that list, see Artifact tool, #976)
   (a desk: DECIDE adds Workflow, ScheduleWakeup and ListAgents; ROUTE, AUTH, OUTBOX and INBOX add Workflow and ScheduleWakeup. The role's
   settings file also sets the env `SLASH_COMMAND_TOOL_CHAR_BUDGET=3000` on all five, and on DECIDE, OUTBOX and INBOX denies `Agent` and `Task`
-  and sets `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1`. roles.toml `[keep_tools]`, read at every start and reopen, takes the named ones out again, and a launch `--env` for either variable replaces the value in the settings file, #920)
+  and sets `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1`. roles.toml `[keep_tools]`, read at every start and reopen, takes the named ones out again, and a launch `--env` for either variable replaces the value in the settings file. `FLEET_DESK_TRIM=1` in the same env marks it as a desk's own: an ACP lane started from a desk unsets all three, #920)
   (resume: `--resume <id>` and a first prompt if there is a goal file or an explicit resume prompt). Proof: pid by `pgrep -f -- "-n <name> .*<uuid>"`; env from
   `/proc/<pid>/environ` (Linux) or `ps eww -o command= -p <pid>` (macOS) must contain the skip var and lack
   CLAUDE_CODE_CHILD_SESSION; goal mode waits <= 90 s for `Goal set:` in `~/.claude/projects/*/<uuid>.jsonl`.

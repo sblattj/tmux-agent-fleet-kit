@@ -2006,9 +2006,10 @@ cmd_launch() {
   # Each lane gets its own goal file path, so strip an inherited value before applying the lane environment.
   local strip="$STRIP FLEET_GOAL_FILE FLEET_LIFECYCLE_LOCK FLEET_MOVE_STAGE FLEET_MOVE_RESUME"
   # issue #920: a desk's settings env (its short skills listing, its advisor switch) is in the env of the commands it runs,
-  # and an ACP lane starts from its launcher's env, so a lane a desk launches would inherit that desk's trim
-  if [ "$transport" = acp ]; then
-    case ${FLEET_ROLE:-} in route|decide|auth|outbox|inbox) strip="$strip SLASH_COMMAND_TOOL_CHAR_BUDGET CLAUDE_CODE_DISABLE_ADVISOR_TOOL" ;; esac
+  # and an ACP lane starts from its launcher's env, so a lane a desk launches or reopens would inherit that desk's trim.
+  # FLEET_DESK_TRIM, set in the same settings env, says it came from there (a reopen has cleared FLEET_ROLE by now)
+  if [ "$transport" = acp ] && [ -n "${FLEET_DESK_TRIM:-}" ]; then
+    strip="$strip SLASH_COMMAND_TOOL_CHAR_BUDGET CLAUDE_CODE_DISABLE_ADVISOR_TOOL FLEET_DESK_TRIM"
   fi
   [ "$cli" != claude ] || strip="$strip $CLAUDE_CRED_STRIP"  # issue #875
   for k in ${FLEET_STRIP_EXTRA:-}; do
