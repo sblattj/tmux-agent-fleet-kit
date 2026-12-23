@@ -318,6 +318,7 @@ test_outbox_dispatch.py	11.5
 test_outbox_failed_send_keeps_approval.py	11.4
 test_outbox_full_text.py	28.0
 test_outbox_hand_press.py	240.0
+test_outbox_hand_press_answered.py	160.0
 test_outbox_hand_press_open_question.py	115.2
 test_outbox_hand_press_paused.py	44.3
 test_outbox_hand_press_running.py	70.0

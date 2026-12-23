@@ -56,6 +56,14 @@ def text_keys(text):
     return sorted(hashlib.sha256(x.encode("utf-8", "surrogatepass")).hexdigest() for x in plain_forms(text))
 
 
+def read_keys(text, said=False):
+    """Keys that compare a read-back with a text the way hand-sent does (readback_matches), without keeping the words."""
+    jira = ob.living.jira
+    tokens = [jira.text_tokens(x) for x in ([text] if said else jira.told_again(text))]
+    return sorted({*text_keys(text), *(hashlib.sha256(repr(x).encode("utf-8", "surrogatepass")).hexdigest()
+                                       for x in tokens if x)})
+
+
 def remember(binding, text):
     """checked_payloads calls it with each text it read: the preview masks the text and the approval drops it."""
     if binding["bodyHash"] not in _KEYS:
@@ -104,6 +112,37 @@ def same_target(a, b):
 def current(r, m):
     """The same draft ID can be reused for unchanged text in a different chat."""
     return m.get("sha") == r.get("sha") and any(same_target(x, place(m)) for x in r["places"])
+
+
+def pressed(ap, m):
+    """What the human approved on the card that was pressed. `hash` is the draft's own sha, also for a whosaid draft.
+    None when the draft has another card by now: that card names the hold, so nobody knows which one was pressed."""
+    card = card_of(m)
+    if not ap or card and (ob.desk.label(card), card.get("version")) != (ob.desk.tag(ap), ap["version"]):
+        return None
+    return {"hash": ap.get("hash"), "place": place(ap), "attachments": ap.get("attachments") or [],
+            "mentions": ap.get("mentions") or [], "subject": ap.get("subject")}
+
+
+def as_pressed(r, m):
+    """The draft is again exactly what was pressed for this hold: text, chat, files, mentions and subject."""
+    was = r.get("pressed")
+    if not isinstance(was, dict) or not m.get("sha") or m["sha"] != was.get("hash") or not same_target(
+            was.get("place") or {}, place(m)):
+        return False
+    if r.get("read"):  # every read-back has to say this text; the text of a whosaid draft isn't here to compare
+        text = local_text(m)
+        if text is None or not all(set(x) & set(read_keys(text)) for x in r["read"]):
+            return False
+    if not ob.living.local(m):
+        return True  # whosaid's hash covers its pages and mentions
+    try:
+        files = [{"name": os.path.basename(x), "hash": hashlib.sha256(ob.read_attachment(x)).hexdigest()}
+                 for x in m.get("attachments") or []]
+    except (ob.Fail, OSError):
+        return False
+    return (files == was.get("attachments") and list(m.get("mentions") or []) == was.get("mentions")
+            and (m.get("app") != "outlook" or m.get("topic") == was.get("subject")))
 
 
 def matches(row, digest, keys, where):
@@ -299,6 +338,8 @@ def put(d, m, reason, src, digest, attempt=None, since=None, hashes=(), keys=(),
                 row["differs"] = True
             if prior.get("card"):
                 row["card"] = prior["card"]
+            row["pressed"] = prior.get("pressed")  # the card that names the hold; a later approval may not be pressed
+            row["read"] = (prior.get("read") or []) + (row.get("read") or [])
             for target in prior["places"]:
                 if target not in row["places"]:
                     row["places"].append(target)
@@ -473,11 +514,12 @@ def report(d, m, said, verified_text=None, during=None):
     keys = set(text_keys(text)) if text is not None else set()
     if (said or "").strip():
         keys.update(text_keys(said))
+        other["read"] = [read_keys(said, said=True)]
         # Use the same comparison as an approved hand-sent, including rendered links.
         if (during and text is None) or (text is not None and not ob.readback_matches(said, text)[0]):
             other["differs"] = True
     row = put(d, m, "reported", ap or m, m.get("sha"), since=(ap or {}).get("at") or (m.get("sendPreview") or {}).get("at")
-              or m.get("createdAt"), hashes=[(ap or {}).get("bodyHash")], keys=keys, **other)
+              or m.get("createdAt"), hashes=[(ap or {}).get("bodyHash")], keys=keys, pressed=pressed(ap, m), **other)
     if ap and not row["card"]:  # a takeover or a refresh took the card away: the number the human saw still names it
         row["card"] = {"number": ap["number"], "letter": ob.desk.tag(ap)[len(str(ap["number"])):],
                        "version": ap["version"], "at": ap.get("at")}
@@ -660,12 +702,21 @@ def cmd_hold_answer(a):
         if a.answer == NOT_SENT and differs(r, journal):
             raise ob.Fail("hold-answer: OUTBOX read the press of %s back with other words, so something was posted; type sent "
                           "%s, or change the text. Nothing changed" % (a.id, label))
+        was = r.get("pressed")
+        if (a.answer == SENT and same and m["state"] in ob.OPEN and isinstance(was, dict) and was.get("hash") != m["sha"]
+                and not card_of(m)):
+            # The number names the approved text. The draft was edited before the report and has no card of its own.
+            raise ob.Changed("hold-answer: the draft changed after it was shown; show its current card in DECIDE")
         for x in rows:  # one answer for everything this draft's text is held for
             if (x["id"] == a.id and x.get("sha") == r.get("sha") and same_target(x["places"][0], r["places"][0])
                     and status(x, m, journal) == HELD and not (a.answer == NOT_SENT and differs(x, journal))):
                 mark(x, a.answer, by)
                 x.pop("derived", None)
-        changed = same and m["state"] in ob.OPEN
+        # A press reported after an edit: the hold has the edited draft's sha. The draft may be what was pressed again.
+        back = a.answer == SENT and bool(m) and not same and as_pressed(r, m)
+        if back:
+            r["sha"] = m["sha"]  # so `not sent N` finds this hold for the draft it closed
+        changed = (same or back) and m["state"] in ob.OPEN
         host = joined_host(d, m, r) if a.answer == SENT else None
         if host:
             host.setdefault("sentOutside", {}).setdefault(a.id, "unknown")
