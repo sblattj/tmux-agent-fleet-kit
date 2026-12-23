@@ -182,6 +182,8 @@ class Desk(unittest.TestCase):
     def test_c_out_of_time_is_void(self):
         res = self.play([{"via": "pane", "text": "SLOW"}], secs=5)
         self.assertEqual(res["status"], "timeout", res["why"])
+        with open("%s/run-%d/logs/screen-AUTH.txt" % (self.t, self.n)) as f:
+            self.assertTrue(f.read().strip())  # what the desk showed when time ran out
         self.assertEqual(S.score_side(self.sc, res)["verdict"], "void")
 
     def test_d_api_error_is_void(self):

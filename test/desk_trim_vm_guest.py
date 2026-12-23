@@ -285,6 +285,10 @@ class Run:
             else:
                 since = None
             if time.time() > until:
+                for n in names:  # a dialog nobody answered shows only here
+                    if self.pane(n):
+                        _, screen = sh([real_tmux(), "-L", marker()["socket"], "capture-pane", "-p", "-t", self.pane(n)], env=env())
+                        write(os.path.join(self.dir, "logs", "screen-%s.txt" % n), screen)
                 raise Void(status, "%s: %s not idle in time" % (what, ", ".join(n for n in names if not self.idle(n))))
             time.sleep(POLL)
 

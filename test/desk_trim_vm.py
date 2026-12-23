@@ -346,7 +346,7 @@ cd; rm -rf "${HOME:?}/fleet-kit"; mv "$new" "$HOME/fleet-kit"; rm -f "$1"
         self.plan.say("%s: kit %s, %d rule lines taken out" % (self.name, sha[:8], len(step["dropped"])))
 
     def install(self):
-        """What a new user gets: the kit's own installer, plus the two settings a machine nobody watches needs."""
+        """What a new user gets: the kit's own installer, plus the settings a machine nobody watches needs."""
         self.sh('''if [ -d "$2/setup" ]; then cp -R "$2/setup" "$2/setup-id" "$1/%s/" && chown -R %s: "$1/%s"; fi''' % (
             SPACE, USER, SPACE), [self.home, STORE], user="root", what="the setup copy")
         self.sh('''set -e
@@ -363,6 +363,14 @@ agent="$HOME/%s/guest.py"
 python3 "$agent" standins
 if [ -d "$HOME/%s/setup" ]; then python3 "$agent" setup "$HOME/%s/setup"; rm -rf "${HOME:?}/%s/setup"; fi  # first: the installer adds its own to it
 bash "$HOME/fleet-kit/install/claude.sh" --no-desks --no-cdp-toolkit --trust "$HOME/work" < /dev/null
+python3 - "$HOME/.claude.json" <<'E'
+import json, os, sys
+p = sys.argv[1]
+s = json.load(open(p)) if os.path.exists(p) else {}
+s["hasCompletedOnboarding"] = True  # `claude auth login` leaves it out, and a desk then waits at the theme screen
+s.setdefault("theme", "dark")
+json.dump(s, open(p, "w"), indent=1)
+E
 python3 "$agent" keep-base
 cd "$HOME/fleet-kit"; git add -A; git -c user.name=kit -c user.email=kit@example.invalid commit -q --allow-empty -m installed
 printf '%%s' "$1" > "$HOME/%s/kit-id"
