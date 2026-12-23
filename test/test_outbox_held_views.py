@@ -45,6 +45,7 @@ class Views:
         self.assertIn(" HOLD ", v["pane"][0])
         self.assertEqual(v["detail"][-1], "  " + hold)
         self.assertEqual(v["toSend"], 0)
+        self.assertNotIn("type send N in DECIDE to send", v["tmux"])
         told = json.dumps([v["ll"], v["web"], v["pane"], v["detail"], v["text"]["cardWhy"]])
         self.assertNotRegex(told, r"(?<!not )\bsend (1|N)\b")
 
@@ -60,6 +61,35 @@ class HeldViews(Views, Hand):
         self.approved()
         self.expire("a")
         self.press("a", text, rc=1)
+
+    def test_the_opened_card_in_the_info_pane(self):
+        self.held_expired()
+        card = self.fleet("preview", "a", "--card", desk="decide")
+        code = ("import sys, fleet_info_views as v\nview, sub, card = v.OutboxView(), {}, sys.stdin.read()\n"
+                "view.fleet = lambda args: (0, card, '')\nview.open_card('a', sub, {'top': {}})\nview._st = sub\n"
+                "print(sub['card']['way'], view.detail_lines({}, 'a', 120))")
+        done = subprocess.run([sys.executable, "-c", code], input=card, capture_output=True, text=True,
+                              env={**self.env, "PYTHONPATH": str(LIB)})
+        self.assertRegex(done.stdout, r"^held .*may already be posted", done.stderr)
+        self.assertNotIn(":send", done.stdout)
+
+    def test_holds_file_damaged(self):
+        """Nothing goes out then, so no row says to send it; a row without its reason counts as damage too."""
+        self.held_expired()
+        path = self.odir / "holds.json"
+        rows = json.loads(path.read_text())
+        for damage in ("{", json.dumps([{k: v for k, v in r.items() if k != "reason"} for r in rows])):
+            path.write_text(damage)
+            row, = json.loads(self.fleet("ll", "--json", desk="human"))
+            self.assertEqual((row["rec"], row["number"]), ("hold: holds.json can't be read; see fleet outbox status", None))
+            text = json.loads(self.fleet("text", "a", "--json", desk="human"))
+            self.assertIsNone(text["number"])
+            self.assertIn("holds.json", text["cardWhy"])
+
+    def test_a_lane_reads_held(self):
+        self.held_expired()
+        row, = json.loads(self.fleet("ll", "--json", desk="somelane"))
+        self.assertEqual((row["held"], row["rec"]), (True, HOLD))
 
     def test_approval_expired(self):
         self.held_expired()

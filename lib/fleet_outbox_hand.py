@@ -123,6 +123,7 @@ def path():
 
 def row_ok(r):
     return (isinstance(r, dict) and isinstance(r.get("key"), str) and isinstance(r.get("id"), str)
+            and isinstance(r.get("reason"), str)
             and all(isinstance(r.get(k), list) for k in ("hashes", "keys", "places"))
             and bool(r["places"]) and all(isinstance(x, dict) for x in r["places"]) and isinstance(r.get("card"), dict))
 

@@ -583,6 +583,10 @@ def pane_tmux(*args):
     return p.stdout if p.returncode == 0 else None
 
 
+# How fleet_decide_send's card says that the draft's own text may already be posted.
+HELD_CARD = ("OUTBOX started a hand press", "A hand press was read back", "This text may already be posted")
+
+
 class OutboxView(PlainView):
     """Pieces outboxrows (id, channel, target, state with its marker, card number, age) and outboxdetail (draft text,
     state trail, what send does). Issue #683: enter shows the draft's whole card (the one `fleet outbox preview ID
@@ -677,6 +681,8 @@ class OutboxView(PlainView):
                 return ["  copy it by hand, then :sent %s here; esc closes the card" % c["number"]]
             if c["way"] == "hold":  # issue #1047: approve refuses this card
                 return ["  it can't be sent yet: esc closes the card, enter shows a new one"]
+            if c["way"] == "held":  # issue #1041: only the human's answer ends it
+                return ["  it may already be posted: answer the question on the card here; esc closes the card"]
             return ["  :send %s sends this exact version once (OUTBOX sends it); esc closes the card" % c["number"],
                     "  j/k scroll the card, w %s" % ("cuts long lines at the edge" if sub.get("wrap", True) else
                                                      "wraps long lines")]
@@ -862,7 +868,8 @@ class OutboxView(PlainView):
         first = lines[0] if lines else ""
         sub["card"] = {"id": mid, "number": last[1], "version": last[3], "lines": lines,
                        "way": "copy" if "copy" in first.lower() or "unclear" in first.lower() else
-                       "hold" if any(ln.startswith("It can't be sent yet;") for ln in lines) else "send"}
+                       "hold" if any(ln.startswith("It can't be sent yet;") for ln in lines) else
+                       "held" if any(ln.startswith(HELD_CARD) for ln in lines) else "send"}
         st["top"][self.name] = 0
         return "card %s: %s" % (last[1], mid)
 

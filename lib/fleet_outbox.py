@@ -1520,7 +1520,7 @@ def lane_row(m, x, viewer):
     owner = m.get("from")
     mine = bool(viewer) and owner == viewer
     row.update(owner=owner, age=x["age"], flags=x["flags"], mine=mine, line=x["line"] if mine else "", text=None,
-               rec=x.get("rec", ""), snoozedUntil=x.get("snoozedUntil"))
+               rec=x.get("rec", ""), snoozedUntil=x.get("snoozedUntil"), held=bool(x.get("held")))
     if mine and living.local(m):
         try:
             with open(body_path(m["id"]), encoding="utf-8") as f:
@@ -1635,7 +1635,7 @@ def add_recs(rs, more):
     try:
         holds = [] if None in blocked else hand.listed({m["id"]: m for m in rs}, approvals)
     except Exception:
-        holds = []
+        holds = None
     for m, x in zip(rs, more):
         x["snoozedUntil"] = snooze.until(m)
         try:
@@ -1643,12 +1643,14 @@ def add_recs(rs, more):
         except Exception:  # whatever is wrong with this draft, the others still get their rec
             entry = {"state": "unreadable"}
         if entry:
-            desk.put_holds([entry], [h for h in holds if h["id"] == m["id"]] if entry.get("id") else [])
+            desk.put_holds([entry], [h for h in holds or [] if h["id"] == m["id"]] if entry.get("id") else [])
         x["held"] = bool(entry and entry.get("held")) and m.get("state") in OPEN
         x["rec"] = rec_line(m, entry, x.get("flags") or [])
+        if holds is None and m.get("state") in OPEN:  # nothing goes out until the file is right again
+            x["rec"] = "hold: holds.json can't be read; see fleet outbox status"
         try:
             known = None not in blocked and m["id"] not in blocked  # can't tell whether its send was used: no number
-            x["number"] = numbers.current_label(m, numbers.last_of(m["id"], m, last)) if known and not x["held"] else None
+            x["number"] = numbers.current_label(m, numbers.last_of(m["id"], m, last)) if known and holds is not None and not x["held"] else None
         except Exception:
             x["number"] = None
 

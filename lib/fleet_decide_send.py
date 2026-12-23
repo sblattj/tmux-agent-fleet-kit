@@ -127,7 +127,7 @@ def require_shown(mid, version):
         d = ob.load_ledger()
         m = ob.get(d, mid)
         ob.hand.check_combination(d, m, "approve")
-        gone = (m.get("sendPreview") or {}).get("version") != version or m["state"] not in READY
+        gone = m["state"] in ob.OPEN and ((m.get("sendPreview") or {}).get("version") != version or m["state"] not in READY)
         held = ob.hand.own(d, m) if gone else None
         if held:  # a new card can't answer whether the text was posted
             raise ob.Fail("approve: " + ob.hand.told(held, d, ob.hand.journal_rows()))
