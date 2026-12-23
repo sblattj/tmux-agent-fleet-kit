@@ -232,9 +232,17 @@ jq '.ACT.status = "parked"' "$R" > "$R.t" && mv "$R.t" "$R"
 out4=$("$FLEET" restore --dry-run --no-proof 2>&1)
 t "control: parked ACT without the marker is skipped" bash -c 'printf "%s\n" "$1" | grep -q "^ACT  skip  status parked"' _ "$out4"
 
-# ---- (7) role guard: a worker may not run restore
+# ---- (7) role guard: a worker may read the plan (issue #1053: that whole command and nothing more), never run it
 out5=$(FLEET_ROLE=worker "$FLEET" restore --dry-run 2>&1); rc=$?
+t "FLEET_ROLE=worker restore --dry-run is allowed" test $rc -eq 0 || printf '%s\n' "$out5"
+t "and shows the plan" bash -c 'printf "%s\n" "$1" | grep -q "^ACT  skip  status parked"' _ "$out5"
+out5=$(FLEET_ROLE=worker "$FLEET" restore --dry-run --no-proof 2>&1); rc=$?
+t "with any other option it is refused" test $rc -ne 0
+before=$(jq -S . "$R")
+out5=$(FLEET_ROLE=worker "$FLEET" restore --no-proof 2>&1); rc=$?
 t "FLEET_ROLE=worker restore is refused" test $rc -ne 0
+t "and says which roles may" bash -c 'printf "%s\n" "$1" | grep -qi "role"' _ "$out5"
+eq "and the list of lanes is unchanged" "$before" "$(jq -S . "$R")"
 t "control: no role may run restore --dry-run" test -n "$dry"
 
 # ---- (8) fleet stop ends a CLI that ignores SIGHUP (stuck at a startup dialog), so the name can launch again
