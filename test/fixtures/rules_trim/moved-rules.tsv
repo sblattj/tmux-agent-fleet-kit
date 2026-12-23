@@ -17,7 +17,7 @@ old_line	old_phrase	to_file	phrase
 10	never launch or park lanes yourself	rules/AGENTS.fleet.md	New work, a scope change, or a launch or park request goes through {{ROUTE}}; never launch or park lanes yourself
 11	**AUTH** owns every login and auth problem. **OUTBOX** owns every message to people the fleet drafts	rules/AGENTS.fleet.md	**AUTH** owns every login and auth problem. **OUTBOX** owns every message to people the fleet drafts
 11	reports to {{DECIDE}} only, and never sends, replies or moves anything	rules/AGENTS.fleet.md	read-only, reports to {{DECIDE}} only, and never sends, replies or moves anything
-11	a reply is a draft for OUTBOX	skills/fleet-rules-detail/inbox.md	A reply is a draft for OUTBOX; INBOX never sends, replies or moves anything
+11	a reply is a draft for OUTBOX	rules/AGENTS.fleet.md	never sends, replies or moves anything (a reply is a draft for OUTBOX)
 12	are retired in 1.0: no new lane takes their names; a message to one goes to the desk that took over	rules/AGENTS.fleet.md	are retired in 1.0: no new lane takes their names; a message to one goes to the desk that took over
 12	a lane posts only on {{HUMAN}}'s yes and never merges	rules/AGENTS.fleet.md	a PR lane (pr-loop, shared or own) posts only on {{HUMAN}}'s yes and never merges
 12	live calls to INBOX ({{DECIDE}} while INBOX is off)	skills/fleet-rules-detail/SKILL.md	live calls to INBOX (DECIDE while INBOX is off); lessons of answered calls to DECIDE; browser work to worker lanes
@@ -28,7 +28,7 @@ old_line	old_phrase	to_file	phrase
 16	one short plain sentence, no jargon or ids	rules/AGENTS.fleet.md	with a `summary` of one short plain sentence, no jargon or ids
 17	The launcher disallows interactive ask-the-user tools in every session	rules/AGENTS.fleet.md	Interactive ask-the-user tools are off in every session
 17	recommended option first, each item standalone; keep working on everything not depending on the answer	rules/AGENTS.fleet.md	Keep working on everything not depending on the answer
-18	nothing is "waiting on {{HUMAN}}" or "left for {{HUMAN}}"	rules/AGENTS.fleet.md	nothing is "waiting on {{HUMAN}}" or "left for {{HUMAN}}"; no report says "nothing left for you"
+18	nothing is "waiting on {{HUMAN}}" or "left for {{HUMAN}}"	rules/AGENTS.fleet.md	nothing is "waiting on {{HUMAN}}" or "left for {{HUMAN}}" (anything needing {{HUMAN}} is already a {{DECIDE}} item); no report says "nothing left for you"
 21	Write a living goal file	skills/fleet-rules-detail/SKILL.md	Write a living goal file (`fleet-goal new <goal.json>
 21	validate it (`fleet-goal check <goal.json>`)	rules/AGENTS.fleet.md	on the condition built from a goal file that `fleet-goal check` passed
 21	`--needs monitor` for the Claude-only Monitor tool	skills/fleet-rules-detail/SKILL.md	`--needs monitor` for the Claude-only Monitor tool
@@ -55,7 +55,7 @@ old_line	old_phrase	to_file	phrase
 33	A live-lane cap queues extra items as their own waiting lanes, never one lane	skills/fleet-rules-detail/route.md	A live-lane cap queues extra items as their own waiting lanes, never one lane
 34	parks a worker lane when its goal is achieved or stopped over 10 minutes	rules/AGENTS.fleet.md	parks a worker lane when its goal is achieved, stopped over 10 minutes, or ends on `fleet-goal wait`
 34	stays while it works a PR that waits on us	rules/AGENTS.fleet.md	A pr-loop lane stays while it works a PR that waits on us (`fleet tick`: `keep-pr-loop`), until its goal ends on such a wait
-34	ends with `fleet-goal wait <goal.json> --on ROUTE --reason "<what>"`	rules/AGENTS.fleet.md	ends with `fleet-goal wait <goal.json> --on ROUTE --reason "<what>"`: {{ROUTE}} parks it, any message reopens it, but only {{ROUTE}}'s go re-arms its goal
+34	ends with `fleet-goal wait <goal.json> --on ROUTE --reason "<what>"`	rules/AGENTS.fleet.md	ends with `fleet-goal wait <goal.json> --on ROUTE --reason "<what>"`: {{ROUTE}} parks it, any message reopens it, but only a message from {{ROUTE}} re-arms its goal
 35	reopens it, then delivers	rules/AGENTS.fleet.md	reopens it, then delivers; if the reopen fails the message stays in the inbox
 38	the `peer_inbox` is the record; native channels only wake	rules/AGENTS.fleet.md	`peer_inbox` is the record
 39	never a guessed clock time	rules/AGENTS.fleet.md	time `peer_inbox` prints, never a guessed clock time
