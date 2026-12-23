@@ -123,8 +123,7 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
                          # in a row and no file change tells ROUTE and DECIDE; it never stops the lane
 
   [idle_compact]         # issue #1062: compact a session once after it sat idle this long; a role not named is off
-  worker = "45m"         # all lanes; a desk by its role (route, decide, auth, ...); at least 5m, or "off"
-  decide = "1h"
+  worker = "50m"         # all lanes (or a desk by its role, not recommended); 5m to 55m, or "off"
 
   [idle_compact_min_context]  # the smallest context worth it, in tokens: a role, worker, or default
   default = 100000       # kit default 100000; at least 10000
@@ -175,6 +174,7 @@ KIT_WAKE = {"inbox": "cron:15m"}
 TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli", "compact", "local_models", "cache", "burn",
           "mcp_deny", "compact_loop", "idle_compact", "idle_compact_min_context")
 IDLE_COMPACT_LEAST = 300          # issue #1062: seconds; under it a lane between two messages would be compacted
+IDLE_COMPACT_MOST = 3300
 KIT_IDLE_COMPACT_CONTEXT = 100000 # tokens
 # issue #915: [burn], fleet burn's opt-in dollar estimate (off by default: tokens only). lib/fleet_burn.py reads it
 BURN_KEYS = ("dollars", "price_multiplier", "daily_cap_usd")
@@ -770,15 +770,16 @@ def compact_loop_limit(settings=None, key="limit"):
 
 
 def _validate_idle_compact(doc, s):
-    """issue #1062: [idle_compact] ROLE = a duration from 5m, or "off"; [idle_compact_min_context] ROLE|default = tokens."""
+    """issue #1062: [idle_compact] ROLE = a duration from 5m to 55m, or "off"; [idle_compact_min_context] ROLE|default = tokens."""
     if "idle_compact" in doc:
         t = doc["idle_compact"]
         _role_keys(t, "idle_compact", ROLES)
         if "default" in t:  # each role is switched on by name
             raise RolesError(t["default"][1], "idle_compact.default", "a role name (there is no default: name each role)")
         for k, (v, n) in t.items():
-            if v != "off" and (duration_secs(v) or 0) < IDLE_COMPACT_LEAST:
-                raise RolesError(n, "idle_compact.%s" % k, "a duration of at least 5m (45m, 2h) or \"off\"")
+            if v != "off" and not IDLE_COMPACT_LEAST <= (duration_secs(v) or 0) <= IDLE_COMPACT_MOST:
+                raise RolesError(n, "idle_compact.%s" % k, "a duration from 5m to 55m (50m is a good one; a prompt cache is "
+                                 "gone after an hour at best, and a compact after that costs more than it saves) or \"off\"")
         s["idle_compact"] = {k: v for k, (v, _) in t.items()}
     if "idle_compact_min_context" in doc:
         t = doc["idle_compact_min_context"]

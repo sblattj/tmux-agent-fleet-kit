@@ -31,7 +31,7 @@ import fleet_schedule as sch  # noqa: E402
 
 COMPACTOR = os.path.join(HERE, "stubs", "compactor")
 ON = '[idle_compact]\nworker = "45m"\n'
-HOURS2 = 7200
+IDLE = 3400  # seconds: past the 45m of ON, and its prompt cache is still there
 
 
 def iso(at):
@@ -93,7 +93,7 @@ class Case(unittest.TestCase):
                 "agy": os.path.join(b, "agy", "antigravity-cli", "brain", sid, ".system_generated", "logs",
                                     "transcript.jsonl")}[cli]
 
-    def ready(self, name="idle", cli="claude", stub=None, ago=HOURS2, saved=3600, **kw):
+    def ready(self, name="idle", cli="claude", stub=None, ago=IDLE, saved=3000, **kw):
         """A lane whose last work is AGO seconds back and whose goal file was written SAVED seconds back."""
         role = kw.pop("role", "worker")
         sid = "%08d-0000-4000-8000-000000000000" % (len(self.box.roster()) + 1)
@@ -131,9 +131,9 @@ class Case(unittest.TestCase):
         """ready() for OpenCode v1: its real idle screen, and a server that answers for it."""
         os.environ["XDG_DATA_HOME"] = os.path.join(self.box.root, "data")
         self.put("oc-desk.json", screen)
-        self.messages(time.time() - HOURS2)
+        self.messages(time.time() - IDLE)
         goal = self.put("idle.goal.json", {})
-        os.utime(goal, (time.time() - 3600,) * 2)
+        os.utime(goal, (time.time() - 3000,) * 2)
         with contextlib.closing(socket.socket()) as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
@@ -237,10 +237,12 @@ class Off(Case):
         self.assertTrue(sch.due("idle-compact", time.time() + 1e6))
 
     def test_bad_values_are_refused(self):
-        for bad in ('worker = "1m"', 'worker = 45', 'default = "45m"', 'nobody = "45m"'):
+        for bad in ('worker = "1m"', 'worker = "56m"', 'worker = "2h"', 'worker = 45', 'default = "45m"', 'nobody = "45m"'):
             self.setting("[idle_compact]\n%s\n" % bad)
             self.assertTrue(roles.load(warn=False)[2], bad)
             self.assertEqual(roles.idle_compact_roles(), [], bad)
+        self.setting('[idle_compact]\nworker = "55m"\n')
+        self.assertEqual(roles.idle_compact("worker"), (3300, 100000))
         self.setting(ON + "[idle_compact_min_context]\nworker = 50000\ndefault = 90000\n")
         self.assertIsNone(roles.load(warn=False)[2])
         self.assertEqual(roles.idle_compact("worker"), (2700, 50000))
@@ -367,10 +369,25 @@ class Compacts(Case):
     def test_new_work_allows_the_next_one(self):
         f = self.run_one("claude")
         self.add(f, rows_of("claude", time.time() + 1))
-        with mock.patch.object(ic.time, "time", lambda real=time.time: real() + HOURS2):
+        with mock.patch.object(ic.time, "time", lambda real=time.time: real() + IDLE):
             os.utime(self.box.roster()["idle"]["goalFile"], (time.time() + 5,) * 2)
             entry = self.box.roster()["idle"]
             self.assertIsNone(ic.why_not("idle", entry, ic.facts()["idle"], (2700, 100000))[0])
+
+    def test_the_size_it_came_back_at_is_kept_once(self):
+        f = self.run_one("claude")
+        sid = self.box.roster()["idle"]["session_id"]
+        rec = ic.record("idle", sid)
+        ic.write_record("idle", dict(rec, quiet=time.time()))
+        self.status(sid, "idle", -5)  # it did something after that
+        self.cmd("tick")
+        self.assertNotIn("back", ic.record("idle", sid), "there was no model call yet")
+        for used in (62000, 70000):
+            self.add(f, rows_of("claude", time.time(), tokens=used))
+            self.cmd("tick")
+            self.assertEqual(ic.record("idle", sid)["back"], 62000)
+        with open(os.path.join(self.box.state, "log", "fleet.log")) as fh:
+            self.assertEqual(fh.read().count("came back at 62,000 tokens (150,000 before the compact)"), 1)
 
     def test_one_session_a_run(self):
         a, b = self.ready("one"), self.ready("two")
@@ -444,7 +461,7 @@ class Compacts(Case):
         f = self.ready(cli="codex")
         was = ic.facts()["idle"]["lastActive"]
         self.cmd("tick")
-        self.assertGreater(os.stat(f).st_mtime, was + 3600)
+        self.assertGreater(os.stat(f).st_mtime, was + 3000)
         self.assertEqual(ic.facts()["idle"]["lastActive"], was)
         end = ic.record("idle", self.box.roster()["idle"]["session_id"])["quiet"]
         os.utime(f, (end + 5, end + 5))  # real work after it counts again
@@ -525,11 +542,11 @@ class Skips(Case):
         self.skipped("runs another session")
 
     def test_open_turn(self):
-        self.status(self.sid, "busy", HOURS2)
+        self.status(self.sid, "busy", IDLE)
         self.skipped("in the middle of a turn")
 
     def test_dialog(self):
-        self.status(self.sid, "waiting", HOURS2)
+        self.status(self.sid, "waiting", IDLE)
         self.skipped("a question or permission prompt is open")
 
     def test_unknown_turn(self):
@@ -537,7 +554,7 @@ class Skips(Case):
         self.skipped("can't tell whether a turn runs")
 
     def test_background_command(self):
-        self.status(self.sid, "shell", HOURS2)
+        self.status(self.sid, "shell", IDLE)
         self.skipped("a background command or Monitor runs")
 
     def test_unread(self):
@@ -597,15 +614,62 @@ class Skips(Case):
         self.skipped("already compacted since its last work")
 
     def test_context_unknown(self):
-        jsonl(self.f, rows_of("claude", time.time() - HOURS2)[:1])
+        jsonl(self.f, rows_of("claude", time.time() - IDLE)[:1])
         self.skipped("context size can't be read")
 
     def test_small_context(self):
         self.setting(ON + "[idle_compact_min_context]\nworker = 160000\n")
         self.skipped("context 150,000 tokens, under 160,000")
 
+    def test_prompt_cache_gone(self):
+        """However long ago it was: a compact now costs more than it saves."""
+        at = time.time() - 3700
+        jsonl(self.f, rows_of("claude", at))
+        self.status(self.sid, "idle", 3700)
+        self.skipped("its prompt cache is gone")
+
+    def typed_by(self, text, **more):
+        return dict({"type": "user", "timestamp": iso(time.time() - IDLE), "message": {"role": "user", "content": text}}, **more)
+
+    def said(self, text):
+        return {"type": "assistant", "timestamp": iso(time.time() - IDLE), "message": {
+            "role": "assistant", "content": [{"type": "text", "text": text}]}}
+
+    def test_inbox_item_not_dealt_with(self):
+        self.add(self.f, [self.typed_by([{"type": "tool_result", "tool_use_id": "t2", "content": [{
+            "type": "text", "text": "[sent 2026-01-02T03:04:05Z, 2m ago] from ROUTE: Q12 is a yes, and look at #77"}]}])])
+        self.skipped("its last inbox read named #77, q12")
+        self.add(self.f, [self.said("Took Q12. Q120 and #771 are others.")])
+        self.skipped("its last inbox read named #77, and")
+        self.add(self.f, [self.said("#77 is done.")])
+        self.assertIsNone(self.why())
+
+    def test_standing_instruction(self):
+        self.add(self.f, [self.typed_by("[fleet] always run peer_inbox", origin={"kind": "human"}),
+                          self.typed_by("never mind this", origin={"kind": "task-notification"})])
+        self.assertIsNone(self.why())
+        self.add(self.f, [self.typed_by("From now on, paint fences teal", origin={"kind": "human"})])
+        self.skipped("someone typed a standing instruction")
+
+    def test_standing_instruction_typed_during_a_turn(self):
+        self.add(self.f, [{"type": "attachment", "timestamp": iso(time.time() - IDLE), "attachment": {
+            "type": "queued_command", "commandMode": "prompt", "origin": {"kind": "human"}, "prompt": "never paint gates"}}])
+        self.skipped("someone typed a standing instruction")
+
+    def test_last_text_is_a_question(self):
+        self.add(self.f, [self.said("Teal or **grey?**")])
+        self.skipped("its last text ends in a question")
+        self.add(self.f, [self.said("Grey it is.")])
+        self.assertIsNone(self.why())
+
+    def test_a_native_message_is_work(self):
+        self.add(self.f, [dict(self.typed_by("Another session sent a message", origin={"kind": "peer"}, isMeta=True),
+                               timestamp=iso(time.time() - 600))])
+        os.utime(self.box.roster()["idle"]["goalFile"])
+        self.skipped("idle for 10m of 45m")
+
     def test_state_not_saved(self):
-        os.utime(self.box.roster()["idle"]["goalFile"], (time.time() - HOURS2 - 600,) * 2)
+        os.utime(self.box.roster()["idle"]["goalFile"], (time.time() - IDLE - 600,) * 2)
         self.skipped("older than its last work")
         p = self.put("handoff/idle.md", "Was: idle\nYou are taking over")  # the kit's own excerpt proves nothing
         self.skipped("older than its last work")
@@ -614,7 +678,7 @@ class Skips(Case):
 
     def test_a_passed_goal_wait_counts_as_saved(self):
         goal = self.box.roster()["idle"]["goalFile"]
-        old = time.time() - HOURS2 - 600
+        old = time.time() - IDLE - 600
         os.utime(goal, (old, old))
         mark = {"lane": "idle", "goal": goal, "goalMtime": os.stat(goal).st_mtime}
         self.put("goal-wait/idle.json", dict(mark, goalMtime=old - 60))  # the goal file was edited after that wait
@@ -772,6 +836,73 @@ class LastLook(Case):
             ic.compact("idle", (2700, 100000))
         self.assertEqual(cleared, [True])
         self.assertNotIn("/compact", self.screen())
+
+
+def in_chat(cli, who, text):
+    """One row per CLI, in its own shape: a tool's output ("tool"), a prompt ("user") or an answer ("text")."""
+    if cli == "claude":
+        body = {"tool": [{"type": "tool_result", "tool_use_id": "x", "content": text}], "user": text,
+                "text": [{"type": "text", "text": text}]}[who]
+        return {"type": "assistant" if who == "text" else "user", "timestamp": iso(100), "origin": {"kind": "human"},
+                "message": {"content": body}}
+    if cli == "codex":
+        if who == "tool":
+            return {"type": "response_item", "timestamp": iso(100), "payload": {
+                "type": "custom_tool_call_output", "output": [{"type": "input_text", "text": text}]}}
+        return {"type": "event_msg", "timestamp": iso(100), "payload": {"type": "item_completed", "item": {
+            "type": "UserMessage" if who == "user" else "AgentMessage", "content": [{"type": "text", "text": text}]}}}
+    if cli == "codex-old":
+        return {"type": "event_msg", "timestamp": iso(100), "payload": {
+            "tool": {"type": "function_call_output", "output": text}, "user": {"type": "user_message", "message": text},
+            "text": {"type": "agent_message", "message": text}}[who]}
+    if cli == "kiro":
+        return {"timestamp": iso(100), "payload": {
+            "type": {"tool": "tool_result", "user": "user", "text": "assistant"}[who], "content": text}}
+    if cli == "agy":
+        kind, body = {"tool": ("GENERIC", "Created At: x\n" + text), "text": ("PLANNER_RESPONSE", text),
+                      "user": ("USER_INPUT", "<USER_REQUEST>\n%s\n</USER_REQUEST>" % text)}[who]
+        return {"type": kind, "created_at": iso(100), "content": body}
+    part = {"type": "tool", "tool": "x", "state": {"output": text, "input": {}}} if who == "tool" else \
+        {"type": "text", "text": text}
+    return {"info": {"role": "user" if who == "user" else "assistant", "time": {"created": 100000}}, "parts": [part]}
+
+
+class Chat(unittest.TestCase):
+    """What only the conversation holds, read from each CLI's own rows."""
+
+    def test_every_cli(self):
+        readers = dict(ic.READERS, opencode=ic.opencode)
+        readers["codex-old"] = ic.codex
+        for cli, reader in readers.items():
+            def got(*rows, r=reader, c=cli):
+                return ic.measure(r([in_chat(c, *row) for row in rows]))
+            with self.subTest(cli):
+                mail = ("tool", "[sent 2026-01-02T03:04:05Z, 2m ago] from ROUTE: see Q12")
+                self.assertEqual(got(mail)["refs"], {"q12"})
+                self.assertEqual(got(mail, ("text", "Q12 is in"))["refs"], set())
+                self.assertEqual(got(("tool", "Q12 in some file"))["refs"], set())
+                self.assertTrue(got(("user", "always ask first"))["rule"])
+                self.assertGreater(got(("user", "always ask first"))["work"], 0)
+                self.assertFalse(got(("user", "ask first"))["rule"])
+                self.assertFalse(got(("user", "[fleet] message from ROUTE: always read it"))["rule"])
+                self.assertFalse(got(("tool", "always ask first"))["rule"])
+                self.assertTrue(got(("text", "Which one?"))["asks"])
+                self.assertFalse(got(("text", "Which one?"), ("text", "This one."))["asks"])
+
+    def test_a_call_names_an_item(self):
+        rows = [in_chat("claude", "tool", "[sent 2026-01-02T03:04:05Z, 2m ago] from ROUTE: see Q12")]
+        self.assertEqual(ic.measure(ic.claude(rows + rows_of("claude", 100, command="desk.sh take Q12")))["refs"], set())
+
+    def test_opencode_message_that_came_as_a_prompt(self):
+        got = ic.measure(ic.opencode([in_chat("opencode", "user", "[fleet message from ROUTE] always see Q12")]))
+        self.assertEqual((got["refs"], got["rule"]), ({"q12"}, False))
+
+    def test_a_compact_starts_over(self):
+        rows = [in_chat("claude", "tool", "[sent 2026-01-02T03:04:05Z, 2m ago] from ROUTE: see Q12"),
+                in_chat("claude", "user", "always ask first"), in_chat("claude", "text", "Which one?"),
+                {"type": "system", "subtype": "compact_boundary", "timestamp": iso(200)}]
+        got = ic.measure(ic.claude(rows))
+        self.assertEqual((got["refs"], got["rule"], got["asks"]), (set(), False, False))
 
 
 class Kinds(unittest.TestCase):

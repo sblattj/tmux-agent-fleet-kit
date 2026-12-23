@@ -19,7 +19,11 @@ One try per idle spell, whatever comes of it: $FLEET_STATE/idle-compact/NAME.jso
 holds until new work shows up. It also keeps when our compacts ran, so the compaction-loop check (#975) leaves them out,
 and the session's last activity before ours, so a compact does not make an idle session look active to fleet tick.
 
-A keep-warm turn could use the same rules and the same one-per-spell record; there is none here.
+Three more things live only in the conversation and fade in a summary, so each is a reason to skip: an item of the last
+inbox read that the session never named afterwards, a standing instruction a person typed since the last compact, and a
+last text that ends in a question. All three are matched on words, so they catch the usual cases, not every one.
+
+A compact pays only while the prompt cache still holds the context (an hour at best): later it costs more than it saves.
 """
 import argparse
 import fcntl
@@ -46,6 +50,7 @@ CLIS = ("claude", "codex", "opencode", "kiro", "agy")
 KIRO_WINDOW = 200000   # Kiro writes only a percentage. Its models have at least this window, so this never reads high
 HUMAN_QUIET = 60       # seconds without a key from someone looking at the pane
 WAIT = 600             # as park's COMPACT_WAIT
+CACHE = 3600           # seconds a prompt cache lives at best
 SETTLE = 20            # seconds for the session to be back at its prompt after the compact
 # calls that only tell someone, or look: what they carry is on disk or in the other session already
 OUTGOING = re.compile(r"(?:^|__|[_.])(?:SendMessage|peer_send|peer_list|ToolSearch)$")
@@ -59,6 +64,11 @@ OWN_COMMAND = re.compile(r"<command-name>\s*/?(?:compact|goal)\s*</command-name>
 WROTE = re.compile(r"^\s*(?:OK|GATE)\b", re.M)  # what a desk command that wrote prints
 FAILED = re.compile(r"^\s*(?:FAIL|ERROR|Exit code|usage)\b", re.M | re.I)
 UNFINISHED = "did not finish"
+INBOX = re.compile(r"\[sent \S+Z\b[^\]\n]*\] from |^\s*\[fleet message from ")  # a message as peer_inbox prints or OpenCode gets it
+KIT_TEXT = re.compile(r"^\s*(?:\[fleet\b|\(fleet:|/goal\b|<(?:command-|local-command-|task-notification|codex_internal))")
+STANDING = re.compile(r"\b(?:from now on|going forward|always|never|every time|whenever|stop (?:asking|sending|doing|showing)"
+                      r"|don.t ever|by default|in (?:the )?future)\b", re.I)
+REF = re.compile(r"\bq\d{2,4}\b|#\d{2,5}\b|\br\d{1,3}\b|\b[a-z][a-z0-9]+(?:-[a-z0-9]+){2,}\b")  # an id or a lane's name
 
 
 # ---------------------------------------------------------------- what a transcript says
@@ -81,9 +91,16 @@ def own(text):
     return bool(OWN_TEXT.match(text) or text.lstrip().startswith("<command-") and OWN_COMMAND.search(text))
 
 
+def words(text, human=True):
+    """[("inbox", text)] for a message of another session, [("human", text)] for what a person typed, else []."""
+    if INBOX.search(text):
+        return [("inbox", text)]
+    return [("human", text)] if human and not own(text) and not KIT_TEXT.match(text) else []
+
+
 def claude(rows):
     """("in", at) something came in, ("call", at, tool, input[, id]), ("result", id, whether it says it wrote),
-    ("context", tokens), ("compact", at): oldest first."""
+    ("context", tokens, at), ("compact", at), ("text", what the session said), and words(): oldest first."""
     for r in rows:
         at = cl.epoch(r.get("timestamp") or 0)
         if r.get("type") == "system" and r.get("subtype") == "compact_boundary":
@@ -93,7 +110,15 @@ def claude(rows):
             if r.get("operation") == "enqueue" and not own(text_of(r.get("content"))):
                 yield "in", at
             continue
-        if r.get("isSidechain") is True or r.get("isMeta") is True or r.get("isCompactSummary") is True:
+        origin = table(r.get("origin")).get("kind")
+        if r.get("isSidechain") is True or r.get("isCompactSummary") is True:
+            continue
+        if r.get("type") == "attachment":  # typed or sent while a turn ran
+            a = table(r.get("attachment"))
+            if a.get("type") == "queued_command":
+                yield from words(text_of(a.get("prompt")), table(a.get("origin")).get("kind") == "human")
+            continue
+        if r.get("isMeta") is True and origin != "peer":
             continue
         m = table(r.get("message"))
         body = m.get("content")
@@ -102,8 +127,10 @@ def claude(rows):
             u = table(m.get("usage"))
             used = sum(cl.num(u.get(k)) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
             if used:
-                yield "context", used
+                yield "context", used, at
             for b in blocks:
+                if b.get("type") == "text":
+                    yield "text", str(b.get("text") or "")
                 if b.get("type") == "tool_use":
                     yield "call", at, b.get("name"), b.get("input"), b.get("id")
         elif r.get("type") == "user":
@@ -112,8 +139,15 @@ def claude(rows):
                 said = text_of(b.get("content"))
                 yield "result", b.get("tool_use_id"), bool(b.get("is_error") is not True and WROTE.search(said)
                                                            and not FAILED.search(said))
+                yield from words(said, False)
             if not results and not own(text_of(body)):
                 yield "in", at
+                yield from words(text_of(body), origin == "human")
+
+
+def came_in(at, text):
+    """A prompt on a CLI that does not say who typed it: whatever is not the kit's counts as a person's."""
+    return [] if own(text) else [("in", at)] + words(text)
 
 
 def codex(rows):
@@ -124,12 +158,22 @@ def codex(rows):
             yield "compact", at
         elif t in ("function_call", "custom_tool_call", "local_shell_call"):
             yield "call", at, p.get("name"), p.get("arguments") or p.get("input") or p.get("action")
-        elif t == "user_message" and not own(str(p.get("message") or "")):
-            yield "in", at
+        elif t in ("function_call_output", "custom_tool_call_output"):
+            yield from words(text_of(p.get("output")), False)
+        elif t == "user_message":  # older versions
+            yield from came_in(at, str(p.get("message") or ""))
+        elif t == "agent_message":
+            yield "text", str(p.get("message") or "")
+        elif t == "item_completed":
+            item = table(p.get("item"))
+            if item.get("type") == "UserMessage":
+                yield from came_in(at, text_of(item.get("content")))
+            elif item.get("type") == "AgentMessage":
+                yield "text", text_of(item.get("content"))
         elif t == "token_count":
             used = cl.num(table(table(p.get("info")).get("last_token_usage")).get("input_tokens"))
             if used:
-                yield "context", used
+                yield "context", used, at
 
 
 def kiro(rows):
@@ -140,12 +184,16 @@ def kiro(rows):
             yield "compact", at
         elif t == "tool_call":
             yield "call", at, p.get("toolName"), p.get("args")
-        elif t == "user" and not own(text_of(p.get("content"))):
-            yield "in", at
+        elif t == "tool_result":
+            yield from words(text_of(p.get("content")), False)
+        elif t == "assistant":
+            yield "text", text_of(p.get("content"))
+        elif t == "user":
+            yield from came_in(at, text_of(p.get("content")))
         elif t == "session_metadata" and p.get("key") == "contextUsage":
             used = cl.num(table(p.get("value")).get("usagePercentage"))
             if used:
-                yield "context", int(used * KIRO_WINDOW / 100)
+                yield "context", int(used * KIRO_WINDOW / 100), at
 
 
 def agy(rows):
@@ -155,14 +203,16 @@ def agy(rows):
             if content.startswith("# Resuming from a compaction"):
                 yield "compact", at
         elif r.get("type") == "USER_INPUT":
-            if not own(re.sub(r"^\s*<USER_REQUEST>\s*", "", content)):
-                yield "in", at
+            yield from came_in(at, re.sub(r"^\s*<USER_REQUEST>\s*", "", content))
         elif r.get("type") == "PLANNER_RESPONSE":
             used = cl.num(r.get("input_tokens")) + cl.num(r.get("cache_read_tokens"))
             if used:
-                yield "context", used
+                yield "context", used, at
+            yield "text", content
             for c in r.get("tool_calls") or []:
                 yield "call", at, table(c).get("name"), table(c).get("args")
+        else:  # a tool's output has a row type of its own per tool
+            yield from words(content, False)
 
 
 def opencode(messages):
@@ -174,6 +224,9 @@ def opencode(messages):
         if info.get("role") == "user":
             if not any(p.get("type") == "compaction" for p in parts):
                 yield "in", at
+                for p in parts:
+                    if p.get("type") == "text" and p.get("synthetic") is not True:
+                        yield from words(str(p.get("text") or ""))
         elif info.get("role") != "assistant":
             continue
         elif info.get("summary") is True:
@@ -181,12 +234,15 @@ def opencode(messages):
                 yield "compact", cl.epoch(clock["completed"])
         else:
             if cl.opencode_used(info):
-                yield "context", cl.opencode_used(info)
+                yield "context", cl.opencode_used(info), at
             for p in parts:
+                if p.get("type") == "text":
+                    yield "text", str(p.get("text") or "")
                 if p.get("type") == "tool":
                     s = table(p.get("state"))
                     yield "call", cl.epoch(table(s.get("time")).get("start") or clock.get("created") or 0), \
                         p.get("tool") or p.get("name"), s.get("input")
+                    yield from words(str(s.get("output") or ""), False)
 
 
 READERS = {"claude": claude, "codex": codex, "kiro": kiro, "agy": agy}
@@ -285,23 +341,47 @@ def kind_of(tool, given):
     return "desk-write" if "desk-write" in seen else "desk-read" if seen else "report"
 
 
+def unnamed(refs, text):
+    """The REFS that TEXT does not name."""
+    text = text.lower()
+    return {r for r in refs if not re.search(r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(r), text)}
+
+
 def measure(events):
     """Epochs of the last work, of the last thing DECIDE has to write down (`owed`: work that is no desk command), of its
     last desk command that writes, and of the last compact; the tokens in the context: 0 right after a compact, None when
-    nothing said it. A desk command counts as one that wrote once its result says so."""
+    nothing said it. A desk command counts as one that wrote once its result says so. `called` is the last model call;
+    `back` the context at the first one after the last compact. Since that compact: `refs`, what the last inbox read named
+    and the session did not name after it; `rule`, a person typed a standing instruction; `asks`, its last text asks."""
     wrote = {}
-    out = {"work": 0.0, "owed": 0.0, "desk": 0.0, "compact": 0.0, "context": None}
+    out = {"work": 0.0, "owed": 0.0, "desk": 0.0, "compact": 0.0, "context": None, "called": 0.0, "back": None,
+           "refs": set(), "rule": False, "asks": False}
     for e in events:
         if e[0] == "context":
-            out["context"] = e[1]
+            out["context"], out["called"] = e[1], max(out["called"], e[2])
+            if out["back"] is None and out["compact"]:
+                out["back"] = e[1]
+            continue
+        if e[0] == "inbox":
+            out["refs"] = set(REF.findall(e[1].lower()))
+            continue
+        if e[0] == "human":
+            out["rule"] = out["rule"] or bool(STANDING.search(e[1]))
+            continue
+        if e[0] == "text":
+            if e[1].strip():
+                out["refs"], out["asks"] = unnamed(out["refs"], e[1]), e[1].rstrip(" \t\r\n*_`\"')").endswith("?")
             continue
         if e[0] == "compact":
             out["compact"], out["context"] = max(out["compact"], e[1]), 0
+            out.update(back=None, refs=set(), rule=False, asks=False)
             continue
         if e[0] == "result":
             if e[2] and e[1] in wrote:
                 out["desk"] = max(out["desk"], wrote[e[1]])
             continue
+        if e[0] == "call" and out["refs"]:
+            out["refs"] = unnamed(out["refs"], json.dumps(e[3]))
         kind = "work" if e[0] == "in" else kind_of(e[2], e[3])
         if kind == "report":
             continue
@@ -471,8 +551,17 @@ def why_not(name, entry, f, limits, held=False, typed=False, dry=False, mine=Non
         return "its context size can't be read", info
     if got["context"] < least:
         return "context %s tokens, under %s" % (cl.tokens(got["context"]), cl.tokens(least)), info
+    if now - got["called"] >= CACHE:
+        return "its last model call is over an hour old, so its prompt cache is gone", info
+    # Keep-warm, if the kit ever gets it, is checked here: a session that is kept warm must not be compacted.
     if not is_saved(name, entry, got):
         return "its goal file or handoff is older than its last work", info
+    if got["refs"]:
+        return "its last inbox read named %s, and it did not since" % ", ".join(sorted(got["refs"])[:3]), info
+    if got["rule"]:
+        return "someone typed a standing instruction since its last compact", info
+    if got["asks"]:
+        return "its last text ends in a question", info
     if mesh.human_active(entry["pane"], HUMAN_QUIET):
         return "someone is at its pane", info
     if not typed:
@@ -624,6 +713,18 @@ def tidy(name, entry):
         pass
 
 
+def came_back(name, entry, f):
+    """Log once how large the context was at the first model call after our compact: what the compact really saved."""
+    rec = record(name, entry.get("session_id"))
+    if rec.get("result") != "compacted" or "back" in rec or (f.get("lastActive") or 0) <= rec["quiet"]:
+        return
+    got = read_session(entry, f)
+    if got and got["back"] and got["compact"] <= rec["quiet"]:
+        write_record(name, dict(rec, back=got["back"]))
+        mesh.log("idle-compact %s: came back at %s tokens (%s before the compact)" % (
+            name, cl.tokens(got["back"]), cl.tokens(rec["context"])))
+
+
 def compact(name, limits):
     """Compact NAME if every rule still holds under its lifecycle lock. (tried, line)."""
     import fleet_move
@@ -742,6 +843,8 @@ def tick():
     for name, entry, _ in rows:
         tidy(name, entry)
     seen = facts()
+    for name, entry, limits in rows:
+        came_back(name, entry, seen.get(name) or {})
     for name, entry, limits in rows:
         if why_not(name, entry, seen.get(name) or {}, limits)[0]:
             continue
