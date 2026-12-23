@@ -65,7 +65,7 @@ Skill picks (`"kind": "skill"`) go through the same rounds: a request, the skill
 
 ## Testing with a person's own setup
 
-`test/desk_trim_setup_copy.py` takes a list of files and copies only those, reduced to what the test needs. Its header has the commands. The order is: `copy`, `check` (0 hits), `plant` (four planted secrets, all caught), `manifest`, and a person or ROUTE reads the list. `copy-in` then takes the sha256 of the list that was approved and refuses anything else. Keep the list and the copy outside the repo.
+`test/desk_trim_setup_copy.py` takes a list of files and copies only those, reduced to what the test needs. Its header has the commands. The order is: `copy`, `check` (0 hits), `plant` (four planted secrets, all caught), `manifest`, and a person or ROUTE reads the list. `manifest` runs the whole check again on the bytes it lists, and gives no list when a file fails. `copy-in` then takes the sha256 of the list that was approved and refuses anything else. Keep the list and the copy outside the repo.
 
 An `@` import of a file that isn't on the list is taken out, and `copy` says so. A file that holds nothing but imports is the exception: its imports take its place, so a chain of files doesn't break halfway.
 

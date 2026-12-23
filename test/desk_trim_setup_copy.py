@@ -4,7 +4,7 @@
     desk_trim_setup_copy.py copy  --list LIST.json --home SRC --vm-home /home/tafk --out DIR [--swaps SWAPS.json]
     desk_trim_setup_copy.py check --out DIR --list LIST.json --scrub CMD [--gitleaks PATH|none] [--vm-home P]
     desk_trim_setup_copy.py plant --out DIR --list LIST.json --scrub CMD --term-file F [--gitleaks PATH|none]
-    desk_trim_setup_copy.py manifest --out DIR              "sha256  size  path" per file, sorted
+    desk_trim_setup_copy.py manifest --out DIR --list LIST.json --scrub CMD [--gitleaks PATH|none] [--vm-home P]
     desk_trim_setup_copy.py verify --out DIR --manifest F   every file matches and nothing else is there
 
 LIST.json is {"items": [{"src", "dest", "kind", ...}], "allowed": [{"dest", "sha256", "reason"}]}; src and dest are
@@ -12,18 +12,31 @@ relative to the home. Kinds: text ("rewriteHome": true), skills, json-keys ("key
 SWAPS.json is [{"dest", "find", "replace"}], same length, done last. Only listed items are written, links are resolved
 and written as regular files, and the REFUSED names below cannot be turned off. A matched value is never printed.
 
-The second pass of check looks for mail addresses, phone numbers, home paths, UUIDs, private key headers, and random
-strings. Random means: 24 or more hex characters at 3.0 bits per character or more; or, in a run of base64 characters
-(both alphabets), any 20 letters and digits in a row at 3.5 bits or more that keep changing between lower case, upper
-case and digit: 7 or more of the 19 steps with 1 digit or more, or 5 or more steps with 3 digits or more if the letters
-are all one case. "allowed" names the sha256 of one value in one file; it does not work for a key header or for a file
-that is not plain UTF-8.
+manifest prints "sha256  size  path" per file, sorted. It first takes its own copy of the bytes in --out, runs the whole
+check on that copy, and prints the rows of that same copy. If the check fails it prints no row, puts the report on
+stderr and exits 1, so a file that changed after an earlier check gets no manifest.
+
+The second pass of check looks for mail addresses, phone numbers, home paths, UUIDs, private key headers, passwords in
+a URL, and random strings. Random means one of these:
+  - 24 or more hex characters at 3.0 bits per character or more, in one piece or as pairs or fours with a separator
+  - in a run of base64 characters (both alphabets), any 20 letters and digits in a row at 3.5 bits or more that keep
+    changing between lower case, upper case and digit: 7 or more of the 19 steps with 1 digit or more, or 5 or more
+    steps with 3 digits or more if the letters are all one case
+  - in such a run, any 20 letters and digits in a row at 3.5 bits or more (3.0 if all one case) where 13 or fewer of
+    the 19 steps (10 or fewer if upper and lower case change places 1 to 5 times) are letter pairs that are common in
+    English words (PAIRS); this is the rule for strings with no digit
+Each line is read as it is and also decoded: backslash escapes, percent codes and HTML codes resolved, odd spaces,
+dashes and letter forms made plain, a line that ends in a backslash joined to the next, and all of these together until
+nothing changes. The keys and strings of a file that parses as JSON or TOML (TOML needs Python 3.11) are read too, and
+such a hit has "value" where the line number would be. "allowed" names the sha256 of one value in one file, in the form
+the file has it; it does not work for a key header or for a file that is not plain UTF-8.
 
 Exit 0 is good, 1 is a refusal or a failed check, 2 is wrong usage. Python 3.9, stdlib only.
 """
 import argparse
 import fnmatch
 import hashlib
+import html
 import json
 import math
 import os
@@ -35,14 +48,26 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
+import urllib.parse
+
+try:
+    import tomllib
+except ImportError:  # before Python 3.11: views() alone resolves the escapes and joins the lines
+    tomllib = None
 
 STUB = "test stub"
 REFUSED = ["agents.work.md", "*credential*", ".claude.json*", "history*", "*.jsonl", "secrets.*", ".env*", "*.pem",
            "*.key", "id_*", "helpers.json", "outbox.json", "inbox.toml", "relay.json", "*relay*key*", "*relay*token*",
-           "*relay*secret*", ".gitleaks.toml", ".gitleaksignore"]
-REFUSED_PARTS = [".ssh", "gh", ".gnupg", ".aws"]
+           "*relay*secret*", ".gitleaks.toml", ".gitleaksignore",
+           ".netrc*", "_netrc", ".npmrc*", ".yarnrc*", ".pypirc*", ".pgpass*", "pgpass.conf", ".my.cnf", ".mylogin.cnf",
+           ".dockercfg", ".s3cfg", ".boto", ".htpasswd", ".vault-token", ".terraformrc", ".curlrc", ".wgetrc",
+           "kubeconfig", "*.kubeconfig", "*.p12", "*.pfx", "*.p8", "*.ppk", "*.jks", "*.keystore", "*.keytab", "*.kdbx",
+           "*.ovpn", ".*history", "*_history", ".histfile", ".lesshst", ".viminfo"]
+REFUSED_PARTS = [".ssh", "gh", ".gnupg", ".aws", ".kube", ".docker", ".azure", ".password-store", ".zsh_sessions"]
+REFUSED_RUNS = [[".local", "state", "fleet"], [".config", "gcloud"]]
 KIND_KEYS = {"text": {"rewriteHome"}, "skills": set(), "json-keys": {"keys"}, "toml-tables": {"keep"}, "mcp": set()}
-VALUE_RULES = ["mail", "phone", "home-path", "uuid", "random", "private-key"]
+VALUE_RULES = ["mail", "phone", "home-path", "uuid", "random", "password", "private-key"]
 TOOL_TIMEOUT = 600
 
 
@@ -55,9 +80,9 @@ class Refuse(Exception):
 def refused_name(rel):
     """The pattern that refuses this path, or None. A skill's own folder name is only held to REFUSED_PARTS."""
     parts = [p.casefold() for p in rel.split("/") if p]
-    for i in range(len(parts) - 2):
-        if parts[i:i + 3] == [".local", "state", "fleet"]:
-            return ".local/state/fleet"
+    for run in REFUSED_RUNS:
+        if any(parts[i:i + len(run)] == run for i in range(len(parts))):
+            return "/".join(run)
     for i, part in enumerate(parts):
         if part in REFUSED_PARTS:
             return part
@@ -625,11 +650,6 @@ def manifest(root):
     return rows
 
 
-def cmd_manifest(a):
-    print("\n".join(manifest(real_folder(a.out))))
-    return 0
-
-
 def cmd_verify(a):
     root, want, problems = real_folder(a.out), {}, []
     for n, line in enumerate(read_text(os.path.realpath(a.manifest), "manifest").split("\n"), 1):
@@ -664,6 +684,21 @@ UUID = re.compile(r"(?<![0-9a-f])[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?![
 HEX = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{24,}(?![0-9A-Za-z])")
 RUN = re.compile(r"[A-Za-z0-9+/_-]{20,}")
 KEY = re.compile("-----BEGIN [A-Z0-9 ]*" + "PRIVATE KEY|PuTTY-User-Key-File-|AGE-SECRET-" + "KEY-1")
+HEX_0X = re.compile(r"(?<![0-9A-Za-z])0[xX][0-9a-fA-F]{24,}(?![0-9A-Za-z])")
+HEX_SPLIT = re.compile(r"(?<![0-9a-z])(?:0x|\\x)?(?:[0-9a-f]{2}(?:(?:[:_. -]|,? ?0x|\\x)[0-9a-f]{2}){11,}"
+                       r"|[0-9a-f]{4}(?:[:_. -][0-9a-f]{4}){5,})(?![0-9a-z])", re.I)
+URL_PASSWORD = re.compile(r"""(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,30}://[^\s/:@"'`<>]*:([^\s/"'`]+)@[\w.-]*""", re.I)
+# not a password: a variable, a mask, a <name> or [name], or a port with a query after it
+NO_PASSWORD = re.compile(r"\$?\{+\w*\}+|\$[A-Z_][A-Z0-9_]*|%s|<[^<>]*>|\[\w*\]|\*+|x+|\.{3}|\d{1,5}[?#].*")
+PIECE = re.compile(r"[A-Za-z0-9]{20,}")
+# the 280 most common letter pairs of an English word list, by first letter: 97 of 100 pairs in words, 41 in random text
+PAIRS = {row[0] + c for row in (
+    "a:bcdefgiklmnprstuvwy b:abeiloru c:acehiklortuy d:adeilnoruy e:abcdefghilmnoprstuvwx "
+    "f:aefiloru g:aeghilnoruy h:aeilortuy i:abcdefgklmnoprstuvz j: k:aei l:adeilmoptuy "
+    "m:abeimopuy n:abcdefgiklmnoprstuvy o:abcdefgiklmnoprstuvwx p:aehiloprstuy q:u "
+    "r:abcdefghiklmnoprstuvy s:acehiklmnopstuy t:acehilortuy u:abcdegilmnprst v:aeio w:aehio x:i "
+    "y:acdelmnoprst z:aeo").split() for c in row[2:]}
+VIEW_LIMIT = 400
 
 
 def entropy(text):
@@ -685,19 +720,150 @@ def looks_random(run):
     return False
 
 
-def find_values(line, vm):
-    """[(rule, value)] in one line of text."""
+def unlike_words(run):
+    """A long piece whose letter pairs are not those of words. Pairs with a digit, and a b c order, count as common."""
+    for m in PIECE.finditer(run):
+        piece = m.group()
+        low = piece.lower()
+        plain = [a.isdigit() or b.isdigit() or ord(b) - ord(a) == 1 or a + b in PAIRS for a, b in zip(low, low[1:])]
+        for k in range(len(piece) - 19):
+            window, common = piece[k:k + 20], sum(plain[k:k + 19])
+            if common > 13:
+                continue
+            steps = sum(1 for a, b in zip(window, window[1:]) if a.isupper() != b.isupper())
+            limit = 10 if 0 < steps < 6 else 13  # a few steps is what camel case names have
+            if common <= limit and entropy(window) >= (3.5 if steps else 3.0):
+                return True
+    return False
+
+
+# decoded views
+
+ESCAPE = re.compile(r"\\(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|x([0-9a-fA-F]{2})"
+                    r"|([0-3][0-7]{2})|([0abtnvfre])|([^\w\s]))")
+
+
+def unescape(text):
+    def one(m):
+        code = m.group(1) or m.group(2) or m.group(3) or m.group(4)
+        if code or m.group(5):
+            n = int(code, 16) if code else int(m.group(5), 8)
+            return chr(n) if n <= 0x10ffff else m.group()
+        return ESCAPES[m.group(6)] if m.group(6) else m.group(7)
+    return ESCAPE.sub(one, text)
+
+
+def unpercent(text):
+    return re.sub("(?:%[0-9a-fA-F]{2})+", lambda m: urllib.parse.unquote(m.group()), text)
+
+
+def fold(text):
+    """One plain form for each letter and digit, any space as a space, any dash as "-", nothing for invisible ones."""
+    if text.isascii():
+        return text
+    text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    out = []
+    for c in unicodedata.normalize("NFKC", text):
+        kind = unicodedata.category(c)
+        out.append(" " if kind == "Zs" else "-" if kind == "Pd" or c == "\u2212" else "" if kind == "Cf" else c)
+    return "".join(out)
+
+
+def join_lines(text):
+    return re.sub(r"\\[ \t\r]*\n\s*", "", text)
+
+
+def views(text):
+    """The text, and every other text the decoders make of it in any order."""
+    seen = [text]
+    if text.isascii() and not re.search(r"[\\%&]", text):
+        return seen
+    for one in seen:  # grows while it runs
+        for step in (unescape, unpercent, html.unescape, fold, join_lines):
+            new = step(one)
+            if new not in seen:
+                if len(seen) == VIEW_LIMIT:
+                    raise Refuse("a line with too many layers of encoding to check")
+                seen.append(new)
+    return seen
+
+
+def find_values(text, vm):
+    """[(rule, value)] in the text and in its decoded views. A decoded form of a value found before is not a new one."""
+    found, known = [], set()
+    for view in views(text):
+        hits = match_values(view, vm)
+        found += [h for h in hits if h not in known]
+        known.update((rule, v) for rule, value in hits for v in views(value))
+    return found
+
+
+def parsed_strings(text):
+    """Each key and string of a JSON or TOML text, once."""
+    todo = []
+    for parse in (lambda t: json.loads(t, object_pairs_hook=lambda pairs: [list(p) for p in pairs]),
+                  tomllib.loads if tomllib else None):
+        try:
+            todo += [parse(text)] if parse else []
+        except (ValueError, RecursionError):
+            pass
+    seen = {}
+    while todo:
+        one = todo.pop()
+        if isinstance(one, str):
+            seen[one] = None
+        elif isinstance(one, dict):
+            todo += list(one) + list(one.values())
+        elif isinstance(one, list):
+            todo += one
+    return list(seen)
+
+
+def find_in_file(text, vm):
+    """[(line number or "value", rule, value)] in the text of one file."""
+    found, known, lines, i = [], set(), text.split("\n"), 0
+
+    def scan(where, part, new_only):
+        hits = find_values(part, vm)
+        found.extend((where,) + h for h in hits if not new_only or h not in known)
+        known.update((rule, v) for rule, value in hits for v in views(value))
+    while i < len(lines):
+        end = i
+        while lines[end].rstrip().endswith("\\") and end + 1 < len(lines):
+            end += 1
+            while not lines[end].strip() and end + 1 < len(lines):
+                end += 1
+        for n in range(i, end + 1):
+            scan(n + 1, lines[n], False)
+        if end > i:
+            scan(i + 1, "\n".join(lines[i:end + 1]), True)
+        i = end + 1
+    for one in parsed_strings(text):
+        scan("value", one, True)
+    return found
+
+
+def match_values(line, vm):
+    """[(rule, value)] in the text as it is."""
     found = [("private-key", m.group()) for m in KEY.finditer(line)]
     for m in HOME.finditer(line):
         own = r"%s(?![\w-]|\.\w)|%s(?!\w)" % (re.escape(vm), re.escape(vm.replace("/", "-")))
         if not re.match(own, line[m.start():]):
             found.append(("home-path", m.group()))
+    found += [("password", m.group()) for m in URL_PASSWORD.finditer(line) if not NO_PASSWORD.fullmatch(m.group(1))]
+    for m in HEX_SPLIT.finditer(line):
+        digits = re.sub(r"0x|[^0-9a-f]", "", m.group().lower())
+        if re.search("[a-f]", digits) and entropy(digits) >= 3.0:
+            found.append(("random", m.group()))
     line = re.sub(r'\\[nrt"]', "  ", line)  # a JSON escape is not part of the word after it
     for rule, rx in (("mail", MAIL), ("phone", PHONE), ("uuid", UUID)):
         found += [(rule, m.group()) for m in rx.finditer(line)]
         line = rx.sub(" ", line)
     found += [("random", m.group()) for m in HEX.finditer(line) if entropy(m.group().lower()) >= 3.0]
-    found += [("random", m.group()) for m in RUN.finditer(HEX.sub(" ", line)) if looks_random(m.group())]
+    line = HEX.sub(" ", line)
+    for m in RUN.finditer(line):
+        if looks_random(m.group()) or unlike_words(m.group()) or HEX_0X.search(m.group()) and entropy(m.group()) >= 3.0:
+            found.append(("random", m.group()))
     return found
 
 
@@ -835,14 +1001,13 @@ class Checker:
         self.add("encoding", binary, "every file is plain UTF-8, none is git-crypt")
         bad = {rule: [] for rule in VALUE_RULES}
         for rel in self.files + self.folders + self.odd:
-            lines = [(0, rel)] + list(enumerate((texts.get(rel) or "").split("\n"), 1))
-            for n, line in lines:
-                for rule, value in find_values(line, self.vm):
-                    pair = (rel, sha(value))
-                    if rule != "private-key" and pair in self.allowed:
-                        self.used.add(pair)
-                    else:
-                        bad[rule].append("%s:%s %s" % (self.show(rel), n or "name", rule))
+            hits = [("name",) + h for h in find_values(rel, self.vm)] + find_in_file(texts.get(rel) or "", self.vm)
+            for where, rule, value in hits:
+                pair = (rel, sha(value))
+                if rule != "private-key" and pair in self.allowed:
+                    self.used.add(pair)
+                else:
+                    bad[rule].append("%s:%s %s" % (self.show(rel), where, rule))
         for rule in VALUE_RULES:
             self.add(rule, bad[rule], "no %s value" % rule)
 
@@ -850,17 +1015,50 @@ class Checker:
         return [label for label, r in self.results.items() if r[0] == "FAIL"]
 
 
+def report(c, stream):
+    """Print the result of a check; returns the exit code."""
+    lines = []
+    for label, (state, good, problems) in c.results.items():
+        lines.append("%s %s: %s" % (state, label, "%d problem(s)" % len(problems) if state == "FAIL" else good))
+        lines += ["    " + p for p in problems]
+    states = [r[0] for r in c.results.values()]
+    lines.append("allowed values used: %d of %d" % (len(c.used), len(set(c.allowed))))
+    lines.append("check: %d passed, %d failed, %d skipped" % tuple(states.count(s) for s in ("PASS", "FAIL", "SKIP")))
+    print("\n".join(lines), file=stream)
+    return 1 if c.failed() else 0
+
+
 def cmd_check(a):
     items, allowed = load_list(a.list)
-    c = Checker(a.out, items, allowed, a).run()
-    for label, (state, good, problems) in c.results.items():
-        print("%s %s: %s" % (state, label, "%d problem(s)" % len(problems) if state == "FAIL" else good))
-        for p in problems:
-            print("    " + p)
-    states = [r[0] for r in c.results.values()]
-    print("allowed values used: %d of %d" % (len(c.used), len(set(allowed))))
-    print("check: %d passed, %d failed, %d skipped" % tuple(states.count(s) for s in ("PASS", "FAIL", "SKIP")))
-    return 1 if c.failed() else 0
+    return report(Checker(a.out, items, allowed, a).run(), sys.stdout)
+
+
+def cmd_manifest(a):
+    """The rows of the bytes that were checked: both come from one private copy of the folder."""
+    items, allowed = load_list(a.list)
+    out = real_folder(a.out)
+    files, folders, odd = walk(out)
+    if odd or not files or not all(good_rel(p) for p in files + folders):
+        raise Refuse("the folder is empty, or has a link, a special file or a name with control characters")
+    with tempfile.TemporaryDirectory(prefix="desk-trim-manifest-") as tmp:
+        root, rows = os.path.join(tmp, "copy"), []
+        os.mkdir(root)
+        for rel in folders:  # sorted, so a folder comes before what is in it
+            os.mkdir(os.path.join(root, rel))
+        for rel in files:
+            data = read_bytes(os.path.join(out, rel))
+            rows.append("%s  %d  %s" % (sha(data), len(data), rel))
+            with open(os.path.join(root, rel), "xb") as f:
+                f.write(data)
+        c = Checker(root, items, allowed, a).run()
+        if c.failed() or manifest(root) != rows:
+            report(c, sys.stderr)
+            raise Refuse("the check failed, so there is no manifest")
+    skipped = [label for label, r in c.results.items() if r[0] == "SKIP"]
+    if skipped:
+        print("not checked: " + ", ".join(skipped), file=sys.stderr)
+    print("\n".join(rows))
+    return 0
 
 
 def cmd_plant(a):
@@ -923,7 +1121,7 @@ def main(argv):
     shared = {"--out": {}, "--list": {}, "--home": {}, "--vm-home": {"type": vm_path}, "--scrub": {}, "--term-file": {},
               "--manifest": {}}
     needs = {"copy": ["--list", "--home", "--vm-home", "--out"], "check": ["--out", "--list", "--scrub"],
-             "plant": ["--out", "--list", "--scrub", "--term-file"], "manifest": ["--out"],
+             "plant": ["--out", "--list", "--scrub", "--term-file"], "manifest": ["--out", "--list", "--scrub"],
              "verify": ["--out", "--manifest"]}
     for name, flags in needs.items():
         one = sub.add_parser(name, allow_abbrev=False)
@@ -931,7 +1129,7 @@ def main(argv):
             one.add_argument(flag, required=True, **shared[flag])
         if name == "copy":
             one.add_argument("--swaps")
-        if name in ("check", "plant"):
+        if name in ("check", "plant", "manifest"):
             one.add_argument("--gitleaks", default="gitleaks")
             one.add_argument("--vm-home", type=vm_path, default="/home/tafk")
     a = p.parse_args(argv)

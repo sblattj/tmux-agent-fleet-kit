@@ -29,8 +29,12 @@ SWAPPED = "old" + "nickname"
 UUID = "3f2b8c1e" + "-5a6d-4e7f-" + "8a9b-0c1d2e3f4a5b"
 HEX = hashlib.sha256(b"fixture").hexdigest()
 KEY_HEADER = "-----BEGIN " + "OPENSSH PRIVATE" + " KEY-----"
+LETTERS = "kQzXwRtYpLmNbVcH" + "gFdSaJuEoIqWzXcV"
+URL_PASSWORD = "postgres://app:" + "Fixture9word" + "@dbhost"
+COLON_HEX = ":".join(HEX[i:i + 2] for i in range(0, 32, 2))
 # the token prefix and the mail host also cover the values that plant makes up itself
-PRIVATE = [MAIL, PHONE, TOKEN, TERM, SWAPPED, UUID, HEX, KEY_HEADER, MAC_HOME + "pat", "ghp" + "_", "mail" + ".invalid"]
+PRIVATE = [MAIL, PHONE, TOKEN, TERM, SWAPPED, UUID, HEX, KEY_HEADER, MAC_HOME + "pat", LETTERS, URL_PASSWORD, COLON_HEX,
+           "ghp" + "_", "mail" + ".invalid"]
 
 SCRUB = """import sys
 hits = 0
@@ -133,6 +137,10 @@ class Base(unittest.TestCase):
     def plant(self, scrub=None, gitleaks=None):
         return self.run_it("plant", "--out", self.out, "--list", self.list, "--scrub", scrub or self.scrub,
                            "--term-file", self.term_file, "--gitleaks", gitleaks or self.gitleaks)
+
+    def manifest(self, scrub=None, gitleaks=None):
+        return self.run_it("manifest", "--out", self.out, "--list", self.list, "--scrub", scrub or self.scrub,
+                           "--gitleaks", gitleaks or self.gitleaks)
 
     def failed(self, r):
         """The names of the assertions with a FAIL line."""
@@ -293,7 +301,18 @@ class CopyRefusals(Base):
     NAMES = ["AGENTS.work.md", "agents.WORK.md", "my-Credentials.txt", ".claude.json", "history.txt", "log.jsonl",
              "secrets.zsh", ".env", ".env.local", "a.pem", "a.key", "id_ed25519", ".ssh/config", "gh/hosts.yml",
              ".gnupg/x", ".aws/config", "helpers.json",
-             "outbox.json", "inbox.toml", "relay.key", "relay_token", ".local/state/fleet/notes.md"]
+             "outbox.json", "inbox.toml", "relay.key", "relay_token", ".local/state/fleet/notes.md",
+             ".netrc", "_netrc", ".npmrc", ".yarnrc.yml", ".pypirc", ".pgpass", ".my.cnf", ".git-credentials",
+             ".kube/config", ".docker/config.json", ".config/gcloud/x.json", ".aws/credentials", ".vault-token",
+             "a.p12", "a.PFX", "a.p8", "a.ppk", "a.jks", "a.keystore", "a.kdbx",
+             ".zsh_history", ".bash_history", ".python_history", ".psql_history", "fish_history", ".lesshst",
+             ".viminfo"]
+    # close to a refused name, and fine
+    PLAIN = ["npmrc.md", "docker/notes.md", "kube.md", "history-notes/SKILL.md", "docs/p12.md", "keyboard.toml"]
+
+    def test_each_name_has_a_rule(self):
+        mod = load()
+        self.assertEqual([n for n in self.NAMES if not mod.refused_name(n)], [])
 
     def test_refused_names(self):
         for n, name in enumerate(self.NAMES):
@@ -305,6 +324,18 @@ class CopyRefusals(Base):
                 with self.subTest(name=name, where=where):
                     self.items(item)
                     self.refused("refused name in " + where)
+
+    def test_names_that_are_only_close(self):
+        mod = load()
+        self.assertEqual([n for n in self.PLAIN if mod.refused_name(n)], [])
+
+    def test_check_refuses_the_names_too(self):
+        self.one_file()
+        for name in (".netrc", ".npmrc", ".pgpass", ".kube/config", "a.p12", ".zsh_history"):
+            path = self.put(name, "x\n", self.out)
+            with self.subTest(name):
+                self.assertIn("%s: refused name" % name, self.check().stdout)
+            os.unlink(path)
 
     def test_refused_name_in_the_middle_of_a_link_chain(self):
         self.put("real.md", "x\n")
@@ -517,6 +548,125 @@ class Check(Base):
             self.assertEqual([f[0] for f in mod.find_values(text, VM)], [], text)
 
 
+    def caught(self, rule, body, name="notes.md"):
+        """The full check fails on this rule and no other; the one item is a text file."""
+        self.put(name, body, self.out)
+        r = self.check(gitleaks="none")
+        self.assertEqual(self.failed(r), [rule], body.replace("\n", " "))
+        return r
+
+    def test_escaped_mail_in_toml_and_json(self):
+        escaped = MAIL.replace("@", "\\u0040")
+        self.put("r.toml", '[m]\nto = "%s"\n' % escaped)
+        self.put("s.json", "{}")
+        self.items({"src": "r.toml", "dest": "r.toml", "kind": "toml-tables", "keep": ["m"]}, self.text("s.json"))
+        self.copied()
+        self.assertIn(escaped, self.read("r.toml"))
+        r = self.check(gitleaks="none")
+        self.assertEqual(self.failed(r), ["mail"])
+        self.assertIn("r.toml:2 mail", r.stdout)
+        self.put("r.toml", "", self.out)
+        r = self.caught("mail", '{\n"to": "%s"}\n' % escaped, "s.json")
+        self.assertIn("s.json:2 mail", r.stdout)
+
+    def test_token_split_by_backslash_line_ends_in_toml(self):
+        self.put("r.toml", '[m]\nk = """%s\\\n   %s\\\n\n  %s"""\n' % (TOKEN[:14], TOKEN[14:28], TOKEN[28:]))
+        self.items({"src": "r.toml", "dest": "r.toml", "kind": "toml-tables", "keep": ["m"]})
+        self.copied()
+        r = self.check(gitleaks="none")
+        self.assertEqual(self.failed(r), ["random"])
+        self.assertIn("r.toml:2 random", r.stdout)
+
+    def test_phone_with_odd_spaces(self):
+        self.one_file()
+        for space in "\u00a0\u202f\u2009\u3000":
+            self.caught("phone", "call %s\n" % PHONE.replace(" ", space))
+        self.caught("phone", "call %s\n" % PHONE.replace(" ", "\u2011"))
+
+    def test_percent_encoded_home_path(self):
+        self.one_file()
+        path = "open file%3A" + (MAC_HOME + "pat/x").replace("/", "%2F")
+        self.caught("home-path", path + "\n")
+        self.caught("home-path", path.replace("%", "%25") + "\n")
+        self.put("notes.md", "see " + (VM + "/x").replace("/", "%2F") + "\n", self.out)
+        self.assertEqual(self.check().returncode, 0)  # the home in the VM is fine in this form too
+
+    def test_random_letters_with_no_digit(self):
+        self.one_file()
+        for value in (LETTERS, LETTERS.lower(), LETTERS.upper()):
+            self.caught("random", "token %s\n" % value)
+
+    def test_split_hex_key(self):
+        self.one_file()
+        pairs = COLON_HEX.split(":")
+        for value in (COLON_HEX, COLON_HEX.upper(), "-".join(pairs), " ".join(pairs), "0x" + ", 0x".join(pairs),
+                      "".join("\\x" + p for p in pairs), "0x" + HEX):
+            self.caught("random", "key %s\n" % value)
+
+    def test_password_in_a_url(self):
+        self.one_file()
+        for value in (URL_PASSWORD, URL_PASSWORD.replace("app:", ":"), URL_PASSWORD.replace("9", "%40"),
+                      URL_PASSWORD.replace("/", "\\/"), "postgres://app:" + "PASS" + "@dbhost"):
+            self.caught("password", "db %s/main\n" % value)
+
+    def test_layers_of_encoding(self):
+        mod = load()
+        at = {"twice": "\\\\u0040", "percent in escape": "\\u002540", "html": "&#64;", "html in percent": "%26%2364%3B",
+              "hex": "\\x40", "braces": "\\u{40}", "long": "\\U00000040", "octal": "\\100", "shell": "\\@",
+              "wide": "\uff20", "invisible": "\u200b@\u200b"}
+        for name, form in at.items():
+            with self.subTest(name):
+                self.assertEqual([f[0] for f in mod.find_values("to " + MAIL.replace("@", form), VM)], ["mail"])
+        inner = json.dumps({"k": 'v = """%s\\\n  %s"""' % (TOKEN[:20], TOKEN[20:])})
+        self.assertIn("random", [f[1] for f in mod.find_in_file(inner, VM)])
+
+    def test_too_many_layers_is_a_refusal(self):
+        mod = load()
+        mod.VIEW_LIMIT = 3
+        with self.assertRaises(mod.Refuse):
+            mod.find_values("a\\u0025%25&amp;\u00a0b", VM)
+
+    def test_views_alone_do_it_without_tomllib(self):
+        mod = load()
+        mod.tomllib = None
+        escaped = MAIL.replace("@", "\\u0040")
+        self.assertEqual(mod.find_in_file('to = "%s"\n' % escaped, VM), [(1, "mail", MAIL)])
+        split = 'a = 1\nk = """%s\\\n  %s"""\n' % (TOKEN[:20], TOKEN[20:])
+        self.assertIn((2, "random", TOKEN), mod.find_in_file(split, VM))
+
+    def test_parsed_strings(self):
+        mod = load()
+        self.assertEqual(sorted(mod.parsed_strings('{"a": ["b", {"c": "\\u0064"}], "a": 1, "a": "e"}')), list("abcde"))
+        if mod.tomllib:
+            self.assertEqual(sorted(mod.parsed_strings('[a]\nb = ["""c\\\n  d""", {e = 1}]\n')), ["a", "b", "cd", "e"])
+        self.assertEqual(mod.parsed_strings("plain words"), [])
+        self.assertEqual(mod.parsed_strings("[" * 100000), [])
+        mod.views = lambda text: [text]  # so only the parser can see it
+        self.assertEqual(mod.find_in_file('{"%s": 1}' % MAIL.replace("@", "\\u0040"), VM), [("value", "mail", MAIL)])
+
+    def test_an_allowed_value_covers_its_decoded_form(self):
+        for value in (MAIL.replace("@", "%40"), URL_PASSWORD.replace("9", "%40")):
+            self.one_file("x %s\n" % value, allowed=[{"dest": "notes.md", "reason": "a sample",
+                                                      "sha256": hashlib.sha256(value.encode()).hexdigest()}])
+            r = self.check()
+            self.assertEqual(r.returncode, 0, r.stdout)
+            self.put("notes.md", "x %s and %s\n" % (value, LETTERS), self.out)
+            self.assertEqual(self.failed(self.check()), ["random"])
+            shutil.rmtree(self.out)
+
+    def test_new_rules_leave_normal_text(self):
+        mod = load()
+        for text in ("PYTHONDONTWRITEBYTECODE BaseHTTPRequestHandler RawDescriptionHelpFormatter",
+                     "ParkHoldbackAfterAFreshWake webSocketDebuggerUrl joinedWordsWithShortForms",
+                     "abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ", "X" * 40, "internationalization" * 2,
+                     "at 10:20:30:40:50 on 2026-01-02, mac 0a:1b:2c:3d:4e:5f",
+                     "01 02 03 04 05 06 07 08 09 10 11 12 13 14",
+                     "http://host.invalid:8080/@scope/pkg and http://localhost:8080?to=a@b", "ssh://git@localhost/x",
+                     "postgres://app:$DB_PASS@h postgres://app:${pass}@h postgres://app:<password>@h https://u:***@h",
+                     "100%25 of 5%20apples \\d{3}-\\d{4} C:\\temp\\new &lt;b&gt; caf\u00e9 \u2026 \u201cquoted\u201d"):
+            self.assertEqual(mod.find_values(text, VM), [], text)
+
+
 class Plant(Base):
     def test_each_plant_is_caught(self):
         self.one_file()
@@ -564,7 +714,8 @@ class Manifest(Base):
         self.put("a b.md", "one\n")
         self.items(self.text("b.md"), self.text("a b.md", "d/a b.md"))
         self.copied()
-        r = self.run_it("manifest", "--out", self.out)
+        r = self.manifest()
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
         rows = [ln.split("  ", 2) for ln in r.stdout.splitlines()]
         self.assertEqual(rows, [[hashlib.sha256(b"two\n").hexdigest(), "4", "b.md"],
                                 [hashlib.sha256(b"one\n").hexdigest(), "4", "d/a b.md"]])
@@ -587,6 +738,57 @@ class Manifest(Base):
         self.assertEqual(verify(), 1)
         self.put("manifest.txt", "", self.td)
         self.assertEqual(verify(), 1)
+
+    def test_no_manifest_for_a_file_that_changed_after_the_check(self):
+        self.one_file()
+        self.assertEqual(self.check().returncode, 0)
+        for body, rule in ((MAIL, "mail"), (TERM, "scrub"), (TOKEN, "gitleaks")):
+            self.put("notes.md", "plain words\n%s\n" % body, self.out)
+            r = self.manifest()
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertIn("FAIL %s: " % rule, r.stderr)
+            self.assertIn("notes.md:2", r.stderr)
+        self.put("notes.md", "plain words\n", self.out)
+        self.assertEqual(self.manifest().returncode, 0)
+
+    def test_no_manifest_for_a_folder_the_list_does_not_allow(self):
+        self.one_file()
+        self.put("extra.md", "x\n", self.out)
+        r = self.manifest()
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        os.unlink(os.path.join(self.out, "extra.md"))
+        os.mkdir(os.path.join(self.out, "empty"))
+        r = self.manifest()
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        os.rmdir(os.path.join(self.out, "empty"))
+        os.symlink("notes.md", os.path.join(self.out, "extra.md"))
+        r = self.manifest()
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+
+    def test_the_rows_are_of_the_bytes_that_were_checked(self):
+        """The scrub command changes the live file while the check runs."""
+        self.one_file()
+        live = os.path.join(self.out, "notes.md")
+        stub = self.put("late.py", "open(%r, 'w').write(%r)\n" % (live, "not checked\n"), self.td)
+        r = self.manifest(scrub="'%s' '%s'" % (sys.executable, stub))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read("notes.md"), "not checked\n")
+        self.assertEqual(r.stdout, "%s  12  notes.md\n" % hashlib.sha256(b"plain words\n").hexdigest())
+        mf = self.put("manifest.txt", r.stdout, self.td)
+        self.assertEqual(self.run_it("verify", "--out", self.out, "--manifest", mf).returncode, 1)
+
+    def test_no_manifest_if_the_checked_copy_is_changed(self):
+        self.one_file()
+        stub = self.put("edit.py", "import sys\nopen(sys.argv[1], 'a').write('more')\n", self.td)
+        r = self.manifest(scrub="'%s' '%s'" % (sys.executable, stub))
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+
+    def test_a_skipped_scan_is_said_on_stderr(self):
+        self.one_file()
+        r = self.manifest(gitleaks="none")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("not checked: gitleaks", r.stderr)
+        self.assertEqual(len(r.stdout.splitlines()), 1)
 
 
 if __name__ == "__main__":
