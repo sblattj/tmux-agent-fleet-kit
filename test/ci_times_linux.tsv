@@ -101,6 +101,7 @@ test_desk_view.py	50.0
 test_fleet_pause.py	15.0
 test_fleet_pause.sh	110.0
 test_fleet_restart.sh	180.0
+test_fleet_restart_overnight.sh	120.0
 test_fresh_handoff_account_change.sh	20.0
 test_installs_rerun_newline.sh	3.0
 test_lane_name_rule.py	1.0

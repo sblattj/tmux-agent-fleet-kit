@@ -122,6 +122,28 @@ class RuleSetsAgree(unittest.TestCase):
                         "whosaid drafts stage d1"):
             self.assertFalse(any(verdicts("inbox", command).values()), command)
 
+    def test_the_restore_plan_and_help_are_readable_and_nothing_else(self):
+        """#1053: exactly these commands pass the Claude and OpenCode rules; anything added or wrapped is refused."""
+        reads = ["restore -h", "restore --help", "restore --dry-run", "restore --dry-run --json"]
+        for role in (r for r in ROLES if guard.decide(r, "Bash", "fleet restore")):
+            for prefix in ("fleet", "tafk"):
+                self.assertTrue(guard.decide(role, "Bash", prefix + " restore"), role)
+                self.assertFalse(verdicts(role, prefix + " restore")["opencode"], role)
+                for r in reads:
+                    c = "%s %s" % (prefix, r)
+                    self.assertIsNone(guard.decide(role, "Bash", c), (role, c))
+                    self.assertTrue(verdicts(role, c)["opencode"], (role, c))
+                    for bad in (c + " --drop-record", c + " --no-proof", c + "\n--drop-record", c + "\\\n --drop-record", c + " $X", c + " `x`",
+                                c + "{,x}", c + "; %s restore" % prefix, c + " && %s restore" % prefix, "%s restore; %s" % (prefix, c),
+                                "xargs " + c, "echo --drop-record | xargs " + c, "%s restore --drop-record --dry-run" % prefix,
+                                c + "\n%s restore" % prefix):
+                        self.assertIsNotNone(guard.decide(role, "Bash", bad), (role, bad))
+                for c in ("%s prepare-restart --help" % prefix, "%s prepare-restart --dry-run" % prefix):
+                    self.assertIsNone(guard.decide(role, "Bash", c), (role, c))
+                    self.assertTrue(verdicts(role, c)["opencode"], (role, c))
+                    self.assertIsNotNone(guard.decide(role, "Bash", c + " --cut X"), (role, c))
+                    self.assertFalse(verdicts(role, c + " --cut X")["opencode"], (role, c))
+
     def test_a_drifted_table_is_caught(self):
         """Control: drop DECIDE's send deny from the ACP table and the comparison reports it."""
         with mock.patch.dict(perm.OUTBOX_VERBS, decide=()):

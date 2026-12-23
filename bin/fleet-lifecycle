@@ -3212,7 +3212,7 @@ cmd_reopen() {
     case $name:$(roster_get "$name" role) in
       ROUTE:route|DECIDE:decide|AUTH:auth|WATCH:watch|LEARN:learn|BROWSE:browse|LISTEN:listen|OUTBOX:outbox|INBOX:inbox)
         dlh=$(readlink "$STATE/locks/desks-layout" 2>/dev/null || true)
-        if [ -n "$dlh" ] && kill -0 "$dlh" 2>/dev/null; then
+        if [ -n "$dlh" ] && (. "$HERE/../lib/fleet_desks_lock.sh"; desks_lock_live "$dlh"); then
           flog "$name reopen for a message refused: fleet desks up in progress (pid $dlh)"
           die "$name has a fleet desks up in progress (pid $dlh): not reopened for a message; the message waits in its inbox"
         fi ;;
@@ -3358,12 +3358,31 @@ cmd_reopen() {
   flog "$name reopened fresh=$fresh"
 }
 
+restore_help() {
+  cat <<'EOF'
+usage: fleet restore [--dry-run] [--without NAME[,NAME]] [--no-proof] | --drop-record
+       fleet restore [--dry-run [--json]] [--no-proof]
+After fleet prepare-restart (a restart, or a computer shut down for the night) it brings back exactly the lanes and
+desks that ran, each on its own session, and ends the pause. Safe to run again.
+  --without NAME   go on without that lane
+  --drop-record    put the record aside; the fleet stays paused until fleet resume
+With no record (every lane died, as in a power cut) it brings back the desks and the lanes whose goal is active; any
+other lane: fleet reopen NAME.
+  --dry-run        show the plan, start nothing; with --json always the roster's own plan, as if there were no record
+EOF
+}
+
 cmd_restore() {
+  local reads=
+  case "$#:$*" in
+    1:-h|1:--help) restore_help; return 0 ;;
+    1:--dry-run|2:"--dry-run --json") reads=1 ;;  # the plan and nothing more: any role may read it
+  esac
   # issue #1053: a record that fleet prepare-restart left is brought back exactly, and that ends the pause. The JSON plan
   # stays the roster's own
   case " $* " in *" --json "*) ;; *)
     if [ -e "$STATE/restart/record.json" ] || [ -L "$STATE/restart/record.json" ] || [ "${1:-}" = --drop-record ]; then
-      role_guard restore
+      [ -n "$reads" ] || role_guard restore
       FLEET_STATE="$STATE" exec python3 "$HERE/../lib/fleet_restart.py" restore "$@"
     fi ;;
   esac
@@ -3377,7 +3396,7 @@ cmd_restore() {
     esac
   done
   [ -z "$json" ] || [ "$dry" = 1 ] || die "--json only shows the plan: fleet restore --dry-run --json"
-  role_guard restore
+  [ -n "$reads" ] || role_guard restore
   # park, reopen and handoff run as their own processes: inside an if, bash turns errexit off, so a failed
   # launch inside an in-process cmd_reopen would still mark the lane live
   need jq; need python3

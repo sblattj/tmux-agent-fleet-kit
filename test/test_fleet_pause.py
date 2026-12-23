@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import tempfile
 import time
 import unittest
@@ -977,6 +978,56 @@ class Commands(Base):
             self.assertEqual([], self.wakes)
         self.assertEqual(0, self.run_cmd("resume")[0])
         self.assertEqual(["W1"], self.wakes)
+
+    def test_a_second_restore_waits_for_the_first(self):
+        """#1053: also when the lock file still names the run before, as in the moment after the first one took it."""
+        import fleet_restart as restart
+        old = "a run that stops, holds or frees the fleet (pid 1)\n"
+        for text in (old, ""):
+            got = []
+
+            def second():
+                with restart.only_one(restoring=True):
+                    got.append(1)
+            with restart.only_one(restoring=True):
+                lock = os.path.join(restart.restart_dir(), ".lock")
+                with open(lock) as f:
+                    mine = f.read()
+                with open(lock, "w") as f:
+                    f.write(text)
+                t = threading.Thread(target=second)
+                t.start()
+                t.join(0.3)
+                self.assertTrue(t.is_alive())
+                with open(lock, "w") as f:
+                    f.write(mine)
+                t.join(2.5)  # past the time an unnamed holder gets
+                self.assertEqual((True, []), (t.is_alive(), got))
+            t.join(10)
+            self.assertEqual([1], got)
+            with open(lock) as f:
+                self.assertEqual("", f.read())
+        with restart.only_one():
+            with self.assertRaisesRegex(SystemExit, "another run is at work"):
+                with restart.only_one(restoring=True):
+                    pass
+
+    def test_desks_lock_from_another_boot_or_of_a_dead_pid_does_not_hold(self):
+        me, lock = os.getpid(), os.path.join(fp.state_dir(), "locks", "desks-layout")
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+        self.assertTrue(fp._desks_lock_live(me), "an older kit's lock has no note")
+        for note, holds in (("%d yesterday" % me, False), ("1 yesterday", True), ("%d" % me, True), ("", True)):
+            with open(lock + ".boot", "w") as f:
+                f.write(note + "\n")
+            self.assertEqual(holds, fp._desks_lock_live(me), note)
+        os.unlink(lock + ".boot")
+        subprocess.run(["bash", "-euc", '. "$1"; desks_lock_take "$2" 0', "-", os.path.join(fp.ROOT, "lib", "fleet_desks_lock.sh"), str(me)],
+                       env=dict(os.environ, STATE=fp.state_dir()), check=True)
+        self.assertRegex(open(lock + ".boot").read(), r"^%d \S+\n$" % me)
+        self.assertTrue(fp._desks_lock_live(me))
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        self.assertFalse(fp._desks_lock_live(dead.pid))
 
     def test_resume_twice(self):
         self.run_cmd("pause", "--wait", "0")

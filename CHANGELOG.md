@@ -26,8 +26,10 @@
   - The card and the send read the channel, or only the reply's thread. A new message stops the send, as in a chat. When it can't be read, the draft goes by copy.
   - When whosaid refuses before it posts, the approval is kept for one more try only if whosaid says to retry. Else the text may already be in the channel: look there, then ask for a new card.
 - `fleet pause` holds the whole fleet still, and `fleet resume` ends it (fixes #1053). Nothing new starts, no timer fires, and messages wait in their inbox. It waits up to 15 minutes for running work (`--wait`), then says SAFE, or NOT SAFE with each thing that still runs. It stops nothing. After the resume each lane that got a message gets one pointer to it. An approved outbox send that had not started is refused and never goes out late by itself.
-- `fleet prepare-restart` gets the fleet ready for a computer restart, and `fleet restore` then brings back exactly what ran (#1053). It pauses, writes a handoff for each lane and a record of the whole fleet, and stops the workers, the desks and the helpers. Work that still runs stops it, unless you name it with `--cut`. After the restart `fleet restore` starts each recorded lane on its own session, leaves parked ones parked, compares the fleet with the record and ends the pause. A lane whose work was cut is told so. It never restarts the computer itself.
 - `fleet login-start on|off|status`: on macOS the fleet can start when you sign in (#1053). Off by default.
+- `fleet prepare-restart` gets the fleet ready for a computer restart, or a shutdown for the night, and `fleet restore` then brings back exactly what ran (#1053). It pauses, writes a handoff for each lane and a record of the whole fleet, and stops the workers, the desks and the helpers. Work that still runs stops it, unless you name it with `--cut`. After the restart `fleet restore` starts each recorded lane on its own session, leaves parked ones parked, compares the fleet with the record and ends the pause. A lane whose work was cut is told so. It never restarts the computer itself.
+- `fleet ls --alive` lists only the lanes that run now. Plain `fleet ls` is unchanged. (#1053)
+- Every role on Claude Code, Codex and OpenCode can read `fleet restore --help` and `--dry-run`, and the same two of `fleet prepare-restart`. Kiro and agy lanes use `fleet help restore`. `fleet relay --help` lists every relay command. (#1053)
 
 ### Changed
 
@@ -59,6 +61,7 @@
   - A Codex, OpenCode or ACP lane gets one wake when a sender and the retry are at it at the same moment, or when an answer or a live-call notice is sent again after the retry landed.
   - A lane that gets the name of a forgotten one is woken from its first message. `fleet forget` left the old count of woken messages behind, so the first ones to the new lane typed nothing.
   - The refusal now says why tmux couldn't answer.
+- After a power cut in the middle of `fleet desks up`, its lock could block the desks for good once another program got the same process id. A lock from before the computer started again no longer counts. (#1053)
 
 ### Tests
 

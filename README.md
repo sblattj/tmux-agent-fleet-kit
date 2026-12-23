@@ -1099,16 +1099,16 @@ Resume and restore start desks first, then workers in groups of four. Set `FLEET
 
 A CLI can still start a turn when its own background command finishes. Pause provides no quota or per-turn audit. To resume early, use ROUTE or your own shell.
 
-### Restart the computer (`fleet prepare-restart`, `fleet restore`)
+### Restart the computer, or shut it down for the night (`fleet prepare-restart`, `fleet restore`)
 
 ```
 fleet prepare-restart --dry-run   # what still runs, and what it would stop
 fleet prepare-restart             # pause, wait up to 15 min for running work (--wait 30m), write it all down, stop the fleet
-# now restart the computer yourself, sign in, open a terminal
+# now restart the computer yourself, or shut it down; later sign in, open a terminal
 fleet restore                     # exactly what ran comes back, and the pause ends
 ```
 
-`fleet prepare-restart` never restarts the computer. It pauses the fleet first. If the initial wait ends with work still running, the command prints `NOT SAFE` (exit 3) and leaves everything paused and running. A later safety check can stop the shutdown partway through. Wait for `READY` before rebooting. Then wait and run it again, run `fleet resume` to go on working, or name what may be cut: `--cut NAME,NAME`, with the names the `LEFT` lines show. A lane that can't come back by itself (a desktop lane, one with no session id yet) has to be named too. An outbox send can't be cut: it ends by itself within minutes.
+It is the same for a restart and for a computer that stays off for a night or a week: the record and the pause don't run out. Work you put off with `fleet table work` that came due meanwhile comes back once, and a desk's timed wake counts from its new start. `fleet prepare-restart` never restarts the computer or turns it off. It pauses the fleet first. If the initial wait ends with work still running, the command prints `NOT SAFE` (exit 3) and leaves everything paused and running. A later safety check can stop the shutdown partway through. Wait for `READY` before you restart it or turn it off. Then wait and run it again, run `fleet resume` to go on working, or name what may be cut: `--cut NAME,NAME`, with the names the `LEFT` lines show. A lane that can't come back by itself (a desktop lane, one with no session id yet) has to be named too. An outbox send can't be cut: it ends by itself within minutes.
 
 A plain pause keeps the relay up. Restart preparation tells connected peer fleets this fleet will be away. Add `--until 2027-01-02T03:04:05Z` for an expected return time. Restore sends a return notice. Neither notice includes the pause reason or worker names. A relay failure produces a warning and work continues. Queued notices may arrive together after an outage.
 
@@ -1117,7 +1117,11 @@ When it is safe, it writes a handoff for each lane and desk that runs and a reco
 `fleet restore` with a record open starts the lanes and desks that ran, each on its own session with its goal. Parked lanes stay parked and stopped ones stay stopped during the comparison. Afterward, a held message can reopen its recipient as usual. Then it compares the fleet with the record:
 
 - Equal: the pause ends and messages that waited go out, one pointer per lane. A lane whose work you cut is told what was cut, for example that its place in the kit test queue is gone.
-- Not equal: exit 1 with a line per difference. The record and the pause stay. Fix the cause and run it again; it starts only what is missing. `--without NAME` leaves that lane down and keeps its unread messages without waking it. `--drop-record` puts the record aside (the fleet stays paused until `fleet resume`).
+- Not equal: exit 1 with a line per difference. The record and the pause stay. Fix the cause and run it again; it starts only what is missing. When the start at sign-in already runs it, yours waits for that one. `--without NAME` leaves that lane down and keeps its unread messages without waking it. `--drop-record` puts the record aside (the fleet stays paused until `fleet resume`).
+
+Any role may read `fleet restore --help` and `--dry-run`, and the same two of `fleet prepare-restart`, as the whole command. A Kiro or agy lane is refused those four and reads `fleet help restore` and `fleet help`. `fleet ls --alive` lists only the lanes that run, to compare before and after.
+
+A power cut leaves no record. The start at sign-in, or `fleet restore`, then brings back the desks, and `fleet restore` the lanes with an active goal. Reopen any other lane yourself with `fleet reopen NAME`.
 
 A lane that never had a turn has no conversation to bring back, so it starts on its first message again. Text in an input box that was not sent is lost; the lane is named as `LEFT typed` before that.
 

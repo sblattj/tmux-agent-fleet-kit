@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """fleet prepare-restart, and fleet restore on the record it writes (issue #1053). It never restarts the computer.
 
-  fleet prepare-restart [--wait 15m] [--cut NAME[,NAME...]] [--reason TEXT] [--dry-run]
+  fleet prepare-restart [--wait 15m] [--cut NAME[,NAME...]] [--reason TEXT] [--until TIME] [--dry-run]
+      for a restart of the computer, or a shutdown for the night or longer: nothing it writes runs out. It
       pauses the fleet (fleet pause), waits up to --wait for running work to end, writes a handoff for each lane and desk
       that runs, writes down what runs, stops the workers, then the desks, then the schedule and the relay agent, and says
       what to do next. Work that still runs after the wait is NOT SAFE: exit 3, nothing is stopped, the fleet stays paused.
@@ -55,6 +56,7 @@ CUT = {  # kind of work -> what the lane hears after the restore
     "sign-in": "a sign-in for you was cut: ask for it again if you still need it",
     "monitor": "your Monitors ended with your session: start them again",
 }
+TIDIED = (("live", "parked"), ("live", "done"), ("parked", "done"))  # fleet cleanup may say so of a lane that is down
 LEFT_OUT = ("no-return",)  # cut on purpose, and not expected back
 
 
@@ -102,14 +104,33 @@ def read_record():
 
 
 @contextlib.contextmanager
-def only_one():
+def only_one(restoring=False):
     os.makedirs(restart_dir(), exist_ok=True)
-    with open(os.path.join(restart_dir(), ".lock"), "a") as f:
+    with open(os.path.join(restart_dir(), ".lock"), "a+") as f:
+        end = time.monotonic() + (fp._float("FLEET_RESTORE_WAIT", 1800.0) if restoring else 0)
+        said, unnamed = False, time.monotonic() + 2  # a holder writes its name just after it takes the lock
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                f.seek(0)
+                other = f.read().strip() or "fleet prepare-restart, fleet restore, fleet pause or fleet resume"
+                if not restoring or time.monotonic() >= (end if other.startswith("fleet restore") else unnamed):
+                    raise SystemExit("FAIL another run is at work: %s" % other)
+            if other.startswith("fleet restore") and not said:  # the start at sign-in and a person, both in the morning
+                said = True
+                print("another run is at work: %s. Waiting for it." % other, flush=True)
+            time.sleep(0.2)
+        log = os.environ.pop("FLEET_RESTART_LOG", None)  # this run's own: what it starts must not inherit it
+        f.truncate(0)
+        f.write("%s (pid %d%s)\n" % ("fleet restore" if restoring else "a run that stops, holds or frees the fleet", os.getpid(),
+                                     ", log %s" % log if log else ""))
+        f.flush()
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise SystemExit("FAIL another fleet prepare-restart or fleet restore runs now (its log: %s)" % log_path())
-        yield
+            yield
+        finally:
+            f.truncate(0)
 
 
 def boot_id():
@@ -368,10 +389,10 @@ def final_check(rec, cut):
 
 def ready(rec):
     print("READY: %d lanes and desks are stopped and written down, nothing of the fleet runs." % sum(x["live"] for x in rec["lanes"]))
-    print("  1. Restart the computer. This command does not do it for you.")
-    print("  2. %s" % ("Sign in. The fleet comes back by itself (login-start is on); fleet restore does the same by hand."
-                       if login_on() else "Sign in, open a terminal, run: fleet restore"))
-    print("  Changed your mind? fleet restore brings the fleet back without a restart too.")
+    print("  1. Restart the computer, or shut it down for as long as you like. This command does neither for you.")
+    print("  2. %s" % ("Start it and sign in. The fleet comes back by itself (login-start is on); fleet restore does the same by hand."
+                       if login_on() else "Start it, sign in, open a terminal, run: fleet restore"))
+    print("  Changed your mind? fleet restore brings the fleet back right away.")
 
 
 def detach(argv):
@@ -382,7 +403,7 @@ def detach(argv):
         log.flush()
         p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "prepare-restart"] + argv, stdin=subprocess.DEVNULL,
                              stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                             env=dict(os.environ, FLEET_RESTART_DETACHED="1", PYTHONUNBUFFERED="1"))
+                             env=dict(os.environ, FLEET_RESTART_DETACHED="1", FLEET_RESTART_LOG=log_path(), PYTHONUNBUFFERED="1"))
     print("OK prepare-restart goes on by itself (pid %d), since it stops %s too, last of all. End your turn now." % (p.pid, fp.caller()))
     print("  log: %s" % log_path())
     print("  fleet pause status says where it stands. NOT SAFE in the log means nothing was stopped.")
@@ -407,7 +428,7 @@ def cmd_prepare(a, argv):
         return detach(argv)
     with only_one():
         rec = read_record()
-        d, new = fp.begin(a.reason or "getting ready for a computer restart", a.wait)
+        d, new = fp.begin(a.reason or "getting ready for a computer restart or shutdown", a.wait)
         print("%s%s" % (fp.describe(d), "" if new else " (it was paused already)"))
         fp.update(runner=None)
         if rec and not stop_order(rec["lanes"], me) and d.get("phase") == "stopped":
@@ -468,7 +489,7 @@ def compare(rec, snap, without=()):
         if n not in want:
             if y["live"]:
                 out.append("%s runs but was excluded" % n if x["live"] else "%s runs, and it did not run before" % n)
-            elif not x["live"] and y["status"] != x["status"]:
+            elif not x["live"] and y["status"] != x["status"] and (x["status"], y["status"]) not in TIDIED:
                 out.append("%s is %s, it was %s" % (n, y["status"], x["status"]))
             continue
         if not y["live"]:
@@ -493,7 +514,7 @@ def tell_cut(rec, without):
         if i.get("kind") in CUT and n in roster and n not in without:
             by.setdefault(n, []).append(CUT[i["kind"]])
     for n, what in sorted(by.items()):
-        mesh.deliver("fleet", n, "The fleet was stopped for a computer restart and is back. %s." % "; ".join(sorted(set(what))),
+        mesh.deliver("fleet", n, "The fleet was stopped for a computer restart or shutdown and is back. %s." % "; ".join(sorted(set(what))),
                      message_id="restart-cut-%s-%s" % (rec["id"], n))
 
 
@@ -570,12 +591,12 @@ def cmd_restore(a):
                 x["cli"], x.get("session_id") or "none", x["goalState"]) if n in want else "does not come back" if x["live"] else "stays %s" % (
                     "stopped" if x["status"] == "live" else x["status"])))
         return 0
-    with only_one():
+    with only_one(restoring=True):
         rec = read_record()
         if rec is None:
-            print("no restart record is open")
+            print("OK nothing left to restore: the other run closed the record")
             return 0
-        fp.begin("bringing the fleet back after a restart")
+        fp.begin("bringing the fleet back after a restart or shutdown")
         me = {"pid": os.getpid(), "start": fp.start_of(os.getpid())}  # only what this run starts gets past the pause
         fp.update(phase="restoring", runner=me)
         want = expected(rec, without)
@@ -635,7 +656,7 @@ def cmd_restore(a):
 def main(argv):
     ap = argparse.ArgumentParser(prog="fleet", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("prepare-restart", prog="fleet prepare-restart", help="stop the fleet for a computer restart")
+    p = sub.add_parser("prepare-restart", prog="fleet prepare-restart", help="stop the fleet before a computer restart or shutdown")
     p.add_argument("--wait", type=fp.secs, default=fp.secs(fp.DEFAULT_WAIT), help="how long to wait for running work (default 15m)")
     p.add_argument("--cut", default="", metavar="NAME[,NAME]", help="work that may be cut, by the name the LEFT lines show")
     p.add_argument("--reason", default="")
