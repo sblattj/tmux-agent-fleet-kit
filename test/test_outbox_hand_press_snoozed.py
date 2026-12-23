@@ -2,6 +2,7 @@
 """A snoozed draft and the hold on a text that may be posted already (#1054). A snooze hides and delays its own draft. It
 never ends, lifts or shortens a hold, and neither does the return."""
 import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from outbox_living_base import LivingBase  # noqa: E402
 from test_outbox_hand_press import TEXT, Ends, Hand  # noqa: E402
 
+LIB = Path(__file__).resolve().parent.parent / "lib"
 answer = Ends.answer
 
 
@@ -35,6 +37,41 @@ class Snoozed(Hand):
             self.human(*step)
             check()
             self.assertEqual(self.holds(), was, step)
+
+    def list_now(self):
+        """(the lines of fleet outbox status, the Drafts line under the calls)"""
+        line = subprocess.run([sys.executable, "-c", "import os, fleet_decide_send as s; "
+                               "print(s.drafts_line(os.environ['FLEET_STATE']))"], capture_output=True, text=True,
+                              env={**self.env, "PYTHONPATH": str(LIB)}, check=True).stdout.strip()
+        return self.fleet("status", desk="decide").splitlines(), line
+
+    def test_the_question_of_a_held_draft_stays_in_the_list(self):
+        """Snoozed or back, its line says sent N or not sent N, and it counts once."""
+        self.approved()
+        self.expire("a")
+        self.press("a", TEXT, rc=1)
+        for step in (None, "snooze", "unsnooze"):
+            with self.subTest(step or "before"):
+                if step:
+                    self.human(step, "a")
+                lines, drafts = self.list_now()
+                self.assertEqual(len(lines), 1, lines)
+                self.assertRegex(lines[0], r"^ +1  a .*the human's sent 1 or not sent 1 in DECIDE: its text may already be posted$")
+                self.assertEqual("snoozed until" in lines[0], step == "snooze")
+                self.assertEqual(drafts, "Drafts: 1 unclear.")
+        self.human("snooze", "a")
+        self.answer("1", "not sent")
+        lines, drafts = self.list_now()
+        self.assertRegex(lines[0], r"^1 snoozed: a until ")
+        self.assertEqual(drafts, "Drafts: 1 snoozed.")
+
+    def test_a_snoozed_draft_with_no_hold_is_only_counted(self):
+        self.draft("a")
+        self.shown("a")
+        self.human("snooze", "a")
+        lines, drafts = self.list_now()
+        self.assertRegex(lines[0], r"^1 snoozed: a until ")
+        self.assertEqual((len(lines), drafts), (1, "Drafts: 1 snoozed."))
 
     def test_the_held_draft_is_snoozed(self):
         """It was copied, so it may have been pasted: another draft with its text stays held, for the same answer."""

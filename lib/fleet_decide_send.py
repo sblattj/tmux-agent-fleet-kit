@@ -547,6 +547,7 @@ def status_and_holds():
         if entry["id"] in kept:
             entry["held"] = kept[entry["id"]]["reason"]
             entry["heldDiffers"] = kept[entry["id"]]["differs"]
+            entry["heldLabel"] = next(iter(kept[entry["id"]]["labels"]), None)  # a snooze takes the card, not this (#1054)
     waits_on(entries, warnings)
     return entries, warnings, holds
 
@@ -556,11 +557,13 @@ def waits_on(entries, warnings):
     only the registered live DECIDE desk can make; when the desk session runs in a pane the roster does not register,
     say so and name the repair. The desk check runs once, only when such a draft exists, and fails quiet."""
     name = os.environ.get("FLEET_DECIDE") or "DECIDE"
-    unnumbered = [e for e in entries if e.get("state") == "waiting" and type(e.get("number")) is not int]
+    unnumbered = [e for e in entries if e.get("state") == "waiting" and type(e.get("number")) is not int
+                  and not e.get("heldLabel")]
     for e in entries:
-        if e.get("held") and type(e.get("number")) is int:
+        held = e.get("held") and (tag(e) if type(e.get("number")) is int else e.get("heldLabel"))
+        if held:
             e["waitsOn"] = "the human's sent %s%s in %s: its text may already be posted" % (
-                tag(e), "" if e["heldDiffers"] else " or not sent %s" % tag(e), name)
+                held, "" if e["heldDiffers"] else " or not sent %s" % held, name)
         elif e.get("state") == "waiting" and type(e.get("number")) is int:
             e["waitsOn"] = ("a new card by %s: the chat couldn't be read for card %s" if e.get("unread") else
                             "the human's send %s in %s") % ((name, tag(e)) if e.get("unread") else (tag(e), name))
@@ -586,11 +589,11 @@ def cmd_status(a):
     if a.json:
         print(json.dumps({"drafts": entries, "warnings": warnings, **({"holds": holds} if holds else {})}, indent=1))
         return 0
-    away = [e for e in entries if e["state"] == "snoozed"]
+    away = [e for e in entries if only_snoozed(e)]
     for entry in entries:
         if entry in away:
             continue
-        state = entry["state"] + (", until " + entry["until"] if entry.get("until") else "")
+        state = entry.get("snoozedText", entry["state"]) + (", until " + entry["until"] if entry.get("until") else "")
         if entry.get("copiesPosted"):
             state += " %d times; delete the extra copies in the %s" % (entry["copiesPosted"], entry["where"])
         if entry.get("notSent"):
@@ -599,7 +602,7 @@ def cmd_status(a):
             state += "; not sent, %s; it needs a new card and a new send" % entry["stopped"]
         if entry.get("waitsOn"):
             state += ": " + entry["waitsOn"]
-        number = entry["number"] if type(entry["number"]) is int else "-"
+        number = entry["number"] if type(entry["number"]) is int else entry.get("heldLabel") or "-"
         print("%4s  %-30s %s" % (number, plain(entry["id"])[0], state))
     if away:
         print("%d snoozed: %s" % (len(away), "; ".join("%s %s" % (
@@ -645,6 +648,11 @@ def need(entry):
     return {"copy": "to copy", "unclear": "unclear", "unreadable": "unreadable"}.get(state)
 
 
+def only_snoozed(entry):
+    """Issue #1054: a snoozed draft that asks nothing. One whose text is held keeps its line and counts as unclear."""
+    return entry.get("state") == "snoozed" and need(entry) is None
+
+
 def tally(entries):
     """[(count, what)] of NEEDS, in order, for the status entries given."""
     found = [need(e) for e in entries if isinstance(e, dict)]
@@ -657,7 +665,7 @@ def drafts_line(state_dir):
     if found is None:
         return "Drafts: the list can't be read. Run fleet outbox status."
     parts = ["%d %s" % pair for pair in tally(found["drafts"]) if pair[0]]
-    away = sum(1 for e in found["drafts"] if isinstance(e, dict) and e.get("state") == "snoozed")
+    away = sum(1 for e in found["drafts"] if isinstance(e, dict) and only_snoozed(e))
     if away:
         parts.append("%d snoozed" % away)
     if found["warnings"]:
