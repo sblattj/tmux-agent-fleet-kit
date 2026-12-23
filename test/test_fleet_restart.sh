@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+# Issue #1053: fleet prepare-restart, and fleet restore on the record it writes, through the real commands on a throwaway
+# fleet: a private tmux server, temp FLEET_STATE, FLEET_CLAUDE_HOME and HOME, a stub claude. The computer's restart is the
+# end of that tmux server. RESTART_TEST_FLEET: run against another tree's bin/fleet for a red run. Exit 1 on any FAIL.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+if [ -z "${FLEET_TEST_AS_PERSON:-}" ] && python3 "$HERE/lane_env.py"; then  # issue #999: the calls here play the human
+  FLEET_TEST_AS_PERSON=1 exec python3 "$HERE/fleet_as.py" human -- bash "$HERE/$(basename "$0")" "$@"
+fi
+FLEET=$(cd "$(dirname "${RESTART_TEST_FLEET:-$HERE/../bin/fleet}")" && pwd -P)/fleet
+KIT=$(cd "$(dirname "$FLEET")/.." && pwd -P)
+WAIT=${RESTART_TEST_WAIT:-90}
+for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+unset TMUX TMUX_PANE CODEX_THREAD_ID CODEX_SESSION_ID
+. "$HERE/no_host_roles.sh"
+. "$HERE/no_host_tick.sh"
+T=$(mktemp -d "${TMPDIR:-/tmp}/rebtest.XXXXXX") && T=$(cd "$T" && pwd -P) && [ -n "$T" ] || exit 1
+no_host_tick "$T"
+export FLEET_TMUX_SOCKET=rebtest-$$ FLEET_TMUX_SESSION=rts FLEET_STATE=$T/state FLEET_CLAUDE_HOME=$T/claude
+export FLEET_CONFIG_DIR=$T/config FLEET_SIDE_WATCH_SPAWN=0 FLEET_STOP_WAIT=1 FLEET_PAUSE_GAP=0.1 FLEET_PAUSE_POLL=0.2
+export FLEET_DESK_PASSTHROUGH=0 FLEET_RESTART_SETTLE=20 FLEET_RESTART_CALLER_WAIT=1
+# never the fleet this box runs: a scratch HOME and state dir, or no run at all
+case $(cd "$T" && pwd -P):$FLEET_STATE:$HOME in "$T:$T/state:$T/"*) ;; *) echo "FAIL not in the scratch dir: $FLEET_STATE, $HOME"; exit 1 ;; esac
+if [ -e "$FLEET_STATE" ]; then echo "FAIL $FLEET_STATE is there already"; exit 1; fi
+W=$T/work
+mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$FLEET_CLAUDE_HOME/sessions" "$FLEET_CONFIG_DIR" "$W" "$T/bin"
+. "$HERE/reap_run_procs.sh"
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
+  reap_run_procs "$T"; rm -rf "${T:?}"
+  exit "$rc"
+}
+trap cleanup EXIT
+tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
+tm -f /dev/null new-session -d -x 200 -y 50 -s "$FLEET_TMUX_SESSION" -n home -c "$T" || { echo "FAIL could not start private tmux"; exit 1; }
+
+FAILS=0
+pass() { echo "PASS $1"; }
+fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); return 1; }
+t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then pass "$label"; else fail "$label"; fi; }
+eq() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (expected '$2', got '$3')"; fi; }
+has() { case $2 in *"$3"*) pass "$1" ;; *) fail "$1 (no '$3' in: $2)" ;; esac; }
+hasnt() { case $2 in *"$3"*) fail "$1 ('$3' in: $2)" ;; *) pass "$1" ;; esac; }
+run() { out=$("$@" 2>&1); rc=$?; }
+waitfor() { local end=$(($(date +%s) + WAIT)); while ! "$@" >/dev/null 2>&1; do [ "$(date +%s)" -lt "$end" ] || return 1; sleep 0.2; done; }
+
+# stub claude: its session file says idle, and each line typed into it goes to typed/<lane>
+cat > "$T/bin/claude" <<STUB
+#!/usr/bin/env bash
+[ "\${1:-}" != auth ] || exit 0
+n=; s=; prev=
+for a in "\$@"; do case \$prev in -n) n=\$a ;; --session-id|--resume) s=\$a ;; esac; prev=\$a; done
+mkdir -p "$T/typed"
+printf '{"sessionId":"%s","pid":%s,"status":"idle","statusUpdatedAt":%s000}\n' "\$s" "\$\$" "\$(date +%s)" > "$FLEET_CLAUDE_HOME/sessions/\$\$.json"
+printf %s "\$\$" > "$T/typed/\$n.pid"
+echo "start \$s \$(date +%s)" >> "$T/typed/\$n.starts"
+while printf '\n\xe2\x9d\xaf ' && IFS= read -r l; do printf '%s\n' "\$l" >> "$T/typed/\$n"; done
+STUB
+chmod +x "$T/bin/claude"
+export FLEET_CLAUDE_BIN=$T/bin/claude
+R=$FLEET_STATE/roster.json
+field() { jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // ""' "$R"; }
+turn() { local f; f=$FLEET_CLAUDE_HOME/sessions/$(cat "$T/typed/$1.pid").json; jq -c --arg s "$2" '.status = $s' "$f" > "$f.t" && mv "$f.t" "$f"; }
+starts() { if [ -f "$T/typed/$1.starts" ]; then wc -l < "$T/typed/$1.starts" | tr -d ' '; else echo 0; fi; }
+lines() { if [ -f "$FLEET_STATE/inbox/$1.jsonl" ]; then grep -c -- "$2" "$FLEET_STATE/inbox/$1.jsonl"; else echo 0; fi; }
+
+REC=$FLEET_STATE/restart/record.json
+up() { local p; p=$(field "$1" pane); [ -n "$p" ] && tm list-panes -a -F '#{pane_id} #{pane_dead}' 2>/dev/null | grep -qx "$p 0"; }
+down() { ! up "$1"; }
+talk() { # lane goal(none|active): a transcript, so its session can be resumed
+  local f=$FLEET_CLAUDE_HOME/projects/slug/$(field "$1" session_id).jsonl
+  printf '{"type":"user","timestamp":"2026-12-01T10:00:00Z","message":{"role":"user","content":"x"}}\n' > "$f"
+  [ "$2" = none ] || printf '{"type":"user","timestamp":"2026-12-01T10:00:01Z","message":{"role":"user","content":"<local-command-stdout>Goal set: work the goal file</local-command-stdout>"}}\n' >> "$f"
+}
+fleet_now() { # the fleet as a list, read here and not by the code under test: name, status, cli, session, window, runs
+  local n p w
+  for n in $(jq -r 'keys[]' "$R"); do
+    p=$(field "$n" pane); w=-
+    if up "$n"; then w=$(tm display-message -p -t "$p" '#{window_name}'); fi
+    echo "$n $(field "$n" status) $(field "$n" cli) $(field "$n" session_id) $w"
+  done
+}
+snap() { (cd "$FLEET_STATE" && find . -type f ! -name '*.lock' ! -name .lock ! -path './log/*' -exec cksum {} + | sort); }
+order() { tm list-windows -t "=$FLEET_TMUX_SESSION" -F '#{window_name}' | grep -v '^desk\|^home$' | tr '\n' ' '; }
+
+# ---- the fleet: five desks, workers with every state a restart meets
+DESKS="ROUTE DECIDE AUTH INBOX OUTBOX"
+run "$FLEET" desks up --no-proof --dir "$W"; eq "desks up" 0 "$rc" || printf '    %s\n' "$out"
+printf 'work on it\n' > "$T/prompt.txt"
+printf '/goal Work the living goal file %s; the file wins, or stop after 5 turns.\n' "$T/g.json" > "$T/cond.txt"
+WORKERS="ZED ACT WAITG BG1 QUEUE PARK1 GONE1 DESKT"
+for n in $WORKERS; do
+  if [ "$n" = ACT ]; then run "$FLEET" launch --no-proof --dir "$W" "$n" goal "$T/cond.txt"
+  else run "$FLEET" launch --no-proof --dir "$W" "$n" prompt "$T/prompt.txt"; fi
+  eq "launch $n" 0 "$rc" || printf '    %s\n' "$out"
+done
+for n in $DESKS $WORKERS; do t "$n's stub runs" waitfor test -s "$T/typed/$n.starts"; talk "$n" none; done
+talk ACT active
+run "$FLEET" park PARK1 --no-compact --force; eq "PARK1 is parked" parked "$(field PARK1 status)"
+run "$FLEET" stop GONE1; t "GONE1 was stopped by a person" down GONE1
+jq '.DESKT.needs = "desktop"' "$R" > "$R.t" && mv "$R.t" "$R"
+mkdir -p "$FLEET_STATE/goal-wait"
+printf '{"lane":"WAITG","goal":"%s","calls":["R1"],"at":"2026-12-01T10:00:00Z","holds":{"R1":"PUBLISH GO"}}\n' "$T/g.json" > "$FLEET_STATE/goal-wait/WAITG.json"
+before_order=$(order)
+before_layout=$(tm display-message -p -t "$(field ROUTE pane)" '#{window_layout}')
+before=$(fleet_now)
+
+# ---- who may
+for r in decide worker outbox auth; do
+  run env FLEET_ROLE=$r "$FLEET" prepare-restart --wait 0
+  eq "role $r can't" 1 "$rc"; has "role $r hears that ROUTE runs it" "$out" "ROUTE runs it"
+  run env FLEET_ROLE=$r "$FLEET" login-start on; eq "role $r can't switch the login start on" 1 "$rc"
+done
+t "a refused one writes nothing" test ! -e "$FLEET_STATE/pause.json"
+
+# ---- NOT SAFE: named, nothing stopped, nothing recorded
+turn BG1 shell
+sleep 600 & slot=$!
+"$FLEET" test-slot take --slots 1 --holder other --pid "$slot" >/dev/null
+( exec "$FLEET" test-slot run --slots 1 --holder QUEUE --wait 600 -- true ) > /dev/null 2>&1 & queue=$!
+queued() { "$FLEET" test-slot status --json | jq -e '.waiting | length == 1'; }
+t "QUEUE waits in the test queue" waitfor queued
+s0=$(snap)
+run "$FLEET" prepare-restart --dry-run
+eq "a dry run with work left is exit 3" 3 "$rc"; has "it names the background command" "$out" "BG1 has a background command running"
+has "it lists what it would stop" "$out" "would stop"
+eq "a dry run writes nothing" "$s0" "$(snap)"
+run "$FLEET" prepare-restart --wait 0
+eq "NOT SAFE is exit 3" 3 "$rc"; has "it says so" "$out" "NOT SAFE"
+for w in "BG1 has a background command running" "QUEUE waits in the kit test queue" "other holds kit test slot" "DESKT"; do has "it names: $w" "$out" "$w"; done
+has "it says how to go on" "$out" "--cut"
+t "it stays paused" test -e "$FLEET_STATE/pause.json"
+t "with no record" test ! -e "$REC"
+for n in ROUTE ZED BG1 DESKT; do t "$n still runs" up "$n"; done
+run "$FLEET" prepare-restart --wait 0 --cut BG1,QUEUE
+eq "naming some of them is not enough" 3 "$rc"; t "and nothing was stopped" up BG1
+eq "a lane that must stop for it can say so" 0 "$(lines ZED 'FLEET PAUSED')"
+
+# ---- messages while it is paused
+run "$FLEET" send ACT "note for act"; run "$FLEET" send PARK1 "note for park1"
+eq "one row for ACT" 1 "$(lines ACT 'note for act')"
+before_starts="$(starts ACT) $(starts PARK1)"
+
+# ---- go: every item named
+run "$FLEET" prepare-restart --wait 0 --cut BG1,QUEUE,other,DESKT,NOSUCH
+eq "it stops the fleet" 0 "$rc" || printf '    %s\n' "$out"
+has "a name that matches nothing is a note" "$out" "NOSUCH"
+has "it says what to do next" "$out" "Restart the computer"; has "and what after it" "$out" "fleet restore"
+for n in $DESKS $WORKERS; do t "$n is stopped" down "$n"; done
+t "the record is there" jq -e '.lanes | length == 13' "$REC"
+eq "the record says who ran" "ACT AUTH BG1 DECIDE DESKT INBOX OUTBOX QUEUE ROUTE WAITG ZED" "$(jq -r '[.lanes[] | select(.live) | .name] | sort | join(" ")' "$REC")"
+eq "every one of them is marked stopped" 0 "$(jq '[.lanes[] | select(.live and (.stopped | not))] | length' "$REC")"
+eq "it has the goal states" active "$(jq -r '.lanes[] | select(.name == "ACT") | .goalState' "$REC")"
+t "each live pane has a layout" jq -e 'all(.lanes[] | select(.live); (.layout | length)>0)' "$REC"
+eq "the desk layout matches tmux" "$before_layout" "$(jq -r '.lanes[] | select(.name == "ROUTE") | .layout' "$REC")"
+eq "it has the windows in their order" "$before_order" "$(jq -r '[.lanes[] | select(.live and (.window | startswith("desk") | not))] | sort_by(.index) | .[].window' "$REC" | tr '\n' ' ')"
+t "and the goal that waits" jq -e '.lanes[] | select(.name == "WAITG") | .goalWait' "$REC"
+for n in $DESKS ZED ACT; do t "$n has a handoff" test -s "$FLEET_STATE/handoff/$n.md"; done
+stops=$(grep -o '[A-Z0-9]* stopped pane' "$FLEET_STATE/log/fleet.log" | awk '{print $1}' | tail -11 | tr '\n' ' ')
+eq "the desks stopped after the workers, ROUTE last" "ROUTE" "$(echo $stops | awk '{print $NF}')"
+eq "the workers came first" "" "$(echo $stops | awk '{for (i = NF - 4; i <= NF; i++) if ($i !~ /^(ROUTE|DECIDE|AUTH|INBOX|OUTBOX)$/) print $i}')"
+eq "the phase" stopped "$(jq -r .phase "$FLEET_STATE/pause.json")"
+rec0=$(cksum < "$REC")
+run "$FLEET" prepare-restart --wait 0; eq "running it again is fine" 0 "$rc"; has "and says the same" "$out" "Restart the computer"
+eq "the record is the same" "$rec0" "$(cksum < "$REC")"
+run "$FLEET" pause --wait 0; eq "fleet pause does not touch a fleet that is ready for a restart" 1 "$rc"
+run "$FLEET" launch --no-proof --dir "$W" NEW1 prompt "$T/prompt.txt"
+eq "no launch now" 1 "$rc"; has "and it names the way back" "$out" "fleet restore"
+has "fleet ls names it too" "$("$FLEET" ls 2>&1)" "fleet restore"
+
+# ---- the computer restarts
+kill "$slot" "$queue" 2>/dev/null; wait "$slot" "$queue" 2>/dev/null
+kill_own_tmux "$FLEET_TMUX_SOCKET"
+s0=$(snap)
+run "$FLEET" restore --dry-run; eq "restore --dry-run" 0 "$rc" || printf '    %s\n' "$out"
+has "it lists the lane" "$out" "ZED"; eq "and writes nothing" "$s0" "$(snap)"
+run "$FLEET" resume --dry-run; has "resume leads to the same place" "$out" "fleet restore"
+run env FLEET_ROLE=worker "$FLEET" restore; eq "a worker can't restore" 1 "$rc"
+has "tick says what is open" "$("$FLEET" tick 2>&1)" "fleet restore"
+t "and tick starts nothing" down ROUTE
+
+# ---- one lane can't start: the rest is up, the record and the pause stay, and a second run finishes
+mv "$W" "$W.away"; mkdir "$W"  # the lanes' own directory is back below; ZED's row points at one that is gone
+jq --arg d "$T/nodir" '.ZED.dir = $d' "$R" > "$R.t" && mv "$R.t" "$R"
+run "$FLEET" restore --no-proof
+eq "a restore that misses one lane is exit 1" 1 "$rc"; has "and names it" "$out" "ZED"
+t "the record stays" test -e "$REC"; t "the pause stays" test -e "$FLEET_STATE/pause.json"
+for n in ROUTE DECIDE ACT WAITG; do t "$n is back meanwhile" up "$n"; done
+eq "no held message went out yet" 0 "$(lines ACT 'waited in your inbox')"
+s1="$(starts ROUTE) $(starts ACT)"
+jq --arg d "$W" '.ZED.dir = $d' "$R" > "$R.t" && mv "$R.t" "$R"
+run "$FLEET" restore --no-proof
+eq "the second restore finishes" 0 "$rc" || printf '    %s\n' "$out"
+eq "it started nobody twice" "$s1" "$(starts ROUTE) $(starts ACT)"
+t "the record is closed" test ! -e "$REC"
+t "and kept" bash -c 'ls "$1"/restart/done-*.json' _ "$FLEET_STATE"
+t "the pause is over" test ! -e "$FLEET_STATE/pause.json"
+
+# ---- the same fleet as before, compared here
+back() { [ "$(starts PARK1)" -ge 2 ]; }
+t "the parked lane came back for its message only" waitfor back
+after=$(fleet_now | sed 's/^PARK1 live \(.*\) [^ ]*$/PARK1 parked \1 -/')
+want=$(printf '%s\n' "$before" | sed 's/^\(DESKT .*\) [^ ]*$/\1 -/')
+eq "name, status, CLI, session and window of every lane" "$want" "$after"
+eq "the workers' windows in the order they had; ZED came with the second run" "$(echo "$before_order" | sed 's/DESKT //; s/ZED //')ZED " "$(order | sed 's/PARK1 //')"
+for n in ROUTE DECIDE ACT WAITG ZED BG1 QUEUE; do
+  eq "$n runs its own session" "$(awk 'NR == 1 {print $2}' "$T/typed/$n.starts")" "$(tail -1 "$T/typed/$n.starts" | awk '{print $2}')"
+done
+t "the goal that waited still waits" test -e "$FLEET_STATE/goal-wait/WAITG.json"
+t "GONE1 stays stopped" down GONE1; t "the desktop lane stays down" down DESKT
+has "and it was said" "$out" "DESKT"
+for n in ACT PARK1; do eq "$n has its message once" 1 "$(lines "$n" "note for")"; eq "$n got one pointer" 1 "$(lines "$n" 'waited in your inbox')"; done
+t "ACT was told in its pane" waitfor grep -q inbox "$T/typed/ACT"
+eq "BG1 hears once that its command was cut" 1 "$(lines BG1 'background command')"
+eq "QUEUE hears that its place is gone" 1 "$(lines QUEUE 'place in the kit test queue is gone')"
+eq "ZED, which lost nothing, hears nothing" 0 "$(lines ZED 'fleet')"
+run "$FLEET" restore --no-proof; eq "one more restore changes nothing" "0 $s1" "$rc $(starts ROUTE) $(starts ACT)"
+eq "and sends nothing" "1 1" "$(lines ACT 'waited in your inbox') $(lines BG1 'background command')"
+run "$FLEET" launch --no-proof --dir "$W" NEW1 prompt "$T/prompt.txt"; eq "lanes start again" 0 "$rc" || printf '    %s\n' "$out"
+
+# ---- ROUTE runs it: it goes on without ROUTE, and stops ROUTE last
+for n in $DESKS ZED ACT WAITG BG1 QUEUE PARK1 NEW1; do if up "$n"; then turn "$n" idle; talk "$n" none; fi; done
+turn ROUTE busy
+run env FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" prepare-restart --wait 0
+eq "ROUTE may" 0 "$rc" || printf '    %s\n' "$out"; has "it names its log" "$out" "prepare-restart.log"
+ready() { [ "$(jq -r .phase "$FLEET_STATE/pause.json")" = stopped ]; }
+t "it stops the fleet, ROUTE included" waitfor ready || cat "$FLEET_STATE/log/prepare-restart.log"
+t "ROUTE is down" down ROUTE
+eq "ROUTE was the last" ROUTE "$(grep -o '[A-Z0-9]* stopped pane' "$FLEET_STATE/log/fleet.log" | awk '{print $1}' | tail -1)"
+
+# ---- it died halfway: the record is whole, some lanes run. Running it again stops the rest; restore works as well
+run "$FLEET" restore --no-proof; eq "restore with no computer restart in between" 0 "$rc" || printf '    %s\n' "$out"
+for n in $DESKS ZED ACT WAITG BG1 QUEUE PARK1 NEW1; do if up "$n"; then turn "$n" idle; fi; done
+run env FLEET_RESTART_DIE_AFTER=2 "$FLEET" prepare-restart --wait 0
+t "control: it died with lanes up" up ROUTE; t "and its record is whole" jq -e '.lanes | length > 10' "$REC"
+turn DECIDE busy
+run "$FLEET" prepare-restart --wait 0
+eq "a lane that works again is not cut" 3 "$rc"; has "it is named" "$out" "DECIDE is in the middle of a turn"; t "it runs on" up DECIDE
+turn DECIDE idle
+run "$FLEET" prepare-restart --wait 0; eq "the next run stops the rest" 0 "$rc" || printf '    %s\n' "$out"
+t "ROUTE is down now" down ROUTE
+
+# ---- a lane that never comes back, and a record nobody can read
+jq --arg d "$T/nodir" '.NEW1.dir = $d' "$R" > "$R.t" && mv "$R.t" "$R"
+run "$FLEET" restore --no-proof; eq "NEW1 can't start" 1 "$rc"; has "it says how to go on without it" "$out" "--without NEW1"
+run "$FLEET" send NEW1 "keep this unread"
+t "excluded worker has a wake pending" test -f "$FLEET_STATE/pause-held/NEW1.json"
+jq --arg d "$W" '.NEW1.dir = $d' "$R" > "$R.t" && mv "$R.t" "$R"
+run "$FLEET" restore --no-proof --without NEW1; eq "restore goes on without it" 0 "$rc" || printf '    %s\n' "$out"
+t "the held wake did not restart the excluded worker" down NEW1
+eq "its message stays in the inbox" 1 "$(lines NEW1 'keep this unread')"
+t "the pause is over then" test ! -e "$FLEET_STATE/pause.json"
+run "$FLEET" pause --wait 0 --no-tell; printf '{"lanes": [' > "$REC"
+run "$FLEET" restore --no-proof; eq "a damaged record is not guessed at" 1 "$rc"; has "it says what to do" "$out" "--drop-record"
+run "$FLEET" pause status; eq "status works" 0 "$rc"
+run "$FLEET" restore --drop-record; eq "dropping it works" 0 "$rc"; t "it is moved aside" test ! -e "$REC"
+t "the fleet is still paused" test -e "$FLEET_STATE/pause.json"
+run "$FLEET" resume; eq "and resume ends that" 0 "$rc"
+
+# ---- the start at sign-in (fleet login-start, issue #1053): a paused fleet stays as it is, a record is brought back
+export FLEET_SIGN_IN_RETRY=0.2 FLEET_SIGN_IN_NET_URL=file:///dev/null
+mkdir -p "$HOME/.claude"; echo '{"skipDangerousModePermissionPrompt": true}' > "$HOME/.claude/settings.json"
+SLOG=$FLEET_STATE/log/start-at-sign-in.log
+for n in $DESKS ZED ACT WAITG BG1 QUEUE PARK1 NEW1; do if up "$n"; then turn "$n" idle; talk "$n" none; fi; done
+run "$FLEET" prepare-restart --wait 0; eq "ready for a restart once more" 0 "$rc" || printf '    %s\n' "$out"
+mv "$REC" "$T/rec"; kill_own_tmux "$FLEET_TMUX_SOCKET"
+run "$FLEET" start --at-sign-in --once --no-proof
+eq "paused with no record: it ends well" 0 "$rc"; t "starts nothing" down ROUTE; has "and says why" "$(cat "$SLOG")" "the fleet is paused, so nothing was started"
+mv "$T/rec" "$REC"
+run "$FLEET" start --at-sign-in --once --no-proof
+eq "with a record it ends well" 0 "$rc"; for n in ROUTE DECIDE ZED ACT; do t "$n is back after the sign-in" up "$n"; done || cat "$SLOG"
+t "and the pause is over" test ! -e "$FLEET_STATE/pause.json"
+has "its log says so" "$(cat "$SLOG")" "the fleet is back"
+
+[ "$FAILS" = 0 ] && echo "OK all" || echo "$FAILS FAILED"
+[ "$FAILS" = 0 ]

@@ -53,7 +53,8 @@
         "capability": "shell",
         "match": [
           "fleet reopen*",
-          "fleet restore*"
+          "fleet restore*",
+          "fleet prepare-restart*"
         ],
         "effect": "deny"
       },
@@ -61,7 +62,8 @@
         "capability": "shell",
         "match": [
           "tafk reopen*",
-          "tafk restore*"
+          "tafk restore*",
+          "tafk prepare-restart*"
         ],
         "effect": "deny"
       },

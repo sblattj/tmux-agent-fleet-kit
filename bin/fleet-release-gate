@@ -409,6 +409,9 @@ def lock(sha):
 
 
 def cmd_run(a):
+    pause = os.path.join(os.path.dirname(state_dir()), "pause.json")
+    if os.path.lexists(pause):
+        refuse("the fleet is paused. Retry after fleet resume.")
     repo = repo_root(a.repo)
     legs = [l.strip() for l in a.legs.split(",") if l.strip()]
     bad = [l for l in legs if l not in LEGS]
@@ -442,6 +445,8 @@ def cmd_run(a):
                 return 128 + stop[0]
             print(f"release-gate: BUSY: no free test slot after {int(a.timeout)}s; no leg started", flush=True)
             return 3
+        if os.path.lexists(pause):
+            refuse("the fleet is paused. Retry after fleet resume.")
         git(repo, "worktree", "add", "--detach", wt, sha)
         head = git(wt, "rev-parse", "HEAD")
         if head != sha:

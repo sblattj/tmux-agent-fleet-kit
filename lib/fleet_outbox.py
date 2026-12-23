@@ -3413,8 +3413,19 @@ def readback(mid, cfg, tab, ap=None, sent=False, command=None):
     log("readback", m, stagedTab=tab)
 
 
+def not_while_paused():
+    """Issue #1053: a send that has not started waits for the resume. Nothing sends it then: OUTBOX runs it again, and
+    the approval's age and the chat's newer messages are checked as for any send."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import fleet_mesh
+    if fleet_mesh.paused():
+        raise Fail("send: %s; nothing was sent and the approval still counts, so run it again after fleet resume"
+                   % fleet_mesh.PAUSED)
+
+
 def cmd_send(a):
     require_sender("send")
+    not_while_paused()
     cfg = load_config()
     settings = cfg["send"]
     if not settings["enabled"]:
@@ -3458,6 +3469,7 @@ def cmd_send(a):
         with checked_payload(a.id, cfg, "send") as (d, m, (binding, text, files, fingerprint)):
             # Read again under the lock: a switch turned off since the approval stops a send that hasn't started.
             current = load_config()
+            not_while_paused()
             clean_snapshots()
             shown = m.get("sendPreview")
             if not shown:

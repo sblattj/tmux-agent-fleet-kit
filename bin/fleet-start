@@ -13,7 +13,9 @@
 # --at-sign-in is what Windows runs when you sign in (install/windows/bootstrap.ps1). It opens no Claude for you and asks
 # nothing. It resumes the desks that should run, then the schedule and the relay agent. A desk you stopped or switched
 # off, a relay you stopped and a held schedule stay that way, and a fleet that never ran is left alone. It stays until no
-# lane, desk or relay agent runs, since WSL 2 can shut Linux down once nothing started from Windows is left in it.
+# lane, desk or relay agent runs, since WSL 2 can shut Linux down once nothing started from Windows is left in it;
+# --once ends it as soon as all is started (fleet login-start on macOS uses it, issue #1053).
+# After fleet prepare-restart it runs fleet restore: exactly what ran comes back. A paused fleet gets nothing started.
 # Its log is log/start-at-sign-in.log in the fleet's state directory.
 set -u
 SELF=${BASH_SOURCE[0]}
@@ -22,11 +24,12 @@ ROOT=$(cd "$BINDIR/.." && pwd -P)
 
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 
-dir= at_sign_in= rest=()
+dir= at_sign_in= once= rest=()
 while [ $# -gt 0 ]; do
   case $1 in
     -h|--help) awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$SELF"; exit 0 ;;
     --at-sign-in) at_sign_in=1; shift ;;
+    --once) once=1; shift ;;
     --dir) [ $# -ge 2 ] || { echo "usage: fleet start [--dir D] [fleet desks up options]" >&2; exit 2; }; dir=$2; shift 2 ;;
     *) rest+=("$1"); shift ;;
   esac
@@ -46,17 +49,36 @@ dead_desks() { # comma separated: the desks fleet restore would bring back, less
   set -o pipefail
   fl restore --dry-run --json | jq -rs '[.[] | select(.action == "desk" and .stopped != true) | .name] | join(",")'
 }
+can_start() { # the network answers (waited for on the first try), and Claude would not stop at a question
+  local try=$1 how=$2 n=0
+  until [ "$try" != 1 ] || curl -s -o /dev/null --max-time 5 "${FLEET_SIGN_IN_NET_URL:-https://api.anthropic.com/}"; do
+    n=$((n + 1)); [ "$n" -lt 60 ] || { say "no network after $n tries; starting the desks anyway"; break; }
+    sleep "${FLEET_SIGN_IN_RETRY:-5}"
+  done
+  signed_in || { say "Claude is not signed in, so no desk was started. In a terminal: $how"; return 1; }
+  accepted || { say "Bypass Permissions mode was not accepted, so no desk was started. In a terminal: $how"; return 1; }
+}
+bring_back_record() { # issue #1053: what fleet prepare-restart wrote down; it also ends the pause
+  local try
+  for try in 1 2 3; do
+    # A Codex-only fleet may not even have Claude installed.
+    if ! jq -e '[.cut[]? | select(.kind == "no-return") | .name] as $skip |
+        [.lanes[] | select(.live and .cli == "claude") | .name] - $skip | length == 0' "$STATE/restart/record.json" >/dev/null; then
+      can_start "$try" "fleet start, then fleet restore" || return
+    fi
+    say "bringing back what fleet prepare-restart stopped (try $try)"
+    if fl restore ${rest[@]+"${rest[@]}"}; then say "the fleet is back"; return; fi
+    say "the fleet is not all back"
+    [ "$try" = 3 ] || sleep "${FLEET_SIGN_IN_RETRY:-20}"
+  done
+  say "gave up after 3 tries. In a terminal: fleet restore"
+}
 bring_back_desks() {
-  local only rdir try n=0
+  local only rdir try
   for try in 1 2 3; do
     only=$(dead_desks) || { say "could not read which desks should run. In a terminal: fleet start"; return; }
     [ -n "$only" ] || { say "no desk is missing"; return; }
-    until [ "$try" != 1 ] || curl -s -o /dev/null --max-time 5 "${FLEET_SIGN_IN_NET_URL:-https://api.anthropic.com/}"; do
-      n=$((n + 1)); [ "$n" -lt 60 ] || { say "no network after $n tries; starting the desks anyway"; break; }
-      sleep "${FLEET_SIGN_IN_RETRY:-5}"
-    done
-    signed_in || { say "Claude is not signed in, so no desk was started. In a terminal: fleet start"; return; }
-    accepted || { say "Bypass Permissions mode was not accepted, so no desk was started. In a terminal: fleet start"; return; }
+    can_start "$try" "fleet start" || return
     rdir=${dir:-$(jq -r '.ROUTE.dir // ""' "$STATE/roster.json")}
     [ -d "$rdir" ] || { rdir=${FLEET_DIR:-$HOME/fleet}; mkdir -p "$rdir"; }
     say "bringing back $only (try $try)"
@@ -79,9 +101,13 @@ at_sign_in() {
   if [ -f "$log" ]; then tail -n 500 "$log" > "$log.$$" && cat "$log.$$" > "$log"; rm -f "$log.$$"; fi
   exec >> "$log" 2>&1 < /dev/null
   say "start at sign-in"
-  bring_back_desks
+  if [ -e "$STATE/restart/record.json" ] || [ -L "$STATE/restart/record.json" ]; then bring_back_record
+  elif [ -e "$STATE/pause.json" ] || [ -L "$STATE/pause.json" ]; then
+    say "the fleet is paused, so nothing was started. In a terminal: fleet resume, then fleet start"; return 0
+  else bring_back_desks; fi
   fl schedule ensure || say "the schedule did not start"  # says so and does nothing when it is held
   fl relay tick || say "the relay agent did not start"    # leaves an agent alone that a person stopped
+  if [ -n "$once" ]; then say "done"; return 0; fi
   . "$ROOT/lib/fleet_tmux_socket.sh"; fleet_tmux_socket_resolve || return 1
   # three looks in a row, so a restart of the desks or the agent in between does not end it
   while [ "$missed" -lt 3 ]; do

@@ -58,6 +58,6 @@ dry() { "$FLEET" launch --dry-run "$@" 2>&1; }
 # or Read tool, because any such deny/ask rule turns off Claude's dangerous-rm waiver (the lane then stops on the
 # rm safety prompt). The guard lists are the old --settings lists minus AskUserQuestion.
 want_orch='["Edit","Write","NotebookEdit","Bash(git commit:*)","Bash(git push:*)","AskUserQuestion"]'
-want_desk='["Edit","Write","NotebookEdit","Bash(fleet launch:*)","Bash(tafk launch:*)","Bash(fleet park:*)","Bash(tafk park:*)","Bash(fleet stop:*)","Bash(tafk stop:*)","Bash(fleet reopen:*)","Bash(fleet restore:*)","Bash(tafk reopen:*)","Bash(tafk restore:*)","Bash(git commit:*)","Bash(git push:*)","AskUserQuestion"]'
-want_work='["Bash(fleet launch:*)","Bash(tafk launch:*)","Bash(fleet park:*)","Bash(tafk park:*)","Bash(fleet stop:*)","Bash(tafk stop:*)","Bash(fleet reopen:*)","Bash(fleet restore:*)","Bash(tafk reopen:*)","Bash(tafk restore:*)","AskUserQuestion"]'
+want_desk='["Edit","Write","NotebookEdit","Bash(fleet launch:*)","Bash(tafk launch:*)","Bash(fleet park:*)","Bash(tafk park:*)","Bash(fleet stop:*)","Bash(tafk stop:*)","Bash(fleet reopen:*)","Bash(fleet restore:*)","Bash(fleet prepare-restart:*)","Bash(tafk reopen:*)","Bash(tafk restore:*)","Bash(tafk prepare-restart:*)","Bash(git commit:*)","Bash(git push:*)","AskUserQuestion"]'
+want_work='["Bash(fleet launch:*)","Bash(tafk launch:*)","Bash(fleet park:*)","Bash(tafk park:*)","Bash(fleet stop:*)","Bash(tafk stop:*)","Bash(fleet reopen:*)","Bash(fleet restore:*)","Bash(fleet prepare-restart:*)","Bash(tafk reopen:*)","Bash(tafk restore:*)","Bash(tafk prepare-restart:*)","AskUserQuestion"]'
 G="$ROOT/lib/fleet_role_guard.py"

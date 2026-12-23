@@ -1074,6 +1074,57 @@ fleet burn-pane --json          # the data the frame is drawn from; null is unkn
 
 Any other key does nothing; Ctrl-Z, Ctrl-\\ and Ctrl-S come in as plain bytes, so they can't suspend, kill or freeze the pane. The terminal mode is put back however the pane ends (quit, SIGTERM, SIGHUP). Output to a pipe takes no keys and is cut to the pane's height as before.
 
+## Pause the whole fleet (`fleet pause`, `fleet resume`)
+
+Hold everything still, for example before you update something every lane uses:
+
+```
+fleet pause --reason "updating tmux"  # wait up to 15 min for running work (--wait 30m), then SAFE or NOT SAFE
+fleet pause status                    # is it on, since when, what still runs, whose messages wait; any role, --json too
+fleet resume                          # undo it (--dry-run shows what would happen)
+```
+
+While the fleet is paused:
+
+- Nothing new starts: launch, reopen, restore, start, move, update, `desks up|on|restart`, `night off`, PR loops, side runs and browser jobs are refused with `the fleet is paused`. Their `--dry-run` still works.
+- No timer fires: schedule jobs, tick hooks, `wake` clocks, goal re-arms and limit resumes wait. `fleet tick` shows its table and does nothing else.
+- Messages are taken as always and wait in the inbox. Nothing is typed into a lane and no parked lane reopens. After the resume each lane that got a message gets one pointer to its inbox, however many arrived. A job whose time passed runs once, not once per missed time.
+- An approved outbox send that has not started is refused, and nothing sends it later by itself: OUTBOX runs it again after the resume, with the usual checks on the approval's age and the chat's newer messages.
+
+`fleet pause` never stops anything. It waits for work that already runs, then prints `SAFE` (exit 0) or `NOT SAFE` (exit 3) with each thing by name: an open turn, a dialog on screen, a background command, a kit test slot and its queue, a schedule job, an outbox send, a sign-in or a held auth lock, a lane that is just starting. When the time limit ends the waiting, the pause stays on. A lane whose state can't be read counts as still running.
+
+Running either command twice is fine. When one dies halfway, `fleet resume` clears what is left, and the next tick sends the pointers it still owed. If `pause.json` is damaged, the fleet counts as paused: sends, starts and wakes stay held, reading works, `fleet pause status` says so, and `fleet resume` clears it. While a pause is on, `fleet ls`, `fleet tick` and the info pane show a PAUSED line. Only ROUTE or you can pause or resume (issue #1053).
+
+Resume and restore start desks first, then workers in groups of four. Set `FLEET_RESUME_WAVE_SIZE` to change the group size. Before each group the kit waits up to 30 seconds for one-minute load to fall to twice the CPU count or lower (`FLEET_RESUME_LOAD_WAIT`). It checks for live panes and expected active goals for up to 15 seconds per group (`FLEET_RESUME_WAVE_WAIT`). A missing goal gets one retry at an idle, empty prompt and another check. Check warnings before using the printed recovery command. Existing waits still need their own answer.
+
+A CLI can still start a turn when its own background command finishes. Pause provides no quota or per-turn audit. To resume early, use ROUTE or your own shell.
+
+### Restart the computer (`fleet prepare-restart`, `fleet restore`)
+
+```
+fleet prepare-restart --dry-run   # what still runs, and what it would stop
+fleet prepare-restart             # pause, wait up to 15 min for running work (--wait 30m), write it all down, stop the fleet
+# now restart the computer yourself, sign in, open a terminal
+fleet restore                     # exactly what ran comes back, and the pause ends
+```
+
+`fleet prepare-restart` never restarts the computer. It pauses the fleet first. If the initial wait ends with work still running, the command prints `NOT SAFE` (exit 3) and leaves everything paused and running. A later safety check can stop the shutdown partway through. Wait for `READY` before rebooting. Then wait and run it again, run `fleet resume` to go on working, or name what may be cut: `--cut NAME,NAME`, with the names the `LEFT` lines show. A lane that can't come back by itself (a desktop lane, one with no session id yet) has to be named too. An outbox send can't be cut: it ends by itself within minutes.
+
+A plain pause keeps the relay up. Restart preparation tells connected peer fleets this fleet will be away. Add `--until 2027-01-02T03:04:05Z` for an expected return time. Restore sends a return notice. Neither notice includes the pause reason or worker names. A relay failure produces a warning and work continues. Queued notices may arrive together after an outage.
+
+When it is safe, it writes a handoff for each lane and desk that runs and a record of the whole fleet (`$FLEET_STATE/restart/record.json`: session, goal, parked or live, window name, order and layout, inbox count), then stops the workers, the desks, the schedule and the relay agent, ROUTE last. If a handoff fails, the fleet stays paused and nothing stops. The pause refuses new release gates, test slot requests and locks. Existing test waiters keep their place. Run by ROUTE it goes on in the background, with a log at `$FLEET_STATE/log/prepare-restart.log`. If it dies halfway, run it again, or run `fleet restore`: the record is complete before the first lane stops.
+
+`fleet restore` with a record open starts the lanes and desks that ran, each on its own session with its goal. Parked lanes stay parked and stopped ones stay stopped during the comparison. Afterward, a held message can reopen its recipient as usual. Then it compares the fleet with the record:
+
+- Equal: the pause ends and messages that waited go out, one pointer per lane. A lane whose work you cut is told what was cut, for example that its place in the kit test queue is gone.
+- Not equal: exit 1 with a line per difference. The record and the pause stay. Fix the cause and run it again; it starts only what is missing. `--without NAME` leaves that lane down and keeps its unread messages without waking it. `--drop-record` puts the record aside (the fleet stays paused until `fleet resume`).
+
+A lane that never had a turn has no conversation to bring back, so it starts on its first message again. Text in an input box that was not sent is lost; the lane is named as `LEFT typed` before that.
+
+### Start the fleet when you sign in (`fleet login-start`)
+
+Off by default. On macOS `fleet login-start on` writes a LaunchAgent that runs `fleet start --at-sign-in --once` at each sign-in; `off` removes it, `status` says which. After `fleet prepare-restart` it runs `fleet restore` for you. A paused fleet stays paused and gets nothing started. Otherwise the desks that ran come back, then the schedule and the relay agent; workers stay down until you run `fleet restore`. Its log is `$FLEET_STATE/log/start-at-sign-in.log`. On Windows the setup does this already (#1028). On Linux let your init system run `fleet start --at-sign-in`.
+
 ## Desks off and night mode (`fleet desks off`, `fleet night`)
 
 Turn one desk off until you turn it back on (issue #268):

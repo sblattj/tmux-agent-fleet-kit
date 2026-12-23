@@ -872,9 +872,9 @@ def _glance(m, width, st, gl, caps):
         len(working), "?" if unknown else len(pinned), n(parked_n))
     out += [Line(cut(counts, width)), Line("")]
     import fleet_info_views as views
-    down = views.desk_down_line(m)
-    if down:
-        out += [Line(cut(down, width), "bad"), Line("")]
+    for top in (m.get("pausedLine"), views.desk_down_line(m)):  # issue #1053
+        if top:
+            out += [Line(cut(top, width), "bad"), Line("")]
     sel = (st or {}).get("gsel")
     name_w = min(28, max([len(r["name"]) for r in working + pinned] + [8]))
     rl = _part("recs", width, lambda: recs_lines(m, width, caps.get("recs")))  # issue #947: above WORKING and WAITING ON YOU

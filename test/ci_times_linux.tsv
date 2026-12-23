@@ -98,6 +98,9 @@ test_call_snooze_topic.py	9.0
 test_call_source.py	2.6
 test_decide_chat_cards.py	3.0
 test_desk_view.py	50.0
+test_fleet_pause.py	15.0
+test_fleet_pause.sh	110.0
+test_fleet_restart.sh	180.0
 test_fresh_handoff_account_change.sh	20.0
 test_installs_rerun_newline.sh	3.0
 test_lane_name_rule.py	1.0
@@ -273,6 +276,7 @@ test_local_model_opencode_real.py	0.1
 test_local_model_remote.sh	4.9
 test_local_model_sources.py	4.7
 test_login_env_drift.sh	24.0
+test_login_start.py	4.0
 test_loopback_httpd.py	2.1
 test_ls_one_pass.sh	2.1
 test_mcp_direct.sh	9.3
@@ -319,6 +323,7 @@ test_outbox_ll_lane_view.py	4.0
 test_outbox_ll_rec.py	3.0
 test_outbox_local_draft_sends_via_whosaid.sh	5.0
 test_outbox_quiet_chat.py	35.2
+test_outbox_paused.sh	8.0
 test_outbox_send_delivered.py	60.0
 test_outbox_sent_needs_proof.py	25.0
 test_outbox_living.py	273.5
@@ -352,6 +357,7 @@ test_park_process_tree.sh	110.6
 test_parked_desk_cron_wake.py	0.8
 test_parked_desk_cron_wake_e2e.sh	20.0
 test_parked_row_live_pane.sh	11.9
+test_pause_notice.py	0.6
 test_peer_send_time.py	0.5
 test_plugin.sh	10.5
 test_plugin_hot_enable.sh	1.3

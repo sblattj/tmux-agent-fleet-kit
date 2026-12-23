@@ -237,6 +237,8 @@ def wake(name, entry, sid, pane, stop):
 def step(name):
     """The watcher's step for one lane: "none" when there is nothing to do now, else what happened."""
     import fleet_account_dialog as ad  # lazy: it imports this module
+    if mesh.paused():  # issue #1053: nothing is typed; the watcher looks again after the resume
+        return "none"
     got = ad.entry_of(name)
     if not got:
         return "none"
