@@ -660,6 +660,57 @@ class Ends(Hand):
             rc, out = self.say("confirm sent %s" % n)
         self.assertEqual(rc, 0, out)
 
+    def combined_host(self, include=False, *, own=False):
+        other = "The second report is ready."
+        if not own:
+            self.draft("b", other)
+            self.edit("b", createdAt="2025-01-01T00:00:00Z")
+        n = self.approved()
+        self.expire("a")
+        self.press("a", TEXT, rc=1)
+        host = "a" if own else "b"
+        self.add("b" if own else "a", other if own else TEXT, "--join", host, thread=THREAD)
+        self.combine(host, other + "\n" + TEXT if include else other)
+        self.fleet("verify", host)
+        return n
+
+    def test_answer_after_host_sent(self):
+        n = self.combined_host()
+        self.approve_shown("b")
+        self.send("b")
+        prior = self.row("b")
+        rc, out = self.say("sent " + n)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("stays in", out)
+        self.assertEqual(self.row("b"), prior)
+
+    def host_result(self, second):
+        n = self.combined_host()
+        self.configure()
+        self.approve_shown("b")
+        (self.root / "hold").touch()
+        p = self.start("send", "b", desk="outbox", signal="sending")
+        if second:
+            (self.root / "list.json").write_text(json.dumps([{"id": "a", "state": "sent", "messageId": "earlier"}]))
+            self.fleet("sync")
+        else:
+            self.answer(n, "sent")
+        (self.root / "hold").unlink()
+        out = p.communicate(timeout=45)[0]
+        self.assertEqual(p.returncode, 0, out)
+        for message in (out, self.inbox("DECIDE", "result")[-1]):
+            if second:
+                self.assertIn("went out twice: message earlier", message)
+            else:
+                self.assertNotIn("twice", message)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_answer_while_host_sends(self):
+        self.host_result(False)
+
+    def test_host_receives_another_message_id(self):
+        self.host_result(True)
+
     def joined_answer(self, *, before=False, copied=False, reverse=False, words="sent", live=False):
         other = "The second report is ready."
         if reverse:

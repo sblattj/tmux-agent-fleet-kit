@@ -599,7 +599,7 @@ def mark(r, answer, by):
 def joined_host(d, m, r):
     """Find the draft holding this earlier text at this destination, in either join order."""
     host = ob.living.host_of(d, m)
-    if not host or not any(same_target(target, place(host)) for target in r["places"]):
+    if not host or host["state"] not in ob.OPEN or not any(same_target(target, place(host)) for target in r["places"]):
         return None
     if host is m and current(r, m):
         return host if host.get("merge") else None  # a finished combination may itself be the held text
@@ -634,10 +634,9 @@ def cmd_hold_answer(a):
             host.setdefault("sentOutside", {}).setdefault(a.id, "unknown")
             if host.get("merge"):
                 host["merge"]["token"] = uuid.uuid4().hex[:12]
-            if host["state"] in ob.OPEN:
-                fresh_start(host)
-                host.pop("approval", None)
-                ob.set_state(host, "drafted" if host.get("merge") else "stale")
+            fresh_start(host)
+            host.pop("approval", None)
+            ob.set_state(host, "drafted" if host.get("merge") else "stale")
             ob.log("sent-earlier-text", m, into=host["id"], settledBy=by)
         elif changed and a.answer == SENT:
             m["sentPrior"] = m["state"]
