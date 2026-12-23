@@ -656,3 +656,4 @@ test_outbox_teams_channel.py	20.9
 test_first_start_sign_in.sh	150.0
 test_first_prompt_snapshot.py	1.0
 test_rules_trim_moved.py	0.5
+test_rules_trim_worker.py	0.5
