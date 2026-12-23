@@ -42,6 +42,7 @@
   - It approves nothing. An unused approval is void, and the draft needs a new card and a new `send N`. A send that already began can't be snoozed.
   - A snoozed draft whose text may already be posted keeps its line in `fleet outbox status`, with its `sent N` or `not sent N`, and the `Drafts:` line counts it once, as unclear.
   - The key is `Z` in the info pane's outbox view, and `Snooze 1d` is the button on an open draft in the Fleet UI.
+- `test/eval_desk_rules.py` has 34 new scenarios, a worker lane among its desks, and the verbs `record`, `compare` and `report` in place of `--old` and `--new` (refs #920). It runs each desk on the model it really uses, stores every run so a stop can go on later, and sets a trimmed role text against stored runs of the uncut one. `test/fixtures/desk_rules_eval/FORMAT.md` has the scenario format.
 
 ### Changed
 
