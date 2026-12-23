@@ -94,14 +94,11 @@ def _boot_id():
             with open("/proc/sys/kernel/random/boot_id") as f:
                 got = f.read().strip()
         except OSError:
-            for cmd in ("sysctl", "/usr/sbin/sysctl"):
-                try:
-                    got = subprocess.run([cmd, "-n", "kern.bootsessionuuid"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                         stderr=subprocess.DEVNULL, timeout=10, check=False).stdout.decode("utf-8", "replace").strip()
-                except (OSError, subprocess.SubprocessError):
-                    continue
-                if got:
-                    break
+            with contextlib.suppress(ImportError, OSError, AttributeError, ValueError):  # macOS, no program started under the lock
+                import ctypes
+                buf, size = ctypes.create_string_buffer(64), ctypes.c_size_t(64)
+                if ctypes.CDLL(None).sysctlbyname(b"kern.bootsessionuuid", buf, ctypes.byref(size), None, ctypes.c_size_t(0)) == 0:
+                    got = buf.value.decode("ascii", "replace")
         _boot = got if BOOT_ID.fullmatch(got) else ""
     return _boot
 
