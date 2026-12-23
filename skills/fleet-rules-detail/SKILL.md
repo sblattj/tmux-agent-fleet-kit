@@ -11,7 +11,7 @@ The fleet operating rules every lane loads at start (`rules/AGENTS.fleet.md`) ar
 
 | You want | Read |
 |---|---|
-| retired desks, standing desks and their settings, launch flags, wake channels per CLI, why a shell command stalls a lane, the tmux decoy | this file |
+| retired desks, standing desks and their settings, launch flags, asking in plain text, wake channels per CLI, why a shell command stalls a lane, the tmux decoy | this file |
 | ROUTE: lane cap, when a lane is parked | `route.md` |
 | AUTH: account dialog setting, browser guard, sign-in order | `auth.md` |
 | OUTBOX: where a send is typed, what turns sending on | `outbox.md` |
@@ -25,6 +25,9 @@ The fleet operating rules every lane loads at start (`rules/AGENTS.fleet.md`) ar
 ## Standing desks
 - ROUTE, DECIDE, AUTH, OUTBOX and INBOX follow the box's `roles.toml`: ROUTE and DECIDE never park; others follow `idle_park` (no file or `off`: never); each Claude desk follows `model` (no file: Opus); desk CLI is `[cli] desks` (default Claude). `fleet roles show` lists model and effort defaults.
 - `fleet desks up` starts them, DECIDE included (never with a `/goal`): window `deskA` (AUTH top left over ROUTE, DECIDE the right column), `deskB` (INBOX), `deskC` (OUTBOX). The `desks` list may omit any desk but ROUTE and DECIDE.
+
+## Asking in plain text
+- Asking DECIDE in plain text instead of `decision_open`: put the questions in one numbered "your calls" list.
 
 ## Launching on a goal
 - Write a living goal file (`fleet-goal new <goal.json> --goal "<text>" --report-to ROUTE`), edit it, validate it (`fleet-goal check <goal.json>`), build the condition (`fleet-goal condition <goal.json> > cond.txt`), and launch with `fleet launch [--cli <claude|codex|opencode|kiro|agy>] <name> goal cond.txt`. Only ROUTE launches. The `launching-a-goal-lane` skill (`fleet:launching-a-goal-lane` in Claude Code) has every step.

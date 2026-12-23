@@ -27,6 +27,7 @@ old_line	old_phrase	to_file	phrase
 16	every question for {{HUMAN}} (lanes' and {{ROUTE}}'s) goes to {{DECIDE}}, never straight to {{HUMAN}}	rules/AGENTS.fleet.md	every question for {{HUMAN}} goes to {{DECIDE}} (`decision_open`, or a plain-text `peer_send`), never straight to {{HUMAN}}
 16	one short plain sentence, no jargon or ids	rules/AGENTS.fleet.md	with a `summary` of one short plain sentence, no jargon or ids
 17	The launcher disallows interactive ask-the-user tools in every session	rules/AGENTS.fleet.md	Interactive ask-the-user tools are off in every session
+17	one numbered "your calls" list	skills/fleet-rules-detail/SKILL.md	put the questions in one numbered "your calls" list
 17	recommended option first, each item standalone	rules/AGENTS.fleet.md	recommended option first, each item standalone
 17	keep working on everything not depending on the answer	rules/AGENTS.fleet.md	Keep working on everything not depending on the answer
 18	nothing is "waiting on {{HUMAN}}" or "left for {{HUMAN}}"	rules/AGENTS.fleet.md	nothing is "waiting on {{HUMAN}}" or "left for {{HUMAN}}" (anything needing {{HUMAN}} is already a {{DECIDE}} item); no report says "nothing left for you"
