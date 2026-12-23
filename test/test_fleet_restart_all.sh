@@ -279,11 +279,14 @@ eq "ROUTE was not started" "$r0" "$(starts ROUTE)"; t "ROUTE stays down" down RO
 tm kill-server
 t "control: ONE went with its server" down ONE
 o0=$(starts ONE) d0=$(starts DECIDE)
+export FLEET_NO_DESKS=0  # a person's own setting stays theirs
 jq --slurpfile r "$R" '.done = false | .lanes.ONE += {state: "down", begun: [$r[0].ONE.at, $r[0].ONE.resumedAt]}' "$ROLL" > "$ROLL.t" && mv "$ROLL.t" "$ROLL"
 run "$FLEET" restart --all --wait 0 --no-proof
 t "ONE runs on a new server" up ONE || said; eq "it was started once" "$((o0 + 1))" "$(starts ONE)"; one_session ONE
 eq "DECIDE, which went too, was not started in a new conversation" "$d0" "$(starts DECIDE)"
-eq "the server keeps no switch of the run" "" "$(tm show-environment -g | grep -E '^FLEET_(NO_DESKS|RESUME_QUIET|REOPEN_)')"
+eq "the server keeps no switch of the run" "" "$(tm show-environment -g | grep -E '^FLEET_(RESUME_QUIET|REOPEN_|RESTART_DETACHED)')"
+eq "and keeps the person's own" FLEET_NO_DESKS=0 "$(tm show-environment -g | grep '^FLEET_NO_DESKS')"
+unset FLEET_NO_DESKS
 
 one_session ACT; one_session DECIDE
 [ "$FAILS" = 0 ] && echo "OK all" || echo "$FAILS FAILED"

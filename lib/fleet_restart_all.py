@@ -336,8 +336,10 @@ def cant_check(e):
 def call(argv, env, fds=()):
     """A child of its own session, so that Ctrl-C ends the run after this lane and not in the middle of it."""
     sys.stdout.flush()
+    env = dict(env, FLEET_STATE=fp.state_dir(), FLEET_ROLE="", FLEET_NAME="")
+    env.pop("FLEET_RESTART_DETACHED", None)  # a lane that kept it would run a later restart inside its own turn
     return subprocess.call([os.path.join(fp.ROOT, "bin", argv[0])] + argv[1:], stdin=subprocess.DEVNULL, pass_fds=fds,
-                           start_new_session=True, env=dict(env, FLEET_STATE=fp.state_dir(), FLEET_ROLE="", FLEET_NAME=""))
+                           start_new_session=True, env=env)
 
 
 def go_on():
@@ -374,8 +376,8 @@ def came_back(mesh, n, x):
 def start(mesh, rec, n, np, fd):
     """Bring a stopped worker back; one more try when it is not up. Returns what is wrong, or None."""
     x = rec["lanes"][n]
-    # without FLEET_NO_DESKS a launch starts a ROUTE or DECIDE that is down, and in a new conversation
-    env = dict(mv.locked_env(n, fd), FLEET_REOPEN_SAME_SESSION="1", FLEET_REOPEN_NO_SPEND_GUARD="1", FLEET_NO_DESKS="1")
+    # without FLEET_REOPEN_NO_DESKS a launch starts a ROUTE or DECIDE that is down, and in a new conversation
+    env = dict(mv.locked_env(n, fd), FLEET_REOPEN_SAME_SESSION="1", FLEET_REOPEN_NO_SPEND_GUARD="1", FLEET_REOPEN_NO_DESKS="1")
     if x.get("goalState") != "active" or x.get("goalWait"):
         env["FLEET_RESUME_QUIET"] = "1"
     why = None

@@ -495,6 +495,12 @@ class Run(unittest.TestCase):
         ra.nudge(mesh, rec, "X")
         self.assertEqual(mesh.reopens, [False, False])
 
+    def test_a_child_of_a_detached_run_is_not_detached(self):
+        got = self.on(mock.patch.object(ra.subprocess, "call", return_value=0))
+        ra.call(["fleet", "stop", "X"], {"FLEET_RESTART_DETACHED": "1", "A": "b"})
+        env = got.call_args[1]["env"]
+        self.assertEqual((env.get("A"), "FLEET_RESTART_DETACHED" in env), ("b", False))
+
     def test_the_end_of_a_run_starts_no_route_that_is_down(self):
         mesh = self.fake({"ROUTE": {"at": "a", "status": "parked"}})
         rec = {"id": "i", "at": "t", "started": 1, "done": False, "lanes": {}, "warnings": []}
