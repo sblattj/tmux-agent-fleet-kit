@@ -23,6 +23,8 @@
                                         at the threshold (on a model whose window is smaller, at its window minus 33000)
   fleet roles mcp-deny ROLE             the JSON list of MCP server names [mcp_deny] leaves out of ROLE's Claude lanes
                                         (issue #920; [] when none); the launcher merges it as deniedMcpServers
+  fleet roles keep-tools ROLE           the JSON list of what [keep_tools] brings back for a Claude desk (issue #920;
+                                        [] when none); the launcher then doesn't turn those off
   fleet roles check [--json]            validate the file: exit 0 valid or no file, 1 with one
                                         `roles.toml:LINE: key K: why` line per bad key (issue #676)
   (`fleet doctor roles` runs the same check next to the install findings.)
@@ -101,6 +103,10 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   [mcp_deny]             # issue #920: MCP servers this box leaves out of a Claude role's lanes (merged into the lane's
   decide = ["oss-search"]  # --settings as deniedMcpServers); a role key or default; the fleet server can't be listed
 
+  [keep_tools]           # issue #920: tools the kit turns off for a Claude desk that this box wants back there; a desk
+  outbox = ["Agent"]     # key (route, decide, auth, outbox, inbox) or default. Workflow, ScheduleWakeup, ListAgents,
+                         # Agent, advisor, or skills (the full skills listing, not the short one)
+
   [local_models]         # issue #760: OpenCode lanes on a model served on the box (off by default; --model local[:NAME])
   enabled = true         # kit default false
   endpoint = "http://127.0.0.1:8090/v1"   # an OpenAI-compatible base URL
@@ -166,7 +172,7 @@ KIT_MODEL = {"claude": "opus"}
 # timer; the cost-mode wake preset never names it, so the mode never turns its poll into event
 KIT_WAKE = {"inbox": "cron:15m"}
 TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli", "compact", "local_models", "cache", "burn",
-          "mcp_deny", "compact_loop")
+          "mcp_deny", "keep_tools", "compact_loop")
 # issue #915: [burn], fleet burn's opt-in dollar estimate (off by default: tokens only). lib/fleet_burn.py reads it
 BURN_KEYS = ("dollars", "price_multiplier", "daily_cap_usd")
 KIT_BURN = {"dollars": False, "price_multiplier": 1.0, "daily_cap_usd": 0}
@@ -178,6 +184,10 @@ COMPACT_LOOP_KEYS = {"limit": (KIT_COMPACT_LOOP, 2, "compactions"), "repeats": (
 # issue #920: [mcp_deny] names MCP servers by their configured name; the kit's own server carries the mesh, never left out
 _MCP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]*$")
 MCP_KEEP = ("fleet", "plugin:fleet:fleet")
+# issue #920: [keep_tools], per Claude desk: what the kit's own trim (bin/fleet DESK_BLOCK and DECIDE_BLOCK, the env and
+# permissions.deny of roles/<desk>.claude.json) may be told to leave on. A worker has keepTools in its goal file
+KEEP_TOOLS = ("Workflow", "ScheduleWakeup", "ListAgents", "Agent", "advisor", "skills")
+KEEP_TOOLS_ROLES = ("route", "decide", "auth", "outbox", "inbox")
 CLIS = ("claude", "codex", "opencode", "kiro", "agy")
 # Q844: [compact] threshold and [compact.CLI] threshold, the token count kit-launched lanes and desks compact at
 COMPACT_TABLES = tuple("compact.%s" % c for c in CLIS)
@@ -897,6 +907,13 @@ def validate(doc):
                 if x in MCP_KEEP:
                     raise RolesError(n, "mcp_deny.%s" % k, "%s is the fleet's own server (the mesh); it stays on" % x)
         s["mcp_deny"] = {k: v for k, (v, _) in t.items()}
+    if "keep_tools" in doc:
+        t = doc["keep_tools"]
+        _role_keys(t, "keep_tools", KEEP_TOOLS_ROLES)
+        for k, (v, n) in t.items():
+            if not isinstance(v, list) or not all(x in KEEP_TOOLS for x in v):
+                raise RolesError(n, "keep_tools.%s" % k, "a list of %s" % ", ".join(KEEP_TOOLS))
+        s["keep_tools"] = {k: v for k, (v, _) in t.items()}
     if "cli" in doc:
         t = doc["cli"]
         for k, (v, n) in t.items():
@@ -1001,6 +1018,12 @@ def mcp_deny(role, settings=None):
     s = load(warn=False)[0] if settings is None else settings
     v = _per_role(s, "mcp_deny", role) or []
     return list(dict.fromkeys(v))
+
+
+def keep_tools(role, settings=None):
+    """Issue #920: what [keep_tools] brings back for a Claude desk (its key, else default), [] when none."""
+    s = load(warn=False)[0] if settings is None else settings
+    return list(dict.fromkeys(_per_role(s, "keep_tools", role) or [])) if role in KEEP_TOOLS_ROLES else []
 
 
 def _cli_value(s, setting, role, cli):
@@ -1621,7 +1644,14 @@ def main(argv):
         s, _, _ = load()
         print(json.dumps(mcp_deny(rest[0].lower(), s)))
         return 0
-    sys.stderr.write("fleet roles: unknown verb %s (path|show|get|check|mcp-deny)\n" % verb)
+    if verb == "keep-tools":  # issue #920: the JSON list of what the launcher leaves on for a Claude desk
+        if len(rest) != 1:
+            sys.stderr.write("usage: fleet roles keep-tools ROLE\n")
+            return 2
+        s, _, _ = load()
+        print(json.dumps(keep_tools(rest[0].lower(), s)))
+        return 0
+    sys.stderr.write("fleet roles: unknown verb %s (path|show|get|check|mcp-deny|keep-tools)\n" % verb)
     return 2
 
 

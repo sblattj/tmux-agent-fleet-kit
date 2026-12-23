@@ -22,8 +22,8 @@ for r in $ROLES; do
   case $r in route) w=$want_orch ;; decide|watch|learn|auth|browse|listen|outbox|inbox) w=$want_desk ;; worker) w=$want_work ;; esac
   w=$(jq -cn --argjson w "$w" --arg v "$(ob_denied "$r")" '$w + [$v | split(" ")[] as $x | ("fleet","tafk") | "Bash(\(.) outbox \($x):*)"]')
   [ "$r" != inbox ] || w=$(jq -cn --argjson w "$w" --argjson o "$want_inbox" '$w + $o')  # issue #345
-  t "$r.claude.json parses with only permissions.deny and hooks (decide: plus its skills-listing and advisor-off env, #930 #937)" jq -e --arg r "$r" '(keys == (if $r == "decide" then ["env","hooks","permissions"] else ["hooks","permissions"] end)) and (.permissions|keys == ["deny"]) and ($r != "decide" or .env == {SLASH_COMMAND_TOOL_CHAR_BUDGET: "3000", CLAUDE_CODE_DISABLE_ADVISOR_TOOL: "1"})' "$ROOT/roles/$r.claude.json"
-  t "$r.claude.json settings deny is only AskUserQuestion (#88; decide also denies the Agent tool, Task its -p name)" jq -e --arg r "$r" '.permissions.deny == (if $r == "decide" then ["AskUserQuestion","Agent","Task"] else ["AskUserQuestion"] end)' "$ROOT/roles/$r.claude.json"
+  t "$r.claude.json parses with only permissions.deny and hooks (the five desks: plus a short skills listing, and advisor off but on route and auth, #920 #930 #937)" jq -e --arg r "$r" '({SLASH_COMMAND_TOOL_CHAR_BUDGET: "3000"} as $s | ($s + {CLAUDE_CODE_DISABLE_ADVISOR_TOOL: "1"}) as $a | {route: $s, auth: $s, decide: $a, outbox: $a, inbox: $a}[$r]) as $e | (keys == (if $e then ["env","hooks","permissions"] else ["hooks","permissions"] end)) and (.permissions|keys == ["deny"]) and .env == $e' "$ROOT/roles/$r.claude.json"
+  t "$r.claude.json settings deny is only AskUserQuestion (#88; decide, outbox and inbox also deny the Agent tool, Task its -p name)" jq -e --arg r "$r" '.permissions.deny == (if ["decide","outbox","inbox"] | index($r) then ["AskUserQuestion","Agent","Task"] else ["AskUserQuestion"] end)' "$ROOT/roles/$r.claude.json"
   t "$r.claude.json has no rule that turns off the dangerous-rm waiver (#88)" python3 "$G" check "$ROOT/roles/$r.claude.json"
   t "$r.claude.json runs the role guard (PreToolUse, Bash and edit tools, role $r, #88)" jq -e --arg r "$r" '(.hooks.PreToolUse|length == (if $r == "outbox" then 2 else 1 end)) and (.hooks.PreToolUse[0].matcher == "Bash|Edit|Write|NotebookEdit|MultiEdit") and (.hooks.PreToolUse[0].hooks[0].command|test("fleet_role_guard.py\" hook " + $r + "$"))' "$ROOT/roles/$r.claude.json"
   [ "$r" != outbox ] || t "outbox.claude.json runs the role guard on the Atlassian comment tool too, so an edit is denied (#724)" jq -e '(.hooks.PreToolUse[1].matcher == "mcp__.*__addOrEditJiraIssueComment") and (.hooks.PreToolUse[1].hooks[0].command|test("fleet_role_guard.py\" hook outbox$"))' "$ROOT/roles/outbox.claude.json"
@@ -409,7 +409,24 @@ t "desk mode defaults to role decide (FLEET_ROLE)" has "$out" "FLEET_ROLE=decide
 t "#920 DECIDE on claude disallows Workflow, ScheduleWakeup and ListAgents" has "$(dry --cli claude --dir "$T" N1 desk)" '--disallowed-tools=AskUserQuestion,EnterPlanMode,Workflow,ScheduleWakeup,ListAgents '
 out=$(dry --cli claude --role route --dir "$T" N1 desk)
 t "explicit --role overrides desk-mode default" has "$out" "FLEET_ROLE=route"
-t "#920 control: ROUTE keeps Workflow, ScheduleWakeup and ListAgents" has "$out" '--disallowed-tools=AskUserQuestion,EnterPlanMode '
+# the lane settings a claude dry run prints, and those settings tested with a jq filter
+lane_set() { printf '%s\n' "$1" | awk '/^## settings /{f=1; next} f && /^\{/{p=1} p{print} p && /^\}/{exit}'; }
+set_ok() { lane_set "$1" | jq -e "$2" >/dev/null; }
+desk_dry() { dry --cli claude --role "$1" --dir "$T" N1 desk; }
+for r in route auth outbox inbox; do
+  t "#920 a Claude $r disallows Workflow and ScheduleWakeup, and keeps ListAgents" has "$(desk_dry $r)" '--disallowed-tools=AskUserQuestion,EnterPlanMode,Workflow,ScheduleWakeup '
+done
+for r in route auth; do
+  t "#920 $r starts with the short skills listing, and keeps the Agent tool and the advisor" set_ok "$(desk_dry $r)" '.env.SLASH_COMMAND_TOOL_CHAR_BUDGET == "3000" and (.env|has("CLAUDE_CODE_DISABLE_ADVISOR_TOOL")|not) and .permissions.deny == ["AskUserQuestion"]'
+done
+for r in outbox inbox; do
+  t "#920 $r starts with the short skills listing, no Agent tool and no advisor" set_ok "$(desk_dry $r)" '.env.SLASH_COMMAND_TOOL_CHAR_BUDGET == "3000" and .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL == "1" and .permissions.deny == ["AskUserQuestion","Agent","Task"]'
+done
+for r in route decide auth outbox inbox; do
+  out=$(desk_dry $r)
+  t "#920 $r keeps background commands, Monitor, SendMessage, ToolSearch, CronCreate and Skill" bash -c '! { printf "%s\n" "$1" | grep -o -- "--disallowed-tools=[^ ]*"; printf "%s\n" "$2" | jq -r ".permissions.deny[]"; } | tr ",=" "\n\n" | grep -qxE "Bash|BashOutput|TaskStop|Monitor|SendMessage|ToolSearch|CronCreate|Skill"' _ "$out" "$(lane_set "$out")"
+done
+t "#920 control: a worker's settings have no skills budget, advisor switch or Agent deny" set_ok "$(dry --cli claude --dir "$T" N1 prompt "$T/prompt.txt")" '(.env|has("SLASH_COMMAND_TOOL_CHAR_BUDGET") or has("CLAUDE_CODE_DISABLE_ADVISOR_TOOL")|not) and .permissions.deny == ["AskUserQuestion"]'
 rf920=$(python3 "$ROOT/lib/fleet_roles.py" path)  # no_host_tick's FLEET_ROLES_FILE, which is never written
 printf '%s\n' '[mcp_deny]' 'decide = ["oss-search", "box-mail"]' > "$rf920"
 t "#920 [mcp_deny] decide lands in DECIDE's settings as deniedMcpServers" bash -c 'printf "%s\n" "$1" | awk "/^## settings /{f=1; next} f && /^\\{/{p=1} p{print} p && /^\\}/{exit}" | jq -e ".deniedMcpServers == [{\"serverName\":\"box-mail\"},{\"serverName\":\"oss-search\"}]"' _ "$(dry --cli claude --dir "$T" N1 desk)"
@@ -417,6 +434,29 @@ t "#920 control: [mcp_deny] decide leaves ROUTE's settings alone" bash -c 'print
 printf '%s\n' '[mcp_deny]' 'decide = ["plugin:fleet:fleet"]' > "$rf920"
 t "#920 [mcp_deny] refuses the fleet's own server (roles check exit 1)" bash -c '! python3 "$1/lib/fleet_roles.py" check' _ "$ROOT"
 t "#920 a refused [mcp_deny] entry is ignored: DECIDE keeps the fleet server" bash -c 'printf "%s\n" "$1" | awk "/^## settings /{f=1; next} f && /^\\{/{p=1} p{print} p && /^\\}/{exit}" | jq -e "has(\"deniedMcpServers\") | not"' _ "$(dry --cli claude --dir "$T" N1 desk)"
+# ---- [keep_tools]: roles.toml brings back what the kit leaves out of one Claude desk
+printf '%s\n' '[keep_tools]' 'outbox = ["Agent", "advisor", "skills", "Workflow"]' > "$rf920"
+t "#920 [keep_tools] is a valid table (roles check exit 0)" python3 "$ROOT/lib/fleet_roles.py" check
+t "#920 fleet roles keep-tools prints the desk's list" test "$(python3 "$ROOT/lib/fleet_roles.py" keep-tools outbox)" = '["Agent", "advisor", "skills", "Workflow"]'
+out=$(desk_dry outbox)
+t "#920 [keep_tools] outbox: Workflow is back, ScheduleWakeup stays off" has "$out" '--disallowed-tools=AskUserQuestion,EnterPlanMode,ScheduleWakeup '
+t "#920 [keep_tools] outbox: the Agent tool, the advisor and the full skills listing are back" set_ok "$out" '.permissions.deny == ["AskUserQuestion"] and (.env|has("SLASH_COMMAND_TOOL_CHAR_BUDGET") or has("CLAUDE_CODE_DISABLE_ADVISOR_TOOL")|not) and .env.DISABLE_COMPACT == "0"'
+out=$(dry --cli claude --role outbox --dir "$T" N1 resume 11111111-2222-3333-4444-555555555555)
+t "#920 [keep_tools] holds on a resume too (it is read from roles.toml at each start)" bash -c 'printf "%s\n" "$1" | grep -- "--resume" | grep -qF -- "--disallowed-tools=AskUserQuestion,EnterPlanMode,ScheduleWakeup "' _ "$out"
+t "#920 [keep_tools] outbox on a resume: the settings bring the Agent tool back" set_ok "$out" '.permissions.deny == ["AskUserQuestion"]'
+for r in inbox decide; do
+  t "#920 control: [keep_tools] outbox leaves $r trimmed" set_ok "$(desk_dry $r)" '.permissions.deny == ["AskUserQuestion","Agent","Task"] and .env.SLASH_COMMAND_TOOL_CHAR_BUDGET == "3000" and .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL == "1"'
+done
+t "#920 control: [keep_tools] outbox leaves INBOX's tool list alone" has "$(desk_dry inbox)" '--disallowed-tools=AskUserQuestion,EnterPlanMode,Workflow,ScheduleWakeup '
+printf '%s\n' '[keep_tools]' 'default = ["skills"]' 'decide = ["ListAgents"]' > "$rf920"
+t "#920 [keep_tools] decide brings ListAgents back" has "$(desk_dry decide)" '--disallowed-tools=AskUserQuestion,EnterPlanMode,Workflow,ScheduleWakeup '
+t "#920 [keep_tools] a desk's own key beats default" set_ok "$(desk_dry decide)" '.env.SLASH_COMMAND_TOOL_CHAR_BUDGET == "3000"'
+t "#920 [keep_tools] default covers a desk with no key" set_ok "$(desk_dry auth)" '.env|has("SLASH_COMMAND_TOOL_CHAR_BUDGET")|not'
+for bad in 'outbox = ["Agnet"]' 'worker = ["Workflow"]' 'outbox = "Agent"' 'outbox = ["AskUserQuestion"]'; do
+  printf '%s\n' '[keep_tools]' "$bad" > "$rf920"
+  t "#920 [keep_tools] $bad: roles check names the line (exit 1)" bash -c 'o=$(python3 "$1/lib/fleet_roles.py" check 2>&1); test $? = 1 && printf "%s" "$o" | grep -q "roles.toml:2: key keep_tools\."' _ "$ROOT"
+  t "#920 [keep_tools] $bad: ignored, the desk still starts trimmed" set_ok "$(desk_dry outbox)" '.permissions.deny == ["AskUserQuestion","Agent","Task"]'
+done
 rm -f "$rf920"
 out=$("$FLEET" launch --dry-run --role bogus --dir "$T" N1 prompt hi 2>&1); rc=$?
 t "unknown role rejected (exit 1, FAIL)" bash -c 'test "$1" = 1 && printf "%s" "$2" | grep -q "^FAIL unknown --role"' _ "$rc" "$out"
@@ -483,7 +523,7 @@ t "control: route launch prints OK line" bash -c 'printf "%s" "$1" | grep -q "^O
 for i in $(seq 1 20); do [ -s "$FLEET_STATE/stub-claude.env" ] && break; sleep 0.5; done
 t "window env has FLEET_ROLE=route" grep -q '^FLEET_ROLE=route$' "$FLEET_STATE/stub-claude.env"
 argv=$(cat "$FLEET_STATE/stub-claude.argv" 2>/dev/null)
-t "stub argv has --settings <state>/launch/ORCH.settings.json, the route role file plus the compaction keys (#704)" bash -c 'printf "%s\n" "$1" | grep -qx -- "$2" && jq -e --slurpfile r "$3" "del(.env, .autoCompactEnabled) == \$r[0]" "$2"' _ "$argv" "$FLEET_STATE/launch/ORCH.settings.json" "$ROOT/roles/route.claude.json"
+t "stub argv has --settings <state>/launch/ORCH.settings.json, the route role file plus the compaction keys (#704)" bash -c 'printf "%s\n" "$1" | grep -qx -- "$2" && jq -e --slurpfile r "$3" "del(.env, .autoCompactEnabled) == (\$r[0] | del(.env))" "$2"' _ "$argv" "$FLEET_STATE/launch/ORCH.settings.json" "$ROOT/roles/route.claude.json"
 t "stub argv has --append-system-prompt-file" has "$argv" "--append-system-prompt-file"
 t "stub argv: the arg after --plugin-dir is <abs kit>, whose plugin serves the mesh (#756)" bash -c 'printf "%s\n" "$1" | grep -A1 -x -- "--plugin-dir" | tail -1 | grep -qx -- "$2"' _ "$argv" "$ROOT"
 t "stub argv: no --mcp-config fleet entry next to the plugin (#756)" bash -c '! printf "%s\n" "$1" | grep -A1 -x -- "--mcp-config" | grep -qF fleet_mesh.py' _ "$argv"

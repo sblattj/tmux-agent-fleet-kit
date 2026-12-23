@@ -11,7 +11,7 @@ have the desk's (`listen` is like `watch`: no write or edit tools). The old name
 - `<role>.md`: role context. Claude gets it via `--append-system-prompt-file`; the Codex profile embeds it as
   `developer_instructions`.
 - `<role>.guard.json`: the Claude role fences (`{"deny": [...]}`, Claude rule syntax), enforced by the deny-only PreToolUse hook `lib/fleet_role_guard.py`. They are not permission rules because any deny/ask rule on Bash, Edit or Read turns off Claude's dangerous-rm waiver, and a bypass lane then stops on the rm safety prompt (issue #88). A standalone, quoted heredoc to `cat`, `tee` or `fleet send NAME -` counts as literal text, as does `fleet send NAME "$(cat <<'EOF' ...)"` with the body and terminator on their own lines. The hook still checks other heredoc bodies as shell commands against the role’s deny rules, including when a pipeline or later command could execute the body (#432).
-- `<role>.claude.json`: Claude `--settings` file, `permissions.deny` only `AskUserQuestion` plus the guard hook (allow rules do nothing in bypass mode).
+- `<role>.claude.json`: Claude `--settings` file, `permissions.deny` only `AskUserQuestion` plus the guard hook (allow rules do nothing in bypass mode). The five desks also set a short skills listing in `env`; decide, outbox and inbox deny `Agent` and `Task` and turn the advisor off (#920). `[keep_tools]` in roles.toml brings any of it back for one desk.
 - `<role>.codex.toml`: Codex profile body (`developer_instructions` plus `[mcp_servers.fleet] enabled_tools`), and
   for every role but probe the role guard as a codex PreToolUse hook (issue #672, table below).
   Generated from the `.md`; `test/test_roles.sh` checks they match.

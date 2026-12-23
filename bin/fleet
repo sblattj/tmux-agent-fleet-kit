@@ -555,6 +555,15 @@ WORKER_BLOCK="Workflow ScheduleWakeup ReportFindings"
 # issue #920: tools a Claude DECIDE never calls (its role and skill name none of them); their schemas cost tokens at
 # every DECIDE start and after each compaction
 DECIDE_BLOCK="Workflow ScheduleWakeup ListAgents"
+# and the ones a Claude ROUTE, AUTH, OUTBOX or INBOX never calls (ListAgents stays: ROUTE uses it)
+DESK_BLOCK="Workflow ScheduleWakeup"
+desk_block() { # role keep-json: add the desk's block to $deny, minus the tools roles.toml [keep_tools] brings back
+  local t block=$DESK_BLOCK
+  [ "$1" != decide ] || block=$DECIDE_BLOCK
+  for t in $block; do
+    case $2 in *"\"$t\""*) ;; *) deny="$deny,$t" ;; esac
+  done
+}
 worker_block() { # mode condition-text keep-flag
   local mode=$1 text=$2 flag=$3 gfile= gkeep= t k all
   kept= blocked=
@@ -2046,7 +2055,7 @@ cmd_launch() {
 
   local rdir=$ROOT/roles
   [ -f "$rdir/$role.md" ] || die "role file missing: $rdir/$role.md"
-  local first= cmd= extra= exports= rflags= pre= cenv=() occ= selected_profile= agyadir= agyagent= agytext=
+  local first= cmd= extra= exports= rflags= pre= cenv=() occ= selected_profile= agyadir= agyagent= agytext= deskkeep='[]'
   case $cli in
     claude)
       [ -f "$rdir/$role.claude.json" ] || die "role file missing: $rdir/$role.claude.json"
@@ -2094,6 +2103,16 @@ cmd_launch() {
         rsetjson=$(printf '%s' "$rsetjson" | jq --argjson m "$mcpdeny" \
           '. + {deniedMcpServers: (((.deniedMcpServers // []) + ($m | map({serverName: .}))) | unique_by(.serverName))}') \
           || die "could not add the [mcp_deny] list to the lane settings"
+      fi
+      # issue #920: what roles.toml [keep_tools] brings back for this desk leaves the settings (desk_block does the
+      # rest). Read from the file at every start, so a reopened desk follows it too.
+      deskkeep=$(python3 "$ROOT/lib/fleet_roles.py" keep-tools "$role" 2>/dev/null) || deskkeep='[]'
+      if [ "$deskkeep" != '[]' ]; then
+        rsetjson=$(printf '%s' "$rsetjson" | jq --argjson k "$deskkeep" 'def kept($t): $k | index($t) != null;
+          (if kept("Agent") then .permissions.deny -= ["Agent", "Task"] else . end)
+          | (if kept("advisor") then del(.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL) else . end)
+          | (if kept("skills") then del(.env.SLASH_COMMAND_TOOL_CHAR_BUDGET) else . end)') \
+          || die "could not apply [keep_tools] to the lane settings"
       fi
       # Only Claude Code's managed settings rank above --settings; one that lifts the cap refuses the launch (#704).
       python3 "$ROOT/lib/fleet_compact_cap.py" claude-managed \
@@ -2228,8 +2247,8 @@ cmd_launch() {
   if [ "$cli" = claude ] && [ "$role" = worker ]; then
     worker_block "$mode" "$text" "$keep"
     [ -z "$blocked" ] || deny="$deny,$blocked"
-  elif [ "$cli" = claude ] && [ "$role" = decide ]; then
-    deny="$deny,${DECIDE_BLOCK// /,}"
+  elif [ "$cli" = claude ]; then
+    case $role in route|decide|auth|outbox|inbox) desk_block "$role" "$deskkeep" ;; esac
   fi
   local resume_arg=
   [ -z "$resume_text" ] || resume_arg=" $(printf '%q' "$resume_text")"
