@@ -30,6 +30,12 @@
 - `fleet prepare-restart` gets the fleet ready for a computer restart, or a shutdown for the night, and `fleet restore` then brings back exactly what ran (#1053). It pauses, writes a handoff for each lane and a record of the whole fleet, and stops the workers, the desks and the helpers. Work that still runs stops it, unless you name it with `--cut`. After the restart `fleet restore` starts each recorded lane on its own session, leaves parked ones parked, compares the fleet with the record and ends the pause. A lane whose work was cut is told so. It never restarts the computer itself.
 - `fleet ls --alive` lists only the lanes that run now. Plain `fleet ls` is unchanged. (#1053)
 - Every role on Claude Code, Codex and OpenCode can read `fleet restore --help` and `--dry-run`, and the same two of `fleet prepare-restart`. Kiro and agy lanes use `fleet help restore`. `fleet relay --help` lists every relay command. (#1053)
+- A lane or desk gets its own hidden browser tab to work by itself, and never asks you to click it first. `fleet browse wake-tab --target ID -- CMD` first wakes the page quietly. Only if the page still says hidden does the tab come to the front, for at most 5 seconds, and then your tab and app are put back, also after a crash.
+  - It comes forward only once you have not typed or moved the mouse for 2 seconds. If you keep going for 30 seconds it stays where it is and says so. A minimized window is never brought forward.
+  - It works only on a tab the caller opened. When no way works, it runs nothing and names the step that failed.
+  - Limits: what you type while that tab is in front can land in it. When it can't tell which tab you are looking at, it refuses instead of guessing.
+  - `--hold SECS` keeps the quiet way on while a lane makes its own cdp-toolkit calls.
+- `fleet outbox send` shows which step failed when whosaid could not wake its Teams tab, or could not put yours back. This needs a whosaid that reports the step; an older one works as before. An unclear send stays unclear and is never repeated.
 
 ### Changed
 

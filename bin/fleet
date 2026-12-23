@@ -153,11 +153,12 @@
 #   fleet test-slot take|done|lock|unlock|status|run ...
 #                                                       N test slots with a -j share each, plus exclusive locks for shared
 #                                                       test resources (orbstack, browser, port:N), with who holds each (bin/fleet-test-slot)
-#   fleet browse claim|release|leases|sweep|reap|relaunch|fg|port ...
+#   fleet browse claim|release|leases|sweep|reap|relaunch|fg|wake-tab|port ...
 #                                                       BROWSE desk tools: advisory tab-lease records on top of cdp-toolkit
 #                                                       claim_page/release_page (never a gate), lease loss on park/stop,
 #                                                       agent-tab reaping, the one-relauncher lock, one foreground job at a
-#                                                       time (lib/fleet_browse.py)
+#                                                       time, a hidden tab of the caller's own made to work
+#                                                       (lib/fleet_browse.py)
 #   fleet browser-job request --text T|list|show|cancel ...   hand a browser job to a session that starts on demand (opt-in, lib/fleet_browser_job.py)
 #   fleet outbox add|verify|stage|drop|ll|show|sync|status|preview|approve|send|mark-sent|log|config ...
 #                merge|recheck|copy|answer|switches|tick  one draft per thread, reminders, unclear sends, app switches (#492)

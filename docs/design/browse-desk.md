@@ -95,6 +95,26 @@ visible one (the browser is not frontmost, or several windows), else the first p
 with 172 tabs: the front tab answered visible and focused, every background tab hidden. The tests prove the restore
 against a stub that lists a new background tab first.
 
+## A hidden tab of the caller's own
+
+`fleet browse wake-tab --target ID -- CMD` makes a hidden tab work without a click from the human. It takes only a tab
+an agent opened that this lane holds: a cdp-toolkit lease or label with the lane's name, or the lane's reservation.
+First the quiet way: focus emulation, held on one connection while CMD runs and turned off after. Only when the page
+still says hidden is the tab activated, under `fg.lock`, for at most 5 s. A second process then puts the human's tab
+and the front app back, so a crash or a kill can't skip that. It leaves things as they are only on proof that the human
+went to another tab or app, and it looks for that proof inside the 5 s; a page that does not answer, a tab an agent
+drives or a tab the work itself opened is no proof. When it can't be told yet (a busy Mac, a page that is busy just
+then), it asks again until the 5 s are over, and only then puts the tab back. If the human opens the tab during the wait, CMD just runs. Keys typed while
+the tab is in front would land in it, so it waits, outside the lock, for 2 s without keyboard or mouse input (`ioreg`,
+macOS only; elsewhere it says so and does not wait), for at most 30 s, and looks once more right before it activates. When no way works CMD does not run and
+the line names the failed step (exit 75; 77 for a tab that isn't the lane's). CMD never runs twice.
+`--hold SECS` is the quiet way alone. The front way refuses what it could not undo:
+no visible tab of the human's, a minimized or covered window, or no way to tell which tab the human sees (another agent's
+focus emulation, or a page that does not answer). So it also refuses when the only visible tab in a window is one an agent
+opened and the window has other tabs, and when every visible tab is an agent's: with covered windows that looks the same.
+A human who goes to another window while the tab is in front finds it still selected in the window they left.
+The lines of wake-tab itself start with `wake-tab: `, since CMD writes to stderr too.
+
 ## Lane tab reservations
 
 Reserve a background, agent-created Chromium tab with `fleet browse tabs reserve TARGET`. Use the printed
