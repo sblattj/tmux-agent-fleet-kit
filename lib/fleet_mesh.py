@@ -2177,12 +2177,13 @@ def restart_reason(screen, cx, cy):
     return None if state == "empty" else why
 
 
-def restart_idle(pane, name=None):
+def restart_idle(pane, name=None, touch=True):
     """issue #171 (fleet desks restart): (idle, why). Not idle while the human is at the pane: keys from an attached
     client in the last FLEET_WAKE_QUIET seconds, copy mode, or unsent text in the input box. Fails closed: a pane
     tmux can't read, a dialog, a menu or any screen that is not an empty prompt (issue #179) is not idle. The box's text is never read out, only the reason.
     name: the desk. An OpenCode desk (issue #477) is judged by lib/fleet_opencode_idle.py: its server, then its screen.
-    An agy desk showing agy's feedback survey gets one 0 (its Skip) and is read again; a survey that stays is busy."""
+    An agy desk showing agy's feedback survey gets one 0 (its Skip) and is read again; a survey that stays is busy.
+    touch=False: only look, so that survey is busy at once and a sign-in screen is not routed."""
     entry = load_roster().get(name) if name else None
     oc = None
     if isinstance(entry, dict) and entry.get("cli") == "opencode":
@@ -2202,11 +2203,13 @@ def restart_idle(pane, name=None):
     screen, cx, cy, in_mode = got
     if in_mode:
         return False, "pane is in copy mode"
-    hit = signin_guard(pane, entry.get("cli") if isinstance(entry, dict) else None, name, got=got)
+    hit = signin_guard(pane, entry.get("cli") if isinstance(entry, dict) else None, name, got=got, route=touch)
     if hit:  # issue #691: a restart's keys must not land in a sign-in screen; AUTH gets it
-        return False, "sign-in screen (%s); routed to AUTH" % hit
+        return False, "sign-in screen (%s)%s" % (hit, "; routed to AUTH" if touch else "")
     lines = screen.split("\n")
     if isinstance(entry, dict) and entry.get("cli") == "agy" and agy_survey(lines):
+        if not touch:
+            return False, AGY_SURVEY_WHY
         # the survey asks nothing of the desk's work: Skip it once, then read the screen again
         try:
             subprocess.run(_tmux_argv("send-keys", "-t", pane, "0"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

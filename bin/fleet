@@ -4037,8 +4037,8 @@ esac
 if [ -d "$STATE/locks/tmux-restart" ]; then
   case "$sub:${1:-}" in
     launch:*|reopen:*|restore:*|restart:*|desks:up|desks:on|desks:restart)
-      case " $* " in
-        *" --dry-run "*) ;;
+      case "$sub $* " in
+        *" --dry-run "*|"restart --status "*) ;;
         *) hold_msg=; case " $* " in *" --for-message "*) hold_msg=--for-message ;; esac
            hold_why=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_tmux_restart_hold.py" check $hold_msg) \
              || { printf 'FAIL %s: %s\n' "$sub" "$hold_why" >&2; exit 1; } ;;

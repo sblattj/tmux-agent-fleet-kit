@@ -278,9 +278,9 @@ def gates():
     return out
 
 
-def work(mesh, rows, cut=()):
+def work(mesh, rows, cut=(), touch=True):
     """name -> what still runs there, as items that may not be cut. Empty: it may be restarted now. A lane that is gone
-    is not in the result."""
+    is not in the result. touch=False: a dry run, which also leaves a survey or a sign-in screen as it is."""
     got, extra, out = facts(rows), attributed(), {}
     alive = {n: f for n, f in got.items() if f.get("paneAlive")}
     below, gate = trees(mesh, {n: rows[n] for n in alive}), gates()
@@ -300,22 +300,22 @@ def work(mesh, rows, cut=()):
             if fleet_acp_handoff.handoff_live(n):
                 items.append(fp.item("dialog", n, "%s is open in a terminal (fleet acp handoff)" % n))
         elif n not in cut:
-            idle, why = mesh.restart_idle(f.get("pane"), n)
+            idle, why = mesh.restart_idle(f.get("pane"), n, touch=touch)
             if not idle and not fp.left(items):
                 items.append(fp.item("screen", n, "%s: %s" % (n, why)))
         out[n] = [i for i in fp.left(items) if not (n in cut and i["kind"] not in fr.NEVER_CUT and i.get("lane", n) == n and not i.get("keep"))]
     return out
 
 
-def looked(mesh, rows, cut):
+def looked(mesh, rows, cut, touch=True):
     """work(), and when it can't be read, lane by lane: one that can't be checked does not hold up the others."""
     try:
-        return work(mesh, rows, cut)
+        return work(mesh, rows, cut, touch)
     except UNREADABLE:
         out = {}
         for n, x in rows.items():
             try:
-                out.update(work(mesh, {n: x}, cut))
+                out.update(work(mesh, {n: x}, cut, touch))
             except UNREADABLE as e:
                 out[n] = [fp.item("unreadable", n, cant_check(e))]
         return out
@@ -388,9 +388,18 @@ def roster_row(n):
     return mesh.load_roster().get(n) or {}
 
 
+def launched(n, x):
+    """When its new process was started: its launch script is written once the old one is gone. An ACP lane has none."""
+    with contextlib.suppress(OSError):
+        at = os.stat(os.path.join(fp.state_dir(), "launch", "%s.sh" % n)).st_mtime
+        if at >= x.get("stoppedAt", 0):
+            return at
+    return time.time()
+
+
 def settle(rec, n, why):
     x = rec["lanes"][n]
-    x["begun"] = begun(roster_row(n))
+    x.update(begun=begun(roster_row(n)), upAt=launched(n, x))
     if why != "it does not run":  # what after() still does: `all` its goal, what was cut and its messages. A lane that is
         x["owe"] = "all" if why is None or why.startswith(("it runs", "its launch")) else "wake"  # not itself: only a wake
     if why is None:
@@ -461,47 +470,100 @@ def survey_one(mesh, n):
     return cant(mesh, n, e, f) or row(mesh, n, e, f)
 
 
+def warn(rec, line):
+    rec.setdefault("warnings", []).append(line)
+    say(line)
+
+
 def confirm(rec, names):
-    """The goals of this batch run again: armed once more where the CLI did not bring one back by itself."""
+    """The goals of this batch run again: armed once more where the CLI did not bring one back by itself. One that ran
+    again and then stopped is not: that was the lane's own doing (Codex marks a goal it can't finish `blocked`)."""
     rows = {n: rec["lanes"][n] for n in names if rec["lanes"][n]["owe"] == "all"}
-    goals, out = {n for n, x in rows.items() if x.get("goalState") == "active" and not x.get("goalWait")}, []
+    goals, out, ended = {n for n, x in rows.items() if x.get("goalState") == "active" and not x.get("goalWait")}, [], set()
+
+    def now():
+        got = facts(goals)
+        for n, f in got.items():
+            if f.get("goalState") == "stopped" and (f.get("goalStoppedAt") or 0) > rows[n].get("upAt", float("inf")):
+                ended.add(n)
+                f["goalState"] = "achieved"  # for confirm_wave: nothing to arm
+        return list(got.values())
+
     if goals:
-        fp.confirm_wave(sorted(goals), goals, out, restoring=rows, facts=lambda: list(facts(goals).values()))
+        fp.confirm_wave(sorted(goals), goals, out, restoring=rows, facts=now)
     for ln in out:
-        say(ln)
-    rec["warnings"] = rec.get("warnings", []) + [ln for ln in out if ln.startswith("WARN") and not ln.startswith("WARN load")]
+        if ln.startswith("WARN") and not ln.startswith("WARN load"):
+            warn(rec, ln)
+        else:
+            say(ln)
+    for n in sorted(ended):
+        warn(rec, "WARN %s: its goal ran again and then stopped short of its end; it was not armed once more" % n)
     save(rec)
 
 
-def tell_cut(mesh, rec, names):
-    for n in names:
-        x = rec["lanes"][n]
-        what = sorted({fr.CUT[k] for k in x.get("cut") or [] if k in fr.CUT})
-        if what and x["owe"] == "all":
-            mesh.deliver("fleet", n, "You were restarted in place, in this same conversation. %s." % "; ".join(what),
-                         message_id="restart-all-cut-%s-%s" % (rec["id"], n))
+def tell_cut(mesh, rec, n):
+    """True when the lane was told, and with that woken."""
+    x = rec["lanes"][n]
+    what = sorted({fr.CUT[k] for k in x.get("cut") or [] if k in fr.CUT})
+    return bool(what) and x["owe"] == "all" and "FAILED" not in str(
+        mesh.deliver("fleet", n, "You were restarted in place, in this same conversation. %s." % "; ".join(what),
+                     message_id="restart-all-cut-%s-%s" % (rec["id"], n)))
 
 
-def nudge(mesh, rec, n):
+def waits(mesh, n):
     """A message that came while the lane was `down` waits in its inbox and woke nobody, and neither did a waker that saw
     `down`. So any line that no wake was typed for counts, however old: a count from before the stop would miss both."""
     need, soon, _ = (mesh._rewake_lines if mesh.no_type(roster_row(n)) else mesh._wake_needed)(n)
-    if need or soon:
-        mesh.deliver("fleet", n, "Messages wait in your inbox: run peer_inbox", wake_duplicate=True,
-                     message_id="restart-all-unread-%s-%s" % (rec["id"], n))
+    return need or soon
+
+
+def nudge(mesh, rec, n):
+    """False when it could not be done; that is said, and never ends the run."""
+    try:
+        if waits(mesh, n):
+            mesh.deliver("fleet", n, "Messages wait in your inbox: run peer_inbox", wake_duplicate=True,
+                         message_id="restart-all-unread-%s-%s" % (rec["id"], n))
+        return True
+    except UNREADABLE as e:
+        warn(rec, "WARN %s: its inbox could not be looked at: %s" % (n, " ".join(str(e).split())[:200]))
+        return False
+
+
+def held_for_resume(mesh, rec, names):
+    """The fleet was paused meanwhile: fleet resume wakes who has a message waiting. False: the pause is over again."""
+    for n in names:
+        try:
+            if waits(mesh, n) and fp.hold(n) is None:
+                return False
+        except UNREADABLE as e:
+            warn(rec, "WARN %s: its inbox could not be looked at: %s" % (n, " ".join(str(e).split())[:200]))
+    return fp.on()
 
 
 def after(mesh, rec, names):
     """What a lane that runs again still needs, also one that is not as it was. A run that ends before this leaves `owe`,
-    and the next one does it."""
-    names = [n for n in names if rec["lanes"][n]["state"] in ("back", "failed") and rec["lanes"][n].get("owe")]
-    if not names or fp.on():
-        return
-    confirm(rec, names)
-    tell_cut(mesh, rec, names)
+    and the next one does it, unless somebody parked or started the lane since."""
+    todo = []
     for n in names:
-        nudge(mesh, rec, n)
-        rec["lanes"][n].pop("owe")
+        x = rec["lanes"][n]
+        if x["state"] in ("back", "failed") and x.get("owe"):
+            if (roster_row(n).get("status") or "live") != "live" or restarted_since(n, x):
+                x.pop("owe")
+            else:
+                todo.append(n)
+    if not todo or fp.on() and held_for_resume(mesh, rec, todo):
+        return save(rec)
+    try:
+        confirm(rec, todo)
+    except UNREADABLE as e:
+        return warn(rec, "WARN the goals of %s could not be checked: %s" % (", ".join(todo), " ".join(str(e).split())[:200]))
+    for n in todo:
+        try:
+            done = tell_cut(mesh, rec, n) or nudge(mesh, rec, n)
+        except UNREADABLE as e:
+            done = warn(rec, "WARN %s: it could not be told what was cut: %s" % (n, " ".join(str(e).split())[:200]))
+        if done:
+            rec["lanes"][n].pop("owe")
     save(rec)
 
 
@@ -700,6 +762,9 @@ def begin(mesh, a, me):
                         and targets[n]["session_id"] == x["session_id"]
                         and (targets[n]["pid"] != x.get("pid") if x["acp"] else targets[n]["pane"] != x["pane"])})
     else:  # one that runs again since then, in its own conversation, is restarted like any other
+        if old:
+            after(mesh, old, list(old["lanes"]))  # its goal, before the look at what each lane has now
+            targets, untouched = survey(mesh)
         down = {n: x for n, x in down.items() if (targets.get(n) or {}).get("session_id") != x["session_id"]}
     # one that somebody started anew since then, and that runs, is that lane now
     down = {n: x for n, x in down.items() if not (n in targets and targets[n]["session_id"] != x["session_id"] and restarted_since(n, x))}
@@ -709,8 +774,10 @@ def begin(mesh, a, me):
     # one that came back in another conversation: its own session is only in this record, so it is named until somebody
     # starts it anew
     for n, x in (old or {}).get("lanes", {}).items():
-        if x["state"] == "failed" and n in targets and targets[n]["session_id"] != x["session_id"] and "begun" in x and not restarted_since(n, x):
+        if (x["state"] == "failed" and str(x.get("why")).startswith("it came back ") and "begun" in x and not restarted_since(n, x)
+                and (n in targets or n in untouched) and (roster_row(n).get("status") or "live") == "live"):
             targets[n] = x
+            untouched.pop(n, None)
     for n in down:
         untouched.pop(n, None)
     rec["lanes"] = {n: targets[n] for n in sorted(targets)}
@@ -732,7 +799,7 @@ def summary(rec):
             ". fleet %s starts it in its own conversation" % ("restart --all" if x["desk"] else "reopen %s" % n) if n in by["down"] else ""))
     owe = [n for n in by["back"] if rec["lanes"][n].get("owe")]
     if owe:
-        out.append("back, but its goal and messages were not checked: %s" % ", ".join(owe))
+        out.append("back, but its goal and messages were not checked, fleet restart --all does that: %s" % ", ".join(owe))
     for n in by["skipped"] + by["pending"]:
         out.append("left alone %s: %s" % (n, rec["lanes"][n].get("why") or "the run ended before it"))
     rest = {}
@@ -745,7 +812,7 @@ def summary(rec):
 
 
 def finish(mesh, rec, me, halted):
-    rec["done"], rec["ended"] = not halted, fp.stamp()
+    rec["done"], rec["ended"] = not halted and not any(x.get("owe") for x in rec["lanes"].values()), fp.stamp()
     rec.pop("runner", None)
     save(rec)
     lines, rc = summary(rec)
@@ -755,13 +822,12 @@ def finish(mesh, rec, me, halted):
     for ln in lines:
         say(ln)
     fp._log("restart-all", record=rec["id"], back=sum(x["state"] == "back" for x in rec["lanes"].values()), exit=rc)
-    if not fp.on():
-        news = "fleet restart --all is over (exit %d). %s" % (rc, " | ".join(lines))
-        for n in sorted({"ROUTE", me} & set(mesh.load_roster())):
-            try:
-                mesh.deliver("fleet", n, news[:3000], message_id="restart-all-%s-%s-%s" % (rec["id"], rec["ended"], n))
-            except Exception as e:  # noqa: BLE001
-                say("WARN could not tell %s: %s" % (n, e))
+    news = "fleet restart --all is over (exit %d). %s" % (rc, " | ".join(lines))
+    for n in sorted({"ROUTE", me} & set(mesh.load_roster())):  # in a pause it waits in the inbox for fleet resume
+        try:
+            mesh.deliver("fleet", n, news[:3000], message_id="restart-all-%s-%s-%s" % (rec["id"], rec["ended"], n))
+        except Exception as e:  # noqa: BLE001
+            say("WARN could not tell %s: %s" % (n, e))
     return rc
 
 
@@ -812,7 +878,7 @@ def dry_run(a, me):
             say("  start first, a run before this one left it down: %s (%s, session %s)" % (n, x["cli"], x["session_id"]))
             untouched.pop(n, None)
             targets.pop(n, None)
-    busy = work(mesh, targets, cut)
+    busy = looked(mesh, targets, cut, touch=False)
     for n in sorted(targets, key=lambda n: (n == me, targets[n]["desk"], fr.DESKS.index(n) if targets[n]["desk"] else 0, n)):
         x, left = targets[n], [i for i in busy.get(n) or [] if n != me or i["kind"] not in ("turn", "background", "screen")]
         say("  %s %s (%s, session %s, goal %s%s)%s" % ("wait for" if left else "restart ", n, x["cli"], x["session_id"], x["goalState"],

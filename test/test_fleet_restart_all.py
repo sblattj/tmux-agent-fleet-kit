@@ -171,7 +171,7 @@ class Run(unittest.TestCase):
         ra.bring_up(mesh, rec, [])
         confirm.assert_called_once_with(rec, ["X"])
         self.assertEqual([t.split(".")[0] for _, t in mesh.sent],
-                         ["You were restarted in place, in this same conversation", "Messages wait in your inbox: run peer_inbox"])
+                         ["You were restarted in place, in this same conversation"])  # that wakes it for its messages too
         self.assertEqual(ra.summary(rec)[1], 0)
 
     def test_a_halt_inside_a_batch_still_finishes_the_lanes_that_are_back(self):
@@ -219,7 +219,7 @@ class Run(unittest.TestCase):
             self.assertEqual((rec["lanes"]["X"]["state"], bool(why)), (state, state == "pending"), now)
 
     def test_a_lane_that_runs_but_is_not_as_it_was_still_gets_its_messages(self):
-        for why, state, owe, told in (("it runs, but its start was not confirmed", "failed", "all", 2), ("it came back in another conversation", "failed", "wake", 1),
+        for why, state, owe, told in (("it runs, but its start was not confirmed", "failed", "all", 1), ("it came back in another conversation", "failed", "wake", 1),
                                       ("it does not run", "down", None, 0)):
             mesh = self.fake({"X": {"at": "a"}}, unread=1)
             rec = {"id": "i", "lanes": {"X": lane(cut=["turn"])}}
@@ -246,7 +246,7 @@ class Run(unittest.TestCase):
         self.assertEqual(told.call_count, 1)
 
     def test_one_lane_that_cannot_be_read_does_not_hold_up_the_others(self):
-        def look(_, rows, cut):
+        def look(_, rows, cut, touch):
             if "B" in rows:
                 raise OSError("no")
             return {n: [] for n in rows}
@@ -257,9 +257,83 @@ class Run(unittest.TestCase):
     def test_the_session_of_a_lane_that_came_back_wrong_is_not_forgotten(self):
         for at, want in (("a", ("failed", "s1")), ("b", ("pending", "s2"))):
             mesh = self.fake({"X": {"at": at}})
-            rec = self.begin(mesh, {"at": "t", "started": 1, "done": True, "lanes": {"X": lane(state="failed", why="w")}},
+            rec = self.begin(mesh, {"at": "t", "started": 1, "done": True, "lanes": {"X": lane(state="failed", why="it came back in another conversation")}},
                              {"X": lane(state="pending", session_id="s2")})
             self.assertEqual((rec["lanes"]["X"]["state"], rec["lanes"]["X"]["session_id"]), want)
+
+    def test_it_is_still_named_when_its_cli_runs_a_swapped_session(self):
+        mesh = self.fake({"X": {"at": "a"}})
+        self.on(mock.patch.object(ra, "survey", return_value=({}, {"X": "its CLI runs another session"})))
+        os.makedirs(os.path.join(self.dir, "restart"))
+        ra.save({"at": "t", "started": 1, "done": True, "lanes": {"X": lane(state="failed", why="it came back in another conversation")}})
+        rec = ra.begin(mesh, None, None)
+        self.assertEqual((rec["lanes"]["X"]["state"], rec["untouched"], ra.summary(rec)[1]), ("failed", {}, 1))
+
+    def test_a_pause_in_the_middle_leaves_a_marker_for_the_resume(self):
+        mesh = self.fake({"X": {"at": "a"}, "Y": {"at": "a"}}, unread=1)
+        rec = {"id": "i", "lanes": {"X": lane(state="back", owe="all"), "Y": lane(state="back")}}
+        self.on(mock.patch.object(ra.fp, "on", return_value=True))
+        hold = self.on(mock.patch.object(ra.fp, "hold", return_value="held"))
+        ra.after(mesh, rec, ["X", "Y"])
+        hold.assert_called_once_with("X")
+        self.assertEqual((mesh.sent, rec["lanes"]["X"]["owe"]), ([], "all"))
+        self.on(mock.patch.object(ra.fp, "_log"))
+        self.assertEqual((ra.finish(mesh, rec, None, None), rec["done"]), (3, False))  # so the next run goes on with it
+
+    def test_a_lane_that_was_parked_since_is_not_woken(self):
+        mesh = self.fake({"X": {"at": "a", "status": "parked"}}, unread=1)
+        rec = {"id": "i", "lanes": {"X": lane(state="back", owe="all")}}
+        ra.after(mesh, rec, ["X"])
+        self.assertEqual((mesh.sent, "owe" in rec["lanes"]["X"]), ([], False))
+
+    def test_a_goal_that_ran_again_and_stopped_is_not_armed_once_more(self):
+        self.fake({})
+        for stopped, armed in ((90, True), (110, False)):  # before the lane was up again: the restart did that
+            rec = {"id": "i", "lanes": {"X": lane(state="back", owe="all", goalState="active", upAt=100.5)}}
+            seen = []
+            with mock.patch.object(ra, "facts", return_value={"X": {"name": "X", "goalState": "stopped", "goalStoppedAt": stopped}}), \
+                    mock.patch.object(ra.fp, "confirm_wave", side_effect=lambda *a, **k: seen.extend(k["facts"]())):
+                ra.confirm(rec, ["X"])
+            self.assertEqual((seen[0]["goalState"] == "stopped", bool(rec.get("warnings"))), (armed, not armed))
+
+    def test_a_goal_counts_as_run_again_from_the_launch_on(self):  # not from when the start was proven, up to a minute later
+        os.makedirs(os.path.join(self.dir, "launch"))
+        sh = os.path.join(self.dir, "launch", "X.sh")
+        open(sh, "w").close()
+        os.utime(sh, (500, 500))
+        self.assertEqual(ra.launched("X", {"stoppedAt": 400}), 500)
+        self.assertGreater(ra.launched("X", {"stoppedAt": 600}), 600)  # an old script: not of this start
+
+    def test_an_inbox_that_cannot_be_read_does_not_undo_the_restart(self):
+        mesh = self.fake({"X": {"at": "a"}, "Y": {"at": "a"}}, unread=1)
+        mesh._wake_needed = lambda n: (1, False, None) if n == "Y" else (_ for _ in ()).throw(OSError("no"))
+        rec = {"id": "i", "lanes": {n: lane(state="back", owe="wake") for n in "XY"}}
+        ra.after(mesh, rec, ["X", "Y"])
+        self.assertEqual(([n for n, x in rec["lanes"].items() if x.get("owe")], [t for t, _ in mesh.sent]), (["X"], ["Y"]))
+        self.assertEqual((len(rec["warnings"]), ra.summary(rec)[1]), (1, 3))
+
+    def test_a_dry_run_presses_no_key(self):
+        import fleet_mesh as mesh
+        ran = self.on(mock.patch.object(mesh.subprocess, "run"))
+        routed = self.on(mock.patch.object(mesh, "signin_route"))
+        self.on(mock.patch.object(mesh, "load_roster", return_value={"X": {"cli": "agy"}}))
+        self.on(mock.patch.object(mesh, "human_active", return_value=False))
+        self.on(mock.patch.object(mesh, "_read_screen", return_value=("How's the CLI experience so far?\n[0] Skip", 0, 0, False)))
+        self.assertEqual(mesh.restart_idle("%1", "X", touch=False), (False, mesh.AGY_SURVEY_WHY))
+        self.on(mock.patch.object(mesh, "signin_screen", return_value="a sign-in"))
+        self.assertEqual(mesh.restart_idle("%1", "X", touch=False), (False, "sign-in screen (a sign-in)"))
+        self.assertEqual((ran.call_count, routed.call_count), (0, 0))
+
+    def test_codex_is_not_left_in_its_replace_menu(self):
+        import fleet_codex_goal as goal
+        menu = "Replace goal?\n> 1. Replace current goal  Set the new\n  2. Cancel  Keep the current\n goal\n enter select \u00b7 esc back"
+        self.on(mock.patch.object(goal.mesh, "_PaneLock", return_value=contextlib.nullcontext(True)))
+        self.on(mock.patch.object(goal.mesh, "human_active", return_value=False))
+        for text, keys in ((menu, 1), ("> Ask Codex to do anything", 0)):
+            with mock.patch.object(goal.mesh, "_pane_text", return_value=text), mock.patch.object(goal.mesh, "_run") as run, \
+                    mock.patch.object(goal.mesh, "_tmux_argv", side_effect=lambda *a: list(a)), mock.patch.object(goal, "_note"):
+                goal._leave_replace_menu("%1", lambda: True)
+                self.assertEqual([c[0][0][-1] for c in run.call_args_list], ["Escape"] * keys)
 
     def test_an_acp_lane_is_looked_at_below_its_agent(self):
         os.makedirs(os.path.join(self.dir, "acp"))
