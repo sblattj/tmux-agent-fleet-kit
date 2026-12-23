@@ -27,21 +27,19 @@ roles/decide.md	roles/decide.md	reworded	to `fleet browser-job request --text "<
 roles/decide.codex.toml	roles/decide.codex.toml	reworded	to `fleet browser-job request --text "<the task>"` (or `--text-file F`; exit 3: browser jobs are off on this box) and keep working; the result comes back to you; never drive the browser yourself.	Hand a browser task (page, screenshot, form) to BROWSE with `peer_send` and keep working; never drive the browser yourself.
 rules/AGENTS.fleet.md	roles/route.md	moved	No park with an unread inbox message under 1 hour old, or a background command running in a Claude worker (`keep-shell`).	
 rules/AGENTS.fleet.md	roles/route.codex.toml	moved	No park with an unread inbox message under 1 hour old, or a background command running in a Claude worker (`keep-shell`).	
-rules/AGENTS.fleet.md	roles/route.md	moved	A goal-less worker is parked or kept only by	
-rules/AGENTS.fleet.md	roles/route.codex.toml	moved	A goal-less worker is parked or kept only by	
-rules/AGENTS.fleet.md	roles/route.md	moved	moves a parked tmux worker to another CLI with `fleet move NAME --cli CLI` (`--dry-run` plan, `--back` back to the previous session after parking, `--recover` after an interrupted move); goal file and inbox stay.	
-rules/AGENTS.fleet.md	roles/route.codex.toml	moved	moves a parked tmux worker to another CLI with `fleet move NAME --cli CLI` (`--dry-run` plan, `--back` back to the previous session after parking, `--recover` after an interrupted move); goal file and inbox stay.	
+rules/AGENTS.fleet.md	roles/route.md	trimmed	A goal-less worker (`orchestrator-decides`) is parked or kept only by	
+rules/AGENTS.fleet.md	roles/route.codex.toml	trimmed	A goal-less worker (`orchestrator-decides`) is parked or kept only by	
+rules/AGENTS.fleet.md	skills/fleet-rules-detail/route.md	moved	moves a parked tmux worker to another CLI with `fleet move NAME --cli CLI` (`--dry-run` plan, `--back` back to the previous session after parking, with a new handoff, `--recover` after an interrupted move); goal file and inbox stay.	
 rules/AGENTS.fleet.md	roles/route.md	moved	A parked lane keeps its roster entry and session.	
 rules/AGENTS.fleet.md	roles/route.codex.toml	moved	A parked lane keeps its roster entry and session.	
 rules/AGENTS.fleet.md	roles/route.md	moved	resumes the same session id; `--fresh` (from a handoff) only with a reason: context too big, transcript missing, or stale.	
 rules/AGENTS.fleet.md	roles/route.codex.toml	moved	resumes the same session id; `--fresh` (from a handoff) only with a reason: context too big, transcript missing, or stale.	
 rules/AGENTS.fleet.md	roles/route.md	moved	No handoff file: `fleet handoff NAME` makes one from the transcript.	
 rules/AGENTS.fleet.md	roles/route.codex.toml	moved	No handoff file: `fleet handoff NAME` makes one from the transcript.	
-rules/AGENTS.fleet.md	roles/route.md	moved	`fleet tick` shows who is due to park. `fleet cleanup` (dry run) finds quiet goal-less workers, orphan windows and processes, dead roster entries; `--apply` acts, archiving the roster first.	
-rules/AGENTS.fleet.md	roles/route.codex.toml	moved	`fleet tick` shows who is due to park. `fleet cleanup` (dry run) finds quiet goal-less workers, orphan windows and processes, dead roster entries; `--apply` acts, archiving the roster first.	
-rules/AGENTS.fleet.md	roles/route.md	moved	When a finished lane's report lists follow-ups that need	
-rules/AGENTS.fleet.md	roles/route.codex.toml	moved	When a finished lane's report lists follow-ups that need	
-rules/AGENTS.fleet.md	roles/route.md	moved	per follow-up (`decision_open`, with a recommended option) before parking the lane, and launches nothing for them until	
-rules/AGENTS.fleet.md	roles/route.codex.toml	moved	per follow-up (`decision_open`, with a recommended option) before parking the lane, and launches nothing for them until	
-rules/AGENTS.fleet.md	roles/route.md	moved	says yes; the lane's close step does not change.	
-rules/AGENTS.fleet.md	roles/route.codex.toml	moved	says yes; the lane's close step does not change.	
+rules/AGENTS.fleet.md	skills/fleet-rules-detail/route.md	moved	`fleet tick` shows who is due to park. `fleet cleanup` (dry run) finds quiet goal-less workers, orphan windows and processes, dead roster entries; `--apply` acts, archiving the roster first.	
+rules/AGENTS.fleet.md	roles/route.md	trimmed	per follow-up in its report that needs the human's yes	
+rules/AGENTS.fleet.md	roles/route.codex.toml	trimmed	per follow-up in its report that needs the human's yes	
+rules/AGENTS.fleet.md	roles/route.md	trimmed	Launch nothing for them: a lane for one starts only from	
+rules/AGENTS.fleet.md	roles/route.codex.toml	trimmed	Launch nothing for them: a lane for one starts only from	
+rules/AGENTS.fleet.md	roles/route.md	trimmed	the lane's close step is unchanged and a lane is never asked to open them.	
+rules/AGENTS.fleet.md	roles/route.codex.toml	trimmed	the lane's close step is unchanged and a lane is never asked to open them.	

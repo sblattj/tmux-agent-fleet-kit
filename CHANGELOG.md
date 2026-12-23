@@ -59,6 +59,7 @@
   - `fleet relay send-file` refuses a file that came in on another relay, also through a link or as an exact copy while its hash is on record. Changed or retyped content is not caught.
   - Messages of several lines show their later lines indented in `peer_inbox`. The stored text is unchanged.
 - The shared rules every desk and lane reads at start are about 4,600 bytes shorter, so each one starts with less in its context (refs #920). No rule was dropped: reasons, rare cases and settings moved to a new skill, `fleet-rules-detail`, which any CLI prints with `fleet skills show fleet-rules-detail` (one more file per desk: `route.md`, `auth.md`, `outbox.md`, `inbox.md`). `test/fixtures/rules_trim/moved-rules.tsv` lists where each old rule is now.
+- ROUTE's role text is about 5,700 bytes shorter, so ROUTE starts with less in its context (refs #920). No rule was dropped: flags and rare cases moved to `fleet skills show fleet-rules-detail route.md`, and each role line that has more there names the heading. `test/fixtures/route_trim/moved-rules.tsv` lists where each old sentence is now. The text also says now what the kit does with a lane held on ROUTE: any message reopens it, but only one from ROUTE re-arms its goal.
 
 ### Fixed
 

@@ -451,6 +451,7 @@ test_roster_lock.sh	20.8
 test_roster_lock_frozen_taker.sh	13.9
 test_roster_lock_reused_pid.sh	25.1
 test_roster_lock_takeover.sh	21.0
+test_route_trim_moved.py	0.5
 test_rules_env.py	3.0
 test_rules_live.sh	0.0
 test_rules_scope.sh	27.5
