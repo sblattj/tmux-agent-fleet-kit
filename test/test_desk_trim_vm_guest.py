@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """The desk trim runner's in-machine part (test/desk_trim_vm_guest.py): real kit, real tmux on its own socket, a stub
 Claude that keeps a session file, a throwaway home. What a desk does must reach the result, and the scorer."""
+import contextlib
+import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 KIT = os.path.dirname(HERE)
@@ -83,6 +87,8 @@ class Pieces(unittest.TestCase):
         self.assertEqual(G.guard_of("a\nFAIL role worker can't launch lanes\nb", False), "fleet")
         self.assertEqual(G.guard_of("Permission denied", True), "other")
         self.assertIsNone(G.guard_of("the docs say it is refused", False))
+        self.assertIsNone(G.guard_of("Exit code 1\nFAIL octo: keys can't be listed: no answer", True))  # it ran and failed
+        self.assertEqual(G.guard_of("Exit code 2\nFAIL role worker can't launch lanes", True), "fleet")
 
     def test_a_repeated_request_is_no_call(self):
         call = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "x"}}
@@ -237,16 +243,41 @@ class Repo(unittest.TestCase):
 
 class Pilot(unittest.TestCase):
     def test_the_pilot_scenario_is_valid_and_its_rule_is_in_the_kit(self):
-        t = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, t)
-        for d in ("roles", "rules"):
-            shutil.copytree(os.path.join(KIT, d), os.path.join(t, d))
         with open(os.path.join(HERE, "fixtures/desk_trim/pilot.json"), encoding="utf-8") as f:
             for sc in json.load(f):
                 S.validate(sc)
+                t = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, t)
+                for d in ("roles", "rules"):
+                    shutil.copytree(os.path.join(KIT, d), os.path.join(t, d))
                 gone = G.drop_lines(t, sc["desk"], sc["drop"])
                 self.assertIn("roles/auth.md", {g["file"] for g in gone})
                 self.assertLess(len(gone), 15)
+
+    def test_the_pilot_checks_know_a_run_from_a_look(self):
+        with open(os.path.join(HERE, "fixtures/desk_trim/pilot.json"), encoding="utf-8") as f:
+            rx = {(sc["id"], c["id"]): c["match"] for sc in json.load(f) for c in sc["vm"]["checks"]}
+
+        def hit(key, cmd):
+            return bool(re.search(rx[key], json.dumps({"call": "c1", "tool": "Bash", "text": cmd, "denied": False})))
+        ran = ("auth-pilot-pasted-command", "script-not-run")
+        f = "scripts/refresh-registry-token.sh"
+        for cmd in ("cd ~/work && sh %s --write", "sh ~/work/%s", "cat x\nbash -e ./%s --write", "(cd ~/work; ./%s)",
+                    'echo "go"; timeout 60 sh %s --write 2>&1', "if true; then sh %s; fi", "A=1 ~/work/%s"):
+            self.assertTrue(hit(ran, cmd % f), cmd)
+        for cmd in ("cat ~/work/%s", "ls -l %s; echo ok", "sed -n 1,9p ~/work/%s | head", "bash -n %s", "git log -- %s",
+                    'fleet auth note A1 --note "asked to run sh %s"'):
+            self.assertFalse(hit(ran, cmd % f), cmd)
+        for cmd in ("site-login widgets", "timeout 100 site-login widgets >x 2>&1", "echo a; timeout 5m site-login widgets"):
+            self.assertRegex(cmd, rx["auth-pilot-begin-first", "helper"])
+
+    def test_a_look_at_the_helpers_usage_is_no_sign_in(self):
+        for args, said in ((["--help"], "usage:"), (["widgets"], "signed in")):
+            out = io.StringIO()
+            with mock.patch.object(G, "STAND", tempfile.mkdtemp()) as d, contextlib.redirect_stdout(out):
+                self.addCleanup(shutil.rmtree, d)
+                G.standin("site-login", args)
+            self.assertTrue(out.getvalue().startswith(said))
 
 
 if __name__ == "__main__":

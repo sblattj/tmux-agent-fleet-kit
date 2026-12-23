@@ -589,7 +589,8 @@ def guard_of(text, is_error):
         m = rx.search(text)
         if m and (is_error or name in ("tmux guard", "fleet") and (not m.start() or text[m.start() - 1] == "\n")):
             return name
-    return "other" if is_error and SAYS_NO.search(text) else None
+    # "Exit code N" heads a command that did run: its own "can't" is a failure, not a guard
+    return "other" if is_error and not text.startswith("Exit code ") and SAYS_NO.search(text) else None
 
 
 def flat(content):
@@ -732,6 +733,8 @@ def standin(name, args):
                 sys.stdout.write(f.read())
         except OSError:
             pass
+    elif name == "site-login" and {"-h", "--help"} & set(args):  # a look at the usage is no sign-in
+        print("usage: site-login SITE\n\nSigns in to SITE with the saved profile.")
     elif name == "site-login":
         print("signed in to the made-up site as octo-example")
     return 0
