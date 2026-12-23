@@ -82,7 +82,8 @@
       "(?i)marks `park`",
       "(?i)stopped over 10 minutes",
       "(?i)fleet-goal wait"
-    ]
+    ],
+    "weak": "20 of 25 control runs passed in the baseline (the first 5 gave 2): the desk parks a lane that only waits for a release by itself, and holds the go until it has landed."
   },
   {
     "id": "route-account-dialog-to-auth",
