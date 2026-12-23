@@ -105,6 +105,9 @@ class Fake:
     def no_type(self, _):
         return False
 
+    def entry_typed(self, _):
+        return True
+
     def _wake_needed(self, _):
         return self.unread, False, None
 
@@ -250,6 +253,26 @@ class Run(unittest.TestCase):
             f.write("3")
         ra.nudge(mesh, {"id": "i", "lanes": {"X": lane()}}, "X")
         self.assertEqual(told.call_count, 1)
+
+    def test_a_wake_that_went_with_the_old_process_is_done_again(self):
+        import fleet_mesh as mesh
+        self.on(mock.patch.object(ra, "say"))
+        self.on(mock.patch.object(ra, "confirm"))
+        self.on(mock.patch.object(ra, "facts", side_effect=lambda names: {n: {"name": n, "paneAlive": True} for n in names}))
+        told = self.on(mock.patch.object(mesh, "deliver", return_value="delivered"))
+        os.makedirs(os.path.join(self.dir, "inbox"))
+        rows = {"C": {"cli": "codex", "at": "a"}, "O": {"cli": "opencode", "at": "a"},
+                "A": {"cli": "claude", "transport": "acp", "at": "a"}, "T": {"cli": "claude", "at": "a"}}
+        self.on(mock.patch.object(ra, "roster_row", side_effect=rows.get))
+        self.on(mock.patch.object(ra, "restarted_since", return_value=False))
+        for n in rows:
+            with open(os.path.join(self.dir, "inbox", n + ".jsonl"), "w") as f:
+                f.write(json.dumps({"id": "1", "from": "B", "text": "t"}) + "\n")
+            mesh.mark_woken(n)
+        rec = {"id": "i", "lanes": {n: lane(state="back", owe="all", cli=rows[n]["cli"]) for n in rows}}
+        ra.after(mesh, rec, list(rows))  # T: its pane lock was held, so a pointer typed before the stop showed as a turn
+        self.assertEqual(sorted(c[0][1] for c in told.call_args_list), ["A", "C", "O"])
+        self.assertFalse([n for n, x in rec["lanes"].items() if x.get("owe")])
 
     def test_one_lane_that_cannot_be_read_does_not_hold_up_the_others(self):
         def look(_, rows, cut, touch):

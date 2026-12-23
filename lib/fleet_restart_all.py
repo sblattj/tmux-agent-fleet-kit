@@ -580,6 +580,19 @@ def held_for_resume(mesh, rec, names):
     return fp.on()
 
 
+def forget_wakes(mesh, n):
+    """A Codex, OpenCode or ACP lane reads a wake over its own channel, and the mesh marks the lines as woken for at once
+    (issue #1060). One that got in while the lane was stopped went with the old process: its unread lines count again."""
+    if mesh.entry_typed(roster_row(n)):
+        return
+    end = time.monotonic() + mesh._ChannelLock.WAIT
+    while True:
+        with mesh._ChannelLock(n) as alone:  # a sender still at it would mark them after this
+            if alone or time.monotonic() >= end:
+                return mesh.forget_woken(n)
+        time.sleep(0.1)
+
+
 def after(mesh, rec, names):
     """What a lane that runs again still needs, also one that is not as it was. A run that ends before this leaves `owe`,
     and the next one does it, unless somebody parked or started the lane since."""
@@ -591,6 +604,8 @@ def after(mesh, rec, names):
                 x.pop("owe")
             else:
                 todo.append(n)
+                if x["owe"] == "all":
+                    forget_wakes(mesh, n)
     if not todo or fp.on() and held_for_resume(mesh, rec, todo):
         return save(rec)
     try:
@@ -1019,7 +1034,7 @@ def detach(argv, me):
         log.flush()
         p = subprocess.Popen([sys.executable, os.path.abspath(__file__)] + argv, stdin=subprocess.DEVNULL, stdout=log,
                              stderr=subprocess.STDOUT, start_new_session=True,
-                             env=dict(os.environ, FLEET_RESTART_DETACHED="1", PYTHONUNBUFFERED="1"))
+                             env=dict(os.environ, FLEET_RESTART_DETACHED="1", FLEET_RESTART_LOG=log_path(), PYTHONUNBUFFERED="1"))
     say("OK fleet restart --all goes on by itself (pid %d), since it restarts %s too, last of all. End your turn when you can." % (p.pid, me))
     say("  log: %s" % log_path())
     say("  fleet restart --status says where it stands; %s hears how it ended." % me)
