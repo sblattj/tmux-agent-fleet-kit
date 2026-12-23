@@ -431,6 +431,7 @@ test_restore.sh	62.6
 test_retired_desk_role_files.sh	45.0
 test_revisions.py	28.1
 test_rm_dialog_gate.py	4.3
+test_role_trim_moved.py	0.5
 test_roles.sh	88.5
 test_roles_default_cli.sh	34.7
 test_roles_desks.sh	42.6
