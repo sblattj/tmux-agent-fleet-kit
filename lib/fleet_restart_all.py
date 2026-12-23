@@ -473,8 +473,9 @@ def survey_one(mesh, n):
 
 
 def warn(rec, line):
-    rec.setdefault("warnings", []).append(line)
-    say(line)
+    if line not in rec.setdefault("warnings", []):
+        rec["warnings"].append(line)
+        say(line)
 
 
 def confirm(rec, names):
@@ -503,13 +504,18 @@ def confirm(rec, names):
     save(rec)
 
 
+def not_woken(res):
+    """deliver() raises nothing when only its wake failed: the message is in the inbox, and the lane does not know."""
+    return "FAILED" in str(res) or "no retry started" in str(res)
+
+
 def tell_cut(mesh, rec, n):
     """True when the lane was told, and with that woken."""
     x = rec["lanes"][n]
     what = sorted({fr.CUT[k] for k in x.get("cut") or [] if k in fr.CUT})
-    return bool(what) and x["owe"] == "all" and "FAILED" not in str(
-        mesh.deliver("fleet", n, "You were restarted in place, in this same conversation. %s." % "; ".join(what),
-                     message_id="restart-all-cut-%s-%s" % (rec["id"], n)))
+    return bool(what) and x["owe"] == "all" and not not_woken(  # the id is that of this stop: a run can cut a lane twice
+        mesh.deliver("fleet", n, "You were restarted in place, in this same conversation. %s." % "; ".join(what), wake_duplicate=True,
+                     message_id="restart-all-cut-%s-%d-%s" % (rec["id"], x.get("stoppedAt") or 0, n)))
 
 
 def waits(mesh, n):
@@ -519,12 +525,16 @@ def waits(mesh, n):
     return need or soon
 
 
-def nudge(mesh, rec, n):
-    """False when it could not be done; that is said, and never ends the run."""
+def nudge(mesh, rec, n, again=False):
+    """False when it could not be done; that is said, and never ends the run. again: `owe` keeps it for one more try."""
     try:
         if waits(mesh, n):
-            mesh.deliver("fleet", n, "Messages wait in your inbox: run peer_inbox", wake_duplicate=True,
-                         message_id="restart-all-unread-%s-%s" % (rec["id"], n))
+            res = mesh.deliver("fleet", n, "Messages wait in your inbox: run peer_inbox", wake_duplicate=True,
+                               message_id="restart-all-unread-%s-%s" % (rec["id"], n))
+            if not_woken(res):
+                line = "WARN %s: messages wait in its inbox and it could not be woken: %s" % (n, " ".join(str(res).split())[:200])
+                say(line) if again else warn(rec, line)
+                return False
         return True
     except UNREADABLE as e:
         warn(rec, "WARN %s: its inbox could not be looked at: %s" % (n, " ".join(str(e).split())[:200]))
@@ -556,12 +566,19 @@ def after(mesh, rec, names):
     if not todo or fp.on() and held_for_resume(mesh, rec, todo):
         return save(rec)
     try:
+        now = facts(todo)
+        for n in [n for n in todo if not (now.get(n) or {}).get("paneAlive")]:  # a message would start it, also one stopped by hand
+            todo.remove(n)
+            rec["lanes"][n].pop("owe")
+            warn(rec, "WARN %s: it ran again after its restart, and does not run now; it was not started or woken" % n)
         confirm(rec, todo)
     except UNREADABLE as e:
         return warn(rec, "WARN the goals of %s could not be checked: %s" % (", ".join(todo), " ".join(str(e).split())[:200]))
     for n in todo:
         try:
-            done = tell_cut(mesh, rec, n) or nudge(mesh, rec, n)
+            done = tell_cut(mesh, rec, n) or nudge(mesh, rec, n, again=True)
+            if not done:  # its goal was looked at, and what was cut is in its inbox
+                rec["lanes"][n]["owe"] = "wake"
         except UNREADABLE as e:
             done = warn(rec, "WARN %s: it could not be told what was cut: %s" % (n, " ".join(str(e).split())[:200]))
         if done:
@@ -753,12 +770,17 @@ def order(rec, me):
 
 
 def begin(mesh, a, me):
-    """The record of this run: a new one, or the one of a run that died."""
+    """The record of this run: a new one, or the one of a run that died. An exit code when the fleet was paused before that."""
     old, news = read_rolling(), []
     if old:  # what that run still owed, before the look at what each lane has now
         had = len(old.get("warnings") or [])
         after(mesh, old, list(old["lanes"]))
         news = (old.get("warnings") or [])[had:]
+        if any(x.get("owe") for x in old["lanes"].values()):
+            try:  # paused meanwhile: that is in the old record only, so the next run needs it
+                go_on()
+            except Halt as e:
+                return finish(mesh, old, me, str(e))
     targets, untouched = survey(mesh)
     down = {n: x for n, x in (old or {}).get("lanes", {}).items() if x["state"] == "down"}
     rec = {"id": "%s-%d" % (time.strftime("%Y%m%dT%H%M%S"), os.getpid()), "at": fp.stamp(), "started": time.time(), "by": fp.who(),
@@ -806,7 +828,7 @@ def summary(rec):
             ". fleet %s starts it in its own conversation" % ("restart --all" if x["desk"] else "reopen %s" % n) if n in by["down"] else ""))
     owe = [n for n in by["back"] if rec["lanes"][n].get("owe")]
     if owe:
-        out.append("back, but its goal and messages were not checked, fleet restart --all does that: %s" % ", ".join(owe))
+        out.append("back, but its goal and messages were not checked or it could not be woken, fleet restart --all does that: %s" % ", ".join(owe))
     for n in by["skipped"] + by["pending"]:
         out.append("left alone %s: %s" % (n, rec["lanes"][n].get("why") or "the run ended before it"))
     rest = {}
@@ -833,7 +855,7 @@ def late(mesh, rec):
                 settle(rec, n, now)
         except UNREADABLE as e:
             warn(rec, "WARN %s: %s" % (n, cant_check(e)))
-    after(mesh, rec, down)
+    after(mesh, rec, list(rec["lanes"]))  # with them those whose wake failed: once more
 
 
 def finish(mesh, rec, me, halted):
@@ -865,6 +887,8 @@ def run(a, me):
         for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(s, lambda num, _: STOP.append(signal.Signals(num).name))
         rec, halted = begin(mesh, a, me), None
+        if isinstance(rec, int):
+            return rec
         desks = sorted(n for n in cut if n in fr.DESKS)
         if desks:
             say("  note --cut %s: a desk is never cut" % ", ".join(desks))

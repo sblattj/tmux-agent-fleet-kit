@@ -95,7 +95,7 @@ def lane(**k):
 class Fake:
     """The mesh calls a run makes."""
     def __init__(self, roster, unread=0):
-        self.roster, self.unread, self.sent = roster, unread, []
+        self.roster, self.unread, self.sent, self.ids, self.results = roster, unread, [], [], []
 
     def load_roster(self):
         return self.roster
@@ -106,8 +106,10 @@ class Fake:
     def _wake_needed(self, _):
         return self.unread, False, None
 
-    def deliver(self, _, to, text, **__):
+    def deliver(self, _, to, text, **k):
         self.sent.append((to, text))
+        self.ids.append(k.get("message_id"))
+        return self.results.pop(0) if self.results else "delivered"
 
 
 class Run(unittest.TestCase):
@@ -128,6 +130,7 @@ class Run(unittest.TestCase):
         self.on(mock.patch.object(ra, "roster_row", side_effect=lambda n: mesh.roster.get(n) or {}))
         self.on(mock.patch.object(ra, "start", side_effect=lambda m, rec, n, np, fd: self.started.append(n)))
         self.on(mock.patch.object(ra, "say"))
+        self.on(mock.patch.object(ra, "facts", side_effect=lambda names: {n: {"name": n, "paneAlive": True} for n in names}))
         return mesh
 
     def begin(self, mesh, old, targets):
@@ -335,6 +338,42 @@ class Run(unittest.TestCase):
         rec = {"id": "i", "lanes": {"X": lane()}}
         ra.bring_up(mesh, rec, [])
         self.assertEqual((rec["lanes"]["X"]["state"], len(mesh.sent), self.started), ("pending", 1, []))
+
+    def test_a_wake_that_failed_is_tried_again_and_then_named(self):
+        self.on(mock.patch.object(ra.fp, "_log"))
+        self.on(mock.patch.object(ra, "confirm"))
+        bad = "delivered fleet -> X (inbox written; wake via http FAILED: timed out)"
+        for results, cut, rc, sent in (([bad], [], 0, 2), ([bad, bad], [], 3, 2), ([bad, bad], ["turn"], 0, 3),
+                                       (["deferred (busy); no retry started, the message waits unread"] * 2, [], 3, 2)):
+            mesh = self.fake({"X": {"at": "a"}}, unread=1)
+            mesh.results = list(results)
+            rec = {"id": "i", "lanes": {"X": lane(state="back", owe="all", cut=cut)}}
+            ra.after(mesh, rec, ["X"])
+            self.assertEqual(rec["lanes"]["X"]["owe"], "wake")
+            self.assertEqual((ra.finish(mesh, rec, None, None), len(mesh.sent), rec["done"]), (rc, sent, rc == 0))
+
+    def test_a_lane_cut_twice_in_one_record_hears_it_twice(self):
+        mesh = self.fake({"X": {"at": "a"}})
+        for at in (5.5, 90.5):
+            ra.tell_cut(mesh, {"id": "i", "lanes": {"X": lane(state="back", owe="all", cut=["turn"], stoppedAt=at)}}, "X")
+        self.assertEqual(len(set(mesh.ids)), 2)
+
+    def test_a_lane_that_was_stopped_by_hand_before_its_news_is_not_started_for_it(self):
+        mesh = self.fake({"X": {"at": "a"}}, unread=1)
+        self.on(mock.patch.object(ra, "facts", return_value={"X": {"name": "X", "paneAlive": False}}))
+        rec = {"id": "i", "lanes": {"X": lane(state="back", owe="all", cut=["turn"])}}
+        ra.after(mesh, rec, ["X"])
+        self.assertEqual((mesh.sent, "owe" in rec["lanes"]["X"], ra.summary(rec)[1]), ([], False, 3))
+
+    def test_a_pause_before_the_first_look_keeps_what_the_old_run_owed(self):
+        mesh = self.fake({"X": {"at": "a"}}, unread=1)
+        old = {"id": "i", "at": "t", "started": 1, "done": False, "lanes": {"X": lane(state="back", owe="all", cut=["turn"])}}
+        self.on(mock.patch.object(ra.fp, "_log"))
+        self.on(mock.patch.object(ra.fp, "hold", return_value="held"))
+        with mock.patch.object(ra.fp, "on", return_value=True):
+            self.assertEqual(self.begin(mesh, old, {}), 3)
+        ra.survey.assert_not_called()
+        self.assertEqual((ra.read_rolling()["lanes"]["X"]["owe"], ra.read_rolling()["done"]), ("all", False))
 
     def test_an_inbox_that_cannot_be_read_does_not_undo_the_restart(self):
         mesh = self.fake({"X": {"at": "a"}, "Y": {"at": "a"}}, unread=1)

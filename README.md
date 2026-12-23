@@ -1103,7 +1103,7 @@ A CLI can still start a turn when its own background command finishes. Pause pro
 
 ```
 fleet restart --all --dry-run          # what would restart now, what it would wait for, what it leaves alone
-fleet restart --all                    # waits up to 15 min in all for the lanes to be idle (--wait 30m)
+fleet restart --all                    # waits up to 15 min for the workers to be idle (--wait 30m), and at least 5 min for each desk
 fleet restart --all --cut NAME,NAME    # these workers may be cut in the middle of their work
 fleet restart --status                 # where the run stands, or how the last one ended
 ```
@@ -1115,9 +1115,9 @@ Every live desk and lane stops and starts again in its same conversation, on wha
 - A lane whose goal ran goes on with it. If the goal runs again and then stops by itself, that is named and it is not armed once more. One whose goal waits, or that has none, comes back at an empty prompt; a worker takes no turn then, a desk reads the news of its restart. Parked and stopped lanes stay as they are. The schedule, the watchers and the relay agent go on.
 - Never restarted, and listed with the reason (this does not change the exit code when it is so at the start): a desktop lane, a lane with no session id or no saved conversation yet, one with an open CLI move, and one whose CLI runs another session than the roster has.
 - A worker that does not come back is tried once more, then it is named, like a desk that does not, with its CLI and session id, and the rest goes on. Its conversation is kept: `fleet reopen NAME`, a message to it, or the next run starts it there.
-- A message to a lane that is being restarted waits in its inbox, and the lane is woken for it once it runs again. If the lane does not come back, the message stays in the inbox. A `fleet pause` in the middle ends the run after the lane at hand: `fleet resume` wakes who has a message waiting, and the next `fleet restart --all` goes on with the rest and checks the goals.
+- A message to a lane that is being restarted waits in its inbox, and the lane is woken for it once it runs again. A wake that fails is tried once more at the end, and then named. If the lane does not come back, the message stays in the inbox. A `fleet pause` in the middle ends the run after the lane at hand: `fleet resume` wakes who has a message waiting, and the next `fleet restart --all` goes on with the rest and checks the goals.
 
-It exits 0 when every one is back, 3 when some were left alone or a goal was not confirmed, 1 when one did not come back. If the run is interrupted or dies halfway, run it again: it starts what is down first, and within two hours it does not restart again what is back. A lane that somebody reopened and then stopped in between stays down and is named. It refuses while the fleet is paused or while a computer restart is open. One desk: `fleet desks restart DESK`.
+It exits 0 when every one is back, 3 when some were left alone, a goal was not confirmed or a lane could not be woken, 1 when one did not come back. If the run is interrupted or dies halfway, run it again: it starts what is down first, and within two hours it does not restart again what is back. A lane that somebody reopened and then stopped in between stays down and is named. It refuses while the fleet is paused or while a computer restart is open. One desk: `fleet desks restart DESK`.
 
 ### Restart the computer, or shut it down for the night (`fleet prepare-restart`, `fleet restore`)
 
