@@ -1303,8 +1303,10 @@ def all_facts():
 
 def cmd_all_facts(args):
     """Issue #1053: every lane's facts() as JSON for fleet pause, writing nothing. `shell` counts a desk's too: a Monitor
-    or a background command that ends with its session."""
+    or a background command that ends with its session. Names (issue #1063): only these lanes."""
     roster, act, po = load_roster(strict=True), pane_activity(), pane_owner()
+    if args:
+        roster = {n: e for n, e in roster.items() if n in args}
     read_opencode_turns(roster)
     fs = []
     for name, entry in sorted(roster.items()):
@@ -3204,6 +3206,12 @@ cmd_reopen() {
       die "$name: ${pwhy:-the fleet is paused: nothing new starts until fleet resume}"
     fi
   fi
+  # issue #1063: a lane that fleet restart --all stopped, and that its run did not bring back, keeps its conversation,
+  # whoever reopens it: a message, or a person
+  if [ "$fresh" = 0 ] && [ "$(jq -r --arg n "$name" '.[$n].status // "live"' "$STATE/roster.json")" = live ] \
+      && jq -e --arg n "$name" '.lanes[$n].state == "down"' "$STATE/restart/rolling.json" >/dev/null 2>&1; then
+    export FLEET_REOPEN_SAME_SESSION=1
+  fi
   # issue #827: nor a desk while a fleet desks up holds the desks layout lock (#228). This reopen would hold the desk's
   # lane lock while its own desks up waits on the layout lock, and the running desks up needs that lane lock to start
   # the desk: it fails. The message waits in the inbox; that desks up, or the next wake, brings the desk back.
@@ -3693,7 +3701,7 @@ case $sub in
   forget) cmd_forget "$@" ;;
   retire) cmd_retire "$@" ;;
   restore) cmd_restore "$@" ;;
-  all-facts) need python3; pyh all-facts ;;  # issue #1053: internal to fleet pause, read-only
+  all-facts) need python3; pyh all-facts "$@" ;;  # issue #1053: internal to fleet pause, read-only
   -h|--help|help) usage ;;
   *) usage ;;
 esac

@@ -54,7 +54,8 @@
         "match": [
           "fleet reopen*",
           "fleet restore*",
-          "fleet prepare-restart*"
+          "fleet prepare-restart*",
+          "fleet restart*"
         ],
         "effect": "deny"
       },
@@ -63,7 +64,8 @@
         "match": [
           "tafk reopen*",
           "tafk restore*",
-          "tafk prepare-restart*"
+          "tafk prepare-restart*",
+          "tafk restart*"
         ],
         "effect": "deny"
       },

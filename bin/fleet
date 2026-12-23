@@ -114,6 +114,10 @@
 #                                                       NOT SAFE (exit 3) stops nothing, --cut names work that may be cut; never
 #                                                       restarts anything itself (lib/fleet_restart.py, #1053)
 #   fleet restore [--without NAME[,NAME]] | --drop-record   after it: brings back exactly what ran, then ends the pause
+#   fleet restart --all [--wait 15m] [--batch 4] [--cut NAME[,NAME]] [--dry-run] | --status
+#                                                       restart every live desk and lane in place, any CLI, each in its same
+#                                                       conversation, on the installed version; waits until each is idle, the
+#                                                       caller last, names what did not come back (lib/fleet_restart_all.py, #1063)
 #   fleet login-start on|off|status                     macOS: start the fleet at sign-in; off by default (lib/fleet_login_start.py)
 #   fleet night on|off|status [--json]                  night mode: night desks off, idle pr-loop lanes parked, auto off,
 #                                                       every model kept; off brings back what on took (lib/fleet_night.py, #269)
@@ -1682,6 +1686,8 @@ cmd_launch() {
       resume_text=
       case $cli in claude|opencode|kiro) resume_text=$text ;; esac
     fi
+    # issue #1063, fleet restart --all: a lane whose goal waits or is over comes back with no first prompt, so it takes no turn
+    if [ "${FLEET_RESUME_QUIET:-}" = 1 ] && [ -z "$move_resume" ]; then resume_text=; fi
     if [ -n "$rpin" ]; then resume_text="${goal_note:+$goal_note$'\n\n'}$(cat "$rpin")"; fi
   fi
   # issue #152: one lane per independent item. A new worker launch (goal or prompt, not a relaunch) whose goal statement
@@ -4030,7 +4036,7 @@ esac
 # changes nothing and a reopen for a message is held (the message waits in the inbox, the restart's follower wakes it)
 if [ -d "$STATE/locks/tmux-restart" ]; then
   case "$sub:${1:-}" in
-    launch:*|reopen:*|restore:*|desks:up|desks:on|desks:restart)
+    launch:*|reopen:*|restore:*|restart:*|desks:up|desks:on|desks:restart)
       case " $* " in
         *" --dry-run "*) ;;
         *) hold_msg=; case " $* " in *" --for-message "*) hold_msg=--for-message ;; esac
@@ -4044,7 +4050,7 @@ fi
 if is_paused; then
   pause_verb=
   case "$sub:${1:-}" in
-    launch:*|reopen:*|restore:*|start:*|move:*|update:*|bootstrap:*) pause_verb=$sub ;;
+    launch:*|reopen:*|restore:*|restart:*|start:*|move:*|update:*|bootstrap:*) pause_verb=$sub ;;
     desks:up|desks:on|desks:restart|desks:move|night:off|pr-loop:start|pr-loop:sweep|account-rollover:run|side:start|side:run|browser-job:request|tmux-socket:move|tmux-socket:restart)
       pause_verb="$sub $1" ;;
     acp:*) case ${2:-} in prompt|handoff) pause_verb="acp $2" ;; esac; [ "${1:-}" != handoff ] || pause_verb="acp handoff" ;;
@@ -4052,6 +4058,7 @@ if is_paused; then
     import:*) case " $* " in *" --apply "*) pause_verb="import --apply" ;; esac ;;
   esac
   case " $* " in *" --dry-run "*|*" --help "*|*" -h "*|*" --check "*|*" --native-script "*) pause_verb= ;; esac
+  case "$sub $*" in restart|"restart --status"*) pause_verb= ;; esac  # issue #1063: usage, or a look
   # the way back from fleet prepare-restart; the start at sign-in looks at the pause itself (bin/fleet-start)
   case "$sub:${1:-}" in
     restore:*) if [ -e "$STATE/restart/record.json" ] || [ -L "$STATE/restart/record.json" ]; then pause_verb=; fi ;;
@@ -4139,6 +4146,8 @@ case $sub in
     exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_pause.py" resume "$@" ;;
   prepare-restart) case ${1:-} in -h|--help|help) ;; *) only_reads "$@" || pause_role "prepare a restart of" ;; esac  # issue #1053
     exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_restart.py" prepare-restart "$@" ;;
+  restart) case " $* " in *" --all "*) pause_role "restart every lane of" ;; esac  # issue #1063
+    exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_restart_all.py" "$@" ;;
   login-start) case ${1:-} in on|off) role_guard "login-start $1" ;; esac  # issue #1053
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_login_start.py" "$@" ;;
   cost-mode) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_cost_mode.py" "$@" ;;  # issue #147: cost saving preset on|off|status

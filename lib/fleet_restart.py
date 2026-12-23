@@ -117,7 +117,7 @@ def only_one(restoring=False):
                 break
             except OSError:
                 f.seek(0)
-                other = f.read().strip() or "fleet prepare-restart, fleet restore, fleet pause or fleet resume"
+                other = f.read().strip() or "fleet prepare-restart, fleet restore, fleet restart --all, fleet pause or fleet resume"
                 if not restoring or time.monotonic() >= (end if other.startswith("fleet restore") else unnamed):
                     raise SystemExit("FAIL another run is at work: %s" % other)
             if other.startswith("fleet restore") and not said:  # the start at sign-in and a person, both in the morning

@@ -269,15 +269,15 @@ def wait_load(out):
         return
 
 
-def confirm_wave(names, goals, out, retry=False, restoring=None):
+def confirm_wave(names, goals, out, retry=False, restoring=None, facts=None):
     """A live owned pane confirms startup. Only goals expected to run have to be active."""
     import fleet_mesh as mesh
-    repair = "fleet restore" if restoring else None
+    repair = "fleet restore" if restoring and not facts else None  # facts: fleet restart --all, of these lanes only
     delay = min(300, _float("FLEET_RESUME_WAVE_WAIT", 15))
     end = time.monotonic() + delay
     while True:
         try:
-            rows = {f["name"]: f for f in _facts()}
+            rows = {f["name"]: f for f in (facts or _facts)()}
         except (OSError, ValueError, subprocess.SubprocessError):
             rows = {}
         pending = [n for n in names if not rows.get(n, {}).get("paneAlive") or
@@ -668,6 +668,13 @@ def scan_commands():
         if _flocked(p):
             n = os.path.basename(p)[len("pane-"):-5]
             out.append(item("typing", n, "a message pointer is being typed into pane %s" % n))
+    try:  # issue #1063: its own children are lane commands, listed above; between two lanes only this shows it
+        with open(os.path.join(st, "restart", "rolling.json"), encoding="utf-8") as f:
+            r = json.load(f).get("runner") or {}
+        if r.get("pid") != os.getpid() and _alive(r.get("pid")) and start_of(r["pid"]) == r.get("start"):
+            out.append(item("restart", "restart", "fleet restart --all is running, pid %s" % r["pid"]))
+    except (OSError, ValueError, AttributeError, KeyError):
+        pass
     if rh.pending():
         out.append(item("tmux-restart", "tmux-restart", "fleet tmux-socket restart is running"))
     try:
