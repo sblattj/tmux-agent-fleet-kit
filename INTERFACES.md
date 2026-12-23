@@ -1493,7 +1493,11 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
 - `fleet outbox ll [--all] [--json]` (#952): every row, the lane view (#777) and damaged rows too, carries `rec`, one line on
   what comes next, and the table has a REC column. It is derived on each read from the `fleet outbox status` entry
   (`fleet_decide_send.describe`) and the ll flags, never stored: `none: sent` / `none: dropped`; `hold: delivery unclear;
-  check the chat, then sent N or not sent N in DECIDE`; `wait: sending now`; `hold: texts waiting to be combined`;
+  check the chat, then sent N or not sent N in DECIDE`; `hold: may already be posted; sent N or not sent N in DECIDE`
+  (#1041: the draft's own text was reported or found as posted; `sent N` alone when the press had other words, `waits on
+  DECIDE's card` with no number; such a row has `held` true and `number` null, and stays listed while snoozed);
+  `hold: holds.json can't be read; see fleet outbox status` on every open draft while that file is damaged;
+  `wait: sending now`; `hold: texts waiting to be combined`;
   `hold: stale; its owner re-checks it`; `hold: not verified yet`; `hold: changed since staged; stage it again`
   (`changed-since-staged`), `hold: another draft is open in this chat` (`dup-chat`), `hold: a reply came in since
   staging; its owner re-checks it`; `copy: the human pastes it, then sent N in DECIDE` (`copy: waits on DECIDE's card`
@@ -1896,7 +1900,10 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   `unclear`, `copy`, `sent` (for two hours), `old approval, not used`, `not verified`, `texts waiting to be
   combined`, `unreadable`.
   JSON: `{"drafts": [{"id", "number", "version", "card", "state", "until"?, "copied"?, "cardCopied"?, "attempt"?}], "warnings": []}`.
-  `waitsOn` (#824, `waiting` only; the state stays `waiting`): `the human's send N in DECIDE` for a numbered draft, `preview by
+  `held` (why its text may already be posted), `heldDiffers` (only `sent N` is possible) and `heldLabel` (the N, kept through a snooze):
+  #1041, on such a draft in any state; its `waitsOn` is then `the human's sent N or not sent N in DECIDE: its text may already be posted`
+  (`sent N` alone with `heldDiffers`).
+  `waitsOn` otherwise (#824, `waiting` only; the state stays `waiting`): `the human's send N in DECIDE` for a numbered draft, `preview by
   DECIDE, which numbers its card` for one with no number, plus `; the DECIDE desk runs in pane %N (pid P, cli), which the roster
   does not register, so its preview is refused: <repair>` while that is so (and a `warnings` line), or `; no live DECIDE session
   runs (...)`. The text line prints it after the state: `waiting: <waitsOn>`.

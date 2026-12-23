@@ -1058,6 +1058,8 @@ def _transition(a, verb, to, seen=None, unset=(), **extra):
         m = get(d, a.id)
         if seen:
             seen(m)
+        if verb == "verify":
+            hand.check_combination(d, m, verb)
         if to == "dropped" and snapshot_active(m):
             raise Fail("%s is being sent; wait for delivery confirmation before dropping it" % a.id)
         check(m, verb)
@@ -1518,7 +1520,7 @@ def lane_row(m, x, viewer):
     owner = m.get("from")
     mine = bool(viewer) and owner == viewer
     row.update(owner=owner, age=x["age"], flags=x["flags"], mine=mine, line=x["line"] if mine else "", text=None,
-               rec=x.get("rec", ""), snoozedUntil=x.get("snoozedUntil"))
+               rec=x.get("rec", ""), snoozedUntil=x.get("snoozedUntil"), held=bool(x.get("held")))
     if mine and living.local(m):
         try:
             with open(body_path(m["id"]), encoding="utf-8") as f:
@@ -1581,12 +1583,14 @@ def rec_line(m, entry, fl):
     n = desk.tag(entry)  # what the human types: 3, or 3b for a later version (#950)
     if es == "unreadable":
         return "hold: can't be read; fleet outbox show ID"
-    if es == "snoozed":
-        return "wait: snoozed until %s" % snooze.local(entry["snoozedUntil"])
     if es == "sending":
         return "wait: sending now"
     if es == "unclear":
         return "hold: delivery unclear; check the chat, then sent N or not sent N in DECIDE"
+    if entry.get("held"):  # before the snooze and the approval: neither answers whether it was posted
+        return desk.held_line(entry)
+    if es == "snoozed":
+        return "wait: snoozed until %s" % snooze.local(entry["snoozedUntil"])
     if es == desk.COMBINE:
         return "hold: texts waiting to be combined"
     if st == "stale":
@@ -1615,7 +1619,8 @@ def rec_line(m, entry, fl):
 
 def add_recs(rs, more):
     """Put `rec` and `number` on each listed row. `number` is what the human types after send or sent ("3", "3b"), None
-    when no card is live; lane_row leaves it out. Reads only: approvals and outbox.json are loaded once; one that can't
+    when no card is live or the text may already be posted; lane_row leaves it out. `held`: it may be, so it stays in the
+    list while snoozed. Reads only: approvals and outbox.json are loaded once; one that can't
     be read blocks nothing here, it only makes the recs say less, as `fleet outbox status` does."""
     try:
         approvals, damaged = approval_history()
@@ -1627,16 +1632,25 @@ def add_recs(rs, more):
     except (Fail, RecursionError, OSError, ValueError):
         cfg = None
     last = {(row["id"], row.get("version")): row for row in approvals}
+    try:
+        holds = [] if None in blocked else hand.listed({m["id"]: m for m in rs}, approvals)
+    except Exception:
+        holds = None
     for m, x in zip(rs, more):
         x["snoozedUntil"] = snooze.until(m)
         try:
             entry = desk.describe(m["id"], m, approvals, blocked, cfg)
         except Exception:  # whatever is wrong with this draft, the others still get their rec
             entry = {"state": "unreadable"}
+        if entry:
+            desk.put_holds([entry], [h for h in holds or [] if h["id"] == m["id"]] if entry.get("id") else [])
+        x["held"] = bool(entry and entry.get("held")) and m.get("state") in OPEN
         x["rec"] = rec_line(m, entry, x.get("flags") or [])
+        if holds is None and m.get("state") in OPEN:  # nothing goes out until the file is right again
+            x["rec"] = "hold: holds.json can't be read; see fleet outbox status"
         try:
             known = None not in blocked and m["id"] not in blocked  # can't tell whether its send was used: no number
-            x["number"] = numbers.current_label(m, numbers.last_of(m["id"], m, last)) if known else None
+            x["number"] = numbers.current_label(m, numbers.last_of(m["id"], m, last)) if known and holds is not None and not x["held"] else None
         except Exception:
             x["number"] = None
 
@@ -1671,8 +1685,8 @@ def cmd_ll(a):
                          + [{"id": mid, "chat": None, "state": "damaged", "flags": ["damaged"], "line": "", "age": "?",
                              "rec": DAMAGED_REC} for mid in sorted(d.damaged)], indent=1))
         return 0
-    away = [] if a.all else [m for m, x in zip(rs, more) if x["snoozedUntil"]]  # issue #1054: only counted
-    shown = [(m, x) for m, x in zip(rs, more) if a.all or not x["snoozedUntil"]]
+    away = [] if a.all else [m for m, x in zip(rs, more) if x["snoozedUntil"] and not x["held"]]  # issue #1054: only counted
+    shown = [(m, x) for m, x in zip(rs, more) if a.all or x["held"] or not x["snoozedUntil"]]
     aside = ", %d snoozed (fleet outbox ll --all lists them)" % len(away) if away else ""
     if not shown and not d.damaged:
         print("outbox: nothing unsent" + aside if not a.all else "outbox: empty")
@@ -1682,7 +1696,7 @@ def cmd_ll(a):
     cell = living.cell
     for m, x in shown:
         print(row % (cell(m["id"], 22), cell(m.get("chat"), 20) or "?", m["state"], x["age"],
-                     cell(",".join(x["flags"])) or "-", cell(x["rec"], 44), cell(x["line"], 60)))
+                     cell(",".join(x["flags"])) or "-", cell(x["rec"], 70 if x["held"] else 44), cell(x["line"], 60)))
     for mid in sorted(d.damaged):
         print(row % (cell(mid, 22), "?", "damaged", "?", "damaged", cell(DAMAGED_REC, 44), "set aside"))
     # issue #590: this prints in OUTBOX's pane, so it names no word for the human to type here
@@ -2223,13 +2237,13 @@ PAYLOAD_FIELDS = ("state", "source", "whosaidCollision", "orphan", "app", "chat"
 
 
 @contextmanager
-def checked_payload(mid, cfg, verb):
-    with checked_payloads([mid], cfg, verb) as (ledger, [(current, payload)]):
+def checked_payload(mid, cfg, verb, *, on_locked=None):
+    with checked_payloads([mid], cfg, verb, on_locked=on_locked) as (ledger, [(current, payload)]):
         yield ledger, current, payload
 
 
 @contextmanager
-def checked_payloads(mids, cfg, verb, blame=lambda mid: contextlib.nullcontext()):
+def checked_payloads(mids, cfg, verb, blame=lambda mid: contextlib.nullcontext(), *, on_locked=None):
     """(ledger, [(draft, payload)]), every draft checked again and held under one lock. blame(id) wraps the checks of one
     draft, so a refusal can say which it is about (issue #896)."""
     befores, payloads, currents = [], [], []
@@ -2238,6 +2252,10 @@ def checked_payloads(mids, cfg, verb, blame=lambda mid: contextlib.nullcontext()
         for mid in mids:
             with blame(mid):
                 before = get(ledger, mid)
+                if verb == "preview":
+                    hand.check_combination(ledger, before, verb)
+                if on_locked:
+                    on_locked(ledger, before)
                 if verb != "show" and before.get("merge"):
                     check(before, verb)
                 read_send_approvals(mid)
@@ -2257,6 +2275,8 @@ def checked_payloads(mids, cfg, verb, blame=lambda mid: contextlib.nullcontext()
         for mid, before in zip(mids, befores):
             with blame(mid):
                 current = get(ledger, mid)
+                if on_locked:
+                    on_locked(ledger, current)
                 if any(before.get(field) != current.get(field) for field in PAYLOAD_FIELDS):
                     raise (Changed if verb == "approve" else Fail)(
                         "%s: draft changed while reading it; show a fresh preview in DECIDE" % verb)
@@ -3674,16 +3694,18 @@ def cmd_send(a):
             why = "%s (%s%s)" % (e, "no exit code" if rc is None else "exit %d" % rc,
                                  ", stderr: " + tail if tail else ", no stderr")
             with Locked():
-                m = get(load_ledger(), a.id)
+                d = load_ledger()
+                m = get(d, a.id)
+                notice = hand.concurrent_notice(d, m)
                 log("send-failed", m, approval=ap["approval"], reason=str(e), exit=rc, stderr=tail,
                     **({"tabStep": step} if step else {}))
                 late = living.late_ids(m, noted)
                 for message in late:
                     log("maybe-sent-twice", m, approval=ap["approval"], messageId=message)
             double = "It may have gone out twice: message %s was found meanwhile" % ", ".join(late) if late else ""
-            desk.tell_decide(ap, "unclear", ". ".join(x for x in (tabbed, double) if x))
+            desk.tell_decide(ap, "unclear", ". ".join(x for x in (tabbed, double, notice) if x))
             raise Fail("send adapter failed; approval is spent. Check whether the message arrived. Why: %s." % why
-                       + (tabbed and " %s." % tabbed) + (double and " " + double))
+                       + (tabbed and " %s." % tabbed) + (double and " " + double) + (notice and " " + notice))
         if undelivered:
             why = living.why_not_sent(settings["command"], out, text, err)
             if step and step["failed"] in ("quiet", "front") and step["way"] in ("none", step["failed"]) and (
@@ -3692,8 +3714,11 @@ def cmd_send(a):
             if tab_note(step, refused=True):
                 why += ". " + tab_note(step, refused=True)
             again = not living.refused_every_time(why) and (not ap.get("channelTarget") or channel.may_retry(out))
-            kept = living.record_not_delivered(a.id, ap["approval"], noted, reason=why, retry=again)
+            kept, notice = living.record_not_delivered(a.id, ap["approval"], noted, reason=why, retry=again)
             living.ask_auth(settings["command"], out)  # issue #709: a Jira token that didn't resolve or was refused
+            if notice:
+                desk.tell_decide(ap, "unclear", notice)
+                raise Fail("%s: the adapter sent nothing, but %s" % (a.id, notice))
             if kept:
                 desk.tell_decide(ap, "not sent", "Not sent, nothing typed: %s. The approval still counts for one retry, "
                                  "so OUTBOX can send it again with no new card" % why)
@@ -3713,6 +3738,7 @@ def cmd_send(a):
             with Locked():
                 d = load_ledger()
                 m = get(d, a.id)
+                notice = hand.concurrent_notice(d, m)
                 # Ids the chat app named while this send ran: they belong to an earlier attempt or an earlier text.
                 twice = living.late_ids(m, noted, mid)
                 earlier = receipt_message_id(m.get("messageId")) if m["state"] == "sent" else None
@@ -3747,7 +3773,8 @@ def cmd_send(a):
                 else:
                     log("send-unconfirmed", m, approval=ap["approval"], **({"tabStep": step} if step else {}))
                 for message in twice:
-                    log("sent-twice" if mid else "maybe-sent-twice", m, approval=ap["approval"], messageId=message)
+                    certain = mid and message != "unknown"
+                    log("sent-twice" if certain else "maybe-sent-twice", m, approval=ap["approval"], messageId=message)
         except OSError as e:
             raise Fail("%s; but that couldn't be written down (%s). Don't send %s again: check fleet outbox show %s"
                        % ("the adapter says the message was sent" if rc == 0 else "the delivery is unclear", e.strerror,
@@ -3757,11 +3784,13 @@ def cmd_send(a):
     tabbed = tab_note(step)
     if tabbed:
         print("WARN %s: %s" % (a.id, tabbed))
+    if notice:
+        print("WARN " + notice)
     if copies:
         print("WARN sent %s, but it went out %d times; it is not sent again, so delete the extra copies in the %s"
               % (a.id, copies, where(m)))
         desk.tell_decide(ap, "sent", ". ".join(
-            ["It went out %d times; delete the extra copies in the %s" % (copies, where(m))] + ([tabbed] if tabbed else [])))
+            ["It went out %d times; delete the extra copies in the %s" % (copies, where(m))] + ([tabbed] if tabbed else []) + ([notice] if notice else [])))
         return 0
     landed = None
     if rc == 0 and check is not None:  # issue #778: ask the chat app whether it really landed
@@ -3781,10 +3810,15 @@ def cmd_send(a):
                                                             ", " + delivered.line(a.id, rec) if landed else ""))
     elif not twice:
         print("WARN %s delivery unclear; check whether the message arrived" % a.id)
+    known = [message for message in twice if message != "unknown"]
     double = "%s: message %s of an earlier attempt or text was found while this one was being sent" % (
-        "went out twice" if mid else "may have gone out twice", ", ".join(twice)) if twice else ""
+        "went out twice" if mid else "may have gone out twice", ", ".join(known)) if known else ""
+    if twice and not known:
+        double = "may have gone out twice. An earlier send was reported during this send. Check the chat"
     notes = (["Sent unverified: %s; check it, it is never sent again" % unverified] if rc == 0 and unverified else []) \
         + ([note] if landed is not None else []) + (["It " + double] if double else []) + ([tabbed] if tabbed else [])
+    if notice:
+        notes.append(notice)
     desk.tell_decide(ap, "sent" if rc == 0 else "unclear", ". ".join(notes))
     if twice:
         print("WARN %s %s" % (a.id, double))
@@ -3851,7 +3885,7 @@ def press_not_recorded(mid, said=None):
     try:
         yield checked
     except Fail as e:
-        held = hold_after_press(mid, said, checked.get("text"))
+        held = "" if checked.get("held") else hold_after_press(mid, said, checked.get("text"))
         e.args = ("%s. The message is already posted, so do not send it again%s" % (e, held),)
         raise
 
@@ -3862,8 +3896,14 @@ def hold_after_press(mid, said=None, verified_text=None):
         with Locked():
             d = load_ledger()
             m = d.get(mid) or {}
-            if not m or m.get("state") in ("sent", UNCLEAR):
-                return ""  # sent, or already held by its own spent approval
+            if not m or m.get("state") == "sent":
+                return ""
+            if m.get("state") == UNCLEAR:
+                # The payload lookup may have failed while another process started sending.
+                if snapshot_active(m) or living.mcp_pending(m):
+                    hand.report(d, m, said, during=m["approval"])
+                    return ". " + hand.concurrent_notice(d, m)
+                return ""  # already held by its own spent approval
             label, both = hand.report(d, m, said, verified_text)
             live = m.get("state") in READY and living.live_approval(m, read_send_approvals(mid))
             if live and fresh(live.get("at")):
@@ -3923,16 +3963,27 @@ def cmd_hand_sent(a):
             said = sys.stdin.read() if a.readback_file == "-" else Path(a.readback_file).read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             said = ""
-    with press_not_recorded(a.id, said):
-        cfg = load_config()
+    def check_running(d, m):
+        # The sender can spend its approval while the report reads the payload outside the lock.
+        # Record at the first observation, before releasing that same lock to the adapter result.
+        if m["state"] == UNCLEAR and (snapshot_active(m) or living.mcp_pending(m)):
+            hand.report(d, m, said, during=m["approval"])
+            checked["held"] = True
+            raise Fail("hand-sent: a send is running. " + hand.concurrent_notice(d, m))
+
+    with press_not_recorded(a.id, said) as checked:
         with Locked():
             d = load_ledger()
-            if cfg["sendBuiltin"]:
-                cfg = living.for_app(cfg, get(d, a.id).get("app"))
+            m = get(d, a.id)
+            check_running(d, m)
             opened = hand.open_row(d, a.id)
+        cfg = load_config()
+        if cfg["sendBuiltin"]:
+            cfg = living.for_app(cfg, m.get("app"))
     after = ("it isn't recorded as sent. A send no live send N covers is the human's to record: tell DECIDE, and the "
              "human types sent N for its card")
-    with press_not_recorded(a.id, said) as checked, checked_payload(a.id, cfg, "show" if opened else "hand-sent") as (
+    with press_not_recorded(a.id, said) as checked, checked_payload(
+            a.id, cfg, "show" if opened else "hand-sent", on_locked=check_running) as (
             d, m, (binding, approved_text, _files, fingerprint)):
         checked["text"] = approved_text  # adapter drafts have no local body when the approval is refused
         if opened:  # hand-begin made the checks and spent the approval before the press

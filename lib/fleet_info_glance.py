@@ -291,7 +291,7 @@ def drafts_of(m):
     except Exception:
         return None
     return sum(1 for r in rows if isinstance(r, dict) and desk.need(
-        {"state": r.get("status"), "number": r.get("number"), "unread": r.get("unread")}) == "to send")
+        {"state": r.get("status"), "number": r.get("number"), "unread": r.get("unread"), "held": r.get("held")}) == "to send")
 
 
 def signin_asks():

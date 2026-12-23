@@ -562,7 +562,7 @@ def cmd_merge(a):
         write_private(ob.body_path(a.id), text.encode())
         files = all_attachments(m)
         m["mergedFrom"] = m.get("mergedFrom", []) + [
-            {k: p[k] for k in ("id", "from", "sha", "chat", "attachments", "combined") if k in p} for p in merge["parts"]]
+            {k: p[k] for k in ("id", "from", "sha", "chat", "attachments", "combined", "posted") if k in p} for p in merge["parts"]]
         m.update(sha=hashlib.sha256(text.encode()).hexdigest(), attachments=files)
         del m["merge"]
         new_revision(m)
@@ -1306,21 +1306,25 @@ def confirmed_not_delivered(rc, out, cfg):
 
 def record_not_delivered(mid, approval, noted=None, reason=None, retry=True):
     """The adapter proved it, so no question is needed, and the approval carries on (not_sent's keep). A row that
-    something else settled meanwhile stays as it is. Returns None then, else the approval the retry can use, or ""
+    something else settled meanwhile stays as it is. Returns (retry, hold notice). Retry is None then, else the approval the retry can use, or ""
     when the draft lost it: it folded with another one, or the chat app said meanwhile that an earlier text of it went
     out (a sentOutside note since `noted`, the notes at the spend), which sent_outside left to this answer to void."""
     with ob.Locked():
         d = ob.load_ledger()
         m = ob.get(d, mid)
         if ob.allowed(m, "answer") and m.get("approval") == approval:
+            notice = ob.hand.concurrent_notice(d, m)
+            if notice:
+                # The adapter speaks only for itself. Leave the attempt unclear for the card's answer.
+                return None, notice
             rows = [r for r in ob.read_send_approvals(mid)
                     if r.get("id") == mid and r["approval"] == approval and r["used"] is False and "outcome" not in r and not r.get("voided")]
             if noted is None or late_ids(m, noted) or not retry:
                 rows = []
             _, kept = not_sent(d, m, "adapter", keep=rows[0] if rows else None, reason=reason)
             ob.save_ledger(d)
-            return kept or ""
-    return None
+            return kept or "", ""
+    return None, ""
 
 
 def mesh():
@@ -1894,6 +1898,8 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None,
             if (not m or m["state"] != ob.UNCLEAR or m.get("sha") != c["sha"] or m.get("merge")
                     or attempt(m, ob.read_send_approvals(m["id"])) != c["attempt"] or ob.snapshot_active(m)):
                 continue
+            if ob.hand.concurrent_notice(d, m):
+                continue  # a chat lookup cannot settle two separate presses
             if ob.hand.open_row(d, m["id"]):
                 continue  # a hand press is open: hand-sent or hand-cancel says how it went
             if any(r.get("readback") == "differs" for r in unsettled(ob.read_send_approvals(m["id"]), m["id"])):
@@ -1914,7 +1920,8 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None,
             if not m or m["state"] != c["state"] or m.get("sha") != c["sha"] or m.get("merge"):
                 continue
             if c["state"] == ob.UNCLEAR:
-                if attempt(m, ob.read_send_approvals(m["id"])) != c["attempt"] or ob.snapshot_active(m):
+                if (attempt(m, ob.read_send_approvals(m["id"])) != c["attempt"] or ob.snapshot_active(m)
+                        or ob.hand.concurrent_notice(d, m)):
                     continue
             elif c.get("held"):
                 kept = ob.hand.found(d, c, mid)
@@ -2459,6 +2466,7 @@ def handoff(command, rc, out, mid, ap):
         m = ob.get(d, mid)
         if m["state"] != ob.UNCLEAR or m.get("approval") != ap["approval"] or not issue:
             return False  # settled meanwhile, or a ticket that names nothing: an ordinary unclear delivery
+        ob.hand.refuse(d, m, ap, "Jira handoff", continuing=ap["approval"])
         m["mcpPost"] = {"attempt": ap["approval"], "issue": issue, "at": ob.iso()}
         ob.save_ledger(d)
         ob.log("send-handed-off", m, approval=ap["approval"])
@@ -2516,8 +2524,11 @@ def cmd_jira_body(a):
     """Step 2 of an MCP post: the approved text, once, while the ticket is in its grace and every hash agrees."""
     ob.require_sender(a.verb)
     with ob.Locked():
-        m = ob.get(ob.load_ledger(), a.id)
+        d = ob.load_ledger()
+        m = ob.get(d, a.id)
         folder, ticket, approval, body = ticket_of(m, a.attempt)
+        ob.hand.remember(approval, body.decode("utf-8"))
+        ob.hand.refuse(d, m, approval, "jira-body", continuing=a.attempt)
         if approval.get("takenOver"):  # #895: an approval from before a takeover posts nothing after it
             raise ob.Fail("%s: the DECIDE desk was taken over after attempt %s was approved; post nothing, DECIDE asks "
                           "whether it arrived" % (a.id, a.attempt))

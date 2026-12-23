@@ -215,9 +215,10 @@ DRAFT_FIELDS = ("id", "number", "topic", "line", "rec", "state", "chat", "app", 
 
 
 def _outbox_shape(rows):
-    """The drafts that wait, and how many are snoozed (#1054): those are only counted."""
-    return {"drafts": [{k: r.get(k) for k in DRAFT_FIELDS} for r in rows if not r.get("snoozedUntil")],
-            "snoozed": sum(1 for r in rows if r.get("snoozedUntil"))}
+    """The drafts that wait, and how many are snoozed (#1054): those are only counted, unless one may already be posted."""
+    away = [bool(r.get("snoozedUntil")) and not r.get("held") for r in rows]
+    return {"drafts": [{k: r.get(k) for k in DRAFT_FIELDS} for r, gone in zip(rows, away) if not gone],
+            "snoozed": sum(away)}
 
 
 def _rows(rows):

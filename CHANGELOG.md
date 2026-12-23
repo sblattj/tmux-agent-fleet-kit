@@ -40,7 +40,7 @@
   - It leaves the draft list, the `Drafts:` line, the info pane and the Fleet UI, which show how many are snoozed. It comes back on time with one line to DECIDE, which says whether new messages came in the chat.
   - A second snooze moves the time. `unsnooze draft N` or `fleet outbox unsnooze ID` brings it back now.
   - It approves nothing. An unused approval is void, and the draft needs a new card and a new `send N`. A send that already began can't be snoozed.
-  - A snoozed draft whose text may already be posted keeps its line in `fleet outbox status`, with its `sent N` or `not sent N`, and the `Drafts:` line counts it once, as unclear.
+  - A snoozed draft that OUTBOX reported as pressed stays in the draft lists and in `fleet outbox status`, with the answer it waits for (`sent N`, or `not sent N` where that is possible), and the `Drafts:` line counts it once, as unclear.
   - The key is `Z` in the info pane's outbox view, and `Snooze 1d` is the button on an open draft in the Fleet UI.
 - `test/eval_desk_rules.py` has 34 new scenarios, a worker lane among its desks, and the verbs `record`, `compare` and `report` in place of `--old` and `--new` (refs #920). It runs each desk on the model it really uses, stores every run so a stop can go on later, and sets a trimmed role text against stored runs of the uncut one. `test/fixtures/desk_rules_eval/FORMAT.md` has the scenario format.
 - Claude ROUTE, AUTH, OUTBOX and INBOX start smaller, through settings alone (refs #920). No role text changed. Measured at the first request of an interactive start: about 10,700 fewer tokens for ROUTE and AUTH and 15,600 for OUTBOX and INBOX.
@@ -65,6 +65,12 @@
 - A worker lane's role text is about 1,000 bytes shorter (refs #920). No rule was dropped: what the shared rules already say went, and two rare cases moved to `fleet skills show fleet-rules-detail worker.md`. `test/fixtures/rules_trim/worker-moved-rules.tsv` lists where each old rule is now.
 
 ### Fixed
+
+- `fleet outbox ll`, the info pane and the Fleet UI say `hold: may already be posted; sent N or not sent N in DECIDE` for a draft whose text may already be posted, not `send N` again. A `send N` typed for it is refused with the same question (refs #1041).
+
+- Answering `sent N` for a held text keeps other drafts joined to it open for review.
+
+- The outbox keeps a hand press reported during a send on the same card until the human answers.
 
 - `fleet burn`'s dollar estimate (off by default) now has prices for Opus 5.6, its fast mode and Sonnet 5.6 (fixes #1040). Before, their tokens showed as `unknown` and were left out of the daily total and the `daily_cap_usd` check. The 5.5 prices stay, since earlier calls ran on them. The whole table was checked against Anthropic's pricing page on 2026-12-21.
 - `fleet burn`'s dollar estimate now uses Haiku 5.5's higher prices for a request whose prompt is over 100,000 tokens, cache reads and writes included (fixes #1042). Before, every Haiku call got the lower price. A transcript message that sums several requests is priced request by request. Anthropic's pages don't say what happens at exactly 100,000; the estimate keeps the lower price there.

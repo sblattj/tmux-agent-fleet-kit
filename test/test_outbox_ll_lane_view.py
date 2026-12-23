@@ -23,7 +23,7 @@ sys.path.insert(0, str(HERE))
 from lane_env import LANE_ENV  # noqa: E402
 
 ALLOWED = {"id", "state", "app", "chat", "topic", "owner", "createdAt", "updatedAt", "stagedAt", "sentAt", "messageId",
-           "age", "flags", "mine", "line", "text", "rec", "snoozedUntil"}  # rec: #952, return time: #1054
+           "age", "flags", "mine", "line", "text", "rec", "snoozedUntil", "held"}  # rec: #952, return time: #1054, true or false: #1041
 SECRET = ("sendPreview", "sendSnapshot", "approval", "attachments", "threadId", "sendRevision", "verifiedSha", "stagedSha")
 LONG_ID = "ll-lane-view-a-draft-id-longer-than-twenty-two-characters"
 

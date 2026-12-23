@@ -1032,6 +1032,9 @@ def shown_card(number, cards):
     """(id, version) of the one displayed card with this number, or a refusal that names the number."""
     mine = {tuple(card[1:]) for card in cards if card[0] == number}
     if not mine:
+        held = fleet_decide_send.held_send(number, mesh.state_dir())
+        if held:
+            raise ValueError(held)
         old = fleet_outbox_numbers.wrong("send " + number, mesh.state_dir())
         raise ValueError("Send %s needs its displayed draft preview.%s" % (number, " (%s)" % old if old else ""))
     if len(mine) > 1:
