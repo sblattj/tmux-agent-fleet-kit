@@ -690,4 +690,4 @@ test_first_start_sign_in.sh	150.0
 test_first_prompt_snapshot.py	1.0
 test_wake_from_background_job.py	32.0
 test_outbox_snooze.py	107.7
-test_idle_compact.py	180.0
+test_idle_compact.py	240.0

@@ -5,8 +5,8 @@
   fleet idle-compact tick                 the schedule's idle-compact job, every 2 minutes. At most one session a run.
 
 Off by default: only a role that roles.toml [idle_compact] names is ever looked at, and without one the schedule does
-not even start the job. The compact is the one a park does: the mesh's guarded typer (OpenCode v2: its own route), then
-the CLI's own record of a finished or failed compact.
+not even start the job. The compact is the one a park does: the mesh's guarded typer (OpenCode: a request to its own
+server, nothing typed), then the CLI's own record of a finished or failed compact.
 
 Every rule of why_not() has to hold, and holds again under the pane's lock right before the text goes in and before its
 Enter. "Work" is the last thing that came in (a prompt) or the last tool call, except calls that only report. The
@@ -27,7 +27,9 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -185,9 +187,33 @@ def command_of(given):
     return ""
 
 
+CODE_CALL = re.compile(r"\btools\.(\w+)\s*\(")
+CODE_COMMAND = re.compile(r"""^\s*text\(await tools\.exec_command\(\{\s*cmd:\s*("(?:[^"\\\n]|\\.)*"|`[^`$\\]*`)"""
+                          r"""(?:,\s*(?:workdir|yield_time_ms|max_output_tokens):\s*(?:"[^"\\]*"|\d+))*\s*,?\s*\}\)\);?\s*$""")
+
+
+def unwrap(tool, given):
+    """Codex's `exec` runs a small script that calls the tools. One that only sends, or is one plain command, is judged
+    as that; any other stays the script it is, which is work."""
+    if tool != "exec" or not isinstance(given, str):
+        return tool, given
+    names = CODE_CALL.findall(given)
+    if len(names) == 1 and OUTGOING.search(names[0]):
+        return names[0], {}
+    m = CODE_COMMAND.match(given)
+    if m:
+        text = m.group(1)
+        try:
+            return "shell", {"command": json.loads(text) if text[0] == '"' else text[1:-1]}
+        except ValueError:
+            pass
+    return tool, given
+
+
 def kind_of(tool, given):
     """What a call means for "is the state saved": "report" nothing new; "desk-write" and "desk-read" the decisions
     desk's own commands; else "work". A command is judged by its parts, and one odd part makes all of it work."""
+    tool, given = unwrap(tool, given)
     if OUTGOING.search(str(tool)):
         return "report"
     if DESK_WRITE_TOOL.search(str(tool)):
@@ -201,10 +227,13 @@ def kind_of(tool, given):
     if "$(" in quoted or "`" in quoted:  # these run inside double quotes too
         return "work"
     bare = re.sub(r'"(?:[^"\\]|\\.)*"', '""', quoted)
+    bare = bare.replace("2>&1", " ")
+    bare = re.sub(r"(?<!\|)\|\s*(?:cut|grep|head|tail)\b[^|;&<>\n]*", " ", bare)  # only trims what the command prints
     if re.search(r"[<>]|(?<!&)&(?!&)", bare):  # a redirect or a background job
         return "work"
     seen = set()
     for part in re.split(r"&&|\|\||[;|\n]", bare):
+        part = re.sub(r"^\s*for \w+ in [\w\s-]+$|^\s*done\s*$|^\s*do\s", " ", part)  # several calls closed in one loop
         desk = DESK.match(part)
         if desk:
             seen.add("desk-write" if WRITES.match(desk.group(1)) else "desk-read")
@@ -275,6 +304,15 @@ def is_saved(name, entry, got):
     for p in files:
         try:
             at = max(at, os.stat(p).st_mtime)
+        except OSError:
+            pass
+    if len(files) > 1:  # `fleet-goal wait` passed after the last edit: the lane said its goal file holds everything
+        mark = os.path.join(mesh.state_dir(), "goal-wait", name + ".json")
+        d = cl.read_json(mark)
+        try:
+            if os.path.realpath(str(d.get("goal"))) == os.path.realpath(files[1]) \
+                    and abs(cl.num(d.get("goalMtime")) - os.stat(files[1]).st_mtime) < 0.001:
+                at = max(at, os.stat(mark).st_mtime)
         except OSError:
             pass
     return at >= got["work"] or (decide and got["desk"] > 0 and got["desk"] >= got["owed"])
@@ -407,6 +445,35 @@ def facts():
     return {f["name"]: f for f in lifecycle("all-facts", "files")}
 
 
+def ask_opencode(entry, still):
+    """OpenCode v1 draws no prompt that the typer knows, but its server compacts a session on request: a summary by the
+    model of the session's last prompt, and no turn after it. It answers when the summary is done, so the request stays
+    open in a thread while the caller watches for the record."""
+    sid, got = entry["session_id"], []
+    try:
+        asks = [m["info"] for m in cl.http(entry["port"], "/session/%s/message" % sid, timeout=15)
+                if table(table(m).get("info")).get("role") == "user"]
+        model = table(asks[-1].get("model")) if asks else {}
+        body = {"providerID": model["providerID"], "modelID": model["modelID"], "auto": False}
+    except (OSError, ValueError, KeyError, TypeError):
+        return "no", "its server does not say which model it runs"
+    if not still():
+        return "no", "not idle any more"
+
+    def ask():
+        try:
+            cl.http(entry["port"], "/session/%s/summarize" % sid, body, timeout=WAIT)
+        except (OSError, ValueError) as e:
+            got.append(e)
+
+    t = threading.Thread(target=ask, daemon=True)
+    t.start()
+    t.join(2)
+    if got and isinstance(got[0], urllib.error.HTTPError):
+        return "no", "its server answered HTTP %d" % got[0].code
+    return ("maybe", str(got[0])[:200]) if got else ("sent", "")
+
+
 def type_compact(name, entry, still):
     """("sent"|"maybe"|"no", why): whether the CLI has the request."""
     if entry.get("cli") == "opencode" and entry.get("opencodeApi") == "v2":
@@ -415,6 +482,8 @@ def type_compact(name, entry, still):
         p = subprocess.run([sys.executable, os.path.join(HERE, "fleet_opencode.py"), "compact", name, str(entry["port"]),
                             entry["session_id"]], capture_output=True, text=True, timeout=60)
         return ("sent", "") if p.returncode == 0 else ("maybe", (p.stderr or p.stdout).strip()[-200:] or "no answer")
+    if entry.get("cli") == "opencode":
+        return ask_opencode(entry, still)
     ok, detail = mesh.type_wake(entry["pane"], "/compact", entry.get("cli"), still)
     if ok and not detail.startswith("skipped"):
         return "sent", ""
@@ -469,7 +538,7 @@ def _compact(name, limits):
             why = "new work"
         if not why and asked:  # the look above took a moment: the box must still hold our text and nothing else
             box = mesh._box(entry["pane"], "/compact")[0]
-            if box is None and entry.get("cli") != "opencode" or box and mesh._squash(box) != "/compact":
+            if box is None or box and mesh._squash(box) != "/compact":
                 why = "something else was typed"
         asked.append(why)
         return not why
@@ -491,7 +560,8 @@ def _compact(name, limits):
         if not asked or asked[0]:  # refused before a key went: it may be tried again
             write_record(name, old or {"session_id": entry["session_id"]})
             return False, "%s: %s" % (name, why)
-        take_back(entry["pane"])
+        if entry.get("cli") != "opencode":
+            take_back(entry["pane"])
         rec.update(result="not sent: %s" % why, compacts=ran)
         write_record(name, rec)
         return True, "%s: %s" % (name, rec["result"])

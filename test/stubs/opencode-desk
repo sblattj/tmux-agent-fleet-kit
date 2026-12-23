@@ -7,6 +7,8 @@
 # directory answers as server does); slow true, a status reply that never ends, one byte every 0.2 s; session, the only
 # session id it knows; nolog true, no log lines. Like the real one it names each directory it loads, and what POST /log
 # sends, in $XDG_DATA_HOME/opencode/log/opencode.log, so a test must set a private XDG_DATA_HOME.
+# $FLEET_STATE/oc-messages.json, when there, is what every session's /message answers. POST .../summarize then adds its body
+# to oc-summarize.jsonl and, a second later, the finished summary to those messages; summarize "refuse" answers 400.
 # A new launch is a new process in a new pane, so the file holds for it too. argv goes to $FLEET_STATE/oc-argv/<port>.
 import http.server, json, os, sys, threading, time, urllib.parse, uuid
 TEST = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -86,6 +88,9 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(200, srv[key])
         if path.startswith("/session/"):
             sid, _, sub = path[len("/session/"):].partition("/")
+            if sub == "message" and os.path.exists(os.path.join(state, "oc-messages.json")):
+                with open(os.path.join(state, "oc-messages.json")) as fh:
+                    return self.reply(200, json.load(fh))
             if sub or cfg.get("session", sid) != sid:
                 return self.reply(404, {})
             return self.reply(200, {"id": sid, "directory": os.getcwd()})
@@ -93,8 +98,26 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(200, {"directory": os.getcwd()})
         self.reply(200, []) if path == "/session" else self.reply(404, {})
 
+    def summarize(self, body):
+        with open(os.path.join(state, "oc-summarize.jsonl"), "a") as fh:
+            fh.write(json.dumps(body) + "\n")
+        if now()[0].get("summarize") == "refuse":
+            return self.reply(400, {})
+        time.sleep(1)
+        path, at = os.path.join(state, "oc-messages.json"), int(time.time() * 1000)
+        with open(path) as fh:
+            rows = json.load(fh)
+        rows += [{"info": {"role": "user", "time": {"created": at}}, "parts": [{"type": "compaction", "auto": False}]},
+                 {"info": {"role": "assistant", "summary": True, "time": {"created": at, "completed": at}}, "parts": []}]
+        with open(path + ".new", "w") as fh:
+            json.dump(rows, fh)
+        os.replace(path + ".new", path)
+        self.reply(200, True)
+
     def do_POST(self):  # /log, or a wake: accepted, starts nothing
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path.endswith("/summarize"):
+            return self.summarize(json.loads(body.decode("utf-8")))
         if self.path != "/log":
             return self.reply(200, {})
         cfg = now()[0]

@@ -833,7 +833,7 @@ inbox  = "1h"             # one desk; a role not named here is never touched
 default = 100000          # smaller contexts are left alone
 ```
 
-The schedule's `idle-compact` job then types `/compact` into one session at a time, once per idle spell. A try that fails uses the spell up too; only new work allows another. `fleet idle-compact --dry-run [--json]` lists every session with `would compact` or the reason it is skipped, and types nothing.
+The schedule's `idle-compact` job then types `/compact` into one session at a time (OpenCode gets a request on its own server, nothing typed), once per idle spell. A try that fails uses the spell up too; only new work allows another. `fleet idle-compact --dry-run [--json]` lists every session with `would compact` or the reason it is skipped, and types nothing.
 
 Every rule must hold, and all are asked again right before the paste and right before Enter:
 
@@ -841,7 +841,7 @@ Every rule must hold, and all are asked again right before the paste and right b
 - an empty input box, nobody at the pane, no unread message, no goal waiting to be typed back
 - not paused, parked, held, moving or in the middle of another fleet command; no outbox send, sign-in, update or tmux restart under way anywhere in the fleet
 - context at or over the minimum, and no compact since its last work
-- its state is saved: its goal file or `handoff/NAME.md` is newer than its last work. DECIDE's goal file is written by other processes too, so DECIDE needs a desk command that wrote (an answer, an intake) after the last thing that came in. DECIDE on a CLI other than Claude is skipped, since only Claude Code runs the steer that tells its summary what to keep
+- its state is saved: its goal file or `handoff/NAME.md` is newer than its last work, or `fleet-goal wait` passed on the goal file after it. DECIDE's goal file is written by other processes too, so DECIDE needs a desk command that wrote (`answer`, `add`, `take`) after the last thing that came in. DECIDE on a CLI other than Claude is skipped, since only Claude Code runs the steer that tells its summary what to keep
 
 If something changes after the paste, Enter is not sent and only the kit's own `/compact` is taken out of the box. While the compact runs, a park, a move and the goal re-arm wait. The compaction loop check and `fleet tick`'s idle time leave these compacts out.
 

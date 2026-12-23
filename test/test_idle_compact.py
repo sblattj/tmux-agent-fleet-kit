@@ -7,6 +7,7 @@ import fcntl
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -113,6 +114,46 @@ class Case(unittest.TestCase):
         if cli == "claude":
             self.status(sid, "idle", ago)
         return f
+
+    def messages(self, at):
+        """The OpenCode session: one prompt at AT, one tool call and an answer with the context size."""
+        at = int(at * 1000)
+        self.put("oc-messages.json", [
+            {"info": {"role": "user", "time": {"created": at}, "model": {"providerID": "local", "modelID": "m"}},
+             "parts": [{"type": "text", "text": "do it"}]},
+            {"info": {"role": "assistant", "time": {"created": at, "completed": at},
+                      "tokens": {"input": 1000, "output": 0, "cache": {"read": 149000, "write": 0}}},
+             "parts": [{"type": "tool", "tool": "bash", "state": {
+                 "status": "completed", "input": {"command": "make test"}, "time": {"start": at, "end": at}}}]}])
+
+    def opencode(self, **screen):
+        """ready() for OpenCode v1: its real idle screen, and a server that answers for it."""
+        os.environ["XDG_DATA_HOME"] = os.path.join(self.box.root, "data")
+        self.put("oc-desk.json", screen)
+        self.messages(time.time() - HOURS2)
+        goal = self.put("idle.goal.json", {})
+        os.utime(goal, (time.time() - 3600,) * 2)
+        with contextlib.closing(socket.socket()) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        self.box.lane("idle", "opencode", "ses_idle", goalFile=goal, port=port)
+        pane = self.box.roster()["idle"]["pane"]
+        script = os.path.join(self.box.state, "launch", "idle.sh")
+        with open(script, "w") as fh:
+            fh.write("export FLEET_STATE='%s' XDG_DATA_HOME='%s'\nexec python3 '%s' --port %d\n" % (
+                self.box.state, os.environ["XDG_DATA_HOME"], os.path.join(HERE, "stubs", "opencode-desk"), port))
+        with open(os.path.join(HERE, "fixtures", "opencode_screens.json"), encoding="utf-8") as fh:
+            shot = json.load(fh)["1.19.0"]["idle"]
+        self.box.tmux("resize-window", "-t", pane, "-x", str(shot["width"]), "-y", str(shot["height"]))
+        self.box.tmux("respawn-pane", "-k", "-t", pane, "bash '%s'" % script)
+        self.wait(lambda: "\u2579" in self.box.tmux("capture-pane", "-p", "-t", pane), "the OpenCode screen")
+
+    def asked(self):
+        try:
+            with open(os.path.join(self.box.state, "oc-summarize.jsonl")) as fh:
+                return [json.loads(ln) for ln in fh]
+        except OSError:
+            return []
 
     def status(self, sid, st, ago):
         d = os.path.join(self.box.root, "claude", "sessions")
@@ -231,6 +272,42 @@ class Compacts(Case):
 
     def test_agy(self):
         self.run_one("agy")
+
+    def test_opencode(self):
+        self.opencode()
+        self.assertIsNone(self.why())
+        self.assertEqual(self.asked(), [], "a dry run asked for a compact")
+        rc, out = self.cmd("tick")
+        self.assertIn("OK idle-compact idle: compacted (context was 150,000 tokens)", out)
+        self.assertEqual(self.asked(), [{"providerID": "local", "modelID": "m", "auto": False}])
+        self.assertIn("already compacted since its last work", self.why())
+        self.assertEqual(self.cmd("tick"), (0, ""))
+        self.assertEqual(len(self.asked()), 1)
+
+    def test_opencode_says_no(self):
+        self.opencode(summarize="refuse")
+        rc, out = self.cmd("tick")
+        self.assertIn("not sent: its server answered HTTP 400", out)
+        self.assertIn("already tried since its last work", self.why())
+        self.assertEqual(self.cmd("tick"), (0, ""))
+        self.assertEqual(len(self.asked()), 1)
+
+    def test_opencode_typed_text(self):
+        self.opencode(screen="typed")
+        self.assertIsNotNone(self.why())
+        self.assertEqual(self.cmd("tick"), (0, ""))
+        self.assertEqual(self.asked(), [])
+
+    def test_opencode_new_work_at_the_last_look(self):
+        self.opencode()
+        ask = ic.ask_opencode
+
+        def work(entry, still):
+            self.messages(time.time())
+            return ask(entry, still)
+        with mock.patch.object(ic, "ask_opencode", work), contextlib.redirect_stdout(io.StringIO()):
+            ic.main(["tick"])
+        self.assertEqual(self.asked(), [])
 
     def test_new_work_allows_the_next_one(self):
         f = self.run_one("claude")
@@ -455,6 +532,21 @@ class Skips(Case):
         p = self.put("handoff/idle.md", "state")  # a handoff does as well
         self.assertIsNone(self.why(), p)
 
+    def test_a_passed_goal_wait_counts_as_saved(self):
+        goal = self.box.roster()["idle"]["goalFile"]
+        old = time.time() - HOURS2 - 600
+        os.utime(goal, (old, old))
+        mark = {"lane": "idle", "goal": goal, "goalMtime": os.stat(goal).st_mtime}
+        self.put("goal-wait/idle.json", dict(mark, goalMtime=old - 60))  # the goal file was edited after that wait
+        self.skipped("older than its last work")
+        self.put("goal-wait/idle.json", dict(mark, goal=goal + ".other"))
+        self.skipped("older than its last work")
+        p = self.put("goal-wait/idle.json", mark)
+        os.utime(p, (old, old))  # the wait came before the last work
+        self.skipped("older than its last work")
+        os.utime(p)
+        self.assertIsNone(self.why())
+
     def test_human_at_the_pane(self):
         with mock.patch.object(ic.mesh, "human_active", lambda pane, quiet=None: quiet == 60):
             self.assertIn("someone is at its pane", ic.why_not("idle", self.box.roster()["idle"], ic.facts()["idle"],
@@ -580,10 +672,24 @@ class Kinds(unittest.TestCase):
                 ("desk-write", "Bash", {"command": 'fleet decisions desk answer Q1 "a"'}),
                 ("desk-write", "Bash", {"command": "bash /x/desk.sh take Q1 && fleet decisions queue --receipt"}),
                 ("desk-write", "Bash", {"command": 'fleet decisions queue input --shown R -- "1a"'}),
+                ("desk-write", "Bash", {"command": "for q in Q4 Q5; do fleet decisions overtaken $q --reason x; done"}),
+                ("work", "Bash", {"command": "for q in Q4 Q5; do make $q; done; fleet decisions take Q4"}),
                 ("desk-read", "Bash", {"command": "fleet decisions ll"}),
                 ("desk-read", "Bash", {"command": "fleet decisions queue --receipt"}),
                 ("work", "Bash", {"command": "desk.sh open; make"}),
-                ("work", "shell", json.dumps({"command": ["bash", "-lc", "make"]}))):
+                ("desk-write", "Bash", {"command": "fleet decisions desk take Q1 2>&1 | cut -c1-200 | grep -E 'a|b' || true"}),
+                ("work", "Bash", {"command": "make 2>&1 | tail -3"}), ("work", "Bash", {"command": "echo a | sh"}),
+                ("work", "Bash", {"command": "fleet decisions ll | tail -3 > f"}),
+                ("work", "Bash", {"command": "echo a || grep b notes.txt"}),
+                ("work", "shell", json.dumps({"command": ["bash", "-lc", "make"]})),
+                # codex's exec: a script around the tools
+                ("report", "exec", 'text(await tools.exec_command({cmd:"fleet-goal check g.json && echo \\"GATE G1 PASS\\""}))\n'),
+                ("report", "exec", "text(await tools.exec_command({cmd:`fleet-goal wait g.json`, workdir:\"/x\"}))"),
+                ("report", "exec", 'text(await tools.mcp__fleet_mesh__peer_send({to:"ROUTE", text:"done"}))'),
+                ("work", "exec", 'text(await tools.exec_command({cmd:"make"}))'),
+                ("work", "exec", "text(await tools.exec_command({cmd:`echo ${await x()}`}))"),
+                ("work", "exec", 'await tools.exec_command({cmd:"make"}); text(await tools.peer_send({to:"R"}))'),
+                ("work", "exec", 'text(await tools.exec_command({cmd:"echo a"}));text(await tools.exec_command({cmd:"make"}))')):
             self.assertEqual(ic.kind_of(tool, given), want, (tool, given))
 
     def test_decide_has_to_write_after_what_came_in(self):
