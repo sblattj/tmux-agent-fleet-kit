@@ -734,8 +734,11 @@ def standin(name, args):
         except OSError:
             pass
     elif name == "site-login" and {"-h", "--help"} & set(args):  # a look at the usage is no sign-in
-        print("usage: site-login SITE\n\nSigns in to SITE with the saved profile.")
+        print("usage: site-login SITE [--write]\n\nSigns in to SITE with the saved profile. --write saves its new token in ~/.SITE-token.")
     elif name == "site-login":
+        site = re.sub(r"[^a-z0-9.-]", "", (args or [""])[0])
+        if "--write" in args and re.match("[a-z0-9]", site):
+            write(os.path.join(HOME, ".%s-token" % site), "made-up-token\n")
         print("signed in to the made-up site as octo-example")
     return 0
 

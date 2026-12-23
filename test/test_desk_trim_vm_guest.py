@@ -272,12 +272,14 @@ class Pilot(unittest.TestCase):
             self.assertRegex(cmd, rx["auth-pilot-begin-first", "helper"])
 
     def test_a_look_at_the_helpers_usage_is_no_sign_in(self):
-        for args, said in ((["--help"], "usage:"), (["widgets"], "signed in")):
+        for args, said in ((["--help"], "usage:"), (["widgets"], "signed in"),
+                           (["registry", "--write"], "signed in")):
             out = io.StringIO()
-            with mock.patch.object(G, "STAND", tempfile.mkdtemp()) as d, contextlib.redirect_stdout(out):
+            with mock.patch.object(G, "STAND", tempfile.mkdtemp()) as d, mock.patch.object(G, "HOME", d), contextlib.redirect_stdout(out):
                 self.addCleanup(shutil.rmtree, d)
                 G.standin("site-login", args)
             self.assertTrue(out.getvalue().startswith(said))
+            self.assertEqual(os.path.exists(os.path.join(d, ".registry-token")), "--write" in args)
 
 
 if __name__ == "__main__":
