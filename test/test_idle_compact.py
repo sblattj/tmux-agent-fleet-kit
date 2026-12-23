@@ -987,6 +987,9 @@ class Chat(unittest.TestCase):
         self.assertEqual(ic.measure(ic.opencode(rows))["refs"], {"q12", "q13"})
         rows += [in_chat("opencode", "text", "Q12 and Q13 are in")]
         self.assertEqual(ic.measure(ic.opencode(rows))["refs"], set())
+        cut = [in_chat("opencode", "user", "[fleet message from ROUTE always see Q12")]  # a header with no end
+        got = ic.measure(ic.opencode(cut))
+        self.assertEqual((got["refs"], got["rule"]), ({"q12"}, False))
 
     def test_a_compact_starts_over(self):
         rows = [in_chat("claude", "tool", "[sent 2026-01-02T03:04:05Z, 2m ago] from ROUTE: see Q12"),
