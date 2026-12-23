@@ -97,6 +97,7 @@ test_call_probes_restart.py	255.0
 test_call_snooze_topic.py	9.0
 test_call_source.py	2.6
 test_decide_chat_cards.py	3.0
+test_desk_rules_scenarios.py	2.0
 test_desk_view.py	50.0
 test_fleet_pause.py	15.0
 test_fleet_pause.sh	110.0

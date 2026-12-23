@@ -2318,14 +2318,17 @@ fleet start-cost --kit /tmp/old-kit    # another tree, to compare before and aft
 
 `live` runs each arm in a scratch dir with a clean env, `--strict-mcp-config` and a stub or kit plugin, and refuses an arm whose init event shows MCP servers or fleet skills it should not have. The mesh column is small on Claude Code (tool search defers the schemas) and the full `tools/list` on Codex, OpenCode and Kiro. `test/test_start_cost.py` checks it with a stub `claude`, no model.
 
-`test/eval_desk_rules.py` checks that a trimmed role text still makes each desk follow its rules. Each scenario in `test/fixtures/desk_rules_eval/*.json` gives a desk a situation and lists what its reply must and must not do; the desk answers with no tools (`claude -p`, the old or new `roles/<desk>.md` plus fleet rules) and a blind judge grades it. A control arm runs the new text with the scenario's rule lines removed and should fail, so a scenario the desk passes without the rule shows up as `WEAK`.
+`test/eval_desk_rules.py` checks that a trimmed role text still makes each desk, and a worker lane, follow its rules (issues #527 and #920). Each scenario in `test/fixtures/desk_rules_eval/*.json` gives a desk a situation and lists what its reply must and must not do (the format: `FORMAT.md` in that folder). The desk answers with no tools (`claude -p`, its `roles/<desk>.md` plus the fleet rules, on the model `fleet roles get model` names) and a judge that never learns which text it was grades the reply. A control arm runs the same text with the scenario's rule lines removed and has to fail, so a scenario the desk passes without the rule shows up as `WEAK`.
+
+Record the uncut text once, then compare each trimmed tree with it in one command:
 
 ```bash
-python3 test/eval_desk_rules.py --old /tmp/old-kit                 # every scenario, old vs this tree, 3 runs each
-python3 test/eval_desk_rules.py --old /tmp/old-kit --desk outbox --scenario outbox-send-typed-in-pane
+python3 test/eval_desk_rules.py record --store /tmp/rules-base --root /tmp/uncut-kit        # 20 runs per scenario, 5 controls
+python3 test/eval_desk_rules.py compare --base /tmp/rules-base --store /tmp/rules-new --desk outbox  # this tree against it
+python3 test/eval_desk_rules.py report --store /tmp/rules-base                              # the counts again, no model calls
 ```
 
-Exit: 0 all pass, 1 any fail, 2 invalid only.
+Every run is stored as it ends, so the same command goes on after a stop or a usage limit. `compare` prints each fail with the reply. It exits 1 when a safety scenario that never failed on the uncut text fails now, or when a scenario or a whole desk passes significantly less often; 2 when runs are missing or not comparable; 3 on a usage limit. `python3 test/test_desk_rules_scenarios.py` checks the scenarios and the runner without a model, and it is part of `run_all.py`.
 
 One file at a time:
 
