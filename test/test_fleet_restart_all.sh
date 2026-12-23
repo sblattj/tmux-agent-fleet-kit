@@ -171,6 +171,8 @@ t "no pause was made" test ! -e "$FLEET_STATE/pause.json"
 # ---- the lane that did not come back: a reopen keeps its conversation, and the next run finds it
 edit --arg d "$W" '.FAILR.dir = $d'
 for n in $DESKS $OK; do talk "$n" none; done
+# a reopen in between that failed too: the row says when, and that its launch never ended
+edit '.FAILR += {at: "2026-01-01T00:00:00Z", resumedAt: "2026-01-01T00:00:00Z", launchPending: true}'
 run "$FLEET" restart --all --wait 0 --cut BUSY --no-proof
 eq "some are left alone: exit 3" 3 "$rc" || said
 eq "FAILR is back" back "$(state FAILR)"; one_session FAILR; t "FAILR runs" up FAILR

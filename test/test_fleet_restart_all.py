@@ -4,6 +4,8 @@ import contextlib
 import io
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -95,7 +97,7 @@ def lane(**k):
 class Fake:
     """The mesh calls a run makes."""
     def __init__(self, roster, unread=0):
-        self.roster, self.unread, self.sent, self.ids, self.results = roster, unread, [], [], []
+        self.roster, self.unread, self.sent, self.ids, self.results, self.reopens = roster, unread, [], [], [], []
 
     def load_roster(self):
         return self.roster
@@ -109,6 +111,7 @@ class Fake:
     def deliver(self, _, to, text, **k):
         self.sent.append((to, text))
         self.ids.append(k.get("message_id"))
+        self.reopens.append(k.get("reopen", True))
         return self.results.pop(0) if self.results else "delivered"
 
 
@@ -459,6 +462,44 @@ class Run(unittest.TestCase):
         ten = 1767226200
         self.assertEqual(ra.launched("X", lane(stoppedAt=ten - 60)), ten)
         self.assertGreater(ra.launched("X", lane(stoppedAt=ten + 60)), ten + 60)  # that was an earlier start
+
+    def test_a_reopen_that_failed_is_no_stop_by_hand(self):
+        now = ra.time.time()
+        for pending, want in ((True, (["X"], "down")), (False, ([], "skipped"))):
+            self.started = []
+            mesh = self.fake({"X": {"at": "b", "resumedAt": "b", "launchPending": pending}})
+            rec = self.begin(mesh, {"id": "i", "at": "t", "started": now, "done": True, "lanes": {"X": lane(givenUp=True, stoppedAt=now)}}, {})
+            with mock.patch.object(ra, "came_back", return_value="it does not run"):
+                ra.bring_up(mesh, rec, [])
+            self.assertEqual((self.started, rec["lanes"]["X"]["state"]), want)
+
+    def test_the_reopen_of_a_down_lane_keeps_its_session_after_one_that_failed(self):
+        with open(os.path.join(HERE, "..", "bin", "fleet-lifecycle")) as f:
+            query = re.search(r"'(\$r\[0\]\[\$n\] as \$e.*?)' \"\$STATE", f.read(), re.S).group(1)
+        rec = os.path.join(self.dir, "rolling.json")
+        with open(rec, "w") as f:
+            json.dump({"lanes": {"X": lane()}}, f)
+        for row, want in (({"at": "a", "resumedAt": None}, 0), ({"at": "b", "resumedAt": "b", "launchPending": True, "session_id": "s1"}, 0),
+                          ({"at": "b", "resumedAt": "b", "launchPending": True, "session_id": "s2"}, 1),
+                          ({"at": "b", "resumedAt": "b", "launchPending": False, "session_id": "s1"}, 1)):
+            ros = os.path.join(self.dir, "ros.json")
+            with open(ros, "w") as f:
+                json.dump({"X": row}, f)
+            got = subprocess.run(["jq", "-e", "--arg", "n", "X", "--slurpfile", "r", ros, query, rec], stdout=subprocess.DEVNULL)
+            self.assertEqual(got.returncode, want, row)
+
+    def test_the_news_of_a_run_never_starts_a_lane(self):
+        mesh = self.fake({"X": {"at": "a"}}, unread=1)
+        rec = {"id": "i", "lanes": {"X": lane(state="back", owe="all", cut=["turn"])}}
+        ra.tell_cut(mesh, rec, "X")
+        ra.nudge(mesh, rec, "X")
+        self.assertEqual(mesh.reopens, [False, False])
+
+    def test_a_wake_that_failed_is_named_when_the_next_run_leaves_the_lane(self):
+        mesh = self.fake({"X": {"at": "a"}}, unread=1)
+        mesh.results = ["delivered (typed wake FAILED)"]
+        rec = self.begin(mesh, {"id": "i", "at": "t", "started": 1, "done": True, "lanes": {"X": lane(state="back", owe="wake")}}, {})
+        self.assertIn("could not be woken", rec["warnings"][0])
 
     def test_a_kiro_goal_in_its_child_session_is_work(self):
         mesh = self.fake({"K": {"cli": "kiro"}, "C": {}})

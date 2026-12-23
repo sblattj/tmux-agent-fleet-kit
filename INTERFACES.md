@@ -284,10 +284,12 @@ fleet layout                  print the tmux window/pane map
 fleet stop <name>             kill that pane (asks nothing; used by tests and retire)
 fleet restart --all [--wait 15m] [--batch 4] [--cut NAME[,NAME]] [--dry-run] | --status   (issue #1063)
                               restart every live desk and lane in place, each on its own session; lib/fleet_restart_all.py.
-                              Exit 0 all back, 3 some left alone, 1 some not back, 2 usage. State:
+                              Exit 0 all back, 3 some left alone, a goal not confirmed or a lane not woken, 1 some not back,
+                              2 usage. State:
                               restart/rolling.json {id, at, started, by, caller, done, ended?, runner?: {pid, start}, untouched:
                               {NAME: why}, lanes: {NAME: {state: pending|down|back|skipped|failed, cli, session_id, pane, pid, acp,
-                              desk, goalState, goalWait, why?}}}. `down` is written before the lane is stopped; `fleet reopen` of a
+                              desk, goalState, goalWait, begun: [at, resumedAt] of its row, stoppedAt?, upAt?, cut?: [kind],
+                              owe?: all (goal, news of a cut, messages) | wake, givenUp?, other?, goalSeen?, why?}}}. `down` is written before the lane is stopped; `fleet reopen` of a
                               live row that is `down` there resumes that session whatever the cost mode says. One run at a
                               time: restart/.lock, shared with the two commands for a computer restart. Per lane it holds
                               the lane lock, the pane's typing lock and pause-held/.lock from the last look to the relaunch.

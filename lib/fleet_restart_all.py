@@ -7,7 +7,8 @@
       A lane is restarted only once it is idle. What still works when --wait ends is left alone and named: a turn, a
       question, typed text, a background command, a side run, a push, a send, a sign-in, a test slot, a browser job.
       --cut names workers whose work may be cut; a send never is, and neither is a desk.
-      A goal that ran is armed again. A lane whose goal waits, or that has none, comes back at an empty prompt and takes
+      A goal that ran runs again: the CLI brings it back, or the kit types it (Claude, Codex and Kiro in a pane; for
+      another lane it is named). A lane whose goal waits, or that has none, comes back at an empty prompt and takes
       no turn, unless a message waits for it. Parked, finished and stopped lanes stay as they are.
       A lane that does not come back is named, and the rest goes on. Exit 0 every one is back, 3 some were left alone
       or a goal or a wake was not confirmed, 1 some did not come back. Run it again within two hours of an interruption: it goes on from there.
@@ -538,7 +539,7 @@ def tell_cut(mesh, rec, n):
     x = rec["lanes"][n]
     what = sorted({fr.CUT[k] for k in x.get("cut") or [] if k in fr.CUT})
     return bool(what) and x["owe"] == "all" and not not_woken(  # the id is that of this stop: a run can cut a lane twice
-        mesh.deliver("fleet", n, "You were restarted in place, in this same conversation. %s." % "; ".join(what), wake_duplicate=True,
+        mesh.deliver("fleet", n, "You were restarted in place, in this same conversation. %s." % "; ".join(what), wake_duplicate=True, reopen=False,
                      message_id="restart-all-cut-%s-%d-%s" % (rec["id"], x.get("stoppedAt") or 0, n)), x)
 
 
@@ -553,7 +554,7 @@ def nudge(mesh, rec, n, again=False):
     """False when it could not be done; that is said, and never ends the run. again: `owe` keeps it for one more try."""
     try:
         if waits(mesh, n):
-            res = mesh.deliver("fleet", n, "Messages wait in your inbox: run peer_inbox", wake_duplicate=True,
+            res = mesh.deliver("fleet", n, "Messages wait in your inbox: run peer_inbox", wake_duplicate=True, reopen=False,
                                message_id="restart-all-unread-%s-%s" % (rec["id"], n))
             if not_woken(res, rec["lanes"][n]):
                 line = "WARN %s: messages wait in its inbox and it could not be woken: %s" % (n, " ".join(str(res).split())[:200])
@@ -741,6 +742,11 @@ def restarted_since(n, x):
     return "begun" in x and begun(roster_row(n)) != x["begun"]
 
 
+def start_failed(n):
+    """Its last start got nowhere: only a start that was confirmed, a stop and a park clear this. So nobody stopped it."""
+    return bool(roster_row(n).get("launchPending"))
+
+
 def bring_up(mesh, rec, np):
     """What a run before this one stopped and did not bring back comes first."""
     after(mesh, rec, list(rec["lanes"]))
@@ -756,7 +762,7 @@ def bring_up(mesh, rec, np):
             save(rec)
             nudge(mesh, rec, n)
             continue
-        if restarted_since(n, x) and came_back(mesh, n, x) == "it does not run":
+        if restarted_since(n, x) and not start_failed(n) and came_back(mesh, n, x) == "it does not run":
             x.update(state="skipped", why="it was started again after that run and does not run now, so somebody stopped it: "
                                           "fleet reopen %s starts it" % n)
             save(rec)
@@ -837,10 +843,14 @@ def begin(mesh, a, me):
     # one that came back in another conversation: its own session is only in this record, so it is named until somebody
     # starts it anew
     for n, x in (old or {}).get("lanes", {}).items():
-        if (x["state"] == "failed" and str(x.get("why")).startswith("it came back ") and "begun" in x and not restarted_since(n, x)
+        if (x["state"] == "failed" and str(x.get("why")).startswith("it came back ") and "begun" in x
+                and (not restarted_since(n, x) or start_failed(n))
                 and (n in targets or n in untouched) and (roster_row(n).get("status") or "live") == "live"):
             targets[n] = x
             untouched.pop(n, None)
+    for n, x in (old or {}).get("lanes", {}).items():
+        if x.get("owe") == "wake" and n not in targets:  # the lanes of this run get one more try
+            warn(rec, "WARN %s: messages wait in its inbox and it could not be woken" % n)
     for n, x in down.items():
         untouched.pop(n, None)
         x.pop("givenUp", None)
