@@ -66,7 +66,7 @@ WROTE = re.compile(r"^[ \t]*(?:OK|GATE)\b", re.M)  # what a desk command that wr
 FAILED = re.compile(r"^[ \t]*(?:FAIL|ERROR|Exit code|usage)\b", re.M | re.I)
 UNFINISHED = "did not finish"
 INBOX = re.compile(r"\[sent \S+Z\b[^\]\n]*\] from ")  # a message as peer_inbox prints it
-PROMPTED = re.compile(r"^\s*\[fleet message from ")  # and as OpenCode gets it, each one a prompt
+PROMPTED = re.compile(r"^\s*\[fleet message from [^\]\n]*\]")  # and as OpenCode gets it, each one a prompt
 PEER = re.compile(r"<cross-session-message\b[^>]*>(.*)</cross-session-message", re.S)
 KIT_TEXT = re.compile(r"^\s*(?:\[fleet\b|\(fleet:|/goal\b|<(?:local-command-|task-notification|codex_internal))")
 STANDING = re.compile(r"\b(?:from now on|going forward|always|never|every time|whenever|stop (?:asking|sending|doing|showing)"
@@ -98,7 +98,7 @@ def words(text, human=True):
     """("inbox", text) for an inbox read, ("message", text) for one message that came by itself, ("human", text) for
     what a person typed."""
     if PROMPTED.match(text):
-        return [("message", text)]
+        return [("message", PROMPTED.sub("", text))]  # who sent it is no open item
     out = [("inbox", text)] if INBOX.search(text) else []
     return out + ([("human", text)] if human and not own(text) and not KIT_TEXT.match(text) else [])
 
@@ -595,7 +595,7 @@ def why_not(name, entry, f, limits, held=False, typed=False, dry=False, mine=Non
     if not is_saved(name, entry, got):
         return "its goal file or handoff is older than its last work", info
     if got["refs"]:
-        return "its last inbox read named %s, and it did not since" % ", ".join(sorted(got["refs"])[:3]), info
+        return "a message named %s, and it did not since" % ", ".join(sorted(got["refs"])[:3]), info
     if got["rule"]:
         return "someone typed a standing instruction since its last compact", info
     if got["asks"]:
@@ -923,7 +923,7 @@ def dry_run(as_json=False):
         role, info = entry.get("role") or "worker", {}
         if limits:
             why, info = alone(why_not, name, entry, seen.get(name) or {}, limits, dry=True) or (
-                "its record can't be read: %s" % record_path(name), {})
+                "it could not be checked, see fleet.log", {})
             why = why or wide
         else:
             why = "off: roles.toml [idle_compact] names no time for %s" % role

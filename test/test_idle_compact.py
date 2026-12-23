@@ -662,9 +662,9 @@ class Skips(Case):
     def test_inbox_item_not_dealt_with(self):
         self.add(self.f, [self.typed_by([{"type": "tool_result", "tool_use_id": "t2", "content": [{
             "type": "text", "text": "[sent 2026-01-02T03:04:05Z, 2m ago] from ROUTE: Q12 is a yes, and look at #77"}]}])])
-        self.skipped("its last inbox read named #77, q12")
+        self.skipped("a message named #77, q12")
         self.add(self.f, [self.said("Took Q12. Q120 and #771 are others.")])
-        self.skipped("its last inbox read named #77, and")
+        self.skipped("a message named #77, and")
         self.add(self.f, [self.said("#77 is done.")])
         self.assertIsNone(self.why())
 
@@ -693,7 +693,7 @@ class Skips(Case):
                     {"type": "attachment", "timestamp": iso(time.time() - IDLE), "attachment": {
                         "type": "queued_command", "origin": {"kind": "peer"}, "prompt": text}}):
             self.add(self.f, [row])
-            self.skipped("its last inbox read named q7, and")
+            self.skipped("a message named q7, and")
             self.add(self.f, [self.said("Q7 is done.")])
             self.assertIsNone(self.why())
 
@@ -702,7 +702,7 @@ class Skips(Case):
         native = '<cross-session-message from="x">%s</cross-session-message>'
         self.add(self.f, [self.typed_by(read), self.typed_by(native % "see Q13", origin={"kind": "peer"}, isMeta=True),
                           self.typed_by(native % "thanks", origin={"kind": "peer"}, isMeta=True)])
-        self.skipped("its last inbox read named q12, q13, and")
+        self.skipped("a message named q12, q13, and")
 
     def test_the_launch_text_is_no_instruction(self):
         os.makedirs(os.path.join(self.box.state, "launch"), exist_ok=True)
@@ -729,7 +729,7 @@ class Skips(Case):
         with mock.patch.object(ic, "why_not", side_effect=TypeError("odd")), mock.patch("builtins.print") as said:
             self.setting(ON)
             self.assertEqual(ic.dry_run(), 0)
-        self.assertIn("its record can't be read", said.call_args[0][0])
+        self.assertIn("it could not be checked", said.call_args[0][0])
         os.unlink(ic.record_path("idle"))
         with mock.patch.object(ic, "tidy", side_effect=KeyError("odd")), \
                 mock.patch.object(ic, "why_not", side_effect=TypeError("odd")), \
@@ -981,7 +981,7 @@ class Chat(unittest.TestCase):
         self.assertEqual((got["refs"], got["rule"]), ({"q12"}, False))
 
     def test_opencode_later_message_hides_no_open_item(self):
-        rows = [in_chat("opencode", "user", "[fleet message from ROUTE] " + t) for t in ("see Q12", "thanks")]
+        rows = [in_chat("opencode", "user", "[fleet message from paint-the-fence] " + t) for t in ("see Q12", "thanks")]
         self.assertEqual(ic.measure(ic.opencode(rows))["refs"], {"q12"})
         rows += [in_chat("opencode", "tool", "[sent 2026-01-02T03:04:05Z, 2m ago] from ROUTE: see Q13")]
         self.assertEqual(ic.measure(ic.opencode(rows))["refs"], {"q12", "q13"})
