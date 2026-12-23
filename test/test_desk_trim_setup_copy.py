@@ -174,6 +174,20 @@ class CopyKinds(Base):
         for d in ("", "d", "d/e"):
             self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(self.out, d)).st_mode), 0o700)
 
+    def test_an_unlisted_file_of_only_imports_is_passed_through(self):
+        self.put("a.md", "top\n@~/hop.md\n@~/loop.md\n@~/mixed.md\nend\n")
+        self.put("b.md", "b\n")
+        self.put("hop.md", "\n@~/b.md\n@~/AGENTS.work.md\n@~/other.md\n")
+        self.put("loop.md", "@~/loop.md\n")
+        self.put("mixed.md", "@~/b.md\nprivate words\n")
+        self.put("other.md", "private words\n")
+        self.put("AGENTS.work.md", "@~/b.md\n")
+        self.items(self.text("a.md"), self.text("b.md"))
+        r = self.copied()
+        self.assertEqual([ln for ln in self.read("a.md").split("\n") if ln], ["top", "@~/b.md", "end"])
+        self.assertIn("passed through item 1 line 2: hop.md", r.stdout)
+        self.assertEqual(sorted(os.listdir(self.out)), ["a.md", "b.md"])
+
     def test_import_lines(self):
         for name in ("keep.md", "real/linked.md", "other.md", "AGENTS.work.md"):
             self.put(name, "x\n")

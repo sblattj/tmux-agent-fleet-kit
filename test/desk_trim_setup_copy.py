@@ -437,7 +437,16 @@ def rewrite_home(text, homes, vm):
     return re.sub("(?:%s)(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])" % names, lambda m: vm, text)
 
 
-def filter_imports(item, text, who, home, items, vm):
+def only_imports(real, real_home):
+    """The text of an unlisted file inside the home that has import lines (@~/ or @/) and nothing else, or None."""
+    if not inside(real, real_home) or not os.path.isfile(real):
+        return None
+    text = decode(read_bytes(real))
+    lines = [ln.strip() for ln in (text or "").split("\n") if ln.strip()]
+    return "\n".join(lines) if lines and all(re.fullmatch(r"@~?/\S+", ln) for ln in lines) else None
+
+
+def filter_imports(item, text, who, home, items, vm, depth=0):
     """Drop each line that starts with an @path to a refused name or to a file not in the list; returns text, notes."""
     real_home = os.path.realpath(home)
     listed = {os.path.realpath(os.path.join(home, i["src"])) for i in items if i["kind"] != "skills"}
@@ -456,7 +465,15 @@ def filter_imports(item, text, who, home, items, vm):
         full = os.path.normpath(full)
         real = os.path.realpath(full)
         names = [os.path.relpath(p, h) for p, h in ((full, home), (full, real_home), (real, real_home)) if inside(p, h)]
-        if real not in listed or any(refused_name(p) for p in names + [os.path.basename(full)]):
+        bad = any(refused_name(p) for p in names + [os.path.basename(full)])
+        hop = None if bad or real in listed else only_imports(real, real_home)
+        if hop and depth < 5:  # its imports take its place: the file itself is not copied
+            notes.append("passed through %s line %d: %s holds only imports" % (who, n, os.path.basename(full)))
+            text, more = filter_imports(item, hop, who, home, items, vm, depth + 1)
+            out.append(text)
+            notes += more
+            continue
+        if bad or real not in listed:
             notes.append("dropped %s line %d: import of %s" % (who, n, os.path.basename(full)))
             continue
         out.append(line)

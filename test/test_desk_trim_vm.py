@@ -325,9 +325,9 @@ class Setup(unittest.TestCase):
         self.addCleanup(shutil.rmtree, t)
         home, copy = t + "/home", t + "/copy"
         G.write(home + "/.desk-trim.json", '{"socket": "x"}')
-        G.write(home + "/.claude/settings.json", '{"enabledPlugins": {"kit": true}, "model": "old"}')
+        G.write(home + "/.claude/settings.json", '{"enabledPlugins": {"kit": true}, "model": "old", "permissions": {"allow": ["x"]}}')
         G.write(home + "/.claude.json", '{"oauthAccount": {"a": 1}}')
-        G.write(copy + "/.claude/settings.json", '{"model": "new"}')
+        G.write(copy + "/.claude/settings.json", '{"model": "new", "permissions": {"defaultMode": "m"}}')
         G.write(copy + "/AGENTS.md", "rules\n")
         G.write(copy + "/" + G.MCP_FILE, json.dumps({"servers": [
             {"name": "mail", "instructions": "how to", "tools": [{"name": "send", "description": "d"}]}]}))
@@ -335,7 +335,8 @@ class Setup(unittest.TestCase):
         for a in (["standins"], ["setup", copy]):
             subprocess.run([sys.executable, G.__file__] + a, env=env, check=True, stdout=subprocess.PIPE)
         with open(home + "/.claude/settings.json") as f:
-            self.assertEqual(json.load(f), {"enabledPlugins": {"kit": True}, "model": "new"})
+            self.assertEqual(json.load(f), {"enabledPlugins": {"kit": True}, "model": "new",
+                                            "permissions": {"allow": ["x"], "defaultMode": "m"}})
         with open(home + "/.claude.json") as f:
             conf = json.load(f)
         self.assertEqual(conf["oauthAccount"], {"a": 1})

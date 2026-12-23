@@ -54,4 +54,6 @@ Skill picks (`"kind": "skill"`) go through the same rounds: a request, the skill
 
 `test/desk_trim_setup_copy.py` takes a list of files and copies only those, reduced to what the test needs. Its header has the commands. The order is: `copy`, `check` (0 hits), `plant` (four planted secrets, all caught), `manifest`, and a person or ROUTE reads the list. `copy-in` then takes the sha256 of the list that was approved and refuses anything else. Keep the list and the copy outside the repo.
 
+An `@` import of a file that isn't on the list is taken out, and `copy` says so. A file that holds nothing but imports is the exception: its imports take its place, so a chain of files doesn't break halfway.
+
 The check finds secrets by shape and by your own term list. It can't know a name or a host that is on no list, a short password, or a passphrase made of words, so read the list too.

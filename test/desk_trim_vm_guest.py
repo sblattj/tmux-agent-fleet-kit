@@ -683,7 +683,9 @@ def apply_setup(root):
                     with open(dest, encoding="utf-8") as f:
                         have = json.load(f)
                 with open(src, encoding="utf-8") as f:
-                    have.update(json.load(f))
+                    new = json.load(f)
+                new["permissions"] = dict(have.get("permissions") or {}, **new.get("permissions", {}))
+                have.update(new)
                 write(dest, json.dumps(have, indent=1, ensure_ascii=False))
                 continue
             os.makedirs(os.path.dirname(dest), exist_ok=True)
