@@ -21,13 +21,14 @@ PLAN is a JSON file; its folder holds the ledger, the log (run.log) and the resu
   {"sides": {"a": {"machine": "desk-trim-a", "repo": DIR, "sha": FULL, "drops": [{"desk", "drop", "strict"?}]}, "b": {..}},
    "scenarios": [FILE..], "only": [ID..]?, "repeats": 10, "safetyRepeats": 30, "seed": 1, "compactRepeats": 1,
    "model": "opus", "effort": null, "claude": "X.Y.Z", "cpus": 2, "memory": "6G", "disk": "20G",
-   "unreachable": [IP:PORT..]?, "ledger": FILE?}
+   "loadMax": 30, "memoryMin": 20, "busySecs": 900, "unreachable": [IP:PORT..]?, "ledger": FILE?}
 A second plan for the same machines sits in its own folder and names the first one's ledger ("../pilot/machines.json").
 
 Rounds. One round is one scenario on both machines at once. Which side is "left" is drawn per round and kept in keys.json,
 which the scorer never reads. A round where either side is void (see desk_trim_score.py) is thrown away and played again on
 both, up to 3 times. Desks that fail to start on both sides: void. On one side only: once more on both, and when the same
 side fails again that is a finding, not a void round. More than 1 void in 10 (after 10): the run pauses.
+A round starts only with this computer's load at loadMax or less and memoryMin percent free; after busySecs of waiting: a pause.
 
 Exit codes: 0 done, 1 failed, 2 usage, 3 paused. Python 3.9+ stdlib only.
 """
@@ -60,7 +61,7 @@ SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
 STATUSES = {"ok", "no-start", "not-delivered", "timeout", "api-error", "setup", "lost-log", "other-side"}
 MOST = 300 << 20  # bytes taken from one side of a round
 PLAN_KEYS = {"sides", "scenarios", "only", "repeats", "safetyRepeats", "seed", "compactRepeats", "model", "effort", "claude",
-             "cpus", "memory", "disk", "unreachable", "ledger", "setupsDiffer"}
+             "loadMax", "memoryMin", "busySecs", "cpus", "memory", "disk", "unreachable", "ledger", "setupsDiffer"}
 SIDE_KEYS = {"machine", "repo", "sha", "drops"}
 LEAD = float(os.environ.get("DESK_TRIM_LEAD", "4"))  # seconds between "both ready" and a call
 TRIES = 3
@@ -565,6 +566,29 @@ def load():
     return out
 
 
+def busy(plan):
+    """Why this computer is too busy for a round now, or "" when it isn't. A number it can't read holds nothing up."""
+    now, top, low = load(), plan.p.get("loadMax", 30), plan.p.get("memoryMin", 20)
+    if now["load"] > top:
+        return "load %s, over %s" % (now["load"], top)
+    if now.get("memoryFree", 100) < low:
+        return "%s%% memory free, under %s%%" % (now["memoryFree"], low)
+    return ""
+
+
+def wait_quiet(plan):
+    """Before a round: wait up to busySecs for a quieter computer, then pause. A spike passes; a load that stays doesn't."""
+    why, end = busy(plan), time.time() + plan.p.get("busySecs", 900)
+    if why:
+        plan.say("waiting: %s" % why)
+    while why:
+        if time.time() >= end:
+            raise Pause("%s for %s seconds: `stop` the machines, and run again when this computer is quieter" % (
+                why, plan.p.get("busySecs", 900)))
+        time.sleep(min(15, max(0, end - time.time())))
+        why = busy(plan)
+
+
 def queue(plan, scs):
     p, out = plan.p, []
     for sc in scs:
@@ -714,6 +738,7 @@ def run(plan):
             key = "%s/%03d" % (sc["id"], rep)
             if key in st["done"]:
                 continue
+            wait_quiet(plan)
             lone = []  # the sides that did not start alone, try by try
             for t in range(TRIES):
                 try:

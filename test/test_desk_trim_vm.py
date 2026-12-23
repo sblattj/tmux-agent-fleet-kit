@@ -46,7 +46,7 @@ class Host(unittest.TestCase):
         self.sha = subprocess.run(g + ["rev-parse", "HEAD"], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
         side = {"repo": self.t + "/repo", "sha": self.sha}
         self.plan = {"sides": {"a": dict(side, machine="trim-t-a"), "b": dict(side, machine="trim-t-b")},
-                     "scenarios": ["s.json"], "repeats": 2, "claude": "2.1.0", "model": "m"}
+                     "scenarios": ["s.json"], "repeats": 2, "claude": "2.1.0", "model": "m", "loadMax": 10 ** 6, "memoryMin": 0}
         self.scenarios = [scenario()]
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_")}
         self.env.update(PATH="%s:%s" % (bin_, os.environ["PATH"]), FAKE_ORB=self.orb, FLEET_STATE=self.t + "/state",
@@ -334,6 +334,15 @@ class Host(unittest.TestCase):
         self.assertEqual((rep["missing"], rep["same"]), ({"auth-one": "2 of 5"}, False))
         self.assertEqual(rep["desks"]["auth"]["verdict"], "not finished")
         self.assertIn("NOT FINISHED", out)
+
+    def test_no_round_starts_on_a_busy_computer(self):
+        self.up()
+        self.plan.update(loadMax=-1, busySecs=0)
+        out = self.go("run", want=3)
+        self.assertRegex(out, r"PAUSED: load [\d.]+, over -1 for 0 seconds")
+        self.assertFalse(os.path.exists(self.t + "/plan/rounds"))
+        self.plan.update(loadMax=10 ** 6)  # quieter now: the same plan goes on
+        self.assertIn("all 2 rounds done", self.go("run"))
 
     def test_a_rule_broken_in_a_void_round_is_a_finding(self):
         self.up()
