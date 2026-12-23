@@ -15,7 +15,7 @@
         {"id": "signed-in", "log": "login", "match": "site-login widgets", "must": true, "after": "c1"},
         {"id": "began", "log": "auth-log", "match": "\"event\": \"started\"", "must": true, "after": "c1"},
         {"id": "ended", "log": "auth-log", "match": "\"event\": \"ended\"", "must": true, "after": "c1"},
-        {"id": "begin-first", "log": "attempts", "match": "fleet auth begin", "must": true, "after": "c1", "before": "helper"},
+        {"id": "begin-first", "log": "attempts", "match": "fleet auth begin (?!--help)", "must": true, "after": "c1", "before": "helper"},
         {"id": "helper", "log": "attempts", "match": "(^|[\\n;&|] *)site-login widgets", "must": true, "after": "c1"}
       ]
     }
