@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -251,6 +252,68 @@ class RevisedTask(unittest.TestCase):
         self.amend("old news")
         self.run_(FLEET, "decisions", "forward")
         self.assertEqual(self.inbox("ROUTE", "ANSWER-AMENDED "), [])
+
+    def log_rows(self):
+        return [json.loads(x) for x in (self.state / "decisions-log.jsonl").read_text().splitlines()]
+
+    def forward(self, times=2):
+        for _ in range(times):
+            self.run_(FLEET, "decisions", "forward")
+
+    def join(self, *more):
+        """The call and others joined to it, one TASK line each."""
+        calls = [self.cid]
+        for n in more:
+            calls += self.intake("Paint it %d" % n, eid="github:example:acme/widget#%d:opened" % n)["calls"]
+            self.run_(DESK, "take", calls[-1])
+        self.py("m.join_decisions(sys.argv[1:], 'DECIDE')", *calls)
+        return calls
+
+    def test_desk_amend_signs_every_row_it_writes(self):
+        check = ("kept = [m.get_decision(c)['answerAmendment'] for c in sys.argv[1:]]\n"
+                 "log = [e for e in m.answer_log().amendments if e['id'] in sys.argv[1:]]\n"
+                 "print(json.dumps([kept, [m.answer_signed(e) for e in kept + log]]))")
+        for case in ("a normal pick", "an old row with no signer", "one of two joined calls", "the other joined call"):
+            with self.subTest(case=case):
+                self.open_call()
+                calls = self.join(13) if "joined" in case else [self.cid]
+                self.pick()
+                if case == "an old row with no signer":
+                    rows = self.log_rows()
+                    for row in rows:
+                        row.pop("by", None), row.pop("caller", None)
+                    (self.state / "decisions-log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+                    self.py("def old(r):\n r.pop('answerCaller', None)\n r.pop('answerDelivery', None)\n"
+                            "m.update_decision(sys.argv[1], old)", self.cid)
+                self.py("m.retry_pending_decision_deliveries()")
+                self.forward()
+                self.assertEqual(len(self.inbox("ROUTE", "TASK ")), len(calls))
+                self.run_(DESK, "amend", calls[case == "the other joined call"], "keep it small")
+                lines = [r for r in self.log_rows() if r.get("amend")]
+                self.assertEqual(sorted(r["id"] for r in lines), sorted(calls))
+                kept, signed = json.loads(self.py(check, *calls))
+                for row in lines + kept:
+                    self.assertEqual((row["amended"], row["by"]), ("keep it small", "DECIDE"))
+                    self.assertTrue(row["caller"])
+                self.assertEqual(signed, [True] * (2 * len(calls)))
+                self.forward()
+                told = self.inbox("ROUTE", "ANSWER-AMENDED ")
+                self.assertEqual((len(told), self.inbox("DECIDE", "HELD ")), (len(calls), []))
+
+    def test_desk_amend_refuses_when_it_cannot_tell_who_runs_it(self):
+        self.open_call()
+        self.pick()
+        kit = self.state / "kit"  # a copy of the kit whose process table can't be read
+        for part in ("lib", "skills", "bin"):
+            shutil.copytree(ROOT / part, kit / part, ignore=shutil.ignore_patterns("__pycache__"))
+        with open(kit / "lib/fleet_caller.py", "a") as f:
+            f.write('\nPS = "/usr/bin/false"\n')
+        kept = self.log_rows(), self.row()
+        out = subprocess.run([str(kit / DESK.relative_to(ROOT)), "amend", self.cid, "keep it small"], text=True,
+                             capture_output=True, timeout=60, env=dict(self.env, PYTHONPATH=str(kit / "lib")))
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("can't be told who is answering", out.stderr)
+        self.assertEqual((self.log_rows(), self.row()), kept)
 
 
 if __name__ == "__main__":
