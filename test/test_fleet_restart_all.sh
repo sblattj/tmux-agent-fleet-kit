@@ -209,7 +209,7 @@ lock=$!
 t "control: another run holds the lock" waitfor test -e "$T/held"
 s2=$(count $ALL)
 run "$FLEET" restart --all --wait 0 --no-proof
-t "a second run is refused" test "$rc" != 0; has "it says why" "$out" "runs now"; eq "it starts nobody" "$s2" "$(count $ALL)"
+t "a second run is refused" test "$rc" != 0; has "it says why" "$out" "another run is at work"; eq "it starts nobody" "$s2" "$(count $ALL)"
 kill "$lock" "$holder"; wait "$lock" "$holder" 2>/dev/null
 
 # ---- a message for a lane that is down on the record keeps its conversation
