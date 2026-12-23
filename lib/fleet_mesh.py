@@ -2154,13 +2154,13 @@ class _PaneLock(object):
 
 
 class _ChannelLock(object):
-    """flock on wake/<to>.channel.lock around a wake that types nothing (codex queue, an OpenCode or ACP prompt). Senders
+    """flock on wake/.<to>.channel.lock around a wake that types nothing (codex queue, an OpenCode or ACP prompt). Senders
     share it, so they never wait for each other; a waker needs it alone, so it never sends for a line whose sender is at
     it (issue #1060). `with` gives whether the lock was got."""
     WAIT = 20.0  # longer than one request may take; after it a sender goes ahead
 
     def __init__(self, to, shared=False):
-        self.path = os.path.join(state_dir(), "wake", "%s.channel.lock" % to)
+        self.path = os.path.join(state_dir(), "wake", ".%s.channel.lock" % to)  # the dot: never another lane's waker lock
         self.shared, self.f = shared, None
 
     def __enter__(self):
@@ -2942,7 +2942,7 @@ def warn_deferred(to, what, advice):
     route = live_name(os.environ.get("FLEET_ROUTE", "ROUTE"))
     if route == to:
         return False
-    path = os.path.join(state_dir(), "wake", "%s.warn.lock" % to)
+    path = os.path.join(state_dir(), "wake", ".%s.warn.lock" % to)
     _ensure_write_dir(path)
     with open(path, "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
@@ -3032,7 +3032,7 @@ def mark_woken(to, upto=None):
     try:
         path = _woken_path(to)
         _ensure_write_dir(path)
-        with open(path + ".lock", "a") as lk:  # senders that share a lane's channel mark at the same time
+        with open(os.path.join(os.path.dirname(path), ".%s.woken.lock" % to), "a") as lk:  # senders that share a lane's channel mark at the same time
             fcntl.flock(lk, fcntl.LOCK_EX)
             _atomic_write(path, str(max(upto, _woken(to))))
     except OSError as e:
@@ -4117,10 +4117,11 @@ def woken_for(to, message_id):
     """Has the line `message_id` been read, or has a wake that covers it landed? For a caller that repeats a wake."""
     if not message_id:
         return False
-    for ln in _read_lines(_inbox_path(to))[:max(read_cursor(to), _woken(to))]:
+    lines, done = _read_lines(_inbox_path(to)), max(read_cursor(to), _woken(to))
+    for n in range(len(lines), 0, -1):  # the last one: two senders in the same second can give two lines one id
         try:
-            if json.loads(ln).get("id") == message_id:
-                return True
+            if json.loads(lines[n - 1]).get("id") == message_id:
+                return n <= done
         except (ValueError, AttributeError):
             continue
     return False

@@ -1179,7 +1179,7 @@ after `FLEET_WAKE_TRIES` tries. A newer line that needs a wake starts the time a
 ROUTE gets one `WAKE-DEFERRED` line naming the lane and the message id (never about ROUTE itself). `fleet tick` starts
 a waker again for a `refused` marker whose waker died with its job. A desk that never gets typed keys gets no waker.
 A codex, OpenCode or ACP wake types nothing, so it has no pane lock. Its senders share a flock on
-`wake/<to>.channel.lock` and the waker needs it alone (issue #1060): the waker never sends while a sender is at it, and a
+`wake/.<to>.channel.lock` and the waker needs it alone (issue #1060): the waker never sends while a sender is at it, and a
 sender (which waits up to 20 s for it) sends nothing when its line is already read or woken for, `wake(..., line)`. A waker
 at its limit still stays for a line in its native grace, and wakes for it when no `SendMessage` came.
 A wake that may have landed (Enter pressed but not seen to submit, or a codex, OpenCode or ACP request that timed out)

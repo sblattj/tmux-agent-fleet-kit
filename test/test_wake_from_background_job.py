@@ -848,6 +848,19 @@ m.deliver("job", "desk", "L1")
 print(m._woken("desk"), m._wake_needed("desk")[0])
 """))
 
+    def test_two_lines_with_one_id_both_get_a_wake(self):
+        """Two senders chose their id in the same second, with the same number of lines there; the first line was read."""
+        queued = self.codex()
+        self.assertEqual("1", self.in_process("""
+m.now = lambda: "2030-01-02T03:04:05Z"
+m._append_line(m._inbox_path("desk"), m.json.dumps({"id": m.now() + "-desk-2", "at": m.now(), "from": "a", "text": "L1"}))
+with open(m._cursor_path("desk"), "w") as f:
+    f.write("1")
+m.deliver("b", "desk", "L2")
+print(len({m.json.loads(line)["id"] for line in m._read_lines(m._inbox_path("desk"))}))
+"""))
+        self.assertEqual(["queued"], queued())
+
     @unittest.skipIf(os.geteuid() == 0, "root writes anywhere")
     def test_a_wake_folder_it_cannot_write_to_costs_no_wake(self):
         queued = self.codex()
