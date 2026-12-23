@@ -51,7 +51,7 @@ ROUTE's role text (`roles/route.md`) and the fleet rules hold the rules. This fi
 
 ## Holds
 - Tick sends its `RECHECK` holds in one message, first when a hold is 2h old, then every 2h while open. Only a hold's first one wakes you; repeats wait in your inbox with no wake for 6h. None comes for a retired lane, a pr-loop whose PR merged or closed, or a hold whose blocks are all done. DECIDE gets only a one-line `HOLDS-DUE` digest, passive: no wake.
-- Other things that re-arm a waiting goal: `fleet resume`, only for a wait whose reason is `fleet resume` (never a PUBLISH GO or a test slot); a shared PR lane's wake for a PR it owns; a PR loop's own wake for a wait on outside; an answer, when the lane also waits on a call. A passive message neither reopens nor re-arms.
+- Other things that re-arm a waiting goal: `fleet resume`, only for a wait whose reason is `fleet resume` (never a PUBLISH GO or a test slot); a shared PR lane's wake for a PR it owns; a PR loop's own wake for a wait on outside; when the lane also waits on a call, an answer, a message from DECIDE or one that names the call. A passive message neither reopens nor re-arms.
 
 ## Goal re-arm
 - `GOAL-REARM FAILED <lane>: <why>` names its case; with `text may still be in the box` the typed /goal may sit unsent. A re-arm racing a park is skipped, not failed. A `landing-screen.txt` is the screen the re-arm read (cursor row marked), which shows why the box did not read back.
