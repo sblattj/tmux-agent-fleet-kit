@@ -3212,7 +3212,7 @@ cmd_reopen() {
     case $name:$(roster_get "$name" role) in
       ROUTE:route|DECIDE:decide|AUTH:auth|WATCH:watch|LEARN:learn|BROWSE:browse|LISTEN:listen|OUTBOX:outbox|INBOX:inbox)
         dlh=$(readlink "$STATE/locks/desks-layout" 2>/dev/null || true)
-        if [ -n "$dlh" ] && (. "$HERE/../lib/fleet_desks_lock.sh"; lock_made_by "$dlh" "$DESKS_LOCK"); then
+        if [ -n "$dlh" ] && (. "$HERE/../lib/fleet_desks_lock.sh"; desks_lock_live "$dlh"); then
           flog "$name reopen for a message refused: fleet desks up in progress (pid $dlh)"
           die "$name has a fleet desks up in progress (pid $dlh): not reopened for a message; the message waits in its inbox"
         fi ;;
@@ -3368,7 +3368,7 @@ desks that ran, each on its own session, and ends the pause. Safe to run again.
   --drop-record    put the record aside; the fleet stays paused until fleet resume
 With no record (every lane died, as in a power cut) it brings back the desks and the lanes whose goal is active; any
 other lane: fleet reopen NAME.
-  --dry-run        show the plan, start nothing; --json: its rows as JSON
+  --dry-run        show the plan, start nothing; with --json always the roster's own plan, as if there were no record
 EOF
 }
 

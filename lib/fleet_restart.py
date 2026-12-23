@@ -108,7 +108,7 @@ def only_one(restoring=False):
     os.makedirs(restart_dir(), exist_ok=True)
     with open(os.path.join(restart_dir(), ".lock"), "a+") as f:
         end = time.monotonic() + (fp._float("FLEET_RESTORE_WAIT", 1800.0) if restoring else 0)
-        said = False
+        said, unnamed = False, time.monotonic() + 2  # a holder writes its name just after it takes the lock
         while True:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -116,18 +116,21 @@ def only_one(restoring=False):
             except OSError:
                 f.seek(0)
                 other = f.read().strip() or "fleet prepare-restart, fleet restore, fleet pause or fleet resume"
-                if not other.startswith("fleet restore") or time.monotonic() >= end:
+                if not restoring or time.monotonic() >= (end if other.startswith("fleet restore") else unnamed):
                     raise SystemExit("FAIL another run is at work: %s" % other)
-            if not said:  # the start at sign-in and a person, both in the morning
+            if other.startswith("fleet restore") and not said:  # the start at sign-in and a person, both in the morning
                 said = True
                 print("another run is at work: %s. Waiting for it." % other, flush=True)
-            time.sleep(0.5)
-        log = os.environ.get("FLEET_RESTART_LOG")
+            time.sleep(0.2)
+        log = os.environ.pop("FLEET_RESTART_LOG", None)  # this run's own: what it starts must not inherit it
         f.truncate(0)
         f.write("%s (pid %d%s)\n" % ("fleet restore" if restoring else "a run that stops, holds or frees the fleet", os.getpid(),
                                      ", log %s" % log if log else ""))
         f.flush()
-        yield
+        try:
+            yield
+        finally:
+            f.truncate(0)
 
 
 def boot_id():

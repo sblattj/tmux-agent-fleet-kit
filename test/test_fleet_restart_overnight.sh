@@ -19,7 +19,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/nighttest.XXXXXX") && T=$(cd "$T" && pwd -P) && [
 no_host_tick "$T"
 export FLEET_TMUX_SOCKET=nighttest-$$ FLEET_TMUX_SESSION=nts FLEET_STATE=$T/state FLEET_CLAUDE_HOME=$T/claude
 export FLEET_CONFIG_DIR=$T/config FLEET_SIDE_WATCH_SPAWN=0 FLEET_STOP_WAIT=1 FLEET_PAUSE_GAP=0.1 FLEET_PAUSE_POLL=0.2
-export FLEET_DESK_PASSTHROUGH=0 FLEET_RESTART_SETTLE=20 FLEET_RESTART_CALLER_WAIT=1
+export FLEET_DESK_PASSTHROUGH=0 FLEET_RESTART_SETTLE=60 FLEET_RESTART_CALLER_WAIT=1
 # never the fleet this box runs: a scratch HOME and state dir, or no run at all
 case $(cd "$T" && pwd -P):$FLEET_STATE:$HOME in "$T:$T/state:$T/"*) ;; *) echo "FAIL not in the scratch dir: $FLEET_STATE, $HOME"; exit 1 ;; esac
 if [ -e "$FLEET_STATE" ]; then echo "FAIL $FLEET_STATE is there already"; exit 1; fi
@@ -110,7 +110,7 @@ for top in dirs:
                     s = f.read()
                 new = NUM.sub(num, ISO.sub(iso, s))
                 if n.endswith(".json"):
-                    new = re.sub(r'("(?:pid|hostPid)": ?)\d+', lambda m: m.group(1) + pid, new)
+                    new = re.sub(r'("(?:pid|hostPid)": ?)\d+', lambda m: m.group(1) + pid, new) if pid != "-" else new
                 if new != s:
                     with open(p, "w", encoding="utf-8") as f:
                         f.write(new)
@@ -129,6 +129,7 @@ night() { # the computer goes off and comes on 12 hours later
 }
 old_lock() { # the desks layout lock of a run the power cut ended; its process id is another program's now
   mkdir -p "$FLEET_STATE/locks"; rm -f "$FLEET_STATE/locks/desks-layout"
+  echo "$other yesterday" > "$FLEET_STATE/locks/desks-layout.boot"
   ln -s "$other" "$FLEET_STATE/locks/desks-layout"; touch -h -t 202601010000 "$FLEET_STATE/locks/desks-layout"
 }
 all_idle() { local n; for n in $DESKS $WORKERS; do if up "$n"; then turn "$n" idle; fi; done; }
@@ -235,10 +236,12 @@ done
 for i in 1 2; do waitfor once NIPLAIN "night job $i"; done  # the watcher looks every second here
 run "$FLEET" tick
 for i in 1 2; do eq "night job $i came back once" 1 "$(lines NIPLAIN "night job $i")"; done
-for n in AUTH DECIDE; do w=$(lines "$n" 'WAKE (roles.toml'); t "$n got at most one wake for the night ($w)" test "$w" -le 1; done
+for n in AUTH DECIDE; do w=$(lines "$n" 'WAKE (roles.toml'); eq "$n, just started, gets no wake for the night" 0 "$w"; done
 hasnt "nobody is told a wake is overdue" "$(cat "$FLEET_STATE"/inbox/*.jsonl)" "is overdue"
 hasnt "no lane counts as stalled after its night" "$ticked" "park-stalled"
-for n in NIPLAIN NIGOAL NIDONE NITIMER; do hasnt "tick would not park $n" "$(printf '%s\n' "$ticked" | grep "^$n ")" " park"; done
+for n in NIPLAIN NIGOAL NIDONE NITIMER; do has "tick shows $n" "$ticked" "$n "; hasnt "tick would not park $n" "$(printf '%s\n' "$ticked" | grep "^$n ")" " park"; done
+python3 "$T/age.py" 2 - "$FLEET_STATE" "$FLEET_CLAUDE_HOME"; run "$FLEET" tick; run "$FLEET" tick
+for n in AUTH DECIDE; do eq "control: $n gets one after two quiet hours" 1 "$(lines "$n" 'WAKE (roles.toml')"; done
 
 # ---- the power goes with no fleet prepare-restart: no record. The desks come back, then the lanes with an active goal
 all_idle

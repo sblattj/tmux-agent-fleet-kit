@@ -3702,7 +3702,7 @@ cmd_ls() { # [--alive]
       name = $1; pane = $4
       if ($5 == "acp") { pane = "acp"; alive = (name in acp) ? "alive" : "dead" }
       else alive = !(name in live) ? "dead" : (name in stuck) ? "stuck" : "alive"
-      if (ENVIRON["LS_ONLY"] != "" && alive == "dead" && !(name in side)) next
+      if (ENVIRON["LS_ONLY"] != "" && alive == "dead") next
       if (pane == "") pane = "-"
       m = (name in mesh) ? mesh[name] : ""; if (m == "") m = "?"
       t = (name in itag) ? itag[name] : ""

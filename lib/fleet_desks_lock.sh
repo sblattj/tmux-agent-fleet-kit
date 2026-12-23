@@ -13,17 +13,19 @@ DESKS_LOCK=$STATE/locks/desks-layout
 
 desks_lock_holder() { readlink "$DESKS_LOCK" 2>/dev/null || true; }
 
-lock_made_by() { # pid path -> 0 when pid lives and is no younger than the lock at path: a later program can get the pid
-  local e d=0 made n
+# The holder also leaves "pid boot-id" in $DESKS_LOCK.boot. A note for this pid from another boot means the pid is a later
+# program's. No note for this pid (an older kit's lock, or one just taken) means it holds. No clock is read: it can be set.
+desks_boot() { # this boot of the computer, or nothing
+  cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.bootsessionuuid 2>/dev/null || true
+}
+
+desks_lock_live() { # pid -> 0 when that pid, which the lock names, still holds it
+  local pid= boot= now
   kill -0 "$1" 2>/dev/null || return 1
-  made=$(stat -c %Y "$2" 2>/dev/null) || made=$(stat -f %m "$2" 2>/dev/null) || return 0
-  e=$(LC_ALL=C ps -o etime= -p "$1" 2>/dev/null | tr -d ' ')  # [[DD-]HH:]MM:SS
-  case $e in *-*) d=${e%%-*}; e=${e#*-} ;; esac
-  case $e in *:*:*) ;; *:*) e=0:$e ;; *) return 0 ;; esac
-  case $d$e$made in *[!0-9:]*) return 0 ;; esac  # can't tell: it holds
-  n=$((10#$d * 86400 + 10#${e%%:*} * 3600)); e=${e#*:}
-  n=$((n + 10#${e%%:*} * 60 + 10#${e##*:}))
-  [ $(($(date +%s) - n)) -le $((made + 30)) ]  # 30 s: ps counts whole seconds, and a clock can be set
+  read -r pid boot 2>/dev/null < "$DESKS_LOCK.boot" || true
+  [ "$pid" = "$1" ] && [ -n "$boot" ] || return 0
+  now=$(desks_boot)
+  [ -z "$now" ] || [ "$now" = "$boot" ]
 }
 
 desks_lock_take() { # pid wait-secs -> 0 when taken; 1 when another live holder kept it past wait-secs (prints its pid)
@@ -32,7 +34,7 @@ desks_lock_take() { # pid wait-secs -> 0 when taken; 1 when another live holder 
   mkdir -p "${DESKS_LOCK%/*}"
   until ln -s "$me" "$DESKS_LOCK" 2>/dev/null; do
     op=$(desks_lock_holder)
-    if [ -n "$op" ] && ! lock_made_by "$op" "$DESKS_LOCK"; then
+    if [ -n "$op" ] && ! desks_lock_live "$op"; then
       # stale: its holder is gone. Re-read first so a waiter never removes a lock another waiter just took
       [ "$(desks_lock_holder)" != "$op" ] || rm -f "$DESKS_LOCK"
       continue
@@ -40,6 +42,7 @@ desks_lock_take() { # pid wait-secs -> 0 when taken; 1 when another live holder 
     if [ "$(date +%s)" -ge "$end" ]; then printf '%s' "$op"; return 1; fi
     sleep 0.5
   done
+  { printf '%s %s\n' "$me" "$(desks_boot)" > "$DESKS_LOCK.boot"; } 2>/dev/null || true
 }
 
 desks_lock_drop() { # pid -> removes the lock only when that pid holds it

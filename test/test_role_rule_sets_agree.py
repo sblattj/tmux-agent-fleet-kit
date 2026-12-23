@@ -140,7 +140,9 @@ class RuleSetsAgree(unittest.TestCase):
                         self.assertIsNotNone(guard.decide(role, "Bash", bad), (role, bad))
                 for c in ("%s prepare-restart --help" % prefix, "%s prepare-restart --dry-run" % prefix):
                     self.assertIsNone(guard.decide(role, "Bash", c), (role, c))
+                    self.assertTrue(verdicts(role, c)["opencode"], (role, c))
                     self.assertIsNotNone(guard.decide(role, "Bash", c + " --cut X"), (role, c))
+                    self.assertFalse(verdicts(role, c + " --cut X")["opencode"], (role, c))
 
     def test_a_drifted_table_is_caught(self):
         """Control: drop DECIDE's send deny from the ACP table and the comparison reports it."""
