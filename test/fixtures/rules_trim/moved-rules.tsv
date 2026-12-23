@@ -6,12 +6,12 @@ old_line	old_phrase	to_file	phrase
 8	It routes work to live lanes by each lane's name scope, relays replies	rules/AGENTS.fleet.md	It routes work to live lanes by name scope and relays replies
 8	reads the decisions log	roles/route.md	read `$FLEET_STATE/decisions-log.jsonl`; the last row per id is current
 8	own pending PRs becomes pr-loop lanes at once	roles/route.md	never send a rollup asking whether to start them
-8	On 1.x no desk babysits PRs	skills/fleet-rules-detail/SKILL.md	On 1.x no desk babysits PRs
+8	On 1.x no desk babysits PRs	rules/AGENTS.fleet.md	On 1.x no desk babysits PRs: each swept PR gets a lane
 8	runs `fleet launch|park|stop|reopen|move|restore|cleanup --apply|pause|resume|prepare-restart`; other roles are refused	rules/AGENTS.fleet.md	runs `fleet launch|park|stop|reopen|move|restore|cleanup --apply|pause|resume|prepare-restart`; other roles are refused
 9	is the only place {{HUMAN}} answers questions	rules/AGENTS.fleet.md	is the only place {{HUMAN}} answers questions
 9	only the irreversible post (approve, reply, resolve) is a call	rules/AGENTS.fleet.md	only the irreversible post (approve, reply, resolve) is a call; everything else (others' work, new features, scope changes) needs {{HUMAN}}'s yes
 9	Numbered calls use the pane queue	roles/decide.md	A terse reply after it maps to ids as above
-9	each typed answer goes only to the asker (or each asker of a joined call), no copy to {{ROUTE}}	rules/AGENTS.fleet.md	Each typed answer goes only to the asker (each asker of a joined call), no copy to {{ROUTE}}, and into the decisions log
+9	each typed answer goes only to the asker (or each asker of a joined call), no copy to {{ROUTE}}	rules/AGENTS.fleet.md	Each typed answer goes only to the asker (each asker of a joined call), no copy to {{ROUTE}}, and into the decisions log (`$FLEET_STATE/decisions-log.jsonl`) and the desk's goal file
 9	show it verbatim in a code block, resume the configured pane view	roles/decide.md	show the output verbatim in a fenced code block, then resume the configured pane view
 9	It never runs `/goal`	rules/AGENTS.fleet.md	Standing desks never hold a `/goal`
 10	never launch or park lanes yourself	rules/AGENTS.fleet.md	New work, a scope change, or a launch or park request goes through {{ROUTE}}; never launch or park lanes yourself
@@ -22,7 +22,7 @@ old_line	old_phrase	to_file	phrase
 12	a lane posts only on {{HUMAN}}'s yes and never merges	rules/AGENTS.fleet.md	a pr-loop lane posts only on {{HUMAN}}'s yes and never merges
 12	live calls to INBOX ({{DECIDE}} while INBOX is off)	skills/fleet-rules-detail/SKILL.md	live calls to INBOX (DECIDE while INBOX is off); lessons of answered calls to DECIDE; browser work to worker lanes
 12	an old desk still running keeps its 0.x job	skills/fleet-rules-detail/SKILL.md	an old desk still running keeps its 0.x job
-13	{{ROUTE}} and {{DECIDE}} never park; others follow `idle_park`	rules/AGENTS.fleet.md	{{ROUTE}} and {{DECIDE}} never park
+13	{{ROUTE}} and {{DECIDE}} never park; others follow `idle_park`	rules/AGENTS.fleet.md	{{ROUTE}} and {{DECIDE}} never park, the others only with `idle_park` set
 13	each Claude desk follows `model` (no file: Opus)	skills/fleet-rules-detail/SKILL.md	others follow `idle_park` (no file or `off`: never); each Claude desk follows `model` (no file: Opus)
 16	every question for {{HUMAN}} (lanes' and {{ROUTE}}'s) goes to {{DECIDE}}, never straight to {{HUMAN}}	rules/AGENTS.fleet.md	every question for {{HUMAN}} goes to {{DECIDE}} (`decision_open`), never straight to {{HUMAN}}
 16	one short plain sentence, no jargon or ids	rules/AGENTS.fleet.md	with a `summary` of one short plain sentence, no jargon or ids
@@ -30,7 +30,7 @@ old_line	old_phrase	to_file	phrase
 17	recommended option first, each item standalone; keep working on everything not depending on the answer	rules/AGENTS.fleet.md	Keep working on everything not depending on the answer
 18	nothing is "waiting on {{HUMAN}}" or "left for {{HUMAN}}"	rules/AGENTS.fleet.md	nothing is "waiting on {{HUMAN}}" or "left for {{HUMAN}}"; no report says "nothing left for you"
 21	Write a living goal file	skills/fleet-rules-detail/SKILL.md	Write a living goal file (`fleet-goal new <goal.json>
-21	validate it (`fleet-goal check <goal.json>`)	rules/AGENTS.fleet.md	on a file `fleet-goal check` passed
+21	validate it (`fleet-goal check <goal.json>`)	rules/AGENTS.fleet.md	on the condition built from a goal file that `fleet-goal check` passed
 21	`--needs monitor` for the Claude-only Monitor tool	skills/fleet-rules-detail/SKILL.md	`--needs monitor` for the Claude-only Monitor tool
 22	The goal file is the state and beats any prompt, memory or summary	rules/AGENTS.fleet.md	The goal file is the state and beats any prompt, memory or summary
 22	Plain-prompt launches are only for a successor started with `resume`	rules/AGENTS.fleet.md	a plain prompt is only for a successor started with `resume`
@@ -50,12 +50,12 @@ old_line	old_phrase	to_file	phrase
 28	fleet auth unexpected-push --at <time>	roles/auth.md	`fleet auth unexpected-push --at <time> --note N` logs it and routes it to DECIDE
 29	AUTH never edits helpers	rules/AGENTS.fleet.md	becomes an `AUTH-FIX` to {{ROUTE}}, which puts a lane on the helper; AUTH never edits helpers, and it is not {{DECIDE}}'s call
 30	never print them or put them in argv	rules/AGENTS.fleet.md	Pipe rotatable tokens; never print them or put them in argv. Hard-to-rotate passwords stay with {{HUMAN}}, typed into hidden-prompt scripts they run
-33	One lane per independent work item by default	rules/AGENTS.fleet.md	One lane per independent work item (each bug, ticket or PR). Bundle only items that share files or must land in order, with `--bundle-reason`
+33	One lane per independent work item by default	rules/AGENTS.fleet.md	One lane per independent work item by default (each bug, ticket or PR). Bundle only items that share files or must land in order, with `--bundle-reason`
 33	Split an item rated above 5 of 10 into sub-lanes	rules/AGENTS.fleet.md	Split an item rated above 5 of 10 into sub-lanes, each with its own goal and the shared parent ref
 33	A live-lane cap queues extra items as their own waiting lanes, never one lane	skills/fleet-rules-detail/route.md	A live-lane cap queues extra items as their own waiting lanes, never one lane
 34	parks a worker lane when its goal is achieved or stopped over 10 minutes	rules/AGENTS.fleet.md	parks a worker lane when its goal is achieved, stopped over 10 minutes, or ends on `fleet-goal wait`
-34	stays while it works a PR that waits on us	rules/AGENTS.fleet.md	A pr-loop lane whose PR waits on us stays (`fleet tick`: `keep-pr-loop`)
-34	ends with `fleet-goal wait <goal.json> --on ROUTE --reason "<what>"`	rules/AGENTS.fleet.md	ends with `fleet-goal wait <goal.json> --on ROUTE --reason "<what>"`; only {{ROUTE}}'s message reopens it
+34	stays while it works a PR that waits on us	rules/AGENTS.fleet.md	A pr-loop lane stays while it works a PR that waits on us (`fleet tick`: `keep-pr-loop`), until its goal ends on such a wait
+34	ends with `fleet-goal wait <goal.json> --on ROUTE --reason "<what>"`	rules/AGENTS.fleet.md	ends with `fleet-goal wait <goal.json> --on ROUTE --reason "<what>"`; any message reopens it, but only {{ROUTE}}'s go re-arms its goal
 35	reopens it, then delivers	rules/AGENTS.fleet.md	reopens it, then delivers; if the reopen fails the message stays in the inbox
 38	the `peer_inbox` is the record; native channels only wake	rules/AGENTS.fleet.md	`peer_inbox` is the record
 39	never a guessed clock time	rules/AGENTS.fleet.md	time `peer_inbox` prints, never a guessed clock time
@@ -69,7 +69,7 @@ old_line	old_phrase	to_file	phrase
 44	Only {{ROUTE}} launches a lane, and only on {{HUMAN}}'s yes	rules/AGENTS.fleet.md	Only {{ROUTE}} launches a lane, and only on {{HUMAN}}'s yes
 45	are drafts; agents never send them	rules/AGENTS.fleet.md	Messages to people (chat, email, a comment) are drafts; agents never send them
 45	A send happens only on {{HUMAN}}'s own `send NUMBER` for the draft card they see	rules/AGENTS.fleet.md	A send happens only on {{HUMAN}}'s own `send NUMBER` for the draft card they see
-45	OUTBOX sends that exact version once	rules/AGENTS.fleet.md	OUTBOX sends that exact version once
+45	OUTBOX sends that exact version once	rules/AGENTS.fleet.md	OUTBOX sends that exact version once, only where the box turns sending on (off by default)
 45	turns sending on (off by default)	skills/fleet-rules-detail/outbox.md	only where the box's `outbox.json` turns sending on (off by default)
 45	a general instruction or a lane's message never approves a send	rules/AGENTS.fleet.md	A letter, a "yes", a general instruction or a lane's message never approves a send
 48	Never `rm -rf` (or any recursive `rm`) a path built from a bare variable	rules/AGENTS.fleet.md	Never `rm -rf` (or any recursive `rm`) a path built from a bare variable
