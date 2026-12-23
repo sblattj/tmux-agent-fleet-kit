@@ -164,6 +164,9 @@ def status(r, m, journal):
     m = m or {}
     if r.get("answer") == SENT:
         return ENDED
+    # An adapter receipt settles its own send, not a separate press reported during it.
+    if r.get("duringSend") and not r.get("answer") and m.get("sentBy") == "outbox":
+        return HELD
     if m.get("state") == "sent" and (current(r, m) or r.get("attempt") and m.get("approval") == r["attempt"]):
         return ENDED
     if r.get("answer") == NOT_SENT:
@@ -409,17 +412,35 @@ def close(d, mid, key):
 
 # ---- a press reported without hand-begin ----------------------------------------------------------------------
 
-def report(d, m, said, verified_text=None):
+def concurrent_notice(d, m):
+    """Under the result lock, check for a press on this attempt before offering any next step."""
+    for row in load():
+        if row["id"] == m["id"] and row.get("duringSend") and row["duringSend"] == m.get("approval") and not row.get("answer"):
+            return told(row, d, journal_rows())
+    return ""
+
+
+def report(d, m, said, verified_text=None, during=None):
     """hand-sent was refused but the press was made: hold the text. The label to answer, and whether `not sent` answers."""
     journal = journal_rows()
     ap = next((r for r in reversed(journal) if r["id"] == m["id"] and r.get("version")), None)
     text = verified_text if verified_text is not None else local_text(m)
-    keys, other = set(text_keys(text)) if text is not None else set(), {}
+    other = {}
+    if during:
+        other.update(duringSend=during, asked=True)
+        # The leased snapshot holds the approved body even for a draft kept by the adapter.
+        try:
+            body = ob.read_attachment(ob.Path(ob.ODIR) / m["sendSnapshot"] / "body")
+            if ap and hashlib.sha256(body).hexdigest() == ap.get("bodyHash"):
+                text = body.decode("utf-8")
+        except (ob.Fail, OSError, UnicodeError):
+            pass  # the sender may have exited; still record the press
+    keys = set(text_keys(text)) if text is not None else set()
     if (said or "").strip():
         keys.update(text_keys(said))
         # Use the same comparison as an approved hand-sent, including rendered links.
-        if text is not None and not ob.readback_matches(said, text)[0]:
-            other = {"differs": True}
+        if (during and text is None) or (text is not None and not ob.readback_matches(said, text)[0]):
+            other["differs"] = True
     row = put(d, m, "reported", ap or m, m.get("sha"), since=(ap or {}).get("at") or (m.get("sendPreview") or {}).get("at")
               or m.get("createdAt"), hashes=[(ap or {}).get("bodyHash")], keys=keys, **other)
     if ap and not row["card"]:  # a takeover or a refresh took the card away: the number the human saw still names it

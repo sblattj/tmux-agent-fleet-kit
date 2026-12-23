@@ -55,6 +55,8 @@
 
 ### Fixed
 
+- The outbox keeps a hand press reported during a send on the same card until the human answers.
+
 - `fleet burn`'s dollar estimate (off by default) now has prices for Opus 5.6, its fast mode and Sonnet 5.6 (fixes #1040). Before, their tokens showed as `unknown` and were left out of the daily total and the `daily_cap_usd` check. The 5.5 prices stay, since earlier calls ran on them. The whole table was checked against Anthropic's pricing page on 2026-12-21.
 - `fleet burn`'s dollar estimate now uses Haiku 5.5's higher prices for a request whose prompt is over 100,000 tokens, cache reads and writes included (fixes #1042). Before, every Haiku call got the lower price. A transcript message that sums several requests is priced request by request. Anthropic's pages don't say what happens at exactly 100,000; the estimate keeps the lower price there.
 - A task call answered in the old desk pane or page, before the box moved to 1.0, is now settled once instead of being reported on every `fleet decisions intake` and `forward` (fixes #1044). Nothing is sent or started for it. An answer in free words is not guessed at: its note gives a line that prints just that call, and the call is recorded as not acted on. It is marked settled only after the note has printed. That takes a log line with no sender and an answer from before the move. Anything else still shows, in plainer words that no longer say to ask again.
