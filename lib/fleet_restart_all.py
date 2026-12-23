@@ -374,7 +374,8 @@ def came_back(mesh, n, x):
 def start(mesh, rec, n, np, fd):
     """Bring a stopped worker back; one more try when it is not up. Returns what is wrong, or None."""
     x = rec["lanes"][n]
-    env = dict(mv.locked_env(n, fd), FLEET_REOPEN_SAME_SESSION="1", FLEET_REOPEN_NO_SPEND_GUARD="1")
+    # without FLEET_NO_DESKS a launch starts a ROUTE or DECIDE that is down, and in a new conversation
+    env = dict(mv.locked_env(n, fd), FLEET_REOPEN_SAME_SESSION="1", FLEET_REOPEN_NO_SPEND_GUARD="1", FLEET_NO_DESKS="1")
     if x.get("goalState") != "active" or x.get("goalWait"):
         env["FLEET_RESUME_QUIET"] = "1"
     why = None
@@ -742,9 +743,11 @@ def restarted_since(n, x):
     return "begun" in x and begun(roster_row(n)) != x["begun"]
 
 
-def start_failed(n):
-    """Its last start got nowhere: only a start that was confirmed, a stop and a park clear this. So nobody stopped it."""
-    return bool(roster_row(n).get("launchPending"))
+def start_failed(n, x):
+    """Its last start, in the session on the record, was never confirmed, and no `fleet stop` or park came after it (both
+    clear this). A reopen asks the same (bin/fleet-lifecycle)."""
+    e = roster_row(n)
+    return bool(e.get("launchPending")) and e.get("session_id") == x["session_id"]
 
 
 def bring_up(mesh, rec, np):
@@ -762,7 +765,7 @@ def bring_up(mesh, rec, np):
             save(rec)
             nudge(mesh, rec, n)
             continue
-        if restarted_since(n, x) and not start_failed(n) and came_back(mesh, n, x) == "it does not run":
+        if restarted_since(n, x) and not start_failed(n, x) and came_back(mesh, n, x) == "it does not run":
             x.update(state="skipped", why="it was started again after that run and does not run now, so somebody stopped it: "
                                           "fleet reopen %s starts it" % n)
             save(rec)
@@ -844,7 +847,7 @@ def begin(mesh, a, me):
     # starts it anew
     for n, x in (old or {}).get("lanes", {}).items():
         if (x["state"] == "failed" and str(x.get("why")).startswith("it came back ") and "begun" in x
-                and (not restarted_since(n, x) or start_failed(n))
+                and (not restarted_since(n, x) or start_failed(n, x))
                 and (n in targets or n in untouched) and (roster_row(n).get("status") or "live") == "live"):
             targets[n] = x
             untouched.pop(n, None)
@@ -926,7 +929,8 @@ def finish(mesh, rec, me, halted):
     news = "fleet restart --all is over (exit %d). %s" % (rc, " | ".join(lines))
     for n in sorted({"ROUTE", me} & set(mesh.load_roster())):  # in a pause it waits in the inbox for fleet resume
         try:
-            mesh.deliver("fleet", n, news[:3000], message_id="restart-all-%s-%s-%s" % (rec["id"], rec["ended"], n))
+            mesh.deliver("fleet", n, news[:3000], reopen=False,  # a parked ROUTE stays parked
+                         message_id="restart-all-%s-%s-%s" % (rec["id"], rec["ended"], n))
         except Exception as e:  # noqa: BLE001
             say("WARN could not tell %s: %s" % (n, e))
     return rc
@@ -1059,7 +1063,8 @@ def main(argv):
         print("FAIL fleet restart could not finish: %s. fleet restart --status says what is down; run it again to go on." % e, file=sys.stderr)
         if me and os.environ.get("FLEET_RESTART_DETACHED"):  # it was promised to hear how this ended
             import fleet_mesh as mesh
-            mesh.deliver("fleet", me, "fleet restart --all could not finish: %s. fleet restart --status says where it stands" % str(e)[:300])
+            mesh.deliver("fleet", me, "fleet restart --all could not finish: %s. fleet restart --status says where it stands" % str(e)[:300],
+                         reopen=False)
         return 1
     except fr.Damaged as e:
         print("FAIL %s. Nothing was changed. fleet ls shows what runs; move that file away to start over." % e, file=sys.stderr)

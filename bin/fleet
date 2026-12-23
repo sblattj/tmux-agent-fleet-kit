@@ -998,7 +998,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   local hlog=$adir/$name.host.log hloff=0
   [ ! -f "$hlog" ] || hloff=$(wc -c < "$hlog" 2>/dev/null | tr -d '[:space:]')
   [ -n "$hloff" ] || hloff=0
-  wpid=$(FLEET_STATE=$STATE env -u FLEET_RESUME_QUIET -u FLEET_REOPEN_SAME_SESSION -u FLEET_REOPEN_NO_SPEND_GUARD python3 "$ROOT/lib/fleet_acp_host.py" spawn "$name" "$sh") || die "could not start the ACP host for $name"
+  wpid=$(FLEET_STATE=$STATE env -u FLEET_RESUME_QUIET -u FLEET_REOPEN_SAME_SESSION -u FLEET_REOPEN_NO_SPEND_GUARD -u FLEET_NO_DESKS python3 "$ROOT/lib/fleet_acp_host.py" spawn "$name" "$sh") || die "could not start the ACP host for $name"
   poll 'st=$(jq -r ".state // empty" "$adir/$name.status.json" 2>/dev/null); case $st in ready|failed|stopped) true ;; *) false ;; esac' "${FLEET_ACP_START_T:-180}" || true
   if [ "$st" != ready ]; then
     local hnew= htail= hnote=

@@ -156,7 +156,7 @@ command -v tmux >/dev/null 2>&1 || die "missing dependency: tmux"
 # ------------------------------------------------------------------ the runner (in the fleet-bg window, or --wait)
 log() { mkdir -p "$STATE/log"; printf '%s %s\n' "$(now)" "$*" | tee -a "$LOG"; }
 tell() { # one outcome line to DESK's inbox and ROUTE's (never fails the runner)
-  local to sent= also=
+  local to sent= also= stay
   # issue #1063: fleet restart --all tries again and says at its end what it left alone; a line per try would wake DESK
   case $rall:$1 in 1:*"nothing was stopped"*) return 0 ;; esac
   # issue #505: ROUTE may be down then, and nobody reads its inbox
@@ -164,8 +164,9 @@ tell() { # one outcome line to DESK's inbox and ROUTE's (never fails the runner)
   for to in "$desk" ROUTE $also; do
     case " $sent " in *" $to "*) continue ;; esac; sent="$sent $to"
     # issue #764: a message never reopens a desk this runner holds, but the runner's own lines may (a FAILED one brings
-    # a desk it stopped back)
-    FLEET_RESTART_RUNNER=$$ python3 "$ROOT/lib/fleet_mesh.py" send desk-restart "$to" "$1" >/dev/null 2>&1 || log "WARN could not message $to"
+    # a desk it stopped back). Under fleet restart --all they start no other desk: a parked or stopped ROUTE stays so
+    stay=0; [ -z "$rall" ] || [ "$to" = "$desk" ] || stay=1
+    FLEET_SEND_NO_REOPEN=$stay FLEET_RESTART_RUNNER=$$ python3 "$ROOT/lib/fleet_mesh.py" send desk-restart "$to" "$1" >/dev/null 2>&1 || log "WARN could not message $to"
   done
 }
 claude_status() { # session id -> busy|idle|... from Claude's sessions/*.json, or nothing when no file names it

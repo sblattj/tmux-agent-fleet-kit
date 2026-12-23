@@ -467,7 +467,7 @@ class Run(unittest.TestCase):
         now = ra.time.time()
         for pending, want in ((True, (["X"], "down")), (False, ([], "skipped"))):
             self.started = []
-            mesh = self.fake({"X": {"at": "b", "resumedAt": "b", "launchPending": pending}})
+            mesh = self.fake({"X": {"at": "b", "resumedAt": "b", "launchPending": pending, "session_id": "s1"}})
             rec = self.begin(mesh, {"id": "i", "at": "t", "started": now, "done": True, "lanes": {"X": lane(givenUp=True, stoppedAt=now)}}, {})
             with mock.patch.object(ra, "came_back", return_value="it does not run"):
                 ra.bring_up(mesh, rec, [])
@@ -494,6 +494,16 @@ class Run(unittest.TestCase):
         ra.tell_cut(mesh, rec, "X")
         ra.nudge(mesh, rec, "X")
         self.assertEqual(mesh.reopens, [False, False])
+
+    def test_the_end_of_a_run_starts_no_route_that_is_down(self):
+        mesh = self.fake({"ROUTE": {"at": "a", "status": "parked"}})
+        rec = {"id": "i", "at": "t", "started": 1, "done": False, "lanes": {}, "warnings": []}
+        ra.finish(mesh, rec, None, None)
+        self.assertEqual(([to for to, _ in mesh.sent], mesh.reopens), (["ROUTE"], [False]))
+
+    def test_a_failed_start_in_another_session_is_not_this_lanes(self):
+        self.fake({"X": {"at": "b", "launchPending": True, "session_id": "s2"}})
+        self.assertEqual([ra.start_failed("X", lane(session_id=s)) for s in ("s1", "s2")], [False, True])
 
     def test_a_wake_that_failed_is_named_when_the_next_run_leaves_the_lane(self):
         mesh = self.fake({"X": {"at": "a"}}, unread=1)

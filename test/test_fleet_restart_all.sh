@@ -265,6 +265,16 @@ t "as a new side run, since ROUTE's stop ended the old one" test -n "$relay0" -a
 "$FLEET" relay stop >/dev/null 2>&1
 eq "the session of the schedule was never touched" "$bg0" "$(tm list-panes -s -t "=$FLEET_TMUX_SESSION-bg" -F '#{pane_pid} #{pane_dead}')"
 
+# ---- a person runs it while ROUTE is stopped: the news of each desk and of the end waits in its inbox and starts nobody
+for n in $DESKS $OK $LEFT FAILR; do talk "$n" none; done
+run "$FLEET" stop ROUTE; t "a person stopped ROUTE" down ROUTE
+r0=$(starts ROUTE) d0=$(starts DECIDE) e0=$(lines ROUTE 'restart --all is over') k0=$(lines ROUTE 'desk restart of DECIDE done')
+run "$FLEET" restart --all --wait 5 --no-proof
+eq "control: DECIDE was restarted" "$((d0 + 1))" "$(starts DECIDE)" || said
+eq "ROUTE has the news of DECIDE" "$((k0 + 1))" "$(lines ROUTE 'desk restart of DECIDE done')"
+eq "and of the end" "$((e0 + 1))" "$(lines ROUTE 'restart --all is over')"
+eq "ROUTE was not started" "$r0" "$(starts ROUTE)"; t "ROUTE stays down" down ROUTE
+
 one_session ACT; one_session DECIDE
 [ "$FAILS" = 0 ] && echo "OK all" || echo "$FAILS FAILED"
 [ "$FAILS" = 0 ]
