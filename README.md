@@ -845,6 +845,8 @@ Every rule must hold, and all are asked again right before the paste and right b
 
 If something changes after the paste, Enter is not sent and only the kit's own `/compact` is taken out of the box. While the compact runs, a park, a move and the goal re-arm wait. The compaction loop check and `fleet tick`'s idle time leave these compacts out.
 
+Tried on real sessions of Claude, Codex, agy and OpenCode v1: each kept its goal and what it knew. **Not tried on a real session:** Kiro (its records come from the park compact's own tests) and OpenCode v2 (tests only).
+
 ### Compaction loop
 
 A lane whose context fills up again right after each compaction burns tokens and gets nowhere (#975). `fleet tick` and the schedule's `tick-hooks` job (every 2 minutes) look at every live worker lane:
