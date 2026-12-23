@@ -2005,6 +2005,11 @@ cmd_launch() {
   fi
   # Each lane gets its own goal file path, so strip an inherited value before applying the lane environment.
   local strip="$STRIP FLEET_GOAL_FILE FLEET_LIFECYCLE_LOCK FLEET_MOVE_STAGE FLEET_MOVE_RESUME"
+  # issue #920: a desk's settings env (its short skills listing, its advisor switch) is in the env of the commands it runs,
+  # and an ACP lane starts from its launcher's env, so a lane a desk launches would inherit that desk's trim
+  if [ "$transport" = acp ]; then
+    case ${FLEET_ROLE:-} in route|decide|auth|outbox|inbox) strip="$strip SLASH_COMMAND_TOOL_CHAR_BUDGET CLAUDE_CODE_DISABLE_ADVISOR_TOOL" ;; esac
+  fi
   [ "$cli" != claude ] || strip="$strip $CLAUDE_CRED_STRIP"  # issue #875
   for k in ${FLEET_STRIP_EXTRA:-}; do
     valid_env_name "$k" || die "FLEET_STRIP_EXTRA: not an env var name: $k"
@@ -2114,10 +2119,11 @@ cmd_launch() {
           | (if kept("skills") then del(.env.SLASH_COMMAND_TOOL_CHAR_BUDGET) else . end)') \
           || die "could not apply [keep_tools] to the lane settings"
       fi
-      # issue #920: an --env value for the desk's advisor switch or skills budget wins: the settings env would beat it
+      # issue #920: a lane env value (--env, stored or the prelaunch hook's) for the advisor switch or skills budget wins,
+      # so it goes in the settings env: that beats the process env, and the user's and project's settings files
       for i in ${ENVK[@]+"${!ENVK[@]}"}; do
         case ${ENVK[$i]} in CLAUDE_CODE_DISABLE_ADVISOR_TOOL|SLASH_COMMAND_TOOL_CHAR_BUDGET)
-          rsetjson=$(printf '%s' "$rsetjson" | jq --arg k "${ENVK[$i]}" 'del(.env[$k])') || die "could not apply --env ${ENVK[$i]}" ;;
+          rsetjson=$(printf '%s' "$rsetjson" | jq --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '.env[$k] = $v') || die "could not apply --env ${ENVK[$i]}" ;;
         esac
       done
       # Only Claude Code's managed settings rank above --settings; one that lifts the cap refuses the launch (#704).

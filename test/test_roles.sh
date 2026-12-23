@@ -435,12 +435,19 @@ t "#920 control: [mcp_deny] decide leaves ROUTE's settings alone" bash -c 'print
 printf '%s\n' '[mcp_deny]' 'decide = ["plugin:fleet:fleet"]' > "$rf920"
 t "#920 [mcp_deny] refuses the fleet's own server (roles check exit 1)" bash -c '! python3 "$1/lib/fleet_roles.py" check' _ "$ROOT"
 t "#920 a refused [mcp_deny] entry is ignored: DECIDE keeps the fleet server" bash -c 'printf "%s\n" "$1" | awk "/^## settings /{f=1; next} f && /^\\{/{p=1} p{print} p && /^\\}/{exit}" | jq -e "has(\"deniedMcpServers\") | not"' _ "$(dry --cli claude --dir "$T" N1 desk)"
-# a settings env block beats the process env, so a launch --env must take the desk's own value out of the settings
+# a settings env block beats the process env, so a launch --env goes into the lane settings, over the desk's own value
 out=$(dry --cli claude --role outbox --dir "$T" --env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0 --env SLASH_COMMAND_TOOL_CHAR_BUDGET=9000 N1 desk)
-t "#920 --env beats the desk's advisor switch and skills budget: out of the settings" set_ok "$out" '.env|has("CLAUDE_CODE_DISABLE_ADVISOR_TOOL") or has("SLASH_COMMAND_TOOL_CHAR_BUDGET")|not'
-t "#920 --env: the value given is exported" has "$out" 'SLASH_COMMAND_TOOL_CHAR_BUDGET=9000'
+t "#920 --env beats the desk's advisor switch and skills budget in the settings" set_ok "$out" '.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL == "0" and .env.SLASH_COMMAND_TOOL_CHAR_BUDGET == "9000"'
+t "#920 --env: the budget given is exported" has "$out" 'export SLASH_COMMAND_TOOL_CHAR_BUDGET=9000'
+t "#920 --env: the advisor value given is exported" has "$out" 'export CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0'
+t "#920 --env beats DECIDE's advisor switch too" set_ok "$(dry --cli claude --role decide --dir "$T" --env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0 N1 desk)" '.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL == "0"'
+# the settings env reaches the commands a desk runs: an ACP lane it launches starts from that env, so it is unset there
+strips() { printf '%s\n' "$1" | grep '^unset CLAUDE_CODE_CHILD_SESSION ' | grep -q 'SLASH_COMMAND_TOOL_CHAR_BUDGET CLAUDE_CODE_DISABLE_ADVISOR_TOOL'; }
+acp_dry() { FLEET_ROLE=$1 dry --cli claude --transport acp --dir "$T" N1 prompt "$T/prompt.txt"; }
+t "#920 an ACP lane ROUTE launches drops ROUTE's own skills budget and advisor switch" strips "$(acp_dry route)"
+t "#920 control: an ACP lane launched from a plain shell keeps the box's own values" bash -c 'printf "%s\n" "$1" | grep "^unset CLAUDE_CODE_CHILD_SESSION " | grep -vq SLASH_COMMAND' _ "$(acp_dry '')"
 out=$(dry --cli claude --role outbox --dir "$T" --env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0 N1 desk)
-t "#920 control: --env for one leaves the other in the settings" set_ok "$out" '.env.SLASH_COMMAND_TOOL_CHAR_BUDGET == "3000" and (.env|has("CLAUDE_CODE_DISABLE_ADVISOR_TOOL")|not)'
+t "#920 control: --env for one leaves the other in the settings" set_ok "$out" '.env.SLASH_COMMAND_TOOL_CHAR_BUDGET == "3000" and .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL == "0"'
 # ---- [keep_tools]: roles.toml brings back what the kit leaves out of one Claude desk
 printf '%s\n' '[keep_tools]' 'outbox = ["Agent", "advisor", "skills", "Workflow"]' > "$rf920"
 t "#920 [keep_tools] is a valid table (roles check exit 0)" python3 "$ROOT/lib/fleet_roles.py" check
