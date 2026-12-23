@@ -307,7 +307,7 @@ class Compacts(Case):
         self.assertEqual(self.cmd("tick"), (0, ""))
         self.assertEqual(self.typed(f), [])
 
-    def test_text_that_could_not_be_cleared_is_cleared_by_the_next_run(self):
+    def test_text_that_shows_after_the_last_look_is_cleared_by_the_next_run(self):
         f = self.ready(stub="edit")
         pane = self.box.roster()["idle"]["pane"]
         shown = lambda: "/compact" in self.box.tmux("capture-pane", "-p", "-t", pane)  # noqa: E731
@@ -320,7 +320,7 @@ class Compacts(Case):
                 self.box.tmux("send-keys", "-t", pane, "-l", "/compact")
                 self.wait(shown, "the text")
                 return False, mesh.MAYBE_SENT if maybe else "tmux: timeout after 15s"
-            with mock.patch.object(mesh, "type_wake", typer), mock.patch.object(ic, "take_back", lambda pane: False), \
+            with mock.patch.object(mesh, "type_wake", typer), mock.patch.object(ic, "take_back", lambda pane: True), \
                     mock.patch.dict(os.environ, {"FLEET_IDLE_COMPACT_WAIT": "1"}):
                 self.assertTrue(ic.compact("idle", (2700, 100000))[0])
             self.assertTrue(shown())
@@ -342,6 +342,21 @@ class Compacts(Case):
             self.assertIn("not confirmed", ic.compact("idle", (2700, 100000))[1])
         self.assertGreaterEqual(ic.facts()["idle"]["lastActive"], int(at[0]) - 1)
 
+    def test_work_and_then_the_compact_is_no_idle_time(self):
+        f = self.ready()
+        at = []
+
+        def press(pane):
+            at.append(time.time() + 0.1)
+            self.add(f, rows_of("claude", at[0]))
+            self.wait(lambda: time.time() > int(at[0]) + 1.1, "a later second")
+            self.box.tmux("send-keys", "-t", pane, "-l", "/compact")
+            self.box.tmux("send-keys", "-t", pane, "Enter")
+        with self.unclear(press):
+            self.assertIn("idle: compacted", ic.compact("idle", (2700, 100000))[1])
+        self.status(self.box.roster()["idle"]["session_id"], "idle", 0)
+        self.assertGreaterEqual(ic.facts()["idle"]["lastActive"], int(at[0]))
+
     def test_an_outbox_that_cannot_be_read(self):
         f = self.ready()
         d = os.path.join(mesh.state_dir(), "outbox")
@@ -349,6 +364,9 @@ class Compacts(Case):
         with open(os.path.join(d, "holds.json"), "w") as fh:
             fh.write("{")
         rc, out = self.cmd("tick")
+        self.assertEqual((rc, out.count("\n")), (1, 1), out)
+        self.assertIn("FAIL idle-compact: ", out)
+        rc, out = self.cmd("--dry-run")
         self.assertEqual((rc, out.count("\n")), (1, 1), out)
         self.assertIn("FAIL idle-compact: ", out)
         self.assertEqual(self.typed(f), [])

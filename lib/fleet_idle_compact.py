@@ -840,8 +840,10 @@ def _compact(name, limits):
         if not asked or asked[0]:  # refused before a key went: it may be tried again
             write_record(name, old or {"session_id": entry["session_id"]})
             return False, "%s: %s" % (name, why)
-        left = entry.get("cli") != "opencode" and not take_back(entry["pane"])
-        rec.update(result="not sent: %s" % why, compacts=ran, left=left)
+        typed = entry.get("cli") != "opencode"
+        if typed:
+            take_back(entry["pane"])
+        rec.update(result="not sent: %s" % why, compacts=ran, left=typed)  # a slow pane may draw it later still
         write_record(name, rec)
         return True, "%s: %s" % (name, rec["result"])
     poll = mesh._env_float("FLEET_IDLE_COMPACT_POLL", 1)
@@ -876,8 +878,11 @@ def _compact(name, limits):
         got = read_session(entry, facts().get(name) or {})
     except (OSError, ValueError, subprocess.SubprocessError):
         got = None
-    if got and got["work"] > max(began, got["compact"]):
-        rec["quiet"] = int(got["work"]) - 1  # real work came while we watched: from there on the clock is its own
+    if got and got["work"] > began:  # real work came while we watched
+        if got["work"] > got["compact"]:
+            rec["quiet"] = int(got["work"]) - 1  # from there on the clock is its own
+        else:
+            rec["lastActive"] = int(got["work"])
     if entry.get("cli") == "opencode":
         rec["owes"] = True
         write_record(name, rec)
@@ -951,6 +956,14 @@ def dry_run(as_json=False):
     return 0
 
 
+def one_line(run, *args):
+    try:
+        return run(*args)
+    except Exception as e:  # noqa: BLE001  fleet_outbox has its own error class; any error is one line
+        print("FAIL idle-compact: %s" % (str(e) or e.__class__.__name__)[:300])
+        return 1
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="fleet idle-compact", description="Compact idle desks and lanes (issue #1062).")
     ap.add_argument("cmd", nargs="?", choices=("tick",))
@@ -958,7 +971,7 @@ def main(argv):
     ap.add_argument("--json", action="store_true")
     o = ap.parse_args(argv)
     if o.dry_run:
-        return dry_run(o.json)
+        return one_line(dry_run, o.json)
     if o.cmd != "tick":
         ap.error("--dry-run, or tick (the schedule's)")
     if os.environ.get("FLEET_ROLE", "") not in ("", "route"):
@@ -973,11 +986,7 @@ def main(argv):
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)  # one session at a time in the whole fleet
         except OSError:
             return 0
-        try:
-            return tick()
-        except Exception as e:  # noqa: BLE001  fleet_outbox has its own error class; any error is one line
-            print("FAIL idle-compact: %s" % (str(e) or e.__class__.__name__)[:300])
-            return 1
+        return one_line(tick)
 
 
 if __name__ == "__main__":
