@@ -80,9 +80,9 @@ class Base(unittest.TestCase):
         """A wake and a reopen that only count. Everything before them in deliver() is the real thing."""
         real = mesh.wake
 
-        def wake(frm, to, text, entry):
+        def wake(frm, to, text, entry, line=""):
             if fp.on():  # the real one must turn itself off
-                return real(frm, to, text, entry)
+                return real(frm, to, text, entry, line)
             self.wakes.append(to)
             return "typed", True, "ok"
 
