@@ -202,6 +202,9 @@ desks/<DESK>.resume-prompt.txt  the resume prompt fleet desks restart passes whe
                        (issue #970): the re-arm prompt, when there is one, then the line to invoke the desk skill again
 compact-loop/<name>.json  the compaction-loop check's state for one lane (issue #975): {ident: "SID LAUNCH-EPOCH", seen | updated,
                        episode: {at, streak, context, point, window, first, stopped, how, told: [ROUTE, DECIDE]}}; .lock: one check at a time
+idle-compact/<name>.json  the last idle compact tried on one lane (issue #1062): {session_id, work (epoch of the last real work it
+                        was tried after), at, context, lastActive, quiet (until then the session's clock moved because of the
+                        compact), result, compacts: [[from, to], ...] (left out of the compaction-loop check)}; .lock: one run at a time
 log/fleet.log          one line per launch/exit/delivery
 wake.json              {"<NAME>": ISO of the last roles.toml cron wake, "_expiry_checked": ISO, "_expiry_set": [what is due and was woken for]} (issue #143,
                        lib/fleet_tick_hooks.py)
@@ -5287,6 +5290,7 @@ fleet schedule ensure            start unless it runs, was stopped or must wait 
 - One loop per state dir and one run per job at a time (flock). It starts again by itself after a crash and when the kit's code
   changed.
 - `pr-poll` starts once the round's sync has ended or has run for 60 s.
+- `idle-compact` (#1062) runs `fleet idle-compact tick` every 120 s, time limit 1200 s, and only exists (due, `status`) while roles.toml `[idle_compact]` names a time. `fleet-lifecycle compact-state NAME [base]` prints `{count, fails, why}`, the CLI's own compact records. Env for tests: `FLEET_IDLE_COMPACT_POLL`, `FLEET_IDLE_COMPACT_WAIT` (600), `FLEET_IDLE_COMPACT_TAKE_BACK` (3).
 - `tick-hooks` (#787) runs `fleet tick --hooks-only` every 120 s, time limit 1800 s (240 s per parked desk its wake reopens). A box
   on an older kit gets it with no step of its own: the loop starts again on new kit code (`fleet update`, a pull) and reads the
   new job list.

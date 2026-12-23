@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+"""Issue #1062: fleet idle-compact. Real tmux panes on a private server, stub CLIs (stubs/compactor) and made-up
+transcripts. ready() makes a lane that IS compacted; each skip test changes one thing about it, so it goes red when its
+rule is taken out."""
+import contextlib
+import fcntl
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from compact_loop_box import Box, jsonl  # noqa: E402
+
+KIT = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(KIT, "lib"))
+import fleet_compact_loop as cl  # noqa: E402
+import fleet_idle_compact as ic  # noqa: E402
+import fleet_mesh as mesh  # noqa: E402
+import fleet_move  # noqa: E402
+import fleet_pause  # noqa: E402
+import fleet_roles as roles  # noqa: E402
+import fleet_schedule as sch  # noqa: E402
+
+COMPACTOR = os.path.join(HERE, "stubs", "compactor")
+ON = '[idle_compact]\nworker = "45m"\n'
+HOURS2 = 7200
+
+
+def iso(at):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+
+
+def rows_of(cli, at, tokens=150000, command="make test", text="do it"):
+    """A prompt, one tool call and the context size, in the CLI's own transcript shape."""
+    t = iso(at)
+    if cli == "claude":
+        return [{"type": "user", "timestamp": t, "message": {"role": "user", "content": text}},
+                {"type": "assistant", "timestamp": t, "message": {
+                    "role": "assistant", "usage": {"input_tokens": 10, "cache_read_input_tokens": tokens - 10},
+                    "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": command}}]}},
+                {"type": "user", "timestamp": t, "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}]
+    if cli == "codex":
+        return [{"type": "event_msg", "timestamp": t, "payload": {"type": "task_started"}},
+                {"type": "event_msg", "timestamp": t, "payload": {"type": "user_message", "message": text}},
+                {"type": "response_item", "timestamp": t, "payload": {
+                    "type": "function_call", "name": "shell", "arguments": json.dumps({"command": command}), "call_id": "c"}},
+                {"type": "event_msg", "timestamp": t, "payload": {"type": "token_count", "info": {
+                    "last_token_usage": {"input_tokens": tokens}}}},
+                {"type": "event_msg", "timestamp": t, "payload": {"type": "task_complete"}}]
+    if cli == "kiro":
+        return [{"timestamp": t, "payload": p} for p in (
+            {"type": "turn_start"}, {"type": "user", "content": [{"type": "text", "text": text}]},
+            {"type": "tool_call", "toolName": "shell", "args": {"command": command}, "toolCallId": "k"},
+            {"type": "session_metadata", "key": "contextUsage", "value": {"usagePercentage": tokens / 2000.0}},
+            {"type": "turn_end"})]
+    return [{"type": "USER_INPUT", "created_at": t, "status": "DONE", "content": "<USER_REQUEST>\n%s\n</USER_REQUEST>" % text},
+            {"type": "PLANNER_RESPONSE", "created_at": t, "status": "DONE", "content": "",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": command}}]},
+            {"type": "PLANNER_RESPONSE", "created_at": t, "status": "DONE", "content": "done", "input_tokens": 1000,
+             "cache_read_tokens": tokens - 1000}]
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.box = Box()
+        self.addCleanup(self.box.close)
+        self.box.env.update(FLEET_IDLE_COMPACT_POLL="0.1", FLEET_IDLE_COMPACT_WAIT="20", FLEET_WAKE_SPAWN="0",
+                            FLEET_GOAL_REARM_SPAWN="0", FLEET_RESUME_DIALOG_AFTER="0", FLEET_DESK_GOAL="",
+                            FLEET_IDLE_COMPACT_TAKE_BACK="1", FLEET_GOAL_REARM_SETTLE="0")
+        env = mock.patch.dict(os.environ, self.box.env, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        self.setting(ON)
+
+    def setting(self, text):
+        with open(self.box.roles, "w") as fh:
+            fh.write(text)
+
+    def transcript(self, cli, sid):
+        b = self.box.root
+        return {"claude": os.path.join(b, "claude", "projects", "p", sid + ".jsonl"),
+                "codex": os.path.join(b, "codex", "sessions", "2026", "rollout-x-%s.jsonl" % sid),
+                "kiro": os.path.join(b, "kiro", "sessions", "w", sid, "messages.jsonl"),
+                "agy": os.path.join(b, "agy", "antigravity-cli", "brain", sid, ".system_generated", "logs",
+                                    "transcript.jsonl")}[cli]
+
+    def ready(self, name="idle", cli="claude", stub=None, ago=HOURS2, saved=3600, **kw):
+        """A lane whose last work is AGO seconds back and whose goal file was written SAVED seconds back."""
+        role = kw.pop("role", "worker")
+        sid = "%08d-0000-4000-8000-000000000000" % (len(self.box.roster()) + 1)
+        f = self.transcript(cli, sid)
+        jsonl(f, rows_of(cli, time.time() - ago, **kw))
+        os.utime(f, (time.time() - ago,) * 2)
+        goal = os.path.join(self.box.work, name + ".goal.json")
+        with open(goal, "w") as fh:
+            fh.write("{}")
+        os.utime(goal, (time.time() - saved,) * 2)
+        self.box.lane(name, cli, sid, role=role, goalFile=goal)
+        # the lane's own launch script, with the stub in place of its CLI
+        script = os.path.join(self.box.state, "launch", name + ".sh")
+        with open(script, "w") as fh:
+            fh.write("exec python3 '%s' %s '%s'\n" % (COMPACTOR, stub or cli, f))
+        pane = self.box.roster()[name]["pane"]
+        self.box.tmux("respawn-pane", "-k", "-t", pane, "bash '%s'" % script)
+        self.wait(lambda: ">" in self.box.tmux("capture-pane", "-p", "-t", pane), "the stub's prompt")
+        if cli == "claude":
+            self.status(sid, "idle", ago)
+        return f
+
+    def status(self, sid, st, ago):
+        d = os.path.join(self.box.root, "claude", "sessions")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "%s.json" % sid[:8]), "w") as fh:
+            json.dump({"sessionId": sid, "pid": os.getpid(), "status": st,
+                       "statusUpdatedAt": int((time.time() - ago) * 1000)}, fh)
+
+    def wait(self, cond, what, bound=20):
+        end = time.time() + bound
+        while not cond():
+            self.assertLess(time.time(), end, "timed out waiting for " + what)
+            time.sleep(0.05)
+
+    def cmd(self, *args):
+        p = subprocess.run([os.path.join(KIT, "bin", "fleet"), "idle-compact"] + list(args), env=dict(os.environ),
+                           capture_output=True, text=True, timeout=120)
+        self.assertNotIn("Traceback", p.stderr)
+        return p.returncode, p.stdout + p.stderr
+
+    def why(self, name="idle"):
+        rc, out = self.cmd("--dry-run", "--json")
+        self.assertEqual(rc, 0, out)
+        return {r["name"]: r["why"] for r in json.loads(out)}[name]
+
+    def typed(self, f):
+        try:
+            with open(f + ".typed") as fh:
+                return fh.read().split("\n")[:-1]
+        except OSError:
+            return []
+
+    def put(self, rel, doc):
+        p = os.path.join(self.box.state, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as fh:
+            fh.write(doc if isinstance(doc, str) else json.dumps(doc))
+        return p
+
+    def unread(self, name="idle"):
+        with open(os.path.join(self.box.state, "inbox", name + ".jsonl"), "a") as fh:
+            fh.write(json.dumps({"from": "ROUTE", "to": name, "text": "new work", "at": iso(time.time())}) + "\n")
+
+    def add(self, f, rows):
+        at = os.stat(f).st_mtime
+        with open(f, "a") as fh:
+            for r in rows:
+                fh.write(json.dumps(r) + "\n")
+        os.utime(f, (at, at))
+
+
+class Off(Case):
+    def test_absent_setting_does_nothing(self):
+        f = self.ready()
+        for text in ("", '[idle_compact_min_context]\ndefault = 20000\n', '[idle_compact]\nworker = "off"\n',
+                     '[idle_compact]\nroute = "45m"\n'):
+            self.setting(text)
+            rc, out = self.cmd("tick")
+            self.assertEqual((rc, out), (0, ""), text)
+            self.assertIn("off: roles.toml [idle_compact] names no time", self.why())
+        self.assertEqual(self.typed(f), [])
+        self.setting("")
+        self.assertFalse(sch.wanted("idle-compact"))
+        self.assertFalse(sch.due("idle-compact", time.time() + 1e6))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sch.main(["status"])
+        self.assertIn("tick-hooks", out.getvalue())
+        self.assertNotIn("idle-compact", out.getvalue())
+        self.assertEqual(roles.idle_compact_roles(), [])
+
+    def test_absent_leaves_no_folder(self):
+        self.ready()
+        self.setting("")
+        self.cmd("tick")
+        self.assertFalse(os.path.exists(os.path.join(self.box.state, "idle-compact")))
+
+    def test_the_schedule_runs_it_when_set(self):
+        self.assertTrue(sch.wanted("idle-compact"))
+        self.assertTrue(sch.due("idle-compact", time.time() + 1e6))
+
+    def test_bad_values_are_refused(self):
+        for bad in ('worker = "1m"', 'worker = 45', 'default = "45m"', 'nobody = "45m"'):
+            self.setting("[idle_compact]\n%s\n" % bad)
+            self.assertTrue(roles.load(warn=False)[2], bad)
+            self.assertEqual(roles.idle_compact_roles(), [], bad)
+        self.setting(ON + "[idle_compact_min_context]\nworker = 50000\ndefault = 90000\n")
+        self.assertIsNone(roles.load(warn=False)[2])
+        self.assertEqual(roles.idle_compact("worker"), (2700, 50000))
+        self.assertIsNone(roles.idle_compact("decide"))
+
+
+class Compacts(Case):
+    def run_one(self, cli):
+        f = self.ready(cli=cli)
+        self.assertIsNone(self.why())
+        self.assertEqual(self.typed(f), [], "a dry run typed")
+        rc, out = self.cmd("tick")
+        self.assertIn("OK idle-compact idle: compacted (context was 150,000 tokens)", out)
+        self.assertEqual(self.typed(f), ["/compact"])
+        # agy: its newest row is the checkpoint, which no reader calls an idle turn, so it is skipped before that
+        self.assertIn("can't tell whether a turn runs" if cli == "agy" else "already compacted since its last work", self.why())
+        self.assertEqual(self.cmd("tick"), (0, ""))
+        self.assertEqual(self.typed(f), ["/compact"])
+        self.assertFalse(mesh.lane_parking("idle"))
+        return f
+
+    def test_claude(self):
+        self.run_one("claude")
+
+    def test_codex(self):
+        self.run_one("codex")
+
+    def test_kiro(self):
+        self.run_one("kiro")
+
+    def test_agy(self):
+        self.run_one("agy")
+
+    def test_new_work_allows_the_next_one(self):
+        f = self.run_one("claude")
+        self.add(f, rows_of("claude", time.time() + 1))
+        with mock.patch.object(ic.time, "time", lambda real=time.time: real() + HOURS2):
+            os.utime(self.box.roster()["idle"]["goalFile"], (time.time() + 5,) * 2)
+            entry = self.box.roster()["idle"]
+            self.assertIsNone(ic.why_not("idle", entry, ic.facts()["idle"], (2700, 100000))[0])
+
+    def test_one_session_a_run(self):
+        a, b = self.ready("one"), self.ready("two")
+        self.cmd("tick")
+        self.assertEqual((self.typed(a), self.typed(b)), (["/compact"], []))
+        self.cmd("tick")
+        self.assertEqual((self.typed(a), self.typed(b)), (["/compact"], ["/compact"]))
+
+    def test_two_runs_at_once(self):
+        f = self.ready()
+        d = os.path.join(self.box.state, "idle-compact")
+        os.makedirs(d)
+        with open(os.path.join(d, ".lock"), "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            self.assertEqual(self.cmd("tick"), (0, ""))
+        self.assertEqual(self.typed(f), [])
+
+    def test_a_lane_may_not_run_it(self):
+        f = self.ready()
+        with mock.patch.dict(os.environ, FLEET_ROLE="worker"):
+            self.assertEqual(self.cmd("tick")[0], 1)
+        self.assertEqual(self.typed(f), [])
+
+    def test_failed_compact_is_not_tried_again(self):
+        f = self.ready(stub="claudefail")
+        self.assertIn("WARN idle-compact idle: failed: ", self.cmd("tick")[1])
+        self.assertIn("already tried since its last work (failed", self.why())
+        self.cmd("tick")
+        self.assertEqual(self.typed(f), ["/compact"])
+
+    def test_compact_that_never_ends(self):
+        f = self.ready(stub="never")
+        with mock.patch.dict(os.environ, FLEET_IDLE_COMPACT_WAIT="1"):
+            self.assertIn("WARN idle-compact idle: not confirmed", self.cmd("tick")[1])
+            self.assertIn("already tried", self.why())
+            self.cmd("tick")
+        self.assertEqual(self.typed(f), ["/compact"])
+        self.assertFalse(mesh.lane_parking("idle"))
+
+    def test_killed_half_way_is_not_tried_again(self):
+        f = self.ready(stub="never")
+        p = subprocess.Popen([sys.executable, os.path.join(KIT, "lib", "fleet_idle_compact.py"), "tick"],
+                             env=dict(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.wait(lambda: self.typed(f), "the typed /compact")
+        self.assertTrue(mesh.lane_parking("idle"), "the lane is not marked while it compacts")
+        p.kill()
+        p.wait()
+        self.assertFalse(mesh.lane_parking("idle"), "a killed run holds the lane")
+        self.assertIn("already tried since its last work (did not finish)", self.why())
+
+    def test_tick_still_sees_an_idle_lane(self):
+        """codex: its transcript's mtime is its activity, and the compact moves it."""
+        f = self.ready(cli="codex")
+        was = ic.facts()["idle"]["lastActive"]
+        self.cmd("tick")
+        self.assertGreater(os.stat(f).st_mtime, was + 3600)
+        self.assertEqual(ic.facts()["idle"]["lastActive"], was)
+        end = ic.record("idle", self.box.roster()["idle"]["session_id"])["quiet"]
+        os.utime(f, (end + 5, end + 5))  # real work after it counts again
+        self.assertEqual(ic.facts()["idle"]["lastActive"], int(end + 5))
+
+    def test_the_loop_check_leaves_ours_out(self):
+        f = self.ready(cli="codex")
+        self.cmd("tick")
+        lane = {"name": "idle", "session_id": self.box.roster()["idle"]["session_id"]}
+        events = list(cl.codex_events(f))
+        self.assertEqual(sum(e[0] == "compact" for e in events), 1)
+        self.assertEqual(sum(e[0] == "compact" for e in cl.not_ours(lane, events)), 0)
+        self.assertEqual(sum(e[0] == "compact" for e in cl.not_ours(dict(lane, session_id="other"), events)), 1)
+        self.assertEqual([e for e in cl.not_ours(lane, [("compact", time.time() + 60)])][0][0], "compact")
+
+
+class Skips(Case):
+    """One rule each, on a lane that is compacted without it."""
+
+    def setUp(self):
+        super().setUp()
+        self.f = self.ready()
+        self.sid = self.box.roster()["idle"]["session_id"]
+        self.assertIsNone(self.why())
+
+    def skipped(self, why):
+        self.assertIn(why, str(self.why()))
+        self.cmd("tick")
+        self.assertEqual(self.typed(self.f), [])
+
+    def test_other_cli(self):
+        self.box.patch("idle", cli="newcli")
+        self.skipped("newcli can't be compacted from outside")
+
+    def test_acp(self):
+        self.box.patch("idle", transport="acp")
+        self.skipped("an ACP lane")
+
+    def test_decide_without_the_steer(self):
+        e = dict(self.box.roster()["idle"], role="decide", cli="codex")
+        self.assertIn("no steer", str(ic.why_not("idle", e, ic.facts()["idle"], (2700, 100000))[0]))
+
+    def test_parked(self):
+        e = dict(self.box.roster()["idle"], status="parked")
+        self.assertIn("parked", ic.why_not("idle", e, ic.facts()["idle"], (2700, 100000))[0])
+
+    def test_paused(self):
+        self.put("pause.json", {"on": True, "since": iso(time.time()), "by": "human", "reason": "x", "phase": "paused",
+                                "told": []})
+        self.skipped("paused")
+
+    def test_held(self):
+        self.put("desks-off.json", {"IDLE": {}})
+        with mock.patch.object(ic.mesh, "hold_reason", lambda to, e: "a CLI move is in progress"):
+            self.assertIn("held: a CLI move", ic.why_not("idle", self.box.roster()["idle"], ic.facts()["idle"],
+                                                        (2700, 100000))[0])
+
+    def test_no_session_id(self):
+        self.box.patch("idle", session_id=None)
+        self.skipped("no live pane or session id")
+
+    def test_dead_pane(self):
+        self.box.tmux("kill-pane", "-t", self.box.roster()["idle"]["pane"])
+        self.skipped("no live pane")
+
+    def test_pane_of_another(self):
+        with mock.patch.object(ic.mesh, "not_own_pane", lambda n, e: "the pane is another lane's"):
+            self.assertIn("another lane's", ic.why_not("idle", self.box.roster()["idle"], ic.facts()["idle"],
+                                                      (2700, 100000))[0])
+
+    def test_being_parked(self):
+        self.put("parking/idle", "%d park\n" % os.getpid())
+        self.skipped("being parked")
+
+    def test_other_session(self):
+        self.put("../claude/sessions/%d.json" % os.getpid(), {"pid": os.getpid(), "sessionId": "another"})
+        self.box.patch("idle", pid=os.getpid())
+        self.skipped("runs another session")
+
+    def test_open_turn(self):
+        self.status(self.sid, "busy", HOURS2)
+        self.skipped("in the middle of a turn")
+
+    def test_dialog(self):
+        self.status(self.sid, "waiting", HOURS2)
+        self.skipped("a question or permission prompt is open")
+
+    def test_unknown_turn(self):
+        os.remove(os.path.join(self.box.root, "claude", "sessions", self.sid[:8] + ".json"))
+        self.skipped("can't tell whether a turn runs")
+
+    def test_background_command(self):
+        self.status(self.sid, "shell", HOURS2)
+        self.skipped("a background command or Monitor runs")
+
+    def test_unread(self):
+        self.unread()
+        self.skipped("unread messages")
+
+    def test_owed_goal(self):
+        with mock.patch.object(ic.mesh, "read_owed", lambda n: {"at": 1}):
+            self.assertIn("typed back", ic.why_not("idle", self.box.roster()["idle"], ic.facts()["idle"],
+                                                  (2700, 100000))[0])
+
+    def test_not_idle_long_enough(self):
+        self.status(self.sid, "idle", 600)
+        self.skipped("idle for 10m of 45m")
+
+    def test_transcript_says_newer_work(self):
+        self.add(self.f, rows_of("claude", time.time() - 600))
+        os.utime(self.box.roster()["idle"]["goalFile"])
+        self.skipped("idle for 10m of 45m")
+
+    def test_side_run(self):
+        for kind, scan, row in (("side", "scan_sides", {"lane": "idle"}), ("browser-job", "scan_browser", {"lane": "idle"}),
+                                ("publish", "_pushes", {}), ("move", "scan_commands", {}), ("command", "scan_commands", {})):
+            item = dict({"kind": kind, "name": "idle", "what": "busy with %s" % kind, "block": True}, **row)
+            got = (lambda *a, i=item: [i])
+            with mock.patch.object(fleet_pause, scan, got):
+                self.assertEqual(ic.why_not("idle", self.box.roster()["idle"], ic.facts()["idle"], (2700, 100000))[0],
+                                 "busy with %s" % kind)
+
+    def test_send_or_sign_in(self):
+        for scan, kind in (("scan_outbox", "send"), ("scan_auth", "sign-in"), ("scan_auth", "auth-lock"),
+                           ("scan_commands", "update"), ("scan_commands", "tmux-restart")):
+            with mock.patch.object(fleet_pause, scan,
+                                   lambda k=kind: [{"kind": k, "name": "x", "what": "a " + k, "block": True}]):
+                self.assertEqual(ic.fleet_wide(), "a " + kind)
+                ic.tick()
+        self.assertEqual(self.typed(self.f), [])
+        self.assertIsNone(ic.fleet_wide())
+
+    def test_compact_already_queued(self):
+        self.add(self.f, [{"type": "queue-operation", "operation": "enqueue", "content": "/compact",
+                           "timestamp": iso(time.time())}])
+        self.skipped("a compact is queued or running")
+
+    def test_unreadable_transcript(self):
+        with open(self.f, "w"):
+            pass
+        self.skipped("transcript can't be read")
+
+    def test_compacted_by_someone_else(self):
+        self.add(self.f, [{"type": "system", "subtype": "compact_boundary", "timestamp": iso(time.time() - 3000)}])
+        self.skipped("already compacted since its last work")
+
+    def test_context_unknown(self):
+        jsonl(self.f, rows_of("claude", time.time() - HOURS2)[:1])
+        self.skipped("context size can't be read")
+
+    def test_small_context(self):
+        self.setting(ON + "[idle_compact_min_context]\nworker = 160000\n")
+        self.skipped("context 150,000 tokens, under 160,000")
+
+    def test_state_not_saved(self):
+        os.utime(self.box.roster()["idle"]["goalFile"], (time.time() - HOURS2 - 600,) * 2)
+        self.skipped("older than its last work")
+        p = self.put("handoff/idle.md", "state")  # a handoff does as well
+        self.assertIsNone(self.why(), p)
+
+    def test_human_at_the_pane(self):
+        with mock.patch.object(ic.mesh, "human_active", lambda pane, quiet=None: quiet == 60):
+            self.assertIn("someone is at its pane", ic.why_not("idle", self.box.roster()["idle"], ic.facts()["idle"],
+                                                              (2700, 100000))[0])
+
+    def test_typed_text(self):
+        pane = self.box.roster()["idle"]["pane"]
+        self.box.tmux("send-keys", "-t", pane, "-l", "half a thought")
+        self.wait(lambda: "half a thought" in self.box.tmux("capture-pane", "-p", "-t", pane), "the draft")
+        self.skipped("text in its input box")
+        self.assertIn("half a thought", self.box.tmux("capture-pane", "-p", "-t", pane))
+
+    def test_screen_that_is_no_prompt(self):
+        self.box.tmux("copy-mode", "-t", self.box.roster()["idle"]["pane"])
+        self.skipped("copy mode")
+
+    def test_transcript_lost_before_the_count(self):
+        """Without a count from before, a compact could never be told from none: nothing is typed, nothing recorded."""
+        real = ic.lifecycle
+        with mock.patch.object(ic, "lifecycle", lambda *a: dict(count=-1, fails=0, why="") if a[0] == "compact-state"
+                               else real(*a)):
+            done, why = ic._compact("idle", (2700, 100000))
+        self.assertFalse(done, why)
+        self.assertIn("transcript can't be read", why)
+        self.assertEqual(self.typed(self.f), [])
+        self.assertFalse(os.path.exists(os.path.join(self.box.state, "idle-compact", "idle.json")))
+
+    def test_dry_run_presses_no_key(self):
+        """restart_idle answers agy's feedback survey with a key; a dry run only reports it."""
+        pressed = []
+        with mock.patch.object(ic.mesh, "_read_screen", lambda pane: ("\n".join(mesh.AGY_SURVEY), 0)), \
+                mock.patch.object(ic.mesh, "restart_idle", lambda *a: pressed.append(a) or (True, None)):
+            self.assertEqual(ic.look("%1", "idle", "agy", True), (False, mesh.AGY_SURVEY_WHY))
+            self.assertEqual(pressed, [])
+            self.assertEqual(ic.look("%1", "idle", "agy", False), (True, None))
+
+    def test_command_under_way(self):
+        with fleet_move.lane_lock("idle"):
+            tried, line = ic.compact("idle", (2700, 100000))
+        self.assertFalse(tried, line)
+        self.assertEqual(self.typed(self.f), [])
+
+
+class LastLook(Case):
+    """Something changes between the first look and the Enter."""
+
+    def setUp(self):
+        super().setUp()
+        self.f = self.ready(stub="edit")
+        self.pane = self.box.roster()["idle"]["pane"]
+
+    def screen(self):
+        return self.box.tmux("capture-pane", "-p", "-t", self.pane)
+
+    def test_message_before_the_paste(self):
+        real = mesh.type_wake
+
+        def late(*a, **k):
+            self.unread()
+            return real(*a, **k)
+        with mock.patch.object(mesh, "type_wake", late):
+            tried, line = ic.compact("idle", (2700, 100000))
+        self.assertEqual((tried, line), (False, "idle: unread messages"))
+        self.assertEqual(self.typed(self.f), [])
+        self.assertEqual(mesh.unread_count("idle"), 1)
+        self.assertNotIn("work", ic.record("idle", self.box.roster()["idle"]["session_id"]))
+
+    def after_paste(self, act):
+        real, hit = mesh._deliver_text, []
+
+        def late(pane, note, paste):
+            got = real(pane, note, paste)
+            self.wait(lambda: "/compact" in self.screen(), "the paste")
+            hit.append(act())
+            return got
+        with mock.patch.object(mesh, "_deliver_text", late):
+            got = ic.compact("idle", (2700, 100000))
+        self.assertEqual(len(hit), 1)
+        self.assertEqual(self.typed(self.f), [])
+        return got
+
+    def test_message_after_the_paste(self):
+        tried, line = self.after_paste(self.unread)
+        self.assertEqual((tried, line), (True, "idle: not sent: unread messages"))
+        self.assertNotIn("/compact", self.screen())
+        self.assertEqual(mesh.unread_count("idle"), 1)
+
+    def test_new_work_after_the_paste(self):
+        def work():
+            self.add(self.f, rows_of("claude", time.time() - 3000))
+            os.utime(self.box.roster()["idle"]["goalFile"])
+        self.assertIn("not sent: new work", self.after_paste(work)[1])
+
+    def test_a_key_after_the_paste(self):
+        def key():
+            self.box.tmux("send-keys", "-t", self.pane, "-l", " wait")
+            self.wait(lambda: "/compact wait" in self.screen(), "the key")
+        self.after_paste(key)
+        self.assertIn("/compact wait", self.screen(), "someone's own text was cleared")
+
+    def test_a_key_during_the_last_look(self):
+        real, n = ic.facts, []
+
+        def slow():
+            n.append(1)
+            if len(n) == 3:  # the first look, before the paste, before the Enter
+                self.box.tmux("send-keys", "-t", self.pane, "-l", " wait")
+                self.wait(lambda: "/compact wait" in self.screen(), "the key")
+            return real()
+        with mock.patch.object(ic, "facts", slow):
+            self.assertIn("something else was typed", ic.compact("idle", (2700, 100000))[1])
+        self.assertEqual(self.typed(self.f), [])
+
+
+class Kinds(unittest.TestCase):
+    def test_calls(self):
+        for want, tool, given in (
+                ("report", "mcp__fleet__peer_send", {"to": "ROUTE"}), ("report", "SendMessage", {}),
+                ("report", "Bash", {"command": 'fleet-goal check g.json && echo "GATE G1 PASS"'}),
+                ("work", "Bash", {"command": "make"}), ("work", "Bash", {"command": "echo x > notes.txt"}),
+                ("work", "Bash", {"command": 'echo "$(make)"'}), ("work", "Bash", {"command": "echo a & make"}),
+                ("work", "Edit", {"file_path": "a"}), ("work", "mcp__fleet__peer_inbox", {}),
+                ("desk-write", "Bash", {"command": 'fleet decisions desk answer Q1 "a"'}),
+                ("desk-write", "Bash", {"command": "bash /x/desk.sh take Q1 && fleet decisions queue --receipt"}),
+                ("desk-write", "Bash", {"command": 'fleet decisions queue input --shown R -- "1a"'}),
+                ("desk-read", "Bash", {"command": "fleet decisions ll"}),
+                ("desk-read", "Bash", {"command": "fleet decisions queue --receipt"}),
+                ("work", "Bash", {"command": "desk.sh open; make"}),
+                ("work", "shell", json.dumps({"command": ["bash", "-lc", "make"]}))):
+            self.assertEqual(ic.kind_of(tool, given), want, (tool, given))
+
+    def test_decide_has_to_write_after_what_came_in(self):
+        def saved(*events):
+            with mock.patch.dict(os.environ, FLEET_STATE="/nonexistent"):
+                return ic.is_saved("DECIDE", {"role": "decide", "goalFile": __file__}, ic.measure(events))
+        write = ("call", 20, "Bash", {"command": "desk.sh answer Q1 a"})
+        read = ("call", 30, "Bash", {"command": "fleet decisions ll"})
+        self.assertTrue(saved(("in", 10), write))
+        self.assertTrue(saved(("in", 10), write, read))
+        self.assertFalse(saved(("in", 10), read), "an answer DECIDE only looked at counts as saved")
+        self.assertFalse(saved(("in", 10), write, ("in", 25)))
+        self.assertFalse(saved(("in", 10), write, ("in", 25), read))
+
+    def test_what_the_kit_writes_is_no_work(self):
+        t = "2026-01-01T00:00:00Z"
+        rows = [{"type": "user", "timestamp": t, "message": {"content": x}} for x in (
+            "<command-name>/compact</command-name>", "<local-command-stdout>Compacted</local-command-stdout>")]
+        rows += [{"type": "user", "timestamp": t, "isCompactSummary": True, "message": {"content": "summary"}},
+                 {"type": "user", "timestamp": t, "isMeta": True, "message": {"content": "note"}}]
+        self.assertEqual(ic.measure(ic.claude(rows))["work"], 0)
+        self.assertGreater(ic.measure(ic.claude([{"type": "user", "timestamp": t, "message": {"content": "hi"}}]))["work"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

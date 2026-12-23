@@ -1,0 +1,599 @@
+#!/usr/bin/env python3
+"""Issue #1062: compact a desk or lane once after it sat idle, so its next turn does not re-send a large context.
+
+  fleet idle-compact --dry-run [--json]   every live session: would be compacted, or why not. Writes and types nothing.
+  fleet idle-compact tick                 the schedule's idle-compact job, every 2 minutes. At most one session a run.
+
+Off by default: only a role that roles.toml [idle_compact] names is ever looked at, and without one the schedule does
+not even start the job. The compact is the one a park does: the mesh's guarded typer (OpenCode v2: its own route), then
+the CLI's own record of a finished or failed compact.
+
+Every rule of why_not() has to hold, and holds again under the pane's lock right before the text goes in and before its
+Enter. "Work" is the last thing that came in (a prompt) or the last tool call, except calls that only report. The
+session's state counts as saved when its goal file or handoff was written after that. Other processes write the DECIDE
+desk's goal file too, so its time proves nothing there: DECIDE has to have run a desk command that writes (WRITES) after
+the last thing that came in, or have a newer handoff.
+
+One try per idle spell, whatever comes of it: $FLEET_STATE/idle-compact/NAME.json is written before anything is typed and
+holds until new work shows up. It also keeps when our compacts ran, so the compaction-loop check (#975) leaves them out,
+and the session's last activity before ours, so a compact does not make an idle session look active to fleet tick.
+
+A keep-warm turn could use the same rules and the same one-per-spell record; there is none here.
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import fleet_compact_loop as cl  # noqa: E402
+import fleet_mesh as mesh  # noqa: E402
+import fleet_pause as pause  # noqa: E402
+import fleet_roles as roles  # noqa: E402
+
+LIFECYCLE = os.path.join(os.path.dirname(HERE), "bin", "fleet-lifecycle")
+CLIS = ("claude", "codex", "opencode", "kiro", "agy")
+KIRO_WINDOW = 200000   # Kiro writes only a percentage. Its models have at least this window, so this never reads high
+HUMAN_QUIET = 60       # seconds without a key from someone looking at the pane
+WAIT = 600             # as park's COMPACT_WAIT
+SETTLE = 20            # seconds for the session to be back at its prompt after the compact
+# calls that only tell someone, or look: what they carry is on disk or in the other session already
+OUTGOING = re.compile(r"(?:^|__|[_.])(?:SendMessage|peer_send|peer_list|ToolSearch)$")
+QUIET = re.compile(r"^\s*(?:fleet-goal\s+(?:check|wait|would-wait|condition)\b|echo\b|true\b|cd\b|$)")
+DESK = re.compile(r"^\s*(?:(?:bash\s+)?\S*desk\.sh|\S*fleet\s+decisions(?:\s+desk)?)\s+(.*)$")
+WRITES = re.compile(r"^(?:queue\s+input|take|add|answer|elsewhere|amend|revise|overtaken|join|pick)\b")
+DESK_WRITE_TOOL = re.compile(r"(?:^|__|[_.])decision_(?:answer|open|revise)$")
+DESK_READ_TOOL = re.compile(r"(?:^|__|[_.])decision_(?:list|find)$")
+OWN_TEXT = re.compile(r"^\s*(?:<command-(?:name|message|args)>|<local-command-|/compact\b|Caveat: The messages below)")
+
+
+# ---------------------------------------------------------------- what a transcript says
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
+    return ""
+
+
+def table(v):
+    return v if isinstance(v, dict) else {}
+
+
+def claude(rows):
+    """("in", at) something came in, ("call", at, tool, input), ("context", tokens), ("compact", at): oldest first."""
+    for r in rows:
+        at = cl.epoch(r.get("timestamp") or 0)
+        if r.get("type") == "system" and r.get("subtype") == "compact_boundary":
+            yield "compact", at
+            continue
+        if r.get("type") == "queue-operation":
+            if r.get("operation") == "enqueue" and not OWN_TEXT.match(text_of(r.get("content"))):
+                yield "in", at
+            continue
+        if r.get("isSidechain") is True or r.get("isMeta") is True or r.get("isCompactSummary") is True:
+            continue
+        m = table(r.get("message"))
+        body = m.get("content")
+        blocks = [b for b in body if isinstance(b, dict)] if isinstance(body, list) else []
+        if r.get("type") == "assistant":
+            u = table(m.get("usage"))
+            used = sum(cl.num(u.get(k)) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+            if used:
+                yield "context", used
+            for b in blocks:
+                if b.get("type") == "tool_use":
+                    yield "call", at, b.get("name"), b.get("input")
+        elif r.get("type") == "user" and not any(b.get("type") == "tool_result" for b in blocks) \
+                and not OWN_TEXT.match(text_of(body)):
+            yield "in", at
+
+
+def codex(rows):
+    for r in rows:
+        at, p = cl.epoch(r.get("timestamp") or 0), table(r.get("payload"))
+        t = p.get("type")
+        if r.get("type") == "compacted":
+            yield "compact", at
+        elif t in ("function_call", "custom_tool_call", "local_shell_call"):
+            yield "call", at, p.get("name"), p.get("arguments") or p.get("input") or p.get("action")
+        elif t == "user_message" and not OWN_TEXT.match(str(p.get("message") or "")):
+            yield "in", at
+        elif t == "token_count":
+            used = cl.num(table(table(p.get("info")).get("last_token_usage")).get("input_tokens"))
+            if used:
+                yield "context", used
+
+
+def kiro(rows):
+    for r in rows:
+        at, p = cl.epoch(r.get("timestamp") or 0), table(r.get("payload"))
+        t = p.get("type")
+        if t == "tombstone" and p.get("kind") == "summarization":
+            yield "compact", at
+        elif t == "tool_call":
+            yield "call", at, p.get("toolName"), p.get("args")
+        elif t == "user" and not OWN_TEXT.match(text_of(p.get("content"))):
+            yield "in", at
+        elif t == "session_metadata" and p.get("key") == "contextUsage":
+            used = cl.num(table(p.get("value")).get("usagePercentage"))
+            if used:
+                yield "context", int(used * KIRO_WINDOW / 100)
+
+
+def agy(rows):
+    for r in rows:
+        at, content = cl.epoch(r.get("created_at") or 0), text_of(r.get("content"))
+        if r.get("type") == "CHECKPOINT":
+            if content.startswith("# Resuming from a compaction"):
+                yield "compact", at
+        elif r.get("type") == "USER_INPUT":
+            if not OWN_TEXT.match(re.sub(r"^\s*<USER_REQUEST>\s*", "", content)):
+                yield "in", at
+        elif r.get("type") == "PLANNER_RESPONSE":
+            used = cl.num(r.get("input_tokens")) + cl.num(r.get("cache_read_tokens"))
+            if used:
+                yield "context", used
+            for c in r.get("tool_calls") or []:
+                yield "call", at, table(c).get("name"), table(c).get("args")
+
+
+def opencode(messages):
+    for m in messages:
+        info = table(table(m).get("info"))
+        clock = table(info.get("time"))
+        at = cl.epoch(clock.get("created") or 0)
+        parts = [p for p in table(m).get("parts") or [] if isinstance(p, dict)]
+        if info.get("role") == "user":
+            if not any(p.get("type") == "compaction" for p in parts):
+                yield "in", at
+        elif info.get("role") != "assistant":
+            continue
+        elif info.get("summary") is True:
+            if clock.get("completed") and not info.get("error"):
+                yield "compact", cl.epoch(clock["completed"])
+        else:
+            if cl.opencode_used(info):
+                yield "context", cl.opencode_used(info)
+            for p in parts:
+                if p.get("type") == "tool":
+                    s = table(p.get("state"))
+                    yield "call", cl.epoch(table(s.get("time")).get("start") or clock.get("created") or 0), \
+                        p.get("tool") or p.get("name"), s.get("input")
+
+
+READERS = {"claude": claude, "codex": codex, "kiro": kiro, "agy": agy}
+
+
+def command_of(given):
+    if isinstance(given, str):
+        try:
+            given = json.loads(given)
+        except ValueError:
+            return given
+    if isinstance(given, dict):
+        c = given.get("command") or given.get("cmd") or given.get("CommandLine") or ""
+        return " ".join(map(str, c)) if isinstance(c, list) else str(c)
+    return ""
+
+
+def kind_of(tool, given):
+    """What a call means for "is the state saved": "report" nothing new; "desk-write" and "desk-read" the decisions
+    desk's own commands; else "work". A command is judged by its parts, and one odd part makes all of it work."""
+    if OUTGOING.search(str(tool)):
+        return "report"
+    if DESK_WRITE_TOOL.search(str(tool)):
+        return "desk-write"
+    if DESK_READ_TOOL.search(str(tool)):
+        return "desk-read"
+    c = command_of(given)
+    if not c.strip():
+        return "work"
+    quoted = re.sub(r"'[^']*'", "''", c)
+    if "$(" in quoted or "`" in quoted:  # these run inside double quotes too
+        return "work"
+    bare = re.sub(r'"(?:[^"\\]|\\.)*"', '""', quoted)
+    if re.search(r"[<>]|(?<!&)&(?!&)", bare):  # a redirect or a background job
+        return "work"
+    seen = set()
+    for part in re.split(r"&&|\|\||[;|\n]", bare):
+        desk = DESK.match(part)
+        if desk:
+            seen.add("desk-write" if WRITES.match(desk.group(1)) else "desk-read")
+        elif not QUIET.match(part):
+            return "work"
+    return "desk-write" if "desk-write" in seen else "desk-read" if seen else "report"
+
+
+def measure(events):
+    """Epochs of the last work, of the last thing DECIDE has to write down (`owed`: work that is no desk command), of its
+    last desk command that writes, and of the last compact; the tokens in the context: 0 right after a compact, None when
+    nothing said it."""
+    out = {"work": 0.0, "owed": 0.0, "desk": 0.0, "compact": 0.0, "context": None}
+    for e in events:
+        if e[0] == "context":
+            out["context"] = e[1]
+            continue
+        if e[0] == "compact":
+            out["compact"], out["context"] = max(out["compact"], e[1]), 0
+            continue
+        kind = "work" if e[0] == "in" else kind_of(e[2], e[3])
+        if kind == "report":
+            continue
+        out["work"] = max(out["work"], e[1])
+        if kind == "work":
+            out["owed"] = max(out["owed"], e[1])
+        elif kind == "desk-write":
+            out["desk"] = max(out["desk"], e[1])
+    return out
+
+
+def read_session(entry, f):
+    """measure() of a session, or None: it can't be read."""
+    try:
+        if entry.get("cli") == "opencode":
+            got = cl.oc_messages({k: entry.get(k) for k in ("name", "port", "session_id", "opencodeApi")})
+            return None if got is None else measure(opencode(got))
+        return measure(READERS[entry["cli"]](cl.rows(f["file"]))) if f.get("file") else None
+    except (OSError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------- one record per session
+
+def record_path(name):
+    return os.path.join(mesh.state_dir(), "idle-compact", mesh._check_name(name) + ".json")
+
+
+def record(name, sid):
+    """What we did to this session before, {} for another session. fleet_compact_loop and fleet-lifecycle read it too."""
+    d = cl.read_json(record_path(name))
+    return d if d.get("session_id") == sid else {}
+
+
+def write_record(name, d):
+    os.makedirs(os.path.dirname(record_path(name)), exist_ok=True)
+    mesh._atomic_write(record_path(name), json.dumps(d) + "\n")
+
+
+# ---------------------------------------------------------------- why not
+
+def is_saved(name, entry, got):
+    """The session's state was written down after its last work."""
+    files, decide = [os.path.join(mesh.state_dir(), "handoff", name + ".md")], entry.get("role") == "decide"
+    if entry.get("goalFile") and not decide:
+        files.append(os.path.expanduser(str(entry["goalFile"])))
+    at = 0.0
+    for p in files:
+        try:
+            at = max(at, os.stat(p).st_mtime)
+        except OSError:
+            pass
+    return at >= got["work"] or (decide and got["desk"] > 0 and got["desk"] >= got["owed"])
+
+
+def fleet_wide():
+    """Why nothing at all may be compacted now, or None: a send, a sign-in, or a command that moves the whole fleet."""
+    for i in pause.scan_outbox() + pause.scan_auth() + pause.scan_commands():
+        if i["block"] and (i["kind"] in ("send", "sign-in", "auth-lock", "tmux-restart", "update")
+                           or (i["kind"], i["name"]) == ("command", "desks")):
+            return i["what"]
+    return None
+
+
+def lane_busy(name, entry, f, held):
+    """A side run, browser job, push or lifecycle command of this lane. held: we hold its lifecycle lock ourselves."""
+    pane = str(entry.get("pane") or "").lstrip("%")
+    for i in pause.scan_sides() + pause.scan_browser() + pause._pushes(mesh, [f]) + pause.scan_commands():
+        if i["kind"] in ("side", "browser-job"):
+            mine = i.get("lane") == name
+        elif i["kind"] in ("publish", "move", "desk-restart", "goal-rearm"):
+            mine = i["name"] == name
+        elif i["kind"] == "command":
+            mine = i["name"] == name and not held
+        else:
+            mine = i["kind"] == "typing" and i["name"].lstrip("%") == pane and not held
+        if mine:
+            return i["what"]
+    return None
+
+
+def look(pane, name, cli, dry):
+    """fleet_mesh.restart_idle's (idle, why). It answers agy's survey with a key, so a dry run stops before that."""
+    if dry and cli == "agy":
+        got = mesh._read_screen(pane)
+        if got and got[0] is not None and mesh.agy_survey(got[0].split("\n")):
+            return False, mesh.AGY_SURVEY_WHY
+    return mesh.restart_idle(pane, name)
+
+
+def why_not(name, entry, f, limits, held=False, typed=False, dry=False, mine=None):
+    """(None, facts) when this session can be compacted now, else (why, facts).
+    held: the lane's lifecycle lock is ours. typed: our own /compact is in the box, so the caller looks at the box.
+    mine: the `at` of the record this very try wrote, which is no earlier try."""
+    now, info = time.time(), {}
+    after, least = limits
+    cli = entry.get("cli")
+    if cli not in CLIS:
+        return "%s can't be compacted from outside" % (cli or "an unknown CLI"), info
+    if entry.get("transport") == "acp":
+        return "an ACP lane has no pane to compact", info
+    if entry.get("role") == "decide" and cli != "claude":  # only Claude Code runs roles/decide.precompact.txt
+        return "a DECIDE on %s gets no steer on what its summary must keep" % cli, info
+    if (entry.get("status") or "live") != "live":
+        return "parked or stopped", info
+    why = mesh.paused()
+    if why:
+        return why, info
+    why = mesh.hold_reason(name, entry)
+    if why:
+        return "held: %s" % why, info
+    if not f.get("paneAlive") or not entry.get("pane") or not entry.get("session_id"):
+        return "no live pane or session id", info
+    why = mesh.not_own_pane(name, entry)
+    if why:
+        return why, info
+    if mesh.lane_parking(name) and not held:
+        return "it is being parked", info
+    if mesh.swapped_session(entry):
+        return "its Claude runs another session than the roster says", info
+    if f.get("turn") == "dialog":
+        return "a question or permission prompt is open", info
+    if f.get("turn") == "open":
+        return "in the middle of a turn", info
+    if f.get("turn") != "idle":
+        return "can't tell whether a turn runs", info
+    if f.get("shell"):
+        return "a background command or Monitor runs", info
+    if mesh.unread_count(name):
+        return "unread messages", info
+    if mesh.read_owed(name):
+        return "its goal has to be typed back first", info
+    if now - (f.get("lastActive") or 0) < after:
+        return "idle for %dm of %dm" % (max(0, now - (f.get("lastActive") or 0)) // 60, after // 60), info
+    why = lane_busy(name, entry, f, held)
+    if why:
+        return why, info
+    if cli == "claude" and mesh.compaction_busy(entry["session_id"]):
+        return "a compact is queued or running", info
+    got = read_session(entry, f)
+    if got is None or not got["work"]:
+        return "its transcript can't be read", info
+    info.update(got, lastActive=f.get("lastActive"))
+    old = record(name, entry["session_id"])
+    if got["compact"] >= got["work"]:
+        return "already compacted since its last work", info
+    if old.get("work", 0) >= got["work"] and (mine is None or old.get("at") != mine):
+        return "already tried since its last work (%s)" % old.get("result"), info
+    if now - got["work"] < after:
+        return "idle for %dm of %dm" % (max(0, now - got["work"]) // 60, after // 60), info
+    if got["context"] is None:
+        return "its context size can't be read", info
+    if got["context"] < least:
+        return "context %s tokens, under %s" % (cl.tokens(got["context"]), cl.tokens(least)), info
+    if not is_saved(name, entry, got):
+        return "its goal file or handoff is older than its last work", info
+    if mesh.human_active(entry["pane"], HUMAN_QUIET):
+        return "someone is at its pane", info
+    if not typed:
+        why = pause._typed(mesh, f)
+        if why:
+            return why, info
+        idle, why = look(entry["pane"], name, cli, dry)
+        if not idle:
+            return why, info
+    return None, info
+
+
+# ---------------------------------------------------------------- the compact
+
+def lifecycle(*args):
+    p = subprocess.run([LIFECYCLE] + list(args), capture_output=True, text=True, timeout=300,
+                       env=dict(os.environ, FLEET_STATE=mesh.state_dir()))
+    if p.returncode:
+        raise OSError("fleet-lifecycle %s: %s" % (args[0], (p.stderr.strip().splitlines() or ["rc=%d" % p.returncode])[-1]))
+    return json.loads(p.stdout)
+
+
+def facts():
+    return {f["name"]: f for f in lifecycle("all-facts", "files")}
+
+
+def type_compact(name, entry, still):
+    """("sent"|"maybe"|"no", why): whether the CLI has the request."""
+    if entry.get("cli") == "opencode" and entry.get("opencodeApi") == "v2":
+        if not still():
+            return "no", "not idle any more"
+        p = subprocess.run([sys.executable, os.path.join(HERE, "fleet_opencode.py"), "compact", name, str(entry["port"]),
+                            entry["session_id"]], capture_output=True, text=True, timeout=60)
+        return ("sent", "") if p.returncode == 0 else ("maybe", (p.stderr or p.stdout).strip()[-200:] or "no answer")
+    ok, detail = mesh.type_wake(entry["pane"], "/compact", entry.get("cli"), still)
+    if ok and not detail.startswith("skipped"):
+        return "sent", ""
+    return "no", detail
+
+
+def take_back(pane):
+    """Our unsent /compact out of the box, also when it is drawn late. A box with anything else in it stays as it is."""
+    end = time.time() + mesh._env_float("FLEET_IDLE_COMPACT_TAKE_BACK", 3)
+    with mesh._PaneLock(pane) as got:
+        while got and time.time() < end:
+            box = mesh._box(pane, "/compact")[0]
+            if box and mesh._squash(box) == "/compact":
+                mesh._clear_ours(pane, "/compact")
+                return
+            time.sleep(0.1)
+
+
+def compact(name, limits):
+    """Compact NAME if every rule still holds under its lifecycle lock. (tried, line)."""
+    import fleet_move
+    try:
+        with fleet_move.lane_lock(name):
+            marker = mesh.parking_path(name)  # a goal re-arm, account dialog or limit answer must not type now
+            if mesh.lane_parking(name):
+                return False, "%s: it is being parked" % name
+            os.makedirs(os.path.dirname(marker), exist_ok=True)
+            mesh._atomic_write(marker, "%d idle-compact\n" % os.getpid())
+            try:
+                return _compact(name, limits)
+            finally:
+                try:
+                    os.unlink(marker)
+                except OSError:
+                    pass
+    except fleet_move.Refused as e:
+        return False, "%s: %s" % (name, e)
+
+
+def _compact(name, limits):
+    asked, began = [], time.time()
+
+    def rules(typed=False):
+        entry = mesh.load_roster().get(name) or {}
+        why, info = why_not(name, entry, facts().get(name) or {}, limits, held=True, typed=typed, mine=began)
+        return why or fleet_wide(), info, entry
+
+    def still():
+        """Asked under the pane lock: before the paste, then before Enter, when the box holds our own text."""
+        why, new, now_entry = rules(typed=bool(asked))
+        if not why and (new["work"] != info["work"] or now_entry.get("session_id") != entry["session_id"]):
+            why = "new work"
+        if not why and asked:  # the look above took a moment: the box must still hold our text and nothing else
+            box = mesh._box(entry["pane"], "/compact")[0]
+            if box is None and entry.get("cli") != "opencode" or box and mesh._squash(box) != "/compact":
+                why = "something else was typed"
+        asked.append(why)
+        return not why
+
+    why, info, entry = rules()
+    if why:
+        return False, "%s: %s" % (name, why)
+    before = lifecycle("compact-state", name, "base")
+    if before["count"] < 0:
+        return False, "%s: its transcript can't be read" % name
+    old = record(name, entry["session_id"])
+    ran = (old.get("compacts") or [])[-20:]
+    rec = {"session_id": entry["session_id"], "work": info["work"], "at": began, "context": info["context"],
+           "lastActive": info["lastActive"], "quiet": 0, "result": "did not finish", "compacts": ran + [[began, began + WAIT]]}
+    write_record(name, rec)  # before a key is typed: whatever happens now, this idle spell gets no second try
+    sent, why = type_compact(name, entry, still)
+    if sent == "no":
+        why = next((w for w in asked if w), None) or why
+        if not asked or asked[0]:  # refused before a key went: it may be tried again
+            write_record(name, old or {"session_id": entry["session_id"]})
+            return False, "%s: %s" % (name, why)
+        take_back(entry["pane"])
+        rec.update(result="not sent: %s" % why, compacts=ran)
+        write_record(name, rec)
+        return True, "%s: %s" % (name, rec["result"])
+    poll = mesh._env_float("FLEET_IDLE_COMPACT_POLL", 1)
+    end, state = time.time() + mesh._env_float("FLEET_IDLE_COMPACT_WAIT", WAIT), before
+    while time.time() < end:
+        try:
+            state = lifecycle("compact-state", name)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            pass
+        if state["count"] > before["count"] or state["fails"] > before["fails"]:
+            break
+        time.sleep(poll)
+    if state["count"] > before["count"]:
+        rec["result"] = "compacted"
+    elif state["fails"] > before["fails"]:
+        rec["result"] = "failed: %s" % state["why"]
+    else:
+        rec["result"] = "not confirmed%s" % (": " + why if why else "")
+    end = time.time() + SETTLE
+    while time.time() < end and (facts().get(name) or {}).get("turn") == "open":
+        time.sleep(poll)
+    # quiet: up to here the session's own clock moved because of us, not because it worked
+    rec.update(quiet=time.time() + 2, compacts=ran + [[began, time.time() + 2]])
+    write_record(name, rec)
+    return True, "%s: %s (context was %s tokens)" % (name, rec["result"], cl.tokens(info["context"]))
+
+
+# ---------------------------------------------------------------- the commands
+
+def sessions():
+    """[(name, entry, limits or None)] of the live sessions."""
+    s = roles.load(warn=False)[0]
+    return [(n, e, roles.idle_compact(e.get("role") or "worker", s)) for n, e in sorted(mesh.load_roster().items())
+            if isinstance(e, dict) and (e.get("status") or "live") == "live"]
+
+
+def tick():
+    """At most one session. Prints one line when it did something."""
+    rows = [r for r in sessions() if r[2]]
+    if not rows or mesh.paused() or fleet_wide():
+        return 0
+    seen = facts()
+    for name, entry, limits in rows:
+        if why_not(name, entry, seen.get(name) or {}, limits)[0]:
+            continue
+        tried, line = compact(name, limits)
+        mesh.log("idle-compact %s" % line)
+        if tried:
+            print("%s idle-compact %s" % ("OK" if ": compacted" in line else "WARN", line))
+            break
+    return 0
+
+
+def dry_run(as_json=False):
+    rows, wide, seen, out = sessions(), None, {}, []
+    if any(r[2] for r in rows):
+        wide, seen = fleet_wide(), facts()
+    for name, entry, limits in rows:
+        role, info = entry.get("role") or "worker", {}
+        if limits:
+            why, info = why_not(name, entry, seen.get(name) or {}, limits, dry=True)
+            why = why or wide
+        else:
+            why = "off: roles.toml [idle_compact] names no time for %s" % role
+        out.append({"name": name, "cli": entry.get("cli"), "role": role, "compact": not why, "why": why,
+                    "context": info.get("context")})
+    if as_json:
+        print(json.dumps(out))
+        return 0
+    for r in out:
+        print("skip    %s [%s]: %s" % (r["name"], r["cli"], r["why"]) if r["why"] else
+              "COMPACT %s [%s] (context %s tokens)" % (r["name"], r["cli"], cl.tokens(r["context"])))
+    if not out:
+        print("no live session")
+    return 0
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="fleet idle-compact", description="Compact idle desks and lanes (issue #1062).")
+    ap.add_argument("cmd", nargs="?", choices=("tick",))
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    o = ap.parse_args(argv)
+    if o.dry_run:
+        return dry_run(o.json)
+    if o.cmd != "tick":
+        ap.error("--dry-run, or tick (the schedule's)")
+    if os.environ.get("FLEET_ROLE", "") not in ("", "route"):
+        print("FAIL idle-compact tick: only the schedule, ROUTE or the human does that", file=sys.stderr)
+        return 1
+    if not roles.idle_compact_roles():
+        return 0
+    d = os.path.join(mesh.state_dir(), "idle-compact")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, ".lock"), "a") as lk:
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)  # one session at a time in the whole fleet
+        except OSError:
+            return 0
+        return tick()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -738,6 +738,8 @@ worker = "5m"
 | `compact` | `175000` tokens for every CLI (#700; your own codex limit ranks above `[compact]`) | `[compact] threshold` sets the token count every lane and desk compacts its context at, and `[compact.CLI] threshold` overrides it for one CLI. An integer of at least 10000; Claude needs at least 67000. No kit-launched lane's context grows past 200000 (#700): a value above it is used as 200000 with a warning from the reader, and each CLI's own setting, `--env` value or stored launch env can only go lower. The default leaves room under 200000 because every CLI checks its limit between model steps, so one step with a large tool result can carry a lane past it. Claude Code reads `CLAUDE_CODE_AUTO_COMPACT_WINDOW` as a context window and compacts 33000 tokens under it (its `/context` shows an `Autocompact buffer` of 33k at every window, Claude Code 2.1.345), so every Claude launch, desk start and reopen exports the threshold plus 33000 (`fleet roles claude-window`; 208000 for the default 175000) and the lane compacts at the threshold (#603). Claude raises a window under 100000 to 100000, hence the 67000 floor. It also caps the window at the model's real context window, so on a model whose window is under threshold plus 33000 the threshold can't be reached: the lane compacts at that model's window minus 33000, and the roles check can't tell you, since it doesn't know the model's window. `--env CLAUDE_CODE_AUTO_COMPACT_WINDOW=N` beats it for one launch and is a raw window: that lane compacts at N minus 33000, with N at most 233000 (a larger N becomes 233000 with a warning, #700; a `k` or `M` shorthand such as `500k` is read the same way, and a value the kit can't read becomes the roles window, #704). Claude Code writes a settings file's `env` over the shell's, so a `~/.claude/settings.json` or `.claude/settings*.json` that set the window, `DISABLE_AUTO_COMPACT` or `DISABLE_COMPACT`, or `autoCompactEnabled: false`, could lift the cap. So every Claude lane and desk (tmux and ACP) runs with its own `--settings` file, `$FLEET_STATE/launch/<name>.settings.json`: the role's settings plus `env` with the window and both switches `"0"`, and `autoCompactEnabled: true`. `--settings` ranks above the user, project and local files, which are not touched. Only managed settings rank above it: when `managed-settings.json` or a `managed-settings.d/*.json` drop-in under `/Library/Application Support/ClaudeCode` or `/etc/claude-code` would lift the cap, the launch is refused, naming the file (an MDM profile, registry or server-managed policy is not read). A true `DISABLE_AUTO_COMPACT` or `DISABLE_COMPACT` from `--env`, a reopen's stored env or the prelaunch hook is refused, and an inherited one is unset in the lane (#704). `fleet roles get compact threshold --cli C --source --why` shows the effective value (#571) | `lib/fleet_roles.py`, `bin/fleet` (launch) |
 | `compact_loop` | `3` compactions | `[compact_loop] limit`: that many compactions in a row with no progress stop the lane's goal loop where the kit can and tell ROUTE and DECIDE (#975, [Compaction loop](#compaction-loop)). A whole number from 2, or `0` for off |
 | `compact_loop repeats` | `4` calls | `[compact_loop] repeats`: the same tool call with the same result that many times in a row, with no file changed, tells ROUTE and DECIDE; the lane is never stopped (#982, below). At least 3; `0` turns it off |
+| `idle_compact` | none: nothing is compacted for being idle | `[idle_compact]` with a role key (`worker` for every lane, or a desk): a duration from `5m`, or `"off"`. A session of that role idle that long is compacted once, when nothing could be lost ([Idle compaction](#idle-compaction), #1062). There is no `default` key: each role is named |
+| `idle_compact_min_context` | `100000` tokens | `[idle_compact_min_context]` with a role key or `default`: a session with a smaller context is left alone. At least 10000 |
 | `mcp_deny` | none: every MCP server the box configures | `[mcp_deny]` with a role key or `default`: a list of MCP server names (as Claude Code names them, such as `"oss-search"`) left out of that role's Claude lanes, merged into the lane's `--settings` as `deniedMcpServers` (#920). `fleet roles mcp-deny ROLE` prints the list. The fleet's own server (`fleet`, `plugin:fleet:fleet`) can't be listed: `fleet roles check` names the line and the launch ignores it | `lib/fleet_roles.py`, `bin/fleet` |
 
 Pass `--cli`, `--model` or `--effort` to override the file for a launch. For Codex desks with OUTBOX on Claude, set `[cli] desks = "codex"` and `outbox = "claude"` and run `fleet desks up` once (#676); with `--cli`, which beats the file for every desk, it is still two runs: `fleet desks up --cli codex --only ROUTE,DECIDE,AUTH,INBOX`, then `fleet desks up --cli claude --only OUTBOX`. A desk resume uses its saved CLI and reports a conflicting `--cli` before starting desks. A lane or desk keeps its CLI and effort when it reopens or restarts. Models picked by a flag or `roles.toml` stay with the lane. Claude lanes whose model comes from the kit or cost mode follow the active cost mode on reopen. Edits to model, CLI and effort defaults in `roles.toml` apply to new launches. Pre-#418 rows resolve models using their original restart rules.
@@ -817,6 +819,31 @@ resume_dialog = "off"   # full (default) | off
 - How it picks: whole option rows only (a quote of the text in a turn is not the dialog), with the pane lock and the human-typing check the other dialog answers use; arrow keys to the full row, Enter only after two identical reads with the cursor there, never a digit; no cursor on the options means no key.
 - `off`: nothing is pressed. `fleet tick` prints a `WARN NAME: pane %N sits on Claude's resume-size dialog` line for each pane on it (with the setting on too, while it is there), a launch proof stops with a message to pick 2, and `fleet desks restart` FAILS (`ROLE-CURRENT FAIL`) instead of saying done.
 - By hand: `fleet resume-dialog status`, `fleet resume-dialog shows NAME` (exit 0 when it is up), `fleet resume-dialog answer NAME`.
+
+### Idle compaction
+
+A desk or lane that sits idle with a large context pays for all of it again at its next wake once the cache has expired. Off by default; name each role to switch it on (#1062):
+
+```toml
+[idle_compact]
+worker = "45m"            # every lane
+inbox  = "1h"             # one desk; a role not named here is never touched
+
+[idle_compact_min_context]
+default = 100000          # smaller contexts are left alone
+```
+
+The schedule's `idle-compact` job then types `/compact` into one session at a time, once per idle spell. A try that fails uses the spell up too; only new work allows another. `fleet idle-compact --dry-run [--json]` lists every session with `would compact` or the reason it is skipped, and types nothing.
+
+Every rule must hold, and all are asked again right before the paste and right before Enter:
+
+- idle for the set time by its transcript and by its CLI's own turn state; no open turn, question, permission prompt, background command, side run, browser job or push
+- an empty input box, nobody at the pane, no unread message, no goal waiting to be typed back
+- not paused, parked, held, moving or in the middle of another fleet command; no outbox send, sign-in, update or tmux restart under way anywhere in the fleet
+- context at or over the minimum, and no compact since its last work
+- its state is saved: its goal file or `handoff/NAME.md` is newer than its last work. DECIDE's goal file is written by other processes too, so DECIDE needs a desk command that wrote (an answer, an intake) after the last thing that came in. DECIDE on a CLI other than Claude is skipped, since only Claude Code runs the steer that tells its summary what to keep
+
+If something changes after the paste, Enter is not sent and only the kit's own `/compact` is taken out of the box. While the compact runs, a park, a move and the goal re-arm wait. The compaction loop check and `fleet tick`'s idle time leave these compacts out.
 
 ### Compaction loop
 
@@ -1180,6 +1207,7 @@ On a 1.x kit a background loop in the tmux session `<fleet session>-bg` runs the
 | `calendar-forward` | `fleet inbox calendar forward`: opt-in, off by default; sends scrubbed calendar records to the primary fleet's INBOX ([docs/calendar-forward.md](docs/calendar-forward.md)) | 300 seconds |
 | `kiro-usage` | `fleet burn kiro record --if-older 840`: Kiro's plan reading for the info pane's view 5 (`kiro-cli chat --v2 --no-interactive /usage`, no model turn); does nothing with no Kiro lane or role; `fleet auto off kiro-usage` makes it do nothing | 15 minutes |
 | `tick-hooks` | `fleet tick --hooks-only` (#787): the clock work that used to wait for ROUTE's tick. The roles.toml `wake` (`cron:D`, `expiry`) and `register_renew` hooks, the overdue wake WARN (also sent to ROUTE, once until a wake fires), the RECHECK of holds on ROUTE 2h old and the relay agent restart. No table and no park; it shares `wake.json`, the hooks lock and the recheck lock with `fleet tick`, so nothing goes out twice | 120 seconds |
+| `idle-compact` | `fleet idle-compact tick` (#1062), every 2 minutes, only while roles.toml `[idle_compact]` names a time for some role: compacts at most one idle session a run ([Idle compaction](#idle-compaction)) |
 
 ```
 fleet schedule status [--json]   # is it running, and each job's last run; exit 1 when it is down or a job's last run failed
@@ -2389,6 +2417,7 @@ python3 -m unittest test/test_call_summary.py   # a call's one-sentence summary:
 python3 -m unittest test/test_auto.py test/test_auto_watch.py test/test_auto_learn.py test/test_ui_auto.py   # `fleet auto`: WATCH/LEARN/LISTEN automation on|off, --for, gates, page toggle (#142)
 python3 -m unittest test/test_burn_cache_waste.py   # `fleet burn` cache-expiry waste (5m vs 1h, compaction apart) and `--compare` for an A/B (#851)
 python3 -m unittest test/test_compact_loop.py       # compaction loop (#975): stopped, marked and told once; a healthy long lane, two compactions, a reopen and a desk never trip; the early first-request check; the other CLIs
+python3 test/test_idle_compact.py                   # idle compaction (#1062): off with no setting, one compact per idle spell on each CLI's record, a test per skip reason, a message, new work or a key landing between the paste and Enter, a compact that fails, never ends or is killed
 python3 -m unittest test/test_repeat_loop.py        # repeated call (#982): told once, never stopped; changing results, waits, file changes, a stopped goal and an old run never trip; all five CLIs
 python3 -m unittest test/test_park_unmet_goal.py    # a park with the goal not met leaves DECIDE one line when a decision id is on the row; none when waiting, done or retired (#975)
 python3 -m unittest test/test_kiro_usage.py   # `fleet burn kiro record`: Kiro's /usage reading for view 5 with a stand-in kiro-cli, the kiro-usage job and switch (#743)

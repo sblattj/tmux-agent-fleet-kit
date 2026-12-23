@@ -9,6 +9,7 @@
 #   compactor kirofail FILE  on /compact print Kiro's own failure row ('• Compaction failed', issue #604), write nothing
 #   compactor claudefail FILE on /compact append Claude's refusal: a system local_command 'Not enough messages to compact.'
 #   compactor kirostale FILE print that failure row (and a line that only mentions it) at start, then compact like kiro
+#   compactor edit FILE     a prompt with a real line editor (C-a C-k clear it), never compact
 # Every line it reads is appended to FILE.typed, so a test can see what park typed.
 import json, sys, time
 
@@ -25,6 +26,12 @@ if mode == "kirostale":  # an old failure already on screen, and a line that onl
     # a failure row left in the scrollback (no live toast) counts on both sides of park's before/after compare
     sys.stdout.write(KFAIL.replace("any key to dismiss", "").rstrip() + "\n  the last park said Compaction failed, so retry\n")
     mode = "kiro"
+if mode == "edit":
+    import readline  # noqa: F401  (input() edits with it)
+    while True:
+        line = input("> ")
+        with open(target + ".typed", "a") as fh:
+            fh.write(line + "\n")
 prompt()
 for line in iter(sys.stdin.readline, ""):
     prompt()
