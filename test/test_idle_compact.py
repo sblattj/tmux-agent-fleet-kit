@@ -10,6 +10,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -302,12 +303,66 @@ class Compacts(Case):
         self.opencode()
         ask = ic.ask_opencode
 
-        def work(entry, still):
-            self.messages(time.time())
-            return ask(entry, still)
+        def work(entry, still, late):  # the rest still holds: old enough, saved. Only the work itself is newer
+            self.messages(time.time() - 3000)
+            os.utime(self.box.roster()["idle"]["goalFile"])
+            return ask(entry, still, late)
         with mock.patch.object(ic, "ask_opencode", work), contextlib.redirect_stdout(io.StringIO()):
             ic.main(["tick"])
         self.assertEqual(self.asked(), [])
+        self.assertEqual(ic.record("idle", "ses_idle"), {"session_id": "ses_idle"})
+
+    def prompts(self):
+        try:
+            with open(os.path.join(self.box.state, "oc-prompts.jsonl")) as fh:
+                return [json.loads(ln)["parts"][0]["text"] for ln in fh]
+        except OSError:
+            return []
+
+    def late_prompt(self, **answer):
+        """A prompt that lands after the last look, right before the request."""
+        self.opencode()
+        real = cl.http
+
+        def http(port, path, body=None, timeout=5):
+            if path.endswith("/summarize"):
+                at, f = int(time.time() * 1000), os.path.join(self.box.state, "oc-messages.json")
+                with open(f) as fh:
+                    rows = json.load(fh)
+                self.put("oc-messages.json", rows + [
+                    {"info": {"role": "user", "time": {"created": at}}, "parts": [{"type": "text", "text": "paint it teal"}]},
+                    {"info": dict({"role": "assistant", "time": {"created": at, "completed": at}}, **answer), "parts": []}])
+            return real(port, path, body, timeout)
+        return mock.patch.object(cl, "http", http)
+
+    def test_opencode_prompt_cut_off_is_sent_again(self):
+        with self.late_prompt(finish="tool-calls"):
+            self.assertIn("idle: compacted", ic.compact("idle", (2700, 100000))[1])
+        self.assertEqual(len(self.prompts()), 1)
+        self.assertTrue(self.prompts()[0].endswith("paint it teal"))
+        self.assertIs(ic.record("idle", "ses_idle")["owes"], False)
+        self.cmd("tick")
+        self.assertEqual(len(self.prompts()), 1, "sent twice")
+
+    def test_opencode_answered_prompt_is_not_sent_again(self):
+        with self.late_prompt(finish="stop"):
+            self.assertIn("idle: compacted", ic.compact("idle", (2700, 100000))[1])
+        self.assertEqual(self.prompts(), [])
+
+    def test_opencode_cut_prompt_waits_out_a_pause(self):
+        with self.late_prompt(finish="tool-calls"), mock.patch.object(mesh, "pause_hold", lambda n: "paused"):
+            ic.compact("idle", (2700, 100000))
+        self.assertEqual(self.prompts(), [])
+        self.cmd("tick")
+        self.assertEqual(len(self.prompts()), 1)
+        self.cmd("tick")
+        self.assertEqual(len(self.prompts()), 1)
+
+    def test_opencode_late_error_ends_the_wait(self):
+        self.opencode(summarize="late")
+        start = time.time()
+        self.assertIn("failed: its server answered HTTP 500", self.cmd("tick")[1])
+        self.assertLess(time.time() - start, 18, "it waited for the whole bound")
 
     def test_new_work_allows_the_next_one(self):
         f = self.run_one("claude")
@@ -365,6 +420,24 @@ class Compacts(Case):
         p.wait()
         self.assertFalse(mesh.lane_parking("idle"), "a killed run holds the lane")
         self.assertIn("already tried since its last work (did not finish)", self.why())
+
+    def test_a_killed_run_leaves_no_text_in_the_box(self):
+        f = self.ready(stub="edit")
+        pane = self.box.roster()["idle"]["pane"]
+        code = ("import sys, time; sys.path.insert(0, %r); import fleet_idle_compact as ic, fleet_mesh as mesh\n"
+                "real = mesh._deliver_text\n"
+                "def late(*a):\n    real(*a); time.sleep(600)\n"
+                "mesh._deliver_text = late\nic.main(['tick'])\n" % os.path.join(KIT, "lib"))
+        p = subprocess.Popen([sys.executable, "-c", code], env=dict(os.environ), stdout=subprocess.DEVNULL)
+        shown = lambda: "/compact" in self.box.tmux("capture-pane", "-p", "-t", pane)  # noqa: E731
+        self.wait(shown, "the paste")
+        p.kill()
+        p.wait()
+        self.assertTrue(shown())
+        self.assertEqual(self.cmd("tick"), (0, ""))
+        self.assertFalse(shown(), "the killed run's /compact blocks every wake")
+        self.assertEqual(self.typed(f), [])
+        self.assertIn("did not finish, tidied up", self.why())
 
     def test_tick_still_sees_an_idle_lane(self):
         """codex: its transcript's mtime is its activity, and the compact moves it."""
@@ -504,6 +577,11 @@ class Skips(Case):
         self.assertEqual(self.typed(self.f), [])
         self.assertIsNone(ic.fleet_wide())
 
+    def test_a_sign_in_that_starts_after_the_first_look(self):
+        with mock.patch.object(ic, "fleet_wide", lambda: "a sign-in"):
+            self.assertEqual(ic.compact("idle", (2700, 100000)), (False, "idle: a sign-in"))
+        self.assertEqual(self.typed(self.f), [])
+
     def test_compact_already_queued(self):
         self.add(self.f, [{"type": "queue-operation", "operation": "enqueue", "content": "/compact",
                            "timestamp": iso(time.time())}])
@@ -529,7 +607,9 @@ class Skips(Case):
     def test_state_not_saved(self):
         os.utime(self.box.roster()["idle"]["goalFile"], (time.time() - HOURS2 - 600,) * 2)
         self.skipped("older than its last work")
-        p = self.put("handoff/idle.md", "state")  # a handoff does as well
+        p = self.put("handoff/idle.md", "Was: idle\nYou are taking over")  # the kit's own excerpt proves nothing
+        self.skipped("older than its last work")
+        self.put("handoff/idle.md", "state")  # one the lane wrote does
         self.assertIsNone(self.why(), p)
 
     def test_a_passed_goal_wait_counts_as_saved(self):
@@ -660,6 +740,39 @@ class LastLook(Case):
             self.assertIn("something else was typed", ic.compact("idle", (2700, 100000))[1])
         self.assertEqual(self.typed(self.f), [])
 
+    def test_a_look_that_fails_after_the_paste(self):
+        for err in (OSError("cannot verify pane ownership"), subprocess.TimeoutExpired("x", 300)):
+            real, n = ic.facts, []
+
+            def broken():
+                n.append(1)
+                if len(n) == 3:
+                    raise err
+                return real()
+            with mock.patch.object(ic, "facts", broken):
+                tried, line = ic.compact("idle", (2700, 100000))
+            self.assertIn("not sent: could not look again", line)
+            self.assertNotIn("/compact", self.screen())
+            self.assertEqual(self.typed(self.f), [])
+            os.unlink(ic.record_path("idle"))
+
+    def test_a_paste_drawn_late_is_taken_back(self):
+        """The typer saw no text and gave up; the CLI draws it a moment later."""
+        def typer(pane, note, cli, still):
+            self.assertTrue(still())
+            self.unread()
+            self.assertFalse(still())
+            draw = threading.Timer(0.4, self.box.tmux, ("send-keys", "-t", self.pane, "-l", "/compact"))
+            draw.start()
+            self.addCleanup(draw.join)
+            return False, "nothing drawn"
+        cleared, real = [], mesh._clear_ours
+        with mock.patch.object(mesh, "type_wake", typer), \
+                mock.patch.object(mesh, "_clear_ours", lambda *a, **k: cleared.append(real(*a, **k))):
+            ic.compact("idle", (2700, 100000))
+        self.assertEqual(cleared, [True])
+        self.assertNotIn("/compact", self.screen())
+
 
 class Kinds(unittest.TestCase):
     def test_calls(self):
@@ -678,6 +791,12 @@ class Kinds(unittest.TestCase):
                 ("desk-read", "Bash", {"command": "fleet decisions queue --receipt"}),
                 ("work", "Bash", {"command": "desk.sh open; make"}),
                 ("desk-write", "Bash", {"command": "fleet decisions desk take Q1 2>&1 | cut -c1-200 | grep -E 'a|b' || true"}),
+                ("work", "Bash", {"command": """echo "it's done" && make deploy && echo "that's it\""""}),
+                ("work", "Bash", {"command": """echo "it's $(make) it's\""""}),
+                ("work", "Bash", {"command": """echo "don't stop"; git commit -am wip; echo "it's in\""""}),
+                ("work", "Bash", {"command": """fleet decisions take Q1 --note "a person's pick"; make; echo "that's all\""""}),
+                ("report", "Bash", {"command": """echo "it's done" && echo 'a "b" $(c)' && echo it\\'s"""}),
+                ("work", "Bash", {"command": "echo it's"}), ("work", "Bash", {"command": "echo $'\\''; make; echo \\'"}),
                 ("work", "Bash", {"command": "make 2>&1 | tail -3"}), ("work", "Bash", {"command": "echo a | sh"}),
                 ("work", "Bash", {"command": "fleet decisions ll | tail -3 > f"}),
                 ("work", "Bash", {"command": "echo a || grep b notes.txt"}),
@@ -696,18 +815,42 @@ class Kinds(unittest.TestCase):
         def saved(*events):
             with mock.patch.dict(os.environ, FLEET_STATE="/nonexistent"):
                 return ic.is_saved("DECIDE", {"role": "decide", "goalFile": __file__}, ic.measure(events))
-        write = ("call", 20, "Bash", {"command": "desk.sh answer Q1 a"})
+        call = ("call", 20, "Bash", {"command": "desk.sh answer Q1 a"}, "w")
         read = ("call", 30, "Bash", {"command": "fleet decisions ll"})
-        self.assertTrue(saved(("in", 10), write))
-        self.assertTrue(saved(("in", 10), write, read))
+        ok = ("result", "w", True)
+        self.assertTrue(saved(("in", 10), call, ok))
+        self.assertTrue(saved(("in", 10), call, ok, read))
+        self.assertFalse(saved(("in", 10), call), "a write without a result counts as saved")
+        self.assertFalse(saved(("in", 10), call, ("result", "w", False)), "a failed write counts as saved")
+        self.assertFalse(saved(("in", 10), call, ("result", "other", True)))
         self.assertFalse(saved(("in", 10), read), "an answer DECIDE only looked at counts as saved")
-        self.assertFalse(saved(("in", 10), write, ("in", 25)))
-        self.assertFalse(saved(("in", 10), write, ("in", 25), read))
+        self.assertFalse(saved(("in", 10), call, ok, ("in", 25)))
+        self.assertFalse(saved(("in", 10), call, ok, ("in", 25), read))
+
+    def test_a_desk_write_has_to_say_it_wrote(self):
+        t = "2026-01-01T00:00:00Z"
+        for want, error, said in ((True, False, "OK Q1 answered"), (True, False, [{"type": "text", "text": "x\nOK Q1"}]),
+                                  (False, True, "OK Q1"), (False, False, "FAIL Q1 is locked"),
+                                  (False, False, "OK Q1\nFAIL Q2 is locked"), (False, False, "usage: answer Q a"),
+                                  (False, False, "")):
+            rows = [{"type": "assistant", "timestamp": t, "message": {"content": [
+                        {"type": "tool_use", "id": "w", "name": "Bash", "input": {"command": "desk.sh answer Q1 a"}}]}},
+                    {"type": "user", "timestamp": t, "message": {"content": [
+                        {"type": "tool_result", "tool_use_id": "w", "is_error": error, "content": said}]}}]
+            self.assertEqual(ic.measure(ic.claude(rows))["desk"] > 0, want, (error, said))
+
+    def test_an_answer_given_as_a_slash_command_came_in(self):
+        t = "2026-01-01T00:00:00Z"
+        for text in ("<command-message>decide</command-message>\n<command-name>/decide</command-name>\n"
+                     "<command-args>2b, hold 3</command-args>",
+                     "<command-name>/compact-notes</command-name><command-args>1a</command-args>"):
+            got = ic.measure(ic.claude([{"type": "user", "timestamp": t, "message": {"content": text}}]))
+            self.assertGreater(got["owed"], 0, text)
 
     def test_what_the_kit_writes_is_no_work(self):
         t = "2026-01-01T00:00:00Z"
         rows = [{"type": "user", "timestamp": t, "message": {"content": x}} for x in (
-            "<command-name>/compact</command-name>", "<local-command-stdout>Compacted</local-command-stdout>")]
+            "<command-name>/compact</command-name>", "<command-message>goal</command-message>\n<command-name>/goal</command-name>", "<local-command-stdout>Compacted</local-command-stdout>")]
         rows += [{"type": "user", "timestamp": t, "isCompactSummary": True, "message": {"content": "summary"}},
                  {"type": "user", "timestamp": t, "isMeta": True, "message": {"content": "note"}}]
         self.assertEqual(ic.measure(ic.claude(rows))["work"], 0)

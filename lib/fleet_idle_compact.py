@@ -12,7 +12,8 @@ Every rule of why_not() has to hold, and holds again under the pane's lock right
 Enter. "Work" is the last thing that came in (a prompt) or the last tool call, except calls that only report. The
 session's state counts as saved when its goal file or handoff was written after that. Other processes write the DECIDE
 desk's goal file too, so its time proves nothing there: DECIDE has to have run a desk command that writes (WRITES) after
-the last thing that came in, or have a newer handoff.
+the last thing that came in, and that command has to have said OK. A handoff that `fleet handoff` made proves nothing:
+it is an excerpt of the transcript, which any command can write while the session sleeps.
 
 One try per idle spell, whatever comes of it: $FLEET_STATE/idle-compact/NAME.json is written before anything is typed and
 holds until new work shows up. It also keeps when our compacts ran, so the compaction-loop check (#975) leaves them out,
@@ -53,7 +54,11 @@ DESK = re.compile(r"^\s*(?:(?:bash\s+)?\S*desk\.sh|\S*fleet\s+decisions(?:\s+des
 WRITES = re.compile(r"^(?:queue\s+input|take|add|answer|elsewhere|amend|revise|overtaken|join|pick)\b")
 DESK_WRITE_TOOL = re.compile(r"(?:^|__|[_.])decision_(?:answer|open|revise)$")
 DESK_READ_TOOL = re.compile(r"(?:^|__|[_.])decision_(?:list|find)$")
-OWN_TEXT = re.compile(r"^\s*(?:<command-(?:name|message|args)>|<local-command-|/compact\b|Caveat: The messages below)")
+OWN_TEXT = re.compile(r"^\s*(?:<local-command-|/compact\b|Caveat: The messages below)")
+OWN_COMMAND = re.compile(r"<command-name>\s*/?(?:compact|goal)\s*</command-name>")
+WROTE = re.compile(r"^\s*(?:OK|GATE)\b", re.M)  # what a desk command that wrote prints
+FAILED = re.compile(r"^\s*(?:FAIL|ERROR|Exit code|usage)\b", re.M | re.I)
+UNFINISHED = "did not finish"
 
 
 # ---------------------------------------------------------------- what a transcript says
@@ -70,15 +75,22 @@ def table(v):
     return v if isinstance(v, dict) else {}
 
 
+def own(text):
+    """What a compact or the kit's goal re-arm leaves in the transcript. Any other slash command is someone's input:
+    its arguments can hold an answer."""
+    return bool(OWN_TEXT.match(text) or text.lstrip().startswith("<command-") and OWN_COMMAND.search(text))
+
+
 def claude(rows):
-    """("in", at) something came in, ("call", at, tool, input), ("context", tokens), ("compact", at): oldest first."""
+    """("in", at) something came in, ("call", at, tool, input[, id]), ("result", id, whether it says it wrote),
+    ("context", tokens), ("compact", at): oldest first."""
     for r in rows:
         at = cl.epoch(r.get("timestamp") or 0)
         if r.get("type") == "system" and r.get("subtype") == "compact_boundary":
             yield "compact", at
             continue
         if r.get("type") == "queue-operation":
-            if r.get("operation") == "enqueue" and not OWN_TEXT.match(text_of(r.get("content"))):
+            if r.get("operation") == "enqueue" and not own(text_of(r.get("content"))):
                 yield "in", at
             continue
         if r.get("isSidechain") is True or r.get("isMeta") is True or r.get("isCompactSummary") is True:
@@ -93,10 +105,15 @@ def claude(rows):
                 yield "context", used
             for b in blocks:
                 if b.get("type") == "tool_use":
-                    yield "call", at, b.get("name"), b.get("input")
-        elif r.get("type") == "user" and not any(b.get("type") == "tool_result" for b in blocks) \
-                and not OWN_TEXT.match(text_of(body)):
-            yield "in", at
+                    yield "call", at, b.get("name"), b.get("input"), b.get("id")
+        elif r.get("type") == "user":
+            results = [b for b in blocks if b.get("type") == "tool_result"]
+            for b in results:
+                said = text_of(b.get("content"))
+                yield "result", b.get("tool_use_id"), bool(b.get("is_error") is not True and WROTE.search(said)
+                                                           and not FAILED.search(said))
+            if not results and not own(text_of(body)):
+                yield "in", at
 
 
 def codex(rows):
@@ -107,7 +124,7 @@ def codex(rows):
             yield "compact", at
         elif t in ("function_call", "custom_tool_call", "local_shell_call"):
             yield "call", at, p.get("name"), p.get("arguments") or p.get("input") or p.get("action")
-        elif t == "user_message" and not OWN_TEXT.match(str(p.get("message") or "")):
+        elif t == "user_message" and not own(str(p.get("message") or "")):
             yield "in", at
         elif t == "token_count":
             used = cl.num(table(table(p.get("info")).get("last_token_usage")).get("input_tokens"))
@@ -123,7 +140,7 @@ def kiro(rows):
             yield "compact", at
         elif t == "tool_call":
             yield "call", at, p.get("toolName"), p.get("args")
-        elif t == "user" and not OWN_TEXT.match(text_of(p.get("content"))):
+        elif t == "user" and not own(text_of(p.get("content"))):
             yield "in", at
         elif t == "session_metadata" and p.get("key") == "contextUsage":
             used = cl.num(table(p.get("value")).get("usagePercentage"))
@@ -138,7 +155,7 @@ def agy(rows):
             if content.startswith("# Resuming from a compaction"):
                 yield "compact", at
         elif r.get("type") == "USER_INPUT":
-            if not OWN_TEXT.match(re.sub(r"^\s*<USER_REQUEST>\s*", "", content)):
+            if not own(re.sub(r"^\s*<USER_REQUEST>\s*", "", content)):
                 yield "in", at
         elif r.get("type") == "PLANNER_RESPONSE":
             used = cl.num(r.get("input_tokens")) + cl.num(r.get("cache_read_tokens"))
@@ -210,6 +227,33 @@ def unwrap(tool, given):
     return tool, given
 
 
+def unquoted(c):
+    """C with every quoted string emptied, read left to right as the shell does, or None: something in it runs a
+    command of its own, or a quote is never closed."""
+    out, i, quote = [], 0, ""
+    while i < len(c):
+        ch = c[i]
+        if quote != "'" and (ch == "`" or c.startswith("$(", i)):
+            return None
+        if quote:
+            if ch == quote:
+                out.append(ch)
+                quote = ""
+            elif ch == "\\" and quote == '"':
+                i += 1
+        elif c.startswith("$'", i):  # its own escapes
+            return None
+        else:
+            out.append(ch)
+            if ch in "'\"":
+                quote = ch
+            elif ch == "\\":
+                out.append("_")
+                i += 1
+        i += 1
+    return None if quote else "".join(out)
+
+
 def kind_of(tool, given):
     """What a call means for "is the state saved": "report" nothing new; "desk-write" and "desk-read" the decisions
     desk's own commands; else "work". A command is judged by its parts, and one odd part makes all of it work."""
@@ -223,10 +267,9 @@ def kind_of(tool, given):
     c = command_of(given)
     if not c.strip():
         return "work"
-    quoted = re.sub(r"'[^']*'", "''", c)
-    if "$(" in quoted or "`" in quoted:  # these run inside double quotes too
+    bare = unquoted(c)
+    if bare is None:
         return "work"
-    bare = re.sub(r'"(?:[^"\\]|\\.)*"', '""', quoted)
     bare = bare.replace("2>&1", " ")
     bare = re.sub(r"(?<!\|)\|\s*(?:cut|grep|head|tail)\b[^|;&<>\n]*", " ", bare)  # only trims what the command prints
     if re.search(r"[<>]|(?<!&)&(?!&)", bare):  # a redirect or a background job
@@ -245,7 +288,8 @@ def kind_of(tool, given):
 def measure(events):
     """Epochs of the last work, of the last thing DECIDE has to write down (`owed`: work that is no desk command), of its
     last desk command that writes, and of the last compact; the tokens in the context: 0 right after a compact, None when
-    nothing said it."""
+    nothing said it. A desk command counts as one that wrote once its result says so."""
+    wrote = {}
     out = {"work": 0.0, "owed": 0.0, "desk": 0.0, "compact": 0.0, "context": None}
     for e in events:
         if e[0] == "context":
@@ -254,6 +298,10 @@ def measure(events):
         if e[0] == "compact":
             out["compact"], out["context"] = max(out["compact"], e[1]), 0
             continue
+        if e[0] == "result":
+            if e[2] and e[1] in wrote:
+                out["desk"] = max(out["desk"], wrote[e[1]])
+            continue
         kind = "work" if e[0] == "in" else kind_of(e[2], e[3])
         if kind == "report":
             continue
@@ -261,7 +309,7 @@ def measure(events):
         if kind == "work":
             out["owed"] = max(out["owed"], e[1])
         elif kind == "desk-write":
-            out["desk"] = max(out["desk"], e[1])
+            wrote[e[4] if len(e) > 4 else None] = e[1]
     return out
 
 
@@ -297,25 +345,31 @@ def write_record(name, d):
 
 def is_saved(name, entry, got):
     """The session's state was written down after its last work."""
-    files, decide = [os.path.join(mesh.state_dir(), "handoff", name + ".md")], entry.get("role") == "decide"
-    if entry.get("goalFile") and not decide:
-        files.append(os.path.expanduser(str(entry["goalFile"])))
-    at = 0.0
-    for p in files:
+    if entry.get("role") == "decide":
+        return got["desk"] > 0 and got["desk"] >= got["owed"]
+    at, note = 0.0, os.path.join(mesh.state_dir(), "handoff", name + ".md")
+    goal = os.path.expanduser(str(entry.get("goalFile") or ""))
+    try:
+        with open(note, errors="replace") as fh:
+            if not fh.readline().startswith("Was: "):  # `fleet handoff` starts its excerpt with that
+                at = os.stat(note).st_mtime
+    except OSError:
+        pass
+    if goal:
         try:
-            at = max(at, os.stat(p).st_mtime)
+            at = max(at, os.stat(goal).st_mtime)
         except OSError:
             pass
-    if len(files) > 1:  # `fleet-goal wait` passed after the last edit: the lane said its goal file holds everything
+        # `fleet-goal wait` passed after the last edit: the lane said its goal file holds everything
         mark = os.path.join(mesh.state_dir(), "goal-wait", name + ".json")
         d = cl.read_json(mark)
         try:
-            if os.path.realpath(str(d.get("goal"))) == os.path.realpath(files[1]) \
-                    and abs(cl.num(d.get("goalMtime")) - os.stat(files[1]).st_mtime) < 0.001:
+            if os.path.realpath(str(d.get("goal"))) == os.path.realpath(goal) \
+                    and abs(cl.num(d.get("goalMtime")) - os.stat(goal).st_mtime) < 0.001:
                 at = max(at, os.stat(mark).st_mtime)
         except OSError:
             pass
-    return at >= got["work"] or (decide and got["desk"] > 0 and got["desk"] >= got["owed"])
+    return at >= got["work"]
 
 
 def fleet_wide():
@@ -445,11 +499,11 @@ def facts():
     return {f["name"]: f for f in lifecycle("all-facts", "files")}
 
 
-def ask_opencode(entry, still):
+def ask_opencode(entry, still, got):
     """OpenCode v1 draws no prompt that the typer knows, but its server compacts a session on request: a summary by the
     model of the session's last prompt, and no turn after it. It answers when the summary is done, so the request stays
-    open in a thread while the caller watches for the record."""
-    sid, got = entry["session_id"], []
+    open in a thread while the caller watches for the record. An error that comes later lands in GOT."""
+    sid = entry["session_id"]
     try:
         asks = [m["info"] for m in cl.http(entry["port"], "/session/%s/message" % sid, timeout=15)
                 if table(table(m).get("info")).get("role") == "user"]
@@ -474,7 +528,7 @@ def ask_opencode(entry, still):
     return ("maybe", str(got[0])[:200]) if got else ("sent", "")
 
 
-def type_compact(name, entry, still):
+def type_compact(name, entry, still, late):
     """("sent"|"maybe"|"no", why): whether the CLI has the request."""
     if entry.get("cli") == "opencode" and entry.get("opencodeApi") == "v2":
         if not still():
@@ -483,7 +537,7 @@ def type_compact(name, entry, still):
                             entry["session_id"]], capture_output=True, text=True, timeout=60)
         return ("sent", "") if p.returncode == 0 else ("maybe", (p.stderr or p.stdout).strip()[-200:] or "no answer")
     if entry.get("cli") == "opencode":
-        return ask_opencode(entry, still)
+        return ask_opencode(entry, still, late)
     ok, detail = mesh.type_wake(entry["pane"], "/compact", entry.get("cli"), still)
     if ok and not detail.startswith("skipped"):
         return "sent", ""
@@ -500,6 +554,74 @@ def take_back(pane):
                 mesh._clear_ours(pane, "/compact")
                 return
             time.sleep(0.1)
+
+
+def cut_prompt(messages, began):
+    """The text of the prompt that our OpenCode compact cut off, or None. A prompt that lands between the last look and
+    the request starts a turn, and the server puts the compact into it: the turn then ends with the summary, unanswered
+    (seen on 1.19.0). One that lands while the summary is written is answered after it."""
+    ask, open_turn = None, False
+    for m in messages:
+        info, parts = table(table(m).get("info")), table(m).get("parts") or []
+        if cl.epoch(table(info.get("time")).get("created") or 0) < began or any(
+                table(p).get("type") == "compaction" for p in parts):
+            continue
+        if info.get("summary") is True:
+            return ask if open_turn else None
+        if info.get("role") == "user":
+            ask, open_turn = text_of([p for p in parts if table(p).get("type") == "text"]), True
+        elif info.get("role") == "assistant":
+            open_turn = info.get("finish") == "tool-calls" or not table(info.get("time")).get("completed")
+    return None
+
+
+def ask_again(name, entry, began):
+    """Send a prompt that our compact cut off once more. False: it could not be sent, so the next run tries again."""
+    try:
+        lane = {k: entry.get(k) for k in ("port", "session_id", "opencodeApi")}
+        text = cut_prompt(cl.oc_messages(dict(lane, name=name)) or [], began)
+        if text is None:
+            return True
+        if mesh.pause_hold(name):
+            return False
+        text = "[fleet] This message came in just as your context was compacted, which cut your turn off. " \
+               "Carry on with it; steps you already took are in the summary.\n\n" + text
+        if entry.get("opencodeApi") == "v2":
+            import fleet_opencode
+            fleet_opencode.send_prompt(name, entry["port"], entry["session_id"], text)
+        else:
+            doc, agent = {"parts": [{"type": "text", "text": text}]}, mesh.launch_agent(name)
+            if agent:
+                doc["agent"] = agent
+            cl.http(entry["port"], "/session/%s/prompt_async" % entry["session_id"], doc)
+    except Exception as e:  # noqa: BLE001  the prompt stays owed, whatever the server or its client threw
+        mesh.log("idle-compact %s: could not send the cut prompt again (%s)" % (name, e))
+        return False
+    mesh.log("idle-compact %s: sent the prompt that the compact cut off once more" % name)
+    return True
+
+
+def tidy(name, entry):
+    """After a run that died half way: its /compact may still sit in the box, where no wake gets past it, and a prompt
+    it cut off is unanswered. Leaves the record saying that this idle spell had its try."""
+    import fleet_move
+    rec = record(name, entry.get("session_id"))
+    if not (rec.get("result") == UNFINISHED or rec.get("owes")) or mesh.lane_parking(name):
+        return
+    try:
+        with fleet_move.lane_lock(name):
+            rec = record(name, entry.get("session_id"))
+            if entry.get("cli") == "opencode":
+                rec["owes"] = not ask_again(name, entry, rec["at"])
+            elif not entry.get("pane") or mesh.not_own_pane(name, entry) or mesh.human_active(entry["pane"], HUMAN_QUIET):
+                return
+            else:
+                take_back(entry["pane"])
+            if rec["result"] == UNFINISHED:
+                rec["result"] = UNFINISHED + ", tidied up"
+            write_record(name, rec)
+    except fleet_move.Refused:
+        pass
 
 
 def compact(name, limits):
@@ -524,7 +646,7 @@ def compact(name, limits):
 
 
 def _compact(name, limits):
-    asked, began = [], time.time()
+    asked, late, began = [], [], time.time()
 
     def rules(typed=False):
         entry = mesh.load_roster().get(name) or {}
@@ -533,7 +655,10 @@ def _compact(name, limits):
 
     def still():
         """Asked under the pane lock: before the paste, then before Enter, when the box holds our own text."""
-        why, new, now_entry = rules(typed=bool(asked))
+        try:
+            why, new, now_entry = rules(typed=bool(asked))
+        except Exception as e:  # noqa: BLE001  no answer is a no: our text must not stay behind in the box
+            why = "could not look again: %s" % (str(e) or e.__class__.__name__)[:200]
         if not why and (new["work"] != info["work"] or now_entry.get("session_id") != entry["session_id"]):
             why = "new work"
         if not why and asked:  # the look above took a moment: the box must still hold our text and nothing else
@@ -552,9 +677,9 @@ def _compact(name, limits):
     old = record(name, entry["session_id"])
     ran = (old.get("compacts") or [])[-20:]
     rec = {"session_id": entry["session_id"], "work": info["work"], "at": began, "context": info["context"],
-           "lastActive": info["lastActive"], "quiet": 0, "result": "did not finish", "compacts": ran + [[began, began + WAIT]]}
+           "lastActive": info["lastActive"], "quiet": 0, "result": UNFINISHED, "compacts": ran + [[began, began + WAIT]]}
     write_record(name, rec)  # before a key is typed: whatever happens now, this idle spell gets no second try
-    sent, why = type_compact(name, entry, still)
+    sent, why = type_compact(name, entry, still, late)
     if sent == "no":
         why = next((w for w in asked if w), None) or why
         if not asked or asked[0]:  # refused before a key went: it may be tried again
@@ -568,24 +693,34 @@ def _compact(name, limits):
     poll = mesh._env_float("FLEET_IDLE_COMPACT_POLL", 1)
     end, state = time.time() + mesh._env_float("FLEET_IDLE_COMPACT_WAIT", WAIT), before
     while time.time() < end:
+        over = bool(late) and isinstance(late[0], urllib.error.HTTPError)  # OpenCode gave up on it: one last look
         try:
             state = lifecycle("compact-state", name)
         except (ValueError, OSError, subprocess.SubprocessError):
             pass
-        if state["count"] > before["count"] or state["fails"] > before["fails"]:
+        if state["count"] > before["count"] or state["fails"] > before["fails"] or over:
             break
         time.sleep(poll)
     if state["count"] > before["count"]:
         rec["result"] = "compacted"
     elif state["fails"] > before["fails"]:
         rec["result"] = "failed: %s" % state["why"]
+    elif late and isinstance(late[0], urllib.error.HTTPError):
+        rec["result"] = "failed: its server answered HTTP %d" % late[0].code
     else:
         rec["result"] = "not confirmed%s" % (": " + why if why else "")
     end = time.time() + SETTLE
-    while time.time() < end and (facts().get(name) or {}).get("turn") == "open":
-        time.sleep(poll)
+    try:
+        while time.time() < end and (facts().get(name) or {}).get("turn") == "open":
+            time.sleep(poll)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass  # the compact is over; its result still has to be written down
     # quiet: up to here the session's own clock moved because of us, not because it worked
     rec.update(quiet=time.time() + 2, compacts=ran + [[began, time.time() + 2]])
+    if entry.get("cli") == "opencode":
+        rec["owes"] = True
+        write_record(name, rec)
+        rec["owes"] = not ask_again(name, entry, began)
     write_record(name, rec)
     return True, "%s: %s (context was %s tokens)" % (name, rec["result"], cl.tokens(info["context"]))
 
@@ -604,6 +739,8 @@ def tick():
     rows = [r for r in sessions() if r[2]]
     if not rows or mesh.paused() or fleet_wide():
         return 0
+    for name, entry, _ in rows:
+        tidy(name, entry)
     seen = facts()
     for name, entry, limits in rows:
         if why_not(name, entry, seen.get(name) or {}, limits)[0]:
@@ -662,7 +799,11 @@ def main(argv):
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)  # one session at a time in the whole fleet
         except OSError:
             return 0
-        return tick()
+        try:
+            return tick()
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            print("FAIL idle-compact: %s" % (str(e) or e.__class__.__name__)[:300])
+            return 1
 
 
 if __name__ == "__main__":

@@ -8,7 +8,8 @@
 # session id it knows; nolog true, no log lines. Like the real one it names each directory it loads, and what POST /log
 # sends, in $XDG_DATA_HOME/opencode/log/opencode.log, so a test must set a private XDG_DATA_HOME.
 # $FLEET_STATE/oc-messages.json, when there, is what every session's /message answers. POST .../summarize then adds its body
-# to oc-summarize.jsonl and, a second later, the finished summary to those messages; summarize "refuse" answers 400.
+# to oc-summarize.jsonl and, a second later, the finished summary to those messages; summarize "refuse" answers 400,
+# "late" answers 500 after 3 s. A prompt goes to oc-prompts.jsonl.
 # A new launch is a new process in a new pane, so the file holds for it too. argv goes to $FLEET_STATE/oc-argv/<port>.
 import http.server, json, os, sys, threading, time, urllib.parse, uuid
 TEST = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -103,6 +104,9 @@ class H(http.server.BaseHTTPRequestHandler):
             fh.write(json.dumps(body) + "\n")
         if now()[0].get("summarize") == "refuse":
             return self.reply(400, {})
+        if now()[0].get("summarize") == "late":
+            time.sleep(3)
+            return self.reply(500, {})
         time.sleep(1)
         path, at = os.path.join(state, "oc-messages.json"), int(time.time() * 1000)
         with open(path) as fh:
@@ -118,6 +122,9 @@ class H(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         if self.path.endswith("/summarize"):
             return self.summarize(json.loads(body.decode("utf-8")))
+        if self.path.endswith("/prompt_async"):
+            with open(os.path.join(state, "oc-prompts.jsonl"), "a") as fh:
+                fh.write(body.decode("utf-8") + "\n")
         if self.path != "/log":
             return self.reply(200, {})
         cfg = now()[0]
