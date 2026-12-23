@@ -454,6 +454,7 @@ test_roster_lock_takeover.sh	21.0
 test_rules_env.py	3.0
 test_rules_live.sh	0.0
 test_rules_scope.sh	27.5
+test_rules_trim_moved.py	0.5
 test_run_all_bytecode.py	1.0
 test_run_all_env_secrets.py	1.0
 test_run_all_quiet.py	3.6

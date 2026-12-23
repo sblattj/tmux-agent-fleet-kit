@@ -58,6 +58,7 @@
   - A new peer on a further relay starts with only the lanes named at `join` and with its files off; `join` prints how to open more. The first relay and peers already set up keep what they have, and `fleet relay status` shows each peer's lanes and files setting.
   - `fleet relay send-file` refuses a file that came in on another relay, also through a link or as an exact copy while its hash is on record. Changed or retyped content is not caught.
   - Messages of several lines show their later lines indented in `peer_inbox`. The stored text is unchanged.
+- The shared rules every desk and lane reads at start are about 4,600 bytes shorter, so each one starts with less in its context (refs #920). No rule was dropped: reasons, rare cases and settings moved to a new skill, `fleet-rules-detail`, which any CLI prints with `fleet skills show fleet-rules-detail` (one more file per desk: `route.md`, `auth.md`, `outbox.md`, `inbox.md`). `test/fixtures/rules_trim/moved-rules.tsv` lists where each old rule is now.
 
 ### Fixed
 
