@@ -209,6 +209,24 @@ jq '.lanes.ONE.state = "down"' "$ROLL" > "$ROLL.t" && mv "$ROLL.t" "$ROLL"
 run "$FLEET" reopen ONE --no-proof; eq "ONE reopens" 0 "$rc" || said
 t "ONE runs" waitfor up ONE; one_session ONE
 
+# ---- somebody stops it after that: the old record starts nobody
+for n in $DESKS $OK $LEFT FAILR; do talk "$n" none; done
+run "$FLEET" stop ONE; t "a person stopped ONE" down ONE
+o0=$(starts ONE)
+run "$FLEET" restart --all --wait 5 --no-proof
+eq "ONE is left alone: exit 3" 3 "$rc" || said
+has "it says that somebody stopped it" "$out" "somebody stopped it"
+t "ONE stays down" down ONE; eq "ONE was not started" "$o0" "$(starts ONE)"
+run "$FLEET" reopen ONE --no-proof; t "ONE runs again" waitfor up ONE; one_session ONE
+
+# ---- the runner of a desk looks as closely as the run does: a background command holds it, once and without news to AUTH
+turn AUTH shell
+a0=$(starts AUTH) n0=$(lines AUTH 'desk restart of AUTH')
+run env FLEET_RESTART_ALL=1 "$FLEET" desks restart AUTH --wait --timeout 0 --no-proof
+t "AUTH's runner refuses" test "$rc" != 0; has "it says why" "$out" "AUTH has a background command running"
+eq "AUTH was not touched" "$a0" "$(starts AUTH)"; eq "and heard nothing" "$n0" "$(lines AUTH 'desk restart of AUTH')"
+turn AUTH idle
+
 # ---- ROUTE runs it: it goes on without ROUTE, and ROUTE is the last. The relay agent, a side run of ROUTE, runs again
 mkdir -p "$T/sec"; chmod 700 "$T/sec"
 ( umask 077; head -c 32 /dev/urandom | base64 > "$T/sec/key"; printf 'tok-made-up-%s\n' "$$" > "$T/sec/token" )

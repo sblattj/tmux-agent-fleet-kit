@@ -1187,9 +1187,28 @@ def paused(starting=False):
     return fleet_pause.reason(for_message=not starting)
 
 
+def restart_all_hold(to):
+    """Issue #1063: why a message to <to> only waits in its inbox: a running fleet restart --all is stopping or starting it
+    and wakes it for the message right after. None once that run ended or died. The outcome line of a desk's own runner
+    (FLEET_RESTART_RUNNER) goes through."""
+    rec = _read_state_json(os.path.join("restart", "rolling.json"))
+    lanes, r = rec.get("lanes"), rec.get("runner")
+    x = lanes.get(to) if isinstance(lanes, dict) else None
+    if not isinstance(x, dict) or x.get("state") != "down" or not isinstance(r, dict) or os.environ.get("FLEET_RESTART_RUNNER"):
+        return None
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import fleet_pause
+    if not fleet_pause._alive(r.get("pid")) or fleet_pause.start_of(r["pid"]) != r.get("start"):
+        return None
+    return "fleet restart --all is restarting %s: it is woken for this once it is back" % to
+
+
 def pause_hold(to):
     """Hold the wake or reopen of <to>: the text for the sender, or None when the fleet is not paused (any more), and then
     the caller wakes the lane itself. Only after the inbox line is written."""
+    held = restart_all_hold(to)
+    if held:
+        return held
     if not os.path.lexists(os.path.join(state_dir(), "pause.json")):
         return None
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

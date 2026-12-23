@@ -57,6 +57,9 @@ CUT = {  # kind of work -> what the lane hears after the restore
     "browser-job": "your browser job was cut: ask for it again if you still need it",
     "sign-in": "a sign-in for you was cut: ask for it again if you still need it",
     "monitor": "your Monitors ended with your session: start them again",
+    "unknown": "it could not be told whether a turn of yours was running: check what you were doing before you go on",
+    "release-gate": "your release gate was cut: run it again",
+    "goal-rearm": "your goal was being typed back and may not run: say so to ROUTE if it does not",
 }
 TIDIED = (("live", "parked"), ("live", "done"), ("parked", "done"))  # fleet cleanup may say so of a lane that is down
 LEFT_OUT = ("no-return",)  # cut on purpose, and not expected back

@@ -114,7 +114,17 @@ def held_lock():
     """Every change from paused to not paused and every marker is made under this."""
     os.makedirs(held_dir(), exist_ok=True)
     with open(os.path.join(held_dir(), ".lock"), "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        end = time.monotonic() + 3
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:  # fleet restart --all holds it from a lane's stop to its start (issue #1063)
+                    print("waiting: another command is stopping or starting a lane (fleet restart --status)", file=sys.stderr, flush=True)
+                    fcntl.flock(f, fcntl.LOCK_EX)
+                    break
+            time.sleep(0.05)
         yield
 
 

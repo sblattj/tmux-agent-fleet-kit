@@ -640,6 +640,9 @@ def agy_activity(sid):
     return os.path.getmtime(f) if f else 0
 
 
+GOAL_UNREAD = set()  # sessions whose goal could not be read in this run
+
+
 def goal_state(e, *, preserve_resume_state=False):
     cli, sid = e.get("cli"), e.get("session_id")
     r = None
@@ -654,6 +657,9 @@ def goal_state(e, *, preserve_resume_state=False):
     elif cli == "agy":
         r = agy_goal(sid)
     if r is None:
+        # issue #1063: there is a goal store and it gave no answer, unlike a lane that never had one
+        if (cli == "opencode" and e.get("port")) or (cli == "codex" and os.path.exists(os.path.join(CODEX_HOME, "goals_1.sqlite"))):
+            GOAL_UNREAD.add(sid)
         r = (e.get("goalState") or "none", 0)
     state, since = r
     ov = to_epoch(e.get("goalStoppedAt"))
@@ -1271,7 +1277,7 @@ def facts(name, e, act):
     elif role in RETIRED_ROLES and not alive:  # the four desks replaced these; a live one is left alone, as
         action = "forget"                       # `fleet forget` without --force refuses a live pane
     return {"name": name, "cli": e.get("cli"), "role": role, "tier": e.get("model") or "-", "status": status,
-            "pane": pane, "paneAlive": alive, "goalState": gs, "goalStoppedAt": int(since) if gs == "stopped" else 0,
+            "pane": pane, "paneAlive": alive, "goalUnread": e.get("session_id") in GOAL_UNREAD, "goalState": gs, "goalStoppedAt": int(since) if gs == "stopped" else 0,
             "lastActive": int(last), "unread": un, "unreadYoung": young, "action": action, "bgShell": shell,
             "turnOpen": bool(turn), "turn": {True: "open", False: "idle", "waiting": "dialog"}.get(turn, "unknown"),  # #1053
             "launchedAt": int(launched), "goalCompletedAt": completed,

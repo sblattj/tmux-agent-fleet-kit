@@ -109,7 +109,7 @@ roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[
 pane_alive() { [ -n "${1:-}" ] && lane_alive "$desk" "$1" --no-dead; }  # pane -> 0 when it is live and DESK's own
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
-run_mode=0 sides=
+run_mode=0 sides= rall=
 if [ "${1:-}" = _run ]; then run_mode=1; shift
 elif [ "${1:-}" = _idle ]; then run_mode=2 sides=1; shift; fi  # the move to 1.0 asks before it closes a desk: one read, 0 when idle
 desk= timeout=900 poll=$poll_default noproof=0 wait=0 dry=0 move=0 mcli= mback=0 mrecover=0
@@ -157,6 +157,8 @@ command -v tmux >/dev/null 2>&1 || die "missing dependency: tmux"
 log() { mkdir -p "$STATE/log"; printf '%s %s\n' "$(now)" "$*" | tee -a "$LOG"; }
 tell() { # one outcome line to DESK's inbox and ROUTE's (never fails the runner)
   local to sent= also=
+  # issue #1063: fleet restart --all tries again and says at its end what it left alone; a line per try would wake DESK
+  case $rall:$1 in 1:*"nothing was stopped"*) return 0 ;; esac
   # issue #505: ROUTE may be down then, and nobody reads its inbox
   case $desk:$1 in ROUTE:*" FAILED: "*|ROUTE:*" NOT DONE: "*) also=DECIDE ;; esac
   for to in "$desk" ROUTE $also; do
@@ -199,9 +201,14 @@ if desks.side_run(sys.argv[2], Path(sys.argv[3])):
     print("a side run is still running")
 PY
 }
+restart_all_left() { # issue #1063: what fleet restart --all still sees running at DESK; nothing when it may be stopped
+  local o; o=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_restart_all.py" --left-of "$desk" 2>/dev/null) || o="can't tell what $desk still runs"
+  printf '%s' "$o" | head -1
+}
 idle_now() { # pane sid -> 0 when no turn is running (prints "background task running" when one is, #204); prints why not
   local st bg= side
   # issue #505: the stop ends DESK's side runs. The move to 1.0 waits for them. First, so that the idle read is the last one
+  if [ -n "$rall" ]; then side=$(restart_all_left); if [ -n "$side" ]; then echo "$side"; return 1; fi; fi
   if [ -n "$sides" ]; then side=$(side_run); if [ -n "$side" ]; then echo "$side"; return 1; fi; fi
   # a restart queued by `fleet update` from DESK's own pane: the stop would end the update too, also one run again there
   if [ -n "${FLEET_RESTART_AFTER_PIDS:-}" ] && update_runs; then echo "fleet update is still running"; return 1; fi
@@ -544,6 +551,7 @@ move_done() { # role_current's rc -> the move worked: record it on the row, star
 }
 runner() {
   local tabs; sides=${FLEET_RESTART_CHECK_TABS:-}; unset FLEET_RESTART_CHECK_TABS  # only `fleet update` sets it; not for the desk
+  rall=${FLEET_RESTART_ALL:-}; unset FLEET_RESTART_ALL  # only fleet restart --all sets it (issue #1063)
   local pane sid start dl ok=0 why up rc dir rc_line newp= newsid held bgseen= rearm= lh upwarn= rr= rpf= skillnote= skillname= backnote= relay= relaynote= upok= dlg= rdlg= reopened= focus_win= focus_clients=
   local mfcli= bcli= bsid=
   trap 'rm -rf "${LOCK:?}"; desks_lock_drop $$' EXIT
