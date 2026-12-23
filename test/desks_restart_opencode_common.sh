@@ -12,11 +12,12 @@ FLEET=${DESKS_RESTART_TEST_FLEET:-$KIT/bin/fleet}
 T=$(mktemp -d "${TMPDIR:-/tmp}/drotest.XXXXXX")
 export FLEET_TMUX_SOCKET=drotest-$$ FLEET_TMUX_SESSION=dros FLEET_BG_SESSION=drobg
 export FLEET_STATE=$T/state FLEET_CLAUDE_HOME=$T/claude
+export HOME=$T/home  # the idle check also reads the log under ~/.local/share, and the real one can grow faster than it reads
 export FLEET_SIDE_WATCH_SPAWN=0 FLEET_CDP_URL=http://127.0.0.1:1 CDP_ARTIFACT_DIR=$T/cdp FLEET_STOP_WAIT=0
 export XDG_CONFIG_HOME=$T/config XDG_DATA_HOME=$T/data FLEET_CONFIG_DIR=$T/config/fleet FLEET_RULES_SCOPE=lanes FC_RUN_ID=drotest-$$
 unset FLEET_ROLE FLEET_NAME TMUX TMUX_PANE FLEET_BIN FLEET_NO_DESKS FLEET_ROLES_DIR FLEET_ROLES_FILE
 W=$T/work
-mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/sessions" "$W" "$T/bin" "$XDG_CONFIG_HOME/opencode"
+mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/sessions" "$W" "$T/bin" "$XDG_CONFIG_HOME/opencode" "$HOME"
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?
