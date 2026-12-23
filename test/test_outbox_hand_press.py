@@ -660,6 +660,86 @@ class Ends(Hand):
             rc, out = self.say("confirm sent %s" % n)
         self.assertEqual(rc, 0, out)
 
+    def joined_answer(self, *, before=False, copied=False, reverse=False, words="sent", live=False):
+        other = "The second report is ready."
+        if reverse:
+            self.draft("b", other)
+            self.edit("b", createdAt="2025-01-01T00:00:00Z")
+        n = self.approved()
+        host = "b" if reverse else "a"
+
+        def join():
+            mid, text = ("a", TEXT) if reverse else ("b", other)
+            self.assertIn("MERGE", self.add(mid, text, "--join", host, thread=THREAD))
+
+        if before:
+            join()
+        if copied:
+            self.fleet("copy", "a", desk="decide")
+        else:
+            if not live:
+                self.expire("a")
+            self.assertIn("held", self.press("a", TEXT, rc=1))
+        if not before:
+            join()
+        prior = self.parts(host)
+        self.answer(n, words)
+        self.assertEqual(self.state_of(host), "drafted")
+        kept = self.parts(host)
+        self.assertEqual({p["id"]: p["text"].strip() for p in kept["parts"]}, {"a": TEXT.strip(), "b": other})
+        if words == "sent":
+            self.assertEqual(kept["sentOutside"], {"a": "unknown"})
+            self.assertNotEqual(kept["token"], prior["token"])
+            self.combine(host, other, token=prior["token"], rc=1)
+        else:
+            self.assertEqual(kept["sentOutside"], {})
+        self.combine(host, other if words == "sent" else TEXT + other)
+        self.fleet("verify", host)
+        self.send(host, rc=1)
+        self.assertEqual(self.sent(), [])
+        self.approve_shown(host)
+        self.answer_with('{"sent":true,"mid":"new-post"}')
+        self.send(host)
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn(other, self.sent()[0]["text"])
+
+    def test_join_before_report(self):
+        self.joined_answer(before=True)
+
+    def test_join_before_live_report(self):
+        self.joined_answer(before=True, live=True)
+
+    def test_join_after_report(self):
+        self.joined_answer()
+
+    def test_join_after_copy(self):
+        self.joined_answer(copied=True)
+
+    def test_join_into_older_draft(self):
+        self.joined_answer(reverse=True)
+
+    def test_join_not_sent(self):
+        self.joined_answer(words="not sent")
+
+    def test_join_in_another_chat(self):
+        n = self.approved()
+        self.expire("a")
+        self.press("a", TEXT, rc=1)
+        other = "19:another@thread.v2"
+        self.add("a", TEXT, thread=other)
+        self.assertIn("MERGE", self.add("b", "Second report", "--join", "a", thread=other))
+        prior = self.parts("a")
+        self.answer(n, "sent")
+        self.assertEqual(self.parts("a"), prior)
+        self.assertEqual(self.state_of("a"), "drafted")
+
+    def test_report_without_join(self):
+        n = self.approved()
+        self.expire("a")
+        self.press("a", TEXT, rc=1)
+        self.answer(n, "sent")
+        self.assertEqual(self.state_of("a"), "sent")
+
     def test_08_not_sent_immediately_after_copy(self):
         self.draft("a")
         n = self.shown("a")[0]

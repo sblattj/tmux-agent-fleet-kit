@@ -55,6 +55,8 @@
 
 ### Fixed
 
+- Answering `sent N` for a held text keeps other drafts joined to it open for review.
+
 - The outbox keeps a hand press reported during a send on the same card until the human answers.
 
 - `fleet burn`'s dollar estimate (off by default) now has prices for Opus 5.6, its fast mode and Sonnet 5.6 (fixes #1040). Before, their tokens showed as `unknown` and were left out of the daily total and the `daily_cap_usd` check. The 5.5 prices stay, since earlier calls ran on them. The whole table was checked against Anthropic's pricing page on 2026-12-21.

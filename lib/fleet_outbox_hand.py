@@ -596,6 +596,17 @@ def mark(r, answer, by):
         r["found"] = None
 
 
+def joined_host(d, m, r):
+    """Find the draft holding this earlier text at this destination, in either join order."""
+    host = ob.living.host_of(d, m)
+    if not host or not any(same_target(target, place(host)) for target in r["places"]):
+        return None
+    if host is m and current(r, m):
+        return host if host.get("merge") else None  # a finished combination may itself be the held text
+    parts = (host.get("merge") or {}).get("parts", []) + host.get("mergedFrom", [])
+    return host if any(p["id"] == r["id"] and p.get("sha") == r.get("sha") for p in parts) else None
+
+
 def cmd_hold_answer(a):
     by = ob.desk.recorder(a, "hold-answer")
     with ob.Locked():
@@ -618,7 +629,17 @@ def cmd_hold_answer(a):
                 mark(x, a.answer, by)
                 x.pop("derived", None)
         changed = same and m["state"] in ob.OPEN
-        if changed and a.answer == SENT:
+        host = joined_host(d, m, r) if a.answer == SENT else None
+        if host:
+            host.setdefault("sentOutside", {}).setdefault(a.id, "unknown")
+            if host.get("merge"):
+                host["merge"]["token"] = uuid.uuid4().hex[:12]
+            if host["state"] in ob.OPEN:
+                fresh_start(host)
+                host.pop("approval", None)
+                ob.set_state(host, "drafted" if host.get("merge") else "stale")
+            ob.log("sent-earlier-text", m, into=host["id"], settledBy=by)
+        elif changed and a.answer == SENT:
             m["sentPrior"] = m["state"]
             ob.set_state(m, "sent")
             m.update(sentAt=ob.iso(), sentBy=by, sentProof="confirmed")
@@ -628,10 +649,13 @@ def cmd_hold_answer(a):
             ob.living.new_revision(m)
         elif changed:
             fresh_start(m)
-        if changed:
+        if changed or host:
             ob.save_ledger(d)
         save([x for x in rows if not x.get("derived")], d, journal)
         ob.log("hold-" + a.answer, m or {"id": a.id}, settledBy=by, number=r["card"].get("number"))
+    if host:
+        print("OK the held text of %s is sent. The other text stays in %s" % (a.id, host["id"]))
+        return 0
     print("OK draft %s %s: %s. The hold on its text is over%s" % (
         label, a.id, "recorded as sent" if a.answer == SENT else "not sent",
         "" if a.answer == SENT else "; it needs a new card and a new send"))
