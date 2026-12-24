@@ -2178,14 +2178,15 @@ conversation its `cmd` is not run while none is accepted. Acceptances of sources
   accepting an id takes it off.
 - Whole or per conversation (#670, #1070): the source's `watch` (`"all"` or `"accepted"`, only with `list_cmd`; any
   other value or no `list_cmd` is a config error), else `accepted.json` `"chats"` (`"all"` or `"accepted"`), else per
-  conversation. A new setup (no `accepted.json`, no `sources-log.jsonl`, no `seen-*.jsonl`) is written with
+  conversation. A new setup (no `accepted.json`, no `sources-log.jsonl`, no `suggested.json`, no `seen-*.jsonl`) is written with
   `"chats": "all"`. A setup without the key is never widened by an update.
 - Read whole, the source needs nothing accepted: an item passes when its `thread` is set, is not `new-senders` and is
   not declined (declined = muted: `drop SOURCE ID` takes any id, listed or not; `accept` unmutes; `drop SOURCE` with no
   id exits 1). The handed file adds `"watch": "all", "allSince": ISO`, the time a marking poll (or the yes) first turned
   the mode on (`watch-all.json`, forgotten once the mode is off; a `--no-mark` poll before that hands the current
   time). The exporter reads every conversation not declined, messages after `since[ID]` or else `allSince`. No call rows
-  are made for the source.
+  are made for the source. Poll itself leaves out (unseen) a chat item dated, with a zone, before that time in a chat
+  not accepted.
 - Items of a `list_cmd` source from `poll` and `what-changed` carry the mute command: `mute` in JSON,
   ` [mute: fleet inbox sources drop SOURCE ID]` in text (id shell-quoted; none for `new-senders`, no thread, or an id
   over 200 characters or with control characters).
@@ -2211,7 +2212,9 @@ conversation its `cmd` is not run while none is accepted. Acceptances of sources
   moves. A bare pick, an overtaken call or another
   sender's answer writes nothing and settles nothing.
 - The chats call (#1070): opened once, before any row call, when `accepted.json` has no `"chats"` and an active
-  `list_cmd` source has no `watch`. Options "read them all from now on" (recommended) and "keep per-chat accept". Only
+  `list_cmd` source has no `watch`; it names every such source in `inbox.toml`, and the answer covers sources added
+  later. A yes brings back chats that were only left out by accepting `new-senders` (no drop in the log), and turns the
+  mode on as of the answer (with `new-senders` accepted: as of when the call opened). Options "read them all from now on" (recommended) and "keep per-chat accept". Only
   an authentic yes writes `"chats": "all"`; keep writes `"accepted"`; free text or an amended answer writes nothing;
   none of those is asked again (`sources-ask.json` `chatsAsked`). An overtaken call or another sender's answer is asked
   again. Muted chats stay muted.

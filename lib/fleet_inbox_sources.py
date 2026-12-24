@@ -70,6 +70,7 @@ SHOWN = 20  # conversations one call offers; "accept all" never takes one the hu
 DOWNSIDE = "lets in messages from people you never picked"
 _NUM = r"[+-]?\d{1,3}"
 _PICK = re.compile(r"^(?:\(?b\)?\s*:?\s*)?(?:pick\s*:?\s*)?(%s(?:(?:\s*,\s*|\s+)(?:and\s+)?%s)*)$" % (_NUM, _NUM), re.I)
+_ZONED = re.compile(r"(?:Z|[+-]\d\d:?\d\d)$")
 _ALL = re.compile(r"^(?:\(?a\)?\s*:?\s*)?accept all\.?$", re.I)  # the option's name typed, not its letter
 _READ_ALL = re.compile(r"^(?:\(?a\)?\s*:?\s*)?(?:yes|read (?:them )?all)\.?$", re.I)  # the same for read them all
 
@@ -114,6 +115,36 @@ def all_since(name):
     """The turn-on time of a source read whole; now when none was recorded yet (a --no-mark poll before the first
     marking one), so nothing older is asked for."""
     return _stamps("all").get(name) or _now()
+
+
+def too_old(doc, name, src, item, since):
+    """A message from before a chat source was read whole, in a chat nobody accepted. The exporter is asked not to
+    print it; this is the kit not taking its word. An item with no zoned time passes."""
+    if not src.get("list_cmd") or src.get("kind") == "calendar" or not watches_all(doc, src):
+        return False
+    stamp = item.get("time")
+    if str(item.get("thread")) in doc["conversations"].get(name, {}) or not isinstance(stamp, str) \
+            or not _ZONED.search(stamp):
+        return False
+    when, floor = A._parse(stamp), A._parse(since)
+    return bool(when and floor and when < floor)
+
+
+def muted_by_hand():
+    """{source: the ids someone dropped}, from the log. Accepting new-senders also declines what it leaves out, with
+    no drop logged, and reading every chat brings those back."""
+    out = {}
+    try:
+        with open(paths()["log"], encoding="utf-8") as f:
+            for text in f:
+                try:
+                    row = json.loads(text)
+                    out.setdefault(row["source"], set()).update(i for i in row["dropped"] if isinstance(i, str))
+                except (ValueError, KeyError, TypeError):
+                    continue
+    except FileNotFoundError:
+        pass
+    return out
 
 
 def prove(doc, name, items):
@@ -184,7 +215,8 @@ def load(cfg):
         if not cfg or os.path.exists(p["log"]):  # a deleted list is not an upgrade: nothing is accepted
             return d, False
         d["sources"] = {n: _now() for n, s in cfg.items() if not s.get("list_cmd")}
-        if not glob.glob(os.path.join(glob.escape(p["dir"]), "seen-*.jsonl")):  # nothing was ever read: a new setup
+        # nothing was ever read or listed: a new setup
+        if not (os.path.exists(p["suggested"]) or glob.glob(os.path.join(glob.escape(p["dir"]), "seen-*.jsonl"))):
             d["chats"] = "all"
         return d, True
     except (OSError, ValueError) as e:
@@ -307,12 +339,12 @@ def _change(cfg, rows, by, how, call_id=None, answer=None):
             if i in no:
                 no.remove(i)
         else:
-            if acc.pop(i, None) is not None or i not in no:
-                log["dropped"].append(i)
+            acc.pop(i, None)
+            log["dropped"].append(i)  # also when already left out: it is what makes a mute one the human chose
             if i != NEW and i not in no:
                 no.append(i)
     for name, log in done.items():
-        if NEW in log["added"]:  # it is for conversations that start later, so what is listed now stays out
+        if NEW in log["added"] and not watches_all(doc, cfg.get(name) or {}):  # it is for conversations that start later, so what is listed now stays out
             acc, no = doc["conversations"][name], doc["declined"][name]
             no += [c["id"] for c in suggested(name) if c["id"] != NEW and c["id"] not in acc and c["id"] not in no]
     dropped = {r["source"] for r in rows if r["op"] == "-"}
@@ -480,11 +512,16 @@ def chats_due(cfg, doc, ask):
     return [n for n, src in cfg.items() if src.get("list_cmd") and not src.get("watch")]
 
 
+def _stays_muted(doc, name, by_hand):
+    return [i for i in doc["declined"].get(name, []) if i == NEW or i in by_hand.get(name, ())]
+
+
 def chats_question(doc, names):
     listed = ", ".join("%s (%d chat(s) accepted)" % (n, len(doc["conversations"].get(n, {}))) for n in names)
-    muted = sum(i != NEW for n in names for i in doc["declined"].get(n, []))
+    by_hand = muted_by_hand()
+    muted = sum(i != NEW for n in names for i in _stays_muted(doc, n, by_hand))
     return ("Read every chat from now on? INBOX reads only the chats you accepted in %s. Yes reads new messages of "
-            "every chat there and asks about none; old messages are not replayed. %sMute any one with `fleet inbox "
+            "every chat there and in chat sources added later, and asks about none; old messages are not replayed. %sMute any one with `fleet inbox "
             "sources drop SOURCE ID` in your own shell. The exporter has to honor \"watch\" and \"allSince\", which "
             "`fleet inbox sources accepted` checks." % (listed, "%d muted chat(s) stay muted. " % muted if muted else ""))
 
@@ -553,7 +590,8 @@ def _settle(cfg):
         if not ok:
             said = "answered by %s, not the human: nothing written" % (by or "an unrecorded sender")
         elif chats:
-            said = _settle_chats(cfg, W._choice(row), row.get("answer") or "", by, cid)
+            said = _settle_chats(cfg, W._choice(row), row.get("answer") or "", by, cid,
+                                 pend.get("at"), row.get("answeredAt"))
             ask["chatsAsked"] = True
         else:
             choice, answer = W._choice(row), row.get("answer") or ""
@@ -584,7 +622,7 @@ def _settle(cfg):
     return "%s %s" % (cid, said)
 
 
-def _settle_chats(cfg, choice, answer, by, call_id):
+def _settle_chats(cfg, choice, answer, by, call_id, opened, answered):
     """The human's answer to the read-them-all call. Only a yes widens. Call it under locked()."""
     yes = choice == "read" or (choice == "own" and bool(_READ_ALL.match(answer.strip())))
     if not (yes or choice == "keep"):
@@ -592,10 +630,20 @@ def _settle_chats(cfg, choice, answer, by, call_id):
                 'inbox.toml reads every chat' % by)
     doc = _ensure(cfg)
     doc.update(chats="all" if yes else "accepted", at=_now(), by=by)
+    if yes:
+        by_hand = muted_by_hand()
+        doc["declined"] = {n: _stays_muted(doc, n, by_hand) for n in doc["declined"]}
     A._write_private(paths()["accepted"], doc)
     _log({"at": doc["at"], "by": by, "how": "call", "source": None, "added": [], "dropped": [], "chats": doc["chats"],
           "callId": call_id, "answer": answer})
-    stamp_all(cfg, doc)  # from this answer on, not from the next poll
+    if yes:  # on from the answer, not from this poll. With new-senders accepted its strangers were already being
+        have = _stamps("all")  # read, so from when the call opened: nothing sent since then is lost
+        for n, src in cfg.items():
+            if n not in have and watches_all(doc, src):
+                when = A._parse(opened if NEW in doc["conversations"].get(n, {}) else answered)
+                have[n] = A._iso(when) if when else _now()
+        A._write_private(paths()["all"], have)
+    stamp_all(cfg, doc)
     return "(%s): %s" % (by, "every chat is read from now on" if yes else "per-chat accept kept")
 
 
@@ -618,8 +666,8 @@ def ask_now(cfg, names=None):
                 return None  # one call at a time
             doc = _ensure(cfg)
             active = cfg if names is None else {n: cfg[n] for n in names if n in cfg}
-            due = chats_due(active, doc, ask)  # before any per-chat call: a yes leaves nothing to add
-            if due:
+            due = chats_due(cfg, doc, ask)  # before any per-chat call: a yes leaves nothing to add
+            if set(due) & set(active):  # one answer for the setup, so it names every chat source, polled or not
                 pending = {"kind": "chats", "rows": [], "unseen": {}}
                 text, opts = chats_question(doc, due), chats_options()
                 brief = "Should INBOX read every chat from now on?"
@@ -681,7 +729,8 @@ def curate(cfg, op, name, ids=(), every=False):
             if not by_conv and not (op == "-" and acc):
                 raise ValueError("%s has no list_cmd, so it is accepted or dropped whole: leave out the ids" % name)
             ids = list(dict.fromkeys(labels if every else ids))
-            mute = op == "-" and src is not None and watches_all(doc, src)  # any thread id it reads can be muted
+            # any thread id it reads can be muted, a stranger's that new-senders let in too
+            mute = op == "-" and src is not None and (watches_all(doc, src) or NEW in acc)
             bad = [i for i in ids if i not in labels and not (op == "-" and i in acc)
                    and not (mute and i != NEW and len(i) <= 200 and i == _clean(i, None))]
             if bad or not ids:
@@ -783,6 +832,8 @@ def main(argv):
             return 0
         rc = 0
         if a.cmd == "ask" or (a.cmd == "suggested" and a.refresh):
+            with locked():
+                _ensure(cfg)  # before suggested.json exists, which would read as an earlier version's
             for n, e in refresh(cfg, enabled, force=a.cmd == "suggested"):
                 sys.stderr.write("INBOX-ERR %s %s\n" % (n, e))
                 rc = 0 if a.cmd == "ask" else 1

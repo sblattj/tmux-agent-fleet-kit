@@ -1020,6 +1020,13 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
             if calendar:
                 items = [o for o in items if not _calendar().is_coverage(o)]
             kept = [o for o in items if S.lets_through(doc, n, cfg[n], o)]
+            floor = S.all_since(n)
+            fresh = [o for o in kept if not S.too_old(doc, n, cfg[n], o, floor)]
+            if len(fresh) < len(kept):
+                print("INBOX-WARN %s left out %d item(s) older than %s, when every chat started being read" % (
+                    n, len(kept) - len(fresh), floor), file=err)
+                items = [o for o in items if o not in kept or o in fresh]
+                kept = fresh
             if current[n]["kind"] == "mail" and invite_mail:
                 kept = [o for o in kept if _calendar().mail_ref(o.get("id")) not in invite_mail]
             if calendar:  # the kit's own cut: no title, attendee, body or link gets past this line
