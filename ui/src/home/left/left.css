@@ -42,7 +42,7 @@
 .home button.wait-news { flex: 0 0 auto; min-height: 28px; border: 0; border-radius: 6px; background: var(--bg-soft); color: var(--accent); cursor: pointer; }
 .tags { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .wait-main > .tags { padding: 2px 0 0 6px; }
-.tags .call-label { border-width: 0; border-radius: 5px; background: var(--bg-raised); font-weight: 600; line-height: 18px; }
+:is(.tags, .wait-q) .call-label { border-width: 0; border-radius: 5px; background: var(--bg-raised); font-weight: 600; line-height: 1.2; }
 .wait-row:has([aria-current]) .wait-letter { background: var(--bg-input); }
 .tag { padding: 0 6px; border-radius: 5px; background: var(--bg-raised); color: var(--fg-muted); font-size: .75rem; line-height: 18px; white-space: nowrap; }
 .tag-warn { background: var(--bg-warn); color: var(--warn); }

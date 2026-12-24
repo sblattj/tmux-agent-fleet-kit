@@ -492,8 +492,8 @@ class TestBrowser(Base):
 
     def leave_home(self):
         """From the first screen (#989), which has no tab bar, to CMD, the way a person goes: the Desks button."""
-        self.browser.cdp.wait("!!document.querySelector('.home .home-desks')")
-        self.browser.click(".home .home-desks")
+        self.browser.cdp.wait("!!document.querySelector('.home .home-desks[title*=AUTH]')")
+        self.browser.click(".home .home-desks[title*=AUTH]")
         self.browser.cdp.wait("document.querySelectorAll('[role=tab]').length >= 6")
 
     def open_desks(self, h):
@@ -827,7 +827,7 @@ class TestBrowser(Base):
                     self.assertGreaterEqual(m["middle"], 0.4 * width, where)
                 self.assertEqual((m["overflow"], m["sides"]), (0, [0, 0]), where)
                 self.assertTrue(m["who"], where)
-                self.assertTrue(m["tailIn"] and m["faded"], where)
+                self.assertTrue(m["tailIn"] and (m["faded"] or columns == 1), where)  # one column: the chat is away
                 self.assertEqual(m["end"], "-q1291", where)
                 if columns > 1:
                     self.assertTrue(m["cut"], where)
