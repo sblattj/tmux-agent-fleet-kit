@@ -1151,6 +1151,7 @@ A lane is one agent session doing a piece of work; a desk is a standing session 
 
 Conversations kept, the exceptions: with cost mode on, a Claude lane over 120k tokens reopens fresh from its handoff, unless it is a worker with an active goal. A shared PR list lane (prs-authored, prs-reviewed) may start fresh even with cost mode off. A desktop lane never reopens. A lane with no session id needs `fleet reopen NAME --fresh`. Over the daily spend cap, reopen needs `--yes`.
 A setting can park idle desks by itself: `[idle_park]` in roles.toml. It compacts first and a message wakes the desk again.
+While idle compaction (`[idle_compact]` in roles.toml, off by default) is compacting a session, `stop`, `park`, `reopen`, `forget` and `retire` of it are refused. Run the command again a few minutes later.
 
 <!-- fleet help stopping: end -->
 

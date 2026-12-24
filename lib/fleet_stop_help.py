@@ -175,12 +175,14 @@ NOTES = [
     "`fleet reopen NAME --fresh`. Over the daily spend cap, reopen needs `--yes`.",
     "A setting can park idle desks by itself: `[idle_park]` in roles.toml. It compacts first and a message wakes the "
     "desk again.",
+    "While idle compaction (`[idle_compact]` in roles.toml, off by default) is compacting a session, `stop`, `park`, "
+    "`reopen`, `forget` and `retire` of it are refused. Run the command again a few minutes later.",
 ]
 
 # `fleet` words that stop and quiet nothing. A new word that does belongs in ROWS.
 NOT_STOPPING = (
     "account-dialog account-rollover app approval-decline artifact-tool attach auth bootstrap browse browser-job burn "
-    "burn-pane calendar cost decisions desk-view desktop detach-others doctor export feed goal-rearm help import inbox "
+    "burn-pane calendar cost decisions desk-view desktop detach-others doctor export feed goal-rearm help idle-compact import inbox "
     "info-pane install lane-decisions lane-view launch layout learn listen ls mcp move move-stop opencode-sid outbox "
     "overnight pr-grant pr-ledger pr-lanes pr-loop pr-policy probe reground release-gate remote reopen restore resume "
     "resume-dialog roles rules saved-work send show side signin-view skills start start-cost status-label table "
