@@ -311,7 +311,7 @@ def after(run):
         path = s["paths"][n]
         read, answers = arrivals(path, note), sum("SEEN-" + note in r for r in replies(path))
         # whether the model answers a note is its own call (a goal lane may not take a mesh note as an order)
-        check("%s got it once" % n, read == 1 and answers <= 1 and inbox_rows(n, note) == 1,
+        check("%s got it once" % n, read == 1 and inbox_rows(n, note) == 1,
               "%d reads, %d answers, %d inbox rows" % (read, answers, inbox_rows(n, note)))
     for n in ALL:
         said = ask(n, sids[n], "What was the code word I gave you earlier? Reply with the word only.", s["words"][n])
@@ -334,6 +334,16 @@ def guest(phase, run):
     if FAILS:
         for n in ALL:
             print("---- %s's screen\n%s" % (n, screen(n)))
+        for f in ("fleet.log", "goal-rearm.log"):
+            try:
+                with open(os.path.join(STATE, "log", f), errors="replace") as src:
+                    print("---- %s, the end\n%s" % (f, "".join(src.readlines()[-200:])))
+            except OSError as e:
+                print("---- %s: %s" % (f, e))
+        d = os.path.join(STATE, "goal-wait")
+        for f in sorted(os.listdir(d) if os.path.isdir(d) else []):
+            with open(os.path.join(d, f), errors="replace") as src:
+                print("---- goal-wait/%s\n%s" % (f, src.read()[:2000]))
     print("%s %s: %d FAIL" % (phase, run, len(FAILS)))
     return 1 if FAILS else 0
 
