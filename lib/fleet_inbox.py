@@ -957,6 +957,7 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
         except OSError as e:
             results[n] = "", "cannot hand over the accepted list: %s" % (e.strerror or e)
 
+    started = S._now()  # before any cmd runs: what a source printed is everything up to here
     threads = [threading.Thread(target=work, args=(n,), daemon=True) for n in todo]
     for t in threads:
         t.start()
@@ -1020,13 +1021,13 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
             if calendar:
                 items = [o for o in items if not _calendar().is_coverage(o)]
             kept = [o for o in items if S.lets_through(doc, n, cfg[n], o)]
-            floor = S.all_since(n)
-            fresh = [o for o in kept if not S.too_old(doc, n, cfg[n], o, floor)]
-            if len(fresh) < len(kept):
+            floor = S.turned_on(n)
+            old = {id(o) for o in kept if S.too_old(doc, n, cfg[n], o, floor)}
+            if old:
                 print("INBOX-WARN %s left out %d item(s) older than %s, when every chat started being read" % (
-                    n, len(kept) - len(fresh), floor), file=err)
-                items = [o for o in items if o not in kept or o in fresh]
-                kept = fresh
+                    n, len(old), floor), file=err)
+                items = [o for o in items if id(o) not in old]
+                kept = [o for o in kept if id(o) not in old]
             if current[n]["kind"] == "mail" and invite_mail:
                 kept = [o for o in kept if _calendar().mail_ref(o.get("id")) not in invite_mail]
             if calendar:  # the kit's own cut: no title, attendee, body or link gets past this line
@@ -1036,6 +1037,8 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                     n, len(items) - len(kept), "muted" if S.watches_all(doc, cfg[n]) else "not accepted"), file=err)
             if mark and S.watches_all(doc, current[n]):
                 S.prove(doc, n, kept)
+            if mark and current[n].get("list_cmd"):
+                S.note_read(n, started)
             try:
                 seen = load_seen(n, err)
             except ValueError as e:

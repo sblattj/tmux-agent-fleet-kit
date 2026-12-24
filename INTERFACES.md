@@ -1938,7 +1938,8 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
   seen file untouched, the others
   still polled. Stderr: `INBOX-SKIP <source> no source configured (<path> [sources.<source>] cmd)`,
   `INBOX-SKIP <source> nothing accepted, not run (...)`, `INBOX-SKIP <source> paused by [switches] <kind>`, `INBOX-WARN <source> skipped N bad line(s)`,
-  `INBOX-WARN <source> left out N item(s) of conversations not accepted`, `INBOX-NOTE sources <what the ask did>`. Items are marked seen after they print (`--no-mark`: never). Exit 0
+  `INBOX-WARN <source> left out N item(s) of conversations not accepted`,
+  `INBOX-WARN <source> left out N item(s) older than TIME, when every chat started being read`, `INBOX-NOTE sources <what the ask did>`. Items are marked seen after they print (`--no-mark`: never). Exit 0
   when the poll ran, 2 on a usage or config error or an unreadable accepted list (nothing is polled).
 - Kinds by name (`kind` wins): `live`; `mail email gmail imap outlook`; `chat chats slack teams text texts sms imessage`;
   `calendar calendars` (wins over the others). Exactly one family = that kind. A source with no kind is read while every switch it could be is on, else poll skips it and
@@ -2186,7 +2187,10 @@ conversation its `cmd` is not run while none is accepted. Acceptances of sources
   the mode on (`watch-all.json`, forgotten once the mode is off; a `--no-mark` poll before that hands the current
   time). The exporter reads every conversation not declined, messages after `since[ID]` or else `allSince`. No call rows
   are made for the source. Poll itself leaves out (unseen) a chat item dated, with a zone, before that time in a chat
-  not accepted. An item with no zoned `time` passes that cut.
+  not accepted then. An item with no zoned `time` passes that cut; one with no seconds is compared to the minute;
+  chats a yes brought back are cut up to the yes. With `new-senders` accepted the turn-on time is the call's opening or
+  the last good marking read (`watch-read.json`), whichever is earlier. A yes unmutes only chats left out with no drop
+  logged, and none where the log can't tell (no log, or an earlier version's empty drop row).
 - Items of a `list_cmd` source from `poll` and `what-changed` carry the mute command: `mute` in JSON,
   ` [mute: fleet inbox sources drop SOURCE ID]` in text (id shell-quoted; none for `new-senders`, no thread, or an id
   over 200 characters or with control characters).

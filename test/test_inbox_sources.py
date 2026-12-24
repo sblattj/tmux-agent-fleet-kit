@@ -161,6 +161,10 @@ class Base(unittest.TestCase):
             self.assertTrue(all(o.get("downside") for o in opts if not o.get("rec")), opts)
         return rows
 
+    def write_log(self, *rows):
+        with open(os.path.join(self.lists, "sources-log.jsonl"), "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+
     def existing(self, convs=("t-a",), **extra):
         """The state an earlier version left: an accepted list that says nothing about new chats."""
         os.makedirs(self.lists, mode=0o700, exist_ok=True)
@@ -1569,6 +1573,7 @@ class ExistingSetupTest(Base):
         doc["declined"] = {"texts": ["t-b"]}
         with open(os.path.join(self.lists, "accepted.json"), "w") as f:
             json.dump(doc, f)
+        self.write_log({"source": "texts", "added": ["new-senders"], "dropped": [], "how": "cli"})
         self.ask()
         self.assertIn("1 chat(s) left out without you muting them are read again", self.calls()[0]["question"])
 
@@ -1709,6 +1714,9 @@ class SwitchTest(Base):
         super().setUp()
         self.config(watch=None)
 
+    def iso_now(self):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
     def chats_call(self):
         rows = [c for c in self.calls() if "Read every chat" in c["question"] and c["status"] == "open"]
         self.assertEqual(len(rows), 1, self.calls())
@@ -1723,6 +1731,93 @@ class SwitchTest(Base):
     def second_source(self):
         with open(os.path.join(self.env["FLEET_CONFIG_DIR"], "inbox.toml"), "a") as f:
             f.write('\n[sources.other]\ncmd = ["%s"]\nlist_cmd = ["%s"]\n' % (self.src("reader"), self.src("lister")))
+
+    def test_a_yes_leaves_a_pinned_source_alone(self):
+        self.existing(declined={"other": ["t-b"]})
+        with open(os.path.join(self.env["FLEET_CONFIG_DIR"], "inbox.toml"), "a") as f:
+            f.write('\n[sources.other]\ncmd = ["%s"]\nlist_cmd = ["%s"]\nwatch = "accepted"\n'
+                    % (self.src("reader"), self.src("lister")))
+        self.write_log({"source": "other", "added": ["new-senders"], "dropped": [], "how": "cli"})
+        self.inbox_poll()
+        self.yes()
+        self.inbox_poll()
+        self.assertEqual(self.accepted()["declined"]["other"], ["t-b"])
+
+    def test_a_mute_an_old_version_did_not_name_stays(self):
+        """Dropping an already left-out chat used to log a row with nothing in it, so no left-out chat of that source
+        can be told apart from a mute."""
+        self.existing(convs=("t-a", "new-senders"), declined={"texts": ["t-b"]})
+        self.write_log({"source": "texts", "added": [], "dropped": [], "how": "cli"})
+        self.inbox_poll()
+        self.assertIn("1 muted", self.chats_call()["question"])
+        self.yes()
+        self.inbox_poll()
+        self.assertEqual(self.accepted()["declined"]["texts"], ["t-b"])
+
+    def test_with_no_log_every_left_out_chat_stays_muted(self):
+        self.existing(declined={"texts": ["t-b"]})
+        self.inbox_poll()
+        os.remove(os.path.join(self.lists, "sources-log.jsonl")) if os.path.exists(
+            os.path.join(self.lists, "sources-log.jsonl")) else None
+        self.yes()
+        self.inbox_poll()
+        self.assertEqual(self.accepted()["declined"]["texts"], ["t-b"])
+
+    def test_a_bad_byte_in_the_log_does_not_block_the_call(self):
+        self.existing()
+        with open(os.path.join(self.lists, "sources-log.jsonl"), "wb") as f:
+            f.write(b"\xff\n")
+        self.inbox_poll()
+        self.chats_call()
+
+    def test_new_senders_messages_since_the_last_good_read_survive_the_switch(self):
+        self.existing(convs=("t-a", "new-senders"))
+        self.poll("--source", "texts")
+        read = self.iso_now()
+        time.sleep(1.1)
+        self.ok("ask")
+        self.yes()
+        self.inbox_poll()
+        self.assertLessEqual(self.handed()["allSince"][:19], read[:19])
+
+    def test_a_returning_chat_does_not_replay_what_came_before_the_yes(self):
+        self.existing(convs=("t-a", "new-senders"), declined={"texts": ["t-b"]})
+        self.write_log({"source": "texts", "added": ["new-senders"], "dropped": [], "how": "cli"})
+        self.msgs([])
+        self.inbox_poll()
+        time.sleep(1.1)
+        between = self.iso_now()
+        time.sleep(1.1)
+        self.yes()
+        self.msgs([msg("before", "t-b", time=between), msg("after", "t-b", time=SOON),
+                   msg("stranger", "t-z", time=between)])
+        self.assertEqual(sorted(self.ids(self.inbox_poll())), ["texts after", "texts stranger"])
+
+    def test_accepting_a_chat_after_the_switch_does_not_replay_it(self):
+        self.existing(declined={})
+        self.inbox_poll()
+        self.yes()
+        self.msgs([msg("old", "t-b", time="2026-01-06T00:00:00Z")])
+        self.assertEqual(self.ids(self.inbox_poll()), [])
+        self.refresh()
+        self.ok("drop", "texts", "t-b")
+        self.ok("accept", "texts", "t-b")
+        self.assertEqual(self.ids(self.inbox_poll()), [])
+
+    def test_a_time_with_no_seconds_in_the_turn_on_minute_is_read(self):
+        self.existing()
+        self.inbox_poll()
+        self.yes()
+        self.inbox_poll()
+        on = self.handed()["allSince"]
+        self.msgs([msg("m9", "t-b", time=on[:16] + "Z")])
+        self.assertEqual(self.ids(self.inbox_poll()), ["texts m9"])
+
+    def test_a_no_mark_poll_before_the_first_stamp_cuts_nothing(self):
+        self.config(watch="all")
+        self.msgs([msg("m1", "t-b", time=self.iso_now())])
+        time.sleep(1.1)
+        self.assertEqual(self.ids(self.poll("--no-mark")), ["texts m1"])
 
     def test_one_call_names_every_chat_source_also_when_one_source_is_polled(self):
         self.existing()

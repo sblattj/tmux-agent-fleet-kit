@@ -71,6 +71,7 @@ DOWNSIDE = "lets in messages from people you never picked"
 _NUM = r"[+-]?\d{1,3}"
 _PICK = re.compile(r"^(?:\(?b\)?\s*:?\s*)?(?:pick\s*:?\s*)?(%s(?:(?:\s*,\s*|\s+)(?:and\s+)?%s)*)$" % (_NUM, _NUM), re.I)
 _ZONED = re.compile(r"(?:Z|[+-]\d\d:?\d\d)$")
+_SECONDS = re.compile(r"\d\d:\d\d:\d\d")
 _ALL = re.compile(r"^(?:\(?a\)?\s*:?\s*)?accept all\.?$", re.I)  # the option's name typed, not its letter
 _READ_ALL = re.compile(r"^(?:\(?a\)?\s*:?\s*)?(?:yes|read (?:them )?all)\.?$", re.I)  # the same for read them all
 
@@ -83,7 +84,7 @@ def paths():
     d = I.state_dir()
     return {"dir": d, "suggested": os.path.join(d, "suggested.json"), "accepted": os.path.join(d, "accepted.json"),
             "ask": os.path.join(d, "sources-ask.json"), "log": os.path.join(d, "sources-log.jsonl"),
-            "all": os.path.join(d, "watch-all.json"), "proof": os.path.join(d, "watch-all-seen.json")}
+            "all": os.path.join(d, "watch-all.json"), "read": os.path.join(d, "watch-read.json"), "proof": os.path.join(d, "watch-all-seen.json")}
 
 
 def watches_all(doc, src):
@@ -101,8 +102,9 @@ def _stamps(key):
 def stamp_all(cfg, doc):
     """Record when each source read whole was first seen in that mode, and forget the ones that left it. Call it
     under locked(). Returns {NAME: at}."""
-    have = _stamps("all")
-    want = {n: have.get(n) or _now() for n, src in cfg.items() if watches_all(doc, src)}
+    have, read = _stamps("all"), _stamps("read")
+    # with new-senders accepted its strangers were being read already, so nothing since its last good read is lost
+    want = {n: have.get(n) or (NEW in doc["conversations"].get(n, {}) and read.get(n)) or _now() for n, src in cfg.items() if watches_all(doc, src)}
     if want != have:
         A._write_private(paths()["all"], want)
     proof = _stamps("proof")
@@ -111,40 +113,64 @@ def stamp_all(cfg, doc):
     return want
 
 
+def note_read(name, at):
+    """When the last marking poll that read this source began. Call it under locked()."""
+    A._write_private(paths()["read"], dict(_stamps("read"), **{name: at}))
+
+
+def turned_on(name):
+    """When the source was first read whole, or None before a marking poll or a yes recorded it."""
+    return _stamps("all").get(name)
+
+
 def all_since(name):
     """The turn-on time of a source read whole; now when none was recorded yet (a --no-mark poll before the first
     marking one), so nothing older is asked for."""
-    return _stamps("all").get(name) or _now()
+    return turned_on(name) or _now()
 
 
 def too_old(doc, name, src, item, since):
-    """A message from before a chat source was read whole, in a chat nobody accepted. The exporter is asked not to
-    print it; this is the kit not taking its word. An item with no zoned time passes."""
-    if not src.get("list_cmd") or src.get("kind") == "calendar" or not watches_all(doc, src):
+    """A message from before a chat source was read whole, in a chat that was not accepted then. The exporter is asked
+    not to print it; this is the kit not taking its word. An item with no zoned time passes."""
+    if not since or not src.get("list_cmd") or src.get("kind") == "calendar" or not watches_all(doc, src):
         return False
-    stamp = item.get("time")
-    if str(item.get("thread")) in doc["conversations"].get(name, {}) or not isinstance(stamp, str) \
-            or not _ZONED.search(stamp):
+    th, stamp = str(item.get("thread")), item.get("time")
+    if not isinstance(stamp, str) or not _ZONED.search(stamp):
         return False
     when, floor = A._parse(stamp), A._parse(since)
-    return bool(when and floor and when < floor)
+    if not (when and floor):
+        return False
+    entry = doc["conversations"].get(name, {}).get(th)
+    if entry is not None:
+        at = A._parse(entry.get("at")) if entry.get("at") else None
+        if not at or at < floor:
+            return False
+    back = A._parse(doc.get("returned", {}).get(name, {}).get(th) or "")  # left out until the yes
+    if back and back > floor:
+        floor = back
+    if not _SECONDS.search(stamp):
+        floor = floor.replace(second=0, microsecond=0)
+    return when < floor
 
 
 def muted_by_hand():
-    """{source: the ids someone dropped}, from the log. Accepting new-senders also declines what it leaves out, with
-    no drop logged, and reading every chat brings those back."""
-    out = {}
+    """({source: the ids someone dropped}, the sources where that can't be told; None for all of them). Accepting
+    new-senders also declines what it leaves out, with no drop logged, and reading every chat brings those back. An
+    earlier version logged nothing but an empty row for a drop of such a chat."""
+    out, unsure = {}, set()
     try:
-        with open(paths()["log"], encoding="utf-8") as f:
+        with open(paths()["log"], encoding="utf-8", errors="replace") as f:
             for text in f:
                 try:
                     row = json.loads(text)
                     out.setdefault(row["source"], set()).update(i for i in row["dropped"] if isinstance(i, str))
-                except (ValueError, KeyError, TypeError):
+                    if row.get("how") == "cli" and not row["added"] and not row["dropped"]:
+                        unsure.add(row["source"])
+                except (ValueError, KeyError, TypeError, AttributeError):
                     continue
     except FileNotFoundError:
-        pass
-    return out
+        return out, None
+    return out, unsure
 
 
 def prove(doc, name, items):
@@ -513,7 +539,9 @@ def chats_due(cfg, doc, ask):
 
 
 def _stays_muted(doc, name, by_hand):
-    return [i for i in doc["declined"].get(name, []) if i == NEW or i in by_hand.get(name, ())]
+    ids, unsure = by_hand
+    keep_all = unsure is None or name in unsure
+    return [i for i in doc["declined"].get(name, []) if keep_all or i == NEW or i in ids.get(name, ())]
 
 
 def chats_question(doc, names):
@@ -632,19 +660,31 @@ def _settle_chats(cfg, choice, answer, by, call_id, opened, answered):
                 'inbox.toml reads every chat' % by)
     doc = _ensure(cfg)
     doc.update(chats="all" if yes else "accepted", at=_now(), by=by)
-    if yes:
+    if yes:  # only the sources the call was about: one with its own watch line is left as it is
         by_hand = muted_by_hand()
-        doc["declined"] = {n: _stays_muted(doc, n, by_hand) for n in doc["declined"]}
+        have, read = _stamps("all"), _stamps("read")
+        for n, src in cfg.items():
+            if not src.get("list_cmd") or src.get("watch"):
+                continue
+            kept = _stays_muted(doc, n, by_hand)
+            back = [i for i in doc["declined"].get(n, []) if i not in kept]
+            if back:
+                doc["declined"][n] = kept
+                doc.setdefault("returned", {})[n] = dict.fromkeys(back, A._iso(A._parse(answered) or A.now()))
+            if n in have:
+                continue
+            # on from the answer, not from this poll. With new-senders accepted its strangers were already being
+            # read, so from when the call opened, or the last good read if that is earlier
+            if NEW in doc["conversations"].get(n, {}):
+                times = [t for t in (A._parse(opened or ""), A._parse(read.get(n) or "")) if t]
+                when = min(times) if times else None
+            else:
+                when = A._parse(answered or "")
+            have[n] = A._iso(when) if when else _now()
+        A._write_private(paths()["all"], have)  # first: a failure after this leaves the right time behind
     A._write_private(paths()["accepted"], doc)
     _log({"at": doc["at"], "by": by, "how": "call", "source": None, "added": [], "dropped": [], "chats": doc["chats"],
           "callId": call_id, "answer": answer})
-    if yes:  # on from the answer, not from this poll. With new-senders accepted its strangers were already being
-        have = _stamps("all")  # read, so from when the call opened: nothing sent since then is lost
-        for n, src in cfg.items():
-            if n not in have and watches_all(doc, src):
-                when = A._parse(opened if NEW in doc["conversations"].get(n, {}) else answered)
-                have[n] = A._iso(when) if when else _now()
-        A._write_private(paths()["all"], have)
     stamp_all(cfg, doc)
     return "(%s): %s" % (by, "every chat is read from now on" if yes else "per-chat accept kept")
 
