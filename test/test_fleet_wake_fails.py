@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Issue #1077: a timed wake that fails is heard of (a notice at the first failure and at giving up, one line on top of
+fleet ls, fleet tick, the info pane and fleet pause status), and a lane that stays down because its goal waits for the
+resume is named. Stand-ins take every notice (Sleep.no_screen); real panes only where a lane has to be there."""
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import test_fleet_sleep as tfs  # noqa: E402
+from no_host_tick import no_host_tick  # noqa: E402
+
+import fleet_burn_pane as bp  # noqa: E402
+import fleet_info_views as views  # noqa: E402
+import fleet_pause as fp  # noqa: E402
+import fleet_restart as fr  # noqa: E402
+import fleet_screen_notice as screen  # noqa: E402
+import fleet_sleep as fs  # noqa: E402
+import fleet_sleep_timer as timer  # noqa: E402
+import fleet_wake_fails as fails  # noqa: E402
+
+WHY = "the disk is full"
+
+
+class Fails(tfs.Sleep):
+    def setUp(self):
+        super().setUp()
+        fails._mem.clear()
+        no_host_tick(os.environ, self.box.root)
+
+    def asleep(self, ago=1, **more):
+        """A fleet asleep whose time to wake was AGO seconds back."""
+        d, _ = fp.begin(fs.WHY)
+        fp.update(phase="asleep")
+        rec = dict({"id": "s1", "at": fp.stamp(), "since": time.time() - 60, "by": "human", "pauseId": d["id"], "lanes": {},
+                    "snapshot": {}, "bootId": fr.boot_id(), "state": "asleep", "until": time.time() - ago}, **more)
+        fs.save(rec)
+        return rec
+
+    def fired(self, n=1, **how):
+        """The timed wake as the agent runs it, N times, with a wake that fails."""
+        out = io.StringIO()
+        with mock.patch.object(fs, "wake", **(how or {"side_effect": OSError(WHY)})), contextlib.redirect_stdout(out):
+            for _ in range(n):
+                self.assertEqual(1, fs.main(["wake", "--fired", "s1"]))
+        return out.getvalue()
+
+    def agent_starts(self, sid="s1"):
+        with mock.patch.object(timer, "child") as child:
+            fs.agent(sid)
+        return child.call_count
+
+    def test_a_notice_at_the_first_failure_and_at_giving_up_and_none_between(self):
+        self.asleep()
+        self.assertIn(WHY, self.fired())
+        first = self.notices()
+        self.assertEqual((1, 1), (len(first), len(self.notices("tmux"))), first)
+        for part in (WHY, "fleet wake", "tries again"):
+            self.assertIn(part, first[0])
+            self.assertIn(part, self.notices("tmux")[0])
+        self.fired(3)
+        self.assertEqual((1, 1), (len(self.notices()), self.agent_starts()))
+        self.fired()
+        self.assertEqual(2, len(self.notices()))
+        for part in (WHY, "fleet wake", "gave up", "5"):
+            self.assertIn(part, self.notices()[1])
+        self.assertEqual((0, 2), (self.agent_starts(), len(self.notices())))  # nobody tries again, nor says it again
+
+    def test_every_way_to_fail_counts_and_one_that_is_no_failure_does_not(self):
+        self.asleep()
+        self.fired(return_value=1)
+        self.fired(side_effect=SystemExit("another run is at work"))
+        self.assertEqual(2, fails.tries("s1"))
+        self.assertIn("another run is at work", fails.line())
+        with mock.patch.object(fs, "wake", return_value=0):
+            self.assertEqual(0, fs.main(["wake", "--fired", "s1"]))
+        self.assertEqual(2, fails.tries("s1"))
+
+    def test_a_wake_that_left_another_pause_in_place_did_not_fail(self):
+        self.asleep()
+
+        def closed(fired=None):
+            fs.close(fs.read_record(), "awake")
+            return 1
+        self.fired(side_effect=closed)
+        self.assertEqual((0, [], None), (fails.tries("s1"), self.notices(), fails.line()))
+
+    def test_the_process_that_waits_gives_up_too_and_shares_the_count(self):
+        self.asleep()
+        self.fired(2)
+        with mock.patch.object(fs, "wake", side_effect=OSError(WHY)) as w, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(1, fs.waker("s1"))
+        self.assertEqual((3, 5, 2), (w.call_count, fails.tries("s1"), len(self.notices())))
+
+    def test_killed_between_the_count_and_the_notice(self):
+        self.asleep()
+        with mock.patch.object(screen, "show", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.fired()
+        self.assertEqual(1, fails.tries("s1"))
+        self.fired(3)
+        with mock.patch.object(screen, "show", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.fired()
+        self.assertEqual((5, 1), (fails.tries("s1"), len(self.notices())))
+        self.assertEqual(0, self.agent_starts())  # it starts no wake, but says what was not said
+        self.assertEqual((0, 2), (self.agent_starts(), len(self.notices())))
+        self.assertIn("gave up", self.notices()[1])
+
+    def test_a_disk_that_takes_no_count_ends_the_waiting_process_all_the_same(self):
+        self.asleep()
+        real = fp._write_json
+
+        def full(path, d):
+            if path == fails.path():
+                raise OSError("no space")
+            real(path, d)
+        with mock.patch.object(fp, "_write_json", full):
+            with mock.patch.object(fs, "wake", side_effect=OSError(WHY)) as w, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(1, fs.waker("s1"))
+            self.assertEqual((5, 2), (w.call_count, len(self.notices())))
+            fails._mem.clear()
+            self.fired(2)  # a process each minute must not ring each minute
+        self.assertEqual(2, len(self.notices()))
+
+    def test_a_record_that_cannot_be_read(self):
+        """fleet wake can't end that one, so the line names what can."""
+        self.asleep()
+        with open(fs.record_path(), "w") as fh:
+            fh.write("{")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(1, fs.waker("s1"))
+        self.assertEqual((5, 2, 0), (fails.tries("s1"), len(self.notices()), self.agent_starts()))
+        self.assertIn("run: fleet resume.", fails.line())
+        code, out = self.fleet("resume")
+        self.assertEqual((0, None), (code, self.pause()), out)
+        self.assertIsNone(fails.line())
+
+    def test_the_line_is_on_top_everywhere_until_the_fleet_is_awake(self):
+        self.asleep()
+        env = {"FLEET_TICK_READONLY": "1"}
+        self.assertNotIn("WAKE FAILED", self.fleet("ls")[1] + self.fleet("tick", **env)[1])
+        self.fired()
+        for lanes in (0, 1):
+            if lanes:
+                self.ready("ls-lane")
+            want = fails.line()
+            self.assertRegex(want, "^WAKE FAILED, run: fleet wake. .*%s" % WHY)
+            for args in (("ls",), ("tick",)):
+                code, out = self.fleet(*args, **env)
+                self.assertEqual((0, want), (code, out.splitlines()[0]), out)
+                self.assertEqual(1, out.count("WAKE FAILED"), out)
+                self.assertIn("PAUSED ", out)
+        self.assertIn(want, self.fleet("pause", "status")[1].splitlines())
+        self.assertIn(want, self.fleet("sleep", "--status")[1].splitlines())
+        p = subprocess.run([tfs.FLEET, "tick", "--json"], env=dict(os.environ, **env), capture_output=True, text=True, timeout=150)
+        self.assertEqual(1, len(json.loads(p.stdout)))
+        with mock.patch.dict(os.environ, FLEET_INFO_PIECES_OFF="", FLEET_INFO_COST_CMD=""):
+            ui = views.UI(bp.ASCII)
+            m, st = ui.build(time.time()), ui.new_state()
+            for mode in ("simple", "dev"):
+                self.assertEqual(mode, st["mode"])
+                rows = [ln.replace("\x1b[7m", "") for ln in ui.screen(m, 60, 40, bp.ASCII, st)]
+                at = [[i for i, ln in enumerate(rows) if ln.startswith(word)] for word in ("WAKE FAILED, run: fleet wake", "PAUSED")]
+                self.assertEqual([1, 1], [len(x) for x in at], rows)
+                self.assertLess(at[0][0], at[1][0], rows)
+                ui.apply("d", st, m)
+        code, out = self.fleet("wake")
+        self.assertEqual((0, None), (code, self.pause()), out)
+        self.assertNotIn("WAKE FAILED", self.fleet("ls")[1] + self.fleet("tick", **env)[1])
+
+    def test_a_later_pause_and_a_new_time_start_clean(self):
+        self.asleep()
+        self.fired(5)
+        a = fs.parser("sleep").parse_args(["--wait", "1s"])
+        a.until = time.time() + 600
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual("s1", fs.begin(a, None)["id"])
+        self.assertEqual((0, None), (fails.tries("s1"), fails.line()))
+        self.fired()
+        fp.lift()
+        fp.begin("something else")
+        self.assertIsNone(fails.line())
+
+    def test_a_time_that_passed_with_nobody_left_to_wake_it(self):
+        """Killed, or a restart where no agent outlives it: no wake failed, and none will come."""
+        self.asleep(ago=30)
+        self.assertIsNone(fails.line())
+        self.asleep(ago=3600, waker={"pid": os.getpid(), "start": fp.start_of(os.getpid())})
+        self.assertIsNone(fails.line())  # it is still at it
+        self.asleep(ago=3600)
+        self.assertRegex(fails.line(), "^WAKE LATE, run: fleet wake. ")
+
+    def test_text_from_a_failure_is_shown_as_it_is(self):
+        """tmux runs #(...) in a message, and AppleScript text could end its quotes."""
+        text = 'no #(touch %s) 100%% "x" #{pid}\nnext' % os.path.join(self.box.root, "ran")
+        self.assertEqual([], screen.show(text, 'a "title"', "fleet"))
+        sent = self.notices("tmux")[0].split("[fleet] ", 1)[1]
+        self.assertEqual(" ".join(text.split()), self.box.tmux("display-message", "-p", sent).strip())
+        self.assertIn('with title (item 2 of argv)', self.notices()[0])
+        self.assertFalse(os.path.exists(os.path.join(self.box.root, "ran")))
+
+    def test_the_lanes_that_did_not_come_back_are_the_reason(self):
+        self.ready("back-lane")
+        self.assertEqual(0, self.fleet("sleep", "--wait", "30s")[0])
+        rec = self.record()
+        fs.save(dict(rec, id="s1", until=time.time() - 1, bootId="older"))
+        self.box.tmux("new-window", "-d", "sleep 1000")
+        self.box.tmux("kill-window", "-t", self.pane("back-lane"))
+        with mock.patch.object(fr, "fleet", return_value=1), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(1, fs.main(["wake", "--fired", "s1"]))
+        self.assertEqual(1, fails.tries("s1"))
+        self.assertRegex(fails.line(), "not back: back-lane")
+        self.assertIn("back-lane", self.notices()[0])
+
+
+class Named(tfs.Sleep):
+    def down(self):
+        """Asleep, with one lane down whose goal waits for the resume."""
+        self.ready("up-lane")
+        self.ready("wait-lane")
+        self.assertEqual(0, self.fleet("sleep", "--wait", "30s")[0])
+        os.makedirs(os.path.join(fp.state_dir(), "goal-wait"), exist_ok=True)
+        fp._write_json(os.path.join(fp.state_dir(), "goal-wait", "wait-lane.json"),
+                       {"name": "wait-lane", "at": fp.stamp(), "resume": True, "goal": "/tmp/g.json", "condition": "/tmp/c.txt"})
+        self.box.tmux("kill-window", "-t", self.pane("wait-lane"))
+        self.box.patch("wait-lane", status="parked")
+
+    def named(self, out):
+        return [ln for ln in out.splitlines() if "not started: wait-lane" in ln and "goal waits for the resume" in ln]
+
+    def test_named_by_the_wake_that_finishes_one_that_was_killed(self):
+        self.down()
+        for at in ("lifted", "pointed"):
+            code, out = self.fleet("wake", FLEET_SLEEP_DIE_AFTER=at)
+            self.assertIsNotNone(self.record(), out)
+        code, out = self.fleet("wake")
+        self.assertEqual((0, 1), (code, len(self.named(out))), out)
+        self.assertFalse(self.fact("wait-lane")["paneAlive"])
+
+    def test_named_by_a_restore_run_by_hand(self):
+        self.down()
+        rec = self.record()
+        fp._write_json(fp.record_path(), {"id": "r", "at": rec["at"], "by": "human", "cut": [], "bootId": rec["bootId"],
+                                          "lanes": sorted(fr.snapshot().values(), key=lambda x: x["name"])})
+        code, out = self.fleet("restore")
+        self.assertEqual((0, 1), (code, len(self.named(out))), out)
+
+    def test_a_lane_that_runs_again_is_not_named(self):
+        self.down()
+        self.fleet("wake", FLEET_SLEEP_DIE_AFTER="lifted")
+        self.ready("wait-lane")
+        code, out = self.fleet("wake")
+        self.assertEqual((0, []), (code, self.named(out)), out)
+
+
+if __name__ == "__main__":
+    unittest.main()

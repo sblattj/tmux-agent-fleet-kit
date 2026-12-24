@@ -28,6 +28,7 @@ leaves a marker that the resume sees, or hears "not paused" and wakes the lane i
 Python 3.8+ stdlib only. Internal CLI:
   check [--for-message]     exit 1 and the reason on stdout while this process must not start anything
   ls-line                   the `PAUSED ...` footer of fleet ls, nothing when not paused
+  wake-line                 the line on top of fleet ls and fleet tick when the timed wake of a fleet sleep failed (#1077)
   tick                      the PAUSED line of fleet tick; when not paused, markers left by a resume that died go out now
 """
 import argparse
@@ -224,17 +225,22 @@ def _mark(to, why, **more):
     _write_json(p, dict(old, **more))
 
 
+def goals_wait():
+    """The lanes whose goal waits for the resume."""
+    import fleet_mesh as mesh
+    try:
+        return {n[:-5] for n in os.listdir(os.path.join(state_dir(), "goal-wait")) if n.endswith(".json") and not n.startswith(".")
+                and (mesh.read_goal_wait(n[:-5]) or {}).get("resume")}
+    except (OSError, ValueError):
+        return set()
+
+
 def _mark_told(d):
     """Resume: a marker for each lane that was told to stop, and for each whose goal waits for the resume, so it hears
     that it can go on even with no message held. Before pause.json goes, so a resume that dies keeps them. notTold: lanes
     that were down when a fleet sleep ended (issue #1077)."""
     import fleet_mesh as mesh
-    names = {n for n in d.get("told") or [] if isinstance(n, str)}
-    try:
-        names |= {n[:-5] for n in os.listdir(os.path.join(state_dir(), "goal-wait")) if n.endswith(".json") and not n.startswith(".")
-                  and (mesh.read_goal_wait(n[:-5]) or {}).get("resume")}
-    except (OSError, ValueError):
-        pass
+    names = {n for n in d.get("told") or [] if isinstance(n, str)} | goals_wait()
     r = mesh.load_roster()
     for n in sorted(names - set(d.get("notTold") or [])):
         if (r.get(n) or {}).get("status", "live") in ("live", "parked") and n in r:
@@ -892,6 +898,8 @@ def cmd_status(a):
                   "reading works. fleet resume clears it, or run fleet pause again to keep the pause. (%s: %s)" % (path(), d["damaged"]))
         else:
             print("PAUSED: %s (%s ago, %s)" % (describe(d), age(d.get("since")), d.get("phase") or "?"))
+        if wake_line():
+            print(wake_line())
     report(d, items, a.json)
     if not a.json:
         print("SAFE: nothing runs" if not left(items) else "NOT SAFE: %d thing(s) still run" % len(left(items)))
@@ -985,6 +993,12 @@ def _resume(a):
     return 0
 
 
+def wake_line():
+    """Issue #1077: the timed wake of this pause failed, or never came. Else None."""
+    import fleet_wake_fails
+    return fleet_wake_fails.line() if on() else None
+
+
 def line():
     d = read()
     if d is None:
@@ -1005,6 +1019,11 @@ def main(argv):
         if why:
             print(why)
         return 1 if why else 0
+    if argv == ["wake-line"]:
+        ln = wake_line()
+        if ln:
+            print(ln)
+        return 0
     if argv in (["ls-line"], ["tick"]):
         ln = line()
         if ln:

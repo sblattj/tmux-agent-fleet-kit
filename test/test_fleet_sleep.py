@@ -37,7 +37,32 @@ class Sleep(Case):
         os.environ.update(FLEET_SLEEP_POLL="0.2", FLEET_SLEEP_DESK_WAIT="2", FLEET_SLEEP_TIMER_POLL="0.2",
                           FLEET_WAKE_WAIT="60", FLEET_LAUNCH_AGENTS_DIR=self.agents, FLEET_RESUME_WAVE_WAIT="0",
                           FLEET_RESUME_LOAD_WAIT="0")
+        self.no_screen()
         self.addCleanup(self.stop_children)
+
+    def no_screen(self):
+        """A failed timed wake shows a notice: here two stand-ins write it down. Should they be left out, an osascript
+        first on PATH takes the notice, not this Mac's screen, and fails the test."""
+        self.shown, spy = os.path.join(self.box.root, "shown.log"), os.path.join(self.box.root, "spy")
+        os.makedirs(spy)
+        for name, log, path in (("FLEET_AUTH_TMUX", self.shown, os.path.join(self.box.root, "screen-tmux")),
+                                ("FLEET_AUTH_OSASCRIPT", self.shown, os.path.join(self.box.root, "screen-osascript")),
+                                (None, os.path.join(spy, "log"), os.path.join(spy, "osascript"))):
+            with open(path, "w") as fh:
+                fh.write("#!/bin/bash\ncase \"$*\" in *list-clients*) echo client0; exit;; esac\n"
+                         "a=\"$*\"; echo \"%s ${a//$'\\n'/ }\" >> '%s'\n" % (os.path.basename(path), log))
+            os.chmod(path, 0o755)
+            if name:
+                os.environ[name] = path
+        os.environ["PATH"] = spy + os.pathsep + os.environ["PATH"]
+        self.addCleanup(lambda: self.assertFalse(os.path.exists(os.path.join(spy, "log")), "a notice went past the stand-in"))
+
+    def notices(self, kind="osascript"):
+        try:
+            with open(self.shown) as fh:
+                return [ln for ln in fh.read().splitlines() if ln.startswith("screen-" + kind)]
+        except OSError:
+            return []
 
     def stop_children(self):
         """What a test left running must not outlive its state folder."""
@@ -1319,10 +1344,13 @@ class Rerun(Sleep):
             self.box.tmux("kill-window", "-t", self.pane(n))
             self.box.patch(n, status="parked")
         mesh.deliver("ROUTE", "mail-lane", "a message that waits")
-        pointed = []
-        with mock.patch.object(fp, "finish", lambda: pointed.extend(fp.held()) or []):  # it wakes or starts each of these
-            fs.wake()
+        pointed, out = [], io.StringIO()
+        with mock.patch.object(fp, "finish", lambda: pointed.extend(fp.held()) or []), contextlib.redirect_stdout(out):
+            fs.wake()  # finish() wakes or starts each lane that is held
         self.assertEqual(["mail-lane", "told-lane"], pointed)
+        named = [ln for ln in out.getvalue().splitlines() if "goal waits" in ln]
+        self.assertEqual(1, len(named), out.getvalue())
+        self.assertRegex(named[0], "not started: off-lane .*its goal waits for the resume.*a message from ROUTE starts it")
 
     def test_a_desk_turned_off_or_parked_during_the_sleep_does_not_hold_up_a_restart(self):
         for n in ("ok-lane", "OUTBOX", "AUTH", "night-lane"):

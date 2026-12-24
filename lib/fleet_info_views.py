@@ -1040,7 +1040,7 @@ class LanesView(BurnView):
             at = next((i for i, ln in enumerate(out) if getattr(ln, "kind", "") in ("park", "park-wait", "park-old")),
                       len(out))
             out = out[:at] + block + out[at:]
-        for top in (desk_down_line(m), m.get("pausedLine")):  # issue #1053: the pause above everything else
+        for top in (desk_down_line(m), m.get("pausedLine"), m.get("wakeLine")):  # issue #1053: the pause above everything else
             if top:  # issue #995: on top, no item, so the selection never lands on it
                 import fleet_burn_pane as bp
                 out = [bp.tag("file-bad", fit(top, width))] + out
@@ -1556,6 +1556,12 @@ def paused_line():
     return fleet_pause.line() if fleet_pause.on() else None
 
 
+def wake_line():
+    """Issue #1077: the timed wake of the sleeping fleet failed. Never switched off."""
+    import fleet_pause
+    return fleet_pause.wake_line()
+
+
 def desk_down_line(m):
     """The DESKS DOWN line, "" while no desk is down: the reason when it is one desk, every name when more. One line,
     so a short pane keeps its lanes and totals."""
@@ -1577,6 +1583,7 @@ def info(m, now):
     on, parts = pieces.enabled(), errors.Parts(m.setdefault("errors", []))
     m["on"] = on
     m["pausedLine"] = parts.run("pause", paused_line, "PAUSED ?  fleet pause status could not be read")
+    m["wakeLine"] = parts.run("timed wake", wake_line)
     m["laneOrder"] = parts.run("lane order", pieces.lane_order)
     m["outbox"] = parts.run("outbox", lambda: outbox_rows(now)) if {"outboxrows", "outboxdetail"} & set(on) else []
     m["outboxSnoozed"] = [r for r in m["outbox"] or [] if r.get("snoozedUntil") and not r.get("held")]  # issue #1054: only counted

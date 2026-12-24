@@ -3759,6 +3759,7 @@ migration_line() { # only for a person at a terminal: scripts and agents read `f
 
 cmd_ls() { # [--alive]
   local only=; [ "${1:-}" != --alive ] || only=1
+  ! is_paused || FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_pause.py" wake-line 2>/dev/null || true  # issue #1077: a timed wake failed
   [ -s "$ROSTER" ] || { echo "(no lanes)"; cost_ls_line; return 0; }
   local rows n acp_alive= lanes meshes sides itags
   # One pass over the roster: one jq call emits every lane's fields (keys sorted, \037 between fields), one awk joins

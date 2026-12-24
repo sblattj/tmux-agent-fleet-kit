@@ -52,10 +52,10 @@ import fleet_left_running as left_running  # noqa: E402
 import fleet_pause as fp  # noqa: E402
 import fleet_restart as fr  # noqa: E402
 import fleet_sleep_timer as timer  # noqa: E402
+import fleet_wake_fails as fails  # noqa: E402
 
 WHY = "asleep (fleet sleep); fleet wake ends it"
 LAST = ("ROUTE", "DECIDE")
-TRIES = 5  # of a timed wake that can't bring the lanes back
 AT_ONCE = 4
 OVER = ("done", "skipped")
 SAVING = threading.Lock()
@@ -111,6 +111,7 @@ def close(rec, state, own=None):
     rec.update(state=state, closedAt=fp.stamp())
     save(rec)
     os.replace(record_path(), os.path.join(folder(), "last.json"))
+    fails.clear()
     timer.stop_waker(rec.get("waker"))
     for bad in timer.drop_agents(own=own):
         say("WARN the timed wake could not be removed: %s" % bad)
@@ -598,6 +599,8 @@ def begin(a, me):
     if a.until:
         rec["until"] = a.until
     save(rec)
+    if a.until:
+        fails.clear()
     return rec
 
 
@@ -756,15 +759,16 @@ def gone(rec):
     if "snapshot" not in rec:  # killed before it had listed them
         return sorted(n for n, f in facts.items() if f.get("status") == "live" and not f.get("paneAlive")), False
     down = stays_down(facts)
-    ran = [n for n in live(rec["snapshot"]) if n in facts and n not in down and (  # one parked or removed since is down on purpose
+    ran = [n for n in live(rec["snapshot"]) if n in facts and n not in down and (  # one parked or removed since stays down
         facts[n].get("paneAlive") or not same or facts[n].get("status") == "live")]
     lost = [n for n in ran if not (facts.get(n) or {}).get("paneAlive")]
     return lost, bool(lost) and (len(lost) == len(ran) or not same)
 
 
 def restart_record(rec, lost):
-    """What fleet restore has to bring back: the lost lanes as they were. All else is taken as it is now, since what was
-    changed on purpose during the sleep (a lane forgotten, parked, launched anew) must not hold the fleet up."""
+    """What fleet restore has to bring back: the lost lanes as they were (a worker parked by hand meanwhile is one of them
+    after a computer restart). All else is taken as it is now, since what was changed during the sleep (a lane forgotten,
+    launched anew) must not hold the fleet up."""
     import fleet_mesh as mesh
     roster, now, cut = mesh.load_roster(), fr.snapshot(), []
     for n in lost:
@@ -781,14 +785,31 @@ def restart_record(rec, lost):
             "lanes": sorted(now.values(), key=lambda x: x["name"])}
 
 
-def forget_told():
+def forget_told(rec):
     """A lane that is down by now is not started just to hear that it can go on, whether it was told to stop or its goal
-    waits for the resume. One that has a message waiting is started for that, and hears it then."""
-    down = {f["name"] for f in fp._facts() if not f.get("paneAlive")}
+    waits for the resume. One that has a message waiting is started for that, and hears it then. The record keeps those
+    whose goal waits on: nothing else would say so."""
+    import fleet_mesh as mesh
+    facts = {f["name"]: f for f in fp._facts()}
+    down, roster = {n for n, f in facts.items() if not f.get("paneAlive")}, mesh.load_roster()
     with fp.held_lock():
         d = fp.read()
         if d and not d.get("damaged"):
             fp.write(dict(d, notTold=sorted(down - set(fp.held()))))
+        rec["goalWaits"] = {}
+        for n in sorted((down & fp.goals_wait()) - set(fp.held())):
+            if (roster.get(n) or {}).get("status") in ("live", "parked"):
+                held = mesh.hold_reason(n, roster[n])
+                rec["goalWaits"][n] = ("%s; its goal waits for the resume: after that a message from ROUTE starts it" % held if held else
+                                       "%s is down, and its goal waits for the resume: a message from ROUTE starts it" % n)
+    save(rec)
+
+
+def say_goal_waits(rec):
+    up = {f["name"] for f in fp._facts() if f.get("paneAlive")} if rec.get("goalWaits") else ()
+    for n, why in sorted((rec.get("goalWaits") or {}).items()):
+        if n not in up:
+            say("  not started: %s" % why)
 
 
 def tell_stopped(rec, coming=()):
@@ -825,8 +846,9 @@ def tell_before_lift():
     """fleet restore is about to end the pause of this sleep."""
     rec = read_record()
     if rec and holds(rec, fp.read()):
-        forget_told()
+        forget_told(rec)
         tell_stopped(rec)
+        say_goal_waits(rec)
 
 
 def no_record():
@@ -898,11 +920,6 @@ def wake(fired=None):
         say("the lanes are gone (a computer restart?): bringing them back first")
         fr.fleet("restore")
         if os.path.lexists(fp.record_path()):
-            with alone_at_last():
-                now_ = read_record()
-                if fired and now_ and now_["id"] == rec["id"]:
-                    now_["tries"] = now_.get("tries", 0) + 1
-                    save(now_)
             say("FAIL the fleet is not all back; it stays paused. Fix what fleet restore names, then run fleet wake again")
             return 1
     with alone_at_last():
@@ -914,7 +931,7 @@ def wake(fired=None):
             for n in clean(rec):
                 say("  WARN %s: the /compact this sleep typed may still sit in its box, which was in use. Clear it there; its "
                     "messages come after that" % n)
-            forget_told()
+            forget_told(rec)
             fp.lift()
         step("lifted")
         other = fp.read()
@@ -923,10 +940,13 @@ def wake(fired=None):
                 say("  " + ln)
         step("pointed")
         after(rec)
-        for n in lost if not restarted else ():
+        say_goal_waits(rec)
+        named = set(rec.get("goalWaits") or ())
+        for n in sorted(set(lost) - named) if not restarted else ():
             say("  WARN %s does not run any more: fleet reopen %s" % (n, n))
-        for _, why in sorted((rec.get("stay") or {}).items()):
-            say("  not started: %s" % why)
+        for n, why in sorted((rec.get("stay") or {}).items()):
+            if n not in named:
+                say("  not started: %s" % why)
         for _, why in sorted((rec.get("noReturn") or {}).items()):
             say("  WARN not brought back: %s. Launch it anew" % why)
         close(rec, "awake")
@@ -970,23 +990,44 @@ def after(rec):
                 ic.tidy(n, roster[n])
 
 
+def timed(sid, stays=False):
+    """The wake when its time has come. One that fails is counted and the human hears of it (fleet_wake_fails). STAYS: as
+    there. 0 when it is done or nothing was to be done."""
+    run = "fleet wake"
+    try:
+        if wake(fired=sid) == 0:
+            return 0
+        rec = asleep()
+        if rec is None or rec["id"] != sid:  # the sleep is over, and somebody else's pause holds the fleet
+            return 1
+        lost = gone(rec)[0]
+        why = "not back: %s" % ", ".join(lost) if lost else "fleet restore did not end"
+    except fr.Damaged as e:
+        why, run = str(e), "fleet resume"
+    except (SystemExit, Exception) as e:  # noqa: BLE001  the next try may do it
+        why = str(e) or type(e).__name__
+    say("WARN the timed wake failed: %s" % why)
+    fails.note(sid, why, run, stays)
+    return 1
+
+
 def waker(sid):
     """The process that waits for the time. It ends with the sleep, and tries again when a wake fails."""
     poll = fp._float("FLEET_SLEEP_TIMER_POLL", 20.0)
-    for _ in range(TRIES):
+    while fails.tries(sid) < fails.TRIES:
         while True:
-            rec = asleep()
+            try:
+                rec = asleep()
+            except fr.Damaged:
+                break  # timed() says so
             if rec is None or rec["id"] != sid or not rec.get("until"):
                 return 0
             rest = rec["until"] - time.time()
             if rest <= 0:
                 break
             time.sleep(min(poll, rest))
-        try:
-            if wake(fired=sid) == 0:
-                return 0
-        except (SystemExit, Exception) as e:  # noqa: BLE001  the next try may do it
-            say("WARN the timed wake failed: %s" % e)
+        if timed(sid, stays=True) == 0:
+            return 0
         time.sleep(poll)
     return 1
 
@@ -1001,11 +1042,16 @@ def at_work():
 
 def agent(sid):
     """What the LaunchAgent runs once a minute. The wake runs in a process of its own: removing the agent ends this one."""
-    rec = asleep()
+    try:
+        rec = asleep()
+    except fr.Damaged:
+        rec = {"id": sid, "until": 1}  # the wake it starts says so, and no more of them once it gave up
     if rec is None or rec["id"] != sid:
         if tidy_stale(own=sid):  # else it looks again in a minute: what was stopped may not be told yet
             timer.drop_agents(but=rec and rec["id"], own=sid)
-    elif rec.get("until") and rec["until"] <= time.time() and rec.get("tries", 0) < TRIES and not (
+    elif fails.tries(sid) >= fails.TRIES:
+        fails.tell(sid)  # a run that was killed may not have said it
+    elif rec.get("until") and rec["until"] <= time.time() and not (
             (fp.read() or {}).get("phase") in ("waking", "restoring") and at_work()):
         timer.child(["wake", "--fired", sid], log_path())
     return 0
@@ -1067,9 +1113,11 @@ def status(as_json):
         return 0
     use = used(rec)
     if as_json:
-        print(json.dumps({"asleep": not closed, "sleep": rec, "use": use}, indent=1, sort_keys=True))
+        print(json.dumps({"asleep": not closed, "sleep": rec, "use": use, "wakeFailed": None if closed else fails.of(rec["id"])}, indent=1, sort_keys=True))
         return 0
     import fleet_compact_loop as cl
+    if fp.wake_line():
+        say(fp.wake_line())
     if closed:
         say("awake. The last sleep began %s and ended %s:" % (rec["at"], (rec.get("wake") or {}).get("at") or rec.get("closedAt")))
     else:
@@ -1168,7 +1216,7 @@ def main(argv):
     try:
         if what == "wake":
             if a.fired:
-                return wake(fired=a.fired)
+                return timed(a.fired)
             return wake() if by else detach(["wake"], may("wake", a.words)[0])
         if a.waker:
             return waker(a.waker)

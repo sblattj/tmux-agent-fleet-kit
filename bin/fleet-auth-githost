@@ -56,6 +56,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
 import fleet_http  # noqa: E402  a request with a credential stays on its host
+import fleet_screen_notice  # noqa: E402
 
 GH_CLIENT_ID = "178c6fc778ccc68e1d6a"  # gh's own public OAuth app (cli/cli internal/authflow)
 DEFAULT_SCOPES = "repo read:org gist workflow read:public_key read:gpg_key"  # the key scopes: fleet auth keys (#137)
@@ -972,27 +973,8 @@ def announce_number(n):
     step's output; GitHub keeps the push open only about a minute. Best effort: a missing tmux or osascript is skipped.
     The number goes to these two screens only, never to the log, the trace or an error."""
     text = "GitHub Mobile: pick %s on your phone now (about 60s)" % n
-    tmux = os.environ.get("FLEET_AUTH_TMUX") or shutil.which("tmux")
-    if tmux:
-        base = [tmux] + (["-L", os.environ["FLEET_TMUX_SOCKET"]] if os.environ.get("FLEET_TMUX_SOCKET") else [])
-        try:
-            out = subprocess.run(base + ["list-clients", "-F", "#{client_name}"], stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
-                                 universal_newlines=True).stdout or ""
-            for c in out.split():
-                subprocess.run(base + ["display-message", "-c", c, "-d", "60000", "[AUTH] " + text],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
-            log("tmux message for the number failed")
-    osa = os.environ.get("FLEET_AUTH_OSASCRIPT") or shutil.which("osascript")
-    if osa:
-        try:
-            subprocess.run([osa, "-e", 'on run argv\ndisplay notification (item 1 of argv) with title "AUTH: GitHub '
-                                       'Mobile" sound name "Glass"\nend run', text],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
-            log("notification for the number failed")
+    for what in fleet_screen_notice.show(text, "AUTH: GitHub Mobile", "AUTH"):
+        log("%s for the number failed" % what)
 
 
 def show_number(n):

@@ -1338,16 +1338,16 @@ def is_paused():
     return os.path.lexists(os.path.join(STATE, "pause.json"))
 
 
-def pause_lines():
-    """Issue #1053: the PAUSED line. Never fails tick."""
+def pause_lines(what="ls-line"):
+    """Issue #1053: the PAUSED line. wake-line (#1077): a timed wake failed. Never fails tick."""
     if not is_paused():
         return []
     try:
-        got = subprocess.run([sys.executable, os.path.join(os.environ["FLEET_KIT_LIB"], "fleet_pause.py"), "ls-line"],
+        got = subprocess.run([sys.executable, os.path.join(os.environ["FLEET_KIT_LIB"], "fleet_pause.py"), what],
                              capture_output=True, text=True, timeout=30, env=dict(os.environ, FLEET_STATE=STATE)).stdout.splitlines()
     except Exception as e:  # bookkeeping: never breaks the tick
         got = ["WARN pause line: %s" % e]
-    return got or ["PAUSED (fleet pause status says more)"]
+    return got or ["PAUSED (fleet pause status says more)"] * (what == "ls-line")
 
 
 def lane_facts(names):
@@ -1787,6 +1787,8 @@ def cmd_tick_table(args):
     if "--json" in args:
         print(json.dumps(fs, indent=1))
         return
+    for ln in pause_lines("wake-line"):
+        print(ln)
     sr = side_roster()
     gone = sr.gone_lines(load_roster(), NOW) if sr else []
     if not fs:

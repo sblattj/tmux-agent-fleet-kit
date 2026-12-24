@@ -671,3 +671,4 @@ test_outbox_snooze.py	107.7
 test_idle_compact.py	300.0
 test_display_defaults.py	75.0
 test_fleet_sleep.py	780.0
+test_fleet_wake_fails.py	60.0

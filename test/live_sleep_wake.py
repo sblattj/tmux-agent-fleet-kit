@@ -37,7 +37,7 @@ REAL_CODEX = shutil.which("codex")
 if "--codex" in sys.argv:  # Codex's own config names the machine's real fleet state for the mesh, whatever the environment says
     os.makedirs(BOX + "/bin")
     with open(BOX + "/bin/codex", "w") as f:
-        f.write("#!/bin/sh\n[ \"$1\" = queue ] && exec '%s' \"$@\"\n"  # the wake: it starts no mesh server, and Codex refuses overrides on it
+        f.write("#!/bin/sh\n[ \"$1\" = queue ] && exec '%s' \"$@\"\n"  # the wake: it starts no mesh server, and Codex refuses overrides on it while its daemon runs
                 "exec '%s' -c 'mcp_servers.fleet.env.FLEET_STATE=\"%s/state\"' "
                 "-c 'mcp_servers.fleet.args=[\"%s/lib/fleet_mesh.py\",\"serve\"]' \"$@\"\n" % (REAL_CODEX, REAL_CODEX, BOX, ROOT))
     os.chmod(BOX + "/bin/codex", 0o755)
