@@ -414,7 +414,8 @@ def account_reason(start):
     d, ids = cl.read_json(state("account.json")), owner.signed_in_ids()
     if not ids:
         return "can't tell which account is signed in"
-    if d.get("key") != key_of(ids) or start < cl.num(d.get("since")):
+    stale = time.time() - cl.num(d.get("seen")) >= GAP  # only in a dry run: the next real run starts to count anew
+    if d.get("key") != key_of(ids) or stale or start < cl.num(d.get("since")):
         return "no call yet since the account was seen signed in"
     import fleet_account_rollover as rollover
     mode, at = rollover.settings()
@@ -701,7 +702,8 @@ def report(as_json=False):
             if t:
                 print(line % (name, word, t["pings"], t["bad"], cl.tokens(t["read"]), cl.tokens(t["in"] + t["write"]),
                               t["out"], t["reloads"], cl.tokens(t["avoided"])))
-    print("tokens of the pings, and the context that a later turn read from the cache where it would have written it anew")
+    print("tokens of the pings, and the context that a later turn read from the cache after more than an hour (an estimate: "
+          "now and then a cache outlives the hour by itself)")
     return 0
 
 

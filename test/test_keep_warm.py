@@ -144,7 +144,11 @@ class Case(unittest.TestCase):
         return kw.record(self.name, self.sid)
 
     def later(self, seconds):
-        real = time.time
+        """SECONDS from now, with the schedule's runs gone on every 2 minutes until then."""
+        real, at = time.time, os.path.join(self.box.state, "keep-warm", "account.json")
+        with open(at) as fh:
+            d = json.load(fh)
+        self.put("keep-warm/account.json", dict(d, seen=real() + seconds))
         return mock.patch.object(kw.time, "time", lambda: real() + seconds)
 
 
@@ -662,6 +666,7 @@ class Skips(Case):
         kw.account_seen()
         self.assertIsNone(self.why())
         self.put("keep-warm/account.json", dict(d, seen=time.time() - kw.GAP - 1))
+        self.is_skipped("no call yet since the account was seen signed in")  # the dry run says so before the next run does
         kw.account_seen()
         self.is_skipped("no call yet since the account was seen signed in")
 
