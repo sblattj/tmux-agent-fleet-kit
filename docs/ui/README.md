@@ -55,7 +55,8 @@ fleet ui url          # the hub URL (token included) while the hub answers, else
   call is shown.
 - Nothing on this screen sends a draft. A click on one only puts `send N` in the box, for you to read and press Enter on.
 - **Desks** at the top left, or Cmd/Ctrl+2, shows AUTH, ROUTE and DECIDE with their terminals. Cmd/Ctrl+1 comes back.
-- The side columns get narrower down to a 1000 px window. Under 1000 px both share one column beside the chat.
+- The side columns get narrower down to a 1000 px window. Under 1000 px both share one column beside the chat. Under 640 px a call or
+  draft you keep open takes the whole window; Close brings the lists back.
 - An older hub has no chat route: the centre then shows DECIDE's plain chat, and a panel it can't fill says so.
 
 ## The tabs
