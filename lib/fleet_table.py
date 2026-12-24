@@ -272,9 +272,10 @@ def _parse_when(text, now, default):
         return dt.datetime.combine(local.date() + dt.timedelta(days=days), clock).astimezone().astimezone(dt.timezone.utc)
     clock = _clock_of(words)
     if clock:
-        at = dt.datetime.combine(local.date(), clock).astimezone()
-        if at <= now:
-            at = dt.datetime.combine(local.date() + dt.timedelta(days=1), clock).astimezone()
+        for days, fold in ((0, 0), (0, 1), (1, 0)):  # fold 1: the second 01:30 of the night the clocks go back
+            at = dt.datetime.combine(local.date() + dt.timedelta(days=days), clock.replace(fold=fold)).astimezone()
+            if at > now:
+                break
         return at.astimezone(dt.timezone.utc)
     try:
         return _clock(text.strip()[6:] if text.strip().lower().startswith("until ") else text)

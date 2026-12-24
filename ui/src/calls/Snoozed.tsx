@@ -2,7 +2,7 @@
 // It never answers a call. A row that left the list stays where it was, marked, until the list is closed: a second click
 // then can't land on the next call, and a call that was answered or came back by itself does not just vanish.
 // Owner: fe-compose.
-import { useRef, useState, type JSX } from "react";
+import { useLayoutEffect, useRef, useState, type JSX } from "react";
 import type { Api } from "../api/client";
 import type { CallTools, SnoozedCall } from "../api/types";
 import { errorNote } from "../compose/errorNote";
@@ -102,9 +102,17 @@ export function Snoozed(p: { tools: CallTools; api: Api; onBack?: () => void }):
 
 /** What the last snooze did, kept after its card has gone. */
 export function SnoozeSaid(p: { text: string | null; onClose: () => void }): JSX.Element | null {
+  const box = useRef<HTMLDivElement>(null);
+  // It lies over the foot of what scrolls: what gets the focus by Tab must stop above it.
+  useLayoutEffect(() => {
+    const scroller = box.current?.closest<HTMLElement>(".home-left, .pane-above"); // HOME's column, the CMD tab's cards
+    if (!scroller) return;
+    scroller.style.scrollPaddingBottom = `${box.current!.offsetHeight + 28}px`; // the column's own 20px and a gap
+    return () => void (scroller.style.scrollPaddingBottom = "");
+  }, [p.text]);
   if (!p.text) return null;
   return (
-    <div className="snooze-said" role="status">
+    <div ref={box} className="snooze-said" role="status">
       <span>{p.text}</span>
       <button type="button" className="call-quiet" aria-label="Close this note" onClick={p.onClose}>
         OK

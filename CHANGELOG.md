@@ -13,6 +13,8 @@
 ### Fixed
 
 - A return time too far away for a date (`99999999d`) is refused in plain words instead of failing with an internal error.
+- The older `/decide/` page keeps a half-typed answer when another call changes, and shows a call again by itself when its snooze runs out (#1069).
+- A clock time that comes twice, on the night the clocks go back, means the one still ahead instead of the next day's (#1069).
 
 ## v1.0.46 (2026-12-23)
 

@@ -130,6 +130,30 @@ class TestList(Case):
         self.assertEqual((code, body["snoozedCalls"][0]["until"]), (200, "2099-03-01T00:00:00Z"))
 
 
+class TestRunsOut(Case):
+    """Time alone changes these: no file is written when a snooze runs out, and the older page only hears pushes."""
+
+    def test_the_hub_pushes_when_a_snooze_runs_out(self):
+        soon = dt.datetime.now(UTC) + dt.timedelta(seconds=3)
+        self.add("Q940")
+        self.legacy("Q940", soon.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        hub = fleet_decisions.Hub({"notify": False}, str)
+        hub.tick()
+        first = json.loads(hub.payload)
+        self.assertEqual([r["id"] for r in first["snoozedCalls"]], ["Q940"])
+        hub.tick()
+        self.assertEqual(hub.version, 1)  # nothing is due yet, so nothing is pushed
+        end = time.time() + 15
+        while time.time() < end and hub.version == 1:
+            hub.tick()
+            time.sleep(0.05)
+        now = json.loads(hub.payload)
+        self.assertEqual((hub.version, now["snoozed"]), (2, 0))
+        self.assertIn("Q940", [c["id"] for c in now["open"]])
+        hub.tick()
+        self.assertEqual(hub.version, 2)
+
+
 class TestBringBack(Case):
     def test_it_is_open_again_unanswered_and_the_desk_is_told(self):
         self.tabled("Q910")
@@ -232,6 +256,13 @@ class TestUntil(Case):
         self.assertEqual(fleet_table.parse_when("tomorrow 9am", at).isoformat(), "2027-03-14T13:00:00+00:00")
         self.assertEqual(fleet_table.parse_when("3h", at).isoformat(), "2027-03-14T06:00:00+00:00")
 
+    def test_the_hour_that_comes_twice(self):
+        """2026-11-01 02:00 the clocks go back in New York: 01:30 comes twice, and the next one is meant."""
+        for now, want in (("2026-11-01T05:10", "2026-11-01T05:30"), ("2026-11-01T06:10", "2026-11-01T06:30"),
+                          ("2026-11-01T06:40", "2026-11-02T06:30")):
+            at = dt.datetime.fromisoformat(now + ":00+00:00")
+            self.assertEqual(fleet_table.parse_when("1:30", at).strftime("%Y-%m-%dT%H:%M"), want, now)
+
     def test_a_time_it_cannot_read_or_that_passed_snoozes_nothing(self):
         before = self.raw()
         with self.hub() as h:
@@ -282,6 +313,20 @@ class TestTopic(Case):
 
     def test_without_ids_it_is_the_desks_topic_snooze(self):
         self.assertEqual(fleet_decisions.snooze_topic("billing", "3h")["snoozed"], ["Q920", "Q921", "Q922"])
+
+    def test_a_topic_that_is_a_lane_of_another_fleet(self):
+        """A call without a topic goes by its asker's name, which clean_topic would refuse to a human who types it."""
+        self.add("Q930", **{"from": "demo-api@other"})
+        self.add("Q931", **{"from": "demo-api@other"})
+        with self.hub() as h:
+            _, body, _ = h.get("/api/v1/calls")
+            topic = {c["id"]: c["topic"] for c in body["calls"]}["Q930"]
+            self.assertIn("@", topic)
+            code, res, _ = h.post("/decide/api/snooze", {"topic": topic, "when": "3h", "ids": ["Q930", "Q931"]})
+        self.assertEqual((code, res.get("snoozed")), (200, ["Q930", "Q931"]), res)
+        for bad in ("no such@topic", "   ", 5):
+            with self.assertRaisesRegex(ValueError, "must be one word"):
+                fleet_decisions.snooze_topic(bad, "3h")
 
     def test_a_topic_with_none_and_bad_ids(self):
         before = self.raw()

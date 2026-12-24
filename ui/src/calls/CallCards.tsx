@@ -11,7 +11,7 @@ import { LabelLine, LabelTag } from "./CallLabel";
 import { CallToolbar } from "./CallToolbar";
 import { useOnScreen } from "./onScreen";
 import { Snoozed, SnoozeSaid } from "./Snoozed";
-import { sameTopic, SnoozeUntil, type Later } from "./SnoozeUntil";
+import { sameTopic, SnoozeUntil, useOutlive, type Later } from "./SnoozeUntil";
 import { putOff } from "./putOff";
 import "./calls.css";
 
@@ -23,6 +23,7 @@ export function Card(p: { call: Call; api: Api; group?: string[]; later?: Later;
   const [snoozing, setSnoozing] = useState(false);
   const [snoozeNote, setSnoozeNote] = useState<typeof draft.note>(null);
   const note = snoozeNote ?? draft.note;
+  const refusedLate = useOutlive(p.call.id, snoozeNote?.error ? snoozeNote.text : null, p.onSnoozed);
   const pending = snoozing || draft.sending;
   const version = callVersion(p.call);
   const changed = !!text.trim() && draft.version !== version;
@@ -36,12 +37,13 @@ export function Card(p: { call: Call; api: Api; group?: string[]; later?: Later;
       // stays locked: the next poll takes the card off the list
     } catch (e) {
       setSnoozeNote({ text: errorNote(e), error: true });
+      refusedLate(errorNote(e));
       setSnoozing(false);
     }
   };
   const until: Later["run"] = async (what, when) => {
     const r = await p.later!.run(what, when);
-    if (r.ok) setSnoozing(true); // locked until the next poll, as above
+    if (r.ok && r.ids.includes(p.call.id)) setSnoozing(true); // locked until the next poll, as above
     return r;
   };
   const answer = async (body: AnswerBody) => {
@@ -129,7 +131,7 @@ export function Card(p: { call: Call; api: Api; group?: string[]; later?: Later;
           </button>
         )}
         {p.call.allow?.includes("snooze") && p.later && (
-          <SnoozeUntil call={p.call} group={p.group ?? []} later={{ ...p.later, run: until }} disabled={pending} quiet="call-quiet" />
+          <SnoozeUntil call={p.call} group={p.group ?? []} later={{ ...p.later, run: until }} disabled={pending} quiet="call-quiet" onRefused={draft.note?.error === false ? undefined : p.onSnoozed} />
         )}
       </form>
       {changed && (

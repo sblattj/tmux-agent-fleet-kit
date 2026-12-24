@@ -257,6 +257,49 @@ describe("#1069: snoozed calls", () => {
     expect(posts.some((p) => p.path === "/api/answer")).toBe(false);
   });
 
+  test("a redraw keeps another card's half-typed answer and what it said, until that call changes", async () => {
+    has();
+    const own = (id: string, over = {}) => card(id, { allow: ["pick", "own", "edit", "snooze"], ...over });
+    await start([own("Q1"), own("Q2")]);
+    const box = () => $("own-Q2") as HTMLInputElement;
+    replies["/api/snooze"] = json({ error: "made-up refusal" }, 400);
+    const one = [...$("Q2").querySelectorAll("button")].find((b) => b.textContent === "Snooze 1d")!;
+    one.click();
+    await wait(5);
+    type(box(), "half an ans");
+    $("until-Q1").click();
+    expect(box().value).toBe("half an ans");
+    expect($("Q2").querySelector(".status")!.textContent).toBe("made-up refusal");
+    box().focus();
+    push([own("Q1"), own("Q2")]);
+    expect([box().value, document.activeElement!.id]).toEqual(["half an ans", "own-Q2"]);
+    push([own("Q1"), own("Q2", { pickVersion: "v2" })]);
+    expect(box().value).toBe("");
+  });
+
+  test("a rec being edited is still sent as an edit after a redraw", async () => {
+    has();
+    await start([card("Q1", { allow: ["pick", "own", "edit", "snooze"] }), card("Q2", { allow: ["snooze"] })]);
+    [...$("Q1").querySelectorAll("button")].find((b) => b.textContent === "Edit rec")!.click();
+    $("until-Q2").click();
+    key($("own-Q1"), "Enter");
+    await wait(5);
+    expect(sent("/api/pick")).toEqual([{ id: "Q1", pickVersion: "v1-Q1", text: "yes", kind: "edit" }]);
+  });
+
+  for (const [name, id] of [["the picker", "preset-Q1-0"], ["Snooze 1d", null]] as const)
+    test(`refused as the call was answered: ${name}'s words outlive the card`, async () => {
+      has();
+      await start([card("Q1", { allow: ["snooze"] })]);
+      replies["/api/snooze"] = json({ error: "already answered" }, 409);
+      if (id) $("until-Q1").click();
+      (id ? $(id) : [...$("Q1").querySelectorAll("button")].find((b) => b.textContent === "Snooze 1d")!).click();
+      await wait(5);
+      expect($("Q1").textContent).toContain("already answered");
+      push([]);
+      expect($("said").textContent).toContain("Q1 was not snoozed: already answered");
+    });
+
   test("a topic: only the calls on the page that can be snoozed", async () => {
     has();
     replies["/api/snooze"] = json({ ok: true, text: "topic Docs: Q1 Q2 snoozed until later." });

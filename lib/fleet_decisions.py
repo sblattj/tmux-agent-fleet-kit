@@ -1057,9 +1057,11 @@ def snooze_topic(topic, when=None, ids=None):
     requested = fleet_table.parse_when(when)
     if requested <= datetime.datetime.now(datetime.timezone.utc):
         raise ValueError("Give a return time in the future.")
-    want = mesh.clean_topic(topic)
-    cards = [c for c in open_cards(include_snoozed=True)[0] if (c.get("topic") or "").lower() == want.lower()]
+    # A topic that open calls have is one, also where clean_topic would refuse it typed: the name of another fleet's lane.
+    want = topic.strip() if isinstance(topic, str) else ""
+    cards = [c for c in open_cards(include_snoozed=True)[0] if want and (c.get("topic") or "").lower() == want.lower()]
     if not cards:
+        want = mesh.clean_topic(topic)
         raise ValueError("no open call has topic %s (fleet decisions lc --by topic lists them)" % want)
     done, skipped = [], []
     if ids is not None:
@@ -2971,6 +2973,7 @@ class Hub:
         self.cfg, self.url_for = cfg, url_for
         self.cond = threading.Condition()
         self.version, self.sig = 0, None
+        self.runs_out = None  # when the next snooze ends, in epoch seconds: that alone writes no file (#1069)
         self.known = None
         self.payload = "{}"
 
@@ -2997,15 +3000,18 @@ class Hub:
 
     def tick(self):
         sig = self.signature()
-        if sig == self.sig:
+        if sig == self.sig and (self.runs_out is None or time.time() < self.runs_out):
             return
-        self.sig = sig
+        self.sig, began = sig, time.time()
         try:
             snap = snapshot()
         except Exception as e:  # a half-written file: try again next tick
             mesh.log("decisions-ui snapshot error: %s" % e)
             self.sig = None
             return
+        # `until` has whole seconds, so a snooze is surely over one second later
+        ends = [_parse_at(r["until"]).timestamp() + 1 for r in snap["snoozedCalls"] if r["until"]]
+        self.runs_out = min((t for t in ends if t > began), default=None)
         ids = {c["id"] for c in snap["open"]}
         if self.known is not None:
             for c in snap["open"]:

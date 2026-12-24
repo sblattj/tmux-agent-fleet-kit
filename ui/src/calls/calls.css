@@ -37,15 +37,15 @@
 .call-quiet[aria-disabled="true"] { opacity: 0.6; cursor: default; }
 .snoozed { flex: none; font-size: var(--text-sm); }
 .snoozed .call-tool-panel { max-height: 40vh; overflow-y: auto; list-style: none; }
-.snoozed-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 6px 0;
+.snoozed-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 6px 0;
                border-top: 1px solid var(--border); overflow-wrap: anywhere; }
 .snoozed-row:first-child { border-top: 0; }
 .snoozed-row[data-gone="true"] .snoozed-words > div:not([role]) { opacity: 0.6; }
-.snoozed-words { flex: 1; min-width: 0; }
-.snoozed-row > :last-child { flex: 0 0 auto; max-width: 40%; }
+.snoozed-words { flex: 1 1 9rem; min-width: 0; }
+.snoozed-row > :last-child { flex: 0 0 auto; max-width: 100%; }
 .snoozed-row summary { cursor: pointer; }
 .snoozed-whole { white-space: pre-wrap; }
-.snooze-until { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: var(--text-sm); }
+.snooze-until { flex: 1 1 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: var(--text-sm); }
 .snooze-until input:not([type="checkbox"]) { flex: 1 1 11rem; min-width: 0; max-width: 16rem; min-height: 28px; box-sizing: border-box; padding: 2px 8px;
                background: var(--bg-pane); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius); font: inherit; }
 .snooze-until label { flex: 1 1 100%; overflow-wrap: anywhere; }

@@ -176,6 +176,54 @@ describe("snooze until", () => {
     expect(screen.getByText("ok then")).toBeTruthy();
   });
 
+  test("Enter on the topic's tick box never sends the half-typed answer", () => {
+    const { api } = recordingApi();
+    render(<CallCards calls={same} api={api} tools={tools([])} />);
+    open();
+    expect(fireEvent.keyDown(screen.getByRole("checkbox"), { key: "Enter" })).toBe(false);
+    expect(fireEvent.keyDown(button("3h"), { key: "Enter" })).toBe(true); // a button's own Enter still presses it
+  });
+
+  test("the second click of a double-click on the opener does nothing in the picker that came under it", async () => {
+    const { api, seen } = recordingApi();
+    render(<CallCards calls={same} api={api} tools={tools([])} />);
+    open();
+    fireEvent.click(button("3h"), { detail: 2 });
+    fireEvent.click(screen.getByRole("checkbox"), { detail: 2 });
+    expect((screen.getByRole("checkbox") as HTMLInputElement).checked).toBe(false);
+    expect(seen).toEqual([]);
+    fireEvent.click(button("3h"), { detail: 1 });
+    await screen.findByText(/snoozed until/);
+    expect(seen.length).toBe(1);
+  });
+
+  test("a call its topic's snooze skipped can still be answered", async () => {
+    const text = "topic docs: Q902 snoozed until later.\n  skipped Q901: conflicting versions";
+    const { api } = recordingApi({
+      snoozeTopic: async (topic) => ({ ok: true, topic, snoozed: ["Q902"], skipped: [{ id: "Q901", why: "conflicting versions" }], snoozedUntil: "", text }),
+    });
+    render(<CallCards calls={same} api={api} tools={tools([])} />);
+    open();
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(button("3h"));
+    await screen.findByText(/skipped Q901/);
+    expect(button("a) yes, today (rec)").disabled).toBe(false);
+  });
+
+  for (const late of [false, true])
+    test(`refused as the call was answered: said also when its card ${late ? "went first" : "goes right after"}`, async () => {
+      let fail = () => {};
+      const { api } = recordingApi({ snooze: () => new Promise((_, no) => (fail = () => no(new ApiError(409, "already answered")))) });
+      const { rerender } = render(<CallCards calls={calls} api={api} tools={tools([])} />);
+      const leave = () => rerender(<CallCards calls={calls.slice(1)} api={api} tools={tools([])} />);
+      open();
+      fireEvent.click(button("3h"));
+      if (late) leave();
+      await act(async () => fail());
+      if (!late) leave();
+      expect(screen.getByRole("status").textContent).toContain("Q901 was not snoozed: already answered");
+    });
+
   test("no picker for a call alone in its topic to widen, nor on a hub without presets", () => {
     const { api } = recordingApi();
     const { rerender } = render(<CallCards calls={calls} api={api} tools={tools([])} />);
