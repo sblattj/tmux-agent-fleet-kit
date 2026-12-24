@@ -179,7 +179,9 @@ back() { # label -> DECIDE was started once and is on the record as rolled back
 }
 
 # the one window that fails is the moved desk's, on the new server: the rollback then gets the old number on that same server
-L="no window for the moved desk"; clean "$L"; only DECIDE; touch "$T/shim/window"; moved --no-proof
+L="no window for the moved desk"; clean "$L"
+again "$L: before it" DECIDE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 30 --wait  # on the number a new server gives it
+only DECIDE; c=$(starts DECIDE); p=$(field DECIDE pane); touch "$T/shim/window"; moved --no-proof
 t "$L: control: the shim failed one" test -e "$T/shim/window.done"
 eq "$L: control: the same pane number" "$p" "$(field DECIDE pane)"
 back "$L"
