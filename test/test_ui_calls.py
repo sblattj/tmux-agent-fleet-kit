@@ -349,7 +349,7 @@ class TestCallButtons(UiCase):
         with self.hub() as h:
             _, body, _ = h.get("/api/v1/calls")
             self.assertIn("retries", body)
-            for path in ("snooze", "retry", "refresh", "refresh/choose", "refresh/confirm"):
+            for path in ("snooze", "unsnooze", "retry", "refresh", "refresh/choose", "refresh/confirm"):
                 code, _, _ = h.post("/decide/api/" + path, {"id": "Q901"}, token=False)
                 self.assertEqual(code, 403, path)
                 code, _, _ = h.post("/decide/api/" + path, {"id": "Q901"}, headers={"Origin": "http://evil.example"})

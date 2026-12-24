@@ -47,7 +47,8 @@
     "own",
     "snooze",
     "refuse"
-   ]
+   ],
+   "topic": "demo-docs"
   },
   {
    "id": "Q902",
@@ -101,10 +102,18 @@
     "own",
     "snooze",
     "refuse"
-   ]
+   ],
+   "topic": "DECIDE"
   }
  ],
  "snoozed": 0,
+ "snoozedCalls": [],
+ "snoozePresets": [
+  "3h",
+  "tomorrow 9am",
+  "2d",
+  "mon 9am"
+ ],
  "notify": true,
  "retries": []
 }

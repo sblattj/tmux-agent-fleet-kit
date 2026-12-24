@@ -500,6 +500,7 @@ test_ui_lanes.py	5.7
 test_ui_page_old.py	24.0
 test_ui_panels.py	7.9
 test_ui_ready_page.py	52.0
+test_ui_snoozed_calls.py	22.5
 test_ui_tmux.py	1.5
 test_ui_transcript.py	0.8
 test_ui_version.sh	1.9
