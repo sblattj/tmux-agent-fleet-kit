@@ -91,6 +91,7 @@ else
   rc=${PIPESTATUS[0]}
 fi
 if [ "$rc" = 0 ]; then
+  trap '' HUP INT TERM  # the PR is open: a session that ends now and stops its commands must not lose the row (#1094)
   last=; [ "$tty" = 0 ] || last=--last
   python3 "$here/../fleet_pr_ledger.py" shim $last "$out" </dev/null >/dev/null 2>&1 || true
 fi

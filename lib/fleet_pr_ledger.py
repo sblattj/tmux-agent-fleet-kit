@@ -9,24 +9,30 @@
     fleet pr-ledger tick                       the daily backfill `fleet tick` runs (prints a line only on news)
     fleet pr-ledger path | ls [--json]
 
-The ledger is $FLEET_STATE/pr-ledger.jsonl (mode 0600), one JSON row per (PR, session, source):
+The ledger is $FLEET_STATE/pr-ledger.jsonl (mode 0600), one JSON row per (PR, session, source), where
+hook and shim count as one source and a backfill adds nothing to a PR the hook or shim already gave that session:
     {"at", "host", "repo", "number", "url", "lane", "cli", "session_id", "transcript", "source"}
 It is private and local: nothing here pushes it, and it never goes into a repo. Rows let a PR be traced to the agent
 session and transcript behind it without writing a session id into any public commit or PR text.
 
 Sources, strongest first:
-  hook      a claude lane's `gh pr create` (or `glab mr create`) printed the PR URL (roles/<role>.claude.json,
-            PostToolUse matcher Bash); session id and transcript path come from the hook JSON, the lane from FLEET_NAME
-  shim      a codex, opencode, kiro or agy lane's `gh pr create` (or `glab mr create`) exited 0 and printed the PR URL
+  shim      a lane's `gh pr create` (or `glab mr create`) exited 0 and printed the PR URL
             (issue #232): every lane's wrapper puts lib/pr-shim first on PATH, and that gh runs the next gh on PATH
             (a user's own gh wrapper included) with stdout, stderr and the exit code passed through. The lane is
-            FLEET_NAME, the CLI and session id its roster entry. A claude lane is skipped (its hook is the writer).
+            FLEET_NAME, the CLI and session id its roster entry; in a claude lane the session id is the one Claude gives
+            its commands (CLAUDE_CODE_SESSION_ID). The shim runs until gh ends, so it also records a command that Claude
+            moved to the background, whatever became of the turn or the session meanwhile (issue #1094).
+  hook      a claude lane's create printed the PR URL and the shim did not run (gh called by its full path, say):
+            roles/<role>.claude.json, PostToolUse matcher Bash; session id and transcript path come from the hook JSON,
+            the lane from FLEET_NAME. For a command moved to the background it runs too early and finds no URL.
   manual    `fleet pr-ledger record URL`: by hand, for a PR the hook or shim missed; the lane is FLEET_NAME (or --lane)
             and the session id comes from the roster (or --session)
   backfill  Claude Code's own transcript records, {"type":"pr-link","sessionId","prNumber","prUrl","prRepository",
             "timestamp"} in <projects>/<project>/<sessionId>.jsonl. Claude Code writes one whenever a session links a PR,
             which is usually the session that opened it but not always (a review session can link it too), so a backfill
             row says "linked", and who-opened ranks hook and manual rows first, then the earliest link.
+            A create that ran in the background, moved there or started there, has no pr-link record: its PR URL is
+            taken from the command's output file once that ends in "[exited with code 0]" (issue #1094).
 
 Backfill is incremental: $FLEET_STATE/pr-ledger-scan.json keeps a byte offset per transcript file, only complete
 lines are read, a line is parsed only when its raw bytes hold "type":"pr-link", and a run stops at its time budget
@@ -50,7 +56,11 @@ PR_LINK = b'"type":"pr-link"'
 # github style owner/repo/pull/N, gitlab group/sub/repo/-/merge_requests/N, bitbucket owner/repo/pull-requests/N
 URL_RE = re.compile(r"https?://([A-Za-z0-9.-]+(?::\d+)?)/((?:[\w.-]+/)+?[\w.-]+?)(?:/-)?/(?:pull|pulls|merge_requests|pull-requests)/(\d+)")
 REF_RE = re.compile(r"^(?:([A-Za-z0-9.-]+\.[A-Za-z]{2,})/)?([\w.-]+(?:/[\w.-]+)+)#(\d+)$")
+EXISTS_RE = re.compile(r"already exists:\s*" + URL_RE.pattern)  # gh's words for a create that failed: the older PR
 CREATE_RE = re.compile(r"\b(?:gh\s+pr\s+create|glab\s+mr\s+create)\b")
+EXIT_RE = re.compile(r"\[exited with code (\d+)\]\s*\Z")  # how Claude Code ends a background command's output file
+WAIT_DAYS = 7  # how long a backfill keeps looking at a background create that has not ended
+OPENED = ("hook", "shim")
 RANK = {"hook": 0, "shim": 0, "manual": 1, "backfill": 2}
 
 
@@ -115,6 +125,11 @@ def all_urls(text):
             seen.add(k)
             out.append(t)
     return out
+
+
+def created_urls(text):
+    """The PR URLs in a create's output, without the one gh names when it failed because that PR exists."""
+    return all_urls(EXISTS_RE.sub("", text or ""))
 
 
 def parse_ref(ref):
@@ -188,17 +203,20 @@ def read_rows():
     return rows
 
 
-def row_id(r):
-    return key(r.get("host") or "github.com", r["repo"], r["number"]) + (r.get("session_id") or "", r.get("source") or "")
+def row_id(r, source=None):
+    source = source or r.get("source") or ""
+    return key(r.get("host") or "github.com", r["repo"], r["number"]) + (
+        r.get("session_id") or "", "opened" if source in OPENED else source)
 
 
 def append_rows(rows):
-    """Append rows not already in the ledger (same PR, session and source). Caller holds the lock. Returns the count."""
+    """Append rows not already in the ledger (same PR, session and source; hook and shim are one, and a backfill row
+    is not needed next to either). Caller holds the lock. Returns the count."""
     have = set(row_id(r) for r in read_rows())
     new = []
     for r in rows:
         rid = row_id(r)
-        if rid in have:
+        if rid in have or (r.get("source") == "backfill" and row_id(r, "shim") in have):
             continue
         have.add(rid)
         new.append(r)
@@ -276,7 +294,7 @@ def cmd_hook(_args):
         out = "%s\n%s" % (resp.get("stdout") or "", resp.get("stderr") or "")
     else:
         out = resp if isinstance(resp, str) else json.dumps(resp or "")
-    urls = all_urls(out)
+    urls = created_urls(out)
     if not urls:
         return 0
     lane = os.environ.get("FLEET_NAME") or ""
@@ -287,13 +305,13 @@ def cmd_hook(_args):
     return 0
 
 
-# ---- shim (codex, opencode, kiro and agy lanes: lib/pr-shim/gh) ---------------------------------------------------
+# ---- shim (every lane: lib/pr-shim/gh) ---------------------------------------------------------------------------
 
 def cmd_shim(args):
     """The lane gh shim's recorder (issue #232). args[0] is a file holding the stdout of a `gh pr create` (or `glab mr
     create`) that exited 0 in the lane FLEET_NAME. One shim row per PR URL in it; the CLI and session id are the lane's
-    roster entry at this moment (codex and opencode ids reach the roster only after the launch proof). A claude lane
-    is skipped: its PostToolUse hook is the one writer for that kind, with the exact session id and transcript path.
+    roster entry at this moment (codex and opencode ids reach the roster only after the launch proof). In a claude lane
+    CLAUDE_CODE_SESSION_ID, which Claude sets for each command, is the exact session and wins over the roster.
     With --last (issue #238: a terminal run's typescript, which also holds stderr, echoed typing and an editor's
     screen) only the last PR URL counts: gh prints the new PR's URL last. Never fails, prints nothing."""
     try:
@@ -315,9 +333,12 @@ def cmd_shim(args):
             return 0
         e = lane_entry(lane)
         cli = e.get("cli") or ""
+        sid = e.get("session_id") or ""
+        tr = ""
         if cli == "claude":
-            return 0
-        rows = [make_row(t, lane, cli, e.get("session_id"), "", "shim", iso(now())) for t in urls]
+            sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or sid
+            tr = (find_transcript(sid) if sid else None) or ""
+        rows = [make_row(t, lane, cli, sid, tr, "shim", iso(now())) for t in urls]
         with Locked(wait=10):
             append_rows(rows)  # a lock timeout appends anyway: O_APPEND keeps a line whole, a repeat row is harmless
     except Exception:  # bookkeeping: never reaches the caller of gh
@@ -398,8 +419,52 @@ def find_transcript(sid, pdir=None):
     return sorted(hits)[0] if hits else None
 
 
-def scan_file(path, off):
-    """Read complete lines from byte off; return (new_off, [pr-link dicts])."""
+def note_call(d, wait):
+    """Keep in wait each background create that has not been looked at yet: {tool_use id: {"at", "sid", "out"}}. A create
+    that ran in the foreground is dropped again when its result comes."""
+    msg = d.get("message")
+    parts = msg.get("content") if isinstance(msg, dict) else None
+    for c in parts if isinstance(parts, list) else []:
+        if not isinstance(c, dict):
+            continue
+        if c.get("type") == "tool_use" and c.get("name") == "Bash" and c.get("id"):
+            if CREATE_RE.search(str((c.get("input") or {}).get("command") or "")):
+                wait[c["id"]] = {"at": d.get("timestamp") or "", "sid": d.get("sessionId") or ""}
+        elif c.get("type") == "tool_result" and c.get("tool_use_id") in wait:
+            r = d.get("toolUseResult")
+            out = r.get("backgroundOutputPath") if isinstance(r, dict) else None
+            if isinstance(out, str) and out:
+                wait[c["tool_use_id"]].update(out=out, at=d.get("timestamp") or "")
+            else:
+                del wait[c["tool_use_id"]]
+
+
+def ended_calls(wait):
+    """Take the creates that ended out of wait; return [(pr tuple, at, session id)] of those that exited 0. One whose
+    output file is gone, or that has not ended after WAIT_DAYS, is dropped."""
+    done = []
+    for i, w in list(wait.items()):
+        try:
+            old = now() - calendar.timegm(time.strptime(w["at"][:19], "%Y-%m-%dT%H:%M:%S")) > WAIT_DAYS * 86400
+        except ValueError:
+            old = True
+        text = ""
+        if w.get("out"):
+            try:
+                with open(w["out"], errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                old = True
+        m = EXIT_RE.search(text[-200:])
+        if m and m.group(1) == "0":
+            done += [(t, w["at"], w["sid"]) for t in created_urls(text)]
+        if m or old or text.rstrip().endswith("[killed]"):
+            del wait[i]
+    return done
+
+
+def scan_file(path, off, wait):
+    """Read complete lines from byte off; return (new_off, [pr-link dicts]) and note background creates in wait."""
     found = []
     with open(path, "rb") as f:
         f.seek(off)
@@ -408,14 +473,19 @@ def scan_file(path, off):
     if end < 0:
         return off, found
     for line in buf[:end].split(b"\n"):
-        if PR_LINK not in line:
+        link = PR_LINK in line
+        if not link and not (b"pr create" in line or b"mr create" in line or (wait and b'"tool_use_id"' in line)):
             continue
         try:
             d = json.loads(line)
         except ValueError:
             continue
-        if isinstance(d, dict) and d.get("type") == "pr-link":
+        if not isinstance(d, dict):
+            continue
+        if d.get("type") == "pr-link":
             found.append(d)
+        else:
+            note_call(d, wait)
     return off + end + 1, found
 
 
@@ -430,6 +500,12 @@ def backfill(pdir=None, budget=None):
         files = transcripts(pdir)
         lanes = lane_by_session()
         earliest = {}
+
+        def seen(t, at, sid, p):
+            k = key(t[0], t[1], t[2]) + (sid,)
+            if k not in earliest or (at and at < earliest[k][1]):
+                earliest[k] = (t, at, sid, p)
+
         scanned, complete = 0, True
         for p in files:
             if budget is not None and time.monotonic() - t0 > budget:
@@ -440,29 +516,29 @@ def backfill(pdir=None, budget=None):
             except OSError:
                 continue
             c = cur["files"].get(p) or {}
-            off = c.get("off", 0)
+            off, wait = c.get("off", 0), c.get("wait") or {}
             if st.st_size < off or c.get("ino") not in (None, st.st_ino):
-                off = 0  # rewritten or replaced: read it again from the start
-            if st.st_size == off:
+                off, wait = 0, {}  # rewritten or replaced: read it again from the start
+            if st.st_size == off and not wait:
                 continue
-            try:
-                new_off, recs = scan_file(p, off)
-            except OSError:
-                continue
-            scanned += 1
-            cur["files"][p] = {"off": new_off, "ino": st.st_ino}
+            recs = []
+            if st.st_size != off:
+                try:
+                    off, recs = scan_file(p, off, wait)
+                except OSError:
+                    continue
+                scanned += 1
             sid_file = os.path.basename(p)[:-len(".jsonl")]
+            for t, at, sid in ended_calls(wait):
+                seen(t, at, sid or sid_file, p)
+            cur["files"][p] = dict({"off": off, "ino": st.st_ino}, **({"wait": wait} if wait else {}))
             for d in recs:
                 t = parse_url(d.get("prUrl") or "")
                 if not t and d.get("prRepository") and d.get("prNumber") is not None:
                     t = pr_tuple("github.com", d["prRepository"], d["prNumber"])
                 if not t:
                     continue
-                sid = d.get("sessionId") or sid_file
-                k = key(t[0], t[1], t[2]) + (sid,)
-                at = d.get("timestamp") or ""
-                if k not in earliest or (at and at < earliest[k][1]):
-                    earliest[k] = (t, at, sid, p)
+                seen(t, d.get("timestamp") or "", d.get("sessionId") or sid_file, p)
         rows = []
         for t, at, sid, p in earliest.values():
             lane, cli = lanes.get(sid, ("", "claude"))

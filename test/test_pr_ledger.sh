@@ -133,6 +133,43 @@ has "fleet tick runs the daily backfill" "$out" "pr-ledger: backfill +1 row(s)"
 out=$(FLEET_NOW=$((much + 3 * 86400)) FLEET_TMUX_SOCKET=fleet-test-pr-ledger-$$ "$F" tick --no-hooks 2>&1)
 hasnt "fleet tick --no-hooks skips it" "$out" "pr-ledger"
 
+# ---- issue #1094: a create Claude moved to the background (or started there) has no pr-link record. The backfill takes
+# the address from the command's output file, once that ends in exit code 0
+S4=44444444-4444-4444-8444-444444444444
+AT=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+MV=$FLEET_CLAUDE_PROJECTS/-tmp-moved/$S4.jsonl; mkdir -p "${MV%/*}" "$tmp/tasks"
+call() { # ID COMMAND
+  jq -cn --arg i "$1" --arg c "$2" --arg s "$S4" --arg at "$AT" '{type:"assistant",sessionId:$s,timestamp:$at,message:{role:"assistant",content:[{type:"tool_use",id:$i,name:"Bash",input:{command:$c}}]}}' >> "$MV"; }
+moved() { # ID: the result Claude writes when it moves the command
+  jq -cn --arg i "$1" --arg o "$tmp/tasks/$1.output" --arg s "$S4" --arg at "$AT" '{type:"user",sessionId:$s,timestamp:$at,message:{role:"user",content:[{tool_use_id:$i,type:"tool_result",content:"Command was moved to the background",is_error:false}]},toolUseResult:{stdout:"",stderr:"",backgroundTaskId:$i,backgroundOutputPath:$o}}' >> "$MV"; }
+nums() { jq -r --arg s "$S4" 'select(.session_id == $s) | "\(.number):\(.source)"' "$L" | sort | paste -sd, -; }
+bf() { "$F" pr-ledger backfill > /dev/null; }
+call t70 'gh pr create --title t'; bf; moved t70
+printf 'Creating pull request for x into main in acme/widgets\n' > "$tmp/tasks/t70.output"
+call t71 'gh pr create --title t || true'; moved t71
+printf 'a pull request for branch "x" into branch "main" already exists:\nhttps://github.com/acme/widgets/pull/71\n\n[exited with code 0]\n' > "$tmp/tasks/t71.output"
+call t72 'gh pr create --title t'; moved t72
+printf 'https://github.com/acme/widgets/pull/72\n\n[exited with code 1]\n' > "$tmp/tasks/t72.output"
+call t73 'gh pr view 73'; moved t73
+printf 'https://github.com/acme/widgets/pull/73\n\n[exited with code 0]\n' > "$tmp/tasks/t73.output"
+call t74 'gh pr create --title t'; moved t74   # its output file is gone
+bf
+eq "moved create still running, failed ones and another command: no row" "$(nums)" ""
+printf 'https://github.com/acme/widgets/pull/70\n\n[exited with code 0]\n' >> "$tmp/tasks/t70.output"
+bf
+eq "moved create that ended: the next backfill finds it, though the transcript did not grow" "$(nums)" "70:backfill"
+eq "its row has the transcript" "$(jq -r 'select(.number == 70) | .transcript' "$L")" "$MV"
+bf; eq "and only once" "$(nums)" "70:backfill"
+eq "nothing is left to wait for" "$(jq -r --arg p "$MV" '.files[$p].wait // {} | length' "$FLEET_STATE/pr-ledger-scan.json")" 0
+call t76 'gh pr create --title t'; moved t76; : > "$tmp/tasks/t76.output"; bf
+eq "one that still runs is waited for" "$(jq -r --arg p "$MV" '.files[$p].wait | keys | join(",")' "$FLEET_STATE/pr-ledger-scan.json")" t76
+FLEET_NOW=$(( $(date +%s) + 8 * 86400 )) "$F" pr-ledger backfill > /dev/null
+eq "but not for more than a week" "$(jq -r --arg p "$MV" '.files[$p].wait // {} | length' "$FLEET_STATE/pr-ledger-scan.json")" 0
+call t75 'gh pr create'; moved t75; printf 'https://github.com/acme/widgets/pull/75\n\n[exited with code 0]\n' > "$tmp/tasks/t75.output"
+jq -cn --arg s "$S4" '{at:"2026-03-01T00:00:03Z",host:"github.com",repo:"acme/widgets",number:75,url:"https://github.com/acme/widgets/pull/75",lane:"m",cli:"claude",session_id:$s,transcript:"",source:"shim"}' >> "$L"
+prlink "$S4" acme/widgets 75 2026-03-01T00:00:04.000Z >> "$MV"
+bf; eq "a create the shim recorded gets no second row from the backfill" "$(nums)" "70:backfill,75:shim"
+
 # ---- privacy: nothing here pushes the ledger, and it lives only under FLEET_STATE
 eq "pr-ledger path is under FLEET_STATE" "$("$F" pr-ledger path)" "$L"
 

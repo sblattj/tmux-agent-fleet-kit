@@ -1427,17 +1427,17 @@ fleet who-opened acme/widgets#42         # or the PR URL
 # acme/widgets#42  https://github.com/acme/widgets/pull/42
 # opened by: lane fix-42 (claude)  session 1111...  [hook 2026-01-02T03:04:05Z]
 #   transcript: ~/.claude/projects/<project>/1111....jsonl
-fleet pr-ledger backfill                 # read Claude Code's pr-link transcript records now (fleet tick does it daily)
+fleet pr-ledger backfill                 # read Claude Code's transcripts for PRs the lanes missed now (fleet tick does it daily)
 fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for a PR the hook or shim missed
 ```
 
-- Claude lanes record a row on `gh pr create` (or `glab mr create`) through the role PostToolUse Bash hook. A lane picks
-  up the hook on its next launch or reopen.
-- Codex, OpenCode, Kiro and agy lanes record through a `gh` shim (issue #232): every lane's launch script puts
+- Lanes of every CLI record through a `gh` shim (issue #232): every lane's launch script puts
   `lib/pr-shim` first on PATH. That `gh` runs the next `gh` on PATH (your own gh wrapper included, same args and env),
   passes stdout, stderr and the exit code through, and on a `gh pr create` that exits 0 records the PR URL with the
-  lane name and its roster session id. Every other command and a shell outside a lane get the real gh untouched (while PR lanes are on, the shim first refuses a write to a PR another lane owns, see below); a
-  claude lane leaves the row to its hook, so each PR gets one row. A `gh pr create` from a terminal (a codex PTY
+  lane name and its session id. It records when `gh` ends, so a create that Claude moved to the background gets its row
+  too, also when the turn or the session ended first (issue #1094). A create that failed gets none. Every other command and a shell outside a lane get the real gh untouched (while PR lanes are on, the shim first refuses a write to a PR another lane owns, see below). Claude
+  lanes also have a PostToolUse Bash hook for a create the shim did not see (`gh` by its full path); together they write
+  one row per PR. A `gh pr create` from a terminal (a codex PTY
   command) runs under `script(1)`, so gh still has its terminal, and is recorded too (issue #238). A lane picks it up
   on its next launch or reopen. Lanes keep their login shell setup (codex runs every command as `zsh -lc`; any lane
   may run `zsh -l` or `bash -l`): every lane gets `ZDOTDIR=<kit>/lib/pr-shim/zdotdir`, whose startup files run your
