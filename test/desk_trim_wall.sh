@@ -3,8 +3,10 @@
 # test/desk_trim_vm.py runs it as root in a machine it just made, before anything of ours goes in:  desk_trim_wall.sh USER
 #
 # OrbStack's --isolate-network is not enough: seen 2026-12, such a machine still opens a port the Mac has open on its
-# network address, and other machines still answer it. So the machine gets rules of its own, loaded again at every start,
-# and USER (who runs the desks) loses every way to root, or they could take the rules away.
+# network address, and other machines still answer it. So the machine gets rules of its own, and USER (who runs the desks)
+# loses every way to root, or they could take the rules away.
+# After a machine start only the network rules come back by themselves. Seen 2026-12: USER is back in some of OrbStack's
+# groups, so run this again after every start. desk_trim_vm.py does, before every isolation check.
 # desk_trim_isolation.sh is what proves it, before every run.
 set -eu
 user=$1
