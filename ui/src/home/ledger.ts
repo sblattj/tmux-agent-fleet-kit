@@ -2,7 +2,7 @@
 // has a timer that sends: this only shows what the hub says, puts an answer there and takes it back.
 import { createContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isUnsupported, type Api } from "../api/client";
-import { ApiError, type AnswerEntry, type AnswersState, type PutAnswers } from "../api/types";
+import { ApiError, type AnswerEntry, type AnswersState, type PutAnswers, type UndoResult } from "../api/types";
 import { freeAnswer } from "./answers";
 import { surelyFailed } from "./centre/sends";
 import { useRoute } from "./useRoute";
@@ -34,8 +34,8 @@ export interface Ledger {
   live: ReadonlyMap<string, AnswerEntry>;
   error: string | null;
   put(items: PutItem[]): Promise<AnswerEntry>;
-  /** true: taken back, nothing was typed. false: it had gone. */
-  undo(id: string): Promise<boolean>;
+  /** `undone`: taken back, nothing was typed. Else `state` says what became of it. */
+  undo(id: string): Promise<UndoResult>;
   settle(id: string): Promise<void>;
   /** when an entry leaves, by performance.now() */
   leavesAt(e: AnswerEntry): number | null;
@@ -153,12 +153,12 @@ export function useLedger(api: Api, wanted: boolean, onMoved: () => void): Ledge
 
   const { reload } = route;
   const undo = useCallback(
-    async (id: string): Promise<boolean> => {
+    async (id: string): Promise<UndoResult> => {
       const r = await api.undoAnswer(id);
       const e = own.current.get(id)?.entry ?? latest.current?.entries.find((x) => x.id === id);
       if (e) keep({ ...e, state: r.state, leavesIn: null, ago: 0 });
       reload();
-      return r.undone;
+      return r;
     },
     [api, keep, reload],
   );

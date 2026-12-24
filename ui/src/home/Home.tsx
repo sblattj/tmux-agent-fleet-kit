@@ -180,6 +180,8 @@ export function Home(p: HomeProps): JSX.Element {
     try {
       const e = await ledger.put(items);
       did({ entry: e.id });
+      // Asked twice after a lost reply, the hub may say it was taken back in between.
+      if (e.state === "undone") throw new ApiError(409, "undone", "It was taken back, so nothing was sent.");
       return e;
     } catch (e) {
       if (e instanceof ApiError && REREAD.has(e.error)) reload();
@@ -327,10 +329,12 @@ export function Home(p: HomeProps): JSX.Element {
   const undo = async (id: string) => {
     const e = ledger.entries.find((x) => x.id === id);
     try {
-      if (await ledger.undo(id)) {
+      const r = await ledger.undo(id);
+      if (r.undone) {
         did({ entry: id });
         if (e?.items.length === 1) open(callKey(e.items[0]!.id), false);
-      } else if (e) change(e);
+      } else if (r.state === "not-sent") did({ text: `${e ? idsOf(e) : "It"}: nothing to undo, the hub had not sent it. Answered shows why.`, error: true });
+      else if (e) change(e);
     } catch (x) {
       const why = surelyFailed(x) ? "The hub did not take it back" : "The hub did not reply to Undo, so it may or may not be taken back";
       did({ text: `${why}. Answered shows what happened. ${errorNote(x)}`, error: true });
@@ -639,7 +643,7 @@ export function Home(p: HomeProps): JSX.Element {
               {batch && (
                 <div hidden={shown}>
                   <Batch
-                    key={batch.title + batch.ids.join()}
+                    key={batch.no}
                     ask={batch}
                     calls={openCalls}
                     onOpen={(k) => open(k, true)}

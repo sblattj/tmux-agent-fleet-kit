@@ -50,7 +50,7 @@ describe("the ledger", () => {
     await waitFor(() => expect(t.now().on).toBe(true));
     await t.answer();
     expect([t.now().live.has("Q1"), answerState(call).phase]).toEqual([true, "sent"]);
-    expect(await act(() => t.now().undo("e1"))).toBe(true);
+    expect((await act(() => t.now().undo("e1"))).undone).toBe(true);
     await waitFor(() => expect([t.now().live.has("Q1"), answerState(call).phase]).toEqual([false, "free"]));
   });
 
@@ -59,7 +59,7 @@ describe("the ledger", () => {
     await waitFor(() => expect(t.now().on).toBe(true));
     await t.answer();
     t.h.entries = [entry("e1", { state: "typed", leavesIn: null })];
-    expect(await act(() => t.now().undo("e1"))).toBe(false);
+    expect((await act(() => t.now().undo("e1"))).undone).toBe(false);
     await waitFor(() => expect(t.now().entries[0]!.state).toBe("typed"));
     expect([t.now().live.has("Q1"), answerState(call).phase]).toEqual([true, "sent"]);
   });

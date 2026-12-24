@@ -6,6 +6,8 @@ import { useEffect, useRef, type KeyboardEvent, type MouseEvent, type RefObject 
 
 export const STILL_MS = 600;
 const LOOK_MS = 150;
+/** a flick goes on by itself after the finger has left: scrolls this close behind each other are one movement */
+const FLICK_MS = 200;
 /** closer than this is the same place */
 const NEAR_PX = 6;
 
@@ -40,7 +42,10 @@ export function useStillClicks(root: RefObject<HTMLElement | null>, onRefused: (
   /** true: it stands where it stood a moment ago */
   const still = (el: Element, now: number): boolean => {
     const p = place(el);
-    if (!p) return true;
+    if (!p) {
+      spots.current.delete(el); // hidden: when it is back, it just came
+      return true;
+    }
     const was = spots.current.get(el);
     // One that just came was not there to be aimed at.
     let movedAt = was ? was.movedAt : now;
@@ -58,16 +63,29 @@ export function useStillClicks(root: RefObject<HTMLElement | null>, onRefused: (
       const now = performance.now();
       root.current?.querySelectorAll(BUTTONS).forEach((el) => latest.current(el, now));
     };
+    let dragging = false;
     const scrolled = () => (scrolledAt.current = performance.now());
+    // The page scrolls by script too, so a scroll counts only right behind the hand's own, or while the bar is dragged.
+    const goesOn = () => {
+      if (dragging || performance.now() - scrolledAt.current < FLICK_MS) scrolled();
+    };
+    const down = (e: Event) => (dragging = e.target instanceof Element && !e.target.closest("button, a, input, textarea, select, label"));
+    const up = () => (dragging = false);
     look();
     const t = setInterval(look, LOOK_MS);
     const el = root.current;
     el?.addEventListener("wheel", scrolled, { passive: true });
     el?.addEventListener("touchmove", scrolled, { passive: true });
+    el?.addEventListener("mousedown", down);
+    window.addEventListener("mouseup", up);
+    window.addEventListener("scroll", goesOn, { passive: true, capture: true });
     return () => {
       clearInterval(t);
       el?.removeEventListener("wheel", scrolled);
       el?.removeEventListener("touchmove", scrolled);
+      el?.removeEventListener("mousedown", down);
+      window.removeEventListener("mouseup", up);
+      window.removeEventListener("scroll", goesOn, { capture: true });
     };
   }, [root]);
 

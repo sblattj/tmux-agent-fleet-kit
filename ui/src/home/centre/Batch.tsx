@@ -13,7 +13,11 @@ const OPENED_MS = 600;
 /** The hub takes no more in one go. */
 export const BATCH_MAX = 60;
 
+let asked = 0;
+
 export interface BatchAsk {
+  /** each asking is a new review: an old one still shows the calls as they were then */
+  no: number;
   title: string;
   ids: string[];
   seen: ReadonlyMap<string, { version: string | null; title: string }>;
@@ -22,7 +26,7 @@ export interface BatchAsk {
 export const askBatch = (title: string, ids: string[], calls: Call[]): BatchAsk => {
   const by = new Map(calls.map((c) => [c.id, c]));
   const seen = new Map(ids.flatMap((id) => (by.has(id) ? [[id, { version: by.get(id)!.version ?? null, title: callSummary(by.get(id)!) }] as const] : [])));
-  return { title, ids, seen };
+  return { no: ++asked, title, ids, seen };
 };
 
 export function Batch(p: {

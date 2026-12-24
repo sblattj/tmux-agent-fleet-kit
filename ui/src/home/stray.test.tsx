@@ -34,9 +34,13 @@ const note = () => document.querySelector<HTMLElement>(".dc-note");
 const key = (k: string) => fireEvent.keyDown(document.body, { key: k });
 
 /** The app on a made-up hub that holds answers. `edit` changes the first call, Q901. */
-async function start(edit: Partial<Call> = {}, more: Partial<Api> = {}) {
+async function start(edit: Partial<Call> = {}, more: Partial<Api> = {}, plain = false) {
   const first: CallsState = await createMockApi().calls();
-  let calls: CallsState = { ...first, calls: first.calls.map((c, i) => (i ? c : { ...c, facts: facts(), ...edit })) };
+  const fence = (n: number): Call => ({
+    ...first.calls[0]!, id: `Q${n}`, num: String(n), version: `v${n}`, topic: "zoo", question: `Paint fence ${n}?`, summary: `Paint fence ${n}?`,
+    callLabel: undefined, policy: undefined, subject: undefined, stale: false, allow: ["pick", "snooze", "own"], facts: facts(),
+  });
+  let calls: CallsState = plain ? { ...first, calls: [901, 902, 903].map(fence) } : { ...first, calls: first.calls.map((c, i) => (i ? c : { ...c, facts: facts(), ...edit })) };
   const h = { entries: [] as AnswerEntry[] };
   const { api, seen } = recordingApi({
     calls: async () => calls,
@@ -187,6 +191,88 @@ describe("undo", () => {
   });
 });
 
+describe("the review of a batch", () => {
+  const real = Element.prototype.getBoundingClientRect;
+  afterEach(() => void (Element.prototype.getBoundingClientRect = real));
+  /** Everything stands on one spot; what `gone` names has no box, as with display: none. */
+  const layout = (gone: (el: Element) => boolean) => {
+    Element.prototype.getBoundingClientRect = function () {
+      const n = gone(this) ? 0 : 1;
+      return { x: 20 * n, y: 400 * n, left: 20 * n, top: 400 * n, width: 200 * n, height: 38 * n, right: 220 * n, bottom: 438 * n } as DOMRect;
+    };
+  };
+  const review = () => {
+    for (const id of ["Q901", "Q902", "Q903"]) fireEvent.click(screen.getByRole("checkbox", { name: `Tick ${id}` }));
+    ask();
+  };
+  const ask = () => fireEvent.click(screen.getByRole("button", { name: "Take their recs" }), { detail: 1 });
+  const send = () => document.querySelector<HTMLButtonElement>(".batch-foot .btn-main")!;
+  const sent = (t: Awaited<ReturnType<typeof start>>) => t.wrote("putAnswer").map(([b]) => (b as PutAnswers).items.map((i) => `${i.id}${i.letter} ${i.version}`));
+
+  test("a double-click on an option of a call read from it answers that call, not the batch that comes back", async () => {
+    layout((el) => !!el.closest("[hidden]"));
+    const t = await start({}, {}, true);
+    await wait(STILL_MS + 200);
+    review();
+    await wait(STILL_MS + 200);
+    fireEvent.click(screen.getByRole("button", { name: "Read Q901" }), { detail: 1 });
+    await wait(STILL_MS + 200);
+    fireEvent.click(document.querySelector<HTMLButtonElement>(".item-call .oc-option")!, { detail: 1 });
+    await waitFor(() => expect(send().closest("[hidden]")).toBeNull());
+    fireEvent.click(send(), { detail: 2 });
+    await wait(50);
+    expect(sent(t)).toEqual([["Q901a v901"]]);
+  }, 15000);
+
+  test("a double tap on Cancel on a phone does not answer the row that comes back under it", async () => {
+    layout((el) => !!el.closest("[hidden]") || (!!el.closest(".home-left") && document.querySelector(".home")?.getAttribute("data-mid") === "true"));
+    const t = await start({}, {}, true);
+    await wait(STILL_MS + 200);
+    review();
+    await wait(STILL_MS + 200);
+    fireEvent.click(screen.getByRole("button", { name: /^Cancel/ }), { detail: 1 });
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-waiting="Q902"] .wait-rec')!, { detail: 2 });
+    await wait(50);
+    expect(sent(t)).toEqual([]);
+  }, 15000);
+
+  test("asked for again after a call changed, it shows and sends the call as it is now", async () => {
+    const t = await start({}, {}, true);
+    review();
+    t.set({ version: "new", question: "Burn fence 901?", summary: "Burn fence 901?" });
+    const page = () => document.querySelector(".item-batch")!.textContent;
+    await waitFor(() => expect(page()).toContain("Left out: it changed"), { timeout: 6000 });
+    ask();
+    expect(page()).toContain("Burn fence 901?");
+    expect(page()).not.toContain("Paint fence 901?");
+    await wait(STILL_MS + 200);
+    fireEvent.click(send(), { detail: 1 });
+    await waitFor(() => expect(sent(t)).toEqual([["Q901a new", "Q902a v902", "Q903a v903"]]));
+  }, 15000);
+});
+
+test("Undo of an answer the hub had just refused to send does not say it has gone", async () => {
+  await start({}, { undoAnswer: async () => ({ ok: true, undone: false, state: "not-sent" }) });
+  await openIt();
+  key("a");
+  await waitFor(() => expect(bar().textContent).toContain("Q901"));
+  key("u");
+  await waitFor(() => expect(bar().textContent).toContain("nothing to undo"));
+  expect(box().value).toBe("");
+});
+
+test("an answer that was taken back while its lost reply was asked for again leaves the call free", async () => {
+  const back: AnswerEntry = {
+    id: "e1", state: "undone", typed: "901a", leavesIn: null, at: 0, stateAt: null, ago: 0, reason: null, unrecorded: false,
+    items: [{ id: "Q901", letter: "a", text: null, says: null, version: "v", summary: null, recorded: null }],
+  };
+  await start({}, { putAnswer: async () => ({ entry: back }) });
+  await openIt();
+  fireEvent.click(option(/yes, today/), { detail: 1 });
+  await waitFor(() => expect(view()!.textContent).toContain("It was taken back"));
+  expect(option(/yes, today/).disabled).toBe(false);
+});
+
 test("a hub that asks for a doubtful answer twice and gets the first one's end: it is not called on its way", async () => {
   const bad: AnswerEntry = {
     id: "e1", state: "not-sent", typed: "901a", leavesIn: null, at: 0, stateAt: null, ago: 0, reason: "DECIDE is not running.", unrecorded: false,
@@ -253,6 +339,27 @@ describe("the page moved under the mouse", () => {
     fireEvent.click(go(), { detail: 1 });
     expect(did).toEqual(["sent"]);
   });
+
+  test("a flick that goes on after the finger left is the human's own scroll; one the page makes is not", async () => {
+    const did = show();
+    await wait(STILL_MS + 200);
+    const root = go().parentElement!;
+    const roll = async () => {
+      for (let i = 0; i < 20; i++) {
+        root.scrollTop += 20;
+        y -= 20;
+        fireEvent.scroll(root);
+        await wait(50);
+      }
+    };
+    fireEvent.touchMove(root);
+    await roll();
+    fireEvent.click(go(), { detail: 1 });
+    await wait(STILL_MS + 200);
+    await roll();
+    fireEvent.click(go(), { detail: 1 });
+    expect(did).toEqual(["sent", "refused"]);
+  }, 10000);
 
   test("a held Enter presses a button once", () => {
     show();
