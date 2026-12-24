@@ -47,6 +47,7 @@ hasnt() { case $2 in *"$3"*) fail "$1 ('$3' in: $2)" ;; *) pass "$1" ;; esac; }
 run() { out=$("$@" 2>&1); rc=$?; }
 said() { printf '    %s\n' "$out"; }
 waitfor() { local end=$(($(date +%s) + WAIT)); while ! "$@" >/dev/null 2>&1; do [ "$(date +%s)" -lt "$end" ] || return 1; sleep 0.2; done; }
+waitrun() { local WAIT=$((WAIT * 4)); waitfor "$@"; }  # a whole run: ten starts, one after the other, on a busy machine
 
 # stub claude: its session file says idle; typed/<lane>.starts has a line per start: session, pid, the first prompt
 cat > "$T/bin/claude" <<STUB
@@ -256,11 +257,11 @@ r0=$(starts ROUTE) id0=$(jq -r .id "$ROLL")
 run env FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" restart --all --wait 5 --no-proof
 eq "ROUTE may" 0 "$rc" || said; has "it names its log" "$out" "restart-all.log"
 others() { [ "$(jq -r --arg id "$id0" 'select(.id != $id) | [.lanes[] | select(.state == "back")] | length' "$ROLL")" -ge 10 ]; }
-t "the others come back while ROUTE works" waitfor others || cat "$FLEET_STATE/log/restart-all.log"
+t "the others come back while ROUTE works" waitrun others || cat "$FLEET_STATE/log/restart-all.log"
 eq "ROUTE was not cut" "$r0" "$(starts ROUTE)"
 turn ROUTE idle
 ended() { jq -e --arg id "$id0" '.done == true and .id != $id' "$ROLL"; }
-t "it ends" waitfor ended || cat "$FLEET_STATE/log/restart-all.log"
+t "it ends" waitrun ended || cat "$FLEET_STATE/log/restart-all.log"
 eq "ROUTE was restarted" "$((r0 + 1))" "$(starts ROUTE)"; one_session ROUTE
 eq "ROUTE was the last" ROUTE "$(tail -1 "$T/typed/order")"
 t "the relay agent is alive again" waitfor relay_up
