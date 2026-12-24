@@ -24,7 +24,7 @@ A task started before --since (the current pane's launch time: anything older di
   fleet_bg_tasks.py prompt --spec F --desk D                          the resume prompt that re-arms them
 
 Each task: {tool: Monitor|Bash, task_id, started, description, command, input, name}. `name` is the description, and with
-none the program and the task id: a command's text can hold a secret. Identical inputs are listed once.
+none the program and the task id: a command's text can hold a secret. Identical inputs are listed once (--moved looks at each).
 A transcript line that is not JSON is skipped. Exit 0 with [] when nothing is running; 2 on a usage error.
 """
 import argparse
@@ -69,10 +69,11 @@ def result_text(c):
     return "\n".join(strings(c)) if not isinstance(c, str) else c
 
 
-def live(path, since=None, now=None):
+def live(path, since=None, now=None, repeats=False):
     now = time.time() if now is None else now
     starts = {}   # tool_use id -> start record
     ended = set()
+    stops = {}    # tool_use id -> the task a TaskStop named
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             try:
@@ -96,7 +97,10 @@ def live(path, since=None, now=None):
                         elif name in STOP_TOOLS:
                             t = inp.get("task_id") or inp.get("shell_id") or inp.get("bash_id")
                             if isinstance(t, str):
-                                ended.add(t)
+                                stops[c["id"]] = t
+                    elif c.get("type") == "tool_result" and c.get("tool_use_id") in stops:
+                        if c.get("is_error"):  # refused: it ended nothing
+                            del stops[c["tool_use_id"]]
                     elif c.get("type") == "tool_result" and e.get("type") == "user" and c.get("tool_use_id") in starts and not c.get("is_error"):
                         rec, res = starts[c.get("tool_use_id")], e.get("toolUseResult")
                         tid = res.get("backgroundTaskId") if isinstance(res, dict) else None
@@ -113,6 +117,7 @@ def live(path, since=None, now=None):
                 for b in BLOCK.findall(s):
                     if TERMINAL.search(b) or EXPIRED in b:
                         ended.update(t.strip() for t in TASK_ID.findall(b))
+    ended.update(stops.values())
     t0 = epoch(since)
     out, seen = [], set()
     for rec in starts.values():
@@ -128,7 +133,7 @@ def live(path, since=None, now=None):
                 and st + tm / 1000.0 <= now:
             continue
         key = json.dumps([rec["tool"], inp.get("command")], sort_keys=True)
-        if key in seen:
+        if key in seen and not repeats:
             continue
         seen.add(key)
         out.append({"tool": rec["tool"], "task_id": tid, "started": rec["started"],
@@ -142,12 +147,12 @@ def label(inp, tid):
     text = str(inp.get("description") or "")
     if not text.strip():
         first = (str(inp.get("command") or "").split() or [""])[0]
-        text = "%s(task %s)" % (first + " " if re.fullmatch(r"[\w./-]{1,60}", first) else "", tid)
+        text = "%s(task %s)" % (first + " " if re.fullmatch(r"(?:[\w./-]*/)?[\w.-]{1,24}", first) else "", tid)
     return " ".join("".join(c if c.isprintable() else " " for c in text).split())[:80]
 
 
 def names(tasks):
-    return "; ".join("%s %s" % (t["tool"], t["name"]) for t in tasks)
+    return "; ".join(dict.fromkeys("%s %s" % (t["tool"], t["name"]) for t in tasks))
 
 
 def moved(tasks, now=None):
@@ -200,11 +205,12 @@ def main(argv):
     b.add_argument("--spec", required=True)
     b.add_argument("--desk", required=True)
     o = ap.parse_args(argv)
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # half a character in a task's input prints as ?
     if o.cmd == "live":
         json.dump(live(o.transcript, o.since, o.now), sys.stdout, ensure_ascii=False, indent=1)
         sys.stdout.write("\n")
     elif o.cmd == "names":
-        tasks = [t for t in live(o.transcript, o.since, o.now) if t["tool"] != "Monitor" or not o.shells]
+        tasks = [t for t in live(o.transcript, o.since, o.now, repeats=o.moved) if t["tool"] != "Monitor" or not o.shells]
         print(names(moved(tasks, o.now) if o.moved else tasks))
     else:
         with open(o.spec, encoding="utf-8") as f:

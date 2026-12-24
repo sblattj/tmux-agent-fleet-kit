@@ -322,8 +322,12 @@ def claude_goal(sid, *, preserve_resume_state=False):
     f = claude_file(sid)
     if not f:
         return None
+    try:
+        fh = open(f, errors="replace")
+    except OSError:  # one transcript nobody can open must not stop a tick or a forced park
+        return None
     state, since, mt = "none", 0, os.path.getmtime(f)
-    with open(f, errors="replace") as fh:
+    with fh:
         for line in fh:
             try:
                 r = json.loads(line)
@@ -2728,12 +2732,15 @@ compact_settled() { # name: park's compact poll (issue #604). 0 once the compact
   [ "${fnow%%$'\t'*}" -gt "${fbefore%%$'\t'*}" ] 2>/dev/null
 }
 
-bg_names() { # name idle -> the background commands of a claude lane that still run, on one line (lib/fleet_bg_tasks.py).
+bg_names() { # name idle turn -> the background commands of a claude lane that still run, on one line (lib/fleet_bg_tasks.py).
   # idle=true: Claude itself says something runs, so its Monitors are named too; in a turn only commands hold the lane
   local tx since shells=--shells
   [ "$2" != true ] || shells=
   tx=$(compgen -G "$FLEET_CLAUDE_HOME/projects/*/$(roster_get "$1" session_id).jsonl" | head -1 || true)
-  [ -n "$tx" ] || return 0
+  if [ -z "$tx" ]; then  # a session nobody can read the status of may never have started: that one parks
+    [ "$3" = unknown ] || echo "can't tell which: its transcript was not found"
+    return 0
+  fi
   since=$(roster_get "$1" resumedAt); [ -n "$since" ] || since=$(roster_get "$1" at)
   python3 "$HERE/../lib/fleet_bg_tasks.py" names --transcript "$tx" ${since:+--since "$since"} $shells 2>/dev/null \
     || echo "can't tell which: its transcript did not read"  # never park on a check that failed
@@ -2789,8 +2796,8 @@ cmd_park() {
     # issue #390: ending the session ends its background commands (a test, a CI watch)
     # issue #1096: in the middle of a turn Claude's status is `busy`, not `shell`, so there its transcript tells
     fj=$(pyh facts "$name"); bg=$(jq -r .bgShell <<< "$fj"); runs=
-    if [ "$bg" = true ] || jq -e '.cli == "claude" and .role == "worker" and .paneAlive and (.turn | . == "open" or . == "dialog")' <<< "$fj" >/dev/null; then
-      runs=$(bg_names "$name" "$bg")
+    if [ "$bg" = true ] || jq -e '.cli == "claude" and .role == "worker" and .paneAlive and (.turn | . == "open" or . == "dialog" or . == "unknown")' <<< "$fj" >/dev/null; then
+      runs=$(bg_names "$name" "$bg" "$(jq -r .turn <<< "$fj")")
     fi
     if [ "$bg" = true ] || [ -n "$runs" ]; then
       die "$name has a background command running in its session${runs:+ ($runs)}, which a park would kill; not parked (wait for it, or fleet park $name --force parks it anyway)"

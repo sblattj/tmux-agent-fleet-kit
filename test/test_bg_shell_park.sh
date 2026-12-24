@@ -39,8 +39,8 @@ tm -f /dev/null new-session -d -s "$FLEET_TMUX_SESSION" -n home -c "$T" || { ech
 sess() { printf '{"pid":%s,"sessionId":"%s","status":"%s","statusUpdatedAt":1000}\n' "$1" "$(uid "$1")" "$2" > "$FLEET_CLAUDE_HOME/sessions/$1.json"; }
 act() { field "$1" action; }
 lstat() { jq -r --arg n "$1" '.[$n].status // "live"' "$FLEET_STATE/roster.json"; }
-busy() { # N: a turn runs; only a live process's file says so, and this test is one
-  printf '{"pid":%s,"sessionId":"%s","status":"busy","statusUpdatedAt":1000}\n' "$$" "$(uid "$1")" > "$FLEET_CLAUDE_HOME/sessions/$1.json"
+busy() { # N [status]: a turn runs; only a live process's file says so, and this test is one
+  printf '{"pid":%s,"sessionId":"%s","status":"%s","statusUpdatedAt":1000}\n' "$$" "$(uid "$1")" "${2:-busy}" > "$FLEET_CLAUDE_HOME/sessions/$1.json"
 }
 bgrec() { # N id description [purpose]: a Bash call of lane N that now runs in the background, moved there by Claude
   local f ts; f=$FLEET_CLAUDE_HOME/projects/slug/$(uid "$1").jsonl; ts=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
@@ -101,7 +101,7 @@ bgrec 11 bpurp11 "Watch the build" purpose
 out=$("$LC" park m11 --no-compact 2>&1); rc=$?
 eq "one started in the background on purpose holds a turn the same way" "1 live" "$rc $(lstat m11)"
 t "and is named" has "$out" "Watch the build" || printf '    %s\n' "$out"
-sess 11 idle
+busy 11 idle
 out=$("$LC" park m11 --no-compact 2>&1); rc=$?
 eq "control: at an idle prompt Claude runs nothing, whatever the transcript lacks" "0 parked" "$rc $(lstat m11)"
 cfix claude-achieved "$(uid 12)"; p12=$(mkwin m12); addlane m12 claude worker "$(uid 12)" "$p12"; busy 12; bgrec 12 bmoved12 "Forced one"
@@ -113,6 +113,24 @@ mkdir -p "$T/pybad"; printf '#!/bin/sh\ncase "$*" in *fleet_bg_tasks.py*) exit 1
 out=$(PATH="$T/pybad:$PATH" "$LC" park m13 --no-compact 2>&1); rc=$?
 eq "a check that fails is not a lane that runs nothing: refused" "1 live" "$rc $(lstat m13)"
 t "and says it can't tell" has "$out" "can't tell which" || printf '    %s\n' "$out"
+
+cfix claude-achieved "$(uid 14)"; p14=$(mkwin m14); addlane m14 claude worker "$(uid 14)" "$p14"; busy 14
+f14=$FLEET_CLAUDE_HOME/projects/slug/$(uid 14).jsonl; mv "$f14" "$T/away.jsonl"
+out=$("$LC" park m14 --no-compact 2>&1); rc=$?
+eq "a turn with no transcript to read is not parked either" "1 live" "$rc $(lstat m14)"
+mv "$T/away.jsonl" "$f14"; rm -f "$FLEET_CLAUDE_HOME/sessions/$$.json"; bgrec 14 bmoved14 "No status file"
+out=$("$LC" park m14 --no-compact 2>&1); rc=$?
+eq "with no session status, the transcript still holds the lane" "1 live" "$rc $(lstat m14)"
+t "and the command is named" has "$out" "No status file" || printf '    %s\n' "$out"
+bgend 14 bmoved14
+out=$("$LC" park m14 --no-compact 2>&1); rc=$?
+eq "control: with nothing running it parks" "0 parked" "$rc $(lstat m14)" || printf '    %s\n' "$out"
+cfix claude-achieved "$(uid 15)"; p15=$(mkwin m15); addlane m15 claude worker "$(uid 15)" "$p15"; busy 15
+chmod 000 "$FLEET_CLAUDE_HOME/projects/slug/$(uid 15).jsonl"
+out=$("$LC" park m15 --no-compact 2>&1); rc=$?
+eq "a transcript that can't be opened: refused" "1 live" "$rc $(lstat m15)"
+out=$("$LC" park m15 --no-compact --force 2>&1); rc=$?
+eq "and --force parks it" "0 parked" "$rc $(lstat m15)" || printf '    %s\n' "$out"
 
 # ---- cleanup's quiet list (workers with no goal)
 for i in 4 5; do

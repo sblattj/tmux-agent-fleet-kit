@@ -96,8 +96,10 @@ fixture() { # file since-epoch -> a transcript with one live Monitor (WCMD) and 
     res toolu_BLOB "$now" "Monitor started (task bblob001)"
     # odd records: ids that are no strings, half a character in a description, and a command with a secret and no description
     printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":["x"],"content":"x"}]}}' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":["x"],"name":"Bash","input":{}},{"type":"tool_use","id":"toolu_K","name":"TaskStop","input":{"task_id":["x"]}}]}}'
+    # a stop that was refused ended nothing
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_K2","name":"TaskStop","input":{"task_id":"bsh00002"}}]}}' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_K2","is_error":true,"content":"no"}]}}'
     echo 'not json'
-  } > "$f"
+  } | sed 's/"persistent watch"/"persistent watch \\ud83d"/' > "$f"
 }
 if [ -f "$LIB" ]; then
   s0=$(date +%s); fixture "$T/unit.jsonl" "$s0"
@@ -121,6 +123,9 @@ if [ -f "$LIB" ]; then
   eq "names --moved: past it, nothing" "" "$(nm '{"command":"x","description":"w"}' --moved --now $(( s0 + 121 )))"
   eq "names --moved: its own timeout counts" "Bash w" "$(nm '{"command":"x","description":"w","timeout":600000}' --moved --now $(( s0 + 599 )))"
   eq "names --moved: a command started in the background on purpose is not one" "" "$(nm '{"command":"x","description":"w","run_in_background":true}' --moved --now $(( s0 + 1 )))"
+  eq "names: nor by a first word that looks like a key" "Bash (task bnam0001)" "$(nm '{"command":"ghp_0123456789012345678901234567890123456789 x"}')"
+  nm '{"command":"npm test","description":"w"}' > /dev/null; sed "s/$(iso "$s0")/$(iso $(( s0 + 300 )))/; s/n1/n2/g; s/bnam0001/bnam0002/" "$T/n.jsonl" > "$T/n2.jsonl"; cat "$T/n2.jsonl" >> "$T/n.jsonl"
+  eq "names --moved: the same command moved twice, the later one still runs" "Bash w" "$(python3 "$LIB" names --moved --transcript "$T/n.jsonl" --now $(( s0 + 302 )))"
   pr=$(python3 "$LIB" prompt --spec "$T/unit.spec.json" --desk DECIDE)
   eq "bg_tasks: the prompt has two Monitor lines" 2 "$(printf '%s\n' "$pr" | grep -c '^Monitor {')"
   t "bg_tasks: the prompt says re-arm first" has "$pr" "re-arm each standing Monitor with exactly this input"
