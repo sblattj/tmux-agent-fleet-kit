@@ -34,7 +34,7 @@ class Sleep(Case):
         super().setUp()
         self.setting("")  # nothing here depends on the idle compaction of roles.toml
         self.agents = os.path.join(self.box.root, "agents")
-        os.environ.update(FLEET_SLEEP_POLL="0.2", FLEET_SLEEP_DESK_WAIT="2", FLEET_SLEEP_TIMER_POLL="0.2",
+        os.environ.update(FLEET_SLEEP_POLL="0.2", FLEET_SLEEP_DESK_WAIT="2", FLEET_SLEEP_TIMER_POLL="0.2", FLEET_WAKE_RETRY="0",
                           FLEET_WAKE_WAIT="60", FLEET_LAUNCH_AGENTS_DIR=self.agents, FLEET_RESUME_WAVE_WAIT="0",
                           FLEET_RESUME_LOAD_WAIT="0")
         self.no_screen()

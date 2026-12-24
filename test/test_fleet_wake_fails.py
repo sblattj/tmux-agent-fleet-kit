@@ -195,20 +195,29 @@ class Fails(tfs.Sleep):
         """Killed, or a restart where no agent outlives it: no wake failed, and none will come."""
         self.asleep(ago=30)
         self.assertIsNone(fails.line())
-        self.asleep(ago=3600, waker={"pid": os.getpid(), "start": fp.start_of(os.getpid())})
+        self.asleep(ago=1800, waker={"pid": os.getpid(), "start": fp.start_of(os.getpid())})
         self.assertIsNone(fails.line())  # it is still at it
         rec = self.asleep(ago=3600)
         self.assertRegex(fails.line(), "^WAKE LATE, run: fleet wake. ")
-        me = {"pid": os.getppid(), "start": fp.start_of(os.getppid()), "at": time.time()}
+        me = self.other()
         fs.save(dict(rec, runner=me))  # a wake at work, started by hand or by the agent
         self.assertIsNone(fails.line())
         fs.save(dict(rec, runner=dict(me, at=time.time() - 7200)))  # one that hangs
         self.assertIn("WAKE LATE", fails.line())
+        fs.save(dict(rec, waker=me))  # the process that waits, still not done
+        self.assertRegex(fails.line(), "^WAKE LATE, run: fleet wake. .*has not ended")
         fs.save(rec)
         with self.at_work():
             self.assertIsNone(fails.line())
         with mock.patch.object(timer, "ours", return_value=[timer.LABEL + "s1"]):  # the Mac was off: the agent is about to start it
             self.assertRegex(fails.line(), "It still does, within minutes.*If this line stays, run: fleet wake$")
+
+    def other(self):
+        """A process that is not this one, for the record to name."""
+        p = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return {"pid": p.pid, "start": fp.start_of(p.pid), "at": time.time()}
 
     def at_work(self):
         """Another process holds the run lock, as a fleet restore does."""
@@ -247,6 +256,77 @@ class Fails(tfs.Sleep):
         fs.save(dict(rec, until=time.time() - 1))
         self.assertEqual(1, self.agent_starts())
 
+    def test_the_tries_are_spread_out_and_both_timers_keep_to_it(self):
+        """A disk or tmux in trouble for some minutes must not use them all up."""
+        rec = self.asleep(ago=600)
+        with mock.patch.dict(os.environ, FLEET_WAKE_RETRY="1"):
+            for n, wait in enumerate(fails.WAITS):
+                self.fired()
+                self.assertAlmostEqual(time.time() + wait, fails.next_at("s1"), delta=30)
+                self.assertEqual(0, self.agent_starts())
+                fp._write_json(fails.path(), dict(fails.read(), nextAt=time.time() - 1))
+                self.assertEqual(1, self.agent_starts(), n)
+            naps = []
+
+            def nap(s):
+                naps.append(s)
+                fp._write_json(fails.path(), dict(fails.read(), nextAt=time.time() - 1))
+            fp._write_json(fails.path(), dict(fails.read(), nextAt=time.time() + 100))
+            with mock.patch.object(fs.time, "sleep", nap), mock.patch.object(fs, "wake", side_effect=lambda fired: len(naps) - 1) as w:
+                self.assertEqual(0, fs.waker("s1"))
+            self.assertEqual((1, 1), (len(naps), w.call_count))
+        fp._write_json(fails.path(), dict(fails.read(), nextAt=time.time() + 90000))  # the clock was set back
+        self.assertEqual(1, self.agent_starts())
+        fs.save(dict(rec, waker={"pid": os.getpid(), "start": fp.start_of(os.getpid())}))
+        fp._write_json(fails.path(), dict(fails.read(), nextAt=time.time() - 1))
+        self.assertEqual(0, self.agent_starts())  # the process that waits is about to
+        fp._write_json(fails.path(), dict(fails.read(), nextAt=time.time() - 300))
+        self.assertEqual(1, self.agent_starts())
+
+    def test_a_wake_that_hangs_is_a_failure(self):
+        rec = self.asleep(ago=7200)
+        me = dict(self.other(), at=time.time() - 7200)
+        fs.save(dict(rec, runner=me, waker=me))
+        fp.update(phase="waking")
+        lock = os.path.join(fr.restart_dir(), ".lock")
+        with self.at_work():
+            self.assertEqual((0, 0), (self.agent_starts(), fails.tries("s1")))
+            os.utime(lock, (time.time() - 7200,) * 2)
+            self.assertEqual((0, 1, 1), (self.agent_starts(), fails.tries("s1"), len(self.notices())))
+        self.assertIn("for over an hour", fails.line())
+
+    def test_a_lock_that_cannot_be_had_and_a_notice_that_nobody_saw(self):
+        self.asleep()
+        with mock.patch.object(fp, "held_lock", side_effect=OSError("read-only")):
+            self.fired()
+        self.assertEqual((1, 1), (fails.tries("s1"), len(self.notices())))
+        self.asleep()
+        with mock.patch.dict(os.environ, FLEET_AUTH_TMUX="/usr/bin/false", FLEET_AUTH_OSASCRIPT="/usr/bin/false"):
+            self.assertEqual((False, ["tmux message", "notification"]), screen.show("a", "b", "c"))
+            self.assertIn("WARN no notification", self.fired(5))
+        self.assertEqual((5, 1), (fails.tries("s1"), len(self.notices())))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.agent_starts()
+            self.agent_starts()
+        self.assertEqual(2, len(self.notices()))
+
+    def test_late_with_a_record_that_cannot_be_read(self):
+        rec = self.asleep(ago=3600)
+        fp.update(wakeAt=rec["until"])
+        with open(fs.record_path(), "w") as fh:
+            fh.write("{")
+        self.assertRegex(fails.line(), "^WAKE LATE, run: fleet resume. ")
+        fp.update(wakeAt=time.time() - 30)
+        self.assertIsNone(fails.line())
+
+    def test_the_agent_goes_on_when_only_the_end_of_a_wake_fails(self):
+        """The next sleep is refused until that end is done."""
+        self.asleep()
+        self.fired(5)
+        fp.lift()
+        fs.save(dict(fs.read_record(), state="waking"))
+        self.assertEqual(1, self.agent_starts())
+
     def test_it_promises_another_try_only_while_something_is_left_to_do_it(self):
         self.asleep()
         self.fired()
@@ -277,7 +357,7 @@ class Fails(tfs.Sleep):
     def test_text_from_a_failure_is_shown_as_it_is(self):
         """tmux runs #(...) in a message, and AppleScript text could end its quotes."""
         text = 'no #(touch %s) 100%% "x" #{pid}\nnext' % os.path.join(self.box.root, "ran")
-        self.assertEqual([], screen.show(text, 'a "title"', "fleet"))
+        self.assertEqual((True, []), screen.show(text, 'a "title"', "fleet"))
         sent = self.notices("tmux")[0].split("[fleet] ", 1)[1]
         self.assertEqual(" ".join(text.split()), self.box.tmux("display-message", "-p", sent).strip())
         self.assertIn('with title (item 2 of argv)', self.notices()[0])
@@ -326,6 +406,7 @@ class Named(tfs.Sleep):
         rec = self.record()
         fp._write_json(fp.record_path(), {"id": "r", "at": rec["at"], "by": "human", "cut": [], "bootId": rec["bootId"],
                                           "lanes": sorted(fr.snapshot().values(), key=lambda x: x["name"])})
+        fs.save(dict(rec, runner={"pid": 2 ** 22, "start": "x", "at": 1, "restores": True}))  # a wake killed in its restore
         code, out = self.fleet("restore")
         self.assertEqual((0, 1), (code, len(self.named(out))), out)
 

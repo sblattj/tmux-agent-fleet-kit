@@ -973,7 +973,7 @@ def announce_number(n):
     step's output; GitHub keeps the push open only about a minute. Best effort: a missing tmux or osascript is skipped.
     The number goes to these two screens only, never to the log, the trace or an error."""
     text = "GitHub Mobile: pick %s on your phone now (about 60s)" % n
-    for what in fleet_screen_notice.show(text, "AUTH: GitHub Mobile", "AUTH"):
+    for what in fleet_screen_notice.show(text, "AUTH: GitHub Mobile", "AUTH")[1]:
         log("%s for the number failed" % what)
 
 

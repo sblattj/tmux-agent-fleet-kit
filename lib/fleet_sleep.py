@@ -731,7 +731,7 @@ def alone_at_last():
                 raise SystemExit("%s. The fleet starts no new compact; run fleet wake again" % e)
             if not said:
                 said = True
-                say("waiting for the compacts under way to end")
+                say("waiting for the compacts or the run under way to end")
         time.sleep(0.2)
     try:
         yield
@@ -859,7 +859,8 @@ def tell_before_lift():
     if rec and holds(rec, fp.read()):
         forget_told(rec)
         tell_stopped(rec)
-        for ln in () if (rec.get("runner") or {}).get("restores") else left_down(rec, ("goalWaits",)):
+        run = rec.get("runner") or {}
+        for ln in () if run.get("restores") and timer.alive(run) else left_down(rec, ("goalWaits",)):
             say(ln)  # a fleet wake that runs this restore says so itself
 
 
@@ -1050,7 +1051,7 @@ def waker(sid):
             rec = due(sid)
             if rec is None or rec["id"] != sid or not rec.get("until"):
                 return 0
-            rest = rec["until"] - time.time()
+            rest = max(rec["until"], fails.next_at(sid)) - time.time()
             if rest <= 0:
                 break
             time.sleep(min(poll, rest))
@@ -1068,17 +1069,28 @@ def at_work():
         return True
 
 
+WAKER_FIRST = 120  # seconds the process that waits has for itself: two that try at once would use up two tries
+
+
 def agent(sid):
     """What the LaunchAgent runs once a minute. The wake runs in a process of its own: removing the agent ends this one."""
     rec = due(sid)
     if rec is None or rec["id"] != sid:
         if tidy_stale(own=sid):  # else it looks again in a minute: what was stopped may not be told yet
             timer.drop_agents(but=rec and rec["id"], own=sid)
-    elif fails.tries(sid) >= fails.TRIES:
+        return 0
+    d = fp.read()
+    if d and fails.tries(sid) >= fails.TRIES:
         fails.tell(sid)  # a run that was killed may not have said it
-    elif rec.get("until") and rec["until"] <= time.time() and not (
-            (fp.read() or {}).get("phase") in ("waking", "restoring") and at_work()):
-        timer.child(["wake", "--fired", sid], log_path())
+        return 0
+    late = time.time() - max(rec.get("until") or time.time() + 1, fails.next_at(sid))
+    if late < 0 or late < WAKER_FIRST and timer.alive(rec.get("waker")):
+        return 0
+    if (d or {}).get("phase") in ("waking", "restoring") and at_work():
+        if not fails.busy(rec):  # it hangs: nothing else would ever say so
+            fails.note(sid, "a run has been at work on it for over an hour and has not ended (log/sleep.log)")
+        return 0
+    timer.child(["wake", "--fired", sid], log_path())
     return 0
 
 
