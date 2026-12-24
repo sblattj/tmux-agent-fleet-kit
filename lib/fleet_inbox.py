@@ -73,7 +73,7 @@ KIND_NAMES = {
 _TEXTS = re.compile(r"(my)?(texts?|sms|imessages?|rcs)[0-9]*")
 _MESSAGES = re.compile(r"(my)?messages?[0-9]*")
 LABEL = {"mail": "subject", "chat": "chat"}
-WATCH_MODES = ("accepted", "all")  # issue #670: "all" reads every conversation of a list_cmd source
+WATCH_MODES = ("accepted", "all")  # issue #670: "all" reads every conversation of a list_cmd source; unset: #1070
 CALENDAR_KEYS = ("kind", "start", "end", "allDay", "status", "showAs")
 DEFAULT_TIMEOUT = 60
 BODY_CUT = 200
@@ -215,8 +215,8 @@ def load_config(path):
         if extra:
             raise ConfigError("%s: [sources.%s]: unknown key(s) %s (known: cmd, list_cmd, timeout, kind, watch)"
                               % (path, name, ", ".join(extra)))
-        watch = t.get("watch", "accepted")
-        if watch not in WATCH_MODES:
+        watch = t.get("watch")  # None: the setup decides (fleet_inbox_sources.watches_all)
+        if "watch" in t and watch not in WATCH_MODES:
             raise ConfigError('%s: [sources.%s] watch must be "accepted" or "all"' % (path, name))
         if watch == "all" and not lc:
             raise ConfigError('%s: [sources.%s] watch = "all" needs a list_cmd (a source without one is read whole)'
@@ -465,14 +465,17 @@ def item_record(source, o):
     return d
 
 
-def emit(source, item, category, as_json, out, preview=False, attachments=None, attachments_reason=None):
+def emit(source, item, category, as_json, out, preview=False, attachments=None, attachments_reason=None, mute=None):
     """attachments: the checked list (#864), only for a texts source with [attachments] open = true; never stored.
-    attachments_reason: why there is no list on an item that should have one (#884)."""
+    attachments_reason: why there is no list on an item that should have one (#884).
+    mute: the command that mutes this item's chat (#1070)."""
     cut = preview and item.get("truncated") is True
     if as_json:
         record = dict(item_record(source, item), category=category)
         if cut:
             record["truncated"] = True
+        if mute:
+            record["mute"] = mute
         if attachments:
             record["attachments"] = attachments
         elif attachments_reason:
@@ -492,6 +495,8 @@ def emit(source, item, category, as_json, out, preview=False, attachments=None, 
             line += " [excerpt] %s" % token(item.get("link") or item["id"], 1024)
         if owner_mark(item):
             line += " [fleet %s may already have this]" % owner_mark(item)
+        if mute:
+            line += " [mute: %s]" % mute
     print(line, file=out)
 
 
@@ -882,7 +887,7 @@ def what_changed(names, as_json, mark, include_suppressed, out, err):
                     held += allowed and suppressed
             updates[n] = remaining, ids - seen, held, expired, bool(ids)
         for n, o in sorted(shown, key=lambda pair: -pair[1]["priority"]):
-            emit(n, o, o["category"], as_json, out, preview=True)
+            emit(n, o, o["category"], as_json, out, preview=True, mute=S.mute_command(n, cfg[n], o))
         for n, (_, _, held, expired, _) in updates.items():
             summary = {k: v for k, v in (("suppressed", held), ("expired", expired)) if v}
             if summary:
@@ -952,6 +957,7 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
         except OSError as e:
             results[n] = "", "cannot hand over the accepted list: %s" % (e.strerror or e)
 
+    started = S._now()  # before any cmd runs: what a source printed is everything up to here
     threads = [threading.Thread(target=work, args=(n,), daemon=True) for n in todo]
     for t in threads:
         t.start()
@@ -1015,13 +1021,22 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
             if calendar:
                 items = [o for o in items if not _calendar().is_coverage(o)]
             kept = [o for o in items if S.lets_through(doc, n, cfg[n], o)]
+            floor = S.turned_on(n)
+            old = {id(o) for o in kept if S.too_old(doc, n, cfg[n], o, floor)}
+            if old:
+                print("INBOX-WARN %s left out %d item(s) older than %s, when every chat started being read" % (
+                    n, len(old), floor), file=err)
+                items = [o for o in items if id(o) not in old]
+                kept = [o for o in kept if id(o) not in old]
             if current[n]["kind"] == "mail" and invite_mail:
                 kept = [o for o in kept if _calendar().mail_ref(o.get("id")) not in invite_mail]
             if calendar:  # the kit's own cut: no title, attendee, body or link gets past this line
                 kept = [_calendar().clean(o) for o in kept]
             if len(kept) < len(items):
                 print("INBOX-WARN %s left out %d item(s) of conversations %s" % (
-                    n, len(items) - len(kept), "muted" if cfg[n].get("watch") == "all" else "not accepted"), file=err)
+                    n, len(items) - len(kept), "muted" if S.watches_all(doc, cfg[n]) else "not accepted"), file=err)
+            if mark and S.watches_all(doc, current[n]):
+                S.prove(doc, n, kept)
             try:
                 seen = load_seen(n, err)
             except ValueError as e:
@@ -1076,7 +1091,8 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                             import fleet_inbox_attachments as A
                             checked = A.check(o.get("attachments"), attach, d)
                             why = A.missing_reason(o)
-                        emit(n, o, category, as_json, out, attachments=checked, attachments_reason=why)
+                        emit(n, o, category, as_json, out, attachments=checked, attachments_reason=why,
+                             mute=S.mute_command(n, current[n], o))
                     elif mark and queue_available:
                         added[o["id"]] = backlog_item(n, o, category, priority, now)
                     else:
@@ -1097,6 +1113,8 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                         reader.save()
                     if received:
                         received.finish(sys.modules[__name__], n)
+                    if current[n].get("list_cmd") and queue_available and not held:  # all of it is kept
+                        S.note_read(n, started)
                 except (OSError, ValueError) as e:
                     report_error(n, str(e), as_json, out)
     if mark:

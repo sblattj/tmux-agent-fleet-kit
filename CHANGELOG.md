@@ -13,6 +13,12 @@
   - The lane is reopened when the answer depends on it: the call is `urgent` or marked `external`, one of its options posts or changes something outside the fleet, its pinned pull request moved, its tracked facts changed, or you answer it while it is out of date. The call upkeep checks parked lanes' calls for this without the lane.
   - Live askers are woken in groups of 4 with 10 seconds between them (`FLEET_RECHECK_WAVE_SIZE`, `FLEET_RECHECK_WAVE_GAP`, at most 60 seconds of gaps). Each asker still gets one message for all its calls.
   - An answer refused because the call is out of date is kept: the card shows your words and says they were not recorded. A parked asker is reopened and told the same, also for a reversible pick, which before asked nobody.
+- INBOX reads every chat on a new setup (#1070). A chat source (one with `list_cmd`) with no `watch` line used to start per chat. A setup that already had per-chat accept is not widened by the update: INBOX asks once in DECIDE, "read them all from now on" (recommended) or keep per-chat accept, remembers the answer, and a yes needs no file edit. The one call names every chat source in `inbox.toml`, and its answer covers ones added later. Messages from before the switch are not replayed (poll leaves them out even when the exporter prints them), chats you muted stay muted, and chats only left out by accepting `new-senders` are read again, unless you ever dropped a chat of that source by hand before this release (the old log can't tell those apart, so they stay muted). `watch = "all"` or `"accepted"` in `inbox.toml` overrides both.
+- INBOX no longer proposes dropping a chat because it left the list: it stays accepted and read. In a call opened by the earlier version, "accept all" now applies only the additions.
+- Every INBOX sources call has one recommended option, and the others say what they cost.
+- Accepting `new-senders` on a source read whole no longer mutes every listed chat, and the mute command works for a stranger's chat read per chat.
+- Each chat item from `fleet inbox poll` shows the command that mutes its chat (`[mute: ...]`, `mute` in JSON).
+- **Exporter owners:** reading every chat needs `cmd` to honor `"watch": "all"` and `"allSince"` in the `$FLEET_INBOX_ACCEPTED` file: print new messages of every conversation not in `"declined"`, later than `since[id]` or else `allSince`. An exporter that ignores them prints accepted chats only; `fleet inbox sources accepted` and `fleet doctor` warn until a chat nobody accepted arrives.
 
 ### Fixed
 
