@@ -720,10 +720,29 @@ pair() { # window left right [above-left]: one split window, left desk | right d
     changed=1
   else launch_desk "$r" --split-right-of "$l"; changed=1
   fi
-  [ "$dry" = 0 ] && [ "$changed" = 1 ] || return 0
+  [ "$dry" = 0 ] || return 0
+  # also when this run launched nothing: a run that was killed left the window under a desk's own name (issue #1075)
+  [ "$changed" = 1 ] || { live "$l" && live "$r" && unnamed "$l" "$r"; } || return 0
   for d in "$l" "$r"; do
     if live "$d"; then tsoft "window $w: rename" rename-window -t "$(roster_get "$d" pane)" "$w" || true; return 0; fi
   done
+}
+
+unnamed() { # left right: both panes are in one window that still has the name one of them was launched with
+  local a b
+  a=$(tm display-message -p -t "$(roster_get "$1" pane)" '#{window_id} #{window_name}' 2>/dev/null) || return 1
+  b=$(tm display-message -p -t "$(roster_get "$2" pane)" '#{window_id} #{window_name}' 2>/dev/null) || return 1
+  [ "$a" = "$b" ] && { [ "${a#* }" = "$1" ] || [ "${a#* }" = "$2" ]; }
+}
+
+drop_placeholder() { # the `home` window fleet launch opened the session with (marked), while it is still a bare shell
+  local wid panes mark cmd
+  while read -r wid panes mark cmd; do
+    [ "$panes $mark" = "1 1" ] || continue
+    case $cmd in *sh) ;; *) continue ;; esac
+    [ "$(tm list-windows -t "=$SESSION" -F x | wc -l | tr -d ' ')" -gt 1 ] || continue
+    tm kill-window -t "$wid" 2>/dev/null || true
+  done < <(tm list-windows -t "=$SESSION" -F '#{window_id} #{window_panes} #{?@fleet_placeholder,1,0} #{pane_current_command}' 2>/dev/null)
 }
 
 below() { # window bottom top: the bottom desk split under the top one (40%)
@@ -923,7 +942,7 @@ deskc() { # window deskC: LISTEN, then the moves from a fleet before deskC, then
   fi
   [ "$dry" = 0 ] || return 0
   home=$(deskc_home)
-  [ -z "$home" ] || [ "$changed$deskc_moved" = 00 ] || tsoft "window deskC: rename" rename-window -t "$(roster_get "$home" pane)" deskC || true
+  [ -z "$home" ] || { [ "$changed$deskc_moved" = 00 ] && [ "$(tm display-message -p -t "$(roster_get "$home" pane)" '#{window_name}' 2>/dev/null)" != "$home" ]; } || tsoft "window deskC: rename" rename-window -t "$(roster_get "$home" pane)" deskC || true
 }
 
 tidy_deskc() { # after a deskC launch or move: LISTEN (60%) over BROWSE (40%) left | OUTBOX full height right
@@ -1150,8 +1169,9 @@ ctrlz_desks
 rgb_desks
 mouse_desks
 
-# fleet launch opened the session with a `home` window; drop it once the desk windows exist
-if [ "$created" = 1 ] && [ "$dry" = 0 ]; then tm kill-window -t "=$SESSION:home" 2>/dev/null || true; fi
+# fleet launch opened the session with a `home` window; drop it once the desk windows exist (issue #1075: also the one
+# a killed run left behind)
+[ "$dry" = 1 ] || drop_placeholder
 
 # deskA always sits at window index 0, deskB at 1 and deskC at 2 (lanes open at 3 and up, see fleet launch); the human's
 # current window stays current (swap-window moves focus even with -d, so select it back)

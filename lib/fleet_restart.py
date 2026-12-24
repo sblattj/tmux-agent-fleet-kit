@@ -527,7 +527,7 @@ def start_lanes(todo, np, live=()):
     for group in fp.waves(rows, desks):
         out = []
         fp.wait_load(out)
-        bad = start_group([rows[n] for n in group if n not in live], np)
+        bad = start_group([rows[n] for n in group], np, live)
         failed.extend(bad)
         goals = {n for n in group if rows[n].get("goalState") == "active" and not rows[n].get("goalWait")}
         fp.confirm_wave([n for n in group if n not in bad], goals, out, restoring=rows)
@@ -538,19 +538,23 @@ def start_lanes(todo, np, live=()):
     return failed
 
 
-def start_group(todo, np):
-    """Start them; returns the names that failed."""
+def start_group(group, np, live=()):
+    """Start those that are not live; returns the names that failed. desks up gets every desk, live ones too: a run that
+    was killed left their windows unplaced, and only desks up puts them right (issue #1075)."""
     failed = []
-    desks = [x for x in todo if is_desk(x)]
+    todo = [x for x in group if x["name"] not in live]
+    desks = [x for x in group if is_desk(x)]
     if desks:
-        route = next((x for x in todo if x["name"] == "ROUTE"), desks[0])
+        route = next((x for x in desks if x["name"] == "ROUTE"), desks[0])
         argv = ["desks", "up", "--resume", "--handoff", os.path.join(fp.state_dir(), "handoff"), "--only", ",".join(x["name"] for x in desks)]
         os.makedirs(argv[4], exist_ok=True)
         if route.get("dir"):
             argv += ["--dir", route["dir"]]
         if fleet(*(argv + np), FLEET_ROLE=""):
-            print("FAIL desks up: the workers wait, since each of them needs the desks")
-            return [x["name"] for x in todo]
+            if any(is_desk(x) for x in todo):
+                print("FAIL desks up: the workers wait, since each of them needs the desks")
+                return [x["name"] for x in todo]
+            print("WARN desks up failed; the desks run already, check their windows")
     for x in sorted((x for x in todo if not is_desk(x)), key=lambda x: (x.get("index") or 0, x["name"])):
         if lifecycle("reopen", x["name"], *np, FLEET_REOPEN_NO_SPEND_GUARD="1", FLEET_REOPEN_SAME_SESSION="1"):
             print("FAIL %s did not start" % x["name"])
@@ -558,6 +562,40 @@ def start_group(todo, np):
         else:
             print("OK restored %s session %s" % (x["name"], x.get("session_id")))
     return failed
+
+
+def order_windows(want):
+    """Put the workers' windows back in their recorded order: a lane that a later run started sits at the end."""
+    import fleet_mesh as mesh
+    out = mesh._tmux_out("list-panes", "-a", "-F", "#{pane_id}\t#{window_id}\t#{window_index}\t#{session_id}\t#{window_active}")
+    if out is None:
+        return
+    pane, idx, sess, active = {}, {}, {}, {}
+    for p, w, i, s, on in (ln.split("\t") for ln in out.splitlines()):
+        pane[p], idx[w], sess[w] = w, int(i), s
+        if on == "1":
+            active[s] = w
+    roster = mesh.load_roster()
+    theirs = {pane.get((roster.get(x["name"]) or {}).get("pane")) for x in want if is_desk(x)}
+    wins = []
+    for x in sorted((x for x in want if not is_desk(x)), key=lambda x: (x.get("index") or 0, x["name"])):
+        w = pane.get((roster.get(x["name"]) or {}).get("pane"))
+        if w and w not in theirs and w not in wins:
+            wins.append(w)
+    moved = set()
+    for s in {sess[w] for w in wins}:
+        mine = [w for w in wins if sess[w] == s]
+        for w, at in zip(mine, sorted(idx[w] for w in mine)):
+            if idx[w] == at:
+                continue
+            other = next(o for o in mine if idx[o] == at)
+            if mesh._tmux_out("swap-window", "-d", "-s", w, "-t", other) is None:
+                print("WARN the workers' windows are not all back in their order")
+                return
+            idx[w], idx[other] = idx[other], idx[w]
+            moved.add(s)
+    for s in moved:  # swap-window can move the focus, even with -d
+        mesh._tmux_out("select-window", "-t", active[s])
 
 
 def drop(rec_or_none):
@@ -631,6 +669,7 @@ def cmd_restore(a):
         gone = sorted({x["name"] for x in rec["lanes"] if x["live"]} - {x["name"] for x in want})
         print("OK all %d lanes and desks run as recorded: status, CLI, session and goal%s" % (
             len(want), "; not brought back: %s" % ", ".join(gone) if gone else ""))
+        order_windows(want)
         now_snap = snapshot()
         for x in want:
             if x.get("window") and now_snap[x["name"]].get("window") != x["window"]:

@@ -186,7 +186,7 @@ def before(run):
     if how == "wait":
         step += "call peer_inbox and do what a FLEET message there says, then "
     loop = ("Wait until the file %s/finish exists. Another program makes it; never make it yourself. Each turn: %srun `ls %s`, "
-            "and end the turn with one short line." % (WORK, step, WORK))
+            "and end the turn with one short line. Never run `fleet-goal wait`: the file comes by itself, so keep taking turns." % (WORK, step, WORK))
     subprocess.run([kit, "new", goal, "--goal", loop, "--report-to", "ROUTE"], check=True, stdout=subprocess.DEVNULL)
     with open(os.path.join(WORK, "cond.txt"), "w") as f:  # the kit's own condition, as a real goal lane gets it
         subprocess.run([kit, "condition", goal], check=True, stdout=f)

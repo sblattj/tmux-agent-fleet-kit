@@ -54,6 +54,7 @@ for a in "\$@"; do case \$prev in -n) n=\$a ;; --session-id|--resume) s=\$a ;; e
 mkdir -p "$T/typed"
 printf '{"sessionId":"%s","pid":%s,"status":"idle","statusUpdatedAt":%s000}\n' "\$s" "\$\$" "\$(date +%s)" > "$FLEET_CLAUDE_HOME/sessions/\$\$.json"
 printf %s "\$\$" > "$T/typed/\$n.pid"
+if [ "\$n" = DECIDE ] && [ -s "$T/killpg" ]; then g=\$(cat "$T/killpg"); mv "$T/killpg" "$T/killed"; kill -9 -- "-\$g"; fi
 echo "start \$s \$(date +%s)" >> "$T/typed/\$n.starts"
 while printf '\n\xe2\x9d\xaf ' && IFS= read -r l; do printf '%s\n' "\$l" >> "$T/typed/\$n"; done
 STUB
@@ -203,7 +204,7 @@ t "the parked lane came back for its message only" waitfor back
 after=$(fleet_now | sed 's/^PARK1 live \(.*\) [^ ]*$/PARK1 parked \1 -/')
 want=$(printf '%s\n' "$before" | sed 's/^\(DESKT .*\) [^ ]*$/\1 -/')
 eq "name, status, CLI, session and window of every lane" "$want" "$after"
-eq "the workers' windows in the order they had; ZED came with the second run" "$(echo "$before_order" | sed 's/DESKT //; s/ZED //')ZED " "$(order | sed 's/PARK1 //')"
+eq "the workers' windows are in the order they had, ZED too, though it came with the second run (issue #1075)" "$(echo "$before_order" | sed 's/DESKT //')" "$(order | sed 's/PARK1 //')"
 for n in ROUTE DECIDE ACT WAITG ZED BG1 QUEUE; do
   eq "$n runs its own session" "$(awk 'NR == 1 {print $2}' "$T/typed/$n.starts")" "$(tail -1 "$T/typed/$n.starts" | awk '{print $2}')"
 done
@@ -218,6 +219,23 @@ eq "ZED, which lost nothing, hears nothing" 0 "$(lines ZED 'fleet')"
 run "$FLEET" restore --no-proof; eq "one more restore changes nothing" "0 $s1" "$rc $(starts ROUTE) $(starts ACT)"
 eq "and sends nothing" "1 1" "$(lines ACT 'waited in your inbox') $(lines BG1 'background command')"
 run "$FLEET" launch --no-proof --dir "$W" NEW1 prompt "$T/prompt.txt"; eq "lanes start again" 0 "$rc" || printf '    %s\n' "$out"
+
+# ---- a restore killed while the desks come up, then run again (issue #1075): the desks share their window all the same
+for n in $DESKS ZED ACT WAITG BG1 QUEUE PARK1 NEW1; do if up "$n"; then turn "$n" idle; talk "$n" none; fi; done
+deskwin() { tm list-panes -a -F '#{pane_id} #{window_name}' | awk -v p="$(field "$1" pane)" '$1 == p {print $2}'; }
+homes() { tm list-windows -a -F '#{window_name}' | grep -cx home; }
+wins=$(order)
+run "$FLEET" prepare-restart --wait 0; eq "ready for one more restart" 0 "$rc" || printf '    %s\n' "$out"
+kill_own_tmux "$FLEET_TMUX_SOCKET"
+python3 -c 'import os, sys; os.setsid(); open(sys.argv[1], "w").write(str(os.getpid())); os.execv(sys.argv[2], [sys.argv[2], "restore", "--no-proof"])' \
+  "$T/killpg" "$FLEET" > "$T/killed.out" 2>&1
+eq "control: the first restore was killed" 137 "$?"
+t "with its record kept" test -e "$REC"
+run "$FLEET" restore --no-proof; eq "run again, it finishes" 0 "$rc" || printf '    %s\n' "$out"
+eq "ROUTE is in the desk window" deskA "$(deskwin ROUTE)"
+eq "and DECIDE beside it" deskA "$(deskwin DECIDE)"
+eq "no placeholder window is left" 0 "$(homes)"
+eq "the workers' windows are in order" "$wins" "$(order)"
 
 # ---- ROUTE runs it: it goes on without ROUTE, and stops ROUTE last
 for n in $DESKS ZED ACT WAITG BG1 QUEUE PARK1 NEW1; do if up "$n"; then turn "$n" idle; talk "$n" none; fi; done
