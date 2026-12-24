@@ -341,15 +341,23 @@ def _why_not_tabled(item_id):
 
 def add_note(item_id, text):
     """Keep one more note on a tabled item. Its trigger and token stay, nobody is woken and nothing is answered."""
-    text = "".join(c for c in " ".join(text.split()) if c.isprintable())
+    def printable(value):
+        return "".join(c for c in " ".join(value.split()) if c.isprintable())
+
+    text = printable(text)
     if not text:
         raise ValueError("give the note's text")
     if CALL_ID.fullmatch(item_id):
         mesh.overtaken_fence("add a note to a tabled call")
     elif not WORK_ID.fullmatch(item_id):
         raise ValueError("use a Q or T id from fleet table ls")
-    note = {"at": mesh.now(), "by": os.environ.get("FLEET_NAME") or os.environ.get("FLEET_ROLE") or "human",
-            "text": text}
+    author = printable(os.environ.get("FLEET_NAME") or os.environ.get("FLEET_ROLE") or "")
+    note = {"at": mesh.now(), "by": author or "human", "text": text}
+
+    def append(item):
+        notes = item.get("notes")
+        item["notes"] = (notes if isinstance(notes, list) else []) + [note]
+
     with _lock():
         if CALL_ID.fullmatch(item_id):
             item_id = mesh.canonical_id(item_id)
@@ -360,13 +368,13 @@ def add_note(item_id, text):
             def save(row):
                 if row.get("status") != mesh.TABLED or not row.get("table"):
                     raise mesh.closed_error(row)
-                row["table"].setdefault("notes", []).append(note)
+                append(row["table"])
 
             mesh.update_decision(item_id, save)
         else:
             item = _read(_work_path(item_id))
             _work_fence(item["owner"])
-            item.setdefault("notes", []).append(note)
+            append(item)
             _write(_work_path(item_id), item)
     return item_id
 
@@ -399,7 +407,8 @@ def _owner_unavailable(name, entry):
 def _key(item):
     # A note added after a notice went out but before the return was saved (a watcher that died in between) must not
     # be taken as already said.
-    return "table-" + item["token"] + ("-n%d" % len(item["notes"]) if item.get("notes") else "")
+    added = len(note_lines(item))
+    return "table-" + item["token"] + ("-n%d" % added if added else "")
 
 
 def _write_notice(to, items, text, suffix=""):

@@ -225,6 +225,22 @@ class TableTest(unittest.TestCase):
         self.fleet("table", "resume", item)
         self.assertIn("Note ? by ?: no time", self.inbox("example-lane")[0]["text"])
 
+    def test_a_damaged_note_does_not_stop_the_call_list(self):
+        """Issue #1072."""
+        cid = self.decision("append", data=json.dumps({"from": "example-lane", "question": "Which widget?"})).strip()
+        other = self.decision("append", data=json.dumps({"from": "example-lane", "question": "Which gadget?"})).strip()
+        self.fleet("table", "call", cid, "--until", stamp(60), "--reason", "Out of stock")
+        self.fleet("table", "note", cid, "Blue is due")
+        self.fleet("table", "resume", cid)
+        path = self.state / "decisions.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        row = [r for r in rows if r["id"] == cid][-1]
+        row["table"]["notes"] = [{"at": "bad \ud800 time", "by": "odd \ud800", "text": "x \ud800 y"}]
+        path.write_text(path.read_text() + json.dumps(row) + "\n")
+        listed = self.fleet("decisions", "ll", "--width", "120")
+        self.assertIn(other, listed)
+        self.assertIn("x \ufffd y", listed)
+
     def test_work_waits_for_known_reset_and_returns_to_parked_owner(self):
         queue = self.stub_codex()
         (self.state / "roster.json").write_text(json.dumps({
