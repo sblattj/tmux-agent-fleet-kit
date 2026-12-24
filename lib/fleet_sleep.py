@@ -734,12 +734,29 @@ def alone_at_last():
         lock.__exit__(None, None, None)
 
 
+def stays_down(facts):
+    """name -> why, for each lane that is down and that no restore starts: a desk someone turned off, one parked where
+    idle_park is set, a lane parked for the night. Its own command or a message brings it back."""
+    import fleet_mesh as mesh
+    out = {}
+    for n, e in mesh.load_roster().items():
+        if (facts.get(n) or {}).get("paneAlive"):
+            continue
+        why = mesh.hold_reason(n, e)
+        if not why and e.get("status") == "parked" and e.get("idleParked") is True:
+            why = "%s is parked: a message starts it" % n
+        if why:
+            out[n] = why
+    return out
+
+
 def gone(rec):
     """The lanes that ran and don't any more, and whether that is a computer restart rather than one lost lane."""
     facts, same = {f["name"]: f for f in fp._facts()}, rec.get("bootId") == fr.boot_id()
     if "snapshot" not in rec:  # killed before it had listed them
         return sorted(n for n, f in facts.items() if f.get("status") == "live" and not f.get("paneAlive")), False
-    ran = [n for n in live(rec["snapshot"]) if n in facts and (  # one parked or removed since is down on purpose
+    down = stays_down(facts)
+    ran = [n for n in live(rec["snapshot"]) if n in facts and n not in down and (  # one parked or removed since is down on purpose
         facts[n].get("paneAlive") or not same or facts[n].get("status") == "live")]
     lost = [n for n in ran if not (facts.get(n) or {}).get("paneAlive")]
     return lost, bool(lost) and (len(lost) == len(ran) or not same)
@@ -765,12 +782,13 @@ def restart_record(rec, lost):
 
 
 def forget_told():
-    """A lane told to come to a safe point that is down by now is not started just to hear that it can go on."""
-    up = {f["name"] for f in fp._facts() if f.get("paneAlive")}
+    """A lane that is down by now is not started just to hear that it can go on, whether it was told to stop or its goal
+    waits for the resume. One that has a message waiting is started for that, and hears it then."""
+    down = {f["name"] for f in fp._facts() if not f.get("paneAlive")}
     with fp.held_lock():
         d = fp.read()
-        if d and not d.get("damaged") and set(d.get("told") or ()) - up:
-            fp.write(dict(d, told=[n for n in d["told"] if n in up]))
+        if d and not d.get("damaged"):
+            fp.write(dict(d, notTold=sorted(down - set(fp.held()))))
 
 
 def tell_stopped(rec, coming=()):
@@ -870,7 +888,8 @@ def wake(fired=None):
             fp._write_json(fp.record_path(), back)
         restarted = restarted or there
         if restarted and not rec.get("restart"):
-            rec["restart"] = True
+            stay = stays_down({f["name"]: f for f in fp._facts()})
+            rec.update(restart=True, stay={n: stay[n] for n in live(rec.get("snapshot") or {}) if n in stay})
             save(rec)
         step("restore-record")
         tell_stopped(rec, set(lost) - set(rec.get("noReturn") or ()) if restarted else ())
@@ -906,6 +925,8 @@ def wake(fired=None):
         after(rec)
         for n in lost if not restarted else ():
             say("  WARN %s does not run any more: fleet reopen %s" % (n, n))
+        for _, why in sorted((rec.get("stay") or {}).items()):
+            say("  not started: %s" % why)
         for _, why in sorted((rec.get("noReturn") or {}).items()):
             say("  WARN not brought back: %s. Launch it anew" % why)
         close(rec, "awake")

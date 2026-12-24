@@ -1306,6 +1306,56 @@ class Rerun(Sleep):
         self.assertIn("told-lane: ", out)
         self.wait(lambda: any("carry on" in x or "peer_inbox" in x for x in self.typed(f)), "the running one hears it")
 
+    def test_a_lane_whose_goal_waits_for_the_resume_and_that_is_down_is_not_started(self):
+        for n in ("told-lane", "off-lane", "mail-lane"):
+            self.ready(n)
+        self.assertEqual(0, self.fleet("sleep", "--wait", "30s")[0])
+        os.makedirs(os.path.join(fp.state_dir(), "goal-wait"), exist_ok=True)
+        for n in ("told-lane", "off-lane", "mail-lane"):
+            fp._write_json(os.path.join(fp.state_dir(), "goal-wait", n + ".json"),
+                           {"name": n, "at": fp.stamp(), "resume": True, "goal": "/tmp/g.json", "condition": "/tmp/c.txt"})
+            self.assertTrue((mesh.read_goal_wait(n) or {}).get("resume"))
+        for n in ("off-lane", "mail-lane"):
+            self.box.tmux("kill-window", "-t", self.pane(n))
+            self.box.patch(n, status="parked")
+        mesh.deliver("ROUTE", "mail-lane", "a message that waits")
+        pointed = []
+        with mock.patch.object(fp, "finish", lambda: pointed.extend(fp.held()) or []):  # it wakes or starts each of these
+            fs.wake()
+        self.assertEqual(["mail-lane", "told-lane"], pointed)
+
+    def test_a_desk_turned_off_or_parked_during_the_sleep_does_not_hold_up_a_restart(self):
+        for n in ("ok-lane", "OUTBOX", "AUTH", "night-lane"):
+            self.ready(n)
+        self.box.patch("OUTBOX", role="outbox")
+        self.box.patch("AUTH", role="auth")
+        self.assertEqual(0, self.fleet("sleep", "--wait", "30s")[0])
+        self.restarted("ok-lane", "OUTBOX", "AUTH", "night-lane")
+        self.box.patch("OUTBOX", status="parked", idleParked=False)
+        self.box.patch("AUTH", status="parked", idleParked=True)
+        self.box.patch("night-lane", status="parked", nightParked=True)
+        fp._write_json(os.path.join(fp.state_dir(), "desks-off.json"), {"OUTBOX": {"since": fp.stamp(), "by": "human", "why": ""}})
+        fp._write_json(os.path.join(fp.state_dir(), "night.json"), {"on": True})
+        seen = []
+
+        def back(*args, **kw):
+            with open(fp.record_path()) as fh:
+                rec = json.load(fh)
+            snap = fr.snapshot()
+            for x in fr.expected(rec, ()):
+                seen.append(x["name"])
+                snap[x["name"]].update(live=True, status="live")
+            seen.append(fr.compare(rec, snap))
+            os.unlink(fp.record_path())
+            fp.lift()
+            return 0
+        out = io.StringIO()
+        with mock.patch.object(fr, "fleet", back), contextlib.redirect_stdout(out):
+            self.assertEqual(0, fs.wake(), out.getvalue())
+        self.assertEqual(["ok-lane", []], seen)
+        for want in ("not started: OUTBOX is off", "not started: AUTH is parked", "not started: night-lane is parked for night"):
+            self.assertIn(want, out.getvalue())
+
     def test_a_run_killed_before_its_list_names_the_lanes_a_restart_took(self):
         self.ready("ok-lane")
         self.ready("lost-lane")

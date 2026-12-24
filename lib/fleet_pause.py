@@ -226,7 +226,8 @@ def _mark(to, why, **more):
 
 def _mark_told(d):
     """Resume: a marker for each lane that was told to stop, and for each whose goal waits for the resume, so it hears
-    that it can go on even with no message held. Before pause.json goes, so a resume that dies keeps them."""
+    that it can go on even with no message held. Before pause.json goes, so a resume that dies keeps them. notTold: lanes
+    that were down when a fleet sleep ended (issue #1077)."""
     import fleet_mesh as mesh
     names = {n for n in d.get("told") or [] if isinstance(n, str)}
     try:
@@ -235,7 +236,7 @@ def _mark_told(d):
     except (OSError, ValueError):
         pass
     r = mesh.load_roster()
-    for n in sorted(names):
+    for n in sorted(names - set(d.get("notTold") or [])):
         if (r.get(n) or {}).get("status", "live") in ("live", "parked") and n in r:
             _mark(n, "told", told=True)
 
