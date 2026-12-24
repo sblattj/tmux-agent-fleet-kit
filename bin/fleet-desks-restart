@@ -512,7 +512,8 @@ move_rollback() { # why -> DESK did not come up as moved: stop the new pane, put
   local why=$1 rp rs rcli rrc=1 rsrv
   log "FAIL $desk did not come up as moved: $why; rolling it back to its old session"
   rsrv=$(server_id); pane_alive "$newp" || newp=none  # a pane that is gone cannot be mistaken for the one the rollback opens
-  if new_pane; then env -u FLEET_ROLE -u FLEET_NAME "$FLEET" stop "$desk" 2>&1 | tee -a "$LOG" || true; fi
+  # the old pane was stopped before the move, so one that lives is the failed one's
+  if pane_alive "$newp"; then env -u FLEET_ROLE -u FLEET_NAME "$FLEET" stop "$desk" 2>&1 | tee -a "$LOG" || true; fi
   rs=$(python3 "$MOVE_PY" get "$desk" from.session_id || true); rcli=$mfcli
   if python3 "$MOVE_PY" apply "$desk" from 2>&1 | tee -a "$LOG"; then
     local rb=(desks up --only "$desk" --resume --reopen "$desk")
@@ -522,7 +523,8 @@ move_rollback() { # why -> DESK did not come up as moved: stop the new pane, put
     set +e; env -u FLEET_ROLE -u FLEET_NAME "$FLEET" "${rb[@]}" 2>&1 | tee -a "$LOG"; rrc=${PIPESTATUS[0]}; set -e
   fi
   rp=$(roster_get "$desk" pane)
-  if pane_alive "$rp" && { [ "$rp" != "$newp" ] || other_server "$rsrv"; } && [ "$(roster_get "$desk" session_id)" = "$rs" ] && [ "$(roster_get "$desk" cli)" = "$rcli" ]; then
+  # known to be its own, not "tmux does not answer": the row still names the dead pane when desks up opened none
+  if lane_owns_pane "$desk" "$rp" --no-dead && { [ "$rp" != "$newp" ] || other_server "$rsrv"; } && [ "$(roster_get "$desk" session_id)" = "$rs" ] && [ "$(roster_get "$desk" cli)" = "$rcli" ]; then
     python3 "$MOVE_PY" drop "$desk"; move_relay
     log "rolled back: $desk is on its old session $rs ($rcli) again, pane $rp (desks up exit $rrc)"
     tell "$WHAT of $desk FAILED: $why; rolled back: $desk is on its old session $rs ($rcli) again, pane $rp$relaynote. Log: $LOG"
