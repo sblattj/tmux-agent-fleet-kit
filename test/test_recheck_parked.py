@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
+import types
 import unittest
 from unittest import mock
 
@@ -41,6 +43,11 @@ class Parked(unittest.TestCase):
 
     def reopens(self, name):
         return self.reopen_log.read_text().split().count(name) if self.reopen_log.exists() else 0
+
+    def clock(self, sleep):
+        """SLEEP for the module under test only: a patch on time.sleep would also hit subprocess's own waits."""
+        return mock.patch.object(self.dec, "time",
+                                 types.SimpleNamespace(sleep=sleep, time=time.time, monotonic=time.monotonic))
 
     def card(self, cid):
         return next(c for c in self.dec.open_cards()[0] if c["id"] == cid)
@@ -153,7 +160,7 @@ class Parked(unittest.TestCase):
             self.dec.intake(self.lines(self.calls(1, n, start=200 + i)))
         os.environ.update(FLEET_RECHECK_WAVE_SIZE="2", FLEET_RECHECK_WAVE_GAP="9")
         with mock.patch.object(self.stale, "facts_changed", return_value=True), \
-                mock.patch.object(self.dec.time, "sleep", side_effect=AssertionError("slept")):
+                self.clock(mock.Mock(side_effect=AssertionError("slept"))):
             self.watch_upkeep()
             first = sum(self.reopens(n) for n in names)
             self.watch_upkeep()
@@ -397,7 +404,7 @@ class Parked(unittest.TestCase):
         os.environ.update(FLEET_RECHECK_WAVE_SIZE="2", FLEET_RECHECK_WAVE_GAP="3")
         lines = [self.lines(self.calls(1, n, start=100 + i)) for i, n in enumerate(names)]
         order = []
-        with mock.patch.object(self.dec.time, "sleep", side_effect=lambda s: order.append(("gap", s))), \
+        with self.clock(lambda s: order.append(("gap", s))), \
                 mock.patch.object(self.mesh, "deliver", side_effect=lambda f, t, x, **k: order.append(t) or "ok"):
             self.dec.intake("\n".join(lines))
         self.assertEqual(order, [names[0], names[1], ("gap", 3.0), names[2], names[3], ("gap", 3.0), names[4]])
