@@ -709,14 +709,13 @@ def keep_refused(picks):
 
 
 def named_picks(letter, target, targets):
-    """{id: letter} an answer line names; a bare letter names the call only when one is on the cards."""
+    """{id: letter} an answer line names; a bare letter is an answer to every call on the cards."""
     if targets is not None:
         return dict(targets)
     if target is None:
         with queue_lock() as path:
-            shown = [cid for cid in saved_slots(queue_state(path)) if cid]
-        target = shown[0] if len(shown) == 1 else None
-    return {target: letter} if target else {}
+            return {cid: letter for cid in saved_slots(queue_state(path)) if cid}
+    return {target: letter}
 
 
 def answer(letter, shown, target=None, targets=None):

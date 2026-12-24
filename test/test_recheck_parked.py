@@ -206,6 +206,24 @@ class Parked(unittest.TestCase):
         self.assertEqual(self.reopens(PARKED), 1)
         self.assertEqual(self.mesh.refused_answer_of(self.mesh.get_decision(cid))["answer"], "a: yes")
 
+    def test_a_bare_letter_for_two_cards_is_kept_when_one_changed(self):
+        import fleet_decide_queue as queue
+        first, second = self.calls(2, PARKED, at=ago(minutes=5))
+        with mock.patch.object(queue, "require_view", side_effect=queue.Changed("changed")), \
+                mock.patch.object(queue, "saved_slots", return_value=[first, second]), \
+                mock.patch.object(self.stale, "facts_changed", side_effect=lambda row, *_: row["id"] == first), \
+                mock.patch.object(self.mesh, "answer_fence", lambda **_: "decide"), \
+                mock.patch.object(queue, "quiet_setting", return_value={}):
+            with self.assertRaises(queue.Changed):
+                queue.answer("a", "0" * 64)
+        self.assertEqual(self.mesh.refused_answer_of(self.mesh.get_decision(first))["answer"], "a: yes")
+        self.assertIsNone(self.mesh.refused_answer_of(self.mesh.get_decision(second)))
+        self.assertEqual(self.reopens(PARKED), 1)
+
+    def test_a_long_refused_answer_is_clipped_on_the_card(self):
+        note, = self.mesh.recheck_notes({"refusedAnswer": {"answer": "x" * 900, "at": "T"}})
+        self.assertLess(len(note), 200)
+
     def test_a_watch_pin_refresh_keeps_the_refused_answer(self):
         cid, = self.held_calls(1)
         self.mesh.refused_answer(self.mesh.get_decision(cid), "a: yes", "out of date", False)

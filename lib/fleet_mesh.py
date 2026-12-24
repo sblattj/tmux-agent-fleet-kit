@@ -7912,7 +7912,8 @@ def recheck_notes(card):
            for a in card.get("notRechecked") or []]
     ref = card.get("refusedAnswer")
     if ref:
-        out.append('!! your answer "%s" at %s was not recorded: the call was out of date' % (ref["answer"], ref["at"]))
+        said = ref["answer"] if len(ref["answer"]) <= 100 else ref["answer"][:97] + "..."  # keep the card readable
+        out.append('!! your answer "%s" at %s was not recorded: the call was out of date' % (said, ref["at"]))
     return out
 
 
