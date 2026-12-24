@@ -217,6 +217,9 @@ export function Home(p: HomeProps): JSX.Element {
     if (!desk) throw new ApiError(409, "no_desk", "No DECIDE desk is running.");
     const r = await (images ? api.input(desk, text, true, images) : api.input(desk, text, true));
     chat.reload();
+    // An open call covers the chat, and DECIDE may take a while: without this line the words just vanish from the box.
+    const said = text.replace(/\s+/g, " ").trim();
+    did({ text: `Typed into DECIDE: ${said.length > 90 ? said.slice(0, 89).trimEnd() + "…" : said || "a picture"}` });
     return r;
   };
 
@@ -292,7 +295,10 @@ export function Home(p: HomeProps): JSX.Element {
     for (const c of all) if (gone.has(c.id)) c.facts?.joinedWith.forEach((id) => gone.add(id));
     const list = latestOrder.current;
     const i = list.findIndex((id) => callKey(id) === at);
-    const next = i < 0 ? undefined : (list.slice(i + 1).find((id) => !gone.has(id)) ?? list.slice(0, i).reverse().find((id) => !gone.has(id)));
+    // From one that needs an answer now to the next of those, also when it came in above; else down the list.
+    const now = sections(listed).find((s) => s.key === "now")?.calls.map((c) => c.id) ?? [];
+    const urgent = now.some((id) => callKey(id) === at) ? now.find((id) => !gone.has(id) && list.includes(id)) : undefined;
+    const next = i < 0 ? undefined : (urgent ?? list.slice(i + 1).find((id) => !gone.has(id)) ?? list.slice(0, i).reverse().find((id) => !gone.has(id)));
     const on = document.activeElement;
     const inView = on === document.body || !!view.current?.contains(on) || !!on?.closest("[role=dialog]");
     if (batch || !next) {

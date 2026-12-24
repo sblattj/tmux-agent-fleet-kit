@@ -32,6 +32,8 @@ export interface AnsweredProps {
   leavesAt(e: AnswerEntry): number | null;
 }
 
+/** seconds a recorded answer may still be missing from DECIDE's list, which is read less often */
+const CATCH_UP_S = 60;
 const SHOW = new Set(["waiting", "sending", "typed", "unsure", "not-sent"]);
 
 function EntryRow(p: AnsweredProps & { e: AnswerEntry }): JSX.Element {
@@ -88,7 +90,7 @@ function EntryRow(p: AnsweredProps & { e: AnswerEntry }): JSX.Element {
           </>
         ) : (
           <>
-            <span className="muted">{e.state === "sending" ? "going out now" : "DECIDE has it"}</span>
+            <span className="muted">{e.state === "sending" ? "going out now" : e.state === "recorded" ? "DECIDE recorded it" : "DECIDE has it"}</span>
             {one && (
               <button type="button" className="btn-link" aria-label={`Change the answer to ${one.id}`} onClick={() => p.onChange(changeWords(one))}>
                 Change
@@ -102,7 +104,9 @@ function EntryRow(p: AnsweredProps & { e: AnswerEntry }): JSX.Element {
 }
 
 export function Answered(p: AnsweredProps): JSX.Element {
-  const live = p.entries.filter((e) => SHOW.has(e.state));
+  const listed = new Set((p.recorded.data?.decisions ?? []).map((d) => d.id));
+  const late = (e: AnswerEntry) => e.state === "recorded" && e.ago < CATCH_UP_S && e.items.some((i) => !listed.has(i.id) && !p.open.has(i.id));
+  const live = p.entries.filter((e) => SHOW.has(e.state) || late(e));
   const ids = new Set(live.flatMap((e) => (e.state === "not-sent" ? [] : e.items.map((i) => i.id))));
   const rows = (p.recorded.data?.decisions ?? []).filter((d) => !ids.has(d.id) && !p.open.has(d.id));
   const { rows: shown, more } = useShort(rows, 3, "answered calls");

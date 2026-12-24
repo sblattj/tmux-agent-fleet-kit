@@ -161,7 +161,7 @@ export function OpenCall(p: OpenCallProps): JSX.Element {
           {!!f?.unchecked.length && <p className="oc-note">Nobody checked the claims in {f.unchecked.join(", ")} yet.</p>}
           {c.stale && <p className="oc-note">This call is out of date{c.ageText ? ` (${c.ageText})` : ""}. Check that it still holds before you answer.</p>}
           {!!f?.joinedWith.length && <p className="oc-note">One answer here closes {f.joinedWith.join(", ")} too.</p>}
-          {f?.send && <p className="oc-note">Only "send" and the draft's number, typed in DECIDE, answers this one.</p>}
+          {f?.send && <p className="oc-note">Only "send" and the draft's number, typed in DECIDE, answers this one. The number stands beside the draft under Drafts, once DECIDE has shown it.</p>}
           {c.policy && (
             <p className="item-dim">
               policy: row {c.policy.row} ({c.policy.rule}),{" "}

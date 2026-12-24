@@ -1,4 +1,4 @@
-// "Snooze until" for one call or several (#1078): the hub's own return times on the keys 1 to 5, and a box that takes any
+// "Snooze until" for one call or several (#1078): the hub's own return times on the number keys, and a box that takes any
 // time. The hub reads the words; a time it can't read or that has passed is said here and snoozes nothing.
 import { useState, type JSX } from "react";
 import { errorNote } from "../compose/errorNote";

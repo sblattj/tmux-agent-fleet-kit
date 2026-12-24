@@ -160,6 +160,23 @@ describe("Answered", () => {
     expect(document.body.textContent).not.toMatch(/Nov|2026/);
   });
 
+  test("an answer just recorded stays listed until DECIDE's own list has it, and is there once", () => {
+    const e = entry("e1", { state: "recorded", leavesIn: null, ago: 3 });
+    const shown = () => [document.querySelectorAll("[data-answer]").length, document.querySelectorAll(".done-row").length];
+    show({ entries: [e] }, [past(20)]);
+    expect(shown()).toEqual([1, 1]);
+    expect(document.body.textContent).toContain("DECIDE recorded it");
+    cleanup();
+    show({ entries: [e] }, [past(1), past(20)]);
+    expect(shown()).toEqual([0, 2]);
+    cleanup();
+    show({ entries: [{ ...e, ago: 61 }] }, [past(20)]);
+    expect(shown()).toEqual([0, 1]);
+    cleanup();
+    show({ entries: [e], open: new Set(["Q1"]) }, []);
+    expect(shown()).toEqual([0, 0]);
+  });
+
   test("an answer in own words shows those words, never the kind the hub sends as its pick", () => {
     const did = show({}, [past(23, { pick: "own", kind: "own", answer: "the green one" })]);
     expect(document.querySelector(".done-pick")!.textContent).toBe("Q23, the green one");

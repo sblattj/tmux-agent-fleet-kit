@@ -62,7 +62,9 @@ async function start(edit: Partial<Call> = {}, more: Partial<Api> = {}, plain = 
   render(<App api={api} />);
   await waitFor(() => expect(opener("Q901") !== null).toBe(true));
   const wrote = (fn: string) => seen.filter((s) => s.fn === fn).map((s) => s.args);
-  return { h, wrote, set: (c: Partial<Call>) => void (calls = { ...calls, rev: calls.rev + "+", calls: calls.calls.map((x, i) => (i ? x : { ...x, ...c })) }) };
+  const urgent = (ids: string[]) =>
+    void (calls = { ...calls, rev: calls.rev + "u", calls: calls.calls.map((c) => (ids.includes(c.id) ? { ...c, facts: facts({ now: "urgent" }) } : c)) });
+  return { h, urgent, wrote, set: (c: Partial<Call>) => void (calls = { ...calls, rev: calls.rev + "+", calls: calls.calls.map((x, i) => (i ? x : { ...x, ...c })) }) };
 }
 const openIt = async () => {
   fireEvent.click(opener("Q901"), { detail: 1 });
@@ -250,6 +252,29 @@ describe("the review of a batch", () => {
     await waitFor(() => expect(sent(t)).toEqual([["Q901a new", "Q902a v902", "Q903a v903"]]));
   }, 15000);
 });
+
+test("words typed for DECIDE while a call covers the chat: the foot of the page says they went, and the call stays open", async () => {
+  const t = await start({}, { input: async () => ({ ok: true, typed: "x" }) });
+  await openIt();
+  type("What does it cost?");
+  fireEvent.click(screen.getByRole("button", { name: "Ask DECIDE" }), { detail: 1 });
+  await waitFor(() => expect(bar().textContent).toContain("Typed into DECIDE: What does it cost?"));
+  expect(title()).toBe("Q901");
+  expect(t.wrote("putAnswer")).toEqual([]);
+});
+
+test("after a call that needs an answer now comes the next of those, also when it stands above; from any other, the one below", async () => {
+  const t = await start({}, {}, true);
+  t.urgent(["Q901", "Q902"]);
+  await waitFor(() => expect(screen.getByText(/Needs you now/)).toBeTruthy(), { timeout: 6000 });
+  fireEvent.click(opener("Q902"), { detail: 1 });
+  await wait(CHANGED_MS + 20);
+  key("a");
+  await waitFor(() => expect(title()).toBe("Q901"));
+  await wait(CHANGED_MS + 20);
+  key("a");
+  await waitFor(() => expect(title()).toBe("Q903"));
+}, 15000);
 
 test("Undo of an answer the hub had just refused to send does not say it has gone", async () => {
   await start({}, { undoAnswer: async () => ({ ok: true, undone: false, state: "not-sent" }) });

@@ -8,7 +8,7 @@ const LIST: [string, string][] = [
   ["k, up", "the call before"],
   ["a to i", "pick that answer on the open call"],
   ["Enter", "take the pick when both agree and nothing speaks against it"],
-  ["s, then 1 to 5", "snooze the open call, or the ticked ones"],
+  ["s, then a number", "snooze the open call, or the ticked ones"],
   ["x", "tick the open call"],
   ["t", "answer in your own words"],
   ["u", "undo the last thing"],
