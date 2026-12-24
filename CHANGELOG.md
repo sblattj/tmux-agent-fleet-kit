@@ -9,6 +9,32 @@
   - Live askers are woken in groups of 4 with 10 seconds between them (`FLEET_RECHECK_WAVE_SIZE`, `FLEET_RECHECK_WAVE_GAP`, at most 60 seconds of gaps). Each asker still gets one message for all its calls.
   - An answer refused because the call is out of date is kept: the card shows your words and says they were not recorded. A parked asker is reopened and told the same, also for a reversible pick, which before asked nobody.
 
+## v1.0.47 (2026-12-24)
+
+### Added
+
+- Idle compaction, off by default: roles.toml `[idle_compact]` names a role (`worker` for lanes, or a desk) and a time of at most 55 minutes, and the schedule's new `idle-compact` job compacts a session of that role once after that long idle, when its context is at least `[idle_compact_min_context]` (100000). It skips anything a compact could cut or lose: an open turn, typed text, an unread message, a background command, a hold, a send or sign-in under way, state not saved since the last work, an inbox item not dealt with, a standing instruction or a question that only the conversation holds, a prompt cache that is already gone. Recommended for lanes (`50m`), not for desks. `fleet idle-compact --dry-run` lists who would be compacted and why the rest not. With no setting nothing changes (#1062).
+- Every Claude lane and desk the kit launches in tmux, resumes, reopens or restarts runs in Claude Code's fullscreen mode, whatever your own Claude settings say (fixes #1071). Lanes that already run change at their next start.
+  - Off for the whole box: roles.toml `claude_fullscreen = "off"`. Off for one lane: `--env CLAUDE_CODE_NO_FLICKER=0`.
+  - A Claude that dies while it starts in fullscreen is started once more on the normal screen, with a `WARN`. The next launch tries fullscreen again.
+- tmux's `mouse` option is off on the fleet's own tmux server, over your tmux.conf (refs #1071). It is set when the kit starts the fleet session and by every `fleet desks up`. roles.toml `tmux_mouse` takes `off`, `on` or `keep`. No other tmux server is changed.
+- The decisions UI lists the snoozed calls and snoozes a call until a time you pick, on `/app/` and on the older `/decide/` page (#1069).
+  - `+N snoozed` is now a button. It lists each hidden call with its question, who asked and when it comes back, tabled calls included, so the count and the list always agree. `Bring back` returns a call to the open ones; it never answers it, and it leaves a call alone that was answered or snoozed anew meanwhile, and says so.
+  - `Snooze until...` has a few ready times and a box that takes the desk's own words (`3h`, `2d`, `mon 9am`, `17:30`). The time is said back in the hub's time zone. One it can't read, or one that is past, snoozes nothing. It can take the other open calls of the same topic with it.
+  - On a phone-wide window a call or draft you keep open in `/app/` takes the whole window, so its buttons are no longer cut off.
+  - `GET /api/v1/calls` has `snoozedCalls`, `snoozePresets` and a `topic` per call; `POST /decide/api/snooze` takes a topic and says the time back; `POST /decide/api/unsnooze` is new. Snoozed outbox drafts keep their own count in the Drafts list.
+
+### Fixed
+
+- `fleet-goal check` says when a lane is not done (fixes #908). After `OK` it prints a `NOT DONE` line for each open call that blocks a phase or gate; mark an answered call `answered` to clear it. Before, Claude's `/goal` judge sometimes accepted a lane that said it was done with such a call open. The exit code is still 0, so `fleet-goal check && fleet-goal wait` works as before, and the goal condition's text did not change.
+  - The refusals in #908, where the `/goal` judge sent a finished lane back until it ran a wait, came from Claude Code: 2.1.353 refused 19 of 20 tries on real finished sessions and 2.1.354 refused none. So the condition was not reworded. Run 2.1.354 or later.
+  - The worker role and the fleet rules now say what a lane does if it is refused anyway: tell ROUTE and quote the refusal, never fake a wait.
+- A Claude that dies right after it registered its session is a failed launch, no longer an `OK` (refs #1071).
+- `fleet tick` and `fleet approval-decline` see Claude Code 2.1.358's approval dialog again. Its footer changed to `tab to amend · esc to cancel`, so a lane stuck there went unreported (refs #1071).
+- A return time too far away for a date (`99999999d`) is refused in plain words instead of failing with an internal error.
+- The older `/decide/` page keeps a half-typed answer when another call changes, and shows a call again by itself when its snooze runs out (#1069).
+- A clock time that comes twice, on the night the clocks go back, means the one still ahead instead of the next day's (#1069).
+
 ## v1.0.46 (2026-12-23)
 
 ### Added

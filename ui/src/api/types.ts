@@ -144,6 +144,8 @@ export interface Call {
   subject?: string | null;
   /** #552: the PR action policy row that prefilled the rec; null when no row fit or the call has no PR facts */
   policy?: CallPolicy | null;
+  /** #859: what the call is about; the calls of one topic can be snoozed together. An older hub does not send it. */
+  topic?: string;
   /** #985: what the human may do with the call now ("snooze" shows the button); an older hub does not send it */
   allow?: string[];
   /** #989: send it back with the answer; the hub refuses (409 stale_version) if the call changed. Missing on an older hub. */
@@ -187,6 +189,10 @@ export interface CallsState {
   calls: Call[];
   /** #985: how many calls are snoozed. This and the next two are missing on an older hub, and then their buttons hide. */
   snoozed?: number;
+  /** #1069: those calls, soonest first; as many as `snoozed` says. Missing on an older hub, which can't list them. */
+  snoozedCalls?: SnoozedCall[];
+  /** #1069: the return times to offer as buttons, in the words the desk reads */
+  snoozePresets?: string[];
   /** false when decisions-ui.json turns desktop notifications off */
   notify?: boolean;
   /** answered calls whose relay failed or is still queued, newest first */
@@ -194,7 +200,24 @@ export interface CallsState {
 }
 
 /** The desk-wide part of CallsState, for the row of buttons above the cards. */
-export type CallTools = Pick<CallsState, "snoozed" | "notify" | "retries">;
+export type CallTools = Pick<CallsState, "snoozed" | "snoozedCalls" | "snoozePresets" | "notify" | "retries">;
+
+/** #1069: a call that is hidden until later */
+export interface SnoozedCall {
+  id: string;
+  question: string;
+  summary: string | null;
+  from: string;
+  topic: string;
+  /** "event": it waits on something else than a time; "unknown": its return time can't be read */
+  kind: "time" | "event" | "unknown";
+  until: string | null;
+  /** when it comes back, in words, in the hub's own time zone */
+  back: string;
+  /** which snooze this row shows: one that was moved since is not touched */
+  token: string | null;
+  canReturn: boolean;
+}
 
 export interface RetryRow {
   id: string;
@@ -209,6 +232,25 @@ export interface SnoozeResult {
   ok: boolean;
   id: string;
   snoozedUntil: string;
+  /** #1069: the time said back in the hub's own time zone, the one that read "9am" */
+  text?: string;
+}
+
+/** #1069: POST /decide/api/snooze for a topic. `ok` is false when not one of them was snoozed. */
+export interface SnoozeTopicResult {
+  ok: boolean;
+  topic: string;
+  snoozed: string[];
+  skipped: { id: string; why: string }[];
+  snoozedUntil: string;
+  text: string;
+}
+
+/** #1069: POST /decide/api/unsnooze */
+export interface UnsnoozeResult {
+  ok: boolean;
+  id: string;
+  text: string;
 }
 
 /** POST /decide/api/retry */

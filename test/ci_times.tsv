@@ -501,6 +501,7 @@ test_ui_lanes.py	5.7
 test_ui_page_old.py	24.0
 test_ui_panels.py	7.9
 test_ui_ready_page.py	52.0
+test_ui_snoozed_calls.py	22.5
 test_ui_tmux.py	1.5
 test_ui_transcript.py	0.8
 test_ui_version.sh	1.9
@@ -668,3 +669,5 @@ test_first_start_sign_in.sh	150.0
 test_first_prompt_snapshot.py	1.0
 test_wake_from_background_job.py	177.0
 test_outbox_snooze.py	107.7
+test_idle_compact.py	300.0
+test_display_defaults.py	75.0

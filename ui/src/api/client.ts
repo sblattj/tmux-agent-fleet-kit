@@ -24,6 +24,8 @@ import {
   type ShownCall,
   type Screen,
   type SnoozeResult,
+  type SnoozeTopicResult,
+  type UnsnoozeResult,
   type TranscriptPage,
 } from "./types";
 
@@ -39,6 +41,9 @@ export interface Api {
   answer(id: string, body: AnswerBody): Promise<InputResult>;
   /** #985: the older decisions page's own routes, so both pages leave the same state */
   snooze(id: string, when: string): Promise<SnoozeResult>;
+  /** #1069: only the calls in `ids`, the ones that were on the page */
+  snoozeTopic(topic: string, ids: string[], when: string): Promise<SnoozeTopicResult>;
+  unsnooze(id: string, token: string | null): Promise<UnsnoozeResult>;
   /** #1052: these calls were on screen, in a visible tab */
   shown(calls: ShownCall[]): Promise<{ ok: boolean; counted: number }>;
   retryRelay(id: string): Promise<RetryResult>;
@@ -145,6 +150,8 @@ export function createApi(base: string, token: string, fetchFn: FetchLike = (i, 
     calls: () => get("/calls"),
     answer: (id, body) => post(`/calls/${enc(id)}/answer`, body),
     snooze: (id, when) => post("/snooze", { id, when }, desk),
+    snoozeTopic: (topic, ids, when) => post("/snooze", { topic, ids, when }, desk),
+    unsnooze: (id, token) => post("/unsnooze", { id, token }, desk),
     shown: (calls) => post("/shown", { calls }, desk),
     retryRelay: (id) => post("/retry", { id }, desk),
     refreshAll: () => post("/refresh", {}, desk),
