@@ -87,6 +87,14 @@ describe("the ledger", () => {
     expect([said, n]).toEqual(["stale_version: Q1 changed", 1]);
   });
 
+  test("a lost reply, then a restarted hub that does not know this page: the call stays locked, never called not sent", async () => {
+    let n = 0;
+    const t = hub({ putAnswer: () => Promise.reject(n++ ? new ApiError(403, "forbidden", "bad token") : new TypeError("Failed to fetch")) });
+    await waitFor(() => expect(t.now().on).toBe(true));
+    await t.answer();
+    expect([n, answerState(call).phase]).toEqual([2, "unsure"]);
+  });
+
   test("no reply twice: the call stays locked until the hub is read, and is free when the answer never got there", async () => {
     const t = hub({ putAnswer: () => Promise.reject(new TypeError("Failed to fetch")) });
     await waitFor(() => expect(t.now().on).toBe(true));

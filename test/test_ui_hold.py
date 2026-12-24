@@ -100,6 +100,30 @@ class TestWaitAndUndo(Case):
         self.step(T0 + 100)
         self.assertEqual(self.typed, [])
 
+    def test_the_wait_starts_when_it_is_booked_not_when_the_click_came_in(self):
+        # DECIDE is slow: another answer is being typed and holds the store for longer than the whole wait
+        clock, held, go = [T0], threading.Event(), threading.Event()
+        ctx, out, item = self.ctx(), [], self.item("Q217")
+
+        def slow(rows):
+            held.set()
+            go.wait(20)
+        other = threading.Thread(target=lambda: ctx.mesh._with_decisions(slow, write=False, path=ctx.path("decisions.jsonl")))
+        other.start()
+        self.assertTrue(held.wait(20))
+        with mock.patch.object(hold.time, "time", lambda: clock[0]):
+            click = threading.Thread(target=lambda: out.append(hold.put(ctx, {"key": "k1", "items": [item]})[1]["entry"]))
+            click.start()
+            click.join(0.3)  # still kept waiting by the other one
+            self.assertEqual(out, [])
+            clock[0] = T0 + 12
+            go.set()
+            [t.join(20) for t in (click, other)]
+        self.assertEqual(out[0]["leavesIn"], hold.WAIT)
+        self.step(T0 + 13)
+        self.assertEqual(self.typed, [])
+        self.assertTrue(self.undo(out[0]["id"], T0 + 14)["undone"])
+
     def test_undo_after_it_went_says_so_and_changes_nothing(self):
         e = self.put(self.item("Q217"))
         self.step(T0 + hold.WAIT)
@@ -202,7 +226,12 @@ class TestNeverTwice(Case):
 
     def test_two_hubs_stepping_at_once_type_it_once(self):
         self.put(self.item("Q217"))
-        ts = [threading.Thread(target=self.step, args=(T0 + hold.WAIT,)) for _ in range(4)]
+        gate = threading.Barrier(4)
+
+        def go():
+            gate.wait(20)
+            self.step(T0 + hold.WAIT)
+        ts = [threading.Thread(target=go) for _ in range(4)]
         [t.start() for t in ts]
         [t.join(30) for t in ts]
         self.assertEqual(self.typed, ["217a"])
@@ -538,6 +567,10 @@ class TestBatch(Case):
 
     def test_a_call_joined_to_an_unfit_one_stays_out(self):
         self.alone("is answered together with " + K["unchecked"], joinedWith=[K["unchecked"]])
+
+    def test_a_call_joined_to_one_with_another_recommendation_stays_out(self):
+        self.assertNotEqual(self.rec("Q219"), self.rec("Q220"))
+        self.alone("is answered together with Q219, which has another recommendation", joinedWith=["Q219"])
 
     def test_a_batch_is_one_line_and_one_undo(self):
         e = self.put(self.item("Q217", "b"), self.item("Q218"), self.item("Q219", "b"))

@@ -265,26 +265,27 @@ def _new(items, key, state, now, wait):
 
 
 def put(ctx, body, now=None):
-    """(200, {"entry"}): the answer waits. The same key again is the same answer."""
-    now = _clock(now)
+    """(200, {"entry"}): the answer waits. The same key again is the same answer. The wait starts when it is
+    booked: a slow DECIDE can hold the store for longer than the whole wait, and Undo would come too late."""
     key, items = _asked(body if isinstance(body, dict) else {})
 
     def book(rows):
         with _ledger_or_500(ctx) as ledger:
-            _prune(ledger, now)
+            at = _clock(now)
+            _prune(ledger, at)
             again = next((e for e in ledger if e.get("key") == key), None)
             if again:
                 if not _same(again, items):
                     raise _error(409, "key_used", "Another answer has this key already. Nothing was sent.")
-                return again
+                return _shown(again, at)
             _refuse_taken(ledger, items)
-            e = _new(_checked(ctx, items, ui_calls._latest(rows)), key, "waiting", now, WAIT)
+            e = _new(_checked(ctx, items, ui_calls._latest(rows)), key, "waiting", at, WAIT)
             _refuse_taken(ledger, e["items"])  # once more with what the store says about joined calls
             if len(e["typed"]) > MAX_TEXT:
                 raise _error(400, "too_long", "That is over %d characters. Nothing was sent." % MAX_TEXT)
             ledger.append(e)
-            return e
-    return 200, {"entry": _shown(ctx.mesh._with_decisions(book, write=False, path=ctx.path("decisions.jsonl")), now)}
+            return _shown(e, at)
+    return 200, {"entry": ctx.mesh._with_decisions(book, write=False, path=ctx.path("decisions.jsonl"))}
 
 
 def undo(ctx, eid, now=None):

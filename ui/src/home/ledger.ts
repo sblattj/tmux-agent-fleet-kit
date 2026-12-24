@@ -139,9 +139,12 @@ export function useLedger(api: Api, wanted: boolean, onMoved: () => void): Ledge
           keep(entry);
           return entry;
         } catch (again) {
+          // Only the hub's own word on this answer (400, 409) says the first try did not get there. A 403 from a hub that
+          // was restarted in between does not: that hub still sends what the old one wrote down.
+          if (again instanceof ApiError && (again.status === 400 || again.status === 409)) throw again;
           // answerOnce locks the call right after this, and a read that starts later settles it
-          if (!surelyFailed(again)) setTimeout(() => doubt.push(...items.map((i) => ({ id: i.id, version: i.version, at: performance.now() }))));
-          throw again;
+          setTimeout(() => doubt.push(...items.map((i) => ({ id: i.id, version: i.version, at: performance.now() }))));
+          throw e;
         }
       }
     },

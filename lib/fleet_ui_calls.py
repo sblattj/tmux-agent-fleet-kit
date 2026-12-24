@@ -145,8 +145,11 @@ def alone_why(ctx, row, rows=None):
     why = _alone(ctx, row)
     for other in row.get("joinedWith") or [] if rows is not None and not why else []:
         partner = rows.get(other)
-        if partner and partner.get("status") == "open" and _alone(ctx, partner):
-            return "is answered together with %s, which %s" % (other, _alone(ctx, partner))
+        if not partner or partner.get("status") != "open":
+            continue
+        unfit = _alone(ctx, partner) or (recommended(partner) != recommended(row) and "has another recommendation")
+        if unfit:
+            return "is answered together with %s, which %s" % (other, unfit)
     return why
 
 
