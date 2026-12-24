@@ -5,12 +5,18 @@
 ### Added
 
 - Idle compaction, off by default: roles.toml `[idle_compact]` names a role (`worker` for lanes, or a desk) and a time of at most 55 minutes, and the schedule's new `idle-compact` job compacts a session of that role once after that long idle, when its context is at least `[idle_compact_min_context]` (100000). It skips anything a compact could cut or lose: an open turn, typed text, an unread message, a background command, a hold, a send or sign-in under way, state not saved since the last work, an inbox item not dealt with, a standing instruction or a question that only the conversation holds, a prompt cache that is already gone. Recommended for lanes (`50m`), not for desks. `fleet idle-compact --dry-run` lists who would be compacted and why the rest not. With no setting nothing changes (#1062).
+- Every Claude lane and desk the kit launches in tmux, resumes, reopens or restarts runs in Claude Code's fullscreen mode, whatever your own Claude settings say (fixes #1071). Lanes that already run change at their next start.
+  - Off for the whole box: roles.toml `claude_fullscreen = "off"`. Off for one lane: `--env CLAUDE_CODE_NO_FLICKER=0`.
+  - A Claude that dies while it starts in fullscreen is started once more on the normal screen, with a `WARN`. The next launch tries fullscreen again.
+- tmux's `mouse` option is off on the fleet's own tmux server, over your tmux.conf (refs #1071). It is set when the kit starts the fleet session and by every `fleet desks up`. roles.toml `tmux_mouse` takes `off`, `on` or `keep`. No other tmux server is changed.
 
 ### Fixed
 
 - `fleet-goal check` says when a lane is not done (fixes #908). After `OK` it prints a `NOT DONE` line for each open call that blocks a phase or gate; mark an answered call `answered` to clear it. Before, Claude's `/goal` judge sometimes accepted a lane that said it was done with such a call open. The exit code is still 0, so `fleet-goal check && fleet-goal wait` works as before, and the goal condition's text did not change.
   - The refusals in #908, where the `/goal` judge sent a finished lane back until it ran a wait, came from Claude Code: 2.1.353 refused 19 of 20 tries on real finished sessions and 2.1.354 refused none. So the condition was not reworded. Run 2.1.354 or later.
   - The worker role and the fleet rules now say what a lane does if it is refused anyway: tell ROUTE and quote the refusal, never fake a wait.
+- A Claude that dies right after it registered its session is a failed launch, no longer an `OK` (refs #1071).
+- `fleet tick` and `fleet approval-decline` see Claude Code 2.1.358's approval dialog again. Its footer changed to `tab to amend · esc to cancel`, so a lane stuck there went unreported (refs #1071).
 
 ## v1.0.46 (2026-12-23)
 
