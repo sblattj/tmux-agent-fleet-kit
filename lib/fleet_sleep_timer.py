@@ -115,8 +115,12 @@ def alive(w):
 def child(args, log, **env):
     """A process of its own that outlives this one, with no lane's name or role."""
     e = {k: v for k, v in os.environ.items() if k not in ("FLEET_ROLE", "FLEET_NAME", "TMUX", "TMUX_PANE")}
-    os.makedirs(os.path.dirname(log), exist_ok=True)
-    with open(log, "a") as out:
+    try:
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        out = open(log, "a")
+    except OSError:  # no log is no reason to do nothing
+        out = open(os.devnull, "a")
+    with out:
         return subprocess.Popen([sys.executable, os.path.join(fp.HERE, "fleet_sleep.py")] + args, stdin=subprocess.DEVNULL,
                                 stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
                                 env=dict(e, FLEET_STATE=fp.state_dir(), PYTHONUNBUFFERED="1", **env))

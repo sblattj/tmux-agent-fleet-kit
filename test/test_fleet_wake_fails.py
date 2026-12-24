@@ -202,10 +202,13 @@ class Fails(tfs.Sleep):
         me = self.other()
         fs.save(dict(rec, runner=me))  # a wake at work, started by hand or by the agent
         self.assertIsNone(fails.line())
-        fs.save(dict(rec, runner=dict(me, at=time.time() - 7200)))  # one that hangs
+        fs.save(dict(rec, runner=dict(me, at=time.time() - 7200)))
+        self.assertIsNone(fails.line())  # the Mac slept meanwhile
+        fs.save(dict(rec, waker=me, runner=dict(me, mono=time.monotonic() - 7200)))  # one that hangs
         self.assertIn("WAKE LATE", fails.line())
-        fs.save(dict(rec, waker=me))  # the process that waits, still not done
-        self.assertRegex(fails.line(), "^WAKE LATE, run: fleet wake. .*has not ended")
+        self.assertRegex(fails.line(), "^WAKE LATE, run: fleet wake. .*process %d. has not ended" % me["pid"])
+        fs.save(dict(rec, waker=me))  # the Mac slept through the time: it looks again within seconds
+        self.assertIsNone(fails.line())
         fs.save(rec)
         with self.at_work():
             self.assertIsNone(fails.line())
@@ -285,13 +288,15 @@ class Fails(tfs.Sleep):
 
     def test_a_wake_that_hangs_is_a_failure(self):
         rec = self.asleep(ago=7200)
-        me = dict(self.other(), at=time.time() - 7200)
+        me = dict(self.other(), at=time.time() - 7200, mono=time.monotonic() - 60)
         fs.save(dict(rec, runner=me, waker=me))
         fp.update(phase="waking")
         lock = os.path.join(fr.restart_dir(), ".lock")
         with self.at_work():
             self.assertEqual((0, 0), (self.agent_starts(), fails.tries("s1")))
             os.utime(lock, (time.time() - 7200,) * 2)
+            self.assertEqual((0, 0), (self.agent_starts(), fails.tries("s1")))  # the Mac slept for most of it
+            fs.save(dict(rec, waker=me, runner=dict(me, mono=time.monotonic() - 7200)))
             self.assertEqual((0, 1, 1), (self.agent_starts(), fails.tries("s1"), len(self.notices())))
         self.assertIn("for over an hour", fails.line())
 
@@ -309,6 +314,60 @@ class Fails(tfs.Sleep):
             self.agent_starts()
             self.agent_starts()
         self.assertEqual(2, len(self.notices()))
+
+    def test_a_log_on_a_full_disk(self):
+        """Both timers print to the state folder's own log."""
+        class Full(io.StringIO):
+            def flush(self):
+                raise OSError(28, "no space")
+        real = fp._write_json
+
+        def full(path, d):
+            if path == fails.path():
+                raise OSError(28, "no space")
+            real(path, d)
+        for args, tries, notices in ((["wake", "--fired", "s1"], 1, 1), (["sleep", "--waker", "s1"], 5, 2)):
+            self.asleep()
+            before = len(self.notices())
+            with mock.patch.object(fs, "wake", side_effect=OSError(WHY)) as w, contextlib.redirect_stdout(Full()), \
+                    mock.patch.object(fp, "_write_json", full):
+                self.assertEqual(1, fs.main(args))
+            self.assertEqual((tries, notices), (w.call_count, len(self.notices()) - before))
+        with open(os.path.join(self.box.root, "a-file"), "w"):
+            pass
+        p = timer.child(["wake", "--help"], os.path.join(self.box.root, "a-file", "sleep.log"))
+        self.assertEqual(0, p.wait(60))
+
+    def test_giving_up_rings_once_when_that_can_not_be_noted(self):
+        self.asleep()
+        self.fired(4)
+        with mock.patch.object(screen, "show", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.fired()
+        with mock.patch.object(fp, "_write_json", side_effect=OSError("full")), contextlib.redirect_stdout(io.StringIO()):
+            for _ in range(3):  # a process each
+                self.agent_starts()
+                fails._mem.clear()
+        self.assertEqual(2, len(self.notices()))
+
+    def test_two_timers_at_once_are_one_try(self):
+        rec = self.asleep()
+        real = fs.alone_at_last
+
+        @contextlib.contextmanager
+        def other_first():
+            with real():
+                fs.save(dict(rec, runner=dict(self.other(), at=time.time())))
+                yield
+        with mock.patch.object(fs, "alone_at_last", other_first), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(1, fs.timed("s1"))
+        self.assertEqual((0, []), (fails.tries("s1"), self.notices()))
+        fs.save(rec)
+        fp._write_json(fails.path(), {"id": "s1", "tries": 1, "nextAt": time.time() + 50})
+        self.assertEqual((1, 1), (fs.timed("s1"), fails.tries("s1")))
+        self.assertTrue(fp.on())
+        fp._write_json(fails.path(), {"id": "s1", "tries": 1, "nextAt": time.time() - 1})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual((0, None), (fs.timed("s1"), fp.read()))
 
     def test_late_with_a_record_that_cannot_be_read(self):
         rec = self.asleep(ago=3600)
@@ -348,11 +407,13 @@ class Fails(tfs.Sleep):
 
     def test_a_count_with_odd_fields(self):
         d = fp.read() or self.asleep() and fp.read()
-        for odd in ({}, {"why": 5}, {"told": 7}, {"told": [[1]]}, {"run": None}, {"at": {}}, {"tries": "x"}):
+        for odd in ({}, {"why": 5}, {"told": 7}, {"told": [[1]]}, {"nextAt": 1e30}, {"nextAt": "x"}, {"run": None}, {"at": {}}, {"tries": "x"}):
             fp._write_json(fails.path(), dict({"id": "s1", "pauseId": d["id"], "tries": 2}, **odd))
             self.assertEqual(0 if odd.get("tries") else 2, fails.tries("s1"))
             fails.tell("s1")
             self.assertEqual("tries" in odd, fails.line() is None, odd)
+            if fails.read():
+                self.assertIn("tries again", fails.text(fails.read(), True))
 
     def test_text_from_a_failure_is_shown_as_it_is(self):
         """tmux runs #(...) in a message, and AppleScript text could end its quotes."""

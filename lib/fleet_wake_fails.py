@@ -40,7 +40,7 @@ def read():
     told = d.get("told") if isinstance(d.get("told"), list) else []
     at = d.get("nextAt")
     return dict({"why": "unknown", "run": "fleet wake", "at": "an unknown time", "id": None, "pauseId": None},
-                **dict({k: v for k, v in d.items() if isinstance(v, str)}, tries=d["tries"], nextAt=at if isinstance(at, (int, float)) else 0,
+                **dict({k: v for k, v in d.items() if isinstance(v, str)}, tries=d["tries"], nextAt=at if isinstance(at, (int, float)) and 0 < at < 4e9 else 0,
                        told=[x for x in told if isinstance(x, str)]))
 
 
@@ -89,8 +89,15 @@ def busy(rec=None):
         pass
     import fleet_sleep_timer as timer
     run = (rec or {}).get("runner")  # a wake between two parts of its work holds no lock
-    return bool(timer.alive(run) and run["pid"] != os.getpid() and isinstance(run.get("at"), (int, float))
-                and time.time() - run["at"] < LONG)
+    return bool(timer.alive(run) and run["pid"] != os.getpid() and not hung(rec))
+
+
+def hung(rec):
+    """The wake that claimed this sleep still runs after LONG. By a clock that stands still while the computer sleeps: a
+    laptop closed during a wake is no hang."""
+    import fleet_sleep_timer as timer
+    run = (rec or {}).get("runner")
+    return bool(timer.alive(run) and isinstance(run.get("mono"), (int, float)) and time.monotonic() - run["mono"] > LONG)
 
 
 @contextlib.contextmanager
@@ -107,6 +114,10 @@ def _held():
         yield
     finally:
         lock.__exit__(None, None, None)
+
+
+def hangs(rec):
+    return "the wake at work on it (process %d) has not ended for over an hour: end that process first" % rec["runner"]["pid"]
 
 
 def _record():
@@ -144,14 +155,9 @@ def note(sid, why, run="fleet wake", stays=False):
         got = dict(of(sid) or {"id": sid, "tries": 0, "told": []})
         wait = WAITS[min(got["tries"], len(WAITS) - 1)] * fp._float("FLEET_WAKE_RETRY", 1.0)
         got.update(tries=got["tries"] + 1, nextAt=time.time() + wait, at=fp.stamp(), why=" ".join(str(why).split())[:200], run=run, pauseId=(d or {}).get("id"))
-        kept = _keep(got)
+        _keep(got)
     if d is None:  # the lanes are awake, and only the end of the wake failed
         return
-    if not kept and not stays:
-        try:
-            os.unlink(mark())
-        except OSError:
-            return
     tell(sid, stays)
 
 
@@ -163,6 +169,14 @@ def tell(sid, stays=False):
     due = ["first"] + ["last"] * (got["tries"] >= TRIES)
     if set(due) <= set(got["told"]):
         return
+    if not stays:
+        with _held():
+            kept = _keep(of(sid) or got)
+        if not kept:  # what is shown now can't be noted either, and the next process would show it again
+            try:
+                os.unlink(mark())
+            except OSError:
+                return
     import fleet_screen_notice as screen
     seen, failed = screen.show(text(got, stays), "The fleet did not wake up", "fleet")
     for bad in failed:
@@ -202,12 +216,11 @@ def line():
     if not rec or not fs.is_ours(rec, d) or not rec.get("until") or rec["until"] + LATE > time.time() or busy(rec):
         return None
     waits, agent = timers(rec["id"], rec)
-    hangs = rec["until"] + LONG < time.time()
-    if waits and not hangs:
-        return None
     was = "The fleet was to wake by itself at %s" % fp.stamp(rec["until"])
-    if waits or agent and timer.alive(rec.get("runner")):
-        return "WAKE LATE, run: fleet wake. %s, and the wake at work since then has not ended: see log/sleep.log" % was
+    if hung(rec):
+        return "WAKE LATE, run: fleet wake. %s, and %s" % (was, hangs(rec))
+    if waits:
+        return None
     if agent:
         return "WAKE LATE. %s. It still does, within minutes, if this Mac was off or has just started. If this line stays, run: fleet wake" % was
     return "WAKE LATE, run: fleet wake. %s, and nothing is left that does it" % was

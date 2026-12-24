@@ -61,6 +61,29 @@ OVER = ("done", "skipped")
 SAVING = threading.Lock()
 
 
+class Loose:
+    """Standard output for the runs nobody watches: their log may be on the disk that is full, and a line that can't be
+    written must not end the wake, nor keep its failure from being counted and shown."""
+    def __init__(self, to):
+        self.to = to
+
+    def write(self, text):
+        with contextlib.suppress(OSError, ValueError):
+            self.to.write(text)
+        return len(text)
+
+    def flush(self):
+        with contextlib.suppress(OSError, ValueError):
+            self.to.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.to, name)
+
+
+class Later(Exception):
+    """The other timer has just tried."""
+
+
 def say(text):
     print(text, flush=True)
 
@@ -889,7 +912,7 @@ def no_record():
 
 
 def wake(fired=None):
-    rec = asleep()
+    began, rec = time.time(), asleep()
     if rec is None:
         tidy_stale()
         return no_record()
@@ -906,9 +929,12 @@ def wake(fired=None):
         if rec is None or fired and rec["id"] != fired:
             say("the fleet is awake already")
             return 0
+        run = rec.get("runner") or {}
+        if fired and (run.get("pid") != os.getpid() and run.get("at", 0) >= began or fails.next_at(fired) > time.time()):
+            raise Later  # both timers came at once, and this one waited for the lock: one trouble is one try
         if rec.get("state") != "waking":
             rec.update(state="waking", wake={"at": fp.stamp(), "by": "the timer" if fired else fp.who()})
-        rec["runner"] = {"pid": os.getpid(), "start": fp.start_of(os.getpid()), "at": time.time()}
+        rec["runner"] = {"pid": os.getpid(), "start": fp.start_of(os.getpid()), "at": time.time(), "mono": time.monotonic()}
         save(rec)
         say("== fleet wake %s, by %s" % (fp.stamp(), rec["wake"]["by"]))
         step("claimed")
@@ -1018,6 +1044,8 @@ def timed(sid, stays=False):
             return 1
         lost = gone(rec)[0]
         why = "not back: %s" % ", ".join(lost) if lost else "fleet restore did not end"
+    except Later:
+        return 1
     except fr.Damaged as e:
         why, run = str(e), "fleet resume"
     except (SystemExit, Exception) as e:  # noqa: BLE001  the next try may do it
@@ -1087,8 +1115,8 @@ def agent(sid):
     if late < 0 or late < WAKER_FIRST and timer.alive(rec.get("waker")):
         return 0
     if (d or {}).get("phase") in ("waking", "restoring") and at_work():
-        if not fails.busy(rec):  # it hangs: nothing else would ever say so
-            fails.note(sid, "a run has been at work on it for over an hour and has not ended (log/sleep.log)")
+        if fails.hung(rec):  # nothing else would ever say so
+            fails.note(sid, fails.hangs(rec))
         return 0
     timer.child(["wake", "--fired", sid], log_path())
     return 0
@@ -1243,6 +1271,12 @@ def parser(what):
     return ap
 
 
+@contextlib.contextmanager
+def quiet():
+    with contextlib.redirect_stdout(Loose(sys.stdout)), contextlib.redirect_stderr(Loose(sys.stderr)):
+        yield
+
+
 def main(argv):
     what = argv[0] if argv else ""
     if what not in ("sleep", "wake"):
@@ -1255,12 +1289,12 @@ def main(argv):
     try:
         if what == "wake":
             if a.fired:
-                return timed(a.fired)
+                with quiet():
+                    return timed(a.fired)
             return wake() if by else detach(["wake"], may("wake", a.words)[0])
-        if a.waker:
-            return waker(a.waker)
-        if a.agent:
-            return agent(a.agent)
+        if a.waker or a.agent:
+            with quiet():
+                return waker(a.waker) if a.waker else agent(a.agent)
         if a.status:
             return status(a.json)
         if by:
