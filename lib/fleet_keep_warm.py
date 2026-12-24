@@ -71,6 +71,7 @@ HIT = 0.9            # the part of the context a ping has to find in the cache
 PROMPT = "Automatic cache check. Do nothing and call no tool: reply with only the word ok."
 UNFINISHED = "did not finish"
 SETTINGS_COMMAND = re.compile(r"<command-name>\s*/?(?:model|effort|fast|config|advisor)\s*</command-name>")
+PICKED = re.compile(r"^\W*(?:Model|Effort|Fast mode)(?: level)? (?:set to|ON|OFF)\b", re.I)
 # what a launch command may hold. One of these flags shapes the cached text, so the copy gets it too
 SAME = {"--disallowed-tools", "--disallowedTools", "--allowed-tools", "--allowedTools", "--tools", "--add-dir",
         "--append-system-prompt", "--append-system-prompt-file", "--system-prompt", "--system-prompt-file", "--agent",
@@ -425,6 +426,14 @@ def moving(name):
     return None
 
 
+def picked(pane):
+    """Whether the screen says, under the last answer, that a model was picked. The picker's shortcut writes no row in
+    the transcript (Claude 2.1.358), only this line."""
+    said = mesh._SGR.sub("", (mesh._read_screen(pane) or ("",))[0] or "").split("\n")
+    last = max((i for i, ln in enumerate(said) if ln.lstrip().startswith(("\u23fa", "\u25cf"))), default=-1)
+    return any(PICKED.match(ln) for ln in said[last + 1:])
+
+
 def why_not(name, entry, f, limits, dry=False):
     """(None, facts) when this session gets a ping now, else (why, facts). facts: read(), plus `n`, `warm`, `how`."""
     after, most = limits
@@ -477,7 +486,8 @@ def why_not(name, entry, f, limits, dry=False):
         got["how"] = plan(sid, got)  # asks the installed Claude its version, which may take a while: so the rest comes last
     except Skip as e:
         return str(e), got
-    return account_reason(got["start"]) or moving(name) or ic.at_pane(name, entry, f, dry=dry), got
+    why = account_reason(got["start"]) or moving(name) or ic.at_pane(name, entry, f, dry=dry)
+    return why or ("its model was changed after its last model call" if picked(entry["pane"]) else None), got
 
 
 def for_compact(name, entry, got):

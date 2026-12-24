@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stub Claude for test_keep_warm.py, which copies it into the test's own folder. Files next to it steer it:
   version       what --version prints
+  screen        what the live session shows above its input box
   answer.json   what a copy (-p) prints, merged into a good "ok" answer. {"do": "hang"} it never answers; "crash" it
                 prints nothing; "child" it leaves a child process behind; "holder" one in a session of its own that holds its output
 Every copy adds one line to copies.jsonl: its command line, environment, folder, settings and conversation.
@@ -55,7 +56,7 @@ else:
     with open(os.path.join(d, "%d.json" % os.getpid()), "w") as fh:
         json.dump({"sessionId": sid, "pid": os.getpid(), "cwd": os.getcwd(), "version": load("version", "9.9.9").strip(),
                    "startedAt": int(float(load("started", at - 9000)) * 1000), "status": "idle", "statusUpdatedAt": int(at * 1000)}, fh)
-    sys.stdout.write("> ")
+    sys.stdout.write(load("screen", "") + "> ")
     sys.stdout.flush()
     for _ in iter(sys.stdin.readline, ""):
         sys.stdout.write("> ")

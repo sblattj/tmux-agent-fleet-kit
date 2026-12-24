@@ -571,6 +571,15 @@ class Skips(Case):
         self.ready("cut", rows=rows[1:])
         self.is_skipped("too late")
 
+    def test_a_model_picked_by_shortcut(self):
+        """It leaves no row in the transcript, only this line on the screen, which counts until the next answer."""
+        note = "\x1b[38;5;248m\u2237\x1b[39m \x1b[3m\x1b[38;5;248mModel set to opus (claude-opus-5-6) for this session only\x1b[0m\n"
+        done = "\x1b[38;5;231m\u23fa\x1b[39m done\n"
+        for n, (screen, why) in enumerate(((done + note, "its model was changed"), (note + done, None))):
+            self.steer("screen", screen)
+            self.ready("picked-%d" % n)
+            self.assertIn(str(why), str(self.why()))
+
     def test_reopened_after_its_last_call(self):
         """Another --model or --effort leaves no row in the transcript, and the next call would not match the cache."""
         self.steer("started", str(time.time() - 60))
