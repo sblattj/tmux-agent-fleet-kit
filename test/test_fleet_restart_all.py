@@ -259,7 +259,7 @@ class Run(unittest.TestCase):
             self.assertEqual((rec["lanes"]["X"]["state"], bool(why)), (state, state == "pending"), now)
 
     def test_a_lane_that_runs_but_is_not_as_it_was_still_gets_its_messages(self):
-        for why, state, owe, told in (("it runs, but its start was not confirmed", "failed", "all", 1), ("it came back in another conversation", "failed", "wake", 1),
+        for why, state, owe, told in (("it runs, but fleet reopen was not content with it (log/fleet.log)", "failed", "all", 1), ("it came back in another conversation", "failed", "wake", 1),
                                       ("it does not run", "down", None, 0)):
             mesh = self.fake({"X": {"at": "a"}}, unread=1)
             rec = {"id": "i", "lanes": {"X": lane(cut=["turn"])}}
@@ -268,6 +268,55 @@ class Run(unittest.TestCase):
             with mock.patch.object(ra, "confirm"):
                 ra.after(mesh, rec, ["X"])
             self.assertEqual(len(mesh.sent), told, why)
+
+    def test_a_lane_whose_start_is_not_confirmed_gets_nothing_typed_and_both_commands_are_named(self):
+        """Its window may show a sign-in or an empty conversation, so a wake or a goal could go to the wrong place."""
+        self.on(mock.patch.object(ra.fp, "_log"))
+        self.on(mock.patch.object(ra, "came_back", return_value=None))
+        for cli in ("claude", "codex", "opencode", "agy", "kiro"):
+            for why in (None, "it runs, but fleet desks restart was not content with it (log/fleet.log)", "it came back in another conversation"):
+                row = {"cli": cli, "at": "a", "session_id": "s1", "launchPending": True}
+                mesh = self.fake({"X": row}, unread=1)
+                rec = {"id": "i", "lanes": {"X": lane(cli=cli, cut=["turn"], goalState="active")}}
+                ra.settle(rec, "X", why)
+                with mock.patch.object(ra.fp, "confirm_wave") as wave:
+                    ra.after(mesh, rec, ["X"])
+                    ra.finish(mesh, rec, None, None)  # which looks once more
+                x = rec["lanes"]["X"]
+                self.assertEqual((x["state"], x["owe"], mesh.sent, wave.call_count, rec["done"]), ("failed", "held", [], 0, True), (cli, why))
+                lines, rc = ra.summary(rec)
+                self.assertEqual(rc, 1)
+                self.assertIn("fleet stop X, then fleet reopen X", lines[1])
+                self.assertEqual("its start was not confirmed" in lines[1], why is None)
+                row["launchPending"] = False  # confirmed after all: now it gets what waits
+                with mock.patch.object(ra.fp, "confirm_wave"):
+                    ra.after(mesh, rec, ["X"])
+                self.assertEqual((len(mesh.sent), "owe" in x), (1, False), (cli, why))
+
+    def test_the_next_run_still_names_a_lane_whose_start_is_not_confirmed(self):
+        row = {"cli": "kiro", "at": "a", "session_id": "s1", "launchPending": True}
+        mesh = self.fake({"X": row}, unread=1)
+        old = {"id": "i", "at": "t", "started": 1, "done": True,
+               "lanes": {"X": lane(cli="kiro", state="failed", why="w", owe="held", begun=["a", None])}}
+        self.on(mock.patch.object(ra, "survey", return_value=({}, {"X": "its launch is not finished"})))
+        os.makedirs(os.path.join(self.dir, "restart"))
+        ra.save(old)
+        rec = ra.begin(mesh, None, None)
+        self.assertEqual((rec["lanes"]["X"]["owe"], rec["untouched"], mesh.sent), ("held", {}, []))
+        self.assertIn("fleet stop X, then fleet reopen X", "\n".join(ra.summary(rec)[0]))
+
+    def test_a_reopen_keeps_the_conversation_of_a_lane_this_run_left_down_or_unconfirmed(self):
+        """The question bin/fleet-lifecycle asks before it reopens a lane, put to jq as it stands there."""
+        with open(os.path.join(HERE, "..", "bin", "fleet-lifecycle")) as f:
+            ask = re.search(r"--slurpfile r \"\$STATE/roster.json\" \\\n\s+'([^']+)' \"\$STATE/restart/rolling.json\"", f.read()).group(1)
+        rows, record = os.path.join(self.dir, "roster.json"), os.path.join(self.dir, "rolling.json")
+        for x, row, keeps in ((lane(), {}, True), (lane(state="failed", owe="held"), {}, True), (lane(state="failed", owe="wake"), {}, False),
+                              (lane(state="failed", owe="held"), {"resumedAt": "b"}, False), (lane(state="back"), {}, False)):
+            for path, d in ((rows, {"X": dict({"at": "a", "session_id": "s1"}, **row)}), (record, {"lanes": {"X": x}})):
+                with open(path, "w") as f:
+                    json.dump(d, f)
+            rc = subprocess.call(["jq", "-e", "--arg", "n", "X", "--slurpfile", "r", rows, ask, record], stdout=subprocess.DEVNULL)
+            self.assertEqual(rc == 0, keeps, (x["state"], x.get("owe"), row))
 
     def test_any_line_that_nobody_was_woken_for_wakes_the_lane(self):
         import fleet_mesh as mesh
@@ -452,7 +501,7 @@ class Run(unittest.TestCase):
     def test_what_a_failed_lane_is_owed_is_done_before_the_next_look_at_it(self):
         mesh, seen = self.fake({"X": {"at": "a"}}, unread=1), []
         old = {"id": "i", "at": "t", "started": ra.time.time(), "done": False, "warnings": ["WARN old"],
-               "lanes": {"X": lane(state="failed", why="it runs, but its start was not confirmed", owe="all")}}
+               "lanes": {"X": lane(state="failed", why="it runs, but fleet reopen was not content with it", owe="all")}}
         self.on(mock.patch.object(ra, "confirm", side_effect=lambda rec, n: (seen.append("goal"), ra.warn(rec, "WARN new"))))
         self.on(mock.patch.object(ra, "survey", side_effect=lambda m: seen.append("look") or ({"X": lane(state="pending")}, {})))
         os.makedirs(os.path.join(self.dir, "restart"))
@@ -642,10 +691,62 @@ class Run(unittest.TestCase):
         rec = self.begin(mesh, {"id": "i", "at": "t", "started": 1, "done": True, "lanes": {"X": lane(state="back", owe="wake")}}, {})
         self.assertIn("could not be woken", rec["warnings"][0])
 
+    def kiro(self, *rows):
+        """A Kiro lane whose own session holds these rows."""
+        d = os.path.join(self.dir, "kiro", "sessions", "h", "s1")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "messages.jsonl"), "w") as f:
+            f.write("".join(r if isinstance(r, str) else json.dumps(r) + "\n" for r in rows))
+        return {"cli": "kiro", "session_id": "s1", "kiroHome": os.path.join(self.dir, "kiro")}
+
+    def test_any_kiro_workflow_that_may_still_run_is_work(self):
+        def row(method, wid="w1", **k):
+            return {"payload": {"type": "user", "source": "steer",
+                                "content": json.dumps(dict(k, method="_kiro/workflow/" + method, workflowId=wid))}}
+        begun, step, end, paused = row("run_start", workflowName="review"), row("node_start"), row("run_complete"), row("paused")
+        said = {"payload": {"type": "user", "content": "what does _kiro/workflow/run_start mean?"}}
+        for rows, busy in (((), False), ((said,), False), ((begun,), True), ((begun, step), True), ((begun, step, end), False),
+                           ((begun, paused), False), ((begun, paused, row("node_paused")), False), ((begun, paused, step), True),
+                           ((begun, row("run_start", "w2", workflowName="goal"), row("run_complete", "w2")), True), ((step,), True),
+                           ((begun, end, row("run_start", "w2")), True), ((begun, end, '{"payload": {"content": "_kiro/workflow/run_st'), True),
+                           ((begun, end, {"payload": {"source": "steer", "content": "_kiro/workflow/ {"}}), True)):
+            self.assertEqual(bool(ra.kiro_works(self.kiro(*rows))), busy, rows)
+        entry = self.kiro(begun, end)
+        self.assertTrue(ra.kiro_works(dict(entry, session_id="other")))  # no records: it can't be told
+        with mock.patch("builtins.open", side_effect=PermissionError("no")):
+            self.assertTrue(ra.kiro_works(entry))
+
+    def test_a_kiro_lane_is_left_running_while_kiro_is_signed_out(self):
+        """A stand-in kiro-cli whose whoami ends as told. What it prints, which names the account, is never shown."""
+        exe, mesh = os.path.join(self.dir, "kiro-cli"), mock.Mock()
+        mesh.swapped_session.return_value = False
+        self.on(mock.patch.object(ra.fr, "_talked", return_value=True))
+        self.on(mock.patch.dict(os.environ, {"FLEET_KIRO_BIN": exe, "KIRO_API_KEY": "k"}))
+        f = {"pane": "%1", "session_id": "s1"}
+
+        def said(body, **e):
+            with open(exe, "w") as fh:
+                fh.write("#!/bin/sh\n%s\n" % body)
+            os.chmod(exe, 0o755)
+            return ra.cant(mesh, "K", dict({"cli": "kiro"}, **e), f)
+
+        key = '[ -n "$KIRO_API_KEY" ] || exit 1'
+        for body, want in (("exit 0", None), ("echo a-name; exit 1", "signed out"), ("exit 2", "can't be told"),
+                           ('[ "$1 $#" = "whoami 1" ] || exit 1', None), (key, None)):
+            got = said(body)
+            (self.assertIsNone(got) if want is None else self.assertIn(want, got))
+            self.assertNotIn("a-name", str(got))
+        self.assertIn("signed out", said(key, transport="acp"))  # that one runs without the key
+        with mock.patch.dict(os.environ, {"FLEET_RESTART_WHOAMI_WAIT": "0.2"}):
+            self.assertIn("can't be told", said("exec sleep 30"))
+        os.remove(exe)
+        self.assertIn("can't be told", ra.cant(mesh, "K", {"cli": "kiro"}, f))
+        self.assertIsNone(ra.cant(mesh, "C", {"cli": "claude"}, f))
+
     def test_a_kiro_goal_in_its_child_session_is_work(self):
         mesh = self.fake({"K": {"cli": "kiro"}, "C": {}})
         mesh.restart_idle = lambda *a, **k: (True, "")
-        mesh.kiro_goal_running = lambda e: "wf1" if e.get("cli") == "kiro" else None
+        self.on(mock.patch.object(ra, "kiro_works", create=True, return_value="has a workflow running"))
         for name, value in (("attributed", []), ("trees", {}), ("gates", set()), ("commands", [])):
             self.on(mock.patch.object(ra, name, return_value=value))
         for name in ("_pushes", "lane_items"):

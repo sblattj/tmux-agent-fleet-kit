@@ -10,6 +10,8 @@
       A goal that ran runs again: the CLI brings it back, or the kit types it (Claude, Codex and Kiro in a pane; for
       another lane it is named). A lane whose goal waits, or that has none, comes back at an empty prompt and takes
       no turn, unless a message waits for it. Parked, finished and stopped lanes stay as they are.
+      A Kiro lane is left running and named while Kiro is signed out. A lane that runs, but whose start was not
+      confirmed, gets nothing typed into it and is named with the commands that start it again.
       A lane that does not come back is named, and the rest goes on. Exit 0 every one is back, 3 some were left alone
       or a goal or a wake was not confirmed, 1 some did not come back. Run it again within two hours of an interruption: it goes on from there.
   fleet restart --status    where the run stands, or how the last one ended
@@ -31,6 +33,7 @@ Python 3.8+ stdlib only.
 import argparse
 import calendar
 import contextlib
+import glob
 import json
 import os
 import re
@@ -121,7 +124,55 @@ def cant(mesh, n, e, f):
         return "has no saved conversation yet"
     if mv.pending(n):
         return "its CLI move is not finished: fleet move %s --recover" % n
-    return None
+    return kiro_signed_out(e) if e.get("cli") == "kiro" else None
+
+
+def kiro_signed_out(e):
+    """Why a Kiro lane would come back at a sign-in screen, or None. Only the exit code is used: whoami prints the account."""
+    env = dict(os.environ)
+    if e.get("transport") == "acp":
+        env.pop("KIRO_API_KEY", None)  # such a lane runs without it (bin/fleet acp_kiro_config)
+    try:
+        rc = subprocess.call([os.environ.get("FLEET_KIRO_BIN") or "kiro-cli", "whoami"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env=env, timeout=fp._float("FLEET_RESTART_WHOAMI_WAIT", 10.0))
+    except (OSError, subprocess.SubprocessError):
+        rc = None
+    if rc == 0:
+        return None
+    return ("Kiro is signed out" if rc == 1 else "it can't be told whether Kiro is signed in") + \
+        " (kiro-cli whoami), and a restart could end at a sign-in screen"
+
+
+def kiro_works(e):
+    """What a Kiro lane does in a child session while its own looks idle, or None. Any workflow counts, and so does a record
+    that can't be read. fleet_mesh.kiro_goal_running reads the same rows for the goal only, which is what a wake asks."""
+    home = e.get("kiroHome") or os.environ.get("KIRO_HOME") or os.path.join(os.path.expanduser("~"), ".kiro")
+    files = glob.glob(os.path.join(home, "sessions", "*", str(e.get("session_id")), "messages.jsonl"))
+    runs, unknown = {}, "may have a workflow running in a child session: Kiro's record of it can't be read"
+    try:
+        with open(files[0], errors="replace") as fh:
+            for line in fh:
+                if "_kiro/workflow/" not in line:
+                    continue
+                own = True  # a row of Kiro's own, not a message that quotes one
+                try:
+                    p = json.loads(line)["payload"]
+                    own = p.get("source") == "steer"
+                    d = json.loads(p["content"])
+                    what, run = d["method"].rsplit("/", 1)[1], d["workflowId"]
+                except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                    if own:
+                        return unknown
+                    continue
+                if what in ("run_complete", "paused"):
+                    runs[run] = False
+                elif what in ("run_start", "node_start", "loop_iteration"):
+                    runs[run] = True
+                else:
+                    runs.setdefault(run, True)
+    except (OSError, IndexError):
+        return unknown
+    return "has a workflow running (Kiro does that, and its goals, in a child session)" if any(runs.values()) else None
 
 
 def survey(mesh):
@@ -300,8 +351,9 @@ def work(mesh, rows, cut=(), touch=True):
         x, tree = rows[n], below.get(n, [])
         items = fp.lane_items(mesh, [f], "") + [i for i in pushes if i["name"] == n]
         items += [i for i in extra if i.get("lane") in (n, None)] + commands(n, x["cli"], tree, x["acp"])
-        if x["cli"] == "kiro" and f.get("turn") != "open" and mesh.kiro_goal_running(roster.get(n) or {}):
-            items.append(fp.item("turn", n, "%s works on its goal (Kiro does that in a child session)" % n))  # its own one looks idle
+        kiro = kiro_works(roster.get(n) or {}) if x["cli"] == "kiro" and f.get("turn") != "open" else None
+        if kiro:
+            items.append(fp.item("turn", n, "%s %s" % (n, kiro)))
         if gate.intersection(p[0] for p in tree):
             items.append(fp.item("release-gate", n, "%s runs a release gate" % n))
         if fp._flocked(os.path.join(fp.state_dir(), "goal-wait", ".%s.lock" % n)):
@@ -391,8 +443,8 @@ def start(mesh, rec, n, np, fd):
     for _ in range(2):
         rc = call(["fleet-lifecycle", "reopen", n] + np, env, (fd,))
         why = came_back(mesh, n, x)
-        if why is None and rc:
-            why = "it runs, but its start was not confirmed"
+        if why is None and rc and not start_failed(n, x):
+            why = "it runs, but fleet reopen was not content with it (log/fleet.log)"
         if why != "it does not run":
             break
     settle(rec, n, why)
@@ -424,7 +476,12 @@ def settle(rec, n, why, other=False):
     x.pop("goalSeen", None)
     x["other"] = other
     x.update(begun=begun(roster_row(n)), upAt=launched(n, x))
-    if why != "it does not run":  # what after() still does: `all` its goal, what was cut and its messages. A lane that is
+    unsure = why != "it does not run" and start_failed(n, x)
+    if why is None and unsure:
+        why = "it runs, but its start was not confirmed"
+    if unsure:  # its window may show a sign-in or another conversation: nothing is typed there until it is confirmed
+        x["owe"] = "held"
+    elif why != "it does not run":  # what after() still does: `all` its goal, what was cut and its messages. A lane that is
         x["owe"] = "all" if why is None or why.startswith(("it runs", "its launch")) else "wake"  # not itself: only a wake
     if why is None:
         x.update(state="back", at=fp.stamp())
@@ -618,6 +675,8 @@ def after(mesh, rec, names):
                 x.pop("owe")
             else:
                 todo.append(n)
+                if x["owe"] == "held" and not start_failed(n, x):
+                    x["owe"] = "all"  # confirmed after all
                 if x["owe"] == "all" or x["state"] == "failed":  # one that came back as another lost them too
                     forget_wakes(mesh, n)
     if not todo or fp.on() and held_for_resume(mesh, rec, todo):
@@ -632,6 +691,7 @@ def after(mesh, rec, names):
             x.update(state="failed", why=x["why"] + "; it does not run now" if lost else
                      "it ran again after its restart, and does not run now; it was not started or woken")
             warn(rec, "WARN %s: %s" % (n, x["why"]))
+        todo = [n for n in todo if rec["lanes"][n]["owe"] != "held"]
         confirm(rec, todo)
     except UNREADABLE as e:
         return warn(rec, "WARN the goals of %s could not be checked: %s" % (", ".join(todo), " ".join(str(e).split())[:200]))
@@ -874,10 +934,10 @@ def begin(mesh, a, me):
     if down:
         say("a run before this one left lanes down: %s; they come first" % ", ".join(sorted(down)))
     targets.update(down)
-    # one that came back in another conversation: its own session is only in this record, so it is named until somebody
-    # starts it anew
+    # one that came back in another conversation, whose own session is only in this record, and one whose start was never
+    # confirmed: named until somebody starts it anew
     for n, x in (old or {}).get("lanes", {}).items():
-        if (x["state"] == "failed" and str(x.get("why")).startswith("it came back ") and "begun" in x
+        if (x["state"] == "failed" and (x.get("owe") == "held" or str(x.get("why")).startswith("it came back ")) and "begun" in x
                 and (not restarted_since(n, x) or start_failed(n, x))
                 and (n in targets or n in untouched) and (roster_row(n).get("status") or "live") == "live"):
             targets[n] = x
@@ -904,7 +964,9 @@ def summary(rec):
         x = rec["lanes"][n]
         out.append("DID NOT COME BACK %s (%s, session %s): %s%s" % (
             n, x["cli"], x["session_id"], x.get("why") or "the run ended while it was down",
-            ". fleet %s starts it in its own conversation" % ("restart --all" if x["desk"] else "reopen %s" % n) if n in by["down"] else ""))
+            ". fleet %s starts it in its own conversation" % ("restart --all" if x["desk"] else "reopen %s" % n) if n in by["down"] else
+            ". Nothing is typed into it, and its messages wait in its inbox. Look at it, then: fleet stop %s, then fleet reopen %s" % (n, n)
+            if x.get("owe") == "held" else ""))
     owe = {n: rec["lanes"][n]["owe"] for n in by["back"] + by["failed"] if rec["lanes"][n].get("owe")}
     for what, text in (("all", "its goal and messages were not checked yet, fleet restart --all does that"),
                        ("wake", "messages wait in its inbox and it was not woken")):

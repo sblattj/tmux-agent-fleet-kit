@@ -3214,10 +3214,11 @@ cmd_reopen() {
   fi
   # issue #1063: a lane that fleet restart --all stopped, and that its run did not bring back, keeps its conversation,
   # whoever reopens it: a message, or a person. Only until it was started again (begun); a start that failed
-  # (launchPending) and left the row with that session does not count
+  # (launchPending) and left the row with that session does not count. The same for one that runs, but whose start was
+  # never confirmed (owe: held): the summary names fleet stop and this command for it
   if [ "$fresh" = 0 ] && [ "$(jq -r --arg n "$name" '.[$n].status // "live"' "$STATE/roster.json")" = live ] \
       && jq -e --arg n "$name" --slurpfile r "$STATE/roster.json" \
-        '$r[0][$n] as $e | .lanes[$n] | .state == "down" and (.begun == [$e.at, $e.resumedAt]
+        '$r[0][$n] as $e | .lanes[$n] | (.state == "down" or .owe == "held") and (.begun == [$e.at, $e.resumedAt]
           or ($e.launchPending == true and .session_id == $e.session_id))' "$STATE/restart/rolling.json" >/dev/null 2>&1; then
     export FLEET_REOPEN_SAME_SESSION=1
   fi
