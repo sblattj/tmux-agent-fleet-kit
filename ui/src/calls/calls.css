@@ -59,6 +59,7 @@
 .call-label { display: inline-block; padding: 0 .375rem; border: 1px solid; border-radius: .25rem; font: 700 var(--text-xs)/1.45 var(--font-ui);
               letter-spacing: .04em; white-space: nowrap; color: var(--fg-muted); }
 .call-card .call-label { white-space: normal; }
+.call-policy { overflow-wrap: anywhere; }
 .call-label-new { color: var(--accent); }
 .call-label-back, .call-label-changed { color: var(--warn); }
 .call-label-line { margin-top: .25rem; color: var(--fg-body); font-size: var(--text-sm); white-space: pre-wrap; overflow-wrap: anywhere; }

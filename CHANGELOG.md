@@ -10,7 +10,7 @@
   - Tick several calls and answer them in one go. One that can post outside the fleet, changed, went out of date, or whose asker, desk or joined call has another pick is left out, with the reason.
   - The desk's pick shows beside the asker's when they differ. Everything works by mouse and by keyboard (`?` lists the keys), on a phone-wide window too, light or dark.
   - One click on a call's recommended pick in the list answers it, unless something speaks against that. Without a mouse, on a phone or tablet, a tap there opens the call instead, so you read the pick's downside before you answer. The cards on the CMD tab show each downside as text there.
-  - Only a new, changed, returned or follow-up call has a label there. `SEEN BEFORE` and `OPEN SINCE` are no longer drawn on the page; the call's age still shows. The panes and `lc` keep all labels.
+  - Only a new, changed, returned or follow-up call has a label on the page. `SEEN BEFORE` and `OPEN SINCE` are no longer drawn on the page; the call's age still shows. The panes and `lc` keep all labels.
   - A call that comes back from the table shows why it waited, the saved note and the next step, and so does the snoozed list, on the main screen and the CMD tab. `GET /api/v1/calls` has them as `tabled`.
   - `POST /api/v1/answers`, `GET /api/v1/answers`, `/undo` and `/settle` are new, and `GET /api/v1/calls` has `facts` per call. An older hub answers at once, and the page says so.
 
