@@ -2895,9 +2895,10 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   and `fleet desks up --only DESK --resume --reopen DESK [--dir <roster dir>] [--no-proof] [--resume-prompt F]`, both
   without FLEET_ROLE. Re-arm (issue #246): when a read saw `status` `shell` and the desk's roster cli is claude (or
   unset), before the stop `lib/fleet_bg_tasks.py live --transcript <CHOME>/projects/*/<sid>.jsonl --since <roster
-  resumedAt, else at>` lists the background tasks still running: assistant `tool_use` Monitor, or Bash with
-  `run_in_background: true`, whose `tool_result` gave a task id (`Monitor started (task X`, `running in background with
-  ID: X`), with no end: no `<task-notification>` naming it with `<status>completed|failed|killed|stopped</status>` or
+  resumedAt, else at>` lists the background tasks still running: assistant `tool_use` Monitor or Bash whose
+  `tool_result` gave a task id (`Monitor started (task X`; for Bash with `run_in_background: true` also `running in
+  background with ID: X`; the record's `toolUseResult.backgroundTaskId`, the only sign that counts for a foreground Bash
+  call, which Claude moved to the background itself, issue #1096), with no end: no `<task-notification>` naming it with `<status>completed|failed|killed|stopped</status>` or
   `[Monitor expired after`, no TaskStop/KillShell/KillBash naming it, and (Monitor, not `persistent`) start +
   `timeout_ms` still ahead; identical inputs listed once. A non-empty list is written to `$FLEET_STATE/desks/DESK.rearm.json`
   and `fleet_bg_tasks.py prompt` turns it into `desks/DESK.rearm-prompt.txt`: one `Monitor <input JSON>` line per
@@ -3472,8 +3473,10 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   GOAL WAIT marker holds (issue #273: marker present, goal file not edited since the wait, the loop still waiting).
   A claude worker with a live pane that would be `park` while its session status is `shell` (idle with a background
   command or a Monitor running) gets ACTION `keep-shell` (issue #390; `--json` has it as `bgShell`): `fleet park` refuses
-  it (`FAIL NAME has a background command running in its session, which a park would kill; not parked ...`) without
-  `--force`, `fleet cleanup` leaves it out of the quiet list, and `fleet night` leaves such a loop lane up. Desks are not
+  it (`FAIL NAME has a background command running in its session (Bash DESCRIPTION; ...), which a park would kill; not
+  parked ...`) without `--force`. In the middle of a turn the status is `busy` or a dialog, so there park reads the
+  transcript (`fleet_bg_tasks.py names --shells`) and refuses the same way while a background Bash command of the lane has
+  no recorded end, one that Claude moved there itself included (issue #1096). At `keep-shell` also: `fleet cleanup` leaves it out of the quiet list, and `fleet night` leaves such a loop lane up. Desks are not
   held by it: a standing Monitor is status `shell` too.
   After the table (text mode only; `--json` is unchanged) tick prints `chrome tabs: N (agent A, other B)`: N = targets
   of `type` `page` from a read-only `GET <CDP base>/json/list` (the same base as `fleet browse`, 1.5 s timeout);

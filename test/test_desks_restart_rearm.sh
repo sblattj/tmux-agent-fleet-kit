@@ -80,6 +80,17 @@ fixture() { # file since-epoch -> a transcript with one live Monitor (WCMD) and 
     jq -cn --arg ts "$now" '{type:"assistant",timestamp:$ts,message:{content:[{type:"tool_use",id:"toolu_KILL",name:"TaskStop",input:{task_id:"bsh00001"}}]}}'
     jq -cn --arg ts "$now" '{type:"assistant",timestamp:$ts,message:{content:[{type:"tool_use",id:"toolu_SH2",name:"Bash",input:{command:"sleep 1005",run_in_background:true,description:"running shell"}}]}}'
     res toolu_SH2 "$now" "Command running in background with ID: bsh00002"
+    # #1096: Claude moved these foreground commands to the background itself: one still runs, one ended
+    for x in "MV bmov0001 1007 moved_shell" "MV2 bmov0002 1008 ended_move"; do
+      set -- $x
+      jq -cn --arg ts "$now" --arg i "toolu_$1" --arg c "sleep $3" --arg d "$4" '{type:"assistant",timestamp:$ts,message:{content:[{type:"tool_use",id:$i,name:"Bash",input:{command:$c,description:$d}}]}}'
+      res "toolu_$1" "$now" "Command was moved to the background (ID: $2) after running for 2s. Output is being written to: /tmp/x." \
+        | jq -c --arg t "$2" '.toolUseResult={stdout:"",backgroundTaskId:$t,backgroundOutputPath:"/tmp/x",timedOutAfterMs:2000}'
+    done
+    printf '{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\\n<task-id>bmov0002</task-id>\\n<status>completed</status>\\n</task-notification>"}\n'
+    # an ordinary foreground command that only prints such a text is no background task
+    jq -cn --arg ts "$now" '{type:"assistant",timestamp:$ts,message:{content:[{type:"tool_use",id:"toolu_CAT",name:"Bash",input:{command:"cat old.log",description:"printed text"}}]}}'
+    res toolu_CAT "$now" "Command was moved to the background (ID: bfake001) after running for 2s." | jq -c '.toolUseResult={stdout:"x"}'
     # a replay record with no timestamp (Claude writes these too): never a start of its own
     jq -cn '{type:"api-request-blob",message:{content:[{type:"tool_use",id:"toolu_BLOB",name:"Monitor",input:{description:"blob",command:"sleep 1006",timeout_ms:3600000}}]}}'
     res toolu_BLOB "$now" "Monitor started (task bblob001)"
@@ -90,8 +101,8 @@ if [ -f "$LIB" ]; then
   s0=$(date +%s); fixture "$T/unit.jsonl" "$s0"
   out=$(python3 "$LIB" live --transcript "$T/unit.jsonl" --since "$(iso "$s0")" --now $(( s0 + 10 ))); rc=$?
   eq "bg_tasks: live exits 0" 0 "$rc"
-  eq "bg_tasks: the live tasks are the Monitor, the persistent one and the running shell" \
-    "blive001 bper0001 bsh00002" "$(printf '%s' "$out" | jq -r '[.[].task_id] | sort | join(" ")')"
+  eq "bg_tasks: the live tasks are the Monitor, the persistent one, the moved and the running shell" \
+    "blive001 bmov0001 bper0001 bsh00002" "$(printf '%s' "$out" | jq -r '[.[].task_id] | sort | join(" ")')"
   eq "bg_tasks: the live Monitor keeps its exact command" "$WCMD" "$(printf '%s' "$out" | jq -r '.[] | select(.task_id=="blive001") | .input.command')"
   out2=$(python3 "$LIB" live --transcript "$T/unit.jsonl"); rc=$?
   t "bg_tasks: without --since the older pane's Monitor counts" has "$out2" bold0001
@@ -168,16 +179,17 @@ t "the new watch is a child of DECIDE's new pane" bash -c 'pp=$(tmux -L "$1" dis
 t "its heartbeat is fresh again" until_ok 20 fresh_beat
 eq "exactly one copy of the watch was re-armed" 2 "$(wc -l < "$T/watch.pids" | tr -d ' ')"
 spec=$FLEET_STATE/desks/DECIDE.rearm.json
-eq "the recorded spec has the live Monitor, the persistent one and the running shell" "blive001 bper0001 bsh00002" "$(jq -r '[.tasks[].task_id] | sort | join(" ")' "$spec" 2>/dev/null)"
+eq "the recorded spec has the live Monitor, the persistent one, the moved and the running shell" "blive001 bmov0001 bper0001 bsh00002" "$(jq -r '[.tasks[].task_id] | sort | join(" ")' "$spec" 2>/dev/null)"
 eq "the spec names the session" "$dsid" "$(jq -r .session_id "$spec" 2>/dev/null)"
 pr=$(cat "$T/prompt/DECIDE" 2>/dev/null)
 want=$(jq -c '.tasks[] | select(.task_id=="blive001") | .input' "$spec" 2>/dev/null | python3 -c 'import json,sys; print(json.dumps(json.loads(sys.stdin.read()), ensure_ascii=False, sort_keys=True))' 2>/dev/null)
 t "the resume prompt carries the watch's exact Monitor input" bash -c '[ -n "$2" ] && printf "%s\n" "$1" | grep -qxF -- "Monitor $2"' _ "$pr" "$want"
-t "the resume prompt never names an ended task" bash -c '! printf "%s" "$1" | grep -qE "finished watch|expired watch|timed out watch|older pane watch|stopped shell|sleep 1006"' _ "$pr"
+t "the resume prompt never names an ended task" bash -c '! printf "%s" "$1" | grep -qE "finished watch|expired watch|timed out watch|older pane watch|stopped shell|ended_move|printed text|sleep 1006"' _ "$pr"
+t "#1096: the resume prompt lists the moved command, as a shell not to replay blindly" bash -c 'printf "%s\n" "$1" | grep -A9 "never a one-shot" | grep "^Bash " | grep -q "sleep 1007"' _ "$pr"
 t "the argv resumes the session, then the prompt after --" bash -c 'grep -qx -- "--resume" "$1" && grep -qx -- "$2" "$1" && grep -qx -- "--" "$1"' _ "$T/argv/DECIDE" "$dsid"
 t "the one-shot prompt file was consumed by the window script" test ! -e "$FLEET_STATE/launch/DECIDE.resume.txt"
-t "the log names the re-armed tasks" grep -q "re-arm: 3 background task(s) still running" "$LOG"
-t "DECIDE's outcome line names what its resume prompt re-arms" until_ok 20 grep -q "its resume prompt told it to re-arm first the 3 background task" "$FLEET_STATE/inbox/DECIDE.jsonl"
+t "the log names the re-armed tasks" grep -q "re-arm: 4 background task(s) still running" "$LOG"
+t "DECIDE's outcome line names what its resume prompt re-arms" until_ok 20 grep -q "its resume prompt told it to re-arm first the 4 background task" "$FLEET_STATE/inbox/DECIDE.jsonl"
 
 # ---- (3) controls: an idle desk (no background task) gets no resume prompt; `shell` with nothing live in the
 # transcript keeps the hand re-arm note. The transcript holds a load of the current desk skill, so the #970 check

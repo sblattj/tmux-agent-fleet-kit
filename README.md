@@ -1652,7 +1652,8 @@ names the host.
   shows `keep-pr-loop`, and `fleet park` refuses it without `--force`. Once its goal ends on GOAL WAIT it is parked, and
   an answer or a wake reopens it. WATCH wakes the loop lane on any event for its PR.
 - A Claude worker with a background command still running (a test, a CI watch) is not parked either, since ending its
-  session kills the command (#390): `fleet tick` shows `keep-shell`, and `fleet park` refuses it without `--force`.
+  session kills the command (#390): `fleet tick` shows `keep-shell`, and `fleet park` refuses it without `--force` and
+  says which command runs, also in the middle of a turn and for a command that Claude moved to the background itself (#1096).
 - The PR poller (#450) is run by `fleet schedule` (above) once that runs and `watch.json` exists. While WATCH is in the roster
   and not retired, nothing in the kit starts it and the WATCH sweep goes on as before.
   `fleet pr-loop poll once` checks the registered PRs that have a lane, in the repos your watch config accepts, and `poll run` checks again 180 seconds after each pass

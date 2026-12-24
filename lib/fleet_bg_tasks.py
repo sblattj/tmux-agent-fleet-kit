@@ -5,8 +5,10 @@
 or a background shell) dies with the old pane, and Claude's sessions/<pid>.json only says `status: shell` (idle with a
 background task): it never names the task. The transcript does:
 
-  - the start: an assistant record's `tool_use` named Monitor, or Bash with `run_in_background: true`, with its exact input;
-  - the task id: the matching `tool_result` says "Monitor started (task X" or "running in background with ID: X";
+  - the start: an assistant record's `tool_use` named Monitor, or Bash, with its exact input;
+  - the task id: the matching `tool_result` says "Monitor started (task X" or "running in background with ID: X", or its
+    record's `toolUseResult` has `backgroundTaskId`. Only that field counts for a Bash call without `run_in_background:
+    true` (#1096: Claude moved the command to the background itself), since its text is whatever the command printed;
   - the end: a `<task-notification>` block (in a user or queue-operation record; one block can name several
     `<task-id>`s) with `<status>completed|failed|killed|stopped</status>` or a `[Monitor expired after` event, or a
     TaskStop / KillShell / KillBash call naming the task. Some ends leave no marker (a stop from the UI, a Monitor
@@ -15,6 +17,8 @@ background task): it never names the task. The transcript does:
 A task started before --since (the current pane's launch time: anything older died with an earlier pane) never counts.
 
   fleet_bg_tasks.py live --transcript F [--since ISO] [--now EPOCH]   JSON list of still-running tasks, oldest first
+  fleet_bg_tasks.py names --transcript F [--since ISO] [--shells]     the same as one line, `Bash DESCRIPTION; ...`, empty
+                                                                      when none; --shells leaves the Monitors out
   fleet_bg_tasks.py prompt --spec F --desk D                          the resume prompt that re-arms them
 
 Each task: {tool: Monitor|Bash, task_id, started, description, command, input}. Identical inputs are listed once.
@@ -64,7 +68,6 @@ def result_text(c):
 def live(path, since=None, now=None):
     now = time.time() if now is None else now
     starts = {}   # tool_use id -> start record
-    ids = {}      # task id -> tool_use id
     ended = set()
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -84,18 +87,22 @@ def live(path, since=None, now=None):
                     if c.get("type") == "tool_use" and e.get("type") == "assistant":
                         inp = c.get("input") if isinstance(c.get("input"), dict) else {}
                         name = c.get("name")
-                        if name == "Monitor" or (name == "Bash" and inp.get("run_in_background") is True):
+                        if name in ("Monitor", "Bash"):
                             starts[c.get("id")] = {"tool": name, "started": e.get("timestamp"), "input": inp}
                         elif name in STOP_TOOLS:
                             t = inp.get("task_id") or inp.get("shell_id") or inp.get("bash_id")
                             if t:
                                 ended.add(t)
                     elif c.get("type") == "tool_result" and e.get("type") == "user" and c.get("tool_use_id") in starts and not c.get("is_error"):
-                        m = STARTED.search(result_text(c.get("content")))
-                        if m:
-                            tid = m.group(1) or m.group(2)
-                            ids[tid] = c.get("tool_use_id")
-                            starts[c.get("tool_use_id")]["task_id"] = tid
+                        rec, res = starts[c.get("tool_use_id")], e.get("toolUseResult")
+                        tid = res.get("backgroundTaskId") if isinstance(res, dict) else None
+                        if not tid and (rec["tool"] == "Monitor" or rec["input"].get("run_in_background") is True):
+                            m = STARTED.search(result_text(c.get("content")))
+                            tid = (m.group(1) or m.group(2)) if m else None
+                        if tid:
+                            rec["task_id"] = tid
+                        else:
+                            del starts[c.get("tool_use_id")]
             for s in strings(e):
                 if "<task-notification>" not in s:
                     continue
@@ -126,6 +133,10 @@ def live(path, since=None, now=None):
     return out
 
 
+def names(tasks):
+    return "; ".join("%s %s" % (t["tool"], " ".join(str(t["description"] or t["command"]).split())[:80]) for t in tasks)
+
+
 def prompt(tasks, desk):
     mons = [t for t in tasks if t["tool"] == "Monitor"]
     shells = [t for t in tasks if t["tool"] != "Monitor"]
@@ -153,6 +164,10 @@ def main(argv):
     a.add_argument("--transcript", required=True)
     a.add_argument("--since")
     a.add_argument("--now", type=float)
+    n = sub.add_parser("names")
+    n.add_argument("--transcript", required=True)
+    n.add_argument("--since")
+    n.add_argument("--shells", action="store_true")
     b = sub.add_parser("prompt")
     b.add_argument("--spec", required=True)
     b.add_argument("--desk", required=True)
@@ -160,6 +175,8 @@ def main(argv):
     if o.cmd == "live":
         json.dump(live(o.transcript, o.since, o.now), sys.stdout, ensure_ascii=False, indent=1)
         sys.stdout.write("\n")
+    elif o.cmd == "names":
+        print(names([t for t in live(o.transcript, o.since) if t["tool"] != "Monitor" or not o.shells]))
     else:
         with open(o.spec, encoding="utf-8") as f:
             spec = json.load(f)

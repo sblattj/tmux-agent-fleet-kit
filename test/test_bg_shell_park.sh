@@ -3,6 +3,8 @@
 # parked: ending the session kills the command. `fleet tick` shows keep-shell, `fleet park` refuses without --force,
 # `fleet cleanup` does not list it as quiet, and `fleet night` leaves such a loop lane up. Controls: the same lane with
 # status idle is parked as before, a dead pane's leftover `shell` file counts for nothing, and a desk is not affected.
+# Issue #1096: the refusal says what runs, and a command Claude moved to the background itself (its records carry
+# backgroundTaskId, not run_in_background) also holds a lane that is in the middle of a turn, where the status is `busy`.
 # Private tmux server, temp state and homes. Exit 1 on any FAIL.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -37,6 +39,20 @@ tm -f /dev/null new-session -d -s "$FLEET_TMUX_SESSION" -n home -c "$T" || { ech
 sess() { printf '{"pid":%s,"sessionId":"%s","status":"%s","statusUpdatedAt":1000}\n' "$1" "$(uid "$1")" "$2" > "$FLEET_CLAUDE_HOME/sessions/$1.json"; }
 act() { field "$1" action; }
 lstat() { jq -r --arg n "$1" '.[$n].status // "live"' "$FLEET_STATE/roster.json"; }
+busy() { # N: a turn runs; only a live process's file says so, and this test is one
+  printf '{"pid":%s,"sessionId":"%s","status":"busy","statusUpdatedAt":1000}\n' "$$" "$(uid "$1")" > "$FLEET_CLAUDE_HOME/sessions/$1.json"
+}
+bgrec() { # N id description [purpose]: a Bash call of lane N that now runs in the background, moved there by Claude
+  local f ts; f=$FLEET_CLAUDE_HOME/projects/slug/$(uid "$1").jsonl; ts=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+  jq -cn --arg i "toolu_$2" --arg ts "$ts" --arg d "$3" --argjson p "$([ "${4:-}" = purpose ] && echo '{"run_in_background":true}' || echo '{}')" \
+    '{type:"assistant",timestamp:$ts,message:{role:"assistant",content:[{type:"tool_use",id:$i,name:"Bash",input:({command:"sleep 900",description:$d}+$p)}]}}' >> "$f"
+  jq -cn --arg i "toolu_$2" --arg t "$2" --arg ts "$ts" --arg x "$([ "${4:-}" = purpose ] && echo "Command running in background with ID: $2. Output is being written to: /tmp/x" || echo "Command was moved to the background (ID: $2) after running for 2s. Output is being written to: /tmp/x")" \
+    '{type:"user",timestamp:$ts,message:{role:"user",content:[{type:"tool_result",tool_use_id:$i,content:$x}]},toolUseResult:{stdout:"",backgroundTaskId:$t,backgroundOutputPath:"/tmp/x"}}' >> "$f"
+}
+bgend() { # N id: its end, as Claude queues it while a turn runs
+  jq -cn --arg t "$2" '{type:"queue-operation",operation:"enqueue",content:("<task-notification>\n<task-id>"+$t+"</task-id>\n<status>completed</status>\n</task-notification>")}' \
+    >> "$FLEET_CLAUDE_HOME/projects/slug/$(uid "$1").jsonl"
+}
 alive() { tm list-panes -a -F '#{pane_id}' | grep -qx "$1"; }
 
 reset_state
@@ -65,6 +81,32 @@ eq "park --force parks it" "0 parked" "$rc $(lstat w9)"
 cfix claude-achieved "$(uid 3)"; p3=$(mkwin w3); addlane w3 claude worker "$(uid 3)" "$p3"; sess 3 idle
 out=$("$LC" park w3 --no-compact 2>&1); rc=$?
 eq "control: an idle worker is parked without --force" "0 parked" "$rc $(lstat w3)"
+
+# ---- #1096: a command Claude moved to the background
+cfix claude-achieved "$(uid 10)"; p10=$(mkwin m10); addlane m10 claude worker "$(uid 10)" "$p10"; sess 10 shell
+bgrec 10 bmoved10 "Run the long suite"
+out=$("$LC" park m10 --no-compact 2>&1); rc=$?
+eq "park refuses an idle worker whose moved command still runs" "1 live" "$rc $(lstat m10)"
+t "and says which command" has "$out" "Run the long suite" || printf '    %s\n' "$out"
+busy 10
+out=$("$LC" park m10 --no-compact 2>&1); rc=$?
+eq "park refuses it in the middle of a turn too" "1 live" "$rc $(lstat m10)"
+t "and says which command there too" has "$out" "Run the long suite" || printf '    %s\n' "$out"
+t "the pane is still up" alive "$p10"
+bgend 10 bmoved10
+out=$("$LC" park m10 --no-compact 2>&1); rc=$?
+eq "control: once it ended, the same lane parks as before" "0 parked" "$rc $(lstat m10)" || printf '    %s\n' "$out"
+cfix claude-achieved "$(uid 11)"; p11=$(mkwin m11); addlane m11 claude worker "$(uid 11)" "$p11"; busy 11
+bgrec 11 bpurp11 "Watch the build" purpose
+out=$("$LC" park m11 --no-compact 2>&1); rc=$?
+eq "one started in the background on purpose holds a turn the same way" "1 live" "$rc $(lstat m11)"
+t "and is named" has "$out" "Watch the build" || printf '    %s\n' "$out"
+sess 11 idle
+out=$("$LC" park m11 --no-compact 2>&1); rc=$?
+eq "control: at an idle prompt Claude runs nothing, whatever the transcript lacks" "0 parked" "$rc $(lstat m11)"
+cfix claude-achieved "$(uid 12)"; p12=$(mkwin m12); addlane m12 claude worker "$(uid 12)" "$p12"; busy 12; bgrec 12 bmoved12 "Forced one"
+out=$("$LC" park m12 --no-compact --force 2>&1); rc=$?
+eq "park --force parks it in a turn too" "0 parked" "$rc $(lstat m12)"
 
 # ---- cleanup's quiet list (workers with no goal)
 for i in 4 5; do
