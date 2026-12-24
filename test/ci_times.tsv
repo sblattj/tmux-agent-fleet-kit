@@ -471,6 +471,7 @@ test_side_watch.py	18.4
 test_skill_local.sh	7.2
 test_stale.py	4.6
 test_status_label.sh	10.8
+test_stop_help.py	1.2
 test_subject_hosts.py	99.1
 test_subject_jira.py	7.0
 test_subject_issue.py	20.3

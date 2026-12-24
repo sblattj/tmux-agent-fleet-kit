@@ -5,6 +5,7 @@
 ### Added
 
 - `fleet table note ID "text"` adds a note to a tabled call or work item without resuming it (#1072). Every earlier note stays, with its time and author. The return time or event is left alone and nobody is woken. A note is not an answer. The notes show in `fleet table ls`, in the return message, on the card when the item comes back (`ll`, `decisions queue` and the web page). The notes of an item still tabled travel with `fleet export`. DECIDE or the human notes a call; a lane notes its own work, ROUTE and the human anyone's. An unknown, returned, dropped or answered id is refused with the reason, and `fleet table call Qn --note` on a tabled call names the new command. A cut queue card with no options keeps its question.
+- `fleet help stopping`: one page that compares every way to stop or quiet the fleet: what each command closes, whether it compacts first, whether conversations are kept, what still wakes a session, how to undo it and who may run it, after "I want to..." rows for the common cases. The README carries the same table. A test fails when a listed command goes away or a new stopping command has no row (refs #1074).
 
 ### Changed
 

@@ -49,6 +49,7 @@
 #   fleet status-label [FORMAT|--reset]                 the fleet session's status-left: save FORMAT to $FLEET_STATE/status-label and apply it
 #                                                       (session scope, length auto-sized); --reset unsets it; no argument shows saved and live;
 #                                                       FLEET_STATUS_LABEL overrides the file
+#   fleet help stopping                                 every way to stop or quiet the fleet, side by side (#1074)
 #   fleet stop <name> [--keep-sides]                    kill that lane's pane; its running side runs are killed first
 #                                                       (or kept as status=orphan with --keep-sides)
 #   fleet send <to> <text>|--file PATH|-                 message a lane (reopens it if parked); - reads stdin
@@ -4296,6 +4297,7 @@ case $sub in
     v=$(git -C "$ROOT" describe --tags --match 'v[0-9]*' 2>/dev/null || true)
     [ -n "$v" ] || { [ -f "$ROOT/VERSION" ] && v=v$(tr -d ' \n' < "$ROOT/VERSION"); }
     echo "${v:-unknown}" ;;
-  -h|--help|help) [ "${1:-}" != restore ] || exec bash "$BINDIR/fleet-lifecycle" restore --help; usage ;;
+  -h|--help|help) [ "${1:-}" != restore ] || exec bash "$BINDIR/fleet-lifecycle" restore --help
+    [ "${1:-}" != stopping ] || exec python3 "$ROOT/lib/fleet_stop_help.py"; usage ;;  # issue #1074
   *) usage ;;
 esac
