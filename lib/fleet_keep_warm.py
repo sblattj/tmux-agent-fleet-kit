@@ -305,19 +305,23 @@ def forget_row(pid):
 
 def end_leftover():
     """The copy of a run that was killed before it could end it. Called under the lock, so no run owns it any more."""
+    if not os.path.exists(state("copy.json")):
+        return
     left = cl.read_json(state("copy.json"))
+    os.unlink(state("copy.json"))
     d, pid = left.get("dir"), left.get("pid")
     if not isinstance(d, str) or not os.path.basename(d).startswith("keep-warm."):
         return
     got = holder.procargs(pid) if isinstance(pid, int) else None
-    if got and any(a.startswith(d + os.sep) for a in got[0]):  # still that copy, not a later process with its pid
+    ours = bool(got) and any(a.startswith(d + os.sep) for a in got[0])
+    if ours:  # still that copy, not a later process with its pid
         try:
             os.killpg(pid, signal.SIGKILL)
         except OSError:
             pass
+    if isinstance(pid, int) and (got is None or ours):
         forget_row(pid)
     shutil.rmtree(d, ignore_errors=True)
-    os.unlink(state("copy.json"))
 
 
 def run_copy(sid, how):
@@ -536,9 +540,8 @@ def ping(name, limits):
     write_record(name, rec)  # before it starts: a run that dies half way is not tried again
     tokens, hit, why = {"in": 0, "read": 0, "write": 0, "out": 0}, False, UNFINISHED
     try:
-        doc, why = run_copy(sid, got["how"])
-        if doc is not None:
-            tokens, hit, why = judge(doc, got["context"])
+        doc, failed = run_copy(sid, got["how"])
+        tokens, hit, why = judge(doc, got["context"]) if doc is not None else (tokens, False, failed)
     finally:  # also when this run is told to end meanwhile
         rec.update(bad=why or None, warm=began if hit else got["warm"])
         write_record(name, rec)
@@ -593,20 +596,28 @@ def sessions():
 
 
 def alone(step, name, *rest, **named):
-    """One session's trouble is not the others'."""
+    """One session's trouble is not the others'. It is logged once, not every 2 minutes, until the step works again."""
+    got = why = None
     try:
-        return step(name, *rest, **named)
+        got = step(name, *rest, **named)
     except Exception as e:  # noqa: BLE001
-        why, last = "%s: %s" % (type(e).__name__, str(e)[:200]), cl.read_json(state("errors.json"))
-        if last.get(name) != why:  # once, not every 2 minutes
-            os.makedirs(state(), exist_ok=True)
-            mesh._atomic_write(state("errors.json"), json.dumps(dict(last, **{name: why})) + "\n")
+        why = "%s: %s" % (type(e).__name__, str(e)[:200])
+    last, key = cl.read_json(state("errors.json")), "%s %s" % (name, getattr(step, "__name__", "step"))
+    if last.get(key) != why:
+        os.makedirs(state(), exist_ok=True)
+        mesh._atomic_write(state("errors.json"), json.dumps(dict(last, **{key: why})) + "\n")
+        if why:
             mesh.log("keep-warm %s: %s" % (name, why))
-        return None
+    return got
+
+
+def wanted():
+    """Whether a run has something to do. fleet_schedule.wanted() asks the same."""
+    return bool(roles.keep_warm_roles()) or os.path.exists(state("copy.json"))  # a killed run left its copy behind
 
 
 def tick():
-    end_leftover()
+    end_leftover()  # first: also when nothing is kept warm any more
     rows = [r for r in sessions() if r[2]]
     if not rows or mesh.paused() or ic.fleet_wide():
         return 0
@@ -705,7 +716,7 @@ def main(argv):
     if os.environ.get("FLEET_ROLE", "") not in ("", "route"):
         print("FAIL keep-warm tick: only the schedule, ROUTE or the human does that", file=sys.stderr)
         return 1
-    if not roles.keep_warm_roles():
+    if not wanted():
         return 0
     for sig in (signal.SIGTERM, signal.SIGHUP):  # the schedule's time limit, or a closed terminal: take the copy along
         signal.signal(sig, lambda n, _: sys.exit(128 + n))

@@ -340,6 +340,34 @@ class Pings(Case):
         self.assertLess(time.time() - began, 20)
         os.kill(self.copies()[0]["child"], signal.SIGKILL)
 
+    def test_a_leftover_is_ended_after_keep_warm_was_switched_off(self):
+        self.ready()
+        self.steer("answer.json", {"do": "hang"})
+        p = subprocess.Popen([sys.executable, os.path.join(KIT, "lib", "fleet_keep_warm.py"), "tick"], env=dict(os.environ),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.wait(lambda: self.copies() and self.rows(), "the copy")
+        p.kill()
+        p.wait(20)
+        self.setting("")
+        self.assertTrue(sch.wanted("keep-warm"))
+        self.assertEqual(self.cmd("tick"), (0, ""))
+        self.gone(self.copies()[0]["pid"])
+        self.assertEqual((os.listdir(os.environ["TMPDIR"]), self.rows()), ([], []))
+        self.assertFalse(sch.wanted("keep-warm"))
+
+    def test_a_leftover_that_died_by_itself(self):
+        d = os.path.join(os.environ["TMPDIR"], "keep-warm.old")
+        os.makedirs(d)
+        p = subprocess.Popen(["true"])
+        p.wait()
+        row = os.path.join(self.box.root, "claude", "sessions", "%d.json" % p.pid)
+        os.makedirs(os.path.dirname(row), exist_ok=True)
+        with open(row, "w") as fh:
+            fh.write("{}")
+        self.put("keep-warm/copy.json", {"dir": d, "pid": p.pid})
+        kw.end_leftover()
+        self.assertEqual((os.path.exists(row), os.path.exists(d)), (False, False))
+
     def test_a_leftover_whose_pid_is_another_process_now(self):
         self.ready()
         other = subprocess.Popen(["sleep", "60"], start_new_session=True)
@@ -430,11 +458,16 @@ class Pings(Case):
             if name == "a-odd":
                 raise TypeError("odd")
             return real(name, *a, **k)
+        odd.__name__ = real.__name__
         with mock.patch.object(kw, "why_not", odd), contextlib.redirect_stdout(io.StringIO()) as out:
             kw.tick()
             kw.tick()
-        self.assertIn("b-fine: kept warm", out.getvalue())
-        self.assertEqual(self.fleet_log().count("a-odd: TypeError: odd"), 1)
+            self.assertIn("b-fine: kept warm", out.getvalue())
+            self.assertEqual(self.fleet_log().count("a-odd: TypeError: odd"), 1)
+            with mock.patch.object(kw, "why_not", real):
+                kw.tick()  # it works again
+            kw.tick()
+        self.assertEqual(self.fleet_log().count("a-odd: TypeError: odd"), 2)
 
 
 class Skips(Case):

@@ -857,7 +857,7 @@ Tried on real sessions of Claude, Codex, agy and OpenCode v1: each kept its goal
 
 ### Keep warm
 
-Claude's prompt cache holds a conversation for an hour. A desk that wakes after a longer quiet spell writes its whole context again, which costs about 40 times what reading it from the cache does. Keep-warm reads the cache once more before the hour is over, so that the next turn finds it. Off by default; name each role to switch it on (#1076):
+Claude's prompt cache holds a conversation for about an hour. A desk that wakes after a longer quiet spell writes its whole context again, which costs about 40 times what reading it from the cache does. Keep-warm reads the cache once more before the hour is over, so that the next turn finds it. Off by default; name each role to switch it on (#1076):
 
 ```toml
 [keep_warm]
@@ -883,9 +883,18 @@ decide = 6               # at most this many in a row; the kit's default is 6 fo
 - it was started with a flag this version does not know
 - Codex, OpenCode, Kiro and agy sessions: nobody has shown yet that their caches can be kept from outside
 
-`fleet keep-warm` shows the pings of each session, what they cost and the reloads they avoided; `fleet burn` does not count them, since a copy leaves no transcript. `fleet keep-warm --dry-run [--json]` lists every session as `PING NAME`, or `skip NAME` with the reason, and starts nothing. Each ping, and each new reason for a skip, is in `$FLEET_STATE/log/fleet.log`.
+A model picked with the picker's shortcut leaves no trace but a line on the screen. Once that line has scrolled away with no new answer, the pings go on and keep the old model's cache: they cost their few tokens and save nothing.
+
+`fleet keep-warm` shows the pings of each session, what they cost and the reloads they avoided. That last number is an estimate: it counts every return after more than an hour that still found the cache, and now and then a cache outlives the hour without a ping. `fleet burn` does not count the pings, since a copy leaves no transcript. `fleet keep-warm --dry-run [--json]` lists every session as `PING NAME`, or `skip NAME` with the reason, and starts nothing. Each ping, and each new reason for a skip, is in `$FLEET_STATE/log/fleet.log`.
 
 With [idle compaction](#idle-compaction) on for the same role, a session that is kept warm is compacted only once its pings are used up (with `50m` and 6 in a row, about 5 hours later than without). One that keep-warm skips is compacted as before.
+
+**What was measured (#1076), and what only follows from it:**
+
+- Measured, in 28 days of one machine's transcripts, with the same model and Claude version and no ping: after 55 to 60 quiet minutes 90 of 91 conversations still had their cache, after 62 to 120 minutes 1 of 328.
+- Measured, on real sessions: a ping read the whole conversation from the cache, and a message 70 minutes after the last turn, with one ping at 50, did too.
+- Follows: that a longer row of pings, up to the most you set, carries the cache on in the same way.
+- Tested against a stand-in for Claude only: the skip after another account signed in.
 
 ### Compaction loop
 

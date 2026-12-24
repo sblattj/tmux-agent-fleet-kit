@@ -460,8 +460,11 @@ def poll_is_set_up():
 
 
 def wanted(job):
-    """Issues #1062, #1076: idle-compact and keep-warm exist only while roles.toml names a role for them."""
+    """Issues #1062, #1076: idle-compact and keep-warm exist only while roles.toml names a role for them. keep-warm runs
+    once more when a killed run left its copy behind."""
     if job not in ("idle-compact", "keep-warm"):
+        return True
+    if job == "keep-warm" and os.path.exists(os.path.join(mesh.state_dir(), "keep-warm", "copy.json")):
         return True
     import fleet_roles
     return bool(fleet_roles.idle_compact_roles() if job == "idle-compact" else fleet_roles.keep_warm_roles())
