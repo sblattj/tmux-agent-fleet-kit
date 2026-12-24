@@ -97,27 +97,45 @@ _EMAIL = re.compile(r"([A-Za-z0-9._%+*•·-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
 SAID_MAX = 160  # of the CLI's own line in a failure reason (#1084)
 TAIL_MAX = 20000
 DROPPED = "its last line was dropped: it could hold a secret"
+_ROW = re.compile(r"\x1b\[[\d;]*[HfBEd]")  # a TUI starts another row here
+_CURSOR = re.compile(r"\x1b\[\d*[CG]")  # and moves the cursor where a space would be
 _ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b.")
-_CURSOR = re.compile(r"\x1b\[\d*[CG]")  # a TUI moves the cursor where a space would be
-_PROMPT = re.compile(r"^.*Paste code here[^>]*>")
-_ERRWORD = re.compile(r"error|fail|invalid|denied|expired|unable|could not|cannot|refused|timed? ?out", re.I)
+_PROMPT = re.compile(r"Paste code here[^>\r\n]*>")
+_NOISE = re.compile(r"at .*[:)]\d*\)?$|\"?\w+\"?: (true|false),?$")  # a stack frame, a flag in an error dump
+_ERRWORD = re.compile(r"error|fail|invalid|denied|expired|reject|forbidden|unauthori|unable|could not|cannot|refused|"
+                      r"timed? ?out|status( code)? \d{3}|(?-i:\bE[A-Z]{4,})", re.I)
+# errnos and error codes (ERR_X, ECONNRESET, invalid_grant): why it failed, never a secret
+_CONSTANT = re.compile(r"(E[A-Z]{3,}|[A-Z]+(_[A-Z0-9]+)+|[a-z]+(_[a-z]+)+)[.,:;]?$")
+_KEYWORD = r"(?:token|secret|state|key|password|verifier|challenge|authorization|cookie|session)"
 _MASKS = [(re.compile(p, re.I), to) for p, to in (
-    (r"\b[a-z][a-z0-9+.-]*://[^\s\"'<>]*[?#@][^\s\"'<>]*", "[url]"),
-    (r"[?&#][\w%.-]+=[^\s\"'<>]+", "[query]"),
-    (r"[^\s<>()\[\]\"',;:=]+(?:@|%40)[a-z0-9.-]+\.[a-z]{2,}", "[email]"),
+    (r"\b[a-z][a-z0-9+.-]*://[^\s?#@]*[?#@]\S*", "[url]"),
+    (r"\?[^\s?]{4,}", "[query]"),
+    (r"[&#][\w%.-]+=\S*", "[query]"),
     (r"\b(bearer|basic)\s+[^\s\"']{8,}", r"\1 [hidden]"),
-    (r"((?:token|secret|state|key|password|verifier|challenge|authorization|cookie|session)[\"']?\s*[:=]\s*[\"']?)"
-     r"[^\s\"',;{}\[\]]{8,}", r"\1[hidden]"),
     (r"\b(?:sk|gh[pousr]|xox[abposr])[-_][^\s\"']{6,}", "[hidden]"),
+    (r"\b(" + _KEYWORD + r"\s+)(?=[^\s\"']*\d)(?=[^\s\"']*[a-z])[^\s\"']{8,}", r"\1[hidden]"),
 )]
+_VALUE = re.compile(r"(" + _KEYWORD + r"[\"']?\s*[:=]\s*[\"']?)([^\s\"',;{}\[\]]{6,})", re.I)
 _RUN = re.compile(r"[A-Za-z0-9_+=~%-]{16,}")
+_SLASHED = re.compile(r"(?<![\w.:/-])[A-Za-z0-9+=]+(/[A-Za-z0-9+=]+)+(?![\w.-])")
 
 
 def _opaque(m):
-    """A long run that reads like a token or an id, not like words."""
+    """A long run that reads like a token or an id, not like words or an error code."""
     s = m.group(0)
+    if _CONSTANT.match(s):
+        return s
     mixed = len(s) >= 20 and re.search(r"[a-z]", s) and re.search(r"[A-Z]", s)
     return "[hidden]" if mixed or len(s) >= 32 or re.search(r"\d", s) else s
+
+
+def _slashed(m):
+    s = m.group(0)
+    return "[hidden]" if len(s) >= 24 and all(re.search(c, s) for c in (r"\d", r"[a-z]", r"[A-Z]")) else s
+
+
+def _squash(text):
+    return re.sub(r"[^A-Za-z0-9]", "", text).lower()
 
 
 def last_error(text, code=""):
@@ -126,31 +144,42 @@ def last_error(text, code=""):
     line. dropped: there was a line, but it could still hold a secret."""
     code = code or ""
     parts = sorted({p for p in [code] + code.split("#") if p}, key=len, reverse=True)
-    text = _ESCAPE.sub("", _CURSOR.sub(" ", text or ""))
+    text = _ESCAPE.sub("", _CURSOR.sub(" ", _ROW.sub("\n", text or "")))
+    rubbed = 1
+    while rubbed:  # a backspace takes back the character before it
+        text, rubbed = re.subn(r"[^\x08\r\n]\x08", "", text)
+    text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), text)
+    text = re.sub(r"\\+([\"'])", r"\1", text)  # JSON inside JSON
     found = []
-    for raw in re.split(r"[\r\n]+", text):
+    for raw in re.split(r"[\r\n]+", _PROMPT.sub("\n", text)):
         line = "".join(c for c in raw.replace("\t", " ") if not unicodedata.category(c).startswith("C"))
-        line = " ".join(_PROMPT.sub("", line).split())
-        bare = line.replace(" ", "")
-        if code and bare and bare in code:  # part of the echo
+        line = " ".join(line.split())
+        bare = _squash(line)
+        if not bare or _NOISE.match(line) or (code and bare in _squash(code)):  # the last: part of the echo
             continue
-        if re.match(r"[*•·]{4,}[\w#-]{0,8}$", bare):  # a masked echo
+        if re.match(r"[*•·]{4,}[\w#-]{0,8}$", line):  # a masked echo
             continue
         for p in parts:
             line = line.replace(p, "[code]")
-        if re.search(r"[^\W_]", line.replace("[code]", "")):
+        rest = line.replace("[code]", "")
+        if _squash(rest) and ("[code]" not in line or _ERRWORD.search(rest)):
             found.append(line)
     if not found:
         return "", False
-    line = next((ln for ln in reversed(found) if _ERRWORD.search(ln)), found[-1])
-    squashed = line.replace("[code]", " ").replace(" ", "").lower()
-    for p in parts:  # a piece of the code that the whole-part replace missed: cut off, spaced out, recased
-        n = min(len(p), 8)
-        if n >= 4 and any(p[i:i + n].lower() in squashed for i in range(len(p) - n + 1)):
+    errors = [ln for ln in found if _ERRWORD.search(ln)]
+    said = [ln for ln in found if re.match(r"\"(message|error_description)\"\s*:", ln)]  # a JSON body's own words
+    line = (said or errors or found)[-1]
+    squashed = _squash(line.replace("[code]", " "))
+    for p in (_squash(p) for p in code.split("#")):  # a piece of the code: cut off, spaced out, punctuated, recased
+        n = min(len(p), 6)
+        if n >= 4 and any(p[i:i + n] in squashed for i in range(len(p) - n + 1)):
             return "", True
+    # whole words with an @: no address pattern knows every shape of one
+    line = " ".join("[email]" if "@" in w or "%40" in w else w for w in line.split(" "))
     for pattern, to in _MASKS:
         line = pattern.sub(to, line)
-    line = _RUN.sub(_opaque, line)
+    line = _VALUE.sub(lambda m: m.group(0) if _CONSTANT.match(m.group(2)) or re.match(r"[a-z]+[.,:;]?$", m.group(2)) else m.group(1) + "[hidden]", line)
+    line = _SLASHED.sub(_slashed, _RUN.sub(_opaque, line))
     if A.is_secret(line):
         return "", True
     return line if len(line) <= SAID_MAX else line[:SAID_MAX - 3] + "...", False
@@ -426,8 +455,9 @@ class _Login:
         self.cut = self.cut or len(self.tail) + len(text) > TAIL_MAX
         self.tail = (self.tail + text)[-TAIL_MAX:]
 
-    def mark(self):
-        self.tail, self.cut = "", False
+    def mark(self, partial=False):
+        """Forget what was printed so far. partial: the line being printed goes too."""
+        self.tail, self.cut = "", partial
 
     def drain(self, quiet=0.0):
         """Read what is waiting on the pty, until nothing comes for `quiet` seconds (a second at most). On macOS a CLI
@@ -610,7 +640,7 @@ def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
         if not url_ok(url):
             note = "the authorize URL's host %s is not on the allowlist" % (urllib.parse.urlsplit(url).hostname or "?")
             return 1, {"result": "failed", "reason": note}
-        cli.mark()  # the URL and what came before it are no reason for a later failure
+        cli.mark(partial=True)  # the URL, any of it still to come and what was before are no reason for a failure
         env = {"FLEET_AUTH_CLAUDE_URL": url, "FLEET_AUTH_STEP_DIR": sdir}
         opened = True
         w = _step(argv, "whoami", env, stop=stop)

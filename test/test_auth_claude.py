@@ -452,6 +452,60 @@ class ClaudeLoginCase(unittest.TestCase):
             for bad in ("abcdefgh", "444455556666", "carol"):
                 self.assertNotIn(bad, line, secret)
 
+    def test_no_shape_of_the_line_lets_a_secret_through(self):
+        c = load_kit().claude
+        left, right = WRONG.split("#")
+        pieces = [left[i:i + 6] for i in range(len(left) - 5)] + [right[i:i + 6] for i in range(len(right) - 5)]
+        for text in ("".join(ch + "\b*" for ch in WRONG),
+                     "error: bad " + "-".join(left[i:i + 4] for i in range(0, len(left), 4)),
+                     "error: bad " + ".".join(left[i:i + 3] for i in range(0, len(left), 3)),
+                     "error: invalid code %s\u2026%s" % (left[:7], right[-7:]),
+                     "\u2502 %s \u2502\r\n\u2502 %s \u2502" % (left, right[-7:])):
+            line, _ = c.last_error(text, WRONG)
+            self.assertEqual([p for p in pieces if p in line], [], (text, line))
+        for text, bad in ((r'{"message":"{\"password\":\"hunter2xy\"}"}', "hunter2"),
+                          (r'Error {\"refresh_token\":\"abCD1234efGH\"}', "abCD1234"),
+                          ("Error: denied for carol.danvers@exam\u2026", "carol"),
+                          ("Error: denied for carol.danvers@\r\nexample.com", "carol"),
+                          ("Error: denied for carol@b\u00fccher.de", "carol"),
+                          (r"Error: denied for carol\u0040example.net", "carol"),
+                          ("Error: denied for carol@corp", "carol"),
+                          ("Error: denied for miles.o'brien@example.com", "miles"),
+                          ("Error: denied for carol=work@example.com", "carol"),
+                          ("error at https://example.com/cb?code='abc123XY'", "abc123"),
+                          ("Error: bad redirect /cb?code='abc123XY'", "abc123"),
+                          ("Error: GET /magic?Ab12cd34ef failed", "Ab12cd"),
+                          ("Error: rejected ab12CD34ef/GH56ij78KL/mn90OP12qr", "GH56ij"),
+                          ("Error: invalid access token abCD1234efGH", "abCD1234")):
+            line, _ = c.last_error(text, WRONG)
+            self.assertNotIn(bad, line, (text, line))
+
+    def test_the_line_still_says_why(self):
+        c = load_kit().claude
+        for text, want in (
+                ("Login rejected by server (403)\r\nEnter code: " + WRONG, "Login rejected by server (403)"),
+                ("AxiosError: Request failed with status code 403\r\n  isAxiosError: true,",
+                 "AxiosError: Request failed with status code 403"),
+                ("Error: connect ECONNRESET\r\n    at AxiosError.from (file.js:1:2)", "Error: connect ECONNRESET"),
+                ('{\r\n "type": "permission_error",\r\n "message": "Organization disabled"\r\n}\r\n'
+                 ' "type": "permission_error"', '"message": "Organization disabled"'),
+                ("Error: UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "Error: UNABLE_TO_GET_ISSUER_CERT_LOCALLY"),
+                ("Error: ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION", "Error: ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION"),
+                ("Failed to exchange token: ECONNREFUSED 127.0.0.1:443",
+                 "Failed to exchange token: ECONNREFUSED 127.0.0.1:443"),
+                ("OAuth error: invalid_grant", "OAuth error: invalid_grant"),
+                ("Error fetching token: getaddrinfo ENOTFOUND", "Error fetching token: getaddrinfo ENOTFOUND"),
+                ("OAuth error: status 400\x1b[12;1HPaste code here if prompted > ", "OAuth error: status 400")):
+            self.assertEqual(c.last_error(text, WRONG), (want, False), text)
+
+    def test_the_rest_of_the_url_line_is_no_reason(self):
+        c = load_kit().claude
+        cli = c._Login.__new__(c._Login)
+        cli.drain = lambda quiet=0.0: None
+        cli.mark(partial=True)
+        cli.tail = "4wXy7z\r\n\r\nPaste code here if prompted > "
+        self.assertEqual(c.last_error(cli.said(), ""), ("", False))
+
     # ------------------------------------------------------------ the kit's own parser on the fixture pages
 
     def test_parse_logged_in_on_fixture_pages(self):
