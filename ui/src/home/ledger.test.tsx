@@ -82,8 +82,9 @@ describe("the ledger", () => {
     let n = 0;
     const t = hub({ putAnswer: () => (n++, Promise.reject(new ApiError(409, "stale_version", "Q1 changed"))) });
     await waitFor(() => expect(t.now().on).toBe(true));
-    await expect(act(() => t.now().put(items))).rejects.toThrow("Q1 changed");
-    expect(n).toBe(1);
+    let said = "";
+    await act(async () => void (await t.now().put(items).catch((e: Error) => (said = e.message))));
+    expect([said, n]).toEqual(["stale_version: Q1 changed", 1]);
   });
 
   test("no reply twice: the call stays locked until the hub is read, and is free when the answer never got there", async () => {

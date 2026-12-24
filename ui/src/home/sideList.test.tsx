@@ -29,7 +29,7 @@ const call = (n: number, over: Partial<Call> = {}, f: Partial<CallFacts> = {}): 
 });
 const entry = (over: Partial<AnswerEntry> = {}): AnswerEntry => ({
   id: "e1", state: "waiting", typed: "1b", leavesIn: 8, at: 0, stateAt: null, ago: 1, reason: null, unrecorded: false,
-  items: [{ id: "Q1", letter: "b", text: null, says: "yes, today", version: "v1", summary: "Ship page 1 now?" }] as AnswerEntry["items"], ...over,
+  items: [{ id: "Q1", letter: "b", text: null, says: "yes, today", version: "v1", summary: "Ship page 1 now?", recorded: null }], ...over,
 });
 
 describe("one click and a batch", () => {
@@ -66,7 +66,7 @@ describe("one click and a batch", () => {
 });
 
 test("sections: what needs an answer now on top, then the areas by the alphabet, calls without one last", () => {
-  const list = [call(1, { topic: null }), call(2, { topic: "zoo" }), call(3), call(4, { topic: "zoo" }, { now: "a sign-in waits on it" })];
+  const list = [call(1, { topic: undefined }), call(2, { topic: "zoo" }), call(3), call(4, { topic: "zoo" }, { now: "a sign-in waits on it" })];
   expect(sections(list).map((s) => [s.title, s.calls.map((c) => c.id)])).toEqual([
     ["Needs you now", ["Q4"]], ["Garden shop", ["Q3"]], ["Zoo", ["Q2"]], ["Other", ["Q1"]],
   ]);
