@@ -28,8 +28,6 @@ export interface OpenCallProps {
   desk: string;
   /** what is in the message box now */
   text: string;
-  /** it took the place of the call just answered */
-  movedOn?: boolean;
   boxRef?: Ref<HTMLElement>;
   keys?: Ref<OpenCallKeys>;
   onClose(): void;
@@ -55,7 +53,8 @@ export function OpenCall(p: OpenCallProps): JSX.Element {
 
   // A call that changes while it is open says so, and a click already on its way to the old text does nothing.
   const version = useRef(c.version);
-  const settled = useRef(p.movedOn ? performance.now() : -Infinity);
+  // So does a click or a key that was meant for what stood here before this call opened.
+  const settled = useRef(performance.now());
   const [changed, setChanged] = useState(false);
   useEffect(() => {
     if (version.current === c.version) return;
@@ -65,6 +64,16 @@ export function OpenCall(p: OpenCallProps): JSX.Element {
     setNote(null);
     setArmed(null);
   }, [c.version]);
+  // What a pick does can change under the same text: it went out of date, or now posts.
+  const rules = JSON.stringify([kept, !!c.stale, c.allow, c.facts?.posts, c.facts?.send, c.facts?.alone, c.facts?.joinedWith]);
+  const ruled = useRef(rules);
+  useEffect(() => {
+    if (ruled.current === rules) return;
+    ruled.current = rules;
+    settled.current = performance.now();
+    setArmed(null);
+  }, [rules]);
+  const armedAt = useRef(-Infinity);
 
   const look = lookAt(c);
   const f = c.facts;
@@ -76,14 +85,17 @@ export function OpenCall(p: OpenCallProps): JSX.Element {
   const pick = async (o: CallOption) => {
     if (off) return;
     if (performance.now() - settled.current < CHANGED_MS) {
-      setNote({ text: changed ? "This call just changed. Nothing was sent; read it again." : `This is ${c.id} now. Nothing was sent; press again.`, error: changed });
+      setNote({ text: changed ? "This call just changed. Nothing was sent; read it again." : `${c.id} just opened or changed here. Nothing was sent; press again.`, error: changed });
       return;
     }
     if (cantUndo(c, o.letter) && armed !== o.letter) {
       setArmed(o.letter);
+      armedAt.current = performance.now();
       setNote({ text: `This can't be undone once it goes out. Press ${o.letter} again to send "${optionText(o)}".`, error: true });
       return;
     }
+    // The second press has to be one of its own, not the end of a double-click.
+    if (cantUndo(c, o.letter) && performance.now() - armedAt.current < CHANGED_MS) return;
     setArmed(null);
     setNote(null);
     await answerOnce(c, o.letter, p.post);

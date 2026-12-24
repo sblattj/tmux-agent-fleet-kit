@@ -16,6 +16,8 @@ export function BottomBar(p: {
   /** a snooze or a call brought back, when that came last */
   local: { text: string; error?: boolean; undo?: () => void } | null;
   noWait: boolean;
+  /** a click that was not taken, for a moment */
+  hint?: string | null;
   /** the hub could not be asked about the answers */
   trouble: string | null;
   onUndo(id: string): void;
@@ -23,7 +25,7 @@ export function BottomBar(p: {
 }): JSX.Element {
   const { entry: e, local } = p;
   const waits = e?.state === "waiting";
-  const empty = !e && !local && !p.noWait && !p.trouble;
+  const empty = !p.hint && !e && !local && !p.noWait && !p.trouble;
   return (
     <footer className="bottombar" data-empty={empty || undefined} aria-label="The last thing you did">
       {/* the words only, not the seconds: a reader hears each change once */}
@@ -43,6 +45,7 @@ export function BottomBar(p: {
           Change it
         </button>
       )}
+      {p.hint && <span className="item-warn" role="status">{p.hint}</span>}
       {local?.undo && (
         <button type="button" className="btn" onClick={local.undo}>
           Undo <kbd>u</kbd>

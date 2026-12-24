@@ -24,8 +24,6 @@ export interface ItemViewProps {
   post: Post;
   /** opens the choice of a return time for this call */
   onSnooze(): void;
-  /** it took the place of the call just answered (#1078) */
-  movedOn?: boolean;
   keys?: Ref<OpenCallKeys>;
   onUndo?(entryId: string): void;
   leavesAt?(entryId: string): number | null;

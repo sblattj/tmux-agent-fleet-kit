@@ -25,7 +25,7 @@ import { DecideComposer } from "./centre/DecideComposer";
 import { addressTo, fillDraft } from "./centre/fill";
 import { ItemView } from "./centre/ItemView";
 import { Covered } from "../calls/onScreen";
-import type { Post } from "./answers";
+import { answerOnce, doubtAnswers, type Post } from "./answers";
 import { callKey, draftKey, type Item } from "./item";
 import { Decisions, MOVED_MS } from "./left/Decisions";
 import { Desks } from "./left/Desks";
@@ -45,7 +45,7 @@ import { dotState } from "../shell/status";
 import { BottomBar } from "./BottomBar";
 import { areaName, areaOf, filtering, matches, matchesSnoozed, NO_FILTER, sections, type Filter } from "./callFacts";
 import { askBatch, Batch, type BatchAsk } from "./centre/Batch";
-import type { OpenCallKeys } from "./centre/OpenCall";
+import { CHANGED_MS, type OpenCallKeys } from "./centre/OpenCall";
 import { isUnsure, surelyFailed } from "./centre/sends";
 import { changeWords, idsOf } from "./entryWords";
 import { KeysDialog, useKeys } from "./Keys";
@@ -54,6 +54,7 @@ import { Answered } from "./right/Answered";
 import { oneLine, tokens } from "./right/format";
 import { SnoozedPanel } from "./right/SnoozedPanel";
 import { SnoozeDialog } from "./SnoozeDialog";
+import { useStillClicks } from "./stillClicks";
 import { TopBar } from "./TopBar";
 import "./home.css";
 
@@ -122,7 +123,7 @@ export function withAllow(cards: DecideCard[], calls: CallsState | null): Decide
   return cards.map((c) => {
     const row = c.type === "call" && c.live ? by.get(c.call) : undefined;
     if (c.type !== "call" || !row) return c;
-    return { ...c, ...(row.allow && { allow: row.allow }), ...(row.callLabel && { callLabel: row.callLabel }) };
+    return { ...c, ...(row.allow && { allow: row.allow }), ...(row.callLabel && { callLabel: row.callLabel }), ...(row.facts && { facts: row.facts }) };
   });
 }
 
@@ -189,6 +190,9 @@ export function Home(p: HomeProps): JSX.Element {
     if (ledger.on !== false && call.version) {
       try {
         const e = await toHub([{ id: call.id, ...body, version: call.version, sawStale: !!call.stale }]);
+        // Asked twice after a lost reply, the hub may say how the first one ended.
+        if (e.state === "not-sent") throw new ApiError(409, "not_sent", e.reason ?? "The hub did not send it.");
+        if (e.state === "unsure") throw new ApiError(409, "unsure", e.reason ?? "It may not have arrived.");
         after([call.id]);
         return { ok: true, typed: e.typed, waits: true };
       } catch (e) {
@@ -262,10 +266,9 @@ export function Home(p: HomeProps): JSX.Element {
   const [chatOpen, setChatOpen] = useState(false); // phone width: the chat in place of the list
 
   const toView = useRef(false);
-  const movedOn = useRef(false);
-  const open = (k: string, byKey: boolean, next = false) => {
+  const toList = useRef(false);
+  const open = (k: string, byKey: boolean) => {
     toView.current = byKey;
-    movedOn.current = next;
     onHold(k);
     if (byKey && k === held) view.current?.focus();
   };
@@ -273,6 +276,12 @@ export function Home(p: HomeProps): JSX.Element {
     if (held && toView.current) view.current?.focus();
     toView.current = false;
   }, [held]);
+  // What had the focus is gone and nothing took its place: on to the list, on a row's title, which opens and never answers.
+  useLayoutEffect(() => {
+    if (!toList.current) return;
+    toList.current = false;
+    if (document.activeElement === document.body) root.current?.querySelector<HTMLElement>(".home-left [data-open], .home-left .panel-head")?.focus({ preventScroll: true });
+  });
   /** The human is done with these calls. When one of them is open, the next one takes its place, or the review it was read from. */
   const after = (ids: string[]) => {
     const at = heldNow.current;
@@ -282,9 +291,12 @@ export function Home(p: HomeProps): JSX.Element {
     const list = latestOrder.current;
     const i = list.findIndex((id) => callKey(id) === at);
     const next = i < 0 ? undefined : (list.slice(i + 1).find((id) => !gone.has(id)) ?? list.slice(0, i).reverse().find((id) => !gone.has(id)));
-    const inView = document.activeElement === document.body || !!view.current?.contains(document.activeElement);
-    if (batch || !next) onHold(null);
-    else open(callKey(next), inView, true);
+    const on = document.activeElement;
+    const inView = on === document.body || !!view.current?.contains(on) || !!on?.closest("[role=dialog]");
+    if (batch || !next) {
+      toList.current = inView && !batch;
+      onHold(null);
+    } else open(callKey(next), inView);
   };
   const { clear } = peek;
   const close = useCallback(() => {
@@ -309,15 +321,19 @@ export function Home(p: HomeProps): JSX.Element {
   const heldNow = useRef(held);
   heldNow.current = held;
 
+  const textNow = useRef(p.text);
+  textNow.current = p.text;
+
   const undo = async (id: string) => {
     const e = ledger.entries.find((x) => x.id === id);
     try {
       if (await ledger.undo(id)) {
         did({ entry: id });
-        if (e?.items.length === 1) open(callKey(e.items[0]!.id), false, true);
+        if (e?.items.length === 1) open(callKey(e.items[0]!.id), false);
       } else if (e) change(e);
     } catch (x) {
-      did({ text: `Undo did not reach the hub, so the answer may still go out. ${errorNote(x)}`, error: true });
+      const why = surelyFailed(x) ? "The hub did not take it back" : "The hub did not reply to Undo, so it may or may not be taken back";
+      did({ text: `${why}. Answered shows what happened. ${errorNote(x)}`, error: true });
     }
   };
   /** It has gone: only DECIDE can change it, in the human's own words. */
@@ -328,10 +344,11 @@ export function Home(p: HomeProps): JSX.Element {
     did({ text: `${idsOf(e)}: the answer has gone to ${desk ?? "DECIDE"}, so it can't be taken back here. ${how}`, error: true });
   };
   const fillChange = (words: string): boolean => {
-    const next = fillDraft(p.text, words);
+    const next = fillDraft(textNow.current, words);
     if (next === null) return false;
     p.onText(next + " ");
-    setChatOpen(true);
+    // only a phone has to be shown the box
+    if (window.matchMedia?.("(max-width: 759px)").matches) setChatOpen(true);
     return true;
   };
 
@@ -364,7 +381,8 @@ export function Home(p: HomeProps): JSX.Element {
     did({
       text: [text, ...refused].join(" "),
       error: refused.length > 0,
-      undo: was?.until ? () => void moveBack(was) : () => void bringBack(done),
+      // an older hub can't say which snooze a call has, so there is nothing to take back with
+      undo: was?.until ? () => void moveBack(was) : p.calls?.snoozedCalls ? () => void bringBack(done) : undefined,
     });
     tick(done, false);
     after(done);
@@ -449,7 +467,8 @@ export function Home(p: HomeProps): JSX.Element {
   const undoLast = (): boolean => {
     if (local?.undo) local.undo();
     else if (barEntry && ["waiting", "sending", "typed", "recorded"].includes(barEntry.state)) void undo(barEntry.id);
-    else if (waiting[0]) void undo(waiting[0].id);
+    // One the line does not name is shown first: the next press takes it back.
+    else if (waiting[0]) did({ entry: waiting[0].id });
     else return false;
     return true;
   };
@@ -466,7 +485,7 @@ export function Home(p: HomeProps): JSX.Element {
     const i = heldCall ? order.indexOf(heldCall.id) : -1;
     const to = i < 0 ? order[by === 1 ? 0 : order.length - 1] : order[i + by];
     if (to === undefined) return false;
-    open(callKey(to), true, true);
+    open(callKey(to), true);
     return true;
   };
   useKeys((k, e) => {
@@ -524,15 +543,21 @@ export function Home(p: HomeProps): JSX.Element {
     const c = [...chat.cards].reverse().find((x) => x.type === "text" && x.role === "assistant");
     return c?.type === "text" ? oneLine(c.text) : "";
   }, [chat.cards]);
+  // The open call as it was last drawn: its words are answered as they were read.
+  const shownCall = heldCall && `${heldCall.id} ${heldCall.version} ${heldCall.stale}`;
+  const openedAt = useRef(-Infinity);
+  useLayoutEffect(() => {
+    openedAt.current = performance.now();
+  }, [shownCall]);
   const answerOwn = async (text: string): Promise<string | null> => {
     if (!heldCall) return "The call is no longer open. Nothing was sent.";
-    try {
-      await post(heldCall, { text });
-      return null;
-    } catch (e) {
-      if (isUnsure(e) || !surelyFailed(e)) return `The hub did not reply, so the answer may or may not be on its way. Look at Answered before you send it again. ${errorNote(e)}`;
-      return `Not sent. ${errorNote(e)}`;
-    }
+    if (performance.now() - openedAt.current < CHANGED_MS) return `${heldCall.id} just opened or changed. Nothing was sent; press again.`;
+    const r = await answerOnce(heldCall, { text }, post);
+    if (!r) return `${heldCall.id} already has an answer from this page. Nothing was sent.`;
+    if (r.kind === "sent") return null;
+    const why = typeof r.error === "string" ? r.error : errorNote(r.error);
+    if (r.kind === "unsure") return `The hub did not reply, so the answer may or may not be on its way. Look at Answered before you send it again. ${why}`;
+    return `Not sent. ${why}`;
   };
 
   const deskLane = p.lanes?.lanes.find((l) => l.name === desk);
@@ -542,10 +567,18 @@ export function Home(p: HomeProps): JSX.Element {
     p.onOpenTab(desks.includes(name) ? "cmd" : "lane:" + name);
   };
 
+  const [hint, setHint] = useState<string | null>(null);
+  useEffect(() => {
+    if (!hint) return;
+    const t = setTimeout(() => setHint(null), 5000);
+    return () => clearTimeout(t);
+  }, [hint]);
+  const clicks = useStillClicks(root, () => setHint("The page moved under the mouse just then, so that click did nothing. Click again."));
+
   const midOpen = shown || batch !== null;
   return (
     <LiveAnswers.Provider value={ledger.live}>
-      <div className="home" data-layout="home" data-mid={midOpen || chatOpen} ref={root} {...peek.handlers}>
+      <div className="home" data-layout="home" data-mid={midOpen || chatOpen} ref={root} {...peek.handlers} {...clicks}>
         <TopBar
           open={p.calls ? openCalls.length : null}
           snoozed={p.calls?.snoozed}
@@ -596,6 +629,7 @@ export function Home(p: HomeProps): JSX.Element {
                       desk={desk}
                       error={chat.error}
                       onAnswer={answer}
+                      onOpenCall={(id) => open(callKey(id), true)}
                       onOlder={chat.loadOlder}
                       hasOlder={chat.hasOlder}
                     />
@@ -609,9 +643,18 @@ export function Home(p: HomeProps): JSX.Element {
                     ask={batch}
                     calls={openCalls}
                     onOpen={(k) => open(k, true)}
-                    onClose={() => setBatch(null)}
+                    onClose={() => {
+                      toList.current = true;
+                      setBatch(null);
+                    }}
                     onAnswer={async (go) => {
-                      await toHub(go.map(({ call, letter }) => ({ id: call.id, letter, version: call.version!, sawStale: false })));
+                      try {
+                        await toHub(go.map(({ call, letter }) => ({ id: call.id, letter, version: call.version!, sawStale: false })));
+                      } catch (e) {
+                        if (isUnsure(e) || !surelyFailed(e)) doubtAnswers(go);
+                        throw e;
+                      }
+                      toList.current = true;
                       setBatch(null);
                       tick(go.map((g) => g.call.id), false);
                     }}
@@ -629,7 +672,6 @@ export function Home(p: HomeProps): JSX.Element {
                   onClose={close}
                   post={post}
                   onSnooze={() => item?.kind === "call" && askSnooze([item.call.id])}
-                  movedOn={movedOn.current}
                   keys={keys}
                   onUndo={(id) => void undo(id)}
                   leavesAt={(id) => {
@@ -705,6 +747,7 @@ export function Home(p: HomeProps): JSX.Element {
           leavesAt={barEntry ? ledger.leavesAt(barEntry) : null}
           more={more}
           local={local}
+          hint={hint}
           noWait={ledger.on === false}
           trouble={ledger.on ? ledger.error : null}
           onUndo={(id) => void undo(id)}
@@ -716,7 +759,7 @@ export function Home(p: HomeProps): JSX.Element {
             group={asking.group}
             presets={presets}
             run={(ids, when) => snooze(ids, when, asking.was)}
-            onClose={() => setAsking(null)}
+            onClose={() => setAsking((now) => (now === asking ? null : now))} // a late reply closes its own window only
           />
         )}
         {keysOpen && <KeysDialog onClose={() => setKeysOpen(false)} />}

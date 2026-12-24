@@ -69,14 +69,22 @@ export function freeAnswer(c: Pick<ShownCall, "id" | "version">): void {
   changed();
 }
 
-/** Post one letter. null: this version was already answered from here, so nothing was posted. */
-export async function answerOnce(call: ShownCall, letter: string, post: Post): Promise<Outcome | null> {
+/** These went to the hub together and no clear reply came: they stay locked until the hub's own list says how it went. */
+export function doubtAnswers(calls: { call: ShownCall; letter: string }[]): void {
+  for (const { call, letter } of calls) {
+    put(keyOf(call), { phase: "unsure", typed: call.num + letter, note: "The hub did not reply, so this answer may or may not be on its way.", error: true });
+  }
+}
+
+/** Post one letter, or the human's own words. null: this version was already answered from here, so nothing was posted. */
+export async function answerOnce(call: ShownCall, answer: string | { text: string }, post: Post): Promise<Outcome | null> {
   const key = keyOf(call);
   if (answerState(call).phase !== "free") return null;
-  const typed = call.num + letter;
+  const body: AnswerBody = typeof answer === "string" ? { letter: answer } : answer;
+  const typed = typeof answer === "string" ? call.num + answer : `${call.id}: ${answer.text}`;
   put(key, { phase: "sending", typed, note: null, error: false });
   try {
-    const r = await post(call, { letter });
+    const r = await post(call, body);
     if (!r.ok) {
       const error = r.detail ?? "";
       put(key, { ...FREE, note: `Not sent. ${error}`.trim(), error: true });

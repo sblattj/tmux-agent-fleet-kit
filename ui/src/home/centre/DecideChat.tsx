@@ -22,6 +22,8 @@ export interface DecideChatProps {
   desk: string | null;
   error?: string | null;
   onAnswer: OnAnswer;
+  /** opens a call in full; without it a card answers whatever it holds */
+  onOpenCall?: (id: string) => void;
   onOlder?: () => void | Promise<void>;
   hasOlder?: boolean;
 }
@@ -99,7 +101,7 @@ function Chart(p: { card: ChartCard }): JSX.Element {
   );
 }
 
-const Row = memo(function Row(p: { card: DecideCard; onAnswer: OnAnswer }): JSX.Element {
+const Row = memo(function Row(p: { card: DecideCard; onAnswer: OnAnswer; onOpenCall?: (id: string) => void }): JSX.Element {
   const c = p.card;
   const mine = c.type === "text" && c.role === "user";
   return (
@@ -107,7 +109,7 @@ const Row = memo(function Row(p: { card: DecideCard; onAnswer: OnAnswer }): JSX.
       {c.type === "text" && (mine ? <div className="dc-words">{c.text}</div> : <Markdown text={c.text} />)}
       {c.type === "table" && <Table card={c} />}
       {c.type === "chart" && <Chart card={c} />}
-      {c.type === "call" && <CallAnswer card={c} onAnswer={p.onAnswer} />}
+      {c.type === "call" && <CallAnswer card={c} onAnswer={p.onAnswer} onOpen={p.onOpenCall} />}
       {c.type !== "call" && c.truncated && <div className="dc-meta">Cut short here. The full text is in the pane.</div>}
     </li>
   );
@@ -141,6 +143,9 @@ export function DecideChat(p: DecideChatProps): JSX.Element {
   const onAnswerRef = useRef(p.onAnswer);
   onAnswerRef.current = p.onAnswer;
   const onAnswer = useCallback<OnAnswer>((card, body) => onAnswerRef.current(card, body), []);
+  const onOpenRef = useRef(p.onOpenCall);
+  onOpenRef.current = p.onOpenCall;
+  const openCall = useCallback((id: string) => onOpenRef.current?.(id), []);
 
   const mark = () => {
     const el = scroll.current;
@@ -244,7 +249,7 @@ export function DecideChat(p: DecideChatProps): JSX.Element {
           {cards.length === 0 && <div className="dc-meta">No messages yet.</div>}
           <ol className="dc-list" ref={list}>
             {cards.slice(start).map((c) => (
-              <Row key={c.id} card={c} onAnswer={onAnswer} />
+              <Row key={c.id} card={c} onAnswer={onAnswer} onOpenCall={p.onOpenCall && openCall} />
             ))}
           </ol>
           <div className="dc-working" role="status">

@@ -161,7 +161,7 @@ export function Decisions(p: DecisionsProps): JSX.Element {
     const rec = look.rec;
     const why = look.alone && look.alone !== "needs a look" ? look.alone : "needs a look";
     const label = r.gone
-      ? `${c.id} is no longer open`
+      ? live.has(c.id) ? `${c.id} is answered` : `${c.id} is no longer open`
       : sent
         ? `Open ${c.id}, ${word} ${was.typed}`
         : hit
@@ -271,29 +271,6 @@ export function Decisions(p: DecisionsProps): JSX.Element {
     <Panel label="Decisions" count={p.calls ? `${calls.length} open` : null} cmd="fleet decisions lr" className="left-decisions">
       {!p.calls && <p className="panel-note">Loading calls...</p>}
       {p.calls && rows.length === 0 && <p className="panel-note">{p.empty ?? "Nothing is waiting on you."}</p>}
-      {!!p.trouble?.length && (
-        <button type="button" className="wait-trouble" onClick={p.onTrouble}>
-          {p.trouble.length === 1 ? `${p.trouble[0]!.items.map((i) => i.id).join(", ")}: the answer ${troubleWord(p.trouble[0]!)}` : `${p.trouble.length} answers need a look`}. Show
-        </button>
-      )}
-      {ticked.size > 0 && (
-        <div className="wait-bar" role="group" aria-label="Ticked calls">
-          <b>{ticked.size} ticked</b>
-          {p.onBatch && (
-            <button type="button" className="btn btn-main" onClick={() => p.onBatch!(`Take the recs of ${ticked.size} ticked calls`, [...ticked])}>
-              Take their recs
-            </button>
-          )}
-          {p.onSnooze && (
-            <button type="button" className="btn" onClick={() => p.onSnooze!([...ticked])}>
-              Snooze
-            </button>
-          )}
-          <button type="button" className="btn btn-quiet" onClick={() => p.onTick?.([...ticked], false)}>
-            Clear
-          </button>
-        </div>
-      )}
       <div
         className="left-scroll"
         onPointerEnter={(e) => e.pointerType !== "touch" && setOver(true)}
@@ -321,6 +298,30 @@ export function Decisions(p: DecisionsProps): JSX.Element {
           })}
         </ul>
       </div>
+      {/* under the list: over it, they would push the rows away from the mouse */}
+      {!!p.trouble?.length && (
+        <button type="button" className="wait-trouble" onClick={p.onTrouble}>
+          {p.trouble.length === 1 ? `${p.trouble[0]!.items.map((i) => i.id).join(", ")}: the answer ${troubleWord(p.trouble[0]!)}` : `${p.trouble.length} answers need a look`}. Show
+        </button>
+      )}
+      {ticked.size > 0 && (
+        <div className="wait-bar" role="group" aria-label="Ticked calls">
+          <b>{ticked.size} ticked</b>
+          {p.onBatch && (
+            <button type="button" className="btn btn-main" onClick={() => p.onBatch!(`Take the recs of ${ticked.size} ticked calls`, [...ticked])}>
+              Take their recs
+            </button>
+          )}
+          {p.onSnooze && (
+            <button type="button" className="btn" onClick={() => p.onSnooze!([...ticked])}>
+              Snooze
+            </button>
+          )}
+          <button type="button" className="btn btn-quiet" onClick={() => p.onTick?.([...ticked], false)}>
+            Clear
+          </button>
+        </div>
+      )}
       {news.length > 0 && (
         <button type="button" className="wait-news" onClick={() => setOver(false)}>
           {news.length === 1 ? "1 new call" : `${news.length} new calls`}

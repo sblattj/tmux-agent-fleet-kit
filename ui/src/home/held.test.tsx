@@ -153,6 +153,7 @@ describe("kept open", () => {
     const t = await start();
     fireEvent.click(opener("call:Q901"), { detail: 1 });
     await hover("call:Q902");
+    await wait(CHANGED_MS);
     const [wanted, other] = [option(/wait for review/), option(/yes, today/)];
     fireEvent.click(wanted);
     fireEvent.click(wanted);
@@ -173,6 +174,7 @@ describe("kept open", () => {
   test("an older hub, which has no wait: the answer goes out at once, once, and nothing offers to take it back", async () => {
     const t = await start(older);
     fireEvent.click(opener("call:Q901"), { detail: 1 });
+    await wait(CHANGED_MS + 20);
     const wanted = option(/wait for review/);
     fireEvent.click(wanted);
     fireEvent.click(wanted);
@@ -198,6 +200,7 @@ describe("kept open", () => {
   test("the hub refuses a stale answer: it says so and the buttons work again", async () => {
     await start({ putAnswer: () => Promise.reject(new ApiError(409, "stale_version", "Q901 changed")) });
     fireEvent.click(opener("call:Q901"), { detail: 1 });
+    await wait(CHANGED_MS + 20);
     fireEvent.click(option(/yes, today/));
     await waitFor(() => expect(view()!.textContent).toContain("Q901 changed"));
     expect(option(/yes, today/).disabled).toBe(false);

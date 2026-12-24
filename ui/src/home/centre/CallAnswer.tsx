@@ -18,7 +18,7 @@ function answered(c: CallCard): string {
   return c.answer ? `Answered: ${c.answer}` : `Closed: ${c.status}`;
 }
 
-export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer }): JSX.Element {
+export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer; onOpen?: (id: string) => void }): JSX.Element {
   const c = p.card;
   useAnswers();
   const seen = useOnScreen<HTMLElement>(c.live ? c.call : null, c.version);
@@ -31,6 +31,8 @@ export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer }): JSX.Eleme
   // Without a version the hub can't refuse an answer to a call that changed since, so nothing is sent from here.
   const unchecked = !c.version;
   const { id, text } = splitId(c.question);
+  // One click here must not post, or answer what went out of date: such a call is read in full first.
+  const look = p.onOpen && c.facts && (c.facts.send || c.facts.posts.length > 0 || c.stale) ? p.onOpen : null;
   const downsides = options.filter((o) => o.downside);
   return (
     <section ref={seen} className={c.live ? "dc-call" : "dc-call dc-call-done"} aria-label={`Call ${c.call}`}>
@@ -54,7 +56,7 @@ export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer }): JSX.Eleme
               type="button"
               className={o.rec ? "dc-option dc-rec" : "dc-option"}
               disabled={s.phase !== "free" || !!entry || closed || unchecked}
-              onClick={() => void answerOnce(shown, o.letter, (_, body) => p.onAnswer(c, body))}
+              onClick={() => (look ? look(c.call) : void answerOnce(shown, o.letter, (_, body) => p.onAnswer(c, body)))}
             >
               {o.text}
               {o.rec ? " · recommended" : ""}
@@ -63,6 +65,7 @@ export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer }): JSX.Eleme
         </div>
       )}
       {c.live && options.length === 0 && <div className="dc-meta">Answer in the box below: {c.num}: your words</div>}
+      {c.live && look && !closed && <div className="dc-meta">{c.stale ? "It is out of date" : "A pick here can't be undone"}, so a click opens the call first.</div>}
       {c.live && closed && <div className="dc-meta">The facts behind this call changed, so it can't be picked here.</div>}
       {c.live && !closed && unchecked && options[0] && (
         <div className="dc-meta">

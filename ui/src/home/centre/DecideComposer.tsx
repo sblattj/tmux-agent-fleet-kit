@@ -16,11 +16,11 @@ export interface DecideComposerProps {
   answer?: { id: string; run(text: string): Promise<string | null> } | null;
 }
 
-/** The words for the open call in the box, or null when the box is empty or names something else. */
+/** The words for the open call in the box, or null when the box is empty, names something else or holds a command. */
 export function wordsFor(id: string, text: string): string | null {
   const own = new RegExp(`^\\s*${id.replace(/^Q/, "Q?")}\\s*:`, "i");
   if (own.test(text)) return text.replace(own, "").trim() || null;
-  return /^\s*(?:Q?\d+(?:\s*[a-z])?\s*(?::|$)|draft \S+\s*:|send\s)/i.test(text) ? null : text.trim() || null;
+  return /^\s*(?:Q?\d+(?:\s*[a-z])?(?:[\s,]+Q?\d+\s*[a-z])*\s*(?::|$)|draft \S+\s*:|send\s|(?:un)?snooze\s+Q?\d|l[lcr]\s*$)/i.test(text) ? null : text.trim() || null;
 }
 
 export function DecideComposer(p: DecideComposerProps): JSX.Element {
@@ -57,16 +57,19 @@ export function DecideComposer(p: DecideComposerProps): JSX.Element {
     if (!off && pictures.ready) void sendOnce(desk, text, p.onSend, again, pictures);
   };
   const [answering, setAnswering] = useState(false);
-  const [refused, setRefused] = useState<string | null>(null);
+  const [refused, setRefused] = useState<{ id: string; no: string } | null>(null);
   const words = p.answer && !off && !pictures.pics.length ? wordsFor(p.answer.id, text) : null;
   const asAnswer = async () => {
     if (!p.answer || !words || answering) return;
+    const { id } = p.answer;
+    const sent = text;
     setAnswering(true);
     setRefused(null);
     const no = await p.answer.run(words);
     setAnswering(false);
-    if (no === null) change("");
-    else setRefused(no);
+    // What the human typed in the meantime is theirs.
+    if (no !== null) setRefused({ id, no });
+    else if (own.current === sent) change("");
   };
   const unsure = s.unsure !== null && s.unsure === messageKey(text, pictures.pics);
 
@@ -82,9 +85,9 @@ export function DecideComposer(p: DecideComposerProps): JSX.Element {
           )}
         </div>
       )}
-      {refused && (
+      {refused && refused.id === p.answer?.id && (
         <div className="dc-note" role="alert">
-          {refused}
+          {refused.no}
         </div>
       )}
       <PictureStrip box={pictures} />

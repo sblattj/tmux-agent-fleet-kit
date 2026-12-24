@@ -41,6 +41,10 @@ export interface Ledger {
   leavesAt(e: AnswerEntry): number | null;
 }
 
+// Answers whose sending got no clear reply. The next good read tells: not in the hub's list, so it never got there. Kept
+// outside the page part, like the locks they undo: a tab change must not leave a call locked for good.
+let doubt: { id: string; version: string; at: number }[] = [];
+
 let clicks = 0;
 /** crypto.randomUUID needs a secure page; the hub only wants a name no other click has. */
 const newKey = (): string => `${Date.now().toString(36)}-${(++clicks).toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
@@ -52,8 +56,6 @@ export function useLedger(api: Api, wanted: boolean, onMoved: () => void): Ledge
   const [tick, setTick] = useState(0);
   const readAt = useRef(-Infinity);
   const latest = useRef<AnswersState | null>(null);
-  // Answers whose sending got no clear reply. The next good read tells: not in the hub's list, so it never got there.
-  const doubt = useRef<{ id: string; version: string; at: number }[]>([]);
 
   const note = useCallback((e: AnswerEntry) => {
     if (e.leavesIn === null) due.current.delete(e.id);
@@ -73,7 +75,7 @@ export function useLedger(api: Api, wanted: boolean, onMoved: () => void): Ledge
     latest.current = got;
     for (const [id, o] of own.current) if (o.at < started) own.current.delete(id);
     const known = new Set(got.entries.filter(isLive).flatMap((e) => e.items.map((i) => i.id)));
-    doubt.current = doubt.current.filter((d) => {
+    doubt = doubt.filter((d) => {
       if (d.at >= started) return true;
       if (!known.has(d.id)) freeAnswer(d);
       return false;
@@ -138,7 +140,7 @@ export function useLedger(api: Api, wanted: boolean, onMoved: () => void): Ledge
           return entry;
         } catch (again) {
           // answerOnce locks the call right after this, and a read that starts later settles it
-          if (!surelyFailed(again)) setTimeout(() => doubt.current.push(...items.map((i) => ({ id: i.id, version: i.version, at: performance.now() }))));
+          if (!surelyFailed(again)) setTimeout(() => doubt.push(...items.map((i) => ({ id: i.id, version: i.version, at: performance.now() }))));
           throw again;
         }
       }

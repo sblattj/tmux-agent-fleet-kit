@@ -1,0 +1,86 @@
+// A click that was aimed at something else (#1078). A banner, a new line or a changed call can move the page in the moment
+// between the look and the click, and then the click lands on a button nobody chose. So the page remembers where each
+// button that does something stood, and a mouse click on one that moved a moment ago does nothing but say so. A key
+// press follows the focus and is let through, but a key that is held down presses its button once.
+import { useEffect, useRef, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
+
+export const STILL_MS = 600;
+const LOOK_MS = 150;
+/** closer than this is the same place */
+const NEAR_PX = 6;
+
+/** What answers, sends, brings back or opens. Not Undo: it moves with its seconds, and must never be refused. */
+const BUTTONS = ".wait-rec, .oc-option, .dc-option, .batch-foot .btn-main, .batch-open, .done-row button, .snz-row button, .ans-bad button, .sess-row, .sess-fold";
+
+interface Spot {
+  x: number;
+  y: number;
+  /** the same place inside everything that scrolls around it */
+  inX: number;
+  inY: number;
+  movedAt: number;
+}
+
+function place(el: Element): Omit<Spot, "movedAt"> | null {
+  const r = el.getBoundingClientRect();
+  if (!r.width && !r.height) return null;
+  let left = 0;
+  let top = 0;
+  for (let at = el.parentElement; at; at = at.parentElement) {
+    left += at.scrollLeft;
+    top += at.scrollTop;
+  }
+  return { x: r.left, y: r.top, inX: r.left + left, inY: r.top + top };
+}
+const far = (ax: number, ay: number, bx: number, by: number) => Math.abs(ax - bx) > NEAR_PX || Math.abs(ay - by) > NEAR_PX;
+
+export function useStillClicks(root: RefObject<HTMLElement | null>, onRefused: () => void) {
+  const spots = useRef(new WeakMap<Element, Spot>());
+  const scrolledAt = useRef(-Infinity);
+  /** true: it stands where it stood a moment ago */
+  const still = (el: Element, now: number): boolean => {
+    const p = place(el);
+    if (!p) return true;
+    const was = spots.current.get(el);
+    // One that just came was not there to be aimed at.
+    let movedAt = was ? was.movedAt : now;
+    // Scrolled by the human's own hand, it moved on the screen and not in its list.
+    if (was && far(p.x, p.y, was.x, was.y) && (far(p.inX, p.inY, was.inX, was.inY) || now - scrolledAt.current > STILL_MS)) movedAt = now;
+    spots.current.set(el, { ...p, movedAt });
+    return now - movedAt >= STILL_MS;
+  };
+  const latest = useRef(still);
+  latest.current = still;
+
+  useEffect(() => {
+    const look = () => {
+      if (document.hidden) return;
+      const now = performance.now();
+      root.current?.querySelectorAll(BUTTONS).forEach((el) => latest.current(el, now));
+    };
+    const scrolled = () => (scrolledAt.current = performance.now());
+    look();
+    const t = setInterval(look, LOOK_MS);
+    const el = root.current;
+    el?.addEventListener("wheel", scrolled, { passive: true });
+    el?.addEventListener("touchmove", scrolled, { passive: true });
+    return () => {
+      clearInterval(t);
+      el?.removeEventListener("wheel", scrolled);
+      el?.removeEventListener("touchmove", scrolled);
+    };
+  }, [root]);
+
+  return {
+    onClickCapture(e: MouseEvent) {
+      const el = e.detail > 0 && e.target instanceof Element ? e.target.closest(BUTTONS) : null;
+      if (!el || still(el, performance.now())) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onRefused();
+    },
+    onKeyDownCapture(e: KeyboardEvent) {
+      if (e.repeat && (e.key === "Enter" || e.key === " ") && e.target instanceof Element && e.target.closest("button")) e.preventDefault();
+    },
+  };
+}

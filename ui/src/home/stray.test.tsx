@@ -1,0 +1,262 @@
+// Clicks, keys and replies that were meant for something else (#1078): each of them may do nothing, or say so, and never
+// answer a call. Every name, question and number here is made up.
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useRef } from "react";
+import { App } from "../App";
+import type { Api } from "../api/client";
+import { createMockApi } from "../api/mock";
+import { ApiError, type AnswerEntry, type AnswersState, type Call, type CallFacts, type CallsState, type PutAnswers } from "../api/types";
+import { recordingApi } from "../compose/fakeApi";
+import { resetAnswers } from "./answers";
+import { CHANGED_MS } from "./centre/OpenCall";
+import { resetSends } from "./centre/sends";
+import { STILL_MS, useStillClicks } from "./stillClicks";
+
+beforeEach(() => {
+  resetAnswers();
+  resetSends();
+});
+afterEach(cleanup);
+
+const wait = (ms: number) => act(() => Bun.sleep(ms));
+const facts = (over: Partial<CallFacts> = {}): CallFacts => ({
+  now: null, alone: null, send: false, posts: [], unchecked: [], lanes: [], askerRec: "a", deskRec: null, deskWhy: null, joinedWith: [], ...over,
+});
+const opener = (id: string) => document.querySelector<HTMLButtonElement>(`[data-item="call:${id}"] [data-open]`)!;
+const view = () => document.querySelector<HTMLElement>(".item");
+const title = () => view()?.querySelector(".oc-id")?.textContent ?? null;
+const option = (name: RegExp) => within(view()!).getByRole("button", { name }) as HTMLButtonElement;
+const box = () => screen.getByRole("textbox", { name: "Message DECIDE" }) as HTMLTextAreaElement;
+const type = (text: string) => fireEvent.change(box(), { target: { value: text } });
+const bar = () => document.querySelector<HTMLElement>(".bottombar")!;
+const note = () => document.querySelector<HTMLElement>(".dc-note");
+const key = (k: string) => fireEvent.keyDown(document.body, { key: k });
+
+/** The app on a made-up hub that holds answers. `edit` changes the first call, Q901. */
+async function start(edit: Partial<Call> = {}, more: Partial<Api> = {}) {
+  const first: CallsState = await createMockApi().calls();
+  let calls: CallsState = { ...first, calls: first.calls.map((c, i) => (i ? c : { ...c, facts: facts(), ...edit })) };
+  const h = { entries: [] as AnswerEntry[] };
+  const { api, seen } = recordingApi({
+    calls: async () => calls,
+    answers: async (): Promise<AnswersState> => ({ wait: 10, entries: h.entries }),
+    putAnswer: async (b: PutAnswers) => {
+      const e: AnswerEntry = {
+        id: "e" + (h.entries.length + 1), state: "waiting", typed: "x", leavesIn: 10, at: 0, stateAt: null, ago: 0, reason: null, unrecorded: false,
+        items: b.items.map((i) => ({ id: i.id, letter: i.letter ?? null, text: i.text ?? null, says: null, version: i.version, summary: null, recorded: null })),
+      };
+      h.entries = [e, ...h.entries];
+      return { entry: e };
+    },
+    undoAnswer: async (id: string) => {
+      h.entries = h.entries.map((e) => (e.id === id ? { ...e, state: "undone" as const, leavesIn: null } : e));
+      return { ok: true, undone: true, state: "undone" as const };
+    },
+    ...more,
+  });
+  render(<App api={api} />);
+  await waitFor(() => expect(opener("Q901") !== null).toBe(true));
+  const wrote = (fn: string) => seen.filter((s) => s.fn === fn).map((s) => s.args);
+  return { h, wrote, set: (c: Partial<Call>) => void (calls = { ...calls, rev: calls.rev + "+", calls: calls.calls.map((x, i) => (i ? x : { ...x, ...c })) }) };
+}
+const openIt = async () => {
+  fireEvent.click(opener("Q901"), { detail: 1 });
+  await wait(CHANGED_MS + 20);
+};
+
+describe("the open call", () => {
+  test("the second half of the double-click that opened it answers nothing", async () => {
+    const t = await start();
+    fireEvent.click(opener("Q901"), { detail: 1 });
+    fireEvent.click(option(/yes, today/), { detail: 2 });
+    expect(view()!.textContent).toContain("Nothing was sent");
+    await wait(CHANGED_MS + 20);
+    expect(t.wrote("putAnswer")).toEqual([]);
+    fireEvent.click(option(/yes, today/), { detail: 1 });
+    await waitFor(() => expect(t.wrote("putAnswer").length).toBe(1));
+  });
+
+  test("a pick that can't be undone needs a second press of its own, not the end of a double-click", async () => {
+    const t = await start({ facts: facts({ posts: ["a"], alone: "can post outside the fleet" }) });
+    await openIt();
+    fireEvent.click(option(/yes, today/), { detail: 1 });
+    fireEvent.click(option(/yes, today/), { detail: 2 });
+    expect(view()!.textContent).toContain("can't be undone once it goes out");
+    expect(t.wrote("putAnswer")).toEqual([]);
+    await wait(CHANGED_MS + 20);
+    fireEvent.click(option(/yes, today/), { detail: 1 });
+    await waitFor(() => expect(t.wrote("putAnswer").length).toBe(1));
+  });
+
+  test("a pick that starts to post under the same text is no longer taken in one press", async () => {
+    const t = await start();
+    await openIt();
+    t.set({ facts: facts({ posts: ["a"], alone: "can post outside the fleet" }) });
+    await waitFor(() => expect(view()!.textContent).toContain("can't be undone"), { timeout: 4000 });
+    fireEvent.click(option(/yes, today/), { detail: 1 });
+    await wait(CHANGED_MS + 20);
+    fireEvent.click(option(/yes, today/), { detail: 1 });
+    expect(t.wrote("putAnswer")).toEqual([]);
+  });
+});
+
+describe("own words", () => {
+  test("they go once, however often the button is pressed", async () => {
+    const t = await start();
+    await openIt();
+    type("not before Friday");
+    const go = screen.getByRole("button", { name: "Answer Q901" });
+    fireEvent.click(go);
+    fireEvent.click(go);
+    await waitFor(() => expect(box().value).toBe(""));
+    expect(t.wrote("putAnswer").map(([b]) => (b as PutAnswers).items.map((i) => i.text))).toEqual([["not before Friday"]]);
+  });
+
+  test("what was typed while they were on their way stays in the box", async () => {
+    let done: (e: unknown) => void = () => {};
+    const t = await start({}, { putAnswer: () => new Promise((_ok, no) => (done = no)) });
+    await openIt();
+    type("not before Friday");
+    fireEvent.click(screen.getByRole("button", { name: "Answer Q901" }));
+    type("and one more thing");
+    await act(async () => done(new ApiError(409, "stale_version", "Q901 changed")));
+    expect(box().value).toBe("and one more thing");
+    expect(t.wrote("putAnswer").length).toBe(1);
+    expect(note()?.textContent).toContain("Not sent");
+    act(() => opener("Q902").click()); // the refusal was about the other call
+    await waitFor(() => expect(title()).toBe("Q902"));
+    expect(note()).toBeNull();
+  });
+
+  test("a call that changed a moment ago is not answered in words either", async () => {
+    const t = await start();
+    await openIt();
+    type("not before Friday");
+    t.set({ version: "v-new" });
+    await waitFor(() => expect(view()!.textContent).toContain("This call changed while it was open"), { timeout: 4000 });
+    fireEvent.click(screen.getByRole("button", { name: "Answer Q901" }));
+    await waitFor(() => expect(note()?.textContent).toContain("Nothing was sent"));
+    expect(t.wrote("putAnswer")).toEqual([]);
+    expect(box().value).toBe("not before Friday");
+  });
+});
+
+describe("undo", () => {
+  test("u takes back what the line names; an older answer is named first and taken back by the next press", async () => {
+    const t = await start();
+    const other: AnswerEntry = {
+      id: "old", state: "waiting", typed: "777a", leavesIn: 9, at: 0, stateAt: null, ago: 1, reason: null, unrecorded: false,
+      items: [{ id: "Q777", letter: "a", text: null, says: null, version: "v", summary: null, recorded: null }],
+    };
+    t.h.entries = [other];
+    await waitFor(() => expect(bar().textContent).toContain("Q777"), { timeout: 4000 });
+    await openIt();
+    key("a");
+    await waitFor(() => expect(bar().textContent).toContain("Q901"));
+    key("u");
+    await waitFor(() => expect(bar().textContent).toContain("Undone"));
+    expect(t.wrote("undoAnswer")).toEqual([["e2"]]);
+    key("u");
+    await waitFor(() => expect(bar().textContent).toContain("Q777"));
+    expect(t.wrote("undoAnswer")).toEqual([["e2"]]);
+    key("u");
+    await waitFor(() => expect(t.wrote("undoAnswer")).toEqual([["e2"], ["old"]]));
+  });
+
+  test("an undo that came too late leaves the words typed meanwhile alone", async () => {
+    let done: (r: { ok: true; undone: boolean; state: "typed" }) => void = () => {};
+    await start({}, { undoAnswer: () => new Promise((ok) => (done = ok)) });
+    await openIt();
+    key("a");
+    await waitFor(() => expect(bar().textContent).toContain("Q901"));
+    key("u");
+    type("my own words");
+    await act(async () => done({ ok: true, undone: false, state: "typed" }));
+    await waitFor(() => expect(bar().textContent).toContain("can't be taken back"));
+    expect(box().value).toBe("my own words");
+  });
+
+  test("a lost reply to Undo is not called a refusal", async () => {
+    await start({}, { undoAnswer: () => Promise.reject(new TypeError("Failed to fetch")) });
+    await openIt();
+    key("a");
+    await waitFor(() => expect(bar().textContent).toContain("Q901"));
+    key("u");
+    await waitFor(() => expect(bar().textContent).toContain("may or may not be taken back"));
+  });
+});
+
+test("a hub that asks for a doubtful answer twice and gets the first one's end: it is not called on its way", async () => {
+  const bad: AnswerEntry = {
+    id: "e1", state: "not-sent", typed: "901a", leavesIn: null, at: 0, stateAt: null, ago: 0, reason: "DECIDE is not running.", unrecorded: false,
+    items: [{ id: "Q901", letter: "a", text: null, says: null, version: "v", summary: null, recorded: null }],
+  };
+  await start({}, { putAnswer: async () => ({ entry: bad }) });
+  await openIt();
+  fireEvent.click(option(/yes, today/), { detail: 1 });
+  await waitFor(() => expect(view()!.textContent).toContain("DECIDE is not running."));
+  expect(title()).toBe("Q901");
+  expect(option(/yes, today/).disabled).toBe(false);
+});
+
+test("in the chat, a card whose pick posts or is out of date opens the call and answers nothing", async () => {
+  const t = await start({ facts: facts({ posts: ["a"], alone: "can post outside the fleet" }) });
+  const card = await waitFor(() => screen.getByRole("region", { name: "Call Q901" }), { timeout: 4000 });
+  fireEvent.click(within(card).getAllByRole("button")[0]!, { detail: 1 });
+  await waitFor(() => expect(title()).toBe("Q901"));
+  expect([t.wrote("putAnswer"), t.wrote("answer")]).toEqual([[], []]);
+});
+
+describe("the page moved under the mouse", () => {
+  let y = 100;
+  const Page = (p: { did: string[] }) => {
+    const root = useRef<HTMLDivElement>(null);
+    const on = useStillClicks(root, () => p.did.push("refused"));
+    return (
+      <div ref={root} {...on}>
+        <button className="oc-option" onClick={() => p.did.push("sent")}>go</button>
+        <button className="btn" onClick={() => p.did.push("undo")}>Undo</button>
+      </div>
+    );
+  };
+  const show = () => {
+    const did: string[] = [];
+    render(<Page did={did} />);
+    for (const b of screen.getAllByRole("button")) b.getBoundingClientRect = () => ({ x: 10, y, left: 10, top: y, width: 80, height: 30, right: 90, bottom: y + 30 }) as DOMRect;
+    return did;
+  };
+  const go = () => screen.getByText("go");
+  beforeEach(() => void (y = 100));
+
+  test("a click on a button that moved a moment ago does nothing and says so; later, by key, or on Undo it works", async () => {
+    const did = show();
+    await wait(STILL_MS + 200);
+    fireEvent.click(go(), { detail: 1 });
+    y = 196; // a banner came in above
+    fireEvent.click(go(), { detail: 1 });
+    fireEvent.click(screen.getByText("Undo"), { detail: 1 });
+    fireEvent.click(go(), { detail: 0 });
+    expect(did).toEqual(["sent", "refused", "undo", "sent"]);
+    await wait(STILL_MS + 200);
+    fireEvent.click(go(), { detail: 1 });
+    expect(did.at(-1)).toBe("sent");
+  });
+
+  test("a list the human scrolled is no surprise", async () => {
+    const did = show();
+    await wait(STILL_MS + 200);
+    const root = go().parentElement!;
+    fireEvent.wheel(root);
+    root.scrollTop = 60;
+    y = 40;
+    fireEvent.click(go(), { detail: 1 });
+    expect(did).toEqual(["sent"]);
+  });
+
+  test("a held Enter presses a button once", () => {
+    show();
+    expect(fireEvent.keyDown(go(), { key: "Enter" })).toBe(true);
+    expect(fireEvent.keyDown(go(), { key: "Enter", repeat: true })).toBe(false);
+  });
+});

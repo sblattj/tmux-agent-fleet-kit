@@ -192,7 +192,8 @@ test("own words are an answer to the open call only when they name no other one"
   expect(wordsFor("Q12", "not before Friday")).toBe("not before Friday");
   expect(wordsFor("Q12", "Q12: not before Friday")).toBe("not before Friday");
   expect(wordsFor("Q12", "12: no")).toBe("no");
-  for (const other of ["Q13: no", "13a", "Q12:", "send 4", "draft x: shorter", "  "]) expect(wordsFor("Q12", other)).toBeNull();
+  for (const own of ["2 days is too long", "snooze it, we wait for the review", "a"]) expect(wordsFor("Q12", own)).toBe(own);
+  for (const other of ["Q13: no", "13a", "Q12:", "send 4", "draft x: shorter", "  ", "13a 14b", "Q13a, 14b", "12a 13b", "snooze Q12 2d", "ll"]) expect(wordsFor("Q12", other)).toBeNull();
 });
 
 describe("snoozed calls", () => {

@@ -42,7 +42,7 @@ fleet ui url          # the hub URL (token included) while the hub answers, else
 | Column | What is in it |
 |---|---|
 | Left | **Decisions**, the open calls. **Needs you now** is on top: calls marked urgent by the asker, calls a sign-in waits on, and calls about to go out of date; a line on each says which. The rest stand by area. Each has its question in two lines at most, a tick box, and the recommended answer. |
-| Centre | The open call in full, or the chat with DECIDE: your words, its text, tables and bar charts, and an answer card per call. The box below types into DECIDE. Enter sends, Shift+Enter adds a line. |
+| Centre | The open call in full, or the chat with DECIDE: your words, its text, tables and bar charts, and an answer card per call. The box below types into DECIDE. Enter sends the words to DECIDE as they are, also while a call is open; Shift+Enter adds a line. |
 | Right | **Answered**, with what became of each answer. **Snoozed**, under the day each call comes back. Then the rest of the fleet: **Drafts** by topic, with the number to type after `send` in front (`5`, or `5b` once its text changed; one without a number can't be sent yet, and says why on hover; a `copy` one says where to paste it, and you type `sent 5` after), **Desks**, **Lanes**, **Tokens**, the **Wire** (messages with other fleets), and **Call tools**: Refresh all, Results, Notify and Retry. |
 
 The bar on top has the counts and the filter: words, one area, or one kind of call. The line at the foot says the last
@@ -54,7 +54,7 @@ thing you did, with **Undo** while there is something to take back. The screen i
 - **One click on a recommended answer** answers the call, unless something speaks against it: the pick posts something
   outside the fleet, its claims were not checked, the call is out of date, or the asker and the desk pick differently.
   Then the click opens the call, and the call says why. When the two picks differ, both are shown.
-- **Several at once**: tick calls and press Answer. A review lists what each one gets, and leaves out, with the reason,
+- **Several at once**: tick calls and press **Take their recs**. A review lists what each one gets, and leaves out, with the reason,
   every call that needs a look of its own.
 - **Undo**: an answer waits 10 seconds in the hub before it is typed into DECIDE's pane. Undo in that time and nothing was
   sent. Closing the page does not lose the answer: the hub sends it. After that it can't be taken back, and the page says
@@ -67,8 +67,11 @@ thing you did, with **Undo** while there is something to take back. The screen i
   can only be brought back.
 - While the mouse is on a list its rows stand still: a call that went stays greyed out, and new ones wait behind a line
   that counts them.
-- **In your own words**: with a call open, what you type in the box answers that call, and the button says so. Commands
-  such as `217a 218b` or `snooze Q217 2d` go to DECIDE as you typed them, at once and without Undo.
+- **In your own words**: with a call open, type them in the box and press **Answer Q217**: that waits and has Undo like
+  any answer. Enter, or **Ask DECIDE**, sends the box to DECIDE as you typed it, at once and without Undo; that is how a
+  question or a command such as `217a 218b` or `snooze Q217 2d` goes.
+- **A click you did not mean** does nothing: a button that moved or came up under the mouse a moment ago does not answer,
+  and the foot of the page says so. In the chat, a card whose pick posts something, or that is out of date, opens the call.
 - Nothing on this screen sends a draft. A click on one only puts `send N` in the box, for you to read and press Enter on.
 - **Keys**: `?` lists them. `j` and `k` go through the calls, a letter picks that option of the open call, `u` undoes.
 - **Desks** in the bar, or Cmd/Ctrl+2, shows AUTH, ROUTE and DECIDE with their terminals. Cmd/Ctrl+1 comes back. An answer
