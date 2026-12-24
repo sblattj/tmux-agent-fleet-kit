@@ -1561,6 +1561,17 @@ class ExistingSetupTest(Base):
         self.inbox_poll()
         self.assertNotEqual(self.accepted().get("chats"), "all")
 
+    def test_the_call_counts_chats_that_start_again(self):
+        """A declined id with no "dropped" row was left out by the kit, not the human: a yes reads it, and says so."""
+        self.existing()
+        with open(os.path.join(self.lists, "accepted.json")) as f:
+            doc = json.load(f)
+        doc["declined"] = {"texts": ["t-b"]}
+        with open(os.path.join(self.lists, "accepted.json"), "w") as f:
+            json.dump(doc, f)
+        self.ask()
+        self.assertIn("1 chat(s) left out without you muting them are read again", self.calls()[0]["question"])
+
     def test_muted_chats_stay_muted_after_yes(self):
         self.existing(declined={"texts": ["t-b"]})
         with open(os.path.join(self.lists, "sources-log.jsonl"), "w") as f:

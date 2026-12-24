@@ -520,10 +520,12 @@ def chats_question(doc, names):
     listed = ", ".join("%s (%d chat(s) accepted)" % (n, len(doc["conversations"].get(n, {}))) for n in names)
     by_hand = muted_by_hand()
     muted = sum(i != NEW for n in names for i in _stays_muted(doc, n, by_hand))
+    again = sum(i != NEW for n in names for i in doc["declined"].get(n, [])) - muted
     return ("Read every chat from now on? INBOX reads only the chats you accepted in %s. Yes reads new messages of "
-            "every chat there and in chat sources added later, and asks about none; old messages are not replayed. %sMute any one with `fleet inbox "
+            "every chat there and in chat sources added later, and asks about none; old messages are not replayed. %s%sMute any one with `fleet inbox "
             "sources drop SOURCE ID` in your own shell. The exporter has to honor \"watch\" and \"allSince\", which "
-            "`fleet inbox sources accepted` checks." % (listed, "%d muted chat(s) stay muted. " % muted if muted else ""))
+            "`fleet inbox sources accepted` checks." % (listed, "%d muted chat(s) stay muted. " % muted if muted else "",
+                                 "%d chat(s) left out without you muting them are read again. " % again if again else ""))
 
 
 def chats_options():

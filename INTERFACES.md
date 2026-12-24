@@ -2186,7 +2186,7 @@ conversation its `cmd` is not run while none is accepted. Acceptances of sources
   the mode on (`watch-all.json`, forgotten once the mode is off; a `--no-mark` poll before that hands the current
   time). The exporter reads every conversation not declined, messages after `since[ID]` or else `allSince`. No call rows
   are made for the source. Poll itself leaves out (unseen) a chat item dated, with a zone, before that time in a chat
-  not accepted.
+  not accepted. An item with no zoned `time` passes that cut.
 - Items of a `list_cmd` source from `poll` and `what-changed` carry the mute command: `mute` in JSON,
   ` [mute: fleet inbox sources drop SOURCE ID]` in text (id shell-quoted; none for `new-senders`, no thread, or an id
   over 200 characters or with control characters).
