@@ -241,6 +241,20 @@ class TableTest(unittest.TestCase):
         self.assertIn(other, listed)
         self.assertIn("x \ufffd y", listed)
 
+    def test_many_notes_leave_the_question_on_the_queue_card(self):
+        """Issue #1072."""
+        sys.path.insert(0, str(ROOT / "lib"))
+        self.addCleanup(sys.path.remove, str(ROOT / "lib"))
+        import fleet_decide_queue
+
+        row = {"id": "Q1", "question": "Which day?", "status": "open", "table": {
+            "state": "returned", "notes": [{"at": "t", "by": "human", "text": "note %d" % n} for n in range(20)]}}
+        card = {"id": "Q1", "question": row["question"], "options": [], "sourceTag": ""}
+        for budget in range(3, 17):
+            lines = fleet_decide_queue.render(card, row, 80, budget)[0]
+            self.assertIn("  Which day?", lines, budget)
+            self.assertLessEqual(len(lines), budget)
+
     def test_work_waits_for_known_reset_and_returns_to_parked_owner(self):
         queue = self.stub_codex()
         (self.state / "roster.json").write_text(json.dumps({

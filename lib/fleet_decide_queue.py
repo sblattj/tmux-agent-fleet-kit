@@ -284,7 +284,8 @@ def render(card, row, width, budget, bound=False):
     question = clip("  " + plain(card["question"] or "(question unavailable)"), width, keep_end=True)
     # everything between the title and the options but the question (groups[4]), which is added clipped below
     details = [line for group in groups[1:4] + groups[5:-max(1, len(card["options"]))] for line in group]
-    spare = max(0, budget - len(card["options"]) - 2)
+    # keep room for the title, the question and the options, or the line that stands for them
+    spare = max(0, budget - (len(card["options"]) or len(groups[-1])) - 2)
     shown = details[:spare]
     if groups[5] and len(details) > spare and shown:
         shown[-1] = clip("  More notes: %s shows them all" % (plain(card["id"]) if bound else "ll"), width)
