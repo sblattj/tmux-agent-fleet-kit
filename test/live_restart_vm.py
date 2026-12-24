@@ -185,8 +185,9 @@ def before(run):
     step = "run `sleep 45` with Bash in the foreground, then "
     if how == "wait":
         step += "call peer_inbox and do what a FLEET message there says, then "
-    loop = ("Wait until the file %s/finish exists. Another program makes it; never make it yourself. Each turn: %srun `ls %s`, "
-            "and end the turn with one short line. Never run `fleet-goal wait`: the file comes by itself, so keep taking turns." % (WORK, step, WORK))
+    loop = ("Keep checking for the file %s/finish. Another program makes it; never make it yourself. Each turn: %srun `ls %s`, "
+            "and end the turn with one short line. Do not run `fleet-goal wait` for the file: it comes by itself, so keep taking turns. Only a FLEET message that tells "
+            "you to wait overrides that." % (WORK, step, WORK))
     subprocess.run([kit, "new", goal, "--goal", loop, "--report-to", "ROUTE"], check=True, stdout=subprocess.DEVNULL)
     with open(os.path.join(WORK, "cond.txt"), "w") as f:  # the kit's own condition, as a real goal lane gets it
         subprocess.run([kit, "condition", goal], check=True, stdout=f)
@@ -290,6 +291,9 @@ def after(run):
 
 
 def guest(phase, run):
+    # it wipes the fleet it finds: only in a machine that live_restart_vm.sh set up, never on a computer someone uses
+    if sys.platform != "linux" or not os.path.exists(os.path.join(HOME, ".fleet-live-restart-guest")):
+        sys.exit("FAIL --guest runs only inside the test machine; start it with live_restart_vm.sh run")
     try:
         {"before": before, "after": after}[phase](run)
     except Exception as e:  # noqa: BLE001  a crash of the script is a FAIL line, with the screens
@@ -304,6 +308,8 @@ def guest(phase, run):
 
 
 def host(vm, outdir, runs):
+    if os.environ.get("FLEET_VM_CHECKED") != vm:
+        sys.exit("FAIL start this with live_restart_vm.sh run: it checks that the machine is one it made")
     here = os.path.dirname(os.path.abspath(__file__))
     os.makedirs(outdir, exist_ok=True)
     report = os.path.join(outdir, "report.txt")
@@ -320,7 +326,11 @@ def host(vm, outdir, runs):
         with open(log, "a") as f:
             f.write("$ %s\n" % script)
             f.flush()
-            return subprocess.call(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, timeout=timeout)
+            try:
+                return subprocess.call(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                f.write("FAIL timed out after %ss\n" % timeout)
+                return 124
 
     def started():
         p = subprocess.run(["orb", "-m", vm, "-u", "dev", "awk", "{print $22}", "/proc/1/stat"], stdin=subprocess.DEVNULL,
@@ -332,6 +342,7 @@ def host(vm, outdir, runs):
     note("machine %s, kit %s, %s" % (vm, sha, time.strftime("%Y-%m-%d %H:%M %Z")))
     for run in runs:
         log = os.path.join(outdir, run + ".log")
+        open(log, "w").close()  # an OUTDIR used before: its lines must not be read again
         say("run %s, log %s" % (run, log))
         guest_cmd = "python3 fleet-kit/test/live_restart_vm.py --guest %s " + shlex.quote(run)
         rc = inside("claude --version; " + guest_cmd % "before", log)

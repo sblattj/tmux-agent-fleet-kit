@@ -227,16 +227,54 @@ homes() { tm list-windows -a -F '#{window_name}' | grep -cx home; }
 wins=$(order)
 run "$FLEET" prepare-restart --wait 0; eq "ready for one more restart" 0 "$rc" || printf '    %s\n' "$out"
 kill_own_tmux "$FLEET_TMUX_SOCKET"
+d0=$(starts DECIDE)
 python3 -c 'import os, sys; os.setsid(); open(sys.argv[1], "w").write(str(os.getpid())); os.execv(sys.argv[2], [sys.argv[2], "restore", "--no-proof"])' \
   "$T/killpg" "$FLEET" > "$T/killed.out" 2>&1
 eq "control: the first restore was killed" 137 "$?"
 t "with its record kept" test -e "$REC"
+t "DECIDE's stub noted its start" waitfor eval '[ "$(starts DECIDE)" -gt "$d0" ]'
+dstarts="$(starts ROUTE) $(starts DECIDE)"
 run "$FLEET" restore --no-proof; eq "run again, it finishes" 0 "$rc" || printf '    %s\n' "$out"
+eq "it restarted no desk that runs" "$dstarts" "$(starts ROUTE) $(starts DECIDE)"
 eq "ROUTE is in the desk window" deskA "$(deskwin ROUTE)"
 eq "and DECIDE beside it" deskA "$(deskwin DECIDE)"
 eq "no placeholder window is left" 0 "$(homes)"
 eq "the workers' windows are in order" "$wins" "$(order)"
 
+# ---- desks that run where they belong are not touched by a restore (issue #1075)
+for n in $DESKS ZED ACT WAITG BG1 QUEUE PARK1 NEW1; do if up "$n"; then turn "$n" idle; talk "$n" none; fi; done
+run env FLEET_RESTART_DIE_AFTER=2 "$FLEET" prepare-restart --wait 0
+t "control: it died with the desks up" up ROUTE
+t "and left its record" test -e "$REC"
+panes() { for n in $DESKS; do tm display-message -p -t "$(field "$n" pane)" "$n #{pane_id} #{pane_pid} #{window_index} #{window_name}"; echo "$(starts "$n")"; done; }
+p0=$(panes)
+tm send-keys -t "$(field DECIDE pane)" -l 'half typed draft'
+typed0=$(cat "$T/typed/DECIDE" 2>/dev/null)
+run "$FLEET" restore --no-proof; eq "restore with every desk running" 0 "$rc" || printf '    %s\n' "$out"
+eq "no desk was restarted or moved" "$p0" "$(panes)"
+eq "nothing was sent to DECIDE" "$typed0" "$(cat "$T/typed/DECIDE" 2>/dev/null)"
+eq "desks up did not run" 0 "$(printf '%s\n' "$out" | grep -c 'already live')"
+has "the draft is still in the input box" "$(tm capture-pane -p -t "$(field DECIDE pane)")" 'half typed draft'
+tm send-keys -t "$(field DECIDE pane)" C-u
+tm rename-window -t "$(field INBOX pane)" INBOX
+run "$FLEET" desks up; eq "a lone INBOX window gets its desk name back" deskB "$(deskwin INBOX)"
+
+# ---- two restores at once start each desk once; a desk stopped on purpose stays down (issue #1075)
+for n in $DESKS ZED ACT WAITG BG1 QUEUE PARK1 NEW1; do if up "$n"; then turn "$n" idle; talk "$n" none; fi; done
+run "$FLEET" stop OUTBOX; t "control: OUTBOX is stopped" down OUTBOX
+eq "control: its window is gone" 0 "$(tm list-windows -a -F '#{window_name}' | grep -cx deskC)"
+run "$FLEET" prepare-restart --wait 0; eq "ready for another restart" 0 "$rc" || printf '    %s\n' "$out"
+kill_own_tmux "$FLEET_TMUX_SOCKET"
+c0="$(starts ROUTE) $(starts DECIDE) $(starts OUTBOX) $(starts ACT)"
+"$FLEET" restore --no-proof > "$T/two-a" 2>&1 & a=$!
+"$FLEET" restore --no-proof > "$T/two-b" 2>&1 & b=$!
+wait "$a"; ra=$?; wait "$b"; rb=$?
+eq "both end well" "0 0" "$ra $rb" || cat "$T/two-a" "$T/two-b"
+t "control: the two overlapped" grep -q "another run is at work" "$T/two-a" "$T/two-b"
+set -- $c0
+eq "each was started once, the stopped one not at all" "$(($1 + 1)) $(($2 + 1)) $3 $(($4 + 1))" "$(starts ROUTE) $(starts DECIDE) $(starts OUTBOX) $(starts ACT)"
+
+eq "the stopped desk has no window" 0 "$(tm list-windows -a -F '#{window_name}' | grep -cx deskC)"
 # ---- ROUTE runs it: it goes on without ROUTE, and stops ROUTE last
 for n in $DESKS ZED ACT WAITG BG1 QUEUE PARK1 NEW1; do if up "$n"; then turn "$n" idle; talk "$n" none; fi; done
 turn ROUTE busy

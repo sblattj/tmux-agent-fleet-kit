@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- `test/live_restart_vm.sh`: an opt-in test of `fleet prepare-restart`, a real machine restart and `fleet restore` with real Claude Code sessions, in an isolated OrbStack machine (refs #1075). It was run on Linux with the ROUTE and DECIDE desks and two lanes; the other desks and macOS are not covered.
+
+### Fixed
+
+- A `fleet restore` that was killed while the desks came up, then run again, left the desks in a window named after one of them, a spare `home` window, and a lane that started late at the end of the list (refs #1075). `fleet restore` now also runs `fleet desks up` when a desk that runs is not in its recorded window, `desks up` names the shared desk window and drops the idle `home` placeholder, and the workers' windows go back to their recorded order.
+
 ## v1.0.47 (2026-12-24)
 
 ### Added

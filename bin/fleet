@@ -2737,7 +2737,7 @@ EOF
   if ! tm has-session -t "=$SESSION" 2>/dev/null; then
     tm_new_pane new-session -d -s "$SESSION" -n home -c "$dir" \
       || die "could not create tmux session $SESSION: ${TMERR:-no error text}"
-    tm set-option -w -t "=$SESSION:home" @fleet_placeholder 1 2>/dev/null || true  # desks up drops it (issue #1075)
+    [ "$role" = worker ] || tm set-option -w -t "=$SESSION:home" @fleet_placeholder 1 2>/dev/null || true  # issue #1075
     # issue #1071: roles.toml tmux_mouse (default off), over tmux.conf's value, on a fleet server of its own only
     FLEET_TMUX_SOCKET=$SOCKET FLEET_TMUX_SESSION=$SESSION python3 "$ROOT/lib/fleet_tmux_mouse.py" apply | grep '^WARN' >&2 || true
   fi

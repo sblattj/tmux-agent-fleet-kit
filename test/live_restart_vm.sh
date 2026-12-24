@@ -4,7 +4,7 @@
 #
 #   FLEET_VM=NAME bash test/live_restart_vm.sh create     an isolated machine (2 CPUs, 3 GB) with this checkout's kit
 #   sign in to Claude Code once in that machine
-#   FLEET_VM=NAME bash test/live_restart_vm.sh run OUT    two passes over a real restart; logs and report.txt in OUT
+#   FLEET_VM=NAME bash test/live_restart_vm.sh run OUT    four passes, each over a real restart; logs and report.txt in OUT
 #   FLEET_VM=NAME bash test/live_restart_vm.sh kit        put this checkout's kit in again
 #   FLEET_VM=NAME bash test/live_restart_vm.sh delete     sign out in the machine, then delete it
 #
@@ -80,7 +80,8 @@ WALL
 # A port this computer has open on its network address must not answer from the machine. The control: it answers here.
 isolation() {
   local ip port pid rc=0 tmp
-  ip=$(ipconfig getifaddr "$(route -n get default | awk '/interface:/ {print $2}')")
+  ip=$(ipconfig getifaddr "$(route -n get default | awk '/interface:/ {print $2}')") \
+    || die "isolation: no network address on the default route to test with (a VPN?)"
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/vmwall.XXXXXX")
   python3 -c 'import socket,sys,time; s=socket.socket(); s.bind(("0.0.0.0",0)); s.listen(8); print(s.getsockname()[1],flush=True); time.sleep(120)' > "$tmp/port" &
   pid=$!
@@ -108,7 +109,7 @@ put_kit() {
   [ -z "$(git -C "$ROOT" status --porcelain)" ] || echo "WARN uncommitted changes are not copied"
   git -C "$ROOT" archive --format=tar HEAD | vm "$VUSER" 'rm -rf "${HOME:?}/fleet-kit"; mkdir fleet-kit && tar -x -C fleet-kit &&
     cd fleet-kit && git init -q -b main && git add -A && git -c user.name=kit -c user.email=kit@example.invalid commit -q -m "kit" && echo "OK kit in"'
-  vm "$VUSER" 'printf %s "$1" > kit-sha' "$(git -C "$ROOT" rev-parse HEAD)"
+  vm "$VUSER" 'printf %s "$1" > kit-sha; : > .fleet-live-restart-guest' "$(git -C "$ROOT" rev-parse HEAD)"
 }
 
 install_all() {
@@ -155,7 +156,7 @@ case ${1:-} in
   run)
     mine; isolation
     [ -n "${2:-}" ] || die "run OUTDIR"
-    exec python3 "$HERE/live_restart_vm.py" "$VM" "$2" "${@:3}" ;;
+    FLEET_VM_CHECKED=$VM exec python3 "$HERE/live_restart_vm.py" "$VM" "$2" "${@:3}" ;;
   delete)
     mine
     orbctl start "${VM:?}" >/dev/null
@@ -163,5 +164,5 @@ case ${1:-} in
     orbctl delete -f "${VM:?}"
     rm -f "${IDFILE:?}"
     orbctl list ;;
-  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
