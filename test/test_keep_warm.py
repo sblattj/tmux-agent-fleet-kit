@@ -201,8 +201,8 @@ class Pings(Case):
         (c,), a = self.copies(), self.copies()[0]["argv"]
         # how it is held: no tool, no hook, no MCP server, no advisor, one turn, no row of its own
         self.assertEqual(c["settings"]["permissions"], {"deny": ["WebFetch"], "ask": ["*", "mcp__*"]})
-        self.assertEqual({k: c["settings"].get(k) for k in ("disableAllHooks", "advisorModel", "hooks", "theme")},
-                         {"disableAllHooks": True, "advisorModel": "", "hooks": None, "theme": "dark"})
+        kept = {"disableAllHooks": True, "advisorModel": "", "crossSessionInbound": "refuse", "hooks": None, "theme": "dark"}
+        self.assertEqual({k: c["settings"].get(k) for k in kept}, kept)
         for flag, value in (("--permission-mode", "dontAsk"), ("--max-turns", "1"), ("--model", MODEL), ("--effort", "medium"),
                             ("--append-system-prompt", "be brief"), ("-p", kw.PROMPT)):
             self.assertEqual(a[a.index(flag) + 1], value, flag)

@@ -28,7 +28,8 @@ not read the cache after all, or got another answer than "ok", is written down a
 works again, so the worst case is one full write of the context for each quiet stretch.
 
 State: $FLEET_STATE/keep-warm/NAME.json (this quiet stretch), account.json (since when which login), and
-pings.jsonl (one line a ping, and one for each return to work after pings). `fleet burn` reads transcripts, and a copy leaves none, so its tokens are only here.
+pings.jsonl (one line a ping, and one for each return to work after pings). `fleet burn` reads transcripts, and a
+copy leaves none, so its tokens are only here.
 """
 import argparse
 import fcntl
@@ -255,7 +256,8 @@ def plan(sid, got):
     s = settings_of(own.get("--settings"), cwd)
     s.pop("hooks", None)
     allowed = s.get("permissions") if isinstance(s.get("permissions"), dict) else {}
-    s.update(disableAllHooks=True, advisorModel="", permissions=dict(allowed, ask=["*", "mcp__*"]))
+    s.update(disableAllHooks=True, advisorModel="", permissions=dict(allowed, ask=["*", "mcp__*"]),
+             crossSessionInbound="refuse")  # Claude lists every session as a peer while it runs: this one takes no mail
     env = {k: v for k, v in env.items() if not k.startswith(("FLEET_", "TMUX"))
            and k != "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"}
     env["DISABLE_AUTOUPDATER"] = "1"
