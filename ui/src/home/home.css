@@ -30,6 +30,10 @@
   .home-right { gap: 12px; padding-block: 8px; }
   .home-right > [aria-label="Drafts"] { order: -1; }
 }
+/* Phone width: a call or draft that is kept open takes the whole window, chat box included; Close brings the lists back. */
+@media (max-width: 639px) {
+  .home-centre:has(.item[data-kept="true"]) { position: fixed; inset: 0; z-index: 2; background: var(--bg); }
+}
 
 .home-brand { display: flex; align-items: center; gap: 8px; color: var(--accent); }
 .home-brand h1 { margin: 0; flex: 1; font-size: var(--text-md); font-weight: 600; color: var(--fg); }

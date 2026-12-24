@@ -102,15 +102,17 @@ def _allow(card):
 
 
 def tools(ctx):
-    """(open cards by id, {"snoozed", "notify", "retries"}) from the functions behind the older page (#985)."""
+    """(open cards by id, {"snoozed", "snoozedCalls", "snoozePresets", "notify", "retries"}) from the functions
+    behind the older page (#985, #1069)."""
     import fleet_decisions
+    import fleet_table
     cards = fleet_decisions.open_cards(include_snoozed=True)[0]
-    tabled = sum(1 for r in ctx.mesh.decisions(path=ctx.path("decisions.jsonl")) if r.get("status") == ctx.mesh.TABLED)
+    away = fleet_decisions.snoozed_calls(cards)
     retries = [{"id": c["id"], "question": c.get("question") or "", "verbatim": c.get("verbatim") or "",
                 "relayedTo": c["relayedTo"], "badge": c["badge"]}
                for c in fleet_decisions.called_list() if c["retry"]]
     return ({c["id"]: c for c in cards},
-            {"snoozed": tabled + sum(1 for c in cards if c.get("snoozedUntil")),
+            {"snoozed": len(away), "snoozedCalls": away, "snoozePresets": list(fleet_table.SNOOZE_PRESETS),
              "notify": bool(fleet_decisions.load_config().get("notify", True)), "retries": retries})
 
 
@@ -123,15 +125,16 @@ def _labelled(ctx, rows):
 
 
 def calls(ctx):
-    """(200, {"decide", "calls": [...], "snoozed", "notify", "retries"}) per api-v1.md "Calls (DECIDE)". A store that
-    tools() can't read costs the buttons, never the cards."""
+    """(200, {"decide", "calls": [...]} and what tools() gives) per api-v1.md "Calls (DECIDE)". A store that tools() can't
+    read costs the buttons, never the cards."""
     out = {"decide": decide_desk(ctx), "calls": _labelled(ctx, open_rows(ctx))}
     try:
         cards, extra = tools(ctx)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         ctx.mesh.log("ui calls: no Snooze, Refresh, Retry or Notify buttons: %s: %s" % (type(e).__name__, e))
         return 200, out
-    out["calls"] = [dict(c, allow=_allow(cards.get(c["id"]) or {})) for c in out["calls"]
+    out["calls"] = [dict(c, allow=_allow(cards.get(c["id"]) or {}),
+                         topic=(cards.get(c["id"]) or {}).get("topic") or "") for c in out["calls"]
                     if not (cards.get(c["id"]) or {}).get("snoozedUntil")]
     out.update(extra)
     return 200, out

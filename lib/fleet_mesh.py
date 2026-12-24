@@ -1856,6 +1856,12 @@ _APPROVAL_COUNTDOWN = re.compile(r"will automatically block this request in \d+:
 _APPROVAL_OPTION = re.compile(r"^(?:\d+\.\s+)?(?:Yes|No)\b")
 
 
+def esc_footer(row):
+    """A dialog's footer row that offers Esc to cancel. Claude Code 2.1.358 writes `tab to amend \u00b7 esc to cancel` where
+    2.1.337 wrote `Esc to cancel \u00b7 Tab to amend`, so case and place in the row don't count (issue #1071)."""
+    return "esc to cancel" in [p.strip().lower() for p in row.split("\u00b7")]
+
+
 def approval_dialog(screen):
     """Issue #370: {"reason": str, "countdown": bool} when a captured screen ends in Claude's approval dialog, else
     None. Whole rows only; a `Do you want to proceed?` row, a Yes and a No option row and the `Esc to cancel` footer
@@ -1866,7 +1872,7 @@ def approval_dialog(screen):
     if top is None:
         return None
     below = rows[top + 1:]
-    if "Yes" not in below or "No" not in below or not any(r.startswith("Esc to cancel") for r in below):
+    if "Yes" not in below or "No" not in below or not any(esc_footer(r) for r in below):
         return None
     for ln in lines[top + 1:]:
         t = _plain(screen_cells(ln)).strip().lstrip("\u2502").strip()
