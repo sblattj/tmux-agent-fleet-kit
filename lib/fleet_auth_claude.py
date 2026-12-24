@@ -34,6 +34,8 @@ the wrong account.
            --reauth-wait 0 does neither and fails at once.
         5. After the CLI exits, the Claude config is read again: its email and organization must be the expected ones,
            or the login is reported failed (exit 4) for the human to put right. The kit does not try to repair it.
+           A CLI that exits non-zero, doesn't finish or ends early has its own last error line in the reason
+           (last_error, #1084): secrets masked, or left out when one could remain.
         Exits: 0 signed in as the expected account; 1 refused or a step failed; 3 the browser is signed in as another
         account (nothing authorized); 4 signed in, but the account or organization changed.
 
@@ -71,6 +73,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import time
 import urllib.parse
 
@@ -90,6 +93,109 @@ STRIP_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOK
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)")
 _URL = re.compile(r"https?://[^\s\"'<>]+/oauth/authorize\?[^\s\"'<>]+")
 _EMAIL = re.compile(r"([A-Za-z0-9._%+*•·-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+
+SAID_MAX = 160  # of the CLI's own line in a failure reason (#1084)
+TAIL_MAX = 20000
+DROPPED = "its last line was dropped: it could hold a secret"
+_ROW = re.compile(r"\x1b\[[\d;]*[HfBEd]")  # a TUI starts another row here
+_CURSOR = re.compile(r"\x1b\[\d*[CG]")  # and moves the cursor where a space would be
+_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b.")
+_PROMPT = re.compile(r"Paste code here[^>\r\n]*>")
+_NOISE = re.compile(r"at .*[:)]\d*\)?$|\"?\w+\"?: (true|false),?$")  # a stack frame, a flag in an error dump
+_ERRWORD = re.compile(r"error|fail|invalid|denied|expired|reject|forbidden|unauthori|unable|could not|cannot|refused|"
+                      r"timed? ?out|status( code)? \d{3}|(?-i:\bE[A-Z]{4,})", re.I)
+# errnos and error codes (ERR_X, ECONNRESET, invalid_grant): why it failed, never a secret
+_CONSTANT = re.compile(r"(E[A-Z]{3,}|[A-Z]+(_[A-Z0-9]+)+|[a-z]+(_[a-z]+)+)[.,:;]?$")
+_KEYWORD = r"(?:token|secret|state|key|password|verifier|challenge|authorization|cookie|session)"
+_MASKS = [(re.compile(p, re.I), to) for p, to in (
+    (r"\b[a-z][a-z0-9+.-]*://[^\s?#@]*[?#@]\S*", "[url]"),
+    (r"\?[^\s?]{4,}", "[query]"),
+    (r"[&#][\w%.-]+=\S*", "[query]"),
+    (r"\b(bearer|basic)\s+[^\s\"']{8,}", r"\1 [hidden]"),
+    (r"\b(?:sk|gh[pousr]|xox[abposr])[-_][^\s\"']{6,}", "[hidden]"),
+    (r"\b(" + _KEYWORD + r"\s+)(?=[^\s\"']*\d)(?=[^\s\"']*[a-z])[^\s\"']{8,}", r"\1[hidden]"),
+)]
+_VALUE = re.compile(r"(" + _KEYWORD + r"[\"']?\s*[:=]\s*[\"']?)([^\s\"',;{}\[\]]{6,})", re.I)
+_RUN = re.compile(r"[A-Za-z0-9_+=~%-]{16,}")
+_SLASHED = re.compile(r"(?<![\w.:/-])[A-Za-z0-9+=]+(/[A-Za-z0-9+=]+)+(?![\w.-])")
+
+
+def _opaque(m):
+    """A long run that reads like a token or an id, not like words or an error code."""
+    s = m.group(0)
+    if _CONSTANT.match(s):
+        return s
+    mixed = len(s) >= 20 and re.search(r"[a-z]", s) and re.search(r"[A-Z]", s)
+    return "[hidden]" if mixed or len(s) >= 32 or re.search(r"\d", s) else s
+
+
+def _slashed(m):
+    s = m.group(0)
+    return "[hidden]" if len(s) >= 24 and all(re.search(c, s) for c in (r"\d", r"[a-z]", r"[A-Z]")) else s
+
+
+def _plain(before, value):
+    """An errno or error code, or an ordinary word of a sentence (never one in quotes)."""
+    return bool(_CONSTANT.match(value) or before[-1] not in "\"'" and re.match(r"[a-z]+[.,:;]?$", value))
+
+
+def _squash(text):
+    return re.sub(r"[^A-Za-z0-9]", "", text).lower()
+
+
+def last_error(text, code=""):
+    """(line, dropped): the last error line in what `claude auth login` printed, safe to print and log, or ("", False)
+    when it printed none. `code` is what was typed into it: the terminal echoes that back, and an echo is no error
+    line. dropped: there was a line, but it could still hold a secret."""
+    code = code or ""
+    parts = sorted({p for p in [code] + code.split("#") if p}, key=len, reverse=True)
+    text = _ESCAPE.sub("", _CURSOR.sub(" ", _ROW.sub("\n", text or "")))
+    rubbed = 1
+    while rubbed:  # a backspace takes back the character before it
+        text, rubbed = re.subn(r"[^\x08\r\n]\x08", "", text)
+    text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), text)
+    text = re.sub(r"\\+([\"'])", r"\1", text)  # JSON inside JSON
+    found = []
+    for raw in re.split(r"[\r\n]+", _PROMPT.sub("\n", text)):
+        line = "".join(c for c in raw.replace("\t", " ") if not unicodedata.category(c).startswith("C"))
+        line = " ".join(line.split())
+        bare = _squash(line)
+        if not bare or _NOISE.match(line) or (code and bare in _squash(code)):  # the last: part of the echo
+            continue
+        if re.match(r"[*•·]{4,}[\w#-]{0,8}$", line):  # a masked echo
+            continue
+        for p in parts:
+            line = line.replace(p, "[code]")
+        rest = line.replace("[code]", "")
+        if _squash(rest) and ("[code]" not in line or _ERRWORD.search(rest)):
+            found.append(line)
+    if not found:
+        return "", False
+    errors = [ln for ln in found if _ERRWORD.search(ln)]
+    said = [ln for ln in found if re.match(r"\"(message|error_description)\"\s*:", ln)]  # a JSON body's own words
+    line = (said or errors or found)[-1]
+    squashed = _squash(line.replace("[code]", " "))
+    for p in (_squash(p) for p in code.split("#")):  # a piece of the code: cut off, spaced out, punctuated, recased
+        n = min(len(p), 6)
+        if n >= 4 and any(p[i:i + n] in squashed for i in range(len(p) - n + 1)):
+            return "", True
+    # whole words with an @: no address pattern knows every shape of one
+    line = " ".join("[email]" if "@" in w or "%40" in w else w for w in line.split(" "))
+    for pattern, to in _MASKS:
+        line = pattern.sub(to, line)
+    line = _VALUE.sub(lambda m: m.group(0) if _plain(m.group(1), m.group(2)) else m.group(1) + "[hidden]", line)
+    line = _SLASHED.sub(_slashed, _RUN.sub(_opaque, line))
+    if A.is_secret(line):
+        return "", True
+    return line if len(line) <= SAID_MAX else line[:SAID_MAX - 3] + "...", False
+
+
+def _with_said(note, cli, code=""):
+    """`note` plus the CLI's own reason, when it printed one."""
+    line, dropped = last_error(cli.said(), code)
+    if line and not A.is_secret("%s; it said: %s" % (note, line)):  # A.end refuses such a note and keeps the slot
+        return "%s; it said: %s" % (note, line)
+    return "%s; %s" % (note, DROPPED) if line or dropped else note
 
 
 def bind(mod):
@@ -248,6 +354,7 @@ def _held(sign_in, cli):
         return "this sign-in was ended or its slot was taken over"
     if A._age(slot.get("at")) > A.slot_secs():
         return "this sign-in held its slot longer than %ds" % A.slot_secs()
+    cli.drain()
     return "claude auth login ended early" if cli.done() else ""
 
 
@@ -310,6 +417,7 @@ class _Login:
         env["COLUMNS"], env["LINES"] = "4000", "50"  # one long line: the URL never wraps
         env.update(env_extra or {})
         self.buf = ""
+        self.tail, self.cut = "", False  # what it printed since mark(), for the reason of a failure
         self.pid, self.fd = pty.fork()
         if self.pid == 0:  # child
             try:
@@ -342,9 +450,38 @@ class _Login:
                 return False
             if not chunk:
                 return False
-            self.buf = (self.buf + _ANSI.sub("", chunk.decode("utf-8", "replace")))[-200000:]
+            self._take(chunk)
             return True
         return True
+
+    def _take(self, chunk):
+        text = chunk.decode("utf-8", "replace")
+        self.buf = (self.buf + _ANSI.sub("", text))[-200000:]
+        self.cut = self.cut or len(self.tail) + len(text) > TAIL_MAX
+        self.tail = (self.tail + text)[-TAIL_MAX:]
+
+    def mark(self, partial=False):
+        """Forget what was printed so far. partial: the line being printed goes too."""
+        self.tail, self.cut = "", partial
+
+    def drain(self, quiet=0.0):
+        """Read what is waiting on the pty, until nothing comes for `quiet` seconds (a second at most). On macOS a CLI
+        that prints and exits does not end until its output is read, and unread output is lost."""
+        end = time.time() + 1
+        while time.time() < end and select.select([self.fd], [], [], quiet)[0]:
+            try:
+                chunk = os.read(self.fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            self._take(chunk)
+
+    def said(self):
+        """Everything printed since mark()."""
+        self.drain(0.1)
+        # a cut tail starts mid-line, where a mask may no longer see what the line began with
+        return re.sub(r"^[^\r\n]*", "", self.tail) if self.cut else self.tail
 
     def url(self, secs):
         end = time.time() + secs
@@ -491,6 +628,10 @@ def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
     opened = False
     result, note, rc = "failed", "", 1
     typed = False
+    code = None
+
+    def ended(note):
+        return _with_said(note, cli) if "claude auth login ended early" in note else note
     caught = _catch_signals()
     try:
         cli = _Login()
@@ -499,11 +640,12 @@ def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
             return _held(row["id"], cli)
         url = cli.url(URL_SECS)
         if not url:
-            note = "claude auth login printed no authorize URL within %ds" % URL_SECS
+            note = _with_said("claude auth login printed no authorize URL within %ds" % URL_SECS, cli)
             return 1, {"result": "failed", "reason": note}
         if not url_ok(url):
             note = "the authorize URL's host %s is not on the allowlist" % (urllib.parse.urlsplit(url).hostname or "?")
             return 1, {"result": "failed", "reason": note}
+        cli.mark(partial=True)  # the URL, any of it still to come and what was before are no reason for a failure
         env = {"FLEET_AUTH_CLAUDE_URL": url, "FLEET_AUTH_STEP_DIR": sdir}
         opened = True
         w = _step(argv, "whoami", env, stop=stop)
@@ -518,10 +660,10 @@ def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
                     _fresh_sign_in(argv, w, env, reauth_wait, email, row["id"], stop)
                 fresh = True
                 if not w.get("ok") and not w.get("stopped"):
-                    note = "reauth: %s; nothing authorized" % (w.get("reason") or "failed")
+                    note = ended("reauth: %s; nothing authorized" % (w.get("reason") or "failed"))
                     return 1, {"result": "failed", "reason": note}
             if w.get("stopped"):
-                note = "%s; nothing authorized" % w.get("reason")
+                note = ended("%s; nothing authorized" % w.get("reason"))
                 return 1, {"result": "failed", "reason": note}
             page = parse_logged_in(w.get("loggedInAs")) if w.get("ok") else None
             longer = matches(page, email) and other_full_address(w.get("loggedInAs"), email)
@@ -540,7 +682,7 @@ def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
                 break
             w = a
         if not a.get("ok"):
-            note = "authorize: %s" % (a.get("reason") or "failed")
+            note = ended("authorize: %s" % (a.get("reason") or "failed"))
             return 1, {"result": "failed", "reason": note}
         with open(code_file) as f:
             code = f.read().strip()
@@ -557,19 +699,19 @@ def login(ask_id="", expect_account="", expect_org="", reauth_wait=REAUTH_WAIT):
         try:
             if not why:
                 typed = True
+                cli.mark()
                 cli.send(code + "\r")
         except OSError:
             why = "claude auth login ended early"
-        code = None
         if why:
-            note = "%s; the code was not used" % why
+            note = ended("%s; the code was not used" % why)
             return 1, {"result": "failed", "reason": note}
         ex = cli.wait(LOGIN_SECS)
         if ex is None:
-            note = "claude auth login did not finish within %ds after the code" % LOGIN_SECS
+            note = _with_said("claude auth login did not finish within %ds after the code" % LOGIN_SECS, cli, code)
             return 1, {"result": "failed", "reason": note}
         if ex != 0:
-            note = "claude auth login exited %d" % ex
+            note = _with_said("claude auth login exited %d" % ex, cli, code)
             return 1, {"result": "failed", "reason": note}
         email2, org2 = account()
         if email2.lower() != email.lower() or org2 != org:

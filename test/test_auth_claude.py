@@ -29,6 +29,8 @@ FA = os.path.join(ROOT, "bin", "fleet-auth")
 FIX = os.path.join(ROOT, "test", "fixtures", "claude")
 CODE = "FAKECODE0123456789abcdefXYZ#fakestate123"
 EMAIL, ORG = "alice@example.com", "0000aaaa-1111-2222-3333-444455556666"
+WRONG = "WRONGCODE9876543210zyxwvu#otherstate456"  # a code the fake claude refuses
+DROPPED = "its last line was dropped: it could hold a secret"
 
 
 def read_jsonl(p):
@@ -380,10 +382,129 @@ class ClaudeLoginCase(unittest.TestCase):
         self.assertIn("authorize: no Authorize button", out)
         self.assert_clean()
 
-    def test_wrong_code_fails(self):
-        rc, out = self.run_fa("claude-login", FAKE_DRIVER_CODE="SOMEOTHERCODE0123456789#zz")
+    def failed_login(self, fail=None, *args):
+        """A login whose typed code the CLI refuses, printing `fail`. Returns (output, the two failed rows' notes).
+        Neither the code typed nor a half of it may be anywhere."""
+        extra = {} if fail is None else {"FAKE_CLAUDE_FAIL": fail}
+        rc, out = self.run_fa("claude-login", *args, FAKE_DRIVER_CODE=WRONG, **extra)
         self.assertEqual(rc, 1, out)
-        self.assertIn("claude auth login exited 1", out)
+        notes = [self.rows("claude-login")[-1]["note"], self.rows("ended")[-1]["note"]]
+        for text in [out] + notes:
+            for part in [WRONG] + WRONG.split("#"):
+                self.assertNotIn(part, text)
+        self.assert_clean()
+        return out, notes
+
+    def test_wrong_code_fails(self):
+        out, notes = self.failed_login()
+        want = "claude auth login exited 1; it said: OAuth error: invalid code"
+        self.assertIn(want, out)
+        self.assertEqual(notes, [want, want])
+        self.assertEqual(self.rows("ended")[-1]["result"], "failed")
+
+    def test_the_echo_of_the_code_is_never_the_error_line(self):
+        out, notes = self.failed_login("")  # nothing printed: only the terminal's echo of what was typed
+        self.assertEqual(notes, ["claude auth login exited 1"] * 2)
+        self.assertNotIn("it said", out)
+
+    def test_the_line_has_the_code_its_halves_tokens_urls_and_emails_masked(self):
+        fail = ("\x1b[31mLogin failed\x1b[0m\x07: bad {code} ({left} / {right}) for carol.d@example.net with "
+                "sk-ant-oat01-AbCdEf0123456789 at https://example.com/cb?code=abc&state=def")
+        out, notes = self.failed_login(fail, "--json")
+        want = ("claude auth login exited 1; it said: Login failed: bad [code] ([code] / [code]) for [email] with "
+                "[hidden] at [url]")
+        reply = next(ln for ln in out.splitlines() if ln.startswith("{"))
+        self.assertEqual(json.loads(reply)["reason"], want)
+        self.assertEqual(notes, [want, want])
+
+    def test_a_line_that_could_still_hold_a_secret_is_dropped_and_said(self):
+        for fail in ("error: cut off code {left:.12}", "error: the password is hunter2!"):
+            fail = fail.replace("{left:.12}", WRONG[:12])
+            out, notes = self.failed_login(fail)
+            self.assertEqual(notes, ["claude auth login exited 1; %s" % DROPPED] * 2)
+            self.assertNotIn(WRONG[:12], out)
+            self.assertNotIn("hunter2", out)
+
+    def test_a_long_line_is_cut(self):
+        _, notes = self.failed_login("error: " + "very long words " * 40)
+        self.assertTrue(notes[0].endswith("..."), notes[0])
+        self.assertLess(len(notes[0]), 220)
+
+    def test_a_cli_that_ends_before_the_code_says_why(self):
+        out = self.during_the_wait(lambda: None, FAKE_CLAUDE_EXIT_AFTER="3",
+                                   FAKE_CLAUDE_FAIL="Error: connect ECONNREFUSED")
+        self.assertIn("claude auth login ended early; nothing authorized; it said: Error: connect ECONNREFUSED", out)
+
+    def test_the_line_picked_from_what_the_cli_printed(self):
+        c = load_kit().claude
+        pick = lambda text: c.last_error(text, WRONG)
+        left, right = WRONG.split("#")
+        self.assertEqual(pick(""), ("", False))
+        for echo in (WRONG + "\r\n", "Paste code here if prompted > " + WRONG, left[:5], "*" * 30 + right[-4:]):
+            self.assertEqual(pick(echo), ("", False), echo)
+        self.assertEqual(pick("Error: bad request\r\n    at login (cli.js:1:2)\r\n}\r\n"), ("Error: bad request", False))
+        self.assertEqual(pick("OAuth\x1b[1Cerror:\x1b[1Cstatus code 400"), ("OAuth error: status code 400", False))
+        self.assertEqual(pick("Still waiting\r\n"), ("Still waiting", False))
+        self.assertEqual(pick("error " + " ".join(left)), ("", True))  # spaced out: still the code
+        for secret in ('{"error":"x","access_token":"abcdefgh"}', "failed: Bearer abcdefghij",
+                       "failed: id 0000aaaa-1111-2222-3333-444455556666", "failed for carol%40example.net"):
+            line, _ = pick(secret)
+            for bad in ("abcdefgh", "444455556666", "carol"):
+                self.assertNotIn(bad, line, secret)
+
+    def test_no_shape_of_the_line_lets_a_secret_through(self):
+        c = load_kit().claude
+        left, right = WRONG.split("#")
+        pieces = [left[i:i + 6] for i in range(len(left) - 5)] + [right[i:i + 6] for i in range(len(right) - 5)]
+        for text in ("".join(ch + "\b*" for ch in WRONG),
+                     "error: bad " + "-".join(left[i:i + 4] for i in range(0, len(left), 4)),
+                     "error: bad " + ".".join(left[i:i + 3] for i in range(0, len(left), 3)),
+                     "error: invalid code %s\u2026%s" % (left[:7], right[-7:]),
+                     "\u2502 %s \u2502\r\n\u2502 %s \u2502" % (left, right[-7:])):
+            line, _ = c.last_error(text, WRONG)
+            self.assertEqual([p for p in pieces if p in line], [], (text, line))
+        for text, bad in ((r'{"message":"{\"password\":\"hunter2xy\"}"}', "hunter2"),
+                          (r'Error {\"refresh_token\":\"abCD1234efGH\"}', "abCD1234"),
+                          ("Error: denied for carol.danvers@exam\u2026", "carol"),
+                          ("Error: denied for carol.danvers@\r\nexample.com", "carol"),
+                          ("Error: denied for carol@b\u00fccher.de", "carol"),
+                          (r"Error: denied for carol\u0040example.net", "carol"),
+                          ("Error: denied for carol@corp", "carol"),
+                          ("Error: denied for miles.o'brien@example.com", "miles"),
+                          ("Error: denied for carol=work@example.com", "carol"),
+                          ("error at https://example.com/cb?code='abc123XY'", "abc123"),
+                          ("Error: bad redirect /cb?code='abc123XY'", "abc123"),
+                          ("Error: GET /magic?Ab12cd34ef failed", "Ab12cd"),
+                          ("Error: rejected ab12CD34ef/GH56ij78KL/mn90OP12qr", "GH56ij"),
+                          ("Error: invalid access token abCD1234efGH", "abCD1234")):
+            line, _ = c.last_error(text, WRONG)
+            self.assertNotIn(bad, line, (text, line))
+
+    def test_the_line_still_says_why(self):
+        c = load_kit().claude
+        for text, want in (
+                ("Login rejected by server (403)\r\nEnter code: " + WRONG, "Login rejected by server (403)"),
+                ("AxiosError: Request failed with status code 403\r\n  isAxiosError: true,",
+                 "AxiosError: Request failed with status code 403"),
+                ("Error: connect ECONNRESET\r\n    at AxiosError.from (file.js:1:2)", "Error: connect ECONNRESET"),
+                ('{\r\n "type": "permission_error",\r\n "message": "Organization disabled"\r\n}\r\n'
+                 ' "type": "permission_error"', '"message": "Organization disabled"'),
+                ("Error: UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "Error: UNABLE_TO_GET_ISSUER_CERT_LOCALLY"),
+                ("Error: ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION", "Error: ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION"),
+                ("Failed to exchange token: ECONNREFUSED 127.0.0.1:443",
+                 "Failed to exchange token: ECONNREFUSED 127.0.0.1:443"),
+                ("OAuth error: invalid_grant", "OAuth error: invalid_grant"),
+                ("Error fetching token: getaddrinfo ENOTFOUND", "Error fetching token: getaddrinfo ENOTFOUND"),
+                ("OAuth error: status 400\x1b[12;1HPaste code here if prompted > ", "OAuth error: status 400")):
+            self.assertEqual(c.last_error(text, WRONG), (want, False), text)
+
+    def test_the_rest_of_the_url_line_is_no_reason(self):
+        c = load_kit().claude
+        cli = c._Login.__new__(c._Login)
+        cli.drain = lambda quiet=0.0: None
+        cli.mark(partial=True)
+        cli.tail = "4wXy7z\r\n\r\nPaste code here if prompted > "
+        self.assertEqual(c.last_error(cli.said(), ""), ("", False))
 
     # ------------------------------------------------------------ the kit's own parser on the fixture pages
 
