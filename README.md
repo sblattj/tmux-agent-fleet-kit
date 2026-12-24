@@ -2248,7 +2248,7 @@ To turn it off:
 
 Lanes that already run keep their screen until their next start.
 
-Claude can turn its own fullscreen off after starts that crashed. The kit's setting goes over that, so the kit has its own way out: a Claude that dies while it starts in fullscreen is started once more on the normal screen, in the same pane, and the launch prints a `WARN`. The next launch tries fullscreen again. When the second start dies too, the launch is a `FAIL`, never an `OK`. A `--no-proof` launch has no second start.
+Claude can turn its own fullscreen off after starts that crashed. The kit's setting goes over that, so the kit has its own way out: a Claude that dies while it starts in fullscreen is started once more on the normal screen, in the same pane and on the same session, and the launch prints a `WARN`. The next launch tries fullscreen again. When the second start dies too, the launch is a `FAIL`, never an `OK`. A `--no-proof` launch has no second start.
 
 ### Watching a sign-in: `fleet signin-view`
 

@@ -2603,17 +2603,29 @@ command -v node >/dev/null 2>&1 || export PATH=\"\$PATH\":$(printf '%q' "$nodedi
   # issue #1071: CLAUDE_CODE_NO_FLICKER=1 also turns off Claude's own way out of a fullscreen start that crashes, so the
   # lane has one. $name.fs-start is there only until the launcher proved the start: a Claude that died by itself before
   # that (not a clean exit, not a stop's signal) is started once more on the normal screen, in the same pane. The next
-  # launch writes the settings anew and tries fullscreen again.
-  local fs_retry= q_fs q_rset
+  # launch writes the settings anew and tries fullscreen again. The first Claude has exited by then (it ran in the
+  # foreground), and the second one is on the same session. Claude 2.1.358 refuses a --session-id that has a transcript
+  # file, and a --resume of one with no message in it. So a fresh start whose first prompt is in the transcript is
+  # resumed, with that prompt again since its turn was cut off; a file with only title and mode rows is set aside first.
+  local fs_retry= q_fs q_rset fs_cmd=$cmd
   if [ "$fsforced" = 1 ]; then
     q_fs=$(printf '%q' "$ldir/$name.fs-start"); q_rset=$(printf '%q' "$rset")
+    if [ "$resume" = 0 ]; then
+      fs_cmd="t=\$(ls \"\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}\"/projects/*/$sid.jsonl 2>/dev/null | head -n 1)
+    if [ -n \"\$t\" ] && ! grep -qE '\"type\": ?\"(user|assistant)\"' \"\$t\"; then mv \"\$t\" \"\$t.start-died\"; t=; fi
+    if [ -n \"\$t\" ]; then
+      ${cmd/ --session-id $sid --/ --resume $sid --}
+    else
+      $cmd
+    fi"
+    fi
     fs_retry=$(cat <<EOF
 if [ -e $q_fs ] && [ "\$rc" != 0 ] && [ "\$rc" != 129 ] && [ "\$rc" != 130 ] && [ "\$rc" != 143 ]; then
   rm -f $q_fs
   if jq '.env += {CLAUDE_CODE_NO_FLICKER: "0", CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN: "1"}' $q_rset > $q_rset.tmp && mv $q_rset.tmp $q_rset; then
     fl "$name fullscreen start died rc=\$rc, starting on the normal screen"
     stty sane 2>/dev/null; printf '\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?2004l\\033[?1049l\\033[?25h'
-    $cmd
+    $fs_cmd
     rc=\$?
   fi
 fi

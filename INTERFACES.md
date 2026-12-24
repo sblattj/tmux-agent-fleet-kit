@@ -2763,7 +2763,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN` `0` and `CLAUDE_CODE_DISABLE_MOUSE` `0`; an `--env` of the same name wins and is
   kept in launch.json. Off: none of the three. With the first two at those values and the start proof on,
   `launch/<lane>.fs-start` exists until the proof ends; while it does, a Claude that exits with any code but 0, 129, 130
-  or 143 is started once more by the lane's script with `NO_FLICKER` `0` and `DISABLE_ALTERNATE_SCREEN` `1`, and
+  or 143 is started once more by the lane's script with `NO_FLICKER` `0` and `DISABLE_ALTERNATE_SCREEN` `1`, on the same
+  session (`--resume` when the transcript has a user or assistant row; one with neither is renamed to
+  `<sid>.jsonl.start-died` and `--session-id` used again), and
   `<lane> fullscreen start died rc=N, starting on the normal screen` goes to log/fleet.log. The proof follows the new pid
   into the roster and prints a WARN line on stderr. The proof ends with a check that Claude still runs after its first
   frame; dead: FAIL, exit 1.

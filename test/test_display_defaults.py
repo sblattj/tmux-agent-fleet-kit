@@ -126,7 +126,7 @@ class Fullscreen(Base):
 
 DYING = """#!/usr/bin/env python3
 # registers like Claude Code; with fullscreen forced it dies on its first frame ($DD_DIE all: on the normal screen too)
-import json, os, signal, sys, time
+import json, os, signal, sys
 a = sys.argv[1:]
 if "--version" in a:
     print("2.1.358 (Claude Code)"); sys.exit(0)
@@ -137,7 +137,11 @@ home = os.environ["FLEET_CLAUDE_HOME"]
 logs = os.path.join(os.environ["HOME"], ".claude", "projects", "slug")
 os.makedirs(home + "/sessions", exist_ok=True); os.makedirs(logs, exist_ok=True)
 with open(os.environ["FLEET_STATE"] + "/dd-starts", "a") as f:
-    f.write("fullscreen\\n" if full else "normal\\n")
+    f.write("%s:%s\\n" % ("fullscreen" if full else "normal", "resume" if "--resume" in a else "new"))
+if "--resume" not in a and os.path.exists("%s/%s.jsonl" % (logs, sid)):
+    sys.exit("Error: Session ID %s is already in use." % sid)
+if "--resume" in a and os.path.exists("%s/%s.jsonl" % (logs, sid)) and '"user"' not in open("%s/%s.jsonl" % (logs, sid)).read():
+    sys.exit("No conversation found with session ID: %s" % sid)
 if full:
     sys.stdout.write("\\x1b[?1049h"); sys.stdout.flush()
 with open("%s/%s.jsonl" % (logs, sid), "a") as f:
@@ -145,10 +149,15 @@ with open("%s/%s.jsonl" % (logs, sid), "a") as f:
 with open("%s/sessions/%d.json" % (home, os.getpid()), "w") as f:
     json.dump({"pid": os.getpid(), "sessionId": sid, "name": a[a.index("-n") + 1] if "-n" in a else ""}, f)
 die = os.environ.get("DD_DIE", "")
+if full and die == "early":
+    os.remove("%s/%s.jsonl" % (logs, sid))
+if full and die == "titled":
+    open("%s/%s.jsonl" % (logs, sid), "w").write('{"type":"custom-title"}\\n')
 if die == "all" or (full and die):
     os.kill(os.getpid(), signal.SIGKILL)
 sys.stdout.write("\\u276f \\n"); sys.stdout.flush()
-time.sleep(300)
+while sys.stdin.readline():  # ends when the tmux server is killed: no stub outlives its test
+    pass
 """
 
 
@@ -171,27 +180,35 @@ class CrashOnStart(Base):
 
     def test_a_good_start_is_left_alone(self):
         rc, out, starts = self.go("")
-        self.assertEqual((rc, starts), (0, ["fullscreen"]), out)
+        self.assertEqual((rc, starts), (0, ["fullscreen:new"]), out)
         self.assertNotIn("normal screen", out)
 
     def test_a_fullscreen_crash_starts_on_the_normal_screen(self):
-        for mode in ("prompt", "resume"):
-            rc, out, starts = self.go("fullscreen", name="dd-crash-" + mode, mode=mode)
-            self.assertEqual((rc, starts[-2:]), (0, ["fullscreen", "normal"]), out)
-            self.assertIn("WARN dd-crash-%s: Claude died while starting in fullscreen" % mode, out)
-            self.assertIn("OK dd-crash-" + mode, out)
+        """The same session: resumed once its first prompt is in the transcript, else started new."""
+        for name, die, mode, want in (("a", "fullscreen", "prompt", ["fullscreen:new", "normal:resume"]),
+                                      ("b", "early", "prompt", ["fullscreen:new", "normal:new"]),
+                                      ("d", "titled", "prompt", ["fullscreen:new", "normal:new"]),
+                                      ("c", "fullscreen", "resume", ["fullscreen:resume", "normal:resume"])):
+            rc, out, starts = self.go(die, name="dd-crash-" + name, mode=mode)
+            self.assertEqual((rc, starts[-2:]), (0, want), out)
+            self.assertIn("WARN dd-crash-%s: Claude died while starting in fullscreen" % name, out)
+            self.assertIn("OK dd-crash-" + name, out)
+            with open(os.path.join(self.tmp, "state", "roster.json")) as f:
+                row = json.load(f)["dd-crash-" + name]
+            live = subprocess.run(["pgrep", "-lf", os.path.basename(self.tmp) + "/claude-dying .*" + row["session_id"]], capture_output=True, text=True).stdout.strip().split("\n")
+            self.assertEqual([p.split()[0] for p in live], [str(row["pid"])], "\n".join(p[-400:] for p in live))
 
     def test_dying_both_times_is_a_failure(self):
         rc, out, starts = self.go("all")
         self.assertNotEqual(rc, 0, out)
-        self.assertEqual(starts, ["fullscreen", "normal"], out)
+        self.assertEqual(starts, ["fullscreen:new", "normal:resume"], out)
         self.assertNotIn("OK dd-crash", out)
         self.assertIn("CLAUDE_CODE_NO_FLICKER=0", out)
 
     def test_no_second_start_when_fullscreen_is_off(self):
         rc, out, starts = self.go("all", "--env", "CLAUDE_CODE_NO_FLICKER=0")
         self.assertNotEqual(rc, 0, out)
-        self.assertEqual(starts, ["normal"], out)
+        self.assertEqual(starts, ["normal:new"], out)
 
 
 class Mouse(Base):
