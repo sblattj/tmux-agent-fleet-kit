@@ -1,10 +1,11 @@
 // The side list (#1078): the calls that need an answer now, then the rest by area. A row's title opens the call in the
 // middle, and its pick answers it with the version on screen, which the hub refuses when the call changed. Anything that
 // makes one click unsafe (no pick, two different picks, out of date, acts outside the fleet) makes the pick open the call.
+// So does a tap: without a mouse to rest on it, the pick's downside shows only on the open call.
 // While the mouse is over the list no row moves by itself (useSteady).
 import { useContext, useLayoutEffect, useRef, useState, type ComponentProps, type JSX, type ReactNode } from "react";
 import { ApiError, STALE_VERSION, type AnswerEntry, type Call } from "../../api/types";
-import { LabelTag } from "../../calls/CallLabel";
+import { drawnLabel, LabelTag } from "../../calls/CallLabel";
 import { useOnScreen } from "../../calls/onScreen";
 import { errorNote } from "../../compose/errorNote";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
@@ -14,6 +15,7 @@ import { callKey, callSummary } from "../item";
 import { LiveAnswers } from "../ledger";
 import { Panel } from "../Panel";
 import { oneLine } from "../right/format";
+import { byTouch, useNoHover } from "../useNoHover";
 import { useSteady, type SteadyRow } from "../useSteady";
 import "./left.css";
 
@@ -84,6 +86,7 @@ export function CallTags(p: { call: Call; list?: boolean }): JSX.Element | null 
 export function Decisions(p: DecisionsProps): JSX.Element {
   const calls = p.calls ?? [];
   useAnswers();
+  const noHover = useNoHover();
   const live = useContext(LiveAnswers);
   const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
   const [over, setOver] = useState(false);
@@ -156,7 +159,9 @@ export function Decisions(p: DecisionsProps): JSX.Element {
     const look = lookAt(c);
     const was = answerState(c);
     const sent = !r.gone && was.phase !== "free";
-    const hit = r.gone || sent ? null : oneClick(c);
+    const easy = r.gone || sent ? null : oneClick(c);
+    const hit = noHover ? null : easy;
+    const tag = drawnLabel(c.callLabel);
     const word = was.phase === "unsure" ? "maybe sent" : was.phase;
     const rec = look.rec;
     const why = look.alone && look.alone !== "needs a look" ? look.alone : "needs a look";
@@ -170,7 +175,9 @@ export function Decisions(p: DecisionsProps): JSX.Element {
             ? `Open ${c.id} to answer it. The asker picks ${look.asker.letter}, the desk picks ${look.desk.letter}`
             : !rec
               ? `Open ${c.id} to answer it, no recommendation`
-              : `Open ${c.id} to answer it: it ${why}. Recommended ${rec.letter}: ${rec.text}`;
+              : easy
+                ? `Open ${c.id} to answer it. Recommended ${rec.letter}: ${rec.text}`
+                : `Open ${c.id} to answer it: it ${why}. Recommended ${rec.letter}: ${rec.text}`;
     const open = (byKey: boolean) => {
       if (!r.gone) p.onOpen(callKey(c.id), byKey);
     };
@@ -205,15 +212,15 @@ export function Decisions(p: DecisionsProps): JSX.Element {
             data-open=""
             tabIndex={0}
             aria-disabled={r.gone || undefined}
-            aria-label={`Open ${c.id}${c.callLabel ? `, ${c.callLabel.label}` : ""}: ${oneLine(callSummary(c))}`}
-            title={c.callLabel?.line ?? undefined}
+            aria-label={`Open ${c.id}${tag ? `, ${tag.label}` : ""}: ${oneLine(callSummary(c))}`}
+            title={tag?.line ?? (c.ageText || undefined)}
             aria-current={p.held === callKey(c.id) ? "true" : undefined}
             onClick={(e) => open(e.detail === 0)}
           >
             <span className="two-lines">
-              {c.callLabel && (
+              {tag && (
                 <>
-                  <LabelTag label={c.callLabel} short />{" "}
+                  <LabelTag label={tag} short />{" "}
                 </>
               )}
               {callSummary(c)}
@@ -232,7 +239,7 @@ export function Decisions(p: DecisionsProps): JSX.Element {
                 // The lock, not the last render, decides: two clicks can land before React draws the first.
                 const now = answerState(c).phase;
                 if (now === "sending" || (hit && now !== "free")) return;
-                if (!hit) return open(e.detail === 0);
+                if (!hit || byTouch(e.nativeEvent)) return open(e.detail === 0);
                 // detail is 0 for a key press, which follows the focused row and so can't hit the wrong one.
                 if (e.detail > 0 && performance.now() - movedAt.current < MOVED_MS) {
                   setNote({ text: "The list just moved. Nothing was sent; click again.", error: false });

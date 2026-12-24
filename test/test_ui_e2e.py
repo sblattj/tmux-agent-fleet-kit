@@ -654,6 +654,53 @@ class TestBrowser(Base):
             self.assertEqual(sent()[2:], [dict(item, version=new)] * 2)
             self.assertEqual(len(typed()), 1)  # the one that was undone never went out
 
+    def test_a_tap_on_a_phone_opens_the_call_and_a_narrow_window_on_a_computer_keeps_the_one_click(self):
+        """#1078: a finger can't rest on a pick to see its downside, so the tap shows the call, and the answer is given there."""
+        b = self.browser
+        self.edit_call("Q901", at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 1500)))
+        pick, option = '[data-waiting="Q901"] .wait-rec', ".item .oc-option"
+        there = lambda sel: "!!document.querySelector(%s)" % json.dumps(sel)  # noqa: E731
+        sent = lambda: [(i["id"], i["letter"]) for p in b.posts("/api/v1/answers") for i in p["items"]]  # noqa: E731
+
+        def phone(on):
+            b.cdp.call("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": on})
+            b.cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": on, "maxTouchPoints": 5 if on else 1})
+
+        def tap(sel):
+            b.cdp.eval("document.querySelector(%s).scrollIntoView({block: 'nearest'})" % json.dumps(sel))
+            b.rest()
+            x, y = b.cdp.eval("(() => { const r = document.querySelector(%s).getBoundingClientRect(); "
+                              "return [r.x + r.width / 2, r.y + r.height / 2]; })()" % json.dumps(sel))
+            b.cdp.call("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})
+            b.cdp.call("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+
+        with self.hub() as h:
+            phone(True)
+            b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+            b.cdp.call("Network.enable")
+            b.cdp.wait(there(pick))
+            self.assertTrue(b.cdp.eval("matchMedia('(hover: none)').matches"))
+            self.assertFalse(b.cdp.eval(there(pick + "-live")))
+            tap(pick)
+            b.cdp.wait(there(option))
+            b.shot(os.path.join(self.shots, "fleet-ui-phone-tap-opens-the-call.png"))
+            self.assertEqual(sent(), [])
+            tap(option)
+            self.wait_for(lambda: sent() == [("Q901", "a")], "the option tapped on the open call is sent", 10)
+            b.cdp.wait(there(".bottombar .btn"))  # Undo
+            tap(".bottombar .btn")
+            b.cdp.wait("/^Undone, nothing was sent/.test(document.querySelector('.bottom-text').textContent)")
+
+            phone(False)
+            b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+            b.cdp.wait(there(pick + "-live"))
+            self.assertFalse(b.cdp.eval("matchMedia('(hover: none)').matches"))
+            b.rest()
+            b.mouse(pick)
+            self.wait_for(lambda: len(sent()) == 2, "a mouse click on the pick answers at once", 10)
+            self.assertFalse(b.cdp.eval(there(option)))
+            self.assertEqual(b.errors(), [])
+
     def test_a_call_or_draft_over_the_chat_never_covers_the_message_box(self):
         """The first screen (#989): hover shows the whole thing over the chat, a click keeps it, the box stays usable."""
         b = self.browser

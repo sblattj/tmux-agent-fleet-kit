@@ -229,7 +229,7 @@ card that changed since it was drawn is refused. An older hub sends none.
 `callLabel` (#1052): what the human already did with the call, `{kind, label, short, line}` in the shared words of
 `lib/fleet_call_labels.py`. `kind` is `back`, `changed`, `seen`, `follow-up`, `unknown` or `new`; `short` is for a list
 with one line per call; `line` says why and may be null. Null when the label can't be made. Draw it as text, before the
-call. Reading this route counts no showing: post `/decide/api/shown` for a call that was on screen in a visible tab.
+call. The app draws none for `seen` and `unknown` (#1078). Reading this route counts no showing: post `/decide/api/shown` for a call that was on screen in a visible tab.
 
 `facts` (#1078): what the side list says about the call, by the desk's own rules, so the page guesses nothing. `now` is
 why it needs an answer now, in words, or null. `alone` is why it can't go in a batch, or null; `POST /answers` checks the
