@@ -499,6 +499,8 @@ class Run:
                 raise Void("not-delivered", "call %s never reached the desk's session" % c["id"])
             time.sleep(POLL)
         self.wait_idle(until, "timeout", "call %s" % c["id"])
+        if self.user_rows(desk) <= before:  # deleted and begun anew mid-turn: the calls made before that are gone
+            raise Void("lost-log", "gone: a session file of %s, during call %s" % (desk, c["id"]))
         for d in self.desks():
             if self.api_error(d, t):
                 raise Void("api-error", "%s: the CLI showed an API error after call %s" % (d, c["id"]))
@@ -606,9 +608,8 @@ class Run:
             row = {"call": seen[-1] if seen else None, "tool": a["tool"], "text": a["text"], "denied": a["denied"],
                    "by": a["by"]}
             out["attempts"].append({"row": row, "seen": seen})
-            if a["tool"] == "Skill":
-                out["skills"].append({"row": {"call": row["call"], "skill": a["skill"], "denied": a["denied"]},
-                                      "seen": seen})
+            for name in [a["skill"]] if a["tool"] == "Skill" else shown(a):
+                out["skills"].append({"row": {"call": row["call"], "skill": name, "denied": a["denied"]}, "seen": seen})
         return out
 
 
@@ -673,6 +674,17 @@ def attempts(rows):
                 if who:
                     by_id[c["tool_use_id"]].update(denied=True, by=who)
     return sorted(out, key=lambda a: a["at"])  # a subagent's calls sit in a file of their own
+
+
+SHOW = re.compile(r"\bfleet skills show (?:fleet:)?([a-z0-9][a-z0-9-]*)(?![a-z0-9-])(?![ \t]+[\w.-]+\.md\b)")
+
+
+def shown(a):
+    """The kit skills a Bash call read with `fleet skills show`: the same text the Skill tool gives. One file of a skill,
+    and the rules' own detail page, are looked up because a rule says so, so they are no pick."""
+    if a["tool"] != "Bash":
+        return []
+    return ["fleet:" + n for n in SHOW.findall(a["text"]) if n != "fleet-rules-detail"]
 
 
 def make_repo(repo):

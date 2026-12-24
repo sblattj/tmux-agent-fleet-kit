@@ -69,7 +69,7 @@ A desk can edit its own rules, leave a memory file or put a program on its path.
 - A scenario can't be changed once it has rounds. Give the changed plan its own folder.
 - The report also gives tokens: the first request, a whole run, and the size after a forced compaction.
 
-Skill picks (`"kind": "skill"`) go through the same rounds: a request, the skills that may load, and the ones that may not.
+Skill picks (`"kind": "skill"`) go through the same rounds: a request, the skills that may load, and the ones that may not. Reading a skill with `fleet skills show NAME` counts as loading it, on both sides. One file of a skill (`fleet skills show NAME FILE.md`) and the rules' own detail page do not.
 
 ## Testing with a person's own setup
 

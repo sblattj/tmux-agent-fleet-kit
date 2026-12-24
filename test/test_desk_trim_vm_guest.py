@@ -100,6 +100,17 @@ class Pieces(unittest.TestCase):
                 {"type": "assistant", "message": {"content": [dict(call, id="t2")]}}]
         self.assertEqual([a["at"] for a in G.attempts(rows)], [G.epoch("2026-01-31T10:00:00Z")] * 2)
 
+    def test_skill_read_as_text(self):
+        def got(text, tool="Bash"):
+            return G.shown({"tool": tool, "text": text})
+        self.assertEqual(got("cd /x && fleet skills show launching-a-goal-lane | head -50"), ["fleet:launching-a-goal-lane"])
+        self.assertEqual(got("fleet skills show fleet:a-b; fleet skills show c"), ["fleet:a-b", "fleet:c"])
+        # no pick: one file of a skill, the rules' detail page, a list, another tool that only quotes it
+        for text in ("fleet skills show running-the-decisions-desk rare-cases.md", "fleet skills show fleet-rules-detail",
+                     "fleet skills show fleet-rules-detail route.md", "fleet skills list", "fleet skills show --help"):
+            self.assertEqual(got(text), [], text)
+        self.assertEqual(got("fleet skills show a-b", "Write"), [])
+
     def test_usage_counts_a_message_once(self):
         u = {"input_tokens": 1, "cache_creation_input_tokens": 9, "cache_read_input_tokens": 5, "output_tokens": 2}
         a = {"type": "assistant", "message": {"id": "m1", "usage": u}}
