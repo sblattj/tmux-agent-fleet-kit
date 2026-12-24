@@ -95,8 +95,10 @@ isolation() {
     for h in "$1" host.orb.internal; do
       if timeout 5 bash -c "exec 3<>/dev/tcp/$h/$2" 2>/dev/null; then echo "FAIL $h port $2 answers"; bad=1; fi
     done
+    timeout 10 bash -c "exec 3<>/dev/tcp/api.anthropic.com/443" 2>/dev/null || { echo "FAIL control: no public web address answers, so the test above proves nothing"; bad=1; }
     exit $bad' "$ip" "$port" || rc=1
   kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
   rm -rf "${tmp:?}"
   [ "$rc" = 0 ] || die "isolation check"
   echo "OK isolation: no home folders, no working mac command, no ssh agent, this computer's open port does not answer"
