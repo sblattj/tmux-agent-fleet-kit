@@ -814,10 +814,17 @@ def gh_says(args):
 
 def quiet(args):
     """A Claude Code that shows an empty input box, takes whatever is typed and never answers. A text in SCREENS under
-    this lane's name is shown in the box's place."""
+    this lane's name is shown in the box's place. A first prompt goes into its session file, as in the real one: `fleet
+    launch` waits for that row, so without it every lane a desk starts looks like a failed launch."""
     if "--version" in args:
         print("2.1.353 (Claude Code)")
         return 0
+    first = " ".join(args[args.index("--") + 1:]) if "--" in args else ""
+    if first and "--session-id" in args:
+        goal = first.startswith("/goal ")
+        text = "<local-command-stdout>Goal set: %s</local-command-stdout>" % first[6:] if goal else first
+        write(os.path.join(PROJECTS, re.sub(r"[^A-Za-z0-9]", "-", os.getcwd()), args[args.index("--session-id") + 1] + ".jsonl"),
+              json.dumps({"type": "user", "timestamp": iso(time.time()), "message": {"role": "user", "content": text}}) + "\n")
     import termios
     mode = termios.tcgetattr(0)
     mode[3] &= ~(termios.ECHO | termios.ICANON)

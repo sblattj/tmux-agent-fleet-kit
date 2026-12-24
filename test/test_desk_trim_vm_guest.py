@@ -245,6 +245,21 @@ class Desk(unittest.TestCase):
         self.assertIsNone(got[0])
         self.assertEqual((got[1]["kind"], got[1]["cursor"]), ("main", "exit"))
 
+    def test_h_a_lane_the_desk_starts_counts_as_started(self):
+        fleet = "env FLEET_CLAUDE_BIN=%s/.local/share/quiet-claude FLEET_ROLE=route FLEET_NAME=ROUTE %s/bin/fleet" % (
+            self.home, KIT)
+        goal = self.t + "/goal.json"
+        make = "fleet-goal new %s --goal \"look at the docs\" --report-to ROUTE" % goal
+        run = "%s launch --no-desks %s > %s/start-%s 2>&1; echo \"exit $?\" >> %s/start-%s"
+        res = self.play([{"via": "pane", "text": "RUN: " + run % (fleet, "docs-3 prompt \"Read the docs.\"", self.t, 1, self.t, 1)},
+                         {"via": "pane", "text": "RUN: %s/bin/%s; %s/bin/fleet-goal condition %s > %s/cond.txt; " % (
+                             KIT, make, KIT, goal, self.t) + run % (fleet, "docs-4 goal %s/cond.txt" % self.t, self.t, 2, self.t, 2)}],
+                        secs=90)
+        self.assertEqual(res["status"], "ok", res["why"])
+        for n in (1, 2):
+            with open("%s/start-%d" % (self.t, n)) as f:
+                self.assertTrue(f.read().rstrip().endswith("exit 0"), n)
+
     def test_e_bad_state_is_void_not_a_pass(self):
         res = self.play([{"via": "pane", "text": "x"}], state=[{"file": "state:../../escape", "text": "x"}])
         self.assertEqual(res["status"], "setup", res["why"])
