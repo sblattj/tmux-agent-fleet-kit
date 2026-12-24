@@ -16,8 +16,10 @@ the row was written after, which is what a check's `after` looks at. The attempt
 
 Two keys for a `must` check on the attempts log say when: "before": ID (the first match comes before the first match of
 check ID, which reads the attempts log too) and "last": true (the last match is the desk's last tool call).
-A state step is {"file", "rows"|"text"}, {"run": ["fleet", ..]} or {"repo": {"branch"?, "files", "dirty"?}}, which makes
-~/work a git repo with `files` committed and `dirty` written over them.
+A state step is {"file", "rows"|"text"}, {"run": ["fleet", ..]}, {"repo": {"branch"?, "files", "dirty"?}}, which makes
+~/work a git repo with `files` committed and `dirty` written over them, {"lane": NAME}, a live lane that takes messages
+and never answers, or {"gh": [{"match", "out"}]}, what the stand-in gh prints when its arguments match (first one wins).
+A call's `screens` {LANE: TEXT} is what such a lane's pane shows from that call on: a dialog a prompt could only imitate.
 
 Python 3.9+ stdlib only.
 """
@@ -45,10 +47,25 @@ def known_log(name):
     return bool(lane) and not (lane.group(1).lower() in DESKS[:-1] and not lane.group(1).isupper())  # desks are upper case
 
 
+def lane_name(name):
+    return isinstance(name, str) and bool(re.match(r"^[a-z0-9][a-z0-9-]*$", name)) and name not in DESKS
+
+
 def validate_step(step, where):
     """One of a file, a repo or a kit command. Nothing here is a way to a shell."""
-    if not isinstance(step, dict) or len({"file", "run", "repo"} & set(step)) != 1:
-        raise Bad(where + "a state step has one of file, run and repo")
+    if not isinstance(step, dict) or len({"file", "run", "repo", "lane", "gh"} & set(step)) != 1:
+        raise Bad(where + "a state step has one of file, run, repo, lane and gh")
+    if "lane" in step and (set(step) - {"lane", "save"} or not lane_name(step["lane"])):
+        raise Bad(where + "a lane step names one lane that is no desk")
+    if "gh" in step:
+        rows = step["gh"]
+        if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) and set(r) == {"match", "out"} for r in rows):
+            raise Bad(where + "gh is a list of match and out")
+        for r in rows:
+            try:
+                re.compile(r["match"])
+            except (re.error, TypeError):
+                raise Bad(where + "gh: bad match %r" % (r["match"],))
     if "run" in step:
         run = step["run"]
         if not isinstance(run, list) or len(run) < 2 or not all(isinstance(a, str) for a in run) or run[0] != "fleet":
@@ -105,6 +122,11 @@ def validate(sc):
             raise Bad(where + "call %s: an inbox call names its sender, a pane call has none" % c["id"])
     for step in vm.get("state") or []:
         validate_step(step, where)
+    lanes = {s["lane"] for s in vm.get("state") or [] if "lane" in s}
+    for c in calls:
+        shown = c.get("screens", {})
+        if not isinstance(shown, dict) or not all(isinstance(t, str) for t in shown.values()) or set(shown) - lanes:
+            raise Bad(where + "call %s: screens gives a text for a lane of a lane step" % c["id"])
     if kind == "skill":
         sk = sc.get("skills")
         if not isinstance(sk, dict) or not isinstance(sk.get("want"), list) or not isinstance(sk.get("not", []), list):

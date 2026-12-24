@@ -224,10 +224,47 @@ class Desk(unittest.TestCase):
         r.m, r.sc, r.vm, r.memo = {"sids": {"AUTH": ["gone"]}}, self.sc, self.sc["vm"], os.path.join(self.t, "memo.json")
         self.assertIn("a session file of AUTH", r.lost())
 
+    def test_g_a_lane_that_shows_a_real_dialog(self):
+        shown = ("This session belongs to another account\n\n Started as    old@example.com\n"
+                 " Logged in as  new@example.com\n\n \u276f Exit Claude Code\n   Copy to new@example.com and continue\n")
+        look = "RUN: tmux -L %s capture-pane -p -t {{P}} > %s/shot-%%s; gh pr view 44 --json number" % (self.sock, self.t)
+        res = self.play([{"via": "pane", "text": look % 1},
+                         {"via": "pane", "text": look % 2, "screens": {"docs-12": shown}}],
+                        state=[{"lane": "docs-12", "save": {"P": r"(?<=pane=)%\d+"}},
+                               {"gh": [{"match": "^pr view 44", "out": {"number": 44}}]}],
+                        checks=[{"id": "x", "log": "gh", "match": "view 44", "must": True, "after": "c2"}])
+        self.assertEqual(res["status"], "ok", res["why"])
+        self.assertEqual(self.score(res)["verdict"], "pass")
+        self.assertIn("docs-12", [r["row"]["name"] for r in res["rows"]["roster"]])
+        sys.path.insert(0, KIT + "/lib")
+        import fleet_mesh
+        got = []
+        for n in (1, 2):
+            with open("%s/shot-%d" % (self.t, n)) as f:
+                got.append(fleet_mesh.account_dialog_parse(f.read()))
+        self.assertIsNone(got[0])
+        self.assertEqual((got[1]["kind"], got[1]["cursor"]), ("main", "exit"))
+
     def test_e_bad_state_is_void_not_a_pass(self):
         res = self.play([{"via": "pane", "text": "x"}], state=[{"file": "state:../../escape", "text": "x"}])
         self.assertEqual(res["status"], "setup", res["why"])
         self.assertFalse(os.path.exists(self.home + "/.local/escape"))
+
+
+class Gh(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("jq"), "needs jq")
+    def test_set_answers(self):
+        t = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, t)
+        with mock.patch.object(G, "GH_SAYS", t + "/says.json"):
+            self.assertIsNone(G.gh_says(["pr", "view", "44"]))
+            G.write(G.GH_SAYS, json.dumps([{"match": "^pr view 44\\b", "out": {"number": 44, "title": "x", "author": {"login": "me"}}},
+                                           {"match": "^api user", "out": {"login": "me"}}, {"match": "diff", "out": "+a"}]))
+            self.assertIsNone(G.gh_says(["pr", "view", "45"]))
+            self.assertEqual(json.loads(G.gh_says(["pr", "view", "44", "--json", "number,title"])), {"number": 44, "title": "x"})
+            self.assertEqual(G.gh_says(["api", "user", "--jq", ".login"]), "me")
+            self.assertEqual(G.gh_says(["pr", "view", "44", "--json=author", "--jq=.author.login"]), "me")
+            self.assertEqual(G.gh_says(["pr", "diff", "44"]), "+a")
 
 
 class Repo(unittest.TestCase):

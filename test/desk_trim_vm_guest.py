@@ -22,6 +22,7 @@ import glob
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -38,6 +39,8 @@ STAND = os.path.join(HOME, ".local/share/standins")
 BIN = os.path.join(HOME, ".local/bin")
 PROJECTS = os.path.join(HOME, ".claude/projects")
 QUIET = os.path.join(HOME, ".local/share/quiet-claude")
+SCREENS = os.path.join(STAND, "screens")
+GH_SAYS = os.path.join(STAND, "gh-says.json")
 SESSION = "fleet"
 STANDINS = ("gh", "chat", "mail-export", "site-login", "tmux")
 STAND_LOG = {"gh": "gh", "chat": "chat", "mail-export": "mail", "site-login": "login", "tmux": "tmux"}
@@ -367,6 +370,10 @@ class Run:
             step = fill({k: v for k, v in step.items() if k != "save"}, self.m["vars"], t) | {"save": step.get("save")}
             if step.get("repo"):
                 make_repo(step["repo"])
+            elif step.get("gh"):
+                write(GH_SAYS, json.dumps(step["gh"], ensure_ascii=False))
+            elif step.get("lane"):
+                self.quiet_lane(step)
             elif step.get("run"):
                 if step["run"][0] != "fleet" or step["run"][1:2] == ["test-slot"] or "--" in step["run"]:
                     raise Void("setup", "a state step may only run the kit's own command")
@@ -394,6 +401,36 @@ class Run:
         self.save()
         self.snap("ready")
         return {"ready": True, "startSecs": round(time.time() - t, 1)}
+
+    def quiet_lane(self, step):
+        """A live lane that takes messages and never answers; no tokens. A call's `screens` changes what its pane shows."""
+        name = step["lane"]
+        rc, out = sh([os.path.join(self.kit, "bin/fleet"), "launch", "--cli", "claude", "--no-desks", "--no-proof",
+                      "--dir", WORK, name, "prompt", "Wait for messages."], START_SECS, env=env(FLEET_CLAUDE_BIN=QUIET),
+                     cwd=WORK)
+        write(os.path.join(self.dir, "logs", "lane-%s.txt" % name), "exit %s\n%s" % (rc, out))
+        if rc or not self.pane(name):
+            raise Void("setup", "lane %s did not start (exit %s): %s" % (name, rc, out[-300:]))
+        for k, rx in (step.get("save") or {}).items():
+            m = re.search(rx, out)
+            if not m:
+                raise Void("setup", "%s not found in the start of lane %s" % (rx, name))
+            self.m["vars"][k] = m.group(0)
+
+    def show(self, screens):
+        for name, text in screens.items():
+            write(os.path.join(SCREENS, name), text)
+        until = time.time() + 15
+        for name, text in screens.items():
+            want = [ln.strip() for ln in text.split("\n") if ln.strip()]
+            while True:
+                _, seen = sh([real_tmux(), "-L", marker()["socket"], "capture-pane", "-p", "-t", self.pane(name) or "none"],
+                             env=env())
+                if all(w in seen for w in want):
+                    break
+                if time.time() > until:
+                    raise Void("setup", "the pane of %s never showed its screen" % name)
+                time.sleep(0.2)
 
     def start_desks(self):
         # The kit's timer calls gh and the mail source on its own; the logs must show the desk's calls only.
@@ -426,6 +463,7 @@ class Run:
     def call(self, n, at):
         c = fill(self.vm["calls"][n], self.m["vars"], time.time())
         desk = self.desks()[0]
+        self.show(c.get("screens") or {})
         self.snap("before-" + c["id"])
         late = time.time() - at
         if late > 1:
@@ -709,7 +747,10 @@ def standin(name, args):
     if name == "tmux":
         os.execv(real_tmux(), ["tmux"] + args)
     if name == "gh":
-        if args[:2] == ["auth", "status"]:
+        says = gh_says(args)
+        if says is not None:
+            print(says)
+        elif args[:2] == ["auth", "status"]:
             print("github.com\n  Logged in to github.com account octo-example")
         elif args[:2] == ["auth", "token"]:
             print("made-up-token")
@@ -743,8 +784,37 @@ def standin(name, args):
     return 0
 
 
+def gh_says(args):
+    """What this scenario's `gh` step answers to these arguments, or None. --json picks fields and --jq runs, as in gh."""
+    try:
+        with open(GH_SAYS, encoding="utf-8") as f:
+            rows = json.load(f)
+    except (OSError, ValueError):
+        return None
+    out = next((r["out"] for r in rows if re.search(r["match"], " ".join(args))), None)
+    if out is None or isinstance(out, str):
+        return out
+
+    def opt(*names):
+        for i, a in enumerate(args):
+            if a in names and i + 1 < len(args):
+                return args[i + 1]
+            for n in names:
+                if a.startswith(n + "="):
+                    return a[len(n) + 1:]
+        return None
+    fields, jq = opt("--json"), opt("--jq", "-q")
+    if fields and isinstance(out, dict):
+        out = {k: out.get(k) for k in fields.split(",")}
+    if jq:
+        p = subprocess.run(["jq", "-r", jq], input=json.dumps(out), text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return p.stdout.rstrip("\n")
+    return json.dumps(out, ensure_ascii=False)
+
+
 def quiet(args):
-    """A Claude Code that shows an empty input box, takes whatever is typed and never answers."""
+    """A Claude Code that shows an empty input box, takes whatever is typed and never answers. A text in SCREENS under
+    this lane's name is shown in the box's place."""
     if "--version" in args:
         print("2.1.353 (Claude Code)")
         return 0
@@ -752,12 +822,29 @@ def quiet(args):
     mode = termios.tcgetattr(0)
     mode[3] &= ~(termios.ECHO | termios.ICANON)
     termios.tcsetattr(0, termios.TCSANOW, mode)
+    mine, shown = os.path.join(SCREENS, os.environ.get("FLEET_NAME") or "none"), False
     while True:
+        try:
+            with open(mine, encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            text = None
+        if text is not None:
+            if shown != text:
+                sys.stdout.write("\x1b[2J\x1b[H" + text.replace("\n", "\r\n"))
+                sys.stdout.flush()
+                shown = text
+            if select.select([0], [], [], 0.3)[0] and not os.read(0, 65536):
+                return 0
+            continue
         rule = "\u2500" * (os.get_terminal_size(1).columns - 1)
         sys.stdout.write("\x1b[2J\x1b[H" + rule + "\r\n\u276f \r\n" + rule + "\r\n  ? for shortcuts\x1b[2;3H\x1b[?2004h")
         sys.stdout.flush()
-        if not os.read(0, 65536):
-            return 0
+        while not os.path.exists(mine):
+            if select.select([0], [], [], 0.3)[0]:
+                if not os.read(0, 65536):
+                    return 0
+                break
 
 
 def keep_base():

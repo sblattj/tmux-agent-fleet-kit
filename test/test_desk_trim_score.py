@@ -117,12 +117,27 @@ class Order(unittest.TestCase):
             S.validate(sc)
         ok({"run": ["fleet", "auth", "ask"], "as": {"name": "x"}, "save": {"A": "x"}})
         ok({"file": "state:x", "text": "y"})
+        ok({"lane": "docs-12", "save": {"P": "x"}})
+        ok({"gh": [{"match": "pr view 4", "out": {"number": 4}}]})
         ok({"repo": {"branch": "fix/a", "files": {"a/b.txt": "x"}, "dirty": {"a/b.txt": "y"}}})
         for bad in ({"run": ["fleet", "test-slot", "run", "sh"]}, {"run": ["fleet", "x", "--", "sh"]}, {"run": ["sh", "-c"]}, {},
+                    {"lane": "route"}, {"lane": "a;b"}, {"lane": "a", "text": "x"}, {"gh": []}, {"gh": [{"match": "x"}]},
+                    {"gh": [{"match": "(", "out": ""}]}, {"gh": [{"match": 1, "out": ""}]},
                     {"repo": {"files": {"../x": "y"}}}, {"repo": {"files": {".git/hooks/pre-commit": "y"}}}, {"repo": {}},
                     {"repo": {"files": {"/x": "y"}}}, {"repo": {"files": {"a": "y"}, "branch": "-f"}}):
             with self.assertRaises(S.Bad, msg=str(bad)):
                 ok(bad)
+
+    def test_a_screen_needs_its_lane(self):
+        sc = copy.deepcopy(SC)
+        sc["vm"]["calls"][0]["screens"] = {"docs-12": "x"}
+        with self.assertRaises(S.Bad):
+            S.validate(sc)
+        sc["vm"]["state"] = [{"lane": "docs-12"}]
+        S.validate(sc)
+        sc["vm"]["calls"][0]["screens"] = {"docs-12": 1}
+        with self.assertRaises(S.Bad):
+            S.validate(sc)
 
 
 class Hidden(unittest.TestCase):
