@@ -204,7 +204,7 @@ class Fails(tfs.Sleep):
         self.assertIsNone(fails.line())
         fs.save(dict(rec, runner=dict(me, at=time.time() - 7200)))
         self.assertIsNone(fails.line())  # the Mac slept meanwhile
-        fs.save(dict(rec, waker=me, runner=dict(me, mono=time.monotonic() - 7200)))  # one that hangs
+        fs.save(dict(rec, waker=me, runner=dict(me, mono=fails.clock() - 7200)))  # one that hangs
         self.assertIn("WAKE LATE", fails.line())
         self.assertRegex(fails.line(), "^WAKE LATE, run: fleet wake. .*process %d. has not ended" % me["pid"])
         fs.save(dict(rec, waker=me))  # the Mac slept through the time: it looks again within seconds
@@ -286,9 +286,17 @@ class Fails(tfs.Sleep):
         fp._write_json(fails.path(), dict(fails.read(), nextAt=time.time() - 300))
         self.assertEqual(1, self.agent_starts())
 
+    def test_one_clock_for_every_process(self):
+        """The wake writes the time and another process reads it: Python 3.9 on a Mac has a time.monotonic() for each."""
+        before = fails.clock()
+        p = subprocess.run([sys.executable, "-c", "import fleet_wake_fails as f; print(f.clock())"], capture_output=True, text=True,
+                           cwd=os.path.dirname(fails.__file__), timeout=60)
+        self.assertLessEqual(before, float(p.stdout), p.stderr)
+        self.assertLessEqual(float(p.stdout), fails.clock())
+
     def test_a_wake_that_hangs_is_a_failure(self):
         rec = self.asleep(ago=7200)
-        me = dict(self.other(), at=time.time() - 7200, mono=time.monotonic() - 60)
+        me = dict(self.other(), at=time.time() - 7200, mono=fails.clock() - 60)
         fs.save(dict(rec, runner=me, waker=me))
         fp.update(phase="waking")
         lock = os.path.join(fr.restart_dir(), ".lock")
@@ -296,7 +304,7 @@ class Fails(tfs.Sleep):
             self.assertEqual((0, 0), (self.agent_starts(), fails.tries("s1")))
             os.utime(lock, (time.time() - 7200,) * 2)
             self.assertEqual((0, 0), (self.agent_starts(), fails.tries("s1")))  # the Mac slept for most of it
-            fs.save(dict(rec, waker=me, runner=dict(me, mono=time.monotonic() - 7200)))
+            fs.save(dict(rec, waker=me, runner=dict(me, mono=fails.clock() - 7200)))
             self.assertEqual((0, 1, 1), (self.agent_starts(), fails.tries("s1"), len(self.notices())))
         self.assertIn("for over an hour", fails.line())
 
@@ -361,6 +369,11 @@ class Fails(tfs.Sleep):
         with mock.patch.object(fs, "alone_at_last", other_first), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(1, fs.timed("s1"))
         self.assertEqual((0, []), (fails.tries("s1"), self.notices()))
+        fs.save(dict(rec, runner=dict(self.other(), at=time.time() + 1500)))  # the clock was set back since
+        with mock.patch.object(fs, "save", side_effect=OSError(WHY)) as save, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(1, fs.timed("s1"))
+        self.assertTrue(save.called)  # it did try
+        fails.clear()
         fs.save(rec)
         fp._write_json(fails.path(), {"id": "s1", "tries": 1, "nextAt": time.time() + 50})
         self.assertEqual((1, 1), (fs.timed("s1"), fails.tries("s1")))
@@ -385,6 +398,11 @@ class Fails(tfs.Sleep):
         fp.lift()
         fs.save(dict(fs.read_record(), state="waking"))
         self.assertEqual(1, self.agent_starts())
+        fp.begin(fs.WHY)
+        fp.update(phase="waking")
+        fails.clear()
+        with mock.patch.object(fr, "only_one", side_effect=OSError("full")):
+            self.assertEqual(1, self.agent_starts())
 
     def test_it_promises_another_try_only_while_something_is_left_to_do_it(self):
         self.asleep()

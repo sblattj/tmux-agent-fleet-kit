@@ -14,7 +14,7 @@ import time
 import fleet_pause as fp
 
 TRIES = 5
-WAITS = (60, 300, 900, 3600)  # seconds from each failure to the next try: a disk or tmux in trouble gets time to recover
+WAITS = (60, 300, 900, 2400)  # seconds from each failure to the next try: a disk or tmux in trouble gets time to recover
 LATE = 300  # seconds past the time before anyone says so
 LONG = 3600  # a run that holds the fleet for longer is no longer a reason to say nothing
 _mem = {}  # what the disk did not take, by sleep
@@ -77,6 +77,12 @@ def start():
         pass
 
 
+def clock():
+    """Seconds that every process of this computer counts alike and that stand still while it sleeps. Not time.monotonic():
+    on a Mac that begins at 0 in each process before Python 3.10."""
+    return time.clock_gettime(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
+
+
 def busy(rec=None):
     """Another run is at work on the fleet right now. Read only: taking its lock would make a run that starts just now fail."""
     try:
@@ -93,11 +99,10 @@ def busy(rec=None):
 
 
 def hung(rec):
-    """The wake that claimed this sleep still runs after LONG. By a clock that stands still while the computer sleeps: a
-    laptop closed during a wake is no hang."""
+    """The wake that claimed this sleep still runs after LONG. By clock(): a laptop closed during a wake is no hang."""
     import fleet_sleep_timer as timer
     run = (rec or {}).get("runner")
-    return bool(timer.alive(run) and isinstance(run.get("mono"), (int, float)) and time.monotonic() - run["mono"] > LONG)
+    return bool(timer.alive(run) and isinstance(run.get("mono"), (int, float)) and clock() - run["mono"] > LONG)
 
 
 @contextlib.contextmanager

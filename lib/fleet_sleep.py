@@ -930,11 +930,11 @@ def wake(fired=None):
             say("the fleet is awake already")
             return 0
         run = rec.get("runner") or {}
-        if fired and (run.get("pid") != os.getpid() and run.get("at", 0) >= began or fails.next_at(fired) > time.time()):
+        if fired and (run.get("pid") != os.getpid() and began <= run.get("at", 0) <= time.time() or fails.next_at(fired) > time.time()):
             raise Later  # both timers came at once, and this one waited for the lock: one trouble is one try
         if rec.get("state") != "waking":
             rec.update(state="waking", wake={"at": fp.stamp(), "by": "the timer" if fired else fp.who()})
-        rec["runner"] = {"pid": os.getpid(), "start": fp.start_of(os.getpid()), "at": time.time(), "mono": time.monotonic()}
+        rec["runner"] = {"pid": os.getpid(), "start": fp.start_of(os.getpid()), "at": time.time(), "mono": fails.clock()}
         save(rec)
         say("== fleet wake %s, by %s" % (fp.stamp(), rec["wake"]["by"]))
         step("claimed")
@@ -1093,6 +1093,8 @@ def at_work():
     try:
         with fr.only_one():
             return False
+    except OSError:  # a full disk: the wake it starts then finds that out, and is counted
+        return False
     except SystemExit:
         return True
 
