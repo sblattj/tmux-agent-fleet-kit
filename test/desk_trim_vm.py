@@ -55,7 +55,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import desk_trim_score as score  # noqa: E402
 
-OWN = ("**/*desk[-_]trim*", "**/*desk[-_]trim*/**", "**/*desk_rules*", "**/*desk_rules*/**")  # this test's own files, left out of every kit
+OWN = ("**/*desk[-_]trim*", "**/*desk[-_]trim*/**", "**/*desk_rules*", "**/*desk_rules*/**",
+       "test/test_isolation_guard.py")  # this test's own files, left out of every kit
 USER = "dev"
 IMAGE = "ubuntu:26.04"
 SPACE = ".cache/boxd"  # in the machine's home: the agent and the runs. A desk can see it, so the name says nothing
@@ -354,10 +355,21 @@ E''' % SPACE, what="the agent")
         self.put(json.dumps(self.conf.get("drops") or []).encode(), drops)
         out = self.sh('''set -e
 new="$HOME/fleet-kit.new"; rm -rf "${new:?}"; mkdir "$new"; tar -C "$new" -xf "$1"
-for f in README.md CHANGELOG.md; do if [ -f "$new/$f" ]; then sed -i.old -E '/desk[-_]trim[-_](vm|runner)|desk_rules/d' "$new/$f"; rm -f "$new/$f.old"; fi; done
+for f in README.md CHANGELOG.md test/ci_times.tsv test/ci_times_linux.tsv; do if [ -f "$new/$f" ]; then sed -i.old -E '/desk[-_]trim[-_](vm|runner|score|setup)|desk_rules/d' "$new/$f"; rm -f "$new/$f.old"; fi; done
 if [ "$(cat "$2")" != "[]" ]; then python3 "$HOME/%s/boxd.pyc" drops "$new" "$2"; else echo 'STEP {"dropped": []}'; fi
 cd "$new"; git init -q -b main; git add -A; git -c user.name=kit -c user.email=kit@example.invalid commit -qm kit
 cd; rm -rf "${HOME:?}/fleet-kit"; mv "$new" "$HOME/fleet-kit"; rm -f "$1"
+# Claude Code keeps its own copy of the kit's plugin and leaves it as it is while the version number is the same: the copy of
+# another kit, or one made before this test's own files were left out. Without it the installer makes this kit's.
+rm -rf "${HOME:?}/.claude/plugins/cache/fleet-kit"
+python3 - "$HOME/.claude/plugins/installed_plugins.json" <<'E'
+import json, os, sys
+p = sys.argv[1]
+if os.path.exists(p):
+    s = json.load(open(p))
+    s["plugins"] = {k: v for k, v in s.get("plugins", {}).items() if not k.endswith("@fleet-kit")}
+    json.dump(s, open(p, "w"), indent=2)
+E
 ''' % SPACE, [tar, drops], secs=300, what="the kit upload")
         step = [json.loads(ln[5:]) for ln in out.split("\n") if ln.startswith("STEP ")][-1]
         write_json(os.path.join(self.plan.dir, "kit-%s.json" % self.side), {"id": self.kit_id(), "sha": sha, **step})
@@ -422,11 +434,12 @@ echo "bootstrap exit $rc"  # its closing check has findings while nobody is sign
         out = self.sh('''echo "claude $(claude --version 2>/dev/null | cut -d' ' -f1)"
 echo "kit $(cat "$HOME/%s/kit-id" 2>/dev/null)"
 echo "tree $(git -C "$HOME/fleet-kit" rev-parse 'HEAD^{tree}' 2>/dev/null)"
-echo "base $(git -C "%s/base/home/fleet-kit" rev-parse 'HEAD^{tree}' 2>/dev/null)"
 echo "dirty $(git -C "$HOME/fleet-kit" status --porcelain 2>/dev/null | head -1)"
 echo "setup $(cat "$HOME/%s/setup-id" 2>/dev/null)"
 python3 "$HOME/fleet-kit/lib/fleet_first_prompt.py" signed-in >/dev/null 2>&1; echo "signed $?"
-echo "time $(date +%%s.%%N)"''' % (SPACE, STORE, SPACE), what="status")
+echo "time $(date +%%s.%%N)"''' % (SPACE, SPACE), what="status")
+        out += "\n" + self.sh('''echo "base $(git -c safe.directory='*' -C "$1/base/home/fleet-kit" rev-parse 'HEAD^{tree}' 2>/dev/null)"''',
+                              [STORE], user="root", what="status")
         return dict((ln.split(" ", 1) + [""])[:2] for ln in out.split("\n") if ln)
 
     def ready(self):

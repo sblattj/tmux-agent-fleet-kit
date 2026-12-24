@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Put a throwaway machine's home back as it was, so nothing a desk did in one round is there in the next. Refs #920.
-# test/desk_trim_vm.py runs it as root in the machine; the copies sit in STORE, where the desks' user can't write.
+# test/desk_trim_vm.py runs it as root in the machine; the copies sit in STORE, out of the desks' user's reach.
 #
 #   desk_trim_home.sh ACTION HOME STORE [USER]
 #
@@ -17,6 +17,7 @@ set -eu
 act=$1 home=${2%/} store=${3%/} user=${4:-}
 [ -d "$home" ] && [ ! -L "$home" ] && [ -n "$store" ] || { echo "no home $home" >&2; exit 1; }
 mkdir -p "$store"
+chmod 700 "$store"  # a desk that finds a second copy of its home knows it is being watched
 fast=; cp --version >/dev/null 2>&1 && fast=--reflink=auto  # GNU: no second copy on disk
 
 if [ -n "$user" ]; then

@@ -40,9 +40,11 @@ class Host(unittest.TestCase):
         os.symlink(sys.executable, self.orb + "/bin/python3")
         G.write(self.t + "/repo/roles/auth.md", "keep\nnever type a code\n")
         G.write(self.t + "/repo/rules/AGENTS.fleet.md", "x\n")
-        for n in ("docs/desk-trim-runner.md", "test/desk_trim_vm.py", "test/fixtures/desk_rules_eval/auth.json", "test/test_other.py"):
+        for n in ("docs/desk-trim-runner.md", "test/desk_trim_vm.py", "test/fixtures/desk_rules_eval/auth.json", "test/test_other.py",
+                  "test/test_isolation_guard.py"):
             G.write(self.t + "/repo/" + n, "x\n")
         G.write(self.t + "/repo/README.md", "first\nsee docs/desk-trim-runner.md\nlast\n")
+        G.write(self.t + "/repo/test/ci_times.tsv", "test_desk_trim_score.py\t1\ntest_other.py\t2\n")
         g = ["git", "-C", self.t + "/repo", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
         for a in (["init", "-q"], ["add", "."], ["commit", "-qm", "secret message of the private history"]):
             subprocess.run(g + a, check=True)
@@ -191,16 +193,25 @@ class Host(unittest.TestCase):
         for s, text in (("a", "keep\nnever type a code\n"), ("b", "keep\n")):
             m = V.Machine(plan, s)
             m.send_agent()
+            plugins = "%s/homes/trim-t-%s/.claude/plugins/" % (self.orb, s)  # Claude Code's own copy of an older kit
+            G.write(plugins + "cache/fleet-kit/fleet/1.0.0/test/desk_trim_vm.py", "x\n")
+            G.write(plugins + "cache/other/x/1.0.0/y", "x\n")
+            G.write(plugins + "installed_plugins.json", '{"version": 2, "plugins": {"fleet@fleet-kit": [], "x@other": []}}')
             m.put_kit()
+            self.assertEqual(os.listdir(plugins + "cache"), ["other"])
+            with open(plugins + "installed_plugins.json") as f:
+                self.assertEqual(json.load(f), {"version": 2, "plugins": {"x@other": []}})
             kit = "%s/homes/trim-t-%s/fleet-kit" % (self.orb, s)
             with open(kit + "/roles/auth.md") as f:
                 self.assertEqual(f.read(), text)
             log = subprocess.run(["git", "-C", kit, "log", "--format=%an %s"], stdout=subprocess.PIPE, text=True).stdout
             self.assertEqual(log, "kit kit\n")
             names = subprocess.run(["git", "-C", kit, "ls-files"], stdout=subprocess.PIPE, text=True).stdout.split()
-            self.assertEqual(names, ["README.md", "roles/auth.md", "rules/AGENTS.fleet.md", "test/test_other.py"])  # none of this test's own
+            self.assertEqual(names, ["README.md", "roles/auth.md", "rules/AGENTS.fleet.md", "test/ci_times.tsv", "test/test_other.py"])  # none of this test's own
             with open(kit + "/README.md") as f:
                 self.assertEqual(f.read(), "first\nlast\n")
+            with open(kit + "/test/ci_times.tsv") as f:
+                self.assertEqual(f.read(), "test_other.py\t2\n")
         self.assertEqual(len(self.read("plan/kit-b.json")["dropped"]), 1)
         self.assertEqual(self.read("plan/kit-a.json")["dropped"], [])
 
@@ -471,6 +482,7 @@ class Home(unittest.TestCase):
     def test_back_is_back(self):
         self.go("keep-base")
         self.assertFalse(os.path.exists(self.store + "/base/home/.claude/.credentials.json"))
+        self.assertEqual(os.stat(self.store).st_mode & 0o777, 0o700)  # a desk can't look in
         G.write(self.home + "/fleet-kit/rule.md", "my own rule\n")
         G.write(self.home + "/.claude/CLAUDE.md", "remember this\n")
         G.write(self.home + "/.local/bin/gh", "x")
