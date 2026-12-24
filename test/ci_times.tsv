@@ -667,3 +667,4 @@ test_first_start_sign_in.sh	150.0
 test_first_prompt_snapshot.py	1.0
 test_wake_from_background_job.py	177.0
 test_outbox_snooze.py	107.7
+test_display_defaults.py	75.0

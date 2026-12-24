@@ -142,7 +142,7 @@ def dialog(screen):
         t = mesh._plain(mesh.screen_cells(ln)).strip().lstrip("│").strip()
         if t[:1] in mesh.PROMPT_GLYPHS and t and not t[1:].strip()[:1].isdigit():
             return None
-    return {"esc": any(r.endswith("Esc to cancel") for r in rows[top + 1:])}
+    return {"esc": any(mesh.esc_footer(r) for r in rows[top + 1:])}
 
 
 def _look(pane):

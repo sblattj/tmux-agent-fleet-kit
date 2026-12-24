@@ -2758,6 +2758,19 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   error}]}`. `blockedBy` reads the user's `settings.json` (`FLEET_CLAUDE_HOME`, `CLAUDE_CONFIG_DIR`, `~/.claude`) and the
   managed settings for `enableArtifact` false, env `CLAUDE_CODE_DISABLE_ARTIFACT` truthy or `permissions.deny` with
   `Artifact`; `lanes` is `off` with any. Read-only. Usage error: exit 2.
+- Claude fullscreen (#1071, bin/fleet): roles.toml top level `claude_fullscreen` = `on` (kit default) | `off`. On: every
+  tmux claude lane's `launch/<lane>.settings.json` env block has `CLAUDE_CODE_NO_FLICKER` `1`,
+  `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN` `0` and `CLAUDE_CODE_DISABLE_MOUSE` `0`; an `--env` of the same name wins and is
+  kept in launch.json. Off: none of the three. With the first two at those values and the start proof on,
+  `launch/<lane>.fs-start` exists until the proof ends; while it does, a Claude that exits with any code but 0, 129, 130
+  or 143 is started once more by the lane's script with `NO_FLICKER` `0` and `DISABLE_ALTERNATE_SCREEN` `1`, and
+  `<lane> fullscreen start died rc=N, starting on the normal screen` goes to log/fleet.log. The proof follows the new pid
+  into the roster and prints a WARN line on stderr. The proof ends with a check that Claude still runs after its first
+  frame; dead: FAIL, exit 1.
+- tmux mouse (#1071, lib/fleet_tmux_mouse.py `apply [--dry-run]`, `status`): roles.toml top level `tmux_mouse` = `off` (kit
+  default) | `on` | `keep`. `set-option -g mouse off|on` on the fleet's own server (`FLEET_TMUX_SOCKET`), by the launch that
+  starts it and by every `fleet desks up`. Without `FLEET_TMUX_SOCKET` (shared default server), with `keep`, or with no
+  server running, nothing is set and `apply` says so. A failure is a WARN line, never a failed launch.
 - tmux RGB (#855, lib/fleet_tmux_rgb.py `apply [--dry-run] [--want on|off]`, `status`): roles.toml top level `tmux_rgb` =
   `off` (kit default) | `on`. `fleet desks up` runs `apply` after the Ctrl+Z step on every run. Only with
   `FLEET_TMUX_SOCKET`; without it (shared default server) nothing is set and `apply --want on` says so. On:

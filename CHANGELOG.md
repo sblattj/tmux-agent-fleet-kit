@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+- Every Claude lane and desk the kit launches, resumes, reopens or restarts runs in Claude Code's fullscreen mode, whatever your own Claude settings say (fixes #1071). Lanes that already run change at their next start.
+  - Off for the whole box: roles.toml `claude_fullscreen = "off"`. Off for one lane: `--env CLAUDE_CODE_NO_FLICKER=0`.
+  - A Claude that dies while it starts in fullscreen is started once more on the normal screen, with a `WARN`. The next launch tries fullscreen again.
+- tmux's `mouse` option is off on the fleet's own tmux server, over your tmux.conf (refs #1071). It is set when the kit starts the server and by every `fleet desks up`. roles.toml `tmux_mouse` takes `off`, `on` or `keep`. No other tmux server is changed.
+
+### Fixed
+
+- A Claude that dies right after it registered its session is a failed launch, no longer an `OK` (refs #1071).
+- `fleet tick` and `fleet approval-decline` see Claude Code 2.1.358's approval dialog again. Its footer changed to `tab to amend · esc to cancel`, so a lane stuck there went unreported (refs #1071).
+
 ## v1.0.46 (2026-12-23)
 
 ### Added

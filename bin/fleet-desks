@@ -142,6 +142,8 @@
 # roles.toml tmux_rgb (default "off", issue #855): with "on", every run appends xterm-256color:RGB to the fleet
 # server's terminal-features once, on a fleet server of its own only, so mosh and Blink viewers get 24-bit color.
 # "off" takes out only the kit's entry; with the key unset the run makes no terminal-features call (lib/fleet_tmux_rgb.py).
+# roles.toml tmux_mouse (default "off", issue #1071): every run sets tmux's `mouse` option on a fleet server of its own
+# only, over tmux.conf's value; "keep" leaves it alone (lib/fleet_tmux_mouse.py).
 # ---
 set -euo pipefail
 
@@ -1052,6 +1054,13 @@ rgb_desks() { # issue #855: roles.toml tmux_rgb (default off): terminal-features
     || echo "WARN tmux RGB not applied (python3 lib/fleet_tmux_rgb.py apply)"
 }
 
+mouse_desks() { # issue #1071: roles.toml tmux_mouse (default off): tmux's mouse option on the fleet server
+  local a=(apply)
+  [ "$dry" = 1 ] && a+=(--dry-run)
+  FLEET_TMUX_SOCKET=$SOCKET FLEET_TMUX_SESSION=$SESSION python3 "$BINDIR/../lib/fleet_tmux_mouse.py" "${a[@]}" \
+    || echo "WARN tmux mouse not applied (python3 lib/fleet_tmux_mouse.py apply)"
+}
+
 # issue #669: once, before any desk starts, ask the codex binary's catalog (codex debug models: no turn) for each
 # model a codex desk of this run will get (--model, else roles.toml). A warning, never a refusal; it fails open. A dry
 # run skips it (debug models refreshes the catalog cache in CODEX_HOME).
@@ -1139,6 +1148,7 @@ passthrough_desks
 prefix2_desks
 ctrlz_desks
 rgb_desks
+mouse_desks
 
 # fleet launch opened the session with a `home` window; drop it once the desk windows exist
 if [ "$created" = 1 ] && [ "$dry" = 0 ]; then tm kill-window -t "=$SESSION:home" 2>/dev/null || true; fi

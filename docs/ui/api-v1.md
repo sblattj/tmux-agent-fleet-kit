@@ -128,7 +128,7 @@ pictures.
 ```
 
 `tmux capture-pane -p -e -J -t <pane> -S -<n>` (default 200 lines, max 2000) plus `display -p` for the size and the
-cursor. A missing pane gives `404 {"error":"no_pane"}`.
+cursor. A pane in fullscreen (every Claude lane by default) has no scrollback, so `text` is the visible screen. A missing pane gives `404 {"error":"no_pane"}`.
 
 ## Input (typed into the pane as the human)
 

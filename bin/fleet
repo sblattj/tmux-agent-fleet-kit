@@ -438,7 +438,8 @@ launch_rollback() {
       "$(jq -r '.cli // "?"' <<< "$patch")" "$(jq -r '.session_id // "none"' <<< "$patch")" "$LAUNCH_ROLLBACK_NAME" >&2
   fi
 }
-die() { printf 'FAIL %s\n' "$*" >&2; launch_rollback; desktop_lock_release; exit 1; }
+FS_MARK=  # issue #1071: this launch's $name.fs-start, dropped when the launch fails
+die() { printf 'FAIL %s\n' "$*" >&2; [ -z "$FS_MARK" ] || rm -f "$FS_MARK"; launch_rollback; desktop_lock_release; exit 1; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 now_ms() { # ms epoch, floored (never rounded up, so "created at or after it" holds for anything made later)
   if [ -n "${EPOCHREALTIME:-}" ]; then local e=${EPOCHREALTIME/[.,]/}; printf '%s\n' "${e:0:13}"
@@ -1360,7 +1361,7 @@ cmd_desktop() { # fleet desktop check [--goal FILE]: read-only, any role
 
 cmd_launch() {
   local original_argv=("$@")
-  local cli= needs= model= effort= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
+  local cli= needs= model= effort= dir= split= splitdir= size= dry=0 noproof=0 fsforced=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
   local clisrcflag= clireason=
   local mcpadd= mcponly= mcpset=0 costtag= cachettl= cachettlsrc= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 decisionflag= decisionset=0 rpin= transport= reuse_settings=0 savedenv=0
   while [ $# -gt 0 ]; do
@@ -2089,8 +2090,21 @@ cmd_launch() {
       if [ "$transport" != acp ] && [ "$(python3 "$ROOT/lib/fleet_roles.py" get limit_resume 2>/dev/null)" = on ]; then lrs=1; fi
       # issue #378 (lrs=1): the watcher wakes this lane after a usage limit, one lane at a time and told to check the real
       # state first. Claude Code's own continue (on when unset) does neither and would be a second wake, so it is off.
-      rsetjson=$(jq --arg w "$lanewin" --argjson lrs "$lrs" --arg ttl "$lanettl" '. + {autoCompactEnabled: true,
-          env: ((.env // {}) + {CLAUDE_CODE_AUTO_COMPACT_WINDOW: $w, DISABLE_AUTO_COMPACT: "0", DISABLE_COMPACT: "0"}
+      # issue #1071: the lane starts in Claude Code's fullscreen mode with its own mouse capture, whatever the user's
+      # settings or shell say. Env names, not the "tui" key: a user's CLAUDE_CODE_NO_FLICKER=0 or
+      # CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 beats "tui". A --env value wins; claude_fullscreen = "off" leaves it out.
+      local lanetui='{}'
+      fsforced=0
+      if [ "$(python3 "$ROOT/lib/fleet_roles.py" get claude_fullscreen 2>/dev/null)" != off ]; then
+        lanetui='{"CLAUDE_CODE_NO_FLICKER":"1","CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN":"0","CLAUDE_CODE_DISABLE_MOUSE":"0"}'
+        for i in ${ENVK[@]+"${!ENVK[@]}"}; do
+          case ${ENVK[$i]} in CLAUDE_CODE_NO_FLICKER|CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN|CLAUDE_CODE_DISABLE_MOUSE)
+            lanetui=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '.[$k] = $v' <<< "$lanetui") ;; esac
+        done
+        [ "$transport" = acp ] || [ "$(jq -r '"\(.CLAUDE_CODE_NO_FLICKER)\(.CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN)"' <<< "$lanetui")" != 10 ] || fsforced=1
+      fi
+      rsetjson=$(jq --arg w "$lanewin" --argjson lrs "$lrs" --arg ttl "$lanettl" --argjson tui "$lanetui" '. + {autoCompactEnabled: true,
+          env: ((.env // {}) + {CLAUDE_CODE_AUTO_COMPACT_WINDOW: $w, DISABLE_AUTO_COMPACT: "0", DISABLE_COMPACT: "0"} + $tui
             + (if $ttl == "" then {} else {CLAUDE_CODE_PROMPT_CACHE_TTL: $ttl} end))}
         + (if $lrs == 1 then {autoContinueAtUsageLimit: false} else {} end)' "$rdir/$role.claude.json") \
         || die "could not build the lane settings from $rdir/$role.claude.json"
@@ -2586,6 +2600,26 @@ fi"
     [ -z "$nodedir" ] || prpath="$prpath
 command -v node >/dev/null 2>&1 || export PATH=\"\$PATH\":$(printf '%q' "$nodedir")"
   fi
+  # issue #1071: CLAUDE_CODE_NO_FLICKER=1 also turns off Claude's own way out of a fullscreen start that crashes, so the
+  # lane has one. $name.fs-start is there only until the launcher proved the start: a Claude that died by itself before
+  # that (not a clean exit, not a stop's signal) is started once more on the normal screen, in the same pane. The next
+  # launch writes the settings anew and tries fullscreen again.
+  local fs_retry= q_fs q_rset
+  if [ "$fsforced" = 1 ]; then
+    q_fs=$(printf '%q' "$ldir/$name.fs-start"); q_rset=$(printf '%q' "$rset")
+    fs_retry=$(cat <<EOF
+if [ -e $q_fs ] && [ "\$rc" != 0 ] && [ "\$rc" != 129 ] && [ "\$rc" != 130 ] && [ "\$rc" != 143 ]; then
+  rm -f $q_fs
+  if jq '.env += {CLAUDE_CODE_NO_FLICKER: "0", CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN: "1"}' $q_rset > $q_rset.tmp && mv $q_rset.tmp $q_rset; then
+    fl "$name fullscreen start died rc=\$rc, starting on the normal screen"
+    stty sane 2>/dev/null; printf '\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?2004l\\033[?1049l\\033[?25h'
+    $cmd
+    rc=\$?
+  fi
+fi
+EOF
+)
+  fi
   local body oc_exit=
   if [ "$cli" = opencode ] && [ "$noproof" = 0 ]; then
     # Sample the terminal before the wrapper exits and tmux removes its pane. Persist only the verdict.
@@ -2615,7 +2649,7 @@ trap 'fl "$name wrapper got SIGHUP"; exit 129' HUP
 $pre
 $cmd
 rc=\$?
-$oc_exit
+$oc_exit$fs_retry
 fl "$name exited rc=\$rc"
 exit \$rc
 EOF
@@ -2683,9 +2717,15 @@ EOF
   else rm -f "$mcpfile"; fi  # issue #1024: no stale copy of an earlier launch's env values
   private_file "$sh"; printf '%s\n' "$body" > "$sh"; chmod 700 "$sh"  # issue #1024: it exports the lane's --env values
 
+  rm -f "$ldir/$name.fs-start"
+  FS_MARK=
+  if [ "$fsforced" = 1 ] && [ "$noproof" = 0 ]; then FS_MARK=$ldir/$name.fs-start; : > "$FS_MARK"; fi
+
   if ! tm has-session -t "=$SESSION" 2>/dev/null; then
     tm_new_pane new-session -d -s "$SESSION" -n home -c "$dir" \
       || die "could not create tmux session $SESSION: ${TMERR:-no error text}"
+    # issue #1071: roles.toml tmux_mouse (default off), over tmux.conf's value, on a fleet server of its own only
+    FLEET_TMUX_SOCKET=$SOCKET FLEET_TMUX_SESSION=$SESSION python3 "$ROOT/lib/fleet_tmux_mouse.py" apply | grep '^WARN' >&2 || true
   fi
   server_cred_clear
   status_label_apply || true  # saved or env label (issue #44); no label means no tmux option call
@@ -2900,16 +2940,16 @@ claude_pid() { # name sid pane_pid -> the claude process for this lane, only fro
   return 1
 }
 proof_claude() { # name sid pane mode pane_pid
-  local name=$1 sid=$2 pane=$3 mode=$4 panepid=${5:-} offset=${6:-0} pid= miss= rc=0
+  local name=$1 sid=$2 pane=$3 mode=$4 panepid=${5:-} offset=${6:-0} pid= miss= rc=0 reg=
   # Ordinary starts keep their fresh-prompt transcript location. Moves use the same home as handoff and goal-state proof.
   local transcript_home=$HOME/.claude
   [ -z "${move_stage:-}" ] || transcript_home=$(claude_home)
   poll 'pid=$(claude_pid "$name" "$sid" "$panepid" || true); [ -n "$pid" ]' "$PROOF_T" \
-    || die "no claude process for $name ($sid) after ${PROOF_T}s; script $STATE/launch/$name.sh; pane $pane"
+    || die "no claude process for $name ($sid) after ${PROOF_T}s; script $STATE/launch/$name.sh; pane $pane$(fs_hint "$name")"
   # macOS ps can show a just-started process's args before its env (seen once in ~30 test runs),
   # so re-read until every check passes or the proof timeout ends.
   local envskip=
-  poll 'env_check "$pid"' "$PROOF_T" || true
+  poll 'claude_repid; env_check "$pid"' "$PROOF_T" || true
   [ -z "$miss" ] || die "pid $pid env check failed:$miss; kill $pid and fix $STATE/launch/$name.sh"
   if [ -n "$envskip" ]; then  # args checks passed; the env ones could not run
     printf 'SKIP env check of %s: %s; the argv checks passed\n' "$name" "$envskip" >&2
@@ -2919,7 +2959,7 @@ proof_claude() { # name sid pane mode pane_pid
   roster_merge "$name" "$(jq -n --argjson p "$pid" --arg at "$(now)" '{pid:$p,at:$at}')"
   # The first prompt is only submitted past the workspace-trust dialog, and the transcript appears then.
   if [ "$mode" != resume ]; then
-    poll 'f=$(ls "$transcript_home"/projects/*/"$sid".jsonl 2>/dev/null | head -1 || true); [ -n "$f" ] || { launch_dialog "$pane" "$name" "$sid" "$mode"; cdlg=$?; case $cdlg in 2|3|4|5|6|8) return $cdlg ;; esac; false; }' "$PROOF_T" || rc=$?
+    poll 'claude_repid; f=$(ls "$transcript_home"/projects/*/"$sid".jsonl 2>/dev/null | head -1 || true); [ -n "$f" ] || { launch_dialog "$pane" "$name" "$sid" "$mode"; cdlg=$?; case $cdlg in 2|3|4|5|6|8) return $cdlg ;; esac; false; }' "$PROOF_T" || rc=$?
     case ${rc:-0} in
       0) ;;
       2) trust_dialog_die "$name" "$pid" "$pane" ;;
@@ -2932,11 +2972,11 @@ proof_claude() { # name sid pane mode pane_pid
     # resume (issue #8): its transcript exists before the resume, so it proves nothing. Watch the pane for the
     # workspace-trust and Bypass Permissions dialogs, and wait for Claude's own registration of this process,
     # <claude home>/sessions/<pid>.json with this pid, which is only written once the session is past both dialogs.
-    local reg; reg=$(claude_home)/sessions/$pid.json
+    reg=$(claude_home)/sessions/$pid.json
     # issue #807: the account dialog (6) shows while the session registers, so a pane captured before the dialog was
     # drawn and a registration read just after it was written passed as OK. The registration only counts once a capture
     # taken after it was seen still shows no dialog.
-    local rpoll='launch_dialog "$pane" "$name" "$sid" "$mode"; cdlg=$?; case $cdlg in 2|3|4|5|6|7|8) return $cdlg ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1 \
+    local rpoll='claude_repid; launch_dialog "$pane" "$name" "$sid" "$mode"; cdlg=$?; case $cdlg in 2|3|4|5|6|7|8) return $cdlg ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1 \
       && { launch_dialog "$pane" "$name" "$sid" "$mode"; cdlg=$?; case $cdlg in 2|3|4|5|6|7|8) return $cdlg ;; esac; true; }'
     local seen= rdout= sout=
     while :; do
@@ -2957,7 +2997,7 @@ proof_claude() { # name sid pane mode pane_pid
       8) sign_in_die "$name" "$pid" "$pane" " (resume)" ;;
       3) die "pid $pid is waiting at Claude's Bypass Permissions accept dialog in pane $pane (resume); accept it in the pane (fleet attach) or fleet stop $name and relaunch" ;;
       4|5|6) die "pid $pid is waiting at $(claude_dialog_why "$rc" "$name") in pane $pane (resume)" ;;
-      *) die "pid $pid resumed but never registered $reg after ${PROOF_T}s; look at pane $pane" ;;
+      *) die "pid $pid resumed but never registered $reg after ${PROOF_T}s; look at pane $pane$(fs_hint "$name")" ;;
     esac
   fi
   if [ "$mode" = goal ]; then
@@ -2965,6 +3005,46 @@ proof_claude() { # name sid pane mode pane_pid
     # quits at the match, tail dies of SIGPIPE (141) and pipefail made every poll false: a FAIL for a live goal.
     poll 'f=$(ls "$transcript_home"/projects/*/"$sid".jsonl 2>/dev/null | head -1 || true); [ -n "$f" ] && tail -c "+$((offset + 1))" "$f" | grep -cF "Goal set:" >/dev/null' "$PROOF_T" \
       || die "pid $pid started but no 'Goal set:' in its transcript after ${PROOF_T}s; look at pane $pane"
+  fi
+  claude_stays "$name" "$sid" "$pane"
+}
+claude_repid() { # issue #1071: the lane's script started Claude again (normal screen): follow the new process. Always 0
+  local p
+  kill -0 "$pid" 2>/dev/null && return 0
+  p=$(claude_pid "$name" "$sid" "$panepid" || true)
+  if [ -n "$p" ] && [ "$p" != "$pid" ]; then
+    pid=$p; reg=$(claude_home)/sessions/$pid.json
+    roster_merge "$name" "$(jq -n --argjson p "$pid" --arg at "$(now)" '{pid:$p,at:$at}')"
+  fi
+  return 0
+}
+fs_died() { # name: this launch's fullscreen start died and the lane's script tried the normal screen (logat: cmd_launch's)
+  tail -c "+$((${logat:-0} + 1))" "$STATE/log/fleet.log" 2>/dev/null | grep -F " $1 fullscreen start died" >/dev/null
+}
+fs_hint() { # name: the end of a failed proof's line when fs_died, else nothing
+  fs_died "$1" || return 0
+  printf '%s' '. Claude died in fullscreen and again on the normal screen. To start without fullscreen: --env CLAUDE_CODE_NO_FLICKER=0, or roles.toml claude_fullscreen = "off"'
+}
+claude_stays() { # name sid pane, in proof_claude: issue #1071: a Claude that died drawing its first screen is no OK
+  # Claude registers its session within 0.1 s of entering fullscreen (measured), so what the proof saw can come from a
+  # process that dies on its first frame. Wait for that frame (up to 1 s), then look once more. A Claude the lane's
+  # script started again on the normal screen counts; one that is gone for good does not.
+  local i
+  if [ "${fsforced:-0}" = 1 ]; then
+    for i in 1 2 3 4; do
+      [ "$(tm display-message -p -t "$3" '#{alternate_on}' 2>/dev/null)" != 1 ] || break
+      sleep 0.25
+    done
+    sleep 0.3
+  fi
+  if ! kill -0 "$pid" 2>/dev/null; then
+    poll 'claude_repid; kill -0 "$pid" 2>/dev/null' "$(min 5 "$PROOF_T")" \
+      && { reg=$(claude_home)/sessions/$pid.json; poll 'jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1 || ! kill -0 "$pid" 2>/dev/null' "$PROOF_T" || true; sleep 0.5; kill -0 "$pid" 2>/dev/null; } \
+      || die "claude of $1 (pid $pid) died while starting; its exit code is in $STATE/log/fleet.log, and bash $STATE/launch/$1.sh shows why. On a box where fullscreen can't start: --env CLAUDE_CODE_NO_FLICKER=0, or roles.toml claude_fullscreen = \"off\""
+  fi
+  rm -f "$STATE/launch/$1.fs-start"
+  if fs_died "$1"; then
+    printf 'WARN %s: Claude died while starting in fullscreen, so it runs on the normal screen this time; the next launch tries fullscreen again (off for good: roles.toml claude_fullscreen = "off", or --env CLAUDE_CODE_NO_FLICKER=0 for one lane)\n' "$1" >&2
   fi
 }
 
