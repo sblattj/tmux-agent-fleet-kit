@@ -39,24 +39,43 @@ fleet ui url          # the hub URL (token included) while the hub answers, else
 
 ## The main screen
 
-| Column | Panels, each with its CLI command |
+| Column | What is in it |
 |---|---|
-| Left | **Decisions**: the open calls first, each in two lines at most with its recommended answer, which one click picks. The answered ones fold into one line with their count. **Desks**: one row per desk, always in the same order, with its unread messages; one with a problem gives the whole reason in its row. With many calls or lanes, each list scrolls inside itself, so all three stay on screen. **Lanes**: one row per lane, a long name cut in the middle; a click opens its chat or terminal. **Call tools**, closed at the foot: Refresh all, Results, Notify and Retry. Its line says so when an answer was not delivered. |
-| Centre | The chat with DECIDE: your words, its text, tables and bar charts, and an answer card per call. The box below types into DECIDE. Enter sends, Shift+Enter adds a line. |
-| Right | **Tokens** used, **Drafts** by topic, each in two lines at most, with the number to type after `send` in front (`5`, or `5b` once its text changed; one without a number can't be sent yet, and says why on hover; a `copy` one says where to paste it, and you type `sent 5` after), and the **Wire**: messages with other fleets. |
+| Left | **Decisions**, the open calls. **Needs you now** is on top: calls marked urgent by the asker, calls a sign-in waits on, and calls about to go out of date; a line on each says which. The rest stand by area. Each has its question in two lines at most, a tick box, and the recommended answer. |
+| Centre | The open call in full, or the chat with DECIDE: your words, its text, tables and bar charts, and an answer card per call. The box below types into DECIDE. Enter sends, Shift+Enter adds a line. |
+| Right | **Answered**, with what became of each answer. **Snoozed**, under the day each call comes back. Then the rest of the fleet: **Drafts** by topic, with the number to type after `send` in front (`5`, or `5b` once its text changed; one without a number can't be sent yet, and says why on hover; a `copy` one says where to paste it, and you type `sent 5` after), **Desks**, **Lanes**, **Tokens**, the **Wire** (messages with other fleets), and **Call tools**: Refresh all, Results, Notify and Retry. |
 
-- **Hover** a call or a draft to see all of it in the middle column, with a short version and its options just above the
-  box. Move away and the chat is back. **Click** it, or press Enter on it, and it stays until you close it (the Close
-  button or Escape) or open another; now its options are buttons. The box is never covered, and what you typed stays in
-  it. The box goes to DECIDE as you typed it; "Answer Q12 in my own words" puts the call's number in front.
-- The short version is the asker's own summary (`decision_open` `summary`). Without one it is the sentence of the call
-  that asks something. For a draft it is the topic and the first line.
-- An answer carries the version of the call you saw. If the call changed in the meantime, nothing is typed and the new
+The bar on top has the counts and the filter: words, one area, or one kind of call. The line at the foot says the last
+thing you did, with **Undo** while there is something to take back. The screen is light or dark as your system is.
+
+- **Hover** a call or a draft to see all of it in the middle column. Move away and the chat is back. **Click** it, or
+  press Enter on it, and it stays until you close it (the Close button or Escape) or open another; now its options are
+  buttons. The box is never covered, and what you typed stays in it.
+- **One click on a recommended answer** answers the call, unless something speaks against it: the pick posts something
+  outside the fleet, its claims were not checked, the call is out of date, or the asker and the desk pick differently.
+  Then the click opens the call, and the call says why. When the two picks differ, both are shown.
+- **Several at once**: tick calls and press Answer. A review lists what each one gets, and leaves out, with the reason,
+  every call that needs a look of its own.
+- **Undo**: an answer waits 10 seconds in the hub before it is typed into DECIDE's pane. Undo in that time and nothing was
+  sent. Closing the page does not lose the answer: the hub sends it. After that it can't be taken back, and the page says
+  so; **Change** puts the words for a new answer in the box. An answer that may not have arrived says that, and is never
+  sent a second time by itself.
+- An answer carries the version of the call you saw. If the call changed in the meantime, nothing is sent and the new
   call is shown.
+- **Snooze** a call for one of the ready times or until a time you type (`3h`, `mon 9am`, `17:30`), with the rest of its
+  area if you want. **Bring back** and **New time** are on each snoozed call; one that waits on something else than a time
+  can only be brought back.
+- While the mouse is on a list its rows stand still: a call that went stays greyed out, and new ones wait behind a line
+  that counts them.
+- **In your own words**: with a call open, what you type in the box answers that call, and the button says so. Commands
+  such as `217a 218b` or `snooze Q217 2d` go to DECIDE as you typed them, at once and without Undo.
 - Nothing on this screen sends a draft. A click on one only puts `send N` in the box, for you to read and press Enter on.
-- **Desks** at the top left, or Cmd/Ctrl+2, shows AUTH, ROUTE and DECIDE with their terminals. Cmd/Ctrl+1 comes back.
-- The side columns get narrower down to a 1000 px window. Under 1000 px both share one column beside the chat. Under 640 px a call or
-  draft you keep open takes the whole window; Close brings the lists back.
+- **Keys**: `?` lists them. `j` and `k` go through the calls, a letter picks that option of the open call, `u` undoes.
+- **Desks** in the bar, or Cmd/Ctrl+2, shows AUTH, ROUTE and DECIDE with their terminals. Cmd/Ctrl+1 comes back. An answer
+  on a call card there goes to DECIDE at once.
+- Under 1180 px the right column goes below the list. Under 760 px (a phone, or a small window) it is one column: an open
+  call or the chat stands in place of the lists, and there is no quick look on hover.
+- A hub from before this screen has no wait: answers go at once, and one line at the foot says so.
 - An older hub has no chat route: the centre then shows DECIDE's plain chat, and a panel it can't fill says so.
 
 ## The tabs
@@ -138,7 +157,7 @@ An open draft on the main screen has **Snooze 1d** too (#1054). It puts the draf
 Drafts list counts the snoozed ones, apart from the calls: a draft is not a call, and bringing one back makes a new card. Afterwards the draft needs a new card and a new `send N`.
 
 These are the buttons of the older decisions page, on the same hub routes. That page stays at `/decide/`; there the count
-stands beside the **Open** heading.
+stands beside the **Open** heading, and an answer goes to DECIDE at once.
 
 ## Tell ROUTE
 

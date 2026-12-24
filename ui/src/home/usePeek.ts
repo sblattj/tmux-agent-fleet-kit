@@ -8,6 +8,9 @@ export const REST_MS = 120;
 /** Between two rows the first one stays this long, so the chat does not flash in between. */
 export const LEAVE_MS = 150;
 
+/** In one column (home.css) an item stands in place of the lists: a quick look would take the row away from under the mouse. */
+const oneColumn = (): boolean => window.matchMedia("(max-width: 759px)").matches;
+
 const itemAt = (t: EventTarget | null): string | null =>
   t instanceof Element ? ((t.closest("[data-item]") as HTMLElement | null)?.dataset.item ?? null) : null;
 
@@ -40,6 +43,7 @@ export function usePeek(held: boolean): Peek {
   }, []);
   const clear = useCallback(() => set(null), [set]);
   const want = (k: string | null, ms: number) => {
+    if (k !== null && oneColumn()) k = null;
     if (k === next.current) return;
     clearTimeout(timer.current);
     next.current = k;
