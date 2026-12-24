@@ -17,17 +17,19 @@ What holds the copy to that:
 - Its command comes from the live process, with the same system prompt, tools, model, effort, version and account, or
   the cache would not match. A flag this file does not know is a reason to skip.
 - Its settings ask for permission before every tool, its permission mode answers each ask with no, and its hooks and MCP
-  servers are off. The tools stay listed, since they are part of the cached text. The advisor runs at the API, where no
+  servers are off. The sandbox's own yes to Bash, which no ask rule stops, is taken back. The tools stay listed, since they are part of the cached text. The advisor runs at the API, where no
   permission is asked, so its setting is emptied. One turn at most.
-- Its environment has no FLEET_* or TMUX, and its command line has neither the lane's name nor its session id, so nothing
-  takes it for the lane.
-- One at a time in the whole fleet, one try, TIMEOUT seconds, and its process group is killed after it.
+- Its environment has no FLEET_* or TMUX, and its command line has no --name and no session id (the path of a rules file
+  may hold the lane's name), so nothing takes it for the lane.
+- One at a time in the whole fleet, one try, TIMEOUT seconds, and its process group is killed after it. A run that was
+  killed itself leaves copy.json, and the next one ends what it names.
 
 why_not() has every rule. A ping goes out only while the cache still lives by the transcript's own times. One that did
 not read the cache after all, or got another answer than "ok", is written down and is the last one until the session
 works again, so the worst case is one full write of the context for each quiet stretch.
 
-State: $FLEET_STATE/keep-warm/NAME.json (this quiet stretch), account.json (since when which login), and
+State: $FLEET_STATE/keep-warm/NAME.json (this quiet stretch), account.json (since when which login), copy.json (the copy
+that runs now), errors.json (the last trouble with each session) and
 pings.jsonl (one line a ping, and one for each return to work after pings). `fleet burn` reads transcripts, and a
 copy leaves none, so its tokens are only here.
 """
@@ -78,6 +80,7 @@ OWN = {"--name", "-n", "--session-id", "--resume", "-r", "--plugin-dir", "--mcp-
        "--settings", "--model", "--effort"}
 OWN_BARE = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--continue", "-c",
             "--fork-session", "--strict-mcp-config", "--verbose"}
+MAYBE = {"--resume", "-r"}  # may stand without a value. The value of any other flag may start with a dash
 MANY = {"--disallowed-tools", "--disallowedTools", "--allowed-tools", "--allowedTools", "--tools", "--add-dir",
         "--betas", "--mcp-config"}  # flags that take several values
 
@@ -89,8 +92,9 @@ def state(*name):
 
 
 def record(name, sid):
-    """This quiet stretch of the session: {session_id, called, n, warm, bad, context, skip}. {} for another session.
-    `called` is its last model call, `warm` when a ping last read its cache, `bad` why no more pings go out."""
+    """This quiet stretch of the session: {session_id, called, n, warm, bad, at, context, skip}. {} for another session.
+    `called` is its last model call, `warm` when a ping last read its cache, `at` when the last ping went out, `bad` why
+    no more of them do, `skip` why the last run sent none."""
     d = cl.read_json(state(mesh._check_name(name) + ".json"))
     return d if d.get("session_id") == sid else {}
 
@@ -126,7 +130,8 @@ def logged():
 
 def read(sid):
     """The session's model calls and what came after the last one, or None: no call can be read. Of each call: `end`,
-    its last row; `start`, when it was sent at the latest, which is when its cache was read; its tokens."""
+    its last row; `start`, the message before it, which is when its cache was read at the earliest (0: not in what was read);
+    its tokens."""
     calls, before, out = [], 0.0, {"compact": False, "changed": False, "failed": False, "kind": None}
     for r in stopped.rows(sid):
         at = cl.epoch(r.get("timestamp") or 0)
@@ -147,15 +152,15 @@ def read(sid):
             if calls and m.get("id") and calls[-1]["id"] == m["id"]:
                 calls[-1]["end"] = at
             else:
-                calls.append(dict(got, id=m.get("id"), start=before or at, end=at))
+                calls.append(dict(got, id=m.get("id"), start=before, end=at))
                 out.update(compact=False, changed=False)
             made = ic.table(u.get("cache_creation"))
             hour, short = cl.num(made.get("ephemeral_1h_input_tokens")), cl.num(made.get("ephemeral_5m_input_tokens"))
             if hour or short:
                 out["kind"] = "1h" if hour and not short else "5m"
             out.update(model=r.get("requestedModel") or m.get("model"), effort=r.get("effort"), version=r.get("version"))
-        if at:
-            before = at
+        if at and r.get("type") in ("user", "assistant") and not r.get("isSidechain"):
+            before = at  # other rows (a queued message, a title) are written while a call runs
     if not calls:
         return None
     last = calls[-1]
@@ -169,20 +174,28 @@ class Skip(Exception):
 
 
 def live(sid):
-    """(pid, folder, version, argv, env) of the Claude process that runs the session now."""
+    """(its row under sessions/, argv, env) of the Claude process that runs the session now."""
     for p in glob.glob(os.path.join(glob.escape(mesh._claude_home()), "sessions", "*.json")):
         d = cl.read_json(p)
         if d.get("sessionId") != sid or not isinstance(d.get("pid"), int):
             continue
         got = holder.procargs(d["pid"])
-        if got and got[0] and d.get("cwd"):
-            return d["pid"], d["cwd"], d.get("version"), got[0], dict(kv.split("=", 1) for kv in got[1] if "=" in kv)
+        if not (got and got[0] and d.get("cwd")) or claude_at(got[0]) is None:
+            continue  # an old row whose pid is another program's by now
+        env = dict(kv.split("=", 1) for kv in got[1] if "=" in kv)
+        if not env.get("PATH"):
+            raise Skip("the environment of its Claude can't be read")
+        return d, got[0], env
     raise Skip("its Claude process can't be found")
+
+
+def claude_at(argv):
+    return next((i for i, a in enumerate(argv[:3]) if os.path.basename(a) == "claude"), None)
 
 
 def split(argv):
     """(the command that starts Claude, the flags the copy shares, {flag: value} of the others) of a live argv."""
-    at = next((i for i, a in enumerate(argv[:3]) if os.path.basename(a) == "claude"), None)
+    at = claude_at(argv)
     if at is None:
         raise Skip("can't tell how its Claude was started")
     same, own, rest = [], {}, argv[at + 1:]
@@ -196,9 +209,11 @@ def split(argv):
         if a in OWN_BARE:
             continue
         if flag not in SAME and flag not in OWN:
-            raise Skip("it was started with %s, which this version does not know" % flag)
+            raise Skip("it was started with %s, which this version does not know" % flag[:40])
         values = [value] if eq else []
-        while not eq and rest and not (rest[0].startswith("-") and rest[0] != "-") and (not values or flag in MANY):
+        if not eq and rest and flag not in MANY and flag not in MAYBE:
+            values.append(rest.pop(0))
+        while not eq and rest and not rest[0].startswith("-") and (not values or flag in MANY):
             values.append(rest.pop(0))
         if flag in SAME:
             same += [a] if eq else [flag] + values
@@ -242,12 +257,15 @@ def settings_of(value, cwd):
 
 def plan(sid, got):
     """What starts the copy: {start, same, model, effort, settings, env, cwd}. Raises Skip."""
-    _, cwd, version, argv, env = live(sid)
+    row, argv, env = live(sid)
+    cwd, version = row["cwd"], row.get("version")
     start, same, own = split(argv)
     if version and got["version"] and version != got["version"]:
         raise Skip("it changed its Claude version after its last model call")
     if os.path.realpath(env.get("CLAUDE_CONFIG_DIR") or mesh._claude_home()) != os.path.realpath(mesh._claude_home()):
         raise Skip("it has a Claude folder of its own")
+    if not 0 < cl.num(row.get("startedAt")) / 1000 <= got["called"]:
+        raise Skip("no model call yet since its Claude was started")  # it may run another model, effort or prompt now
     model = got["model"]
     if not model:
         raise Skip("can't tell which model it runs")
@@ -256,8 +274,9 @@ def plan(sid, got):
     s = settings_of(own.get("--settings"), cwd)
     s.pop("hooks", None)
     allowed = s.get("permissions") if isinstance(s.get("permissions"), dict) else {}
-    s.update(disableAllHooks=True, advisorModel="", permissions=dict(allowed, ask=["*", "mcp__*"]),
-             crossSessionInbound="refuse")  # Claude lists every session as a peer while it runs: this one takes no mail
+    box = s.get("sandbox") if isinstance(s.get("sandbox"), dict) else {}
+    s.update(sandbox=dict(box, autoAllowBashIfSandboxed=False), disableAllHooks=True, advisorModel="",
+             permissions=dict(allowed, ask=["*", "mcp__*"]), crossSessionInbound="refuse")  # Claude lists every session as a peer while it runs: this one takes no mail
     env = {k: v for k, v in env.items() if not k.startswith(("FLEET_", "TMUX"))
            and k != "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"}
     env["DISABLE_AUTOUPDATER"] = "1"
@@ -272,9 +291,26 @@ def kill(p):
         pass
 
 
+def end_leftover():
+    """The copy of a run that was killed before it could end it. Called under the lock, so no run owns it any more."""
+    left = cl.read_json(state("copy.json"))
+    d, pid = left.get("dir"), left.get("pid")
+    if not isinstance(d, str) or not os.path.basename(d).startswith("keep-warm."):
+        return
+    got = holder.procargs(pid) if isinstance(pid, int) else None
+    if got and any(a.startswith(d + os.sep) for a in got[0]):  # still that copy, not a later process with its pid
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    shutil.rmtree(d, ignore_errors=True)
+    os.unlink(state("copy.json"))
+
+
 def run_copy(sid, how):
     """(the copy's answer, "") or (None, why). Leaves no process and no file behind."""
     d = tempfile.mkdtemp(prefix="keep-warm.")
+    mesh._atomic_write(state("copy.json"), json.dumps({"dir": d}) + "\n")
     p = None
     try:
         talk, conf = os.path.join(d, "conversation.jsonl"), os.path.join(d, "settings.json")
@@ -287,6 +323,7 @@ def run_copy(sid, how):
                 "--no-session-persistence", "--max-turns", "1", "--output-format", "json", "-p", PROMPT]
         p = subprocess.Popen(cmd, cwd=how["cwd"], env=how["env"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+        mesh._atomic_write(state("copy.json"), json.dumps({"dir": d, "pid": p.pid}) + "\n")
         end = time.time() + mesh._env_float("FLEET_KEEP_WARM_TIMEOUT", TIMEOUT)
         while True:
             try:
@@ -307,8 +344,13 @@ def run_copy(sid, how):
     finally:
         if p:
             kill(p)  # what it started too
-            p.communicate()
+            p.stdout.close()  # not read to its end: a child in a session of its own may hold it open
+            p.wait()
         shutil.rmtree(d, ignore_errors=True)
+        try:
+            os.unlink(state("copy.json"))
+        except OSError:
+            pass
 
 
 def judge(doc, context):
@@ -401,8 +443,6 @@ def why_not(name, entry, f, limits, dry=False):
     why = moving(name)
     if why:
         return why, {}
-    if mesh.compaction_busy(sid):
-        return "a compact is queued or running", {}
     got = read(sid)
     if got is None:
         return "its transcript can't be read", {}
@@ -431,14 +471,13 @@ def why_not(name, entry, f, limits, dry=False):
         return "had its %d in a row" % most, got
     if age > CACHE - MARGIN:
         return "too late: its cache is gone or about to go", got
-    why = account_reason(got["start"]) or ic.at_pane(name, entry, f, dry=dry)
-    if why:
-        return why, got
+    if mesh.compaction_busy(sid):
+        return "a compact is queued or running", got
     try:
-        got["how"] = plan(sid, got)
+        got["how"] = plan(sid, got)  # asks the installed Claude its version, which may take a while: so the rest comes last
     except Skip as e:
         return str(e), got
-    return None, got
+    return account_reason(got["start"]) or moving(name) or ic.at_pane(name, entry, f, dry=dry), got
 
 
 def for_compact(name, entry, got):
@@ -452,8 +491,11 @@ def for_compact(name, entry, got):
         rec = {}
     warm = rec.get("warm", 0)
     age = time.time() - max(got["called"], warm)
-    # a ping that is minutes overdue is one that something else keeps from going out: do not wait for it
-    return warm, not rec.get("bad") and rec.get("n", 0) < on[1] and got["context"] >= LEAST and age < on[0] + 300
+    if rec.get("bad") == UNFINISHED and time.time() - rec.get("at", 0) < TIMEOUT + 30:
+        return warm, True  # one runs right now
+    # a ping that keep-warm skips, or that is minutes overdue, does not come: do not wait for it
+    return warm, (not rec.get("bad") and not rec.get("skip") and rec.get("n", 0) < on[1] and got["context"] >= LEAST
+                  and age < min(on[0] + 300, CACHE - MARGIN))
 
 
 # ---------------------------------------------------------------- the ping
@@ -467,19 +509,23 @@ def ping(name, limits):
         return False, why
     sid, began = entry["session_id"], time.time()
     rec = {"session_id": sid, "called": got["called"], "n": got["n"] + 1, "warm": got["warm"], "bad": UNFINISHED,
-           "context": got["context"]}
+           "at": began, "context": got["context"]}
     write_record(name, rec)  # before it starts: a run that dies half way is not tried again
-    doc, why = run_copy(sid, got["how"])
-    tokens, hit = {"in": 0, "read": 0, "write": 0, "out": 0}, False
-    if doc is not None:
-        tokens, hit, why = judge(doc, got["context"])
-    rec.update(bad=why or None, warm=began if hit else got["warm"])
-    write_record(name, rec)
-    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // (1024 * 1024 if sys.platform == "darwin" else 1024)
-    append(dict(tokens, kind="ping", at=began, name=name, session_id=sid, context=got["context"], n=rec["n"],
-                ok=not why, why=why or None, seconds=round(time.time() - began, 1), mb=peak))
-    return True, "%s, %d of %d: read %s, wrote %s, out %d" % (
-        why or "kept warm", rec["n"], limits[1], cl.tokens(tokens["read"]), cl.tokens(tokens["write"]), tokens["out"])
+    tokens, hit, why = {"in": 0, "read": 0, "write": 0, "out": 0}, False, UNFINISHED
+    try:
+        doc, why = run_copy(sid, got["how"])
+        if doc is not None:
+            tokens, hit, why = judge(doc, got["context"])
+    finally:  # also when this run is told to end meanwhile
+        rec.update(bad=why or None, warm=began if hit else got["warm"])
+        write_record(name, rec)
+        peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // (1024 * 1024 if sys.platform == "darwin" else 1024)
+        append(dict(tokens, kind="ping", at=began, name=name, session_id=sid, context=got["context"], n=rec["n"],
+                    ok=not why, why=why or None, seconds=round(time.time() - began, 1), mb=peak))
+        line = "%s, %d of %d: read %s, wrote %s, out %d" % (
+            why or "kept warm", rec["n"], limits[1], cl.tokens(tokens["read"]), cl.tokens(tokens["write"]), tokens["out"])
+        mesh.log("keep-warm %s: %s" % (name, line))
+    return True, line
 
 
 def came_back(name, entry):
@@ -491,7 +537,9 @@ def came_back(name, entry):
     got = read(sid)
     if not got or got["called"] == rec["called"]:
         return
-    first = next((c for c in got["calls"] if c["end"] > rec["called"]), None)
+    # its first call after them, unless that is too far back to be in what was read
+    known = got["calls"][0]["end"] <= rec["called"]
+    first = next((c for c in got["calls"] if c["end"] > rec["called"]), None) if known else None
     write_record(name, {"session_id": sid})
     if first:
         gap = first["start"] - rec["called"]
@@ -502,14 +550,16 @@ def came_back(name, entry):
                 "avoided": first["read"] if hit and gap > CACHE else 0})
 
 
-def note_skip(name, entry, why):
-    """fleet.log gets a reason when it changes, not every 2 minutes. Not being due yet is no skip."""
-    if why.startswith("quiet for "):
-        return
+def note_skip(name, entry, why, called=None):
+    """The record and fleet.log get a reason when it changes, not every 2 minutes. Not being due yet is no skip."""
+    due = not why.startswith("quiet for ")
     rec = record(name, entry.get("session_id")) or {"session_id": entry.get("session_id")}
-    if rec.get("skip") != why:
-        write_record(name, dict(rec, skip=why))
-        mesh.log("keep-warm %s: skipped: %s" % (name, why))
+    if called and rec.get("called") != called:
+        rec = {"session_id": rec["session_id"], "called": called, "skip": rec.get("skip")}
+    if rec.get("skip") != (why if due else None):
+        write_record(name, dict(rec, skip=why if due else None))
+        if due:
+            mesh.log("keep-warm %s: skipped: %s" % (name, why))
 
 
 def sessions():
@@ -524,11 +574,16 @@ def alone(step, name, *rest, **named):
     try:
         return step(name, *rest, **named)
     except Exception as e:  # noqa: BLE001
-        mesh.log("keep-warm %s: %s: %s" % (name, type(e).__name__, str(e)[:200]))
+        why, last = "%s: %s" % (type(e).__name__, str(e)[:200]), cl.read_json(state("errors.json"))
+        if last.get(name) != why:  # once, not every 2 minutes
+            os.makedirs(state(), exist_ok=True)
+            mesh._atomic_write(state("errors.json"), json.dumps(dict(last, **{name: why})) + "\n")
+            mesh.log("keep-warm %s: %s" % (name, why))
         return None
 
 
 def tick():
+    end_leftover()
     rows = [r for r in sessions() if r[2]]
     if not rows or mesh.paused() or ic.fleet_wide():
         return 0
@@ -540,13 +595,12 @@ def tick():
         if got is None:
             continue
         if got[0]:
-            alone(note_skip, name, entry, got[0])
+            alone(note_skip, name, entry, got[0], got[1].get("called"))
             continue
         if time.time() > end:
             break
         sent = alone(ping, name, limits)
         if sent and sent[0]:
-            mesh.log("keep-warm %s: %s" % (name, sent[1]))
             print("keep-warm %s: %s" % (name, sent[1]))
         elif sent:
             alone(note_skip, name, entry, sent[1])
@@ -630,7 +684,8 @@ def main(argv):
         return 1
     if not roles.keep_warm_roles():
         return 0
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # the schedule's time limit: take the copy along
+    for sig in (signal.SIGTERM, signal.SIGHUP):  # the schedule's time limit, or a closed terminal: take the copy along
+        signal.signal(sig, lambda n, _: sys.exit(128 + n))
     os.makedirs(state(), exist_ok=True)
     with open(state(".lock"), "a") as lk:
         try:

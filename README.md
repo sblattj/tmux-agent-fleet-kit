@@ -868,7 +868,7 @@ route = "50m"
 decide = 6               # at most this many in a row; the kit's default is 6 for a desk and 3 for lanes
 ```
 
-**Nothing is typed into the session.** A ping is a throwaway copy of it: Claude in print mode, started from the live session's own flags, that reads the same conversation, is asked for the word "ok" and leaves no session behind. The live window, transcript, inbox, goal and idle clocks see nothing of it, so parking, idle compaction and RECHECKs come at the same time as without it. The copy cannot act: every tool needs a permission that it always gets refused, its hooks and MCP servers are off, it takes no messages from other sessions (for its three seconds Claude lists it as one, under a name made from the folder), it has one turn, and nothing in its environment says which lane it copies. One runs at a time in the whole fleet, for 90 seconds at most.
+**Nothing is typed into the session.** A ping is a throwaway copy of it: Claude in print mode, started from the live session's own flags, that reads the same conversation, is asked for the word "ok" and leaves no session behind. The live window, transcript, inbox, goal and idle clocks see nothing of it, so parking and RECHECKs come at the same time as without it. The copy cannot act: every tool needs a permission that it always gets refused (Bash in a sandbox too), its hooks and MCP servers are off, it takes no messages from other sessions (for its three seconds Claude lists it as one, under a name made from the folder), it has one turn, and nothing in its environment says which lane it copies. One runs at a time in the whole fleet, for 90 seconds at most.
 
 **When a ping goes out:** the session is a Claude one, was quiet for the set time (`5m` to `55m`; `50m` is a good one), holds at least 50,000 tokens, and its cache still lives and is the one-hour kind, by its transcript. Too late or unknown means no ping. The count in a row starts again only after a turn of the session's own. A ping that did not find the cache, or got another answer than "ok", is the last one until then, so the worst case is one full write of the context per quiet spell.
 
@@ -879,12 +879,13 @@ decide = 6               # at most this many in a row; the kit's default is 6 fo
 - a turn, question, permission prompt or compact is open; there is text in the box, someone is at the pane, or the screen is no empty prompt
 - the session sits at a usage limit, its last call failed, or its account is close to a limit (`account_rollover_at`) or in the middle of a rollover
 - another account signed in since its last call, or its model, effort or Claude version changed after it: the cache would not match. After the schedule stood still for 15 minutes it waits for one call of the session too, since it can't know who was signed in meanwhile
+- its Claude was started again after its last call, since it may run another model or prompt now
 - it was started with a flag this version does not know
 - Codex, OpenCode, Kiro and agy sessions: nobody has shown yet that their caches can be kept from outside
 
 `fleet keep-warm` shows the pings of each session, what they cost and the reloads they avoided; `fleet burn` does not count them, since a copy leaves no transcript. `fleet keep-warm --dry-run [--json]` lists every session as `PING NAME`, or `skip NAME` with the reason, and starts nothing. Each ping, and each new reason for a skip, is in `$FLEET_STATE/log/fleet.log`.
 
-With [idle compaction](#idle-compaction) on for the same role, a session is compacted only once its pings are used up.
+With [idle compaction](#idle-compaction) on for the same role, a session that is kept warm is compacted only once its pings are used up (with `50m` and 6 in a row, about 5 hours later than without). One that keep-warm skips is compacted as before.
 
 ### Compaction loop
 

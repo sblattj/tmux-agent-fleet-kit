@@ -135,6 +135,10 @@ class Case(unittest.TestCase):
         except OSError:
             return []
 
+    def fleet_log(self):
+        with open(os.path.join(self.box.state, "log", "fleet.log")) as fh:
+            return fh.read()
+
     def rec(self):
         return kw.record(self.name, self.sid)
 
@@ -190,7 +194,8 @@ class Off(Case):
 class Pings(Case):
     def test_one_ping(self):
         self.ready(flags="--dangerously-skip-permissions --add-dir /x /y --append-system-prompt 'be brief' "
-                         "--settings '{\"permissions\":{\"deny\":[\"WebFetch\"]},\"hooks\":{\"Stop\":[]},\"theme\":\"dark\"}'")
+                         "--settings '{\"permissions\":{\"deny\":[\"WebFetch\"]},\"sandbox\":{\"enabled\":true,\"autoAllowBashIfSandboxed\":true},"
+                         "\"hooks\":{\"Stop\":[]},\"theme\":\"dark\"}'")
         with open(self.talk) as fh:
             before = fh.read()
         idle = ic.facts()[self.name]["lastActive"]
@@ -198,10 +203,12 @@ class Pings(Case):
         self.assertIn("PING  warm-one [claude] (context 150,000 tokens)", self.cmd("--dry-run")[1])
         self.assertEqual(self.copies(), [], "a dry run started a copy")
         self.assertIn("kept warm, 1 of 3: read 149,900, wrote 90, out 4", self.cmd("tick")[1])
+        self.assertIn("keep-warm warm-one: kept warm", self.fleet_log())
         (c,), a = self.copies(), self.copies()[0]["argv"]
         # how it is held: no tool, no hook, no MCP server, no advisor, one turn, no row of its own
         self.assertEqual(c["settings"]["permissions"], {"deny": ["WebFetch"], "ask": ["*", "mcp__*"]})
-        kept = {"disableAllHooks": True, "advisorModel": "", "crossSessionInbound": "refuse", "hooks": None, "theme": "dark"}
+        kept = {"disableAllHooks": True, "advisorModel": "", "crossSessionInbound": "refuse", "hooks": None, "theme": "dark",
+                "sandbox": {"enabled": True, "autoAllowBashIfSandboxed": False}}
         self.assertEqual({k: c["settings"].get(k) for k in kept}, kept)
         for flag, value in (("--permission-mode", "dontAsk"), ("--max-turns", "1"), ("--model", MODEL), ("--effort", "medium"),
                             ("--append-system-prompt", "be brief"), ("-p", kw.PROMPT)):
@@ -243,6 +250,13 @@ class Pings(Case):
         with self.later(3060):
             self.assertIn("kept warm, 1 of 3", kw.ping(self.name, (3000, 3))[1])
         self.assertEqual(len(self.copies()), 4)
+
+    def test_a_return_too_far_back_to_read(self):
+        self.ready(rows=call(time.time() - 10))
+        kw.write_record(self.name, {"session_id": self.sid, "called": time.time() - 9000, "n": 2, "context": CONTEXT})
+        kw.came_back(self.name, self.box.roster()[self.name])
+        self.assertEqual(kw.logged(), [])
+        self.assertNotIn("n", self.rec())
 
     def test_what_a_message_after_an_hour_found(self):
         self.ready(ago=7000)
@@ -311,6 +325,27 @@ class Pings(Case):
         self.cmd("tick")
         self.gone(self.copies()[0]["child"])
 
+    def test_a_child_that_holds_the_output_does_not_hold_the_run(self):
+        self.ready()
+        self.steer("answer.json", {"do": "holder"})
+        began = time.time()
+        with mock.patch.dict(os.environ, FLEET_KEEP_WARM_TIMEOUT="1"):
+            self.assertIn("no answer in time", kw.ping(self.name, (3000, 3))[1])
+        self.assertLess(time.time() - began, 20)
+        os.kill(self.copies()[0]["child"], signal.SIGKILL)
+
+    def test_a_leftover_whose_pid_is_another_process_now(self):
+        self.ready()
+        other = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        d = os.path.join(os.environ["TMPDIR"], "keep-warm.old")
+        os.makedirs(d)
+        self.put("keep-warm/copy.json", {"dir": d, "pid": other.pid})
+        kw.end_leftover()
+        self.assertIsNone(other.poll())
+        self.assertFalse(os.path.exists(d))
+
     def test_a_pause_stops_a_running_copy(self):
         self.ready()
         self.steer("answer.json", {"do": "hang"})
@@ -322,7 +357,7 @@ class Pings(Case):
     def test_a_run_that_is_ended_takes_its_copy_along(self):
         self.ready()
         self.steer("answer.json", {"do": "hang"})
-        for sig, left in ((signal.SIGTERM, False), (signal.SIGKILL, True)):
+        for sig, left in ((signal.SIGTERM, False), (signal.SIGHUP, False), (signal.SIGKILL, True)):
             p = subprocess.Popen([sys.executable, os.path.join(KIT, "lib", "fleet_keep_warm.py"), "tick"],
                                  env=dict(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             n = len(self.copies())
@@ -330,9 +365,14 @@ class Pings(Case):
             p.send_signal(sig)
             p.wait(20)
             pid = self.copies()[-1]["pid"]
-            if left:  # nothing can catch this one: it is still counted, so there is no second try
-                os.kill(pid, signal.SIGKILL)
+            if left:  # nothing can catch this one: it is still counted, so there is no second try, and the next run ends it
+                os.kill(pid, 0)
+                self.assertIn("its last ping was no good", self.cmd("tick")[1])
+            else:
+                self.assertEqual(kw.logged()[-1]["why"], "did not finish")
+                self.assertIn("did not finish", self.fleet_log())
             self.gone(pid)
+            self.assertEqual(os.listdir(os.environ["TMPDIR"]), [])
             self.assertEqual(self.why(), "its last ping was no good (did not finish)")
             os.unlink(os.path.join(self.box.state, "keep-warm", self.name + ".json"))
 
@@ -386,7 +426,9 @@ class Pings(Case):
             return real(name, *a, **k)
         with mock.patch.object(kw, "why_not", odd), contextlib.redirect_stdout(io.StringIO()) as out:
             kw.tick()
+            kw.tick()
         self.assertIn("b-fine: kept warm", out.getvalue())
+        self.assertEqual(self.fleet_log().count("a-odd: TypeError: odd"), 1)
 
 
 class Skips(Case):
@@ -520,6 +562,35 @@ class Skips(Case):
         self.ready(rows=call(time.time() - 3100, sent=time.time() - 3550))
         self.is_skipped("too late")
 
+    def test_rows_written_while_a_call_ran(self):
+        """A queued message is no new call, and a call whose own message is not in what was read is of unknown age."""
+        t = time.time()
+        rows = call(t - AGO, sent=t - 3700)
+        self.ready(rows=[rows[0], {"type": "queue-operation", "timestamp": iso(t - AGO - 5)}, rows[1]])
+        self.is_skipped("too late")
+        self.ready("cut", rows=rows[1:])
+        self.is_skipped("too late")
+
+    def test_reopened_after_its_last_call(self):
+        """Another --model or --effort leaves no row in the transcript, and the next call would not match the cache."""
+        self.steer("started", str(time.time() - 60))
+        self.ready()
+        self.is_skipped("no model call yet since its Claude was started")
+
+    def test_an_environment_that_cannot_be_read(self):
+        self.ready()
+        real = kw.holder.procargs
+        with mock.patch.object(kw.holder, "procargs", lambda pid: (real(pid)[0], [])):
+            self.is_skipped("the environment of its Claude can't be read")
+
+    def test_an_old_row_whose_pid_is_another_program(self):
+        self.ready()
+        d = os.path.join(self.box.root, "claude", "sessions")
+        for n in ("0", "99999999"):  # before and after the real one, whatever the order
+            with open(os.path.join(d, n + ".json"), "w") as fh:
+                json.dump({"sessionId": self.sid, "pid": os.getpid(), "cwd": "/"}, fh)
+        self.assertEqual(kw.live(self.sid)[0]["cwd"], os.path.realpath(self.box.work))
+
     def test_account_changed(self):
         self.ready()
         self.sign_in(None)
@@ -627,6 +698,8 @@ class Transcript(Case):
     def test_launch_flags(self):
         self.assertEqual(kw.split(["node", "/b/claude", "--model=opus", "--tools", "Bash", "Read", "--resume", "x", "--", "hi"]),
                          (["node", "/b/claude"], ["--tools", "Bash", "Read"], {"--model": "opus", "--resume": "x"}))
+        self.assertEqual(kw.split(["claude", "--append-system-prompt", "- be brief", "--resume", "--model", "opus"]),
+                         (["claude"], ["--append-system-prompt", "- be brief"], {"--resume": "", "--model": "opus"}))
         self.assertRaises(kw.Skip, kw.split, ["node", "/b/other"])
 
 
@@ -646,6 +719,26 @@ class WithCompact(Case):
         self.assertEqual(why(), (0, False))
         self.assertNotIn("it is kept warm", str(ic.why_not(self.name, self.box.roster()[self.name],
                                                            ic.facts()[self.name], (2700, 100000))[0]))
+
+    def test_one_that_gets_no_ping_is_compacted_as_before(self):
+        self.setting('[keep_warm]\nworker = "55m"\n[idle_compact]\nworker = "45m"\n')
+        self.ready(ago=3400, flags="--some-new-flag")
+        entry, got = self.box.roster()[self.name], {"called": kw.read(self.sid)["called"], "context": CONTEXT}
+        self.assertTrue(kw.for_compact(self.name, entry, got)[1])
+        kw.tick()  # says why it gets none
+        self.assertFalse(kw.for_compact(self.name, entry, got)[1])
+        kw.note_skip(self.name, entry, "quiet for 1m of 55m", got["called"])  # it is over
+        self.assertTrue(kw.for_compact(self.name, entry, got)[1])
+        with self.later(100):  # and with no run at all, there is still time to compact
+            self.assertFalse(kw.for_compact(self.name, entry, got)[1])
+
+    def test_not_while_a_ping_runs(self):
+        self.ready()
+        entry, got = self.box.roster()[self.name], {"called": kw.read(self.sid)["called"], "context": CONTEXT}
+        for ago, want in ((5, True), (600, False)):
+            kw.write_record(self.name, {"session_id": self.sid, "called": got["called"], "n": 1, "bad": kw.UNFINISHED,
+                                        "at": time.time() - ago})
+            self.assertEqual(kw.for_compact(self.name, entry, got)[1], want)
 
     def test_after_the_last_ping_it_may_be(self):
         self.ready(ago=9000)
