@@ -877,11 +877,13 @@ decide = 6               # at most this many in a row; the kit's default is 6 fo
 - the fleet is paused or asleep; a send, sign-in, update or tmux restart is under way
 - the lane is parked, stopped, held, moving, being restarted, finished, or one that `fleet tick` would park
 - a turn, question, permission prompt or compact is open; there is text in the box, someone is at the pane, or the screen is no empty prompt
-- the session sits at a usage limit, its last call failed, or its account is close to a limit (`account_rollover_at`) or in the middle of a rollover
+- the session sits at a usage limit, its last call failed, or its account is close to a limit (`account_rollover_at`), in the middle of a rollover, or nobody knows how full it is
 - another account signed in since its last call, or its model, effort or Claude version changed after it: the cache would not match. After the schedule stood still for 15 minutes it waits for one call of the session too, since it can't know who was signed in meanwhile
 - its Claude was started again after its last call, since it may run another model or prompt now
 - it was started with a flag this version does not know
 - Codex, OpenCode, Kiro and agy sessions: nobody has shown yet that their caches can be kept from outside
+
+**It needs to know how full the account is.** With `account_rollover` off, that is known only from your status line: pipe its JSON into `fleet burn weekly record --account claude`, as described under [Token burn](#token-burn-fleet-burn) (a file you save yourself does not count). While keep-warm is on, this also notes the 5-hour share, per account (a plan without a 5-hour limit has only the weekly one). The status line does not say which account it is about, so one full account can hold the pings back for all until its limit resets. Use that no status line saw (a headless run, another machine) is not known. With no reading since about the session's last call there is no ping, and `--dry-run` says so.
 
 A model picked with the picker's shortcut leaves no trace but a line on the screen. Once that line has scrolled away with no new answer, the pings go on and keep the old model's cache: they cost their few tokens and save nothing.
 
@@ -891,7 +893,7 @@ With [idle compaction](#idle-compaction) on for the same role, a session that is
 
 **What was measured (#1076), and what only follows from it:**
 
-- Measured, in 28 days of one machine's transcripts, with the same model and Claude version and no ping: after 55 to 60 quiet minutes 90 of 91 conversations still had their cache, after 62 to 120 minutes 1 of 328.
+- Measured, in 28 days of one machine's transcripts, with the same model and Claude version and no ping: after 55 to 60 quiet minutes 91 of 92 conversations still had their cache, after 62 to 120 minutes none of 330.
 - Measured, on real sessions: each ping read the whole conversation from the cache and wrote about 2,300 tokens. A message 70 minutes after the last turn, with one ping at 50, read it too (3 of 3 runs).
 - Measured, the same message with no ping: 2 of 4 had lost the cache and wrote the whole conversation again, 2 still had it. So a cache can outlive the hour for a while, and a ping then saved nothing.
 - Follows: that a longer row of pings, up to the most you set, carries the cache on in the same way.

@@ -29,7 +29,8 @@ Jobs (JOBS below), each in its own process with its own time limit, never two of
                                           (to ROUTE once per streak), RECHECKs of holds on ROUTE and the relay restart.
                                           No table, no park; it shares wake.json and the hooks lock with `fleet tick`
   idle-compact  fleet idle-compact tick   every 120 s, only while roles.toml [idle_compact] names a time (#1062)
-  keep-warm  fleet keep-warm tick         every 120 s, only while roles.toml [keep_warm] names a time (#1076)
+  keep-warm  fleet keep-warm tick         every 120 s, only while roles.toml [keep_warm] names a time (#1076),
+                                          or once more to end a copy that a killed run left behind
 
 The supervisor is one plain loop in the tmux session `<fleet session>-bg`. It only starts `job NAME` processes, so a job
 that hangs or fails never holds up another one. The `job` process keeps the time limit, also when the supervisor dies.

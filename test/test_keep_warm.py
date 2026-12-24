@@ -107,6 +107,13 @@ class Case(unittest.TestCase):
         self.wait(lambda: ">" in self.screen(), "the stub's prompt")
         ids = "/".join(WHO.values())
         self.put("keep-warm/account.json", {"key": kw.key_of(ids.split("/")), "since": 1, "seen": time.time()})
+        self.share(10)
+
+    def share(self, used, left=9000, ago=0, week=10, week_left=86400):
+        """One reading of the 5-hour share, as note_shares() keeps it."""
+        now = time.time()
+        self.put("keep-warm/shares.json", {"accounts": [{"weekReset": now + week_left, "week": week, "reset": now + left,
+                                                         "used": used, "at": now - ago}]})
 
     def screen(self):
         return self.box.tmux("capture-pane", "-p", "-t", self.pane)
@@ -672,7 +679,7 @@ class Skips(Case):
 
     def test_account_near_its_limit(self):
         self.ready()
-        full = {"active": "a", "accounts": {"a": {"used": 90}}}
+        full = {"active": "a", "accounts": {"a": {"used": 90, "fetched": time.time()}}}
         with mock.patch.object(rollover, "load_state", lambda: {"phase": "moving"}):
             self.is_skipped("an account rollover is running")
         with mock.patch.object(rollover, "settings", lambda: ("auto", 85)):
@@ -682,10 +689,116 @@ class Skips(Case):
             full["accounts"]["a"]["used"] = 10
             with mock.patch.object(rollover, "reading", lambda: (full, "")):
                 self.assertIsNone(self.why())
+                full["accounts"]["a"]["fetched"] -= 20000
+                self.is_skipped("macsub's reading is old")
         for left, want in ((900, "its account is at 99% of a usage limit"), (-900, "None")):
-            self.put("claude-limits.json", {"rate_limits": {"five_hour": {
-                "used_percentage": 99, "resets_at": time.time() + left}}})
+            self.share(99, left)
             self.is_skipped(want)
+
+    def test_a_full_week(self):
+        self.ready()
+        for kw_, want in ((dict(week=99), "its account is at 99% of a usage limit"), (dict(week=99, week_left=-5), "None")):
+            self.share(10, **kw_)
+            self.is_skipped(want)
+
+    def test_account_share_unknown(self):
+        self.ready()
+        self.share(10, ago=6000)
+        self.is_skipped("no status-line reading since its last call")
+        self.share(99, ago=6000)
+        self.is_skipped("no status-line reading since its last call")
+        os.unlink(kw.state("shares.json"))
+        self.is_skipped("no status-line reading since its last call")
+
+    def told(self, used, reset=9000, week=86400, week_used=10):
+        """A status line pipes this payload into the recorder. Returns the 5-hour shares kept."""
+        limits = {"seven_day": {"used_percentage": week_used, "resets_at": self.now + week}}
+        if used is not None:
+            limits["five_hour"] = {"used_percentage": used, "resets_at": self.now + reset}
+        subprocess.run([os.path.join(KIT, "bin", "fleet"), "burn", "weekly", "record", "--account", "claude"],
+                       input=json.dumps({"rate_limits": limits}), text=True, check=True, timeout=60)
+        try:
+            with open(kw.state("shares.json")) as fh:
+                return sorted(r["used"] for r in json.load(fh)["accounts"])
+        except OSError:
+            return None
+
+    def test_the_recorder_notes_the_5_hour_share(self):
+        self.ready()
+        self.now = int(time.time())
+        os.unlink(kw.state("shares.json"))
+        self.assertIsNone(self.told(5, reset=90000))  # no 5-hour window ends that late
+        self.assertIsNone(self.told("?"))
+        self.assertEqual(self.told(None), [0])  # a plan with no 5-hour limit
+        self.assertIsNone(self.why())
+        self.assertEqual(self.told(99), [99])
+        self.is_skipped("its account is at 99% of a usage limit")
+        self.assertEqual(self.told(40), [99])  # an idle session repeats what its last call was told
+        self.assertEqual(self.told(40, reset=60), [99])  # the same from the window before
+        self.assertEqual(self.told(None), [99])
+        self.assertEqual(self.told(10, week=300000), [10, 99])  # and one of the login before
+        self.is_skipped("its account is at 99% of a usage limit")
+        self.assertEqual(self.told(3, reset=17900), [3, 10])  # the next window
+        self.assertIsNone(self.why())
+        with open(os.path.join(self.box.state, "claude-limits.json")) as fh:
+            self.assertEqual(list(json.load(fh)["rate_limits"]), ["seven_day"])  # as without keep-warm
+
+    def test_an_old_payload_is_no_news(self):
+        self.ready()
+        self.now = int(time.time())
+        self.share(50, ago=6000)
+        self.told(40)
+        self.is_skipped("no status-line reading since its last call")
+        self.told(50)
+        self.assertIsNone(self.why())
+
+    def test_a_full_window_outlives_its_week(self):
+        self.ready()
+        self.now = int(time.time())
+        self.share(99, week_left=-5)
+        self.assertEqual(self.told(10), [10, 99])
+        self.is_skipped("its account is at 99% of a usage limit")
+
+    def test_a_damaged_note_is_written_anew(self):
+        self.ready()
+        self.now = int(time.time())
+        for bad in ({"accounts": [{"weekReset": "x"}, 5]}, {"accounts": 5}, "no json"):
+            self.put("keep-warm/shares.json", bad)
+            self.is_skipped("no status-line reading since its last call")
+            self.assertEqual(self.told(10), [10])
+
+    def test_the_recorder_does_not_wait_for_the_lock(self):
+        self.ready()
+        self.now = int(time.time())
+        with open(kw.state("shares.lock"), "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            self.assertEqual(self.told(50), [10])
+        with open(os.path.join(self.box.state, "claude-limits.json")) as fh:
+            self.assertEqual(json.load(fh)["rate_limits"]["seven_day"]["used_percentage"], 10)
+        self.assertEqual(self.told(50), [50])
+
+    def test_the_recorder_notes_nothing_while_it_is_off(self):
+        self.now = int(time.time())
+        self.setting("")
+        self.assertIsNone(self.told(5))
+        self.assertFalse(os.path.exists(os.path.join(self.box.state, "keep-warm")))
+
+    def test_overnight_names_the_job_only_when_it_is_on(self):
+        import fleet_overnight
+
+        def jobs():
+            return [j["job"] for j in fleet_overnight.section_timers(time.time(), time.time() + 3600)["schedule"]["jobs"]]
+        self.assertIn("keep-warm", jobs())
+        self.setting("")
+        self.assertNotIn("keep-warm", jobs())
+
+    def test_a_dry_run_that_fails_writes_nothing(self):
+        self.ready()
+        with mock.patch.object(kw, "why_not", side_effect=TypeError("odd")), mock.patch("builtins.print") as said:
+            kw.dry_run()
+        self.assertIn("it could not be checked (TypeError: odd)", str(said.call_args_list))
+        self.assertFalse(os.path.exists(kw.state("errors.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.box.state, "log", "fleet.log")))
 
     def test_flags_it_does_not_know(self):
         self.ready(flags="--some-new-flag")
@@ -784,6 +897,18 @@ class WithCompact(Case):
         self.assertTrue(kw.for_compact(self.name, entry, got)[1])
         with self.later(100):  # and with no run at all, there is still time to compact
             self.assertFalse(kw.for_compact(self.name, entry, got)[1])
+
+    def test_a_finished_one_is_compacted_as_before(self):
+        self.setting('[keep_warm]\nworker = "55m"\n[idle_compact]\nworker = "45m"\n')
+        self.ready(ago=2800)
+        entry, got = self.box.roster()[self.name], {"called": kw.read(self.sid)["called"], "context": CONTEXT}
+        seen = ic.facts()
+        with mock.patch.object(ic, "facts", lambda: {self.name: dict(seen[self.name], goalState="achieved")}):
+            kw.tick()  # turned away before its transcript is read, so its record names no call
+        self.assertEqual(self.rec(), {"session_id": self.sid, "skip": "its goal is achieved"})
+        self.assertEqual(kw.for_compact(self.name, entry, got), (0, False))
+        kw.tick()
+        self.assertEqual(kw.for_compact(self.name, entry, got), (0, True))
 
     def test_not_while_a_ping_runs(self):
         self.ready()

@@ -193,6 +193,17 @@ def stale_claude(sample, tag, weeks):
     return False
 
 
+def keep_warm_shares(row, now):
+    """Issue #1076: while keep-warm is on, it keeps its own note of the 5-hour share, which nothing here saves."""
+    try:
+        import fleet_roles
+        if fleet_roles.keep_warm_roles():
+            import fleet_keep_warm
+            fleet_keep_warm.note_shares(row, now)
+    except Exception:  # noqa: BLE001 - never the weekly reading's trouble: with no note there is no ping
+        pass
+
+
 def record(account, now, parser):
     if not ACCOUNT_NAME.fullmatch(account):
         parser.error("--account must be a lowercase account label; see --help")
@@ -207,6 +218,8 @@ def record(account, now, parser):
         statusline = sample is not None
     if sample is None or not sample[2] - burn.WEEK <= sample[0] <= min(sample[2], now):
         parser.error("expected a weekly used percentage, a reading time and a weekly reset; see --help")
+    if statusline:
+        keep_warm_shares(row, now)
     tag = None
     if account == "claude":  # issue #972: which vaulted account, by its weekly reset; a lower repeat is stale
         _, weeks = burn.vault_weeks()

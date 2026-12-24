@@ -29,7 +29,8 @@ not read the cache after all, or got another answer than "ok", is written down a
 works again, so the worst case is one full write of the context for each quiet stretch.
 
 State: $FLEET_STATE/keep-warm/NAME.json (this quiet stretch), account.json (since when which login), copy.json (the copy
-that runs now), errors.json (the last trouble with each session) and
+that runs now), errors.json (the last trouble with each session),
+shares.json (how full each account was, from the status line) and
 pings.jsonl (one line a ping, and one for each return to work after pings). `fleet burn` reads transcripts, and a
 copy leaves none, so its tokens are only here.
 """
@@ -423,17 +424,68 @@ def account_reason(start):
         return "an account rollover is running"
     if mode != "off":
         r, why = rollover.reading()
-        used = ic.table(ic.table((r or {}).get("accounts")).get((r or {}).get("active"))).get("used")
+        mine = ic.table(ic.table((r or {}).get("accounts")).get((r or {}).get("active")))
+        used = mine.get("used")
         if used is None:
             return "can't tell how full its account is%s" % (" (%s)" % why if why else "")
+        if time.time() - cl.num(mine.get("fetched")) > rollover.stale_secs():
+            return "can't tell how full its account is (macsub's reading is old)"
         if used >= at:
             return "its account is at %d%% of a usage limit" % used
-    limits = ic.table(cl.read_json(os.environ.get("FLEET_BURN_LIMITS")
-                                   or os.path.join(mesh.state_dir(), "claude-limits.json")).get("rate_limits"))
-    for one in map(ic.table, limits.values()):
-        if cl.num(one.get("used_percentage")) >= at and not 0 < cl.num(one.get("resets_at")) <= time.time():
-            return "its account is at %d%% of a usage limit" % one["used_percentage"]
+    else:
+        return share_reason(start, at)
     return None
+
+
+def note_shares(row, now):
+    """The status line's payload ROW, one entry per account. The payload names no account, but each has its own weekly
+    reset. An idle session repeats what its last call was told, maybe about an account that is signed out: so accounts
+    are kept apart, and within one window a share never goes down. An account whose plan has no 5-hour limit sends no such share."""
+    import fleet_burn as burn
+    limits = ic.table(row.get("rate_limits")) or row
+    week, short = (burn.limit_sample(now, w.get("used_percentage"), w.get("resets_at"))
+                   for w in (ic.table(limits.get(k)) for k in ("seven_day", "five_hour")))
+    near = burn.VAULT_RESET_JITTER
+    if not week or (short[2] > now + 5 * 3600 + near if short else limits.get("five_hour") is not None):
+        return
+    short = short or (now, 0, 0)
+    os.makedirs(state(), exist_ok=True)
+    with open(state("shares.lock"), "w") as lk:
+        for left in range(10, -1, -1):  # a second at most: the status line waits for this
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if not left:
+                    return
+                time.sleep(0.1)
+        rows = [r for r in shares() if max(r["weekReset"], r["reset"]) > now]
+        old = next((r for r in rows if abs(r["weekReset"] - week[2]) <= near), None)
+        new = {"weekReset": week[2], "week": week[1], "reset": short[2], "used": short[1], "at": now}
+        if old:
+            rows.remove(old)
+            new["week"] = max(new["week"], old["week"])
+            same = abs(old["reset"] - new["reset"]) <= near
+            if old["used"] > new["used"] if same else old["reset"] > new["reset"]:
+                new.update(reset=old["reset"], used=old["used"], at=old["at"])  # an old payload: no news
+        mesh._atomic_write(state("shares.json"), json.dumps({"accounts": rows + [new]}) + "\n")
+
+
+def shares():
+    rows = cl.read_json(state("shares.json")).get("accounts")
+    return [r for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict) and all(
+        isinstance(r.get(k), (int, float)) for k in ("weekReset", "week", "reset", "used", "at"))]
+
+
+def share_reason(start, at):
+    """With no account rollover the status line is all that tells how full the account is. Which entry is the one signed
+    in now is not known, so any account in a full 5-hour window counts, and a full week if it was heard of lately."""
+    rows, now = shares(), time.time()
+    late = [r for r in rows if r["at"] >= start - GAP]
+    if not late:
+        return "can't tell how full its account is (no status-line reading since its last call)"
+    used = max([r["used"] for r in rows if r["reset"] > now] + [r["week"] for r in late if r["weekReset"] > now] + [0])
+    return "its account is at %d%% of a usage limit" % used if used >= at else None
 
 
 def moving(name):
@@ -516,7 +568,7 @@ def for_compact(name, entry, got):
         return 0, False
     rec = record(name, entry.get("session_id"))
     if rec.get("called") != got["called"]:
-        rec = {}
+        rec = {"skip": rec.get("skip")}  # a skip from before its transcript was read names no call; the next run clears it
     warm = rec.get("warm", 0)
     age = time.time() - max(got["called"], warm)
     if rec.get("bad") == UNFINISHED and time.time() - rec.get("at", 0) < TIMEOUT + 30:
@@ -651,8 +703,10 @@ def dry_run(as_json=False):
     for name, entry, limits in rows:
         role, got = entry.get("role") or "worker", {}
         if limits:
-            why, got = alone(why_not, name, entry, seen.get(name) or {}, limits, dry=True) or (
-                "it could not be checked, see fleet.log", {})
+            try:  # not alone(): a dry run writes nothing
+                why, got = why_not(name, entry, seen.get(name) or {}, limits, dry=True)
+            except Exception as e:  # noqa: BLE001
+                why = "it could not be checked (%s: %s)" % (type(e).__name__, str(e)[:200])
             why = why or wide
         else:
             why = "off: roles.toml [keep_warm] names no time for %s" % role
