@@ -48,12 +48,13 @@ export function BottomBar(p: {
           Change it
         </button>
       )}
-      {p.hint && <span className={p.hint.good ? "muted" : "item-warn"} role="status">{p.hint.text}</span>}
       {local?.undo && (
         <button type="button" className="btn" onClick={local.undo}>
           Undo <kbd>u</kbd>
         </button>
       )}
+      {/* after both Undo buttons, so neither moves when it comes or goes */}
+      {p.hint && <span className={p.hint.good ? "muted" : "item-warn"} role="status">{p.hint.text}</span>}
       {p.more > 0 && <span className="muted">{p.more === 1 ? "1 more answer waits" : `${p.more} more answers wait`}, see Answered.</span>}
       {empty && <span className="muted">The last thing you did shows here, with Undo.</span>}
       {p.trouble && <span className="item-warn">Can't read what happened to the answers: {p.trouble}</span>}
