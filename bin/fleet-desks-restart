@@ -168,6 +168,9 @@ tell() { # one outcome line to DESK's inbox and ROUTE's (never fails the runner)
   case $desk:$1 in ROUTE:*" FAILED: "*|ROUTE:*" NOT DONE: "*) also=DECIDE ;; esac
   for to in "$desk" ROUTE $also; do
     case " $sent " in *" $to "*) continue ;; esac; sent="$sent $to"
+    # issue #1063: DESK runs, but its start was not confirmed: fleet restart --all types nothing there, and names it
+    if [ -n "$rall" ] && [ "$to" = "$desk" ] && jq -e --arg n "$desk" '.[$n].launchPending == true' "$STATE/roster.json" >/dev/null 2>&1 \
+        && [ -n "${newp:-}" ] && new_pane; then log "not told to $desk, whose start was not confirmed: $1"; continue; fi
     # issue #764: a message never reopens a desk this runner holds, but the runner's own lines may (a FAILED one brings
     # a desk it stopped back). Under fleet restart --all they start no other desk: a parked or stopped ROUTE stays so
     stay=0; [ -z "$rall" ] || [ "$to" = "$desk" ] || stay=1

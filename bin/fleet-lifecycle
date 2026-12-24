@@ -1309,10 +1309,10 @@ def all_facts():
 
 def cmd_all_facts(args):
     """Issue #1053: every lane's facts() as JSON for fleet pause, writing nothing. `shell` counts a desk's too: a Monitor
-    or a background command that ends with its session. Names (issue #1063): only these lanes."""
+    or a background command that ends with its session. --names A B ... (issue #1063): only these lanes."""
     roster, act, po = load_roster(strict=True), pane_activity(), pane_owner()
-    if args:
-        roster = {n: e for n, e in roster.items() if n in args}
+    if args[:1] == ["--names"]:
+        roster = {n: e for n, e in roster.items() if n in args[1:]}
     read_opencode_turns(roster)
     fs = []
     for name, entry in sorted(roster.items()):
@@ -3215,11 +3215,11 @@ cmd_reopen() {
   # issue #1063: a lane that fleet restart --all stopped, and that its run did not bring back, keeps its conversation,
   # whoever reopens it: a message, or a person. Only until it was started again (begun); a start that failed
   # (launchPending) and left the row with that session does not count. The same for one that runs, but whose start was
-  # never confirmed (owe: held): the summary names fleet stop and this command for it
+  # never confirmed (owe: held): the summary names fleet stop and this command for it, and a second try can fail too
   if [ "$fresh" = 0 ] && [ "$(jq -r --arg n "$name" '.[$n].status // "live"' "$STATE/roster.json")" = live ] \
       && jq -e --arg n "$name" --slurpfile r "$STATE/roster.json" \
-        '$r[0][$n] as $e | .lanes[$n] | (.state == "down" or .owe == "held") and (.begun == [$e.at, $e.resumedAt]
-          or ($e.launchPending == true and .session_id == $e.session_id))' "$STATE/restart/rolling.json" >/dev/null 2>&1; then
+        '$r[0][$n] as $e | .lanes[$n] | (.owe == "held" and .session_id == $e.session_id) or .state == "down"
+          and (.begun == [$e.at, $e.resumedAt] or ($e.launchPending == true and .session_id == $e.session_id))' "$STATE/restart/rolling.json" >/dev/null 2>&1; then
     export FLEET_REOPEN_SAME_SESSION=1
   fi
   # issue #827: nor a desk while a fleet desks up holds the desks layout lock (#228). This reopen would hold the desk's

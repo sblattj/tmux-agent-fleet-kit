@@ -290,7 +290,9 @@ fleet restart --all [--wait 15m] [--batch 4] [--cut NAME[,NAME]] [--dry-run] | -
                               {NAME: why}, lanes: {NAME: {state: pending|down|back|skipped|failed, cli, session_id, pane, pid, acp,
                               desk, goalState, goalWait, begun: [at, resumedAt] of its row, stoppedAt?, upAt?, cut?: [kind],
                               owe?: all (goal, news of a cut, messages) | wake | held
-                              (it runs, but its launchPending is still true: nothing is typed into it), givenUp?, other?, goalSeen?, why?}}}. `down` is written before the lane is stopped; `fleet reopen` of a
+                              (it ran, but its start was never confirmed, launchPending: the run types nothing into it, and
+                              a later run gives it what it is owed once a start is confirmed), givenUp?, other?, goalSeen?,
+                              why?}}}. `down` is written before the lane is stopped; `fleet reopen` of a
                               live row that is `down` or `held` there resumes that session whatever the cost mode says. One run at a
                               time: restart/.lock, shared with the two commands for a computer restart. Per lane it holds
                               the lane lock, the pane's typing lock and pause-held/.lock from the last look to the relaunch.

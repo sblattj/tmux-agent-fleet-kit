@@ -11,7 +11,7 @@
       another lane it is named). A lane whose goal waits, or that has none, comes back at an empty prompt and takes
       no turn, unless a message waits for it. Parked, finished and stopped lanes stay as they are.
       A Kiro lane is left running and named while Kiro is signed out. A lane that runs, but whose start was not
-      confirmed, gets nothing typed into it and is named with the commands that start it again.
+      confirmed, gets nothing typed into it by this run and is named with the commands that start it again.
       A lane that does not come back is named, and the rest goes on. Exit 0 every one is back, 3 some were left alone
       or a goal or a wake was not confirmed, 1 some did not come back. Run it again within two hours of an interruption: it goes on from there.
   fleet restart --status    where the run stands, or how the last one ended
@@ -37,6 +37,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -99,7 +100,7 @@ def facts(names):
     """name -> facts of these lanes only: a big roster of parked lanes takes long to read."""
     if not names:
         return {}
-    text = fp._lines([os.path.join(fp.ROOT, "bin", "fleet-lifecycle"), "all-facts"] + sorted(names), timeout=300,
+    text = fp._lines([os.path.join(fp.ROOT, "bin", "fleet-lifecycle"), "all-facts", "--names"] + sorted(names), timeout=300,
                      env=dict(os.environ, FLEET_STATE=fp.state_dir()))
     return {f["name"]: f for f in json.loads(text)}
 
@@ -133,7 +134,9 @@ def kiro_signed_out(e):
     if e.get("transport") == "acp":
         env.pop("KIRO_API_KEY", None)  # such a lane runs without it (bin/fleet acp_kiro_config)
     try:
-        rc = subprocess.call([os.environ.get("FLEET_KIRO_BIN") or "kiro-cli", "whoami"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        own = os.pathsep.join([os.environ.get("PATH") or os.defpath] + [os.path.expanduser("~/%s/bin" % d) for d in (".kiro", ".local")])
+        name = os.environ.get("FLEET_KIRO_BIN") or "kiro-cli"  # looked for where the launcher does (lib/fleet_cli_bin.sh)
+        rc = subprocess.call([shutil.which(name, path=own) or name, "whoami"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, env=env, timeout=fp._float("FLEET_RESTART_WHOAMI_WAIT", 10.0))
     except (OSError, subprocess.SubprocessError):
         rc = None
@@ -470,6 +473,19 @@ def launched(n, x):
     return time.time()
 
 
+UNSURE = "it runs, but its start was not confirmed"
+
+
+def proof_over(mesh, n, x):
+    """A launch by somebody else holds the lane's lock until its start is confirmed or failed: wait for that, within a bound."""
+    end = time.monotonic() + fp._float("FLEET_RESTART_LOCK_WAIT", 90)
+    while start_failed(n, x):
+        with hands_off(mesh, n, None) as (_, busy):
+            if not busy or time.monotonic() >= end:
+                return
+        time.sleep(0.5)
+
+
 def settle(rec, n, why, other=False):
     """other: this run did not start it. Somebody did, or a message, so its goal may have been ended by hand since."""
     x = rec["lanes"][n]
@@ -478,7 +494,7 @@ def settle(rec, n, why, other=False):
     x.update(begun=begun(roster_row(n)), upAt=launched(n, x))
     unsure = why != "it does not run" and start_failed(n, x)
     if why is None and unsure:
-        why = "it runs, but its start was not confirmed"
+        why = UNSURE
     if unsure:  # its window may show a sign-in or another conversation: nothing is typed there until it is confirmed
         x["owe"] = "held"
     elif why != "it does not run":  # what after() still does: `all` its goal, what was cut and its messages. A lane that is
@@ -664,6 +680,27 @@ def forget_wakes(mesh, n):
         time.sleep(0.1)
 
 
+def unconfirmed(mesh, rec, n):
+    """True while a lane that is `held` stays so. One whose start is confirmed by now, also one somebody started again with
+    the commands the summary names, is looked at once more, and then gets what it is owed."""
+    x = rec["lanes"][n]
+    proof_over(mesh, n, x)
+    if start_failed(n, x):
+        return True
+    try:
+        now = came_back(mesh, n, x)
+    except UNREADABLE as e:
+        warn(rec, "WARN %s: %s" % (n, cant_check(e)))
+        return True
+    if now == "it does not run":  # stopped, and not started again yet
+        return True
+    again = restarted_since(n, x)
+    if now is None and not again and x.get("why") != UNSURE:
+        now = x.get("why")  # what else was wrong with that start still is
+    settle(rec, n, now, other=again or bool(x.get("other")))
+    return x["owe"] == "held"
+
+
 def after(mesh, rec, names):
     """What a lane that runs again still needs, also one that is not as it was. A run that ends before this leaves `owe`,
     and the next one does it, unless somebody parked or started the lane since."""
@@ -671,12 +708,10 @@ def after(mesh, rec, names):
     for n in names:
         x = rec["lanes"][n]
         if x["state"] in ("back", "failed") and x.get("owe"):
-            if (roster_row(n).get("status") or "live") != "live" or restarted_since(n, x):
+            if (roster_row(n).get("status") or "live") != "live" or x["owe"] != "held" and restarted_since(n, x):
                 x.pop("owe")
-            else:
+            elif x["owe"] != "held" or not unconfirmed(mesh, rec, n):
                 todo.append(n)
-                if x["owe"] == "held" and not start_failed(n, x):
-                    x["owe"] = "all"  # confirmed after all
                 if x["owe"] == "all" or x["state"] == "failed":  # one that came back as another lost them too
                     forget_wakes(mesh, n)
     if not todo or fp.on() and held_for_resume(mesh, rec, todo):
@@ -691,7 +726,6 @@ def after(mesh, rec, names):
             x.update(state="failed", why=x["why"] + "; it does not run now" if lost else
                      "it ran again after its restart, and does not run now; it was not started or woken")
             warn(rec, "WARN %s: %s" % (n, x["why"]))
-        todo = [n for n in todo if rec["lanes"][n]["owe"] != "held"]
         confirm(rec, todo)
     except UNREADABLE as e:
         return warn(rec, "WARN the goals of %s could not be checked: %s" % (", ".join(todo), " ".join(str(e).split())[:200]))
@@ -862,6 +896,7 @@ def bring_up(mesh, rec, np):
             save(rec)
             continue
         if x["desk"]:
+            proof_over(mesh, n, x)
             with fp.held_lock():
                 go_on()
                 ours = came_back(mesh, n, x) == "it does not run"
@@ -908,7 +943,8 @@ def begin(mesh, a, me):
             if x["state"] == "down" and x.get("givenUp") and time.time() - (x.get("stoppedAt") or 0) < GO_ON:
                 with contextlib.suppress(*UNREADABLE):
                     if came_back(mesh, n, x) is None:
-                        settle(old, n, None, other=True)
+                        proof_over(mesh, n, x)
+                        settle(old, n, came_back(mesh, n, x), other=True)
         after(mesh, old, list(old["lanes"]))
         news = (old.get("warnings") or [])[had:]
         if any(x.get("owe") for x in old["lanes"].values()):
@@ -965,7 +1001,7 @@ def summary(rec):
         out.append("DID NOT COME BACK %s (%s, session %s): %s%s" % (
             n, x["cli"], x["session_id"], x.get("why") or "the run ended while it was down",
             ". fleet %s starts it in its own conversation" % ("restart --all" if x["desk"] else "reopen %s" % n) if n in by["down"] else
-            ". Nothing is typed into it, and its messages wait in its inbox. Look at it, then: fleet stop %s, then fleet reopen %s" % (n, n)
+            ". This run typed nothing into it, and its messages are in its inbox. Look at it, then: fleet stop %s, then fleet reopen %s" % (n, n)
             if x.get("owe") == "held" else ""))
     owe = {n: rec["lanes"][n]["owe"] for n in by["back"] + by["failed"] if rec["lanes"][n].get("owe")}
     for what, text in (("all", "its goal and messages were not checked yet, fleet restart --all does that"),
@@ -995,7 +1031,8 @@ def late(mesh, rec):
                 save(rec)
                 nudge(mesh, rec, n)
             elif now != "it does not run":
-                settle(rec, n, now, other=True)
+                proof_over(mesh, n, x)
+                settle(rec, n, came_back(mesh, n, x), other=True)
         except UNREADABLE as e:
             warn(rec, "WARN %s: %s" % (n, cant_check(e)))
     after(mesh, rec, list(rec["lanes"]))  # with them those whose wake failed: once more
@@ -1022,7 +1059,8 @@ def finish(mesh, rec, me, halted):
     news = "fleet restart --all is over (exit %d). %s" % (rc, " | ".join(lines))
     for n in sorted({"ROUTE", me} & set(mesh.load_roster())):  # in a pause it waits in the inbox for fleet resume
         try:
-            mesh.deliver("fleet", n, news[:3000], reopen=False,  # a parked ROUTE stays parked
+            held = (rec["lanes"].get(n) or {}).get("owe") == "held"  # then it is only written to its inbox
+            mesh.deliver("fleet", n, news[:3000], reopen=False, record_only=held,  # a parked ROUTE stays parked
                          message_id="restart-all-%s-%s-%s" % (rec["id"], rec["ended"], n))
         except Exception as e:  # noqa: BLE001
             say("WARN could not tell %s: %s" % (n, e))

@@ -97,7 +97,7 @@ def lane(**k):
 class Fake:
     """The mesh calls a run makes."""
     def __init__(self, roster, unread=0):
-        self.roster, self.unread, self.sent, self.ids, self.results, self.reopens = roster, unread, [], [], [], []
+        self.roster, self.unread, self.sent, self.ids, self.results, self.reopens, self.quiet = roster, unread, [], [], [], [], []
 
     def load_roster(self):
         return self.roster
@@ -121,6 +121,7 @@ class Fake:
         self.sent.append((to, text))
         self.ids.append(k.get("message_id"))
         self.reopens.append(k.get("reopen", True))
+        self.quiet += [to] if k.get("record_only") else []
         return self.results.pop(0) if self.results else "delivered"
 
 
@@ -305,18 +306,120 @@ class Run(unittest.TestCase):
         self.assertEqual((rec["lanes"]["X"]["owe"], rec["untouched"], mesh.sent), ("held", {}, []))
         self.assertIn("fleet stop X, then fleet reopen X", "\n".join(ra.summary(rec)[0]))
 
+    def held(self, row, **k):
+        """A run that left X unconfirmed, its goal cut and a message waiting."""
+        row = dict({"cli": "claude", "at": "a", "session_id": "s1", "launchPending": True}, **row)
+        mesh = self.fake({"X": row, "ROUTE": {"at": "a"}}, unread=1)
+        self.on(mock.patch.object(ra.fp, "_log"))
+        x = lane(state="failed", why="it runs, but its start was not confirmed", owe="held", cut=["turn"], goalState="active", **k)
+        return mesh, row, {"id": "i", "at": "t", "started": 1, "done": True, "lanes": {"X": x}}
+
+    def test_a_lane_started_again_with_the_two_commands_gets_what_it_is_owed(self):
+        self.on(mock.patch.object(ra, "came_back", return_value=None))
+        mesh, row, rec = self.held({"resumedAt": "b", "launchPending": False})
+        with mock.patch.object(ra.fp, "confirm_wave") as wave:
+            ra.after(mesh, rec, ["X"])
+        x = rec["lanes"]["X"]
+        self.assertEqual((x["state"], "owe" in x, "why" in x, wave.call_count, len(mesh.sent)), ("back", False, False, 1, 1))
+        self.assertEqual(ra.summary(rec)[1], 0)
+
+    def test_a_lane_whose_second_start_is_not_confirmed_either_is_still_named(self):
+        mesh, row, rec = self.held({"resumedAt": "b"})
+        self.on(mock.patch.object(ra, "survey", return_value=({}, {"X": "its launch is not finished"})))
+        os.makedirs(os.path.join(self.dir, "restart"))
+        ra.save(rec)
+        rec = ra.begin(mesh, None, None)
+        lines, rc = ra.summary(rec)
+        self.assertEqual((rc, mesh.sent), (1, []))
+        self.assertIn("fleet stop X, then fleet reopen X", "\n".join(lines))
+
+    def test_a_lane_between_the_two_commands_stays_named(self):
+        self.on(mock.patch.object(ra, "came_back", return_value="it does not run"))
+        mesh, row, rec = self.held({"launchPending": False})
+        with mock.patch.object(ra, "facts", return_value={"X": {"paneAlive": False}}):
+            ra.after(mesh, rec, ["X"])
+        self.assertEqual((rec["lanes"]["X"]["owe"], mesh.sent), ("held", []))
+        self.assertIn("fleet stop X, then fleet reopen X", "\n".join(ra.summary(rec)[0]))
+
+    def test_the_news_of_the_end_wakes_no_lane_whose_start_is_not_confirmed(self):
+        mesh, row, rec = self.held({})
+        rec["lanes"]["ROUTE"] = lane(state="back", desk=True)
+        for me, quiet in (("X", ["X"]), (None, [])):
+            mesh.sent, mesh.quiet = [], []
+            ra.finish(mesh, rec, me, None)
+            self.assertEqual((sorted(to for to, _ in mesh.sent), mesh.quiet), (sorted({"ROUTE", me} - {None}), quiet))
+
+    def test_a_pause_leaves_no_wake_for_a_lane_whose_start_is_not_confirmed(self):
+        mesh, row, rec = self.held({})
+        with mock.patch.object(ra.fp, "on", return_value=True), mock.patch.object(ra.fp, "hold") as hold:
+            ra.after(mesh, rec, ["X"])
+            self.assertEqual((hold.call_count, rec["lanes"]["X"]["owe"]), (0, "held"))
+            row["launchPending"] = False  # control: a confirmed one is woken by fleet resume
+            with mock.patch.object(ra, "came_back", return_value=None):
+                ra.after(mesh, rec, ["X"])
+            self.assertEqual(hold.call_count, 1)
+
+    def test_a_start_that_is_still_being_confirmed_is_waited_for(self):
+        """launchPending is true during every good launch, and that one holds the lane's lock."""
+        mesh, row, rec = self.held({})
+        rec["lanes"]["X"].update(state="down")
+        rec["lanes"]["X"].pop("owe")
+        self.on(mock.patch.dict(os.environ, {"FLEET_RESTART_LOCK_WAIT": "5"}))
+        self.on(mock.patch.object(ra.time, "sleep"))
+        self.on(mock.patch.object(ra, "came_back", return_value=None))
+        looks = []
+
+        def lock(*_):
+            looks.append(1)
+            if len(looks) < 3:
+                return contextlib.nullcontext((None, "a lifecycle command is in progress"))
+            row["launchPending"] = False
+            return contextlib.nullcontext((3, None))
+        self.on(mock.patch.object(ra, "hands_off", side_effect=lock))
+        with mock.patch.object(ra.fp, "confirm_wave"):
+            ra.late(mesh, rec)
+        self.assertEqual((rec["lanes"]["X"]["state"], len(looks)), ("back", 3))
+
+    def test_the_runner_of_a_desk_tells_only_route_when_the_start_is_not_confirmed(self):
+        """tell() of bin/fleet-desks-restart as it stands there, with a python3 that notes who is sent a line."""
+        with open(os.path.join(HERE, "..", "bin", "fleet-desks-restart")) as f:
+            tell = re.search(r"^tell\(\) \{.*?^\}\n", f.read(), re.M | re.S).group(0)
+        roster = os.path.join(self.dir, "roster.json")
+        for rall, pending, up, want in (("1", True, 0, ["ROUTE"]), ("1", False, 0, ["INBOX", "ROUTE"]), ("1", True, 1, ["INBOX", "ROUTE"]),
+                                        ("", True, 0, ["INBOX", "ROUTE"])):
+            with open(roster, "w") as f:
+                json.dump({"INBOX": {"launchPending": pending}}, f)
+            got = subprocess.run(["bash", "-uc", 'log() { :; }; new_pane() { return %d; }; python3() { echo "$4" >&3; }\n'
+                                  'desk=INBOX rall="%s" newp=%%2 ROOT=/r STATE="$1"\n%s\ntell "a line" 3>&1' % (up, rall, tell), "_", self.dir],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual((got.stdout.split(), got.stderr), (want, ""), (rall, pending, up))
+
     def test_a_reopen_keeps_the_conversation_of_a_lane_this_run_left_down_or_unconfirmed(self):
         """The question bin/fleet-lifecycle asks before it reopens a lane, put to jq as it stands there."""
         with open(os.path.join(HERE, "..", "bin", "fleet-lifecycle")) as f:
             ask = re.search(r"--slurpfile r \"\$STATE/roster.json\" \\\n\s+'([^']+)' \"\$STATE/restart/rolling.json\"", f.read()).group(1)
         rows, record = os.path.join(self.dir, "roster.json"), os.path.join(self.dir, "rolling.json")
         for x, row, keeps in ((lane(), {}, True), (lane(state="failed", owe="held"), {}, True), (lane(state="failed", owe="wake"), {}, False),
-                              (lane(state="failed", owe="held"), {"resumedAt": "b"}, False), (lane(state="back"), {}, False)):
+                              (lane(state="failed", owe="held"), {"resumedAt": "b"}, True),  # its second start failed too
+                              (lane(state="failed", owe="held"), {"session_id": "s2"}, False), (lane(state="back"), {}, False)):
             for path, d in ((rows, {"X": dict({"at": "a", "session_id": "s1"}, **row)}), (record, {"lanes": {"X": x}})):
                 with open(path, "w") as f:
                     json.dump(d, f)
             rc = subprocess.call(["jq", "-e", "--arg", "n", "X", "--slurpfile", "r", rows, ask, record], stdout=subprocess.DEVNULL)
             self.assertEqual(rc == 0, keeps, (x["state"], x.get("owe"), row))
+
+    def test_kiro_is_found_where_the_launcher_finds_it(self):
+        """lib/fleet_cli_bin.sh looks in the per-user install dirs too, when PATH has none."""
+        for d in (".kiro/bin", ".local/bin"):
+            home = os.path.join(self.dir, d.replace("/", "_"))
+            os.makedirs(os.path.join(home, d))
+            f = os.path.join(home, d, "kiro-cli")
+            with open(f, "w") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(f, 0o755)
+            env = {k: v for k, v in os.environ.items() if k != "FLEET_KIRO_BIN"}
+            with mock.patch.dict(os.environ, dict(env, HOME=home, PATH="/usr/bin:/bin"), clear=True):
+                self.assertIsNone(ra.kiro_signed_out({"cli": "kiro"}), d)
 
     def test_any_line_that_nobody_was_woken_for_wakes_the_lane(self):
         import fleet_mesh as mesh

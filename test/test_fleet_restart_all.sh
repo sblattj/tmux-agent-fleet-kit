@@ -140,6 +140,9 @@ edit --argjson p "$(cat "$T/typed/SWAPD.pid")" '.SWAPD.pid = $p'
 edit --arg d "$T/nodir" '.FAILR.dir = $d'
 ALL="$DESKS $OK $LEFT $OTHER"
 s0=$(count $ALL)
+facts_of() { "$HERE/../bin/fleet-lifecycle" all-facts "$@" | jq -r '[.[].name] | join(" ")'; }
+eq "all-facts reads the lanes it is asked for" "ONE TWO" "$(facts_of --names TWO ONE)"
+eq "and another argument is not a lane name" "$(facts_of)" "$(facts_of files)"
 run "$FLEET" restart --all --dry-run; eq "dry run" 0 "$rc" || said
 eq "it starts nobody" "$s0" "$(count $ALL)"; t "and writes nothing" test ! -e "$ROLL"
 has "it names the busy lane" "$out" "BUSY is in the middle of a turn"
