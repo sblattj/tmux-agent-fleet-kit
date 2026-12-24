@@ -37,8 +37,9 @@ REAL_CODEX = shutil.which("codex")
 if "--codex" in sys.argv:  # Codex's own config names the machine's real fleet state for the mesh, whatever the environment says
     os.makedirs(BOX + "/bin")
     with open(BOX + "/bin/codex", "w") as f:
-        f.write("#!/bin/sh\nexec '%s' -c 'mcp_servers.fleet.env.FLEET_STATE=\"%s/state\"' "
-                "-c 'mcp_servers.fleet.args=[\"%s/lib/fleet_mesh.py\",\"serve\"]' \"$@\"\n" % (REAL_CODEX, BOX, ROOT))
+        f.write("#!/bin/sh\n[ \"$1\" = queue ] && exec '%s' \"$@\"\n"  # the wake: it starts no mesh server, and Codex refuses overrides on it
+                "exec '%s' -c 'mcp_servers.fleet.env.FLEET_STATE=\"%s/state\"' "
+                "-c 'mcp_servers.fleet.args=[\"%s/lib/fleet_mesh.py\",\"serve\"]' \"$@\"\n" % (REAL_CODEX, REAL_CODEX, BOX, ROOT))
     os.chmod(BOX + "/bin/codex", 0o755)
     os.environ["PATH"] = BOX + "/bin:" + os.environ["PATH"]
 sys.path.insert(0, os.path.join(ROOT, "lib"))
@@ -233,6 +234,8 @@ def main():
         check(len(turns(n)) == asleep[n], n + " had no message, so no turn")
     check({n: mesh.load_roster()[n]["session_id"] for n in lanes} == ids, "each lane goes on in the same conversation")
     for n in words:
+        if not check(len(turns(n)) > asleep[n], n + " had a turn after the wake"):
+            continue
         b, a = before[n][-1][1], turns(n)[asleep[n]][1]
         check(a < b, "%s: last turn before the sleep read %d tokens, first turn after the wake %d (%d%% less)" % (n, b, a, 100 - 100 * a // b))
     out = run("sleep", "--status")[1]
@@ -251,7 +254,10 @@ finally:
     subprocess.run(["tmux", "-L", SOCK, "kill-server"], stderr=subprocess.DEVNULL)
     for pid in mine:
         if pid in ours():
-            os.kill(pid, 15)
+            try:
+                os.kill(pid, 15)
+            except ProcessLookupError:
+                pass  # it ended by itself just now
     check(wait(lambda: not ours(), "its processes to end", 30), "none of them is left")
     check(not [p for p in mine if subprocess.run(["ps", "-o", "command=", "-p", str(p)], stdout=subprocess.PIPE, text=True).stdout.strip() == mine[p].strip()],
           "none of them by its number either")
