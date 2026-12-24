@@ -192,6 +192,34 @@ call t85 'gh pr view 85 --json url -q .url; gh pr create'; moved t85; printf 'ht
 call t86 'for r in a b; do gh pr create -R $r; done'; moved t86; printf 'https://github.com/acme/widgets/pull/86\n' > "$tmp/tasks/t86.output"
 bf; printf 'https://github.com/acme/widgets/pull/87\n\n[exited with code 0]\n' >> "$tmp/tasks/t86.output"; bf
 eq "gh pr view and a failed create: no row; two creates: both" "$(nums | tr , "\n" | grep -E "^8[5-7]" | paste -sd, -)" "86:backfill,87:backfill"
+# which address the create printed, when other gh calls run in the same command
+W=https://github.com/acme/widgets/pull
+mix() { # NUMBER COMMAND OUTPUT: a moved command that has ended
+  call "t$1" "$2"; moved "t$1"; printf "$3" > "$tmp/tasks/t$1.output"; }
+mix 100 'gh pr create --fill && gh pr edit --add-label x' "$W/100\n\n[exited with code 1]\n"
+mix 101 'gh pr create && gh pr view --json title && npm test' "$W/101\nnot ok\n\n[exited with code 1]\n"
+mix 102 'gh pr create && gh pr checks --watch && gh pr view -q .url --json url' "$W/102\n\n[killed]\n"
+mix 103 'gh pr create --body "uses gh api" && npm test' "$W/103\n\n[exited with code 1]\n"
+mix 104 'gh pr view 904 --json url -q .url; gh pr create' "$W/904\n$W/104\n\n[exited with code 0]\n"
+mix 105 'gh pr create; gh pr view 905 --json url -q .url' "$W/905\n\n[exited with code 0]\n"
+mix 106 'gh pr create && gh pr comment 906 --body-file x 2>&1' "$W/106\n$W/906#issuecomment-1\n\n[exited with code 0]\n"
+mix 107 'gh pr create && gh pr list --json url' "$W/107\n$W/907\n$W/908\n\n[exited with code 0]\n"
+mix 108 'gh pr create; gh pr list --json url -q ".[].url"' "$W/909\n$W/910\n\n[exited with code 0]\n"
+mix 109 'gh pr -R acme/widgets view 911 --json url -q .url; gh pr create' "$W/911\n\n[exited with code 1]\n"
+mix 110 'gh -R acme/widgets pr view 912 --json url; gh pr create' "$W/912\n\n[exited with code 1]\n"
+mix 111 'gh pr ls --json url; gh pr create' "$W/913\n\n[exited with code 1]\n"
+mix 112 'gh pr -R acme/widgets create' "$W/112\n\n[exited with code 0]\n"
+mix 113 'gh -R acme/widgets pr create' "$W/113\n\n[exited with code 0]\n"
+mix 114 'gh pr new --fill' "$W/114\n\n[exited with code 0]\n"
+mix 115 "$(printf 'gh pr create --body "$(cat <<'"'EOF'"'\nit'"'"'s like gh pr view 115\nEOF\n)" && npm test')" "$W/115\n\n[exited with code 1]\n"
+# records that broke a whole run before it saved how far it had read
+printf '%s\n' '{"type":"pr-link","sessionId":"x","prRepository":"a/b","prNumber":"x"}' '{"type":"pr-link","sessionId":"x","prRepository":"a/b","prNumber":[]}' >> "$MV"
+call t116 'gh pr create'; moved t116; sed 's#[^"]*/t116.output#/tmp/a\\u0000b#' "$MV" > "$tmp/mv"; cat "$tmp/mv" > "$MV"
+call t117 'gh pr create'; moved t117; sed 's#[^"]*/t117.output#/tmp/a\\ud83d#' "$MV" > "$tmp/mv"; cat "$tmp/mv" > "$MV"
+mix 118 'gh pr create' "$W/118\n\n[exited with code 0]\n"
+eq "a backfill over odd records ends well" "$("$F" pr-ledger backfill > /dev/null 2>&1; echo $?)" 0
+eq "with other gh calls in the command, only the address the create printed" "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 100' | paste -sd, -)" \
+  "100,101,102,103,104,106,107,112,113,114,115,118"
 # a subagent's command: its own file, the session's id and transcript
 main=$MV; MV=${main%.jsonl}/subagents/agent-a1.jsonl; mkdir -p "${MV%/*}"
 call t84 'gh pr create'; moved t84; printf 'https://github.com/acme/widgets/pull/84\n\n[exited with code 0]\n' > "$tmp/tasks/t84.output"

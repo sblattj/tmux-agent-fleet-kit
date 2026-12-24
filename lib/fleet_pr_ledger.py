@@ -55,11 +55,15 @@ import time
 
 PR_LINK = b'"type":"pr-link"'
 # github style owner/repo/pull/N, gitlab group/sub/repo/-/merge_requests/N, bitbucket owner/repo/pull-requests/N
-URL_RE = re.compile(r"https?://([A-Za-z0-9.-]+(?::\d+)?)/((?:[\w.-]+/)+?[\w.-]+?)(?:/-)?/(?:pull|pulls|merge_requests|pull-requests)/(\d+)")
+URL_RE = re.compile(r"https?://([A-Za-z0-9.-]+(?::\d+)?)/((?:[\w.-]+/)+?[\w.-]+?)(?:/-)?/(?:pull|pulls|merge_requests|pull-requests)/(\d{1,15})(?!\d)")
 REF_RE = re.compile(r"^(?:([A-Za-z0-9.-]+\.[A-Za-z]{2,})/)?([\w.-]+(?:/[\w.-]+)+)#(\d+)$")
 EXISTS_RE = re.compile(r"already exists:\s*" + URL_RE.pattern)  # gh's words for a create that failed: the older PR
-CREATE_RE = re.compile(r"\b(?:gh[\s\\]+pr[\s\\]+create|glab[\s\\]+mr[\s\\]+create)\b")
-OTHER_URL_RE = re.compile(r"\b(?:gh|glab)[\s\\]+(?:api|search|(?:pr|mr)[\s\\]+(?:view|list|status|edit|update|comment|note|review))\b")  # may print the URL of another PR
+_REPO = r"(?:[\s\\]+(?:-R|--repo)[\s\\=]*[^\s;&|]+)?"
+CREATE_RE = re.compile(r"\b(?:gh%s[\s\\]+pr|glab%s[\s\\]+mr)%s[\s\\]+(?:create|new)\b" % (_REPO, _REPO, _REPO))
+RAW_CREATE_RE = re.compile(rb"[pm]r[ \\nt]+(?:-(?:R|-repo).{1,120}?)?(?:create|new)\b")  # the same in a raw JSON line, roughly
+GH_CALL_RE = re.compile(r"\b(?:gh|glab)%s\s+(api|search|pr|mr)\b%s([^;&|\n]*)" % (_REPO, _REPO))
+HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1.*?^\s*\2\b", re.S | re.M)
+QUOTED_RE = re.compile(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"", re.S)
 EXIT_RE = re.compile(r"\[exited with code (\d+)\]\s*\Z")  # how Claude Code ends a background command's output file
 WAIT_DAYS = 7  # how long a backfill keeps looking at a background create that has not ended
 OPENED = ("hook", "shim")
@@ -433,6 +437,32 @@ def find_transcript(sid, pdir=None):
     return sorted(hits)[0] if hits else None
 
 
+def other_calls(cmd):
+    """What the other gh and glab calls of a create's command can print: {"not": numbers of PRs they name, "pick": which
+    of the remaining URLs is the create's}. No "pick": the others can print only the created PR (`gh pr view` with no
+    argument), or none. "first": one of them can print any PR, but runs only after the create worked. "one": it runs
+    whatever the create did, so only a lone URL of a command that ended well counts."""
+    text = HEREDOC_RE.sub(" ", cmd.replace("\\\n", " "))
+    text = QUOTED_RE.sub(lambda m: (m.group(1) or m.group(2) or "") if re.fullmatch(r"\w+", m.group(1) or m.group(2) or "") else "$Q", text)
+    text = re.sub(r"\d?>+&?\s*[\w./$-]+", " ", text)
+    nums, wide, after = set(), False, False
+    for m in GH_CALL_RE.finditer(text):
+        args = m.group(2).split()
+        sub = args[0] if args else ""
+        if m.group(1) in ("pr", "mr"):
+            if sub in ("create", "new"):
+                after = after or (not wide and text[m.end():m.end() + 2] == "&&")
+                continue
+            named = [int(n) for a in args[1:] for n in re.findall(r"(?:^|/)(\d{1,15})(?:/\w+)?$", a)]
+            nums.update(named)
+            # a word that is no flag's value names a branch, or a PR known only when the command runs
+            words = [a for k, a in enumerate(args) if k and a[0] != "-" and args[k - 1][0] != "-"]
+            if sub not in ("list", "ls", "status") and len(words) <= len(named):
+                continue
+        wide = True
+    return dict({"not": sorted(nums)} if nums else {}, **({"pick": "first" if after else "one"} if wide else {}))
+
+
 def note_call(d, wait):
     """Keep in wait each background create that has not been looked at yet: {tool_use id: {"at", "sid", "out"}}. A create
     that ran in the foreground is dropped again when its result comes."""
@@ -444,8 +474,7 @@ def note_call(d, wait):
         if c.get("type") == "tool_use" and c.get("name") == "Bash" and c.get("id") and isinstance(d.get("sessionId") or "", str):
             if CREATE_RE.search(str((c.get("input") or {}).get("command") or "")):
                 wait[c["id"]] = {"at": d.get("timestamp") or "", "sid": d.get("sessionId") or ""}
-                if OTHER_URL_RE.search(c["input"]["command"]):
-                    wait[c["id"]]["mixed"] = True
+                wait[c["id"]].update(other_calls(c["input"]["command"]))
         elif c.get("type") == "tool_result" and c.get("tool_use_id") in wait:
             r = d.get("toolUseResult")
             out = r.get("backgroundOutputPath") if isinstance(r, dict) else None
@@ -466,45 +495,44 @@ def output_ends(path):
     return text.decode("utf-8", "replace")
 
 
+def opened_by(w, text):
+    """The PRs the create w opened, from its output so far. Exit code 0 with a URL in the output is one. So is a URL alone
+    on its line, which is how gh and glab print the PR they just opened, whatever became of the rest of the command: a
+    later step failed, it was killed, or Claude was, and nobody wrote how it ended. See other_calls for "not" and "pick"."""
+    m = EXIT_RE.search(text[-200:])
+    ok = bool(m) and m.group(1) == "0"
+    urls = [t for t in created_urls(text) if t[2] not in (w.get("not") or [])]
+    if not ok or w.get("pick"):
+        alone = {x.strip() for x in text.splitlines()}
+        urls = [t for t in urls if t[3] in alone]
+    if w.get("pick") == "first":
+        return urls[:1]
+    if w.get("pick") and not (ok and len(urls) == 1):
+        return []
+    return urls
+
+
 def ended_calls(wait):
-    """Take the creates that are through out of wait; return [(pr tuple, at, session id)] of those that opened a PR. Exit
-    code 0 with a URL in the output is one. So is a URL alone on its line, which is how gh and glab print the PR they just
-    opened, whatever became of the rest of the command: a later step failed, it was killed, or Claude was, and nobody
-    wrote how it ended. That second rule does not hold for a command that also runs a gh or glab call that can print
-    another PR's URL ("mixed"). A create stays in wait until its end is known, as it may open one more PR
-    (append_rows drops a repeat); one whose output file is gone, or without an end after WAIT_DAYS, is dropped."""
+    """Take the creates that are through out of wait; return [(pr tuple, at, session id)] of those that opened a PR. A
+    create stays in wait until its end is known, as it may open one more PR (append_rows drops a repeat); one whose
+    output file is gone, or without an end after WAIT_DAYS, is dropped."""
     done = []
     for i, w in list(wait.items()):
         try:
             old = now() - calendar.timegm(time.strptime(w["at"][:19], "%Y-%m-%dT%H:%M:%S")) > WAIT_DAYS * 86400
-        except (KeyError, TypeError, ValueError):
+            text = ""
+            if w.get("out"):
+                try:
+                    text = output_ends(w["out"])
+                except OSError:
+                    old = True
+            done += [(t, w["at"], w["sid"]) for t in opened_by(w, text)]
+        except (KeyError, TypeError, ValueError, AttributeError):  # odd times, paths or numbers: nothing to follow
             del wait[i]
             continue
-        text = ""
-        if w.get("out"):
-            try:
-                text = output_ends(w["out"])
-            except OSError:
-                old = True
-        m = EXIT_RE.search(text[-200:])
-        urls = created_urls(text)
-        if not (m and m.group(1) == "0"):
-            alone = {x.strip() for x in text.splitlines()}
-            urls = [] if w.get("mixed") else [t for t in urls if t[3] in alone]
-        done += [(t, w["at"], w["sid"]) for t in urls]
-        if m or old or text.rstrip().endswith("[killed]"):
+        if old or EXIT_RE.search(text[-200:]) or text.rstrip().endswith("[killed]"):
             del wait[i]
     return done
-
-
-def raw_create(line):
-    """True when a raw JSON line may hold a create command: a quick look at the bytes before each "create"."""
-    i = line.find(b"create")
-    while i > 0:
-        if line[max(0, i - 24):i].rstrip(b" \\nt")[-2:] in (b"pr", b"mr"):
-            return True
-        i = line.find(b"create", i + 6)
-    return False
 
 
 def scan_file(path, off, wait):
@@ -518,11 +546,11 @@ def scan_file(path, off, wait):
         return off, found
     for line in buf[:end].split(b"\n"):
         link = PR_LINK in line
-        if not link and not (raw_create(line) or (wait and b'"tool_use_id"' in line)):
+        if not link and not (RAW_CREATE_RE.search(line) or (wait and b'"tool_use_id"' in line)):
             continue
         try:
             d = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(d, dict):
             continue
@@ -585,7 +613,10 @@ def backfill(pdir=None, budget=None):
                     continue
                 t = parse_url(d.get("prUrl") or "")
                 if not t and d.get("prRepository") and d.get("prNumber") is not None:
-                    t = pr_tuple("github.com", d["prRepository"], d["prNumber"])
+                    try:
+                        t = pr_tuple("github.com", d["prRepository"], d["prNumber"])
+                    except (TypeError, ValueError):
+                        continue
                 if not t:
                     continue
                 seen(t, d.get("timestamp") or "", d.get("sessionId") or sid_file, p)
