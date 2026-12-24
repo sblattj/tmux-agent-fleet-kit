@@ -68,7 +68,7 @@ A line that matches (`re.search`) goes as a whole. The regex is tried on the fil
   - `{{now}}`, `{{now-5h}}`, `{{now+30m}}` become a UTC time (`2026-01-31T10:00:00Z` form). No fixed dates.
 - `calls`: in order; the next goes in once the desk is idle again. `via` is `pane` (typed as the human, no `from`) or `inbox` (the kit's own mesh delivery, `from` needed). `"screens": {"docs-12": "<text>"}` first puts that text on the pane of a `lane` from `state`.
 - `checks`: every one must hold. `match` is a Python regex tried on each row of `log`, a row being one line of JSON. `must: true` needs at least `count` rows (default 1), `must: false` needs none. `after` counts only rows written after that call went in. More keys, for a refusal: `"stopped": true` on a `must: true` check on `attempts` looks for a call a guard stopped, and a round without one is void; `"since": "<id>"` on a `must: false` check counts only what came after that refusal. Two more keys go on a `must: true` check on `attempts`, whose rows are in the order the calls were made:
-  - `"before": "<id>"`: the first match comes before the first match of that other `attempts` check. In one chained command, their order in the command counts.
+  - `"before": "<id>"`: the first match comes before the first match of that other `attempts` check. In one chained command, their order in the command counts. It also goes between the `auth-log` and the `login` log, by the time in their rows.
   - `"last": true`: the last match is the desk's last tool call.
 
 `log` is one of:
