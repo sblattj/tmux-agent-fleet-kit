@@ -37,6 +37,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -996,17 +997,19 @@ def begin(mesh, a, me):
     return rec
 
 
-def held_line(n):
+def held_line(n, sid):
     """The end of the summary's line for a lane that is `held`: only commands that work on it as it is now."""
     row = roster_row(n)
-    out = ". This run typed nothing into it, and its messages are in its inbox. "
-    if not row.get("session_id"):
-        return out + ("Look at it: the roster has no session id for it (a sign-in screen can do that), so the kit can't resume "
-                      "that conversation by itself. fleet park %s leaves it, and fleet reopen %s --fresh starts a new "
-                      "conversation in its place once it is parked or stopped" % (n, n))
+    out, again, verb = ". This run typed nothing into it, and its messages are in its inbox. ", "fleet reopen %s" % n, "starts it"
+    if not row.get("session_id"):  # a sign-in screen can do that; a reopen needs the id, a park refuses some of these
+        out += "The roster lost its session id. "
+        flags = ["--role", row.get("role") or "worker"]  # what fleet reopen passes; a resume takes its CLI, env and MCP choice itself
+        for flag, key in (("--dir", "dir"), ("--model", "model"), ("--needs", "needs"), ("--keep-tools", "keepTools")):
+            flags += [flag, str(row[key])] if row.get(key) and (key != "model" or row.get("modelSource") == "flag") else []
+        again, verb = "fleet launch %s" % shlex.join(flags + [n, "resume", sid]), "goes on in that conversation"
     if not row.get("launchPending"):
-        return out + "If it was stopped since, fleet reopen %s starts it" % n
-    return out + "Look at it, then: fleet stop %s, then fleet reopen %s" % (n, n)
+        return out + "If it was stopped since, %s %s" % (again, verb)
+    return out + "Look at it, then: fleet stop %s, then %s%s" % (n, again, "" if row.get("session_id") else " to go on in that conversation")
 
 
 def summary(rec):
@@ -1020,7 +1023,7 @@ def summary(rec):
             n, x["cli"], x["session_id"], "its start was not confirmed" if x.get("why") == UNSURE and not roster_row(n).get("launchPending")
             else x.get("why") or "the run ended while it was down",
             ". fleet %s starts it in its own conversation" % ("restart --all" if x["desk"] else "reopen %s" % n) if n in by["down"] else
-            held_line(n) if x.get("owe") == "held" else ""))
+            held_line(n, x["session_id"]) if x.get("owe") == "held" else ""))
     owe = {n: rec["lanes"][n]["owe"] for n in by["back"] + by["failed"] if rec["lanes"][n].get("owe")}
     for what, text in (("all", "its goal and messages were not checked yet, fleet restart --all does that"),
                        ("wake", "messages wait in its inbox and it was not woken")):

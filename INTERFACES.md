@@ -291,7 +291,9 @@ fleet restart --all [--wait 15m] [--batch 4] [--cut NAME[,NAME]] [--dry-run] | -
                               desk, goalState, goalWait, begun: [at, resumedAt] of its row, stoppedAt?, upAt?, cut?: [kind],
                               owe?: all (goal, news of a cut, messages) | wake | held
                               (it ran, but its start was never confirmed, launchPending: the run types nothing into it, and
-                              a later run gives it what it is owed once a start is confirmed), givenUp?, other?, goalSeen?,
+                              a later run gives it what it is owed once a start is confirmed; one started again in another
+                              conversation turns `skipped`; one whose row lost its session_id stays `held`, exit 1, until
+                              `fleet launch NAME resume ID` or a park), givenUp?, other?, goalSeen?,
                               why?}}}. `down` is written before the lane is stopped; `fleet reopen` of a
                               live row that is `down` or `held` there resumes that session whatever the cost mode says. One run at a
                               time: restart/.lock, shared with the two commands for a computer restart. Per lane it holds
@@ -299,7 +301,9 @@ fleet restart --all [--wait 15m] [--batch 4] [--cut NAME[,NAME]] [--dry-run] | -
                               Env: FLEET_RESTART_BATCH, FLEET_RESTART_DESK_WAIT (300 s per desk at least),
                               FLEET_RESTART_WHOAMI_WAIT (10 s for `kiro-cli whoami`: only exit 0 lets a Kiro lane be stopped),
                               FLEET_RESTART_LATE (60 s: a program that starts later than this under a CLI other than
-                              Claude counts as its background command). Test: test/test_fleet_restart_all.sh
+                              Claude counts as its background command). FLEET_SEND_RECORD_ONLY=1, set by the desk runner for
+                              one `fleet_mesh.py send`: the message goes into the inbox and wakes nobody. Test:
+                              test/test_fleet_restart_all.sh
 fleet start [--dir D] [desks up options]   the first start for a person (bin/fleet-start, issue #917): desks in ~/fleet
                               (made and trusted by the kit; a named D is not), Claude opened once by hand until
                               `claude auth status` passes and settings.json has skipDangerousModePermissionPrompt, then

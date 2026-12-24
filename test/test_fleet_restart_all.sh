@@ -269,6 +269,19 @@ t "as a new side run, since ROUTE's stop ended the old one" test -n "$relay0" -a
 "$FLEET" relay stop >/dev/null 2>&1
 eq "the session of the schedule was never touched" "$bg0" "$(tm list-panes -s -t "=$FLEET_TMUX_SESSION-bg" -F '#{pane_pid} #{pane_dead}')"
 
+# ---- a start that was not confirmed and lost its session id: the command that the summary names goes on in that conversation
+for n in ONE AUTH; do
+  s0=$(field "$n" session_id) role0=$(field "$n" role) dir0=$(field "$n" dir) n0=$(starts "$n")
+  edit --arg n "$n" '.[$n].session_id = null | .[$n].launchPending = true'
+  run python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import fleet_restart_all as ra; print(ra.held_line(*sys.argv[2:]))' "$HERE/../lib" "$n" "$s0"
+  cmd=${out##*, then }; cmd=${cmd% to go on in that conversation}
+  has "$n: a command is named" "$cmd" "fleet launch "
+  run "$FLEET" stop "$n"; eq "$n: the first command works" 0 "$rc" || said
+  run bash -c "\"\$0\" ${cmd#fleet } --no-proof" "$FLEET"; eq "$n: so does the second" 0 "$rc" || said
+  more() { [ "$(starts "$n")" -gt "$n0" ]; }; t "$n was started" waitfor more; one_session "$n"
+  eq "$n keeps its session, role and folder" "$s0 $role0 $dir0" "$(field "$n" session_id) $(field "$n" role) $(field "$n" dir)"
+done
+
 # ---- a person runs it while ROUTE is stopped: the news of each desk and of the end waits in its inbox and starts nobody
 for n in $DESKS $OK $LEFT FAILR; do talk "$n" none; done
 run "$FLEET" stop ROUTE; t "a person stopped ROUTE" down ROUTE

@@ -376,12 +376,14 @@ class Run(unittest.TestCase):
     def test_an_unconfirmed_lane_is_named_with_commands_that_work(self):
         for now, has, lacks in (({}, "then: fleet stop X, then fleet reopen X", "If it was stopped"),
                                 ({"launchPending": False}, "If it was stopped since, fleet reopen X starts it", "fleet stop X"),
-                                ({"session_id": None}, "has no session id for it", "fleet reopen X starts"),
-                                ({"session_id": None, "launchPending": False}, "fleet reopen X --fresh starts a new conversation", "fleet reopen X starts")):
+                                ({"session_id": None, "role": "auth", "dir": "/a b", "model": "m", "modelSource": "flag", "needs": "browser", "keepTools": "Workflow"},
+                                 "then: fleet stop X, then fleet launch --role auth --dir '/a b' --model m --needs browser --keep-tools Workflow X resume s1 to go on in", "fleet reopen X"),
+                                ({"session_id": None, "launchPending": False, "model": "m", "modelSource": "kit"}, "If it was stopped since, fleet launch --role worker X resume s1 goes on in", "fleet stop X")):
             mesh, row, rec = self.held(now)
             line = [t for t in ra.summary(rec)[0] if t.startswith("DID NOT COME BACK X (claude, session s1)")][0]
             self.assertIn(has, line)
             self.assertNotIn(lacks, line)
+            self.assertNotIn("fleet park", line)  # a park refuses a desk, and a running lane with no session id
             self.assertEqual("it runs" in line, bool(row["launchPending"]))
 
     def test_the_wait_for_somebody_elses_launch_ends(self):
@@ -599,6 +601,17 @@ class Run(unittest.TestCase):
         with mock.patch.dict(os.environ, {"FLEET_RESTART_DETACHED": "1"}):
             self.assertEqual(ra.main(["--all"]), 1)
         self.assertEqual([c[0][1] for c in told.call_args_list], ["X"])
+
+    def test_that_news_wakes_no_caller_whose_start_is_not_confirmed(self):
+        import fleet_mesh as mesh
+        self.on(mock.patch.object(ra.fp, "caller", return_value="X"))
+        self.on(mock.patch.object(ra, "run", side_effect=OSError("no")))
+        told = self.on(mock.patch.object(mesh, "deliver"))
+        for pending in (True, False):
+            with mock.patch.dict(os.environ, {"FLEET_RESTART_DETACHED": "1"}), \
+                    mock.patch.object(ra, "roster_row", return_value={"launchPending": pending}):
+                ra.main(["--all"])
+        self.assertEqual([c[1]["record_only"] for c in told.call_args_list], [True, False])
 
     def test_one_lane_that_cannot_be_read_does_not_hold_up_the_others(self):
         def look(_, rows, cut, touch):
