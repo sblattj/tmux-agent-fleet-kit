@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Idle compaction, off by default: roles.toml `[idle_compact]` names a role (`worker` for lanes, or a desk) and a time of at most 55 minutes, and the schedule's new `idle-compact` job compacts a session of that role once after that long idle, when its context is at least `[idle_compact_min_context]` (100000). It skips anything a compact could cut or lose: an open turn, typed text, an unread message, a background command, a hold, a send or sign-in under way, state not saved since the last work, an inbox item not dealt with, a standing instruction or a question that only the conversation holds, a prompt cache that is already gone. Recommended for lanes (`50m`), not for desks. `fleet idle-compact --dry-run` lists who would be compacted and why the rest not. With no setting nothing changes (#1062).
+
 ## v1.0.46 (2026-12-23)
 
 ### Added

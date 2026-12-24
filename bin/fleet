@@ -4171,6 +4171,7 @@ case $sub in
   saved-work) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_migration_save.py" "$@" ;;
   pr-lanes) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_lanes.py" "$@" ;;  # issue #496: it checks the caller itself
   schedule) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_schedule.py" "$@" ;;
+  idle-compact) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_idle_compact.py" "$@" ;;  # issue #1062: --dry-run is read-only; tick is the schedule's
   pr-ledger) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" "$@" ;;  # issue #213: hook|record|backfill|tick|ls|path
   feed) exec python3 "$ROOT/lib/fleet_feed.py" "$@" ;;  # remote call transcript -> local file for fleet listen (issue #37)
   relay) exec python3 "$ROOT/lib/fleet_relay_agent.py" "$@" ;;  # fleet-to-fleet relay agent: NAME@FLEET over an outbound-only relay (issue #93)
