@@ -1717,6 +1717,13 @@ class SwitchTest(Base):
     def iso_now(self):
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
+    def reads(self):
+        try:
+            with open(os.path.join(self.lists, "watch-read.json")) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+
     def chats_call(self):
         rows = [c for c in self.calls() if "Read every chat" in c["question"] and c["status"] == "open"]
         self.assertEqual(len(rows), 1, self.calls())
@@ -1753,6 +1760,35 @@ class SwitchTest(Base):
         self.yes()
         self.inbox_poll()
         self.assertEqual(self.accepted()["declined"]["texts"], ["t-b"])
+
+    def test_a_mute_an_old_version_named_only_partly_stays(self):
+        """`drop texts t-a t-b` with t-b already left out logged t-a alone."""
+        self.existing(convs=("new-senders",), declined={"texts": ["t-a", "t-b"]})
+        self.write_log({"source": "texts", "added": [], "dropped": ["t-a"], "how": "cli"})
+        self.inbox_poll()
+        self.yes()
+        self.inbox_poll()
+        self.assertEqual(sorted(self.accepted()["declined"]["texts"]), ["t-a", "t-b"])
+
+    def test_with_no_read_on_record_new_senders_counts_from_when_it_was_accepted(self):
+        self.existing(convs=("t-a", "new-senders"))
+        self.ok("ask")
+        self.yes()
+        self.inbox_poll()
+        self.assertEqual(self.handed()["allSince"][:10], "2026-01-01")
+
+    def test_an_item_a_poll_could_not_save_survives_the_switch(self):
+        self.existing(convs=("t-a", "new-senders"))
+        self.msgs([msg("m9", "t-z", time=self.iso_now(), category="automated", via="new-senders")])
+        queue = os.path.join(self.lists, "deferred-texts.json")
+        with open(queue, "w") as f:
+            f.write("{}")
+        os.chmod(queue, 0)
+        time.sleep(1.1)
+        self.inbox_poll()
+        os.remove(queue)
+        self.assertNotIn("texts", self.reads())
+        self.yes()
 
     def test_with_no_log_every_left_out_chat_stays_muted(self):
         self.existing(declined={"texts": ["t-b"]})
@@ -1859,7 +1895,7 @@ class SwitchTest(Base):
     def test_chats_left_out_by_new_senders_come_back_muted_ones_do_not(self):
         self.existing(convs=("t-a", "new-senders"), declined={"texts": ["t-b", "t-c"]})
         with open(os.path.join(self.lists, "sources-log.jsonl"), "w") as f:
-            f.write(json.dumps({"source": "texts", "added": [], "dropped": ["t-c"], "how": "cli"}) + "\n")
+            f.write(json.dumps({"source": "texts", "added": [], "dropped": ["t-c"], "how": "cli", "full": True}) + "\n")
         self.inbox_poll()
         self.assertIn("1 muted", self.chats_call()["question"])
         self.yes()

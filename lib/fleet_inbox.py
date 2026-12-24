@@ -1037,8 +1037,6 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                     n, len(items) - len(kept), "muted" if S.watches_all(doc, cfg[n]) else "not accepted"), file=err)
             if mark and S.watches_all(doc, current[n]):
                 S.prove(doc, n, kept)
-            if mark and current[n].get("list_cmd"):
-                S.note_read(n, started)
             try:
                 seen = load_seen(n, err)
             except ValueError as e:
@@ -1115,6 +1113,8 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                         reader.save()
                     if received:
                         received.finish(sys.modules[__name__], n)
+                    if current[n].get("list_cmd") and queue_available and not held:  # all of it is kept
+                        S.note_read(n, started)
                 except (OSError, ValueError) as e:
                     report_error(n, str(e), as_json, out)
     if mark:

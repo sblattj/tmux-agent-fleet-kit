@@ -2189,8 +2189,9 @@ conversation its `cmd` is not run while none is accepted. Acceptances of sources
   are made for the source. Poll itself leaves out (unseen) a chat item dated, with a zone, before that time in a chat
   not accepted then. An item with no zoned `time` passes that cut; one with no seconds is compared to the minute;
   chats a yes brought back are cut up to the yes. With `new-senders` accepted the turn-on time is the call's opening or
-  the last good marking read (`watch-read.json`), whichever is earlier. A yes unmutes only chats left out with no drop
-  logged, and none where the log can't tell (no log, or an earlier version's empty drop row).
+  the last good marking read (`watch-read.json`; with none, when `new-senders` was accepted), whichever is earlier. A yes unmutes only chats left out with no drop
+  logged, and none of a source where the log can't tell (no log, or any hand drop made by an earlier version: its
+  rows carry no `"full"`).
 - Items of a `list_cmd` source from `poll` and `what-changed` carry the mute command: `mute` in JSON,
   ` [mute: fleet inbox sources drop SOURCE ID]` in text (id shell-quoted; none for `new-senders`, no thread, or an id
   over 200 characters or with control characters).

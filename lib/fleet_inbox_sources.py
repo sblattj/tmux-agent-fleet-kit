@@ -104,13 +104,20 @@ def stamp_all(cfg, doc):
     under locked(). Returns {NAME: at}."""
     have, read = _stamps("all"), _stamps("read")
     # with new-senders accepted its strangers were being read already, so nothing since its last good read is lost
-    want = {n: have.get(n) or (NEW in doc["conversations"].get(n, {}) and read.get(n)) or _now() for n, src in cfg.items() if watches_all(doc, src)}
+    want = {n: have.get(n) or read_floor(doc, n, read) or _now() for n, src in cfg.items() if watches_all(doc, src)}
     if want != have:
         A._write_private(paths()["all"], want)
     proof = _stamps("proof")
     if set(proof) - set(want):
         A._write_private(paths()["proof"], {n: v for n, v in proof.items() if n in want})
     return want
+
+
+def read_floor(doc, name, read):
+    """With new-senders accepted, its strangers were being read: from the last good read, or else from when it was
+    accepted. None without it."""
+    entry = doc["conversations"].get(name, {}).get(NEW)
+    return (read.get(name) or entry.get("at")) if entry is not None else None
 
 
 def note_read(name, at):
@@ -156,7 +163,7 @@ def too_old(doc, name, src, item, since):
 def muted_by_hand():
     """({source: the ids someone dropped}, the sources where that can't be told; None for all of them). Accepting
     new-senders also declines what it leaves out, with no drop logged, and reading every chat brings those back. An
-    earlier version logged nothing but an empty row for a drop of such a chat."""
+    earlier version's drop row did not name such a chat, so after any hand drop of its own nothing can be told."""
     out, unsure = {}, set()
     try:
         with open(paths()["log"], encoding="utf-8", errors="replace") as f:
@@ -164,7 +171,7 @@ def muted_by_hand():
                 try:
                     row = json.loads(text)
                     out.setdefault(row["source"], set()).update(i for i in row["dropped"] if isinstance(i, str))
-                    if row.get("how") == "cli" and not row["added"] and not row["dropped"]:
+                    if row.get("how") == "cli" and not row.get("full") and not row["added"]:
                         unsure.add(row["source"])
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue
@@ -379,7 +386,7 @@ def _change(cfg, rows, by, how, call_id=None, answer=None):
     doc.update(at=at, by=by)
     A._write_private(paths()["accepted"], doc)
     for name, log in done.items():
-        row = dict(log, at=at, by=by, how=how, source=name)
+        row = dict(log, at=at, by=by, how=how, source=name, full=True)  # "dropped" names every mute asked for
         if call_id:
             row.update(callId=call_id, answer=answer)
         _log(row)
@@ -676,7 +683,7 @@ def _settle_chats(cfg, choice, answer, by, call_id, opened, answered):
             # on from the answer, not from this poll. With new-senders accepted its strangers were already being
             # read, so from when the call opened, or the last good read if that is earlier
             if NEW in doc["conversations"].get(n, {}):
-                times = [t for t in (A._parse(opened or ""), A._parse(read.get(n) or "")) if t]
+                times = [t for t in (A._parse(opened or ""), A._parse(read_floor(doc, n, read) or "")) if t]
                 when = min(times) if times else None
             else:
                 when = A._parse(answered or "")
