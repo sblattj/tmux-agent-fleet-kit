@@ -135,7 +135,8 @@ The composer under a lane's chat types into its tmux pane, as you would. Enter s
 On the CMD tab every open call shows as a card above DECIDE's chat, oldest first, with one button per option. The
 recommended option says **(rec)**; that comes from the call's own rec flag, never from its position.
 
-- A click types the short answer into DECIDE's pane, for example `901a`, and shows what it typed.
+- A click types the short answer into DECIDE's pane, for example `901a`, and shows what it typed. Resting the mouse on an
+  option shows its downside; on a phone or tablet the downsides stand under the options.
 - The free-form box under the options types `Q901: <your text>` instead.
 - DECIDE then records the answer the same way as when you type it in the pane. The UI never writes the decisions log.
 - **Snooze 1d**, after the box, hides the call for a day, as `snooze 901` does in DECIDE's queue. A call that does not

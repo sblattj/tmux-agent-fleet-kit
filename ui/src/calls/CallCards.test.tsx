@@ -8,6 +8,25 @@ import { withVersion } from "../api/types";
 
 afterEach(cleanup);
 
+test("#1078: without hover the downsides stand on the card as text; with a mouse they stay in the button's title", () => {
+  const call: Call = { ...calls[0]!, options: [{ letter: "a", text: "first", rec: true, downside: "slow" }, { letter: "b", text: "second", rec: false, downside: null }] };
+  const { api } = recordingApi();
+  const real = window.matchMedia;
+  const show = (none: boolean) => {
+    window.matchMedia = ((q: string) => ({ matches: q === "(hover: none)" && none, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia;
+    render(<CallCards calls={[call]} api={api} />);
+    const lines = within(card("Q901")).queryAllByText(/^downside of/).map((e) => e.textContent);
+    cleanup();
+    return lines;
+  };
+  try {
+    expect(show(true)).toEqual(["downside of a: slow"]);
+    expect(show(false)).toEqual([]);
+  } finally {
+    window.matchMedia = real;
+  }
+});
+
 const calls = (callsJson as unknown as CallsState).calls;
 const card = (id: string) => screen.getByRole("article", { name: `call ${id}` });
 
