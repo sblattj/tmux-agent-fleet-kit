@@ -386,7 +386,7 @@ class Run(unittest.TestCase):
                                 ({"session_id": None}, "then: fleet stop X, then fleet reopen X", "If it was stopped"),
                                 ({"session_id": None, "launchPending": False}, "If it was stopped since, fleet reopen X starts it", "fleet stop X"),
                                 ({"session_id": None, "at": "later", "resumedAt": "later", "asked": "s2"}, "Once it is stopped, only a new fleet launch starts it again", "fleet reopen"),
-                                ({"session_id": None, "asked": "s2", "desk": True}, "Once it is stopped, fleet reopen X starts it in a new one", "Look at it")):
+                                ({"session_id": None, "asked": "s2", "desk": True}, "Once it is stopped, fleet reopen X starts it in a new conversation", "Look at it")):
             desk = now.pop("desk", False)
             mesh, row, rec = self.held(now, asked=now.pop("asked", "s1"))
             rec["lanes"]["X"]["desk"] = desk

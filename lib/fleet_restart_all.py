@@ -910,7 +910,7 @@ def give_back(n, x):
 def anew(n, x):
     """The command that works on a stopped lane whose row has no session id: a reopen starts a desk in a new conversation, and
     refuses a worker, with --fresh too, as there is no transcript to write a handoff from."""
-    return "fleet reopen %s starts it in a new one" % n if x["desk"] else "only a new fleet launch starts it again"
+    return "fleet reopen %s starts it in a new conversation" % n if x["desk"] else "only a new fleet launch starts it again"
 
 
 def bring_up(mesh, rec, np):
@@ -1048,7 +1048,7 @@ def held_line(n, x):
     row = roster_row(n)
     out = ". This run typed nothing into it, and its messages are in its inbox. "
     if not (row.get("session_id") or held_id(n, x)):
-        return out + "The roster has no session id for it, and its last start was not in this one. Once it is stopped, %s" % anew(n, x)
+        return out + "The roster has no session id for it, and its last start was in another conversation, or that cannot be told. Once it is stopped, %s" % anew(n, x)
     if not row.get("launchPending"):
         return out + "If it was stopped since, fleet reopen %s starts it" % n
     return out + "Look at it, then: fleet stop %s, then fleet reopen %s" % (n, n)
