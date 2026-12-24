@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed
+
+- The PR checker (`fleet pr-loop poll`, the schedule's `pr-poll`) no longer raises false alarms over single reads (fixes #1107).
+  - A failed read says why, for example `HTTP 502` or `not signed in`, instead of only the kind of error.
+  - A read whose connection dropped is tried once more. `find-new` does that too.
+  - Failures count per PR: the same PR failing three runs in a row sends ROUTE and DECIDE one message with the PR and the reason. The run itself fails only when none of a host's PRs can be read. `find-new` works the same way.
+  - A host's PRs are read up to 4 at a time, so a host with 120 of them is done in one run. PRs left over when the time is up come first in the next run and are no failure.
+  - It uses far fewer of a GitHub account's 5,000 hourly points: about 600 an hour for 120 quiet PRs, before 4,800. It asks which PRs changed, 20 per query, and reads only those in full, the rest every 30 minutes.
+  - With under 10% of those points left it stops reading until they reset, says how many PRs wait and until when, and tells ROUTE once.
+
 ## v1.0.48 (2026-12-25)
 
 ### Added

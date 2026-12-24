@@ -22,8 +22,10 @@ A PR that a lane holds is left out, and counts as new again when that lane is go
 and `sweep` starts no second lane for a PR that has one. It does not read the old sweep's state, because that also
 marks PRs that only WATCH was told about.
 
-Exit 1 when a host or a PR could not be read, after the others were reported. A rate limit is no failure: that account
-is left alone until its back-off ends.
+Exit 1 when a host could not be read, or none of its PRs, after the others were reported. A few unread PRs of a host whose
+others were read fail no run (Q1489): each is counted, and ROUTE and DECIDE hear once about one that could not be read 3
+runs in a row and that no lane has (the PR poller reads those). A rate limit is no failure: that account is left alone
+until its back-off ends.
 State: $FLEET_STATE/pr-sweep/ {finder.json, finder.lock, found.jsonl, found-<utc>.jsonl: one per line sent}.
 """
 import contextlib
@@ -40,17 +42,18 @@ import fleet_mesh as mesh
 import fleet_pr_lanes as lanes
 import fleet_pr_loop as loops
 import fleet_pr_repos as repos
+import fleet_pr_unread as unread
 
 SENDER = "pr-finder"
 KEEP_DAYS = 30
 AGAIN, LATER = 3600, 86400  # seconds from the first report to the second, and between all later ones
 
 
-def _sent(path):
+def _saved(path, field="sent"):
     """{key: {mark, at, times}} of the last run. A missing or damaged file is empty: the pending PRs are then reported once more."""
     try:
         with open(path) as f:
-            got = json.load(f)["sent"]
+            got = json.load(f)[field]
         return got if isinstance(got, dict) else {}
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return {}
@@ -133,7 +136,7 @@ def find_new():
         return 0
     folder = loops.sweep_dir()
     path = os.path.join(folder, "finder.json")
-    sent = _sent(path)
+    sent, unread_before = _saved(path), unread.repair(_saved(path, "unread"))[0]
     found = os.path.join(folder, "found.jsonl")
     r = loops.discover(dict(cfg, tickets=[]), found, ask=False)
     lanes.roster()  # unreadable: stop here, or every PR would look like one without a lane
@@ -167,15 +170,24 @@ def find_new():
         at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         own = loops.write_subset(found, [ev["key"] for ev in fresh], at)  # DECIDE passes each file on only once
         print(mesh.deliver(SENDER, mesh.desk_name(), loops.pending_report(fresh, own, again)))
-    mesh._atomic_write(path, json.dumps({"sent": marks}, indent=1, sort_keys=True) + "\n")
-    _clean(folder)
     limited = {x["host"] for x in r["limited"]}
-    failed = [(h, m) for h, m in r["errors"] if h not in limited]
-    for h, m in failed:
-        print("FAIL %s: %s" % (h, " ".join(str(m).split())[:300]), file=sys.stderr)
+    read = {ev["key"] for ev in r["evals"]}
+    down = r["down"]
+    failing = {key: why for _host, key, why in r["failures"] if key not in read and not _taken(rows, key)}
+    partly = bool(down or limited or r["backoff"])  # the hosts that were not read say nothing about their PRs
+    counts = unread.count(unread_before, failing, lambda key: partly and key not in read)
+
+    def save():
+        mesh._atomic_write(path, json.dumps({"sent": marks, "unread": counts}, indent=1, sort_keys=True) + "\n")
+    save()  # before the unread PRs are told, so a kill in between repeats no PR-SWEEP line
+    told = unread.tell(SENDER, counts)
+    save()
+    _clean(folder)
+    for h, why in down + [(h, "%s: %s" % (key, why)) for h, key, why in r["failures"]]:
+        print("FAIL %s: %s" % (h, why), file=sys.stderr)
     print("OK %d open, %d waiting without a lane, %d reported, %d not read, %d hosts in back-off" % (
-        len(r["evals"]), waiting, len(fresh), len(failed), len(limited) + len(r["backoff"])))
-    return 1 if failed else 0
+        len(r["evals"]), waiting, len(fresh), len(down) + len(r["failures"]), len(limited) + len(r["backoff"])))
+    return 1 if down or not told else 0
 
 
 def _clean(folder):
