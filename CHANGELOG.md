@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet help stopping`: one page that compares every way to stop or quiet the fleet: what each command closes, whether it compacts first, whether conversations are kept, what still wakes a session, how to undo it and who may run it, after "I want to..." rows for the common cases. The README carries the same table. A test fails when a listed command goes away or a new stopping command has no row (refs #1074).
+
 ## v1.0.47 (2026-12-24)
 
 ### Added

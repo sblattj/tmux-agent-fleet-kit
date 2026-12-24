@@ -1109,6 +1109,49 @@ fleet burn-pane --json          # the data the frame is drawn from; null is unkn
 
 Any other key does nothing; Ctrl-Z, Ctrl-\\ and Ctrl-S come in as plain bytes, so they can't suspend, kill or freeze the pane. The terminal mode is put back however the pane ends (quit, SIGTERM, SIGHUP). Output to a pipe takes no keys and is cut to the pane's height as before.
 
+## Stopping or quieting the fleet (`fleet help stopping`)
+
+`fleet help stopping` prints this comparison in a terminal.
+
+<!-- fleet help stopping: start (written by python3 lib/fleet_stop_help.py --readme) -->
+
+A lane or desk is one agent session. "You" means a shell of your own; ROUTE is the desk that starts and stops lanes. A held message waits in the lane's inbox. NAME stands for a lane, such as fix-login.
+
+| I want to ... | Do this |
+|---|---|
+| close the laptop for a while | Run `fleet pause`, close the lid once it says SAFE, run `fleet resume` when you are back. Nothing is closed. NOT SAFE names what still runs, and the fleet stays paused. |
+| restart the computer, or shut it down for the night | Run `fleet prepare-restart`, restart once it says it is done, then `fleet restore`. |
+| save tokens overnight with the computer left on | Run `fleet night on`, and `fleet night off` in the morning. Your own working lanes keep running. |
+| stop everything from starting a turn, without closing anything | Run `fleet pause`. `fleet resume` ends it. |
+| stop one lane now | Run `fleet stop fix-login`. `fleet reopen fix-login` brings it back. A message to it brings it back too. |
+| put one finished lane away and keep its conversation small | Run `fleet park fix-login`. It compacts first. |
+| turn one desk off until I say otherwise | Run `fleet desks off OUTBOX`, later `fleet desks on OUTBOX`. Messages wait; nothing brings it back by itself. |
+| remove a lane for good | Run `fleet forget fix-login`, after `fleet stop fix-login`. |
+
+| Command | Closes | Compacts first? | Conversations kept? | What still wakes a session | How to undo it | Who may run it |
+|---|---|---|---|---|---|---|
+| `fleet stop NAME` | that lane or desk: its pane, what it started, and its side runs (`--keep-sides` keeps those) | no | yes | a message to it; `fleet restore` for a desk, or for a worker whose goal is still active; `fleet desks up` for a desk | `fleet reopen NAME` | you or ROUTE |
+| `fleet park NAME` | that lane or desk. ROUTE and DECIDE are never parked unless turned off; other desks only with `idle_park` set | yes (`--no-compact` skips it; an ACP lane has none). If the compact fails, the lane stays up | yes | a message to it; a desk parked for being idle also wakes on its own scheduled wake-ups | `fleet reopen NAME` | you or ROUTE |
+| `fleet desks off DESK` | one desk (`--yes` for ROUTE or DECIDE) | yes; if the compact fails it is closed without it | yes, but an OpenCode desk with no known session, or a large Claude desk under cost mode, comes back fresh | nothing: messages are held, and restore and `desks up` leave it down | `fleet desks on DESK` | you or ROUTE |
+| `fleet night on` | the night desks (OUTBOX unless `night_desks` says otherwise) and idle PR-loop lanes; stops the automatic checks of WATCH, LEARN and LISTEN | yes; a lane whose compact fails stays up | yes (a large Claude one may come back fresh under cost mode) | every other lane and desk as before, and the timer jobs. Messages to what night closed are held | `fleet night off` | you or ROUTE |
+| `fleet pause` | nothing. It waits for running work, then says SAFE or NOT SAFE | no | yes | messages are held, timers and the start at sign-in start nothing. A CLI's own scheduled wake, or its background command finishing, can still start a turn | `fleet resume` | you or ROUTE |
+| `fleet prepare-restart` | every running lane and desk, the timer jobs and the relay agent. The tmux server stays. NOT SAFE closes nothing | no (it writes a handoff for each) | yes | nothing, also after a restart, until `fleet restore`. With `fleet login-start on`, signing in runs that | `fleet restore` | you or ROUTE |
+| `fleet schedule stop` | the timer jobs. Lanes and desks stay up | no | yes | messages, and a `fleet tick` run by ROUTE. The jobs stay off until started | `fleet schedule start` | you or ROUTE |
+| `fleet auto off` | nothing. Stops the automatic checks of WATCH, LEARN and LISTEN (`off kiro-usage` for that job) | no | yes | messages and timer wake-ups; the desks stay up | `fleet auto on` | any session, or you |
+| `fleet cost-mode on` | nothing at once. Some desks are then parked after 10 to 15 idle minutes, and automatic checks stop | yes, when a desk is parked | mostly: a Claude lane over 120k tokens reopens fresh from its handoff, unless it works on an active goal | messages, and INBOX's scheduled checks | `fleet cost-mode off` (parked desks stay parked until a message) | any session, or you |
+| `fleet cleanup --apply` | quiet workers with no goal, idle desks and stalled probes; marks lanes whose pane is gone (stopped ones too) as parked; removes old finished lanes from the list | yes, except probes | yes for parked lanes; a removed lane's conversation is no longer listed | a message to a parked lane; nothing for a removed one | `fleet reopen NAME` for a parked lane; a removed one cannot be undone (its records are archived) | you or ROUTE |
+| `fleet retire NAME` | nothing: marks a parked or stopped worker as done (`--why TEXT`) | no | yes | a message to it; restore leaves it down | `fleet reopen NAME` | you or ROUTE |
+| `fleet forget NAME` | nothing: takes the lane off the list and archives its records. Stop it first: `--force` leaves it running | no | no: the kit can no longer resume it | no message reaches it | no command | you or ROUTE |
+| `fleet acp NAME stop` | the agent of an ACP lane only (no tmux pane); its side runs stay | no | yes | a message to it; restore; the start at sign-in for a desk | `fleet reopen NAME` | you or ROUTE |
+| `fleet desks restart DESK` | one desk, once it is idle, and starts it again | no | yes | it is running again | nothing to undo; if it fails: `fleet desks up --only DESK --resume` | that desk itself, ROUTE or you |
+| `fleet tmux-socket restart --apply` | the whole tmux server, with every lane and desk on it, then brings them back | no | mostly: under cost mode, or a PR list lane, one may start fresh | messages wait while it runs | if it stops half way: `fleet restore` | only you, from a terminal outside tmux |
+| `fleet relay stop` | the link to other fleets. Your lanes are not touched | no | yes | everything on this computer | `fleet relay start` | any session, or you |
+| `fleet login-start off` | nothing: the fleet no longer starts when you sign in | no | yes | what already runs | `fleet login-start on` | you or ROUTE |
+
+A setting can park idle desks by itself: `[idle_park]` in roles.toml. It compacts first and a message wakes the desk again.
+
+<!-- fleet help stopping: end -->
+
 ## Pause the whole fleet (`fleet pause`, `fleet resume`)
 
 Hold everything still, for example before you update something every lane uses:
