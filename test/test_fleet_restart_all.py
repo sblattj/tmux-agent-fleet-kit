@@ -14,6 +14,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lib"))
+import fleet_left_running as left_running  # noqa: E402
 import fleet_restart_all as ra  # noqa: E402
 
 PS = """  100     1 Ss    01:00:00 bash /state/launch/L.sh
@@ -74,7 +75,7 @@ class Commands(unittest.TestCase):
         self.assertEqual(left("  104   101 S     05:00    sleep 400\n", cli="claude"), [])
 
     def test_elapsed(self):
-        self.assertEqual([ra._elapsed(t) for t in ("00:07", "01:02:03", "2-00:00:01")], [7, 3723, 172801])
+        self.assertEqual([left_running._elapsed(t) for t in ("00:07", "01:02:03", "2-00:00:01")], [7, 3723, 172801])
 
 
 class Unreadable(unittest.TestCase):
