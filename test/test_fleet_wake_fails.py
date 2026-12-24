@@ -42,6 +42,7 @@ class Fails(tfs.Sleep):
         rec = dict({"id": "s1", "at": fp.stamp(), "since": time.time() - 60, "by": "human", "pauseId": d["id"], "lanes": {},
                     "snapshot": {}, "bootId": fr.boot_id(), "state": "asleep", "until": time.time() - ago}, **more)
         fs.save(rec)
+        fails.start()
         return rec
 
     def fired(self, n=1, **how):
@@ -62,7 +63,7 @@ class Fails(tfs.Sleep):
         self.assertIn(WHY, self.fired())
         first = self.notices()
         self.assertEqual((1, 1), (len(first), len(self.notices("tmux"))), first)
-        for part in (WHY, "fleet wake", "tries again"):
+        for part in (WHY, "fleet wake"):
             self.assertIn(part, first[0])
             self.assertIn(part, self.notices("tmux")[0])
         self.fired(3)
@@ -125,8 +126,11 @@ class Fails(tfs.Sleep):
                 self.assertEqual(1, fs.waker("s1"))
             self.assertEqual((5, 2), (w.call_count, len(self.notices())))
             fails._mem.clear()
-            self.fired(2)  # a process each minute must not ring each minute
-        self.assertEqual(2, len(self.notices()))
+            for _ in range(3):  # a process each minute must not ring each minute, but one that nobody heard of rings once
+                fails._mem.clear()
+                self.fired()
+        self.assertEqual(3, len(self.notices()))
+        self.assertIn(WHY, self.notices()[2])
 
     def test_a_record_that_cannot_be_read(self):
         """fleet wake can't end that one, so the line names what can."""
@@ -193,8 +197,82 @@ class Fails(tfs.Sleep):
         self.assertIsNone(fails.line())
         self.asleep(ago=3600, waker={"pid": os.getpid(), "start": fp.start_of(os.getpid())})
         self.assertIsNone(fails.line())  # it is still at it
-        self.asleep(ago=3600)
+        rec = self.asleep(ago=3600)
         self.assertRegex(fails.line(), "^WAKE LATE, run: fleet wake. ")
+        me = {"pid": os.getppid(), "start": fp.start_of(os.getppid()), "at": time.time()}
+        fs.save(dict(rec, runner=me))  # a wake at work, started by hand or by the agent
+        self.assertIsNone(fails.line())
+        fs.save(dict(rec, runner=dict(me, at=time.time() - 7200)))  # one that hangs
+        self.assertIn("WAKE LATE", fails.line())
+        fs.save(rec)
+        with self.at_work():
+            self.assertIsNone(fails.line())
+        with mock.patch.object(timer, "ours", return_value=[timer.LABEL + "s1"]):  # the Mac was off: the agent is about to start it
+            self.assertRegex(fails.line(), "It still does, within minutes.*If this line stays, run: fleet wake$")
+
+    def at_work(self):
+        """Another process holds the run lock, as a fleet restore does."""
+        @contextlib.contextmanager
+        def held():
+            os.makedirs(fr.restart_dir(), exist_ok=True)
+            p = subprocess.Popen([sys.executable, "-c", "import fcntl,os,sys\nf=open(sys.argv[1],'a+')\nfcntl.flock(f,2)\n"
+                                  "f.write('fleet restore (pid %d)' % os.getpid()); f.flush(); print('held', flush=True)\n"
+                                  "sys.stdin.read()\nf.truncate(0)", os.path.join(fr.restart_dir(), ".lock")],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            p.stdout.readline()
+            try:
+                yield
+            finally:
+                p.communicate("")
+        return held()
+
+    def test_no_failure_while_another_run_is_at_work(self):
+        """It holds the lock, so this wake could not have it: the fleet comes back all the same."""
+        self.asleep()
+        with self.at_work():
+            self.assertIn("another run is at work", self.fired())
+        self.assertEqual((0, []), (fails.tries("s1"), self.notices()))
+        self.fired()
+        self.assertEqual((1, 1), (fails.tries("s1"), len(self.notices())))
+
+    def test_a_record_that_can_be_read_again_in_time_wakes_as_planned(self):
+        rec = self.asleep(ago=-600)
+        fp.update(wakeAt=rec["until"])
+        with open(fs.record_path(), "w") as fh:
+            fh.write("{")
+        self.assertEqual((0, 0, []), (self.agent_starts(), fails.tries("s1"), self.notices()))
+        self.assertGreater(fs.due("s1")["until"], time.time())
+        fs.save(dict(rec, until="soon"))  # a time that is none
+        self.assertGreater(fs.due("s1")["until"], time.time())
+        fs.save(dict(rec, until=time.time() - 1))
+        self.assertEqual(1, self.agent_starts())
+
+    def test_it_promises_another_try_only_while_something_is_left_to_do_it(self):
+        self.asleep()
+        self.fired()
+        self.assertIn("Nothing is left that tries again", fails.line())
+        with mock.patch.object(timer, "ours", return_value=[timer.LABEL + "s1"]):
+            self.assertIn("It tries again by itself", fails.line())
+
+    def test_the_waiting_process_ends_when_only_the_end_of_a_wake_fails(self):
+        """The pause is gone and the record can't be closed: the lanes are awake, so no notice."""
+        self.asleep()
+
+        def lifted(fired=None):
+            fp.lift()
+            fs.save(dict(fs.read_record(), state="waking"))
+            raise OSError(WHY)
+        with mock.patch.object(fs, "wake", side_effect=lifted) as w, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(1, fs.waker("s1"))
+        self.assertEqual((5, [], None), (w.call_count, self.notices(), fails.line()))
+
+    def test_a_count_with_odd_fields(self):
+        d = fp.read() or self.asleep() and fp.read()
+        for odd in ({}, {"why": 5}, {"told": 7}, {"told": [[1]]}, {"run": None}, {"at": {}}, {"tries": "x"}):
+            fp._write_json(fails.path(), dict({"id": "s1", "pauseId": d["id"], "tries": 2}, **odd))
+            self.assertEqual(0 if odd.get("tries") else 2, fails.tries("s1"))
+            fails.tell("s1")
+            self.assertEqual("tries" in odd, fails.line() is None, odd)
 
     def test_text_from_a_failure_is_shown_as_it_is(self):
         """tmux runs #(...) in a message, and AppleScript text could end its quotes."""
@@ -250,6 +328,27 @@ class Named(tfs.Sleep):
                                           "lanes": sorted(fr.snapshot().values(), key=lambda x: x["name"])})
         code, out = self.fleet("restore")
         self.assertEqual((0, 1), (code, len(self.named(out))), out)
+
+    def test_named_once_after_a_computer_restart_and_in_the_status(self):
+        self.down()
+        self.box.patch("wait-lane", idleParked=True)  # no restore starts it
+        fs.save(dict(self.record(), bootId="older"))
+        self.box.tmux("new-window", "-d", "sleep 1000")
+        self.box.tmux("kill-window", "-t", self.pane("up-lane"))
+        out = io.StringIO()
+
+        def back(*args, **kw):  # what the end of a restore does
+            fs.tell_before_lift()
+            os.unlink(fp.record_path())
+            fp.lift()
+            return 0
+        with mock.patch.object(fr, "fleet", back), contextlib.redirect_stdout(out):
+            self.assertEqual(0, fs.wake(), out.getvalue())
+        self.assertEqual(1, out.getvalue().count("wait-lane"), out.getvalue())
+        self.assertEqual(1, len(self.named(out.getvalue())), out.getvalue())
+        self.assertEqual(1, len(self.named(self.fleet("sleep", "--status")[1])))
+        self.ready("wait-lane")
+        self.assertEqual([], self.named(self.fleet("sleep", "--status")[1]))
 
     def test_a_lane_that_runs_again_is_not_named(self):
         self.down()

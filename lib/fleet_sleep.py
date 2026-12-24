@@ -83,6 +83,8 @@ def _read(p):
             d = json.load(f)
         if not isinstance(d, dict) or not isinstance(d.get("id"), str) or not isinstance(d.get("lanes"), dict):
             raise ValueError("expected an object with id and lanes")
+        if not isinstance(d.get("until") or 0, (int, float)):
+            raise ValueError("until is no time")
         return d
     except FileNotFoundError:
         return None
@@ -585,7 +587,7 @@ def begin(a, me):
         d = fp.read()
         if d is None or d.get("phase") == "waking":
             raise SystemExit(cut if d else "FAIL the pause was ended meanwhile: run fleet sleep again")
-        d.update(phase="sleeping", runner=runner)
+        d.update(phase="sleeping", runner=runner, **({"wakeAt": a.until} if a.until else {}))
         fp.write(d)
     rec = read_record()
     if rec and not is_ours(rec, d):
@@ -600,7 +602,7 @@ def begin(a, me):
         rec["until"] = a.until
     save(rec)
     if a.until:
-        fails.clear()
+        fails.start()
     return rec
 
 
@@ -792,12 +794,13 @@ def forget_told(rec):
     import fleet_mesh as mesh
     facts = {f["name"]: f for f in fp._facts()}
     down, roster = {n for n, f in facts.items() if not f.get("paneAlive")}, mesh.load_roster()
+    rec["goalWaits"] = {}
     with fp.held_lock():
         d = fp.read()
-        if d and not d.get("damaged"):
+        ok = d and not d.get("damaged")
+        if ok:
             fp.write(dict(d, notTold=sorted(down - set(fp.held()))))
-        rec["goalWaits"] = {}
-        for n in sorted((down & fp.goals_wait()) - set(fp.held())):
+        for n in sorted((down & fp.goals_wait()) - set(fp.held()) - set(rec.get("noReturn") or ())) if ok else ():
             if (roster.get(n) or {}).get("status") in ("live", "parked"):
                 held = mesh.hold_reason(n, roster[n])
                 rec["goalWaits"][n] = ("%s; its goal waits for the resume: after that a message from ROUTE starts it" % held if held else
@@ -805,11 +808,19 @@ def forget_told(rec):
     save(rec)
 
 
-def say_goal_waits(rec):
-    up = {f["name"] for f in fp._facts() if f.get("paneAlive")} if rec.get("goalWaits") else ()
-    for n, why in sorted((rec.get("goalWaits") or {}).items()):
-        if n not in up:
-            say("  not started: %s" % why)
+def left_down(rec, only=("goalWaits", "lost", "stay", "noReturn")):
+    """One line for each lane the wake left down and that is still down, with why."""
+    text = {"goalWaits": "not started: %s", "stay": "not started: %s", "noReturn": "WARN not brought back: %s. Launch it anew",
+            "lost": "WARN %s"}
+    if not any(rec.get(k) for k in only):
+        return []
+    seen, out = {f["name"] for f in fp._facts() if f.get("paneAlive")}, []
+    for k in only:
+        for n, why in sorted((rec.get(k) or {}).items()):
+            if n not in seen:
+                seen.add(n)
+                out.append("  " + text[k] % why)
+    return out
 
 
 def tell_stopped(rec, coming=()):
@@ -848,7 +859,8 @@ def tell_before_lift():
     if rec and holds(rec, fp.read()):
         forget_told(rec)
         tell_stopped(rec)
-        say_goal_waits(rec)
+        for ln in () if (rec.get("runner") or {}).get("restores") else left_down(rec, ("goalWaits",)):
+            say(ln)  # a fleet wake that runs this restore says so itself
 
 
 def no_record():
@@ -895,7 +907,8 @@ def wake(fired=None):
             return 0
         if rec.get("state") != "waking":
             rec.update(state="waking", wake={"at": fp.stamp(), "by": "the timer" if fired else fp.who()})
-            save(rec)
+        rec["runner"] = {"pid": os.getpid(), "start": fp.start_of(os.getpid()), "at": time.time()}
+        save(rec)
         say("== fleet wake %s, by %s" % (fp.stamp(), rec["wake"]["by"]))
         step("claimed")
         held = holds(rec, fp.read())
@@ -909,6 +922,10 @@ def wake(fired=None):
             save(rec)
             fp._write_json(fp.record_path(), back)
         restarted = restarted or there
+        if held:
+            rec["lost"] = {} if restarted else {n: "%s does not run any more: fleet reopen %s" % (n, n) for n in lost}
+        rec["runner"]["restores"] = restarted
+        save(rec)
         if restarted and not rec.get("restart"):
             stay = stays_down({f["name"]: f for f in fp._facts()})
             rec.update(restart=True, stay={n: stay[n] for n in live(rec.get("snapshot") or {}) if n in stay})
@@ -919,6 +936,11 @@ def wake(fired=None):
     if restarted:
         say("the lanes are gone (a computer restart?): bringing them back first")
         fr.fleet("restore")
+        with alone_at_last():
+            now_ = read_record()
+            if now_ and now_["id"] == rec["id"] and (now_.get("runner") or {}).get("pid") == os.getpid():
+                now_["runner"]["restores"] = False  # a restore by hand after this one says it
+                save(now_)
         if os.path.lexists(fp.record_path()):
             say("FAIL the fleet is not all back; it stays paused. Fix what fleet restore names, then run fleet wake again")
             return 1
@@ -940,15 +962,8 @@ def wake(fired=None):
                 say("  " + ln)
         step("pointed")
         after(rec)
-        say_goal_waits(rec)
-        named = set(rec.get("goalWaits") or ())
-        for n in sorted(set(lost) - named) if not restarted else ():
-            say("  WARN %s does not run any more: fleet reopen %s" % (n, n))
-        for n, why in sorted((rec.get("stay") or {}).items()):
-            if n not in named:
-                say("  not started: %s" % why)
-        for _, why in sorted((rec.get("noReturn") or {}).items()):
-            say("  WARN not brought back: %s. Launch it anew" % why)
+        for ln in left_down(rec):
+            say(ln)
         close(rec, "awake")
     if other is not None:
         say("The sleep is over, but the fleet is still paused (%s): fleet resume ends that" % fp.describe(other))
@@ -991,9 +1006,9 @@ def after(rec):
 
 
 def timed(sid, stays=False):
-    """The wake when its time has come. One that fails is counted and the human hears of it (fleet_wake_fails). STAYS: as
-    there. 0 when it is done or nothing was to be done."""
-    run = "fleet wake"
+    """The wake when its time has come. One that fails is counted and the human hears of it (fleet_wake_fails), unless
+    another run is at work: that one may well do it. STAYS: as there. 0 when it is done or nothing was to be done."""
+    run, rec = "fleet wake", None
     try:
         if wake(fired=sid) == 0:
             return 0
@@ -1006,9 +1021,25 @@ def timed(sid, stays=False):
         why, run = str(e), "fleet resume"
     except (SystemExit, Exception) as e:  # noqa: BLE001  the next try may do it
         why = str(e) or type(e).__name__
+    with contextlib.suppress(fr.Damaged):
+        rec = read_record()
+    if fails.busy(rec):
+        say("the timed wake could not go on while another run is at work (%s)" % why)
+        return 1
     say("WARN the timed wake failed: %s" % why)
     fails.note(sid, why, run, stays)
     return 1
+
+
+def due(sid):
+    """asleep() for a timer. A record that can't be read is waited out: the pause has the time too, and the wake that comes
+    then says so if it still can't be read."""
+    try:
+        return asleep()
+    except fr.Damaged:
+        d = fp.read()
+        at = (d or {}).get("wakeAt")
+        return d and {"id": sid, "until": at if isinstance(at, (int, float)) else 1}
 
 
 def waker(sid):
@@ -1016,10 +1047,7 @@ def waker(sid):
     poll = fp._float("FLEET_SLEEP_TIMER_POLL", 20.0)
     while fails.tries(sid) < fails.TRIES:
         while True:
-            try:
-                rec = asleep()
-            except fr.Damaged:
-                break  # timed() says so
+            rec = due(sid)
             if rec is None or rec["id"] != sid or not rec.get("until"):
                 return 0
             rest = rec["until"] - time.time()
@@ -1042,10 +1070,7 @@ def at_work():
 
 def agent(sid):
     """What the LaunchAgent runs once a minute. The wake runs in a process of its own: removing the agent ends this one."""
-    try:
-        rec = asleep()
-    except fr.Damaged:
-        rec = {"id": sid, "until": 1}  # the wake it starts says so, and no more of them once it gave up
+    rec = due(sid)
     if rec is None or rec["id"] != sid:
         if tidy_stale(own=sid):  # else it looks again in a minute: what was stopped may not be told yet
             timer.drop_agents(but=rec and rec["id"], own=sid)
@@ -1135,6 +1160,8 @@ def status(as_json):
                                                  "unknown" if u["tokens"] is None else cl.tokens(u["tokens"]), why))
         for w in () if closed else x.get("wakers") or ():
             say("    can still wake it: %s" % w)
+    for ln in left_down(rec) if closed else ():
+        say(ln)
     n = len(fp.held())
     if n and not closed:
         say("messages wait for %d session(s)" % n)
