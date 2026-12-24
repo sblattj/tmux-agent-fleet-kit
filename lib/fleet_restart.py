@@ -149,12 +149,15 @@ def boot_id():
 # ---------------------------------------------------------------- what the fleet is
 
 def _panes(mesh):
-    """pane id -> (window index, window name, layout). Empty with no tmux server."""
+    """pane id -> (window index, window name, layout). Empty with no tmux server. A window linked into another session
+    has another index there: the fleet session's row wins."""
     out, text = {}, ""
+    session = os.environ.get("FLEET_TMUX_SESSION") or "fleet"
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        text = fp._lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{pane_id}\t#{window_index}\t#{window_layout}\t#{window_name}"), timeout=15)
-    for ln in text.splitlines():
-        a = ln.split("\t", 3)
+        text = fp._lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{session_name}\t#{pane_id}\t#{window_index}\t#{window_layout}\t#{window_name}"),
+                         timeout=15)
+    for ln in sorted(text.splitlines(), key=lambda ln: ln.split("\t", 1)[0] == session):
+        a = ln.split("\t", 4)[1:]
         if len(a) == 4 and a[1].isdigit():
             out[a[0]] = (int(a[1]), a[3], a[2])
     return out

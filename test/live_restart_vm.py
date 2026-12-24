@@ -108,6 +108,16 @@ def arrivals(path, note):
     return sum(("Test %s:" % note) in t for e in entries(path) if e.get("type") == "user" for t in blocks(e, "tool_result"))
 
 
+def goal_marks(path, start):
+    """goal lines written from transcript entry `start` on: the goal typed again, or its stop hook judging a turn."""
+    # not a failed goal, and not a bare `sentinel` line: compaction writes those
+    return sum((e.get("attachment") or {}).get("type") == "goal_status" and e["attachment"].get("met") is False
+               and not e["attachment"].get("failed") and not e["attachment"].get("sentinel")
+               or e.get("type") == "user" and any(t.startswith(("<local-command-stdout>Goal set:", "Stop hook feedback:"))
+                                                  for t in blocks(e, "text"))
+               for e in entries(path)[start:])
+
+
 def procs(sid):
     """pids of the claude processes on this session."""
     out = subprocess.run(["ps", "-eo", "pid=,comm=,args="], stdout=subprocess.PIPE, universal_newlines=True).stdout
@@ -209,6 +219,7 @@ def before(run):
     for n in ALL:
         check("%s took the word" % n, ask(n, sids[n], "Remember this code word for later: %s. Reply with exactly: GOT %s"
                                           % (words[n], n), "GOT " + n))
+    check("desks up dropped the placeholder window", "home" not in windows(), windows())
     check("the goal is active before", wait("an active goal", lambda: goal_now() == "active", 120), goal_now())
     order = windows()
     paths = {n: transcript(sids[n]) for n in ALL}
@@ -226,7 +237,7 @@ def before(run):
         notes[n] = "note-%s-%s" % (n, tag)
         check("message to stopped %s" % n, fleet("send", n, "Test %s: reply with exactly SEEN-%s" % (notes[n], notes[n]))[0] == 0)
     with open(os.path.join(KEEP, run + ".json"), "w") as f:
-        json.dump({"began": began, "sids": sids, "words": words, "order": order, "paths": paths, "notes": notes,
+        json.dump({"mark": len(entries(paths["GOALL"])), "began": began, "sids": sids, "words": words, "order": order, "paths": paths, "notes": notes,
                    "sizes": {n: os.path.getsize(p) for n, p in paths.items() if p},
                    "took": {"desks up": round(took_up), "prepare-restart": round(took)}}, f)
 
@@ -277,12 +288,15 @@ def after(run):
         check("%s is on the same session" % n, (now.get(n) or {}).get("session_id") == sids[n],
               "%s, was %s" % ((now.get(n) or {}).get("session_id"), sids[n]))
         check("%s runs once" % n, len(procs(sids[n])) == 1, procs(sids[n]))
+    check("no placeholder window is left", "home" not in windows(), windows())
     check("windows are in order", windows() == s["order"], "%s, was %s" % (windows(), s["order"]))
     check("the goal is active again", wait("an active goal", lambda: goal_now() == "active", 240), goal_now())
+    # the state above can come from a line written before the restart: ask for a new one, before anything is typed
+    check("GOALL's goal runs again", wait("a goal line", lambda: goal_marks(s["paths"]["GOALL"], s["mark"]) > 0, 240))
     for n, note in s["notes"].items():
         path = s["paths"][n]
         check("%s got the message" % n, wait("%s to read %s" % (n, note), lambda: arrivals(path, note) > 0, 300))
-    time.sleep(60)  # a second delivery would show up as a second read
+    time.sleep(60)  # time for a late second read or answer to show up
     for n, note in s["notes"].items():
         path = s["paths"][n]
         read, answers = arrivals(path, note), sum("SEEN-" + note in r for r in replies(path))

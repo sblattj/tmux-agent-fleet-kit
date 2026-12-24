@@ -747,7 +747,7 @@ drop_placeholder() { # the marked `home` window a desk launch opened the session
     parents=$(ps -A -o ppid=) || continue
     # keep it when it runs something; awk reads it all, so pipefail sees no SIGPIPE
     printf '%s\n' "$parents" | awk -v p="$pid" '$1 == p { n++ } END { exit n > 0 }' || continue
-    case ${cmd#-} in sh|bash|zsh|fish|dash|ksh) ;; *) continue ;; esac
+    case ${cmd#-} in sh|bash|zsh|fish|dash|ksh|tcsh|csh) ;; *) continue ;; esac
     [ "$(tm list-windows -t "=$SESSION" -F x | wc -l | tr -d ' ')" -gt 1 ] || continue
     tm kill-window -t "$wid" 2>/dev/null || true
   done < <(tm list-windows -t "=$SESSION" -F '#{window_id} #{window_panes} #{?@fleet_placeholder,1,0} #{window_active_clients} #{window_linked} #{window_activity} #{session_created} #{pane_pid} #{pane_current_command} #{window_name}' 2>/dev/null)
@@ -1184,8 +1184,8 @@ rgb_desks
 mouse_desks
 
 # fleet launch opened the session with a `home` window; drop it once the desk windows exist (issue #1075: also the one
-# a killed run left behind). A session this run made has it for sure; a later run drops only a marked, idle one
-if [ "$created" = 1 ] && [ "$dry" = 0 ]; then tm kill-window -t "=$SESSION:home" 2>/dev/null || true; fi
+# a killed run left behind). Only a marked, unwatched, idle one goes, in the run that made the session too: a restore
+# after a reboot takes a while, and someone may be working in that window by then
 [ "$dry" = 1 ] || drop_placeholder
 
 # deskA always sits at window index 0, deskB at 1 and deskC at 2 (lanes open at 3 and up, see fleet launch); the human's
