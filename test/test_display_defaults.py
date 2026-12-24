@@ -7,7 +7,7 @@
 
 Every tmux server here is a private one on its own -L socket, or the default socket under a mktemp TMUX_TMPDIR (the
 shared-server case). They start with no -f, so they read this test's own ~/.tmux.conf, which says `mouse on`.
-Lanes run the stub claude. Run: python3 -m unittest test/test_display_defaults.py
+Lanes run stub claudes that end with their terminal. Run: python3 -m unittest test/test_display_defaults.py
 """
 import json
 import os
@@ -46,11 +46,15 @@ class Base(unittest.TestCase):
             os.makedirs(os.path.join(self.tmp, d))
         with open(os.path.join(self.tmp, "home", ".tmux.conf"), "w") as f:
             f.write("set -g mouse on\n")
+        stub = os.path.join(self.tmp, "claude-stub")  # test/stubs/claude sleeps 300 s after its terminal is gone
+        with open(stub, "w") as f:
+            f.write('#!/bin/sh\n[ "$1" != --version ] || { echo "2.1.358 (Claude Code)"; exit; }\nexec cat\n')
+        os.chmod(stub, 0o755)
         env.update(HOME=os.path.join(self.tmp, "home"), TMUX_TMPDIR=self.tmuxdir,
                    FLEET_CONFIG_DIR=os.path.join(self.tmp, "config"), FLEET_STATE=os.path.join(self.tmp, "state"),
                    FLEET_CLAUDE_HOME=os.path.join(self.tmp, "claude"), FLEET_DIR=os.path.join(self.tmp, "work"),
                    FLEET_CLAUDE_MANAGED_DIRS=os.path.join(self.tmp, "managed"), FLEET_UI_PAGES="off",
-                   FLEET_CLAUDE_BIN=os.path.join(ROOT, "test", "stubs", "claude"), FLEET_NO_DESKS="1",
+                   FLEET_CLAUDE_BIN=stub, FLEET_NO_DESKS="1",
                    FLEET_TMUX_SOCKET=self.sock, FLEET_TMUX_SESSION="ddfleet", PYTHONDONTWRITEBYTECODE="1")
         self.env = env
         self.prompt = os.path.join(self.tmp, "prompt.txt")
@@ -64,9 +68,18 @@ class Base(unittest.TestCase):
             with mock.patch.dict(os.environ, {"TMUX_TMPDIR": self.tmuxdir}):
                 os.environ.pop("TMUX", None)
                 kill_own_tmux(self.sock, "default")
+            end = time.time() + 5  # the lanes' stubs end with their terminal: none outlives its test
+            while (left := self.running()) and time.time() < end:
+                time.sleep(0.1)
+            self.assertEqual(left, [], "left running")
         finally:
             shutil.rmtree(self.tmp, ignore_errors=True)
             shutil.rmtree(self.tmuxdir, ignore_errors=True)
+
+    def running(self):
+        """The processes whose command line names this test's own temp dir."""
+        rows = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True).stdout.splitlines()
+        return [r.strip()[:300] for r in rows if os.path.basename(self.tmp) in r]
 
     def roles(self, text):
         with open(os.path.join(self.tmp, "config", "roles.toml"), "w") as f:
