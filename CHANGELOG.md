@@ -4,10 +4,10 @@
 
 ### Added
 
-- Every Claude lane and desk the kit launches, resumes, reopens or restarts runs in Claude Code's fullscreen mode, whatever your own Claude settings say (fixes #1071). Lanes that already run change at their next start.
+- Every Claude lane and desk the kit launches in tmux, resumes, reopens or restarts runs in Claude Code's fullscreen mode, whatever your own Claude settings say (fixes #1071). Lanes that already run change at their next start.
   - Off for the whole box: roles.toml `claude_fullscreen = "off"`. Off for one lane: `--env CLAUDE_CODE_NO_FLICKER=0`.
   - A Claude that dies while it starts in fullscreen is started once more on the normal screen, with a `WARN`. The next launch tries fullscreen again.
-- tmux's `mouse` option is off on the fleet's own tmux server, over your tmux.conf (refs #1071). It is set when the kit starts the server and by every `fleet desks up`. roles.toml `tmux_mouse` takes `off`, `on` or `keep`. No other tmux server is changed.
+- tmux's `mouse` option is off on the fleet's own tmux server, over your tmux.conf (refs #1071). It is set when the kit starts the fleet session and by every `fleet desks up`. roles.toml `tmux_mouse` takes `off`, `on` or `keep`. No other tmux server is changed.
 
 ### Fixed
 

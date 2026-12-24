@@ -38,7 +38,7 @@ def apply(server, want, dry=False):
         return "tmux mouse left alone (roles.toml tmux_mouse)"
     if not server.live():
         return "tmux mouse: no fleet tmux server running; nothing to do"
-    if not server.socket:
+    if server.socket in (None, "", "default"):  # `tmux -L default` is the shared server too
         return ("tmux mouse not set: the fleet shares your default tmux server, where it would reach your other "
                 "sessions too (set FLEET_TMUX_SOCKET for a fleet server of its own)")
     step = ["set-option", "-g", "mouse", want]

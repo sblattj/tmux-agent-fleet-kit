@@ -2762,7 +2762,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   tmux claude lane's `launch/<lane>.settings.json` env block has `CLAUDE_CODE_NO_FLICKER` `1`,
   `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN` `0` and `CLAUDE_CODE_DISABLE_MOUSE` `0`; an `--env` of the same name wins and is
   kept in launch.json. Off: none of the three. With the first two at those values and the start proof on,
-  `launch/<lane>.fs-start` exists until the proof ends; while it does, a Claude that exits with any code but 0, 129, 130
+  `launch/<lane>.fs-start` (the launcher's pid) exists until the proof ends; while it does, that pid lives and the file
+  is under 15 minutes old, a Claude that exits with any code but 0, 129, 130
   or 143 is started once more by the lane's script with `NO_FLICKER` `0` and `DISABLE_ALTERNATE_SCREEN` `1`, on the same
   session (`--resume` when the transcript has a user or assistant row; one with neither is renamed to
   `<sid>.jsonl.start-died` and `--session-id` used again), and
@@ -2771,7 +2772,7 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   frame; dead: FAIL, exit 1.
 - tmux mouse (#1071, lib/fleet_tmux_mouse.py `apply [--dry-run]`, `status`): roles.toml top level `tmux_mouse` = `off` (kit
   default) | `on` | `keep`. `set-option -g mouse off|on` on the fleet's own server (`FLEET_TMUX_SOCKET`), by the launch that
-  starts it and by every `fleet desks up`. Without `FLEET_TMUX_SOCKET` (shared default server), with `keep`, or with no
+  starts the fleet session and by every `fleet desks up`. Without `FLEET_TMUX_SOCKET` or with `default` (shared default server), with `keep`, or with no
   server running, nothing is set and `apply` says so. A failure is a WARN line, never a failed launch.
 - tmux RGB (#855, lib/fleet_tmux_rgb.py `apply [--dry-run] [--want on|off]`, `status`): roles.toml top level `tmux_rgb` =
   `off` (kit default) | `on`. `fleet desks up` runs `apply` after the Ctrl+Z step on every run. Only with

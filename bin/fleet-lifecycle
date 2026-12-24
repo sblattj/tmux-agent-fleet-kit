@@ -2404,6 +2404,8 @@ def compact_failures(e, base=False):
                 n += 1
                 err = i.get("error")
                 why = "compaction %s" % ((err.get("name") or "error") if isinstance(err, dict) else err)
+    if cli == "claude":
+        n *= 1000  # issue #1071: in fullscreen old rows scroll out of reach, and must not hide a new transcript record
     pat, pane = COMPACT_FAIL_PANE.get(cli), e.get("pane")
     if pat and pane:
         rc, out = tm("capture-pane", "-p", "-J", "-S", "-", "-t", pane)
@@ -2825,7 +2827,7 @@ cmd_park() {
       res=$(python3 "$HERE/../lib/fleet_mesh.py" type "$pane" /compact "$cli" 2>&1) \
         || die "can't type /compact into $name (${res:-no detail}); not parked, try again once its input box is clear (fleet park $name --no-compact parks without the compact)"
     fi
-    flog "$name compact requested (finished compactions before: $before, failed before: ${fbefore%%$'\t'*})"
+    flog "$name compact requested (finished compactions before: $before, failed before: $((${fbefore%%$'\t'*} / 1000 + ${fbefore%%$'\t'*} % 1000)))"
     # issue #604: each read checks the finished-compaction record first, then a failure the CLI itself reports (its
     # transcript, or a new line on its pane: Kiro writes nothing else), so a refused compact fails now, not after the bound
     poll 'compact_settled "$name"' "$COMPACT_WAIT" "$COMPACT_POLL" \

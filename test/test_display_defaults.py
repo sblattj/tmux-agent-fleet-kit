@@ -11,10 +11,14 @@ Lanes run the stub claude. Run: python3 -m unittest test/test_display_defaults.p
 """
 import json
 import os
+import pathlib
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -203,7 +207,27 @@ class CrashOnStart(Base):
         self.assertNotEqual(rc, 0, out)
         self.assertEqual(starts, ["fullscreen:new", "normal:resume"], out)
         self.assertNotIn("OK dd-crash", out)
-        self.assertIn("CLAUDE_CODE_NO_FLICKER=0", out)
+        self.assertIn("died twice", out)
+
+    def test_a_marker_left_by_a_killed_launcher_starts_nothing(self):
+        """The first prompt must not be sent again when that Claude dies hours later."""
+        gone = subprocess.Popen(["true"]); gone.wait()
+        for name, pid, age in (("dd-crash-gone", gone.pid, 0), ("dd-crash-old", os.getpid(), 3600)):
+            rc, out, starts = self.go("", name=name)
+            self.assertEqual(rc, 0, out)
+            mark = os.path.join(self.tmp, "state", "launch", name + ".fs-start")
+            with open(mark, "w") as f:
+                f.write("%d\n" % pid)
+            os.utime(mark, (time.time() - age,) * 2)
+            with open(os.path.join(self.tmp, "state", "roster.json")) as f:
+                os.kill(json.load(f)[name]["pid"], signal.SIGKILL)
+            log = os.path.join(self.tmp, "state", "log", "fleet.log")
+            end = time.time() + 20
+            while time.time() < end and not re.search(name + " (exited|fullscreen)", pathlib.Path(log).read_text()):
+                time.sleep(0.1)
+            self.assertRegex(pathlib.Path(log).read_text(), name + " exited")
+            with open(os.path.join(self.tmp, "state", "dd-starts")) as f:
+                self.assertEqual(f.read().split(), starts, name)
 
     def test_no_second_start_when_fullscreen_is_off(self):
         rc, out, starts = self.go("all", "--env", "CLAUDE_CODE_NO_FLICKER=0")
@@ -256,6 +280,8 @@ class Mouse(Base):
         self.start(sock="default")
         self.helper("apply")
         self.assertEqual((self.mouse(), self.mouse(sock="default")), ("off", "on"))
+        with mock.patch.dict(self.env, FLEET_TMUX_SOCKET="default"):
+            self.assertIn("not set", self.helper("apply"))
         self.assertIn("not set", self.helper("apply", socket=False))  # a fleet on the shared default server
         self.assertEqual(self.mouse(sock="default"), "on")
 

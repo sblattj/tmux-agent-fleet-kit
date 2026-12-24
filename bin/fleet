@@ -2601,7 +2601,8 @@ fi"
 command -v node >/dev/null 2>&1 || export PATH=\"\$PATH\":$(printf '%q' "$nodedir")"
   fi
   # issue #1071: CLAUDE_CODE_NO_FLICKER=1 also turns off Claude's own way out of a fullscreen start that crashes, so the
-  # lane has one. $name.fs-start is there only until the launcher proved the start: a Claude that died by itself before
+  # lane has one. $name.fs-start holds the launcher's pid and is there only until the launcher proved the start (one
+  # left by a killed launcher counts for nothing: its pid is gone, and after 15 minutes it is too old whoever has it): a Claude that died by itself before
   # that (not a clean exit, not a stop's signal) is started once more on the normal screen, in the same pane. The next
   # launch writes the settings anew and tries fullscreen again. The first Claude has exited by then (it ran in the
   # foreground), and the second one is on the same session. Claude 2.1.358 refuses a --session-id that has a transcript
@@ -2620,7 +2621,7 @@ command -v node >/dev/null 2>&1 || export PATH=\"\$PATH\":$(printf '%q' "$nodedi
     fi"
     fi
     fs_retry=$(cat <<EOF
-if [ -e $q_fs ] && [ "\$rc" != 0 ] && [ "\$rc" != 129 ] && [ "\$rc" != 130 ] && [ "\$rc" != 143 ]; then
+if [ -n "\$(find $q_fs -mmin -15 2>/dev/null)" ] && kill -0 "\$(cat $q_fs)" 2>/dev/null && [ "\$rc" != 0 ] && [ "\$rc" != 129 ] && [ "\$rc" != 130 ] && [ "\$rc" != 143 ]; then
   rm -f $q_fs
   if jq '.env += {CLAUDE_CODE_NO_FLICKER: "0", CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN: "1"}' $q_rset > $q_rset.tmp && mv $q_rset.tmp $q_rset; then
     fl "$name fullscreen start died rc=\$rc, starting on the normal screen"
@@ -2731,7 +2732,7 @@ EOF
 
   rm -f "$ldir/$name.fs-start"
   FS_MARK=
-  if [ "$fsforced" = 1 ] && [ "$noproof" = 0 ]; then FS_MARK=$ldir/$name.fs-start; : > "$FS_MARK"; fi
+  if [ "$fsforced" = 1 ] && [ "$noproof" = 0 ]; then FS_MARK=$ldir/$name.fs-start; echo $$ > "$FS_MARK"; fi
 
   if ! tm has-session -t "=$SESSION" 2>/dev/null; then
     tm_new_pane new-session -d -s "$SESSION" -n home -c "$dir" \
@@ -3035,7 +3036,7 @@ fs_died() { # name: this launch's fullscreen start died and the lane's script tr
 }
 fs_hint() { # name: the end of a failed proof's line when fs_died, else nothing
   fs_died "$1" || return 0
-  printf '%s' '. Claude died in fullscreen and again on the normal screen. To start without fullscreen: --env CLAUDE_CODE_NO_FLICKER=0, or roles.toml claude_fullscreen = "off"'
+  printf '%s' '. Claude died twice, in fullscreen and again on the normal screen, so fullscreen is probably not why'
 }
 claude_stays() { # name sid pane, in proof_claude: issue #1071: a Claude that died drawing its first screen is no OK
   # Claude registers its session within 0.1 s of entering fullscreen (measured), so what the proof saw can come from a
@@ -3052,7 +3053,7 @@ claude_stays() { # name sid pane, in proof_claude: issue #1071: a Claude that di
   if ! kill -0 "$pid" 2>/dev/null; then
     poll 'claude_repid; kill -0 "$pid" 2>/dev/null' "$(min 5 "$PROOF_T")" \
       && { reg=$(claude_home)/sessions/$pid.json; poll 'jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1 || ! kill -0 "$pid" 2>/dev/null' "$PROOF_T" || true; sleep 0.5; kill -0 "$pid" 2>/dev/null; } \
-      || die "claude of $1 (pid $pid) died while starting; its exit code is in $STATE/log/fleet.log, and bash $STATE/launch/$1.sh shows why. On a box where fullscreen can't start: --env CLAUDE_CODE_NO_FLICKER=0, or roles.toml claude_fullscreen = \"off\""
+      || die "claude of $1 (pid $pid) died while starting; its exit code is in $STATE/log/fleet.log, and bash $STATE/launch/$1.sh shows why$(fs_hint "$1")"
   fi
   rm -f "$STATE/launch/$1.fs-start"
   if fs_died "$1"; then
