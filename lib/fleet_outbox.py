@@ -1589,6 +1589,8 @@ def rec_line(m, entry, fl):
         return "hold: delivery unclear; check the chat, then sent N or not sent N in DECIDE"
     if entry.get("held"):  # before the snooze and the approval: neither answers whether it was posted
         return desk.held_line(entry)
+    if entry.get("joined"):
+        return desk.joined_line(entry)
     if es == "snoozed":
         return "wait: snoozed until %s" % snooze.local(entry["snoozedUntil"])
     if es == desk.COMBINE:
@@ -1617,7 +1619,7 @@ def rec_line(m, entry, fl):
     return "hold: waits on DECIDE's card number"
 
 
-def add_recs(rs, more):
+def add_recs(rs, more, d):
     """Put `rec` and `number` on each listed row. `number` is what the human types after send or sent ("3", "3b"), None
     when no card is live or the text may already be posted; lane_row leaves it out. `held`: it may be, so it stays in the
     list while snoozed. Reads only: approvals and outbox.json are loaded once; one that can't
@@ -1634,8 +1636,9 @@ def add_recs(rs, more):
     last = {(row["id"], row.get("version")): row for row in approvals}
     try:
         holds = [] if None in blocked else hand.listed({m["id"]: m for m in rs}, approvals)
+        joined = {} if None in blocked else hand.joined(d, approvals)  # the whole ledger: a joined draft is a dropped one
     except Exception:
-        holds = None
+        holds, joined = None, {}
     for m, x in zip(rs, more):
         x["snoozedUntil"] = snooze.until(m)
         try:
@@ -1644,13 +1647,16 @@ def add_recs(rs, more):
             entry = {"state": "unreadable"}
         if entry:
             desk.put_holds([entry], [h for h in holds or [] if h["id"] == m["id"]] if entry.get("id") else [])
-        x["held"] = bool(entry and entry.get("held")) and m.get("state") in OPEN
+            if entry.get("id"):
+                desk.put_joined([entry], joined)
+        waits = entry and entry.get("joined")
+        x["held"] = bool(entry and entry.get("held") or waits and not waits["sent"]) and m.get("state") in OPEN
         x["rec"] = rec_line(m, entry, x.get("flags") or [])
         if holds is None and m.get("state") in OPEN:  # nothing goes out until the file is right again
             x["rec"] = "hold: holds.json can't be read; see fleet outbox status"
         try:
             known = None not in blocked and m["id"] not in blocked  # can't tell whether its send was used: no number
-            x["number"] = numbers.current_label(m, numbers.last_of(m["id"], m, last)) if known and holds is not None and not x["held"] else None
+            x["number"] = numbers.current_label(m, numbers.last_of(m["id"], m, last)) if known and holds is not None and not x["held"] and not waits else None
         except Exception:
             x["number"] = None
 
@@ -1663,7 +1669,7 @@ def cmd_ll(a):
             d = load_ledger()
             rs = rows(d, a.all)
             more = [living.listed(m, d) for m in rs]
-            add_recs(rs, more)
+            add_recs(rs, more, d)
             print(json.dumps([lane_row(m, x, viewer) for m, x in zip(rs, more)]
                              + [{"id": mid, "state": "damaged", "flags": ["damaged"], "mine": False, "line": "",
                                  "text": None, "rec": DAMAGED_REC} for mid in sorted(d.damaged)], indent=1))
@@ -1676,7 +1682,7 @@ def cmd_ll(a):
             d = load_ledger()
     rs = rows(d, a.all)
     more = [living.listed(m, d) for m in rs]
-    add_recs(rs, more)
+    add_recs(rs, more, d)
     for m, x in zip(rs, more):
         if hides((kind, viewer), m.get("from")):
             x["line"] = ""
@@ -1716,7 +1722,7 @@ def cmd_show(a):
             if a.body or a.version:
                 own_text_only("show", a.id, m.get("from"))
             x = living.listed(m, d)
-            add_recs([m], [x])
+            add_recs([m], [x], d)
             return print_row(lane_row(m, x, viewer[1]), a.json)
     if a.body:
         if not a.version:
@@ -3831,7 +3837,8 @@ def cmd_tell(a):
         raise Fail("tell: only OUTBOX tells DECIDE about a draft")
     note = " ".join((a.note or "").split())
     with Locked():
-        m = get(load_ledger(), a.id)
+        d = load_ledger()
+        m = get(d, a.id)
         check(m, "tell")
         old = numbers.wrong(a.id + " " + note, os.path.dirname(ODIR))
         if old:
@@ -3840,7 +3847,10 @@ def cmd_tell(a):
             unread = desk.unread(load_config(), living.app_of(m), m.get("sendPreview") or {})
         except Fail:
             unread = False
-        text = numbers.line(a.id, m, note, numbers.approvals(os.path.dirname(ODIR)), unread=unread)
+        now = living.listed(m, d)
+        add_recs([m], [now], d)
+        text = numbers.line(a.id, m, note, numbers.approvals(os.path.dirname(ODIR)), unread=unread,
+                            held=now["rec"] if now["held"] else "")
     key = hashlib.sha256(("%s %s" % (a.id, text)).encode()).hexdigest()[:16]
     print("%s\nDECIDE: %s" % (text, desk.tell("OUTBOX", None, text, "outbox-ready-%s-%s" % (a.id, key))))
     return 0

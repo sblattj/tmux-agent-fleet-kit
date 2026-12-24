@@ -540,15 +540,18 @@ def status_and_holds():
             entry = {"id": mid, "number": None, "state": "unreadable"}
         if entry:
             entries.append(entry)
-    holds = []
+    holds, joined = [], {}
     try:
         if None not in blocked:
-            holds = ob.hand.listed({k: {**m, "id": k} for k, m in drafts.items() if m}, approvals)
+            known = {k: {**m, "id": k} for k, m in drafts.items() if m}
+            holds = ob.hand.listed(known, approvals)
+            joined = ob.hand.joined(known, approvals)
     except ob.Fail as e:
         warnings.append(str(e))
     except Exception:  # a damaged draft: the list still comes out
         warnings.append("the holds on texts that may be posted can't be read")
     put_holds(entries, holds)
+    put_joined(entries, joined)
     waits_on(entries, warnings)
     return entries, warnings, holds
 
@@ -561,6 +564,23 @@ def put_holds(entries, holds):
             entry["held"] = kept[entry["id"]]["reason"]
             entry["heldDiffers"] = kept[entry["id"]]["differs"]
             entry["heldLabel"] = next(iter(kept[entry["id"]]["labels"]), None)  # a snooze takes the card, not this (#1054)
+
+
+def put_joined(entries, joined):
+    """Mark each combination that a joined draft keeps from going out. Its own key: what a typed `send N` does reads `held`."""
+    for entry in entries:
+        if entry["id"] in joined and not entry.get("held") and entry.get("state") not in ("sending", "unclear", "sent"):
+            entry["joined"] = joined[entry["id"]]
+
+
+def joined_line(entry):
+    """What the lists say about such a combination: what to do comes first, since a list may cut the end."""
+    j = entry["joined"]
+    if j["sent"]:
+        return "hold: drop it and add the unsent texts as new drafts: joined draft %s was already sent" % j["id"]
+    answer = held_answer({"held": True, "heldLabel": j["label"], "heldDiffers": j["differs"]})
+    return "hold: %s first: joined draft %s may already be posted" % (
+        "%s in DECIDE" % answer if answer else "wait for DECIDE's card", j["id"])
 
 
 def held_answer(entry):
@@ -595,9 +615,12 @@ def waits_on(entries, warnings):
     only the registered live DECIDE desk can make; when the desk session runs in a pane the roster does not register,
     say so and name the repair. The desk check runs once, only when such a draft exists, and fails quiet."""
     name = os.environ.get("FLEET_DECIDE") or "DECIDE"
-    unnumbered = [e for e in entries if e.get("state") == "waiting" and type(e.get("number")) is not int
-                  and not e.get("heldLabel")]
+    unnumbered = [e for e in entries if not e.get("joined") and not held_answer(e) and type(e.get("number")) is not int
+                  and (e.get("state") == "waiting" or e.get("held") and e.get("state") not in ("unclear", "sent"))]
     for e in entries:
+        if e.get("joined"):
+            e["waitsOn"] = joined_line(e)[len("hold: "):]
+            continue
         if held_answer(e):
             e["waitsOn"] = "the human's %s in %s: its text may already be posted" % (held_answer(e), name)
         elif e.get("state") == "waiting" and type(e.get("number")) is int:
@@ -617,7 +640,7 @@ def waits_on(entries, warnings):
     elif state == "down":
         why += "; no live %s session runs (%s). %s" % (name, detail, adoption.way_in(name))
     for e in unnumbered:
-        e["waitsOn"] = why
+        e["waitsOn"] = ("its text may already be posted; " if e.get("held") else "") + why
 
 
 def cmd_status(a):
@@ -677,6 +700,8 @@ def need(entry):
     state = entry.get("state")
     if entry.get("held") and state != "sent":
         return "unclear"
+    if entry.get("joined"):  # its number sends nothing now; one with a sent part is its owner's to redo
+        return None if entry["joined"]["sent"] else "unclear"
     if state == "waiting":
         return "to send" if type(entry.get("number")) is int and not entry.get("unread") else "needs a card"
     if state in ("expired", OLD):

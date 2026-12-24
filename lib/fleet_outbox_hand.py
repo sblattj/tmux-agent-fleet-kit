@@ -787,6 +787,39 @@ def listed(d, journal):
     return out
 
 
+def joined(d, journal):
+    """{draft: what keeps a combination from going out}, for the lists: a joined draft that was sent, or one whose text may
+    be posted. `refuse` decides at the verb; this only says it beforehand."""
+    found = {}
+    rows, journal = everything(d, journal)
+    for m in d.values():
+        try:
+            parts = m.get("mergedFrom") or []
+            if not parts or m.get("state") not in ob.OPEN:
+                continue
+            ids = {p["id"] for p in parts}
+            sent, held = [p["id"] for p in parts if p.get("posted")], []
+            for r in rows:
+                source = d.get(r["id"]) or {}
+                if r["id"] not in ids or not any(same_place(x, place(m)) for x in r["places"]):
+                    continue
+                how = status(r, source, journal)
+                if how == HELD:
+                    held.append(r)
+                elif how == ENDED and (r.get("answer") == SENT or source.get("state") == "sent"
+                                       and source.get("sentBy") in ob.BY_WORD and current(r, source)):
+                    sent.append(r["id"])
+            if sent:
+                found[m["id"]] = {"id": sent[0], "sent": True}
+            elif held:
+                r = held[0]
+                found[m["id"]] = {"id": r["id"], "sent": False, "differs": differs(r, journal),
+                                  "label": next(iter(labels(r, d.get(r["id"]))), None)}
+        except (KeyError, TypeError, AttributeError):  # a damaged row: the other drafts still get their line
+            continue
+    return found
+
+
 # ---- the chat, before a card ------------------------------------------------------------------------------------
 
 def looks_for(rows, d, journal, binding):
