@@ -16,8 +16,10 @@ README_START = "<!-- fleet help stopping: start (written by python3 lib/fleet_st
 README_END = "<!-- fleet help stopping: end -->"
 
 TITLE = "Stopping or quieting the fleet"
-INTRO = ("A lane or desk is one agent session. \"You\" means a shell of your own; ROUTE is the desk that starts and "
-         "stops lanes. A held message waits in the lane's inbox. NAME stands for a lane, such as fix-login.")
+INTRO = ("A lane is one agent session doing a piece of work; a desk is a standing session with a fixed job (ROUTE, "
+         "DECIDE, OUTBOX and others). \"You\" means a shell of your own; ROUTE is the desk that starts and stops lanes. "
+         "To compact is to shrink a conversation to a summary. Side runs are helper sessions a lane started. A held "
+         "message waits in the lane's inbox. NAME stands for a lane, such as fix-login.")
 
 # (what you want, the commands that have a row below, how)
 WANTS = [
@@ -57,13 +59,13 @@ ROWS = [
     _row("fleet stop NAME", ("stop", None, None),
          'that lane or desk: its pane, what it started, and its side runs (`--keep-sides` keeps those)',
          'no',
-         'yes, with the exceptions below. Plain `fleet desks up` starts a stopped desk on a new conversation',
+         'yes, with the exceptions at the end. Plain `fleet desks up` starts a stopped desk on a new conversation',
          'a message to it; `fleet restore` for a desk, or for a worker whose goal is still active. If ROUTE or DECIDE is down, starting a new lane brings the desks up, on new conversations',
          '`fleet reopen NAME`'),
     _row("fleet park NAME", ("park", None, None),
          'that lane or desk, and its side runs (`--keep-sides` keeps those). ROUTE, DECIDE and LISTEN are never parked unless turned off; other desks only when idle parking is set. Refused while a background command runs or its PR waits on you (`--force` parks anyway)',
          'yes (`--no-compact` skips it; an ACP lane has none). If the compact fails, the lane stays up',
-         'yes, with the exceptions below',
+         'yes, with the exceptions at the end',
          'a message to it; a desk parked for being idle also wakes on its own scheduled wake-ups',
          '`fleet reopen NAME`'),
     _row("fleet desks off DESK", ("desks", "off", "bin/fleet-desks"),
@@ -117,7 +119,7 @@ ROWS = [
     _row("fleet retire NAME", ("retire", "retire", "bin/fleet"),
          'nothing: marks a parked or stopped worker as done (`--why TEXT` is required)',
          'no',
-         'yes, with the exceptions below',
+         'yes, with the exceptions at the end',
          'a message to it; restore leaves it down',
          '`fleet reopen NAME`'),
     _row("fleet forget NAME", ("forget", "forget", "bin/fleet"),
@@ -129,7 +131,7 @@ ROWS = [
     _row("fleet acp NAME stop", ("acp", "stop", "lib/fleet_acp_host.py"),
          'the agent of an ACP lane only (no tmux pane); its side runs stay',
          'no',
-         'yes, with the exceptions below',
+         'yes, with the exceptions at the end',
          'a message to it; `fleet restore` if its goal is still active',
          '`fleet reopen NAME`'),
     _row("fleet desks restart DESK", ("desks", "restart", "bin/fleet-desks"),
