@@ -10,9 +10,12 @@ import { errorNote, unsentNote } from "../compose/errorNote";
 import { LabelLine, LabelTag } from "./CallLabel";
 import { CallToolbar } from "./CallToolbar";
 import { useOnScreen } from "./onScreen";
+import { Snoozed, SnoozeSaid } from "./Snoozed";
+import { sameTopic, SnoozeUntil, type Later } from "./SnoozeUntil";
+import { putOff } from "./putOff";
 import "./calls.css";
 
-export function Card(p: { call: Call; api: Api }): JSX.Element {
+export function Card(p: { call: Call; api: Api; group?: string[]; later?: Later; onSnoozed?: (text: string) => void }): JSX.Element {
   // The half-typed answer, its send and its note outlive the card (#992). A snooze does not: the card comes back unlocked.
   const draft = useDraft(p.api, "call:" + p.call.id);
   const { text, patch } = draft;
@@ -28,12 +31,18 @@ export function Card(p: { call: Call; api: Api }): JSX.Element {
     setSnoozing(true);
     try {
       const r = await p.api.snooze(p.call.id, "1d");
-      setSnoozeNote({ text: `snoozed until ${new Date(r.snoozedUntil).toLocaleString()}`, error: false });
+      if (r.text && p.onSnoozed) p.onSnoozed(r.text);
+      else setSnoozeNote({ text: `snoozed until ${new Date(r.snoozedUntil).toLocaleString()}`, error: false });
       // stays locked: the next poll takes the card off the list
     } catch (e) {
       setSnoozeNote({ text: errorNote(e), error: true });
       setSnoozing(false);
     }
+  };
+  const until: Later["run"] = async (what, when) => {
+    const r = await p.later!.run(what, when);
+    if (r.ok) setSnoozing(true); // locked until the next poll, as above
+    return r;
   };
   const answer = async (body: AnswerBody) => {
     if (pending) return;
@@ -119,6 +128,9 @@ export function Card(p: { call: Call; api: Api }): JSX.Element {
             Snooze 1d
           </button>
         )}
+        {p.call.allow?.includes("snooze") && p.later && (
+          <SnoozeUntil call={p.call} group={p.group ?? []} later={{ ...p.later, run: until }} disabled={pending} quiet="call-quiet" />
+        )}
       </form>
       {changed && (
         <div className="call-note call-note-error" role="alert">
@@ -138,13 +150,25 @@ export function Card(p: { call: Call; api: Api }): JSX.Element {
 }
 
 export function CallCards(p: { calls: Call[]; api: Api; tools?: CallTools }): JSX.Element {
+  const [said, setSaid] = useState<string | null>(null);
+  const presets = p.tools?.snoozePresets;
+  const later = presets && {
+    presets,
+    run: async (what: Parameters<Later["run"]>[0], when: string) => {
+      const r = await putOff(p.api, what, when);
+      if (r.ok) setSaid(r.text);
+      return r;
+    },
+  };
   return (
     <div className="call-cards">
       {p.tools && <CallToolbar tools={p.tools} api={p.api} />}
+      {p.tools && <Snoozed tools={p.tools} api={p.api} onBack={() => setSaid(null)} />}
       {p.calls.length === 0 && <div className="muted">No open calls.</div>}
       {p.calls.map((c) => (
-        <Card key={c.id} call={c} api={p.api} />
+        <Card key={c.id} call={c} api={p.api} group={sameTopic(c, p.calls)} later={later} onSnoozed={p.tools && setSaid} />
       ))}
+      <SnoozeSaid text={said} onClose={() => setSaid(null)} />
     </div>
   );
 }

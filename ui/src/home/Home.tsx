@@ -34,6 +34,9 @@ import { panelProps, useRoute } from "./useRoute";
 import { usePeek } from "./usePeek";
 import { Pane } from "../shell/Pane";
 import { Tools } from "./Tools";
+import { Snoozed, SnoozeSaid } from "../calls/Snoozed";
+import { sameTopic, type Later } from "../calls/SnoozeUntil";
+import { putOff } from "../calls/putOff";
 import "./home.css";
 
 export const CHAT_MS = 1000;
@@ -213,12 +216,16 @@ export function Home(p: HomeProps): JSX.Element {
 
   const heldNow = useRef(held);
   heldNow.current = held;
-  const snooze = async (id: string) => {
-    const r = await api.snooze(id, "1d");
+  // The view closes with the call it showed, so what was done is said at the foot of the left column.
+  const [said, setSaid] = useState<string | null>(null);
+  const snooze: Later["run"] = async (what, when) => {
+    const r = await putOff(api, what, when);
     p.onReloadCalls();
-    if (heldNow.current === callKey(id)) close();
+    if (r.ok) setSaid(r.text);
+    if (r.ids.some((id) => heldNow.current === callKey(id))) close();
     return r;
   };
+  const presets = p.calls?.snoozePresets;
 
   const snoozeDraft = async (id: string) => {
     const r = await api.snoozeDraft(id, "1d");
@@ -267,7 +274,18 @@ export function Home(p: HomeProps): JSX.Element {
         <Decisions calls={p.calls} answered={panelProps(decisions, now)} post={post} held={held} onOpen={open} onStale={reload} />
         <Desks view={panelProps(desks, now)} lanes={p.lanes} onOpenTab={p.onOpenTab} />
         <Lanes lanes={p.lanes} calls={p.calls} onOpenLane={openLane} />
+        {p.calls && (
+          <Snoozed
+            tools={p.calls}
+            api={api}
+            onBack={() => {
+              setSaid(null);
+              p.onReloadCalls();
+            }}
+          />
+        )}
         {p.calls && <Tools calls={p.calls} api={api} />}
+        <SnoozeSaid text={said} onClose={() => setSaid(null)} />
       </aside>
       <main className="home-centre">
         <div className="home-stage">
@@ -301,6 +319,8 @@ export function Home(p: HomeProps): JSX.Element {
               onClose={close}
               post={post}
               onSnooze={snooze}
+              snoozePresets={presets}
+              sameTopic={item.kind === "call" ? sameTopic(item.call, p.calls?.calls ?? []) : []}
               onSnoozeDraft={outbox.data?.snoozed === undefined ? undefined : snoozeDraft}
               readDraft={(id) => api.draftText(id)}
               onAddress={(name) => put(addressTo(p.text, name))}

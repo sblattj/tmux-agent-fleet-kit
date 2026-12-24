@@ -8,6 +8,7 @@ import type { Call, CallOption, DecisionRow, DraftRow, DraftText } from "../../a
 import { LabelLine, LabelTag } from "../../calls/CallLabel";
 import { useOnScreen } from "../../calls/onScreen";
 import { errorNote } from "../../compose/errorNote";
+import { SnoozeUntil, type Later } from "../../calls/SnoozeUntil";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
 import { addressed, byHand, callSummary, copyWords, optionText, type Item } from "../item";
 import { oneLine, sendText } from "../right/format";
@@ -27,7 +28,12 @@ export interface ItemViewProps {
   boxRef?: Ref<HTMLElement>;
   onClose(): void;
   post: Post;
-  onSnooze(id: string): Promise<{ snoozedUntil: string }>;
+  /** snoozes it, says so and closes this view */
+  onSnooze: Later["run"];
+  /** the return times to offer; missing on a hub that has none (#1069) */
+  snoozePresets?: string[];
+  /** the open calls of the same topic, this one included */
+  sameTopic?: string[];
   /** missing on a hub that can't snooze a draft */
   onSnoozeDraft?(id: string): Promise<{ snoozedUntil: string }>;
   readDraft(id: string): Promise<DraftText>;
@@ -142,8 +148,7 @@ function OpenCall(p: { call: Call; view: ItemViewProps }): JSX.Element {
   const snooze = async () => {
     setSnoozing(true);
     try {
-      const r = await v.onSnooze(c.id);
-      setNote({ text: `snoozed until ${new Date(r.snoozedUntil).toLocaleString()}`, error: false });
+      setNote({ text: (await v.onSnooze({ id: c.id }, "1d")).text, error: false });
     } catch (e) {
       setNote({ text: errorNote(e), error: true });
       setSnoozing(false);
@@ -203,6 +208,9 @@ function OpenCall(p: { call: Call; view: ItemViewProps }): JSX.Element {
             <button type="button" className="item-quiet" disabled={snoozing || locked} onClick={() => void snooze()}>
               Snooze 1d
             </button>
+          )}
+          {c.allow?.includes("snooze") && v.snoozePresets && (
+            <SnoozeUntil call={c} group={v.sameTopic ?? []} later={{ presets: v.snoozePresets, run: v.onSnooze }} disabled={snoozing || locked} quiet="item-quiet" />
           )}
         </div>
       )}

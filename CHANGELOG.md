@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- The decisions UI lists the snoozed calls and snoozes a call until a time you pick, on `/app/` and on the older `/decide/` page (#1069).
+  - `+N snoozed` is now a button. It lists each hidden call with its question, who asked and when it comes back, tabled calls included, so the count and the list always agree. `Bring back` returns a call to the open ones; it never answers it, and it leaves a call alone that was answered or snoozed anew meanwhile, and says so.
+  - `Snooze until...` has a few ready times and a box that takes the desk's own words (`3h`, `2d`, `mon 9am`, `17:30`). The time is said back in the hub's time zone. One it can't read, or one that is past, snoozes nothing. It can take the other open calls of the same topic with it.
+  - `GET /api/v1/calls` has `snoozedCalls`, `snoozePresets` and a `topic` per call; `POST /decide/api/snooze` takes a topic and says the time back; `POST /decide/api/unsnooze` is new. Snoozed outbox drafts keep their own count in the Drafts list.
+
+### Fixed
+
+- A return time too far away for a date (`99999999d`) is refused in plain words instead of failing with an internal error.
+
 ## v1.0.46 (2026-12-23)
 
 ### Added

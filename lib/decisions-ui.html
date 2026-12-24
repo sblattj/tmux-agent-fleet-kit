@@ -68,6 +68,22 @@
   .diff del { color:var(--bad); } .diff ins { color:var(--rec); text-decoration:none; }
   .claims { margin:0 0 10px; padding-left:18px; font-size:13px; } .claims .cid { color:var(--dim); }
   .claims .unsrc { color:var(--warn); } .claims .csrc { color:var(--dim); } .lint { color:var(--warn); font-size:13px; margin:0 0 8px; }
+  .count { margin-left:10px; padding:3px 10px; font-size:13px; letter-spacing:0; text-transform:none; }
+  .away { display:flex; gap:12px; align-items:flex-start; justify-content:space-between; padding:10px 0;
+          border-top:1px solid var(--line); overflow-wrap:anywhere; }
+  .away:first-child { border-top:0; } .away .words { flex:1; min-width:0; } .away .whole { white-space:pre-wrap; }
+  .away > button { flex:none; } .away button[aria-disabled="true"], .away.gone .said { opacity:.6; }
+  .away summary, .away .when { color:var(--dim); font-size:13px; } .away summary { cursor:pointer; }
+  .until { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:10px; font-size:14px; }
+  .until input.when { flex:1 1 12rem; min-width:0; max-width:18rem; font:inherit; color:var(--fg); background:#0f1418; border:1px solid var(--line);
+               border-radius:8px; padding:7px 10px; }
+  .until label, .until .err { flex:1 1 100%; overflow-wrap:anywhere; }
+  #said { position:fixed; left:20px; right:20px; bottom:16px; z-index:3; max-width:940px; margin:0 auto; display:flex; gap:12px;
+          align-items:center; justify-content:space-between; padding:10px 14px; background:#0b1014; border:1px solid var(--info);
+          border-radius:10px; white-space:pre-line; overflow-wrap:anywhere; }
+  #said[hidden] { display:none; }
+  @media (max-width:560px) { header { flex-wrap:wrap; } .row { flex-wrap:wrap; } .row input { flex:1 1 100%; min-width:0; }
+    #view-calls { overflow-x:auto; } }
   nav a { color:var(--info); margin-right:14px; cursor:pointer; text-decoration:none; }
   nav a.on { color:var(--fg); font-weight:700; }
 </style>
@@ -83,7 +99,8 @@
 </header>
 <main>
   <section id="view-calls">
-    <h2 id="h-open">Open</h2>
+    <h2><span id="h-open">Open</span><button id="btn-snoozed" class="count" aria-expanded="false" aria-controls="snoozed" hidden></button></h2>
+    <div id="snoozed" class="card" role="group" aria-label="snoozed calls" hidden></div>
     <div id="open"></div>
     <h2 id="h-called">Called</h2>
     <table><thead><tr><th>call</th><th>answer</th><th>to</th><th>relay</th><th>acted</th><th></th><th>learn</th></tr></thead>
@@ -95,6 +112,7 @@
     <div id="refresh-rows"></div>
   </section>
 </main>
+<div id="said" role="status" hidden></div>
 <script>
 "use strict";
 // Every string that came from a lane is rendered with textContent, never as HTML.
@@ -268,11 +286,103 @@ function card(c) {
   if (allow.has("refuse")) { const rb = el("button", { text: "Refuse", onclick: () => send({ refuse: true }, "refusing...") });
     buttons.push(rb); row.appendChild(rb); }
   if (allow.has("snooze")) { const sb = el("button", { text: "Snooze 1d", title: "hide this call for a day (DECIDE: snooze N 3h, mon 9am)", onclick: async () => {
-      sb.disabled = true; try { await api("/api/snooze", { id: c.id, when: "1d" }); } catch (e) { status.textContent = e.message; } } });
+      sb.disabled = true; try { say((await api("/api/snooze", { id: c.id, when: "1d" })).text); } catch (e) { status.textContent = e.message; } } });
     buttons.push(sb); row.appendChild(sb); }
-  node.appendChild(row); node.appendChild(status);
+  const until = allow.has("snooze") && state && state.snoozePresets ? untilPicker(c, status) : null;
+  if (until) { row.appendChild(until.button); buttons.push(until.button); }
+  node.appendChild(row); if (until && until.box) node.appendChild(until.box); node.appendChild(status);
   if (pending[c.id]) lock("relaying...");
   return node;
+}
+
+// Issue #1069: "Snooze until...". render() rebuilds every card, so the one open picker and its words live here. The hub
+// reads the words with the desk's own parser; a time it can't read is said under the box and snoozes nothing.
+let picker = null;  // { id, words, all, error, busy }
+function redraw() { if (state) render(state); }
+function untilPicker(c, status) {
+  const mine = picker && picker.id === c.id ? picker : null;
+  const button = el("button", { id: "until-" + c.id, text: "Snooze until...", "aria-label": "Snooze " + c.id + " until...", "aria-expanded": mine ? "true" : "false",
+    onclick: () => { picker = mine ? null : { id: c.id, words: "", all: false, error: "", busy: false }; redraw();
+      const box = $("when-" + c.id); if (box) box.focus(); } });
+  if (!mine) return { button, box: null };
+  const topic = (c.topic || "").toLowerCase();
+  const group = topic ? state.open.filter((o) => (o.topic || "").toLowerCase() === topic && (o.conflict || o.factsChanged || (o.allow || []).includes("snooze"))).map((o) => o.id) : [];
+  const run = async (when) => {
+    if (mine.busy || !when.trim()) return;
+    mine.busy = true; mine.error = ""; redraw();
+    try {
+      const r = await api("/api/snooze", mine.all && group.length > 1 ? { topic: c.topic, ids: group, when: when.trim() } : { id: c.id, when: when.trim() });
+      if (r.ok) { if (picker === mine) picker = null; say(r.text); } else mine.error = r.text;
+    } catch (e) { mine.error = e.message; }
+    mine.busy = false; redraw();
+  };
+  const go = el("button", { id: "go-" + c.id, text: mine.busy ? "Snoozing..." : "Snooze", disabled: mine.busy || !mine.words.trim(), onclick: () => run(mine.words) });
+  const words = el("input", { id: "when-" + c.id, class: "when", placeholder: "or 17:30, fri 2pm, 5d", "aria-label": "snooze " + c.id + " until",
+    oninput: () => { mine.words = words.value; go.disabled = mine.busy || !words.value.trim(); },
+    onkeydown: (ev) => { if (ev.key === "Enter" && !ev.isComposing) { ev.preventDefault(); run(words.value); } } });
+  words.value = mine.words;
+  const all = el("input", { type: "checkbox", id: "all-" + c.id, onchange: () => { mine.all = all.checked; } });
+  all.checked = mine.all;
+  const box = el("div", { class: "until", role: "group", "aria-label": "when " + c.id + " comes back",
+    onkeydown: (ev) => { if (ev.key === "Escape") { picker = null; redraw(); $("until-" + c.id).focus(); } } },
+    ...state.snoozePresets.map((w, i) => el("button", { id: "preset-" + c.id + "-" + i, text: w, disabled: mine.busy, onclick: () => run(w) })), words, go,
+    group.length > 1 ? el("label", {}, all, document.createTextNode(" all " + group.length + " open calls about " + c.topic)) : null,
+    mine.error ? el("div", { class: "err", role: "alert", text: mine.error }) : null);
+  return { button, box };
+}
+
+// What the last snooze did, kept after its card has gone.
+function say(text) {
+  const box = $("said"); clear(box); box.hidden = !text;
+  if (text) { box.appendChild(el("span", { text })); box.appendChild(el("button", { text: "OK", "aria-label": "Close this note", onclick: () => say("") })); }
+}
+
+// Issue #1069: the snoozed calls. The count opens the list; "Bring back" puts a call among the open ones and never answers
+// it. A row that left stays where it was, marked, until the list is closed, so a second click can't land on another call
+// and a call that was answered or came back by itself does not just vanish. ui/src/calls/Snoozed.tsx is the same in React.
+const OLD_HUB = "This hub can't list its snoozed calls. Update the fleet kit and restart fleet ui.";
+const LEFT = "No longer snoozed: it came back, was answered or was closed.";
+let away = null;  // null: closed; else { rows, said: { id: { token, text, error } }, busy: { id: true }, whole: { id: true } }
+async function bringBack(list, r) {
+  if (list.busy[r.id]) return;
+  list.busy[r.id] = true; drawSnoozed();
+  try { list.said[r.id] = { token: r.token, text: (await api("/api/unsnooze", { id: r.id, token: r.token })).text }; say(""); }
+  catch (e) { list.said[r.id] = { token: r.token, text: e.message, error: true }; }
+  delete list.busy[r.id]; drawSnoozed();
+}
+function awayRow(r, here) {
+  const list = away, s0 = list.said[r.id], s = s0 && (s0.error || !here || s0.token === r.token) ? s0 : null;
+  const off = !here || !!(s && !s.error), busy = !!list.busy[r.id];
+  const short = r.summary || (r.question.length > 160 ? r.question.slice(0, 160).trimEnd() + "..." : r.question);
+  const whole = short === r.question ? null : el("details", { ontoggle: (ev) => { list.whole[r.id] = ev.target.open; } }, el("summary", { id: "whole-" + r.id, text: "whole question" }), el("div", { class: "whole", text: r.question }));
+  if (whole && list.whole[r.id]) whole.open = true;
+  return el("div", { class: "away" + (off ? " gone" : "") },
+    el("div", { class: "words" }, el("b", { text: r.id }), el("span", { class: "when", text: "  from " + r.from }), el("div", { class: "said", text: short }), whole,
+      s && s.error ? el("div", { class: "err", role: "status", text: s.text }) : null,
+      s && !s.error ? el("div", { class: "when", role: "status", text: s.text }) : el("div", { class: "when", text: here ? r.back : LEFT })),
+    r.canReturn ? el("button", { id: "back-" + r.id, text: busy ? "Bringing back..." : "Bring back", "aria-label": "Bring back " + r.id, "aria-disabled": off || busy ? "true" : null,
+      onclick: () => { if (!off && !busy) bringBack(list, r); } }) : el("span", { class: "when", text: "can't be brought back here" }));
+}
+function drawSnoozed() {
+  const n = state.snoozed || 0, btn = $("btn-snoozed"), box = $("snoozed");
+  btn.hidden = !n && !away; btn.textContent = "+" + n + " snoozed"; btn.setAttribute("aria-expanded", away ? "true" : "false");
+  const refocus = holdFocus(box);
+  clear(box); box.hidden = !away;
+  if (!away) return;
+  if (!state.snoozedCalls) return box.appendChild(el("div", { class: "when", role: "status", text: OLD_HUB }));
+  const live = new Map(state.snoozedCalls.map((r) => [r.id, r])), old = new Set(away.rows.map((r) => r.id));
+  away.rows = away.rows.map((r) => live.get(r.id) || r).concat(state.snoozedCalls.filter((r) => !old.has(r.id)));
+  if (!away.rows.length) box.appendChild(el("div", { class: "when", text: "No snoozed calls." }));
+  for (const r of away.rows) box.appendChild(awayRow(r, live.has(r.id)));
+  refocus();
+}
+// A redraw replaces the element that has the focus: give it back to the new one with the same id, with its caret.
+function holdFocus(within) {
+  const at = document.activeElement;
+  if (!at || !at.id || !within.contains(at)) return () => {};
+  const id = at.id, from = at.selectionStart, to = at.selectionEnd;
+  return () => { const n = $(id); if (!n || n === document.activeElement) return; n.focus({ preventScroll: true });
+    if (typeof from === "number" && n.setSelectionRange) n.setSelectionRange(from, to); };
 }
 
 // Issue #60: "rev 2, changed: question, option a", the reason, and a word diff per changed field. Text nodes only.
@@ -336,14 +446,16 @@ function calledRow(c) {
 
 function render(s) {
   state = s;
-  const open = $("open"), fresh = [];
+  const open = $("open"), fresh = [], refocus = holdFocus(open);
   clear(open);
   if (!s.open.length) open.appendChild(el("div", { class: "empty", text: "No open calls." }));
   for (const c of s.open) { const n = card(c); if (!first && !known.has(c.id)) fresh.push(c); else if (known.has(c.id)) n.style.animation = "none";
     known.add(c.id); open.appendChild(n); }
+  refocus();
   const called = $("called"); clear(called);
   for (const c of s.called) called.appendChild(calledRow(c));
-  $("h-open").textContent = "Open (" + s.openCount + ")" + (s.snoozed ? "  +" + s.snoozed + " snoozed" : "");
+  $("h-open").textContent = "Open (" + s.openCount + ")";
+  drawSnoozed();
   $("h-called").textContent = "Called (" + s.calledCount + ")";
   document.title = (s.openCount ? "(" + s.openCount + ") " : "") + "DECISIONS";
   $("meta").textContent = s.openCount + " open, " + s.calledCount + " called, desk " + s.desk;
@@ -386,6 +498,7 @@ async function loadRefresh() {
 function show(view) { $("view-calls").hidden = view !== "calls"; $("view-refresh").hidden = view !== "refresh";
   $("nav-calls").className = view === "calls" ? "on" : ""; $("nav-refresh").className = view === "refresh" ? "on" : "";
   if (view === "refresh") loadRefresh().catch((e) => $("refresh-meta").textContent = e.message); }
+$("btn-snoozed").onclick = () => { away = away ? null : { rows: [], said: {}, busy: {}, whole: {} }; drawSnoozed(); };
 $("nav-calls").onclick = () => show("calls"); $("nav-refresh").onclick = () => show("refresh");
 $("btn-refresh").onclick = async (ev) => { ev.target.disabled = true; ev.target.textContent = "Refreshing...";
   try { await api("/api/refresh", {}); show("refresh"); } catch (e) { $("meta").textContent = e.message; }

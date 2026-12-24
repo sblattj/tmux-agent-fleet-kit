@@ -25,12 +25,14 @@ const card = (id: string, over: object = {}) => ({
   alsoAskedBy: [], dupIds: [], pickVersion: "v1-" + id, ...over,
 });
 type C = ReturnType<typeof card>;
-const stateOf = (open: C[]) => ({ open, called: [], openCount: open.length, calledCount: 0, desk: "d", snoozed: 0 });
+let more: object; // what the hub says besides the open calls (#1069)
+const stateOf = (open: C[]) => ({ open, called: [], openCount: open.length, calledCount: 0, desk: "d", snoozed: 0, ...more });
 
 let screen: ReturnType<typeof fakeScreen>;
 let posts: { path: string; body: { calls?: { id: string; version: string }[] } }[];
 let push: (open: C[]) => void;
 let refreshRows: unknown[];
+let replies: Record<string, () => Response>;
 let realFetch: typeof fetch;
 let answerShown: () => Promise<Response>;
 
@@ -49,6 +51,7 @@ async function start(open: C[]) {
     if (init?.method === "POST") {
       posts.push({ path, body: JSON.parse(String(init.body)) });
       if (path === "/api/shown") return answerShown();
+      if (replies[path]) return replies[path]!();
       return new Response("{}");
     }
     return new Response(JSON.stringify(path === "/api/refresh" ? { at: "now", rows: refreshRows, ungrounded: 0 } : stateOf(open)));
@@ -63,6 +66,8 @@ beforeEach(() => {
   realFetch = globalThis.fetch;
   posts = [];
   refreshRows = [];
+  replies = {};
+  more = {};
   answerShown = async () => new Response('{"ok":true}');
   screen = fakeScreen((el) => el.id);
 });
@@ -164,5 +169,102 @@ describe("what counts as shown", () => {
     await wait(DWELL);
     expect(shown()).toEqual(["Q1 v1-Q1"]);
     expect(document.getElementById("Q1")!.querySelector(".err")).toBeNull();
+  });
+});
+
+describe("#1069: snoozed calls", () => {
+  const $ = (id: string) => document.getElementById(id)!;
+  const away = (id: string, over: object = {}) => ({
+    id, question: `Question of ${id}? ${NASTY}`, summary: null, from: "lane-a", topic: "demo", kind: "time", until: "2026-12-02T14:02:00Z",
+    back: "back Wed 2026-12-02 09:02 EST", token: "t-" + id, canReturn: true, ...over,
+  });
+  const has = (...rows: object[]) => (more = { snoozed: rows.length, snoozedCalls: rows, snoozePresets: ["3h", "mon 9am"] });
+  const json = (body: object, status = 200) => () => new Response(JSON.stringify(body), { status });
+  const sent = (path: string) => posts.filter((p) => p.path === path).map((p) => p.body as object);
+  const rows = () => [...document.querySelectorAll("#snoozed .away b")].map((b) => b.textContent);
+  const key = (el: HTMLElement, k: string) => el.dispatchEvent(new window.KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+  const type = (el: HTMLElement, text: string) => {
+    (el as HTMLInputElement).value = text;
+    el.dispatchEvent(new window.Event("input", { bubbles: true }));
+  };
+
+  test("the count opens the list; a bring-back keeps the row in its place and leaves the focus on it", async () => {
+    has(away("Q1"), away("Q2"));
+    replies["/api/unsnooze"] = json({ ok: true, id: "Q1", text: "Q1 is back in the open calls." });
+    await start([card("Q9")]);
+    expect($("btn-snoozed").textContent).toBe("+2 snoozed");
+    expect($("snoozed").hidden).toBe(true);
+    $("btn-snoozed").click();
+    expect(rows()).toEqual(["Q1", "Q2"]);
+    expect($("snoozed").textContent).toContain("back Wed 2026-12-02 09:02 EST");
+    expect($("snoozed").querySelector("img")).toBeNull();
+    $("back-Q1").focus();
+    $("back-Q1").click();
+    await wait(5);
+    has(away("Q2"));
+    push([card("Q9"), card("Q1")]);
+    expect(rows()).toEqual(["Q1", "Q2"]);
+    expect($("btn-snoozed").textContent).toBe("+1 snoozed");
+    expect($("snoozed").textContent).toContain("Q1 is back in the open calls.");
+    expect(document.activeElement!.id).toBe("back-Q1");
+    $("back-Q1").click();
+    expect(sent("/api/unsnooze")).toEqual([{ id: "Q1", token: "t-Q1" }]);
+  });
+
+  test("answered elsewhere: it says so; refused: the hub's words", async () => {
+    has(away("Q1"), away("Q2"));
+    replies["/api/unsnooze"] = json({ error: "Q2 was already answered." }, 409);
+    await start([]);
+    $("btn-snoozed").click();
+    $("back-Q2").click();
+    await wait(5);
+    expect($("snoozed").textContent).toContain("Q2 was already answered.");
+    has();
+    push([]);
+    expect(rows()).toEqual(["Q1", "Q2"]);
+    expect($("snoozed").textContent).toContain("No longer snoozed");
+  });
+
+  test("a hub that only counts them: one plain line, and no picker", async () => {
+    more = { snoozed: 2 };
+    await start([card("Q1", { allow: ["pick", "snooze"] })]);
+    $("btn-snoozed").click();
+    expect($("snoozed").textContent).toBe("This hub can't list its snoozed calls. Update the fleet kit and restart fleet ui.");
+    expect(document.getElementById("until-Q1")).toBeNull();
+  });
+
+  test("typed words and the focus live through a push; a bad time is said; Enter snoozes and says when", async () => {
+    has();
+    const open = [card("Q1", { allow: ["pick", "own", "snooze"] })];
+    await start(open);
+    $("until-Q1").click();
+    expect(document.activeElement!.id).toBe("when-Q1");
+    type($("when-Q1"), "soon");
+    push(open);
+    expect(($("when-Q1") as HTMLInputElement).value).toBe("soon");
+    expect(document.activeElement!.id).toBe("when-Q1");
+    replies["/api/snooze"] = json({ error: "I can't read the time 'soon'." }, 400);
+    key($("when-Q1"), "Enter");
+    await wait(5);
+    expect($("Q1").querySelector("[role=alert]")!.textContent).toBe("I can't read the time 'soon'.");
+    type($("when-Q1"), "17:30");
+    replies["/api/snooze"] = json({ ok: true, id: "Q1", text: "Q1 snoozed until Wed 2026-12-02 17:30 EST." });
+    key($("when-Q1"), "Enter");
+    await wait(5);
+    push([]);
+    expect($("said").textContent).toContain("Q1 snoozed until Wed 2026-12-02 17:30 EST.");
+    expect(sent("/api/snooze")).toEqual([{ id: "Q1", when: "soon" }, { id: "Q1", when: "17:30" }]);
+    expect(posts.some((p) => p.path === "/api/answer")).toBe(false);
+  });
+
+  test("a topic: only the calls on the page that can be snoozed", async () => {
+    has();
+    replies["/api/snooze"] = json({ ok: true, text: "topic Docs: Q1 Q2 snoozed until later." });
+    await start([card("Q1", { allow: ["snooze"], topic: "Docs" }), card("Q2", { allow: ["snooze"], topic: "docs" }), card("Q3", { topic: "docs" })]);
+    $("until-Q1").click();
+    $("all-Q1").click();
+    $("preset-Q1-1").click();
+    await wait(5);
+    expect(sent("/api/snooze")).toEqual([{ topic: "Docs", ids: ["Q1", "Q2"], when: "mon 9am" }]);
   });
 });

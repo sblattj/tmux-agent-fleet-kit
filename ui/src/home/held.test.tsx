@@ -207,9 +207,39 @@ describe("kept open", () => {
   test("snooze closes it", async () => {
     const t = await start();
     fireEvent.click(opener("call:Q901"), { detail: 1 });
-    fireEvent.click(option(/Snooze/));
+    fireEvent.click(option(/^Snooze 1d$/));
     await waitFor(() => expect(view()).toBeNull());
     expect(t.wrote().map((w) => w.args)).toEqual([["Q901", "1d"]]);
+  });
+
+  test("#1069: snooze until typed words closes it and says when, after the view is gone; a bad time leaves it open", async () => {
+    const t = await start({
+      snooze: async (id, when) => {
+        if (when === "whenever") throw new ApiError(400, "I can't read the time 'whenever'.");
+        return { ok: true, id, snoozedUntil: "2026-12-02T14:02:00Z", text: "Q901 snoozed until Wed 2026-12-02 14:02 UTC." };
+      },
+    });
+    fireEvent.click(opener("call:Q901"), { detail: 1 });
+    fireEvent.click(option(/^Snooze Q901 until/));
+    const words = within(view()!).getByRole("textbox", { name: "snooze Q901 until" });
+    fireEvent.change(words, { target: { value: "whenever" } });
+    fireEvent.keyDown(words, { key: "Enter" });
+    expect((await within(view()!).findByRole("alert")).textContent).toBe("I can't read the time 'whenever'.");
+    fireEvent.change(words, { target: { value: "mon 9am" } });
+    fireEvent.keyDown(words, { key: "Enter" });
+    await waitFor(() => expect(view()).toBeNull());
+    expect(screen.getByText("Q901 snoozed until Wed 2026-12-02 14:02 UTC.")).toBeTruthy();
+    expect(t.wrote().map((w) => w.args)).toEqual([["Q901", "whenever"], ["Q901", "mon 9am"]]);
+  });
+
+  test("#1069: Escape in the picker closes only the picker, and the focus goes back to its button", async () => {
+    await start();
+    fireEvent.click(opener("call:Q901"), { detail: 1 });
+    fireEvent.click(option(/^Snooze Q901 until/));
+    fireEvent.keyDown(within(view()!).getByRole("textbox", { name: "snooze Q901 until" }), { key: "Escape" });
+    expect(title()).toBe("Q901");
+    expect(within(view()!).queryByRole("textbox", { name: "snooze Q901 until" })).toBeNull();
+    expect(document.activeElement).toBe(option(/^Snooze Q901 until/));
   });
 
   test("no click in a draft sends it: the button only writes send N, and not over the human's words", async () => {
