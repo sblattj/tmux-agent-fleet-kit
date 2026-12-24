@@ -877,7 +877,17 @@ def watches_on():
     return ([r for r in RIDERS if r[1]()] + on) if on else []
 
 
+def _paused():
+    """No key in a paused or sleeping fleet. A restore keeps the pause until every lane is back, and a lane it starts may
+    open the dialog, so while it runs the watcher still helps."""
+    import fleet_pause
+    d = fleet_pause.read()
+    return d is not None and d.get("phase") not in ("restoring", "waking")
+
+
 def scan(on):
+    if _paused():
+        return []
     # Skip inactive rows before each handler reparses the roster (#865).
     # Handlers still check the current entry before acting on a live lane.
     names = {n for n, e in mesh.load_roster().items()

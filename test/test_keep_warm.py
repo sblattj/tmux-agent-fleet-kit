@@ -682,6 +682,8 @@ class Skips(Case):
         full = {"active": "a", "accounts": {"a": {"used": 90, "fetched": time.time()}}}
         with mock.patch.object(rollover, "load_state", lambda: {"phase": "moving"}):
             self.is_skipped("an account rollover is running")
+        with mock.patch.object(rollover, "load_state", lambda: {"phase": "done"}):  # it stays there until the next one
+            self.assertIsNone(self.why())
         with mock.patch.object(rollover, "settings", lambda: ("auto", 85)):
             for got, why in (((full, ""), "its account is at 90% of a usage limit"), ((None, "no macsub"), "how full its account is")):
                 with mock.patch.object(rollover, "reading", lambda: got):

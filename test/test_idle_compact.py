@@ -714,6 +714,22 @@ class Skips(Case):
         self.assertEqual(self.typed(self.f), [])
         self.assertIsNone(ic.fleet_wide())
 
+    def test_while_a_restart_of_all_runs(self):
+        """The record that fleet restart --all itself keeps, with a runner that lives and one that is gone."""
+        p = os.path.join(mesh.state_dir(), "restart", "rolling.json")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        run = subprocess.Popen(["sleep", "300"])
+        try:
+            with open(p, "w") as f:
+                json.dump({"runner": {"pid": run.pid, "start": fleet_pause.start_of(run.pid)}, "lanes": {}}, f)
+            self.assertIn("fleet restart --all is running", ic.fleet_wide())
+            ic.tick()
+            self.assertEqual(self.typed(self.f), [])
+        finally:
+            run.kill()
+            run.wait()
+        self.assertIsNone(ic.fleet_wide())
+
     def test_a_sign_in_that_starts_after_the_first_look(self):
         with mock.patch.object(ic, "fleet_wide", lambda: "a sign-in"):
             self.assertEqual(ic.compact("idle", (2700, 100000)), (False, "idle: a sign-in"))

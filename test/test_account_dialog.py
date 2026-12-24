@@ -524,6 +524,31 @@ class ClaudeCode2147(unittest.TestCase):
         self.assertFalse(mesh.account_dialog(confirm_2147() + box))
 
 
+class WhilePaused(unittest.TestCase):
+    """The watcher leaves every pane alone in a paused or sleeping fleet; a lane that a restore brings back it still helps."""
+
+    def looked_at(self, pause):
+        import json
+        import tempfile
+        seen = []
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"FLEET_STATE": d}), \
+                mock.patch.object(ad.mesh, "load_roster", lambda: {"w1": {"status": "live"}}):
+            if pause is not None:
+                with open(os.path.join(d, "pause.json"), "w") as f:
+                    f.write(pause if isinstance(pause, str) else json.dumps(pause))
+            ad.scan([("x", lambda: True, lambda n: seen.append(n) or "none")])
+        return seen
+
+    def test_paused_or_asleep(self):
+        for phase in ("draining", "paused", "sleeping", "asleep", "stopping", "stopped"):
+            self.assertEqual(self.looked_at({"id": "p", "since": "2026-01-01T00:00:00Z", "phase": phase}), [], phase)
+        self.assertEqual(self.looked_at("{not json"), [])
+
+    def test_awake_or_coming_back(self):
+        for pause in [None] + [{"id": "p", "since": "2026-01-01T00:00:00Z", "phase": p} for p in ("restoring", "waking")]:
+            self.assertEqual(self.looked_at(pause), ["w1"], pause)
+
+
 class SignedInUnderTheKitsDefaultHome(unittest.TestCase):
     """Item 3: fleet-lifecycle exports FLEET_CLAUDE_HOME=$HOME/.claude into the fleet's tmux env, so lanes and the watcher
     have it. Claude itself keeps its config beside that dir ($HOME/.claude.json), not in it. A made-up HOME only."""

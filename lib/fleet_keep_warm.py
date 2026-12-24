@@ -420,7 +420,7 @@ def account_reason(start):
         return "no call yet since the account was seen signed in"
     import fleet_account_rollover as rollover
     mode, at = rollover.settings()
-    if (rollover.load_state().get("phase") or "idle") != "idle":
+    if rollover.load_state().get("phase") in ("drain", "moving"):
         return "an account rollover is running"
     if mode != "off":
         r, why = rollover.reading()
