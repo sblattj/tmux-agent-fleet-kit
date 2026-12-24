@@ -292,8 +292,8 @@ fleet restart --all [--wait 15m] [--batch 4] [--cut NAME[,NAME]] [--dry-run] | -
                               owe?: all (goal, news of a cut, messages) | wake | held
                               (it ran, but its start was never confirmed, launchPending: the run types nothing into it, and
                               a later run gives it what it is owed once a start is confirmed; one started again in another
-                              conversation turns `skipped`; one whose row lost its session_id stays `held`, exit 1, until
-                              `fleet launch NAME resume ID` or a park), givenUp?, other?, goalSeen?,
+                              conversation turns `skipped`; one whose row lost its session_id stays `held`, exit 1, and
+                              `fleet reopen NAME` takes the id from here), givenUp?, other?, goalSeen?,
                               why?}}}. `down` is written before the lane is stopped; `fleet reopen` of a
                               live row that is `down` or `held` there resumes that session whatever the cost mode says. One run at a
                               time: restart/.lock, shared with the two commands for a computer restart. Per lane it holds

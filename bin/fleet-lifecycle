@@ -3277,6 +3277,15 @@ cmd_reopen() {
   fi
   cli=$(roster_get "$name" cli); role=$(roster_get "$name" role); role=${role:-worker}
   dir=$(roster_get "$name" dir); sid=$(roster_get "$name" session_id)
+  # issue #1063: a lane that fleet restart --all resumed, and whose row lost its session id at a sign-in: that run has it
+  if [ -z "$sid" ] && [ "$natv" = 0 ] && [ -e "$STATE/restart/rolling.json" ]; then
+    sid=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_restart_all.py" --held-id "$name" 2>/dev/null) || sid=
+    if [ -n "$sid" ]; then
+      roster_merge "$name" "$(jq -nc --arg s "$sid" '{session_id: $s}')"
+      export FLEET_REOPEN_SAME_SESSION=1
+      echo "OK $name had no session id; the last fleet restart --all has it: $sid"
+    fi
+  fi
   # Modern launch rows carry their own setting snapshot. fleet launch reads it directly.
   # Keep forwarding explicit and custom models from legacy rows.
   model=

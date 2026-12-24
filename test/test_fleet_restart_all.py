@@ -376,15 +376,25 @@ class Run(unittest.TestCase):
     def test_an_unconfirmed_lane_is_named_with_commands_that_work(self):
         for now, has, lacks in (({}, "then: fleet stop X, then fleet reopen X", "If it was stopped"),
                                 ({"launchPending": False}, "If it was stopped since, fleet reopen X starts it", "fleet stop X"),
-                                ({"session_id": None, "role": "auth", "dir": "/a b", "model": "m", "modelSource": "flag", "needs": "browser", "keepTools": "Workflow"},
-                                 "then: fleet stop X, then fleet launch --role auth --dir '/a b' --model m --needs browser --keep-tools Workflow X resume s1 to go on in", "fleet reopen X"),
-                                ({"session_id": None, "launchPending": False, "model": "m", "modelSource": "kit"}, "If it was stopped since, fleet launch --role worker X resume s1 goes on in", "fleet stop X")):
+                                ({"session_id": None}, "then: fleet stop X, then fleet reopen X", "If it was stopped"),
+                                ({"session_id": None, "launchPending": False}, "If it was stopped since, fleet reopen X starts it", "fleet stop X"),
+                                ({"session_id": None, "at": "later", "resumedAt": None}, "only a new launch brings it back", "fleet reopen X")):
             mesh, row, rec = self.held(now)
             line = [t for t in ra.summary(rec)[0] if t.startswith("DID NOT COME BACK X (claude, session s1)")][0]
             self.assertIn(has, line)
             self.assertNotIn(lacks, line)
             self.assertNotIn("fleet park", line)  # a park refuses a desk, and a running lane with no session id
             self.assertEqual("it runs" in line, bool(row["launchPending"]))
+
+    def test_a_lost_session_id_is_known_only_for_a_held_lane_that_was_resumed(self):
+        for now, change, sid in (({}, {}, "s1"), ({"launchPending": False}, {}, "s1"),
+                                 ({"at": "later", "resumedAt": "later"}, {}, "s1"),  # the reopen the summary names, not confirmed either
+                                 ({"at": "later", "resumedAt": None}, {}, None),  # started anew: another conversation
+                                 ({"cli": "codex"}, {}, None), ({}, {"owe": "wake"}, None), ({"session_id": "s2"}, {}, None)):
+            mesh, row, rec = self.held(dict({"session_id": None}, **now))
+            rec["lanes"]["X"].update(change)
+            ra.save(rec)
+            self.assertEqual((ra.main(["--held-id", "X"]), ra.say.call_args[0][0]), (0, sid or ""), (now, change))
 
     def test_the_wait_for_somebody_elses_launch_ends(self):
         mesh, row, rec = self.held({})

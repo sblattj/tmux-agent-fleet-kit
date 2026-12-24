@@ -269,18 +269,26 @@ t "as a new side run, since ROUTE's stop ended the old one" test -n "$relay0" -a
 "$FLEET" relay stop >/dev/null 2>&1
 eq "the session of the schedule was never touched" "$bg0" "$(tm list-panes -s -t "=$FLEET_TMUX_SESSION-bg" -F '#{pane_pid} #{pane_dead}')"
 
-# ---- a start that was not confirmed and lost its session id: the command that the summary names goes on in that conversation
-for n in ONE AUTH; do
-  s0=$(field "$n" session_id) role0=$(field "$n" role) dir0=$(field "$n" dir) n0=$(starts "$n")
+# ---- a start that was not confirmed and lost its session id: the two commands that the summary names go on in that
+# conversation, with the settings of the lane. GOAL is a worker with settings of its own; AUTH is a desk
+run "$FLEET" launch --no-proof --dir "$W" --effort max --model sonnet --keep-tools Workflow --env FOO=bar GOAL goal "$T/cond.txt"
+eq "launch GOAL" 0 "$rc" || said
+t "GOAL's stub runs" waitfor test -s "$T/typed/GOAL.starts"; talk GOAL none
+keeps() { jq -c --arg n "$1" '.[$n] | [.session_id, .role, .dir, .mode, .goalFile, .effort, .effortSource, .model, .modelSource, .keepTools]' "$R"; }
+for n in GOAL AUTH; do
+  k0=$(keeps "$n") n0=$(starts "$n") s0=$(field "$n" session_id)
+  jq --arg n "$n" --slurpfile r "$R" '.done = true | .lanes[$n] = ((.lanes[$n] // {desk: false}) + {state: "failed", owe: "held", cli: "claude",
+    session_id: $r[0][$n].session_id, begun: [$r[0][$n].at, $r[0][$n].resumedAt]})' "$ROLL" > "$ROLL.t" && mv "$ROLL.t" "$ROLL"
   edit --arg n "$n" '.[$n].session_id = null | .[$n].launchPending = true'
-  run python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import fleet_restart_all as ra; print(ra.held_line(*sys.argv[2:]))' "$HERE/../lib" "$n" "$s0"
-  cmd=${out##*, then }; cmd=${cmd% to go on in that conversation}
-  has "$n: a command is named" "$cmd" "fleet launch "
+  run "$FLEET" restart --status; has "$n: the summary names the two commands" "$out" "then: fleet stop $n, then fleet reopen $n"
   run "$FLEET" stop "$n"; eq "$n: the first command works" 0 "$rc" || said
-  run bash -c "\"\$0\" ${cmd#fleet } --no-proof" "$FLEET"; eq "$n: so does the second" 0 "$rc" || said
+  run "$FLEET" reopen "$n" --no-proof; eq "$n: so does the second" 0 "$rc" || said; has "$n: it says where the id is from" "$out" "$s0"
   more() { [ "$(starts "$n")" -gt "$n0" ]; }; t "$n was started" waitfor more; one_session "$n"
-  eq "$n keeps its session, role and folder" "$s0 $role0 $dir0" "$(field "$n" session_id) $(field "$n" role) $(field "$n" dir)"
+  eq "$n keeps its session and settings" "$k0" "$(keeps "$n")"
 done
+eq "control: GOAL has a goal file" "$T/g.json" "$(field GOAL goalFile)"
+eq "AUTH is in the window of the desks" "$(tm display-message -p -t "$(field ROUTE pane)" '#{window_id}')" "$(tm display-message -p -t "$(field AUTH pane)" '#{window_id}')"
+run "$FLEET" stop GOAL; run "$FLEET" park GOAL --no-compact --force
 
 # ---- a person runs it while ROUTE is stopped: the news of each desk and of the end waits in its inbox and starts nobody
 for n in $DESKS $OK $LEFT FAILR; do talk "$n" none; done

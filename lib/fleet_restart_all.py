@@ -37,7 +37,6 @@ import glob
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -997,19 +996,23 @@ def begin(mesh, a, me):
     return rec
 
 
-def held_line(n, sid):
+def held_id(n, x):
+    """The session of a `held` lane whose roster row lost it, which a sign-in screen can do; else None. A lane that was
+    started anew since is in another conversation, and its row says so: no resumedAt."""
+    e = roster_row(n)
+    known = x.get("owe") == "held" and not e.get("session_id") and e.get("cli") == x["cli"]
+    return x["session_id"] if known and (not restarted_since(n, x) or e.get("resumedAt")) else None
+
+
+def held_line(n, x):
     """The end of the summary's line for a lane that is `held`: only commands that work on it as it is now."""
     row = roster_row(n)
-    out, again, verb = ". This run typed nothing into it, and its messages are in its inbox. ", "fleet reopen %s" % n, "starts it"
-    if not row.get("session_id"):  # a sign-in screen can do that; a reopen needs the id, a park refuses some of these
-        out += "The roster lost its session id. "
-        flags = ["--role", row.get("role") or "worker"]  # what fleet reopen passes; a resume takes its CLI, env and MCP choice itself
-        for flag, key in (("--dir", "dir"), ("--model", "model"), ("--needs", "needs"), ("--keep-tools", "keepTools")):
-            flags += [flag, str(row[key])] if row.get(key) and (key != "model" or row.get("modelSource") == "flag") else []
-        again, verb = "fleet launch %s" % shlex.join(flags + [n, "resume", sid]), "goes on in that conversation"
+    out = ". This run typed nothing into it, and its messages are in its inbox. "
+    if not (row.get("session_id") or held_id(n, x)):
+        return out + "It was started anew since, and the roster has no session id for that, so only a new launch brings it back"
     if not row.get("launchPending"):
-        return out + "If it was stopped since, %s %s" % (again, verb)
-    return out + "Look at it, then: fleet stop %s, then %s%s" % (n, again, "" if row.get("session_id") else " to go on in that conversation")
+        return out + "If it was stopped since, fleet reopen %s starts it" % n
+    return out + "Look at it, then: fleet stop %s, then fleet reopen %s" % (n, n)
 
 
 def summary(rec):
@@ -1023,7 +1026,7 @@ def summary(rec):
             n, x["cli"], x["session_id"], "its start was not confirmed" if x.get("why") == UNSURE and not roster_row(n).get("launchPending")
             else x.get("why") or "the run ended while it was down",
             ". fleet %s starts it in its own conversation" % ("restart --all" if x["desk"] else "reopen %s" % n) if n in by["down"] else
-            held_line(n, x["session_id"]) if x.get("owe") == "held" else ""))
+            held_line(n, x) if x.get("owe") == "held" else ""))
     owe = {n: rec["lanes"][n]["owe"] for n in by["back"] + by["failed"] if rec["lanes"][n].get("owe")}
     for what, text in (("all", "its goal and messages were not checked yet, fleet restart --all does that"),
                        ("wake", "messages wait in its inbox and it was not woken")):
@@ -1187,6 +1190,7 @@ def main(argv):
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--no-proof", action="store_true")
     ap.add_argument("--left-of", metavar="DESK", help=argparse.SUPPRESS)
+    ap.add_argument("--held-id", metavar="NAME", help=argparse.SUPPRESS)  # for fleet reopen
     a, me = ap.parse_args(argv), fp.caller()
     detached = os.environ.pop("FLEET_RESTART_DETACHED", None)  # no child may keep it, a waker or a lane it opens neither
     try:
@@ -1194,6 +1198,10 @@ def main(argv):
             return status()
         if a.left_of:
             return left_of(a.left_of)
+        if a.held_id:
+            x = ((read_rolling() or {}).get("lanes") or {}).get(a.held_id)
+            say(x and held_id(a.held_id, x) or "")
+            return 0
         if not a.all:
             print("usage: fleet restart --all [--wait 15m] [--batch 4] [--cut NAME[,NAME]] [--dry-run] | --status\n"
                   "one desk: fleet desks restart DESK; the computer: fleet prepare-restart", file=sys.stderr)
