@@ -65,9 +65,11 @@ def _card(row):
     """One call card. Issue #140: openedAt, refreshedAt, ageText ('asked 3h ago, not refreshed' or 'STALE: ...'),
     stale (past its TTL), ttl, dueAt and the pinned subject ('acme/widget#12 @ abc1234 (open)'). version (#989) is the one
     `fleet decisions pick --version` checks; answer() checks it too."""
+    import fleet_decisions
     import fleet_mesh
     import fleet_stale
     cid = str(row.get("id") or "")
+    table = row.get("table") if isinstance(row.get("table"), dict) else {}
     question, opts = _options(row)
     info = fleet_stale.age_info(dict(row, status=row.get("status") or "open"))
     return {"id": cid, "num": _num(cid), "from": row.get("from"), "at": row.get("at"), "question": question,
@@ -77,6 +79,7 @@ def _card(row):
             "subject": fleet_mesh.subject_text(row.get("subject")) or None,
             "sourceTag": fleet_mesh.source_tag(row) or None,
             "version": fleet_mesh.decision_version(row),
+            "tabled": fleet_decisions.tabled_words(table) if table.get("state") == "returned" else None,  # #1078
             "policy": row.get("policy") or None}  # issue #552: the PR action policy row that prefilled the rec
 
 

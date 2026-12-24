@@ -72,6 +72,12 @@ const openIt = async () => {
 };
 
 describe("the open call", () => {
+  test("a call that was snoozed and is back says what was written meanwhile", async () => {
+    await start({ tabled: { reason: "Wait for the prices", note: "", next: "", files: [], notes: [{ at: "", by: "DECIDE", text: "Got cheaper" }] } });
+    await openIt();
+    const at = view()!.querySelector(".tabled")!;
+    expect([...at.children].map((e) => e.textContent)).toEqual(["This call was snoozed and is back.", "Why it waited: Wait for the prices", "Note by DECIDE: Got cheaper"]);
+  });
   test("the second half of the double-click that opened it answers nothing", async () => {
     const t = await start();
     fireEvent.click(opener("Q901"), { detail: 1 });

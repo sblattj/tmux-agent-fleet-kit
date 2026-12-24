@@ -211,6 +211,13 @@ describe("snoozed calls", () => {
     expect([1, 2, 3, 4].map((n) => dayOf(row(n), now).title)).toEqual(["Today", "Today", "Tomorrow, Dec 3", "Fri, Dec 4"]);
     expect(dayOf(row(5, { kind: "event", until: null }), now)).toEqual({ key: Infinity, title: "When something happens" });
   });
+  test("what was written while a call waited stands under it; a plain snooze or an older hub adds nothing", () => {
+    const tabled = { reason: "Wait for the prices", note: "", next: "Read the list", files: [], notes: [{ at: "", by: "DECIDE", text: "Got cheaper" }] };
+    render(<SnoozedPanel count={3} rows={[row(20, { tabled }), row(21, { tabled: null }), row(22)]} acted={0} onBack={() => {}} />);
+    expect([...document.querySelectorAll(".tabled")].map((e) => [...e.children].map((d) => d.textContent))).toEqual([
+      ["Why it waited: Wait for the prices", "Next step: Read the list", "Note by DECIDE: Got cheaper"],
+    ]);
+  });
   test("under the mouse a row that left stays in its place and its buttons do nothing", () => {
     const back: string[] = [];
     const el = (rows: SnoozedCall[], acted = 0) => <SnoozedPanel count={rows.length} rows={rows} acted={acted} onBack={(r) => back.push(r.id)} onNewTime={() => {}} />;

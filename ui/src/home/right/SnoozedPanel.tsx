@@ -5,6 +5,7 @@ import type { SnoozedCall } from "../../api/types";
 import { OLD_HUB } from "../../calls/Snoozed";
 import { callSummary } from "../item";
 import { Panel } from "../Panel";
+import { Tabled } from "../Tabled";
 import { useSteady } from "../useSteady";
 
 const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
@@ -59,6 +60,7 @@ export function SnoozedPanel(p: {
             <div className="two-lines" title={r.question}>
               {callSummary(r)}
             </div>
+            <Tabled words={r.tabled} />
             <div className="snz-foot">
               <b>{gone ? "no longer snoozed" : clock(r)}</b> <span className="wait-id">{r.id}</span>
               {r.canReturn ? (

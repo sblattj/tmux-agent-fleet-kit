@@ -199,7 +199,7 @@ Right PageUp PageDown Home End C-c C-d C-l C-u C-r Space`. A literal is at most 
                {"letter": "b", "text": "Tauri calls tmux directly", "rec": false, "downside": null}],
    "openedAt": "2026-12-01T03:31:22Z", "refreshedAt": null, "ageText": "asked 3h ago, not refreshed", "stale": false,
    "ttl": "24h", "dueAt": "2026-12-02T03:31:22Z", "subject": null, "sourceTag": null,
-   "version": "64542408d9c16b9c0d8baaf6c5d37ebd", "policy": null,
+   "version": "64542408d9c16b9c0d8baaf6c5d37ebd", "policy": null, "tabled": null,
    "callLabel": {"kind": "seen", "label": "SEEN BEFORE", "short": "SEEN BEFORE 2x",
                  "line": "same question (shown 2 times, not answered yet)"},
    "allow": ["pick", "edit", "own", "snooze", "refuse"], "topic": "docs",
@@ -208,7 +208,8 @@ Right PageUp PageDown Home End C-c C-d C-l C-u C-r Space`. A literal is at most 
  "snoozed": 1, "snoozedCalls": [
   {"id": "Q344", "question": "Ship the docs page now?", "summary": null, "from": "demo-docs", "topic": "docs",
    "kind": "time", "until": "2026-12-02T14:00:00Z", "back": "back Wed 2026-12-02 09:00 EST", "token": "5f0c...",
-   "canReturn": true}],
+   "canReturn": true, "tabled": {"reason": "Wait for the review", "note": "", "next": "Read the new numbers", "files": [],
+     "notes": [{"at": "2026-12-01T12:00:00Z", "by": "DECIDE", "text": "The second option got cheaper"}]}}],
  "snoozePresets": ["3h", "tomorrow 9am", "2d", "mon 9am"], "notify": true, "retries": [
   {"id": "Q340", "question": "Keep the old name?", "verbatim": "340a", "relayedTo": ["demo-api"], "badge": "failed"}]}
 ```
@@ -236,6 +237,10 @@ same rule. `send`: only `send NUMBER` in DECIDE answers it. `posts` are the lett
 `unchecked` are claims nobody checked. `lanes` are the lanes whose goal file says this call blocks unfinished work.
 `askerRec` is the asker's pick, and `deskRec` is DECIDE's where it differs (else null), with `deskWhy`. `joinedWith` are
 the calls one answer closes with it. An older hub sends no `facts`.
+
+`tabled` (#1078), on a call that came back and on a row of `snoozedCalls`: what people wrote while it was away, `{reason,
+note, next, files, notes: [{at, by, text}]}`. A missing part is empty. Null when nobody wrote anything (a plain snooze) and on a
+call that was never tabled. An older hub sends none.
 
 The open rows of `decisions.jsonl` (`status: "open"`), oldest first. `options` comes from the stored `options`, or
 from the question text when it is empty (`fleet_decisions.split_inline`, then `fleet_mesh.parse_option`). In that

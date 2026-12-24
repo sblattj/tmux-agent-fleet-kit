@@ -109,6 +109,7 @@
    "dueAt": "2026-12-01T19:10:00Z",
    "subject": null,
    "sourceTag": null,
+   "tabled": null,
    "policy": null,
    "allow": [
     "pick",
@@ -157,6 +158,7 @@
    "dueAt": "2026-12-01T19:10:00Z",
    "subject": null,
    "sourceTag": null,
+   "tabled": null,
    "policy": null,
    "allow": [
     "pick",
@@ -213,6 +215,7 @@
    "dueAt": "2026-12-01T19:11:00Z",
    "subject": null,
    "sourceTag": null,
+   "tabled": null,
    "policy": null,
    "allow": [
     "pick",

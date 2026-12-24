@@ -119,6 +119,10 @@
 /* A summary: two lines, then an ellipsis. The whole text is one hover away. */
 .two-lines { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-height: 1.4; overflow: hidden; overflow-wrap: anywhere; }
 
+/* What was written while a call was snoozed, on the call and in the snoozed list */
+.tabled { display: flex; flex-direction: column; gap: 2px; min-width: 0; color: var(--fg-body); font-size: var(--text-sm); line-height: 1.4; overflow-wrap: anywhere; }
+.tabled b { color: var(--fg); font-weight: 600; }
+
 /* One row, one line: the whole text goes in its title. */
 .one { display: flex; align-items: center; gap: 8px; min-height: 30px; min-width: 0; }
 .one > .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

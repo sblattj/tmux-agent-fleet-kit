@@ -154,6 +154,17 @@ export interface Call {
   callLabel?: CallLabel | null;
   /** #1078: what the side list says about the call, by the desk's own rules; an older hub does not send it */
   facts?: CallFacts;
+  /** #1078: only on a call that came back from the table with words; an older hub does not send it */
+  tabled?: TabledWords | null;
+}
+
+/** #1078: what people wrote while a call was tabled; a missing part is empty */
+export interface TabledWords {
+  reason: string;
+  note: string;
+  next: string;
+  files: string[];
+  notes: { at: string; by: string; text: string }[];
 }
 
 /** #1078: see "facts" in docs/ui/api-v1.md */
@@ -290,6 +301,8 @@ export interface SnoozedCall {
   /** which snooze this row shows: one that was moved since is not touched */
   token: string | null;
   canReturn: boolean;
+  /** #1078: missing on an older hub */
+  tabled?: TabledWords | null;
 }
 
 export interface RetryRow {

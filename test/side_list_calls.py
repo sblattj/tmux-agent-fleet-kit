@@ -13,7 +13,7 @@ TOPICS = ("garden-shop", "recipe-book", "bike-routes", "weather-board", "photo-w
 KINDS = {  # one id per case the page or the hub treats in its own way
     "urgent": "Q201", "auth": "Q202", "dueSoon": "Q203", "stale": "Q204", "posts": "Q205", "send": "Q206",
     "differ": "Q207", "unchecked": "Q208", "four": "Q260", "noRec": "Q209", "noOptions": "Q210", "long": "Q211", "joinedA": "Q212",
-    "joinedB": "Q213", "waits": "Q214", "subject": "Q215", "nearlyDue": "Q216"}
+    "joinedB": "Q213", "waits": "Q214", "subject": "Q215", "nearlyDue": "Q216", "returned": "Q230"}
 OPEN, SNOOZED = 60, 10
 PLAIN = ("Show the price before the address?", "Which size for the plant photos?", "Round prices to whole numbers?",
          "Keep the old menu for a month?", "Sort the list by name or by date?", "Add a dark background?",
@@ -99,6 +99,14 @@ def rows(now=None, near=60):
                          status="tabled", table={
                              "kind": "call", "owner": "DECIDE", "token": "tok-Q%d" % n, "at": ago(hours=1),
                              "trigger": trigger, "reason": "Snoozed in DECIDE", "note": "", "next": "", "files": []}))
+    word = "reserve-" * 30
+    for row, notes in ((away[1], 1), (next(c for c in plain if c["id"] == KINDS["returned"]), 2)):
+        row["table"] = dict((row.get("table") or {
+            "kind": "call", "owner": "DECIDE", "token": "tok-back", "at": ago(hours=5), "state": "returned",
+            "trigger": {"kind": "time", "ref": ago(hours=1)}, "files": ["docs/plan.md"]}),
+            reason="Wait for the new prices", note="The supplier answers on Mondays", next="Read the price list",
+            notes=[{"at": ago(hours=3), "by": "DECIDE", "text": "The second option got cheaper"},
+                   {"at": ago(hours=2), "by": "human", "text": "Long part name: " + word}][-notes:])
     return special + plain + away
 
 
