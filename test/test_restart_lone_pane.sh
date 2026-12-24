@@ -55,6 +55,7 @@ cat > "$T/bin/claude" <<STUB
 [ "\${1:-}" != auth ] || exit 0
 n=; s=; prev=; last=
 for a in "\$@"; do case \$prev in -n) n=\$a ;; --session-id|--resume) s=\$a ;; esac; prev=\$a; last=\$a; done
+[ ! -e "$T/mute" ] || { echo "\$\$" >> "$T/mutes"; exec sleep 600; }  # up, and never registers its session
 mkdir -p "$T/typed"
 printf '{"sessionId":"%s","pid":%s,"status":"idle","statusUpdatedAt":%s000}\n' "\$s" "\$\$" "\$(date +%s)" > "$FLEET_CLAUDE_HOME/sessions/\$\$.json"
 printf %s "\$\$" > "$T/typed/\$n.pid"
@@ -150,16 +151,18 @@ mkdir -p "$T/shim"; TMUX_REAL=$(command -v tmux)
 cat > "$T/shim/tmux" <<SHIM
 #!/usr/bin/env bash
 if [ -e "$T/shim/dead" ] && grep -q "running fleet desks up --only DECIDE --resume" "$FLEET_STATE/log/desk-move-DECIDE.log"; then echo x >> "$T/shim/deads"; exit 1; fi
+[ ! -e "$T/shim/silent" ] || exit 1
 case " \$* " in
   *"#{pid}:#{start_time}"*) if [ -e "$T/shim/id" ]; then echo x >> "$T/shim/ids"; [ "\$(wc -l < "$T/shim/ids" | tr -d ' ')" != "\$(cat "$T/shim/id")" ] || exit 1; fi ;;
   *" new-window "*) if [ -e "$T/shim/window" ]; then mv "$T/shim/window" "$T/shim/window.done"; echo "create window failed" >&2; exit 1; fi ;;
+  *" kill-pane "*) if [ -e "$T/shim/kill" ]; then echo x >> "$T/shim/kills"; exit 1; fi ;;
 esac
 exec "$TMUX_REAL" "\$@"
 SHIM
 chmod +x "$T/shim/tmux"
 cp "$R" "$T/roster.good"; REC=$FLEET_STATE/desks/DECIDE.move.json
 clean() { # DECIDE is back on its old session whatever the case before left: each case fails for its own reason only
-  rm -f "$T/shim/window" "$T/shim/id" "$T/shim/ids" "$T/shim/dead" "$T/agy.pid"
+  rm -f "$T/shim/window" "$T/shim/id" "$T/shim/ids" "$T/shim/dead" "$T/shim/kill" "$T/shim/kills" "$T/shim/silent" "$T/mute" "$T/agy.pid"
   c=$(starts DECIDE)
   if [ -e "$REC" ] || [ "$(field DECIDE cli)" = agy ] || ! up DECIDE; then
     "$FLEET" stop DECIDE >/dev/null 2>&1; rm -f "$REC"
@@ -210,7 +213,69 @@ for k in 2 1; do
   t "$L: the failed CLI is stopped" waitfor gone
   back "$L"
 done
-one_session DECIDE
+# issue #1068, 4: one more read fails, the one that asks whether another server runs once the old session is up. The
+# failed pane had the number that a new server gives the old session too
+L="the server id read after the rollback fails"; clean "$L"
+again "$L: before it" DECIDE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 30 --wait
+only DECIDE; c=$(starts DECIDE); p=$(field DECIDE pane)
+echo 0 > "$T/shim/id"; FLEET_PROOF_TIMEOUT=6 moved; n=$(wc -l < "$T/shim/ids" | tr -d ' ')
+back "$L: control: no read fails"
+for k in $(seq 2 "$n"); do
+  clean "$L, read $k of $n"; only DECIDE; c=$(starts DECIDE)
+  echo "$k" > "$T/shim/id"; FLEET_PROOF_TIMEOUT=6 moved; back "$L, read $k of $n"
+done
+
+recover() { run env PATH="$T/shim:$PATH" "$FLEET" desks move DECIDE --recover "$@"; }
+kept() { # label -> not called back, and the record is there for the next --recover
+  hasnt "$1: not called back" "$out" "is on its old session"
+  hasnt "$1: not called finished" "$out" "finished the interrupted move"
+  t "$1: the move record is kept" test -e "$REC"
+}
+# issue #1068, 1: the old session's process stays up and never registers
+L="the old session never registers"; clean "$L"; touch "$T/mute"
+FLEET_PROOF_TIMEOUT=6 moved
+eq "$L: exit 1" 1 "$rc"
+t "$L: control: its process ran" test -s "$T/mutes"
+t "$L: control: its pane is up" up DECIDE
+has "$L: it says so" "$out" "its start was not confirmed"
+hasnt "$L: a desk with a live pane is not called down" "$out" "is down"
+kept "$L"
+recover; eq "$L: --recover: exit 1" 1 "$rc"
+has "$L: --recover says so" "$out" "its start was never confirmed"
+kept "$L: --recover"
+rm -f "$T/mute"; run "$FLEET" stop DECIDE; eq "$L: fleet stop" 0 "$rc"
+touch "$T/mute"; FLEET_PROOF_TIMEOUT=6 recover; eq "$L: --recover starts it, still mute: exit 1" 1 "$rc"
+has "$L: --recover starts it, still mute: it says so" "$out" "its start was not confirmed"
+kept "$L: --recover starts it, still mute"
+rm -f "$T/mute"; run "$FLEET" stop DECIDE; c=$(starts DECIDE)
+FLEET_PROOF_TIMEOUT=30 recover; eq "$L: --recover once it is well: exit 0" 0 "$rc" || said
+back "$L: --recover once it is well"
+
+# issue #1068, 2: tmux does not answer --recover
+L="--recover and a silent tmux"; clean "$L"
+python3 "$KIT/lib/fleet_desk_move.py" record DECIDE --mode cli --to-cli agy --runner 999999 >/dev/null 2>&1
+t "$L: control: a move record" test -s "$REC"
+touch "$T/shim/silent"; recover --no-proof; rm -f "$T/shim/silent"
+eq "$L: exit 1" 1 "$rc"; kept "$L"
+has "$L: it says why" "$out" "can't tell whether pane"
+t "$L: DECIDE runs" up DECIDE
+recover --no-proof; eq "$L: once tmux answers: exit 0" 0 "$rc"
+has "$L: once tmux answers: it says what it found" "$out" "the move never took effect"
+t "$L: once tmux answers: the record is gone" test ! -e "$REC"
+
+# issue #1068, 3: the failed pane can't be stopped
+L="the failed pane can't be stopped"; clean "$L"
+printf '#!/usr/bin/env bash\necho $$ > "%s"\ntouch "%s"\nexec sleep 600\n' "$T/agy.pid" "$T/shim/kill" > "$T/bin/agy"
+FLEET_RESTART_RETRY_WAIT=1 FLEET_PROOF_TIMEOUT=6 moved
+t "$L: control: a kill failed" test -s "$T/shim/kills"
+eq "$L: the row still names the CLI that runs there" agy "$(field DECIDE cli)"
+eq "$L: the old session was not started beside it" "$c" "$(starts DECIDE)"
+has "$L: it says so" "$out" "could not be stopped"
+kept "$L"
+recover; eq "$L: --recover: exit 1" 1 "$rc"; kept "$L: --recover"
+rm -f "$T/shim/kill"; run "$FLEET" stop DECIDE; eq "$L: fleet stop" 0 "$rc"
+FLEET_PROOF_TIMEOUT=30 recover; eq "$L: --recover after it: exit 0" 0 "$rc" || said
+back "$L: --recover after it"
 
 echo
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; exit 1; fi

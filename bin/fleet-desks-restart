@@ -469,7 +469,7 @@ print(fleet_desk_tabs.refusal(sys.argv[2], sys.argv[3]) or "")
 PY
 }
 # ------------------------------------------------------------------ fleet desks move (issues #660, #661)
-move_unlock() { exec 8>&- 2>/dev/null || true; unset FLEET_LIFECYCLE_LOCK; } # let DESK's lane lock go
+move_unlock() { exec 8>&-; unset FLEET_LIFECYCLE_LOCK; } # let DESK's lane lock go. No 2>/dev/null here: after exec it would stay, and every later FAIL of this shell with it (#1068)
 move_lock() { # -> 0 once this shell holds DESK's lane lock on descriptor 8 (exported for the stop and the launch);
   # 1 with the reason in $mlock_err. The flock is on the open file, so it stays held after the python helper exits.
   local out
@@ -514,26 +514,62 @@ move_relay() { # DESK is on its final session: let the lane lock go, then start 
   if [ -z "$relay" ]; then relaynote="; the relay agent was not a running side run of $desk"
   elif [ -z "$relaynote" ]; then relaynote=$(relay_again "$relay"); fi
 }
+came_back() { # desks up's output, its exit code -> 0 when it says DESK is back (issue #1068): the launcher's own OK line (its
+  # proof passed; a later step of desks up may still fail, #228), or DESK was live already and its start is confirmed
+  grep -q "^OK $desk cli=" "$1" 2>/dev/null && return 0
+  [ "$2" = 0 ] && grep -q "^$desk already live (pane " "$1" 2>/dev/null && [ "$(roster_get "$desk" launchPending)" != true ]
+}
+not_confirmed() { # pane sid -> 0 and prints why when DESK's start was never confirmed and its pane does not work now either
+  local st why
+  [ "$(roster_get "$desk" launchPending)" = true ] || return 1
+  case $(roster_get "$desk" cli) in ''|claude)
+    st=$(claude_status "$2")
+    [ -n "$st" ] || { echo "Claude Code has not registered session $2"; return 0; } ;;
+  esac
+  why=$(idle_now "$1" "$2") && return 1  # at its own empty prompt: it works, however its launch proof ended
+  echo "$why"
+}
+stop_failed_pane() { # the pane of the CLI that did not come up is closed -> 0; still there, or nobody can tell, after 3 tries -> 1
+  local i
+  for i in 1 2 3; do
+    pane_alive "$newp" || return 0
+    [ "$i" = 1 ] || sleep "${FLEET_RESTART_RETRY_WAIT:-5}"
+    env -u FLEET_ROLE -u FLEET_NAME "$FLEET" stop "$desk" 2>&1 | tee -a "$LOG" || true
+  done
+  ! pane_alive "$newp"
+}
 move_rollback() { # why -> DESK did not come up as moved: stop the new pane, put the old settings back, resume the old session
-  local why=$1 rp rs rcli rrc=1 rsrv
+  local why=$1 rp rs rcli rrc=1 rsrv ours= rout=$STATE/log/desk-restart-$desk.up.out
   log "FAIL $desk did not come up as moved: $why; rolling it back to its old session"
   rsrv=$(server_id); pane_alive "$newp" || newp=none  # a pane that is gone cannot be mistaken for the one the rollback opens
   # the old pane was stopped before the move, so one that lives is the failed one's
-  if pane_alive "$newp"; then env -u FLEET_ROLE -u FLEET_NAME "$FLEET" stop "$desk" 2>&1 | tee -a "$LOG" || true; fi
+  if ! stop_failed_pane; then  # issue #1068: its old settings on the row now would call this pane its old session
+    move_relay
+    log "FAIL pane $newp of the move that failed could not be stopped, so the old session was not started; the move record $MREC is kept"
+    tell "$WHAT of $desk FAILED: $why; and its new pane $newp could not be stopped, so its old session was not started: run fleet stop $desk, then fleet desks move $desk --recover$relaynote. Log: $LOG"
+    return 0
+  fi
   rs=$(python3 "$MOVE_PY" get "$desk" from.session_id || true); rcli=$mfcli
   if python3 "$MOVE_PY" apply "$desk" from 2>&1 | tee -a "$LOG"; then
     local rb=(desks up --only "$desk" --resume --reopen "$desk")
     [ -z "$dir" ] || [ ! -d "$dir" ] || rb+=(--dir "$dir")
     [ "$noproof" = 0 ] || rb+=(--no-proof)
     log "running fleet ${rb[*]}"
-    set +e; env -u FLEET_ROLE -u FLEET_NAME "$FLEET" "${rb[@]}" 2>&1 | tee -a "$LOG"; rrc=${PIPESTATUS[0]}; set -e
+    set +e; env -u FLEET_ROLE -u FLEET_NAME "$FLEET" "${rb[@]}" 2>&1 | tee "$rout" | tee -a "$LOG"; rrc=${PIPESTATUS[0]}; set -e
+  else : > "$rout"
   fi
   rp=$(roster_get "$desk" pane)
   # known to be its own, not "tmux does not answer": the row still names the dead pane when desks up opened none
-  if lane_owns_pane "$desk" "$rp" --no-dead && { [ "$rp" != "$newp" ] || other_server "$rsrv"; } && [ "$(roster_get "$desk" session_id)" = "$rs" ] && [ "$(roster_get "$desk" cli)" = "$rcli" ]; then
+  if lane_owns_pane "$desk" "$rp" --no-dead && [ "$(roster_get "$desk" session_id)" = "$rs" ] && [ "$(roster_get "$desk" cli)" = "$rcli" ] \
+     && { [ "$rp" != "$newp" ] || other_server "$rsrv" || grep -q "^OK $desk cli=" "$rout"; }; then ours=1; fi
+  if [ -n "$ours" ] && came_back "$rout" "$rrc"; then
     python3 "$MOVE_PY" drop "$desk"; move_relay
     log "rolled back: $desk is on its old session $rs ($rcli) again, pane $rp (desks up exit $rrc)"
     tell "$WHAT of $desk FAILED: $why; rolled back: $desk is on its old session $rs ($rcli) again, pane $rp$relaynote. Log: $LOG"
+  elif [ -n "$ours" ]; then  # issue #1068: up, but nobody saw it work
+    move_relay
+    log "FAIL the rollback opened pane $rp for $desk's old session $rs ($rcli), but its start was not confirmed (desks up exit $rrc); the move record $MREC is kept"
+    tell "$WHAT of $desk FAILED: $why; the rollback opened pane $rp for its old session $rs ($rcli), but its start was not confirmed (desks up exit $rrc), so $desk may not work: look at it (fleet attach $desk), then run fleet desks move $desk --recover$relaynote. Log: $LOG"
   else
     move_relay
     log "FAIL the rollback did not bring $desk back either (desks up exit $rrc, pane ${rp:-none}); the move record $MREC is kept"
@@ -821,7 +857,7 @@ esac
 sid=$(roster_get "$desk" session_id); cli=$(roster_get "$desk" cli)
 
 recover_move() { # issue #660: finish or undo a move whose runner stopped half way (synchronous, in the caller's shell)
-  local op rpid mode fcli fsid tcli tsid p ncli nsid out msg rb rrc relaynote= mlock_err= dir
+  local op rpid mode fcli fsid tcli tsid p ncli nsid out msg rb rrc relaynote= mlock_err= dir unsure rout=$STATE/log/desk-restart-$desk.up.out
   if [ ! -f "$MREC" ]; then echo "OK $desk: no interrupted desk move"; return 0; fi
   rpid=$(python3 "$MOVE_PY" get "$desk" runner || true)
   if [ -n "$rpid" ] && [ "$rpid" != $$ ] && kill -0 "$rpid" 2>/dev/null && ps -p "$rpid" -o args= 2>/dev/null | grep -q fleet-desks-restart; then
@@ -836,7 +872,14 @@ recover_move() { # issue #660: finish or undo a move whose runner stopped half w
   relay=$(python3 "$MOVE_PY" get "$desk" relay || true)
   p=$(roster_get "$desk" pane); ncli=$(roster_get "$desk" cli); ncli=${ncli:-claude}; nsid=$(roster_get "$desk" session_id)
   log "recover the move of $desk ($mode: $fcli session $fsid -> $tcli${tsid:+ session $tsid}); now ${p:-no pane}, $ncli session ${nsid:-none}"
+  # issue #1068: "tmux does not answer" is not "it runs"
+  if [ -n "$p" ] && [ "$(lane_pane_state "$desk" "$p" --no-dead)" = unknown ]; then
+    move_unlock; die "can't tell whether pane $p is still $desk's, so nothing was changed and the move record $MREC is kept: run it again once tmux answers"
+  fi
   if pane_alive "$p"; then
+    if unsure=$(not_confirmed "$p" "$nsid"); then
+      move_unlock; die "$desk's pane $p is up on $ncli session ${nsid:-none}, but its start was never confirmed ($unsure), so the move record $MREC is kept: look at it (fleet attach $desk) and run this again once it is at its prompt, or run fleet stop $desk first to go back to its old session $fsid ($fcli)"
+    fi
     if [ "$ncli" = "$fcli" ] && [ "$nsid" = "$fsid" ]; then
       python3 "$MOVE_PY" drop "$desk"; msg="the move never took effect: $desk is on its old session $fsid ($fcli); dropped the move record"
     elif [ "$ncli" = "$tcli" ] && { [ "$mode" = cli ] || [ "$nsid" = "$tsid" ]; }; then
@@ -849,10 +892,12 @@ recover_move() { # issue #660: finish or undo a move whose runner stopped half w
     dir=$(roster_get "$desk" dir)
     rb=(desks up --only "$desk" --resume --reopen "$desk"); [ -z "$dir" ] || [ ! -d "$dir" ] || rb+=(--dir "$dir"); [ "$noproof" = 0 ] || rb+=(--no-proof)
     log "running fleet ${rb[*]}"
-    set +e; env -u FLEET_ROLE -u FLEET_NAME "$FLEET" "${rb[@]}" 2>&1 | tee -a "$LOG"; rrc=${PIPESTATUS[0]}; set -e
+    set +e; env -u FLEET_ROLE -u FLEET_NAME "$FLEET" "${rb[@]}" 2>&1 | tee "$rout" | tee -a "$LOG"; rrc=${PIPESTATUS[0]}; set -e
     p=$(roster_get "$desk" pane)
-    if pane_alive "$p" && [ "$(roster_get "$desk" session_id)" = "$fsid" ]; then
+    if lane_owns_pane "$desk" "$p" --no-dead && [ "$(roster_get "$desk" session_id)" = "$fsid" ] && came_back "$rout" "$rrc"; then
       python3 "$MOVE_PY" drop "$desk"; msg="rolled back: $desk is on its old session $fsid ($fcli) again, pane $p"
+    elif lane_owns_pane "$desk" "$p" --no-dead; then
+      move_unlock; die "pane $p is open for $desk's old session $fsid ($fcli), but its start was not confirmed (desks up exit $rrc); the move record $MREC is kept: look at it (fleet attach $desk), then run this again. Log: $LOG"
     else
       move_unlock; die "the rollback of $desk to its old session $fsid ($fcli) did not bring it back (desks up exit $rrc); the move record $MREC is kept. Log: $LOG"
     fi

@@ -287,7 +287,7 @@ t "7: the old relay side run was stopped with the pane" grep -q "stopped 1 side 
 t "7: the relay agent is alive again" until_ok 80 bash -c '"$1" relay ls | grep -q alive' _ "$FLEET" || "$FLEET" relay ls | sed 's/^/    /'
 t "7: on a new side run" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(relay_id)" "$s0"
 t "7: under ROUTE" bash -c 'jq -r --arg i "$1" "select(.id == \$i) | .parent" "$2" | tail -1 | grep -qx ROUTE' _ "$(relay_id)" "$FLEET_STATE/sides.jsonl"
-t "7: the outcome line says the relay agent was started again" bash -c 'grep "desk move of ROUTE done" "$1" | grep -q "relay agent stopped with the old pane and was started again"' _ "$IN"
+t "7: the outcome line says the relay agent was started again" bash -c 'grep "desk move of ROUTE done" "$1" | grep -q "relay agent stopped with the old pane and was started again"' _ "$IN" || grep "desk move of ROUTE" "$IN" | tail -1 | cut -c1-600 | sed 's/^/    inbox: /'
 
 echo "---"
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; else echo "$FAILS FAIL"; exit 1; fi
