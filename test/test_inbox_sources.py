@@ -16,6 +16,7 @@ Run: python3 -m unittest test/test_inbox_sources.py
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -101,7 +102,9 @@ class Base(unittest.TestCase):
     def msgs(self, rows):
         self.jsonl("msgs.jsonl", rows)
 
-    def config(self, texts=True, plain=(), watch=None):
+    def config(self, texts=True, plain=(), watch="accepted"):
+        """watch="accepted" (the default here) is the explicit per-chat setting; None writes no watch line, which is
+        what a setup has before issue #1070 and what a new one has."""
         out = []
         if texts:
             out.append('[sources.texts]\ncmd = ["%s"]\nlist_cmd = ["%s"]\n%s' % (
@@ -144,7 +147,30 @@ class Base(unittest.TestCase):
         return r.stdout
 
     def calls(self):
-        return json.loads(self.py("print(json.dumps(mesh.decisions()))"))
+        rows = json.loads(self.py("print(json.dumps(mesh.decisions()))"))
+        for c in rows:  # issue #1070: every sources call has one rec, and a downside on each other option
+            if c.get("source") != "inbox" or c["question"].startswith("OLD "):
+                continue
+            opts = c["options"]
+            self.assertEqual(sum(bool(o.get("rec")) for o in opts), 1, opts)
+            self.assertTrue(all(o.get("downside") for o in opts if not o.get("rec")), opts)
+        return rows
+
+    def existing(self, convs=("t-a",), **extra):
+        """The state an earlier version left: an accepted list that says nothing about new chats."""
+        os.makedirs(self.lists, mode=0o700, exist_ok=True)
+        doc = {"sources": {}, "conversations": {"texts": {i: {"at": "2026-01-01T00:00:00Z", "label": i} for i in convs}},
+               "declined": {}, "at": "2026-01-01T00:00:00Z", "by": "upgrade"}
+        doc.update(extra)
+        with open(os.path.join(self.lists, "accepted.json"), "w") as f:
+            json.dump(doc, f)
+
+    def accepted(self):
+        with open(os.path.join(self.lists, "accepted.json")) as f:
+            return json.load(f)
+
+    def inbox_poll(self):
+        return self.poll(FLEET_ROLE="inbox", FLEET_NAME="INBOX")
 
     def answer(self, cid, text, who=None):
         desk = self.py("print(mesh.desk_name())").strip()
@@ -1192,17 +1218,14 @@ class AskTest(Base):
         self.ask()
         self.assertFalse(self.ran())
 
-    def test_a_gone_conversation_is_offered_as_a_drop(self):
+    def test_a_gone_conversation_is_not_offered_as_a_drop(self):
         self.refresh()
         self.ok("accept", "texts", "--all")
         self.rows(THREE[:2])
         self.refresh()
-        rows = self.ask()
-        self.assertEqual(len(rows), 1)
-        self.assertRegex(rows[0]["question"], r"-1 [^;]*Climbing group")
-        self.answer(rows[0]["id"], "a")
+        self.assertEqual(self.ask(), [])
         self.msgs([msg("m7", "t-c"), msg("m8", "t-a")])
-        self.assertEqual(self.ids(self.poll()), ["texts m8"])
+        self.assertEqual(sorted(self.ids(self.poll())), ["texts m7", "texts m8"])
 
     def test_an_empty_or_failed_list_offers_no_drop(self):
         self.refresh()
@@ -1415,6 +1438,250 @@ class WatchAllTest(Base):
         self.config(watch="all")
         for parser_env in ({}, {"FLEET_INBOX_TOML_SUBSET": "1"}):
             self.assertIn('every conversation (watch = "all")', self.ok("accepted", **parser_env))
+
+
+class NewSetupTest(Base):
+    """Issue #1070: a new setup reads every chat."""
+
+    def setUp(self):
+        super().setUp()
+        self.config(watch=None)
+
+    def test_every_chat_is_read_with_no_call(self):
+        r = self.inbox_poll()
+        self.assertEqual(sorted(self.ids(r)), ["texts m1", "texts m2", "texts m30"])
+        self.assertEqual(self.calls(), [])
+        h = self.handed()
+        self.assertEqual(h["watch"], "all")
+        first = h["allSince"]
+        self.msgs([msg("m4", "t-unlisted")])
+        self.assertEqual(self.ids(self.inbox_poll()), ["texts m4"])
+        self.assertEqual(self.handed()["allSince"], first, "the turn-on time stays put")
+
+    def test_it_stays_that_way(self):
+        self.inbox_poll()
+        self.msgs([msg("m4", "t-z")])
+        self.assertEqual(self.ids(self.inbox_poll()), ["texts m4"])
+        self.assertIn('every conversation', self.ok("accepted"))
+
+    def test_config_saying_otherwise_wins(self):
+        self.config(watch="accepted")
+        r = self.inbox_poll()
+        self.assertFalse(self.ran())
+        self.assertIn("INBOX-SKIP texts nothing accepted", r.stderr)
+        self.assertNotIn("Read every chat", self.calls()[0]["question"])
+
+    def test_first_run_being_the_ask_verb_is_still_new(self):
+        self.ok("ask")
+        self.assertEqual(len(self.ids(self.inbox_poll())), 3)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_chat_source_added_after_the_first_poll(self):
+        self.config(texts=False, plain=["mail"])
+        self.inbox_poll()
+        self.config(plain=["mail"], watch=None)
+        self.assertIn("texts m1", self.ids(self.inbox_poll()))
+
+
+class ExistingSetupTest(Base):
+    """Issue #1070: an existing per-chat setup is asked once and is never widened without a yes."""
+
+    def setUp(self):
+        super().setUp()
+        self.config(watch=None)
+        self.existing()
+
+    def ask(self):
+        r = self.inbox_poll()
+        self.assertEqual(self.ids(r), ["texts m1"], "not widened by the update")
+        self.assertNotIn("watch", self.handed())
+        rows = self.calls()
+        self.assertEqual(len(rows), 1)
+        q = rows[0]
+        self.assertIn("Read every chat", q["question"])
+        self.assertTrue(q["options"][0]["rec"])
+        self.assertIn("read them all", q["options"][0]["text"])
+        self.assertIn("more tokens", q["options"][0]["downside"])
+        return q["id"]
+
+    def test_yes_takes_effect_with_no_file_edit(self):
+        cid = self.ask()
+        self.inbox_poll()
+        self.assertEqual(len(self.calls()), 1, "one call at a time, and no per-chat call beside it")
+        for answer in ("a",):
+            self.answer(cid, answer)
+        self.msgs([msg("m4", "t-b"), msg("m5", "t-unlisted")])
+        r = self.inbox_poll()
+        self.assertEqual(self.ids(r), ["texts m4", "texts m5"])
+        h = self.handed()
+        self.assertEqual(h["watch"], "all")
+        self.assertGreater(h["allSince"], "2026-02", "old messages are not replayed: since the answer")
+        self.assertEqual(h["since"], {"t-a": "2026-01-01T00:00:00Z"})
+        self.inbox_poll()
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_typed_yes(self):
+        cid = self.ask()
+        self.answer(cid, "yes")
+        self.inbox_poll()
+        self.assertEqual(self.accepted()["chats"], "all")
+
+    def test_keep_is_remembered_and_new_chats_are_still_asked(self):
+        cid = self.ask()
+        self.answer(cid, "b")
+        self.msgs([msg("m1", "t-a"), msg("m4", "t-b")])
+        r = self.inbox_poll()
+        self.assertEqual(self.ids(r), [])
+        self.assertEqual(self.accepted()["chats"], "accepted")
+        rows = self.calls()
+        self.assertEqual(len(rows), 2)
+        self.assertNotIn("Read every chat", rows[1]["question"])
+        self.answer(rows[1]["id"], "c")
+        self.inbox_poll()
+        self.inbox_poll()
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_free_text_widens_nothing_and_is_not_asked_again(self):
+        cid = self.ask()
+        self.answer(cid, "not sure, maybe later")
+        self.inbox_poll()
+        self.assertNotEqual(self.accepted().get("chats"), "all")
+        self.inbox_poll()
+        self.assertEqual(sum("Read every chat" in c["question"] for c in self.calls()), 1)
+        self.assertNotIn("watch", self.handed())
+
+    def test_an_answer_that_is_not_the_humans_widens_nothing(self):
+        cid = self.ask()
+        self.answer(cid, "a", who="SOMELANE")
+        self.inbox_poll()
+        self.assertNotEqual(self.accepted().get("chats"), "all")
+
+    def test_muted_chats_stay_muted_after_yes(self):
+        self.existing(declined={"texts": ["t-b"]})
+        cid = self.ask()
+        self.assertIn("1 muted", self.calls()[0]["question"])
+        self.answer(cid, "a")
+        self.msgs([msg("m4", "t-b"), msg("m5", "t-c")])
+        self.assertEqual(self.ids(self.inbox_poll()), ["texts m5"])
+
+    def test_an_explicit_watch_is_never_asked_about(self):
+        self.config(watch="accepted")
+        self.inbox_poll()
+        self.assertFalse(any("Read every chat" in c["question"] for c in self.calls()))
+
+
+class NoDropTest(Base):
+    """Issue #1070: a chat that left the list is never proposed for removal and stays read."""
+
+    def quiet_list(self):
+        self.rows([conv("t-%02d" % i, "Chat %d" % i, last="2026-01-%02dT00:00:00Z" % (i % 27 + 1)) for i in range(25)])
+        self.refresh()
+
+    def test_a_quiet_chat_falls_off_a_25_row_list(self):
+        self.refresh()
+        self.ok("accept", "texts", "t-a", "t-b", "t-c")
+        self.inbox_poll()
+        self.quiet_list()
+        self.msgs([msg("m9", "t-a")])
+        self.assertEqual(self.ids(self.inbox_poll()), ["texts m9"])
+        for c in self.calls():
+            self.assertNotIn("no longer listed", c["question"])
+            self.assertIsNone(re.search(r"(?<![\w-])-\d+ texts", c["question"]), c["question"])
+
+    def old_call(self):
+        """A call the earlier version opened, with a gone chat in it."""
+        rows = [{"op": "+", "source": "texts", "id": "t-b", "label": "Bob", "n": 1},
+                {"op": "-", "source": "texts", "id": "t-a", "label": "Alice", "n": 2}]
+        res = self.py("print(mesh.t_decision_open({'from': 'INBOX', 'source': 'inbox', 'question': 'OLD Update what "
+                      "INBOX reads?', 'options': [{'text': 'accept all: make every change listed here'}, {'text': "
+                      "'pick: type the numbers to take, like +1 +3'}, {'text': 'keep as is: change nothing'}], "
+                      "'allow': ['pick', 'own', 'snooze', 'refuse']}))")
+        cid = re.search(r"Q\d+", res).group(0)
+        with open(os.path.join(self.lists, "sources-ask.json"), "w") as f:
+            json.dump({"pending": {"callId": cid, "at": "2026-01-01T00:00:00Z", "rows": rows, "unseen": {}}}, f)
+        return cid
+
+    def test_an_old_pending_call_still_settles_and_accept_all_drops_nothing(self):
+        self.existing()
+        cid = self.old_call()
+        self.answer(cid, "a")
+        self.msgs([msg("m4", "t-a"), msg("m5", "t-b")])
+        r = self.inbox_poll()
+        self.assertEqual(self.ids(r), ["texts m4", "texts m5"])
+        self.assertEqual(sorted(self.accepted()["conversations"]["texts"]), ["t-a", "t-b"])
+        self.assertIn("left in place", r.stderr)
+
+    def test_an_old_pending_call_with_the_drop_typed_by_number_is_honored(self):
+        self.existing()
+        cid = self.old_call()
+        self.answer(cid, "-2")
+        self.inbox_poll()
+        self.assertEqual(self.accepted()["conversations"]["texts"], {})
+
+
+class MuteHintTest(Base):
+    """Issue #1070: the item INBOX reports says how to mute its chat."""
+
+    def test_the_command_is_on_the_item_and_safe_to_paste(self):
+        self.config(watch=None)
+        self.msgs([msg("m1", "t-a"), msg("m2", "a b;$(x)"), msg("m3", "-dash")])
+        r = self.fleet("poll", "--json")
+        got = {o["id"]: o.get("mute") for o in map(json.loads, r.stdout.splitlines()) if "id" in o}
+        self.assertEqual(got["m1"], "fleet inbox sources drop texts t-a")
+        self.assertEqual(got["m2"], "fleet inbox sources drop texts 'a b;$(x)'")
+        self.assertEqual(got["m3"], "fleet inbox sources drop texts -- -dash")
+        for cmd in got.values():
+            self.ok(*shlex.split(cmd)[3:])
+        self.msgs([msg("m4", "t-a"), msg("m5", "a b;$(x)"), msg("m6", "-dash")])
+        self.assertEqual(self.ids(self.poll()), [])
+
+    def test_a_source_with_no_list_has_no_hint(self):
+        self.config(texts=False, plain=["mail"])
+        r = self.fleet("poll", "--json")
+        self.assertNotIn('"mute"', r.stdout)
+
+
+class ExporterIgnoresWatchTest(Base):
+    """Issue #1070: an exporter that does not know "watch" prints only accepted chats; nobody may think otherwise."""
+
+    WARN = 'ignores "watch"'
+
+    def setUp(self):
+        super().setUp()
+        self.config(watch=None)
+
+    def test_warned_until_a_chat_nobody_accepted_shows_up(self):
+        self.msgs([])
+        self.inbox_poll()
+        self.assertIn(self.WARN, self.ok("accepted"))
+        self.rows([conv("t-a", "Alice Example", last="2099-01-01T00:00:00Z")])
+        self.refresh()
+        out = self.ok("accepted")
+        self.assertIn("1 such chat", out)
+        self.msgs([msg("m1", "t-a")])
+        self.inbox_poll()
+        self.assertNotIn(self.WARN, self.ok("accepted"))
+
+    def test_an_accepted_chat_is_no_proof(self):
+        self.refresh()
+        self.ok("accept", "texts", "t-a")
+        self.msgs([msg("m1", "t-a")])
+        self.inbox_poll()
+        self.assertIn(self.WARN, self.ok("accepted"))
+
+    def test_nothing_to_warn_about_per_chat(self):
+        self.config(watch="accepted")
+        self.inbox_poll()
+        self.assertNotIn(self.WARN, self.ok("accepted"))
+
+    def test_doctor(self):
+        self.msgs([])
+        self.inbox_poll()
+        code = ("import sys, json; sys.path.insert(0, sys.argv[1]); import fleet_doctor as D; "
+                "print(json.dumps(D.check_inbox_reads()))")
+        r = subprocess.run([sys.executable, "-c", code, LIB], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(self.WARN, json.loads(r.stdout)[0]["detail"])
 
 
 class UpgradeTest(Base):

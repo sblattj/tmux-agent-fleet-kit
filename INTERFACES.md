@@ -2165,9 +2165,8 @@ back but the relay's own acks. Ingest (primary INBOX) and the conflict check bui
   null), "until", "done", "got": {sender: [ids]}, "missing": [senders]}`, senders in `--from` order.
 
 ### fleet inbox sources (lib/fleet_inbox_sources.py, issue #402)
-Poll runs and prints accepted sources and conversations only. A source without `list_cmd` is accepted whole; one with it
-is accepted per conversation, and its `cmd` is not run while none is. The two are stored apart, so adding or removing
-`list_cmd` never widens what is read.
+A source without `list_cmd` is read once accepted whole. One with it is read whole or per conversation (below); per
+conversation its `cmd` is not run while none is accepted. Acceptances of sources and of conversations are stored apart.
 - `list_cmd` prints JSONL `{"id", "label", "count", "last"}`: `id` required (one line, up to 200 characters), `last` ISO
   8601; other keys are dropped. Id `new-senders` = conversations that start later, from someone not listed.
 - `cmd` of a `list_cmd` source gets `FLEET_INBOX_ACCEPTED`, the path of a 0600 JSON file that is deleted after the run:
@@ -2177,13 +2176,22 @@ is accepted per conversation, and its `cmd` is not run while none is. The two ar
   when it says `"via": "new-senders"`, that row is accepted, and its `thread` is set and not declined. What is left out
   is not marked seen. Declined = dropped by the human, or listed but not accepted when `new-senders` was accepted;
   accepting an id takes it off.
-- `watch = "all"` (#670; default `"accepted"`, only with `list_cmd`, any other value or no `list_cmd` is a config error):
-  the source is read with nothing accepted, an item passes when its `thread` is set, is not `new-senders` and is not
-  declined (declined = muted: `drop SOURCE ID` takes any id, listed or not; `accept` unmutes; `drop SOURCE` with no id
-  exits 1). The handed file adds `"watch": "all", "allSince": ISO`, the time a marking poll first saw the mode on
-  (`watch-all.json`, forgotten once the mode is off; a `--no-mark` poll before that hands the current time). The
-  exporter reads every conversation not declined, messages after `since[ID]` or else `allSince`. No call rows are
-  made for the source, not even a gone conversation.
+- Whole or per conversation (#670, #1070): the source's `watch` (`"all"` or `"accepted"`, only with `list_cmd`; any
+  other value or no `list_cmd` is a config error), else `accepted.json` `"chats"` (`"all"` or `"accepted"`), else per
+  conversation. A new setup (no `accepted.json`, no `sources-log.jsonl`, no `seen-*.jsonl`) is written with
+  `"chats": "all"`. A setup without the key is never widened by an update.
+- Read whole, the source needs nothing accepted: an item passes when its `thread` is set, is not `new-senders` and is
+  not declined (declined = muted: `drop SOURCE ID` takes any id, listed or not; `accept` unmutes; `drop SOURCE` with no
+  id exits 1). The handed file adds `"watch": "all", "allSince": ISO`, the time a marking poll (or the yes) first turned
+  the mode on (`watch-all.json`, forgotten once the mode is off; a `--no-mark` poll before that hands the current
+  time). The exporter reads every conversation not declined, messages after `since[ID]` or else `allSince`. No call rows
+  are made for the source.
+- Items of a `list_cmd` source from `poll` and `what-changed` carry the mute command: `mute` in JSON,
+  ` [mute: fleet inbox sources drop SOURCE ID]` in text (id shell-quoted; none for `new-senders`, no thread, or an id
+  over 200 characters or with control characters).
+- Exporter check: a marking poll that keeps an item of a chat nobody accepted records it (`watch-all-seen.json`). Until
+  then `accepted` prints a `WARN` line and `fleet doctor` a hint: an exporter that ignores `watch` and `allSince` prints
+  accepted chats only.
 - `suggested [--refresh] [--json]`, `accepted [--json]`: read. `--refresh` runs every `list_cmd` now (exit 1 when one
   fails; the last good list stays).
 - `accept SOURCE [ID...|--all]`, `drop SOURCE [ID...]`: the human's own shell. Exit 3 for any `FLEET_ROLE`, DECIDE
@@ -2194,16 +2202,23 @@ is accepted per conversation, and its `cmd` is not run while none is. The two ar
   one call opens when the lists differ in a way not settled. Not with `--no-mark`; cost mode holds the refresh and the
   ask, not the answer.
 - The call (`source: inbox`): numbered rows, whole sources, then at most 20 conversations newest first, then
-  `new-senders` with its downside, then accepted conversations gone from the list (`-N`; an empty list offers none).
-  Options accept all (the shown rows only), pick (`+N`/`-N`/`N`), keep as is. The rows are frozen when the call opens.
+  `new-senders` with its downside. It never proposes a drop: a chat missing from the list stays accepted. Options
+  accept all (recommended; the shown rows only), pick (`+N`/`N`), keep as is; the other two carry their downside. The
+  rows are frozen when the call opens. In a call an earlier version opened, accept all applies its additions only; a
+  `-N` typed by number is still taken.
   Only an answer by the human or the DECIDE desk counts (the check of `fleet watch repos`). It settles the rows
   shown for good, also when it is free text and so changes nothing; a conversation not shown is asked once its `last`
   moves. A bare pick, an overtaken call or another
   sender's answer writes nothing and settles nothing.
+- The chats call (#1070): opened once, before any row call, when `accepted.json` has no `"chats"` and an active
+  `list_cmd` source has no `watch`. Options "read them all from now on" (recommended) and "keep per-chat accept". Only
+  an authentic yes writes `"chats": "all"`; keep writes `"accepted"`; free text or an amended answer writes nothing;
+  none of those is asked again (`sources-ask.json` `chatsAsked`). An overtaken call or another sender's answer is asked
+  again. Muted chats stay muted.
 - Upgrade: with neither `accepted.json` nor `sources-log.jsonl` there, configured sources without `list_cmd` start out
   accepted (logged `how: upgrade`). A later one is a suggestion.
-- State in `$FLEET_STATE/inbox-poll/` (600): `suggested.json`, `accepted.json`, `sources-ask.json`, `watch-all.json`
-  (`{SOURCE: ISO}`), `sources-log.jsonl`
+- State in `$FLEET_STATE/inbox-poll/` (600): `suggested.json`, `accepted.json`, `sources-ask.json`, `watch-all.json` and
+  `watch-all-seen.json` (`{SOURCE: ISO}`), `sources-log.jsonl`
   (`{"at", "by", "how": "upgrade|cli|call", "source", "added", "dropped", "callId"?, "answer"?}`). Never message text.
 
 ## fleet browse (lib/fleet_browse.py, issue #84; docs/design/browse-desk.md)

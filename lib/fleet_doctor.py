@@ -1649,6 +1649,22 @@ def check_whosaid():
                  wv.fix(c) if verdict == "stale" else None, c["reason"])]
 
 
+def check_inbox_reads():
+    """Issue #1070: an INBOX source set to read every chat whose exporter has shown only accepted ones."""
+    try:
+        import fleet_inbox
+        import fleet_inbox_sources as sources
+        path = fleet_inbox.config_path()
+        cfg, switches = fleet_inbox.load_config(path)
+        doc, _ = sources.load(cfg)
+        on = {n: s for n, s in cfg.items() if fleet_inbox.switch_status(s, switches)[0]}
+        rows = sources.unproven(on, doc)
+    except (Exception, SystemExit):
+        return []  # a config or list that can't be read is the poll's own error
+    return [item("inbox-reads", "INBOX %s reads every chat" % name, path, "hint", None,
+                 text + " Check what it prints: fleet inbox sources accepted") for name, _, text in rows]
+
+
 def check_outbox_replies():
     """Issue #890: a send stops when its chat can't be read again, so a box that sends needs replies.APP in outbox.json.
     Missing is a finding only where that app is sent from here; with sending off it is a note. Issue #904: each
@@ -1708,7 +1724,7 @@ def doctor():
         items += check_agy_settings() + check_agy_auth_totp() + check_agy_quota() + check_agy_mesh()
     if cli_in_use("codex")[0]:
         items += check_codex_limit()
-    return items + check_tmux_guard_login() + check_tmux_socket() + check_info_pane() + check_desk_goal() + check_roles() + check_codex_model() + check_desk_roles() + check_desk_start() + check_desk_registration() + check_desk_doorbell() + check_whosaid() + check_outbox_replies()
+    return items + check_tmux_guard_login() + check_tmux_socket() + check_info_pane() + check_desk_goal() + check_roles() + check_codex_model() + check_desk_roles() + check_desk_start() + check_desk_registration() + check_desk_doorbell() + check_whosaid() + check_outbox_replies() + check_inbox_reads()
 
 
 def roles_main(rest):

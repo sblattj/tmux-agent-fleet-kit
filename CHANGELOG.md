@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- INBOX reads every chat on a new setup (#1070). A chat source (one with `list_cmd`) with no `watch` line used to start per chat. A setup that already had per-chat accept is not widened by the update: INBOX asks once in DECIDE, "read them all from now on" (recommended) or keep per-chat accept, remembers the answer, and a yes needs no file edit. Messages from before the switch are not replayed, and muted chats stay muted. `watch = "all"` or `"accepted"` in `inbox.toml` overrides both.
+- INBOX no longer proposes dropping a chat because it left the list: it stays accepted and read. In a call opened by the earlier version, "accept all" now applies only the additions.
+- Every INBOX sources call has one recommended option, and the others say what they cost.
+- Each chat item from `fleet inbox poll` shows the command that mutes its chat (`[mute: ...]`, `mute` in JSON).
+- **Exporter owners:** reading every chat needs `cmd` to honor `"watch": "all"` and `"allSince"` in the `$FLEET_INBOX_ACCEPTED` file: print new messages of every conversation not in `"declined"`, later than `since[id]` or else `allSince`. An exporter that ignores them prints accepted chats only; `fleet inbox sources accepted` and `fleet doctor` warn until a chat nobody accepted arrives.
+
 ## v1.0.47 (2026-12-24)
 
 ### Added
