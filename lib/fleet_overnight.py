@@ -280,6 +280,8 @@ def section_timers(now, until):
         sched["why"] = fleet_schedule.blocked()
         sched["running"] = fleet_schedule.holder("run.lock") is not None
     for job in fleet_schedule.JOBS:
+        if job == "keep-warm" and not fleet_schedule.wanted(job):
+            continue
         rec = (fleet_schedule.read(job + ".json") if os.path.isdir(d) else {}) or {}
         every = fleet_schedule.interval(job)
         last = fleet_schedule.timestamp(rec.get("startedAt"))

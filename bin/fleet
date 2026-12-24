@@ -92,6 +92,8 @@
 #   fleet burn --compare A B [--hours N] [--json]      A/B of lanes: tokens per turn and per hour, 1h cache share, cache
 #                                                       waste (expiry and compaction rewrites) (#851)
 #   fleet burn hourly|top|weekly --help                local hourly use, biggest users, or weekly share history (#420)
+#   fleet keep-warm [--json] [--dry-run]               what keeping quiet Claude sessions' prompt cache warm cost and saved, or who
+#                                                       would get a ping now and why the rest not (roles.toml [keep_warm], #1076)
 #   fleet cost doctor [--since 24h|7d] [--lane NAME] [--desks|--lanes] [--all-rows] [--json]
 #                                                       cost checks C1-C11 per desk and lane from local transcripts: cache
 #                                                       TTL vs wake gap, idle wakes, context, model per role, bursts, unaccounted
@@ -4287,6 +4289,7 @@ case $sub in
   pr-lanes) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_lanes.py" "$@" ;;  # issue #496: it checks the caller itself
   schedule) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_schedule.py" "$@" ;;
   idle-compact) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_idle_compact.py" "$@" ;;  # issue #1062: --dry-run is read-only; tick is the schedule's
+  keep-warm) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_keep_warm.py" "$@" ;;  # issue #1076: the table and --dry-run are read-only; tick is the schedule's
   pr-ledger) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" "$@" ;;  # issue #213: hook|record|backfill|tick|ls|path
   feed) exec python3 "$ROOT/lib/fleet_feed.py" "$@" ;;  # remote call transcript -> local file for fleet listen (issue #37)
   relay) exec python3 "$ROOT/lib/fleet_relay_agent.py" "$@" ;;  # fleet-to-fleet relay agent: NAME@FLEET over an outbound-only relay (issue #93)

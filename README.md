@@ -742,6 +742,8 @@ worker = "5m"
 | `compact_loop repeats` | `4` calls | `[compact_loop] repeats`: the same tool call with the same result that many times in a row, with no file changed, tells ROUTE and DECIDE; the lane is never stopped (#982, below). At least 3; `0` turns it off |
 | `idle_compact` | none: nothing is compacted for being idle | `[idle_compact]` with a role key (`worker` for every lane, or a desk): a duration from `5m` to `55m`, or `"off"`. `50m` is a good one; a longer time is refused, since a compact after the prompt cache is gone costs more than it saves. A session of that role idle that long is compacted once, when nothing could be lost ([Idle compaction](#idle-compaction), #1062). There is no `default` key: each role is named |
 | `idle_compact_min_context` | `100000` tokens | `[idle_compact_min_context]` with a role key or `default`: a session with a smaller context is left alone. At least 10000 |
+| `keep_warm` | none: no cache is kept warm | `[keep_warm]` with a role key (a desk, or `worker` for every lane): a duration from `5m` to `55m`, or `"off"`. `50m` is a good one. A Claude session of that role idle that long gets its prompt cache read once, by a throwaway copy ([Keep warm](#keep-warm), #1076). There is no `default` key: each role is named |
+| `keep_warm_turns` | `6` for a desk, `3` for lanes | `[keep_warm_turns]` with a role key or `default`: how many of those in a row, 1 to 24, until the session works again. A bad number switches the role's keep-warm off |
 | `mcp_deny` | none: every MCP server the box configures | `[mcp_deny]` with a role key or `default`: a list of MCP server names (as Claude Code names them, such as `"oss-search"`) left out of that role's Claude lanes, merged into the lane's `--settings` as `deniedMcpServers` (#920). `fleet roles mcp-deny ROLE` prints the list. The fleet's own server (`fleet`, `plugin:fleet:fleet`) can't be listed: `fleet roles check` names the line and the launch ignores it | `lib/fleet_roles.py`, `bin/fleet` |
 
 Pass `--cli`, `--model` or `--effort` to override the file for a launch. For Codex desks with OUTBOX on Claude, set `[cli] desks = "codex"` and `outbox = "claude"` and run `fleet desks up` once (#676); with `--cli`, which beats the file for every desk, it is still two runs: `fleet desks up --cli codex --only ROUTE,DECIDE,AUTH,INBOX`, then `fleet desks up --cli claude --only OUTBOX`. A desk resume uses its saved CLI and reports a conflicting `--cli` before starting desks. A lane or desk keeps its CLI and effort when it reopens or restarts. Models picked by a flag or `roles.toml` stay with the lane. Claude lanes whose model comes from the kit or cost mode follow the active cost mode on reopen. Edits to model, CLI and effort defaults in `roles.toml` apply to new launches. Pre-#418 rows resolve models using their original restart rules.
@@ -852,6 +854,50 @@ Every rule must hold, and all are asked again right before the paste and right b
 If something changes after the paste, or the last look fails, Enter is not sent and only the kit's own `/compact` is taken out of the box; the next run does that for one that was killed. An OpenCode prompt that lands in the instant before the request is cut off by the compact, so it is sent once more after it. While the compact runs, the goal re-arm waits, and a park or a move refuses with `has a lifecycle command in progress`: run it again a minute later. The compaction loop check and `fleet tick`'s idle time leave these compacts out. The context at the first model call after each one goes to `$FLEET_STATE/log/fleet.log` (`came back at N tokens`), so you can see what it really saved, unless the session compacted again before the next run.
 
 Tried on real sessions of Claude, Codex, agy and OpenCode v1: each kept its goal and what it knew. **Not tried on a real session:** Kiro (its records come from the park compact's own tests) and OpenCode v2 (tests only).
+
+### Keep warm
+
+Claude's prompt cache holds a conversation for about an hour. A desk that wakes after a longer quiet spell writes its whole context again, which costs about 40 times what reading it from the cache does. Keep-warm reads the cache once more before the hour is over, so that the next turn finds it. Off by default; name each role to switch it on (#1076):
+
+```toml
+[keep_warm]
+decide = "50m"           # a role not named here is never touched
+route = "50m"
+
+[keep_warm_turns]
+decide = 6               # at most this many in a row; the kit's default is 6 for a desk and 3 for lanes
+```
+
+**Nothing is typed into the session.** A ping is a throwaway copy of it: Claude in print mode, started from the live session's own flags, that reads the same conversation, is asked for the word "ok" and leaves no session behind. The live window, transcript, inbox, goal and idle clocks see nothing of it, so parking and RECHECKs come at the same time as without it. The copy cannot act: every tool needs a permission that it always gets refused (Bash in a sandbox too), its hooks and MCP servers are off, it takes no messages from other sessions (for its three seconds Claude lists it as one, under a name made from the folder), it has one turn, and nothing in its environment says which lane it copies. One runs at a time in the whole fleet, for 90 seconds at most.
+
+**When a ping goes out:** the session is a Claude one, was quiet for the set time (`5m` to `55m`; `50m` is a good one), holds at least 50,000 tokens, and its cache still lives and is the one-hour kind, by its transcript. Too late or unknown means no ping. The count in a row starts again only after a turn of the session's own. A ping that did not find the cache, or got another answer than "ok", is the last one until then, so the worst case is one full write of the context per quiet spell.
+
+**When it does not:**
+
+- the fleet is paused or asleep; a send, sign-in, update or tmux restart is under way
+- the lane is parked, stopped, held, moving, being restarted, finished, or one that `fleet tick` would park
+- a turn, question, permission prompt or compact is open; there is text in the box, someone is at the pane, or the screen is no empty prompt
+- the session sits at a usage limit, its last call failed, or its account is close to a limit (`account_rollover_at`), in the middle of a rollover, or nobody knows how full it is
+- another account signed in since its last call, or its model, effort or Claude version changed after it: the cache would not match. After the schedule stood still for 15 minutes it waits for one call of the session too, since it can't know who was signed in meanwhile
+- its Claude was started again after its last call, since it may run another model or prompt now
+- it was started with a flag this version does not know
+- Codex, OpenCode, Kiro and agy sessions: nobody has shown yet that their caches can be kept from outside
+
+**It needs to know how full the account is.** With `account_rollover` off, that is known only from your status line: pipe its JSON into `fleet burn weekly record --account claude`, as described under [Token burn](#token-burn-fleet-burn) (a file you save yourself does not count). While keep-warm is on, this also notes the 5-hour share, per account (a plan without a 5-hour limit has only the weekly one). The status line does not say which account it is about, so one full account can hold the pings back for all until its limit resets. Use that no status line saw (a headless run, another machine) is not known. With no reading since about the session's last call there is no ping, and `--dry-run` says so.
+
+A model picked with the picker's shortcut leaves no trace but a line on the screen. Once that line has scrolled away with no new answer, the pings go on and keep the old model's cache: they cost their few tokens and save nothing.
+
+`fleet keep-warm` shows the pings of each session, what they cost and the reloads they avoided. That last number is an estimate: it counts every return after more than an hour that still found the cache, and now and then a cache outlives the hour without a ping. `fleet burn` does not count the pings, since a copy leaves no transcript. `fleet keep-warm --dry-run [--json]` lists every session as `PING NAME`, or `skip NAME` with the reason, and starts nothing. Each ping, and each new reason for a skip, is in `$FLEET_STATE/log/fleet.log`.
+
+With [idle compaction](#idle-compaction) on for the same role, a session that is kept warm is compacted only once its pings are used up (with `50m` and 6 in a row, about 5 hours later than without). One that keep-warm skips is compacted as before.
+
+**What was measured (#1076), and what only follows from it:**
+
+- Measured, in 28 days of one machine's transcripts, with the same model and Claude version and no ping: after 55 to 60 quiet minutes 91 of 92 conversations still had their cache, after 62 to 120 minutes none of 330.
+- Measured, on real sessions: each first ping read the whole conversation from the cache and wrote about 2,300 tokens; a second one in a row wrote none. A message 70 minutes after the last turn, with one ping at 50, read the cache too (3 of 3 runs). So did one 150 minutes after it, with two pings.
+- Measured, a message after 70 to 130 minutes with no ping: 3 of 6 found the cache gone and wrote the whole conversation again. The other 3, all to the same session, still found it, and nothing we checked says why. So a cache can outlive the hour, and a ping then saved nothing. The run with two pings cannot show that both were needed: a session next to it kept its cache for 100 minutes after its only ping.
+- Follows: that a longer row of pings, up to the most you set, carries the cache on in the same way.
+- Tested against a stand-in for Claude only: the skip after another account signed in.
 
 ### Compaction loop
 
@@ -1309,6 +1355,7 @@ On a 1.x kit a background loop in the tmux session `<fleet session>-bg` runs the
 | `kiro-usage` | `fleet burn kiro record --if-older 840`: Kiro's plan reading for the info pane's view 5 (`kiro-cli chat --v2 --no-interactive /usage`, no model turn); does nothing with no Kiro lane or role; `fleet auto off kiro-usage` makes it do nothing | 15 minutes |
 | `tick-hooks` | `fleet tick --hooks-only` (#787): the clock work that used to wait for ROUTE's tick. The roles.toml `wake` (`cron:D`, `expiry`) and `register_renew` hooks, the overdue wake WARN (also sent to ROUTE, once until a wake fires), the RECHECK of holds on ROUTE 2h old and the relay agent restart. No table and no park; it shares `wake.json`, the hooks lock and the recheck lock with `fleet tick`, so nothing goes out twice | 120 seconds |
 | `idle-compact` | `fleet idle-compact tick` (#1062), every 2 minutes, only while roles.toml `[idle_compact]` names a time for some role: compacts at most one idle session a run ([Idle compaction](#idle-compaction)) |
+| `keep-warm` | `fleet keep-warm tick` (#1076), every 2 minutes, only while roles.toml `[keep_warm]` names a time for some role: reads the prompt cache of each Claude session that was quiet that long, one after the other ([Keep warm](#keep-warm)) |
 
 ```
 fleet schedule status [--json]   # is it running, and each job's last run; exit 1 when it is down or a job's last run failed
@@ -2563,6 +2610,7 @@ python3 test/test_idle_compact.py                   # idle compaction (#1062): o
 python3 test/live_sleep_wake.py [--codex]           # by hand, real signed-in Claude (and Codex) sessions on a private tmux server: compacts them, wakes them, and prints each session's last turn before and first turn after in tokens
 python3 test/test_fleet_sleep.py                    # fleet sleep and fleet wake (#1077): real panes on a private tmux server with stub CLIs, what is left and why, who may ask, wakers, the timed wake, killed at each step and run again
 python3 test/test_fleet_wake_fails.py               # a timed wake that fails (#1077): the two notices, one count for both timers, the line on top of ls, tick and the info pane, killed in between, a full disk; lanes whose goal waits for the resume
+python3 test/test_keep_warm.py                      # keep warm (#1076): off with no setting, how the copy is started and held, nothing left behind, the count in a row, one copy at a time, a test per skip reason, and idle compaction next to it
 python3 -m unittest test/test_repeat_loop.py        # repeated call (#982): told once, never stopped; changing results, waits, file changes, a stopped goal and an old run never trip; all five CLIs
 python3 -m unittest test/test_park_unmet_goal.py    # a park with the goal not met leaves DECIDE one line when a decision id is on the row; none when waiting, done or retired (#975)
 python3 -m unittest test/test_kiro_usage.py   # `fleet burn kiro record`: Kiro's /usage reading for view 5 with a stand-in kiro-cli, the kiro-usage job and switch (#743)

@@ -12,6 +12,7 @@
   - A timed wake that fails shows a notice at the first failure and when it gives up after five, with the reason and the command to run. The same line stays on top of `fleet ls`, `fleet tick` and the info pane until the fleet is awake.
   - The wake names each lane that stays down because its goal waits for the resume.
   - ROUTE or the human's shell starts it. DECIDE passes on a plain request the human typed there; a question or another session's message is refused.
+- Keep warm, off by default: roles.toml `[keep_warm]` names a role (a desk, or `worker` for lanes) and a time of at most 55 minutes, and the schedule's new `keep-warm` job reads the prompt cache of a Claude session of that role once it was quiet that long, so its next turn after the hour does not pay for the whole context again. Nothing is typed into the session: a throwaway copy that can run no tool reads the conversation and answers "ok". At most `[keep_warm_turns]` in a row (6 for a desk, 3 for lanes) until the session works again, and none when the cache is gone, the fleet is paused, the lane is finished or busy, or its account is near a limit or nobody knows how near (with `account_rollover` off it needs your status line piped into `fleet burn weekly record --account claude`). `fleet keep-warm` shows what the pings cost and which reloads they avoided, and `--dry-run` who would get one and why the rest not. Recommended for DECIDE, ROUTE and AUTH (`50m`). With no setting nothing changes (#1076).
 
 ### Changed
 

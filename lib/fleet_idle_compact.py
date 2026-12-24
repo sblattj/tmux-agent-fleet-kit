@@ -547,21 +547,33 @@ def not_ours(name, entry, f, held=False):
 AT_PANE = "someone is at its pane"
 
 
-def not_free(name, entry, f, typed, dry):
-    """Someone is at the pane, or its box is not an empty prompt: why, or None."""
+def at_pane(name, entry, f, typed=False, dry=False):
+    """Why nothing may happen to NAME with its pane as it is now, or None: someone types there, its box holds text, or
+    the screen is no empty prompt. fleet_keep_warm and fleet sleep ask the same."""
     if mesh.human_active(entry["pane"], HUMAN_QUIET):
         return AT_PANE
-    if not typed:
-        why = pause._typed(mesh, f)
-        if why:
-            return why
-        idle, why = look(entry["pane"], name, entry.get("cli"), dry)
-        if not idle:
-            return why
-    return None
+    if typed:
+        return None
+    why = pause._typed(mesh, f)
+    if why:
+        return why
+    idle, why = look(entry["pane"], name, entry.get("cli"), dry)
+    return None if idle else why
 
 
 TURNS = {"dialog": "a question or permission prompt is open", "open": "in the middle of a turn"}
+
+
+def not_resting(name, entry, f, held=False):
+    """Why NAME is not a live session between two turns, or None. fleet_keep_warm asks the same. held: as in why_not()."""
+    why = mesh.paused() or not_ours(name, entry, f, held)
+    if why:
+        return why
+    if f.get("turn") in TURNS:
+        return TURNS[f["turn"]]
+    if f.get("turn") != "idle":
+        return "can't tell whether a turn runs"
+    return None
 
 
 def why_not_asleep(name, entry, f, least, held=False, typed=False, dry=False):
@@ -620,7 +632,7 @@ def why_not_asleep(name, entry, f, least, held=False, typed=False, dry=False):
         "its last text ends in a question" if got["asks"] else "",
         "a DECIDE on %s gets no steer on what its summary must keep" % cli
         if entry.get("role") == "decide" and cli != "claude" else "") if w]
-    why = not_free(name, entry, f, typed, dry)
+    why = at_pane(name, entry, f, typed, dry)
     info["busy"] = why == AT_PANE  # they may be done in a minute; text left in the box stays
     return why, info
 
@@ -647,13 +659,9 @@ def why_not(name, entry, f, limits, held=False, typed=False, dry=False, mine=Non
         return "an ACP lane has no pane to compact", info
     if entry.get("role") == "decide" and cli != "claude":  # only Claude Code runs roles/decide.precompact.txt
         return "a DECIDE on %s gets no steer on what its summary must keep" % cli, info
-    why = mesh.paused() or not_ours(name, entry, f, held)
+    why = not_resting(name, entry, f, held)
     if why:
         return why, info
-    if f.get("turn") in TURNS:
-        return TURNS[f["turn"]], info
-    if f.get("turn") != "idle":
-        return "can't tell whether a turn runs", info
     if f.get("shell"):
         return "a background command or Monitor runs", info
     if mesh.unread_count(name):
@@ -682,9 +690,12 @@ def why_not(name, entry, f, limits, held=False, typed=False, dry=False, mine=Non
         return "its context size can't be read", info
     if got["context"] < least:
         return "context %s tokens, under %s" % (cl.tokens(got["context"]), cl.tokens(least)), info
-    if now - got["called"] >= CACHE:
+    import fleet_keep_warm  # issue #1076; it imports this module, and says nothing while roles.toml leaves it off
+    warmed, next_one = fleet_keep_warm.for_compact(name, entry, got)
+    if next_one:
+        return "it is kept warm, so its next turn is cheap as it is", info
+    if now - max(got["called"], warmed) >= CACHE:
         return "its last model call is over an hour old, so its prompt cache is gone", info
-    # Keep-warm, if the kit ever gets it, is checked here: a session that is kept warm must not be compacted.
     if not is_saved(name, entry, got):
         return "its goal file or handoff is older than its last work", info
     if got["refs"]:
@@ -693,7 +704,8 @@ def why_not(name, entry, f, limits, held=False, typed=False, dry=False, mine=Non
         return "someone typed a standing instruction since its last compact", info
     if got["asks"]:
         return "its last text ends in a question", info
-    return not_free(name, entry, f, typed, dry), info
+    why = at_pane(name, entry, f, typed, dry)
+    return why, info
 
 
 # ---------------------------------------------------------------- the compact

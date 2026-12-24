@@ -205,6 +205,18 @@ compact-loop/<name>.json  the compaction-loop check's state for one lane (issue 
 idle-compact/<name>.json  the last idle compact tried on one lane (issue #1062): {session_id, work (epoch of the last real work it
                         was tried after), at, context, lastActive, quiet (until then the session's clock moved because of the
                         compact), result, compacts: [[from, to], ...] (left out of the compaction-loop check)}; .lock: one run at a time
+keep-warm/<name>.json  one session's quiet stretch (issue #1076): {session_id, called (its last model call), n (pings since), warm (when
+                       one last read the cache), bad (why no more go out), at (when the last one began), context, skip (the last
+                       reason logged)}; called and the rest may be missing or old when it was skipped
+                       before its transcript was read
+keep-warm/account.json {key (hash of the signed-in account), since, seen}: a session whose last call is older than `since` gets no ping
+keep-warm/shares.json  {accounts: [{weekReset, week, reset, used, at}]}: per account (told apart by its weekly reset) the weekly and 5-hour
+                       share and when it was last news, from the status line; shares.lock: one writer
+keep-warm/pings.jsonl  one line per ping: {kind: "ping", at, name, session_id, context, n, ok, why, in, read, write, out, seconds, mb}, and one
+                       per return to work after pings: {kind: "back", at, name, session_id, gap, pings, read, write, context, avoided};
+                       .lock: one run, so one copy, at a time
+keep-warm/copy.json    {dir, pid} of the copy that runs now; a later run that still finds it ends that copy. keep-warm/errors.json: each
+                       session's last trouble per step, so it is logged once
 log/fleet.log          one line per launch/exit/delivery
 wake.json              {"<NAME>": ISO of the last roles.toml cron wake, "_expiry_checked": ISO, "_expiry_set": [what is due and was woken for]} (issue #143,
                        lib/fleet_tick_hooks.py)
@@ -5355,6 +5367,7 @@ fleet schedule ensure            start unless it runs, was stopped or must wait 
   changed.
 - `pr-poll` starts once the round's sync has ended or has run for 60 s.
 - `idle-compact` (#1062) runs `fleet idle-compact tick` every 120 s, time limit 1200 s, and only exists (due, `status`) while roles.toml `[idle_compact]` names a time. `fleet-lifecycle compact-state NAME [base]` prints `{count, fails, why}`, the CLI's own compact records. `$FLEET_STATE/idle-compact/NAME.json` keeps the last try; its `back` is the context at the first model call after that compact. Env for tests: `FLEET_IDLE_COMPACT_POLL`, `FLEET_IDLE_COMPACT_WAIT` (600), `FLEET_IDLE_COMPACT_TAKE_BACK` (3).
+- `keep-warm` (#1076) runs `fleet keep-warm tick` every 120 s, time limit 900 s, and only exists (due, `status`) while roles.toml `[keep_warm]` names a time, or once more to end the copy a killed run left behind (`copy.json`). With `account_rollover` off it needs `keep-warm/shares.json`, which `fleet burn weekly record --account claude` writes while `[keep_warm]` names a time. It pings one session after the other with `claude ... --resume <link to the transcript> --fork-session --no-session-persistence --max-turns 1 -p`, the live process's own flags and `requestedModel`, and settings that ask before every tool under `--permission-mode dontAsk`. `fleet keep-warm --json` prints `{on: {role: {afterSec, turns}}, sessions: {name: {day|all: {pings, bad, in, read, write, out, reloads, avoided}}}}`; `--dry-run --json` a list of `{name, cli, role, ping, why, context}`. Env for tests: `FLEET_KEEP_WARM_TIMEOUT` (90).
 - `tick-hooks` (#787) runs `fleet tick --hooks-only` every 120 s, time limit 1800 s (240 s per parked desk its wake reopens). A box
   on an older kit gets it with no step of its own: the loop starts again on new kit code (`fleet update`, a pull) and reads the
   new job list.

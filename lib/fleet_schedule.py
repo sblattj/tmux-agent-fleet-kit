@@ -28,6 +28,9 @@ Jobs (JOBS below), each in its own process with its own time limit, never two of
                                           (#787): cron and expiry desk wakes, register_renew, the overdue wake WARN
                                           (to ROUTE once per streak), RECHECKs of holds on ROUTE and the relay restart.
                                           No table, no park; it shares wake.json and the hooks lock with `fleet tick`
+  idle-compact  fleet idle-compact tick   every 120 s, only while roles.toml [idle_compact] names a time (#1062)
+  keep-warm  fleet keep-warm tick         every 120 s, only while roles.toml [keep_warm] names a time (#1076),
+                                          or once more to end a copy that a killed run left behind
 
 The supervisor is one plain loop in the tmux session `<fleet session>-bg`. It only starts `job NAME` processes, so a job
 that hangs or fails never holds up another one. The `job` process keeps the time limit, also when the supervisor dies.
@@ -76,6 +79,7 @@ JOBS = {
     "kiro-usage": ("burn", "kiro", "record", "--if-older", "840"),
     "tick-hooks": ("tick", "--hooks-only"),
     "idle-compact": ("idle-compact", "tick"),
+    "keep-warm": ("keep-warm", "tick"),
 }
 TICK_HOOKS_EVERY = 120  # #787: a cron:15m wake lands at most 2 minutes late with nobody ticking
 # calendar job -> (its state file under calendar/, what a status line calls its runs). #1036
@@ -153,7 +157,7 @@ def interval(job):
         return scaled(300)
     if job == "kiro-usage":
         return scaled(900)
-    if job in ("tick-hooks", "idle-compact"):
+    if job in ("tick-hooks", "idle-compact", "keep-warm"):
         return scaled(TICK_HOOKS_EVERY)
     if job == "pr-new":
         return scaled(60 * _every_min())
@@ -169,10 +173,11 @@ def interval(job):
 def limit(job):
     """Seconds a run may take. A sync that starts a lane may need 900 s for each, a poll 180 s for each reopened lane,
     the tick hooks 240 s for each parked desk their wake reopens plus the expiry check, register_renew and the relay,
-    idle-compact one compact (its own bound is 600 s) and the looks around it."""
+    idle-compact one compact (its own bound is 600 s) and the looks around it, keep-warm its 300 s of starting copies,
+    the last one's 90 s and the looks around it."""
     return scaled({"pr-lanes": 3600, "pr-poll": 1800, "pr-new": 1800, "decisions": 600,
                    "calendar": 600, "calendar-forward": 600, "kiro-usage": 120,
-                   "tick-hooks": 1800, "idle-compact": 1200}.get(job) or 300 * (_sources() + 1))
+                   "tick-hooks": 1800, "idle-compact": 1200, "keep-warm": 900}.get(job) or 300 * (_sources() + 1))
 
 
 # ---------------------------------------------------------------- locks: who runs
@@ -456,11 +461,14 @@ def poll_is_set_up():
 
 
 def wanted(job):
-    """issue #1062: idle-compact exists only while roles.toml [idle_compact] names a role."""
-    if job != "idle-compact":
+    """Issues #1062, #1076: idle-compact and keep-warm exist only while roles.toml names a role for them. keep-warm runs
+    once more when a killed run left its copy behind."""
+    if job not in ("idle-compact", "keep-warm"):
+        return True
+    if job == "keep-warm" and os.path.exists(os.path.join(mesh.state_dir(), "keep-warm", "copy.json")):
         return True
     import fleet_roles
-    return bool(fleet_roles.idle_compact_roles())
+    return bool(fleet_roles.idle_compact_roles() if job == "idle-compact" else fleet_roles.keep_warm_roles())
 
 
 def due(job, now):
