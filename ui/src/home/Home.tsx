@@ -426,7 +426,7 @@ export function Home(p: HomeProps): JSX.Element {
 
   // The desks and lanes stand under lists that grow and shrink. A click soon after they moved was aimed at what stood
   // there before: it opens nothing.
-  const above = [ledger.entries.map((e) => e.id + e.state), p.calls?.snoozed, decisions.data?.decisions?.length, outbox.data?.drafts?.length].join(" ");
+  const above = [ledger.entries.map((e) => e.id + e.state), p.calls?.snoozed, decisions.data?.decisions?.filter((d) => !all.some((c) => c.id === d.id)).length, outbox.data?.drafts?.length].join(" ");
   const before = useRef(above);
   const movedAt = useRef(-Infinity);
   useLayoutEffect(() => {
@@ -471,8 +471,9 @@ export function Home(p: HomeProps): JSX.Element {
   };
   useKeys((k, e) => {
     const at = e.target instanceof Element ? e.target : null;
-    if (k === "j" || (k === "ArrowDown" && !at?.closest(".item-full, aside"))) return step(1);
-    if (k === "k" || (k === "ArrowUp" && !at?.closest(".item-full, aside"))) return step(-1);
+    // in a list the arrows go from row to row (usePeek), in the open text they scroll
+    if (k === "j" || (k === "ArrowDown" && !at?.closest(".item-full, aside, [data-item]"))) return step(1);
+    if (k === "k" || (k === "ArrowUp" && !at?.closest(".item-full, aside, [data-item]"))) return step(-1);
     if (k === "u") return undoLast();
     if (k === "/") {
       filterBox.current?.focus();

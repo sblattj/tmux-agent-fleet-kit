@@ -85,7 +85,7 @@ describe("a new call", () => {
     act(() => shown[0]!.onclick!());
     const full = document.querySelector<HTMLElement>('[data-layout="home"] .item')!;
     expect(full.dataset.kept).toBe("true");
-    expect(within(full).getByRole("heading", { name: "Q910" })).toBeTruthy();
+    expect(full.querySelector(".oc-id")!.textContent).toBe("Q910");
     expect(full.textContent).toContain("x".repeat(300));
     expect(shown[0]!.closed).toBe(true);
     await next([...fixture.calls, fresh]);

@@ -3,7 +3,7 @@
 // the hub refuses a call that changed since; one that can't be undone takes a second press.
 import { useContext, useEffect, useImperativeHandle, useRef, useState, type JSX, type Ref } from "react";
 import type { Call, CallOption } from "../../api/types";
-import { LabelLine } from "../../calls/CallLabel";
+import { LabelLine, LabelTag } from "../../calls/CallLabel";
 import { useOnScreen } from "../../calls/onScreen";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
 import { areaName, areaOf, cantUndo, lookAt, oneClick } from "../callFacts";
@@ -112,6 +112,7 @@ export function OpenCall(p: OpenCallProps): JSX.Element {
       <div className="item-full" tabIndex={kept ? 0 : -1} role="group" aria-label="Full text">
         <div className="oc">
           <header className="oc-top">
+            <LabelTag label={c.callLabel} />
             <b className="oc-id">{name}</b>
             <span className="item-grow" />
             {kept ? (
@@ -129,8 +130,8 @@ export function OpenCall(p: OpenCallProps): JSX.Element {
               <CallTags call={c} />
             </div>
           </header>
-          <h2>{callSummary(c)}</h2>
           <LabelLine label={c.callLabel} />
+          <h2>{callSummary(c)}</h2>
           {look.now && <p className="oc-now">Needs an answer now: {look.now}.</p>}
           {oneLine(c.question) !== oneLine(callSummary(c)) && <p className="item-words">{c.question}</p>}
           {c.subject && <p className="item-dim">About {c.subject}</p>}
