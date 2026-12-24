@@ -57,6 +57,9 @@ CUT = {  # kind of work -> what the lane hears after the restore
     "browser-job": "your browser job was cut: ask for it again if you still need it",
     "sign-in": "a sign-in for you was cut: ask for it again if you still need it",
     "monitor": "your Monitors ended with your session: start them again",
+    "unknown": "it could not be told whether a turn of yours was running: check what you were doing before you go on",
+    "release-gate": "your release gate was cut: run it again",
+    "goal-rearm": "your goal was being typed back and may not run: say so to ROUTE if it does not",
 }
 TIDIED = (("live", "parked"), ("live", "done"), ("parked", "done"))  # fleet cleanup may say so of a lane that is down
 LEFT_OUT = ("no-return",)  # cut on purpose, and not expected back
@@ -117,7 +120,7 @@ def only_one(restoring=False):
                 break
             except OSError:
                 f.seek(0)
-                other = f.read().strip() or "fleet prepare-restart, fleet restore, fleet pause or fleet resume"
+                other = f.read().strip() or "fleet prepare-restart, fleet restore, fleet restart --all, fleet pause or fleet resume"
                 if not restoring or time.monotonic() >= (end if other.startswith("fleet restore") else unnamed):
                     raise SystemExit("FAIL another run is at work: %s" % other)
             if other.startswith("fleet restore") and not said:  # the start at sign-in and a person, both in the morning

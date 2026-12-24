@@ -114,7 +114,17 @@ def held_lock():
     """Every change from paused to not paused and every marker is made under this."""
     os.makedirs(held_dir(), exist_ok=True)
     with open(os.path.join(held_dir(), ".lock"), "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        end = time.monotonic() + 3
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:  # fleet restart --all holds it from a lane's stop to its start (issue #1063)
+                    print("waiting: another command is stopping or starting a lane (fleet restart --status)", file=sys.stderr, flush=True)
+                    fcntl.flock(f, fcntl.LOCK_EX)
+                    break
+            time.sleep(0.05)
         yield
 
 
@@ -149,8 +159,11 @@ def age(at):
 
 
 def start_of(pid):
-    """When pid started, as ps prints it: a pid reused after a restart has another one."""
-    return " ".join(rh._ps(pid, "lstart=").split())
+    """When pid started, as ps prints it: a pid reused after a restart has another one. One process writes it and another
+    compares it, so neither's own language or time zone may show in it."""
+    env = dict(os.environ, LC_ALL="C")
+    env.pop("TZ", None)
+    return " ".join(rh._ps(pid, "lstart=", env).split())
 
 
 def is_runner(d):
@@ -269,15 +282,15 @@ def wait_load(out):
         return
 
 
-def confirm_wave(names, goals, out, retry=False, restoring=None):
+def confirm_wave(names, goals, out, retry=False, restoring=None, facts=None):
     """A live owned pane confirms startup. Only goals expected to run have to be active."""
     import fleet_mesh as mesh
-    repair = "fleet restore" if restoring else None
+    repair = "fleet restore" if restoring and not facts else None  # facts: fleet restart --all, of these lanes only
     delay = min(300, _float("FLEET_RESUME_WAVE_WAIT", 15))
     end = time.monotonic() + delay
     while True:
         try:
-            rows = {f["name"]: f for f in _facts()}
+            rows = {f["name"]: f for f in (facts or _facts)()}
         except (OSError, ValueError, subprocess.SubprocessError):
             rows = {}
         pending = [n for n in names if not rows.get(n, {}).get("paneAlive") or
@@ -530,13 +543,14 @@ def _typed(mesh, f):
     return "text in its input box that was not sent" if why else None
 
 
-def _pushes(mesh, fs):
-    """A push, release or publish in a lane's process tree, whatever its turn says."""
+def _pushes(mesh, fs, roots=None):
+    """A push, release or publish in a lane's process tree, whatever its turn says. roots: pid -> name of lanes that have
+    no pane."""
     panes = {f["pane"]: f["name"] for f in fs if f.get("pane")}
-    if not panes:
+    roots = {pid: n for pid, n in (roots or {}).items() if pid}
+    if not panes and not roots:
         return []
-    text = _lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"), timeout=15)
-    roots = {}
+    text = _lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"), timeout=15) if panes else ""
     for ln in text.splitlines():
         a = ln.split()
         if len(a) == 2 and a[0] in panes:
@@ -668,6 +682,13 @@ def scan_commands():
         if _flocked(p):
             n = os.path.basename(p)[len("pane-"):-5]
             out.append(item("typing", n, "a message pointer is being typed into pane %s" % n))
+    try:  # issue #1063: its own children are lane commands, listed above; between two lanes only this shows it
+        with open(os.path.join(st, "restart", "rolling.json"), encoding="utf-8") as f:
+            r = json.load(f).get("runner") or {}
+        if r.get("pid") != os.getpid() and _alive(r.get("pid")) and start_of(r["pid"]) == r.get("start"):
+            out.append(item("restart", "restart", "fleet restart --all is running, pid %s" % r["pid"]))
+    except (OSError, ValueError, AttributeError, KeyError):
+        pass
     if rh.pending():
         out.append(item("tmux-restart", "tmux-restart", "fleet tmux-socket restart is running"))
     try:

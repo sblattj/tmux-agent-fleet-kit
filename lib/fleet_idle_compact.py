@@ -493,7 +493,7 @@ def is_saved(name, entry, got):
 def fleet_wide():
     """Why nothing at all may be compacted now, or None: a send, a sign-in, or a command that moves the whole fleet."""
     for i in pause.scan_outbox() + pause.scan_auth() + pause.scan_commands():
-        if i["block"] and (i["kind"] in ("send", "hand-press", "sign-in", "auth-lock", "tmux-restart", "update")
+        if i["block"] and (i["kind"] in ("send", "hand-press", "sign-in", "auth-lock", "tmux-restart", "restart", "update")
                            or (i["kind"], i["name"]) == ("command", "desks")):
             return i["what"]
     return None

@@ -107,9 +107,14 @@ tm() { if [ -n "$SOCKET" ]; then tm_exec tmux -uL "$SOCKET" "$@"; else tm_exec t
 roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$ROSTER" 2>/dev/null || true; }
 . "$ROOT/lib/fleet_pane_owner.sh"  # issue #388: lane_alive, never a pane id alone
 pane_alive() { [ -n "${1:-}" ] && lane_alive "$desk" "$1" --no-dead; }  # pane -> 0 when it is live and DESK's own
+server_id() { tm display-message -p '#{pid}:#{start_time}' 2>/dev/null || true; }  # the tmux server that runs now
+# 0 when $newp is live and not the pane the restart stopped. A server ends with its last pane and the next one hands out the
+# same numbers again, so the number is the old pane's only on the server it was on ($srv, read before the stop).
+new_pane() { pane_alive "$newp" && { [ "$newp" != "$pane" ] || other_server "$srv"; }; }
+other_server() { local s; s=$(server_id); [ -n "$1" ] && [ -n "$s" ] && [ "$s" != "$1" ]; }  # id -> 0 when another server runs now
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
-run_mode=0 sides=
+run_mode=0 sides= rall=
 if [ "${1:-}" = _run ]; then run_mode=1; shift
 elif [ "${1:-}" = _idle ]; then run_mode=2 sides=1; shift; fi  # the move to 1.0 asks before it closes a desk: one read, 0 when idle
 desk= timeout=900 poll=$poll_default noproof=0 wait=0 dry=0 move=0 mcli= mback=0 mrecover=0
@@ -156,14 +161,22 @@ command -v tmux >/dev/null 2>&1 || die "missing dependency: tmux"
 # ------------------------------------------------------------------ the runner (in the fleet-bg window, or --wait)
 log() { mkdir -p "$STATE/log"; printf '%s %s\n' "$(now)" "$*" | tee -a "$LOG"; }
 tell() { # one outcome line to DESK's inbox and ROUTE's (never fails the runner)
-  local to sent= also=
+  local to sent= also= stay quiet
+  # issue #1063: fleet restart --all tries again and says at its end what it left alone; a line per try would wake DESK
+  case $rall:$1 in 1:*"nothing was stopped"*) return 0 ;; esac
   # issue #505: ROUTE may be down then, and nobody reads its inbox
   case $desk:$1 in ROUTE:*" FAILED: "*|ROUTE:*" NOT DONE: "*) also=DECIDE ;; esac
   for to in "$desk" ROUTE $also; do
     case " $sent " in *" $to "*) continue ;; esac; sent="$sent $to"
     # issue #764: a message never reopens a desk this runner holds, but the runner's own lines may (a FAILED one brings
-    # a desk it stopped back)
-    FLEET_RESTART_RUNNER=$$ python3 "$ROOT/lib/fleet_mesh.py" send desk-restart "$to" "$1" >/dev/null 2>&1 || log "WARN could not message $to"
+    # a desk it stopped back). Under fleet restart --all they start no other desk: a parked or stopped ROUTE stays so
+    stay=0; [ -z "$rall" ] || [ "$to" = "$desk" ] || stay=1
+    # issue #1063: its start was not confirmed: fleet restart --all types nothing there, so the line only goes in its inbox
+    quiet=0
+    if [ -n "$rall" ] && jq -e --arg n "$to" '.[$n].launchPending == true' "$STATE/roster.json" >/dev/null 2>&1; then
+      if [ "$to" != "$desk" ] || { [ -n "${newp:-}" ] && new_pane; }; then quiet=1; fi
+    fi
+    FLEET_SEND_NO_REOPEN=$stay FLEET_SEND_RECORD_ONLY=$quiet FLEET_RESTART_RUNNER=$$ python3 "$ROOT/lib/fleet_mesh.py" send desk-restart "$to" "$1" >/dev/null 2>&1 || log "WARN could not message $to"
   done
 }
 claude_status() { # session id -> busy|idle|... from Claude's sessions/*.json, or nothing when no file names it
@@ -199,9 +212,14 @@ if desks.side_run(sys.argv[2], Path(sys.argv[3])):
     print("a side run is still running")
 PY
 }
+restart_all_left() { # issue #1063: what fleet restart --all still sees running at DESK; nothing when it may be stopped
+  local o; o=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_restart_all.py" --left-of "$desk" 2>/dev/null) || o="can't tell what $desk still runs"
+  printf '%s' "$o" | head -1
+}
 idle_now() { # pane sid -> 0 when no turn is running (prints "background task running" when one is, #204); prints why not
   local st bg= side
   # issue #505: the stop ends DESK's side runs. The move to 1.0 waits for them. First, so that the idle read is the last one
+  if [ -n "$rall" ]; then side=$(restart_all_left); if [ -n "$side" ]; then echo "$side"; return 1; fi; fi
   if [ -n "$sides" ]; then side=$(side_run); if [ -n "$side" ]; then echo "$side"; return 1; fi; fi
   # a restart queued by `fleet update` from DESK's own pane: the stop would end the update too, also one run again there
   if [ -n "${FLEET_RESTART_AFTER_PIDS:-}" ] && update_runs; then echo "fleet update is still running"; return 1; fi
@@ -496,9 +514,11 @@ move_relay() { # DESK is on its final session: let the lane lock go, then start 
   elif [ -z "$relaynote" ]; then relaynote=$(relay_again "$relay"); fi
 }
 move_rollback() { # why -> DESK did not come up as moved: stop the new pane, put the old settings back, resume the old session
-  local why=$1 rp rs rcli rrc=1
+  local why=$1 rp rs rcli rrc=1 rsrv
   log "FAIL $desk did not come up as moved: $why; rolling it back to its old session"
-  if pane_alive "$newp" && [ "$newp" != "$pane" ]; then env -u FLEET_ROLE -u FLEET_NAME "$FLEET" stop "$desk" 2>&1 | tee -a "$LOG" || true; fi
+  rsrv=$(server_id); pane_alive "$newp" || newp=none  # a pane that is gone cannot be mistaken for the one the rollback opens
+  # the old pane was stopped before the move, so one that lives is the failed one's
+  if pane_alive "$newp"; then env -u FLEET_ROLE -u FLEET_NAME "$FLEET" stop "$desk" 2>&1 | tee -a "$LOG" || true; fi
   rs=$(python3 "$MOVE_PY" get "$desk" from.session_id || true); rcli=$mfcli
   if python3 "$MOVE_PY" apply "$desk" from 2>&1 | tee -a "$LOG"; then
     local rb=(desks up --only "$desk" --resume --reopen "$desk")
@@ -508,7 +528,8 @@ move_rollback() { # why -> DESK did not come up as moved: stop the new pane, put
     set +e; env -u FLEET_ROLE -u FLEET_NAME "$FLEET" "${rb[@]}" 2>&1 | tee -a "$LOG"; rrc=${PIPESTATUS[0]}; set -e
   fi
   rp=$(roster_get "$desk" pane)
-  if pane_alive "$rp" && [ "$rp" != "$newp" ] && [ "$(roster_get "$desk" session_id)" = "$rs" ] && [ "$(roster_get "$desk" cli)" = "$rcli" ]; then
+  # known to be its own, not "tmux does not answer": the row still names the dead pane when desks up opened none
+  if lane_owns_pane "$desk" "$rp" --no-dead && { [ "$rp" != "$newp" ] || other_server "$rsrv"; } && [ "$(roster_get "$desk" session_id)" = "$rs" ] && [ "$(roster_get "$desk" cli)" = "$rcli" ]; then
     python3 "$MOVE_PY" drop "$desk"; move_relay
     log "rolled back: $desk is on its old session $rs ($rcli) again, pane $rp (desks up exit $rrc)"
     tell "$WHAT of $desk FAILED: $why; rolled back: $desk is on its old session $rs ($rcli) again, pane $rp$relaynote. Log: $LOG"
@@ -544,7 +565,8 @@ move_done() { # role_current's rc -> the move worked: record it on the row, star
 }
 runner() {
   local tabs; sides=${FLEET_RESTART_CHECK_TABS:-}; unset FLEET_RESTART_CHECK_TABS  # only `fleet update` sets it; not for the desk
-  local pane sid start dl ok=0 why up rc dir rc_line newp= newsid held bgseen= rearm= lh upwarn= rr= rpf= skillnote= skillname= backnote= relay= relaynote= upok= dlg= rdlg= reopened= focus_win= focus_clients=
+  rall=${FLEET_RESTART_ALL:-}; unset FLEET_RESTART_ALL  # only fleet restart --all sets it (issue #1063)
+  local pane srv= sid start dl ok=0 why up rc dir rc_line newp= newsid held bgseen= rearm= lh upwarn= rr= rpf= skillnote= skillname= backnote= relay= relaynote= upok= dlg= rdlg= reopened= focus_win= focus_clients=
   local mfcli= bcli= bsid=
   trap 'rm -rf "${LOCK:?}"; desks_lock_drop $$' EXIT
   pane=$(roster_get "$desk" pane); sid=$(roster_get "$desk" session_id); dir=$(roster_get "$desk" dir)
@@ -630,6 +652,7 @@ runner() {
     # step 2c: the stop kills the pane and tmux makes another pane of its window active; note who had it active
     [ "$(tm display-message -p -t "$pane" '#{pane_active}' 2>/dev/null)" != 1 ] || focus_win=1
     focus_clients=$(tm list-clients -F "#{client_name}	#{pane_id}" 2>/dev/null | awk -F '\t' -v p="$pane" '$2 == p {print $1}' || true)
+    srv=$(server_id)
     env -u FLEET_ROLE -u FLEET_NAME "$FLEET" stop "$desk" 2>&1 | tee -a "$LOG" || { log "FAIL could not stop $desk"; tell "$WHAT of $desk FAILED: stop failed. Log: $LOG"; return 1; }
   else
     log "$desk has no live pane: starting it"
@@ -699,7 +722,7 @@ runner() {
   grep -q "^OK $desk cli=" "$upout" 2>/dev/null && upok=1
   # issue #361: a resumed desk at Claude's account dialog is not back, whatever desks up's exit code and the roster say
   # (the launcher writes the new pane and session before its resume proof). Its pane is left at the dialog for AUTH.
-  if pane_alive "$newp" && [ "$newp" != "$pane" ]; then dlg=$(account_dialog_on "$newp" "$upout"); fi
+  if new_pane; then dlg=$(account_dialog_on "$newp" "$upout"); fi
   if [ -n "$dlg" ] && [ "$move" = 1 ]; then move_relay; relaynote="$relaynote; once it is past the dialog, fleet desks move $desk --recover finishes the move"; fi
   if [ -n "$dlg" ] && FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_account_dialog.py" takes "$desk" >/dev/null 2>&1; then
     # issue #374: roles.toml account_dialog is on and the watcher has not given up on this pane
@@ -712,7 +735,7 @@ runner() {
     tell "$WHAT of $desk FAILED: its resumed session sits at $dlg in pane $newp (desks up exit $rc), so $desk is not working. The pane is left at the dialog: hand it to AUTH (fleet auth ask --what \"$desk: Claude account dialog on resume\"), then fleet desks restart $desk$relaynote. Log: $LOG"
     return 1
   fi
-  if pane_alive "$newp" && [ "$newp" != "$pane" ] && rdlg=$(resume_dialog_left "$newp"); then  # issue #784
+  if new_pane && rdlg=$(resume_dialog_left "$newp"); then  # issue #784
     [ "$move" != 1 ] || { move_relay; relaynote="$relaynote; once it is past the dialog, fleet desks move $desk --recover finishes the move"; }
     log "FAIL $desk's resumed session sits at $RESUME_DLG in pane $newp (desks up exit $rc): $rdlg"
     tell "$WHAT of $desk FAILED: its resumed session sits at $RESUME_DLG in pane $newp ($rdlg), so $desk is not working. Pick 2 (Resume full session as-is) in the pane (fleet attach $desk), never Resume from summary$relaynote. Log: $LOG"
@@ -723,7 +746,7 @@ runner() {
      && grep -qF "account-dialog $desk: copied ($sid -> $newsid)" "$STATE/log/fleet.log" 2>/dev/null; then
     copied_sid=1
   fi
-  if [ "$rc" != 0 ] && [ -n "$upok" ] && pane_alive "$newp" && [ "$newp" != "$pane" ] && { sid_ok "$newsid" || [ "$copied_sid" = 1 ]; }; then
+  if [ "$rc" != 0 ] && [ -n "$upok" ] && new_pane && { sid_ok "$newsid" || [ "$copied_sid" = 1 ]; }; then
     # issue #228: the verdict is the desk's own pane, not desks up's exit code: back on a new live pane with its own
     # session, a later step of desks up that failed (a layout step on another desk's pane) is a warning. Issue #361:
     # only once the launcher printed this desk's own OK line (its launch proof passed); a proof failure is not back.
@@ -732,18 +755,18 @@ runner() {
     log "WARN desks up exit $rc, but $desk is back on live pane $newp with its own session${why_up:+ ($why_up)}"
     rc=0
   fi
-  if [ "$move" = 1 ] && { [ "$rc" != 0 ] || ! pane_alive "$newp" || [ "$newp" = "$pane" ] || { ! sid_ok "$newsid" && [ "$copied_sid" != 1 ]; }; }; then
+  if [ "$move" = 1 ] && { [ "$rc" != 0 ] || ! new_pane || { ! sid_ok "$newsid" && [ "$copied_sid" != 1 ]; }; }; then
     why_up=$(grep '^FAIL ' "$upout" 2>/dev/null | tail -1 | cut -c1-200 || true)
     move_rollback "desks up exit $rc, pane ${newp:-none}, cli $(roster_get "$desk" cli), session ${newsid:-none}${why_up:+ ($why_up)}"
     return 1
   fi
-  if [ "$rc" != 0 ] || ! pane_alive "$newp" || [ "$newp" = "$pane" ]; then
+  if [ "$rc" != 0 ] || ! new_pane; then
     held=$(foreign_holders "$newp")
     [ -z "$held" ] || log "the name $desk is held by: $(printf '%s' "$held" | tr '\t\n' ' ;')"
     # issue #180: say why, from the launcher's own FAIL line (e.g. which pid holds the name)
     why_up=$(grep '^FAIL ' "$upout" 2>/dev/null | tail -1 | cut -c1-300 || true)
     log "FAIL $desk did not come back (desks up exit $rc, pane ${newp:-none})${why_up:+: $why_up}"
-    if pane_alive "$newp" && [ "$newp" != "$pane" ]; then  # issue #361: a live pane whose launch proof failed
+    if new_pane; then  # issue #361: a live pane whose launch proof failed
       tell "$WHAT of $desk FAILED: desks up exit $rc, pane $newp is live but its launch proof failed${why_up:+ ($why_up)}, so $desk is not working: look at the pane (fleet attach $desk), then fleet desks restart $desk$relaynote. Log: $LOG"
       return 1
     fi

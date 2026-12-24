@@ -102,6 +102,8 @@ test_desk_view.py	50.0
 test_fleet_pause.py	15.0
 test_fleet_pause.sh	110.0
 test_fleet_restart.sh	180.0
+test_fleet_restart_all.py	1.5
+test_fleet_restart_all.sh	250.0
 test_fleet_restart_overnight.sh	120.0
 test_fresh_handoff_account_change.sh	20.0
 test_installs_rerun_newline.sh	3.0
@@ -437,6 +439,7 @@ test_replay_live.py	7.3
 test_replay_prs.py	10.4
 test_replay_sends.py	30.3
 test_replay_tabs.py	19.9
+test_restart_lone_pane.sh	231.3
 test_restore.sh	49.6
 test_retired_desk_role_files.sh	45.0
 test_revisions.py	30.9

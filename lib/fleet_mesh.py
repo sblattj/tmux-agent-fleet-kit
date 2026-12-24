@@ -1187,9 +1187,28 @@ def paused(starting=False):
     return fleet_pause.reason(for_message=not starting)
 
 
+def restart_all_hold(to):
+    """Issue #1063: why a message to <to> only waits in its inbox: a running fleet restart --all is stopping or starting it
+    and wakes it for the message right after. None once that run gave up on the lane, ended or died. The outcome line of a desk's own runner
+    (FLEET_RESTART_RUNNER) goes through."""
+    rec = _read_state_json(os.path.join("restart", "rolling.json"))
+    lanes, r = rec.get("lanes"), rec.get("runner")
+    x = lanes.get(to) if isinstance(lanes, dict) else None
+    if not isinstance(x, dict) or x.get("state") != "down" or x.get("givenUp") or not isinstance(r, dict) or os.environ.get("FLEET_RESTART_RUNNER"):
+        return None
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import fleet_pause
+    if not fleet_pause._alive(r.get("pid")) or fleet_pause.start_of(r["pid"]) != r.get("start"):
+        return None
+    return "fleet restart --all is restarting %s: it is woken for this once it is back" % to
+
+
 def pause_hold(to):
     """Hold the wake or reopen of <to>: the text for the sender, or None when the fleet is not paused (any more), and then
     the caller wakes the lane itself. Only after the inbox line is written."""
+    held = restart_all_hold(to)
+    if held:
+        return held
     if not os.path.lexists(os.path.join(state_dir(), "pause.json")):
         return None
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -2164,12 +2183,13 @@ def restart_reason(screen, cx, cy):
     return None if state == "empty" else why
 
 
-def restart_idle(pane, name=None):
+def restart_idle(pane, name=None, touch=True):
     """issue #171 (fleet desks restart): (idle, why). Not idle while the human is at the pane: keys from an attached
     client in the last FLEET_WAKE_QUIET seconds, copy mode, or unsent text in the input box. Fails closed: a pane
     tmux can't read, a dialog, a menu or any screen that is not an empty prompt (issue #179) is not idle. The box's text is never read out, only the reason.
     name: the desk. An OpenCode desk (issue #477) is judged by lib/fleet_opencode_idle.py: its server, then its screen.
-    An agy desk showing agy's feedback survey gets one 0 (its Skip) and is read again; a survey that stays is busy."""
+    An agy desk showing agy's feedback survey gets one 0 (its Skip) and is read again; a survey that stays is busy.
+    touch=False: only look, so that survey is busy at once and a sign-in screen is not routed."""
     entry = load_roster().get(name) if name else None
     oc = None
     if isinstance(entry, dict) and entry.get("cli") == "opencode":
@@ -2189,11 +2209,13 @@ def restart_idle(pane, name=None):
     screen, cx, cy, in_mode = got
     if in_mode:
         return False, "pane is in copy mode"
-    hit = signin_guard(pane, entry.get("cli") if isinstance(entry, dict) else None, name, got=got)
+    hit = signin_guard(pane, entry.get("cli") if isinstance(entry, dict) else None, name, got=got, route=touch)
     if hit:  # issue #691: a restart's keys must not land in a sign-in screen; AUTH gets it
-        return False, "sign-in screen (%s); routed to AUTH" % hit
+        return False, "sign-in screen (%s)%s" % (hit, "; routed to AUTH" if touch else "")
     lines = screen.split("\n")
     if isinstance(entry, dict) and entry.get("cli") == "agy" and agy_survey(lines):
+        if not touch:
+            return False, AGY_SURVEY_WHY
         # the survey asks nothing of the desk's work: Skip it once, then read the screen again
         try:
             subprocess.run(_tmux_argv("send-keys", "-t", pane, "0"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -10319,7 +10341,11 @@ def main(argv):
         import fleet_desks_retired
         try:
             refuse_name_claim(argv[2], "send")
-            print(deliver(canonical_name(argv[2]), argv[3], " ".join(argv[4:])))
+            # issue #1063: the desk runner of fleet restart --all tells the other desks, starts none that is down, and types
+            # nothing into one whose start was not confirmed
+            print(deliver(canonical_name(argv[2]), argv[3], " ".join(argv[4:]),
+                          reopen=os.environ.get("FLEET_SEND_NO_REOPEN") != "1",
+                          record_only=os.environ.get("FLEET_SEND_RECORD_ONLY") == "1"))
         except PermissionError as e:
             sys.stderr.write("FAIL not sent: %s\n" % e)
             return 4

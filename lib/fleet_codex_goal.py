@@ -531,6 +531,21 @@ def _submit(pane, command, wait, permitted, before_typing=None):
             raise
 
 
+REPLACE = ("Replace current goal", "Keep the current goal")
+
+
+def _leave_replace_menu(pane, permitted):
+    """Issue #1063: over a goal that is not finished Codex answers our /goal with a menu, and the next text for the lane
+    would pick from it. Esc keeps the goal it has; the caller says that ours was not taken."""
+    with mesh._PaneLock(pane) as locked:
+        if not locked or not permitted() or mesh.human_active(pane):
+            return
+        text = " ".join((mesh._pane_text(pane) or "").split())
+        if all(t in text for t in REPLACE) and "esc back" in text:
+            mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "Escape"))
+            _note("%s: Codex asked whether to replace its goal; kept the one it has" % pane)
+
+
 def codex_home(name):
     try:
         with open(os.path.join(mesh.state_dir(), "launch", name + ".launch.json")) as f:
@@ -694,6 +709,7 @@ def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None,
 
     sid = _poll(confirmed, confirm)
     if not sid:
+        _leave_replace_menu(pane, permitted)
         raise RuntimeError("the intended goal was not recorded in the pane session's database")
     return sid
 
