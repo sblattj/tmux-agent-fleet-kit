@@ -361,6 +361,27 @@ class Run(unittest.TestCase):
         ra.after(mesh, rec, ["X"])
         self.assertEqual((rec["lanes"]["X"]["owe"], mesh.sent), ("held", []))
 
+    def test_an_unconfirmed_lane_that_ran_again_and_was_then_stopped_is_not_named(self):
+        """Started again (in its session, or anew) and confirmed, then stopped on purpose: not running, like any other."""
+        self.on(mock.patch.object(ra, "came_back", return_value="it does not run"))
+        self.on(mock.patch.object(ra, "survey", side_effect=lambda *_: ({}, {"X": "not running"})))
+        os.makedirs(os.path.join(self.dir, "restart"))
+        for now, named in (({"resumedAt": "b"}, False), ({"at": "b", "session_id": "s2"}, False), ({}, True)):
+            mesh, row, rec = self.held(dict({"launchPending": False}, **now), begun=["a", None])
+            ra.save(rec)
+            rec = ra.begin(mesh, None, None)
+            self.assertEqual(("X" in rec["lanes"], "X" in rec["untouched"]), (named, not named), now)
+
+    def test_an_unconfirmed_lane_is_named_with_commands_that_work(self):
+        for now, has, lacks in (({}, "then: fleet stop X, then fleet reopen X", "If it was stopped"),
+                                ({"launchPending": False}, "If it was stopped since, fleet reopen X starts it", "fleet stop X"),
+                                ({"session_id": None}, "has no session id for it", "fleet reopen X")):
+            mesh, row, rec = self.held(now)
+            line = [t for t in ra.summary(rec)[0] if t.startswith("DID NOT COME BACK X (claude, session s1)")][0]
+            self.assertIn(has, line)
+            self.assertNotIn(lacks, line)
+            self.assertEqual("it runs" in line, bool(row["launchPending"]))
+
     def test_the_wait_for_somebody_elses_launch_ends(self):
         mesh, row, rec = self.held({})
         self.on(mock.patch.dict(os.environ, {"FLEET_RESTART_LOCK_WAIT": "7"}))
@@ -377,7 +398,7 @@ class Run(unittest.TestCase):
         with mock.patch.object(ra, "facts", return_value={"X": {"paneAlive": False}}):
             ra.after(mesh, rec, ["X"])
         self.assertEqual((rec["lanes"]["X"]["owe"], mesh.sent), ("held", []))
-        self.assertIn("fleet stop X, then fleet reopen X", "\n".join(ra.summary(rec)[0]))
+        self.assertIn("If it was stopped since, fleet reopen X starts it", "\n".join(ra.summary(rec)[0]))
 
     def test_the_news_of_the_end_wakes_no_lane_whose_start_is_not_confirmed(self):
         mesh, row, rec = self.held({})

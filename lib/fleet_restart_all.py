@@ -977,8 +977,8 @@ def begin(mesh, a, me):
     # one that came back in another conversation, whose own session is only in this record, and one whose start was never
     # confirmed: named until somebody starts it anew
     for n, x in (old or {}).get("lanes", {}).items():
-        if (x["state"] == "failed" and (x.get("owe") == "held" or str(x.get("why")).startswith("it came back ") and "begun" in x
-                                        and (not restarted_since(n, x) or start_failed(n, x)))
+        if (x["state"] == "failed" and (x.get("owe") == "held" or str(x.get("why")).startswith("it came back ")) and "begun" in x
+                and (not restarted_since(n, x) or start_failed(n, x) or x.get("owe") == "held" and roster_row(n).get("launchPending"))
                 and (n in targets or n in untouched) and (roster_row(n).get("status") or "live") == "live"):
             targets[n] = x
             untouched.pop(n, None)
@@ -995,6 +995,18 @@ def begin(mesh, a, me):
     return rec
 
 
+def held_line(n):
+    """The end of the summary's line for a lane that is `held`: only commands that work on it as it is now."""
+    row = roster_row(n)
+    out = ". This run typed nothing into it, and its messages are in its inbox. "
+    if not row.get("launchPending"):
+        return out + "If it was stopped since, fleet reopen %s starts it" % n
+    if not row.get("session_id"):
+        return out + ("Look at it: the roster has no session id for it (a sign-in screen can do that), so the kit can't resume "
+                      "that conversation by itself")
+    return out + "Look at it, then: fleet stop %s, then fleet reopen %s" % (n, n)
+
+
 def summary(rec):
     """(lines, exit code)"""
     by = {s: sorted(n for n, x in rec["lanes"].items() if x["state"] == s) for s in STATES}
@@ -1003,10 +1015,10 @@ def summary(rec):
     for n in bad:
         x = rec["lanes"][n]
         out.append("DID NOT COME BACK %s (%s, session %s): %s%s" % (
-            n, x["cli"], x["session_id"], x.get("why") or "the run ended while it was down",
+            n, x["cli"], x["session_id"], "its start was not confirmed" if x.get("why") == UNSURE and not roster_row(n).get("launchPending")
+            else x.get("why") or "the run ended while it was down",
             ". fleet %s starts it in its own conversation" % ("restart --all" if x["desk"] else "reopen %s" % n) if n in by["down"] else
-            ". This run typed nothing into it, and its messages are in its inbox. Look at it, then: fleet stop %s, then fleet reopen %s" % (n, n)
-            if x.get("owe") == "held" else ""))
+            held_line(n) if x.get("owe") == "held" else ""))
     owe = {n: rec["lanes"][n]["owe"] for n in by["back"] + by["failed"] if rec["lanes"][n].get("owe")}
     for what, text in (("all", "its goal and messages were not checked yet, fleet restart --all does that"),
                        ("wake", "messages wait in its inbox and it was not woken")):
