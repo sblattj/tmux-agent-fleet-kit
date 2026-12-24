@@ -135,19 +135,13 @@ def windows():
     return [w for w in tmux("list-windows", "-a", "-F", "#{window_name}").split() if w]
 
 
-def fleet_json():
-    p = subprocess.run([os.path.join(HOME, ".local", "bin", "fleet"), "ls", "--json"], stdout=subprocess.PIPE,
-                       stderr=subprocess.DEVNULL, universal_newlines=True, timeout=60)
-    try:
-        d = json.loads(p.stdout)
-    except ValueError:
-        return {}
-    rows = d if isinstance(d, list) else d.get("lanes", d)
-    return {x["name"]: x for x in rows} if isinstance(rows, list) else rows
-
-
 def goal_now():
-    return (fleet_json().get("GOALL") or {}).get("goalState")
+    p = subprocess.run([os.path.join(HOME, "fleet-kit", "bin", "fleet-lifecycle"), "all-facts"], stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, universal_newlines=True, timeout=120)
+    try:
+        return {x["name"]: x.get("goalState") for x in json.loads(p.stdout)}.get("GOALL")
+    except ValueError:
+        return None
 
 
 def inbox_rows(name, tag):
