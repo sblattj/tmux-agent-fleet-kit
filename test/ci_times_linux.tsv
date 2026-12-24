@@ -438,6 +438,7 @@ test_replay_live.py	7.3
 test_replay_prs.py	10.4
 test_replay_sends.py	30.3
 test_replay_tabs.py	19.9
+test_restart_lone_pane.sh	231.3
 test_restore.sh	49.6
 test_retired_desk_role_files.sh	45.0
 test_revisions.py	30.9
