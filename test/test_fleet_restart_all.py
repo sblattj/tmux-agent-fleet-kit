@@ -385,8 +385,11 @@ class Run(unittest.TestCase):
                                 ({"launchPending": False}, "If it was stopped since, fleet reopen X starts it", "fleet stop X"),
                                 ({"session_id": None}, "then: fleet stop X, then fleet reopen X", "If it was stopped"),
                                 ({"session_id": None, "launchPending": False}, "If it was stopped since, fleet reopen X starts it", "fleet stop X"),
-                                ({"session_id": None, "at": "later", "resumedAt": "later", "asked": "s2"}, "fleet reopen X --fresh starts it anew once it is stopped", "Look at it")):
+                                ({"session_id": None, "at": "later", "resumedAt": "later", "asked": "s2"}, "Once it is stopped, only a new fleet launch starts it again", "fleet reopen"),
+                                ({"session_id": None, "asked": "s2", "desk": True}, "Once it is stopped, fleet reopen X starts it in a new one", "Look at it")):
+            desk = now.pop("desk", False)
             mesh, row, rec = self.held(now, asked=now.pop("asked", "s1"))
+            rec["lanes"]["X"]["desk"] = desk
             line = [t for t in ra.summary(rec)[0] if t.startswith("DID NOT COME BACK X (claude, session s1)")][0]
             self.assertIn(has, line)
             self.assertNotIn(lacks, line)
@@ -887,6 +890,44 @@ class Run(unittest.TestCase):
                     ra.bring_up(mesh, rec, [])
                 self.assertEqual((now()["session_id"], rec["lanes"]["X"]["state"], seen), (want, state, ["s1"] if state == "down" else []),
                                  (asked, pending, desk))
+                if state == "skipped":
+                    self.assertIn("fleet reopen X starts it" if want or desk else "only a new fleet launch starts it again", rec["lanes"]["X"]["why"])
+
+    def test_a_down_desk_that_lost_its_session_id_during_the_wait_gets_it_back_too(self):
+        mesh, row, rec = self.held({"at": "b", "resumedAt": "b"})
+        rec["lanes"]["X"] = lane(desk=True, givenUp=True)
+        path, seen = os.path.join(self.dir, "roster.json"), []
+
+        def now(n="X"):
+            with open(path) as f:
+                return json.load(f)[n]
+
+        def write(**change):
+            with open(path, "w") as f:
+                json.dump({"X": dict(row, **change)}, f)
+        write()
+        self.on(mock.patch.object(ra.fp, "_log"))
+        self.on(mock.patch.object(ra, "came_back", return_value="it does not run"))
+        self.on(mock.patch.object(ra, "after"))
+        self.on(mock.patch.object(ra, "roster_row", side_effect=now))
+        self.on(mock.patch.object(ra, "proof_over", side_effect=lambda *_: write(session_id=None)))
+        self.on(mock.patch.object(ra, "call", side_effect=lambda *a, **k: seen.append(now()["session_id"]) or 0))
+        ra.bring_up(mesh, rec, [])
+        self.assertEqual(seen, ["s1"])
+
+    def test_a_lost_session_id_is_not_given_to_a_start_that_came_in_between(self):
+        import fleet_roster
+        mesh, row, rec = self.held({"session_id": None})
+        rec["lanes"]["X"] = lane()
+        path = os.path.join(self.dir, "roster.json")
+        with open(path, "w") as f:
+            json.dump({"X": dict(row, pane="%2")}, f)  # the new start has written its row
+        rows = [row]  # what the first look still saw
+        self.on(mock.patch.object(ra, "roster_row", side_effect=lambda n: rows.pop() if rows else dict(row, pane="%2")))
+        self.on(mock.patch.object(ra, "asked_for", return_value="s1"))
+        ra.give_back("X", rec["lanes"]["X"])
+        with open(path) as f:
+            self.assertIsNone(json.load(f)["X"]["session_id"])
 
     def test_the_reopen_of_a_down_lane_keeps_its_session_after_one_that_failed(self):
         with open(os.path.join(HERE, "..", "bin", "fleet-lifecycle")) as f:

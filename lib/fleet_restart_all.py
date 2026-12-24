@@ -894,7 +894,8 @@ def give_back(n, x):
     """The row of a lane that does not run gets its lost session id again: without it a desk starts in a new conversation,
     a worker not at all, and once the lane is off the record nobody knows the id."""
     import fleet_roster
-    sid, pane = held_id(n, x), roster_row(n).get("pane")
+    pane = roster_row(n).get("pane")  # before the id: a start in between has a pane of its own
+    sid = held_id(n, x)
 
     def put(r):
         e = r.get(n)
@@ -904,6 +905,12 @@ def give_back(n, x):
 
     if sid:
         fleet_roster.update(put, fp.state_dir())
+
+
+def anew(n, x):
+    """The command that works on a stopped lane whose row has no session id: a reopen starts a desk in a new conversation, and
+    refuses a worker, with --fresh too, as there is no transcript to write a handoff from."""
+    return "fleet reopen %s starts it in a new one" % n if x["desk"] else "only a new fleet launch starts it again"
 
 
 def bring_up(mesh, rec, np):
@@ -924,8 +931,9 @@ def bring_up(mesh, rec, np):
         if came_back(mesh, n, x) == "it does not run":
             give_back(n, x)
         if restarted_since(n, x) and not start_failed(n, x) and came_back(mesh, n, x) == "it does not run":
-            x.update(state="skipped", why="it was started again after that run and does not run now, so somebody stopped it: "
-                                          "fleet reopen %s starts it" % n)
+            x.update(state="skipped", why="it was started again after that run and does not run now, so somebody stopped it: " + (
+                "fleet reopen %s starts it" % n if roster_row(n).get("session_id") else
+                "the roster has no session id for it, so %s" % anew(n, x)))
             save(rec)
             continue
         if x["desk"]:
@@ -934,6 +942,7 @@ def bring_up(mesh, rec, np):
                 go_on()
                 ours = came_back(mesh, n, x) == "it does not run"
                 if ours:
+                    give_back(n, x)  # once more: a start that ended during the wait above can have lost it
                     call(["fleet", "desks", "up", "--only", n, "--resume", "--reopen", n] + np, os.environ)
                 settle(rec, n, came_back(mesh, n, x), other=not ours)
             after(mesh, rec, [n])
@@ -1039,7 +1048,7 @@ def held_line(n, x):
     row = roster_row(n)
     out = ". This run typed nothing into it, and its messages are in its inbox. "
     if not (row.get("session_id") or held_id(n, x)):
-        return out + "The roster has no session id for it, and its last start was not in this one: fleet reopen %s --fresh starts it anew once it is stopped" % n
+        return out + "The roster has no session id for it, and its last start was not in this one. Once it is stopped, %s" % anew(n, x)
     if not row.get("launchPending"):
         return out + "If it was stopped since, fleet reopen %s starts it" % n
     return out + "Look at it, then: fleet stop %s, then fleet reopen %s" % (n, n)
