@@ -137,6 +137,162 @@ class LiveOwner(Box, unittest.TestCase):
             self.fail("the command never ran to its end")
         self.assertGreaterEqual(died, 3)
 
+    # ---- a return lasts: nothing automatic takes the PR from the shared lane again
+    def returned(self, **kw):
+        """The reported case: a goal lane holds the PR, ROUTE hands it back, and the lane stays live and names it."""
+        self.on()
+        self.start(ONE)
+        self.goal_lane(**kw)
+        self.name_lane()
+        self.lanes("return", ONE, env=self.as_route())
+        self.assertEqual(self.owner(), AUTHORED)
+
+    def stays(self, sweeps=3):
+        for n in range(sweeps):
+            with self.subTest(sweep=n):
+                out = self.sweep()
+                self.assertNotIn("OWNED", out)
+                self.assertEqual(self.check_one_owner(ONE, AUTHORED, LANE), AUTHORED)
+        self.assertEqual(len(self.wakes(LANE)), 1, "the goal lane is not woken again")
+
+    def drop_lane(self, name=LANE):
+        roster = self.get("roster.json")
+        del roster[name]
+        self.put("roster.json", roster)
+
+    def test_a_returned_pr_stays_while_the_goal_lane_names_it(self):
+        self.returned()
+        self.stays()
+        self.edit_ok(AUTHORED, LANE)
+
+    def test_a_pr_the_goal_lane_gave_back_itself_stays(self):
+        self.on()
+        self.start(ONE)
+        self.goal_lane()
+        self.name_lane()
+        self.lanes("return", ONE, lane=LANE)
+        self.stays()
+
+    def test_a_parked_and_reopened_goal_lane_does_not_take_it_back(self):
+        self.returned()
+        self.edit_lane(LANE, status="parked")
+        self.sweep()
+        self.edit_lane(LANE, status="live")
+        self.stays()
+
+    def test_route_dedicating_again_ends_the_return(self):
+        self.returned()
+        self.name_lane()
+        self.assertEqual(self.owner(), LANE)
+        self.assertNotIn("returned", self.row())
+        self.assertRegex(self.sweep(), r"(?m)^OWNED %s lane=%s " % (ONE, LANE))
+
+    def test_a_newly_failing_check_still_gets_its_own_lane(self):
+        self.returned()
+        self.sweep()  # the failing check is now on record
+        self.lanes("dedicate", ONE, "--why", "a required check fails", lane=AUTHORED)
+        own = self.owner()
+        self.assertNotIn(own, (AUTHORED, LANE))
+        self.assertIn(own, self.launched())
+        out = self.sweep()  # the goal lane does not take it from the PR's own lane
+        self.assertEqual(self.owner(), own, out)
+        self.lanes("return", ONE, env=self.as_route())  # and a second return lasts too
+        self.stays()
+
+    def test_the_return_ends_when_the_lane_leaves_the_roster(self):
+        self.returned()
+        self.drop_lane()
+        self.sweep()
+        self.assertEqual(self.owner(), AUTHORED)
+        self.goal_lane("rework-two")  # a new lane for it, after the returned one is gone
+        self.assertRegex(self.sweep(), r"(?m)^OWNED %s lane=rework-two " % ONE)
+        self.assertEqual(self.owner(), "rework-two")
+
+    def test_another_lane_naming_it_later_does_not_take_a_returned_pr(self):
+        self.returned()
+        self.edit_lane(LANE, status="parked")
+        self.goal_lane("rework-two")
+        self.assertNotIn("OWNED", self.sweep())
+        self.assertEqual(self.owner(), AUTHORED)
+
+    def test_a_return_finished_by_sync_lasts(self):
+        self.on()
+        self.start(ONE)
+        self.goal_lane()
+        self.name_lane()
+        files = {n: (self.state / n).read_text() for n in ("pr-loops.json", "roster.json")}
+        finished = 0
+        for n in range(1, 80):
+            for name, text in files.items():
+                (self.state / name).write_text(text)
+            with self.subTest(step=n):
+                if not self.kill_at(n, "return", ONE):
+                    break
+                self.lanes("sync", env=self.as_route())
+                if self.owner() == AUTHORED:
+                    finished += 1
+                    self.assertNotIn("OWNED", self.sweep())
+                    self.assertEqual(self.owner(), AUTHORED)
+        else:
+            self.fail("the command never ran to its end")
+        self.assertGreaterEqual(finished, 1)
+
+    def test_a_return_that_finishes_a_move_already_under_way_lasts(self):
+        """A sweep's move to the shared lane stopped halfway, and ROUTE's `return` is what finishes it."""
+        for step in ("begun", "moved"):
+            with self.subTest(step=step):
+                self.setUp()
+                self.on()
+                self.start(ONE)
+                self.goal_lane()
+                self.name_lane()
+                self.edit_lane(LANE, status="parked")
+                doc = self.get("pr-loops.json")
+                row = doc["loops"][ONE]
+                row["handoff"] = {"id": "prh-stuck", "from": LANE, "to": AUTHORED, "step": step,
+                                  "at": "2026-01-01T00:00:00Z", "by": "operator", "why": "sweep", "tries": 0}
+                if step == "moved":
+                    row["lane"] = AUTHORED
+                self.put("pr-loops.json", doc)
+                self.lanes("return", ONE, env=self.as_route())
+                self.assertNotIn("handoff", self.row())
+                self.edit_lane(LANE, status="live")
+                self.assertNotIn("OWNED", self.sweep())
+                self.assertEqual(self.owner(), AUTHORED)
+
+    def test_a_return_that_ended_stays_ended_when_the_name_is_used_again(self):
+        self.returned()
+        self.drop_lane()
+        self.sweep()
+        self.assertNotIn("returned", self.row())
+        self.goal_lane()
+        self.assertRegex(self.sweep(), r"(?m)^OWNED %s lane=%s " % (ONE, LANE))
+
+    def test_sync_ends_the_return_of_a_pr_that_waits_on_nobody(self):
+        """The sweep only asks about a PR that waits on us, so sync is what ends a quiet one's return."""
+        self.returned()
+        self.lanes("sync", env=self.as_route())
+        self.assertIn("returned", self.row(), "the lane is still on the roster")
+        self.drop_lane()
+        self.lanes("sync", env=self.as_route())
+        self.assertNotIn("returned", self.row())
+
+    def test_off_ends_a_return(self):
+        self.returned()
+        doc = self.get("pr-loops.json")
+        doc["loops"][ONE]["state"] = "done"
+        self.put("pr-loops.json", doc)
+        self.lanes("off", env=self.as_route())
+        self.assertNotIn("returned", self.row())
+        self.assertRegex(self.sweep(), r"(?m)^OWNED %s lane=%s " % (ONE, LANE))
+
+    def test_status_says_a_return_is_in_force(self):
+        self.returned()
+        out = self.lanes("status", ONE, env=self.as_route()).stdout
+        self.assertIn("returned to the shared lane", out)
+        self.drop_lane()
+        self.assertNotIn("returned", self.lanes("status", ONE, env=self.as_route()).stdout)
+
     # ---- the sweep's goal-file rule
     def test_a_lane_that_stops_before_the_flip_leaves_the_pr_where_it_was(self):
         self.on()

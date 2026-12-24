@@ -4024,8 +4024,8 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
   actions, updated, url, branch, headSha, ticket, acked, ackedChecks, ackedTasks, ackedStamp}}}`. Every write is a read-modify-write under an exclusive `flock` on
   `pr-loops.json.lock`, written to a temp file in the same dir and `os.replace`d (concurrent updates lose nothing).
   While PR lanes are on, `update`, `ack` and `check-ack` run the owner check under that lock and exit 3 for a lane that doesn't
-  own the PR (ROUTE passes). PR lanes add the row fields `handoff`, `pastLanes`, `notes`, `code`, `posts`, `settled` and
-  `lanesSince`, and the registry's `lanesUsed` and `lanesSession`, only once PR lanes are on (`fleet pr-lanes on` or the move to 1.0). A row that fails its checks
+  own the PR (ROUTE passes). PR lanes add the row fields `handoff`, `pastLanes`, `notes`, `code`, `posts`, `settled`, `returned`
+  (the lanes a PR was returned from) and `lanesSince`, and the registry's `lanesUsed` and `lanesSession`, only once PR lanes are on (`fleet pr-lanes on` or the move to 1.0). A row that fails its checks
   is set aside as it is and the others go on.
 - The goal (fleet-goal schema) loops: snapshot -> `fleet pr-loop eval` -> one DECIDE call per item through
   `decision_open` -> act on the answer -> `fleet pr-loop update` -> wait for a `PR-LOOP WAKE`. `mustNot`: never post,
@@ -4376,7 +4376,7 @@ fleet pr-lanes brief [KEY]            what the calling lane owns, from the recor
 fleet pr-lanes check KEY              exit 0 when the caller owns KEY, 3 when not
 fleet pr-lanes dedicate KEY --why TEXT [--worktree DIR]   move a shared PR to its own lane
 fleet pr-lanes dedicate KEY --lane NAME [--why TEXT]     ROUTE: name a live worker lane with its own goal the owner
-fleet pr-lanes return KEY [--worktree DIR]                move it back to the shared lane
+fleet pr-lanes return KEY [--worktree DIR]                move it back to the shared lane, where it stays
 fleet pr-lanes note KEY --text-file F | settle KEY Qn | posted KEY --kind K --head SHA --url URL   the owner's own record
 fleet pr-lanes sync                   finish interrupted moves; no model calls
 ```
@@ -4400,6 +4400,11 @@ fleet pr-lanes sync                   finish interrupted moves; no model calls
   a row another live or parked loop lane holds stays. Two lanes naming the PR: no goal owner. A `goalLane` row whose lane
   is parked or gone goes back to the normal rule at the next sweep (never reopened), and `status` never offers a goal
   lane in `idleLanes`.
+- A `return` lasts. It writes `returned` on the row: the lane the PR left, plus the live opener and every live lane whose own
+  goal names it then. While any of them is on the roster (parked ones too; an unreadable roster counts as on it), the sweep,
+  `find-new` and `babysit` give the PR to no live lane as opener or goal owner, and `status` and `brief` say so. It ends when
+  the PR moves again (`dedicate`, with or without `--lane`), when the sweep, `find-new` or `sync` finds none of those lanes
+  on the roster, or when PR lanes are turned off.
 - `dedicate` by the shared lane needs a PR it owns with a `build-failing` or `needs-work` reason on record; ROUTE and a shell
   may move any PR. `return` is refused for a role set to `dedicated`, when `code` shows unpushed or uncommitted work, and (for a
   lane) while either reason is left.
@@ -5380,7 +5385,7 @@ fleet schedule ensure            start unless it runs, was stopped or must wait 
   requested, reviewed), reads none, and opens one DECIDE call offering their repos (`fleet_pr_repos.reconcile`). Search or ask failed:
   exit 1. No `gh`, or `gh` not signed in (`gh auth token` says it found no token): `OK ... skipped`, exit 0; any other `gh` failure goes on to the search and exits 1. When PR lanes were used before (`pr-loops.json` `lanesUsed`)
   the state is `broken` and it asks nothing. With PR lanes on, a PR the one live worker lane whose own goal names it owns
-  (#817) is not reported, and a row the shared lane, WATCH or a gone lane holds moves to that lane (`OWNED KEY lane=NAME`).
+  (#817) is not reported, and a row the shared lane, WATCH or a gone lane holds moves to that lane (`OWNED KEY lane=NAME`), unless it was returned.
 - Time limits: `pr-lanes` 3600 s, `pr-poll` 1800 s, `pr-new` 1800 s, `decisions` 600 s, `learn` 300 s for each source plus 300 s.
 - `pr-lanes` with exit 75 is `held`, neither a success nor a failure. `learn` fails when its JSON names a source error.
 - After 3 failures in a row ROUTE gets one `SCHEDULE <command> has failed ...` line from `schedule`, and DECIDE too for `pr-lanes`,
