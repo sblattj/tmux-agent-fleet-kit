@@ -45,6 +45,15 @@ describe("the snoozed calls", () => {
     expect(screen.getByRole("article", { name: "call Q901" }).querySelector(".tabled")!.textContent).toBe("This call was snoozed and is back." + said);
   });
 
+  test("a card says a recheck nobody did and an answer that was not recorded; an older hub sends neither", () => {
+    const { api } = recordingApi();
+    const said = { ...calls[0]!, id: "Q901", notRechecked: ["demo-docs"], refusedAnswer: { answer: "a: yes", at: "" } };
+    render(<CallCards calls={[said, { ...calls[0]!, id: "Q902" }]} api={api} tools={tools([])} />);
+    const lines = (id: string) => [...screen.getByRole("article", { name: `call ${id}` }).querySelectorAll(".recheck")].map((e) => e.textContent);
+    expect(lines("Q901")).toEqual(["Not rechecked: demo-docs is parked.", 'Your answer "a: yes" was not recorded: the call was out of date.']);
+    expect(lines("Q902")).toEqual([]);
+  });
+
   test("a long question is there in full, behind its short form", () => {
     const { api } = recordingApi();
     const question = "why ".repeat(100) + "END";

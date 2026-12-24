@@ -5,6 +5,7 @@ import { useContext, useEffect, useImperativeHandle, useRef, useState, type JSX,
 import type { Call, CallOption } from "../../api/types";
 import { LabelLine, LabelTag } from "../../calls/CallLabel";
 import { useOnScreen } from "../../calls/onScreen";
+import { Recheck } from "../../calls/Recheck";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
 import { areaName, areaOf, cantUndo, lookAt, oneClick } from "../callFacts";
 import { Countdown } from "../Countdown";
@@ -162,6 +163,7 @@ export function OpenCall(p: OpenCallProps): JSX.Element {
           )}
           {!!f?.unchecked.length && <p className="oc-note">Nobody checked the claims in {f.unchecked.join(", ")} yet.</p>}
           {c.stale && <p className="oc-note">This call is out of date{c.ageText ? ` (${c.ageText})` : ""}. Check that it still holds before you answer.</p>}
+          <Recheck call={c} />
           {!!f?.joinedWith.length && <p className="oc-note">One answer here closes {f.joinedWith.join(", ")} too.</p>}
           {f?.send && <p className="oc-note">Only "send" and the draft's number, typed in DECIDE, answers this one. The number stands beside the draft under Drafts, once DECIDE has shown it.</p>}
           {c.policy && (

@@ -9,6 +9,7 @@ import { callVersion, useDraft } from "../compose/drafts";
 import { errorNote, unsentNote } from "../compose/errorNote";
 import { LabelLine, LabelTag } from "./CallLabel";
 import { CallToolbar } from "./CallToolbar";
+import { Recheck } from "./Recheck";
 import { useOnScreen } from "./onScreen";
 import { Snoozed, SnoozeSaid } from "./Snoozed";
 import { sameTopic, SnoozeUntil, useOutlive, type Later } from "./SnoozeUntil";
@@ -87,6 +88,7 @@ export function Card(p: { call: Call; api: Api; group?: string[]; later?: Later;
       )}
       <p>{p.call.question}</p>
       <Tabled words={p.call.tabled} title={BACK} />
+      <Recheck call={p.call} />
       <div className="call-options">
         {p.call.options.map((o) => (
           // "(rec)" comes from the rec flag, never the position (#59).

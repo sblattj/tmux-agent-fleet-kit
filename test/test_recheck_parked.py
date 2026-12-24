@@ -254,6 +254,19 @@ class Parked(unittest.TestCase):
             queue.background(cid)
         self.assertIn("not rechecked: %s is parked" % PARKED, out.getvalue())
 
+    def test_the_fleet_ui_page_gets_both_notes(self):
+        """The hub's card says them too, and a roster it can't read costs the notes, never the card."""
+        import fleet_ui_calls
+        cid, live = self.held_calls(1)[0], self.calls(1, LIVE, start=9, at=ago(minutes=5))[0]
+        card = lambda c: fleet_ui_calls._card(self.mesh.get_decision(c))
+        self.assertEqual((card(cid)["notRechecked"], card(cid)["refusedAnswer"]), ([PARKED], None))
+        self.assertEqual((card(live)["notRechecked"], card(live)["refusedAnswer"]), ([], None))
+        self.mesh.refused_answer(self.mesh.get_decision(cid), "a: yes", "out of date", False)
+        refused = card(cid)["refusedAnswer"]
+        self.assertEqual((refused["answer"], set(refused)), ("a: yes", {"answer", "at"}))
+        with mock.patch.object(self.mesh, "load_roster", side_effect=ValueError("torn")):
+            self.assertEqual((card(cid)["id"], card(cid)["notRechecked"]), (cid, []))
+
     def test_a_letter_on_facts_that_changed_after_display_is_kept(self):
         import fleet_decide_queue as queue
         cid, = self.calls(1, PARKED, at=ago(minutes=5))

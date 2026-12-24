@@ -156,6 +156,10 @@ export interface Call {
   facts?: CallFacts;
   /** #1078: only on a call that came back from the table with words; an older hub does not send it */
   tabled?: TabledWords | null;
+  /** #1073: askers that are parked and did not recheck this old call; an older hub does not send it */
+  notRechecked?: string[];
+  /** #1073: the last answer that was refused because the call was out of date; an older hub does not send it */
+  refusedAnswer?: { answer: string; at: string } | null;
 }
 
 /** #1078: what people wrote while a call was tabled; a missing part is empty */

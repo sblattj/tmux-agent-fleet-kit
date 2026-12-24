@@ -61,6 +61,18 @@ def _num(cid):
     return cid[1:] if cid[:1] in ("Q", "q") else cid
 
 
+def _recheck(row):
+    """Issue #1073: the parked askers that did not recheck an old call, and the last answer refused as out of date. A
+    roster or file that can't be read costs these notes, never the card."""
+    import fleet_mesh
+    try:
+        refused = fleet_mesh.refused_answer_of(row)
+        return {"notRechecked": fleet_mesh.not_rechecked(row),
+                "refusedAnswer": {"answer": refused["answer"], "at": refused["at"]} if refused else None}
+    except (OSError, ValueError, KeyError, RecursionError):
+        return {"notRechecked": [], "refusedAnswer": None}
+
+
 def _card(row):
     """One call card. Issue #140: openedAt, refreshedAt, ageText ('asked 3h ago, not refreshed' or 'STALE: ...'),
     stale (past its TTL), ttl, dueAt and the pinned subject ('acme/widget#12 @ abc1234 (open)'). version (#989) is the one
@@ -80,6 +92,7 @@ def _card(row):
             "sourceTag": fleet_mesh.source_tag(row) or None,
             "version": fleet_mesh.decision_version(row),
             "tabled": fleet_decisions.tabled_words(table) if table.get("state") == "returned" else None,  # #1078
+            **_recheck(row),
             "policy": row.get("policy") or None}  # issue #552: the PR action policy row that prefilled the rec
 
 

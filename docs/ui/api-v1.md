@@ -199,7 +199,7 @@ Right PageUp PageDown Home End C-c C-d C-l C-u C-r Space`. A literal is at most 
                {"letter": "b", "text": "Tauri calls tmux directly", "rec": false, "downside": null}],
    "openedAt": "2026-12-01T03:31:22Z", "refreshedAt": null, "ageText": "asked 3h ago, not refreshed", "stale": false,
    "ttl": "24h", "dueAt": "2026-12-02T03:31:22Z", "subject": null, "sourceTag": null,
-   "version": "64542408d9c16b9c0d8baaf6c5d37ebd", "policy": null, "tabled": null,
+   "version": "64542408d9c16b9c0d8baaf6c5d37ebd", "policy": null, "tabled": null, "notRechecked": [], "refusedAnswer": null,
    "callLabel": {"kind": "seen", "label": "SEEN BEFORE", "short": "SEEN BEFORE 2x",
                  "line": "same question (shown 2 times, not answered yet)"},
    "allow": ["pick", "edit", "own", "snooze", "refuse"], "topic": "docs",
@@ -241,6 +241,10 @@ the calls one answer closes with it. An older hub sends no `facts`.
 `tabled` (#1078), on a call that came back and on a row of `snoozedCalls`: what people wrote while it was away, `{reason,
 note, next, files, notes: [{at, by, text}]}`. A missing part is empty. Null when nobody wrote anything (a plain snooze) and on a
 call that was never tabled. An older hub sends none.
+
+`notRechecked` and `refusedAnswer` (#1073), on an open call: the askers that are parked and did not recheck a call that is
+out of date, and the last answer refused because the call was out of date (`{answer, at}`, null when there is none or the
+call was refreshed since). An older hub sends neither.
 
 The open rows of `decisions.jsonl` (`status: "open"`), oldest first. `options` comes from the stored `options`, or
 from the question text when it is empty (`fleet_decisions.split_inline`, then `fleet_mesh.parse_option`). In that

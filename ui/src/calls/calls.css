@@ -10,6 +10,7 @@
 .call-note { margin-top: 4px; font-size: var(--text-sm); overflow-wrap: anywhere; }
 .call-note-error { color: var(--err); }
 .call-age-stale { color: var(--err); font-weight: 600; } /* #140: a call past its TTL */
+.recheck { margin: 0; padding: .5rem .75rem; border-left: 3px solid var(--warn); border-radius: .375rem; background: var(--bg-warn); color: var(--fg); overflow-wrap: anywhere; } /* #1073 */
 
 /* #985: Snooze on a card and the row above the cards. Quieter than the answers: no fill, muted text, small. */
 .call-freeform { flex-wrap: wrap; }

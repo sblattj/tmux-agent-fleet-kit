@@ -78,6 +78,14 @@ describe("the open call", () => {
     const at = view()!.querySelector(".tabled")!;
     expect([...at.children].map((e) => e.textContent)).toEqual(["This call was snoozed and is back.", "Why it waited: Wait for the prices", "Note by DECIDE: Got cheaper"]);
   });
+  test("a recheck nobody did and an answer that was not recorded are said on the call", async () => {
+    await start({ notRechecked: ["demo-docs"], refusedAnswer: { answer: "a: yes", at: "" } });
+    await openIt();
+    expect([...view()!.querySelectorAll(".recheck")].map((e) => e.textContent)).toEqual([
+      "Not rechecked: demo-docs is parked.",
+      'Your answer "a: yes" was not recorded: the call was out of date.',
+    ]);
+  });
   test("the second half of the double-click that opened it answers nothing", async () => {
     const t = await start();
     fireEvent.click(opener("Q901"), { detail: 1 });

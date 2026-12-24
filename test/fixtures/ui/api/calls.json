@@ -35,6 +35,8 @@
    "sourceTag": null,
    "version": "64542408d9c16b9c0d8baaf6c5d37ebd",
    "tabled": null,
+   "notRechecked": [],
+   "refusedAnswer": null,
    "policy": null,
    "callLabel": {
     "kind": "unknown",
@@ -103,6 +105,8 @@
    "sourceTag": null,
    "version": "7a4f9b80c2974e998981dc2286714467",
    "tabled": null,
+   "notRechecked": [],
+   "refusedAnswer": null,
    "policy": null,
    "callLabel": {
     "kind": "unknown",
