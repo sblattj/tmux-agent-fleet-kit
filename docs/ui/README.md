@@ -54,6 +54,9 @@ thing you did, with **Undo** while there is something to take back. The screen i
 - **One click on a recommended answer** answers the call, unless something speaks against it: the pick posts something
   outside the fleet, its claims were not checked, the call is out of date, or the asker and the desk pick differently.
   Then the click opens the call, and the call says why. When the two picks differ, both are shown.
+- **On a phone or tablet** a tap on the recommended answer opens the call, since there is no mouse to show the pick's
+  downside first. Answer it there. A narrow window on a computer keeps the one click.
+- **Labels**: only a new, changed, returned or follow-up call has one. The open call says how long ago it was asked.
 - **Several at once**: tick calls and press **Take their recs**. A review lists what each one gets, and leaves out, with the reason,
   every call that needs a look of its own.
 - **Undo**: an answer waits 10 seconds in the hub before it is typed into DECIDE's pane. Undo in that time and nothing was
@@ -132,7 +135,8 @@ The composer under a lane's chat types into its tmux pane, as you would. Enter s
 On the CMD tab every open call shows as a card above DECIDE's chat, oldest first, with one button per option. The
 recommended option says **(rec)**; that comes from the call's own rec flag, never from its position.
 
-- A click types the short answer into DECIDE's pane, for example `901a`, and shows what it typed.
+- A click types the short answer into DECIDE's pane, for example `901a`, and shows what it typed. Resting the mouse on an
+  option shows its downside; on a phone or tablet the downsides stand under the options.
 - The free-form box under the options types `Q901: <your text>` instead.
 - DECIDE then records the answer the same way as when you type it in the pane. The UI never writes the decisions log.
 - **Snooze 1d**, after the box, hides the call for a day, as `snooze 901` does in DECIDE's queue. A call that does not

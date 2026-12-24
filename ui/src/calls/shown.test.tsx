@@ -12,9 +12,7 @@ const NASTY = "<img src=x onerror=alert(1)>";
 const LABELS = [
   ["back", "BACK", "BACK", "You answered this before: a: " + NASTY],
   ["changed", "CHANGED (3rd version)", "CHANGED", "Was: another question"],
-  ["seen", "SEEN BEFORE", "SEEN", "You saw it before"],
   ["follow-up", "FOLLOW-UP to Q3", "FOLLOW-UP", "You answered Q3"],
-  ["unknown", "OPEN SINCE Dec 1", "OPEN", "It may have been shown"],
   ["new", "NEW", "NEW", null],
 ] as const;
 const DWELL = 1100;
@@ -123,6 +121,30 @@ describe("labels", () => {
       expect(card.querySelector("img")).toBeNull();
     });
   }
+
+  test.each([
+    ["unknown", "OPEN SINCE 2026-12-01", "OPEN SINCE 12-01", "earlier showings weren't counted"],
+    ["seen", "SEEN BEFORE", "SEEN BEFORE 2x", "same question (shown 2 times, not answered yet)"],
+  ] as const)("%s: no label is drawn anywhere, and the call's age still is", async (kind, label, short, line) => {
+    calls = [open("Q1", { callLabel: { kind, label, short, line } })];
+    await start();
+    const none = () => {
+      expect(document.querySelector(".call-label, .call-label-line")).toBeNull();
+      expect(document.body.innerHTML).not.toContain(label);
+      expect(document.body.innerHTML).not.toContain(line);
+    };
+    none();
+    expect(row("Q1").textContent!.startsWith("Question of Q1?")).toBe(true);
+    const title = within(row("Q1")).getByRole("button", { name: "Open Q1: Question of Q1?" });
+    expect(title.title).toBe("asked 1h ago");
+    expect(document.querySelector(".dc-call .dc-meta")!.textContent).toContain("asked 1h ago");
+    fireEvent.click(title);
+    expect((await screen.findByRole("region", { name: "Q1 in full" })).querySelector("header")!.textContent).toContain("asked 1h ago");
+    none();
+    fireEvent.click(screen.getByRole("button", { name: "Desks" }));
+    expect((await screen.findByRole("article", { name: "call Q1" })).querySelector("header")!.textContent).toContain("asked 1h ago");
+    none();
+  });
 
   test("an older hub sends no label: the call is drawn without one", async () => {
     await start();

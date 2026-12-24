@@ -65,6 +65,47 @@ describe("Decisions", () => {
     expect(t.opened).toEqual([]);
   });
 
+  test("on a screen without hover the pick opens its call and says so; a mouse plugged in brings the one click back", async () => {
+    const real = window.matchMedia;
+    let none = true;
+    const heard = new Set<() => void>();
+    window.matchMedia = ((q: string) => ({
+      matches: q === "(hover: none)" && none,
+      addEventListener: (_: string, f: () => void) => heard.add(f),
+      removeEventListener: (_: string, f: () => void) => heard.delete(f),
+    })) as unknown as typeof window.matchMedia;
+    try {
+      const t = setup(state(call(1)));
+      expect(rec(1).textContent).toBe("byes, today");
+      expect(rec(1).getAttribute("aria-label")).toBe("Open Q1 to answer it. Recommended b: yes, today");
+      expect(rec(1).title).toBe("Opens the call");
+      expect(rec(1).className).toBe("wait-rec");
+      fireEvent.click(rec(1), { detail: 1 });
+      expect(t.opened).toEqual(["call:Q1"]);
+      expect(t.seen).toEqual([]);
+      none = false;
+      act(() => heard.forEach((f) => f()));
+      expect(rec(1).title).toBe("Answers it with b: yes, today. Downside: no review");
+      fireEvent.click(rec(1));
+      await waitFor(() => expect(t.seen.length).toBe(1));
+      cleanup();
+      expect(heard.size).toBe(0);
+    } finally {
+      window.matchMedia = real;
+    }
+  });
+
+  test("a finger on a laptop's touch screen opens the call; its mouse still answers", async () => {
+    const t = setup(state(call(1)));
+    const tap = (pointerType: string) => fireEvent(rec(1), new PointerEvent("click", { bubbles: true, cancelable: true, detail: 1, pointerType }));
+    await act(() => new Promise<void>((r) => setTimeout(r, MOVED_MS + 50)));
+    tap("touch");
+    expect(t.opened).toEqual(["call:Q1"]);
+    expect(t.seen).toEqual([]);
+    tap("mouse");
+    await waitFor(() => expect(t.seen.length).toBe(1));
+  });
+
   test("a sent row never answers again while the call is still listed; its button opens the card", async () => {
     const t = setup(state(call(1)));
     fireEvent.click(rec(1));

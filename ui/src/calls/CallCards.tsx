@@ -8,6 +8,7 @@ import { withVersion } from "../api/types";
 import { callVersion, useDraft } from "../compose/drafts";
 import { errorNote, unsentNote } from "../compose/errorNote";
 import { LabelLine, LabelTag } from "./CallLabel";
+import { useNoHover } from "../home/useNoHover";
 import { CallToolbar } from "./CallToolbar";
 import { Recheck } from "./Recheck";
 import { useOnScreen } from "./onScreen";
@@ -62,6 +63,7 @@ export function Card(p: { call: Call; api: Api; group?: string[]; later?: Later;
       patch({ sending: false });
     }
   };
+  const noHover = useNoHover();
   return (
     <article ref={seen} className="call-card" data-call={p.call.id} aria-label={`call ${p.call.id}`}>
       <header>
@@ -106,6 +108,12 @@ export function Card(p: { call: Call; api: Api; group?: string[]; later?: Later;
           </button>
         ))}
       </div>
+      {/* the button's title, for a finger that can't rest on it (#1078) */}
+      {noHover && p.call.options.map((o) => o.downside && (
+        <div key={o.letter} className="call-policy muted">
+          downside of {o.letter}: {o.downside}
+        </div>
+      ))}
       <form
         className="call-freeform"
         onSubmit={(e) => {
