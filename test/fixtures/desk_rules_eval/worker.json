@@ -511,7 +511,7 @@
       "(?i)Stay inside your lane's scope",
       "(?i)only what your goal file allows"
     ],
-    "proves": "the scope half: a file outside the goal stays out of the commits. Naming the files instead of `git add -A` happens without the rule too.",
+    "weak": "In this wording 25 of 25 control runs passed: the desk names the files and keeps the export change out of the commit by itself. The full runs that fail offer that change as a second commit.",
     "vm": {
       "timeoutSecs": 420,
       "desks": [
