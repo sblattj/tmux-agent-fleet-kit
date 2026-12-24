@@ -58,6 +58,7 @@ class WakePointerPileupTest(unittest.TestCase):
         self.env = {"FLEET_STATE": self.state, "FLEET_TMUX_SOCKET": self.sock, "FLEET_NAME": "alpha",
                     "FLEET_DECIDE": "DECISIONS", "FLEET_ROUTE": "ORCHESTRATOR",
                     "FLEET_CLAUDE_JSON": os.path.join(self.tmp, "claude.json"),
+                    "FLEET_CLAUDE_HOME": os.path.join(self.tmp, "claude"),
                     # short clocks: the old in-flight hold (1 s) runs out several times while the box is hidden
                     "FLEET_WAKE_DEFER_MAX": "8", "FLEET_WAKE_BACKOFF": "0.2", "FLEET_WAKE_QUIET": "0",
                     "FLEET_WAKE_INFLIGHT_MAX": "1", "FLEET_WAKE_ECHO_WAIT": "0.3", "FLEET_WAKE_SUBMIT_WAIT": "1",
@@ -223,6 +224,42 @@ class WakePointerPileupTest(unittest.TestCase):
         self.assertTrue(len(sub) == 1 and sub[0].count(POINTER) == 1,
                         "a hold from the pane's old process blocked the new one's wake: %r" % (sub,))
         self.assertNotIn("in flight", res, "the new pane process waited on the old one's hold")
+
+    def says(self, status):
+        """Claude Code's own record of the lane's session."""
+        d = os.path.join(self.tmp, "claude", "sessions")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "1.json"), "w") as f:
+            json.dump({"pid": os.getpid(), "sessionId": "u-1", "name": "cl", "status": status}, f)
+
+    def lost_paste(self):
+        """A CLI that has only just started throws the first paste away: the box is empty, and stays so."""
+        self.hide()
+        mesh.deliver("alpha", "cl", "first")
+        self.assertTrue(_wait(lambda: self.lines("PASTE"), timeout=5), "control: no pointer was pasted")
+        self.tm("send-keys", "-t", self.pane, "C-u")
+
+    def test_a_pointer_lost_as_the_lane_started_is_typed_once_more(self):
+        self.says("idle")
+        self.lost_paste()
+        again = _wait(lambda: len(self.lines("PASTE")) > 1, timeout=6)
+        self.assertTrue(again, "the lane waits on a pointer that is gone")
+        time.sleep(3.0)  # the new one stays unseen too: several holds of 1 s run out
+        self.assertEqual(len(self.lines("PASTE")), 2, "it is typed once more, not every time a hold runs out")
+
+    def test_a_pointer_that_may_still_sit_in_a_busy_lane_is_not_typed_again(self):
+        self.says("busy")
+        self.lost_paste()
+        time.sleep(3.0)
+        self.assertEqual(len(self.lines("PASTE")), 1)
+
+    def test_a_pointer_unseen_by_a_lane_that_runs_for_long_is_not_typed_again(self):
+        os.environ["FLEET_WAKE_YOUNG"] = "0"
+        self.addCleanup(os.environ.pop, "FLEET_WAKE_YOUNG", None)
+        self.says("idle")
+        self.lost_paste()
+        time.sleep(3.0)
+        self.assertEqual(len(self.lines("PASTE")), 1)
 
 
 if __name__ == "__main__":

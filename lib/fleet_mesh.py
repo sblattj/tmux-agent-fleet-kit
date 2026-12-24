@@ -2394,7 +2394,7 @@ def _inflight(pane, lane=None, read_ends=True):
     screen the reader can't parse) let a pointer in every INFLIGHT_MAX and they reached the lane as one message.
     The paths that see the pointer in the box (submit, clear, skip) drop the hold too, and settle_box drops it when
     nothing is unread and the paste never drew within INFLIGHT_MAX. A paste whose lane is not known (another
-    caller's text) keeps the time limit. read_ends=False (settle_box): an inbox read does not end the hold, so a
+    caller's text) keeps the time limit. The one other end is _paste_lost. read_ends=False (settle_box): an inbox read does not end the hold, so a
     waker still watches for a paste that draws late and clears it (issue #150)."""
     path = _inflight_path(pane)
     try:
@@ -2426,14 +2426,47 @@ def _inflight(pane, lane=None, read_ends=True):
     return age
 
 
-def _set_inflight(pane, on, lane=None):
+def _process_age(pid):
+    """Seconds the process has run, or None."""
+    try:
+        t = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           universal_newlines=True, timeout=5).stdout.strip()
+        days, _, clock = t.rpartition("-")
+        n = 0
+        for part in clock.split(":"):
+            n = n * 60 + int(part)
+        return n + int(days or 0) * 86400
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _paste_lost(pane, lane, age):
+    """True for a pointer typed into a CLI that had only just started, which can throw the paste away: its box still reads
+    empty (the caller looked) after the time a late echo takes, and Claude Code itself says no turn runs. Only then may the
+    pointer be typed again, and only once (`again` in _set_inflight): anywhere else the box may hold it unseen (#618)."""
+    try:
+        with open(_inflight_path(pane)) as f:
+            hold = json.load(f)
+    except (OSError, ValueError):
+        return False
+    e = load_roster().get(lane) or {}
+    return (isinstance(hold, dict) and hold.get("young") is True and hold.get("lane") == lane
+            and age >= _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX)
+            and e.get("cli") == "claude" and claude_at_prompt(e.get("session_id")))
+
+
+def _set_inflight(pane, on, lane=None, again=False):
     path = _inflight_path(pane)
     try:
         if on:
             hold = {"at": int(time.time())}
             if lane:
-                hold.update(lane=lane, cursor=read_cursor(lane), pid=_pane_pid(pane),
+                pid = _pane_pid(pane)
+                hold.update(lane=lane, cursor=read_cursor(lane), pid=pid,
                             sid=(load_roster().get(lane) or {}).get("session_id"))
+                ran = _process_age(pid) if pid and not again else None
+                if ran is not None and ran < _env_float("FLEET_WAKE_YOUNG", WAKE_YOUNG):
+                    hold["young"] = True
             _atomic_write(path, json.dumps(hold) + "\n")
         elif os.path.exists(path):
             os.remove(path)
@@ -2443,6 +2476,7 @@ def _set_inflight(pane, on, lane=None):
 
 TYPE_TRIES = 3  # attempts per typed wake when the box ends up holding a fragment of it (issue #38)
 ECHO_WAIT = 2.0  # seconds to wait for a paste to show in the box before calling it in flight
+WAKE_YOUNG = 60  # seconds after its start in which a CLI may throw a paste away (_paste_lost)
 INFLIGHT_MAX = 30  # seconds an unseen paste blocks another paste when its lane is unknown (issue #150, #618)
 SUBMIT_WAIT = 3.0  # seconds after Enter for the box to empty before our text is cleared (issue #150)
 
@@ -2842,19 +2876,25 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
             busy, why = pane_busy(pane)
     if busy:
         return None, why
-    if is_ptr and _inflight(pane, lane) is not None:  # an earlier paste is not drawn yet: never paste a second one
+    age = _inflight(pane, lane) if is_ptr else None
+    again = age is not None and _paste_lost(pane, lane, age)
+    if age is not None and not again:  # an earlier paste is not drawn yet: never paste a second one
         if still is not None and not still():
             return _skip(pane, want, "0 unread at fire time")
         return None, "an earlier pointer paste into %s is still in flight" % pane
     if still is not None and not still():
         return _skip(pane, want, "0 unread at fire time")
+    if again:
+        log("type_wake %s: %s had only just started when the pointer from %ds ago was typed, and sits at an empty prompt; "
+            "typing it once more" % (pane, lane, age))
+        _set_inflight(pane, True, lane, again=True)  # before the paste: whatever happens now, no third one
     size = _wraps(pane, note) if cli == "claude" else None
     if size and is_ptr and len(note) <= (size[0] - 6) * max(3, size[1] // 2 - 5):
         size = None  # the box shows all of it: one paste, read back whole
     if size:
         res = _type_long(pane, note, size, still, brief)
         if is_ptr and res[0] is None and res[1].startswith("in flight"):
-            _set_inflight(pane, True, lane)
+            _set_inflight(pane, True, lane, again)
         return res
     paste = cli == "claude"
     if cli is None:
@@ -2883,7 +2923,7 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
         if got is not None and not _squash(got):
             # nothing drawn yet: the paste is in flight, not eaten. Pasting again is how two pointers piled up in one
             # box (issue #150); the next look (a waker, or the leftover path above) submits or clears it instead
-            _set_inflight(pane, True, lane if is_ptr else None)
+            _set_inflight(pane, True, lane if is_ptr else None, again)
             log("type_wake %s: the input still reads empty %gs after typing; in flight, not typed again"
                 % (pane, _env_float("FLEET_WAKE_ECHO_WAIT", ECHO_WAIT)))
             return None, "typed, but the input has not drawn it yet (in flight); not typed again"
