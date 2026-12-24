@@ -740,16 +740,17 @@ no_window() { # name: the fleet's session has no window of that name
 }
 
 drop_placeholder() { # the marked `home` window a desk launch opened the session with, while it is an unwatched idle shell
-  local wid panes mark seen linked pid cmd parents
-  while read -r wid panes mark seen linked pid cmd; do
-    [ "$panes $mark $seen $linked" = "1 1 0 0" ] || continue  # linked: it is in another session too
+  local wid panes mark seen linked used born pid cmd name parents
+  while read -r wid panes mark seen linked used born pid cmd name; do
+    [ "$panes $mark $seen $linked $name" = "1 1 0 0 home" ] || continue  # linked: it is in another session too
+    [ $((used - born)) -le 60 ] || continue  # something happened there long after it was made: a person's now
     parents=$(ps -A -o ppid=) || continue
     # keep it when it runs something; awk reads it all, so pipefail sees no SIGPIPE
     printf '%s\n' "$parents" | awk -v p="$pid" '$1 == p { n++ } END { exit n > 0 }' || continue
     case ${cmd#-} in sh|bash|zsh|fish|dash|ksh) ;; *) continue ;; esac
     [ "$(tm list-windows -t "=$SESSION" -F x | wc -l | tr -d ' ')" -gt 1 ] || continue
     tm kill-window -t "$wid" 2>/dev/null || true
-  done < <(tm list-windows -t "=$SESSION" -F '#{window_id} #{window_panes} #{?@fleet_placeholder,1,0} #{window_active_clients} #{window_linked} #{pane_pid} #{pane_current_command}' 2>/dev/null)
+  done < <(tm list-windows -t "=$SESSION" -F '#{window_id} #{window_panes} #{?@fleet_placeholder,1,0} #{window_active_clients} #{window_linked} #{window_activity} #{session_created} #{pane_pid} #{pane_current_command} #{window_name}' 2>/dev/null)
 }
 
 below() { # window bottom top: the bottom desk split under the top one (40%)

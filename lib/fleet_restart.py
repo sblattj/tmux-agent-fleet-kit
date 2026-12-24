@@ -572,8 +572,10 @@ def start_group(group, np, live=()):
 def misplaced(desks):
     """True when a desk is not in the window, by name and index, that the record has for it."""
     now = snapshot()
-    return any(x.get("window") and (now.get(x["name"], {}).get("window"), now.get(x["name"], {}).get("index"))
-               != (x["window"], x.get("index")) for x in desks)
+
+    def place(x, row):  # a hidden desk's window takes the first free index: only its name says where it is
+        return row.get("window"), None if x["window"].startswith("hidden-") else row.get("index")
+    return any(x.get("window") and place(x, now.get(x["name"], {})) != place(x, x) for x in desks)
 
 
 def order_windows(want):

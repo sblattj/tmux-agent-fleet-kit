@@ -54,7 +54,7 @@ for a in "\$@"; do case \$prev in -n) n=\$a ;; --session-id|--resume) s=\$a ;; e
 mkdir -p "$T/typed"
 printf '{"sessionId":"%s","pid":%s,"status":"idle","statusUpdatedAt":%s000}\n' "\$s" "\$\$" "\$(date +%s)" > "$FLEET_CLAUDE_HOME/sessions/\$\$.json"
 printf %s "\$\$" > "$T/typed/\$n.pid"
-if [ "\$n" = DECIDE ] && [ -s "$T/killpg" ]; then g=\$(cat "$T/killpg"); mv "$T/killpg" "$T/killed"; kill -9 -- "-\$g"; fi
+if [ "\$n" = DECIDE ] && [ -s "$T/killpg" ]; then g=\$(cat "$T/killpg"); mv "$T/killpg" "$T/killed"; for i in \$(seq 100); do [ "\$(jq -r .DECIDE.pane "$FLEET_STATE/roster.json")" = "\$TMUX_PANE" ] && break; sleep 0.1; done; kill -9 -- "-\$g"; fi
 echo "start \$s \$(date +%s)" >> "$T/typed/\$n.starts"
 while printf '\n\xe2\x9d\xaf ' && IFS= read -r l; do printf '%s\n' "\$l" >> "$T/typed/\$n"; done
 STUB
@@ -239,6 +239,16 @@ eq "it restarted no desk that runs" "$dstarts" "$(starts ROUTE) $(starts DECIDE)
 eq "ROUTE is in the desk window" deskA "$(deskwin ROUTE)"
 eq "and DECIDE beside it" deskA "$(deskwin DECIDE)"
 eq "no placeholder window is left" 0 "$(homes)"
+# a marked `home` that a person took over stays: renamed, busy, or written to long after the session was made
+keeps() { # label window-name
+  run "$FLEET" desks up; eq "$1" 1 "$(tm list-windows -a -F '#{window_name}' | grep -cx -- "$2")"; tm kill-window -t "=$FLEET_TMUX_SESSION:$2"
+}
+placeholder() { tm new-window -d -t "=$FLEET_TMUX_SESSION:" -n "$1" "${@:2}"; tm set-option -w -t "=$FLEET_TMUX_SESSION:$1" @fleet_placeholder 1; }
+placeholder scratch sh; keeps "a renamed one stays" scratch
+placeholder home 'sh -c "sleep 600; :"'; keeps "a busy one stays" home
+born=$(tm display-message -p -t "=$FLEET_TMUX_SESSION:" '#{session_created}')
+WAIT=90 t "control: the session is over a minute old" waitfor eval '[ "$(date +%s)" -gt $((born + 62)) ]'
+placeholder home sh; keeps "one written to later stays" home
 eq "the workers' windows are in order" "$wins" "$(order)"
 
 # ---- desks that run where they belong are not touched by a restore (issue #1075)
@@ -261,6 +271,7 @@ run "$FLEET" desks up; eq "a lone INBOX window gets its desk name back" deskB "$
 
 # ---- two restores at once start each desk once; a desk stopped on purpose stays down (issue #1075)
 for n in $DESKS ZED ACT WAITG BG1 QUEUE PARK1 NEW1; do if up "$n"; then turn "$n" idle; talk "$n" none; fi; done
+eq "control: OUTBOX has its window" 1 "$(tm list-windows -a -F '#{window_name}' | grep -cx deskC)"
 run "$FLEET" stop OUTBOX; t "control: OUTBOX is stopped" down OUTBOX
 eq "control: its window is gone" 0 "$(tm list-windows -a -F '#{window_name}' | grep -cx deskC)"
 run "$FLEET" prepare-restart --wait 0; eq "ready for another restart" 0 "$rc" || printf '    %s\n' "$out"

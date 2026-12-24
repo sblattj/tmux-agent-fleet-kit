@@ -334,11 +334,17 @@ def host(vm, outdir, runs):
 
     def started():
         p = subprocess.run(["orb", "-m", vm, "-u", "dev", "awk", "{print $22}", "/proc/1/stat"], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=60)
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=180)
         return p.stdout.strip()
 
     bad = 0
-    sha = subprocess.check_output(["git", "-C", here, "rev-parse", "--short", "HEAD"], universal_newlines=True).strip()
+    head = subprocess.check_output(["git", "-C", here, "rev-parse", "HEAD"], universal_newlines=True).strip()
+    kit = subprocess.check_output(["orb", "-m", vm, "-u", "dev", "cat", "/home/dev/kit-sha"], stdin=subprocess.DEVNULL,
+                                  universal_newlines=True, timeout=60).strip()
+    if kit != head:
+        sys.exit("FAIL the machine has kit %s, this checkout is at %s: run live_restart_vm.sh kit first" % (kit[:8], head[:8]))
+    sha = head[:8]
+    open(report, "w").close()  # an OUTDIR used before: only this run's lines
     note("machine %s, kit %s, %s" % (vm, sha, time.strftime("%Y-%m-%d %H:%M %Z")))
     for run in runs:
         log = os.path.join(outdir, run + ".log")
