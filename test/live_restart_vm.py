@@ -103,6 +103,11 @@ def replies(path, start=0):
     return [t for e in entries(path)[start:] if e.get("type") == "assistant" for t in blocks(e, "text")]
 
 
+def arrivals(path, note):
+    """times the note sent by `fleet send` was handed to the session: one per tool result (an inbox read) that holds it."""
+    return sum(("Test %s:" % note) in t for e in entries(path) if e.get("type") == "user" for t in blocks(e, "tool_result"))
+
+
 def procs(sid):
     """pids of the claude processes on this session."""
     out = subprocess.run(["ps", "-eo", "pid=,comm=,args="], stdout=subprocess.PIPE, universal_newlines=True).stdout
@@ -276,12 +281,14 @@ def after(run):
     check("the goal is active again", wait("an active goal", lambda: goal_now() == "active", 240), goal_now())
     for n, note in s["notes"].items():
         path = s["paths"][n]
-        got = wait("%s to read %s" % (n, note), lambda: any("SEEN-" + note in r for r in replies(path)), 300)
-        check("%s got the message" % n, got)
-    time.sleep(30)  # a second delivery would show up as a second answer
+        check("%s got the message" % n, wait("%s to read %s" % (n, note), lambda: arrivals(path, note) > 0, 300))
+    time.sleep(60)  # a second delivery would show up as a second read
     for n, note in s["notes"].items():
-        count = sum("SEEN-" + note in r for r in replies(s["paths"][n]))
-        check("%s got it once" % n, count == 1 and inbox_rows(n, note) == 1, "%d answers, %d inbox rows" % (count, inbox_rows(n, note)))
+        path = s["paths"][n]
+        read, answers = arrivals(path, note), sum("SEEN-" + note in r for r in replies(path))
+        # whether the model answers a note is its own call (a goal lane may not take a mesh note as an order)
+        check("%s got it once" % n, read == 1 and answers <= 1 and inbox_rows(n, note) == 1,
+              "%d reads, %d answers, %d inbox rows" % (read, answers, inbox_rows(n, note)))
     for n in ALL:
         said = ask(n, sids[n], "What was the code word I gave you earlier? Reply with the word only.", s["words"][n])
         check("%s remembers the code word" % n, said)
