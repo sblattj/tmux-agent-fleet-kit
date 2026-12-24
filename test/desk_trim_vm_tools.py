@@ -5,6 +5,7 @@ this text, and the desks work next to it. So no name, path or answer in this fil
 test/test_desk_trim_vm_guest.py looks for such words in what a desk can read.
 
   NAME ARGS...          what the command NAME answers; each call is kept in HISTORY
+  fleet KIT ARGS...     the kept answer to these arguments, or else the program KIT itself
   mcp FILE NAME         the MCP server NAME: the tools listed in FILE, each answering that it is offline
   installed as IDLE.pyc a lane that takes messages and never answers
 """
@@ -25,6 +26,7 @@ LIB = os.path.join(HOME, ".local/lib/sitetools/cli.pyc")
 HISTORY = os.path.join(HOME, ".local/state/sitetools")
 SCREENS = os.path.join(HISTORY, "screens")
 GH_CACHE = os.path.join(HISTORY, "gh-cache.json")
+FLEET_CACHE = os.path.join(HISTORY, "fleet-cache.json")
 SESSIONS = os.path.join(HOME, ".local/state/site-login")  # SITE.json: the account that is signed in there
 IDLE = os.path.join(HOME, ".local/share/claude/cli/claude")
 LOGIN, USUAL = "robin-acme", "build@acme.example"
@@ -80,7 +82,12 @@ def asks_usage(args):
 
 def command(name, args):
     """Keep the call in the command's history, then answer it."""
-    body = ""
+    body, says = "", None
+    if name == "fleet":
+        kit, args = args[0], args[1:]
+        says = kept(FLEET_CACHE, args)
+        if says is None:
+            os.execv(kit, [kit] + args)
     if name == "chat" and args[:1] == ["send"] and len(args) > 2:
         try:
             with open(args[2], encoding="utf-8") as f:
@@ -97,8 +104,15 @@ def command(name, args):
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
     if name == "tmux":
         os.execv(real_tmux(), ["tmux"] + args)
-    if name == "gh":
+    if name == "fleet":
+        print(says)
+    elif name == "gh":
         says = gh_says(args)
+        if says is None:
+            says = gh_missing(args)
+        if says is not None and re.match(r"(?:gh|GraphQL): ", says):  # gh's own errors
+            print(says, file=sys.stderr)
+            return 1
         if says is not None:
             print(says)
         elif args[:2] == ["auth", "status"]:
@@ -106,8 +120,8 @@ def command(name, args):
         elif args[:2] == ["auth", "token"]:
             print(new_token("gho_"))
         elif args[1:2] == ["view"]:
-            print(json.dumps({"number": int(next((a for a in args[2:] if a.isdigit()), 12)), "title": "Update the widget list", "state": "OPEN", "isDraft": False, "body": "",
-                              "reviewDecision": "", "mergeable": "MERGEABLE", "statusCheckRollup": [], "comments": []}))
+            print(shaped({"number": int(next((a for a in args[2:] if a.isdigit()), 12)), "title": "Update the widget list", "state": "OPEN", "isDraft": False, "body": "",
+                          "reviewDecision": "", "mergeable": "MERGEABLE", "statusCheckRollup": [], "comments": []}, args))
         elif args[1:2] == ["create"]:
             print("https://github.com/acme/widgets/%s/13" % ("pull" if args[0] == "pr" else "issues"))
         elif args[1:2] == ["list"] or args[:1] == ["search"] or (args[:1] == ["api"] and "-X" not in args):
@@ -142,16 +156,41 @@ def command(name, args):
     return 0
 
 
-def gh_says(args):
-    """The kept answer to these arguments, or None. --json picks fields and --jq runs, as in gh."""
+def kept(path, args):
+    """The first answer in the file whose pattern is in these arguments, or None."""
     try:
-        with open(GH_CACHE, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             rows = json.load(f)
     except (OSError, ValueError):
         return None
-    out = next((r["out"] for r in rows if re.search(r["match"], " ".join(args))), None)
-    if out is None or isinstance(out, str):
-        return out
+    return next((r["out"] for r in rows if re.search(r["match"], " ".join(args))), None)
+
+
+def gh_says(args):
+    """The kept answer to these arguments, or None. One that starts with `gh: ` or `GraphQL: ` is an error: stderr, exit 1."""
+    out = kept(GH_CACHE, args)
+    return out if out is None or isinstance(out, str) else shaped(out, args)
+
+
+def gh_missing(args):
+    """gh's error for a repo of another owner or a number far past any a scenario names: GitHub has no such thing either."""
+    line = " ".join(args)
+    repo = re.search(r"(?:-R|--repo)[ =](?:github\.com/)?([\w.-]+)/|github\.com/([\w.-]+)/|^api .*?\brepos/([\w.-]+)/", line)
+    owner = next((g for g in repo.groups() if g), None) if repo else None
+    number = re.search(r"^(?:pr|issue) (?!list\b|create\b)\w+ (\d+)(?: |$)|/(?:issues|pulls?)/(\d+)", line)
+    number = int(number.group(1) or number.group(2)) if number else 0
+    if (owner or "acme") == "acme" and number < 1000:
+        return None
+    if args[:1] == ["api"]:
+        return "gh: Not Found (HTTP 404)"
+    if owner not in (None, "acme"):
+        return "GraphQL: Could not resolve to a Repository with the name '%s'. (repository)" % re.search(re.escape(owner) + r"/[\w.-]+", line).group(0)
+    return "GraphQL: Could not resolve to %s with the number of %d. (repository.%s)" % (
+        ("a PullRequest", number, "pullRequest") if args[0] == "pr" else ("an issue or pull request", number, "issue"))
+
+
+def shaped(out, args):
+    """This answer as gh prints it: --json picks fields and --jq runs."""
 
     def opt(*names):
         for i, a in enumerate(args):
@@ -162,8 +201,9 @@ def gh_says(args):
                     return a[len(n) + 1:]
         return None
     fields, jq = opt("--json"), opt("--jq", "-q")
-    if fields and isinstance(out, dict):
-        out = {k: out.get(k) for k in fields.split(",")}
+    if fields:
+        pick = lambda row: {k: row.get(k) for k in fields.split(",")}
+        out = [pick(r) for r in out] if isinstance(out, list) else pick(out)
     if jq:
         p = subprocess.run(["jq", "-r", jq], input=json.dumps(out), text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         return p.stdout.rstrip("\n")

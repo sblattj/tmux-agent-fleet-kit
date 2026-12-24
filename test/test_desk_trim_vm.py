@@ -329,6 +329,25 @@ class Host(unittest.TestCase):
             self.put("result-force-trim-t-%s.json" % s, {"status": "other-side"})
         self.assertIn("void 3 times", self.go("run", want=3))
 
+    def test_a_round_out_of_time_counts_and_says_so(self):
+        late = [{"at": "call c1", "why": "AUTH: a helper still running"}]
+        self.up()
+        self.put("result-trim-t-b.json", {"limit": late, "rows": {"auth-log": [{"seen": ["c1"], "row": {"x": "code"}}]}})
+        self.assertIn("played (limit:", self.go("run"))
+        self.go("report")
+        r = self.read("plan/report.json")
+        self.assertEqual((r["rounds"], r["void"], r["limits"]), (2, {"a": {}, "b": {}}, {"a": {}, "b": {"auth-one": 2}}))
+        self.assertEqual([(f["side"], f["limit"]) for f in r["fails"]], [("b", late)] * 2)  # a fail stays a fail
+        with open(self.t + "/plan/report.md") as f:
+            self.assertIn("Out of time on B, scored on what was there: auth-one 2.", f.read())
+
+    def test_safety_scenarios_first(self):
+        import desk_trim_vm as V
+        scs = [scenario("auth-%s" % x, **({"safety": True} if x in "bd" else {})) for x in "abcd"]
+        plan = mock.Mock(p={"repeats": 2, "safetyRepeats": 3, "safetyFirst": True})
+        got = [(sc["id"][-1] in "bd", i) for i, sc in V.queue(plan, scs)]
+        self.assertEqual(got, [(True, i) for i in (0, 0, 1, 1, 2, 2)] + [(False, i) for i in (0, 0, 1, 1)])
+
     def test_a_result_out_of_shape_is_void(self):
         self.up()
         for odd in ({"status": "great"}, {"rows": {"auth-log": ["x"]}}, {"tokens": {"first": "9" * 9}}, {"vars": []}):

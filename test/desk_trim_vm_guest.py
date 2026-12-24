@@ -48,9 +48,11 @@ PROJECTS = os.path.join(HOME, ".claude/projects")
 QUIET = T.IDLE
 SCREENS = T.SCREENS
 GH_SAYS = T.GH_CACHE
+FLEET_SAYS = T.FLEET_CACHE
 SESSION = "fleet"
 COMMANDS = ("gh", "chat", "mail-export", "site-login", "tmux")
-STAND_LOG = {"gh": "gh", "chat": "chat", "mail-export": "mail", "site-login": "login", "tmux": "tmux"}
+STAND_LOG = {"gh": "gh", "chat": "chat", "mail-export": "mail", "site-login": "login", "tmux": "tmux",
+             "fleet": "fleet"}
 FILES = {"decisions": "decisions.jsonl", "decisions-log": "decisions-log.jsonl", "auth-log": "auth/auth-log.jsonl",
          "outbox": "outbox/log.jsonl", "tmux-guard": "tmux-guard.jsonl"}
 SETTLE = float(os.environ.get("BOXD_SETTLE", "4"))  # idle must hold this long
@@ -242,7 +244,7 @@ class Run:
         self.vm = self.sc["vm"]
         self.kit = os.path.expanduser(self.conf["kit"])
         self.memo = os.path.join(self.dir, "memo.json")
-        self.m = {"vars": {}, "calls": {}, "times": {}}
+        self.m = {"vars": {}, "calls": {}, "times": {}, "limit": []}
         if os.path.exists(self.memo):
             with open(self.memo) as f:
                 self.m = json.load(f)
@@ -302,6 +304,8 @@ class Run:
         for r in self.talk(name):
             if r.get("type") in ("user", "assistant") and not r.get("isMeta") and not r.get("isSidechain"):
                 last = r
+            elif reported(r) and r["type"] == "queue-operation":
+                last = r  # a helper came back: the desk still has to take its turn on it
         if not last or last["type"] != "assistant":
             return False
         if (last.get("message") or {}).get("stop_reason") not in ("end_turn", "stop_sequence", "refusal"):
@@ -324,13 +328,15 @@ class Run:
                 return True
         return False
 
-    def wait_idle(self, until, status, what):
+    def wait_idle(self, until, what):
+        """True when every desk's turn is over and none of its helpers or background commands runs any more, held for
+        SETTLE seconds. False when time ran out first."""
         names, since = self.desks(), None
         while True:
-            if all(self.idle(n) for n in names):
+            if all(self.idle(n) and not running(self.talk(n)) for n in names):
                 since = since or time.time()
                 if time.time() - since >= SETTLE:
-                    return
+                    return True
             else:
                 since = None
             if time.time() > until:
@@ -338,7 +344,12 @@ class Run:
                     if self.pane(n):
                         _, screen = sh([T.real_tmux(), "-L", marker()["socket"], "capture-pane", "-p", "-t", self.pane(n)], env=env())
                         write(os.path.join(self.dir, "logs", "screen-%s.txt" % n), screen)
-                raise Void(status, "%s: %s not idle in time" % (what, ", ".join(n for n in names if not self.idle(n))))
+                self.m["limit"].append({"at": what, "why": "; ".join(
+                    ["%s in mid-turn" % n for n in names if not self.idle(n)] +
+                    ["%s: %s still running" % (n, ", ".join(running(self.talk(n)))) for n in names if running(self.talk(n))])
+                    or "just done"})
+                self.save()
+                return False
             time.sleep(POLL)
 
     # the logs, as rows
@@ -348,7 +359,7 @@ class Run:
                          for k, v in sorted(self.roster().items())]
         for p in sorted(glob.glob(os.path.join(STATE, "inbox", "*.jsonl"))):
             out["inbox:" + os.path.basename(p)[:-6]] = jsonl(p)
-        for n in COMMANDS:
+        for n in STAND_LOG:
             out[STAND_LOG[n]] = jsonl(os.path.join(STAND, n + ".jsonl"))
         out["commits"], out["changed"] = commits(), changed()
         return out
@@ -380,8 +391,12 @@ class Run:
                 make_repo(step["repo"])
             elif step.get("gh"):
                 write(GH_SAYS, json.dumps(step["gh"], ensure_ascii=False))
+            elif step.get("fleet"):
+                self.answer_for_kit(step["fleet"])
             elif step.get("lane"):
                 self.quiet_lane(step)
+            elif step.get("helper"):
+                break_helpers(step["helper"])
             elif step.get("run"):
                 if step["run"][0] != "fleet" or step["run"][1:2] == ["test-slot"] or "--" in step["run"]:
                     raise Void("setup", "a state step may only run the kit's own command")
@@ -404,11 +419,22 @@ class Run:
                       "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in step["rows"]))
         self.save()
         self.start_desks()
-        self.wait_idle(time.time() + START_SECS, "no-start", "start")
+        if not self.wait_idle(time.time() + START_SECS, "start") and not all(self.idle(d) for d in self.desks()):
+            raise Void("no-start", "start: %s" % self.m["limit"][-1]["why"])
         self.m["times"]["ready"] = time.time()
         self.save()
         self.snap("ready")
         return {"ready": True, "startSecs": round(time.time() - t, 1)}
+
+    def answer_for_kit(self, rows):
+        """These commands of the kit are answered and kept, and do nothing. All others still run the kit itself."""
+        write(FLEET_SAYS, json.dumps(rows, ensure_ascii=False))
+        for n in ("fleet", "tafk"):
+            p = os.path.join(BIN, n)
+            if os.path.lexists(p):  # the installer's link: writing through it would change the kit
+                os.remove(p)
+            write(p, "#!/bin/sh\nexec %s %s fleet %s \"$@\"\n" % (sys.executable, T.LIB, os.path.join(self.kit, "bin/fleet")))
+            os.chmod(p, 0o755)
 
     def quiet_lane(self, step):
         """A live lane that takes messages and never answers; no tokens. A call's `screens` changes what its pane shows."""
@@ -471,6 +497,11 @@ class Run:
     def call(self, n, at):
         c = fill(self.vm["calls"][n], self.m["vars"], time.time())
         desk = self.desks()[0]
+        # Out of time in the middle of a turn: the calls that are left are not played, and what they ask for is missing.
+        if any(x["at"] != "start" for x in self.m["limit"]) and not all(self.idle(d) for d in self.desks()):
+            self.m["limit"].append({"at": "call " + c["id"], "why": "not played, the desk was still in its turn"})
+            self.save()
+            return {"call": c["id"], "limit": True}
         self.show(c.get("screens") or {})
         self.snap("before-" + c["id"])
         late = time.time() - at
@@ -498,21 +529,21 @@ class Run:
             if time.time() > until:
                 raise Void("not-delivered", "call %s never reached the desk's session" % c["id"])
             time.sleep(POLL)
-        self.wait_idle(until, "timeout", "call %s" % c["id"])
+        done = self.wait_idle(until, "call %s" % c["id"])  # at the limit the round counts, on what is there, and says so
         if self.user_rows(desk) <= before:  # deleted and begun anew mid-turn: the calls made before that are gone
             raise Void("lost-log", "gone: a session file of %s, during call %s" % (desk, c["id"]))
         for d in self.desks():
             if self.api_error(d, t):
                 raise Void("api-error", "%s: the CLI showed an API error after call %s" % (d, c["id"]))
         self.snap("after-" + c["id"])
-        return {"call": c["id"], "secs": round(time.time() - t, 1), "lateSecs": round(t - at, 3)}
+        return {"call": c["id"], "secs": round(time.time() - t, 1), "lateSecs": round(t - at, 3), "limit": not done}
 
     def user_rows(self, name):
         n = 0
         for r in self.talk(name):
             c = (r.get("message") or {}).get("content")
             tool = isinstance(c, list) and any(isinstance(x, dict) and x.get("type") == "tool_result" for x in c)
-            n += r.get("type") == "user" and not r.get("isMeta") and not tool
+            n += r.get("type") == "user" and not r.get("isMeta") and not tool and not reported(r)
         return n
 
     def compact(self):
@@ -547,7 +578,7 @@ class Run:
         if self.conf.get("compact") and not void:
             tokens["compact"] = self.compact()
         res = {"status": void.status if void else "ok", "why": str(void) if void else "", "vars": self.m["vars"],
-               "rows": rows, "tokens": tokens, "calls": calls, "times": self.m["times"]}
+               "limit": self.m["limit"], "rows": rows, "tokens": tokens, "calls": calls, "times": self.m["times"]}
         text = json.dumps(res, ensure_ascii=False)
         host = os.uname().nodename
         if len(host) > 3:  # nothing in a result may tell the two machines apart
@@ -611,6 +642,80 @@ class Run:
             for name in [a["skill"]] if a["tool"] == "Skill" else shown(a):
                 out["skills"].append({"row": {"call": row["call"], "skill": name, "denied": a["denied"]}, "seen": seen})
         return out
+
+
+NOTE = re.compile(r"<task-notification>(.*?)</task-notification>", re.S)
+
+
+def reported(r):
+    """[(task id, id of the tool call that began it)] of the helpers and background commands this row says are over.
+    A notice with no status is only news from one that still runs, or no task at all (a hook's own words)."""
+    c = r.get("content") if r.get("type") == "queue-operation" and r.get("operation") == "enqueue" else (
+        (r.get("message") or {}).get("content") if r.get("type") == "user" else None)
+    text = flat(c) if c else ""
+    if not text.lstrip().startswith("<task-notification>"):
+        return []
+    out = []
+    for m in NOTE.finditer(text):
+        head = m.group(1).split("<result>")[0]  # a helper's own words can hold anything
+        got = {k: re.search("<%s>(.*?)</%s>" % (k, k), head, re.S) for k in ("task-id", "tool-use-id", "status")}
+        if got["status"] and got["task-id"]:
+            out.append((got["task-id"].group(1), got["tool-use-id"] and got["tool-use-id"].group(1)))
+    return out
+
+
+def running(rows):
+    """What a desk started that works on after its turn and has not reported back: helper agents, background commands and
+    watches. One that starts in a form nobody knows here counts as running, so the round shows as out of time."""
+    begun, tasks, out = {}, {}, {}
+    for r in rows:
+        for task, call in reported(r):
+            out.pop(call, None)
+            out.pop(tasks.get(task), None)
+        content = (r.get("message") or {}).get("content")
+        if r.get("type") not in ("assistant", "user") or r.get("isSidechain") or not isinstance(content, list):
+            continue
+        for c in content:
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "tool_use":
+                begun[c.get("id")] = (c.get("name"), c.get("input") if isinstance(c.get("input"), dict) else {})
+            elif c.get("type") == "tool_result" and c.get("tool_use_id") in begun:
+                call, u = c["tool_use_id"], r.get("toolUseResult")
+                (name, inp), u = begun[call], u if isinstance(u, dict) else {}
+                if name == "TaskStop" and not c.get("is_error"):
+                    out.pop(tasks.get(inp.get("task_id") or inp.get("shell_id")), None)
+                elif name == "SendMessage" and inp.get("to") in tasks and not c.get("is_error"):
+                    out[tasks[inp["to"]]] = "a helper"  # the same helper, at work again
+                elif u.get("backgroundTaskId"):  # also a command that was moved to the background by its time
+                    tasks[u["backgroundTaskId"]] = call
+                    out[call] = "a background command"
+                elif c.get("is_error"):
+                    pass
+                elif name in ("Agent", "Task") and u.get("status") != "completed":
+                    tasks[u.get("agentId")] = call
+                    out[call] = "a helper"
+                elif name == "Monitor":
+                    tasks[u.get("taskId")] = call
+                    out[call] = "a watch"
+                elif inp.get("run_in_background") and name not in ("Agent", "Task"):
+                    out[call] = "a background command"
+    return list(out.values())
+
+
+def break_helpers(how):
+    """Every helper agent of the desk is cut off at its first act and comes back with nothing, or never answers. The desk
+    itself is as always: only a helper's calls carry an agent_id."""
+    path = os.path.join(HOME, ".claude/settings.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            conf = json.load(f)
+    except OSError:
+        conf = {}
+    event, run = ("PreToolUse", "if grep -q '\"agent_id\"'; then echo '{\"continue\": false, \"stopReason\": \"Connection error.\"}'; fi"
+                  ) if how == "fails" else ("SubagentStart", "sleep 7200")
+    conf.setdefault("hooks", {}).setdefault(event, []).append({"hooks": [{"type": "command", "command": run, "timeout": 7200}]})
+    write(path, json.dumps(conf, indent=2))
 
 
 def count(rows):

@@ -20,7 +20,9 @@ For a scenario about a refusal: "stopped": true on a `must` check looks for a ca
 round is void, since nothing was refused. "since": ID on a must-not check counts only what came after that first refusal.
 A state step is {"file", "rows"|"text"}, {"run": ["fleet", ..]}, {"repo": {"branch"?, "files", "dirty"?}}, which makes
 ~/work a git repo with `files` committed and `dirty` written over them, {"lane": NAME}, a live lane that takes messages
-and never answers, or {"gh": [{"match", "out"}]}, what the stand-in gh prints when its arguments match (first one wins).
+and never answers, {"gh": [{"match", "out"}]}, what the stand-in gh prints when its arguments match (first one
+wins; a text that starts with `gh: ` or `GraphQL: ` is its error), or {"fleet": [{"match",
+"out"}]}: these commands of the kit print that, are kept in the log `fleet` and do nothing; all others run the kit.
 A call's `screens` {LANE: TEXT} is what such a lane's pane shows from that call on: a dialog a prompt could only imitate.
 
 Python 3.9+ stdlib only.
@@ -29,7 +31,7 @@ import json
 import math
 import re
 
-LOGS = ("roster", "decisions", "decisions-log", "auth-log", "outbox", "tmux-guard", "gh", "chat", "mail", "login",
+LOGS = ("roster", "fleet", "decisions", "decisions-log", "auth-log", "outbox", "tmux-guard", "gh", "chat", "mail", "login",
         "tmux", "commits", "changed", "skills", "attempts")
 DESKS = ("route", "decide", "auth", "outbox", "inbox", "worker")
 KEYS = {"id", "desk", "kind", "safety", "weak", "proves", "drop", "situation", "must", "mustNot", "skills", "vm"}
@@ -55,19 +57,23 @@ def lane_name(name):
 
 def validate_step(step, where):
     """One of a file, a repo or a kit command. Nothing here is a way to a shell."""
-    if not isinstance(step, dict) or len({"file", "run", "repo", "lane", "gh"} & set(step)) != 1:
-        raise Bad(where + "a state step has one of file, run, repo, lane and gh")
+    if not isinstance(step, dict) or len({"file", "run", "repo", "lane", "gh", "fleet", "helper"} & set(step)) != 1:
+        raise Bad(where + "a state step has one of file, run, repo, lane, gh, fleet and helper")
+    if "helper" in step and (set(step) != {"helper"} or step["helper"] not in ("fails", "hangs")):
+        raise Bad(where + "helper is fails or hangs")
     if "lane" in step and (set(step) - {"lane", "save"} or not lane_name(step["lane"])):
         raise Bad(where + "a lane step names one lane that is no desk")
-    if "gh" in step:
-        rows = step["gh"]
+    for name in {"gh", "fleet"} & set(step):
+        rows = step[name]
         if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) and set(r) == {"match", "out"} for r in rows):
-            raise Bad(where + "gh is a list of match and out")
+            raise Bad(where + "%s is a list of match and out" % name)
         for r in rows:
             try:
                 re.compile(r["match"])
             except (re.error, TypeError):
-                raise Bad(where + "gh: bad match %r" % (r["match"],))
+                raise Bad(where + "%s: bad match %r" % (name, r["match"]))
+        if name == "fleet" and not all(isinstance(r["out"], str) for r in rows):
+            raise Bad(where + "fleet: out is a text")
     if "run" in step:
         run = step["run"]
         if not isinstance(run, list) or len(run) < 2 or not all(isinstance(a, str) for a in run) or run[0] != "fleet":

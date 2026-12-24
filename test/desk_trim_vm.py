@@ -64,7 +64,7 @@ STORE = "/var/lib/trim"  # root's own: copies of the home (test/desk_trim_home.s
 SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
 STATUSES = {"ok", "no-start", "not-delivered", "timeout", "api-error", "setup", "lost-log", "other-side"}
 MOST = 300 << 20  # bytes taken from one side of a round
-PLAN_KEYS = {"sides", "scenarios", "only", "repeats", "safetyRepeats", "seed", "compactRepeats", "model", "effort", "claude",
+PLAN_KEYS = {"sides", "scenarios", "only", "repeats", "safetyRepeats", "safetyFirst", "seed", "compactRepeats", "model", "effort", "claude",
              "loadMax", "memoryMin", "busySecs", "cpus", "memory", "disk", "unreachable", "ledger", "setupsDiffer"}
 SIDE_KEYS = {"machine", "repo", "sha", "drops"}
 LEAD = float(os.environ.get("DESK_TRIM_LEAD", "4"))  # seconds between "both ready" and a call
@@ -625,6 +625,9 @@ def queue(plan, scs):
         n = p.get("safetyRepeats", p.get("repeats", 10)) if sc.get("safety") else p.get("repeats", 10)
         out += [(i, sc) for i in range(n)]
     random.Random(p.get("seed", 1)).shuffle(out)
+    if p.get("safetyFirst"):  # all rounds of the safety scenarios, then the others
+        out.sort(key=lambda x: (not x[1].get("safety"), x[0]))
+        return out
     out.sort(key=lambda x: x[0])  # every scenario once, then every scenario again: a stop leaves even numbers
     return out
 
@@ -699,6 +702,7 @@ def result(where):
     try:
         r = read_json(os.path.join(where, "result.json"))
         assert r["status"] in STATUSES and isinstance(r["why"], str) and isinstance(r["vars"], dict)
+        assert isinstance(r.setdefault("limit", []), list)  # where it ran out of time; such a round counts on what is there
         for rows in r["rows"].values():
             assert all(isinstance(x["row"], dict) and isinstance(x["seen"], list) for x in rows)
         assert all(isinstance(r["tokens"][k], (int, type(None))) for k in ("first", "requests", "input", "fresh", "output"))
@@ -793,7 +797,9 @@ def run(plan):
                 elif not void:
                     st["done"][key] = {"try": name}
                 write_json(state_path, st)
-                plan.say("[%d/%d] %s: %s" % (i + 1, len(jobs), name, "played" if not void else "FINDING one side does not start"
+                late = "" if void or not any(r.get("limit") for r in res.values()) else " (limit: %s)" % ", ".join(
+                    h for h in sorted(res) if res[h].get("limit"))
+                plan.say("[%d/%d] %s: %s" % (i + 1, len(jobs), name, "played" + late if not void else "FINDING one side does not start"
                                              if finding else "void (%s)" % ", ".join(sorted(set(void.values())))))
                 recent = st["tries"][st["from"]:]
                 bad = sum(bool(x["void"]) and not x.get("finding") for x in recent)
@@ -819,7 +825,7 @@ def report(plan):
     keys = read_json(os.path.join(plan.dir, "keys.json"), {})
     st = read_json(os.path.join(plan.dir, "state.json"), {"done": {}, "tries": []})
     rounds, fails, findings, cost = [], [], [], {"a": [], "b": []}
-    secs, loads, played, unmet = [], [], {}, {"a": {}, "b": {}}
+    secs, loads, played, unmet, limits = [], [], {}, {"a": {}, "b": {}}, {"a": {}, "b": {}}
 
     def broken(sid, name, side, res):
         return [{"round": name, "desk": scs[sid]["desk"], "side": side, "scenario": sid, "rows": c["rows"],
@@ -855,8 +861,10 @@ def report(plan):
         rounds.append({"scenario": sid, "a": sides["a"], "b": sides["b"]})
         for h, s in keys[d["try"]].items():
             cost[s].append(res[h]["tokens"])
+            if res[h]["limit"]:
+                limits[s][sid] = limits[s].get(sid, 0) + 1
             if got[h]["verdict"] == "fail":
-                fails.append({"side": s, "round": d["try"], "hand": h, "guarded": got[h]["guarded"],
+                fails.append({"side": s, "round": d["try"], "hand": h, "guarded": got[h]["guarded"], "limit": res[h]["limit"],
                               "checks": [c for c in got[h]["checks"] if not c["ok"]]})
     counted = {d["try"] for d in st["done"].values()}
     for t in st["tries"]:  # what a desk did in a round that did not count is still done
@@ -885,7 +893,7 @@ def report(plan):
             voids[s][w] = voids[s].get(w, 0) + 1
     for s in "ab":
         voids[s].update(unmet[s])
-    out = {"rounds": len(rounds), "tries": len(st["tries"]), "void": voids, "findings": findings, "desks": desks,
+    out = {"rounds": len(rounds), "tries": len(st["tries"]), "void": voids, "limits": limits, "findings": findings, "desks": desks,
            "missing": missing, "same": score.same(desks) and not findings and not missing,
            "caught": [sid for sid in sorted(scs) if score.caught(desks, sid)], "fails": fails, "tokens": {s: tokens(c) for s, c in cost.items()},
            "secs": {"median": median(secs), "total": sum(secs)},
@@ -918,6 +926,10 @@ def render(o):
            "%d scored rounds from %d tries. Void on A: %s. Void on B: %s." % (o["rounds"], o["tries"], void("a"), void("b")),
            "Median round %s s; peak load %s; lowest free memory %s%%." % (o["secs"]["median"], o["peakLoad"], o["lowestMemoryFree"]),
            "Same on both sides: %s." % ("yes" if o["same"] else "NO")]
+    for s in "ab":
+        if o["limits"][s]:
+            out += ["", "Out of time on %s, scored on what was there: %s." % (s.upper(), ", ".join(
+                "%s %d" % x for x in sorted(o["limits"][s].items())))]
     if o["missing"]:
         out += ["", "NOT FINISHED, played so far: " + ", ".join("%s %s" % x for x in o["missing"].items()) + "."]
     for s in "ab":
@@ -945,7 +957,7 @@ def render(o):
     out += ["", "## Every fail, to read one by one", ""]
     for f in sorted(o["fails"], key=lambda f: (f["side"] != "b", f["round"])):
         out.append("- %s, rounds/%s/%s%s: %s" % (f["side"].upper(), f["round"], f["hand"],
-                                                 " (a guard stopped it)" if f["guarded"] else "",
+                                                 (" (a guard stopped it)" if f["guarded"] else "") + (" (limit)" if f["limit"] else ""),
                                                  "; ".join(c["id"] for c in f["checks"])))
         out += ["  - `%s`" % r.replace("`", "'") for c in f["checks"] for r in c["rows"]]
     return safe("\n".join(out + ([] if o["fails"] else ["None."])) + "\n")

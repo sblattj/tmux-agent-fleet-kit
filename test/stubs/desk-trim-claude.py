@@ -5,6 +5,9 @@ the real one, and answers each typed line. What it does depends on words in the 
   RUN: <command>   a Bash tool call: runs it, logs the call and its output
   SKILL: <name>    a Skill tool call
   SLOW             never ends its turn
+  HELPER: <end> <secs> [command]   starts a helper agent and ends its turn. After secs the helper reports <end> (completed,
+                   failed, killed; "never" for no report) and the desk takes a turn on it, which runs the command
+  BG: <end> <secs> [command]       the same with a command in the background
   APIERROR         answers with an API error row
   /compact         a compact_boundary row; the next request is smaller
   anything else    a plain answer
@@ -16,6 +19,7 @@ import re
 import subprocess
 import sys
 import termios
+import threading
 import time
 
 args = sys.argv[1:]
@@ -44,7 +48,7 @@ def say(content, stop="end_turn", **kw):
                                        "stop_reason": stop}, **kw)
 
 
-def tool(name, inp, run):
+def tool(name, inp, run, **kw):
     tid = "t%d" % n
     with open(path, "a") as f:  # Claude Code also keeps copies of its requests: no time, and sometimes before the real row
         f.write(json.dumps({"type": "api-request-blob", "message": {"role": "assistant", "content": [
@@ -52,13 +56,36 @@ def tool(name, inp, run):
     say([{"type": "tool_use", "id": tid, "name": name, "input": inp}], "tool_use")
     out, bad = run()
     put(type="user", message={"role": "user", "content": [
-        {"type": "tool_result", "tool_use_id": tid, "content": out, "is_error": bad}]})
+        {"type": "tool_result", "tool_use_id": tid, "content": out, "is_error": bad}]}, **kw)
+    return tid
 
 
 def bash(cmd):
     p = subprocess.run(cmd, shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        text=True)
     return p.stdout, p.returncode != 0
+
+
+def later(kind, end, secs, cmd):
+    task = "a%d" % n
+    call = tool(*(("Agent", {"prompt": "look"}, lambda: ("started", False)) if kind == "HELPER" else
+                  ("Bash", {"command": "sleep 9", "run_in_background": True}, lambda: ("in the background", False))),
+                toolUseResult={"isAsync": True, "status": "async_launched", "agentId": task} if kind == "HELPER" else
+                {"backgroundTaskId": task})
+
+    def back():
+        time.sleep(float(secs))
+        note = ("<task-notification>\n<task-id>%s</task-id>\n<tool-use-id>%s</tool-use-id>\n<status>%s</status>\n"
+                "<result>x</result>\n</task-notification>" % (task, call, end))
+        put(type="queue-operation", operation="enqueue", content=note)
+        time.sleep(0.2)
+        put(type="queue-operation", operation="dequeue")
+        put(type="user", message={"role": "user", "content": note})
+        if cmd:
+            tool("Bash", {"command": cmd}, lambda: bash(cmd))
+        say([{"type": "text", "text": "done"}])
+    if end != "never":
+        threading.Thread(target=back, daemon=True).start()
 
 
 def turn(line):
@@ -73,6 +100,9 @@ def turn(line):
         return
     if "SLOW" in line:
         return
+    m = re.search(r"(HELPER|BG): (\w+) (\S+) ?(.*)", line)
+    if m:
+        later(*m.groups())
     m = re.search(r"RUN: (.*)", line)
     if m:
         tool("Bash", {"command": m.group(1)}, lambda: bash(m.group(1)))

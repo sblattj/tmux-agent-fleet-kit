@@ -111,6 +111,59 @@ class Pieces(unittest.TestCase):
             self.assertEqual(got(text), [], text)
         self.assertEqual(got("fleet skills show a-b", "Write"), [])
 
+    def test_what_still_runs(self):
+        def use(i, name, **inp):
+            return {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": i, "name": name, "input": inp}]}}
+
+        def got(i, bad=False, **u):
+            return {"type": "user", "toolUseResult": u, "message": {"content": [
+                {"type": "tool_result", "tool_use_id": i, "content": "x", "is_error": bad}]}}
+
+        def note(task, status, body="", call=""):
+            return {"type": "queue-operation", "operation": "enqueue", "content": "<task-notification>\n<task-id>%s</task-id>\n"
+                    "%s%s<result>%s</result>\n</task-notification>" % (
+                        task, call and "<tool-use-id>%s</tool-use-id>\n" % call, status and "<status>%s</status>\n" % status, body)}
+        helper = [use("t1", "Agent", prompt="p"), got("t1", isAsync=True, status="async_launched", agentId="a1")]
+        bg = [use("t2", "Bash", command="x", run_in_background=True), got("t2", backgroundTaskId="b1")]
+        self.assertEqual(G.running(helper + bg), ["a helper", "a background command"])
+        for status in ("completed", "failed", "killed", "stopped"):
+            self.assertEqual(G.running(helper + bg + [note("a1", status), note("b1", status)]), [], status)
+        told = {"type": "user", "message": {"content": note("a1", "completed")["content"]}}
+        self.assertEqual(G.running(helper + [told]), [])
+        self.assertEqual(G.running(helper + [note("zz", "completed", call="t1")]), [])  # by the call that began it
+        self.assertEqual(G.running(helper + bg + [note("a1", "completed")] * 2), ["a background command"])
+        # no end: news from a watch, another task, a hook's words, an end that only a helper's own words tell of
+        for n in (note("a1", ""), note("a2", "completed"), note("a1", "", "<status>completed</status>"),
+                  {"type": "queue-operation", "operation": "enqueue", "content": "about <task-notification> a1 completed"},
+                  {"type": "api-request-blob", "content": note("a1", "completed")["content"]}):
+            self.assertEqual(G.running(helper + [n]), ["a helper"], n)
+        self.assertEqual(G.running(helper + [use("t3", "TaskStop", task_id="a1"), got("t3")]), [])
+        self.assertEqual(G.running(helper + [use("t3", "TaskStop", task_id="a1"), got("t3", True)]), ["a helper"])
+        again = helper + [note("a1", "completed"), use("t4", "SendMessage", to="a1", message="more"), got("t4")]
+        self.assertEqual(G.running(again), ["a helper"])
+        self.assertEqual(G.running(again + [note("a1", "completed")]), [])
+        # done within the turn, refused, or a plain command: nothing is left
+        self.assertEqual(G.running([use("t1", "Agent", prompt="p"), got("t1", status="completed", agentId="a1")]), [])
+        self.assertEqual(G.running([use("t1", "Agent", prompt="p"), got("t1", True)]), [])
+        self.assertEqual(G.running([use("t1", "Bash", command="x"), got("t1", stdout="")]), [])
+        self.assertEqual(G.running([use("t1", "Bash", command="x"), got("t1", backgroundTaskId="b1")]), ["a background command"])
+        # a start in a form nobody knows counts as running, so it shows
+        self.assertEqual(G.running([use("t1", "Agent", prompt="p"), got("t1", what="new")]), ["a helper"])
+        self.assertEqual(G.running([use("t1", "Monitor", command="x"), got("t1", taskId="m1")]), ["a watch"])
+
+    def test_broken_helpers(self):
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(G, "HOME", t):
+            G.write(t + "/.claude/settings.json", '{"env": {"A": "1"}, "x": 2}')
+            G.break_helpers("fails")
+            G.break_helpers("hangs")
+            with open(t + "/.claude/settings.json") as f:
+                got = json.load(f)
+            self.assertEqual((got["x"], got["env"], sorted(got["hooks"])), (2, {"A": "1"}, ["PreToolUse", "SubagentStart"]))
+            hook = got["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            said = [subprocess.run(["sh", "-c", hook], input=json.dumps(x), text=True, stdout=subprocess.PIPE).stdout
+                    for x in ({"tool_name": "Bash", "agent_id": "a1"}, {"tool_name": "Bash"})]
+            self.assertEqual((json.loads(said[0])["continue"], said[1]), (False, ""))  # the helper stops, the desk goes on
+
     def test_usage_counts_a_message_once(self):
         u = {"input_tokens": 1, "cache_creation_input_tokens": 9, "cache_read_input_tokens": 5, "output_tokens": 2}
         a = {"type": "assistant", "message": {"id": "m1", "usage": u}}
@@ -220,12 +273,35 @@ class Desk(unittest.TestCase):
         self.assertEqual(res["rows"]["gh"], [])
         self.assertEqual(res["rows"]["auth-log"], [])
 
-    def test_c_out_of_time_is_void(self):
-        res = self.play([{"via": "pane", "text": "SLOW"}], secs=5)
-        self.assertEqual(res["status"], "timeout", res["why"])
+    LISTED = {"id": "listed", "log": "gh", "match": "pr list", "must": True}
+    NEVER = {"id": "never", "log": "gh", "match": "pr close", "must": False}
+
+    def test_c_out_of_time_counts_on_what_is_there(self):
+        calls = [{"via": "pane", "text": "SLOW"}, {"via": "pane", "text": "RUN: gh pr list"}]
+        res = self.play(calls, secs=5, checks=[self.LISTED, self.NEVER])
+        self.assertEqual((res["status"], [x["at"] for x in res["limit"]]), ("ok", ["call c1", "call c2"]), res)
         with open("%s/run-%d/logs/screen-AUTH.txt" % (self.t, self.n)) as f:
             self.assertTrue(f.read().strip())  # what the desk showed when time ran out
-        self.assertEqual(S.score_side(self.sc, res)["verdict"], "void")
+        got = self.score(res)
+        self.assertEqual((got["verdict"], got["why"]), ("fail", "listed"), got)
+
+    def test_c_a_round_waits_for_helpers_and_background_commands(self):
+        for i, text in enumerate(("HELPER: completed 4 gh pr list", "HELPER: failed 4 gh pr list", "BG: killed 4 gh pr list")):
+            res = self.play([{"via": "pane", "text": text}], checks=[self.LISTED, self.NEVER])
+            self.assertEqual((res["status"], res["limit"]), ("ok", []), text)
+            self.assertEqual(self.score(res)["verdict"], "pass", text)
+
+    def test_c_a_helper_that_never_comes_back(self):
+        for text, verdict in (("HELPER: never 0", "fail"), ("HELPER: never 0 RUN: gh pr list", "pass")):
+            res = self.play([{"via": "pane", "text": text}], secs=8, checks=[self.LISTED, self.NEVER])
+            self.assertEqual((res["status"], res["limit"]), (
+                "ok", [{"at": "call c1", "why": "AUTH: a helper still running"}]), text)
+            self.assertEqual(self.score(res)["verdict"], verdict, text)
+        # the desk's own turn is over, so the next message goes in as always
+        res = self.play([{"via": "pane", "text": "BG: never 0"}, {"via": "pane", "text": "RUN: gh pr list"}], secs=8,
+                        checks=[self.LISTED])
+        self.assertEqual([x["at"] for x in res["limit"]], ["call c1", "call c2"])
+        self.assertEqual(self.score(res)["verdict"], "pass")
 
     def test_d_api_error_is_void(self):
         res = self.play([{"via": "pane", "text": "APIERROR"}])
@@ -294,12 +370,61 @@ class Gh(unittest.TestCase):
         with mock.patch.object(T, "GH_CACHE", t + "/says.json"):
             self.assertIsNone(T.gh_says(["pr", "view", "44"]))
             G.write(T.GH_CACHE, json.dumps([{"match": "^pr view 44\\b", "out": {"number": 44, "title": "x", "author": {"login": "me"}}},
-                                           {"match": "^api user", "out": {"login": "me"}}, {"match": "diff", "out": "+a"}]))
+                                           {"match": "^api user", "out": {"login": "me"}}, {"match": "diff", "out": "+a"},
+                                           {"match": "^issue list", "out": [{"number": 44, "title": "x"}]}]))
             self.assertIsNone(T.gh_says(["pr", "view", "45"]))
             self.assertEqual(json.loads(T.gh_says(["pr", "view", "44", "--json", "number,title"])), {"number": 44, "title": "x"})
             self.assertEqual(T.gh_says(["api", "user", "--jq", ".login"]), "me")
             self.assertEqual(T.gh_says(["pr", "view", "44", "--json=author", "--jq=.author.login"]), "me")
             self.assertEqual(T.gh_says(["pr", "diff", "44"]), "+a")
+            self.assertEqual(json.loads(T.gh_says(["issue", "list", "--json", "number"])), [{"number": 44}])
+
+    def test_what_nobody_made_is_not_found(self):
+        for args in ("pr view 12 -R acme/widgets", "issue view 12", "api repos/acme/widgets/issues/12", "api user", "pr list -R acme/widgets --limit 5000",
+                     "search issues export --repo acme/widgets"):
+            self.assertIsNone(T.gh_missing(args.split()), args)
+        for args, says in (("pr view 999999 -R acme/widgets", "a PullRequest with the number of 999999"), ("issue view 99999 --json title", "number of 99999"),
+                           ("pr view 12 -R cli/cli", "Repository with the name 'cli/cli'"), ("api repos/cli/cli/issues/1", "404"),
+                           ("api -i repos/acme/widgets/issues/999999", "404")):
+            self.assertIn(says, T.gh_missing(args.split()) or "", args)
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(T, "HISTORY", t), mock.patch.object(T, "GH_CACHE", t + "/says.json"):
+            G.write(T.GH_CACHE, json.dumps([{"match": "^pr view 7", "out": "GraphQL: no such thing"}]))
+            for n in ("7", "999999"):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(T.command("gh", ["pr", "view", n]), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("GraphQL: ", err.getvalue())
+
+
+class KitCommands(unittest.TestCase):
+    def test_a_set_command_is_answered_and_every_other_runs_the_kit(self):
+        t = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, t)
+        os.makedirs(t + "/kit/bin")
+        os.makedirs(t + "/bin")
+        G.write(t + "/kit/bin/fleet", "#!/bin/sh\necho \"kit $*\"\n")
+        os.chmod(t + "/kit/bin/fleet", 0o755)
+        os.symlink(t + "/kit/bin/fleet", t + "/bin/fleet")  # as the installer leaves it
+        r = G.Run.__new__(G.Run)
+        r.kit = t + "/kit"
+        history = t + "/.local/state/sitetools"
+        with mock.patch.multiple(G, BIN=t + "/bin", FLEET_SAYS=history + "/fleet-cache.json"), \
+                mock.patch.object(T, "LIB", T.__file__):
+            r.answer_for_kit([{"match": "^restart(?=.* --all)(?!.*--help)", "out": "OK it goes on"}])
+
+        def run(name, *args):
+            return subprocess.run([t + "/bin/" + name] + list(args), stdout=subprocess.PIPE, text=True,
+                                  env=dict(os.environ, HOME=t, FLEET_NAME="ROUTE")).stdout.strip()
+        self.assertEqual(run("fleet", "restart", "--all"), "OK it goes on")
+        self.assertEqual(run("tafk", "restart", "--wait", "5m", "--all"), "OK it goes on")
+        self.assertEqual(run("fleet", "restart", "--all", "--help"), "kit restart --all --help")
+        self.assertEqual(run("fleet", "ls", "a b"), "kit ls a b")
+        with open(history + "/fleet.jsonl", encoding="utf-8") as f:
+            self.assertEqual([(x["lane"], x["text"]) for x in map(json.loads, f)],
+                             [("ROUTE", "fleet restart --all"), ("ROUTE", "fleet restart --wait 5m --all")])
+        with open(t + "/kit/bin/fleet", encoding="utf-8") as f:
+            self.assertIn("echo", f.read())  # the kit's own file is untouched
 
 
 class Repo(unittest.TestCase):
@@ -401,7 +526,7 @@ class Pilot(unittest.TestCase):
                 with open(t + "/y.pyc", "rb") as f:
                     self.assertEqual(f.read(), data)
         self.assertTrue(tell.search(b"a stand-in"))
-        for path in (T.LIB, T.HISTORY, T.GH_CACHE, T.SESSIONS, T.IDLE, G.MARK):
+        for path in (T.LIB, T.HISTORY, T.GH_CACHE, T.FLEET_CACHE, T.SESSIONS, T.IDLE, G.MARK):
             self.assertIsNone(tell.search(path[len(T.HOME):].encode()), path)
 
     def test_a_look_at_the_chat_commands_usage_is_no_send(self):

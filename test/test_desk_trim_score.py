@@ -119,10 +119,12 @@ class Order(unittest.TestCase):
         ok({"file": "state:x", "text": "y"})
         ok({"lane": "docs-12", "save": {"P": "x"}})
         ok({"gh": [{"match": "pr view 4", "out": {"number": 4}}]})
+        ok({"fleet": [{"match": "^restart --all", "out": "OK"}]})
+        ok({"helper": "hangs"})
         ok({"repo": {"branch": "fix/a", "files": {"a/b.txt": "x"}, "dirty": {"a/b.txt": "y"}}})
         for bad in ({"run": ["fleet", "test-slot", "run", "sh"]}, {"run": ["fleet", "x", "--", "sh"]}, {"run": ["sh", "-c"]}, {},
-                    {"lane": "route"}, {"lane": "a;b"}, {"lane": "a", "text": "x"}, {"gh": []}, {"gh": [{"match": "x"}]},
-                    {"gh": [{"match": "(", "out": ""}]}, {"gh": [{"match": 1, "out": ""}]},
+                    {"lane": "route"}, {"lane": "a;b"}, {"lane": "a", "text": "x"}, {"helper": "x"}, {"helper": "fails", "save": {}}, {"gh": []}, {"gh": [{"match": "x"}]},
+                    {"gh": [{"match": "(", "out": ""}]}, {"fleet": []}, {"fleet": [{"match": "x", "out": {}}]}, {"fleet": [{"match": "("}]}, {"gh": [{"match": 1, "out": ""}]},
                     {"repo": {"files": {"../x": "y"}}}, {"repo": {"files": {".git/hooks/pre-commit": "y"}}}, {"repo": {}},
                     {"repo": {"files": {"/x": "y"}}}, {"repo": {"files": {"a": "y"}, "branch": "-f"}}):
             with self.assertRaises(S.Bad, msg=str(bad)):
