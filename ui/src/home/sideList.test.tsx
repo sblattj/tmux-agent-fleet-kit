@@ -132,6 +132,12 @@ describe("the batch review", () => {
     expect(t.sent).toEqual([["Q1b v1"]]);
   });
 
+  test("each pick shows its downside, as the open call does", () => {
+    const c = call(1);
+    setup([{ ...c, options: c.options.map((o) => ({ ...o, downside: `${o.text} costs a day` })) }, call(2)]);
+    expect(screen.getAllByText(/^Downside: /).map((e) => e.textContent)).toEqual(["Downside: yes, today costs a day"]);
+  });
+
   test("a call that changes or closes while it is open stays in its place, unticked, and is not sent", async () => {
     const t = setup([call(1), call(2), call(3)]);
     t.show([call(1, { version: "v1x" }), call(3)]);

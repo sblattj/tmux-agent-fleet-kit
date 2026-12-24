@@ -12,12 +12,15 @@ import os
 TOPICS = ("garden-shop", "recipe-book", "bike-routes", "weather-board", "photo-wall", "fleet-tools")
 KINDS = {  # one id per case the page or the hub treats in its own way
     "urgent": "Q201", "auth": "Q202", "dueSoon": "Q203", "stale": "Q204", "posts": "Q205", "send": "Q206",
-    "differ": "Q207", "unchecked": "Q208", "noRec": "Q209", "noOptions": "Q210", "long": "Q211", "joinedA": "Q212",
+    "differ": "Q207", "unchecked": "Q208", "four": "Q260", "noRec": "Q209", "noOptions": "Q210", "long": "Q211", "joinedA": "Q212",
     "joinedB": "Q213", "waits": "Q214", "subject": "Q215", "nearlyDue": "Q216"}
 OPEN, SNOOZED = 60, 10
 PLAIN = ("Show the price before the address?", "Which size for the plant photos?", "Round prices to whole numbers?",
          "Keep the old menu for a month?", "Sort the list by name or by date?", "Add a dark background?",
          "Run the slow test nightly only?", "Rename the second tab?", "Keep ten or thirty days of history?")
+
+
+DOWN = ("a few old links stop working for a day", "the next change here takes longer", "someone has to look at it again in a month")
 
 
 def iso(t):
@@ -26,7 +29,8 @@ def iso(t):
 
 def opts(*texts, rec=0, **more):
     """Options a, b, c...; `rec` is the index of the recommended one (None for none)."""
-    return [dict({"letter": "abcdefgh"[i], "text": t, "impact": "Then: %s." % t.lower()},
+    return [dict({"letter": "abcdefgh"[i], "text": t, "impact": "Then: %s." % t.lower(),
+                  "downside": DOWN[i % len(DOWN)]},
                  **({"rec": True} if i == rec else {}), **more) for i, t in enumerate(texts)]
 
 
@@ -65,10 +69,27 @@ def rows(now=None, near=60):
         call(215, "Is the widget change good?", opts("Looks fine", "Needs another look"),
              subject={"ref": "acme/widget#12", "headSha": "abc1234def", "state": "open"}),
         call(216, "Keep a basket for two hours?", opts("Keep it", "Empty it"), at=iso(now - dt.timedelta(minutes=30) +
-             dt.timedelta(seconds=near)), ttl="1h")]
-    first = 201 + len(special)
+             dt.timedelta(seconds=near)), ttl="1h"),
+        call(260, "The garden shop counts a returned plant as stock the moment the parcel is scanned. About one in nine comes back "
+             "damaged, so the shop sold 14 plants last month that nobody could send, and each took two mails and a refund. A check "
+             "at the desk takes about a minute per plant, and on Mondays around 60 parcels arrive at once. When should a returned "
+             "plant count as stock again?", [
+                 {"letter": "a", "text": "Only after someone has looked at the plant and ticked it off", "rec": True,
+                  "impact": "Nothing damaged is sold; the desk ticks each plant in the list it already uses.",
+                  "downside": "On a busy Monday a good plant can stay unsold for up to a day."},
+                 {"letter": "b", "text": "At once, but keep two of each plant back as a reserve",
+                  "impact": "Sales go on as now, and a damaged one is replaced from the reserve.",
+                  "downside": "About 80 plants stand around unsold, and rare ones come in ones and twos, so they get no reserve."},
+                 {"letter": "c", "text": "At once for plants under 20, after a check for the dear ones",
+                  "impact": "The desk checks about ten parcels a day instead of all of them.",
+                  "downside": "Cheap damaged plants are still sold, which was 11 of last month's 14."},
+                 {"letter": "d", "text": "Leave it as it is and refund faster",
+                  "impact": "No new step for the desk; a refund goes out the same day.",
+                  "downside": "The mails and refunds stay, and buyers keep getting a no after they paid."}],
+             summary="When should a returned plant count as stock again?", topic="garden-shop")]
+    taken = {c["id"] for c in special}
     plain = [call(n, "%s (%d)" % (PLAIN[n % len(PLAIN)], n), opts("Yes, do that", "No, leave it", rec=n % 2))
-             for n in range(first, 201 + OPEN)]
+             for n in range(201, 201 + OPEN) if "Q%d" % n not in taken]
     away = []
     for i in range(SNOOZED):
         n = 301 + i

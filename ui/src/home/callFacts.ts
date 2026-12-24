@@ -16,6 +16,7 @@ export function areaName(area: string): string {
 export interface Pick {
   letter: string;
   text: string;
+  downside?: string;
 }
 export interface Look {
   /** why it needs an answer now, in the hub's words */
@@ -31,7 +32,7 @@ export interface Look {
 
 const pickOf = (c: Call, letter: string | null | undefined): Pick | null => {
   const o = letter ? c.options.find((x) => x.letter === letter) : undefined;
-  return o ? { letter: o.letter, text: optionText(o) } : null;
+  return o ? { letter: o.letter, text: optionText(o), ...(o.downside ? { downside: o.downside } : {}) } : null;
 };
 
 export function lookAt(c: Call): Look {

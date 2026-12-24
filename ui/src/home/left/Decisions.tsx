@@ -226,7 +226,7 @@ export function Decisions(p: DecisionsProps): JSX.Element {
               tabIndex={0}
               aria-label={label}
               aria-disabled={r.gone || undefined}
-              title={hit ? `Answers it with ${hit.letter}: ${hit.text}` : r.gone ? undefined : `Opens the call${look.alone ? `: ${look.alone}` : ""}`}
+              title={hit ? `Answers it with ${hit.letter}: ${hit.text}${hit.downside ? `. Downside: ${hit.downside}` : ""}` : r.gone ? undefined : `Opens the call${look.alone ? `: ${look.alone}` : ""}`}
               onClick={(e) => {
                 if (r.gone) return;
                 // The lock, not the last render, decides: two clicks can land before React draws the first.

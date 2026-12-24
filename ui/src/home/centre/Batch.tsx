@@ -89,6 +89,7 @@ export function Batch(p: {
                     <span className="batch-words">
                       {callSummary(g.call)}
                       <span className="item-dim">{here ? `${here.pick.letter}: ${here.pick.text}` : `Left out: it ${why.get(id) ?? "changed"}`}</span>
+                      {here?.pick.downside && <span className="item-dim">Downside: {here.pick.downside}</span>}
                     </span>
                   </label>
                   <button type="button" className="btn-link" aria-label={`Read ${id}`} onClick={() => p.onOpen(callKey(id))}>
