@@ -134,6 +134,11 @@ def _slashed(m):
     return "[hidden]" if len(s) >= 24 and all(re.search(c, s) for c in (r"\d", r"[a-z]", r"[A-Z]")) else s
 
 
+def _plain(before, value):
+    """An errno or error code, or an ordinary word of a sentence (never one in quotes)."""
+    return bool(_CONSTANT.match(value) or before[-1] not in "\"'" and re.match(r"[a-z]+[.,:;]?$", value))
+
+
 def _squash(text):
     return re.sub(r"[^A-Za-z0-9]", "", text).lower()
 
@@ -178,7 +183,7 @@ def last_error(text, code=""):
     line = " ".join("[email]" if "@" in w or "%40" in w else w for w in line.split(" "))
     for pattern, to in _MASKS:
         line = pattern.sub(to, line)
-    line = _VALUE.sub(lambda m: m.group(0) if _CONSTANT.match(m.group(2)) or re.match(r"[a-z]+[.,:;]?$", m.group(2)) else m.group(1) + "[hidden]", line)
+    line = _VALUE.sub(lambda m: m.group(0) if _plain(m.group(1), m.group(2)) else m.group(1) + "[hidden]", line)
     line = _SLASHED.sub(_slashed, _RUN.sub(_opaque, line))
     if A.is_secret(line):
         return "", True
