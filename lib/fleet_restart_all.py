@@ -1002,7 +1002,8 @@ def held_line(n):
     out = ". This run typed nothing into it, and its messages are in its inbox. "
     if not row.get("session_id"):
         return out + ("Look at it: the roster has no session id for it (a sign-in screen can do that), so the kit can't resume "
-                      "that conversation by itself")
+                      "that conversation by itself. fleet park %s leaves it, and fleet reopen %s --fresh starts a new "
+                      "conversation in its place once it is parked or stopped" % (n, n))
     if not row.get("launchPending"):
         return out + "If it was stopped since, fleet reopen %s starts it" % n
     return out + "Look at it, then: fleet stop %s, then fleet reopen %s" % (n, n)
