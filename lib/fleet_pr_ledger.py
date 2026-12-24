@@ -59,6 +59,7 @@ URL_RE = re.compile(r"https?://([A-Za-z0-9.-]+(?::\d+)?)/((?:[\w.-]+/)+?[\w.-]+?
 REF_RE = re.compile(r"^(?:([A-Za-z0-9.-]+\.[A-Za-z]{2,})/)?([\w.-]+(?:/[\w.-]+)+)#(\d+)$")
 EXISTS_RE = re.compile(r"already exists:\s*" + URL_RE.pattern)  # gh's words for a create that failed: the older PR
 CREATE_RE = re.compile(r"\b(?:gh[\s\\]+pr[\s\\]+create|glab[\s\\]+mr[\s\\]+create)\b")
+OTHER_URL_RE = re.compile(r"\b(?:gh|glab)[\s\\]+(?:api|search|(?:pr|mr)[\s\\]+(?:view|list|status|edit|update|comment|note|review))\b")  # may print the URL of another PR
 EXIT_RE = re.compile(r"\[exited with code (\d+)\]\s*\Z")  # how Claude Code ends a background command's output file
 WAIT_DAYS = 7  # how long a backfill keeps looking at a background create that has not ended
 OPENED = ("hook", "shim")
@@ -440,9 +441,11 @@ def note_call(d, wait):
     for c in parts if isinstance(parts, list) else []:
         if not isinstance(c, dict):
             continue
-        if c.get("type") == "tool_use" and c.get("name") == "Bash" and c.get("id"):
+        if c.get("type") == "tool_use" and c.get("name") == "Bash" and c.get("id") and isinstance(d.get("sessionId") or "", str):
             if CREATE_RE.search(str((c.get("input") or {}).get("command") or "")):
                 wait[c["id"]] = {"at": d.get("timestamp") or "", "sid": d.get("sessionId") or ""}
+                if OTHER_URL_RE.search(c["input"]["command"]):
+                    wait[c["id"]]["mixed"] = True
         elif c.get("type") == "tool_result" and c.get("tool_use_id") in wait:
             r = d.get("toolUseResult")
             out = r.get("backgroundOutputPath") if isinstance(r, dict) else None
@@ -467,7 +470,9 @@ def ended_calls(wait):
     """Take the creates that are through out of wait; return [(pr tuple, at, session id)] of those that opened a PR. Exit
     code 0 with a URL in the output is one. So is a URL alone on its line, which is how gh and glab print the PR they just
     opened, whatever became of the rest of the command: a later step failed, it was killed, or Claude was, and nobody
-    wrote how it ended. One whose output file is gone, or that has not ended after WAIT_DAYS, is dropped."""
+    wrote how it ended. That second rule does not hold for a command that also runs a gh or glab call that can print
+    another PR's URL ("mixed"). A create stays in wait until its end is known, as it may open one more PR
+    (append_rows drops a repeat); one whose output file is gone, or without an end after WAIT_DAYS, is dropped."""
     done = []
     for i, w in list(wait.items()):
         try:
@@ -485,9 +490,9 @@ def ended_calls(wait):
         urls = created_urls(text)
         if not (m and m.group(1) == "0"):
             alone = {x.strip() for x in text.splitlines()}
-            urls = [t for t in urls if t[3] in alone]
+            urls = [] if w.get("mixed") else [t for t in urls if t[3] in alone]
         done += [(t, w["at"], w["sid"]) for t in urls]
-        if urls or m or old or text.rstrip().endswith("[killed]"):
+        if m or old or text.rstrip().endswith("[killed]"):
             del wait[i]
     return done
 
@@ -576,6 +581,8 @@ def backfill(pdir=None, budget=None):
                 seen(t, at, sid or os.path.basename(main)[:-len(".jsonl")], main)
             cur["files"][p] = dict({"off": off, "ino": st.st_ino}, **({"wait": wait} if wait else {}))
             for d in recs:
+                if not all(isinstance(d.get(k) or "", str) for k in ("sessionId", "prUrl", "timestamp", "prRepository")):
+                    continue
                 t = parse_url(d.get("prUrl") or "")
                 if not t and d.get("prRepository") and d.get("prNumber") is not None:
                     t = pr_tuple("github.com", d["prRepository"], d["prNumber"])

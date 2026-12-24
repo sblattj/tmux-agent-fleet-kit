@@ -181,9 +181,17 @@ call t83 'gh pr create'; moved t83; { printf 'https://github.com/acme/widgets/pu
 # records of another shape are skipped, and stop nothing
 printf '%s\n' '{"type":"assistant","timestamp":7,"message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":"gh pr create"}]}}' \
   '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":["gh pr create"]}]}}' >> "$MV"
+printf '%s\n' '{"type":"pr-link","sessionId":["x"],"prUrl":"https://github.com/a/b/pull/1","timestamp":"2026-02-01T00:00:00Z"}' \
+  '{"type":"pr-link","sessionId":"x","prUrl":9}' '{"type":"pr-link","sessionId":"x","prUrl":"https://github.com/a/b/pull/1","timestamp":7}' \
+  '{"type":"assistant","sessionId":["x"],"timestamp":"2026-02-01T00:00:00Z","message":{"content":[{"type":"tool_use","id":"b3","name":"Bash","input":{"command":"gh pr create"}}]}}' >> "$MV"
 call b2 'gh pr create'; jq -c 'if .message.content[0].id? == "b2" then .timestamp = 7 else . end' "$MV" > "$tmp/mv" && cat "$tmp/mv" > "$MV"
 bf; eq "a later step failed, a kill, no recorded end, a long output, odd records: all four found" "$(nums)" "70:backfill,75:shim,80:backfill,81:backfill,82:backfill,83:backfill"
-eq "nothing is waited for then" "$(jq -r --arg p "$MV" '.files[$p].wait // {} | keys | join(",")' "$FLEET_STATE/pr-ledger-scan.json")" ""
+eq "only the one without an end is still waited for" "$(jq -r --arg p "$MV" '.files[$p].wait // {} | keys | join(",")' "$FLEET_STATE/pr-ledger-scan.json")" t82
+# a URL that another gh call printed is no opened PR, and a command that opens two is read to its end
+call t85 'gh pr view 85 --json url -q .url; gh pr create'; moved t85; printf 'https://github.com/acme/widgets/pull/85\n\n[exited with code 1]\n' > "$tmp/tasks/t85.output"
+call t86 'for r in a b; do gh pr create -R $r; done'; moved t86; printf 'https://github.com/acme/widgets/pull/86\n' > "$tmp/tasks/t86.output"
+bf; printf 'https://github.com/acme/widgets/pull/87\n\n[exited with code 0]\n' >> "$tmp/tasks/t86.output"; bf
+eq "gh pr view and a failed create: no row; two creates: both" "$(nums | tr , "\n" | grep -E "^8[5-7]" | paste -sd, -)" "86:backfill,87:backfill"
 # a subagent's command: its own file, the session's id and transcript
 main=$MV; MV=${main%.jsonl}/subagents/agent-a1.jsonl; mkdir -p "${MV%/*}"
 call t84 'gh pr create'; moved t84; printf 'https://github.com/acme/widgets/pull/84\n\n[exited with code 0]\n' > "$tmp/tasks/t84.output"
