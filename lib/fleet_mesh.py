@@ -1492,6 +1492,9 @@ def _wake(frm, to, text, entry):
         hit = None if cli == "agy" else _wake_signin(to, entry, cli)  # agy: its own look below reads the pane
         if hit:  # issue #691: never type into a sign-in screen; a waker types the wake once the screen is gone
             why = "sign-in screen: %s; routed to AUTH" % hit
+            held = pause_hold(to)
+            if held:
+                return "fleet pause", True, "deferred (%s)" % held
             if spawn_waker(to):
                 return "tmux send-keys", True, "deferred (%s); not typed, retrying for up to %ds, then a tmux notice" % (
                     why, int(_env_float("FLEET_WAKE_DEFER_MAX", DEFER_MAX)))
@@ -1517,6 +1520,9 @@ def _wake(frm, to, text, entry):
         needed = _rewake_lines if doorbell else _wake_needed
         ok, detail = type_pointer(frm, to, entry, needed)
         if ok is None:  # the pane is busy: never type into it now; a detached waker retries, then leaves a notice
+            held = pause_hold(to)  # a pause that began since the look above: a waker would only stop at it, and not wake
+            if held:
+                return "fleet pause", True, "deferred (%s)" % held
             note_deferred(to, detail)
             if spawn_waker(to):
                 return "tmux send-keys", True, "deferred (%s); retrying for up to %ds, then a tmux notice" % (
@@ -2913,7 +2919,7 @@ def settle_box(to, entry=None):
     if not_own_pane(to, entry):  # issue #388: the box there is not this lane's
         return True
     with _PaneLock(pane) as got_lock:
-        if not got_lock:
+        if not got_lock or paused():  # no key while the fleet is paused, not even for a pointer of ours
             return False
         if entry.get("cli") == "claude":  # issue #1019: more than a few rows of pointers, or a person's text with them
             need = _wake_needed(to)[0]
@@ -3042,6 +3048,29 @@ def clear_deferred(to):
         os.remove(_deferred_path(to))
     except OSError:
         pass
+
+
+def deferrals_skip(began):
+    """The fleet was paused from <began> (epoch seconds) until now: no wake could be tried, so that time counts neither
+    toward FLEET_WAKE_DEFER_MAX nor toward the warning. A wake ROUTE was told of stays told of."""
+    d = os.path.join(state_dir(), "wake")
+    try:
+        names = [f[:-len(".deferred")] for f in os.listdir(d) if f.endswith(".deferred")]
+    except OSError:
+        return
+    for to in names:
+        rec = _deferred(to)
+        if not rec:
+            continue
+        since = datetime.datetime.fromtimestamp(time.time() - max(0, began - _iso_epoch(rec["since"])), datetime.timezone.utc)
+        since = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if rec.get("alerted") == rec["since"]:
+            rec["alerted"] = since
+        rec["since"] = since
+        try:
+            _atomic_write(_deferred_path(to), json.dumps(rec) + "\n")
+        except OSError as e:
+            log("deferrals_skip %s: %s" % (to, e))
 
 
 def _deferred(to):
@@ -3179,11 +3208,12 @@ def deferred_wake_tick():
             clear_deferred(to)
             continue
         age = time.time() - since
-        if rec.get("refused") and rec.get("alerted") != rec["since"] and age < _env_float("FLEET_WAKE_DEFER_MAX", DEFER_MAX):
+        if rec.get("alerted") != rec["since"] and age < _env_float("FLEET_WAKE_DEFER_MAX", DEFER_MAX):
             # issue #1060: the waker dies with its sender's job on some systems (a systemd unit); this one has the fleet's env
             if not _waker_running(to) and not hold_reason(to, entry):
                 spawn_waker(to)
-            continue
+            if rec.get("refused"):
+                continue
         if age < limit:
             continue
         line = ("WARN wake: %s has %d unread, its typed wake deferred %dm (%s; latest from %s); over "

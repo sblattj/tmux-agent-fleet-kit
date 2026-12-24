@@ -468,6 +468,160 @@ class Wakers(Base):
         self.assertEqual("none", lr.step("W1"))
 
 
+class PauseRaces(Base):
+    """Pausing and resuming at a bad moment: no retry used up, no second pointer, no key, no false "woken"."""
+
+    def setUp(self):
+        super().setUp()
+        self.typed, self.started = [], []
+        self.patch(mesh, "stopped", lambda *a: False)
+        self.patch(mesh, "not_own_pane", lambda *a: None)
+        self.patch(mesh, "_wake_signin", lambda *a: None)
+        self.patch(mesh, "mesh_stale", lambda: None)
+        self.patch(mesh, "notice", lambda *a: None)
+        self.patch(mesh, "live_despite_status", lambda *a: True)
+        self.patch(mesh, "settle_box", lambda *a: True)
+        self.patch(mesh, "_PaneLock", lambda pane: contextlib.nullcontext(True))
+        self.patch(mesh, "spawn_waker", lambda to: self.started.append(to) or True)
+        self.patch(mesh, "_waker_running", lambda to: False)  # it died with its sender's job
+
+        def type_it(pane, note, cli, still, lane):
+            if still and not still():
+                return True, "skipped (0 unread at fire time)"
+            self.typed.append(lane)
+            return True, "ok"
+        self.patch(mesh, "_type_wake_roomy", type_it)
+
+    def now_paused(self):
+        self.pause(since=fp.stamp())
+
+    def line(self, to="W1"):
+        mesh._append_line(mesh._inbox_path(to), json.dumps({"id": "a", "at": mesh.now(), "from": "BG", "to": to, "text": "hello"}))
+
+    def deferred_since(self, ago, refused, **more):
+        self.line()
+        mesh.note_deferred("W1", "no server", refused=refused)
+        rec = mesh._deferred("W1")
+        rec.update(since=fp.stamp(time.time() - ago), **more)
+        if "alerted" in more:
+            rec["alerted"] = rec["since"]
+        self.put("wake/W1.deferred", rec)
+
+    def test_a_pause_between_the_look_and_the_typing_holds_the_wake(self):
+        self.patch(mesh, "not_own_pane", lambda *a: self.now_paused())
+        res = mesh.deliver("BG", "W1", "hello")
+        self.assertTrue(fp.on(), "control: the pause never began in the middle")
+        self.assertFalse(mesh.wake_landed(res), res)
+        self.assertEqual((["W1"], [], []), (fp.held(), self.started, self.typed), res)
+        self.assertIsNone(mesh._deferred("W1"))
+        self.patch(mesh, "not_own_pane", lambda *a: None)
+        fp.lift()
+        fp.flush(resume=True)
+        self.assertEqual(["W1"], self.typed)
+
+    def test_a_pause_at_a_sign_in_screen_holds_the_wake(self):
+        def signin(*a):
+            self.now_paused()
+            return "login"
+        self.patch(mesh, "_wake_signin", signin)
+        res = mesh.deliver("BG", "W1", "hello")
+        self.assertFalse(mesh.wake_landed(res), res)
+        self.assertEqual((["W1"], []), (fp.held(), self.started), res)
+
+    def test_paused_time_does_not_count_against_a_deferred_wake(self):
+        for refused in (True, False):
+            with self.subTest(refused=refused):
+                self.started.clear()
+                self.deferred_since(2060, refused)
+                self.pause(since=fp.stamp(time.time() - 2000))
+                fp.lift()
+                self.assertEqual([], mesh.deferred_wake_tick())
+                self.assertEqual(["W1"], self.started)
+                self.assertAlmostEqual(60, time.time() - mesh._iso_epoch(mesh._deferred("W1")["since"]), delta=5)
+                mesh.clear_deferred("W1")
+
+    def test_a_wake_deferred_during_the_pause_starts_at_its_end(self):
+        self.deferred_since(500, True)
+        self.pause(since=fp.stamp(time.time() - 2000))
+        fp.lift()
+        self.assertAlmostEqual(0, time.time() - mesh._iso_epoch(mesh._deferred("W1")["since"]), delta=5)
+
+    def test_a_wake_route_was_told_of_stays_told_of(self):
+        self.deferred_since(3000, True, alerted=True)
+        self.pause(since=fp.stamp(time.time() - 2000))
+        fp.lift()
+        rec = mesh._deferred("W1")
+        self.assertEqual(rec["since"], rec["alerted"])
+        mesh.deferred_wake_tick()
+        self.assertEqual([], self.rows("ROUTE"))
+
+    def test_a_damaged_pause_or_wake_file_never_stops_a_resume(self):
+        self.deferred_since(60, True)
+        self.put("wake/P1.deferred", "{")
+        self.put("wake/P2.deferred", "[]")
+        self.put("pause.json", "{")
+        fp.lift()
+        self.assertFalse(fp.on())
+        self.assertAlmostEqual(60, time.time() - mesh._iso_epoch(mesh._deferred("W1")["since"]), delta=5)
+
+    def test_a_busy_box_whose_waker_died_gets_another(self):
+        self.deferred_since(60, False)
+        self.assertEqual([], mesh.deferred_wake_tick())
+        self.assertEqual(["W1"], self.started)
+        self.deferred_since(400, False)  # still said to ROUTE after FLEET_WAKE_DEFER_WARN_MIN
+        self.assertIn("deferred 6m", " ".join(mesh.deferred_wake_tick()))
+        self.assertEqual(["W1", "W1"], self.started)
+        self.patch(mesh, "_waker_running", lambda to: True)
+        mesh.deferred_wake_tick()
+        self.assertEqual(["W1", "W1"], self.started)
+
+    def test_a_wake_that_beat_the_resume_is_not_sent_twice(self):
+        self.now_paused()
+        mesh.deliver("A", "W1", "one")
+        fp.lift()
+        mesh.deliver("A", "W1", "two")
+        self.assertEqual(["W1"], self.typed, "control")
+        out = fp.flush(resume=True)
+        self.assertEqual((["W1"], []), (self.typed, fp.held()), out)
+
+    def test_a_lane_told_to_stop_is_told_to_go_on_even_so(self):
+        self.now_paused()
+        mesh.deliver("A", "W1", "one")
+        rec = json.load(open(os.path.join(self.st, "pause-held", "W1.json")))
+        self.put("pause-held/W1.json", dict(rec, told=True))
+        fp.lift()
+        mesh.deliver("A", "W1", "two")
+        fp.flush(resume=True)
+        self.assertEqual(["W1", "W1"], self.typed)
+        self.assertIn(mesh.RESUMED, self.rows("W1")[-1]["text"])
+
+    def test_a_wake_that_went_out_before_the_pause_is_told_as_held(self):
+        """wake()'s own check: _wake_once would say the message was not sent again."""
+        self.now_paused()
+        self.patch(mesh, "maybe_sent", lambda *a: True)
+        how, ok, detail = mesh.wake("ROUTE", "W1", "m", mesh.load_roster()["W1"])
+        self.assertEqual(("fleet pause", True), (how, ok), detail)
+        self.assertIn("deferred", detail)
+        self.assertEqual(["W1"], fp.held())
+
+
+class PausedBox(Base):
+    def test_a_pointer_left_in_a_box_gets_no_key_while_paused(self):
+        keys = []
+        self.patch(mesh, "not_own_pane", lambda *a: None)
+        self.patch(mesh, "mesh_stale", lambda: None)
+        self.patch(mesh, "_PaneLock", lambda pane: contextlib.nullcontext(True))
+        self.patch(mesh, "_tidy", lambda pane, need: keys.append("tidy") or "one")
+        self.patch(mesh, "_box", lambda pane, want: ("", None, None))
+        self.patch(mesh, "_submit", lambda *a: keys.append("enter") or (True, "ok"))
+        self.pause()
+        self.assertFalse(mesh.settle_box("W1"))
+        self.assertEqual([], keys)
+        fp.lift()
+        self.assertTrue(mesh.settle_box("W1"))
+        self.assertEqual(["tidy", "enter"], keys)
+
+
 class Timers(Base):
     def setUp(self):
         super().setUp()
