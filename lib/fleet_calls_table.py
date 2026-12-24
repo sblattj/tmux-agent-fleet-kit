@@ -263,6 +263,7 @@ def call_entry(row, now=None, roster=None):
             "stale": info["stale"], "dueAt": info["dueAt"], "subject": mesh.subject_text(row.get("subject")) or None,
             "policy": row.get("policy") or None,  # issue #552: the PR action policy row that prefilled the rec
             "topic": topic, "topicFrom": topic_from,
+            "notRechecked": mesh.not_rechecked(row, now), "refusedAnswer": mesh.refused_answer_of(row),
             "joinedWith": list(row.get("joinedWith") or []),  # issue #925: one answer answers every joined call
             **({"returnedFromTable": table} if table.get("state") == "returned" else {})}
 
@@ -432,6 +433,8 @@ def _block(e, width):
                 out += _wrap(label + ": " + table[field], width, INDENT)
         if table.get("files"):
             out += _wrap("Files: " + ", ".join(table["files"]), width, INDENT)
+    for line in mesh.recheck_notes(e):  # issue #1073
+        out += _wrap(line, width, INDENT)
     if e.get("policy"):  # issue #552
         out += _wrap(mesh._pr_policy().policy_line(e["policy"]), width, INDENT, INDENT + "  ")
     if not e["options"]:

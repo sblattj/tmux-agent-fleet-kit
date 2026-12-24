@@ -7898,6 +7898,24 @@ def lane_parked(name):
     return not live_despite_status(lane, entry)
 
 
+def not_rechecked(row, now=None):
+    """Issue #1073: [asker] when an open call is past its recheck time and its asker is parked; else []."""
+    if not row or row.get("status") != "open" or not _stale().age_info(row, now)["stale"]:
+        return []
+    asker = next(iter(current_askers(row, [row.get("from")])), None)
+    return [asker] if asker and lane_parked(asker) else []
+
+
+def recheck_notes(card):
+    """The lines a card shows about a recheck nobody has done, or an answer that was not recorded (#1073)."""
+    out = ["!! not rechecked: %s is parked, call open %s" % (a, card.get("age") or "?")
+           for a in card.get("notRechecked") or []]
+    ref = card.get("refusedAnswer")
+    if ref:
+        out.append('!! your answer "%s" at %s was not recorded: the call was out of date' % (ref["answer"], ref["at"]))
+    return out
+
+
 def _refused_answers():
     return os.path.join(state_dir(), "decide", "refused-answers.jsonl")
 
@@ -7905,14 +7923,21 @@ def _refused_answers():
 def refused_answer(row, answer, why, irreversible):
     """Issue #1073: an answer refused because the call is out of date is kept for its card, and the asker is asked to
     check again. A parked asker is reopened for it; a live one is asked only for an irreversible pick, as before."""
-    words = " ".join(str(answer or "").split())[:200]
+    words = " ".join(str(answer or "").split())[:2000]
     try:
         _stale().append_jsonl(_refused_answers(), [{"at": now(), "id": row.get("id"), "answer": words}])
     except OSError as exc:
         log("decision %s: refused answer not kept: %s" % (row.get("id"), type(exc).__name__))
-    if irreversible or any(lane_parked(a) for a in current_askers(row)):
-        ask_refresh(row, '%s. The human tried to answer "%s": it was not recorded and is not an approval' % (
-            str(why).rstrip("."), words))
+    parked = [a for a in current_askers(row) if lane_parked(a)]
+    if not (irreversible or parked):
+        return
+    sent = ask_refresh(row, '%s. The human tried to answer "%s": it was not recorded and is not an approval' % (
+        str(why).rstrip("."), words))
+    if parked and "FAILED" not in sent:  # this is the one reopen of the call's held recheck (ask_held)
+        st = _stale()
+        st.append_jsonl(st.ledger_paths(state_dir())["pinged"], [
+            {"at": now(), "id": row.get("id"), "recheckAfter": st.due_iso(row), "to": a, "changed": "answer",
+             "result": sent} for a in parked])
 
 
 def refused_answer_of(row):
@@ -7921,7 +7946,7 @@ def refused_answer_of(row):
         return None
     st = _stale()
     hits = [x for x in st.read_jsonl(_refused_answers()) if x.get("id") == row.get("id")]
-    since = st.parse_iso(row.get("refreshedAt"))
+    since = st.parse_iso(st.facts_refreshed_at(row))  # a WATCH pin check is no new answer
     at = st.parse_iso(hits[-1].get("at")) if hits else None
     return hits[-1] if at and (not since or at >= since) else None
 

@@ -256,7 +256,7 @@ class Batch(unittest.TestCase):
             return real(frm, to, text, reopen=False, **kw)  # no real reopen in a test: count the one that would run
         self.mesh.deliver = deliver
         self.addCleanup(setattr, self.mesh, "deliver", real)
-        ids = self.calls(20)
+        ids = self.calls(20, urgent=True)  # time alone reopens nothing (#1073)
         self.dec.intake(self.lines(ids))
         self.assertEqual(seen, [ASKER])
         self.assertEqual(len(self.inbox(ASKER)), 1)

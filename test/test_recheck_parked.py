@@ -1,5 +1,6 @@
 """A recheck that is only about time waits in a parked lane's inbox; one the answer depends on reopens it (#1073).
 Every lane is made up, on a temp FLEET_STATE. Wakes are counted by a stub codex and reopens by a stub fleet."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import test_recheck_batch as batch
 
 ago, DESK = batch.ago, batch.DESK
 PARKED, LIVE = "rq-parked", "rq-live"
-PIN = {"type": "pr", "ref": "acme/widget#7", "state": "open", "head": "a" * 40}
+PIN = {"type": "pr", "ref": "acme/widget#7", "state": "open", "headSha": "a" * 40}
 
 
 class Parked(unittest.TestCase):
@@ -49,7 +50,7 @@ class Parked(unittest.TestCase):
         ids = self.held_calls(3)
         self.assertEqual((len(self.inbox(PARKED)), self.reopens(PARKED), self.wakes(PARKED)), (1, 0, 0))
         self.assertEqual(self.named(self.inbox(PARKED)[0]["text"]), set(ids))
-        self.assertTrue(all(r.get("held") for r in self.pinged()))
+        self.assertTrue(all(r.get("held") for r in self.pinged() if not r.get("sending")))
 
     def test_the_card_says_not_rechecked_with_its_age(self):
         cid, = self.held_calls(1)
@@ -94,13 +95,120 @@ class Parked(unittest.TestCase):
         self.watch_upkeep()
         self.assertEqual((len(self.inbox(PARKED)), self.reopens(PARKED)), (1, 0))
 
-    def test_changed_facts_reopen_from_upkeep(self):
-        cid, = self.calls(1, PARKED, at=ago(minutes=5))
+    def test_changed_facts_on_a_held_call_reopen_once(self):
+        cid, = self.held_calls(1)
         with mock.patch.object(self.stale, "facts_changed", return_value=True):
             self.watch_upkeep()
             self.watch_upkeep()
+        self.assertEqual((len(self.inbox(PARKED)), self.reopens(PARKED)), (2, 1))
+        self.assertIn(cid, self.inbox(PARKED)[1]["text"])
+
+    def test_a_call_that_is_not_due_is_left_to_the_desk(self):
+        self.calls(1, PARKED, at=ago(minutes=5))
+        with mock.patch.object(self.stale, "facts_changed", return_value=True):
+            self.watch_upkeep()
+        self.assertEqual((len(self.inbox(PARKED)), self.reopens(PARKED)), (0, 0))
+
+    def test_one_change_reopens_once_however_it_is_seen(self):
+        self.dec.intake(self.lines(self.calls(1, PARKED), "moved: state open -> merged"))
+        with mock.patch.object(self.stale, "facts_changed", return_value=True):
+            self.watch_upkeep()
         self.assertEqual((len(self.inbox(PARKED)), self.reopens(PARKED)), (1, 1))
-        self.assertIn(cid, self.inbox(PARKED)[0]["text"])
+
+    def test_an_unchanged_held_pin_is_refreshed_once(self):
+        cid, = self.held_calls(1, subject=PIN)
+        with mock.patch.object(self.stale, "read_subject", return_value=dict(PIN)) as read:
+            self.watch_upkeep()
+            version = self.mesh.decision_version(self.mesh.get_decision(cid))
+            self.watch_upkeep()
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(self.mesh.decision_version(self.mesh.get_decision(cid)), version)
+
+    def test_a_moved_head_reopens(self):
+        self.held_calls(1, subject=PIN)
+        with mock.patch.object(self.stale, "read_subject", return_value=dict(PIN, headSha="b" * 40)):
+            self.watch_upkeep()
+        self.assertEqual(self.reopens(PARKED), 1)
+        self.assertIn("head", self.inbox(PARKED)[-1]["text"])
+
+    def test_a_failed_reopen_is_tried_again_and_bounded(self):
+        cid, = self.held_calls(1)
+        stub = self.state / "fleet"
+        stub.write_text('#!/bin/sh\nprintf "%%s\\n" "$2" >> "%s"\nexit 1\n' % self.reopen_log)
+        with mock.patch.object(self.stale, "facts_changed", return_value=True):
+            for _ in range(6):
+                self.watch_upkeep()
+        self.assertEqual(self.reopens(PARKED), 3)
+
+    def test_held_rechecks_never_sleep_and_take_a_group_a_pass(self):
+        names = ["rq-h%d" % i for i in range(3)]
+        self.lanes(**{n: "parked" for n in names})
+        for i, n in enumerate(names):
+            self.dec.intake(self.lines(self.calls(1, n, start=200 + i)))
+        os.environ.update(FLEET_RECHECK_WAVE_SIZE="2", FLEET_RECHECK_WAVE_GAP="9")
+        with mock.patch.object(self.stale, "facts_changed", return_value=True), \
+                mock.patch.object(self.dec.time, "sleep", side_effect=AssertionError("slept")):
+            self.watch_upkeep()
+            first = sum(self.reopens(n) for n in names)
+            self.watch_upkeep()
+        self.assertEqual((first, sum(self.reopens(n) for n in names)), (2, 3))
+
+    def test_the_intake_lock_is_free_while_lanes_are_told(self):
+        free = []
+
+        def deliver(*a, **k):
+            with open(os.path.join(self.dec.decide_dir(), ".intake.lock"), "a+") as lk:
+                try:
+                    fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    free.append(True)
+                except BlockingIOError:
+                    free.append(False)
+            return "ok"
+
+        with mock.patch.object(self.mesh, "deliver", side_effect=deliver):
+            self.dec.intake(self.lines(self.calls(1, LIVE)))
+        self.assertEqual(free, [True])
+
+    def test_a_call_marked_external_is_not_held(self):
+        self.dec.intake(self.lines(self.calls(1, PARKED, external=True)))
+        self.assertEqual(self.reopens(PARKED), 1)
+
+    # ------------------------------------------------------------ the human sees it
+
+    def test_a_held_call_stays_on_the_two_card_screen(self):
+        import fleet_decide_queue as queue
+        cid, = self.held_calls(1)
+        slots = queue.view(self.mesh.decisions(), [])[0]
+        self.assertIn(cid, slots)
+
+    def test_the_open_call_says_not_rechecked(self):
+        import contextlib
+        import io
+        import fleet_decide_queue as queue
+        cid, = self.held_calls(1)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            queue.background(cid)
+        self.assertIn("not rechecked: %s is parked" % PARKED, out.getvalue())
+
+    def test_a_letter_on_facts_that_changed_after_display_is_kept(self):
+        import fleet_decide_queue as queue
+        cid, = self.calls(1, PARKED, at=ago(minutes=5))
+        row = self.mesh.get_decision(cid)
+        with mock.patch.object(queue, "require_view", side_effect=queue.Changed("changed")), \
+                mock.patch.object(self.stale, "facts_changed", return_value=True), \
+                mock.patch.object(self.mesh, "answer_fence", lambda **_: "decide"), \
+                mock.patch.object(queue, "quiet_setting", return_value={}):
+            with self.assertRaises(queue.Changed):
+                queue.answer("a", "0" * 64, target=row["id"])
+        self.assertEqual(self.reopens(PARKED), 1)
+        self.assertEqual(self.mesh.refused_answer_of(self.mesh.get_decision(cid))["answer"], "a: yes")
+
+    def test_a_watch_pin_refresh_keeps_the_refused_answer(self):
+        cid, = self.held_calls(1)
+        self.mesh.refused_answer(self.mesh.get_decision(cid), "a: yes", "out of date", False)
+        self.mesh.update_decision(cid, lambda r: r.update(refreshedAt=ago(minutes=-5)))
+        self.assertIsNotNone(self.mesh.refused_answer_of(self.mesh.get_decision(cid)))
 
     def test_answering_on_changed_facts_reopens_and_keeps_the_answer_in_view(self):
         cid, = self.held_calls(1)

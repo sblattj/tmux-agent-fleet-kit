@@ -118,7 +118,7 @@ def choose_slots(saved, eligible, blocked, fill=True, now=None):
 
     def rank(cid):
         card = eligible[cid]
-        return (push and cid not in first, stale.parse_iso(card["dueAt"]) or LAST, cid not in blocked,
+        return (push and cid not in first, bool(card.get("stale")), stale.parse_iso(card["dueAt"]) or LAST, cid not in blocked,
                 stale.parse_iso(card["at"]) or LAST)
 
     waiting = sorted((cid for cid in eligible if cid not in slots), key=rank)
@@ -461,10 +461,18 @@ def view(store, saved, warnings=None, failed_checks=None, fill=True, push=None):
             return upkeep(rows[cid], now)["state"] == "fresh"
         return not cards[cid]["stale"] and not stale.current_fact_changes(rows[cid], stale_facts.get(cid, []))
 
+    def held_only(cid):
+        """Issue #1073: stale by time alone and nobody is rechecking it, so the human must still be able to see it."""
+        if not upkeep or not cards[cid]["notRechecked"]:
+            return False
+        if (failed_checks or {}).get(cid) == decisions.pick_row_version(rows[cid]):
+            return False
+        return upkeep(rows[cid], now)["reasons"] == ["ttl"]
+
     for cid, card in cards.items():
         card["stale"] = not fresh(cid)
     eligible = {cid: card for cid, card in cards.items()
-                if not card["stale"] and (stale.parse_iso(snoozed.get(cid)) or now) <= now}
+                if (not card["stale"] or held_only(cid)) and (stale.parse_iso(snoozed.get(cid)) or now) <= now}
     if fill:
         # Issue #633: while the calendar says busy, a free slot takes only urgent calls; the rest wait for the block's
         # end. Computed on every render and never stored, so a cancelled block or a stale calendar holds nothing.
@@ -682,7 +690,40 @@ def choices_for(shown, letter, target=None):
     return matching
 
 
+def keep_refused(picks):
+    """Issue #1073: an answer refused because the view is old is kept, and its asker asked, for each call in PICKS
+    {id: letter} whose facts changed. Call with no lock held."""
+    for cid, letter in picks.items():
+        row = mesh.get_decision(cid)
+        if not row or row.get("status") != "open" or not stale.facts_changed(row, mesh.state_dir()):
+            continue
+        option = next((o for o in table.call_entry(row)["options"] if o["letter"] == letter), None)
+        if option:
+            mesh.refused_answer(row, "%s: %s" % (letter, option["text"]), "facts changed since the call was shown",
+                                False)
+
+
+def named_picks(letter, target, targets):
+    """{id: letter} an answer line names; a bare letter names the call only when one is on the cards."""
+    if targets is not None:
+        return dict(targets)
+    if target is None:
+        with queue_lock() as path:
+            shown = [cid for cid in saved_slots(queue_state(path)) if cid]
+        target = shown[0] if len(shown) == 1 else None
+    return {target: letter} if target else {}
+
+
 def answer(letter, shown, target=None, targets=None):
+    try:
+        return _answer(letter, shown, target, targets)
+    except Changed as exc:
+        if not getattr(exc, "kept", False):
+            keep_refused(named_picks(letter, target, targets))
+        raise
+
+
+def _answer(letter, shown, target, targets):
     caller = mesh.answer_fence()
     if quiet_setting(set()).get("quietQueue") is False:
         raise ValueError(CLASSIC)
@@ -721,7 +762,9 @@ def answer(letter, shown, target=None, targets=None):
             note = mesh.pick_check(row, verbatim, kind)
         except mesh.Refused as exc:
             mesh.refused_answer(row, verbatim, str(exc), True)
-            raise Changed(str(exc)) from exc
+            refused = Changed(str(exc))
+            refused.kept = True
+            raise refused from exc
         fields = {"answerKind": kind, "via": "quiet-queue", "answeredRev": row.get("rev") or 1,
                   "answerFrontend": "cli", "shownVersion": mesh.decision_version(row), "answerCaller": caller}
         if note.startswith("subject ") and note.endswith("re-checked: unchanged"):

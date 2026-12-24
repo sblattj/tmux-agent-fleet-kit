@@ -4,8 +4,8 @@
 
 ### Changed
 
-- A recheck that is only about time no longer reopens a parked, done or stopped lane (fixes #1073). The recheck waits in the lane's inbox and the card says `not rechecked`, with how long the call has been open.
-  - The lane is reopened when the answer depends on it: the call is `urgent`, one of its options posts or changes something outside the fleet, its pinned pull request moved, its tracked facts changed, or you answer it while it is out of date. The call upkeep checks parked lanes' calls for this without the lane.
+- A recheck that is only about time no longer reopens a parked, done or stopped lane (fixes #1073). The recheck waits in the lane's inbox; the call stays on the two-card screen and its card says `not rechecked`, with how long the call has been open.
+  - The lane is reopened when the answer depends on it: the call is `urgent` or marked `external`, one of its options posts or changes something outside the fleet, its pinned pull request moved, its tracked facts changed, or you answer it while it is out of date. The call upkeep checks parked lanes' calls for this without the lane.
   - Live askers are woken in groups of 4 with 10 seconds between them (`FLEET_RECHECK_WAVE_SIZE`, `FLEET_RECHECK_WAVE_GAP`, at most 60 seconds of gaps). Each asker still gets one message for all its calls.
   - An answer refused because the call is out of date is kept: the card shows your words and says they were not recorded. A parked asker is reopened and told the same, also for a reversible pick, which before asked nobody.
 
