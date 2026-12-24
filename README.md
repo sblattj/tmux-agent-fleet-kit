@@ -1738,7 +1738,7 @@ Config `$FLEET_STATE/decisions-ui.json` (all optional):
 
 A call past its recheck time goes back to its asker: one message per asker for all of its calls (`fleet decisions intake`). Live askers are woken in groups of 4 with 10 seconds between them (`FLEET_RECHECK_WAVE_SIZE`, `FLEET_RECHECK_WAVE_GAP`; the gaps add up to at most 60 seconds).
 
-Time alone does not reopen a parked, done or stopped lane. The message waits in its inbox; the call stays on the two-card screen (after the fresh ones) and its card says `not rechecked`. The lane is reopened when the answer depends on it:
+Time alone does not reopen a parked, done or stopped lane. The message waits in its inbox; the call stays on the two-card screen whenever fresh calls leave a slot free (it never takes a slot from one), and its card says `not rechecked`. The lane is reopened when the answer depends on it:
 
 - the call is `urgent` or marked `external`, or one of its options posts or changes something outside the fleet;
 - its pinned pull request moved, or its tracked claim facts changed. The call upkeep checks this for calls past their recheck time, without the lane, and reopens it once per recheck time (one group of lanes a pass; a reopen that fails is tried 3 times). A pin that did not move is refreshed with no lane at all;

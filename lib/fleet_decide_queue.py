@@ -103,10 +103,7 @@ def choose_slots(saved, eligible, blocked, fill=True, now=None):
     During a release push (cards marked "release") and only on a redraw that fills slots, release calls and calls due
     within 30 minutes rank first. A release call no empty slot can take frees a slot held by another call (the later
     slot first; a call due within 30 minutes keeps its slot), and only a release call fills that slot. Answer checks
-    never fill, so they see the shown slots.
-
-    A held card (out of date by time alone, its asker parked: #1073) gives its slot to any fresh call waiting, unless it
-    is a release call."""
+    never fill, so they see the shown slots."""
     slots = [None] * SLOTS
     for i, cid in enumerate(saved[:SLOTS]):
         if isinstance(cid, str) and cid in eligible and cid not in slots:
@@ -116,21 +113,16 @@ def choose_slots(saved, eligible, blocked, fill=True, now=None):
         return slots
 
     push = any("release" in card for card in eligible.values())
-    first = {cid for cid, card in eligible.items() if card.get("release") or (not card.get("stale") and
-             (stale.parse_iso(card["dueAt"]) or LAST) <= (now or stale.utcnow()) + URGENT)} if push else set()
+    first = {cid for cid, card in eligible.items() if card.get("release") or
+             (stale.parse_iso(card["dueAt"]) or LAST) <= (now or stale.utcnow()) + URGENT} if push else set()
 
     def rank(cid):
         card = eligible[cid]
-        return (push and cid not in first, bool(card.get("stale")), stale.parse_iso(card["dueAt"]) or LAST, cid not in blocked,
+        return (push and cid not in first, stale.parse_iso(card["dueAt"]) or LAST, cid not in blocked,
                 stale.parse_iso(card["at"]) or LAST)
 
     waiting = sorted((cid for cid in eligible if cid not in slots), key=rank)
     slots = [cid if cid else (waiting.pop(0) if waiting else None) for cid in slots]
-    held = [i for i in reversed(range(SLOTS))  # a release call keeps its slot, as below
-            if slots[i] and eligible[slots[i]].get("stale") and not eligible[slots[i]].get("release")]
-    for i, cid in zip(held, [cid for cid in waiting if not eligible[cid].get("stale")]):
-        slots[i] = cid
-        waiting.remove(cid)
     if push:
         # Empty slots fill first. Each release call still waiting then frees one slot (the later slot first; a call due
         # within 30 minutes keeps its slot), and only a release call takes a freed slot.
@@ -444,6 +436,21 @@ def queue_lock(warnings=None):
         yield path
 
 
+def fill_parked(slots, saved, parked, add):
+    """Issue #1073: a call that is out of date by time alone, its asker parked, shows only in a slot every other call
+    left empty, so it never delays one. It keeps the slot it had when it can; ADD brings new ones in (not on an answer
+    check, nor while the calendar says busy, when only the ones already shown stay)."""
+    slots = list(slots)
+    for i, cid in enumerate(saved[:len(slots)]):
+        if isinstance(cid, str) and cid in parked and slots[i] is None and cid not in slots:
+            slots[i] = cid
+    shown = [cid for cid in saved[:len(slots)] if isinstance(cid, str) and cid in parked]
+    waiting = sorted((cid for cid in (parked if add else shown) if cid not in slots),
+                     key=lambda cid: (cid not in shown, stale.parse_iso(parked[cid]["dueAt"]) or LAST,
+                                      stale.parse_iso(parked[cid]["at"]) or LAST))
+    return [cid or (waiting.pop(0) if waiting else None) for cid in slots]
+
+
 def view(store, saved, warnings=None, failed_checks=None, fill=True, push=None):
     warnings = warnings if warnings is not None else set()
     store = table.display_rows(warnings, rows=store)
@@ -481,8 +488,9 @@ def view(store, saved, warnings=None, failed_checks=None, fill=True, push=None):
 
     for cid, card in cards.items():
         card["stale"] = not fresh(cid)
-    eligible = {cid: card for cid, card in cards.items()
-                if (not card["stale"] or held_only(cid)) and (stale.parse_iso(snoozed.get(cid)) or now) <= now}
+    awake = {cid for cid in cards if (stale.parse_iso(snoozed.get(cid)) or now) <= now}
+    eligible = {cid: card for cid, card in cards.items() if not card["stale"] and cid in awake}
+    parked = {cid: cards[cid] for cid in awake if cards[cid]["stale"] and held_only(cid)}  # fill_parked, last
     if fill:
         # Issue #633: while the calendar says busy, a free slot takes only urgent calls; the rest wait for the block's
         # end. Computed on every render and never stored, so a cancelled block or a stale calendar holds nothing.
@@ -492,7 +500,7 @@ def view(store, saved, warnings=None, failed_checks=None, fill=True, push=None):
         for cid in held - kept:
             cards[cid]["heldUntil"] = stale.iso(until)
     else:
-        held, kept = set(), set()
+        until, held, kept = None, set(), set()
     blocked = blocking_calls(rows.values(), warnings)
     slots = choose_slots(saved, {cid: card for cid, card in eligible.items() if cid not in held - kept}, blocked,
                          fill, now)
@@ -504,6 +512,7 @@ def view(store, saved, warnings=None, failed_checks=None, fill=True, push=None):
                 cards[cid].pop("heldUntil", None)
         for cid in held - set(slots):
             cards[cid]["heldUntil"] = stale.iso(until)
+    slots = fill_parked(slots, saved, parked, fill and not until)
     shown = [cid for cid in slots if cid]
     for cid, label in fleet_call_labels.labels([rows[cid] for cid in shown], store, now).items():
         cards[cid]["callLabel"] = label
@@ -728,7 +737,7 @@ def named_picks(letter, shown, target, targets):
             state = queue_state(path)
         if not shown or state.get("issued") != shown:  # the cards were redrawn since: which call it meant is unknown
             return {}
-        return {cid: letter for cid in saved_slots(state) if cid}
+        return {cid: letter for cid in state.get("displayed") or {}}
     return {target: letter}
 
 

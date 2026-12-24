@@ -1,6 +1,7 @@
 """A recheck that is only about time waits in a parked lane's inbox; one the answer depends on reopens it (#1073).
 Every lane is made up, on a temp FLEET_STATE. Wakes are counted by a stub codex and reopens by a stub fleet."""
 import contextlib
+import datetime
 import fcntl
 import io
 import json
@@ -15,6 +16,7 @@ import test_recheck_batch as batch
 
 ago, DESK = batch.ago, batch.DESK
 PARKED, LIVE = "rq-parked", "rq-live"
+HOUR = datetime.timedelta(hours=1)
 PIN = {"type": "pr", "ref": "acme/widget#7", "state": "open", "headSha": "a" * 40}
 
 
@@ -209,16 +211,31 @@ class Parked(unittest.TestCase):
         self.assertIn(fresh, after)
         self.assertEqual(queue.view(self.mesh.decisions(), slots, fill=False)[0], slots)
 
-    def test_a_held_release_card_keeps_its_slot_from_an_ordinary_call(self):
+    def fresh_beside_held(self, **patches):
         import fleet_decide_queue as queue
+        self.held_calls(2)
+        fresh = self.calls(2, LIVE, at=ago(minutes=5), start=300)
+        first = queue.view(self.mesh.decisions(), [])[0]
+        with mock.patch.object(queue.hold, "busy_until", return_value=self.stale.utcnow() + HOUR):
+            busy = queue.view(self.mesh.decisions(), first)[0]
+        return queue, fresh, first, busy
 
-        def card(**kw):
-            return dict({"dueAt": None, "at": ago(minutes=5), "stale": False}, **kw)
+    def test_held_cards_only_fill_slots_fresh_calls_leave(self):
+        queue, fresh, first, busy = self.fresh_beside_held()
+        self.assertEqual((sorted(first), sorted(busy)), (fresh, fresh))
+        self.assertEqual(queue.view(self.mesh.decisions(), first)[0], first)
 
-        cards = {"Q1": card(stale=True, release=True), "Q300": card(release=False), "Q301": card(release=False)}
-        slots = queue.choose_slots(["Q1", "Q300"], cards, set())
-        self.assertEqual(slots, ["Q1", "Q300"])
-        self.assertEqual(queue.choose_slots(slots, cards, set()), slots)
+    def test_an_urgent_call_takes_a_held_slot_and_the_held_one_stays_in_the_other(self):
+        import fleet_decide_queue as queue
+        held = self.held_calls(2)
+        slots = queue.view(self.mesh.decisions(), [])[0]
+        urgent, = self.calls(1, LIVE, at=ago(minutes=5), start=300, urgent=True)
+        after = queue.view(self.mesh.decisions(), slots)[0]
+        self.assertEqual(sorted(slots), sorted(held))
+        self.assertIn(urgent, after)
+        self.assertIn(after[1 - after.index(urgent)], held)
+        self.assertEqual(queue.view(self.mesh.decisions(), after)[0], after)
+        self.assertEqual(queue.view(self.mesh.decisions(), after, fill=False)[0], after)
 
     def test_the_open_call_says_not_rechecked(self):
         import contextlib
@@ -263,6 +280,15 @@ class Parked(unittest.TestCase):
 
     def test_a_bare_letter_with_an_old_receipt_is_credited_to_no_call(self):
         self.assertEqual(self.bare_a_on_changed_cards("0" * 64), [None, None])
+
+    def test_a_bare_letter_names_the_cards_shown_not_a_later_plain_redraw(self):
+        import fleet_decide_queue as queue
+        shown_ids = self.calls(2, PARKED, at=ago(minutes=5))
+        shown = self.shown_receipt(queue)
+        with queue.queue_lock() as path:
+            state = queue.queue_state(path)
+            self.mesh._atomic_write(path, json.dumps(dict(state, slots=["Q900", shown_ids[1]])))
+        self.assertEqual(sorted(queue.named_picks("a", shown, None, None)), shown_ids)
 
     def test_a_bare_letter_for_two_cards_is_kept_when_one_changed(self):
         first, second = self.bare_a_on_changed_cards()
