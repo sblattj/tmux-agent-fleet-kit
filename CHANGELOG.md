@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet table note ID "text"` adds a note to a tabled call or work item without resuming it (#1072). Every earlier note stays, with its time and author. The return time or event is left alone and nobody is woken. A note is not an answer. The notes show in `fleet table ls`, in the return message, on the card when the item comes back (`ll`, `decisions queue` and the web page). The notes of an item still tabled travel with `fleet export`. DECIDE or the human notes a call; a lane notes its own work, ROUTE and the human anyone's. An unknown, returned, dropped or answered id is refused with the reason, and `fleet table call Qn --note` on a tabled call names the new command. A cut queue card with no options keeps its question.
+
 ### Changed
 
 - A recheck that is only about time no longer reopens a parked, done or stopped lane (fixes #1073). The recheck waits in the lane's inbox; the call stays on the two-card screen when fresh calls leave a slot free, and its card says `not rechecked`, with how long the call has been open.

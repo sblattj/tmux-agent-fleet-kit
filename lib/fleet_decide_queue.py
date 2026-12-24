@@ -207,6 +207,11 @@ def card_lines(card, row, width):
               wrap(card["question"] or "(question unavailable)", width, "  ", "  ")]
     for note in mesh.recheck_notes(card):  # issue #1073: in the heading group, which a short screen never drops
         groups[0] += wrap(note, width, "  ", "  ")
+    back = row.get("table") or {}
+    import fleet_table
+
+    notes = fleet_table.note_lines(back) if back.get("state") == "returned" else []
+    groups.append([line for note in notes for line in wrap(plain(note), width, "  ", "  ")])
     for option in card["options"]:
         lead, text, rec, downside = option_parts(option)
         groups.append(wrap(text + rec + downside, width, lead, " " * columns(lead)))
@@ -279,9 +284,20 @@ def render(card, row, width, budget, bound=False):
     if sum(map(len, groups)) <= budget and len(set(visible_texts)) == len(visible_texts):
         return [line for group in groups for line in group], True, False
     question = clip("  " + plain(card["question"] or "(question unavailable)"), width, keep_end=True)
-    details = [line for group in groups[1:-max(1, len(card["options"])) - 1] for line in group]
-    spare = max(0, budget - len(card["options"]) - 1 - len(groups[0]))
-    lines = groups[0] + details[:spare] + [question]
+    # everything between the title and the options but the question (groups[4]), which is added clipped below
+    details = [line for group in groups[1:4] + groups[5:-max(1, len(card["options"]))] for line in group]
+    # keep room for the title with its recheck notes, the question and the options, or the line that stands for them
+    spare = max(0, budget - (len(card["options"]) or len(groups[-1])) - 1 - len(groups[0]))
+    shown = details[:spare]
+    head = groups[0]
+    if groups[5] and len(details) > spare:  # never cut a note without saying so
+        where = plain(card["id"]) if bound else "ll"
+        if shown:
+            shown[-1] = clip("  Notes cut: %s shows them all" % where, width)
+        else:  # no line to spare: the title says it
+            mark = clip("  notes: " + where, width)
+            head = [clip(head[0], width - columns(mark)) + mark] + head[1:]
+    lines = head + shown + [question]
     options, omitted = None, False
     if not card["options"]:
         options = groups[-1]

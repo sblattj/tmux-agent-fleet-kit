@@ -120,6 +120,146 @@ class TableTest(unittest.TestCase):
         self.assertEqual(json.loads(self.fleet("decisions", "state", "--json"))["snoozed"], 1)
         self.assertEqual([i["reason"] for i in self.items()], ["Snoozed in DECIDE"])
 
+    def test_notes_on_tabled_items_are_kept_and_change_nothing_else(self):
+        """Issue #1072."""
+        goal_file = self.state / "desk.json"
+        self.env["FLEET_DESK_GOAL"] = str(goal_file)
+        self.run_cmd([str(ROOT / "bin/fleet-goal"), "new", str(goal_file), "--goal", "Review examples"])
+        cid = self.decision("append", data=json.dumps({
+            "from": "example-lane", "question": "Which widget colour?", "options": ["(a) Blue", "(b) Green"],
+        })).strip()
+        self.fleet("table", "call", cid, "--until", stamp(60), "--reason", "Ask later", "--note", "First thought")
+        work = self.fleet("table", "work", "Paint the widget", "--until", stamp(60), "--owner", "example-lane",
+                          "--reason", "Paint is drying", "--next", "Add a second coat").split()[0]
+        inboxes = sorted(os.listdir(self.state / "inbox")) if (self.state / "inbox").exists() else []
+        before = {i["id"]: (i["trigger"], i["token"]) for i in self.items()}
+
+        decide = {"FLEET_NAME": "DECIDE", "FLEET_ROLE": "decide"}
+        lane = {"FLEET_NAME": "example-lane", "FLEET_ROLE": "worker"}
+        other = {"FLEET_NAME": "other-lane", "FLEET_ROLE": "worker"}
+        self.fleet("table", "note", cid, "Blue is in stock", **decide)
+        self.fleet("table", "note", cid, "Green\nis  cheaper")
+        self.fleet("table", "note", work, "First coat is on", **lane)
+        self.fleet("table", "note", work, "Primer ran out")
+        self.fleet("table", "note", cid, "not mine", expected=4, **lane)
+        self.fleet("table", "note", work, "not mine", expected=4, **other)
+        self.fleet("table", "note", cid, "  ", expected=1)
+
+        kept = {i["id"]: i for i in self.items()}
+        self.assertEqual({i: (row["trigger"], row["token"]) for i, row in kept.items()}, before)
+        self.assertEqual([(n["by"], n["text"]) for n in kept[cid]["notes"]],
+                         [("DECIDE", "Blue is in stock"), ("human", "Green is cheaper")])
+        self.assertEqual([(n["by"], n["text"]) for n in kept[work]["notes"]],
+                         [("example-lane", "First coat is on"), ("human", "Primer ran out")])
+        self.assertEqual(kept[cid]["note"], "First thought")
+        listing = self.fleet("table", "ls")
+        for text in ("by DECIDE: Blue is in stock", "by human: Green is cheaper", "by example-lane: First coat is on",
+                     "by human: Primer ran out"):
+            self.assertIn(text, listing)
+        self.assertIn(kept[cid]["notes"][0]["at"], listing)
+
+        # nobody was told, and nothing was answered
+        self.assertEqual(sorted(os.listdir(self.state / "inbox")) if (self.state / "inbox").exists() else [], inboxes)
+        row = json.loads(self.decision("get", cid))
+        self.assertEqual((row["status"], row.get("answer")), ("tabled", None))
+        self.assertFalse((self.state / "decisions-log.jsonl").exists())
+        self.fleet("decisions", "pick", cid, "a", expected=3)
+
+        # table call --note on a tabled call names the new command, with or without the other flags
+        for extra in ((), ("--until", stamp(60), "--reason", "Again")):
+            p = subprocess.run([str(ROOT / "bin/fleet"), "table", "call", cid, "--note", "more", *extra],
+                               env=self.env, capture_output=True, text=True, timeout=12)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertIn('fleet table note %s "text"' % cid, p.stderr)
+        self.assertEqual(len(self.items()[0]["notes"]), 2)
+        # a lane may add none, so it gets the usual refusal and no hint
+        self.fleet("table", "call", cid, "--note", "more", "--until", stamp(60), "--reason", "Again", expected=4,
+                   **lane)
+        self.fleet("table", "call", "Q999", "--note", "x", expected=2)  # still needs a time or an event
+
+        self.fleet("table", "resume", cid, work)
+        returned = {m["to"]: m["text"] for name in ("DECIDE", "example-lane") for m in self.inbox(name)
+                    if m["from"] == "table"}
+        self.assertIn("by DECIDE: Blue is in stock", returned["DECIDE"])
+        self.assertIn("by human: Green is cheaper", returned["DECIDE"])
+        self.assertIn("by example-lane: First coat is on", returned["example-lane"])
+        self.assertIn("by human: Primer ran out", returned["example-lane"])
+        page = json.loads(self.fleet("decisions", "state", "--json"))
+        self.assertIn("Blue is in stock", json.dumps(page))  # what the web card draws from
+        self.assertIn("table.notes", (ROOT / "lib/decisions-ui.html").read_text())
+        for card in (self.fleet("decisions", "ll", "--width", "120"), self.fleet("decisions", "queue")):
+            self.assertIn("by DECIDE: Blue is in stock", card)
+            self.assertIn("by human: Green is cheaper", card)
+
+        for item_id, why in ((cid, "already back"), (work, "already back"), ("Q999", "no tabled call"),
+                             ("T" + "0" * 32, "no tabled work"), ("nonsense", "use a Q or T id")):
+            p = subprocess.run([str(ROOT / "bin/fleet"), "table", "note", item_id, "late"],
+                               env=self.env, capture_output=True, text=True, timeout=12)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertIn(why, p.stderr)
+
+        # tabled again, the earlier notes stay with the call
+        self.fleet("table", "call", cid, "--until", stamp(60), "--reason", "Once more")
+        self.assertEqual(len(self.items()[0]["notes"]), 2)
+        self.fleet("table", "resume", cid)
+        self.fleet("decisions", "pick", cid, "a")
+        p = subprocess.run([str(ROOT / "bin/fleet"), "table", "note", cid, "late"], env=self.env,
+                           capture_output=True, text=True, timeout=12)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("already answered", p.stderr)
+
+        dropped = self.decision("append", data=json.dumps({"from": "example-lane", "question": "Still needed?"})).strip()
+        self.fleet("table", "call", dropped, "--until", stamp(60), "--reason", "Later")
+        self.fleet("table", "drop", dropped)
+        p = subprocess.run([str(ROOT / "bin/fleet"), "table", "note", dropped, "late"], env=self.env,
+                           capture_output=True, text=True, timeout=12)
+        self.assertIn("was dropped", p.stderr)
+
+    def test_a_half_written_note_stops_no_return(self):
+        """Issue #1072."""
+        item = self.fleet("table", "work", "Paint the widget", "--until", stamp(60), "--owner", "example-lane",
+                          "--reason", "Paint is drying", "--next", "Add a second coat").split()[0]
+        path = self.state / "table" / (item + ".json")
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), notes=[{"text": "no time"}, "odd"])))
+        self.fleet("table", "ls")
+        self.fleet("table", "resume", item)
+        self.assertIn("Note ? by ?: no time", self.inbox("example-lane")[0]["text"])
+
+    def test_a_damaged_note_does_not_stop_the_call_list(self):
+        """Issue #1072."""
+        cid = self.decision("append", data=json.dumps({"from": "example-lane", "question": "Which widget?"})).strip()
+        other = self.decision("append", data=json.dumps({"from": "example-lane", "question": "Which gadget?"})).strip()
+        self.fleet("table", "call", cid, "--until", stamp(60), "--reason", "Out of stock")
+        self.fleet("table", "note", cid, "Blue is due")
+        self.fleet("table", "resume", cid)
+        path = self.state / "decisions.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        row = [r for r in rows if r["id"] == cid][-1]
+        row["table"]["notes"] = [{"at": "bad \ud800 time", "by": "odd \ud800", "text": "x \ud800 y"}]
+        path.write_text(path.read_text() + json.dumps(row) + "\n")
+        listed = self.fleet("decisions", "ll", "--width", "120")
+        self.assertIn(other, listed)
+        self.assertIn("x \ufffd y", listed)
+
+    def test_many_notes_leave_the_question_on_the_queue_card(self):
+        """Issue #1072."""
+        sys.path.insert(0, str(ROOT / "lib"))
+        self.addCleanup(sys.path.remove, str(ROOT / "lib"))
+        import fleet_decide_queue
+
+        row = {"id": "Q1", "question": "Which day?", "status": "open", "table": {
+            "state": "returned", "notes": [{"at": "t", "by": "human", "text": "note %d" % n} for n in range(20)]}}
+        card = {"id": "Q1", "question": row["question"], "options": [], "sourceTag": ""}
+        for budget in range(3, 17):
+            lines = fleet_decide_queue.render(card, row, 80, budget)[0]
+            self.assertIn("  Which day?", lines, budget)
+            self.assertLessEqual(len(lines), budget)
+        options = [{"letter": x, "text": "Colour " + x, "tradeoff": None, "rec": False} for x in "abcd"]
+        for budget in range(3, 12):
+            lines = fleet_decide_queue.render(dict(card, options=options), row, 80, budget)[0]
+            self.assertIn("notes", "\n".join(lines).lower(), budget)
+            self.assertLessEqual(len(lines), budget)
+
     def test_work_waits_for_known_reset_and_returns_to_parked_owner(self):
         queue = self.stub_codex()
         (self.state / "roster.json").write_text(json.dumps({

@@ -183,6 +183,9 @@ def table_call(args):
                 raise mesh.closed_error(row)
             if row.get("allow") and "snooze" not in row["allow"]:
                 raise ValueError("%s does not allow deferral" % cid)
+            earlier = (row.get("table") or {}).get("notes")
+            if earlier:  # tabled before: its added notes stay with the call
+                item["notes"] = earlier
             row.update(status=mesh.TABLED, table=item)
 
         mesh.update_decision(cid, save)
@@ -318,10 +321,84 @@ def table_work(args):
     return item["id"]
 
 
+def note_lines(item):
+    """The notes added while the item waited (fleet table note), oldest first, one line each. A note some other hand
+    half wrote must not stop a return or a card, so a missing part shows as "?"."""
+    notes = item.get("notes")
+    return ["Note %s by %s: %s" % (n.get("at") or "?", n.get("by") or "?", n.get("text") or "?")
+            for n in (notes if isinstance(notes, list) else []) if isinstance(n, dict)]
+
+
+def _why_not_tabled(item_id):
+    """Why ITEM_ID takes no note, in plain words, or None while it is tabled. Under _lock for work."""
+    if CALL_ID.fullmatch(item_id):
+        row = mesh.get_decision(item_id)
+        if not row:
+            return "there is no tabled call %s; fleet table ls lists what is tabled" % item_id
+        state = row.get("status")
+        if state == mesh.TABLED and row.get("table"):
+            return None
+        if state in ("answered", "answered-elsewhere"):
+            return "%s is already answered" % item_id
+        if state == mesh.TABLE_DROPPED:
+            return "%s was dropped from the table" % item_id
+        if state == "open" and (row.get("table") or {}).get("state") == "returned":
+            return "%s is already back from the table and open" % item_id
+        return "%s is not tabled (it is %s)" % (item_id, state)
+    item = _read(_work_path(item_id))
+    if not item:
+        return "there is no tabled work %s; fleet table ls lists what is tabled" % item_id
+    state = item.get("state")
+    if state == "tabled":
+        return None
+    return "%s %s" % (item_id, "is already back from the table" if state == "returned" else "was dropped from the table")
+
+
+def add_note(item_id, text):
+    """Keep one more note on a tabled item. Its trigger and token stay, nobody is woken and nothing is answered."""
+    def printable(value):
+        return "".join(c for c in " ".join(value.split()) if c.isprintable())
+
+    text = printable(text)
+    if not text:
+        raise ValueError("give the note's text")
+    if CALL_ID.fullmatch(item_id):
+        mesh.overtaken_fence("add a note to a tabled call")
+    elif not WORK_ID.fullmatch(item_id):
+        raise ValueError("use a Q or T id from fleet table ls")
+    author = printable(os.environ.get("FLEET_NAME") or os.environ.get("FLEET_ROLE") or "")
+    note = {"at": mesh.now(), "by": author or "human", "text": text}
+
+    def append(item):
+        notes = item.get("notes")
+        item["notes"] = (notes if isinstance(notes, list) else []) + [note]
+
+    with _lock():
+        if CALL_ID.fullmatch(item_id):
+            item_id = mesh.canonical_id(item_id)
+        why = _why_not_tabled(item_id)
+        if why:
+            raise ValueError(why)
+        if CALL_ID.fullmatch(item_id):
+            def save(row):
+                if row.get("status") != mesh.TABLED or not row.get("table"):
+                    raise mesh.closed_error(row)
+                append(row["table"])
+
+            mesh.update_decision(item_id, save)
+        else:
+            item = _read(_work_path(item_id))
+            _work_fence(item["owner"])
+            append(item)
+            _write(_work_path(item_id), item)
+    return item_id
+
+
 def _return_text(item):
     lines = ["[table %s returned] %s" % (item["id"], item["title"]), "Reason: " + item["reason"]]
     if item["note"]:
         lines.append("Saved note: " + item["note"])
+    lines.extend(note_lines(item))
     if item["next"]:
         lines.append("Next step: " + item["next"])
     if item["files"]:
@@ -343,7 +420,10 @@ def _owner_unavailable(name, entry):
 
 
 def _key(item):
-    return "table-" + item["token"]
+    # A note added after a notice went out but before the return was saved (a watcher that died in between) must not
+    # be taken as already said.
+    added = len(note_lines(item))
+    return "table-" + item["token"] + ("-n%d" % added if added else "")
 
 
 def _write_notice(to, items, text, suffix=""):
@@ -519,7 +599,8 @@ def sweep(items):
         mesh.log("table %s" % error)
 
 
-def _arg_parser():
+def _arg_parser(strict=True):
+    """strict=False leaves `call` able to parse with no time, event or reason (see _refuse_call_note)."""
     parser = argparse.ArgumentParser(prog="fleet table", description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
     ls = sub.add_parser("ls", help="list tabled items and their trigger status")
@@ -527,16 +608,20 @@ def _arg_parser():
     for cmd, label in (("call", "id"), ("work", "title")):
         p = sub.add_parser(cmd, help="table a " + cmd)
         p.add_argument(label)
-        when = p.add_mutually_exclusive_group(required=True)
+        needed = strict or cmd != "call"
+        when = p.add_mutually_exclusive_group(required=needed)
         when.add_argument("--until", metavar="ISO-TIME", help="date and time with a timezone")
         when.add_argument("--event", metavar="KIND:REF",
                           help="account-reset:NAME, call-answered:Qn, goal-done:LANE, issue-closed:OWNER/REPO#N")
-        p.add_argument("--reason", required=True, help="why this is tabled")
+        p.add_argument("--reason", required=needed, help="why this is tabled")
         p.add_argument("--note", default="", help="saved context or current state")
         p.add_argument("--next", default="", required=cmd == "work", help="next action on return")
         p.add_argument("--file", action="append", default=[], help="associated path (repeatable)")
         if cmd == "work":
             p.add_argument("--owner", help="destination lane (default your own lane, or ROUTE from a human shell)")
+    note = sub.add_parser("note", help="add a note to a tabled item; its time or event stays and nobody is woken")
+    note.add_argument("id")
+    note.add_argument("text")
     resume = sub.add_parser("resume", help="bring back one item or several now; name all calls in one command, so DECIDE "
                                            "gets one line for them")
     resume.add_argument("ids", nargs="+", metavar="id")
@@ -547,7 +632,34 @@ def _arg_parser():
     return parser
 
 
+def _refuse_call_note(argv):
+    """`table call Qn --note` on a call that is already tabled: name the command that adds one, whatever else the line
+    lacks."""
+    args = argv if argv is not None else sys.argv[1:]
+    if args[:1] != ["call"] or "-h" in args or "--help" in args or not any(CALL_ID.fullmatch(a) for a in args):
+        return None
+    loose = _arg_parser(strict=False).parse_known_args(args)[0]
+    if not loose.note or not CALL_ID.fullmatch(loose.id):
+        return None
+    cid = mesh.canonical_id(loose.id)
+    if (mesh.get_decision(cid) or {}).get("status") != mesh.TABLED:
+        return None
+    try:
+        mesh.overtaken_fence("add a note to a tabled call")
+    except PermissionError:  # this caller may not add one either: the usual refusal says who may
+        return None
+    return '%s is already tabled; add a note with: fleet table note %s "text"' % (cid, cid)
+
+
 def main(argv=None):
+    try:
+        hint = _refuse_call_note(argv)
+        if hint:
+            print("FAIL %s" % hint, file=sys.stderr)
+            return 1
+    except (OSError, ValueError) as exc:
+        print("FAIL %s" % exc, file=sys.stderr)
+        return 1
     args = _arg_parser().parse_args(argv)
     try:
         if args.cmd == "ls":
@@ -561,8 +673,12 @@ def main(argv=None):
                     trigger = item["trigger"]
                     print("{id} {kind} {owner} [{status}] {title} | {event} | {reason}".format(
                         **item, event=trigger["kind"] + ":" + trigger["ref"]))
+                    for line in note_lines(item):
+                        print("    " + line)
                 if not items:
                     print("No tabled items")
+        elif args.cmd == "note":
+            print("%s noted" % add_note(args.id, args.text))
         elif args.cmd == "drop":
             _finish(args.id, "dropped")
             print("%s dropped" % args.id)

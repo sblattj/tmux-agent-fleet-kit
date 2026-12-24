@@ -183,7 +183,8 @@ GOAL = {
 }
 
 TRIGGER = {"kind": Text("time|account-reset|call-answered|goal-done|issue-closed"), "ref": S}
-TABLED = {"owner": LANE, "at": WHEN, "trigger": TRIGGER, "reason": S, "note": S, "next": S, "files": [S]}
+TABLED = {"owner": LANE, "at": WHEN, "trigger": TRIGGER, "reason": S, "note": S, "next": S, "files": [S],
+          "notes": [{"at": WHEN, "by": S, "text": S}]}
 WORK = dict(TABLED, title=S)
 CALL = {
     "id": Text(CALL_ID), "aliases": [Text(CALL_ID)], "question": S, "summary": S, "topic": S, "from": WHO, "source": S,

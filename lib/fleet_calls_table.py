@@ -188,7 +188,11 @@ def display_rows(warnings, rows=None):
                     warnings.add(warning)
         for key, fields in (("subject", ("ref", "headSha", "state")), ("table", ("reason", "note", "next"))):
             if row.get(key):
-                clean_fields(row[key], warning, warnings, texts=fields, lists=("files",) if key == "table" else ())
+                clean_fields(row[key], warning, warnings, texts=fields,
+                             lists=("files", "notes") if key == "table" else ())
+        for note in (row.get("table") or {}).get("notes") or []:
+            if isinstance(note, dict):
+                clean_fields(note, warning, warnings, texts=("at", "by", "text"))
         raw_options = row.get("options") or []
         if any(not isinstance(option, (dict, str)) for option in raw_options):
             warnings.add(warning)
@@ -431,6 +435,10 @@ def _block(e, width):
         for label, field in (("Returned from table", "reason"), ("Saved note", "note"), ("Next step", "next")):
             if table.get(field):
                 out += _wrap(label + ": " + table[field], width, INDENT)
+        import fleet_table
+
+        for line in fleet_table.note_lines(table):
+            out += _wrap(line, width, INDENT)
         if table.get("files"):
             out += _wrap("Files: " + ", ".join(table["files"]), width, INDENT)
     for line in mesh.recheck_notes(e):  # issue #1073

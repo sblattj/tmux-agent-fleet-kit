@@ -227,6 +227,8 @@ class Plan:
         if not {"owner", "at", "reason"} <= set(row) or set(trigger) != {"kind", "ref"} \
                 or not re.fullmatch(kinds[trigger["kind"]], trigger["ref"]):
             raise damaged("saved work is not in the form the kit writes")
+        if not all({"at", "by", "text"} <= set(note) for note in row.get("notes", [])):
+            raise damaged("saved work is not in the form the kit writes")
         return dict({"note": "", "next": "", "files": []}, **row, kind=kind, token=uuid.uuid4().hex)
 
 

@@ -40,7 +40,7 @@
 #                                                       refused. Detach only, never kill; a row in detach-others.jsonl;
 #                                                       lanes may only --dry-run (lib/fleet_detach_others.py, #791)
 #   fleet decisions serve|tui|pick|ask|find|recent|report|refresh|desk   DECISIONS UI (lib/fleet_decisions.py; `fleet decisions -h`)
-#   fleet table call|work|ls|resume|drop|reset          save and return calls or work (fleet table --help)
+#   fleet table call|work|note|ls|resume|drop|reset     save and return calls or work (fleet table --help)
 #   fleet layout                                        print the tmux window/pane map
 #   fleet tmux-socket [move --dry-run|--apply [--yes]]  which tmux server is the fleet's (issue #680); move --dry-run prints the steps
 #                                                       that move an older default-socket fleet to tmux -L fleet; move --apply runs

@@ -56,6 +56,7 @@
   .b-src { color:var(--info); text-transform:lowercase; } .b-task { color:var(--warn); }
   .b-from { color:var(--dim); }
   .src a { color:var(--info); } .src { font-size:13px; } .unchecked { font-size:13px; color:var(--warn); }
+  .stale .src { overflow-wrap:anywhere; }
   .empty { color:var(--dim); padding:20px 0; }
   .ab { display:grid; grid-template-columns: 1fr 1fr; gap:10px; }
   .ab .side { border:1px solid var(--line); border-radius:8px; padding:10px; }
@@ -428,6 +429,9 @@ function staleBlock(c) {
     for (const [label, value] of [["Returned from table", table.reason], ["Saved note", table.note],
          ["Next step", table.next], ["Files", table.files.join(", ")]]) {
       if (value) lines.push(el("div", { class: "src", text: label + ": " + value }));
+    }
+    for (const n of Array.isArray(table.notes) ? table.notes : []) {
+      if (n) lines.push(el("div", { class: "src", text: "Note " + (n.at || "?") + " by " + (n.by || "?") + ": " + (n.text || "?") }));
     }
   }
   if (c.ageText) lines.push(el("div", { class: c.staleTtl ? "err" : "src", text: c.ageText }));
