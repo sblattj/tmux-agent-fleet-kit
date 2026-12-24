@@ -962,7 +962,7 @@ def _can_return(table):
 
 def tabled_words(table):
     """What people wrote while a call was tabled, for the decisions page (#1078): {"reason", "note", "next", "files",
-    "notes": [{"at", "by", "text"}]}, or None when nobody wrote a word. A plain snooze's own reason is no word. `notes`
+    "notes": [{"at", "by", "text"}]}, or None when there are none of these. A plain snooze's own reason is no word. `notes`
     are read when the row has them; a half-written part is left empty and never costs the list."""
     import fleet_table
 

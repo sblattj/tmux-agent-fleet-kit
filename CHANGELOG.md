@@ -9,7 +9,7 @@
   - An answer waits 10 seconds in the hub before it goes to DECIDE, and `Undo` takes it back in that time. Closing the page neither loses it nor sends it twice. Later the page says it can't be taken back and offers to change it.
   - Tick several calls and answer them in one go. One that can post outside the fleet, changed, went out of date, or whose asker, desk or joined call has another pick is left out, with the reason.
   - The desk's pick shows beside the asker's when they differ. Everything works by mouse and by keyboard (`?` lists the keys), on a phone-wide window too, light or dark.
-  - A call that comes back from the table shows why it waited, the saved note and the next step, and so does the snoozed list. `GET /api/v1/calls` has them as `tabled`.
+  - A call that comes back from the table shows why it waited, the saved note and the next step, and so does the snoozed list, on the main screen and the CMD tab. `GET /api/v1/calls` has them as `tabled`.
   - `POST /api/v1/answers`, `GET /api/v1/answers`, `/undo` and `/settle` are new, and `GET /api/v1/calls` has `facts` per call. An older hub answers at once, and the page says so.
 
 ## v1.0.47 (2026-12-24)

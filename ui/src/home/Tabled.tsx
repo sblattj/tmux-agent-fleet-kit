@@ -1,6 +1,8 @@
-// What people wrote while a call was tabled (#1078): on the call once it is back, and under it in the snoozed list.
+// What people wrote while a call was tabled (#1078): on the call once it is back, and under it in the snoozed list. The CMD tab's cards show it too.
 import type { JSX } from "react";
 import type { TabledWords } from "../api/types";
+
+export const BACK = "This call was snoozed and is back.";
 
 function when(at: string): string {
   const d = new Date(at);

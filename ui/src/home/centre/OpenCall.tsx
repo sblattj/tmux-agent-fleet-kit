@@ -13,7 +13,7 @@ import { addressed, callSummary, optionText } from "../item";
 import { LiveAnswers } from "../ledger";
 import { CallTags } from "../left/Decisions";
 import { oneLine } from "../right/format";
-import { Tabled } from "../Tabled";
+import { BACK, Tabled } from "../Tabled";
 
 /** A click this soon after the call changed on screen, or after the next one took its place, was aimed at the old one. */
 export const CHANGED_MS = 600;
@@ -148,7 +148,7 @@ export function OpenCall(p: OpenCallProps): JSX.Element {
           {look.now && <p className="oc-now">Needs an answer now: {look.now}.</p>}
           {oneLine(c.question) !== oneLine(callSummary(c)) && <p className="item-words">{c.question}</p>}
           {c.subject && <p className="item-dim">About {c.subject}</p>}
-          <Tabled words={c.tabled} title="This call was snoozed and is back." />
+          <Tabled words={c.tabled} title={BACK} />
           {!!f?.lanes.length && (
             <p>
               Lanes waiting on this: <b>{f.lanes.join(", ")}</b>

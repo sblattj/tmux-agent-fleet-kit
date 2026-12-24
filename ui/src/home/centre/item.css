@@ -12,7 +12,7 @@
 .item-top h2 { margin: 0; color: var(--fg); font-size: .9375rem; font-weight: 600; }
 .item-grow { flex: 1; }
 .item-dim { color: var(--fg-muted); font-size: var(--text-sm); }
-.item-warn { color: var(--warn); font-size: var(--text-sm); }
+.item-warn { color: var(--warn); font-size: var(--text-sm); overflow-wrap: anywhere; }
 .item-rec { color: var(--accent); }
 .item-words { white-space: pre-wrap; color: var(--fg); }
 .item-full { flex: 1 1 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: .75rem; padding: 1.25rem 2rem; }
