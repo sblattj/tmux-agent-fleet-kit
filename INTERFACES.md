@@ -1287,7 +1287,8 @@ With `FLEET_SIDE` unset nothing changes. Helpers: `side_run()` -> `(id, parent)`
 ```
 fleet-goal new <goal.json> --goal "<text>" [--report-to NAME]   skeleton with goal, owner, reportTo, phases[], gates{}, mustNot[], nextAction, done[], openCalls[], decisions[], changelog[]
 fleet-goal condition <goal.json> [--report-to NAME] [--turns N]  prints a /goal condition (<= 4000 chars) that passes the fleet launch lint
-fleet-goal check <goal.json>     first line `OK` or `FAIL <path>: <why>`; exit 0/1
+fleet-goal check <goal.json>     first line `OK` or `FAIL <path>: <why>`; exit 0/1. After `OK`, one `NOT DONE: <id> is <status> and blocks <ids> ...`
+                                 line per open call that blocks a phase or gate; still exit 0
 fleet-goal wait <goal.json> [--on ROUTE|outside --reason "<what>" [--blocks ID,ID] [--resource KEY]]  `GOAL WAIT: <call ids> (only open calls remain)` (a pr-loop waiting on them: `GOAL WAIT: pr-loop KEY is waiting-on-them ...`) exit 0, else `NOT WAITING: <why>` exit 1 (also for a call the store has as `overtaken`, #384)
 fleet-goal would-wait <goal.json>  read-only: `WOULD WAIT: <call ids> (read-only: no wait was recorded)` exit 0, else `WOULD NOT WAIT: <why>` exit 1
 ```

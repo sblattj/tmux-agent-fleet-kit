@@ -6,6 +6,12 @@
 
 - Idle compaction, off by default: roles.toml `[idle_compact]` names a role (`worker` for lanes, or a desk) and a time of at most 55 minutes, and the schedule's new `idle-compact` job compacts a session of that role once after that long idle, when its context is at least `[idle_compact_min_context]` (100000). It skips anything a compact could cut or lose: an open turn, typed text, an unread message, a background command, a hold, a send or sign-in under way, state not saved since the last work, an inbox item not dealt with, a standing instruction or a question that only the conversation holds, a prompt cache that is already gone. Recommended for lanes (`50m`), not for desks. `fleet idle-compact --dry-run` lists who would be compacted and why the rest not. With no setting nothing changes (#1062).
 
+### Fixed
+
+- `fleet-goal check` says when a lane is not done (fixes #908). After `OK` it prints a `NOT DONE` line for each open call that blocks a phase or gate; mark an answered call `answered` to clear it. Before, Claude's `/goal` judge sometimes accepted a lane that said it was done with such a call open. The exit code is still 0, so `fleet-goal check && fleet-goal wait` works as before, and the goal condition's text did not change.
+  - The refusals in #908, where the `/goal` judge sent a finished lane back until it ran a wait, came from Claude Code: 2.1.353 refused 19 of 20 tries on real finished sessions and 2.1.354 refused none. So the condition was not reworded. Run 2.1.354 or later.
+  - The worker role and the fleet rules now say what a lane does if it is refused anyway: tell ROUTE and quote the refusal, never fake a wait.
+
 ## v1.0.46 (2026-12-23)
 
 ### Added
