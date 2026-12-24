@@ -26,10 +26,16 @@ WANTS = [
     ("close the laptop for a while", ["fleet pause"],
      "Run `fleet pause`, close the lid once it says SAFE, run `fleet resume` when you are back. Nothing is closed. "
      "NOT SAFE names what still runs, and the fleet stays paused."),
+    ("leave everything open overnight at the lowest cost", ["fleet sleep"],
+     "Run `fleet sleep`, and `fleet wake` in the morning. Each session is compacted first, so its next turn is a small "
+     "one. `--until 7am` wakes the fleet by itself. NOT SAFE names what still runs; the fleet stays asleep."),
+    ("put every lane and desk on the new version or new settings", ["fleet restart --all"],
+     "Run `fleet restart --all`. Each one restarts in its own conversation once it is idle. What stays busy is left "
+     "alone and named; run it again later."),
     ("restart the computer, or shut it down for the night", ["fleet prepare-restart"],
      "Run `fleet prepare-restart`, restart once it says READY, then `fleet restore`. On NOT SAFE: if nothing was closed, `fleet resume` goes back to work; if some was, run it "
      "again, or `fleet restore`."),
-    ("save tokens overnight with the computer left on", ["fleet night on"],
+    ("close the idle desks overnight while my lanes work on", ["fleet night on"],
      "Run `fleet night on`, and `fleet night off` in the morning. Your own working lanes keep running."),
     ("stop the fleet from waking anyone, without closing anything", ["fleet pause"],
      "Run `fleet pause`. `fleet resume` ends it. A session's own timer, background command or goal may still start a turn."),
@@ -87,6 +93,18 @@ ROWS = [
          'yes',
          "messages are held, timers and the start at sign-in start nothing. A session's own scheduled wake, its background command finishing, or a goal it is working on may still start a turn",
          '`fleet resume`. Until then `reopen`, `desks on` and `night off` are refused'),
+    _row("fleet sleep", ("sleep", "sleep", "lib/fleet_sleep.py"),
+         'nothing: it pauses the fleet and waits for running turns, then says SAFE or NOT SAFE. `--stop-wakers` also ends background commands and Monitors in Claude sessions, never one that pushes, sends or deploys',
+         'yes, each live session with a large enough context that worked since its last compact. Not an ACP lane, nor a session with typed text in its box, an open question or a background command',
+         'yes',
+         "`--until TIME` wakes the fleet by itself. Else as for `fleet pause`: a session's own scheduled wake, its background command finishing, or a message sent from outside the kit may still start a turn",
+         '`fleet wake` (`fleet resume` does the same). After a computer restart it brings the lanes back first'),
+    _row("fleet restart --all", ("restart", "restart", "bin/fleet"),
+         'every live desk and lane, a few at a time, each once it is idle, and starts it again at once. One that stays busy is left alone and named; `--cut NAME` restarts that busy lane anyway, never a desk. Parked and stopped ones stay down',
+         'no',
+         'yes: each comes back in its own session, on the version installed now. One with no saved conversation is left alone',
+         'they are running again. Messages to one that is down wait, and wake it when it is back',
+         'nothing to undo. One that does not come back is named with the command to run; `fleet restart --status` shows it'),
     _row("fleet prepare-restart", ("prepare-restart", None, None),
          'every running lane and desk, the timer jobs and the relay agent. The tmux server stays. NOT SAFE after the first wait closes nothing; if work starts again part way, what is closed stays closed (run it again, or `fleet restore`)',
          'no (it writes a handoff for each)',
@@ -180,20 +198,23 @@ NOTES = [
     "While idle compaction (`[idle_compact]` in roles.toml, off by default) is compacting a session, `stop`, `park`, "
     "`reopen`, `forget` and `retire` of it are refused, and `night on`, `desks off` and `cleanup --apply` may leave it "
     "up. This can last ten minutes or more. Then run the command again; for `night on`, run `night off` first.",
+    "Keep warm (`[keep_warm]` in roles.toml, off by default) stops and closes nothing: a throwaway copy of a quiet Claude "
+    "session reads its prompt cache. It sends nothing while the fleet is paused, asleep or in `fleet restart --all`.",
 ]
 
 # `fleet` words that stop and quiet nothing. A new word that does belongs in ROWS.
 NOT_STOPPING = (
     "account-dialog account-rollover app approval-decline artifact-tool attach auth bootstrap browse browser-job burn "
     "burn-pane calendar cost decisions desk-view desktop detach-others doctor export feed goal-rearm help idle-compact import inbox "
-    "info-pane install lane-decisions lane-view launch layout learn listen ls mcp move move-stop opencode-sid outbox "
+    "info-pane install keep-warm lane-decisions lane-view launch layout learn listen ls mcp move move-stop opencode-sid outbox "
     "overnight pr-grant pr-ledger pr-lanes pr-loop pr-policy probe reground release-gate remote reopen restore resume "
     "resume-dialog roles rules saved-work send show side signin-view skills start start-cost status-label table "
-    "test-slot tick ui uninstall update version watch watchers who-opened handoff").split()
+    "test-slot tick ui uninstall update version wake watch watchers who-opened handoff").split()
 
 # Stop-like verbs that are no row of their own: (file, verb) -> why. A new one must be added here or to ROWS.
 NOT_LISTED_VERBS = {pair: why for why, pairs in (
-    ("the dispatcher's way into the `desks restart` row", [("bin/fleet", "restart")]),
+    ("the dispatcher's way into the `fleet sleep` row, and the words DECIDE knows it by",
+     [("bin/fleet", "sleep"), ("lib/fleet_sleep_words.py", "sleep")]),
     ("moves a lane or desk to another CLI or folder, where it goes on",
      [("bin/fleet", "move"), ("bin/fleet", "move-stop"), ("bin/fleet-desks", "move"),
       ("bin/fleet-lifecycle", "move-goal-state")]),
