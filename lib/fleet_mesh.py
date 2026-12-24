@@ -10271,9 +10271,11 @@ def main(argv):
         import fleet_desks_retired
         try:
             refuse_name_claim(argv[2], "send")
-            # issue #1063: the desk runner of fleet restart --all tells the other desks, and starts none that is down
+            # issue #1063: the desk runner of fleet restart --all tells the other desks, starts none that is down, and types
+            # nothing into one whose start was not confirmed
             print(deliver(canonical_name(argv[2]), argv[3], " ".join(argv[4:]),
-                          reopen=os.environ.get("FLEET_SEND_NO_REOPEN") != "1"))
+                          reopen=os.environ.get("FLEET_SEND_NO_REOPEN") != "1",
+                          record_only=os.environ.get("FLEET_SEND_RECORD_ONLY") == "1"))
         except PermissionError as e:
             sys.stderr.write("FAIL not sent: %s\n" % e)
             return 4

@@ -695,10 +695,14 @@ def unconfirmed(mesh, rec, n):
     if now == "it does not run":  # stopped, and not started again yet
         return True
     again = restarted_since(n, x)
+    if again and now and now.startswith("it came back "):  # on purpose: it is that lane now, and the next run restarts it
+        x.pop("owe")
+        x.update(state="skipped", why="it was started anew since, in another conversation or on another CLI")
+        return True
     if now is None and not again and x.get("why") != UNSURE:
         now = x.get("why")  # what else was wrong with that start still is
     settle(rec, n, now, other=again or bool(x.get("other")))
-    return x["owe"] == "held"
+    return False
 
 
 def after(mesh, rec, names):
@@ -1196,7 +1200,7 @@ def main(argv):
         if me and detached:  # it was promised to hear how this ended
             import fleet_mesh as mesh
             mesh.deliver("fleet", me, "fleet restart --all could not finish: %s. fleet restart --status says where it stands" % str(e)[:300],
-                         reopen=False)
+                         reopen=False, record_only=bool(roster_row(me).get("launchPending")))
         return 1
     except fr.Damaged as e:
         print("FAIL %s. Nothing was changed. fleet ls shows what runs; move that file away to start over." % e, file=sys.stderr)

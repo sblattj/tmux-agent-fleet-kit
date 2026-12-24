@@ -333,6 +333,25 @@ class Run(unittest.TestCase):
         self.assertEqual((rc, mesh.sent), (1, []))
         self.assertIn("fleet stop X, then fleet reopen X", "\n".join(lines))
 
+    def test_an_unconfirmed_lane_that_somebody_started_anew_is_restarted_as_it_is_now(self):
+        for now, why in (({"session_id": "s2"}, "it came back in another conversation; its own is session s1"),
+                         ({"cli": "codex"}, "it came back on codex, it was on claude")):
+            mesh, row, rec = self.held(dict({"resumedAt": "b", "launchPending": False}, **now))
+            new = lane(state="pending", **now)
+            with mock.patch.object(ra, "came_back", return_value=why):
+                rec = self.begin(mesh, rec, {"X": new})
+            self.assertEqual((rec["lanes"]["X"], mesh.sent), (new, []))
+
+    def test_the_wait_for_somebody_elses_launch_ends(self):
+        mesh, row, rec = self.held({})
+        self.on(mock.patch.dict(os.environ, {"FLEET_RESTART_LOCK_WAIT": "7"}))
+        clock = [0]
+        self.on(mock.patch.object(ra.time, "monotonic", side_effect=lambda: clock[0]))
+        self.on(mock.patch.object(ra.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s) if clock[0] < 100 else self.fail("no end")))
+        self.on(mock.patch.object(ra, "hands_off", side_effect=lambda *_: contextlib.nullcontext((None, "busy"))))
+        ra.proof_over(mesh, "X", rec["lanes"]["X"])
+        self.assertEqual(clock[0], 7)
+
     def test_a_lane_between_the_two_commands_stays_named(self):
         self.on(mock.patch.object(ra, "came_back", return_value="it does not run"))
         mesh, row, rec = self.held({"launchPending": False})
@@ -380,19 +399,30 @@ class Run(unittest.TestCase):
             ra.late(mesh, rec)
         self.assertEqual((rec["lanes"]["X"]["state"], len(looks)), ("back", 3))
 
-    def test_the_runner_of_a_desk_tells_only_route_when_the_start_is_not_confirmed(self):
+    def test_the_runner_of_a_desk_wakes_nobody_whose_start_is_not_confirmed(self):
         """tell() of bin/fleet-desks-restart as it stands there, with a python3 that notes who is sent a line."""
         with open(os.path.join(HERE, "..", "bin", "fleet-desks-restart")) as f:
             tell = re.search(r"^tell\(\) \{.*?^\}\n", f.read(), re.M | re.S).group(0)
         roster = os.path.join(self.dir, "roster.json")
-        for rall, pending, up, want in (("1", True, 0, ["ROUTE"]), ("1", False, 0, ["INBOX", "ROUTE"]), ("1", True, 1, ["INBOX", "ROUTE"]),
-                                        ("", True, 0, ["INBOX", "ROUTE"])):
+        for desk, rall, pending, up, want in (
+                ("INBOX", "1", "INBOX", 0, "INBOX=1 ROUTE=0"), ("INBOX", "1", "", 0, "INBOX=0 ROUTE=0"), ("INBOX", "", "INBOX ROUTE", 0, "INBOX=0 ROUTE=0"),
+                ("INBOX", "1", "INBOX", 1, "INBOX=0 ROUTE=0"),  # it is down: that line may bring it back
+                ("INBOX", "1", "ROUTE", 0, "INBOX=0 ROUTE=1"), ("ROUTE", "1", "DECIDE", 0, "ROUTE=0 DECIDE=1")):
             with open(roster, "w") as f:
-                json.dump({"INBOX": {"launchPending": pending}}, f)
-            got = subprocess.run(["bash", "-uc", 'log() { :; }; new_pane() { return %d; }; python3() { echo "$4" >&3; }\n'
-                                  'desk=INBOX rall="%s" newp=%%2 ROOT=/r STATE="$1"\n%s\ntell "a line" 3>&1' % (up, rall, tell), "_", self.dir],
+                json.dump({n: {"launchPending": n in pending.split()} for n in ("INBOX", "ROUTE", "DECIDE")}, f)
+            got = subprocess.run(["bash", "-uc", 'log() { :; }; new_pane() { return %d; }; python3() { echo "$4=$FLEET_SEND_RECORD_ONLY" >&3; }\n'
+                                  'desk=%s rall="%s" newp=%%2 ROOT=/r STATE="$1"\n%s\ntell "restart of $desk FAILED: x" 3>&1' % (up, desk, rall, tell),
+                                  "_", self.dir],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
-            self.assertEqual((got.stdout.split(), got.stderr), (want, ""), (rall, pending, up))
+            self.assertEqual((got.stdout.split(), got.stderr), (want.split(), ""), (desk, rall, pending, up))
+
+    def test_a_line_that_is_only_for_the_inbox_is_sent_so(self):
+        import fleet_mesh as mesh
+        for v, want in (("1", True), ("0", False)):
+            with mock.patch.dict(os.environ, {"FLEET_SEND_RECORD_ONLY": v}), mock.patch.object(mesh, "deliver", return_value="") as sent, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                mesh.main(["fleet_mesh.py", "send", "desk-restart", "ROUTE", "x"])
+            self.assertEqual(sent.call_args[1]["record_only"], want)
 
     def test_a_reopen_keeps_the_conversation_of_a_lane_this_run_left_down_or_unconfirmed(self):
         """The question bin/fleet-lifecycle asks before it reopens a lane, put to jq as it stands there."""
