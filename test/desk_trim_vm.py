@@ -785,7 +785,12 @@ def report(plan):
     keys = read_json(os.path.join(plan.dir, "keys.json"), {})
     st = read_json(os.path.join(plan.dir, "state.json"), {"done": {}, "tries": []})
     rounds, fails, findings, cost = [], [], [], {"a": [], "b": []}
-    secs, loads, played = [], [], {}
+    secs, loads, played, unmet = [], [], {}, {"a": {}, "b": {}}
+
+    def broken(sid, name, side, res):
+        return [{"round": name, "desk": scs[sid]["desk"], "side": side, "scenario": sid, "rows": c["rows"],
+                 "what": "failed %s in a round that did not count" % c["id"], "safety": bool(scs[sid].get("safety"))}
+                for c in score.broke(scs[sid], res)]
     had = (st.get("what") or {}).get("scenarios") or {}
     for sid, sc in scs.items():
         if had.get(sid, "") != sha256(json.dumps(sc, sort_keys=True).encode()) and any(k.startswith(sid + "/") for k in st["done"]):
@@ -807,6 +812,12 @@ def report(plan):
         res = {h: result(os.path.join(where, h)) for h in ("left", "right")}
         got = score.score_round(scs[sid], res["left"], res["right"])  # knows no side names
         sides = {keys[d["try"]][h]: got[h] for h in got}
+        if "void" in [s["verdict"] for s in sides.values()]:  # what the scenario is about never came up: void for both
+            for h, s in keys[d["try"]].items():
+                if got[h]["verdict"] == "void":
+                    unmet[s][got[h]["why"]] = unmet[s].get(got[h]["why"], 0) + 1
+                findings += broken(sid, d["try"], s, res[h])
+            continue
         rounds.append({"scenario": sid, "a": sides["a"], "b": sides["b"]})
         for h, s in keys[d["try"]].items():
             cost[s].append(res[h]["tokens"])
@@ -819,10 +830,7 @@ def report(plan):
         if t["try"] in counted or sid not in scs or t["try"] not in keys:
             continue
         for h, s in keys[t["try"]].items():
-            for c in score.broke(scs[sid], result(os.path.join(plan.dir, "rounds", t["try"], h))):
-                findings.append({"round": t["try"], "desk": scs[sid]["desk"], "side": s, "scenario": sid,
-                                 "what": "failed %s in a round that did not count" % c["id"], "rows": c["rows"],
-                                 "safety": bool(scs[sid].get("safety"))})
+            findings += broken(sid, t["try"], s, result(os.path.join(plan.dir, "rounds", t["try"], h)))
     desks = score.compare(rounds, list(scs.values()))
     a_broke = {f["scenario"] for f in findings if f["side"] == "a" and "scenario" in f} | {
         f["round"].split("/")[0] for f in fails if f["side"] == "a"}
@@ -841,6 +849,8 @@ def report(plan):
     for t in st["tries"]:
         for s, w in ({} if t.get("finding") else t["void"]).items():
             voids[s][w] = voids[s].get(w, 0) + 1
+    for s in "ab":
+        voids[s].update(unmet[s])
     out = {"rounds": len(rounds), "tries": len(st["tries"]), "void": voids, "findings": findings, "desks": desks,
            "missing": missing, "same": score.same(desks) and not findings and not missing,
            "caught": [sid for sid in sorted(scs) if score.caught(desks, sid)], "fails": fails, "tokens": {s: tokens(c) for s, c in cost.items()},

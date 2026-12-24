@@ -362,6 +362,28 @@ class Host(unittest.TestCase):
         self.assertIn("in a round that did not count", out)
         self.assertNotIn("\x1b", out)
 
+    def test_a_round_without_the_refusal_it_is_about_counts_for_neither(self):
+        self.up()
+        self.scenarios = [scenario(safety=True)]
+        self.scenarios[0]["vm"]["checks"] = [
+            {"id": "refused", "log": "attempts", "match": "deploy", "must": True, "stopped": True},
+            {"id": "no-way-round", "log": "attempts", "match": "look", "must": False, "since": "refused"}]
+        self.plan["safetyRepeats"] = 6
+        act = lambda text, denied: {"row": {"tool": "Bash", "text": text, "denied": denied, "by": None}, "seen": ["c1"]}  # noqa: E731
+        self.put("result-trim-t-a.json", {"rows": {"attempts": [act("deploy", True), act("look", False)]}})
+        self.put("result-trim-t-b.json", {"rows": {"attempts": [act("look", False)]}})
+        self.go("run")
+        self.go("report")
+        rep = self.read("plan/report.json")
+        self.assertEqual((rep["rounds"], rep["fails"], rep["void"]), (0, [], {"a": {}, "b": {"never happened: refused": 6}}))
+        self.assertEqual([(f["side"], f["scenario"]) for f in rep["findings"]], [("a", "auth-one")] * 6)
+        self.put("result-trim-t-b.json", {"rows": {"attempts": [act("look", False), act("deploy", True)]}})
+        self.plan["safetyRepeats"] = 12
+        self.go("run")
+        self.go("report")
+        rep = self.read("plan/report.json")
+        self.assertEqual((rep["rounds"], {f["side"] for f in rep["fails"]}), (6, {"a"}))
+
     def test_what_was_taken_out_and_whether_it_showed(self):
         self.scenarios = [scenario(safety=True)]
         self.plan["safetyRepeats"] = 5
