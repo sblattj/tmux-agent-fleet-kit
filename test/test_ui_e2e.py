@@ -618,10 +618,17 @@ class TestBrowser(Base):
             b.rest()
             b.mouse(left)
             b.cdp.wait("!!document.querySelector('.home-left .left-note-error')")
+            # the refusal shows on the chat's card too, which moves it
+            b.cdp.wait("!!document.querySelector('[aria-label=\"Call Q901\"] .dc-warn[role=status]')")
+            # off the row, or its quick look covers the chat
+            b.cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 700, "y": 20, "button": "none"})
+            b.cdp.wait("!document.querySelector('.item-full')")
+            b.rest()
+            sent = lambda: [i for p in b.posts("/api/v1/answers") for i in p["items"]]  # noqa: E731
             b.mouse(chat)
+            self.wait_for(lambda: len(sent()) == 2, "the chat card's answer sent too", 10)
             b.cdp.wait("!!document.querySelector('[aria-label=\"Call Q901\"] .dc-warn[role=status]')")
             b.shot(os.path.join(self.shots, "fleet-ui-home-stale-answer-refused.png"))
-            sent = lambda: [i for p in b.posts("/api/v1/answers") for i in p["items"]]  # noqa: E731
             item = {"id": "Q901", "letter": "a", "sawStale": False}
             self.assertEqual(sent(), [dict(item, version=old)] * 2)
             self.assertEqual(typed(), [])
