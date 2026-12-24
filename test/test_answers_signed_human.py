@@ -5,6 +5,7 @@ The name alone proves nothing: a lane can't take it, a message under it re-arms 
 answer also want the caller label the store holds. Each refusal sits beside a case that must pass.
 Run: python3 -m unittest test/test_answers_signed_human.py
 """
+import functools
 import json
 import os
 import subprocess
@@ -21,10 +22,23 @@ import fleet_names  # noqa: E402
 DECIDE = base.DECIDE
 FLEET = os.path.join(base.ROOT, "bin", "fleet")
 SEND = [FLEET, "send", "receiver", "hi"]
+WAY_OUT = ". To stop these questions, ROUTE or the human can run `fleet desks adopt DECIDE`."
 
 
 def code(text):
     return [sys.executable, "-c", "import sys; sys.path.insert(0, %r)\nimport fleet_mesh as m\n%s" % (base.LIB, text)]
+
+
+def each_caller_in_doubt(test):
+    """Run TEST(self, mode, env, label) on a fresh call for each kind of caller that is asked about."""
+    @functools.wraps(test)
+    def run(self):
+        for mode, env, label in (("env:decide", DECIDE, "decide-unverified"), ("human", {}, "no-terminal")):
+            with self.subTest(answered=mode):
+                self.doCleanups()
+                self.setUp()
+                test(self, mode, env, label)
+    return run
 
 
 class Signed(base.Base):
@@ -69,6 +83,187 @@ class Signed(base.Base):
         self.assertEqual([r["by"] for r in self.log()], ["DECIDE"])
         self.assertEqual({r["from"] for r in self.inbox("asker") if r["text"].startswith("[answer")}, {"DECIDE"})
         self.assertEqual(self.asked() + self.told(), [])
+
+    def unverified(self, argv, setting=None):
+        """Run ARGV as a DECIDE session the roster can't vouch for, with decide_was_this_you as SETTING."""
+        if setting is not None:
+            with open(self.env["FLEET_ROLES_FILE"], "w") as f:
+                f.write(setting)
+        rc, out = self.as_("env:decide", argv, **DECIDE)
+        self.assertEqual(rc, 0, out)
+        self.py("m = __import__('fleet_mesh'); m.flush_decision_notices(); m.flush_decision_notices()")
+        return out
+
+    def test_an_unverified_decide_is_asked_about_once_and_keeps_its_name(self):
+        """Issue #1093: on by default, also when the setting can't be read; "off" is what it was before."""
+        ways = {"pick": base.PICK, "desk.sh": ["bash", base.DESK, "answer", "Q1", "a: red", "asker"],
+                "mark": base.MESH + ["mark", "Q1", "a: red"],
+                "tool": code("m.t_decision_answer({'id': 'Q1', 'answer': 'a: red', 'rev': 1})")}
+        settings = ((None, 1), ('decide_was_this_you = "on"\n', 1), ('decide_was_this_you = "maybe"\n', 1),
+                    ("decide_was_this_you = [\n", 1), ('decide_was_this_you = "off"\n', 0))
+        for way, setting, want in [(w, s, n) for w in ways for s, n in settings if w == "pick" or s in (None, settings[-1][0])]:
+            with self.subTest(way=way, setting=setting):
+                self.doCleanups()
+                self.setUp()
+                if way == "desk.sh":
+                    rc, out = self.as_("lane:decide:DECIDE", ["bash", base.DESK, "take", "Q1"], **DECIDE)
+                    self.assertEqual(rc, 0, out)
+                self.unverified(ways[way], setting)
+                row = self.call()
+                self.assertEqual((row["status"], row["answer"], row["answerCaller"]),
+                                 ("answered", "a: red", "decide-unverified"))
+                self.assertEqual({(r["by"], r["caller"]) for r in self.log()}, {("DECIDE", "decide-unverified")})
+                self.assertEqual({r["from"] for r in self.inbox("asker") if r["text"].startswith("[answer")}, {"DECIDE"})
+                self.assertEqual(len(self.asked()), want, self.inbox("DECIDE"))
+                self.assertEqual(len(self.told()), want, "never a second line for the same answer")
+                for note in self.asked():
+                    for part in ("ANSWERED-ELSEWHERE Q1 ", '"a: red"', "decide-unverified", row["answeredAt"] + WAY_OUT):
+                        self.assertIn(part, note["text"])
+
+    def test_an_unverified_decides_other_records_ask_once_too(self):
+        rec = json.dumps({"id": "Q77", "verbatim": "yes", "relayedTo": []})
+        ways = {"no store row": ["bash", "-c", 'printf "%s" "$1" | "${@:2}"', "_", rec] + base.MESH + ["append-log"],
+                "amend": ["bash", base.DESK, "amend", "Q1", "the dark one", "asker"]}
+        for way, argv in ways.items():
+            for setting, want in ((None, 1), ('decide_was_this_you = "off"\n', 0)):
+                with self.subTest(way=way, setting=setting):
+                    self.doCleanups()
+                    self.setUp()
+                    if way == "amend":
+                        self.recorded(self.as_("lane:decide:DECIDE", base.PICK, **DECIDE), "decide")
+                    self.unverified(argv, setting)
+                    line = self.rows("decisions-log.jsonl")[-1]
+                    self.assertEqual((line["by"], line["caller"]), ("DECIDE", "decide-unverified"))
+                    self.assertEqual(len(self.asked()), want, self.inbox("DECIDE"))
+
+    def cut_off(self, mode, way, when, **env):
+        """Answer Q1 as MODE and die at WHEN: "both" before anything is sent, "question" when only DECIDE's is left,
+        "mark" when that one is sent and the store doesn't say so yet."""
+        die = {"both": "True", "question": "to == m.desk_name()", "mark": "to == m.desk_name() and send(frm, to, *a, **k)"}[when]
+        act = {"pick": "import fleet_decisions as d\nd.main(['decisions', 'pick', 'Q1', 'a'])",
+               "tool": "m.t_decision_answer({'id': 'Q1', 'answer': 'a: red', 'rev': 1})"}[way]
+        rc, out = self.as_(mode, code("import os\nsend = m.deliver\ndef deliver(frm, to, *a, **k):\n"
+                                      "    if %s:\n        os._exit(17)\n    return send(frm, to, *a, **k)\n"
+                                      "m.deliver = deliver\n%s" % (die, act)), **env)
+        self.assertEqual(rc, 17, out)
+
+    def answers(self):
+        return [r["text"] for r in self.inbox("asker") if r["text"].startswith("[answer Q1]")]
+
+    def recover(self, *cmd):
+        for _ in range(2):
+            rc, out = self.as_("lane:decide:DECIDE", [FLEET, "decisions", *cmd], **DECIDE)
+            self.assertEqual(rc, 0, out)
+
+    def test_a_death_between_the_answer_and_the_question_loses_and_repeats_neither(self):
+        """Issue #1093: the answer goes first, so a death can only leave the question waiting."""
+        for mode, env in (("env:decide", DECIDE), ("human", {})):
+            for way in ("pick", "tool"):
+                for when, sent in (("question", 1), ("both", 0)):
+                    for cmd in (("upkeep",), ("retry", "Q1")):
+                        with self.subTest(mode=mode, way=way, when=when, cmd=cmd[0]):
+                            self.doCleanups()
+                            self.setUp()
+                            self.cut_off(mode, way, when, **env)
+                            self.assertEqual((len(self.answers()), len(self.asked())), (sent, 0))
+                            self.recover(*cmd)
+                            self.assertEqual((len(self.answers()), len(self.asked())), (1, 1), self.inbox("DECIDE"))
+                            self.assertIn("a: red", self.answers()[0])
+
+    def test_an_amendment_before_the_question_makes_it_ask_about_the_current_answer(self):
+        now = "a: red | amended: the dark one"
+        for mode, env in (("env:decide", DECIDE), ("human", {})):
+            for by, by_env in (("lane:decide:DECIDE", DECIDE), ("human", {})):
+                with self.subTest(answered=mode, amended=by):
+                    self.doCleanups()
+                    self.setUp()
+                    self.cut_off(mode, "pick", "question", **env)
+                    self.assertEqual(len(self.answers()), 1)
+                    rc, out = self.as_(by, ["bash", base.DESK, "amend", "Q1", "the dark one", "asker"], **by_env)
+                    self.assertEqual(rc, 0, out)
+                    rc, out = self.as_("lane:decide:DECIDE", [FLEET, "send", "asker", "[answer Q1] amended: the dark one"],
+                                       **DECIDE)
+                    self.assertEqual(rc, 0, out)
+                    self.recover("upkeep")
+                    self.assertEqual(self.call()["answer"], now)
+                    self.assertEqual(self.answers(), ["[answer Q1] a: red", "[answer Q1] amended: the dark one"])
+                    self.assertEqual(len(self.asked()), 1, self.inbox("DECIDE"))
+                    self.assertIn('Answer: "%s"' % now, self.asked()[0]["text"])
+
+    def test_only_an_unregistered_decides_question_says_how_to_stop_it(self):
+        """Issue #1093: every answer of such a session is asked about, so the line names the way out, at its end."""
+        import fleet_caller
+        for caller in fleet_caller.CALLERS:
+            for answer in ("a: red", "x" * 5000):
+                with self.subTest(caller=caller, length=len(answer)):
+                    text = mesh.was_it_you("Q1", caller, answer, "2030-01-02T03:04:05Z", "info-pane")
+                    before, _, hint = text.partition("At: 2030-01-02T03:04:05Z")
+                    self.assertTrue(before.startswith("ANSWERED-ELSEWHERE Q1 "))
+                    self.assertEqual(hint, WAY_OUT if caller == "decide-unverified" else "")
+                    self.assertNotIn("\n", text)
+                    self.assertLess(len(text), 700)
+
+    def amend(self, text):
+        rc, out = self.as_("lane:decide:DECIDE", ["bash", base.DESK, "amend", "Q1", text, "asker"], **DECIDE)
+        self.assertEqual(rc, 0, out)
+
+    @each_caller_in_doubt
+    def test_more_amendments_keep_the_question_about_the_caller_in_doubt(self, mode, env, label):
+        self.cut_off(mode, "pick", "question", **env)
+        for text in ("one", "two", "three"):
+            self.amend(text)
+        self.recover("upkeep")
+        self.assertEqual(len(self.asked()), 1, self.inbox("DECIDE"))
+        self.assertIn('Answer: "a: red | amended: one | amended: two | amended: three". Caller: %s (' % label,
+                      self.asked()[0]["text"])
+        self.assertEqual(self.asked()[0]["text"].endswith(WAY_OUT), label == "decide-unverified")
+
+    @each_caller_in_doubt
+    def test_a_new_answer_after_a_reopen_leaves_the_first_ones_question_alone(self, mode, env, label):
+        self.cut_off(mode, "pick", "question", **env)
+        self.py("import fleet_mesh as m; m.update_decision('Q1', lambda r: m.reopen_decision(r, why='test'))")
+        rc, out = self.as_("lane:decide:DECIDE", code(
+            "m.flush_decision_notices = lambda **k: {}\nm.t_decision_answer({'id': 'Q1', 'answer': 'b: blue', 'rev': 1})"),
+            **DECIDE)
+        self.assertEqual(rc, 0, out)
+        self.amend("the dark one")
+        self.recover("upkeep")
+        self.assertEqual(self.call()["answer"], "b: blue | amended: the dark one")
+        self.assertEqual(len(self.asked()), 1, self.inbox("DECIDE"))
+        self.assertIn('Answer: "a: red". Caller: %s (' % label, self.asked()[0]["text"])
+
+    @each_caller_in_doubt
+    def test_an_amendment_after_the_question_went_out_asks_no_second_time(self, mode, env, label):
+        self.cut_off(mode, "pick", "mark", **env)
+        self.assertEqual(len(self.asked()), 1)
+        self.amend("the dark one")
+        self.recover("upkeep")
+        self.assertEqual(len(self.asked()), 1, self.inbox("DECIDE"))
+        self.assertFalse(self.call().get("pendingNotices"))
+
+    @each_caller_in_doubt
+    def test_a_joined_call_gets_its_answer_before_the_question(self, mode, env, label):
+        self.py("import fleet_mesh as m; m.t_decision_open({'from': 'other', 'question': 'Which colour is it?', "
+                "'options': ['red', 'blue']})")
+        rc, out = self.as_("lane:decide:DECIDE", [FLEET, "decisions", "join", "Q1", "Q2"], **DECIDE)
+        self.assertEqual(rc, 0, out)
+        self.cut_off(mode, "pick", "question", **env)
+        self.assertEqual(len(self.answers()), 1, "died at the question, so the answer had to be out")
+        self.recover("upkeep")
+        other = [r["text"] for r in self.inbox("other") if r["text"].startswith("[answer ")]
+        self.assertEqual((len(self.answers()), len(other), len(self.asked())), (1, 1, 1), self.inbox("DECIDE"))
+
+    def test_the_setting_changes_no_other_caller(self):
+        for mode, env, want in (("human", {}, 1), ("lane:decide:DECIDE", DECIDE, 0)):
+            for value in ("on", "off"):
+                with self.subTest(mode=mode, value=value):
+                    self.doCleanups()
+                    self.setUp()
+                    with open(self.env["FLEET_ROLES_FILE"], "w") as f:
+                        f.write('decide_was_this_you = "%s"\n' % value)
+                    rc, out = self.as_(mode, base.PICK, **env)
+                    self.assertEqual(rc, 0, out)
+                    self.assertEqual(len(self.asked()), want, self.inbox("DECIDE"))
 
     def test_an_answer_with_no_stored_call_asks_once(self):
         rec = json.dumps({"id": "Q77", "verbatim": "yes", "relayedTo": []})
@@ -222,8 +417,15 @@ class Readers(unittest.TestCase):
 
     def test_only_doubtful_callers_are_asked_about(self):
         import fleet_caller
-        self.assertEqual(set(mesh.DOUBTFUL_CALLERS), {"fleet-pane", "no-terminal"})
-        self.assertLessEqual(set(mesh.DOUBTFUL_CALLERS) | set(mesh.DECIDE_CALLERS), set(fleet_caller.CALLERS))
+        import fleet_roles
+        always = {"fleet-pane", "no-terminal"}
+        for value, want in (("on", always | {"decide-unverified"}), ("off", always)):
+            with self.subTest(value), mock.patch.object(fleet_roles, "resolve", return_value=(value, "file")):
+                self.assertEqual({c for c in fleet_caller.CALLERS if mesh.asks_was_it_you(c)}, want)
+                self.assertFalse(mesh.asks_was_it_you(None))
+        with mock.patch.object(fleet_roles, "resolve", side_effect=OSError("no file")), mock.patch.object(mesh, "log"):
+            self.assertTrue(mesh.asks_was_it_you("decide-unverified"), "a setting that can't be read is the default")
+        self.assertLessEqual(always | set(mesh.DECIDE_CALLERS), set(fleet_caller.CALLERS))
         self.assertEqual({c for c in fleet_caller.CALLERS if mesh.answer_sender(c) == mesh.desk_name()},
                          set(mesh.DECIDE_CALLERS))
 
