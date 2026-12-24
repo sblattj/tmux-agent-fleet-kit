@@ -105,7 +105,7 @@ class Base(unittest.TestCase):
             f.writelines(json.dumps(r) + "\n" for r in rows)
 
     def msgs(self, atts, **kw):
-        item = dict({"id": "m1", "time": "2026-01-06T00:00:00Z", "from": "Pat Example", "chat": "Pat Example",
+        item = dict({"id": "m1", "time": "2099-01-01T00:00:00Z", "from": "Pat Example", "chat": "Pat Example",
                      "body": "", "thread": "t-a", "category": "task", "attachments": atts}, **kw)
         self.jsonl("msgs.jsonl", [item])
 
@@ -336,7 +336,7 @@ class ReasonTest(Base):
     def test_list_is_malformed(self):
         for bad in ("a.png", {"path": self.png}, 3):
             with self.subTest(bad=type(bad).__name__):
-                self.jsonl("msgs.jsonl", [{"id": "m1", "time": "2026-01-06T00:00:00Z", "from": "Pat Example",
+                self.jsonl("msgs.jsonl", [{"id": "m1", "time": "2099-01-01T00:00:00Z", "from": "Pat Example",
                                            "chat": "Pat Example", "body": "x", "thread": "t-a", "attachments": bad}])
                 self.empty("not a list")
 
