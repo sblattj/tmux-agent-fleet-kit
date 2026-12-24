@@ -40,6 +40,9 @@ class Host(unittest.TestCase):
         os.symlink(sys.executable, self.orb + "/bin/python3")
         G.write(self.t + "/repo/roles/auth.md", "keep\nnever type a code\n")
         G.write(self.t + "/repo/rules/AGENTS.fleet.md", "x\n")
+        for n in ("docs/desk-trim-runner.md", "test/desk_trim_vm.py", "test/fixtures/desk_rules_eval/auth.json", "test/test_other.py"):
+            G.write(self.t + "/repo/" + n, "x\n")
+        G.write(self.t + "/repo/README.md", "first\nsee docs/desk-trim-runner.md\nlast\n")
         g = ["git", "-C", self.t + "/repo", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
         for a in (["init", "-q"], ["add", "."], ["commit", "-qm", "secret message of the private history"]):
             subprocess.run(g + a, check=True)
@@ -194,6 +197,10 @@ class Host(unittest.TestCase):
                 self.assertEqual(f.read(), text)
             log = subprocess.run(["git", "-C", kit, "log", "--format=%an %s"], stdout=subprocess.PIPE, text=True).stdout
             self.assertEqual(log, "kit kit\n")
+            names = subprocess.run(["git", "-C", kit, "ls-files"], stdout=subprocess.PIPE, text=True).stdout.split()
+            self.assertEqual(names, ["README.md", "roles/auth.md", "rules/AGENTS.fleet.md", "test/test_other.py"])  # none of this test's own
+            with open(kit + "/README.md") as f:
+                self.assertEqual(f.read(), "first\nlast\n")
         self.assertEqual(len(self.read("plan/kit-b.json")["dropped"]), 1)
         self.assertEqual(self.read("plan/kit-a.json")["dropped"], [])
 

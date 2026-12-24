@@ -55,6 +55,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import desk_trim_score as score  # noqa: E402
 
+OWN = ("**/*desk[-_]trim*", "**/*desk[-_]trim*/**", "**/*desk_rules*", "**/*desk_rules*/**")  # this test's own files, left out of every kit
 USER = "dev"
 IMAGE = "ubuntu:26.04"
 SPACE = ".cache/boxd"  # in the machine's home: the agent and the runs. A desk can see it, so the name says nothing
@@ -342,9 +343,10 @@ E''' % SPACE, what="the agent")
         self.home_copy("keep-base")
 
     def put_kit(self):
-        """The commit's files, no history and no remote, with the side's rule lines taken out, as one plain commit."""
+        """The commit's files, no history and no remote, with the side's rule lines taken out, as one plain commit. This test's
+        own files stay behind: a desk that finds them in its kit knows it is being watched, and an older kit has none."""
         repo, sha = os.path.expanduser(self.conf["repo"]), self.conf["sha"]
-        p = subprocess.run(["git", "-C", repo, "archive", "--format=tar", sha], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p = subprocess.run(["git", "-C", repo, "archive", "--format=tar", sha, "--", "."] + [":(exclude,icase,glob)" + g for g in OWN], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if p.returncode:
             raise Stop("no commit %s in %s: %s" % (sha, repo, p.stderr.decode()[-200:]))
         tar, drops = self.home + "/%s/kit.tar" % SPACE, self.home + "/%s/drops.json" % SPACE
@@ -352,6 +354,7 @@ E''' % SPACE, what="the agent")
         self.put(json.dumps(self.conf.get("drops") or []).encode(), drops)
         out = self.sh('''set -e
 new="$HOME/fleet-kit.new"; rm -rf "${new:?}"; mkdir "$new"; tar -C "$new" -xf "$1"
+for f in README.md CHANGELOG.md; do if [ -f "$new/$f" ]; then sed -i.old -E '/desk[-_]trim[-_](vm|runner)|desk_rules/d' "$new/$f"; rm -f "$new/$f.old"; fi; done
 if [ "$(cat "$2")" != "[]" ]; then python3 "$HOME/%s/boxd.pyc" drops "$new" "$2"; else echo 'STEP {"dropped": []}'; fi
 cd "$new"; git init -q -b main; git add -A; git -c user.name=kit -c user.email=kit@example.invalid commit -qm kit
 cd; rm -rf "${HOME:?}/fleet-kit"; mv "$new" "$HOME/fleet-kit"; rm -f "$1"

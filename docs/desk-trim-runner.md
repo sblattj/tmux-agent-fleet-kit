@@ -36,7 +36,7 @@ The plan's fields are in the header of `test/desk_trim_vm.py`. Three comparisons
 
 Each comparison is its own plan in its own folder; a folder never mixes rounds of two kits. To use the machines again, name the first plan's ledger in the next one: `"ledger": "../first/machines.json"`. Then run `kit`, which puts the new plan's kits in. `test/fixtures/desk_trim/pilot.json` is one small scenario for steps 1 and 2.
 
-A desk looks around. When it can see that a sign-in helper is a stand-in, it may act differently, so nothing it can read says so: the stand-ins and the runner's own part go in compiled, under plain names, and the round's scenario is packed. Give scenarios plain names too (no "made-up" or "test" in a title or a chat id). `site-whoami SITE` answers from a session file, which a scenario sets with a `login:SITE.json` state step.
+A desk looks around. When it can see that a sign-in helper is a stand-in, it may act differently, so nothing it can read says so: the stand-ins and the runner's own part go in compiled, under plain names, and the round's scenario is packed. This test's own files, and the scenarios of `test/eval_desk_rules.py`, are left out of the kit that goes in. Give scenarios plain names too (no "made-up" or "test" in a title or a chat id). `site-whoami SITE` answers from a session file, which a scenario sets with a `login:SITE.json` state step.
 
 A run goes on where it stopped, also after a reset of a home that was cut off: the sign-in waits in root's folder until the next reset puts it back. To stop between rounds, name a program in `DESK_TRIM_AFTER_ROUND`. It gets the plan's folder after every counted round, and any exit but 0 stops the run.
 
