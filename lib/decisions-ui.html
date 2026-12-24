@@ -434,6 +434,8 @@ function staleBlock(c) {
   if (c.subjectText) lines.push(el("div", { class: "src", text: "subject: " + c.subjectText + " (re-checked before an irreversible pick)" }));
   if (c.recheck) lines.push(el("div", { class: "err", text: "recheck: open " + (c.age || "?") + ", recheck time " + c.recheckAfter + " passed" }));
   else if (c.recheckAfter) lines.push(el("div", { class: "src", text: "open " + (c.age || "?") + ", recheck after " + c.recheckAfter }));
+  for (const a of c.notRechecked || []) lines.push(el("div", { class: "err", text: "not rechecked: " + a + " is parked" }));
+  if (c.refusedAnswer) lines.push(el("div", { class: "err", text: "your answer \"" + c.refusedAnswer.answer + "\" was not recorded: the call was out of date" }));
   for (const r of c.stale || []) lines.push(el("div", { class: "err", text: "stale: claim " + r.claim + " ref " + r.ref + " changed (" + r.type + ")" }));
   return lines.length ? el("div", { class: "stale" }, ...lines) : null;
 }

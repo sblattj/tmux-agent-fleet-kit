@@ -957,6 +957,7 @@ class Engine:
     def _call_upkeep(self, now, result, hits):
         errors = []
         for task, run in (("stale notice recovery", lambda: self._stale([], now, result, hits=hits)),
+                          ("held rechecks", lambda: self._held(now)),
                           ("decision recovery", mesh.retry_pending_decision_deliveries),
                           ("owed messages", self._owed),
                           ("calendar hold wake", lambda: self._held_back(now))):
@@ -1020,6 +1021,12 @@ class Engine:
             _send(mesh.desk_name(), "\n".join(lines))
             for receipts, notices in batches:
                 stale.append_jsonl(receipts, [{"key": key} for key in notices])
+
+    def _held(self, now):
+        """Issue #1073: check the calls of parked askers without them; only a change reopens one."""
+        import fleet_decisions
+        for line in fleet_decisions.ask_held(self._refresh_pinned, now):
+            wlog(self.state, line, now)
 
     def _refresh_pinned(self, call, now):
         """Issue #280: the pinned PR of due CALL is unchanged: restart its clock (refreshedAt, subject.pinnedAt, a

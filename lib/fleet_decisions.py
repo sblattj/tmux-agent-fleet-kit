@@ -91,6 +91,7 @@ import hmac
 import http.server
 import json
 import os
+import random
 import re
 import secrets
 import shlex
@@ -647,16 +648,25 @@ def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=N
     try:
         mesh.check_answer_facts(proposition, kind)
     except mesh.Refused as exc:
-        if irreversible and row is not None:
-            mesh.ask_refresh(row, str(exc))
+        if row is not None:
+            mesh.refused_answer(row, verbatim, str(exc), irreversible)
         raise
     if row is not None:
         try:
             note = mesh.pick_check(row, verbatim, kind)
         except mesh.Refused as e:
-            mesh.ask_refresh(row, str(e))
+            mesh.refused_answer(row, verbatim, str(e), True)
             mesh.log("decisions-ui pick %s refused: %s" % (pre["id"], e))
             raise
+    late = None
+    with _lock():
+        card = find_open(cid)
+        if pre["pickVersion"] == card["pickVersion"] and kind != "refuse" and card.get("factsChanged"):
+            late = card
+    if late:  # asked with the lock released
+        if row is not None:
+            mesh.refused_answer(row, verbatim, "facts changed since the call was shown", irreversible)
+        raise PickChanged(late)
     with _lock():
         card = find_open(cid)
         if pre["pickVersion"] != card["pickVersion"] or (kind != "refuse" and card.get("factsChanged")):
@@ -1749,7 +1759,9 @@ def stale_fields(call):
             "ttl": info["ttl"], "ttlSource": info["ttlSource"], "kind": info["kind"], "dueAt": info["dueAt"],
             "staleTtl": info["stale"], "ageText": info["text"], "subject": row.get("subject"),
             "subjectText": mesh.subject_text(row.get("subject")),
-            "returnedFromTable": table if table.get("state") == "returned" else None}
+            "returnedFromTable": table if table.get("state") == "returned" else None,
+            "notRechecked": mesh.not_rechecked(row),
+            "refusedAnswer": mesh.refused_answer_of(row)}
 
 
 def stale_card_lines(c):
@@ -1768,6 +1780,7 @@ def stale_card_lines(c):
         out.append("    subject: %s (re-checked before an irreversible pick)" % c["subjectText"])
     if c.get("recheck"):
         out.append("    recheck: open %s, recheck time %s passed" % (c.get("age") or "?", c.get("recheckAfter")))
+    out += ["    " + line for line in mesh.recheck_notes(c)]
     if c.get("factsChanged"):
         out.append("    !! facts changed. This call is out of date.")
     for r in c.get("stale") or []:
@@ -1831,12 +1844,13 @@ def _ask_rechecks(batch, out, desk):
     """One message and one wake per asker for a batch of RECHECK lines. A call whose asker was asked a moment ago, or
     that was revised since, is left out and said so; WATCH sends its line again once that is no longer recent."""
     if not batch:
-        return
+        return None
     lp, now = _stale_paths()["pinged"], stale.utcnow()
     asked = {}
     for x in stale.read_jsonl(lp):
-        if not x.get("leftOut"):
-            asked[x.get("id"), x.get("to")] = x
+        if x.get("failed") or x.get("leftOut") or (x.get("sending") and not _in_flight(x, now)):
+            continue  # nothing was told: a send that failed, or one that never finished
+        asked[x.get("id"), x.get("to")] = x
     written = {stale.recheck_key(x): stale.parse_iso(x.get("at")) for x in stale.read_jsonl(_stale_paths()["recheck"])}
     roster, by_asker = mesh.load_roster(), {}
     for key, (line, r, row) in batch.items():
@@ -1849,6 +1863,7 @@ def _ask_rechecks(batch, out, desk):
         _skip(out, "%s (%s)" % (line[:80], why), "%s; it comes back after %s if it is still due" % (why, stale.iso(again)))
         log(r, asker, leftOut=why, again=stale.iso(again))
 
+    plan = []
     for asker, items in by_asker.items():
         lane = mesh.live_name(asker, roster) if asker else None  # only read here; the send resolves it for sure
         told = stale.asks_in_inbox(mesh._inbox_path(lane), desk) if lane and "@" not in lane else {}
@@ -1874,23 +1889,183 @@ def _ask_rechecks(batch, out, desk):
             send.append((line, r, row))
         if not send:
             continue
+        # issue #1073: time alone never reopens a parked lane; a change under the call, or a call that can't wait, does
+        prompt = any(row.get("urgent") is True or _acts_outside(row) for _, _, row in send)
+        changed = {r["id"]: _change_sig(row, r.get("note")) for _, r, row in send}
+        held = bool(asker and "@" not in asker and not prompt and not any(changed.values())
+                    and mesh.lane_parked(asker))
+        plan.append({"asker": asker, "lane": lane, "send": send, "changed": changed, "held": held,
+                     "rank": 2 if held else 0 if prompt else 1})
+
+    for item in plan:  # written under the intake lock, so another intake doesn't ask again while this one sends
+        for _, r, _ in item["send"]:
+            if item["asker"]:  # with its change, so ask_held doesn't tell the same one meanwhile
+                sig = item["changed"][r["id"]]
+                log(r, item["asker"], sending=True, **({"changed": sig} if sig else {}))
+
+    def one(item):
+        asker, lane, send = item["asker"], item["lane"], item["send"]
+        if item["rank"] != 0 and not any(item["changed"].values()):  # it may have parked while earlier groups were told
+            item["held"] = bool(asker and "@" not in asker and mesh.lane_parked(asker))
         ids = [r["id"] for _, r, _ in send]
         if asker:
             try:
                 res = fleet_owed.send(mesh.deliver, desk, asker,
-                                      stale.recheck_batch_text([(row, r.get("note")) for _, r, row in send]))
+                                      stale.recheck_batch_text([(row, r.get("note")) for _, r, row in send]),
+                                      reopen=not item["held"])
             except Exception as e:  # noqa: BLE001  one asker that can't be told must not cost the next one its message
                 for line, r, row in send:
+                    log(r, asker, failed=True)
                     leave_out(line, r, asker, "not sent to %s: %s" % (asker, e), stale.recent(row, now, now))
-                continue
+                return
         else:
             res = "no asker"
         if not asker or ("@" not in lane and lane not in roster):
             out.setdefault("unreached", []).append({"to": asker, "ids": ids, "why": (
                 "no lane has that name now; the message waits in its inbox" if asker else "the call names no asker")})
         for _, r, _ in send:
-            log(r, asker, result=res)
+            more = {"held": True} if item["held"] else {}
+            if item["changed"][r["id"]]:
+                more["changed"] = item["changed"][r["id"]]
+                if "reopen FAILED" in res:  # left for ask_held to try again
+                    more.update(held=True, failed=True)
+            log(r, asker, result=res, **more)
             out.setdefault("recheck", []).append({"id": r["id"], "to": asker, "result": res})
+
+    return lambda: _in_waves(plan, one)
+
+
+def _acts_outside(row):
+    if isinstance(row.get("external"), bool):  # the call says so itself
+        return row["external"]
+    return any(stale.option_irreversible(o) for o in row.get("options") or [])  # the words, not the pin
+
+
+def _in_flight(x, now):
+    """A send recorded as started a moment ago, in this or another process."""
+    at = stale.parse_iso(x.get("at"))
+    return bool(at and now - at < stale.SEND_EXPIRES)
+
+
+def _change_sig(row, note=None):
+    """Issue #1073: what changed under a call, found without its asker: a moved pin or changed claim facts. '' when
+    nothing did."""
+    if str(note or "").startswith("moved: "):
+        return str(note)
+    if stale.facts_changed(row, mesh.state_dir()):
+        return "facts: %s" % (row.get("refreshedAt") or row.get("at"))
+    return ""
+
+
+def _wave(key, fallback):
+    try:
+        return max(0.0, float(os.environ.get(key, fallback)))
+    except ValueError:
+        return float(fallback)
+
+
+def _wave_size():
+    return max(1, int(min(1000, _wave("FLEET_RECHECK_WAVE_SIZE", 4))))
+
+
+def _in_waves(plan, send):
+    """Issue #1073: SEND each item of PLAN, one per asker. Calls that can't wait go first and undelayed, then the other
+    wakes in groups of FLEET_RECHECK_WAVE_SIZE with FLEET_RECHECK_WAVE_GAP seconds between, at most 60 s of gaps in
+    all. A held item wakes nothing, so it waits for no gap; neither does anything while the fleet is paused."""
+    size = _wave_size()
+    waves = [x for x in plan if x["rank"] == 1]
+    groups = (len(waves) - 1) // size
+    gap = min(_wave("FLEET_RECHECK_WAVE_GAP", 10), 60.0 / groups) if groups > 0 else 0
+    for item in (x for x in plan if x["rank"] == 0):
+        send(item)
+    for i, item in enumerate(waves):
+        if i and not i % size and gap and not mesh.paused():
+            time.sleep(gap)
+        send(item)
+    for item in (x for x in plan if x["rank"] == 2):
+        send(item)
+
+
+HELD_TRIES = 3  # reopens of one held recheck that may fail before it is left alone
+HELD_PIN_SECONDS = 60  # pin reads of one upkeep pass stop after this
+
+
+def ask_held(refresh, now=None):
+    """Issue #1073, run by the call upkeep: a recheck held in a parked lane's inbox is checked without the lane. A pin
+    that moved or claim facts that changed reopen it, once per recheck time. REFRESH(call, now) restarts the clock of a
+    pinned call that did not move. One group of lanes a pass and no waiting; the next pass takes the rest. Returns the
+    lines to log."""
+    now = now or stale.utcnow()
+    found, out = _plan_held(refresh, now)  # pins are read with no lock held, so no intake waits on them
+    os.makedirs(decide_dir(), exist_ok=True)
+    with open(os.path.join(decide_dir(), ".intake.lock"), "a+") as lk:  # not two at once, nor beside an intake
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+        told, lp = _held_ledger(now)[1], _stale_paths()["pinged"]  # again: an intake may have told one meanwhile
+        plan = []
+        for asker, items in found:
+            items = [x for x in items if (x[0]["id"], asker, stale.due_iso(x[0])) not in told]
+            if items:
+                plan.append((asker, items))
+        stale.append_jsonl(lp, [{"at": mesh.now(), "id": row["id"], "recheckAfter": stale.due_iso(row), "to": asker,
+                                 "changed": sig, "sending": True} for asker, items in plan for row, _, sig in items])
+    desk, lp = mesh.desk_name(), _stale_paths()["pinged"]
+    for asker, items in plan:
+        try:
+            res = fleet_owed.send(mesh.deliver, desk, asker,
+                                  stale.recheck_batch_text([(row, why) for row, why, _ in items]))
+        except Exception as e:  # noqa: BLE001  the next pass tries this asker again
+            res = "reopen FAILED: %s" % type(e).__name__
+        failed = {"failed": True, "held": True} if "reopen FAILED" in res else {}
+        stale.append_jsonl(lp, [dict({"at": mesh.now(), "id": row["id"], "recheckAfter": stale.due_iso(row),
+                                      "to": asker, "changed": sig, "result": res}, **failed) for row, _, sig in items])
+        out.append("held recheck %s: %s" % (", ".join(row["id"] for row, _, _ in items), res))
+    return out
+
+
+def _held_ledger(now):
+    """(asked, told, tries) by (call, asker, recheck time): a recheck was sent; the asker was told of a change; failed
+    reopens."""
+    asked, told, tries = set(), set(), {}
+    for x in stale.read_jsonl(_stale_paths()["pinged"]):
+        if x.get("leftOut"):
+            continue
+        key = (x.get("id"), x.get("to"), x.get("recheckAfter"))
+        asked.add(key)
+        if x.get("failed"):
+            tries[key] = tries.get(key, 0) + 1
+            told.discard(key)
+        elif x.get("changed") and (not x.get("sending") or _in_flight(x, now)):
+            told.add(key)
+    return asked, told, tries
+
+
+def _plan_held(refresh, now):
+    asked, told, tries = _held_ledger(now)
+    by_asker, out, started = {}, [], time.monotonic()
+    rows = [(row, asker) for row in mesh.decisions() if stale.is_open(row) for asker in mesh.not_rechecked(row, now)]
+    random.shuffle(rows)  # a pin that can't be read never keeps the others waiting pass after pass
+    for row, asker in rows:
+        key = (row.get("id"), asker, stale.due_iso(row))
+        if key not in asked or key in told or tries.get(key, 0) >= HELD_TRIES:
+            continue
+        if asker not in by_asker and len(by_asker) >= _wave_size():
+            continue
+        why = ""
+        if stale.facts_changed(row, mesh.state_dir()):
+            why = "facts changed"
+        elif row.get("subject") and time.monotonic() - started < HELD_PIN_SECONDS:
+            try:
+                verdict, info = stale.check_pinned(row)
+                if verdict == "unchanged":
+                    refresh(row, now)
+            except Exception as e:  # noqa: BLE001  one call that can't be checked never stops the others
+                out.append("held recheck %s not checked: %s" % (row.get("id"), type(e).__name__))
+                continue
+            if verdict == "moved":
+                why = "moved: " + info
+        if why:
+            by_asker.setdefault(asker, []).append((row, why, why))
+    return sorted(by_asker.items()), out
 
 
 # ---------------------------------------------------------------- role guard
@@ -2493,19 +2668,24 @@ def intake(text):
     os.makedirs(decide_dir(), exist_ok=True)
     lk = open(os.path.join(decide_dir(), ".intake.lock"), "a+")  # one intake at a time: two wakes must not open
     fcntl.flock(lk.fileno(), fcntl.LOCK_EX)  # the same candidate twice
+    send = []
     try:
-        _intake_lines(text, out, desk, orch, probe_c)
-    finally:
+        _intake_lines(text, out, desk, orch, probe_c, send)
+    finally:  # the recheck messages go out with the lock free, so an urgent one in another intake never waits on them
         lk.close()
+        for run in send:
+            run()
     return out
 
 
-def _intake_lines(text, out, desk, orch, probe_c):
+def _intake_lines(text, out, desk, orch, probe_c, send):
     rechecks = {}
     try:
         _intake_each(text, out, desk, orch, probe_c, rechecks)
     finally:  # also when a later line raises: the RECHECK lines before it are asked about all the same
-        _ask_rechecks(rechecks, out, desk)
+        run = _ask_rechecks(rechecks, out, desk)
+        if run:
+            send.append(run)
 
 
 def _intake_each(text, out, desk, orch, probe_c, rechecks):

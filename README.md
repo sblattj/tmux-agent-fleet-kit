@@ -1774,6 +1774,23 @@ Config `$FLEET_STATE/decisions-ui.json` (all optional):
 
 `jsonl` and `command` sources yield lines (JSON with `text`, `at`, `id`, or plain text) that name a call id; `candidates` yields `{id, quote, path, kind}` rows whose quote must appear verbatim in `path`. Python 3.9+ stdlib only, one static HTML file (`lib/decisions-ui.html`).
 
+### Rechecking calls
+
+A call past its recheck time goes back to its asker: one message per asker for all of its calls (`fleet decisions intake`). Live askers are woken in groups of 4 with 10 seconds between them (`FLEET_RECHECK_WAVE_SIZE`, `FLEET_RECHECK_WAVE_GAP`; the gaps add up to at most 60 seconds).
+
+Time alone does not reopen a parked, done or stopped lane. The message waits in its inbox; the call stays on the two-card screen whenever fresh calls leave a slot free (it never takes a slot from one), and its card says `not rechecked`. The lane is reopened when the answer depends on it:
+
+- the call is `urgent` or marked `external`, or one of its options posts or changes something outside the fleet;
+- its pinned pull request moved, or its tracked claim facts changed. The call upkeep checks this for calls past their recheck time, without the lane, and reopens it once per recheck time (one group of lanes a pass; a reopen that fails is tried 3 times). A pin that did not move is refreshed with no lane at all;
+- you answer it while it is out of date. An answer that is refused is not recorded and approves nothing; the card keeps your words until the call is refreshed.
+
+While the fleet is paused nothing is woken or reopened; `fleet resume` wakes the lanes that were due.
+
+Two limits to know:
+
+- A held call shows on the two-card screen only when a card slot is free. With two fresh calls waiting it is not on that screen; the full list (`fleet decisions ll`) still shows it, marked `not rechecked`.
+- A held call can pass its recheck time while it is already on screen. Its card letter still takes a reversible answer, recorded with an `answered while STALE` note. (For a live asker's call the screen instead says the shown calls changed and records nothing.) An answer that posts or changes something outside the fleet is checked first: it is refused when the pinned pull request moved or can't be read, or, with nothing pinned, when the call is past its recheck time. A new answer other than a refusal is not accepted on a call whose tracked facts changed.
+
 ### Tabling calls and work
 
 ```bash

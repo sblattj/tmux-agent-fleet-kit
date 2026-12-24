@@ -205,6 +205,8 @@ def card_lines(card, row, width):
     groups = [[clip(title, width)], wrap(asker_text, width, "  ", "  "), wrap(joined_text, width, "  ", "  "),
               wrap("Version: " + mesh.decision_version(row), width, "  ", "  "),
               wrap(card["question"] or "(question unavailable)", width, "  ", "  ")]
+    for note in mesh.recheck_notes(card):  # issue #1073: in the heading group, which a short screen never drops
+        groups[0] += wrap(note, width, "  ", "  ")
     for option in card["options"]:
         lead, text, rec, downside = option_parts(option)
         groups.append(wrap(text + rec + downside, width, lead, " " * columns(lead)))
@@ -278,7 +280,7 @@ def render(card, row, width, budget, bound=False):
         return [line for group in groups for line in group], True, False
     question = clip("  " + plain(card["question"] or "(question unavailable)"), width, keep_end=True)
     details = [line for group in groups[1:-max(1, len(card["options"])) - 1] for line in group]
-    spare = max(0, budget - len(card["options"]) - 2)
+    spare = max(0, budget - len(card["options"]) - 1 - len(groups[0]))
     lines = groups[0] + details[:spare] + [question]
     options, omitted = None, False
     if not card["options"]:
@@ -434,6 +436,21 @@ def queue_lock(warnings=None):
         yield path
 
 
+def fill_parked(slots, saved, parked, add):
+    """Issue #1073: a call that is out of date by time alone, its asker parked, shows only in a slot every other call
+    left empty, so it never delays one. It keeps the slot it had when it can; ADD brings new ones in (not on an answer
+    check, nor while the calendar says busy, when only the ones already shown stay)."""
+    slots = list(slots)
+    for i, cid in enumerate(saved[:len(slots)]):
+        if isinstance(cid, str) and cid in parked and slots[i] is None and cid not in slots:
+            slots[i] = cid
+    shown = [cid for cid in saved[:len(slots)] if isinstance(cid, str) and cid in parked]
+    waiting = sorted((cid for cid in (parked if add else shown) if cid not in slots),
+                     key=lambda cid: (cid not in shown, stale.parse_iso(parked[cid]["dueAt"]) or LAST,
+                                      stale.parse_iso(parked[cid]["at"]) or LAST))
+    return [cid or (waiting.pop(0) if waiting else None) for cid in slots]
+
+
 def view(store, saved, warnings=None, failed_checks=None, fill=True, push=None):
     warnings = warnings if warnings is not None else set()
     store = table.display_rows(warnings, rows=store)
@@ -461,10 +478,19 @@ def view(store, saved, warnings=None, failed_checks=None, fill=True, push=None):
             return upkeep(rows[cid], now)["state"] == "fresh"
         return not cards[cid]["stale"] and not stale.current_fact_changes(rows[cid], stale_facts.get(cid, []))
 
+    def held_only(cid):
+        """Issue #1073: stale by time alone and nobody is rechecking it, so the human must still be able to see it."""
+        if not upkeep or not cards[cid]["notRechecked"]:
+            return False
+        if (failed_checks or {}).get(cid) == decisions.pick_row_version(rows[cid]):
+            return False
+        return upkeep(rows[cid], now)["reasons"] == ["ttl"]
+
     for cid, card in cards.items():
         card["stale"] = not fresh(cid)
-    eligible = {cid: card for cid, card in cards.items()
-                if not card["stale"] and (stale.parse_iso(snoozed.get(cid)) or now) <= now}
+    awake = {cid for cid in cards if (stale.parse_iso(snoozed.get(cid)) or now) <= now}
+    eligible = {cid: card for cid, card in cards.items() if not card["stale"] and cid in awake}
+    parked = {cid: cards[cid] for cid in awake if cards[cid]["stale"] and held_only(cid)}  # fill_parked, last
     if fill:
         # Issue #633: while the calendar says busy, a free slot takes only urgent calls; the rest wait for the block's
         # end. Computed on every render and never stored, so a cancelled block or a stale calendar holds nothing.
@@ -474,7 +500,7 @@ def view(store, saved, warnings=None, failed_checks=None, fill=True, push=None):
         for cid in held - kept:
             cards[cid]["heldUntil"] = stale.iso(until)
     else:
-        held, kept = set(), set()
+        until, held, kept = None, set(), set()
     blocked = blocking_calls(rows.values(), warnings)
     slots = choose_slots(saved, {cid: card for cid, card in eligible.items() if cid not in held - kept}, blocked,
                          fill, now)
@@ -486,6 +512,7 @@ def view(store, saved, warnings=None, failed_checks=None, fill=True, push=None):
                 cards[cid].pop("heldUntil", None)
         for cid in held - set(slots):
             cards[cid]["heldUntil"] = stale.iso(until)
+    slots = fill_parked(slots, saved, parked, fill and not until)
     shown = [cid for cid in slots if cid]
     for cid, label in fleet_call_labels.labels([rows[cid] for cid in shown], store, now).items():
         cards[cid]["callLabel"] = label
@@ -557,8 +584,11 @@ def show(width=None, receipt=False):
                     slots[index] = None
                     warnings.add(cid + " changed during its recheck. Redraw the queue.")
                 elif status.get("subjectCheck") == "unavailable" and "facts-changed" not in status["reasons"]:
-                    slots[index] = None
-                    warnings.add(cid + " could not be rechecked. Redraw the queue to retry.")
+                    if any(row["id"] == cid and mesh.not_rechecked(row) for row in current):  # #1073: only it can show
+                        warnings.add(cid + " could not be rechecked: it shows as it was last checked.")
+                    else:
+                        slots[index] = None
+                        warnings.add(cid + " could not be rechecked. Redraw the queue to retry.")
                 elif status["state"] == "stale":
                     failures[cid] = version
                     warnings.add(cid + " is out of date. Run fleet decisions ll for details.")
@@ -573,6 +603,9 @@ def show(width=None, receipt=False):
         if receipt:
             screen = render_view(slots, cards, rows, legacy_open, warnings, width, hidden, height, now, displayed)
             state["displayed"] = displayed
+        issued = receipt_for(slots, rows, cards, state) if receipt and any(slots) else None
+        if receipt:  # a plain redraw ends no receipt
+            state["issued"] = issued
         if writable and (receipt or checked or slots != saved and (any(slots) or saved)):
             try:
                 mesh._atomic_write(path, json.dumps(state) + "\n")
@@ -590,8 +623,8 @@ def show(width=None, receipt=False):
         print(screen)
         if drafts:
             print(drafts)
-        if receipt and any(slots):
-            print("View receipt: " + receipt_for(slots, rows, cards, state))
+        if issued:
+            print("View receipt: " + issued)
         if lesson and lesson["receipt"]:
             print("Card receipt: " + lesson["receipt"])
     if receipt and fleet_call_labels.reached_human():
@@ -682,7 +715,42 @@ def choices_for(shown, letter, target=None):
     return matching
 
 
+def keep_refused(picks):
+    """Issue #1073: an answer refused because the view is old is kept, and its asker asked, for each call in PICKS
+    {id: letter} whose facts changed. Call with no lock held."""
+    for cid, letter in picks.items():
+        row = mesh.get_decision(cid)
+        if not row or row.get("status") != "open" or not stale.facts_changed(row, mesh.state_dir()):
+            continue
+        option = next((o for o in table.call_entry(row)["options"] if o["letter"] == letter), None)
+        if option:
+            mesh.refused_answer(row, "%s: %s" % (letter, option["text"]), "facts changed since the call was shown",
+                                False)
+
+
+def named_picks(letter, shown, target, targets):
+    """{id: letter} an answer line names; a bare letter is an answer to every call on the cards it was typed at."""
+    if targets is not None:
+        return dict(targets)
+    if target is None:
+        with queue_lock() as path:
+            state = queue_state(path)
+        if not shown or state.get("issued") != shown:  # the cards were redrawn since: which call it meant is unknown
+            return {}
+        return {cid: letter for cid in state.get("displayed") or {}}
+    return {target: letter}
+
+
 def answer(letter, shown, target=None, targets=None):
+    try:
+        return _answer(letter, shown, target, targets)
+    except Changed as exc:
+        if not getattr(exc, "kept", False):
+            keep_refused(named_picks(letter, shown, target, targets))
+        raise
+
+
+def _answer(letter, shown, target, targets):
     caller = mesh.answer_fence()
     if quiet_setting(set()).get("quietQueue") is False:
         raise ValueError(CLASSIC)
@@ -720,8 +788,10 @@ def answer(letter, shown, target=None, targets=None):
         try:
             note = mesh.pick_check(row, verbatim, kind)
         except mesh.Refused as exc:
-            mesh.ask_refresh(row, str(exc))
-            raise Changed(str(exc)) from exc
+            mesh.refused_answer(row, verbatim, str(exc), True)
+            refused = Changed(str(exc))
+            refused.kept = True
+            raise refused from exc
         fields = {"answerKind": kind, "via": "quiet-queue", "answeredRev": row.get("rev") or 1,
                   "answerFrontend": "cli", "shownVersion": mesh.decision_version(row), "answerCaller": caller}
         if note.startswith("subject ") and note.endswith("re-checked: unchanged"):

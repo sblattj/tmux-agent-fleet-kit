@@ -31,13 +31,16 @@ def _keep(name, rec):
     mesh._atomic_write(os.path.join(owed_dir(), name + ".json"), json.dumps(rec))
 
 
-def send(deliver, frm, to, text, record_only=False):
+def send(deliver, frm, to, text, record_only=False, reopen=True):
     """deliver(FRM, TO, TEXT), a fleet_mesh.deliver. One refused because desks-off.json can't be read is kept."""
     try:
-        return deliver(frm, to, text, record_only=True) if record_only else deliver(frm, to, text)
+        more = {"record_only": True} if record_only else {}
+        if not reopen:
+            more["reopen"] = False
+        return deliver(frm, to, text, **more)
     except fleet_desks_retired.Unreadable as e:  # raised before anything is written
         ident = "owed-%020d-%s" % (time.time_ns(), uuid.uuid4().hex[:12])
-        _keep(ident, {"id": ident, "from": frm, "to": to, "text": text, "recordOnly": record_only})
+        _keep(ident, {"id": ident, "from": frm, "to": to, "text": text, "recordOnly": record_only, "reopen": reopen})
         mesh.log("owed %s: %s -> %s waits: %s" % (ident, frm, to, e))
         return "queued (sent once desks-off.json is repaired): %s -> %s" % (frm, to)
 
@@ -52,7 +55,8 @@ def _settle(rec):
     desk = rec.get("wake")
     if desk is None:
         quiet = bool(rec.get("recordOnly"))
-        mesh.deliver(rec["from"], rec["to"], rec["text"], record_only=quiet, message_id=rec["id"], wake_duplicate=not quiet)
+        mesh.deliver(rec["from"], rec["to"], rec["text"], record_only=quiet, message_id=rec["id"], wake_duplicate=not quiet,
+                     **({} if rec.get("reopen", True) else {"reopen": False}))
         return
     n = mesh.unread_count(desk)
     if n and str(desk).upper() not in mesh._read_state_json("desks-off.json"):  # `fleet desks on` points an off one at it
