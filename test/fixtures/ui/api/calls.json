@@ -48,7 +48,19 @@
     "snooze",
     "refuse"
    ],
-   "topic": "demo-docs"
+   "topic": "demo-docs",
+   "facts": {
+    "now": null,
+    "alone": null,
+    "send": false,
+    "posts": [],
+    "unchecked": [],
+    "lanes": [],
+    "askerRec": "a",
+    "deskRec": null,
+    "deskWhy": null,
+    "joinedWith": []
+   }
   },
   {
    "id": "Q902",
@@ -103,7 +115,19 @@
     "snooze",
     "refuse"
    ],
-   "topic": "DECIDE"
+   "topic": "DECIDE",
+   "facts": {
+    "now": null,
+    "alone": null,
+    "send": false,
+    "posts": [],
+    "unchecked": [],
+    "lanes": [],
+    "askerRec": "b",
+    "deskRec": null,
+    "deskWhy": null,
+    "joinedWith": []
+   }
   }
  ],
  "snoozed": 0,

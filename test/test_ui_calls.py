@@ -73,6 +73,7 @@ class TestCalls(UiCase):
         body.pop("rev"), want.pop("rev")
         for c in body["calls"] + want["calls"]:  # #140: the age moves with the clock; its shape is checked above
             c.pop("ageText"), c.pop("stale")
+            c["facts"].pop("alone"), c["facts"].pop("now")  # #1078: they turn on the age as well
         self.assertEqual(body, want)
 
     def test_decide_is_the_live_desk_not_the_parked_one(self):
@@ -136,7 +137,9 @@ class TestCalls(UiCase):
         card = fleet_ui_calls.calls(self.ctx())[1]["calls"][0]
         seen = card["version"]
         self.assertEqual(self._answer("Q901", {"letter": "a", "version": seen}), (200, None, ["901a"]))
-        self.assertEqual(self._answer("Q901", {"text": "later", "version": seen}), (200, None, ["Q901: later"]))
+        twice = (409, "already_answered", [])  # one version of a call is typed once, whoever asks (#1078)
+        self.assertEqual(self._answer("Q901", {"text": "later", "version": seen}), twice)
+        self.assertEqual(self._answer("Q901", {"letter": "b"}), twice)
         self._rewrite("Q901", at="2026-11-30T20:00:00Z")
         stale = (409, "stale_version", [])
         self.assertEqual(self._answer("Q901", {"letter": "a", "version": seen}), stale)
@@ -165,7 +168,7 @@ class TestCalls(UiCase):
         seen = fleet_ui_calls.calls(self.ctx())[1]["calls"][0]["version"]
         with mock.patch.object(fleet_ui_input, "type_input", typing):
             fleet_ui_calls.answer(self.ctx(), "Q901", "a", None, seen)
-            fleet_ui_calls.answer(self.ctx(), "Q901", "a", None)  # the control: no version, no lock
+            fleet_ui_calls.answer(self.ctx(), "Q902", "a", None)  # the control: no version, no lock
         self.assertEqual(held, [True, False])
 
     def test_version_is_the_one_a_pick_checks(self):

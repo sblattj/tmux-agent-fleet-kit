@@ -92,6 +92,95 @@ def open_rows(ctx):
     return sorted(rows, key=lambda row: row.get("at") or "")
 
 
+def _clean(text):
+    return " ".join(str(text or "").split())
+
+
+def recommended(row):
+    """The letter the card shows as recommended, or None."""
+    return next((o["letter"] for o in _options(row)[1] if o["rec"]), None)
+
+
+def urgent_why(row, now=None):
+    """Why this call needs an answer now, in words, or None: its asker marked it urgent, a sign-in waits, or it is due
+    within the half hour the desk itself counts as soon (fleet_calls_table.LC_DUE_SOON). Never a guess (#1078)."""
+    import datetime
+    import fleet_calls_table
+    import fleet_decide_hold
+    import fleet_stale
+    now = now or fleet_stale.utcnow()
+    if row.get("urgent") is True:
+        return "marked urgent by its asker"
+    due = fleet_stale.due_at(row)
+    if due is not None and fleet_decide_hold.urgent(row, datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)):
+        return "a sign-in waits on it"  # no due time is that early, so it is an AUTH ask
+    left = (due - now).total_seconds() if due else None
+    if left is not None and 0 < left <= fleet_calls_table.LC_DUE_SOON:
+        return "goes out of date in %s" % fleet_stale.short_dur(left)
+    return None
+
+
+def picks(row):
+    """(the asker's letter, DECIDE's letter where the two differ else None): fleet_calls_table.lr_entry's rule."""
+    import fleet_calls_table
+    got = fleet_calls_table.lr_entry(fleet_calls_table.call_entry(row, roster={}), row)
+    return got["rec"], got["deskRec"]
+
+
+def alone_why(ctx, row):
+    """Why this call can't go in a batch, or None. The page and the hub's check (fleet_ui_hold) both ask here (#1078)."""
+    import fleet_calls_table
+    import fleet_stale
+    if ctx.mesh.is_send_call(row):
+        return "sends a draft, which only send NUMBER in DECIDE does"
+    if not recommended(row):
+        return "has no recommendation"
+    if fleet_stale.age_info(row)["stale"]:
+        return "is out of date"
+    if fleet_stale.facts_changed(row, ctx.state):
+        return "has facts that changed"
+    if fleet_calls_table.lc_posts(row) or row.get("subject"):
+        return "can post outside the fleet"
+    if ctx.mesh.unchecked_claims(row):
+        return "has claims nobody checked"
+    if urgent_why(row):
+        return "needs a look of its own now"
+    if picks(row)[1]:
+        return "has two different picks"
+    return None
+
+
+def _waiting_lanes(ctx, rows):
+    """{call id: [lane]}: the lanes whose own goal file says that an open call blocks unfinished work."""
+    import fleet_calls_table
+    roster, out = _read_roster(ctx), {}
+    for name in {ctx.mesh.live_name(n, roster) for r in rows for n in ctx.mesh.decision_askers(r) if n}:
+        e = roster.get(name)
+        path = e.get("goalFile") if isinstance(e, dict) and e.get("status") != "stopped" else None
+        if not isinstance(path, str) or not path:
+            continue
+        goal, key = fleet_calls_table.read_goal(path, set())
+        done = {d[k] for d in goal.get("done") or [] for k in ("phase", "step", "id", "gate") if isinstance(d.get(k), str)}
+        for item in goal.get(key) or []:
+            if (str(item.get("status", "")).lower() in ("open", "waiting", "pending")
+                    and any(b not in done for b in item.get("blocks") or [])):
+                out.setdefault(item["id"], []).append(name)
+    return {cid: sorted(set(names)) for cid, names in out.items()}
+
+
+def _facts(ctx, row, lanes):
+    """What the side list says about a call, by the desk's own rules (#1078)."""
+    import fleet_mesh
+    import fleet_stale
+    asker, desk = picks(row)
+    raw = fleet_mesh.option_list(row)
+    return {"now": urgent_why(row), "alone": alone_why(ctx, row), "send": bool(ctx.mesh.is_send_call(row)),
+            "posts": [o["letter"] for o in raw if fleet_stale.option_irreversible(o, row)],
+            "unchecked": [_clean(t) for t in ctx.mesh.unchecked_claims(row)], "lanes": lanes.get(row["id"]) or [],
+            "askerRec": asker, "deskRec": desk, "deskWhy": _clean((row.get("policy") or {}).get("note")) or None,
+            "joinedWith": list(row.get("joinedWith") or [])}
+
+
 def _allow(card):
     """What the older page lets the human do on this card (lib/decisions-ui.html, card())."""
     if card.get("conflict"):
@@ -121,7 +210,8 @@ def _labelled(ctx, rows):
     them counts no showing; the client reports what was on screen (POST /decide/api/shown)."""
     import fleet_call_shown
     labels = fleet_call_shown.labels(rows, ctx.mesh.decisions(path=ctx.path("decisions.jsonl")))
-    return [dict(_card(r), callLabel=labels.get(r["id"])) for r in rows]
+    lanes = _waiting_lanes(ctx, rows)
+    return [dict(_card(r), callLabel=labels.get(r["id"]), facts=_facts(ctx, r, lanes)) for r in rows]
 
 
 def calls(ctx):
@@ -145,7 +235,8 @@ def answer(ctx, cid, letter, text, version=None):
 
     version is the one on the card the human clicked (#989). A call that changed or closed since is a 409 stale_version
     and nothing is typed. The check and the typing run under the store's lock, so no writer can change the call between
-    them. Without a version (an older client) only the id and the letter are checked, as before."""
+    them. Without a version (an older client) only the id and the letter are checked, as before. A version that was
+    answered already, here or through the wait (fleet_ui_hold, #1078), is a 409 already_answered."""
     api = _api()
     if version is not None and (not isinstance(version, str) or not version):
         raise api.ApiError(400, "bad_body", "version must be the version of the card that was shown")
@@ -156,9 +247,14 @@ def answer(ctx, cid, letter, text, version=None):
     path = ctx.path("decisions.jsonl")
 
     def type_now(rows):
-        typed = _typed(api, ctx, _latest(rows).get(cid), cid, letter, text, version)
+        import fleet_ui_hold
         import fleet_ui_input
-        status, out = fleet_ui_input.type_input(ctx, decide_desk(ctx), typed, True)
+        row = _latest(rows).get(cid)
+        typed = _typed(api, ctx, row, cid, letter, text, version)
+        booked = fleet_ui_hold.claim(ctx, cid, ctx.mesh.decision_version(row), typed, (letter or "").strip().lower(),
+                                     _clean(text), row.get("joinedWith"))
+        status, out = fleet_ui_hold.type_booked(
+            ctx, booked, lambda: fleet_ui_input.type_input(ctx, decide_desk(ctx), typed, True))
         return status, dict(out or {}, typed=typed)
 
     if version is None:

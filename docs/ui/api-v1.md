@@ -202,7 +202,9 @@ Right PageUp PageDown Home End C-c C-d C-l C-u C-r Space`. A literal is at most 
    "version": "64542408d9c16b9c0d8baaf6c5d37ebd", "policy": null,
    "callLabel": {"kind": "seen", "label": "SEEN BEFORE", "short": "SEEN BEFORE 2x",
                  "line": "same question (shown 2 times, not answered yet)"},
-   "allow": ["pick", "edit", "own", "snooze", "refuse"], "topic": "docs"}],
+   "allow": ["pick", "edit", "own", "snooze", "refuse"], "topic": "docs",
+   "facts": {"now": null, "alone": null, "send": false, "posts": [], "unchecked": [], "lanes": ["demo-api"],
+             "askerRec": "a", "deskRec": null, "deskWhy": null, "joinedWith": []}}],
  "snoozed": 1, "snoozedCalls": [
   {"id": "Q344", "question": "Ship the docs page now?", "summary": null, "from": "demo-docs", "topic": "docs",
    "kind": "time", "until": "2026-12-02T14:00:00Z", "back": "back Wed 2026-12-02 09:00 EST", "token": "5f0c...",
@@ -227,6 +229,13 @@ card that changed since it was drawn is refused. An older hub sends none.
 `lib/fleet_call_labels.py`. `kind` is `back`, `changed`, `seen`, `follow-up`, `unknown` or `new`; `short` is for a list
 with one line per call; `line` says why and may be null. Null when the label can't be made. Draw it as text, before the
 call. Reading this route counts no showing: post `/decide/api/shown` for a call that was on screen in a visible tab.
+
+`facts` (#1078): what the side list says about the call, by the desk's own rules, so the page guesses nothing. `now` is
+why it needs an answer now, in words, or null. `alone` is why it can't go in a batch, or null; `POST /answers` checks the
+same rule. `send`: only `send NUMBER` in DECIDE answers it. `posts` are the letters that act outside the fleet.
+`unchecked` are claims nobody checked. `lanes` are the lanes whose goal file says this call blocks unfinished work.
+`askerRec` is the asker's pick, and `deskRec` is DECIDE's where it differs (else null), with `deskWhy`. `joinedWith` are
+the calls one answer closes with it. An older hub sends no `facts`.
 
 The open rows of `decisions.jsonl` (`status: "open"`), oldest first. `options` comes from the stored `options`, or
 from the question text when it is empty (`fleet_decisions.split_inline`, then `fleet_mesh.parse_option`). In that
@@ -271,6 +280,55 @@ letter is not one of the call's options.
 closed since; nothing is typed, and the client reloads the calls. The check and the typing run under the store's lock, so
 the call cannot change between them. Without `version` only the id and the letter are checked, as before; `400
 {"error":"bad_body"}` when it is not a string or is empty. `/health` lists `answer-version` when the hub checks it.
+
+A version that has an answer already, from this route or from `/answers`, is a `409 {"error":"already_answered"}` and
+nothing is typed (#1078). An answer that failed before anything was typed leaves the call free.
+
+### `POST /api/v1/answers`: an answer that can be undone (#1078)
+
+Feature `answers`. The answer waits 10 seconds in the hub, in `ui-answers.json` in the state folder, and then the hub types it as
+the route above does. The page can be closed meanwhile, and a hub that restarts carries on. A hub without the feature
+answers at once and has no undo.
+
+```json
+{"key": "<one per click>", "items": [{"id": "Q342", "letter": "a", "version": "6454...", "sawStale": false}]}
+```
+
+One item, with `letter` or `text`, or up to 60 items as a batch that is typed as one line (`342a 343b`). `key` makes a
+repeat of the same click one answer. `sawStale: true` says the page showed the call as out of date. The answer is
+`{"entry": {...}}`:
+
+```json
+{"id": "9f2c...", "state": "waiting", "typed": "342a", "leavesIn": 10, "at": 1700000000, "stateAt": 1700000000, "ago": 0,
+ "reason": null, "unrecorded": false,
+ "items": [{"id": "Q342", "letter": "a", "text": null, "says": "build on that split", "summary": "...",
+            "version": "6454...", "recorded": null}]}
+```
+
+| `state` | What it means |
+|---|---|
+| `waiting` | in the hub; `leavesIn` seconds to go; undo stops it |
+| `undone` | stopped, nothing was typed |
+| `sending` | being typed now |
+| `typed` | in DECIDE's chat, not recorded yet; `unrecorded` is true after two minutes of that |
+| `recorded` | DECIDE closed the call; `recorded` on the item is what it wrote down |
+| `not-sent` | nothing was typed; `reason` says why. The hub never tries again by itself |
+| `unsure` | it may have arrived; `reason` says so. Never typed again by itself |
+| `settled` | the human looked, and the call can be answered again |
+
+At the end of the wait the hub looks at the call again. One that closed, was snoozed, changed, went out of date or became
+urgent meanwhile is `not-sent`, and so is an answer whose hub was off for more than an hour.
+
+Refused with nothing booked: `400 bad_body`, `bad_letter`; `404 no_call`; `409 stale_version`, `already_answered`,
+`send_call`, `out_of_date` (without `sawStale`), `facts_changed`, and `not_in_a_batch`, whose `detail` names each call and
+why. A batch takes only the recommended letter of calls whose `facts.alone` is null. `500 ledger_unreadable` when the hub
+can't read its list; it types nothing then.
+
+| Route | Answer |
+|---|---|
+| `GET /api/v1/answers` | `{"wait": 10, "entries": [...]}`, newest first; finished ones stay a day |
+| `POST /api/v1/answers/<id>/undo` | `{"ok", "undone", "state"}`; `undone` is false once it is being typed |
+| `POST /api/v1/answers/<id>/settle` | `{"entry"}`: the human's word that an `unsure` or `unrecorded` answer did not arrive, or that a `not-sent` one was read; else `409 not_settled` |
 
 ## DECIDE chat
 

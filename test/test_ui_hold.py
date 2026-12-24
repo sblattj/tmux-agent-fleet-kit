@@ -147,6 +147,39 @@ class TestNeverTwice(Case):
         status, body, _ = fleet_ui_api.dispatch("POST", "/calls/Q217/answer", {}, self.item("Q217", "b"), self.ctx())
         self.assertEqual((status, body["error"], self.typed), (409, "already_answered", []))
 
+    def at_once(self, cid, **body):
+        status, out, _ = fleet_ui_api.dispatch("POST", "/calls/%s/answer" % cid, {}, body, self.ctx())
+        return status, out.get("error")
+
+    def test_an_answer_typed_at_once_counts_for_the_waiting_ones_too(self):
+        self.assertEqual(self.at_once("Q217", letter="a", version=self.item("Q217")["version"]), (200, None))
+        self.assertEqual(self.at_once("Q218", letter="a"), (200, None))  # an older client sends no version
+        for cid in ("Q217", "Q218"):
+            self.assertEqual(self.refused(self.item(cid)).code, "already_answered")
+        self.assertEqual(self.typed, ["217a", "218a"])
+
+    def test_an_answer_that_was_not_typed_at_once_leaves_the_call_free(self):
+        self.fail = fleet_ui_api.ApiError(409, "busy", "the box holds text")
+        self.assertEqual(self.at_once("Q217", letter="a"), (409, "busy"))
+        self.fail = None
+        self.put(self.item("Q217"))
+
+    def test_a_joined_call_is_answered_with_its_partner(self):
+        self.put(self.item(K["joinedA"]))
+        self.assertEqual(self.refused(self.item(K["joinedB"]), key="k2").code, "already_answered")
+
+    def test_a_call_that_changed_after_its_answer_went_can_be_answered_anew(self):
+        e = self.put(self.item("Q217"))
+        self.step(T0 + hold.WAIT)
+        self.edit("Q217", question="Another question?")
+        self.step(T0 + 20)
+        got = self.entry(e["id"])
+        self.assertEqual(got["state"], "unsure")
+        self.assertIn("Q217 changed", got["reason"])
+        self.put(self.item("Q217"), key="k2", now=T0 + 21)
+        self.step(T0 + 21 + hold.WAIT)
+        self.assertEqual(self.typed, ["217a", "217a"])
+
     def test_two_pages_at_the_same_moment_give_one_entry(self):
         out, gate, item = [], threading.Barrier(2), self.item("Q217")
 
@@ -208,6 +241,21 @@ class TestHubStops(Case):
         self.edit("Q217", status="answered", answer="217a", answeredAt="2026-12-01T10:00:00Z")
         self.step(T0 + 20)
         self.assertEqual(self.entry(e["id"])["state"], "recorded")
+
+    def test_a_typed_answer_nobody_recorded_can_be_settled_after_two_minutes(self):
+        e = self.put(self.item("Q217"))
+        self.step(T0 + 10)
+        self.assertFalse(self.entry(e["id"], T0 + 60)["unrecorded"])
+        with self.assertRaises(fleet_ui_api.ApiError):
+            hold.settle(self.ctx(), e["id"], now=T0 + 60)
+        self.assertTrue(self.entry(e["id"], T0 + 10 + hold.UNRECORDED)["unrecorded"])
+        hold.settle(self.ctx(), e["id"], now=T0 + 10 + hold.UNRECORDED)
+        self.put(self.item("Q217"), key="k2", now=T0 + 200)
+
+    def test_an_answer_whose_hub_was_off_for_hours_does_not_leave(self):
+        e = self.put(self.item("Q217"))
+        self.step(T0 + hold.WAIT + hold.LATE + 1)
+        self.assertEqual((self.entry(e["id"])["state"], self.typed), ("not-sent", []))
 
     def test_a_waiting_answer_cannot_be_settled_away(self):
         e = self.put(self.item("Q217"))
@@ -308,6 +356,59 @@ class TestOutOfDateAndSendCalls(Case):
 
     def test_a_letter_the_call_does_not_have(self):
         self.assertEqual(self.refused(self.item("Q217", "z")).code, "bad_letter")
+
+
+class TestRoutes(Case):
+    def go(self, method, path, body=None):
+        status, out, _ = fleet_ui_api.dispatch(method, path, {}, body or {}, self.ctx())
+        return status, out
+
+    def test_the_whole_way_over_the_routes(self):
+        self.assertIn("answers", fleet_ui_api.features())
+        status, out = self.go("POST", "/answers", {"key": "k", "items": [self.item("Q217")]})
+        self.assertEqual((status, out["entry"]["state"]), (200, "waiting"))
+        eid = out["entry"]["id"]
+        self.assertEqual([e["id"] for e in self.go("GET", "/answers")[1]["entries"]], [eid])
+        self.assertEqual(self.go("POST", "/answers/%s/settle" % eid)[0], 409)
+        self.assertEqual(self.go("POST", "/answers/%s/undo" % eid)[1]["undone"], True)
+        self.assertEqual(self.go("POST", "/answers/0000/undo")[0], 404)
+        for bad in ({}, {"key": "k"}, {"key": "k", "items": []}, {"key": 3, "items": [{}]}, {"key": "k", "items": ["Q1"]}):
+            self.assertEqual(self.go("POST", "/answers", bad)[0], 400, bad)
+
+    def test_the_hub_sends_a_waiting_answer_by_itself(self):
+        with mock.patch.object(hold, "WAIT", 0):
+            self.go("POST", "/answers", {"key": "k", "items": [self.item("Q217")]})
+        stop = threading.Event()
+        t = threading.Thread(target=hold.loop, args=(stop, self.ctx(), 0.02))
+        t.start()
+        self.addCleanup(lambda: (stop.set(), t.join(20)))
+        self.assertTrue(self.until(lambda: self.typed == ["217a"]))
+
+    def until(self, ok, sec=20):
+        end = hold.time.monotonic() + sec
+        while not ok() and hold.time.monotonic() < end:
+            hold.time.sleep(0.02)
+        return ok()
+
+    def test_the_calls_say_what_the_page_needs(self):
+        rows = {c["id"]: c["facts"] for c in self.go("GET", "/calls")[1]["calls"]}
+        self.assertEqual({k for k, f in rows.items() if f["now"]}, {K["urgent"], K["auth"], K["dueSoon"]})
+        self.assertEqual((rows[K["differ"]]["askerRec"], rows[K["differ"]]["deskRec"]), ("b", "a"))
+        self.assertEqual(rows[K["posts"]]["posts"], ["a"])
+        self.assertEqual(rows[K["waits"]]["lanes"], ["demo-api"])
+        self.assertTrue(rows[K["send"]]["send"])
+        self.assertEqual(rows[K["unchecked"]]["unchecked"], ["nothing reads the table"])
+        self.assertIsNone(rows["Q217"]["alone"])
+
+    def test_the_page_and_the_hub_agree_on_what_goes_in_a_batch(self):
+        cards = [c for c in self.go("GET", "/calls")[1]["calls"] if c["id"] != "Q218"]
+        for n, c in enumerate(cards):
+            rec = next((o["letter"] for o in c["options"] if o["rec"]), "a")
+            items = [self.item("Q218"), self.item(c["id"], rec)]
+            if c["facts"]["alone"]:
+                self.assertEqual(self.refused(*items, key="n%d" % n).code, "not_in_a_batch", c["id"])
+            else:
+                self.undo(self.put(*items, key="n%d" % n)["id"])
 
 
 class TestBatch(Case):

@@ -49,7 +49,7 @@ import fleet_ui  # noqa: E402
 BROWSER = os.environ.get("FLEET_UI_E2E_BROWSER", "")
 SHOTS = os.environ.get("FLEET_UI_E2E_SHOTS", "")
 FEATURES = ["lanes", "transcript", "screen", "input", "keys", "calls", "answer", "auth", "tell", "auto",
-            "answer-version", "input-images", "decide-chat", "burn", "outbox", "decisions-recent", "relay-messages", "desks",
+            "answer-version", "answers", "input-images", "decide-chat", "burn", "outbox", "decisions-recent", "relay-messages", "desks",
             "outbox-text", "outbox-snooze"]
 
 
