@@ -644,14 +644,14 @@ def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=N
     try:
         mesh.check_answer_facts(proposition, kind)
     except mesh.Refused as exc:
-        if irreversible and row is not None:
-            mesh.ask_refresh(row, str(exc))
+        if row is not None:
+            mesh.refused_answer(row, verbatim, str(exc), irreversible)
         raise
     if row is not None:
         try:
             note = mesh.pick_check(row, verbatim, kind)
         except mesh.Refused as e:
-            mesh.ask_refresh(row, str(e))
+            mesh.refused_answer(row, verbatim, str(e), True)
             mesh.log("decisions-ui pick %s refused: %s" % (pre["id"], e))
             raise
     with _lock():
@@ -1582,6 +1582,12 @@ def _age(at):
     return sec, "%dd" % (sec // 86400)
 
 
+def _parked_askers(row):
+    """Issue #1073: the first current asker when it is parked, done or stopped, as a list; else empty."""
+    asker = next(iter(mesh.current_askers(row, [row.get("from")])), None)
+    return [asker] if asker and mesh.lane_parked(asker) else []
+
+
 def stale_fields(call):
     """Card fields: age (open for, e.g. 27h), ageSec, recheckAfter, recheck (past it), stale [{claim, ref, type}];
     issue #140: openedAt, refreshedAt, refreshedAgo, ttl, ttlSource, kind, dueAt, ageText (the one-line form),
@@ -1605,7 +1611,9 @@ def stale_fields(call):
             "ttl": info["ttl"], "ttlSource": info["ttlSource"], "kind": info["kind"], "dueAt": info["dueAt"],
             "staleTtl": info["stale"], "ageText": info["text"], "subject": row.get("subject"),
             "subjectText": mesh.subject_text(row.get("subject")),
-            "returnedFromTable": table if table.get("state") == "returned" else None}
+            "returnedFromTable": table if table.get("state") == "returned" else None,
+            "notRechecked": _parked_askers(row) if info["stale"] and row.get("status") == "open" else [],
+            "refusedAnswer": mesh.refused_answer_of(row)}
 
 
 def stale_card_lines(c):
@@ -1624,8 +1632,14 @@ def stale_card_lines(c):
         out.append("    subject: %s (re-checked before an irreversible pick)" % c["subjectText"])
     if c.get("recheck"):
         out.append("    recheck: open %s, recheck time %s passed" % (c.get("age") or "?", c.get("recheckAfter")))
+    for name in c.get("notRechecked") or []:
+        out.append("    !! not rechecked: %s is parked, call open %s" % (name, c.get("age") or "?"))
     if c.get("factsChanged"):
         out.append("    !! facts changed. This call is out of date.")
+    refused = c.get("refusedAnswer")
+    if refused:
+        out.append("    !! your answer \"%s\" at %s was not recorded: the call was out of date" % (
+            refused["answer"], refused["at"]))
     for r in c.get("stale") or []:
         out.append("    stale: claim %s ref %s changed (%s)" % (r.get("claim"), r.get("ref"), r.get("type")))
     return out
@@ -1705,6 +1719,7 @@ def _ask_rechecks(batch, out, desk):
         _skip(out, "%s (%s)" % (line[:80], why), "%s; it comes back after %s if it is still due" % (why, stale.iso(again)))
         log(r, asker, leftOut=why, again=stale.iso(again))
 
+    plan = []
     for asker, items in by_asker.items():
         lane = mesh.live_name(asker, roster) if asker else None  # only read here; the send resolves it for sure
         told = stale.asks_in_inbox(mesh._inbox_path(lane), desk) if lane and "@" not in lane else {}
@@ -1730,23 +1745,127 @@ def _ask_rechecks(batch, out, desk):
             send.append((line, r, row))
         if not send:
             continue
+        # issue #1073: time alone never reopens a parked lane; a change under the call, or a call that can't wait, does
+        prompt = any(row.get("urgent") is True or _acts_outside(row) for _, _, row in send)
+        changed = {r["id"]: _change_sig(row, r.get("note")) for _, r, row in send}
+        held = bool(asker and "@" not in asker and not prompt and not any(changed.values())
+                    and mesh.lane_parked(asker))
+        plan.append({"asker": asker, "lane": lane, "send": send, "changed": changed, "held": held,
+                     "rank": 2 if held else 0 if prompt else 1})
+
+    def one(item):
+        asker, lane, send = item["asker"], item["lane"], item["send"]
         ids = [r["id"] for _, r, _ in send]
         if asker:
             try:
                 res = fleet_owed.send(mesh.deliver, desk, asker,
-                                      stale.recheck_batch_text([(row, r.get("note")) for _, r, row in send]))
+                                      stale.recheck_batch_text([(row, r.get("note")) for _, r, row in send]),
+                                      reopen=not item["held"])
             except Exception as e:  # noqa: BLE001  one asker that can't be told must not cost the next one its message
                 for line, r, row in send:
                     leave_out(line, r, asker, "not sent to %s: %s" % (asker, e), stale.recent(row, now, now))
-                continue
+                return
         else:
             res = "no asker"
         if not asker or ("@" not in lane and lane not in roster):
             out.setdefault("unreached", []).append({"to": asker, "ids": ids, "why": (
                 "no lane has that name now; the message waits in its inbox" if asker else "the call names no asker")})
         for _, r, _ in send:
-            log(r, asker, result=res)
+            more = {"held": True} if item["held"] else {}
+            if item["changed"][r["id"]]:
+                more["changed"] = item["changed"][r["id"]]
+            log(r, asker, result=res, **more)
             out.setdefault("recheck", []).append({"id": r["id"], "to": asker, "result": res})
+
+    _in_waves(plan, one)
+
+
+def _acts_outside(row):
+    return any(stale.option_irreversible(o) for o in row.get("options") or [])  # the words, not the pin
+
+
+def _change_sig(row, note=None):
+    """Issue #1073: what changed under a call, found without its asker: a moved pin or changed claim facts. '' when
+    nothing did. One sig is told once."""
+    if str(note or "").startswith("moved: "):
+        return str(note)
+    if stale.facts_changed(row, mesh.state_dir()):
+        return "facts: %s" % (row.get("refreshedAt") or row.get("at"))
+    return ""
+
+
+def _in_waves(plan, send):
+    """Issue #1073: SEND each item of PLAN, one per asker. Calls that can't wait go first and undelayed, then the other
+    wakes in groups of FLEET_RECHECK_WAVE_SIZE with FLEET_RECHECK_WAVE_GAP seconds between, at most 60 s of gaps in
+    all. A held item wakes nothing, so it waits for no gap; neither does anything while the fleet is paused."""
+    def number(key, fallback):
+        try:
+            return max(0.0, float(os.environ.get(key, fallback)))
+        except ValueError:
+            return float(fallback)
+
+    size = max(1, int(min(1000, number("FLEET_RECHECK_WAVE_SIZE", 4))))
+    waves = [x for x in plan if x["rank"] == 1]
+    groups = (len(waves) - 1) // size
+    gap = min(number("FLEET_RECHECK_WAVE_GAP", 10), 60.0 / groups) if groups > 0 else 0
+    for item in (x for x in plan if x["rank"] == 0):
+        send(item)
+    for i, item in enumerate(waves):
+        if i and not i % size and gap and not mesh.paused():
+            time.sleep(gap)
+        send(item)
+    for item in (x for x in plan if x["rank"] == 2):
+        send(item)
+
+
+def ask_held(refresh, now=None):
+    """Issue #1073, run by the call upkeep: an open call of a parked asker is checked without the lane. A pin that moved
+    or claim facts that changed reopen it, once per change. REFRESH(call, now) restarts the clock of a pinned call that
+    did not move. Returns the lines to log."""
+    now = now or stale.utcnow()
+    lp = _stale_paths()["pinged"]
+    held, told = set(), set()
+    for x in stale.read_jsonl(lp):
+        if x.get("leftOut"):
+            continue
+        key = (x.get("id"), x.get("to"))
+        held.add(key) if x.get("held") else held.discard(key)
+        if x.get("changed"):
+            told.add(key + (x["changed"],))
+    by_asker, out = {}, []
+    for row in [r for r in mesh.decisions() if stale.is_open(r)]:
+        for asker in _parked_askers(row):
+            sig = why = ""
+            if stale.facts_changed(row, mesh.state_dir()):
+                sig, why = _change_sig(row), "facts changed"
+            elif (row.get("id"), asker) in held and row.get("subject"):
+                try:
+                    verdict, info = stale.check_pinned(row)
+                    if verdict == "unchanged":
+                        refresh(row, now)
+                except Exception as e:  # noqa: BLE001  one call that can't be checked never stops the others
+                    out.append("held recheck %s not checked: %s" % (row.get("id"), type(e).__name__))
+                    continue
+                if verdict == "moved":
+                    sig = why = "moved: " + info
+            if sig and (row.get("id"), asker, sig) not in told:
+                by_asker.setdefault(asker, []).append((row, why, sig))
+    desk = mesh.desk_name()
+
+    def one(item):
+        asker, items = item["asker"], item["items"]
+        try:
+            res = fleet_owed.send(mesh.deliver, desk, asker,
+                                  stale.recheck_batch_text([(row, why) for row, why, _ in items]))
+        except Exception as e:  # noqa: BLE001  the next pass tries this asker again
+            out.append("held recheck to %s not sent: %s" % (asker, type(e).__name__))
+            return
+        stale.append_jsonl(lp, [{"at": mesh.now(), "id": row["id"], "recheckAfter": stale.due_iso(row), "to": asker,
+                                 "changed": sig, "result": res} for row, _, sig in items])
+        out.append("held recheck %s: %s" % (", ".join(row["id"] for row, _, _ in items), res))
+
+    _in_waves([{"asker": a, "items": i, "rank": 1} for a, i in by_asker.items()], one)
+    return out
 
 
 # ---------------------------------------------------------------- role guard

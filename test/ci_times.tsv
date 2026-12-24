@@ -401,6 +401,7 @@ test_python_minimum.py	60.6
 test_read_screen_one_frame.sh	3.0
 test_reap_lint.sh	1.0
 test_recheck_batch.py	4.1
+test_recheck_parked.py	3.0
 test_refute.py	0.3
 test_rehearsal_checks.py	0.1
 test_relay.py	5.8

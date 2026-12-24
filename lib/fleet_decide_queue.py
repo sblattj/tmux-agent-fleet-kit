@@ -720,7 +720,7 @@ def answer(letter, shown, target=None, targets=None):
         try:
             note = mesh.pick_check(row, verbatim, kind)
         except mesh.Refused as exc:
-            mesh.ask_refresh(row, str(exc))
+            mesh.refused_answer(row, verbatim, str(exc), True)
             raise Changed(str(exc)) from exc
         fields = {"answerKind": kind, "via": "quiet-queue", "answeredRev": row.get("rev") or 1,
                   "answerFrontend": "cli", "shownVersion": mesh.decision_version(row), "answerCaller": caller}

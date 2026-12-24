@@ -1734,6 +1734,18 @@ Config `$FLEET_STATE/decisions-ui.json` (all optional):
 
 `jsonl` and `command` sources yield lines (JSON with `text`, `at`, `id`, or plain text) that name a call id; `candidates` yields `{id, quote, path, kind}` rows whose quote must appear verbatim in `path`. Python 3.9+ stdlib only, one static HTML file (`lib/decisions-ui.html`).
 
+### Rechecking calls
+
+A call past its recheck time goes back to its asker: one message per asker for all of its calls (`fleet decisions intake`). Live askers are woken in groups of 4 with 10 seconds between them (`FLEET_RECHECK_WAVE_SIZE`, `FLEET_RECHECK_WAVE_GAP`; the gaps add up to at most 60 seconds).
+
+Time alone does not reopen a parked, done or stopped lane. The message waits in its inbox and the card says `not rechecked`. The lane is reopened when the answer depends on it:
+
+- the call is `urgent`, or one of its options posts or changes something outside the fleet;
+- its pinned pull request moved, or its tracked claim facts changed. The call upkeep checks this without the lane, and tells the lane once per change. A pin that did not move is refreshed with no lane at all;
+- you answer it while it is out of date. An answer that is refused is not recorded and approves nothing; the card keeps your words until the call is refreshed.
+
+While the fleet is paused nothing is woken or reopened; `fleet resume` wakes the lanes that were due.
+
 ### Tabling calls and work
 
 ```bash
