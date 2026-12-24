@@ -622,6 +622,7 @@ def ask_now(cfg, names=None):
             if due:
                 pending = {"kind": "chats", "rows": [], "unseen": {}}
                 text, opts = chats_question(doc, due), chats_options()
+                brief = "Should INBOX read every chat from now on?"
             else:
                 diffs = _to_ask(ask, differences(active, doc))
                 if not diffs:
@@ -630,8 +631,9 @@ def ask_now(cfg, names=None):
                 shown = {_key(r) for r in rows}
                 pending = {"rows": rows, "unseen": {_key(r): r.get("last") for r in diffs if _key(r) not in shown}}
                 text, opts = question(rows, more), options(rows)
+                brief = "Should INBOX start reading these too?"
             res = mesh.t_decision_open({"from": os.environ.get("FLEET_NAME") or "INBOX", "source": "inbox",
-                                        "question": text, "options": opts,
+                                        "question": text, "summary": brief, "options": opts,
                                         "allow": ["pick", "own", "snooze", "refuse"]})
             m = re.match(r"opened (Q\d+)", res or "")
             if not m:

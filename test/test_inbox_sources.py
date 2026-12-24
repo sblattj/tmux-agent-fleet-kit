@@ -151,6 +151,7 @@ class Base(unittest.TestCase):
         for c in rows:  # issue #1070: every sources call has one rec, and a downside on each other option
             if c.get("source") != "inbox" or c["question"].startswith("OLD "):
                 continue
+            self.assertTrue(c.get("summary"), c)
             opts = c["options"]
             self.assertEqual(sum(bool(o.get("rec")) for o in opts), 1, opts)
             self.assertTrue(all(o.get("downside") for o in opts if not o.get("rec")), opts)
