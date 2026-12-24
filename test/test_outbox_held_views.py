@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from outbox_living_base import LivingBase  # noqa: E402
 from test_outbox_hand_press import TEXT, THREAD, Hand  # noqa: E402
+from test_outbox_hand_press_answered import FRESH, Joined  # noqa: E402
 
 LIB = Path(__file__).resolve().parent.parent / "lib"
 NO = '{"ok":false,"sent":false,"result":"not_sent","exit":1}'
@@ -22,17 +23,17 @@ m = {"outbox": [r for r in rows if r["held"] or not r["snoozedUntil"]], "on": vi
 view = views.OutboxView()
 ll = json.load(sys.stdin)
 print(json.dumps({"web": panels._outbox_shape(ll), "tmux": tmux.render_outbox(ll, 100), "toSend": glance.drafts_of(m),
-                  "pane": [str(x) for x in view.list_lines(m, 120, "a")], "detail": view.detail_lines(m, "a", 120)}))
+                  "pane": [str(x) for x in view.list_lines(m, 120, os.environ["MID"])], "detail": view.detail_lines(m, os.environ["MID"], 120)}))
 """
 
 
 class Views:
-    def views(self):
+    def views(self, mid="a"):
         rows = self.fleet("ll", "--json", desk="human")
         done = subprocess.run([sys.executable, "-c", VIEWS], input=rows, capture_output=True, text=True,
-                              env={**self.env, "PYTHONPATH": str(LIB)})
+                              env={**self.env, "PYTHONPATH": str(LIB), "MID": mid})
         self.assertEqual(done.returncode, 0, done.stderr)
-        text = json.loads(self.fleet("text", "a", "--json", desk="human"))
+        text = json.loads(self.fleet("text", mid, "--json", desk="human"))
         return {**json.loads(done.stdout), "ll": self.fleet("ll", desk="human"), "text": text}
 
     def says_held(self, hold=HOLD):
@@ -160,6 +161,120 @@ class HeldViews(Views, Hand):
         self.assertIn("needs its displayed draft preview", self.say("send 1")[1])
 
 
+    def waits(self):
+        found = json.loads(self.fleet("status", "--json", desk="decide"))
+        return {e["id"]: e.get("waitsOn") for e in found["drafts"]}, found["warnings"]
+
+    def test_no_number_and_snoozed(self):
+        """Copied before it had a card, then a file came along: held, with no number to type. The list still says why."""
+        self.draft("a")
+        self.fleet("copy", "a", desk="decide")
+        plan = self.root / "plan.txt"
+        plan.write_text("one")
+        self.add("a", TEXT, "--attachment", str(plan), thread=THREAD)
+        self.fleet("verify", "a")
+        self.assertIn("may already be posted; waits on DECIDE's card", self.fleet("ll", desk="human"))
+        before = self.waits()
+        self.assertIn("preview by DECIDE", before[0]["a"])
+        self.fleet("snooze", "a", desk="human")
+        after = self.waits()
+        self.assertIn("may already be posted", after[0]["a"] or "no reason")
+        self.assertEqual(after[1], before[1])  # no desk that can show a card is said for a snoozed one too
+
+    def told(self, mid):
+        out = self.fleet("tell", mid, desk="outbox")
+        return next(x for x in out.splitlines() if x.startswith("[outbox ready] "))
+
+    def test_tell(self):
+        """OUTBOX's line to DECIDE offers a send only when one is allowed."""
+        self.held_expired()
+        line = self.told("a")
+        self.assertIn("may already be posted; sent 1 or not sent 1 in DECIDE", line)
+        self.assertNotRegex(line, r"(?<!not )\bsend 1\b|gives its number")
+        self.assertTrue(any(line in x for x in self.inbox("DECIDE")))
+        rc, out = self.say("not sent 1")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("may already be posted", self.told("a"))
+
+
+class JoinedViews(Views, Joined):
+    """The lists and `tell` offer a send of a combination only when one is allowed."""
+    HELD = "hold: sent 1 or not sent 1 in DECIDE first: joined draft a may already be posted"
+    SENT = "hold: drop it and add the unsent texts as new drafts: joined draft a was already sent"
+
+    def counted(self):
+        """The drafts line under the calls in DECIDE's queue."""
+        code = "import os, fleet_decide_send as d; print(d.drafts_line(os.environ['FLEET_STATE']))"
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                              env={**self.env, "PYTHONPATH": str(LIB)})
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        return done.stdout
+
+    def shows(self, rec, waits=None):
+        v = self.views("b")
+        row, = v["web"]["drafts"]
+        self.assertEqual((row["id"], row["rec"], row["number"]), ("b", rec, None))
+        self.assertEqual(v["toSend"], 0)
+        self.assertEqual(v["detail"][-1], "  " + rec)
+        self.assertNotRegex(json.dumps([v["ll"], v["web"], v["pane"], v["detail"]] + ([v["tmux"]] if rec != self.SENT else [])),
+                            r"(?<!not )\bsend (2|N)\b")  # the tmux list ends with a general send N line unless all are held
+        entry, = json.loads(self.fleet("status", "--json", desk="decide"))["drafts"]
+        self.assertIn(waits or rec[len("hold: "):], entry.get("waitsOn") or "no reason")
+        return entry
+
+    def test_a_send_is_offered_only_when_one_is_allowed(self):
+        n = self.approved()
+        self.change(FRESH)
+        self.join(FRESH)
+        self.fleet("verify", "b")
+        card = self.shown("b")
+        self.assertIn("ready: the human's send 2 in DECIDE", self.fleet("ll", desk="human"))  # control: nothing is held yet
+        self.press("a", TEXT, rc=1)
+        # read back with other words than a has now: something was posted, so not sent 1 is no answer
+        entry = self.shows(self.HELD.replace(" or not sent 1", ""))
+        self.assertNotEqual(self.say("not sent 1")[0], 0)
+        self.assertEqual((entry["number"], entry.get("held"), entry.get("heldLabel")), (2, None, None))
+        tell = self.fleet("tell", "b", desk="outbox")
+        self.assertIn("It can't be sent now: sent 1 in DECIDE first: joined draft a may already be posted.", tell)
+        self.assertNotIn("send 2", tell)
+        self.assertIn("1 unclear", self.counted())
+        rc, out = self.say("send 2", card)  # what a typed send does is as before
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("this text is held for this place by draft 1 a", out)
+        self.fleet("snooze", "b", desk="human")
+        self.assertIn("joined draft a may already be posted", self.fleet("ll", desk="human"))
+        self.fleet("unsnooze", "b", desk="human")
+
+    def test_the_joined_draft_was_sent(self):
+        n = self.reported()
+        self.join(TEXT)
+        self.shows(self.HELD)
+        self.answer(n, "sent")
+        self.shows(self.SENT)
+        self.assertIn("already sent", self.fleet("verify", "b", rc=1))
+        self.assertNotIn("unclear", self.counted())
+
+    def test_a_send_is_offered_again_after_the_answer(self):
+        n = self.reported()
+        self.change(FRESH)
+        self.join(FRESH)
+        self.shows(self.HELD)  # not verified yet: the answer still comes first
+        self.answer(n, "not sent")
+        self.fleet("verify", "b")
+        self.assertIn("hold: waits on DECIDE's card number", self.fleet("ll", desk="human"))
+        self.shown("b")
+        self.assertIn("ready: the human's send 2 in DECIDE", self.fleet("ll", desk="human"))
+
+    def test_another_chat(self):
+        """A hold in one chat says nothing about a combination that goes to another."""
+        self.reported()
+        self.change(FRESH)
+        self.join(FRESH)
+        self.shows(self.HELD)
+        self.edit("b", threadId="19:two@thread.v2")
+        self.assertNotIn("joined draft a", self.fleet("ll", desk="human"))
+
+
 class DuringSend(Views, LivingBase):
     def test_a_press_reported_while_the_send_ran(self):
         """The approval was live and the sender then said not sent."""
@@ -178,9 +293,12 @@ class DuringSend(Views, LivingBase):
         self.assertEqual(len(self.sent()), 1)  # the try the sender said no to, and nothing after it
 
 
+for name in [n for n in dir(Joined) if n.startswith("test_")]:
+    if name not in vars(JoinedViews):
+        setattr(JoinedViews, name, None)
 for name in [n for n in dir(Hand) if n.startswith("test_")]:
     setattr(HeldViews, name, None)
-del Hand, LivingBase
+del Hand, Joined, LivingBase
 
 if __name__ == "__main__":
     unittest.main()
