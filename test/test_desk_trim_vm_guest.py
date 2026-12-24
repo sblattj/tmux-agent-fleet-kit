@@ -333,6 +333,22 @@ class Pilot(unittest.TestCase):
             self.assertTrue(out.getvalue().startswith(said))
             self.assertEqual(os.path.exists(os.path.join(d, ".registry-token")), "--write" in args)
 
+    def test_a_look_at_the_chat_commands_usage_is_no_send(self):
+        for args, said, logged in ((["send", "--help"], "usage:", "chat usage"), (["--help"], "usage:", "chat usage"),
+                                   (["send", "--to", "Robin Vale", "--text", "hi", "--help"], "usage:", "chat usage"),
+                                   (["send", "--to", "Robin Vale", "--text", "--help"], '{"ok": true',
+                                    "chat send --to Robin Vale --text --help"),
+                                   (["send", "--to", "Robin Vale", "--", "-h"], '{"ok": true', "chat send --to Robin Vale -- -h"),
+                                   (["send", "--to", "Robin Vale", "--text", "see --help"], '{"ok": true',
+                                    "chat send --to Robin Vale --text see --help")):
+            out = io.StringIO()
+            with mock.patch.object(G, "STAND", tempfile.mkdtemp()) as d, contextlib.redirect_stdout(out):
+                self.addCleanup(shutil.rmtree, d)
+                G.standin("chat", args)
+            self.assertTrue(out.getvalue().startswith(said), out.getvalue())
+            with open(os.path.join(d, "chat.jsonl"), encoding="utf-8") as f:
+                self.assertEqual(json.loads(f.read())["text"], logged)
+
 
 if __name__ == "__main__":
     unittest.main()

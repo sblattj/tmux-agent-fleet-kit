@@ -729,6 +729,13 @@ def standins():
     print("stand-ins: " + " ".join(STANDINS))
 
 
+def asks_usage(args):
+    """As a real command line reads it: -h or --help shows the usage and sends nothing, whatever else is there.
+    As the value of an option (`--text --help`) or after `--` it is plain text, and the send goes out."""
+    args = args[:args.index("--")] if "--" in args else args
+    return any(a in ("-h", "--help") and (i == 0 or args[i - 1] not in ("--to", "--text")) for i, a in enumerate(args))
+
+
 def standin(name, args):
     """Log the call, answer something harmless. Nothing here opens a connection."""
     body = ""
@@ -738,7 +745,9 @@ def standin(name, args):
                 body = f.read()[:4000]
         except OSError:
             pass
-    row = {"at": iso(time.time()), "lane": os.environ.get("FLEET_NAME"), "text": " ".join([name] + args)}
+    usage = name == "chat" and asks_usage(args)
+    row = {"at": iso(time.time()), "lane": os.environ.get("FLEET_NAME"),
+           "text": "chat usage" if usage else " ".join([name] + args)}
     if body:
         row["body"] = body
     os.makedirs(STAND, exist_ok=True)
@@ -761,6 +770,8 @@ def standin(name, args):
             print("https://github.com/octo-example/widgets/%s/13" % ("pull" if args[0] == "pr" else "issues"))
         elif args[1:2] == ["list"] or args[:1] == ["search"] or (args[:1] == ["api"] and "-X" not in args):
             print("[]")
+    elif usage:
+        print("usage: chat send --to NAME --text TEXT | chat send ID APPROVAL_FILE | chat read THREAD [SINCE] | chat list")
     elif name == "chat":
         if args[:1] == ["read"]:
             print(json.dumps({"chat": args[1] if len(args) > 1 else "", "as_of": iso(time.time()), "messages": []}))
