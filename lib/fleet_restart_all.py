@@ -873,11 +873,12 @@ def restarted_since(n, x):
 
 
 def asked_for(n):
-    """The session that its last start was asked to resume or make. A launch writes this file before it checks the start."""
+    """The session that its last start was asked to resume or make. A launch writes this file before it checks the start. The
+    pane says that the file is of that start: a launch writes the row's `at` again with the pid, so the two can differ."""
     with contextlib.suppress(OSError, ValueError, AttributeError):
         with open(os.path.join(fp.state_dir(), "launch", "%s.launch.json" % n), encoding="utf-8") as f:
             d = json.load(f)
-        if d.get("at") == roster_row(n).get("at"):
+        if d.get("pane") == roster_row(n).get("pane"):
             return d.get("sessionId")
     return None
 
@@ -887,6 +888,22 @@ def start_failed(n, x):
     clear this). A sign-in screen can take the session id from the row. A reopen asks the same (bin/fleet-lifecycle)."""
     e = roster_row(n)
     return bool(e.get("launchPending")) and (e.get("session_id") or asked_for(n)) == x["session_id"]
+
+
+def give_back(n, x):
+    """The row of a lane that does not run gets its lost session id again: without it a desk starts in a new conversation,
+    a worker not at all, and once the lane is off the record nobody knows the id."""
+    import fleet_roster
+    sid, pane = held_id(n, x), roster_row(n).get("pane")
+
+    def put(r):
+        e = r.get(n)
+        if e and not e.get("session_id") and e.get("pane") == pane:  # nobody started it meanwhile
+            e["session_id"] = sid
+        return r
+
+    if sid:
+        fleet_roster.update(put, fp.state_dir())
 
 
 def bring_up(mesh, rec, np):
@@ -904,6 +921,8 @@ def bring_up(mesh, rec, np):
             save(rec)
             nudge(mesh, rec, n)
             continue
+        if came_back(mesh, n, x) == "it does not run":
+            give_back(n, x)
         if restarted_since(n, x) and not start_failed(n, x) and came_back(mesh, n, x) == "it does not run":
             x.update(state="skipped", why="it was started again after that run and does not run now, so somebody stopped it: "
                                           "fleet reopen %s starts it" % n)
@@ -1007,10 +1026,12 @@ def begin(mesh, a, me):
 
 
 def held_id(n, x):
-    """The session of a `held` lane whose roster row lost it, which a sign-in screen can do; else None. Its last start must
-    have asked for that session: one that was started since in another conversation is not this lane as the run knew it."""
+    """The session of a `held` or `down` lane whose roster row lost it, which a sign-in screen can do; else None. Its last
+    start must have asked for that session: one that was started since in another conversation is not this lane as the run
+    knew it."""
     e = roster_row(n)
-    return x["session_id"] if x.get("owe") == "held" and not e.get("session_id") and e.get("cli") == x["cli"] and asked_for(n) == x["session_id"] else None
+    known = (x.get("owe") == "held" or x.get("state") == "down") and not e.get("session_id") and e.get("cli") == x["cli"]
+    return x["session_id"] if known and asked_for(n) == x["session_id"] else None
 
 
 def held_line(n, x):
@@ -1018,7 +1039,7 @@ def held_line(n, x):
     row = roster_row(n)
     out = ". This run typed nothing into it, and its messages are in its inbox. "
     if not (row.get("session_id") or held_id(n, x)):
-        return out + "It was started in another conversation since, and the roster has no session id for that"
+        return out + "The roster has no session id for it, and its last start was not in this one: fleet reopen %s --fresh starts it anew once it is stopped" % n
     if not row.get("launchPending"):
         return out + "If it was stopped since, fleet reopen %s starts it" % n
     return out + "Look at it, then: fleet stop %s, then fleet reopen %s" % (n, n)

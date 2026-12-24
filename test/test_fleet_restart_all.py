@@ -306,16 +306,16 @@ class Run(unittest.TestCase):
         self.assertEqual((rec["lanes"]["X"]["owe"], rec["untouched"], mesh.sent), ("held", {}, []))
         self.assertIn("fleet stop X, then fleet reopen X", "\n".join(ra.summary(rec)[0]))
 
-    def asked(self, sid, at="a"):
+    def asked(self, sid, pane="%1"):
         """The file that a launch of X writes before its start is checked."""
         os.makedirs(os.path.join(self.dir, "launch"), exist_ok=True)
         with open(os.path.join(self.dir, "launch", "X.launch.json"), "w") as f:
-            json.dump({"sessionId": sid, "at": at}, f)
+            json.dump({"sessionId": sid, "pane": pane, "at": "before the pid was known"}, f)
 
     def held(self, row, asked="s1", **k):
         """A run that left X unconfirmed, its goal cut and a message waiting."""
-        row = dict({"cli": "claude", "at": "a", "session_id": "s1", "launchPending": True}, **row)
-        self.asked(asked, row["at"])
+        row = dict({"cli": "claude", "at": "a", "session_id": "s1", "launchPending": True, "pane": "%1"}, **row)
+        self.asked(asked)
         mesh = self.fake({"X": row, "ROUTE": {"at": "a"}}, unread=1)
         self.on(mock.patch.object(ra.fp, "_log"))
         x = lane(state="failed", why="it runs, but its start was not confirmed", owe="held", cut=["turn"], goalState="active", **k)
@@ -385,7 +385,7 @@ class Run(unittest.TestCase):
                                 ({"launchPending": False}, "If it was stopped since, fleet reopen X starts it", "fleet stop X"),
                                 ({"session_id": None}, "then: fleet stop X, then fleet reopen X", "If it was stopped"),
                                 ({"session_id": None, "launchPending": False}, "If it was stopped since, fleet reopen X starts it", "fleet stop X"),
-                                ({"session_id": None, "at": "later", "resumedAt": "later", "asked": "s2"}, "the roster has no session id for that", "fleet reopen X")):
+                                ({"session_id": None, "at": "later", "resumedAt": "later", "asked": "s2"}, "fleet reopen X --fresh starts it anew once it is stopped", "Look at it")):
             mesh, row, rec = self.held(now, asked=now.pop("asked", "s1"))
             line = [t for t in ra.summary(rec)[0] if t.startswith("DID NOT COME BACK X (claude, session s1)")][0]
             self.assertIn(has, line)
@@ -398,13 +398,14 @@ class Run(unittest.TestCase):
                                         ({"at": "later", "resumedAt": "later"}, {}, "s1", "s1"),  # the reopen that the summary names
                                         ({"at": "later", "resumedAt": "later"}, {}, "s2", None),  # a resume of another conversation
                                         ({"at": "later"}, {}, "", None),  # started anew, and no id yet
+                                        ({}, {"owe": None, "state": "down"}, "s1", "s1"), ({}, {"owe": None, "state": "down"}, "s2", None),
                                         ({"cli": "codex"}, {}, "s1", None), ({}, {"owe": "wake"}, "s1", None), ({"session_id": "s2"}, {}, "s1", None)):
             mesh, row, rec = self.held(dict({"session_id": None}, **now), asked=asked)
             rec["lanes"]["X"].update(change)
             ra.save(rec)
             self.assertEqual((ra.main(["--held-id", "X"]), ra.say.call_args[0][0]), (0, sid or ""), (now, change, asked))
         self.held({"session_id": None})
-        self.asked("s1", "before")  # the file of the launch before the last one
+        self.asked("s1", "%0")  # the file of the launch before the last one
         self.assertEqual((ra.main(["--held-id", "X"]), ra.say.call_args[0][0]), (0, ""))
 
     def test_a_start_that_lost_its_session_id_is_not_confirmed(self):
@@ -862,6 +863,30 @@ class Run(unittest.TestCase):
             with mock.patch.object(ra, "came_back", return_value="it does not run"):
                 ra.bring_up(mesh, rec, [])
             self.assertEqual((self.started, rec["lanes"]["X"]["state"]), want)
+
+    def test_a_down_lane_that_lost_its_session_id_gets_it_back_before_anything_starts_it(self):
+        """Somebody reopened it, a sign-in took the id from the row, and the pane ended."""
+        path = os.path.join(self.dir, "roster.json")
+        self.on(mock.patch.object(ra.fp, "_log"))
+        self.on(mock.patch.object(ra, "came_back", return_value="it does not run"))
+        self.on(mock.patch.object(ra, "after"))
+
+        def now(n="X"):
+            with open(path) as f:
+                return json.load(f)[n]
+        for asked, pending, want, state in (("s1", True, "s1", "down"), ("s1", False, "s1", "skipped"), ("s2", True, None, "skipped")):
+            for desk in (True, False):
+                seen = []
+                mesh, row, rec = self.held({"at": "b", "resumedAt": "b", "session_id": None, "launchPending": pending}, asked=asked)
+                rec["lanes"]["X"] = lane(desk=desk, givenUp=True)
+                with open(path, "w") as f:
+                    json.dump({"X": row}, f)
+                with mock.patch.object(ra, "roster_row", side_effect=now), \
+                        mock.patch.object(ra, "call", side_effect=lambda *a, **k: seen.append(now()["session_id"]) or 0), \
+                        mock.patch.object(ra, "start", side_effect=lambda *a: seen.append(now()["session_id"])):
+                    ra.bring_up(mesh, rec, [])
+                self.assertEqual((now()["session_id"], rec["lanes"]["X"]["state"], seen), (want, state, ["s1"] if state == "down" else []),
+                                 (asked, pending, desk))
 
     def test_the_reopen_of_a_down_lane_keeps_its_session_after_one_that_failed(self):
         with open(os.path.join(HERE, "..", "bin", "fleet-lifecycle")) as f:
