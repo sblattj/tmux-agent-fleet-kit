@@ -181,6 +181,7 @@ export function Home(p: HomeProps): JSX.Element {
 
   /** Into the hub, where it waits and can be taken back; a hub without that types it at once. */
   const toHub = async (items: PutItem[]): Promise<AnswerEntry> => {
+    setHint(null); // "click again" must not stand beside the answer that click just gave
     try {
       const e = await ledger.put(items);
       did({ entry: e.id });

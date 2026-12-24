@@ -316,9 +316,13 @@ describe("a call of the chat that another view covers", () => {
     fireEvent.click(document.querySelector(".oc-option")!, { detail: 2 });
     await wait(50);
     expect(t.sent()).toEqual([]);
+    expect(bar().textContent).toContain("Click again");
     await wait(STILL_MS + 200);
     fireEvent.click(document.querySelector(".oc-option")!, { detail: 1 });
     await waitFor(() => expect(t.sent()).toEqual([["Q901"]]));
+    // the next call is open by now: nothing may ask for one more click
+    await waitFor(() => expect(bar().textContent).toContain("Goes to DECIDE"));
+    expect(bar().textContent).not.toContain("Click again");
   }, 15000);
 
   test("the second click of a double-click on Cancel, on Answer 2 and on Close does not answer it; a click a moment later does", async () => {
