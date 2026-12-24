@@ -19,7 +19,8 @@ TABLE = "test/fixtures/rules_trim/worker-moved-rules.tsv"
 HOMES = {ROLE, RULES, DETAIL + "SKILL.md", DETAIL + "worker.md"}
 # words that guard an approval, a send, a sign-in, a lane or a commit: they stay in the role itself
 IN_ROLE = ("fleet launch", "post nothing until", "draft you never send", "never with add -A",
-           "interactive sign-in", "signed `human`", "a gate line that is true", "lane's scope")
+           "interactive sign-in", "signed `human`", "a gate line that is true", "lane's scope",
+           "quote the refusal; never run or type a wait, or open a call, to get past it")
 
 
 def rows():

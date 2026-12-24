@@ -206,6 +206,7 @@ def reschedule_call(cid, requested):
 
 SNOOZE_DEFAULT = dt.timedelta(days=1)
 SNOOZE_REASON = "Snoozed in DECIDE"
+SNOOZE_PRESETS = ("3h", "tomorrow 9am", "2d", "mon 9am")  # the buttons on both pages; parse_when reads each (#1069)
 _WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _CLOCK = re.compile(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", re.I)
 WHEN_HELP = ("a duration (30m, 3h, 2d), a time (17:30, 9am, 5:30pm), tomorrow or a weekday (mon, friday) with an "
@@ -229,6 +230,19 @@ def _clock_of(text):
 
 
 def parse_when(text, now=None, default=SNOOZE_DEFAULT):
+    """_parse_when, with a plain refusal for a value that is no text or a time past what a clock can show (#1069)."""
+    if text is not None and not isinstance(text, str):
+        raise ValueError("The return time must be text.")
+    try:
+        at = _parse_when(text, now, default)
+    except OverflowError:
+        at = None
+    if at is None or at.year >= dt.MAXYEAR:
+        raise ValueError("That return time is too far away.")
+    return at
+
+
+def _parse_when(text, now, default):
     """Issue #859: the human's return time for a snooze, as an aware UTC datetime. Empty -> now + default (one day).
     Takes 30m/3h/2d, a clock time (17:30, 9am; the next one to come), tomorrow [time], a weekday [time] (the next
     one after today, 9am without a time) or an ISO date and time with a zone. Raises ValueError for anything else."""
@@ -258,9 +272,10 @@ def parse_when(text, now=None, default=SNOOZE_DEFAULT):
         return dt.datetime.combine(local.date() + dt.timedelta(days=days), clock).astimezone().astimezone(dt.timezone.utc)
     clock = _clock_of(words)
     if clock:
-        at = dt.datetime.combine(local.date(), clock).astimezone()
-        if at <= now:
-            at = dt.datetime.combine(local.date() + dt.timedelta(days=1), clock).astimezone()
+        for days, fold in ((0, 0), (0, 1), (1, 0)):  # fold 1: the second 01:30 of the night the clocks go back
+            at = dt.datetime.combine(local.date() + dt.timedelta(days=days), clock.replace(fold=fold)).astimezone()
+            if at > now:
+                break
         return at.astimezone(dt.timezone.utc)
     try:
         return _clock(text.strip()[6:] if text.strip().lower().startswith("until ") else text)

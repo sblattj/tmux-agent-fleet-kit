@@ -73,6 +73,12 @@ class Matcher(unittest.TestCase):
         self.assertIsNotNone(d)
         self.assertFalse(d["countdown"])
 
+    def test_footer_as_2_1_358_writes_it(self):
+        """Issue #1071: `tab to amend \u00b7 esc to cancel`, lower case and the other way round. Captured in fullscreen."""
+        d = mesh.approval_dialog(fixture("2.1.358"))
+        self.assertEqual(d, {"reason": "Rule Bash(mkdir:*) from user settings says to ask. /permissions to update rules",
+                             "countdown": False})
+
     def test_quoted_dialog_above_an_input_box_is_not_the_dialog(self):
         rows = fixture("no-countdown").rstrip("\n").split("\n") + ["", "─" * 40, "❯ ", "─" * 40]
         self.assertIsNone(mesh.approval_dialog("\n".join(rows)))

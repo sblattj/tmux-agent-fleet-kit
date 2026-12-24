@@ -75,6 +75,7 @@ JOBS = {
     "calendar-forward": ("inbox", "calendar", "forward"),
     "kiro-usage": ("burn", "kiro", "record", "--if-older", "840"),
     "tick-hooks": ("tick", "--hooks-only"),
+    "idle-compact": ("idle-compact", "tick"),
 }
 TICK_HOOKS_EVERY = 120  # #787: a cron:15m wake lands at most 2 minutes late with nobody ticking
 # calendar job -> (its state file under calendar/, what a status line calls its runs). #1036
@@ -152,7 +153,7 @@ def interval(job):
         return scaled(300)
     if job == "kiro-usage":
         return scaled(900)
-    if job == "tick-hooks":
+    if job in ("tick-hooks", "idle-compact"):
         return scaled(TICK_HOOKS_EVERY)
     if job == "pr-new":
         return scaled(60 * _every_min())
@@ -167,10 +168,11 @@ def interval(job):
 
 def limit(job):
     """Seconds a run may take. A sync that starts a lane may need 900 s for each, a poll 180 s for each reopened lane,
-    the tick hooks 240 s for each parked desk their wake reopens plus the expiry check, register_renew and the relay."""
+    the tick hooks 240 s for each parked desk their wake reopens plus the expiry check, register_renew and the relay,
+    idle-compact one compact (its own bound is 600 s) and the looks around it."""
     return scaled({"pr-lanes": 3600, "pr-poll": 1800, "pr-new": 1800, "decisions": 600,
                    "calendar": 600, "calendar-forward": 600, "kiro-usage": 120,
-                   "tick-hooks": 1800}.get(job) or 300 * (_sources() + 1))
+                   "tick-hooks": 1800, "idle-compact": 1200}.get(job) or 300 * (_sources() + 1))
 
 
 # ---------------------------------------------------------------- locks: who runs
@@ -453,7 +455,17 @@ def poll_is_set_up():
     return os.path.exists(os.path.join(mesh.state_dir(), "watch.json"))
 
 
+def wanted(job):
+    """issue #1062: idle-compact exists only while roles.toml [idle_compact] names a role."""
+    if job != "idle-compact":
+        return True
+    import fleet_roles
+    return bool(fleet_roles.idle_compact_roles())
+
+
 def due(job, now):
+    if not wanted(job):
+        return False
     if job == "pr-poll" and not poll_is_set_up():
         return False
     rec = read(job + ".json")
@@ -589,6 +601,8 @@ def status():
         up = False
         why = "cannot check run.lock: %s" % e
     for job in JOBS:
+        if not wanted(job):
+            continue
         rec = read(job + ".json")
         jobs[job] = {"running": holder(job + ".lock") is not None, "startedAt": rec.get("startedAt"),
                      "endedAt": rec.get("endedAt"), "okAt": rec.get("okAt"), "result": rec.get("result"),

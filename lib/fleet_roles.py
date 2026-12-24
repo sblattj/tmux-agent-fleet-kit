@@ -59,6 +59,10 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
                                                  # (prefix + Ctrl+Z sends it), on a fleet tmux server of its own only
   artifact_tool = "on"                           # issue #976: off (kit default) | on: Claude lanes and desks load the
                                                  # Artifact tool (about 8k tokens a session); fleet artifact-tool writes it
+  tmux_mouse = "keep"                            # issue #1071: off (kit default) | on | keep: tmux's mouse option on a
+                                                 # fleet tmux server of its own; keep leaves it alone
+  claude_fullscreen = "off"                      # issue #1071: on (kit default) | off: Claude lanes and desks start in
+                                                 # Claude Code's fullscreen mode; off: as your own settings say
   tmux_rgb = "on"                                # issue #855: off (kit default) | on: 24-bit color for xterm-256color
                                                  # viewers (mosh, Blink): terminal-features xterm-256color:RGB, on a
                                                  # fleet tmux server of its own only
@@ -128,6 +132,12 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   repeats = 4            # issue #982: kit default 4; >= 3, 0 = off: the same call with the same result that many times
                          # in a row and no file change tells ROUTE and DECIDE; it never stops the lane
 
+  [idle_compact]         # issue #1062: compact a session once after it sat idle this long; a role not named is off
+  worker = "50m"         # all lanes (or a desk by its role, not recommended); 5m to 55m, or "off"
+
+  [idle_compact_min_context]  # the smallest context worth it, in tokens: a role, worker, or default
+  default = 100000       # kit default 100000; at least 10000
+
   [cli]
   desks = "claude"       # default CLI for the desks and, if worker is unset, lanes
   worker = "codex"       # optional override; --cli wins; --needs monitor forces Claude
@@ -172,7 +182,10 @@ KIT_MODEL = {"claude": "opus"}
 # timer; the cost-mode wake preset never names it, so the mode never turns its poll into event
 KIT_WAKE = {"inbox": "cron:15m"}
 TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli", "compact", "local_models", "cache", "burn",
-          "mcp_deny", "keep_tools", "compact_loop")
+          "mcp_deny", "keep_tools", "compact_loop", "idle_compact", "idle_compact_min_context")
+IDLE_COMPACT_LEAST = 300          # issue #1062: seconds; under it a lane between two messages would be compacted
+IDLE_COMPACT_MOST = 3300
+KIT_IDLE_COMPACT_CONTEXT = 100000 # tokens
 # issue #915: [burn], fleet burn's opt-in dollar estimate (off by default: tokens only). lib/fleet_burn.py reads it
 BURN_KEYS = ("dollars", "price_multiplier", "daily_cap_usd")
 KIT_BURN = {"dollars": False, "price_multiplier": 1.0, "daily_cap_usd": 0}
@@ -254,8 +267,8 @@ KIT_CLI = "claude"
 TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_context_tokens", "cost_cap",
        "cost_source", "night_desks", "night_lane_idle", "account_dialog", "limit_resume", "resume_dialog", "account_rollover",
        "account_rollover_at",
-       "deska_burn_pane", "deska_info_pane", "info_pieces_off", "tmux_prefix2", "tmux_ctrl_z", "tmux_rgb", "info_pane_tint",
-       "info_lane_order", "artifact_tool")
+       "deska_burn_pane", "deska_info_pane", "info_pieces_off", "tmux_prefix2", "tmux_ctrl_z", "tmux_rgb", "tmux_mouse",
+       "claude_fullscreen", "info_pane_tint", "info_lane_order", "artifact_tool")
 # issue #269: fleet night. These desks are never night desks (ROUTE runs the tick, DECIDE takes answers, AUTH sign-ins)
 NIGHT_NEVER = ("ROUTE", "DECIDE", "AUTH")
 # issue #587: OUTBOX, the 1.x night desk. The retired WATCH, LEARN and LISTEN were in it; INBOX runs through the night
@@ -280,7 +293,7 @@ KIT_TOP = {"cost_worker_top_model_min_complexity": 4, "cost_fresh_context_tokens
            "account_dialog": "off", "limit_resume": "off", "resume_dialog": "full", "account_rollover": "off",
            "account_rollover_at": 98, "deska_burn_pane": "off",
            "deska_info_pane": "off", "info_pieces_off": [], "tmux_prefix2": "`", "tmux_ctrl_z": "block",
-           "tmux_rgb": "off", "info_pane_tint": "#18202e", "info_lane_order": "working-first",
+           "tmux_rgb": "off", "tmux_mouse": "off", "claude_fullscreen": "on", "info_pane_tint": "#18202e", "info_lane_order": "working-first",
            "artifact_tool": "off"}
 # issue #726: info_pane_tint, the colours tmux takes for the info pane's focus background (lowercased; none is off)
 TINT_NAMES = tuple(b + c for b in ("", "bright") for c in ("black", "red", "green", "yellow", "blue", "magenta", "cyan",
@@ -493,7 +506,7 @@ def _validate_night_keys(top, s):
     resume_dialog; issue #644:
     deska_burn_pane (issue #659: deska_info_pane, its new name, and info_pieces_off); issue #647: tmux_prefix2; issue
     #796: tmux_ctrl_z; issue #855: tmux_rgb; issue #726: info_pane_tint; issue #898: info_lane_order;
-    issue #976: artifact_tool."""
+    issue #976: artifact_tool; issue #1071: tmux_mouse, claude_fullscreen."""
     k = "tmux_prefix2"
     if k in top:
         v, n = top[k]
@@ -511,6 +524,19 @@ def _validate_night_keys(top, s):
         v, n = top[k]
         if v not in ("on", "off"):
             raise RolesError(n, k, "on or off (Claude lanes and desks load the Artifact tool, or start without it)")
+        s[k] = v
+    k = "tmux_mouse"  # issue #1071
+    if k in top:
+        v, n = top[k]
+        if v not in ("on", "off", "keep"):
+            raise RolesError(n, k, "on, off or keep (tmux's mouse option on the fleet server; keep: the kit leaves it alone)")
+        s[k] = v
+    k = "claude_fullscreen"  # issue #1071
+    if k in top:
+        v, n = top[k]
+        if v not in ("on", "off"):
+            raise RolesError(n, k, "on or off (Claude lanes and desks start in Claude Code's fullscreen mode, or as your "
+                                   "own Claude settings say)")
         s[k] = v
     k = "tmux_rgb"  # issue #855
     if k in top:
@@ -770,6 +796,44 @@ def compact_loop_limit(settings=None, key="limit"):
     return (s.get("compact_loop") or {}).get(key, COMPACT_LOOP_KEYS[key][0])
 
 
+def _validate_idle_compact(doc, s):
+    """issue #1062: [idle_compact] ROLE = a duration from 5m to 55m, or "off"; [idle_compact_min_context] ROLE|default = tokens."""
+    if "idle_compact" in doc:
+        t = doc["idle_compact"]
+        _role_keys(t, "idle_compact", ROLES)
+        if "default" in t:  # each role is switched on by name
+            raise RolesError(t["default"][1], "idle_compact.default", "a role name (there is no default: name each role)")
+        for k, (v, n) in t.items():
+            if v != "off" and not IDLE_COMPACT_LEAST <= (duration_secs(v) or 0) <= IDLE_COMPACT_MOST:
+                raise RolesError(n, "idle_compact.%s" % k, "a duration from 5m to 55m (50m is a good one; a prompt cache is "
+                                 "gone after an hour at best, and a compact after that costs more than it saves) or \"off\"")
+        s["idle_compact"] = {k: v for k, (v, _) in t.items()}
+    if "idle_compact_min_context" in doc:
+        t = doc["idle_compact_min_context"]
+        _role_keys(t, "idle_compact_min_context", ROLES + ("default",))
+        for k, (v, n) in t.items():
+            if not _is_int(v) or v < COMPACT_MIN:
+                raise RolesError(n, "idle_compact_min_context.%s" % k, "a whole number of tokens, at least %d" % COMPACT_MIN)
+        s["idle_compact_min_context"] = {k: v for k, (v, _) in t.items()}
+
+
+def idle_compact(role, settings=None):
+    """issue #1062: (idle seconds, smallest context) for ROLE, or None: off. There is no kit default and no `default`
+    key for the time, so only a role the file names is ever compacted."""
+    s = load(warn=False)[0] if settings is None else settings
+    after = duration_secs((s.get("idle_compact") or {}).get(role) or "off")
+    if not after:
+        return None
+    least = s.get("idle_compact_min_context") or {}
+    return after, least.get(role, least.get("default", KIT_IDLE_COMPACT_CONTEXT))
+
+
+def idle_compact_roles(settings=None):
+    """The roles [idle_compact] turns on. Empty with no file, no table or only "off"."""
+    s = load(warn=False)[0] if settings is None else settings
+    return [r for r in (s.get("idle_compact") or {}) if idle_compact(r, s)]
+
+
 def compact_file_threshold(cli=None, settings=None):
     """The raw roles.toml value for CLI ([compact.CLI], else [compact]), uncapped, or None."""
     s = load()[0] if settings is None else settings
@@ -853,6 +917,7 @@ def validate(doc):
     _validate_local_models(doc, s)
     _validate_burn(doc, s)
     _validate_compact_loop(doc, s)
+    _validate_idle_compact(doc, s)
     if "wake" in doc:
         t = doc["wake"]
         _role_keys(t, "wake", ROLES)
@@ -1297,6 +1362,12 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, f
         return v, src, ("[compact.%s]" % cli if src == "file" and "threshold" in (s.get("compact.%s" % cli) or {})
                         else "[compact]" if src == "file" else "")
     role = (role or "worker").lower()
+    if setting in ("idle_compact", "idle_compact_min_context"):  # issue #1062
+        t = s.get(setting) or {}
+        if setting == "idle_compact":
+            return (t[role], "file", "") if role in t else ("off", "kit", "")
+        key = role if role in t else "default"
+        return (t[key], "file", "") if key in t else (KIT_IDLE_COMPACT_CONTEXT, "kit", "")
     if setting == "cache":  # issue #850: goal cacheTtl, then [cache] ROLE, then desks or worker, then auto
         g = goal_cache_ttl(goal)
         if g:
@@ -1360,7 +1431,7 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, f
 def resolve(setting, role=None, cli=None, settings=None, goal=None, mode=None):
     """(value, source): source is "file", "cost-mode" or "kit". value None means unset."""
     s = load()[0] if settings is None else settings
-    if setting in ("compact", "compact_loop"):
+    if setting in ("compact", "compact_loop", "idle_compact", "idle_compact_min_context"):
         return explain(setting, role, cli=cli, settings=s)[:2]
     role = (role or "worker").lower()
     if setting in ("model", "effort", "wake", "idle_park", "cache") or setting in KIT_TOP:
@@ -1434,6 +1505,8 @@ def show(settings=None, mode=None, cli=None):
     out["compactLoop"] = {"value": v, "source": src}
     v, src = resolve("compact_loop", "repeats", settings=s)
     out["compactLoop"]["repeats"] = {"value": v, "source": src}
+    if idle_compact_roles(s):  # issue #1062: nothing about it while it is off
+        out["idleCompact"] = {r: dict(zip(("afterSec", "minContext"), idle_compact(r, s))) for r in idle_compact_roles(s)}
     out["cacheWarnings"] = wake_cache_warnings(s, mode=mode, roles=[r["role"] for r in rows
                                                                      if r["role"] not in ("worker", "probe")
                                                                      and not r.get("retired")])
@@ -1587,6 +1660,8 @@ def main(argv):
         print("compact threshold: %s" % ", ".join(
             "%s %s (%s)" % (c, r["value"], r["source"]) for c, r in out["compact"].items()))
         print("compact loop limit: %s (%s)" % (out["compactLoop"]["value"] or "0, off", out["compactLoop"]["source"]))
+        for r, v in (out.get("idleCompact") or {}).items():
+            print("idle compact: %s after %dm idle from %d tokens (file)" % (r, v["afterSec"] // 60, v["minContext"]))
         cm = out["costMode"]
         print("cost mode: %s (%s; fleet cost-mode status)" % (
             "on, parts %s" % " ".join(cm["parts"]) if cm["on"] else "off",

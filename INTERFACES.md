@@ -202,6 +202,9 @@ desks/<DESK>.resume-prompt.txt  the resume prompt fleet desks restart passes whe
                        (issue #970): the re-arm prompt, when there is one, then the line to invoke the desk skill again
 compact-loop/<name>.json  the compaction-loop check's state for one lane (issue #975): {ident: "SID LAUNCH-EPOCH", seen | updated,
                        episode: {at, streak, context, point, window, first, stopped, how, told: [ROUTE, DECIDE]}}; .lock: one check at a time
+idle-compact/<name>.json  the last idle compact tried on one lane (issue #1062): {session_id, work (epoch of the last real work it
+                        was tried after), at, context, lastActive, quiet (until then the session's clock moved because of the
+                        compact), result, compacts: [[from, to], ...] (left out of the compaction-loop check)}; .lock: one run at a time
 log/fleet.log          one line per launch/exit/delivery
 wake.json              {"<NAME>": ISO of the last roles.toml cron wake, "_expiry_checked": ISO, "_expiry_set": [what is due and was woken for]} (issue #143,
                        lib/fleet_tick_hooks.py)
@@ -1287,7 +1290,8 @@ With `FLEET_SIDE` unset nothing changes. Helpers: `side_run()` -> `(id, parent)`
 ```
 fleet-goal new <goal.json> --goal "<text>" [--report-to NAME]   skeleton with goal, owner, reportTo, phases[], gates{}, mustNot[], nextAction, done[], openCalls[], decisions[], changelog[]
 fleet-goal condition <goal.json> [--report-to NAME] [--turns N]  prints a /goal condition (<= 4000 chars) that passes the fleet launch lint
-fleet-goal check <goal.json>     first line `OK` or `FAIL <path>: <why>`; exit 0/1
+fleet-goal check <goal.json>     first line `OK` or `FAIL <path>: <why>`; exit 0/1. After `OK`, one `NOT DONE: <id> is <status> and blocks <ids> ...`
+                                 line per open call that blocks a phase or gate; still exit 0
 fleet-goal wait <goal.json> [--on ROUTE|outside --reason "<what>" [--blocks ID,ID] [--resource KEY]]  `GOAL WAIT: <call ids> (only open calls remain)` (a pr-loop waiting on them: `GOAL WAIT: pr-loop KEY is waiting-on-them ...`) exit 0, else `NOT WAITING: <why>` exit 1 (also for a call the store has as `overtaken`, #384)
 fleet-goal would-wait <goal.json>  read-only: `WOULD WAIT: <call ids> (read-only: no wait was recorded)` exit 0, else `WOULD NOT WAIT: <why>` exit 1
 ```
@@ -2761,6 +2765,22 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   error}]}`. `blockedBy` reads the user's `settings.json` (`FLEET_CLAUDE_HOME`, `CLAUDE_CONFIG_DIR`, `~/.claude`) and the
   managed settings for `enableArtifact` false, env `CLAUDE_CODE_DISABLE_ARTIFACT` truthy or `permissions.deny` with
   `Artifact`; `lanes` is `off` with any. Read-only. Usage error: exit 2.
+- Claude fullscreen (#1071, bin/fleet): roles.toml top level `claude_fullscreen` = `on` (kit default) | `off`. On: every
+  tmux claude lane's `launch/<lane>.settings.json` env block has `CLAUDE_CODE_NO_FLICKER` `1`,
+  `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN` `0` and `CLAUDE_CODE_DISABLE_MOUSE` `0`; an `--env` of the same name wins and is
+  kept in launch.json. Off: none of the three. With the first two at those values and the start proof on,
+  `launch/<lane>.fs-start` (the launcher's pid) exists until the proof ends; while it does, that pid lives and the file
+  is under 15 minutes old, a Claude that exits with any code but 0, 129, 130
+  or 143 is started once more by the lane's script with `NO_FLICKER` `0` and `DISABLE_ALTERNATE_SCREEN` `1`, on the same
+  session (`--resume` when the transcript has a user or assistant row; one with neither is renamed to
+  `<sid>.jsonl.start-died` and `--session-id` used again), and
+  `<lane> fullscreen start died rc=N, starting on the normal screen` goes to log/fleet.log. The proof follows the new pid
+  into the roster and prints a WARN line on stderr. The proof ends with a check that Claude still runs after its first
+  frame; dead: FAIL, exit 1.
+- tmux mouse (#1071, lib/fleet_tmux_mouse.py `apply [--dry-run]`, `status`): roles.toml top level `tmux_mouse` = `off` (kit
+  default) | `on` | `keep`. `set-option -g mouse off|on` on the fleet's own server (`FLEET_TMUX_SOCKET`), by the launch that
+  starts the fleet session and by every `fleet desks up`. Without `FLEET_TMUX_SOCKET` or with `default` (shared default server), with `keep`, or with no
+  server running, nothing is set and `apply` says so. A failure is a WARN line, never a failed launch.
 - tmux RGB (#855, lib/fleet_tmux_rgb.py `apply [--dry-run] [--want on|off]`, `status`): roles.toml top level `tmux_rgb` =
   `off` (kit default) | `on`. `fleet desks up` runs `apply` after the Ctrl+Z step on every run. Only with
   `FLEET_TMUX_SOCKET`; without it (shared default server) nothing is set and `apply --want on` says so. On:
@@ -5290,6 +5310,7 @@ fleet schedule ensure            start unless it runs, was stopped or must wait 
 - One loop per state dir and one run per job at a time (flock). It starts again by itself after a crash and when the kit's code
   changed.
 - `pr-poll` starts once the round's sync has ended or has run for 60 s.
+- `idle-compact` (#1062) runs `fleet idle-compact tick` every 120 s, time limit 1200 s, and only exists (due, `status`) while roles.toml `[idle_compact]` names a time. `fleet-lifecycle compact-state NAME [base]` prints `{count, fails, why}`, the CLI's own compact records. `$FLEET_STATE/idle-compact/NAME.json` keeps the last try; its `back` is the context at the first model call after that compact. Env for tests: `FLEET_IDLE_COMPACT_POLL`, `FLEET_IDLE_COMPACT_WAIT` (600), `FLEET_IDLE_COMPACT_TAKE_BACK` (3).
 - `tick-hooks` (#787) runs `fleet tick --hooks-only` every 120 s, time limit 1800 s (240 s per parked desk its wake reopens). A box
   on an older kit gets it with no step of its own: the loop starts again on new kit code (`fleet update`, a pull) and reads the
   new job list.

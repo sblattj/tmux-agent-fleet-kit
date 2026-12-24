@@ -1227,6 +1227,18 @@ def probe_turn_last(e, own, launched):
     return NOW if NOW - out <= probe_limits()[1] else out
 
 
+def before_idle_compact(name, e, last):
+    """Issue #1062: LAST, or, when nothing but the kit's own idle compact moved it, what it was before that."""
+    try:
+        with open(os.path.join(STATE, "idle-compact", name + ".json")) as f:
+            d = json.load(f)
+        if d["session_id"] == e.get("session_id") and d["lastActive"] < last <= d["quiet"]:
+            return d["lastActive"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return last
+
+
 def facts(name, e, act):
     pane = e.get("pane") or ""
     alive = acp_alive(name) if e.get("transport") == "acp" else pane_is_live(name, e, act)
@@ -1237,7 +1249,7 @@ def facts(name, e, act):
     launched = max(to_epoch(e.get("at")), to_epoch(e.get("resumedAt")))
     un, young = inbox(name, e)  # before the turn: a line read by now has its turn open, or done, by the next line
     own, turn = own_activity(name, e, launched)
-    last = max(to_epoch(e.get("lastActive")), own)
+    last = max(to_epoch(e.get("lastActive")), before_idle_compact(name, e, own))
     midturn = turn if alive or e.get("cli") == "opencode" else False  # an OpenCode server answers for itself just now
     if not alive:
         turn = False
@@ -1316,6 +1328,9 @@ def cmd_all_facts(args):
             f["paneAlive"] = state in (po.OWN, po.PANELESS)
         fs.append(f)
         f["shell"] = bool(f["paneAlive"] and f["cli"] == "claude" and claude_bg_shell(f.get("session_id")))
+        if args == ["files"]:  # issue #1062: for fleet idle-compact only, which reads the transcripts
+            find = {"claude": claude_file, "codex": codex_file, "kiro": kiro_msgs, "agy": agy_file}.get(f["cli"])
+            f["file"] = find(f["session_id"]) if find and f.get("session_id") else None
     print(json.dumps(fs))
 
 
@@ -2404,6 +2419,8 @@ def compact_failures(e, base=False):
                 n += 1
                 err = i.get("error")
                 why = "compaction %s" % ((err.get("name") or "error") if isinstance(err, dict) else err)
+    if cli == "claude":
+        n *= 1000  # issue #1071: in fullscreen old rows scroll out of reach, and must not hide a new transcript record
     pat, pane = COMPACT_FAIL_PANE.get(cli), e.get("pane")
     if pat and pane:
         rc, out = tm("capture-pane", "-p", "-J", "-S", "-", "-t", pane)
@@ -2419,6 +2436,13 @@ def compact_failures(e, base=False):
 
 def cmd_compactcount(args):
     print(compact_count(load_roster().get(args[0]) or {}))
+
+
+def cmd_compactstate(args):
+    """Issue #1062: what park reads before and after its /compact, as one JSON line for lib/fleet_idle_compact.py."""
+    e = load_roster().get(args[0]) or {}
+    n, why = compact_failures(e, base=args[1:2] == ["base"])
+    print(json.dumps({"count": compact_count(e), "fails": n, "why": why[:200]}))
 
 
 def cmd_compactfails(args):
@@ -2582,7 +2606,7 @@ if __name__ == "__main__":
             print(goal_state(json.load(f)[sys.argv[2]])[0])
         sys.exit()
     {"tick": cmd_tick, "tick-hooks": cmd_tick_hooks, "facts": cmd_facts, "all-facts": cmd_all_facts, "scan": cmd_scan, "handoff": cmd_handoff,
-     "compactcount": cmd_compactcount, "compactfails": cmd_compactfails, "restoreplan": cmd_restoreplan, "ctxtokens": cmd_ctxtokens, "goalwait": cmd_goalwait,
+     "compactcount": cmd_compactcount, "compactfails": cmd_compactfails, "compactstate": cmd_compactstate, "restoreplan": cmd_restoreplan, "ctxtokens": cmd_ctxtokens, "goalwait": cmd_goalwait,
      "swapped": cmd_swapped, "acctstale": cmd_acctstale}[sys.argv[1]](sys.argv[2:])
 PY
 
@@ -2825,7 +2849,7 @@ cmd_park() {
       res=$(python3 "$HERE/../lib/fleet_mesh.py" type "$pane" /compact "$cli" 2>&1) \
         || die "can't type /compact into $name (${res:-no detail}); not parked, try again once its input box is clear (fleet park $name --no-compact parks without the compact)"
     fi
-    flog "$name compact requested (finished compactions before: $before, failed before: ${fbefore%%$'\t'*})"
+    flog "$name compact requested (finished compactions before: $before, failed before: $((${fbefore%%$'\t'*} / 1000 + ${fbefore%%$'\t'*} % 1000)))"
     # issue #604: each read checks the finished-compaction record first, then a failure the CLI itself reports (its
     # transcript, or a new line on its pane: Kiro writes nothing else), so a refused compact fails now, not after the bound
     poll 'compact_settled "$name"' "$COMPACT_WAIT" "$COMPACT_POLL" \
@@ -3693,7 +3717,8 @@ case $sub in
   forget) cmd_forget "$@" ;;
   retire) cmd_retire "$@" ;;
   restore) cmd_restore "$@" ;;
-  all-facts) need python3; pyh all-facts ;;  # issue #1053: internal to fleet pause, read-only
+  all-facts) need python3; pyh all-facts "$@" ;;  # issue #1053: internal to fleet pause, read-only
+  compact-state) need python3; pyh compactstate "$@" ;;  # issue #1062: internal to fleet idle-compact, read-only
   -h|--help|help) usage ;;
   *) usage ;;
 esac

@@ -18,7 +18,8 @@ old_line	old_phrase	to_file	phrase	why
 11	A finished goal needs no GOAL WAIT or GOAL HALT line	rules/AGENTS.fleet.md	No GOAL WAIT or GOAL HALT line is needed	said by the shared rules
 11	Only print a gate line that is true	roles/worker.md	Only print a gate line that is true	kept
 11	ROUTE decides whether to park you	roles/worker.md	ROUTE decides whether to park you	kept
-11	then end the turn with a line saying the report is sent and the check and gate lines printed	roles/worker.md	Then end the turn with a line saying the report is sent and the check and gate lines printed, and stop	kept
+11	then end the turn with a line saying the report is sent and the check and gate lines printed	roles/worker.md	Then end the turn with a line saying the report is sent and the check and gate lines printed.	kept
+11	Then stop; ROUTE decides whether to park you.	roles/worker.md	Then stop; ROUTE decides whether to park you.	kept
 12	tell ROUTE you are there, then end the turn with `fleet-goal wait <goal.json> --on ROUTE --reason "PUBLISH GO"`	roles/worker.md	tell ROUTE you are there, then end the turn with `fleet-goal wait <goal.json> --on ROUTE --reason "PUBLISH GO"`	kept
 12	only ROUTE's message re-arms your goal, and you mark the hold answered when ROUTE says go	roles/worker.md	only a message from ROUTE re-arms your goal, and mark the hold answered only when ROUTE says go	kept
 12	Run `fleet-goal wait` only on your own goal file	roles/worker.md	Run `fleet-goal wait` only on your own goal file	kept
