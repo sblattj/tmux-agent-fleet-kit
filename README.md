@@ -892,7 +892,8 @@ With [idle compaction](#idle-compaction) on for the same role, a session that is
 **What was measured (#1076), and what only follows from it:**
 
 - Measured, in 28 days of one machine's transcripts, with the same model and Claude version and no ping: after 55 to 60 quiet minutes 90 of 91 conversations still had their cache, after 62 to 120 minutes 1 of 328.
-- Measured, on real sessions: a ping read the whole conversation from the cache, and a message 70 minutes after the last turn, with one ping at 50, did too.
+- Measured, on real sessions: each ping read the whole conversation from the cache and wrote about 2,300 tokens. A message 70 minutes after the last turn, with one ping at 50, read it too (3 of 3 runs).
+- Measured, the same message with no ping: 2 of 4 had lost the cache and wrote the whole conversation again, 2 still had it. So a cache can outlive the hour for a while, and a ping then saved nothing.
 - Follows: that a longer row of pings, up to the most you set, carries the cache on in the same way.
 - Tested against a stand-in for Claude only: the skip after another account signed in.
 
