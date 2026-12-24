@@ -443,7 +443,9 @@ echo "time $(date +%%s.%%N)"''' % (SPACE, SPACE), what="status")
         return dict((ln.split(" ", 1) + [""])[:2] for ln in out.split("\n") if ln)
 
     def ready(self):
+        asked = time.time()
         s = self.state()
+        answered = time.time()
         if s.get("claude") != self.plan.p["claude"]:
             raise Stop("%s has Claude Code %r, the plan says %s" % (self.name, s.get("claude"), self.plan.p["claude"]))
         if s.get("kit") != self.kit_id():
@@ -452,7 +454,8 @@ echo "time $(date +%%s.%%N)"''' % (SPACE, SPACE), what="status")
             raise Stop("the kit in %s is not as it was installed: run kit" % self.name)
         if s.get("signed") == "1":
             raise Stop("Claude Code in %s is not signed in" % self.name)
-        off = abs(float(s["time"]) - time.time())
+        said = float(s["time"])  # at some moment of the call: a slow call is no wrong clock
+        off = max(asked - said, said - answered, 0)
         if off > 2:
             raise Stop("%s's clock is %.0f s off" % (self.name, off))
         return s

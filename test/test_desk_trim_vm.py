@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -365,6 +366,23 @@ class Host(unittest.TestCase):
         self.assertEqual((rep["missing"], rep["same"]), ({"auth-one": "2 of 5"}, False))
         self.assertEqual(rep["desks"]["auth"]["verdict"], "not finished")
         self.assertIn("NOT FINISHED", out)
+
+    def test_a_slow_status_call_is_no_wrong_clock(self):
+        import desk_trim_vm as V
+        m = object.__new__(V.Machine)
+        m.name, m.plan, m.kit_id = "q", mock.Mock(p={"claude": "1"}), lambda: "k"
+        now = [1000.0]
+
+        def state(said):
+            now[0] += 9  # the call takes 9 s
+            return {"claude": "1", "kit": "k", "tree": "t", "base": "t", "time": str(said)}
+        with mock.patch.object(V.time, "time", lambda: now[0]):
+            m.state = lambda: state(now[0] + 1)
+            m.ready()
+            for off in (-3, 12):
+                m.state = lambda off=off: state(now[0] + off)
+                with self.assertRaisesRegex(V.Stop, "clock is 3 s off"):
+                    m.ready()
 
     def test_no_round_starts_on_a_busy_computer(self):
         self.up()
