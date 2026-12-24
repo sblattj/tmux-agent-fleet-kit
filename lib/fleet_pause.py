@@ -159,8 +159,11 @@ def age(at):
 
 
 def start_of(pid):
-    """When pid started, as ps prints it: a pid reused after a restart has another one."""
-    return " ".join(rh._ps(pid, "lstart=").split())
+    """When pid started, as ps prints it: a pid reused after a restart has another one. One process writes it and another
+    compares it, so neither's own language or time zone may show in it."""
+    env = dict(os.environ, LC_ALL="C")
+    env.pop("TZ", None)
+    return " ".join(rh._ps(pid, "lstart=", env).split())
 
 
 def is_runner(d):

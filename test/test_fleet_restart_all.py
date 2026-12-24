@@ -1134,6 +1134,15 @@ class Run(unittest.TestCase):
         ra.desk(mesh, rec, "X", time.monotonic() + 5, [])  # the lock is free again
         call.assert_called_once()
 
+    def test_a_run_is_seen_from_another_language_and_time_zone(self):
+        import fleet_pause as fp
+        seen = set()
+        for lang, zone in (("C", "UTC"), ("de_DE.UTF-8", "Asia/Tokyo"), ("en_GB.UTF-8", "America/New_York")):
+            with mock.patch.dict(os.environ, {"LC_ALL": lang, "TZ": zone}):
+                seen.add(fp.start_of(os.getpid()))
+        self.assertEqual(len(seen), 1, seen)
+        self.assertNotEqual(seen, {""})
+
     def test_every_kind_of_work_that_may_be_cut_is_told(self):
         import fleet_restart as fr
         self.assertEqual({"turn", "background", "publish", "typed", "dialog", "unknown", "release-gate", "goal-rearm", "side",
