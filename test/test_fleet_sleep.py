@@ -25,6 +25,7 @@ import fleet_restart as fr  # noqa: E402
 import fleet_sleep as fs  # noqa: E402
 import fleet_sleep_timer as timer  # noqa: E402
 import fleet_sleep_words as fsw  # noqa: E402
+import fleet_wake_fails as fails  # noqa: E402
 
 FLEET = os.path.join(KIT, "bin", "fleet")
 
@@ -1054,6 +1055,24 @@ class Rerun(Sleep):
                 sid = self.record()["id"]
                 self.wait(lambda: (self.last() or {}).get("id") == sid and self.pause() is None, "the timed wake", 60)
                 self.assertEqual(("the timer", []), (self.last()["wake"]["by"], self.typed(f)))
+
+    def test_killed_right_after_the_pause_its_time_is_known_and_a_late_wake_is_said(self):
+        self.ready("ok-lane")
+        self.assertEqual(9, self.fleet("sleep", "--until", iso(time.time() + 2), FLEET_SLEEP_DIE_AFTER="paused")[0] % 256)
+        self.assertEqual((fs.WHY, self.pause()["id"]), (self.pause()["reason"], (self.record() or {}).get("pauseId")))
+        with mock.patch.object(fails, "LATE", 0):
+            self.wait(lambda: "WAKE LATE, run: fleet wake" in (fp.wake_line() or ""), "the line that says it")
+        self.assertEqual(0, self.fleet("wake")[0])
+        self.assertEqual((None, None), (self.pause(), self.record()))
+
+    def test_killed_right_before_the_pause_nothing_is_held_and_the_next_sleep_goes_on(self):
+        self.ready("ok-lane")
+        self.assertEqual(9, self.fleet("sleep", "--until", "8h", FLEET_SLEEP_DIE_AFTER="recorded")[0] % 256)
+        self.assertEqual((None, None), (self.pause(), fs.asleep()))
+        self.assertIsNone(fp.wake_line())
+        code, out = self.fleet("sleep", "--wait", "30s")
+        self.assertEqual((0, None), (code, self.record().get("until")), out)
+        self.assertEqual(0, self.fleet("wake")[0])
 
     def test_a_sleep_after_a_wake_that_was_cut_short_changes_nothing(self):
         f = self.ready("ok-lane")

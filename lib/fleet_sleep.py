@@ -596,16 +596,26 @@ def print_list(rec):
     return 0
 
 
+def fresh(pause_id):
+    return {"id": uuid.uuid4().hex[:12], "at": fp.stamp(), "since": time.time(), "by": fp.who(), "pauseId": pause_id,
+            "state": "sleeping", "lanes": {}}
+
+
 def begin(a, me):
     """The pause and the record, or the ones a killed run left. Returns the record, which still lists no new lane."""
     cut = "FAIL a fleet wake is at work or was cut short: fleet wake finishes it first"
-    rec, runner = read_record(), {"pid": os.getpid(), "start": fp.start_of(os.getpid())}
+    rec, runner, pid = read_record(), {"pid": os.getpid(), "start": fp.start_of(os.getpid())}, None
     if rec and rec.get("state") == "waking":
         raise SystemExit(cut)
     if rec and is_ours(rec, fp.read()) and gone(rec)[1]:
         raise SystemExit("FAIL the lanes of this sleep are gone (a computer restart?): fleet wake brings them back first. "
                          "Nothing was changed")
-    d, new = fp.begin(WHY, a.wait)
+    if rec is None and fp.read() is None:  # first: a run killed right after the pause leaves no fleet that nothing wakes
+        pid = uuid.uuid4().hex
+        save(dict(fresh(pid), **({"until": a.until} if a.until else {})))
+        step("recorded")
+    d, new = fp.begin(WHY, a.wait, pid)
+    step("paused")
     with fp.held_lock():  # fleet wake changes the phase under this lock too, and waits for this run to end
         d = fp.read()
         if d is None or d.get("phase") == "waking":
@@ -617,7 +627,7 @@ def begin(a, me):
         close_stale(rec)
         rec = None
     if rec is None:
-        rec = {"id": uuid.uuid4().hex[:12], "at": fp.stamp(), "since": time.time(), "by": fp.who(), "pauseId": d["id"], "lanes": {}}
+        rec = fresh(d["id"])
         if not new and d.get("reason") != WHY:
             say("the fleet was paused already (%s): the wake ends that pause too" % fp.describe(d))
     rec.update(state="sleeping", caller=me, stopWakers=a.stop_wakers or bool(rec.get("stopWakers")))

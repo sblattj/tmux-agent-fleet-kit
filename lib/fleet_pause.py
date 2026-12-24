@@ -794,15 +794,15 @@ def who():
     return os.environ.get("FLEET_NAME") or os.environ.get("FLEET_ROLE") or "human"
 
 
-def begin(why="", wait=0):
-    """Write the pause, or keep the one there is. Returns (the pause, new)."""
+def begin(why="", wait=0, pid=None):
+    """Write the pause (under the id PID, for a caller that noted it first), or keep the one there is. Returns (it, new)."""
     with held_lock():
         d = read()
         if d is not None and not d.get("damaged"):
             return d, False
         if d is not None:  # it held the fleet all the same; now it has a time and a name again
             _aside()
-        d = {"on": True, "id": uuid.uuid4().hex, "since": stamp(), "by": who(), "reason": " ".join(str(why or "").split())[:300],
+        d = {"on": True, "id": pid or uuid.uuid4().hex, "since": stamp(), "by": who(), "reason": " ".join(str(why or "").split())[:300],
              "waitSecs": wait, "phase": "draining", "told": []}
         write(d)
     _log("pause", reason=d["reason"])
