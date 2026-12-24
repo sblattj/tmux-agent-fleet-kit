@@ -42,7 +42,7 @@ import { sameTopic } from "../calls/SnoozeUntil";
 import { putOff } from "../calls/putOff";
 import { errorNote } from "../compose/errorNote";
 import { dotState } from "../shell/status";
-import { BottomBar } from "./BottomBar";
+import { BottomBar, type Hint } from "./BottomBar";
 import { areaName, areaOf, filtering, matches, matchesSnoozed, NO_FILTER, sections, type Filter } from "./callFacts";
 import { askBatch, Batch, type BatchAsk, batchTrouble } from "./centre/Batch";
 import { CHANGED_MS, type OpenCallKeys } from "./centre/OpenCall";
@@ -143,6 +143,9 @@ function goneItem(last: Item): Item {
   return last.kind === "draft" ? { ...last, gone: true } : last;
 }
 
+/** not typed yet, or being typed: how it ends is still open */
+const leaving = (e: AnswerEntry | null | undefined): boolean => e?.state === "waiting" || e?.state === "sending";
+
 export function Home(p: HomeProps): JSX.Element {
   const { api } = p;
   const burn = useRoute(() => api.burn(), BURN_MS);
@@ -170,6 +173,7 @@ export function Home(p: HomeProps): JSX.Element {
   const ledger = useLedger(api, true, reload);
   const [act, setAct] = useState<Act | null>(null);
   const [acted, setActed] = useState(0);
+  const undoAtFoot = useRef(false);
   const did = (a: Act) => {
     setAct(a);
     setActed((n) => n + 1);
@@ -219,7 +223,10 @@ export function Home(p: HomeProps): JSX.Element {
     chat.reload();
     // An open call covers the chat, and DECIDE may take a while: without this line the words just vanish from the box.
     const said = text.replace(/\s+/g, " ").trim();
-    did({ text: `Typed into DECIDE: ${said.length > 90 ? said.slice(0, 89).trimEnd() + "…" : said || "a picture"}` });
+    const line = `Typed into DECIDE: ${said.length > 90 ? said.slice(0, 89).trimEnd() + "…" : said || "a picture"}`;
+    // Never in the place of an Undo that still holds: beside it then.
+    if (undoAtFoot.current) setHint({ text: line, good: true });
+    else did({ text: line });
     return r;
   };
 
@@ -345,7 +352,7 @@ export function Home(p: HomeProps): JSX.Element {
       else if (e && (r.state === "typed" || r.state === "recorded")) change(e);
       else {
         did({ entry: id }); // it may still turn out as not sent: the foot follows what the hub says
-        if (r.state === "sending") setHint("It is being typed right now, so it can't be taken back.");
+        if (r.state === "sending") setHint({ text: "It is being typed right now, so it can't be taken back.", entry: id });
       }
     } catch (x) {
       const why = surelyFailed(x) ? "The hub did not take it back" : "The hub did not reply to Undo, so it may or may not be taken back";
@@ -479,6 +486,7 @@ export function Home(p: HomeProps): JSX.Element {
   const actEntry = act && "entry" in act ? ledger.entries.find((e) => e.id === act.entry) : undefined;
   const local = act && "text" in act ? act : null;
   const barEntry = local ? null : (actEntry ?? waiting[0] ?? null);
+  undoAtFoot.current = !!local?.undo || leaving(barEntry);
   const more = waiting.filter((e) => e !== barEntry).length;
   const undoLast = (): boolean => {
     if (local?.undo) local.undo();
@@ -583,13 +591,16 @@ export function Home(p: HomeProps): JSX.Element {
     p.onOpenTab(desks.includes(name) ? "cmd" : "lane:" + name);
   };
 
-  const [hint, setHint] = useState<string | null>(null);
+  const [hint, setHint] = useState<Hint | null>(null);
   useEffect(() => {
     if (!hint) return;
     const t = setTimeout(() => setHint(null), 5000);
     return () => clearTimeout(t);
   }, [hint]);
-  const clicks = useStillClicks(root, () => setHint("The page moved under the mouse just then, so that click did nothing. Click again."));
+  const clicks = useStillClicks(root, () => setHint({ text: "The page moved under the mouse just then, so that click did nothing. Click again." }));
+
+  const shownNow = useRef(shown);
+  shownNow.current = shown;
 
   const midOpen = shown || batch !== null;
   return (
@@ -669,8 +680,8 @@ export function Home(p: HomeProps): JSX.Element {
                         await toHub(go.map(({ call, letter }) => ({ id: call.id, letter, version: call.version!, sawStale: false })));
                       } catch (e) {
                         if (isUnsure(e) || !surelyFailed(e)) doubtAnswers(go);
-                        // Closed while it was being sent: nothing else on the page would say it.
-                        if (!here()) did({ text: `${go.map((g) => g.call.id).join(", ")}: ${batchTrouble(e)}`, error: true });
+                        // Closed or covered while it was being sent: nothing else on the page would say it.
+                        if (!here() || shownNow.current) did({ text: `${go.map((g) => g.call.id).join(", ")}: ${batchTrouble(e)}`, error: true });
                         throw e;
                       }
                       if (here()) {
@@ -768,7 +779,7 @@ export function Home(p: HomeProps): JSX.Element {
           leavesAt={barEntry ? ledger.leavesAt(barEntry) : null}
           more={more}
           local={local}
-          hint={hint}
+          hint={hint?.entry && !leaving(ledger.entries.find((x) => x.id === hint.entry)) ? null : hint}
           noWait={ledger.on === false}
           trouble={ledger.on ? ledger.error : null}
           onUndo={(id) => void undo(id)}

@@ -23,9 +23,11 @@ interface Spot {
   movedAt: number;
 }
 
-/** null: nobody can see it. What another view covers is inert and keeps its size. */
+/** null: nobody can reach it. What another view or a dialog covers keeps its size. */
 function place(el: Element): Omit<Spot, "movedAt"> | null {
   if (el.closest("[inert]")) return null;
+  const over = document.querySelector("[aria-modal=true]");
+  if (over && !over.contains(el)) return null;
   const r = el.getBoundingClientRect();
   if (!r.width && !r.height) return null;
   let left = 0;

@@ -304,6 +304,23 @@ describe("a call of the chat that another view covers", () => {
     await wait(50);
   };
 
+  test("nor does the second click on a dialog's Cancel answer the call under the dialog", async () => {
+    const t = await chat();
+    fireEvent.click(opener("Q901"), { detail: 1 });
+    await wait(STILL_MS + 200);
+    key("s");
+    const cancel = await screen.findByRole("button", { name: /^Cancel/ });
+    await wait(STILL_MS + 200);
+    fireEvent.click(cancel, { detail: 1 });
+    await waitFor(() => expect(document.querySelector("[aria-modal=true]")).toBeNull());
+    fireEvent.click(document.querySelector(".oc-option")!, { detail: 2 });
+    await wait(50);
+    expect(t.sent()).toEqual([]);
+    await wait(STILL_MS + 200);
+    fireEvent.click(document.querySelector(".oc-option")!, { detail: 1 });
+    await waitFor(() => expect(t.sent()).toEqual([["Q901"]]));
+  }, 15000);
+
   test("the second click of a double-click on Cancel, on Answer 2 and on Close does not answer it; a click a moment later does", async () => {
     const t = await chat();
     const review = async () => {
@@ -334,6 +351,23 @@ describe("a call of the chat that another view covers", () => {
   }, 20000);
 });
 
+test("words to DECIDE whose reply comes after an answer do not take its Undo off the foot: one u still takes it back", async () => {
+  let typed = () => {};
+  const t = await start({}, { input: () => new Promise((ok) => (typed = () => ok({ ok: true, typed: "x" } as never))) });
+  await openIt();
+  fireEvent.change(box(), { target: { value: "What does it cost?" } });
+  fireEvent.click(screen.getByRole("button", { name: /Ask DECIDE|Send/ }), { detail: 0 });
+  await wait(50);
+  box().blur();
+  fireEvent.click(document.querySelector(".oc-option")!, { detail: 0 });
+  await waitFor(() => expect(bar().textContent).toContain("Goes to DECIDE"));
+  await act(async () => typed());
+  await waitFor(() => expect(bar().textContent).toContain("Typed into DECIDE: What does it cost?"));
+  expect(bar().textContent).toContain("Goes to DECIDE");
+  key("u");
+  await waitFor(() => expect(t.wrote("undoAnswer")).toEqual([["e1"]]));
+});
+
 test("Undo while the answer is being typed: never called gone, since it may still turn out as not sent", async () => {
   const t = await start({}, { undoAnswer: async () => ({ ok: true, undone: false, state: "sending" }) });
   await openIt();
@@ -345,6 +379,21 @@ test("Undo while the answer is being typed: never called gone, since it may stil
   expect(box().value).toBe("");
   t.h.entries = t.h.entries.map((e) => ({ ...e, state: "not-sent" as const, leavesIn: null, reason: "DECIDE is busy." }));
   await waitFor(() => expect(bar().textContent).toContain("DECIDE is busy."), { timeout: 5000 });
+  expect(bar().textContent).not.toContain("being typed right now");
+}, 10000);
+
+test("a review covered by a call while it is being sent: a refusal shows at the foot", async () => {
+  let no = (_: unknown) => {};
+  await start({}, { putAnswer: () => new Promise((_ok, bad) => (no = bad)) }, true);
+  for (const id of ["Q901", "Q902"]) fireEvent.click(screen.getByRole("checkbox", { name: `Tick ${id}` }));
+  fireEvent.click(screen.getByRole("button", { name: "Take their recs" }), { detail: 0 });
+  await wait(700);
+  fireEvent.click(document.querySelector(".batch-foot .btn-main")!, { detail: 0 });
+  await waitFor(() => expect(document.querySelector(".batch-foot .btn-main")!.textContent).toBe("Sending..."));
+  fireEvent.click(opener("Q903"), { detail: 0 });
+  await waitFor(() => expect(document.querySelector(".oc-option")).not.toBeNull());
+  await act(async () => no(new ApiError(409, "not_in_a_batch", "Nothing was sent. Q901 is out of date.")));
+  await waitFor(() => expect(bar().textContent).toContain("Q901 is out of date"));
 }, 10000);
 
 test("a review closed while it is being sent: a refusal shows at the foot, and a review opened since then stays", async () => {

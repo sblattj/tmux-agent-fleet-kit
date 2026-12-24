@@ -8,6 +8,9 @@ import { needsEye } from "./ledger";
 
 export const NO_WAIT = "This hub sends an answer at once: it has no wait and no Undo. Update the fleet kit and restart fleet ui.";
 
+/** `entry`: true only until that answer has ended */
+export type Hint = { text: string; good?: boolean; entry?: string };
+
 export function BottomBar(p: {
   entry: AnswerEntry | null;
   leavesAt: number | null;
@@ -16,8 +19,8 @@ export function BottomBar(p: {
   /** a snooze or a call brought back, when that came last */
   local: { text: string; error?: boolean; undo?: () => void } | null;
   noWait: boolean;
-  /** a click that was not taken, for a moment */
-  hint?: string | null;
+  /** beside the line, for a moment: a click that was not taken, or words that went while an Undo stands here */
+  hint?: Hint | null;
   /** the hub could not be asked about the answers */
   trouble: string | null;
   onUndo(id: string): void;
@@ -45,7 +48,7 @@ export function BottomBar(p: {
           Change it
         </button>
       )}
-      {p.hint && <span className="item-warn" role="status">{p.hint}</span>}
+      {p.hint && <span className={p.hint.good ? "muted" : "item-warn"} role="status">{p.hint.text}</span>}
       {local?.undo && (
         <button type="button" className="btn" onClick={local.undo}>
           Undo <kbd>u</kbd>
