@@ -103,7 +103,9 @@ def choose_slots(saved, eligible, blocked, fill=True, now=None):
     During a release push (cards marked "release") and only on a redraw that fills slots, release calls and calls due
     within 30 minutes rank first. A release call no empty slot can take frees a slot held by another call (the later
     slot first; a call due within 30 minutes keeps its slot), and only a release call fills that slot. Answer checks
-    never fill, so they see the shown slots."""
+    never fill, so they see the shown slots.
+
+    A held card (out of date by time alone, its asker parked: #1073) gives its slot to any fresh call waiting."""
     slots = [None] * SLOTS
     for i, cid in enumerate(saved[:SLOTS]):
         if isinstance(cid, str) and cid in eligible and cid not in slots:
@@ -113,8 +115,8 @@ def choose_slots(saved, eligible, blocked, fill=True, now=None):
         return slots
 
     push = any("release" in card for card in eligible.values())
-    first = {cid for cid, card in eligible.items() if card.get("release") or
-             (stale.parse_iso(card["dueAt"]) or LAST) <= (now or stale.utcnow()) + URGENT} if push else set()
+    first = {cid for cid, card in eligible.items() if card.get("release") or (not card.get("stale") and
+             (stale.parse_iso(card["dueAt"]) or LAST) <= (now or stale.utcnow()) + URGENT)} if push else set()
 
     def rank(cid):
         card = eligible[cid]
@@ -123,6 +125,10 @@ def choose_slots(saved, eligible, blocked, fill=True, now=None):
 
     waiting = sorted((cid for cid in eligible if cid not in slots), key=rank)
     slots = [cid if cid else (waiting.pop(0) if waiting else None) for cid in slots]
+    held = [i for i in reversed(range(SLOTS)) if slots[i] and eligible[slots[i]].get("stale")]
+    for i, cid in zip(held, [cid for cid in waiting if not eligible[cid].get("stale")]):
+        slots[i] = cid
+        waiting.remove(cid)
     if push:
         # Empty slots fill first. Each release call still waiting then frees one slot (the later slot first; a call due
         # within 30 minutes keeps its slot), and only a release call takes a freed slot.
@@ -586,6 +592,7 @@ def show(width=None, receipt=False):
         if receipt:
             screen = render_view(slots, cards, rows, legacy_open, warnings, width, hidden, height, now, displayed)
             state["displayed"] = displayed
+        issued = state["issued"] = receipt_for(slots, rows, cards, state) if receipt and any(slots) else None
         if writable and (receipt or checked or slots != saved and (any(slots) or saved)):
             try:
                 mesh._atomic_write(path, json.dumps(state) + "\n")
@@ -603,8 +610,8 @@ def show(width=None, receipt=False):
         print(screen)
         if drafts:
             print(drafts)
-        if receipt and any(slots):
-            print("View receipt: " + receipt_for(slots, rows, cards, state))
+        if issued:
+            print("View receipt: " + issued)
         if lesson and lesson["receipt"]:
             print("Card receipt: " + lesson["receipt"])
     if receipt and fleet_call_labels.reached_human():
@@ -708,13 +715,16 @@ def keep_refused(picks):
                                 False)
 
 
-def named_picks(letter, target, targets):
-    """{id: letter} an answer line names; a bare letter is an answer to every call on the cards."""
+def named_picks(letter, shown, target, targets):
+    """{id: letter} an answer line names; a bare letter is an answer to every call on the cards it was typed at."""
     if targets is not None:
         return dict(targets)
     if target is None:
         with queue_lock() as path:
-            return {cid: letter for cid in saved_slots(queue_state(path)) if cid}
+            state = queue_state(path)
+        if not shown or state.get("issued") != shown:  # the cards were redrawn since: which call it meant is unknown
+            return {}
+        return {cid: letter for cid in saved_slots(state) if cid}
     return {target: letter}
 
 
@@ -723,7 +733,7 @@ def answer(letter, shown, target=None, targets=None):
         return _answer(letter, shown, target, targets)
     except Changed as exc:
         if not getattr(exc, "kept", False):
-            keep_refused(named_picks(letter, target, targets))
+            keep_refused(named_picks(letter, shown, target, targets))
         raise
 
 

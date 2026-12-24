@@ -1755,8 +1755,9 @@ def _ask_rechecks(batch, out, desk):
 
     for item in plan:  # written under the intake lock, so another intake doesn't ask again while this one sends
         for _, r, _ in item["send"]:
-            if item["asker"]:
-                log(r, item["asker"], sending=True)
+            if item["asker"]:  # with its change, so ask_held doesn't tell the same one meanwhile
+                sig = item["changed"][r["id"]]
+                log(r, item["asker"], sending=True, **({"changed": sig} if sig else {}))
 
     def one(item):
         asker, lane, send = item["asker"], item["lane"], item["send"]

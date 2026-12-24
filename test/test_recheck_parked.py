@@ -1,6 +1,8 @@
 """A recheck that is only about time waits in a parked lane's inbox; one the answer depends on reopens it (#1073).
 Every lane is made up, on a temp FLEET_STATE. Wakes are counted by a stub codex and reopens by a stub fleet."""
+import contextlib
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -171,6 +173,20 @@ class Parked(unittest.TestCase):
             self.dec.intake(self.lines(self.calls(1, LIVE)))
         self.assertEqual(free, [True])
 
+    def test_upkeep_during_a_send_does_not_tell_the_asker_twice(self):
+        real, inside = self.mesh.deliver, []
+
+        def deliver(*a, **k):
+            if not inside:
+                inside.append(1)
+                self.watch_upkeep()
+            return real(*a, **k)
+
+        with mock.patch.object(self.stale, "facts_changed", return_value=True), \
+                mock.patch.object(self.mesh, "deliver", side_effect=deliver):
+            self.dec.intake(self.lines(self.calls(1, PARKED)))
+        self.assertEqual((len(self.inbox(PARKED)), self.reopens(PARKED)), (1, 1))
+
     def test_a_call_marked_external_is_not_held(self):
         self.dec.intake(self.lines(self.calls(1, PARKED, external=True)))
         self.assertEqual(self.reopens(PARKED), 1)
@@ -182,6 +198,16 @@ class Parked(unittest.TestCase):
         cid, = self.held_calls(1)
         slots = queue.view(self.mesh.decisions(), [])[0]
         self.assertIn(cid, slots)
+
+    def test_a_held_card_gives_its_slot_to_a_fresh_call(self):
+        import fleet_decide_queue as queue
+        held = self.held_calls(2)
+        slots = queue.view(self.mesh.decisions(), [])[0]
+        fresh, = self.calls(1, LIVE, at=ago(minutes=5), start=300, urgent=True)
+        after = queue.view(self.mesh.decisions(), slots)[0]
+        self.assertEqual(sorted(slots), sorted(held))
+        self.assertIn(fresh, after)
+        self.assertEqual(queue.view(self.mesh.decisions(), slots, fill=False)[0], slots)
 
     def test_the_open_call_says_not_rechecked(self):
         import contextlib
@@ -206,18 +232,30 @@ class Parked(unittest.TestCase):
         self.assertEqual(self.reopens(PARKED), 1)
         self.assertEqual(self.mesh.refused_answer_of(self.mesh.get_decision(cid))["answer"], "a: yes")
 
-    def test_a_bare_letter_for_two_cards_is_kept_when_one_changed(self):
+    def shown_receipt(self, queue):
+        out = io.StringIO()
+        with mock.patch.object(queue, "quiet_setting", return_value={}), contextlib.redirect_stdout(out):
+            queue.show(width=100, receipt=True)
+        return out.getvalue().split("View receipt: ")[1].split()[0]
+
+    def bare_a_on_changed_cards(self, receipt=None):
         import fleet_decide_queue as queue
         first, second = self.calls(2, PARKED, at=ago(minutes=5))
+        shown = self.shown_receipt(queue)
         with mock.patch.object(queue, "require_view", side_effect=queue.Changed("changed")), \
-                mock.patch.object(queue, "saved_slots", return_value=[first, second]), \
                 mock.patch.object(self.stale, "facts_changed", side_effect=lambda row, *_: row["id"] == first), \
                 mock.patch.object(self.mesh, "answer_fence", lambda **_: "decide"), \
                 mock.patch.object(queue, "quiet_setting", return_value={}):
             with self.assertRaises(queue.Changed):
-                queue.answer("a", "0" * 64)
-        self.assertEqual(self.mesh.refused_answer_of(self.mesh.get_decision(first))["answer"], "a: yes")
-        self.assertIsNone(self.mesh.refused_answer_of(self.mesh.get_decision(second)))
+                queue.answer("a", receipt or shown)
+        return [self.mesh.refused_answer_of(self.mesh.get_decision(c)) for c in (first, second)]
+
+    def test_a_bare_letter_with_an_old_receipt_is_credited_to_no_call(self):
+        self.assertEqual(self.bare_a_on_changed_cards("0" * 64), [None, None])
+
+    def test_a_bare_letter_for_two_cards_is_kept_when_one_changed(self):
+        first, second = self.bare_a_on_changed_cards()
+        self.assertEqual((first["answer"], second), ("a: yes", None))
         self.assertEqual(self.reopens(PARKED), 1)
 
     def test_a_long_refused_answer_is_clipped_on_the_card(self):
