@@ -304,6 +304,9 @@ function staleBlock(c) {
          ["Next step", table.next], ["Files", table.files.join(", ")]]) {
       if (value) lines.push(el("div", { class: "src", text: label + ": " + value }));
     }
+    for (const n of Array.isArray(table.notes) ? table.notes : []) {
+      if (n) lines.push(el("div", { class: "src", text: "Note " + (n.at || "?") + " by " + (n.by || "?") + ": " + (n.text || "?") }));
+    }
   }
   if (c.ageText) lines.push(el("div", { class: c.staleTtl ? "err" : "src", text: c.ageText }));
   if (c.subjectText) lines.push(el("div", { class: "src", text: "subject: " + c.subjectText + " (re-checked before an irreversible pick)" }));

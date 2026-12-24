@@ -172,6 +172,9 @@ class TableTest(unittest.TestCase):
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
             self.assertIn('fleet table note %s "text"' % cid, p.stderr)
         self.assertEqual(len(self.items()[0]["notes"]), 2)
+        # a lane may add none, so it gets the usual refusal and no hint
+        self.fleet("table", "call", cid, "--note", "more", "--until", stamp(60), "--reason", "Again", expected=4,
+                   **lane)
         self.fleet("table", "call", "Q999", "--note", "x", expected=2)  # still needs a time or an event
 
         self.fleet("table", "resume", cid, work)
@@ -181,6 +184,9 @@ class TableTest(unittest.TestCase):
         self.assertIn("by human: Green is cheaper", returned["DECIDE"])
         self.assertIn("by example-lane: First coat is on", returned["example-lane"])
         self.assertIn("by human: Primer ran out", returned["example-lane"])
+        page = json.loads(self.fleet("decisions", "state", "--json"))
+        self.assertIn("Blue is in stock", json.dumps(page))  # what the web card draws from
+        self.assertIn("table.notes", (ROOT / "lib/decisions-ui.html").read_text())
         for card in (self.fleet("decisions", "ll", "--width", "120"), self.fleet("decisions", "queue")):
             self.assertIn("by DECIDE: Blue is in stock", card)
             self.assertIn("by human: Green is cheaper", card)
@@ -208,6 +214,16 @@ class TableTest(unittest.TestCase):
         p = subprocess.run([str(ROOT / "bin/fleet"), "table", "note", dropped, "late"], env=self.env,
                            capture_output=True, text=True, timeout=12)
         self.assertIn("was dropped", p.stderr)
+
+    def test_a_half_written_note_stops_no_return(self):
+        """Issue #1072."""
+        item = self.fleet("table", "work", "Paint the widget", "--until", stamp(60), "--owner", "example-lane",
+                          "--reason", "Paint is drying", "--next", "Add a second coat").split()[0]
+        path = self.state / "table" / (item + ".json")
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), notes=[{"text": "no time"}, "odd"])))
+        self.fleet("table", "ls")
+        self.fleet("table", "resume", item)
+        self.assertIn("Note ? by ?: no time", self.inbox("example-lane")[0]["text"])
 
     def test_work_waits_for_known_reset_and_returns_to_parked_owner(self):
         queue = self.stub_codex()

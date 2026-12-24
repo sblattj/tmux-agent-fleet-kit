@@ -307,8 +307,11 @@ def table_work(args):
 
 
 def note_lines(item):
-    """The notes added while the item waited (fleet table note), oldest first, one line each."""
-    return ["Note %s by %s: %s" % (n["at"], n["by"], n["text"]) for n in item.get("notes") or []]
+    """The notes added while the item waited (fleet table note), oldest first, one line each. A note some other hand
+    half wrote must not stop a return or a card, so a missing part shows as "?"."""
+    notes = item.get("notes")
+    return ["Note %s by %s: %s" % (n.get("at") or "?", n.get("by") or "?", n.get("text") or "?")
+            for n in (notes if isinstance(notes, list) else []) if isinstance(n, dict)]
 
 
 def _why_not_tabled(item_id):
@@ -394,7 +397,9 @@ def _owner_unavailable(name, entry):
 
 
 def _key(item):
-    return "table-" + item["token"]
+    # A note added after a notice went out but before the return was saved (a watcher that died in between) must not
+    # be taken as already said.
+    return "table-" + item["token"] + ("-n%d" % len(item["notes"]) if item.get("notes") else "")
 
 
 def _write_notice(to, items, text, suffix=""):
@@ -607,13 +612,17 @@ def _refuse_call_note(argv):
     """`table call Qn --note` on a call that is already tabled: name the command that adds one, whatever else the line
     lacks."""
     args = argv if argv is not None else sys.argv[1:]
-    if args[:1] != ["call"] or "-h" in args or "--help" in args:
+    if args[:1] != ["call"] or "-h" in args or "--help" in args or not any(CALL_ID.fullmatch(a) for a in args):
         return None
     loose = _arg_parser(strict=False).parse_known_args(args)[0]
     if not loose.note or not CALL_ID.fullmatch(loose.id):
         return None
     cid = mesh.canonical_id(loose.id)
     if (mesh.get_decision(cid) or {}).get("status") != mesh.TABLED:
+        return None
+    try:
+        mesh.overtaken_fence("add a note to a tabled call")
+    except PermissionError:  # this caller may not add one either: the usual refusal says who may
         return None
     return '%s is already tabled; add a note with: fleet table note %s "text"' % (cid, cid)
 
