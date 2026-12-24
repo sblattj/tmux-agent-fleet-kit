@@ -430,6 +430,8 @@ def _block(e, width):
         for label, field in (("Returned from table", "reason"), ("Saved note", "note"), ("Next step", "next")):
             if table.get(field):
                 out += _wrap(label + ": " + table[field], width, INDENT)
+        for n in table.get("notes") or []:
+            out += _wrap("Note %s by %s: %s" % (n["at"], n["by"], n["text"]), width, INDENT)
         if table.get("files"):
             out += _wrap("Files: " + ", ".join(table["files"]), width, INDENT)
     if e.get("policy"):  # issue #552

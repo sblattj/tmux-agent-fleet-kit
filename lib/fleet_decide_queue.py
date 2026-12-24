@@ -205,6 +205,10 @@ def card_lines(card, row, width):
     groups = [[clip(title, width)], wrap(asker_text, width, "  ", "  "), wrap(joined_text, width, "  ", "  "),
               wrap("Version: " + mesh.decision_version(row), width, "  ", "  "),
               wrap(card["question"] or "(question unavailable)", width, "  ", "  ")]
+    back = row.get("table") or {}
+    notes = back.get("notes") or [] if back.get("state") == "returned" else []  # fleet table note
+    groups.append([line for n in notes for line in wrap(
+        plain("Note %s by %s: %s" % (n["at"], n["by"], n["text"])), width, "  ", "  ")])
     for option in card["options"]:
         lead, text, rec, downside = option_parts(option)
         groups.append(wrap(text + rec + downside, width, lead, " " * columns(lead)))
@@ -277,7 +281,8 @@ def render(card, row, width, budget, bound=False):
     if sum(map(len, groups)) <= budget and len(set(visible_texts)) == len(visible_texts):
         return [line for group in groups for line in group], True, False
     question = clip("  " + plain(card["question"] or "(question unavailable)"), width, keep_end=True)
-    details = [line for group in groups[1:-max(1, len(card["options"])) - 1] for line in group]
+    # everything between the title and the options but the question (groups[4]), which is added clipped below
+    details = [line for group in groups[1:4] + groups[5:-max(1, len(card["options"]))] for line in group]
     spare = max(0, budget - len(card["options"]) - 2)
     lines = groups[0] + details[:spare] + [question]
     options, omitted = None, False

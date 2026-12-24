@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet table note ID "text"` adds a note to a tabled call or work item without resuming it (#1072). Every earlier note stays, with its time and author. The return time or event is left alone and nobody is woken. A note is not an answer. The notes show in `fleet table ls`, in the return message, on the card when the item comes back (`ll` and `decisions queue`), and they travel with `fleet export`. DECIDE or the human notes a call; a lane notes its own work, ROUTE and the human anyone's. An unknown, returned, dropped or answered id is refused with the reason, and `fleet table call Qn --note` on a tabled call names the new command.
+
 ## v1.0.46 (2026-12-23)
 
 ### Added

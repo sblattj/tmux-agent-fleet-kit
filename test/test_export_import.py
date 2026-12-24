@@ -442,6 +442,7 @@ class RoundTrip(Case):
         ids = [r["id"] for r in o.rows("decisions.jsonl")]
         self.assertEqual(ids, ["Q1", "Q2", "Q3"])
         self.ok(o.run("table", "call", "Q2", "--until", "2040-01-05T17:00:00Z", "--reason", "Next week", "--note", "Keep both"))
+        self.ok(o.run("table", "note", "Q2", "Both still wanted"))  # issue #1072: added notes travel
         self.ok(o.run("decisions", "snooze", "Q3", "600"))
         self.ok(o.run("decisions", "topic", "Q1", "colours"))
         self.ok(o.run("table", "work", "Review it", "--event", "goal-done:real-lane", "--reason", "Wait", "--next", "Read it",
@@ -460,7 +461,9 @@ class RoundTrip(Case):
             for row in (a, b):
                 (row.get("table") or {}).pop("token", None)
             self.assertEqual({k: v for k, v in a.items() if b.get(k) != v}, {}, a["id"])
-        self.assertIn("Review it", self.ok(self.new.run("table", "ls")))
+        listing = self.ok(self.new.run("table", "ls"))
+        self.assertIn("Review it", listing)
+        self.assertIn("by human: Both still wanted", listing)
         self.ok(self.new.run("table", "resume", "Q2"))  # the imported call works like one opened here
         self.assertEqual({r["id"]: r["status"] for r in self.new.rows("decisions.jsonl")}["Q2"], "open")
 

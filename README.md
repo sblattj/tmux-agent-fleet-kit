@@ -1741,6 +1741,7 @@ fleet table call Q12 --until 2030-01-05T17:00:00Z --reason "Review next week" --
 fleet table work "Review the examples" --event account-reset:examples --reason "Quota" \
   --note "Draft saved" --next "Compare the examples" --file examples.md
 fleet table reset examples --at 2030-01-05T17:00:00Z
+fleet table note Q12 "The second option got cheaper"
 fleet table ls --json
 fleet table resume Q12 Q14 Q15
 fleet table drop Q12
@@ -1748,6 +1749,7 @@ fleet table drop Q12
 
 - `--until` takes a date and time with a timezone. `--event` also accepts `call-answered:Q12`, `goal-done:example-lane`, and `issue-closed:owner/repo#42`. Quote issue refs in the shell. The goal event reads the lane's roster goal file for completed phases and gates and no open calls. The issue event reads GitHub via the existing `gh` account selection.
 - `account-reset:NAME` uses a named reset time recorded by AUTH or the human. It works with any provider that reports a reset time. Record a fresh time for a later reset cycle. A missing, stale, or unreadable reset, goal, call or issue shows `unknown` and stays tabled.
+- `note` adds to a tabled item while it waits: every earlier note stays with its time and author, the time or event is left alone, nobody is woken, and it is never an answer. The notes show in `ls` and come back with the item. DECIDE or the human notes a call; work follows the same rule as resume.
 - A tabled call leaves the open list. DECIDE or the human can table, resume or drop it. On return it opens under its original ID with its options and saved note. `resume` takes several IDs: DECIDE gets one line naming them all, as it does for calls that come due together. One `resume` command per call is one message per call. Dropping it closes it without an answer.
 
 ### Moving a fleet to another computer

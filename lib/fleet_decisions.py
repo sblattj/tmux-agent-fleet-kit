@@ -1616,6 +1616,8 @@ def stale_card_lines(c):
         for label, field in (("saved note", "note"), ("next step", "next")):
             if table.get(field):
                 out.append("    %s: %s" % (label, table[field]))
+        for n in table.get("notes") or []:
+            out.append("    note %s by %s: %s" % (n["at"], n["by"], n["text"]))
         if table["files"]:
             out.append("    files: " + ", ".join(table["files"]))
     if c.get("ageText"):  # issue #140: every card says how old it is and when it was last refreshed
