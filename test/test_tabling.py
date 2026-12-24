@@ -254,6 +254,11 @@ class TableTest(unittest.TestCase):
             lines = fleet_decide_queue.render(card, row, 80, budget)[0]
             self.assertIn("  Which day?", lines, budget)
             self.assertLessEqual(len(lines), budget)
+        options = [{"letter": x, "text": "Colour " + x, "tradeoff": None, "rec": False} for x in "abcd"]
+        for budget in range(3, 12):
+            lines = fleet_decide_queue.render(dict(card, options=options), row, 80, budget)[0]
+            self.assertIn("notes", "\n".join(lines).lower(), budget)
+            self.assertLessEqual(len(lines), budget)
 
     def test_work_waits_for_known_reset_and_returns_to_parked_owner(self):
         queue = self.stub_codex()

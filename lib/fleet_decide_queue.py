@@ -287,9 +287,15 @@ def render(card, row, width, budget, bound=False):
     # keep room for the title, the question and the options, or the line that stands for them
     spare = max(0, budget - (len(card["options"]) or len(groups[-1])) - 2)
     shown = details[:spare]
-    if groups[5] and len(details) > spare and shown:
-        shown[-1] = clip("  More notes: %s shows them all" % (plain(card["id"]) if bound else "ll"), width)
-    lines = groups[0] + shown + [question]
+    head = groups[0]
+    if groups[5] and len(details) > spare:  # never cut a note without saying so
+        where = plain(card["id"]) if bound else "ll"
+        if shown:
+            shown[-1] = clip("  Notes cut: %s shows them all" % where, width)
+        else:  # no line to spare: the title says it
+            mark = clip("  notes: " + where, width)
+            head = [clip(head[0], width - columns(mark)) + mark]
+    lines = head + shown + [question]
     options, omitted = None, False
     if not card["options"]:
         options = groups[-1]
