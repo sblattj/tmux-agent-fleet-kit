@@ -381,8 +381,11 @@ class Browser(object):
 
     def mouse(self, selector):
         """A real mouse click on the middle of the element, which must be what is on top there."""
-        at = self.cdp.eval("(() => { const e = document.querySelector(%s); if (!e) return null; "
-                           "e.scrollIntoView({block: 'nearest'}); const r = e.getBoundingClientRect(); "
+        # a scroll by script looks to the page like a list that moved by itself: see rest()
+        if self.cdp.eval("(() => { const e = document.querySelector(%s); if (!e) return false; const y = e.getBoundingClientRect().y; "
+                         "e.scrollIntoView({block: 'nearest'}); return e.getBoundingClientRect().y !== y; })()" % json.dumps(selector)):
+            self.rest()
+        at = self.cdp.eval("(() => { const e = document.querySelector(%s); if (!e) return null; const r = e.getBoundingClientRect(); "
                            "const x = r.x + r.width / 2, y = r.y + r.height / 2; "
                            "return e.contains(document.elementFromPoint(x, y)) ? [x, y] : null; })()" % json.dumps(selector))
         if not at:

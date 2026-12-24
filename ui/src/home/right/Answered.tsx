@@ -5,7 +5,7 @@ import type { AnswerEntry, DecisionRow, DecisionsState, PanelProps } from "../..
 import { errorNote } from "../../compose/errorNote";
 import { Countdown } from "../Countdown";
 import { changeWords, entryLine, idsOf, saidOf } from "../entryWords";
-import { callKey, callSummary, optionText } from "../item";
+import { callKey, callSummary, optionText, pickedLetter } from "../item";
 import { needsEye } from "../ledger";
 import { Panel } from "../Panel";
 import { oneLine } from "./format";
@@ -13,9 +13,10 @@ import { stateLine, useShort } from "./RightPanel";
 
 /** "a) name of the pick", or the human's own words. */
 export function answerWords(d: DecisionRow): string {
-  if (!d.pick) return oneLine(d.answer || d.kind);
-  const option = d.options?.find((o) => o.letter === d.pick);
-  return option ? `${d.pick}) ${optionText(option)}` : `picked ${d.pick}`;
+  const letter = pickedLetter(d);
+  if (!letter) return oneLine(d.answer || d.kind);
+  const option = d.options?.find((o) => o.letter === letter);
+  return option ? `${letter}) ${optionText(option)}` : `picked ${letter}`;
 }
 
 export interface AnsweredProps {
@@ -128,7 +129,7 @@ export function Answered(p: AnsweredProps): JSX.Element {
                 {d.id}, {answerWords(d)}
               </span>
             </button>
-            <button type="button" className="btn-link" aria-label={`Change the answer to ${d.id}`} onClick={() => p.onChange(changeWords({ id: d.id, letter: d.pick }))}>
+            <button type="button" className="btn-link" aria-label={`Change the answer to ${d.id}`} onClick={() => p.onChange(changeWords({ id: d.id, letter: pickedLetter(d) }))}>
               Change
             </button>
           </li>

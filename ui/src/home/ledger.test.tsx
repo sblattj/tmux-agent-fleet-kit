@@ -152,6 +152,13 @@ describe("Answered", () => {
     expect(document.body.textContent).not.toMatch(/Nov|2026/);
   });
 
+  test("an answer in own words shows those words, never the kind the hub sends as its pick", () => {
+    const did = show({}, [past(23, { pick: "own", kind: "own", answer: "the green one" })]);
+    expect(document.querySelector(".done-pick")!.textContent).toBe("Q23, the green one");
+    press(/^Change the answer to Q23$/);
+    expect(did[0]).not.toContain("own");
+  });
+
   test("a waiting answer has Undo; one that has gone has only Change, which writes words and sends nothing", () => {
     const did = show({ entries: [entry("e2", { state: "typed", leavesIn: null, items: [item(2)] }), entry("e1")] });
     press(/^Undo the answer to Q1$/);

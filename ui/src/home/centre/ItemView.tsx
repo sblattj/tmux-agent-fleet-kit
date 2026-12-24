@@ -6,7 +6,7 @@ import { isUnsupported } from "../../api/client";
 import type { Call, DecisionRow, DraftRow, DraftText } from "../../api/types";
 import { errorNote } from "../../compose/errorNote";
 import type { Post } from "../answers";
-import { byHand, callSummary, copyWords, optionText, type Item } from "../item";
+import { byHand, callSummary, copyWords, optionText, pickedLetter, type Item } from "../item";
 import { oneLine, sendText } from "../right/format";
 import { OpenCall, type OpenCallKeys } from "./OpenCall";
 import "./item.css";
@@ -125,7 +125,8 @@ function Closed(p: { call: Call; view: ItemViewProps }): JSX.Element {
 
 function Answered(p: { row: DecisionRow; view: ItemViewProps }): JSX.Element {
   const d = p.row;
-  const picked = d.options?.find((o) => o.letter === d.pick);
+  const letter = pickedLetter(d);
+  const picked = d.options?.find((o) => o.letter === letter);
   const full = (
     <>
       <p className="item-words">{d.question}</p>
@@ -134,7 +135,7 @@ function Answered(p: { row: DecisionRow; view: ItemViewProps }): JSX.Element {
           {d.options.map((o) => (
             <li key={o.letter}>
               <b>{o.letter})</b> {optionText(o)}
-              {o.letter === d.pick && <span className="item-rec"> (your pick)</span>}
+              {o.letter === letter && <span className="item-rec"> (your pick)</span>}
               {o.rec && <span className="item-dim"> (recommended)</span>}
               {o.downside && <div className="item-dim">Downside: {o.downside}</div>}
             </li>
@@ -150,7 +151,7 @@ function Answered(p: { row: DecisionRow; view: ItemViewProps }): JSX.Element {
     <Frame name={d.id} from={d.asker} view={p.view} full={full}>
       <p className="item-sum two-lines">{callSummary(d)}</p>
       <p className="item-dim two-lines">
-        Answered{d.pick ? `: ${d.pick}${picked ? `) ${optionText(picked)}` : ""}` : ""}. {d.kind === "pick" || !d.answer ? "" : oneLine(d.answer)}
+        Answered{letter ? `: ${letter}${picked ? `) ${optionText(picked)}` : ""}` : ""}. {d.kind === "pick" || !d.answer ? "" : oneLine(d.answer)}
       </p>
       {p.view.kept && (
         <div className="item-foot">
