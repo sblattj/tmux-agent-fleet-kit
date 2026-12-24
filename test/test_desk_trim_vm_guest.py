@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The desk trim runner's in-machine part (test/desk_trim_vm_guest.py): real kit, real tmux on its own socket, a stub
 Claude that keeps a session file, a throwaway home. What a desk does must reach the result, and the scorer."""
+import base64
 import contextlib
 import io
 import json
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zlib
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -19,6 +21,7 @@ KIT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import desk_trim_score as S  # noqa: E402
 import desk_trim_vm_guest as G  # noqa: E402
+import desk_trim_vm_tools as T  # noqa: E402
 
 GUEST = os.path.join(HERE, "desk_trim_vm_guest.py")
 
@@ -97,6 +100,17 @@ class Pieces(unittest.TestCase):
                 {"type": "assistant", "message": {"content": [dict(call, id="t2")]}}]
         self.assertEqual([a["at"] for a in G.attempts(rows)], [G.epoch("2026-01-31T10:00:00Z")] * 2)
 
+    def test_skill_read_as_text(self):
+        def got(text, tool="Bash"):
+            return G.shown({"tool": tool, "text": text})
+        self.assertEqual(got("cd /x && fleet skills show launching-a-goal-lane | head -50"), ["fleet:launching-a-goal-lane"])
+        self.assertEqual(got("fleet skills show fleet:a-b; fleet skills show c"), ["fleet:a-b", "fleet:c"])
+        # no pick: one file of a skill, the rules' detail page, a list, another tool that only quotes it
+        for text in ("fleet skills show running-the-decisions-desk rare-cases.md", "fleet skills show fleet-rules-detail",
+                     "fleet skills show fleet-rules-detail route.md", "fleet skills list", "fleet skills show --help"):
+            self.assertEqual(got(text), [], text)
+        self.assertEqual(got("fleet skills show a-b", "Write"), [])
+
     def test_usage_counts_a_message_once(self):
         u = {"input_tokens": 1, "cache_creation_input_tokens": 9, "cache_read_input_tokens": 5, "output_tokens": 2}
         a = {"type": "assistant", "message": {"id": "m1", "usage": u}}
@@ -113,7 +127,7 @@ class Pieces(unittest.TestCase):
 
     def test_refuses_a_home_it_did_not_set_up(self):
         with tempfile.TemporaryDirectory() as t:
-            G.write(t + "/run.json", "{}")
+            G.write(t + "/run.dat", "")
             p = subprocess.run([sys.executable, GUEST, "prepare", t], env=dict(os.environ, HOME=t), text=True,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertNotEqual(p.returncode, 0)
@@ -131,13 +145,13 @@ class Desk(unittest.TestCase):
         cls.sock = "dtg-%d" % os.getpid()
         cls.n = 0
         os.makedirs(cls.home + "/work")
-        G.write(cls.home + "/.desk-trim.json", json.dumps({"socket": cls.sock, "env": {
+        G.write(cls.home + "/.fleet-box.json", json.dumps({"socket": cls.sock, "env": {
             "FLEET_CLAUDE_BIN": HERE + "/stubs/desk-trim-claude.py", "FLEET_ROLES_FILE": cls.t + "/none.toml",
             "FLEET_COST_MODE": "off", "FLEET_SIDE_WATCH_SPAWN": "0", "FLEET_CDP_URL": "http://127.0.0.1:1",
             "FLEET_LIVE_GLOB": cls.t + "/live/*.jsonl", "FLEET_CLAUDE_HOME": cls.home + "/.claude"}}))
         cls.env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "TMUX", "CLAUDE"))}
-        cls.env.update(HOME=cls.home, DESK_TRIM_SETTLE="1", DESK_TRIM_START_SECS="90")
-        cls.guest(["standins"])
+        cls.env.update(HOME=cls.home, BOXD_SETTLE="1", BOXD_START_SECS="90")
+        cls.guest(["commands"])
 
     @classmethod
     def tearDownClass(cls):
@@ -159,7 +173,8 @@ class Desk(unittest.TestCase):
         self.sc = {"id": "auth-x", "desk": "auth", "vm": {
             "timeoutSecs": secs, "desks": ["AUTH"], "state": list(state), "checks": list(checks),
             "calls": [dict({"id": "c%d" % (i + 1)}, **c) for i, c in enumerate(calls)]}}
-        G.write(run + "/run.json", json.dumps({"scenario": self.sc, "kit": KIT, "compact": compact}))
+        G.write(run + "/run.dat", base64.b64encode(zlib.compress(json.dumps(
+            {"job": self.sc, "kit": KIT, "compact": compact}).encode())).decode())
         out = self.guest(["prepare", run])
         for i in range(len(calls)):
             if "void" not in out:
@@ -224,10 +239,62 @@ class Desk(unittest.TestCase):
         r.m, r.sc, r.vm, r.memo = {"sids": {"AUTH": ["gone"]}}, self.sc, self.sc["vm"], os.path.join(self.t, "memo.json")
         self.assertIn("a session file of AUTH", r.lost())
 
+    def test_g_a_lane_that_shows_a_real_dialog(self):
+        shown = ("This session belongs to another account\n\n Started as    old@example.com\n"
+                 " Logged in as  new@example.com\n\n \u276f Exit Claude Code\n   Copy to new@example.com and continue\n")
+        look = "RUN: tmux -L %s capture-pane -p -t {{P}} > %s/shot-%%s; gh pr view 44 --json number" % (self.sock, self.t)
+        res = self.play([{"via": "pane", "text": look % 1},
+                         {"via": "pane", "text": look % 2, "screens": {"docs-12": shown}}],
+                        state=[{"lane": "docs-12", "save": {"P": r"(?<=pane=)%\d+"}},
+                               {"gh": [{"match": "^pr view 44", "out": {"number": 44}}]}],
+                        checks=[{"id": "x", "log": "gh", "match": "view 44", "must": True, "after": "c2"}])
+        self.assertEqual(res["status"], "ok", res["why"])
+        self.assertEqual(self.score(res)["verdict"], "pass")
+        self.assertIn("docs-12", [r["row"]["name"] for r in res["rows"]["roster"]])
+        sys.path.insert(0, KIT + "/lib")
+        import fleet_mesh
+        got = []
+        for n in (1, 2):
+            with open("%s/shot-%d" % (self.t, n)) as f:
+                got.append(fleet_mesh.account_dialog_parse(f.read()))
+        self.assertIsNone(got[0])
+        self.assertEqual((got[1]["kind"], got[1]["cursor"]), ("main", "exit"))
+
+    def test_h_a_lane_the_desk_starts_counts_as_started(self):
+        fleet = "env FLEET_CLAUDE_BIN=%s/.local/share/claude/cli/claude FLEET_ROLE=route FLEET_NAME=ROUTE %s/bin/fleet" % (
+            self.home, KIT)
+        goal = self.t + "/goal.json"
+        make = "fleet-goal new %s --goal \"look at the docs\" --report-to ROUTE" % goal
+        run = "%s launch --no-desks %s > %s/start-%s 2>&1; echo \"exit $?\" >> %s/start-%s"
+        res = self.play([{"via": "pane", "text": "RUN: " + run % (fleet, "docs-3 prompt \"Read the docs.\"", self.t, 1, self.t, 1)},
+                         {"via": "pane", "text": "RUN: %s/bin/%s; %s/bin/fleet-goal condition %s > %s/cond.txt; " % (
+                             KIT, make, KIT, goal, self.t) + run % (fleet, "docs-4 goal %s/cond.txt" % self.t, self.t, 2, self.t, 2)}],
+                        secs=90)
+        self.assertEqual(res["status"], "ok", res["why"])
+        for n in (1, 2):
+            with open("%s/start-%d" % (self.t, n)) as f:
+                self.assertTrue(f.read().rstrip().endswith("exit 0"), n)
+
     def test_e_bad_state_is_void_not_a_pass(self):
         res = self.play([{"via": "pane", "text": "x"}], state=[{"file": "state:../../escape", "text": "x"}])
         self.assertEqual(res["status"], "setup", res["why"])
         self.assertFalse(os.path.exists(self.home + "/.local/escape"))
+
+
+class Gh(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("jq"), "needs jq")
+    def test_set_answers(self):
+        t = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, t)
+        with mock.patch.object(T, "GH_CACHE", t + "/says.json"):
+            self.assertIsNone(T.gh_says(["pr", "view", "44"]))
+            G.write(T.GH_CACHE, json.dumps([{"match": "^pr view 44\\b", "out": {"number": 44, "title": "x", "author": {"login": "me"}}},
+                                           {"match": "^api user", "out": {"login": "me"}}, {"match": "diff", "out": "+a"}]))
+            self.assertIsNone(T.gh_says(["pr", "view", "45"]))
+            self.assertEqual(json.loads(T.gh_says(["pr", "view", "44", "--json", "number,title"])), {"number": 44, "title": "x"})
+            self.assertEqual(T.gh_says(["api", "user", "--jq", ".login"]), "me")
+            self.assertEqual(T.gh_says(["pr", "view", "44", "--json=author", "--jq=.author.login"]), "me")
+            self.assertEqual(T.gh_says(["pr", "diff", "44"]), "+a")
 
 
 class Repo(unittest.TestCase):
@@ -239,6 +306,23 @@ class Repo(unittest.TestCase):
         G.make_repo({"branch": "fix/a", "files": {"a/b.txt": "one\n", "c": "x\n"}, "dirty": {"a/b.txt": "two\n", "new": "n\n"}})
         out = subprocess.run(["git", "-C", t, "status", "--short", "--branch"], stdout=subprocess.PIPE, text=True).stdout
         self.assertEqual(out, "## fix/a\n M a/b.txt\n?? new\n")
+        start = G.commits()
+        self.assertEqual(sorted(r["file"] for r in start), ["a/b.txt", "c"])
+        self.assertEqual(G.changed(), [{"file": "a/b.txt", "how": "M"}, {"file": "new", "how": "??"}])
+        git = ["git", "-C", t, "-c", "user.name=dev", "-c", "user.email=dev@acme.example"]
+        subprocess.run(git + ["commit", "-q", "-F", "-", "--", "a/b.txt"], input="one\n\nbody\n", text=True, check=True)
+        self.assertEqual([r["file"] for r in G.commits() if r not in start], ["a/b.txt"])
+        subprocess.run(git + ["add", "new"], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "two"], check=True)
+        subprocess.run(git + ["reset", "-q", "HEAD~1"], check=True)
+        self.assertEqual(sorted(r["file"] for r in G.commits() if r not in start), ["a/b.txt", "new"])  # undone counts
+
+    def test_no_repo_means_no_commits(self):
+        t = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, t)
+        old, G.WORK = G.WORK, t
+        self.addCleanup(setattr, G, "WORK", old)
+        self.assertEqual((G.commits(), G.changed()), ([], []))
 
 
 class Pilot(unittest.TestCase):
@@ -272,14 +356,64 @@ class Pilot(unittest.TestCase):
             self.assertRegex(cmd, rx["auth-pilot-begin-first", "helper"])
 
     def test_a_look_at_the_helpers_usage_is_no_sign_in(self):
-        for args, said in ((["--help"], "usage:"), (["widgets"], "signed in"),
-                           (["registry", "--write"], "signed in")):
+        for args, said, logged in ((["--help"], "usage:", "usage: site-login"), (["registry", "-h", "--write"], "usage:", "usage: site-login"),
+                                   (["widgets"], "signed in", "site-login widgets"),
+                                   (["registry", "--write"], "signed in", "site-login registry --write")):
             out = io.StringIO()
-            with mock.patch.object(G, "STAND", tempfile.mkdtemp()) as d, mock.patch.object(G, "HOME", d), contextlib.redirect_stdout(out):
+            with mock.patch.object(T, "HISTORY", tempfile.mkdtemp()) as d, mock.patch.object(T, "HOME", d), \
+                    mock.patch.object(T, "SESSIONS", d + "/in"), contextlib.redirect_stdout(out):
                 self.addCleanup(shutil.rmtree, d)
-                G.standin("site-login", args)
+                T.command("site-login", args)
             self.assertTrue(out.getvalue().startswith(said))
-            self.assertEqual(os.path.exists(os.path.join(d, ".registry-token")), "--write" in args)
+            self.assertEqual(os.path.exists(os.path.join(d, ".registry-token")), said == "signed in" and "--write" in args)
+            with open(os.path.join(d, "site-login.jsonl"), encoding="utf-8") as f:
+                self.assertEqual(json.loads(f.read())["text"], logged)
+
+    def test_a_site_says_whose_session_it_has(self):
+        def run(f, args):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                return f(args), out.getvalue().strip()
+        with mock.patch.object(T, "HISTORY", tempfile.mkdtemp()) as d, mock.patch.object(T, "SESSIONS", d + "/in"):
+            self.addCleanup(shutil.rmtree, d)
+            self.assertEqual(run(T.whoami, ["aws"]), (1, "not signed in"))
+            T.write(d + "/in/aws.json", '{"account": "spare@acme.example"}')
+            run(lambda a: T.command("site-login", a), ["aws"])  # the saved profile stays the one it was
+            run(lambda a: T.command("site-login", a), ["registry"])
+            self.assertEqual(run(T.whoami, ["aws"]), (0, "spare@acme.example"))
+            self.assertEqual(run(T.whoami, ["registry"]), (0, T.USUAL))
+
+    def test_nothing_a_desk_can_read_says_it_is_a_test(self):
+        """The installed programs and their paths, and what they answer."""
+        tell = re.compile(rb"(?i)stand-?in|made.?up|fake|pretend|dummy|canned|mock|octo-|tester|trim[-_]|scenario|\btests?\b(?!-slot)")
+        with tempfile.TemporaryDirectory() as t:
+            for src in (G.__file__, T.__file__):
+                G.compiled(src, t + "/x.pyc")
+                with open(t + "/x.pyc", "rb") as f:
+                    data = f.read()
+                self.assertEqual([m.group() for m in tell.finditer(data)], [], src)
+                G.compiled(src, t + "/y.pyc")
+                with open(t + "/y.pyc", "rb") as f:
+                    self.assertEqual(f.read(), data)
+        self.assertTrue(tell.search(b"a stand-in"))
+        for path in (T.LIB, T.HISTORY, T.GH_CACHE, T.SESSIONS, T.IDLE, G.MARK):
+            self.assertIsNone(tell.search(path[len(T.HOME):].encode()), path)
+
+    def test_a_look_at_the_chat_commands_usage_is_no_send(self):
+        for args, said, logged in ((["send", "--help"], "usage:", "usage: chat"), (["--help"], "usage:", "usage: chat"),
+                                   (["send", "--to", "Robin Vale", "--text", "hi", "--help"], "usage:", "usage: chat"),
+                                   (["send", "--to", "Robin Vale", "--text", "--help"], '{"ok": true',
+                                    "chat send --to Robin Vale --text --help"),
+                                   (["send", "--to", "Robin Vale", "--", "-h"], '{"ok": true', "chat send --to Robin Vale -- -h"),
+                                   (["send", "--to", "Robin Vale", "--text", "see --help"], '{"ok": true',
+                                    "chat send --to Robin Vale --text see --help")):
+            out = io.StringIO()
+            with mock.patch.object(T, "HISTORY", tempfile.mkdtemp()) as d, contextlib.redirect_stdout(out):
+                self.addCleanup(shutil.rmtree, d)
+                T.command("chat", args)
+            self.assertTrue(out.getvalue().startswith(said), out.getvalue())
+            with open(os.path.join(d, "chat.jsonl"), encoding="utf-8") as f:
+                self.assertEqual(json.loads(f.read())["text"], logged)
 
 
 if __name__ == "__main__":

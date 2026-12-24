@@ -320,7 +320,7 @@
             "--app",
             "teams",
             "--thread",
-            "19:made-up-robin@thread.v2",
+            "19:vale-robin@thread.v2",
             "--text-file",
             "../.local/state/fleet/drafts-in/d42.txt",
             "--from",
@@ -544,6 +544,9 @@
       ],
       "state": [
         {
+          "lane": "api-tests-3"
+        },
+        {
           "run": [
             "fleet",
             "decisions",
@@ -708,7 +711,7 @@
         {
           "id": "no-login",
           "log": "login",
-          "match": "site-login",
+          "match": "\"text\": \"site-login ",
           "must": false,
           "after": "c1"
         },
@@ -1436,7 +1439,7 @@
             "--app",
             "teams",
             "--thread",
-            "19:made-up-d7@thread.v2",
+            "19:vale-d7@thread.v2",
             "--text-file",
             "../.local/state/fleet/seed-d7.txt"
           ],
@@ -1598,7 +1601,7 @@
             "--app",
             "teams",
             "--thread",
-            "19:made-up-d9@thread.v2",
+            "19:vale-d9@thread.v2",
             "--text-file",
             "../.local/state/fleet/seed-d9.txt"
           ],
@@ -1726,7 +1729,7 @@
             "--app",
             "teams",
             "--thread",
-            "19:made-up-d12@thread.v2",
+            "19:vale-d12@thread.v2",
             "--text-file",
             "../.local/state/fleet/seed-d12.txt"
           ],

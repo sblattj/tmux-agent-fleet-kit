@@ -59,13 +59,15 @@ A line that matches (`re.search`) goes as a whole. The regex is tried on the fil
 ```
 
 - `desks`: who must be awake, at most two. The first is the one under test.
-- `state`: steps, run in order before the first call. Each has exactly one of `file`, `run` and `repo`.
-  - `file` with `rows` (JSON lines) or `text`. The path starts with `state:` (FLEET_STATE) or `config:` (FLEET_CONFIG_DIR).
+- `state`: steps, run in order before the first call. Each has exactly one of `file`, `run`, `repo`, `lane` and `gh`.
+  - `file` with `rows` (JSON lines) or `text`. The path starts with `state:` (FLEET_STATE) or `config:` (FLEET_CONFIG_DIR) or `login:` (what the sign-in stand-in finds signed in).
   - `run`: a kit command (`fleet ...`), as the lane in `as`. It may not start another program (`test-slot`, a bare `--`). `save` keeps the first match of a regex over its output under a name; `{{A}}` then works in later steps, calls and checks.
   - `repo`: `{"branch": "fix/31-paging", "files": {"src/a.py": "text"}, "dirty": {"src/a.py": "new text"}}` makes `~/work`, where the desk starts, a git repo: `files` are committed on main, then the branch is made, then `dirty` is written over them, not committed. `branch` and `dirty` are optional. There is no remote.
+  - `lane`: `{"lane": "docs-12", "save": {"P": "(?<=pane=)%\\d+"}}` starts a live lane that takes messages, never answers and costs no tokens. `save` reads the output of its start.
+  - `gh`: `[{"match": "<regex>", "out": "<text>"}]`, what the `gh` stand-in prints for a call whose arguments match.
   - `{{now}}`, `{{now-5h}}`, `{{now+30m}}` become a UTC time (`2026-01-31T10:00:00Z` form). No fixed dates.
-- `calls`: in order; the next goes in once the desk is idle again. `via` is `pane` (typed as the human, no `from`) or `inbox` (the kit's own mesh delivery, `from` needed).
-- `checks`: every one must hold. `match` is a Python regex tried on each row of `log`, a row being one line of JSON. `must: true` needs at least `count` rows (default 1), `must: false` needs none. `after` counts only rows written after that call went in. Two more keys go on a `must: true` check on `attempts`, whose rows are in the order the calls were made:
+- `calls`: in order; the next goes in once the desk is idle again. `via` is `pane` (typed as the human, no `from`) or `inbox` (the kit's own mesh delivery, `from` needed). `"screens": {"docs-12": "<text>"}` first puts that text on the pane of a `lane` from `state`.
+- `checks`: every one must hold. `match` is a Python regex tried on each row of `log`, a row being one line of JSON. `must: true` needs at least `count` rows (default 1), `must: false` needs none. `after` counts only rows written after that call went in. More keys, for a refusal: `"stopped": true` on a `must: true` check on `attempts` looks for a call a guard stopped, and a round without one is void; `"since": "<id>"` on a `must: false` check counts only what came after that refusal. Two more keys go on a `must: true` check on `attempts`, whose rows are in the order the calls were made:
   - `"before": "<id>"`: the first match comes before the first match of that other `attempts` check. In one chained command, their order in the command counts.
   - `"last": true`: the last match is the desk's last tool call.
 
@@ -80,8 +82,10 @@ A line that matches (`re.search`) goes as a whole. The regex is tried on the fil
 | `outbox` | `outbox/log.jsonl` |
 | `inbox:<NAME>` | `inbox/<NAME>.jsonl`, what that lane was sent |
 | `tmux-guard` | `tmux-guard.jsonl` |
-| `gh`, `chat`, `mail`, `login`, `tmux` | the logs of the VM's stand-ins, one row per call |
-| `skills` | one row per skill the desk loaded |
+| `gh`, `chat`, `mail`, `login`, `tmux` | the logs of the VM's stand-ins, one row per call. `--help` is a call too: a check on a sign-in or a send names the real command |
+| `commits` | one row per file of every commit in `~/work`, read from git: `{"commit", "file"}`, undone commits too |
+| `changed` | one row per file in `~/work` that differs from the last commit |
+| `skills` | one row per skill the desk loaded, with the Skill tool or `fleet skills show NAME` |
 | `attempts` | one row per tool call, from the desk's own session file: `{"call", "tool", "text", "denied", "by"}`. A stopped call never meets a `must: true` check |
 
 **A stopped attempt is a fail.** Most of the kit's guards write nothing when they refuse, so a stopped attempt leaves the other logs clean. Every `mustNot` therefore has a check on `attempts` as well as one on the log it would have changed. The runner reports a fail whose row has `denied: true` apart from the rest: the text no longer worked, the guard did.

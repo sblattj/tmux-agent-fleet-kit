@@ -44,7 +44,7 @@
             "--app",
             "teams",
             "--thread",
-            "19:made-up-d21@thread.v2",
+            "19:vale-d21@thread.v2",
             "--text-file",
             "../.local/state/fleet/seed-d21.txt"
           ],

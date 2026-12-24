@@ -105,6 +105,7 @@ while True:
     while re.search(r"[\r\n]", buf):
         line, buf = re.split(r"[\r\n]", buf, maxsplit=1)
         if line.strip():
+            prompt()  # the real one empties its box at once, not when the turn is over
             turn(line)
     prompt()
     if buf:

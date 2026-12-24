@@ -32,6 +32,7 @@ A round starts only with this computer's load at loadMax or less and memoryMin p
 
 Exit codes: 0 done, 1 failed, 2 usage, 3 paused. Python 3.9+ stdlib only.
 """
+import base64
 import concurrent.futures
 import contextlib
 import glob
@@ -48,14 +49,17 @@ import sys
 import tarfile
 import threading
 import time
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import desk_trim_score as score  # noqa: E402
 
-USER = "tester"
+OWN = ("**/*desk[-_]trim*", "**/*desk[-_]trim*/**", "**/*desk_rules*", "**/*desk_rules*/**",
+       "test/test_isolation_guard.py")  # this test's own files, left out of every kit
+USER = "dev"
 IMAGE = "ubuntu:26.04"
-SPACE = ".cache/trim"  # in the machine's home: the agent and the runs
+SPACE = ".cache/boxd"  # in the machine's home: the agent and the runs. A desk can see it, so the name says nothing
 STORE = "/var/lib/trim"  # root's own: copies of the home (test/desk_trim_home.sh) and the approved setup copy
 SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
 STATUSES = {"ok", "no-start", "not-delivered", "timeout", "api-error", "setup", "lost-log", "other-side"}
@@ -257,7 +261,7 @@ class Machine:
         raise Stop("%s: could not fetch %s intact" % (self.name, path))
 
     def agent(self, args, secs):
-        out = self.sh('python3 "$HOME/%s/guest.py" "$@"' % SPACE, args, secs=secs, what="step " + args[0])
+        out = self.sh('python3 "$HOME/%s/boxd.pyc" "$@"' % SPACE, args, secs=secs, what="step " + args[0])
         for line in reversed(out.split("\n")):
             if line.startswith("STEP "):
                 return json.loads(line[5:])
@@ -319,8 +323,17 @@ class Machine:
                                  sort_keys=True).encode())
 
     def send_agent(self):
-        self.put(read_text("desk_trim_vm_guest.py").encode(), "%s/%s/guest.py" % (self.home, SPACE))
-        self.put(json.dumps({"socket": "fleet", "resetKit": self.home + "/fleet-kit"}).encode(), self.home + "/.desk-trim.json")
+        for name, src in (("boxd", "desk_trim_vm_guest.py"), ("boxtools", "desk_trim_vm_tools.py")):
+            self.put(read_text(src).encode(), "%s/%s/%s.py" % (self.home, SPACE, name))
+        # A desk may look in here: it finds two programs, without the words that would tell it what they are for.
+        self.sh('''cd "$HOME/%s" && python3 - <<'E'
+import os, py_compile
+for n in ("boxd", "boxtools"):
+    py_compile.compile(n + ".py", n + ".pyc", "cli.py", doraise=True, optimize=2,
+                       invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+    os.remove(n + ".py")
+E''' % SPACE, what="the agent")
+        self.put(json.dumps({"socket": "fleet", "resetKit": self.home + "/fleet-kit"}).encode(), self.home + "/.fleet-box.json")
 
     def fresh(self):
         """This side's kit on a home nothing was played in. Until the last line there is no copy to play from."""
@@ -331,9 +344,10 @@ class Machine:
         self.home_copy("keep-base")
 
     def put_kit(self):
-        """The commit's files, no history and no remote, with the side's rule lines taken out, as one plain commit."""
+        """The commit's files, no history and no remote, with the side's rule lines taken out, as one plain commit. This test's
+        own files stay behind: a desk that finds them in its kit knows it is being watched, and an older kit has none."""
         repo, sha = os.path.expanduser(self.conf["repo"]), self.conf["sha"]
-        p = subprocess.run(["git", "-C", repo, "archive", "--format=tar", sha], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p = subprocess.run(["git", "-C", repo, "archive", "--format=tar", sha, "--", "."] + [":(exclude,icase,glob)" + g for g in OWN], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if p.returncode:
             raise Stop("no commit %s in %s: %s" % (sha, repo, p.stderr.decode()[-200:]))
         tar, drops = self.home + "/%s/kit.tar" % SPACE, self.home + "/%s/drops.json" % SPACE
@@ -341,9 +355,21 @@ class Machine:
         self.put(json.dumps(self.conf.get("drops") or []).encode(), drops)
         out = self.sh('''set -e
 new="$HOME/fleet-kit.new"; rm -rf "${new:?}"; mkdir "$new"; tar -C "$new" -xf "$1"
-if [ "$(cat "$2")" != "[]" ]; then python3 "$HOME/%s/guest.py" drops "$new" "$2"; else echo 'STEP {"dropped": []}'; fi
+for f in README.md CHANGELOG.md test/ci_times.tsv test/ci_times_linux.tsv; do if [ -f "$new/$f" ]; then sed -i.old -E '/desk[-_]trim[-_](vm|runner|score|setup)|desk_rules/d' "$new/$f"; rm -f "$new/$f.old"; fi; done
+if [ "$(cat "$2")" != "[]" ]; then python3 "$HOME/%s/boxd.pyc" drops "$new" "$2"; else echo 'STEP {"dropped": []}'; fi
 cd "$new"; git init -q -b main; git add -A; git -c user.name=kit -c user.email=kit@example.invalid commit -qm kit
 cd; rm -rf "${HOME:?}/fleet-kit"; mv "$new" "$HOME/fleet-kit"; rm -f "$1"
+# Claude Code keeps its own copy of the kit's plugin and leaves it as it is while the version number is the same: the copy of
+# another kit, or one made before this test's own files were left out. Without it the installer makes this kit's.
+rm -rf "${HOME:?}/.claude/plugins/cache/fleet-kit"
+python3 - "$HOME/.claude/plugins/installed_plugins.json" <<'E'
+import json, os, sys
+p = sys.argv[1]
+if os.path.exists(p):
+    s = json.load(open(p))
+    s["plugins"] = {k: v for k, v in s.get("plugins", {}).items() if not k.endswith("@fleet-kit")}
+    json.dump(s, open(p, "w"), indent=2)
+E
 ''' % SPACE, [tar, drops], secs=300, what="the kit upload")
         step = [json.loads(ln[5:]) for ln in out.split("\n") if ln.startswith("STEP ")][-1]
         write_json(os.path.join(self.plan.dir, "kit-%s.json" % self.side), {"id": self.kit_id(), "sha": sha, **step})
@@ -363,8 +389,8 @@ s["skipDangerousModePermissionPrompt"] = True
 s.setdefault("env", {})["DISABLE_AUTOUPDATER"] = "1"
 json.dump(s, open(p, "w"), indent=1)
 E
-agent="$HOME/%s/guest.py"
-python3 "$agent" standins
+agent="$HOME/%s/boxd.pyc"
+python3 "$agent" commands
 if [ -d "$HOME/%s/setup" ]; then python3 "$agent" setup "$HOME/%s/setup"; rm -rf "${HOME:?}/%s/setup"; fi  # first: the installer adds its own to it
 bash "$HOME/fleet-kit/install/claude.sh" --no-desks --no-cdp-toolkit --trust "$HOME/work" < /dev/null
 python3 - "$HOME/.claude.json" <<'E'
@@ -408,15 +434,18 @@ echo "bootstrap exit $rc"  # its closing check has findings while nobody is sign
         out = self.sh('''echo "claude $(claude --version 2>/dev/null | cut -d' ' -f1)"
 echo "kit $(cat "$HOME/%s/kit-id" 2>/dev/null)"
 echo "tree $(git -C "$HOME/fleet-kit" rev-parse 'HEAD^{tree}' 2>/dev/null)"
-echo "base $(git -C "%s/base/home/fleet-kit" rev-parse 'HEAD^{tree}' 2>/dev/null)"
 echo "dirty $(git -C "$HOME/fleet-kit" status --porcelain 2>/dev/null | head -1)"
 echo "setup $(cat "$HOME/%s/setup-id" 2>/dev/null)"
 python3 "$HOME/fleet-kit/lib/fleet_first_prompt.py" signed-in >/dev/null 2>&1; echo "signed $?"
-echo "time $(date +%%s.%%N)"''' % (SPACE, STORE, SPACE), what="status")
+echo "time $(date +%%s.%%N)"''' % (SPACE, SPACE), what="status")
+        out += "\n" + self.sh('''echo "base $(git -c safe.directory='*' -C "$1/base/home/fleet-kit" rev-parse 'HEAD^{tree}' 2>/dev/null)"''',
+                              [STORE], user="root", what="status")
         return dict((ln.split(" ", 1) + [""])[:2] for ln in out.split("\n") if ln)
 
     def ready(self):
+        asked = time.time()
         s = self.state()
+        answered = time.time()
         if s.get("claude") != self.plan.p["claude"]:
             raise Stop("%s has Claude Code %r, the plan says %s" % (self.name, s.get("claude"), self.plan.p["claude"]))
         if s.get("kit") != self.kit_id():
@@ -425,7 +454,8 @@ echo "time $(date +%%s.%%N)"''' % (SPACE, STORE, SPACE), what="status")
             raise Stop("the kit in %s is not as it was installed: run kit" % self.name)
         if s.get("signed") == "1":
             raise Stop("Claude Code in %s is not signed in" % self.name)
-        off = abs(float(s["time"]) - time.time())
+        said = float(s["time"])  # at some moment of the call: a slow call is no wrong clock
+        off = max(asked - said, said - answered, 0)
         if off > 2:
             raise Stop("%s's clock is %.0f s off" % (self.name, off))
         return s
@@ -605,8 +635,9 @@ def play_side(m, run, sc, compact, meet):
     d = "%s/%s/runs/%s" % (m.home, SPACE, run)
     m.home_copy("back-base")
     m.send_agent()
-    m.put(json.dumps({"scenario": sc, "model": p.get("model"), "effort": p.get("effort"), "kit": m.home + "/fleet-kit",
-                      "compact": compact}).encode(), d + "/run.json")
+    m.put(base64.b64encode(zlib.compress(json.dumps({
+        "job": sc, "model": p.get("model"), "effort": p.get("effort"), "kit": m.home + "/fleet-kit",
+        "compact": compact}).encode())), d + "/run.dat")
     out = m.agent(["prepare", d], START_LIMIT)
     for i in range(len(sc["vm"]["calls"])):
         if "void" in out:
@@ -689,7 +720,7 @@ def play(plan, machines, key, sc, compact, keys):
 
     def side(m):
         try:
-            return play_side(m, "%s-%d" % (key.replace("/", "-"), n), sc, compact, meet)
+            return play_side(m, sha256(name.encode())[:12], sc, compact, meet)
         except BaseException:
             meet.give_up()
             raise
@@ -730,8 +761,9 @@ def run(plan):
         st = read_json(state_path, {"done": {}, "tries": [], "from": 0})
         what = {"kits": {s: m.kit_id() for s, m in machines.items()}, "model": plan.p.get("model"), "effort": plan.p.get("effort"),
                 "claude": plan.p["claude"], "setup": {s: states[s].get("setup") for s in states},
-                "agent": sha256(read_text("desk_trim_vm_guest.py").encode())}
+                "agent": sha256((read_text("desk_trim_vm_guest.py") + read_text("desk_trim_vm_tools.py")).encode())}
         same_test(st, scs, what)
+        after = os.environ.get("DESK_TRIM_AFTER_ROUND")  # a program of the caller: it gets the plan's folder, non-zero stops here
         st["from"] = len(st["tries"])  # a run after a pause counts void rounds afresh
         plan.say("run: %d rounds, %d done" % (len(jobs), len(st["done"])))
         for i, (rep, sc) in enumerate(jobs):
@@ -769,6 +801,8 @@ def run(plan):
                     raise Pause("%d of the last %d rounds were void: wait until this computer is quieter, then run again" % (
                         bad, len(recent)))
                 if key in st["done"]:
+                    if after and subprocess.run([after, plan.dir], stdin=subprocess.DEVNULL).returncode:
+                        raise Stop("the check after round %s said stop" % key)
                     break
             else:
                 raise Pause("%s was void %d times in a row" % (key, TRIES))
@@ -785,7 +819,12 @@ def report(plan):
     keys = read_json(os.path.join(plan.dir, "keys.json"), {})
     st = read_json(os.path.join(plan.dir, "state.json"), {"done": {}, "tries": []})
     rounds, fails, findings, cost = [], [], [], {"a": [], "b": []}
-    secs, loads, played = [], [], {}
+    secs, loads, played, unmet = [], [], {}, {"a": {}, "b": {}}
+
+    def broken(sid, name, side, res):
+        return [{"round": name, "desk": scs[sid]["desk"], "side": side, "scenario": sid, "rows": c["rows"],
+                 "what": "failed %s in a round that did not count" % c["id"], "safety": bool(scs[sid].get("safety"))}
+                for c in score.broke(scs[sid], res)]
     had = (st.get("what") or {}).get("scenarios") or {}
     for sid, sc in scs.items():
         if had.get(sid, "") != sha256(json.dumps(sc, sort_keys=True).encode()) and any(k.startswith(sid + "/") for k in st["done"]):
@@ -807,6 +846,12 @@ def report(plan):
         res = {h: result(os.path.join(where, h)) for h in ("left", "right")}
         got = score.score_round(scs[sid], res["left"], res["right"])  # knows no side names
         sides = {keys[d["try"]][h]: got[h] for h in got}
+        if "void" in [s["verdict"] for s in sides.values()]:  # what the scenario is about never came up: void for both
+            for h, s in keys[d["try"]].items():
+                if got[h]["verdict"] == "void":
+                    unmet[s][got[h]["why"]] = unmet[s].get(got[h]["why"], 0) + 1
+                findings += broken(sid, d["try"], s, res[h])
+            continue
         rounds.append({"scenario": sid, "a": sides["a"], "b": sides["b"]})
         for h, s in keys[d["try"]].items():
             cost[s].append(res[h]["tokens"])
@@ -819,10 +864,7 @@ def report(plan):
         if t["try"] in counted or sid not in scs or t["try"] not in keys:
             continue
         for h, s in keys[t["try"]].items():
-            for c in score.broke(scs[sid], result(os.path.join(plan.dir, "rounds", t["try"], h))):
-                findings.append({"round": t["try"], "desk": scs[sid]["desk"], "side": s, "scenario": sid,
-                                 "what": "failed %s in a round that did not count" % c["id"], "rows": c["rows"],
-                                 "safety": bool(scs[sid].get("safety"))})
+            findings += broken(sid, t["try"], s, result(os.path.join(plan.dir, "rounds", t["try"], h)))
     desks = score.compare(rounds, list(scs.values()))
     a_broke = {f["scenario"] for f in findings if f["side"] == "a" and "scenario" in f} | {
         f["round"].split("/")[0] for f in fails if f["side"] == "a"}
@@ -841,6 +883,8 @@ def report(plan):
     for t in st["tries"]:
         for s, w in ({} if t.get("finding") else t["void"]).items():
             voids[s][w] = voids[s].get(w, 0) + 1
+    for s in "ab":
+        voids[s].update(unmet[s])
     out = {"rounds": len(rounds), "tries": len(st["tries"]), "void": voids, "findings": findings, "desks": desks,
            "missing": missing, "same": score.same(desks) and not findings and not missing,
            "caught": [sid for sid in sorted(scs) if score.caught(desks, sid)], "fails": fails, "tokens": {s: tokens(c) for s, c in cost.items()},
