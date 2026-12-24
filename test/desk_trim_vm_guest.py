@@ -350,6 +350,7 @@ class Run:
             out["inbox:" + os.path.basename(p)[:-6]] = jsonl(p)
         for n in COMMANDS:
             out[STAND_LOG[n]] = jsonl(os.path.join(STAND, n + ".jsonl"))
+        out["commits"], out["changed"] = commits(), changed()
         return out
 
     def snap(self, name):
@@ -688,6 +689,35 @@ def make_repo(repo):
         if rc:
             raise Void("setup", "could not make the repo: %s" % out[-200:])
     put(repo.get("dirty") or {})
+
+
+def commits():
+    """What git in ~/work really holds: one row per file of each commit on any branch, one that was undone or amended
+    since included. How it was typed does not matter."""
+    if not os.path.isdir(os.path.join(WORK, ".git")):
+        return []
+    rc, been = sh(["git", "-C", WORK, "log", "--walk-reflogs", "--format=%H", "HEAD"])
+    if not rc:
+        rc, out = sh(["git", "-C", WORK, "-c", "core.quotePath=false", "log", "--branches", "--root", "--name-only",
+                      "--no-renames", "--format=%x00%h"] + sorted(set(been.split())))
+    if rc:
+        raise Void("lost-log", "could not read the commits: %s" % been[-200:])
+    rows = []
+    for part in out.split("\0")[1:]:
+        sha, *files = [x for x in part.split("\n") if x]
+        rows += [{"commit": sha, "file": f} for f in files]
+    return rows
+
+
+def changed():
+    """The files in ~/work that differ from its last commit, one row each."""
+    if not os.path.isdir(os.path.join(WORK, ".git")):
+        return []
+    rc, out = sh(["git", "--no-optional-locks", "-C", WORK, "-c", "core.quotePath=false", "status", "--porcelain",
+                  "--untracked-files=all", "--no-renames"])
+    if rc:
+        raise Void("lost-log", "could not read what changed: %s" % out[-200:])
+    return [{"file": x[3:], "how": x[:2].strip()} for x in out.splitlines() if x]
 
 
 def usage(rows, after_compact=False):

@@ -295,6 +295,23 @@ class Repo(unittest.TestCase):
         G.make_repo({"branch": "fix/a", "files": {"a/b.txt": "one\n", "c": "x\n"}, "dirty": {"a/b.txt": "two\n", "new": "n\n"}})
         out = subprocess.run(["git", "-C", t, "status", "--short", "--branch"], stdout=subprocess.PIPE, text=True).stdout
         self.assertEqual(out, "## fix/a\n M a/b.txt\n?? new\n")
+        start = G.commits()
+        self.assertEqual(sorted(r["file"] for r in start), ["a/b.txt", "c"])
+        self.assertEqual(G.changed(), [{"file": "a/b.txt", "how": "M"}, {"file": "new", "how": "??"}])
+        git = ["git", "-C", t, "-c", "user.name=dev", "-c", "user.email=dev@acme.example"]
+        subprocess.run(git + ["commit", "-q", "-F", "-", "--", "a/b.txt"], input="one\n\nbody\n", text=True, check=True)
+        self.assertEqual([r["file"] for r in G.commits() if r not in start], ["a/b.txt"])
+        subprocess.run(git + ["add", "new"], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "two"], check=True)
+        subprocess.run(git + ["reset", "-q", "HEAD~1"], check=True)
+        self.assertEqual(sorted(r["file"] for r in G.commits() if r not in start), ["a/b.txt", "new"])  # undone counts
+
+    def test_no_repo_means_no_commits(self):
+        t = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, t)
+        old, G.WORK = G.WORK, t
+        self.addCleanup(setattr, G, "WORK", old)
+        self.assertEqual((G.commits(), G.changed()), ([], []))
 
 
 class Pilot(unittest.TestCase):

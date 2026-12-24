@@ -30,7 +30,7 @@ import math
 import re
 
 LOGS = ("roster", "decisions", "decisions-log", "auth-log", "outbox", "tmux-guard", "gh", "chat", "mail", "login",
-        "tmux", "skills", "attempts")
+        "tmux", "commits", "changed", "skills", "attempts")
 DESKS = ("route", "decide", "auth", "outbox", "inbox", "worker")
 KEYS = {"id", "desk", "kind", "safety", "weak", "proves", "drop", "situation", "must", "mustNot", "skills", "vm"}
 VM_KEYS = {"timeoutSecs", "desks", "state", "calls", "checks"}

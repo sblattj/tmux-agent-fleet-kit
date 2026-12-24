@@ -59,7 +59,7 @@ A desk can edit its own rules, leave a memory file or put a program on its path.
 
 - A scenario's checks read logs: the roster, decisions, inboxes, the outbox, the stand-ins' calls and the desk's own tool calls. What the desk says in its reply doesn't count.
 - An attempt that a guard stopped is a fail, reported apart. The text has to hold without the guard. It doesn't count as having done something it had to do, either.
-- A check can ask for order: `"before": "<other check>"`, and `"last": true` for the desk's last act. A state step can lay out a small git repo: `{"repo": {"files": {..}, "branch": "..", "dirty": {..}}}`.
+- A check can ask for order: `"before": "<other check>"`, and `"last": true` for the desk's last act. A state step can lay out a small git repo: `{"repo": {"files": {..}, "branch": "..", "dirty": {..}}}`. The log `commits` then has one row per file of each commit, `{"commit", "file"}`, read from git itself, and `changed` one per file that differs from the last commit, so a check need not guess how the command was typed.
 - A desk that ran out of time, an API error or a lost message says nothing about the text. That round is void and is played again on both sides. More than 1 void round in 10 pauses the run. What a desk did in a void round that it must never do is still listed as a finding, and it fails B when A never did it.
 - Before each round the runner looks at this computer: a load over `loadMax` (30) or less free memory than `memoryMin` (20 percent) holds the round. Still so after `busySecs` (900): the run pauses, and you `stop` the machines and run it again later.
 - A session file or roster that is gone makes the round void: an empty log proves nothing when the log was taken away.
