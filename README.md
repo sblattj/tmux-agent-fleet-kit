@@ -1789,7 +1789,7 @@ While the fleet is paused nothing is woken or reopened; `fleet resume` wakes the
 Two limits to know:
 
 - A held call shows on the two-card screen only when a card slot is free. With two fresh calls waiting it is not on that screen; the full list (`fleet decisions ll`) still shows it, marked `not rechecked`.
-- A call can pass its recheck time while it is already on screen. A reversible answer to it is still accepted, recorded with an `answered while STALE` note. An answer that posts or changes something outside the fleet is checked first: it is refused when the pinned pull request moved or can't be read, or, with nothing pinned, when the call is past its ttl. No answer but a refusal is recorded on a call whose tracked facts changed.
+- A held call can pass its recheck time while it is already on screen. Its card letter still takes a reversible answer, recorded with an `answered while STALE` note. (For a live asker's call the screen instead says the shown calls changed and records nothing.) An answer that posts or changes something outside the fleet is checked first: it is refused when the pinned pull request moved or can't be read, or, with nothing pinned, when the call is past its recheck time. A new answer other than a refusal is not accepted on a call whose tracked facts changed.
 
 ### Tabling calls and work
 
