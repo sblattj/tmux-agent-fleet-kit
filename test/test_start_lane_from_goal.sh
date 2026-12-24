@@ -204,7 +204,8 @@ eq "F the lane is parked with no session, marked, goal active" "parked//true/act
 rm -f "$T/starts/slg-dies.die"
 out=$(msg slg-dies "try again")
 t "F a message then starts it" alive slg-dies || printf '  %s\n' "$out"
-eq "F from the goal again, not a resume" "new new" "$(cut -d' ' -f1 "$T/starts/slg-dies" | tr '\n' ' ' | sed 's/ $//')"
+# three: the first launch tries twice, in fullscreen and then on the normal screen (#1071)
+eq "F from the goal again, not a resume" "new new new" "$(cut -d' ' -f1 "$T/starts/slg-dies" | tr '\n' ' ' | sed 's/ $//')"
 moved slg-late; touch "$T/starts/slg-late.dielate"
 export FLEET_PROOF_TIMEOUT=4
 reopen slg-late

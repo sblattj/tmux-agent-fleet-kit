@@ -128,7 +128,7 @@ pictures.
 ```
 
 `tmux capture-pane -p -e -J -t <pane> -S -<n>` (default 200 lines, max 2000) plus `display -p` for the size and the
-cursor. A missing pane gives `404 {"error":"no_pane"}`.
+cursor. A pane in fullscreen (every Claude lane by default) has no scrollback, so `text` is the visible screen. A missing pane gives `404 {"error":"no_pane"}`.
 
 ## Input (typed into the pane as the human)
 
@@ -202,8 +202,12 @@ Right PageUp PageDown Home End C-c C-d C-l C-u C-r Space`. A literal is at most 
    "version": "64542408d9c16b9c0d8baaf6c5d37ebd", "policy": null,
    "callLabel": {"kind": "seen", "label": "SEEN BEFORE", "short": "SEEN BEFORE 2x",
                  "line": "same question (shown 2 times, not answered yet)"},
-   "allow": ["pick", "edit", "own", "snooze", "refuse"]}],
- "snoozed": 1, "notify": true, "retries": [
+   "allow": ["pick", "edit", "own", "snooze", "refuse"], "topic": "docs"}],
+ "snoozed": 1, "snoozedCalls": [
+  {"id": "Q344", "question": "Ship the docs page now?", "summary": null, "from": "demo-docs", "topic": "docs",
+   "kind": "time", "until": "2026-12-02T14:00:00Z", "back": "back Wed 2026-12-02 09:00 EST", "token": "5f0c...",
+   "canReturn": true}],
+ "snoozePresets": ["3h", "tomorrow 9am", "2d", "mon 9am"], "notify": true, "retries": [
   {"id": "Q340", "question": "Keep the old name?", "verbatim": "340a", "relayedTo": ["demo-api"], "badge": "failed"}]}
 ```
 
@@ -230,16 +234,25 @@ case `question` is the stem. `rec` is a flag and never a position (#59).
 
 For the card buttons (#985): `allow` is what the human may do with the call now, as on the older page (only `snooze` on a
 call with conflicting versions, `snooze` and `refuse` once its facts changed). `snoozed` counts the hidden calls, which
-are not in `calls`. `notify` is `decisions-ui.json`'s setting. `retries` lists answered calls whose relay is `failed` or
+are not in `calls`; `snoozedCalls` lists them. `notify` is `decisions-ui.json`'s setting. `retries` lists answered calls whose relay is `failed` or
 `queued`, newest first. An older hub sends none of these, and neither does one that can't read the store they come
 from; the client then hides the buttons.
+
+`snoozedCalls` (#1069): every call that is hidden until later, soonest first, always as many as `snoozed`: a snooze, `later`
+and `fleet table call` alike. `kind` is `time`, `event` (it waits on something else; `until` is null) or `unknown` (its
+return time can't be read). `back` says when in words, in the hub's own time zone. `token` names the snooze: send it back
+with a bring-back, so a call that was snoozed anew since is left alone. `canReturn` is false for a row that can't be
+brought back here. A snoozed outbox draft is not a call and is not in here: `/outbox` counts those. `snoozePresets` are
+return times to offer, in the desk's words. `topic` (#859) is what a call is about. An older hub sends none of the three.
 
 The buttons post to the older page's own routes, on the same origin with the same `X-Fleet-Token`, Host and Origin
 checks, so both pages leave the same state. Errors are `{"error": "<sentence>"}` with 400, 404 or 409.
 
 | Route | Body | Answer |
 |---|---|---|
-| `POST /decide/api/snooze` | `{"id": "Q342", "when": "1d"}` | `{"ok", "id", "snoozedUntil"}` |
+| `POST /decide/api/snooze`; `when` is what `snooze N` takes in DECIDE (`3h`, `mon 9am`, `17:30`), one it can't read or that is past is a 400 and snoozes nothing | `{"id": "Q342", "when": "1d"}` | `{"ok", "id", "snoozedUntil", "text"}`; `text` says the time back in the hub's time zone |
+| the same for a topic (#1069); only the calls in `ids` | `{"topic": "docs", "ids": ["Q342", "Q343"], "when": "1d"}` | `{"ok", "topic", "snoozed", "skipped": [{"id", "why"}], "snoozedUntil", "text"}`; `ok` is false when none was snoozed |
+| `POST /decide/api/unsnooze` (#1069): back to the open calls now, never answered | `{"id": "Q344", "token": "5f0c..."}` | `{"ok", "id", "text"}`; 409 when it was answered, moved or is back already |
 | `POST /decide/api/shown`, calls that were on screen (#1052) | `{"calls": [{"id": "Q342", "version": "6454..."}]}` | `{"ok", "counted"}`; a call closed or changed since is not counted |
 | `POST /decide/api/retry` | `{"id": "Q340"}` | `{"ok", "id", "delivery", "status"}` |
 | `POST /decide/api/refresh`; `GET` reads the last one | `{}` | `{"at", "request", "rows", "ungrounded", "errors"}` |

@@ -59,6 +59,19 @@ describe("createApi", () => {
     expect(f.seen.every((s) => header(s, "X-Fleet-Token") === "tok123")).toBe(true);
   });
 
+  test("#1069: a topic's snooze names its calls, and a bring-back the snooze it saw, with the token", async () => {
+    const f = fakeFetch([json({ ok: true }), json({ ok: true })]);
+    const api = createApi("http://127.0.0.1:7343/", "tok123", f.fetch);
+    await api.snoozeTopic("docs", ["Q1", "Q2"], "mon 9am");
+    await api.unsnooze("Q3", "t3");
+    const at = "http://127.0.0.1:7343/decide/api";
+    expect(f.seen.map((s) => [s.init?.method, s.url, JSON.parse(String(s.init!.body))])).toEqual([
+      ["POST", `${at}/snooze`, { topic: "docs", ids: ["Q1", "Q2"], when: "mon 9am" }],
+      ["POST", `${at}/unsnooze`, { id: "Q3", token: "t3" }],
+    ]);
+    expect(f.seen.every((s) => header(s, "X-Fleet-Token") === "tok123")).toBe(true);
+  });
+
   test("#1054: a draft's snooze posts to its own route, the id as one path part", async () => {
     const f = fakeFetch([json({ ok: true, id: "a:b", snoozedUntil: "2026-12-02T14:02:00Z" })]);
     await createApi("http://127.0.0.1:7343/", "tok123", f.fetch).snoozeDraft("a:b", "1d");

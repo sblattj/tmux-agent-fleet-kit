@@ -421,6 +421,14 @@ def count_markers(path, marker, was):
     return {"size": at, "marks": marks}
 
 
+def not_ours(lane, events):
+    """EVENTS without the compactions `fleet idle-compact` asked for (issue #1062): those say nothing about a loop."""
+    import fleet_mesh as m
+    d = read_json(os.path.join(m.state_dir(), "idle-compact", m._check_name(lane["name"]) + ".json"))
+    ran = d.get("compacts") or [] if d.get("session_id") == lane["session_id"] else []
+    return (e for e in events if e[0] != "compact" or not any(a <= e[1] <= b for a, b in ran))
+
+
 def look(lane, st, limit):
     """What the lane's transcript says now: {streak, context, point, window, first, dirs}, or None for nothing new."""
     cli, since, told = lane["cli"], lane["since"], bool(st.get("episode"))
@@ -433,16 +441,16 @@ def look(lane, st, limit):
         st["seen"] = now
         if now["marks"] < limit or (now["marks"] == was.get("marks") and not told and not st.get("retry")):
             return None  # the streak only grows with a compaction, so a transcript with no new one is not read again
-        return measure(FILE_EVENTS[cli](path), since)
+        return measure(not_ours(lane, FILE_EVENTS[cli](path)), since)
     if lane.get("opencodeApi") == "v2":
-        return None if oc_messages(lane) is None else measure(opencode_events(oc_messages(lane)), since)
+        return None if oc_messages(lane) is None else measure(not_ours(lane, opencode_events(oc_messages(lane))), since)
     s = oc_session(lane)
     stamp = (s.get("time") or {}).get("updated")
     if stamp and stamp == st.get("updated") and not st.get("retry") and not told:
         return None
     st["updated"] = stamp
     messages = oc_messages(lane)
-    got = measure(opencode_events(messages), since)
+    got = measure(not_ours(lane, opencode_events(messages)), since)
     last = next((m["info"] for m in reversed(messages) if (m.get("info") or {}).get("role") == "assistant"), {})
     got["point"] = compaction_point(lane["port"], last.get("providerID"), last.get("modelID"))
     got["first"] = first_request(messages, since, got["point"])

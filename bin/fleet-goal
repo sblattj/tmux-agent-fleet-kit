@@ -3,7 +3,9 @@
 #   fleet-goal new <goal.json> --goal "<text>" [--report-to NAME] [--complexity N] [--parent REF] [--bundle-reason R]
 #                                    [--decision Qn[,Qn]]
 #   fleet-goal condition <goal.json> [--report-to NAME] [--turns N]
-#   fleet-goal check <goal.json>        first line "OK" or "FAIL <path>: <why>"; exit 0/1
+#   fleet-goal check <goal.json>        first line "OK" or "FAIL <path>: <why>"; exit 0/1. After OK, one
+#                                       "NOT DONE: Q1 is open and blocks G1 ..." line per open call that blocks a phase
+#                                       or gate; still exit 0 (#908)
 #   fleet-goal wait <goal.json>         "GOAL WAIT: <call ids>" (exit 0) when only open calls remain, else
 #                                       "NOT WAITING: <why>" (exit 1); with FLEET_NAME set, GOAL WAIT also leaves
 #                                       $FLEET_STATE/goal-wait/<name>.json so the next message re-arms the /goal (#259).
@@ -42,7 +44,7 @@
 # Needs python3 (stdlib only). Portable to bash 3.2 and 5.
 set -eu
 
-usage() { sed -n '2,24p' "$0"; }
+usage() { sed -n '2,26p' "$0"; }
 
 [ $# -ge 1 ] || { usage; exit 2; }
 
@@ -102,15 +104,15 @@ def parse_flags(rest, allowed):
     return out
 
 
-def validate(path):
-    """Return None when valid, else a one-line reason."""
+def validate(path, keep=None):
+    """Return None when valid, else a one-line reason. A dict passed as keep gets the parsed file."""
     try:
-        return _validate(path)
+        return _validate(path, keep)
     except RecursionError:  # from the parser or from walk(), depending on the Python version
         return TOO_DEEP
 
 
-def _validate(path):
+def _validate(path, keep):
     try:
         with open(path) as fh:
             d = json.load(fh)
@@ -120,6 +122,8 @@ def _validate(path):
         return 'not valid JSON: %s' % e
     if not isinstance(d, dict):
         return 'top level must be an object'
+    if keep is not None:
+        keep.update(d)
     g = d.get('goal')
     if isinstance(g, dict):
         if not any(isinstance(g.get(k), str) and g.get(k).strip() for k in ('title', 'objective')):
@@ -310,11 +314,20 @@ def cmd_new(args):
 def cmd_check(args):
     if len(args) != 1:
         die('usage: fleet-goal check <goal.json>')
-    why = validate(args[0])
+    d = {}
+    why = validate(args[0], d)
     if why:
         print('FAIL %s: %s' % (args[0], why))
         sys.exit(1)
     print('OK')
+    # Issue #908: the goal judge took a "done" with a blocking call still open, since OK says only that the file is
+    # valid. The exit code stays 0, so `check && wait` works and a lane can check the file while it waits.
+    # Ids are printed escaped: one with a newline must not put a line of its own (a gate line, say) in this output.
+    for q in d[open_key(d)]:
+        if str(q['status']).lower() in WAIT_OPEN and q.get('blocks'):
+            print('NOT DONE: %s is %s and blocks %s, so no gate line counts yet; if only open calls are left, end with '
+                  'fleet-goal wait' % tuple(
+                      json.dumps(str(s))[1:-1] for s in (q['id'], str(q['status']).lower(), ', '.join(q['blocks']))))
 
 
 WAIT_OPEN = ('open', 'waiting', 'pending')

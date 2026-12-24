@@ -21,6 +21,7 @@ afterEach(cleanup);
 const wait = (ms: number) => act(() => Bun.sleep(ms));
 const row = (key: string) => document.querySelector<HTMLElement>(`[data-item="${key}"]`)!;
 const opener = (key: string) => row(key).querySelector<HTMLButtonElement>("[data-open]")!;
+// Wait on `view() === null`: a failed expect on the element itself prints the whole page and takes seconds.
 const view = () => document.querySelector<HTMLElement>(".item");
 const title = () => view()?.querySelector("h2")?.textContent ?? null;
 const chat = () => document.querySelector<HTMLElement>(".home-chat")!;
@@ -207,9 +208,45 @@ describe("kept open", () => {
   test("snooze closes it", async () => {
     const t = await start();
     fireEvent.click(opener("call:Q901"), { detail: 1 });
-    fireEvent.click(option(/Snooze/));
-    await waitFor(() => expect(view()).toBeNull());
+    fireEvent.click(option(/^Snooze 1d$/));
+    await waitFor(() => expect(view() === null).toBe(true));
     expect(t.wrote().map((w) => w.args)).toEqual([["Q901", "1d"]]);
+  });
+
+  // By selector, not by role: a role query over the whole page is slow, and this one takes many steps.
+  const until = () => view()!.querySelector<HTMLInputElement>('input[aria-label="snooze Q901 until"]')!;
+  const openPicker = () => {
+    fireEvent.click(opener("call:Q901"), { detail: 1 });
+    fireEvent.click(view()!.querySelector('button[aria-label="Snooze Q901 until..."]')!);
+  };
+
+  test("#1069: snooze until typed words closes it and says when, after the view is gone", async () => {
+    const t = await start({ snooze: async (id) => ({ ok: true, id, snoozedUntil: "2026-12-02T14:02:00Z", text: "Q901 snoozed until Wed 2026-12-02 14:02 UTC." }) });
+    openPicker();
+    fireEvent.change(until(), { target: { value: "mon 9am" } });
+    fireEvent.keyDown(until(), { key: "Enter" });
+    await waitFor(() => expect(view() === null).toBe(true));
+    expect(document.querySelector(".snooze-said")!.textContent).toContain("Q901 snoozed until Wed 2026-12-02 14:02 UTC.");
+    expect(t.wrote().map((w) => w.args)).toEqual([["Q901", "mon 9am"]]);
+  });
+
+  test("#1069: a time the desk can't read is said and leaves it open", async () => {
+    await start({ snooze: () => Promise.reject(new ApiError(400, "I can't read the time 'whenever'.")) });
+    openPicker();
+    fireEvent.change(until(), { target: { value: "whenever" } });
+    fireEvent.keyDown(until(), { key: "Enter" });
+    await waitFor(() => expect(view()!.querySelector("[role=alert]")?.textContent).toBe("I can't read the time 'whenever'."));
+    expect(until().value).toBe("whenever");
+  });
+
+  test("#1069: Escape in the picker closes only the picker, and the focus goes back to its button", async () => {
+    await start();
+    fireEvent.click(opener("call:Q901"), { detail: 1 });
+    fireEvent.click(option(/^Snooze Q901 until/));
+    fireEvent.keyDown(within(view()!).getByRole("textbox", { name: "snooze Q901 until" }), { key: "Escape" });
+    expect(title()).toBe("Q901");
+    expect(within(view()!).queryByRole("textbox", { name: "snooze Q901 until" })).toBeNull();
+    expect(document.activeElement).toBe(option(/^Snooze Q901 until/));
   });
 
   test("no click in a draft sends it: the button only writes send N, and not over the human's words", async () => {
@@ -239,7 +276,7 @@ describe("kept open", () => {
     test("snoozes this draft for a day, closes it and sends nothing", async () => {
       const t = await openDraft();
       fireEvent.click(option(/^Snooze 1d$/));
-      await waitFor(() => expect(view()).toBeNull());
+      await waitFor(() => expect(view() === null).toBe(true));
       expect(t.wrote()).toEqual([{ fn: "snoozeDraft", args: ["draft-demo-1", "1d"] }]);
     });
 

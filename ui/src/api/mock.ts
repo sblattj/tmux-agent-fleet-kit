@@ -94,7 +94,12 @@ export function createMockApi(): Api {
       const typed = "letter" in body ? `${call?.num ?? id}${body.letter}` : `${id}: ${body.text}`;
       return ok("typed", { typed });
     },
-    snooze: async (id) => ({ ok: true, id, snoozedUntil: "2026-12-02T14:02:00Z" }),
+    snooze: async (id) => ({ ok: true, id, snoozedUntil: "2026-12-02T14:02:00Z", text: `${id} snoozed until Wed 2026-12-02 14:02 UTC.` }),
+    snoozeTopic: async (topic, ids) => ({
+      ok: true, topic, snoozed: ids, skipped: [], snoozedUntil: "2026-12-02T14:02:00Z",
+      text: `topic ${topic}: ${ids.join(" ")} snoozed until Wed 2026-12-02 14:02 UTC.`,
+    }),
+    unsnooze: async (id) => ({ ok: true, id, text: `${id} is back in the open calls.` }),
     shown: async (calls) => ({ ok: true, counted: calls.length }),
     retryRelay: async (id) => ({ ok: true, id, delivery: {}, status: "relayed" }),
     refreshAll: async () => ({ at: "2026-12-01T14:02:00Z", rows: [], ungrounded: 0, errors: [] }),

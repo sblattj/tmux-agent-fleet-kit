@@ -478,11 +478,14 @@ def called_list():
 
 
 def snapshot():
-    cards, n_snoozed = open_cards()
-    # Issue #859: a snooze is a tabled call now; count those beside any old UI-state snooze still running.
-    n_snoozed += sum(1 for row in mesh.decisions() if row.get("status") == mesh.TABLED)
+    import fleet_table
+
+    every = open_cards(include_snoozed=True)[0]
+    cards = [c for c in every if not c.get("snoozedUntil")]
+    away = snoozed_calls(every)
     called = called_list()
-    return {"open": cards, "called": called, "snoozed": n_snoozed, "openCount": len(cards),
+    return {"open": cards, "called": called, "snoozed": len(away), "snoozedCalls": away,
+            "snoozePresets": list(fleet_table.SNOOZE_PRESETS), "openCount": len(cards),
             "calledCount": len(called), "desk": mesh.desk_name(), "orchestrator": mesh.orch_name(),
             "notify": bool(load_config().get("notify", True))}
 
@@ -912,17 +915,159 @@ def snooze(cid, when=None, minutes=None):
     return {"ok": True, "id": cid, "snoozedUntil": until}
 
 
-def snooze_topic(topic, when=None):
-    """Issue #859: snooze every open call in a topic until one time. Calls that refuse deferral, conflict or fail are
-    skipped and named, never half-applied: each call is tabled on its own. Raises ValueError for a topic with none."""
+def _local_stamp(at):
+    """An aware time in this machine's zone, zone named: the zone parse_when reads "9am" in."""
+    return at.astimezone().strftime("%a %Y-%m-%d %H:%M %Z")
+
+
+NO_RETURN_TIME = "no return time is saved"
+
+
+def _trigger_time(ref):
+    """The aware time of a time trigger, read as fleet_table reads it, else None."""
     import fleet_table
 
+    try:
+        return fleet_table._clock(ref)
+    except (AttributeError, OverflowError, TypeError, ValueError):
+        return None
+
+
+def back_text(trigger):
+    """When a tabled call comes back, in words, from its trigger ({"kind", "ref"})."""
+    kind, ref = trigger.get("kind"), trigger.get("ref")
+    if not (isinstance(kind, str) and isinstance(ref, str) and kind and ref):
+        return NO_RETURN_TIME
+    if kind != "time":
+        return "back when " + {"call-answered": "%s is answered", "goal-done": "%s's goal is done",
+                               "issue-closed": "%s is closed", "account-reset": "account %s resets"}.get(
+                                   kind, kind.replace("%", "%%") + " %s happens") % ref
+    at = _trigger_time(ref)
+    if at is None:
+        return NO_RETURN_TIME
+    try:
+        past = at <= datetime.datetime.now(datetime.timezone.utc)
+        return ("due back since " if past else "back ") + _local_stamp(at)
+    except (OverflowError, ValueError):
+        return NO_RETURN_TIME
+
+
+# What fleet_table reads of a tabled call when it returns it: a row without one of them can't be brought back.
+_TABLE_KEYS = ("kind", "owner", "token", "reason", "note", "next", "files")
+
+
+def _can_return(table):
+    return isinstance(table, dict) and all(k in table for k in _TABLE_KEYS) and bool(table["token"] and table["owner"])
+
+
+def snoozed_calls(cards=None):
+    """Issue #1069: every call that is hidden until later, soonest first: the tabled ones (a snooze, `later`, `fleet table
+    call`) and any old UI-state snooze still running. Both pages list these and their count is this list's length.
+    `cards` are open_cards(include_snoozed=True)'s, for a caller that has them. Snoozed OUTBOX drafts are no calls: the
+    Drafts panel counts those."""
+    cards = open_cards(include_snoozed=True)[0] if cards is None else cards
+    try:
+        roster = mesh.load_roster()
+    except (OSError, ValueError, RecursionError):
+        roster = {}
+    out = {}
+
+    def add(row, topic, trigger, token, can):
+        back = back_text(trigger)
+        timed = trigger.get("kind") == "time" and back != NO_RETURN_TIME
+        out[row["id"]] = {
+            "id": row["id"], "question": str(row.get("question") or ""), "summary": mesh.call_summary(row),
+            "from": str(row.get("from") or ""), "topic": topic, "back": back, "token": token, "canReturn": can,
+            "kind": "time" if timed else "unknown" if back == NO_RETURN_TIME else "event",
+            "until": _trigger_time(trigger["ref"]).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if timed else None}
+
+    for row in {r["id"]: r for r in mesh.decisions() if r.get("id")}.values():  # the last row of an id is the call
+        if row.get("status") == mesh.TABLED:
+            table = row.get("table") if isinstance(row.get("table"), dict) else {}
+            trigger = table.get("trigger") if isinstance(table.get("trigger"), dict) else {}
+            can = _can_return(table)
+            add(row, mesh.call_topic(row, roster)[0], trigger, table["token"] if can else None, can)
+    for card in cards:
+        if card.get("snoozedUntil") and card["id"] not in out:
+            add(card, card.get("topic") or "", {"kind": "time", "ref": card["snoozedUntil"]},
+                "ui:" + card["snoozedUntil"], True)
+    return sorted(out.values(), key=lambda r: (r["until"] is None, r["until"] or "", _idnum(r["id"])))
+
+
+class NotSnoozed(AlreadyAnswered):
+    """The call to bring back is open already, or was snoozed until another time since."""
+
+
+def _was_moved(cid):
+    return NotSnoozed("%s was moved to another time since this list was drawn. Nothing was changed; "
+                      "look at the new time and try again." % cid)
+
+
+def unsnooze(cid, token=None):
+    """Issue #1069: bring a snoozed call back to the open calls now, as `fleet table resume` does; it is never answered.
+    `token` is the listed one: a call snoozed anew since is left alone. Only the human or DECIDE."""
+    import fleet_table
+
+    mesh.overtaken_fence("bring back a snoozed call")
+    if not isinstance(cid, str) or not cid:
+        raise NotFound("no such call: %s" % cid)
+    cid = mesh.canonical_id(cid)
+    done = {"ok": True, "id": cid, "text": "%s is back in the open calls." % cid}
+    row = mesh.get_decision(cid) or {}
+    if row.get("status") == mesh.TABLED:
+        table = row.get("table")
+        if not _can_return(table):
+            raise ValueError("%s can't be brought back here: its saved return details are damaged. Nothing was "
+                             "changed." % cid)
+        if token and token != table["token"]:
+            raise _was_moved(cid)
+        returned, errors = fleet_table._return_calls([(cid, table["token"])])
+        if returned:
+            return done
+        if errors:
+            raise ValueError("%s was not brought back: %s" % (cid, "; ".join(errors)))
+        row = mesh.get_decision(cid) or {}  # another writer got there first
+        if row.get("status") == mesh.TABLED:
+            raise _was_moved(cid)
+    card = find_open(cid)  # answered, closed or unknown: its own words
+    until = card.get("snoozedUntil")
+    if not until:
+        raise NotSnoozed("%s is already back in the open calls." % cid)
+    if token and token != "ui:" + until:
+        raise _was_moved(cid)
+    lk = _lock()
+    try:
+        st = ui_state()
+        (st.get("snoozed") or {}).pop(card["id"], None)
+        _save_ui_state(st)
+    finally:
+        lk.close()
+    return done
+
+
+def snooze_topic(topic, when=None, ids=None):
+    """Issue #859: snooze every open call in a topic until one time. Calls that refuse deferral, conflict or fail are
+    skipped and named, never half-applied: each call is tabled on its own. Raises ValueError for a topic with none.
+    `ids` (#1069) are the calls a page showed under the topic: only those are snoozed, so one that came in since stays."""
+    import fleet_table
+
+    if ids is not None and not (isinstance(ids, list) and all(isinstance(i, str) for i in ids)):
+        raise ValueError("ids must be a list of call ids")
     requested = fleet_table.parse_when(when)
-    want = mesh.clean_topic(topic)
-    cards = [c for c in open_cards(include_snoozed=True)[0] if (c.get("topic") or "").lower() == want.lower()]
+    if requested <= datetime.datetime.now(datetime.timezone.utc):
+        raise ValueError("Give a return time in the future.")
+    # A topic that open calls have is one, also where clean_topic would refuse it typed: the name of another fleet's lane.
+    want = topic.strip() if isinstance(topic, str) else ""
+    cards = [c for c in open_cards(include_snoozed=True)[0] if want and (c.get("topic") or "").lower() == want.lower()]
     if not cards:
+        want = mesh.clean_topic(topic)
         raise ValueError("no open call has topic %s (fleet decisions lc --by topic lists them)" % want)
     done, skipped = [], []
+    if ids is not None:
+        here = {c["id"] for c in cards}
+        cards = [c for c in cards if c["id"] in ids]
+        skipped = [{"id": i, "why": "no longer an open call with this topic"} for i in _uniq(ids) if i not in here]
     for card in sorted(cards, key=lambda c: _idnum(c["id"])):
         if "snooze" not in card["allow"] or card.get("conflict"):
             skipped.append({"id": card["id"], "why": "conflicting versions" if card.get("conflict")
@@ -938,8 +1083,7 @@ def snooze_topic(topic, when=None):
 
 def snooze_text(res):
     """One line for a snooze result, in local time."""
-    until = datetime.datetime.fromisoformat(res["snoozedUntil"].replace("Z", "+00:00")).astimezone()
-    stamp = until.strftime("%a %Y-%m-%d %H:%M %Z")
+    stamp = _local_stamp(datetime.datetime.fromisoformat(res["snoozedUntil"].replace("Z", "+00:00")))
     if "topic" not in res:
         return "%s snoozed until %s." % (res["id"], stamp)
     line = "topic %s: %s snoozed until %s." % (res["topic"], " ".join(res["snoozed"]) or "nothing", stamp)
@@ -2832,6 +2976,7 @@ class Hub:
         self.cfg, self.url_for = cfg, url_for
         self.cond = threading.Condition()
         self.version, self.sig = 0, None
+        self.runs_out = None  # when the next snooze ends, in epoch seconds: that alone writes no file (#1069)
         self.known = None
         self.payload = "{}"
 
@@ -2858,15 +3003,18 @@ class Hub:
 
     def tick(self):
         sig = self.signature()
-        if sig == self.sig:
+        if sig == self.sig and (self.runs_out is None or time.time() < self.runs_out):
             return
-        self.sig = sig
+        self.sig, began = sig, time.time()
         try:
             snap = snapshot()
         except Exception as e:  # a half-written file: try again next tick
             mesh.log("decisions-ui snapshot error: %s" % e)
             self.sig = None
             return
+        # `until` has whole seconds, so a snooze is surely over one second later
+        ends = [_parse_at(r["until"]).timestamp() + 1 for r in snap["snoozedCalls"] if r["until"]]
+        self.runs_out = min((t for t in ends if t > began), default=None)
         ids = {c["id"] for c in snap["open"]}
         if self.known is not None:
             for c in snap["open"]:
@@ -3004,7 +3152,11 @@ def make_handler(token, hub, allowed_hosts):
                     res = learn_this(body.get("id"))
                 elif path == "/api/snooze":
                     res = (snooze(body.get("id"), minutes=body["minutes"]) if body.get("minutes")
+                           else snooze_topic(body["topic"], body.get("when"), body.get("ids")) if body.get("topic")
                            else snooze(body.get("id"), body.get("when")))
+                    res["text"] = snooze_text(res)  # the time back in this machine's zone, which read it (#1069)
+                elif path == "/api/unsnooze":
+                    res = unsnooze(body.get("id"), body.get("token"))
                 elif path == "/api/refresh":
                     res = refresh_all(origin=origin_page())
                 elif path == "/api/refresh/choose":

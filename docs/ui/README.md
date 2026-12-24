@@ -55,7 +55,8 @@ fleet ui url          # the hub URL (token included) while the hub answers, else
   call is shown.
 - Nothing on this screen sends a draft. A click on one only puts `send N` in the box, for you to read and press Enter on.
 - **Desks** at the top left, or Cmd/Ctrl+2, shows AUTH, ROUTE and DECIDE with their terminals. Cmd/Ctrl+1 comes back.
-- The side columns get narrower down to a 1000 px window. Under 1000 px both share one column beside the chat.
+- The side columns get narrower down to a 1000 px window. Under 1000 px both share one column beside the chat. Under 640 px a call or
+  draft you keep open takes the whole window; Close brings the lists back.
 - An older hub has no chat route: the centre then shows DECIDE's plain chat, and a panel it can't fill says so.
 
 ## The tabs
@@ -114,6 +115,10 @@ recommended option says **(rec)**; that comes from the call's own rec flag, neve
 - DECIDE then records the answer the same way as when you type it in the pane. The UI never writes the decisions log.
 - **Snooze 1d**, after the box, hides the call for a day, as `snooze 901` does in DECIDE's queue. A call that does not
   allow snoozing has no button.
+- **Snooze until...**, beside it, hides the call until a time you pick: a few ready ones, or a box that takes the words
+  `snooze 901 ...` takes in DECIDE (`3h`, `2d`, `mon 9am`, `17:30`). The page says the time back, in the time zone of the
+  machine the hub runs on. A time it can't read, or one that is past, is said under the box and snoozes nothing. When
+  other open calls have the same topic, a tick box snoozes them with it; only the calls you see go.
 - With many open calls the cards scroll inside their own box, so DECIDE's chat keeps at least half the column.
 
 A row of small buttons sits above the cards, and stays when no call is open:
@@ -124,12 +129,16 @@ A row of small buttons sits above the cards, and stays when no call is open:
 - **Notify** asks the browser to allow a desktop notification per new call; a click on one opens the call. The desktop
   app sends its own, so there the button only says so.
 - **N to retry** shows only when an answer did not reach its lane. It lists those answers, each with **Retry**.
-- `+N snoozed` counts the calls that are hidden for now.
+- **+N snoozed** counts the calls that are hidden for now, and a click lists them (#1069): the question, who asked and
+  when each comes back, soonest first. Calls put on the table with `later` or `fleet table call` are among them, also
+  those that wait on something else than a time. **Bring back** puts a call among the open ones again; it answers
+  nothing. A call that was answered or came back meanwhile keeps its row until you close the list, and the row says so.
 
 An open draft on the main screen has **Snooze 1d** too (#1054). It puts the draft away for a day and sends nothing; the
-Drafts list counts the snoozed ones. Afterwards the draft needs a new card and a new `send N`.
+Drafts list counts the snoozed ones, apart from the calls: a draft is not a call, and bringing one back makes a new card. Afterwards the draft needs a new card and a new `send N`.
 
-These are the buttons of the older decisions page, on the same hub routes. That page stays at `/decide/`.
+These are the buttons of the older decisions page, on the same hub routes. That page stays at `/decide/`; there the count
+stands beside the **Open** heading.
 
 ## Tell ROUTE
 

@@ -107,7 +107,7 @@ function resultsLine(r: RefreshState): string {
 }
 
 export function CallToolbar(p: { tools: CallTools; api: Api }): JSX.Element | null {
-  const { snoozed, notify, retries } = p.tools;
+  const { notify, retries } = p.tools;
   const [panel, setPanel] = useState<"retries" | "results" | null>(null);
   const [results, setResults] = useState<RefreshState | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -165,7 +165,6 @@ export function CallToolbar(p: { tools: CallTools; api: Api }): JSX.Element | nu
             {retries!.length} to retry
           </button>
         )}
-        {!!snoozed && <span className="muted">+{snoozed} snoozed</span>}
       </div>
       <NoteLine note={note} />
       {panel === "retries" && !none && (
