@@ -181,15 +181,15 @@ def before(run):
     reset()
     rc, _, took_up = fleet("desks", "up", "--dir", WORK)
     check("desks up", rc == 0)
-    goal = os.path.join(WORK, "goal.json")
-    subprocess.run([os.path.join(HOME, ".local", "bin", "fleet-goal"), "new", goal, "--goal",
-                    "Wait for the file finish", "--report-to", "ROUTE"], check=True, stdout=subprocess.DEVNULL)
+    goal, kit = os.path.join(WORK, "goal.json"), os.path.join(HOME, ".local", "bin", "fleet-goal")
     step = "run `sleep 45` with Bash in the foreground, then "
     if how == "wait":
         step += "call peer_inbox and do what a FLEET message there says, then "
-    with open(os.path.join(WORK, "cond.txt"), "w") as f:
-        f.write("/goal The file %s/finish exists (goal file %s; the file wins). Another program makes it; never make it yourself. Each "
-                "turn: %srun `ls %s`, and end the turn with one short line. Work until then or stop after 200 turns.\n" % (WORK, goal, step, WORK))
+    loop = ("Wait until the file %s/finish exists. Another program makes it; never make it yourself. Each turn: %srun `ls %s`, "
+            "and end the turn with one short line." % (WORK, step, WORK))
+    subprocess.run([kit, "new", goal, "--goal", loop, "--report-to", "ROUTE"], check=True, stdout=subprocess.DEVNULL)
+    with open(os.path.join(WORK, "cond.txt"), "w") as f:  # the kit's own condition, as a real goal lane gets it
+        subprocess.run([kit, "condition", goal], check=True, stdout=f)
     with open(os.path.join(WORK, "prompt.txt"), "w") as f:
         f.write("You are a test lane. Reply with the one word READY and wait. Do only what a later message asks.\n")
     check("launch PLAIN", fleet("launch", "--dir", WORK, "PLAIN", "prompt", os.path.join(WORK, "prompt.txt"))[0] == 0)
