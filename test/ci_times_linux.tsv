@@ -502,6 +502,7 @@ test_ui_auto.py	3.4
 test_ui_build_client.py	1.5
 test_ui_calls.py	2.0
 test_ui_e2e.py	5.4
+test_ui_hold.py	3.0
 test_ui_input.py	10.5
 test_ui_lanes.py	6.6
 test_ui_snoozed_calls.py	22.5
