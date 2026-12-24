@@ -10,6 +10,8 @@ export interface ShownCall {
   id: string;
   num: string;
   version?: string | null;
+  /** it was drawn as out of date */
+  stale?: boolean;
 }
 export type Post = (call: ShownCall, body: AnswerBody) => Promise<InputResult>;
 
@@ -21,7 +23,8 @@ export interface AnswerState {
   error: boolean;
 }
 export type Outcome =
-  | { kind: "sent"; typed: string }
+  /** `waits`: it is in the hub, and Undo still works */
+  | { kind: "sent"; typed: string; waits?: boolean }
   /** the hub typed nothing */
   | { kind: "refused"; error: unknown }
   /** no clear reply: it may have been typed, so it stays locked */
@@ -57,6 +60,15 @@ export const answerState = (c: ShownCall): AnswerState => states.get(keyOf(c)) ?
 /** Draws again whenever any answer moves on. */
 export const useAnswers = (): number => useSyncExternalStore(subscribe, () => rev);
 
+/** The answer was undone, or the hub never sent it: this version can be answered again. One still on its way stays locked. */
+export function freeAnswer(c: Pick<ShownCall, "id" | "version">): void {
+  const key = keyOf({ num: "", ...c });
+  const phase = states.get(key)?.phase;
+  if (phase === undefined || phase === "free" || phase === "sending") return;
+  states.delete(key);
+  changed();
+}
+
 /** Post one letter. null: this version was already answered from here, so nothing was posted. */
 export async function answerOnce(call: ShownCall, letter: string, post: Post): Promise<Outcome | null> {
   const key = keyOf(call);
@@ -71,8 +83,9 @@ export async function answerOnce(call: ShownCall, letter: string, post: Post): P
       return { kind: "refused", error };
     }
     const was = r.typed ?? typed;
-    put(key, { phase: "sent", typed: was, note: `typed ${was}`, error: false });
-    return { kind: "sent", typed: was };
+    const note = r.waits ? `${was} goes to DECIDE in a few seconds. Undo is at the foot of the page.` : `typed ${was}`;
+    put(key, { phase: "sent", typed: was, note, error: false });
+    return { kind: "sent", typed: was, ...(r.waits && { waits: true }) };
   } catch (error) {
     if (surelyFailed(error)) {
       put(key, { ...FREE, note: errorNote(error), error: true });

@@ -1,21 +1,15 @@
-// One call or draft over the chat, above the message box (#989). At the top the whole text; next to the box a short
-// version with the options and the recommended one. A quick look (`kept` false) has no button at all. Once kept open, an
-// option answers with the version on screen, so the hub refuses a call that changed since, and one version is answered
-// once (answers.ts). A draft has no way to be sent from here: one button only writes "send N" in the box, the other puts the draft away for a day.
-import { useEffect, useImperativeHandle, useRef, useState, type JSX, type ReactNode, type Ref } from "react";
+// One call or draft over the chat, above the message box (#989). An open call is OpenCall.tsx. An answered call, a closed
+// one and a draft have the whole text at the top and a short version next to the box. A quick look (`kept` false) has no
+// button at all. A draft has no way to be sent from here: one button only writes "send N" in the box, the other puts the draft away for a day.
+import { useEffect, useRef, useState, type JSX, type ReactNode, type Ref } from "react";
 import { isUnsupported } from "../../api/client";
-import type { Call, CallOption, DecisionRow, DraftRow, DraftText } from "../../api/types";
-import { LabelLine, LabelTag } from "../../calls/CallLabel";
-import { useOnScreen } from "../../calls/onScreen";
+import type { Call, DecisionRow, DraftRow, DraftText } from "../../api/types";
 import { errorNote } from "../../compose/errorNote";
-import { SnoozeUntil, type Later } from "../../calls/SnoozeUntil";
-import { answerOnce, answerState, useAnswers, type Post } from "../answers";
-import { addressed, byHand, callSummary, copyWords, optionText, type Item } from "../item";
+import type { Post } from "../answers";
+import { byHand, callSummary, copyWords, optionText, type Item } from "../item";
 import { oneLine, sendText } from "../right/format";
+import { OpenCall, type OpenCallKeys } from "./OpenCall";
 import "./item.css";
-
-/** A click this soon after the call changed on screen was aimed at the old one. */
-export const CHANGED_MS = 600;
 
 export interface ItemViewProps {
   item: Item;
@@ -28,12 +22,13 @@ export interface ItemViewProps {
   boxRef?: Ref<HTMLElement>;
   onClose(): void;
   post: Post;
-  /** snoozes it, says so and closes this view */
-  onSnooze: Later["run"];
-  /** the return times to offer; missing on a hub that has none (#1069) */
-  snoozePresets?: string[];
-  /** the open calls of the same topic, this one included */
-  sameTopic?: string[];
+  /** opens the choice of a return time for this call */
+  onSnooze(): void;
+  /** it took the place of the call just answered (#1078) */
+  movedOn?: boolean;
+  keys?: Ref<OpenCallKeys>;
+  onUndo?(entryId: string): void;
+  leavesAt?(entryId: string): number | null;
   /** missing on a hub that can't snooze a draft */
   onSnoozeDraft?(id: string): Promise<{ snoozedUntil: string }>;
   readDraft(id: string): Promise<DraftText>;
@@ -43,24 +38,17 @@ export interface ItemViewProps {
   onFill(text: string): boolean;
 }
 
-const firstRec = (options: CallOption[]) => [...options.filter((o) => o.rec), ...options.filter((o) => !o.rec)];
-
 function Frame(p: {
   name: string;
   from?: string | null;
   view: ItemViewProps;
-  /** the open call it draws; none for a closed or answered one */
-  open?: Call;
   full: ReactNode;
   children: ReactNode;
 }): JSX.Element {
   const { kept, onClose, boxRef } = p.view;
-  const box = useOnScreen<HTMLElement>(p.open?.id ?? null, p.open?.version);
-  useImperativeHandle(boxRef, () => box.current!, [box]);
   return (
-    <section ref={box} className="item" tabIndex={-1} data-kept={kept} aria-label={kept ? `${p.name} in full` : `${p.name}, quick look`}>
+    <section ref={boxRef} className="item" tabIndex={-1} data-kept={kept} aria-label={kept ? `${p.name} in full` : `${p.name}, quick look`}>
       <header className="item-top">
-        <LabelTag label={p.open?.callLabel} />
         <h2>{p.name}</h2>
         {p.from && <span className="item-dim">from {p.from}</span>}
         <span className="item-grow" />
@@ -74,7 +62,6 @@ function Frame(p: {
       </header>
       {/* both parts can scroll, so both can be reached with the keyboard */}
       <div className="item-full" tabIndex={kept ? 0 : -1} role="group" aria-label="Full text">
-        <LabelLine label={p.open?.callLabel} />
         {p.full}
       </div>
       <div className="item-short" tabIndex={kept ? 0 : -1} role="group" aria-label="In short">
@@ -111,110 +98,6 @@ function FullCall(p: { call: Call }): JSX.Element {
         </p>
       )}
     </>
-  );
-}
-
-function OpenCall(p: { call: Call; view: ItemViewProps }): JSX.Element {
-  const { call: c, view: v } = p;
-  useAnswers();
-  const s = answerState(c);
-  const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
-  const [snoozing, setSnoozing] = useState(false);
-
-  // A call that changes while it is open says so, and a click already on its way to the old text does nothing.
-  const version = useRef(c.version);
-  const changedAt = useRef(-Infinity);
-  const [changed, setChanged] = useState(false);
-  useEffect(() => {
-    if (version.current === c.version) return;
-    version.current = c.version;
-    changedAt.current = performance.now();
-    setChanged(true);
-    setNote(null);
-  }, [c.version]);
-
-  const closed = c.allow !== undefined && !c.allow.includes("pick");
-  const unchecked = !c.version;
-  const locked = s.phase !== "free";
-  const pick = async (o: CallOption) => {
-    if (closed || unchecked) return;
-    if (performance.now() - changedAt.current < CHANGED_MS) {
-      setNote({ text: "This call just changed. Nothing was sent; read it again.", error: true });
-      return;
-    }
-    setNote(null);
-    await answerOnce(c, o.letter, v.post);
-  };
-  const snooze = async () => {
-    setSnoozing(true);
-    try {
-      setNote({ text: (await v.onSnooze({ id: c.id }, "1d")).text, error: false });
-    } catch (e) {
-      setNote({ text: errorNote(e), error: true });
-      setSnoozing(false);
-    }
-  };
-
-  const other = addressed(v.text);
-  const said = note ?? (s.note ? { text: s.note, error: s.error } : null);
-  const rec = c.options.find((o) => o.rec);
-  return (
-    <Frame name={c.id} from={c.from} view={v} open={c} full={<FullCall call={c} />}>
-      <p className="item-sum two-lines" title={oneLine(c.question)}>{callSummary(c)}</p>
-      <div className="item-options">
-        {firstRec(c.options).map((o) => {
-          const words = (
-            <span className="two-lines">
-              {o.letter}) {o.text}
-              {o.rec ? " (recommended)" : ""}
-            </span>
-          );
-          return v.kept ? (
-            <button
-              key={o.letter}
-              type="button"
-              className={o.rec ? "item-option item-option-rec" : "item-option"}
-              disabled={locked || closed || unchecked || snoozing}
-              title={o.text}
-              onClick={() => void pick(o)}
-            >
-              {words}
-            </button>
-          ) : (
-            <span key={o.letter} className={o.rec ? "item-option item-option-rec" : "item-option"}>
-              {words}
-            </span>
-          );
-        })}
-      </div>
-      {rec?.downside && <p className="item-dim two-lines">Downside of the recommended one: {rec.downside}</p>}
-      {changed && !locked && <p className="item-warn">This call changed while it was open. Read it again before you answer.</p>}
-      {closed && <p className="item-warn">The facts behind this call changed, so it can't be picked here.</p>}
-      {!closed && unchecked && <p className="item-warn">This call can't be checked for changes, so its buttons are off. Answer in the box.</p>}
-      {said && (
-        <p className={said.error ? "item-warn" : "item-dim"} role="status">
-          {said.text}
-        </p>
-      )}
-      {other && other !== c.num && (
-        <p className="item-warn" role="status">
-          The box below starts with {other}, so it answers call {other}, not this one.
-        </p>
-      )}
-      {v.kept && (
-        <div className="item-foot">
-          <Address name={c.id} label={`Answer ${c.id} in my own words`} view={v} />
-          {c.allow?.includes("snooze") && (
-            <button type="button" className="item-quiet" disabled={snoozing || locked} onClick={() => void snooze()}>
-              Snooze 1d
-            </button>
-          )}
-          {c.allow?.includes("snooze") && v.snoozePresets && (
-            <SnoozeUntil call={c} group={v.sameTopic ?? []} later={{ presets: v.snoozePresets, run: v.onSnooze }} disabled={snoozing || locked} quiet="item-quiet" />
-          )}
-        </div>
-      )}
-    </Frame>
   );
 }
 
@@ -381,7 +264,7 @@ function Draft(p: { draft: DraftRow; gone: boolean; view: ItemViewProps }): JSX.
 
 export function ItemView(p: ItemViewProps): JSX.Element {
   const i = p.item;
-  if (i.kind === "call") return <OpenCall call={i.call} view={p} />;
+  if (i.kind === "call") return <OpenCall {...p} call={i.call} />;
   if (i.kind === "closed") return <Closed call={i.call} view={p} />;
   if (i.kind === "answered") return <Answered row={i.row} view={p} />;
   return <Draft draft={i.draft} gone={i.gone} view={p} />;

@@ -152,6 +152,79 @@ export interface Call {
   version?: string | null;
   /** #1052: what the human already did with this call; null when it can't be made, absent from an older hub */
   callLabel?: CallLabel | null;
+  /** #1078: what the side list says about the call, by the desk's own rules; an older hub does not send it */
+  facts?: CallFacts;
+}
+
+/** #1078: see "facts" in docs/ui/api-v1.md */
+export interface CallFacts {
+  /** why it needs an answer now; null when it can stay in its area */
+  now: string | null;
+  /** why it can't be answered in one click or in a batch; null when it can */
+  alone: string | null;
+  /** only `send NUMBER` in DECIDE answers it */
+  send: boolean;
+  /** letters that act outside the fleet or can't be undone */
+  posts: string[];
+  /** letters whose claims nobody checked */
+  unchecked: string[];
+  /** lanes that wait on it */
+  lanes: string[];
+  askerRec: string | null;
+  /** DECIDE's pick, only where it differs from the asker's */
+  deskRec: string | null;
+  deskWhy: string | null;
+  /** the calls one answer closes with it */
+  joinedWith: string[];
+}
+
+export type AnswerWait = "waiting" | "undone" | "sending" | "typed" | "recorded" | "not-sent" | "unsure" | "settled";
+
+/** #1078: one call in an answer that waits in the hub, or left it */
+export interface AnswerItem {
+  id: string;
+  letter: string | null;
+  text: string | null;
+  says: string | null;
+  summary: string | null;
+  version: string | null;
+  recorded: string | null;
+}
+
+export interface AnswerEntry {
+  id: string;
+  state: AnswerWait;
+  /** what DECIDE gets, "342a 343b" */
+  typed: string;
+  /** seconds until it is typed; null once it is not waiting */
+  leavesIn: number | null;
+  at: number;
+  stateAt: number | null;
+  /** seconds since the state changed */
+  ago: number;
+  reason: string | null;
+  unrecorded: boolean;
+  items: AnswerItem[];
+}
+
+/** GET /api/v1/answers, newest first */
+export interface AnswersState {
+  wait: number;
+  entries: AnswerEntry[];
+}
+
+/** POST /api/v1/answers */
+export interface PutAnswers {
+  /** one per click, so a repeat of the same click is one answer */
+  key: string;
+  items: { id: string; letter?: string; text?: string; version: string; sawStale: boolean }[];
+}
+
+export interface UndoResult {
+  ok: boolean;
+  /** false once it is being typed */
+  undone: boolean;
+  state: AnswerWait;
 }
 
 /** #1052: the hub's own words (lib/fleet_call_labels.py), drawn as they are */
@@ -339,6 +412,8 @@ export interface InputResult {
   detail?: string;
   /** /answer only: what was typed into DECIDE's pane */
   typed?: string;
+  /** #1078: it is in the hub and can still be undone; nothing was typed yet */
+  waits?: boolean;
 }
 
 export type Key =

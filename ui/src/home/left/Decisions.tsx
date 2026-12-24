@@ -1,27 +1,30 @@
-// Left column, top: the open calls, each as a summary of at most two lines with the asker's rec (letter and words) as a
-// button, and the answered ones folded to one line below (#989). The whole call opens in the middle column. A rec click answers with the version on
-// screen; the hub refuses a stale one. It types into DECIDE's pane, so this panel says "sent", never "answered".
-// Anything that makes a one-click answer unsafe (no rec, no version, past its TTL, not open to a pick) turns the rec
-// into a way to open the call. Every open call is always listed: only answered ones fold.
-import { useId, useLayoutEffect, useRef, useState, type ComponentProps, type JSX } from "react";
-import { ApiError, STALE_VERSION, type Call, type CallOption, type CallsState, type DecisionRow, type DecisionsState, type PanelProps } from "../../api/types";
+// The side list (#1078): the calls that need an answer now, then the rest by area. A row's title opens the call in the
+// middle, and its pick answers it with the version on screen, which the hub refuses when the call changed. Anything that
+// makes one click unsafe (no pick, two different picks, out of date, acts outside the fleet) makes the pick open the call.
+// While the mouse is over the list no row moves by itself (useSteady).
+import { useContext, useLayoutEffect, useRef, useState, type ComponentProps, type JSX, type ReactNode } from "react";
+import { ApiError, STALE_VERSION, type AnswerEntry, type Call } from "../../api/types";
 import { LabelTag } from "../../calls/CallLabel";
 import { useOnScreen } from "../../calls/onScreen";
 import { errorNote } from "../../compose/errorNote";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
+import { lookAt, oneClick, sections, type Pick } from "../callFacts";
 import { isUnsure } from "../centre/sends";
-import { callKey, callSummary, optionText } from "../item";
+import { callKey, callSummary } from "../item";
+import { LiveAnswers } from "../ledger";
 import { Panel } from "../Panel";
 import { oneLine } from "../right/format";
-import { stateLine } from "../right/RightPanel";
+import { useSteady, type SteadyRow } from "../useSteady";
 import "./left.css";
 
 /** A mouse click this soon after the rows moved was aimed at what stood there before, so it sends nothing. */
 export const MOVED_MS = 600;
 
 export interface DecisionsProps {
-  calls: CallsState | null;
-  answered: PanelProps<DecisionsState>;
+  /** the open calls to list: the filter and the answers on their way are already taken out. null: still loading */
+  calls: Call[] | null;
+  /** why the list is empty */
+  empty?: string;
   post: Post;
   /** the item kept open in the middle */
   held?: string | null;
@@ -29,57 +32,106 @@ export interface DecisionsProps {
   onOpen(key: string, byKey: boolean): void;
   /** the list on screen is out of date: read the calls again now */
   onStale(): void;
-}
-
-/** Why the rec can't be sent in one click; null when it can. */
-function holdReason(call: Call): string | null {
-  if (call.stale) return "out of date";
-  if (!call.version || (call.allow && !call.allow.includes("pick"))) return "needs a look";
-  return null;
-}
-
-/** What was answered, in words: the picked option's own text when the log has it, else its letter, else what was typed. */
-function answerWords(d: DecisionRow): string {
-  if (!d.pick) return oneLine(d.answer || d.kind);
-  const option = d.options?.find((o) => o.letter === d.pick);
-  return option ? `${d.pick}) ${optionText(option)}` : `picked ${d.pick}`;
+  /** goes up with everything the human does to a call here */
+  acted?: number;
+  ticked?: ReadonlySet<string>;
+  onTick?(ids: string[], on: boolean): void;
+  /** opens the review of a batch; missing on a hub that takes none */
+  onBatch?(title: string, ids: string[]): void;
+  onSnooze?(ids: string[]): void;
+  /** answers that did not go out, or may not have */
+  trouble?: AnswerEntry[];
+  onTrouble?(): void;
 }
 
 /** The list item of one open call. */
-function WaitRow({ call, ...rest }: { call: Call } & ComponentProps<"li">): JSX.Element {
-  return <li ref={useOnScreen<HTMLLIElement>(call.id, call.version)} className="wait-row" {...rest} />;
+function WaitRow({ call, gone, ...rest }: { call: Call; gone: boolean } & ComponentProps<"li">): JSX.Element {
+  return <li ref={useOnScreen<HTMLLIElement>(gone ? null : call.id, call.version)} className="wait-row" {...rest} />;
+}
+
+/** "by 14:30", "by Fri 09:00" */
+const DAY = 86_400_000;
+export function byTime(iso: string, now = new Date()): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  // a week from now has today's weekday, so a day that far off gets its date
+  if (d.getTime() - now.getTime() > 6 * DAY) return `by ${d.toLocaleDateString([], { month: "short", day: "numeric" })}`;
+  return d.toDateString() === now.toDateString() ? `by ${time}` : `by ${d.toLocaleDateString([], { weekday: "short" })} ${time}`;
+}
+
+/** The small facts under a title. What takes a second look is in the warning colour. */
+export function CallTags(p: { call: Call; list?: boolean }): JSX.Element | null {
+  const { call: c } = p;
+  const f = c.facts;
+  const tags: ReactNode[] = [];
+  const add = (key: string, text: string, warn = false, title?: string) =>
+    tags.push(
+      <span key={key} className={warn ? "tag tag-warn" : "tag"} title={title}>
+        {text}
+      </span>,
+    );
+  // Every call goes out of date some day; in the list that is worth a tag only when it is less than a day off.
+  const left = c.dueAt ? Date.parse(c.dueAt) - Date.now() : NaN;
+  if (left > 0 && (!p.list || left < DAY)) add("due", byTime(c.dueAt!), left < 2 * 3_600_000, "after this it is out of date");
+  if (f?.lanes.length) add("lanes", f.lanes.length === 1 ? "1 lane waiting" : `${f.lanes.length} lanes waiting`, false, f.lanes.join(", "));
+  if (f?.posts.length) add("posts", "can't be undone", true, `${f.posts.join(", ")}: acts outside the fleet`);
+  if (c.stale) add("stale", "out of date", true, c.ageText);
+  if (f?.unchecked.length) add("claims", "claims not checked", true);
+  if (f?.joinedWith.length) add("joined", `answers ${f.joinedWith.join(", ")} too`);
+  if (c.callLabel) tags.unshift(<LabelTag key="label" label={c.callLabel} short />);
+  return tags.length ? <span className="tags">{tags}</span> : null;
 }
 
 export function Decisions(p: DecisionsProps): JSX.Element {
-  const calls = p.calls?.calls ?? [];
+  const calls = p.calls ?? [];
   useAnswers();
+  const live = useContext(LiveAnswers);
   const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
+  const [over, setOver] = useState(false);
   const list = useRef<HTMLUListElement>(null);
   const focused = useRef<{ id: string; index: number } | null>(null);
+  const ticked = p.ticked ?? new Set<string>();
+
+  const secs = sections(calls);
+  const { rows, news } = useSteady(
+    secs.flatMap((s) => s.calls.map((c) => ({ id: c.id, group: s.key, item: c }))),
+    over,
+    p.acted ?? 0,
+  );
+  const titles = useRef(new Map<string, string>());
+  for (const s of secs) titles.current.set(s.key, s.title);
+  const groups: { key: string; rows: SteadyRow<Call>[] }[] = [];
+  for (const r of rows) {
+    const g = groups[groups.length - 1];
+    if (g?.key === r.group) g.rows.push(r);
+    else groups.push({ key: r.group, rows: [r] });
+  }
 
   // When a row already on screen moves or changes, remember when: see MOVED_MS. Rows added at the end move nothing.
-  const rows = calls.map((c) => `${c.id} ${c.version ?? ""}`);
-  const before = useRef(rows);
+  const drawn = rows.map((r) => `${r.id} ${r.item.version ?? ""}`);
+  const before = useRef(drawn);
   const movedAt = useRef(-Infinity);
   useLayoutEffect(() => {
     const old = before.current;
-    before.current = rows;
-    if (old.some((r, i) => rows[i] !== r)) movedAt.current = performance.now();
-    // The focused row is gone: go on from the question in its place. Never a rec, where a second Enter would answer.
+    before.current = drawn;
+    if (old.some((r, i) => drawn[i] !== r)) movedAt.current = performance.now();
+    // The focused row is gone: go on from the title in its place. Never a pick, where a second Enter would answer.
     const f = focused.current;
-    if (f && document.activeElement === document.body && !calls.some((c) => c.id === f.id)) {
+    if (f && document.activeElement === document.body && !rows.some((r) => r.id === f.id)) {
       focused.current = null;
-      list.current?.querySelectorAll<HTMLElement>(".wait-q")[Math.min(f.index, calls.length - 1)]?.focus();
+      list.current?.querySelectorAll<HTMLElement>(".wait-q")[Math.min(f.index, rows.length - 1)]?.focus();
     }
-  }, [rows.join("\n")]);
+  }, [drawn.join("\n")]);
 
-  const send = async (call: Call, rec: CallOption) => {
+  const send = async (call: Call, rec: Pick) => {
     const typed = call.num + rec.letter;
     setNote({ text: `${call.id}: sending ${typed}...`, error: false });
     const r = await answerOnce(call, rec.letter, p.post);
     if (!r) return;
     if (r.kind === "sent") {
-      setNote({ text: `${call.id}: sent ${r.typed} (${rec.text}) to DECIDE.`, error: false });
+      // an answer that waits is said at the foot of the page, with Undo
+      setNote(r.waits ? null : { text: `${call.id}: sent ${r.typed} (${rec.text}) to DECIDE.`, error: false });
     } else if (r.kind === "unsure") {
       setNote({
         text: isUnsure(r.error)
@@ -101,131 +153,175 @@ export function Decisions(p: DecisionsProps): JSX.Element {
     }
   };
 
-  const done = p.answered.data?.decisions ?? null;
-  // Just answered and still listed as open: one row is enough, and the open one is the one that matters.
-  const closed = (done ?? []).filter((d) => !calls.some((c) => c.id === d.id));
-  const [openDone, setOpenDone] = useState(false);
-  const doneList = useId();
-  const answeredNote = stateLine(p.answered, done !== null, closed.length ? null : "No answered calls yet");
-
-  return (
-    <Panel
-      label="Decisions"
-      count={p.calls ? `${calls.length} open` : null}
-      cmd="fleet decisions lr"
-      className={calls.length ? "left-decisions" : "left-decisions left-no-calls"}
-    >
-      {!p.calls && <p className="panel-note">Loading calls...</p>}
-      {p.calls && calls.length === 0 && <p className="panel-note">Nothing is waiting on you.</p>}
-      <div className="left-scroll">
-      <ul className="left-list" ref={list}>
-        {calls.map((c, index) => {
-          const rec = c.options.find((o) => o.rec);
-          const hold = holdReason(c);
-          const was = answerState(c);
-          const sent = was.phase !== "free";
-          const live = !!rec && !hold && !sent;
-          const word = was.phase === "unsure" ? "maybe sent" : was.phase;
-          const label = sent
-            ? `Open ${c.id}, ${word} ${was.typed}`
+  const row = (r: SteadyRow<Call>, index: number) => {
+    const c = r.item;
+    const look = lookAt(c);
+    const was = answerState(c);
+    const sent = !r.gone && was.phase !== "free";
+    const hit = r.gone || sent ? null : oneClick(c);
+    const word = was.phase === "unsure" ? "maybe sent" : was.phase;
+    const rec = look.rec;
+    const why = look.alone && look.alone !== "needs a look" ? look.alone : "needs a look";
+    const label = r.gone
+      ? `${c.id} is no longer open`
+      : sent
+        ? `Open ${c.id}, ${word} ${was.typed}`
+        : hit
+          ? `Answer ${c.id} with ${hit.letter}: ${hit.text} (recommended)`
+          : look.asker && look.desk
+            ? `Open ${c.id} to answer it. The asker picks ${look.asker.letter}, the desk picks ${look.desk.letter}`
             : !rec
               ? `Open ${c.id} to answer it, no recommendation`
-              : hold
-                ? `Open ${c.id} to answer it, ${hold}. Recommended ${rec.letter}: ${rec.text}`
-                : `Answer ${c.id} with ${rec.letter}: ${rec.text} (recommended)`;
-          const open = (byKey: boolean) => p.onOpen(callKey(c.id), byKey);
-          return (
-            <WaitRow
-              key={c.id}
-              call={c}
-              data-waiting={c.id}
-              data-item={callKey(c.id)}
-              onFocus={() => (focused.current = { id: c.id, index })}
-              onBlur={(e) => {
-                if (!e.currentTarget.contains(e.relatedTarget)) focused.current = null;
+              : `Open ${c.id} to answer it, ${why}. Recommended ${rec.letter}: ${rec.text}`;
+    const open = (byKey: boolean) => {
+      if (!r.gone) p.onOpen(callKey(c.id), byKey);
+    };
+    const gone = live.has(c.id) ? "Answered" : "No longer open";
+    return (
+      <WaitRow
+        key={c.id}
+        call={c}
+        gone={r.gone}
+        data-waiting={r.gone ? undefined : c.id}
+        data-item={r.gone ? undefined : callKey(c.id)}
+        data-gone={r.gone || undefined}
+        onFocus={() => (focused.current = { id: c.id, index })}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) focused.current = null;
+        }}
+      >
+        {p.onTick && (
+          <input
+            type="checkbox"
+            className="wait-tick"
+            aria-label={`Tick ${c.id}`}
+            checked={ticked.has(c.id) && !r.gone}
+            disabled={r.gone}
+            onChange={(e) => p.onTick!([c.id], e.target.checked)}
+          />
+        )}
+        <div className="wait-main">
+          <button
+            type="button"
+            className="wait-q"
+            data-open=""
+            tabIndex={0}
+            aria-disabled={r.gone || undefined}
+            aria-label={`Open ${c.id}${c.callLabel ? `, ${c.callLabel.label}` : ""}: ${oneLine(callSummary(c))}`}
+            title={c.callLabel?.line ?? undefined}
+            aria-current={p.held === callKey(c.id) ? "true" : undefined}
+            onClick={(e) => open(e.detail === 0)}
+          >
+            <span className="two-lines">{callSummary(c)}</span>
+          </button>
+          <div className="wait-foot">
+            <button
+              type="button"
+              className={hit ? "wait-rec wait-rec-live" : "wait-rec"}
+              tabIndex={0}
+              aria-label={label}
+              aria-disabled={r.gone || undefined}
+              title={hit ? `Answers it with ${hit.letter}: ${hit.text}` : r.gone ? undefined : `Opens the call${look.alone ? `: ${look.alone}` : ""}`}
+              onClick={(e) => {
+                if (r.gone) return;
+                // The lock, not the last render, decides: two clicks can land before React draws the first.
+                const now = answerState(c).phase;
+                if (now === "sending" || (hit && now !== "free")) return;
+                if (!hit) return open(e.detail === 0);
+                // detail is 0 for a key press, which follows the focused row and so can't hit the wrong one.
+                if (e.detail > 0 && performance.now() - movedAt.current < MOVED_MS) {
+                  setNote({ text: "The list just moved. Nothing was sent; click again.", error: false });
+                  return;
+                }
+                void send(c, hit);
               }}
             >
-              <button
-                type="button"
-                className="wait-q"
-                data-open=""
-                tabIndex={0}
-                aria-label={`Open ${c.id}${c.callLabel ? `, ${c.callLabel.label}` : ""}: ${oneLine(c.question)}`}
-                title={c.callLabel?.line ?? undefined}
-                aria-current={p.held === callKey(c.id) ? "true" : undefined}
-                onClick={(e) => open(e.detail === 0)}
-              >
-                <span className="two-lines">
-                  {c.callLabel && (
-                    <>
-                      <LabelTag label={c.callLabel} short />{" "}
-                    </>
-                  )}
-                  {callSummary(c)}
-                </span>
-              </button>
-              <div className="wait-foot">
-                <button
-                  type="button"
-                  className={live ? "wait-rec wait-rec-live" : "wait-rec"}
-                  tabIndex={0}
-                  aria-label={label}
-                  title={rec?.text}
-                  onClick={(e) => {
-                    // The lock, not the last render, decides: two clicks can land before React draws the first.
-                    const now = answerState(c).phase;
-                    if (now === "sending" || (live && now !== "free")) return;
-                    if (!live) return open(e.detail === 0);
-                    // detail is 0 for a key press, which follows the focused row and so can't hit the wrong one.
-                    if (e.detail > 0 && performance.now() - movedAt.current < MOVED_MS) {
-                      setNote({ text: "The list just moved. Nothing was sent; click again.", error: false });
-                      return;
-                    }
-                    void send(c, rec);
-                  }}
-                >
-                  {rec && !sent && <span className="wait-letter">{rec.letter}</span>}
-                  <span className="wait-rec-text">
-                    {sent ? `${was.phase === "unsure" ? "sent?" : was.phase} ${was.typed}` : rec ? optionText(rec) : "no rec"}
-                  </span>
-                  {live && <span aria-hidden="true">→</span>}
-                </button>
-                <span className="wait-id">{c.id}</span>
-              </div>
-            </WaitRow>
-          );
-        })}
-      </ul>
-      {closed.length > 0 && (
-        <div className="panel-head done-fold">
-          <button type="button" className="done-toggle" aria-expanded={openDone} aria-controls={doneList} onClick={() => setOpenDone(!openDone)}>
-            <span>Answered · {closed.length}</span>
-            <span>{openDone ? "Hide" : "Show"}</span>
+              {r.gone ? (
+                <span className="wait-rec-text">{gone}</span>
+              ) : sent ? (
+                <span className="wait-rec-text">{`${was.phase === "unsure" ? "sent?" : was.phase} ${was.typed}`}</span>
+              ) : look.asker && look.desk ? (
+                <>
+                  <span className="wait-letter">{look.asker.letter}</span> asker <span className="wait-letter">{look.desk.letter}</span> desk
+                </>
+              ) : (
+                <>
+                  {rec && <span className="wait-letter">{rec.letter}</span>}
+                  <span className="wait-rec-text">{rec ? rec.text : "no pick, open it"}</span>
+                </>
+              )}
+            </button>
+            <span className="wait-id">{c.id}</span>
+          </div>
+          {!r.gone && r.group === "now" && look.now && <div className="wait-why">{look.now}</div>}
+          {!r.gone && <CallTags call={c} list />}
+        </div>
+      </WaitRow>
+    );
+  };
+
+  let index = 0;
+  const urgentNews = news.filter((n) => n.group === "now").length;
+  return (
+    <Panel label="Decisions" count={p.calls ? `${calls.length} open` : null} cmd="fleet decisions lr" className="left-decisions">
+      {!p.calls && <p className="panel-note">Loading calls...</p>}
+      {p.calls && rows.length === 0 && <p className="panel-note">{p.empty ?? "Nothing is waiting on you."}</p>}
+      {!!p.trouble?.length && (
+        <button type="button" className="wait-trouble" onClick={p.onTrouble}>
+          {p.trouble.length === 1 ? `${p.trouble[0]!.items.map((i) => i.id).join(", ")}: the answer ${troubleWord(p.trouble[0]!)}` : `${p.trouble.length} answers need a look`}. Show
+        </button>
+      )}
+      {ticked.size > 0 && (
+        <div className="wait-bar" role="group" aria-label="Ticked calls">
+          <b>{ticked.size} ticked</b>
+          {p.onBatch && (
+            <button type="button" className="btn btn-main" onClick={() => p.onBatch!(`Take the recs of ${ticked.size} ticked calls`, [...ticked])}>
+              Take their recs
+            </button>
+          )}
+          {p.onSnooze && (
+            <button type="button" className="btn" onClick={() => p.onSnooze!([...ticked])}>
+              Snooze
+            </button>
+          )}
+          <button type="button" className="btn btn-quiet" onClick={() => p.onTick?.([...ticked], false)}>
+            Clear
           </button>
-          <code className="panel-cmd">fleet decisions recent</code>
         </div>
       )}
-      {closed.length > 0 && openDone && (
-        <ul className="left-list" aria-label="Answered" id={doneList}>
-          {closed.map((d) => (
-            <li key={d.id} className="done-row" data-item={callKey(d.id)}>
-              <button
-                type="button"
-                data-open=""
-                tabIndex={0}
-                aria-label={`Open ${d.id}, answered: ${oneLine(d.question)}`}
-                aria-current={p.held === callKey(d.id) ? "true" : undefined}
-                onClick={(e) => p.onOpen(callKey(d.id), e.detail === 0)}
-              >
-                <span className="two-lines">{callSummary(d)}</span>
-                <span className="done-pick">{answerWords(d)}</span>
-              </button>
-            </li>
-          ))}
+      <div
+        className="left-scroll"
+        onPointerEnter={(e) => e.pointerType !== "touch" && setOver(true)}
+        onPointerMove={(e) => e.pointerType !== "touch" && !over && setOver(true)}
+        onPointerLeave={() => setOver(false)}
+      >
+        <ul className="left-list" ref={list}>
+          {groups.flatMap((g) => {
+            const here = g.rows.filter((r) => !r.gone);
+            const easy = p.onBatch && g.key !== "now" ? here.filter((r) => !lookAt(r.item).alone) : [];
+            const title = titles.current.get(g.key) ?? "";
+            return [
+              <li key={"head " + g.key} className={g.key === "now" ? "wait-area wait-area-now" : "wait-area"}>
+                <h3>
+                  {title} <span className="muted">{here.length}</span>
+                </h3>
+                {easy.length > 1 && (
+                  <button type="button" className="btn-link" aria-label={`Take ${easy.length} recs in ${title}`} onClick={() => p.onBatch!(`Take the recs in ${title}`, here.map((r) => r.id))}>
+                    Take {easy.length} recs
+                  </button>
+                )}
+              </li>,
+              ...g.rows.map((r) => row(r, index++)),
+            ];
+          })}
         </ul>
-      )}
-      {answeredNote && <p className="panel-note">{answeredNote}</p>}
       </div>
+      {news.length > 0 && (
+        <button type="button" className="wait-news" onClick={() => setOver(false)}>
+          {news.length === 1 ? "1 new call" : `${news.length} new calls`}
+          {urgentNews > 0 && `, ${urgentNews} need${urgentNews === 1 ? "s" : ""} you now`}. Show
+        </button>
+      )}
       {/* outside the list, so what happened to an answer never scrolls away */}
       <div className={note?.error ? "left-note left-note-error" : "left-note muted"} role="status">
         {note?.text}
@@ -233,3 +329,6 @@ export function Decisions(p: DecisionsProps): JSX.Element {
     </Panel>
   );
 }
+
+export const troubleWord = (e: AnswerEntry): string =>
+  e.state === "not-sent" ? "was not sent" : e.state === "unsure" ? "may not have arrived" : "is not recorded yet";

@@ -88,8 +88,17 @@
 .dc-box textarea::placeholder { color: var(--fg-muted); opacity: 1; }
 .dc :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .dc-scroll:focus-visible { outline-offset: -2px; }
-@media (max-width: 999px) {
+@media (max-width: 1179px) {
   .dc-top { padding-inline: 1rem; }
   .dc-scroll { padding-inline: 1rem; }
   .dc-composer { padding-inline: 1rem; }
 }
+/* Under the box while a call is open: who gets the words */
+.dc-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .375rem .625rem; margin-top: .5rem; font-size: var(--text-sm); }
+.dc-quiet:disabled { opacity: .5; cursor: default; }
+/* DECIDE's last words while something stands over its chat */
+.home-last { flex: 0 0 auto; display: flex; align-items: center; gap: .75rem; padding: .375rem 2rem 0; color: var(--fg-muted); }
+.home-last .one-line { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home-last .btn-link { flex: 0 0 auto; }
+@media (max-width: 1179px) { .home-last { padding-inline: 1rem; } }
+@media (max-width: 759px) { .dc-composer { padding-block: .625rem; } .dc-actions .muted { display: none; } }

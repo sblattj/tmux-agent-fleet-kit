@@ -1,11 +1,13 @@
 // The answer card in the DECIDE chat: the rec filled, the other options beside it. The click hands over the card as it
 // is on screen, so the hub can refuse an answer to a call that changed since. ../answers.ts keeps it to one answer.
-import type { JSX } from "react";
+import { useContext, type JSX } from "react";
 import type { AnswerBody, CallCard, InputResult } from "../../api/types";
 import { LabelLine, LabelTag } from "../../calls/CallLabel";
 import { useOnScreen } from "../../calls/onScreen";
 import { answerOnce, answerState, useAnswers } from "../answers";
+import { entryLine } from "../entryWords";
 import { splitId } from "../item";
+import { LiveAnswers } from "../ledger";
 
 export type OnAnswer = (card: CallCard, body: AnswerBody) => Promise<InputResult>;
 
@@ -21,7 +23,8 @@ export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer }): JSX.Eleme
   useAnswers();
   const seen = useOnScreen<HTMLElement>(c.live ? c.call : null, c.version);
   const label = c.live ? c.callLabel : null;
-  const shown = { id: c.call, num: c.num, version: c.version };
+  const shown = { id: c.call, num: c.num, version: c.version, stale: c.stale };
+  const entry = useContext(LiveAnswers).get(c.call); // answered here, or on another page
   const s = answerState(shown);
   const options = [...c.options.filter((o) => o.rec), ...c.options.filter((o) => !o.rec)];
   const closed = c.allow !== undefined && !c.allow.includes("pick");
@@ -50,7 +53,7 @@ export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer }): JSX.Eleme
               key={o.letter}
               type="button"
               className={o.rec ? "dc-option dc-rec" : "dc-option"}
-              disabled={s.phase !== "free" || closed || unchecked}
+              disabled={s.phase !== "free" || !!entry || closed || unchecked}
               onClick={() => void answerOnce(shown, o.letter, (_, body) => p.onAnswer(c, body))}
             >
               {o.text}
@@ -73,9 +76,9 @@ export function CallAnswer(p: { card: CallCard; onAnswer: OnAnswer }): JSX.Eleme
             Downside of "{o.text}": {o.downside}
           </div>
         ))}
-      {s.note && c.live && (
-        <div className={s.error ? "dc-meta dc-warn" : "dc-meta"} role="status">
-          {s.note}
+      {(entry || s.note) && c.live && (
+        <div className={(entry ? entry.state === "unsure" : s.error) ? "dc-meta dc-warn" : "dc-meta"} role="status">
+          {entry ? `${entryLine(entry)}${entry.state === "waiting" ? " in a few seconds. Undo is at the foot of the page." : ""}` : s.note}
         </div>
       )}
     </section>

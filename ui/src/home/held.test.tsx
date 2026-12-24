@@ -7,7 +7,7 @@ import { createMockApi } from "../api/mock";
 import { ApiError, type CallsState } from "../api/types";
 import { recordingApi } from "../compose/fakeApi";
 import { resetAnswers } from "./answers";
-import { CHANGED_MS } from "./centre/ItemView";
+import { CHANGED_MS } from "./centre/OpenCall";
 import { resetSends } from "./centre/sends";
 import { MOVED_MS } from "./left/Decisions";
 import { LEAVE_MS, REST_MS } from "./usePeek";
