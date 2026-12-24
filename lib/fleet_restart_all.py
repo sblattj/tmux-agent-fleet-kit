@@ -493,7 +493,7 @@ def settle(rec, n, why, other=False):
     x["other"] = other
     x.update(begun=begun(roster_row(n)), upAt=launched(n, x))
     unsure = why != "it does not run" and start_failed(n, x)
-    if why is None and unsure:
+    if unsure and (why is None or not roster_row(n).get("session_id")):
         why = UNSURE
     if unsure:  # its window may show a sign-in or another conversation: nothing is typed there until it is confirmed
         x["owe"] = "held"
@@ -872,11 +872,21 @@ def restarted_since(n, x):
     return "begun" in x and begun(roster_row(n)) != x["begun"]
 
 
+def asked_for(n):
+    """The session that its last start was asked to resume or make. A launch writes this file before it checks the start."""
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        with open(os.path.join(fp.state_dir(), "launch", "%s.launch.json" % n), encoding="utf-8") as f:
+            d = json.load(f)
+        if d.get("at") == roster_row(n).get("at"):
+            return d.get("sessionId")
+    return None
+
+
 def start_failed(n, x):
     """Its last start, in the session on the record, was never confirmed, and no `fleet stop` or park came after it (both
-    clear this). A reopen asks the same (bin/fleet-lifecycle)."""
+    clear this). A sign-in screen can take the session id from the row. A reopen asks the same (bin/fleet-lifecycle)."""
     e = roster_row(n)
-    return bool(e.get("launchPending")) and e.get("session_id") == x["session_id"]
+    return bool(e.get("launchPending")) and (e.get("session_id") or asked_for(n)) == x["session_id"]
 
 
 def bring_up(mesh, rec, np):
@@ -997,11 +1007,10 @@ def begin(mesh, a, me):
 
 
 def held_id(n, x):
-    """The session of a `held` lane whose roster row lost it, which a sign-in screen can do; else None. A lane that was
-    started anew since is in another conversation, and its row says so: no resumedAt."""
+    """The session of a `held` lane whose roster row lost it, which a sign-in screen can do; else None. Its last start must
+    have asked for that session: one that was started since in another conversation is not this lane as the run knew it."""
     e = roster_row(n)
-    known = x.get("owe") == "held" and not e.get("session_id") and e.get("cli") == x["cli"]
-    return x["session_id"] if known and (not restarted_since(n, x) or e.get("resumedAt")) else None
+    return x["session_id"] if x.get("owe") == "held" and not e.get("session_id") and e.get("cli") == x["cli"] and asked_for(n) == x["session_id"] else None
 
 
 def held_line(n, x):
@@ -1009,7 +1018,7 @@ def held_line(n, x):
     row = roster_row(n)
     out = ". This run typed nothing into it, and its messages are in its inbox. "
     if not (row.get("session_id") or held_id(n, x)):
-        return out + "It was started anew since, and the roster has no session id for that, so only a new launch brings it back"
+        return out + "It was started in another conversation since, and the roster has no session id for that"
     if not row.get("launchPending"):
         return out + "If it was stopped since, fleet reopen %s starts it" % n
     return out + "Look at it, then: fleet stop %s, then fleet reopen %s" % (n, n)

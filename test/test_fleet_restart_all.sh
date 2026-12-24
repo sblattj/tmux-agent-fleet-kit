@@ -269,26 +269,55 @@ t "as a new side run, since ROUTE's stop ended the old one" test -n "$relay0" -a
 "$FLEET" relay stop >/dev/null 2>&1
 eq "the session of the schedule was never touched" "$bg0" "$(tm list-panes -s -t "=$FLEET_TMUX_SESSION-bg" -F '#{pane_pid} #{pane_dead}')"
 
-# ---- a start that was not confirmed and lost its session id: the two commands that the summary names go on in that
+# ---- a start that ends at a sign-in and loses its session id (as bin/fleet does it: the row's id is nulled, the launch
+# fails, the pane stays): the run types nothing into the lane, and the two commands that the summary names go on in that
 # conversation, with the settings of the lane. GOAL is a worker with settings of its own; AUTH is a desk
 run "$FLEET" launch --no-proof --dir "$W" --effort max --model sonnet --keep-tools Workflow --env FOO=bar GOAL goal "$T/cond.txt"
 eq "launch GOAL" 0 "$rc" || said
 t "GOAL's stub runs" waitfor test -s "$T/typed/GOAL.starts"; talk GOAL none
+cat > "$T/bin/signin" <<STUB
+#!/usr/bin/env bash
+case " \$* " in
+  *" launch "*" GOAL resume "*) "$FLEET" "\$@" ;;
+  *) exec "$FLEET" "\$@" ;;
+esac
+jq '.GOAL.session_id = null | .GOAL.launchPending = true' "$R" > "$R.w" && mv "$R.w" "$R"
+echo "FAIL GOAL shows a sign-in"; exit 1
+STUB
+chmod +x "$T/bin/signin"
 keeps() { jq -c --arg n "$1" '.[$n] | [.session_id, .role, .dir, .mode, .goalFile, .effort, .effortSource, .model, .modelSource, .keepTools]' "$R"; }
+kGOAL=$(keeps GOAL) kAUTH=$(keeps AUTH) sGOAL=$(field GOAL session_id) sAUTH=$(field AUTH session_id)
+printf '{"id":"signin","from":"ROUTE","text":"hello","at":"%s"}\n' "$(date -u +%FT%TZ)" >> "$FLEET_STATE/inbox/GOAL.jsonl"
+rm -f "$T/typed/GOAL"
+for n in ROUTE DECIDE $OK FAILR; do turn "$n" busy; done
+export FLEET_BIN=$T/bin/signin
+run "$FLEET" restart --all --wait 1 --no-proof; unset FLEET_BIN
+eq "GOAL: nothing was typed into it" "" "$(cat "$T/typed/GOAL" 2>/dev/null)"
+# the launch of a desk takes no FLEET_BIN: AUTH, which this run started for real, is given that end by hand
+eq "control: AUTH was restarted" back "$(state AUTH)"
+jq '.lanes.AUTH += {state: "failed", owe: "held", why: .lanes.GOAL.why}' "$ROLL" > "$ROLL.t" && mv "$ROLL.t" "$ROLL"
+edit '.AUTH.session_id = null | .AUTH.launchPending = true'
+run "$FLEET" restart --status; all=$out
+for n in ROUTE DECIDE $OK FAILR; do turn "$n" idle; done
 for n in GOAL AUTH; do
-  k0=$(keeps "$n") n0=$(starts "$n") s0=$(field "$n" session_id)
-  jq --arg n "$n" --slurpfile r "$R" '.done = true | .lanes[$n] = ((.lanes[$n] // {desk: false}) + {state: "failed", owe: "held", cli: "claude",
-    session_id: $r[0][$n].session_id, begun: [$r[0][$n].at, $r[0][$n].resumedAt]})' "$ROLL" > "$ROLL.t" && mv "$ROLL.t" "$ROLL"
-  edit --arg n "$n" '.[$n].session_id = null | .[$n].launchPending = true'
-  run "$FLEET" restart --status; has "$n: the summary names the two commands" "$out" "then: fleet stop $n, then fleet reopen $n"
+  k=k$n s=s$n n0=$(starts "$n")
+  eq "control: $n lost its session id" "" "$(field "$n" session_id)"; t "control: $n runs" up "$n"
+  has "$n: the summary says what is wrong" "$all" "DID NOT COME BACK $n (claude, session ${!s}): it runs, but its start was not confirmed"
+  has "$n: it names the two commands" "$all" "then: fleet stop $n, then fleet reopen $n"
   run "$FLEET" stop "$n"; eq "$n: the first command works" 0 "$rc" || said
-  run "$FLEET" reopen "$n" --no-proof; eq "$n: so does the second" 0 "$rc" || said; has "$n: it says where the id is from" "$out" "$s0"
+  run "$FLEET" reopen "$n" --no-proof; eq "$n: so does the second" 0 "$rc" || said; has "$n: it says where the id is from" "$out" "${!s}"
   more() { [ "$(starts "$n")" -gt "$n0" ]; }; t "$n was started" waitfor more; one_session "$n"
-  eq "$n keeps its session and settings" "$k0" "$(keeps "$n")"
+  eq "$n keeps its session and settings" "${!k}" "$(keeps "$n")"
 done
 eq "control: GOAL has a goal file" "$T/g.json" "$(field GOAL goalFile)"
 eq "AUTH is in the window of the desks" "$(tm display-message -p -t "$(field ROUTE pane)" '#{window_id}')" "$(tm display-message -p -t "$(field AUTH pane)" '#{window_id}')"
-run "$FLEET" stop GOAL; run "$FLEET" park GOAL --no-compact --force
+# a conversation that began after that run is never swapped for the one on its record, though its last start was a resume too
+run "$FLEET" stop GOAL; run "$FLEET" launch --no-proof --dir "$W" GOAL prompt "$T/cond.txt"; eq "GOAL is started anew" 0 "$rc" || said
+new=$(field GOAL session_id); run "$FLEET" stop GOAL; run "$FLEET" reopen GOAL --no-proof
+eq "control: its new conversation goes on" "$new" "$(field GOAL session_id)"; t "control: that is another one" test -n "$new" -a "$new" != "$sGOAL"
+edit '.GOAL.session_id = null'; run "$FLEET" stop GOAL; n0=$(starts GOAL)
+run "$FLEET" reopen GOAL --no-proof; has "no other conversation is started for it" "$out" "GOAL has no session id"; eq "nothing was started" "$n0" "$(starts GOAL)"
+jq --arg s "$new" '.GOAL.session_id = $s' "$R" > "$R.t" && mv "$R.t" "$R"; run "$FLEET" park GOAL --no-compact --force
 
 # ---- a person runs it while ROUTE is stopped: the news of each desk and of the end waits in its inbox and starts nobody
 for n in $DESKS $OK $LEFT FAILR; do talk "$n" none; done
