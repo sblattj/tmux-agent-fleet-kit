@@ -81,9 +81,9 @@
   #said { position:fixed; left:20px; right:20px; bottom:16px; z-index:3; max-width:940px; margin:0 auto; display:flex; gap:12px;
           align-items:center; justify-content:space-between; padding:10px 14px; background:#0b1014; border:1px solid var(--info);
           border-radius:10px; white-space:pre-line; overflow-wrap:anywhere; }
-  #said[hidden] { display:none; }
+  #said[hidden] { display:none; } #said button { flex:none; }
   @media (max-width:560px) { header { flex-wrap:wrap; } .row { flex-wrap:wrap; } .row input { flex:1 1 100%; min-width:0; }
-    #view-calls { overflow-x:auto; } }
+    .wide { overflow-x:auto; } }
   nav a { color:var(--info); margin-right:14px; cursor:pointer; text-decoration:none; }
   nav a.on { color:var(--fg); font-weight:700; }
 </style>
@@ -103,8 +103,8 @@
     <div id="snoozed" class="card" role="group" aria-label="snoozed calls" hidden></div>
     <div id="open"></div>
     <h2 id="h-called">Called</h2>
-    <table><thead><tr><th>call</th><th>answer</th><th>to</th><th>relay</th><th>acted</th><th></th><th>learn</th></tr></thead>
-      <tbody id="called"></tbody></table>
+    <div class="wide"><table><thead><tr><th>call</th><th>answer</th><th>to</th><th>relay</th><th>acted</th><th></th><th>learn</th></tr></thead>
+      <tbody id="called"></tbody></table></div>
   </section>
   <section id="view-refresh" hidden>
     <h2>Refresh results: keep A (leave the call open) or use B (relay the found answer)</h2>

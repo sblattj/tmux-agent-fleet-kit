@@ -5,18 +5,20 @@ Run: python3 -m unittest test.test_ui_snoozed_calls -v"""
 import datetime as dt
 import json
 import os
+import subprocess
 import sys
 import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ui_harness import UiCase  # noqa: E402
+from ui_harness import ROOT, UiCase  # noqa: E402
 
 import fleet_decisions  # noqa: E402
 import fleet_table  # noqa: E402
 import fleet_ui_calls  # noqa: E402
 
+FLEET = os.path.join(ROOT, "bin", "fleet")
 UTC = dt.timezone.utc
 FAR = "2099-01-05T17:00:00+00:00"
 DAY_WORDS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -294,11 +296,27 @@ class TestTopic(Case):
 class TestDrafts(Case):
     def test_a_snoozed_draft_is_counted_by_the_drafts_panel_only(self):
         self.tabled("Q910")
-        import fleet_ui_panels
-        drafts = fleet_ui_panels.outbox(self.ctx())[1]
-        _, body = fleet_ui_calls.calls(self.ctx())
-        self.assertIn("snoozed", drafts)
-        self.assertEqual([r["id"] for r in body["snoozedCalls"]], ["Q910"])
+        body = os.path.join(self.tmp, "body.md")
+        with open(body, "w", encoding="utf-8") as f:
+            f.write("made-up draft text\n")
+        self.env["FLEET_CONFIG_DIR"] = os.path.join(self.tmp, "config")
+        for mid in ("d1", "d2"):
+            subprocess.run([FLEET, "outbox", "add", mid, "--app", "teams", "--thread", "t-" + mid, "--chat", "c-" + mid, "--topic",
+                            "shed", "--text-file", body, "--from", "demo-api"], env=self.env, check=True, stdout=subprocess.DEVNULL, timeout=120)
+        with self.hub() as h:
+            code, done, _ = h.post("/api/v1/outbox/d1/snooze", {"when": "3h"})
+            self.assertEqual((code, done["ok"]), (200, True))
+            end = time.time() + 60
+            while True:
+                _, drafts, _ = h.get("/api/v1/outbox")
+                if not drafts["loading"] or time.time() > end:
+                    break
+                time.sleep(0.05)
+            _, new, _ = h.get("/api/v1/calls")
+            _, old, _ = h.get("/decide/api/state")
+        self.assertEqual(([d["id"] for d in drafts["drafts"]], drafts["snoozed"]), (["d2"], 1))
+        for calls in (new, old):
+            self.assertEqual((calls["snoozed"], [r["id"] for r in calls["snoozedCalls"]]), (1, ["Q910"]))
 
 
 if __name__ == "__main__":

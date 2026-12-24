@@ -272,8 +272,6 @@ export function Home(p: HomeProps): JSX.Element {
           </button>
         </header>
         <Decisions calls={p.calls} answered={panelProps(decisions, now)} post={post} held={held} onOpen={open} onStale={reload} />
-        <Desks view={panelProps(desks, now)} lanes={p.lanes} onOpenTab={p.onOpenTab} />
-        <Lanes lanes={p.lanes} calls={p.calls} onOpenLane={openLane} />
         {p.calls && (
           <Snoozed
             tools={p.calls}
@@ -284,6 +282,8 @@ export function Home(p: HomeProps): JSX.Element {
             }}
           />
         )}
+        <Desks view={panelProps(desks, now)} lanes={p.lanes} onOpenTab={p.onOpenTab} />
+        <Lanes lanes={p.lanes} calls={p.calls} onOpenLane={openLane} />
         {p.calls && <Tools calls={p.calls} api={api} />}
         <SnoozeSaid text={said} onClose={() => setSaid(null)} />
       </aside>

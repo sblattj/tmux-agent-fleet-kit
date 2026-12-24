@@ -35,7 +35,8 @@
 
 /* #1069: the snoozed calls and the picker of a return time. Words wrap; nothing here is cut off. */
 .call-quiet[aria-disabled="true"] { opacity: 0.6; cursor: default; }
-.snoozed { font-size: var(--text-sm); }
+.snoozed { flex: none; font-size: var(--text-sm); }
+.snoozed .call-tool-panel { max-height: 40vh; overflow-y: auto; list-style: none; }
 .snoozed-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 6px 0;
                border-top: 1px solid var(--border); overflow-wrap: anywhere; }
 .snoozed-row:first-child { border-top: 0; }
