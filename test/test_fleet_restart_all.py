@@ -193,6 +193,14 @@ class Run(unittest.TestCase):
                              {"X": lane(state="pending", acp=True, pane="", pid=pid)})
             self.assertEqual(rec["lanes"]["X"]["state"], want)
 
+    def test_a_pane_is_known_by_its_server_too(self):
+        # the row that run stopped, and what runs now: another pane, or the same number on another server, is the one it brought up
+        for now, want in (({}, "pending"), ({"pane": "%99"}, "back"), ({"server": "8:200"}, "back")):
+            mesh = self.fake({})
+            rec = self.begin(mesh, {"id": "i", "at": "t", "started": ra.time.time(), "lanes": {"X": lane(state="back")}},
+                             {"X": lane(state="pending", **now)})
+            self.assertEqual(rec["lanes"]["X"]["state"], want, now)
+
     def test_what_a_halted_run_owes_is_done_by_the_next(self):
         mesh = self.fake({"X": {"at": "a"}}, unread=2)
         rec = {"id": "i", "lanes": {"X": lane(state="back", owe="all", cut=["turn"])}}

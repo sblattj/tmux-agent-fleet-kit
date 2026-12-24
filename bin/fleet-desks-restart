@@ -511,7 +511,7 @@ move_relay() { # DESK is on its final session: let the lane lock go, then start 
 move_rollback() { # why -> DESK did not come up as moved: stop the new pane, put the old settings back, resume the old session
   local why=$1 rp rs rcli rrc=1 rsrv
   log "FAIL $desk did not come up as moved: $why; rolling it back to its old session"
-  rsrv=$(server_id); [ -n "$rsrv" ] || newp=none  # no server, so no pane that a new one could be mistaken for
+  rsrv=$(server_id); pane_alive "$newp" || newp=none  # a pane that is gone cannot be mistaken for the one the rollback opens
   if new_pane; then env -u FLEET_ROLE -u FLEET_NAME "$FLEET" stop "$desk" 2>&1 | tee -a "$LOG" || true; fi
   rs=$(python3 "$MOVE_PY" get "$desk" from.session_id || true); rcli=$mfcli
   if python3 "$MOVE_PY" apply "$desk" from 2>&1 | tee -a "$LOG"; then

@@ -91,12 +91,14 @@ only() { # lane -> every other pane on the server is closed
   for p in $(tm list-panes -a -F '#{pane_id}'); do [ "$p" = "$k" ] || tm kill-pane -t "$p"; done
   t "control: $1 is the only pane on the server" alone "$1"
 }
+more() { [ "$(starts "$1")" -gt "$2" ]; }
 again() { # label lane command...: up to 6 restarts, until a new server gave the lane its old pane number again
   local label=$1 n=$2 p s c i same=0; shift 2
   for i in 1 2 3 4 5 6; do
     only "$n"; p=$(field "$n" pane); s=$(srv); c=$(starts "$n")
     run "$@"
     eq "$label, try $i: exit 0" 0 "$rc" || said
+    waitfor more "$n" "$c"  # the stub writes its line a moment after its pane is up
     eq "$label, try $i: started once" $((c + 1)) "$(starts "$n")"
     t "$label, try $i: $n runs" up "$n"
     t "$label, try $i: control: on a new server" test "$s" != "$(srv)"
@@ -141,6 +143,39 @@ for i in 1 2 3 4 5 6; do
   [ "$p" != "$(field DECIDE pane)" ] || { same=1; break; }
 done
 eq "a failed move: control: one had the same pane number" 1 "$same"
+one_session DECIDE
+
+# ---- the same failed move when tmux itself fails once: a shim in front of it
+mkdir -p "$T/shim"; TMUX_REAL=$(command -v tmux)
+cat > "$T/shim/tmux" <<SHIM
+#!/usr/bin/env bash
+case " \$* " in
+  *"#{pid}:#{start_time}"*) if [ -e "$T/shim/id" ]; then echo x >> "$T/shim/ids"; [ "\$(wc -l < "$T/shim/ids" | tr -d ' ')" != 2 ] || exit 1; fi ;;
+  *" new-window "*) if [ -e "$T/shim/window" ]; then mv "$T/shim/window" "$T/shim/window.done"; echo "create window failed" >&2; exit 1; fi ;;
+esac
+exec "$TMUX_REAL" "\$@"
+SHIM
+chmod +x "$T/shim/tmux"
+# the one window that fails is the moved desk's, on the new server: the rollback then gets the old number on that same server
+only DECIDE; p=$(field DECIDE pane); c=$(starts DECIDE); touch "$T/shim/window"
+run env PATH="$T/shim:$PATH" FLEET_PANE_RETRY=0 FLEET_AGY_BIN="$T/bin/agy" "$FLEET" desks move DECIDE --cli agy --no-proof --poll 0.3 --timeout 30 --wait
+t "no window for the moved desk: control: the shim failed one" test -e "$T/shim/window.done"
+eq "no window for the moved desk: control: the same pane number" "$p" "$(field DECIDE pane)"
+has "no window for the moved desk: rolled back" "$out" "rolled back: DECIDE is on its old session"
+waitfor more DECIDE "$c"; eq "no window for the moved desk: started once" $((c + 1)) "$(starts DECIDE)"
+t "no window for the moved desk: DECIDE runs" up DECIDE
+t "no window for the moved desk: the move record is gone" test ! -e "$FLEET_STATE/desks/DECIDE.move.json"
+
+# the new CLI stays up but fails its proof, and the rollback cannot read the server's id: its pane is still stopped
+printf '#!/usr/bin/env bash\necho $$ > "%s"\nexec sleep 600\n' "$T/agy.pid" > "$T/bin/agy"
+c=$(starts DECIDE); touch "$T/shim/id"
+run env PATH="$T/shim:$PATH" FLEET_PROOF_TIMEOUT=6 FLEET_AGY_BIN="$T/bin/agy" "$FLEET" desks move DECIDE --cli agy --poll 0.3 --timeout 60 --wait
+t "no server id: control: the shim failed the second read" test "$(wc -l < "$T/shim/ids")" -ge 2
+t "no server id: control: the new CLI ran" test -s "$T/agy.pid"
+gone() { ! kill -0 "$(cat "$T/agy.pid")"; }
+t "no server id: the failed move's CLI is stopped" waitfor gone
+waitfor more DECIDE "$c"; eq "no server id: the old session was started again" $((c + 1)) "$(starts DECIDE)"
+t "no server id: DECIDE runs" up DECIDE
 one_session DECIDE
 
 echo
