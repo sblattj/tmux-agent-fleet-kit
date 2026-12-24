@@ -105,7 +105,8 @@ def choose_slots(saved, eligible, blocked, fill=True, now=None):
     slot first; a call due within 30 minutes keeps its slot), and only a release call fills that slot. Answer checks
     never fill, so they see the shown slots.
 
-    A held card (out of date by time alone, its asker parked: #1073) gives its slot to any fresh call waiting."""
+    A held card (out of date by time alone, its asker parked: #1073) gives its slot to any fresh call waiting, unless it
+    is a release call."""
     slots = [None] * SLOTS
     for i, cid in enumerate(saved[:SLOTS]):
         if isinstance(cid, str) and cid in eligible and cid not in slots:
@@ -125,7 +126,8 @@ def choose_slots(saved, eligible, blocked, fill=True, now=None):
 
     waiting = sorted((cid for cid in eligible if cid not in slots), key=rank)
     slots = [cid if cid else (waiting.pop(0) if waiting else None) for cid in slots]
-    held = [i for i in reversed(range(SLOTS)) if slots[i] and eligible[slots[i]].get("stale")]
+    held = [i for i in reversed(range(SLOTS))  # a release call keeps its slot, as below
+            if slots[i] and eligible[slots[i]].get("stale") and not eligible[slots[i]].get("release")]
     for i, cid in zip(held, [cid for cid in waiting if not eligible[cid].get("stale")]):
         slots[i] = cid
         waiting.remove(cid)
@@ -592,7 +594,9 @@ def show(width=None, receipt=False):
         if receipt:
             screen = render_view(slots, cards, rows, legacy_open, warnings, width, hidden, height, now, displayed)
             state["displayed"] = displayed
-        issued = state["issued"] = receipt_for(slots, rows, cards, state) if receipt and any(slots) else None
+        issued = receipt_for(slots, rows, cards, state) if receipt and any(slots) else None
+        if receipt:  # a plain redraw ends no receipt
+            state["issued"] = issued
         if writable and (receipt or checked or slots != saved and (any(slots) or saved)):
             try:
                 mesh._atomic_write(path, json.dumps(state) + "\n")

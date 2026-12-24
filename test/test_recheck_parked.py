@@ -209,6 +209,17 @@ class Parked(unittest.TestCase):
         self.assertIn(fresh, after)
         self.assertEqual(queue.view(self.mesh.decisions(), slots, fill=False)[0], slots)
 
+    def test_a_held_release_card_keeps_its_slot_from_an_ordinary_call(self):
+        import fleet_decide_queue as queue
+
+        def card(**kw):
+            return dict({"dueAt": None, "at": ago(minutes=5), "stale": False}, **kw)
+
+        cards = {"Q1": card(stale=True, release=True), "Q300": card(release=False), "Q301": card(release=False)}
+        slots = queue.choose_slots(["Q1", "Q300"], cards, set())
+        self.assertEqual(slots, ["Q1", "Q300"])
+        self.assertEqual(queue.choose_slots(slots, cards, set()), slots)
+
     def test_the_open_call_says_not_rechecked(self):
         import contextlib
         import io
