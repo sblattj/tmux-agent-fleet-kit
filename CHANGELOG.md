@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet auth claude-login` now says why `claude auth login` failed (fixes #1084). When the CLI exited non-zero, didn't finish in time or ended early, the result and the auth log add `it said: <line>`: the CLI's own last error line, with control codes removed, at most 160 characters, and the typed code (whole and each half), tokens, URLs with a query and email addresses masked. The terminal's echo of the code is never taken for that line. A line that could still hold a secret is left out, and the result says so. The sign-in itself is unchanged.
+
 ## v1.0.47 (2026-12-24)
 
 ### Added

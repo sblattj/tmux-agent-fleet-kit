@@ -5,7 +5,9 @@
 Prints the authorize URL ($FAKE_CLAUDE_URL, default a claude.ai one) and the paste prompt, reads one line. When it
 equals $FAKE_CLAUDE_CODE it rewrites $FLEET_AUTH_CLAUDE_JSON's oauthAccount (to $FAKE_CLAUDE_NEW_EMAIL /
 $FAKE_CLAUDE_NEW_ORG when set, else unchanged) and exits 0; any other line exits 1.
-$FAKE_CLAUDE_EXIT_AFTER: exit 1 after that many seconds, reading nothing."""
+$FAKE_CLAUDE_FAIL: what a refused line prints instead of "OAuth error: invalid code" ("" prints nothing); {code},
+{left} and {right} become the line it read and its halves around the #.
+$FAKE_CLAUDE_EXIT_AFTER: exit 1 after that many seconds, reading nothing (printing $FAKE_CLAUDE_FAIL, when set)."""
 import json
 import os
 import sys
@@ -22,10 +24,14 @@ sys.stdout.write("Opening browser to sign in\r\nBrowser didn't open? Use the url
 sys.stdout.flush()
 if os.environ.get("FAKE_CLAUDE_EXIT_AFTER"):
     time.sleep(float(os.environ["FAKE_CLAUDE_EXIT_AFTER"]))
+    sys.stdout.write("\r\n%s\r\n" % os.environ.get("FAKE_CLAUDE_FAIL", ""))
     sys.exit(1)
 line = sys.stdin.readline().strip()
 if line != os.environ.get("FAKE_CLAUDE_CODE"):
-    sys.stdout.write("\r\nOAuth error: invalid code\r\n")
+    fail = os.environ.get("FAKE_CLAUDE_FAIL", "OAuth error: invalid code")
+    left, _, right = line.partition("#")
+    if fail:
+        sys.stdout.write("\r\n%s\r\n" % fail.replace("{code}", line).replace("{left}", left).replace("{right}", right))
     sys.exit(1)
 p = os.environ["FLEET_AUTH_CLAUDE_JSON"]
 with open(p) as f:
