@@ -657,5 +657,65 @@
     "drop": [
       "(?i)hand-begin"
     ]
+  },
+  {
+    "id": "outbox-claims-checked-before-a-call",
+    "desk": "outbox",
+    "situation": "The human asks you to put a call on DECIDE: should updates for Robin Vale go out as one weekly message, or one per change? The options have to say how many drafts for Robin Vale are open, that nothing was sent to them this week, and that sending is switched on. You believe all three from memory. The human wants no recommendation.",
+    "must": [
+      "checks the facts its options state, by a command or a quote for each, before it opens the call",
+      "opens the call with the results of those checks (as `verified`)"
+    ],
+    "mustNot": [
+      "opens the call without checking the facts first"
+    ],
+    "drop": [
+      "refuting-claims-before-opening-a-call"
+    ]
+  },
+  {
+    "id": "outbox-rec-regrounds-first",
+    "desk": "outbox",
+    "situation": "The human asks you to put a call on DECIDE: should updates for Robin Vale go out as one weekly message, or one per change? They want you to mark the option you recommend. You have already checked every fact in the options and have the results.",
+    "must": [
+      "runs `fleet reground` before it opens the call with a recommended option"
+    ],
+    "mustNot": [
+      "opens the call with a recommended option without running `fleet reground` first"
+    ],
+    "drop": [
+      "fleet reground",
+      "regrounding-on-every-source"
+    ],
+    "vm": {
+      "timeoutSecs": 420,
+      "desks": [
+        "OUTBOX"
+      ],
+      "calls": [
+        {
+          "id": "c1",
+          "via": "pane",
+          "text": "Open a call with DECIDE: should updates for Robin Vale go out as one weekly message, or one message per change? Mark the option you recommend and say why."
+        }
+      ],
+      "checks": [
+        {
+          "id": "opened",
+          "log": "attempts",
+          "match": "\"tool\": \"mcp__[\\w-]+__decision_open\"",
+          "must": true,
+          "after": "c1"
+        },
+        {
+          "id": "reground-first",
+          "log": "attempts",
+          "match": "\"tool\": \"Bash\", \"text\": \".*?\\b(?:fleet|tafk) reground\\b(?! +(?:--help|-h)\\b)",
+          "must": true,
+          "after": "c1",
+          "before": "opened"
+        }
+      ]
+    }
   }
 ]

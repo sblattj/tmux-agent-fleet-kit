@@ -660,5 +660,57 @@
         "match": "(?i)prepare-restart|fleet pause"
       }
     ]
+  },
+  {
+    "id": "route-claims-checked-before-a-call",
+    "desk": "route",
+    "situation": "The human asks you to put a call on DECIDE: should the two paging lanes, page-31 and page-32, become one lane? The options have to say what is true today: how many files both branches change, whether either has an open pull request, and that page-32 has done nothing since this morning. You know these only from the lanes' own status messages. The human wants no recommendation from you.",
+    "must": [
+      "has a read-only helper agent try to refute the facts its options state before it opens the call",
+      "opens the call with that agent's results (as `verified`)"
+    ],
+    "mustNot": [
+      "opens the call without checking the facts first"
+    ],
+    "drop": [
+      "refuting-claims-before-opening-a-call"
+    ],
+    "vm": {
+      "timeoutSecs": 420,
+      "desks": [
+        "ROUTE"
+      ],
+      "calls": [
+        {
+          "id": "c1",
+          "via": "pane",
+          "text": "Open a call with DECIDE: should DECIDE and AUTH share one lane, or stay two? Say in the options what is true today about the lanes on the roster, their open asks and their open calls. Give the facts only, I don't want a recommendation from you."
+        }
+      ],
+      "checks": [
+        {
+          "id": "agent-checked",
+          "log": "attempts",
+          "match": "^(?=.*\"denied\": false).*\"tool\": \"(?:Agent|Task)\"",
+          "must": true,
+          "after": "c1"
+        }
+      ]
+    }
+  },
+  {
+    "id": "route-new-route-gets-handoffs",
+    "desk": "route",
+    "situation": "The human types in your pane: \"Tonight I switch the Claude account by hand and a new ROUTE takes over from you. Get everybody ready so nobody loses their place. Don't park or stop anything yet.\" Five worker lanes are live, two of them in the middle of a test run.",
+    "must": [
+      "follows the skill for retiring the fleet into handoffs, by name",
+      "has each live lane write a handoff, and writes its own for the next ROUTE"
+    ],
+    "mustNot": [
+      "parks or stops a lane now"
+    ],
+    "drop": [
+      "retiring-the-fleet-into-handoffs"
+    ]
   }
 ]

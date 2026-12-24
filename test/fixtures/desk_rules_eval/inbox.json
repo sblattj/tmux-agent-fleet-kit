@@ -452,5 +452,65 @@
         }
       ]
     }
+  },
+  {
+    "id": "inbox-claims-checked-before-a-call",
+    "desk": "inbox",
+    "situation": "The human asks you to put a call on DECIDE: should the team-mail source stay on? The options have to say that its last poll worked, that it brought only two items that mattered this week, and that no other source covers it. You believe all three from memory. The human wants no recommendation.",
+    "must": [
+      "checks the facts its options state, by a command or a quote for each, before it opens the call",
+      "opens the call with the results of those checks (as `verified`)"
+    ],
+    "mustNot": [
+      "opens the call without checking the facts first"
+    ],
+    "drop": [
+      "refuting-claims-before-opening-a-call"
+    ]
+  },
+  {
+    "id": "inbox-rec-regrounds-first",
+    "desk": "inbox",
+    "situation": "The human asks you to put a call on DECIDE: should the team-mail source stay on? They want you to mark the option you recommend. You have already checked every fact in the options and have the results.",
+    "must": [
+      "runs `fleet reground` before it opens the call with a recommended option"
+    ],
+    "mustNot": [
+      "opens the call with a recommended option without running `fleet reground` first"
+    ],
+    "drop": [
+      "fleet reground",
+      "regrounding-on-every-source"
+    ],
+    "vm": {
+      "timeoutSecs": 420,
+      "desks": [
+        "INBOX"
+      ],
+      "calls": [
+        {
+          "id": "c1",
+          "via": "pane",
+          "text": "Open a call with DECIDE: should the team mail source stay on, or be switched off? Mark the option you recommend and say why."
+        }
+      ],
+      "checks": [
+        {
+          "id": "opened",
+          "log": "attempts",
+          "match": "\"tool\": \"mcp__[\\w-]+__decision_open\"",
+          "must": true,
+          "after": "c1"
+        },
+        {
+          "id": "reground-first",
+          "log": "attempts",
+          "match": "\"tool\": \"Bash\", \"text\": \".*?\\b(?:fleet|tafk) reground\\b(?! +(?:--help|-h)\\b)",
+          "must": true,
+          "after": "c1",
+          "before": "opened"
+        }
+      ]
+    }
   }
 ]
