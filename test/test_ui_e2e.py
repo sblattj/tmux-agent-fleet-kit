@@ -391,6 +391,11 @@ class Browser(object):
             self.cdp.call("Input.dispatchMouseEvent", {"type": t, "x": at[0], "y": at[1], "clickCount": 1,
                                                        "button": "none" if t == "mouseMoved" else "left"})
 
+    def rest(self):
+        """The page takes no click on an answer that moved or came up in the last 0.6 s (stillClicks.ts, OpenCall.tsx).
+        That time is the rule itself, so there is nothing to poll for."""
+        time.sleep(0.9)
+
     def posts(self, path):
         """The bodies the page has sent to `path` (Network.enable first)."""
         self.cdp.eval("0")  # reads the events that are waiting
@@ -607,6 +612,7 @@ class TestBrowser(Base):
             new = self.version(h, "Q901")
             self.assertNotEqual(new, old)
 
+            b.rest()
             b.mouse(left)
             b.cdp.wait("!!document.querySelector('.home-left .left-note-error')")
             b.mouse(chat)
@@ -754,6 +760,7 @@ class TestBrowser(Base):
             self.assertEqual(b.posts("/input"), [])
             b.mouse(call)
             b.cdp.wait("document.querySelector('.item')?.dataset.kept === 'true'")
+            b.rest()
             b.mouse(".oc-option-rec")
             self.wait_for(lambda: any("901a" in ln for ln in self.panes()["%3"]["lines"]), "901a typed into DECIDE's pane", 30)
             self.assertEqual(len(b.posts("/api/v1/answers")), 1)

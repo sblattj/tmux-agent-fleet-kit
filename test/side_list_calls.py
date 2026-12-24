@@ -37,7 +37,7 @@ def rows(now=None, near=60):
 
     def call(n, question, options, **over):
         return dict({"id": "Q%d" % n, "from": "demo-docs", "origin": "lane", "at": ago(minutes=n - 180), "status": "open",
-                     "question": question, "summary": question[:90], "options": options, "topic": TOPICS[n % len(TOPICS)],
+                     "question": question, "summary": question.split("\n")[0][:90], "options": options, "topic": TOPICS[n % len(TOPICS)],
                      "ttl": "7d", "answer": None, "answeredAt": None}, **over)
 
     special = [
