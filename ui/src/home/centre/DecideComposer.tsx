@@ -1,6 +1,6 @@
 // The box under the DECIDE chat. What is typed goes to DECIDE as text; nothing here runs a command. Home holds the
 // text, so it survives a tab change, and a filled "send N" waits for the human's Enter.
-import { useEffect, useRef, type JSX } from "react";
+import { useEffect, useRef, useState, type JSX } from "react";
 import type { InputImage, InputResult } from "../../api/types";
 import { PictureStrip, usePictures } from "../../compose/pictures";
 import { cleared, messageKey, sendOnce, useSends } from "./sends";
@@ -12,6 +12,15 @@ export interface DecideComposerProps {
   onText: (text: string) => void;
   onSend: (text: string, images?: InputImage[]) => Promise<InputResult>;
   disabled?: boolean;
+  /** the call that is open above the box (#1078): its own-words answer goes from a button of its own, with Undo */
+  answer?: { id: string; run(text: string): Promise<string | null> } | null;
+}
+
+/** The words for the open call in the box, or null when the box is empty, names something else or holds a command. */
+export function wordsFor(id: string, text: string): string | null {
+  const own = new RegExp(`^\\s*${id.replace(/^Q/, "Q?")}\\s*:`, "i");
+  if (own.test(text)) return text.replace(own, "").trim() || null;
+  return /^\s*(?:Q?\d+(?:\s*[a-z])?(?:[\s,]+Q?\d+\s*[a-z])*\s*(?::|$)|draft \S+\s*:|send\s|(?:un)?snooze\s+Q?\d|l[lcr]\s*$)/i.test(text) ? null : text.trim() || null;
 }
 
 export function DecideComposer(p: DecideComposerProps): JSX.Element {
@@ -47,6 +56,21 @@ export function DecideComposer(p: DecideComposerProps): JSX.Element {
   const send = (again = false) => {
     if (!off && pictures.ready) void sendOnce(desk, text, p.onSend, again, pictures);
   };
+  const [answering, setAnswering] = useState(false);
+  const [refused, setRefused] = useState<{ id: string; no: string } | null>(null);
+  const words = p.answer && !off && !pictures.pics.length ? wordsFor(p.answer.id, text) : null;
+  const asAnswer = async () => {
+    if (!p.answer || !words || answering) return;
+    const { id } = p.answer;
+    const sent = text;
+    setAnswering(true);
+    setRefused(null);
+    const no = await p.answer.run(words);
+    setAnswering(false);
+    // What the human typed in the meantime is theirs.
+    if (no !== null) setRefused({ id, no });
+    else if (own.current === sent) change("");
+  };
   const unsure = s.unsure !== null && s.unsure === messageKey(text, pictures.pics);
 
   return (
@@ -61,6 +85,11 @@ export function DecideComposer(p: DecideComposerProps): JSX.Element {
           )}
         </div>
       )}
+      {refused && refused.id === p.answer?.id && (
+        <div className="dc-note" role="alert">
+          {refused.no}
+        </div>
+      )}
       <PictureStrip box={pictures} />
       <div className="dc-box">
         <textarea
@@ -70,7 +99,7 @@ export function DecideComposer(p: DecideComposerProps): JSX.Element {
           disabled={off}
           aria-label={`Message ${desk}`}
           aria-busy={s.sending}
-          placeholder={off ? `${desk} is not live` : `Message ${desk}, or type a fleet command`}
+          placeholder={off ? `${desk} is not live` : p.answer ? `Ask ${desk} about ${p.answer.id}, or write your own answer` : `Message ${desk}, or type a fleet command`}
           onChange={(e) => change(e.target.value)}
           onPaste={pictures.onPaste}
           onKeyDown={(e) => {
@@ -84,6 +113,17 @@ export function DecideComposer(p: DecideComposerProps): JSX.Element {
           {s.sending ? "sending" : "⏎"}
         </span>
       </div>
+      {p.answer && (
+        <div className="dc-actions">
+          <button type="button" className="dc-quiet" disabled={!words || answering} onClick={() => void asAnswer()}>
+            {answering ? "Answering..." : `Answer ${p.answer.id}`}
+          </button>
+          <button type="button" className="dc-quiet" disabled={off || s.sending || !text.trim()} onClick={() => send()}>
+            Ask {desk}
+          </button>
+          <span className="muted">Enter sends the words to {desk} as they are.</span>
+        </div>
+      )}
     </div>
   );
 }

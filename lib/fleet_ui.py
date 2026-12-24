@@ -454,6 +454,8 @@ def serve(port, bind, open_page, tab=None, out=sys.stdout, url_file=None):
             srv.on_close.append(dhub.wake)
             dhub.tick()
             threading.Thread(target=dhub.loop, args=(stop,), daemon=True).start()
+        import fleet_ui_hold
+        threading.Thread(target=fleet_ui_hold.loop, args=(stop,), daemon=True).start()  # answers that wait (#1078)
         if open_page:
             opener = os.environ.get("FLEET_OPEN_CMD") or ("open -g" if sys.platform == "darwin" else "xdg-open")
             try:

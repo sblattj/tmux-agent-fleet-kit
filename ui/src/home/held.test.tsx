@@ -7,7 +7,7 @@ import { createMockApi } from "../api/mock";
 import { ApiError, type CallsState } from "../api/types";
 import { recordingApi } from "../compose/fakeApi";
 import { resetAnswers } from "./answers";
-import { CHANGED_MS } from "./centre/ItemView";
+import { CHANGED_MS } from "./centre/OpenCall";
 import { resetSends } from "./centre/sends";
 import { MOVED_MS } from "./left/Decisions";
 import { LEAVE_MS, REST_MS } from "./usePeek";
@@ -23,7 +23,9 @@ const row = (key: string) => document.querySelector<HTMLElement>(`[data-item="${
 const opener = (key: string) => row(key).querySelector<HTMLButtonElement>("[data-open]")!;
 // Wait on `view() === null`: a failed expect on the element itself prints the whole page and takes seconds.
 const view = () => document.querySelector<HTMLElement>(".item");
-const title = () => view()?.querySelector("h2")?.textContent ?? null;
+/** The row that has the focus. Compare keys and booleans: a failed expect on an element prints the whole page. */
+const focused = () => document.activeElement?.closest("[data-item]")?.getAttribute("data-item");
+const title = () => view()?.querySelector(".oc-id, .item-top h2")?.textContent ?? null;
 const chat = () => document.querySelector<HTMLElement>(".home-chat")!;
 const box = () => screen.getByRole("textbox", { name: "Message DECIDE" }) as HTMLTextAreaElement;
 const type = (text: string) => fireEvent.change(box(), { target: { value: text } });
@@ -43,10 +45,8 @@ async function start(more: Partial<Api> = {}) {
   let calls: CallsState = await createMockApi().calls();
   const { api, seen } = recordingApi({ calls: async () => calls, ...more });
   render(<App api={api} />);
-  await waitFor(() => expect(row("call:Q901") && row("draft:draft-demo-1") && document.querySelector(".done-toggle")).toBeTruthy());
-  fireEvent.click(document.querySelector(".done-toggle")!);
-  expect(row("call:Q900")).toBeTruthy();
-  const wrote = () => seen.filter((s) => ["answer", "input", "keys", "tell", "snooze", "snoozeDraft"].includes(s.fn));
+  await waitFor(() => expect(["call:Q901", "draft:draft-demo-1", "call:Q900"].filter((k) => !row(k))).toEqual([]));
+  const wrote = () => seen.filter((s) => ["answer", "putAnswer", "undoAnswer", "input", "keys", "tell", "snooze", "snoozeDraft"].includes(s.fn));
   return { wrote, calls: () => calls, setCalls: (c: CallsState) => void (calls = c) };
 }
 
@@ -101,19 +101,20 @@ describe("quick look", () => {
   test("Tab and the arrow keys look, Enter keeps it and goes there, Escape comes back to the row", async () => {
     await start();
     fireEvent.keyDown(document.body, { key: "Tab" });
-    act(() => opener("call:Q901").focus());
+    const [first, second] = [...document.querySelectorAll<HTMLElement>("[data-waiting]")].map((e) => e.dataset.waiting!) as [string, string];
+    act(() => opener("call:" + first).focus());
     await wait(REST_MS + 30);
-    expect(title()).toBe("Q901");
-    fireEvent.keyDown(opener("call:Q901"), { key: "ArrowDown" });
-    expect(document.activeElement).toBe(opener("call:Q902"));
+    expect(title()).toBe(first);
+    fireEvent.keyDown(opener("call:" + first), { key: "ArrowDown" });
+    expect(focused()).toBe("call:" + second);
     await wait(REST_MS + 30);
-    expect(title()).toBe("Q902");
-    fireEvent.click(opener("call:Q902"), { detail: 0 }); // what Enter does on a button
+    expect(title()).toBe(second);
+    fireEvent.click(opener("call:" + second), { detail: 0 }); // what Enter does on a button
     expect(view()!.dataset.kept).toBe("true");
-    expect(document.activeElement).toBe(view());
+    expect(document.activeElement === view()).toBe(true);
     fireEvent.keyDown(view()!, { key: "Escape" });
     expect(view()).toBeNull();
-    expect(document.activeElement).toBe(opener("call:Q902"));
+    expect(focused()).toBe("call:" + second);
     await wait(REST_MS + 30);
     expect(view()).toBeNull(); // focus that the app moved itself is no look
   });
@@ -142,22 +143,44 @@ describe("kept open", () => {
     act(() => box().focus());
     fireEvent.keyDown(box(), { key: "Escape" });
     expect(view()).toBeNull();
-    expect(document.activeElement).toBe(box());
+    expect(document.activeElement === box()).toBe(true);
     expect(box().value).toBe("half a thou");
   });
 
-  test("an option answers the call on screen, once, with the version on screen", async () => {
+  const older = { answers: () => Promise.reject(new ApiError(404, "not_found", "no such route")) };
+
+  test("an option answers the call on screen, once, with the version on screen, and the next one opens", async () => {
     const t = await start();
     fireEvent.click(opener("call:Q901"), { detail: 1 });
     await hover("call:Q902");
+    await wait(CHANGED_MS);
+    const [wanted, other] = [option(/wait for review/), option(/yes, today/)];
+    fireEvent.click(wanted);
+    fireEvent.click(wanted);
+    fireEvent.click(other);
+    await waitFor(() => expect(title()).toBe("Q902"));
+    expect(row("call:Q901") === null).toBe(true);
+    const put = t.wrote();
+    expect(put.map((w) => w.fn)).toEqual(["putAnswer"]);
+    expect((put[0]!.args[0] as { items: unknown }).items).toEqual([{ id: "Q901", letter: "b", version: t.calls().calls[0]!.version!, sawStale: false }]);
+    // what waits is said at the foot of the page, and Undo there takes it back
+    const bar = document.querySelector<HTMLElement>(".bottombar")!;
+    expect(bar.textContent).toContain("Q901");
+    fireEvent.click(within(bar).getByRole("button", { name: /^Undo/ }));
+    await waitFor(() => expect(row("call:Q901") !== null).toBe(true));
+    expect(t.wrote().map((w) => w.fn)).toEqual(["putAnswer", "undoAnswer"]);
+  });
+
+  test("an older hub, which has no wait: the answer goes out at once, once, and nothing offers to take it back", async () => {
+    const t = await start(older);
+    fireEvent.click(opener("call:Q901"), { detail: 1 });
+    await wait(CHANGED_MS + 20);
     const wanted = option(/wait for review/);
     fireEvent.click(wanted);
     fireEvent.click(wanted);
-    fireEvent.click(option(/yes, today/));
-    await waitFor(() => expect(view()!.textContent).toContain("typed"));
-    fireEvent.click(row("call:Q901").querySelector(".wait-rec")!, { detail: 1 }); // nor from the list
-    const version = t.calls().calls[0]!.version!;
-    expect(t.wrote()).toEqual([{ fn: "answer", args: ["Q901", { letter: "b", version }] }]);
+    await waitFor(() => expect(t.wrote()).toEqual([{ fn: "answer", args: ["Q901", { letter: "b", version: t.calls().calls[0]!.version! }] }]));
+    await waitFor(() => expect(document.querySelector(".home")!.textContent).toMatch(/901b/));
+    expect(screen.queryByRole("button", { name: /^Undo/ })).toBeNull();
   });
 
   test("a call that changes while open: a click on its way to the old text sends nothing, a later one sends the new version", async () => {
@@ -171,12 +194,13 @@ describe("kept open", () => {
     expect(t.wrote()).toEqual([]);
     await wait(CHANGED_MS + 20);
     fireEvent.click(option(/yes, today/));
-    await waitFor(() => expect(t.wrote()).toEqual([{ fn: "answer", args: ["Q901", { letter: "a", version: "v-new" }] }]));
+    await waitFor(() => expect(t.wrote().map((w) => (w.args[0] as { items: unknown }).items)).toEqual([[{ id: "Q901", letter: "a", version: "v-new", sawStale: false }]]));
   });
 
   test("the hub refuses a stale answer: it says so and the buttons work again", async () => {
-    await start({ answer: () => Promise.reject(new ApiError(409, "stale_version", "Q901 changed")) });
+    await start({ putAnswer: () => Promise.reject(new ApiError(409, "stale_version", "Q901 changed")) });
     fireEvent.click(opener("call:Q901"), { detail: 1 });
+    await wait(CHANGED_MS + 20);
     fireEvent.click(option(/yes, today/));
     await waitFor(() => expect(view()!.textContent).toContain("Q901 changed"));
     expect(option(/yes, today/).disabled).toBe(false);
@@ -205,19 +229,21 @@ describe("kept open", () => {
     await waitFor(() => expect(t.wrote()).toEqual([{ fn: "input", args: ["DECIDE", "Q901: not yet", true] }]));
   });
 
-  test("snooze closes it", async () => {
+  test("snooze closes it and opens the next one", async () => {
     const t = await start();
     fireEvent.click(opener("call:Q901"), { detail: 1 });
-    fireEvent.click(option(/^Snooze 1d$/));
-    await waitFor(() => expect(view() === null).toBe(true));
-    expect(t.wrote().map((w) => w.args)).toEqual([["Q901", "1d"]]);
+    fireEvent.click(option(/^Snooze Q901$/));
+    fireEvent.keyDown(document.querySelector("[role=dialog]")!, { key: "1" });
+    await waitFor(() => expect(title()).toBe("Q902"));
+    expect(t.wrote().map((w) => w.args)).toEqual([["Q901", "3h"]]);
   });
 
   // By selector, not by role: a role query over the whole page is slow, and this one takes many steps.
-  const until = () => view()!.querySelector<HTMLInputElement>('input[aria-label="snooze Q901 until"]')!;
+  const picker = () => document.querySelector<HTMLElement>("[role=dialog]");
+  const until = () => picker()!.querySelector<HTMLInputElement>('input[aria-label="Any other time"]')!;
   const openPicker = () => {
     fireEvent.click(opener("call:Q901"), { detail: 1 });
-    fireEvent.click(view()!.querySelector('button[aria-label="Snooze Q901 until..."]')!);
+    fireEvent.click(view()!.querySelector('button[aria-label="Snooze Q901"]')!);
   };
 
   test("#1069: snooze until typed words closes it and says when, after the view is gone", async () => {
@@ -225,8 +251,8 @@ describe("kept open", () => {
     openPicker();
     fireEvent.change(until(), { target: { value: "mon 9am" } });
     fireEvent.keyDown(until(), { key: "Enter" });
-    await waitFor(() => expect(view() === null).toBe(true));
-    expect(document.querySelector(".snooze-said")!.textContent).toContain("Q901 snoozed until Wed 2026-12-02 14:02 UTC.");
+    await waitFor(() => expect([picker() === null, title()]).toEqual([true, "Q902"])); // on to the next call
+    expect(document.querySelector(".bottombar")!.textContent).toContain("Q901 snoozed until Wed 2026-12-02 14:02 UTC.");
     expect(t.wrote().map((w) => w.args)).toEqual([["Q901", "mon 9am"]]);
   });
 
@@ -235,18 +261,19 @@ describe("kept open", () => {
     openPicker();
     fireEvent.change(until(), { target: { value: "whenever" } });
     fireEvent.keyDown(until(), { key: "Enter" });
-    await waitFor(() => expect(view()!.querySelector("[role=alert]")?.textContent).toBe("I can't read the time 'whenever'."));
-    expect(until().value).toBe("whenever");
+    await waitFor(() => expect(picker()!.querySelector("[role=alert]")?.textContent).toBe("I can't read the time 'whenever'."));
+    expect([until().value, title()]).toEqual(["whenever", "Q901"]);
   });
 
   test("#1069: Escape in the picker closes only the picker, and the focus goes back to its button", async () => {
     await start();
     fireEvent.click(opener("call:Q901"), { detail: 1 });
-    fireEvent.click(option(/^Snooze Q901 until/));
-    fireEvent.keyDown(within(view()!).getByRole("textbox", { name: "snooze Q901 until" }), { key: "Escape" });
-    expect(title()).toBe("Q901");
-    expect(within(view()!).queryByRole("textbox", { name: "snooze Q901 until" })).toBeNull();
-    expect(document.activeElement).toBe(option(/^Snooze Q901 until/));
+    const b = view()!.querySelector<HTMLButtonElement>('button[aria-label="Snooze Q901"]')!;
+    act(() => b.focus());
+    fireEvent.click(b);
+    fireEvent.keyDown(until(), { key: "Escape" });
+    expect([title(), picker() === null]).toEqual(["Q901", true]);
+    expect(document.activeElement === b).toBe(true);
   });
 
   test("no click in a draft sends it: the button only writes send N, and not over the human's words", async () => {
@@ -353,13 +380,13 @@ describe("kept open", () => {
   });
 });
 
-test("a mouse click on a desk or a lane right after the calls changed opens nothing: the rows just moved", async () => {
+test("a mouse click on a desk or a lane right after the lists above it changed opens nothing: the rows just moved", async () => {
   const t = await start();
   const lane = () => document.querySelector<HTMLElement>("[data-lane]")!;
   const left = () => document.querySelector(".home-left") !== null && document.querySelector('[data-layout="home"]') !== null;
   const tab = () => document.querySelector("[role=tab][aria-selected=true]")?.getAttribute("data-tab");
   const was = tab();
-  t.setCalls({ ...t.calls(), rev: "m1", calls: t.calls().calls.slice(1) });
+  t.setCalls({ ...t.calls(), rev: "m1", snoozed: 7, calls: t.calls().calls.slice(1) });
   await waitFor(() => expect(row("call:Q901") === null).toBe(true), { timeout: 4000, interval: 20 });
   fireEvent.click(document.querySelector("button[data-desk]")!, { detail: 1 });
   fireEvent.click(lane(), { detail: 1 });

@@ -14,6 +14,9 @@ keeps its function signature. A function named in its module's STUBS tuple raise
   fleet_ui_input.tell(ctx, lane, text)                       POST /api/v1/tell
   fleet_ui_calls.calls(ctx)                                  GET  /api/v1/calls
   fleet_ui_calls.answer(ctx, cid, letter, text)              POST /api/v1/calls/<id>/answer
+  fleet_ui_hold.entries(ctx)                                 GET  /api/v1/answers
+  fleet_ui_hold.put(ctx, body)                               POST /api/v1/answers
+  fleet_ui_hold.undo(ctx, id), settle(ctx, id)               POST /api/v1/answers/<id>/undo, .../settle
   fleet_ui_authbanner.auth(ctx)                              GET  /api/v1/auth
   fleet_ui_auto.auto(ctx)                                    GET  /api/v1/auto
   fleet_ui_auto.set_auto(ctx, body)                          POST /api/v1/auto
@@ -50,6 +53,8 @@ _NAME = r"(%s)" % fleet_names.LANE_NAME_RX  # #737: every lane the launcher take
 
 
 class ApiError(Exception):
+    left = False  # True when text this request typed may still stand in the lane's input box (#1078)
+
     def __init__(self, status, code, detail=""):
         Exception.__init__(self, detail or code)
         self.status, self.code, self.detail = status, code, detail
@@ -96,6 +101,11 @@ ROUTES = [
     ("GET", r"/calls", "calls", "fleet_ui_calls", "calls", lambda m, q, b: ()),
     ("POST", r"/calls/(Q\d+)/answer", "answer", "fleet_ui_calls", "answer",
      lambda m, q, b: (m.group(1), b.get("letter"), b.get("text"), b.get("version"))),
+    # refs #1078: an answer waits in the hub before it leaves, so it can be undone
+    ("GET", r"/answers", "answers", "fleet_ui_hold", "entries", lambda m, q, b: ()),
+    ("POST", r"/answers", "answers", "fleet_ui_hold", "put", lambda m, q, b: (b,)),
+    ("POST", r"/answers/([0-9a-f]{4,32})/undo", "answers", "fleet_ui_hold", "undo", lambda m, q, b: (m.group(1),)),
+    ("POST", r"/answers/([0-9a-f]{4,32})/settle", "answers", "fleet_ui_hold", "settle", lambda m, q, b: (m.group(1),)),
     ("GET", r"/auth", "auth", "fleet_ui_authbanner", "auth", lambda m, q, b: ()),
     ("GET", r"/auto", "auto", "fleet_ui_auto", "auto", lambda m, q, b: ()),
     ("POST", r"/auto", "auto", "fleet_ui_auto", "set_auto", lambda m, q, b: (b,)),

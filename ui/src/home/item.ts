@@ -82,3 +82,8 @@ export function copyWords(d: DraftRow, number: string | null | undefined): strin
   const then = sendText(number) ? ` Then type "sent ${number}" in DECIDE.` : "";
   return (d.flags?.includes("copied") ? `Copied. Paste it ${paste}` : `Copy it, then paste it ${paste}`) + then;
 }
+
+/** The option an answered call was picked by. The hub sends the kind ("own", "refuse") as the pick of any other answer. */
+export function pickedLetter(d: DecisionRow): string | null {
+  return d.pick && d.pick !== d.kind ? d.pick : null;
+}

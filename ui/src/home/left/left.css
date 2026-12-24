@@ -1,15 +1,10 @@
-/* Left column of the three-column home (#989): decisions, desks and lanes. Colours come from styles/tokens.css. */
+/* The list of open calls (#989, #1078), and the rows of the desks and lanes. Colours come from styles/tokens.css. */
 .left-list { list-style: none; margin: 0 -8px; padding: 0; } /* row text lines up with the label; the hover fill reaches past it */
 .left-list button, .sess-fold { font: inherit; color: inherit; background: none; border: 0; text-align: left; cursor: pointer; }
 .home .left-list button:focus-visible { outline-offset: -2px; }
-/* Decisions, desks and lanes are on screen together: the two long lists give up height and scroll inside themselves, the
-   desks never do. The lanes give up all they can before the open calls lose a row. The padding keeps a row's hover fill and focus ring from being cut. */
-.home-left > * { flex: 0 0 auto; }
-.home-left > .left-decisions { flex: 0 1 auto; min-height: 160px; }
-/* The 160 px are for the open calls. Without one the panel is as tall as what is in it, so the desks stand right under it. */
-.home-left > .left-decisions.left-no-calls { flex-shrink: 0; min-height: 0; }
-.home-left > .left-decisions.left-no-calls:has(.done-row) { flex-shrink: 1; min-height: 96px; }
-.home-left > .left-lanes { flex: 0 1000 auto; min-height: 120px; }
+/* The list of open calls fills its column and scrolls inside itself. */
+.home-left > .left-decisions { flex: 1; min-height: 0; padding: 14px 12px 0 16px; }
+.home-right .left-scroll { max-height: 320px; }
 .left-scroll { display: flex; flex-direction: column; gap: 6px; flex: 0 1 auto; min-height: 0; margin: 0 -8px; padding: 0 8px; overflow: hidden auto; }
 /* A line at an edge that hides more rows: the covers move with the rows, the lines stay, so it goes away at the end. The
    lines stand 1px inside the edge: on it, a box of a fractional height let one show from under its cover. */
@@ -24,31 +19,46 @@
 .left-note:empty { margin-top: -6px; }
 .left-note-error { color: var(--err); }
 
-/* A call is something to read, so its words are the size of the chat's and the brightest thing in the row. */
-.wait-row, .done-row { border-radius: 6px; }
-/* An open call is a filled card, its rec line in the accent colour; the answered ones are one muted line under them. */
-.wait-row { padding: 4px 0 2px; margin-bottom: 6px; background: var(--bg-answer); }
-.wait-row:hover, .wait-row:focus-within, .wait-row:has([aria-current]),
-.done-row:hover, .done-row:focus-within, .done-row:has([aria-current]) { background: var(--bg-raised); }
-.wait-row:has([aria-current]), .done-row:has([aria-current]) { box-shadow: inset 2px 0 var(--accent); }
-.left-list .wait-q { display: block; width: 100%; padding: 2px 8px; color: var(--fg); font-size: var(--text-chat); line-height: 1.4; border-radius: 6px; }
-.wait-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-right: 8px; }
+/* An area's name stays in sight while its calls go by. */
+.home-left .left-scroll { flex: 1; padding-bottom: 12px; }
+.wait-area { position: sticky; top: 0; z-index: 1; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 8px 8px 5px; background: var(--bg); }
+/* one that has gone by lies under the next; the keyboard brings it on top */
+.wait-area:focus-within { z-index: 2; }
+.wait-area h3 { margin: 0; color: var(--fg); font-size: var(--text-sm); font-weight: 650; }
+.wait-area-now h3 { color: var(--warn); }
+.wait-area ~ .wait-area { margin-top: 8px; }
+.wait-row { display: grid; grid-template-columns: 26px minmax(0, 1fr); padding: 7px 6px 8px 2px; border-radius: 8px; scroll-margin-block: 34px 8px; }
+.wait-row:hover, .wait-row:focus-within { background: var(--bg-pane); }
+.wait-row:has([aria-current]) { background: var(--bg-soft); box-shadow: inset 3px 0 var(--accent); }
+.wait-tick { width: 15px; height: 15px; margin: 4px 0 0 7px; accent-color: var(--accent); }
+.wait-main { min-width: 0; }
+.wait-why { padding-left: 6px; color: var(--warn); font-size: .75rem; overflow-wrap: anywhere; }
+.wait-row[data-gone] { opacity: .6; }
+.done-row { padding: 6px 8px; border-radius: 6px; }
+.done-row:hover, .done-row:focus-within, .done-row:has([aria-current]) { background: var(--bg-pane); }
+.left-list .wait-q { display: block; width: 100%; padding: 1px 6px; color: var(--fg); font-size: var(--text-chat); line-height: 1.4; border-radius: 6px; }
+.wait-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 8px; background: var(--bg-soft); color: var(--fg); }
+.home button.wait-trouble { padding: 6px 10px; border: 0; border-left: 3px solid var(--warn); border-radius: 6px; background: var(--bg-warn); color: var(--fg); text-align: left; cursor: pointer; }
+.home button.wait-news { flex: 0 0 auto; min-height: 28px; border: 0; border-radius: 6px; background: var(--bg-soft); color: var(--accent); cursor: pointer; }
+.tags { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.wait-main > .tags { padding: 2px 0 0 6px; }
+:is(.tags, .wait-q) .call-label { border-width: 0; border-radius: 5px; background: var(--bg-raised); font-weight: 600; line-height: 1.2; }
+.wait-row:has([aria-current]) .wait-letter { background: var(--bg-input); }
+.tag { padding: 0 6px; border-radius: 5px; background: var(--bg-raised); color: var(--fg-muted); font-size: .75rem; line-height: 18px; white-space: nowrap; }
+.tag-warn { background: var(--bg-warn); color: var(--warn); }
+.tag-acc { background: var(--bg-soft); color: var(--accent); }
+.wait-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
+.wait-foot > .wait-id { margin-left: auto; }
 .wait-id { flex: 0 0 auto; font: var(--text-xs) var(--font-mono); color: var(--fg-muted); }
 .wait-rec { flex: 0 1 auto; box-sizing: border-box; display: flex; align-items: center; gap: 6px; min-width: 64px; min-height: 28px;
-            padding: 0 8px; border-radius: 6px; }
+            padding: 0 6px; border-radius: 6px; }
 .left-list .wait-rec { color: var(--fg-muted); }
 .left-list .wait-rec-live { color: var(--accent); font-weight: 500; }
 .wait-rec-live:hover { text-decoration: underline; }
-.wait-letter { flex: 0 0 auto; min-width: 18px; box-sizing: border-box; padding: 0 4px; border-radius: 5px; background: var(--bg-raised); font: 600 var(--text-xs)/18px var(--font-mono); text-align: center; }
-.wait-rec-live .wait-letter { background: var(--accent); color: var(--on-accent); }
+.wait-letter { flex: 0 0 auto; min-width: 20px; box-sizing: border-box; padding: 0 4px; border-radius: 5px; background: var(--bg-soft); color: var(--accent); font: 600 .75rem/20px var(--font-mono); text-align: center; }
 .wait-rec-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.done-row button { display: block; width: 100%; padding: 4px 8px; border-radius: 6px; }
+.done-row button[data-open] { display: block; width: 100%; padding: 0; border-radius: 6px; }
 .done-pick { display: block; overflow: hidden; color: var(--fg-muted); text-overflow: ellipsis; white-space: nowrap; }
-
-.done-fold { position: relative; display: flex; align-items: center; }
-.left-decisions .done-toggle { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 30px; padding: 0 8px; margin: 0 -8px;
-               box-sizing: content-box; font: inherit; color: var(--fg-muted); background: none; border: 0; border-radius: 6px; cursor: pointer; }
-.left-decisions .done-toggle:hover { background: var(--bg-raised); color: var(--fg); }
 
 .sess-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 30px; padding: 0 8px; border-radius: 6px; white-space: nowrap; box-sizing: border-box; }
 button.sess-row:hover, .sess-row[aria-current] { background: var(--bg-raised); }
@@ -75,12 +85,10 @@ button.sess-row:hover, .sess-row[aria-current] { background: var(--bg-raised); }
 .desk-full > .sess-text { overflow: visible; overflow-wrap: anywhere; }
 .unread { flex: 0 0 auto; padding: 0 7px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: var(--text-xs); font-weight: 600; line-height: 18px; }
 
-/* A small window: less air, so all three still show. */
-@media (max-width: 999px), (max-height: 700px) {
-  .home-left > .left-decisions { min-height: 84px; }
-  .home-left > .left-lanes { min-height: 54px; }
-}
-@media (max-width: 999px) and (max-height: 620px) {
-  .home-left .panel { gap: 2px; }
-  .home-left .desk-row { min-height: 22px; padding-block: 1px; }
+@media (max-width: 759px) {
+  .home-left > .left-decisions { padding-inline: 10px; }
+  .home-left .left-scroll, .home-right .left-scroll { max-height: none; overflow: visible; }
+  .wait-row { grid-template-columns: 36px minmax(0, 1fr); }
+  .wait-tick { width: 20px; height: 20px; margin: 9px 0 0 8px; }
+  .wait-bar { position: sticky; bottom: 0; z-index: 2; }
 }

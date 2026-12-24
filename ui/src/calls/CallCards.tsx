@@ -13,6 +13,7 @@ import { useOnScreen } from "./onScreen";
 import { Snoozed, SnoozeSaid } from "./Snoozed";
 import { sameTopic, SnoozeUntil, useOutlive, type Later } from "./SnoozeUntil";
 import { putOff } from "./putOff";
+import { BACK, Tabled } from "../home/Tabled";
 import "./calls.css";
 
 export function Card(p: { call: Call; api: Api; group?: string[]; later?: Later; onSnoozed?: (text: string) => void }): JSX.Element {
@@ -85,6 +86,7 @@ export function Card(p: { call: Call; api: Api; group?: string[]; later?: Later;
         </div>
       )}
       <p>{p.call.question}</p>
+      <Tabled words={p.call.tabled} title={BACK} />
       <div className="call-options">
         {p.call.options.map((o) => (
           // "(rec)" comes from the rec flag, never the position (#59).

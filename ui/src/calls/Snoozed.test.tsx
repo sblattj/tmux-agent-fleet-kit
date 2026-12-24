@@ -34,6 +34,17 @@ describe("the snoozed calls", () => {
     expect(row("Q2").textContent).toContain("back when PR 12 merges");
   });
 
+  test("what was written while a call waited shows in the list, and on its card once it is back", () => {
+    const { api } = recordingApi();
+    const tabled = { reason: "Wait for the prices", note: "", next: "", files: [], notes: [{ at: "", by: "DECIDE", text: "Got cheaper" }] };
+    render(<CallCards calls={[{ ...calls[0]!, id: "Q901", tabled }]} api={api} tools={tools([away("Q1", { tabled }), away("Q2")])} />);
+    fireEvent.click(button("+2 snoozed"));
+    const said = "Why it waited: Wait for the pricesNote by DECIDE: Got cheaper";
+    expect(row("Q1").querySelector(".tabled")!.textContent).toBe(said);
+    expect(row("Q2").querySelector(".tabled")).toBeNull();
+    expect(screen.getByRole("article", { name: "call Q901" }).querySelector(".tabled")!.textContent).toBe("This call was snoozed and is back." + said);
+  });
+
   test("a long question is there in full, behind its short form", () => {
     const { api } = recordingApi();
     const question = "why ".repeat(100) + "END";

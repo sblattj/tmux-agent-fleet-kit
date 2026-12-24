@@ -99,6 +99,23 @@ class TestList(Case):
         self.assertEqual(got, {"Q910": ("unknown", False, lost), "Q911": ("unknown", False, lost),
                                "Q912": ("unknown", True, lost)})
 
+    def test_what_was_written_while_it_waited_shows_in_the_list_and_on_the_call_once_back(self):
+        note = {"at": "2026-12-01T12:00:00Z", "by": "DECIDE", "text": "The second option got cheaper"}
+        table = {"kind": "call", "owner": "DECIDE", "token": "t", "trigger": {"kind": "time", "ref": FAR},
+                 "reason": "Wait for the review", "note": "Ask twice", "next": "Read the numbers", "files": ["a.md"]}
+        want = {"reason": "Wait for the review", "note": "Ask twice", "next": "Read the numbers", "files": ["a.md"]}
+        self.add("Q910", status="tabled", table=table)
+        self.add("Q911", status="tabled", table=dict(table, notes=[note, {"at": 3}, "x"]))
+        self.add("Q912", status="tabled", table=dict(table, reason=7, note=None, next="", files="a", notes="x"))
+        self.tabled("Q913")
+        self.add("Q920", table=dict(table, state="returned", notes=[note]))
+        self.add("Q921", table=dict(table, state="other"))
+        with self.hub() as h:
+            _, body, _ = h.get("/api/v1/calls")
+        got = {r["id"]: r["tabled"] for r in body["snoozedCalls"] + body["calls"]}
+        self.assertEqual(got, {"Q910": dict(want, notes=[]), "Q911": dict(want, notes=[note]), "Q912": None, "Q913": None,
+                               "Q920": dict(want, notes=[note]), "Q921": None, "Q901": None, "Q902": None})
+
     def test_count_and_list_agree_on_both_pages_with_every_kind_present(self):
         self.tabled("Q910")
         self.tabled("Q911", "goal-done", "demo-api")

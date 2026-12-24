@@ -6,6 +6,7 @@ import { useLayoutEffect, useRef, useState, type JSX } from "react";
 import type { Api } from "../api/client";
 import type { CallTools, SnoozedCall } from "../api/types";
 import { errorNote } from "../compose/errorNote";
+import { Tabled } from "../home/Tabled";
 
 export const OLD_HUB = "This hub can't list its snoozed calls. Update the fleet kit and restart fleet ui.";
 export const LEFT = "No longer snoozed: it came back, was answered or was closed.";
@@ -29,6 +30,7 @@ function Row(p: { row: SnoozedCall; here: boolean; said?: Said; onBack: () => vo
             <div className="snoozed-whole">{r.question}</div>
           </details>
         )}
+        <Tabled words={r.tabled} />
         <div className="muted" role={off || said ? "status" : undefined}>
           {said ? <span className={said.error ? "call-note-error" : undefined}>{said.text}</span> : p.here ? r.back : LEFT}
           {said?.error && p.here && <div>{r.back}</div>}

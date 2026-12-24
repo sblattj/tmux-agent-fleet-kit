@@ -3,6 +3,8 @@
 import {
   ApiError,
   type AnswerBody,
+  type AnswerEntry,
+  type AnswersState,
   type AuthState,
   type AutoBody,
   type AutoState,
@@ -16,6 +18,7 @@ import {
   type Key,
   type LanesState,
   type OutboxState,
+  type PutAnswers,
   type RefreshState,
   type RelayState,
   type DesksState,
@@ -25,6 +28,7 @@ import {
   type Screen,
   type SnoozeResult,
   type SnoozeTopicResult,
+  type UndoResult,
   type UnsnoozeResult,
   type TranscriptPage,
 } from "./types";
@@ -39,6 +43,11 @@ export interface Api {
   keys(lane: string, keys: Key[]): Promise<InputResult>;
   calls(): Promise<CallsState>;
   answer(id: string, body: AnswerBody): Promise<InputResult>;
+  /** #1078: the answers that wait in the hub or just left it; the hub types them, so the page may close */
+  answers(): Promise<AnswersState>;
+  putAnswer(body: PutAnswers): Promise<{ entry: AnswerEntry }>;
+  undoAnswer(id: string): Promise<UndoResult>;
+  settleAnswer(id: string): Promise<{ entry: AnswerEntry }>;
   /** #985: the older decisions page's own routes, so both pages leave the same state */
   snooze(id: string, when: string): Promise<SnoozeResult>;
   /** #1069: only the calls in `ids`, the ones that were on the page */
@@ -149,6 +158,10 @@ export function createApi(base: string, token: string, fetchFn: FetchLike = (i, 
     keys: (lane, keys) => post(`/lanes/${enc(lane)}/keys`, { keys }),
     calls: () => get("/calls"),
     answer: (id, body) => post(`/calls/${enc(id)}/answer`, body),
+    answers: () => get("/answers"),
+    putAnswer: (body) => post("/answers", body),
+    undoAnswer: (id) => post(`/answers/${enc(id)}/undo`, {}),
+    settleAnswer: (id) => post(`/answers/${enc(id)}/settle`, {}),
     snooze: (id, when) => post("/snooze", { id, when }, desk),
     snoozeTopic: (topic, ids, when) => post("/snooze", { topic, ids, when }, desk),
     unsnooze: (id, token) => post("/unsnooze", { id, token }, desk),

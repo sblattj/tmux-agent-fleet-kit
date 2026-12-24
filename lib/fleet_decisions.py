@@ -970,6 +970,29 @@ def _can_return(table):
     return isinstance(table, dict) and all(k in table for k in _TABLE_KEYS) and bool(table["token"] and table["owner"])
 
 
+def tabled_words(table):
+    """What people wrote while a call was tabled, for the decisions page (#1078): {"reason", "note", "next", "files",
+    "notes": [{"at", "by", "text"}]}, or None when there are none of these. A plain snooze's own reason is no word. `notes`
+    are read when the row has them; a half-written part is left empty and never costs the list."""
+    import fleet_table
+
+    def text(value):
+        return " ".join(value.split()) if isinstance(value, str) else ""
+
+    def rows(key):
+        return table[key] if isinstance(table.get(key), list) else []
+
+    if not isinstance(table, dict):
+        return None
+    out = {key: text(table.get(key)) for key in ("reason", "note", "next")}
+    if out["reason"] == fleet_table.SNOOZE_REASON:
+        out["reason"] = ""
+    out["files"] = [text(f) for f in rows("files") if text(f)]
+    out["notes"] = [{key: text(n.get(key)) for key in ("at", "by", "text")}
+                    for n in rows("notes") if isinstance(n, dict) and text(n.get("text"))]
+    return out if any(out.values()) else None
+
+
 def snoozed_calls(cards=None):
     """Issue #1069: every call that is hidden until later, soonest first: the tabled ones (a snooze, `later`, `fleet table
     call`) and any old UI-state snooze still running. Both pages list these and their count is this list's length.
@@ -982,12 +1005,13 @@ def snoozed_calls(cards=None):
         roster = {}
     out = {}
 
-    def add(row, topic, trigger, token, can):
+    def add(row, topic, trigger, token, can, words=None):
         back = back_text(trigger)
         timed = trigger.get("kind") == "time" and back != NO_RETURN_TIME
         out[row["id"]] = {
             "id": row["id"], "question": str(row.get("question") or ""), "summary": mesh.call_summary(row),
             "from": str(row.get("from") or ""), "topic": topic, "back": back, "token": token, "canReturn": can,
+            "tabled": words,
             "kind": "time" if timed else "unknown" if back == NO_RETURN_TIME else "event",
             "until": _trigger_time(trigger["ref"]).strftime("%Y-%m-%dT%H:%M:%SZ")
             if timed else None}
@@ -997,7 +1021,8 @@ def snoozed_calls(cards=None):
             table = row.get("table") if isinstance(row.get("table"), dict) else {}
             trigger = table.get("trigger") if isinstance(table.get("trigger"), dict) else {}
             can = _can_return(table)
-            add(row, mesh.call_topic(row, roster)[0], trigger, table["token"] if can else None, can)
+            add(row, mesh.call_topic(row, roster)[0], trigger, table["token"] if can else None, can,
+                tabled_words(table))
     for card in cards:
         if card.get("snoozedUntil") and card["id"] not in out:
             add(card, card.get("topic") or "", {"kind": "time", "ref": card["snoozedUntil"]},

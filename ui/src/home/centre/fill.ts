@@ -1,7 +1,7 @@
 // What a click may put in the composer. It never submits, and never replaces the human's own words.
 
 /** What these buttons put there themselves: "send 3", "Q901:", "draft demo-1:" with nothing after it. */
-const OURS = /^\s*(?:send [\w-]+|Q?\d+:|draft \S+:)\s*$/i;
+const OURS = /^\s*(?:send [\w-]+|Q?\d+:|draft \S+:|Q\d+: change my answer from .* to)\s*$/i;
 /** A message that already says what it is about. */
 const ABOUT = /^\s*(?:Q?\d+(?:\s*[a-z])?|draft \S+)\s*:/i;
 

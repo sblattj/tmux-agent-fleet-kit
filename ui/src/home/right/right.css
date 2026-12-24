@@ -29,3 +29,17 @@
 .right-peer { flex: 0 0 5.4em; overflow: hidden; color: var(--fg-muted); text-overflow: ellipsis; white-space: nowrap; }
 .right-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .right-list .one { position: relative; }
+
+/* What was answered, and what is snoozed (#1078) */
+.ans-row { padding: 6px 8px; border-radius: 6px; }
+.ans-bad { border-left: 3px solid var(--warn); background: var(--bg-warn); }
+.ans-bad p { margin: 2px 0 6px; }
+.ans-items { margin: 0; padding: 0 0 4px; list-style: none; color: var(--fg-muted); }
+.ans-foot, .snz-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; }
+.snz-list { margin: 0; padding: 0; list-style: none; }
+.snz-day h3 { margin: 10px 0 0; color: var(--fg-muted); font-size: .75rem; font-weight: 600; }
+.snz-day:first-child h3 { margin-top: 0; }
+.snz-row { padding: 6px 0; }
+.snz-row + .snz-row { border-top: 1px solid var(--border); }
+.snz-row[data-gone] { opacity: .6; }
+.snz-foot b { color: var(--fg); font-weight: 600; }

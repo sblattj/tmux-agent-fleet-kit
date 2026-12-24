@@ -43,7 +43,7 @@ test("an older hub's missing routes leave the screen up", async () => {
   const { ui, seen } = await show({ burn: gone, outbox: gone, decisionsRecent: gone, relayMessages: gone, decideChat: gone, desks: gone });
   await waitFor(() => expect(seen.some((s) => s.fn === "relayMessages")).toBe(true));
   expect([...ui.container.querySelectorAll(".panel")].map((e) => e.getAttribute("aria-label"))).toEqual([
-    "Decisions", "Desks", "Lanes", "Tokens", "Drafts", "Wire",
+    "Decisions", "Answered", "Snoozed", "Drafts", "Desks", "Lanes", "Tokens", "Wire",
   ]);
   expect(ui.container.querySelector('[data-desk="ROUTE"]')).not.toBeNull(); // from the lanes list
 });
