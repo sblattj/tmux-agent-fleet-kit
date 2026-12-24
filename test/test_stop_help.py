@@ -2,8 +2,10 @@
 
 The page compares every way to stop or quiet the fleet, so it must not fall behind the code:
   - a command the page lists that the kit no longer has fails;
-  - a new `fleet` command, or a new stop-like verb anywhere in bin/ and lib/, fails until it gets a row on the page or a
-    line in lib/fleet_stop_help.py's NOT_STOPPING or NOT_LISTED_VERBS, with the reason;
+  - a new `fleet` command, or a new stop-like verb in bin/ or lib/, fails until it gets a row on the page or a line in
+    lib/fleet_stop_help.py's NOT_STOPPING or NOT_LISTED_VERBS, with the reason. Stop-like is the STOPPING_WORD list
+    below: a verb outside it, a flag (`--stop`) or a second use of a listed verb in the same file and function is not
+    seen;
   - the README table is exactly what the kit prints.
 Run: python3 -m unittest test/test_stop_help.py
 """
@@ -23,7 +25,8 @@ FLEET = os.path.join(ROOT, "bin", "fleet")
 
 # A verb that stops, quiets or takes something away. A new one is a question for the page.
 STOPPING_WORD = re.compile(r"^(stop|off|pause|park|quiet|sleep|down|disable|kill|halt|restart|shutdown|retire|forget|"
-                           r"cancel|drop|cleanup|night|unload|leave|suspend|freeze|snooze)(-[a-z0-9-]+)?$")
+                           r"cancel|drop|cleanup|night|unload|leave|suspend|freeze|snooze|"
+                           r"end|nuke|mute|close|quit|revoke|detach|hold|remove|clear|uninstall|move)(-[a-z0-9-]+)?$")
 VERB_PATTERNS = (
     re.compile(r"""add_parser\(\s*["']([a-z][a-z0-9-]*)["']"""),
     re.compile(r"""["']([a-z][a-z0-9-]*)["']:\s*(?:cmd_\w|_lazy\()"""),
@@ -51,25 +54,47 @@ def dispatcher_words(text):
     return words
 
 
+def functions(text):
+    """For a shell file: (offset, name of the function the text from there on belongs to, or "")."""
+    spans, at = [(0, "")], 0
+    for line in text.splitlines(True):
+        head = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\(\) *\{", line)
+        if head:
+            spans.append((at, head.group(1)))
+        at += len(line)
+        if line.rstrip() == "}" or (head and re.search(r"\}\s*(#.*)?$", line.rstrip())):
+            spans.append((at, ""))
+    return spans
+
+
 def stop_verbs():
-    """{(file, verb)} for every stop-like verb bin/ and lib/ take."""
+    """{(where, verb)} for every stop-like verb bin/ and lib/ take. WHERE is the file, and in a shell file also the
+    function (bin/fleet:cmd_night), so a second `stop` elsewhere in a big script is a new one."""
     found = set()
-    for path in glob.glob(os.path.join(ROOT, "bin", "fleet*")) + glob.glob(os.path.join(ROOT, "lib", "fleet_*.py")):
-        rel = os.path.relpath(path, ROOT)
-        if rel == os.path.join("lib", "fleet_stop_help.py"):
+    paths = [p for pattern in ("bin/fleet*", "lib/fleet_*.py", "lib/*.sh")
+             for p in glob.glob(os.path.join(ROOT, *pattern.split("/")))]
+    for path in paths:
+        rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
+        if rel == "lib/fleet_stop_help.py":
             continue
         text = read(rel)
-        words = set()
+        with open(path, "rb") as f:
+            python = rel.endswith(".py") or b"python" in f.readline()
+        hits = []  # (offset, word)
         for rx in VERB_PATTERNS:
-            words.update(rx.findall(text))
+            hits += [(m.start(), m.group(1)) for m in rx.finditer(text)]
         for rx in VERB_LISTS:
-            for group in rx.findall(text):
-                words.update(re.findall(r"""["']([a-z][a-z0-9-]*)["']""", group))
-        if rel.startswith("bin"):  # case arms and `[ "${1:-}" = word ]`
-            for arm in re.findall(r"(?:^|\bin |;;)\s*([a-z][a-z0-9-]*(?:\|[a-z0-9-]+)*)\)", text, re.M):
-                words.update(arm.split("|"))
-            words.update(re.findall(r'"\$\{1:-\}" = "?([a-z][a-z0-9-]*)', text))
-        found.update((rel, w) for w in words if STOPPING_WORD.match(w))
+            for m in rx.finditer(text):
+                hits += [(m.start(), w) for w in re.findall(r"""["']([a-z][a-z0-9-]*)["']""", m.group(1))]
+        if not python:  # case arms and `[ "${1:-}" = word ]`
+            for m in re.finditer(r"(?:^|\bin |;;)\s*([a-z][a-z0-9-]*(?:\|[a-z0-9-]+)*)\)", text, re.M):
+                hits += [(m.start(1), w) for w in m.group(1).split("|")]
+            hits += [(m.start(), m.group(1)) for m in re.finditer(r'''"\$\{1:-\}" = "?([a-z][a-z0-9-]*)''', text)]
+        spans = [(0, "")] if python else functions(text)
+        for at, word in hits:
+            if STOPPING_WORD.match(word):
+                name = [n for start, n in spans if start <= at][-1]
+                found.add((rel + (":" + name if name else ""), word))
     return found
 
 
@@ -107,6 +132,12 @@ class Page(unittest.TestCase):
             for command in commands:
                 self.assertIn(command, listed, "%r points at %s, which has no row" % (want, command))
 
+    def test_every_command_the_page_mentions_exists(self):
+        words = dispatcher_words(read("bin", "fleet"))
+        text = [how for _, _, how in page.WANTS] + [row[key] for row in page.ROWS for key, _ in page.COLUMNS]
+        for word in re.findall(r"`fleet ([a-z][a-z-]*)", " ".join(text + page.NOTES)):
+            self.assertIn(word, words, "the page tells the reader to run `fleet %s`, which fleet lacks" % word)
+
     def test_the_wants_the_page_must_answer(self):
         wants = " ".join(w for w, _, _ in page.WANTS).lower()
         for need in ("close the laptop", "restart the computer", "overnight", "one lane"):
@@ -138,6 +169,10 @@ class AgainstTheCode(unittest.TestCase):
         self.assertEqual(missing, [], "new stop-like verb(s): give each a row in lib/fleet_stop_help.py ROWS, or a "
                                       "line with the reason in NOT_LISTED_VERBS")
         self.assertEqual(sorted(set(page.NOT_LISTED_VERBS) - verbs), [], "NOT_LISTED_VERBS names verbs that are gone")
+
+    def test_a_second_stop_in_another_function_is_its_own(self):
+        text = 'cmd_a() {\n  case $1 in\n    stop) : ;;\n  esac\n}\nx\n'
+        self.assertEqual([name for _, name in functions(text)], ["", "cmd_a", ""])
 
     def test_a_new_command_is_noticed(self):
         text = read("bin", "fleet").replace("\n  stop) cmd_stop", "\n  hibernate) : ;;\n  stop) cmd_stop")

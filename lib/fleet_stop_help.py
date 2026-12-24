@@ -27,7 +27,7 @@ WANTS = [
      "Run `fleet pause`, close the lid once it says SAFE, run `fleet resume` when you are back. Nothing is closed. "
      "NOT SAFE names what still runs, and the fleet stays paused."),
     ("restart the computer, or shut it down for the night", ["fleet prepare-restart"],
-     "Run `fleet prepare-restart`, restart once it says READY, then `fleet restore`."),
+     "Run `fleet prepare-restart`, restart once it says READY, then `fleet restore`. If it says NOT SAFE, `fleet resume` goes back to work."),
     ("save tokens overnight with the computer left on", ["fleet night on"],
      "Run `fleet night on`, and `fleet night off` in the morning. Your own working lanes keep running."),
     ("stop the fleet from waking anyone, without closing anything", ["fleet pause"],
@@ -91,7 +91,7 @@ ROWS = [
          'no (it writes a handoff for each)',
          'yes',
          'nothing, also after a restart, until `fleet restore`. With `fleet login-start on`, signing in runs that',
-         '`fleet restore`'),
+         '`fleet restore`. If NOT SAFE closed nothing, the fleet is still paused and restore is refused: run `fleet resume`'),
     _row("fleet schedule stop", ("schedule", "stop", "lib/fleet_schedule.py"),
          "the timer jobs. Lanes and desks stay up",
          "no", "yes",
@@ -111,7 +111,7 @@ ROWS = [
          '`fleet cost-mode off` (parked desks stay parked until a message)',
          _ANY),
     _row("fleet cleanup --apply", ("cleanup", None, None),
-         'quiet workers with no goal, idle desks and stalled probes; marks lanes whose pane is gone (stopped ones too) as parked; removes from the list workers parked or done for over a day, unless their goal is still active',
+         'quiet workers with no goal, idle desks and stalled probes; marks lanes whose pane is gone (stopped ones too) as parked; removes from the list workers parked or done for over a day, unless their goal is still active. `--kill-orphans` also ends windows and processes no lane owns',
          'yes, except probes',
          'yes for parked lanes. A removed lane leaves the list; its records are archived',
          'a message to a parked lane; nothing for a removed one',
@@ -140,13 +140,20 @@ ROWS = [
          "it is running again",
          "nothing to undo; if it fails: `fleet desks up --only DESK --resume`",
          "that desk itself, ROUTE or you"),
-    _row("fleet tmux-socket restart --apply", ("tmux-socket", "restart", "bin/fleet"),
+    _row("fleet tmux-socket restart --apply", ("tmux-socket", "restart", "bin/fleet:cmd_tmux_socket"),
          'the whole tmux server, with every lane and desk on it, then brings them back',
          'no',
          'mostly: under cost mode, or a PR list lane, one may start fresh',
          'messages wait while it runs',
          'if it stops half way: run the `fleet restore` line in the rollback note it names. Plain `fleet restore` brings back only desks and workers with an active goal; for others use `fleet reopen NAME`',
          'only you, from a terminal outside tmux'),
+    _row("fleet tmux-socket move --apply", ("tmux-socket", "move", "bin/fleet:cmd_tmux_socket"),
+         "an older fleet's whole tmux server (tmux's default one), with every pane on it, then starts the fleet on its "
+         "own server",
+         "no", "yes for the desks and workers it brings back, with the exceptions at the end",
+         "the desks and workers it starts again are running",
+         "`fleet reopen NAME` for a lane it left down: only desks and workers with an active goal come back",
+         "only you, from a terminal outside tmux"),
     _row("fleet relay stop", ("relay", "stop", "lib/fleet_relay_agent.py"),
          "the link to other fleets. Your lanes are not touched",
          "no", "yes",
@@ -163,7 +170,8 @@ ROWS = [
 
 NOTES = [
     "Conversations kept, the exceptions: with cost mode on, a Claude lane over 120k tokens reopens fresh from its "
-    "handoff, unless its goal is active. A desktop lane never reopens. A lane with no session id needs "
+    "handoff, unless it is a worker with an active goal. A shared PR list lane (prs-authored, prs-reviewed) may start "
+    "fresh even with cost mode off. A desktop lane never reopens. A lane with no session id needs "
     "`fleet reopen NAME --fresh`. Over the daily spend cap, reopen needs `--yes`.",
     "A setting can park idle desks by itself: `[idle_park]` in roles.toml. It compacts first and a message wakes the "
     "desk again.",
@@ -180,6 +188,20 @@ NOT_STOPPING = (
 
 # Stop-like verbs that are no row of their own: (file, verb) -> why. A new one must be added here or to ROWS.
 NOT_LISTED_VERBS = {pair: why for why, pairs in (
+    ("the dispatcher's way into the `desks restart` row", [("bin/fleet", "restart")]),
+    ("moves a lane or desk to another CLI or folder, where it goes on",
+     [("bin/fleet", "move"), ("bin/fleet", "move-stop"), ("bin/fleet-desks", "move"),
+      ("bin/fleet-lifecycle", "move-goal-state")]),
+    ("detaches other terminals from the screen; every session keeps running", [("bin/fleet", "detach-others")]),
+    ("takes the kit's rules text out of your agent files; no session is touched", [("bin/fleet", "uninstall")]),
+    ("part of `restore`: clears its own marker for a lane that is up again",
+     [("bin/fleet-lifecycle:cmd_restore", "clear")]),
+    ("closes one side run, probe target, sign-in step or ACP client, not a lane or the fleet",
+     [("lib/fleet_side.py", "end"), ("lib/fleet_probe.py", "nuke"), ("lib/fleet_auth.py", "end"),
+      ("lib/fleet_acp_host.py", "end"), ("lib/fleet_acp_attach.py", "detach"), ("lib/fleet_acp_attach.py", "quit")]),
+    ("takes back another fleet's right to join, or one item of a desk's own list",
+     [("lib/fleet_relay_agent.py", "revoke"), ("lib/fleet_learn.py", "remove"),
+      ("lib/fleet_outbox_hand.py", "hold-answer")]),
     ("`restart` and `off` of the relay agent: the other half of `relay stop` and a join setting",
      [("lib/fleet_relay_agent.py", "restart"), ("lib/fleet_relay_agent.py", "off")]),
     ("stops copying one remote call transcript", [("lib/fleet_feed.py", "stop")]),
