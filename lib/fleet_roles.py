@@ -132,6 +132,13 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   [idle_compact_min_context]  # the smallest context worth it, in tokens: a role, worker, or default
   default = 100000       # kit default 100000; at least 10000
 
+  [keep_warm]            # issue #1076: a Claude session idle this long gets its prompt cache read once, by a throwaway
+                         # copy, so its next turn does not pay for the whole context again; a role not named is off
+  decide = "50m"         # a desk by its role; worker = all lanes; 5m to 55m, or "off"
+
+  [keep_warm_turns]      # how many times in a row, until the session works again: a role, worker, or default
+  decide = 6             # kit default 6 for a desk, 3 for lanes; 1 to 24
+
   [cli]
   desks = "claude"       # default CLI for the desks and, if worker is unset, lanes
   worker = "codex"       # optional override; --cli wins; --needs monitor forces Claude
@@ -176,10 +183,13 @@ KIT_MODEL = {"claude": "opus"}
 # timer; the cost-mode wake preset never names it, so the mode never turns its poll into event
 KIT_WAKE = {"inbox": "cron:15m"}
 TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli", "compact", "local_models", "cache", "burn",
-          "mcp_deny", "compact_loop", "idle_compact", "idle_compact_min_context")
+          "mcp_deny", "compact_loop", "idle_compact", "idle_compact_min_context", "keep_warm", "keep_warm_turns")
 IDLE_COMPACT_LEAST = 300          # issue #1062: seconds; under it a lane between two messages would be compacted
 IDLE_COMPACT_MOST = 3300
 KIT_IDLE_COMPACT_CONTEXT = 100000 # tokens
+KEEP_WARM_LEAST, KEEP_WARM_MOST = 300, 3300  # issue #1076: seconds; the cache is gone after an hour
+KIT_KEEP_WARM_TURNS = (6, 3)      # in a row: a desk, a lane
+KEEP_WARM_TURNS_MOST = 24
 # issue #915: [burn], fleet burn's opt-in dollar estimate (off by default: tokens only). lib/fleet_burn.py reads it
 BURN_KEYS = ("dollars", "price_multiplier", "daily_cap_usd")
 KIT_BURN = {"dollars": False, "price_multiplier": 1.0, "daily_cap_usd": 0}
@@ -824,6 +834,46 @@ def idle_compact_roles(settings=None):
     return [r for r in (s.get("idle_compact") or {}) if idle_compact(r, s)]
 
 
+def _validate_keep_warm(doc, s):
+    """issue #1076: [keep_warm] ROLE = a duration from 5m to 55m, or "off"; [keep_warm_turns] ROLE|default = 1 to 24."""
+    if "keep_warm" in doc:
+        t = doc["keep_warm"]
+        _role_keys(t, "keep_warm", ROLES)
+        if "default" in t:  # each role is switched on by name
+            raise RolesError(t["default"][1], "keep_warm.default", "a role name (there is no default: name each role)")
+        for k, (v, n) in t.items():
+            if v != "off" and not KEEP_WARM_LEAST <= (duration_secs(v) or 0) <= KEEP_WARM_MOST:
+                raise RolesError(n, "keep_warm.%s" % k, "a duration from 5m to 55m (50m is a good one; the cache is gone "
+                                 "after an hour) or \"off\"")
+        s["keep_warm"] = {k: v for k, (v, _) in t.items()}
+    if "keep_warm_turns" in doc:
+        t = doc["keep_warm_turns"]
+        _role_keys(t, "keep_warm_turns", ROLES + ("default",))
+        for k, (v, n) in t.items():
+            if not _is_int(v) or not 1 <= v <= KEEP_WARM_TURNS_MOST:
+                for r, (_, at) in (doc.get("keep_warm") or {}).items():
+                    if k in (r, "default"):  # a bad count switches the role off, it does not fall back to the kit's
+                        raise RolesError(at, "keep_warm.%s" % r, "a good keep_warm_turns.%s with it (off until then)" % k)
+                raise RolesError(n, "keep_warm_turns.%s" % k, "a whole number from 1 to %d" % KEEP_WARM_TURNS_MOST)
+        s["keep_warm_turns"] = {k: v for k, (v, _) in t.items()}
+
+
+def keep_warm(role, settings=None):
+    """issue #1076: (idle seconds, most in a row) for ROLE, or None: off. Only a role the file names is ever on."""
+    s = load(warn=False)[0] if settings is None else settings
+    after = duration_secs((s.get("keep_warm") or {}).get(role) or "off")
+    if not after:
+        return None
+    most = s.get("keep_warm_turns") or {}
+    return after, most.get(role, most.get("default", KIT_KEEP_WARM_TURNS[role == "worker"]))
+
+
+def keep_warm_roles(settings=None):
+    """The roles [keep_warm] turns on. Empty with no file, no table or only "off"."""
+    s = load(warn=False)[0] if settings is None else settings
+    return [r for r in (s.get("keep_warm") or {}) if keep_warm(r, s)]
+
+
 def compact_file_threshold(cli=None, settings=None):
     """The raw roles.toml value for CLI ([compact.CLI], else [compact]), uncapped, or None."""
     s = load()[0] if settings is None else settings
@@ -908,6 +958,7 @@ def validate(doc):
     _validate_burn(doc, s)
     _validate_compact_loop(doc, s)
     _validate_idle_compact(doc, s)
+    _validate_keep_warm(doc, s)
     if "wake" in doc:
         t = doc["wake"]
         _role_keys(t, "wake", ROLES)
@@ -1345,6 +1396,12 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, f
             return (t[role], "file", "") if role in t else ("off", "kit", "")
         key = role if role in t else "default"
         return (t[key], "file", "") if key in t else (KIT_IDLE_COMPACT_CONTEXT, "kit", "")
+    if setting in ("keep_warm", "keep_warm_turns"):  # issue #1076
+        t = s.get(setting) or {}
+        if setting == "keep_warm":
+            return (t[role], "file", "") if role in t else ("off", "kit", "")
+        key = role if role in t else "default"
+        return (t[key], "file", "") if key in t else (KIT_KEEP_WARM_TURNS[role == "worker"], "kit", "")
     if setting == "cache":  # issue #850: goal cacheTtl, then [cache] ROLE, then desks or worker, then auto
         g = goal_cache_ttl(goal)
         if g:
@@ -1408,7 +1465,7 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, f
 def resolve(setting, role=None, cli=None, settings=None, goal=None, mode=None):
     """(value, source): source is "file", "cost-mode" or "kit". value None means unset."""
     s = load()[0] if settings is None else settings
-    if setting in ("compact", "compact_loop", "idle_compact", "idle_compact_min_context"):
+    if setting in ("compact", "compact_loop", "idle_compact", "idle_compact_min_context", "keep_warm", "keep_warm_turns"):
         return explain(setting, role, cli=cli, settings=s)[:2]
     role = (role or "worker").lower()
     if setting in ("model", "effort", "wake", "idle_park", "cache") or setting in KIT_TOP:
@@ -1484,6 +1541,8 @@ def show(settings=None, mode=None, cli=None):
     out["compactLoop"]["repeats"] = {"value": v, "source": src}
     if idle_compact_roles(s):  # issue #1062: nothing about it while it is off
         out["idleCompact"] = {r: dict(zip(("afterSec", "minContext"), idle_compact(r, s))) for r in idle_compact_roles(s)}
+    if keep_warm_roles(s):  # issue #1076: nothing about it while it is off
+        out["keepWarm"] = {r: dict(zip(("afterSec", "turns"), keep_warm(r, s))) for r in keep_warm_roles(s)}
     out["cacheWarnings"] = wake_cache_warnings(s, mode=mode, roles=[r["role"] for r in rows
                                                                      if r["role"] not in ("worker", "probe")
                                                                      and not r.get("retired")])
@@ -1639,6 +1698,8 @@ def main(argv):
         print("compact loop limit: %s (%s)" % (out["compactLoop"]["value"] or "0, off", out["compactLoop"]["source"]))
         for r, v in (out.get("idleCompact") or {}).items():
             print("idle compact: %s after %dm idle from %d tokens (file)" % (r, v["afterSec"] // 60, v["minContext"]))
+        for r, v in (out.get("keepWarm") or {}).items():
+            print("keep warm: %s after %dm idle, at most %d in a row (file)" % (r, v["afterSec"] // 60, v["turns"]))
         cm = out["costMode"]
         print("cost mode: %s (%s; fleet cost-mode status)" % (
             "on, parts %s" % " ".join(cm["parts"]) if cm["on"] else "off",

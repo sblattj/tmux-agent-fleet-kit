@@ -16,6 +16,7 @@
   - `Snooze until...` has a few ready times and a box that takes the desk's own words (`3h`, `2d`, `mon 9am`, `17:30`). The time is said back in the hub's time zone. One it can't read, or one that is past, snoozes nothing. It can take the other open calls of the same topic with it.
   - On a phone-wide window a call or draft you keep open in `/app/` takes the whole window, so its buttons are no longer cut off.
   - `GET /api/v1/calls` has `snoozedCalls`, `snoozePresets` and a `topic` per call; `POST /decide/api/snooze` takes a topic and says the time back; `POST /decide/api/unsnooze` is new. Snoozed outbox drafts keep their own count in the Drafts list.
+- Keep warm, off by default: roles.toml `[keep_warm]` names a role (a desk, or `worker` for lanes) and a time of at most 55 minutes, and the schedule's new `keep-warm` job reads the prompt cache of a Claude session of that role once it was quiet that long, so its next turn after the hour does not pay for the whole context again. Nothing is typed into the session: a throwaway copy that can run no tool reads the conversation and answers "ok". At most `[keep_warm_turns]` in a row (6 for a desk, 3 for lanes) until the session works again, and none when the cache is gone, the fleet is paused, the lane is finished or busy, or its account is near a limit. `fleet keep-warm` shows what the pings cost and which reloads they avoided, and `--dry-run` who would get one and why the rest not. Recommended for DECIDE, ROUTE and AUTH (`50m`). With no setting nothing changes (#1076).
 
 ### Fixed
 

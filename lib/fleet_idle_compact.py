@@ -525,6 +525,48 @@ def look(pane, name, cli, dry):
     return mesh.restart_idle(pane, name)
 
 
+def not_resting(name, entry, f, held=False):
+    """Why NAME is not a live session between two turns, or None. fleet_keep_warm asks the same. held: as in why_not()."""
+    if (entry.get("status") or "live") != "live":
+        return "parked or stopped"
+    why = mesh.paused()
+    if why:
+        return why
+    why = mesh.hold_reason(name, entry)
+    if why:
+        return "held: %s" % why
+    if not f.get("paneAlive") or not entry.get("pane") or not entry.get("session_id"):
+        return "no live pane or session id"
+    why = mesh.not_own_pane(name, entry)
+    if why:
+        return why
+    if mesh.lane_parking(name) and not held:
+        return "it is being parked"
+    if mesh.swapped_session(entry):
+        return "its Claude runs another session than the roster says"
+    if f.get("turn") == "dialog":
+        return "a question or permission prompt is open"
+    if f.get("turn") == "open":
+        return "in the middle of a turn"
+    if f.get("turn") != "idle":
+        return "can't tell whether a turn runs"
+    return None
+
+
+def at_pane(name, entry, f, typed=False, dry=False):
+    """Why nothing may happen to NAME with its pane as it is now, or None: someone types there, its box holds text, or
+    the screen is no empty prompt. fleet_keep_warm asks the same."""
+    if mesh.human_active(entry["pane"], HUMAN_QUIET):
+        return "someone is at its pane"
+    if typed:
+        return None
+    why = pause._typed(mesh, f)
+    if why:
+        return why
+    idle, why = look(entry["pane"], name, entry.get("cli"), dry)
+    return None if idle else why
+
+
 def why_not(name, entry, f, limits, held=False, typed=False, dry=False, mine=None):
     """(None, facts) when this session can be compacted now, else (why, facts).
     held: the lane's lifecycle lock is ours. typed: our own /compact is in the box, so the caller looks at the box.
@@ -538,29 +580,9 @@ def why_not(name, entry, f, limits, held=False, typed=False, dry=False, mine=Non
         return "an ACP lane has no pane to compact", info
     if entry.get("role") == "decide" and cli != "claude":  # only Claude Code runs roles/decide.precompact.txt
         return "a DECIDE on %s gets no steer on what its summary must keep" % cli, info
-    if (entry.get("status") or "live") != "live":
-        return "parked or stopped", info
-    why = mesh.paused()
+    why = not_resting(name, entry, f, held)
     if why:
         return why, info
-    why = mesh.hold_reason(name, entry)
-    if why:
-        return "held: %s" % why, info
-    if not f.get("paneAlive") or not entry.get("pane") or not entry.get("session_id"):
-        return "no live pane or session id", info
-    why = mesh.not_own_pane(name, entry)
-    if why:
-        return why, info
-    if mesh.lane_parking(name) and not held:
-        return "it is being parked", info
-    if mesh.swapped_session(entry):
-        return "its Claude runs another session than the roster says", info
-    if f.get("turn") == "dialog":
-        return "a question or permission prompt is open", info
-    if f.get("turn") == "open":
-        return "in the middle of a turn", info
-    if f.get("turn") != "idle":
-        return "can't tell whether a turn runs", info
     if f.get("shell"):
         return "a background command or Monitor runs", info
     if mesh.unread_count(name):
@@ -589,9 +611,12 @@ def why_not(name, entry, f, limits, held=False, typed=False, dry=False, mine=Non
         return "its context size can't be read", info
     if got["context"] < least:
         return "context %s tokens, under %s" % (cl.tokens(got["context"]), cl.tokens(least)), info
-    if now - got["called"] >= CACHE:
+    import fleet_keep_warm  # issue #1076; it imports this module, and says nothing while roles.toml leaves it off
+    warmed, next_one = fleet_keep_warm.for_compact(name, entry, got)
+    if next_one:
+        return "it is kept warm, so its next turn is cheap as it is", info
+    if now - max(got["called"], warmed) >= CACHE:
         return "its last model call is over an hour old, so its prompt cache is gone", info
-    # Keep-warm, if the kit ever gets it, is checked here: a session that is kept warm must not be compacted.
     if not is_saved(name, entry, got):
         return "its goal file or handoff is older than its last work", info
     if got["refs"]:
@@ -600,16 +625,8 @@ def why_not(name, entry, f, limits, held=False, typed=False, dry=False, mine=Non
         return "someone typed a standing instruction since its last compact", info
     if got["asks"]:
         return "its last text ends in a question", info
-    if mesh.human_active(entry["pane"], HUMAN_QUIET):
-        return "someone is at its pane", info
-    if not typed:
-        why = pause._typed(mesh, f)
-        if why:
-            return why, info
-        idle, why = look(entry["pane"], name, cli, dry)
-        if not idle:
-            return why, info
-    return None, info
+    why = at_pane(name, entry, f, typed, dry)
+    return why, info
 
 
 # ---------------------------------------------------------------- the compact

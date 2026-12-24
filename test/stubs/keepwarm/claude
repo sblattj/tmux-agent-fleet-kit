@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Stub Claude for test_keep_warm.py, which copies it into the test's own folder. Files next to it steer it:
+  version       what --version prints
+  answer.json   what a copy (-p) prints, merged into a good "ok" answer. {"do": "hang"} it never answers; "crash" it
+                prints nothing; "child" it leaves a child process behind
+Every copy adds one line to copies.jsonl: its command line, environment, folder, settings and conversation.
+Without -p or --version it is the live session: it keeps its row under sessions/ and an input box."""
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+
+
+def load(name, default):
+    try:
+        with open(os.path.join(HERE, name)) as fh:
+            return fh.read()
+    except OSError:
+        return default
+
+
+if "--version" in args:
+    print(load("version", "9.9.9").strip() + " (Claude Code)")
+elif "-p" in args:
+    after = dict(zip(args, args[1:]))
+    with open(after["--settings"]) as fh:
+        settings = json.load(fh)
+    how = json.loads(load("answer.json", "{}"))
+    do = how.pop("do", None)
+    row = {"argv": args, "env": dict(os.environ), "cwd": os.getcwd(), "pid": os.getpid(), "settings": settings,
+           "talk": after["--resume"], "real": os.path.realpath(after["--resume"]), "start": time.time()}
+    if do == "child":
+        row["child"] = subprocess.Popen(["sleep", "600"], stdout=subprocess.DEVNULL).pid
+    with open(os.path.join(HERE, "copies.jsonl"), "a") as fh:
+        fh.write(json.dumps(row) + "\n")
+    if do == "hang":
+        time.sleep(600)
+    if do == "crash":
+        sys.exit(3)
+    doc = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "result": "ok",
+           "usage": {"input_tokens": 2, "cache_read_input_tokens": 149900, "cache_creation_input_tokens": 90,
+                     "output_tokens": 4}, "modelUsage": {"m": {}}}
+    print(json.dumps(dict(doc, **how)))
+else:
+    sid = args[args.index("--session-id") + 1]
+    d = os.path.join(os.environ["FLEET_CLAUDE_HOME"], "sessions")
+    os.makedirs(d, exist_ok=True)
+    at = float(load("quiet-since", "0"))
+    with open(os.path.join(d, "%d.json" % os.getpid()), "w") as fh:
+        json.dump({"sessionId": sid, "pid": os.getpid(), "cwd": os.getcwd(), "version": load("version", "9.9.9").strip(),
+                   "status": "idle", "statusUpdatedAt": int(at * 1000)}, fh)
+    sys.stdout.write("> ")
+    sys.stdout.flush()
+    for _ in iter(sys.stdin.readline, ""):
+        sys.stdout.write("> ")
+        sys.stdout.flush()
