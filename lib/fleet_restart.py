@@ -145,7 +145,7 @@ def boot_id():
     except (OSError, IndexError):
         pass
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        return " ".join(fp._lines(["sysctl", "-n", "kern.boottime"], timeout=10).split())
+        return fp._lines(["sysctl", "-n", "kern.bootsessionuuid"], timeout=10).strip()  # kern.boottime moves with the clock
     return ""
 
 
@@ -193,6 +193,13 @@ def is_desk(x):
     return x["name"] in DESKS and x["role"] != "worker"
 
 
+def why_no_return(entry, session_id):
+    """Why this lane does not come back once it is down, or None."""
+    if "desktop" in str(entry.get("needs") or "").split(","):
+        return "is a desktop lane: once stopped it does not come back"
+    return None if session_id else "has no session id yet: its conversation can't be resumed"
+
+
 def no_return():
     """Lanes that run now and that no restore can bring back by itself, as work left."""
     import fleet_mesh as mesh
@@ -201,13 +208,10 @@ def no_return():
         if not f.get("paneAlive"):
             continue
         n, e = f["name"], roster.get(f["name"]) or {}
-        if "desktop" in str(e.get("needs") or "").split(","):
-            why = "is a desktop lane: once stopped it does not come back"
-        elif e.get("transport") != "acp" and not f.get("pane"):
+        why = why_no_return(e, f.get("session_id"))
+        if e.get("transport") != "acp" and not f.get("pane") and "desktop" not in (why or ""):
             why = "runs with no pane, so the kit can't stop it: end it where it was started"
-        elif not f.get("session_id"):
-            why = "has no session id yet: its conversation can't be resumed"
-        else:
+        if not why:
             continue
         out.append(fp.item("no-return", n, "%s %s" % (n, why)))
     return out
@@ -642,10 +646,19 @@ def cmd_restore(a):
             tell_cut(rec, without)
         except Exception as e:  # noqa: BLE001  the fleet is back; a line that fails must not hold it
             print("WARN could not tell a lane what was cut: %s: %s" % (type(e).__name__, e))
+        try:  # a sleep whose pause this is ends too (issue #1077): its sessions hear what was stopped for it, as above
+            import fleet_sleep
+            fleet_sleep.tell_before_lift()
+        except Exception as e:  # noqa: BLE001
+            print("WARN could not tell a lane what was stopped: %s: %s" % (type(e).__name__, e))
         since = (fp.read() or {}).get("since")
         os.replace(fp.record_path(), "%s/done-%s-%s.json" % (restart_dir(), time.strftime("%Y%m%dT%H%M%S"), rec["id"]))
         excluded = set(gone) | without
         fp.lift(exclude=excluded)
+        try:
+            fleet_sleep.tidy_stale(locked=True)
+        except Exception as e:  # noqa: BLE001
+            print("WARN the record of the fleet sleep: %s: %s" % (type(e).__name__, e))
         fp._log("restore", record=rec["id"], since=since)
         print("resumed: the pause is over")
         sys.stdout.flush()

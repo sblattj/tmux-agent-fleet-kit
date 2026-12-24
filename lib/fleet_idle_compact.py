@@ -525,6 +525,115 @@ def look(pane, name, cli, dry):
     return mesh.restart_idle(pane, name)
 
 
+def not_ours(name, entry, f, held=False):
+    """What no compact gets past, whoever asks for it: why there is no pane of ours to type into, or None."""
+    if (entry.get("status") or "live") != "live":
+        return "parked or stopped"
+    why = mesh.hold_reason(name, entry)
+    if why:
+        return "held: %s" % why
+    if not f.get("paneAlive") or not entry.get("pane") or not entry.get("session_id"):
+        return "no live pane or session id"
+    why = mesh.not_own_pane(name, entry)
+    if why:
+        return why
+    if mesh.lane_parking(name) and not held:
+        return "it is being parked"
+    if mesh.swapped_session(entry):
+        return "its Claude runs another session than the roster says"
+    return None
+
+
+AT_PANE = "someone is at its pane"
+
+
+def not_free(name, entry, f, typed, dry):
+    """Someone is at the pane, or its box is not an empty prompt: why, or None."""
+    if mesh.human_active(entry["pane"], HUMAN_QUIET):
+        return AT_PANE
+    if not typed:
+        why = pause._typed(mesh, f)
+        if why:
+            return why
+        idle, why = look(entry["pane"], name, entry.get("cli"), dry)
+        if not idle:
+            return why
+    return None
+
+
+TURNS = {"dialog": "a question or permission prompt is open", "open": "in the middle of a turn"}
+
+
+def why_not_asleep(name, entry, f, least, held=False, typed=False, dry=False):
+    """why_not() for `fleet sleep` (issue #1077), which the human asked for: how long the session sat idle, its cache and
+    whether its work was written down don't matter, and unread messages wait for the wake anyway. What was open is told
+    in facts["open"]. facts["skip"]: no compact is needed. facts["busy"]: it may end by itself, so look again."""
+    cli, info = entry.get("cli"), {"open": []}
+    if entry.get("transport") == "acp":
+        return "an ACP lane has no pane to compact", info
+    if cli not in CLIS:
+        return "%s can't be compacted from outside" % (cli or "an unknown CLI"), info
+    if not dry and not pause.may_compact():  # fleet wake came: it changes the phase first
+        return "the sleep ended", info
+    why = not_ours(name, entry, f, held)
+    if why:
+        return why, info
+    if f.get("turn") == "dialog":
+        return TURNS["dialog"], info
+    info["busy"] = True
+    if f.get("turn") == "open":
+        return TURNS["open"], info
+    if cli == "claude" and mesh.compaction_busy(entry["session_id"]):
+        return "a compact is queued or running", info
+    if cli != "opencode" and not f.get("file"):
+        info.update(busy=False, skip=True)
+        return "no conversation yet", info
+    got = read_session(entry, f)
+    if got is None:
+        info["busy"] = False
+        return "its transcript can't be read", info
+    info.update(got, lastActive=f.get("lastActive"))
+    if not got["work"]:
+        info.update(busy=False, skip=True)
+        return "no conversation yet", info
+    # before "can't tell": agy's newest row after a compact is one that no reader calls an idle turn
+    if got["compact"] >= got["work"]:
+        info.update(busy=False, skip=True)
+        return "already compacted since its last work", info
+    if f.get("turn") != "idle":
+        return "can't tell whether a turn runs", info
+    if got["context"] is not None and got["context"] < least:
+        info.update(busy=False, skip=True)
+        return "small: %s tokens, under %s" % (cl.tokens(got["context"]), cl.tokens(least)), info
+    if f.get("shell") and not watches(f):
+        return "a background command runs", info
+    why = lane_busy(name, entry, f, held) or fleet_wide()
+    if why:
+        return why, info
+    info["busy"] = False
+    unread = mesh.unread_count(name)
+    info["open"] = [w for w in (
+        "%d unread message(s)" % unread if unread else "",
+        "its goal has to be typed back" if mesh.read_owed(name) else "",
+        "a message named %s and it did not since" % ", ".join(sorted(got["refs"])[:3]) if got["refs"] else "",
+        "someone typed a standing instruction since its last compact" if got["rule"] else "",
+        "its last text ends in a question" if got["asks"] else "",
+        "a DECIDE on %s gets no steer on what its summary must keep" % cli
+        if entry.get("role") == "decide" and cli != "claude" else "") if w]
+    why = not_free(name, entry, f, typed, dry)
+    info["busy"] = why == AT_PANE  # they may be done in a minute; text left in the box stays
+    return why, info
+
+
+def watches(f):
+    """Every background task of this Claude lane is a Monitor: a compact leaves those running."""
+    try:
+        tasks = pause.tasks_of(f)
+    except Exception:  # noqa: BLE001  unreadable: it counts as a command
+        return False
+    return bool(tasks) and all(t.get("tool") == "Monitor" for t in tasks)
+
+
 def why_not(name, entry, f, limits, held=False, typed=False, dry=False, mine=None):
     """(None, facts) when this session can be compacted now, else (why, facts).
     held: the lane's lifecycle lock is ours. typed: our own /compact is in the box, so the caller looks at the box.
@@ -538,27 +647,11 @@ def why_not(name, entry, f, limits, held=False, typed=False, dry=False, mine=Non
         return "an ACP lane has no pane to compact", info
     if entry.get("role") == "decide" and cli != "claude":  # only Claude Code runs roles/decide.precompact.txt
         return "a DECIDE on %s gets no steer on what its summary must keep" % cli, info
-    if (entry.get("status") or "live") != "live":
-        return "parked or stopped", info
-    why = mesh.paused()
+    why = mesh.paused() or not_ours(name, entry, f, held)
     if why:
         return why, info
-    why = mesh.hold_reason(name, entry)
-    if why:
-        return "held: %s" % why, info
-    if not f.get("paneAlive") or not entry.get("pane") or not entry.get("session_id"):
-        return "no live pane or session id", info
-    why = mesh.not_own_pane(name, entry)
-    if why:
-        return why, info
-    if mesh.lane_parking(name) and not held:
-        return "it is being parked", info
-    if mesh.swapped_session(entry):
-        return "its Claude runs another session than the roster says", info
-    if f.get("turn") == "dialog":
-        return "a question or permission prompt is open", info
-    if f.get("turn") == "open":
-        return "in the middle of a turn", info
+    if f.get("turn") in TURNS:
+        return TURNS[f["turn"]], info
     if f.get("turn") != "idle":
         return "can't tell whether a turn runs", info
     if f.get("shell"):
@@ -600,16 +693,7 @@ def why_not(name, entry, f, limits, held=False, typed=False, dry=False, mine=Non
         return "someone typed a standing instruction since its last compact", info
     if got["asks"]:
         return "its last text ends in a question", info
-    if mesh.human_active(entry["pane"], HUMAN_QUIET):
-        return "someone is at its pane", info
-    if not typed:
-        why = pause._typed(mesh, f)
-        if why:
-            return why, info
-        idle, why = look(entry["pane"], name, cli, dry)
-        if not idle:
-            return why, info
-    return None, info
+    return not_free(name, entry, f, typed, dry), info
 
 
 # ---------------------------------------------------------------- the compact
@@ -735,12 +819,17 @@ def ask_again(name, entry, began):
     return True
 
 
+def unfinished(rec):
+    """Did the run that wrote this record die half way, or leave something for tidy?"""
+    return bool(rec.get("result") == UNFINISHED or rec.get("owes") or rec.get("left"))
+
+
 def tidy(name, entry):
     """After a run that died half way: its /compact may still sit in the box, where no wake gets past it, and a prompt
     it cut off is unanswered. Leaves the record saying that this idle spell had its try."""
     import fleet_move
     rec = record(name, entry.get("session_id"))
-    if not (rec.get("result") == UNFINISHED or rec.get("owes") or rec.get("left")) or mesh.lane_parking(name):
+    if not unfinished(rec) or mesh.lane_parking(name):
         return
     try:
         with fleet_move.lane_lock(name):
@@ -779,8 +868,9 @@ def came_back(name, entry, f):
             name, cl.tokens(got["back"]), cl.tokens(rec["context"])))
 
 
-def compact(name, limits):
-    """Compact NAME if every rule still holds under its lifecycle lock. (tried, line)."""
+def compact(name, limits, told=None):
+    """Compact NAME if every rule still holds under its lifecycle lock. (tried, line).
+    told: `fleet sleep` asks (issue #1077), so the rules are why_not_asleep's; what happened is written into it."""
     import fleet_move
     try:
         with fleet_move.lane_lock(name):
@@ -790,22 +880,27 @@ def compact(name, limits):
             os.makedirs(os.path.dirname(marker), exist_ok=True)
             mesh._atomic_write(marker, "%d idle-compact\n" % os.getpid())
             try:
-                return _compact(name, limits)
+                return _compact(name, limits, told)
             finally:
                 try:
                     os.unlink(marker)
                 except OSError:
                     pass
     except fleet_move.Refused as e:
+        if told is not None:
+            told.update(why=str(e), busy=True)
         return False, "%s: %s" % (name, e)
 
 
-def _compact(name, limits):
+def _compact(name, limits, told=None):
     asked, late, began = [], [], time.time()
 
     def rules(typed=False):
         entry = mesh.load_roster().get(name) or {}
-        why, info = why_not(name, entry, facts().get(name) or {}, limits, held=True, typed=typed, mine=began)
+        f = facts().get(name) or {}
+        if told is not None:
+            return why_not_asleep(name, entry, f, limits[1], held=True, typed=typed) + (entry,)
+        why, info = why_not(name, entry, f, limits, held=True, typed=typed, mine=began)
         return why or fleet_wide(), info, entry
 
     def still():
@@ -824,10 +919,14 @@ def _compact(name, limits):
         return not why
 
     why, info, entry = rules()
+    if told is not None:
+        told.update({k: info.get(k) for k in ("busy", "skip", "open", "context", "compact")}, why=why)
     if why:
         return False, "%s: %s" % (name, why)
     before = lifecycle("compact-state", name, "base")
     if before["count"] < 0:
+        if told is not None:
+            told["why"] = "its transcript can't be read"
         return False, "%s: its transcript can't be read" % name
     old = record(name, entry["session_id"])
     ran = (old.get("compacts") or [])[-20:]
@@ -839,12 +938,16 @@ def _compact(name, limits):
         why = next((w for w in asked if w), None) or why
         if not asked or asked[0]:  # refused before a key went: it may be tried again
             write_record(name, old or {"session_id": entry["session_id"]})
+            if told is not None:
+                told.update(why=why, busy=True)
             return False, "%s: %s" % (name, why)
         typed = entry.get("cli") != "opencode"
         if typed:
             take_back(entry["pane"])
         rec.update(result="not sent: %s" % why, compacts=ran, left=typed)  # a slow pane may draw it later still
         write_record(name, rec)
+        if told is not None:
+            told["why"] = rec["result"]
         return True, "%s: %s" % (name, rec["result"])
     poll = mesh._env_float("FLEET_IDLE_COMPACT_POLL", 1)
     end, state = time.time() + mesh._env_float("FLEET_IDLE_COMPACT_WAIT", WAIT), before
@@ -888,7 +991,10 @@ def _compact(name, limits):
         write_record(name, rec)
         rec["owes"] = not ask_again(name, entry, began)
     write_record(name, rec)
-    return True, "%s: %s (context was %s tokens)" % (name, rec["result"], cl.tokens(info["context"]))
+    if told is not None:
+        told.update(why=None if rec["result"] == "compacted" else rec["result"], done=rec["result"] == "compacted")
+    return True, "%s: %s (context was %s tokens)" % (
+        name, rec["result"], "unknown" if info["context"] is None else cl.tokens(info["context"]))
 
 
 # ---------------------------------------------------------------- the commands

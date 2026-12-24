@@ -879,7 +879,7 @@ def _glance(m, width, st, gl, caps):
         len(working), "?" if unknown else len(pinned), n(parked_n))
     out += [Line(cut(counts, width)), Line("")]
     import fleet_info_views as views
-    for top in (m.get("pausedLine"), views.desk_down_line(m)):  # issue #1053
+    for top in (m.get("wakeLine"), m.get("pausedLine"), views.desk_down_line(m)):  # issues #1077, #1053
         if top:
             out += [Line(cut(top, width), "bad"), Line("")]
     sel = (st or {}).get("gsel")

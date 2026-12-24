@@ -107,8 +107,9 @@ class Case(unittest.TestCase):
         self.box.lane(name, cli, sid, role=role, goalFile=goal)
         # the lane's own launch script, with the stub in place of its CLI
         script = os.path.join(self.box.state, "launch", name + ".sh")
-        with open(script, "w") as fh:
+        with open(script + ".new", "w") as fh:
             fh.write("exec python3 '%s' %s '%s'\n" % (COMPACTOR, stub or cli, f))
+        os.replace(script + ".new", script)  # the pane's first bash may not have read it yet: an emptied file ends the pane
         pane = self.box.roster()[name]["pane"]
         self.box.tmux("respawn-pane", "-k", "-t", pane, "bash '%s'" % script)
         self.wait(lambda: ">" in self.box.tmux("capture-pane", "-p", "-t", pane), "the stub's prompt")

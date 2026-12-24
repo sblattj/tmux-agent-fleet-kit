@@ -103,6 +103,9 @@ at_sign_in() {
   say "start at sign-in"
   if [ -e "$STATE/restart/record.json" ] || [ -L "$STATE/restart/record.json" ]; then bring_back_record
   elif [ -e "$STATE/pause.json" ] || [ -L "$STATE/pause.json" ]; then
+    if [ -e "$STATE/sleep/record.json" ]; then  # issue #1077: its own timed wake, if any, runs without this
+      say "the fleet is asleep (fleet sleep), so nothing was started. In a terminal: fleet wake"; return 0
+    fi
     say "the fleet is paused, so nothing was started. In a terminal: fleet resume, then fleet start"; return 0
   else bring_back_desks; fi
   fl schedule ensure || say "the schedule did not start"  # says so and does nothing when it is held
