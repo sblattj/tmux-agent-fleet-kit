@@ -978,7 +978,8 @@ def begin(mesh, a, me):
     # confirmed: named until somebody starts it anew
     for n, x in (old or {}).get("lanes", {}).items():
         if (x["state"] == "failed" and (x.get("owe") == "held" or str(x.get("why")).startswith("it came back ")) and "begun" in x
-                and (not restarted_since(n, x) or start_failed(n, x) or x.get("owe") == "held" and roster_row(n).get("launchPending"))
+                and (not restarted_since(n, x) or start_failed(n, x) or x.get("owe") == "held"
+                     and (roster_row(n).get("launchPending") or not roster_row(n).get("session_id")))
                 and (n in targets or n in untouched) and (roster_row(n).get("status") or "live") == "live"):
             targets[n] = x
             untouched.pop(n, None)
@@ -999,11 +1000,11 @@ def held_line(n):
     """The end of the summary's line for a lane that is `held`: only commands that work on it as it is now."""
     row = roster_row(n)
     out = ". This run typed nothing into it, and its messages are in its inbox. "
-    if not row.get("launchPending"):
-        return out + "If it was stopped since, fleet reopen %s starts it" % n
     if not row.get("session_id"):
         return out + ("Look at it: the roster has no session id for it (a sign-in screen can do that), so the kit can't resume "
                       "that conversation by itself")
+    if not row.get("launchPending"):
+        return out + "If it was stopped since, fleet reopen %s starts it" % n
     return out + "Look at it, then: fleet stop %s, then fleet reopen %s" % (n, n)
 
 

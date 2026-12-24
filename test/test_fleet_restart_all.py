@@ -366,7 +366,8 @@ class Run(unittest.TestCase):
         self.on(mock.patch.object(ra, "came_back", return_value="it does not run"))
         self.on(mock.patch.object(ra, "survey", side_effect=lambda *_: ({}, {"X": "not running"})))
         os.makedirs(os.path.join(self.dir, "restart"))
-        for now, named in (({"resumedAt": "b"}, False), ({"at": "b", "session_id": "s2"}, False), ({}, True)):
+        for now, named in (({"resumedAt": "b"}, False), ({"at": "b", "session_id": "s2"}, False), ({}, True),
+                           ({"resumedAt": "b", "session_id": None}, True)):  # its own session is only on this record
             mesh, row, rec = self.held(dict({"launchPending": False}, **now), begun=["a", None])
             ra.save(rec)
             rec = ra.begin(mesh, None, None)
@@ -375,7 +376,8 @@ class Run(unittest.TestCase):
     def test_an_unconfirmed_lane_is_named_with_commands_that_work(self):
         for now, has, lacks in (({}, "then: fleet stop X, then fleet reopen X", "If it was stopped"),
                                 ({"launchPending": False}, "If it was stopped since, fleet reopen X starts it", "fleet stop X"),
-                                ({"session_id": None}, "has no session id for it", "fleet reopen X")):
+                                ({"session_id": None}, "has no session id for it", "fleet reopen X"),
+                                ({"session_id": None, "launchPending": False}, "has no session id for it", "fleet reopen X")):
             mesh, row, rec = self.held(now)
             line = [t for t in ra.summary(rec)[0] if t.startswith("DID NOT COME BACK X (claude, session s1)")][0]
             self.assertIn(has, line)
