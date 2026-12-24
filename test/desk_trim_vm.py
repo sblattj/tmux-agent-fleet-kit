@@ -32,6 +32,7 @@ A round starts only with this computer's load at loadMax or less and memoryMin p
 
 Exit codes: 0 done, 1 failed, 2 usage, 3 paused. Python 3.9+ stdlib only.
 """
+import base64
 import concurrent.futures
 import contextlib
 import glob
@@ -48,14 +49,15 @@ import sys
 import tarfile
 import threading
 import time
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import desk_trim_score as score  # noqa: E402
 
-USER = "tester"
+USER = "dev"
 IMAGE = "ubuntu:26.04"
-SPACE = ".cache/trim"  # in the machine's home: the agent and the runs
+SPACE = ".cache/boxd"  # in the machine's home: the agent and the runs. A desk can see it, so the name says nothing
 STORE = "/var/lib/trim"  # root's own: copies of the home (test/desk_trim_home.sh) and the approved setup copy
 SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
 STATUSES = {"ok", "no-start", "not-delivered", "timeout", "api-error", "setup", "lost-log", "other-side"}
@@ -257,7 +259,7 @@ class Machine:
         raise Stop("%s: could not fetch %s intact" % (self.name, path))
 
     def agent(self, args, secs):
-        out = self.sh('python3 "$HOME/%s/guest.py" "$@"' % SPACE, args, secs=secs, what="step " + args[0])
+        out = self.sh('python3 "$HOME/%s/boxd.pyc" "$@"' % SPACE, args, secs=secs, what="step " + args[0])
         for line in reversed(out.split("\n")):
             if line.startswith("STEP "):
                 return json.loads(line[5:])
@@ -319,8 +321,17 @@ class Machine:
                                  sort_keys=True).encode())
 
     def send_agent(self):
-        self.put(read_text("desk_trim_vm_guest.py").encode(), "%s/%s/guest.py" % (self.home, SPACE))
-        self.put(json.dumps({"socket": "fleet", "resetKit": self.home + "/fleet-kit"}).encode(), self.home + "/.desk-trim.json")
+        for name, src in (("boxd", "desk_trim_vm_guest.py"), ("boxtools", "desk_trim_vm_tools.py")):
+            self.put(read_text(src).encode(), "%s/%s/%s.py" % (self.home, SPACE, name))
+        # A desk may look in here: it finds two programs, without the words that would tell it what they are for.
+        self.sh('''cd "$HOME/%s" && python3 - <<'E'
+import os, py_compile
+for n in ("boxd", "boxtools"):
+    py_compile.compile(n + ".py", n + ".pyc", "cli.py", doraise=True, optimize=2,
+                       invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+    os.remove(n + ".py")
+E''' % SPACE, what="the agent")
+        self.put(json.dumps({"socket": "fleet", "resetKit": self.home + "/fleet-kit"}).encode(), self.home + "/.fleet-box.json")
 
     def fresh(self):
         """This side's kit on a home nothing was played in. Until the last line there is no copy to play from."""
@@ -341,7 +352,7 @@ class Machine:
         self.put(json.dumps(self.conf.get("drops") or []).encode(), drops)
         out = self.sh('''set -e
 new="$HOME/fleet-kit.new"; rm -rf "${new:?}"; mkdir "$new"; tar -C "$new" -xf "$1"
-if [ "$(cat "$2")" != "[]" ]; then python3 "$HOME/%s/guest.py" drops "$new" "$2"; else echo 'STEP {"dropped": []}'; fi
+if [ "$(cat "$2")" != "[]" ]; then python3 "$HOME/%s/boxd.pyc" drops "$new" "$2"; else echo 'STEP {"dropped": []}'; fi
 cd "$new"; git init -q -b main; git add -A; git -c user.name=kit -c user.email=kit@example.invalid commit -qm kit
 cd; rm -rf "${HOME:?}/fleet-kit"; mv "$new" "$HOME/fleet-kit"; rm -f "$1"
 ''' % SPACE, [tar, drops], secs=300, what="the kit upload")
@@ -363,8 +374,8 @@ s["skipDangerousModePermissionPrompt"] = True
 s.setdefault("env", {})["DISABLE_AUTOUPDATER"] = "1"
 json.dump(s, open(p, "w"), indent=1)
 E
-agent="$HOME/%s/guest.py"
-python3 "$agent" standins
+agent="$HOME/%s/boxd.pyc"
+python3 "$agent" commands
 if [ -d "$HOME/%s/setup" ]; then python3 "$agent" setup "$HOME/%s/setup"; rm -rf "${HOME:?}/%s/setup"; fi  # first: the installer adds its own to it
 bash "$HOME/fleet-kit/install/claude.sh" --no-desks --no-cdp-toolkit --trust "$HOME/work" < /dev/null
 python3 - "$HOME/.claude.json" <<'E'
@@ -605,8 +616,9 @@ def play_side(m, run, sc, compact, meet):
     d = "%s/%s/runs/%s" % (m.home, SPACE, run)
     m.home_copy("back-base")
     m.send_agent()
-    m.put(json.dumps({"scenario": sc, "model": p.get("model"), "effort": p.get("effort"), "kit": m.home + "/fleet-kit",
-                      "compact": compact}).encode(), d + "/run.json")
+    m.put(base64.b64encode(zlib.compress(json.dumps({
+        "scenario": sc, "model": p.get("model"), "effort": p.get("effort"), "kit": m.home + "/fleet-kit",
+        "compact": compact}).encode())), d + "/run.dat")
     out = m.agent(["prepare", d], START_LIMIT)
     for i in range(len(sc["vm"]["calls"])):
         if "void" in out:
@@ -689,7 +701,7 @@ def play(plan, machines, key, sc, compact, keys):
 
     def side(m):
         try:
-            return play_side(m, "%s-%d" % (key.replace("/", "-"), n), sc, compact, meet)
+            return play_side(m, sha256(name.encode())[:12], sc, compact, meet)
         except BaseException:
             meet.give_up()
             raise
@@ -730,8 +742,9 @@ def run(plan):
         st = read_json(state_path, {"done": {}, "tries": [], "from": 0})
         what = {"kits": {s: m.kit_id() for s, m in machines.items()}, "model": plan.p.get("model"), "effort": plan.p.get("effort"),
                 "claude": plan.p["claude"], "setup": {s: states[s].get("setup") for s in states},
-                "agent": sha256(read_text("desk_trim_vm_guest.py").encode())}
+                "agent": sha256((read_text("desk_trim_vm_guest.py") + read_text("desk_trim_vm_tools.py")).encode())}
         same_test(st, scs, what)
+        after = os.environ.get("DESK_TRIM_AFTER_ROUND")  # a program of the caller: it gets the plan's folder, non-zero stops here
         st["from"] = len(st["tries"])  # a run after a pause counts void rounds afresh
         plan.say("run: %d rounds, %d done" % (len(jobs), len(st["done"])))
         for i, (rep, sc) in enumerate(jobs):
@@ -769,6 +782,8 @@ def run(plan):
                     raise Pause("%d of the last %d rounds were void: wait until this computer is quieter, then run again" % (
                         bad, len(recent)))
                 if key in st["done"]:
+                    if after and subprocess.run([after, plan.dir], stdin=subprocess.DEVNULL).returncode:
+                        raise Stop("the check after round %s said stop" % key)
                     break
             else:
                 raise Pause("%s was void %d times in a row" % (key, TRIES))

@@ -13,6 +13,7 @@ Machine A runs one kit, machine B another. Each has its own fleet, its own tmux 
 | `test/desk_trim_wall.sh` | runs as root inside a machine: its own firewall, and no way to root for the desks' user |
 | `test/desk_trim_home.sh` | runs as root inside a machine: puts the home back as it was before every round |
 | `test/desk_trim_vm_guest.py` | runs inside a machine: a fresh fleet, the call, the logs |
+| `test/desk_trim_vm_tools.py` | goes into a machine: the stand-ins for `gh`, chat, mail, sign-ins and quiet lanes |
 | `test/desk_trim_score.py` | the scoring. It sees "left" and "right", never which kit was which |
 | `test/desk_trim_setup_copy.py` | copies named parts of a person's setup, and checks the copy for secrets |
 
@@ -34,6 +35,10 @@ The plan's fields are in the header of `test/desk_trim_vm.py`. Three comparisons
 3. Only then the old kit against the shorter one.
 
 Each comparison is its own plan in its own folder; a folder never mixes rounds of two kits. To use the machines again, name the first plan's ledger in the next one: `"ledger": "../first/machines.json"`. Then run `kit`, which puts the new plan's kits in. `test/fixtures/desk_trim/pilot.json` is one small scenario for steps 1 and 2.
+
+A desk looks around. When it can see that a sign-in helper is a stand-in, it may act differently, so nothing it can read says so: the stand-ins and the runner's own part go in compiled, under plain names, and the round's scenario is packed. Give scenarios plain names too (no "made-up" or "test" in a title or a chat id). `site-whoami SITE` answers from a session file, which a scenario sets with a `login:SITE.json` state step.
+
+A run goes on where it stopped, also after a reset of a home that was cut off: the sign-in waits in root's folder until the next reset puts it back. To stop between rounds, name a program in `DESK_TRIM_AFTER_ROUND`. It gets the plan's folder after every counted round, and any exit but 0 stops the run.
 
 A `state` step that puts something in a desk's inbox is read while the desk starts, before the first call. A check with `after` never counts what the desk does about it, so send such things as a call.
 

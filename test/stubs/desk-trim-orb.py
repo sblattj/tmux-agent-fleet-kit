@@ -101,7 +101,7 @@ def main():
         print("\nRC 0")
         return 0
     script = cmd[cmd.index("-c") + 1].replace("sleep 0.5", ":").replace("sleep 1", ":")  # nothing here drops output
-    if 'guest.py" "$@"' in script:
+    if 'boxd.pyc" "$@"' in script:
         out = agent(machine, cmd[cmd.index("_") + 1:])
         if out is not None:
             print("STEP %s\n\nRC 0" % json.dumps(out))

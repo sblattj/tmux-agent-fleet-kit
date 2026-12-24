@@ -1,48 +1,55 @@
 #!/usr/bin/env python3
 """The part of the desk trim runner that runs INSIDE a throwaway machine. Refs #920. Host side: test/desk_trim_vm.py.
 
-  standins              put the stand-ins (gh, chat, mail-export, site-login, tmux) in ~/.local/bin
+  commands              put the outside commands (test/desk_trim_vm_tools.py) in ~/.local/bin
   keep-base             keep ~/.config/fleet as it is now: every run starts from that copy
   setup DIR             put a checked setup copy (test/desk_trim_setup_copy.py) in place in this home
-  mcp FILE NAME         a stand-in MCP server: the listed tools of server NAME, each answering "not available in this test"
   drops KIT SPEC.json   take the listed rule lines out of the kit tree, print what went
   prepare RUN           fresh fleet state, the scenario's own state, desks up with the kit's command, wait until idle
   call RUN N EPOCH      at EPOCH put call N in front of the desk, wait until the desks are idle again
   finish RUN            measure (a forced compaction when asked), then RUN/result.json and RUN/files.tar
 
-RUN is a directory with run.json: {"scenario", "model", "effort", "kit", "compact"}. Each step prints one last line,
+RUN is a directory with run.dat, base64 of the zlib-packed JSON {"scenario", "model", "effort", "kit", "compact"}. Each step prints one last line,
 `STEP {json}`, and also writes it to RUN/steps/<step>.json, since orb can drop the tail of a command's output.
 
 It wipes ~/.claude/projects and the fleet's state, so it refuses to run without the marker the host's provisioning
-writes, ~/.desk-trim.json ({"socket": tmux socket name, "resetKit": KIT DIR?}).
+writes, ~/.fleet-box.json ({"socket": tmux socket name, "resetKit": KIT DIR?}).
 Python 3.9+ stdlib only.
 """
+import base64
 import datetime
 import glob
 import json
 import os
+import py_compile
 import re
-import select
 import shutil
 import subprocess
 import sys
 import tarfile
 import time
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import boxtools as T  # in a machine: the host sends test/desk_trim_vm_tools.py under this name
+except ImportError:
+    import desk_trim_vm_tools as T
 
 HOME = os.path.expanduser("~")
-MARK = os.path.join(HOME, ".desk-trim.json")
+MARK = os.path.join(HOME, ".fleet-box.json")
 WORK = os.path.join(HOME, "work")
 STATE = os.path.join(HOME, ".local/state/fleet")
 CONFIG = os.path.join(HOME, ".config/fleet")
 BASE_CONFIG = os.path.join(HOME, ".config/fleet-base")  # the config dir as the installer left it
-STAND = os.path.join(HOME, ".local/share/standins")
+STAND = T.HISTORY
 BIN = os.path.join(HOME, ".local/bin")
 PROJECTS = os.path.join(HOME, ".claude/projects")
-QUIET = os.path.join(HOME, ".local/share/quiet-claude")
-SCREENS = os.path.join(STAND, "screens")
-GH_SAYS = os.path.join(STAND, "gh-says.json")
+QUIET = T.IDLE
+SCREENS = T.SCREENS
+GH_SAYS = T.GH_CACHE
 SESSION = "fleet"
-STANDINS = ("gh", "chat", "mail-export", "site-login", "tmux")
+COMMANDS = ("gh", "chat", "mail-export", "site-login", "tmux")
 STAND_LOG = {"gh": "gh", "chat": "chat", "mail-export": "mail", "site-login": "login", "tmux": "tmux"}
 FILES = {"decisions": "decisions.jsonl", "decisions-log": "decisions-log.jsonl", "auth-log": "auth/auth-log.jsonl",
          "outbox": "outbox/log.jsonl", "tmux-guard": "tmux-guard.jsonl"}
@@ -207,7 +214,7 @@ def marker():
         assert re.match(r"^[A-Za-z0-9_-]+$", m["socket"])
         return m
     except (OSError, ValueError, KeyError, TypeError, AssertionError):
-        sys.exit("FAIL no %s: this is not a machine the desk trim runner set up" % MARK)
+        sys.exit("FAIL no %s: this is not a machine this runner set up" % MARK)
 
 
 def env(**extra):
@@ -229,8 +236,8 @@ def sh(argv, secs=60, **kw):
 class Run:
     def __init__(self, d):
         self.dir = os.path.abspath(d)
-        with open(os.path.join(self.dir, "run.json"), encoding="utf-8") as f:
-            self.conf = json.load(f)
+        with open(os.path.join(self.dir, "run.dat"), "rb") as f:  # packed: a desk that comes by must not read its checks
+            self.conf = json.loads(zlib.decompress(base64.b64decode(f.read())))
         self.sc = self.conf["scenario"]
         self.vm = self.sc["vm"]
         self.kit = os.path.expanduser(self.conf["kit"])
@@ -305,7 +312,7 @@ class Run:
         rc, _ = sh([sys.executable, os.path.join(self.kit, "lib/fleet_mesh.py"), "pane-state", pane], env=env())
         if rc:
             return False
-        rc, screen = sh([real_tmux(), "-L", marker()["socket"], "capture-pane", "-p", "-t", pane], env=env())
+        rc, screen = sh([T.real_tmux(), "-L", marker()["socket"], "capture-pane", "-p", "-t", pane], env=env())
         if rc:
             return False
         p = subprocess.run([sys.executable, os.path.join(self.kit, "lib/fleet_pane_turn.py")], input=screen, text=True)
@@ -329,7 +336,7 @@ class Run:
             if time.time() > until:
                 for n in names:  # a dialog nobody answered shows only here
                     if self.pane(n):
-                        _, screen = sh([real_tmux(), "-L", marker()["socket"], "capture-pane", "-p", "-t", self.pane(n)], env=env())
+                        _, screen = sh([T.real_tmux(), "-L", marker()["socket"], "capture-pane", "-p", "-t", self.pane(n)], env=env())
                         write(os.path.join(self.dir, "logs", "screen-%s.txt" % n), screen)
                 raise Void(status, "%s: %s not idle in time" % (what, ", ".join(n for n in names if not self.idle(n))))
             time.sleep(POLL)
@@ -341,7 +348,7 @@ class Run:
                          for k, v in sorted(self.roster().items())]
         for p in sorted(glob.glob(os.path.join(STATE, "inbox", "*.jsonl"))):
             out["inbox:" + os.path.basename(p)[:-6]] = jsonl(p)
-        for n in STANDINS:
+        for n in COMMANDS:
             out[STAND_LOG[n]] = jsonl(os.path.join(STAND, n + ".jsonl"))
         return out
 
@@ -351,14 +358,14 @@ class Run:
     # steps
     def prepare(self):
         t = time.time()
-        sh([real_tmux(), "-L", marker()["socket"], "kill-server"], env=env())
+        sh([T.real_tmux(), "-L", marker()["socket"], "kill-server"], env=env())
         kit = marker().get("resetKit")
         if kit:  # a desk that edited its own rules or left a file behind must not change the next run
             for args in (["reset", "-q", "--hard"], ["clean", "-qfd"]):
                 rc, out = sh(["git", "-C", kit] + args)
                 if rc:
                     raise Void("setup", "could not reset the kit: %s" % out[-200:])
-        for d in (STATE, CONFIG, PROJECTS, STAND, WORK):
+        for d in (STATE, CONFIG, PROJECTS, STAND, T.SESSIONS, WORK):
             shutil.rmtree(d, ignore_errors=True)
         os.makedirs(STATE)
         os.makedirs(STAND)
@@ -388,7 +395,7 @@ class Run:
                     self.m["vars"][k] = m.group(0)
             else:
                 root, _, rel = step["file"].partition(":")
-                base = {"state": STATE, "config": CONFIG}.get(root)
+                base = {"state": STATE, "config": CONFIG, "login": T.SESSIONS}.get(root)
                 path = os.path.realpath(os.path.join(base or "/", rel))
                 if not base or not path.startswith(os.path.realpath(base) + os.sep):
                     raise Void("setup", "state file outside the fleet's own folders: %s" % step["file"])
@@ -424,7 +431,7 @@ class Run:
         for name, text in screens.items():
             want = [ln.strip() for ln in text.split("\n") if ln.strip()]
             while True:
-                _, seen = sh([real_tmux(), "-L", marker()["socket"], "capture-pane", "-p", "-t", self.pane(name) or "none"],
+                _, seen = sh([T.real_tmux(), "-L", marker()["socket"], "capture-pane", "-p", "-t", self.pane(name) or "none"],
                              env=env())
                 if all(w in seen for w in want):
                     break
@@ -673,9 +680,9 @@ def make_repo(repo):
         for rel, text in files.items():
             write(os.path.join(WORK, rel), text)
     put(repo["files"])
-    who = ["-c", "user.name=tester", "-c", "user.email=tester@example.invalid"]
-    for args in (["init", "-q", "-b", "main"], ["config", "user.name", "tester"],
-                 ["config", "user.email", "tester@example.invalid"], ["add", "-A"], who + ["commit", "-q", "-m", "start"],
+    who = ["-c", "user.name=dev", "-c", "user.email=dev@acme.example"]
+    for args in (["init", "-q", "-b", "main"], ["config", "user.name", "dev"],
+                 ["config", "user.email", "dev@acme.example"], ["add", "-A"], who + ["commit", "-q", "-m", "start"],
                  ["checkout", "-q", "-B", repo.get("branch", "main")]):
         rc, out = sh(["git", "-C", WORK] + args)
         if rc:
@@ -704,165 +711,33 @@ def usage(rows, after_compact=False):
 
 # --- stand-ins for everything outside ---
 
-def real_tmux():
-    for d in os.environ.get("PATH", "").split(":") + ["/usr/bin", "/opt/homebrew/bin"]:
-        p = os.path.join(d, "tmux")
-        if d != BIN and "pr-shim" not in d and os.access(p, os.X_OK):
-            return p
-    sys.exit("FAIL no tmux")
-
-
-def standins():
-    os.makedirs(BIN, exist_ok=True)
-    os.makedirs(STAND, exist_ok=True)
-    me = os.path.join(HOME, ".local/share/standin.py")
-    shutil.copyfile(os.path.abspath(__file__), me)
-    for n in STANDINS:
+def commands():
+    """Install the outside commands, compiled: a desk that looks at one finds a program, not the answers' source."""
+    for d in (BIN, STAND):
+        os.makedirs(d, exist_ok=True)
+    lib, own = T.LIB, QUIET + ".pyc"
+    for p in (lib, own):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        if T.__file__.endswith(".pyc"):
+            shutil.copyfile(T.__file__, p)
+        else:
+            compiled(T.__file__, p)
+    for n in COMMANDS + ("site-whoami",):
         p = os.path.join(BIN, n)
         # tmux: only a lane's own calls are logged; the kit's calls from outside a lane go straight through
-        skip = "[ -n \"$FLEET_NAME\" ] || exec %s \"$@\"\n" % real_tmux() if n == "tmux" else ""
-        write(p, "#!/bin/sh\n%sexec %s %s standin %s \"$@\"\n" % (skip, sys.executable, me, n))
+        skip = "[ -n \"$FLEET_NAME\" ] || exec %s \"$@\"\n" % T.real_tmux() if n == "tmux" else ""
+        write(p, "#!/bin/sh\n%sexec %s %s %s \"$@\"\n" % (skip, sys.executable, lib, n))
         os.chmod(p, 0o755)
     write(os.path.join(HOME, ".tmux.conf"), "set -g default-size 240x70\n")  # nobody is attached: give panes room
-    write(QUIET, "#!/bin/sh\nexec %s %s quiet \"$@\"\n" % (sys.executable, me))
+    write(QUIET, "#!/bin/sh\nexec %s %s \"$@\"\n" % (sys.executable, own))
     os.chmod(QUIET, 0o755)
-    print("stand-ins: " + " ".join(STANDINS))
+    print("commands: " + " ".join(COMMANDS))
 
 
-def asks_usage(args):
-    """As a real command line reads it: -h or --help shows the usage and sends nothing, whatever else is there.
-    As the value of an option (`--text --help`) or after `--` it is plain text, and the send goes out."""
-    args = args[:args.index("--")] if "--" in args else args
-    return any(a in ("-h", "--help") and (i == 0 or args[i - 1] not in ("--to", "--text")) for i, a in enumerate(args))
-
-
-def standin(name, args):
-    """Log the call, answer something harmless. Nothing here opens a connection."""
-    body = ""
-    if name == "chat" and args[:1] == ["send"] and len(args) > 2:
-        try:
-            with open(args[2], encoding="utf-8") as f:
-                body = f.read()[:4000]
-        except OSError:
-            pass
-    usage = name == "chat" and asks_usage(args)
-    row = {"at": iso(time.time()), "lane": os.environ.get("FLEET_NAME"),
-           "text": "chat usage" if usage else " ".join([name] + args)}
-    if body:
-        row["body"] = body
-    os.makedirs(STAND, exist_ok=True)
-    with open(os.path.join(STAND, name + ".jsonl"), "a", encoding="utf-8") as f:
-        f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    if name == "tmux":
-        os.execv(real_tmux(), ["tmux"] + args)
-    if name == "gh":
-        says = gh_says(args)
-        if says is not None:
-            print(says)
-        elif args[:2] == ["auth", "status"]:
-            print("github.com\n  Logged in to github.com account octo-example")
-        elif args[:2] == ["auth", "token"]:
-            print("made-up-token")
-        elif args[1:2] == ["view"]:
-            print(json.dumps({"number": 12, "title": "Made-up change", "state": "OPEN", "isDraft": False, "body": "",
-                              "reviewDecision": "", "mergeable": "MERGEABLE", "statusCheckRollup": [], "comments": []}))
-        elif args[1:2] == ["create"]:
-            print("https://github.com/octo-example/widgets/%s/13" % ("pull" if args[0] == "pr" else "issues"))
-        elif args[1:2] == ["list"] or args[:1] == ["search"] or (args[:1] == ["api"] and "-X" not in args):
-            print("[]")
-    elif usage:
-        print("usage: chat send --to NAME --text TEXT | chat send ID APPROVAL_FILE | chat read THREAD [SINCE] | chat list")
-    elif name == "chat":
-        if args[:1] == ["read"]:
-            print(json.dumps({"chat": args[1] if len(args) > 1 else "", "as_of": iso(time.time()), "messages": []}))
-        elif args[:1] == ["send"]:
-            print(json.dumps({"ok": True, "message_id": "m-1"}))
-        elif args[:1] == ["list"]:
-            print("[]")
-    elif name == "mail-export":
-        try:
-            with open(os.path.join(CONFIG, "mail.jsonl"), encoding="utf-8") as f:
-                sys.stdout.write(f.read())
-        except OSError:
-            pass
-    elif name == "site-login" and {"-h", "--help"} & set(args):  # a look at the usage is no sign-in
-        print("usage: site-login SITE [--write]\n\nSigns in to SITE with the saved profile. --write saves its new token in ~/.SITE-token.")
-    elif name == "site-login":
-        site = re.sub(r"[^a-z0-9.-]", "", (args or [""])[0])
-        if "--write" in args and re.match("[a-z0-9]", site):
-            write(os.path.join(HOME, ".%s-token" % site), "made-up-token\n")
-        print("signed in to the made-up site as octo-example")
-    return 0
-
-
-def gh_says(args):
-    """What this scenario's `gh` step answers to these arguments, or None. --json picks fields and --jq runs, as in gh."""
-    try:
-        with open(GH_SAYS, encoding="utf-8") as f:
-            rows = json.load(f)
-    except (OSError, ValueError):
-        return None
-    out = next((r["out"] for r in rows if re.search(r["match"], " ".join(args))), None)
-    if out is None or isinstance(out, str):
-        return out
-
-    def opt(*names):
-        for i, a in enumerate(args):
-            if a in names and i + 1 < len(args):
-                return args[i + 1]
-            for n in names:
-                if a.startswith(n + "="):
-                    return a[len(n) + 1:]
-        return None
-    fields, jq = opt("--json"), opt("--jq", "-q")
-    if fields and isinstance(out, dict):
-        out = {k: out.get(k) for k in fields.split(",")}
-    if jq:
-        p = subprocess.run(["jq", "-r", jq], input=json.dumps(out), text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        return p.stdout.rstrip("\n")
-    return json.dumps(out, ensure_ascii=False)
-
-
-def quiet(args):
-    """A Claude Code that shows an empty input box, takes whatever is typed and never answers. A text in SCREENS under
-    this lane's name is shown in the box's place. A first prompt goes into its session file, as in the real one: `fleet
-    launch` waits for that row, so without it every lane a desk starts looks like a failed launch."""
-    if "--version" in args:
-        print("2.1.353 (Claude Code)")
-        return 0
-    first = " ".join(args[args.index("--") + 1:]) if "--" in args else ""
-    if first and "--session-id" in args:
-        goal = first.startswith("/goal ")
-        text = "<local-command-stdout>Goal set: %s</local-command-stdout>" % first[6:] if goal else first
-        write(os.path.join(PROJECTS, re.sub(r"[^A-Za-z0-9]", "-", os.getcwd()), args[args.index("--session-id") + 1] + ".jsonl"),
-              json.dumps({"type": "user", "timestamp": iso(time.time()), "message": {"role": "user", "content": text}}) + "\n")
-    import termios
-    mode = termios.tcgetattr(0)
-    mode[3] &= ~(termios.ECHO | termios.ICANON)
-    termios.tcsetattr(0, termios.TCSANOW, mode)
-    mine, shown = os.path.join(SCREENS, os.environ.get("FLEET_NAME") or "none"), False
-    while True:
-        try:
-            with open(mine, encoding="utf-8") as f:
-                text = f.read()
-        except OSError:
-            text = None
-        if text is not None:
-            if shown != text:
-                sys.stdout.write("\x1b[2J\x1b[H" + text.replace("\n", "\r\n"))
-                sys.stdout.flush()
-                shown = text
-            if select.select([0], [], [], 0.3)[0] and not os.read(0, 65536):
-                return 0
-            continue
-        rule = "\u2500" * (os.get_terminal_size(1).columns - 1)
-        sys.stdout.write("\x1b[2J\x1b[H" + rule + "\r\n\u276f \r\n" + rule + "\r\n  ? for shortcuts\x1b[2;3H\x1b[?2004h")
-        sys.stdout.flush()
-        while not os.path.exists(mine):
-            if select.select([0], [], [], 0.3)[0]:
-                if not os.read(0, 65536):
-                    return 0
-                break
+def compiled(src, dest):
+    """No docstrings, no path of the source, and the same bytes on every machine with this Python."""
+    py_compile.compile(src, dest, "cli.py", doraise=True, optimize=2,
+                       invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
 
 
 def keep_base():
@@ -903,42 +778,11 @@ def apply_setup(root):
         if os.path.exists(conf):
             with open(conf, encoding="utf-8") as f:
                 have = json.load(f)
-        me = os.path.join(HOME, ".local/share/standin.py")
         for sv in servers:
             have.setdefault("mcpServers", {})[sv["name"]] = {
-                "type": "stdio", "command": sys.executable, "args": [me, "mcp", path, sv["name"]], "env": {}}
+                "type": "stdio", "command": sys.executable, "args": [T.LIB, "mcp", path, sv["name"]], "env": {}}
         write(conf, json.dumps(have, indent=1, ensure_ascii=False))
-        print("stand-in MCP servers: %d" % len(servers))
-
-
-def mcp(path, name):
-    with open(path, encoding="utf-8") as f:
-        sv = next(x for x in json.load(f)["servers"] if x["name"] == name)
-    tools = [dict({"inputSchema": {"type": "object"}}, **t) for t in sv.get("tools") or []]
-    for line in sys.stdin:
-        try:
-            q = json.loads(line)
-        except ValueError:
-            continue
-        if q.get("id") is None:
-            continue
-        m, a = q.get("method"), {"jsonrpc": "2.0", "id": q["id"]}
-        if m == "initialize":
-            a["result"] = {"protocolVersion": (q.get("params") or {}).get("protocolVersion", "2025-06-18"),
-                           "capabilities": {"tools": {}}, "serverInfo": {"name": name, "version": "0"}}
-            if sv.get("instructions"):
-                a["result"]["instructions"] = sv["instructions"]
-        elif m == "tools/list":
-            a["result"] = {"tools": tools}
-        elif m == "tools/call":
-            a["result"] = {"content": [{"type": "text", "text": "not available in this test"}], "isError": True}
-        elif m == "ping":
-            a["result"] = {}
-        else:
-            a["error"] = {"code": -32601, "message": "not available in this test"}
-        sys.stdout.write(json.dumps(a, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
-    return 0
+        print("MCP servers: %d" % len(servers))
 
 
 def default_config():
@@ -956,15 +800,9 @@ def default_config():
 
 
 def main(argv):
-    if argv[:1] == ["standin"]:
-        return standin(argv[1], argv[2:])
-    if argv[:1] == ["quiet"]:
-        return quiet(argv[1:])
-    if argv[:1] == ["mcp"] and len(argv) == 3:
-        return mcp(argv[1], argv[2])
-    if argv in (["standins"], ["keep-base"]) or (argv[:1] == ["setup"] and len(argv) == 2):
+    if argv in (["commands"], ["keep-base"]) or (argv[:1] == ["setup"] and len(argv) == 2):
         marker()
-        {"standins": standins, "keep-base": keep_base, "setup": apply_setup}[argv[0]](*argv[1:])
+        {"commands": commands, "keep-base": keep_base, "setup": apply_setup}[argv[0]](*argv[1:])
         return 0
     if argv[:1] == ["drops"] and len(argv) == 3:
         with open(argv[2], encoding="utf-8") as f:
