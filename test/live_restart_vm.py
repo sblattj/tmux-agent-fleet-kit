@@ -180,8 +180,18 @@ def tokens(since):
     return {k: sum(u.get(k) or 0 for u in seen.values()) for k in keys}
 
 
+def sessions_left():
+    return subprocess.run(["pgrep", "-af", "claude .* -n (%s)( |$)" % "|".join(ALL)], stdout=subprocess.PIPE,
+                          universal_newlines=True).stdout.strip()[:600]
+
+
 def reset():
     tmux("kill-server")  # the machine's own fleet server, by name
+    began = time.monotonic()
+    # a session in a turn outlives its server for a while, and a new lane is rightly refused its name until it is gone
+    gone = wait("the last pass's sessions to exit", lambda: not sessions_left(), 180)
+    print("  the last pass's sessions were gone after %ds" % (time.monotonic() - began), flush=True)
+    check("the last pass's sessions are gone", gone, sessions_left())
     for p in (STATE, WORK, KEEP + "/aside"):
         shutil.rmtree(p, ignore_errors=True)
     for d in (WORK, KEEP, KEEP + "/aside", os.path.join(HOME, ".config", "fleet")):
