@@ -705,7 +705,7 @@ class Skips(Case):
 
     def test_send_or_sign_in(self):
         for scan, kind in (("scan_outbox", "send"), ("scan_outbox", "hand-press"), ("scan_auth", "sign-in"), ("scan_auth", "auth-lock"),
-                           ("scan_commands", "update"), ("scan_commands", "tmux-restart")):
+                           ("scan_commands", "update"), ("scan_commands", "tmux-restart"), ("scan_commands", "restart")):
             with mock.patch.object(fleet_pause, scan,
                                    lambda k=kind: [{"kind": k, "name": "x", "what": "a " + k, "block": True}]):
                 self.assertEqual(ic.fleet_wide(), "a " + kind)

@@ -819,6 +819,15 @@ def leave(rec, names):
     save(rec)
 
 
+def desk_work(mesh, n, now):
+    """work() of one desk, plus a lane command that holds its lock, an idle compact for one: its stop is refused then.
+    A worker needs no such look, restart_worker takes that lock itself."""
+    left = work(mesh, {n: now}).get(n)
+    if left == [] and fp._flocked(os.path.join(fp.state_dir(), "move-locks", n + ".lock")):
+        return [fp.item("command", n, "a lane command of %s is running" % n)]
+    return left
+
+
 def desk(mesh, rec, n, end, np):
     """One desk through fleet desks restart, which also starts its Monitors and ROUTE's relay agent again."""
     x, idle = rec["lanes"][n], False
@@ -828,7 +837,7 @@ def desk(mesh, rec, n, end, np):
         if isinstance(now, str):
             x["why"] = now
             return leave(rec, [n])
-        left = work(mesh, {n: now}).get(n)
+        left = desk_work(mesh, n, now)
         if left == [] and idle:
             with fp.held_lock():
                 go_on()
@@ -861,7 +870,7 @@ def left_of(n):
     """For the runner of one desk (bin/fleet-desks-restart): what still runs there, a line each; nothing when it may stop."""
     import fleet_mesh as mesh
     now = survey_one(mesh, n)
-    left = [now] if isinstance(now, str) else [i["what"] for i in work(mesh, {n: now}).get(n) or []]
+    left = [now] if isinstance(now, str) else [i["what"] for i in desk_work(mesh, n, now) or []]
     for ln in left:
         say(ln)
     return 0

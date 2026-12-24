@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -1110,6 +1111,28 @@ class Run(unittest.TestCase):
     def test_a_shortened_flag_is_refused(self):
         with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
             ra.main(["--al"])
+
+    def test_a_desk_whose_lane_lock_is_held_is_not_stopped(self):
+        """An idle compact holds it for as long as it takes, also while the desk looks idle: its stop would be refused."""
+        import fleet_move as mv
+        mesh, rec = self.fake({"X": {"at": "a"}}), {"lanes": {"X": dict(lane(), state="pending")}}
+        self.on(mock.patch.object(ra, "survey_one", return_value=dict(lane())))
+        self.on(mock.patch.object(ra, "work", return_value={"X": []}))
+        for name in ("go_on", "save", "nudge", "after", "die_here", "settle"):
+            self.on(mock.patch.object(ra, name))
+        self.on(mock.patch.object(ra, "came_back", return_value=None))
+        self.on(mock.patch.dict(os.environ, {"FLEET_PAUSE_POLL": "0"}))
+        call = self.on(mock.patch.object(ra, "call", return_value=0))
+        with mv.lane_lock("X"):
+            ra.desk(mesh, rec, "X", time.monotonic() + 0.2, [])
+            ra.left_of("X")
+        call.assert_not_called()
+        self.assertEqual(rec["lanes"]["X"]["state"], "skipped")
+        self.assertEqual(rec["lanes"]["X"]["why"], "a lane command of X is running")
+        self.assertEqual(ra.say.call_args_list[-1].args, ("a lane command of X is running",))
+        rec["lanes"]["X"]["state"] = "pending"
+        ra.desk(mesh, rec, "X", time.monotonic() + 5, [])  # the lock is free again
+        call.assert_called_once()
 
     def test_every_kind_of_work_that_may_be_cut_is_told(self):
         import fleet_restart as fr
