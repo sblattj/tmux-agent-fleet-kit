@@ -134,7 +134,7 @@ out=$(FLEET_NOW=$((much + 3 * 86400)) FLEET_TMUX_SOCKET=fleet-test-pr-ledger-$$ 
 hasnt "fleet tick --no-hooks skips it" "$out" "pr-ledger"
 
 # ---- issue #1094: a create Claude moved to the background (or started there) has no pr-link record. The backfill takes
-# the address from the command's output file, once that ends in exit code 0
+# the address from the command's output file
 S4=44444444-4444-4444-8444-444444444444
 AT=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
 MV=$FLEET_CLAUDE_PROJECTS/-tmp-moved/$S4.jsonl; mkdir -p "${MV%/*}" "$tmp/tasks"
@@ -149,7 +149,9 @@ printf 'Creating pull request for x into main in acme/widgets\n' > "$tmp/tasks/t
 call t71 'gh pr create --title t || true'; moved t71
 printf 'a pull request for branch "x" into branch "main" already exists:\nhttps://github.com/acme/widgets/pull/71\n\n[exited with code 0]\n' > "$tmp/tasks/t71.output"
 call t72 'gh pr create --title t'; moved t72
-printf 'https://github.com/acme/widgets/pull/72\n\n[exited with code 1]\n' > "$tmp/tasks/t72.output"
+printf 'pull request create failed: GraphQL: no commits between main and x, see https://github.com/acme/widgets/pull/72 (createPullRequest)\n\n[exited with code 1]\n' > "$tmp/tasks/t72.output"
+call t77 'gh pr create || gh pr view --json url -q .url'; moved t77
+printf 'a pull request for branch "x" into branch "main" already exists:\nhttps://github.com/acme/widgets/pull/77\nhttps://github.com/acme/widgets/pull/77\n\n[exited with code 0]\n' > "$tmp/tasks/t77.output"
 call t73 'gh pr view 73'; moved t73
 printf 'https://github.com/acme/widgets/pull/73\n\n[exited with code 0]\n' > "$tmp/tasks/t73.output"
 call t74 'gh pr create --title t'; moved t74   # its output file is gone
@@ -169,6 +171,23 @@ call t75 'gh pr create'; moved t75; printf 'https://github.com/acme/widgets/pull
 jq -cn --arg s "$S4" '{at:"2026-03-01T00:00:03Z",host:"github.com",repo:"acme/widgets",number:75,url:"https://github.com/acme/widgets/pull/75",lane:"m",cli:"claude",session_id:$s,transcript:"",source:"shim"}' >> "$L"
 prlink "$S4" acme/widgets 75 2026-03-01T00:00:04.000Z >> "$MV"
 bf; eq "a create the shim recorded gets no second row from the backfill" "$(nums)" "70:backfill,75:shim"
+
+# the PR is open once gh printed its address alone on a line, whatever became of the rest
+call t80 'gh pr create && npm test'; moved t80; printf 'https://github.com/acme/widgets/pull/80\nnot ok 1\n\n[exited with code 1]\n' > "$tmp/tasks/t80.output"
+call t81 'gh pr create && gh pr checks --watch'; moved t81; printf 'https://github.com/acme/widgets/pull/81\n\n[killed]\n' > "$tmp/tasks/t81.output"
+call t82 "gh  pr \\
+  create"; moved t82; printf 'https://github.com/acme/widgets/pull/82\n' > "$tmp/tasks/t82.output"
+call t83 'gh pr create'; moved t83; { printf 'https://github.com/acme/widgets/pull/83\n'; head -c 3000000 /dev/zero | tr '\0' x; printf '\n\n[exited with code 0]\n'; } > "$tmp/tasks/t83.output"
+# records of another shape are skipped, and stop nothing
+printf '%s\n' '{"type":"assistant","timestamp":7,"message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":"gh pr create"}]}}' \
+  '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":["gh pr create"]}]}}' >> "$MV"
+call b2 'gh pr create'; jq -c 'if .message.content[0].id? == "b2" then .timestamp = 7 else . end' "$MV" > "$tmp/mv" && cat "$tmp/mv" > "$MV"
+bf; eq "a later step failed, a kill, no recorded end, a long output, odd records: all four found" "$(nums)" "70:backfill,75:shim,80:backfill,81:backfill,82:backfill,83:backfill"
+eq "nothing is waited for then" "$(jq -r --arg p "$MV" '.files[$p].wait // {} | keys | join(",")' "$FLEET_STATE/pr-ledger-scan.json")" ""
+# a subagent's command: its own file, the session's id and transcript
+main=$MV; MV=${main%.jsonl}/subagents/agent-a1.jsonl; mkdir -p "${MV%/*}"
+call t84 'gh pr create'; moved t84; printf 'https://github.com/acme/widgets/pull/84\n\n[exited with code 0]\n' > "$tmp/tasks/t84.output"
+bf; eq "a subagent's moved create is its session's" "$(jq -r 'select(.number == 84) | "\(.session_id) \(.transcript)"' "$L")" "$S4 $main"
 
 # ---- privacy: nothing here pushes the ledger, and it lives only under FLEET_STATE
 eq "pr-ledger path is under FLEET_STATE" "$("$F" pr-ledger path)" "$L"

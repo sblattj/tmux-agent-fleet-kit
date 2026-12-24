@@ -247,6 +247,8 @@ FLEET_NAME=cl PATH=$SHIM:$BASEPATH STUB_PR=45 gh pr create > /dev/null 2>&1
 eq "claude lane, no session id in the environment: the roster's" "$(rows_for cl | jq -r 'select(.number==45) | .session_id')" "$(sid 31)"
 CLAUDE_CODE_SESSION_ID=$CSID FLEET_NAME=cx PATH=$SHIM:$BASEPATH STUB_PR=46 gh pr create > /dev/null 2>&1
 eq "codex lane: a Claude session id it inherited is not used" "$(rows_for cx | jq -r 'select(.number==46) | .session_id')" "$(sid 30)"
+CLAUDE_CODE_SESSION_ID=$CSID FLEET_NAME=gone PATH=$SHIM:$BASEPATH STUB_PR=48 gh pr create > /dev/null 2>&1
+eq "a lane the roster lost: Claude's own session id" "$(rows_for gone | jq -r '"\(.cli) \(.session_id)"')" "claude $CSID"
 # Claude stops the commands of a session that ends (TERM to the whole group): a create that was already through is recorded
 cat > "$T/slowpy" <<'EOF'
 #!/usr/bin/env bash

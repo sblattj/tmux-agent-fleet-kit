@@ -3556,7 +3556,11 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
     `FLEET_CLAUDE_PROJECTS`, else `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`), from each file's saved byte
     offset, complete lines only. One row per (PR, session) at the earliest link; lane and CLI from the roster
     (`roster.json`, then `archive/roster-*.json`) by session id. Claude Code writes pr-link when a session links a PR, so
-    a review session can link one it did not open: these rows say "linked".
+    a review session can link one it did not open: these rows say "linked". Also (issue #1094) each `gh pr create` or
+    `glab mr create` in those files and in `DIR/*/*/subagents/**/*.jsonl` whose result has
+    `toolUseResult.backgroundOutputPath`: the PR URL comes from that output file, when it ends in `[exited with code 0]`,
+    or as soon as a line is only the URL (so also when a later step failed or the command was killed). A PR that gh says
+    `already exists` never counts. One that has not ended waits in the cursor, for 7 days at most.
 - `fleet park NAME [--no-compact] [--force]`: refuses a lane that owns a pr-loop whose PR waits on us unless `--force`
   (`fleet pr-loop lane-state`). It first types `/compact` (an OpenCode v2 lane: `POST /api/session/<id>/compact` instead; others guarded: only into an empty, quiet prompt, else it
   refuses with `FAIL can't type /compact into NAME (busy <why>)`) and waits <= FLEET_COMPACT_WAIT (600 s, read every FLEET_COMPACT_POLL, 1 s) for the CLI's

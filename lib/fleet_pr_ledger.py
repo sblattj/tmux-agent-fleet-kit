@@ -32,11 +32,12 @@ Sources, strongest first:
             which is usually the session that opened it but not always (a review session can link it too), so a backfill
             row says "linked", and who-opened ranks hook and manual rows first, then the earliest link.
             A create that ran in the background, moved there or started there, has no pr-link record: its PR URL is
-            taken from the command's output file once that ends in "[exited with code 0]" (issue #1094).
+            taken from the command's output file (issue #1094). A subagent's transcript is read for these too.
 
 Backfill is incremental: $FLEET_STATE/pr-ledger-scan.json keeps a byte offset per transcript file, only complete
-lines are read, a line is parsed only when its raw bytes hold "type":"pr-link", and a run stops at its time budget
-(the next run continues). A file that shrank is read again from the start. The lane of a backfill row is the roster
+lines are read, a line is parsed only when its raw bytes hold "type":"pr-link", "pr create", or the result of a create
+that is waited for, and a run stops at its time budget (the next run continues). "wait" in there holds a file's
+background creates that have not ended, for WAIT_DAYS at most. A file that shrank is read again from the start. The lane of a backfill row is the roster
 entry ($FLEET_STATE/roster.json, then archive/roster-*.json) with that session id, else empty.
 
 Projects dir: --projects, else FLEET_CLAUDE_PROJECTS, else $CLAUDE_CONFIG_DIR/projects, else ~/.claude/projects.
@@ -57,7 +58,7 @@ PR_LINK = b'"type":"pr-link"'
 URL_RE = re.compile(r"https?://([A-Za-z0-9.-]+(?::\d+)?)/((?:[\w.-]+/)+?[\w.-]+?)(?:/-)?/(?:pull|pulls|merge_requests|pull-requests)/(\d+)")
 REF_RE = re.compile(r"^(?:([A-Za-z0-9.-]+\.[A-Za-z]{2,})/)?([\w.-]+(?:/[\w.-]+)+)#(\d+)$")
 EXISTS_RE = re.compile(r"already exists:\s*" + URL_RE.pattern)  # gh's words for a create that failed: the older PR
-CREATE_RE = re.compile(r"\b(?:gh\s+pr\s+create|glab\s+mr\s+create)\b")
+CREATE_RE = re.compile(r"\b(?:gh[\s\\]+pr[\s\\]+create|glab[\s\\]+mr[\s\\]+create)\b")
 EXIT_RE = re.compile(r"\[exited with code (\d+)\]\s*\Z")  # how Claude Code ends a background command's output file
 WAIT_DAYS = 7  # how long a backfill keeps looking at a background create that has not ended
 OPENED = ("hook", "shim")
@@ -128,8 +129,10 @@ def all_urls(text):
 
 
 def created_urls(text):
-    """The PR URLs in a create's output, without the one gh names when it failed because that PR exists."""
-    return all_urls(EXISTS_RE.sub("", text or ""))
+    """The PR URLs in a create's output, without a PR that gh names there because it already exists."""
+    text = text or ""
+    old = {key(*pr_tuple(m.group(1), m.group(2), m.group(3))[:3]) for m in EXISTS_RE.finditer(text)}
+    return [t for t in all_urls(text) if key(*t[:3]) not in old]
 
 
 def parse_ref(ref):
@@ -335,9 +338,10 @@ def cmd_shim(args):
         cli = e.get("cli") or ""
         sid = e.get("session_id") or ""
         tr = ""
-        if cli == "claude":
+        if cli in ("", "claude"):  # no roster entry: Claude's own variable still says whose command this is
+            cli = cli or ("claude" if os.environ.get("CLAUDE_CODE_SESSION_ID") else "")
             sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or sid
-            tr = (find_transcript(sid) if sid else None) or ""
+            tr = (find_transcript(sid) if sid and cli else None) or ""
         rows = [make_row(t, lane, cli, sid, tr, "shim", iso(now())) for t in urls]
         with Locked(wait=10):
             append_rows(rows)  # a lock timeout appends anyway: O_APPEND keeps a line whole, a repeat row is harmless
@@ -411,7 +415,16 @@ def save_cursor(c):
 
 
 def transcripts(pdir):
-    return sorted(glob.glob(os.path.join(glob.escape(pdir), "*", "*.jsonl")))
+    """Each session's transcript, and those of its subagents (<session id>/subagents/), which have no pr-link records."""
+    d = glob.escape(pdir)
+    return sorted(glob.glob(os.path.join(d, "*", "*.jsonl"))
+                  + glob.glob(os.path.join(d, "*", "*", "subagents", "**", "*.jsonl"), recursive=True))
+
+
+def main_transcript(p):
+    """The session's own transcript for a file of transcripts()."""
+    head, sep, _ = p.partition(os.sep + "subagents" + os.sep)
+    return head + ".jsonl" if sep else p
 
 
 def find_transcript(sid, pdir=None):
@@ -439,28 +452,54 @@ def note_call(d, wait):
                 del wait[c["tool_use_id"]]
 
 
+def output_ends(path):
+    """An output file without its middle: gh prints the URL early, and Claude Code writes how the command ended last."""
+    with open(path, "rb") as f:
+        text = f.read(1 << 20)
+        size = os.fstat(f.fileno()).st_size
+        if size > len(text):
+            f.seek(max(len(text), size - (1 << 16)))
+            text += b"\n" + f.read(1 << 16)
+    return text.decode("utf-8", "replace")
+
+
 def ended_calls(wait):
-    """Take the creates that ended out of wait; return [(pr tuple, at, session id)] of those that exited 0. One whose
-    output file is gone, or that has not ended after WAIT_DAYS, is dropped."""
+    """Take the creates that are through out of wait; return [(pr tuple, at, session id)] of those that opened a PR. Exit
+    code 0 with a URL in the output is one. So is a URL alone on its line, which is how gh and glab print the PR they just
+    opened, whatever became of the rest of the command: a later step failed, it was killed, or Claude was, and nobody
+    wrote how it ended. One whose output file is gone, or that has not ended after WAIT_DAYS, is dropped."""
     done = []
     for i, w in list(wait.items()):
         try:
             old = now() - calendar.timegm(time.strptime(w["at"][:19], "%Y-%m-%dT%H:%M:%S")) > WAIT_DAYS * 86400
-        except ValueError:
-            old = True
+        except (KeyError, TypeError, ValueError):
+            del wait[i]
+            continue
         text = ""
         if w.get("out"):
             try:
-                with open(w["out"], errors="replace") as f:
-                    text = f.read()
+                text = output_ends(w["out"])
             except OSError:
                 old = True
         m = EXIT_RE.search(text[-200:])
-        if m and m.group(1) == "0":
-            done += [(t, w["at"], w["sid"]) for t in created_urls(text)]
-        if m or old or text.rstrip().endswith("[killed]"):
+        urls = created_urls(text)
+        if not (m and m.group(1) == "0"):
+            alone = {x.strip() for x in text.splitlines()}
+            urls = [t for t in urls if t[3] in alone]
+        done += [(t, w["at"], w["sid"]) for t in urls]
+        if urls or m or old or text.rstrip().endswith("[killed]"):
             del wait[i]
     return done
+
+
+def raw_create(line):
+    """True when a raw JSON line may hold a create command: a quick look at the bytes before each "create"."""
+    i = line.find(b"create")
+    while i > 0:
+        if line[max(0, i - 24):i].rstrip(b" \\nt")[-2:] in (b"pr", b"mr"):
+            return True
+        i = line.find(b"create", i + 6)
+    return False
 
 
 def scan_file(path, off, wait):
@@ -474,7 +513,7 @@ def scan_file(path, off, wait):
         return off, found
     for line in buf[:end].split(b"\n"):
         link = PR_LINK in line
-        if not link and not (b"pr create" in line or b"mr create" in line or (wait and b'"tool_use_id"' in line)):
+        if not link and not (raw_create(line) or (wait and b'"tool_use_id"' in line)):
             continue
         try:
             d = json.loads(line)
@@ -485,7 +524,10 @@ def scan_file(path, off, wait):
         if d.get("type") == "pr-link":
             found.append(d)
         else:
-            note_call(d, wait)
+            try:
+                note_call(d, wait)
+            except (AttributeError, TypeError):  # a record of another shape: no create to follow
+                pass
     return off + end + 1, found
 
 
@@ -530,7 +572,8 @@ def backfill(pdir=None, budget=None):
                 scanned += 1
             sid_file = os.path.basename(p)[:-len(".jsonl")]
             for t, at, sid in ended_calls(wait):
-                seen(t, at, sid or sid_file, p)
+                main = main_transcript(p)
+                seen(t, at, sid or os.path.basename(main)[:-len(".jsonl")], main)
             cur["files"][p] = dict({"off": off, "ino": st.st_ino}, **({"wait": wait} if wait else {}))
             for d in recs:
                 t = parse_url(d.get("prUrl") or "")
