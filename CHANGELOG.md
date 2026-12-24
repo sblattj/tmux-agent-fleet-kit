@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `fleet decisions queue`, `ll`, `lc` and `lr` no longer crash when the store has a call with an alias that has no row of its own (fixes #1090).
+- `fleet decisions queue`, `ll`, `lc` and `lr` no longer crash when the store has a call with an alias that has no row of its own (fixes #1090). In that case the info pane also drew its "waiting on you" calls with no labels; it shows them again.
 
 ## v1.0.47 (2026-12-24)
 
