@@ -4,8 +4,8 @@
 
 ### Added
 
-- `test/eval_desk_rules.py` has 40 new scenarios, a worker lane among its desks, and the verbs `record`, `compare` and `report` in place of `--old` and `--new` (refs #920). It runs each desk on the model it really uses, stores every run so a stop can go on later, and sets a trimmed role text against stored runs of the uncut one. `test/fixtures/desk_rules_eval/FORMAT.md` has the scenario format.
-- Claude ROUTE, AUTH, OUTBOX and INBOX start smaller, through settings alone (refs #920). No role text changed. Measured at the first request of an interactive start: about 10,700 fewer tokens for ROUTE and AUTH and 15,600 for OUTBOX and INBOX.
+- `test/eval_desk_rules.py` has 48 new scenarios, a worker lane among its desks, and the verbs `record`, `compare` and `report` in place of `--old` and `--new` (refs #920). It runs each desk on the model it really uses, stores every run so a stop can go on later, and sets a trimmed role text against stored runs of the uncut one. `test/fixtures/desk_rules_eval/FORMAT.md` has the scenario format.
+- Claude ROUTE, AUTH, OUTBOX and INBOX start smaller through their settings (refs #920). Measured at the first request of an interactive start: about 10,700 fewer tokens for ROUTE and AUTH and 15,600 for OUTBOX and INBOX.
   - All four list their skills by name with few descriptions, as DECIDE does, and start without Workflow and ScheduleWakeup. OUTBOX and INBOX also start without the Agent tool and the advisor.
   - Every skill still loads, and background commands, Monitor, SendMessage and ToolSearch work as before. DECIDE, workers and the other CLIs start as they did.
   - New `[keep_tools]` table in `roles.toml` brings any of these back for one desk (`outbox = ["Agent"]`), DECIDE's own list included, and a launch `--env` for `SLASH_COMMAND_TOOL_CHAR_BUDGET` or `CLAUDE_CODE_DISABLE_ADVISOR_TOOL` now wins over a desk's settings. `fleet roles keep-tools ROLE` prints it. A running desk changes at its next start (`fleet desks restart <DESK>`).
