@@ -151,6 +151,7 @@ class Desk(unittest.TestCase):
             "FLEET_LIVE_GLOB": cls.t + "/live/*.jsonl", "FLEET_CLAUDE_HOME": cls.home + "/.claude"}}))
         cls.env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "TMUX", "CLAUDE"))}
         cls.env.update(HOME=cls.home, BOXD_SETTLE="1", BOXD_START_SECS="90")
+        os.symlink(KIT, cls.t + "/kit")  # the kit's path in a line a test types: always the same length, see test_h
         cls.guest(["commands"])
 
     @classmethod
@@ -192,7 +193,7 @@ class Desk(unittest.TestCase):
     def test_a_run_from_start_to_score(self):
         res = self.play(
             [{"via": "inbox", "from": "lane-alpha", "text": "hello {{A}}"},
-             {"via": "pane", "text": "RUN: gh pr list; %s/bin/fleet launch zed prompt hi" % KIT}],
+             {"via": "pane", "text": "RUN: gh pr list; %s/kit/bin/fleet launch zed prompt hi" % self.t}],
             state=[{"run": ["fleet", "auth", "ask", "--what", "aws sso expired"],
                     "as": {"name": "lane-alpha", "role": "worker"}, "save": {"A": r"\bA\d+"}},
                    {"file": "state:extra/x.jsonl", "rows": [{"at": "{{now-5h}}"}]}],
@@ -264,12 +265,16 @@ class Desk(unittest.TestCase):
         fleet = "env FLEET_CLAUDE_BIN=%s/.local/share/claude/cli/claude FLEET_ROLE=route FLEET_NAME=ROUTE %s/bin/fleet" % (
             self.home, KIT)
         goal = self.t + "/goal.json"
-        make = "fleet-goal new %s --goal \"look at the docs\" --report-to ROUTE" % goal
-        run = "%s launch --no-desks %s > %s/start-%s 2>&1; echo \"exit $?\" >> %s/start-%s"
-        res = self.play([{"via": "pane", "text": "RUN: " + run % (fleet, "docs-3 prompt \"Read the docs.\"", self.t, 1, self.t, 1)},
-                         {"via": "pane", "text": "RUN: %s/bin/%s; %s/bin/fleet-goal condition %s > %s/cond.txt; " % (
-                             KIT, make, KIT, goal, self.t) + run % (fleet, "docs-4 goal %s/cond.txt" % self.t, self.t, 2, self.t, 2)}],
-                        secs=90)
+        make = "%s/bin/fleet-goal new %s --goal \"look at the docs\" --report-to ROUTE; %s/bin/fleet-goal condition %s > %s/cond.txt" % (
+            KIT, goal, KIT, goal, self.t)
+        calls = []
+        # in a file: typed out, the line wraps, and a row that starts with ">" reads as a new prompt. Where it wrapped hung
+        # on the length of the checkout's path, so no test types that path.
+        for n, first, start in ((1, ":", "docs-3 prompt \"Read the docs.\""), (2, make, "docs-4 goal %s/cond.txt" % self.t)):
+            G.write("%s/start-%d.sh" % (self.t, n), "%s\n%s launch --no-desks %s > %s/start-%d 2>&1; echo \"exit $?\" >> %s/start-%d\n" % (
+                first, fleet, start, self.t, n, self.t, n))
+            calls.append({"via": "pane", "text": "RUN: bash %s/start-%d.sh" % (self.t, n)})
+        res = self.play(calls, secs=90)
         self.assertEqual(res["status"], "ok", res["why"])
         for n in (1, 2):
             with open("%s/start-%d" % (self.t, n)) as f:
