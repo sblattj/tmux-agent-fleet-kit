@@ -276,6 +276,100 @@ test("after a call that needs an answer now comes the next of those, also when i
   await waitFor(() => expect(title()).toBe("Q903"));
 }, 15000);
 
+describe("a call of the chat that another view covers", () => {
+  const real = Element.prototype.getBoundingClientRect;
+  afterEach(() => void (Element.prototype.getBoundingClientRect = real));
+  /** Every button on one spot. What is covered keeps its size, as visibility: hidden does in a browser. */
+  const chat = async () => {
+    Element.prototype.getBoundingClientRect = function () {
+      const n = this.closest("[hidden]") ? 0 : 1;
+      return { x: 20 * n, y: 400 * n, left: 20 * n, top: 400 * n, width: 200 * n, height: 38 * n, right: 220 * n, bottom: 438 * n } as DOMRect;
+    };
+    const card = {
+      id: "k1", at: "2026-12-24T00:00:00Z", type: "call", call: "Q903", num: "903", live: true, version: "v903", question: "Paint fence 903?",
+      options: [{ letter: "a", text: "yes", rec: true, downside: null }, { letter: "b", text: "no", rec: false, downside: null }],
+      from: "demo-docs", status: "open", answer: null, stale: false, ageText: null,
+    };
+    const t = await start({}, {
+      decideChat: async () => ({ decide: "DECIDE", working: false, cursor: "s:1", older: null, reset: false, cards: [card], patches: [], rev: "1", sessionId: "s", source: null, asOf: null }) as never,
+    }, true);
+    await waitFor(() => expect(document.querySelector(".dc-option")).not.toBeNull());
+    await wait(STILL_MS + 200);
+    return { ...t, sent: () => t.wrote("putAnswer").map(([b]) => (b as PutAnswers).items.map((i) => i.id)) };
+  };
+  const under = () => document.querySelector(".home-chat")!.hasAttribute("inert");
+  const second = async () => {
+    await waitFor(() => expect(under()).toBe(false));
+    fireEvent.click(document.querySelector(".dc-option")!, { detail: 2 });
+    await wait(50);
+  };
+
+  test("the second click of a double-click on Cancel, on Answer 2 and on Close does not answer it; a click a moment later does", async () => {
+    const t = await chat();
+    const review = async () => {
+      for (const id of ["Q901", "Q902"]) fireEvent.click(screen.getByRole("checkbox", { name: `Tick ${id}` }));
+      fireEvent.click(screen.getByRole("button", { name: "Take their recs" }), { detail: 1 });
+      await wait(STILL_MS + 200);
+      expect(under()).toBe(true);
+    };
+    fireEvent.click(opener("Q901"), { detail: 1 });
+    await wait(STILL_MS + 200);
+    fireEvent.click(screen.getByRole("button", { name: /Close/ }), { detail: 1 });
+    await second();
+    expect(t.sent()).toEqual([]);
+    await wait(STILL_MS + 200);
+    await review();
+    fireEvent.click(screen.getByRole("button", { name: /^Cancel/ }), { detail: 1 });
+    await second();
+    expect(t.sent()).toEqual([]);
+    await wait(STILL_MS + 200);
+    fireEvent.click(screen.getByRole("button", { name: "Take their recs" }), { detail: 1 });
+    await wait(STILL_MS + 200);
+    fireEvent.click(document.querySelector(".batch-foot .btn-main")!, { detail: 1 });
+    await second();
+    expect(t.sent()).toEqual([["Q901", "Q902"]]);
+    await wait(STILL_MS + 200);
+    fireEvent.click(document.querySelector(".dc-option")!, { detail: 1 });
+    await waitFor(() => expect(t.sent()).toEqual([["Q901", "Q902"], ["Q903"]]));
+  }, 20000);
+});
+
+test("Undo while the answer is being typed: never called gone, since it may still turn out as not sent", async () => {
+  const t = await start({}, { undoAnswer: async () => ({ ok: true, undone: false, state: "sending" }) });
+  await openIt();
+  key("a");
+  await waitFor(() => expect(bar().textContent).toContain("Q901"));
+  key("u");
+  await waitFor(() => expect(bar().textContent).toContain("being typed right now"));
+  expect(bar().textContent).not.toContain("has gone");
+  expect(box().value).toBe("");
+  t.h.entries = t.h.entries.map((e) => ({ ...e, state: "not-sent" as const, leavesIn: null, reason: "DECIDE is busy." }));
+  await waitFor(() => expect(bar().textContent).toContain("DECIDE is busy."), { timeout: 5000 });
+}, 10000);
+
+test("a review closed while it is being sent: a refusal shows at the foot, and a review opened since then stays", async () => {
+  let end = { ok: (_: { entry: AnswerEntry }) => {}, no: (_: unknown) => {} };
+  await start({}, { putAnswer: () => new Promise((ok, no) => (end = { ok, no })) }, true);
+  const ask = () => fireEvent.click(screen.getByRole("button", { name: "Take their recs" }), { detail: 0 });
+  const go = async () => {
+    await wait(700); // a review that just opened does not take its Enter yet
+    fireEvent.click(document.querySelector(".batch-foot .btn-main")!, { detail: 0 });
+    await waitFor(() => expect(document.querySelector(".batch-foot .btn-main")!.textContent).toBe("Sending..."));
+  };
+  for (const id of ["Q901", "Q902"]) fireEvent.click(screen.getByRole("checkbox", { name: `Tick ${id}` }));
+  ask();
+  await go();
+  fireEvent.click(screen.getByRole("button", { name: /^Cancel/ }), { detail: 0 });
+  await act(async () => end.no(new ApiError(409, "not_in_a_batch", "Nothing was sent. Q901 is out of date.")));
+  await waitFor(() => expect(bar().textContent).toContain("Q901 is out of date"));
+  ask();
+  await go();
+  ask();
+  await act(async () => end.ok({ entry: { id: "e9", state: "waiting", typed: "x", leavesIn: 10, at: 0, stateAt: null, ago: 0, reason: null, unrecorded: false, items: [] } }));
+  await wait(50);
+  expect(document.querySelector(".item-batch")).not.toBeNull();
+}, 10000);
+
 test("Undo of an answer the hub had just refused to send does not say it has gone", async () => {
   await start({}, { undoAnswer: async () => ({ ok: true, undone: false, state: "not-sent" }) });
   await openIt();
@@ -377,13 +471,17 @@ describe("the page moved under the mouse", () => {
         await wait(50);
       }
     };
+    fireEvent.mouseDown(root, { button: 2 }); // its menu takes the mouseup
+    await roll();
+    fireEvent.click(go(), { detail: 1 });
+    await wait(STILL_MS + 200);
     fireEvent.touchMove(root);
     await roll();
     fireEvent.click(go(), { detail: 1 });
     await wait(STILL_MS + 200);
     await roll();
     fireEvent.click(go(), { detail: 1 });
-    expect(did).toEqual(["sent", "refused"]);
+    expect(did).toEqual(["refused", "sent", "refused"]);
   }, 10000);
 
   test("a held Enter presses a button once", () => {

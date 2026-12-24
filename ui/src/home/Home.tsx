@@ -44,7 +44,7 @@ import { errorNote } from "../compose/errorNote";
 import { dotState } from "../shell/status";
 import { BottomBar } from "./BottomBar";
 import { areaName, areaOf, filtering, matches, matchesSnoozed, NO_FILTER, sections, type Filter } from "./callFacts";
-import { askBatch, Batch, type BatchAsk } from "./centre/Batch";
+import { askBatch, Batch, type BatchAsk, batchTrouble } from "./centre/Batch";
 import { CHANGED_MS, type OpenCallKeys } from "./centre/OpenCall";
 import { isUnsure, surelyFailed } from "./centre/sends";
 import { changeWords, idsOf } from "./entryWords";
@@ -266,6 +266,8 @@ export function Home(p: HomeProps): JSX.Element {
       return next;
     });
   const [batch, setBatch] = useState<BatchAsk | null>(null);
+  const batchNow = useRef(batch);
+  batchNow.current = batch;
   const [asking, setAsking] = useState<{ ids: string[]; group?: { area: string; ids: string[] }; was?: SnoozedCall } | null>(null);
   const [keysOpen, setKeysOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(false); // phone width: the chat in place of the list
@@ -340,7 +342,11 @@ export function Home(p: HomeProps): JSX.Element {
         did({ entry: id });
         if (e?.items.length === 1) open(callKey(e.items[0]!.id), false);
       } else if (r.state === "not-sent") did({ text: `${e ? idsOf(e) : "It"}: nothing to undo, the hub had not sent it. Answered shows why.`, error: true });
-      else if (e) change(e);
+      else if (e && (r.state === "typed" || r.state === "recorded")) change(e);
+      else {
+        did({ entry: id }); // it may still turn out as not sent: the foot follows what the hub says
+        if (r.state === "sending") setHint("It is being typed right now, so it can't be taken back.");
+      }
     } catch (x) {
       const why = surelyFailed(x) ? "The hub did not take it back" : "The hub did not reply to Undo, so it may or may not be taken back";
       did({ text: `${why}. Answered shows what happened. ${errorNote(x)}`, error: true });
@@ -658,14 +664,19 @@ export function Home(p: HomeProps): JSX.Element {
                       setBatch(null);
                     }}
                     onAnswer={async (go) => {
+                      const here = () => batchNow.current?.no === batch.no;
                       try {
                         await toHub(go.map(({ call, letter }) => ({ id: call.id, letter, version: call.version!, sawStale: false })));
                       } catch (e) {
                         if (isUnsure(e) || !surelyFailed(e)) doubtAnswers(go);
+                        // Closed while it was being sent: nothing else on the page would say it.
+                        if (!here()) did({ text: `${go.map((g) => g.call.id).join(", ")}: ${batchTrouble(e)}`, error: true });
                         throw e;
                       }
-                      toList.current = true;
-                      setBatch(null);
+                      if (here()) {
+                        toList.current = true;
+                        setBatch(null);
+                      }
                       tick(go.map((g) => g.call.id), false);
                     }}
                   />

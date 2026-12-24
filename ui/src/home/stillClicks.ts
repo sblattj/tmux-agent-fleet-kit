@@ -23,7 +23,9 @@ interface Spot {
   movedAt: number;
 }
 
+/** null: nobody can see it. What another view covers is inert and keeps its size. */
 function place(el: Element): Omit<Spot, "movedAt"> | null {
+  if (el.closest("[inert]")) return null;
   const r = el.getBoundingClientRect();
   if (!r.width && !r.height) return null;
   let left = 0;
@@ -69,7 +71,7 @@ export function useStillClicks(root: RefObject<HTMLElement | null>, onRefused: (
     const goesOn = () => {
       if (dragging || performance.now() - scrolledAt.current < FLICK_MS) scrolled();
     };
-    const down = (e: Event) => (dragging = e.target instanceof Element && !e.target.closest("button, a, input, textarea, select, label"));
+    const down = (e: Event) => (dragging = (e as unknown as { button?: number }).button === 0 && e.target instanceof Element && !e.target.closest("button, a, input, textarea, select, label"));
     const up = () => (dragging = false);
     look();
     const t = setInterval(look, LOOK_MS);

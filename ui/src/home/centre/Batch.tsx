@@ -29,6 +29,10 @@ export const askBatch = (title: string, ids: string[], calls: Call[]): BatchAsk 
   return { no: ++asked, title, ids, seen };
 };
 
+/** What the hub said to a batch it did not take, or that it said nothing. */
+export const batchTrouble = (e: unknown): string =>
+  surelyFailed(e) && !isUnsure(e) ? errorNote(e) : `The hub did not reply, so these may or may not be on their way. Look at Answered on the right. (${errorNote(e)})`;
+
 export function Batch(p: {
   ask: BatchAsk;
   calls: Call[];
@@ -53,8 +57,7 @@ export function Batch(p: {
     try {
       await p.onAnswer(sent.map((g) => ({ call: g.call, letter: g.pick.letter })));
     } catch (e) {
-      const clear = surelyFailed(e) && !isUnsure(e);
-      setState({ busy: false, done: !clear, error: clear ? errorNote(e) : `The hub did not reply, so these may or may not be on their way. Look at Answered on the right. (${errorNote(e)})` });
+      setState({ busy: false, done: !surelyFailed(e) || isUnsure(e), error: batchTrouble(e) });
     }
   };
   return (
