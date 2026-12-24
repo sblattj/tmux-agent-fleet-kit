@@ -205,6 +205,8 @@ def card_lines(card, row, width):
     groups = [[clip(title, width)], wrap(asker_text, width, "  ", "  "), wrap(joined_text, width, "  ", "  "),
               wrap("Version: " + mesh.decision_version(row), width, "  ", "  "),
               wrap(card["question"] or "(question unavailable)", width, "  ", "  ")]
+    for note in mesh.recheck_notes(card):  # issue #1073: in the heading group, which a short screen never drops
+        groups[0] += wrap(note, width, "  ", "  ")
     for option in card["options"]:
         lead, text, rec, downside = option_parts(option)
         groups.append(wrap(text + rec + downside, width, lead, " " * columns(lead)))
@@ -278,7 +280,7 @@ def render(card, row, width, budget, bound=False):
         return [line for group in groups for line in group], True, False
     question = clip("  " + plain(card["question"] or "(question unavailable)"), width, keep_end=True)
     details = [line for group in groups[1:-max(1, len(card["options"])) - 1] for line in group]
-    spare = max(0, budget - len(card["options"]) - 2)
+    spare = max(0, budget - len(card["options"]) - 1 - len(groups[0]))
     lines = groups[0] + details[:spare] + [question]
     options, omitted = None, False
     if not card["options"]:
@@ -565,8 +567,11 @@ def show(width=None, receipt=False):
                     slots[index] = None
                     warnings.add(cid + " changed during its recheck. Redraw the queue.")
                 elif status.get("subjectCheck") == "unavailable" and "facts-changed" not in status["reasons"]:
-                    slots[index] = None
-                    warnings.add(cid + " could not be rechecked. Redraw the queue to retry.")
+                    if any(row["id"] == cid and mesh.not_rechecked(row) for row in current):  # #1073: only it can show
+                        warnings.add(cid + " could not be rechecked: it shows as it was last checked.")
+                    else:
+                        slots[index] = None
+                        warnings.add(cid + " could not be rechecked. Redraw the queue to retry.")
                 elif status["state"] == "stale":
                     failures[cid] = version
                     warnings.add(cid + " is out of date. Run fleet decisions ll for details.")

@@ -1799,7 +1799,7 @@ def _acts_outside(row):
 def _in_flight(x, now):
     """A send recorded as started a moment ago, in this or another process."""
     at = stale.parse_iso(x.get("at"))
-    return bool(at and (now - at).total_seconds() < 600)
+    return bool(at and now - at < stale.SEND_EXPIRES)
 
 
 def _change_sig(row, note=None):
@@ -1851,10 +1851,18 @@ def ask_held(refresh, now=None):
     pinned call that did not move. One group of lanes a pass and no waiting; the next pass takes the rest. Returns the
     lines to log."""
     now = now or stale.utcnow()
+    found, out = _plan_held(refresh, now)  # pins are read with no lock held, so no intake waits on them
     os.makedirs(decide_dir(), exist_ok=True)
     with open(os.path.join(decide_dir(), ".intake.lock"), "a+") as lk:  # not two at once, nor beside an intake
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
-        plan, out = _plan_held(refresh, now)
+        told, lp = _held_ledger(now)[1], _stale_paths()["pinged"]  # again: an intake may have told one meanwhile
+        plan = []
+        for asker, items in found:
+            items = [x for x in items if (x[0]["id"], asker, stale.due_iso(x[0])) not in told]
+            if items:
+                plan.append((asker, items))
+        stale.append_jsonl(lp, [{"at": mesh.now(), "id": row["id"], "recheckAfter": stale.due_iso(row), "to": asker,
+                                 "changed": sig, "sending": True} for asker, items in plan for row, _, sig in items])
     desk, lp = mesh.desk_name(), _stale_paths()["pinged"]
     for asker, items in plan:
         try:
@@ -1869,26 +1877,31 @@ def ask_held(refresh, now=None):
     return out
 
 
-def _plan_held(refresh, now):
-    lp = _stale_paths()["pinged"]
-    held, told, tries = set(), set(), {}
-    for x in stale.read_jsonl(lp):
+def _held_ledger(now):
+    """(asked, told, tries) by (call, asker, recheck time): a recheck was sent; the asker was told of a change; failed
+    reopens."""
+    asked, told, tries = set(), set(), {}
+    for x in stale.read_jsonl(_stale_paths()["pinged"]):
         if x.get("leftOut"):
             continue
         key = (x.get("id"), x.get("to"), x.get("recheckAfter"))
-        if x.get("held"):
-            held.add(key)
+        asked.add(key)
         if x.get("failed"):
             tries[key] = tries.get(key, 0) + 1
             told.discard(key)
         elif x.get("changed") and (not x.get("sending") or _in_flight(x, now)):
             told.add(key)
+    return asked, told, tries
+
+
+def _plan_held(refresh, now):
+    asked, told, tries = _held_ledger(now)
     by_asker, out, started = {}, [], time.monotonic()
     rows = [(row, asker) for row in mesh.decisions() if stale.is_open(row) for asker in mesh.not_rechecked(row, now)]
     random.shuffle(rows)  # a pin that can't be read never keeps the others waiting pass after pass
     for row, asker in rows:
         key = (row.get("id"), asker, stale.due_iso(row))
-        if key not in held or key in told or tries.get(key, 0) >= HELD_TRIES:
+        if key not in asked or key in told or tries.get(key, 0) >= HELD_TRIES:
             continue
         if asker not in by_asker and len(by_asker) >= _wave_size():
             continue
@@ -1907,10 +1920,7 @@ def _plan_held(refresh, now):
                 why = "moved: " + info
         if why:
             by_asker.setdefault(asker, []).append((row, why, why))
-    items = sorted(by_asker.items())
-    stale.append_jsonl(lp, [{"at": mesh.now(), "id": row["id"], "recheckAfter": stale.due_iso(row), "to": asker,
-                             "changed": sig, "sending": True} for asker, calls in items for row, _, sig in calls])
-    return items, out
+    return sorted(by_asker.items()), out
 
 
 # ---------------------------------------------------------------- role guard

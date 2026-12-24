@@ -4,9 +4,11 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import sys
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # run as test.test_recheck_parked too
 import test_recheck_batch as batch
 
 ago, DESK = batch.ago, batch.DESK
@@ -226,10 +228,65 @@ class Parked(unittest.TestCase):
     def watch_upkeep(self):
         self.watch.Engine(str(self.state), {})._held(self.stale.utcnow())
 
+    def test_the_two_card_screen_says_not_rechecked(self):
+        import fleet_calls_table
+        import fleet_decide_queue as queue
+        cid, = self.held_calls(1)
+        row = self.mesh.get_decision(cid)
+        groups = queue.card_lines(fleet_calls_table.call_entry(row), row, 100)
+        self.assertIn("not rechecked: %s is parked" % PARKED, "\n".join(groups[0]))
+
+    def test_a_held_call_with_an_unreadable_pin_stays_on_screen(self):
+        import contextlib
+        import io
+        import fleet_decide_queue as queue
+        cid, = self.held_calls(1, subject=PIN)
+        out = io.StringIO()
+        with mock.patch.object(self.stale, "read_subject", side_effect=RuntimeError("gh is down")), \
+                contextlib.redirect_stdout(out):
+            queue.show(width=100)
+        self.assertIn("Made-up question %s?" % cid, out.getvalue())
+
+    def test_an_interrupted_send_comes_back(self):
+        cid, = self.calls(1, PARKED)
+        row = self.mesh.get_decision(cid)
+        path = self.stale.ledger_paths(str(self.state))["pinged"]
+        base = {"id": cid, "recheckAfter": self.stale.due_iso(row), "to": PARKED, "sending": True}
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.stale.append_jsonl(path, [dict(base, at=ago(minutes=20))])
+        self.assertEqual(len(self.stale.recheck_again(path, self.stale.utcnow())), 1)
+        self.stale.append_jsonl(path, [dict(base, at=ago(minutes=1))])
+        self.assertEqual(self.stale.recheck_again(path, self.stale.utcnow()), {})
+
+    def test_a_lane_that_parked_after_it_was_asked_is_still_checked(self):
+        self.lanes(**{PARKED: "live"})
+        self.dec.intake(self.lines(self.calls(1, PARKED, subject=PIN)))
+        self.lanes(**{PARKED: "parked"})
+        with mock.patch.object(self.stale, "read_subject", return_value=dict(PIN, state="merged")):
+            self.watch_upkeep()
+        self.assertEqual(self.reopens(PARKED), 1)
+
+    def test_the_intake_lock_is_free_while_pins_are_read(self):
+        self.held_calls(1, subject=PIN)
+        free = []
+
+        def read(*a, **k):
+            with open(os.path.join(self.dec.decide_dir(), ".intake.lock"), "a+") as lk:
+                try:
+                    fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    free.append(True)
+                except BlockingIOError:
+                    free.append(False)
+            return dict(PIN)
+
+        with mock.patch.object(self.stale, "read_subject", side_effect=read):
+            self.watch_upkeep()
+        self.assertEqual(free, [True])
+
     # ------------------------------------------------------------ pause
 
     def test_nothing_is_reopened_while_paused(self):
-        (self.state / "pause.json").write_text(json.dumps({"at": ago(minutes=1), "by": "test"}))
+        (self.state / "pause.json").write_text(json.dumps({"at": ago(minutes=1), "since": ago(minutes=1), "by": "test"}))
         self.held_calls(2)
         self.dec.intake(self.lines(self.calls(1, "rq-other", start=50, urgent=True)))
         self.lanes(**{PARKED: "parked", "rq-other": "parked"})

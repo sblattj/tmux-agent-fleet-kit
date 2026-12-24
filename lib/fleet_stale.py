@@ -800,14 +800,22 @@ def recent(call, at, now):
     return until if until > now else None
 
 
+SEND_EXPIRES = datetime.timedelta(minutes=10)  # a send recorded as started and not finished by then never will
+
+
 def recheck_again(pinged_path, now):
     """{recheck_key: again} of the lines intake left out (an ask was still recent, or a send failed) whose `again` time
-    has come. WATCH writes a line once per due time, so without this the call would never be asked about."""
+    has come, and of sends that started and never finished (#1073: the process was stopped). WATCH writes a line once per
+    due time, so without this the call would never be asked about."""
     last = {}
     for r in read_jsonl(pinged_path):
         last[recheck_key(r)] = r
-    return {k: r["again"] for k, r in last.items()
-            if r.get("leftOut") and (parse_iso(r.get("again")) or now + datetime.timedelta(1)) <= now}
+    again = {k: r["again"] for k, r in last.items() if r.get("leftOut")}
+    for k, r in last.items():
+        at = parse_iso(r.get("at")) if r.get("sending") else None
+        if at:
+            again[k] = iso(at + SEND_EXPIRES)
+    return {k: v for k, v in again.items() if (parse_iso(v) or now + datetime.timedelta(1)) <= now}
 
 
 def stale_by_call(ledger_path, open_ids=None):
