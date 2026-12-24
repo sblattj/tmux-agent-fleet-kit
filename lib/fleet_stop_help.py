@@ -27,7 +27,8 @@ WANTS = [
      "Run `fleet pause`, close the lid once it says SAFE, run `fleet resume` when you are back. Nothing is closed. "
      "NOT SAFE names what still runs, and the fleet stays paused."),
     ("restart the computer, or shut it down for the night", ["fleet prepare-restart"],
-     "Run `fleet prepare-restart`, restart once it says READY, then `fleet restore`. If it says NOT SAFE, `fleet resume` goes back to work."),
+     "Run `fleet prepare-restart`, restart once it says READY, then `fleet restore`. On NOT SAFE: if nothing was closed, `fleet resume` goes back to work; if some was, run it "
+     "again, or `fleet restore`."),
     ("save tokens overnight with the computer left on", ["fleet night on"],
      "Run `fleet night on`, and `fleet night off` in the morning. Your own working lanes keep running."),
     ("stop the fleet from waking anyone, without closing anything", ["fleet pause"],
@@ -152,7 +153,8 @@ ROWS = [
          "own server",
          "no", "yes for the desks and workers it brings back, with the exceptions at the end",
          "the desks and workers it starts again are running",
-         "`fleet reopen NAME` for a lane it left down: only desks and workers with an active goal come back",
+         "if it stops half way: `fleet restore`, safe to run again. `fleet reopen NAME` for a lane left down: only desks "
+         "and workers with an active goal come back",
          "only you, from a terminal outside tmux"),
     _row("fleet relay stop", ("relay", "stop", "lib/fleet_relay_agent.py"),
          "the link to other fleets. Your lanes are not touched",
@@ -176,7 +178,8 @@ NOTES = [
     "A setting can park idle desks by itself: `[idle_park]` in roles.toml. It compacts first and a message wakes the "
     "desk again.",
     "While idle compaction (`[idle_compact]` in roles.toml, off by default) is compacting a session, `stop`, `park`, "
-    "`reopen`, `forget` and `retire` of it are refused. Run the command again a few minutes later.",
+    "`reopen`, `forget` and `retire` of it are refused, and `night on`, `desks off` and `cleanup --apply` may leave it "
+    "up. This can last ten minutes or more. Then run the command again; for `night on`, run `night off` first.",
 ]
 
 # `fleet` words that stop and quiet nothing. A new word that does belongs in ROWS.

@@ -1120,7 +1120,7 @@ A lane is one agent session doing a piece of work; a desk is a standing session 
 | I want to ... | Do this |
 |---|---|
 | close the laptop for a while | Run `fleet pause`, close the lid once it says SAFE, run `fleet resume` when you are back. Nothing is closed. NOT SAFE names what still runs, and the fleet stays paused. |
-| restart the computer, or shut it down for the night | Run `fleet prepare-restart`, restart once it says READY, then `fleet restore`. If it says NOT SAFE, `fleet resume` goes back to work. |
+| restart the computer, or shut it down for the night | Run `fleet prepare-restart`, restart once it says READY, then `fleet restore`. On NOT SAFE: if nothing was closed, `fleet resume` goes back to work; if some was, run it again, or `fleet restore`. |
 | save tokens overnight with the computer left on | Run `fleet night on`, and `fleet night off` in the morning. Your own working lanes keep running. |
 | stop the fleet from waking anyone, without closing anything | Run `fleet pause`. `fleet resume` ends it. A session's own timer, background command or goal may still start a turn. |
 | stop one lane now | Run `fleet stop fix-login`. `fleet reopen fix-login` brings it back. A message to it brings it back too. |
@@ -1145,13 +1145,13 @@ A lane is one agent session doing a piece of work; a desk is a standing session 
 | `fleet acp NAME stop` | the agent of an ACP lane only (no tmux pane); its side runs stay | no | yes, with the exceptions at the end | a message to it; `fleet restore` if its goal is still active | `fleet reopen NAME` | you or ROUTE |
 | `fleet desks restart DESK` | one desk, once it is idle, and starts it again | no | yes | it is running again | nothing to undo; if it fails: `fleet desks up --only DESK --resume` | that desk itself, ROUTE or you |
 | `fleet tmux-socket restart --apply` | the whole tmux server, with every lane and desk on it, then brings them back | no | mostly: under cost mode, or a PR list lane, one may start fresh | messages wait while it runs | if it stops half way: run the `fleet restore` line in the rollback note it names. Plain `fleet restore` brings back only desks and workers with an active goal; for others use `fleet reopen NAME` | only you, from a terminal outside tmux |
-| `fleet tmux-socket move --apply` | an older fleet's whole tmux server (tmux's default one), with every pane on it, then starts the fleet on its own server | no | yes for the desks and workers it brings back, with the exceptions at the end | the desks and workers it starts again are running | `fleet reopen NAME` for a lane it left down: only desks and workers with an active goal come back | only you, from a terminal outside tmux |
+| `fleet tmux-socket move --apply` | an older fleet's whole tmux server (tmux's default one), with every pane on it, then starts the fleet on its own server | no | yes for the desks and workers it brings back, with the exceptions at the end | the desks and workers it starts again are running | if it stops half way: `fleet restore`, safe to run again. `fleet reopen NAME` for a lane left down: only desks and workers with an active goal come back | only you, from a terminal outside tmux |
 | `fleet relay stop` | the link to other fleets. Your lanes are not touched | no | yes | everything on this computer | `fleet relay start` | any session, or you |
 | `fleet login-start off` | nothing: the fleet no longer starts when you sign in. macOS only; on Windows it still starts | no | yes | what already runs | `fleet login-start on` | you or ROUTE |
 
 Conversations kept, the exceptions: with cost mode on, a Claude lane over 120k tokens reopens fresh from its handoff, unless it is a worker with an active goal. A shared PR list lane (prs-authored, prs-reviewed) may start fresh even with cost mode off. A desktop lane never reopens. A lane with no session id needs `fleet reopen NAME --fresh`. Over the daily spend cap, reopen needs `--yes`.
 A setting can park idle desks by itself: `[idle_park]` in roles.toml. It compacts first and a message wakes the desk again.
-While idle compaction (`[idle_compact]` in roles.toml, off by default) is compacting a session, `stop`, `park`, `reopen`, `forget` and `retire` of it are refused. Run the command again a few minutes later.
+While idle compaction (`[idle_compact]` in roles.toml, off by default) is compacting a session, `stop`, `park`, `reopen`, `forget` and `retire` of it are refused, and `night on`, `desks off` and `cleanup --apply` may leave it up. This can last ten minutes or more. Then run the command again; for `night on`, run `night off` first.
 
 <!-- fleet help stopping: end -->
 
