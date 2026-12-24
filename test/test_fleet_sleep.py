@@ -408,7 +408,7 @@ class Desks(Sleep):
         at = {n: self.record()["lanes"][n]["at"] for n in done}
         self.assertEqual(["zz-lane", "DECIDE", "ROUTE"], sorted(at, key=at.get))
         self.assertEqual("ROUTE", self.record()["by"])
-        rec = {"lanes": dict.fromkeys(("DECIDE", "ROUTE", "a", "b"))}
+        rec = {"lanes": {n: {"state": "todo"} for n in ("DECIDE", "ROUTE", "a", "b")}}
         self.assertEqual((["a", "b"], ["ROUTE", "DECIDE"]), fs.order(rec, None))
         self.assertEqual((["b"], ["ROUTE", "DECIDE", "a"]), fs.order(rec, "a"))
 
