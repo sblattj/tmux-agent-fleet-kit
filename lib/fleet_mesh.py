@@ -4640,10 +4640,24 @@ def _refused_since(sid, t):
     return False
 
 
+def _resume_rows(to, after):
+    """The lines of `fleet resume` in the inbox of `to` past that many lines, read ones included."""
+    out = []
+    for ln in _read_lines(_inbox_path(to))[after:]:
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and rec.get("from") == "fleet" and str(rec.get("text") or "").startswith(RESUMED):
+            out.append(rec)
+    return out
+
+
 def owed_now(to, entry):
     """Issue #902: (marker, None) while a re-arm is still owed to the lane, else (None, why), with the record dropped.
     It ends when its wait does (marker gone, or the lane went to GOAL WAIT again), when the lane was parked or retired
-    after the message, and when the goal went on or a new one was set meanwhile (the marker is stale then and goes)."""
+    after the message, and when the goal went on or a new one was set meanwhile (the marker is stale then and goes).
+    Issue #1075: a newer wait for `fleet resume` does not end it while that resume's line is in the inbox, read or not."""
     rec = read_owed(to)
     if not rec:
         return None, "nothing is owed"
@@ -4654,7 +4668,10 @@ def owed_now(to, entry):
         # a later wait is on purpose once the lane has read what came: a message still unread (a native copy counts
         # as read), from this record's on, that unblocks the new wait too carries over once (fleet_limit_resume's
         # rule); one after the wait leaves its own record, see maybe_rearm
-        if any(rearm_reason(r.get("from"), r.get("text"), marker) for r in unread_asks(to, rec.get("seen") or 0)):
+        asks = unread_asks(to, rec.get("seen") or 0)
+        if marker.get("resume"):  # issue #1075: a wait for a resume that has already come is stale, read or not
+            asks += _resume_rows(to, rec.get("seen") or 0)
+        if any(rearm_reason(r.get("from"), r.get("text"), marker) for r in asks):
             write_owed(to, entry, marker)
             return marker, None
         why = "the lane went to GOAL WAIT again"

@@ -342,8 +342,11 @@ def guest(phase, run):
                 print("---- %s: %s" % (f, e))
         d = os.path.join(STATE, "goal-wait")
         for f in sorted(os.listdir(d) if os.path.isdir(d) else []):
-            with open(os.path.join(d, f), errors="replace") as src:
-                print("---- goal-wait/%s\n%s" % (f, src.read()[:2000]))
+            try:
+                with open(os.path.join(d, f), errors="replace") as src:
+                    print("---- goal-wait/%s\n%s" % (f, src.read()[:2000]))
+            except OSError as e:  # a running re-arm may remove it between the listing and the read
+                print("---- goal-wait/%s: %s" % (f, e))
     print("%s %s: %d FAIL" % (phase, run, len(FAILS)))
     return 1 if FAILS else 0
 

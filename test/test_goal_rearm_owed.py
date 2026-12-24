@@ -303,6 +303,54 @@ class NotOwedAnyMore(OwedBase):
             json.dump(d, f)
         self.check_dropped("the lane went to GOAL WAIT again")
 
+    def wait_for_resume(self):
+        """The lane, still reading the pause, goes to GOAL WAIT for `fleet resume` again."""
+        self.wait_again("R1")
+        path = mesh.goal_wait_path("lane")
+        with open(path) as f:
+            d = json.load(f)
+        d.update(holds={"R1": "ROUTE"}, resume=True)  # what fleet-goal writes for a hold that says "fleet resume"
+        with open(path, "w") as f:
+            json.dump(d, f)
+
+    def test_a_wait_for_a_resume_that_already_came_stays_owed_though_read(self):  # issue #1075, seen live
+        self.wait_for_resume()  # as it was live: it waits on the resume, whose line then opens the record
+        mesh.drop_owed("lane")
+        self.message(mesh.RESUMED + ": carry on where you stopped", frm="fleet")
+        self.wait_for_resume()  # written before it read that line, which it then reads
+        self.read_all()
+        self.assertEqual(len(mesh.rearm_tick_lines()), 1)
+        self.assertEqual(mesh.goal_rearm("lane", owed=True), "re-armed: Goal set in lane")
+        self.assertEqual(len(self.typed_goals()), 1)
+
+    def test_a_wait_for_a_resume_still_to_come_is_left_alone(self):  # the control: no resume has been sent
+        self.read_all()
+        self.wait_for_resume()
+        self.check_dropped("the lane went to GOAL WAIT again")
+
+    def test_one_resume_line_carries_over_once(self):
+        self.message(mesh.RESUMED + ": carry on where you stopped", frm="fleet")
+        self.wait_for_resume()
+        self.read_all()
+        self.assertEqual(len(mesh.rearm_tick_lines()), 1)
+        self.wait_for_resume()
+        self.check_dropped("the lane went to GOAL WAIT again")
+
+    def test_a_resume_line_from_before_the_record_does_not_count(self):
+        mesh.drop_owed("lane")
+        self.message(mesh.RESUMED + ": carry on where you stopped", frm="fleet")
+        self.read_all()
+        self.message("more on Q7", frm="PEER")  # that resume was dealt with; this line opens a new record
+        self.assertTrue(self.owed())
+        self.wait_for_resume()
+        self.check_dropped("the lane went to GOAL WAIT again")
+
+    def test_a_read_resume_line_does_not_revive_another_wait(self):
+        self.message(mesh.RESUMED + ": carry on where you stopped", frm="fleet")
+        self.read_all()
+        self.wait_again("Q8")
+        self.check_dropped("the lane went to GOAL WAIT again")
+
     def test_a_record_that_cannot_be_read_is_said(self):
         open(mesh.owed_path("lane"), "w").close()
         lines = mesh.rearm_tick_lines()
