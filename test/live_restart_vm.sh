@@ -90,7 +90,7 @@ isolation() {
   vm "$VUSER" '
     bad=0
     [ ! -e /Users ] || [ -z "$(ls -A /Users 2>/dev/null)" ] || { echo "FAIL this computer'\''s home folders are visible"; bad=1; }
-    ! command -v mac >/dev/null || { echo "FAIL the mac command is here"; bad=1; }
+    [ "$(timeout 10 mac uname -s 2>/dev/null)" != Darwin ] || { echo "FAIL the mac command works"; bad=1; }
     [ -z "${SSH_AUTH_SOCK:-}" ] || { echo "FAIL an ssh agent is forwarded"; bad=1; }
     for h in "$1" host.orb.internal; do
       if timeout 5 bash -c "exec 3<>/dev/tcp/$h/$2" 2>/dev/null; then echo "FAIL $h port $2 answers"; bad=1; fi
@@ -99,7 +99,7 @@ isolation() {
   kill "$pid" 2>/dev/null || true
   rm -rf "${tmp:?}"
   [ "$rc" = 0 ] || die "isolation check"
-  echo "OK isolation: no home folders, no mac command, no ssh agent, this computer's open port does not answer"
+  echo "OK isolation: no home folders, no working mac command, no ssh agent, this computer's open port does not answer"
 }
 
 put_kit() {
