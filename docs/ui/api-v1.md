@@ -312,22 +312,23 @@ repeat of the same click one answer. `sawStale: true` says the page showed the c
 | `sending` | being typed now |
 | `typed` | in DECIDE's chat, not recorded yet; `unrecorded` is true after two minutes of that |
 | `recorded` | DECIDE closed the call; `recorded` on the item is what it wrote down |
-| `not-sent` | nothing was typed; `reason` says why. The hub never tries again by itself |
+| `not-sent` | nothing was sent and nothing is left in DECIDE's box; `reason` says why. The hub never tries again by itself |
 | `unsure` | it may have arrived; `reason` says so. Never typed again by itself |
 | `settled` | the human looked, and the call can be answered again |
 
-At the end of the wait the hub looks at the call again. One that closed, was snoozed, changed, went out of date or became
-urgent meanwhile is `not-sent`, and so is an answer whose hub was off for more than an hour.
+At the end of the wait the hub looks at the call again. One that closed, was snoozed, changed, went out of date, was
+joined with another call or became urgent meanwhile is `not-sent`, and so is an answer whose hub was off for more than an hour.
 
-Refused with nothing booked: `400 bad_body`, `bad_letter`; `404 no_call`; `409 stale_version`, `already_answered`,
+Refused with nothing booked: `400 bad_body`, `bad_letter`, `empty`, `too_long`, `bad_text` (a character that can't be
+typed); `404 no_call`; `409 key_used` (the same key for another answer); `409 stale_version`, `already_answered`,
 `send_call`, `out_of_date` (without `sawStale`), `facts_changed`, and `not_in_a_batch`, whose `detail` names each call and
-why. A batch takes only the recommended letter of calls whose `facts.alone` is null. `500 ledger_unreadable` when the hub
-can't read its list; it types nothing then.
+why. A batch takes only the recommended letter of calls whose `facts.alone` is null. `500 ledger_failed` when the hub
+can't save the answer, `500 ledger_unreadable` when it can't read its list; it types nothing then.
 
 | Route | Answer |
 |---|---|
-| `GET /api/v1/answers` | `{"wait": 10, "entries": [...]}`, newest first; finished ones stay a day |
-| `POST /api/v1/answers/<id>/undo` | `{"ok", "undone", "state"}`; `undone` is false once it is being typed |
+| `GET /api/v1/answers` | `{"wait": 10, "entries": [...]}`, newest first; finished ones stay a day or longer, until the next answer is booked |
+| `POST /api/v1/answers/<id>/undo` | `{"ok", "undone", "state"}`; `undone` is true only for an answer that was stopped, false for one that left or ended otherwise |
 | `POST /api/v1/answers/<id>/settle` | `{"entry"}`: the human's word that an `unsure` or `unrecorded` answer did not arrive, or that a `not-sent` one was read; else `409 not_settled` |
 
 ## DECIDE chat

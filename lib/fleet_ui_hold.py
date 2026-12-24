@@ -6,7 +6,7 @@
   settle(ctx, id)      POST /answers/<id>/settle: the human looked, it did not arrive; the call can be answered again.
   entries(ctx)         GET /answers: what waits, what went and what did not.
   step(ctx)            sends what is due and notes what DECIDE recorded. loop() runs it in the hub.
-  recover(ctx)         a hub starts: an answer whose hub died while typing it is `unsure`, never typed again by itself.
+  recover(ctx)         an answer whose hub died while typing it is `unsure`, never typed again by itself.
   claim, close         fleet_ui_calls.answer, which types at once, books its answers here too.
 
 States: waiting -> sending -> typed -> recorded; or undone, not-sent (with the reason), unsure, settled. One ledger file
@@ -23,6 +23,7 @@ import os
 import secrets
 import sys
 import time
+import unicodedata
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
@@ -35,6 +36,7 @@ STUBS = ()
 WAIT = 10  # seconds an answer stays in the hub
 LATE = 3600  # an answer whose hub was off this long after its time does not leave on its own any more
 UNRECORDED = 120  # typed this long ago and still open: the page says so and offers settle()
+MAX_TEXT = 32 * 1024  # fleet_ui_input's own limit, said before the wait instead of after it
 KEEP = 24 * 3600  # how long a finished answer stays listed
 MAX_ITEMS = 60
 FILE = "ui-answers.json"
@@ -90,6 +92,13 @@ def _ledger(ctx):
         yield rows
         if json.dumps(rows) != before:
             ctx.mesh._atomic_write(path(ctx), json.dumps({"entries": rows}, indent=1) + "\n", private=True)
+            folder = os.open(ctx.state, os.O_RDONLY)  # so a power cut can't bring an undone answer back
+            try:
+                os.fsync(folder)
+            except OSError:
+                pass  # not every file system can; the file itself is synced
+            finally:
+                os.close(folder)
 
 
 @contextlib.contextmanager
@@ -99,6 +108,9 @@ def _ledger_or_500(ctx):
             yield rows
     except Unreadable as e:
         raise _error(500, "ledger_unreadable", str(e))
+    except OSError as e:
+        raise _error(500, "ledger_failed", "The hub can't save its list of waiting answers (%s), so nothing changed."
+                     % (e.strerror or e))
 
 
 def _clock(now):
@@ -181,6 +193,13 @@ def _asked(body):
     return key, items
 
 
+def _same(entry, items):
+    """Is this the same request again, not another one under the same key?"""
+    norm = lambda i: (i["id"], i["version"], (i.get("letter") or "").strip().lower(),  # noqa: E731
+                      "" if (i.get("letter") or "").strip() else " ".join((i.get("text") or "").split()))
+    return [norm(i) for i in entry["items"]] == [norm(i) for i in items]
+
+
 def _batch_faults(ctx, items, rows):
     """[(id, why)] for the calls that may not go in a batch."""
     out, seen = [], set()
@@ -194,7 +213,7 @@ def _batch_faults(ctx, items, rows):
         if joined:
             out.append((cid, "is answered together with %s" % sorted(joined)[0]))
         elif row and row.get("status") == "open":
-            why = ui_calls.alone_why(ctx, row)
+            why = ui_calls.alone_why(ctx, row, rows)
             if not why and (i.get("text") or not i.get("letter")):
                 why = "takes only the recommended answer in a batch, not your own words"
             if not why and i["letter"].strip().lower() != ui_calls.recommended(row):
@@ -208,6 +227,9 @@ def _item(ctx, i, row, now_utc):
     """What the ledger keeps of one answer: what is typed, and what was true of the call at the click."""
     typed = ui_calls._typed(_api(), ctx, row, i["id"], i.get("letter"), i.get("text"), i["version"])
     letter = (i.get("letter") or "").strip().lower() or None
+    if not letter and any(unicodedata.category(c) == "Cc" for c in typed):
+        raise _error(400, "bad_text", "Your words for %s hold a character that can't be typed. Nothing was sent."
+                     % i["id"])
     says = next((o["text"] for o in ui_calls._options(row)[1] if o["letter"] == letter), None)
     return {"id": i["id"], "letter": letter, "text": None if letter else " ".join((i.get("text") or "").split()),
             "says": says, "summary": ctx.mesh.call_summary(row), "version": i["version"], "typed": typed,
@@ -252,10 +274,14 @@ def put(ctx, body, now=None):
             _prune(ledger, now)
             again = next((e for e in ledger if e.get("key") == key), None)
             if again:
+                if not _same(again, items):
+                    raise _error(409, "key_used", "Another answer has this key already. Nothing was sent.")
                 return again
             _refuse_taken(ledger, items)
             e = _new(_checked(ctx, items, ui_calls._latest(rows)), key, "waiting", now, WAIT)
             _refuse_taken(ledger, e["items"])  # once more with what the store says about joined calls
+            if len(e["typed"]) > MAX_TEXT:
+                raise _error(400, "too_long", "That is over %d characters. Nothing was sent." % MAX_TEXT)
             ledger.append(e)
             return e
     return 200, {"entry": _shown(ctx.mesh._with_decisions(book, write=False, path=ctx.path("decisions.jsonl")), now)}
@@ -312,23 +338,32 @@ def type_booked(ctx, eid, send, now=None):
     try:
         out = send()
     except _api().ApiError as e:
-        if e.code in NOTHING_TYPED:
-            close(ctx, eid, "not-sent", e.detail, now)
+        if e.code in NOTHING_TYPED and not e.left:
+            _note(ctx, eid, "not-sent", e.detail, now)
         else:
-            close(ctx, eid, "unsure", "%s. %s" % (e.detail.rstrip("."), LOOK), now)
+            _note(ctx, eid, "unsure", "%s. %s" % (e.detail.rstrip("."), LOOK), now)
         raise
     except Exception as e:  # never BaseException: a hub that is killed here leaves `sending` for recover()
-        close(ctx, eid, "unsure", "Typing it failed (%s). %s" % (type(e).__name__, LOOK), now)
+        _note(ctx, eid, "unsure", "Typing it failed (%s). %s" % (type(e).__name__, LOOK), now)
         raise
-    close(ctx, eid, "typed", None, now)
+    _note(ctx, eid, "typed", None, now)
     return out
+
+
+def _note(ctx, eid, state, reason, now):
+    """close(), but a ledger that can't be written now never hides how the typing itself ended: the entry stays
+    `sending` and recover() makes it `unsure` on the hub's next turn."""
+    try:
+        close(ctx, eid, state, reason, now)
+    except _api().ApiError as e:
+        ctx.mesh.log("ui answers: %s ended %s, not noted: %s" % (eid, state, e.detail))
 
 
 def close(ctx, eid, state, reason, now=None):
     now = _clock(now)
     with _ledger_or_500(ctx) as ledger:
         e = _find(ledger, eid)
-        if e["state"] in ("sending", "unsure"):  # unsure: another hub that started meanwhile took this one for dead
+        if e["state"] == "sending":
             _set(e, state, now, reason)
 
 
@@ -347,12 +382,14 @@ def _held_back(ctx, e, rows, now):
             why = "was snoozed" if row and row.get("status") == "tabled" else "was closed or answered elsewhere"
         elif ctx.mesh.decision_version(row) != i["version"] or stale.facts_changed(row, ctx.state):
             why = "changed"
+        elif set(row.get("joinedWith") or []) - set(i["joined"]):
+            why = "was joined with another call"
         elif stale.age_info(row, now_utc)["stale"] and not i["stale"]:
             why = "went out of date"
         elif ui_calls.urgent_why(row, now_utc) and not i["urgent"]:
             why = "became urgent"
         elif len(e["items"]) > 1:
-            why = ui_calls.alone_why(ctx, row)
+            why = ui_calls.alone_why(ctx, row, rows)
         if why:
             return "%s %s while the answer waited. Nothing was sent; read it again." % (i["id"], why)
     return None
@@ -387,14 +424,14 @@ def _note_recorded(ctx, now):
             left = []
             for i in e["items"]:
                 row = rows.get(i["id"])
-                if row is not None and row.get("status") in ("open", "tabled"):
+                if row is None or row.get("status") in ("open", "tabled"):  # None: unknown, never "recorded"
                     left.append((i, row))
                 else:
-                    i["recorded"] = str((row or {}).get("answer") or (row or {}).get("status") or "closed")
+                    i["recorded"] = str(row.get("answer") or row.get("status") or "closed")
             if not left:
                 _set(e, "recorded", now)
             elif e["state"] == "typed":
-                moved = [i["id"] for i, row in left if ctx.mesh.decision_version(row) != i["version"]]
+                moved = [i["id"] for i, row in left if row and ctx.mesh.decision_version(row) != i["version"]]
                 if moved:
                     _set(e, "unsure", now, "%s changed before DECIDE recorded the answer. %s" % (", ".join(moved), LOOK))
 
@@ -404,6 +441,13 @@ def step(ctx, now=None):
     now = _clock(now)
     try:
         rows = _read(ctx)
+        if any(e["state"] == "sending" for e in rows):
+            recover(ctx, now)
+        if any(_clock_set_back(e, now) for e in rows):
+            with _ledger(ctx) as ledger:
+                for e in ledger:
+                    if _clock_set_back(e, now):
+                        e["leaveAt"] = now + WAIT
         for e in rows:
             if e["state"] == "waiting" and e["leaveAt"] <= now:
                 _leave(ctx, e["id"], now)
@@ -413,21 +457,27 @@ def step(ctx, now=None):
         return
 
 
+def _clock_set_back(e, now):
+    return e["state"] == "waiting" and e["leaveAt"] - now > WAIT + 1
+
+
 def recover(ctx, now=None):
+    """An answer that is `sending` while nobody types: its hub stopped, or could not write down how it ended. Whoever
+    types holds the store's lock from `sending` to the end, so once this has that lock, no one does."""
     now = _clock(now)
-    try:
+
+    def go(_rows):
         with _ledger(ctx) as ledger:
             for e in ledger:
                 if e["state"] == "sending":
-                    _set(e, "unsure", now, "The hub stopped while it typed this answer, so it may have arrived. " + LOOK)
-    except Unreadable as e:
-        ctx.mesh.log("ui answers: %s" % e)
+                    _set(e, "unsure", now, "The hub lost track while it typed this answer, so it may have arrived. "
+                         + LOOK)
+    ctx.mesh._with_decisions(go, write=False, path=ctx.path("decisions.jsonl"))
 
 
 def loop(stop, ctx=None, every=1.0):
     """The hub's thread, until `stop` is set."""
     ctx = ctx or _api().Ctx()
-    recover(ctx)
     while not stop.wait(every):
         try:
             step(ctx)

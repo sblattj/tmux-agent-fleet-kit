@@ -53,6 +53,8 @@ _NAME = r"(%s)" % fleet_names.LANE_NAME_RX  # #737: every lane the launcher take
 
 
 class ApiError(Exception):
+    left = False  # True when text this request typed may still stand in the lane's input box (#1078)
+
     def __init__(self, status, code, detail=""):
         Exception.__init__(self, detail or code)
         self.status, self.code, self.detail = status, code, detail

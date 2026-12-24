@@ -127,9 +127,30 @@ def picks(row):
     return got["rec"], got["deskRec"]
 
 
-def alone_why(ctx, row):
-    """Why this call can't go in a batch, or None. The page and the hub's check (fleet_ui_hold) both ask here (#1078)."""
-    import fleet_calls_table
+def posting(row):
+    """The letters whose pick posts or changes something outside the fleet: the pick path's own test on each option
+    the card shows, those written in the question too, and on what its impact line says (fleet_calls_table recPosts)."""
+    import fleet_decisions
+    import fleet_mesh
+    import fleet_stale
+    test = fleet_stale.option_irreversible
+    return [o["letter"] for o in fleet_mesh.option_list({"options": fleet_decisions.question_options(row)[1]})
+            if test(o, row) or (o.get("impact") and not isinstance(o.get("irreversible"), bool)
+                                and test({"text": o["impact"]}))]
+
+
+def alone_why(ctx, row, rows=None):
+    """Why this call can't go in a batch, or None. The page and the hub's check (fleet_ui_hold) both ask here (#1078).
+    `rows`, the store's rows by id: a joined call takes the same answer, so it has to be fit for a batch as well."""
+    why = _alone(ctx, row)
+    for other in row.get("joinedWith") or [] if rows is not None and not why else []:
+        partner = rows.get(other)
+        if partner and partner.get("status") == "open" and _alone(ctx, partner):
+            return "is answered together with %s, which %s" % (other, _alone(ctx, partner))
+    return why
+
+
+def _alone(ctx, row):
     import fleet_stale
     if ctx.mesh.is_send_call(row):
         return "sends a draft, which only send NUMBER in DECIDE does"
@@ -139,7 +160,7 @@ def alone_why(ctx, row):
         return "is out of date"
     if fleet_stale.facts_changed(row, ctx.state):
         return "has facts that changed"
-    if fleet_calls_table.lc_posts(row) or row.get("subject"):
+    if posting(row) or row.get("subject") or row.get("external") is True:
         return "can post outside the fleet"
     if ctx.mesh.unchecked_claims(row):
         return "has claims nobody checked"
@@ -168,14 +189,11 @@ def _waiting_lanes(ctx, rows):
     return {cid: sorted(set(names)) for cid, names in out.items()}
 
 
-def _facts(ctx, row, lanes):
+def _facts(ctx, row, lanes, rows):
     """What the side list says about a call, by the desk's own rules (#1078)."""
-    import fleet_mesh
-    import fleet_stale
     asker, desk = picks(row)
-    raw = fleet_mesh.option_list(row)
-    return {"now": urgent_why(row), "alone": alone_why(ctx, row), "send": bool(ctx.mesh.is_send_call(row)),
-            "posts": [o["letter"] for o in raw if fleet_stale.option_irreversible(o, row)],
+    return {"now": urgent_why(row), "alone": alone_why(ctx, row, rows), "send": bool(ctx.mesh.is_send_call(row)),
+            "posts": posting(row),
             "unchecked": [_clean(t) for t in ctx.mesh.unchecked_claims(row)], "lanes": lanes.get(row["id"]) or [],
             "askerRec": asker, "deskRec": desk, "deskWhy": _clean((row.get("policy") or {}).get("note")) or None,
             "joinedWith": list(row.get("joinedWith") or [])}
@@ -209,9 +227,10 @@ def _labelled(ctx, rows):
     """The cards of the open `rows`, each with its label (#1052): the shared one, null when it can't be made. Listing
     them counts no showing; the client reports what was on screen (POST /decide/api/shown)."""
     import fleet_call_shown
-    labels = fleet_call_shown.labels(rows, ctx.mesh.decisions(path=ctx.path("decisions.jsonl")))
+    stored = ctx.mesh.decisions(path=ctx.path("decisions.jsonl"))
+    labels, latest = fleet_call_shown.labels(rows, stored), _latest(stored)
     lanes = _waiting_lanes(ctx, rows)
-    return [dict(_card(r), callLabel=labels.get(r["id"]), facts=_facts(ctx, r, lanes)) for r in rows]
+    return [dict(_card(r), callLabel=labels.get(r["id"]), facts=_facts(ctx, r, lanes, latest)) for r in rows]
 
 
 def calls(ctx):
@@ -235,7 +254,8 @@ def answer(ctx, cid, letter, text, version=None):
 
     version is the one on the card the human clicked (#989). A call that changed or closed since is a 409 stale_version
     and nothing is typed. The check and the typing run under the store's lock, so no writer can change the call between
-    them. Without a version (an older client) only the id and the letter are checked, as before. A version that was
+    them (and fleet_ui_hold.recover knows that nobody types while it holds that lock). Without a version (an older
+    client) only the id and the letter are checked, as before. A version that was
     answered already, here or through the wait (fleet_ui_hold, #1078), is a 409 already_answered."""
     api = _api()
     if version is not None and (not isinstance(version, str) or not version):
@@ -257,8 +277,6 @@ def answer(ctx, cid, letter, text, version=None):
             ctx, booked, lambda: fleet_ui_input.type_input(ctx, decide_desk(ctx), typed, True))
         return status, dict(out or {}, typed=typed)
 
-    if version is None:
-        return type_now(ctx.mesh.decisions(path=path))
     return ctx.mesh._with_decisions(type_now, write=False, path=path)
 
 

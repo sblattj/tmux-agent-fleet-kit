@@ -166,6 +166,13 @@ def _readback(ctx, pane, want):
         time.sleep(0.05)
 
 
+def _maybe_left(why, left=True):
+    """A 409 busy for text that was not sent. `left`: some of it may still stand in the box, where an Enter sends it."""
+    e = ApiError(409, "busy", why)
+    e.left = left
+    return e
+
+
 def _type_pieces(ctx, name, pane, text, submit, cli, blobs=()):
     """type_input for a Claude or Codex pane, under its lock: the text in small checked pieces (#998, #1001), after the
     pictures (#1018), whose files go away again when the message surely was not sent."""
@@ -186,7 +193,7 @@ def _type_pieces(ctx, name, pane, text, submit, cli, blobs=()):
         gone = True
         raise ApiError(409, "unsure", str(e))
     except fleet_claude_box.NotSent as e:
-        raise ApiError(409, "busy", str(e))
+        raise _maybe_left(str(e), e.left)
     finally:
         if not gone:
             fleet_images.drop(paths)
@@ -252,12 +259,12 @@ def type_input(ctx, name, text, submit, images=None):
                 return 200, {"ok": True, "detail": "typed"}
             if got is None or (m._squash(got) and not m._ours(got, want)):
                 # the box holds something we did not type: a human key landed at the same moment. Leave it be.
-                raise ApiError(409, "busy", "typed, but %s's input then read %r, not the text alone; Enter not sent"
-                               % (name, (got or "")[:80]))
+                raise _maybe_left("typed, but %s's input then read %r, not the text alone; Enter not sent"
+                                  % (name, (got or "")[:80]))
             m.log("ui input %s: attempt %d left %r in the input (keys eaten); clearing it" % (pane, attempt, got))
             if not m._clear_ours(pane, want):
-                raise ApiError(409, "busy", "typed, but %s's input read %r and could not be cleared; Enter not sent"
-                               % (name, (got or "")[:80]))
+                raise _maybe_left("typed, but %s's input read %r and could not be cleared; Enter not sent"
+                                  % (name, (got or "")[:80]))
     raise ApiError(409, "busy", "%s's input ate part of the text %d times; input cleared, nothing sent" % (name, TRIES))
 
 

@@ -28,14 +28,14 @@ class Case(UiCase):
     def setUp(self):
         UiCase.setUp(self)
         side_list_calls.fill(self.state)
-        self.typed, self.fail = [], None
+        self.typed, self.breaks = [], None
         p = mock.patch.object(fleet_ui_input, "type_input", self.type_input)
         p.start()
         self.addCleanup(p.stop)
 
     def type_input(self, ctx, name, text, submit, images=None):
-        if self.fail:
-            raise self.fail
+        if self.breaks:
+            raise self.breaks
         self.typed.append(text)
         return 200, {"ok": True, "detail": "typed"}
 
@@ -70,6 +70,12 @@ class Case(UiCase):
 
     def entry(self, eid, now=T0):
         return next(e for e in hold.entries(self.ctx(), now=now)[1]["entries"] if e["id"] == eid)
+
+    def until(self, ok, sec=20):
+        end = hold.time.monotonic() + sec
+        while not ok() and hold.time.monotonic() < end:
+            hold.time.sleep(0.02)
+        return ok()
 
     def undo(self, eid, now=T0):
         return hold.undo(self.ctx(), eid, now=now)[1]
@@ -159,9 +165,9 @@ class TestNeverTwice(Case):
         self.assertEqual(self.typed, ["217a", "218a"])
 
     def test_an_answer_that_was_not_typed_at_once_leaves_the_call_free(self):
-        self.fail = fleet_ui_api.ApiError(409, "busy", "the box holds text")
+        self.breaks = fleet_ui_api.ApiError(409, "busy", "the box holds text")
         self.assertEqual(self.at_once("Q217", letter="a"), (409, "busy"))
-        self.fail = None
+        self.breaks = None
         self.put(self.item("Q217"))
 
     def test_a_joined_call_is_answered_with_its_partner(self):
@@ -223,19 +229,19 @@ class TestHubStops(Case):
         self.assertIn("DECIDE", got["reason"])  # what to do next: look at the call there
 
     def test_an_unsure_answer_stays_until_it_is_settled(self):
-        self.fail = fleet_ui_api.ApiError(409, "unsure", "Enter was pressed")
+        self.breaks = fleet_ui_api.ApiError(409, "unsure", "Enter was pressed")
         e = self.put(self.item("Q217"))
         self.step(T0 + hold.WAIT)
         self.assertEqual(self.entry(e["id"], T0 + 9e6)["state"], "unsure")
         self.assertEqual(self.refused(self.item("Q217", "b"), key="k2").code, "already_answered")
         hold.settle(self.ctx(), e["id"], now=T0 + 60)  # the human looked and says it did not arrive
-        self.fail = None
+        self.breaks = None
         self.put(self.item("Q217"), key="k3", now=T0 + 61)
         self.step(T0 + 61 + hold.WAIT)
         self.assertEqual(self.typed, ["217a"])
 
     def test_an_unsure_answer_settles_itself_when_decide_records_it(self):
-        self.fail = fleet_ui_api.ApiError(409, "unsure", "Enter was pressed")
+        self.breaks = fleet_ui_api.ApiError(409, "unsure", "Enter was pressed")
         e = self.put(self.item("Q217"))
         self.step(T0 + hold.WAIT)
         self.edit("Q217", status="answered", answer="217a", answeredAt="2026-12-01T10:00:00Z")
@@ -313,22 +319,22 @@ class TestLookedAtAgainWhenItLeaves(Case):
         self.assertEqual(self.typed, ["201a"])
 
     def test_a_busy_box_is_not_sent_and_not_tried_again(self):
-        self.fail = fleet_ui_api.ApiError(409, "busy", "the box holds text")
+        self.breaks = fleet_ui_api.ApiError(409, "busy", "the box holds text")
         e = self.put(self.item("Q217"))
         self.step(T0 + hold.WAIT)
-        self.fail = None
+        self.breaks = None
         self.step(T0 + 100)
         got = self.entry(e["id"])
         self.assertEqual((got["state"], got["reason"], self.typed), ("not-sent", "the box holds text", []))
 
     def test_a_failure_nobody_planned_for_is_unsure(self):
-        self.fail = RuntimeError("boom")
+        self.breaks = RuntimeError("boom")
         e = self.put(self.item("Q217"))
         self.step(T0 + hold.WAIT)
         self.assertEqual(self.entry(e["id"])["state"], "unsure")
 
     def test_typed_but_enter_failed_is_unsure(self):
-        self.fail = fleet_ui_api.ApiError(502, "tmux_failed", "typed, but Enter failed")
+        self.breaks = fleet_ui_api.ApiError(502, "tmux_failed", "typed, but Enter failed")
         e = self.put(self.item("Q217"))
         self.step(T0 + hold.WAIT)
         self.assertEqual(self.entry(e["id"])["state"], "unsure")
@@ -384,12 +390,6 @@ class TestRoutes(Case):
         self.addCleanup(lambda: (stop.set(), t.join(20)))
         self.assertTrue(self.until(lambda: self.typed == ["217a"]))
 
-    def until(self, ok, sec=20):
-        end = hold.time.monotonic() + sec
-        while not ok() and hold.time.monotonic() < end:
-            hold.time.sleep(0.02)
-        return ok()
-
     def test_the_calls_say_what_the_page_needs(self):
         rows = {c["id"]: c["facts"] for c in self.go("GET", "/calls")[1]["calls"]}
         self.assertEqual({k for k, f in rows.items() if f["now"]}, {K["urgent"], K["auth"], K["dueSoon"]})
@@ -411,7 +411,134 @@ class TestRoutes(Case):
                 self.undo(self.put(*items, key="n%d" % n)["id"])
 
 
+class TestWhenThingsFail(Case):
+    """Each of these once ended in a wrong or a missing word about what was typed."""
+
+    def fails_from(self, state):
+        """The disk is full from the moment an answer would be saved as `state`."""
+        real = fleet_mesh._atomic_write
+
+        def write(path, text, **k):
+            if path.endswith(hold.FILE) and '"state": "%s"' % state in text:
+                raise OSError(28, "No space left on device")
+            return real(path, text, **k)
+        return mock.patch.object(fleet_mesh, "_atomic_write", write)
+
+    def test_a_full_disk_after_the_typing_ends_as_unsure_and_types_no_more(self):
+        e = self.put(self.item("Q217"))
+        with self.fails_from("typed"):
+            self.step(T0 + hold.WAIT)
+        self.assertEqual((self.typed, self.entry(e["id"])["state"]), (["217a"], "sending"))
+        self.step(T0 + 12)
+        self.assertEqual((self.typed, self.entry(e["id"])["state"]), (["217a"], "unsure"))
+
+    def test_a_full_disk_when_the_hub_starts_does_not_end_its_thread(self):
+        dead = hold.claim(self.ctx(), "Q218", "v", "218a", "a", None, [])  # left by a hub that died while typing
+        stop, wrote, disk = threading.Event(), [], self.fails_from("unsure")
+        with mock.patch.object(fleet_mesh, "log", wrote.append):
+            with disk:
+                t = threading.Thread(target=hold.loop, args=(stop, self.ctx(), 0.02))
+                t.start()
+                self.addCleanup(lambda: (stop.set(), t.join(20)))
+                self.assertTrue(self.until(lambda: wrote or not t.is_alive()))
+            with mock.patch.object(hold, "WAIT", 0):
+                self.put(self.item("Q217"), now=None)
+            self.assertTrue(self.until(lambda: self.typed == ["217a"], 5), "the thread is gone")
+        self.assertEqual(self.entry(dead)["state"], "unsure")
+
+    def test_a_full_disk_is_said_and_books_nothing(self):
+        with self.fails_from("waiting"):
+            self.assertEqual(self.refused(self.item("Q217")).code, "ledger_failed")
+        e = self.put(self.item("Q217"))
+        with self.fails_from("undone"), self.assertRaises(fleet_ui_api.ApiError) as err:
+            self.undo(e["id"])
+        self.assertEqual((err.exception.code, self.entry(e["id"])["state"]), ("ledger_failed", "waiting"))
+
+    def test_an_answer_being_typed_by_another_hub_is_not_taken_for_lost(self):
+        e, seen, t = self.put(self.item("Q217")), [], []
+        real = self.type_input
+
+        def typing(*a, **k):
+            t.append(threading.Thread(target=lambda: self.step(T0 + 10)))
+            t[0].start()  # the other hub's turn has to wait for the store's lock
+            t[0].join(0.3)
+            seen.append((t[0].is_alive(), self.entry(e["id"])["state"]))
+            return real(*a, **k)
+        with mock.patch.object(fleet_ui_input, "type_input", typing):
+            self.step(T0 + hold.WAIT)
+        t[0].join(20)
+        self.assertEqual((seen, self.typed, self.entry(e["id"])["state"]), ([(True, "sending")], ["217a"], "typed"))
+
+    def test_text_left_in_the_box_is_unsure(self):
+        e = self.put(self.item("Q217"))
+        self.breaks = fleet_ui_input._maybe_left("Part of your text may still be in its input box")
+        self.step(T0 + hold.WAIT)
+        self.assertEqual(self.entry(e["id"])["state"], "unsure")
+
+    def test_the_box_code_says_when_text_was_left(self):
+        box = fleet_ui_input.fleet_claude_box
+        self.assertTrue(box.NotSent("x." + box._left(False)).left)
+        self.assertTrue(box.Undrawn("x").left)
+        self.assertFalse(box.NotSent("x." + box._left(True)).left)
+
+    def test_a_call_missing_from_the_store_is_not_called_recorded(self):
+        e = self.put(self.item("Q217"))
+        self.step(T0 + hold.WAIT)
+        os.rename(self.store(), self.store() + ".away")
+        self.step(T0 + 12)
+        self.assertEqual(self.entry(e["id"])["state"], "typed")
+
+    def test_a_clock_set_back_starts_the_wait_again_and_no_more(self):
+        e = self.put(self.item("Q217"))
+        self.step(T0 - 7200)
+        self.assertEqual((self.typed, self.entry(e["id"], T0 - 7200)["leavesIn"]), ([], hold.WAIT))
+        self.step(T0 - 7200 + hold.WAIT)
+        self.assertEqual(self.typed, ["217a"])
+
+    def test_a_call_joined_during_the_wait_is_not_sent(self):
+        e = self.put(self.item("Q217"))
+        self.edit("Q217", joinedWith=["Q218"])
+        self.step(T0 + hold.WAIT)
+        self.assertEqual((self.entry(e["id"])["state"], self.typed), ("not-sent", []))
+        self.assertIn("joined", self.entry(e["id"])["reason"])
+
+    def test_the_same_key_for_another_answer_is_refused(self):
+        self.put(self.item("Q217"))
+        self.assertEqual(self.refused(self.item("Q217", "b")).code, "key_used")
+
+    def test_words_that_cannot_be_typed_are_refused_at_the_click(self):
+        self.assertEqual(self.refused(self.item("Q210", None, text="a\x1b[31m")).code, "bad_text")
+        self.assertEqual(self.refused(self.item("Q210", None, text="x" * hold.MAX_TEXT)).code, "too_long")
+        self.put(self.item("Q210", None, text="two\nlines"))
+        self.step(T0 + hold.WAIT)
+        self.assertEqual(self.typed, ["Q210: two lines"])
+
+
 class TestBatch(Case):
+    def alone(self, why, **change):
+        """Q220 with `change` is refused beside Q218, for that reason, and goes in without it."""
+        self.undo(self.put(self.item("Q218"), self.item("Q220", self.rec("Q220")), key="before")["id"])
+        self.edit("Q220", **change)
+        err = self.refused(self.item("Q218"), self.item("Q220", self.rec("Q220")))
+        self.assertEqual(err.code, "not_in_a_batch", change)
+        self.assertIn("Q220 " + why, err.detail)
+
+    def rec(self, cid):
+        return hold.ui_calls.recommended(self.row(cid))
+
+    def test_a_post_written_in_the_question_stays_out(self):
+        self.alone("can post outside", options=[], question="Ready? (a, rec) merge the PR (b) hold")
+
+    def test_a_post_named_only_in_the_impact_line_stays_out(self):
+        self.alone("can post outside", options=[{"letter": "a", "text": "Yes", "rec": True, "impact": "Merges acme#12"},
+                                                {"letter": "b", "text": "No"}])
+
+    def test_a_call_its_asker_marked_external_stays_out(self):
+        self.alone("can post outside", external=True)
+
+    def test_a_call_joined_to_an_unfit_one_stays_out(self):
+        self.alone("is answered together with " + K["unchecked"], joinedWith=[K["unchecked"]])
+
     def test_a_batch_is_one_line_and_one_undo(self):
         e = self.put(self.item("Q217", "b"), self.item("Q218"), self.item("Q219", "b"))
         self.step(T0 + hold.WAIT)

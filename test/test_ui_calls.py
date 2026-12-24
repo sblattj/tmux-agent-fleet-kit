@@ -168,8 +168,10 @@ class TestCalls(UiCase):
         seen = fleet_ui_calls.calls(self.ctx())[1]["calls"][0]["version"]
         with mock.patch.object(fleet_ui_input, "type_input", typing):
             fleet_ui_calls.answer(self.ctx(), "Q901", "a", None, seen)
-            fleet_ui_calls.answer(self.ctx(), "Q902", "a", None)  # the control: no version, no lock
-        self.assertEqual(held, [True, False])
+            fleet_ui_calls.answer(self.ctx(), "Q902", "a", None)  # no version to check: still one at a time
+        self.assertEqual(held, [True, True])
+        typing(None, None, None, None)  # the control: nobody answers now, so the lock is free
+        self.assertEqual(held[-1], False)
 
     def test_version_is_the_one_a_pick_checks(self):
         import fleet_decisions

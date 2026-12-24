@@ -44,8 +44,16 @@ _IMAGE = re.compile(r"\[Image#\d+\]")
 _CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # an ESC could end the bracketed paste early
 
 
+LEFT = " Part of your text may still be in its input box; clear it there before you send again."
+
+
 class NotSent(Exception):
     """The text was not sent. str() is one plain sentence or two for the person who typed it."""
+
+    @property
+    def left(self):
+        """Some of the text may still be in the box, or on its way there."""
+        return isinstance(self, Undrawn) or LEFT in str(self)
 
 
 class Skipped(NotSent):
@@ -451,7 +459,7 @@ class Typing(object):
 
 
 def _left(taken):
-    return "" if taken else " Part of your text may still be in its input box; clear it there before you send again."
+    return "" if taken else LEFT
 
 
 def send(tmux, mesh, pane, name, text, submit, size, send_piece, vim=False, still=None, late=0,
