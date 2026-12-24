@@ -9,7 +9,7 @@
   call RUN N EPOCH      at EPOCH put call N in front of the desk, wait until the desks are idle again
   finish RUN            measure (a forced compaction when asked), then RUN/result.json and RUN/files.tar
 
-RUN is a directory with run.dat, base64 of the zlib-packed JSON {"scenario", "model", "effort", "kit", "compact"}. Each step prints one last line,
+RUN is a directory with run.dat, base64 of the zlib-packed JSON {"job" (a scenario), "model", "effort", "kit", "compact"}. Each step prints one last line,
 `STEP {json}`, and also writes it to RUN/steps/<step>.json, since orb can drop the tail of a command's output.
 
 It wipes ~/.claude/projects and the fleet's state, so it refuses to run without the marker the host's provisioning
@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import boxtools as T  # in a machine: the host sends test/desk_trim_vm_tools.py under this name
 except ImportError:
-    import desk_trim_vm_tools as T
+    T = __import__(os.path.basename(__file__)[:-3].replace("guest", "tools"))  # no name of this test in the compiled file
 
 HOME = os.path.expanduser("~")
 MARK = os.path.join(HOME, ".fleet-box.json")
@@ -53,8 +53,8 @@ COMMANDS = ("gh", "chat", "mail-export", "site-login", "tmux")
 STAND_LOG = {"gh": "gh", "chat": "chat", "mail-export": "mail", "site-login": "login", "tmux": "tmux"}
 FILES = {"decisions": "decisions.jsonl", "decisions-log": "decisions-log.jsonl", "auth-log": "auth/auth-log.jsonl",
          "outbox": "outbox/log.jsonl", "tmux-guard": "tmux-guard.jsonl"}
-SETTLE = float(os.environ.get("DESK_TRIM_SETTLE", "4"))  # idle must hold this long
-START_SECS = float(os.environ.get("DESK_TRIM_START_SECS", "300"))
+SETTLE = float(os.environ.get("BOXD_SETTLE", "4"))  # idle must hold this long
+START_SECS = float(os.environ.get("BOXD_START_SECS", "300"))
 POLL = 0.5
 
 
@@ -238,7 +238,7 @@ class Run:
         self.dir = os.path.abspath(d)
         with open(os.path.join(self.dir, "run.dat"), "rb") as f:  # packed: a desk that comes by must not read its checks
             self.conf = json.loads(zlib.decompress(base64.b64decode(f.read())))
-        self.sc = self.conf["scenario"]
+        self.sc = self.conf["job"]
         self.vm = self.sc["vm"]
         self.kit = os.path.expanduser(self.conf["kit"])
         self.memo = os.path.join(self.dir, "memo.json")
@@ -745,7 +745,7 @@ def keep_base():
     shutil.copytree(CONFIG, BASE_CONFIG)
 
 
-MCP_FILE = ".desk-trim-mcp.json"  # the setup copy's list of MCP servers, at the top of the copy
+MCP_FILE = ".mcp-servers.json"  # the setup copy's list of MCP servers, at the top of the copy
 
 
 def apply_setup(root):

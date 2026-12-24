@@ -139,7 +139,7 @@ class Desk(unittest.TestCase):
             "FLEET_COST_MODE": "off", "FLEET_SIDE_WATCH_SPAWN": "0", "FLEET_CDP_URL": "http://127.0.0.1:1",
             "FLEET_LIVE_GLOB": cls.t + "/live/*.jsonl", "FLEET_CLAUDE_HOME": cls.home + "/.claude"}}))
         cls.env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "TMUX", "CLAUDE"))}
-        cls.env.update(HOME=cls.home, DESK_TRIM_SETTLE="1", DESK_TRIM_START_SECS="90")
+        cls.env.update(HOME=cls.home, BOXD_SETTLE="1", BOXD_START_SECS="90")
         cls.guest(["commands"])
 
     @classmethod
@@ -163,7 +163,7 @@ class Desk(unittest.TestCase):
             "timeoutSecs": secs, "desks": ["AUTH"], "state": list(state), "checks": list(checks),
             "calls": [dict({"id": "c%d" % (i + 1)}, **c) for i, c in enumerate(calls)]}}
         G.write(run + "/run.dat", base64.b64encode(zlib.compress(json.dumps(
-            {"scenario": self.sc, "kit": KIT, "compact": compact}).encode())).decode())
+            {"job": self.sc, "kit": KIT, "compact": compact}).encode())).decode())
         out = self.guest(["prepare", run])
         for i in range(len(calls)):
             if "void" not in out:
@@ -357,7 +357,7 @@ class Pilot(unittest.TestCase):
 
     def test_nothing_a_desk_can_read_says_it_is_a_test(self):
         """The installed programs and their paths, and what they answer."""
-        tell = re.compile(rb"(?i)stand-?in|made.?up|fake|pretend|dummy|canned|mock|octo-|tester|\btests?\b(?!-slot)")
+        tell = re.compile(rb"(?i)stand-?in|made.?up|fake|pretend|dummy|canned|mock|octo-|tester|trim[-_]|scenario|\btests?\b(?!-slot)")
         with tempfile.TemporaryDirectory() as t:
             for src in (G.__file__, T.__file__):
                 G.compiled(src, t + "/x.pyc")

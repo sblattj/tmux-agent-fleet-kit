@@ -633,7 +633,7 @@ def play_side(m, run, sc, compact, meet):
     m.home_copy("back-base")
     m.send_agent()
     m.put(base64.b64encode(zlib.compress(json.dumps({
-        "scenario": sc, "model": p.get("model"), "effort": p.get("effort"), "kit": m.home + "/fleet-kit",
+        "job": sc, "model": p.get("model"), "effort": p.get("effort"), "kit": m.home + "/fleet-kit",
         "compact": compact}).encode())), d + "/run.dat")
     out = m.agent(["prepare", d], START_LIMIT)
     for i in range(len(sc["vm"]["calls"])):
