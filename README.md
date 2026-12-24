@@ -1134,6 +1134,31 @@ Resume and restore start desks first, then workers in groups of four. Set `FLEET
 
 A CLI can still start a turn when its own background command finishes. Pause provides no quota or per-turn audit. To resume early, use ROUTE or your own shell.
 
+### Put the whole fleet to sleep (`fleet sleep`, `fleet wake`)
+
+For the night, or any long break: a pause in which every session is already compacted, so the first turn after it re-reads a short summary and not the whole conversation.
+
+```
+fleet sleep --dry-run          # what would happen to each session; changes nothing
+fleet sleep                    # pause, wait up to 15 min for running turns (--wait 30m), compact, then SAFE or NOT SAFE
+fleet sleep --until 07:30      # the same, and it wakes by itself then (8h, "tomorrow 9am" or an ISO time work too)
+fleet sleep --status           # asleep or not; turns and tokens per session since then, and what woke it (--json too)
+fleet wake                     # end it; fleet resume does the same on a sleeping fleet
+```
+
+- Everything `fleet pause` holds is held. Then each live lane and desk is compacted the way `fleet park` does it, and its own transcript has to show it. ROUTE and DECIDE come last, and a session that asked after all others, once its turn has ended.
+- Nothing is cut or typed over. A session with typed text, a dialog, a background command, or no sign of a finished compact, and every ACP lane (it has no box to compact from), is left as it is and named with the reason; the others go on. `NOT SAFE` (exit 3) lists them, and `fleet sleep` again tries only those.
+- `SAFE` rests on one last look at every session, after all the compacts: one that did something meanwhile, or started late, gets another try, and past the bound it is left and named.
+- A small session (under 50,000 tokens, `FLEET_SLEEP_MIN_CONTEXT`) or one that did nothing since its last compact is skipped and named. A session compacted with something open (an unread message, a question, a standing instruction someone typed) is named with that.
+- What can still wake a session is named: a background command or Monitor that ends, a timer set inside the session, a message sent straight to a Claude session from outside the fleet. `--stop-wakers` ends the commands and Monitors it can match for certain, and the wake tells each session what was stopped so it can start them again. A command that ended while a process it started runs on is named with that process, to you and to the session.
+- A tabled reminder that falls due while the fleet sleeps is listed first; it comes after the wake.
+- `--until`: a small process waits, and on macOS a temporary LaunchAgent does too, so the wake outlives a dead process and a computer restart (you have to be signed in). Only one of them fires. A Mac that is itself asleep at that time wakes the fleet when it is next up. A wake by hand, a finished timed wake and a sleep that is gone all remove the agent; one that can't be removed is named.
+- Killed at any point, run it again. A `fleet wake` ends a sleep that died, takes a `/compact` it typed and never sent out of the box, and still tells each session what `--stop-wakers` ended. After a wake that was cut short, `fleet sleep` changes nothing until `fleet wake` has finished it. When another pause holds the fleet by then, the wake says so instead of OK.
+- After the wake each session goes on in its own conversation, and only those with a message, or with a background task that was stopped, get their one pointer. After a computer restart `fleet wake` brings the lanes back first (it names a desktop lane or one with no session id, which can't come back), and `fleet sleep` changes nothing until it has.
+- Both commands can be killed at any point and run again.
+- Tokens that can't be read show as unknown, never as 0.
+- Who may start it: ROUTE, or you in your own shell. In DECIDE, type "put the fleet to sleep": only a plain request counts, never a question or a line from another session, and DECIDE hands it to ROUTE, since a transcript can't prove for certain that a person typed it. "Wake the fleet" works from DECIDE itself.
+
 ### Restart the computer, or shut it down for the night (`fleet prepare-restart`, `fleet restore`)
 
 ```
@@ -2448,6 +2473,8 @@ python3 -m unittest test/test_auto.py test/test_auto_watch.py test/test_auto_lea
 python3 -m unittest test/test_burn_cache_waste.py   # `fleet burn` cache-expiry waste (5m vs 1h, compaction apart) and `--compare` for an A/B (#851)
 python3 -m unittest test/test_compact_loop.py       # compaction loop (#975): stopped, marked and told once; a healthy long lane, two compactions, a reopen and a desk never trip; the early first-request check; the other CLIs
 python3 test/test_idle_compact.py                   # idle compaction (#1062): off with no setting, one compact per idle spell on each CLI's record, a test per skip reason, what each CLI's own rows say of an inbox item, a standing instruction and a question, a message, new work or a key landing between the paste and Enter, a compact that fails, never ends or is killed
+python3 test/live_sleep_wake.py [--codex]           # by hand, real signed-in Claude (and Codex) sessions on a private tmux server: compacts them, wakes them, and prints each session's last turn before and first turn after in tokens
+python3 test/test_fleet_sleep.py                    # fleet sleep and fleet wake (#1077): real panes on a private tmux server with stub CLIs, what is left and why, who may ask, wakers, the timed wake, killed at each step and run again
 python3 -m unittest test/test_repeat_loop.py        # repeated call (#982): told once, never stopped; changing results, waits, file changes, a stopped goal and an old run never trip; all five CLIs
 python3 -m unittest test/test_park_unmet_goal.py    # a park with the goal not met leaves DECIDE one line when a decision id is on the row; none when waiting, done or retired (#975)
 python3 -m unittest test/test_kiro_usage.py   # `fleet burn kiro record`: Kiro's /usage reading for view 5 with a stand-in kiro-cli, the kiro-usage job and switch (#743)

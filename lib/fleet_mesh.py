@@ -309,11 +309,18 @@ def _append_line(path, line):
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
+def _own():
+    """A name part for this process, and for this thread when it is not the main one: `fleet sleep` compacts several
+    lanes at once from one process (issue #1077), and two of them must share neither a paste buffer nor a temp file."""
+    me = threading.current_thread()
+    return "%d" % os.getpid() if me is threading.main_thread() else "%d-%d" % (os.getpid(), me.ident)
+
+
 def _atomic_write(path, text, private=False):
     """Replace `path` with `text`. private: 0600 from the first byte (issue #1024), else the umask's mode."""
     d = os.path.dirname(path)
     _ensure_write_dir(path)
-    tmp = os.path.join(d, ".%s.%d.tmp" % (os.path.basename(path), os.getpid()))
+    tmp = os.path.join(d, ".%s.%s.tmp" % (os.path.basename(path), _own()))
     try:
         with open(tmp, "w", opener=lambda p, fl: os.open(p, fl, 0o600 if private else 0o666)) as f:
             if private:
@@ -1185,6 +1192,12 @@ def paused(starting=False):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import fleet_pause
     return fleet_pause.reason(for_message=not starting)
+
+
+def _sleep_may_compact():
+    """Issue #1077: the one thing typed during a pause is the /compact of fleet sleep's own process, while it works."""
+    import fleet_pause
+    return fleet_pause.may_compact()
 
 
 def pause_hold(to):
@@ -2421,7 +2434,7 @@ def type_wake(pane, note, cli=None, still=None, lane=None, landed=None, unsure=N
         if not got:
             return None, "another wake is typing into %s" % pane
         why = paused()  # issue #1053: busy, so the caller's waker comes round again and leaves the marker
-        if why:
+        if why and not (_squash(note) == "/compact" and _sleep_may_compact()):
             return None, why
         res = _type_wake_roomy(pane, note, cli, still, lane)
         if res[0] is True and landed is not None:
@@ -2615,7 +2628,7 @@ def _deliver_text(pane, note, paste):
     if not paste:
         return _run(_tmux_argv("send-keys", "-t", pane, "-l", "--", tmux_literal(note)))
     # bracketed paste: the TUI takes the text as one block, so vim NORMAL mode (or a redraw) can't eat its keys
-    buf = "fleet-wake-%d" % os.getpid()
+    buf = "fleet-wake-" + _own()
     ok, detail = _run(_tmux_argv("set-buffer", "-b", buf, "--", tmux_literal(note)))
     if not ok:
         return ok, detail
@@ -4538,7 +4551,7 @@ def read_goal_wait(name):
 
 def _write_json_atomic(path, d):
     """A reader never sees half a file (a re-arm re-reads the marker and its owed record each round)."""
-    tmp = "%s.%d.tmp" % (path, os.getpid())
+    tmp = "%s.%s.tmp" % (path, _own())
     with open(tmp, "w") as f:
         json.dump(d, f)
         f.flush()

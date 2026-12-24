@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet sleep` puts the whole fleet to sleep with every session already compacted, and `fleet wake` ends it (refs #1077). It pauses the fleet, waits for running turns, compacts each live session on any CLI (an ACP lane is held but not compacted, and named), confirms it from the session's own transcript, and prints SAFE, or NOT SAFE with each session it left and why. Nothing is cut or typed over.
+  - `--until TIME` wakes it by itself, also after a dead process or a computer restart. `--status` shows turns and tokens per session since it went to sleep. `--stop-wakers` ends background commands and Monitors that would give a session a turn, and the wake tells the session.
+  - ROUTE or the human's shell starts it. DECIDE passes on a plain request the human typed there; a question or another session's message is refused.
+
 ## v1.0.47 (2026-12-24)
 
 ### Added

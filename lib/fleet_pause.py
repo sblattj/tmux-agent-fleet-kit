@@ -39,6 +39,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -51,6 +52,7 @@ import fleet_tmux_restart_hold as rh  # noqa: E402
 
 PAUSED = "the fleet is paused"  # in every reason; fleet_mesh and fleet_decisions look for it
 NOT_SAFE = 3
+ASLEEP = ("sleeping", "asleep", "waking")  # the phases of fleet sleep and fleet wake (issue #1077)
 DEFAULT_WAIT = "15m"
 FLUSH_TRIES = 3
 PUSHES = re.compile(r"(?:^|[\s/;&|('\"])(git(?:\s+-{1,2}\S+(?:\s+[^\s-]\S*)?)*\s+push|gh\s+release\s+(?:create|upload|edit|delete)"
@@ -96,7 +98,7 @@ def read():
 
 def _write_json(p, doc):
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    tmp = "%s.tmp.%d" % (p, os.getpid())
+    tmp = "%s.tmp.%d-%d" % (p, os.getpid(), threading.get_ident())
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=1, sort_keys=True)
         f.write("\n")
@@ -159,6 +161,15 @@ def is_runner(d):
     if not isinstance(r, dict) or not isinstance(r.get("pid"), int) or r["pid"] <= 1 or not r.get("start"):
         return False
     return rh.ancestor(r["pid"]) and start_of(r["pid"]) == r["start"]
+
+
+def may_compact():
+    """Issue #1077: is this very process (no child of it) the fleet sleep that compacts now? fleet wake changes the phase
+    first, so a sleep that is still at work gets a no from then on."""
+    d = read() or {}
+    r = d.get("runner")
+    return (d.get("phase") == "sleeping" and isinstance(r, dict) and r.get("pid") == os.getpid()
+            and bool(r.get("start")) and start_of(os.getpid()) == r["start"])
 
 
 def describe(d):
@@ -500,17 +511,23 @@ def lane_items(mesh, fs, caller):
     return out
 
 
+def tasks_of(f):
+    """The background tasks of a Claude lane that still run, from its transcript (fleet_bg_tasks.live). Raises when it
+    can't be read."""
+    import glob
+    import fleet_bg_tasks
+    home = os.environ.get("FLEET_CLAUDE_HOME") or os.path.join(os.path.expanduser("~"), ".claude")
+    files = glob.glob(os.path.join(glob.escape(home), "projects", "*", "%s.jsonl" % f.get("session_id")))
+    return fleet_bg_tasks.live(files[0], since=stamp(f["launchedAt"]) if f.get("launchedAt") else None)
+
+
 def _background(f):
     """A worker's background command always blocks. A desk keeps Monitors on purpose (issue #390): those are a note."""
     n = f["name"]
     if (f.get("role") or "worker") == "worker":
         return item("background", n, "%s has a background command running" % n)
     try:
-        import glob
-        import fleet_bg_tasks
-        home = os.environ.get("FLEET_CLAUDE_HOME") or os.path.join(os.path.expanduser("~"), ".claude")
-        files = glob.glob(os.path.join(home, "projects", "*", "%s.jsonl" % f.get("session_id")))
-        tasks = fleet_bg_tasks.live(files[0], since=stamp(f["launchedAt"]) if f.get("launchedAt") else None)
+        tasks = tasks_of(f)
         if tasks and all(t.get("tool") == "Monitor" for t in tasks):
             return item("monitor", n, "%s only watches (%d Monitor)" % (n, len(tasks)), False)
     except Exception:  # noqa: BLE001  unreadable: it blocks
@@ -836,17 +853,27 @@ def cmd_pause(a):
     say = (lambda s: print(s, file=sys.stderr)) if a.json else print
     say("%s%s" % (describe(d), "" if new else " (it was paused already; looking again)"))
     sys.stdout.flush()
-    items = settle(a.wait, not a.no_tell, say)
+    asleep = d.get("phase") in ASLEEP
+    if asleep:
+        say("the fleet is %s, which holds it already: fleet sleep --status, and fleet wake ends it" % d["phase"])
+    items = settle(a.wait, not a.no_tell and not asleep, say)
     if items is None:
         return 1
     rest = left(items)
-    update(phase="draining" if rest else "paused", lastLook={"at": stamp(), "left": rest})
+    with held_lock():
+        d = read()
+        asleep = bool(d) and d.get("phase") in ASLEEP  # a fleet sleep may have begun while this waited (issue #1077)
+        if d and not d.get("damaged"):
+            d["lastLook"] = {"at": stamp(), "left": rest}
+            if not asleep:
+                d["phase"] = "draining" if rest else "paused"
+            write(d)
     report(read(), items, a.json)
     if rest:
         say("NOT SAFE: %d thing(s) still run after waiting %ds. The fleet stays paused; nothing was killed. Run fleet pause "
             "again to look again, or fleet resume to go on." % (len(rest), a.wait))
         return NOT_SAFE
-    say("SAFE: nothing runs. The fleet stays paused until fleet resume.")
+    say("SAFE: nothing runs. The fleet stays %s." % ("asleep until fleet wake" if asleep else "paused until fleet resume"))
     return 0
 
 
@@ -908,10 +935,25 @@ def lift(exclude=()):
     return d
 
 
+def asleep():
+    """Is a fleet sleep open (issue #1077)? A record that can't be read is moved aside: a resume must always work."""
+    import fleet_restart
+    import fleet_sleep
+    try:
+        return fleet_sleep.asleep() is not None
+    except fleet_restart.Damaged as e:
+        print("WARN %s; it is moved aside" % e, file=sys.stderr)
+        os.replace(fleet_sleep.record_path(), "%s.damaged-%s" % (fleet_sleep.record_path(), uuid.uuid4().hex[:6]))
+        return False
+
+
 def cmd_resume(a):
     # A restart takes this lock before draining, well before its record exists.
     # Otherwise resume could wake a lane after its handoff but before its stop.
     import fleet_restart
+    if not a.dry_run and asleep():
+        import fleet_sleep
+        return fleet_sleep.main(["wake"])
     with contextlib.nullcontext() if a.dry_run else fleet_restart.only_one():
         return _resume(a)
 
@@ -949,7 +991,8 @@ def line():
     n = len(held())
     look_ = d.get("lastLook") if isinstance(d.get("lastLook"), dict) else None
     rest = len((look_ or {}).get("left") or [])
-    tail = "restart record open: fleet restore brings the fleet back" if os.path.lexists(record_path()) else "fleet resume ends it"
+    tail = "restart record open: fleet restore brings the fleet back" if os.path.lexists(record_path()) else (
+        "fleet wake ends it" if d.get("phase") in ASLEEP else "fleet resume ends it")
     return "PAUSED %s (%s): %s%s%s; %s" % (age(d.get("since")), d.get("phase") or "unknown", describe(d),
                                            "; %d still ran at the last look" % rest if rest else "",
                                            "; messages held for %d lane(s)" % n if n else "", tail)

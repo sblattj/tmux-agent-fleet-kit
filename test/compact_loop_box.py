@@ -131,8 +131,10 @@ class Box:
         shutil.rmtree(self.root, ignore_errors=True)
 
     def tmux(self, *a):
-        return subprocess.run(["tmux", "-L", self.sock] + list(a), env=self.env, capture_output=True, text=True,
-                              check=True).stdout.strip()
+        p = subprocess.run(["tmux", "-L", self.sock] + list(a), env=self.env, capture_output=True, text=True)
+        if p.returncode:
+            raise AssertionError("tmux %s: exit %d: %s" % (" ".join(a), p.returncode, p.stderr.strip()))
+        return p.stdout.strip()
 
     def roster(self):
         with open(os.path.join(self.state, "roster.json")) as fh:

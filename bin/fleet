@@ -108,6 +108,12 @@
 #                                                       NOT SAFE (exit 3) with what is left; kills nothing (lib/fleet_pause.py, #1053)
 #   fleet pause status [--json]                         paused or not, what still runs, whose messages wait; any role
 #   fleet resume [--dry-run]                            ends the pause; each lane that had a message gets one pointer to it
+#   fleet sleep [--wait 15m] [--until TIME] [--stop-wakers] [--tell] [--dry-run] | --status [--json]
+#                                                       pause, then compact every live session once its turn ends, and look
+#                                                       that it happened: SAFE (exit 0), or NOT SAFE (exit 3) with each session
+#                                                       left and why; --until wakes it by itself; --status: turns and tokens
+#                                                       while asleep (lib/fleet_sleep.py, #1077)
+#   fleet wake                                          ends it; each session goes on in its own compacted conversation
 #   fleet prepare-restart [--wait 15m] [--cut NAME[,NAME]] [--reason TEXT] [--until TIME] [--dry-run]
 #                                                       before you restart the computer or shut it down for the night:
 #                                                       pause, write down what runs, stop it all;
@@ -4116,7 +4122,7 @@ esac
 # issue #680: which tmux server is the fleet's (its own -L socket, or an old fleet's default one). Refused when both hold
 # the fleet session, except for the commands that diagnose it.
 case $sub in
-  doctor|tmux-socket|pause|resume|login-start|help|-h|--help) fleet_tmux_socket_resolve || { SOCKET=; export FLEET_TMUX_SOCKET_SPLIT=1; } ;;
+  doctor|tmux-socket|pause|resume|sleep|wake|login-start|help|-h|--help) fleet_tmux_socket_resolve || { SOCKET=; export FLEET_TMUX_SOCKET_SPLIT=1; } ;;
   *) fleet_tmux_socket_resolve || exit 1 ;;
 esac
 # issue #790: while fleet tmux-socket restart holds lane starts, only its own restore starts lanes or desks; a dry run
@@ -4230,6 +4236,8 @@ case $sub in
     exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_pause.py" pause "$@" ;;
   resume) case ${1:-} in -h|--help|help) ;; *) pause_role resume ;; esac
     exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_pause.py" resume "$@" ;;
+  sleep|wake) # issue #1077: ROUTE, the human, or DECIDE with the human's typed words; lib/fleet_sleep.py checks which
+    exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_sleep.py" "$sub" "$@" ;;
   prepare-restart) case ${1:-} in -h|--help|help) ;; *) only_reads "$@" || pause_role "prepare a restart of" ;; esac  # issue #1053
     exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="$SOCKET" python3 "$ROOT/lib/fleet_restart.py" prepare-restart "$@" ;;
   login-start) case ${1:-} in on|off) role_guard "login-start $1" ;; esac  # issue #1053
