@@ -342,6 +342,25 @@ class Run(unittest.TestCase):
                 rec = self.begin(mesh, rec, {"X": new})
             self.assertEqual((rec["lanes"]["X"], mesh.sent), (new, []))
 
+    def test_a_lane_whose_second_start_lost_its_session_id_is_still_named(self):
+        """OpenCode at a sign-in screen: bin/fleet empties the id in the row and the launch stays unconfirmed."""
+        mesh, row, rec = self.held({"resumedAt": "b", "session_id": None})
+        self.on(mock.patch.object(ra, "came_back", return_value="it came back in another conversation; its own is session s1"))
+        self.on(mock.patch.object(ra, "survey", return_value=({}, {"X": "its launch is not finished"})))
+        os.makedirs(os.path.join(self.dir, "restart"))
+        ra.save(rec)
+        rec = ra.begin(mesh, None, None)
+        self.assertEqual((rec["lanes"]["X"]["owe"], rec["lanes"]["X"]["session_id"], mesh.sent), ("held", "s1", []))
+
+    def test_a_start_that_begins_during_the_look_at_a_held_lane_is_left_alone(self):
+        mesh, row, rec = self.held({"launchPending": False})
+
+        def look(*_):
+            row.update(resumedAt="b", launchPending=True)
+        self.on(mock.patch.object(ra, "came_back", side_effect=look))
+        ra.after(mesh, rec, ["X"])
+        self.assertEqual((rec["lanes"]["X"]["owe"], mesh.sent), ("held", []))
+
     def test_the_wait_for_somebody_elses_launch_ends(self):
         mesh, row, rec = self.held({})
         self.on(mock.patch.dict(os.environ, {"FLEET_RESTART_LOCK_WAIT": "7"}))

@@ -685,7 +685,7 @@ def unconfirmed(mesh, rec, n):
     the commands the summary names, is looked at once more, and then gets what it is owed."""
     x = rec["lanes"][n]
     proof_over(mesh, n, x)
-    if start_failed(n, x):
+    if roster_row(n).get("launchPending"):  # also in a row that lost its session id at a sign-in
         return True
     try:
         now = came_back(mesh, n, x)
@@ -702,7 +702,7 @@ def unconfirmed(mesh, rec, n):
     if now is None and not again and x.get("why") != UNSURE:
         now = x.get("why")  # what else was wrong with that start still is
     settle(rec, n, now, other=again or bool(x.get("other")))
-    return False
+    return x["owe"] == "held"  # a start that began during this look
 
 
 def after(mesh, rec, names):
@@ -977,8 +977,8 @@ def begin(mesh, a, me):
     # one that came back in another conversation, whose own session is only in this record, and one whose start was never
     # confirmed: named until somebody starts it anew
     for n, x in (old or {}).get("lanes", {}).items():
-        if (x["state"] == "failed" and (x.get("owe") == "held" or str(x.get("why")).startswith("it came back ")) and "begun" in x
-                and (not restarted_since(n, x) or start_failed(n, x))
+        if (x["state"] == "failed" and (x.get("owe") == "held" or str(x.get("why")).startswith("it came back ") and "begun" in x
+                                        and (not restarted_since(n, x) or start_failed(n, x)))
                 and (n in targets or n in untouched) and (roster_row(n).get("status") or "live") == "live"):
             targets[n] = x
             untouched.pop(n, None)
