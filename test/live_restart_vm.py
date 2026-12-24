@@ -188,12 +188,14 @@ def before(run):
     if how == "wait":
         step += "call peer_inbox and do what a FLEET message there says, then "
     with open(os.path.join(WORK, "cond.txt"), "w") as f:
-        f.write("/goal The file %s/finish exists (goal file %s). Another program makes it; never make it yourself. Each "
+        f.write("/goal The file %s/finish exists (goal file %s; the file wins). Another program makes it; never make it yourself. Each "
                 "turn: %srun `ls %s`, and end the turn with one short line. Stop after 200 turns.\n" % (WORK, goal, step, WORK))
     with open(os.path.join(WORK, "prompt.txt"), "w") as f:
         f.write("You are a test lane. Reply with the one word READY and wait. Do only what a later message asks.\n")
     check("launch PLAIN", fleet("launch", "--dir", WORK, "PLAIN", "prompt", os.path.join(WORK, "prompt.txt"))[0] == 0)
     check("launch GOALL", fleet("launch", "--dir", WORK, "GOALL", "goal", os.path.join(WORK, "cond.txt"))[0] == 0)
+    if FAILS:
+        return
     r = roster()
     sids = {n: (r.get(n) or {}).get("session_id") for n in ALL}
     check("every session has an id", all(sids.values()), sids)
