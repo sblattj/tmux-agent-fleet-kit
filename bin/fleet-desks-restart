@@ -157,6 +157,7 @@ if [ "$move" = 1 ]; then LOG=$STATE/log/desk-move-$desk.log; WIN=desk-move-$desk
 command -v jq >/dev/null 2>&1 || die "missing dependency: jq"
 command -v tmux >/dev/null 2>&1 || die "missing dependency: tmux"
 . "$ROOT/lib/fleet_desks_lock.sh"  # issue #228: the fleet-wide desks layout lock (needs STATE)
+LOCK_CMD='*desk*-restart*'  # what runs under $LOCK/pid: this script, or launch/desk-restart-DESK.sh on its way to it
 
 # ------------------------------------------------------------------ the runner (in the fleet-bg window, or --wait)
 log() { mkdir -p "$STATE/log"; printf '%s %s\n' "$(now)" "$*" | tee -a "$LOG"; }
@@ -822,13 +823,11 @@ sid=$(roster_get "$desk" session_id); cli=$(roster_get "$desk" cli)
 recover_move() { # issue #660: finish or undo a move whose runner stopped half way (synchronous, in the caller's shell)
   local op rpid mode fcli fsid tcli tsid p ncli nsid out msg rb rrc relaynote= mlock_err= dir
   if [ ! -f "$MREC" ]; then echo "OK $desk: no interrupted desk move"; return 0; fi
-  op=$(cat "$LOCK/pid" 2>/dev/null || true)
-  if [ -n "$op" ] && kill -0 "$op" 2>/dev/null; then die "a restart or move of $desk is still running (runner pid $op, log $LOG)"; fi
   rpid=$(python3 "$MOVE_PY" get "$desk" runner || true)
   if [ -n "$rpid" ] && [ "$rpid" != $$ ] && kill -0 "$rpid" 2>/dev/null && ps -p "$rpid" -o args= 2>/dev/null | grep -q fleet-desks-restart; then
     die "the move of $desk is still running (runner pid $rpid, log $LOG)"
   fi
-  mkdir -p "$STATE/locks" "$STATE/log"; rm -rf "${LOCK:?}"; mkdir "$LOCK" || die "could not take the lock $LOCK"
+  mkdir -p "$STATE/locks" "$STATE/log"; op=$(dir_lock_take "$LOCK" "$LOCK_CMD" 30) || die "a restart or move of $desk is still running (runner pid $op, log $LOG)"
   echo $$ > "$LOCK/pid"; trap 'rm -rf "${LOCK:?}"' EXIT
   move_lock || die "$mlock_err"
   mode=$(python3 "$MOVE_PY" get "$desk" mode || true)
@@ -930,11 +929,7 @@ if [ "$dry" = 1 ]; then
   exit 0
 fi
 mkdir -p "$STATE/locks" "$STATE/log" "$STATE/launch"
-if ! mkdir "$LOCK" 2>/dev/null; then
-  op=$(cat "$LOCK/pid" 2>/dev/null || true)
-  if [ -n "$op" ] && kill -0 "$op" 2>/dev/null; then die "a restart of $desk is already pending (runner pid $op, log $LOG)"; fi
-  rm -rf "${LOCK:?}"; mkdir "$LOCK" || die "could not take the lock $LOCK"
-fi
+op=$(dir_lock_take "$LOCK" "$LOCK_CMD" 30) || die "a restart of $desk is already pending (runner pid $op, log $LOG)"
 touch "$LOCK/started"  # the relaunched launch script must be newer than this stamp (ROLE-CURRENT, compared by newer())
 : > "$LOG"
 if [ "$wait" = 1 ]; then echo $$ > "$LOCK/pid"; runner; exit $?; fi

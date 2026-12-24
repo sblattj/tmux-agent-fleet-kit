@@ -795,8 +795,12 @@ class Scan(Base):
 
     def test_lifecycle_commands_and_gates(self):
         self.put("moves/W1/transaction.json", {})
-        self.put("release-gate/abc123.lock", "%d\n" % os.getpid())
+        gate = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "fleet-release-gate", "run"])
+        self.addCleanup(gate.wait)
+        self.addCleanup(gate.kill)
+        self.put("release-gate/abc123.lock", "%d\n" % gate.pid)
         self.put("release-gate/dead.lock", "99999999\n")
+        self.put("release-gate/reused.lock", "%d\n" % os.getpid())  # a later program has the number, after a power cut
         lock = self.put("move-locks/P1.lock", "")
         os.makedirs(os.path.join(self.st, "locks"), exist_ok=True)
         os.symlink(str(os.getpid()), os.path.join(self.st, "locks", "desks-layout"))

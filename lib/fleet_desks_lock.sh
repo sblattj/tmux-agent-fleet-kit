@@ -10,6 +10,7 @@
 # Needs: STATE set before sourcing.
 
 DESKS_LOCK=$STATE/locks/desks-layout
+. "${BASH_SOURCE[0]%/*}/fleet_stale_lock.sh"
 
 desks_lock_holder() { readlink "$DESKS_LOCK" 2>/dev/null || true; }
 
@@ -28,17 +29,19 @@ desks_lock_live() { # pid -> 0 when that pid, which the lock names, still holds 
   [ -z "$now" ] || [ "$now" = "$boot" ]
 }
 
+desks_lock_clear() ( # pid, judged gone -> removes its lock, unless another waiter did and took it
+  stale_lock_alone 9 || exit 1
+  [ "$(desks_lock_holder)" = "$1" ] && ! desks_lock_live "$1" || exit 0
+  rm -f "$DESKS_LOCK" "$DESKS_LOCK.boot"  # the note too: it would call a new holder with this number stale
+) 9>> "${DESKS_LOCK%/*}/.take.desks-layout"
+
 desks_lock_take() { # pid wait-secs -> 0 when taken; 1 when another live holder kept it past wait-secs (prints its pid)
   local me=$1 wait=$2 end op
   end=$(( $(date +%s) + wait ))
   mkdir -p "${DESKS_LOCK%/*}"
   until ln -s "$me" "$DESKS_LOCK" 2>/dev/null; do
     op=$(desks_lock_holder)
-    if [ -n "$op" ] && ! desks_lock_live "$op"; then
-      # stale: its holder is gone. Re-read first so a waiter never removes a lock another waiter just took
-      [ "$(desks_lock_holder)" != "$op" ] || rm -f "$DESKS_LOCK"
-      continue
-    fi
+    if [ -n "$op" ] && ! desks_lock_live "$op" && desks_lock_clear "$op"; then continue; fi
     if [ "$(date +%s)" -ge "$end" ]; then printf '%s' "$op"; return 1; fi
     sleep 0.5
   done
@@ -46,5 +49,5 @@ desks_lock_take() { # pid wait-secs -> 0 when taken; 1 when another live holder 
 }
 
 desks_lock_drop() { # pid -> removes the lock only when that pid holds it
-  [ "$(desks_lock_holder)" != "$1" ] || rm -f "$DESKS_LOCK"
+  [ "$(desks_lock_holder)" != "$1" ] || rm -f "$DESKS_LOCK.boot" "$DESKS_LOCK"
 }

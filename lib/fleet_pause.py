@@ -742,7 +742,7 @@ def scan_commands():
                 pid = f.read().split()[0]
         except (OSError, IndexError):
             continue
-        if _alive(pid):
+        if rh.runs(pid, "release-gate"):
             out.append(item("release-gate", os.path.basename(p)[:12], "the release gate runs for %s, pid %s" % (
                 os.path.basename(p)[:12], pid)))
     return out
