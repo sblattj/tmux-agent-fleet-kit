@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stub Claude for test_keep_warm.py, which copies it into the test's own folder. Files next to it steer it:
   version       what --version prints
+  rows          the folder of Claude's list of sessions
   screen        what the live session shows above its input box
   answer.json   what a copy (-p) prints, merged into a good "ok" answer. {"do": "hang"} it never answers; "crash" it
                 prints nothing; "child" it leaves a child process behind; "holder" one in a session of its own that holds its output
@@ -40,10 +41,17 @@ elif "-p" in args:
         row["child"] = subprocess.Popen(["sleep", "30"], start_new_session=True).pid
     with open(os.path.join(HERE, "copies.jsonl"), "a") as fh:
         fh.write(json.dumps(row) + "\n")
+    mine = os.path.join(load("rows", ""), "%d.json" % os.getpid())  # its row in the list of sessions, as Claude does
+    sock = os.path.join(HERE, "%d.sock" % os.getpid())
+    for p, doc in ((sock, {}), (mine, {"pid": os.getpid(), "sessionId": "copy", "messagingSocketPath": sock})):
+        with open(p, "w") as fh:
+            json.dump(doc, fh)
     if do in ("hang", "holder"):
         time.sleep(600)
     if do == "crash":
         sys.exit(3)
+    os.unlink(mine)
+    os.unlink(sock)
     doc = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "result": "ok",
            "usage": {"input_tokens": 2, "cache_read_input_tokens": 149900, "cache_creation_input_tokens": 90,
                      "output_tokens": 4}, "modelUsage": {"m": {}}}

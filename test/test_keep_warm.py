@@ -62,6 +62,7 @@ class Case(unittest.TestCase):
         self.addCleanup(env.stop)
         self.setting(ON)
         self.sign_in(WHO)
+        self.steer("rows", os.path.join(self.box.root, "claude", "sessions"))
 
     def setting(self, text):
         with open(self.box.roles, "w") as fh:
@@ -311,13 +312,18 @@ class Pings(Case):
             self.assertIn("no answer in time", self.cmd("tick")[1])
         (c,) = self.copies()
         self.assertRaises(ProcessLookupError, os.kill, c["pid"], 0)
-        self.assertEqual(os.listdir(os.environ["TMPDIR"]), [])
+        self.assertEqual((os.listdir(os.environ["TMPDIR"]), self.rows()), ([], []))
 
     def gone(self, pid):
         def look():
             p = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
             return not p or p.startswith("Z")
         self.wait(look, "process %d to end" % pid)
+
+    def rows(self):
+        """What Claude lists of the copies: rows and sockets."""
+        return [n for n in os.listdir(os.path.join(self.box.root, "claude", "sessions")) if n == "%d.json" % self.copies()[-1]["pid"]] + [
+            n for n in os.listdir(self.bin) if n.endswith(".sock")]
 
     def test_what_a_copy_started_ends_with_it(self):
         self.ready()
@@ -372,7 +378,7 @@ class Pings(Case):
                 self.assertEqual(kw.logged()[-1]["why"], "did not finish")
                 self.assertIn("did not finish", self.fleet_log())
             self.gone(pid)
-            self.assertEqual(os.listdir(os.environ["TMPDIR"]), [])
+            self.assertEqual((os.listdir(os.environ["TMPDIR"]), self.rows()), ([], []))
             self.assertEqual(self.why(), "its last ping was no good (did not finish)")
             os.unlink(os.path.join(self.box.state, "keep-warm", self.name + ".json"))
 

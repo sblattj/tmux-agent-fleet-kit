@@ -292,6 +292,17 @@ def kill(p):
         pass
 
 
+def forget_row(pid):
+    """A copy that was killed could not take back its row in Claude's list of sessions, nor its socket."""
+    row = os.path.join(mesh._claude_home(), "sessions", "%d.json" % pid)
+    sock = cl.read_json(row).get("messagingSocketPath")
+    for p in (row, sock if isinstance(sock, str) and os.path.basename(sock) == "%d.sock" % pid else None):
+        try:
+            os.unlink(p or row)
+        except OSError:
+            pass
+
+
 def end_leftover():
     """The copy of a run that was killed before it could end it. Called under the lock, so no run owns it any more."""
     left = cl.read_json(state("copy.json"))
@@ -304,6 +315,7 @@ def end_leftover():
             os.killpg(pid, signal.SIGKILL)
         except OSError:
             pass
+        forget_row(pid)
     shutil.rmtree(d, ignore_errors=True)
     os.unlink(state("copy.json"))
 
@@ -347,6 +359,7 @@ def run_copy(sid, how):
             kill(p)  # what it started too
             p.stdout.close()  # not read to its end: a child in a session of its own may hold it open
             p.wait()
+            forget_row(p.pid)
         shutil.rmtree(d, ignore_errors=True)
         try:
             os.unlink(state("copy.json"))
