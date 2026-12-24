@@ -121,7 +121,7 @@ class index:
             if not isinstance(row, dict) or not isinstance(row.get("id"), str):
                 continue
             self.by_id[row["id"]] = row
-        for row in self.by_id.values():
+        for row in list(self.by_id.values()):
             for alias in row["aliases"] if isinstance(row.get("aliases"), list) else ():
                 if isinstance(alias, str):
                     self.by_id.setdefault(alias, row)

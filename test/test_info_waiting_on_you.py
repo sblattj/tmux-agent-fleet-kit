@@ -181,7 +181,7 @@ class WaitingOnYou(tb.Base):
         self.model()
         self.assertEqual(sorted(self.rows()), ["demo-alias", "demo-joined", "demo-parked", REAL])
         self.assertEqual(self.count(), "4")
-        self.assertIn("Q8  the question on the desk", "\n".join(self.you()), "the desk's words, not the lane's")
+        self.assertRegex("\n".join(self.you()), r"Q8  [A-Z][A-Z0-9 -]+  the question on the desk")  # label (#1052), then the desk's words
         self.assertNotIn("more open call", "\n".join(self.you()))
 
     def test_a_lane_that_waits_on_two_calls_says_so(self):

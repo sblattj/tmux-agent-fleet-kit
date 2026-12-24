@@ -43,6 +43,7 @@
 - `fleet desks restart` and `fleet desks move` no longer call a desk that is back "down" when its pane was the only one on the fleet's tmux server (fixes #1067). Stopping that pane ends the server, and the new server gives the desk the same pane number again. A pane now counts as the old one only on the same server.
 - When a process began is read the same in every language and time zone (refs #1063). `fleet prepare-restart`, `fleet restore`, `fleet pause` and `fleet restart --all` use it to tell whether a run they noted is still alive.
 - The account-dialog watcher types nothing while the fleet is paused or asleep (refs #1077). It still helps a lane that a restore brings back.
+- `fleet decisions queue`, `ll`, `lc` and `lr` no longer crash when the store has a call with an alias that has no row of its own (fixes #1090). In that case the info pane also drew its "waiting on you" calls with no labels; it shows them again.
 
 ## v1.0.47 (2026-12-24)
 

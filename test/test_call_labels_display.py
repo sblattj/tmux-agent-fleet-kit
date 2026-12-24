@@ -228,6 +228,14 @@ class WhatCounts(LabelBase):
         self.assertEqual(self.store.read_bytes(), before)
 
 
+class OldAlias(LabelBase):
+    def test_an_alias_without_a_row_of_its_own_breaks_no_view(self):
+        self.write(self.answered(aliases=["Q627"]), self.call(followUpTo="Q627"))
+        for view in ("cards", "ll", "lc", "lr"):
+            with self.subTest(view=view):
+                self.assertIn("FOLLOW-UP", self.show(view))
+
+
 class FollowUpReference(LabelBase):
     def ask(self, *args):
         return self.run_fleet("decisions", "ask", "Which handle?", "--options", "brass,steel", *args)
