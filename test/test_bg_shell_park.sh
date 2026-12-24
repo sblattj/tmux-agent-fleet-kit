@@ -108,6 +108,12 @@ cfix claude-achieved "$(uid 12)"; p12=$(mkwin m12); addlane m12 claude worker "$
 out=$("$LC" park m12 --no-compact --force 2>&1); rc=$?
 eq "park --force parks it in a turn too" "0 parked" "$rc $(lstat m12)"
 
+cfix claude-achieved "$(uid 13)"; p13=$(mkwin m13); addlane m13 claude worker "$(uid 13)" "$p13"; busy 13; bgrec 13 bmoved13 "Not readable"
+mkdir -p "$T/pybad"; printf '#!/bin/sh\ncase "$*" in *fleet_bg_tasks.py*) exit 1 ;; esac\nexec %s "$@"\n' "$(command -v python3)" > "$T/pybad/python3"; chmod +x "$T/pybad/python3"
+out=$(PATH="$T/pybad:$PATH" "$LC" park m13 --no-compact 2>&1); rc=$?
+eq "a check that fails is not a lane that runs nothing: refused" "1 live" "$rc $(lstat m13)"
+t "and says it can't tell" has "$out" "can't tell which" || printf '    %s\n' "$out"
+
 # ---- cleanup's quiet list (workers with no goal)
 for i in 4 5; do
   printf '{"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"work"}}\n' \

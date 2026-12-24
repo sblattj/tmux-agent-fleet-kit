@@ -2893,7 +2893,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   (`restart-idle PANE NAME`, `lib/fleet_opencode_idle.py`): a running turn, an open permission prompt or question in any directory
   its server has loaded, text in the box, or a server that does not answer is `busy`. Then `fleet stop` DESK (a dead pane skips it)
   and `fleet desks up --only DESK --resume --reopen DESK [--dir <roster dir>] [--no-proof] [--resume-prompt F]`, both
-  without FLEET_ROLE. Re-arm (issue #246): when a read saw `status` `shell` and the desk's roster cli is claude (or
+  without FLEET_ROLE. A command that Claude moved to the background itself keeps the desk busy (issue #1096) until it
+  ends, or until its own timeout has passed (the call's `timeout`, else 120 s; `fleet_bg_tasks.py names --moved`): the
+  time it would have held the turn without the move. Re-arm (issue #246): when a read saw `status` `shell` and the desk's roster cli is claude (or
   unset), before the stop `lib/fleet_bg_tasks.py live --transcript <CHOME>/projects/*/<sid>.jsonl --since <roster
   resumedAt, else at>` lists the background tasks still running: assistant `tool_use` Monitor or Bash whose
   `tool_result` gave a task id (`Monitor started (task X`; for Bash with `run_in_background: true` also `running in
@@ -3476,7 +3478,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   it (`FAIL NAME has a background command running in its session (Bash DESCRIPTION; ...), which a park would kill; not
   parked ...`) without `--force`. In the middle of a turn the status is `busy` or a dialog, so there park reads the
   transcript (`fleet_bg_tasks.py names --shells`) and refuses the same way while a background Bash command of the lane has
-  no recorded end, one that Claude moved there itself included (issue #1096). At `keep-shell` also: `fleet cleanup` leaves it out of the quiet list, and `fleet night` leaves such a loop lane up. Desks are not
+  no recorded end, one that Claude moved there itself included (issue #1096), or when that check fails. Only the lane's
+  own commands count there, not a subagent's. A command with no DESCRIPTION is named by its program and task id, never
+  by its text. At `keep-shell` also: `fleet cleanup` leaves it out of the quiet list, and `fleet night` leaves such a loop lane up. Desks are not
   held by it: a standing Monitor is status `shell` too.
   After the table (text mode only; `--json` is unchanged) tick prints `chrome tabs: N (agent A, other B)`: N = targets
   of `type` `page` from a read-only `GET <CDP base>/json/list` (the same base as `fleet browse`, 1.5 s timeout);

@@ -15,6 +15,8 @@
 #      them to $FLEET_STATE/desks/<DESK>.rearm.json, and resumes DESK with a first prompt that names each Monitor's
 #      exact input and tells it to re-arm them first (background shells are named, never replayed blindly). The
 #      outcome line names them. Nothing found in the transcript: the outcome line asks the desk to re-arm by hand.
+#      A command Claude moved to the background itself keeps the desk busy until it ends or its own timeout has passed
+#      (issue #1096).
 #   1d. (issue #970) a restart (not a move) of a claude desk with a desk skill (DECIDE) compares the last copy of that
 #      skill its transcript holds (the load, or a compaction's re-attach of it) with the skill file now
 #      (lib/fleet_desk_skill.py). Changed, or never loaded: the resume prompt (after any re-arm lines) tells it to invoke
@@ -229,6 +231,17 @@ idle_now() { # pane sid -> 0 when no turn is running (prints "background task ru
   # No turn is running, so it is idle here; the screen and input-box guards below still apply. `waiting` and any
   # other status stay busy (fail closed).
   case $st in ''|idle) ;; shell) bg=1 ;; *) echo "claude session status $st"; return 1 ;; esac
+  # issue #1096: a command Claude moved to the background after a moment is still what the desk works on, so the stop waits
+  # for it as it did while the command held the turn: until it ends, for no longer than its own timeout
+  if [ -n "$bg" ]; then
+    local tx since runs
+    tx=$(compgen -G "$CHOME/projects/*/$2.jsonl" | head -1 || true)
+    since=$(roster_get "$desk" resumedAt); [ -n "$since" ] || since=$(roster_get "$desk" at)
+    if [ -n "$tx" ]; then
+      runs=$(python3 "$ROOT/lib/fleet_bg_tasks.py" names --moved --transcript "$tx" ${since:+--since "$since"} 2>/dev/null) || runs=
+      if [ -n "$runs" ]; then echo "a command Claude moved to the background still runs ($runs)"; return 1; fi
+    fi
+  fi
   # issue #990: no session file names a desk that just started or moved, so the screen must show a turn by itself
   if tm capture-pane -p -t "$1" 2>/dev/null | python3 "$ROOT/lib/fleet_pane_turn.py" "$(roster_get "$desk" cli)"; then
     echo "a turn is running on screen"; return 1; fi
@@ -304,7 +317,7 @@ rearm_record() { # sid -> writes the re-arm spec and prompt; prints "N|desc; des
     && python3 "$ROOT/lib/fleet_bg_tasks.py" prompt --spec "$spec" --desk "$desk" > "$pf" 2>>"$LOG" && [ -s "$pf" ] \
     || { rlog "re-arm: could not write $spec or its prompt"; rm -f "$tmp" "$pf"; return 0; }
   rm -f "$tmp"
-  jq -r '[.tasks[] | "\(.tool) \(.description // .command | .[0:80])"] | "\(length)|\(join("; "))"' "$spec"
+  jq -r '[.tasks[] | "\(.tool) \(.name)"] | "\(length)|\(join("; "))"' "$spec"
 }
 skill_prompt() { # sid -> issue #970: a resumed claude desk keeps the desk skill text it loaded (a compaction re-attaches
   # that copy, a resume loads nothing), so when the copy its transcript holds differs from the skill file now, or it never

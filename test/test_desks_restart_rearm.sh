@@ -83,17 +83,19 @@ fixture() { # file since-epoch -> a transcript with one live Monitor (WCMD) and 
     # #1096: Claude moved these foreground commands to the background itself: one still runs, one ended
     for x in "MV bmov0001 1007 moved_shell" "MV2 bmov0002 1008 ended_move"; do
       set -- $x
-      jq -cn --arg ts "$now" --arg i "toolu_$1" --arg c "sleep $3" --arg d "$4" '{type:"assistant",timestamp:$ts,message:{content:[{type:"tool_use",id:$i,name:"Bash",input:{command:$c,description:$d}}]}}'
+      jq -cn --arg ts "$now" --arg i "toolu_$1" --arg c "sleep $3" --arg d "$4" '{type:"assistant",timestamp:$ts,message:{content:[{type:"tool_use",id:$i,name:"Bash",input:{command:$c,description:$d,timeout:1}}]}}'
       res "toolu_$1" "$now" "Command was moved to the background (ID: $2) after running for 2s. Output is being written to: /tmp/x." \
         | jq -c --arg t "$2" '.toolUseResult={stdout:"",backgroundTaskId:$t,backgroundOutputPath:"/tmp/x",timedOutAfterMs:2000}'
     done
     printf '{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\\n<task-id>bmov0002</task-id>\\n<status>completed</status>\\n</task-notification>"}\n'
     # an ordinary foreground command that only prints such a text is no background task
     jq -cn --arg ts "$now" '{type:"assistant",timestamp:$ts,message:{content:[{type:"tool_use",id:"toolu_CAT",name:"Bash",input:{command:"cat old.log",description:"printed text"}}]}}'
-    res toolu_CAT "$now" "Command was moved to the background (ID: bfake001) after running for 2s." | jq -c '.toolUseResult={stdout:"x"}'
+    res toolu_CAT "$now" "Command running in background with ID: bfake001." | jq -c '.toolUseResult={stdout:"x"}'
     # a replay record with no timestamp (Claude writes these too): never a start of its own
     jq -cn '{type:"api-request-blob",message:{content:[{type:"tool_use",id:"toolu_BLOB",name:"Monitor",input:{description:"blob",command:"sleep 1006",timeout_ms:3600000}}]}}'
     res toolu_BLOB "$now" "Monitor started (task bblob001)"
+    # odd records: ids that are no strings, half a character in a description, and a command with a secret and no description
+    printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":["x"],"content":"x"}]}}' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":["x"],"name":"Bash","input":{}},{"type":"tool_use","id":"toolu_K","name":"TaskStop","input":{"task_id":["x"]}}]}}'
     echo 'not json'
   } > "$f"
 }
@@ -107,6 +109,18 @@ if [ -f "$LIB" ]; then
   out2=$(python3 "$LIB" live --transcript "$T/unit.jsonl"); rc=$?
   t "bg_tasks: without --since the older pane's Monitor counts" has "$out2" bold0001
   printf '%s' "$out" | jq '{tasks:.}' > "$T/unit.spec.json"
+  nm() { # INPUT-JSON [names args]: how one moved command is named
+    local i=$1; shift
+    { printf '{"type":"assistant","timestamp":"%s","message":{"content":[{"type":"tool_use","id":"n1","name":"Bash","input":%s}]}}\n' "$(iso "$s0")" "$i"
+      jq -cn '{type:"user",message:{content:[{type:"tool_result",tool_use_id:"n1",content:"moved"}]},toolUseResult:{backgroundTaskId:"bnam0001"}}'; } > "$T/n.jsonl"
+    python3 "$LIB" names --transcript "$T/n.jsonl" "$@" 2>&1; }
+  eq "names: a command with no description is named by its program and task id, never its text" "Bash curl (task bnam0001)" "$(nm '{"command":"curl -H \"Authorization: Bearer sk-abc\" https://x"}')"
+  eq "names: nor by a variable set before it" "Bash (task bnam0001)" "$(nm '{"command":"GH_TOKEN=ghp_abc gh api x"}')"
+  eq "names: control characters and half characters are dropped" "Bash Watch [2J x" "$(nm '{"command":"x","description":"Watch \u001b[2J\u0007 x\ud83d"}')"
+  eq "names --moved: one inside its own timeout (120 s when it names none)" "Bash w" "$(nm '{"command":"x","description":"w"}' --moved --now $(( s0 + 100 )))"
+  eq "names --moved: past it, nothing" "" "$(nm '{"command":"x","description":"w"}' --moved --now $(( s0 + 121 )))"
+  eq "names --moved: its own timeout counts" "Bash w" "$(nm '{"command":"x","description":"w","timeout":600000}' --moved --now $(( s0 + 599 )))"
+  eq "names --moved: a command started in the background on purpose is not one" "" "$(nm '{"command":"x","description":"w","run_in_background":true}' --moved --now $(( s0 + 1 )))"
   pr=$(python3 "$LIB" prompt --spec "$T/unit.spec.json" --desk DECIDE)
   eq "bg_tasks: the prompt has two Monitor lines" 2 "$(printf '%s\n' "$pr" | grep -c '^Monitor {')"
   t "bg_tasks: the prompt says re-arm first" has "$pr" "re-arm each standing Monitor with exactly this input"
@@ -165,6 +179,17 @@ t "setup: the standing watch runs in DECIDE's pane" until_ok 40 bash -c 'p=$(tai
 w1=$(watchpid)
 t "setup: its heartbeat is fresh" until_ok 20 fresh_beat
 status DECIDE shell
+
+# #1096: a command Claude moved to the background after a moment is work the desk still waits for. The restart waits for it
+# as it did while that command held the turn: until it ends, or for its own timeout (the fixture's other one is past it)
+DT=$FLEET_CLAUDE_HOME/projects/slug/$dsid.jsonl
+jq -cn --arg ts "$(iso "$(date +%s)")" '{type:"assistant",timestamp:$ts,message:{content:[{type:"tool_use",id:"toolu_ONE",name:"Bash",input:{command:"sleep 1010",description:"one shot"}}]}}' >> "$DT"
+jq -cn '{type:"user",message:{content:[{type:"tool_result",tool_use_id:"toolu_ONE",content:"moved"}]},toolUseResult:{backgroundTaskId:"bone0001"}}' >> "$DT"
+out=$("$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 3 --wait 2>&1); rc=$?
+eq "a moved command inside its own timeout: the restart waits, then stops nothing" 1 "$rc"
+t "and says which command" has "$out" "Bash one shot"
+eq "DECIDE is still on its pane" "$oldp" "$(pane DECIDE)"
+printf '{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\\n<task-id>bone0001</task-id>\\n<status>completed</status>\\n</task-notification>"}\n' >> "$DT"
 
 out=$("$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 60 --wait 2>&1); rc=$?
 eq "restart exits 0" 0 "$rc"; [ "$rc" = 0 ] || printf '    %s\n' "$out" | tail -15

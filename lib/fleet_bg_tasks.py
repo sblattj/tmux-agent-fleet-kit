@@ -18,10 +18,13 @@ A task started before --since (the current pane's launch time: anything older di
 
   fleet_bg_tasks.py live --transcript F [--since ISO] [--now EPOCH]   JSON list of still-running tasks, oldest first
   fleet_bg_tasks.py names --transcript F [--since ISO] [--shells]     the same as one line, `Bash DESCRIPTION; ...`, empty
-                                                                      when none; --shells leaves the Monitors out
+                                                                      when none; --shells leaves the Monitors out,
+                                                                      --moved leaves only the commands Claude moved to
+                                                                      the background that are inside their own timeout
   fleet_bg_tasks.py prompt --spec F --desk D                          the resume prompt that re-arms them
 
-Each task: {tool: Monitor|Bash, task_id, started, description, command, input}. Identical inputs are listed once.
+Each task: {tool: Monitor|Bash, task_id, started, description, command, input, name}. `name` is the description, and with
+none the program and the task id: a command's text can hold a secret. Identical inputs are listed once.
 A transcript line that is not JSON is skipped. Exit 0 with [] when nothing is running; 2 on a usage error.
 """
 import argparse
@@ -36,6 +39,7 @@ EXPIRED = "[Monitor expired after"
 BLOCK = re.compile(r"<task-notification>(.*?)(?:</task-notification>|$)", re.S)
 TASK_ID = re.compile(r"<task-id>([^<]+)</task-id>")
 STARTED = re.compile(r"Monitor started \(task ([A-Za-z0-9_-]+)|running in background with ID: ([A-Za-z0-9_-]+)")
+BASH_TIMEOUT_MS = 120000  # Claude Code's timeout for a Bash call that names none
 STOP_TOOLS = ("TaskStop", "KillShell", "KillBash")
 
 
@@ -82,7 +86,7 @@ def live(path, since=None, now=None):
             # only the session's own records: an api-request-blob replays the same content with no timestamp
             if isinstance(content, list) and e.get("type") in ("assistant", "user"):
                 for c in content:
-                    if not isinstance(c, dict):
+                    if not isinstance(c, dict) or not isinstance(c.get("id") or c.get("tool_use_id"), str):
                         continue
                     if c.get("type") == "tool_use" and e.get("type") == "assistant":
                         inp = c.get("input") if isinstance(c.get("input"), dict) else {}
@@ -91,7 +95,7 @@ def live(path, since=None, now=None):
                             starts[c.get("id")] = {"tool": name, "started": e.get("timestamp"), "input": inp}
                         elif name in STOP_TOOLS:
                             t = inp.get("task_id") or inp.get("shell_id") or inp.get("bash_id")
-                            if t:
+                            if isinstance(t, str):
                                 ended.add(t)
                     elif c.get("type") == "tool_result" and e.get("type") == "user" and c.get("tool_use_id") in starts and not c.get("is_error"):
                         rec, res = starts[c.get("tool_use_id")], e.get("toolUseResult")
@@ -99,7 +103,7 @@ def live(path, since=None, now=None):
                         if not tid and (rec["tool"] == "Monitor" or rec["input"].get("run_in_background") is True):
                             m = STARTED.search(result_text(c.get("content")))
                             tid = (m.group(1) or m.group(2)) if m else None
-                        if tid:
+                        if isinstance(tid, str) and tid:
                             rec["task_id"] = tid
                         else:
                             del starts[c.get("tool_use_id")]
@@ -128,13 +132,35 @@ def live(path, since=None, now=None):
             continue
         seen.add(key)
         out.append({"tool": rec["tool"], "task_id": tid, "started": rec["started"],
-                    "description": inp.get("description", ""), "command": inp.get("command", ""), "input": inp})
+                    "description": inp.get("description", ""), "command": inp.get("command", ""), "input": inp, "name": label(inp, tid)})
     out.sort(key=lambda r: epoch(r["started"]) or 0)
     return out
 
 
+def label(inp, tid):
+    """What to call a task: its description, else its program and task id. Never its command, which can hold a secret."""
+    text = str(inp.get("description") or "")
+    if not text.strip():
+        first = (str(inp.get("command") or "").split() or [""])[0]
+        text = "%s(task %s)" % (first + " " if re.fullmatch(r"[\w./-]{1,60}", first) else "", tid)
+    return " ".join("".join(c if c.isprintable() else " " for c in text).split())[:80]
+
+
 def names(tasks):
-    return "; ".join("%s %s" % (t["tool"], " ".join(str(t["description"] or t["command"]).split())[:80]) for t in tasks)
+    return "; ".join("%s %s" % (t["tool"], t["name"]) for t in tasks)
+
+
+def moved(tasks, now=None):
+    """The commands Claude moved to the background that are still inside their own timeout: the time they would have held
+    the turn for without the move."""
+    now = time.time() if now is None else now
+    out = []
+    for t in tasks:
+        ms, st = t["input"].get("timeout"), epoch(t["started"])
+        if t["tool"] == "Bash" and t["input"].get("run_in_background") is not True and st is not None \
+                and now < st + (ms if isinstance(ms, (int, float)) else BASH_TIMEOUT_MS) / 1000.0:
+            out.append(t)
+    return out
 
 
 def prompt(tasks, desk):
@@ -168,6 +194,8 @@ def main(argv):
     n.add_argument("--transcript", required=True)
     n.add_argument("--since")
     n.add_argument("--shells", action="store_true")
+    n.add_argument("--moved", action="store_true")
+    n.add_argument("--now", type=float)
     b = sub.add_parser("prompt")
     b.add_argument("--spec", required=True)
     b.add_argument("--desk", required=True)
@@ -176,7 +204,8 @@ def main(argv):
         json.dump(live(o.transcript, o.since, o.now), sys.stdout, ensure_ascii=False, indent=1)
         sys.stdout.write("\n")
     elif o.cmd == "names":
-        print(names([t for t in live(o.transcript, o.since) if t["tool"] != "Monitor" or not o.shells]))
+        tasks = [t for t in live(o.transcript, o.since, o.now) if t["tool"] != "Monitor" or not o.shells]
+        print(names(moved(tasks, o.now) if o.moved else tasks))
     else:
         with open(o.spec, encoding="utf-8") as f:
             spec = json.load(f)

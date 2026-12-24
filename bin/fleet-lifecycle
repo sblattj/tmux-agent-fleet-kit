@@ -2735,7 +2735,8 @@ bg_names() { # name idle -> the background commands of a claude lane that still 
   tx=$(compgen -G "$FLEET_CLAUDE_HOME/projects/*/$(roster_get "$1" session_id).jsonl" | head -1 || true)
   [ -n "$tx" ] || return 0
   since=$(roster_get "$1" resumedAt); [ -n "$since" ] || since=$(roster_get "$1" at)
-  python3 "$HERE/../lib/fleet_bg_tasks.py" names --transcript "$tx" ${since:+--since "$since"} $shells 2>/dev/null || true
+  python3 "$HERE/../lib/fleet_bg_tasks.py" names --transcript "$tx" ${since:+--since "$since"} $shells 2>/dev/null \
+    || echo "can't tell which: its transcript did not read"  # never park on a check that failed
 }
 cmd_park() {
   local original_argv=("$@")
