@@ -152,12 +152,15 @@ def boot_id():
 # ---------------------------------------------------------------- what the fleet is
 
 def _panes(mesh):
-    """pane id -> (window index, window name, layout). Empty with no tmux server."""
+    """pane id -> (window index, window name, layout). Empty with no tmux server. A window linked into another session
+    has another index there: the fleet session's row wins."""
     out, text = {}, ""
+    session = os.environ.get("FLEET_TMUX_SESSION") or "fleet"
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        text = fp._lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{pane_id}\t#{window_index}\t#{window_layout}\t#{window_name}"), timeout=15)
-    for ln in text.splitlines():
-        a = ln.split("\t", 3)
+        text = fp._lines(mesh._tmux_argv("list-panes", "-a", "-F", "#{session_name}\t#{pane_id}\t#{window_index}\t#{window_layout}\t#{window_name}"),
+                         timeout=15)
+    for ln in sorted(text.splitlines(), key=lambda ln: ln.split("\t", 1)[0] == session):
+        a = ln.split("\t", 4)[1:]
         if len(a) == 4 and a[1].isdigit():
             out[a[0]] = (int(a[1]), a[3], a[2])
     return out
@@ -534,7 +537,7 @@ def start_lanes(todo, np, live=()):
     for group in fp.waves(rows, desks):
         out = []
         fp.wait_load(out)
-        bad = start_group([rows[n] for n in group if n not in live], np)
+        bad = start_group([rows[n] for n in group], np, live)
         failed.extend(bad)
         goals = {n for n in group if rows[n].get("goalState") == "active" and not rows[n].get("goalWait")}
         fp.confirm_wave([n for n in group if n not in bad], goals, out, restoring=rows)
@@ -545,19 +548,28 @@ def start_lanes(todo, np, live=()):
     return failed
 
 
-def start_group(todo, np):
-    """Start them; returns the names that failed."""
+def start_group(group, np, live=()):
+    """Start those that are not live; returns the names that failed. desks up runs when a desk is missing, or when one that
+    runs is not in its recorded window: a run that was killed left it unplaced (issue #1075)."""
     failed = []
-    desks = [x for x in todo if is_desk(x)]
+    todo = [x for x in group if x["name"] not in live]
+    desks = [x for x in group if is_desk(x)]
+    down = [x for x in desks if x in todo]
+    if down:
+        desks = down  # only these start; desks up places the live ones too, and takes its --dir from one that starts
+    elif desks and not misplaced(desks):
+        desks = []  # all run where they belong: nothing of theirs is touched
     if desks:
-        route = next((x for x in todo if x["name"] == "ROUTE"), desks[0])
+        route = next((x for x in desks if x["name"] == "ROUTE"), desks[0])
         argv = ["desks", "up", "--resume", "--handoff", os.path.join(fp.state_dir(), "handoff"), "--only", ",".join(x["name"] for x in desks)]
         os.makedirs(argv[4], exist_ok=True)
         if route.get("dir"):
             argv += ["--dir", route["dir"]]
         if fleet(*(argv + np), FLEET_ROLE=""):
-            print("FAIL desks up: the workers wait, since each of them needs the desks")
-            return [x["name"] for x in todo]
+            if down:
+                print("FAIL desks up: the workers wait, since each of them needs the desks")
+                return [x["name"] for x in todo]
+            print("WARN desks up failed; the desks run already, check their windows")
     for x in sorted((x for x in todo if not is_desk(x)), key=lambda x: (x.get("index") or 0, x["name"])):
         if lifecycle("reopen", x["name"], *np, FLEET_REOPEN_NO_SPEND_GUARD="1", FLEET_REOPEN_SAME_SESSION="1"):
             print("FAIL %s did not start" % x["name"])
@@ -565,6 +577,53 @@ def start_group(todo, np):
         else:
             print("OK restored %s session %s" % (x["name"], x.get("session_id")))
     return failed
+
+
+def misplaced(desks):
+    """True when a desk is not in the window, by name and index, that the record has for it."""
+    now = snapshot()
+
+    def place(x, row):  # a hidden desk's window takes the first free index: only its name says where it is
+        return row.get("window"), None if x["window"].startswith("hidden-") else row.get("index")
+    return any(x.get("window") and place(x, now.get(x["name"], {})) != place(x, x) for x in desks)
+
+
+def order_windows(want):
+    """Put the workers' windows back in their recorded order: a lane that a later run started sits at the end. Every
+    target names the fleet's session, so a grouped or linked session is never the one that gets reordered."""
+    import fleet_mesh as mesh
+    session = os.environ.get("FLEET_TMUX_SESSION") or "fleet"
+    out = mesh._tmux_out("list-panes", "-s", "-t", "=" + session, "-F", "#{pane_id}\t#{window_id}\t#{window_index}")
+    if out is None:
+        return
+    pane, idx = {}, {}
+    for p, w, i in (ln.split("\t") for ln in out.splitlines()):
+        pane[p], idx[w] = w, int(i)
+    roster = mesh.load_roster()
+    theirs = {pane.get((roster.get(x["name"]) or {}).get("pane")) for x in want if is_desk(x)}
+    wins = []
+    for x in sorted((x for x in want if not is_desk(x)), key=lambda x: (x.get("index") or 0, x["name"])):
+        w = pane.get((roster.get(x["name"]) or {}).get("pane"))
+        if w and w not in theirs and w not in wins:
+            wins.append(w)
+    # swap-window can move the focus, even with -d: the fleet's session, and any grouped with it, get back the window
+    # they showed. No other session on the server is touched.
+    rows = [ln.split("\t") for ln in (mesh._tmux_out(
+        "list-sessions", "-F", "#{session_id}\t#{window_id}\t#{session_name}\t#{session_group}") or "").splitlines()]
+    group = next((r[3] for r in rows if r[2] == session), "")
+    shown = [r[:2] for r in rows if r[2] == session or (group and r[3] == group)]
+    moved = False
+    for w, at in zip(list(wins), sorted(idx[w] for w in wins)):
+        if idx[w] == at:
+            continue
+        other = next(o for o in wins if idx[o] == at)
+        if mesh._tmux_out("swap-window", "-d", "-s", "=%s:%s" % (session, w), "-t", "=%s:%s" % (session, other)) is None:
+            print("WARN the workers' windows are not all back in their order")
+            break
+        idx[w], idx[other] = idx[other], idx[w]
+        moved = True
+    for sid, w in shown if moved else ():
+        mesh._tmux_out("select-window", "-t", "%s:%s" % (sid, w))
 
 
 def drop(rec_or_none):
@@ -638,6 +697,10 @@ def cmd_restore(a):
         gone = sorted({x["name"] for x in rec["lanes"] if x["live"]} - {x["name"] for x in want})
         print("OK all %d lanes and desks run as recorded: status, CLI, session and goal%s" % (
             len(want), "; not brought back: %s" % ", ".join(gone) if gone else ""))
+        try:
+            order_windows(want)
+        except Exception as e:  # noqa: BLE001  the fleet is back; a window out of place must not hold it
+            print("WARN could not put the windows back in order: %s: %s" % (type(e).__name__, e))
         now_snap = snapshot()
         for x in want:
             if x.get("window") and now_snap[x["name"]].get("window") != x["window"]:

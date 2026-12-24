@@ -348,6 +348,9 @@ class Compacts(Case):
         at = []
 
         def press(pane):
+            # rows carry whole seconds: in the second the compact began, the work would read as older than it
+            pressed = int(time.time())
+            self.wait(lambda: int(time.time()) > pressed, "the next second")
             at.append(time.time() + 0.1)
             self.add(f, rows_of("claude", at[0]))
             self.wait(lambda: time.time() > int(at[0]) + 1.1, "a later second")

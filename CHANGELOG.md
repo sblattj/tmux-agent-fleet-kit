@@ -23,6 +23,7 @@
   - Only a new, changed, returned or follow-up call has a label on the page. `SEEN BEFORE` and `OPEN SINCE` are no longer drawn on the page; the call's age still shows. The panes and `lc` keep all labels.
   - A call that comes back from the table shows why it waited, the saved note and the next step, and so does the snoozed list, on the main screen and the CMD tab. `GET /api/v1/calls` has them as `tabled`.
   - `POST /api/v1/answers`, `GET /api/v1/answers`, `/undo` and `/settle` are new, and `GET /api/v1/calls` has `facts` per call. An older hub answers at once, and the page says so.
+- `test/live_restart_vm.sh`: an opt-in test of `fleet prepare-restart`, a real machine restart and `fleet restore` with real Claude Code sessions, in an isolated OrbStack machine (refs #1075). It was run on Linux with the ROUTE and DECIDE desks and two lanes; the other desks and macOS are not covered.
 
 ### Changed
 
@@ -44,6 +45,8 @@
 - When a process began is read the same in every language and time zone (refs #1063). `fleet prepare-restart`, `fleet restore`, `fleet pause` and `fleet restart --all` use it to tell whether a run they noted is still alive.
 - The account-dialog watcher types nothing while the fleet is paused or asleep (refs #1077). It still helps a lane that a restore brings back.
 - `fleet decisions queue`, `ll`, `lc` and `lr` no longer crash when the store has a call with an alias that has no row of its own (fixes #1090). In that case the info pane also drew its "waiting on you" calls with no labels; it shows them again.
+- A `fleet restore` that was killed while the desks came up, then run again, left the desks in a window named after one of them, a spare `home` window, and a lane that started late at the end of the list (refs #1075). `fleet restore` now also runs `fleet desks up` when a desk that runs is not in its recorded window, `desks up` names the shared desk window and drops the idle `home` placeholder, and the workers' windows go back to their recorded order.
+- A goal lane could come back from a pause or a restore without its goal: if it waited on `fleet resume` again just before reading that the fleet had resumed, the kit dropped the re-arm and nothing typed `/goal` back. A wait for a resume that has already come now keeps the re-arm (refs #1075).
 
 ## v1.0.47 (2026-12-24)
 

@@ -50,7 +50,7 @@ has() { printf '%s' "$1" | grep -qF -- "$2"; }
 
 export FLEET_STATE=$T/state
 mkdir -p "$FLEET_STATE" "$T/config"
-printf '/bin/sleep 45\n' > "$T/idle.sh"
+printf 'while read -r _; do :; done\n' > "$T/idle.sh"  # an idle shell: desks up keeps a `home` that runs something (#1075)
 printf "set -g default-command 'exec /bin/sh %s/idle.sh'\nset -s exit-empty off\n" "$T" > "$T/tmux.conf"
 tm -f "$T/tmux.conf" start-server || exit 1
 cat > "$T/bin/claude" <<'STUB'

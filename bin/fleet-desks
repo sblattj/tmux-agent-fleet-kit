@@ -720,10 +720,37 @@ pair() { # window left right [above-left]: one split window, left desk | right d
     changed=1
   else launch_desk "$r" --split-right-of "$l"; changed=1
   fi
-  [ "$dry" = 0 ] && [ "$changed" = 1 ] || return 0
+  [ "$dry" = 0 ] || return 0
+  # also when this run launched nothing: a run that was killed left the window under a desk's own name (issue #1075)
+  [ "$changed" = 1 ] || { no_window "$w" && { unnamed "$l" "$r" || unnamed "$r" "$l"; }; } || return 0
   for d in "$l" "$r"; do
     if live "$d"; then tsoft "window $w: rename" rename-window -t "$(roster_get "$d" pane)" "$w" || true; return 0; fi
   done
+}
+
+unnamed() { # desk other: desk is live and its window still has the name desk or other was launched with
+  local n
+  live "$1" || return 1
+  n=$(tm display-message -p -t "$(roster_get "$1" pane)" '#{window_name}' 2>/dev/null) || return 1
+  [ "$n" = "$1" ] || [ "$n" = "$2" ]
+}
+
+no_window() { # name: the fleet's session has no window of that name
+  ! tm list-windows -t "=$SESSION" -F '#{window_name}' 2>/dev/null | grep -x -- "$1" >/dev/null
+}
+
+drop_placeholder() { # the marked `home` window a desk launch opened the session with, while it is an unwatched idle shell
+  local wid panes mark seen linked used born pid cmd name parents
+  while read -r wid panes mark seen linked used born pid cmd name; do
+    [ "$panes $mark $seen $linked $name" = "1 1 0 0 home" ] || continue  # linked: it is in another session too
+    [ $((used - born)) -le 60 ] || continue  # something happened there long after it was made: a person's now
+    parents=$(ps -A -o ppid=) || continue
+    # keep it when it runs something; awk reads it all, so pipefail sees no SIGPIPE
+    printf '%s\n' "$parents" | awk -v p="$pid" '$1 == p { n++ } END { exit n > 0 }' || continue
+    case ${cmd#-} in sh|bash|zsh|fish|dash|ksh|tcsh|csh) ;; *) continue ;; esac
+    [ "$(tm list-windows -t "=$SESSION" -F x | wc -l | tr -d ' ')" -gt 1 ] || continue
+    tm kill-window -t "$wid" 2>/dev/null || true
+  done < <(tm list-windows -t "=$SESSION" -F '#{window_id} #{window_panes} #{?@fleet_placeholder,1,0} #{window_active_clients} #{window_linked} #{window_activity} #{session_created} #{pane_pid} #{pane_current_command} #{window_name}' 2>/dev/null)
 }
 
 below() { # window bottom top: the bottom desk split under the top one (40%)
@@ -737,7 +764,13 @@ below() { # window bottom top: the bottom desk split under the top one (40%)
 }
 
 inbox_desk() { # issue #345: INBOX (opt-in) joins deskB under LEARN; beside WATCH when LEARN is down; else its own window
-  if running INBOX; then already INBOX; return 0; fi
+  if running INBOX; then
+    already INBOX  # a run that was killed may have left its own window under its name (issue #1075)
+    if [ "$dry" = 0 ] && no_window deskB && unnamed INBOX INBOX; then
+      tsoft "window deskB: rename" rename-window -t "$(roster_get INBOX pane)" deskB || true
+    fi
+    return 0
+  fi
   if idle_parked INBOX; then parked_msg INBOX; return 0; fi
   if ! wanted INBOX; then [ -z "$only_set" ] || left_down INBOX; return 0; fi  # a default run says nothing about it
   if { [ "$dry" = 1 ] && up_ok LEARN; } || live LEARN; then
@@ -923,7 +956,7 @@ deskc() { # window deskC: LISTEN, then the moves from a fleet before deskC, then
   fi
   [ "$dry" = 0 ] || return 0
   home=$(deskc_home)
-  [ -z "$home" ] || [ "$changed$deskc_moved" = 00 ] || tsoft "window deskC: rename" rename-window -t "$(roster_get "$home" pane)" deskC || true
+  [ -z "$home" ] || { [ "$changed$deskc_moved" = 00 ] && [ "$(tm display-message -p -t "$(roster_get "$home" pane)" '#{window_name}' 2>/dev/null)" != "$home" ]; } || tsoft "window deskC: rename" rename-window -t "$(roster_get "$home" pane)" deskC || true
 }
 
 tidy_deskc() { # after a deskC launch or move: LISTEN (60%) over BROWSE (40%) left | OUTBOX full height right
@@ -1150,8 +1183,10 @@ ctrlz_desks
 rgb_desks
 mouse_desks
 
-# fleet launch opened the session with a `home` window; drop it once the desk windows exist
-if [ "$created" = 1 ] && [ "$dry" = 0 ]; then tm kill-window -t "=$SESSION:home" 2>/dev/null || true; fi
+# fleet launch opened the session with a `home` window; drop it once the desk windows exist (issue #1075: also the one
+# a killed run left behind). Only a marked, unwatched, idle one goes, in the run that made the session too: a restore
+# after a reboot takes a while, and someone may be working in that window by then
+[ "$dry" = 1 ] || drop_placeholder
 
 # deskA always sits at window index 0, deskB at 1 and deskC at 2 (lanes open at 3 and up, see fleet launch); the human's
 # current window stays current (swap-window moves focus even with -d, so select it back)
