@@ -323,7 +323,8 @@ class PaneUnderPty(unittest.TestCase):
         self.assertEqual(self.info(), first, "same pid, same startedAt: no exec")
 
     def test_a_new_tree_that_does_not_import_keeps_the_old_pane_with_a_note(self):
-        first = self.started()
+        first = self.started()  # written before the pane imports its views; a drawn tab bar means that import is done
+        self.assertTrue(wait_for(lambda: last_view(self.pane.text()), 40), "a frame (tail %r)" % self.pane.text()[-400:])
         with open(self.kit / "lib" / "fleet_info_views.py", "a") as f:
             f.write("\n)  # a broken release\n")
         (self.kit / "VERSION").write_text("9.9.9\n")

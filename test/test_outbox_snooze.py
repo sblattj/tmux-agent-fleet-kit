@@ -6,6 +6,7 @@ Scratch state, a fake chat and the real bin/fleet, as in the other living tests.
 """
 import datetime as dt
 import json
+import re
 import subprocess
 import sys
 import time
@@ -196,8 +197,16 @@ class Snooze(LivingBase):
         self.fleet("snooze", "d1", "9d")
         self.tick(now)
         told = "\n".join(self.inbox("DECIDE"))
-        self.assertIn("d2", told)
-        self.assertNotIn("d1", told)
+        self.assertTrue(self.names("d2", told), told)
+        self.assertFalse(self.names("d1", told), told)
+
+    def names(self, mid, told):
+        """Whole words: each line also has a random key, and that can contain d1."""
+        return re.search(r"\b%s\b" % re.escape(mid), told)
+
+    def test_the_random_key_of_a_line_is_not_a_draft(self):
+        line = "[outbox reminder 59d1347bdd] draft d2 waits"
+        self.assertEqual([bool(self.names(x, line)) for x in ("d1", "d2")], [False, True])
 
     # ---- coming back
 
