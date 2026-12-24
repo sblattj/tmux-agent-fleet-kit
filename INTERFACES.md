@@ -211,6 +211,8 @@ keep-warm/account.json {key (hash of the signed-in account), since, seen}: a ses
 keep-warm/pings.jsonl  one line per ping: {kind: "ping", at, name, session_id, context, n, ok, why, in, read, write, out, seconds, mb}, and one
                        per return to work after pings: {kind: "back", at, name, session_id, gap, pings, read, write, context, avoided};
                        .lock: one run, so one copy, at a time
+keep-warm/copy.json    {dir, pid} of the copy that runs now; a later run that still finds it ends that copy. keep-warm/errors.json: each
+                       session's last trouble per step, so it is logged once
 log/fleet.log          one line per launch/exit/delivery
 wake.json              {"<NAME>": ISO of the last roles.toml cron wake, "_expiry_checked": ISO, "_expiry_set": [what is due and was woken for]} (issue #143,
                        lib/fleet_tick_hooks.py)
