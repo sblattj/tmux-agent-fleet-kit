@@ -8,7 +8,7 @@ import { LabelTag } from "../../calls/CallLabel";
 import { useOnScreen } from "../../calls/onScreen";
 import { errorNote } from "../../compose/errorNote";
 import { answerOnce, answerState, useAnswers, type Post } from "../answers";
-import { lookAt, oneClick, sections, type Pick } from "../callFacts";
+import { dueSoon, lookAt, oneClick, sections, type Pick } from "../callFacts";
 import { isUnsure } from "../centre/sends";
 import { callKey, callSummary } from "../item";
 import { LiveAnswers } from "../ledger";
@@ -49,8 +49,8 @@ function WaitRow({ call, gone, ...rest }: { call: Call; gone: boolean } & Compon
   return <li ref={useOnScreen<HTMLLIElement>(gone ? null : call.id, call.version)} className="wait-row" {...rest} />;
 }
 
-/** "by 14:30", "by Fri 09:00" */
 const DAY = 86_400_000;
+/** "by 14:30", "by Fri 09:00", "by Jan 4" */
 export function byTime(iso: string, now = new Date()): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
@@ -71,15 +71,13 @@ export function CallTags(p: { call: Call; list?: boolean }): JSX.Element | null 
         {text}
       </span>,
     );
-  // Every call goes out of date some day; in the list that is worth a tag only when it is less than a day off.
   const left = c.dueAt ? Date.parse(c.dueAt) - Date.now() : NaN;
-  if (left > 0 && (!p.list || left < DAY)) add("due", byTime(c.dueAt!), left < 2 * 3_600_000, "after this it is out of date");
+  if (left > 0 && (!p.list || dueSoon(c))) add("due", byTime(c.dueAt!), left < 2 * 3_600_000, "after this it is out of date");
   if (f?.lanes.length) add("lanes", f.lanes.length === 1 ? "1 lane waiting" : `${f.lanes.length} lanes waiting`, false, f.lanes.join(", "));
   if (f?.posts.length) add("posts", "can't be undone", true, `${f.posts.join(", ")}: acts outside the fleet`);
   if (c.stale) add("stale", "out of date", true, c.ageText);
   if (f?.unchecked.length) add("claims", "claims not checked", true);
   if (f?.joinedWith.length) add("joined", `answers ${f.joinedWith.join(", ")} too`);
-  if (c.callLabel) tags.unshift(<LabelTag key="label" label={c.callLabel} short />);
   return tags.length ? <span className="tags">{tags}</span> : null;
 }
 
@@ -172,7 +170,7 @@ export function Decisions(p: DecisionsProps): JSX.Element {
             ? `Open ${c.id} to answer it. The asker picks ${look.asker.letter}, the desk picks ${look.desk.letter}`
             : !rec
               ? `Open ${c.id} to answer it, no recommendation`
-              : `Open ${c.id} to answer it, ${why}. Recommended ${rec.letter}: ${rec.text}`;
+              : `Open ${c.id} to answer it: it ${why}. Recommended ${rec.letter}: ${rec.text}`;
     const open = (byKey: boolean) => {
       if (!r.gone) p.onOpen(callKey(c.id), byKey);
     };
@@ -212,7 +210,14 @@ export function Decisions(p: DecisionsProps): JSX.Element {
             aria-current={p.held === callKey(c.id) ? "true" : undefined}
             onClick={(e) => open(e.detail === 0)}
           >
-            <span className="two-lines">{callSummary(c)}</span>
+            <span className="two-lines">
+              {c.callLabel && (
+                <>
+                  <LabelTag label={c.callLabel} short />{" "}
+                </>
+              )}
+              {callSummary(c)}
+            </span>
           </button>
           <div className="wait-foot">
             <button

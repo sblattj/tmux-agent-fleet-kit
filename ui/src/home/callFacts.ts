@@ -60,6 +60,12 @@ export function oneClick(c: Call): Pick | null {
 /** This option acts outside the fleet, or can't be undone. */
 export const cantUndo = (c: Call, letter: string): boolean => !!c.facts?.posts.includes(letter);
 
+/** Every call goes out of date some day; less than a day away is worth a word. */
+export const dueSoon = (c: Call, now = Date.now()): boolean => {
+  const left = c.dueAt ? Date.parse(c.dueAt) - now : NaN;
+  return left > 0 && left < 86_400_000;
+};
+
 export type Kind = "" | "look" | "due" | "waits";
 export interface Filter {
   q: string;
@@ -77,7 +83,7 @@ const hasWords = (q: string, parts: (string | null | undefined)[]) => {
 export function matches(c: Call, f: Filter): boolean {
   if (f.area && areaOf(c) !== f.area) return false;
   if (f.kind === "look" && !lookAt(c).alone) return false;
-  if (f.kind === "due" && !lookAt(c).now && !c.dueAt) return false;
+  if (f.kind === "due" && !lookAt(c).now && !c.stale && !dueSoon(c)) return false;
   if (f.kind === "waits" && !c.facts?.lanes.length) return false;
   return hasWords(f.q, [c.id, areaOf(c), areaName(areaOf(c)), c.from, c.summary, c.question, ...c.options.map((o) => o.text)]);
 }
