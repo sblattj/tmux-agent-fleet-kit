@@ -72,11 +72,12 @@ WORD_RE = re.compile(r"""(?:[\w./:=@%+,~-]+|'[^']*'|"(?:[^"\\`$]|\\.|\$[A-Za-z_]
 OPEN_HEREDOC_RE = re.compile(r"<<[ ]?\w")  # without quotes on its marker the shell runs what is in it
 # a variable that changes only who runs the create and where, never what git, gh or the shell print
 ASSIGN_RE = re.compile(r"(?:(?:GH|GITHUB|GITLAB|GLAB)_(?:TOKEN|REPO|HOST)|GH_CONFIG_DIR|GH_PROMPT_DISABLED)=.*", re.S)
-# git steps by the options they may have: `add -p`, `commit -v` and an editor print lines of files. TEXT takes the next word
+# git steps by the options they may have: `add -p`, `commit -v` and an editor print lines of files, and a commit hook
+# (commitlint) prints the whole message, so a commit has its text in the command: no -F, no --no-edit. TEXT takes the next word
 GIT_OPTIONS = {"add": re.compile(r"-[Aufv]+|--(?:all|update|force|verbose)?"),
-               "commit": re.compile(r"-[aqsn]+|--(?:all|quiet|signoff|no-verify|allow-empty|amend|no-edit|no-gpg-sign|message=.*|file=.*)?", re.S),
+               "commit": re.compile(r"-[aqsn]+|--(?:all|quiet|signoff|no-verify|allow-empty|amend|no-gpg-sign|message=.*)?", re.S),
                "push": re.compile(r"-[ufq]+|--(?:set-upstream|force|quiet|no-verify|tags|follow-tags|force-with-lease(?:=.*)?)")}
-GIT_TEXT_RE = re.compile(r"-[aqsn]*[mF]|--message|--file")
+GIT_TEXT_RE = re.compile(r"-[aqsn]*m|--message")
 NOT_OPENED_RE = re.compile(r"--(?:dry-run|web|help)\b.*|-[A-Za-z]*[wh].*", re.S)  # create opens nothing, or only a browser
 EXIT_RE = re.compile(r"\[exited with code (\d+)\]\s*\Z")  # how Claude Code ends a background command's output file
 WAIT_DAYS = 7  # how long a backfill keeps looking at a background create that has not ended
@@ -537,7 +538,7 @@ def is_quiet(raw, words):
             return False
         if not one_line(raw[k]) and not words[k].startswith("--message="):
             return False
-        said = said or bool(re.match(r"--(?:message=.|file=.|no-edit)", words[k], re.S))
+        said = said or bool(re.match(r"--message=.", words[k], re.S))
         k += 1
     return said
 

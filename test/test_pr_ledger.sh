@@ -329,11 +329,16 @@ git commit --amend -F "" && gh pr create --fill
 CASES
 mix 479 'git commit -m x; gh pr create --fill' "a\r$W/970\r\n one\n $W/970\n two\n\n[exited with code 1]\n"
 mix 481 'git add -A && git commit -m "Fix it" && git push -u origin "$BRANCH" && gh pr create --fill' "$W/481\n\n[exited with code 0]\n"
-mix 480 "$(printf "git add -A . && git commit -am '- fix it' -- a.txt && git commit --amend --no-edit && git push --force-with-lease && gh pr create --title t --body 'Stacked on\n$W/970\n'")" "error: 'Stacked on\n$W/970\n'\n$W/480\n\n[exited with code 0]\n"
+mix 480 "$(printf "git add -A . && git commit -am '- fix it' -- a.txt && git commit --amend -m 'fix it' && git push --force-with-lease && gh pr create --title t --body 'Stacked on\n$W/970\n'")" "error: 'Stacked on\n$W/970\n'\n$W/480\n\n[exited with code 0]\n"
+# a commit hook (commitlint) prints the whole message: one from a file or from the commit before is not in the command
+mix 482 'git add f && git commit -F ../msg.txt && git push -u origin HEAD && gh pr create --fill' "feat: x\nStacked on:\n$W/970\n$W/482\n\n[exited with code 0]\n"
+mix 483 'git commit --file=../msg.txt && gh pr create --fill' "x\nStacked on:\n$W/970\n\n[exited with code 1]\n"
+mix 484 'git commit --amend --no-edit && git push --force-with-lease && gh pr create --fill' "feat: x\nStacked on:\n$W/970\n$W/484\n\n[exited with code 0]\n"
+mix 485 "$(printf "git commit -m 'feat: x\nStacked on:\n$W/970' && git push && gh pr create --fill")" "feat: x\nStacked on:\n$W/970\n$W/485\n\n[exited with code 0]\n"
 mix 450 'git push 2>&1 && gh pr create --fill 2>&1 | tail -3' "$AE$W/970\n\n[exited with code 0]\n"
 mix 451 'cd "$W" && git add -A && git commit -q -m "Fix it (#12); see <<EOF" && git push -u origin b && gh pr create -R acme/widgets --title "Don'"'"'t stop" --body-file /tmp/b.md 2>&1 | tail -5' "$W/451\n\n[exited with code 0]\n"
 bf; eq "nor any of these; the new PR's own line and a usual tail are read" \
-  "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 420' | paste -sd, -)" "423,451,480,481"
+  "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 420' | paste -sd, -)" "423,451,480,481,485"
 python3 - "$SRC/lib" <<'PY' || fails=$((fails + 1))
 import sys, time
 sys.path.insert(0, sys.argv[1])

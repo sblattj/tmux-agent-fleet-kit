@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- A pull request opened by a `gh pr create` that Claude moved to the background, or started there, is in the PR ledger (fixes #1094). The row is written when `gh` ends, also when the turn or the session ended first, and `fleet who-opened` finds it. A create that was not moved still gets one row, and one that failed gets none, also behind `|| true`.
+  - The daily backfill finds such a create when the lane's `gh` shim did not see it (`gh` called by its full path), from the command's output file.
+  - A lane that already runs has it as soon as the kit checkout it was started from is updated: the `gh` shim and the hook are read from there at each command.
+
 ## v1.0.48 (2026-12-25)
 
 ### Added
@@ -61,11 +67,6 @@
 - `fleet decisions queue`, `ll`, `lc` and `lr` no longer crash when the store has a call with an alias that has no row of its own (fixes #1090). In that case the info pane also drew its "waiting on you" calls with no labels; it shows them again.
 - A `fleet restore` that was killed while the desks came up, then run again, left the desks in a window named after one of them, a spare `home` window, and a lane that started late at the end of the list (refs #1075). `fleet restore` now also runs `fleet desks up` when a desk that runs is not in its recorded window, `desks up` names the shared desk window and drops the idle `home` placeholder, and the workers' windows go back to their recorded order.
 - A goal lane could come back from a pause or a restore without its goal: if it waited on `fleet resume` again just before reading that the fleet had resumed, the kit dropped the re-arm and nothing typed `/goal` back. A wait for a resume that has already come now keeps the re-arm (refs #1075).
-### Fixed
-
-- A pull request opened by a `gh pr create` that Claude moved to the background, or started there, is in the PR ledger (fixes #1094). The row is written when `gh` ends, also when the turn or the session ended first, and `fleet who-opened` finds it. A create that was not moved still gets one row, and one that failed gets none, also behind `|| true`.
-  - The daily backfill finds such a create when the lane's `gh` shim did not see it (`gh` called by its full path), from the command's output file.
-  - A lane that already runs has it as soon as the kit checkout it was started from is updated: the `gh` shim and the hook are read from there at each command.
 
 ## v1.0.47 (2026-12-24)
 
