@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """A draft whose text may already be posted says so in the draft list, the info pane and the Fleet UI, and none of them says
 to send it again (#1041)."""
+import hashlib
 import json
+import re
 import subprocess
 import sys
 import unittest
@@ -325,6 +327,122 @@ class JoinedViews(Views, Joined):
         self.assertIn("It can't be sent now", self.fleet("tell", "z", desk="outbox"))
         self.assertEqual(json.loads(self.fleet("text", "z", "--json", desk="human"))["cardWhy"], said[len("hold: "):])
 
+    def whosaid(self, *mids):
+        """Drafts that whosaid holds, each with the same text and a hash of whosaid's own."""
+        read = [sys.executable, "-c", "import json, sys; d = json.load(open(sys.argv[1])); print(json.dumps("
+                "next(x for x in d if x['id'] == sys.argv[2]) if sys.argv[2:] else d))", str(self.root / "list.json")]
+        cfg = json.loads(self.config.read_text())
+        cfg["adapter"] = {"format": "whosaid", "list": read, "show": read + ["{id}"]}
+        self.config.write_text(json.dumps(cfg))
+        (self.root / "list.json").write_text(json.dumps([
+            {"id": i, "state": "staged", "to": "Pat Doe", "thread_id": THREAD, "text": TEXT, "pages": [], "mentions": [],
+             "content_hash": hashlib.sha256(i.encode()).hexdigest()[:16]} for i in mids]))
+        self.fleet("sync")
+
+    def waiting(self, mid):
+        entry, = [e for e in json.loads(self.fleet("status", "--json", desk="decide"))["drafts"] if e["id"] == mid]
+        return entry["waitsOn"]
+
+    def test_the_same_text_in_whosaid(self):
+        self.whosaid("a", "c")
+        self.approve_shown("a")
+        card = self.shown("c")
+        self.assertIn("the human's send 2", self.waiting("c"))  # control
+        self.expire("a")
+        self.press("a", TEXT, rc=1)
+        said = "sent 1 or not sent 1 in DECIDE first: its text may already be posted by draft a"
+        self.assertEqual(self.recs()["c"], ("hold: " + said, None))
+        self.assertEqual(self.waiting("c"), said)
+        self.assertEqual(json.loads(self.fleet("text", "c", "--json", desk="human"))["cardWhy"], said)
+        self.assertIn("It can't be sent now: " + said, self.fleet("tell", "c", desk="outbox"))
+        self.assertIn("held for this place by draft 1 a", self.say("send " + card[0], card)[1])
+
+    def test_one_question_counts_once(self):
+        self.approved()
+        for mid in "ce":
+            self.draft(mid)
+            self.shown(mid)
+        self.expire("a")
+        self.press("a", TEXT, rc=1)
+        self.assertIn("1 unclear", self.counted())
+        self.fleet("drop", "a")
+        self.assertIn("1 unclear", self.counted())
+        for mid in "ce":
+            self.fleet("snooze", mid, desk="human")
+        self.assertRegex(self.counted(), "1 unclear.*1 snoozed")
+
+    def test_the_old_text_is_held_and_its_draft_was_rewritten(self):
+        """Nothing else asks about the old text once its draft has another."""
+        self.reported()
+        self.change(FRESH)
+        self.draft("c")
+        self.assertIn("1 unclear", self.counted())
+        self.fleet("snooze", "c", desk="human")
+        self.assertIn("1 unclear", self.counted())
+        line, = [x for x in self.views("c")["pane"] if re.match(r"\W*c ", x)]
+        self.assertIn(" HOLD ", line)
+
+    def test_the_other_draft_was_copied_by_hand(self):
+        self.draft("a")
+        self.shown("a")
+        self.fleet("copy", "a", desk="decide")
+        self.draft("c")
+        self.assertIn("1 unclear", self.counted())
+        self.assertIn("may already be posted by draft a", self.recs()["c"][0])
+
+    def test_a_snoozed_combination_with_a_sent_part_stays_away(self):
+        self.draft("a")
+        self.change(FRESH)
+        self.join(FRESH)
+        self.fleet("verify", "b")
+        self.edit("b", mergedFrom=[{**p, "posted": True} for p in self.row("b")["mergedFrom"]])
+        self.assertIn(" HOLD ", self.views("b")["pane"][0])  # control
+        self.fleet("snooze", "b", desk="human")
+        self.assertNotIn(" HOLD ", json.dumps(self.views("b")["pane"]))
+
+    def test_a_hold_without_a_number_waits_for_the_card(self):
+        self.draft("a")
+        self.fleet("copy", "a", desk="decide")
+        self.fleet("drop", "a")
+        self.draft("c")
+        self.assertIn("hold: waits on DECIDE's card number: its text may already be posted by draft a", self.recs()["c"][0])
+        self.assertRegex(self.waiting("c"), "^its text may already be posted; preview by DECIDE")
+        self.assertIn("1 needs a card", self.counted())
+        self.fleet("preview", "c", "--card", desk="decide", rc=1)  # refused, and it gives the hold its number
+        self.assertRegex(self.recs()["c"][0], r"^hold: sent \d+\w* or not sent \d+\w* in DECIDE first")
+        self.assertIn("1 unclear", self.counted())
+
+    def test_a_card_for_an_older_text(self):
+        self.draft("a")
+        card = self.shown("a")
+        self.assertIn("1 to send", self.counted())  # control
+        self.change("Quite other words.\n")
+        self.assertEqual(self.recs()["a"][0], "hold: changed after its card; needs a new card")
+        self.assertIn("a new card by DECIDE: the draft changed after card 1", self.waiting("a"))
+        self.assertIn("1 needs a card", self.counted())
+        self.assertEqual(self.views("a")["toSend"], 0)
+        self.assertNotEqual(self.say("send 1", card)[0], 0)
+        self.shown("a")
+        self.assertIn("1 to send", self.counted())
+
+    def test_holds_that_cannot_be_read_stop_every_offer(self):
+        self.draft("a")
+        self.shown("a")
+        (self.odir / "holds.json").write_text("{")
+        said = "holds.json can't be read; see fleet outbox status"
+        self.assertEqual(self.recs()["a"], ("hold: " + said, None))
+        self.assertEqual(self.waiting("a"), said)
+        self.assertNotIn("to send", self.counted())
+        self.assertIn(" HOLD ", self.views("a")["pane"][0])
+
+    def test_a_damaged_draft_is_counted_and_named(self):
+        self.draft("y")
+        self.shown("y")
+        self.edit("y", members=5)
+        found = json.loads(self.fleet("status", "--json", desk="decide"))
+        self.assertIn("y can't go out", " ".join(found["warnings"]))
+        self.assertIn("1 unreadable", self.counted())
+
     def test_the_lists_agree_with_the_commands(self):
         """Random ledgers: `blocked` (or the draft's own hold) names a draft exactly when `refuse` stops approve."""
         done = subprocess.run([sys.executable, "-c", AGREE], capture_output=True, text=True, timeout=300,
@@ -351,6 +469,9 @@ for turn in range(4000):
          for k in "acx"}
     m = d["b"] = {"id": "b", "app": "teams", "chat": "Pat", "threadId": "t1", "sha": sha("b"),
                   "state": rnd.choice(["verified", "staged", "stale", "drafted"])}
+    if rnd.random() < .3:  # whosaid's: another hash in the ledger, the text's own with its card
+        m.update(sha=sha("whosaid"), source="adapter")
+        m["sendPreview"] = {"what": ob.desk.what(m), "text": [sha("b")]}
     if rnd.random() < .7:
         m["mergedFrom"] = [{"id": k, "sha": d[k]["sha"], **({"posted": True} if rnd.random() < .08 else {})} for k in "abc"]
     if rnd.random() < .3:
@@ -361,14 +482,15 @@ for turn in range(4000):
         if attempt:
             journal.append({"approval": attempt, "id": k, "used": rnd.random() < .7, "version": "v", "at": at})
         now = rnd.choice([d[k]["sha"], sha("old")])
-        rows.append({"key": "k%d" % n, "id": k, "sha": now, "hashes": [now, rnd.choice([sha("b"), sha("p" + k)])], "keys": [],
+        rows.append({"key": "k%d" % n, "id": k, "sha": now, "keys": [],
                      "card": rnd.choice([{}, {"number": n + 1, "letter": ""}]),
                      "places": [{"app": "teams", "thread": p.get("threadId"), "channel": None, "members": [], "name": rnd.choice(["Pat", "Sam"])}],
+                     "hashes": [now, sha("b") if now == m["sha"] else rnd.choice([sha("b"), sha("p" + k)])],
                      "since": at, "reason": rnd.choice(["reported", "copied", "send"]), "attempt": attempt,
                      "answer": rnd.choice([None, None, "sent", "not-sent"]), "differs": rnd.random() < .2})
     said = "b" in h.blocked(d, journal) or any(x["id"] == "b" and x["own"] for x in h.listed(d, journal))
     try:
-        h.refuse(d, m, {**m, "bodyHash": m["sha"], "destination": m["chat"]}, "approve")
+        h.refuse(d, m, {**m, "bodyHash": sha("b"), "destination": m["chat"]}, "approve")
         stops = False
     except ob.Fail:
         stops = True
