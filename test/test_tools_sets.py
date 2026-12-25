@@ -306,13 +306,72 @@ class Sets(unittest.TestCase):
     def test_claude(self):
         rare = {"Workflow", "ScheduleWakeup", "ReportFindings"}
         web = {"WebSearch", "WebFetch"}
-        for answer, want in (("base", {"Skill", "Agent", "Task"} | web | rare), ("skills", {"Agent", "Task"} | web | rare),
-                             ("agents", {"Skill"} | rare), ("web", {"Skill", "Agent", "Task"} | rare),
+        for answer, want in (("base", {"Agent", "Task"} | web | rare), ("skills", {"Agent", "Task"} | web | rare),
+                             ("agents", rare), ("web", {"Agent", "Task"} | rare),
                              ("skills,agents", rare), ("skills,agents,tool:Workflow", rare - {"Workflow"}),
                              ("all", set())):
             with self.subTest(answer):
                 self.assertEqual(self.deny(answer), want)
         self.assertIsNone(resolve("worker", "claude", "base")["set"]["tools"])  # never --tools for a worker
+
+    CAP = {"SLASH_COMMAND_TOOL_CHAR_BUDGET": "3000"}
+    NAMES_ONLY = "skills: names only; add `skills` for the descriptions"
+
+    def test_without_skills_claude_keeps_the_tool_and_caps_its_list(self):
+        self.assertEqual(self.CAP.items() & role_json("decide.claude.json")["env"].items(), self.CAP.items())
+        for answer in answers("worker", "claude"):
+            with self.subTest(answer):
+                r = resolve("worker", "claude", answer)
+                full = "skills" in answer or "all" in answer
+                self.assertEqual(r["set"]["env"], {} if full else self.CAP)
+                self.assertEqual(self.NAMES_ONLY in r["notes"], not full)
+                self.assertNotIn("Skill", r["set"]["deny"])
+                self.assertNotIn("skills", r["out"])
+
+    def test_adding_skills_later_drops_the_cap(self):
+        for adds in ("skills", ["mcp:docs", "skills"]):
+            r = resolve("worker", "claude", "base", adds=adds)
+            self.assertEqual((r["answer"], r["set"]["env"], r["notes"]), (["base"], {}, []))
+        self.assertEqual(resolve("worker", "claude", "base", adds="web")["set"]["env"], self.CAP)
+
+    def test_a_persons_own_skills_budget_is_kept(self):
+        for value in ("20000", "3000", ""):
+            for answer in ("base", "skills", "all"):
+                with self.subTest(value=value, answer=answer):
+                    own = {"SLASH_COMMAND_TOOL_CHAR_BUDGET": value, "OTHER": "1"}
+                    r = resolve("worker", "claude", answer, own_env=own)
+                    self.assertEqual(r["set"]["env"], {})
+                    self.assertNotIn(self.NAMES_ONLY, r["notes"])
+                    self.assertEqual(len(r["notes"]), answer == "base")
+        self.assertEqual(resolve("worker", "claude", "base", own_env={"OTHER": "1"})["set"]["env"], self.CAP)
+        for bad in ("SLASH_COMMAND_TOOL_CHAR_BUDGET=9", ["SLASH_COMMAND_TOOL_CHAR_BUDGET"], 7):
+            with self.subTest(bad), self.assertRaisesRegex(ft.ToolsError, "own_env"):
+                resolve("worker", "claude", "base", own_env=bad)
+
+    def test_a_role_that_blocks_the_skill_tool_wins(self):
+        real = ft._role_part
+
+        def blocked(name, *path):
+            return real(name, *path) + (["Skill"] if (name, path[-1]) == ("worker.claude.json", "deny") else [])
+        with mock.patch.object(ft, "_role_part", blocked):
+            for answer in ("base", "skills", "all"):
+                with self.subTest(answer):
+                    r = resolve("worker", "claude", answer)
+                    self.assertIn("Skill", r["set"]["deny"])
+                    self.assertEqual((r["set"]["env"], r["notes"]), ({}, []))  # no list left to cap or to talk about
+
+    def test_other_clis_keep_their_skills_and_say_so(self):
+        for cli in ("codex", "opencode"):
+            for answer in ("base", "skills", "all"):
+                with self.subTest(cli=cli, answer=answer):
+                    r = resolve("worker", cli, answer)
+                    self.assertNotIn("skill", json.dumps(r["set"]).lower().replace("skill_mcp_dependency_install", ""))
+                    self.assertNotIn("env", r["set"])
+                    self.assertNotIn("skills", r["out"])
+                    self.assertEqual("skills stay" in " ".join(r["notes"]), answer == "base")
+            self.assertEqual(resolve("worker", cli, "base")["set"], resolve("worker", cli, "skills")["set"])
+        for cli in PROBE_CLIS:
+            self.assertFalse(resolve("probe", cli, "base")["set"].get("env"))
 
     def test_claude_never_puts_a_shell_rule_in_the_deny_list(self):
         # a Bash deny rule turns the skip-the-dangerous-rm-dialog setting off; the role guard's hook holds those
@@ -328,7 +387,7 @@ class Sets(unittest.TestCase):
 
     def test_the_left_out_line(self):
         r = resolve("worker", "claude", "base,web")
-        self.assertEqual(r["out"], ["skills", "agents", "browser", "mcp:docs", "tool:Workflow", "tool:ScheduleWakeup",
+        self.assertEqual(r["out"], ["agents", "browser", "mcp:docs", "tool:Workflow", "tool:ScheduleWakeup",
                                     "tool:ReportFindings", "tool:Artifact"])
         self.assertEqual(resolve("worker", "claude", "all")["out"], ["tool:Artifact"])
         self.assertTrue(r["lean"])
@@ -341,8 +400,6 @@ class Sets(unittest.TestCase):
         for s in ("cdp-toolkit", "docs", "notes_db"):
             self.assertIs(c["mcp_servers"][s]["enabled"], False)
         self.assertNotIn("gone.server", c["mcp_servers"])  # a server Codex has no command for breaks its config
-        self.assertNotIn("skills", r["out"])  # no switch for them
-        self.assertIn("skills", " ".join(r["notes"]))
         c = resolve("worker", "codex", "agents,mcp:docs")["set"]["config"]
         self.assertNotIn("agents", c)
         self.assertNotIn("web_search", c)
@@ -352,7 +409,7 @@ class Sets(unittest.TestCase):
 
     def test_opencode(self):
         p = resolve("worker", "opencode", "base")["set"]["permission"]
-        for k in ("skill", "task", "webfetch", "websearch", "codesearch", "cdp-toolkit_*", "docs_*"):
+        for k in ("task", "webfetch", "websearch", "codesearch", "cdp-toolkit_*", "docs_*"):
             self.assertEqual(p[k], "deny", k)
         p = resolve("worker", "opencode", "all")["set"]["permission"]
         self.assertEqual(json.dumps(p), json.dumps(role_json("worker.opencode.json")["permission"]))

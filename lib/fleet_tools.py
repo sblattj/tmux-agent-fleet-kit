@@ -1,11 +1,13 @@
 """Which tools a worker or a probe gets for ROUTE's answer, on each CLI, with every safety block put on last.
 
-  resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=None, saved=False) -> dict
+  resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=None, saved=False,
+          own_env=None) -> dict
 
 answer and adds are names, a comma list or a list: `all`, or `base` plus any of skills, agents (brings web), web,
 browser, desktop, mcp:NAME, tool:NAME. servers are the MCP servers this box has, denied is what `fleet roles mcp-deny
---strict ROLE` printed, probe_servers is {server: [its read-only tools]}. The caller passes them all in: this file reads
-nothing of the box but the kit's own role files. INTERFACES.md ("Lean tools") has the shape of the result.
+--strict ROLE` printed, probe_servers is {server: [its read-only tools]}, own_env is the env the person set themselves
+(their shell and their settings files). The caller passes them all in: this file reads nothing of the box but the kit's
+own role files. INTERFACES.md ("Lean tools") has the shape of the result.
 
 A name that is unknown, blocked, or not on this box is a ToolsError; one this CLI can't give is a NotOnThisCli. With
 saved=True (an answer read back from the roster) such a name is dropped with a note instead, so a lane can still reopen.
@@ -31,10 +33,13 @@ OWN_SERVERS = fleet_roles.STRICT_KEEP
 HUMAN_TOOLS = ("AskUserQuestion", "EnterPlanMode")  # they wait for a human who isn't there
 
 # Claude's tools by the name that gives them
-CLAUDE = {"skills": ("Skill",), "agents": ("Agent", "Task"), "web": ("WebSearch", "WebFetch"),
+CLAUDE = {"agents": ("Agent", "Task"), "web": ("WebSearch", "WebFetch"),
           "tool:Workflow": ("Workflow",), "tool:ScheduleWakeup": ("ScheduleWakeup",),
           "tool:ReportFindings": ("ReportFindings",)}
-OPENCODE = {"skills": ("skill",), "agents": ("task",), "web": ("webfetch", "websearch", "codesearch")}
+OPENCODE = {"agents": ("task",), "web": ("webfetch", "websearch", "codesearch")}
+# No answer takes the skills away: a lane that can't see a skill's name may report DONE without it. On Claude, without
+# `skills` this cap keeps every name in the list and drops nearly all descriptions (as roles/decide.claude.json does)
+SKILLS_CAP = {"SLASH_COMMAND_TOOL_CHAR_BUDGET": "3000"}
 # Artifact has its own switch (an env variable, lib/fleet_artifact_tool.py) and isn't in `all`. Monitor is in base.
 CLAUDE_ONLY = ("tool:Workflow", "tool:ScheduleWakeup", "tool:ReportFindings", "tool:Artifact", "tool:Monitor")
 
@@ -153,6 +158,9 @@ def _put_blocks_last(result, role, cli, servers, denied):
     if cli == "claude":
         blocks = list(HUMAN_TOOLS) + _role_part(name, "permissions", "deny")
         got["deny"] = _uniq(blocks + got["deny"])
+        if "Skill" in got["deny"]:  # no list left to cap or to talk about
+            got["env"] = {}
+            r["notes"] = [n for n in r["notes"] if not n.startswith("skills:")]
         if got["tools"] is not None:
             low = {b.lower() for b in blocks}
             got["tools"] = [t for t in got["tools"] if t.lower() not in low]
@@ -282,21 +290,24 @@ class _Names:
 
 # ---- the sets ----------------------------------------------------------------------------------------------------
 
-def _worker_set(r, cli, have, box, wanted):
+def _worker_set(r, cli, have, box, wanted, own_env):
     """have(name): is it in? Fills set, servers_off and out for a worker, before any block."""
     off = [s for s in box if s not in wanted]
-    out = [g for g in ("skills", "agents", "web") if not have(g)]
+    out = [g for g in ("agents", "web") if not have(g)]
     if cli == "claude":
-        r["set"] = {"tools": None, "deny": [t for n, ts in CLAUDE.items() if not have(n) for t in ts]}
+        r["set"] = {"tools": None, "deny": [t for n, ts in CLAUDE.items() if not have(n) for t in ts], "env": {}}
+        if not have("skills"):
+            if set(SKILLS_CAP) & set(own_env):
+                r["notes"].append("skills: the list follows your own " + ", ".join(SKILLS_CAP))
+            else:
+                r["set"]["env"] = dict(SKILLS_CAP)
+                r["notes"].append("skills: names only; add `skills` for the descriptions")
     elif cli == "codex":
         config = {"mcp_servers": {s: {"enabled": False} for s in off}}
         if not have("agents"):
             config["agents"] = {"enabled": False}
         if not have("web"):
             config["web_search"] = "disabled"
-        if "skills" in out:
-            out.remove("skills")
-            r["notes"].append("Codex has no switch for skills: they stay in")
         r["set"] = {"config": config}
     elif cli == "opencode":
         rules = {t: "deny" for n, ts in OPENCODE.items() if not have(n) for t in ts}
@@ -309,7 +320,10 @@ def _worker_set(r, cli, have, box, wanted):
             else:
                 rules[prefix[s] + "*"] = "deny"
         r["set"] = {"permission": rules, "tools": {}}
-    else:
+    if cli in ("codex", "opencode"):
+        if not have("skills"):
+            r["notes"].append("skills stay as they are on %s: the answer changes nothing there" % cli)
+    elif cli != "claude":
         r["set"] = {"tools": ["*"], "rules": []} if cli == "kiro" else {"deny": []}
         r["lean"], off, out = False, [], []
         r["notes"].append("%s starts with all, whatever the answer: nothing is left out" % cli)
@@ -323,7 +337,7 @@ def _probe_set(r, cli, have, box, probe_servers):
     extras = [n for n in PROBE_EXTRAS if have(n) and cli in PROBE_EXTRAS[n]]
     more = [t for n in extras for t in PROBE_EXTRAS[n][cli]]
     if cli == "claude":
-        r["set"] = {"tools": _uniq(list(PROBE_BASE["claude"]) + more), "deny": []}
+        r["set"] = {"tools": _uniq(list(PROBE_BASE["claude"]) + more), "deny": [], "env": {}}
         r["servers"] = {s: list(probe_servers[s]) for s in box if have("mcp:" + s)}
         r["out"] = [n for n in PROBE_EXTRAS if n not in extras] + ["mcp:" + s for s in box if s not in r["servers"]]
     elif cli == "opencode":
@@ -346,7 +360,7 @@ def _check_probe_servers(probe_servers):
             raise ToolsError("the probe server %s needs a list of its read-only tools, by name" % ascii(s))
 
 
-def resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=None, saved=False):
+def resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=None, saved=False, own_env=None):
     """The tool set for this answer. See the top of the file."""
     if role not in fleet_roles.STRICT_ROLES:
         raise ToolsError("only a worker or a probe has a tool answer, not %s" % ascii(role))
@@ -354,6 +368,9 @@ def resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=Non
         raise ToolsError("unknown CLI %s" % ascii(cli))
     servers, denied = _strings("servers", servers), _denied(denied)
     probe_servers = {} if probe_servers is None else probe_servers
+    own_env = {} if own_env is None else own_env
+    if not isinstance(own_env, dict):
+        raise ToolsError("own_env must be {name: value}, the env the person set themselves")
     if role == "probe":
         import fleet_probe  # here: a worker's launch doesn't need it
         ok, why = fleet_probe.can_host(cli)
@@ -374,5 +391,5 @@ def resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=Non
         _probe_set(r, cli, have, names.free, probe_servers)
     else:
         wanted = [s for s in names.free if have("browser" if s == BROWSER else "mcp:" + s) or have("mcp:" + s)]
-        _worker_set(r, cli, have, names.free, wanted)
+        _worker_set(r, cli, have, names.free, wanted, own_env)
     return _put_blocks_last(r, role, cli, servers + list(probe_servers), denied)

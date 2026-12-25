@@ -5871,7 +5871,7 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
 
 Not used by any launch yet. Later parts build on these three.
 
-**1. `lib/fleet_tools.py`: `resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=None, saved=False)`**
+**1. `lib/fleet_tools.py`: `resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=None, saved=False, own_env=None)`**
 
 - `role` is `worker` or `probe`. `answer` and `adds` are a comma list or a list of names: `all`, or `base` plus `skills`,
   `agents` (brings `web`), `web`, `browser`, `desktop` (never in `adds`), `mcp:NAME`, `tool:NAME` (`Workflow`,
@@ -5883,6 +5883,9 @@ Not used by any launch yet. Later parts build on these three.
   kit's own role files. A server missing from `servers` is not left out by `base`. On Codex a denied one that is missing
   there is not switched off in `config` either, so pass the whole list. Both must be a list or tuple; a denied entry
   that is no server name (a stray space, `mcp:NAME`, unsplit JSON) or is the fleet's own server is a `ToolsError`.
+- `own_env` (`{name: value}`) is the env the person set themselves, in their shell or their Claude settings files. A
+  skills budget there is kept. Never pass the cap of an earlier start of the lane or of a desk as the person's: on a
+  reopen or an add, read it from the person's own files, and write the env from the new result, so an old cap goes.
 - Errors: `ToolsError` (unknown, blocked or missing name, empty answer, a role file it can't read; the text lists what can
   be named) and its subclass `NotOnThisCli` with `.cli` and `.names` (fall back or refuse as `--needs` does). An answer
   nobody gave is the caller's case. `saved=True`, for an answer read back from the roster: a name that is unknown,
@@ -5902,7 +5905,7 @@ Not used by any launch yet. Later parts build on these three.
 
 | CLI | `set` | Goes where |
 |---|---|---|
-| Claude | `deny`: tool names. `tools`: a probe's allow list, `null` for a worker | `--disallowed-tools`; `--tools`. `servers_off` as `deniedMcpServers` |
+| Claude | `deny`: tool names. `tools`: a probe's allow list, `null` for a worker. `env`: the skills cap, or empty | `--disallowed-tools`; `--tools`; `env` of the lane's settings file. `servers_off` as `deniedMcpServers` |
 | Codex | `config`: nested keys, the denied and left-out servers and the profile's own blocks included | `-c` or `CODEX_CONFIG`, after anything the user passes in |
 | OpenCode | `permission` in rule order (the last match wins) and `tools` | the top level and the lane's agent, both. A left-out server is a `NAME_*` rule there; switch only `blocked` ones off for good |
 | Kiro | `tools`, `rules` | the agent file. Leave `servers_off` out of it (UNPROVEN) |
@@ -5910,8 +5913,13 @@ Not used by any launch yet. Later parts build on these three.
 
 - `tool:Artifact` in `names` means "keep it" (`lib/fleet_artifact_tool.py`); it isn't in `all`. `desktop` isn't either: a
   lane that has it can't reopen. `desktop` and `browser` still need the checks `--needs` makes.
-- Codex has no switch for skills, so they stay in and `notes` says so. `skills` is one name, one row per CLI in the
-  tables at the top of the file; what it means may still change, so nothing else should depend on it.
+- `skills` never takes the Skill tool away and is never in `out`. On Claude, without it `set.env` has
+  `SLASH_COMMAND_TOOL_CHAR_BUDGET=3000` (`SKILLS_CAP`): every skill's name stays in the list, nearly all descriptions
+  go, and `notes` says so. With `skills` or `all` there is no cap from the kit. On Codex and OpenCode skills stay as they
+  are, with a note. A role file that denies `Skill` still wins.
+- For ROUTE's guide: "Workers see every skill's name but almost no descriptions. Name the skill in the goal when you
+  know it. Add `skills` when the work may need one you can't name. Unsure: `all`." In a trial, 3 capped lanes missed a
+  vaguely named skill and reported DONE with a wrong result.
 - UNPROVEN: what Codex does with `enabled = false` for a server it doesn't have. `resolve` writes it only for names in
   `servers`; prove it before any launch writes one for another name.
 - If an add is already there is the caller's check: compare `names`.
