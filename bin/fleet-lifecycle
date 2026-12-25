@@ -2754,16 +2754,19 @@ compact_settled() { # name: park's compact poll (issue #604). 0 once the compact
 
 bg_names() { # name idle turn -> the background commands of a claude lane that still run, on one line (lib/fleet_bg_tasks.py).
   # idle=true: Claude itself says something runs, so its Monitors are named too; in a turn only commands hold the lane
-  local tx since pid sid shells=--shells; local -a txs=()
+  local tx since pid sid now shells=--shells; local -a txs=()
   [ "$2" != true ] || shells=
+  pid=$(roster_get "$1" pid)
   if [ "$3" = unknown ]; then  # no live Claude reports this session; with its own process gone too, nothing of it runs
-    pid=$(roster_get "$1" pid)
     case $pid in ''|*[!0-9]*) ;; *) ps -p "$pid" >/dev/null 2>&1 || return 0 ;; esac
   fi
+  now=$(pyh swapped "$1" 2>/dev/null || true)
+  # its status is `shell` while a command runs, so an idle one has none, whatever an old transcript left without an end
+  if [ "$2" != true ] && [ -n "$now" ] && jq -e '.status == "idle"' "$FLEET_CLAUDE_HOME/sessions/$pid.json" >/dev/null 2>&1; then return 0; fi
   since=$(roster_get "$1" resumedAt); [ -n "$since" ] || since=$(roster_get "$1" at)
   # the lane's Claude can have gone on in another session (issue #359): what the first one started can still run, and its
   # end is written in the new one, so both are read together
-  for sid in $(roster_get "$1" session_id) $(pyh swapped "$1" 2>/dev/null || true); do
+  for sid in $(roster_get "$1" session_id) $now; do
     tx=$(compgen -G "$FLEET_CLAUDE_HOME/projects/*/$sid.jsonl" | head -1 || true)
     [ -z "$tx" ] || txs+=(--transcript "$tx")
   done

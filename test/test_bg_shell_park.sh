@@ -189,6 +189,15 @@ eq "status shell in the new session holds the lane" "1 live" "$rc $(lstat m20)" 
 busy 21; mv "$FLEET_CLAUDE_HOME/sessions/21.json" "$FLEET_CLAUDE_HOME/sessions/$$.json"
 out=$("$LC" park m20 --no-compact 2>&1); rc=$?
 eq "control: ended, the lane parks" "0 parked" "$rc $(lstat m20)" || printf '    %s\n' "$out"
+# an old command with no end on record does not hold a lane whose new session is idle; in a turn it still does
+cfix claude-achieved "$(uid 22)"; p22=$(mkwin m22); addlane m22 claude worker "$(uid 22)" "$p22" "{\"pid\":$$}"
+bgrec 22 bold22 "Never told of its end"
+busy 21; mv "$FLEET_CLAUDE_HOME/sessions/21.json" "$FLEET_CLAUDE_HOME/sessions/$$.json"
+out=$("$LC" park m22 --no-compact 2>&1); rc=$?
+eq "in a turn of the new session the old command holds the lane" "1 live" "$rc $(lstat m22)" || printf '    %s\n' "$out"
+printf '{"pid":%s,"sessionId":"%s","status":"idle","statusUpdatedAt":%s000}\n' "$$" "$(uid 21)" "$(date +%s)" > "$FLEET_CLAUDE_HOME/sessions/$$.json"
+out=$("$LC" park m22 --no-compact 2>&1); rc=$?
+eq "a new session that is idle has no command running: the lane parks" "0 parked" "$rc $(lstat m22)" || printf '    %s\n' "$out"
 rm -f "$FLEET_CLAUDE_HOME/sessions/$$.json"
 
 # ---- cleanup's quiet list (workers with no goal)
