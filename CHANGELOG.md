@@ -66,7 +66,7 @@
 - A lock left by a crash or a power cut no longer blocks anything when another program has its process number now (refs #ISSUE). This covers `fleet desks restart`, `fleet desks move`, desktop lanes and the release gate. Two commands that find the same old lock at once can't both take it.
 - `fleet desks move` and its `--recover` say a desk is back only when it is (fixes #1068).
   - The rollback wants the old session's start confirmed. A pane that is up but was not confirmed gets its own message, and the move record stays.
-  - `--recover` changes nothing while tmux does not answer, or while the desk's pane never confirmed its start and is not at its prompt.
+  - `--recover` changes nothing while tmux does not answer, or while the desk's start was never confirmed and nothing shows that it works now.
   - When the new CLI's pane can't be stopped, the old session is not started and the desk's settings are not put back over it. The message says what to run.
   - One failed read of the tmux server's id no longer makes a desk that is back read as down.
 - A restore after a restart now ends with `OK restore done: the fleet is up` (refs #ISSUE).

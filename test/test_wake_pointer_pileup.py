@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -250,16 +251,6 @@ class WakePointerPileupTest(unittest.TestCase):
         time.sleep(3.0)  # the new one stays unseen too: several holds of 1 s run out
         self.assertEqual(len(self.lines("PASTE")), 2, "it is typed once more, not every time a hold runs out")
 
-    def test_a_pointer_the_box_held_unseen_is_not_doubled_by_the_second_one(self):
-        self.says("idle")
-        self.hide()
-        mesh.deliver("alpha", "cl", "first")
-        self.assertTrue(_wait(lambda: len(self.lines("PASTE")) > 1, timeout=9), "control: it is typed once more")
-        time.sleep(0.5)
-        self.show()
-        self.assertTrue(_wait(lambda: self.lines("SUBMIT")), "control: the box went in")
-        self.assertEqual(self.lines("SUBMIT")[0].count("[fleet] message"), 1, self.lines("SUBMIT"))
-
     def test_a_second_typing_that_tmux_refuses_is_still_to_come(self):
         self.says("idle")
         self.lost_paste()
@@ -382,6 +373,80 @@ class NarrowBoxTest(WakePointerPileupTest):
         self.assertEqual(res, (False, "nothing was typed: tmux said no"))
         with open(mesh._inflight_path(self.pane)) as f:
             self.assertTrue(json.load(f).get("young"), "a pointer that was never typed keeps the next one out")
+
+    def unseen(self, first):
+        """One pointer in a box that has not drawn it, whose hold has run out. No waker."""
+        self.narrow()
+        os.environ["FLEET_WAKE_SPAWN"] = "0"
+        self.assertIsNone(mesh.type_wake(self.pane, first, "claude", still=lambda: True, lane="cl")[0])
+        self.assertTrue(_wait(lambda: self.lines("PASTE")), "control: it was typed")
+        time.sleep(1.2)
+
+    def wake(self, note=POINTER):
+        return mesh.type_wake(self.pane, note, "claude", still=lambda: True, lane="cl")
+
+    def test_words_a_person_typed_unseen_are_not_deleted_by_the_second_typing(self):
+        self.unseen(POINTER)
+        self.tm("send-keys", "-t", self.pane, "-l", "my own words")
+        self.wake()
+        self.assertEqual(len(self.lines("PASTE")), 2, "control: it is typed once more")
+        self.show()
+        self.assertTrue(_wait(lambda: "my own words" in self.tm("capture-pane", "-p", "-t", self.pane)), "the words are gone")
+        for _ in range(2):
+            self.wake()
+        self.assertIn("my own words", self.tm("capture-pane", "-p", "-t", self.pane))
+        self.assertEqual(self.lines("SUBMIT"), [], "a person's words went out")
+
+    def test_a_longer_first_pointer_is_taken_out_whole_too(self):
+        self.unseen(POINTER.replace("alpha", "a-lane-" + "x" * 90))
+        self.wake()
+        self.assertEqual(len(self.lines("PASTE")), 2, "control: it is typed once more")
+        self.show()
+        for _ in range(3):
+            self.wake()
+        self.assertTrue(_wait(lambda: self.lines("SUBMIT"), timeout=5), self.tm("capture-pane", "-p", "-t", self.pane))
+        self.assertEqual(self.lines("SUBMIT")[0].count("[fleet]"), 1, self.lines("SUBMIT"))
+
+    def test_no_hold_is_left_when_the_second_typing_is_done(self):
+        note = POINTER.replace("alpha", "alpha" * 160)  # typed in pieces, and sent
+        self.narrow()
+        os.environ["FLEET_WAKE_SPAWN"] = "0"
+        mesh._set_inflight(self.pane, True, "cl")
+        self.show()
+        time.sleep(1.2)
+        self.assertEqual(self.wake(note), (True, "ok"))
+        self.assertFalse(os.path.exists(mesh._inflight_path(self.pane)), "a pointer that went out keeps the next one out")
+        # keys eaten: the piece is cleared, then the pane turns busy
+        mesh._set_inflight(self.pane, True, "cl")
+        time.sleep(1.2)
+        real, busy, looks = mesh._deliver_text, mesh.pane_busy, []
+        self.addCleanup(setattr, mesh, "_deliver_text", real)
+        self.addCleanup(setattr, mesh, "pane_busy", busy)
+        mesh._deliver_text = lambda pane, text, paste: real(pane, text[:30], paste)
+        mesh.pane_busy = lambda *a, **k: looks.append(1) or ((True, "a turn runs") if len(looks) > 1 else busy(*a, **k))
+        self.assertEqual(self.wake(), (None, "a turn runs"))
+        self.assertFalse(os.path.exists(mesh._inflight_path(self.pane)), "a box read back empty keeps the next one out")
+
+    def test_a_waker_that_gives_up_during_a_new_note_stays_marked(self):
+        mesh._append_line(mesh._inbox_path("cl"), json.dumps({"id": "m1", "at": mesh.now(), "from": "alpha", "to": "cl", "text": "x"}))
+        mesh.note_deferred("cl", "busy")
+        real, sent, threads = mesh._waiting, mesh.deliver, []
+        self.addCleanup(setattr, mesh, "_waiting", real)
+        self.addCleanup(setattr, mesh, "deliver", sent)
+        mesh.deliver = lambda *a, **k: "ok"
+
+        def between(*a):  # the marker is read and not yet written back
+            if not threads:
+                threads.append(threading.Thread(target=mesh.warn_deferred, args=("cl", "x", "y", True)))
+                threads[0].start()
+                threads[0].join(1)
+            return real(*a)
+        mesh._waiting = between
+        mesh.note_deferred("cl", "busy")
+        self.assertTrue(threads, "control: it gave up in between")
+        threads[0].join(10)
+        rec = mesh._deferred("cl")
+        self.assertEqual((rec.get("gaveUp"), rec.get("alerted")), (rec["since"], rec["since"]))
 
     def test_a_pointer_is_not_typed_again_where_it_can_not_be_taken_out(self):
         with open(self.env["FLEET_CLAUDE_JSON"], "w") as f:

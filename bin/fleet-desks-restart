@@ -541,9 +541,13 @@ not_confirmed() { # pane sid -> 0 and prints why when DESK's start was never con
       '') echo "Claude Code has not registered session $2"; return 0 ;;
       busy|idle|shell)  # a turn or half-typed text is no reason to doubt it, and ROUTE always runs its own command here
         # the dialog is only read: no key is pressed in it from here
-        tm capture-pane -p -t "$1" 2>/dev/null | grep -qF 'Resume full session as-is' \
-          && FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_resume_dialog.py" shows "$1" >/dev/null 2>&1 || return 1
-        echo "it sits at $RESUME_DLG"; return 0 ;;
+        why=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_resume_dialog.py" shows "$1" 2>/dev/null || true)
+        case $why in
+          *": no dialog") return 1 ;;
+          *": on the dialog"*) echo "it sits at $RESUME_DLG" ;;
+          *) echo "could not read pane $1" ;;  # no look at it is no proof that it works
+        esac
+        return 0 ;;
     esac ;;
   esac
   why=$(idle_now "$1" "$2") && return 1  # at its own empty prompt: it works, however its launch proof ended

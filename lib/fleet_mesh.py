@@ -2454,7 +2454,7 @@ def _paste_lost(pane, lane, age):
     return (isinstance(hold, dict) and hold.get("young") is True and hold.get("lane") == lane
             and age >= _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX)
             and e.get("cli") == "claude" and claude_at_prompt(e.get("session_id"))
-            and wb.inserting(me, pane))  # the keys that take an unseen first one out only move in vim NORMAL mode
+            and wb.inserting(me, pane))  # in vim NORMAL mode it could land inside the first one
 
 
 def _set_inflight(pane, on, lane=None, again=False):
@@ -2907,9 +2907,8 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
         except OSError:
             return None, "the pointer in flight into %s was settled meanwhile" % pane
         _set_inflight(pane, True, lane, again=True)  # before the paste: whatever happens now, no third one
-        # if the box did take the first one and only did not draw it, these take it out: never two in one message. C-k would
-        # clear one drawn row of a pointer that wraps
-        _run(_tmux_argv("send-keys", "-t", pane, "-N", str(len(note) + 64), "BSpace"))
+        # no Backspaces for a first one the box may hold unseen: a person's words could stand there too. Both pointers show
+        # up once it draws, and what is seen is cleared
     size = _wraps(pane, note) if cli == "claude" else None
     if size and is_ptr and len(note) <= (size[0] - 6) * max(3, size[1] // 2 - 5):
         size = None  # the box shows all of it: one paste, read back whole
@@ -2919,6 +2918,8 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
             _set_inflight(pane, True, lane, again)
         elif again and res[1].startswith(NONE_TYPED):
             _atomic_write(_inflight_path(pane), first)  # as below
+        elif res[0]:
+            _set_inflight(pane, False)
         return res
     paste = cli == "claude"
     if cli is None:
@@ -2963,14 +2964,13 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
             return False, ("typed the pointer, but the input then read %r, not the pointer alone; Enter not sent"
                            " (a human may have typed at the same moment)" % (got or "")[:80])
         log("type_wake %s: attempt %d left %r in the input (keys eaten); clearing it" % (pane, attempt, got))
-        if not _clear_ours(pane, _squash(got)):
+        if not _clear_pointer(pane, got, cli):  # got can be two whole pointers: one the box held unseen, and this one
             return False, ("typed the pointer, the input then read %r and could not be cleared; Enter not sent"
                            % (got or "")[:80])
+        _set_inflight(pane, False)  # the box was read back empty
         busy, why = pane_busy(pane)
         if busy:
             return None, why
-    if again:
-        _set_inflight(pane, False)  # the box was read back empty
     log("type_wake %s: %d attempts left fragments; input cleared, the message waits in the inbox" % (pane, tries))
     return False, ("the input ate part of the pointer %d times (last read %r); input cleared, Enter not sent, the"
                    " message waits in the inbox" % (tries, (got or "")[:80]))
@@ -3076,6 +3076,15 @@ def _deferred_path(to):
 DEFER_WARN_MIN = 5.0  # minutes a typed wake may stay deferred before fleet tick warns (FLEET_WAKE_DEFER_WARN_MIN)
 
 
+def _deferred_lock(to):
+    """Held (until closed) by whoever reads the marker and writes it back, so no mark of another process gets lost."""
+    path = os.path.join(state_dir(), "wake", ".%s.warn.lock" % to)
+    _ensure_write_dir(path)
+    lk = open(path, "a")
+    fcntl.flock(lk, fcntl.LOCK_EX)
+    return lk
+
+
 def note_deferred(to, why, refused=False, entry=None, upto=None):
     """Issue #785: record when a typed wake to `to` was first deferred (kept until it lands or the lane reads its
     inbox), so fleet tick can warn after the waker has given up. The latest reason replaces the old one.
@@ -3084,32 +3093,37 @@ def note_deferred(to, why, refused=False, entry=None, upto=None):
     `upto` of the inbox) and for which pane and session: see maybe_sent().
     When every line the marker was about has been read or woken for, this is a new deferral with its own time and its
     own warning."""
-    path = _deferred_path(to)
-    lines = len(_read_lines(_inbox_path(to)))
     try:
-        with open(path) as f:
-            rec = json.load(f)
-    except (OSError, ValueError):
-        rec = {}
-    if not isinstance(rec, dict) or _iso_epoch(rec.get("since")) is None:
-        rec = {}
-    elif type(rec.get("lines")) is int and not _waiting(to, rec["lines"]):
-        rec = {}
-    rec.setdefault("since", now())  # ISO UTC like the rest of the state (a state copy shifts it; an epoch it would not)
-    rec["lines"] = lines
-    rec["why"] = str(why)[:200]
-    rec["refused"] = refused or bool(rec.get("refused"))  # a busy box later on does not end that waker's job
-    if entry and MAYBE_SENT in str(why):
-        at, was = _wake_target(entry), rec.get("maybe")
-        n = lines if upto is None else upto
-        if isinstance(was, dict) and was.get("at") == at and type(was.get("lines")) is int:
-            n = max(n, was["lines"])
-        rec["maybe"] = {"lines": n, "at": at}
-    try:
-        _ensure_write_dir(path)
-        _atomic_write(path, json.dumps(rec) + "\n")
+        lk = _deferred_lock(to)
     except OSError as e:
-        log("note_deferred %s: %s" % (to, e))
+        return log("note_deferred %s: %s" % (to, e))
+    with lk:
+        path = _deferred_path(to)
+        lines = len(_read_lines(_inbox_path(to)))
+        try:
+            with open(path) as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            rec = {}
+        if not isinstance(rec, dict) or _iso_epoch(rec.get("since")) is None:
+            rec = {}
+        elif type(rec.get("lines")) is int and not _waiting(to, rec["lines"]):
+            rec = {}
+        rec.setdefault("since", now())  # ISO UTC like the rest of the state (a state copy shifts it; an epoch it would not)
+        rec["lines"] = lines
+        rec["why"] = str(why)[:200]
+        rec["refused"] = refused or bool(rec.get("refused"))  # a busy box later on does not end that waker's job
+        if entry and MAYBE_SENT in str(why):
+            at, was = _wake_target(entry), rec.get("maybe")
+            n = lines if upto is None else upto
+            if isinstance(was, dict) and was.get("at") == at and type(was.get("lines")) is int:
+                n = max(n, was["lines"])
+            rec["maybe"] = {"lines": n, "at": at}
+        try:
+            _ensure_write_dir(path)
+            _atomic_write(path, json.dumps(rec) + "\n")
+        except OSError as e:
+            log("note_deferred %s: %s" % (to, e))
 
 
 def clear_deferred(to):
@@ -3128,19 +3142,20 @@ def deferrals_skip(began):
     except OSError:
         return
     for to in names:
-        rec = _deferred(to)
-        if not rec:
-            continue
-        since = datetime.datetime.fromtimestamp(time.time() - max(0, began - _iso_epoch(rec["since"])), datetime.timezone.utc)
-        since = since.strftime("%Y-%m-%dT%H:%M:%SZ")
-        for mark in ("alerted", "gaveUp"):
-            if rec.get(mark) == rec["since"]:
-                rec[mark] = since
-        rec["since"] = since
-        try:
-            _atomic_write(_deferred_path(to), json.dumps(rec) + "\n")
-        except OSError as e:
-            log("deferrals_skip %s: %s" % (to, e))
+        with _deferred_lock(to):
+            rec = _deferred(to)
+            if not rec:
+                continue
+            since = datetime.datetime.fromtimestamp(time.time() - max(0, began - _iso_epoch(rec["since"])), datetime.timezone.utc)
+            since = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+            for mark in ("alerted", "gaveUp"):
+                if rec.get(mark) == rec["since"]:
+                    rec[mark] = since
+            rec["since"] = since
+            try:
+                _atomic_write(_deferred_path(to), json.dumps(rec) + "\n")
+            except OSError as e:
+                log("deferrals_skip %s: %s" % (to, e))
 
 
 def _deferred(to):
@@ -3214,10 +3229,7 @@ def warn_deferred(to, what, advice, gave_up=False):
     route = live_name(os.environ.get("FLEET_ROUTE", "ROUTE"))
     if route == to:
         return False
-    path = os.path.join(state_dir(), "wake", ".%s.warn.lock" % to)
-    _ensure_write_dir(path)
-    with open(path, "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    with _deferred_lock(to):
         rec = _deferred(to)
         if not rec:
             return False

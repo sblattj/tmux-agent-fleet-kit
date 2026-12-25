@@ -157,6 +157,7 @@ cat > "$T/shim/tmux" <<SHIM
 #!/usr/bin/env bash
 if [ -e "$T/shim/dead" ] && grep -q "running fleet desks up --only DECIDE --resume" "$FLEET_STATE/log/desk-move-DECIDE.log"; then echo x >> "$T/shim/deads"; exit 1; fi
 [ ! -e "$T/shim/silent" ] || exit 1
+case " \$* " in *" capture-pane "*) [ ! -e "$T/shim/blind" ] || { echo x >> "$T/shim/blinds"; exit 1; } ;; esac
 case " \$* " in
   *"#{pid}:#{start_time}"*) if [ -e "$T/shim/id" ]; then echo x >> "$T/shim/ids"; [ "\$(wc -l < "$T/shim/ids" | tr -d ' ')" != "\$(cat "$T/shim/id")" ] || exit 1; fi ;;
   *" new-window "*) if [ -e "$T/shim/window" ]; then mv "$T/shim/window" "$T/shim/window.done"; echo "create window failed" >&2; exit 1; fi ;;
@@ -167,7 +168,7 @@ SHIM
 chmod +x "$T/shim/tmux"
 cp "$R" "$T/roster.good"; REC=$FLEET_STATE/desks/DECIDE.move.json
 clean() { # DECIDE is back on its old session whatever the case before left: each case fails for its own reason only
-  rm -f "$T/shim/window" "$T/shim/id" "$T/shim/ids" "$T/shim/dead" "$T/shim/kill" "$T/shim/kills" "$T/shim/silent" "$T/mute" "$T/agy.pid"
+  rm -f "$T/shim/window" "$T/shim/id" "$T/shim/ids" "$T/shim/dead" "$T/shim/kill" "$T/shim/kills" "$T/shim/silent" "$T/shim/blind" "$T/shim/blinds" "$T/mute" "$T/agy.pid"
   c=$(starts DECIDE)
   if [ -e "$REC" ] || [ "$(field DECIDE cli)" = agy ] || ! up DECIDE; then
     "$FLEET" stop DECIDE >/dev/null 2>&1; rm -f "$REC"
@@ -311,6 +312,8 @@ t "$L: control: the pane shows it" env FLEET_STATE="$FLEET_STATE" python3 "$KIT/
 n=$(wc -l < "$T/typed/DECIDE" 2>/dev/null || echo 0); recover --no-proof; eq "$L: exit 1" 1 "$rc"; kept "$L"
 has "$L: it says so" "$out" "resume-size dialog"
 eq "$L: no key was pressed" "$n" "$(wc -l < "$T/typed/DECIDE" 2>/dev/null || echo 0)"
+touch "$T/shim/blind"; recover --no-proof; rm -f "$T/shim/blind"; eq "$L, and it can't be read: exit 1" 1 "$rc"; kept "$L, and it can't be read"
+t "$L: control: the shim failed a read" test -s "$T/shim/blinds"
 "$FLEET" stop DECIDE >/dev/null 2>&1  # nothing redraws the stub's screen, so the dialog would stay for the next case
 rm -f "$REC"; edit '.DECIDE.launchPending = false'
 
