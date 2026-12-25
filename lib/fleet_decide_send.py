@@ -509,7 +509,7 @@ def describe(mid, m, approvals, blocked, cfg):
         entry["unread"] = True
     if "what" in shown and shown["what"] != what(m) or shown.get("way") == "send" and "stamp" in shown and (
             shown["stamp"] != ob.numbers.stamp(m)):
-        entry["changed"] = True
+        entry["stale"] = True
     return {**entry, "state": "waiting"}
 
 
@@ -648,7 +648,7 @@ def waits_on(entries, warnings):
         elif held_answer(e):
             e["waitsOn"] = "the human's %s in %s: its text may already be posted" % (held_answer(e), name)
         elif e.get("state") == "waiting" and type(e.get("number")) is int:
-            e["waitsOn"] = ("a new card by %s: the draft changed after card %s" % (name, tag(e)) if e.get("changed") else
+            e["waitsOn"] = ("a new card by %s: card %s is out of date" % (name, tag(e)) if e.get("stale") else
                             "a new card by %s: the chat couldn't be read for card %s" % (name, tag(e)) if e.get("unread") else
                             "the human's send %s in %s" % (tag(e), name))
     if not unnumbered:
@@ -732,7 +732,7 @@ def need(entry):
             return "needs a card"
         return "unclear" if entry["blocked"]["asks"] else None
     if state == "waiting":
-        return "to send" if type(entry.get("number")) is int and not (entry.get("unread") or entry.get("changed")) else "needs a card"
+        return "to send" if type(entry.get("number")) is int and not (entry.get("unread") or entry.get("stale")) else "needs a card"
     if state in ("expired", OLD):
         return "expired"
     return {"copy": "to copy", "unclear": "unclear", "unreadable": "unreadable"}.get(state)

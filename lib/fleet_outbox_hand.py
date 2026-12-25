@@ -807,12 +807,10 @@ def blocked(d, journal):
     found, asked = {}, set()
     rows, journal = everything(d, journal)
     rows = [(r, status(r, d.get(r["id"]) or {}, journal)) for r in rows]
+    own = {x["id"] for x in listed(d, journal) if x["own"]}  # these ask with their own line
     for mid, m in d.items():
         try:
-            if m.get("state") not in ob.OPEN:
-                continue
-            if any(how == HELD and r["id"] == mid and current(r, m) and not (r["reason"] == "copied" and ob.desk.copied(m))
-                   for r, how in rows):
+            if m.get("state") not in ob.OPEN or m.get("orphan") or mid in own:  # an orphan has no line to ask with
                 continue
             parts, where = m.get("mergedFrom") or [], place(m)
             ids = {p["id"] for p in parts}
@@ -834,7 +832,7 @@ def blocked(d, journal):
             elif held:
                 r, source, part = held[0]
                 question = r["id"], r.get("sha")  # one answer ends every hold on it
-                asks = question not in asked and (
+                asks = question not in asked and r["id"] not in own and (
                     source.get("state") not in ob.OPEN + (ob.UNCLEAR,) or not current(r, source)
                     or r["reason"] == "copied" and ob.desk.copied(source))
                 if asks:

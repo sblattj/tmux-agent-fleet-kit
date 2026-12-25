@@ -1612,8 +1612,8 @@ def rec_line(m, entry, fl):
         return "hold: old approval; waits on a new card in DECIDE"
     if entry.get("stopped"):
         return "hold: not sent, %s; it needs a new card" % entry["stopped"]
-    if n and entry.get("changed"):  # approve refuses this card
-        return "hold: changed after its card; needs a new card"
+    if n and entry.get("stale"):  # the text, a file or the way it goes out changed after it
+        return "hold: its card is out of date; needs a new card"
     if n and entry.get("unread"):  # issue #1047: approve refuses this card
         return "hold: chat not read; needs a new card"
     if n:
