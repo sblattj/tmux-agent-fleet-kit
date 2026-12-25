@@ -319,8 +319,15 @@ gh pr create -w=true && gh pr view 970 --json url -q .url
 gh pr create -wBv2 && gh pr view 970 --json url -q .url
 export GH_REPO=acme/widgets && git commit -m "Fix it" "Stacked on\nhttps://github.com/\$GH_REPO/pull/970\n" && gh pr create --fill
 export && gh pr create --fill
+export GH_REPO=acme/widgets && git push origin "Stacked on\nhttps://github.com/\$GH_REPO/pull/970\n" && gh pr create --fill
+export GH_REPO=acme/widgets && cd "Stacked on\nhttps://github.com/\$GH_REPO/pull/970\n" && gh pr create --fill
+git push origin \$'x\\\\nhttps://github.com/acme/widg\\\\x65ts/pull/970\\\\n' && gh pr create --fill
+export GH_REPO=acme/widgets && git commit -F "Fix it\n\nStacked on\nhttps://github.com/\$GH_REPO/pull/970\n" && gh pr create --fill
+git commit -F "Fix it\nhttps://github.com/"acme"/widgets/pull/970\n" && gh pr create --fill
+git commit --amend --file= && gh pr create --fill
+git commit --amend -F "" && gh pr create --fill
 CASES
-mix 479 'git commit -m x; gh pr create --fill' " one\n $W/970\n two\n\n[exited with code 1]\n"
+mix 479 'git commit -m x; gh pr create --fill' "a\r$W/970\r\n one\n $W/970\n two\n\n[exited with code 1]\n"
 mix 481 'git add -A && git commit -m "Fix it" && git push -u origin "$BRANCH" && gh pr create --fill' "$W/481\n\n[exited with code 0]\n"
 mix 480 "$(printf "git add -A . && git commit -am '- fix it' -- a.txt && git commit --amend --no-edit && git push --force-with-lease && gh pr create --title t --body 'Stacked on\n$W/970\n'")" "error: 'Stacked on\n$W/970\n'\n$W/480\n\n[exited with code 0]\n"
 mix 450 'git push 2>&1 && gh pr create --fill 2>&1 | tail -3' "$AE$W/970\n\n[exited with code 0]\n"

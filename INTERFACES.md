@@ -3562,7 +3562,7 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
     a later step failed or the command was killed). A PR that gh says `already exists` never counts. It is strict, as the
     shim has the exact one for a lane: a command is read only when plain `cd`, `git add`, `git commit`, `git push` and
     assignments run before its one create, and only `&&` steps, or one last `| tail -3` or more, come after it, and never an address
-    that is in the command itself (`said`). Git options that print file lines are not read. No row for
+    that is in the command itself (`said`). Git options that print file lines are not read. Nor is a command that builds an address from pieces, or has a line break in a `cd`, `git` or assignment word other than a commit message. No row for
     a loop, a comment, a subshell, `;` after the create, or `url=$(gh pr create)`. One that has not ended waits in the cursor, for 7 days at most.
 - `fleet park NAME [--no-compact] [--force]`: refuses a lane that owns a pr-loop whose PR waits on us unless `--force`
   (`fleet pr-loop lane-state`). It first types `/compact` (an OpenCode v2 lane: `POST /api/session/<id>/compact` instead; others guarded: only into an empty, quiet prompt, else it

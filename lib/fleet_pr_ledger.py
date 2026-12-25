@@ -500,37 +500,55 @@ def is_create(raw, words):
     return not any(NOT_OPENED_RE.fullmatch(w) or ("$" in r and not r.startswith('"$(cat ')) for r, w in zip(raw, words))
 
 
+def one_line(raw):
+    """True for a word that can't put an address on a line of its own: no line break in it, and none written as $'\\n'."""
+    return "\n" not in raw and "$'" not in raw
+
+
+def builds_address(cmd):
+    """True when an address in the command has a variable, a quote or a backslash inside, so that `said` can't know it."""
+    for word in cmd.split():
+        rest = word[word.find("://"):] if "://" in word else ""
+        path = rest[:max(rest.rfind("/pull/"), rest.rfind("/merge_requests/"), 0)]
+        if "$" in rest or any(c in path for c in "\"'`\\"):
+            return True
+    return False
+
+
 def is_quiet(raw, words):
     """True for a step before the create that never prints a line of a file or of an editor: cd, the everyday forms of
-    git add, commit and push, and the assignments of ASSIGN_RE."""
+    git add, commit and push, and the assignments of ASSIGN_RE. An error prints the words again, with what a variable
+    in them holds, so each is on one line (a commit message is not printed that way)."""
     if words[0] == "cd":
-        return True
+        return all(map(one_line, raw))
     if words[0] != "git":
         sets = words[words[0] == "export":]  # `export` alone prints every variable
-        return bool(sets) and all(ASSIGN_RE.fullmatch(w) for w in sets)
+        return bool(sets) and all(ASSIGN_RE.fullmatch(w) for w in sets) and all(map(one_line, raw))
     known = GIT_OPTIONS.get(words[1] if len(words) > 1 else "")
     if not known:
         return False
     said, k = words[1] != "commit", 2  # a commit with no message opens an editor
     while k < len(words):
-        if words[1] == "commit" and GIT_TEXT_RE.fullmatch(words[k]):
+        if words[1] == "commit" and GIT_TEXT_RE.fullmatch(words[k]) and "".join(words[k + 1:k + 2]):
             said, k = True, k + 2
             continue
-        # a variable can hold an option, and an error prints what it holds; for a push neither gives an address line
+        # a variable can hold an option too; none of push's prints a line of a file
         if words[k].startswith("-") and not known.fullmatch(words[k]) or "$" in raw[k] and words[1] != "push":
             return False
-        said = said or words[k].startswith(("--message=", "--file=", "--no-edit"))
+        if not one_line(raw[k]) and not words[k].startswith("--message="):
+            return False
+        said = said or bool(re.match(r"--(?:message=.|file=.|no-edit)", words[k], re.S))
         k += 1
     return said
 
 
 def tracked(cmd):
     """True when the first line of this command's output that is only a PR address can only be the PR it opened. Before its
-    one create run only the steps of is_quiet, which print no such line but the command's own text (note_call keeps the addresses in that). After it, && alone goes
-    on, so a create that failed ends the command; or the output goes through `tail -3` or more, last, which keeps both
-    lines of gh's `already exists`. Anything else is not read. The gh shim knows exactly what a lane opened, so a
-    missing row here is better than a wrong one."""
-    if len(cmd) > 1 << 17:
+    one create run only the steps of is_quiet, which print no such line but the command's own text (note_call keeps the
+    addresses in that). After it, && alone goes on, so a create that failed ends the command; or the output goes through
+    `tail -3` or more, last, which keeps both lines of gh's `already exists`. Anything else is not read. The gh shim
+    knows exactly what a lane opened, so a missing row here is better than a wrong one."""
+    if len(cmd) > 1 << 17 or builds_address(cmd):
         return False
     steps = shell_steps(cmd) or []
     for i, (joint, raw, words) in enumerate(steps):
@@ -580,12 +598,12 @@ def output_ends(path):
 
 def opened_by(text, said=()):
     """The PR a tracked create opened, from its output so far: the first line that is only an address, which is how gh and
-    glab print the PR they just opened, and not one the command itself names (said). What became of the rest of the command does not matter: a later step failed, it
-    was killed, or Claude was, and nobody wrote how it ended."""
+    glab print the PR they just opened, and not one the command itself names (said). What became of the rest of the
+    command does not matter: a later step failed, it was killed, or Claude was, and nobody wrote how it ended."""
     said = {tuple(k) for k in said}
     urls = {t[3]: t for t in created_urls(text) if key(*t[:3]) not in said}
-    # gh indents nothing, so an indented GitHub address is a line of a file or a diff
-    lines = (x.rstrip() if "/pull/" in x else x.strip() for x in text.splitlines())
+    # gh and glab indent nothing here, so an indented address is a line of a file or a diff
+    lines = (x.rstrip() for x in text.split("\n"))
     return next(([urls[x]] for x in lines if x in urls), [])
 
 
