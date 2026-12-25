@@ -417,13 +417,42 @@ class JoinedViews(Views, Joined):
         card = self.shown("a")
         self.assertIn("1 to send", self.counted())  # control
         self.change("Quite other words.\n")
-        self.assertEqual(self.recs()["a"][0], "hold: changed after its card; needs a new card")
-        self.assertIn("a new card by DECIDE: the draft changed after card 1", self.waiting("a"))
+        self.assertEqual(self.recs()["a"][0], "hold: its card is out of date; needs a new card")
+        self.assertIn("a new card by DECIDE: card 1 is out of date", self.waiting("a"))
         self.assertIn("1 needs a card", self.counted())
         self.assertEqual(self.views("a")["toSend"], 0)
         self.assertNotEqual(self.say("send 1", card)[0], 0)
         self.shown("a")
         self.assertIn("1 to send", self.counted())
+
+    def test_a_card_for_an_older_file(self):
+        notes = self.root / "notes.txt"
+        notes.write_text("One.")
+        self.draft("a")
+        self.edit("a", attachments=[str(notes)])
+        card = self.shown("a")
+        self.assertIn("the human's send 1", self.waiting("a"))  # control
+        notes.write_text("Two, longer.")
+        self.assertIn("a new card by DECIDE: card 1 is out of date", self.waiting("a"))
+        self.assertIn("1 needs a card", self.counted())
+        self.assertEqual(self.views("a")["toSend"], 0)
+        self.assertNotEqual(self.say("send 1", card)[0], 0)
+
+    def test_the_same_text_in_the_compose_box(self):
+        """What sits in the compose box has no line of its own, so the draft with that text asks."""
+        self.reported()
+        self.fleet("drop", "a")
+        cfg = json.loads(self.config.read_text())
+        listed = self.root / "list.json"
+        listed.write_text(json.dumps({"messages": [], "compose": [
+            {"chat": "Pat", "sha": self.row("a")["sha"], "line": TEXT[:20]}]}))
+        cfg["adapter"] = {"format": "fleet", "list": ["cat", str(listed)]}
+        self.config.write_text(json.dumps(cfg))
+        self.fleet("sync")
+        self.draft("report")  # after compose: in the ledger's order
+        self.assertIn("1 unclear", self.counted())
+        self.fleet("snooze", "report", desk="human")
+        self.assertIn("1 unclear", self.counted())
 
     def test_holds_that_cannot_be_read_stop_every_offer(self):
         self.draft("a")
