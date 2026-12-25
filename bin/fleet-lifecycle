@@ -2834,6 +2834,9 @@ cmd_park() {
       runs=$(bg_names "$name" "$bg" "$(jq -r .turn <<< "$fj")")
     fi
     if [ "$bg" = true ] || [ -n "$runs" ]; then
+      case $bg:$runs in  # Claude didn't say that something runs, and its transcript could not be read
+        false:"can't tell"*) die "$name is in a turn and may have a background command running ($runs), which a park would kill; not parked (wait for the turn to end, or fleet park $name --force parks it anyway)" ;;
+      esac
       die "$name has a background command running in its session${runs:+ ($runs)}, which a park would kill; not parked (wait for it, or fleet park $name --force parks it anyway)"
     fi
   fi

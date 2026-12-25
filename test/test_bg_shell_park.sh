@@ -118,6 +118,7 @@ cfix claude-achieved "$(uid 14)"; p14=$(mkwin m14); addlane m14 claude worker "$
 f14=$FLEET_CLAUDE_HOME/projects/slug/$(uid 14).jsonl; mv "$f14" "$T/away.jsonl"
 out=$("$LC" park m14 --no-compact 2>&1); rc=$?
 eq "a turn with no transcript to read is not parked either" "1 live" "$rc $(lstat m14)"
+t "and is not said to run a command, only that it may" has "$out" "may have a background command running (can't tell which: its transcript was not found)" || printf '    %s\n' "$out"
 mv "$T/away.jsonl" "$f14"; rm -f "$FLEET_CLAUDE_HOME/sessions/$$.json"; bgrec 14 bmoved14 "No status file"
 out=$("$LC" park m14 --no-compact 2>&1); rc=$?
 eq "with no session status, the transcript still holds the lane" "1 live" "$rc $(lstat m14)"
