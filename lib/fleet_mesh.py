@@ -2443,8 +2443,9 @@ def _process_age(pid):
 def _shows_two(pane, note):
     """True when the box in `pane` can show two pointers like `note` whole, each with a row to spare, in the 9 rows
     input_text reads. Only what is seen can be cleared: a pointer that scrolled out leaves a piece that blocks every wake.
-    Never with a blank in the state path: _tidy does not know a pointer that names such an inbox."""
-    if re.search(r"\s", state_dir()):
+    Never with a blank in the state path (_tidy does not know a pointer that names such an inbox) or with letters that
+    can be two columns wide."""
+    if re.search(r"\s", state_dir()) or any(ord(c) > 126 for c in note):
         return False
     out = (_tmux_out("display-message", "-p", "-t", pane, "#{pane_width}\t#{pane_height}") or "").strip().split("\t")
     if len(out) != 2 or not (out[0].isdigit() and out[1].isdigit()) or int(out[0]) <= 6:
@@ -2467,6 +2468,7 @@ def _paste_lost(pane, lane, age, note):
             and age >= _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX)
             and e.get("cli") == "claude" and claude_at_prompt(e.get("session_id"))
             and wb.inserting(me, pane)  # in vim NORMAL mode it could land inside the first one
+            and not human_active(pane, age + 1)  # a person's Left in a box that draws nothing puts it inside the first one
             and _shows_two(pane, note))
 
 

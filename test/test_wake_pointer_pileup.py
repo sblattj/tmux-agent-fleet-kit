@@ -11,6 +11,7 @@ drawing them, and when HIDDEN goes away the box is submitted as one line. Every 
 import importlib.util
 import json
 import os
+import pty
 import shutil
 import subprocess
 import sys
@@ -381,11 +382,15 @@ class NarrowBoxTest(WakePointerPileupTest):
 
         def slow(*a):  # tmux took it, the CLI has not read it yet
             late.append(a)
-            self.show()
+            if os.path.exists(self.hidden):
+                self.show()
             return True, ""
         mesh._deliver_text = slow
-        self.assertIsNone(self.wake(second)[0])
-        self.assertEqual(len(late), 1, "control: it was typed a second time")
+        got = self.wake(second)
+        self.assertTrue(late, "control: it was typed a second time")
+        self.assertIn(mesh._squash(first), mesh._squash(self.tm("capture-pane", "-p", "-t", self.pane)),
+                      "keys were pressed at the first one while the second was on its way")
+        self.assertEqual((got[0], len(late)), (None, 1))
         mesh._deliver_text = real
         self.assertTrue(real(*late[0])[0])
         self.assertTrue(_wait(lambda: len(self.lines("PASTE")) == 2))
@@ -393,6 +398,46 @@ class NarrowBoxTest(WakePointerPileupTest):
         self.wake(second)
         self.assertTrue(_wait(lambda: self.lines("SUBMIT")), "a piece of the first one blocks every wake")
         self.assertEqual([s.count("[fleet]") for s in self.lines("SUBMIT")], [1])
+
+    def test_no_second_typing_after_a_person_pressed_a_key(self):
+        self.narrow()
+        self.tm("resize-window", "-t", "w", "-x", "160", "-y", "30")
+        os.environ["FLEET_WAKE_SPAWN"] = "0"
+        pid, tty = pty.fork()  # a real client: tmux counts its keys, not those of send-keys
+        if not pid:
+            os.environ["TERM"] = "xterm-256color"
+            os.execvp("tmux", ["tmux", "-L", self.sock, "attach", "-t", "w"])
+
+        def drain():
+            try:
+                while os.read(tty, 65536):
+                    pass
+            except OSError:
+                pass
+        reader = threading.Thread(target=drain)
+        reader.daemon = True
+        reader.start()
+        self.addCleanup(os.waitpid, pid, 0)
+        self.addCleanup(lambda: self.tm("detach-client", "-s", "w"))
+        self.assertTrue(_wait(lambda: self.tm("list-clients").strip()), "control: the client attached")
+        time.sleep(3.2)  # attaching counts as a key too
+        self.wake(POINTER)
+        self.assertTrue(_wait(lambda: self.lines("PASTE")))
+        os.write(tty, b"\x1b[D" * 5)
+        time.sleep(1.5)
+        self.assertFalse(mesh.human_active(self.pane, 1), "control: the key is older than the usual quiet time")
+        self.wake(POINTER)
+        time.sleep(0.3)
+        self.show()
+        time.sleep(0.3)
+        self.wake(POINTER)
+        self.assertTrue(_wait(lambda: self.lines("SUBMIT")), "the second one inside the first one blocks every wake")
+        self.assertEqual(self.lines("SUBMIT"), [POINTER])
+
+    def test_the_second_typing_needs_letters_of_one_column(self):
+        self.narrow()
+        self.assertTrue(mesh._shows_two(self.pane, POINTER), "control")
+        self.assertFalse(mesh._shows_two(self.pane, POINTER + " (no peer_inbox tool? read /tmp/\u6f22\u5b57/inbox/cl.jsonl)"))
 
     def test_no_second_typing_with_a_blank_in_the_state_path(self):
         self.narrow()
