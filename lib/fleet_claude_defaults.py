@@ -95,6 +95,7 @@ def background(env, settings, taken, cwd):
     """(the settings file's env, the script lines)"""
     block, lines = {}, []
     for key, var, mark, kept in BACKGROUND:
+        own = own_shell(env) and var in env and env.get(mark) != env[var]  # the kit's own value, leaked, is not theirs
         value, source = fleet_roles.resolve(key, settings=settings)
         if var in taken or value == "off":
             continue
@@ -102,19 +103,19 @@ def background(env, settings, taken, cwd):
         if source == "file":
             block[var] = value
             # what the environment says is still for a claude the lane runs (lib/claude-env.sh gives it back)
-            lines.append("export %s=%s" % (kept, shlex.quote(env[var])) if own_shell(env) and var in env else
+            lines.append("export %s=%s" % (kept, shlex.quote(env[var])) if own else
                          '[ -z "${%s+x}" ] || export %s="$%s"' % (var, kept, var))
             lines.append("export %s=%s %s=%s" % (var, value, mark, value))
             continue
-        if own_shell(env) and var in env and env.get(mark) != env[var]:
+        if own:
             lines.append("export %s=%s" % (var, shlex.quote(env[var])))
         lines.append('[ -n "${%s+x}" ] || export %s=%s %s=%s' % (var, var, value, mark, value))
     if lines:
         lines.append('[ -z "${CLAUDE_ENV_FILE:-}" ] || export FLEET_USER_CLAUDE_ENV_FILE="$CLAUDE_ENV_FILE"')
         # one in the person's Claude settings would beat this export, so there the kit's goes in the lane's settings file
         own = next((d["env"]["CLAUDE_ENV_FILE"] for d in settings_docs(cwd, env)
-                    if isinstance(d.get("env"), dict) and d["env"].get("CLAUDE_ENV_FILE")), None)
-        if own:
+                    if isinstance(d.get("env"), dict) and d["env"].get("CLAUDE_ENV_FILE") is not None), None)
+        if own is not None:  # an empty one too
             block["CLAUDE_ENV_FILE"] = ENV_FILE
             if "CLAUDE_ENV_FILE" not in taken:
                 lines.append("export FLEET_USER_CLAUDE_ENV_FILE=%s" % shlex.quote(str(own)))

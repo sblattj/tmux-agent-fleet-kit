@@ -146,6 +146,8 @@ class Background(Lane):
         self.write("config/roles.toml", "claude_background_ms = 5000\n")
         self.check(self.lane(server={MS: "60000"}), ("5000", "1"), ("60000", None))
         self.check(self.lane(shell={MS: "45000"}), ("5000", "1"), ("45000", None))
+        # the kit's own value, left in the shell by another lane, is not the person's
+        self.check(self.lane(shell={MS: "2000", "FLEET_KIT_BG_MS": "2000"}), ("5000", "1"), self.NONE)
 
     def test_off(self):
         self.write("config/roles.toml", 'claude_background_ms = "off"\n')
@@ -174,6 +176,10 @@ class Background(Lane):
         for got, want in ((self.lane(), "yes"), (self.lane("--env", "CLAUDE_ENV_FILE=" + flag), "flag")):
             self.check(got, self.KIT, self.NONE)
             self.assertEqual([got[sh].get("CB_OWN") for sh in SHELLS], [want] * len(SHELLS))
+
+    def test_an_empty_env_file_in_the_persons_settings(self):
+        self.user(CLAUDE_ENV_FILE="")
+        self.check(self.lane(), self.KIT, self.NONE)
 
     def test_another_lanes_values_are_not_taken_over(self):
         """A tmux server started from a lane holds that lane's kit values, and its env file (maybe another checkout's)."""
