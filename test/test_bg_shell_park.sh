@@ -129,8 +129,29 @@ cfix claude-achieved "$(uid 15)"; p15=$(mkwin m15); addlane m15 claude worker "$
 chmod 000 "$FLEET_CLAUDE_HOME/projects/slug/$(uid 15).jsonl"
 out=$("$LC" park m15 --no-compact 2>&1); rc=$?
 eq "a transcript that can't be opened: refused" "1 live" "$rc $(lstat m15)"
+out=$("$LC" park m15 --force 2>&1); rc=$?
+eq "--force with a compact it can't confirm: refused with the way out" "1 live 1" "$rc $(lstat m15) $(grep -c -- '--no-compact parks without it' <<< "$out")" || printf '    %s\n' "$out"
 out=$("$LC" park m15 --no-compact --force 2>&1); rc=$?
 eq "and --force parks it" "0 parked" "$rc $(lstat m15)" || printf '    %s\n' "$out"
+# a subagent's command ends with the session too; its end can be in either transcript
+cfix claude-achieved "$(uid 16)"; p16=$(mkwin m16); addlane m16 claude worker "$(uid 16)" "$p16"; busy 16
+f16=$FLEET_CLAUDE_HOME/projects/slug/$(uid 16); mv "$f16.jsonl" "$T/keep.jsonl"; : > "$f16.jsonl"
+bgrec 16 bsub16 "The subagent's build"; mkdir -p "$f16/subagents"; mv "$f16.jsonl" "$f16/subagents/agent-a1.jsonl"; mv "$T/keep.jsonl" "$f16.jsonl"
+out=$("$LC" park m16 --no-compact 2>&1); rc=$?
+eq "a subagent's running command holds the lane" "1 live" "$rc $(lstat m16)"
+t "and is named" has "$out" "The subagent's build" || printf '    %s\n' "$out"
+bgend 16 bsub16; printf '{"type":"system","timestamp":"2026-13-01T00:00:00Z"}\n' >> "$f16.jsonl"
+out=$("$LC" park m16 --no-compact 2>&1); rc=$?
+eq "control: ended, it parks, a record with month 13 or not" "0 parked" "$rc $(lstat m16)" || printf '    %s\n' "$out"
+
+# a Claude that died leaves a turn and a command open in its transcript: nothing runs any more
+sh -c 'exit 0' & dead=$!; wait "$dead"
+cfix claude-achieved "$(uid 17)"; p17=$(mkwin m17); addlane m17 claude worker "$(uid 17)" "$p17" "{\"pid\":$$}"; bgrec 17 bdead17 "Died with it"
+out=$("$LC" park m17 --no-compact 2>&1); rc=$?
+eq "control: no status, but its Claude's process is there: held" "1 live" "$rc $(lstat m17)"
+addlane m17 claude worker "$(uid 17)" "$p17" "{\"pid\":$dead}"
+out=$("$LC" park m17 --no-compact 2>&1); rc=$?
+eq "a lane whose Claude is gone parks" "0 parked" "$rc $(lstat m17)" || printf '    %s\n' "$out"
 
 # ---- cleanup's quiet list (workers with no goal)
 for i in 4 5; do

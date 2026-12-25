@@ -18,7 +18,7 @@ A task started before --since (the current pane's launch time: anything older di
 
   fleet_bg_tasks.py live --transcript F [--since ISO] [--now EPOCH]   JSON list of still-running tasks, oldest first
   fleet_bg_tasks.py names --transcript F [--since ISO] [--shells]     the same as one line, `Bash DESCRIPTION; ...`, empty
-                                                                      when none; --shells leaves the Monitors out,
+                                                                      when none, those of its subagents too; --shells leaves the Monitors out,
                                                                       --moved leaves only the commands Claude moved to
                                                                       the background that are inside their own timeout
   fleet_bg_tasks.py prompt --spec F --desk D                          the resume prompt that re-arms them
@@ -29,7 +29,9 @@ A transcript line that is not JSON is skipped. Exit 0 with [] when nothing is ru
 """
 import argparse
 import datetime as dt
+import glob
 import json
+import os
 import re
 import sys
 import time
@@ -41,6 +43,7 @@ TASK_ID = re.compile(r"<task-id>([^<]+)</task-id>")
 STARTED = re.compile(r"Monitor started \(task ([A-Za-z0-9_-]+)|running in background with ID: ([A-Za-z0-9_-]+)")
 BASH_TIMEOUT_MS = 120000  # Claude Code's timeout for a Bash call that names none
 STOP_TOOLS = ("TaskStop", "KillShell", "KillBash")
+GONE = re.compile(r"is not running|no task found", re.I)  # why a stop was refused when the task had ended already
 
 
 def epoch(ts):
@@ -69,54 +72,65 @@ def result_text(c):
     return "\n".join(strings(c)) if not isinstance(c, str) else c
 
 
-def live(path, since=None, now=None, repeats=False):
+def subagents(path):
+    """The transcripts of the subagents of the session whose transcript is path. Their commands end with the session too."""
+    return sorted(glob.glob(os.path.join(glob.escape(path[:-len(".jsonl")]), "subagents", "**", "*.jsonl"), recursive=True))
+
+
+def records(paths):
+    for p in paths:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(e, dict):
+                    yield e
+
+
+def live(path, since=None, now=None, repeats=False, also=()):
+    """The tasks of the transcript path, and of the transcripts in also, that still run."""
     now = time.time() if now is None else now
     starts = {}   # tool_use id -> start record
     ended = set()
     stops = {}    # tool_use id -> the task a TaskStop named
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(e, dict):
-                continue
-            msg = e.get("message") if isinstance(e.get("message"), dict) else {}
-            content = msg.get("content")
-            # only the session's own records: an api-request-blob replays the same content with no timestamp
-            if isinstance(content, list) and e.get("type") in ("assistant", "user"):
-                for c in content:
-                    if not isinstance(c, dict) or not isinstance(c.get("id") or c.get("tool_use_id"), str):
-                        continue
-                    if c.get("type") == "tool_use" and e.get("type") == "assistant":
-                        inp = c.get("input") if isinstance(c.get("input"), dict) else {}
-                        name = c.get("name")
-                        if name in ("Monitor", "Bash"):
-                            starts[c.get("id")] = {"tool": name, "started": e.get("timestamp"), "input": inp}
-                        elif name in STOP_TOOLS:
-                            t = inp.get("task_id") or inp.get("shell_id") or inp.get("bash_id")
-                            if isinstance(t, str):
-                                stops[c["id"]] = t
-                    elif c.get("type") == "tool_result" and c.get("tool_use_id") in stops:
-                        if c.get("is_error"):  # refused: it ended nothing
-                            del stops[c["tool_use_id"]]
-                    elif c.get("type") == "tool_result" and e.get("type") == "user" and c.get("tool_use_id") in starts and not c.get("is_error"):
-                        rec, res = starts[c.get("tool_use_id")], e.get("toolUseResult")
-                        tid = res.get("backgroundTaskId") if isinstance(res, dict) else None
-                        if not tid and (rec["tool"] == "Monitor" or rec["input"].get("run_in_background") is True):
-                            m = STARTED.search(result_text(c.get("content")))
-                            tid = (m.group(1) or m.group(2)) if m else None
-                        if isinstance(tid, str) and tid:
-                            rec["task_id"] = tid
-                        else:
-                            del starts[c.get("tool_use_id")]
-            for s in strings(e):
-                if "<task-notification>" not in s:
+    for e in records([path, *also]):
+        msg = e.get("message") if isinstance(e.get("message"), dict) else {}
+        content = msg.get("content")
+        # only the session's own records: an api-request-blob replays the same content with no timestamp
+        if isinstance(content, list) and e.get("type") in ("assistant", "user"):
+            for c in content:
+                if not isinstance(c, dict) or not isinstance(c.get("id") or c.get("tool_use_id"), str):
                     continue
-                for b in BLOCK.findall(s):
-                    if TERMINAL.search(b) or EXPIRED in b:
-                        ended.update(t.strip() for t in TASK_ID.findall(b))
+                if c.get("type") == "tool_use" and e.get("type") == "assistant":
+                    inp = c.get("input") if isinstance(c.get("input"), dict) else {}
+                    name = c.get("name")
+                    if name in ("Monitor", "Bash"):
+                        starts[c.get("id")] = {"tool": name, "started": e.get("timestamp"), "input": inp}
+                    elif name in STOP_TOOLS:
+                        t = inp.get("task_id") or inp.get("shell_id") or inp.get("bash_id")
+                        if isinstance(t, str):
+                            stops[c["id"]] = t
+                elif c.get("type") == "tool_result" and c.get("tool_use_id") in stops:
+                    if c.get("is_error") and not GONE.search(result_text(c.get("content"))):  # refused: it ended nothing
+                        del stops[c["tool_use_id"]]
+                elif c.get("type") == "tool_result" and e.get("type") == "user" and c.get("tool_use_id") in starts and not c.get("is_error"):
+                    rec, res = starts[c.get("tool_use_id")], e.get("toolUseResult")
+                    tid = res.get("backgroundTaskId") if isinstance(res, dict) else None
+                    if not tid and (rec["tool"] == "Monitor" or rec["input"].get("run_in_background") is True):
+                        m = STARTED.search(result_text(c.get("content")))
+                        tid = (m.group(1) or m.group(2)) if m else None
+                    if isinstance(tid, str) and tid:
+                        rec["task_id"] = tid
+                    else:
+                        del starts[c.get("tool_use_id")]
+        for s in strings(e):
+            if "<task-notification>" not in s:
+                continue
+            for b in BLOCK.findall(s):
+                if TERMINAL.search(b) or EXPIRED in b:
+                    ended.update(t.strip() for t in TASK_ID.findall(b))
     ended.update(stops.values())
     t0 = epoch(since)
     out, seen = [], set()
@@ -210,7 +224,7 @@ def main(argv):
         json.dump(live(o.transcript, o.since, o.now), sys.stdout, ensure_ascii=False, indent=1)
         sys.stdout.write("\n")
     elif o.cmd == "names":
-        tasks = [t for t in live(o.transcript, o.since, o.now, repeats=o.moved) if t["tool"] != "Monitor" or not o.shells]
+        tasks = [t for t in live(o.transcript, o.since, o.now, repeats=o.moved, also=subagents(o.transcript)) if t["tool"] != "Monitor" or not o.shells]
         print(names(moved(tasks, o.now) if o.moved else tasks))
     else:
         with open(o.spec, encoding="utf-8") as f:

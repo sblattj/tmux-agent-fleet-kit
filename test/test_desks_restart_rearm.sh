@@ -98,6 +98,10 @@ fixture() { # file since-epoch -> a transcript with one live Monitor (WCMD) and 
     printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":["x"],"content":"x"}]}}' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":["x"],"name":"Bash","input":{}},{"type":"tool_use","id":"toolu_K","name":"TaskStop","input":{"task_id":["x"]}}]}}'
     # a stop that was refused ended nothing
     printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_K2","name":"TaskStop","input":{"task_id":"bsh00002"}}]}}' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_K2","is_error":true,"content":"no"}]}}'
+    # one refused because the task was over already says it ended
+    jq -cn --arg ts "$now" '{type:"assistant",timestamp:$ts,message:{content:[{type:"tool_use",id:"toolu_SH3",name:"Bash",input:{command:"sleep 1009",run_in_background:true,description:"over shell"}}]}}'
+    res toolu_SH3 "$now" "Command running in background with ID: bsh00003"
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_K3","name":"TaskStop","input":{"task_id":"bsh00003"}}]}}' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_K3","is_error":true,"content":"<tool_use_error>Task bsh00003 is not running (status: completed)</tool_use_error>"}]}}'
     echo 'not json'
   } | sed 's/"persistent watch"/"persistent watch \\ud83d"/' > "$f"
 }

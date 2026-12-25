@@ -3478,7 +3478,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   it (`FAIL NAME has a background command running in its session (Bash DESCRIPTION; ...), which a park would kill; not
   parked ...`) without `--force`. In the middle of a turn the status is `busy` or a dialog, so there park reads the
   transcript (`fleet_bg_tasks.py names --shells`) and refuses the same way while a background Bash command of the lane has
-  no recorded end, one that Claude moved there itself included (issue #1096), or when that check fails. Only the lane's
+  no recorded end, one that Claude moved there itself or a subagent started included (issue #1096), or when that check
+  fails. A lane whose recorded process is gone and whose session reports no status runs nothing. Only the lane's
   own commands count there, not a subagent's. A command with no DESCRIPTION is named by its program and task id, never
   by its text. At `keep-shell` also: `fleet cleanup` leaves it out of the quiet list, and `fleet night` leaves such a loop lane up. Desks are not
   held by it: a standing Monitor is status `shell` too.
