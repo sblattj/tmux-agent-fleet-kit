@@ -2838,7 +2838,7 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `<lane> fullscreen start died rc=N, starting on the normal screen` goes to log/fleet.log. The proof follows the new pid
   into the roster and prints a WARN line on stderr. The proof ends with a check that Claude still runs after its first
   frame; dead: FAIL, exit 1.
-- Claude defaults (#1099, lib/fleet_claude_defaults.py `lane --dir DIR [--no-background] [--env-name NAME]...`, `clean`): the
+- Claude defaults (#1099, lib/fleet_claude_defaults.py `lane --dir DIR [--no-background] [--env-name NAME]... [--config-dir DIR]`, `clean`): the
   launcher calls `lane` once per Claude launch and gets `{window, env, script}`. Background: roles.toml top level
   `claude_background_ms` = `2000` (kit default) | whole ms from 2000 | `"off"`, and `claude_background_tasks` = `on` (kit
   default) | `off`, for `CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS` and `CLAUDE_AUTO_BACKGROUND_TASKS=1`. First that applies:
@@ -2848,8 +2848,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   nothing from the kit. Not over ACP. No other CLI gets them.
   `FLEET_KIT_BG_MS` / `FLEET_KIT_BG_TASKS` hold a value that came from the kit or roles.toml. `CLAUDE_ENV_FILE` is
   `lib/claude-env.sh`, which Claude Code runs before each Bash command: it unsets a variable that equals its marker, then
-  runs the person's own `CLAUDE_ENV_FILE` (kept in `FLEET_USER_CLAUDE_ENV_FILE`). It does not run for a hook or an MCP server,
-  and a `CLAUDE_ENV_FILE` in the person's settings env replaces it. Every lane script, whatever its CLI, first drops
+  gives back what the environment had (`FLEET_USER_BG_MS` / `_TASKS`, when roles.toml beat it) and
+  runs the person's own `CLAUDE_ENV_FILE` (kept in `FLEET_USER_CLAUDE_ENV_FILE`; when it is in their Claude settings, the kit's
+  goes in the lane's settings env block). It does not run for a hook or an MCP server. Every lane script, whatever its CLI, first drops
   marked values and a `*/lib/claude-env.sh` it inherited. `window`: roles.toml, else `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
   from the project's `.claude/settings.local.json`, `.claude/settings.json`, the user's `settings.json` or the
   launching shell, else `autoCompactWindow` from the same files, at most 233000; else the kit's 233000.

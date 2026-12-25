@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """What a Claude lane or desk gets by default (issue #1099): the background settings and the compaction window.
 
-  fleet_claude_defaults.py lane --dir DIR [--no-background] [--env-name NAME]...
+  fleet_claude_defaults.py lane --dir DIR [--no-background] [--env-name NAME]... [--config-dir DIR]
       prints JSON {"window": "233000", "env": {...}, "script": "..."}: the CLAUDE_CODE_AUTO_COMPACT_WINDOW of the lane,
       what goes in its settings file's env block, and the lines its start script runs. --env-name names a variable the
-      launch sets with --env, so the kit leaves it alone. --no-background: no background settings (a lane over ACP).
+      launch sets with --env, so the kit leaves it alone. --config-dir: its --env CLAUDE_CONFIG_DIR. --no-background: no background settings (a lane over ACP).
   fleet_claude_defaults.py clean
       prints the script lines that take another lane's kit values out of an inherited environment (every CLI).
 
@@ -28,9 +28,9 @@ import fleet_roles  # noqa: E402
 from fleet_compact_cap import CLAUDE_KEY, agy_tokens  # noqa: E402
 
 ENV_FILE = os.path.join(HERE, "claude-env.sh")
-# roles.toml key, Claude's variable, the marker that says the value is the kit's
-BACKGROUND = (("claude_background_ms", "CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS", "FLEET_KIT_BG_MS"),
-              ("claude_background_tasks", "CLAUDE_AUTO_BACKGROUND_TASKS", "FLEET_KIT_BG_TASKS"))
+# roles.toml key, Claude's variable, the marker that says the value is the kit's, what the person's environment had
+BACKGROUND = (("claude_background_ms", "CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS", "FLEET_KIT_BG_MS", "FLEET_USER_BG_MS"),
+              ("claude_background_tasks", "CLAUDE_AUTO_BACKGROUND_TASKS", "FLEET_KIT_BG_TASKS", "FLEET_USER_BG_TASKS"))
 
 
 def own_shell(env):
@@ -45,8 +45,7 @@ def settings_files(cwd, env):
             os.path.join(home, "settings.json")]
 
 
-def own_window(cwd, env):
-    """The compaction window the person set for Claude, or None. One the kit can't read counts as not set."""
+def settings_docs(cwd, env):
     docs = []
     for f in settings_files(cwd, env):
         try:
@@ -56,6 +55,12 @@ def own_window(cwd, env):
             continue
         if isinstance(doc, dict):
             docs.append(doc)
+    return docs
+
+
+def own_window(cwd, env):
+    """The compaction window the person set for Claude, or None. One the kit can't read counts as not set."""
+    docs = settings_docs(cwd, env)
     found = [d["env"].get(CLAUDE_KEY) for d in docs if isinstance(d.get("env"), dict)]
     if own_shell(env):
         found.append(env.get(CLAUDE_KEY))
@@ -77,25 +82,28 @@ def window(cwd, env, settings):
 
 def clean():
     out = []
-    for _, var, mark in BACKGROUND:
+    for _, var, mark, _ in BACKGROUND:
         out.append('[ -z "${%s:-}" ] || [ "${%s:-}" != "$%s" ] || unset %s' % (mark, var, mark, var))
-    out.append("unset %s" % " ".join(m for _, _, m in BACKGROUND))
+    out.append("unset %s" % " ".join(m for row in BACKGROUND for m in row[2:]))
     out.append('case ${CLAUDE_ENV_FILE:-} in */lib/claude-env.sh) unset CLAUDE_ENV_FILE; '
                '[ -z "${FLEET_USER_CLAUDE_ENV_FILE:-}" ] || export CLAUDE_ENV_FILE="$FLEET_USER_CLAUDE_ENV_FILE" ;; esac')
     out.append("unset FLEET_USER_CLAUDE_ENV_FILE")
     return out
 
 
-def background(env, settings, taken):
+def background(env, settings, taken, cwd):
     """(the settings file's env, the script lines)"""
     block, lines = {}, []
-    for key, var, mark in BACKGROUND:
+    for key, var, mark, kept in BACKGROUND:
         value, source = fleet_roles.resolve(key, settings=settings)
         if var in taken or value == "off":
             continue
         value = "1" if value == "on" else str(value)
         if source == "file":
             block[var] = value
+            # what the environment says is still for a claude the lane runs (lib/claude-env.sh gives it back)
+            lines.append("export %s=%s" % (kept, shlex.quote(env[var])) if own_shell(env) and var in env else
+                         '[ -z "${%s+x}" ] || export %s="$%s"' % (var, kept, var))
             lines.append("export %s=%s %s=%s" % (var, value, mark, value))
             continue
         if own_shell(env) and var in env and env.get(mark) != env[var]:
@@ -103,6 +111,13 @@ def background(env, settings, taken):
         lines.append('[ -n "${%s+x}" ] || export %s=%s %s=%s' % (var, var, value, mark, value))
     if lines:
         lines.append('[ -z "${CLAUDE_ENV_FILE:-}" ] || export FLEET_USER_CLAUDE_ENV_FILE="$CLAUDE_ENV_FILE"')
+        # one in the person's Claude settings would beat this export, so there the kit's goes in the lane's settings file
+        own = next((d["env"]["CLAUDE_ENV_FILE"] for d in settings_docs(cwd, env)
+                    if isinstance(d.get("env"), dict) and d["env"].get("CLAUDE_ENV_FILE")), None)
+        if own:
+            block["CLAUDE_ENV_FILE"] = ENV_FILE
+            if "CLAUDE_ENV_FILE" not in taken:
+                lines.append("export FLEET_USER_CLAUDE_ENV_FILE=%s" % shlex.quote(str(own)))
         lines.append("export CLAUDE_ENV_FILE=%s" % shlex.quote(ENV_FILE))
     return block, lines
 
@@ -115,23 +130,25 @@ def main(argv):
     if a[:1] != ["lane"]:
         sys.stderr.write(__doc__)
         return 2
-    cwd, bg, taken = os.getcwd(), True, set()
+    cwd, bg, taken, env = os.getcwd(), True, set(), dict(os.environ)
     i = 1
     while i < len(a):
         if a[i] == "--no-background":
             bg = False
-        elif a[i] in ("--dir", "--env-name") and i + 1 < len(a):
+        elif a[i] in ("--dir", "--env-name", "--config-dir") and i + 1 < len(a):
             i += 1
             if a[i - 1] == "--dir":
                 cwd = a[i]
+            elif a[i - 1] == "--config-dir":
+                env.update(FLEET_CLAUDE_HOME=a[i], CLAUDE_CONFIG_DIR=a[i])
             else:
                 taken.add(a[i])
         else:
             sys.stderr.write(__doc__)
             return 2
         i += 1
-    env, settings = dict(os.environ), fleet_roles.load()[0]
-    block, lines = background(env, settings, taken) if bg else ({}, [])
+    settings = fleet_roles.load()[0]
+    block, lines = background(env, settings, taken, cwd) if bg else ({}, [])
     print(json.dumps({"window": str(window(cwd, env, settings)), "env": block, "script": "\n".join(lines)}))
     return 0
 

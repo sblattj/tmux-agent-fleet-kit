@@ -142,6 +142,11 @@ class Background(Lane):
         self.write("config/roles.toml", 'claude_background_ms = 5000\nclaude_background_tasks = "on"\n')
         self.check(self.lane(), ("5000", "1"), self.NONE)
 
+    def test_what_roles_beat_in_the_environment_still_reaches_the_child(self):
+        self.write("config/roles.toml", "claude_background_ms = 5000\n")
+        self.check(self.lane(server={MS: "60000"}), ("5000", "1"), ("60000", None))
+        self.check(self.lane(shell={MS: "45000"}), ("5000", "1"), ("45000", None))
+
     def test_off(self):
         self.write("config/roles.toml", 'claude_background_ms = "off"\n')
         self.check(self.lane(), (None, "1"), self.NONE)
@@ -161,6 +166,14 @@ class Background(Lane):
         for got in (self.lane(server={"CLAUDE_ENV_FILE": own}), self.lane("--env", "CLAUDE_ENV_FILE=" + own)):
             self.check(got, self.KIT, self.NONE)
             self.assertEqual([got[sh].get("CB_OWN") for sh in SHELLS], ["yes"] * len(SHELLS))
+
+    def test_an_env_file_in_the_persons_settings_still_runs(self):
+        own = self.write("own env.sh", "export CB_OWN=yes\n")
+        self.user(CLAUDE_ENV_FILE=own)
+        flag = self.write("flag.sh", "export CB_OWN=flag\n")
+        for got, want in ((self.lane(), "yes"), (self.lane("--env", "CLAUDE_ENV_FILE=" + flag), "flag")):
+            self.check(got, self.KIT, self.NONE)
+            self.assertEqual([got[sh].get("CB_OWN") for sh in SHELLS], [want] * len(SHELLS))
 
     def test_another_lanes_values_are_not_taken_over(self):
         """A tmux server started from a lane holds that lane's kit values, and its env file (maybe another checkout's)."""
@@ -197,7 +210,7 @@ class Background(Lane):
                 env = json.load(f)
             os.remove(got)
             self.assertEqual((self.pair(env), env.get("CLAUDE_ENV_FILE")), (pair, envfile))
-            self.assertEqual([k for k in env if k.startswith("FLEET_KIT_BG") or k == "FLEET_USER_CLAUDE_ENV_FILE"], [])
+            self.assertEqual([k for k in env if k.startswith("FLEET_KIT_BG") or k.startswith("FLEET_USER_")], [])
 
 
 class Window(Lane):
@@ -217,6 +230,10 @@ class Window(Lane):
         self.assertEqual(self.window(), "233000")
         self.write("home/.claude/settings.json", json.dumps({"autoCompactWindow": 160000}))
         self.assertEqual(self.window(), "160000")
+
+    def test_another_config_dir(self):
+        self.write("other/settings.json", json.dumps({"env": {WIN: "150000"}}))
+        self.assertEqual(self.window("--env", "CLAUDE_CONFIG_DIR=" + self.tmp + "/other"), "150000")
 
     def test_the_persons_shell_wins_a_lanes_does_not(self):
         self.assertEqual(self.window(shell={WIN: "120000"}), "120000")

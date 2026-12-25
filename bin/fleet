@@ -2115,7 +2115,7 @@ cmd_launch() {
       # the background settings: bgenv for this settings file, bglines for the lane's script.
       local ctok i cdef bgenv; local -a cdargs=(--dir "$dir")
       [ "$transport" != acp ] || cdargs+=(--no-background)
-      for i in ${ENVK[@]+"${!ENVK[@]}"}; do cdargs+=(--env-name "${ENVK[$i]}"); done
+      for i in ${ENVK[@]+"${!ENVK[@]}"}; do cdargs+=(--env-name "${ENVK[$i]}"); [ "${ENVK[$i]}" != CLAUDE_CONFIG_DIR ] || cdargs+=(--config-dir "${ENVV[$i]}"); done
       cdef=$(python3 "$ROOT/lib/fleet_claude_defaults.py" lane "${cdargs[@]}" 2>/dev/null) || cdef=
       ctok=$(jq -r '.window // empty' <<< "$cdef" 2>/dev/null) || ctok=
       bgenv=$(jq -c '.env // {}' <<< "$cdef" 2>/dev/null) || bgenv=; [ -n "$bgenv" ] || bgenv='{}'
