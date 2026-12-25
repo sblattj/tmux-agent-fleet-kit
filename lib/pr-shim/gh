@@ -62,7 +62,7 @@ if [ "$name" = gh ] && [ -n "${FLEET_NAME:-}" ] && [ -n "${FLEET_STATE:-}" ] && 
 fi
 create=0
 case $name:$sub1:$sub2 in gh:pr:create|glab:mr:create) create=1 ;; esac
-for a in "$@"; do [ "$a" != --dry-run ] || create=0; done  # opens nothing, and prints a body that can name other PRs
+for a in "$@"; do case $a in --dry-run|--dry-run=[1tT]*) create=0 ;; esac; done  # opens nothing, and prints a body that can name other PRs
 
 if [ "$create" = 0 ] || [ -z "${FLEET_NAME:-}" ] || [ -z "${FLEET_STATE:-}" ] || [ "${FLEET_PR_SHIM:-1}" = 0 ] \
   || [ -z "$here" ] || [ ! -f "$here/../fleet_pr_ledger.py" ]; then

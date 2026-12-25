@@ -61,11 +61,16 @@ EXISTS_RE = re.compile(r"already exists:\s*" + URL_RE.pattern)  # gh's words for
 _REPO = r"(?:[\s\\]+(?:-R|--repo)[\s\\=]*[^\s;&|]+)?"
 CREATE_RE = re.compile(r"\b(?:gh%s[\s\\]+pr|glab%s[\s\\]+mr)%s[\s\\]+(?:create|new)\b" % (_REPO, _REPO, _REPO))
 RAW_CREATE_RE = re.compile(rb"[pm]r[ \\nt]+(?:-(?:R|-repo).{1,120}?)?(?:create|new)\b")  # the same in a raw JSON line, roughly
-GH_CALL_RE = re.compile(r"\b(?:gh|glab)%s\s+(?!-R|--repo)(\S+)%s(?:\s+([\w-]+))?" % (_REPO, _REPO))
-QUIET_CALLS = (("pr", "checks"), ("pr", "merge"), ("pr", "ready"))  # gh calls that print no PR's address
-# what stands before a program that is run, and not only named in a text or a search pattern
-RUN_RE = re.compile(r"(?:[;&|({`\n]|\b(?:do|then|else|if|time|env|command|timeout\s+\S+)\s|!\s)\s*(?:\w+=\S*\s+)*(?:[\w.~/-]*/)?\Z")
-MANY_RE = re.compile(r"\b(?:for|while|until|xargs|parallel)\b")  # one create in the text can run more than once
+# reading a command that opens a PR (tracked): texts and captured output are taken out first, as they print nothing
+HEREDOC_RE = re.compile(r"<<-?[ \t]*(['\"]?)(\w+)\1([^\n]*)\n(?:.*?\n)?[ \t]*\2[ \t]*(?=\n|\Z)", re.S)
+CAPTURE_RE = re.compile(r"(?<=\w)=(?:\"\$\([^()\n]*\)\"|\$\([^()\n]*\))")
+TEXT_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"|\\.|(?<![^\s;&|])#[^\n]*", re.S)
+STEP_RE = re.compile(r"(&&|\|\||[;|\n])")
+RUN_CREATE_RE = re.compile(r"(?:\w+=\S*\s+)*(?:env\s+(?:\w+=\S*\s+)*)?(?:timeout\s+\S+\s+)?(?:[\w.~/-]*/)?" + CREATE_RE.pattern + r"(?!.*--dry-run)")
+# steps that print no PR's address of their own
+HARMLESS_RE = re.compile(r"(?:(?:cd|sleep|true|:|set|export|git\s+(?:add|commit|push|fetch|switch|checkout))(?:\s.*)?|(?:export\s+)?\w+=\S*"
+                         r"|(?:gh|glab)%s\s+(?:pr|mr)\s+(?:checks|merge|ready)(?:\s.*)?)?" % _REPO)
+PASS_ON_RE = re.compile(r"(?:tail|head|tee)(?:\s.*)?")  # what a create may be piped into
 EXIT_RE = re.compile(r"\[exited with code (\d+)\]\s*\Z")  # how Claude Code ends a background command's output file
 WAIT_DAYS = 7  # how long a backfill keeps looking at a background create that has not ended
 OPENED = ("hook", "shim")
@@ -440,24 +445,28 @@ def find_transcript(sid, pdir=None):
 
 
 def tracked(cmd):
-    """How to read the output of a command that opens a PR: {"max": N}, it opens at most N (0: any number, in a loop);
-    {"first": True}, another gh or glab call can print a PR's address too, but only after the one create worked, so the
-    first address is the new PR; None, the output can't tell which PR is new, or the command opens none. The gh shim
-    knows exactly what a lane opened, so this stays strict: a missing row is better than a wrong one."""
-    text = "\n" + cmd.replace("\\\n", " ")
-    creates = [m for m in CREATE_RE.finditer(text) if RUN_RE.search(text[max(0, m.start() - 200):m.start()])]
-    if not creates or "--dry-run" in text:
-        return None
-    other = next((m for m in GH_CALL_RE.finditer(text)
-                  if not CREATE_RE.match(text, m.start()) and (m.group(1), m.group(2)) not in QUIET_CALLS), None)
-    if other is None:
-        return {"max": 0 if MANY_RE.search(text) else len(creates)}
-    c = creates[0]
-    between = text[c.end():other.start()].replace("2>&1", "")
-    if c.start() < other.start() < (creates + [other])[1].start() + 1 and "&&" in between \
-            and not re.search(r"[;|>\n]", between) and not re.search(r"(?:\$\(|`)\s*\Z", text[:c.start()]):
-        return {"first": True}
-    return None
+    """True when the first PR address alone on a line of this command's output can only be the PR it opened: nothing but
+    harmless steps run before its one plain create, and what comes after either runs only once the create worked (&&) or
+    is harmless too. Anything else is not read: a loop, a subshell, a captured address, a step that could print another
+    PR. The gh shim knows exactly what a lane opened, so a missing row here is better than a wrong one."""
+    text = HEREDOC_RE.sub(r" TEXT \3", cmd.replace("\\\n", " "))
+    text = TEXT_RE.sub(lambda m: "" if m.group(0)[0] == "#" else "TEXT", CAPTURE_RE.sub("=TEXT", text))
+    text = re.sub(r"2>&1|2>>?\s*[^\s;&|]+", " ", text)
+    if re.search(r"['\"`(){}<>]|(?<!&)&(?!&)", text):
+        return False
+    parts = STEP_RE.split(text)
+    opened = sure = False  # the create has been seen; the step runs only if it worked
+    for i in range(0, len(parts), 2):
+        step, joint = parts[i].strip(), parts[i - 1] if i else ""
+        if opened:
+            sure = sure and joint == "&&"
+            if not (sure or HARMLESS_RE.fullmatch(step) or (joint == "|" and PASS_ON_RE.fullmatch(step))):
+                return False
+        elif RUN_CREATE_RE.match(step):
+            opened = sure = True
+        elif not HARMLESS_RE.fullmatch(step):
+            return False
+    return opened
 
 
 def note_call(d, wait):
@@ -469,9 +478,8 @@ def note_call(d, wait):
         if not isinstance(c, dict):
             continue
         if c.get("type") == "tool_use" and c.get("name") == "Bash" and c.get("id") and isinstance(d.get("sessionId") or "", str):
-            how = tracked(str((c.get("input") or {}).get("command") or ""))
-            if how:
-                wait[c["id"]] = dict({"at": d.get("timestamp") or "", "sid": d.get("sessionId") or ""}, **how)
+            if tracked(str((c.get("input") or {}).get("command") or "")):
+                wait[c["id"]] = {"at": d.get("timestamp") or "", "sid": d.get("sessionId") or ""}
         elif c.get("type") == "tool_result" and c.get("tool_use_id") in wait:
             r = d.get("toolUseResult")
             out = r.get("backgroundOutputPath") if isinstance(r, dict) else None
@@ -492,26 +500,17 @@ def output_ends(path):
     return text.decode("utf-8", "replace")
 
 
-def opened_by(w, text):
-    """The PRs the create w opened, from its output so far. Exit code 0 with a URL in the output is one. So is a URL alone
-    on its line, which is how gh and glab print the PR they just opened, whatever became of the rest of the command: a
-    later step failed, it was killed, or Claude was, and nobody wrote how it ended. More addresses than the command can
-    open: none counts. See tracked for "max" and "first"."""
-    m = EXIT_RE.search(text[-200:])
-    urls = created_urls(text)
+def opened_by(text):
+    """The PR a tracked create opened, from its output so far: the first address alone on its line, which is how gh and
+    glab print the PR they just opened. What became of the rest of the command does not matter: a later step failed, it
+    was killed, or Claude was, and nobody wrote how it ended."""
     lines = {x.strip() for x in text.splitlines()}
-    alone = [t for t in urls if t[3] in lines]
-    if w.get("first"):
-        return alone[:1]
-    top = w.get("max") or 0
-    if not m or m.group(1) != "0" or not top or len(urls) > top:
-        urls = alone
-    return urls if not top or len(urls) <= top else []
+    return [t for t in created_urls(text) if t[3] in lines][:1]
 
 
 def ended_calls(wait):
     """Take the creates that are through out of wait; return [(pr tuple, at, session id)] of those that opened a PR. A
-    create stays in wait until its end is known, as it may open one more PR (append_rows drops a repeat); one whose
+    create stays in wait until its end is known (append_rows drops a repeat); one whose
     output file is gone, or without an end after WAIT_DAYS, is dropped."""
     done = []
     for i, w in list(wait.items()):
@@ -523,7 +522,7 @@ def ended_calls(wait):
                     text = output_ends(w["out"])
                 except OSError:
                     old = True
-            done += [(t, w["at"], w["sid"]) for t in opened_by(w, text)]
+            done += [(t, w["at"], w["sid"]) for t in opened_by(text)]
         except (KeyError, TypeError, ValueError, AttributeError):  # odd times, paths or numbers: nothing to follow
             del wait[i]
             continue
