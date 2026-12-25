@@ -252,6 +252,18 @@ def body_keys(m):
     return text_keys(text) if text is not None else []
 
 
+def kept_text(binding):
+    return [binding["bodyHash"], *_KEYS.get(binding["bodyHash"], [])]
+
+
+def shown_text(m):
+    """(hash, text keys) that `refuse` will compare for this draft. The text of a whosaid draft isn't here: its card keeps them."""
+    kept = (m.get("sendPreview") or {}).get("text")
+    if kept and not ob.living.local(m) and m["sendPreview"].get("what") == ob.desk.what(m):
+        return kept[0], kept[1:]
+    return m.get("sha"), body_keys(m)
+
+
 def card_of(m):
     shown = m.get("sendPreview") or {}
     if shown.get("what") and shown["what"] != ob.desk.what(m):
@@ -790,17 +802,21 @@ def listed(d, journal):
 def blocked(d, journal):
     """{draft: the hold or the sent text that `refuse` stops it for}, for the lists, which say it before a verb does. The
     same tests in the same order as `refuse`; a draft whose own hold `listed` names is left to that. `part`: the other draft
-    is joined into this one. `asks`: nothing else in the list asks the human about that hold."""
-    found = {}
+    is joined into this one. `asks`: the one draft the list asks the human about that hold with, when its own can't.
+    A whosaid draft with the text of another held draft is known once it had a card."""
+    found, asked = {}, set()
     rows, journal = everything(d, journal)
     rows = [(r, status(r, d.get(r["id"]) or {}, journal)) for r in rows]
     for mid, m in d.items():
         try:
             if m.get("state") not in ob.OPEN:
                 continue
+            if any(how == HELD and r["id"] == mid and current(r, m) and not (r["reason"] == "copied" and ob.desk.copied(m))
+                   for r, how in rows):
+                continue
             parts, where = m.get("mergedFrom") or [], place(m)
             ids = {p["id"] for p in parts}
-            sent, held, keys = [p["id"] for p in parts if p.get("posted")], [], None
+            sent, held, text = [p["id"] for p in parts if p.get("posted")], [], None
             for r, how in rows:
                 source = d.get(r["id"]) or {}
                 part = r["id"] in ids and any(same_place(x, where) for x in r["places"])
@@ -809,20 +825,24 @@ def blocked(d, journal):
                     sent.append(r["id"])
                 if how != HELD or r["id"] == m["id"] and r["reason"] == "copied" and current(r, m) and ob.desk.copied(m):
                     continue
-                if not part and keys is None:
-                    keys = body_keys(m)
-                if part or matches(r, m.get("sha"), keys, where):
+                if not part and text is None:
+                    text = shown_text(m)
+                if part or matches(r, *text, where):
                     held.append((r, source, part))
             if sent:
                 found[m["id"]] = {"id": sent[0], "sent": True, "part": True, "asks": False}
             elif held:
                 r, source, part = held[0]
-                found[m["id"]] = {"id": r["id"], "sent": False, "part": part and r["id"] != m["id"],
-                                  "asks": r["id"] == m["id"] or not current(r, source) or source.get("state") not in
-                                  ob.OPEN + (ob.UNCLEAR,) or r["reason"] == "copied" and ob.desk.copied(source),
+                question = r["id"], r.get("sha")  # one answer ends every hold on it
+                asks = question not in asked and (
+                    source.get("state") not in ob.OPEN + (ob.UNCLEAR,) or not current(r, source)
+                    or r["reason"] == "copied" and ob.desk.copied(source))
+                if asks:
+                    asked.add(question)
+                found[m["id"]] = {"id": r["id"], "sent": False, "part": part and r["id"] != m["id"], "asks": asks,
                                   "differs": differs(r, journal), "label": next(iter(labels(r, d.get(r["id"]))), None)}
         except (KeyError, TypeError, AttributeError):  # `refuse` stops on it too; the other drafts still get their line
-            found[mid] = {"id": mid, "sent": False, "part": False, "asks": False, "damaged": True}
+            found[mid] = {"id": mid, "asks": False, "damaged": ob.desk.DAMAGED_ROW}
     return found
 
 

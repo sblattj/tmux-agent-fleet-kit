@@ -1612,6 +1612,8 @@ def rec_line(m, entry, fl):
         return "hold: old approval; waits on a new card in DECIDE"
     if entry.get("stopped"):
         return "hold: not sent, %s; it needs a new card" % entry["stopped"]
+    if n and entry.get("changed"):  # approve refuses this card
+        return "hold: changed after its card; needs a new card"
     if n and entry.get("unread"):  # issue #1047: approve refuses this card
         return "hold: chat not read; needs a new card"
     if n:
@@ -1625,7 +1627,7 @@ def add_recs(rs, more, d):
     list while snoozed. Reads only: approvals and outbox.json are loaded once; one that can't
     be read blocks nothing here, it only makes the recs say less, as `fleet outbox status` does.
     Returns the ids of the drafts a hold keeps from going out."""
-    stopped, trouble = set(), "hold: holds.json can't be read; see fleet outbox status"
+    stopped, trouble = set(), desk.NO_HOLDS
     try:
         approvals, damaged = approval_history()
         blocked = {owner for _, owner in damaged}
@@ -2517,6 +2519,8 @@ def preview_card(mid, cfg, card, caller):
             shown["channelUnread"] = blind
         if card:
             shown.update(card=way, cardCopied=desk.copied(m))
+        if not living.local(m):  # the lists compare it with the texts that may be posted
+            shown["text"] = hand.kept_text(binding)
         stamp = numbers.stamp(m)
         moved = shown.get("stamp") != stamp or was_blind != blind
         shown["stamp"] = stamp
