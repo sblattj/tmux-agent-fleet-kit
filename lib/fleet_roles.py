@@ -25,6 +25,9 @@
                                         (issue #920; [] when none); the launcher merges it as deniedMcpServers
   fleet roles keep-tools ROLE           the JSON list of what [keep_tools] brings back for a Claude desk (issue #920;
                                         [] when none); the launcher then doesn't turn those off
+  fleet roles mcp-deny --strict ROLE    the same list for a worker or a probe, but a file that can't be read or a mistake
+                                        that could hide a [mcp_deny] entry is an error: exit 1, nothing on stdout, one
+                                        `roles.toml:LINE: key K: why` line each. It also takes the key `probe`
   fleet roles check [--json]            validate the file: exit 0 valid or no file, 1 with one
                                         `roles.toml:LINE: key K: why` line per bad key (issue #676)
   (`fleet doctor roles` runs the same check next to the install findings.)
@@ -174,6 +177,7 @@ The parser reads the TOML subset above (tables, strings, a string list, comments
 import json
 import os
 import re
+import stat
 import sys
 
 ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "listen", "outbox", "inbox", "worker")
@@ -1172,6 +1176,109 @@ def keep_tools(role, settings=None):
     return list(dict.fromkeys(_per_role(s, "keep_tools", role) or [])) if role in KEEP_TOOLS_ROLES else []
 
 
+STRICT_ROLES = ("worker", "probe")
+STRICT_KEEP = MCP_KEEP + ("fleet-probe",)  # the fleet's own servers, in any spelling
+_MENTIONS_DENY = re.compile(r"mcp[^A-Za-z0-9]*deny", re.I)
+# Not allowed in the file at all: control characters (a UTF-16 file is full of them), and what str.splitlines takes for
+# the end of a line where TOML doesn't.
+_ODD_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]|\r(?!\n)")
+_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|' + r"'[^']*'")
+# A line, its quoted strings emptied: `key = value`, where only one whole list has brackets.
+_STRICT_LINE = re.compile(r'(?:[A-Za-z0-9_.-]+|"")\s*=(?:[^\[\]]*|\s*\[[^\[\]]*\])')
+
+
+def norm_server(name):
+    """Server names are compared like this: Claude and OpenCode both rewrite the odd characters of a name."""
+    return re.sub(r"[^a-z0-9]", "_", name.lower())
+
+
+class McpDenyError(Exception):
+    """mcp_deny_strict can't vouch for the list. findings: the RolesErrors, or one string when the file can't be read."""
+
+    def __init__(self, file, findings):
+        self.file, self.findings = file, findings
+        Exception.__init__(self, "\n".join(
+            "%s:%s: key %s: %s" % (file, e.line, e.key, e.why) if isinstance(e, RolesError) else "%s: %s" % (file, e)
+            for e in findings))
+
+
+def _read_strict(p):
+    """The text of roles.toml, "" when there is none. A link to nowhere is not "none": the human meant a file."""
+    try:
+        if stat.S_ISFIFO(os.stat(p).st_mode):
+            raise McpDenyError(p, ["can't read: it is a pipe"])
+        with open(p, encoding="utf-8", newline="") as f:
+            return f.read()
+    except FileNotFoundError:
+        d = os.path.abspath(p)
+        while d != os.path.dirname(d):
+            if os.path.islink(d) and not os.path.exists(d):
+                raise McpDenyError(p, ["can't read: %s is a link to a file that is gone" % d])
+            d = os.path.dirname(d)
+        return ""
+    except (OSError, ValueError) as e:  # not UTF-8 is a ValueError
+        raise McpDenyError(p, ["can't read: %s" % e])
+
+
+def _mcp_deny_findings(text):
+    """(the raw [mcp_deny] table, every RolesError that could hide or change one of its entries).
+
+    Its own check, not a filter over validate_lenient, which drops what it can't use. A bad header anywhere counts: its
+    keys go nowhere, and it may be the misspelled [mcp_deny]. So does any line that is neither a header nor one whole
+    `key = value`, and any mention of the name outside its table."""
+    odd = _ODD_CHARS.search(text)
+    if odd:
+        return {}, [RolesError(text.count("\n", 0, odd.start()) + 1, ascii(odd.group()),
+                               "this character can't be in the file: it can hide a line")]
+    found = []
+    doc = parse(text, found)
+    lines, table, bad = [_strip_comment(raw) for raw in text.splitlines()], None, []
+    for n, s in enumerate(lines, 1):
+        errors = [e for e in found if e.line == n]
+        header = s.startswith("[")
+        if header:
+            table = None if errors else s.strip("[] \t")
+        if errors and (header or table == "mcp_deny" or _MENTIONS_DENY.search(s)):
+            bad += errors
+        elif s and not header and ('"""' in s or "'''" in s or "\\" in s.split("=", 1)[0]
+                                   or not _STRICT_LINE.fullmatch(_QUOTED.sub('""', s))):
+            bad.append(RolesError(n, s, "not one whole `key = value` line, so it may be a broken table header"))
+    for t, keys in doc.items():
+        for k, (_, n) in keys.items():
+            if t != "mcp_deny" and _MENTIONS_DENY.search(k):
+                bad.append(RolesError(n, k, "the list goes in a [mcp_deny] table, one key per role"))
+    deny = doc.get("mcp_deny", {})
+    keep = [norm_server(x) for x in STRICT_KEEP]
+    for k, (v, n) in deny.items():
+        if k not in ROLES + ("probe", "default"):
+            why = "unknown role (roles: %s, or default)" % ", ".join(ROLES + ("probe",))
+        elif not isinstance(v, list) or not all(
+                isinstance(x, str) and _MCP_NAME.fullmatch(x) and not x.lower().startswith("mcp:") for x in v):
+            why = "a list of MCP server names, e.g. [\"oss-search\"], without mcp: in front"
+        elif any(norm_server(x) in keep for x in v):
+            why = "the fleet's own server (the mesh) stays on"
+        else:
+            continue
+        bad.append(RolesError(n, "mcp_deny.%s" % k, why))
+    return deny, sorted(bad, key=lambda e: e.line)
+
+
+def mcp_deny_strict(role):
+    """mcp_deny for a worker or a probe that fails closed: McpDenyError when the file can't be read or parsed, or when a
+    mistake could hide a [mcp_deny] entry. A mistake elsewhere in the file is not an error here."""
+    if role not in STRICT_ROLES:
+        raise ValueError("--strict is for %s" % " and ".join(STRICT_ROLES))
+    p = path()
+    text = _read_strict(p)
+    try:
+        deny, bad = _mcp_deny_findings(text)
+    except ValueError as e:  # e.g. a number too long to read
+        raise McpDenyError(p, ["can't read: %s" % e])
+    if bad:
+        raise McpDenyError(p, bad)
+    return list(dict.fromkeys((deny.get(role) or deny.get("default") or ([], 0))[0]))
+
+
 def _cli_value(s, setting, role, cli):
     """The file's model or effort for a role on one CLI: [SETTING.CLI] role, its default, then [SETTING] CLI."""
     return _per_role(s, "%s.%s" % (setting, cli), role) or (s.get(setting) or {}).get(cli)
@@ -1804,9 +1911,18 @@ def main(argv):
         print("\t".join(cols))
         return 0
     if verb == "mcp-deny":  # issue #920: the JSON list the launcher merges into a Claude lane's deniedMcpServers
-        if len(rest) != 1:
-            sys.stderr.write("usage: fleet roles mcp-deny ROLE\n")
+        strict = "--strict" in rest
+        rest = [a for a in rest if a != "--strict"] if strict else rest
+        if len(rest) != 1 or (strict and rest[0].lower() not in STRICT_ROLES):
+            sys.stderr.write("usage: fleet roles mcp-deny %s\n" % ("--strict worker|probe" if strict else "ROLE"))
             return 2
+        if strict:
+            try:
+                print(json.dumps(mcp_deny_strict(rest[0].lower())))
+                return 0
+            except McpDenyError as e:
+                sys.stderr.write("%s\n" % e)
+                return 1
         s, _, _ = load()
         print(json.dumps(mcp_deny(rest[0].lower(), s)))
         return 0

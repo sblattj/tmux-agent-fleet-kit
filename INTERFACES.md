@@ -5866,3 +5866,73 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
   `map [--json]` (`<qid>\t<lane>,<lane>`), `ls`. `fleet lane-decisions backfill` lists the rows with no `decisionIds`
   whose goal file names a Qn (`would set NAME Q1 (goal-field|goal-text)`); `--apply` (ROUTE or the human only) writes
   them with `decisionSource: "backfill"` and a routing-log row, never touching a row that already has ids.
+
+## Lean tools: the sets, the strict deny list and who may choose
+
+Not used by any launch yet. Later parts build on these three.
+
+**1. `lib/fleet_tools.py`: `resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=None, saved=False)`**
+
+- `role` is `worker` or `probe`. `answer` and `adds` are a comma list or a list of names: `all`, or `base` plus `skills`,
+  `agents` (brings `web`), `web`, `browser`, `desktop` (never in `adds`), `mcp:NAME`, `tool:NAME` (`Workflow`,
+  `ScheduleWakeup`, `ReportFindings`, `Artifact`, `Monitor`). A probe: `all`, or `base` plus `advisor`, `web`, `mcp:NAME`.
+  Names are exact, case included.
+- The caller passes in what the box has: `servers` (every MCP server name in that CLI's config), `denied` (what
+  `mcp-deny --strict ROLE` printed), `probe_servers` (`{server: [its read-only tools]}`). The resolver reads only the
+  kit's own role files. A server missing from `servers` is not left out by `base`. On Codex a denied one that is missing
+  there is not switched off in `config` either, so pass the whole list. Both must be a list or tuple; a denied entry
+  that is no server name (a stray space, `mcp:NAME`, unsplit JSON) or is the fleet's own server is a `ToolsError`.
+- Errors: `ToolsError` (unknown, blocked or missing name, empty answer, a role file it can't read; the text lists what can
+  be named) and its subclass `NotOnThisCli` with `.cli` and `.names` (fall back or refuse as `--needs` does). An answer
+  nobody gave is the caller's case. `saved=True`, for an answer read back from the roster: a name that is unknown,
+  blocked or gone is dropped with a note, so the lane still reopens. An empty answer stays an error.
+- The result is plain JSON:
+
+| Key | What |
+|---|---|
+| `answer`, `names` | the answer in one form; the answer and the adds joined. To see if an add is new, compare `names` |
+| `out` | names for the "left out" line. A denied server is not in it |
+| `lean` | false on Kiro and agy workers: they start with everything, whatever the answer, and `out` is empty |
+| `notes` | lines for the human: what was dropped, or can't be taken away on this CLI |
+| `servers_off`, `blocked` | servers left out or denied; the denied ones alone, which no add can lift |
+| `servers` | a probe's own servers with the tools it may use |
+| `guard` | the role guard's rules. For checks only: the hook enforces them. Never put them in Claude's deny list, where a shell rule brings the permission dialogs back |
+| `set` | the CLI's own part, below |
+
+| CLI | `set` | Goes where |
+|---|---|---|
+| Claude | `deny`: tool names. `tools`: a probe's allow list, `null` for a worker | `--disallowed-tools`; `--tools`. `servers_off` as `deniedMcpServers` |
+| Codex | `config`: nested keys, the denied and left-out servers and the profile's own blocks included | `-c` or `CODEX_CONFIG`, after anything the user passes in |
+| OpenCode | `permission` in rule order (the last match wins) and `tools` | the top level and the lane's agent, both. A left-out server is a `NAME_*` rule there; switch only `blocked` ones off for good |
+| Kiro | `tools`, `rules` | the agent file. Leave `servers_off` out of it (UNPROVEN) |
+| agy | `deny` | its settings. A rule for a whole server is UNPROVEN, so none is made: the launcher must handle `servers_off` |
+
+- `tool:Artifact` in `names` means "keep it" (`lib/fleet_artifact_tool.py`); it isn't in `all`. `desktop` isn't either: a
+  lane that has it can't reopen. `desktop` and `browser` still need the checks `--needs` makes.
+- The blocks are added in one last step, `_put_blocks_last`. Change nothing in the result after it.
+
+**2. `fleet roles mcp-deny --strict worker|probe`** (`fleet_roles.mcp_deny_strict(role)`, `McpDenyError`)
+
+- **Every worker and every probe start must use `--strict`,** reopens too, and refuse the start when it fails. Plain
+  `mcp-deny` answers `[]` for a file it can't read. Desks keep the plain one.
+- **A `probe` line in `[mcp_deny]` does nothing until the launch uses `--strict`.** Plain `mcp-deny` and `fleet roles
+  check` still call it an unknown role.
+- Exit 0 and a JSON list; exit 1, an empty stdout and one `FILE:LINE: key K: why` line per mistake on stderr (`FILE:
+  can't read: ...` for the file itself); exit 2 for any other role. No file is `[]`; a link to a missing file is an error.
+- A mistake inside `[mcp_deny]` is an error. So is anything elsewhere that could hide the table or a line of it: a broken,
+  repeated or unknown header (it may be the misspelled `[mcp_deny]`), a line that is not one whole `key = value`, a
+  string or list over several lines, a control character or an odd line end, `mcp_deny` written anywhere but as that
+  table. Any other mistake (a bad value, a key set twice in another table) is not. Some valid TOML is refused this way.
+- The fleet's own servers can't be listed, in any spelling (`fleet-probe` too).
+
+**3. `fleet_caller.tools_caller()`**
+
+- `("route", its lane name)` or `("human", "terminal"` or `"fleet-pane")`; `NotAllowed` with the reason for anyone else.
+- It reads the process ancestry: a lane is found by its recorded process, its launch script or its pane, a parked or
+  finished one whose process still runs too. A row whose process is dead keeps its pane unless the pane is newer than the
+  row. ROUTE must be the live, registered (or adopted) session in its own pane.
+- What can't be told apart is refused: a roster that can't be read or has a damaged row, a pane whose id is unknown. The
+  human needs a terminal, with none of the kit's timers, web servers or info pane above it.
+- An accident guard, not a sandbox. These pass as the human: a CLI they started by hand outside the fleet, any other
+  script run in a terminal, a new tmux window a lane opens itself, and a lane that points `FLEET_STATE` at another
+  directory and has no `FLEET_ROLE` in its launch settings (a kit launch always sets it).
