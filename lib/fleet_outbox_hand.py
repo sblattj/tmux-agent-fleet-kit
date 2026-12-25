@@ -832,9 +832,9 @@ def blocked(d, journal):
             elif held:
                 r, source, part = held[0]
                 question = r["id"], r.get("sha")  # one answer ends every hold on it
-                asks = question not in asked and r["id"] not in own and (
+                asks = question not in asked and not (r["id"] in own and current(r, source)) and (
                     source.get("state") not in ob.OPEN + (ob.UNCLEAR,) or not current(r, source)
-                    or r["reason"] == "copied" and ob.desk.copied(source))
+                    or source["state"] != ob.UNCLEAR and r["reason"] == "copied" and ob.desk.copied(source))
                 if asks:
                     asked.add(question)
                 found[m["id"]] = {"id": r["id"], "sent": False, "part": part and r["id"] != m["id"], "asks": asks,
