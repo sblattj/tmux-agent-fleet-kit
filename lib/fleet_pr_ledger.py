@@ -61,8 +61,12 @@ EXISTS_RE = re.compile(r"already exists:\s*" + URL_RE.pattern)  # gh's words for
 _REPO = r"(?:[\s\\]+(?:-R|--repo)[\s\\=]*[^\s;&|]+)?"
 CREATE_RE = re.compile(r"\b(?:gh%s[\s\\]+pr|glab%s[\s\\]+mr)%s[\s\\]+(?:create|new)\b" % (_REPO, _REPO, _REPO))
 RAW_CREATE_RE = re.compile(rb"[pm]r[ \\nt]+(?:-(?:R|-repo).{1,120}?)?(?:create|new)\b")  # the same in a raw JSON line, roughly
-GH_CALL_RE = re.compile(r"\b(?:gh|glab)%s\s+(api|search|pr|mr)\b%s([^;&|\n]*)" % (_REPO, _REPO))
-HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1.*?^\s*\2\b", re.S | re.M)
+GH_CALL_RE = re.compile(r"\b(?:gh|glab)%s\s+(api|search|pr|mr)\b%s([^;&|\n)]*)" % (_REPO, _REPO))
+HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n.*?^\s*\2\b", re.S | re.M)
+PLAIN_RE = re.compile(r"[\w./:#${}-]+")  # a quoted word that means the same without its quotes
+CREATED_VAR_RE = re.compile(r"\b(\w+)=\"?(?:\$\(|`)\s*(?=gh\b|glab\b)")
+PRINTS_URL = ("view", "show", "edit", "update", "comment", "note", "list", "ls", "status")  # of a PR that is there already
+SWITCHES = ("-c", "--comments", "-w", "--web", "--edit-last", "--delete-last", "--yes", "--remove-milestone")
 QUOTED_RE = re.compile(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"", re.S)
 EXIT_RE = re.compile(r"\[exited with code (\d+)\]\s*\Z")  # how Claude Code ends a background command's output file
 WAIT_DAYS = 7  # how long a backfill keeps looking at a background create that has not ended
@@ -438,29 +442,41 @@ def find_transcript(sid, pdir=None):
 
 
 def other_calls(cmd):
-    """What the other gh and glab calls of a create's command can print: {"not": numbers of PRs they name, "pick": which
-    of the remaining URLs is the create's}. No "pick": the others can print only the created PR (`gh pr view` with no
-    argument), or none. "first": one of them can print any PR, but runs only after the create worked. "one": it runs
-    whatever the create did, so only a lone URL of a command that ended well counts."""
-    text = HEREDOC_RE.sub(" ", cmd.replace("\\\n", " "))
-    text = QUOTED_RE.sub(lambda m: (m.group(1) or m.group(2) or "") if re.fullmatch(r"\w+", m.group(1) or m.group(2) or "") else "$Q", text)
-    text = re.sub(r"\d?>+&?\s*[\w./$-]+", " ", text)
-    nums, wide, after = set(), False, False
+    """What the other gh and glab calls of a create's command can print: {"not": PRs they name, as "#N" or "owner/repo#N",
+    "pick": which of the remaining URLs count}. No "pick": the others can print only the created PR (`gh pr view` with no
+    argument, or with the variable that holds the create's output), or no URL at all. A number: a call can print any PR,
+    but runs only after that many creates worked, and they print first. 0: such a call runs whatever the creates did, so
+    only a lone URL of a command that ended well counts."""
+    text = HEREDOC_RE.sub(r"\3\n", cmd.replace("\\\n", " "))
+    captured = {m.group(1) for m in CREATED_VAR_RE.finditer(text) if CREATE_RE.match(text, m.end())}
+    text = QUOTED_RE.sub(lambda m: next((g for g in m.groups() if g and PLAIN_RE.fullmatch(g)), "$Q"), text)
+    text = re.sub(r"(?:^|(?<=\s))#[^\n]*", " ", re.sub(r"\d?>+&?\s*[\w./$-]+", " ", text))
+    named, wide, creates, sure = set(), False, 0, True
     for m in GH_CALL_RE.finditer(text):
         args = m.group(2).split()
         sub = args[0] if args else ""
         if m.group(1) in ("pr", "mr"):
             if sub in ("create", "new"):
-                after = after or (not wide and text[m.end():m.end() + 2] == "&&")
+                if not wide:
+                    creates += 1
+                    sure = (sure and re.match(r"[\s)]*&&", text[m.end():]) is not None
+                            and not re.search(r"(?:\$\(|`)\s*$", text[:m.start()]))
                 continue
-            named = [int(n) for a in args[1:] for n in re.findall(r"(?:^|/)(\d{1,15})(?:/\w+)?$", a)]
-            nums.update(named)
-            # a word that is no flag's value names a branch, or a PR known only when the command runs
-            words = [a for k, a in enumerate(args) if k and a[0] != "-" and args[k - 1][0] != "-"]
-            if sub not in ("list", "ls", "status") and len(words) <= len(named):
+            if sub not in PRINTS_URL:
                 continue
+            if sub not in ("list", "ls", "status"):
+                # the PR it is about: the first word that is no flag and no flag's value
+                word = next((x for k, x in enumerate(args) if k and x[0] != "-"
+                             and (args[k - 1][0] != "-" or "=" in args[k - 1] or args[k - 1] in SWITCHES)), None)
+                if word is None or re.sub(r"[${}]", "", word) in captured and word[0] == "$":
+                    continue
+                url, repo = URL_RE.match(word), re.search(r"(?:-R|--repo)[\s=]*(\S+)", m.group(0))
+                if url or re.fullmatch(r"#?\d{1,15}", word):
+                    repo = url.group(2) if url else "/".join(repo.group(1).split("/")[-2:]) if repo else ""
+                    named.add("%s#%d" % ("" if "$" in repo else repo, int(url.group(3) if url else word.lstrip("#"))))
+                    continue
         wide = True
-    return dict({"not": sorted(nums)} if nums else {}, **({"pick": "first" if after else "one"} if wide else {}))
+    return dict({"not": sorted(named)} if named else {}, **({"pick": creates if sure else 0} if wide else {}))
 
 
 def note_call(d, wait):
@@ -501,15 +517,14 @@ def opened_by(w, text):
     later step failed, it was killed, or Claude was, and nobody wrote how it ended. See other_calls for "not" and "pick"."""
     m = EXIT_RE.search(text[-200:])
     ok = bool(m) and m.group(1) == "0"
-    urls = [t for t in created_urls(text) if t[2] not in (w.get("not") or [])]
-    if not ok or w.get("pick"):
+    named, pick = w.get("not") or [], w.get("pick")
+    urls = [t for t in created_urls(text) if "#%d" % t[2] not in named and "%s#%d" % (t[1], t[2]) not in named]
+    if not ok or pick is not None:
         alone = {x.strip() for x in text.splitlines()}
         urls = [t for t in urls if t[3] in alone]
-    if w.get("pick") == "first":
-        return urls[:1]
-    if w.get("pick") and not (ok and len(urls) == 1):
-        return []
-    return urls
+    if pick == 0:
+        return urls if ok and len(urls) == 1 else []
+    return urls[:pick]
 
 
 def ended_calls(wait):
@@ -615,7 +630,7 @@ def backfill(pdir=None, budget=None):
                 if not t and d.get("prRepository") and d.get("prNumber") is not None:
                     try:
                         t = pr_tuple("github.com", d["prRepository"], d["prNumber"])
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, OverflowError):
                         continue
                 if not t:
                     continue
