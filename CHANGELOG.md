@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- A Claude lane or desk moves a shell command that runs longer than two seconds to the background, goes on, and hears when it ends (fixes #1099). It holds for every Claude lane the kit launches, resumes, reopens or restarts in tmux. Lanes that already run change at their next start.
+  - A value you set with `--env`, in roles.toml, in your Claude settings or in your environment wins. Off for the whole box: roles.toml `claude_background_ms = "off"` and `claude_background_tasks = "off"`.
+  - Your own PostToolUse hook that reads a command's output gets only the output so far when the command moves. README, "Slow commands in the background", says where the rest is.
+  - A `claude -p` that a lane runs doesn't get the kit's values, so it still prints one answer.
+
+### Changed
+
+- With no compaction threshold in roles.toml, Claude lanes and desks compact at 200000 tokens instead of 175000 (refs #1099). Claude checks between steps, so real lanes compacted at 210,700 to 212,300. Other CLIs keep 175000. A lower window in your own Claude settings now counts when roles.toml sets none; before, the kit's went over it.
+
 ### Fixed
 
 - A pull request opened by a `gh pr create` that Claude moved to the background, or started there, is in the PR ledger (fixes #1094). The row is written when `gh` ends, also when the turn or the session ended first, and `fleet who-opened` finds it. A create that was not moved still gets one row, and one that failed gets none, also behind `|| true`.

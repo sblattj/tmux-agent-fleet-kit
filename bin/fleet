@@ -2091,7 +2091,7 @@ cmd_launch() {
 
   local rdir=$ROOT/roles
   [ -f "$rdir/$role.md" ] || die "role file missing: $rdir/$role.md"
-  local first= cmd= extra= exports= rflags= pre= cenv=() occ= selected_profile= agyadir= agyagent= agytext= deskkeep='[]'
+  local bglines= first= cmd= extra= exports= rflags= pre= cenv=() occ= selected_profile= agyadir= agyagent= agytext= deskkeep='[]'
   case $cli in
     claude)
       [ -f "$rdir/$role.claude.json" ] || die "role file missing: $rdir/$role.claude.json"
@@ -2108,11 +2108,23 @@ cmd_launch() {
           printf 'warn: rules scope is lanes but %s is missing; %s starts without the fleet rules (run: fleet rules refresh --rules-scope lanes)\n' "$fmd" "$name" >&2
         fi
       fi
-      # Q844: compact at roles.toml [compact.claude] / [compact] threshold (kit default 175000 tokens, capped at 200000,
-      # #700) plus CLAUDE_AUTOCOMPACT_BUFFER, as CLAUDE_CODE_AUTO_COMPACT_WINDOW (lib/fleet_roles.py, issue #603); a
+      # Q844: compact at roles.toml [compact.claude] / [compact] threshold (kit default 200000 tokens for Claude,
+      # #1099, which is also the cap, #700) plus CLAUDE_AUTOCOMPACT_BUFFER, as CLAUDE_CODE_AUTO_COMPACT_WINDOW (issue #603); a
       # --env value (already capped at 233000 above) wins. A reopen reads roles.toml again.
-      local ctok i; ctok=$(python3 "$ROOT/lib/fleet_roles.py" claude-window 2>/dev/null) || ctok=
-      case $ctok in ''|*[!0-9]*) ctok=208000 ;; esac  # the kit default 175000 plus the 33000 buffer
+      # issue #1099: lib/fleet_claude_defaults.py also reads the person's own window when roles.toml has none, and gives
+      # the background settings: bgenv for this settings file, bglines for the lane's script.
+      local ctok i cdef bgenv; local -a cdargs=(--dir "$dir")
+      [ "$transport" != acp ] || cdargs+=(--no-background)
+      for i in ${ENVK[@]+"${!ENVK[@]}"}; do cdargs+=(--env-name "${ENVK[$i]}"); done
+      cdef=$(python3 "$ROOT/lib/fleet_claude_defaults.py" lane "${cdargs[@]}" 2>/dev/null) || cdef=
+      ctok=$(jq -r '.window // empty' <<< "$cdef" 2>/dev/null) || ctok=
+      bgenv=$(jq -c '.env // {}' <<< "$cdef" 2>/dev/null) || bgenv=; [ -n "$bgenv" ] || bgenv='{}'
+      bglines=$(jq -r '.script // empty' <<< "$cdef" 2>/dev/null) || bglines=
+      case $ctok in ''|*[!0-9]*) ctok=233000 ;; esac  # the kit default 200000 plus the 33000 buffer
+      for i in ${ENVK[@]+"${!ENVK[@]}"}; do
+        case ${ENVK[$i]} in CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS|CLAUDE_AUTO_BACKGROUND_TASKS)
+          bgenv=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '.[$k] = $v' <<< "$bgenv") ;; esac
+      done
       local lanewin=$ctok
       for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != CLAUDE_CODE_AUTO_COMPACT_WINDOW ] || lanewin=${ENVV[$i]}; done
       # issue #850: the prompt-cache TTL goes in the settings env too (it beats the process env), and a --env value wins
@@ -2140,8 +2152,8 @@ cmd_launch() {
         done
         [ "$transport" = acp ] || [ "$(jq -r '"\(.CLAUDE_CODE_NO_FLICKER)\(.CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN)"' <<< "$lanetui")" != 10 ] || fsforced=1
       fi
-      rsetjson=$(jq --arg w "$lanewin" --argjson lrs "$lrs" --arg ttl "$lanettl" --argjson tui "$lanetui" '. + {autoCompactEnabled: true,
-          env: ((.env // {}) + {CLAUDE_CODE_AUTO_COMPACT_WINDOW: $w, DISABLE_AUTO_COMPACT: "0", DISABLE_COMPACT: "0"} + $tui
+      rsetjson=$(jq --arg w "$lanewin" --argjson lrs "$lrs" --arg ttl "$lanettl" --argjson tui "$lanetui" --argjson bg "$bgenv" '. + {autoCompactEnabled: true,
+          env: ((.env // {}) + {CLAUDE_CODE_AUTO_COMPACT_WINDOW: $w, DISABLE_AUTO_COMPACT: "0", DISABLE_COMPACT: "0"} + $tui + $bg
             + (if $ttl == "" then {} else {CLAUDE_CODE_PROMPT_CACHE_TTL: $ttl} end))}
         + (if $lrs == 1 then {autoContinueAtUsageLimit: false} else {} end)' "$rdir/$role.claude.json") \
         || die "could not build the lane settings from $rdir/$role.claude.json"
@@ -2566,7 +2578,7 @@ unset FLEET_COST_TAG
   # issue #285: the same dir holds the tmux guard (lib/pr-shim/tmux), which refuses a lane's kill-server or
   # kill-session aimed at the fleet's own server, so it stays on PATH unless both FLEET_PR_SHIM=0 and
   # FLEET_TMUX_GUARD=0. FLEET_TMUX_SOCKET_PATH is the fleet socket from $TMUX at lane start, for the guard.
-  local prpath= shimdir=1
+  local prpath= shimdir=1 bgclean
   [ "${FLEET_PR_SHIM:-1}" = 0 ] && [ "${FLEET_TMUX_GUARD:-1}" = 0 ] && shimdir=0
   # issue #755: a box's own command dir, $FLEET_CONFIG_DIR/lane-bin (a wrapper that sends a cloud CLI's interactive
   # sign-in to AUTH, say), goes on PATH right after lib/pr-shim, so the PR shim and the tmux guard still come first.
@@ -2595,6 +2607,11 @@ export FLEET_PR_SHIM=0"
 export FLEET_TMUX_GUARD=0"
   prpath="$prpath
 [ -z \"\${TMUX:-}\" ] || export FLEET_TMUX_SOCKET_PATH=\"\${TMUX%%,*}\""
+  # issue #1099: background settings this environment has from another lane's kit are not this lane's, nor its own
+  # claude's; before the --env lines, which stay as given
+  bgclean=$(python3 "$ROOT/lib/fleet_claude_defaults.py" clean 2>/dev/null) || bgclean=
+  [ -z "$bgclean" ] || prpath="$prpath
+$bgclean"
   # issue #238: codex runs each command in a login shell (zsh -lc), and on macOS /etc/zprofile's path_helper and the
   # user's own startup files put dirs ahead of the shim. ZDOTDIR points zsh at lib/pr-shim/zdotdir, whose startup
   # files run the user's own (from their ZDOTDIR, kept in FLEET_USER_ZDOTDIR, else $HOME) and then move the shim
@@ -2709,7 +2726,8 @@ cd $q_dir || exit 1
 unset $strip
 export FLEET_NAME=$name FLEET_ROLE=$role FLEET_STATE=$q_state FLEET_TMUX_SESSION=$q_session$extra
 $prpath
-$exports$userexp$localenv
+$exports$userexp${bglines:+
+$bglines}$localenv
 mkdir -p $q_logdir
 fl() { printf '%s %s\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$*" >> $q_log; }
 fl "$name started cli=$cli mode=$mode role=$role session=${sid:-unknown}"
