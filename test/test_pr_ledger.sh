@@ -303,17 +303,34 @@ gh pr create --body "$(cat <<'EOF'\nx\nEOF\n)$(cat b.md >&2)" --fill
 gh pr create --body "$(cat <<EOF\n$(cat b.md >&2)\nEOF\n)" --fill
 git push `cat b.md >&2` && gh pr create --fill
 CASES
+# what a third look found: the command's own text printed back, git options that print lines of files, more ways to say --web
+n=460; while IFS= read -r c; do mix $n "$(printf '%b' "$c")" "$W/970\n\n[exited with code 1]\n"; n=$((n + 1)); done <<CASES
+cd . && gh pr create --title "Fix pager" --body "\$(cat <<'EOF'\nFix it (see #12)\n\nStacked on:\n$W/970\nEOF\n)" 2>&1 | tail -5
+git add -A && git commit -m "Fix it" "Follow-up to:\n$W/970\n\nmore" && git push -u origin b && gh pr create --title t --body x
+export GIT_TRACE=1 && git add -A && git commit -m x && gh pr create --fill
+GH_DEBUG=api gh pr create --fill
+git add -p && git commit -m x && gh pr create --fill
+git commit -v --dry-run && gh pr create --fill
+git commit -vv -m x\ngh pr create --fill
+git commit --amend --allow-empty && gh pr create --fill
+git commit && gh pr create --fill
+git add \$OPTS && gh pr create --fill
+gh pr create -w=true && gh pr view 970 --json url -q .url
+gh pr create -wBv2 && gh pr view 970 --json url -q .url
+CASES
+mix 480 "$(printf "git add -A . && git commit -am '- fix it' -- a.txt && git commit --amend --no-edit && git push --force-with-lease && gh pr create --title t --body 'Stacked on\n$W/970\n'")" "error: 'Stacked on\n$W/970\n'\n$W/480\n\n[exited with code 0]\n"
 mix 450 'git push 2>&1 && gh pr create --fill 2>&1 | tail -3' "$AE$W/970\n\n[exited with code 0]\n"
 mix 451 'cd "$W" && git add -A && git commit -q -m "Fix it (#12); see <<EOF" && git push -u origin b && gh pr create -R acme/widgets --title "Don'"'"'t stop" --body-file /tmp/b.md 2>&1 | tail -5' "$W/451\n\n[exited with code 0]\n"
 bf; eq "nor any of these; the new PR's own line and a usual tail are read" \
-  "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 420' | paste -sd, -)" "423,451"
+  "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 420' | paste -sd, -)" "423,451,480"
 python3 - "$SRC/lib" <<'PY' || fails=$((fails + 1))
 import sys, time
 sys.path.insert(0, sys.argv[1])
 import fleet_pr_ledger as L
 n = 50000
 for t in ("<<" + "a" * n, "<<" + "a" * (n // 2) + "\nab" * (n // 6), "gh pr create --body '" + "std::cout <<x <<y;\n" * (n // 20) + "'",
-          'gh pr create --body "$(cat <<EOF\n' + "EO\n" * (n // 3), '"' + "\\" * n, "'a'" * (n // 3) + "#", "\\\n" * (n // 2) + "#", "a " * (n // 2)):
+          'gh pr create --body "$(cat <<EOF\n' + "EO\n" * (n // 3), '"' + "\\" * n, "'a'" * (n // 3) + "#", "\\\n" * (n // 2) + "#", "a " * (n // 2),
+          "gh pr create -" + "w" * n + "1", "a=1 " * (n // 2) + "gh pr create", "GH_TOKEN=1 " * (n // 9) + "gh pr create", "gh pr create | tail -" + "9" * n):
     t0 = time.process_time(); L.tracked(t); took = time.process_time() - t0
     if took > 1:
         print("FAIL a long command is read quickly (%.1f s: %r)" % (took, t[:30])); sys.exit(1)

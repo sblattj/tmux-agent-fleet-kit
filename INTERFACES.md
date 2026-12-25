@@ -266,7 +266,7 @@ pr-ledger.jsonl        (0600, issue #213, lib/fleet_pr_ledger.py) one row per (P
                        "source": "hook"|"shim"|"manual"|"backfill"}.
                        Private and local: never pushed, never in a repo. `fleet who-opened` reads it
 pr-ledger-scan.json    the backfill cursor: {"files": {PATH: {"off", "ino", "wait"?}}, "at": last complete scan};
-                       `wait` (#1094) holds the background creates that have not ended: {TOOL_USE_ID: {"at", "sid", "out"?}}
+                       `wait` (#1094) holds the background creates that have not ended: {TOOL_USE_ID: {"at", "sid", "out"?, "said"?}}
 pr-ledger.lock         flock for ledger writes and backfill runs
 ```
 Writers update roster.json atomically (write temp file in the same dir, then `mv`), and only under the roster lock
@@ -3561,7 +3561,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
     `toolUseResult.backgroundOutputPath`: the PR URL is the first line of that output file that is only a URL (so also when
     a later step failed or the command was killed). A PR that gh says `already exists` never counts. It is strict, as the
     shim has the exact one for a lane: a command is read only when plain `cd`, `git add`, `git commit`, `git push` and
-    assignments run before its one create, and only `&&` steps, or one last `| tail -3` or more, come after it. No row for
+    assignments run before its one create, and only `&&` steps, or one last `| tail -3` or more, come after it, and never an address
+    that is in the command itself (`said`). Git options that print file lines are not read. No row for
     a loop, a comment, a subshell, `;` after the create, or `url=$(gh pr create)`. One that has not ended waits in the cursor, for 7 days at most.
 - `fleet park NAME [--no-compact] [--force]`: refuses a lane that owns a pr-loop whose PR waits on us unless `--force`
   (`fleet pr-loop lane-state`). It first types `/compact` (an OpenCode v2 lane: `POST /api/session/<id>/compact` instead; others guarded: only into an empty, quiet prompt, else it
