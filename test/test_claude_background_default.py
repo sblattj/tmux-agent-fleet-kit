@@ -180,7 +180,24 @@ class Background(Lane):
         self.assertIn(WIN, out)
 
     def test_other_clis_get_nothing(self):
-        self.assertNotIn("export " + MS, self.dry(cli="codex"))
+        """A Codex lane starts with the environment it had before: the person's values, and none of the kit's."""
+        os.chmod(self.write("bin/codex", "#!%s\nimport json, os\njson.dump(dict(os.environ), open(os.environ['CB_OUT'], 'w'))\n"
+                            % sys.executable), 0o755)
+        out = self.dry(cli="codex")
+        self.assertNotIn("export " + MS, out)
+        path, rest = out.split("## script ", 1)[1].split("\n", 1)
+        self.write(os.path.relpath(path, self.tmp), rest.split("\n## ", 1)[0])
+        self.write("state/launch/cb-lane.txt", "Do the thing.\n")
+        leaked = {MS: "2000", "FLEET_KIT_BG_MS": "2000", TASKS: "1", "FLEET_KIT_BG_TASKS": "1", "CLAUDE_ENV_FILE": "/x/lib/claude-env.sh"}
+        for given, pair, envfile in (({}, self.NONE, None), (leaked, self.NONE, None),
+                                     ({MS: "9000", "CLAUDE_ENV_FILE": "/mine.sh"}, ("9000", None), "/mine.sh")):
+            got = self.tmp + "/codex.json"
+            subprocess.run(["bash", path], env=dict(self.env, CB_OUT=got, **given), capture_output=True, timeout=60)
+            with open(got) as f:
+                env = json.load(f)
+            os.remove(got)
+            self.assertEqual((self.pair(env), env.get("CLAUDE_ENV_FILE")), (pair, envfile))
+            self.assertEqual([k for k in env if k.startswith("FLEET_KIT_BG") or k == "FLEET_USER_CLAUDE_ENV_FILE"], [])
 
 
 class Window(Lane):
