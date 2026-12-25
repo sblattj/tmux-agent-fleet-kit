@@ -178,8 +178,7 @@ class HeldViews(Views, Hand):
         self.assertIn("preview by DECIDE", before[0]["a"])
         self.fleet("snooze", "a", desk="human")
         after = self.waits()
-        self.assertIn("may already be posted", after[0]["a"] or "no reason")
-        self.assertEqual(after[1], before[1])  # no desk that can show a card is said for a snoozed one too
+        self.assertIn("may already be posted; DECIDE can number its card once it is back", after[0]["a"] or "no reason")
 
     def told(self, mid):
         out = self.fleet("tell", mid, desk="outbox")
@@ -210,7 +209,7 @@ class JoinedViews(Views, Joined):
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
         return done.stdout
 
-    def shows(self, rec, waits=None):
+    def shows(self, rec):
         v = self.views("b")
         row, = v["web"]["drafts"]
         self.assertEqual((row["id"], row["rec"], row["number"]), ("b", rec, None))
@@ -218,8 +217,9 @@ class JoinedViews(Views, Joined):
         self.assertEqual(v["detail"][-1], "  " + rec)
         self.assertNotRegex(json.dumps([v["ll"], v["web"], v["pane"], v["detail"]] + ([v["tmux"]] if rec != self.SENT else [])),
                             r"(?<!not )\bsend (2|N)\b")  # the tmux list ends with a general send N line unless all are held
+        self.assertEqual((v["text"]["number"], v["text"]["cardWhy"]), (None, rec[len("hold: "):]))
         entry, = json.loads(self.fleet("status", "--json", desk="decide"))["drafts"]
-        self.assertIn(waits or rec[len("hold: "):], entry.get("waitsOn") or "no reason")
+        self.assertIn(rec[len("hold: "):], entry.get("waitsOn") or "no reason")
         return entry
 
     def test_a_send_is_offered_only_when_one_is_allowed(self):
@@ -273,6 +273,109 @@ class JoinedViews(Views, Joined):
         self.shows(self.HELD)
         self.edit("b", threadId="19:two@thread.v2")
         self.assertNotIn("joined draft a", self.fleet("ll", desk="human"))
+
+
+    def test_a_part_was_sent_and_the_rest_is_verified(self):
+        self.draft("a")
+        self.change(FRESH)
+        self.join(FRESH)
+        self.fleet("verify", "b")
+        self.shown("b")
+        self.edit("b", mergedFrom=[{**p, **({"posted": True} if p["id"] == "a" else {})} for p in self.row("b")["mergedFrom"]])
+        self.shows(self.SENT)
+        self.assertIn("It can't be sent now: " + self.SENT[len("hold: "):], self.fleet("tell", "b", desk="outbox"))
+        self.assertIn("already sent", self.fleet("preview", "b", desk="decide", rc=1))
+        self.fleet("snooze", "b", desk="human")
+        self.assertIn("1 snoozed", self.counted())  # it asks the human nothing, so it stays away
+
+    def recs(self):
+        return {r["id"]: (r["rec"], r.get("number")) for r in json.loads(self.fleet("ll", "--json", desk="human"))}
+
+    def test_the_same_text_in_another_draft(self):
+        self.approved()
+        self.draft("c")
+        card = self.shown("c")
+        self.assertNotIn("posted", self.recs()["c"][0])  # control
+        self.expire("a")
+        self.press("a", TEXT, rc=1)
+        said = "sent 1 or not sent 1 in DECIDE first: its text may already be posted by draft a"
+        self.assertEqual(self.recs()["c"], ("hold: " + said, None))
+        self.assertIn("1 unclear", self.counted())  # one question, counted once
+        self.assertIn("It can't be sent now: " + said, self.fleet("tell", "c", desk="outbox"))
+        self.assertNotEqual(self.say("send " + card[0], card)[0], 0)
+        self.fleet("drop", "a")
+        self.assertEqual(self.recs()["c"], ("hold: " + said, None))
+        self.assertIn("1 unclear", self.counted())
+
+    def test_only_the_spaces_changed(self):
+        self.reported()
+        self.change("  " + TEXT.replace(" ", "  "))
+        self.assertEqual(self.recs()["a"][0], "hold: sent 1 or not sent 1 in DECIDE first: its text may already be posted")
+        self.assertIn("held for this place by draft 1 a", self.fleet("preview", "a", desk="decide", rc=1))
+
+    def test_a_damaged_row_is_named_as_that(self):
+        said = "hold: a row in ledger.json or holds.json can't be read; see fleet outbox status"
+        self.reported()
+        self.draft("y", "Third.\n", "19:yy@thread.v2")
+        self.draft("z", "Other words.\n", "19:zz@thread.v2")
+        self.edit("y", members=5)  # only that draft is stopped
+        self.assertEqual((self.recs()["y"], self.recs()["z"][0]), ((said, None), "hold: waits on DECIDE's card number"))
+        self.edit("a", state="dropped", members=5)  # nobody's hold can be worked out
+        self.assertEqual(self.recs()["z"], (said, None))
+        self.assertIn("It can't be sent now", self.fleet("tell", "z", desk="outbox"))
+        self.assertEqual(json.loads(self.fleet("text", "z", "--json", desk="human"))["cardWhy"], said[len("hold: "):])
+
+    def test_the_lists_agree_with_the_commands(self):
+        """Random ledgers: `blocked` (or the draft's own hold) names a draft exactly when `refuse` stops approve."""
+        done = subprocess.run([sys.executable, "-c", AGREE], capture_output=True, text=True, timeout=300,
+                              env={**self.env, "PYTHONPATH": str(LIB), "FLEET_STATE": str(self.root / "agree")})
+        self.assertEqual(done.returncode, 0, done.stdout[-3000:] + done.stderr[-2000:])
+        free, stopped = map(int, done.stdout.split())
+        self.assertGreater(min(free, stopped), 300)
+
+
+AGREE = r"""
+import hashlib, json, os, random
+import fleet_outbox as ob
+h, rnd, rows, journal = ob.hand, random.Random(1523), [], []
+os.makedirs(ob.ODIR)
+h.load = lambda: json.loads(json.dumps(rows))
+h.save = lambda *a, **k: None
+h.journal_rows = lambda: journal
+sha = lambda s: hashlib.sha256(s.encode()).hexdigest()
+place = lambda: rnd.choice([{"threadId": "t1"}, {"threadId": "t1"}, {"threadId": "t2"}, {}])
+at, seen = "2026-12-24T00:00:00Z", {True: 0, False: 0}
+for turn in range(4000):
+    d = {k: {"id": k, "app": "teams", "chat": rnd.choice(["Pat", "Pat", "Sam"]), "sha": sha(rnd.choice("12") + k),
+             "state": rnd.choice(["dropped", "dropped", "sent"]), "sentBy": rnd.choice(["human", "outbox", None]), **place()}
+         for k in "acx"}
+    m = d["b"] = {"id": "b", "app": "teams", "chat": "Pat", "threadId": "t1", "sha": sha("b"),
+                  "state": rnd.choice(["verified", "staged", "stale", "drafted"])}
+    if rnd.random() < .7:
+        m["mergedFrom"] = [{"id": k, "sha": d[k]["sha"], **({"posted": True} if rnd.random() < .08 else {})} for k in "abc"]
+    if rnd.random() < .3:
+        m.update(copiedAt=at, copiedWhat=ob.desk.what(m))
+    rows[:], journal[:] = [], []
+    for n in range(rnd.randint(0, 3)):
+        k, p, attempt = rnd.choice("abcx"), place(), rnd.choice([None, None, "ap%d" % n])
+        if attempt:
+            journal.append({"approval": attempt, "id": k, "used": rnd.random() < .7, "version": "v", "at": at})
+        now = rnd.choice([d[k]["sha"], sha("old")])
+        rows.append({"key": "k%d" % n, "id": k, "sha": now, "hashes": [now, rnd.choice([sha("b"), sha("p" + k)])], "keys": [],
+                     "card": rnd.choice([{}, {"number": n + 1, "letter": ""}]),
+                     "places": [{"app": "teams", "thread": p.get("threadId"), "channel": None, "members": [], "name": rnd.choice(["Pat", "Sam"])}],
+                     "since": at, "reason": rnd.choice(["reported", "copied", "send"]), "attempt": attempt,
+                     "answer": rnd.choice([None, None, "sent", "not-sent"]), "differs": rnd.random() < .2})
+    said = "b" in h.blocked(d, journal) or any(x["id"] == "b" and x["own"] for x in h.listed(d, journal))
+    try:
+        h.refuse(d, m, {**m, "bodyHash": m["sha"], "destination": m["chat"]}, "approve")
+        stops = False
+    except ob.Fail:
+        stops = True
+    assert said == stops, (turn, said, stops, d, rows, journal)
+    seen[stops] += 1
+print(seen[False], seen[True])
+"""
 
 
 class DuringSend(Views, LivingBase):
