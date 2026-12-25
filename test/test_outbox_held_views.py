@@ -438,6 +438,18 @@ class JoinedViews(Views, Joined):
         self.assertEqual(self.views("a")["toSend"], 0)
         self.assertNotEqual(self.say("send 1", card)[0], 0)
 
+    def test_a_draft_with_two_held_texts_asks_about_its_own_only(self):
+        self.reported()
+        self.change(FRESH)
+        self.approve_shown("a")
+        self.expire("a")
+        self.press("a", FRESH, rc=1)
+        self.draft("c")
+        self.assertIn("sent 1 or not sent 1 in DECIDE first", self.recs()["c"][0])
+        self.assertIn("2 unclear", self.counted())
+        self.fleet("snooze", "c", desk="human")
+        self.assertIn("2 unclear", self.counted())
+
     def test_the_same_text_in_the_compose_box(self):
         """What sits in the compose box has no line of its own, so the draft with that text asks."""
         self.reported()
