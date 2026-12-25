@@ -115,7 +115,7 @@ def _arm(kit, role, arm, scratch, model, claude):
     plug = os.path.join(scratch, "plugin-" + ("skills" if arm == "skills" else "stub"))
     if not os.path.isdir(plug):
         _plugin_copy(kit, plug, arm == "skills")
-    argv = [claude, "-p", PROMPT, "--output-format", "json", "--no-session-persistence", "--model", model,
+    argv = [claude, "-p", PROMPT, "--output-format", "json", "--verbose", "--no-session-persistence", "--model", model,
             "--settings", os.path.join(kit, "roles", role + ".claude.json"), "--plugin-dir", plug,
             "--strict-mcp-config"]
     order = ["bare", "role", "rules", "mesh", "skills"]
