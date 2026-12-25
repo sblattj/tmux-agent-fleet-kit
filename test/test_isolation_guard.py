@@ -128,6 +128,15 @@ ALLOW = [
     {"file": "release_gate_linux_guest.sh", "rule": "pkill", "needle": 'pkill -KILL -s "$(cat "$f")"',
      "reason": "#646 #874 Linux leg reap (TAFK_GATE_REAP=1): orb runs this script inside the isolated OrbStack machine "
                "(--isolated --isolate-network, no route to the Mac), by the session ids of the gate's own run dirs"},
+    {"file": "desk_trim_home.sh", "rule": "pkill", "needle": 'pkill -KILL -u "$user"',
+     "reason": "#920: runs only when a USER is given; the one caller that gives one, desk_trim_vm.py, runs this script "
+               "through orb inside the isolated throwaway machine, for that machine's own user. The host test "
+               "(test_desk_trim_vm.py) gives none, so it never gets here"},
+    {"file": "desk_trim_vm_tools.py", "rule": "tmux-default", "needle": 'os.execv(real_tmux(), ["tmux"] + args)',
+     "reason": "#920: the stand-in passes on a call a lane made in its own pane, in the throwaway machine or in the "
+               "test's temp home; that pane's TMUX is the test's private -L server, never the fleet's"},
+    {"file": "test_desk_trim_vm_guest.py", "rule": "tmux-default", "needle": '("fleet tmux guard: refused',
+     "reason": "#920: text, not a call: a refusal line handed to guard_of(), which only matches it against patterns"},
     {"file": "test_bootstrap_windows.sh", "rule": "port-9222", "needle": 'CDP_PORT=9222 CDP_BROWSER_APP=edge',
      "reason": '#928: the Windows starter test runs bootstrap.ps1 under pwsh against a fake wsl and greps the files it writes; 9222 is text it expects in them, and no step connects to a port'},
     {"file": "test_bootstrap_windows.sh", "rule": "port-9222", "needle": 'remote-debugging-port=9222 --remote-debugging-address=127.0.0.1',

@@ -238,10 +238,10 @@ class TestProblemProbeRouting(unittest.TestCase):
 
     def test_route_launches_probe_requests_from_listen_but_work_only_from_a_task(self):
         md = self.bodies("route")
-        self.assertIn("from DECIDE, or from LISTEN for a problem heard on a live call", md)
+        self.assertIn("comes from DECIDE, INBOX, LISTEN or your own `fleet probe start`; a second line `PROBLEM", md)
         self.assertIn("A probe's finding is never work. Launch a writer only from a `TASK` line that DECIDE sends after "
                       "the human says yes.", md)
-        self.assertIn("never straight from WATCH or LISTEN (a LISTEN `PROBE-REQUEST` is a read-only probe, not work)", md)
+        self.assertIn("never straight from INBOX, WATCH or LISTEN (a `PROBE-REQUEST` is a read-only probe, not work)", md)
 
     def test_decide_forwards_one_task_per_fix_pick(self):
         md = self.bodies("decide")

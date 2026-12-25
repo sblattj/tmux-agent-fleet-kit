@@ -98,6 +98,13 @@ test_call_probes_restart.py	255.0
 test_call_snooze_topic.py	9.0
 test_call_source.py	2.6
 test_decide_chat_cards.py	3.0
+test_desk_rules_checks.py	0.2
+test_desk_rules_scenarios.py	2.0
+test_desk_skill_triggers.py	1.0
+test_desk_trim_score.py	0.2
+test_desk_trim_setup_copy.py	18.0
+test_desk_trim_vm.py	95.0
+test_desk_trim_vm_guest.py	60.0
 test_desk_view.py	50.0
 test_fleet_pause.py	15.0
 test_fleet_pause.sh	110.0
@@ -444,6 +451,7 @@ test_restore.sh	49.6
 test_retired_desk_role_files.sh	45.0
 test_revisions.py	30.9
 test_rm_dialog_gate.py	5.8
+test_role_trim_moved.py	0.5
 test_roles.sh	36.4
 test_roles_default_cli.sh	28.2
 test_roles_desks.sh	17.8
@@ -457,9 +465,12 @@ test_roster_lock.sh	20.8
 test_roster_lock_frozen_taker.sh	13.9
 test_roster_lock_reused_pid.sh	25.1
 test_roster_lock_takeover.sh	21.0
+test_route_trim_moved.py	0.5
 test_rules_env.py	3.0
 test_rules_live.sh	0.0
 test_rules_scope.sh	27.5
+test_rules_trim_moved.py	0.5
+test_rules_trim_worker.py	0.5
 test_run_all_bytecode.py	1.0
 test_run_all_env_secrets.py	1.0
 test_run_all_quiet.py	3.6

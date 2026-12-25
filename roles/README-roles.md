@@ -11,7 +11,7 @@ have the desk's (`listen` is like `watch`: no write or edit tools). The old name
 - `<role>.md`: role context. Claude gets it via `--append-system-prompt-file`; the Codex profile embeds it as
   `developer_instructions`.
 - `<role>.guard.json`: the Claude role fences (`{"deny": [...]}`, Claude rule syntax), enforced by the deny-only PreToolUse hook `lib/fleet_role_guard.py`. They are not permission rules because any deny/ask rule on Bash, Edit or Read turns off Claude's dangerous-rm waiver, and a bypass lane then stops on the rm safety prompt (issue #88). A standalone, quoted heredoc to `cat`, `tee` or `fleet send NAME -` counts as literal text, as does `fleet send NAME "$(cat <<'EOF' ...)"` with the body and terminator on their own lines. The hook still checks other heredoc bodies as shell commands against the role’s deny rules, including when a pipeline or later command could execute the body (#432).
-- `<role>.claude.json`: Claude `--settings` file, `permissions.deny` only `AskUserQuestion` plus the guard hook (allow rules do nothing in bypass mode).
+- `<role>.claude.json`: Claude `--settings` file, `permissions.deny` only `AskUserQuestion` plus the guard hook (allow rules do nothing in bypass mode). The five desks also set a short skills listing in `env`; decide, outbox and inbox deny `Agent` and `Task` and turn the advisor off (#920). `[keep_tools]` in roles.toml brings any of it back for one desk.
 - `<role>.codex.toml`: Codex profile body (`developer_instructions` plus `[mcp_servers.fleet] enabled_tools`), and
   for every role but probe the role guard as a codex PreToolUse hook (issue #672, table below).
   Generated from the `.md`; `test/test_roles.sh` checks they match.
@@ -27,7 +27,7 @@ Note: the OpenCode v1 agent schema (`description`, `mode`, `prompt`, `tools`, `p
 `opencode auth|providers|console login|logout|switch` and `opencode mcp auth*` while keeping `opencode mcp auth list|ls`
 allowed. `install/opencode.sh` rewrites `prompt` `{file:...}` to the installed absolute path.
 
-Every role denies AskUserQuestion at launch (`--disallowed-tools`). Claude worker lanes also deny Workflow, ScheduleWakeup and ReportFindings, except tools named in the goal's `keepTools` or `--keep-tools`. Every Claude lane and desk starts without the Artifact tool unless `fleet artifact-tool on` or the lane asks for it (#976). Only route, or an unset `FLEET_ROLE`
+Every role denies AskUserQuestion at launch (`--disallowed-tools`). Claude worker lanes also deny Workflow, ScheduleWakeup and ReportFindings, except tools named in the goal's `keepTools` or `--keep-tools`. The five Claude desks (route, decide, auth, outbox, inbox) deny Workflow and ScheduleWakeup (DECIDE also ListAgents), except tools roles.toml `[keep_tools]` names (#920). Every Claude lane and desk starts without the Artifact tool unless `fleet artifact-tool on` or the lane asks for it (#976). Only route, or an unset `FLEET_ROLE`
 (the human's own shell), may launch, park, stop, reopen or restore lanes.
 The guard, kiro, opencode and agy files also fence the `fleet outbox` verbs that approve, send or record a message to
 a person, and their `tafk` twins (issues #163 and #503). DECIDE may `preview`, `cards` (#835), `approve` and `mark-sent` but not `send`.

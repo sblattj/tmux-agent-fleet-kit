@@ -873,6 +873,12 @@ for cli in codex kiro opencode; do
   eq "skills show, $cli only: no kit skill in that home" "$(find "$h" -name SKILL.md 2>/dev/null | wc -l | tr -d ' ')" 0
   show() { (cd / && env -i HOME="$h" PATH="$h/.local/bin:$PATH" fleet skills show running-the-decisions-desk 2>/dev/null); }
   check "skills show, $cli only: prints the kit's SKILL.md" cmp -s <(show) "$ROOT/skills/running-the-decisions-desk/SKILL.md"
+  # the shared rules send every lane to this skill for the detail behind a rule (refs #920)
+  show_detail() { (cd / && env -i HOME="$h" PATH="$h/.local/bin:$PATH" fleet skills show fleet-rules-detail "$@" 2>/dev/null); }
+  check "skills show, $cli only: prints the rules detail" cmp -s <(show_detail) "$ROOT/skills/fleet-rules-detail/SKILL.md"
+  for f in route auth outbox inbox worker; do
+    check "skills show, $cli only: prints the rules detail for $f" cmp -s <(show_detail "$f.md") "$ROOT/skills/fleet-rules-detail/$f.md"
+  done
   chmod -R a-w "$h"
   check "skills show, $cli only: prints it with the home read-only" cmp -s <(show) "$ROOT/skills/running-the-decisions-desk/SKILL.md"
   chmod -R u+w "$h"

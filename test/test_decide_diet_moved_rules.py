@@ -5,6 +5,8 @@ this test greps each one there.
 Columns (tab-separated, a header row first): from_file, to_file, kind, phrase.
 - kind `moved`: the rule's words moved verbatim (re-wrapping allowed) to to_file.
 - kind `deduped`: the rule was in two files the same reader loads at start; the copy in to_file stays.
+- kind `trimmed`: a later trim of ROUTE's role text (test_route_trim_moved.py) said the rule in fewer words; phrase is
+  the new text.
 - kind `reworded`: the rule's words changed on purpose (the retired BROWSE desk); phrase is the new text.
 A phrase must be in to_file (whitespace collapsed) and at least 30 characters long, so a short common word can't pass.
 A rule moved to the desk skill's rare-cases.md is read on demand, so SKILL.md, which DECIDE loads at every start, must
@@ -19,10 +21,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TABLE = os.path.join(ROOT, "test", "fixtures", "decide_diet", "moved-rules.tsv")
 SKILL = "skills/running-the-decisions-desk/SKILL.md"
 RARE = "skills/running-the-decisions-desk/rare-cases.md"
-# where a rule may land: files a desk or lane loads at start, or the on-demand rare-cases file SKILL.md points at
+# where a rule may land: files a desk or lane loads at start, or an on-demand file one of those points at
 HOMES = {"roles/decide.md", "roles/decide.codex.toml", "roles/route.md", "roles/route.codex.toml",
-         "rules/AGENTS.fleet.md", SKILL, RARE}
-KINDS = {"moved", "deduped", "reworded"}
+         "rules/AGENTS.fleet.md", SKILL, RARE, "skills/fleet-rules-detail/route.md"}
+KINDS = {"moved", "deduped", "trimmed", "reworded"}
 
 
 def flat(text):

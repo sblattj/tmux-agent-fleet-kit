@@ -4,6 +4,9 @@
       "AskUserQuestion"
     ]
   },
+  "env": {
+    "SLASH_COMMAND_TOOL_CHAR_BUDGET": "3000"
+  },
   "hooks": {
     "PreToolUse": [
       {
