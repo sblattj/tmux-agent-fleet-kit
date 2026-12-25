@@ -359,20 +359,64 @@ class NarrowBoxTest(WakePointerPileupTest):
                         + self.tm("capture-pane", "-p", "-t", self.pane))
         self.assertEqual(self.lines("SUBMIT")[0].count("[fleet]"), 1, self.lines("SUBMIT"))
 
-    def test_a_long_second_typing_that_tmux_refuses_is_still_to_come(self):
+    def test_a_long_typing_that_tmux_refuses_leaves_no_hold(self):
         self.narrow()
-        note = POINTER.replace("alpha", "alpha" * 160)  # over half the screen: typed in pieces
-        self.assertTrue(mesh._POINTER.match(mesh._squash(note)), "control: the kit's own pointer")
-        mesh._set_inflight(self.pane, True, "cl")
-        with open(mesh._inflight_path(self.pane)) as f:
-            self.assertTrue(json.load(f).get("young"), "control: a hold of a young lane")
-        time.sleep(1.2)
+        os.environ["FLEET_WAKE_SPAWN"] = "0"
         real, mesh._deliver_text = mesh._deliver_text, lambda *a: (False, "tmux said no")
         self.addCleanup(setattr, mesh, "_deliver_text", real)
-        res = mesh.type_wake(self.pane, note, "claude", still=lambda: True, lane="cl")
-        self.assertEqual(res, (False, "nothing was typed: tmux said no"))
-        with open(mesh._inflight_path(self.pane)) as f:
-            self.assertTrue(json.load(f).get("young"), "a pointer that was never typed keeps the next one out")
+        note = POINTER.replace("alpha", "alpha" * 160)  # over half the screen: typed in pieces
+        self.assertTrue(mesh._POINTER.match(mesh._squash(note)), "control: the kit's own pointer")
+        self.assertEqual(self.wake(note), (False, "nothing was typed: tmux said no"))
+        self.assertFalse(os.path.exists(mesh._inflight_path(self.pane)), "a pointer never typed keeps the next one out")
+
+    def test_the_first_one_draws_while_the_second_is_on_its_way(self):
+        self.narrow()
+        os.environ["FLEET_WAKE_SPAWN"] = "0"
+        first, second = POINTER.replace("alpha", "alphabet"), POINTER
+        self.wake(first)
+        self.assertTrue(_wait(lambda: self.lines("PASTE")))
+        time.sleep(1.2)
+        real, late = mesh._deliver_text, []
+        self.addCleanup(setattr, mesh, "_deliver_text", real)
+
+        def slow(*a):  # tmux took it, the CLI has not read it yet
+            late.append(a)
+            self.show()
+            return True, ""
+        mesh._deliver_text = slow
+        self.assertIsNone(self.wake(second)[0])
+        self.assertEqual(len(late), 1, "control: it was typed a second time")
+        mesh._deliver_text = real
+        self.assertTrue(real(*late[0])[0])
+        self.assertTrue(_wait(lambda: len(self.lines("PASTE")) == 2))
+        time.sleep(0.3)
+        self.wake(second)
+        self.assertTrue(_wait(lambda: self.lines("SUBMIT")), "a piece of the first one blocks every wake")
+        self.assertEqual([s.count("[fleet]") for s in self.lines("SUBMIT")], [1])
+
+    def test_no_second_typing_where_the_box_can_not_show_both(self):
+        n = len(POINTER + " (sent 2026-12-24T10:00:00Z) (no peer_inbox tool? read /tmp//inbox/cl.jsonl)")
+        long = POINTER + " (sent 2026-12-24T10:00:00Z) (no peer_inbox tool? read /tmp/" + "x" * (159 - n) + "/inbox/cl.jsonl)"
+        self.assertEqual(len(long), 159)  # three rows of the box at 60 columns: one paste, not typed in pieces
+        self.assertTrue(mesh._POINTER.match(mesh._squash(long)), "control: the kit's own pointer")
+        self.narrow()
+        os.environ["FLEET_WAKE_SPAWN"] = "0"
+        for cols, rows, note in ((80, 14, long), (60, 16, long), (100, 12, long), (50, 24, long), (40, 14, POINTER)):
+            self.tm("resize-window", "-t", "w", "-x", str(cols), "-y", str(rows))
+            time.sleep(0.3)
+            sent = len(self.lines("SUBMIT"))
+            n = len(self.lines("PASTE")) + 1
+            self.wake(note)
+            time.sleep(1.2)
+            self.wake(note)
+            time.sleep(0.3)
+            self.assertEqual(len(self.lines("PASTE")), n, "%dx%d" % (cols, rows))
+            self.show()
+            time.sleep(0.3)
+            self.wake(note)
+            self.assertTrue(_wait(lambda: len(self.lines("SUBMIT")) == sent + 1), "%dx%d: it never went out" % (cols, rows))
+            self.assertEqual(self.lines("SUBMIT")[-1], note)
+            self.hide()
 
     def unseen(self, first):
         """One pointer in a box that has not drawn it, whose hold has run out. No waker."""
@@ -407,16 +451,10 @@ class NarrowBoxTest(WakePointerPileupTest):
         self.assertTrue(_wait(lambda: self.lines("SUBMIT"), timeout=5), self.tm("capture-pane", "-p", "-t", self.pane))
         self.assertEqual(self.lines("SUBMIT")[0].count("[fleet]"), 1, self.lines("SUBMIT"))
 
-    def test_no_hold_is_left_when_the_second_typing_is_done(self):
-        note = POINTER.replace("alpha", "alpha" * 160)  # typed in pieces, and sent
+    def test_no_hold_is_left_when_keys_were_eaten_and_cleared(self):
         self.narrow()
         os.environ["FLEET_WAKE_SPAWN"] = "0"
-        mesh._set_inflight(self.pane, True, "cl")
         self.show()
-        time.sleep(1.2)
-        self.assertEqual(self.wake(note), (True, "ok"))
-        self.assertFalse(os.path.exists(mesh._inflight_path(self.pane)), "a pointer that went out keeps the next one out")
-        # keys eaten: the piece is cleared, then the pane turns busy
         mesh._set_inflight(self.pane, True, "cl")
         time.sleep(1.2)
         real, busy, looks = mesh._deliver_text, mesh.pane_busy, []

@@ -540,6 +540,23 @@ class PauseRaces(Base):
                 self.assertAlmostEqual(60, time.time() - mesh._iso_epoch(mesh._deferred("W1")["since"]), delta=5)
                 mesh.clear_deferred("W1")
 
+    def test_a_lock_that_can_not_be_opened_keeps_only_its_own_lane_back(self):
+        for lane in ("A1", "W1", "Z1"):
+            mesh.note_deferred(lane, "busy")
+            rec = mesh._deferred(lane)
+            rec["since"] = "2026-01-01T00:00:00Z"
+            self.put("wake/%s.deferred" % lane, rec)
+        for lane in ("A1", "Z1"):  # one of them is listed before W1 or after it, whatever the order
+            lock = os.path.join(self.st, "wake", ".%s.warn.lock" % lane)
+            if os.path.exists(lock):
+                os.remove(lock)
+            os.mkdir(lock)
+        real = os.listdir
+        with mock.patch.object(mesh.os, "listdir", lambda d: sorted(real(d))):
+            mesh.deferrals_skip(mesh._iso_epoch("2026-01-01T00:00:00Z"))
+        self.assertAlmostEqual(0, time.time() - mesh._iso_epoch(mesh._deferred("W1")["since"]), delta=5)
+        self.assertEqual("2026-01-01T00:00:00Z", mesh._deferred("A1")["since"])
+
     def test_a_wake_deferred_during_the_pause_starts_at_its_end(self):
         self.deferred_since(500, True)
         self.pause(since=fp.stamp(time.time() - 2000))

@@ -2440,7 +2440,16 @@ def _process_age(pid):
         return None
 
 
-def _paste_lost(pane, lane, age):
+def _shows_two(pane, note):
+    """True when the box in `pane` can show two pointers like `note` whole, each with a row to spare, in the 9 rows
+    input_text reads. Only what is seen can be cleared: a pointer that scrolled out leaves a piece that blocks every wake."""
+    out = (_tmux_out("display-message", "-p", "-t", pane, "#{pane_width}\t#{pane_height}") or "").strip().split("\t")
+    if len(out) != 2 or not (out[0].isdigit() and out[1].isdigit()) or int(out[0]) <= 6:
+        return False
+    return 2 * (-(-len(note) // (int(out[0]) - 6)) + 1) <= min(8, max(3, int(out[1]) // 2 - 5))
+
+
+def _paste_lost(pane, lane, age, note):
     """True for a pointer typed into a CLI that had only just started, which can throw the paste away: its box still reads
     empty (the caller looked) after the time a late echo takes, and Claude Code itself says no turn runs. Only then may the
     pointer be typed again, and only once (`again` in _set_inflight): anywhere else the box may hold it unseen (#618)."""
@@ -2454,7 +2463,8 @@ def _paste_lost(pane, lane, age):
     return (isinstance(hold, dict) and hold.get("young") is True and hold.get("lane") == lane
             and age >= _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX)
             and e.get("cli") == "claude" and claude_at_prompt(e.get("session_id"))
-            and wb.inserting(me, pane))  # in vim NORMAL mode it could land inside the first one
+            and wb.inserting(me, pane)  # in vim NORMAL mode it could land inside the first one
+            and _shows_two(pane, note))
 
 
 def _set_inflight(pane, on, lane=None, again=False):
@@ -2891,7 +2901,7 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
     if busy:
         return None, why
     age = _inflight(pane, lane) if is_ptr else None
-    again = age is not None and _paste_lost(pane, lane, age)
+    again = age is not None and _paste_lost(pane, lane, age, note)
     if age is not None and not again:  # an earlier paste is not drawn yet: never paste a second one
         if still is not None and not still():
             return _skip(pane, want, "0 unread at fire time")
@@ -2915,11 +2925,7 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
     if size:
         res = _type_long(pane, note, size, still, brief)
         if is_ptr and res[0] is None and res[1].startswith("in flight"):
-            _set_inflight(pane, True, lane, again)
-        elif again and res[1].startswith(NONE_TYPED):
-            _atomic_write(_inflight_path(pane), first)  # as below
-        elif res[0]:
-            _set_inflight(pane, False)
+            _set_inflight(pane, True, lane)
         return res
     paste = cli == "claude"
     if cli is None:
@@ -2955,6 +2961,10 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
             log("type_wake %s: the input still reads empty %gs after typing; in flight, not typed again"
                 % (pane, _env_float("FLEET_WAKE_ECHO_WAIT", ECHO_WAIT)))
             return None, "typed, but the input has not drawn it yet (in flight); not typed again"
+        if again and got is not None and _POINTER.match(_squash(got)):
+            # the first one has drawn and this one is still on its way: Backspaces would land in this one and leave a
+            # piece of the first. The next look sends the one it finds, or takes two out
+            return None, "the pointer typed earlier has drawn, this one not yet; Enter not sent"
         # the box holds something else. A piece of our own text (keys eaten, issue #38) is cleared and retried;
         # anything else may hold a human's keys and stays as it is, without Enter
         if got is None or not _ours(got, want):
@@ -3142,7 +3152,12 @@ def deferrals_skip(began):
     except OSError:
         return
     for to in names:
-        with _deferred_lock(to):
+        try:
+            lk = _deferred_lock(to)
+        except OSError as e:
+            log("deferrals_skip %s: %s" % (to, e))
+            continue
+        with lk:
             rec = _deferred(to)
             if not rec:
                 continue
