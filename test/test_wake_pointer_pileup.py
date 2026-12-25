@@ -394,6 +394,29 @@ class NarrowBoxTest(WakePointerPileupTest):
         self.assertTrue(_wait(lambda: self.lines("SUBMIT")), "a piece of the first one blocks every wake")
         self.assertEqual([s.count("[fleet]") for s in self.lines("SUBMIT")], [1])
 
+    def test_no_second_typing_with_a_blank_in_the_state_path(self):
+        self.narrow()
+        os.environ["FLEET_WAKE_SPAWN"] = "0"
+        self.tm("resize-window", "-t", "w", "-x", "100", "-y", "30")
+        spaced = os.path.join(self.state, "sp ace")
+        os.mkdir(spaced)
+        for name in os.listdir(self.state):
+            if name != "sp ace":
+                os.symlink(os.path.join(self.state, name), os.path.join(spaced, name))
+        self.addCleanup(os.environ.__setitem__, "FLEET_STATE", os.environ["FLEET_STATE"])
+        os.environ["FLEET_STATE"] = spaced
+        note = POINTER + " (sent 2026-12-24T10:00:00Z) (no peer_inbox tool? read %s/inbox/cl.jsonl)" % ("/tmp/" + "x" * 50 + "/sp ace")
+        self.wake(note)
+        time.sleep(1.2)
+        self.wake(note)
+        time.sleep(0.3)
+        self.assertEqual(len(self.lines("PASTE")), 1)
+        self.show()
+        time.sleep(0.3)
+        self.wake(note)
+        self.assertTrue(_wait(lambda: self.lines("SUBMIT")), "a piece of it blocks every wake")
+        self.assertEqual(self.lines("SUBMIT"), [note])
+
     def test_no_second_typing_where_the_box_can_not_show_both(self):
         n = len(POINTER + " (sent 2026-12-24T10:00:00Z) (no peer_inbox tool? read /tmp//inbox/cl.jsonl)")
         long = POINTER + " (sent 2026-12-24T10:00:00Z) (no peer_inbox tool? read /tmp/" + "x" * (159 - n) + "/inbox/cl.jsonl)"

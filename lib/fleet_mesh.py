@@ -2442,7 +2442,10 @@ def _process_age(pid):
 
 def _shows_two(pane, note):
     """True when the box in `pane` can show two pointers like `note` whole, each with a row to spare, in the 9 rows
-    input_text reads. Only what is seen can be cleared: a pointer that scrolled out leaves a piece that blocks every wake."""
+    input_text reads. Only what is seen can be cleared: a pointer that scrolled out leaves a piece that blocks every wake.
+    Never with a blank in the state path: _tidy does not know a pointer that names such an inbox."""
+    if re.search(r"\s", state_dir()):
+        return False
     out = (_tmux_out("display-message", "-p", "-t", pane, "#{pane_width}\t#{pane_height}") or "").strip().split("\t")
     if len(out) != 2 or not (out[0].isdigit() and out[1].isdigit()) or int(out[0]) <= 6:
         return False
