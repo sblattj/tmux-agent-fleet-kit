@@ -266,7 +266,7 @@ pr-ledger.jsonl        (0600, issue #213, lib/fleet_pr_ledger.py) one row per (P
                        "source": "hook"|"shim"|"manual"|"backfill"}.
                        Private and local: never pushed, never in a repo. `fleet who-opened` reads it
 pr-ledger-scan.json    the backfill cursor: {"files": {PATH: {"off", "ino", "wait"?}}, "at": last complete scan};
-                       `wait` (#1094) holds the background creates that have not ended: {TOOL_USE_ID: {"at", "sid", "out"?}}
+                       `wait` (#1094) holds the background creates that have not ended: {TOOL_USE_ID: {"at", "sid", "max"|"first", "out"?}}
 pr-ledger.lock         flock for ledger writes and backfill runs
 ```
 Writers update roster.json atomically (write temp file in the same dir, then `mv`), and only under the roster lock
@@ -3560,7 +3560,8 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
     `glab mr create` in those files and in `DIR/*/*/subagents/**/*.jsonl` whose result has
     `toolUseResult.backgroundOutputPath`: the PR URL comes from that output file, when it ends in `[exited with code 0]`,
     or as soon as a line is only the URL (so also when a later step failed or the command was killed). A PR that gh says
-    `already exists` never counts. One that has not ended waits in the cursor, for 7 days at most.
+    `already exists` never counts. It is strict: no row when another `gh` or `glab` call of the command, or more
+    addresses than it has creates, leave open which PR is new (the shim has the exact one for a lane). One that has not ended waits in the cursor, for 7 days at most.
 - `fleet park NAME [--no-compact] [--force]`: refuses a lane that owns a pr-loop whose PR waits on us unless `--force`
   (`fleet pr-loop lane-state`). It first types `/compact` (an OpenCode v2 lane: `POST /api/session/<id>/compact` instead; others guarded: only into an empty, quiet prompt, else it
   refuses with `FAIL can't type /compact into NAME (busy <why>)`) and waits <= FLEET_COMPACT_WAIT (600 s, read every FLEET_COMPACT_POLL, 1 s) for the CLI's

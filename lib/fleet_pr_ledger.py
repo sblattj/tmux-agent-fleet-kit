@@ -61,13 +61,11 @@ EXISTS_RE = re.compile(r"already exists:\s*" + URL_RE.pattern)  # gh's words for
 _REPO = r"(?:[\s\\]+(?:-R|--repo)[\s\\=]*[^\s;&|]+)?"
 CREATE_RE = re.compile(r"\b(?:gh%s[\s\\]+pr|glab%s[\s\\]+mr)%s[\s\\]+(?:create|new)\b" % (_REPO, _REPO, _REPO))
 RAW_CREATE_RE = re.compile(rb"[pm]r[ \\nt]+(?:-(?:R|-repo).{1,120}?)?(?:create|new)\b")  # the same in a raw JSON line, roughly
-GH_CALL_RE = re.compile(r"\b(?:gh|glab)%s\s+(api|search|pr|mr)\b%s([^;&|\n)]*)" % (_REPO, _REPO))
-HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n.*?^\s*\2\b", re.S | re.M)
-PLAIN_RE = re.compile(r"[\w./:#${}-]+")  # a quoted word that means the same without its quotes
-CREATED_VAR_RE = re.compile(r"\b(\w+)=\"?(?:\$\(|`)\s*(?=gh\b|glab\b)")
-PRINTS_URL = ("view", "show", "edit", "update", "comment", "note", "list", "ls", "status")  # of a PR that is there already
-SWITCHES = ("-c", "--comments", "-w", "--web", "--edit-last", "--delete-last", "--yes", "--remove-milestone")
-QUOTED_RE = re.compile(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"", re.S)
+GH_CALL_RE = re.compile(r"\b(?:gh|glab)%s\s+(?!-R|--repo)(\S+)%s(?:\s+([\w-]+))?" % (_REPO, _REPO))
+QUIET_CALLS = (("pr", "checks"), ("pr", "merge"), ("pr", "ready"))  # gh calls that print no PR's address
+# what stands before a program that is run, and not only named in a text or a search pattern
+RUN_RE = re.compile(r"(?:[;&|({`\n]|\b(?:do|then|else|if|time|env|command|timeout\s+\S+)\s|!\s)\s*(?:\w+=\S*\s+)*(?:[\w.~/-]*/)?\Z")
+MANY_RE = re.compile(r"\b(?:for|while|until|xargs|parallel)\b")  # one create in the text can run more than once
 EXIT_RE = re.compile(r"\[exited with code (\d+)\]\s*\Z")  # how Claude Code ends a background command's output file
 WAIT_DAYS = 7  # how long a backfill keeps looking at a background create that has not ended
 OPENED = ("hook", "shim")
@@ -441,42 +439,25 @@ def find_transcript(sid, pdir=None):
     return sorted(hits)[0] if hits else None
 
 
-def other_calls(cmd):
-    """What the other gh and glab calls of a create's command can print: {"not": PRs they name, as "#N" or "owner/repo#N",
-    "pick": which of the remaining URLs count}. No "pick": the others can print only the created PR (`gh pr view` with no
-    argument, or with the variable that holds the create's output), or no URL at all. A number: a call can print any PR,
-    but runs only after that many creates worked, and they print first. 0: such a call runs whatever the creates did, so
-    only a lone URL of a command that ended well counts."""
-    text = HEREDOC_RE.sub(r"\3\n", cmd.replace("\\\n", " "))
-    captured = {m.group(1) for m in CREATED_VAR_RE.finditer(text) if CREATE_RE.match(text, m.end())}
-    text = QUOTED_RE.sub(lambda m: next((g for g in m.groups() if g and PLAIN_RE.fullmatch(g)), "$Q"), text)
-    text = re.sub(r"(?:^|(?<=\s))#[^\n]*", " ", re.sub(r"\d?>+&?\s*[\w./$-]+", " ", text))
-    named, wide, creates, sure = set(), False, 0, True
-    for m in GH_CALL_RE.finditer(text):
-        args = m.group(2).split()
-        sub = args[0] if args else ""
-        if m.group(1) in ("pr", "mr"):
-            if sub in ("create", "new"):
-                if not wide:
-                    creates += 1
-                    sure = (sure and re.match(r"[\s)]*&&", text[m.end():]) is not None
-                            and not re.search(r"(?:\$\(|`)\s*$", text[:m.start()]))
-                continue
-            if sub not in PRINTS_URL:
-                continue
-            if sub not in ("list", "ls", "status"):
-                # the PR it is about: the first word that is no flag and no flag's value
-                word = next((x for k, x in enumerate(args) if k and x[0] != "-"
-                             and (args[k - 1][0] != "-" or "=" in args[k - 1] or args[k - 1] in SWITCHES)), None)
-                if word is None or re.sub(r"[${}]", "", word) in captured and word[0] == "$":
-                    continue
-                url, repo = URL_RE.match(word), re.search(r"(?:-R|--repo)[\s=]*(\S+)", m.group(0))
-                if url or re.fullmatch(r"#?\d{1,15}", word):
-                    repo = url.group(2) if url else "/".join(repo.group(1).split("/")[-2:]) if repo else ""
-                    named.add("%s#%d" % ("" if "$" in repo else repo, int(url.group(3) if url else word.lstrip("#"))))
-                    continue
-        wide = True
-    return dict({"not": sorted(named)} if named else {}, **({"pick": creates if sure else 0} if wide else {}))
+def tracked(cmd):
+    """How to read the output of a command that opens a PR: {"max": N}, it opens at most N (0: any number, in a loop);
+    {"first": True}, another gh or glab call can print a PR's address too, but only after the one create worked, so the
+    first address is the new PR; None, the output can't tell which PR is new, or the command opens none. The gh shim
+    knows exactly what a lane opened, so this stays strict: a missing row is better than a wrong one."""
+    text = "\n" + cmd.replace("\\\n", " ")
+    creates = [m for m in CREATE_RE.finditer(text) if RUN_RE.search(text[max(0, m.start() - 200):m.start()])]
+    if not creates or "--dry-run" in text:
+        return None
+    other = next((m for m in GH_CALL_RE.finditer(text)
+                  if not CREATE_RE.match(text, m.start()) and (m.group(1), m.group(2)) not in QUIET_CALLS), None)
+    if other is None:
+        return {"max": 0 if MANY_RE.search(text) else len(creates)}
+    c = creates[0]
+    between = text[c.end():other.start()].replace("2>&1", "")
+    if c.start() < other.start() < (creates + [other])[1].start() + 1 and "&&" in between \
+            and not re.search(r"[;|>\n]", between) and not re.search(r"(?:\$\(|`)\s*\Z", text[:c.start()]):
+        return {"first": True}
+    return None
 
 
 def note_call(d, wait):
@@ -488,9 +469,9 @@ def note_call(d, wait):
         if not isinstance(c, dict):
             continue
         if c.get("type") == "tool_use" and c.get("name") == "Bash" and c.get("id") and isinstance(d.get("sessionId") or "", str):
-            if CREATE_RE.search(str((c.get("input") or {}).get("command") or "")):
-                wait[c["id"]] = {"at": d.get("timestamp") or "", "sid": d.get("sessionId") or ""}
-                wait[c["id"]].update(other_calls(c["input"]["command"]))
+            how = tracked(str((c.get("input") or {}).get("command") or ""))
+            if how:
+                wait[c["id"]] = dict({"at": d.get("timestamp") or "", "sid": d.get("sessionId") or ""}, **how)
         elif c.get("type") == "tool_result" and c.get("tool_use_id") in wait:
             r = d.get("toolUseResult")
             out = r.get("backgroundOutputPath") if isinstance(r, dict) else None
@@ -514,17 +495,18 @@ def output_ends(path):
 def opened_by(w, text):
     """The PRs the create w opened, from its output so far. Exit code 0 with a URL in the output is one. So is a URL alone
     on its line, which is how gh and glab print the PR they just opened, whatever became of the rest of the command: a
-    later step failed, it was killed, or Claude was, and nobody wrote how it ended. See other_calls for "not" and "pick"."""
+    later step failed, it was killed, or Claude was, and nobody wrote how it ended. More addresses than the command can
+    open: none counts. See tracked for "max" and "first"."""
     m = EXIT_RE.search(text[-200:])
-    ok = bool(m) and m.group(1) == "0"
-    named, pick = w.get("not") or [], w.get("pick")
-    urls = [t for t in created_urls(text) if "#%d" % t[2] not in named and "%s#%d" % (t[1], t[2]) not in named]
-    if not ok or pick is not None:
-        alone = {x.strip() for x in text.splitlines()}
-        urls = [t for t in urls if t[3] in alone]
-    if pick == 0:
-        return urls if ok and len(urls) == 1 else []
-    return urls[:pick]
+    urls = created_urls(text)
+    lines = {x.strip() for x in text.splitlines()}
+    alone = [t for t in urls if t[3] in lines]
+    if w.get("first"):
+        return alone[:1]
+    top = w.get("max") or 0
+    if not m or m.group(1) != "0" or not top or len(urls) > top:
+        urls = alone
+    return urls if not top or len(urls) <= top else []
 
 
 def ended_calls(wait):

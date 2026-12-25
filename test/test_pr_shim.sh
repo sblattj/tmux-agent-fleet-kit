@@ -267,6 +267,8 @@ p.wait(20)' "$STUB_LOG/recording"
 eq "claude lane, the session ends while the row is being written: the row is there" "$(rows_for cl | jq -r 'select(.number==47) | .source')" shim
 
 # FLEET_PR_SHIM=0 in the lane's env: recording off
+FLEET_NAME=cx PATH=$SHIM:$BASEPATH STUB_PR=49 gh pr create --dry-run > /dev/null 2>&1
+eq "a dry run opens nothing: no row, whatever address it prints" "$(jq -r 'select(.number == 49) | .number' "$L")" ""
 FLEET_PR_SHIM=0 FLEET_NAME=cx PATH=$SHIM:$BASEPATH STUB_PR=42 gh pr create > /dev/null 2>&1
 eq "FLEET_PR_SHIM=0: no row" "$(grep -c '"number": 42' "$L")" 0
 

@@ -218,9 +218,9 @@ call t116 'gh pr create'; moved t116; sed 's#[^"]*/t116.output#/tmp/a\\u0000b#' 
 call t117 'gh pr create'; moved t117; sed 's#[^"]*/t117.output#/tmp/a\\ud83d#' "$MV" > "$tmp/mv"; cat "$tmp/mv" > "$MV"
 mix 118 'gh pr create' "$W/118\n\n[exited with code 0]\n"
 eq "a backfill over odd records ends well" "$("$F" pr-ledger backfill > /dev/null 2>&1; echo $?)" 0
-eq "with other gh calls in the command, only the address the create printed" "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 100' | paste -sd, -)" \
-  "100,101,102,103,104,106,107,112,113,114,115,118"
-# a call about the created PR itself, or one that prints no address, takes nothing away
+eq "with other gh calls in the command, only an address that must be the created PR (the shim has the rest)" "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 100' | paste -sd, -)" \
+  "100,101,102,106,107,112,113,114,118"
+# gh pr checks, merge and ready print no address; after another call, only a create that comes first counts
 mix 200 'url=$(gh pr create --fill); echo "$url"; gh pr checks "$url" --watch' "$W/200\n\n[exited with code 1]\n"
 mix 201 'url=$(gh pr create --fill); echo "Opened $url"; gh pr checks "$url" --watch' "Opened $W/201\n\n[exited with code 0]\n"
 mix 202 'url=$(gh pr create --fill) && gh pr comment "$url" --body "ready now"' "$W/202#issuecomment-9\n\n[exited with code 0]\n"
@@ -239,8 +239,25 @@ mix 216 "$(printf "gh pr create --title t -F - <<'EOF' && gh pr list --json url\
 mix 217 'gh pr view "https://github.com/acme/widgets/pull/924" --json url -q .url; gh pr create --fill' "$W/924\n$W/217\n\n[exited with code 0]\n"
 mix 218 'gh pr create --fill; n=$( gh pr view --json number -q .number )' "$W/218\n\n[exited with code 1]\n"
 mix 219 'gh pr view --comments 925 --json url; gh pr create --fill' "$W/925\n\n[exited with code 1]\n"
-bf; eq "the created PR is kept, and only it" "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 200' | paste -sd, -)" \
-  "200,201,202,203,204,205,206,207,208,209,210,211,212,213,216,217,218"
+bf; eq "the created PR is kept where it is sure, and never another" "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 200' | paste -sd, -)" \
+  "200,201,203,204,205,206,211,216"
+# what looks like a create, or prints other PRs' addresses, must not add a row
+mix 300 'gh release view v1; gh pr create --fill' "notes $W/930\n$W/931\n$W/300\n\n[exited with code 0]\n"
+mix 301 'gh pr create --fill && gh issue comment 932 --body x' "$W/301\n$W/932\n\n[exited with code 0]\n"
+mix 302 'gh pr create --fill && gh pr diff' "$W/302\n$W/933\n\n[exited with code 0]\n"
+mix 303 'gh pr create --fill && gh run view 5 --log' "$W/303\n$W/934\n\n[exited with code 0]\n"
+mix 304 'OLD="$(gh pr view 935 --json url -q .url)"; echo "$OLD"; gh pr create --fill' "$W/935\n\n[exited with code 1]\n"
+mix 305 'bash -lc "gh pr view 936 --json url -q .url; gh pr create --fill"' "$W/936\n\n[exited with code 1]\n"
+mix 306 "$(printf "# Don't wait\ngh pr view 937 --json url -q '.url'; gh pr create --fill")" "$W/937\n\n[exited with code 1]\n"
+mix 307 'gh pr view --json url -q .url 2>/dev/null || gh pr create --fill' "$W/938\n\n[exited with code 0]\n"
+mix 308 'if gh pr view --json url -q .url; then echo there; else gh pr create --fill; fi' "$W/939\nthere\n\n[exited with code 0]\n"
+mix 309 "rg -n 'gh pr create' docs/" "$W/940\n\n[exited with code 0]\n"
+mix 310 'gh pr create --dry-run --fill' "$W/941\n\n[exited with code 0]\n"
+mix 311 'gh pr create >/tmp/u && gh pr edit "$OLD" --add-label x' "$W/942\n\n[exited with code 0]\n"
+mix 312 'cat notes.md; gh pr create --fill' "$W/943\n$W/944\n$W/312\n\n[exited with code 0]\n"
+mix 313 'GH_TOKEN=$(token) timeout 60 gh pr create --fill && npm test' "$W/313\nsee $W/945\n\n[exited with code 0]\n"
+bf; eq "another gh call, a text that names a create, a dry run: only what is sure to be new" \
+  "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 300' | paste -sd, -)" "301,302,303,313"
 # a subagent's command: its own file, the session's id and transcript
 main=$MV; MV=${main%.jsonl}/subagents/agent-a1.jsonl; mkdir -p "${MV%/*}"
 call t84 'gh pr create'; moved t84; printf 'https://github.com/acme/widgets/pull/84\n\n[exited with code 0]\n' > "$tmp/tasks/t84.output"

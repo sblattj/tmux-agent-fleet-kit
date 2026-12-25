@@ -1531,7 +1531,7 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   skips the decoy.
 - The backfill covers every Claude Code session on the box, lane or not, from its `pr-link` transcript records. Claude
   Code writes one whenever a session links a PR, so a backfill row reads "linked by"; a hook row ranks above it. A create
-  that ran in the background has no such record: the backfill takes its URL from the command's output file (#1094).
+  that ran in the background has no such record: the backfill takes its URL from the command's output file, when that leaves no doubt which PR is new (#1094).
 
 ## PR loops
 
