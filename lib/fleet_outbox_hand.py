@@ -787,36 +787,42 @@ def listed(d, journal):
     return out
 
 
-def joined(d, journal):
-    """{draft: what keeps a combination from going out}, for the lists: a joined draft that was sent, or one whose text may
-    be posted. `refuse` decides at the verb; this only says it beforehand."""
+def blocked(d, journal):
+    """{draft: the hold or the sent text that `refuse` stops it for}, for the lists, which say it before a verb does. The
+    same tests in the same order as `refuse`; a draft whose own hold `listed` names is left to that. `part`: the other draft
+    is joined into this one. `asks`: nothing else in the list asks the human about that hold."""
     found = {}
     rows, journal = everything(d, journal)
-    for m in d.values():
+    rows = [(r, status(r, d.get(r["id"]) or {}, journal)) for r in rows]
+    for mid, m in d.items():
         try:
-            parts = m.get("mergedFrom") or []
-            if not parts or m.get("state") not in ob.OPEN:
+            if m.get("state") not in ob.OPEN:
                 continue
+            parts, where = m.get("mergedFrom") or [], place(m)
             ids = {p["id"] for p in parts}
-            sent, held = [p["id"] for p in parts if p.get("posted")], []
-            for r in rows:
+            sent, held, keys = [p["id"] for p in parts if p.get("posted")], [], None
+            for r, how in rows:
                 source = d.get(r["id"]) or {}
-                if r["id"] not in ids or not any(same_place(x, place(m)) for x in r["places"]):
-                    continue
-                how = status(r, source, journal)
-                if how == HELD:
-                    held.append(r)
-                elif how == ENDED and (r.get("answer") == SENT or source.get("state") == "sent"
-                                       and source.get("sentBy") in ob.BY_WORD and current(r, source)):
+                part = r["id"] in ids and any(same_place(x, where) for x in r["places"])
+                if part and how == ENDED and (r.get("answer") == SENT or source.get("state") == "sent"
+                                              and source.get("sentBy") in ob.BY_WORD and current(r, source)):
                     sent.append(r["id"])
+                if how != HELD or r["id"] == m["id"] and r["reason"] == "copied" and current(r, m) and ob.desk.copied(m):
+                    continue
+                if not part and keys is None:
+                    keys = body_keys(m)
+                if part or matches(r, m.get("sha"), keys, where):
+                    held.append((r, source, part))
             if sent:
-                found[m["id"]] = {"id": sent[0], "sent": True}
+                found[m["id"]] = {"id": sent[0], "sent": True, "part": True, "asks": False}
             elif held:
-                r = held[0]
-                found[m["id"]] = {"id": r["id"], "sent": False, "differs": differs(r, journal),
-                                  "label": next(iter(labels(r, d.get(r["id"]))), None)}
-        except (KeyError, TypeError, AttributeError):  # a damaged row: the other drafts still get their line
-            continue
+                r, source, part = held[0]
+                found[m["id"]] = {"id": r["id"], "sent": False, "part": part and r["id"] != m["id"],
+                                  "asks": r["id"] == m["id"] or not current(r, source) or source.get("state") not in
+                                  ob.OPEN + (ob.UNCLEAR,) or r["reason"] == "copied" and ob.desk.copied(source),
+                                  "differs": differs(r, journal), "label": next(iter(labels(r, d.get(r["id"]))), None)}
+        except (KeyError, TypeError, AttributeError):  # `refuse` stops on it too; the other drafts still get their line
+            found[mid] = {"id": mid, "sent": False, "part": False, "asks": False, "damaged": True}
     return found
 
 

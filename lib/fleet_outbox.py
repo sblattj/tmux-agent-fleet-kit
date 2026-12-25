@@ -1589,8 +1589,8 @@ def rec_line(m, entry, fl):
         return "hold: delivery unclear; check the chat, then sent N or not sent N in DECIDE"
     if entry.get("held"):  # before the snooze and the approval: neither answers whether it was posted
         return desk.held_line(entry)
-    if entry.get("joined"):
-        return desk.joined_line(entry)
+    if entry.get("blocked"):
+        return desk.blocked_line(entry)
     if es == "snoozed":
         return "wait: snoozed until %s" % snooze.local(entry["snoozedUntil"])
     if es == desk.COMBINE:
@@ -1623,7 +1623,9 @@ def add_recs(rs, more, d):
     """Put `rec` and `number` on each listed row. `number` is what the human types after send or sent ("3", "3b"), None
     when no card is live or the text may already be posted; lane_row leaves it out. `held`: it may be, so it stays in the
     list while snoozed. Reads only: approvals and outbox.json are loaded once; one that can't
-    be read blocks nothing here, it only makes the recs say less, as `fleet outbox status` does."""
+    be read blocks nothing here, it only makes the recs say less, as `fleet outbox status` does.
+    Returns the ids of the drafts a hold keeps from going out."""
+    stopped, trouble = set(), "hold: holds.json can't be read; see fleet outbox status"
     try:
         approvals, damaged = approval_history()
         blocked = {owner for _, owner in damaged}
@@ -1636,9 +1638,11 @@ def add_recs(rs, more, d):
     last = {(row["id"], row.get("version")): row for row in approvals}
     try:
         holds = [] if None in blocked else hand.listed({m["id"]: m for m in rs}, approvals)
-        joined = {} if None in blocked else hand.joined(d, approvals)  # the whole ledger: a joined draft is a dropped one
-    except Exception:
-        holds, joined = None, {}
+        stops = {} if None in blocked else hand.blocked(d, approvals)  # the whole ledger: a joined draft is a dropped one
+    except Fail:
+        holds, stops = None, {}
+    except Exception:  # a damaged row; every verb stops on it too
+        holds, stops, trouble = None, {}, desk.DAMAGED_ROW
     for m, x in zip(rs, more):
         x["snoozedUntil"] = snooze.until(m)
         try:
@@ -1648,17 +1652,21 @@ def add_recs(rs, more, d):
         if entry:
             desk.put_holds([entry], [h for h in holds or [] if h["id"] == m["id"]] if entry.get("id") else [])
             if entry.get("id"):
-                desk.put_joined([entry], joined)
-        waits = entry and entry.get("joined")
-        x["held"] = bool(entry and entry.get("held") or waits and not waits["sent"]) and m.get("state") in OPEN
+                desk.put_blocked([entry], stops)
+        waits = entry and entry.get("blocked")
+        x["held"] = bool(entry and entry.get("held") or waits and waits["asks"]) and m.get("state") in OPEN
         x["rec"] = rec_line(m, entry, x.get("flags") or [])
         if holds is None and m.get("state") in OPEN:  # nothing goes out until the file is right again
-            x["rec"] = "hold: holds.json can't be read; see fleet outbox status"
+            x["rec"] = trouble
+        if m.get("state") in OPEN and (x["held"] or waits or holds is None):
+            stopped.add(m["id"])
         try:
             known = None not in blocked and m["id"] not in blocked  # can't tell whether its send was used: no number
-            x["number"] = numbers.current_label(m, numbers.last_of(m["id"], m, last)) if known and holds is not None and not x["held"] and not waits else None
+            free = known and holds is not None and not x["held"] and not waits
+            x["number"] = numbers.current_label(m, numbers.last_of(m["id"], m, last)) if free else None
         except Exception:
             x["number"] = None
+    return stopped
 
 
 def cmd_ll(a):
@@ -3848,9 +3856,9 @@ def cmd_tell(a):
         except Fail:
             unread = False
         now = living.listed(m, d)
-        add_recs([m], [now], d)
+        stopped = add_recs([m], [now], d)
         text = numbers.line(a.id, m, note, numbers.approvals(os.path.dirname(ODIR)), unread=unread,
-                            held=now["rec"] if now["held"] else "")
+                            held=now["rec"] if stopped else "")
     key = hashlib.sha256(("%s %s" % (a.id, text)).encode()).hexdigest()[:16]
     print("%s\nDECIDE: %s" % (text, desk.tell("OUTBOX", None, text, "outbox-ready-%s-%s" % (a.id, key))))
     return 0
