@@ -40,7 +40,8 @@ CLAUDE_ONLY = ("tool:Workflow", "tool:ScheduleWakeup", "tool:ReportFindings", "t
 
 # Probes: an allow list. The extras are read-only; what each CLI calls them. No entry: that CLI can't give it (yet).
 PROBE_BASE = {"claude": ("Read", "Grep", "Glob", "WebFetch")}
-PROBE_EXTRAS = {"advisor": {"claude": ()}, "web": {"claude": ("WebSearch",), "opencode": ("websearch",)}}
+PROBE_EXTRAS = {"web": {"claude": ("WebSearch",), "opencode": ("websearch",)}}
+NOT_YET = {("probe", "advisor"): "not shown to reach a probe, whose tools are an allow list"}
 
 _norm = fleet_roles.norm_server
 _TOOL = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
@@ -225,6 +226,8 @@ class _Names:
             return None
         if name == "desktop" and adding and self.role == "worker":
             return "desktop can be given only at launch: a lane that has it can't reopen"
+        if (self.role, name) in NOT_YET:
+            return "%s can't be given to a %s yet: %s" % (name, self.role, NOT_YET[self.role, name])
         if name == "all" or name in self.choices:
             return None
         if kind == "tool" and rest.lower() in self.blocked_tools():
@@ -274,8 +277,7 @@ class _Names:
             apart = () if self.role == "probe" else ("desktop", "tool:Artifact")
             return ["all"] + [n for n in apart if n in names]
         names = set(names) | {"base"} | ({"web"} if "agents" in names else set())
-        return [g for g in GROUPS + ("advisor",) if g in names] + sorted(
-            n for n in names if ":" in n)
+        return [g for g in GROUPS if g in names] + sorted(n for n in names if ":" in n)
 
 
 # ---- the sets ----------------------------------------------------------------------------------------------------
@@ -324,8 +326,6 @@ def _probe_set(r, cli, have, box, probe_servers):
         r["set"] = {"tools": _uniq(list(PROBE_BASE["claude"]) + more), "deny": []}
         r["servers"] = {s: list(probe_servers[s]) for s in box if have("mcp:" + s)}
         r["out"] = [n for n in PROBE_EXTRAS if n not in extras] + ["mcp:" + s for s in box if s not in r["servers"]]
-        if "advisor" in extras:
-            r["notes"].append("advisor: not yet shown to reach a probe, whose tools are an allow list")
     elif cli == "opencode":
         on = [k for k, v in _role_part("probe.opencode.json", "tools").items() if v is True]
         r["set"] = {"permission": {}, "tools": {k: True for k in on + more}}
@@ -363,6 +363,7 @@ def resolve(role, cli, answer, adds=(), servers=(), denied=(), probe_servers=Non
     names, notes = _Names(role, cli, servers, denied, probe_servers), []
     first = names.read(answer, False, saved, notes)
     every = names.order(first + names.read(adds, True, saved, notes))
+    notes = _uniq(notes)
     r = {"answer": first, "names": every, "out": [], "lean": True, "notes": notes, "servers": {}, "servers_off": [],
          "blocked": [], "guard": []}
 

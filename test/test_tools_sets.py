@@ -71,7 +71,7 @@ def at(doc, path):
 
 def answers(role, cli):
     """Every answer that has a chance: each name alone, all of them, and `all`."""
-    extra = ["web", "advisor", "mcp:docs"] if role == "probe" else ["skills", "agents", "web", "browser", "mcp:docs"]
+    extra = ["web", "mcp:docs"] if role == "probe" else ["skills", "agents", "web", "browser", "mcp:docs"]
     if cli == "claude" and role == "worker":
         extra += ["desktop", "tool:Workflow", "tool:ScheduleWakeup", "tool:ReportFindings", "tool:Artifact",
                   "tool:Monitor"]
@@ -407,13 +407,21 @@ class Probe(unittest.TestCase):
         r = resolve("probe", "claude", "all")
         self.assertEqual(r["set"]["tools"], self.BASE + ["WebSearch"])
         self.assertEqual((r["servers"], r["names"]), (PROBE_SERVERS, ["all"]))
-        self.assertEqual(resolve("probe", "claude", "base")["out"], ["advisor", "web", "mcp:docs"])
+        self.assertEqual(resolve("probe", "claude", "base")["out"], ["web", "mcp:docs"])
 
     def test_a_workers_names_are_refused(self):
         for n in ("skills", "agents", "browser", "desktop", "tool:Workflow", "tool:Monitor", "mcp:cdp-toolkit",
                   "mcp:fleet", "mcp:fleet-probe"):
             with self.subTest(n), self.assertRaises(ft.ToolsError):
                 resolve("probe", "claude", n)
+
+    def test_the_advisor_is_refused_until_it_is_proven(self):
+        for cli in ("claude", "opencode", "kiro"):
+            with self.subTest(cli), self.assertRaisesRegex(ft.ToolsError, "advisor can't be given to a probe yet"):
+                resolve("probe", cli, "advisor")
+        r = resolve("probe", "claude", "base,advisor", adds="advisor", saved=True)
+        self.assertEqual((r["names"], len(r["notes"])), (["base"], 1))
+        self.assertRegex(r["notes"][0], "^dropped: advisor")
 
     def test_a_probe_server_needs_a_list_of_plain_tools(self):
         for tools in (None, [], "read", ["read", 7], ["*"], ["call_tool"], ["a b"], [""]):
@@ -435,7 +443,7 @@ class Probe(unittest.TestCase):
         r = resolve("probe", "opencode", "web")["set"]
         self.assertIs(r["tools"]["websearch"], True)
         self.assertIs(r["tools"]["*"], False)
-        for cli, n in (("kiro", "web"), ("kiro", "mcp:docs"), ("opencode", "mcp:docs"), ("opencode", "advisor")):
+        for cli, n in (("kiro", "web"), ("kiro", "mcp:docs"), ("opencode", "mcp:docs")):
             with self.subTest(cli=cli, n=n), self.assertRaises(ft.NotOnThisCli):
                 resolve("probe", cli, n)
 
@@ -702,7 +710,7 @@ class Caller(CallerBase):
         for row in ([], None, "W1", dict(good, pid="999999"), dict(good, pid=True), dict(good, role=7), dict(good, pane=3)):
             with self.subTest(row=row):
                 self.roster({"W2": dict(good, name="W2"), "W1": row})
-                self.assertRegex(self.as_("human", in_a_terminal(WHO)), "^no: the roster can't be read .its row 'W1'")
+                self.assertRegex(self.as_("human", in_a_terminal(WHO)), "^no: .*damaged roster row 'W1': .*fleet forget")
         self.roster({"W1": good})
         self.assertEqual(self.as_("human", in_a_terminal(WHO)), "ok human terminal")
         p = os.path.join(self.state, "roster.json")
@@ -830,6 +838,79 @@ class Panes(CallerBase):
         # this test's own process: alive, and not above the pane's command
         got = self.in_pane(None, lambda pid, pane: {"W1": self.row("W1", "worker", os.getpid(), pane)})
         self.assertEqual(got, "no: it runs under lane W1 (role worker)")
+
+    BAD = ([], None, "W1", {"name": "W1", "role": "worker", "pid": "999999"}, {"name": "W1", "role": 7, "pane": "%999"},
+           {"name": "W1", "role": "worker", "status": ["live"]}, {"name": "W1", "role": "worker", "pane": 3},
+           {"name": "W1", "pid": "1"})
+
+    def with_route(self, more, script="ROUTE", **kw):
+        """tools_caller in ROUTE's pane, or the pane of the lane script names, beside the rows of more(pid, pane)."""
+        return self.in_pane(script, lambda pid, pane: dict(
+            {"ROUTE": dict(self.row("ROUTE", "route", pid, pane), **kw)}, **more(pid, pane)))
+
+    def test_route_passes_beside_one_damaged_row_with_a_warning(self):
+        for bad in self.BAD:
+            with self.subTest(bad=bad):
+                got = self.with_route(lambda pid, pane: {"W1": bad}).splitlines()
+                self.assertEqual(len(got), 2, got)
+                self.assertRegex("\n".join(got), "(?m)^WARN damaged roster row 'W1': .*fleet forget")
+                self.assertIn("ok route ROUTE", got)
+
+    def test_a_lost_warning_costs_route_nothing(self):
+        broken = "r, w = os.pipe(); os.close(r); os.dup2(w, 2)"
+        r = subprocess.run([sys.executable, "-c", "import os, sys; sys.path.insert(0, %r); import fleet_caller; %s; "
+                            "fleet_caller._warn('x')" % (LIB, broken)], timeout=30)
+        self.assertEqual(r.returncode, 0)
+        for what, how in {"closed": "os.close(2); sys.stderr = None", "broken": broken}.items():
+            with self.subTest(what):
+                code = WHO[2].replace("import sys;", "import os, sys; %s;" % how)
+                got = self.in_pane("ROUTE", lambda pid, pane: {
+                    "ROUTE": self.row("ROUTE", "route", pid, pane), "W1": []}, code)
+                self.assertEqual(got, "ok route ROUTE")
+
+    def test_two_damaged_rows_refuse_route_too(self):
+        self.assertRegex(self.with_route(lambda pid, pane: {"W1": [], "W2": None}), "^no: .*row 'W1', 'W2'")
+
+    def test_a_second_good_row_for_this_session_and_a_damaged_one_refuse_route(self):
+        twin = lambda pid, pane: {"R2": self.row("ROUTE", "route", pid, pane)}  # noqa: E731
+        self.assertEqual(self.with_route(twin), "ok route ROUTE")
+        self.assertRegex(self.with_route(lambda pid, pane: dict(twin(pid, pane), W1=[])), "^no: .*damaged roster row 'W1'")
+
+    def test_routes_own_damaged_row_is_refused(self):
+        for bad in ({"pid": "7"}, {"role": 7}, {"pane": 3}, {"at": 7}, {"status": []}):
+            with self.subTest(bad):
+                self.assertRegex(self.with_route(lambda pid, pane: {}, **bad), "^no: .*damaged roster row 'ROUTE'")
+
+    def test_a_damaged_row_that_may_be_this_session_refuses_route(self):
+        cases = {"a second row with its name": lambda pid, pane: {"name": "ROUTE", "role": 7},
+                 "its pane": lambda pid, pane: {"name": "W1", "role": 7, "pane": pane},
+                 "its process": lambda pid, pane: {"name": "W1", "role": "worker", "pid": str(pid)},
+                 "its process as a float": lambda pid, pane: {"name": "W1", "role": "worker", "pid": float(pid)},
+                 "its process in a list": lambda pid, pane: {"name": "W1", "role": "worker", "pid": [pid]},
+                 "its process in words": lambda pid, pane: {"name": "W1", "role": "worker", "pid": "pid %d" % pid},
+                 "its adopted process": lambda pid, pane: {"name": "W1", "role": 7, "adopted": {"pid": pid}},
+                 "a second ROUTE": lambda pid, pane: {"name": "R2", "role": "route", "pid": "7"}}
+        for what, bad in cases.items():
+            with self.subTest(what):
+                got = self.with_route(lambda pid, pane: {"X": bad(pid, pane)})
+                self.assertRegex(got, "^no: .*damaged roster row 'X'")
+
+    def test_a_worker_beside_a_damaged_row_is_never_route(self):
+        gone = "2020-01-01T00:00:00Z"
+        cases = {"its own row is good": lambda pid, pane: {"W1": self.row("W1", "worker", pid, pane), "X": []},
+                 "its own row is damaged": lambda pid, pane: {"W1": self.row("W1", "worker", str(pid), pane)},
+                 "its damaged row says route": lambda pid, pane: {"W1": self.row("W1", "route", str(pid), pane)},
+                 "a good ROUTE row elsewhere": lambda pid, pane: {
+                     "W1": self.row("W1", "worker", str(pid), pane),
+                     "ROUTE": self.row("ROUTE", "route", os.getpid(), "%999", at=gone)}}
+        forged = "import os\nos.environ.update(FLEET_ROLE='route', FLEET_NAME='ROUTE')\n" + WHO[2]
+        for what, rows in cases.items():
+            for script in ("W1", None):
+                with self.subTest(what, script=script):
+                    self.assertRegex(self.in_pane(script, rows, forged), "^no: .*damaged roster row")
+
+    def test_the_human_beside_a_damaged_row_is_refused(self):
+        self.assertRegex(self.in_pane(None, lambda pid, pane: {"W1": []}), "^no: .*damaged roster row 'W1'")
 
     def test_a_dead_adopted_desk_keeps_its_own_pane(self):
         # someone starts its CLI again by hand in the same pane: no launch script and no FLEET_ROLE to know it by

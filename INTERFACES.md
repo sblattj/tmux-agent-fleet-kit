@@ -5875,7 +5875,8 @@ Not used by any launch yet. Later parts build on these three.
 
 - `role` is `worker` or `probe`. `answer` and `adds` are a comma list or a list of names: `all`, or `base` plus `skills`,
   `agents` (brings `web`), `web`, `browser`, `desktop` (never in `adds`), `mcp:NAME`, `tool:NAME` (`Workflow`,
-  `ScheduleWakeup`, `ReportFindings`, `Artifact`, `Monitor`). A probe: `all`, or `base` plus `advisor`, `web`, `mcp:NAME`.
+  `ScheduleWakeup`, `ReportFindings`, `Artifact`, `Monitor`). A probe: `all`, or `base` plus `web`, `mcp:NAME`;
+  `advisor` is refused until it is shown live that it reaches a probe (`NOT_YET`).
   Names are exact, case included.
 - The caller passes in what the box has: `servers` (every MCP server name in that CLI's config), `denied` (what
   `mcp-deny --strict ROLE` printed), `probe_servers` (`{server: [its read-only tools]}`). The resolver reads only the
@@ -5892,7 +5893,7 @@ Not used by any launch yet. Later parts build on these three.
 |---|---|
 | `answer`, `names` | the answer in one form; the answer and the adds joined. To see if an add is new, compare `names` |
 | `out` | names for the "left out" line. A denied server is not in it |
-| `lean` | false on Kiro and agy workers: they start with everything, whatever the answer, and `out` is empty |
+| `lean` | false on Kiro and agy workers: they start with everything, whatever the answer, and `out` is empty. `fleet ls` must show it |
 | `notes` | lines for the human: what was dropped, or can't be taken away on this CLI |
 | `servers_off`, `blocked` | servers left out or denied; the denied ones alone, which no add can lift |
 | `servers` | a probe's own servers with the tools it may use |
@@ -5909,6 +5910,11 @@ Not used by any launch yet. Later parts build on these three.
 
 - `tool:Artifact` in `names` means "keep it" (`lib/fleet_artifact_tool.py`); it isn't in `all`. `desktop` isn't either: a
   lane that has it can't reopen. `desktop` and `browser` still need the checks `--needs` makes.
+- Codex has no switch for skills, so they stay in and `notes` says so. `skills` is one name, one row per CLI in the
+  tables at the top of the file; what it means may still change, so nothing else should depend on it.
+- UNPROVEN: what Codex does with `enabled = false` for a server it doesn't have. `resolve` writes it only for names in
+  `servers`; prove it before any launch writes one for another name.
+- If an add is already there is the caller's check: compare `names`.
 - The blocks are added in one last step, `_put_blocks_last`. Change nothing in the result after it.
 
 **2. `fleet roles mcp-deny --strict worker|probe`** (`fleet_roles.mcp_deny_strict(role)`, `McpDenyError`)
@@ -5916,7 +5922,7 @@ Not used by any launch yet. Later parts build on these three.
 - **Every worker and every probe start must use `--strict`,** reopens too, and refuse the start when it fails. Plain
   `mcp-deny` answers `[]` for a file it can't read. Desks keep the plain one.
 - **A `probe` line in `[mcp_deny]` does nothing until the launch uses `--strict`.** Plain `mcp-deny` and `fleet roles
-  check` still call it an unknown role.
+  check` still call it an unknown role. The launch part must make `fleet roles check` show the strict findings first.
 - Exit 0 and a JSON list; exit 1, an empty stdout and one `FILE:LINE: key K: why` line per mistake on stderr (`FILE:
   can't read: ...` for the file itself); exit 2 for any other role. No file is `[]`; a link to a missing file is an error.
 - A mistake inside `[mcp_deny]` is an error. So is anything elsewhere that could hide the table or a line of it: a broken,
@@ -5931,8 +5937,7 @@ Not used by any launch yet. Later parts build on these three.
 - It reads the process ancestry: a lane is found by its recorded process, its launch script or its pane, a parked or
   finished one whose process still runs too. A row whose process is dead keeps its pane unless the pane is newer than the
   row. ROUTE must be the live, registered (or adopted) session in its own pane.
-- What can't be told apart is refused: a roster that can't be read or has a damaged row, a pane whose id is unknown. The
+- What can't be told apart is refused: a roster that can't be read, a pane whose id is unknown. One damaged row refuses
+  everyone too, with the row's name and how to clear it, except a ROUTE that its own good row proves: that passes with a
+  `WARN` line on stderr. Two damaged rows, or one with ROUTE's name, role, pane or process, refuse ROUTE as well. The
   human needs a terminal, with none of the kit's timers, web servers or info pane above it.
-- An accident guard, not a sandbox. These pass as the human: a CLI they started by hand outside the fleet, any other
-  script run in a terminal, a new tmux window a lane opens itself, and a lane that points `FLEET_STATE` at another
-  directory and has no `FLEET_ROLE` in its launch settings (a kit launch always sets it).

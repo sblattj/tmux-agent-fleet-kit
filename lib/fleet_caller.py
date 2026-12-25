@@ -452,14 +452,15 @@ def _answer_caller():
 # ---- who may choose or add a lane's tools ----------------------------------------------------------------------
 #
 # ROUTE, or the human in their own shell, a pane of the fleet's tmux server included. Stricter than the answer rule:
-# what can't be told apart is refused, never called the human. Two differences from the rules above:
+# what can't be told apart is refused, never called the human. The differences from the rules above:
 #   - a parked or finished row still names its lane while the lane's old process runs (_live_lanes skips those rows);
-#   - the human's shell has a terminal and none of the kit's servers, panes or timers above it.
-# The same limits as the outbox rule: it guards against accidents, it is not a sandbox. A coding CLI the human started
-# themselves, outside the fleet, passes as the human.
+#   - the human's shell has a terminal and none of the kit's servers, panes or timers above it;
+#   - a damaged roster row refuses everyone but a ROUTE that its own good row proves, so ROUTE can still mend it.
+# The same limits as the outbox rule.
 
 def tools_caller():
-    """("route", its lane name) or ("human", "terminal" or "fleet-pane"); NotAllowed for anyone else."""
+    """("route", its lane name) or ("human", "terminal" or "fleet-pane"); NotAllowed for anyone else. A WARN line on
+    stderr when ROUTE passes beside a damaged roster row."""
     try:
         return _tools_caller()
     except (OSError, subprocess.SubprocessError) as e:
@@ -483,8 +484,8 @@ def _kit_program(argv):
 
 
 def _all_lanes():
-    """[(name, row)] of every roster row, whatever its status, two rows with one name included. No roster yet is no
-    lanes. One that can't be read raises, and so does a damaged row: it may be this very lane's."""
+    """([(name, row)], [(key, row)]): every good roster row, whatever its status, two with one name included, and every
+    damaged one. No roster yet is no lanes. One that can't be read raises."""
     p = os.path.join(state_dir(), "roster.json")
     try:
         with open(p) as f:
@@ -493,17 +494,44 @@ def _all_lanes():
         if os.path.islink(p):
             raise NotAllowed("the roster can't be read (a link to a file that is gone), so it can't be told which lane "
                              "this is")
-        return []
+        return [], []
     except (ValueError, RecursionError) as e:
         raise NotAllowed("the roster can't be read (%s), so it can't be told which lane this is" % e)
     if not isinstance(roster, dict):
         raise NotAllowed("the roster can't be read, so it can't be told which lane this is")
+    good, damaged = [], []
     for name, e in roster.items():
         if not isinstance(e, dict) or type(e.get("pid")) not in (int, type(None)) or not all(
                 isinstance(e.get(k), (str, type(None))) for k in ("name", "role", "status", "pane", "at")):
-            raise NotAllowed("the roster can't be read (its row %s is damaged), so it can't be told which lane this is"
-                             % ascii(name))
-    return [(e.get("name") or name, e) for name, e in roster.items()]
+            damaged.append((name, e))
+        else:
+            good.append((e.get("name") or name, e))
+    return good, damaged
+
+
+def _damaged_text(damaged):
+    names = ", ".join(ascii(n) for n, _ in damaged)
+    return "damaged roster row %s: look at it in %s, then mend it there, or archive it with `fleet forget NAME`" % (
+        names, os.path.join(state_dir(), "roster.json"))
+
+
+def _may_be_this_session(key, row, route, pane_id, chain):
+    """Does anything left in a damaged row point at this ROUTE session: its name, its pane or a process above it?"""
+    row = row if isinstance(row, dict) else {}
+    # any whole number in a damaged pid counts: "123", 123.0, [123]. Not pid 1, which is above everyone
+    pids = {int(n) for n in re.findall(r"\d{1,12}", str([row.get("pid"), row.get("adopted")]), re.ASCII)} - {0, 1}
+    return route in (key, row.get("name")) or str(row.get("role")).lower() == "route" \
+        or (pane_id is not None and row.get("pane") == pane_id) or bool(pids & set(chain))
+
+
+def _warn(text):
+    """One line on stderr. A closed or broken stderr loses it: never the caller's answer, never its stdout. Not with
+    print: what a broken stderr leaves in the buffer makes Python exit 120."""
+    try:
+        if sys.stderr:
+            os.write(sys.stderr.fileno(), ("WARN %s\n" % text).encode("utf-8", "replace"))
+    except (OSError, ValueError):
+        pass
 
 
 def _is_row_process(pid, entry):
@@ -565,12 +593,14 @@ def _tools_caller():
                             not in ("tmux", "tmux:")) if k), None)
     if kit:
         raise NotAllowed("it runs under %s, not in the human's own shell" % kit)
-    lanes = _all_lanes()
+    lanes, damaged = _all_lanes()
     server, pane = _tmux_server(chain, table), _pane_proc(chain, table)
     pane_id = _pane_id(pane, server) if pane else None
     scripts = {p: _launch_script_lane(commands[p][1]) for p in chain if p in commands}
     script_lane = next((n for n in scripts.values() if n), None)
-    fleet_servers = _fleet_servers(_live_lanes(table)[0], table)
+    # from the good rows: _live_lanes can't take a damaged one
+    fleet_servers = _fleet_servers([e["pid"] for _, e in lanes if e.get("status") not in GONE
+                                    and (e.get("pid") or 0) > 1 and e["pid"] in table], table)
     in_fleet = bool(server) and server in fleet_servers
     # every lane the ancestry shows, by its process, its launch script or its pane: one that isn't ROUTE is enough
     found = []  # (name, row, the row's process above the caller or None)
@@ -586,6 +616,11 @@ def _tools_caller():
     if pane and (in_fleet or not fleet_servers):
         if pane_id is None and lanes:
             raise NotAllowed("its tmux pane can't be told, so it can't be told which lane this is")
+    # a damaged row may be the caller's own, so it refuses everyone but the ROUTE its own good row proves
+    if damaged and (len(damaged) > 1 or len(found) != 1
+                    or not _is_route(*found[0], pane_id, script_lane, chain, table)
+                    or _may_be_this_session(*damaged[0], found[0][0], pane_id, chain)):
+        raise NotAllowed("it can't be told which lane this is. " + _damaged_text(damaged))
     for name, entry, pid in found:
         if not _is_route(name, entry, pid, pane_id, script_lane, chain, table):
             role = str(entry.get("role") or "none").lower()
@@ -604,6 +639,8 @@ def _tools_caller():
     if any(side.strip("'\";") for text in envs.values() for side in ENV_SIDE.findall(text)):
         raise NotAllowed("it runs under a side run")
     if found:
+        if damaged:
+            _warn(_damaged_text(damaged))
         return "route", found[0][0]
     if not any(commands[p][0] for p in chain if p in commands):
         raise NotAllowed("it has no terminal, so it is a script or an app, not the human's own shell")
