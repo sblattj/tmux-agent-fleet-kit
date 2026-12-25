@@ -106,8 +106,13 @@ class Locks(unittest.TestCase):
         pid = self.holder("/x/bin/fleet", "launch", "D1", "--needs", "desktop")
         self.lock_dir(lock, pid)
         self.assertIn("FAIL lock held by pid %d" % pid, self.run_(*check)[1])
-        self.lock_dir(lock, self.holder("another", "program"))
-        self.assertIn("OK lock stale", self.run_(*check)[1])
+        pid = self.holder("/x/bin/tafk", "launch", "D1", "--needs", "desktop")  # the kit's other name
+        self.lock_dir(lock, pid)
+        self.assertIn("FAIL lock held by pid %d" % pid, self.run_(*check)[1])
+        # the later program can be a lane's own pane process
+        for words in (("another", "program"), (os.path.join(self.state, "launch", "WORKER.sh"),)):
+            self.lock_dir(lock, self.holder(*words))
+            self.assertIn("OK lock stale", self.run_(*check)[1])
 
     def test_release_gate(self):
         repo = os.path.join(self.tmp, "repo")
@@ -180,6 +185,39 @@ rm() {
         self.lock_dir(os.path.join(self.state, "locks", "x"), self.holder("another", "program"))
         self.assertEqual(1, len(self.both(
             'if dir_lock_take "$STATE/locks/x" "*take.sh*" 30 >/dev/null; then echo $$ > "$STATE/locks/x/pid"; : > "$T/$side.took"; fi', self.REST)))
+
+    def test_the_holder_lets_go_while_it_is_judged(self):
+        """A third one finds the lock free then. The one that judged the old holder must not remove the third one's lock."""
+        holder = self.holder("the", "holder")
+        lock = os.path.join(self.state, "locks", "x")
+        self.lock_dir(lock, holder)
+        script = os.path.join(self.tmp, "take.sh")
+        with open(script, "w") as f:
+            f.write("""set -u
+. "$ROOT/lib/fleet_stale_lock.sh"
+side=$1
+ps() {
+  if [ "$side" = first ] && [ ! -e "$T/once" ]; then
+    : > "$T/once"
+    command rm -rf "${LOCK:?}"; kill "$HOLDER"
+    bash "$0" second 9>&- >/dev/null 2>&1 &
+    i=0; while [ ! -e "$T/second.over" ] && [ "$i" -lt 15 ]; do sleep 0.1; i=$((i+1)); done
+  fi
+  command ps "$@"
+}
+if dir_lock_take "$LOCK" "*take.sh*" 30 >/dev/null; then echo $$ > "$LOCK/pid"; : > "$T/$side.took"; fi
+: > "$T/$side.over"
+%s
+: > "$T/$side.end"
+""" % self.REST)
+        rc, out = self.run_("bash", script, "first", T=self.tmp, ROOT=ROOT, LOCK=lock, HOLDER=str(holder))
+        self.assertEqual(0, rc, out)
+        for _ in range(400):
+            if os.path.exists(os.path.join(self.tmp, "second.end")):
+                break
+            time.sleep(0.1)
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "second.over")), "control: the second one ran")
+        self.assertEqual(1, len([n for n in ("first", "second") if os.path.exists(os.path.join(self.tmp, n + ".took"))]))
 
 
 if __name__ == "__main__":

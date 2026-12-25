@@ -2450,9 +2450,11 @@ def _paste_lost(pane, lane, age):
     except (OSError, ValueError):
         return False
     e = load_roster().get(lane) or {}
+    wb, me = _wake_box()
     return (isinstance(hold, dict) and hold.get("young") is True and hold.get("lane") == lane
             and age >= _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX)
-            and e.get("cli") == "claude" and claude_at_prompt(e.get("session_id")))
+            and e.get("cli") == "claude" and claude_at_prompt(e.get("session_id"))
+            and wb.inserting(me, pane))  # the keys that take an unseen first one out only move in vim NORMAL mode
 
 
 def _set_inflight(pane, on, lane=None, again=False):
@@ -2793,6 +2795,9 @@ def _wraps(pane, note):
     return (cols, rows) if "\n" in note or sum(c[2] for c in screen_cells(note)) > cols - 6 else None
 
 
+NONE_TYPED = "nothing was typed: "
+
+
 def _type_long(pane, note, size, still, brief=False):
     """Issue #1001: a wake of more than one row into an empty Claude box, under the pane lock. input_text reads at
     most 9 rows and stops at a blank one, so such a text read as empty, got no Enter and stayed in the box. It goes the
@@ -2805,20 +2810,29 @@ def _type_long(pane, note, size, still, brief=False):
     me = types.SimpleNamespace(**globals())  # this module, under whatever name it was loaded
     late = 0 if brief else max(_env_float("FLEET_WAKE_ECHO_WAIT", ECHO_WAIT),
                                _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX))
+    went = []  # what became of each piece
+
+    def piece(part):
+        went.append(_deliver_text(pane, part, True))
+        return went[-1]
     try:
-        fcb.send(lambda *a: _run(_tmux_argv(*a)), me, pane, pane, note, True, size,
-                 lambda part: _deliver_text(pane, part, True), vim=True, still=still, late=late)
+        fcb.send(lambda *a: _run(_tmux_argv(*a)), me, pane, pane, note, True, size, piece, vim=True, still=still, late=late)
     except fcb.Skipped as e:
         log("type_wake %s: skipped before Enter (%s)" % (pane, e))
         return True, "skipped (no longer needed before Enter): %s" % e
     except fcb.MaybeSent as e:
         log("type_wake %s: %s" % (pane, e))
         return False, str(e)
-    except fcb.Undrawn as e:  # "in flight" as for a short text: fleet_stopped counts it, so it is not pasted twice
+    except fcb.Undrawn as e:
+        if went and not any(ok or detail.startswith("timeout") for ok, detail in went):
+            return False, NONE_TYPED + went[-1][1]
+        # "in flight" as for a short text: fleet_stopped counts it, so it is not pasted twice
         log("type_wake %s: in flight: %s" % (pane, e))
         return None, "in flight: %s" % e
     except fcb.NotSent as e:  # no Enter, so nothing went out: None, the callers try again and don't count it as a wake
         log("type_wake %s: %s" % (pane, e))
+        if not e.left:
+            _set_inflight(pane, False)  # the box was read back without it
         return None, str(e)
     return True, "ok"
 
@@ -2887,7 +2901,15 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
     if again:
         log("type_wake %s: %s had only just started when the pointer from %ds ago was typed, and sits at an empty prompt; "
             "typing it once more" % (pane, lane, age))
+        try:
+            with open(_inflight_path(pane)) as f:
+                first = f.read()
+        except OSError:
+            return None, "the pointer in flight into %s was settled meanwhile" % pane
         _set_inflight(pane, True, lane, again=True)  # before the paste: whatever happens now, no third one
+        # if the box did take the first one and only did not draw it, these take it out: never two in one message. C-k would
+        # clear one drawn row of a pointer that wraps
+        _run(_tmux_argv("send-keys", "-t", pane, "-N", str(len(note) + 64), "BSpace"))
     size = _wraps(pane, note) if cli == "claude" else None
     if size and is_ptr and len(note) <= (size[0] - 6) * max(3, size[1] // 2 - 5):
         size = None  # the box shows all of it: one paste, read back whole
@@ -2895,6 +2917,8 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
         res = _type_long(pane, note, size, still, brief)
         if is_ptr and res[0] is None and res[1].startswith("in flight"):
             _set_inflight(pane, True, lane, again)
+        elif again and res[1].startswith(NONE_TYPED):
+            _atomic_write(_inflight_path(pane), first)  # as below
         return res
     paste = cli == "claude"
     if cli is None:
@@ -2905,6 +2929,9 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
     for attempt in range(1, tries + 1):
         ok, detail = _deliver_text(pane, note, paste)
         if not ok:
+            # nothing was typed, so the one more time is still to come, after another INFLIGHT_MAX; a timeout says less
+            if again and not detail.startswith("timeout"):
+                _atomic_write(_inflight_path(pane), first)
             return False, detail
         # race guard: Enter only once the input reads exactly the text; a human key in between means no Enter
         # a pointer has a waker to finish it; other text (the park step's /compact) has nobody else, so it waits longer
@@ -2942,6 +2969,8 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None, brief=False):
         busy, why = pane_busy(pane)
         if busy:
             return None, why
+    if again:
+        _set_inflight(pane, False)  # the box was read back empty
     log("type_wake %s: %d attempts left fragments; input cleared, the message waits in the inbox" % (pane, tries))
     return False, ("the input ate part of the pointer %d times (last read %r); input cleared, Enter not sent, the"
                    " message waits in the inbox" % (tries, (got or "")[:80]))
@@ -3104,8 +3133,9 @@ def deferrals_skip(began):
             continue
         since = datetime.datetime.fromtimestamp(time.time() - max(0, began - _iso_epoch(rec["since"])), datetime.timezone.utc)
         since = since.strftime("%Y-%m-%dT%H:%M:%SZ")
-        if rec.get("alerted") == rec["since"]:
-            rec["alerted"] = since
+        for mark in ("alerted", "gaveUp"):
+            if rec.get(mark) == rec["since"]:
+                rec[mark] = since
         rec["since"] = since
         try:
             _atomic_write(_deferred_path(to), json.dumps(rec) + "\n")
@@ -3178,8 +3208,9 @@ def _first_waiting(to, entry=None):
     return next((rec for rec in _waiting(to, after=sent) if rec), {})
 
 
-def warn_deferred(to, what, advice):
-    """One line to ROUTE per deferral of `to`'s wake, whoever gets here first (its waker at the limit, or fleet tick)."""
+def warn_deferred(to, what, advice, gave_up=False):
+    """One line to ROUTE per deferral of `to`'s wake, whoever gets here first (its waker at the limit, or fleet tick).
+    gave_up: its waker stops trying now, so fleet tick starts no other one for this deferral."""
     route = live_name(os.environ.get("FLEET_ROUTE", "ROUTE"))
     if route == to:
         return False
@@ -3188,14 +3219,20 @@ def warn_deferred(to, what, advice):
     with open(path, "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         rec = _deferred(to)
-        if not rec or rec.get("alerted") == rec["since"]:
+        if not rec:
             return False
-        rec["alerted"] = rec["since"]
+        told, rec["alerted"] = rec.get("alerted") == rec["since"], rec["since"]
+        if told and not gave_up:
+            return False
+        if gave_up:
+            rec["gaveUp"] = rec["since"]
         try:
             _atomic_write(_deferred_path(to), json.dumps(rec) + "\n")
         except OSError as e:
             log("warn_deferred %s: %s" % (to, e))
             return False  # not latched: better said by a later tick than said every tick
+        if told:
+            return False
     deliver("fleet", route, "WAKE-DEFERRED %s (message %s); the lane has not seen these messages. %s" % (
         what, _first_waiting(to).get("id") or "?", advice))
     return True
@@ -3248,7 +3285,8 @@ def deferred_wake_tick():
             clear_deferred(to)
             continue
         age = time.time() - since
-        if rec.get("alerted") != rec["since"] and age < _env_float("FLEET_WAKE_DEFER_MAX", DEFER_MAX):
+        # the warning alone ends no waker's job
+        if rec.get("gaveUp") != rec["since"] and age < _env_float("FLEET_WAKE_DEFER_MAX", DEFER_MAX):
             # issue #1060: the waker dies with its sender's job on some systems (a systemd unit); this one has the fleet's env
             if not _waker_running(to) and not hold_reason(to, entry):
                 spawn_waker(to)
@@ -3514,7 +3552,7 @@ def wake_later(to):
                 if need:
                     notice(to, entry, frm, need, why)
                     if refused and warn_deferred(to, "%s has %d unread and could not be woken in %ds and %d tries (%s)" % (
-                            to, need, time.time() - start, tries, why), REFUSED_ADVICE):
+                            to, need, time.time() - start, tries, why), REFUSED_ADVICE, gave_up=True):
                         log("wake-later %s: gave up, ROUTE told" % to)
                 # a line that came while ROUTE was told, or whose native grace still runs: its own waker left it to this one
                 while needed(to)[1] and _newest_waiting(to, entry) <= seen:

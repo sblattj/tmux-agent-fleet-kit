@@ -1250,7 +1250,7 @@ that failed) goes the same way (#1060): `wake/<to>.deferred` gets `refused: true
 again on each try. While the lane is parked, done or held it types nothing and looks again until the limit. It also ends
 after `FLEET_WAKE_TRIES` tries. A newer line that needs a wake starts the time and the tries over. At the first limit
 ROUTE gets one `WAKE-DEFERRED` line naming the lane and the message id (never about ROUTE itself). `fleet tick` starts
-a waker again for a `refused` marker whose waker died with its job. A desk that never gets typed keys gets no waker.
+a waker again for a marker whose waker died with its job, until a waker gave up on it (`gaveUp`). A desk that never gets typed keys gets no waker.
 A codex, OpenCode or ACP wake types nothing, so it has no pane lock. Its senders share a flock on
 `wake/.<to>.channel.lock` and the waker needs it alone (issue #1060): the waker never sends while a sender is at it, and a
 sender (which waits up to 20 s for it) sends nothing when its line is already read or woken for, `wake(..., line)`. A waker

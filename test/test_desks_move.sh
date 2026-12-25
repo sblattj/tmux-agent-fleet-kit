@@ -16,6 +16,7 @@ export FLEET_TMUX_SESSION=dmvs
 export FLEET_STATE=$T/state
 export FLEET_CLAUDE_HOME=$T/claude
 export FLEET_SIDE_WATCH_SPAWN=0
+export FLEET_SCHEDULE_SPAWN=0  # its tick, every 2 minutes, may start the relay agent of (7) before the move does
 export FLEET_CDP_URL=http://127.0.0.1:1
 export CDP_ARTIFACT_DIR=$T/cdp
 export FLEET_STOP_WAIT=0  # every stop here ends a stub CLI as a leftover pid after the grace: skip the idle grace (#290)

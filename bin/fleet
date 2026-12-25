@@ -1266,7 +1266,7 @@ record_last_working() { # name -> after a proved launch: the row's cli, session 
 # returns 1 on FAIL. Nothing here reads the TCC database, runs tccutil or opens a System Settings pane.
 DESKTOP_MIN_CLAUDE=2.1.353  # hook "onFailure": "block" (the gate's fail-closed setting) is in this build; older ones unverified
 DESKTOP_LOCK= DESKTOP_LOCK_PID=
-DESKTOP_LOCK_CMD='*fleet*launch*'  # only fleet launch takes it
+DESKTOP_LOCK_CMD='* launch *'  # only a launch takes it, under any name of bin/fleet; a lane's own state/launch/NAME.sh is none
 . "$FLEET_MOVE_LIB/fleet_stale_lock.sh"
 desktop_lock_dir() { printf '%s\n' "$STATE/desktop/.lock"; }
 desktop_lock_release() { # only the process that took the lock, once

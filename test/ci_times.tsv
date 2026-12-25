@@ -533,7 +533,7 @@ test_update_refreshes_copies.sh	38.1
 test_update_socket_note.py	0.3
 test_update_to.sh	39.4
 test_wake_low_pane.py	117.0
-test_wake_pointer_pileup.py	16.0
+test_wake_pointer_pileup.py	40.0
 test_wake_splice.py	40.0
 test_watch.py	30.9
 test_watch_active.py	0.3
@@ -689,3 +689,5 @@ test_display_defaults.py	75.0
 test_fleet_sleep.py	780.0
 test_fleet_wake_fails.py	60.0
 test_keep_warm.py	90.0
+test_stale_locks.py	10.0
+test_move_rollback_truth.sh	280.0

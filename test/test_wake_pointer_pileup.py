@@ -58,6 +58,7 @@ class WakePointerPileupTest(unittest.TestCase):
         self.env = {"FLEET_STATE": self.state, "FLEET_TMUX_SOCKET": self.sock, "FLEET_NAME": "alpha",
                     "FLEET_DECIDE": "DECISIONS", "FLEET_ROUTE": "ORCHESTRATOR",
                     "FLEET_CLAUDE_JSON": os.path.join(self.tmp, "claude.json"),
+                    "FLEET_CLAUDE_SETTINGS": os.path.join(self.tmp, "claude.json"),  # not the settings of whoever runs this
                     "FLEET_CLAUDE_HOME": os.path.join(self.tmp, "claude"),
                     # short clocks: the old in-flight hold (1 s) runs out several times while the box is hidden
                     "FLEET_WAKE_DEFER_MAX": "8", "FLEET_WAKE_BACKOFF": "0.2", "FLEET_WAKE_QUIET": "0",
@@ -65,6 +66,8 @@ class WakePointerPileupTest(unittest.TestCase):
                     "FLEET_NATIVE_GRACE": "120", "CLAUDECODE": "", "FLEET_WAKE_SPAWN": "1"}
         self._saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
+        with open(self.env["FLEET_CLAUDE_JSON"], "w") as f:
+            json.dump({"editorMode": "normal"}, f)
         guard_own_tmux(self.sock, None, [self.tmp])  # #913: TERM, HUP, INT or exit stops the server, removes the dir
         self.addCleanup(kill_own_tmux, self.sock)  # registered before the server starts, so setUp failures reap too
         subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "w", "-x", "160",
@@ -247,6 +250,69 @@ class WakePointerPileupTest(unittest.TestCase):
         time.sleep(3.0)  # the new one stays unseen too: several holds of 1 s run out
         self.assertEqual(len(self.lines("PASTE")), 2, "it is typed once more, not every time a hold runs out")
 
+    def test_a_pointer_the_box_held_unseen_is_not_doubled_by_the_second_one(self):
+        self.says("idle")
+        self.hide()
+        mesh.deliver("alpha", "cl", "first")
+        self.assertTrue(_wait(lambda: len(self.lines("PASTE")) > 1, timeout=9), "control: it is typed once more")
+        time.sleep(0.5)
+        self.show()
+        self.assertTrue(_wait(lambda: self.lines("SUBMIT")), "control: the box went in")
+        self.assertEqual(self.lines("SUBMIT")[0].count("[fleet] message"), 1, self.lines("SUBMIT"))
+
+    def test_a_second_typing_that_tmux_refuses_is_still_to_come(self):
+        self.says("idle")
+        self.lost_paste()
+        self.stop_wakers()
+        time.sleep(1.2)
+        real, mesh._deliver_text = mesh._deliver_text, lambda *a: (False, "tmux said no")
+        self.addCleanup(setattr, mesh, "_deliver_text", real)
+        note = POINTER
+        res = mesh.type_wake(self.pane, note, "claude", still=lambda: True, lane="cl")
+        self.assertEqual(res, (False, "tmux said no"), "control: the second typing was tried")
+        mesh._deliver_text = real
+        time.sleep(1.2)  # another hold runs out
+        mesh.type_wake(self.pane, note, "claude", still=lambda: True, lane="cl")
+        self.assertTrue(_wait(lambda: len(self.lines("PASTE")) == 2, timeout=3), "a pointer that was never typed keeps the next one out")
+
+    def test_a_second_typing_that_may_have_landed_is_not_typed_a_third_time(self):
+        self.says("idle")
+        self.lost_paste()
+        self.stop_wakers()
+        time.sleep(1.2)
+        real, mesh._deliver_text = mesh._deliver_text, lambda *a: (False, "timeout after 15s")
+        self.addCleanup(setattr, mesh, "_deliver_text", real)
+        res = mesh.type_wake(self.pane, POINTER, "claude", still=lambda: True, lane="cl")
+        self.assertEqual(res[0], False, "control: the second typing was tried: %r" % (res,))
+        mesh._deliver_text = real
+        time.sleep(1.2)
+        mesh.type_wake(self.pane, POINTER, "claude", still=lambda: True, lane="cl")
+        time.sleep(0.5)
+        self.assertEqual(len(self.lines("PASTE")), 1)
+
+    def test_a_dead_waker_is_replaced_after_the_warning_too(self):
+        self.says("busy")
+        self.hide()
+        mesh.deliver("alpha", "cl", "first")
+        self.stop_wakers()
+        mesh.note_deferred("cl", "busy")
+        with open(mesh._deferred_path("cl")) as f:
+            rec = json.load(f)
+        rec["since"] = rec["alerted"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 480))
+        os.environ["FLEET_WAKE_DEFER_MAX"] = "900"  # setUp's cleanup puts the environment back
+        got, real = [], mesh.spawn_waker
+        mesh.spawn_waker = lambda to, *a, **k: got.append(to)
+        self.addCleanup(setattr, mesh, "spawn_waker", real)
+        for refused in (False, True):
+            rec["refused"] = refused
+            with open(mesh._deferred_path("cl"), "w") as f:
+                json.dump(rec, f)
+            mesh.deferred_wake_tick()
+        self.assertEqual(got, ["cl", "cl"])
+        self.assertFalse(mesh.warn_deferred("cl", "x", "y", gave_up=True), "ROUTE was told before")
+        mesh.deferred_wake_tick()
+        self.assertEqual(got, ["cl", "cl"], "its waker gave up")
+
     def test_a_pointer_that_may_still_sit_in_a_busy_lane_is_not_typed_again(self):
         self.says("busy")
         self.lost_paste()
@@ -260,6 +326,77 @@ class WakePointerPileupTest(unittest.TestCase):
         self.lost_paste()
         time.sleep(3.0)
         self.assertEqual(len(self.lines("PASTE")), 1)
+
+
+@unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+class NarrowBoxTest(WakePointerPileupTest):
+    """The same pane 80 columns wide, where a pointer wraps: test/stubs/claude-low-box clears one drawn row per C-k."""
+    mode = "insert"
+
+    def lane_cmd(self):
+        script = os.path.join(self.state, "launch", "cl.sh")
+        os.makedirs(os.path.dirname(script), exist_ok=True)
+        with open(script, "w") as f:
+            f.write("exec env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 python3 '%s' '%s' '%s' '%s'\n"
+                    % (os.path.join(ROOT, "test", "stubs", "claude-low-box"), self.log, self.mode, self.hidden))
+        return "bash '%s'" % script
+
+    def lines(self, kind):
+        with open(self.log) as f:
+            rows = [ln.rstrip("\n").split(" ", 1)[1] for ln in f if " " in ln]
+        return [r[len(kind) + 1:] for r in rows if r.startswith(kind + ":")]
+
+    def narrow(self):
+        path = os.path.join(self.state, "roster.json")
+        with open(path) as f:
+            row = json.load(f)
+        row["cl"]["mesh"] = {}
+        with open(path, "w") as f:
+            json.dump(row, f)
+        self.tm("resize-window", "-t", "w", "-x", "80", "-y", "30")
+        time.sleep(0.4)
+        self.says("idle")
+        self.hide()
+
+    def test_a_wrapped_pointer_the_box_held_unseen_is_taken_out_whole(self):
+        os.environ["FLEET_WAKE_DEFER_MAX"] = "60"
+        self.narrow()
+        mesh.deliver("alpha", "cl", "first")
+        self.assertTrue(_wait(lambda: len(self.lines("PASTE")) > 1, timeout=9), "control: it is typed once more")
+        self.show()
+        self.assertTrue(_wait(lambda: self.lines("SUBMIT"), timeout=15), "a piece of the first one keeps every wake out:\n"
+                        + self.tm("capture-pane", "-p", "-t", self.pane))
+        self.assertEqual(self.lines("SUBMIT")[0].count("[fleet]"), 1, self.lines("SUBMIT"))
+
+    def test_a_long_second_typing_that_tmux_refuses_is_still_to_come(self):
+        self.narrow()
+        note = POINTER.replace("alpha", "alpha" * 160)  # over half the screen: typed in pieces
+        self.assertTrue(mesh._POINTER.match(mesh._squash(note)), "control: the kit's own pointer")
+        mesh._set_inflight(self.pane, True, "cl")
+        with open(mesh._inflight_path(self.pane)) as f:
+            self.assertTrue(json.load(f).get("young"), "control: a hold of a young lane")
+        time.sleep(1.2)
+        real, mesh._deliver_text = mesh._deliver_text, lambda *a: (False, "tmux said no")
+        self.addCleanup(setattr, mesh, "_deliver_text", real)
+        res = mesh.type_wake(self.pane, note, "claude", still=lambda: True, lane="cl")
+        self.assertEqual(res, (False, "nothing was typed: tmux said no"))
+        with open(mesh._inflight_path(self.pane)) as f:
+            self.assertTrue(json.load(f).get("young"), "a pointer that was never typed keeps the next one out")
+
+    def test_a_pointer_is_not_typed_again_where_it_can_not_be_taken_out(self):
+        with open(self.env["FLEET_CLAUDE_JSON"], "w") as f:
+            json.dump({"editorMode": "vim"}, f)
+        self.assertTrue(mesh._claude_vim(), "control: vim mode")
+        self.narrow()
+        mesh.deliver("alpha", "cl", "first")
+        self.assertTrue(_wait(lambda: self.lines("PASTE"), timeout=5), "control: a pointer was pasted")
+        time.sleep(3.0)
+        self.assertEqual(len(self.lines("PASTE")), 1)
+
+
+for _name in dir(WakePointerPileupTest):  # those run once, in their own class
+    if _name.startswith("test_"):
+        setattr(NarrowBoxTest, _name, None)
 
 
 if __name__ == "__main__":

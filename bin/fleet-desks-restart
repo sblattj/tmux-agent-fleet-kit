@@ -519,12 +519,32 @@ came_back() { # desks up's output, its exit code -> 0 when it says DESK is back 
   grep -q "^OK $desk cli=" "$1" 2>/dev/null && return 0
   [ "$2" = 0 ] && grep -q "^$desk already live (pane " "$1" 2>/dev/null && [ "$(roster_get "$desk" launchPending)" != true ]
 }
+own_status() { # pane sid -> the status Claude Code gives the session, from a file whose process runs in that pane. A file
+  # left by a crash says nothing, also when another program has its number now
+  local f got p i root
+  root=$(tm display-message -p -t "$1" '#{pane_pid}' 2>/dev/null) && [ -n "$root" ] || return 0
+  for f in "$CHOME"/sessions/*.json; do
+    [ -f "$f" ] || continue
+    got=$(jq -r --arg s "$2" 'select(.sessionId == $s) | "\(.pid // "") \(.status // "")"' "$f" 2>/dev/null || true)
+    p=${got%% *}; i=0
+    while [ "${p:-0}" -gt 1 ] 2>/dev/null && [ "$i" -lt 30 ]; do
+      [ "$p" != "$root" ] || { printf '%s' "${got#* }"; return 0; }
+      p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ' || true); i=$((i+1))
+    done
+  done
+}
 not_confirmed() { # pane sid -> 0 and prints why when DESK's start was never confirmed and its pane does not work now either
-  local st why
+  local why
   [ "$(roster_get "$desk" launchPending)" = true ] || return 1
   case $(roster_get "$desk" cli) in ''|claude)
-    st=$(claude_status "$2")
-    [ -n "$st" ] || { echo "Claude Code has not registered session $2"; return 0; } ;;
+    case $(own_status "$1" "$2") in
+      '') echo "Claude Code has not registered session $2"; return 0 ;;
+      busy|idle|shell)  # a turn or half-typed text is no reason to doubt it, and ROUTE always runs its own command here
+        # the dialog is only read: no key is pressed in it from here
+        tm capture-pane -p -t "$1" 2>/dev/null | grep -qF 'Resume full session as-is' \
+          && FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_resume_dialog.py" shows "$1" >/dev/null 2>&1 || return 1
+        echo "it sits at $RESUME_DLG"; return 0 ;;
+    esac ;;
   esac
   why=$(idle_now "$1" "$2") && return 1  # at its own empty prompt: it works, however its launch proof ended
   echo "$why"
@@ -884,6 +904,7 @@ recover_move() { # issue #660: finish or undo a move whose runner stopped half w
       python3 "$MOVE_PY" drop "$desk"; msg="the move never took effect: $desk is on its old session $fsid ($fcli); dropped the move record"
     elif [ "$ncli" = "$tcli" ] && { [ "$mode" = cli ] || [ "$nsid" = "$tsid" ]; }; then
       python3 "$MOVE_PY" finish "$desk"; msg="finished the interrupted move: $fcli -> $ncli, session $fsid -> $nsid"
+      [ "$(roster_get "$desk" launchPending)" != true ] || msg="$msg; its start was never confirmed, but it works now"
     else
       move_unlock; die "$desk is live on $ncli session $nsid, which is neither side of the move in $MREC: look at it (fleet attach $desk)"
     fi

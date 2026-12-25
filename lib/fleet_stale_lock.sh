@@ -30,9 +30,9 @@ dir_lock_held() { # dir glob grace -> 0 and the holder's pid when it is held; "s
 }
 
 dir_lock_take() { # dir glob grace -> 0 when taken (the caller writes dir/pid); else 1 and who holds it, as above
-  ! mkdir "$1" 2>/dev/null || return 0
   (
     stale_lock_alone 9 || { printf 'another start'; exit 1; }
+    ! mkdir "$1" 2>/dev/null || exit 0  # in here too: outside, a new holder could take it between the judging and the rm below
     ! dir_lock_held "$1" "$2" "$3" || exit 1
     rm -rf "${1:?}"
     mkdir "$1" 2>/dev/null || { printf 'another start'; exit 1; }
