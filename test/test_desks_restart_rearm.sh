@@ -40,6 +40,7 @@ FAILS=0
 t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILS=$((FAILS+1)); return 1; fi; }
 eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2', got '$3')"; FAILS=$((FAILS+1)); fi; }
 has() { printf '%s' "$1" | grep -qF -- "$2"; }
+hasnt() { ! has "$@"; }
 until_ok() { local n=$1; shift; while [ "$n" -gt 0 ]; do "$@" >/dev/null 2>&1 && return 0; sleep 0.25; n=$((n-1)); done; return 1; }
 alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
 
@@ -115,6 +116,11 @@ if [ -f "$LIB" ]; then
   out2=$(python3 "$LIB" live --transcript "$T/unit.jsonl"); rc=$?
   t "bg_tasks: without --since the older pane's Monitor counts" has "$out2" bold0001
   printf '%s' "$out" | jq '{tasks:.}' > "$T/unit.spec.json"
+  mkdir -p "$T/withsub/subagents"; cp "$T/unit.jsonl" "$T/withsub.jsonl"; fixture "$T/withsub/subagents/agent-a1.jsonl" "$s0"
+  sed -i.bak 's/bsh00002/bsubcmd1/g; s/blive001/bsubmon1/g; s/sleep 100/sleep 200/g' "$T/withsub/subagents/agent-a1.jsonl"
+  out3=$(python3 "$LIB" live --transcript "$T/withsub.jsonl" --since "$(iso "$s0")" --now $(( s0 + 10 )))
+  t "bg_tasks: a subagent's running command is listed too" has "$out3" bsubcmd1
+  t "bg_tasks: but not its Monitor, which is not the session's to re-arm" hasnt "$out3" bsubmon1
   nm() { # INPUT-JSON [names args]: how one moved command is named
     local i=$1; shift
     { printf '{"type":"assistant","timestamp":"%s","message":{"content":[{"type":"tool_use","id":"n1","name":"Bash","input":%s}]}}\n' "$(iso "$s0")" "$i"

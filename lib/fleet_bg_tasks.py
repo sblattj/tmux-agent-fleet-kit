@@ -43,6 +43,7 @@ TASK_ID = re.compile(r"<task-id>([^<]+)</task-id>")
 STARTED = re.compile(r"Monitor started \(task ([A-Za-z0-9_-]+)|running in background with ID: ([A-Za-z0-9_-]+)")
 BASH_TIMEOUT_MS = 120000  # Claude Code's timeout for a Bash call that names none
 STOP_TOOLS = ("TaskStop", "KillShell", "KillBash")
+OUT_END = re.compile(rb"\[(?:killed|exited with code -?\d+)\]\s*\Z")  # how Claude Code ends an output file
 GONE = re.compile(r"is not running|no task found", re.I)  # why a stop was refused when the task had ended already
 
 
@@ -77,16 +78,27 @@ def subagents(path):
     return sorted(glob.glob(os.path.join(glob.escape(path[:-len(".jsonl")]), "subagents", "**", "*.jsonl"), recursive=True))
 
 
+def out_ended(path):
+    """True when a command's output file says how the command ended."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 100))
+            return bool(OUT_END.search(f.read()))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def records(paths):
+    """(path, record) for each JSON object line."""
     for p in paths:
         with open(p, encoding="utf-8", errors="replace") as f:
             for line in f:
                 try:
                     e = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if isinstance(e, dict):
-                    yield e
+                    yield p, e
 
 
 def live(path, since=None, now=None, repeats=False, also=()):
@@ -95,7 +107,7 @@ def live(path, since=None, now=None, repeats=False, also=()):
     starts = {}   # tool_use id -> start record
     ended = set()
     stops = {}    # tool_use id -> the task a TaskStop named
-    for e in records([path, *also]):
+    for src, e in records([path, *also]):
         msg = e.get("message") if isinstance(e.get("message"), dict) else {}
         content = msg.get("content")
         # only the session's own records: an api-request-blob replays the same content with no timestamp
@@ -107,7 +119,7 @@ def live(path, since=None, now=None, repeats=False, also=()):
                     inp = c.get("input") if isinstance(c.get("input"), dict) else {}
                     name = c.get("name")
                     if name in ("Monitor", "Bash"):
-                        starts[c.get("id")] = {"tool": name, "started": e.get("timestamp"), "input": inp}
+                        starts[c.get("id")] = {"tool": name, "started": e.get("timestamp"), "input": inp, "sub": src != path}
                     elif name in STOP_TOOLS:
                         t = inp.get("task_id") or inp.get("shell_id") or inp.get("bash_id")
                         if isinstance(t, str):
@@ -123,6 +135,7 @@ def live(path, since=None, now=None, repeats=False, also=()):
                         tid = (m.group(1) or m.group(2)) if m else None
                     if isinstance(tid, str) and tid:
                         rec["task_id"] = tid
+                        rec["out"] = res.get("backgroundOutputPath") if isinstance(res, dict) else None
                     else:
                         del starts[c.get("tool_use_id")]
         for s in strings(e):
@@ -137,6 +150,10 @@ def live(path, since=None, now=None, repeats=False, also=()):
     for rec in starts.values():
         tid = rec.get("task_id")
         if not tid or tid in ended:
+            continue
+        # Claude stops a finished subagent's command and writes that nowhere but in its output file. The session's own
+        # commands always get a notification, and their output could end in the same words while they still run
+        if rec["sub"] and rec.get("out") and out_ended(rec["out"]):
             continue
         st = epoch(rec["started"])
         if t0 is not None and (st is None or st < t0):
@@ -221,7 +238,12 @@ def main(argv):
     o = ap.parse_args(argv)
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # half a character in a task's input prints as ?
     if o.cmd == "live":
-        json.dump(live(o.transcript, o.since, o.now), sys.stdout, ensure_ascii=False, indent=1)
+        # a subagent's Monitor is not the session's to re-arm
+        tasks = live(o.transcript, o.since, o.now)
+        mine = {t["task_id"] for t in tasks}
+        tasks += [t for t in live(o.transcript, o.since, o.now, also=subagents(o.transcript))
+                  if t["tool"] == "Bash" and t["task_id"] not in mine]
+        json.dump(tasks, sys.stdout, ensure_ascii=False, indent=1)
         sys.stdout.write("\n")
     elif o.cmd == "names":
         tasks = [t for t in live(o.transcript, o.since, o.now, repeats=o.moved, also=subagents(o.transcript)) if t["tool"] != "Monitor" or not o.shells]

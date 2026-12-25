@@ -36,7 +36,7 @@ tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
 tm -f /dev/null new-session -d -s "$FLEET_TMUX_SESSION" -n home -c "$T" || { echo "FAIL could not start private tmux"; exit 1; }
 . "$HERE/lifecycle_common.sh"  # helpers shared by the test_lifecycle*.sh files
 
-sess() { printf '{"pid":%s,"sessionId":"%s","status":"%s","statusUpdatedAt":1000}\n' "$1" "$(uid "$1")" "$2" > "$FLEET_CLAUDE_HOME/sessions/$1.json"; }
+sess() { printf '{"pid":%s,"sessionId":"%s","status":"%s","statusUpdatedAt":1000}\n' "$$" "$(uid "$1")" "$2" > "$FLEET_CLAUDE_HOME/sessions/$1.json"; }
 act() { field "$1" action; }
 lstat() { jq -r --arg n "$1" '.[$n].status // "live"' "$FLEET_STATE/roster.json"; }
 busy() { # N [status]: a turn runs; only a live process's file says so, and this test is one
@@ -152,6 +152,34 @@ eq "control: no status, but its Claude's process is there: held" "1 live" "$rc $
 addlane m17 claude worker "$(uid 17)" "$p17" "{\"pid\":$dead}"
 out=$("$LC" park m17 --no-compact 2>&1); rc=$?
 eq "a lane whose Claude is gone parks" "0 parked" "$rc $(lstat m17)" || printf '    %s\n' "$out"
+
+# Claude stops a finished subagent's command without a word in any transcript: only the output file says so
+cfix claude-achieved "$(uid 18)"; p18=$(mkwin m18); addlane m18 claude worker "$(uid 18)" "$p18"; busy 18
+f18=$FLEET_CLAUDE_HOME/projects/slug/$(uid 18); mv "$f18.jsonl" "$T/keep.jsonl"
+bgrec 18 bsub18 "Dead sub build"; mkdir -p "$f18/subagents"; sed "s#\"/tmp/x\"#\"$T/sub18.out\"#" "$f18.jsonl" > "$f18/subagents/agent-a1.jsonl"; mv "$T/keep.jsonl" "$f18.jsonl"
+printf 'building\n' > "$T/sub18.out"
+out=$("$LC" park m18 --no-compact 2>&1); rc=$?
+eq "control: a subagent's command with no end in its output file holds the lane" "1 live" "$rc $(lstat m18)"
+printf '\n[killed]\n' >> "$T/sub18.out"
+out=$("$LC" park m18 --no-compact 2>&1); rc=$?
+eq "one whose output file says killed does not" "0 parked" "$rc $(lstat m18)" || printf '    %s\n' "$out"
+
+# a crashed Claude leaves its status file behind, also one that says shell
+cfix claude-achieved "$(uid 19)"; p19=$(mkwin m19); addlane m19 claude worker "$(uid 19)" "$p19" "{\"pid\":$dead}"
+printf '{"pid":%s,"sessionId":"%s","status":"shell","statusUpdatedAt":1000}\n' "$dead" "$(uid 19)" > "$FLEET_CLAUDE_HOME/sessions/$dead.json"
+out=$("$LC" park m19 --no-compact 2>&1); rc=$?
+eq "a dead Claude's leftover shell status does not hold the lane" "0 parked" "$rc $(lstat m19)" || printf '    %s\n' "$out"
+
+# the lane's Claude went on in another session: that one's commands count
+cfix claude-achieved "$(uid 20)"; p20=$(mkwin m20); addlane m20 claude worker "$(uid 20)" "$p20" "{\"pid\":$$}"
+bgrec 21 bnew21 "Runs in the new session"; busy 21; mv "$FLEET_CLAUDE_HOME/sessions/21.json" "$FLEET_CLAUDE_HOME/sessions/$$.json"
+out=$("$LC" park m20 --no-compact 2>&1); rc=$?
+eq "a command of the session the lane's Claude runs now holds the lane" "1 live" "$rc $(lstat m20)"
+t "and is named" has "$out" "Runs in the new session" || printf '    %s\n' "$out"
+bgend 21 bnew21
+out=$("$LC" park m20 --no-compact 2>&1); rc=$?
+eq "control: ended, the lane parks" "0 parked" "$rc $(lstat m20)" || printf '    %s\n' "$out"
+rm -f "$FLEET_CLAUDE_HOME/sessions/$$.json"
 
 # ---- cleanup's quiet list (workers with no goal)
 for i in 4 5; do
