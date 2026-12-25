@@ -353,8 +353,11 @@ class NarrowBoxTest(WakePointerPileupTest):
     def test_a_wrapped_pointer_the_box_held_unseen_is_taken_out_whole(self):
         os.environ["FLEET_WAKE_DEFER_MAX"] = "60"
         self.narrow()
+        # the pointer names this test's dir: 120 columns wrap it with a short one and show two of it with run_all's long one
+        self.tm("resize-window", "-t", "w", "-x", "120", "-y", "30")
         mesh.deliver("alpha", "cl", "first")
         self.assertTrue(_wait(lambda: len(self.lines("PASTE")) > 1, timeout=9), "control: it is typed once more")
+        self.assertGreater(len(self.lines("PASTE")[0]), 114, "control: it wraps")
         self.show()
         self.assertTrue(_wait(lambda: self.lines("SUBMIT"), timeout=15), "a piece of the first one keeps every wake out:\n"
                         + self.tm("capture-pane", "-p", "-t", self.pane))
