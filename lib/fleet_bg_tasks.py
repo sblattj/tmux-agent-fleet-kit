@@ -119,7 +119,7 @@ def live(path, since=None, now=None, repeats=False, also=()):
                     inp = c.get("input") if isinstance(c.get("input"), dict) else {}
                     name = c.get("name")
                     if name in ("Monitor", "Bash"):
-                        starts[c.get("id")] = {"tool": name, "started": e.get("timestamp"), "input": inp, "sub": src != path}
+                        starts[c.get("id")] = {"tool": name, "started": e.get("timestamp"), "input": inp, "sub": src != path and "/subagents/" in src}
                     elif name in STOP_TOOLS:
                         t = inp.get("task_id") or inp.get("shell_id") or inp.get("bash_id")
                         if isinstance(t, str):
@@ -227,7 +227,7 @@ def main(argv):
     a.add_argument("--since")
     a.add_argument("--now", type=float)
     n = sub.add_parser("names")
-    n.add_argument("--transcript", required=True)
+    n.add_argument("--transcript", required=True, action="append")  # more than one: a lane whose session changed
     n.add_argument("--since")
     n.add_argument("--shells", action="store_true")
     n.add_argument("--moved", action="store_true")
@@ -246,7 +246,8 @@ def main(argv):
         json.dump(tasks, sys.stdout, ensure_ascii=False, indent=1)
         sys.stdout.write("\n")
     elif o.cmd == "names":
-        tasks = [t for t in live(o.transcript, o.since, o.now, repeats=o.moved, also=subagents(o.transcript)) if t["tool"] != "Monitor" or not o.shells]
+        also = o.transcript[1:] + [s for p in o.transcript for s in subagents(p)]
+        tasks = [t for t in live(o.transcript[0], o.since, o.now, repeats=o.moved, also=also) if t["tool"] != "Monitor" or not o.shells]
         print(names(moved(tasks, o.now) if o.moved else tasks))
     else:
         with open(o.spec, encoding="utf-8") as f:

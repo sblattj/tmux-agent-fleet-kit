@@ -177,6 +177,16 @@ out=$("$LC" park m20 --no-compact 2>&1); rc=$?
 eq "a command of the session the lane's Claude runs now holds the lane" "1 live" "$rc $(lstat m20)"
 t "and is named" has "$out" "Runs in the new session" || printf '    %s\n' "$out"
 bgend 21 bnew21
+# and so does one the first session started, in a turn and while Claude says something runs
+bgrec 20 bold20 "Runs since the first session"
+out=$("$LC" park m20 --no-compact 2>&1); rc=$?
+eq "a command of the session before the change holds the lane" "1 live" "$rc $(lstat m20)" || printf '    %s\n' "$out"
+t "and is named" has "$out" "Runs since the first session" || printf '    %s\n' "$out"
+bgend 21 bold20  # the new session hears of its end
+printf '{"pid":%s,"sessionId":"%s","status":"shell","statusUpdatedAt":%s000}\n' "$$" "$(uid 21)" "$(date +%s)" > "$FLEET_CLAUDE_HOME/sessions/$$.json"
+out=$("$LC" park m20 --no-compact 2>&1); rc=$?
+eq "status shell in the new session holds the lane" "1 live" "$rc $(lstat m20)" || printf '    %s\n' "$out"
+busy 21; mv "$FLEET_CLAUDE_HOME/sessions/21.json" "$FLEET_CLAUDE_HOME/sessions/$$.json"
 out=$("$LC" park m20 --no-compact 2>&1); rc=$?
 eq "control: ended, the lane parks" "0 parked" "$rc $(lstat m20)" || printf '    %s\n' "$out"
 rm -f "$FLEET_CLAUDE_HOME/sessions/$$.json"
