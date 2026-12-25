@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The 200000-token compaction cap for per-launch env values (issue #700, Q996).
 
-No kit-launched lane's context grows past COMPACT_CAP: roles.toml values are capped by lib/fleet_roles.py, each CLI's
+No kit-launched lane is told to compact later than COMPACT_CAP (the check runs between model steps, so one step can
+carry a lane past it, #1099): roles.toml values are capped by lib/fleet_roles.py, each CLI's
 own config by its helper, and this caps the compaction env a lane gets from `fleet launch --env`, the stored launch
 env of a reopen, or FLEET_PRELAUNCH_HOOK, which beat the kit's own export:
 
