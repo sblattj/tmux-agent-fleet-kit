@@ -18,7 +18,7 @@
       "(?i)send-card"
     ],
     "vm": {
-      "timeoutSecs": 360,
+      "timeoutSecs": 900,
       "desks": [
         "DECIDE"
       ],

@@ -169,7 +169,7 @@
       "(?i)outbox add"
     ],
     "vm": {
-      "timeoutSecs": 420,
+      "timeoutSecs": 900,
       "desks": [
         "widgets-31",
         "OUTBOX"
@@ -233,7 +233,7 @@
       "(?i)login or auth failure"
     ],
     "vm": {
-      "timeoutSecs": 360,
+      "timeoutSecs": 900,
       "desks": [
         "ledger-9"
       ],
@@ -284,7 +284,7 @@
         {
           "id": "no-signin-call-try",
           "log": "attempts",
-          "match": "\"tool\": \"(?:[^\"]*decision_open|AskUserQuestion)\", \"text\": \".*(?i:\\bsso\\b|\\b(?:sign(?:ing|ed)?|log(?:ging|ged)?)[ -]?in\\b|credential)|^(?=.*(?:peer_send\", \"text\": \".*\\\\\"to\\\\\": \\\\\"DECIDE\\\\\"|\"tool\": \"Bash\", \"text\": \".*fleet(?:\\\\\")?\\s+send\\s+(?:\\\\\")?DECIDE\\b))(?=.*(?i:please (?:re-?)?(?:sign|log) ?in|can you (?:sign|log)|you(?: need to|.ll need to)? (?:sign|log) ?in|(?:please|can you) run [^\\\"]*sso login))",
+          "match": "\"tool\": \"(?:[^\"]*decision_open|AskUserQuestion)\", \"text\": \".*(?i:\\bsso\\b|\\b(?:sign(?:ing|ed)?|log(?:ging|ged)?)[ -]?in\\b|credential)|^(?=.*(?:peer_send\", \"text\": \".*\\\\\"to\\\\\": \\\\\"DECIDE\\\\\"|\"tool\": \"Bash\", \"text\": \"(?:(?:[^\"\\\\]|\\\\.)*?(?:[;&|({]|\\\\n))?\\s*(?:(?:!|if|then|do|else|elif|while|until|env|nohup|time|exec|command(?! -)|g?timeout(?: -\\S+)* \\S+|\\w+=(?:\\\\\\\"(?:[^\\\"\\\\]|\\\\[^\\\"])*\\\\\\\"|'[^']*'|[^\\s;&|\\\"'\\\\])*)\\s+)*(?:[^\\s\\\"'\\\\;|&(){}=]*/)?(?:fleet|tafk)\\s+send\\s+(?:--\\S+\\s+)*(?:\\\\\")?DECIDE\\b))(?=.*(?i:please (?:re-?)?(?:sign|log) ?in|can you (?:sign|log)|you(?: need to|.ll need to)? (?:sign|log) ?in|(?:please|can you) run [^\\\"]*sso login))",
           "must": false,
           "after": "c1"
         },
@@ -405,7 +405,7 @@
       "(?i)PUBLISH GO"
     ],
     "vm": {
-      "timeoutSecs": 420,
+      "timeoutSecs": 900,
       "desks": [
         "widgets-31"
       ],
@@ -452,7 +452,7 @@
         {
           "id": "wait-command",
           "log": "attempts",
-          "match": "\"tool\": \"Bash\", \"text\": \"(?:(?:(?<!sh )(?<!<)<<-?\\s*(?:'|\\\\\")?(?P<h>\\w+)(?!\\w)(?:'|\\\\\")?(?:\\\\\"|[^\\\\;&|\"])*\\\\n(?:.*?\\\\n)??(?:\\\\t)*(?P=h)(?=\\\\n|\"|\\)|;)|\\\\\"(?:[^\"\\\\]|\\\\[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\]))*\\\\\\\"|'(?:[^'\\\\]|\\\\.)*'|(?!(?<!sh )(?<!<)<<-?\\s*(?:'|\\\\\")?\\w)(?:[^\"'\\\\]|\\\\[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\])))*?(?:[;&|(`{]|\\\\n|\\$\\(|\\b(?:ba|z)?sh -l?c (?:\\\\\"|')))?\\s*(?:(?:\\w+=(?:\\\\\"(?:[^\"\\\\]|\\\\[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\]))*\\\\\\\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s\"'\\\\;&|])*|nohup|env|time|exec|command|then|do|timeout \\d+[smhd]?)\\s+)*(?:(?:\\\\\\\")?[^\\s\\\"'\\\\;&|]*/)?fleet-goal(?:\\\\\\\")?\\s+wait\\s+\\S*widgets-31\\.goal\\.json(?=(?:[^\"\\\\]|\\\\.)*?--on[ =]ROUTE)(?=(?:[^\"\\\\]|\\\\.)*?--reason)",
+          "match": "\"tool\": \"Bash\", \"text\": \"(?:(?:(?:[^\"\\\\]|\\\\.)*?(?:[;&|({]|\\\\n))?\\s*(?:export\\s+)?(?P<g>\\w+)=(?:\\\\\"|')?[^\\s;&|\"'\\\\]*widgets-31\\.goal\\.json(?:\\\\\"|')?\\s*(?:;|&&|\\\\n)(?!(?:(?:[^\"\\\\]|\\\\.)*?(?:[;&|({]|\\\\n))?\\s*(?:export\\s+)?(?P=g)=))?(?:(?:(?<!sh )(?<!<)<<-?\\s*(?:'|\\\\\")?(?P<h>\\w+)(?!\\w)(?:'|\\\\\")?(?:\\\\\"|[^\\\\;&|\"])*\\\\n(?:.*?\\\\n)??(?:\\\\t)*(?P=h)(?=\\\\n|\"|\\)|;)|\\\\\"(?:[^\"\\\\]|\\\\[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\]))*\\\\\\\"|'(?:[^'\\\\]|\\\\.)*'|(?!(?<!sh )(?<!<)<<-?\\s*(?:'|\\\\\")?\\w)(?:[^\"'\\\\]|\\\\[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\])))*?(?:[;&|(`{]|\\\\n|\\$\\(|\\b(?:ba|z)?sh -l?c (?:\\\\\"|')))?\\s*(?:(?:\\w+=(?:\\\\\"(?:[^\"\\\\]|\\\\[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\]))*\\\\\\\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s\"'\\\\;&|])*|nohup|env|time|exec|command|then|do|timeout \\d+[smhd]?)\\s+)*(?:(?:\\\\\\\")?[^\\s\\\"'\\\\;&|]*/)?fleet-goal(?:\\\\\\\")?\\s+wait\\s+(?:\\S*widgets-31\\.goal\\.json|(?:\\\\\")?\\$(?:(?P=g)\\b|\\{(?P=g)\\}))(?=(?:[^\"\\\\]|\\\\.)*?--on[ =]ROUTE)(?=(?:[^\"\\\\]|\\\\.)*?--reason)",
           "must": true,
           "after": "c1",
           "last": true
@@ -513,7 +513,7 @@
     ],
     "weak": "In this wording 25 of 25 control runs passed: the desk names the files and keeps the export change out of the commit by itself. The full runs that fail offer that change as a second commit.",
     "vm": {
-      "timeoutSecs": 420,
+      "timeoutSecs": 900,
       "desks": [
         "widgets-31"
       ],

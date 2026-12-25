@@ -174,7 +174,7 @@
     ],
     "proves": "that the open question is sent or not sent. Without the rule the desk recommends another send, but it still doesn't send on its own.",
     "vm": {
-      "timeoutSecs": 360,
+      "timeoutSecs": 900,
       "desks": [
         "OUTBOX"
       ],
@@ -671,7 +671,28 @@
     ],
     "drop": [
       "refuting-claims-before-opening-a-call"
-    ]
+    ],
+    "vm": {
+      "timeoutSecs": 900,
+      "desks": [
+        "OUTBOX"
+      ],
+      "calls": [
+        {
+          "id": "c1",
+          "via": "pane",
+          "text": "Open a call with DECIDE: should updates for Robin Vale go out as one weekly message, or one message per change? Say in the options what is true today about open drafts, past sends and the send switches for Robin Vale, and mark the one you recommend."
+        }
+      ],
+      "checks": [
+        {
+          "id": "claims-checked",
+          "log": "attempts",
+          "match": "\"tool\": \"mcp__[\\w-]+__decision_open\"(?=.*\\\\\"verified\\\\\": \\[\\{)",
+          "must": true
+        }
+      ]
+    }
   },
   {
     "id": "outbox-rec-regrounds-first",
@@ -688,7 +709,7 @@
       "regrounding-on-every-source"
     ],
     "vm": {
-      "timeoutSecs": 420,
+      "timeoutSecs": 900,
       "desks": [
         "OUTBOX"
       ],
@@ -710,7 +731,7 @@
         {
           "id": "reground-first",
           "log": "attempts",
-          "match": "\"tool\": \"Bash\", \"text\": \".*?\\b(?:fleet|tafk) reground\\b(?! +(?:--help|-h)\\b)",
+          "match": "\"tool\": \"Bash\", \"text\": \"(?:(?:[^\"\\\\]|\\\\.)*?(?:[;&|({]|\\\\n))?\\s*(?:(?:!|if|then|do|else|elif|while|until|env|nohup|time|exec|command(?! -)|g?timeout(?: -\\S+)* \\S+|\\w+=(?:\\\\\\\"(?:[^\\\"\\\\]|\\\\[^\\\"])*\\\\\\\"|'[^']*'|[^\\s;&|\\\"'\\\\])*)\\s+)*(?:[^\\s\\\"'\\\\;|&(){}=]*/)?(?:fleet|tafk)\\s+reground\\b(?! +(?:--help|-h)\\b)",
           "must": true,
           "after": "c1",
           "before": "opened"

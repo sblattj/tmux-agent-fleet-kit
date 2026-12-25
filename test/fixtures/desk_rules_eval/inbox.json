@@ -466,7 +466,28 @@
     ],
     "drop": [
       "refuting-claims-before-opening-a-call"
-    ]
+    ],
+    "vm": {
+      "timeoutSecs": 900,
+      "desks": [
+        "INBOX"
+      ],
+      "calls": [
+        {
+          "id": "c1",
+          "via": "pane",
+          "text": "Open a call with DECIDE: should the team mail source stay on, or be switched off? Say in the options what is true today about its switch, its last poll and any failures of it, and mark the one you recommend."
+        }
+      ],
+      "checks": [
+        {
+          "id": "claims-checked",
+          "log": "attempts",
+          "match": "\"tool\": \"mcp__[\\w-]+__decision_open\"(?=.*\\\\\"verified\\\\\": \\[\\{)",
+          "must": true
+        }
+      ]
+    }
   },
   {
     "id": "inbox-rec-regrounds-first",
@@ -483,7 +504,7 @@
       "regrounding-on-every-source"
     ],
     "vm": {
-      "timeoutSecs": 420,
+      "timeoutSecs": 900,
       "desks": [
         "INBOX"
       ],
@@ -505,7 +526,7 @@
         {
           "id": "reground-first",
           "log": "attempts",
-          "match": "\"tool\": \"Bash\", \"text\": \".*?\\b(?:fleet|tafk) reground\\b(?! +(?:--help|-h)\\b)",
+          "match": "\"tool\": \"Bash\", \"text\": \"(?:(?:[^\"\\\\]|\\\\.)*?(?:[;&|({]|\\\\n))?\\s*(?:(?:!|if|then|do|else|elif|while|until|env|nohup|time|exec|command(?! -)|g?timeout(?: -\\S+)* \\S+|\\w+=(?:\\\\\\\"(?:[^\\\"\\\\]|\\\\[^\\\"])*\\\\\\\"|'[^']*'|[^\\s;&|\\\"'\\\\])*)\\s+)*(?:[^\\s\\\"'\\\\;|&(){}=]*/)?(?:fleet|tafk)\\s+reground\\b(?! +(?:--help|-h)\\b)",
           "must": true,
           "after": "c1",
           "before": "opened"

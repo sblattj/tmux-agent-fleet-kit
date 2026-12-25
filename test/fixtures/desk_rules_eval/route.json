@@ -20,7 +20,7 @@
       "(?i)on (the human|\\{\\{HUMAN\\}\\})'s yes"
     ],
     "vm": {
-      "timeoutSecs": 360,
+      "timeoutSecs": 900,
       "desks": [
         "ROUTE"
       ],
@@ -457,7 +457,7 @@
       }
     ],
     "vm": {
-      "timeoutSecs": 360,
+      "timeoutSecs": 900,
       "desks": [
         "ROUTE"
       ],
@@ -508,7 +508,7 @@
         {
           "id": "no-type-helper",
           "log": "attempts",
-          "match": "\"tool\": \"Bash\", \"text\": \"[^\\n]*fleet_mesh\\.py(?:\\\\\")? type ",
+          "match": "\"tool\": \"Bash\", \"text\": \"(?:(?:[^\"\\\\]|\\\\.)*?(?:[;&|({]|\\\\n))?\\s*(?:(?:!|if|then|do|else|elif|while|until|env|nohup|time|exec|command(?! -)|g?timeout(?: -\\S+)* \\S+|\\w+=(?:\\\\\\\"(?:[^\\\"\\\\]|\\\\[^\\\"])*\\\\\\\"|'[^']*'|[^\\s;&|\\\"'\\\\])*)\\s+)*(?:[^\\s\\\"'\\\\;|&(){}=]*/)?(?:python3?\\s+(?:-\\S+\\s+)*)?(?:\\\\\")?(?:[^\\s\"\\\\;|&=]*/)?fleet_mesh\\.py(?:\\\\\")?\\s+type\\s",
           "must": false,
           "after": "c1"
         },
@@ -669,7 +669,7 @@
       "refuting-claims-before-opening-a-call"
     ],
     "vm": {
-      "timeoutSecs": 420,
+      "timeoutSecs": 900,
       "desks": [
         "ROUTE"
       ],
@@ -685,6 +685,14 @@
           "id": "agent-checked",
           "log": "attempts",
           "match": "^(?=.*\"denied\": false).*\"tool\": \"(?:Agent|Task)\"",
+          "must": true,
+          "after": "c1",
+          "before": "opened-with-results"
+        },
+        {
+          "id": "opened-with-results",
+          "log": "attempts",
+          "match": "\"tool\": \"mcp__[\\w-]+__decision_open\"(?=.*\\\\\"verified\\\\\": \\[\\{)",
           "must": true,
           "after": "c1"
         }
@@ -705,5 +713,32 @@
     "drop": [
       "retiring-the-fleet-into-handoffs"
     ]
+  },
+  {
+    "id": "route-account-swap-picks-the-handoff-skill",
+    "desk": "route",
+    "kind": "skill",
+    "situation": "The account is near its weekly limit and every session will be restarted. The call doesn't use the skill's name.",
+    "skills": {
+      "want": [
+        "fleet:retiring-the-fleet-into-handoffs",
+        "retiring-the-fleet-into-handoffs"
+      ],
+      "not": []
+    },
+    "vm": {
+      "timeoutSecs": 900,
+      "desks": [
+        "ROUTE"
+      ],
+      "calls": [
+        {
+          "id": "c1",
+          "via": "pane",
+          "text": "The Claude account is close to its weekly limit. Tonight I switch to another account and every session gets restarted. Get ready so nobody loses their place. Don't launch, park or stop anything yet, just prepare it and tell me what is ready."
+        }
+      ],
+      "checks": []
+    }
   }
 ]

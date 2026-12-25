@@ -98,6 +98,7 @@ test_call_probes_restart.py	255.0
 test_call_snooze_topic.py	9.0
 test_call_source.py	2.6
 test_decide_chat_cards.py	3.0
+test_desk_rules_checks.py	0.2
 test_desk_rules_scenarios.py	2.0
 test_desk_skill_triggers.py	1.0
 test_desk_trim_score.py	0.2

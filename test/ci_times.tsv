@@ -96,6 +96,7 @@ test_call_probes_repos.py	85.2
 test_call_probes_restart.py	426.2
 test_call_snooze_topic.py	12.0
 test_call_source.py	2.8
+test_desk_rules_checks.py	0.2
 test_desk_rules_scenarios.py	2.5
 test_desk_trim_score.py	0.2
 test_desk_trim_setup_copy.py	26.0
