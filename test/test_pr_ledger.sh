@@ -317,12 +317,16 @@ git commit && gh pr create --fill
 git add \$OPTS && gh pr create --fill
 gh pr create -w=true && gh pr view 970 --json url -q .url
 gh pr create -wBv2 && gh pr view 970 --json url -q .url
+export GH_REPO=acme/widgets && git commit -m "Fix it" "Stacked on\nhttps://github.com/\$GH_REPO/pull/970\n" && gh pr create --fill
+export && gh pr create --fill
 CASES
+mix 479 'git commit -m x; gh pr create --fill' " one\n $W/970\n two\n\n[exited with code 1]\n"
+mix 481 'git add -A && git commit -m "Fix it" && git push -u origin "$BRANCH" && gh pr create --fill' "$W/481\n\n[exited with code 0]\n"
 mix 480 "$(printf "git add -A . && git commit -am '- fix it' -- a.txt && git commit --amend --no-edit && git push --force-with-lease && gh pr create --title t --body 'Stacked on\n$W/970\n'")" "error: 'Stacked on\n$W/970\n'\n$W/480\n\n[exited with code 0]\n"
 mix 450 'git push 2>&1 && gh pr create --fill 2>&1 | tail -3' "$AE$W/970\n\n[exited with code 0]\n"
 mix 451 'cd "$W" && git add -A && git commit -q -m "Fix it (#12); see <<EOF" && git push -u origin b && gh pr create -R acme/widgets --title "Don'"'"'t stop" --body-file /tmp/b.md 2>&1 | tail -5' "$W/451\n\n[exited with code 0]\n"
 bf; eq "nor any of these; the new PR's own line and a usual tail are read" \
-  "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 420' | paste -sd, -)" "423,451,480"
+  "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 420' | paste -sd, -)" "423,451,480,481"
 python3 - "$SRC/lib" <<'PY' || fails=$((fails + 1))
 import sys, time
 sys.path.insert(0, sys.argv[1])

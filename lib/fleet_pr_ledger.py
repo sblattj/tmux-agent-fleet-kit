@@ -506,7 +506,8 @@ def is_quiet(raw, words):
     if words[0] == "cd":
         return True
     if words[0] != "git":
-        return all(ASSIGN_RE.fullmatch(w) for w in words[words[0] == "export":])
+        sets = words[words[0] == "export":]  # `export` alone prints every variable
+        return bool(sets) and all(ASSIGN_RE.fullmatch(w) for w in sets)
     known = GIT_OPTIONS.get(words[1] if len(words) > 1 else "")
     if not known:
         return False
@@ -515,8 +516,9 @@ def is_quiet(raw, words):
         if words[1] == "commit" and GIT_TEXT_RE.fullmatch(words[k]):
             said, k = True, k + 2
             continue
-        if words[k].startswith("-") and not known.fullmatch(words[k]) or raw[k].startswith(("$", '"$')):
-            return False  # what a variable holds can be an option too
+        # a variable can hold an option, and an error prints what it holds; for a push neither gives an address line
+        if words[k].startswith("-") and not known.fullmatch(words[k]) or "$" in raw[k] and words[1] != "push":
+            return False
         said = said or words[k].startswith(("--message=", "--file=", "--no-edit"))
         k += 1
     return said
@@ -582,7 +584,9 @@ def opened_by(text, said=()):
     was killed, or Claude was, and nobody wrote how it ended."""
     said = {tuple(k) for k in said}
     urls = {t[3]: t for t in created_urls(text) if key(*t[:3]) not in said}
-    return next(([urls[x.strip()]] for x in text.splitlines() if x.strip() in urls), [])
+    # gh indents nothing, so an indented GitHub address is a line of a file or a diff
+    lines = (x.rstrip() if "/pull/" in x else x.strip() for x in text.splitlines())
+    return next(([urls[x]] for x in lines if x in urls), [])
 
 
 def ended_calls(wait):
