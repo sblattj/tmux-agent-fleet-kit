@@ -400,6 +400,13 @@ class NarrowBoxTest(WakePointerPileupTest):
         self.assertEqual([s.count("[fleet]") for s in self.lines("SUBMIT")], [1])
 
     def test_no_second_typing_after_a_person_pressed_a_key(self):
+        self.key_pressed(early=False)
+
+    def test_no_second_typing_after_a_key_in_the_echo_wait_of_the_first(self):
+        os.environ["FLEET_WAKE_ECHO_WAIT"] = "4"
+        self.key_pressed(early=True)
+
+    def key_pressed(self, early):
         self.narrow()
         self.tm("resize-window", "-t", "w", "-x", "160", "-y", "30")
         os.environ["FLEET_WAKE_SPAWN"] = "0"
@@ -421,9 +428,16 @@ class NarrowBoxTest(WakePointerPileupTest):
         self.addCleanup(lambda: self.tm("detach-client", "-s", "w"))
         self.assertTrue(_wait(lambda: self.tm("list-clients").strip()), "control: the client attached")
         time.sleep(3.2)  # attaching counts as a key too
+        def left():
+            if _wait(lambda: self.lines("PASTE")):
+                os.write(tty, b"\x1b[D" * 5)
+        finger = threading.Thread(target=left)
+        if early:
+            finger.start()
         self.wake(POINTER)
-        self.assertTrue(_wait(lambda: self.lines("PASTE")))
-        os.write(tty, b"\x1b[D" * 5)
+        if not early:
+            finger.start()
+        finger.join()
         time.sleep(1.5)
         self.assertFalse(mesh.human_active(self.pane, 1), "control: the key is older than the usual quiet time")
         self.wake(POINTER)

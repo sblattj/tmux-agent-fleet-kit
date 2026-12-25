@@ -2468,7 +2468,9 @@ def _paste_lost(pane, lane, age, note):
             and age >= _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX)
             and e.get("cli") == "claude" and claude_at_prompt(e.get("session_id"))
             and wb.inserting(me, pane)  # in vim NORMAL mode it could land inside the first one
-            and not human_active(pane, age + 1)  # a person's Left in a box that draws nothing puts it inside the first one
+            # a person's Left in a box that draws nothing puts it inside the first one; the hold is as old as the end of
+            # the echo wait, the first typing is older
+            and not human_active(pane, age + _env_float("FLEET_WAKE_ECHO_WAIT", ECHO_WAIT) + 3)
             and _shows_two(pane, note))
 
 
