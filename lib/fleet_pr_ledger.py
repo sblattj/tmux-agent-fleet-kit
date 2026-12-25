@@ -61,16 +61,17 @@ EXISTS_RE = re.compile(r"already exists:\s*" + URL_RE.pattern)  # gh's words for
 _REPO = r"(?:[\s\\]+(?:-R|--repo)[\s\\=]*[^\s;&|]+)?"
 CREATE_RE = re.compile(r"\b(?:gh%s[\s\\]+pr|glab%s[\s\\]+mr)%s[\s\\]+(?:create|new)\b" % (_REPO, _REPO, _REPO))
 RAW_CREATE_RE = re.compile(rb"[pm]r[ \\nt]+(?:-(?:R|-repo).{1,120}?)?(?:create|new)\b")  # the same in a raw JSON line, roughly
-# reading a command that opens a PR (tracked): texts and captured output are taken out first, as they print nothing
-HEREDOC_RE = re.compile(r"<<-?[ \t]*(['\"]?)(\w+)\1([^\n]*)\n(?:.*?\n)?[ \t]*\2[ \t]*(?=\n|\Z)", re.S)
-CAPTURE_RE = re.compile(r"(?<=\w)=(?:\"\$\([^()\n]*\)\"|\$\([^()\n]*\))")
-TEXT_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"|\\.|(?<![^\s;&|])#[^\n]*", re.S)
-STEP_RE = re.compile(r"(&&|\|\||[;|\n])")
-RUN_CREATE_RE = re.compile(r"(?:\w+=\S*\s+)*(?:env\s+(?:\w+=\S*\s+)*)?(?:timeout\s+\S+\s+)?(?:[\w.~/-]*/)?" + CREATE_RE.pattern + r"(?!.*--dry-run)")
-# steps that print no PR's address of their own
-HARMLESS_RE = re.compile(r"(?:(?:cd|sleep|true|:|set|export|git\s+(?:add|commit|push|fetch|switch|checkout))(?:\s.*)?|(?:export\s+)?\w+=\S*"
-                         r"|(?:gh|glab)%s\s+(?:pr|mr)\s+(?:checks|merge|ready)(?:\s.*)?)?" % _REPO)
-PASS_ON_RE = re.compile(r"(?:tail|head|tee)(?:\s.*)?")  # what a create may be piped into
+# The shell text a backfill reads (tracked). It is a list of what is known, not of what is dangerous: a character or a
+# form that is not here (a comment, a loop, $'..', a backslash, a heredoc of its own) means the command is not read.
+GAP_RE = re.compile(r"(?:[ \t]|\\\n)+")
+OP_RE = re.compile(r"&&|\|(?![|&])|;(?!;)|\n")
+REDIRECT_RE = re.compile(r"2>&1(?![\w&])|2>/dev/null(?![\w./-])")
+WORD_RE = re.compile(r"""(?:[\w./:=@%+,~-]+|'[^']*'|"(?:[^"\\`$]|\\.|\$[A-Za-z_]\w*|\$\{\w+\})*"|\$[A-Za-z_]\w*"""
+                     r"""|\$\(gh[ ]auth[ ]token(?:[ ][\w.-]+)*\)"""
+                     r"""|"\$\(cat[ ]<<[ ]?(['"]?)(?P<tag>\w+)\1\n(?:(?!(?P=tag)\n)[^\n]*\n)*(?P=tag)\n[ \t]*\)")+""", re.S | re.A)
+OPEN_HEREDOC_RE = re.compile(r"<<[ ]?\w")  # without quotes on its marker the shell runs what is in it
+ASSIGN_RE = re.compile(r"[A-Za-z_]\w*=.*", re.S | re.A)
+NOT_OPENED_RE = re.compile(r"--(?:dry-run|web|help)\b.*|-[A-Za-z]*[wh][A-Za-z]*", re.S)  # create opens nothing, or only a browser
 EXIT_RE = re.compile(r"\[exited with code (\d+)\]\s*\Z")  # how Claude Code ends a background command's output file
 WAIT_DAYS = 7  # how long a backfill keeps looking at a background create that has not ended
 OPENED = ("hook", "shim")
@@ -444,29 +445,76 @@ def find_transcript(sid, pdir=None):
     return sorted(hits)[0] if hits else None
 
 
-def tracked(cmd):
-    """True when the first PR address alone on a line of this command's output can only be the PR it opened: nothing but
-    harmless steps run before its one plain create, and what comes after either runs only once the create worked (&&) or
-    is harmless too. Anything else is not read: a loop, a subshell, a captured address, a step that could print another
-    PR. The gh shim knows exactly what a lane opened, so a missing row here is better than a wrong one."""
-    text = HEREDOC_RE.sub(r" TEXT \3", cmd.replace("\\\n", " "))
-    text = TEXT_RE.sub(lambda m: "" if m.group(0)[0] == "#" else "TEXT", CAPTURE_RE.sub("=TEXT", text))
-    text = re.sub(r"2>&1|2>>?\s*[^\s;&|]+", " ", text)
-    if re.search(r"['\"`(){}<>]|(?<!&)&(?!&)", text):
+def shell_steps(cmd):
+    """The steps of a plain command: [(joint before it, [words], [words without quotes])], or None for any text that
+    is not surely read the way a shell does."""
+    text, i, steps = cmd.strip(" \t\n"), 0, [("", [], [])]
+    while i < len(text):
+        m = GAP_RE.match(text, i) or REDIRECT_RE.match(text, i)
+        if m:
+            i = m.end()
+            continue
+        m = OP_RE.match(text, i)
+        if m:
+            i = m.end()
+            if steps[-1][1]:
+                steps.append((m.group(0), [], []))
+            elif m.group(0) != "\n":
+                return None
+            continue
+        m = WORD_RE.match(text, i)
+        # a word ends at a blank, an operator or the end
+        if not m or not (m.end() == len(text) or GAP_RE.match(text, m.end()) or OP_RE.match(text, m.end())):
+            return None
+        i, word = m.end(), m.group(0)
+        if OPEN_HEREDOC_RE.search(word) and (word.count("$(") > 1 or "`" in word):
+            return None
+        steps[-1][1].append(word)
+        steps[-1][2].append(re.sub(r"['\"\\]", "", word))
+    return steps if steps[-1][1] else None
+
+
+def is_create(raw, words):
+    """True for one plain `gh pr create` or `glab mr create` that does open a PR when it works."""
+    while words and ASSIGN_RE.fullmatch(words[0]):
+        raw, words = raw[1:], words[1:]
+    if words[:1] == ["timeout"]:
+        raw, words = raw[2:], words[2:]
+    name, names = os.path.basename(words[0]) if words else "", []
+    k = 1
+    while k < len(words) and len(names) < 2:
+        if words[k] in ("-R", "--repo"):
+            k += 1
+        else:
+            names.append(words[k])
+        k += 1
+    if (name, *names) not in {(n, t, c) for n, t in (("gh", "pr"), ("glab", "mr")) for c in ("create", "new")}:
         return False
-    parts = STEP_RE.split(text)
-    opened = sure = False  # the create has been seen; the step runs only if it worked
-    for i in range(0, len(parts), 2):
-        step, joint = parts[i].strip(), parts[i - 1] if i else ""
-        if opened:
-            sure = sure and joint == "&&"
-            if not (sure or HARMLESS_RE.fullmatch(step) or (joint == "|" and PASS_ON_RE.fullmatch(step))):
-                return False
-        elif RUN_CREATE_RE.match(step):
-            opened = sure = True
-        elif not HARMLESS_RE.fullmatch(step):
+    # a variable can hold any flag; the text of a heredoc is only a text
+    return not any(NOT_OPENED_RE.fullmatch(w) or ("$" in r and not r.startswith('"$(cat ')) for r, w in zip(raw, words))
+
+
+def tracked(cmd):
+    """True when the first line of this command's output that is only a PR address can only be the PR it opened. Before its
+    one create run only cd, git add, commit and push, and assignments, which print no such line. After it, && alone goes
+    on, so a create that failed ends the command; or the output goes through `tail -3` or more, last, which keeps both
+    lines of gh's `already exists`. Anything else is not read. The gh shim knows exactly what a lane opened, so a
+    missing row here is better than a wrong one."""
+    if len(cmd) > 1 << 17:
+        return False
+    steps = shell_steps(cmd) or []
+    for i, (joint, raw, words) in enumerate(steps):
+        if is_create(raw, words):
+            rest = steps[i + 1:]
+            if rest and rest[0][0] == "|":
+                m = re.fullmatch(r"tail (?:-n ?|-)(\d+)", " ".join(rest[0][2]))
+                return len(rest) == 1 and bool(m) and int(m.group(1)) >= 3
+            return all(j in ("&&", "|") for j, _, _ in rest)
+        if joint == "|" or not (
+                words[0] == "cd" or words[:2] in (["git", "add"], ["git", "commit"], ["git", "push"])
+                or all(ASSIGN_RE.fullmatch(w) for w in words[words[0] == "export":])):
             return False
-    return opened
+    return False
 
 
 def note_call(d, wait):
@@ -501,11 +549,11 @@ def output_ends(path):
 
 
 def opened_by(text):
-    """The PR a tracked create opened, from its output so far: the first address alone on its line, which is how gh and
+    """The PR a tracked create opened, from its output so far: the first line that is only an address, which is how gh and
     glab print the PR they just opened. What became of the rest of the command does not matter: a later step failed, it
     was killed, or Claude was, and nobody wrote how it ended."""
-    lines = {x.strip() for x in text.splitlines()}
-    return [t for t in created_urls(text) if t[3] in lines][:1]
+    urls = {t[3]: t for t in created_urls(text)}
+    return next(([urls[x.strip()]] for x in text.splitlines() if x.strip() in urls), [])
 
 
 def ended_calls(wait):

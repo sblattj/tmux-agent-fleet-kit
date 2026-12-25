@@ -220,7 +220,7 @@ mix 118 'gh pr create' "$W/118\n\n[exited with code 0]\n"
 eq "a backfill over odd records ends well" "$("$F" pr-ledger backfill > /dev/null 2>&1; echo $?)" 0
 eq "with other gh calls in the command, only an address that must be the created PR (the shim has the rest)" "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 100' | paste -sd, -)" \
   "100,101,102,103,106,107,112,113,114,115,118"
-# gh pr checks, merge and ready print no address; a captured address, a subshell and a loop are not read
+# after `;` or a new line a step also runs when the create failed; a captured address, a subshell and a loop are not read
 mix 200 'url=$(gh pr create --fill); echo "$url"; gh pr checks "$url" --watch' "$W/200\n\n[exited with code 1]\n"
 mix 201 'url=$(gh pr create --fill); echo "Opened $url"; gh pr checks "$url" --watch' "Opened $W/201\n\n[exited with code 0]\n"
 mix 202 'url=$(gh pr create --fill) && gh pr comment "$url" --body "ready now"' "$W/202#issuecomment-9\n\n[exited with code 0]\n"
@@ -240,7 +240,7 @@ mix 217 'gh pr view "https://github.com/acme/widgets/pull/924" --json url -q .ur
 mix 218 'gh pr create --fill; n=$( gh pr view --json number -q .number )' "$W/218\n\n[exited with code 1]\n"
 mix 219 'gh pr view --comments 925 --json url; gh pr create --fill' "$W/925\n\n[exited with code 1]\n"
 bf; eq "the created PR is kept where it is sure, and never another" "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 200' | paste -sd, -)" \
-  "204,205,211,216,218"
+  "211"
 # what looks like a create, or prints other PRs' addresses, must not add a row
 mix 300 'gh release view v1; gh pr create --fill' "notes $W/930\n$W/931\n$W/300\n\n[exited with code 0]\n"
 mix 301 'gh pr create --fill && gh issue comment 932 --body x' "$W/301\n$W/932\n\n[exited with code 0]\n"
@@ -255,7 +255,7 @@ mix 309 "rg -n 'gh pr create' docs/" "$W/940\n\n[exited with code 0]\n"
 mix 310 'gh pr create --dry-run --fill' "$W/941\n\n[exited with code 0]\n"
 mix 311 'gh pr create >/tmp/u && gh pr edit "$OLD" --add-label x' "$W/942\n\n[exited with code 0]\n"
 mix 312 'cat notes.md; gh pr create --fill' "$W/943\n$W/944\n$W/312\n\n[exited with code 0]\n"
-mix 313 'GH_TOKEN=$(token) timeout 60 gh pr create --fill && npm test' "$W/313\nsee $W/945\n\n[exited with code 0]\n"
+mix 313 'GH_TOKEN=$(gh auth token) timeout 60 gh pr create --fill && npm test' "$W/313\nsee $W/945\n\n[exited with code 0]\n"
 bf; eq "another gh call, a text that names a create, a dry run: only what is sure to be new" \
   "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 300' | paste -sd, -)" "301,302,303,313"
 # an address printed before the create, or by a step that also runs when the create failed, is another PR's
@@ -274,7 +274,51 @@ mix 411 'gh pr create --fill; echo "$OLD"' "$W/961\n\n[exited with code 0]\n"
 mix 412 'cat b.md & gh pr create --fill' "$W/962\n\n[exited with code 0]\n"
 mix 413 "$(printf 'export GH_TOKEN=$(gh auth token --user x)\ncd /tmp/w && git add a.txt && git commit -qm "it is for you; cat b.md" && git push -u origin x 2>&1 && gh pr create --title "a \\"b\\"" --body "$(cat <<'"'EOF'"'\ndon'"'"'t (see) `x`; cat b.md\nEOF\n)" 2>&1 | tail -3')" "$W/413\n\n[exited with code 0]\n"
 bf; eq "none of those is taken for the new PR, and a usual commit, push and create still is" \
-  "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 400' | paste -sd, -)" "404,413"
+  "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 400 && $1 < 420' | paste -sd, -)" "404,413"
+# what a second look at the command reader found: gh's error cut short, || before the create, steps that print an address,
+# text a shell reads in another way, a create that opens nothing
+AE='a pull request for branch "b" into branch "main" already exists:\n'
+mix 420 'git push -u origin b && gh pr create --fill 2>&1 | tail -1' "$W/970\n\n[exited with code 0]\n"
+mix 421 'git push || gh pr create --fill && gh pr view --json url -q .url' "$W/970\n\n[exited with code 0]\n"
+mix 422 'glab mr merge 970 -y && glab mr create --fill' "$W/970\n\n[exited with code 1]\n"
+mix 423 "git commit -m 'Follow-up to $W/970' && git push && gh pr create --fill && gh pr edit 970 --add-label x" "[b 1a2b3c] Follow-up to $W/970\n$W/423\n$W/970\n\n[exited with code 0]\n"
+mix 424 "$(printf "set -x\ngh pr create --title x --body 'Stacked on\n$W/970\nx'")" "+ gh pr create --title x --body 'Stacked on\n$W/970\nx'\n$W/424\n\n[exited with code 0]\n"
+n=425; while IFS= read -r c; do mix $n "$(printf '%b' "$c")" "$W/970\n\n[exited with code 0]\n"; n=$((n + 1)); done <<'CASES'
+gh pr create --fill # opens it \\\ncat b.md
+git commit -m a\\\\\ncat b.md\ngh pr create --fill
+git commit -m fix\\ #12; cat b.md\ngh pr create --fill
+gh pr create --title $'Don\\'t stop' --fill\ncat b.md # it's the base
+gh pr create --fill # <<EOF\ncat b.md\nEOF
+git commit -m "see <<EOF"\ncat b.md\nEOF\ngh pr create --fill
+gh pr create --fill --base v2>/tmp/o && cat b.md
+gh pr create --web && gh pr view 970 --json url -q .url
+gh pr create -fw && cat b.md
+gh pr create --help && cat b.md
+gh pr create "--dry-run" --body-file b.md
+D=--dry-run; gh pr create $D --body-file b.md
+D=--dry-run; gh pr create "$D" --body-file b.md
+gh pr create --fill | tail -3 b.md
+gh pr create --fill 2>&1 | tail -3 && cat b.md
+gh pr create --body "$(cat <<'EOF'\nx\nEOF\n)$(cat b.md >&2)" --fill
+gh pr create --body "$(cat <<EOF\n$(cat b.md >&2)\nEOF\n)" --fill
+git push `cat b.md >&2` && gh pr create --fill
+CASES
+mix 450 'git push 2>&1 && gh pr create --fill 2>&1 | tail -3' "$AE$W/970\n\n[exited with code 0]\n"
+mix 451 'cd "$W" && git add -A && git commit -q -m "Fix it (#12); see <<EOF" && git push -u origin b && gh pr create -R acme/widgets --title "Don'"'"'t stop" --body-file /tmp/b.md 2>&1 | tail -5' "$W/451\n\n[exited with code 0]\n"
+bf; eq "nor any of these; the new PR's own line and a usual tail are read" \
+  "$(nums | tr , "\n" | sed 's/:.*//' | awk '$1 >= 420' | paste -sd, -)" "423,451"
+python3 - "$SRC/lib" <<'PY' || fails=$((fails + 1))
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import fleet_pr_ledger as L
+n = 50000
+for t in ("<<" + "a" * n, "<<" + "a" * (n // 2) + "\nab" * (n // 6), "gh pr create --body '" + "std::cout <<x <<y;\n" * (n // 20) + "'",
+          'gh pr create --body "$(cat <<EOF\n' + "EO\n" * (n // 3), '"' + "\\" * n, "'a'" * (n // 3) + "#", "\\\n" * (n // 2) + "#", "a " * (n // 2)):
+    t0 = time.process_time(); L.tracked(t); took = time.process_time() - t0
+    if took > 1:
+        print("FAIL a long command is read quickly (%.1f s: %r)" % (took, t[:30])); sys.exit(1)
+print("ok   a long command is read quickly")
+PY
 # a subagent's command: its own file, the session's id and transcript
 main=$MV; MV=${main%.jsonl}/subagents/agent-a1.jsonl; mkdir -p "${MV%/*}"
 call t84 'gh pr create'; moved t84; printf 'https://github.com/acme/widgets/pull/84\n\n[exited with code 0]\n' > "$tmp/tasks/t84.output"

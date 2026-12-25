@@ -3560,9 +3560,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
     `glab mr create` in those files and in `DIR/*/*/subagents/**/*.jsonl` whose result has
     `toolUseResult.backgroundOutputPath`: the PR URL is the first line of that output file that is only a URL (so also when
     a later step failed or the command was killed). A PR that gh says `already exists` never counts. It is strict, as the
-    shim has the exact one for a lane: a command is read only when nothing but harmless steps (`cd`, `git add`, `commit`,
-    `push`, an assignment) run before its one plain create, and the rest is joined with `&&` or harmless too. No row for
-    a loop, a subshell or `url=$(gh pr create)`. One that has not ended waits in the cursor, for 7 days at most.
+    shim has the exact one for a lane: a command is read only when plain `cd`, `git add`, `git commit`, `git push` and
+    assignments run before its one create, and only `&&` steps, or one last `| tail -3` or more, come after it. No row for
+    a loop, a comment, a subshell, `;` after the create, or `url=$(gh pr create)`. One that has not ended waits in the cursor, for 7 days at most.
 - `fleet park NAME [--no-compact] [--force]`: refuses a lane that owns a pr-loop whose PR waits on us unless `--force`
   (`fleet pr-loop lane-state`). It first types `/compact` (an OpenCode v2 lane: `POST /api/session/<id>/compact` instead; others guarded: only into an empty, quiet prompt, else it
   refuses with `FAIL can't type /compact into NAME (busy <why>)`) and waits <= FLEET_COMPACT_WAIT (600 s, read every FLEET_COMPACT_POLL, 1 s) for the CLI's
